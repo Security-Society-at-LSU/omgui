@@ -1,66 +1,21 @@
 import {client} from './client';
 import {useCallback, useEffect, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Card} from '@astryxdesign/core/Card';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Spinner} from '@astryxdesign/core/Spinner';
-import {Heading, Text} from '@astryxdesign/core/Text';
+import {Button, Card, HStack, Heading, Spinner, Text, VStack} from '@astryxdesign/core';
 import type {HarnessesOverview} from '../shared/api';
-import {errorMessage} from '../../../app/shared/errorMessage';
-import {harnessStatusPresentation, toneClassName} from './sessionActivityModel';
+import {harnessStatusPresentation, toneClassName, usePanelActions} from './sessionActivityModel';
 import './sessionActivity.css';
 
 export function HarnessesPanel({shown}: {shown: boolean}) {
   const [overview, setOverview] = useState<HarnessesOverview>();
-  const [loading, setLoading] = useState(false);
-  const [busyId, setBusyId] = useState<string>();
-  const [error, setError] = useState<string>();
+  const {pending: {loading, busyId}, error, run} = usePanelActions<{loading: boolean; busyId: string}>();
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(undefined);
-    try {
-      const next = await client().harnessesOverview();
-      setOverview(next);
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const recheck = useCallback(() => run('loading', true, async () => {
+    setOverview(await client().harnessesOverview());
+  }), [run]);
 
   useEffect(() => {
-    if (!shown) return;
-    void load();
-  }, [shown, load]);
-
-  const setDefault = async (id: string) => {
-    setBusyId(id);
-    setError(undefined);
-    try {
-      const next = await client().harnessesSetDefault(id);
-      setOverview(next);
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setBusyId(undefined);
-    }
-  };
-
-  const changeExecutable = async (id: string, change: 'choose' | 'reset') => {
-    setBusyId(id);
-    setError(undefined);
-    try {
-      const next = change === 'choose'
-        ? await client().harnessesChooseExecutable(id)
-        : await client().harnessesResetExecutable(id);
-      setOverview(next);
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setBusyId(undefined);
-    }
-  };
+    if (shown) void recheck();
+  }, [shown, recheck]);
 
   return (
     <section className="activity-tile" aria-label="Harnesses">
@@ -68,102 +23,69 @@ export function HarnessesPanel({shown}: {shown: boolean}) {
         <Heading level={2}>Harnesses</Heading>
         <Button
           size="sm"
-          variant="secondary"
           label={loading ? 'Rechecking…' : 'Recheck'}
           isDisabled={loading || Boolean(busyId)}
-          onClick={() => void load()}
+          onClick={() => void recheck()}
         />
       </HStack>
-
-      {error && (
-        <Text type="supporting" role="alert" className="activity-error">
-          {error}
-        </Text>
-      )}
-
+      {error && <Text type="supporting" role="alert" className="activity-error">
+        {error}
+      </Text>}
       {!overview && loading ? (
         <Spinner label="Checking installed harnesses…" />
       ) : !overview ? (
         <Text color="secondary">Harness diagnostics unavailable.</Text>
       ) : (
-        <VStack gap={2} className="harness-list">
+        <VStack gap={2} className="activity-list">
           {overview.harnesses.map(harness => {
+            const {id, label, version, isDefault, detail, executable, recoveryHint} = harness;
             const status = harnessStatusPresentation(harness.status);
-            const busy = busyId === harness.id || loading;
-
+            function action(request: () => Promise<HarnessesOverview>) {
+              return {
+                size: 'sm',
+                isDisabled: busyId === id || Boolean(loading),
+                onClick: () => void run('busyId', id, async () => {
+                  setOverview(await request());
+                }),
+              } as const;
+            }
             return (
               <Card
-                key={harness.id}
+                key={id}
                 className="harness-card"
-                data-default={harness.isDefault ? 'true' : undefined}
-              >
+                data-default={isDefault ? 'true' : undefined}>
                 <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
                   <HStack gap={2} wrap="wrap" vAlign="center">
-                    <Text weight="semibold">{harness.label}</Text>
-                    <Text type="code" color="secondary">
-                      {harness.id}
-                    </Text>
+                    <Text weight="semibold">{label}</Text>
+                    <Text type="code" color="secondary">{id}</Text>
                     <Text type="supporting" className={toneClassName(status.tone)}>
                       {status.label}
                     </Text>
-                    {harness.version && (
-                      <Text type="supporting" color="secondary">
-                        {harness.version}
-                      </Text>
-                    )}
+                    {version && <Text type="supporting">{version}</Text>}
                   </HStack>
-
-                  {harness.isDefault ? (
+                  {isDefault ? (
                     <Text type="supporting" className="activity-tone-accent">
                       New sessions
                     </Text>
                   ) : (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      label={busyId === harness.id ? 'Updating…' : 'Use'}
-                      isDisabled={busy}
-                      onClick={() => void setDefault(harness.id)}
-                    />
+                    <Button {...action(() => client().harnessesSetDefault(id))} label={busyId === id ? 'Updating…' : 'Use'} />
                   )}
                 </HStack>
 
-                {harness.detail && (
-                  <Text type="supporting" color="secondary" className="harness-diagnostic">
-                    {harness.detail}
-                  </Text>
+                {detail && <Text type="supporting" className="harness-diagnostic">{detail}</Text>}
+                {executable && (
+                  <Text type="code" color="secondary" className="harness-diagnostic">Path: {executable}</Text>
                 )}
-
-                {harness.executable && (
-                  <Text type="code" color="secondary" className="harness-diagnostic">
-                    Path: {harness.executable}
-                  </Text>
-                )}
-
-                {harness.recoveryHint && (
-                  <Text type="supporting" className="activity-tone-warn harness-diagnostic">
-                    {harness.recoveryHint}
-                  </Text>
+                {recoveryHint && (
+                  <Text type="supporting" className="activity-tone-warn harness-diagnostic">{recoveryHint}</Text>
                 )}
 
                 {!harness.serverUrl && (
                   <HStack gap={2} wrap="wrap" vAlign="center">
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      label="Choose program…"
-                      tooltip={`Pick the ${harness.label} program instead of ${harness.program} on PATH`}
-                      isDisabled={busy}
-                      onClick={() => void changeExecutable(harness.id, 'choose')}
-                    />
+                    <Button {...action(() => client().harnessesChooseExecutable(id))} label="Choose program…"
+                      tooltip={`Pick the ${label} program instead of ${harness.program} on PATH`} />
                     {harness.configured && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        label="Use default"
-                        isDisabled={busy}
-                        onClick={() => void changeExecutable(harness.id, 'reset')}
-                      />
+                      <Button {...action(() => client().harnessesResetExecutable(id))} variant="ghost" label="Use default" />
                     )}
                   </HStack>
                 )}

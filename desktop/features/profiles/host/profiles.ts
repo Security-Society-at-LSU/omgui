@@ -22,7 +22,7 @@ export interface ProfilesNative {
   profilesCreate(dataDir: string, inputJson: string): Promise<string>;
   profilesRename(dataDir: string, slug: string, name: string): Promise<string>;
   profilesDelete(dataDir: string, slug: string): Promise<string>;
-  profilesSaveLayout(dataDir: string, layoutJson: string): Promise<string>;
+  profilesSaveLayout(dataDir: string, slug: string, layoutJson: string): Promise<string>;
   profilesExport(dataDir: string, slug: string, destPath: string): Promise<string>;
   profilesImport(dataDir: string, srcPath: string): Promise<string>;
   profilesActiveFolder(dataDir: string): Promise<string>;
@@ -147,8 +147,8 @@ export function registerProfiles(
     parseProfilesSnapshot(JSON.parse(await native.profilesRename(dataDir, slug, name))));
   handle(profilesRequests.profilesDelete, async (_window, slug) =>
     parseProfilesSnapshot(JSON.parse(await native.profilesDelete(dataDir, slug))));
-  handle(profilesRequests.profilesSaveLayout, async (_window, layout) =>
-    parseProfilesSnapshot(JSON.parse(await native.profilesSaveLayout(dataDir, JSON.stringify(layout)))));
+  handle(profilesRequests.profilesSaveLayout, async (_window, slug, layout) =>
+    parseProfilesSnapshot(JSON.parse(await native.profilesSaveLayout(dataDir, slug, JSON.stringify(layout)))));
   handle(profilesRequests.profilesSaveButton, async (_window, input) =>
     parseProfilesSnapshot(JSON.parse(await native.profilesSaveButton(dataDir, JSON.stringify(input)))));
   handle(profilesRequests.profilesDeleteButton, async (_window, id) =>

@@ -10,6 +10,7 @@
     "features/tools/renderer/client.ts",
     "features/tools/renderer/toolPreviewModel.ts",
     "features/tools/renderer/toolsModel.ts",
+    "features/tools/renderer/usePluginPreview.ts",
     "features/tools/renderer/wiring.ts",
     "features/tools/shared/tools.ts",
     "features/tools/shared/wiring.ts"

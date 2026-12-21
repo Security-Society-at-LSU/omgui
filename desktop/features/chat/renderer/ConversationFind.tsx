@@ -1,9 +1,5 @@
 import {useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, StackItem} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
+import {Button, HStack, Icon, StackItem, Text, TextInput} from '@astryxdesign/core';
 import {matchShortcut} from '../../../ui/keymap';
 import {findTranscriptMatches} from './transcriptFind';
 
@@ -69,9 +65,8 @@ export function useConversationFind(enabled: boolean, detached: boolean,
     const active = doc?.activeElement;
     returnFocus.current = view && active instanceof view.HTMLElement && active !== doc?.body ? active : null;
     index.current = 0;
-    revealHistory();
     setQuery('');
-  }, [revealHistory]);
+  }, []);
 
   function closeFind() {
     const prior = returnFocus.current;
@@ -176,16 +171,17 @@ export function useConversationFind(enabled: boolean, detached: boolean,
       aria-controls={open ? panelId : undefined} onClick={open ? closeFind : openFind} onKeyDown={open ? onFindKey : undefined} />,
     panel: open && <HStack id={panelId} role="search" aria-label="Conversation" className="conversation-find"
       gap={1} vAlign="center" paddingBlockEnd={2} onKeyDown={onFindKey}>
-      <StackItem size="fill" className="conversation-find-field">
+      <StackItem size="fill">
         <TextInput ref={input} label="Find in conversation" isLabelHidden placeholder="Find in conversation"
           type="search" width="100%" autoComplete="off" hasSpellCheck={false} value={query}
           onChange={value => {
             if (value === query) return;
             index.current = 0;
+            if (!query) revealHistory();
             setQuery(value);
           }} />
       </StackItem>
-      <Text type="supporting" color="secondary" hasTabularNumbers role="status" className="conversation-find-status">
+      <Text type="supporting" hasTabularNumbers role="status" className="conversation-find-status">
         {query && (status.count ? `${status.index + 1} of ${status.count}` : 'No matches')}
       </Text>
       <Button label="Previous match" isIconOnly icon={<Icon icon="arrowUp" size="sm" />} size="sm" variant="ghost"

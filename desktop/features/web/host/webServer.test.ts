@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
-import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {request, type IncomingMessage} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {brotliDecompressSync, gunzipSync} from 'node:zlib';
 import {test} from 'node:test';
 import {requests} from '../../../app/composition/ipc';
 import {decodeWire, encodeWire} from '../shared/wiring';
@@ -19,7 +20,7 @@ test('approval gates workspace data, survives reopening and is revoked for live 
   const app = new WebServer({
     async webStart(_, address, secret) { port = address; token = secret; return origin; },
     async webStop() { port = 0; },
-  }, dir, dir, {
+  }, dir, join(dir, 'web'), {
     confirm(_, digits) { code = digits; return new Promise(resolve => { decide = resolve; }); },
     changed() {}, release() {},
     async invoke(_, channel) {
@@ -32,7 +33,16 @@ test('approval gates workspace data, survives reopening and is revoked for live 
     await app.setEnabled(false);
     await rm(dir, {recursive: true, force: true});
   });
-  await writeFile(join(dir, 'index.html'), 'workspace');
+  await mkdir(join(dir, 'web'));
+  const shared = join(dir, 'renderer');
+  await mkdir(join(shared, 'assets'), {recursive: true});
+  await writeFile(join(dir, 'web/index.html'), 'workspace');
+  await writeFile(join(shared, 'index.js'), 'desktop-only');
+  await writeFile(join(shared, 'private.css'), 'desktop-only');
+  await writeFile(join(dir, 'web/index.css'), 'web-only');
+  await writeFile(join(shared, 'assets/private.js'), 'desktop-only');
+  const files = ['workspace.js', 'workspace.css', 'assets/font.woff2', 'tile-host.worker.js', 'composerGlow.worker.js', 'temml.js'];
+  for (const file of files) await writeFile(join(shared, file), file);
   await app.setEnabled(true);
   let cookie = '';
   async function send(path: string, overrides: Record<string, string> = {}) {
@@ -43,17 +53,43 @@ test('approval gates workspace data, survives reopening and is revoked for live 
     req.end(post ? JSON.stringify(path === '/pair' ? {} : ['omgui:listProjects', []]) : undefined);
     const [res] = await once(req, 'response');
     if (path === '/events') return res;
-    let text = '';
-    for await (const data of res) text += data;
-    return {status: res.statusCode, text, cookie: res.headers['set-cookie']?.[0]};
+    const chunks = [];
+    for await (const data of res) chunks.push(data);
+    const bytes = Buffer.concat(chunks);
+    return {status: res.statusCode, headers: res.headers, bytes, text: bytes.toString(), cookie: res.headers['set-cookie']?.[0]};
   }
   assert.equal((await send('/', {'x-omgui-proxy': ''})).status, 403);
   assert.equal((await send('/')).text, 'workspace');
+  for (const file of files) assert.equal((await send('/' + file)).text, file);
+  assert.equal((await send('/index.css')).text, 'web-only');
+  const script = 'const value = 123;\n'.repeat(200);
+  await writeFile(join(shared, 'workspace.js'), script);
+  const br = await send('/workspace.js', {'accept-encoding': 'gzip, br'});
+  assert.equal(br.headers.vary, 'Accept-Encoding');
+  assert.equal(br.headers['cache-control'], 'private, no-cache');
+  assert.equal(br.headers['content-encoding'], 'br');
+  assert.equal(brotliDecompressSync(br.bytes).toString(), script);
+  const gzip = await send('/workspace.js', {'accept-encoding': 'br;q=0, gzip'});
+  assert.equal(gunzipSync(gzip.bytes).toString(), script);
+  assert.equal((await send('/workspace.js', {'accept-encoding': '*;q=0'})).text, script);
+  const reload = {'if-none-match': '"other", ' + br.headers.etag, 'accept-encoding': 'br'};
+  const hit = await send('/workspace.js', reload);
+  assert.equal(hit.status, 304);
+  assert.equal(hit.bytes.length, 0);
+  await writeFile(join(shared, 'workspace.js'), script + 'changed');
+  const changed = await send('/workspace.js', reload);
+  assert.notEqual(changed.headers.etag, br.headers.etag);
+  assert.equal(brotliDecompressSync(changed.bytes).toString(), script + 'changed');
+  assert.equal((await send('/status', reload)).headers['cache-control'], 'no-store');
+  for (const url of ['/index.js', '/private.css', '/assets/private.js', '/../renderer/index.js', '/assets/../index.js']) {
+    assert.equal((await send(url)).status, 404);
+  }
   assert.equal((await send('/pair', {origin: 'https://elsewhere.example'})).status, 403);
   assert.equal((await send('/rpc')).status, 403);
   const pair = await send('/pair');
   assert.equal((await send('/pair')).status, 429);
   cookie = pair.cookie.split(';')[0];
+  assert.equal(pair.headers['cache-control'], 'no-store');
   assert.match(pair.cookie, /Secure; HttpOnly; SameSite=Strict/);
   assert.equal(JSON.parse(pair.text).code, code);
   assert.equal(JSON.parse((await send('/pair')).text).code, code);

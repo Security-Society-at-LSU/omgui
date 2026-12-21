@@ -9,12 +9,14 @@
     "app/host/rendererRequests.test.ts",
     "app/host/startup-diagnostic.test.ts",
     "app/host/window-placement.test.ts",
+    "app/renderer/pins.test.ts",
     "app/web/connection.test.ts",
     "features/accounts/host/accounts.test.ts",
     "features/accounts/renderer/accountsModel.test.ts",
     "features/accounts/shared/accounts.test.ts",
     "features/buttons/renderer/actionSession.test.ts",
     "features/buttons/renderer/buttonActions.test.ts",
+    "features/chat/renderer/MessageRows.test.tsx",
     "features/chat/renderer/transcriptFind.test.ts",
     "features/composer/renderer/ComposerSuggestions.test.ts",
     "features/composer/renderer/PendingMessage.test.tsx",
@@ -29,7 +31,9 @@
     "features/composer/renderer/sessionOperations.test.ts",
     "features/composer/shared/send.test.ts",
     "features/domain-screens/host/domainScreens.test.ts",
+    "features/domain-screens/renderer/chatSelection.test.tsx",
     "features/domain-screens/renderer/groupModels.test.ts",
+    "features/domain-screens/renderer/modelDrafts.test.ts",
     "features/domain-screens/shared/domainScreens.test.ts",
     "features/extensions/host/frames.test.ts",
     "features/extensions/host/grants.test.ts",
@@ -97,9 +101,11 @@
     "features/terminal/renderer/terminalPalette.test.ts",
     "features/theme/host/theme.test.ts",
     "features/theme/host/themeChrome.test.ts",
+    "features/theme/renderer/groupStates.test.ts",
     "features/theme/renderer/themeAppearanceModel.test.ts",
     "features/theme/renderer/themeStore.test.ts",
     "features/theme/renderer/thoughtStream.test.ts",
+    "features/tiling/host/layoutFile.test.ts",
     "features/tiling/renderer/model.test.ts",
     "features/tiling/renderer/ompEditorDestination.test.ts",
     "features/tiling/renderer/shortcut.test.ts",
@@ -131,7 +137,8 @@
     "ui/keymap.test.ts",
     "ui/responsive.test.ts",
     "ui/sharedResizeObserver.test.ts",
-    "ui/slots.test.ts"
+    "ui/slots.test.ts",
+    "ui/subscriptions.test.ts"
   ],
   "references": [
     {
@@ -247,6 +254,9 @@
     },
     {
       "path": "./tsconfig.project.feature.terminal.json"
+    },
+    {
+      "path": "./tsconfig.project.feature.terminal.contracts.json"
     },
     {
       "path": "./tsconfig.project.feature.theme.json"

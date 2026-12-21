@@ -1,6 +1,4 @@
-import {Button} from '@astryxdesign/core/Button';
-import {VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {Button, Text, VStack} from '@astryxdesign/core';
 import type {GrantPromptProps} from './api';
 
 export function GrantPrompt({state: {manifest, granted, approved}, onGrant, onRevoke, busy}: GrantPromptProps) {

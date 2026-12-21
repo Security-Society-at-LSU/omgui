@@ -32,6 +32,10 @@ export const streamingTurn = {
   prompt: 'Report on the orchard watering check',
   chunks: ['The east beds are ready', ' for planting.', ' The drip lines are clear', ' and the soil is moist.'],
 };
+export const mathTurn = {
+  prompt: 'Compare two square beds',
+  reply: 'Their areas are $x^2$ and $y^2$.',
+};
 export const interruptTurn = {
   prompt: 'Pause this route survey',
   reply: 'I have started the route survey.',
@@ -310,7 +314,7 @@ async function serve() {
           delta(reply);
           finish('completed', reply);
         } else {
-          const entry = [orchard, station, standaloneProjectSmoke, repairedProjectSmoke, interruptTurn, seedInterruptTurn]
+          const entry = [orchard, station, mathTurn, standaloneProjectSmoke, repairedProjectSmoke, interruptTurn, seedInterruptTurn]
             .find(candidate => candidate.prompt === text);
           assert.ok(entry, `Unexpected prompt: ${text}`);
           delta(entry.reply);

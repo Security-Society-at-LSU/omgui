@@ -1,28 +1,29 @@
+import {TOOLS_REFRESH_MS} from '../shared/tools';
+import {createSubscriptions, pollVisible} from '../../../ui/subscriptions';
 import {TileTabs} from '../../../ui/TileTabs';
+import {useDomainResource} from '../../../ui/useDomainResource';
+import {useFormSubmission, type SaveFeedback} from '../../../ui/useFormAction';
 import {client} from './client';
+import {usePluginPreview} from './usePluginPreview';
 import type {ToolsPanelProps} from './api';
-import {Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
-import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
-import {Stack} from '@astryxdesign/core/Stack';
-import {Switch} from '@astryxdesign/core/Switch';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
+import {Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode} from 'react';
 import {
-  PLUGIN_HARNESSES, type AuditRow, type Capability, type FormResult, type HostForm, type HostLimits,
-  type HostPrompt, type ImportResult, type ImportRow, type ImportScan, type PluginAction, type PluginActionKind,
-  type PluginDetails, type PluginHarness, type PluginListing, type PluginOutcome, type PluginPreview,
-  type PluginRow, type ProviderStatus, type RemoteHostRow, type SandboxRunDetail, type SandboxSettings,
+  Button, CheckboxInput, Grid, HStack, Heading, SegmentedControl, SegmentedControlItem, Switch, Text, TextInput,
+  VStack, type ButtonProps, type TextProps,
+} from '@astryxdesign/core';
+import {
+  PLUGIN_HARNESSES, type Capability, type FormResult, type HostForm, type HostLimits,
+  type HostPrompt, type ImportResult, type ImportRow, type PluginActionKind,
+  type PluginDetails, type PluginHarness, type PluginListing,
+  type PluginRow, type ProviderStatus, type RemoteHostRow, type SandboxRunDetail,
   type SandboxSnapshot, type ServerAction, type ServerForm, type ServerRow, type ToolId, type ToolRow,
   type ToolsSnapshot,
 } from '../shared/api';
-import {TOOLS_REFRESH_MS} from '../shared/tools';
 import {
   CATALOG_PAGE, COLLAPSE_AT, COMPONENT_KINDS, NO_FILTERS, NO_OMP_MARKETPLACES, PREVIEW, addAllowedPath, actionFor,
   availabilityLabel, availabilityTone, choosesScope, detailKey, hit, hostSummary, hostTarget,
-  installedLabel, narrowing, peerMatrix, pluginFacts, shownPlugins, sandboxEmptyText, sandboxRunSummary, serverStatus,
-  shownGroups, shownServers, toolGroups, toolHarness, utc, type PluginFilters, type StateFilter, type Tone, type ToolHarness, type ToolsSection,
+  installedLabel, narrowing, peerMatrix, pluginFacts, shownPlugins, sandboxEmptyText, sandboxRunSummary, serverStatus, serverToolState,
+  createToolsFeed, shownGroups, shownServers, toolGroups, toolHarness, utc, type PluginFilters, type Tone, type ToolHarness, type ToolsSection,
 } from './toolsModel';
 import './tools.css';
 
@@ -36,11 +37,38 @@ const ACTION_LABELS: Record<PluginActionKind, string> = {
 };
 const SECTIONS: [ToolsSection, string][] = [['builtin', 'Built in'], ['plugins', 'Plugins'], ['servers', 'MCP servers'], ['hosts', 'Remote hosts'], ['peers', 'Peers']];
 
+const OMP_MARKETPLACE_NOTE = 'omp has no central plugin store. Add a marketplace you trust to browse its plugins.';
+const PLUGIN_STATES: [PluginFilters['state'], string][] = [
+  ['any', 'Any'], ['installed', 'Installed'], ['configured', 'Configured'], ['missing', 'Not installed'],
+];
+
 interface Load<T> {value?: T; error?: string}
 
 function toneClass(tone: Tone): string { return `tools-tone-${tone}`; }
 
-function Alert({children}: {children: ReactNode}) {
+function ToolButton(props: ButtonProps) {
+  return <Button size="sm" variant="ghost" {...props} />;
+}
+
+function Inline(props: TextProps) {
+  return <Text type="inherit" {...props} />;
+}
+
+function Supporting({tone, className, children}: {tone?: Tone; className?: string; children: ReactNode}) {
+  return <Text type="supporting" className={tone ? toneClass(tone) : className}>
+    {children}
+  </Text>;
+}
+
+function Feedback({notice, error}: {notice?: string; error?: string}) {
+  return <>
+    {notice && <p role="status">{notice}</p>}
+    <Alert>{error}</Alert>
+  </>;
+}
+
+function Alert({children}: {children: string | null | undefined}) {
+  if (!children) return null;
   return <p className="tools-error" role="alert">{children}</p>;
 }
 
@@ -48,134 +76,94 @@ function Note({children}: {children: ReactNode}) {
   return <p className="tools-note">{children}</p>;
 }
 
+function Choice<T extends string | null>({label, value, options, onChange, ariaLabel}: {
+  label: string; value: T; options: readonly (readonly [T, string])[]; onChange: (value: T) => void; ariaLabel?: string;
+}) {
+  return <label>{label}
+    <select aria-label={ariaLabel} value={value ?? ''} onChange={event => {
+      const selected = options[event.currentTarget.selectedIndex];
+      if (selected) onChange(selected[0]);
+    }}>
+      {options.map(([id, name]) => <option key={id ?? ''} value={id ?? ''}>{name}</option>)}
+    </select>
+  </label>;
+}
+
+function Actions({children}: {children: ReactNode}) {
+  return <HStack className="tools-actions" gap={2} align="center" wrap="wrap">{children}</HStack>;
+}
+
+function Toolbar({children}: {children: ReactNode}) {
+  return <HStack className="tools-toolbar" gap={2} align="end" wrap="wrap">{children}</HStack>;
+}
+
+function CardGrid({children}: {children: ReactNode}) {
+  return <Grid className="tools-grid" gap={3} align="start">{children}</Grid>;
+}
+
 function Card({title, count, actions, children}: {title: string; count?: number; actions?: ReactNode; children: ReactNode}) {
-  return <Stack as="section" className="tools-card" style={{display: 'grid'}}>
-    <header className="tools-card-head">
+  return <section className="tools-card">
+    <HStack as="header" className="tools-card-head" gap={2} align="center" justify="between" wrap="wrap">
       <Heading level={3}>{title}{count === undefined ? '' : ` · ${count}`}</Heading>
-      {actions && <Stack direction="horizontal" className="tools-actions">{actions}</Stack>}
-    </header>
+      {actions && <Actions>{actions}</Actions>}
+    </HStack>
     {children}
-  </Stack>;
+  </section>;
 }
 
 function ProviderDetails({details}: {details: ProviderStatus[]}) {
   if (!details.length) return null;
   return <ul className="tools-details">{details.map(detail => <li key={`${detail.kind}:${detail.label}`}>
-    <Text as="span" type="inherit" color="inherit" className={toneClass(availabilityTone(detail.availability))}>{detail.label}</Text>
-    <Text as="span" type="inherit" color="inherit">{availabilityLabel(detail.availability)} · {detail.detail}</Text>
+    <Inline className={toneClass(availabilityTone(detail.availability))}>{detail.label}</Inline>
+    <Inline>{availabilityLabel(detail.availability)} · {detail.detail}</Inline>
   </li>)}</ul>;
 }
 
-type RefreshBatch = Map<string, Promise<[ToolsSnapshot, HostPrompt[]]>>;
-const toolsViews = new Set<(batch: RefreshBatch) => Promise<void>>();
-
-function watchTools(load: (quiet: boolean) => Promise<void>, initial = true) {
-  let timer: number | undefined;
-  let generation = 0;
-  async function refresh(quiet: boolean) {
-    const current = ++generation;
-    window.clearTimeout(timer);
-    if (document.hidden) return;
-    await load(quiet);
-    if (current === generation && !document.hidden) schedule();
-  }
-  const schedule = () => { timer = window.setTimeout(() => void refresh(true), TOOLS_REFRESH_MS); };
-  const reload = () => void refresh(false);
-  window.addEventListener('focus', reload);
-  document.addEventListener('visibilitychange', reload);
-  if (initial) reload();
-  else schedule();
-  return () => {
-    generation++;
-    window.clearTimeout(timer);
-    window.removeEventListener('focus', reload);
-    document.removeEventListener('visibilitychange', reload);
-  };
-}
+const toolsFeed = createToolsFeed(client);
 
 function useToolChange() {
-  const pending = useRef(false);
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
+  function report({error, notice}: SaveFeedback) {
+    setError(error);
+    if (error === undefined) setNotice(notice);
+  }
+  const {busy, run} = useFormSubmission(report);
 
-  async function run(operation: () => Promise<void>) {
-    if (pending.current) return;
-    pending.current = true;
-    setBusy(true);
-    setError(undefined);
-    setNotice(undefined);
-    try {
-      await operation();
-    } catch (cause) {
-      setError(String(cause));
-    } finally {
-      pending.current = false;
-      setBusy(false);
-    }
-  }
-  function change(commit: () => Promise<void | 'unchanged'>) {
-    return run(async () => {
-      if (await commit() === 'unchanged' || !toolsViews.size) return;
-      const batch: RefreshBatch = new Map();
-      await Promise.all(Array.from(toolsViews, refresh => refresh(batch)));
-    });
-  }
-  return {busy, error, notice, setError, setNotice, run, change};
+  const change = (commit: () => Promise<void | 'unchanged'>) => run(async () => {
+    if (await commit() !== 'unchanged') await toolsFeed.refresh(true);
+  });
+  return {busy, error, notice, setError, setNotice, run, report, change};
 }
 
-function ToolRows({tools, onToggle, busy}: {tools: ToolRow[]; onToggle: (tools: ToolId[], enabled: boolean) => void; busy: boolean}) {
+type ToolControls = {onToggle: (tools: ToolId[], enabled: boolean) => void; busy: boolean};
+
+function ToolRows({tools, server, onToggle, busy}: ToolControls & {tools: ToolRow[]; server?: string}) {
   const [all, setAll] = useState(false);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const shown = all || tools.length <= COLLAPSE_AT ? tools : tools.slice(0, PREVIEW);
   return <>
-    {shown.map(tool => <Stack className="tools-row" key={tool.name} style={{display: 'grid'}}>
+    {server !== undefined && !tools.length && <Note>This server declares no tools.</Note>}
+    {shown.map(tool => <Grid className="tools-row" key={tool.name} rowGap={1} columnGap={2} align="start">
       <CheckboxInput label={tool.name} size="sm" value={tool.enabled} isDisabled={busy}
-        onChange={enabled => onToggle([{server: '', tool: tool.name}], enabled)} />
-      <Text type="supporting" color="secondary" className="tools-row-copy">{tool.description}</Text>
-      {tool.details.length > 0 && <Button size="sm" variant="ghost" label={expanded[tool.name] ? 'Hide status' : 'Status'}
+        onChange={enabled => onToggle([{server: server ?? '', tool: tool.name}], enabled)} />
+      <Supporting className="tools-row-copy">{tool.description}</Supporting>
+      {server === undefined && tool.details.length > 0 && <ToolButton label={expanded[tool.name] ? 'Hide status' : 'Status'}
         onClick={() => setExpanded(current => ({...current, [tool.name]: !current[tool.name]}))} />}
-      {expanded[tool.name] && <ProviderDetails details={tool.details} />}
-    </Stack>)}
-    {tools.length > COLLAPSE_AT && <Button size="sm" variant="ghost" label={all ? 'Show fewer' : `Show all ${tools.length}`}
-      onClick={() => setAll(!all)} />}
-  </>;
-}
-
-function ServerTools({server, onToggle, busy}: {server: ServerRow; onToggle: (tools: ToolId[], enabled: boolean) => void; busy: boolean}) {
-  const [all, setAll] = useState(false);
-  const shown = all || server.tools.length <= COLLAPSE_AT ? server.tools : server.tools.slice(0, PREVIEW);
-  return <>
-    {shown.length === 0 && <Note>This server declares no tools.</Note>}
-    {shown.map(tool => <Stack className="tools-row" key={tool.name} style={{display: 'grid'}}>
-      <CheckboxInput label={tool.name} size="sm" value={tool.enabled} isDisabled={busy}
-        onChange={enabled => onToggle([{server: server.name, tool: tool.name}], enabled)} />
-      <Text type="supporting" color="secondary" className="tools-row-copy">{tool.description}</Text>
-    </Stack>)}
-    {server.tools.length > COLLAPSE_AT && <Button size="sm" variant="ghost" label={all ? 'Show fewer' : `Show all ${server.tools.length}`}
+      {server === undefined && expanded[tool.name] && <ProviderDetails details={tool.details} />}
+    </Grid>)}
+    {tools.length > COLLAPSE_AT && <ToolButton label={all ? 'Show fewer' : `Show all ${tools.length}`}
       onClick={() => setAll(!all)} />}
   </>;
 }
 
 let sandboxState: Load<SandboxSnapshot> = {};
 let sandboxPending: Promise<void> | undefined;
-const sandboxListeners = new Set<() => void>();
-let stopSandbox: () => void;
+const sandbox = createSubscriptions(() => pollVisible(document, TOOLS_REFRESH_MS, () => fetchSandbox('poll').catch(() => {}), false));
 
 function publishSandbox(next: Load<SandboxSnapshot>) {
   sandboxState = next;
-  for (const notify of sandboxListeners) notify();
-}
-
-function subscribeSandbox(notify: () => void) {
-  sandboxListeners.add(notify);
-  if (sandboxListeners.size === 1) {
-    stopSandbox = watchTools(() => fetchSandbox('poll').catch(() => {}), false);
-  }
-  return () => {
-    sandboxListeners.delete(notify);
-    if (!sandboxListeners.size) stopSandbox();
-  };
+  sandbox.notify();
 }
 
 function fetchSandbox(mode: 'poll' | 'reload' | 'recheck'): Promise<void> {
@@ -191,7 +179,7 @@ function fetchSandbox(mode: 'poll' | 'reload' | 'recheck'): Promise<void> {
 }
 
 function useSandbox(detached: boolean): Load<SandboxSnapshot> {
-  const snapshot = useSyncExternalStore(subscribeSandbox, () => sandboxState);
+  const snapshot = useSyncExternalStore(sandbox.subscribe, () => sandboxState);
   const first = useRef(true);
   useEffect(() => {
     const initial = first.current;
@@ -205,21 +193,71 @@ function useSandbox(detached: boolean): Load<SandboxSnapshot> {
 function RunDetailCard({detail, applying, onApply}: {detail: SandboxRunDetail; applying: boolean; onApply: () => void}) {
   return <>
     <strong>{detail.label} · {detail.state}{detail.isolated ? ' · isolated checkout' : ''}</strong>
-    <Text as="span" type="inherit" color="inherit">{detail.task}</Text>
-    <Text as="span" type="inherit" color="inherit" className="tools-mono">{detail.workspace}</Text>
-    {detail.error && <Alert>{detail.error}</Alert>}
-    {detail.finalMessage && <Text type="supporting" color="secondary">{detail.finalMessage}</Text>}
+    <Inline>{detail.task}</Inline>
+    <Inline className="tools-mono">{detail.workspace}</Inline>
+    <Alert>{detail.error}</Alert>
+    {detail.finalMessage && <Supporting>{detail.finalMessage}</Supporting>}
     {detail.files.length > 0 && <ul className="tools-details">{detail.files.map(file => <li key={file.path}>
-      <Text as="span" type="inherit" color="inherit" className="tools-mono">{file.path}</Text>
-      <Text as="span" type="inherit" color="inherit">{file.binary ? 'binary' : `+${file.added} −${file.removed}`}</Text>
+      <Inline className="tools-mono">{file.path}</Inline>
+      <Inline>{file.binary ? 'binary' : `+${file.added} −${file.removed}`}</Inline>
     </li>)}</ul>}
     {detail.filesTotal > detail.files.length && <Note>…and {detail.filesTotal - detail.files.length} more files.</Note>}
     {detail.patch && <pre className="tools-code">{detail.patch}</pre>}
     {detail.patchTruncated && <Note>The patch shown is trimmed; applying uses the full retained patch.</Note>}
     {detail.pending
-      ? <Stack direction="horizontal" className="tools-actions"><Button size="sm" variant="primary" label={applying ? 'Applying…' : 'Apply patch'}
-          isDisabled={applying} onClick={onApply} /></Stack>
+      ? <Actions><ToolButton variant="primary" label={applying ? 'Applying…' : 'Apply patch'}
+          isDisabled={applying} onClick={onApply} /></Actions>
       : detail.applied ? <Note>This patch was applied to the workspace.</Note> : null}
+  </>;
+}
+
+function bindFields<T>(form: T, update: (edit: (current: T) => T) => void, isDisabled = false, errors?: Record<string, string>) {
+  return <K extends keyof T & string>(key: K) => ({
+    value: form[key], isDisabled, ...(errors && {error: errors[key]}),
+    onChange: (value: T[K]) => update(current => ({...current, [key]: value})),
+  });
+}
+
+function Chips({value: items, paths, isDisabled: busy, input, setInput, onChange, onError}: {
+  value: string[]; paths?: boolean; isDisabled: boolean; input: string; setInput: (input: string) => void;
+  onChange: (items: string[]) => void; onError: (error?: string) => void;
+}) {
+  function add() {
+    const item = input.trim();
+    if (paths) {
+      const next = addAllowedPath(items, item);
+      if ('error' in next) return onError(next.error);
+      onChange(next.paths);
+    } else {
+      if (!item || item.length > 255 || /\s/u.test(item) || item.startsWith('-')) {
+        return onError('The host must be one alias without spaces');
+      }
+      if (items.includes(item)) return onError('That host is already listed');
+      onChange([...items, item]);
+    }
+    onError(undefined);
+    setInput('');
+  }
+  return <>
+    {!items.length ? <Note>{paths ? 'No paths allowed.' : 'No SSH hosts saved for sandbox runs.'}</Note>
+      : <HStack as="ul" className="tools-chips" gap={1} wrap="wrap">{items.map(item =>
+        <HStack as="li" key={item} align="center" gap={1} paddingBlock={1} paddingInline={2}>
+          <Inline className={paths ? 'tools-mono' : undefined}>{item}</Inline>
+          <ToolButton label={paths ? `Remove ${item}` : 'Remove'} aria-label={`Remove ${item}`} isDisabled={busy}
+            onClick={() => onChange(items.filter(other => other !== item))} />
+        </HStack>)}</HStack>}
+    <HStack className="tools-inline" gap={2} align="end" wrap="wrap" width={paths ? undefined : '100%'}>
+      <input aria-label={paths ? 'Allowed path' : 'SSH host alias'} value={input} maxLength={paths ? 1024 : 255}
+        autoComplete="off" disabled={busy} placeholder={paths ? '/srv/app' : 'build'}
+        onChange={event => setInput(event.currentTarget.value)}
+        onKeyDown={event => {
+          if (paths || event.key !== 'Enter') return;
+          event.preventDefault();
+          add();
+        }} />
+      <ToolButton type="button" variant="secondary" label={paths ? 'Add path' : 'Add host'}
+        isDisabled={busy || !input.trim()} onClick={add} />
+    </HStack>
   </>;
 }
 
@@ -234,186 +272,124 @@ export function SandboxPanel({detached = false}: {detached?: boolean}) {
   const snapshot = useSandbox(detached);
   const [edit, setEdit] = useState<Pick<SandboxSnapshot, 'settings' | 'revision'>>();
   const proposal = edit ?? snapshot.value;
-  const draft = proposal?.settings;
   const [host, setHost] = useState('');
   const [pathError, setPathError] = useState<string>();
-  const {busy, notice, error, setNotice, setError, run} = useToolChange();
+  const {busy, notice, error, setNotice, report, run} = useToolChange();
   const [selected, setSelected] = useState<number>();
-  const [detail, setDetail] = useState<Load<SandboxRunDetail>>({});
-  const [applying, setApplying] = useState(false);
+  const {busy: applying, run: apply} = useFormSubmission(report);
 
-  function update(fields: Partial<SandboxSettings>) {
-    if (proposal) setEdit({revision: proposal.revision, settings: {...proposal.settings, ...fields}});
-  }
-
-  const selectedState = snapshot.value?.runs.find(run => run.run === selected)?.state;
+  const detailRevision = useRef(0);
+  const selectedRun = snapshot.value?.runs.find(item => item.run === selected);
+  const readDetail = useCallback(() => selected === undefined ? undefined : client().sandboxRunDetail(selected),
+    [selected, selectedRun?.state, selectedRun?.applied, selectedRun?.pending]);
+  const detail = useDomainResource(readDetail);
   useEffect(() => {
-    if (selected !== undefined && snapshot.value && !snapshot.value.runs.some(run => run.run === selected)) setSelected(undefined);
-  }, [selected, snapshot.value]);
-  useEffect(() => {
-    if (selected === undefined) {
-      setDetail({});
-      return;
-    }
-    let disposed = false;
-    client().sandboxRunDetail(selected).then(value => {
-      if (!disposed) setDetail({value});
-    }, cause => {
-      if (!disposed) setDetail({error: String(cause)});
-    });
-    return () => { disposed = true; };
-  }, [selected, selectedState]);
+    detailRevision.current++;
+    if (selected !== undefined && snapshot.value && !selectedRun) setSelected(undefined);
+  }, [readDetail, selected, !!snapshot.value, !!selectedRun]);
 
-  async function applySelected() {
-    if (selected === undefined || applying) return;
-    setApplying(true);
-    setNotice(undefined);
-    setError(undefined);
-    try {
+  function applySelected() {
+    if (selected === undefined) return;
+    const revision = detailRevision.current;
+    void apply(async () => {
       const next = await client().sandboxRunApply(selected);
-      if (next) {
-        setDetail({value: next});
-        setNotice('Sandbox patch applied to the workspace.');
-      } else {
-        setNotice('The sandbox patch was not applied.');
-      }
+      if (next && revision === detailRevision.current) detail.setValue(next);
+      setNotice(next ? 'Sandbox patch applied to the workspace.' : 'The sandbox patch was not applied.');
       await fetchSandbox('reload');
-    } catch (cause) {
-      setError(String(cause));
-    } finally {
-      setApplying(false);
-    }
-  }
-
-  function check() {
-    void run(async () => {
-      await fetchSandbox('recheck');
-      setNotice('Sandbox status checked.');
     });
   }
 
-  function save() {
-    if (!proposal) return;
-    const {settings, revision} = proposal;
-    void run(async () => {
-      if (!await client().sandboxSave({...settings, dockerImage: settings.dockerImage.trim()}, revision)) {
-        setNotice('Sandbox settings were not saved.');
-        return;
-      }
-      setNotice('Sandbox settings saved.');
+  if (!proposal) return <Card title="Sandbox">{snapshot.error ? <Alert>{snapshot.error}</Alert> : <Note>{sandboxEmptyText(null)}</Note>}</Card>;
+  const {settings, revision} = proposal;
+  const field = bindFields(settings, update => setEdit(current => ({
+    revision, settings: update(current?.settings ?? settings),
+  })), busy);
+  const save = () => run(async () => {
+    const saved = await client().sandboxSave({...settings, dockerImage: settings.dockerImage.trim()}, revision);
+    setNotice(saved ? 'Sandbox settings saved.' : 'Sandbox settings were not saved.');
+    if (saved) {
       await fetchSandbox('recheck');
       setEdit(undefined);
-    });
-  }
-
-  function addHost() {
-    if (!draft) return;
-    const alias = host.trim();
-    if (!alias || alias.length > 255 || /\s/u.test(alias) || alias.startsWith('-')) {
-      return setPathError('The host must be one alias without spaces');
     }
-    if (draft.sshHosts.includes(alias)) return setPathError('That host is already listed');
-    setPathError(undefined);
-    update({sshHosts: [...draft.sshHosts, alias]});
-    setHost('');
-  }
-
-  if (!draft) return <Card title="Sandbox">{snapshot.error ? <Alert>{snapshot.error}</Alert> : <Note>Checking which sandboxes this machine can run…</Note>}</Card>;
+  });
   return <Card title="Sandbox" actions={
-    <Button size="sm" variant="secondary" label="Check again" isDisabled={busy} onClick={check} />
+    <ToolButton variant="secondary" label="Check again" isDisabled={busy} onClick={() => void run(async () => {
+      await fetchSandbox('recheck');
+      setNotice('Sandbox status checked.');
+    })} />
   }>
-    {snapshot.error && <Alert>{snapshot.error}</Alert>}
-    <ul className="sandbox-providers" aria-label="Sandbox providers">{snapshot.value?.statuses.map(status => <li key={status.kind}>
-      <Stack direction="horizontal" hAlign="between" vAlign="center" wrap="wrap" gap={1}>
+    <Alert>{snapshot.error}</Alert>
+    <ul className="sandbox-providers" aria-label="Sandbox providers">{snapshot.value?.statuses.map(status => <VStack as="li" key={status.kind} gap={1}>
+      <HStack justify="between" align="center" wrap="wrap" gap={1}>
         <strong>{status.label}</strong>
         <Text type="supporting" color="inherit" className={toneClass(availabilityTone(status.availability))}>{availabilityLabel(status.availability)}</Text>
-      </Stack>
-      <Text type="supporting" color="secondary">{status.detail}</Text>
-    </li>)}</ul>
+      </HStack>
+      <Supporting>{status.detail}</Supporting>
+    </VStack>)}</ul>
     <Note>Provider checks do not boot guests or mount a checkout. Only local, top-level OMP sessions with Full access can use sandbox_task.</Note>
-    {snapshot.value?.isolationBackend === 'ovnfs'
-      ? <Note>Change isolation is a separate Git checkout, not OS containment. It tries ovnfs and stops without editing your original files if the mount fails. Direct workspace writes require isolation: false.</Note>
-      : <Note>Change isolation is a separate Git checkout, not OS containment. Install ovnfs on Linux or macOS to prefer a copy-on-write checkout. Direct workspace writes require isolation: false.</Note>}
-    <Text as="span" type="inherit" color="inherit" className="tools-field-label">Runs</Text>
+    <Note>
+      Change isolation is a separate Git checkout, not OS containment.
+      {snapshot.value?.isolationBackend === 'ovnfs'
+        ? ' It tries ovnfs and stops without editing your original files if the mount fails. '
+        : ' Install ovnfs on Linux or macOS to prefer a copy-on-write checkout. '}
+      Direct workspace writes require isolation: false.
+    </Note>
+    <Inline className="tools-field-label">Runs</Inline>
     {snapshot.value?.runs.length
       ? <ul className="tools-list">{snapshot.value.runs.map(run => <li key={run.run}>
           <button type="button" className="tools-plugin-row" aria-pressed={selected === run.run}
             onClick={() => setSelected(run.run)}>
             <strong>{run.label}</strong>
-            <Text as="span" type="inherit" color="inherit" className="tools-tone-muted">{sandboxRunSummary(run)}</Text>
-            <Text as="span" type="inherit" color="inherit">{run.task}</Text>
-            <Text as="span" type="inherit" color="inherit" className="tools-tone-muted">{run.isolated ? 'isolated checkout of' : 'direct writes in'} {run.workspace}</Text>
+            <Inline className="tools-tone-muted">{sandboxRunSummary(run)}</Inline>
+            <Inline>{run.task}</Inline>
+            <Inline className="tools-tone-muted">{run.isolated ? 'isolated checkout of' : 'direct writes in'} {run.workspace}</Inline>
           </button>
         </li>)}</ul>
       : <Note>{sandboxEmptyText(snapshot.value?.statuses ?? null)}</Note>}
-    {selected !== undefined && <Stack className="tools-audit" style={{display: 'grid'}}>
+    {selected !== undefined && <Grid className="tools-audit" gap={1}>
       {detail.value
-        ? <RunDetailCard detail={detail.value} applying={applying} onApply={() => void applySelected()} />
+        ? <RunDetailCard detail={detail.value} applying={applying} onApply={applySelected} />
         : detail.error ? <Alert>{detail.error}</Alert> : <Note>Loading the run…</Note>}
-    </Stack>}
-    <form className="tools-form" onSubmit={event => {
-      event.preventDefault();
-      save();
-    }}>
+    </Grid>}
+    <ToolForm onSubmit={save}>
       <Heading level={4}>Provider settings</Heading>
       <Note>Changes apply across the app. Start or reconnect your session after saving.</Note>
-      <label>Docker image
-        <input value={draft.dockerImage} maxLength={255} autoComplete="off" disabled={busy}
-          placeholder={snapshot.value?.defaultImage ?? 'image'}
-          onChange={event => update({dockerImage: event.currentTarget.value})} />
-      </label>
-      <Switch label="Give the container network access" value={draft.dockerNetwork} isDisabled={busy}
-        onChange={dockerNetwork => update({dockerNetwork})} />
+      <FormField {...field('dockerImage')} label="Docker image" placeholder={snapshot.value?.defaultImage ?? 'image'} />
+      <Switch {...field('dockerNetwork')} label="Give the container network access" />
       <Note>Docker needs a local Linux daemon, a compatible image already on the machine, and the sandbox stub.</Note>
-      <Text as="span" type="inherit" color="inherit" className="tools-field-label">Virtual machines</Text>
+      <Inline className="tools-field-label">Virtual machines</Inline>
       <Note>Use trusted guest files and absolute paths. The Linux guest must run the sandbox stub on its first serial port. Firecracker requires KVM; desktop virtual machines run without network access.</Note>
       {GUEST_FIELDS.map(([key, label]) => <TextInput key={key} htmlName={key} label={label} width="100%"
-        value={draft[key]} isDisabled={busy} autoComplete="off"
-        onChange={value => update({[key]: value})} />)}
-      <Text as="span" type="inherit" color="inherit" className="tools-field-label">Saved SSH hosts</Text>
+        autoComplete="off" {...field(key)} />)}
+      <Inline className="tools-field-label">Saved SSH hosts</Inline>
       <Note>These aliases are saved in your configuration. Desktop sessions cannot run sandbox workers over SSH.</Note>
-      {draft.sshHosts.length === 0 ? <Note>No SSH hosts saved for sandbox runs.</Note> : <ul className="tools-chips">{draft.sshHosts.map(alias =>
-        <li key={alias}><Text as="span" type="inherit" color="inherit">{alias}</Text><Button size="sm" variant="ghost" label="Remove" aria-label={`Remove ${alias}`} isDisabled={busy}
-          onClick={() => update({sshHosts: draft.sshHosts.filter(item => item !== alias)})} /></li>)}</ul>}
-      <Stack direction="horizontal" className="tools-inline" wrap="wrap" width="100%">
-        <input aria-label="SSH host alias" value={host} maxLength={255} autoComplete="off" disabled={busy} placeholder="build"
-          onChange={event => setHost(event.currentTarget.value)}
-          onKeyDown={event => {
-            if (event.key !== 'Enter') return;
-            event.preventDefault();
-            addHost();
-          }} />
-        <Button type="button" size="sm" variant="secondary" label="Add host" isDisabled={busy || !host.trim()} onClick={addHost} />
-      </Stack>
-      {pathError && <Alert>{pathError}</Alert>}
-      <Stack direction="horizontal" className="tools-actions" wrap="wrap">
-        <Button type="submit" size="sm" variant="primary" label="Save sandbox settings" isDisabled={busy} />
-        <Button type="button" size="sm" variant="ghost" label="Discard changes" isDisabled={busy} onClick={() => void run(async () => {
+      <Chips {...field('sshHosts')} input={host} setInput={setHost} onError={setPathError} />
+      <Alert>{pathError}</Alert>
+      <ActionPair label="Save sandbox settings" cancelLabel="Discard changes" size="sm" busy={busy}
+        onCancel={() => void run(async () => {
           setEdit(undefined);
           await fetchSandbox('reload');
         })} />
-      </Stack>
-      {notice && <p role="status">{notice}</p>}
-      {error && <Alert>{error}</Alert>}
-    </form>
+      <Feedback notice={notice} error={error} />
+    </ToolForm>
   </Card>;
 }
 
-function BuiltinSection({groups, query, onToggle, busy, detached}: {
-  groups: ToolsSnapshot['groups']; query: string; onToggle: (tools: ToolId[], enabled: boolean) => void; busy: boolean; detached: boolean;
+function BuiltinSection({groups, query, detached, ...controls}: ToolControls & {
+  groups: ToolsSnapshot['groups']; query: string; detached: boolean;
 }) {
   const [closed, setClosed] = useState<Record<string, boolean>>({});
   const shown = shownGroups(groups, query);
   if (shown.length === 0) return <Note>No built in tool matches the filter.</Note>;
-  return <Stack className="tools-grid" style={{display: 'grid'}}>
+  return <CardGrid>
     {shown.map(group => <Card key={group.key} title={group.title} actions={group.tools.length > 0 &&
-      <Button size="sm" variant="ghost" label={closed[group.key] ? 'Show tools' : 'Hide tools'} aria-expanded={!closed[group.key]}
+      <ToolButton label={closed[group.key] ? 'Show tools' : 'Hide tools'} aria-expanded={!closed[group.key]}
         onClick={() => setClosed(current => ({...current, [group.key]: !current[group.key]}))} />}>
       {group.note && <Note>{group.note}</Note>}
-      {!closed[group.key] && <ToolRows tools={group.tools} onToggle={onToggle} busy={busy} />}
+      {!closed[group.key] && <ToolRows tools={group.tools} {...controls} />}
     </Card>)}
     <SandboxPanel detached={detached} />
-  </Stack>;
+  </CardGrid>;
 }
 
 function useAddForm<T extends HostForm | ServerForm>(
@@ -423,357 +399,295 @@ function useAddForm<T extends HostForm | ServerForm>(
   const [errors, setErrors] = useState<Record<string, string>>({});
   const {busy, error, notice, setNotice, change} = useToolChange();
 
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    void change(async () => {
-      setErrors({});
-      const result = await add(form);
-      if (result === null) {
-        setNotice('Server not added.');
-        return 'unchanged';
-      }
-      if (result.errors) {
-        setErrors(result.errors);
-        return 'unchanged';
-      }
+  const submit = () => change(async () => {
+    setErrors({});
+    const result = await add(form);
+    if (!result) setNotice('Server not added.');
+    else if (result.errors) setErrors(result.errors);
+    else {
       setNotice(result.notice ?? success(form));
-      onAdded?.();
-    });
-  }
+      return onAdded?.();
+    }
+    return 'unchanged';
+  });
 
-  function field<K extends keyof T>(key: K, value: T[K]) {
-    setForm(current => ({...current, [key]: value}));
-  }
-  return {form, field, errors, busy, error, notice, submit};
+  return {form, field: bindFields(form, setForm, busy, errors), busy, error, notice, submit};
 }
 
-function AddServer({onClose}: {onClose: () => void}) {
-  const {form, field, errors, busy, error, notice, submit} = useAddForm<ServerForm>(
-    {name: '', http: false, command: '', url: ''}, client().toolsAddServer, () => 'Server added.', onClose,
-  );
-  return <Card title="Add MCP server" actions={<Button size="sm" variant="ghost" label="Close" isDisabled={busy} onClick={onClose} />}>
-    <form className="tools-form" onSubmit={submit}>
-      <label>Name
-        <input value={form.name} maxLength={255} autoComplete="off" disabled={busy} placeholder="my-server"
-          onChange={event => field('name', event.currentTarget.value)} />
-        {errors.name && <Alert>{errors.name}</Alert>}
-      </label>
-      <SegmentedControl value={form.http ? 'http' : 'stdio'} onChange={value => field('http', value === 'http')}
-        label="Server transport" size="sm" isDisabled={busy}>
-        <SegmentedControlItem value="stdio" label="stdio" />
-        <SegmentedControlItem value="http" label="HTTP" />
-      </SegmentedControl>
-      {form.http ? <label>URL
-        <input value={form.url} maxLength={4096} autoComplete="off" disabled={busy} placeholder="https://host/mcp"
-          onChange={event => field('url', event.currentTarget.value)} />
-        {errors.url && <Alert>{errors.url}</Alert>}
-      </label> : <label>Command
-        <input value={form.command} maxLength={16 * 1024} autoComplete="off" disabled={busy} placeholder="npx -y @scope/server"
-          onChange={event => field('command', event.currentTarget.value)} />
-        {errors.command && <Alert>{errors.command}</Alert>}
-      </label>}
-      <Text type="supporting" color="secondary">Only add commands and URLs you trust. A stdio server runs a local program whenever it starts.</Text>
-      <Stack direction="horizontal" className="tools-actions">
-        <Button type="submit" variant="primary" label={form.http ? 'Add server' : 'Add and start server'} isDisabled={busy || !form.name.trim()} />
-        <Button type="button" variant="ghost" label="Cancel" isDisabled={busy} onClick={onClose} />
-      </Stack>
-      {notice && <p role="status">{notice}</p>}
-      {error && <Alert>{error}</Alert>}
-    </form>
+function ActionPair({label, cancelLabel = 'Cancel', busy, isDisabled, onAction, onCancel, size}: {
+  label: string; cancelLabel?: string; busy?: boolean; isDisabled?: boolean; size?: 'sm';
+  onAction?: () => void; onCancel: () => void;
+}) {
+  return <Actions>
+    <Button type={onAction ? 'button' : 'submit'} size={size} variant="primary" label={label} isDisabled={busy || isDisabled} onClick={onAction} />
+    <Button size={size} variant="ghost" label={cancelLabel} isDisabled={busy} onClick={onCancel} />
+  </Actions>;
+}
+
+function ToolForm({onSubmit, children}: {onSubmit: () => void; children: ReactNode}) {
+  return <form className="tools-form" onSubmit={event => {
+    event.preventDefault();
+    onSubmit();
+  }}>{children}</form>;
+}
+
+function FormField({label, value, maxLength = 255, placeholder, isDisabled, onChange, error, autoFocus}: {
+  label: string; value: string; maxLength?: number; placeholder: string;
+  isDisabled?: boolean; onChange: (value: string) => void; error?: string; autoFocus?: boolean;
+}) {
+  return <label>{label}
+    <input autoFocus={autoFocus} value={value} maxLength={maxLength} autoComplete="off" disabled={isDisabled} placeholder={placeholder}
+      onChange={event => onChange(event.currentTarget.value)} />
+    <Alert>{error}</Alert>
+  </label>;
+}
+
+function AddForm({title, submitLabel, canSubmit, busy, submit, onClose, notice, error, children}: {
+  title: string; submitLabel: string; canSubmit: boolean; busy: boolean; submit: () => void;
+  onClose: () => void; notice?: string; error?: string; children: ReactNode;
+}) {
+  return <Card title={title} actions={<ToolButton label="Close" isDisabled={busy} onClick={onClose} />}>
+    <ToolForm onSubmit={submit}>
+      {children}
+      <ActionPair label={submitLabel} busy={busy} isDisabled={!canSubmit} onCancel={onClose} />
+      <Feedback notice={notice} error={error} />
+    </ToolForm>
   </Card>;
 }
 
+function AddServer({onClose}: {onClose: () => void}) {
+  const {form, field, ...state} = useAddForm<ServerForm>(
+    {name: '', http: false, command: '', url: ''}, client().toolsAddServer, () => 'Server added.', onClose,
+  );
+  const http = field('http');
+  return <AddForm {...state} title="Add MCP server" onClose={onClose} canSubmit={!!form.name.trim()}
+    submitLabel={http.value ? 'Add server' : 'Add and start server'}>
+    <FormField {...field('name')} label="Name" placeholder="my-server" />
+    <SegmentedControl value={http.value ? 'http' : 'stdio'} onChange={value => http.onChange(value === 'http')}
+      label="Server transport" size="sm" isDisabled={http.isDisabled}>
+      <SegmentedControlItem value="stdio" label="stdio" />
+      <SegmentedControlItem value="http" label="HTTP" />
+    </SegmentedControl>
+    {http.value
+      ? <FormField {...field('url')} label="URL" maxLength={4096} placeholder="https://host/mcp" />
+      : <FormField {...field('command')} label="Command" maxLength={16 * 1024} placeholder="npx -y @scope/server" />}
+    <Supporting>Only add commands and URLs you trust. A stdio server runs a local program whenever it starts.</Supporting>
+  </AddForm>;
+}
+
 function ImportPanel({project, onClose}: {project: string; onClose: () => void}) {
-  const [scan, setScan] = useState<Load<ImportScan>>({});
   const [picked, setPicked] = useState<Set<number>>(new Set());
   const [results, setResults] = useState<Record<number, ImportResult>>({});
   const {busy, error, change} = useToolChange();
 
-  useEffect(() => {
-    let active = true;
-    void client().toolsImportScan(project).then(next => {
-      if (!active) return;
-      setScan({value: next});
-      setPicked(new Set(next.entries.filter(entry => !entry.exists).map(entry => entry.index)));
-    }, cause => {
-      if (active) setScan({error: String(cause)});
-    });
-    return () => { active = false; };
-  }, [project]);
+  const scan = useDomainResource(useCallback(async (isCurrent: () => boolean) => {
+    const next = await client().toolsImportScan(project);
+    if (isCurrent()) setPicked(new Set(next.entries.filter(entry => !entry.exists).map(entry => entry.index)));
+    return next;
+  }, [project]));
 
-  function submit() {
-    const source = scan.value;
-    if (!source || picked.size === 0) return;
-    void change(async () => {
-      const rows = await client().toolsImportSubmit(source.scan, [...picked]);
-      const next: Record<number, ImportResult> = {};
-      for (const row of rows) next[row.index] = row;
-      setResults(next);
-    });
-  }
+  const {value: source} = scan;
+  const submit = () => source && picked.size > 0 && change(async () => {
+    const rows = await client().toolsImportSubmit(source.scan, [...picked]);
+    setResults(Object.fromEntries(rows.map(row => [row.index, row])));
+  });
 
   function outcome(entry: ImportRow): ReactNode {
     const result = results[entry.index];
     if (result) {
-      if (result.outcome === 'imported') return <Text type="supporting" className={toneClass('ok')}>{result.detail || 'imported'}</Text>;
-      if (result.outcome === 'duplicate') return <Text type="supporting" className={toneClass('warn')}>skipped: already registered as {result.detail}</Text>;
-      return <Text type="supporting" className={toneClass('danger')}>failed: {result.detail}</Text>;
+      if (result.outcome === 'imported') return <Supporting tone="ok">{result.detail || 'imported'}</Supporting>;
+      if (result.outcome === 'duplicate') return <Supporting tone="warn">skipped: already registered as {result.detail}</Supporting>;
+      return <Supporting tone="danger">failed: {result.detail}</Supporting>;
     }
-    return entry.exists ? <Text type="supporting" className={toneClass('warn')}>already registered</Text> : null;
+    return entry.exists ? <Supporting tone="warn">already registered</Supporting> : null;
   }
 
-  return <Card title="Import from .claude, .cursor, .codex" actions={<Button size="sm" variant="ghost" label="Close" onClick={onClose} />}>
-    {scan.error && <Alert>{scan.error}</Alert>}
-    {!scan.value && !scan.error && <Note>Scanning…</Note>}
-    {scan.value && <>
-      {scan.value.entries.length === 0 && <Note>No server configs found</Note>}
-      <ul className="tools-list">{scan.value.entries.map(entry => <li key={entry.index}>
+  return <Card title="Import from .claude, .cursor, .codex" actions={<ToolButton label="Close" onClick={onClose} />}>
+    <Alert>{scan.error}</Alert>
+    {!source && !scan.error && <Note>Scanning…</Note>}
+    {source && <>
+      {source.entries.length === 0 && <Note>No server configs found</Note>}
+      <ul className="tools-list">{source.entries.map(entry => <li key={entry.index}>
         <CheckboxInput label={entry.name} size="sm" value={picked.has(entry.index)} isDisabled={busy}
           onChange={checked => setPicked(current => {
             const next = new Set(current);
             if (checked) next.add(entry.index); else next.delete(entry.index);
             return next;
           })} />
-        <Text type="supporting" color="secondary">{entry.app} · {entry.file}</Text>
+        <Supporting>{entry.app} · {entry.file}</Supporting>
         {outcome(entry)}
       </li>)}</ul>
-      {scan.value.errors.map(note => <Text key={note} type="supporting" className={toneClass('warn')}>{note}</Text>)}
-      <Text type="supporting" color="secondary">Imported servers start disabled. Open MCP servers and press Start on one to confirm before its local program runs.</Text>
-      <Stack direction="horizontal" className="tools-actions">
-        <Button variant="primary" label="Import selected" isDisabled={busy || picked.size === 0} onClick={submit} />
-        <Button variant="ghost" label="Cancel" isDisabled={busy} onClick={onClose} />
-      </Stack>
+      {source.errors.map(note => <Supporting key={note} tone="warn">{note}</Supporting>)}
+      <Supporting>Imported servers start disabled. Open MCP servers and press Start on one to confirm before its local program runs.</Supporting>
+      <ActionPair label="Import selected" busy={busy} isDisabled={!picked.size} onAction={submit} onCancel={onClose} />
     </>}
-    {error && <Alert>{error}</Alert>}
+    <Alert>{error}</Alert>
   </Card>;
 }
 
-function ServerCard({server, busy, onToggle, onAction}: {
-  server: ServerRow; busy: boolean;
-  onToggle: (tools: ToolId[], enabled: boolean) => void; onAction: (name: string, action: ServerAction) => void;
-}) {
+const SERVER_ACTIONS: [ServerAction, string, ServerRow['status']?][] = [
+  ['start', 'Start', 'running'],
+  ['stop', 'Stop', 'stopped'],
+  ['restart', 'Restart'],
+  ['remove', 'Remove'],
+];
+
+type ServerControls = ToolControls & {onAction: (name: string, action: ServerAction) => void};
+
+function ServerCard({server, busy, onToggle, onAction}: ServerControls & {server: ServerRow}) {
   const status = serverStatus(server);
-  const state = server.tools.every(tool => tool.enabled) ? 'on' : server.tools.some(tool => tool.enabled) ? 'mixed' : 'off';
+  const state = serverToolState(server);
   const kind = server.hosted ? 'app' : server.surface ? 'surface' : '';
   return <Card title={server.name} count={server.tools.length}>
-    <Stack direction="horizontal" className="tools-row-meta">
-      <Text type="supporting" className={toneClass(status.tone)}>{status.label}</Text>
-      {server.transport && <Text type="supporting" color="secondary" className="tools-mono">{server.transport}</Text>}
-      {kind && <Text type="supporting" className={toneClass('muted')}>{kind}</Text>}
-      {server.tools.length > 0 && <Button size="sm" variant="ghost" label={`Tools: ${state}`} isDisabled={busy}
+    <HStack gap={2} align="center" wrap="wrap">
+      <Supporting tone={status.tone}>{status.label}</Supporting>
+      {server.transport && <Supporting className="tools-mono">{server.transport}</Supporting>}
+      {kind && <Supporting tone="muted">{kind}</Supporting>}
+      {server.tools.length > 0 && <ToolButton label={`Tools: ${state}`} isDisabled={busy}
         onClick={() => onToggle(server.tools.map(tool => ({server: server.name, tool: tool.name})), state !== 'on')} />}
-      {!server.hosted && <Stack direction="horizontal" className="tools-actions">
-        <Button size="sm" variant="secondary" label="Start" isDisabled={busy || server.status === 'running'} onClick={() => onAction(server.name, 'start')} />
-        <Button size="sm" variant="secondary" label="Stop" isDisabled={busy || server.status === 'stopped'} onClick={() => onAction(server.name, 'stop')} />
-        <Button size="sm" variant="secondary" label="Restart" isDisabled={busy} onClick={() => onAction(server.name, 'restart')} />
-        <Button size="sm" variant="ghost" label="Remove" isDisabled={busy} onClick={() => onAction(server.name, 'remove')} />
-      </Stack>}
-    </Stack>
+      {!server.hosted && <Actions>
+        {SERVER_ACTIONS.map(([action, label, disabledStatus]) => <ToolButton
+          key={action} label={label} variant={action === 'remove' ? 'ghost' : 'secondary'}
+          isDisabled={busy || server.status === disabledStatus} onClick={() => onAction(server.name, action)} />)}
+      </Actions>}
+    </HStack>
     {server.note && <Note>{server.note}</Note>}
-    {server.error && <Alert>{server.error}</Alert>}
-    <ServerTools server={server} onToggle={onToggle} busy={busy} />
+    <Alert>{server.error}</Alert>
+    <ToolRows server={server.name} tools={server.tools} onToggle={onToggle} busy={busy} />
   </Card>;
 }
 
-function ServersSection({servers, serversError, project, query, busy, onToggle, onAction}: {
-  servers: ServerRow[]; serversError: string | null; project: string; query: string; busy: boolean;
-  onToggle: (tools: ToolId[], enabled: boolean) => void;
-  onAction: (name: string, action: ServerAction) => void;
+function ServersSection({servers, serversError, project, query, ...controls}: ServerControls & {
+  servers: ServerRow[]; serversError: string | null; project: string; query: string;
 }) {
-  const [adding, setAdding] = useState(false);
-  const [importing, setImporting] = useState(false);
+  type Panel = {kind: 'add' | 'import'};
+  const [panel, setPanel] = useState<Panel>();
+  const open = (kind: Panel['kind']) => setPanel(current => current?.kind === kind ? current : {kind});
+  const close = () => setPanel(current => current === panel ? undefined : current);
   const shown = shownServers(servers, query);
   return <>
-    <Stack direction="horizontal" className="tools-toolbar">
-      <Button size="sm" variant="secondary" label="Add server" onClick={() => {setImporting(false); setAdding(true);}} />
-      <Button size="sm" variant="secondary" label="Import" onClick={() => {setAdding(false); setImporting(true);}} />
-    </Stack>
-    {serversError && <Alert>{serversError}</Alert>}
-    {adding && <AddServer onClose={() => setAdding(false)} />}
-    {importing && <ImportPanel project={project} onClose={() => setImporting(false)} />}
+    <Toolbar>
+      <ToolButton variant="secondary" label="Add server" onClick={() => open('add')} />
+      <ToolButton variant="secondary" label="Import" onClick={() => open('import')} />
+    </Toolbar>
+    <Alert>{serversError}</Alert>
+    {panel?.kind === 'add' && <AddServer onClose={close} />}
+    {panel?.kind === 'import' && <ImportPanel project={project} onClose={close} />}
     {shown.length === 0 && !serversError ? <Note>{query.trim() ? 'No server matches the filter' : 'No MCP servers'}</Note>
-      : <Stack className="tools-grid" style={{display: 'grid'}}>{shown.map(({server}) => <ServerCard key={server.name} server={server}
-        busy={busy} onToggle={onToggle} onAction={onAction} />)}</Stack>}
+      : <CardGrid>{shown.map(({server}) => <ServerCard key={server.name} server={server} {...controls} />)}</CardGrid>}
   </>;
 }
 
-interface HostDraft extends HostLimits {input: string}
+const LIMIT_SWITCHES = [
+  ['readOnly', 'Read only'],
+  ['commands', 'Commands allowed'],
+  ['autoApprove', 'Run writes and commands without asking'],
+] as const;
 
-function HostCard({host, query, busy}: {host: RemoteHostRow; query: string; busy: boolean}) {
-  const [limits, setLimits] = useState<HostDraft>();
-  const [audit, setAudit] = useState<Load<AuditRow[]>>();
+function HostCard({host, visible, busy}: {host: RemoteHostRow; visible: boolean; busy: boolean}) {
+  const [limits, setLimits] = useState<HostLimits>();
+  const [input, setInput] = useState('');
+  const [auditRequest, setAuditRequest] = useState(0);
+  const readAudit = useCallback(() => client().toolsAudit(host.alias), [host.alias, auditRequest]);
+  const audit = useDomainResource(auditRequest ? readAudit : null);
   const {busy: working, error, notice, setError, setNotice, change} = useToolChange();
 
-  if (!hit(query, host.alias, host.host, host.user)) return null;
+  if (!visible) return null;
 
-  function save() {
-    if (!limits) return;
-    void change(async () => {
-      const next = await client().toolsSaveLimits(host.alias, {
-        readOnly: limits.readOnly, commands: limits.commands, autoApprove: limits.autoApprove, allowedPaths: limits.allowedPaths,
-      });
-      if (next.status === 'canceled') {
-        setNotice('Limits were not changed.');
-        return 'unchanged';
-      }
-      setNotice(next.notice ? `Saved ${host.alias}. ${next.notice}` : `Saved ${host.alias}.`);
-      setLimits(undefined);
-    });
-  }
-
-  async function loadAudit() {
-    setAudit({});
-    try {
-      setAudit({value: await client().toolsAudit(host.alias)});
-    } catch (cause) {
-      setAudit({error: String(cause)});
+  const save = () => limits && change(async () => {
+    const next = await client().toolsSaveLimits(host.alias, limits);
+    if (next.status === 'canceled') {
+      setNotice('Limits were not changed.');
+      return 'unchanged';
     }
-  }
+    setNotice(`Saved ${host.alias}.${next.notice ? ' ' + next.notice : ''}`);
+    setLimits(undefined);
+  });
 
-  function editLimits(change: Partial<HostLimits>) {
-    if (limits) setLimits({...limits, ...change});
-  }
-
+  const field = limits && bindFields(limits, edit => setLimits(current => current && edit(current)), working);
   return <Card title={host.alias} actions={<>
-    <Button size="sm" variant="secondary" label="Limits" isDisabled={busy || working}
-      onClick={() => setLimits(limits ? undefined : {readOnly: host.readOnly, commands: host.commands, autoApprove: host.autoApprove, allowedPaths: host.allowedPaths, input: ''})} />
-    <Button size="sm" variant="ghost" label="Audit log" isDisabled={busy || working} onClick={() => void loadAudit()} />
-    <Button size="sm" variant="ghost" label="Remove" isDisabled={busy || working} onClick={() => void change(() => client().toolsRemoveHost(host.alias))} />
+    <ToolButton variant="secondary" label="Limits" isDisabled={busy || working}
+      onClick={() => {
+        const {readOnly, commands, autoApprove, allowedPaths} = host;
+        setLimits(limits ? undefined : {readOnly, commands, autoApprove, allowedPaths});
+        setInput('');
+      }} />
+    <ToolButton label="Audit log" isDisabled={busy || working} onClick={() => setAuditRequest(n => n + 1)} />
+    <ToolButton label="Remove" isDisabled={busy || working} onClick={() => void change(() => client().toolsRemoveHost(host.alias))} />
   </>}>
-    <Text type="supporting" color="secondary" className="tools-mono">{hostTarget(host)}</Text>
-    <Text type="supporting" color="secondary">{hostSummary(host)}</Text>
-    {limits && <form className="tools-form" onSubmit={event => {event.preventDefault(); void save();}}>
-      <Switch label="Read only" value={limits.readOnly} isDisabled={working}
-        onChange={readOnly => editLimits({readOnly})} />
-      <Switch label="Commands allowed" value={limits.commands} isDisabled={working}
-        onChange={commands => editLimits({commands})} />
-      <Switch label="Run writes and commands without asking" value={limits.autoApprove} isDisabled={working}
-        onChange={autoApprove => editLimits({autoApprove})} />
-      <Text as="span" type="inherit" color="inherit" className="tools-field-label">Allowed paths</Text>
-      {limits.allowedPaths.length === 0 ? <Note>No paths allowed.</Note> : <ul className="tools-chips">
-        {limits.allowedPaths.map(path => <li key={path}><Text as="span" type="inherit" color="inherit" className="tools-mono">{path}</Text>
-          <Button size="sm" variant="ghost" label={`Remove ${path}`} isDisabled={working}
-            onClick={() => editLimits({allowedPaths: limits.allowedPaths.filter(item => item !== path)})} />
-        </li>)}
-      </ul>}
-      <Stack direction="horizontal" className="tools-inline">
-        <input aria-label="Allowed path" value={limits.input} maxLength={1024} autoComplete="off" disabled={working}
-          placeholder="/srv/app"
-          onChange={event => setLimits({...limits, input: event.currentTarget.value})} />
-        <Button type="button" size="sm" variant="secondary" label="Add path" isDisabled={working || !limits.input.trim()}
-          onClick={() => {
-            const next = addAllowedPath(limits.allowedPaths, limits.input);
-            if ('error' in next) return setError(next.error);
-            setError(undefined);
-            setLimits({...limits, allowedPaths: next.paths, input: ''});
-          }} />
-      </Stack>
-      <Stack direction="horizontal" className="tools-actions">
-        <Button type="submit" variant="primary" label="Save limits" isDisabled={working} />
-        <Button type="button" variant="ghost" label="Cancel" isDisabled={working} onClick={() => {setLimits(undefined); setError(undefined);}} />
-      </Stack>
-    </form>}
-    {audit && <Stack className="tools-audit" style={{display: 'grid'}}>
+    <Supporting className="tools-mono">{hostTarget(host)}</Supporting>
+    <Supporting>{hostSummary(host)}</Supporting>
+    {field && <ToolForm onSubmit={save}>
+      {LIMIT_SWITCHES.map(([key, label]) => <Switch key={key} label={label} {...field(key)} />)}
+      <Inline className="tools-field-label">Allowed paths</Inline>
+      <Chips paths {...field('allowedPaths')} input={input} setInput={setInput} onError={setError} />
+      <ActionPair label="Save limits" busy={working} onCancel={() => {setLimits(undefined); setError(undefined);}} />
+    </ToolForm>}
+    {auditRequest > 0 && <Grid className="tools-audit" gap={1}>
       <Heading level={4}>Audit log</Heading>
-      {audit.error && <Alert>{audit.error}</Alert>}
+      <Alert>{audit.error}</Alert>
       {!audit.value && !audit.error && <Note>Reading the audit log…</Note>}
       {audit.value?.length === 0 && <Note>No entries</Note>}
       {audit.value && audit.value.length > 0 && <ul className="tools-list">{audit.value.map(row => <li key={row.id}>
-        <Text type="supporting" color="secondary">{utc(row.atMs)} · {row.action} · {row.target}</Text>
-        <Text type="supporting" className={toneClass(row.outcome === 'ok' ? 'ok' : 'danger')}>{row.outcome}{row.detail ? `: ${row.detail}` : ''}</Text>
-        <Text type="supporting" color="secondary">{row.sessionId}</Text>
+        <Supporting>{utc(row.atMs)} · {row.action} · {row.target}</Supporting>
+        <Supporting tone={row.outcome === 'ok' ? 'ok' : 'danger'}>{row.outcome}{row.detail ? `: ${row.detail}` : ''}</Supporting>
+        <Supporting>{row.sessionId}</Supporting>
       </li>)}</ul>}
-      <Button size="sm" variant="ghost" label="Close" onClick={() => setAudit(undefined)} />
-    </Stack>}
-    {notice && <p role="status">{notice}</p>}
-    {error && <Alert>{error}</Alert>}
+      <ToolButton label="Close" onClick={() => setAuditRequest(0)} />
+    </Grid>}
+    <Feedback notice={notice} error={error} />
   </Card>;
 }
 
 function AddHost({onClose}: {onClose: () => void}) {
-  const {form, field, errors, busy, error, notice, submit} = useAddForm<HostForm>(
+  const {form, field, ...state} = useAddForm<HostForm>(
     {alias: '', hostname: '', user: '', port: ''}, client().toolsAddHost, form => `Added ${form.alias.trim()}.`,
   );
-  return <Card title="Add remote host" actions={<Button size="sm" variant="ghost" label="Close" isDisabled={busy} onClick={onClose} />}>
-    <form className="tools-form" onSubmit={submit}>
-      <label>Alias
-        <input value={form.alias} maxLength={255} autoComplete="off" disabled={busy} placeholder="build"
-          onChange={event => field('alias', event.currentTarget.value)} />
-        {errors.alias && <Alert>{errors.alias}</Alert>}
-      </label>
-      <label>Hostname
-        <input value={form.hostname} maxLength={255} autoComplete="off" disabled={busy} placeholder="build.internal"
-          onChange={event => field('hostname', event.currentTarget.value)} />
-        {errors.hostname && <Alert>{errors.hostname}</Alert>}
-      </label>
-      <label>User
-        <input value={form.user} maxLength={255} autoComplete="off" disabled={busy} placeholder="optional"
-          onChange={event => field('user', event.currentTarget.value)} />
-        {errors.user && <Alert>{errors.user}</Alert>}
-      </label>
-      <label>Port
-        <input value={form.port} maxLength={16} autoComplete="off" disabled={busy} placeholder="optional"
-          onChange={event => field('port', event.currentTarget.value)} />
-        {errors.port && <Alert>{errors.port}</Alert>}
-      </label>
-      <Text type="supporting" color="secondary">New hosts start read only and keep their paths empty until you open their limits.</Text>
-      <Stack direction="horizontal" className="tools-actions">
-        <Button type="submit" variant="primary" label="Add host" isDisabled={busy || !form.alias.trim() || !form.hostname.trim()} />
-        <Button type="button" variant="ghost" label="Cancel" isDisabled={busy} onClick={onClose} />
-      </Stack>
-      {notice && <p role="status">{notice}</p>}
-      {error && <Alert>{error}</Alert>}
-    </form>
-  </Card>;
+  return <AddForm {...state} title="Add remote host" onClose={onClose} submitLabel="Add host"
+    canSubmit={!!form.alias.trim() && !!form.hostname.trim()}>
+    <FormField {...field('alias')} label="Alias" placeholder="build" />
+    <FormField {...field('hostname')} label="Hostname" placeholder="build.internal" />
+    <FormField {...field('user')} label="User" placeholder="optional" />
+    <FormField {...field('port')} label="Port" maxLength={16} placeholder="optional" />
+    <Supporting>New hosts start read only and keep their paths empty until you open their limits.</Supporting>
+  </AddForm>;
 }
 
 function HostsSection({hosts, query, busy}: {hosts: RemoteHostRow[]; query: string; busy: boolean}) {
   const [adding, setAdding] = useState(false);
   const {busy: working, error, notice, setNotice, change} = useToolChange();
 
-  function importHosts() {
-    void change(async () => {
-      const next = await client().toolsImportSshHosts();
-      setNotice(next ?? 'No new hosts in ~/.ssh/config.');
-    });
-  }
-
-  const shown = hosts.filter(host => hit(query, host.alias, host.host, host.user));
+  const matches = hosts.map(host => hit(query, host.alias, host.host, host.user));
   return <>
-    <Stack direction="horizontal" className="tools-toolbar">
-      <Button size="sm" variant="secondary" label="Import from ssh config" isDisabled={working} onClick={importHosts} />
-      <Button size="sm" variant="secondary" label="Add host" onClick={() => setAdding(!adding)} />
-    </Stack>
+    <Toolbar>
+      <ToolButton variant="secondary" label="Import from ssh config" isDisabled={working} onClick={() => void change(async () => {
+        setNotice(await client().toolsImportSshHosts() ?? 'No new hosts in ~/.ssh/config.');
+      })} />
+      <ToolButton variant="secondary" label="Add host" onClick={() => setAdding(!adding)} />
+    </Toolbar>
     {adding && <AddHost onClose={() => setAdding(false)} />}
-    {notice && <p role="status">{notice}</p>}
-    {error && <Alert>{error}</Alert>}
-    {shown.length === 0 ? <Note>{query.trim() ? 'No remote host matches the filter' : 'No remote hosts'}</Note>
-      : <Stack className="tools-grid" style={{display: 'grid'}}>{hosts.map(host => <HostCard key={host.alias} host={host} query={query}
-        busy={busy || working} />)}</Stack>}
+    <Feedback notice={notice} error={error} />
+    {!matches.includes(true) ? <Note>{query.trim() ? 'No remote host matches the filter' : 'No remote hosts'}</Note>
+      : <CardGrid>{hosts.map((host, index) => <HostCard key={host.alias} host={host} visible={matches[index]}
+        busy={busy || working} />)}</CardGrid>}
   </>;
 }
 
 function HostPrompts({prompts, busy}: {prompts: HostPrompt[]; busy: boolean}) {
   const {busy: working, error, change} = useToolChange();
 
-  function answer(prompt: HostPrompt, value: 'Trust' | 'Reject') {
-    void change(() => client().toolsAnswerHostPrompt(prompt.id, value));
-  }
+  const answer = (prompt: HostPrompt, value: 'Trust' | 'Reject') => change(() => client().toolsAnswerHostPrompt(prompt.id, value));
 
   return <>
     <Card title="SSH host keys">
       <Note>These connections are waiting for you. A tool approval still appears in its own session.</Note>
-      {error && <Alert>{error}</Alert>}
+      <Alert>{error}</Alert>
     </Card>
-    <Stack className="tools-grid" style={{display: 'grid'}}>{prompts.map(prompt => <Card key={prompt.id} title={prompt.title}>
-      <Text type="supporting" color="secondary" className="tools-code">{prompt.body}</Text>
-      <Stack direction="horizontal" className="tools-actions">
-        <Button size="sm" variant="primary" label="Trust key" isDisabled={busy || working}
-          onClick={() => answer(prompt, 'Trust')} />
-        <Button size="sm" variant="ghost" label="Reject" isDisabled={busy || working}
-          onClick={() => answer(prompt, 'Reject')} />
-      </Stack>
-    </Card>)}</Stack>
+    <CardGrid>{prompts.map(prompt => <Card key={prompt.id} title={prompt.title}>
+      <Supporting className="tools-code">{prompt.body}</Supporting>
+      <ActionPair label="Trust key" cancelLabel="Reject" size="sm" busy={busy || working}
+        onAction={() => answer(prompt, 'Trust')} onCancel={() => answer(prompt, 'Reject')} />
+    </Card>)}</CardGrid>
   </>;
 }
 
@@ -783,16 +697,12 @@ function PeersSection({snapshot, query}: {snapshot: ToolsSnapshot; query: string
   const servers = shownServers(snapshot.servers, query);
   const matrix = peerMatrix(snapshot.peers, builtin, servers, filter);
   return <Card title="Tools each peer's grant allows">
-    {snapshot.peersError && <Alert>{snapshot.peersError}</Alert>}
-    <Stack direction="horizontal" className="tools-inline">
-      <label>Peer
-        <select value={filter ?? ''} onChange={event => setFilter(event.currentTarget.value || null)}>
-          <option value="">All peers</option>
-          {snapshot.peers.map(peer => <option key={peer.key} value={peer.key}>{peer.name}</option>)}
-        </select>
-      </label>
-    </Stack>
-    {matrix.peers.length === 0 ? <Note>No peers</Note> : <Stack className="tools-table-wrap">
+    <Alert>{snapshot.peersError}</Alert>
+    <HStack className="tools-inline" gap={2} align="end" wrap="wrap">
+      <Choice label="Peer" value={filter} onChange={setFilter}
+        options={[[null, 'All peers'], ...snapshot.peers.map((peer): [string, string] => [peer.key, peer.name])]} />
+    </HStack>
+    {matrix.peers.length === 0 ? <Note>No peers</Note> : <VStack isScrollable>
       <table className="tools-table">
         <thead><tr><th scope="col">Tool</th>{matrix.peers.map(peer => <th key={peer.key} scope="col">{peer.name}</th>)}</tr></thead>
         <tbody>{matrix.rows.map(row => <tr key={row.label}>
@@ -801,7 +711,7 @@ function PeersSection({snapshot, query}: {snapshot: ToolsSnapshot; query: string
             className={toneClass(allowed ? 'ok' : 'muted')}>{allowed ? 'allowed' : 'no'}</td>)}
         </tr>)}</tbody>
       </table>
-    </Stack>}
+    </VStack>}
   </Card>;
 }
 
@@ -809,12 +719,7 @@ function usePluginReads<T>() {
   const [entries, setEntries] = useState<Record<string, Load<T> & {pending?: Promise<T>}>>({});
   async function read(key: string, pending: Promise<T>) {
     setEntries(current => ({...current, [key]: {value: current[key]?.value, pending}}));
-    let result: Load<T>;
-    try {
-      result = {value: await pending};
-    } catch (cause) {
-      result = {error: String(cause)};
-    }
+    const result = await pending.then(value => ({value}), cause => ({error: String(cause)}));
     setEntries(current => current[key]?.pending === pending
       ? {...current, [key]: {value: current[key].value, ...result}}
       : current);
@@ -822,14 +727,11 @@ function usePluginReads<T>() {
   return {entries, read, clear: () => setEntries({})};
 }
 
-interface ActionState {
-  pending?: PluginAction;
-  planning?: boolean;
-  preview?: PluginPreview;
-  outcome?: PluginOutcome;
-  running?: boolean;
-  error?: string;
-  notice?: string;
+function capabilityNote(id: PluginHarness, {kind, mode, label, text}: Capability) {
+  return <Supporting key={kind} tone={mode === 'handoff' ? 'warn' : 'muted'}>
+    {mode === 'native' ? label : mode === 'unavailable' ? `${label} unavailable: ${text}`
+      : `${label} in ${HARNESS_LABELS[id]} (outside OMGUI): ${text}`}
+  </Supporting>;
 }
 
 function PluginDetailsView({harness, row, details, onAction, busy}: {
@@ -837,7 +739,7 @@ function PluginDetailsView({harness, row, details, onAction, busy}: {
   onAction: (harness: PluginHarness, row: PluginRow, capability: Capability) => void; busy: boolean;
 }) {
   const found = details?.value ?? row.details;
-  return <Stack className="tools-plugin-details" style={{display: 'grid'}}>
+  return <Grid className="tools-plugin-details" gap={2}>
     <dl>
       <dt>Plugin</dt><dd>{row.name}{harness !== 'opencode' && ` · ${row.id}`}</dd>
       <dt>Publisher</dt><dd>{row.publisher ?? 'unknown'}</dd>
@@ -850,91 +752,81 @@ function PluginDetailsView({harness, row, details, onAction, busy}: {
       <dt>Homepage</dt><dd>{row.homepage ?? 'none'}</dd>
       {found?.facts.map(([key, value]) => <Fragment key={key}><dt>{key}</dt><dd>{value}</dd></Fragment>)}
     </dl>
-    {details?.error && <Alert>{details.error}</Alert>}
+    <Alert>{details?.error}</Alert>
     {!found && !details?.error && <Note>Reading details…</Note>}
-    {found?.componentsError && <Alert>{found.componentsError}</Alert>}
+    <Alert>{found?.componentsError}</Alert>
     {found?.components?.length === 0 && <Note>No components found</Note>}
     {found?.components && found.components.length > 0 && <ul className="tools-details">
       {COMPONENT_KINDS.map(([kind, label]) => {
         const names = found.components?.filter(component => component.kind === kind).map(component => component.name) ?? [];
-        return names.length === 0 ? null : <li key={kind}><Text as="span" type="inherit" color="inherit">{label}</Text><Text as="span" type="inherit" color="inherit">{names.join(', ')}</Text></li>;
+        return names.length === 0 ? null : <li key={kind}><Inline>{label}</Inline><Inline>{names.join(', ')}</Inline></li>;
       })}
     </ul>}
-    {found?.warnings.map(warning => <Text key={warning} type="supporting" className={toneClass('warn')}>{warning}</Text>)}
-    <Stack direction="horizontal" className="tools-actions">{row.capabilities.map(capability => capability.mode === 'native'
-      ? <Button key={capability.kind} size="sm" variant="secondary" label={capability.label} isDisabled={busy}
+    {found?.warnings.map(warning => <Supporting key={warning} tone="warn">{warning}</Supporting>)}
+    <Actions>{row.capabilities.map(capability => capability.mode === 'native'
+      ? <ToolButton key={capability.kind} variant="secondary" label={capability.label} isDisabled={busy}
         onClick={() => onAction(harness, row, capability)} />
-      : <Text key={capability.kind} type="supporting" className={toneClass(capability.mode === 'unavailable' ? 'muted' : 'warn')}>
-        {capability.mode === 'unavailable' ? `${capability.label} unavailable: ${capability.text}` : `${capability.label} in ${HARNESS_LABELS[harness]} (outside OMGUI): ${capability.text}`}
-      </Text>)}</Stack>
-  </Stack>;
+      : capabilityNote(harness, capability))}</Actions>
+  </Grid>;
 }
 
-function PluginActionCard({state, harnessLabel, hasProject, onConfirm, onCancel, onDone, onScope, onSource, onPreview, onCloseError}: {
-  state: ActionState; harnessLabel: (id: PluginHarness) => string;
-  onConfirm: (id: number) => void; onCancel: () => void; onDone: () => void;
-  hasProject: boolean; onScope: (scope: 'project' | 'user') => void; onSource: (source: string) => void;
-  onPreview: () => void; onCloseError: () => void;
+function PluginActionCard({actions, harnessLabel, hasProject}: {
+  actions: ReturnType<typeof usePluginPreview>;
+  harnessLabel: (id: PluginHarness) => string;
+  hasProject: boolean;
 }) {
-  if (state.outcome) {
-    const outcome = state.outcome;
+  const {onConfirm, onCancel, onPending, onPreview} = actions;
+  const {outcome, running, planning, pending: action, preview, error, notice} = actions.state;
+  if (outcome) {
     return <Card title={outcome.ok ? 'Plugin action finished' : 'Plugin action failed'}>
       <Text className={toneClass(outcome.ok ? 'ok' : 'danger')}>{outcome.summary}</Text>
-      {outcome.code !== null && <Text type="supporting" color="secondary">Exit {outcome.code}</Text>}
+      {outcome.code !== null && <Supporting>Exit {outcome.code}</Supporting>}
       {outcome.stderr && <pre className="tools-code">{outcome.stderr}</pre>}
-      {outcome.ok && outcome.reload && <Text type="supporting" className={toneClass('ok')}>Next step: {outcome.reload}</Text>}
-      <Stack direction="horizontal" className="tools-actions"><Button size="sm" variant="secondary" label="Done" onClick={onDone} /></Stack>
+      {outcome.ok && outcome.reload && <Supporting tone="ok">Next step: {outcome.reload}</Supporting>}
+      <Actions><ToolButton variant="secondary" label="Done" onClick={onCancel} /></Actions>
     </Card>;
   }
-  if (state.running) return <Card title="Running plugin action"><Text type="supporting" color="secondary">Applying the confirmed change…</Text></Card>;
-  if (state.planning) return <Card title="Planning plugin action"><Text type="supporting" color="secondary">Reading the current plugin configuration…</Text></Card>;
-  if (state.pending) {
-    const action = state.pending;
+  if (running) return <Card title="Running plugin action"><Supporting>Applying the confirmed change…</Supporting></Card>;
+  if (planning) return <Card title="Planning plugin action"><Supporting>Reading the current plugin configuration…</Supporting></Card>;
+  if (action) {
     const openCode = action.harness === 'opencode';
     const update = action.kind === 'update';
     return <Card title={openCode ? `${ACTION_LABELS[action.kind]} OpenCode plugin` : `Install ${action.target}`}>
       {openCode && <TextInput label={update ? 'Replacement source' : 'Exact plugin source'} size="sm"
         description={update ? 'Enter a new version of the same npm package or an updated local plugin source.' : 'Use an npm package name, an exact version like name@1.2.3, or an absolute path to a trusted local plugin.'}
-        value={action.target} autoComplete="off" hasAutoFocus onChange={onSource} />}
+        value={action.target} autoComplete="off" hasAutoFocus onChange={source => onPending({...action, target: source.slice(0, 1024)})} />}
       {update ? <Note>Update at {action.scope === 'project' ? 'project' : 'user'} scope.</Note> : <>
-        <Text type="supporting" color="secondary">{harnessLabel(action.harness)} · pick where Install goes</Text>
-        <Stack direction="horizontal" className="tools-actions">
-          <Button size="sm" variant={action.scope === 'project' ? 'primary' : 'secondary'} label="Project (this workspace)"
-            isDisabled={!hasProject} onClick={() => onScope('project')} />
-          <Button size="sm" variant={action.scope === 'user' ? 'primary' : 'secondary'} label="User (every project)" onClick={() => onScope('user')} />
-        </Stack>
+        <Supporting>{harnessLabel(action.harness)} · pick where Install goes</Supporting>
+        <Actions>
+          <ToolButton variant={action.scope === 'project' ? 'primary' : 'secondary'} label="Project (this workspace)"
+            isDisabled={!hasProject} onClick={() => onPending({...action, scope: 'project'})} />
+          <ToolButton variant={action.scope === 'user' ? 'primary' : 'secondary'} label="User (every project)" onClick={() => onPending({...action, scope: 'user'})} />
+        </Actions>
         {!hasProject && <Note>Choose a project above to use project scope.</Note>}
       </>}
       {action.harness === 'claude' && action.scope === 'project'
         && <Note>Claude Code records project plugins in .claude/settings.json, which is usually committed.</Note>}
-      <Stack direction="horizontal" className="tools-actions">
-        <Button size="sm" variant="primary" label="Preview" isDisabled={action.scope === null || !action.target.trim()} onClick={onPreview} />
-        <Button size="sm" variant="ghost" label="Cancel" onClick={onCancel} />
-      </Stack>
+      <ActionPair label="Preview" size="sm" isDisabled={action.scope === null || !action.target.trim()}
+        onAction={() => onPreview(action)} onCancel={onCancel} />
     </Card>;
   }
-  if (state.preview) {
-    const preview = state.preview;
+  if (preview) {
     return <Card title={`Preview · ${harnessLabel(preview.harness)}`}>
-      <Text type="supporting" color="secondary">{ACTION_LABELS[preview.kind]}</Text>
+      <Supporting>{ACTION_LABELS[preview.kind]}</Supporting>
       <dl className="tools-preview">
         <dt>{preview.operation === 'config' ? 'Config change' : 'Command'}</dt><dd className="tools-mono">{preview.command}</dd>
         <dt>Workspace</dt><dd className="tools-mono">{preview.cwd}</dd>
       </dl>
-      {preview.effects.map(effect => <Text key={effect} type="supporting" color="secondary">{effect}</Text>)}
-      {preview.warnings.map(warning => <Text key={warning} type="supporting" className={toneClass('warn')}>{warning}</Text>)}
+      {preview.effects.map(effect => <Supporting key={effect}>{effect}</Supporting>)}
+      {preview.warnings.map(warning => <Supporting key={warning} tone="warn">{warning}</Supporting>)}
       {preview.reload && <Note>After the change: {preview.reload}</Note>}
-      <Stack direction="horizontal" className="tools-actions">
-        <Button size="sm" variant="primary" label="Confirm" onClick={() => onConfirm(preview.id)} />
-        <Button size="sm" variant="ghost" label="Cancel" onClick={onCancel} />
-      </Stack>
+      <ActionPair label="Confirm" size="sm" onAction={() => onConfirm(preview)} onCancel={onCancel} />
     </Card>;
   }
-  if (state.error) return <Card title="Plugin action">
-    <Alert>{state.error}</Alert>
-    <Stack direction="horizontal" className="tools-actions"><Button size="sm" variant="ghost" label="Dismiss" onClick={onCloseError} /></Stack>
+  if (error || notice) return <Card title="Plugin action">
+    <Feedback error={error} notice={notice} />
+    {error && <Actions><ToolButton label="Dismiss" onClick={onCancel} /></Actions>}
   </Card>;
-  if (state.notice) return <Card title="Plugin action"><p role="status">{state.notice}</p></Card>;
   return null;
 }
 
@@ -943,15 +835,13 @@ function PluginsSection({project, query}: {project: string; query: string}) {
   const catalogs = usePluginReads<PluginListing>();
   const details = usePluginReads<PluginDetails>();
   const requested = useRef(new Set<PluginHarness>());
-  const [filters, setFilters] = useState<PluginFilters>(NO_FILTERS);
-  const [shownCatalogs, setShownCatalogs] = useState<Record<string, number>>({});
+  const [filters, setFilters] = useState(NO_FILTERS);
+  const [shownCatalogs, setShownCatalogs] = useState<Record<string, number | undefined>>({});
   const [openDetail, setOpenDetail] = useState<string | null>(null);
-  const [action, setAction] = useState<ActionState>({});
+  const actions = usePluginPreview(project, outcome => refreshPlugins([outcome.harness]));
   const [marketplace, setMarketplace] = useState<{harness: PluginHarness; source: string} | null>(null);
 
-  const generation = useRef(0);
-  const activePreview = useRef<number | undefined>(undefined);
-  const actionBusy = Boolean(marketplace || action.pending || action.preview || action.planning || action.running);
+  const actionBusy = Boolean(marketplace || actions.busy);
 
   function loadCatalogs(id: PluginHarness) {
     requested.current.add(id);
@@ -967,19 +857,7 @@ function PluginsSection({project, query}: {project: string; query: string}) {
     }
   }
 
-  useEffect(() => {
-    requested.current.clear();
-    catalogs.clear();
-    refreshPlugins(PLUGIN_HARNESSES);
-    setAction({});
-    return () => {
-      generation.current++;
-      if (activePreview.current !== undefined) {
-        void client().toolsPluginCancel(activePreview.current).catch(() => {});
-        activePreview.current = undefined;
-      }
-    };
-  }, [project]);
+  useEffect(() => refreshPlugins(PLUGIN_HARNESSES), [project]);
 
   function label(id: PluginHarness) {
     return installed.entries[id]?.value?.label ?? catalogs.entries[id]?.value?.label ?? HARNESS_LABELS[id] ?? id;
@@ -999,78 +877,25 @@ function PluginsSection({project, query}: {project: string; query: string}) {
       <button type="button" className="tools-plugin-row" aria-expanded={expanded} onClick={toggle}>
         <strong>{row.name}</strong>
         {harness !== 'opencode' && <code>{row.id}</code>}
-        <Text as="span" type="inherit" color="inherit" className="tools-row-copy">{pluginFacts(row)}</Text>
-        <Text as="span" type="inherit" color="inherit" aria-hidden="true">{expanded ? '▴' : '▾'}</Text>
+        <Inline className="tools-row-copy">{pluginFacts(row)}</Inline>
+        <Inline aria-hidden="true">{expanded ? '▴' : '▾'}</Inline>
       </button>
       {expanded && <PluginDetailsView harness={harness} row={row} details={found} onAction={act} busy={actionBusy || loading} />}
     </li>;
   }
 
-  async function preview(planned: PluginAction) {
-    const current = generation.current;
-    setAction({planning: true});
-    try {
-      const next = await client().toolsPluginPreview(project, planned);
-      if (generation.current !== current) {
-        void client().toolsPluginCancel(next.id).catch(() => {});
-        return;
-      }
-      activePreview.current = next.id;
-      setAction({preview: next});
-    } catch (cause) {
-      if (generation.current !== current) return;
-      setAction({error: String(cause)});
-    }
-  }
-
   function act(harness: PluginHarness, row: PluginRow, capability: Capability) {
     const planned = actionFor(harness, row, capability.kind);
     if (harness === 'opencode' && capability.kind === 'update') {
-      setAction({pending: {...planned, previous: row.id, target: ''}});
-      return;
-    }
-    if (choosesScope(capability, planned)) {
-      setAction({pending: planned});
-      return;
-    }
-    void preview(planned);
-  }
-
-  async function confirm(id: number) {
-    const current = generation.current;
-    setAction(current => ({...current, running: true, error: undefined, notice: undefined}));
-    try {
-      const outcome = await client().toolsPluginRun(id);
-      if (generation.current !== current) return;
-      activePreview.current = undefined;
-      if (!outcome) {
-        setAction({notice: 'The plugin action was cancelled.'});
-        return;
-      }
-      setAction({outcome});
-      refreshPlugins([outcome.harness]);
-    } catch (cause) {
-      if (generation.current !== current) return;
-      activePreview.current = undefined;
-      void client().toolsPluginCancel(id).catch(() => {});
-      setAction({error: String(cause)});
-    }
-  }
-
-  async function cancel() {
-    const id = activePreview.current;
-    activePreview.current = undefined;
-    setAction({});
-    if (id === undefined) return;
-    await client().toolsPluginCancel(id).catch(() => {});
+      actions.onPending({...planned, previous: row.id, target: ''});
+    } else if (choosesScope(capability, planned)) actions.onPending(planned);
+    else void actions.onPreview(planned);
   }
 
   const catalogNames = useMemo(() => {
     const names = new Set<string>();
-    for (const id of PLUGIN_HARNESSES) {
-      for (const listing of [installed.entries[id], catalogs.entries[id]]) {
-        for (const row of listing?.value?.rows ?? []) if (row.catalog) names.add(row.catalog);
-      }
+    for (const listing of [...Object.values(installed.entries), ...Object.values(catalogs.entries)]) {
+      for (const row of listing.value?.rows ?? []) if (row.catalog) names.add(row.catalog);
     }
     return [...names].sort();
   }, [installed.entries, catalogs.entries]);
@@ -1087,154 +912,107 @@ function PluginsSection({project, query}: {project: string; query: string}) {
     .filter(({id}) => id !== 'antigravity' && id !== 'opencode' && !catalogs.entries[id]?.value && !catalogs.entries[id]?.pending)
     .map(({id}) => HARNESS_LABELS[id]) : [];
 
-  const capabilityRows = (id: PluginHarness, capabilities: Capability[]): ReactNode => {
-    return capabilities.map(capability => {
-      if (capability.mode === 'native' && capability.kind === 'addMarketplace' && id === 'omp') {
-        return <Button key={capability.kind} size="sm" variant="secondary" label="Add marketplace"
-          isDisabled={actionBusy} onClick={() => setMarketplace({harness: id, source: ''})} />;
-      }
-      if (capability.mode === 'native' && capability.kind === 'install' && id === 'opencode') {
-        return <Button key={capability.kind} size="sm" variant="secondary" label="Install by exact source"
-          isDisabled={actionBusy || Boolean(installed.entries[id]?.pending)}
-          onClick={() => setAction({pending: {harness: id, kind: 'install', scope: null, target: ''}})} />;
-      }
-      if (capability.mode === 'native') {
-        return <Text key={capability.kind} type="supporting" className={toneClass('muted')}>{capability.label}</Text>;
-      }
-      return <Text key={capability.kind} type="supporting" className={toneClass(capability.mode === 'unavailable' ? 'muted' : 'warn')}>
-        {capability.mode === 'unavailable' ? `${capability.label} unavailable: ${capability.text}` : `${capability.label} in ${HARNESS_LABELS[id]} (outside OMGUI): ${capability.text}`}
-      </Text>;
-    });
-  };
-
   const cards = results.map(({id, rows, groups}) => {
     const local = installed.entries[id];
     const available = catalogs.entries[id];
     const listing = local?.value;
     const catalog = available?.value;
+    const byId = id === 'antigravity';
+    const sourceLabel = byId ? 'Install by catalog ID' : 'Add marketplace';
+    const addSource = <ToolButton key="addMarketplace" variant="secondary" label={sourceLabel}
+      isDisabled={actionBusy} onClick={() => setMarketplace({harness: id, source: ''})} />;
+    function capabilityRow(capability: Capability) {
+      const {kind, mode} = capability;
+      if (mode === 'native' && kind === 'addMarketplace' && id === 'omp') return addSource;
+      if (mode !== 'native' || kind !== 'install' || id !== 'opencode') return capabilityNote(id, capability);
+      return <ToolButton key={kind} variant="secondary" label="Install by exact source"
+        isDisabled={actionBusy || Boolean(local?.pending)}
+        onClick={() => actions.onPending({harness: id, kind, scope: null, target: ''})} />;
+    }
+    const pluginList = (items: PluginRow[], pending?: Promise<PluginListing>) =>
+      <ul className="tools-list">{items.map(row => pluginRow(id, row, !!pending))}</ul>;
     return <Card key={id} title={label(id)} count={listing?.rows.length}>
-      {listing?.cwd && <Text type="supporting" color="secondary" className="tools-mono">{listing.cwd}</Text>}
+      {listing?.cwd && <Supporting className="tools-mono">{listing.cwd}</Supporting>}
       {local?.pending && !listing && <Note>Reading plugins…</Note>}
-      {local?.error && <Alert>{local.error}</Alert>}
+      <Alert>{local?.error}</Alert>
       {listing && <>
         <Heading level={4}>{id === 'opencode' ? 'Configured' : 'Installed'}</Heading>
         {!local.pending && listing.rows.length === 0 && listing.notices.length === 0
           && <Note>{id === 'opencode' ? 'No plugins configured' : 'No plugins installed'}</Note>}
-        <ul className="tools-list">{rows.map(row => pluginRow(id, row, Boolean(local.pending)))}</ul>
+        {pluginList(rows, local.pending)}
         {listing.notices.map(note => <Note key={note}>{note}</Note>)}
       </>}
-      {id === 'antigravity' ? <>
-        <Heading level={4}>Available</Heading>
+      <Heading level={4}>Available</Heading>
+      {byId ? <>
         <Note>Browse Google&apos;s and partners&apos; catalogs on the official Marketplace.</Note>
-        <Stack direction="horizontal" className="tools-actions">
-          <Button size="sm" variant="secondary" label="Open official Marketplace" onClick={() => void client().toolsOpenAgyMarketplace()} />
-          <Button size="sm" variant="secondary" label="Install by catalog ID" isDisabled={actionBusy}
-            onClick={() => setMarketplace({harness: id, source: ''})} />
-        </Stack>
-      </> : id === 'opencode' ? <>
-        <Heading level={4}>Available</Heading>
+        <Actions>
+          <ToolButton variant="secondary" label="Open official Marketplace" onClick={() => void client().toolsOpenAgyMarketplace()} />
+          {addSource}
+        </Actions>
+      </> : id === 'opencode' ? (
         <Note>OpenCode does not provide a browsable catalog here. Use an exact source you trust.</Note>
-      </> : <>
-        <Heading level={4}>Available</Heading>
+      ) : <>
         {available?.pending && <Note>Reading catalogs…</Note>}
-        {available?.error && <Alert>{available.error}</Alert>}
+        <Alert>{available?.error}</Alert>
         {!catalog && !available?.pending && <>
           <Note>Catalogs load on request.</Note>
-          <Button size="sm" variant="secondary" label="Show catalogs" onClick={() => loadCatalogs(id)} />
+          <ToolButton variant="secondary" label="Show catalogs" onClick={() => loadCatalogs(id)} />
         </>}
         {groups.map(group => {
           const key = `${id}:${group.name}`;
           const matched = group.rows.length;
           const open = filterNarrowing || shownCatalogs[key] !== undefined;
           const limit = shownCatalogs[key] ?? CATALOG_PAGE;
-          return <Stack key={group.name} className="tools-catalog" style={{display: 'grid'}}>
-            <Button size="sm" variant="ghost" label={`${open ? '▾' : '▸'} ${group.name} · ${matched} ${matched === 1 ? 'plugin' : 'plugins'}`}
-              onClick={() => setShownCatalogs(current => {
-                const next = {...current};
-                if (open) delete next[key]; else next[key] = CATALOG_PAGE;
-                return next;
-              })} />
+          const setLimit = (count?: number) => setShownCatalogs(current => ({...current, [key]: count}));
+          return <Grid key={group.name} className="tools-catalog" gap={1}>
+            <ToolButton label={`${open ? '▾' : '▸'} ${group.name} · ${matched} ${matched === 1 ? 'plugin' : 'plugins'}`}
+              onClick={() => setLimit(open ? undefined : CATALOG_PAGE)} />
             {open && <>
-              <ul className="tools-list">
-                {(matched > limit ? group.rows.slice(0, limit) : group.rows).map(row => pluginRow(id, row, Boolean(available?.pending)))}
-              </ul>
-              {matched > limit && <Button size="sm" variant="ghost" label={`Show ${Math.min(CATALOG_PAGE, matched - limit)} more (${matched - limit} left)`}
-                onClick={() => setShownCatalogs(current => ({...current, [key]: limit + CATALOG_PAGE}))} />}
+              {pluginList(group.rows.slice(0, limit), available?.pending)}
+              {matched > limit && <ToolButton label={`Show ${Math.min(CATALOG_PAGE, matched - limit)} more (${matched - limit} left)`}
+                onClick={() => setLimit(limit + CATALOG_PAGE)} />}
             </>}
-          </Stack>;
+          </Grid>;
         })}
         {catalog && catalog.rows.length === 0 && catalog.notices.length === 0 && <Note>No plugins available</Note>}
         {catalog?.notices.map(note => <Note key={note}>{note}</Note>)}
       </>}
-      <Stack direction="horizontal" className="tools-actions">{capabilityRows(id, listing?.capabilities ?? catalog?.capabilities ?? [])}</Stack>
-      {marketplace?.harness === id && <form className="tools-form" onSubmit={event => {
-        event.preventDefault();
+      <Actions>
+        {(listing?.capabilities ?? catalog?.capabilities)?.map(capabilityRow)}
+      </Actions>
+      {marketplace?.harness === id && <ToolForm onSubmit={() => {
         const source = marketplace.source.trim();
         if (!source) return;
-        void preview({harness: id, kind: id === 'antigravity' ? 'install' : 'addMarketplace', target: source, scope: id === 'antigravity' ? 'user' : null});
+        void actions.onPreview({harness: id, kind: byId ? 'install' : 'addMarketplace', target: source, scope: byId ? 'user' : null});
         setMarketplace(null);
       }}>
-        <label>{id === 'antigravity' ? 'Install by catalog ID' : 'Add marketplace'}
-          <input autoFocus value={marketplace.source} maxLength={1024} autoComplete="off"
-            placeholder={id === 'antigravity' ? 'name@antigravity-plugins-official' : 'owner/repo, git URL, .json URL or local path'}
-            onChange={event => setMarketplace({harness: id, source: event.currentTarget.value})} />
-        </label>
-        {id === 'antigravity' && <Note>Use the exact ID from Copy CLI, without the command.</Note>}
-        {id === 'omp' && <Note>omp has no central plugin store. Add a marketplace you trust to browse its plugins.</Note>}
-        <Stack direction="horizontal" className="tools-actions">
-          <Button type="submit" size="sm" variant="primary" label="Preview" isDisabled={!marketplace.source.trim()} />
-          <Button type="button" size="sm" variant="ghost" label="Cancel" onClick={() => setMarketplace(null)} />
-        </Stack>
-      </form>}
+        <FormField autoFocus label={sourceLabel}
+          value={marketplace.source} maxLength={1024} onChange={source => setMarketplace({harness: id, source})}
+          placeholder={byId ? 'name@antigravity-plugins-official' : 'owner/repo, git URL, .json URL or local path'} />
+        {byId && <Note>Use the exact ID from Copy CLI, without the command.</Note>}
+        {id === 'omp' && <Note>{OMP_MARKETPLACE_NOTE}</Note>}
+        <ActionPair label="Preview" size="sm" isDisabled={!marketplace.source.trim()} onCancel={() => setMarketplace(null)} />
+      </ToolForm>}
       {catalog?.notices.includes(NO_OMP_MARKETPLACES) && id === 'omp'
-        && <Note>omp has no central plugin store. Add a marketplace you trust to browse its plugins.</Note>}
+        && <Note>{OMP_MARKETPLACE_NOTE}</Note>}
     </Card>;
   });
 
-  function changeFilter<K extends keyof PluginFilters>(key: K, value: PluginFilters[K]) {
-    setFilters(current => ({...current, [key]: value}));
-  }
-
-  const allHarnesses = [{value: '', label: 'All harnesses'}, ...PLUGIN_HARNESSES.map(id => ({value: id, label: HARNESS_LABELS[id]}))];
-  const states: {value: StateFilter; label: string}[] = [
-    {value: 'any', label: 'Any'}, {value: 'installed', label: 'Installed'}, {value: 'configured', label: 'Configured'},
-    {value: 'missing', label: 'Not installed'},
-  ];
+  const filter = bindFields(filters, setFilters);
   return <>
-    <Stack direction="horizontal" className="tools-toolbar">
-      <Button size="sm" variant="secondary" label="Refresh plugins" isDisabled={actionBusy} onClick={() => refreshPlugins(PLUGIN_HARNESSES)} />
-      <label>Harness
-        <select value={filters.harness ?? ''} onChange={event => changeFilter('harness', (event.currentTarget.value || null) as PluginHarness | null)}>
-          {allHarnesses.map(choice => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
-        </select>
-      </label>
-      <label>State
-        <select value={filters.state} onChange={event => changeFilter('state', event.currentTarget.value as StateFilter)}>
-          {states.map(choice => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
-        </select>
-      </label>
-      <label>Catalog
-        <select value={filters.catalog ?? ''} onChange={event => changeFilter('catalog', event.currentTarget.value || null)}>
-          <option value="">All catalogs</option>
-          {catalogNames.map(name => <option key={name} value={name}>{name}</option>)}
-        </select>
-      </label>
-      <label>Component
-        <select value={filters.component ?? ''} onChange={event => changeFilter('component', event.currentTarget.value || null)}>
-          <option value="">Any component</option>
-          {COMPONENT_KINDS.map(([kind, name]) => <option key={kind} value={kind}>{name}</option>)}
-        </select>
-      </label>
-    </Stack>
+    <Toolbar>
+      <ToolButton variant="secondary" label="Refresh plugins" isDisabled={actionBusy} onClick={() => refreshPlugins(PLUGIN_HARNESSES)} />
+      <Choice label="Harness" {...filter('harness')}
+        options={[[null, 'All harnesses'], ...PLUGIN_HARNESSES.map((id): [PluginHarness, string] => [id, HARNESS_LABELS[id]])]} />
+      <Choice label="State" {...filter('state')} options={PLUGIN_STATES} />
+      <Choice label="Catalog" {...filter('catalog')}
+        options={[[null, 'All catalogs'], ...catalogNames.map((name): [string, string] => [name, name])]} />
+      <Choice label="Component" {...filter('component')} options={[[null, 'Any component'], ...COMPONENT_KINDS]} />
+    </Toolbar>
     {catalogsMissing.length > 0 && <Note>Catalogs not loaded: {catalogsMissing.join(', ')}</Note>}
     {uninspected > 0 && <Note>{uninspected} plugins not inspected</Note>}
-    <PluginActionCard state={action} harnessLabel={label} hasProject={Boolean(project)} onConfirm={id => void confirm(id)} onCancel={() => void cancel()}
-      onDone={() => setAction({})} onScope={scope => setAction(current => ({pending: current.pending && {...current.pending, scope}}))}
-      onSource={target => setAction(current => ({pending: current.pending && {...current.pending, target: target.slice(0, 1024)}}))}
-      onPreview={() => {
-        if (action.pending) void preview(action.pending);
-      }} onCloseError={() => setAction({})} />
-    <Stack className="tools-grid" style={{display: 'grid'}}>{cards}</Stack>
+    <PluginActionCard actions={actions} harnessLabel={label} hasProject={Boolean(project)} />
+    <CardGrid>{cards}</CardGrid>
   </>;
 }
 
@@ -1256,97 +1034,67 @@ export function ToolsPanel({detached = false, pluginsRequest, embedded = false, 
   const [snapshot, setSnapshot] = useState<Load<ToolsSnapshot> & {harness?: string | null}>({});
   const [prompts, setPrompts] = useState<HostPrompt[]>([]);
   const {busy, error, change} = useToolChange();
-  const request = useRef(0);
-
-  const load = useCallback(async (quiet: boolean, batch?: RefreshBatch) => {
-    const current = ++request.current;
-    try {
-      const key = `${harness}:${project}`;
-      let read = batch?.get(key);
-      if (!read) {
-        read = Promise.all([client().toolsSnapshot(project, harness), client().toolsHostPrompts()]);
-        batch?.set(key, read);
-      }
-      const [next, waiting] = await read;
-      if (current === request.current) {
-        setSnapshot({value: next, harness});
-        setPrompts(waiting);
-      }
-    } catch (cause) {
-      if (current !== request.current) return;
-      setSnapshot(previous => quiet && previous.value?.project === project && previous.harness === harness
-        ? previous : {...previous, error: String(cause)});
-    }
-  }, [project, harness]);
-
   useEffect(() => {
     setSnapshot({});
   }, [project]);
 
-  useEffect(() => {
-    const refresh = (batch: RefreshBatch) => load(true, batch);
-    toolsViews.add(refresh);
-    const stop = watchTools(load);
-    return () => {
-      stop();
-      toolsViews.delete(refresh);
-      request.current++;
-    };
-  }, [detached, load]);
+  useEffect(() => toolsFeed.subscribe(project, harness, (value, waiting) => {
+    setSnapshot({value, harness});
+    setPrompts(waiting);
+  }, error => {
+    setSnapshot(previous => ({...previous, error}));
+  }), [detached, project, harness]);
 
-  function toggle(tools: ToolId[], enabled: boolean) {
-    void change(() => client().toolsSetEnabled(project, tools, enabled));
-  }
+  const controls: ServerControls = {
+    busy: busy || !!snapshot.error,
+    onToggle: (tools, enabled) => change(() => client().toolsSetEnabled(project, tools, enabled)),
+    onAction: (name, action) => change(() => client().toolsServerAction(name, action)),
+  };
 
+  const hostPrompts = prompts.length > 0 && <HostPrompts prompts={prompts} busy={busy} />;
   if (!snapshot.value || snapshot.value.project !== project) return <>
     <Heading level={2}>Tools &amp; MCP</Heading>
-    <Text type="supporting">Built in tools, MCP servers and remote hosts the harness may call. Credentials and command arguments aren&apos;t shown here.</Text>
+    <Supporting>Built in tools, MCP servers and remote hosts the harness may call. Credentials and command arguments aren&apos;t shown here.</Supporting>
     {snapshot.error ? <Alert>{snapshot.error}</Alert> : <p role="status">Loading…</p>}
-    {snapshot.error && <Button size="sm" label="Retry" onClick={() => void load(false)} />}
-    {prompts.length > 0 && <HostPrompts prompts={prompts} busy={busy} />}
+    {snapshot.error && <ToolButton variant="secondary" label="Retry" onClick={() => void toolsFeed.refresh()} />}
+    {hostPrompts}
   </>;
 
   const value = {...snapshot.value, groups: toolGroups(snapshot.value.groups, snapshot.harness === harness, target)};
   const projectChoices = [...new Set(value.projects)];
-  return <Stack className="tools-panel" data-tool-harness={target?.id ?? ''} style={{display: 'grid'}}>
-    <header className="tools-card-head">
+  return <Grid className="tools-panel" data-tool-harness={target?.id ?? ''}>
+    <HStack as="header" className="tools-card-head" gap={2} align="center" justify="between" wrap="wrap">
       <Heading level={2}>Tools &amp; MCP</Heading>
-      {section !== 'plugins' && <Button size="sm" variant="ghost" label="Refresh" isDisabled={busy} onClick={() => void load(false)} />}
-    </header>
+      {section !== 'plugins' && <ToolButton label="Refresh" isDisabled={busy} onClick={() => void toolsFeed.refresh()} />}
+    </HStack>
     <TileTabs label="Tools sections" value={section} onChange={setSection}
       options={SECTIONS.map(([value, label]) => ({value, label}))} />
-    <Text type="supporting">{section === 'builtin'
+    <Supporting>{section === 'builtin'
       ? 'The harness sets the tool list. Switches are saved per project.'
       : section === 'plugins' ? 'Plugins have their own harness filter. Review the harness and install location before confirming.'
       : section === 'servers' ? 'MCP servers are shared across the app. Tool switches apply to the selected project.'
       : section === 'hosts' ? 'Remote hosts are shared across the app.'
-      : 'Peer grants apply across the app.'}</Text>
-    <Stack direction="horizontal" className="tools-toolbar">
+      : 'Peer grants apply across the app.'}</Supporting>
+    <Toolbar>
       <input aria-label="Filter tools, plugins, servers and hosts" className="tools-search" value={query} maxLength={256}
         placeholder={section === 'builtin' ? 'Filter tools' : section === 'servers' ? 'Filter MCP servers' : 'Filter ' + section} onChange={event => setQuery(event.currentTarget.value)} />
-      {(section === 'builtin' || section === 'servers' || section === 'plugins') && <label>Project
-        <select value={project} onChange={event => setProject(event.currentTarget.value)}>
-          <option value="">No project</option>
-          {projectChoices.map(name => <option key={name} value={name}>{name}</option>)}
-        </select>
-      </label>}
-      {section === 'builtin' && !embedded && <label>Harness
-        <select aria-label="Built-in tool harness" value={override} onChange={event => setOverride(event.currentTarget.value)}>
-          <option value="">{follow ? `Follow chat · ${toolHarnessLabel(follow)}` : 'Follow chat · No harness'}</option>
-          {override && !target && <option value={override}>{override} (unavailable)</option>}
-          {choices.map(row => <option key={row.id} value={row.id}>{toolHarnessLabel(row)}</option>)}
-        </select>
-      </label>}
-    </Stack>
-    {snapshot.error && <Alert>{snapshot.error}</Alert>}
-    {error && <Alert>{error}</Alert>}
-    {prompts.length > 0 && <HostPrompts prompts={prompts} busy={busy} />}
-    {section === 'builtin' && <BuiltinSection groups={value.groups} query={query} detached={detached}
-      onToggle={toggle} busy={busy || !!snapshot.error} />}
-    {section === 'servers' && <ServersSection servers={value.servers} serversError={value.serversError} project={project} query={query}
-      busy={busy || !!snapshot.error} onToggle={toggle} onAction={(name, action) => void change(() => client().toolsServerAction(name, action))} />}
+      {(section === 'builtin' || section === 'servers' || section === 'plugins') &&
+        <Choice label="Project" value={project} onChange={setProject}
+          options={[['', 'No project'], ...projectChoices.map((name): [string, string] => [name, name])]} />}
+      {section === 'builtin' && !embedded && <Choice label="Harness" ariaLabel="Built-in tool harness" value={override} onChange={setOverride}
+        options={[
+          ['', follow ? `Follow chat · ${toolHarnessLabel(follow)}` : 'Follow chat · No harness'],
+          ...(override && !target ? [[override, `${override} (unavailable)`] as const] : []),
+          ...choices.map((row): [string, string] => [row.id, toolHarnessLabel(row)]),
+        ]} />}
+    </Toolbar>
+    <Alert>{snapshot.error}</Alert>
+    <Alert>{error}</Alert>
+    {hostPrompts}
+    {section === 'builtin' && <BuiltinSection {...controls} groups={value.groups} query={query} detached={detached} />}
+    {section === 'servers' && <ServersSection {...controls} servers={value.servers} serversError={value.serversError} project={project} query={query} />}
     {section === 'plugins' && <PluginsSection key={project} project={project} query={query} />}
     {section === 'hosts' && <HostsSection hosts={value.hosts} query={query} busy={busy} />}
     {section === 'peers' && <PeersSection snapshot={value} query={query} />}
-  </Stack>;
+  </Grid>;
 }

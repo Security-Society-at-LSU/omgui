@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import {createSessionHistoryLoader, groupSessions, sessionSections, showSession} from './history';
+import {createSessionCatalog, groupSessions, sessionSections, showSession} from './history';
 import {sessionTitle} from '../shared/api';
 import type {HistoryState} from './api';
 import { sessionDestination } from './sessionNavigation';
@@ -49,6 +49,18 @@ test('history, Sessions and navigation hide both project and unfiled delegated c
   assert.deepEqual(groupSessions(rows, [], new Set([child.id])).pinned, [child]);
 });
 
+test('selecting a project opens it unless collapsed explicitly, and search still exposes matches', () => {
+  const session = {...row, project: 'Garden'};
+  const groups = groupSessions([session], [], null);
+  const expanded = new Map<string, boolean>();
+  const selected = (searching = false) => sessionSections(groups, searching, expanded, null, 'Garden').projects[0];
+  assert.deepEqual(selected(), {project: 'Garden', rows: [session], active: true, open: true});
+  expanded.set('Garden', false);
+  assert.equal(selected().open, false);
+  assert.equal(selected().active, true);
+  assert.equal(selected(true).open, true);
+});
+
 test('previous session wraps from the first pin to recents in displayed order', () => {
   const station = {...row, id: 'station'};
   const orchard = {...row, id: 'orchard'};
@@ -85,9 +97,7 @@ test('changes during a history read coalesce into one trailing read', async t =>
   let resolveFirst!: (rows: SessionRow[]) => void;
   const first = new Promise<SessionRow[]>(resolve => { resolveFirst = resolve; });
   let calls = 0;
-  const states: HistoryState[] = [];
-  const loader = createSessionHistoryLoader(() => ++calls === 1 ? first : Promise.resolve([row]),
-    state => states.push(state));
+  const loader = createSessionCatalog(() => ++calls === 1 ? first : Promise.resolve([row]));
 
   const initial = loader.refresh();
   await Promise.resolve();
@@ -101,17 +111,18 @@ test('changes during a history read coalesce into one trailing read', async t =>
   resolveFirst([]);
   await initial;
   assert.equal(calls, 2);
-  assert.deepEqual(states.at(-1), {status: 'ready', rows: [row]});
+  assert.deepEqual(loader.getSnapshot().history, {status: 'ready', rows: [row]});
 });
 
 test('a failed history read can be retried to recover the session list', async () => {
   let fail = true;
-  const states: HistoryState[] = [];
-  const loader = createSessionHistoryLoader(async () => {
+  const loader = createSessionCatalog(async () => {
     if (fail) throw new Error('History unavailable');
     return [row];
-  }, state => states.push(state));
+  });
 
+  const states: HistoryState[] = [loader.getSnapshot().history];
+  loader.subscribe(() => states.push(loader.getSnapshot().history));
   await loader.refresh();
   assert.deepEqual(states.splice(0), [{ status: 'loading' }, { status: 'error', detail: 'History unavailable' }]);
 
@@ -124,34 +135,32 @@ test('a failed history read can be retried to recover the session list', async (
 
 test('a background read failure leaves the last usable session rows available', async () => {
   let fail = false;
-  const states: HistoryState[] = [];
-  const loader = createSessionHistoryLoader(async () => {
+  const loader = createSessionCatalog(async () => {
     if (fail) throw new Error('History unavailable');
     return [row];
-  }, state => states.push(state));
+  });
   await loader.refresh();
 
   fail = true;
   const refresh = loader.refresh({background: true});
-  assert.deepEqual(states.at(-1), { status: 'ready', rows: [row] });
+  assert.deepEqual(loader.getSnapshot().history, { status: 'ready', rows: [row] });
   await refresh;
-  assert.deepEqual(states.at(-1), { status: 'error', detail: 'History unavailable', rows: [row] });
+  assert.deepEqual(loader.getSnapshot().history, { status: 'error', detail: 'History unavailable', rows: [row] });
 });
 
 test('a deleted session does not return when a history request settles later or a reread fails', async () => {
   let response = Promise.resolve([row]);
-  const states: HistoryState[] = [];
-  const loader = createSessionHistoryLoader(() => response, state => states.push(state));
+  const loader = createSessionCatalog(() => response);
   await loader.refresh();
   response = setImmediate([row]);
   const stale = loader.refresh({background: true});
   await Promise.resolve();
   loader.remove(row.id);
   await stale;
-  assert.deepEqual(states.at(-1), {status: 'ready', rows: []});
+  assert.deepEqual(loader.getSnapshot().history, {status: 'ready', rows: []});
   response = Promise.reject(new Error('History unavailable'));
   await loader.refresh({background: true});
-  assert.deepEqual(states.at(-1), {status: 'error', detail: 'History unavailable', rows: []});
+  assert.deepEqual(loader.getSnapshot().history, {status: 'error', detail: 'History unavailable', rows: []});
 });
 
 test('only unseen completions get a done marker until the session is opened', async () => {
@@ -161,19 +170,175 @@ test('only unseen completions get a done marker until the session is opened', as
   const quick = {...background, id: 'quick', working: false};
   const dropped = {...background, id: 'dropped'};
   let response = [selected, background, old, quick, dropped];
-  let state: HistoryState = {status: 'loading'};
-  const loader = createSessionHistoryLoader(async () => response, value => { state = value; });
-  const done = () => 'rows' in state ? state.rows?.filter(session => session.done).map(session => session.id) : [];
+  const loader = createSessionCatalog(async () => response);
+  const done = () => loader.getSnapshot().rows.filter(session => session.done).map(session => session.id);
 
-  loader.markSeen(selected.id);
+  loader.selectSession(selected.id);
   await loader.refresh();
   assert.deepEqual(done(), []);
   response = response.map(session => session.id === old.id ? session
     : {...session, working: false, bound: session.id !== dropped.id, updated: 1});
   await loader.refresh({background: true});
   assert.deepEqual(done(), [background.id, quick.id]);
-  loader.markSeen(background.id);
+  loader.selectSession(background.id);
   assert.deepEqual(done(), [quick.id]);
   await loader.refresh({background: true});
   assert.deepEqual(done(), [quick.id]);
+});
+
+test('project changes update the active session before refresh and survive a late history read', async () => {
+  const active = {...row, project: 'Garden'};
+  const other = {...row, id: 'other', project: 'Station'};
+  const loader = createSessionCatalog(() => setImmediate([active, other]));
+  await loader.refresh();
+  loader.selectSession(active.id);
+  const stale = loader.refresh();
+  await Promise.resolve();
+  loader.projectChanged('Garden', 'Park');
+  assert.equal(loader.getSnapshot().active?.project, 'Park');
+  await stale;
+  assert.equal(loader.getRow(active.id)?.project, 'Park');
+  loader.projectChanged('Park');
+  assert.equal(loader.getSnapshot().active?.project, null);
+  assert.equal(loader.getRow(other.id), other);
+});
+
+test('a created session survives delayed listings and yields to its first authoritative row', async () => {
+  const draft = {...row, title: 'New session', project: 'Garden'};
+  const other = {...row, id: 'other', delegated: true};
+  let response: SessionRow[] = [other];
+  const loader = createSessionCatalog(async () => response);
+  loader.setCreated(draft);
+  assert.equal(loader.getRow(null), undefined);
+  assert.equal(loader.getRow(row.id), draft);
+  assert.deepEqual(loader.getSnapshot().historyRows, []);
+  await loader.refresh();
+  assert.equal(loader.getSnapshot().hasDelegated, true);
+  assert.deepEqual(loader.getSnapshot().rows, [draft, other]);
+  loader.projectChanged('Garden', 'Park');
+  assert.equal(loader.getRow(row.id)?.project, 'Park');
+  loader.projectChanged('Park');
+  assert.equal(loader.getRow(row.id)?.project, null);
+  response = [row];
+  await loader.refresh();
+  assert.equal(loader.getSnapshot().hasDelegated, false);
+  assert.equal(loader.getSnapshot().rows, loader.getSnapshot().historyRows);
+  assert.equal(loader.getRow(row.id), row);
+  response = [];
+  await loader.refresh();
+  assert.equal(loader.getRow(row.id), undefined);
+  assert.deepEqual(loader.getSnapshot().rows, []);
+});
+
+test('only a confirmed disappearance of the listed selection signals removal', async () => {
+  let response = Promise.resolve([row]);
+  const loader = createSessionCatalog(() => response);
+  const removed: string[] = [];
+  const stop = loader.onRemoved(id => removed.push(id));
+  const stopSelecting = loader.subscribe(() => {
+    if (loader.getRow(row.id)) loader.selectSession(row.id);
+  });
+  await loader.refresh();
+  stopSelecting();
+  response = Promise.reject(new Error('unavailable'));
+  await loader.refresh();
+  assert.deepEqual(removed, []);
+  response = Promise.resolve([]);
+  await loader.refresh();
+  await loader.refresh();
+  assert.deepEqual(removed, [row.id]);
+  loader.setCreated(row);
+  response = setImmediate([row]);
+  const stale = loader.refresh();
+  await Promise.resolve();
+  loader.remove(row.id);
+  await stale;
+  assert.equal(loader.getRow(row.id), undefined);
+  assert.deepEqual(removed, [row.id]);
+  stop();
+  await loader.refresh();
+  response = Promise.resolve([]);
+  await loader.refresh();
+  assert.deepEqual(removed, [row.id]);
+});
+
+test('history reuses snapshots and row selections until data changes and ignores cancelled reads', async () => {
+  let response = Promise.resolve([row]);
+  const loader = createSessionCatalog(() => response);
+  let updates = 0;
+  const stop = loader.subscribe(() => { updates++; });
+  await loader.refresh();
+  const first = loader.getSnapshot();
+  response = Promise.resolve([{...row}]);
+  await loader.refresh();
+  assert.equal(loader.getSnapshot(), first);
+  assert.equal(updates, 1);
+  response = setImmediate([]);
+  const stale = loader.refresh();
+  await Promise.resolve();
+  loader.cancel();
+  await stale;
+  assert.equal(loader.getSnapshot(), first);
+  stop();
+  response = Promise.resolve([{...row}, {...row, id: 'other'}]);
+  await loader.refresh();
+  assert.equal(loader.getRow(row.id), row);
+  assert.notEqual(loader.getSnapshot(), first);
+  assert.equal(updates, 1);
+});
+
+test('the active row, project and navigation token stay coherent across draft claims and reselection', async () => {
+  const history = createSessionCatalog(async () => [{...row, done: true}]);
+  assert.equal(history.getSnapshot().selectedId, undefined);
+  history.claimDraft();
+  await history.refresh();
+  assert.equal(history.getSnapshot().selectedId, null);
+  history.selectSession(null, 'Garden');
+  history.projectChanged('Garden', 'Park');
+  assert.equal(history.getSnapshot().newProject, 'Park');
+  history.selectSession(row.id);
+  const chosen = history.getSnapshot();
+  assert.equal(chosen.active, chosen.rows[0]);
+  assert.equal(chosen.active?.done, false);
+  assert.equal(chosen.newProject, undefined);
+  assert.equal(history.selection.current, row.id);
+  const token = history.navigation.current;
+  history.claimDraft();
+  history.selectSession(row.id);
+  assert.equal(history.getSnapshot(), chosen);
+  assert.ok(history.navigation.current > token);
+});
+
+test('a queued refresh confirms removal before selection changes', async () => {
+  let response = Promise.resolve([row]);
+  const loader = createSessionCatalog(() => response);
+  await loader.refresh();
+  loader.selectSession(row.id);
+  const removed: string[] = [];
+  loader.onRemoved(id => removed.push(id));
+  response = setImmediate([]);
+  const first = loader.refresh();
+  await Promise.resolve();
+  response = Promise.resolve([row]);
+  await loader.refresh();
+  await first;
+  assert.deepEqual(removed, []);
+  assert.equal(loader.getSnapshot().active?.id, row.id);
+});
+
+test('a coalesced invalidation confirms removal once even during sustained changes', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  let reads = 0;
+  const catalog = createSessionCatalog(async () => {
+    if (++reads === 1) return [row];
+    if (reads < 5) catalog.invalidate();
+    return [];
+  });
+  await catalog.refresh();
+  catalog.selectSession(row.id);
+  const removed: number[] = [];
+  catalog.onRemoved(() => removed.push(reads));
+  await catalog.refresh();
+  assert.deepEqual(removed, [3]);
+  catalog.cancel();
 });

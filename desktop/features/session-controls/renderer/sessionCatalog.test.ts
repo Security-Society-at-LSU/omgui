@@ -28,7 +28,7 @@ test('model changes lock only the affected session and refresh its catalog for e
 test('only project drafts reload for local model settings changes', async t => {
   t.mock.timers.enable({apis: ['setInterval']});
   let local = 'initial';
-  const watch = createCatalogWatches(async project => project === '/repo' ? local : 'global');
+  const {watchSessionCatalog: watch} = createCatalogWatches(async project => project === '/repo' ? local : 'global');
   const changes: string[] = [];
   const page = {hidden: false};
   const draft = watch(null, '/repo')(page, () => changes.push('draft'));
@@ -43,6 +43,105 @@ test('only project drafts reload for local model settings changes', async t => {
   draft();
   live();
   global();
+});
+
+test('draft pickers share project polls until the last subscriber leaves', async t => {
+  t.mock.timers.enable({apis: ['setInterval']});
+  const reads: (string | undefined)[] = [];
+  const {watchSessionCatalog: watch} = createCatalogWatches(async project => { reads.push(project); return 'revision'; });
+  const page = {hidden: false};
+  const hidden = {hidden: true};
+  const draft = watch(null, 'one');
+  const first = draft(page, () => {});
+  const second = watch(null, 'one')(hidden, () => {});
+  const other = watch(null, 'two')(page, () => {});
+  await setImmediate();
+  assert.deepEqual(reads.splice(0), ['one', 'two']);
+  t.mock.timers.tick(1_500);
+  await setImmediate();
+  assert.deepEqual(reads.splice(0), ['one', 'two']);
+  first();
+  t.mock.timers.tick(1_500);
+  await setImmediate();
+  assert.deepEqual(reads.splice(0), ['two']);
+  second();
+  other();
+  const reopened = draft(page, () => {});
+  const copy = watch(null, 'one')(page, () => {});
+  await setImmediate();
+  assert.deepEqual(reads.splice(0), ['one']);
+  reopened();
+  copy();
+  t.mock.timers.tick(3_000);
+  assert.deepEqual(reads, []);
+});
+
+test('settings and chat use one global poll and the editor catches up after being hidden', async t => {
+  t.mock.timers.enable({apis: ['setInterval']});
+  let stamp = 'initial';
+  let reads = 0;
+  const {watchSessionCatalog, watchModelSettings} = createCatalogWatches(async project => {
+    assert.equal(project, undefined);
+    reads++;
+    return stamp;
+  });
+  const page = {hidden: false};
+  const editor: string[] = [];
+  const chat: string[] = [];
+  const close = watchSessionCatalog('live', '/project')({hidden: false}, (error, value) => chat.push(error || value || ''));
+  await setImmediate();
+  const detach = watchModelSettings(page, (error, value) => editor.push(error || value || ''));
+  async function poll() { t.mock.timers.tick(1_500); await setImmediate(); }
+  await poll();
+  assert.equal(reads, 2);
+  assert.deepEqual(editor.splice(0), ['initial']);
+  assert.deepEqual(chat.splice(0), ['initial']);
+  page.hidden = true;
+  stamp = 'external';
+  await poll();
+  assert.deepEqual(editor, []);
+  assert.deepEqual(chat.splice(0), ['external']);
+  page.hidden = false;
+  await poll();
+  assert.deepEqual(editor.splice(0), ['external']);
+  assert.deepEqual(chat, []);
+  assert.equal(reads, 4);
+  close();
+  page.hidden = true;
+  await poll();
+  assert.equal(reads, 4);
+  page.hidden = false;
+  await poll();
+  assert.equal(reads, 5);
+  invalidateModelCatalog();
+  assert.deepEqual(editor, ['external'], 'a manual catalog refresh does not trigger another editor read');
+  detach();
+  await poll();
+  assert.equal(reads, 5);
+});
+
+test('the editor ignores an outstanding stamp after saving and sees recovery at the saved revision', async t => {
+  t.mock.timers.enable({apis: ['setInterval']});
+  let broken = false;
+  let stamp = 'old';
+  const {watchModelSettings} = createCatalogWatches(async () => {
+    if (broken) throw new Error('unavailable');
+    return stamp;
+  });
+  const updates: string[] = [];
+  const close = watchModelSettings({hidden: false}, (error, value) => updates.push(error || value || ''));
+  t.mock.timers.tick(1_500);
+  stamp = 'saved';
+  invalidateModelCatalog(stamp);
+  await setImmediate();
+  assert.deepEqual(updates.splice(0), ['saved']);
+  for (const failure of [true, false]) {
+    broken = failure;
+    t.mock.timers.tick(1_500);
+    await setImmediate();
+  }
+  assert.deepEqual(updates, ['Cannot watch model settings. unavailable', 'saved']);
+  close();
 });
 
 test('chat pickers share visible stamp checks and reload only on change or explicit refresh', async t => {
@@ -153,7 +252,7 @@ test('a project watch ignores global saved revisions and keeps its own stamp bas
   t.mock.timers.enable({apis: ['setInterval']});
   let globalStamp = 'g1';
   let projectStamp = 'p1';
-  const watch = createCatalogWatches(async project => project ? projectStamp : globalStamp);
+  const {watchSessionCatalog: watch} = createCatalogWatches(async project => project ? projectStamp : globalStamp);
   const globalWatch = watch(null, null);
   const projectWatch = watch(null, '/repo');
   const globalChanges: string[] = [];

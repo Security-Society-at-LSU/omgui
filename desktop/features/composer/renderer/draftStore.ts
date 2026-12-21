@@ -1,78 +1,82 @@
 import {emptyDraft, restoreDraft, type Draft} from './promptDraft';
 
-type SessionKey = string | null;
-type Snapshot = {draft: Draft; error?: string};
+export type SessionKey = string | null;
+export type Snapshot = {draft: Draft; error?: string};
+export type DraftEdit = Partial<Snapshot> & {take?: Draft; restore?: Draft};
 type Listener = () => void;
 const emptySnapshot: Snapshot = {draft: emptyDraft};
 
-export interface DraftStore {
-  getSnapshot(session: SessionKey): Snapshot;
-  subscribe(session: SessionKey, listener: Listener): () => void;
-  setDraft(session: SessionKey, draft: Draft): void;
-  setError(session: SessionKey, error: string | undefined): void;
-  clear(session: string): void;
-  take(session: SessionKey, submitted: Draft): void;
-  restore(session: SessionKey, submitted: Draft): void;
-  moveNewDraft(session: string, initial: Draft, stillHere: boolean): void;
+function editInput(input: Snapshot, edit: DraftEdit) {
+  let {draft = input.draft} = edit;
+  const error = 'error' in edit ? edit.error : input.error;
+  if (edit.take === draft) draft = emptyDraft;
+  if (edit.restore) draft = restoreDraft(edit.restore, draft === emptyDraft ? undefined : draft);
+  if (!draft.text && !draft.images.length && !draft.files.length) draft = emptyDraft;
+  if (draft === input.draft && error === input.error) return input;
+  return draft === emptyDraft && error === undefined ? emptySnapshot : {draft, error};
 }
 
-export function createDraftStore(): DraftStore {
-  const drafts = new Map<SessionKey, Snapshot>();
-  const listeners = new Map<SessionKey, Set<Listener>>();
-  const getSnapshot = (session: SessionKey) => drafts.get(session) ?? emptySnapshot;
+export function createDraftStore<Operation = never>() {
+  type Session = {input: Snapshot; operation?: Operation};
+  const initial: Session = {input: emptySnapshot};
+  const sessions = new Map<SessionKey, Session>();
+  const listeners = {
+    input: new Map<SessionKey, Set<Listener>>(),
+    operation: new Map<SessionKey, Set<Listener>>(),
+  };
+  const get = (id: SessionKey) => sessions.get(id) ?? initial;
+  const getSnapshot = (id: SessionKey) => get(id).input;
+  const getOperation = (id: SessionKey) => get(id).operation;
 
-  function replace(session: SessionKey, draft: Draft, error?: string) {
-    if (!draft.text && !draft.images.length && !draft.files.length) draft = emptyDraft;
-    const previous = getSnapshot(session);
-    if (previous.draft === draft && previous.error === error) return false;
-    if (draft === emptyDraft && error === undefined) drafts.delete(session);
-    else drafts.set(session, {draft, error});
-    return true;
+  function subscribe(id: SessionKey, listener: Listener, slice: 'input' | 'operation' = 'input') {
+    const channel = listeners[slice];
+    let group = channel.get(id);
+    if (!group) channel.set(id, group = new Set());
+    group.add(listener);
+    return () => {
+      if (group.delete(listener) && !group.size) channel.delete(id);
+    };
   }
 
-  function notify(session: SessionKey) {
-    const subscribers = listeners.get(session);
-    if (subscribers) for (const listener of subscribers) listener();
+  function notify(id: SessionKey, before: Session) {
+    const current = get(id);
+    if (current.input !== before.input) listeners.input.get(id)?.forEach(listener => listener());
+    if (current.operation !== before.operation) listeners.operation.get(id)?.forEach(listener => listener());
   }
 
-  function set(session: SessionKey, draft: Draft, error?: string) {
-    if (replace(session, draft, error)) notify(session);
+  function replace(id: SessionKey, edit: DraftEdit, operation?: Operation) {
+    const before = get(id);
+    const input = editInput(before.input, edit);
+    operation ??= before.operation;
+    if (input !== before.input || operation !== before.operation) {
+      if (input === emptySnapshot && operation === undefined) sessions.delete(id);
+      else sessions.set(id, {input, operation});
+    }
+    return before;
+  }
+
+  function commit(id: SessionKey, edit: DraftEdit, operation?: Operation) {
+    const before = replace(id, edit, operation);
+    notify(id, before);
   }
 
   return {
-    getSnapshot,
-    subscribe(session, listener) {
-      let subscribers = listeners.get(session);
-      if (!subscribers) listeners.set(session, subscribers = new Set());
-      subscribers.add(listener);
-      return () => {
-        if (subscribers.delete(listener) && !subscribers.size) listeners.delete(session);
-      };
+    getSnapshot, subscribe, getOperation, commit,
+    setDraft: (id: SessionKey, draft: Draft) => commit(id, {draft}),
+    setError: (id: SessionKey, error: string | undefined) => commit(id, {error}),
+    take: (id: SessionKey, take: Draft) => commit(id, {take}),
+    restore: (id: SessionKey, restore: Draft) => commit(id, {restore}),
+    clear(id: string) {
+      const before = get(id);
+      if (sessions.delete(id)) notify(id, before);
     },
-    setDraft(session, draft) {
-      set(session, draft, getSnapshot(session).error);
-    },
-    setError(session, error) {
-      set(session, getSnapshot(session).draft, error);
-    },
-    clear(session) {
-      set(session, emptyDraft);
-    },
-    take(session, submitted) {
-      const {draft, error} = getSnapshot(session);
-      if (draft === submitted) set(session, emptyDraft, error);
-    },
-    restore(session, submitted) {
-      const {draft, error} = getSnapshot(session);
-      set(session, restoreDraft(submitted, draft === emptyDraft ? undefined : draft), error);
-    },
-    moveNewDraft(session, initial, stillHere) {
-      const {draft, error} = getSnapshot(null);
+    moveNewDraft(id: string, initial: Draft, stillHere: boolean) {
+      const {draft} = getSnapshot(null);
       if (draft === emptyDraft || (!stillHere && draft !== initial)) return;
-      replace(null, emptyDraft, error);
-      const changed = replace(session, draft, getSnapshot(session).error);
-      notify(null);
-      if (changed) notify(session);
+      const source = replace(null, {draft: emptyDraft});
+      const target = replace(id, {draft});
+      notify(null, source);
+      notify(id, target);
     },
   };
 }
