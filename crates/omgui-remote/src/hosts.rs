@@ -1,5 +1,5 @@
 use omgui_util_api::RwLockExt;
-use omgui_util_api::error::{Errc, Error, Result, fail};
+use omgui_util_api::error::{Errc, Error, Result, err, fail};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -57,13 +57,17 @@ impl HostRegistry {
         self.0.read_ok().get(name).map(|host| (**host).clone())
     }
 
+    pub fn contains(&self, name: &str) -> bool {
+        self.0.read_ok().contains_key(name)
+    }
+
     pub(crate) fn snapshot(&self, name: &str) -> Option<Arc<Host>> {
         self.0.read_ok().get(name).cloned()
     }
 }
 
 pub(crate) fn refused(why: impl std::fmt::Display) -> Error {
-    omgui_util_api::error::err(Errc::PermissionDenied, format!("refused by host limits: {why}"))
+    err(Errc::PermissionDenied, format!("refused by host limits: {why}"))
 }
 
 pub(crate) trait Limits {
@@ -101,15 +105,19 @@ pub(crate) fn normalize(path: &str) -> Result<String> {
     if !path.starts_with('/') {
         return Err(refused(format!("path `{path}` is not absolute")));
     }
-    let mut parts: Vec<&str> = Vec::new();
+    let mut normalized = String::with_capacity(path.len());
     for part in path.split('/') {
         match part {
             "" | "." => {}
-            ".." => drop(parts.pop()),
-            p => parts.push(p),
+            ".." => normalized.truncate(normalized.rfind('/').unwrap_or(0)),
+            name => {
+                normalized.push('/');
+                normalized.push_str(name);
+            }
         }
     }
-    Ok(format!("/{}", parts.join("/")))
+    if normalized.is_empty() { normalized.push('/'); }
+    Ok(normalized)
 }
 
 pub(crate) fn within(path: &str, prefix: &str) -> bool {
@@ -150,11 +158,11 @@ impl OpenSshCli {
         command.arg("--").arg(host);
         let output = track(&mut command, Owner::Job("OpenSSH configuration".into()))?.output();
         let output = output.map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => omgui_util_api::error::err(
+            std::io::ErrorKind::NotFound => err(
                 Errc::NotFound,
                 format!("no OpenSSH client found (`{}` is not installed or not on PATH); install OpenSSH to use Remote hosts", self.program.display()),
             ),
-            _ => omgui_util_api::error::err(Errc::InvalidArgument, format!("resolving {host}: {e}")),
+            _ => err(Errc::InvalidArgument, format!("resolving {host}: {e}")),
         })?;
         if !output.status.success() {
             return fail(Errc::InvalidArgument, format!("resolving {host}: ssh -G: {}", String::from_utf8_lossy(&output.stderr).trim()));
@@ -220,10 +228,7 @@ pub fn remote_host(host: String) -> RemoteHost {
 
 pub fn import_aliases(entries: &mut BTreeMap<String, RemoteHost>, ssh: &OpenSshCli) -> Vec<String> {
     let added: Vec<String> = ssh.aliases().into_iter().filter(|alias| !entries.contains_key(alias)).collect();
-    entries.extend(added.iter().map(|alias| {
-        let entry = remote_host(alias.clone());
-        (alias.clone(), entry)
-    }));
+    entries.extend(added.iter().map(|alias| (alias.clone(), remote_host(alias.clone()))));
     added
 }
 
@@ -240,12 +245,12 @@ fn chain(ssh: &OpenSshCli, host: &str, user: Option<&str>, port: Option<u16>, ju
     let list = jump.or(resolved.proxy_jump.as_deref()).filter(|l| !l.eq_ignore_ascii_case("none"));
     let mut jumps = Vec::new();
     for (i, spec) in list.into_iter().flat_map(|l| l.split(',')).enumerate() {
-        let (h, u, p) = parse_jump(spec.trim()).map_err(|message| omgui_util_api::error::err(Errc::InvalidArgument, format!("resolving {host}: {message}")))?;
+        let (h, u, p) = parse_jump(spec.trim()).map_err(|message| err(Errc::InvalidArgument, format!("resolving {host}: {message}")))?;
         if i == 0 {
             stack.push(key.clone());
             let (first, before) = chain(ssh, h, u, p, None, stack)?;
             stack.pop();
-            jumps.extend(before);
+            jumps = before;
             jumps.push(first);
         } else {
             jumps.push(endpoint(h, ssh.lookup(h, u, p)?));

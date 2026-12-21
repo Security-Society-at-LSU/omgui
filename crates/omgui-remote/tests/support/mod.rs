@@ -38,11 +38,7 @@ pub struct TestServer {
 }
 
 impl TestServer {
-    pub async fn start(authorized: &str, root: PathBuf) -> Self {
-        Self::start_mode(authorized, root, false).await
-    }
-
-    async fn start_mode(authorized: &str, root: PathBuf, in_place: bool) -> Self {
+    pub async fn start(authorized: &str, root: PathBuf, in_place: bool) -> Self {
         std::fs::create_dir_all(root.join("srv")).unwrap();
         let exe = omgui_net::find_netd()
             .expect("Set OMGUI_NETD to a daemon built with -tags omgui_netd_test");
@@ -100,10 +96,8 @@ impl TestServer {
         std::fs::read_to_string(self.root.join(".ssh-test-log"))
             .unwrap_or_default()
             .lines()
-            .filter_map(|line| {
-                line.strip_prefix(prefix)
-                    .map(|rest| rest.trim_start().to_owned())
-            })
+            .filter_map(|line| line.strip_prefix(prefix))
+            .map(|rest| rest.trim_start().to_owned())
             .collect()
     }
 }
@@ -127,41 +121,21 @@ pub fn endpoint(port: u16) -> Endpoint {
     }
 }
 
-pub fn limits(paths: &[&str], read_only: bool, commands: bool, auto_approve: bool) -> RemoteHost {
-    RemoteHost {
-        host: "127.0.0.1".into(),
-        user: None,
-        port: None,
-        proxy_jump: None,
-        allowed_paths: paths.iter().map(|p| (*p).to_owned()).collect(),
-        read_only,
-        commands,
-        auto_approve,
-    }
+#[derive(Default)]
+pub struct Setup {
+    pub unknown_key: bool,
+    pub accept_keys: bool,
+    pub approvals: Vec<Approval>,
+    pub in_place: bool,
 }
 
 impl Rig {
-    pub async fn new(
-        entry: RemoteHost,
-        known: Option<&str>,
-        accept_keys: bool,
-        approvals: Vec<Approval>,
-    ) -> Self {
-        Self::new_with_mode(entry, known, accept_keys, approvals, false).await
-    }
-
-    pub async fn new_with_mode(
-        entry: RemoteHost,
-        known: Option<&str>,
-        accept_keys: bool,
-        approvals: Vec<Approval>,
-        in_place: bool,
-    ) -> Self {
+    pub async fn new(entry: RemoteHost, setup: Setup) -> Self {
+        let Setup { unknown_key, accept_keys, approvals, in_place } = setup;
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::start_mode("", dir.path().join("box"), in_place).await;
-        let socket = PathBuf::from(&server.started.agent);
+        let server = TestServer::start("", dir.path().join("box"), in_place).await;
         let known_hosts = dir.path().join("known_hosts");
-        std::fs::write(&known_hosts, known.unwrap_or(&server.started.known_line)).unwrap();
+        std::fs::write(&known_hosts, if unknown_key { "" } else { &server.started.known_line }).unwrap();
         let queue = Arc::new(PromptQueue::new());
         let asked = Arc::new(Mutex::new(Vec::new()));
         let mut changes = queue.subscribe();
@@ -184,7 +158,7 @@ impl Rig {
         let config = RemoteServiceConfig {
             known_hosts: vec![known_hosts.clone()],
             known_hosts_write: known_hosts.clone(),
-            agent: Some(socket),
+            agent: Some(PathBuf::from(&server.started.agent)),
         };
         let service = Arc::new(RemoteService::new(Audit::memory(), queue, config, || {
             omgui_trust::NodeIdentity::generate().map(|id| Arc::new(id) as _)
@@ -195,14 +169,8 @@ impl Rig {
             jumps: Vec::new(),
             entry,
         }]);
-        Self {
-            dir,
-            server,
-            known_hosts,
-            asked,
-            tools: tools(service.clone()),
-            service,
-        }
+        let tools = tools(service.clone());
+        Self { dir, server, known_hosts, asked, tools, service }
     }
 
     pub async fn call(

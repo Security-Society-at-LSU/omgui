@@ -20,17 +20,23 @@ fn file(host: &str, op: &str, path: &str, extra: Value) -> Value {
 }
 
 fn open() -> RemoteHost {
-    limits(&["/"], false, true, true)
+    RemoteHost {
+        allowed_paths: vec!["/".into()],
+        read_only: false,
+        commands: true,
+        auto_approve: true,
+        ..omgui_remote::remote_host("127.0.0.1".into())
+    }
 }
 
 #[tokio::test]
 async fn limits_refuse_before_connecting_and_every_refusal_is_audited() {
-    let rig = Rig::new(open(), None, false, Vec::new()).await;
+    let rig = Rig::new(open(), Setup::default()).await;
     let limits = [
         ("ro", RemoteHost { read_only: true, ..open() }),
         ("nocmd", RemoteHost { commands: false, ..open() }),
         ("srv", RemoteHost { allowed_paths: vec!["/srv".into(), "rel".into()], ..open() }),
-        ("none", limits(&[], false, true, false)),
+        ("none", RemoteHost { allowed_paths: Vec::new(), auto_approve: false, ..open() }),
     ];
     rig.service.hosts().replace_all(limits.map(|(name, entry)| Host { name: name.into(), target: endpoint(rig.server.started.port), jumps: Vec::new(), entry }));
     let x = json!({"content": "x"});
@@ -58,14 +64,14 @@ async fn limits_refuse_before_connecting_and_every_refusal_is_audited() {
 
 #[tokio::test]
 async fn new_host_keys_are_asked_once_and_changed_ones_refused() {
-    let rig = Rig::new(open(), Some(""), true, Vec::new()).await;
+    let rig = Rig::new(open(), Setup { unknown_key: true, accept_keys: true, ..Default::default() }).await;
     rig.call("s", REMOTE_BASH, bash("box", "echo 1")).await.unwrap();
     assert_eq!(std::fs::read_to_string(&rig.known_hosts).unwrap(), rig.server.started.known_line);
     rig.service.disconnect("box").await;
     rig.call("s", REMOTE_BASH, bash("box", "echo 2")).await.unwrap();
     assert_eq!((rig.server.seen("connect").len(), rig.asked().0), (2, vec![rig.server.started.port]));
 
-    let rig = Rig::new(open(), None, false, Vec::new()).await;
+    let rig = Rig::new(open(), Setup::default()).await;
     let known = format!("[127.0.0.1]:{} {}\n", rig.server.started.port, rig.server.started.authorized);
     std::fs::write(&rig.known_hosts, &known).unwrap();
     let err = rig.call("s", REMOTE_BASH, bash("box", "echo pwned")).await.unwrap_err();
@@ -77,9 +83,9 @@ async fn new_host_keys_are_asked_once_and_changed_ones_refused() {
 
 #[tokio::test]
 async fn proxyjump_chains_resolve_with_ssh_g_and_tunnel_through_each_hop() {
-    let rig = Rig::new(open(), None, true, Vec::new()).await;
-    let inner = TestServer::start(&rig.server.started.authorized, rig.dir.path().join("inner")).await;
-    let target = TestServer::start(&rig.server.started.authorized, rig.dir.path().join("target")).await;
+    let rig = Rig::new(open(), Setup { accept_keys: true, ..Default::default() }).await;
+    let inner = TestServer::start(&rig.server.started.authorized, rig.dir.path().join("inner"), false).await;
+    let target = TestServer::start(&rig.server.started.authorized, rig.dir.path().join("target"), false).await;
     let (outer, mid, end) = (rig.server.started.port, inner.started.port, target.started.port);
     let config = rig.dir.path().join("ssh_config");
     let text = format!(
@@ -105,7 +111,7 @@ async fn proxyjump_chains_resolve_with_ssh_g_and_tunnel_through_each_hop() {
 
 #[tokio::test]
 async fn symlinks_cannot_escape_the_allowed_paths() {
-    let rig = Rig::new(RemoteHost { allowed_paths: vec!["/srv".into(), "/www".into()], ..open() }, None, false, Vec::new()).await;
+    let rig = Rig::new(RemoteHost { allowed_paths: vec!["/srv".into(), "/www".into()], ..open() }, Setup::default()).await;
     for (path, node) in [
         ("/etc", Node::Dir), ("/data", Node::Dir), ("/data/www", Node::Dir),
         ("/etc/shadow", Node::File("secret")), ("/data/ok.txt", Node::File("fine")), ("/data/www/real.html", Node::File("v1")),
@@ -137,9 +143,9 @@ async fn symlinks_cannot_escape_the_allowed_paths() {
 
 #[tokio::test]
 async fn approvals_gate_writes_and_commands_per_session_and_class() {
-    let limits = limits(&["/"], false, true, false);
+    let limits = RemoteHost { auto_approve: false, ..open() };
     let approvals = vec![Approval::Deny { reason: Some("not now".into()) }, Approval::AllowSession, Approval::AllowSession];
-    let rig = Rig::new(limits, None, false, approvals).await;
+    let rig = Rig::new(limits, Setup { approvals, ..Default::default() }).await;
     rig.server.put("/srv/f", Node::File("orig"));
     let write = |content: &str| file("box", "write", "/srv/f", json!({ "content": content }));
     let steps = [
@@ -178,7 +184,7 @@ async fn status(url: &str, authorization: &str) -> u16 {
 
 #[tokio::test]
 async fn http_serves_a_session_only_while_its_token_is_valid() {
-    let rig = Rig::new(open(), None, false, Vec::new()).await;
+    let rig = Rig::new(open(), Setup::default()).await;
     let http = RemoteHttp::start(rig.tools.clone(), omgui_mcp::HttpServer).await.unwrap();
     let McpTransport::Http { url, headers } = http.session_spec("claude-session").transport else { panic!("an HTTP spec") };
     let token = &headers["Authorization"];
@@ -189,10 +195,17 @@ async fn http_serves_a_session_only_while_its_token_is_valid() {
 
 #[tokio::test]
 async fn sftp_write_falls_back_and_reads_are_capped() {
-    let rig = Rig::new_with_mode(open(), None, false, Vec::new(), true).await;
+    let rig = Rig::new(open(), Setup { in_place: true, ..Default::default() }).await;
     rig.server.put("/srv/file", Node::File("original"));
     let out = rig.call("s", REMOTE_FILE, file("box", "write", "/srv/file", json!({"content": "updated"}))).await.unwrap();
     assert!(out.contains(r#""mode": "in_place""#), "{out}");
+    assert_eq!(std::fs::read_to_string(rig.server.local("/srv/file")).unwrap(), "updated");
+
+    for (old, expected) in [("d", "occurs 2 times; it must be unique"), ("missing", "string not found")] {
+        let edit = file("box", "edit", "/srv/file", json!({"old": old, "new": "é"}));
+        let error = rig.call("s", REMOTE_FILE, edit).await.unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
     assert_eq!(std::fs::read_to_string(rig.server.local("/srv/file")).unwrap(), "updated");
 
     let max = 8 * 1024 * 1024;
@@ -204,7 +217,7 @@ async fn sftp_write_falls_back_and_reads_are_capped() {
 
 #[tokio::test]
 async fn exec_caps_each_output_stream_and_cancellation_signals_the_server() {
-    let rig = Rig::new(open(), None, false, Vec::new()).await;
+    let rig = Rig::new(open(), Setup::default()).await;
     let out = rig.call("s", REMOTE_BASH, bash("box", "large")).await.unwrap();
     let out: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(out["stdout"].as_str().unwrap().len(), 256 * 1024);
@@ -225,7 +238,7 @@ async fn exec_caps_each_output_stream_and_cancellation_signals_the_server() {
 async fn interactive_shell_delivers_data_resize_and_exit_status() {
     use omgui_remote::ShellRead;
 
-    let rig = Rig::new(open(), None, false, Vec::new()).await;
+    let rig = Rig::new(open(), Setup::default()).await;
     let mut shell = rig.service.open_shell("box", 80, 24).await.unwrap();
     assert_eq!(shell.reader.read().await, ShellRead::Data(bytes::Bytes::from_static(b"ready")));
     shell.writer.resize(120, 40).await.unwrap();
@@ -244,4 +257,5 @@ async fn interactive_shell_delivers_data_resize_and_exit_status() {
     assert!(shell.writer.resize(80, 24).await.is_err());
     let closed = tokio::time::timeout(std::time::Duration::from_secs(5), shell.reader.read()).await.unwrap();
     assert_eq!(closed, ShellRead::Closed { exit_status: None });
+    assert_eq!(shell.reader.read().await, closed);
 }

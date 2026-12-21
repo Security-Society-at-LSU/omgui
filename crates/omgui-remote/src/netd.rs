@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use omgui_net::{BoxReader, BoxWriter, NetdClient, NetdSlot};
 use omgui_bus_api::trust::TlsVerifySigner;
 use omgui_util_api::LockExt;
-use omgui_util_api::error::{Errc, Error, Result};
+use omgui_util_api::error::{Errc, Error, Result, err};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::hosts::{AgentSocket, Host};
 use crate::prompts::{HostKeyPrompt, PromptQueue};
-use crate::service::{MAX_FILE, RemoteServiceConfig};
+use crate::service::RemoteServiceConfig;
 
 pub fn host_name(hostname: &str, port: u16) -> String {
     if port == 22 {
@@ -124,13 +124,14 @@ impl Connector {
                 AgentSocket::Disabled => None,
             };
             json!({"alias": hop.alias, "hostname": hop.hostname, "port": hop.port, "user": hop.user, "agent": agent})
-        }).collect::<Vec<_>>();
+        }).collect::<Value>();
         let netd = self.client().await?;
         let operation = omgui_id::random_hex(16);
         let pending = scopeguard::guard(operation, |id| {
             self.connections.locked().remove(&id);
         });
-        let params = json!({"host": host.name, "hops": hops, "known_hosts": self.config.known_hosts, "known_hosts_write": self.config.known_hosts_write, "operation": pending.as_str()});
+        let mut params = json!({"host": host.name, "hops": [], "known_hosts": self.config.known_hosts, "known_hosts_write": self.config.known_hosts_write, "operation": pending.as_str()});
+        params["hops"] = hops;
         let client = netd.clone();
         let id = omgui_task::detached(|cancel| {
             self.connections.locked().insert(pending.to_string(), cancel.clone());
@@ -153,44 +154,33 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    async fn path_call<T: DeserializeOwned>(&self, method: &str, path: &str) -> Result<T> {
-        self.netd.call(method, &json!({"session": self.id, "path": path})).await
+    fn path_request(&self, path: &str) -> Value {
+        json!({"session": self.id, "path": path})
     }
 
     pub(crate) async fn realpath(&self, path: &str) -> Result<String> {
-        self.path_call("ssh.sftp_realpath", path).await
+        self.netd.call("ssh.sftp_realpath", &self.path_request(path)).await
     }
 
     pub(crate) async fn stat(&self, path: &str, follow: bool) -> Result<Option<FileAttributes>> {
-        self.netd
-            .call(
-                "ssh.sftp_stat",
-                &json!({"session": self.id, "path": path, "follow": follow}),
-            )
-            .await
+        let mut request = self.path_request(path);
+        request["follow"] = Value::Bool(follow);
+        self.netd.call("ssh.sftp_stat", &request).await
     }
 
     pub(crate) async fn read(&self, path: &str) -> Result<Vec<u8>> {
-        let data: String = self.path_call("ssh.sftp_read", path).await?;
-        STANDARD.decode(data).map_err(|e| {
-            omgui_util_api::error::err(
-                Errc::Protocol,
-                format!("sftp on {}: invalid file data: {e}", self.host),
-            )
-        })
+        let data: String = self.netd.call("ssh.sftp_read", &self.path_request(path)).await?;
+        STANDARD.decode(data).map_err(|e| err(Errc::Protocol, format!("sftp on {}: invalid file data: {e}", self.host)))
     }
 
     pub(crate) async fn list(&self, path: &str) -> Result<Vec<FileAttributes>> {
-        self.path_call("ssh.sftp_list", path).await
+        self.netd.call("ssh.sftp_list", &self.path_request(path)).await
     }
 
     pub(crate) async fn write(&self, path: &str, data: &[u8]) -> Result<WriteMode> {
-        self.netd
-            .call(
-                "ssh.sftp_write",
-                &json!({"session": self.id, "path": path, "data": STANDARD.encode(data)}),
-            )
-            .await
+        let mut request = self.path_request(path);
+        request["data"] = Value::String(STANDARD.encode(data));
+        self.netd.call("ssh.sftp_write", &request).await
     }
 
     pub(crate) async fn exec(
@@ -210,19 +200,14 @@ impl Session {
             stream_token: [u8; 16],
         }
 
-        let opened: Opened = self
-            .netd
-            .call(
-                "ssh.open_shell",
-                &json!({"session": self.id, "cols": cols, "rows": rows}),
-            )
-            .await?;
-        let (read, write) = self.netd.open_data_stream(opened.stream_token).await?;
+        let request = json!({"session": self.id, "cols": cols, "rows": rows});
+        let opened: Opened = self.netd.call("ssh.open_shell", &request).await?;
+        let (pipe, write) = self.netd.open_data_stream(opened.stream_token).await?;
         let (frames, receiver) = mpsc::channel(1);
         tokio::spawn(write_shell_frames(write, receiver));
         Ok(Shell {
             reader: ShellReader {
-                pipe: read,
+                pipe,
                 closed: None,
                 _netd: Arc::clone(&self.netd),
             },
@@ -273,13 +258,6 @@ pub(crate) struct FileAttributes {
 pub(crate) enum WriteMode {
     Atomic,
     InPlace,
-}
-
-pub(crate) fn too_large(path: &str, size: u64) -> Error {
-    omgui_util_api::error::err(
-        Errc::InvalidArgument,
-        format!("file {path} is {size} bytes, over the {MAX_FILE} byte limit"),
-    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,18 +355,12 @@ impl ShellWriter {
         &self.host
     }
 
-    fn closed(&self) -> Error {
-        omgui_util_api::error::err(
-            Errc::Closed,
-            format!("the shell on {} is closed", self.host),
-        )
-    }
-
     async fn send(&self, frame: Vec<u8>) -> Result<()> {
-        let sender = self.frames.as_ref().ok_or_else(|| self.closed())?;
+        let closed = || err(Errc::Closed, format!("the shell on {} is closed", self.host));
+        let sender = self.frames.as_ref().ok_or_else(closed)?;
         let (sent, result) = oneshot::channel();
-        sender.send((frame, sent)).await.map_err(|_| self.closed())?;
-        result.await.map_err(|_| self.closed())??;
+        sender.send((frame, sent)).await.map_err(|_| closed())?;
+        result.await.map_err(|_| closed())??;
         Ok(())
     }
 

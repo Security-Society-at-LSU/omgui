@@ -1,5 +1,5 @@
 use omgui_util_api::LockExt;
-use omgui_util_api::error::{Errc, Error, Result, fail};
+use omgui_util_api::error::{Errc, Error, Result, err, fail};
 use omgui_exec::exec::shell_quote;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use crate::netd::Signer;
 
 use crate::audit::{Action, Audit, AuditRecord, Outcome};
 use crate::hosts::{Host, HostRegistry, Limits, normalize, refused, split, within};
-use crate::netd::{Connector, ExecEnd, ExecOutput, FileAttributes, Session, Shell, WriteMode, too_large};
+use crate::netd::{Connector, ExecEnd, ExecOutput, FileAttributes, Session, Shell, WriteMode};
 use crate::prompts::{Approval, ApprovalRequest, PromptQueue};
 
 pub const SERVER_NAME: &str = "remote";
@@ -28,7 +28,7 @@ const FILE_TEXT: &str = "Read, list, write or edit a file on a configured SSH ho
 pub const TOOL_DESCRIPTIONS: [(&str, &str); 2] = [(REMOTE_BASH, BASH_TEXT), (REMOTE_FILE, FILE_TEXT)];
 pub const TERMINAL_SESSION: &str = "terminal";
 
-pub(crate) const MAX_FILE: u64 = 8 * 1024 * 1024;
+const MAX_FILE: usize = 8 * 1024 * 1024;
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 3600;
 
@@ -77,7 +77,7 @@ enum FileOp {
 
 impl FileArgs {
     fn op(&mut self) -> Result<FileOp> {
-        let missing = |field: &str, op: &str| omgui_util_api::error::err(Errc::InvalidArgument, format!("`{field}` is required for op `{op}`"));
+        let missing = |field: &str, op: &str| err(Errc::InvalidArgument, format!("`{field}` is required for op `{op}`"));
         Ok(match self.op {
             FileOpName::Read => FileOp::Read,
             FileOpName::List => FileOp::List,
@@ -85,7 +85,7 @@ impl FileArgs {
                 let content = self.content.take().ok_or_else(|| missing("content", "write"))?;
                 FileOp::Write(match self.encoding.unwrap_or_default() {
                     Encoding::Utf8 => content.into_bytes(),
-                    Encoding::Base64 => STANDARD.decode(content).map_err(|e| omgui_util_api::error::err(Errc::InvalidArgument, format!("`content` is not valid base64: {e}")))?,
+                    Encoding::Base64 => STANDARD.decode(content).map_err(|e| err(Errc::InvalidArgument, format!("`content` is not valid base64: {e}")))?,
                 })
             }
             FileOpName::Edit => FileOp::Edit { old: self.old.take().ok_or_else(|| missing("old", "edit"))?, new: self.new.take().ok_or_else(|| missing("new", "edit"))? },
@@ -128,7 +128,14 @@ fn outcome_of(e: &Error) -> Outcome {
 }
 
 fn cancelled() -> Error {
-    omgui_util_api::error::err(Errc::Cancelled, "cancelled")
+    err(Errc::Cancelled, "cancelled")
+}
+
+fn check_size(path: &str, size: usize) -> Result<()> {
+    if size > MAX_FILE {
+        return fail(Errc::InvalidArgument, format!("file {path} is {size} bytes, over the {MAX_FILE} byte limit"));
+    }
+    Ok(())
 }
 
 fn preview(s: &str) -> String { omgui_util_api::text::ellipsize(s, 200) }
@@ -217,18 +224,18 @@ impl RemoteService {
         self.grants.locked().retain(|(session, _, _), _| session.as_str() != session_id);
     }
 
-    fn audited<T>(&self, session: &str, host: &str, action: Action, target: &str, result: Result<T>, summary: impl FnOnce(&T) -> (Outcome, String)) -> Result<T> {
+    fn audited<T>(&self, session: &str, host: &str, action: Action, target: String, result: Result<T>, summary: impl FnOnce(&T) -> (Outcome, String)) -> Result<T> {
         let (outcome, detail) = match &result {
             Ok(value) => summary(value),
             Err(e) => (outcome_of(e), e.to_string()),
         };
-        let (host, session_id, target) = (host.to_owned(), session.to_owned(), target.to_owned());
+        let (host, session_id) = (host.to_owned(), session.to_owned());
         self.audit.record(&AuditRecord { id: 0, at_ms: omgui_util_api::time::now_ms(), host, session_id, action, target, outcome, detail })?;
         result
     }
 
     fn host(&self, name: &str) -> Result<Arc<Host>> {
-        self.hosts.snapshot(name).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("host `{name}` is not configured")))
+        self.hosts.snapshot(name).ok_or_else(|| err(Errc::NotFound, format!("host `{name}` is not configured")))
     }
 
     async fn approve(&self, session_id: &str, host: &Arc<Host>, action: Action, target: &str, detail: String) -> Result<()> {
@@ -265,7 +272,7 @@ impl RemoteService {
             None => args.command.clone(),
         };
         let result = self.bash_inner(session_id, args, &command, cancel).await;
-        self.audited(session_id, &args.host, Action::Command, &command, result, |out| {
+        self.audited(session_id, &args.host, Action::Command, command, result, |out| {
             let outcome = match out.end {
                 ExecEnd::Exited => Outcome::Ok,
                 ExecEnd::TimedOut => Outcome::TimedOut,
@@ -318,7 +325,7 @@ impl RemoteService {
             host.entry.check_action(Action::Terminal)?;
             self.connector.session(&host).await?.open_shell(cols, rows).await
         };
-        self.audited(TERMINAL_SESSION, host, Action::Terminal, "login shell", result.await, |_| (Outcome::Ok, format!("{cols}x{rows}")))
+        self.audited(TERMINAL_SESSION, host, Action::Terminal, "login shell".into(), result.await, |_| (Outcome::Ok, format!("{cols}x{rows}")))
     }
 
     async fn file(&self, session_id: &str, host: &str, path: &str, op: FileOp, cancel: &CancellationToken) -> Result<FileOutput> {
@@ -333,7 +340,7 @@ impl RemoteService {
             r = self.file_inner(session_id, host, path, &op, action, &mut target) => r,
             () = cancel.cancelled() => Err(cancelled()),
         };
-        self.audited(session_id, host, action, &target, result, |out| {
+        self.audited(session_id, host, action, target, result, |out| {
             let detail = match out {
                 FileOutput::Read { size, .. } => format!("{size} bytes"),
                 FileOutput::List { entries, .. } => format!("{} entries", entries.len()),
@@ -350,7 +357,7 @@ impl RemoteService {
         target.clone_from(&requested);
         host.entry.check_path(&requested)?;
         match op {
-            FileOp::Write(content) if content.len() as u64 > MAX_FILE => return Err(too_large(&requested, content.len() as u64)),
+            FileOp::Write(content) => check_size(&requested, content.len())?,
             FileOp::Edit { old, .. } if old.is_empty() => return fail(Errc::InvalidArgument, "edit needs a non-empty `old` string"),
             _ => {}
         }
@@ -380,16 +387,16 @@ impl RemoteService {
                 FileOutput::Write { bytes: content.len() as u64, path, mode }
             }
             FileOp::Edit { old, new } => {
-                let edit_err = |message: String| omgui_util_api::error::err(Errc::InvalidArgument, format!("edit of {path}: {message}"));
-                let text = String::from_utf8(sftp.read(&path).await?).map_err(|_| edit_err("file is not UTF-8 text".to_owned()))?;
-                let edited = match text.match_indices(old.as_str()).count() {
-                    0 => return Err(edit_err("`old` string not found".to_owned())),
-                    1 => text.replacen(old.as_str(), new, 1),
-                    n => return Err(edit_err(format!("`old` string occurs {n} times; it must be unique"))),
-                };
-                if edited.len() as u64 > MAX_FILE {
-                    return Err(too_large(&path, edited.len() as u64));
+                let edit_err = |message: String| err(Errc::InvalidArgument, format!("edit of {path}: {message}"));
+                let mut edited = String::from_utf8(sftp.read(&path).await?).map_err(|_| edit_err("file is not UTF-8 text".to_owned()))?;
+                let mut matches = edited.match_indices(old.as_str());
+                let (at, _) = matches.next().ok_or_else(|| edit_err("`old` string not found".to_owned()))?;
+                let n = 1 + matches.count();
+                if n != 1 {
+                    return Err(edit_err(format!("`old` string occurs {n} times; it must be unique")));
                 }
+                check_size(&path, edited.len() - old.len() + new.len())?;
+                edited.replace_range(at..at + old.len(), new);
                 let mode = write(edited.as_bytes(), format!("replace {:?} with {:?}", preview(old), preview(new))).await?;
                 FileOutput::Edit { bytes: edited.len() as u64, path, mode }
             }
@@ -410,7 +417,7 @@ async fn real_target(host: &Host, sftp: &Session, path: &str, creating: bool, pr
     } else {
         sftp.realpath(path).await?
     };
-    let unusable = |e: Error| omgui_util_api::error::err(Errc::Protocol, format!("sftp on {}: server returned an unusable real path: {e}", host.name));
+    let unusable = |e: Error| err(Errc::Protocol, format!("sftp on {}: server returned an unusable real path: {e}", host.name));
     let real = normalize(&real).map_err(unusable)?;
     if real != path {
         *target = format!("{path} -> {real}");
@@ -475,8 +482,11 @@ mod tests {
 
     fn entry() -> RemoteHost {
         RemoteHost {
-            host: "127.0.0.1".into(), user: Some("tester".into()), port: Some(1), proxy_jump: None,
-            allowed_paths: Vec::new(), read_only: false, commands: true, auto_approve: false,
+            user: Some("tester".into()),
+            port: Some(1),
+            read_only: false,
+            commands: true,
+            ..crate::remote_host("127.0.0.1".into())
         }
     }
 

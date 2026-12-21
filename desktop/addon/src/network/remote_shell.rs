@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use napi::{Error, Result};
 use napi_derive::napi;
-use omgui_remote::{HostKeyChange, Prompt, ShellRead, ShellWriter};
+use omgui_remote::{HostKeyChange, HostKeyPrompt, Prompt, ShellRead, ShellWriter};
 use omgui_settings::app::ConfigStore;
 use omgui_settings_api::RemoteHost;
 use omgui_util_api::LockExt;
@@ -175,19 +175,11 @@ fn state_json(host: &str, state: &State) -> Value {
     json!({ "state": state, "message": message })
 }
 
-fn host_prompts(app: &omgui_app::Application) -> Vec<Value> {
+fn host_keys(app: &omgui_app::Application) -> impl Iterator<Item = (u64, HostKeyPrompt)> {
     app.pending_host_prompts().into_iter().filter_map(|view| match view.prompt {
-        Prompt::HostKey(prompt) => Some(json!({
-            "id": view.id.to_string(),
-            "host": prompt.host,
-            "hostname": prompt.hostname,
-            "port": prompt.port,
-            "keyType": prompt.key_type,
-            "fingerprint": prompt.fingerprint,
-            "changed": matches!(prompt.change, HostKeyChange::Changed { .. }),
-        })),
+        Prompt::HostKey(prompt) => Some((view.id, prompt)),
         Prompt::Approval(_) => None,
-    }).collect()
+    })
 }
 
 fn to_json(value: &Value) -> Result<String> {
@@ -204,14 +196,24 @@ async fn remote_shell_state(data_dir: String) -> Result<String> {
     let problems = slot.hosts.locked().as_ref().filter(|(cached, _)| cached == &configured)
         .map_or_else(Vec::new, |(_, problems)| problems.clone());
     let hosts: Vec<_> = configured.into_keys().collect();
-    let shells: Vec<Value> = slot.shells.locked().open.iter().map(|(id, shell)| {
+    let mut view = json!({ "hosts": hosts, "problems": problems, "shells": [], "hostKeys": [] });
+    view["shells"] = slot.shells.locked().open.iter().map(|(id, shell)| {
         let entry = &shell.entry;
         let mut row = state_json(&entry.host, &entry.output.locked().state);
         row["id"] = Value::String(id.to_string());
         row["host"] = Value::String(entry.host.clone());
         row
     }).collect();
-    to_json(&json!({ "hosts": hosts, "problems": problems, "shells": shells, "hostKeys": host_prompts(app) }))
+    view["hostKeys"] = host_keys(app).map(|(id, prompt)| json!({
+        "id": id.to_string(),
+        "host": prompt.host,
+        "hostname": prompt.hostname,
+        "port": prompt.port,
+        "keyType": prompt.key_type,
+        "fingerprint": prompt.fingerprint,
+        "changed": matches!(prompt.change, HostKeyChange::Changed { .. }),
+    })).collect();
+    to_json(&view)
 }
 
 #[napi]
@@ -220,9 +222,9 @@ async fn remote_shell_open(data_dir: String, host: String) -> Result<String> {
     let app = lease.load().await?;
     let service = lease.tools().remote_service(&lease, app).await?;
     refresh_hosts(&lease, false).await?;
-    if service.hosts().get(&host).is_none() {
+    if !service.hosts().contains(&host) {
         refresh_hosts(&lease, true).await?;
-        omgui_napi::invalid_if(service.hosts().get(&host).is_none(),
+        omgui_napi::invalid_if(!service.hosts().contains(&host),
             "Choose a configured remote host")?;
     }
     let slot = lease.state().resource::<Slot>();
@@ -230,10 +232,11 @@ async fn remote_shell_open(data_dir: String, host: String) -> Result<String> {
     if shells.open.len() >= MAX_SHELLS {
         return Err(Error::from_reason("Close a remote shell before opening another"));
     }
-    let entry = Arc::new(Entry { host: host.clone(), ..Default::default() });
+    let entry = Arc::new(Entry { host, ..Default::default() });
     let running = Arc::clone(&entry);
     let task = tokio::spawn(async move {
-        let shell = match service.open_shell(&host, DEFAULT_COLS, DEFAULT_ROWS).await {
+        let host = &running.host;
+        let shell = match service.open_shell(host, DEFAULT_COLS, DEFAULT_ROWS).await {
             Ok(shell) => shell,
             Err(error) => return running.set(State::Failed(format!("Remote host {host}: {}", error.message))),
         };
@@ -293,8 +296,7 @@ async fn remote_shell_answer_host_key(data_dir: String, prompt: String, trust: b
     let prompt: u64 = prompt.parse().map_err(|_| invalid("Invalid host key prompt"))?;
     let lease = Lease::acquire(data_dir).await?;
     let app = lease.load().await?;
-    let waiting = app.pending_host_prompts().into_iter().any(|view| view.id == prompt && matches!(view.prompt, Prompt::HostKey(_)));
-    if !waiting {
+    if !host_keys(app).any(|(id, _)| id == prompt) {
         return Err(Error::from_reason("This host key question is no longer waiting"));
     }
     let value = if trust { omgui_remote::host_prompts::TRUST } else { omgui_remote::host_prompts::REJECT };
