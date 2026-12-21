@@ -92,15 +92,15 @@ test('preserves the original placement of a hidden pane in storage and IPC', () 
     }],
   };
   assert.deepEqual(requests.saveLayout.parse([withHidden]), [withHidden]);
-  assert.deepEqual(parseStoredLayout(Buffer.from(JSON.stringify(withHidden))), withHidden);
+  assert.deepEqual(parseStoredLayout(Buffer.from(JSON.stringify(withHidden))), {layout: withHidden, repaired: false});
 });
 
-test('corrupt and oversized stored layouts fall back without accepting a partial layout', () => {
+test('corrupt and oversized stored layouts are rejected and a dangling reference is repaired', () => {
   const json = JSON.stringify(layout);
-  assert.deepEqual(parseStoredLayout(Buffer.from(json)), layout);
+  assert.deepEqual(parseStoredLayout(Buffer.from(json)), {layout, repaired: false});
   assert.equal(parseStoredLayout(Buffer.alloc(0)), null);
   assert.equal(parseStoredLayout(Buffer.from(json.slice(0, -1))), null);
-  assert.equal(parseStoredLayout(Buffer.from(JSON.stringify({ ...layout, maximized: 'missing' }))), null);
+  assert.deepEqual(parseStoredLayout(Buffer.from(JSON.stringify({ ...layout, maximized: 'missing' }))), {layout, repaired: true});
   assert.equal(parseStoredLayout(Buffer.from(json.padEnd(MAX_LAYOUT_BYTES + 1))), null);
 });
 
@@ -237,7 +237,7 @@ test('a user tile instance survives storage and can use the existing one-time po
     root: { ...layout.root, tabs: ['chat', instance], active: instance },
   };
   assert.deepEqual(requests.saveLayout.parse([withTile]), [withTile]);
-  assert.deepEqual(parseStoredLayout(Buffer.from(JSON.stringify(withTile))), withTile);
+  assert.deepEqual(parseStoredLayout(Buffer.from(JSON.stringify(withTile))), {layout: withTile, repaired: false});
   const [tile] = bridgeRequests.authorizeTileWindow.parse([instance]);
   const policy = tileWindowPolicy();
   const frameName = policy.authorize(tile, 'nonce', 0);

@@ -2,6 +2,7 @@
   "extends": "./tsconfig.composite.json",
   "files": [
     "features/tiling/host/detachedGesture.ts",
+    "features/tiling/host/layoutFile.ts",
     "features/tiling/host/wiring.ts",
     "features/tiling/renderer/CommandPicker.tsx",
     "features/tiling/renderer/LayoutTemplates.tsx",
