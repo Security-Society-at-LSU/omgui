@@ -6,7 +6,7 @@ use omgui_fs::write_atomic;
 
 use omgui_settings_api::selector::invalid;
 use omgui_settings_api::selector::THINKING_LEVELS;
-use super::yaml::{Yaml, YamlDocument, ystr, ystrs};
+use super::yaml::{Yaml, YamlDocument, items, ystr, ystrs};
 
 const MAX_NAME_LEN: usize = 64;
 
@@ -82,11 +82,8 @@ impl AgentDefinition {
     }
 
     fn list_key(&self, key: &str) -> Option<Vec<String>> {
-        match self.front.get(&[key])? {
-            Yaml::Array(items) => Some(items.iter().filter_map(|i| i.as_str().map(str::to_owned)).collect()),
-            Yaml::String(s) => Some(vec![s.clone()]),
-            _ => None,
-        }
+        let value @ (Yaml::Array(_) | Yaml::String(_)) = self.front.get(&[key])? else { return None };
+        Some(items(value).iter().filter_map(Yaml::as_str).map(str::to_owned).collect())
     }
 }
 
@@ -307,12 +304,6 @@ pub enum Overwrite {
     Yes,
 }
 
-fn disabled_twin(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(".disabled");
-    PathBuf::from(s)
-}
-
 fn refuse_existing(path: &Path) -> Result<()> {
     if path.symlink_metadata().is_ok() {
         return fail(Errc::AlreadyExists, format!("{} already exists", path.display()));
@@ -327,7 +318,7 @@ pub fn write(dir: &Path, def: &AgentDefinition, overwrite: Overwrite) -> Result<
     let path = dir.join(format!("{}.md", def.name()));
     if overwrite == Overwrite::No {
         refuse_existing(&path)?;
-        refuse_existing(&disabled_twin(&path))?;
+        refuse_existing(&path.with_added_extension("disabled"))?;
     }
     write_atomic(&path, def.to_text().as_bytes(), None).with_context(|| path.display())?;
     Ok(path)
@@ -337,7 +328,7 @@ pub fn set_enabled(path: &Path, enabled: bool) -> Result<PathBuf> {
     let name = path.to_string_lossy();
     let target = match name.strip_suffix(".disabled") {
         Some(stripped) if enabled && stripped.ends_with(".md") => PathBuf::from(stripped),
-        None if !enabled && name.ends_with(".md") => disabled_twin(path),
+        None if !enabled && name.ends_with(".md") => path.with_added_extension("disabled"),
         _ => return Ok(path.to_owned()),
     };
     refuse_existing(&target)?;

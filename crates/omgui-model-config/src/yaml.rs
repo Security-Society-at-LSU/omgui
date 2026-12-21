@@ -385,6 +385,10 @@ fn plain_safe(s: &str) -> bool {
     )
 }
 
+pub(crate) fn items(value: &Yaml) -> &[Yaml] {
+    value.as_vec().map_or_else(|| std::slice::from_ref(value), Vec::as_slice)
+}
+
 pub fn ystr(s: impl Into<String>) -> Yaml { Yaml::String(s.into()) }
 pub fn ystrs<S: Into<String>>(items: impl IntoIterator<Item = S>) -> Yaml { Yaml::Array(items.into_iter().map(ystr).collect()) }
 

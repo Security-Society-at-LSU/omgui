@@ -6,7 +6,7 @@ use omgui_fs::Snapshot;
 use omgui_settings_api::validation::SettingsValidator;
 use omgui_settings_api::selector::invalid;
 use omgui_settings_api::selector::{Selector, validate_role_name};
-use super::yaml::{Yaml, YamlDocument, load_doc, to_json, ymap, ystr, ystrs};
+use super::yaml::{Yaml, YamlDocument, items, load_doc, to_json, ymap, ystr, ystrs};
 
 const KIND_ROLES: [&str; 5] = ["image", "web", "speech", "dictation", "judge"];
 const PATH_KEYS: [&str; 4] = ["path", "paths", "pathPrefix", "pathPrefixes"];
@@ -32,7 +32,7 @@ impl ScopedList {
 pub struct OmpConfig {
     doc: YamlDocument,
     snapshot: Snapshot,
-    touched: Vec<Vec<String>>,
+    touched: Vec<String>,
 }
 
 impl OmpConfig {
@@ -62,8 +62,10 @@ impl OmpConfig {
     }
 
     pub async fn validate(&self, validator: &dyn SettingsValidator<serde_json::Value>) -> Result<()> {
-        let value = |path: &Vec<String>| self.doc.get(&path.iter().map(String::as_str).collect::<Vec<_>>()).map_or(serde_json::Value::Null, to_json);
-        let expected: Vec<(String, serde_json::Value)> = self.touched.iter().map(|path| (path.join("."), value(path))).collect();
+        let expected: Vec<_> = self.touched.iter().map(|key| {
+            let value = self.doc.get(&key.split('.').collect::<Vec<_>>());
+            (key.clone(), value.map_or(serde_json::Value::Null, to_json))
+        }).collect();
         validator.check_config(self.doc.text(), &expected).await
     }
 
@@ -74,12 +76,9 @@ impl OmpConfig {
             Some(value) => self.doc.set(path, value).map(|()| true)?,
             None => self.doc.remove(path)?,
         };
-        let setting: Vec<String> = match path {
-            ["retry", "fallbackChains", ..] => vec!["retry".into(), "fallbackChains".into()],
-            _ => vec![path[0].to_owned()],
-        };
-        if changed && !self.touched.contains(&setting) {
-            self.touched.push(setting);
+        let key = if path.starts_with(&["retry", "fallbackChains"]) { "retry.fallbackChains" } else { path[0] };
+        if changed && !self.touched.iter().any(|s| s == key) {
+            self.touched.push(key.to_owned());
         }
         Ok(changed)
     }
@@ -132,22 +131,15 @@ impl OmpConfig {
     }
 
     pub fn editable_fallbacks(&self, role: &str) -> Result<Vec<Selector>> {
-        let items = match self.doc.get(&["retry", "fallbackChains", role]) {
-            None => return Ok(Vec::new()),
-            Some(Yaml::Array(items)) => items.as_slice(),
-            Some(single) => std::slice::from_ref(single),
-        };
-        items.iter().map(|item| {
+        let Some(value) = self.doc.get(&["retry", "fallbackChains", role]) else { return Ok(Vec::new()) };
+        items(value).iter().map(|item| {
             Selector::parse(item.as_str().ok_or_else(|| invalid("retry.fallbackChains", "expected a model selector string"))?)
         }).collect()
     }
 
     pub fn fallback_chain(&self, role: &str) -> Result<Option<Vec<Selector>>> {
-        match self.doc.get(&["retry", "fallbackChains", role]) {
-            Some(Yaml::Array(items)) => items.iter().filter_map(Yaml::as_str).map(Selector::parse).collect::<Result<_>>().map(Some),
-            Some(Yaml::String(s)) => Ok(Some(vec![Selector::parse(s)?])),
-            _ => Ok(None),
-        }
+        let Some(value @ (Yaml::Array(_) | Yaml::String(_))) = self.doc.get(&["retry", "fallbackChains", role]) else { return Ok(None) };
+        items(value).iter().filter_map(Yaml::as_str).map(Selector::parse).collect::<Result<_>>().map(Some)
     }
 
     pub fn set_fallback_chain(&mut self, role: &str, fallbacks: &[Selector]) -> Result<()> {
@@ -215,13 +207,8 @@ fn parse_scoped(item: &Yaml) -> Option<ScopedEntry> {
         _ => return None,
     };
     let strings = |keys: &[&str]| -> Vec<String> {
-        keys.iter()
-            .flat_map(|key| match map.get(&ystr(*key)) {
-                Some(Yaml::String(s)) => vec![s.clone()],
-                Some(Yaml::Array(a)) => a.iter().filter_map(Yaml::as_str).map(str::to_owned).collect(),
-                _ => Vec::new(),
-            })
-            .collect()
+        keys.iter().filter_map(|key| map.get(&ystr(*key))).flat_map(items)
+            .filter_map(Yaml::as_str).map(str::to_owned).collect()
     };
     let (paths, values) = (strings(&PATH_KEYS), strings(&VALUE_KEYS));
     (!paths.is_empty() && !values.is_empty()).then_some(ScopedEntry::Paths { paths, values })

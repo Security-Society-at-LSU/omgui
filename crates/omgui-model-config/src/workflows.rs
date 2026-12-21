@@ -6,7 +6,6 @@ use omgui_util_api::error::{Context, Error, Result};
 use omgui_fs::Snapshot;
 
 use super::config::OmpConfig;
-use super::files::read_optional;
 use omgui_settings_api::validation::SettingsValidator;
 use omgui_settings_api::OmpFiles;
 use omgui_settings_api::selector::invalid;
@@ -332,14 +331,19 @@ impl WorkflowFiles {
         snapshot.rules.ensure_current()
     }
 
+    fn read_for_edit<'a>(&self, snapshot: &'a WorkflowSnapshot) -> Result<(&'a str, Parsed, OmpConfig)> {
+        let text = std::str::from_utf8(snapshot.rules.contents().unwrap_or_default()).map_err(|e| invalid("RULES.md", e.to_string()))?;
+        let parsed = parse(text)?;
+        let config = OmpConfig::from_snapshot(snapshot.config.clone())?;
+        self.check_snapshot(snapshot)?;
+        Ok((text, parsed, config))
+    }
+
     pub async fn save(&self, workflow: &Workflow, previous_role: Option<&str>, snapshot: &WorkflowSnapshot, validator: &dyn SettingsValidator<serde_json::Value>) -> Result<()> {
         self.check_snapshot(snapshot)?;
         validate_role_name(&workflow.role)?;
         if workflow.role.eq_ignore_ascii_case("default") { return Err(invalid("role", "`default` is reserved")); }
-        let text = std::str::from_utf8(snapshot.rules.contents().unwrap_or_default()).map_err(|e| invalid("RULES.md", e.to_string()))?;
-        let parsed = parse(text)?;
-        let mut config = OmpConfig::from_snapshot(snapshot.config.clone())?;
-        self.check_snapshot(snapshot)?;
+        let (text, parsed, mut config) = self.read_for_edit(snapshot)?;
         let roles = config.model_roles()?;
         let old = previous_role.and_then(|role| roles.iter().find(|r| r.role == role));
         if previous_role.is_some() && old.is_none() { return Err(invalid("role", "workflow role no longer exists")); }
@@ -410,10 +414,7 @@ impl WorkflowFiles {
     pub async fn delete(&self, role: &str, snapshot: &WorkflowSnapshot, validator: &dyn SettingsValidator<serde_json::Value>) -> Result<()> {
         self.check_snapshot(snapshot)?;
         if role.eq_ignore_ascii_case("default") { return Err(invalid("role", "`default` is reserved")); }
-        let text = std::str::from_utf8(snapshot.rules.contents().unwrap_or_default()).map_err(|e| invalid("RULES.md", e.to_string()))?;
-        let parsed = parse(text)?;
-        let mut config = OmpConfig::from_snapshot(snapshot.config.clone())?;
-        self.check_snapshot(snapshot)?;
+        let (text, parsed, mut config) = self.read_for_edit(snapshot)?;
         if config.model_role(role)?.is_none() { return Err(invalid("role", "workflow role does not exist")); }
         config.clear_model_role(role)?;
         let new_rules = if let Some(block) = parsed.blocks.iter().find(|b| b.role == role) {
@@ -437,16 +438,14 @@ impl WorkflowFiles {
         let mut rules_snapshot = snapshot.rules.clone();
         if let Err(err) = rules_snapshot.save_checked(new_rules.as_bytes()) {
             if !edited { return Err(err); }
-            match read_optional(&self.config) {
-                Ok(current) if current.as_deref() == Some(config.text()) => {
-                    let restored = match snapshot.config.contents() {
-                        Some(bytes) => omgui_fs::write_atomic(&self.config, bytes, None),
-                        None => std::fs::remove_file(&self.config),
-                    };
-                    return match restored { Ok(()) => Err(err), Err(e) => Err(invalid("workflow", format!("writing RULES.md failed ({err}); restoring config.yml failed ({e})"))) };
-                }
-                _ => return Err(invalid("workflow", format!("writing RULES.md failed ({err}); config.yml changed afterwards and was not restored"))),
+            if !matches!(config.snapshot().is_current(), Ok(true)) {
+                return Err(invalid("workflow", format!("writing RULES.md failed ({err}); config.yml changed afterwards and was not restored")));
             }
+            match snapshot.config.contents() {
+                Some(bytes) => omgui_fs::write_atomic(&self.config, bytes, None),
+                None => std::fs::remove_file(&self.config),
+            }.map_err(|e| invalid("workflow", format!("writing RULES.md failed ({err}); restoring config.yml failed ({e})")))?;
+            return Err(err);
         }
         Ok(())
     }
