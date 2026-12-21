@@ -75,6 +75,8 @@ fn trigger_effects_stay_visible_and_are_reported() {
 fn hostile_formulas_are_rejected_without_overflowing() {
     let vars = Vars { x: 0.5, y: 0.5, w: 0.1, h: 0.1 };
     assert_eq!(eval("(1+2)*-3", &vars, None), Some(-9.0));
+    assert_eq!(eval("max(1,2,3)", &vars, None), Some(2.0));
+    assert_eq!(eval("max(1,2,)", &vars, None), None);
     let parens = format!("{}1{}", "(".repeat(2000), ")".repeat(2000));
     assert_eq!(eval(&parens, &vars, None), None);
     assert_eq!(eval(&"-".repeat(4000), &vars, None), None);

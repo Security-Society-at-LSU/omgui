@@ -1,5 +1,5 @@
 use super::draw_chart;
-use super::geometry::{self, Outline};
+use super::geometry::{self, Outline, polyline};
 use super::model::*;
 use super::text_layout::{self, Line as TextLine, TextLayout};
 use crate::docs::raster::Fonts;
@@ -131,34 +131,27 @@ fn element_box(e: &Element, page: crate::docs::PageSize) -> Xfrm {
     Xfrm { x: bx, y: by, width: bw, height: bh, ..x }
 }
 
-fn own_transform(x: &Xfrm) -> Transform {
-    let (cx, cy) = (x.width / 2.0, x.height / 2.0);
-    Transform::from_translate(x.x + cx, x.y + cy)
+fn element_transform(x: &Xfrm, group: bool) -> Transform {
+    let local = (x.width / 2.0, x.height / 2.0);
+    let center = (x.x + local.0, x.y + local.1);
+    let (cx, cy) = if group { center } else { local };
+    Transform::from_translate(center.0, center.1)
         .pre_rotate(x.rotation)
         .pre_scale(if x.flip_h { -1.0 } else { 1.0 }, if x.flip_v { -1.0 } else { 1.0 })
         .pre_translate(-cx, -cy)
 }
 
-fn text_space(slide_ts: Transform, x: &Xfrm) -> (Transform, bool) {
-    let ts = slide_ts.pre_concat(own_transform(x));
-    if ts.sx * ts.sy - ts.kx * ts.ky < 0.0 { (ts.pre_concat(Transform::from_row(-1.0, 0.0, 0.0, 1.0, x.width, 0.0)), true) } else { (ts, false) }
+fn text_space(ts: Transform, width: f32) -> (Transform, bool) {
+    if ts.sx * ts.sy - ts.kx * ts.ky < 0.0 { (ts.pre_concat(Transform::from_row(-1.0, 0.0, 0.0, 1.0, width, 0.0)), true) } else { (ts, false) }
 }
 
-fn group_transform(x: &Xfrm) -> Transform {
+fn animated(parent: Transform, s: &ShapeState, x: &Xfrm) -> Transform {
+    if s.offset == (0.0, 0.0) && s.scale == (1.0, 1.0) && s.rotation == 0.0 {
+        return parent;
+    }
     let (cx, cy) = (x.x + x.width / 2.0, x.y + x.height / 2.0);
-    Transform::from_translate(cx, cy)
-        .pre_rotate(x.rotation)
-        .pre_scale(if x.flip_h { -1.0 } else { 1.0 }, if x.flip_v { -1.0 } else { 1.0 })
-        .pre_translate(-cx, -cy)
-}
-
-fn state_transform(s: &ShapeState, x: &Xfrm) -> Transform {
-    let (cx, cy) = (x.x + x.width / 2.0, x.y + x.height / 2.0);
-    Transform::from_translate(s.offset.0 + cx, s.offset.1 + cy).pre_rotate(s.rotation).pre_scale(s.scale.0, s.scale.1).pre_translate(-cx, -cy)
-}
-
-fn is_identity(s: &ShapeState) -> bool {
-    s.offset == (0.0, 0.0) && s.scale == (1.0, 1.0) && s.rotation == 0.0
+    let ts = Transform::from_translate(s.offset.0 + cx, s.offset.1 + cy).pre_rotate(s.rotation).pre_scale(s.scale.0, s.scale.1).pre_translate(-cx, -cy);
+    parent.pre_concat(ts)
 }
 
 fn device_scale(ts: &Transform) -> f32 {
@@ -199,16 +192,8 @@ fn reveal_polygon(rect: (f32, f32, f32, f32), reveal: &Reveal) -> Vec<(f32, f32)
 fn reveal_mask(width: u32, height: u32, rect: (f32, f32, f32, f32), reveal: &Reveal, ts: Transform) -> Option<Mask> {
     let mut mask = Mask::new(width, height)?;
     let poly = reveal_polygon(rect, reveal);
-    if poly.len() >= 3 {
-        let mut pb = PathBuilder::new();
-        pb.move_to(poly[0].0, poly[0].1);
-        for p in &poly[1..] {
-            pb.line_to(p.0, p.1);
-        }
-        pb.close();
-        if let Some(path) = pb.finish() {
-            mask.fill_path(&path, FillRule::Winding, true, ts);
-        }
+    if poly.len() >= 3 && let Some(path) = polyline(&poly, true) {
+        mask.fill_path(&path, FillRule::Winding, true, ts);
     }
     Some(mask)
 }
@@ -238,11 +223,15 @@ fn draw_layered(px: &mut PixmapMut, bounds: Option<Rect>, alpha: f32, clip: Opti
     px.draw_pixmap(x0 as i32, y0 as i32, layer.as_ref(), &paint, Transform::identity(), None);
 }
 
-fn device_rect(ts: &Transform, rect: (f32, f32, f32, f32), pad: f32) -> Option<Rect> {
-    let (x, y, w, h) = rect;
-    let pts = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)].map(|(px, py)| map(ts, px, py));
+fn mapped_bounds(ts: &Transform, (x, y, right, bottom): TextRect) -> TextRect {
+    let pts = [(x, y), (right, y), (right, bottom), (x, bottom)].map(|(px, py)| map(ts, px, py));
     let (l, t) = pts.iter().fold((f32::MAX, f32::MAX), |a, p| (a.0.min(p.0), a.1.min(p.1)));
     let (r, b) = pts.iter().fold((f32::MIN, f32::MIN), |a, p| (a.0.max(p.0), a.1.max(p.1)));
+    (l, t, r, b)
+}
+
+fn device_rect(ts: &Transform, (x, y, w, h): TextRect, pad: f32) -> Option<Rect> {
+    let (l, t, r, b) = mapped_bounds(ts, (x, y, x + w, y + h));
     Rect::from_ltrb(l - pad, t - pad, r + pad, b + pad)
 }
 
@@ -286,18 +275,19 @@ fn placement(ctx: &Ctx, e: &Element, parent: Transform) -> Option<(ShapeState, X
         return None;
     }
     let xf = element_box(e, ctx.pres.size);
-    let ts = if is_identity(&st) { parent } else { parent.pre_concat(state_transform(&st, &xf)) };
+    let ts = animated(parent, &st, &xf);
     Some((st, xf, ts))
 }
 
 fn element_bounds(ctx: &Ctx, e: &Element, xf: &Xfrm, slide_ts: Transform) -> Option<Rect> {
     let (w, h) = (xf.width, xf.height);
-    let ts = slide_ts.pre_concat(own_transform(xf));
+    let ts = slide_ts.pre_concat(element_transform(xf, false));
     let dev = device_scale(&ts);
     let line_pad = |line: Option<&Line>| line.map_or(0.0, |l| 4.0 * l.width.max(1.0) * dev);
     let shadow_pad = |s: Option<&Shadow>| s.map_or(0.0, |s| s.blur * dev + s.distance * ctx.scale);
-    let outline_bounds = |geometry: &Geometry, pad: f32| {
-        outline(geometry, w, h).paths.into_iter().filter_map(|sp| sp.path.transform(ts)).fold(None, |acc, p| {
+    let outline_bounds = |outline: Outline, line: Option<&Line>, shadow: Option<&Shadow>| {
+        let pad = line_pad(line) + shadow_pad(shadow) + 2.0;
+        outline.paths.into_iter().filter_map(|sp| sp.path.transform(ts)).fold(None, |acc, p| {
             let b = p.bounds();
             union(acc, Rect::from_ltrb(b.left() - pad, b.top() - pad, b.right() + pad, b.bottom() + pad))
         })
@@ -305,25 +295,27 @@ fn element_bounds(ctx: &Ctx, e: &Element, xf: &Xfrm, slide_ts: Transform) -> Opt
     let mut bounds = device_rect(&ts, (0.0, 0.0, w, h), 2.0);
     match &e.kind {
         ElementKind::Group(children) => {
-            let group_ts = slide_ts.pre_concat(group_transform(xf));
+            let group_ts = slide_ts.pre_concat(element_transform(xf, true));
             for c in children {
                 let Some((_, cxf, cts)) = placement(ctx, c, group_ts) else { continue };
                 bounds = union(bounds, element_bounds(ctx, c, &cxf, cts));
             }
         }
         ElementKind::Shape(shape) => {
-            bounds = union(bounds, outline_bounds(&shape.geometry, line_pad(shape.line.as_ref()) + shadow_pad(shape.shadow.as_ref()) + 2.0));
+            let outline = outline(&shape.geometry, w, h);
+            let rect = outline.text;
+            bounds = union(bounds, outline_bounds(outline, shape.line.as_ref(), shape.shadow.as_ref()));
             if let Some(text) = &shape.text {
-                let (text_ts, mirrored) = text_space(slide_ts, xf);
-                let layout = text_layout::layout(text, text_rect(shape, text, xf, mirrored), ctx.fonts);
+                let (text_ts, mirrored) = text_space(ts, w);
+                let layout = text_layout::layout(text, text_rect(text, xf, mirrored, || rect), ctx.fonts);
                 bounds = union(bounds, text_bounds_on_slide(layout, text_ts));
             }
         }
         ElementKind::Picture(pic) => {
-            bounds = union(bounds, outline_bounds(&pic.geometry, line_pad(pic.line.as_ref()) + shadow_pad(pic.shadow.as_ref()) + 2.0));
+            bounds = union(bounds, outline_bounds(outline(&pic.geometry, w, h), pic.line.as_ref(), pic.shadow.as_ref()));
         }
         ElementKind::Table(table) => {
-            let (text_ts, mirrored) = text_space(slide_ts, xf);
+            let (text_ts, mirrored) = text_space(ts, w);
             for (cell, rect) in table_cells(table, ctx.fonts) {
                 let pad = cell.borders.iter().flatten().map(|l| line_pad(Some(l))).fold(0.0, f32::max) + 2.0;
                 bounds = union(bounds, device_rect(&ts, rect, pad));
@@ -364,12 +356,14 @@ fn draw_animated_paragraphs(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfr
         if !st.visible || st.opacity <= 0.0 {
             continue;
         }
-        let layout = layout.get_or_insert_with(|| {
-            let (_, mirrored) = text_space(parent, xf);
-            text_layout::layout(text, text_rect(shape, text, xf, mirrored), ctx.fonts)
+        let (layout, local) = layout.get_or_insert_with(|| {
+            let local = element_transform(xf, false);
+            let (_, mirrored) = text_space(parent.pre_concat(local), xf.width);
+            let rect = text_rect(text, xf, mirrored, || outline(&shape.geometry, xf.width, xf.height).text);
+            (text_layout::layout(text, rect, ctx.fonts), local)
         });
-        let slide_ts = if is_identity(&st) { parent } else { parent.pre_concat(state_transform(&st, xf)) };
-        let layout_ts = text_space(slide_ts, xf).0.pre_concat(layout.to_local);
+        let ts = animated(parent, &st, xf).pre_concat(*local);
+        let layout_ts = text_space(ts, xf.width).0.pre_concat(layout.to_local);
         let start = layout.lines.partition_point(|l| l.para < para);
         let lines = &layout.lines[start..];
         let lines = &lines[..lines.partition_point(|l| l.para == para)];
@@ -395,10 +389,10 @@ fn draw_animated_paragraphs(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfr
 
 fn draw_element(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, slide_ts: Transform, alpha: f32) {
     if let ElementKind::Group(children) = &e.kind {
-        return draw_elements(ctx, px, children, slide_ts.pre_concat(group_transform(xf)));
+        return draw_elements(ctx, px, children, slide_ts.pre_concat(element_transform(xf, true)));
     }
     let (w, h) = (xf.width, xf.height);
-    let ts = slide_ts.pre_concat(own_transform(xf));
+    let ts = slide_ts.pre_concat(element_transform(xf, false));
     let space = PaintSpace { size: (w, h), ts, alpha };
     match &e.kind {
         ElementKind::Shape(shape) => {
@@ -406,8 +400,8 @@ fn draw_element(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, slide_ts:
             let style = OutlineStyle { fill: &shape.fill, line: shape.line.as_ref() };
             draw_outline(ctx, px, &outline, style, shape.shadow.as_ref(), xf.rotation, space);
             if let Some(text) = &shape.text {
-                let (text_ts, mirrored) = text_space(slide_ts, xf);
-                let layout = text_layout::layout(text, text_rect(shape, text, xf, mirrored), ctx.fonts);
+                let (text_ts, mirrored) = text_space(ts, w);
+                let layout = text_layout::layout(text, text_rect(text, xf, mirrored, || outline.text), ctx.fonts);
                 let layout_ts = text_ts.pre_concat(layout.to_local);
                 for line in layout.lines.iter().filter(|l| (ctx.para_state)(e.id, l.para).is_none()) {
                     draw_text_line(ctx, px, line, layout_ts, alpha);
@@ -423,7 +417,7 @@ fn draw_element(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, slide_ts:
                 draw_play_badge(px, media, w, h, ts, alpha);
             }
         }
-        ElementKind::Table(table) => draw_table(ctx, px, table, xf, slide_ts, alpha),
+        ElementKind::Table(table) => draw_table(ctx, px, table, space),
         ElementKind::Chart(chart) => draw_chart::draw(px, chart, w, h, ctx.fonts, ts, alpha),
         ElementKind::Group(_) => {}
     }
@@ -436,12 +430,12 @@ fn outline(geometry: &Geometry, w: f32, h: f32) -> Outline {
     }
 }
 
-fn text_rect(shape: &ShapeElement, text: &TextBody, xf: &Xfrm, mirrored: bool) -> (f32, f32, f32, f32) {
+fn text_rect(text: &TextBody, xf: &Xfrm, mirrored: bool, fallback: impl FnOnce() -> TextRect) -> TextRect {
     if let Some(r) = &text.rect {
         let (l, t) = (r.x - xf.x, r.y - xf.y);
         return (l, t, l + r.width, t + r.height);
     }
-    let (l, t, r, b) = outline(&shape.geometry, xf.width, xf.height).text;
+    let (l, t, r, b) = fallback();
     if mirrored { (xf.width - r, t, xf.width - l, b) } else { (l, t, r, b) }
 }
 
@@ -528,10 +522,6 @@ fn with_paint(ctx: &Ctx, fill: &Fill, size: (f32, f32), ts: Transform, alpha: f3
     }
 }
 
-fn stops(g: &Gradient, alpha: f32) -> Vec<GradientStop> {
-    g.stops.iter().map(|(pos, c)| GradientStop::new(pos.clamp(0.0, 1.0), sk_color(*c, alpha))).collect()
-}
-
 fn upright(ts: &Transform, w: f32, h: f32) -> Transform {
     if ts.kx == 0.0 && ts.ky == 0.0 && ts.sx > 0.0 && ts.sy > 0.0 {
         return Transform::identity();
@@ -543,43 +533,35 @@ fn upright(ts: &Transform, w: f32, h: f32) -> Transform {
 }
 
 fn gradient_shader(g: &Gradient, w: f32, h: f32, ts: Transform, alpha: f32) -> Option<Shader<'static>> {
-    let stops = stops(g, alpha);
-    if stops.is_empty() {
-        return None;
-    }
+    let stops = match g.stops.as_slice() {
+        [] => return None,
+        [(_, color)] => return Some(Shader::SolidColor(sk_color(*color, alpha))),
+        stops => stops.iter().map(|(pos, c)| GradientStop::new(pos.clamp(0.0, 1.0), sk_color(*c, alpha))).collect(),
+    };
     let unrotate = if g.rotate_with_shape { Transform::identity() } else { upright(&ts, w, h) };
+    let normalized = match &g.kind {
+        GradientKind::Linear { scaled, .. } => *scaled,
+        GradientKind::Path { shape, .. } => shape != "circle",
+    };
+    let (w, h, shader_ts) = if normalized {
+        (1.0, 1.0, unrotate.pre_concat(Transform::from_scale(w.max(1e-3), h.max(1e-3))))
+    } else {
+        (w, h, unrotate)
+    };
     match &g.kind {
-        GradientKind::Linear { angle, scaled } => {
+        GradientKind::Linear { angle, .. } => {
             let a = angle.to_radians();
             let (c, s) = (a.cos(), a.sin());
-            let (start, end, shader_ts) = if *scaled {
-                let half = (c.abs() + s.abs()) / 2.0;
-                ((0.5 - c * half, 0.5 - s * half), (0.5 + c * half, 0.5 + s * half), Transform::from_scale(w.max(1e-3), h.max(1e-3)))
-            } else {
-                let half = (w * c.abs() + h * s.abs()) / 2.0;
-                ((w / 2.0 - c * half, h / 2.0 - s * half), (w / 2.0 + c * half, h / 2.0 + s * half), Transform::identity())
-            };
-            if stops.len() == 1 {
-                return Some(Shader::SolidColor(sk_color(g.stops[0].1, alpha)));
-            }
-            LinearGradient::new(Point::from_xy(start.0, start.1), Point::from_xy(end.0, end.1), stops, SpreadMode::Pad, unrotate.pre_concat(shader_ts))
+            let half = (w * c.abs() + h * s.abs()) / 2.0;
+            let end = |d: f32| Point::from_xy(w / 2.0 + c * d, h / 2.0 + s * d);
+            LinearGradient::new(end(-half), end(half), stops, SpreadMode::Pad, shader_ts)
         }
-        GradientKind::Path { shape, focus } => {
-            let (l, t, r, b) = *focus;
-            let (fx, fy) = ((l + 1.0 - r) / 2.0, (t + 1.0 - b) / 2.0);
+        GradientKind::Path { focus: (l, t, r, b), .. } => {
+            let (x, y) = ((l + 1.0 - r) / 2.0 * w, (t + 1.0 - b) / 2.0 * h);
+            let center = Point::from_xy(x, y);
             let corners = [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
-            if stops.len() == 1 {
-                return Some(Shader::SolidColor(sk_color(g.stops[0].1, alpha)));
-            }
-            if shape == "circle" {
-                let (cx, cy) = (fx * w, fy * h);
-                let radius = corners.iter().map(|(x, y)| ((x * w - cx).powi(2) + (y * h - cy).powi(2)).sqrt()).fold(0.0, f32::max);
-                RadialGradient::new(Point::from_xy(cx, cy), Point::from_xy(cx, cy), radius.max(1e-3), stops, SpreadMode::Pad, unrotate)
-            } else {
-                let radius = corners.iter().map(|(x, y)| ((x - fx).powi(2) + (y - fy).powi(2)).sqrt()).fold(0.0, f32::max);
-                let shader_ts = Transform::from_scale(w.max(1e-3), h.max(1e-3));
-                RadialGradient::new(Point::from_xy(fx, fy), Point::from_xy(fx, fy), radius.max(1e-3), stops, SpreadMode::Pad, unrotate.pre_concat(shader_ts))
-            }
+            let radius = corners.iter().map(|(cx, cy)| ((cx * w - x).powi(2) + (cy * h - y).powi(2)).sqrt()).fold(0.0, f32::max);
+            RadialGradient::new(center, center, radius.max(1e-3), stops, SpreadMode::Pad, shader_ts)
         }
     }
 }
@@ -753,25 +735,14 @@ fn draw_play_badge(px: &mut PixmapMut, media: &Media, w: f32, h: f32, ts: Transf
         px.fill_path(&circle, &paint, FillRule::Winding, ts, None);
     }
     paint.set_color(sk_color(Color([255, 255, 255, 255]), alpha));
-    let mut pb = PathBuilder::new();
-    match media.kind {
-        MediaKind::Video => {
-            pb.move_to(cx - r * 0.35, cy - r * 0.5);
-            pb.line_to(cx + r * 0.55, cy);
-            pb.line_to(cx - r * 0.35, cy + r * 0.5);
-            pb.close();
-        }
-        MediaKind::Audio => {
-            pb.move_to(cx - r * 0.55, cy - r * 0.2);
-            pb.line_to(cx - r * 0.25, cy - r * 0.2);
-            pb.line_to(cx + r * 0.2, cy - r * 0.55);
-            pb.line_to(cx + r * 0.2, cy + r * 0.55);
-            pb.line_to(cx - r * 0.25, cy + r * 0.2);
-            pb.line_to(cx - r * 0.55, cy + r * 0.2);
-            pb.close();
-        }
-    }
-    if let Some(path) = pb.finish() {
+    let points: &[(f32, f32)] = match media.kind {
+        MediaKind::Video => &[(cx - r * 0.35, cy - r * 0.5), (cx + r * 0.55, cy), (cx - r * 0.35, cy + r * 0.5)],
+        MediaKind::Audio => &[
+            (cx - r * 0.55, cy - r * 0.2), (cx - r * 0.25, cy - r * 0.2), (cx + r * 0.2, cy - r * 0.55),
+            (cx + r * 0.2, cy + r * 0.55), (cx - r * 0.25, cy + r * 0.2), (cx - r * 0.55, cy + r * 0.2),
+        ],
+    };
+    if let Some(path) = polyline(points, true) {
         px.fill_path(&path, &paint, FillRule::Winding, ts, None);
     }
 }
@@ -835,17 +806,8 @@ fn end_size(v: &str) -> f32 {
 }
 
 fn path_ends(path: &Path) -> Option<((Point, Point), (Point, Point))> {
-    let mut points: Vec<Point> = Vec::new();
-    let mut closed = false;
-    for s in path.segments() {
-        match s {
-            PathSegment::MoveTo(p) | PathSegment::LineTo(p) => points.push(p),
-            PathSegment::QuadTo(a, p) => points.extend([a, p]),
-            PathSegment::CubicTo(a, b, p) => points.extend([a, b, p]),
-            PathSegment::Close => closed = true,
-        }
-    }
-    if closed || points.len() < 2 {
+    let points = path.points();
+    if points.len() < 2 || path.segments().any(|s| matches!(s, PathSegment::Close)) {
         return None;
     }
     let dir = |from: Point, to: Point| {
@@ -861,12 +823,10 @@ fn path_ends(path: &Path) -> Option<((Point, Point), (Point, Point))> {
 }
 
 fn shorten(path: &Path, head: f32, tail: f32, ends: ((Point, Point), (Point, Point))) -> Option<Path> {
-    let segments: Vec<PathSegment> = path.segments().collect();
-    let count = segments.len();
     let ((_, hd), (_, td)) = ends;
-    let mut pb = PathBuilder::new();
-    for (i, s) in segments.into_iter().enumerate() {
-        let last = i + 1 == count;
+    let mut pb = PathBuilder::with_capacity(path.len(), path.points().len());
+    for (i, s) in path.segments().enumerate() {
+        let last = i + 1 == path.len();
         let pull = |p: Point, d: Point, by: f32| Point::from_xy(p.x - d.x * by, p.y - d.y * by);
         match s {
             PathSegment::MoveTo(p) => {
@@ -896,41 +856,20 @@ fn arrowhead(end: &LineEnd, tip: Point, d: Point, line_width: f32) -> Option<(Pa
     let (len, wid) = (end_size(&end.length) * lw, end_size(&end.width) * lw);
     let n = Point::from_xy(-d.y, d.x);
     let at = |along: f32, across: f32| (tip.x + d.x * along + n.x * across, tip.y + d.y * along + n.y * across);
-    let mut pb = PathBuilder::new();
-    let poly = |pb: &mut PathBuilder, pts: &[(f32, f32)], close: bool| {
-        pb.move_to(pts[0].0, pts[0].1);
-        for p in &pts[1..] {
-            pb.line_to(p.0, p.1);
-        }
-        if close {
-            pb.close();
-        }
-    };
-    let filled = match end.kind.as_str() {
-        "triangle" => {
-            poly(&mut pb, &[at(0.0, 0.0), at(-len, wid / 2.0), at(-len, -wid / 2.0)], true);
-            true
-        }
-        "stealth" => {
-            poly(&mut pb, &[at(0.0, 0.0), at(-len, wid / 2.0), at(-len * 0.6, 0.0), at(-len, -wid / 2.0)], true);
-            true
-        }
-        "diamond" => {
-            poly(&mut pb, &[at(len / 2.0, 0.0), at(0.0, wid / 2.0), at(-len / 2.0, 0.0), at(0.0, -wid / 2.0)], true);
-            true
-        }
+    let points: &[(f32, f32)] = match end.kind.as_str() {
+        "triangle" => &[at(0.0, 0.0), at(-len, wid / 2.0), at(-len, -wid / 2.0)],
+        "stealth" => &[at(0.0, 0.0), at(-len, wid / 2.0), at(-len * 0.6, 0.0), at(-len, -wid / 2.0)],
+        "diamond" => &[at(len / 2.0, 0.0), at(0.0, wid / 2.0), at(-len / 2.0, 0.0), at(0.0, -wid / 2.0)],
+        "arrow" => &[at(-len, wid / 2.0), at(0.0, 0.0), at(-len, -wid / 2.0)],
         "oval" => {
             let oval = PathBuilder::from_oval(Rect::from_xywh(-0.5, -0.5, 1.0, 1.0)?)?;
             let ts = Transform::from_row(d.x * len, d.y * len, n.x * wid, n.y * wid, tip.x, tip.y);
             return Some((oval.transform(ts)?, true));
         }
-        "arrow" => {
-            poly(&mut pb, &[at(-len, wid / 2.0), at(0.0, 0.0), at(-len, -wid / 2.0)], false);
-            false
-        }
         _ => return None,
     };
-    Some((pb.finish()?, filled))
+    let filled = end.kind != "arrow";
+    Some((polyline(points, filled)?, filled))
 }
 
 fn pullback(end: Option<&LineEnd>, line_width: f32) -> f32 {
@@ -1008,10 +947,7 @@ fn draw_shadow(ctx: &Ctx, px: &mut PixmapMut, outline: &Outline, style: &Outline
     let mut bounds: Option<Rect> = None;
     for sp in &outline.paths {
         let Some(b) = sp.path.clone().transform(ts).map(|p| p.bounds()) else { continue };
-        bounds = Some(match bounds {
-            Some(a) => Rect::from_ltrb(a.left().min(b.left()), a.top().min(b.top()), a.right().max(b.right()), a.bottom().max(b.bottom())).unwrap_or(a),
-            None => b,
-        });
+        bounds = union(bounds, Some(b)).or(bounds);
     }
     let Some(bounds) = bounds else { return };
     let line_pad = line.map_or(0.0, |l| l.width * dev);
@@ -1114,9 +1050,9 @@ fn table_cells<'a>(table: &'a Table, fonts: &Fonts) -> Vec<(&'a TableCell, TextR
     }).collect()
 }
 
-fn draw_table(ctx: &Ctx, px: &mut PixmapMut, table: &Table, xf: &Xfrm, slide_ts: Transform, alpha: f32) {
-    let ts = slide_ts.pre_concat(own_transform(xf));
-    let (text_ts, mirrored) = text_space(slide_ts, xf);
+fn draw_table(ctx: &Ctx, px: &mut PixmapMut, table: &Table, space: PaintSpace) {
+    let PaintSpace { ts, size: (width, _), alpha } = space;
+    let (text_ts, mirrored) = text_space(ts, width);
     let cells = table_cells(table, ctx.fonts);
     for &(cell, (x, y, w, h)) in &cells {
         if let Some(rect) = Rect::from_xywh(0.0, 0.0, w.max(0.01), h.max(0.01)) {
@@ -1128,16 +1064,13 @@ fn draw_table(ctx: &Ctx, px: &mut PixmapMut, table: &Table, xf: &Xfrm, slide_ts:
         let edges = [((x, y), (x, y + h)), ((x + w, y), (x + w, y + h)), ((x, y), (x + w, y)), ((x, y + h), (x + w, y + h))];
         for (border, (a, b)) in cell.borders.iter().zip(edges) {
             let Some(line) = border else { continue };
-            let mut pb = PathBuilder::new();
-            pb.move_to(a.0, a.1);
-            pb.line_to(b.0, b.1);
-            if let Some(path) = pb.finish() {
+            if let Some(path) = polyline(&[a, b], false) {
                 stroke_path(ctx, px, &path, line, (w, h), ts, alpha);
             }
         }
     }
     for &(cell, (x, y, w, h)) in &cells {
-        let layout = text_layout::layout(&cell.text, cell_text_rect((x, y, w, h), mirrored.then_some(xf.width)), ctx.fonts);
+        let layout = text_layout::layout(&cell.text, cell_text_rect((x, y, w, h), mirrored.then_some(width)), ctx.fonts);
         let layout_ts = text_ts.pre_concat(layout.to_local);
         for line in &layout.lines {
             draw_text_line(ctx, px, line, layout_ts, alpha);
@@ -1146,32 +1079,36 @@ fn draw_table(ctx: &Ctx, px: &mut PixmapMut, table: &Table, xf: &Xfrm, slide_ts:
 }
 
 fn line_box(line: &TextLine, ts: &Transform) -> Option<TextBox> {
-    let text: String = line.segs.iter().filter(|s| !s.bullet).map(|s| s.text()).collect();
-    if text.trim().is_empty() {
+    let mut text = String::new();
+    let (mut left, mut right) = (f32::MAX, f32::MIN);
+    for seg in line.segs.iter().filter(|s| !s.bullet) {
+        text.extend(seg.chars());
+        left = left.min(seg.x);
+        right = right.max(seg.x + seg.width);
+    }
+    text.truncate(text.trim_end().len());
+    if text.is_empty() {
         return None;
     }
-    let left = line.segs.iter().filter(|s| !s.bullet).map(|s| s.x).fold(f32::MAX, f32::min);
-    let right = line.segs.iter().filter(|s| !s.bullet).map(|s| s.x + s.width).fold(f32::MIN, f32::max);
-    let corners = [(left, line.top), (right, line.top), (right, line.top + line.height), (left, line.top + line.height)].map(|(x, y)| map(ts, x, y));
-    let (x0, y0) = corners.iter().fold((f32::MAX, f32::MAX), |a, p| (a.0.min(p.0), a.1.min(p.1)));
-    let (x1, y1) = corners.iter().fold((f32::MIN, f32::MIN), |a, p| (a.0.max(p.0), a.1.max(p.1)));
-    Some(TextBox { x: x0, y: y0, width: x1 - x0, height: y1 - y0, text: text.trim_end().to_owned() })
+    let (x, y, r, b) = mapped_bounds(ts, (left, line.top, right, line.top + line.height));
+    Some(TextBox { x, y, width: r - x, height: b - y, text })
 }
 
 fn collect_boxes(pres: &Presentation, fonts: &Fonts, elements: &[Element], parent: Transform, out: &mut Vec<TextBox>) {
     for e in elements.iter().filter(|e| !e.hidden) {
         let xf = element_box(e, pres.size);
         match &e.kind {
-            ElementKind::Group(children) => collect_boxes(pres, fonts, children, parent.pre_concat(group_transform(&xf)), out),
+            ElementKind::Group(children) => collect_boxes(pres, fonts, children, parent.pre_concat(element_transform(&xf, true)), out),
             ElementKind::Shape(shape) => {
                 let Some(text) = &shape.text else { continue };
-                let (text_ts, mirrored) = text_space(parent, &xf);
-                let layout: TextLayout = text_layout::layout(text, text_rect(shape, text, &xf, mirrored), fonts);
+                let (text_ts, mirrored) = text_space(parent.pre_concat(element_transform(&xf, false)), xf.width);
+                let rect = text_rect(text, &xf, mirrored, || outline(&shape.geometry, xf.width, xf.height).text);
+                let layout = text_layout::layout(text, rect, fonts);
                 let ts = text_ts.pre_concat(layout.to_local);
                 out.extend(layout.lines.iter().filter_map(|l| line_box(l, &ts)));
             }
             ElementKind::Table(table) => {
-                let (text_ts, mirrored) = text_space(parent, &xf);
+                let (text_ts, mirrored) = text_space(parent.pre_concat(element_transform(&xf, false)), xf.width);
                 for (cell, rect) in table_cells(table, fonts) {
                     let layout = text_layout::layout(&cell.text, cell_text_rect(rect, mirrored.then_some(xf.width)), fonts);
                     let ts = text_ts.pre_concat(layout.to_local);

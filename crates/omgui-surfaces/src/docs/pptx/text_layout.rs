@@ -236,9 +236,28 @@ pub(crate) struct Seg {
 }
 
 impl Seg {
-    pub fn text(&self) -> String {
-        self.glyphs.iter().map(|g| g.ch).collect()
+    fn new(font: Option<FontRef>, size: f32, color: Color, x: f32) -> Self {
+        Self {
+            font, size, color, x, width: 0.0, glyphs: Vec::new(),
+            underline: 0, strike: 0, rise: 0.0, highlight: None, bullet: false, image: None,
+        }
     }
+
+    pub fn chars(&self) -> impl Iterator<Item = char> + '_ {
+        self.glyphs.iter().map(|g| g.ch)
+    }
+}
+
+fn glyph(font: Option<&FontRef>, ch: char, size: f32, fallback: impl FnOnce() -> Option<FontRef>) -> (Option<FontRef>, GlyphId, f32) {
+    let id = font.map_or(GlyphId(0), |f| f.face.glyph(ch));
+    if id.0 == 0 && let Some(f) = fallback() {
+        let alternate = f.face.glyph(ch);
+        if alternate.0 != 0 {
+            let advance = f.advance(alternate) * size;
+            return (Some(f), alternate, advance);
+        }
+    }
+    (font.cloned(), id, font.map_or(BOX_ADVANCE * size, |f| f.advance(id) * size))
 }
 
 pub(crate) struct Line {
@@ -266,7 +285,6 @@ struct Pg {
     advance: f32,
     ch: char,
     space: bool,
-    tab: bool,
 }
 
 const ESCAPEMENT_SCALE: f32 = 0.58;
@@ -346,46 +364,21 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
             size: para.end.size * font_scale,
             font: resolve(fonts, &para.end.font, para.end.bold, para.end.italic),
         };
-        let fallback = |bold: bool, italic: bool| resolve(fonts, "", bold, italic);
         let mut glyphs: Vec<Pg> = Vec::new();
         for (ri, run) in para.runs.iter().enumerate() {
             let st = &styles[ri];
             if matches!(run.kind, RunKind::Break) {
-                glyphs.push(Pg { run: ri, font: st.font.clone(), id: GlyphId(0), size: st.size, advance: 0.0, ch: '\n', space: true, tab: false });
+                glyphs.push(Pg { run: ri, font: st.font.clone(), id: GlyphId(0), size: st.size, advance: 0.0, ch: '\n', space: true });
                 continue;
             }
             let base = if st.props.baseline != 0.0 { st.size * ESCAPEMENT_SCALE } else { st.size };
-            let chars: Vec<(char, f32)> = match st.props.caps.as_deref() {
-                Some("all") => run.text.to_uppercase().chars().map(|c| (c, base)).collect(),
-                Some("small") => run
-                    .text
-                    .chars()
-                    .flat_map(|c| {
-                        let size = if c.is_lowercase() { base * SMALL_CAPS_SCALE } else { base };
-                        c.to_uppercase().map(move |u| (u, size))
-                    })
-                    .collect(),
-                _ => run.text.chars().map(|c| (c, base)).collect(),
-            };
             let mut prev: Option<(GlyphId, *const Face)> = None;
-            for (ch, size) in chars {
-                let ch = if ch == '\u{b}' || ch == '\r' { '\n' } else { ch };
+            let mut push = |ch: char, size: f32| {
+                let ch = if matches!(ch, '\u{b}' | '\r') { '\n' } else { ch };
                 let space = ch.is_whitespace();
-                let mut font = st.font.clone();
-                let mut id = font.as_ref().map_or(GlyphId(0), |f| f.face.glyph(ch));
-                if id.0 == 0
-                    && !space
-                    && let Some(fb) = fallback(st.props.bold, st.props.italic)
-                {
-                    let fid = fb.face.glyph(ch);
-                    if fid.0 != 0 {
-                        (font, id) = (Some(fb), fid);
-                    }
-                }
-                let mut advance = match &font {
-                    Some(f) => f.advance(id) * size,
-                    None => BOX_ADVANCE * size,
-                };
+                let (font, id, mut advance) = glyph(st.font.as_ref(), ch, size, || {
+                    if space { None } else { resolve(fonts, "", st.props.bold, st.props.italic) }
+                });
                 if let (Some(f), Some((p, face))) = (&font, prev)
                     && std::ptr::eq(face, Arc::as_ptr(&f.face))
                     && let Some(last) = glyphs.last_mut()
@@ -397,54 +390,40 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
                 }
                 advance += st.props.spacing;
                 prev = font.as_ref().map(|f| (id, Arc::as_ptr(&f.face)));
-                glyphs.push(Pg { run: ri, font, id, size, advance, ch, space, tab: ch == '\t' });
+                glyphs.push(Pg { run: ri, font, id, size, advance, ch, space });
                 if stacked && !space {
-                    glyphs.push(Pg { run: ri, font: None, id: GlyphId(0), size, advance: 0.0, ch: '\n', space: true, tab: false });
+                    glyphs.push(Pg { run: ri, font: None, id: GlyphId(0), size, advance: 0.0, ch: '\n', space: true });
+                }
+            };
+            let caps = st.props.caps.as_deref();
+            for ch in run.text.chars() {
+                if matches!(caps, Some("small" | "all")) {
+                    let size = if caps == Some("small") && ch.is_lowercase() { base * SMALL_CAPS_SCALE } else { base };
+                    ch.to_uppercase().for_each(|c| push(c, size));
+                } else {
+                    push(ch, base);
                 }
             }
         }
-        let has_text = glyphs.iter().any(|g| !g.space);
-        let bullet_seg = para.bullet.as_ref().filter(|_| has_text).map(|b| {
+        let mut bullet_seg = para.bullet.as_ref().filter(|_| glyphs.iter().any(|g| !g.space)).map(|b| {
             let size = b.size * font_scale;
-            let first = styles.first().map_or(&end_style, |s| s);
-            let family = b.font.clone().unwrap_or_else(|| first.props.font.clone());
+            let family = b.font.as_deref().unwrap_or(&styles.first().unwrap_or(&end_style).props.font);
             let symbol = b.font.as_deref().is_some_and(|f| f.to_ascii_lowercase().starts_with("wingdings") || f.eq_ignore_ascii_case("symbol"));
-            let font = if symbol { resolve(fonts, "DejaVu Sans", false, false) } else { resolve(fonts, &family, false, false) };
-            let mut x = 0.0;
-            let mut gl = Vec::new();
-            if b.image.is_none() {
+            let font = resolve(fonts, if symbol { "DejaVu Sans" } else { family }, false, false);
+            let mut seg = Seg { bullet: true, image: b.image.clone(), ..Seg::new(None, size, b.color, 0.0) };
+            if b.image.is_some() {
+                seg.width = size;
+            } else {
                 for c in b.text.chars() {
                     let ch = if symbol { symbol_char(b.font.as_deref(), c) } else { c };
-                    let mut f = font.clone();
-                    let mut id = f.as_ref().map_or(GlyphId(0), |f| f.face.glyph(ch));
-                    if id.0 == 0
-                        && let Some(fb) = fallback(false, false)
-                        && fb.face.glyph(ch).0 != 0
-                    {
-                        id = fb.face.glyph(ch);
-                        f = Some(fb);
-                    }
-                    let advance = f.as_ref().map_or(BOX_ADVANCE * size, |f| f.advance(id) * size);
-                    gl.push((f, Glyph { id, x, advance, ch }));
-                    x += advance;
+                    let (face, id, advance) = glyph(font.as_ref(), ch, size, || resolve(fonts, "", false, false));
+                    if seg.glyphs.is_empty() { seg.font = face; }
+                    seg.glyphs.push(Glyph { id, x: seg.width, advance, ch });
+                    seg.width += advance;
                 }
             }
-            let width = if b.image.is_some() { size } else { x };
-            let font = gl.first().and_then(|(f, _)| f.clone()).or(font);
-            Seg {
-                font,
-                size,
-                x: 0.0,
-                width,
-                glyphs: gl.into_iter().map(|(_, g)| g).collect(),
-                color: b.color,
-                underline: 0,
-                strike: 0,
-                rise: 0.0,
-                highlight: None,
-                bullet: true,
-                image: b.image.clone(),
-            }
+            seg.font = seg.font.or(font);
+            seg
         });
         let first_size = styles.iter().map(|s| s.size).fold(0.0f32, f32::max).max(if styles.is_empty() { end_style.size } else { 0.0 });
         let spacing = |s: Spacing| match s {
@@ -474,7 +453,7 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
                 i += 1;
                 continue;
             }
-            if glyphs[i].tab {
+            if glyphs[i].ch == '\t' {
                 let abs = line_start_x + x;
                 glyphs[i].advance = ((abs / TAB).floor() + 1.0) * TAB - abs;
             }
@@ -495,7 +474,6 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
                 start = i;
                 x = 0.0;
                 line_start_x = pp.margin_left;
-                continue;
             }
             let avail = wrap_w - line_start_x;
             if word_w > avail + 0.01 {
@@ -538,9 +516,7 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
                     (asc, desc) = (asc.max(a), desc.max(d));
                 }
             }
-            if li == 0
-                && let Some(b) = &bullet_seg
-            {
+            if let Some(b) = &bullet_seg {
                 let (a, d) = metrics(&b.font, b.size);
                 (asc, desc) = (asc.max(a), desc.max(d));
             }
@@ -572,10 +548,7 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
             };
             let mut segs: Vec<Seg> = Vec::new();
             let line_x = start_x + offset;
-            if li == 0
-                && let Some(b) = &bullet_seg
-            {
-                let mut b = b.clone();
+            if let Some(mut b) = bullet_seg.take() {
                 b.x = bullet_x + if matches!(align, Align::Center | Align::Right) && pp.indent >= 0.0 { offset } else { 0.0 };
                 segs.push(b);
             }
@@ -600,18 +573,11 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
                 });
                 if !same {
                     segs.push(Seg {
-                        font: g.font.clone(),
-                        size: g.size,
-                        x: cx,
-                        width: 0.0,
-                        glyphs: Vec::new(),
-                        color: st.props.color,
                         underline: underline(st.props),
                         strike: strike(st.props),
                         rise: st.props.baseline * st.size,
                         highlight: st.props.highlight,
-                        bullet: false,
-                        image: None,
+                        ..Seg::new(g.font.clone(), g.size, st.props.color, cx)
                     });
                 }
                 let seg = segs.last_mut().expect("pushed above");
@@ -813,37 +779,14 @@ pub(super) fn label(fonts: &Fonts, text: &str, (x, y): (f32, f32), style: LabelS
     let mut segs: Vec<Seg> = Vec::new();
     let mut cx = x;
     for ch in text.chars() {
-        let mut f = font.clone();
-        let mut id = f.as_ref().map_or(GlyphId(0), |f| f.face.glyph(ch));
-        if id.0 == 0
-            && !ch.is_whitespace()
-            && let Some(fb) = &fallback
-            && fb.face.glyph(ch).0 != 0
-        {
-            id = fb.face.glyph(ch);
-            f = Some(fb.clone());
-        }
-        let advance = f.as_ref().map_or(BOX_ADVANCE * size, |f| f.advance(id) * size);
+        let (f, id, advance) = glyph(font.as_ref(), ch, size, || if ch.is_whitespace() { None } else { fallback.clone() });
         let same = segs.last().is_some_and(|s| match (&s.font, &f) {
             (Some(a), Some(b)) => Arc::ptr_eq(&a.face, &b.face),
             (None, None) => true,
             _ => false,
         });
         if !same {
-            segs.push(Seg {
-                font: f.clone(),
-                size,
-                x: cx,
-                width: 0.0,
-                glyphs: Vec::new(),
-                color,
-                underline: 0,
-                strike: 0,
-                rise: 0.0,
-                highlight: None,
-                bullet: false,
-                image: None,
-            });
+            segs.push(Seg::new(f, size, color, cx));
         }
         let seg = segs.last_mut().expect("pushed above");
         seg.glyphs.push(Glyph { id, x: cx - seg.x, advance, ch });

@@ -56,7 +56,7 @@ fn shape_states_groups_and_gradients_apply() {
     let state = |id: u32| if id == 3 { ShapeState { offset: (0.0, 50.0), ..ShapeState::default() } } else { ShapeState::default() };
     let page = render_slide(&pres, &slide, 1.0, &fonts, &opts, &state, &none).unwrap();
     assert_eq!((page.pixel(90, 60), page.pixel(10, 60), page.pixel(90, 10)), (Some([255, 0, 0, 255]), Some([255; 4]), Some([255; 4])));
-    let g = group_transform(&Xfrm { rotation: 180.0, ..xf(0.0, 0.0, 100.0, 20.0) });
+    let g = element_transform(&Xfrm { rotation: 180.0, ..xf(0.0, 0.0, 100.0, 20.0) }, true);
     let (x, y) = map(&g, 0.0, 0.0);
     assert!((x - 100.0).abs() < 1e-3 && (y - 20.0).abs() < 1e-3);
     let grad = Gradient { stops: vec![(0.0, Color([0, 0, 0, 255])), (1.0, Color([255, 255, 255, 255]))], kind: GradientKind::Linear { angle: 90.0, scaled: false }, rotate_with_shape: true };

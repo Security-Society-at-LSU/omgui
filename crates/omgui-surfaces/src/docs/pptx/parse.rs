@@ -46,6 +46,7 @@ impl Rels {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct Master {
     pub root: Node,
     pub rels: Rels,
@@ -54,10 +55,6 @@ pub(crate) struct Master {
 }
 
 impl Master {
-    fn empty() -> Self {
-        Self { root: Node::default(), rels: Rels::default(), theme: Theme::default(), clr_map: ClrMap::default() }
-    }
-
     pub fn text_style(&self, kind: &str) -> Option<&Node> {
         let name = match placeholder_family(kind) {
             "title" => "titleStyle",
@@ -89,15 +86,12 @@ pub(crate) struct Scope<'a> {
     pub master: &'a Master,
     pub layout: Option<&'a Layout>,
     pub index: usize,
+    depth: usize,
 }
 
 impl<'a> Scope<'a> {
     pub fn theme(&self) -> &'a Theme {
         self.colors.theme
-    }
-
-    fn with_rels(&self, rels: &'a Rels) -> Self {
-        Scope { rels, colors: self.colors, origin: self.origin, master: self.master, layout: self.layout, index: self.index }
     }
 }
 
@@ -221,14 +215,13 @@ fn placeholder_sources<'a>(s: &Scope<'a>, ph: &Placeholder) -> [Option<&'a Node>
 
 pub(crate) struct Loader<'b> {
     pkg: RefCell<Package<'b>>,
-    pub slide_parts: Vec<Option<String>>,
+    slide_parts: Vec<Option<&'b str>>,
     pub default_text: Option<Node>,
     pub table_styles: Option<Node>,
     masters: RefCell<HashMap<String, Arc<Master>>>,
     layouts: RefCell<HashMap<String, Arc<Layout>>>,
     pub media: RefCell<HashMap<String, Arc<[u8]>>>,
     pub notices: RefCell<Vec<String>>,
-    pub tree_depth: std::cell::Cell<usize>,
 }
 
 pub(crate) const MAX_GROUP_DEPTH: usize = 64;
@@ -249,13 +242,16 @@ pub(crate) fn parse_presentation(bytes: &[u8]) -> Result<Presentation> {
         None => DEFAULT_SLIDE_SIZE,
     };
     let rels = read_rels(&mut pkg, PRESENTATION_PART)?;
+    let mut by_id = HashMap::new();
     let mut ids = Vec::new();
+    let mut slide_parts = Vec::new();
     for sld in root.child("sldIdLst").into_iter().flat_map(|l| l.all("sldId")) {
         let rid = sld.rel_attr("id").ok_or_else(|| pkg.invalid("p:sldId lacks r:id"))?;
-        ids.push((sld.attr("id").unwrap_or_default().to_owned(), rid.to_owned()));
+        by_id.entry(sld.attr("id").unwrap_or_default()).or_insert(ids.len());
+        ids.push(rid);
+        slide_parts.push(rels.get(rid).filter(|r| r.kind.ends_with("/slide")).map(|r| r.target.as_str()));
     }
-    let slide_parts: Vec<Option<String>> =
-        ids.iter().map(|(_, rid)| rels.get(rid).filter(|r| r.kind.ends_with("/slide")).map(|r| r.target.clone())).collect();
+    let mut slide_sections = vec![None; ids.len()];
     let mut sections = Vec::new();
     for ext in root.child("extLst").into_iter().flat_map(|l| l.all("ext")) {
         for section in ext.child("sectionLst").into_iter().flat_map(|l| l.all("section")) {
@@ -263,7 +259,8 @@ pub(crate) fn parse_presentation(bytes: &[u8]) -> Result<Presentation> {
                 .child("sldIdLst")
                 .into_iter()
                 .flat_map(|l| l.all("sldId"))
-                .filter_map(|s| ids.iter().position(|(id, _)| Some(id.as_str()) == s.attr("id")))
+                .filter_map(|s| by_id.get(s.attr("id")?).copied())
+                .inspect(|&i| { slide_sections[i].get_or_insert(sections.len()); })
                 .collect();
             sections.push(Section { name: section.attr("name").unwrap_or_default().to_owned(), slides });
         }
@@ -281,21 +278,19 @@ pub(crate) fn parse_presentation(bytes: &[u8]) -> Result<Presentation> {
         layouts: RefCell::default(),
         media: RefCell::default(),
         notices: RefCell::default(),
-        tree_depth: std::cell::Cell::new(0),
     };
     let mut slides = Vec::with_capacity(ids.len());
-    for (index, (_, rid)) in ids.iter().enumerate() {
-        loader.notices.borrow_mut().clear();
-        let part = loader.slide_parts[index].clone();
-        let parsed = match &part {
+    for (index, rid) in ids.into_iter().enumerate() {
+        let part = loader.slide_parts[index];
+        let parsed = match part {
             Some(part) => loader.slide(index, part),
             None => Err(invalid(Format::Pptx, format!("slide relationship {rid} is missing"))),
         };
-        let mut slide = parsed.unwrap_or_else(|e| SlideModel { error: Some(e.message.clone()), ..SlideModel::default() });
-        slide.index = index;
-        slide.part = part.unwrap_or_default();
-        slide.section = sections.iter().position(|s| s.slides.contains(&index));
-        slide.unsupported.extend(loader.notices.borrow_mut().drain(..));
+        let mut slide = parsed.unwrap_or_else(|e| SlideModel {
+            index, part: part.unwrap_or_default().to_owned(), error: Some(e.message), ..SlideModel::default()
+        });
+        slide.section = slide_sections[index];
+        slide.unsupported = loader.notices.take();
         slides.push(slide);
     }
     Ok(Presentation { size, slides, sections, media: loader.media.into_inner() })
@@ -394,8 +389,8 @@ impl<'b> Loader<'b> {
         let root = self.xml(part)?.ok_or_else(|| self.invalid(format!("slide layout {part} is missing")))?;
         let rels = self.rels(part)?;
         let master = match rels.kind("/slideMaster") {
-            Some(r) => self.master(&r.target.clone())?,
-            None => Arc::new(Master::empty()),
+            Some(r) => self.master(&r.target)?,
+            None => Arc::default(),
         };
         let layout = Arc::new(Layout { root, rels, master });
         self.layouts.borrow_mut().insert(part.to_owned(), layout.clone());
@@ -409,11 +404,11 @@ impl<'b> Loader<'b> {
             Some(r) => Some(self.layout(&r.target)?),
             None => None,
         };
-        let master = layout.as_ref().map_or_else(|| Arc::new(Master::empty()), |l| l.master.clone());
+        let master = layout.as_ref().map(|l| l.master.clone()).unwrap_or_default();
         let layout_map = master.clr_map.overridden(layout.as_ref().and_then(|l| l.root.child("clrMapOvr")));
         let map = layout_map.overridden(root.child("clrMapOvr"));
         let colors = Colors { theme: &master.theme, map: &map, placeholder: None };
-        let scope = |rels, origin| Scope { rels, colors, origin, master: &master, layout: layout.as_deref(), index };
+        let scope = |rels, origin| Scope { rels, colors, origin, master: &master, layout: layout.as_deref(), index, depth: 0 };
 
         let show_master = root.flag("showMasterSp").unwrap_or(true);
         let mut elements = Vec::new();
@@ -427,10 +422,10 @@ impl<'b> Loader<'b> {
         }
         elements.extend(self.tree_of(&scope(&rels, Origin::Slide), &root)?);
 
-        let chain = std::iter::once((&root, &rels))
+        let mut chain = std::iter::once((&root, &rels))
             .chain(layout.as_deref().map(|l| (&l.root, &l.rels)))
             .chain(std::iter::once((&master.root, &master.rels)));
-        let background = chain.into_iter().find_map(|(node, rels)| self.background(&scope(rels, Origin::Slide), node));
+        let background = chain.find_map(|(node, rels)| self.background(&scope(rels, Origin::Slide), node));
 
         let notes = match rels.kind("/notesSlide") {
             Some(r) => self.xml(&r.target)?.and_then(|n| notes_text(&n)),
@@ -476,24 +471,17 @@ impl<'b> Loader<'b> {
     }
 
     pub fn tree(&self, s: &Scope<'_>, tree: &Node, map: &Map, group_fill: &Fill) -> Result<Vec<Element>> {
-        let depth = self.tree_depth.get();
-        if depth > MAX_GROUP_DEPTH {
+        if s.depth > MAX_GROUP_DEPTH {
             self.notice(format!("groups nested deeper than {MAX_GROUP_DEPTH} levels are not shown"));
             return Ok(Vec::new());
         }
-        self.tree_depth.set(depth + 1);
-        let out = self.tree_children(s, tree, map, group_fill);
-        self.tree_depth.set(depth);
-        out
-    }
-
-    fn tree_children(&self, s: &Scope<'_>, tree: &Node, map: &Map, group_fill: &Fill) -> Result<Vec<Element>> {
+        let child_scope = Scope { depth: s.depth + 1, ..*s };
         let mut out = Vec::new();
         for child in &tree.children {
             if s.origin != Origin::Slide && placeholder_of(child).is_some() {
                 continue;
             }
-            if let Some(element) = self.element(s, child, map, group_fill)? {
+            if let Some(element) = self.element(&child_scope, child, map, group_fill)? {
                 out.push(element);
             }
         }
@@ -718,12 +706,12 @@ impl<'b> Loader<'b> {
 
     pub fn image_fill(&self, s: &Scope<'_>, blip_fill: &Node) -> ImageFill {
         let blip = blip_fill.child("blip");
-        let part = |n: Option<&Node>| n.and_then(|b| b.rel_attr("embed")).and_then(|id| s.rels.part(id)).map(str::to_owned);
+        let part = |n: Option<&Node>| n.and_then(|b| b.rel_attr("embed")).and_then(|id| s.rels.part(id));
         let image = part(blip);
-        let svg = part(blip.and_then(|b| b.find("svgBlip"))).and_then(|p| self.want(&p));
-        let lower = image.as_deref().unwrap_or_default().to_ascii_lowercase();
+        let svg = part(blip.and_then(|b| b.find("svgBlip"))).and_then(|p| self.want(p));
+        let lower = image.unwrap_or_default().to_ascii_lowercase();
         if svg.is_none() && [".emf", ".wmf", ".emz", ".wmz"].iter().any(|e| lower.ends_with(e)) {
-            self.notice(format!("{} is an EMF/WMF picture and is not drawn", image.as_deref().unwrap_or_default()));
+            self.notice(format!("{} is an EMF/WMF picture and is not drawn", image.unwrap_or_default()));
         }
         if blip.is_some_and(|b| b.rel_attr("link").is_some() && b.rel_attr("embed").is_none()) {
             self.notice("a linked (external) picture is not drawn".to_owned());
@@ -733,7 +721,7 @@ impl<'b> Loader<'b> {
             (f("l"), f("t"), f("r"), f("b"))
         });
         ImageFill {
-            image: image.and_then(|p| self.want(&p)),
+            image: image.and_then(|p| self.want(p)),
             svg,
             crop,
             alpha: blip.and_then(|b| b.child("alphaModFix")).map_or(1.0, |a| a.num("amt").unwrap_or(100_000.0) as f32 / 100_000.0),
@@ -747,11 +735,11 @@ impl<'b> Loader<'b> {
             return Ok(Some(ElementKind::Table(self.table(s, tbl))));
         }
         if let Some(chart) = data.child("chart") {
-            let Some(part) = chart.rel_attr("id").and_then(|id| s.rels.part(id)).map(str::to_owned) else {
+            let Some(part) = chart.rel_attr("id").and_then(|id| s.rels.part(id)) else {
                 self.notice(format!("chart {name} has no chart part"));
                 return Ok(None);
             };
-            return match self.xml(&part)? {
+            return match self.xml(part)? {
                 Some(root) => Ok(Some(ElementKind::Chart(super::chart::parse_chart(&root, s.colors)))),
                 None => {
                     self.notice(format!("chart part {part} is missing"));
@@ -783,12 +771,12 @@ impl<'b> Loader<'b> {
         if let Some(data_part) = ids.rel_attr("dm").and_then(|id| s.rels.part(id))
             && let Some(data) = self.xml(data_part)?
         {
-            drawing = data.find("dataModelExt").and_then(|e| e.attr("relId")).and_then(|id| s.rels.part(id)).map(str::to_owned);
+            drawing = data.find("dataModelExt").and_then(|e| e.attr("relId")).and_then(|id| s.rels.part(id));
         }
         let drawing = drawing.or_else(|| {
             let mut all = s.rels.0.iter().filter(|r| r.kind.ends_with("/diagramDrawing"));
             match (all.next(), all.next()) {
-                (Some(only), None) => Some(only.target.clone()),
+                (Some(only), None) => Some(only.target.as_str()),
                 _ => None,
             }
         });
@@ -796,14 +784,15 @@ impl<'b> Loader<'b> {
             self.notice(format!("SmartArt {name} has no drawing part and is not drawn"));
             return Ok(None);
         };
-        let Some(root) = self.xml(&part)? else {
+        let Some(root) = self.xml(part)? else {
             self.notice(format!("SmartArt drawing {part} is missing"));
             return Ok(None);
         };
-        let rels = self.rels(&part)?;
-        let inner = s.with_rels(&rels);
-        let tree = root.find("spTree").cloned().unwrap_or_default();
-        Ok(Some(ElementKind::Group(self.tree(&inner, &tree, &map.offset(raw), &Fill::None)?)))
+        let rels = self.rels(part)?;
+        let inner = Scope { rels: &rels, ..*s };
+        let empty = Node::default();
+        let tree = root.find("spTree").unwrap_or(&empty);
+        Ok(Some(ElementKind::Group(self.tree(&inner, tree, &map.offset(raw), &Fill::None)?)))
     }
 
     pub fn link(&self, s: &Scope<'_>, h: &Node) -> Option<LinkTarget> {
@@ -820,7 +809,7 @@ impl<'b> Loader<'b> {
         }
         let rel = s.rels.get(h.rel_attr("id")?)?;
         if action.starts_with("ppaction://hlinksldjump") || (!rel.external && rel.kind.ends_with("/slide")) {
-            return self.slide_parts.iter().position(|p| p.as_deref() == Some(rel.target.as_str())).map(LinkTarget::Page);
+            return self.slide_parts.iter().position(|p| *p == Some(rel.target.as_str())).map(LinkTarget::Page);
         }
         if action.starts_with("ppaction://") {
             return None;
@@ -907,7 +896,6 @@ fn geometry(sp_pr: &Node, raw: &RawXfrm) -> Option<Geometry> {
         }
     }
     let val = |s: Option<&str>| s.map_or(0.0, |s| s.trim().parse().unwrap_or_else(|_| guides.get(s).copied().unwrap_or(0.0)));
-    let point = |n: &Node| n.child("pt").map_or((0.0, 0.0), |p| (val(p.attr("x")), val(p.attr("y"))));
     let paths = c
         .child("pathLst")
         .into_iter()
@@ -917,18 +905,17 @@ fn geometry(sp_pr: &Node, raw: &RawXfrm) -> Option<Geometry> {
                 .children
                 .iter()
                 .filter_map(|cmd| {
-                    let pts: Vec<(f64, f64)> = cmd.all("pt").map(|q| (val(q.attr("x")), val(q.attr("y")))).collect();
+                    let mut points = cmd.all("pt").map(|q| (val(q.attr("x")), val(q.attr("y"))));
                     Some(match cmd.name.as_str() {
-                        "moveTo" => {
-                            let (x, y) = point(cmd);
-                            PathCommand::MoveTo(x, y)
+                        "moveTo" | "lnTo" => {
+                            let (x, y) = points.next().unwrap_or_default();
+                            if cmd.name == "moveTo" { PathCommand::MoveTo(x, y) } else { PathCommand::LineTo(x, y) }
                         }
-                        "lnTo" => {
-                            let (x, y) = point(cmd);
-                            PathCommand::LineTo(x, y)
+                        "cubicBezTo" | "quadBezTo" => {
+                            let (a, b) = (points.next()?, points.next()?);
+                            let curve = if cmd.name == "cubicBezTo" { PathCommand::CubicTo(a, b, points.next()?) } else { PathCommand::QuadTo(a, b) };
+                            return points.next().is_none().then_some(curve);
                         }
-                        "cubicBezTo" if pts.len() == 3 => PathCommand::CubicTo(pts[0], pts[1], pts[2]),
-                        "quadBezTo" if pts.len() == 2 => PathCommand::QuadTo(pts[0], pts[1]),
                         "arcTo" => PathCommand::ArcTo {
                             wr: val(cmd.attr("wR")),
                             hr: val(cmd.attr("hR")),
@@ -974,26 +961,26 @@ fn builtin_guides(w: f64, h: f64) -> HashMap<String, f64> {
 pub(crate) fn eval_guide(fmla: &str, guides: &HashMap<String, f64>) -> f64 {
     let mut parts = fmla.split_whitespace();
     let op = parts.next().unwrap_or("val");
-    let args: Vec<f64> = parts.map(|t| t.parse().unwrap_or_else(|_| guides.get(t).copied().unwrap_or(0.0))).collect();
-    let a = |i: usize| args.get(i).copied().unwrap_or(0.0);
+    let mut args = parts.map(|t| t.parse().unwrap_or_else(|_| guides.get(t).copied().unwrap_or(0.0)));
+    let [a, b, c] = std::array::from_fn(|_| args.next().unwrap_or_default());
     let rad = |v: f64| (v / 60_000.0).to_radians();
     match op {
-        "*/" => if a(2) == 0.0 { 0.0 } else { a(0) * a(1) / a(2) },
-        "+-" => a(0) + a(1) - a(2),
-        "+/" => if a(2) == 0.0 { 0.0 } else { (a(0) + a(1)) / a(2) },
-        "?:" => if a(0) > 0.0 { a(1) } else { a(2) },
-        "abs" => a(0).abs(),
-        "at2" => a(1).atan2(a(0)).to_degrees() * 60_000.0,
-        "cat2" => a(0) * a(2).atan2(a(1)).cos(),
-        "sat2" => a(0) * a(2).atan2(a(1)).sin(),
-        "cos" => a(0) * rad(a(1)).cos(),
-        "sin" => a(0) * rad(a(1)).sin(),
-        "tan" => a(0) * rad(a(1)).tan(),
-        "max" => a(0).max(a(1)),
-        "min" => a(0).min(a(1)),
-        "mod" => (a(0) * a(0) + a(1) * a(1) + a(2) * a(2)).sqrt(),
-        "pin" => a(1).clamp(a(0).min(a(2)), a(2).max(a(0))),
-        "sqrt" => a(0).max(0.0).sqrt(),
-        _ => a(0),
+        "*/" => if c == 0.0 { 0.0 } else { a * b / c },
+        "+-" => a + b - c,
+        "+/" => if c == 0.0 { 0.0 } else { (a + b) / c },
+        "?:" => if a > 0.0 { b } else { c },
+        "abs" => a.abs(),
+        "at2" => b.atan2(a).to_degrees() * 60_000.0,
+        "cat2" => a * c.atan2(b).cos(),
+        "sat2" => a * c.atan2(b).sin(),
+        "cos" => a * rad(b).cos(),
+        "sin" => a * rad(b).sin(),
+        "tan" => a * rad(b).tan(),
+        "max" => a.max(b),
+        "min" => a.min(b),
+        "mod" => (a * a + b * b + c * c).sqrt(),
+        "pin" => b.clamp(a.min(c), c.max(a)),
+        "sqrt" => a.max(0.0).sqrt(),
+        _ => a,
     }
 }

@@ -18,24 +18,24 @@ impl Item<'_> {
         self.dur * cycles * if self.reverse { 2.0 } else { 1.0 }
     }
 
-    fn progress(&self, t: f32) -> f32 {
+    fn progress(&self, t: f32, remove: bool) -> Option<f32> {
+        if t <= self.begin {
+            return None;
+        }
         let local = t - self.begin;
+        let finished = self.repeat.is_finite() && local >= self.total();
+        if (finished || t == f32::INFINITY) && (remove || self.bhv.common.fill.as_deref() == Some("remove")) {
+            return None;
+        }
         if self.dur <= 0.0 {
-            return 1.0;
+            return Some(1.0);
         }
-        if self.repeat.is_finite() && local >= self.total() {
-            return if self.reverse { 0.0 } else { 1.0 };
-        }
-        if !self.repeat.is_finite() && t == f32::INFINITY {
-            return if self.reverse { 0.0 } else { 1.0 };
+        if finished || !self.repeat.is_finite() && t == f32::INFINITY {
+            return Some(if self.reverse { 0.0 } else { 1.0 });
         }
         let span = self.dur * if self.reverse { 2.0 } else { 1.0 };
         let phase = (local % span) / self.dur;
-        if phase > 1.0 { 2.0 - phase } else { phase }
-    }
-
-    fn ended(&self, t: f32) -> bool {
-        t == f32::INFINITY || self.repeat.is_finite() && t - self.begin >= self.total()
+        Some(if phase > 1.0 { 2.0 - phase } else { phase })
     }
 }
 
@@ -137,23 +137,24 @@ fn delay(c: &CommonTime) -> Option<f32> {
     })
 }
 
-fn find_interactive<'a>(node: &'a TimeNode, out: &mut Vec<&'a Sequence>) {
-    match node {
-        TimeNode::Seq(s) if s.common.node_type == Some(NodeType::InteractiveSequence) => out.push(s),
-        TimeNode::Seq(Sequence { children, .. }) | TimeNode::Par(Container { children, .. }) | TimeNode::Excl(Container { children, .. }) => {
-            children.iter().for_each(|c| find_interactive(c, out));
+fn sequences<'a>(node: &'a TimeNode, main: &mut Option<&'a Sequence>, interactive: &mut Vec<&'a Sequence>, nested: bool) {
+    let (children, nested) = match node {
+        TimeNode::Seq(s) => {
+            let trigger = s.common.node_type == Some(NodeType::InteractiveSequence);
+            if trigger && !nested {
+                interactive.push(s);
+            } else if s.common.node_type == Some(NodeType::MainSequence) && main.is_none() {
+                *main = Some(s);
+            }
+            (&s.children, nested || trigger)
         }
-        _ => {}
-    }
-}
-
-fn find_main(node: &TimeNode) -> Option<&Sequence> {
-    match node {
-        TimeNode::Seq(s) if s.common.node_type == Some(NodeType::MainSequence) => Some(s),
-        TimeNode::Seq(Sequence { children, .. }) | TimeNode::Par(Container { children, .. }) | TimeNode::Excl(Container { children, .. }) => {
-            children.iter().find_map(find_main)
+        TimeNode::Par(c) | TimeNode::Excl(c) => (&c.children, nested),
+        _ => return,
+    };
+    if !nested || main.is_none() {
+        for child in children {
+            sequences(child, main, interactive, nested);
         }
-        _ => None,
     }
 }
 
@@ -255,7 +256,8 @@ impl<'a> SlideAnimation<'a> {
         let Some(root) = slide.timing.as_ref().and_then(|t| t.root.as_ref()) else { return anim };
         index_elements(&slide.elements, &mut anim);
         let mut seqs = Vec::new();
-        find_interactive(root, &mut seqs);
+        let mut main = None;
+        sequences(root, &mut main, &mut seqs, false);
         for seq in seqs {
             let trigger = seq.common.start.iter().find_map(|c| c.target.as_ref()).map_or_else(|| "a shape".to_owned(), |t| anim.name(t.shape));
             let mut builder = Builder { effects: Vec::new(), step: 0 };
@@ -266,7 +268,7 @@ impl<'a> SlideAnimation<'a> {
                 anim.interactive.push(format!("{} on click of {trigger} (not animated)", anim.describe(e)));
             }
         }
-        let Some(main) = find_main(root) else { return anim };
+        let Some(main) = main else { return anim };
         let mut builder = Builder { effects: Vec::new(), step: 0 };
         for (step, click) in main.children.iter().enumerate() {
             builder.step = step;
@@ -358,11 +360,8 @@ impl<'a> SlideAnimation<'a> {
                 }
             }
             for item in &e.items {
-                if t <= item.begin || item.ended(t) && (e.remove || item.bhv.common.fill.as_deref() == Some("remove")) {
-                    continue;
-                }
-                let p = item.progress(t);
                 let Some(target) = item.bhv.target.as_ref() else { continue };
+                let Some(p) = item.progress(t, e.remove) else { continue };
                 let xf = self.elements.get(&target.shape).map(|e| e.xfrm).unwrap_or_default();
                 let (sw, sh) = self.size;
                 let vars = Vars { x: (xf.x + xf.width / 2.0) / sw, y: (xf.y + xf.height / 2.0) / sh, w: xf.width / sw, h: xf.height / sh };
@@ -383,8 +382,9 @@ impl<'a> SlideAnimation<'a> {
         let (sw, sh) = self.size;
         match &bhv.kind {
             BehaviorKind::Set(value) => {
+                let (number, text) = value_of(value, vars);
                 for attr in &bhv.attributes {
-                    acc.set(attr, value_of(value, vars, None), str_of(value), vars, (sw, sh));
+                    acc.set(attr, number, text, vars, self.size);
                 }
             }
             BehaviorKind::Anim { calc_mode, from, to, by, keyframes, .. } => {
@@ -501,20 +501,13 @@ impl Vars {
     }
 }
 
-fn str_of(v: &AnimValue) -> Option<&str> {
+fn value_of<'a>(v: &'a AnimValue, vars: &Vars) -> (Option<f32>, Option<&'a str>) {
     match v {
-        AnimValue::Str(s) => Some(s),
-        _ => None,
-    }
-}
-
-fn value_of(v: &AnimValue, vars: &Vars, dollar: Option<f32>) -> Option<f32> {
-    match v {
-        AnimValue::Str(s) => eval(s, vars, dollar),
-        AnimValue::Float(f) => Some(*f as f32),
-        AnimValue::Int(i) => Some(*i as f32),
-        AnimValue::Bool(b) => Some(f32::from(u8::from(*b))),
-        AnimValue::Color(_) | AnimValue::None => None,
+        AnimValue::Str(s) => (eval(s, vars, None), Some(s)),
+        AnimValue::Float(f) => (Some(*f as f32), None),
+        AnimValue::Int(i) => (Some(*i as f32), None),
+        AnimValue::Bool(b) => (Some(f32::from(u8::from(*b))), None),
+        AnimValue::Color(_) | AnimValue::None => (None, None),
     }
 }
 
@@ -525,12 +518,11 @@ fn keyframe_value<'v>(keys: &'v [Keyframe], p: f32, discrete: bool, vars: &Vars)
     while i + 1 < n && time(i + 1) <= p {
         i += 1;
     }
-    let text = str_of(&keys[i].value).filter(|s| eval(s, vars, None).is_none());
-    let a = value_of(&keys[i].value, vars, None);
+    let (a, text) = value_of(&keys[i].value, vars);
     let value = if discrete || i + 1 >= n {
         a
     } else {
-        let b = value_of(&keys[i + 1].value, vars, None);
+        let b = value_of(&keys[i + 1].value, vars).0;
         let span = time(i + 1) - time(i);
         let f = if span > 0.0 { ((p - time(i)) / span).clamp(0.0, 1.0) } else { 1.0 };
         match (a, b) {
@@ -542,11 +534,17 @@ fn keyframe_value<'v>(keys: &'v [Keyframe], p: f32, discrete: bool, vars: &Vars)
         (Some(fmla), Some(v)) => eval(fmla, vars, Some(v)),
         _ => value,
     };
-    (value, text)
+    (value, text.filter(|_| a.is_none()))
 }
 
 fn path_point(path: &[MotionSegment], p: f32) -> (f32, f32) {
-    let mut points: Vec<((f32, f32), bool)> = Vec::new();
+    let mut points: Vec<((f32, f32), f32)> = Vec::with_capacity(path.len());
+    let mut length = 0.0;
+    let mut push = |point, connected| {
+        let d = if connected { points.last().map_or(0.0, |&(previous, _)| dist(previous, point)) } else { 0.0 };
+        length += d;
+        points.push((point, d));
+    };
     let mut cur = (0.0, 0.0);
     let mut start = cur;
     for seg in path {
@@ -554,11 +552,11 @@ fn path_point(path: &[MotionSegment], p: f32) -> (f32, f32) {
             MotionSegment::Move(x, y) => {
                 cur = (x, y);
                 start = cur;
-                points.push((cur, false));
+                push(cur, false);
             }
             MotionSegment::Line(x, y) => {
                 cur = (x, y);
-                points.push((cur, true));
+                push(cur, true);
             }
             MotionSegment::Cubic(c1, c2, end) => {
                 let p0 = cur;
@@ -566,31 +564,26 @@ fn path_point(path: &[MotionSegment], p: f32) -> (f32, f32) {
                     let t = k as f32 / 16.0;
                     let u = 1.0 - t;
                     let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
-                    points.push(((w[0] * p0.0 + w[1] * c1.0 + w[2] * c2.0 + w[3] * end.0, w[0] * p0.1 + w[1] * c1.1 + w[2] * c2.1 + w[3] * end.1), true));
+                    push((w[0] * p0.0 + w[1] * c1.0 + w[2] * c2.0 + w[3] * end.0, w[0] * p0.1 + w[1] * c1.1 + w[2] * c2.1 + w[3] * end.1), true);
                 }
                 cur = end;
             }
             MotionSegment::Close => {
                 cur = start;
-                points.push((cur, true));
+                push(cur, true);
             }
         }
     }
-    let Some(first) = points.first().map(|p| p.0) else { return (0.0, 0.0) };
-    let length: f32 = points.windows(2).filter(|w| w[1].1).map(|w| dist(w[0].0, w[1].0)).sum();
-    if length <= 0.0 {
-        return points.last().map_or(first, |p| p.0);
-    }
     let mut left = p.clamp(0.0, 1.0) * length;
-    for w in points.windows(2).filter(|w| w[1].1) {
-        let d = dist(w[0].0, w[1].0);
+    for w in points.windows(2) {
+        let d = w[1].1;
         if left <= d && d > 0.0 {
             let f = left / d;
             return (w[0].0.0 + (w[1].0.0 - w[0].0.0) * f, w[0].0.1 + (w[1].0.1 - w[0].0.1) * f);
         }
         left -= d;
     }
-    points.last().map_or(first, |p| p.0)
+    points.last().map_or((0.0, 0.0), |p| p.0)
 }
 
 fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
@@ -746,15 +739,15 @@ impl Expr<'_> {
                 if !self.eat(b'(') {
                     return None;
                 }
-                let mut args = vec![self.sum()?];
+                let a = self.sum()?;
+                let mut second = None;
                 while self.eat(b',') {
-                    args.push(self.sum()?);
+                    second.get_or_insert(self.sum()?);
                 }
                 if !self.eat(b')') {
                     return None;
                 }
-                let a = args[0];
-                Some(match (func, args.get(1)) {
+                Some(match (func, second) {
                     ("abs", _) => a.abs(),
                     ("acos", _) => a.acos(),
                     ("asin", _) => a.asin(),
@@ -770,8 +763,8 @@ impl Expr<'_> {
                     ("sqrt", _) => a.sqrt(),
                     ("tan", _) => a.tan(),
                     ("rand", _) => a / 2.0,
-                    ("max", Some(b)) => a.max(*b),
-                    ("min", Some(b)) => a.min(*b),
+                    ("max", Some(b)) => a.max(b),
+                    ("min", Some(b)) => a.min(b),
                     _ => return None,
                 })
             }

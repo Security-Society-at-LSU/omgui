@@ -110,3 +110,12 @@ fn steps_states_and_transitions_follow_the_timing_tree() {
     let diagonal = std::f32::consts::FRAC_1_SQRT_2;
     assert!(near(cover.direction.0, diagonal) && near(cover.direction.1, diagonal));
 }
+
+#[test]
+fn motion_skips_jumps_and_closes_to_the_current_subpath() {
+    use MotionSegment::{Close, Line, Move};
+    let path = [Move(0.0, 0.0), Line(2.0, 0.0), Move(10.0, 0.0), Line(11.0, 0.0), Close];
+    assert_eq!(path_point(&path, 0.5), (2.0, 0.0));
+    assert_eq!(path_point(&path, 0.875), (10.5, 0.0));
+    assert_eq!(path_point(&[Move(1.0, 0.0), Move(9.0, 1.0)], 0.5), (9.0, 1.0));
+}

@@ -52,9 +52,9 @@ fn superscript_and_small_caps_shrink_only_their_glyphs() {
     assert!((segs[1].size - 20.0 * ESCAPEMENT_SCALE).abs() < 1e-4 && (segs[1].rise - 6.0).abs() < 1e-4);
     assert!((segs[1].width - BOX_ADVANCE * 20.0 * ESCAPEMENT_SCALE).abs() < 1e-3);
     assert!((l.lines[0].height - 20.0).abs() < 0.01);
-    let mut caps = body(&["Abc"]);
+    let mut caps = body(&["Abcß"]);
     caps.paragraphs[0].runs[0].props.caps = Some("small".into());
     let l = layout(&caps, (0.0, 0.0, 200.0, 100.0), &fonts);
-    let segs: Vec<(String, f32)> = l.lines[0].segs.iter().map(|s| (s.text(), s.size)).collect();
-    assert_eq!(segs, [("A".to_owned(), 20.0), ("BC".to_owned(), 20.0 * SMALL_CAPS_SCALE)]);
+    let segs: Vec<(String, f32)> = l.lines[0].segs.iter().map(|s| (s.chars().collect(), s.size)).collect();
+    assert_eq!(segs, [("A".to_owned(), 20.0), ("BCSS".to_owned(), 20.0 * SMALL_CAPS_SCALE)]);
 }
