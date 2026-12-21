@@ -110,7 +110,7 @@ async fn save_project_note(data_dir: String, project: String, base_revision: Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::test_host::{expect_message, expect_message, response, with_workspace};
+    use crate::runtime::test_host::{expect_message, response, with_workspace};
     use crate::configuration::sidebar_projects::seed_project_history;
     use serde_json::json;
 

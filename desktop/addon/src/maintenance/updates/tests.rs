@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime::test_host::{expect_message, expect_message, response, with_workspace};
+use crate::runtime::test_host::{expect_message, response, with_workspace};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 

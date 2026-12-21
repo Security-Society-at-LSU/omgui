@@ -31,7 +31,7 @@ pub(crate) async fn theme_edit(data_dir: String, json: String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::test_host::{expect_message, expect_message, response, with_workspace};
+    use crate::runtime::test_host::{expect_message, response, with_workspace};
 
     #[tokio::test]
     async fn saving_and_deleting_a_theme_invalidates_the_renderers_revision() {
