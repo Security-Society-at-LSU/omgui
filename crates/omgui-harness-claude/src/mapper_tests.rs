@@ -14,8 +14,7 @@ proptest! {
         if let (Some(kind), Some(fields)) = (kind, raw.as_object_mut()) {
             fields.insert("type".into(), kind.into());
         }
-        let config = SessionConfig { session_id: "session".into(), ..Default::default() };
-        let mut mapper = Mapper::create(Arc::new(omgui_core::MemorySink::new()), &config).unwrap();
+        let (_, mut mapper) = mapper_fixture("session");
         mapper.open_turn(&owner_prompt("prompt"), "turn").unwrap();
         let _ = mapper.handle(raw);
     }
@@ -38,7 +37,7 @@ fn removal_warnings_respect_native_reason_metadata() {
     }
 }
 
-fn mapper_fixture(session: &str) -> (Arc<omgui_core::MemorySink>, Mapper) {
+pub(super) fn mapper_fixture(session: &str) -> (Arc<omgui_core::MemorySink>, Mapper) {
     let sink = Arc::new(omgui_core::MemorySink::new());
     let config = SessionConfig { session_id: session.into(), ..Default::default() };
     let mapper = Mapper::create(sink.clone(), &config).unwrap();
@@ -200,9 +199,8 @@ fn fork_and_rewind_resumption_treat_the_source_identity_differently() {
 #[test]
 fn scoped_controls_require_the_confirmed_fork_destination_across_reopen() {
     use super::*;
-    let sink = Arc::new(omgui_core::MemorySink::new());
-    let config = SessionConfig { session_id: "branch".into(), ..Default::default() };
-    let mut fork = Mapper::create(sink.clone(), &config).unwrap().expect_fork_init("source");
+    let (sink, mapper) = mapper_fixture("branch");
+    let mut fork = mapper.expect_fork_init("source");
     let request = |id: Option<&str>| {
         let mut frame = json!({"type":"control_request", "request_id":"request",
             "request":{"subtype":"mcp_message","server_name":"test","message":{"method":"tools/call"}}});
@@ -379,6 +377,8 @@ fn claude_advisor_usage_separates_latest_message_context_from_billing() {
     stream(json!({"type":"message_delta","usage":{"iterations":[{"type":"message"},{"type":"advisor"},
         {"type":"message"},{"type":"advisor"},{"type":"message","input_tokens":88}]}}));
     assert_eq!(context(), "88 context tokens, 12 1-hour cache tokens");
+    stream(json!({"type":"message_delta","usage":{"iterations":[{"type":"message"}]}}));
+    assert!(!sink.dom().iter().any(|node| node.str_attr(attr::TYPE) == Some("Context usage")));
     stream(json!({"type":"message_start","message":{"id":"two","usage":{"input_tokens":49}}}));
     mapper.handle(json!({"type":"result","subtype":"success","usage":{"input_tokens":900,"output_tokens":800}})).unwrap();
     let dom = sink.dom();

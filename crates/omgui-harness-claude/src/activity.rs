@@ -1,4 +1,3 @@
-use omgui_harness_api::SessionState;
 use omgui_core_api::NodeId;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -36,8 +35,8 @@ pub(super) struct Activity {
 }
 
 impl Activity {
-    pub fn observe(&mut self, turn: Option<NodeId>, retry: Option<NodeId>, state: SessionState, paused: bool, progress: bool) -> Option<Deadline> {
-        let Some(turn) = turn.filter(|_| state == SessionState::Running && !paused) else {
+    pub fn observe(&mut self, turn: Option<NodeId>, retry: Option<NodeId>, progress: bool) -> Option<Deadline> {
+        let Some(turn) = turn else {
             *self = Self::default();
             return None;
         };

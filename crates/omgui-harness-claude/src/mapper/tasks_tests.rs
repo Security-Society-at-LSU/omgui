@@ -1,5 +1,5 @@
 use super::*;
-use super::super::Mapper;
+use super::super::{Mapper, tests::mapper_fixture};
 use omgui_harness_api::Prompt;
 use omgui_harness_runtime::SessionConfig;
 use omgui_core::MemorySink;
@@ -16,17 +16,20 @@ fn tool(mapper: &mut Mapper, id: &str, name: &str, input: Value, text: &str, out
     ]},"tool_use_result":output})).unwrap();
 }
 
-#[test]
-fn claude_task_update_journals_text_only_and_batched_results_per_call() {
-    let sink = Arc::new(MemorySink::new());
-    let config = SessionConfig { session_id: "batched-task-results".into(), ..Default::default() };
-    let mut mapper = Mapper::create(sink.clone(), &config).unwrap();
+fn listed_fixture(session: &str) -> (Arc<MemorySink>, Mapper, NodeId, NodeId) {
+    let (sink, mut mapper) = mapper_fixture(session);
     mapper.open_turn(&Prompt { text: "work".into(), ..Default::default() }, "turn").unwrap();
     tool(&mut mapper, "list", "TaskList", json!({}), "Listed", json!({"tasks":[
         {"id":"1","subject":"First","status":"pending"}, {"id":"2","subject":"Second","status":"pending"}
     ]}));
     let first = mapper.native.lists.tasks["1"].last().unwrap().node;
     let second = mapper.native.lists.tasks["2"].last().unwrap().node;
+    (sink, mapper, first, second)
+}
+
+#[test]
+fn claude_task_update_journals_text_only_and_batched_results_per_call() {
+    let (sink, mut mapper, first, second) = listed_fixture("batched-task-results");
     tool(&mut mapper, "single", "TaskUpdate", json!({"taskId":"1","status":"completed"}),
         "Task not found", Value::Null);
     assert_eq!(sink.dom().get(first).unwrap().str_attr(attr::STATE), Some("pending"));
@@ -68,15 +71,7 @@ fn claude_task_update_journals_text_only_and_batched_results_per_call() {
 
 #[test]
 fn claude_task_plan_waits_for_a_recognized_result_before_reconciling() {
-    let sink = Arc::new(MemorySink::new());
-    let config = SessionConfig { session_id: "task-result-fallback".into(), ..Default::default() };
-    let mut mapper = Mapper::create(sink.clone(), &config).unwrap();
-    mapper.open_turn(&Prompt { text: "work".into(), ..Default::default() }, "turn").unwrap();
-    tool(&mut mapper, "list", "TaskList", json!({}), "Listed", json!({"tasks":[
-        {"id":"1","subject":"First","status":"pending"}, {"id":"2","subject":"Second","status":"pending"}
-    ]}));
-    let first = mapper.native.lists.tasks["1"].last().unwrap().node;
-    let second = mapper.native.lists.tasks["2"].last().unwrap().node;
+    let (sink, mut mapper, first, second) = listed_fixture("task-result-fallback");
 
     for (call, reply, structured) in [
         ("translated", "Tâche mise à jour", Value::Null),
@@ -117,9 +112,7 @@ fn claude_task_plan_waits_for_a_recognized_result_before_reconciling() {
 
 #[test]
 fn claude_todo_write_requires_a_recognized_reply_before_replacing_rows() {
-    let sink = Arc::new(MemorySink::new());
-    let config = SessionConfig { session_id: "todo-write-fallback".into(), ..Default::default() };
-    let mut mapper = Mapper::create(sink.clone(), &config).unwrap();
+    let (sink, mut mapper) = mapper_fixture("todo-write-fallback");
     let root = sink.dom().root().unwrap().id;
     let foreign = mapper.w().insert(root, E::Todo, [(attr::ORIGIN, "user"), (attr::STATE, "pending")], "User item").unwrap();
     let prompt = Prompt { text: "work".into(), ..Default::default() };
@@ -168,9 +161,7 @@ fn claude_todo_write_requires_a_recognized_reply_before_replacing_rows() {
 
 #[test]
 fn claude_task_list_reconciles_existing_rows_across_turns_and_reattach() {
-    let sink = Arc::new(MemorySink::new());
-    let config = SessionConfig { session_id: "native-tasks".into(), ..Default::default() };
-    let mut mapper = Mapper::create(sink.clone(), &config).unwrap();
+    let (sink, mut mapper) = mapper_fixture("native-tasks");
     let prompt = Prompt { text: "work".into(), ..Default::default() };
     mapper.open_turn(&prompt, "turn-a").unwrap();
     tool(&mut mapper, "create", "TaskCreate", json!({"subject":"First"}), "Created",
@@ -220,10 +211,8 @@ fn claude_task_list_reconciles_existing_rows_across_turns_and_reattach() {
 
 #[test]
 fn claude_links_legacy_rows_when_they_are_first_revised() {
-    let sink = Arc::new(MemorySink::new());
-    let config = SessionConfig { session_id: "legacy".into(), ..Default::default() };
+    let (sink, mut mapper) = mapper_fixture("legacy");
     let prompt = Prompt { text: "work".into(), ..Default::default() };
-    let mut mapper = Mapper::create(sink.clone(), &config).unwrap();
     let a = mapper.open_turn(&prompt, "A").unwrap();
     let old = mapper.w().insert(a, E::Todo, [(attr::ID, "1"), (attr::STATE, "pending")], "Old").unwrap();
     mapper.handle(json!({"type":"result","subtype":"success"})).unwrap();

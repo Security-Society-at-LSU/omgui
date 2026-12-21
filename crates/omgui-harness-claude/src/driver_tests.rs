@@ -45,6 +45,19 @@ fn fixture() -> (Arc<Shared>, Arc<MemorySink>) {
     (Shared::new(config, mapper, Writer::default()), sink)
 }
 
+fn initialized<const N: usize>() -> (Arc<Shared>, Arc<MemorySink>, Prompt, [String; N]) {
+    let (shared, sink) = fixture();
+    let ids = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    shared.mapper.locked().handle(json!({"type":"system","subtype":"init","session_id":ids[0]})).unwrap();
+    (shared, sink, Prompt { text: "fixture".into(), ..Default::default() }, ids)
+}
+
+#[cfg(unix)]
+fn latest_user_id(sink: &MemorySink) -> String {
+    sink.with_dom(|dom| dom.iter().filter(|node| node.is_user_message()).max_by_key(|node| node.id)
+        .unwrap().str_attr(attr::ID).unwrap().to_owned())
+}
+
 #[cfg(unix)]
 fn live_fixture(child: tokio::process::Command) -> (ClaudeSession, Arc<MemorySink>) {
     let (config, mapper, sink) = setup();
@@ -69,11 +82,8 @@ fn rewinding_invalidates_removed_apps_and_pending_captures() {
 
 #[test]
 fn a_rewind_after_an_unconfirmed_opening_requires_a_retained_native_user() {
-    let (shared, sink) = fixture();
+    let (shared, sink, prompt, [session, missing, first_native, later]) = initialized::<4>();
     let mut mapper = shared.mapper.locked();
-    let [session, missing, first_native, later] = std::array::from_fn(|_| Uuid::new_v4().to_string());
-    let prompt = Prompt { text: "fixture".into(), ..Default::default() };
-    mapper.handle(json!({"type":"system","subtype":"init","session_id":session})).unwrap();
     mapper.open_turn(&prompt, &missing).unwrap();
     mapper.handle(json!({"type":"result","subtype":"success","session_id":session})).unwrap();
     for id in [&first_native, &later] {
@@ -95,11 +105,8 @@ fn a_rewind_after_an_unconfirmed_opening_requires_a_retained_native_user() {
 
 #[test]
 fn rejected_opening_write_is_ineligible_for_rewind_and_fork() {
-    let (shared, sink) = fixture();
+    let (shared, sink, prompt, [_, previous, rejected]) = initialized::<3>();
     let mut mapper = shared.mapper.locked();
-    let [session, previous, rejected] = std::array::from_fn(|_| Uuid::new_v4().to_string());
-    let prompt = Prompt { text: "fixture".into(), ..Default::default() };
-    mapper.handle(json!({"type":"system","subtype":"init","session_id":session})).unwrap();
     let previous_turn = mapper.open_turn(&prompt, &previous).unwrap();
     mapper.handle(json!({"type":"result","subtype":"success","user_message_uuid":previous})).unwrap();
 
@@ -164,21 +171,41 @@ async fn opening_enqueued_after_child_stdin_closed_never_becomes_a_checkpoint() 
     }
 }
 
+#[test]
+fn changing_the_native_session_closes_an_outstanding_recovered_prompt() {
+    let (shared, _, prompt, [native, uuid]) = initialized::<2>();
+    let mut mapper = shared.mapper.locked();
+    let (completion, mut receipt) = oneshot::channel();
+    let evidence = OpeningEvidence::Recovered { destination: Some(native), completion };
+    mapper.submit_opening_prompt(&prompt, &uuid, evidence, || Ok(())).unwrap();
+    mapper.handle(json!({"type":"system","subtype":"init","session_id":"foreign"})).unwrap();
+    assert_eq!(mapper.state(), SessionState::Closed);
+    assert_eq!(receipt.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    assert!(!mapper.prompt_confirmed(&uuid));
+}
+
 #[cfg(unix)]
-#[tokio::test]
-async fn recovered_receipt_and_live_and_reattached_checkpoints_require_the_same_session_evidence() {
+async fn live_initialized() -> (ClaudeSession, Arc<MemorySink>, String) {
     let mut child = tokio::process::Command::new("sh");
     child.args(["-c", "exec cat >/dev/null"]);
     let (session, sink) = live_fixture(child);
     let shared = &session.shared;
     let native = Uuid::new_v4().to_string();
     shared.on_notification("system", json!({"type":"system","subtype":"init","session_id":native})).await;
+    (session, sink, native)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recovered_receipt_and_live_and_reattached_checkpoints_require_the_same_session_evidence() {
+    let (session, sink, native) = live_initialized().await;
+    let shared = &session.shared;
     for (kind, scoped) in [("result", false), ("command_lifecycle", false), ("command_lifecycle", true)] {
         let mut changes = shared.state.subscribe();
         let dispatch = session.deliver_recovered(RecoveredInput::Prompt(Prompt { text: kind.to_owned(), ..Default::default() }));
         let produce = async {
             changes.wait_for(|state| *state == SessionState::Running).await.unwrap();
-            let uuid = shared.delivery.locked().as_ref().unwrap().uuid.clone();
+            let uuid = latest_user_id(&sink);
             let mut frame = match kind {
                 "result" => json!({"type":kind,"subtype":"success","user_message_uuid":uuid}),
                 _ => json!({"type":kind,"state":"started","command_uuid":uuid}),
@@ -204,16 +231,12 @@ async fn recovered_receipt_and_live_and_reattached_checkpoints_require_the_same_
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn foreign_only_recovered_frames_wait_for_receipt_deadline_and_cannot_confirm_late() {
-    let mut child = tokio::process::Command::new("sh");
-    child.args(["-c", "exec cat >/dev/null"]);
-    let (session, sink) = live_fixture(child);
+    let (session, sink, native) = live_initialized().await;
     let shared = &session.shared;
-    let native = Uuid::new_v4().to_string();
-    shared.on_notification("system", json!({"type":"system","subtype":"init","session_id":native})).await;
     let dispatch = session.deliver_recovered(RecoveredInput::Prompt(Prompt { text: "recover".into(), ..Default::default() }));
     tokio::pin!(dispatch);
     assert!(futures::poll!(&mut dispatch).is_pending());
-    let uuid = shared.delivery.locked().as_ref().unwrap().uuid.clone();
+    let uuid = latest_user_id(&sink);
     let mut replay = json!({"type":"user","session_id":"foreign","uuid":uuid,"isReplay":true,"message":{"role":"user"}});
     shared.on_notification("user", replay.clone()).await;
     shared.on_notification("result", json!({"type":"result","session_id":"foreign","user_message_uuid":uuid})).await;
@@ -237,12 +260,9 @@ async fn foreign_only_recovered_frames_wait_for_receipt_deadline_and_cannot_conf
 
 #[test]
 fn durable_resume_cursor_only_advances_to_a_confirmed_opening() {
-    let (shared, sink) = fixture();
-    let [session, previous] = std::array::from_fn(|_| Uuid::new_v4().to_string());
-    let prompt = Prompt { text: "fixture".into(), ..Default::default() };
+    let (shared, sink, prompt, [session, previous]) = initialized::<2>();
     let terminal = |uuid: &str| json!({"type":"result","subtype":"success","session_id":session,"user_message_uuid":uuid});
     let mut initial = shared.mapper.locked();
-    initial.handle(json!({"type":"system","subtype":"init","session_id":session})).unwrap();
     initial.open_turn(&prompt, &previous).unwrap();
     initial.handle(terminal(&previous)).unwrap();
     let root = sink.dom().root().unwrap().id;
@@ -251,16 +271,19 @@ fn durable_resume_cursor_only_advances_to_a_confirmed_opening() {
 
     for case in ["uncorrelated", "expired", "acknowledged"] {
         let id = Uuid::new_v4().to_string();
-        mapper.submit_opening_prompt(&prompt, &id, OpeningEvidence::Recovered, || Ok(())).unwrap();
+        let (completion, mut receipt) = oneshot::channel();
+        let evidence = OpeningEvidence::Recovered { destination: Some(session.clone()), completion };
+        mapper.submit_opening_prompt(&prompt, &id, evidence, || Ok(())).unwrap();
         match case {
             "uncorrelated" => { mapper.handle(json!({"type":"result","subtype":"success","session_id":session})).unwrap(); }
             "expired" => {
-                mapper.abandon_receipt(&id);
+                mapper.abandon_receipt(Some(&id));
                 mapper.handle(terminal(&id)).unwrap();
             }
             _ => { mapper.handle(terminal(&id)).unwrap(); }
         }
         let dom = sink.dom();
+        assert_eq!(receipt.try_recv().is_ok(), case == "acknowledged");
         let expected = if case == "acknowledged" { &id } else { &previous };
         assert_eq!(dom.root().unwrap().str_attr(RESUME_AT_ATTR), Some(expected.as_str()));
         let reopened = Arc::new(MemorySink::from_dom(dom.clone()));
@@ -303,11 +326,8 @@ fn opening_requires_matching_native_evidence_even_when_the_visible_turn_finishes
 
 #[test]
 fn recovered_rename_waits_for_a_queued_steer_between_turns() {
-    let (shared, _sink) = fixture();
+    let (shared, _sink, prompt, [native, opening, queued]) = initialized::<3>();
     let mut mapper = shared.mapper.locked();
-    let [native, opening, queued] = std::array::from_fn(|_| Uuid::new_v4().to_string());
-    let prompt = Prompt { text: "fixture".into(), ..Default::default() };
-    mapper.handle(json!({"type":"system","subtype":"init","session_id":native})).unwrap();
     mapper.open_turn(&prompt, &opening).unwrap();
     mapper.steer(prompt, &queued).unwrap();
     mapper.handle(json!({"type":"result","subtype":"success","user_message_uuid":opening})).unwrap();
@@ -321,11 +341,8 @@ fn recovered_rename_waits_for_a_queued_steer_between_turns() {
 fn interrupt_preserves_result_receipts_in_both_orders_even_when_rejected() {
     for accepted in [true, false] {
         for result_first in [true, false] {
-            let (shared, sink) = fixture();
+            let (shared, sink, prompt, [_, prior, opening, consumed, omitted]) = initialized::<5>();
             let mut mapper = shared.mapper.locked();
-            let [native, prior, opening, consumed, omitted] = std::array::from_fn(|_| Uuid::new_v4().to_string());
-            let prompt = Prompt { text: "fixture".into(), ..Default::default() };
-            mapper.handle(json!({"type":"system","subtype":"init","session_id":native})).unwrap();
             mapper.open_turn(&prompt, &prior).unwrap();
             mapper.handle(json!({"type":"result","subtype":"success","user_message_uuid":prior})).unwrap();
             let turn = mapper.open_turn(&prompt, &opening).unwrap();
@@ -342,7 +359,7 @@ fn interrupt_preserves_result_receipts_in_both_orders_even_when_rejected() {
             if accepted {
                 mapper.acknowledge_stop(turn).unwrap();
             } else {
-                assert_eq!(mapper.reject_stop(turn).unwrap(), !result_first);
+                assert_eq!(mapper.reject_stop(turn), !result_first);
             }
             if !result_first { mapper.handle(result).unwrap(); }
             assert!(!mapper.turn_open());
@@ -363,11 +380,8 @@ fn interrupt_preserves_result_receipts_in_both_orders_even_when_rejected() {
 fn queued_turn_owns_its_payload_and_result_before_parent_interrupt_reply() {
     for accepted in [true, false] {
         for result_only in [true, false] {
-            let (shared, sink) = fixture();
+            let (shared, sink, prompt, [_, opening, queued, assistant]) = initialized::<4>();
             let mut mapper = shared.mapper.locked();
-            let [native, opening, queued, assistant] = std::array::from_fn(|_| Uuid::new_v4().to_string());
-            let prompt = Prompt { text: "fixture".into(), ..Default::default() };
-            mapper.handle(json!({"type":"system","subtype":"init","session_id":native})).unwrap();
             let parent = mapper.open_turn(&prompt, &opening).unwrap();
             mapper.steer(prompt.clone(), &queued).unwrap();
             assert_eq!(mapper.begin_stop(), Some(parent));
@@ -386,7 +400,7 @@ fn queued_turn_owns_its_payload_and_result_before_parent_interrupt_reply() {
             if accepted {
                 mapper.acknowledge_stop(parent).unwrap();
             } else {
-                assert!(!mapper.reject_stop(parent).unwrap());
+                assert!(!mapper.reject_stop(parent));
             }
             if !result_only {
                 assert_eq!(mapper.state(), SessionState::Running);
@@ -407,11 +421,8 @@ fn queued_turn_owns_its_payload_and_result_before_parent_interrupt_reply() {
 
 #[test]
 fn successor_output_before_interrupt_ack_can_report_its_prompt_in_the_result() {
-    let (shared, sink) = fixture();
+    let (shared, sink, prompt, [_, opening, consumed, omitted, assistant, later]) = initialized::<6>();
     let mut mapper = shared.mapper.locked();
-    let [native, opening, consumed, omitted, assistant, later] = std::array::from_fn(|_| Uuid::new_v4().to_string());
-    let prompt = Prompt { text: "fixture".into(), ..Default::default() };
-    mapper.handle(json!({"type":"system","subtype":"init","session_id":native})).unwrap();
     let parent = mapper.open_turn(&prompt, &opening).unwrap();
     mapper.steer(prompt.clone(), &consumed).unwrap();
     mapper.steer(prompt.clone(), &omitted).unwrap();
@@ -581,7 +592,7 @@ async fn claude_retry_reuses_the_active_deadline_and_old_stop_does_not_cancel_a_
     shared.mapped(|m| m.acknowledge_stop(first)).unwrap();
 
     let next = shared.mapped(|m| m.open_turn(&Prompt { text: "second".into(), by: "user".into(), ..Default::default() }, "two")).unwrap();
-    assert!(!shared.mapped(|m| m.reject_stop(first)).unwrap());
+    assert!(!shared.mapped(|m| m.reject_stop(first)));
     assert_eq!(*shared.state.borrow(), SessionState::Running);
     assert!(!shared.expire(retry_deadline));
     retry(&shared).await;

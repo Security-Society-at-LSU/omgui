@@ -93,8 +93,15 @@ async fn start(config: SessionConfig) -> (Arc<WatchSink>, Box<dyn HarnessSession
 }
 
 async fn fixture() -> (Files, Arc<WatchSink>, Box<dyn HarnessSession>) {
+    configured(None, &[]).await
+}
+
+async fn configured(mode: Option<&str>, env: &[(&str, &str)]) -> (Files, Arc<WatchSink>, Box<dyn HarnessSession>) {
     let files = Files::new();
-    let (sink, session) = start(files.config(None)).await;
+    let mut config = files.config(None);
+    config.approval_mode = mode.map(str::to_owned);
+    config.env.extend(env.iter().map(|&(key, value)| (key.to_owned(), value.to_owned())));
+    let (sink, session) = start(config).await;
     (files, sink, session)
 }
 
@@ -510,10 +517,7 @@ async fn claude_rewind_pins_native_resume_and_resets_root_to_a_fresh_session() {
 #[tokio::test]
 async fn claude_records_only_a_correlated_ack_and_keeps_projection_writes_after_the_receipt() {
     for outcome in ["declined", "wrong-target", "lost", "journal-failed"] {
-        let files = Files::new();
-        let mut config = files.config(None);
-        config.env.insert("REWIND_ACK".into(), outcome.into());
-        let (sink, session) = start(config).await;
+        let (_files, sink, session) = configured(None, &[("REWIND_ACK", outcome)]).await;
         for text in ["rollback fixture first", "rollback fixture second"] {
             send_and_wait(&*session, text).await;
         }
@@ -1314,10 +1318,7 @@ async fn acknowledged_effort_survives_reopening_before_the_first_turn() {
 async fn permission_modes_follow_claude_startup_and_runtime_policy() {
     const NATIVE_MODE: &str = "x-claude-permission-mode";
     for mode in ["default", "plan", "dontAsk", "acceptEdits", "bypassPermissions", "auto"] {
-        let files = Files::new();
-        let mut config = files.config(None);
-        config.approval_mode = Some(mode.into());
-        let (sink, session) = start(config).await;
+        let (files, sink, session) = configured(Some(mode), &[]).await;
         assert_eq!(root_attr(&sink, NATIVE_MODE).as_deref(), Some(mode));
         assert_eq!(session.delegation_approval_mode().as_deref(), Some(mode));
         assert!(files.args().windows(2).any(|pair| pair[0] == "--permission-mode" && pair[1] == mode));
@@ -1329,11 +1330,7 @@ async fn permission_modes_follow_claude_startup_and_runtime_policy() {
         ("userSettings", "Your Claude settings"),
         ("projectSettings", "This project's Claude settings"),
     ] {
-        let files = Files::new();
-        let mut config = files.config(None);
-        config.approval_mode = Some("auto".into());
-        config.env.insert("FAKE_CLAUDE_POLICY_SOURCE".into(), source.into());
-        let (sink, session) = start(config).await;
+        let (files, sink, session) = configured(Some("auto"), &[("FAKE_CLAUDE_POLICY_SOURCE", source)]).await;
         assert_eq!(root_attr(&sink, NATIVE_MODE).as_deref(), Some("default"));
         assert_eq!(session.delegation_approval_mode().as_deref(), Some("default"));
         let frames = files.stdin();
@@ -1373,12 +1370,7 @@ async fn claude_reports_can_only_lower_the_explicit_caller_mode() {
         (Some("acceptEdits"), "default", "acceptEdits", Some("default")),
         (Some("bypassPermissions"), "unknown", "bypassPermissions", None),
     ] {
-        let files = Files::new();
-        let mut config = files.config(None);
-        config.approval_mode = choice.map(str::to_owned);
-        config.env.insert("FAKE_CLAUDE_INIT_MODE".into(), init.into());
-        config.env.insert("FAKE_CLAUDE_UPDATE_MODE".into(), update.into());
-        let session = claude().start(config, Arc::<WatchSink>::default()).await.unwrap();
+        let (_files, _, session) = configured(choice, &[("FAKE_CLAUDE_INIT_MODE", init), ("FAKE_CLAUDE_UPDATE_MODE", update)]).await;
         assert_eq!(session.delegation_approval_mode().as_deref(), expected);
         send_and_wait(&*session, "native permission change").await;
         assert_eq!(session.effective_approval_mode().as_deref(), Some(update));
@@ -1390,13 +1382,11 @@ async fn claude_reports_can_only_lower_the_explicit_caller_mode() {
 #[tokio::test]
 async fn managed_bypass_disable_overrides_even_a_contradictory_init() {
     for (reported, expected) in [("default", Some("default")), ("bypassPermissions", None)] {
-        let files = Files::new();
-        let mut config = files.config(None);
-        config.approval_mode = Some("bypassPermissions".into());
-        config.env.insert("FAKE_CLAUDE_POLICY_SOURCE".into(), "policySettings".into());
-        config.env.insert("FAKE_CLAUDE_INIT_MODE".into(), reported.into());
-        config.env.insert("FAKE_CLAUDE_UPDATE_MODE".into(), "bypassPermissions".into());
-        let session = claude().start(config, Arc::<WatchSink>::default()).await.unwrap();
+        let (_files, _, session) = configured(Some("bypassPermissions"), &[
+            ("FAKE_CLAUDE_POLICY_SOURCE", "policySettings"),
+            ("FAKE_CLAUDE_INIT_MODE", reported),
+            ("FAKE_CLAUDE_UPDATE_MODE", "bypassPermissions"),
+        ]).await;
         send_and_wait(&*session, "native permission change").await;
         assert_eq!(session.delegation_approval_mode().as_deref(), expected);
         session.shutdown().await.unwrap();
@@ -1405,11 +1395,7 @@ async fn managed_bypass_disable_overrides_even_a_contradictory_init() {
 
 #[tokio::test]
 async fn a_native_plan_stays_locked_until_an_acknowledged_host_switch() {
-    let files = Files::new();
-    let mut config = files.config(None);
-    config.approval_mode = Some("bypassPermissions".into());
-    config.env.insert("FAKE_CLAUDE_UPDATE_MODE".into(), "plan".into());
-    let (sink, session) = start(config).await;
+    let (_files, sink, session) = configured(Some("bypassPermissions"), &[("FAKE_CLAUDE_UPDATE_MODE", "plan")]).await;
     send_and_wait(&*session, "native permission change").await;
     assert_eq!(session.delegation_approval_mode().as_deref(), Some("plan"));
     send_and_wait(&*session, "permission notifications fixture").await;
@@ -1486,10 +1472,7 @@ async fn a_native_plan_survives_fork_until_a_new_host_access_choice() {
 #[tokio::test]
 async fn effective_permission_ignores_unrelated_events_and_preserves_native_changes() {
     const NATIVE_MODE: &str = "x-claude-permission-mode";
-    let files = Files::new();
-    let mut config = files.config(None);
-    config.env.insert("FAKE_CLAUDE_COMPETING_PERMISSION".into(), "yes".into());
-    let (sink, session) = start(config).await;
+    let (_files, sink, session) = configured(None, &[("FAKE_CLAUDE_COMPETING_PERMISSION", "yes")]).await;
 
     send_and_wait(&*session, "permission notifications fixture").await;
     assert_eq!(root_attr(&sink, attr::NATIVE_ID).as_deref(), Some("cc-fake"));
@@ -1505,13 +1488,11 @@ async fn effective_permission_ignores_unrelated_events_and_preserves_native_chan
 #[tokio::test]
 async fn removal_warning_waits_for_an_answer_in_effective_default_mode() {
     for managed_fallback in [false, true] {
-        let files = Files::new();
-        let mut config = files.config(None);
-        config.approval_mode = Some(if managed_fallback { "bypassPermissions" } else { "default" }.into());
-        if managed_fallback {
-            config.env.insert("FAKE_CLAUDE_POLICY_SOURCE".into(), "policySettings".into());
-        }
-        let (sink, session) = start(config).await;
+        let (_files, sink, session) = if managed_fallback {
+            configured(Some("bypassPermissions"), &[("FAKE_CLAUDE_POLICY_SOURCE", "policySettings")]).await
+        } else {
+            configured(Some("default"), &[]).await
+        };
         assert_eq!(session.effective_approval_mode().as_deref(), Some("default"));
         session.send(prompt("request unsafe removal")).await.unwrap();
         sink.until("native removal approval", |dom| status_of(dom, ElementKind::Decision).as_deref() == Some("waiting")).await;
@@ -1528,10 +1509,7 @@ async fn removal_warning_waits_for_an_answer_in_effective_default_mode() {
 
 #[tokio::test]
 async fn permission_denials_protect_bypass_and_restore_plan_mode() {
-    let files = Files::new();
-    let mut config = files.config(None);
-    config.approval_mode = Some("bypassPermissions".into());
-    let (sink, session) = start(config).await;
+    let (files, sink, session) = configured(Some("bypassPermissions"), &[]).await;
     assert!(files.args().windows(2).any(|pair| pair[0] == "--disallowedTools" && pair[1] == "WebFetch"));
     send_and_wait(&*session, "request unsafe removal").await;
     assert!(sink.inner.with_dom(|dom| find(dom, ElementKind::Decision).is_empty()));
@@ -1557,13 +1535,8 @@ async fn permission_denials_protect_bypass_and_restore_plan_mode() {
 #[tokio::test]
 async fn allowing_exit_plan_tracks_the_effective_and_saved_permission() {
     for (value, expected) in [(answer::APPROVE, "default"), (answer::EDIT, "acceptEdits")] {
-        let files = Files::new();
-        let mut config = files.config(None);
-        config.approval_mode = Some("plan".into());
-        if expected == "acceptEdits" {
-            config.env.insert("FAKE_CLAUDE_PLAN_EXIT_STATUS".into(), "yes".into());
-        }
-        let (sink, session) = start(config).await;
+        let status = (expected == "acceptEdits").then_some(("FAKE_CLAUDE_PLAN_EXIT_STATUS", "yes"));
+        let (_files, sink, session) = configured(Some("plan"), status.as_slice()).await;
         assert_eq!(session.effective_approval_mode().as_deref(), Some("plan"));
         session.send(prompt("review the plan")).await.unwrap();
         sink.until("the plan approval and native status", |dom| {
@@ -1588,11 +1561,7 @@ async fn allowing_exit_plan_tracks_the_effective_and_saved_permission() {
 #[tokio::test]
 async fn only_a_foreground_plan_approval_can_restore_the_previous_caller_ceiling() {
     for (text, expected) in [("nested plan approval", "plan"), ("review the plan", "acceptEdits")] {
-        let files = Files::new();
-        let mut config = files.config(None);
-        config.approval_mode = Some("acceptEdits".into());
-        config.env.insert("FAKE_CLAUDE_PLAN_EXIT_STATUS".into(), "yes".into());
-        let (sink, session) = start(config).await;
+        let (_files, sink, session) = configured(Some("acceptEdits"), &[("FAKE_CLAUDE_PLAN_EXIT_STATUS", "yes")]).await;
         session.set_mode(SessionMode::Plan).await.unwrap();
         session.send(prompt(text)).await.unwrap();
         sink.until("waiting on plan", |dom| {
@@ -1668,11 +1637,7 @@ async fn mcp_apps_capture_trusted_resources_and_run_only_permitted_direct_calls(
 #[tokio::test]
 async fn mcp_apps_native_permission_stays_out_of_the_model_turn() {
     for (native, answer) in [("ask", Some(true)), ("ask", Some(false)), ("deny", None)] {
-        let files = Files::new();
-        let mut config = files.config(None);
-        config.env.insert("APP_TEST".into(), "yes".into());
-        config.env.insert("APP_NATIVE".into(), native.into());
-        let (sink, session) = start(config).await;
+        let (files, sink, session) = configured(None, &[("APP_TEST", "yes"), ("APP_NATIVE", native)]).await;
         let mut permission = session.mcp_app_permission().unwrap();
         let result = capture_app(&*session).await.result;
         let call = session.call_mcp_app_tool(1, result, "refresh.weather", json!({"region": "TX"}));

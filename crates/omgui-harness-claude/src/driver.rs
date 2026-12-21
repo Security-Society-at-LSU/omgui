@@ -1,6 +1,6 @@
 use crate::mapper::{Mapper, OpeningEvidence, Output, StartupRetry, RESUME_AT_ATTR, UUID_ATTR, confirmed_message, control_response, cursor_order};
 use crate::mapper::tasks::fork_todos;
-use crate::{HARNESS, activity::{Activity, Deadline}, apps, attachments, native::ClaudeNative, resume, target, task_output, workflow};
+use crate::{HARNESS, activity::Deadline, apps, attachments, native::ClaudeNative, resume, target, task_output, workflow};
 use omgui_rpc::rpc::{STARTUP_TIMEOUT, Writer};
 use omgui_rpc::rpc::{Framing, Inbound, Incoming, RpcError, StdioRpc};
 use omgui_codec::native::NativeCodec;
@@ -168,26 +168,39 @@ impl ClaudeAdapter {
         let rpc = Arc::new(rpc);
         let _ = shared.rpc.set(Arc::downgrade(&rpc));
         let mut session = ClaudeSession::new(shared, rpc);
+        let init = match self.initialize(&session, resume, servers, requested.as_deref()).await {
+            Ok(init) => init,
+            Err((error, reason)) => {
+                let retry = reason.and_then(|reason| reason.prepare(&session.shared));
+                session.rpc.kill();
+                session.rpc.shutdown(EXIT_GRACE).await;
+                return Err((error, retry));
+            }
+        };
+        session.shared.mapped(|m| m.seed_app_capabilities(&init["capabilities"]));
+        session.models = init["models"].as_array().map(|models| models.iter().filter_map(model).collect());
+        tokio::spawn(watch_activity(session.shared.deadline.subscribe(), Arc::downgrade(&session.shared), Arc::downgrade(&session.rpc)));
+        tokio::spawn(tail_shell_tasks(Arc::downgrade(&session.shared)));
+        Ok(Box::new(session))
+    }
+
+    async fn initialize(&self, session: &ClaudeSession, resume: &[String], servers: Map<String, Value>, requested: Option<&str>)
+        -> std::result::Result<Value, (Error, Option<StartupRetry>)>
+    {
         let (init, revision) = match tokio::time::timeout(self.boot_limit, session.request_permission("initialize", json!({"hooks": null}))).await {
             Ok((Ok(init), revision)) => (init, revision),
-            Ok((Err(error), _)) => {
-                let error = session.startup_error(error, !resume.is_empty());
-                session.abort_startup().await;
-                return Err((error, None));
-            }
+            Ok((Err(error), _)) => return Err((session.startup_error(error, !resume.is_empty()), None)),
             Err(_) => {
-                session.abort_startup().await;
                 let error = omgui_util_api::error::err(Errc::Timeout, "Claude did not start within five minutes. Check the executable and run claude doctor.");
                 return Err((error, None));
             }
         };
-        let delegated_settings = if let Some(grant) = grant {
+        let delegated_settings = if let Some(grant) = session.shared.config.delegated_access {
             let settings = session.settings().await;
             if init["current_permission_mode"] != target::mode(grant)
                 || settings["effective"] != target::settings(grant)
                 || session.state() == SessionState::Closed
             {
-                session.abort_startup().await;
                 return Err((omgui_util_api::error::err(Errc::Unsupported, "Claude did not confirm the delegated permission policy"), None));
             }
             Some(settings)
@@ -200,26 +213,20 @@ impl ClaudeAdapter {
                     }
                 }
                 Ok(Err(RpcError::Command { message, .. })) if message.trim().eq_ignore_ascii_case("unsupported control request subtype: mcp_set_servers") => {
-                    let retry = StartupRetry::LegacyMcp.prepare(&session.shared);
-                    session.abort_startup().await;
                     let error = omgui_util_api::error::err(Errc::Unsupported, "Claude Code requires MCP configuration at launch.");
-                    return Err((error, retry));
+                    return Err((error, Some(StartupRetry::LegacyMcp)));
                 }
                 Ok(Err(error)) => {
                     let error = session.startup_error(error, !resume.is_empty());
-                    session.abort_startup().await;
                     return Err((omgui_util_api::error::err(error.code, format!("Could not register Claude MCP servers. {error}")), None));
                 }
                 Err(_) => {
-                    let retry = StartupRetry::FreshSession.prepare(&session.shared);
-                    session.abort_startup().await;
                     let error = omgui_util_api::error::err(Errc::Timeout, "Claude did not finish MCP registration within 90 seconds. Check the configured MCP server commands and endpoints.");
-                    return Err((error, retry));
+                    return Err((error, Some(StartupRetry::FreshSession)));
                 }
             }
         }
         if session.state() == SessionState::Closed && resume.iter().any(|arg| arg.starts_with("--session-id=")) {
-            session.abort_startup().await;
             return Err((omgui_util_api::error::err(Errc::Protocol, "Claude did not confirm the recovery fork's destination session"), None));
         }
         session.shared.mapper.locked().caller.observe(init["current_permission_mode"].as_str());
@@ -230,25 +237,18 @@ impl ClaudeAdapter {
         let finished = (|| {
             if let Some(effective) = native_mode(&init["current_permission_mode"])
                 && session.shared.mapped(|mapper| mapper.acknowledge_permission(revision.at_reply(), effective))?
-                && let Some(requested) = requested.as_deref().filter(|requested| *requested != effective)
+                && let Some(requested) = requested.filter(|requested| *requested != effective)
             {
                 session.notify_permission_fallback(requested, effective, None, &settings)?;
             }
             session.shared.mapped(|mapper| {
-                mapper.finish_permission_startup(&session.shared.config, requested.as_deref())?;
+                mapper.finish_permission_startup(&session.shared.config, requested)?;
                 mapper.record_launch_model(settings["applied"]["model"].as_str(), session.shared.config.model.as_deref())
             })?;
             session.record_effort(session.shared.config.effort.as_deref(), &settings)
         })();
-        if let Err(error) = finished {
-            session.abort_startup().await;
-            return Err((error, None));
-        }
-        session.shared.mapped(|m| m.seed_app_capabilities(&init["capabilities"]));
-        session.models = init["models"].as_array().map(|models| models.iter().filter_map(model).collect());
-        tokio::spawn(watch_activity(session.shared.deadline.subscribe(), Arc::downgrade(&session.shared), Arc::downgrade(&session.rpc)));
-        tokio::spawn(tail_shell_tasks(Arc::downgrade(&session.shared)));
-        Ok(Box::new(session))
+        finished.map_err(|error| (error, None))?;
+        Ok(init)
     }
 }
 
@@ -784,19 +784,10 @@ struct Shared {
     writer: Writer,
     rpc: OnceLock<Weak<StdioRpc>>,
     reset: Mutex<Option<Reset>>,
-    delivery: Mutex<Option<PromptReceipt>>,
-    mode_switch: tokio::sync::Mutex<()>,
     permission_request: Mutex<Option<PermissionRequest>>,
     config: SessionConfig,
     pdf_bytes: Mutex<usize>,
-    activity: Mutex<Activity>,
     deadline: watch::Sender<Option<Deadline>>,
-}
-
-struct PromptReceipt {
-    uuid: String,
-    destination: Option<String>,
-    completion: oneshot::Sender<()>,
 }
 
 struct Reset {
@@ -810,7 +801,7 @@ impl Shared {
         let state = watch::Sender::new(mapper.state());
         Arc::new_cyclic(|me| Self {
             me: me.clone(), mapper: Mutex::new(mapper), state, apps: watch::Sender::new(Vec::new()), app_gate: Default::default(), capture_epoch: Default::default(), app_permissions: Default::default(), writer, rpc: OnceLock::new(), config,
-            reset: Mutex::default(), delivery: Mutex::default(), mode_switch: Default::default(), permission_request: Mutex::default(), pdf_bytes: Mutex::default(), activity: Mutex::default(), deadline: watch::Sender::new(None),
+            reset: Mutex::default(), permission_request: Mutex::default(), pdf_bytes: Mutex::default(), deadline: watch::Sender::new(None),
         })
     }
 
@@ -837,7 +828,7 @@ impl Shared {
         let mut mapper = self.mapper.locked();
         let (out, progress) = f(&mut mapper);
         let state = mapper.state();
-        let deadline = self.activity.locked().observe(mapper.activity_node(), mapper.retry(), state, mapper.stopping(), progress && mapper.turn_open());
+        let deadline = mapper.deadline(progress);
         self.deadline.send_if_modified(|current| {
             if *current == deadline { return false }
             *current = deadline;
@@ -849,7 +840,7 @@ impl Shared {
 
     fn expire(&self, deadline: Deadline) -> bool {
         self.mapped(|mapper| {
-            if mapper.activity_node() != Some(deadline.turn) || mapper.stopping() || mapper.state() != SessionState::Running
+            if mapper.activity_node() != Some(deadline.turn)
                 || *self.deadline.borrow() != Some(deadline) || Instant::now() < deadline.at
             {
                 return false;
@@ -928,15 +919,7 @@ impl Inbound for Shared {
         let auth_changed = kind == "system" && msg["subtype"] == "init" && msg["mcp_servers"].is_array();
         match self.map_progress(|mapper| {
             if !mapper.accepts_frame(kind, &msg) { return (Ok(None), false); }
-            let mut delivery = self.delivery.locked();
             let foreground_init = kind == "system" && msg["subtype"] == "init" && msg["parent_tool_use_id"].is_null();
-            if foreground_init
-                && let Some(expected) = delivery.as_ref().and_then(|receipt| receipt.destination.as_deref())
-                && msg["session_id"] != expected
-            {
-                delivery.take();
-                return (mapper.timeout("Claude started a different session during recovered prompt delivery").map(|()| None), false);
-            }
             let progress = mapper.is_turn_progress(kind, &msg);
             let attaching = foreground_init && mapper.native_id().is_some() && mapper.confirmed_destination().is_none();
             let result = mapper.handle(msg);
@@ -944,17 +927,6 @@ impl Inbound for Shared {
                 && let Some(events) = &self.config.session_events
             {
                 let _ = events.send(SessionEvent::NativeTitleReady);
-            }
-            if foreground_init && let (Some(receipt), Some(id)) = (delivery.as_mut(), mapper.confirmed_destination()) {
-                receipt.destination.get_or_insert_with(|| id.to_owned());
-            }
-            if delivery.as_ref().is_some_and(|receipt| mapper.prompt_confirmed(&receipt.uuid))
-                && let Some(receipt) = delivery.take()
-            {
-                let _ = receipt.completion.send(());
-            }
-            if mapper.state() == SessionState::Closed || (kind == "result" && !mapper.turn_open()) {
-                delivery.take();
             }
             let progress = progress && result.is_ok();
             (result, progress)
@@ -1006,7 +978,7 @@ impl Inbound for Shared {
     }
 
     async fn on_closed(&self, status: Option<ExitStatus>, _stderr: &str) {
-        self.delivery.locked().take();
+        self.mapper.locked().abandon_receipt(None);
         let _ = tokio::time::timeout(Duration::from_secs(2), read_shell_tasks(self, true)).await;
         tracing::debug!(target: "claude", ?status, "Claude Code exited");
         if let Err(err) = self.mapped(Mapper::exited) {
@@ -1198,7 +1170,6 @@ impl ClaudeSession {
             };
         }
         let _gate = self.shared.app_gate.try_lock().map_err(|_| omgui_util_api::error::err(Errc::Busy, "An MCP app tool is running"))?;
-        let _switch = self.shared.mode_switch.lock().await;
         self.shared.mapper.locked().caller.begin_switch(requested);
         let (response, revision) = self.request_permission("set_permission_mode", json!({ "mode": requested })).await;
         let (response, revision, fallback, rejected) = match response {
@@ -1227,11 +1198,6 @@ impl ClaudeSession {
 
     fn startup_error(&self, error: RpcError, resumed: bool) -> Error {
         startup_error(error, resumed, self.shared.mapper.locked().endpoint())
-    }
-
-    async fn abort_startup(&self) {
-        self.rpc.kill();
-        self.rpc.shutdown(EXIT_GRACE).await;
     }
 
     fn prompt_title(prompt: &Prompt) -> Option<&str> {
@@ -1347,13 +1313,13 @@ impl ClaudeSession {
                 }
                 return Ok(());
             }
-            let evidence = if matches!(&intent, PromptIntent::Recovered(_)) { OpeningEvidence::Recovered } else { OpeningEvidence::Ordinary };
+            let evidence = match intent {
+                PromptIntent::Recovered(completion) => OpeningEvidence::Recovered {
+                    destination: (session_id != "default").then_some(session_id), completion,
+                },
+                _ => OpeningEvidence::Ordinary,
+            };
             mapper.submit_opening_prompt(&prompt, uuid, evidence, || write(&line))?;
-            if let PromptIntent::Recovered(completion) = intent {
-                *self.shared.delivery.locked() = Some(PromptReceipt {
-                    uuid: uuid.to_owned(), destination: (session_id != "default").then_some(session_id), completion,
-                });
-            }
             Ok(())
         }).map_err(|error| if submitted { DeliveryError::Uncertain(error) } else { DeliveryError::Rejected(error) })
     }
@@ -1542,12 +1508,10 @@ impl HarnessSession for ClaudeSession {
         }
         let result = tokio::time::timeout(EXIT_GRACE, response).await;
         self.shared.mapped(|mapper| {
-            let mut pending = self.shared.delivery.locked();
-            if pending.as_ref().is_some_and(|receipt| receipt.uuid == uuid) { pending.take(); }
             if matches!(result, Ok(Ok(()))) || mapper.prompt_confirmed(&uuid) {
                 Ok(())
             } else {
-                mapper.abandon_receipt(&uuid);
+                mapper.abandon_receipt(Some(&uuid));
                 Err(DeliveryError::Uncertain(omgui_util_api::error::err(Errc::Protocol, "Claude did not confirm receiving the recovered prompt in this session")))
             }
         })
@@ -1577,7 +1541,7 @@ impl HarnessSession for ClaudeSession {
                     "Claude acknowledged the interrupt but did not finish the turn"
                 }
                 Ok(Err(error)) => {
-                    if !shared.mapped(|mapper| mapper.reject_stop(turn))? {
+                    if !shared.mapped(|mapper| mapper.reject_stop(turn)) {
                         return Ok(());
                     }
                     return Err(control_error(error));
