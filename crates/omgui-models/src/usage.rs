@@ -21,15 +21,18 @@ impl ResetTarget {
         self.0.rsplit_once('/').is_some_and(|(source, id)| source == provider && id.parse::<i64>() == Ok(credential_id))
     }
 
-    pub fn parse(value: &str) -> Option<Self> {
-        let (provider, id) = value.split_once('/')?;
-        ((1..=128).contains(&provider.len())
+    fn valid(value: &str) -> bool {
+        let Some((provider, id)) = value.split_once('/') else { return false };
+        (1..=128).contains(&provider.len())
             && provider.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-            && id.bytes().all(|c| c.is_ascii_digit()) && id.parse::<i64>().is_ok_and(|id| id > 0))
-            .then(|| Self(value.to_owned()))
+            && id.bytes().all(|c| c.is_ascii_digit()) && id.parse::<i64>().is_ok_and(|id| id > 0)
     }
 
-    pub fn as_str(&self) -> &str { &self.0 }
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::valid(value).then(|| Self(value.to_owned()))
+    }
+
+    pub fn validated(self) -> Option<String> { Self::valid(&self.0).then_some(self.0) }
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -95,11 +98,11 @@ impl Account {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Provider {
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Provider<A = Account> {
     pub id: String,
     pub name: String,
-    pub accounts: Vec<Account>,
+    pub accounts: Vec<A>,
     pub capacity: Option<String>,
 }
 
@@ -111,7 +114,7 @@ pub struct Usage {
 }
 
 impl Usage {
-    fn add(&mut self, id: &str, service: Option<String>, account: Account) {
+    pub fn add(&mut self, id: &str, service: Option<String>, account: Account) {
         if let Some(p) = self.providers.iter_mut().find(|p| p.id == id) {
             return p.accounts.push(account);
         }

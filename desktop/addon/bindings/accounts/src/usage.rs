@@ -18,16 +18,8 @@ use omgui_napi::{Lease, blocking};
 struct UsageReport {
     generated_at: Option<i64>,
     show_summary: bool,
-    providers: Vec<Provider>,
+    providers: Vec<quota::Provider<Account>>,
     report_error: Option<String>,
-}
-
-#[derive(Serialize)]
-struct Provider {
-    id: String,
-    name: String,
-    accounts: Vec<Account>,
-    capacity: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -152,21 +144,15 @@ fn merge_antigravity(usage: &mut quota::Usage, agy: Option<&AgySnapshot>) {
     }
     let provider_index = ANTIGRAVITY_PROVIDERS.iter()
         .find_map(|id| usage.providers.iter().position(|provider| provider.id == *id));
-    let Some(provider_index) = provider_index else {
-        let name = "Antigravity".to_owned();
-        usage.providers.push(quota::Provider {
-            id: "antigravity".to_owned(),
-            name,
-            accounts: vec![quota::Account::new(quota::AccountSource::SignedIn, limits)],
-            capacity: None,
-        });
-        return;
+    let signed_in = quota::AccountSource::SignedIn;
+    let Some(index) = provider_index else {
+        return usage.add("antigravity", None, quota::Account::new(signed_in, limits));
     };
-    let accounts = &mut usage.providers[provider_index].accounts;
-    if accounts.len() == 1 {
-        merge_limits(&mut accounts[0].limits, limits);
+    let accounts = &mut usage.providers[index].accounts;
+    if let [single] = accounts.as_mut_slice() {
+        merge_limits(&mut single.limits, limits);
     } else {
-        accounts.push(quota::Account::new(quota::AccountSource::SignedIn, limits));
+        accounts.push(quota::Account::new(signed_in, limits));
     }
 }
 
@@ -175,32 +161,28 @@ const RESET_REPORT_TTL_MS: i64 = 300_000;
 fn export(usage: quota::Usage, show_summary: bool) -> Result<String> {
     let now = omgui_util_api::time::now_ms();
     let report_failed = usage.report_error.is_some();
-    let providers = usage.providers.into_iter().map(|provider| Provider {
+    let providers = usage.providers.into_iter().map(|provider| quota::Provider {
         id: provider.id,
         name: provider.name,
         capacity: provider.capacity,
         accounts: provider.accounts.into_iter().map(|account| {
             let expires = account.reset_reported_at.and_then(|at| at.checked_add(RESET_REPORT_TTL_MS))
                 .filter(|&at| !report_failed && at > now && at <= now + RESET_REPORT_TTL_MS + 60_000);
-            let target = account.reset_target.filter(|t| quota::ResetTarget::parse(t.as_str()).is_some());
-            let reset_unavailable = if account.resets.1 == 0 {
-                None
-            } else if expires.is_none() {
-                Some("refresh-required")
-            } else if target.is_none() {
-                Some("invalid-credential")
-            } else {
-                None
+            let target = account.reset_target.and_then(quota::ResetTarget::validated);
+            let (reset_target, reset_unavailable, reset_expires_at) = match (account.resets.1, expires, target) {
+                (0, _, _) => (None, None, None),
+                (_, None, _) => (None, Some("refresh-required"), None),
+                (_, _, None) => (None, Some("invalid-credential"), None),
+                (_, expires, target) => (target, None, expires),
             };
-            let available = account.resets.1 > 0 && expires.is_some() && target.is_some();
             Account {
                 label: account.label,
                 status: account.source,
                 saved_resets: account.resets.0,
                 usable_resets: account.resets.1,
-                reset_target: target.filter(|_| available).map(|target| target.as_str().to_owned()),
+                reset_target,
                 reset_unavailable,
-                reset_expires_at: expires.filter(|_| available),
+                reset_expires_at,
                 limits: account.limits,
             }
         }).collect(),
@@ -333,6 +315,21 @@ mod tests {
         assert_eq!(log.lines().count(), 2);
         assert!(log.contains("Reading usage from agy timed out."));
         assert!(log.contains("Could not read usage from agy: invalid response"));
+    }
+
+    #[test]
+    fn reset_reports_never_expose_invalid_credential_ids_or_grant_stale_targets() {
+        let mut usage = quota::parse(r#"{"reports":[{"provider":"omp","metadata":{"credentialId":"private"},
+            "resetCredits":{"redeemableCount":1}}]}"#).unwrap();
+        for (at, reason) in [(None, "refresh-required"), (Some(omgui_util_api::time::now_ms()), "invalid-credential")] {
+            usage.providers[0].accounts[0].reset_reported_at = at;
+            let json = export(usage.clone(), true).unwrap();
+            assert!(!json.contains("private"));
+            let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let account = &report["providers"][0]["accounts"][0];
+            assert_eq!(account["resetUnavailable"], reason);
+            assert!(account["resetTarget"].is_null() && account["resetExpiresAt"].is_null());
+        }
     }
 
     #[test]

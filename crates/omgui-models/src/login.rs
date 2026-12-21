@@ -1,4 +1,4 @@
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct ProviderKey { pub harness: String, pub provider: String }
@@ -15,18 +15,13 @@ pub enum Auth {
     Unavailable { reason: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Removal { Listed, Command(omgui_account_api::SignInMethod), Unsupported }
-
-// The sign-in method is private state used to revalidate a sign-out.
-impl Serialize for Removal {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(match self {
-            Self::Listed => "listed",
-            Self::Command(_) => "command",
-            Self::Unsupported => "unsupported",
-        })
-    }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Removal {
+    Listed,
+    // Only the command capability is public. The method revalidates sign-out.
+    Command(#[serde(skip)] omgui_account_api::SignInMethod),
+    Unsupported,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -39,8 +34,9 @@ pub struct ProviderEntry {
     pub auth: Auth,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Credential {
+    #[serde(skip)]
     pub id: Option<i64>,
     pub label: String,
     pub detail: String,

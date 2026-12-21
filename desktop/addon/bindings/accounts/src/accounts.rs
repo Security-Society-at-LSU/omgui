@@ -26,20 +26,22 @@ const MAX_URL_BYTES: usize = 8_192;
 static WORKSPACES: LazyLock<Mutex<HashMap<PathBuf, Arc<WorkspaceAccounts>>>> =
     LazyLock::new(Mutex::default);
 
-struct CachedBackend {
-    executables: Executables,
-    backend: Backend,
+#[derive(Serialize)]
+struct Choice {
+    ticket: String,
+    #[serde(flatten)]
+    credential: Credential,
 }
 
 struct SignOutChoices {
     backend: Backend,
     entry: ProviderEntry,
-    issued: Vec<(String, Credential)>,
+    issued: Vec<Choice>,
 }
 
 #[derive(Default)]
 struct WorkspaceAccounts {
-    backend: AsyncMutex<Option<CachedBackend>>,
+    backend: AsyncMutex<Option<(Executables, Backend)>>,
     providers: Mutex<Vec<ProviderEntry>>,
     logins: Mutex<HashMap<String, Arc<LoginSession>>>,
     tickets: Mutex<HashMap<ProviderKey, SignOutChoices>>,
@@ -81,7 +83,7 @@ struct LoginPrompt {
     placeholder: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LoginState {
     session_id: String,
@@ -171,21 +173,10 @@ fn sanitized_http_url(raw: &str) -> Option<String> {
         .then(|| raw.to_owned())
 }
 
-fn export_credentials(issued: &[(String, Credential)]) -> Result<String> {
-    #[derive(Serialize)]
-    struct Choice<'a> {
-        ticket: &'a str,
-        label: &'a str,
-        detail: &'a str,
-        active: bool,
-    }
-    let choices: Vec<_> = issued.iter().map(|(ticket, credential)| Choice {
-        ticket,
-        label: &credential.label,
-        detail: &credential.detail,
-        active: credential.active,
-    }).collect();
-    serde_json::to_string(&choices).map_err(|e| operation_error("Serialize credentials", e))
+fn provider_key(harness: String, provider: String) -> Result<ProviderKey> {
+    validate_key_part("harness", &harness)?;
+    validate_key_part("provider", &provider)?;
+    Ok(ProviderKey { harness, provider })
 }
 
 fn validate_key_part(kind: &str, value: &str) -> Result<()> {
@@ -234,35 +225,28 @@ pub(super) fn build_backend(config: &Executables) -> Backend {
     Backend::new((crate::factory().parts)(config, Arc::new(HostUrlOpener)))
 }
 
-async fn workspace_backend(workspace: &WorkspaceAccounts, data_dir: &Path) -> Result<Backend> {
-    let dir = data_dir.to_owned();
+async fn workspace_backend(dir: PathBuf) -> Result<(Arc<WorkspaceAccounts>, Backend)> {
+    let workspace = workspace_accounts(&dir);
     let config = blocking(move || (crate::factory().executables)(&dir)).await?;
-    let mut cached = workspace.backend.lock().await;
-    if let Some(current) = cached.as_ref()
-        && current.executables == config
-    {
-        return Ok(current.backend.clone());
-    }
-    let backend = build_backend(&config);
-    *workspace.providers.locked() = Vec::new();
-    *cached = Some(CachedBackend {
-        executables: config,
-        backend: backend.clone(),
-    });
-    Ok(backend)
+    let backend = {
+        let mut cached = workspace.backend.lock().await;
+        cached.take_if(|(current, _)| *current != config);
+        cached.get_or_insert_with(|| {
+            let backend = build_backend(&config);
+            workspace.providers.locked().clear();
+            (config, backend)
+        }).1.clone()
+    };
+    Ok((workspace, backend))
 }
 
 pub async fn models_backend(lease: &Lease) -> Result<Backend> {
-    workspace_backend(&workspace_accounts(lease.data_dir()), lease.data_dir()).await
+    workspace_backend(lease.data_dir().to_owned()).await.map(|(_, backend)| backend)
 }
 
 async fn accounts_backend(data_dir: String) -> Result<(Arc<WorkspaceAccounts>, Backend)> {
-    let lease = Lease::acquire(data_dir).await?;
-    let data = lease.data_dir().to_owned();
-    let workspace = workspace_accounts(&data);
-    drop(lease);
-    let backend = workspace_backend(&workspace, &data).await?;
-    Ok((workspace, backend))
+    let data = Lease::acquire(data_dir).await?.data_dir().to_owned();
+    workspace_backend(data).await
 }
 
 async fn provider_entry(
@@ -307,22 +291,20 @@ pub(crate) async fn accounts_login(
     harness: String,
     provider: String,
 ) -> Result<String> {
-    validate_key_part("harness", &harness)?;
-    validate_key_part("provider", &provider)?;
+    let key = provider_key(harness, provider)?;
     let (workspace, backend) = accounts_backend(data_dir).await?;
-    let key = ProviderKey::new(&harness, &provider);
     let entry = provider_entry(&workspace, &backend, &key).await;
     if !entry.is_some_and(|entry| matches!(entry.auth, Auth::Login { .. })) {
         return Err(Error::from_reason("This provider does not support sign in."));
     }
 
     let session_id = random_hex(16);
-    let initial = LoginState::new(session_id.clone(), harness == "omp");
-    let (tx, _) = watch::channel(initial.clone());
+    let initial = LoginState::new(session_id.clone(), key.harness == omgui_models::service::OMP);
+    let encoded = serde_json::to_string(&initial).map_err(|e| operation_error("Serialize login state", e));
     let session = Arc::new(LoginSession {
-        key: key.clone(),
-        backend: backend.clone(),
-        tx,
+        key,
+        backend,
+        tx: watch::Sender::new(initial),
         created_order: next_order(),
     });
 
@@ -330,36 +312,30 @@ pub(crate) async fn accounts_login(
         let mut logins = workspace.logins.locked();
         if logins
             .values()
-            .any(|existing| existing.key == key && existing.tx.borrow().is_running())
+            .any(|existing| existing.key == session.key && existing.tx.borrow().is_running())
         {
             return Err(Error::from_reason(
                 "A sign in is already running for this provider.",
             ));
         }
-        let mut finished: Vec<(String, u64)> = logins
-            .iter()
-            .filter(|(_, s)| {
-                s.key == key || s.tx.borrow().is_terminal()
-            })
-            .map(|(id, s)| (id.clone(), s.created_order))
+        let mut finished: Vec<_> = logins.values()
+            .filter(|session| session.tx.borrow().is_terminal())
+            .map(|session| session.created_order)
             .collect();
-        finished.sort_by_key(|(_, order)| *order);
-        let remove_count = finished.len().saturating_sub(MAX_FINISHED_SESSIONS);
-        for (id, _) in finished.into_iter().take(remove_count) {
-            logins.remove(&id);
-        }
-        logins.retain(|_, s| !(s.key == key && s.tx.borrow().is_terminal()));
+        finished.sort_unstable();
+        finished.truncate(finished.len().saturating_sub(MAX_FINISHED_SESSIONS));
+        logins.retain(|_, old| old.key != session.key && finished.binary_search(&old.created_order).is_err());
         logins.insert(session_id, session.clone());
     }
 
-    let mut updates = backend.login(key.clone());
+    let mut updates = session.backend.login(session.key.clone());
     tokio::spawn(async move {
         while let Some(update) = updates.recv().await {
             if let LoginUpdate::Succeeded { account } = &update {
                 let mut providers = workspace.providers.locked();
                 if let Some(entry) = providers
                     .iter_mut()
-                    .find(|e| e.key == key && matches!(e.auth, Auth::Login { .. }))
+                    .find(|e| e.key == session.key && matches!(e.auth, Auth::Login { .. }))
                 {
                     entry.auth = Auth::Login {
                         signed_in: true,
@@ -375,7 +351,7 @@ pub(crate) async fn accounts_login(
         session.tx.send_if_modified(|state| state.apply(LoginUpdate::Failed("Sign in ended unexpectedly".into())));
     });
 
-    serde_json::to_string(&initial).map_err(|e| operation_error("Serialize login state", e))
+    encoded
 }
 
 #[napi]
@@ -393,13 +369,11 @@ pub(crate) async fn accounts_login_updates(
     let ready = |state: &LoginState| {
         known_seq.is_none_or(|seq| state.seq > seq) || state.is_terminal()
     };
-    let current_ready = ready(&rx.borrow_and_update());
     let wait = Duration::from_millis(u64::from(wait_ms.unwrap_or(0).min(MAX_WAIT_MS)));
-    if !current_ready && !wait.is_zero() {
+    if !wait.is_zero() {
         let _ = tokio::time::timeout(wait, rx.wait_for(ready)).await;
     }
-    let snapshot = rx.borrow().clone();
-    serde_json::to_string(&snapshot)
+    serde_json::to_string(&*rx.borrow())
         .map(Some)
         .map_err(|e| operation_error("Serialize login state", e))
 }
@@ -439,10 +413,8 @@ pub(crate) async fn accounts_credentials(
     harness: String,
     provider: String,
 ) -> Result<String> {
-    validate_key_part("harness", &harness)?;
-    validate_key_part("provider", &provider)?;
+    let key = provider_key(harness, provider)?;
     let (workspace, backend) = accounts_backend(data_dir).await?;
-    let key = ProviderKey::new(&harness, &provider);
     let entry = provider_entry(&workspace, &backend, &key).await
         .filter(|entry| entry.removal != Removal::Unsupported && matches!(entry.auth, Auth::Login { signed_in: true, .. }))
         .ok_or_else(|| Error::from_reason("This provider has no removable sign in."))?;
@@ -450,8 +422,8 @@ pub(crate) async fn accounts_credentials(
         .credentials(&entry)
         .await
         .map_err(|e| operation_error("Read stored sign ins", e))?;
-    let issued: Vec<_> = credentials.into_iter().map(|credential| (random_hex(16), credential)).collect();
-    let exported = export_credentials(&issued);
+    let issued: Vec<_> = credentials.into_iter().map(|credential| Choice { ticket: random_hex(16), credential }).collect();
+    let exported = serde_json::to_string(&issued).map_err(|e| operation_error("Serialize credentials", e));
     let mut tickets = workspace.tickets.locked();
     if issued.is_empty() {
         tickets.remove(&key);
@@ -468,21 +440,19 @@ pub(crate) async fn accounts_sign_out(
     provider: String,
     ticket: String,
 ) -> Result<String> {
-    validate_key_part("harness", &harness)?;
-    validate_key_part("provider", &provider)?;
+    let key = provider_key(harness, provider)?;
     validate_session_id("sign-out ticket", &ticket)?;
     let lease = Lease::acquire(data_dir).await?;
     let workspace = workspace_accounts(lease.data_dir());
     drop(lease);
 
-    let key = ProviderKey::new(&harness, &provider);
     // Any attempt consumes all choices for this provider, including an expired ticket.
     let expired = || Error::from_reason("The stored sign in confirmation expired. Check the account again.");
     let SignOutChoices { backend, entry, issued } = workspace.tickets.locked().remove(&key).ok_or_else(expired)?;
-    let (_, credential) = issued.into_iter().rev().find(|(token, _)| token == &ticket).ok_or_else(expired)?;
+    let choice = issued.into_iter().rev().find(|choice| choice.ticket == ticket).ok_or_else(expired)?;
 
     let remaining_source = backend
-        .sign_out(&entry, &credential)
+        .sign_out(&entry, &choice.credential)
         .await
         .map_err(|e| operation_error("Sign out", e))?;
     serde_json::to_string(&SignOutResult { remaining_source })
@@ -501,10 +471,7 @@ pub async fn with_model_files(run: impl AsyncFnOnce(&str)) {
         parts.files = omgui_models::service::FilesSource::Fixed(OmpFiles::new(root));
         parts.harnesses.clear();
         let backend = Backend::new(parts);
-        *workspace_accounts(root).backend.lock().await = Some(CachedBackend {
-            executables: (crate::factory().executables)(root).unwrap(),
-            backend,
-        });
+        *workspace_accounts(root).backend.lock().await = Some(((crate::factory().executables)(root).unwrap(), backend));
         run(dir).await;
         WORKSPACES.locked().remove(root);
     }).await;
@@ -652,18 +619,16 @@ mod tests {
     #[test]
     fn credentials_export_replaces_numeric_ids_with_opaque_tickets() {
         let ticket = "00000000000000000000000000000001";
-        let issued = [(ticket.to_owned(), Credential {
-            id: Some(42),
-            label: "Personal".into(),
-            detail: "OAuth".into(),
-            active: true,
-        })];
-        let json = export_credentials(&issued).unwrap();
+        let issued = [Choice {
+            ticket: ticket.to_owned(),
+            credential: Credential { id: Some(42), label: "Personal".into(), detail: "OAuth".into(), active: true },
+        }];
+        let json = serde_json::to_string(&issued).unwrap();
         let exported: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(exported, serde_json::json!([{
             "ticket": ticket, "label": "Personal", "detail": "OAuth", "active": true
         }]));
-        assert_eq!(issued[0].1.id, Some(42));
+        assert_eq!(issued[0].credential.id, Some(42));
         assert!(!json.contains("42"));
     }
 
@@ -679,9 +644,10 @@ mod tests {
                 removal: Removal::Command(omgui_account_api::SignInMethod::Subscription),
                 auth: Auth::Login { signed_in: true, account: None },
             };
-            let issued = ["a", "b"].map(|digit| (digit.repeat(32), Credential {
-                id: None, label: "Primary".into(), detail: "OAuth".into(), active: true,
-            })).into();
+            let issued = ["a", "b"].map(|digit| Choice {
+                ticket: digit.repeat(32),
+                credential: Credential { id: None, label: "Primary".into(), detail: "OAuth".into(), active: true },
+            }).into();
             workspace.tickets.locked().insert(key, SignOutChoices { backend, entry, issued });
             let attempt = |provider: &str, digit: &str| accounts_sign_out(
                 dir.into(), "removed".into(), provider.into(), digit.repeat(32),
