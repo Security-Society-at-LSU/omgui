@@ -136,7 +136,8 @@ function CreateChannel({snapshot, busy, cancel, create}: {
     <CheckboxList label="Invite members to this private channel" controlClassName="jam-board-invites"
       value={members} onChange={setMembers} isDisabled={busy} density="compact" width="100%">
       {snapshot.members.filter(member => member.id !== 'user').map(member =>
-        <CheckboxListItem key={member.id} label={`@${member.label}`} value={member.id} />)}
+        <CheckboxListItem key={member.id} value={member.id} style={{maxWidth: '100%'}}
+          label={<Text type="inherit" wordBreak="break-word">@{member.label}</Text>} />)}
     </CheckboxList>
     {problem && <p className="jam-board-error">{problem}</p>}
     <HStack className="jam-board-form-actions" gap={2} align="center" justify="end" wrap="wrap">
