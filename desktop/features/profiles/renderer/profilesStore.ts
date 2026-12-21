@@ -2,12 +2,19 @@ import {createSubscriptions} from '../../../ui/subscriptions';
 import {client} from './client';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {useEffect, useState, useSyncExternalStore} from 'react';
-import type {ProfileLayout, ProfilesSnapshot} from '../shared/api';
+import type {ProfileLayout, ProfilesApi, ProfilesSnapshot} from '../shared/api';
 import type {ProfileEditor} from './api';
 
 type ProfilesState = {snapshot?: ProfilesSnapshot; error?: string; loading: boolean; busy: boolean};
 
-export function createProfilesStore(read: () => Promise<ProfilesSnapshot>) {
+export class UnreadableProfile extends Error {
+  constructor(readonly slug: string) {
+    super(`Can't save the layout because profile ${slug} could not be loaded.`);
+  }
+}
+
+export function createProfilesStore(read: () => Promise<ProfilesSnapshot>,
+  actions: () => Pick<ProfilesApi, 'profilesSaveLayout' | 'profilesSwitch'> = client) {
   const {subscribe, notify} = createSubscriptions();
   let state: ProfilesState = {loading: false, busy: false};
   let generation = 0;
@@ -22,20 +29,50 @@ export function createProfilesStore(read: () => Promise<ProfilesSnapshot>) {
     publish({snapshot, loading: false, error: undefined});
   }
 
+  async function refresh() {
+    const request = ++generation;
+    if (!state.loading) publish({loading: true});
+    try {
+      const snapshot = await read();
+      if (request === generation) set(snapshot);
+    } catch (error) {
+      if (request === generation) {
+        publish({error: errorMessage(error), loading: false});
+      }
+    }
+  }
+
+  async function unreadable(slug: string) {
+    await refresh();
+    const {snapshot, error, loading} = state;
+    return !loading && !error && snapshot?.activeSlug === slug && snapshot.active === null && snapshot.activeError !== null;
+  }
+
   return {
     subscribe,
     getState: () => state,
-    async refresh() {
-      const request = ++generation;
-      if (!state.loading) publish({loading: true});
-      try {
-        const snapshot = await read();
-        if (request === generation) set(snapshot);
-      } catch (error) {
-        if (request === generation) {
-          publish({error: errorMessage(error), loading: false});
+    refresh,
+    async activate(slug: string, currentLayout: () => ProfileLayout | undefined, discardFrom?: string) {
+      const source = state.snapshot?.activeSlug;
+      if (discardFrom !== undefined) {
+        if (source !== discardFrom || !await unreadable(discardFrom)) {
+          throw new Error('The active profile changed. Review it before switching.');
+        }
+      } else {
+        if (source === slug) return;
+        const layout = currentLayout();
+        if (layout) {
+          try {
+            await actions().profilesSaveLayout(layout);
+          } catch (cause) {
+            if (source && await unreadable(source)) throw new UnreadableProfile(source);
+            throw cause;
+          }
         }
       }
+      const next = await actions().profilesSwitch(slug);
+      set(next);
+      return next;
     },
     set,
     async edit<T>(work: () => Promise<T>, expectedSlug?: string): Promise<T> {
@@ -62,14 +99,7 @@ export function useActiveProfile() {
   return useSyncExternalStore(store.subscribe, () => store.getState().snapshot?.active ?? null);
 }
 
-export async function activateProfile(slug: string, currentLayout: () => ProfileLayout | undefined) {
-  if (store.getState().snapshot?.activeSlug === slug) return;
-  const outgoing = currentLayout();
-  if (outgoing) await client().profilesSaveLayout(outgoing);
-  const next = await client().profilesSwitch(slug);
-  store.set(next);
-  return next;
-}
+export const activateProfile = store.activate;
 
 export function useProfileEditor() {
   const state = useSyncExternalStore(store.subscribe, store.getState);

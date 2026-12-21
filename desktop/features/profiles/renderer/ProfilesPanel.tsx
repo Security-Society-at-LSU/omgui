@@ -7,11 +7,11 @@ import {
 import {ActionDialog} from '../../../ui/TileDialog';
 import type {ProfileLayout} from '../shared/api';
 import {copyProfileName} from './profilesModel';
-import {useProfileEditor} from './profilesStore';
+import {UnreadableProfile, useProfileEditor} from './profilesStore';
 import './profiles.css';
 
 interface ProfilesPanelProps {
-  switchProfile: (slug: string) => Promise<void>;
+  switchProfile: (slug: string, discardFrom?: string) => Promise<void>;
   applyLayout: (layout: ProfileLayout) => void;
   currentLayout: () => ProfileLayout | undefined;
   openTemplates: (name: string) => void;
@@ -27,6 +27,7 @@ type ProfileEdit = {slug: string; kind: keyof typeof titles; draft: string};
 export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTemplates, toggleLayoutLock}: ProfilesPanelProps) {
   const {snapshot, error, loading, busy, notice, setError, mutate, update, createProfile, refresh} = useProfileEditor();
   const [editing, setEditing] = useState<ProfileEdit>();
+  const [recovery, setRecovery] = useState<{from: string; to: string}>();
   const [imported, setImported] = useState<string>();
   const active = snapshot?.active;
   const profiles = snapshot?.profiles ?? [];
@@ -36,8 +37,14 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
   const title = editing && (editing.kind !== 'delete' || deleting) && titles[editing.kind];
   const close = () => setEditing(undefined);
 
-  const switchTo = (slug: string) => void mutate(async () => {
-    await switchProfile(slug);
+  const switchTo = (slug: string, discardFrom?: string) => void mutate(async () => {
+    try {
+      await switchProfile(slug, discardFrom);
+    } catch (cause) {
+      if (!(cause instanceof UnreadableProfile)) throw cause;
+      setRecovery({from: cause.slug, to: slug});
+      return;
+    }
     if (imported === slug) setImported(undefined);
     return `Switched to profile ${profile(slug)?.name ?? slug}.`;
   });
@@ -95,7 +102,7 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
               {active?.name ?? snapshot.activeSlug}
             </Button>
           )}>
-            <DropdownMenuRadioGroup label="Profile" value={snapshot.activeSlug} onChange={switchTo}>
+            <DropdownMenuRadioGroup label="Profile" value={snapshot.activeSlug} onChange={slug => switchTo(slug)}>
               {profiles.map(row => <DropdownMenuRadioItem key={row.slug} value={row.slug}
                 label={row.name} description={row.slug} isDisabled={busy} />)}
             </DropdownMenuRadioGroup>
@@ -141,6 +148,17 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
           <Button label="Switch now" size="sm" isDisabled={busy} onClick={() => switchTo(imported)} />
           <Button label="Dismiss" size="sm" variant="ghost" onClick={() => setImported(undefined)} />
         </HStack>
+      )}
+
+      {recovery && (
+        <ActionDialog title="Switch without saving?" width="min(90vw, 26rem)" onCancel={() => setRecovery(undefined)}
+          confirm={{label: 'Discard layout and switch', variant: 'destructive', size: 'sm', isDisabled: busy, onClick: () => {
+            setRecovery(undefined);
+            switchTo(recovery.to, recovery.from);
+          }}}>
+          <Text as="p">Can’t load {recovery.from}. Switching to {profile(recovery.to)?.name ?? recovery.to} will discard
+            your unsaved layout changes. The profile file will stay untouched.</Text>
+        </ActionDialog>
       )}
 
       {editing && title && (

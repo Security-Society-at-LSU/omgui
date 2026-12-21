@@ -488,8 +488,8 @@ function WorkspaceContent() {
     const layout = workbench.current?.snapshot?.layout;
     return layout && electronLayoutToProfileLayout(layout);
   }, []);
-  const switchProfile = useCallback(async (slug: string) => {
-    const next = await activateProfile(slug, () => profileLayoutForSave(workbench.current?.snapshot));
+  const switchProfile = useCallback(async (slug: string, discardFrom?: string) => {
+    const next = await activateProfile(slug, () => profileLayoutForSave(workbench.current?.snapshot), discardFrom);
     if (!next) return;
     refreshTheme();
     if (next.active) applyProfileLayout(next.active.layout);

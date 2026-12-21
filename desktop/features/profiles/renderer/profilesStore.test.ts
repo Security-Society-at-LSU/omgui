@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {ProfilesSnapshot} from '../shared/api';
-import {createProfilesStore} from './profilesStore';
+import {createProfilesStore, UnreadableProfile} from './profilesStore';
 
 function snapshot(slug: string): ProfilesSnapshot {
   return {
@@ -94,4 +94,64 @@ test('a failed edit releases the profile immediately for another action', async 
   await store.edit(async () => store.set(snapshot('retry')));
   assert.equal(store.getState().snapshot?.activeSlug, 'retry');
   assert.equal(store.getState().busy, false);
+});
+
+const dirtyLayout = () => ({main: {tabs: ['profiles'], active: 0}, hidden: [], windows: []});
+
+function switchFixture() {
+  const calls: string[] = [];
+  const source = snapshot('work');
+  const store = createProfilesStore(async () => ({...source}), () => ({
+    async profilesSaveLayout() {
+      calls.push('save');
+      throw new Error('Save failed');
+    },
+    async profilesSwitch(slug) {
+      calls.push(slug);
+      return snapshot(slug);
+    },
+  }));
+  store.set({...source});
+  return {store, calls, source};
+}
+
+test('switching cannot discard layout changes after a normal write failure', async () => {
+  const {store, calls} = switchFixture();
+  await assert.rejects(store.activate('other', dirtyLayout), /Save failed/);
+  assert.equal(store.getState().snapshot?.activeSlug, 'work');
+  assert.deepEqual(calls, ['save']);
+});
+
+test('recovery only skips a failed save for the confirmed unreadable profile', async () => {
+  const {store, calls, source} = switchFixture();
+  source.activeError = 'Invalid TOML';
+  await assert.rejects(store.activate('other', dirtyLayout), UnreadableProfile);
+  assert.deepEqual(calls, ['save']);
+  await assert.rejects(store.activate('other', dirtyLayout, 'different'), /active profile changed/);
+  await store.activate('other', dirtyLayout, 'work');
+  assert.deepEqual(calls, ['save', 'other']);
+  assert.equal(store.getState().snapshot?.activeSlug, 'other');
+});
+
+test('repairing the file while the confirmation is open invalidates the discard choice', async () => {
+  const {store, calls, source} = switchFixture();
+  source.activeError = 'Invalid TOML';
+  await assert.rejects(store.activate('other', dirtyLayout), UnreadableProfile);
+  source.activeError = null;
+  await assert.rejects(store.activate('other', dirtyLayout, 'work'), /active profile changed/);
+  assert.deepEqual(calls, ['save']);
+});
+
+test('a clean layout can leave an unreadable profile without a save or a prompt', async () => {
+  const {store, calls} = switchFixture();
+  store.set({...snapshot('work'), activeError: 'Invalid TOML'});
+  await store.activate('other', () => undefined);
+  assert.deepEqual(calls, ['other']);
+});
+
+test('a refresh that activates the destination cannot confirm a previous discard', async () => {
+  const {store, calls} = switchFixture();
+  store.set(snapshot('other'));
+  await assert.rejects(store.activate('other', dirtyLayout, 'work'), /active profile changed/);
+  assert.deepEqual(calls, []);
 });

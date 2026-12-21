@@ -1,4 +1,7 @@
-import {resolve} from 'node:path';
+import assert from 'node:assert/strict';
+import {readFile, writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import {appData} from '../../../../tooling/driver/isolation.mjs';
 import {readyWorkbench, click, clickButton, clickTab, evaluate, expectPage, press, screenshot, resizeBetween, chooseFromPicker} from '../../../../tooling/driver/ui.mjs';
 
 async function exerciseLayoutTemplates(window) {
@@ -25,14 +28,16 @@ async function exerciseLayoutTemplates(window) {
     const previews = document.querySelectorAll('dialog[open][aria-label="Layout templates"] [role="img"][aria-label]');
     return previews.length === 3 && [...previews].every(visible);
   });
-  if (process.env.OMGUI_SCREENSHOT) {
-    await evaluate(contents, async () => {
-      const dialog = document.querySelector('dialog[open][aria-label="Layout templates"]');
+  const captureDialog = async (title, variant) => {
+    if (!process.env.OMGUI_SCREENSHOT) return;
+    await evaluate(contents, async (_, title) => {
+      const dialog = document.querySelector(`dialog[open][aria-label="${title}"]`);
       await Promise.all(dialog.getAnimations({subtree: true}).map(animation => animation.finished));
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    });
-    await screenshot(contents, 'templates');
-  }
+    }, title);
+    await screenshot(contents, variant);
+  };
+  await captureDialog('Layout templates', 'templates');
   const width = await applyTemplate('Development', development);
   if (process.env.OMGUI_SCREENSHOT) {
     await contents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
@@ -77,10 +82,28 @@ async function exerciseLayoutTemplates(window) {
     in: () => document.querySelector('dialog[open][aria-label="Layout templates"] :focus, dialog[open][aria-label="Layout templates"]:focus'),
     until: () => !document.querySelector('dialog[open][aria-label="Layout templates"]'),
   });
-  await clickButton(contents, 'Switch profile', {pane: 'profiles'});
-  await click(contents, 'Switch back to the original Development profile', ({visible}) =>
-    [...document.querySelectorAll('[role="menuitemradio"]')].find(row => visible(row) && row.textContent.includes('development')),
-    {until: customized, untilArgs: [width]});
+  const path = join(appData(), 'profiles', 'blank', 'profile.toml');
+  const original = await readFile(path);
+  const broken = 'invalid [';
+  const switchBack = async () => {
+    await clickButton(contents, 'Switch profile', {pane: 'profiles'});
+    await click(contents, 'Switch back to Development', ({visible}) =>
+      [...document.querySelectorAll('[role="menuitemradio"]')].find(row => visible(row) && row.textContent.includes('development')),
+      {until: () => !!document.querySelector('dialog[open][aria-label="Switch without saving?"]')});
+  };
+  try {
+    await writeFile(path, broken);
+    await switchBack();
+    await captureDialog('Switch without saving?', 'profile-recovery');
+    await clickButton(contents, 'Cancel', undefined, {until: ({paneFor}) =>
+      !!paneFor('profiles') && !document.querySelector('dialog[open][aria-label="Switch without saving?"]')});
+    assert.equal(await readFile(path, 'utf8'), broken);
+    await switchBack();
+    await clickButton(contents, 'Discard layout and switch', undefined, {until: customized, untilArgs: [width]});
+    assert.equal(await readFile(path, 'utf8'), broken);
+  } finally {
+    await writeFile(path, original);
+  }
   console.log('Layout templates passed: previews, geometry, edits, reuse, blank start and return to a saved profile');
 }
 
