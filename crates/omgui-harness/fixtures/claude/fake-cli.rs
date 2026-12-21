@@ -129,9 +129,7 @@ enum StopMode {
 struct Fixture<'a> {
     startup_kind: String,
     first_attempt: Option<bool>,
-    rollback_session: &'a str,
     transcript: Option<PathBuf>,
-    log_file: PathBuf,
     app_release: Option<PathBuf>,
     applied_effort: String,
     policy_source: String,
@@ -153,7 +151,7 @@ struct Fixture<'a> {
 
 impl<'a> Fixture<'a> {
     fn new(args: &'a [OsString], startup_kind: String, first_attempt: Option<bool>) -> Option<Self> {
-        let mut rollback_session = "11111111-aaaa-4333-8444-555555555555";
+        let mut native_id = "11111111-aaaa-4333-8444-555555555555";
         let transcript = if let Some(dir) = env_path("RECOVERY_TRANSCRIPTS") {
             let flag = |prefix: &str| args.iter().rev().find_map(|arg| arg.to_str()?.strip_prefix(prefix));
             let destination = flag("--session-id=").unwrap_or_default();
@@ -163,12 +161,12 @@ impl<'a> Fixture<'a> {
                 return None;
             }
             let alias = enabled("CLAUDE_TEST_RECOVERY_ALIAS");
-            rollback_session = if fork && !alias {
+            native_id = if fork && !alias {
                 if destination.is_empty() { "99999999-bbbb-4333-8444-555555555555" } else { destination }
             } else {
-                flag("--resume=").filter(|id| !id.is_empty()).unwrap_or(rollback_session)
+                flag("--resume=").filter(|id| !id.is_empty()).unwrap_or(native_id)
             };
-            (!alias).then(|| dir.join(rollback_session))
+            (!alias).then(|| dir.join(native_id))
         } else {
             None
         };
@@ -177,21 +175,16 @@ impl<'a> Fixture<'a> {
             .find(|pair| pair[0] == name)
             .map(|pair| pair[1].to_str().unwrap_or_default());
         let effort = option("--effort").or_else(|| (!native_effort.is_empty()).then_some(native_effort.as_str()));
-        let mut mode = option("--permission-mode").unwrap_or("default");
         let policy_source = setting("FAKE_CLAUDE_POLICY_SOURCE");
-        if Self::denied_mode(&policy_source, mode) {
-            mode = "default";
-        }
         let init_mode = setting("FAKE_CLAUDE_INIT_MODE");
-        if !init_mode.is_empty() {
-            mode = &init_mode;
-        }
+        let mode = (!init_mode.is_empty()).then_some(init_mode.as_str())
+            .or_else(|| option("--permission-mode").filter(|mode| !Self::denied_mode(&policy_source, mode)))
+            .unwrap_or("default");
         Some(Self {
             startup_kind,
             first_attempt,
-            rollback_session,
+            native_id,
             transcript,
-            log_file: required_path("LOG_FILE"),
             app_release: env_path("APP_RELEASE_FILE"),
             applied_effort: effort.map_or_else(|| "null".into(), |effort| Quoted(effort).to_string()),
             policy_source,
@@ -308,20 +301,7 @@ impl<'a> Fixture<'a> {
                 }
                 _ => emit(format_args!(r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}"}}}}"#)),
             },
-            "set_model" => {
-                match field(line, "model") {
-                    Some("low-effort") => self.applied_effort = r#""low""#.into(),
-                    Some("no-effort") => self.applied_effort = "null".into(),
-                    Some("release-stop-result") => self.stopped_result("cc-fake"),
-                    Some("release-stop-ack") => ok(&self.stopped_request),
-                    Some("bad-model") => {
-                        error(id, "unknown model");
-                        return None;
-                    }
-                    _ => {}
-                }
-                ok(id);
-            }
+            "set_model" => self.set_model(id, field(line, "model")),
             "background_tasks" if field(line, "tool_use_id") == Some("toolu_foreground") => {
                 emit(r#"{"type":"system","subtype":"task_updated","task_id":"foreground-agent","patch":{"is_backgrounded":true}}"#);
                 success(id, r#"{"backgrounded":true}"#);
@@ -329,7 +309,7 @@ impl<'a> Fixture<'a> {
             }
             "background_tasks" => success(id, r#"{"backgrounded":false}"#),
             "stop_task" => self.stop_task(id, field(line, "task_id")),
-            "rename_session" => return self.rename_session(id, field(line, "title")),
+            "rename_session" => Self::rename_session(id, field(line, "title")),
             "interrupt" if self.stop_mode == StopMode::HoldAck => {
                 self.stopped_request = id.into();
                 self.stopped_result("cc-fake");
@@ -342,24 +322,28 @@ impl<'a> Fixture<'a> {
                     emit(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming","session_id":"cc-fake"}"#);
                 }
             }
-            "rewind_conversation" => {
-                let target = field(line, "target_message_uuid");
-                match setting("REWIND_ACK").as_str() {
-                    "lost" => return Some(ExitCode::SUCCESS),
-                    "declined" => {
-                        let target = target.unwrap_or_default();
-                        success(id, format_args!(r#"{{"rewound":false,"targetMessageUuid":"{target}"}}"#));
-                    }
-                    "wrong-target" => success(id, r#"{"rewound":true,"targetMessageUuid":"another-message"}"#),
-                    _ => match target {
-                        Some(target) => success(id, format_args!(r#"{{"rewound":true,"targetMessageUuid":"{target}","precedingAssistantUuid":"11111111-2222-4333-8444-555555555555"}}"#)),
-                        None => error(id, "target_message_uuid is required"),
-                    },
-                }
-            }
+            "rewind_conversation" => match (setting("REWIND_ACK").as_str(), field(line, "target_message_uuid")) {
+                ("lost", _) => return Some(ExitCode::SUCCESS),
+                ("declined", target) => success(id, format_args!(r#"{{"rewound":false,"targetMessageUuid":"{}"}}"#, target.unwrap_or_default())),
+                ("wrong-target", _) => success(id, r#"{"rewound":true,"targetMessageUuid":"another-message"}"#),
+                (_, Some(target)) => success(id, format_args!(r#"{{"rewound":true,"targetMessageUuid":"{target}","precedingAssistantUuid":"11111111-2222-4333-8444-555555555555"}}"#)),
+                (_, None) => error(id, "target_message_uuid is required"),
+            },
             _ => ok(id),
         }
         None
+    }
+
+    fn set_model(&mut self, id: &str, model: Option<&str>) {
+        match model {
+            Some("low-effort") => self.applied_effort = r#""low""#.into(),
+            Some("no-effort") => self.applied_effort = "null".into(),
+            Some("release-stop-result") => self.stopped_result("cc-fake"),
+            Some("release-stop-ack") => ok(&self.stopped_request),
+            Some("bad-model") => return error(id, "unknown model"),
+            _ => {}
+        }
+        ok(id);
     }
 
     fn set_mode(&mut self, id: &str, requested: &str) {
@@ -368,23 +352,23 @@ impl<'a> Fixture<'a> {
     }
 
     fn call_app(&mut self, id: &str, line: &str) {
-        self.app_call_id = id.into();
         if enabled("APP_SILENT") {
             return;
         }
         if !line.contains(r#""check_permissions":true"#) {
-            app_result(id);
-        } else if setting("APP_NATIVE") == "deny" {
-            app_denied(id);
-        } else {
-            let request = r#"{"subtype":"can_use_tool","tool_name":"mcp__example__refresh_weather","mcp_server":{"name":"example"},"input":{"region":"TX","unit":"F"},"tool_use_id":"toolu_mcp_call_fixture","suppress_always_allow_rule":true}"#;
-            if self.app_release.is_some() {
-                emit(format_args!(r#"{{"type":"control_request","session_id":"other-session","request_id":"foreign-permission","request":{request}}}"#));
-            }
-            emit(format_args!(r#"{{"type":"control_request","request_id":"app-permission","request":{request}}}"#));
-            if self.app_release.is_some() {
-                emit(r#"{"type":"control_cancel_request","session_id":"other-session","request_id":"app-permission"}"#);
-            }
+            return app_result(id);
+        }
+        if setting("APP_NATIVE") == "deny" {
+            return app_denied(id);
+        }
+        self.app_call_id = id.into();
+        let request = r#"{"subtype":"can_use_tool","tool_name":"mcp__example__refresh_weather","mcp_server":{"name":"example"},"input":{"region":"TX","unit":"F"},"tool_use_id":"toolu_mcp_call_fixture","suppress_always_allow_rule":true}"#;
+        if self.app_release.is_some() {
+            emit(format_args!(r#"{{"type":"control_request","session_id":"other-session","request_id":"foreign-permission","request":{request}}}"#));
+        }
+        emit(format_args!(r#"{{"type":"control_request","request_id":"app-permission","request":{request}}}"#));
+        if self.app_release.is_some() {
+            emit(r#"{"type":"control_cancel_request","session_id":"other-session","request_id":"app-permission"}"#);
         }
     }
 
@@ -402,33 +386,13 @@ impl<'a> Fixture<'a> {
         }
     }
 
-    fn rename_session(&self, id: &str, title: Option<&str>) -> Option<ExitCode> {
+    fn rename_session(id: &str, title: Option<&str>) {
         match title {
-            Some("Gated title") => {
-                let mut gate = self.log_file.as_os_str().to_os_string();
-                gate.push(".allow-rename");
-                for _ in 0..250 {
-                    if Path::new(&gate).is_file() {
-                        break;
-                    }
-                    thread::sleep(TICK);
-                }
-            }
-            Some("Offline title with lost reply") => {
-                emit(format_args!(r#"{{"type":"system","subtype":"session_title_changed","session_id":{},"title":"Newer native title"}}"#, Quoted(self.native_id)));
-                return Some(ExitCode::SUCCESS);
-            }
-            Some("Silent title") => return None,
+            Some("Silent title") => return,
+            Some("Rejected title") => return error(id, "rename denied"),
+            Some("Unsupported title") => return error(id, "Unsupported control request subtype: rename_session"),
             Some("Changed destination") => emit(r#"{"type":"system","subtype":"init","session_id":"different-session"}"#),
             Some("Nested title") => emit(NESTED_INIT),
-            Some("Rejected title") => {
-                error(id, "rename denied");
-                return None;
-            }
-            Some("Unsupported title") => {
-                error(id, "Unsupported control request subtype: rename_session");
-                return None;
-            }
             Some("App title during native round trip") => {
                 emit(r#"{"type":"system","subtype":"session_title_changed","session_id":"cc-fake","title":"Intermediate native title"}"#);
                 emit(NEWER_TITLE);
@@ -437,118 +401,117 @@ impl<'a> Fixture<'a> {
             _ => {}
         }
         ok(id);
-        None
     }
 
     fn user(&mut self, line: &str) -> io::Result<Option<ExitCode>> {
         let uuid = field(line, "uuid").unwrap_or_default();
-        // Prompts may have text blocks (e.g. a steer with an attached image).
-        // Match their fixture phrases in the wire frame in either representation.
-        if field(line, "content") == Some("/clear") {
-            emit(r#"{"type":"system","subtype":"init","session_id":"99999999-2222-4333-8444-555555555555","model":"reset-init-model","permissionMode":"plan"}"#);
-            emit(format_args!(r#"{{"type":"result","subtype":"success","is_error":false,"local_command":"clear","session_id":"99999999-2222-4333-8444-555555555555","user_message_uuid":"{uuid}"}}"#));
-        } else if line.contains("rollback fixture hang") {
-            self.stop_mode = StopMode::Rollback;
-            self.stopped_uuid = uuid.into();
-            self.native_init();
-        } else if line.contains("delivery fixture") {
-            if line.contains("lost") {
-                return Ok(Some(ExitCode::SUCCESS));
+        let text = field(line, "content").or_else(|| field(line, "text")).unwrap_or_default();
+        match text {
+            "/clear" => {
+                emit(r#"{"type":"system","subtype":"init","session_id":"99999999-2222-4333-8444-555555555555","model":"reset-init-model","permissionMode":"plan"}"#);
+                emit(format_args!(r#"{{"type":"result","subtype":"success","is_error":false,"local_command":"clear","session_id":"99999999-2222-4333-8444-555555555555","user_message_uuid":"{uuid}"}}"#));
             }
-            self.delivery(line, uuid);
-        } else if line.contains("rollback fixture") {
-            self.rollback(line, uuid)?;
-        } else if line.contains("native title fixture") {
-            emit(CC_INIT);
-            emit(r#"{"type":"system","subtype":"session_title_changed","session_id":"cc-fake","title":"Claude title"}"#);
-            emit(r#"{"type":"system","subtype":"session_title_changed","session_id":"another-session","title":"Unrelated title"}"#);
-            emit(r#"{"type":"system","subtype":"session_title_changed","session_id":"cc-fake","title":" "}"#);
-            emit(CC_SUCCESS);
-        } else if line.contains("native permission change") {
-            let mode = setting("FAKE_CLAUDE_UPDATE_MODE");
-            emit(format_args!(r#"{{"type":"system","subtype":"status","permissionMode":{}}}"#, Quoted(&mode)));
-            emit(CC_SUCCESS);
-        } else if line.contains("nested plan approval") {
-            emit(r#"{"type":"control_request","request_id":"exit-plan","parent_tool_use_id":"agent","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"agent plan"}}}"#);
-        } else if line.contains("permission notifications fixture") {
-            emit(r#"{"type":"system","subtype":"init","session_id":"cc-fake","permissionMode":"default"}"#);
-            emit(r#"{"type":"system","subtype":"status","session_id":"another-session","permissionMode":"bypassPermissions"}"#);
-            emit(r#"{"type":"system","subtype":"init","session_id":"another-session","permissionMode":"bypassPermissions"}"#);
-            emit(r#"{"type":"system","subtype":"status","session_id":"cc-fake","parent_tool_use_id":"child-agent","permissionMode":"bypassPermissions"}"#);
-            emit(r#"{"type":"system","subtype":"session_title_changed","session_id":"cc-fake","title":"Native title","permissionMode":"bypassPermissions"}"#);
-            emit(CC_SUCCESS);
-        } else if line.contains("review the plan") {
-            emit(r#"{"type":"control_request","request_id":"exit-plan","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"fixture plan"}}}"#);
-            if enabled("FAKE_CLAUDE_PLAN_EXIT_STATUS") {
-                emit(r#"{"type":"system","subtype":"status","permissionMode":"acceptEdits"}"#);
+            "rollback fixture hang" => {
+                self.stop_mode = StopMode::Rollback;
+                self.stopped_uuid = uuid.into();
+                self.native_init();
             }
-        } else if line.contains("request unsafe removal") {
-            emit(r#"{"type":"control_request","request_id":"rm-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"fixture command"},"decision_reason":"Dangerous rm operation on system root"}}"#);
-        } else if line.contains("use the tool") {
-            Self::use_tool();
-        } else if line.contains("test mcp app") {
-            Self::show_app();
-        } else if line.contains("test mcp auth") {
-            emit(r#"{"type":"system","subtype":"init","session_id":"cc-fake","mcp_servers":[{"name":"browser","status":"needs-auth"}]}"#);
-            emit(CC_SUCCESS);
-        } else if line.contains("hold stop ack") || line.contains("hold stop result") {
-            self.stop_mode = if line.contains("hold stop ack") { StopMode::HoldAck } else { StopMode::HoldResult };
-            self.stopped_uuid = uuid.into();
-            emit(EMPTY_TOOLS_INIT);
-        } else if line.contains("next after stop") {
-            if !self.stopped_uuid.is_empty() {
-                self.stopped_result("cc-fake");
+            text if text.starts_with("rollback fixture") => self.rollback(line, uuid)?,
+            "native title fixture" => {
+                emit(CC_INIT);
+                emit(r#"{"type":"system","subtype":"session_title_changed","session_id":"cc-fake","title":"Claude title"}"#);
+                emit(r#"{"type":"system","subtype":"session_title_changed","session_id":"another-session","title":"Unrelated title"}"#);
+                emit(r#"{"type":"system","subtype":"session_title_changed","session_id":"cc-fake","title":" "}"#);
+                emit(CC_SUCCESS);
             }
-            emit(r#"{"type":"assistant","parent_tool_use_id":null,"session_id":"cc-fake","message":{"id":"after-stop","role":"assistant","content":[{"type":"text","text":"Next turn completed."}]}}"#);
-            emit(format_args!(r#"{{"type":"result","subtype":"success","session_id":"cc-fake","user_message_uuid":"{uuid}"}}"#));
-        } else if line.contains("reject version") {
-            emit(r#"{"type":"result","subtype":"success","is_error":false,"terminal_reason":"api_error","result":"Claude Code version 2.1.320 is required. Run claude update.","session_id":"cc-fake"}"#);
-        } else if line.contains("open queue boundary") {
-            self.opening = uuid.into();
-            emit(CC_INIT);
-        } else if line.contains("hold queued command") {
-            self.hold_command(uuid);
-        } else if line.contains("send during drain") {
-            self.drain(uuid);
-        } else if line.contains("resume agent fixture") {
-            self.resume_agent();
-        } else if line.contains("start steer fixture") {
-            self.steer_first = uuid.into();
-            emit(r#"{"type":"system","subtype":"init","session_id":"cc-fake","model":"fake-model","permissionMode":"default","tools":["Agent","Bash"]}"#);
-            emit(r#"{"type":"assistant","parent_tool_use_id":null,"message":{"id":"foreground-call","content":[{"type":"tool_use","id":"toolu_foreground","name":"Agent","input":{"description":"Read fixture"}},{"type":"tool_use","id":"toolu_shell","name":"Bash","input":{"command":"true"}}]}}"#);
-            emit(r#"{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"foreground-agent","description":"Read fixture","tool_use_id":"toolu_foreground","is_backgrounded":false}"#);
-            emit(r#"{"type":"system","subtype":"task_started","task_type":"local_bash","task_id":"foreground-shell","description":"Shell fixture","tool_use_id":"toolu_shell","is_backgrounded":false}"#);
-        } else if line.contains("queue steer fixture") {
-            self.queue_steer(uuid);
-        } else if line.contains("begin active steer fixture") {
-            self.steer_first = uuid.into();
-            emit(r#"{"type":"system","subtype":"init","session_id":"cc-fake","model":"fake-model","permissionMode":"default","tools":["Agent"]}"#);
-            emit(format_args!(r#"{{"type":"user","isReplay":true,"uuid":"{uuid}","message":{{"role":"user"}}}}"#));
-            emit(r#"{"type":"assistant","parent_tool_use_id":null,"message":{"id":"active-steer-call","content":[{"type":"tool_use","id":"toolu_foreground","name":"Agent","input":{"description":"Read fixture"}}]}}"#);
-            emit(r#"{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"foreground-agent","description":"Read fixture","tool_use_id":"toolu_foreground","is_backgrounded":false}"#);
-        } else if line.contains("submit active steer fixture") {
-            let first = &self.steer_first;
-            lifecycle(uuid, "queued");
-            emit(r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_foreground","content":"still completed normally"}]}}"#);
-            lifecycle(uuid, "started");
-            emit(r#"{"type":"assistant","parent_tool_use_id":null,"message":{"id":"active-steer-answer","content":[{"type":"text","text":"Steered after the tool."}]}}"#);
-            emit(format_args!(r#"{{"type":"result","subtype":"success","terminal_reason":"completed","user_message_uuids":["{first}","{uuid}"]}}"#));
-        } else if line.contains("start shell fixture") {
-            emit(r#"{"type":"system","subtype":"init","session_id":"11111111-2222-4333-8444-555555555555","permissionMode":"default"}"#);
-            emit(r#"{"type":"system","subtype":"task_started","task_id":"shell-live","task_type":"local_bash","description":"Build output"}"#);
-            emit(r#"{"type":"result","subtype":"success","session_id":"11111111-2222-4333-8444-555555555555"}"#);
-        } else if line.contains("finish shell fixture") {
-            append(&required_path("SHELL_TASK_OUTPUT"))?.write_all(b"last line\n")?;
-            emit(r#"{"type":"system","subtype":"task_updated","task_id":"shell-live","patch":{"status":"completed"}}"#);
-            emit(r#"{"type":"system","subtype":"task_notification","task_id":"shell-live","status":"completed","summary":"Command finished"}"#);
-            emit(r#"{"type":"result","subtype":"success","session_id":"11111111-2222-4333-8444-555555555555"}"#);
-        } else if line.contains("test workflow") {
-            Self::workflow();
-        } else if line.contains("hang") {
-            emit(EMPTY_TOOLS_INIT);
-        } else if line.contains("die") {
-            eprintln!("fatal: lost the API connection");
-            return Ok(Some(ExitCode::from(3)));
+            "native permission change" => {
+                let mode = setting("FAKE_CLAUDE_UPDATE_MODE");
+                emit(format_args!(r#"{{"type":"system","subtype":"status","permissionMode":{}}}"#, Quoted(&mode)));
+                emit(CC_SUCCESS);
+            }
+            "nested plan approval" => emit(r#"{"type":"control_request","request_id":"exit-plan","parent_tool_use_id":"agent","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"agent plan"}}}"#),
+            "permission notifications fixture" => {
+                emit(r#"{"type":"system","subtype":"init","session_id":"cc-fake","permissionMode":"default"}"#);
+                emit(r#"{"type":"system","subtype":"status","session_id":"another-session","permissionMode":"bypassPermissions"}"#);
+                emit(r#"{"type":"system","subtype":"init","session_id":"another-session","permissionMode":"bypassPermissions"}"#);
+                emit(r#"{"type":"system","subtype":"status","session_id":"cc-fake","parent_tool_use_id":"child-agent","permissionMode":"bypassPermissions"}"#);
+                emit(r#"{"type":"system","subtype":"session_title_changed","session_id":"cc-fake","title":"Native title","permissionMode":"bypassPermissions"}"#);
+                emit(CC_SUCCESS);
+            }
+            "review the plan" => {
+                emit(r#"{"type":"control_request","request_id":"exit-plan","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"fixture plan"}}}"#);
+                if enabled("FAKE_CLAUDE_PLAN_EXIT_STATUS") {
+                    emit(r#"{"type":"system","subtype":"status","permissionMode":"acceptEdits"}"#);
+                }
+            }
+            "request unsafe removal" => emit(r#"{"type":"control_request","request_id":"rm-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"fixture command"},"decision_reason":"Dangerous rm operation on system root"}}"#),
+            "use the tool" | "please use the tool" => Self::use_tool(),
+            "test mcp app" => Self::show_app(),
+            "test mcp auth" => {
+                emit(r#"{"type":"system","subtype":"init","session_id":"cc-fake","mcp_servers":[{"name":"browser","status":"needs-auth"}]}"#);
+                emit(CC_SUCCESS);
+            }
+            "hold stop ack" | "hold stop result" => {
+                self.stop_mode = if text == "hold stop ack" { StopMode::HoldAck } else { StopMode::HoldResult };
+                self.stopped_uuid = uuid.into();
+                emit(EMPTY_TOOLS_INIT);
+            }
+            "next after stop" => {
+                if !self.stopped_uuid.is_empty() {
+                    self.stopped_result("cc-fake");
+                }
+                emit(r#"{"type":"assistant","parent_tool_use_id":null,"session_id":"cc-fake","message":{"id":"after-stop","role":"assistant","content":[{"type":"text","text":"Next turn completed."}]}}"#);
+                emit(format_args!(r#"{{"type":"result","subtype":"success","session_id":"cc-fake","user_message_uuid":"{uuid}"}}"#));
+            }
+            "reject version" => emit(r#"{"type":"result","subtype":"success","is_error":false,"terminal_reason":"api_error","result":"Claude Code version 2.1.320 is required. Run claude update.","session_id":"cc-fake"}"#),
+            "open queue boundary" => {
+                self.opening = uuid.into();
+                emit(CC_INIT);
+            }
+            "hold queued command" => self.hold_command(uuid),
+            text if text.starts_with("send during drain") => self.drain(uuid),
+            "resume agent fixture" => self.resume_agent(),
+            "start steer fixture" => {
+                self.steer_first = uuid.into();
+                emit(r#"{"type":"system","subtype":"init","session_id":"cc-fake","model":"fake-model","permissionMode":"default","tools":["Agent","Bash"]}"#);
+                emit(r#"{"type":"assistant","parent_tool_use_id":null,"message":{"id":"foreground-call","content":[{"type":"tool_use","id":"toolu_foreground","name":"Agent","input":{"description":"Read fixture"}},{"type":"tool_use","id":"toolu_shell","name":"Bash","input":{"command":"true"}}]}}"#);
+                emit(r#"{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"foreground-agent","description":"Read fixture","tool_use_id":"toolu_foreground","is_backgrounded":false}"#);
+                emit(r#"{"type":"system","subtype":"task_started","task_type":"local_bash","task_id":"foreground-shell","description":"Shell fixture","tool_use_id":"toolu_shell","is_backgrounded":false}"#);
+            }
+            text if text.starts_with("queue steer fixture") => self.queue_steer(uuid),
+            "begin active steer fixture" => {
+                self.steer_first = uuid.into();
+                emit(r#"{"type":"system","subtype":"init","session_id":"cc-fake","model":"fake-model","permissionMode":"default","tools":["Agent"]}"#);
+                emit(format_args!(r#"{{"type":"user","isReplay":true,"uuid":"{uuid}","message":{{"role":"user"}}}}"#));
+                emit(r#"{"type":"assistant","parent_tool_use_id":null,"message":{"id":"active-steer-call","content":[{"type":"tool_use","id":"toolu_foreground","name":"Agent","input":{"description":"Read fixture"}}]}}"#);
+                emit(r#"{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"foreground-agent","description":"Read fixture","tool_use_id":"toolu_foreground","is_backgrounded":false}"#);
+            }
+            "submit active steer fixture" => {
+                let first = &self.steer_first;
+                lifecycle(uuid, "queued");
+                emit(r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_foreground","content":"still completed normally"}]}}"#);
+                lifecycle(uuid, "started");
+                emit(r#"{"type":"assistant","parent_tool_use_id":null,"message":{"id":"active-steer-answer","content":[{"type":"text","text":"Steered after the tool."}]}}"#);
+                emit(format_args!(r#"{{"type":"result","subtype":"success","terminal_reason":"completed","user_message_uuids":["{first}","{uuid}"]}}"#));
+            }
+            "start shell fixture" => {
+                emit(r#"{"type":"system","subtype":"init","session_id":"11111111-2222-4333-8444-555555555555","permissionMode":"default"}"#);
+                emit(r#"{"type":"system","subtype":"task_started","task_id":"shell-live","task_type":"local_bash","description":"Build output"}"#);
+                emit(r#"{"type":"result","subtype":"success","session_id":"11111111-2222-4333-8444-555555555555"}"#);
+            }
+            "finish shell fixture" => {
+                append(&required_path("SHELL_TASK_OUTPUT"))?.write_all(b"last line\n")?;
+                emit(r#"{"type":"system","subtype":"task_updated","task_id":"shell-live","patch":{"status":"completed"}}"#);
+                emit(r#"{"type":"system","subtype":"task_notification","task_id":"shell-live","status":"completed","summary":"Command finished"}"#);
+                emit(r#"{"type":"result","subtype":"success","session_id":"11111111-2222-4333-8444-555555555555"}"#);
+            }
+            "test workflow" => Self::workflow(),
+            "hang please" => emit(EMPTY_TOOLS_INIT),
+            "die now" => {
+                eprintln!("fatal: lost the API connection");
+                return Ok(Some(ExitCode::from(3)));
+            }
+            _ => {}
         }
         Ok(None)
     }
@@ -557,22 +520,7 @@ impl<'a> Fixture<'a> {
         emit(format_args!(r#"{{"type":"system","subtype":"init","session_id":{},"model":"fake-model"}}"#, Quoted(self.native_id)));
     }
 
-    fn delivery(&self, line: &str, uuid: &str) {
-        let wrong_session = line.contains("wrong session");
-        let uuid = if line.contains("wrong prompt") { "another-prompt" } else { uuid };
-        let session = Quoted(self.native_id);
-        let dest = Quoted(if wrong_session { "another-session" } else { self.native_id });
-        emit(format_args!(r#"{{"type":"user","isReplay":true,"session_id":{dest},"uuid":"{uuid}","parent_tool_use_id":null,"message":{{"role":"user","content":"delivery fixture"}}}}"#));
-        if wrong_session {
-            emit(format_args!(r#"{{"type":"result","subtype":"success","session_id":{dest},"user_message_uuid":"{uuid}"}}"#));
-            if line.contains("then correct") {
-                emit(format_args!(r#"{{"type":"user","isReplay":true,"session_id":{session},"uuid":"{uuid}","message":{{"role":"user"}}}}"#));
-            }
-        }
-        emit(format_args!(r#"{{"type":"result","subtype":"success","session_id":{session}}}"#));
-    }
-
-    fn rollback(&mut self, line: &str, uuid: &str) -> io::Result<()> {
+    fn rollback(&self, line: &str, uuid: &str) -> io::Result<()> {
         let assistant = if line.contains("rollback fixture first") {
             "11111111-2222-4333-8444-555555555555"
         } else {
@@ -581,7 +529,6 @@ impl<'a> Fixture<'a> {
         if let Some(path) = &self.transcript {
             writeln!(append(path)?, "{line}")?;
         }
-        self.native_id = self.rollback_session;
         if enabled("CLAUDE_TEST_NESTED_INIT") {
             emit(NESTED_INIT);
             emit(r#"{"type":"result","session_id":"child-session","parent_tool_use_id":"task","subtype":"success"}"#);
@@ -707,12 +654,13 @@ fn main() -> io::Result<ExitCode> {
     let Some(mut fixture) = Fixture::new(&args, startup_kind, first_attempt) else {
         return Ok(ExitCode::from(1));
     };
+    let log_file = required_path("LOG_FILE");
     let mut stdin = io::stdin().lock();
     let mut line = String::new();
     while stdin.read_line(&mut line)? != 0 {
         // A complete frame ends at LF; leave any CR or escaped controls intact.
         let Some(frame) = line.strip_suffix('\n') else { break };
-        append(&fixture.log_file)?.write_all(line.as_bytes())?;
+        append(&log_file)?.write_all(line.as_bytes())?;
         let exit = if line.contains(r#""type":"control_response""#) {
             fixture.control_response(frame);
             None
