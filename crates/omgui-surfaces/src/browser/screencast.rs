@@ -1,4 +1,4 @@
-use crate::browser::cdp;
+use crate::browser::{cdp, chrome::JPEG_QUALITY};
 use crate::feed::{FrameFeed, InputLog};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -16,10 +16,10 @@ use omgui_util_api::error::Result;
 use omgui_util_api::time::now_us;
 use std::sync::{Arc, Mutex};
 
-pub(crate) async fn start(page: &Page, width: u32, height: u32, quality: u8) -> Result<()> {
+pub(crate) async fn start(page: &Page, width: u32, height: u32) -> Result<()> {
     let params = StartScreencastParams {
         format: Some(StartScreencastFormat::Jpeg),
-        quality: Some(i64::from(quality.min(100))),
+        quality: Some(i64::from(JPEG_QUALITY)),
         max_width: Some(i64::from(width)),
         max_height: Some(i64::from(height)),
         every_nth_frame: Some(1),

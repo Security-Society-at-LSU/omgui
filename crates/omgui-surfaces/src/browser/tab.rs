@@ -1,6 +1,5 @@
 use super::platform::Capture;
 use crate::browser::input::{Command, InputMapper};
-use crate::browser::server::Instance;
 use crate::browser::structured::{self, OutlineNode, PageInfo};
 use crate::browser::cdp;
 use crate::feed::InputLog;
@@ -9,7 +8,6 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use chromiumoxide::Page;
-use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
 use chromiumoxide::cdp::browser_protocol::page::{CaptureScreenshotFormat, CaptureScreenshotParams};
 use crate::stream::{Document, Frame, Surface};
 use omgui_base_api::surface::{Input, InputEvent, SurfaceInfo, SurfaceUri};
@@ -26,13 +24,11 @@ pub(super) const WHEEL_WINDOW: u32 = 2;
 pub struct Tab {
     pub(crate) uri: SurfaceUri,
     pub(crate) page: Page,
-    pub(crate) instance: Arc<Instance>,
     pub(crate) log: Arc<Mutex<InputLog>>,
-    pub(crate) size: Arc<Mutex<(u32, u32)>>,
     pub(crate) mapper: Mutex<InputMapper>,
     pub(crate) input_slots: Semaphore,
     pub(crate) label: Mutex<String>,
-    pub(crate) capture: Capture,
+    pub(super) capture: Capture,
 }
 
 impl Tab {
@@ -73,21 +69,12 @@ impl Tab {
     pub async fn outline(&self) -> Result<Vec<OutlineNode>> {
         structured::outline(&self.page, self.size()).await
     }
-
-    pub(super) fn size(&self) -> (u32, u32) {
-        *self.size.locked()
-    }
 }
 
 impl Drop for Tab {
     fn drop(&mut self) {
         self.stop_feed();
     }
-}
-
-pub(crate) async fn set_viewport(page: &Page, width: u32, height: u32) -> Result<()> {
-    page.execute(SetDeviceMetricsOverrideParams::new(i64::from(width), i64::from(height), 1.0, false)).await.map_err(cdp)?;
-    Ok(())
 }
 
 #[async_trait]
@@ -99,11 +86,24 @@ impl Surface for Tab {
     }
 
     fn frames(&self) -> Result<broadcast::Receiver<Arc<Frame>>> {
-        self.capture.frames()
+        match &self.capture {
+            Capture::Screencast { feed, .. } => {
+                let receiver = feed.subscribe();
+                feed.republish_keyframe();
+                Ok(receiver)
+            }
+            #[cfg(target_os = "linux")]
+            Capture::Display { target, .. } => target.subscribe(),
+        }
     }
 
     async fn request_keyframe(&self) -> Result<()> {
-        self.capture.request_keyframe()
+        match &self.capture {
+            Capture::Screencast { feed, .. } => feed.republish_keyframe(),
+            #[cfg(target_os = "linux")]
+            Capture::Display { target, .. } => target.request_keyframe()?,
+        }
+        Ok(())
     }
 
     async fn input(&self, event: InputEvent) -> Result<()> {

@@ -1,4 +1,4 @@
-use super::create_profile;
+use super::platform::create_profile;
 
 #[test]
 fn first_launch_creates_independent_profiles_under_the_configured_root() {
