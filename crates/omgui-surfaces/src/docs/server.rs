@@ -128,7 +128,7 @@ impl DocSurface {
                 let pages = (0..parsed.page_count()).map(|i| parsed.page_size(i)).collect::<Result<_>>()?;
                 return json(&DocInfo { uri, name, path: path.as_deref(), format, mime: format.mime(), pages });
             }
-            DataQuery::Source { part, page } => return source::Source::open(format, &bytes)?.answer(part.as_deref(), page),
+            DataQuery::Source { part, page } => return source::Source::office(format, &bytes)?.answer(part.as_deref(), page),
             DataQuery::Text { .. } => "page text",
             DataQuery::Sheets => "sheets",
             DataQuery::Cells { .. } => "cells",

@@ -1,5 +1,5 @@
 use crate::docs::ooxml::{Package, find_attr, xml_reader};
-use crate::docs::{Format, invalid, json, request};
+use crate::docs::{Format, json, request};
 use omgui_util_api::error::{Errc, Error, Result};
 use quick_xml::events::Event;
 use std::fmt::Write;
@@ -13,41 +13,11 @@ pub const MAX_TEXT: usize = 8 << 20;
 
 const OBJECTS: &str = "objects";
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct Part {
-    pub name: String,
-    pub language: &'static str,
-}
-
-pub fn has_source(format: Format) -> bool {
-    !format.is_image()
-}
-
-pub fn parts(format: Format, bytes: &[u8]) -> Result<Vec<Part>> {
-    let entries = Source::open(format, bytes)?.list()?;
-    Ok(entries.into_iter().map(|entry| entry.part).collect())
-}
-
 #[derive(serde::Serialize)]
 pub(super) struct Listed {
-    #[serde(flatten)]
-    part: Part,
+    name: String,
+    language: &'static str,
     page: Option<usize>,
-}
-
-pub fn part_text(format: Format, bytes: &[u8], part: &str) -> Result<String> {
-    if matches!(format.spec().sniff, super::Sniff::ZipPart(_)) && !is_xml(part) {
-        return Err(binary(part));
-    }
-    Source::open(format, bytes)?.text(part)
-}
-
-pub fn part_for_page(format: Format, bytes: &[u8], page: usize) -> Option<String> {
-    Source::open(format, bytes).ok()?.location(page).map(|(part, _)| part)
-}
-
-pub fn page_for_part(format: Format, bytes: &[u8], part: &str) -> Option<usize> {
-    Source::open(format, bytes).ok()?.index(part)
 }
 
 pub(super) enum Source<'a> {
@@ -56,18 +26,17 @@ pub(super) enum Source<'a> {
 }
 
 pub(super) fn pdf_parts(count: usize) -> Vec<Listed> {
-    let entry = |name, page| Listed { part: Part { name, language: "pdf" }, page };
+    let entry = |name, page| Listed { name, language: "pdf", page };
     let pages = (0..count).map(|i| entry(format!("page {}", i + 1), Some(i)));
     pages.chain([entry(OBJECTS.into(), None)]).collect()
 }
 
 impl<'a> Source<'a> {
-    pub(super) fn open(format: Format, bytes: &'a [u8]) -> Result<Self> {
-        match format {
-            Format::Pdf => Pdf::new(bytes.to_vec()).map(Self::Pdf).map_err(|_| invalid(format, "not a readable PDF document")),
-            Format::Docx | Format::Xlsx | Format::Pptx => Package::open(bytes, format).map(Self::Office),
-            _ => Err(request(format!("{format} files have no source"))),
+    pub(super) fn office(format: Format, bytes: &'a [u8]) -> Result<Self> {
+        if !matches!(format, Format::Xlsx | Format::Docx | Format::Pptx) {
+            return Err(request(format!("{format} files have no source")));
         }
+        Package::open(bytes, format).map(Self::Office)
     }
 
     pub(super) fn answer(mut self, part: Option<&str>, page: Option<usize>) -> Result<Value> {
@@ -92,14 +61,14 @@ impl<'a> Source<'a> {
                 for name in package.names() {
                     let name = name?;
                     if is_xml(&name) {
-                        entries.push(Listed { part: Part { name: name.into_owned(), language: "xml" }, page: None });
+                        entries.push(Listed { name: name.into_owned(), language: "xml", page: None });
                     }
                 }
                 let pages: HashMap<_, _> = page_parts(&mut package)?.into_iter().enumerate().rev().map(|(i, name)| (name, i)).collect();
                 for entry in &mut entries {
-                    entry.page = pages.get(entry.part.name.as_str()).copied();
+                    entry.page = pages.get(entry.name.as_str()).copied();
                 }
-                entries.sort_by_cached_key(|e| (rank(&e.part.name, e.page), e.page, natural(&e.part.name)));
+                entries.sort_by_cached_key(|e| (rank(&e.name, e.page), e.page, natural(&e.name)));
                 Ok(entries)
             }
         }
@@ -110,7 +79,7 @@ impl<'a> Source<'a> {
             Self::Pdf(pdf) => pdf_text(pdf, part)?,
             Self::Office(package) => {
                 if !is_xml(part) {
-                    return Err(binary(part));
+                    return Err(request(format!("{part} is a binary part, not XML")));
                 }
                 let data = package.read(part)?.ok_or_else(|| missing(package.format, part))?;
                 if data.len() > MAX_TEXT {
@@ -150,10 +119,6 @@ fn missing(format: Format, part: &str) -> Error {
 fn too_big(part: &str, len: usize) -> Error {
     let size = len as f64 / f64::from(1 << 20);
     request(format!("{part} is {size:.1} MiB of text, more than the {} MiB limit", MAX_TEXT >> 20))
-}
-
-fn binary(part: &str) -> Error {
-    request(format!("{part} is a binary part, not XML"))
 }
 
 fn is_xml(name: &str) -> bool {

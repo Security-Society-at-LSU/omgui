@@ -14,8 +14,11 @@ static WORKBOOK: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
     data.write_formula(2, 1, Formula::new("=SUM(B2:B2)").set_result("3")).unwrap();
     data.write_number_with_format(3, 0, 45366.0, &CellFormat::new().set_num_format("yyyy-mm-dd")).unwrap();
     let offset = book.add_worksheet().set_name("Offset").unwrap();
+    let blank = CellFormat::new().set_bold();
+    offset.write_blank(0, 0, &blank).unwrap();
     offset.write_string(2, 3, "origin").unwrap();
     offset.write_number(3, 4, 42.0).unwrap();
+    offset.write_blank(20, 12, &blank).unwrap();
     book.save_to_buffer().unwrap()
 });
 

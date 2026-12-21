@@ -4,7 +4,7 @@ use std::io::Write as _;
 
 const R: &str = r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
 
-fn names(parts: &[Part]) -> Vec<&str> {
+fn names(parts: &[Listed]) -> Vec<&str> {
     parts.iter().map(|p| p.name.as_str()).collect()
 }
 
@@ -25,29 +25,28 @@ fn ooxml_parts_are_ordered_paged_and_pretty_printed() {
         ("ppt/theme/theme1.xml", b"<t/>".to_vec()),
         ("ppt/media/image1.png", b"\x89PNG".to_vec()),
     ]);
-    let listed = parts(Format::Pptx, &pptx).unwrap();
+    let source = || Source::office(Format::Pptx, &pptx).unwrap();
+    let listed = source().list().unwrap();
     assert_eq!(names(&listed), [
         "ppt/slides/slide10.xml", "ppt/slides/slide2.xml", "ppt/slideLayouts/slideLayout2.xml", "ppt/slideLayouts/slideLayout10.xml",
         "ppt/slideMasters/slideMaster1.xml", "ppt/theme/theme1.xml", "_rels/.rels", "ppt/_rels/presentation.xml.rels",
         "[Content_Types].xml", "ppt/presentation.xml",
     ]);
     assert!(listed.iter().all(|p| p.language == "xml"));
-    let source = || Source::open(Format::Pptx, &pptx).unwrap();
-    let pages = source().list().unwrap();
     let by_page = source().answer(None, Some(1)).unwrap();
     let by_part = source().answer(Some("ppt/slides/slide2.xml"), Some(0)).unwrap();
     assert_eq!(by_part, by_page);
     assert_eq!(by_part["page"], 1);
-    for entry in &pages {
-        assert_eq!(entry.page, page_for_part(Format::Pptx, &pptx, &entry.part.name));
+    for entry in &listed {
+        assert_eq!(entry.page, source().index(&entry.name));
     }
     for page in 0..2 {
-        let part = part_for_page(Format::Pptx, &pptx, page).unwrap();
-        assert_eq!(page_for_part(Format::Pptx, &pptx, &part), Some(page));
+        let part = source().location(page).unwrap().0;
+        assert_eq!(source().index(&part), Some(page));
     }
-    assert_eq!(part_for_page(Format::Pptx, &pptx, 2), None);
-    assert_eq!(page_for_part(Format::Pptx, &pptx, "ppt/theme/theme1.xml"), None);
-    assert_eq!(part_text(Format::Pptx, &pptx, "ppt/slides/slide2.xml").unwrap(), concat!(
+    assert_eq!(source().location(2), None);
+    assert_eq!(source().index("ppt/theme/theme1.xml"), None);
+    assert_eq!(source().text("ppt/slides/slide2.xml").unwrap(), concat!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n",
         "<p:sld xmlns:p=\"urn:p\" xmlns:a=\"urn:a\">\n",
         "  <p:cSld>\n",
@@ -58,8 +57,8 @@ fn ooxml_parts_are_ordered_paged_and_pretty_printed() {
         "  </p:cSld>\n",
         "</p:sld>\n",
     ));
-    assert_eq!(part_text(Format::Pptx, &pptx, "ppt/media/image1.png").unwrap_err().code, Errc::InvalidArgument);
-    assert_eq!(part_text(Format::Pptx, &pptx, "ppt/slides/slide9.xml").unwrap_err().code, Errc::NotFound);
+    assert_eq!(source().text("ppt/media/image1.png").unwrap_err().code, Errc::InvalidArgument);
+    assert_eq!(source().text("ppt/slides/slide9.xml").unwrap_err().code, Errc::NotFound);
 
     let docx = zip_parts([
         ("_rels/.rels", rels(&[("rId1", "officeDocument", "word/document.xml")])),
@@ -68,10 +67,11 @@ fn ooxml_parts_are_ordered_paged_and_pretty_printed() {
         ("word/document.xml", b"<w:document xmlns:w=\"urn:w\"/>".to_vec()),
         ("word/theme/theme1.xml", b"<t/>".to_vec()),
     ]);
-    let listed = parts(Format::Docx, &docx).unwrap();
+    let docx = || Source::office(Format::Docx, &docx).unwrap();
+    let listed = docx().list().unwrap();
     assert_eq!(names(&listed), ["word/document.xml", "word/theme/theme1.xml", "_rels/.rels", "word/_rels/document.xml.rels", "word/styles.xml"]);
-    assert_eq!(part_for_page(Format::Docx, &docx, 3).as_deref(), Some("word/document.xml"));
-    assert_eq!(page_for_part(Format::Docx, &docx, "word/document.xml"), Some(0));
+    assert_eq!(docx().location(3), Some(("word/document.xml".into(), 0)));
+    assert_eq!(docx().index("word/document.xml"), Some(0));
 
     let xlsx = zip_parts([
         ("_rels/.rels", rels(&[("rId1", "officeDocument", "xl/workbook.xml")])),
@@ -83,21 +83,22 @@ fn ooxml_parts_are_ordered_paged_and_pretty_printed() {
         ("xl/chartsheets/sheet1.xml", b"<chartsheet/>".to_vec()),
         ("xl/styles.xml", b"<styleSheet/>".to_vec()),
     ]);
-    let listed = parts(Format::Xlsx, &xlsx).unwrap();
+    let xlsx = || Source::office(Format::Xlsx, &xlsx).unwrap();
+    let listed = xlsx().list().unwrap();
     assert_eq!(names(&listed)[..2], ["xl/worksheets/sheet2.xml", "xl/worksheets/sheet1.xml"]);
-    assert_eq!(part_for_page(Format::Xlsx, &xlsx, 1).as_deref(), Some("xl/worksheets/sheet1.xml"));
-    assert_eq!(page_for_part(Format::Xlsx, &xlsx, "xl/worksheets/sheet2.xml"), Some(0));
-    assert_eq!(part_for_page(Format::Xlsx, &xlsx, 2), None);
+    assert_eq!(xlsx().location(1), Some(("xl/worksheets/sheet1.xml".into(), 1)));
+    assert_eq!(xlsx().index("xl/worksheets/sheet2.xml"), Some(0));
+    assert_eq!(xlsx().location(2), None);
 
     let huge = format!("<w:document xmlns:w=\"urn:w\"><w:t>{}</w:t></w:document>", "x".repeat(MAX_TEXT));
     assert_oversized_part(huge);
-    assert!(!has_source(Format::Png) && has_source(Format::Pdf));
-    assert_eq!(parts(Format::Png, b"").unwrap_err().code, Errc::InvalidArgument);
+    assert!(Format::Png.is_image() && !Format::Pdf.is_image());
+    assert_eq!(Source::office(Format::Png, b"").err().unwrap().code, Errc::InvalidArgument);
 }
 
 fn assert_oversized_part(xml: String) {
     let docx = zip_parts([("word/document.xml", xml.into_bytes())]);
-    let error = part_text(Format::Docx, &docx, "word/document.xml").unwrap_err();
+    let error = Source::office(Format::Docx, &docx).unwrap().text("word/document.xml").unwrap_err();
     assert_eq!(error.code, Errc::InvalidArgument);
     assert!(error.message.contains("8 MiB"), "{error}", error = error.message);
 }
@@ -131,18 +132,19 @@ pub(crate) fn tiny_pdf() -> Vec<u8> {
 
 #[test]
 fn pdf_parts_decode_page_streams_and_list_objects() {
-    let pdf = tiny_pdf();
-    let listed = parts(Format::Pdf, &pdf).unwrap();
+    let bytes = tiny_pdf();
+    let pdf = || Source::Pdf(Pdf::new(bytes.clone()).unwrap());
+    let listed = pdf().list().unwrap();
     assert_eq!(names(&listed), ["page 1", "objects"]);
     assert!(listed.iter().all(|p| p.language == "pdf"));
-    let page = part_text(Format::Pdf, &pdf, "page 1").unwrap();
+    let page = pdf().text("page 1").unwrap();
     assert!(page.starts_with("BT /F1 12 Tf 72 700 Td (Hello) Tj ET"), "{page}");
     assert!(page.contains("0 0 m S"), "{page}");
-    let objects = part_text(Format::Pdf, &pdf, "objects").unwrap();
+    let objects = pdf().text("objects").unwrap();
     assert!(objects.contains("/Catalog") && objects.contains("/FlateDecode") && objects.contains("stream ("), "{objects}");
     assert!(!objects.contains("Hello"));
-    assert_eq!(part_for_page(Format::Pdf, &pdf, 0).as_deref(), Some("page 1"));
-    assert_eq!(page_for_part(Format::Pdf, &pdf, "page 1"), Some(0));
-    assert_eq!((part_for_page(Format::Pdf, &pdf, 1), page_for_part(Format::Pdf, &pdf, "page 2")), (None, None));
-    assert_eq!(part_text(Format::Pdf, &pdf, "page 2").unwrap_err().code, Errc::NotFound);
+    assert_eq!(pdf().location(0), Some(("page 1".into(), 0)));
+    assert_eq!(pdf().index("page 1"), Some(0));
+    assert_eq!((pdf().location(1), pdf().index("page 2")), (None, None));
+    assert_eq!(pdf().text("page 2").unwrap_err().code, Errc::NotFound);
 }

@@ -1,6 +1,6 @@
 use crate::docs::raster::{Canvas, Fonts, TextStyle};
 use crate::docs::{DataQuery, Format, PageSize, Paged, RenderOpts, Result, Rgba, invalid, json, page_at, request};
-use calamine::{CellType, Data, Dimensions as Area, Range, Reader, SheetType, Xlsx};
+use calamine::{Data, Dimensions as Area, Range, Reader, SheetType, Xlsx};
 use std::borrow::Cow;
 use std::io::Cursor;
 
@@ -115,7 +115,8 @@ impl XlsxDoc {
         for name in names {
             let values = book.worksheet_range(&name).map_err(invalid)?;
             let formulas = book.worksheet_formula(&name).map_err(invalid)?;
-            let used = (used_cells(&values).chain(used_cells(&formulas)))
+            let corners = [values.start(), values.end(), formulas.start(), formulas.end()];
+            let used = corners.into_iter().flatten()
                 .fold(None, |used: Option<Area>, p| Some(include(used.unwrap_or(Area::new(p, p)), p)));
             sheets.push(Sheet { name, values, formulas, used });
         }
@@ -245,11 +246,6 @@ impl Sheet {
     fn render_extent(&self) -> (u32, u32) {
         self.used.map_or((1, 1), |u| ((u.end.0 + 1).min(RENDER_ROWS), (u.end.1 + 1).min(RENDER_COLUMNS)))
     }
-}
-
-fn used_cells<T: CellType>(range: &Range<T>) -> impl Iterator<Item = Pos> + '_ {
-    let (row0, col0) = range.start().unwrap_or_default();
-    range.used_cells().map(move |(r, c, _)| (row0 + r as u32, col0 + c as u32))
 }
 
 fn parse_range(range: &str) -> Result<Area> {

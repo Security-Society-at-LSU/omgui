@@ -5,7 +5,7 @@ pub mod pdf;
 mod preview;
 pub mod pptx;
 pub mod raster;
-pub mod source;
+mod source;
 mod server;
 pub mod xlsx;
 
