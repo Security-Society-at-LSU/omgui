@@ -275,18 +275,26 @@ mod tests {
     use omgui_core_api::{DecisionStatus, Draft, ElementKind, PatchSink, Value, attr};
     use omgui_harness::testing::ScriptedAdapter;
 
-    async fn owner(session: &str) -> (tempfile::TempDir, Application) {
-        let dir = tempfile::tempdir().unwrap();
-        let app = Application::open_local(dir.path().into(), NodeKey([1; 32]), "owner".into()).unwrap();
-        app.register_adapter(Arc::new(ScriptedAdapter::new("omp").with_question()), &[]);
-        start(&app, session).await;
-        (dir, app)
+    impl Application {
+        pub(crate) fn test_local(node: &str) -> (tempfile::TempDir, Self) {
+            let dir = tempfile::tempdir().unwrap();
+            let app = Self::open_local(dir.path().into(), NodeKey([1; 32]), node.into()).unwrap();
+            (dir, app)
+        }
     }
 
-    async fn start(app: &Application, session: &str) {
+    async fn owner(session: &str) -> (tempfile::TempDir, Application, Arc<SessionWriter>) {
+        let (dir, app) = Application::test_local("owner");
+        app.register_adapter(Arc::new(ScriptedAdapter::new("omp").with_question()), &[]);
+        let writer = start(&app, session).await;
+        (dir, app, writer)
+    }
+
+    async fn start(app: &Application, session: &str) -> Arc<SessionWriter> {
         app.start("omp", SessionConfig {
             session_id: session.to_owned(), cwd: app.data_dir().to_owned(), ..Default::default()
         }).await.unwrap();
+        app.library().live(session).unwrap().writer
     }
 
     async fn deliver(app: &Application, event: NodeEvent) {
@@ -299,7 +307,7 @@ mod tests {
     #[tokio::test]
     async fn an_owner_without_a_frontend_resumes_and_records_the_peers_identity() {
         let session = "shared";
-        let (_dir, app) = owner(session).await;
+        let (_dir, app, _) = owner(session).await;
         app.close(session, false).await.unwrap();
         let writer = app.library().open(session).unwrap().writer;
         let origin = Arc::downgrade(&writer);
@@ -327,10 +335,9 @@ mod tests {
     #[tokio::test]
     async fn queued_peer_requests_cannot_target_a_replacement_journal() {
         let session = "shared";
-        let (_dir, app) = owner(session).await;
+        let (_dir, app, old_writer) = owner(session).await;
         let prompt = || Prompt { text: "Choose a color".to_owned(), ..Default::default() };
         app.send(session, prompt()).await.unwrap();
-        let old_writer = app.library().live(session).unwrap().writer;
         let decision = old_writer.with_dom(|dom| dom.iter().find(|node| node.is_waiting_decision()).unwrap().id);
         app.close(session, true).await.unwrap();
         start(&app, session).await;
@@ -356,8 +363,7 @@ mod tests {
     #[tokio::test]
     async fn peer_drivers_follow_authenticated_requests_not_journal_fields() {
         let session = "shared";
-        let (_dir, app) = owner(session).await;
-        let writer = app.library().live(session).unwrap().writer;
+        let (_dir, app, writer) = owner(session).await;
         let peer = omgui_trust::PublicKey([2; 32]);
         let root = writer.with_dom(|dom| dom.root().unwrap().id);
         let spoof = Draft::insert(root, ElementKind::Message, [
@@ -382,16 +388,14 @@ mod tests {
 
     #[tokio::test]
     async fn sessions_launched_by_a_peer_driven_session_inherit_its_peer_check() {
-        let (_dir, app) = owner("lead").await;
-        start(&app, "child").await;
-        let child = app.library().live("child").unwrap().writer;
+        let (_dir, app, lead) = owner("lead").await;
+        let child = start(&app, "child").await;
         let root = child.with_dom(|dom| dom.root().unwrap().id);
         child.commit(Draft::set(root, attr::PARENT_SESSION, "lead")).unwrap();
         child.commit(Draft::set(root, attr::PARENT_CALL, 1i64)).unwrap();
         child.commit(Draft::set(root, attr::DELEGATION_DETACHED, true)).unwrap();
         assert!(app.peer_remote_guard()("child", "build", Action::Exec), "a locally driven lineage keeps operating");
 
-        let lead = app.library().live("lead").unwrap().writer;
         let peer = omgui_trust::PublicKey([3; 32]);
         deliver(&app, NodeEvent::PromptRequested { peer, session: "lead".to_owned(), origin: Arc::downgrade(&lead), text: "Delegate it".to_owned() }).await;
         assert!(!app.peer_remote_guard()("child", "build", Action::Exec), "a delegated child carries its launcher's peer");

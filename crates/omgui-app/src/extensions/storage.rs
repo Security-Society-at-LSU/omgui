@@ -174,19 +174,17 @@ fn native_journal_migration_is_idempotent_and_never_merges() {
         let schema = json!({"x-migrate":{"boards":"boards","fixture-runs":"runs"}});
         store.mount(&schema).unwrap();
         assert!(!dir.path().join("extensions").exists());
-        for (from, to) in [("boards", "boards"), ("fixture-runs", "runs")] {
-            let old = dir.path().join(from);
-            let new = dir.path().join("extensions/fixture").join(to);
-            fs::create_dir(&old).unwrap();
+        let paths = [("boards", "boards"), ("fixture-runs", "runs")].map(|(from, to)|
+            (dir.path().join(from), dir.path().join("extensions/fixture").join(to)));
+        for (old, new) in &paths {
+            fs::create_dir(old).unwrap();
             fs::write(old.join("saved"), "original").unwrap();
-            if target != "absent" { fs::create_dir_all(&new).unwrap(); }
+            if target != "absent" { fs::create_dir_all(new).unwrap(); }
             if target == "partial" { fs::write(new.join("saved"), "other").unwrap(); }
         }
         store.mount(&schema).unwrap();
         store.mount(&schema).unwrap();
-        for (from, to) in [("boards", "boards"), ("fixture-runs", "runs")] {
-            let old = dir.path().join(from);
-            let new = dir.path().join("extensions/fixture").join(to);
+        for (old, new) in paths {
             if target == "partial" {
                 assert_eq!(fs::read_to_string(old.join("saved")).unwrap(), "original");
                 assert_eq!(fs::read_to_string(new.join("saved")).unwrap(), "other");
