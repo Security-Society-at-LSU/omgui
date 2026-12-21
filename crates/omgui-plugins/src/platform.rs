@@ -22,6 +22,13 @@ pub(crate) fn spawn_child(program: &Path, args: &[String], cwd: &Path, agy: bool
     command.spawn()
 }
 
+pub(crate) async fn wait_child(child: &mut ManagedChild) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(windows)]
+    { omgui_workload::process::wait_leader_and_kill_job(&mut **child).await }
+    #[cfg(not(windows))]
+    child.wait().await
+}
+
 pub(crate) async fn kill_tree(child: &mut ManagedChild) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {

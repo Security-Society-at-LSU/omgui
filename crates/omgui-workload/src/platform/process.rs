@@ -13,7 +13,6 @@ pub fn tree(cmd: &mut process_wrap::tokio::CommandWrap) {
     cmd.wrap(process_wrap::tokio::ProcessGroup::leader());
 }
 
-/// Waits for the leader without waiting for or terminating other job members.
 pub async fn wait_leader(child: &mut dyn process_wrap::tokio::ChildWrapper) -> std::io::Result<std::process::ExitStatus> {
     #[cfg(windows)]
     let child = child.inner_mut();
@@ -27,7 +26,6 @@ pub async fn wait_leader_and_kill_job(child: &mut dyn process_wrap::tokio::Child
     status
 }
 
-/// Polls the leader process, killing any surviving descendants on Windows once it has exited.
 pub fn try_wait_leader(child: &mut dyn process_wrap::tokio::ChildWrapper) -> std::io::Result<Option<std::process::ExitStatus>> {
     #[cfg(windows)]
     {
