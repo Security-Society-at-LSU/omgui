@@ -175,8 +175,10 @@ def inspect_archive(archive):
                     digest.update(chunk)
                     size += len(chunk)
                 files[path] = {"kind": "file", "size": size, "sha256": digest.hexdigest()}
-            elif member.issym() or member.islnk():
-                files[path] = {"kind": "link", "link": member.linkname}
+            elif member.issym():
+                files[path] = {"kind": "symlink", "link": member.linkname}
+            elif member.islnk():
+                files[path] = {"kind": "hardlink", "link": member.linkname}
             else:
                 raise ValueError(f"Unsupported archive member type: {path}")
     return files
@@ -697,7 +699,7 @@ def generate_sbom(repo, platform, archive, expected_version=None, go_build_info=
         [name for name in layout["files"] if name not in files or files[name]["kind"] != "file"]
         + [
             name for name, target in layout["links"].items()
-            if name not in files or files[name]["kind"] != "link" or files[name]["link"] != target
+            if name not in files or files[name]["kind"] != "symlink" or files[name]["link"] != target
         ]
     )
     if missing:
@@ -919,7 +921,7 @@ def verify_sbom(archive, sbom_path, platform=None, expected_version=None, sideca
                 size = props.get("omgui:size")
                 if size is not None and size != str(info["size"]):
                     raise ValueError(f"SBOM packaged file size mismatch: {path}")
-            elif info["kind"] == "link":
+            else:
                 if props.get("omgui:link-target") != info["link"]:
                     raise ValueError(f"SBOM packaged file link mismatch: {path}")
     return {

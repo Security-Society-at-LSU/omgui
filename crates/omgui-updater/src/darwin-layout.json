@@ -26,15 +26,22 @@
   "files": [
     "Contents/Info.plist",
     "Contents/Resources/omgui.icns",
+    "Contents/Resources/LICENSE",
+    "Contents/Resources/LICENSES.chromium.html",
     "Contents/Resources/app/package.json",
     "Contents/Resources/app/dist/main.cjs",
     "Contents/Resources/app/dist/preload.cjs",
-    "Contents/Resources/app/dist/assets/omp.ico",
+    "Contents/Resources/app/dist/assets/tray.png",
     "Contents/Resources/app/dist/renderer/index.html",
     "Contents/Resources/app/dist/renderer/index.js",
+    "Contents/Resources/app/dist/renderer/index.css",
+    "Contents/Resources/app/dist/renderer/composerGlow.worker.js",
+    "Contents/Resources/app/dist/renderer/tile-host.worker.js",
     "Contents/Resources/app/dist/web/index.html",
     "Contents/Resources/app/dist/web/index.js",
     "Contents/Resources/app/dist/web/index.css",
+    "Contents/Resources/app/dist/web/composerGlow.worker.js",
+    "Contents/Resources/app/dist/web/tile-host.worker.js",
     "Contents/Resources/app/dist/web/manifest.webmanifest",
     "Contents/Resources/app/dist/web/icon-192.png",
     "Contents/Resources/app/dist/web/icon-512.png",
@@ -43,6 +50,13 @@
     "Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/en.lproj/locale.pak",
     "Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/v8_context_snapshot.arm64.bin"
   ],
+  "entitlements": {
+    "": "app",
+    "Contents/Frameworks/Electron Helper.app": "helper",
+    "Contents/Frameworks/Electron Helper (GPU).app": "helper",
+    "Contents/Frameworks/Electron Helper (Plugin).app": "helper",
+    "Contents/Frameworks/Electron Helper (Renderer).app": "renderer"
+  },
   "links": {
     "Contents/Frameworks/Electron Framework.framework/Versions/Current": "A",
     "Contents/Frameworks/Electron Framework.framework/Electron Framework": "Versions/Current/Electron Framework",

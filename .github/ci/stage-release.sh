@@ -54,6 +54,7 @@ if [[ $macos ]]; then
   bin="$bundle/Contents/MacOS"
   mv "$bin/Electron" "$bin/omgui"
   rm -f "$bundle/Contents/Resources/default_app.asar" "$bundle/Contents/Resources/electron.icns"
+  cp "$(dirname "$runtime")/LICENSE" "$(dirname "$runtime")/LICENSES.chromium.html" "$bundle/Contents/Resources/"
   app="$bundle/Contents/Resources/app"
   helpers=(omgui-sandbox-stub omgui-bridge omgui-files)
 else

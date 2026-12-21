@@ -1,22 +1,33 @@
 import {execFileSync, spawnSync} from 'node:child_process';
-import {lstatSync, openSync, readFileSync, readSync, closeSync, readdirSync, readlinkSync, realpathSync} from 'node:fs';
-import {join, resolve} from 'node:path';
+import {closeSync, lstatSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync} from 'node:fs';
+import {join, relative, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 const layoutPath = fileURLToPath(new URL('../../crates/omgui-updater/src/darwin-layout.json', import.meta.url));
+const entitlementsDir = fileURLToPath(new URL('./entitlements/', import.meta.url));
 const BUNDLE_ID = 'io.github.security-society-at-lsu.omgui';
 const ARM64 = 0x0100000c;
 const MH_MAGIC_64 = 0xfeedfacf;
+const MACHO_MAGICS = new Set([0xfeedfacf, 0xfeedface, 0xcffaedfe, 0xcefaedfe, 0xcafebabe, 0xbebafeca]);
 
-function machoArm64(path) {
+function header(path) {
   const fd = openSync(path, 'r');
-  const header = Buffer.alloc(8);
+  const bytes = Buffer.alloc(8);
   try {
-    readSync(fd, header, 0, 8, 0);
+    return readSync(fd, bytes, 0, 8, 0) === 8 ? bytes : null;
   } finally {
     closeSync(fd);
   }
-  return header.readUInt32LE(0) === MH_MAGIC_64 && header.readUInt32LE(4) === ARM64;
+}
+
+function isMacho(path) {
+  const bytes = header(path);
+  return !!bytes && MACHO_MAGICS.has(bytes.readUInt32LE(0));
+}
+
+function machoArm64(path) {
+  const bytes = header(path);
+  return !!bytes && bytes.readUInt32LE(0) === MH_MAGIC_64 && bytes.readUInt32LE(4) === ARM64;
 }
 
 function codesignDetails(path) {
@@ -24,8 +35,39 @@ function codesignDetails(path) {
   return result.status === 0 ? result.stderr : '';
 }
 
+function asJson(xml) {
+  if (!xml.trim()) return {};
+  return JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', '-'], {input: xml, encoding: 'utf8'}));
+}
+
+function signedEntitlements(path) {
+  return asJson(execFileSync('codesign', ['-d', '--entitlements', '-', '--xml', path], {encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']}));
+}
+
+function policyEntitlements(name) {
+  return asJson(readFileSync(join(entitlementsDir, `${name}.plist`), 'utf8'));
+}
+
+function canonical(value) {
+  return JSON.stringify(Object.keys(value).sort().map(key => [key, value[key]]));
+}
+
 function plist(path, key) {
   return execFileSync('/usr/libexec/PlistBuddy', ['-c', `Print :${key}`, path], {encoding: 'utf8'}).trim();
+}
+
+function* regularFiles(dir) {
+  for (const entry of readdirSync(dir, {withFileTypes: true})) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) yield* regularFiles(path);
+    else if (entry.isFile()) yield path;
+  }
+}
+
+function owningPolicy(rel, policy) {
+  if (rel === 'Contents/MacOS/omgui') return '';
+  const helper = /^(Contents\/Frameworks\/[^/]+\.app)\/Contents\/MacOS\/[^/]+$/.exec(rel);
+  return helper && Object.hasOwn(policy, helper[1]) ? helper[1] : null;
 }
 
 function verifyMacosLayout(root) {
@@ -63,9 +105,19 @@ function verifyMacosLayout(root) {
       if ((stat.mode & 0o111) !== 0o111) problems.push(`${rel} is not executable`);
       if (stat.mode & 0o6000) problems.push(`${rel} is setuid or setgid`);
       if (!machoArm64(path)) problems.push(`${rel} is not thin arm64 Mach-O`);
-      const details = codesignDetails(path);
-      if (!/flags=0x[0-9a-f]+\([^)]*\bruntime\b/.test(details)) problems.push(`${rel} is not signed with Hardened Runtime`);
+      if (!/flags=0x[0-9a-f]+\([^)]*\bruntime\b/.test(codesignDetails(path))) problems.push(`${rel} is not signed with Hardened Runtime`);
+      const owner = owningPolicy(rel, layout.entitlements);
+      const expected = owner === null ? {} : policyEntitlements(layout.entitlements[owner]);
+      const actual = signedEntitlements(path);
+      if (canonical(actual) !== canonical(expected)) {
+        problems.push(`${rel} is signed with entitlements ${canonical(actual)}, expected ${canonical(expected)}`);
+      }
     });
+  }
+  const listed = new Set([...layout.executables, ...layout.libraries]);
+  for (const path of regularFiles(bundle)) {
+    const rel = relative(bundle, path);
+    if (!listed.has(rel) && isMacho(path)) problems.push(`${rel} is Mach-O code that the layout does not list`);
   }
   for (const [rel, target] of Object.entries(layout.links)) {
     const path = join(bundle, rel);

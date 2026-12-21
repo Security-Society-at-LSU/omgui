@@ -56,7 +56,7 @@ export function useProjectSuggestions(session: string | null, project: string | 
   const result = searchable && finished?.session === session && finished.project === project && finished.query === query
     ? finished.result : undefined;
   const rows = useMemo(() => {
-    if (!result || result.status === 'unavailable') return noRows;
+    if (!result || result.status === 'unavailable' || result.status === 'helperMissing') return noRows;
     const matches: ComposerSuggestion[] = [];
     for (const path of result.paths) {
       if (!path.includes('"')) matches.push({key: path, label: path});
@@ -68,6 +68,7 @@ export function useProjectSuggestions(session: string | null, project: string | 
     : !searchable ? 'Enter a path relative to this project.'
     : !result ? 'Searching project files…'
     : result.status === 'unavailable' ? 'This project’s files are unavailable.'
+    : result.status === 'helperMissing' ? 'Oh My GUI is missing its Files helper. Reinstall the app.'
     : result.status === 'partial' ? result.limit === 'traversal'
       ? 'Search stopped early. Try a project-relative folder path.'
       : 'More matches are available. Refine your search.'

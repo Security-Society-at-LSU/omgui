@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Root, inspect_root, sandbox, search_root};
 use crate::{
-    ProjectFiles, SearchResult, UNAVAILABLE, valid_path, valid_search_query,
+    HELPER_MISSING, ProjectFiles, SearchResult, UNAVAILABLE, valid_path, valid_search_query,
 };
 
 const HELPER: &str = "omgui-files";
@@ -46,6 +46,9 @@ pub fn search(root: &Path, query: &str) -> Option<String> {
 }
 
 fn run(request: &Request) -> String {
+    if omgui_exec::program::packaged_companion(HELPER).is_some_and(|path| !path.is_file()) {
+        return HELPER_MISSING.to_owned();
+    }
     ask(request).unwrap_or_else(|_| UNAVAILABLE.to_owned())
 }
 

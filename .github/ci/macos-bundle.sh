@@ -4,17 +4,7 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 bundle="$1"
 manifest="$2"
 
-version=$(node -p 'require(process.argv[1]).version' "$manifest")
-if [[ $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)-nightly\.([0-9]+)$ ]] && (( BASH_REMATCH[3] > 0 )); then
-  short="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
-  build="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] - 1)).${BASH_REMATCH[4]}"
-elif [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  short="$version"
-  build="$version"
-else
-  echo "macos-bundle: no bundle version for $version" >&2
-  exit 2
-fi
+read -r short build < <(node "$root/desktop/build/macos-version.mjs" "$(node -p 'require(process.argv[1]).version' "$manifest")")
 
 iconset="$(mktemp -d)/omgui.iconset"
 trap 'rm -rf "$(dirname "$iconset")"' EXIT

@@ -7,6 +7,7 @@ import type {ProjectDirectoryResult, ProjectFileResult} from '../shared/api';
 
 const rootPath: string[] = [];
 const unavailable = 'Project folder is unavailable.';
+const helperMissing = 'Oh My GUI is missing its Files helper. Reinstall the app.';
 const listStyle: CSSProperties = {margin: 0, listStyle: 'none'};
 const nestedListStyle: CSSProperties = {
   ...listStyle, borderInlineStart: 'thin solid var(--color-border)',
@@ -55,7 +56,8 @@ function Directory({session, project, path, onOpen}: Browse & {path: string[]}) 
 
   if (!listing) return <FileMessage>Loading files…</FileMessage>;
   if (listing.status !== 'directory') return <>
-    <FileMessage error>{listing.status === 'unavailable' ? unavailable : 'Could not list this folder.'}</FileMessage>
+    <FileMessage error>{listing.status === 'unavailable' ? unavailable
+      : listing.status === 'helperMissing' ? helperMissing : 'Could not list this folder.'}</FileMessage>
     <Button label="Retry listing files" size="sm" variant="ghost" onClick={() => {
       setListing(undefined);
       setAttempt(n => n + 1);
@@ -100,6 +102,7 @@ export function ProjectFilePreview({session, path, project}: {session: string; p
     <Text as="p" type="supporting" color="secondary">{path.join('/')}</Text>
     {result?.status === 'text' ? <pre tabIndex={0} style={previewStyle}>{result.text}</pre>
       : status === 'unavailable' ? <FileMessage error>{unavailable}</FileMessage>
+      : status === 'helperMissing' ? <FileMessage error>{helperMissing}</FileMessage>
       : status === 'inaccessible' ? <FileMessage error>Could not read this file.</FileMessage>
       : status === 'binary' ? <FileMessage>This file is not UTF-8 text.</FileMessage>
       : status === 'tooLarge' ? <FileMessage>This file is too large to preview.</FileMessage>

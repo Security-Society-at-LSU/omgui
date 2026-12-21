@@ -45,8 +45,18 @@ fn a_darwin_bundle_needs_every_inventoried_file_and_exact_framework_links() {
     assert!(super::darwin_executable(dir.path(), &version).is_err(), "a retargeted framework link is refused");
 
     let (dir, bundle) = build();
+    let link = bundle.join("Contents/Frameworks/Mantle.framework/Mantle");
+    std::fs::remove_file(&link).unwrap();
+    symlink("Versions/Current/Mantle/", &link).unwrap();
+    assert!(super::darwin_executable(dir.path(), &version).is_err(), "a link target is compared exactly as written");
+
+    let (dir, bundle) = build();
     std::fs::remove_file(bundle.join("Contents/MacOS/omgui-files")).unwrap();
     assert!(super::darwin_executable(dir.path(), &version).is_err(), "a missing helper is refused");
+
+    let (dir, bundle) = build();
+    std::fs::remove_file(bundle.join("Contents/Resources/app/dist/renderer/index.css")).unwrap();
+    assert!(super::darwin_executable(dir.path(), &version).is_err(), "a missing renderer stylesheet is refused");
 
     let (dir, bundle) = build();
     std::fs::set_permissions(bundle.join("Contents/MacOS/omgui-netd"), std::fs::Permissions::from_mode(0o644)).unwrap();

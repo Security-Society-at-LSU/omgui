@@ -96,7 +96,7 @@ fn darwin_executable(payload: &Path, version: &Version) -> Result<PathBuf> {
         let path = payload.join(at(rel));
         let points = fs::symlink_metadata(&path).ok().filter(|meta| meta.file_type().is_symlink())
             .and_then(|_| fs::read_link(&path).ok());
-        if points.as_deref() != Some(Path::new(target)) {
+        if points.as_ref().map(|points| points.as_os_str()) != Some(std::ffi::OsStr::new(target)) {
             return Err(invalid(version, &format!("{} is not a symlink to {target}", at(rel))));
         }
     }

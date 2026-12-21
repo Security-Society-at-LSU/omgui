@@ -4,6 +4,12 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 bundle="$1"
 contents="$bundle/Contents"
 entitlements="$root/desktop/build/entitlements"
+layout="$root/crates/omgui-updater/src/darwin-layout.json"
+
+policy() {
+  node -e 'const policy = require(process.argv[1]).entitlements; if (!Object.hasOwn(policy, process.argv[2])) process.exit(3); console.log(policy[process.argv[2]])' "$layout" "$1" \
+    || { echo "sign-macos: no entitlement policy for ${1:-the app bundle}" >&2; exit 2; }
+}
 
 sign() {
   codesign --force --sign - --timestamp=none "$@"
@@ -33,16 +39,14 @@ for framework in "$contents/Frameworks/"*.framework; do
 done
 
 for helper in "$contents/Frameworks/"*.app; do
-  if [[ "$helper" == *" (Renderer).app" ]]; then
-    sign --options runtime --entitlements "$entitlements/renderer.plist" "$helper"
-  else
-    sign --options runtime --entitlements "$entitlements/helper.plist" "$helper"
-  fi
+  name="$(policy "Contents/Frameworks/$(basename "$helper")")"
+  sign --options runtime --entitlements "$entitlements/$name.plist" "$helper"
 done
 
 for helper in omgui-bridge omgui-netd omgui-sandbox-stub omgui-files; do
   sign --options runtime "$contents/MacOS/$helper"
 done
 
-sign --options runtime --entitlements "$entitlements/app.plist" "$bundle"
+name="$(policy "")"
+sign --options runtime --entitlements "$entitlements/$name.plist" "$bundle"
 codesign --verify --deep --strict "$bundle"

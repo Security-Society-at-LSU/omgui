@@ -50,13 +50,14 @@ def payload_links(platform):
     return {}
 
 
-def make_archive(directory, platform, version=VERSION, extra=None, omit=None):
+def make_archive(directory, platform, version=VERSION, extra=None, omit=None, links=None, hardlinks=()):
     files = payload_files(platform, version)
-    links = payload_links(platform)
+    targets = payload_links(platform)
+    targets.update(links or {})
     files.update(extra or {})
     for name in omit or ():
         files.pop(name, None)
-        links.pop(name, None)
+        targets.pop(name, None)
     archive = Path(directory) / f"omgui-{platform}.tar.gz"
     with tarfile.open(archive, "w:gz") as tar:
         for name in sorted(files):
@@ -65,10 +66,10 @@ def make_archive(directory, platform, version=VERSION, extra=None, omit=None):
             info.size = len(data)
             info.mode = 0o644
             tar.addfile(info, io.BytesIO(data))
-        for name in sorted(links):
+        for name in sorted(targets):
             info = tarfile.TarInfo(name)
-            info.type = tarfile.SYMTYPE
-            info.linkname = links[name]
+            info.type = tarfile.LNKTYPE if name in hardlinks else tarfile.SYMTYPE
+            info.linkname = targets[name]
             info.mode = 0o755
             tar.addfile(info)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -194,8 +195,8 @@ class SbomTests(unittest.TestCase):
         self.addCleanup(self._temporary.cleanup)
         self.tmp = Path(self._temporary.name)
 
-    def build(self, platform="linux-x64", version=VERSION, extra=None, omit=None, **overrides):
-        archive = make_archive(self.tmp, platform, version, extra, omit)
+    def build(self, platform="linux-x64", version=VERSION, extra=None, omit=None, links=None, hardlinks=(), **overrides):
+        archive = make_archive(self.tmp, platform, version, extra, omit, links, hardlinks)
         arguments = {
             "repo": self.tmp,
             "platform": platform,
@@ -319,6 +320,14 @@ class SbomTests(unittest.TestCase):
             self.build("darwin-arm64", extra={f"{BUNDLE}/Contents/Resources/default_app.asar": b"legacy"})
         with self.assertRaisesRegex(ValueError, "GOOS"):
             self.build("darwin-arm64", go_build_info=go_build_info("linux-x64"))
+
+    def test_generate_requires_darwin_links_to_be_exact_symlinks(self):
+        mantle = f"{BUNDLE}/Contents/Frameworks/Mantle.framework/Mantle"
+        self.assertEqual(payload_links("darwin-arm64")[mantle], "Versions/Current/Mantle")
+        with self.assertRaisesRegex(ValueError, "missing required release files: .*Mantle.framework/Mantle"):
+            self.build("darwin-arm64", hardlinks={mantle})
+        with self.assertRaisesRegex(ValueError, "missing required release files: .*Mantle.framework/Mantle"):
+            self.build("darwin-arm64", links={mantle: "Versions/Current/Mantle/"})
 
     def test_verify_accepts_generated_sbom_and_rejects_tampered_bindings(self):
         archive, document = self.build(env={"GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "2"})
