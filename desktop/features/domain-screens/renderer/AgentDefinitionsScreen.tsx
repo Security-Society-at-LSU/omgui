@@ -1,3 +1,4 @@
+import {useFormAction} from '../../../ui/useFormAction';
 import {client} from './client';
 import {useDomainResource, type PollTarget} from '../../../ui/useDomainResource';
 import {useCallback, useLayoutEffect, useRef, useState} from 'react';
@@ -8,14 +9,14 @@ import {Icon} from '@astryxdesign/core/Icon';
 import type {AgentChange, AgentDraft, AgentRef} from '../shared/api';
 import {splitSelectors, type PreferencesProject} from '../../preferences/shared/api';
 import {FolderIcon} from '../../../ui/SidebarIcons';
-import {defaultOptions, Feedback, ModelSelectors, ResourceStatus, submit, useEditorAction} from './domainScreenControls';
+import {defaultOptions, Feedback, ModelSelectors, ResourceStatus, submit, textFields} from './domainScreenControls';
 
 const blank: AgentDraft = {name: '', description: '', model: [], thinking: '', tools: [], spawns: [], body: ''};
 const reference = ({id, revision}: AgentRef): AgentRef => ({id, revision});
 function selection(agent?: AgentRef, draft: AgentDraft = blank, copy = false) {
   return {base: copy ? null : agent ?? null, template: copy ? agent ?? null : null,
-    dirty: copy, modelText: draft.model.join(', '),
-    draft: copy ? {...draft, name: `${draft.name.slice(0, 59)}-copy`} : draft};
+    dirty: copy, draft: {...draft, model: draft.model.join(', '),
+      name: copy ? `${draft.name.slice(0, 59)}-copy` : draft.name}};
 }
 
 function Checks({legend, choices, values, onChange}: {legend: string; choices: string[]; values: string[]; onChange: (values: string[]) => void}) {
@@ -34,7 +35,7 @@ export function AgentDefinitionsScreen({session, sessionProject}: {session: stri
   const actions = useRef<HTMLElement>(null);
   const [scope, setScope] = useState<'session' | 'user' | PreferencesProject>('session');
   const project = typeof scope === 'object' ? scope : null;
-  const picker = useEditorAction();
+  const picker = useFormAction();
   const [draftTarget, setDraftTarget] = useState<{session: string | null; project?: string | null}>();
   const origin = draftTarget ?? {session, project: sessionProject};
   const listingSession = scope === 'session' ? origin.session : null;
@@ -84,32 +85,32 @@ function Definitions({actions, session, projectToken, onDirtyChange}: {
   const listing = useDomainResource(load, actions);
   const choices = useDomainResource(tools, actions, deferred);
   const [editor, setEditor] = useState(() => selection());
-  const {base, template, draft, dirty, modelText} = editor;
+  const {base, template, draft, dirty} = editor;
   useLayoutEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
-  const {busy, feedback, clear, run} = useEditorAction();
+  const {busy, feedback, clear, run} = useFormAction();
   const agents = listing.value?.agents ?? [];
   const source = base ?? template;
   const selected = agents.find(agent => agent.id === source?.id);
   const current = base && selected;
   const conflict = source !== null && selected?.revision !== source.revision;
   const clash = agents.find(agent => agent.id !== base?.id && agent.name === draft.name.trim());
-  const update = (changes: Partial<AgentDraft>) => setEditor({...editor, dirty: true, draft: {...draft, ...changes}});
-  function show(next: typeof editor) {
-    setEditor(next);
-    clear();
-  }
+  const update = (draft: typeof editor.draft) => setEditor({...editor, dirty: true, draft});
+  const field = textFields(draft, update);
   function choose(agent?: AgentRef, copy = false) {
     if (busy) return;
-    if (!agent) return show(selection());
+    if (!agent) {
+      clear();
+      return setEditor(selection());
+    }
     const ref = reference(agent);
-    return run(async () => show(selection(ref, await client().agentDefinitionDraft(target, ref), copy)));
+    return run(async () => setEditor(selection(ref, await client().agentDefinitionDraft(target, ref), copy)));
   }
   const save = (change: AgentChange) => run(async () => {
     const saved = await client().agentDefinitionEdit(target, change);
     if (!saved) return;
     listing.setValue(saved.listing);
     const row = saved.listing.agents.find(agent => agent.id === saved.selected);
-    show(row && saved.draft ? selection(reference(row), saved.draft) : selection());
+    setEditor(row && saved.draft ? selection(reference(row), saved.draft) : selection());
     return change.kind === 'delete' ? 'Agent deleted.' : change.kind === 'enabled'
       ? change.enabled ? 'Agent enabled.' : 'Agent disabled.' : 'Agent definition saved.';
   });
@@ -146,21 +147,21 @@ function Definitions({actions, session, projectToken, onDirtyChange}: {
       <form className="preferences-fields" onSubmit={submit(() => {
         if (conflict || !choices.value) return;
         void save({kind: 'save', base, template, replace: clash ? reference(clash) : null,
-          draft: {...draft, model: splitSelectors(modelText)}});
+          draft: {...draft, model: splitSelectors(draft.model)}});
       })}>
         <fieldset disabled={busy} className="preferences-fields">
           <VStack gap={2} className="models-fields">
-            <label>Name · required<input placeholder="e.g. reviewer" value={draft.name} required maxLength={64} onChange={event => update({name: event.currentTarget.value})} /></label>
-            <label>Description · required<input placeholder="When to use this agent" value={draft.description} required onChange={event => update({description: event.currentTarget.value})} /></label>
-            <ModelSelectors value={modelText} placeholder="OMP default, @role or provider/model" onChange={modelText => setEditor({...editor, modelText, dirty: true})} />
-            <label>Thinking level<select value={draft.thinking} onChange={event => update({thinking: event.currentTarget.value})}>
+            <label>Name · required<input placeholder="e.g. reviewer" required maxLength={64} {...field('name')} /></label>
+            <label>Description · required<input placeholder="When to use this agent" required {...field('description')} /></label>
+            <ModelSelectors placeholder="OMP default, @role or provider/model" {...field('model')} />
+            <label>Thinking level<select {...field('thinking')}>
               {defaultOptions(draft.thinking, choices.value?.thinking ?? [])}
             </select></label>
           </VStack>
-          <label>Prompt<textarea placeholder="Instructions for this agent" rows={5} value={draft.body} onChange={event => update({body: event.currentTarget.value})} /></label>
-          <Checks legend="Tools" choices={choices.value?.tools ?? []} values={draft.tools} onChange={values => update({tools: values})} />
+          <label>Prompt<textarea placeholder="Instructions for this agent" rows={5} {...field('body')} /></label>
+          <Checks legend="Tools" choices={choices.value?.tools ?? []} values={draft.tools} onChange={tools => update({...draft, tools})} />
           {choices.value?.toolNotice && <Text type="supporting">{choices.value.toolNotice}</Text>}
-          <Checks legend="Allowed subagents" choices={agents.map(agent => agent.name).filter(name => name !== draft.name.trim())} values={draft.spawns} onChange={values => update({spawns: values})} />
+          <Checks legend="Allowed subagents" choices={agents.map(agent => agent.name).filter(name => name !== draft.name.trim())} values={draft.spawns} onChange={spawns => update({...draft, spawns})} />
         </fieldset>
         <HStack className="models-actions" gap={2} width="100%" wrap="wrap" vAlign="center" hAlign="end">
           {current && !conflict && !dirty && <>

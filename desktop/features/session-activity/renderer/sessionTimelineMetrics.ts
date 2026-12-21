@@ -5,22 +5,31 @@ export type ActivityMetric =
   | {readonly coverage: 'unreported'; readonly value?: undefined}
   | {readonly coverage: 'observed' | 'partial'; readonly value: number};
 
-interface TokenMetrics {
-  tokens: ActivityMetric;
-  inputTokens: ActivityMetric;
-  outputTokens: ActivityMetric;
-  cacheReadTokens: ActivityMetric;
-  cacheWriteTokens: ActivityMetric;
+function metric<Key extends string>(key: Key, label: string, comparisonLabel = label) {
+  return {key, label, comparisonLabel, duration: key === 'wallMs' || key === 'stepMs'};
 }
 
-export interface ActivityMetrics extends TokenMetrics {
-  wallMs: ActivityMetric;
-  stepMs: ActivityMetric;
-  turns: ActivityMetric;
-  calls: ActivityMetric;
-  failures: ActivityMetric;
-  compactions: ActivityMetric;
-}
+export const tokenFields = [
+  {field: 'total', ...metric('tokens', 'Parent model tokens', 'Parent tokens')},
+  {field: 'input', ...metric('inputTokens', 'Input tokens')},
+  {field: 'output', ...metric('outputTokens', 'Output tokens')},
+  {field: 'cacheRead', ...metric('cacheReadTokens', 'Cache read tokens', 'Cache read')},
+  {field: 'cacheWrite', ...metric('cacheWriteTokens', 'Cache write tokens', 'Cache write')},
+] as const;
+
+export const activityMetrics = [
+  metric('wallMs', 'Elapsed wall time', 'Wall time'),
+  metric('stepMs', 'Summed step time'),
+  metric('turns', 'Turns'),
+  metric('calls', 'Tool calls'),
+  metric('failures', 'Tool call failures', 'Failed calls'),
+  metric('compactions', 'Compactions'),
+  ...tokenFields,
+] as const;
+
+type TokenField = (typeof tokenFields)[number]['field'];
+type TokenMetrics = Record<(typeof tokenFields)[number]['key'], ActivityMetric>;
+export type ActivityMetrics = Record<(typeof activityMetrics)[number]['key'], ActivityMetric>;
 
 export interface ActivitySummary {
   harness: string;
@@ -49,11 +58,6 @@ function openTurn(row: ActivityRow) {
 }
 
 type Usage = NonNullable<ActivityRow['usage']>;
-type TokenField = (typeof tokenFields)[number];
-const tokenFields = ['total', 'input', 'output', 'cacheRead', 'cacheWrite'] as const;
-const metricForField = {
-  total: 'tokens', input: 'inputTokens', output: 'outputTokens', cacheRead: 'cacheReadTokens', cacheWrite: 'cacheWriteTokens',
-} as const;
 const emptyTokens: TokenMetrics = {
   tokens: unreported, inputTokens: unreported, outputTokens: unreported, cacheReadTokens: unreported, cacheWriteTokens: unreported,
 };
@@ -74,35 +78,32 @@ function addCounter(total: UsageTotals, field: TokenField, value: number, comple
 function addReading(total: UsageTotals, usage: Usage | undefined) {
   total.units++;
   if (!usage) return;
-  for (const field of tokenFields) {
+  for (const {field} of tokenFields) {
     const value = usage[field];
     if (value !== undefined) addCounter(total, field, value, true);
   }
 }
 
-function tokenMetrics(total: UsageTotals | undefined): TokenMetrics {
+function tokenMetrics(total: UsageTotals | undefined, session?: UsageTotals): TokenMetrics {
   if (!total) return emptyTokens;
   const result = {...emptyTokens};
-  for (const field of tokenFields) {
+  for (const {field, key} of tokenFields) {
     const count = total.counts[field];
-    if (count) result[metricForField[field]] = count.complete === total.units
-      ? recorded(count.value) : {coverage: 'partial', value: count.value};
+    if (!count) continue;
+    const complete = count.complete === total.units;
+    result[key] = complete ? recorded(count.value) : {coverage: 'partial', value: count.value};
+    if (session) addCounter(session, field, count.value, complete);
   }
   return result;
 }
 
-interface Scope {
+const scopeCounters = ['steps', 'timedSteps', 'stepMs', 'calls', 'callOutcomes', 'failures', 'compactions'] as const;
+
+type Scope = Record<(typeof scopeCounters)[number], number> & {
   turn?: ActivityRow;
-  steps: number;
-  timedSteps: number;
-  stepMs: number;
-  calls: number;
-  callOutcomes: number;
-  failures: number;
-  compactions: number;
   usage?: UsageTotals;
   groups?: Map<string, ActivityRow>;
-}
+};
 
 function scope(turn?: ActivityRow): Scope {
   return {turn, steps: 0, timedSteps: 0, stepMs: 0, calls: 0, callOutcomes: 0, failures: 0, compactions: 0};
@@ -143,15 +144,8 @@ function tokensForScope(scope: Scope, session: UsageTotals): TokenMetrics {
   for (const row of scope.groups?.values() ?? []) addReading(scope.usage ??= usageTotals(), row.usage);
   if (scope.turn?.usage) addReading(scope.usage ??= usageTotals(), scope.turn.usage);
   if (scope.usage && scope.turn && openTurn(scope.turn)) scope.usage.units++;
-  const metrics = tokenMetrics(scope.usage);
-  if (scope.turn || scope.usage) {
-    session.units++;
-    for (const field of tokenFields) {
-      const metric = metrics[metricForField[field]];
-      if (metric.value !== undefined) addCounter(session, field, metric.value, metric.coverage === 'observed');
-    }
-  }
-  return metrics;
+  if (scope.turn || scope.usage) session.units++;
+  return tokenMetrics(scope.usage, session);
 }
 
 const harnessAccounting: Partial<Record<string, {comparableTokens?: true}>> = {
@@ -209,13 +203,7 @@ export function summarizeActivity(rows: readonly ActivityRow[], harness: string)
       wallMs = recorded(row.ended - row.started);
     }
     turns.set(id, scopeMetrics(group, harness, 1, wallMs, tokensForScope(group, sessionUsage)));
-    unattached.steps += group.steps;
-    unattached.timedSteps += group.timedSteps;
-    unattached.stepMs += group.stepMs;
-    unattached.calls += group.calls;
-    unattached.callOutcomes += group.callOutcomes;
-    unattached.failures += group.failures;
-    unattached.compactions += group.compactions;
+    for (const counter of scopeCounters) unattached[counter] += group[counter];
   }
   return {
     harness, turns,

@@ -33,45 +33,6 @@ export function filterModels(models: readonly ModelPickerOptionPlan[], query: st
   return {filteredModels, noMatches: Boolean(term) && !filteredModels.some(item => !item.isAction)};
 }
 
-interface ModelControlPlan {
-  effectiveModel: string | null;
-  activeBrand: ModelBrand | null;
-  inheritedModel: string | undefined;
-  modelDefault: string;
-  manualLabel: string;
-  manualModel: boolean;
-  hasModels: boolean;
-  hasSearch: boolean;
-  options: ModelPickerOptionPlan[];
-  displayLabels: Map<string, string>;
-}
-
-const BRAND_LABELS: Record<ModelBrand, string> = {
-  anthropic: 'Anthropic',
-  openai: 'OpenAI',
-  google: 'Google',
-  mistral: 'Mistral',
-};
-
-const FIRST_PARTY_PROVIDER_BRANDS: Record<string, ModelBrand> = {
-  anthropic: 'anthropic',
-  claude: 'anthropic',
-  'claude-code': 'anthropic',
-  openai: 'openai',
-  'openai-codex': 'openai',
-  'azure-openai': 'openai',
-  'azure-openai-responses': 'openai',
-  codex: 'openai',
-  google: 'google',
-  'google-ai': 'google',
-  'google-gemini': 'google',
-  'google-gemini-cli': 'google',
-  gemini: 'google',
-  'gemini-cli': 'google',
-  mistral: 'mistral',
-  mistralai: 'mistral',
-};
-
 const UPSTREAM_VENDOR_BRANDS: Record<string, ModelBrand> = {
   anthropic: 'anthropic',
   claude: 'anthropic',
@@ -80,6 +41,19 @@ const UPSTREAM_VENDOR_BRANDS: Record<string, ModelBrand> = {
   gemini: 'google',
   mistral: 'mistral',
   mistralai: 'mistral',
+};
+
+const FIRST_PARTY_PROVIDER_BRANDS: Record<string, ModelBrand> = {
+  ...UPSTREAM_VENDOR_BRANDS,
+  'claude-code': 'anthropic',
+  'openai-codex': 'openai',
+  'azure-openai': 'openai',
+  'azure-openai-responses': 'openai',
+  codex: 'openai',
+  'google-ai': 'google',
+  'google-gemini': 'google',
+  'google-gemini-cli': 'google',
+  'gemini-cli': 'google',
 };
 
 const KNOWN_PROVIDERS: Record<string, string> = {
@@ -157,56 +131,33 @@ export function humanizeProvider(provider: string): string {
   return Object.hasOwn(KNOWN_PROVIDERS, key) ? KNOWN_PROVIDERS[key] : provider;
 }
 
-function familyBrand(modelId: string): ModelBrand | null {
-  const normalized = modelId.toLowerCase();
-  if (CLAUDE_FAMILY.test(normalized)) return 'anthropic';
-  if (OPENAI_FAMILY.test(normalized)) return 'openai';
-  if (GOOGLE_FAMILY.test(normalized)) return 'google';
-  if (MISTRAL_FAMILY.test(normalized)) return 'mistral';
-  return null;
-}
-
-export function resolveModelBrand(id: string, harness?: string | null): ModelBrand | null {
-  const trimmed = id.trim();
-  if (!trimmed) return null;
-  const {provider, modelPath, upstreamVendor, leafId} = parseModelId(trimmed);
-
+function modelBrand({provider, modelPath, upstreamVendor, leafId}: ParsedModelId, harness?: string | null): ModelBrand | null {
   if (provider !== null) {
     const key = provider.toLowerCase();
     if (Object.hasOwn(FIRST_PARTY_PROVIDER_BRANDS, key)) return FIRST_PARTY_PROVIDER_BRANDS[key];
 
-    if (upstreamVendor !== null) {
-      const key = upstreamVendor.toLowerCase();
-      return Object.hasOwn(UPSTREAM_VENDOR_BRANDS, key) ? UPSTREAM_VENDOR_BRANDS[key] : null;
-    }
-
-    const dottedVendor = modelPath.toLowerCase().match(DOTTED_VENDOR_PREFIX)?.[1];
-    if (dottedVendor && dottedVendor in UPSTREAM_VENDOR_BRANDS) {
-      return UPSTREAM_VENDOR_BRANDS[dottedVendor];
-    }
-
-    return familyBrand(leafId);
+    const vendor = upstreamVendor?.toLowerCase() ?? modelPath.toLowerCase().match(DOTTED_VENDOR_PREFIX)?.[1];
+    if (vendor) return Object.hasOwn(UPSTREAM_VENDOR_BRANDS, vendor) ? UPSTREAM_VENDOR_BRANDS[vendor] : null;
   }
 
-  const family = familyBrand(leafId);
-  if (family) return family;
-
-  if (harness === 'claude-code' && CLAUDE_CODE_BARE_ALIASES.test(leafId.toLowerCase())) {
-    return 'anthropic';
-  }
-
+  const normalized = leafId.toLowerCase();
+  if (CLAUDE_FAMILY.test(normalized)) return 'anthropic';
+  if (OPENAI_FAMILY.test(normalized)) return 'openai';
+  if (GOOGLE_FAMILY.test(normalized)) return 'google';
+  if (MISTRAL_FAMILY.test(normalized)) return 'mistral';
+  if (!provider && harness === 'claude-code' && CLAUDE_CODE_BARE_ALIASES.test(normalized)) return 'anthropic';
   return null;
 }
 
+export function resolveModelBrand(id: string, harness?: string | null): ModelBrand | null {
+  return modelBrand(parseModelId(id.trim()), harness);
+}
+
 export function resolveModelIdentity(id: string, harness?: string | null): ModelIdentity {
-  const trimmed = id.trim();
-  if (!trimmed) return {brand: null, provider: null, providerLabel: undefined};
-  const {provider} = parseModelId(trimmed);
-  const brand = resolveModelBrand(trimmed, harness);
-  const providerLabel = provider !== null
-    ? humanizeProvider(provider)
-    : brand !== null ? BRAND_LABELS[brand] : undefined;
-  return {brand, provider, providerLabel};
+  const parsed = parseModelId(id.trim());
+  const brand = modelBrand(parsed, harness);
+  const source = parsed.provider ?? brand;
+  return {brand, provider: parsed.provider, providerLabel: source ? humanizeProvider(source) : undefined};
 }
 
 function modelSearchLabel(displayName: string, id: string, providerLabel?: string): string {
@@ -242,35 +193,27 @@ export function buildModelControlPlan({
   hasReset: boolean;
   emptyChoice: string;
   resetChoice: string;
-}): ModelControlPlan {
+}) {
   const model = isDraft ? draft?.model : state.model;
   const role = isDraft ? draft?.role : state.role;
   const roleModel = isDraft && role && Object.hasOwn(state.roleModels, role) ? state.roleModels[role].model : null;
   const effectiveModel = model ?? (role ? roleModel : state.model);
   const activeBrand = effectiveModel ? resolveModelBrand(effectiveModel, state.harness) : null;
 
-  const options: ModelPickerOptionPlan[] = state.models.map(({id, name}) => {
-    const displayLabel = name || id;
-    const identity = resolveModelIdentity(id, state.harness);
+  function option(value: string, displayLabel = value, modelId: string | null = value): ModelPickerOptionPlan {
+    const identity = modelId ? resolveModelIdentity(modelId, state.harness) : undefined;
     return {
-      value: id,
+      value,
       displayLabel,
-      description: identity.providerLabel,
-      brand: identity.brand,
-      searchLabel: modelSearchLabel(displayLabel, id, identity.providerLabel),
+      description: identity?.providerLabel,
+      brand: identity?.brand ?? null,
+      searchLabel: modelId ? modelSearchLabel(displayLabel, modelId, identity?.providerLabel) : displayLabel,
     };
-  });
-
-  if (model && !options.some(option => option.value === model)) {
-    const identity = resolveModelIdentity(model, state.harness);
-    options.unshift({
-      value: model,
-      displayLabel: model,
-      description: identity.providerLabel,
-      brand: identity.brand,
-      searchLabel: modelSearchLabel(model, model, identity.providerLabel),
-    });
   }
+
+  const options = state.models.map(({id, name}) => option(id, name || id));
+  if (model && !options.some(item => item.value === model)) options.unshift(option(model));
+  const hasModels = options.length > 0;
 
   const inheritedModel = state.model && isDraft && !role
     ? options.find(option => option.value === state.model)?.displayLabel ?? state.model
@@ -280,31 +223,13 @@ export function buildModelControlPlan({
     : isDraft && role ? `From role ${role}${roleModel ? ` (${modelDisplayName(roleModel, state.models)})` : ''}` : 'Harness default';
 
   if (isDraft || !model) {
-    const inheritedIdentity = inheritedModel && state.model
-      ? resolveModelIdentity(state.model, state.harness)
-      : undefined;
-    options.unshift({
-      value: emptyChoice,
-      displayLabel: modelDefault,
-      description: undefined,
-      brand: inheritedIdentity?.brand ?? null,
-      searchLabel: inheritedModel && state.model
-        ? modelSearchLabel(modelDefault, state.model, inheritedIdentity?.providerLabel)
-        : modelDefault,
-    });
+    const inherited = option(emptyChoice, modelDefault, inheritedModel ? state.model : null);
+    options.unshift({...inherited, description: undefined});
   }
 
-  const hasModels = options.length > (isDraft || !model ? 1 : 0);
   const manualModel = Boolean(state.modelUnavailable && !state.bound);
   if (hasReset && !manualModel) {
-    options.push({
-      value: resetChoice,
-      displayLabel: 'Undo change',
-      description: undefined,
-      brand: null,
-      searchLabel: 'Undo change',
-      isAction: true,
-    });
+    options.push({...option(resetChoice, 'Undo change', null), isAction: true});
   }
 
   const displayLabels = new Map(options.map(option => [option.value, option.displayLabel]));

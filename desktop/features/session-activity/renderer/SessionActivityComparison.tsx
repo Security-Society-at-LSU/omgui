@@ -5,12 +5,12 @@ import {Selector, type SelectorOptionData} from '@astryxdesign/core/Selector';
 import {Text} from '@astryxdesign/core/Text';
 import {formatTimelineDuration} from './sessionActivityModel';
 import {
+  activityMetrics,
   compareActivityMetric,
   resolveComparisonSessions,
   summarizeActivity,
   type ActivityComparisonSelection,
   type ActivityComparisonSession,
-  type ActivityMetrics,
   type ActivitySummary,
 } from './sessionTimelineMetrics';
 import {useSessionTimeline} from './useSessionTimeline';
@@ -28,12 +28,6 @@ const percentFormat = new Intl.NumberFormat(undefined, {style: 'percent', maximu
 const harnessNames: Partial<Record<string, string>> = {
   'claude-code': 'Claude Code', codex: 'Codex', opencode: 'OpenCode', acp: 'ACP', antigravity: 'Antigravity',
 };
-const comparisonMetrics: readonly [keyof ActivityMetrics, string][] = [
-  ['wallMs', 'Wall time'], ['stepMs', 'Summed step time'], ['turns', 'Turns'], ['calls', 'Tool calls'],
-  ['failures', 'Failed calls'], ['compactions', 'Compactions'], ['tokens', 'Parent tokens'],
-  ['inputTokens', 'Input tokens'], ['outputTokens', 'Output tokens'], ['cacheReadTokens', 'Cache read'],
-  ['cacheWriteTokens', 'Cache write'],
-];
 
 function useComparisonTimeline(session: ActivityComparisonSession | undefined, enabled: boolean) {
   const id = session?.id;
@@ -49,14 +43,16 @@ function useComparisonTimeline(session: ActivityComparisonSession | undefined, e
   return {summary, error: error ?? blockedError, retry: () => setBlocked(undefined)};
 }
 
-function MetricValue({metricKey, summary, baseline}: {
-  metricKey: keyof ActivityMetrics; summary: ActivitySummary; baseline?: ActivitySummary;
+function MetricValue({definition, summary, baseline}: {
+  definition: (typeof activityMetrics)[number];
+  summary: ActivitySummary;
+  baseline?: ActivitySummary;
 }) {
-  const metric = summary.session[metricKey];
+  const metric = summary.session[definition.key];
   if (metric.value === undefined) return <Text color="secondary" aria-label="Not reported">—</Text>;
-  const value = metricKey === 'wallMs' || metricKey === 'stepMs'
+  const value = definition.duration
     ? formatTimelineDuration(metric.value) : numberFormat.format(metric.value);
-  const comparison = baseline && compareActivityMetric(metricKey, summary, baseline);
+  const comparison = baseline && compareActivityMetric(definition.key, summary, baseline);
   const delta = metric.coverage === 'partial' ? 'Partial'
     : comparison?.kind === 'delta' ? percentFormat.format(comparison.percent / 100)
       : comparison?.kind === 'accounting' ? 'Not comparable'
@@ -152,13 +148,13 @@ export function SessionActivityComparison({sessionId, sessions, onOpenTimeline}:
             </th>;
           })}
         </tr></thead>
-        <tbody>{comparisonMetrics.map(([key, label]) => <tr key={key} data-metric={key}>
-          <th scope="row"><Text>{label}</Text></th>
+        <tbody>{activityMetrics.map(metric => <tr key={metric.key} data-metric={metric.key}>
+          <th scope="row"><Text>{metric.comparisonLabel}</Text></th>
           {columns.map(slot => {
             const {summary} = timelines[slot];
             const isBaseline = baselineId === selection[slot];
             return <td key={slot} data-slot={slot} data-baseline={isBaseline}>
-              {summary && <MetricValue metricKey={key} summary={summary} baseline={isBaseline ? undefined : baseline} />}
+              {summary && <MetricValue definition={metric} summary={summary} baseline={isBaseline ? undefined : baseline} />}
             </td>;
           })}
         </tr>)}</tbody>

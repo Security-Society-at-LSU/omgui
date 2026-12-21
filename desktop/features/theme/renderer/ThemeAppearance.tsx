@@ -17,7 +17,7 @@ import {availableThemeId, contrastRatio, dependentThemes, isUserTheme, keyGroups
 
 type Apply = (edit: ThemeEdit, message?: string) => Promise<boolean>;
 type Choice = ThemeSnapshot['choices'][number];
-const options = (values: Iterable<string>) => Array.from(values, value => ({value, label: value}));
+type ThemeControls = {snapshot: ThemeSnapshot; busy: boolean; apply: Apply};
 const thoughtStreams: Record<ThoughtStreamMode, {label: string; description: string}> = {
   omgui: {label: 'Native omgui', description: 'Group past activity and open the latest tool call.'},
   omp: {label: 'Show everything', description: 'Expand every tool call and show full thoughts as they arrive.'},
@@ -29,7 +29,7 @@ const thoughtStreamOptions = [
   ...Object.entries(thoughtStreams).map(([value, {label}]) => ({value, label})),
 ];
 
-function ValueEditor({snapshot, token, busy, apply}: {snapshot: ThemeSnapshot; token: string; busy: boolean; apply: Apply}) {
+function ValueEditor({snapshot, token, busy, apply}: ThemeControls & {token: string}) {
   const override = snapshot.overrides[token];
   const resolved = snapshot.values[token];
   const source = snapshot.sources[token];
@@ -38,10 +38,12 @@ function ValueEditor({snapshot, token, busy, apply}: {snapshot: ThemeSnapshot; t
   const editable = token !== 'window.ground.image';
   const candidate = input.trim();
   const canApply = editable && !busy && !!candidate && draft !== undefined && candidate !== override;
+  const saveOverride = async (value: string | null) => {
+    const message = value === null ? 'Override reset.' : 'Override applied.';
+    if (await apply({kind: 'override', key: token, value}, message)) setDraft(undefined);
+  };
   const submit = () => {
-    if (canApply) void apply({kind: 'override', key: token, value: candidate}, 'Override applied.').then(ok => {
-      if (ok) setDraft(undefined);
-    });
+    if (canApply) void saveOverride(candidate);
   };
   return <VStack gap={2}>
     <VStack as="dl" gap={1} style={{margin: 0, overflowWrap: 'anywhere'}}>
@@ -64,15 +66,13 @@ function ValueEditor({snapshot, token, busy, apply}: {snapshot: ThemeSnapshot; t
       <HStack gap={2} wrap="wrap">
         <Button size="sm" label="Apply override" variant="primary" isDisabled={!canApply} onClick={submit} />
         <Button size="sm" label="Reset override" variant="ghost" isDisabled={busy || override === undefined}
-          onClick={() => void apply({kind: 'override', key: token, value: null}, 'Override reset.').then(ok => {
-            if (ok) setDraft(undefined);
-          })} />
+          onClick={() => void saveOverride(null)} />
       </HStack>
     </> : <Text type="supporting">Ground images must be installed in a theme folder.</Text>}
   </VStack>;
 }
 
-function ThoughtStreamControl({snapshot, busy, apply}: {snapshot: ThemeSnapshot; busy: boolean; apply: Apply}) {
+function ThoughtStreamControl({snapshot, busy, apply}: ThemeControls) {
   const selected = snapshot.overrides[thoughtStreamKey] ?? 'theme';
   const {label, description} = thoughtStreams[thoughtStreamMode(snapshot.values)];
   return <VStack gap={1}>
@@ -87,51 +87,50 @@ function ThoughtStreamControl({snapshot, busy, apply}: {snapshot: ThemeSnapshot;
   </VStack>;
 }
 
-function ThemeInspector({snapshot, busy, apply}: {snapshot: ThemeSnapshot; busy: boolean; apply: Apply}) {
-  const groups = useMemo(() => keyGroups(snapshot.values, snapshot.overrides), [snapshot.values, snapshot.overrides]);
+function useInspectorSelection(keys: string[], initial: string, overrides?: ThemeSnapshot['overrides']) {
+  const [selected, onChange] = useState(initial);
+  const value = keys.includes(selected) ? selected : keys[0];
+  const options = overrides
+    ? keys.map(key => Object.hasOwn(overrides, key) ? {value: key, label: `${key} (overridden)`} : key)
+    : keys;
+  return {options, value, onChange, width: '100%', size: 'sm'} as const;
+}
+
+function ThemeInspector(controls: ThemeControls) {
+  const {values, overrides} = controls.snapshot;
+  const groups = useMemo(() => keyGroups(values, overrides), [values, overrides]);
   const [mode, setMode] = useState<'tokens' | 'recipes'>('tokens');
-  const [category, setCategory] = useState('color');
-  const [part, setPart] = useState('style.button.primary');
-  const [state, setState] = useState<string>('base');
-  const [token, setToken] = useState('color.accent');
-  const chosenPart = groups.recipes.has(part) ? part : groups.recipes.keys().next().value;
-  const chosenCategory = groups.tokens.has(category) ? category : groups.tokens.keys().next().value;
-  const states = chosenPart === 'style.sidebar.list' ? ['base'] : recipeStates;
-  const chosenState = states.some(value => value === state) ? state : 'base';
+  const category = useInspectorSelection([...groups.tokens.keys()], 'color');
+  const part = useInspectorSelection([...groups.recipes.keys()], 'style.button.primary');
+  const state = useInspectorSelection(part.value === 'style.sidebar.list' ? ['base'] : [...recipeStates], 'base');
   const fields = mode === 'recipes'
-    ? chosenPart ? recipeKeys(chosenPart, chosenState, groups.recipes.get(chosenPart) ?? []) : []
-    : chosenCategory ? groups.tokens.get(chosenCategory) ?? [] : [];
-  const selectedKey = fields.includes(token) ? token : fields[0];
+    ? part.value ? recipeKeys(part.value, state.value, groups.recipes.get(part.value) ?? []) : []
+    : category.value ? groups.tokens.get(category.value) ?? [] : [];
+  const field = useInspectorSelection(fields, 'color.accent', overrides);
   return <Collapsible defaultIsOpen={false} trigger="Theme inspector and overrides">
     <VStack gap={3}>
       <Text type="supporting">Inspect resolved values and their sources. Overrides apply only to the current profile. Use numbers without units, colors such as #9cc4ff or accent@0.5, or the theme’s named values.</Text>
       <TileTabs label="Value type" value={mode} onChange={setMode}
         options={[{value: 'tokens', label: 'Tokens'}, {value: 'recipes', label: 'Recipes'}]} />
-      {mode === 'tokens' ? <Selector size="sm" label="Token group" width="100%" value={chosenCategory}
-        options={options(groups.tokens.keys())} onChange={value => setCategory(value ?? 'color')} />
-        : <>
-          <Selector size="sm" label="Component and part" width="100%" value={chosenPart}
-            options={options(groups.recipes.keys())} onChange={value => setPart(value ?? 'style.button.primary')} />
-          <Selector size="sm" label="Recipe state" width="100%" value={chosenState}
-            options={options(states)} onChange={value => setState(value ?? 'base')} />
-        </>}
-      {selectedKey && <>
-        <Selector size="sm" label={mode === 'tokens' ? 'Token' : 'Recipe field'} width="100%" value={selectedKey}
-          options={fields.map(value => ({value, label: `${value}${Object.hasOwn(snapshot.overrides, value) ? ' (overridden)' : ''}`}))}
-          onChange={value => setToken(value ?? '')} />
-        <ValueEditor key={selectedKey} token={selectedKey} snapshot={snapshot} busy={busy} apply={apply} />
+      {mode === 'tokens' ? <Selector label="Token group" {...category} /> : <>
+        <Selector label="Component and part" {...part} />
+        <Selector label="Recipe state" {...state} />
+      </>}
+      {field.value && <>
+        <Selector label={mode === 'tokens' ? 'Token' : 'Recipe field'} {...field} />
+        <ValueEditor key={field.value} token={field.value} {...controls} />
       </>}
     </VStack>
   </Collapsible>;
 }
 
 const sampleTabs = ['Chat', 'Terminal', 'Files', 'Changes'];
-const sampleSessions = ['Accessibility review', 'Release notes', 'Research'];
 const sampleMessages: Record<string, string> = {
   'Accessibility review': 'The accessibility review is ready for a second look.',
   'Release notes': 'Updated the release notes to include the new theme controls.',
   'Research': 'Compare the results before choosing a final design.',
 };
+const sampleSessions = Object.keys(sampleMessages);
 const contrastPairs = [['text', 'ground'], ['text.2', 'side'], ['text.3', 'card'], ['on.accent', 'accent'],
   ['on.warn.fill', 'warn.fill'], ['on.danger.fill', 'danger.fill']];
 
@@ -158,13 +157,13 @@ function ThemeGallery({values}: {values: ThemeSnapshot['values']}) {
       <HStack gap={2} width="100%" maxWidth={narrow ? '22.5rem' : undefined} wrap="wrap">
         <VStack as="section" padding={3} data-omgui-recipe="container.side" aria-label="Sample sessions"
           style={{flex: narrow ? '1 1 100%' : '1 1 11rem', minInlineSize: 0}}>
-          <Selector label="Sample session" width="100%" options={options(sampleSessions)} value={session}
+          <Selector label="Sample session" width="100%" options={sampleSessions} value={session}
             onChange={value => {if (value) {setSession(value); setMessage(undefined); setDeleting(false);}}} />
         </VStack>
         <VStack as="section" gap={2} padding={3} data-omgui-recipe="container.card" aria-label="Sample session content"
           style={{flex: narrow ? '1 1 100%' : '2 1 19rem', minInlineSize: 0, fontSize: bodySize, overflowWrap: 'anywhere'}}>
           <VStack as="h4" style={{fontSize: headingSize}}><Text type="inherit" weight="semibold">{session}</Text></VStack>
-          <Selector label="Sample view" width="100%" value={tab} options={options(sampleTabs)} onChange={value => {if (value) setTab(value);}} />
+          <Selector label="Sample view" width="100%" value={tab} options={sampleTabs} onChange={setTab} />
           {tab === 'Chat' ? <>
             <VStack padding={3} data-omgui-recipe="container.raised" style={{whiteSpace: 'pre-wrap'}}>
               <Text as="p" type="inherit">{sample || 'No sample message. Send another sample to restore the preview.'}</Text>
@@ -206,7 +205,7 @@ function ThemeGallery({values}: {values: ThemeSnapshot['values']}) {
   </Collapsible>;
 }
 
-function ThemeFiles({snapshot, busy, apply}: {snapshot: ThemeSnapshot; busy: boolean; apply: Apply}) {
+function ThemeFiles({snapshot, busy, apply}: ThemeControls) {
   const [name, setName] = useState('');
   const [includeSizing, setIncludeSizing] = useState(true);
   const [parent, setParent] = useState<string>();

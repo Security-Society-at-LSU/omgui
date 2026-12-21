@@ -12,7 +12,7 @@ type Edge = DetailedJamRun['edges'][number];
 type Point = {x: number; y: number};
 type Box = Point & {width: number; height: number};
 type Route = Draft & {
-  direct: boolean; path: string; labelX: number; labelY: number; bounds: Box;
+  path: string; labelX: number; labelY: number; bounds: Box;
 };
 
 export type GraphLayout = {
@@ -25,7 +25,7 @@ export type GraphLayout = {
 
 type Link = {index: number; from: number; to: number};
 type Draft = Link & {
-  back: boolean; text: string; label: string; labelWidth: number;
+  direct: boolean; back: boolean; text: string; label: string; labelWidth: number;
   start: Point; end: Point; railStart: number; railEnd: number; laneY: number;
 };
 
@@ -123,15 +123,15 @@ function detour({start, end, railStart: a, railEnd: b, laneY: y}: Draft) {
   return `M${start.x},${start.y} H${a - ax * r} Q${a},${start.y} ${a},${start.y + ay * r} V${y - ay * r} Q${a},${y} ${a + bx * r},${y} H${b - bx * r} Q${b},${y} ${b},${y + by * r} V${end.y - by * r} Q${b},${end.y} ${b + cx * r},${end.y} H${end.x}`;
 }
 
-function drawRoute(draft: Draft, direct: boolean): Route {
-  const {start, end, railStart, railEnd, laneY: labelY, labelWidth} = draft;
+function drawRoute(draft: Draft): Route {
+  const {direct, start, end, railStart, railEnd, laneY: labelY, labelWidth} = draft;
   const a = direct ? start.x : railStart, b = direct ? end.x : railEnd;
   const labelX = (a + b) / 2;
   const x = Math.min(start.x, end.x, a, b, labelX - labelWidth / 2);
   const y = Math.min(start.y, end.y, labelY - 11);
   const right = Math.max(start.x, end.x, a, b, labelX + labelWidth / 2);
   const bottom = Math.max(start.y, end.y, labelY + 11);
-  return {...draft, direct, labelX, labelY, bounds: {x, y, width: right - x, height: bottom - y},
+  return {...draft, labelX, labelY, bounds: {x, y, width: right - x, height: bottom - y},
     path: direct ? curve(start, end, labelX, labelY, labelWidth) : detour(draft)};
 }
 
@@ -216,24 +216,20 @@ export function layoutJamGraph(nodes: readonly Pick<JamNode, 'id'>[], edges: rea
     const text = edgeCaption(edges[link.index]);
     const label = text.length > 23 ? `${text.slice(0, 22)}…` : text;
     const labelWidth = label ? Math.ceil(label.length * 7.25) + 12 : 0;
-    const item: Draft = {...link, back: distance <= 0, text, label, labelWidth,
+    const item: Draft = {...link, direct: distance === 1, back: distance <= 0, text, label, labelWidth,
       start: {x: 0, y: 0}, end: {x: 0, y: 0}, railStart: 0, railEnd: 0, laneY: 0};
-    if (distance < 0) {
-      leftPorts[link.from].push(item);
-      rightPorts[link.to].push(item);
-      leftRails[from]++;
-      rightRails[to]++;
+    const left = distance < 0 ? link.to : link.from;
+    const right = distance < 0 ? link.from : link.to;
+    rightPorts[left].push(item);
+    leftPorts[right].push(item);
+    if (item.direct) {
+      nearby[from].push(item);
     } else {
-      rightPorts[link.from].push(item);
-      leftPorts[link.to].push(item);
-      if (distance !== 1) {
-        rightRails[from]++;
-        leftRails[to]++;
-      }
+      rightRails[rank[left]]++;
+      leftRails[rank[right]]++;
+      if (item.back) returns.push(item);
+      else bypasses.push(item);
     }
-    if (distance === 1) nearby[from].push(item);
-    else if (distance <= 0) returns.push(item);
-    else bypasses.push(item);
     if (Math.abs(distance) === 1) {
       const gap = Math.min(from, to);
       labelWidths[gap] = Math.max(labelWidths[gap], labelWidth);
@@ -266,7 +262,7 @@ export function layoutJamGraph(nodes: readonly Pick<JamNode, 'id'>[], edges: rea
         const p = start ? link.start : link.end;
         p.x = node.x + (side > 0 ? NODE_WIDTH : 0);
         p.y = node.y + NODE_HEIGHT / 2 + (j - (ports.length - 1) / 2) * step;
-        if (rank[link.to] - rank[link.from] !== 1) {
+        if (!link.direct) {
           const x = p.x + side * (RAIL_INSET + RAIL_PITCH * rail[layer]++);
           if (start) link.railStart = x;
           else link.railEnd = x;
@@ -286,7 +282,7 @@ export function layoutJamGraph(nodes: readonly Pick<JamNode, 'id'>[], edges: rea
   routeOutside(returns, top, -1);
   routeOutside(bypasses, bottom, 1);
 
-  return graphWithRoutes(placed, drafts.map(draft => drawRoute(draft, rank[draft.to] - rank[draft.from] === 1)));
+  return graphWithRoutes(placed, drafts.map(drawRoute));
 }
 
 export function positionJamGraph(layout: GraphLayout, positionAt: (index: number) => Point | undefined): GraphLayout {
@@ -313,12 +309,11 @@ export function positionJamGraph(layout: GraphLayout, positionAt: (index: number
       if (route.direct) {
         const offset = route.labelY - (route.start.y + route.end.y) / 2;
         laneY = (offset < 0 ? Math.min(from.y, to.y) - 26 : Math.max(from.y, to.y) + NODE_HEIGHT + 26) + offset;
-      } else if (route.back) {
-        laneY = route.labelY + Math.min(from.y, to.y) - Math.min(beforeFrom.y, beforeTo.y);
       } else {
-        laneY = route.labelY + Math.max(from.y, to.y) - Math.max(beforeFrom.y, beforeTo.y);
+        const outerY = route.back ? Math.min : Math.max;
+        laneY = route.labelY + outerY(from.y, to.y) - outerY(beforeFrom.y, beforeTo.y);
       }
     }
-    return drawRoute({...route, start, end, laneY, railStart: start.x + side * a, railEnd: end.x - side * b}, direct);
+    return drawRoute({...route, direct, start, end, laneY, railStart: start.x + side * a, railEnd: end.x - side * b});
   }));
 }

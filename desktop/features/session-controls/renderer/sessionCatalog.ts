@@ -34,44 +34,27 @@ export function createSessionCatalogWatch(stamp: () => Promise<string>,
   function publish() {
     for (const listener of listeners.keys()) listener(error);
   }
-  async function check() {
-    if (pending) return;
-    const request = pending = stamp();
-    try {
-      const next = await request;
-      if (pending !== request || next === revision && !error) return;
-      revision = next;
-      error = '';
-      publish();
-    } catch (cause) {
-      if (pending !== request || error) return;
-      error = `Cannot watch model settings. ${modelErrorText(cause)}`;
-      publish();
-    } finally {
-      if (pending === request) pending = undefined;
-    }
-  }
-  async function refreshProject() {
+  async function check(force = false) {
+    if (force) pending = undefined;
+    else if (pending) return;
     let request: Promise<string> | undefined;
     try {
       request = pending = stamp();
       const next = await request;
-      if (pending !== request) return;
-      pending = undefined;
+      if (pending !== request || (!force && next === revision && !error)) return;
       revision = next;
       error = '';
-      publish();
     } catch (cause) {
-      if (request !== undefined && pending !== request) return;
-      pending = undefined;
+      if (pending !== request || (!force && error)) return;
       error = `Cannot watch model settings. ${modelErrorText(cause)}`;
-      publish();
+    } finally {
+      if (pending === request) pending = undefined;
     }
+    publish();
   }
   function refresh(savedStamp?: string) {
     if (projectScoped) {
-      pending = undefined;
-      void refreshProject();
+      void check(true);
       return;
     }
     if (savedStamp !== undefined) {

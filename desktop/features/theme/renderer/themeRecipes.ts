@@ -7,6 +7,7 @@ const button = ':focus-visible';
 const entry = ':focus-within';
 const rowSelected = `:is(${select}, .session-entry[data-active="true"])`;
 const normalButton = '.astryx-button:not(.new-session, .session-row, [data-omgui-recipe])';
+const scrollable = '.chat-layout, .tile-tabs, .sidebar-list, .terminal-output, .preferences-fields textarea, .astryx-stack';
 
 interface RecipeTarget {
   part: string;
@@ -18,17 +19,17 @@ interface RecipeTarget {
 }
 
 const targets: RecipeTarget[] = [
-  {part: 'button.primary', selector: `:is(${normalButton})[data-variant="primary"]`, focus: button},
+  {part: 'button.primary', selector: `${normalButton}[data-variant="primary"]`, focus: button},
   {part: 'button.accent', focus: button},
   {part: 'button.new_session', selector: '.new-session', focus: button, cut: true},
-  {part: 'button.danger', selector: `:is(${normalButton})[data-variant="destructive"]`, focus: button},
-  {part: 'button.secondary', selector: `:is(${normalButton})[data-variant="secondary"]`, focus: button},
-  {part: 'button.ghost', selector: `:is(${normalButton}):is([data-variant="ghost"], [data-variant="tertiary"]):not(.transcript-activity-trigger), .tile-icon, .astryx-selector.session-control-trigger`,
+  {part: 'button.danger', selector: `${normalButton}[data-variant="destructive"]`, focus: button},
+  {part: 'button.secondary', selector: `${normalButton}[data-variant="secondary"]`, focus: button},
+  {part: 'button.ghost', selector: `${normalButton}[data-variant="ghost"]:not(.transcript-activity-trigger), .tile-icon, .astryx-selector.session-control-trigger`,
     focus: `:is(${button}, .session-control-trigger:has(> :focus-visible, > [aria-expanded="true"]))`},
   {part: 'button.row', selector: '.session-entry, .astryx-selector-option-row, .astryx-dropdown-menu-item',
     focus: `:is(${button}, .session-entry:has(> .session-row:focus-visible))`, selection: rowSelected},
-  {part: 'button.activity', focus: button, selection: select},
-  {part: 'button.tab', selector: '.astryx-tab, .astryx-segmented-control-item', focus: button, selection: select},
+  {part: 'button.activity', focus: button},
+  {part: 'button.tab', selector: '.astryx-segmented-control-item', focus: button},
   {part: 'button.flat', selector: '.transcript-activity-trigger', focus: button},
   {part: 'tile.tab', selector: '.tile-tab-group', focus: `:is(${button}, :has(> .tile-tab:focus-visible))`,
     selection: `:is(${select}, :has(> .tile-tab[aria-selected="true"]))`, cut: true},
@@ -39,14 +40,14 @@ const targets: RecipeTarget[] = [
   {part: 'container.card', selector: '.astryx-card:not([data-omgui-recipe])'},
   {part: 'container.attention'},
   {part: 'container.raised', selector: '.astryx-chat-message-bubble[data-sender="user"], .user-bubble'},
-  {part: 'container.composer', selector: '.astryx-chat-composer > :has(.composer-keyword-field, .astryx-chat-composer-input, textarea):not(.astryx-chat-composer-drawer)'},
+  {part: 'container.composer', selector: '.astryx-chat-composer > :has(.composer-keyword-field)'},
   {part: 'container.warning', selector: '.astryx-banner[data-status="warning"], .harness-warning'},
-  {part: 'container.popup', selector: '.tile-popover, .composer-suggestions-popup, .astryx-dropdown-menu:not(.astryx-popover *), .astryx-popover:not(.astryx-tooltip), .astryx-dialog[data-variant="standard"], .astryx-trigger-menu'},
+  {part: 'container.popup', selector: '.tile-popover, .composer-suggestions-popup, .astryx-dropdown-menu:not(.astryx-popover *), .astryx-popover:not(.astryx-tooltip), .astryx-dialog[data-variant="standard"]'},
   {part: 'container.tooltip', selector: '.astryx-tooltip'},
   {part: 'container.well', selector: '.astryx-code-block, .terminal-output, .project-patch, pre.preferences-code'},
   {part: 'container.error', selector: '.action-error, .transcript-error, .preferences-error, .tile-error, .astryx-banner[data-status="error"]'},
   {part: 'container.badge', selector: '.astryx-badge:not(.updates-count)'},
-  {part: 'container.scrim', selector: '.astryx-overlay-scrim'},
+  {part: 'container.scrim'},
   {part: 'input.field', focus: entry, selector: [
     '.astryx-text-input', '.session-search:focus-within', ':where(.session-sidebar[data-mobile]) .session-search',
     '.preferences-fields :where(label > input:not([type="checkbox"], [type="hidden"]), input[type="search"])',
@@ -54,13 +55,13 @@ const targets: RecipeTarget[] = [
   ].join(', ')},
   {part: 'input.bare', selector: ':is(.astryx-selector-search, [data-astryx-submenu-regions]) .astryx-text-input', focus: entry},
   {part: 'editor.field', selector: '.astryx-text-area-control, textarea:not(.composer-input, .astryx-text-area-control, .astryx-text-area textarea)', focus: entry},
-  {part: 'editor.bare', selector: '.composer-keyword-field, .astryx-chat-composer-input:not(:has(.composer-keyword-field))', focus: entry},
+  {part: 'editor.bare', selector: '.composer-keyword-field', focus: entry},
   {part: 'pick.field', selector: '.astryx-selector:not(.session-control-trigger), :is(.preferences-fields, .tools-panel) select', focus: ':is(:focus-within, :has([aria-expanded="true"]))'},
   {part: 'check.box', selector: '.astryx-checkbox-indicator, .preferences-fields input[type="checkbox"]', focus: ':is(:focus-visible, .astryx-checkbox-input:focus-within .astryx-checkbox-indicator)', selection: `:is(${select}, [data-checked="indeterminate"])`, mode: 'check'},
   {part: 'slider.rail', selector: '.astryx-slider-track', mode: 'slider-rail'},
   {part: 'slider.handle', selector: '.astryx-slider-thumb', focus: button},
-  {part: 'scrollbar.scroller', selector: ':is(.chat-layout, .tile-tabs, .sidebar-list, .terminal-output, .preferences-fields textarea, .astryx-stack)', mode: 'scroll-scroller'},
-  {part: 'scrollbar.rail', selector: ':is(.chat-layout, .tile-tabs, .sidebar-list, .terminal-output, .preferences-fields textarea, .astryx-stack)', mode: 'scroll-rail'},
+  {part: 'scrollbar.scroller', selector: scrollable, mode: 'scroll-scroller'},
+  {part: 'scrollbar.rail', selector: scrollable, mode: 'scroll-rail'},
   {part: 'progress.track', selector: '.astryx-progress-bar:not([data-omgui-meter]) .astryx-progress-bar-track'},
   {part: 'progress.fill', selector: '.astryx-progress-bar:not([data-omgui-meter]) .astryx-progress-bar-fill'},
   {part: 'meter.track', selector: '.astryx-progress-bar[data-omgui-meter] .astryx-progress-bar-track'},
@@ -71,8 +72,9 @@ const targets: RecipeTarget[] = [
 
 const selectedBit = 1, hoverBit = 2, pressedBit = 4, focusBit = 8, disabledBit = 16;
 const colorFields = ['bg', 'fg', 'border', 'shadow', 'rail.color'] as const;
+const cuts = ['cut.top_left', 'cut.top_right', 'cut.bottom_right', 'cut.bottom_left'] as const;
 const lengthFields = ['border_width', 'shadow_x', 'shadow_y', 'shadow_blur', 'padding_x', 'padding_y',
-  'cut.top_left', 'cut.top_right', 'cut.bottom_right', 'cut.bottom_left', 'rail.width', 'rail.gap', 'radius'] as const;
+  ...cuts, 'rail.width', 'rail.gap', 'radius'] as const;
 type Field = typeof colorFields[number] | typeof lengthFields[number];
 type Style = Partial<Record<Field, string>>;
 export type Declarations = Record<string, string>;
@@ -126,7 +128,7 @@ function face(style: Style, cuttable = false): Declarations {
     result['--omgui-cut-bg'] = style.bg ?? 'transparent';
     if (style.border) {
       result['--omgui-cut-border'] = style.border;
-      result['--omgui-cut-width'] = style.border_width ?? '1px';
+      result['--omgui-cut-width'] = result['border-width'];
     }
     result['background-color'] = 'transparent';
     result['border-color'] = 'transparent';
@@ -135,7 +137,6 @@ function face(style: Style, cuttable = false): Declarations {
   }
   return result;
 }
-const cuts = ['cut.top_left', 'cut.top_right', 'cut.bottom_right', 'cut.bottom_left'] as const;
 
 function cases(target: RecipeTarget, states: number[]) {
   if (!target.focus || states.every(index => index === states[0])) return new Map([[states[0], []]]);
@@ -191,10 +192,7 @@ export function paintRecipes(recipes: ThemeSnapshot['recipes'], scope: string, {
       if (mode === 'slider-rail' && style.fg) {
         add(`${selector} + div`, {'--color-accent': style.fg});
       }
-      if (mode === 'check' && style.fg) {
-        declarations['--color-on-accent'] = style.fg;
-        declarations['--omgui-check-fg'] = style.fg;
-      }
+      if (mode === 'check' && style.fg) declarations['--color-on-accent'] = style.fg;
       if (style.bg && (target.part.startsWith('button.') || target.part.startsWith('input.') ||
         target.part.startsWith('editor.') || target.part === 'tile.tab' || target.part === 'pick.field')) {
         declarations['background-image'] = 'none';

@@ -72,8 +72,7 @@ export function createWebConnection(env: WebEnv, protocol: WebProtocol) {
   let opened = false;
   let lastEvent = 0;
   let deadline = 0;
-  let cancelWatchdog: (() => void) | undefined;
-  let cancelRetry: (() => void) | undefined;
+  let cancelTimer: (() => void) | undefined;
   let failures = 0;
   let lastAttempt = -Infinity;
   let offset = 0;
@@ -92,39 +91,33 @@ export function createWebConnection(env: WebEnv, protocol: WebProtocol) {
   function stop() {
     source?.close();
     source = undefined;
-    cancelWatchdog?.();
-    cancelWatchdog = undefined;
-    cancelRetry?.();
-    cancelRetry = undefined;
+    cancelTimer?.();
+    cancelTimer = undefined;
     return ++generation;
   }
 
-  function watch(at: number) {
-    cancelWatchdog?.();
-    deadline = at;
+  function schedule(delay: number, action: () => void) {
     const run = generation;
-    cancelWatchdog = env.setTimer(() => {
-      cancelWatchdog = undefined;
-      if (run === generation) lost();
-    }, Math.max(0, at - env.now()));
+    cancelTimer?.();
+    cancelTimer = env.setTimer(() => {
+      if (run !== generation) return;
+      cancelTimer = undefined;
+      action();
+    }, delay);
   }
 
-  function retryLater() {
-    if (!env.visible()) return;
-    const run = generation;
-    const delay = Math.min(RETRY_BASE_MS * 2 ** Math.max(0, failures - 1), RETRY_MAX_MS);
-    cancelRetry?.();
-    cancelRetry = env.setTimer(() => {
-      cancelRetry = undefined;
-      if (run === generation) void revalidate();
-    }, delay);
+  function watch(at: number) {
+    deadline = at;
+    schedule(Math.max(0, at - env.now()), lost);
   }
 
   function failedAttempt() {
     failures++;
     const {phase} = connection.get();
     if (!env.online() || failures >= QUIET_FAILURES || (phase !== 'checking' && phase !== 'reconnecting')) update({phase: 'offline'});
-    retryLater();
+    if (!env.visible()) return;
+    const delay = Math.min(RETRY_BASE_MS * 2 ** Math.max(0, failures - 1), RETRY_MAX_MS);
+    schedule(delay, revalidate);
   }
 
   function lost() {
@@ -310,22 +303,15 @@ export function browserEnvironment(page: Pick<Document, 'visibilityState'>): Web
 }
 
 export function startWebConnection(web: WebClient): () => void {
-  const wake = () => web.wake();
-  const network = () => web.network();
+  const controller = new AbortController();
+  const {signal} = controller;
   const info = (navigator as Navigator & {connection?: EventTarget}).connection;
-  addEventListener('focus', wake);
-  addEventListener('pageshow', wake);
-  document.addEventListener('visibilitychange', wake);
-  addEventListener('online', network);
-  addEventListener('offline', network);
-  info?.addEventListener('change', network);
+  addEventListener('focus', web.wake, {signal});
+  addEventListener('pageshow', web.wake, {signal});
+  document.addEventListener('visibilitychange', web.wake, {signal});
+  addEventListener('online', web.network, {signal});
+  addEventListener('offline', web.network, {signal});
+  info?.addEventListener('change', web.network, {signal});
   void web.revalidate();
-  return () => {
-    removeEventListener('focus', wake);
-    removeEventListener('pageshow', wake);
-    document.removeEventListener('visibilitychange', wake);
-    removeEventListener('online', network);
-    removeEventListener('offline', network);
-    info?.removeEventListener('change', network);
-  };
+  return () => controller.abort();
 }

@@ -14,11 +14,14 @@ import {
   activityWindow, buildActivityTree, initialVisibleActivityRows, moveActivityFocus, relocateActivityAnchor, timeWindow,
   type ActivityTree, type TimelineEntry,
 } from './sessionActivityTree';
-import {summarizeActivity, type ActivityMetric, type ActivityMetrics, type ActivitySummary} from './sessionTimelineMetrics';
+import {
+  activityMetrics, summarizeActivity, tokenFields,
+  type ActivityComparisonSession, type ActivityMetric, type ActivityMetrics, type ActivitySummary,
+} from './sessionTimelineMetrics';
 import {useSessionTimeline} from './useSessionTimeline';
 
 interface SessionActivityPanelProps extends Pick<SessionTreeProps, 'sessionId' | 'shown' | 'onForked' | 'onRewound'> {
-  sessions: readonly {id: string; title: string; harness: string}[];
+  sessions: readonly ActivityComparisonSession[];
   onOpenTimeline: (id: string) => void;
   onJumpToChat: (sessionId: string, anchor: string) => void;
   onOpenDecisions: () => void;
@@ -491,8 +494,10 @@ function RowDetails({entry, tree, turnMetrics, onSelectTurn, onClose, sessionId,
       'Context window': context && formatCount(context.window),
       'Context source': context?.estimated ? 'Estimated' : undefined,
       Usage: usage && (usage.mode === 'step' ? 'Step observation' : 'Cumulative aggregate'),
-      'Total tokens': usage && formatCount(usage.total),
-      ...(usage && tokenReadings(field => formatCount(usage[field]))),
+      ...(usage && Object.fromEntries(tokenFields.map(({field, label}) => [
+        field === 'total' ? 'Total tokens' : label,
+        formatCount(usage[field]),
+      ] as const))),
     }} />
     {row.detail && <Text as="p">{row.detail}</Text>}
     {turnMetrics && <VStack gap={1}>
@@ -559,15 +564,6 @@ function Readings({values}: {values: Record<string, string | undefined>}) {
   </VStack>;
 }
 
-function tokenReadings(read: (field: 'input' | 'output' | 'cacheRead' | 'cacheWrite') => string) {
-  return {
-    'Input tokens': read('input'),
-    'Output tokens': read('output'),
-    'Cache read tokens': read('cacheRead'),
-    'Cache write tokens': read('cacheWrite'),
-  };
-}
-
 function metricValue(metric: ActivityMetric, format: (value: number) => string = formatCount) {
   return metric.value === undefined ? '—' : format(metric.value);
 }
@@ -579,14 +575,9 @@ function formatMetric(metric: ActivityMetric, format: (value: number) => string 
 }
 
 const Metrics = memo(function Metrics({readings}: {readings: ActivityMetrics}) {
-  return <Readings values={{
-    'Elapsed wall time': formatMetric(readings.wallMs, duration),
-    'Summed step time': formatMetric(readings.stepMs, duration),
-    Turns: formatMetric(readings.turns),
-    'Tool calls': formatMetric(readings.calls),
-    'Tool call failures': formatMetric(readings.failures),
-    Compactions: formatMetric(readings.compactions),
-    'Parent model tokens': formatMetric(readings.tokens),
-    ...tokenReadings(field => formatMetric(readings[`${field}Tokens` as const])),
-  }} />;
+  const values = Object.fromEntries(activityMetrics.map(({key, label, duration: timed}) => [
+    label,
+    formatMetric(readings[key], timed ? duration : formatCount),
+  ] as const));
+  return <Readings values={values} />;
 });

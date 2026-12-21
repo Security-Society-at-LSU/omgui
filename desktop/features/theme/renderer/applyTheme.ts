@@ -14,8 +14,8 @@ const colorTokens: Record<string, string[]> = {
   'line.control': ['border-control'], text: ['text-primary', 'icon-primary'], 'text.2': ['text-secondary'],
   'text.3': ['icon-secondary'], 'text.disabled': ['text-disabled', 'icon-disabled'],
   accent: ['accent', 'text-accent', 'icon-accent'], 'on.accent': ['on-accent'], focus: ['info'],
-  info: ['text-info'], ok: ['text-success', 'success', 'icon-green'], warn: ['text-warning', 'warning'],
-  'warn.fill': ['warning-muted'], 'on.warn.fill': ['on-warning-muted'], danger: ['text-error', 'error'],
+  info: ['text-info'], ok: ['text-success', 'success', 'icon-green', 'syntax-added-marker'], warn: ['text-warning', 'warning'],
+  'warn.fill': ['warning-muted'], 'on.warn.fill': ['on-warning-muted'], danger: ['text-error', 'error', 'syntax-removed-marker'],
   'danger.fill': ['error-muted'], 'on.danger.fill': ['on-error-muted'],
   'diff.added': ['syntax-added'], 'diff.removed': ['syntax-removed'], scrim: ['overlay'], shadow: ['shadow'],
   'syntax.comment': ['syntax-comment'], 'syntax.variable': ['syntax-variable'], 'syntax.string': ['syntax-string'],
@@ -23,10 +23,10 @@ const colorTokens: Record<string, string[]> = {
   'syntax.support': ['syntax-attribute', 'syntax-property'], 'syntax.constant': ['syntax-constant'],
   'syntax.number': ['syntax-number'],
 };
-const colorRoles = ['text.3', 'cursor.ring', 'mention', 'chip.1', 'chip.2', 'chip.3', 'chip.4', 'chip.5',
-  'effort.handle', 'shimmer.base', 'shimmer.mid', 'shimmer.peak', 'loader', 'done', 'focus'];
-const resizeRoles = {
-  pill: [], chip: ['inner'], row: ['element'], card: ['container'], dot: ['full'], composer: ['page', 'chat'],
+const colorRoles = ['cursor.ring', 'mention', 'chip.1', 'chip.2', 'chip.3', 'chip.4', 'chip.5',
+  'effort.handle', 'shimmer.base', 'shimmer.mid', 'shimmer.peak', 'loader', 'done'];
+const radiusTokens = {
+  chip: ['inner'], row: ['element'], card: ['container'], dot: ['full'], composer: ['page', 'chat'],
 };
 const spacingStops = [[0, ''], [1, 'xs'], [2, 's'], [3, 'm'], [4, 'l'], [6, 'xl']] as const;
 const spacingDefaults: Record<string, number> = {xs: 4, s: 8, m: 12, l: 16, xl: 24};
@@ -48,12 +48,6 @@ const assetMime: Record<Asset['kind'], string[]> = {
   image: ['image/png', 'image/jpeg', 'image/webp'],
   icon: ['image/png', 'image/webp', 'image/svg+xml'],
 };
-const fixedIcons = ['chat', 'loader-circle', 'circle-check', 'plus', 'maximize', 'minimize', 'lock', 'file-code',
-  'file-text', 'folder', 'search', 'chevron-down', 'chevron-up', 'chevron-left', 'chevron-right', 'chevrons-left',
-  'chevrons-right', 'x', 'check', 'triangle-alert', 'circle-alert', 'circle-x', 'info', 'calendar', 'clock', 'external-link',
-  'menu', 'ellipsis', 'upload', 'arrow-up', 'arrow-down', 'arrow-left', 'arrow-right', 'arrow-up-down', 'filter', 'eye-off',
-  'mic', 'square', 'pin', 'pin-off', 'copy', 'trash-2', 'panel-left', 'settings', 'sparkles', 'volume-2', 'refresh-cw',
-  'columns-2', 'check-check', 'pencil', 'notebook-pen', 'gauge', 'wrench', 'grip-vertical'];
 const iconAssets: Record<IconName, string> = {
   close: 'x', chevronDown: 'chevron-down', chevronLeft: 'chevron-left', chevronRight: 'chevron-right',
   chevronsLeft: 'chevrons-left', chevronsRight: 'chevrons-right', check: 'check', success: 'circle-check',
@@ -63,6 +57,13 @@ const iconAssets: Record<IconName, string> = {
   eyeSlash: 'eye-off', viewColumns: 'columns-2', copy: 'copy', checkDouble: 'check-check', wrench: 'wrench',
   stop: 'square', microphone: 'mic', drag: 'grip-vertical',
 };
+
+const fixedIcons = [
+  ...Object.values(iconAssets),
+  'chat', 'loader-circle', 'plus', 'maximize', 'minimize', 'lock', 'file-code', 'file-text', 'folder',
+  'chevron-up', 'circle-alert', 'arrow-left', 'arrow-right', 'pin', 'pin-off', 'trash-2', 'panel-left',
+  'settings', 'sparkles', 'volume-2', 'refresh-cw', 'pencil', 'notebook-pen', 'gauge',
+];
 
 const markedIcons = getIconRegistry();
 registerIcons(Object.fromEntries((Object.keys(iconAssets) as IconName[]).flatMap(name => {
@@ -107,15 +108,12 @@ function tokens(values: Values) {
   put('--color-on-warning', hex(values['color.ground'])?.slice(0, 7));
   for (const role of colorRoles) put(`--omgui-color-${cssKey(role)}`, hex(values[`color.${role}`]));
   put('--focus-outline-color', hex(values['color.focus']));
-  put('--color-syntax-added-marker', hex(values['color.ok']));
-  put('--color-syntax-removed-marker', hex(values['color.danger']));
   for (let i = 0; i < 16; i++) put(`--omgui-term-${i}`, hex(values[`color.term.${i}`]));
-  for (const [role, names] of Object.entries(resizeRoles)) {
+  for (const [role, names] of Object.entries(radiusTokens)) {
     const px = length(values[`radius.${role}`]);
-    put(`--omgui-radius-${role}`, px);
     for (const name of names) put(`--radius-${name}`, px);
   }
-  for (const name of ['muted', 'disabled', 'tint', 'hover']) {
+  for (const name of ['muted', 'disabled', 'tint']) {
     const n = number(values[`alpha.${name}`], 0, 1);
     if (n !== undefined) put(`--omgui-alpha-${name}`, String(n));
   }
@@ -173,7 +171,6 @@ function tokens(values: Values) {
   const iconScale = number(values['icon.scale'], 0.5, 2);
   if (stroke !== undefined) put('--omgui-icon-stroke', String(stroke));
   if (iconScale !== undefined) put('--omgui-icon-scale', String(iconScale));
-  for (const part of ['caption.bg', 'caption.fg', 'border']) put(`--omgui-window-${cssKey(part)}`, hex(values[`window.${part}`]));
   return out;
 }
 
@@ -330,31 +327,31 @@ export function applyTheme(snapshot: ThemeSnapshot | null, root: HTMLElement) {
       const selector = `${target}, ${scope} svg.lucide-${name}`;
       add(selector, {'--omgui-icon-mask': url, '--omgui-icon-fallback': 'hidden', '--omgui-icon-paint': 'currentColor'});
       if (name === 'loader-circle') add(`${scope} .astryx-spinner`, {'--omgui-spinner-mask': url, '--omgui-spinner-fallback': 'hidden',
-        '--omgui-spinner-paint': 'var(--omgui-color-loader, var(--color-accent))'});
+        '--omgui-spinner-paint': 'var(--spinner-color)'});
     }
   }
   add(scope, base);
   paintRecipes(snapshot.recipes, scope, {hasGround: attach !== undefined, glass}, add);
   const popup = base['--omgui-layout-popup-width'];
   if (popup && popup !== '520px') {
-    add(`${scope} :is(.tile-popover, .astryx-command-palette, .astryx-popover:has(.astryx-selector-option-row))`, {
+    add(`${scope} :is(.tile-popover, .astryx-popover:has(.astryx-selector-option-row))`, {
       'inline-size': `min(calc(100vw - 2 * var(--spacing-2)), ${popup})`,
     });
   }
   const chrome: Declarations = {};
-  if (base['--omgui-window-caption-bg']) chrome['background-color'] = base['--omgui-window-caption-bg'];
-  if (base['--omgui-window-caption-fg']) {
-    chrome.color = base['--omgui-window-caption-fg'];
-    chrome['--color-text-primary'] = chrome.color;
-  }
-  if (base['--omgui-window-border']) chrome['border-color'] = base['--omgui-window-border'];
+  const bg = hex(values['window.caption.bg']);
+  const fg = hex(values['window.caption.fg']);
+  const border = hex(values['window.border']);
+  if (bg) chrome['background-color'] = bg;
+  if (fg) chrome.color = chrome['--color-text-primary'] = fg;
+  if (border) chrome['border-color'] = border;
   add(`${scope} .detached-tile-header`, chrome);
   syncFonts(root, state, assets);
   const previous = state.sheet;
   doc.adoptedStyleSheets = [...doc.adoptedStyleSheets.filter(candidate => candidate !== previous), sheet];
   state.sheet = sheet;
   root.setAttribute('data-omgui-theme', state.id);
-  root.setAttribute('data-theme', snapshot.variant === 'dark' ? 'dark' : 'light');
+  root.setAttribute('data-theme', base['color-scheme']);
   root.toggleAttribute('data-omgui-glass', glass);
   if (attach) root.setAttribute('data-omgui-ground', attach);
   else root.removeAttribute('data-omgui-ground');

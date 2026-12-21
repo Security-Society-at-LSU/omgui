@@ -11,11 +11,6 @@
   --font-family-code: ui-monospace, 'SF Mono', Monaco, Consolas, 'Liberation Mono', 'Courier New', 'OMGUI Emoji', monospace;
 }
 
-[data-omgui-theme] {
-  --omgui-mono-style: var(--omgui-font-mono-style, normal);
-  --omgui-mono-stretch: var(--omgui-font-mono-stretch, normal);
-}
-
 [data-omgui-theme] .astryx-card {
   background-image: linear-gradient(var(--color-overlay-hover), var(--color-overlay-hover));
 }
@@ -24,11 +19,11 @@
   font-family: var(--font-family-body);
   font-size: var(--text-body-size);
   font-weight: var(--text-body-weight);
-  font-style: var(--omgui-font-body-style, normal);
-  font-stretch: var(--omgui-font-body-stretch, normal);
   line-height: var(--text-body-leading);
 }
 
+[data-omgui-theme] :is(.workspace, .detached-tile),
+[data-omgui-theme] .composer-keyword-field :is(.composer-input, .composer-keyword-mirror),
 [data-omgui-theme] :is(.astryx-text[data-type='body'], .astryx-chat-message .astryx-markdown) {
   font-style: var(--omgui-font-body-style, normal);
   font-stretch: var(--omgui-font-body-stretch, normal);
@@ -46,7 +41,7 @@
   font-stretch: var(--omgui-font-title-stretch, normal);
 }
 
-[data-omgui-theme] :is(.astryx-text[data-type='label'], .astryx-button, .astryx-field-label, .tile-tab, .astryx-tab) {
+[data-omgui-theme] :is(.astryx-text[data-type='label'], .astryx-button, .astryx-field-label, .tile-tab) {
   font-family: var(--omgui-font-label, var(--font-family-body));
   font-style: var(--omgui-font-label-style, normal);
   font-stretch: var(--omgui-font-label-stretch, normal);
@@ -58,25 +53,24 @@
   font-stretch: var(--omgui-font-caption-stretch, normal);
 }
 
-[data-omgui-theme] :is(pre, code, .preferences-code, .user-tile-source, .astryx-code-block, .astryx-codeeditor) {
-  font-family: var(--font-family-code);
-  font-size: var(--text-code-size);
-  font-style: var(--omgui-mono-style);
-  font-stretch: var(--omgui-mono-stretch);
-  font-weight: var(--text-code-weight);
-  line-height: var(--omgui-line-code, var(--text-code-leading));
-}
-
-[data-omgui-theme] .terminal-output { line-height: var(--omgui-line-terminal, var(--text-code-leading)); }
+[data-omgui-theme] :is(pre, code, .preferences-code, .user-tile-source, .astryx-code-block),
 [data-omgui-theme] .terminal-command textarea {
   font-family: var(--font-family-code);
   font-size: var(--text-code-size);
-  font-style: var(--omgui-mono-style);
-  font-stretch: var(--omgui-mono-stretch);
+  font-style: var(--omgui-font-mono-style, normal);
+  font-stretch: var(--omgui-font-mono-stretch, normal);
   font-weight: var(--text-code-weight);
+  line-height: var(--text-code-leading);
+}
+
+[data-omgui-theme] .terminal-output,
+[data-omgui-theme] .terminal-command textarea {
   line-height: var(--omgui-line-terminal, var(--text-code-leading));
+}
+[data-omgui-theme] .terminal-command textarea {
   caret-color: var(--omgui-color-cursor-ring, var(--focus-outline-color));
 }
+
 .chat-layout {
   --omgui-chat-body-size: var(--text-body-size);
   --omgui-chat-supporting-size: var(--text-supporting-size);
@@ -185,7 +179,7 @@
   content: '';
   inline-size: 65%;
   block-size: 55%;
-  background-color: var(--omgui-check-fg, var(--color-on-accent));
+  background-color: var(--color-on-accent);
   clip-path: polygon(0 45%, 20% 30%, 42% 59%, 82% 5%, 100% 22%, 42% 100%);
 }
 @media (forced-colors: active) {
@@ -218,8 +212,6 @@
 }
 [data-omgui-theme] .composer-keyword-field[data-highlights] .composer-input { color: transparent; }
 [data-omgui-theme] .composer-keyword-field :is(.composer-input, .composer-keyword-mirror) {
-  font-style: var(--omgui-font-body-style, normal);
-  font-stretch: var(--omgui-font-body-stretch, normal);
   line-height: var(--text-body-leading);
 }
 [data-omgui-theme] .astryx-slider-thumb { background-color: var(--omgui-color-effort-handle, var(--color-accent)); }
@@ -236,12 +228,12 @@
 [data-omgui-theme] .tile-bar { min-block-size: var(--omgui-layout-tile-bar-height, var(--spacing-12)); }
 [data-omgui-theme] .detached-tile-header {
   min-block-size: var(--omgui-layout-tile-bar-height, var(--spacing-8));
-  background-color: var(--omgui-window-caption-bg, var(--color-background-body));
-  color: var(--omgui-window-caption-fg, var(--color-text-primary));
-  border-color: var(--omgui-window-border, var(--color-border));
+  background-color: var(--color-background-body);
+  color: var(--color-text-primary);
+  border-color: var(--color-border);
 }
 [data-omgui-theme] .tile-popover { max-inline-size: var(--omgui-layout-popup-width, 100%); }
-[data-omgui-theme] :is(.astryx-popover, .astryx-trigger-menu) {
+[data-omgui-theme] .astryx-popover {
   max-inline-size: min(calc(100vw - 2 * var(--spacing-2)), var(--omgui-layout-popup-width, 100vw));
   max-block-size: min(calc(100dvh - 2 * var(--spacing-2)), var(--omgui-layout-tall-height, 100dvh));
 }
@@ -257,7 +249,6 @@
 [data-omgui-theme] .preferences-fields { max-inline-size: var(--omgui-layout-content-width, 100%); }
 [data-omgui-theme] .preferences-fields label { min-inline-size: min(100%, var(--omgui-layout-label-column, 0px)); }
 [data-omgui-theme] .preferences-code { max-block-size: var(--omgui-layout-list-width, unset); }
-[data-omgui-theme] .astryx-chat-composer-drawer { max-block-size: var(--omgui-layout-todos-height, none); }
 [data-omgui-theme] .astryx-chat-message-list { scroll-padding-block-end: var(--omgui-layout-composer-inset, 0px); }
 [data-omgui-theme] [data-omgui-recipe='container.activity'] {
   inline-size: var(--omgui-layout-activity-width, auto);
@@ -280,37 +271,42 @@
   }
 }
 
-[data-omgui-theme] :is(.chat-layout, .tile-tabs, .sidebar-list, .terminal-output, .preferences-fields textarea, .astryx-stack):where(:not(.workbench-command-results, .composer-plugin-list)) {
-  scrollbar-width: auto;
-  scrollbar-color: auto !important;
-}
-[data-omgui-theme] :is(.chat-layout, .tile-tabs, .sidebar-list, .terminal-output, .preferences-fields textarea, .astryx-stack)::-webkit-scrollbar {
-  inline-size: var(--omgui-layout-scrollbar-width, 6px);
-  block-size: var(--omgui-layout-scrollbar-width, 6px);
-  width: var(--omgui-layout-scrollbar-width, 6px);
-  height: var(--omgui-layout-scrollbar-width, 6px);
+[data-omgui-theme] :is(.chat-layout, .tile-tabs, .sidebar-list, .terminal-output, .preferences-fields textarea, .astryx-stack) {
+  &:where(:not(.workbench-command-results, .composer-plugin-list)) {
+    scrollbar-width: auto;
+    scrollbar-color: auto !important;
+  }
+
+  &::-webkit-scrollbar {
+    inline-size: var(--omgui-layout-scrollbar-width, 6px);
+    block-size: var(--omgui-layout-scrollbar-width, 6px);
+    width: var(--omgui-layout-scrollbar-width, 6px);
+    height: var(--omgui-layout-scrollbar-width, 6px);
+  }
 }
 
 [data-omgui-theme] :is(.tile-tab-group, .new-session, [data-omgui-recipe='tile.tab'], [data-omgui-recipe='button.new_session']) {
   position: relative;
   isolation: isolate;
-}
-[data-omgui-theme] :is(.tile-tab-group, .new-session, [data-omgui-recipe='tile.tab'], [data-omgui-recipe='button.new_session'])::before,
-[data-omgui-theme] :is(.tile-tab-group, .new-session, [data-omgui-recipe='tile.tab'], [data-omgui-recipe='button.new_session'])::after {
-  content: var(--omgui-cut-content, none);
-  display: block;
-  position: absolute;
-  inset: 0;
-  clip-path: var(--omgui-cut-shape, none);
-  pointer-events: none;
-  z-index: -1;
-}
-[data-omgui-theme] :is(.tile-tab-group, .new-session, [data-omgui-recipe='tile.tab'], [data-omgui-recipe='button.new_session'])::before {
-  inset: calc(-1 * var(--omgui-cut-width, 0px));
-  background: var(--omgui-cut-border, transparent);
-}
-[data-omgui-theme] :is(.tile-tab-group, .new-session, [data-omgui-recipe='tile.tab'], [data-omgui-recipe='button.new_session'])::after {
-  background: var(--omgui-cut-bg, transparent);
+
+  &::before, &::after {
+    content: var(--omgui-cut-content, none);
+    display: block;
+    position: absolute;
+    inset: 0;
+    clip-path: var(--omgui-cut-shape, none);
+    pointer-events: none;
+    z-index: -1;
+  }
+
+  &::before {
+    inset: calc(-1 * var(--omgui-cut-width, 0px));
+    background: var(--omgui-cut-border, transparent);
+  }
+
+  &::after {
+    background: var(--omgui-cut-bg, transparent);
+  }
 }
 
 [data-omgui-ground] .tile-workbench { background-color: transparent; }
@@ -318,25 +314,27 @@
   position: relative;
   isolation: isolate;
   background-image: var(--omgui-ground-gradient, none);
-}
-:is([data-omgui-ground='window'] :is(.workspace, .detached-tile), [data-omgui-ground='tile'] :is(.tile-viewport, .detached-tile-body))::before,
-:is([data-omgui-ground='window'] :is(.workspace, .detached-tile), [data-omgui-ground='tile'] :is(.tile-viewport, .detached-tile-body))::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  pointer-events: none;
-}
-:is([data-omgui-ground='window'] :is(.workspace, .detached-tile), [data-omgui-ground='tile'] :is(.tile-viewport, .detached-tile-body))::before {
-  background-image: var(--omgui-ground-image, none);
-  background-repeat: var(--omgui-ground-repeat, no-repeat);
-  background-position: var(--omgui-ground-align, center);
-  background-size: var(--omgui-ground-size, cover);
-  opacity: var(--omgui-ground-opacity, 1);
-}
-:is([data-omgui-ground='window'] :is(.workspace, .detached-tile), [data-omgui-ground='tile'] :is(.tile-viewport, .detached-tile-body))::after {
-  background-image: var(--omgui-ground-tint, none), var(--omgui-ground-pattern, none);
-  background-size: 100% 100%, var(--omgui-ground-pattern-size, auto);
+
+  &::before, &::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+  }
+
+  &::before {
+    background-image: var(--omgui-ground-image, none);
+    background-repeat: var(--omgui-ground-repeat, no-repeat);
+    background-position: var(--omgui-ground-align, center);
+    background-size: var(--omgui-ground-size, cover);
+    opacity: var(--omgui-ground-opacity, 1);
+  }
+
+  &::after {
+    background-image: var(--omgui-ground-tint, none), var(--omgui-ground-pattern, none);
+    background-size: 100% 100%, var(--omgui-ground-pattern-size, auto);
+  }
 }
 
 [data-omgui-glass] {
@@ -391,9 +389,9 @@
     .astryx-card, .astryx-chat-message-bubble[data-sender='user'], .user-bubble, [data-omgui-recipe='container.card']) {
   background-image: var(--omgui-glass-sheen);
 }
-[data-omgui-glass] :is(.astryx-dialog, .astryx-popover, .astryx-trigger-menu, .tile-popover,
+[data-omgui-glass] :is(.astryx-dialog, .astryx-popover, .tile-popover,
     .composer-suggestions-popup,
-    .astryx-chat-composer > :has(.composer-keyword-field, .astryx-chat-composer-input, textarea):not(.astryx-chat-composer-drawer)) {
+    .astryx-chat-composer > :has(.composer-keyword-field)) {
   background-image: var(--omgui-glass-sheen);
   backdrop-filter: var(--omgui-glass-frost);
 }
@@ -419,14 +417,16 @@
   visibility: var(--omgui-icon-fallback, visible);
 }
 [data-omgui-theme] .astryx-spinner { --spinner-color: var(--omgui-color-loader, var(--color-accent)); }
-[data-omgui-theme] :is(.astryx-spinner:not(:has(.astryx-text)), .astryx-spinner > span:first-child) > span:has(> svg) {
-  scale: var(--omgui-icon-scale, 1);
-  mask: var(--omgui-spinner-mask, none) center / contain no-repeat;
-  background: var(--omgui-spinner-paint, none);
-}
-[data-omgui-theme] :is(.astryx-spinner:not(:has(.astryx-text)), .astryx-spinner > span:first-child) > svg,
-[data-omgui-theme] :is(.astryx-spinner:not(:has(.astryx-text)), .astryx-spinner > span:first-child) > span:has(> svg) > svg {
-  visibility: var(--omgui-spinner-fallback, visible);
+[data-omgui-theme] :is(.astryx-spinner:not(:has(.astryx-text)), .astryx-spinner > span:first-child) {
+  & > span:has(> svg) {
+    scale: var(--omgui-icon-scale, 1);
+    mask: var(--omgui-spinner-mask, none) center / contain no-repeat;
+    background: var(--omgui-spinner-paint, none);
+  }
+
+  & > svg, & > span > svg {
+    visibility: var(--omgui-spinner-fallback, visible);
+  }
 }
 
 [data-omgui-theme]:not([data-omgui-reduce-motion='true']) :is(.astryx-spinner:not(:has(.astryx-text)), .astryx-spinner > span:first-child) > span:has(> svg) {

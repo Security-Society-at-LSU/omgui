@@ -1,3 +1,4 @@
+import {useFormAction} from '../../../ui/useFormAction';
 import {TileTabs} from '../../../ui/TileTabs';
 import {Activity, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
@@ -12,7 +13,7 @@ import {AgentDefinitionsScreen} from './AgentDefinitionsScreen';
 import {useDomainResource, type PollTarget} from '../../../ui/useDomainResource';
 import {modelErrorText} from '../../session-controls/shared/api';
 import {splitSelectors} from '../../preferences/shared/api';
-import {defaultOptions, Feedback, ResourceStatus, submit, useEditorAction} from './domainScreenControls';
+import {defaultOptions, Feedback, ResourceStatus, submit, textFields} from './domainScreenControls';
 import {InputIcon} from '../../../ui/InputIcons';
 import {PlusIcon} from '../../../ui/SidebarIcons';
 import type {CustomProvider, HarnessDefault, ModelOverride, ModelSettings, ModelSettingsChange} from '../shared/api';
@@ -150,6 +151,7 @@ function ProviderEditor({settings, busy, change, editor, error, close}: Settings
     pending: '', revision: settings.revision, keyRejected: false,
   }));
   const provider = draft.value;
+  const field = textFields(provider, value => setDraft({...draft, value}), busy);
   const modelInput = useRef<HTMLInputElement>(null);
   const modelIds = (text: string) => [...new Set([...provider.models, ...splitSelectors(text)])];
   const ids = modelIds(draft.pending);
@@ -178,18 +180,18 @@ function ProviderEditor({settings, busy, change, editor, error, close}: Settings
     void change({kind: 'customProvider', value: {...provider, models: ids, auth, apiKeyEnv}}, draft.revision, close);
   })}>
     <VStack gap={3} className="models-fields">
-      <label>{original ? 'Provider ID · fixed' : 'Provider ID · required'}<input name="providerId" value={provider.id} required readOnly={!!original} disabled={busy} maxLength={128}
+      <label>{original ? 'Provider ID · fixed' : 'Provider ID · required'}<input name="providerId" required readOnly={!!original} maxLength={128}
         placeholder="e.g. lab" autoFocus={!original} autoComplete="off" spellCheck={false}
         pattern="(?:[a-zA-Z0-9_.]|-)+" title="Use letters, numbers, dots, underscores or hyphens."
-        onChange={event => setDraft({...draft, value: {...provider, id: event.currentTarget.value}})} />
+        {...field('id')} />
       </label>
-      <label>API type<select value={provider.api} disabled={busy} onChange={event => setDraft({...draft, value: {...provider, api: event.currentTarget.value}})}>
+      <label>API type<select {...field('api')}>
         {defaultOptions(provider.api, settings.apis, apiName)}
       </select></label>
       <label className="models-wide">Base URL<input type="url" maxLength={2048} pattern="https?://.+" title="Use an HTTP or HTTPS URL."
-        value={provider.baseUrl} disabled={busy} placeholder="e.g. http://localhost:1234/v1"
+        placeholder="e.g. http://localhost:1234/v1"
         autoFocus={!!original} autoComplete="off" spellCheck={false}
-        onChange={event => setDraft({...draft, value: {...provider, baseUrl: event.currentTarget.value}})} /></label>
+        {...field('baseUrl')} /></label>
     </VStack>
     {duplicate && <Feedback error="This provider ID is already in use. Choose another name." />}
     <VStack gap={3} className="models-fields">
@@ -267,6 +269,7 @@ function ProviderEditor({settings, busy, change, editor, error, close}: Settings
 function HarnessForm({item, busy, change, revision}: {item: HarnessDefault; busy: boolean; change: EditModel; revision: string}) {
   const [draft, setDraft] = useState<{model: string; effort: string; revision: string; beforeModel: string; beforeEffort: string}>();
   const value = draft ?? {model: item.model, effort: item.effort, revision, beforeModel: item.model, beforeEffort: item.effort};
+  const field = textFields(value, setDraft, busy);
   const reset = () => setDraft(undefined);
   return <form className="preferences-fields" onSubmit={submit(() => {
     if (!draft) return;
@@ -276,10 +279,8 @@ function HarnessForm({item, busy, change, revision}: {item: HarnessDefault; busy
     <Heading level={4}>{item.name}</Heading>
     {item.configPath && <Text type="supporting">{item.configPath}</Text>}
     <VStack className="models-fields" gap={2}>
-      <label>Model<input placeholder="Harness default" value={value.model} disabled={busy}
-        onChange={event => setDraft({...value, model: event.currentTarget.value})} /></label>
-      <label>Thinking level<select value={value.effort} disabled={busy}
-        onChange={event => setDraft({...value, effort: event.currentTarget.value})}>
+      <label>Model<input placeholder="Harness default" {...field('model')} /></label>
+      <label>Thinking level<select {...field('effort')}>
         {defaultOptions(value.effort, item.efforts)}
       </select></label>
     </VStack>
@@ -298,7 +299,7 @@ function Settings({screen, providers = false}: {screen: PollTarget; providers?: 
   }
   const {ModelRoles, invalidateModelCatalog} = useSlots();
   const resource = useDomainResource(loadSettings, screen, settingsStamp);
-  const {busy, feedback: message, clear, run} = useEditorAction(modelErrorText);
+  const {busy, feedback: message, clear, run} = useFormAction(modelErrorText);
   const settings = resource.value;
   const reload = () => run(async () => {
     await client().modelsRefresh();

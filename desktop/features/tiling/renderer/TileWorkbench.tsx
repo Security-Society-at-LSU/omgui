@@ -488,14 +488,14 @@ function sameVisibleOrder(previous: ReadonlySet<Tile>, next: ReadonlySet<Tile>) 
   return true;
 }
 
-const BuiltinTileContent = memo(function BuiltinTileContent({instance, host, tile, shown, visible, detached, tiles}: {
-  instance: BuiltinInstance; host: HTMLElement;
-  tile: Exclude<BuiltinTile, 'blank'>; shown: boolean; visible: ReadonlySet<Tile>; detached: boolean; tiles: TileRenderers;
+const BuiltinTileContent = memo(function BuiltinTileContent({tile, tiles, ...view}: SharedSlotView & {
+  tile: Exclude<BuiltinTile, 'blank'>; tiles: TileRenderers;
 }) {
+  const {shown} = view;
   const lastVisible = useRef<ReactNode>(null);
   const {lifecycle} = tileMetadata(tile);
   const content = shown || lifecycle === 'own' || lifecycle === 'slots'
-    ? isCoreTile(tile) ? tiles[tile]({instance, host, shown, visible, detached}) : tiles.extensionTile(tile)
+    ? isCoreTile(tile) ? tiles[tile](view) : tiles.extensionTile(tile)
     : lastVisible.current;
   useLayoutEffect(() => {
     if (shown) lastVisible.current = content;
@@ -515,7 +515,6 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
   openTemplates, commandsRef}: WorkbenchProps) {
   const {UnavailableTile} = useSlots();
   const revision = useSyncExternalStore(extensionRegistry.subscribe, extensionRegistry.snapshot);
-  const registeredTiles = useMemo(builtinTiles, [revision]);
   const {snapshot, dispatch, replaceLayout} = useLayout();
   const layout = snapshot?.layout;
   const workbench = useRef<HTMLElement>(null);
@@ -561,19 +560,15 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
   const root = layout?.root;
   const allPanes = useMemo(() => root ? panesIn(root) : [], [root]);
   const hidden = layout?.hidden ?? noPanes;
-  const {docked, placed, instanceIds, usedDefinitionIds} = useMemo(() => {
+  const {docked, placed, instanceIds} = useMemo(() => {
     const docked = allPanes.flatMap(pane => pane.tabs);
     const placed = new Set([...docked, ...windows.keys()]);
     for (const pane of hidden) for (const tile of pane.tabs) placed.add(tile);
     const instanceIds = new Map<UserTileInstance, string>();
-    const usedDefinitionIds = new Set<string>();
     for (const tile of placed) {
-      if (isBuiltinInstance(tile)) continue;
-      const {definitionId} = parseUserTileInstance(tile)!;
-      instanceIds.set(tile, definitionId);
-      usedDefinitionIds.add(definitionId);
+      if (!isBuiltinInstance(tile)) instanceIds.set(tile, parseUserTileInstance(tile)!.definitionId);
     }
-    return {docked, placed, instanceIds, usedDefinitionIds};
+    return {docked, placed, instanceIds};
   }, [allPanes, hidden, windows]);
   const definitionsById = useMemo(() => new Map(definitions.map(definition => [definition.id, definition])), [definitions]);
   const unavailableById = useMemo(() => new Map(unavailable.map(tile => [tile.id, tile])), [unavailable]);
@@ -586,9 +581,10 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     const id = instanceIds.get(tile)!;
     return definitionsById.get(id)?.title ?? unavailableById.get(id)?.title ?? id;
   }, [definitionsById, instanceIds, unavailableById]);
-  const choiceFor = useCallback((tile: Tile): TileChoice => {
-    return {key: tile, label: titleFor(tile), icon: isBuiltinInstance(tile) ? tileMetadata(builtinKind(tile)!).icon : 'script', value: tile};
-  }, [titleFor]);
+  function choiceFor(tile: Tile): TileChoice {
+    const kind = builtinKind(tile);
+    return {key: tile, label: titleFor(tile), icon: kind ? tileMetadata(kind).icon : 'script', value: tile};
+  }
   const maximized = allPanes.find(pane => pane.id === layout?.maximized);
   const visible = useMemo(() => visibleTiles(allPanes, maximized, compact, windows.keys()),
     [allPanes, compact, maximized, windows]);
@@ -610,9 +606,10 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
   const focusedPane = allPanes.find(pane => pane.id === focus);
   const activeTile = compact ? 'chat' : focusedPane?.active;
   const locked = layout?.locked ?? false;
+  const showSizing = sizing && !locked && !compact && allPanes.some(pane => pane.active === sizing);
   useEffect(() => {
-    if (sizing && (locked || compact || !allPanes.some(pane => pane.active === sizing))) setSizing(undefined);
-  }, [allPanes, compact, locked, sizing]);
+    if (sizing && !showSizing) setSizing(undefined);
+  }, [showSizing, sizing]);
   useLayoutEffect(() => {
     const element = workbench.current!;
     function focusPane(event: Event) {
@@ -666,8 +663,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
       if (event.type === 'drop') {
         if (item.tile) dispatch({type: 'move', tile: item.tile, ...target});
         else dispatch({type: 'swap', pane: item.pane, target: pane.id});
-        drag.current = null;
-        setDrop(undefined);
+        finishDrag();
         refocusTab();
       } else setDrop(old => old?.pane === target.pane && old.zone === target.zone && old.before === target.before ? old : target);
     }
@@ -687,16 +683,17 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     return () => listeners.abort();
   }, [allPanes, compact, dispatch, locked]);
 
-  useLayoutEffect(() => {
-    for (const tile of mounts.keys()) if (!isBuiltinTile(tile) && !placed.has(tile) && !windows.has(tile)) mounts.delete(tile);
-  }, [mounts, placed, windows]);
+  const retained = useMemo(() => {
+    const next = new Set(visited);
+    for (const tile of visited) if (!isBuiltinTile(tile) && !placed.has(tile)) next.delete(tile);
+    for (const tile of visible) if (isBuiltinInstance(tile)) next.add(tile);
+    return sameVisibleOrder(visited, next) ? visited : next;
+  }, [placed, visible, visited]);
 
   useLayoutEffect(() => {
-    const next = new Set(visited);
-    for (const tile of visited) if (!isBuiltinTile(tile) && !placed.has(tile) && !visible.has(tile)) next.delete(tile);
-    for (const tile of visible) if (isBuiltinInstance(tile)) next.add(tile);
-    if (next.size !== visited.size || [...next].some(tile => !visited.has(tile))) setVisited(next);
-  }, [placed, visible, visited]);
+    for (const tile of mounts.keys()) if (!isBuiltinTile(tile) && !placed.has(tile)) mounts.delete(tile);
+    if (retained !== visited) setVisited(retained);
+  }, [mounts, placed, retained, visited]);
 
   useLayoutEffect(() => {
     for (const [tile, record] of windows) record.root.ownerDocument.title = `${titleFor(tile)} — Oh My GUI`;
@@ -706,13 +703,15 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
   const canAdd = placed.size < MAX_LAYOUT_TILES;
   const available = useMemo(() => {
     const list: TileChoice[] = [];
-    for (const kind of registeredTiles) {
+    for (const kind of builtinTiles()) {
       if (kind === 'blank' || !isCoreTile(kind) && !extensionRegistry.isEnabled(extensionRegistry.tile(kind)!.owner)) continue;
       const tile = nextBuiltinInstance(kind, placed);
       if (!tile) continue;
-      list.push({...choiceFor(tile), label: tileMetadata(kind).title});
+      const {title, icon} = tileMetadata(kind);
+      list.push({key: tile, label: title, icon, value: tile});
     }
     if (author.status === 'ready') {
+      const usedDefinitionIds = new Set(instanceIds.values());
       for (const definition of definitions) {
         if (definition.multiple || !usedDefinitionIds.has(definition.id)) {
           list.push({key: `definition:${definition.id}`, label: definition.title, icon: 'script', value: definition});
@@ -720,7 +719,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
       }
     }
     return list;
-  }, [author.status, choiceFor, definitions, placed, registeredTiles, usedDefinitionIds]);
+  }, [author.status, definitions, instanceIds, placed, revision]);
   const canSplit = (canAdd && available.length > 0) || hidden.length > 0 || canClose;
   const apply = useCallback((action: LayoutAction) => {
     dispatch(action);
@@ -972,8 +971,8 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     });
   }
 
-  function reveals(active: Tile, tile: Tile) {
-    return tile !== active && (!canAdd || !isBuiltinInstance(tile) && !definitionsById.get(instanceIds.get(tile)!)?.multiple);
+  function canDuplicate(tile: Tile) {
+    return canAdd && (isBuiltinInstance(tile) || definitionsById.get(instanceIds.get(tile)!)?.multiple);
   }
 
   function renderGrid(tree: Tree): ReactNode {
@@ -993,6 +992,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     const menu: MenuRenderer = (mode, navigate, dismiss) => {
       const {active, tabs, id} = pane;
       const host = mounts.get(active);
+      const reveal = (tile: Tile) => tile !== active && !canDuplicate(tile);
       const choose = (run: () => void) => () => {
         dismiss();
         run();
@@ -1009,7 +1009,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
         const moveTab = (before: Tile | undefined) => run({type: 'move', pane: id, tile: active, zone: 'center', before});
         const edit = !isBuiltinInstance(active) && author.status === 'ready' && definitionsById.get(instanceIds.get(active)!)?.id;
         const hasOthers = allPanes.length > 1;
-        const canAddOrReveal = hideOpen || (canAdd && available.length > 0) || docked.some(tile => reveals(active, tile));
+        const canAddOrReveal = hideOpen || (canAdd && available.length > 0) || docked.some(reveal);
         return <>
           {locked ? unlock : <>
             <section className="tile-arrange-small">
@@ -1054,7 +1054,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
       const choices = mode === 'move' ? others.flatMap(other => other.tabs.map(choiceFor))
         : canAdd || mode === 'replace' ? addChoices(active, hideOpen) : [];
       if (adding && !hideOpen) {
-        for (const tile of docked) if (reveals(active, tile)) {
+        for (const tile of docked) if (reveal(tile)) {
           const choice = choiceFor(tile);
           if (!isBuiltinInstance(tile)) choice.label = `Reveal ${choice.label}`;
           choices.push(choice);
@@ -1177,8 +1177,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     const commands = request.kind === 'commands';
     function addPlacedTile(tile: Tile, isHidden: boolean) {
       if (!commands && (hideOpen || tile === 'blank')) return;
-      if (!locked && !compact && canAdd && (isBuiltinInstance(tile) ||
-        definitionsById.get(instanceIds.get(tile)!)?.multiple)) return;
+      if (!locked && !compact && canDuplicate(tile)) return;
       const detached = windows.has(tile);
       if (!detached && (compact && tile !== 'chat' || isHidden && locked)) return;
       const title = titleFor(tile);
@@ -1207,7 +1206,6 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
   const activePicker = picker && (!picker.source || windows.get(picker.source)?.root === picker.root) ? picker : undefined;
   const pickerTitle = activePicker?.kind === 'commands' ? 'Command palette' : 'Tile catalog';
 
-  const sizingPane = sizing && !locked && !compact && allPanes.find(pane => pane.active === sizing);
   return <section className="tile-workbench" ref={workbench} aria-label="Tile workspace" data-compact={compact} data-locked={locked}
     onContextMenu={event => {
       if (locked || compact || event.defaultPrevented || !(event.target instanceof Element)) return;
@@ -1224,7 +1222,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
       setSizing(tile);
     }}>
     {compact ? body('chat') : renderGrid(maximized ?? layout.root)}
-    {sizingPane && sizing && <MinimumDialog key={sizing} tile={sizing} title={titleFor(sizing)} saved={layout.minimums?.[sizing]}
+    {showSizing && <MinimumDialog key={sizing} tile={sizing} title={titleFor(sizing)} saved={layout.minimums?.[sizing]}
       host={windows.has(sizing) ? undefined : mounts.get(sizing)} dispatch={dispatch} close={() => setSizing(undefined)} />}
     {resetFrom && <Dialog aria-label="Reset layout?" isOpen purpose="info" width="min(90vw, 27rem)"
       onOpenChange={open => { if (!open) cancelReset(resetFrom); }}>
@@ -1249,15 +1247,14 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
         filter={activePicker.kind === 'catalog' && tileFilter}
         onDismiss={() => setPicker(undefined)} />
     </Dialog>}
-    {Array.from(new Set([...visited, ...[...visible].filter(isBuiltinInstance)]), tile =>
-      visible.has(tile) || placed.has(tile) || isBuiltinTile(tile) ? createPortal(
+    {Array.from(retained, tile => createPortal(
       tile === 'blank' ? <VStack className="tile-placeholder" align="center" justify="center" gap={2}>
         {locked ? <Text>Unlock the layout to add a tile.</Text>
           : <Button label="Choose a tile" onClick={() => setPicker({kind: 'catalog', origin: 'blank'})} />}
       </VStack> : <TileDialogHost.Provider value={mountFor(tile)}>
         <BuiltinTileContent instance={tile} host={mountFor(tile)} tile={builtinKind(tile) as Exclude<BuiltinTile, 'blank'>} shown={visible.has(tile)} visible={visible} detached={windows.has(tile)} tiles={tiles} />
       </TileDialogHost.Provider>,
-      mountFor(tile), tile) : null)}
+      mountFor(tile), tile))}
     {Array.from(visible, tile => isBuiltinInstance(tile) ? null : createPortal(userBody(tile), mountFor(tile), tile))}
   </section>;
 }

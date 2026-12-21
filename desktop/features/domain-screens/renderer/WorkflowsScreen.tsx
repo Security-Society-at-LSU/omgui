@@ -1,3 +1,4 @@
+import {useFormAction} from '../../../ui/useFormAction';
 import {client} from './client';
 import {POLL_MS, useDomainResource} from '../../../ui/useDomainResource';
 import {useEffect, useMemo, useRef, useState} from 'react';
@@ -6,12 +7,13 @@ import {VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import type {ManagedRules, Workflow, WorkflowChange} from '../shared/api';
 import {splitSelectors} from '../../preferences/shared/api';
-import {Feedback, ModelSelectors, ResourceStatus, submit, useEditorAction} from './domainScreenControls';
+import {Feedback, ModelSelectors, ResourceStatus, submit, textFields} from './domainScreenControls';
 import {useSlots} from './slots';
 
 const loadWorkflows = (_isCurrent: () => boolean, revision: string | null) => client().workflowDefinitions(revision);
 const emptyRules: ManagedRules = {kind: 'managed', name: '', description: '', allowed: [], disallowed: [], notes: '', routing: [], steps: [], blocks: []};
-const emptyWorkflow: Workflow = {role: '', models: [], rules: emptyRules};
+type WorkflowDraft = Omit<Workflow, 'models'> & {models: string};
+const emptyWorkflow: WorkflowDraft = {role: '', models: '', rules: emptyRules};
 
 type RoutingReader = (isCurrent: () => boolean) => Promise<Map<string, boolean> | undefined> | undefined;
 function routingReader(session: string | null, pending: Set<string | null>): RoutingReader {
@@ -43,6 +45,7 @@ function ManagedFields({rules, loadAgents, update}: {
   loadAgents: RoutingReader;
   update: (value: ManagedRules) => void;
 }) {
+  const field = textFields(rules, update);
   const routing = useRef<HTMLFieldSetElement>(null);
   const {value: agents, error, reload} = useDomainResource(loadAgents, routing);
   const rows = useMemo(() => {
@@ -68,8 +71,8 @@ function ManagedFields({rules, loadAgents, update}: {
   }
   return <>
     <ResourceStatus error={error} reload={reload} loading={!agents} />
-    <label>Name<input value={rules.name} required onChange={event => update({...rules, name: event.currentTarget.value})} /></label>
-    <label>Description<input value={rules.description} onChange={event => update({...rules, description: event.currentTarget.value})} /></label>
+    <label>Name<input required {...field('name')} /></label>
+    <label>Description<input {...field('description')} /></label>
     <fieldset ref={routing}>
       <legend>Agent routing</legend>
       {!rows.length && <Text type="supporting">No agent definitions to route to.</Text>}
@@ -105,16 +108,18 @@ function ManagedFields({rules, loadAgents, update}: {
     </fieldset>
     <fieldset>
       <legend>Rule blocks</legend>
-      <VStack gap={2}>{rules.blocks.map((block, index) => <VStack key={index} gap={1}>
-        <label>Block {index + 1} heading<input value={block.heading} onChange={event => update({...rules,
-          blocks: rules.blocks.map((value, at) => at === index ? {...value, heading: event.currentTarget.value} : value)})} /></label>
-        <label>Block {index + 1} Markdown<textarea value={block.text} onChange={event => update({...rules,
-          blocks: rules.blocks.map((value, at) => at === index ? {...value, text: event.currentTarget.value} : value)})} /></label>
-        <Button label={`Remove block ${index + 1}`} size="sm" type="button" variant="ghost" onClick={() => update({...rules, blocks: rules.blocks.filter((_, at) => index !== at)})} />
-      </VStack>)}</VStack>
+      <VStack gap={2}>{rules.blocks.map((block, index) => {
+        const blockField = textFields(block, next => update({...rules,
+          blocks: rules.blocks.map((row, at) => at === index ? next : row)}));
+        return <VStack key={index} gap={1}>
+          <label>Block {index + 1} heading<input {...blockField('heading')} /></label>
+          <label>Block {index + 1} Markdown<textarea {...blockField('text')} /></label>
+          <Button label={`Remove block ${index + 1}`} size="sm" type="button" variant="ghost" onClick={() => update({...rules, blocks: rules.blocks.filter((_, at) => index !== at)})} />
+        </VStack>;
+      })}</VStack>
       <Button label="Add block" type="button" size="sm" variant="secondary" onClick={() => update({...rules, blocks: [...rules.blocks, {heading: '', text: ''}]})} />
     </fieldset>
-    <label>Notes<textarea value={rules.notes} onChange={event => update({...rules, notes: event.currentTarget.value})} /></label>
+    <label>Notes<textarea {...field('notes')} /></label>
   </>;
 }
 
@@ -131,28 +136,29 @@ export function WorkflowsScreen({session, harness, project = null}: {
   const [pendingAgents] = useState(() => new Set<string | null>());
   const loadAgents = useMemo(() => routingReader(session, pendingAgents), [session, pendingAgents]);
   const {applyModelChoice} = useSlots();
-  const apply = useEditorAction();
+  const apply = useFormAction();
   useEffect(apply.clear, [session, harness, project, apply.clear]);
   const applyRole = (value: string) => apply.run(async () => {
     if (harness !== 'omp') return;
     const warning = await applyModelChoice({session, harness, project}, {kind: 'role', value});
     return warning ?? (session ? `Selected ${value} for the current session.` : `Selected ${value} for the next omp session.`);
   });
-  const [editor, setEditor] = useState<{revision: string; previousRole: string | null; draft: Workflow; models: string}>();
-  const {busy, feedback, clear, run} = useEditorAction();
+  const [editor, setEditor] = useState<{revision: string; previousRole: string | null; draft: WorkflowDraft}>();
+  const {busy, feedback, clear, run} = useFormAction();
   const data = definitions.value;
-  const {revision = data?.revision, previousRole = null, draft = emptyWorkflow, models: modelText = ''} = editor ?? {};
+  const {revision = data?.revision, previousRole = null, draft = emptyWorkflow} = editor ?? {};
   const conflict = data?.revision !== revision;
   const {rules} = draft;
   function choose(workflow?: Workflow, copy = false, baseline = data?.revision) {
-    const next = workflow && copy ? copyWorkflow(workflow) : workflow ?? emptyWorkflow;
+    const next = workflow && copy ? copyWorkflow(workflow) : workflow;
+    const draft = next ? {...next, models: next.models.join(', ')} : emptyWorkflow;
     clear();
-    setEditor(baseline ? {revision: baseline, previousRole: copy ? null : workflow?.role ?? null, draft: next, models: next.models.join(', ')} : undefined);
+    setEditor(baseline ? {revision: baseline, previousRole: copy ? null : workflow?.role ?? null, draft} : undefined);
   }
-  function update(next: Workflow, models = modelText) {
-    if (!revision) return;
-    setEditor({revision, previousRole, draft: next, models});
+  function update(draft: WorkflowDraft) {
+    if (revision) setEditor({revision, previousRole, draft});
   }
+  const field = textFields(draft, update);
   function save(change: WorkflowChange) {
     if (!data || !revision || conflict) return;
     return run(async () => {
@@ -192,12 +198,12 @@ export function WorkflowsScreen({session, harness, project = null}: {
       <Feedback error={feedback.error ?? (conflict ? 'Workflow files changed on disk. Reload the saved workflow before saving.' : undefined)} notice={feedback.notice} />
       {conflict && <Button label="Reload saved workflow" size="sm" onClick={() => choose(data.workflows.find(row => row.role === previousRole))} />}
       <form className="preferences-fields" onSubmit={submit(() =>
-        save({kind: 'save', previousRole, workflow: {...draft, models: splitSelectors(modelText)}}))}>
+        save({kind: 'save', previousRole, workflow: {...draft, models: splitSelectors(draft.models)}}))}>
         <fieldset disabled={busy} className="preferences-fields">
-          <label>Role<input value={draft.role} maxLength={128} readOnly={rules.kind === 'external'}
-            placeholder={previousRole ? '' : 'Generated from the workflow name if blank'} onChange={event => update({...draft, role: event.currentTarget.value})} /></label>
+          <label>Role<input {...field('role')} maxLength={128} readOnly={rules.kind === 'external'}
+            placeholder={previousRole ? '' : 'Generated from the workflow name if blank'} /></label>
           {rules.kind === 'external' && <Text type="supporting">This workflow was edited outside Oh My GUI and cannot be renamed here.</Text>}
-          <ModelSelectors value={modelText} placeholder="provider/model, @default" onChange={value => update(draft, value)} />
+          <ModelSelectors placeholder="provider/model, @default" {...field('models')} />
           {rules.kind === 'managed' ?
             <ManagedFields rules={rules} loadAgents={loadAgents} update={rules => update({...draft, rules})} />
             : rules.kind === 'none' ? <Text type="supporting">No RULES.md section for this role.</Text>

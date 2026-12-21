@@ -1,4 +1,5 @@
-import {useEffect, useRef, useState} from 'react';
+import {useCallback, useRef, useState} from 'react';
+import {useDomainResource} from '../../../ui/useDomainResource';
 import {DropdownMenuCheckboxItem, DropdownMenuDivider, DropdownMenuItem, DropdownMenuSubMenu} from '@astryxdesign/core/DropdownMenu';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
@@ -6,7 +7,8 @@ import {TextInput} from '@astryxdesign/core/TextInput';
 import {ArrowUpRight, Plug, Puzzle, UserRoundPlus} from 'lucide-react';
 import {PLUGIN_HARNESSES, type PluginRow} from '../shared/api';
 import {client} from './client';
-import {actionFor, detailKey} from './toolsModel';
+import {detailKey, hit} from './toolsModel';
+import {usePluginPreview} from './usePluginPreview';
 
 export function PluginMenu({harness, project, onAccounts, onManage}: {
   harness?: string | null;
@@ -17,64 +19,32 @@ export function PluginMenu({harness, project, onAccounts, onManage}: {
   const source = PLUGIN_HARNESSES.find(id => id === (harness === 'claude-code' ? 'claude' : harness));
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
-  const [rows, setRows] = useState<PluginRow[]>();
-  const [notice, setNotice] = useState<string>();
-  const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
   const results = useRef<HTMLElement>(null);
-  const generation = useRef(0);
-
-  useEffect(() => {
-    if (!open || !source) return;
-    let stale = false;
-    void client().toolsPlugins(source, project, false).then(listing => {
-      if (stale) return;
-      setRows(listing.rows.filter(row => row.installed !== 'no'));
-      if (listing.notices.length) setNotice('Some plugins could not be loaded.');
-    }, () => {
-      if (stale) return;
-      setRows([]);
-      setNotice('Could not load plugins.');
-    });
-    return () => { stale = true; };
-  }, [open, source, project, revision]);
-
-  useEffect(() => () => { generation.current++; }, []);
+  const read = useCallback(() => open && source ? client().toolsPlugins(source, project, false) : undefined, [open, source, project]);
+  const listing = useDomainResource(read);
+  const actions = usePluginPreview(project, listing.reload);
+  const {outcome, error} = actions.state;
+  const notice = outcome?.ok ? outcome.reload : outcome?.summary;
+  const rows = listing.error ? [] : listing.value?.rows.filter(row => row.installed !== 'no');
+  const message = listing.error ? 'Could not load plugins.' : error
+    ?? (listing.value?.notices.length && !busy ? 'Some plugins could not be loaded.' : notice);
 
   async function toggle(row: PluginRow, kind: 'enable' | 'disable') {
     if (!source || busy) return;
-    const current = generation.current;
     setBusy(true);
-    setNotice(undefined);
-    let pending: number | undefined;
-    try {
-      const preview = await client().toolsPluginPreview(project, actionFor(source, row, kind));
-      pending = preview.id;
-      if (current !== generation.current) return;
-      const outcome = await client().toolsPluginRun(pending);
-      pending = undefined;
-      if (outcome && current === generation.current) {
-        setNotice(outcome.ok ? outcome.reload ?? undefined : outcome.summary);
-        setRevision(value => value + 1);
-      }
-    } catch {
-      if (current === generation.current) setNotice('Could not update ' + row.name + '.');
-    } finally {
-      if (pending !== undefined) void client().toolsPluginCancel(pending).catch(() => {});
-      setBusy(false);
-    }
+    await actions.toggle(source, row, kind);
+    setBusy(false);
   }
 
-  const filter = query.trim().toLowerCase();
-  const matches = rows?.filter(row => [row.name, row.id, row.publisher].some(value => value?.toLowerCase().includes(filter)));
+  const filter = query.trim();
+  const matches = rows?.filter(row => hit(filter, row.name, row.id, row.publisher));
   const empty = !source ? 'Plugins unavailable' : !rows ? 'Loading…' : filter ? 'No matches' : 'No plugins installed';
   return <DropdownMenuSubMenu label="Plugins" icon={Plug} menuWidth="min(20rem, 92vw)" onOpenChange={next => {
     setOpen(next);
     if (!next) {
-      generation.current++;
+      actions.onCancel();
       setQuery('');
-      setRows(undefined);
-      setNotice(undefined);
     }
   }} header={<TextInput size="sm" label="Search plugins" isLabelHidden placeholder="Search plugins" startIcon="search"
     value={query} onChange={setQuery} autoComplete="off" hasSpellCheck={false} onKeyDown={event => {
@@ -98,8 +68,8 @@ export function PluginMenu({harness, project, onAccounts, onManage}: {
           value={action === 'disable'} onChange={() => void toggle(row, action)}
           endContent={<HStack aria-hidden className="plugin-switch" />} />;
       })}
-      {!matches?.length && !notice && <DropdownMenuItem label={empty} isDisabled />}
-      {notice && <Text type="supporting" role="status">{notice}</Text>}
+      {!matches?.length && !message && <DropdownMenuItem label={empty} isDisabled />}
+      {message && <Text type="supporting" role="status">{message}</Text>}
     </VStack>
     <DropdownMenuDivider />
     <DropdownMenuItem icon={UserRoundPlus} label="Accounts" onClick={onAccounts} />

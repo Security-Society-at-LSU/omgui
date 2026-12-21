@@ -1,7 +1,7 @@
 import {observeResize} from '../../../ui/sharedResizeObserver';
 import {TileTabs} from '../../../ui/TileTabs';
 import {memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
-  type Dispatch, type FocusEvent, type KeyboardEvent, type MouseEvent, type PointerEvent, type SetStateAction} from 'react';
+  type Dispatch, type KeyboardEvent, type PointerEvent, type SetStateAction, type SyntheticEvent} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {Text} from '@astryxdesign/core/Text';
 import type {DetailedJamRun, JamAction, JamNode} from '../shared/api';
@@ -60,9 +60,9 @@ function edgeTone(edge: DetailedJamRun['edges'][number], back: boolean) {
   }
 }
 
-function targetIndex(event: MouseEvent | PointerEvent | KeyboardEvent | FocusEvent) {
-  const value = (event.target as Element).closest<HTMLElement>('[data-jam-index]')?.dataset.jamIndex;
-  return value === undefined ? undefined : Number(value);
+function targetNode(event: SyntheticEvent) {
+  const button = (event.target as Element).closest<HTMLButtonElement>('button[data-jam-index]');
+  return button && {button, index: Number(button.dataset.jamIndex)};
 }
 
 const Scene = memo(function Scene({run, layout, selected, focused}: {
@@ -122,8 +122,8 @@ function panFrom(camera: Camera, dx: number, dy: number): Camera {
   return {...camera, x: camera.x + dx, y: camera.y + dy};
 }
 
-function dragPosition(drag: Extract<Grab, {kind: 'node'}>, dx: number, dy: number): Placement {
-  return {id: drag.node, x: drag.origin.x + dx / drag.camera.scale, y: drag.origin.y + dy / drag.camera.scale};
+function dragPosition({node, origin, dx, dy, camera}: Extract<Grab, {kind: 'node'}>): Placement {
+  return {id: node, x: origin.x + dx / camera.scale, y: origin.y + dy / camera.scale};
 }
 
 function Canvas({run, savedLayout, position, place, selectedIndex, choose, camera, setCamera}: {
@@ -157,13 +157,17 @@ function Canvas({run, savedLayout, position, place, selectedIndex, choose, camer
     setCamera(pending.camera);
   }, [setCamera]);
 
-  function zoomAt(factor: number) {
+  const changeCamera = useCallback((transform: (base: Camera) => Camera | null) => {
     flushWheel();
     setCamera(value => {
       const base = value ?? fit;
-      const next = zoomAround(base, factor, minZoom, size.width / 2, size.height / 2);
+      const next = transform(base);
       return next === base ? value : next;
     });
+  }, [fit, flushWheel, setCamera]);
+
+  function zoomAt(factor: number) {
+    changeCamera(base => zoomAround(base, factor, minZoom, size.width / 2, size.height / 2));
   }
 
   useEffect(() => {
@@ -192,12 +196,8 @@ function Canvas({run, savedLayout, position, place, selectedIndex, choose, camer
   }, []);
 
   const revealNode = useCallback((index: number) => {
-    flushWheel();
-    setCamera(value => {
-      const next = reveal(value ?? fit, layout.nodes[index], size);
-      return next === fit ? value : next;
-    });
-  }, [layout.nodes, size, fit, flushWheel, setCamera]);
+    changeCamera(base => reveal(base, layout.nodes[index], size));
+  }, [layout.nodes, size, changeCamera]);
 
   const selected = run.nodes[selectedIndex]?.id ?? null;
   const selection = useRef<string | null>(null);
@@ -207,22 +207,26 @@ function Canvas({run, savedLayout, position, place, selectedIndex, choose, camer
     if (selectedIndex >= 0) revealNode(selectedIndex);
   }, [selected, selectedIndex, size, revealNode]);
 
+  const cameraControls = [
+    {keys: ['f', 'F'], label: 'Fit', tooltip: 'Fit graph (F)', run: () => changeCamera(() => null)},
+    {keys: ['0'], label: '100%', tooltip: 'Actual size (0)', run: () => changeCamera(() => frame(layout.bounds, size, 1))},
+    {keys: ['-', '−'], label: 'Zoom out', tooltip: 'Zoom out (−)', icon: '−', run: () => zoomAt(1 / ZOOM)},
+    {keys: ['+', '='], label: 'Zoom in', tooltip: 'Zoom in (+)', icon: '+', run: () => zoomAt(ZOOM)},
+  ];
+
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
     if (event.altKey || event.ctrlKey || event.metaKey) return;
     const active = grab.current;
     if (active && event.key !== 'Escape') return;
-    const at = targetIndex(event);
+    const at = targetNode(event)?.index;
     const key = event.key;
+    const control = cameraControls.find(item => item.keys.includes(key));
     const x = key === 'ArrowLeft' ? 1 : key === 'ArrowRight' ? -1 : 0;
     const y = key === 'ArrowUp' ? 1 : key === 'ArrowDown' ? -1 : 0;
     if (active) cancelGrab(active);
-    else if (key === 'f' || key === 'F') resetCamera(null);
-    else if (key === '0') resetCamera(frame(layout.bounds, size, 1));
-    else if (key === '+' || key === '=') zoomAt(ZOOM);
-    else if (key === '-' || key === '−') zoomAt(1 / ZOOM);
+    else if (control) control.run();
     else if ((x || y) && (at === undefined || event.shiftKey)) {
-      flushWheel();
-      setCamera(value => panFrom(value ?? fit, x * 48, y * 48));
+      changeCamera(base => panFrom(base, x * 48, y * 48));
     } else if (key === 'Home' || key === 'End' || (at !== undefined && (x || y))) {
       let next: number;
       if (key === 'Home') next = 0;
@@ -239,50 +243,43 @@ function Canvas({run, savedLayout, position, place, selectedIndex, choose, camer
     event.stopPropagation();
   }
 
-  function resetCamera(next: Camera | null) {
-    flushWheel();
-    setCamera(next);
-  }
-
   function startGrab(event: PointerEvent<HTMLElement>) {
     if (grab.current || !event.isPrimary || (event.button !== 0 && event.button !== 1)) return;
     suppressClick.current = false;
-    const at = event.button === 0 ? targetIndex(event) : undefined;
+    const node = event.button === 0 ? targetNode(event) : null;
     flushWheel();
     const pointer = {id: event.pointerId, x: event.clientX, y: event.clientY, dx: 0, dy: 0,
       camera: committed.current, moved: false, painted: false};
-    const capture = at === undefined ? event.currentTarget : (event.target as Element).closest<HTMLButtonElement>('button[data-jam-index]')!;
+    const capture = node?.button ?? event.currentTarget;
     if (event.button === 1) event.preventDefault();
-    if (at === undefined) capture.focus({preventScroll: true});
+    if (!node) capture.focus({preventScroll: true});
     capture.setPointerCapture(event.pointerId);
-    grab.current = at === undefined
+    grab.current = !node
       ? {...pointer, capture, kind: 'pan', clears: event.button === 0}
-      : {...pointer, capture, kind: 'node', node: run.nodes[at].id, origin: layout.nodes[at]};
+      : {...pointer, capture, kind: 'node', node: run.nodes[node.index].id, origin: layout.nodes[node.index]};
   }
 
-  function moveGrab(event: PointerEvent<HTMLElement>) {
+  function updateGrab(event: PointerEvent<HTMLElement>) {
     const drag = grab.current;
     if (!drag || event.pointerId !== drag.id) return;
+    if (event.type !== 'pointermove' && event.type !== 'pointerup') return cancelGrab(drag);
     drag.dx = event.clientX - drag.x;
     drag.dy = event.clientY - drag.y;
-    if (!drag.moved && Math.hypot(drag.dx, drag.dy) < 4) return;
-    drag.moved = true;
+    drag.moved ||= Math.hypot(drag.dx, drag.dy) >= 4;
+    if (event.type === 'pointerup') return finishGrab(drag, event);
+    if (!drag.moved) return;
     drag.frame ??= requestAnimationFrame(() => {
       drag.frame = undefined;
       if (!drag.painted) setDragging(true);
       drag.painted = true;
-      if (drag.kind === 'node') setDraft({placement: dragPosition(drag, drag.dx, drag.dy), camera: drag.camera});
+      if (drag.kind === 'node') setDraft({placement: dragPosition(drag), camera: drag.camera});
       else setCamera(panFrom(drag.camera, drag.dx, drag.dy));
     });
   }
 
-  function finishGrab(event: PointerEvent<HTMLElement>) {
-    const drag = grab.current;
-    if (!drag || event.pointerId !== drag.id) return;
-    if (event.type !== 'pointerup') return cancelGrab(drag);
+  function finishGrab(drag: Grab, event: PointerEvent<HTMLElement>) {
     clearGrab(drag);
-    const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
-    const moved = drag.moved || Math.hypot(dx, dy) >= 4;
+    const {dx, dy, moved} = drag;
     if (drag.kind === 'pan') {
       if (moved) setCamera(panFrom(drag.camera, dx, dy));
       else if (drag.clears) choose(null);
@@ -292,7 +289,7 @@ function Canvas({run, savedLayout, position, place, selectedIndex, choose, camer
       suppressClick.current = true;
       if (dx || dy) {
         setCamera(drag.camera);
-        place(dragPosition(drag, dx, dy));
+        place(dragPosition(drag));
       }
     } else {
       const hit = drag.capture.ownerDocument.elementFromPoint(event.clientX, event.clientY);
@@ -318,16 +315,16 @@ function Canvas({run, savedLayout, position, place, selectedIndex, choose, camer
   return <>
     <p className="jam-graph-sr-only" id={instructions}>Drag a node to move it or drag the background to pan. On a node, arrow keys follow dependencies and Enter opens details. Press F to fit, plus or minus to zoom, or 0 for actual size.</p>
     <section className="jam-graph-viewport" ref={surface} tabIndex={0} aria-label="Dependency canvas" aria-describedby={instructions}
-      data-dragging={dragging} onKeyDown={onKeyDown} onPointerDown={startGrab} onPointerMove={moveGrab}
-      onPointerUp={finishGrab} onPointerCancel={finishGrab} onLostPointerCapture={finishGrab}
+      data-dragging={dragging} onKeyDown={onKeyDown} onPointerDown={startGrab} onPointerMove={updateGrab}
+      onPointerUp={updateGrab} onPointerCancel={updateGrab} onLostPointerCapture={updateGrab}
       onFocus={event => {
-        const index = targetIndex(event);
+        const index = targetNode(event)?.index;
         if (index === undefined) return;
         setFocus(run.nodes[index].id);
         if (!grab.current && (event.target as Element).matches(':focus-visible')) revealNode(index);
       }} onClick={event => {
         if (suppressClick.current && event.detail !== 0) return;
-        const index = targetIndex(event);
+        const index = targetNode(event)?.index;
         if (index !== undefined) choose(run.nodes[index].id);
       }}>
       <figure className="jam-graph-scene" aria-label="Graph nodes and edges" style={{transform: `translate(${current.x}px,${current.y}px) scale(${current.scale})`}}>
@@ -335,10 +332,8 @@ function Canvas({run, savedLayout, position, place, selectedIndex, choose, camer
       </figure>
     </section>
     <fieldset className="jam-graph-camera" aria-label="Canvas zoom">
-      <Button label="Fit" tooltip="Fit graph (F)" size="sm" variant="ghost" onClick={() => resetCamera(null)} />
-      <Button label="100%" tooltip="Actual size (0)" size="sm" variant="ghost" onClick={() => resetCamera(frame(layout.bounds, size, 1))} />
-      <Button label="Zoom out" tooltip="Zoom out (−)" size="sm" variant="ghost" onClick={() => zoomAt(1 / ZOOM)}>−</Button>
-      <Button label="Zoom in" tooltip="Zoom in (+)" size="sm" variant="ghost" onClick={() => zoomAt(ZOOM)}>+</Button>
+      {cameraControls.map(({label, tooltip, icon, run}) =>
+        <Button key={label} label={label} tooltip={tooltip} size="sm" variant="ghost" onClick={run}>{icon}</Button>)}
       <output aria-label="Zoom level">{Math.round(current.scale * 100)}%</output>
     </fieldset>
   </>;

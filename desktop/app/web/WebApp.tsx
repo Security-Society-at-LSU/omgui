@@ -3,6 +3,7 @@ import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
 import {Heading} from '@astryxdesign/core/Heading';
+import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Spinner} from '@astryxdesign/core/Spinner';
@@ -54,28 +55,28 @@ function MountedWorkspace({attachTheme, children}: Pick<WebAppProps, 'attachThem
 }
 
 function InstallHint() {
-  const [standalone] = useState(() => matchMedia('(display-mode: standalone)'));
-  const installed = useSyncExternalStore(listener => {
-    standalone.addEventListener('change', listener);
-    return () => standalone.removeEventListener('change', listener);
-  }, () => standalone.matches);
+  const installed = useMediaQuery('(display-mode: standalone)');
   return installed ? null : <Text as="p" type="supporting" color="secondary">
     Want an app icon? Choose Install app in your browser menu or Share → Add to Home Screen, then request access from the installed app. It may need separate approval.
   </Text>;
 }
 
 function Access({state, web: {pair, retry}}: {state: WebConnection; web: WebClient}) {
+  function prompt(label: string, message: string, action = pair) {
+    return <>
+      <Text as="p">{message}</Text>
+      <Button label={label} variant="primary" onClick={() => void action()} />
+      {state.phase === 'unpaired' && <InstallHint />}
+    </>;
+  }
+
   switch (state.phase) {
     case 'checking':
       return <Spinner label="Connecting to Oh My GUI…" />;
     case 'requesting':
       return <Spinner label="Requesting access…" />;
     case 'unpaired':
-      return <>
-        <Text as="p">Request access, then approve this browser in Oh My GUI on your computer.</Text>
-        <Button label="Request access" variant="primary" onClick={() => void pair()} />
-        <InstallHint />
-      </>;
+      return prompt('Request access', 'Request access, then approve this browser in Oh My GUI on your computer.');
     case 'pending':
       return <>
         <Text as="p">On your computer, approve the Oh My GUI prompt only if it shows this code:</Text>
@@ -83,28 +84,17 @@ function Access({state, web: {pair, retry}}: {state: WebConnection; web: WebClie
         <Spinner label="Waiting for approval…" />
       </>;
     case 'busy':
+      return prompt('Try again', 'Another browser is waiting for approval. Approve or deny it on the computer first.');
     case 'full':
-      return <>
-        <Text as="p">{state.phase === 'busy'
-          ? 'Another browser is waiting for approval. Approve or deny it on the computer first.'
-          : 'All 32 browser slots are in use. Revoke a browser in Settings → Web app on the computer first.'}</Text>
-        <Button label="Try again" variant="primary" onClick={() => void pair()} />
-      </>;
+      return prompt('Try again', 'All 32 browser slots are in use. Revoke a browser in Settings → Web app on the computer first.');
     case 'denied':
-      return <>
-        <Text as="p">The request for this browser was denied on your computer.</Text>
-        <Button label="Request access again" variant="primary" onClick={() => void pair()} />
-      </>;
+      return prompt('Request access again', 'The request for this browser was denied on your computer.');
     case 'revoked':
-      return <>
-        <Text as="p">This browser can no longer use Oh My GUI. Request access again only if you still need it.</Text>
-        <Button label="Request access again" variant="primary" onClick={() => void pair()} />
-      </>;
+      return prompt('Request access again', 'This browser can no longer use Oh My GUI. Request access again only if you still need it.');
     default:
-      return <>
-        <Text as="p">Make sure Oh My GUI is running on your computer and this device is connected to your tailnet. This page keeps trying while it is open.</Text>
-        <Button label="Try again" variant="primary" onClick={() => void retry()} />
-      </>;
+      return prompt('Try again',
+        'Make sure Oh My GUI is running on your computer and this device is connected to your tailnet. This page keeps trying while it is open.',
+        retry);
   }
 }
 
@@ -138,6 +128,7 @@ export function WebApp({web, WebConnected, attachTheme, children}: WebAppProps) 
   const {connection} = web;
   const state = useSyncExternalStore(connection.subscribe, connection.get);
   const choice = useSyncExternalStore(projectChoice.subscribe, projectChoice.get);
+  const title = titles[state.phase] ?? 'Connect this browser';
   const blocked = state.phase !== 'connected' && state.phase !== 'reconnecting';
   return <>
     <WebWorkspace state={state} WebConnected={WebConnected}>
@@ -146,9 +137,9 @@ export function WebApp({web, WebConnected, attachTheme, children}: WebAppProps) 
     {state.workspace && choice && <ProjectChooser key={choice.id} choice={choice} />}
     {state.phase === 'reconnecting' &&
       <div className="web-status"><Banner status="warning" role="status" title="Reconnecting to Oh My GUI…" /></div>}
-    {blocked && <Dialog isOpen aria-label={titles[state.phase] ?? 'Connect this browser'} purpose="info"
+    {blocked && <Dialog isOpen aria-label={title} purpose="info"
       width="min(90vw, 30rem)" onOpenChange={() => {}}>
-      <DialogHeader title={titles[state.phase] ?? 'Connect this browser'} />
+      <DialogHeader title={title} />
       <VStack gap={3} padding={3} align="start">
         <Access state={state} web={web} />
       </VStack>

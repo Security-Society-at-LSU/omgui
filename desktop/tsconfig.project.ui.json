@@ -23,6 +23,7 @@
     "ui/slots.ts",
     "ui/tileZoom.ts",
     "ui/useDomainResource.ts",
+    "ui/useFormAction.ts",
     "ui/usePaneSlot.ts"
   ],
   "references": [

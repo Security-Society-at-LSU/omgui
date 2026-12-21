@@ -1,4 +1,7 @@
+import {useFormAction} from './useFormAction';
 import {useEffect, useMemo, useState, type ReactNode} from 'react';
+import {errorMessage} from '../app/shared/errorMessage';
+import {Dialog, DialogHeader} from './TileDialog';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
@@ -77,4 +80,48 @@ export function PinButton({id, pinned, onPin, variant = 'ghost'}: {
 }) {
   return <Button label={pinned ? 'Unpin' : 'Pin'} size="sm" variant={variant}
     isDisabled={pinned === undefined} onClick={() => void onPin(id, !pinned)} />;
+}
+
+type HistoryAction = {
+  title: string;
+  onClose: () => void;
+  onSubmit: (name: string) => Promise<void>;
+  onSuccess: (name: string) => void;
+} & (
+  | {kind: 'rename'; label: string; name: string; original?: string}
+  | {kind: 'delete'; children: ReactNode}
+  | {kind: 'move'; confirm: string; valid: boolean; children: (pending: boolean) => ReactNode}
+);
+
+export function HistoryActionDialog(props: HistoryAction) {
+  const {title, onClose, onSubmit, onSuccess} = props;
+  const [name, setName] = useState(props.kind === 'rename' ? props.name : '');
+  const {busy: pending, feedback: {error}, run} = useFormAction(errorMessage);
+  const deleting = props.kind === 'delete';
+  const valid = deleting || (props.kind === 'rename'
+    ? !!name.trim() && name.trim() !== (props.original ?? props.name)
+    : props.valid);
+
+  function submit() {
+    if (valid) void run(async () => {
+      await onSubmit(name);
+      onSuccess(name);
+    });
+  }
+
+  return <Dialog aria-label={title} isOpen width="min(90vw, 27rem)" purpose={deleting ? 'info' : 'form'}
+    onOpenChange={open => { if (!open && !pending) onClose(); }}>
+    <VStack gap={3}>
+      <DialogHeader title={title} />
+      {props.kind === 'rename'
+        ? <TextInput label={props.label} value={name} onChange={setName} isReadOnly={pending} hasAutoFocus onEnter={submit} />
+        : deleting ? <Text as="p">{props.children}</Text> : props.children(pending)}
+      {error && <Text type="supporting" role="alert">{error}</Text>}
+      <HStack gap={2} hAlign="end">
+        <Button label="Cancel" variant="ghost" isDisabled={pending} onClick={onClose} />
+        <Button label={props.kind === 'move' ? props.confirm : title} isLoading={pending} isDisabled={!valid && !pending}
+          variant={deleting ? 'destructive' : 'primary'} onClick={submit} />
+      </HStack>
+    </VStack>
+  </Dialog>;
 }

@@ -1,5 +1,5 @@
 import {client} from './client';
-import {useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent} from 'react';
+import {useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {Text} from '@astryxdesign/core/Text';
 import type {ModelCatalog} from '../shared/api';
@@ -9,6 +9,17 @@ function loadCatalog() {
   return queuedCatalog ??= Promise.resolve().then(() => {
     queuedCatalog = undefined;
     return client().modelsCatalog();
+  });
+}
+
+type TextControl = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+type TextKey<T> = {[K in keyof T]-?: string extends T[K] ? K : never}[keyof T];
+
+export function textFields<T extends object>(draft: T, update: (next: T) => void, disabled?: boolean) {
+  return <K extends TextKey<T>>(key: K) => ({
+    value: draft[key],
+    disabled,
+    onChange: (event: ChangeEvent<TextControl>) => update({...draft, [key]: event.currentTarget.value}),
   });
 }
 
@@ -27,30 +38,6 @@ export function defaultOptions(value: string, options: string[], label = (option
   </>;
 }
 
-export function useEditorAction(describeError: (cause: unknown) => string = String) {
-  const pending = useRef(false);
-  const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<{error?: string; notice?: string}>({});
-  const clear = useCallback(() => setFeedback({}), []);
-
-  async function run(action: () => Promise<string | void>) {
-    if (pending.current) return;
-    pending.current = true;
-    setBusy(true);
-    clear();
-    try {
-      const notice = await action();
-      if (notice) setFeedback({notice});
-    } catch (cause) {
-      setFeedback({error: describeError(cause)});
-    } finally {
-      pending.current = false;
-      setBusy(false);
-    }
-  }
-  return {busy, feedback, clear, run};
-}
-
 export function Feedback({error, notice}: {error?: string; notice?: string}) {
   return <>{error && <Text as="p" role="alert" className="preferences-error">{error}</Text>}
     {notice && <Text as="p" role="status">{notice}</Text>}</>;
@@ -62,7 +49,7 @@ export function ResourceStatus({error, reload, loading}: {error?: string; reload
 }
 
 export function ModelSelectors({value, placeholder, onChange}: {
-  value: string; placeholder: string; onChange: (value: string) => void;
+  value: string; placeholder: string; onChange: (event: ChangeEvent<HTMLInputElement>) => void;
 }) {
   const id = useId();
   const [catalog, setCatalog] = useState<ModelCatalog>();
@@ -94,7 +81,7 @@ export function ModelSelectors({value, placeholder, onChange}: {
         openOnArrival.current = !catalog && !value && event.key === 'ArrowDown' ? event.currentTarget : null;
       }}
       onBlur={() => { openOnArrival.current = null; }}
-      onChange={event => onChange(event.currentTarget.value)} /></label>
+      onChange={onChange} /></label>
     {suggestions}
   </>;
 }
