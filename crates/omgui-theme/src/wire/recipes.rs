@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use super::Values;
+use super::Declarations;
 use crate::recipe::{BG, BORDER, BORDER_WIDTH, FIELDS, RecipeField, Value};
 use crate::model::Color;
 use crate::{Interaction, Paint, StyleKey, StyleSpec, StyleState, TokenSet, hex_string};
@@ -61,22 +61,20 @@ fn fields(set: &TokenSet, spec: StyleSpec) -> impl Iterator<Item = (RecipeField,
     })
 }
 
-pub(super) fn resolve(set: &TokenSet, declared: &Values, mut add: impl FnMut(String, String, Option<&str>)) -> Recipes {
+pub(super) fn resolve(set: &TokenSet, declared: &Declarations<'_>, mut add: impl FnMut(String, String, Option<&str>)) -> Recipes {
     let has_styles = declared.keys().any(|key| key.starts_with("style."));
     let mut named = [None; 18];
     for &state in StyleState::ALL { named[mask(state.into())] = Some(state); }
     Recipes(set.styles.keys().map(|&key| {
-        let base = set.spec_of(key, StyleState::Base);
         let bare = matches!((key.component, key.part), ("editor" | "input", "bare"));
         let mut solid_bg = None;
         let mut specs: Vec<StyleSpec> = Vec::new();
         let states = std::array::from_fn(|mask| {
-            let state = interaction(mask);
-            let mut spec = if mask == 0 { base } else { set.spec_with(key, state) };
-            let origin = |(field, get): RecipeField| {
+            let (mut spec, slot) = set.resolve_spec(key, interaction(mask));
+            let origin = |field: RecipeField| {
                 if !has_styles { return None; }
-                let (slot, state) = set.field_slot(key, state, get)?;
-                declared.get(&recipe_key(slot, state, field)).map(String::as_str)
+                let (key, state) = slot(field)?;
+                declared.get(&recipe_key(key, state, field.0)).copied()
             };
             if let Some(bg) = spec.bg && set.transparent_ground(key, spec.bg) {
                 if mask == 0 { solid_bg = Some(hex_string(set.paint(bg))); }
@@ -87,8 +85,10 @@ pub(super) fn resolve(set: &TokenSet, declared: &Values, mut add: impl FnMut(Str
                     add(recipe_key(key, name, field.0), value, origin(field));
                 }
             }
-            spec.padding_x = base.padding_x;
-            spec.padding_y = base.padding_y;
+            if let Some(base) = specs.first() {
+                spec.padding_x = base.padding_x;
+                spec.padding_y = base.padding_y;
+            }
             if bare {
                 if origin(BG).is_none() { spec.bg = Some(Paint::Literal(Color::TRANSPARENT)); }
                 if origin(BORDER).is_none() && origin(BORDER_WIDTH).is_none() {

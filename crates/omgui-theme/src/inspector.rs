@@ -1,8 +1,10 @@
-use super::{ColorRole, Interaction, Paint, StyleKey, ThemeCatalog, TokenSet, UserTheme, Variant, builtin_tokens, hex_string};
+use super::{Interaction, Paint, StyleKey, ThemeCatalog, TokenSet, UserTheme, builtin_tokens, hex_string};
 use crate::recipe::{FIELDS, Value};
 use std::collections::HashMap;
 use crate::Appearance;
-use std::fmt;
+use std::fmt::Write;
+#[cfg(test)]
+use super::{ColorRole, Variant};
 
 pub struct Field {
     pub name: &'static str,
@@ -14,68 +16,38 @@ pub fn inspect(catalog: &ThemeCatalog, set: &TokenSet, appearance: &Appearance, 
     inspect_layers(set, &catalog.theme_chain(appearance.theme.as_str()), &appearance.overrides, key, state)
 }
 
-#[derive(Clone, Copy)]
-enum Layer<'a> {
-    Builtin(Variant),
-    Parent(&'a UserTheme),
-    Active(&'a UserTheme),
-    Profile,
-}
-
-impl fmt::Display for Layer<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Builtin(variant) => write!(f, "Built-in ({variant})"),
-            Self::Parent(theme) | Self::Active(theme) => {
-                let kind = if matches!(self, Self::Parent(_)) { "Parent" } else { "Active" };
-                write!(f, "{kind} theme: {}", theme.name)?;
-                if theme.name != theme.id { write!(f, " ({})", theme.id)?; }
-                Ok(())
-            }
-            Self::Profile => f.write_str("Profile override"),
-        }
-    }
-}
-
 struct Dependencies<'a> {
-    builtin: Layer<'a>,
-    declared: HashMap<String, Layer<'a>>,
+    builtin: String,
+    declared: HashMap<String, &'a str>,
     scratch: Option<TokenSet>,
 }
 
 impl Dependencies<'_> {
-    fn color(&self, color: ColorRole, out: &mut String) {
+    fn paint(&self, paint: Paint, out: &mut String) {
+        let (Paint::Role(color) | Paint::Scaled(color, _) | Paint::Alpha(color, _)) = paint else { return };
         match color.inherited(|role| self.scratch.as_ref().is_some_and(|set| set.is_explicit(role))) {
-            Some(paint) => self.paint(paint, out),
+            Some(base) => self.paint(base, out),
             None => self.note(out, &format!("color.{color}")),
         }
-    }
-
-    fn paint(&self, paint: Paint, out: &mut String) {
-        match paint {
-            Paint::Role(c) | Paint::Scaled(c, _) => self.color(c, out),
-            Paint::Alpha(c, a) => {
-                self.color(c, out);
-                self.note(out, &format!("alpha.{a}"));
-            }
-            Paint::Literal(_) => {}
-        }
+        if let Paint::Alpha(_, alpha) = paint { self.note(out, &format!("alpha.{alpha}")); }
     }
 
     fn note(&self, out: &mut String, key: &str) {
-        use fmt::Write;
-        let source = self.declared.get(key).unwrap_or(&self.builtin);
+        let source = self.declared.get(key).copied().unwrap_or(&self.builtin);
         let _ = write!(out, "\n{key}: {source}");
     }
 }
 
 fn inspect_layers(set: &TokenSet, chain: &[&UserTheme], overrides: &toml::Table, key: StyleKey, state: Interaction) -> Vec<Field> {
-    let mut deps = Dependencies { builtin: Layer::Builtin(set.variant), declared: HashMap::new(), scratch: None };
-    let layers = chain.iter().enumerate().map(|(i, theme)| {
-        let source = if i + 1 == chain.len() { Layer::Active(theme) } else { Layer::Parent(theme) };
+    let layers: Vec<_> = chain.iter().enumerate().map(|(i, theme)| {
+        let kind = if i + 1 == chain.len() { "Active" } else { "Parent" };
+        let mut source = format!("{kind} theme: {}", theme.name);
+        if theme.name != theme.id { let _ = write!(source, " ({})", theme.id); }
         (&theme.table, source)
-    }).chain(std::iter::once((overrides, Layer::Profile)));
-    for (table, layer) in layers {
+    }).collect();
+    let mut deps = Dependencies { builtin: format!("Built-in ({})", set.variant), declared: HashMap::new(), scratch: None };
+    let themes = layers.iter().map(|(table, label)| (*table, label.as_str()));
+    for (table, layer) in themes.chain([(overrides, "Profile override")]) {
         let mut relevant = table.iter().filter(|(key, _)| {
             matches!(key.split('.').next(), Some("style" | "color" | "radius" | "alpha" | "scale"))
         }).peekable();
@@ -86,7 +58,7 @@ fn inspect_layers(set: &TokenSet, chain: &[&UserTheme], overrides: &toml::Table,
         });
     }
 
-    let spec = set.spec_with(key, state);
+    let (spec, origin) = set.resolve_spec(key, state);
     let resolved = spec.with_defaults();
     FIELDS.into_iter().filter_map(|(name, get)| {
         let Some(value) = get(&spec) else {
@@ -97,9 +69,9 @@ fn inspect_layers(set: &TokenSet, chain: &[&UserTheme], overrides: &toml::Table,
             };
             return Some(Field { name, value, source });
         };
-        let mut source = set.field_slot(key, state, get).map_or_else(String::new, |(slot, state)| {
+        let mut source = origin((name, get)).map_or_else(String::new, |(slot, state)| {
             let path = format!("{}.{}.{}", slot.component, slot.part, state);
-            let layer = deps.declared.get(&format!("style.{path}.{name}")).unwrap_or(&deps.builtin);
+            let layer = deps.declared.get(&format!("style.{path}.{name}")).copied().unwrap_or(&deps.builtin);
             format!("{layer} · {path}")
         });
         let value = match value {

@@ -126,11 +126,11 @@ impl ThemeCatalog {
         self.resolve_traced(a, preferred, |_, _, _| {})
     }
 
-    pub fn resolve_traced(
-        &self,
+    pub fn resolve_traced<'a>(
+        &'a self,
         a: &Appearance,
         preferred: Variant,
-        mut declared: impl FnMut(&TokenSet, Option<&UserTheme>, &str),
+        mut declared: impl FnMut(&TokenSet, Option<&'a UserTheme>, &str),
     ) -> (TokenSet, Vec<Error>) {
         let id = a.theme.as_str();
         let (mut set, mut errors) = Self::resolve_theme(id, &self.theme_chain(id), preferred, &mut declared);
@@ -138,11 +138,11 @@ impl ThemeCatalog {
         (set, errors)
     }
 
-    fn resolve_theme(
+    fn resolve_theme<'a>(
         id: &str,
-        chain: &[&UserTheme],
+        chain: &[&'a UserTheme],
         preferred: Variant,
-        mut declared: impl FnMut(&TokenSet, Option<&UserTheme>, &str),
+        mut declared: impl FnMut(&TokenSet, Option<&'a UserTheme>, &str),
     ) -> (TokenSet, Vec<Error>) {
         let mut errors = Vec::new();
         let variant = chain.last().map_or_else(|| match THEMES.iter().find(|(tid, ..)| *tid == id) {

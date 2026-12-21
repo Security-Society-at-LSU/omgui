@@ -10,6 +10,7 @@ use crate::tokens::{STYLES, visit};
 use crate::{ColorRole, Paint, TextRole, ThemeCatalog, TokenSet, Variant, font_name, hex_string};
 
 pub type Values = BTreeMap<String, String>;
+type Declarations<'a> = BTreeMap<String, &'a str>;
 
 pub struct WireTokens {
     pub values: Values,
@@ -19,17 +20,17 @@ pub struct WireTokens {
 }
 
 pub fn resolve(catalog: &ThemeCatalog, appearance: &Appearance, preferred: Variant) -> (TokenSet, WireTokens, Vec<Error>) {
-    let mut declared = Values::new();
+    let mut declared = Declarations::new();
     let (set, errors) = catalog.resolve_traced(appearance, preferred, |set, theme, key| {
         let owner = theme.map_or("Profile override", |theme| theme.name.as_str());
-        set.canonical_keys(key, |key| { declared.insert(key.to_owned(), owner.to_owned()); });
+        set.canonical_keys(key, |key| { declared.insert(key.to_owned(), owner); });
     });
     let builtin = format!("Built-in ({})", set.variant.as_str());
     let mut values = Values::new();
     let mut sources = Values::new();
     let recipes = {
         let mut add = |key: String, value: String, source: Option<&str>| {
-            sources.insert(key.clone(), source.or_else(|| declared.get(&key).map(String::as_str)).unwrap_or(&builtin).to_owned());
+            sources.insert(key.clone(), source.or_else(|| declared.get(&key).copied()).unwrap_or(&builtin).to_owned());
             values.insert(key, value);
         };
         for &role in ColorRole::ALL {
@@ -39,13 +40,13 @@ pub fn resolve(catalog: &ThemeCatalog, appearance: &Appearance, preferred: Varia
                 origin = next;
             }
             let source = if origin == role { None } else { declared.get(&format!("color.{origin}")) };
-            add(key, hex_string(set.color(role)), source.map(String::as_str));
+            add(key, hex_string(set.color(role)), source.copied());
         }
         for (name, role) in TextRole::ALL.iter().map(|&r| (r.as_str(), r)).chain([("ui", TextRole::Body)]) {
             let f = set.font(role);
             let family = font_name(f).unwrap_or(if role == TextRole::Mono { "monospace" } else { "sans-serif" });
             let family_key = format!("font.{name}.family");
-            add(format!("font.{name}"), family.to_owned(), declared.get(&family_key).map(String::as_str));
+            add(format!("font.{name}"), family.to_owned(), declared.get(&family_key).copied());
             add(family_key, family.to_owned(), None);
             add(format!("font.{name}.weight"), ((f.weight as u16 + 1) * 100).to_string(), None);
             add(format!("font.{name}.style"), STYLES[f.style as usize].1.to_owned(), None);

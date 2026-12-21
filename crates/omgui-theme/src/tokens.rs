@@ -1,6 +1,6 @@
 use super::{AlphaRole, ColorRole, LayoutRole, LineRole, RadiusRole, SpaceRole, StyleState, TextRole, Variant};
 use super::{Corners, Interaction, Rail};
-use crate::recipe::{FIELDS, Value};
+use crate::recipe::{FIELDS, RecipeField, Value};
 use omgui_util_api::error::{Errc, Error, err};
 use crate::model::font::{Family, Stretch, Style as FontStyle, Weight};
 use crate::model::{Border, Color, Font, Shadow};
@@ -267,14 +267,10 @@ impl TokenSet {
         }
     }
 
-    pub(super) fn field_slot(&self, key: StyleKey, state: Interaction, get: fn(&StyleSpec) -> Option<Value>) -> Option<(StyleKey, StyleState)> {
-        self.interaction_slots(key, state).find_map(|(key, state, spec)| get(spec).map(|_| (key, state)))
-    }
-
-    fn interaction_slots(&self, key: StyleKey, interaction: Interaction) -> impl Iterator<Item = (StyleKey, StyleState, &StyleSpec)> {
+    pub(super) fn resolve_spec(&self, key: StyleKey, interaction: Interaction) -> (StyleSpec, impl Fn(RecipeField) -> Option<(StyleKey, StyleState)> + '_) {
         use StyleState::*;
         let slot = move |key, state| (key, state, self.styles.get(&key));
-        std::iter::successors(Some(slot(key, interaction)), move |&(key, mut state, entry)| {
+        let slots = std::iter::successors(Some(slot(key, interaction)), move |&(key, mut state, entry)| {
             if (key.component, key.part) == ("editor", "field") && entry.is_none_or(|e| e.0[Hover as usize].is_none()) {
                 state.hovered = false;
             }
@@ -297,7 +293,10 @@ impl TokenSet {
                 ]
             };
             states.into_iter().flatten().filter_map(move |s| Some((key, s, entry?.0[s as usize].as_ref()?)))
-        })
+        });
+        let spec = slots.clone().fold(StyleSpec::default(), |stronger, (_, _, weaker)| stronger.over(weaker));
+        let origin = move |(_, get): RecipeField| slots.clone().find_map(|(key, state, spec)| get(spec).map(|_| (key, state)));
+        (spec, origin)
     }
 
     pub fn spec_of(&self, key: StyleKey, state: StyleState) -> StyleSpec {
@@ -305,8 +304,7 @@ impl TokenSet {
     }
 
     pub fn spec_with(&self, key: StyleKey, interaction: Interaction) -> StyleSpec {
-        self.interaction_slots(key, interaction)
-            .fold(StyleSpec::default(), |stronger, (_, _, weaker)| stronger.over(weaker))
+        self.resolve_spec(key, interaction).0
     }
 
     pub(super) fn transparent_ground(&self, key: StyleKey, bg: Option<Paint>) -> bool {
