@@ -164,8 +164,6 @@ pub fn decode_jpeg(data: &[u8]) -> Result<RgbaImage> {
     Ok(RgbaImage { width, height, data: rgba })
 }
 
-pub const STILL_ENCODINGS: [Encoding; 3] = [Encoding::Rgba, Encoding::Png, Encoding::Jpeg];
-
 pub fn apply_still(dst: &mut [u8], width: u32, height: u32, frame: &Frame) -> Result<()> {
     let region = frame.region;
     let picture = match frame.encoding {

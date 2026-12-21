@@ -107,8 +107,6 @@ impl Surface for Tab {
         Ok(())
     }
 
-    fn wheel_pipeline_depth(&self) -> usize { WHEEL_WINDOW as usize }
-
     async fn screenshot(&self) -> Result<Bytes> {
         let params = CaptureScreenshotParams { format: Some(CaptureScreenshotFormat::Png), ..Default::default() };
         let shot = self.page.execute(params).await.map_err(cdp)?;

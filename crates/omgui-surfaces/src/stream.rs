@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use omgui_base_api::surface::{Encoding, InputEvent, Rect, StreamInfo, SurfaceInfo};
+use omgui_base_api::surface::{Encoding, InputEvent, Rect, SurfaceInfo};
 use omgui_util_api::error::Result;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -44,16 +44,10 @@ pub trait Surface: Send + Sync {
 
     async fn input(&self, event: InputEvent) -> Result<()>;
 
-    fn wheel_pipeline_depth(&self) -> usize { 1 }
-
     async fn document(&self) -> Result<Document> {
         let info = self.info();
         Err(crate::mode_error(&info.uri, info.mode))
     }
 
     async fn screenshot(&self) -> Result<Bytes>;
-
-    async fn negotiate(&self, _accepted: &[Encoding]) -> Result<Option<StreamInfo>> { Ok(None) }
-
-    fn stream(&self) -> Option<StreamInfo> { None }
 }

@@ -180,6 +180,7 @@ omgui-node-settings -> omgui-settings
 omgui-node-surfaces -> omgui-harness-runtime
 omgui-node-surfaces -> omgui-napi
 omgui-node-surfaces -> omgui-surfaces
+omgui-node-surfaces -> omgui-task
 omgui-p2p -> omgui-bus
 omgui-p2p -> omgui-core
 omgui-p2p -> omgui-exec

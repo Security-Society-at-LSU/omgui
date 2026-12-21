@@ -9,7 +9,7 @@ use napi::bindgen_prelude::Buffer;
 use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_account_api::McpServerSpec;
-use omgui_base_api::surface::{Encoding, Input, InputEvent, Modifiers, MouseButton, Rect, SurfaceUri};
+use omgui_base_api::surface::{Encoding, Input, InputEvent, Rect, SurfaceUri};
 use omgui_surfaces::stream::{Frame, Surface};
 use omgui_core_api::SurfaceMode;
 use omgui_harness_api::Capabilities;
@@ -18,8 +18,9 @@ use crate::host;
 use omgui_surfaces::docs::{Format, LinkTarget, PageSize, Paged, shared_pages};
 use omgui_surfaces::pixels::{self, MAX_EDGE, RgbaImage};
 use omgui_surfaces::{CaptureMode, HubConfig, HubEvent, Listed, McpEndpoint, Opened, Origin, SurfaceHub, normalize_url, visible_to};
+use omgui_task::OwnedTask;
 use omgui_util_api::LockExt;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{OnceCell, watch};
 use tokio::task::AbortHandle;
@@ -446,7 +447,7 @@ impl Surfaces {
         let frames = opened.surface.frames().operation("Follow the surface")?;
         let viewer = Arc::new(Viewer::new());
         let task = tokio::spawn(follow(Arc::downgrade(&viewer), Arc::clone(&opened.surface), frames));
-        let _ = viewer.task.set(task.abort_handle());
+        let _ = viewer.task.set(OwnedTask::new(task));
         viewers.insert(uri.clone(), (Arc::downgrade(&opened.surface), Arc::clone(&viewer)));
         Ok(viewer)
     }
@@ -568,20 +569,12 @@ fn next_generation() -> u64 {
 }
 
 struct Viewer {
+    task: OnceLock<OwnedTask>,
     started: Instant,
     picture: Mutex<Picture>,
     generation: watch::Sender<(u64, Option<String>)>,
     polled: Mutex<Instant>,
     next_input: tokio::sync::Mutex<u64>,
-    task: OnceLock<AbortHandle>,
-}
-
-impl Drop for Viewer {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.get() {
-            task.abort();
-        }
-    }
 }
 
 impl Viewer {
@@ -623,7 +616,6 @@ impl Viewer {
 }
 
 async fn follow(viewer: Weak<Viewer>, surface: Arc<dyn Surface>, mut frames: broadcast::Receiver<Arc<Frame>>) {
-    let _ = surface.negotiate(&pixels::STILL_ENCODINGS).await;
     let _ = surface.request_keyframe().await;
     loop {
         let received = frames.recv().await;
@@ -642,52 +634,12 @@ async fn follow(viewer: Weak<Viewer>, surface: Arc<dyn Surface>, mut frames: bro
     }
 }
 
-#[derive(Deserialize)]
-#[serde(remote = "Modifiers", deny_unknown_fields)]
-struct ModifiersArg {
-    shift: bool,
-    ctrl: bool,
-    alt: bool,
-    meta: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "MouseButton", rename_all = "camelCase")]
-enum ButtonArg {
-    Left,
-    Middle,
-    Right,
-    Back,
-    Forward,
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "Input", tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-enum InputArg {
-    MouseMove { x: f32, y: f32 },
-    MouseButton {
-        x: f32, y: f32,
-        #[serde(with = "ButtonArg")]
-        button: MouseButton,
-        pressed: bool,
-        #[serde(with = "ModifiersArg")]
-        modifiers: Modifiers,
-    },
-    Scroll { x: f32, y: f32, dx: f32, dy: f32, #[serde(with = "ModifiersArg")] modifiers: Modifiers },
-    Key { key: String, code: String, pressed: bool, #[serde(with = "ModifiersArg")] modifiers: Modifiers },
-    Text { text: String },
-    Resize { width: u32, height: u32 },
-}
-
 fn parse_input(json: &str) -> Result<Input> {
-    #[derive(Deserialize)]
-    struct Event(#[serde(with = "InputArg")] Input);
-
     let bad = || invalid("Invalid surface input");
     if json.len() > MAX_INPUT_JSON {
         return Err(bad());
     }
-    let Event(input) = serde_json::from_str(json).map_err(|_| bad())?;
+    let input: Input = serde_json::from_str(json).map_err(|_| bad())?;
     let coordinate = 0.0..=MAX_EDGE as f32;
     let key = |s: &str| s.len() <= MAX_KEY && plain_text(s);
     let valid = match &input {

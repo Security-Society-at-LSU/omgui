@@ -18,6 +18,7 @@ napi.workspace = true
 napi-derive.workspace = true
 omgui-core-api.workspace = true
 omgui-surfaces = { path = "../../../../crates/omgui-surfaces" }
+omgui-task.workspace = true
 omgui-util-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1,4 +1,5 @@
 use super::*;
+use omgui_base_api::surface::{Modifiers, MouseButton};
 use omgui_napi::test_host::{expect_invalid, expect_message, response, with_workspace};
 use omgui_surfaces::docs::Fonts;
 use serde_json::{Value, json};
@@ -146,6 +147,8 @@ fn input_is_parsed_strictly() {
         r#"{"kind":"mouseMove","x":-1,"y":0}"#.to_owned(),
         r#"{"kind":"mouseMove","x":1e9,"y":0}"#.to_owned(),
         r#"{"kind":"mouseMove","x":1,"y":2,"extra":true}"#.to_owned(),
+        r#"{"kind":"mouseMove","kind":"mouseMove","x":1,"y":2}"#.to_owned(),
+        r#"{"MouseMove":{"x":1,"y":2}}"#.to_owned(),
         r#"{"kind":"text","text":""}"#.to_owned(),
         r#"{"kind":"text","text":"a\u0007"}"#.to_owned(),
         r#"{"kind":"resize","width":0,"height":600}"#.to_owned(),
