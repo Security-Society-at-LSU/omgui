@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use napi::{Error, Result, Status};
+use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_models::service::Backend;
 use crate::Executables;
@@ -16,7 +16,7 @@ use omgui_util_api::text::is_http_url;
 use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
-use omgui_napi::{Lease, blocking, Operation};
+use omgui_napi::{Lease, blocking, invalid, invalid_if, Operation};
 
 const MAX_WAIT_MS: u32 = 30_000;
 const MAX_FINISHED_SESSIONS: usize = 16;
@@ -58,9 +58,7 @@ struct HostUrlOpener;
 
 impl UrlOpener for HostUrlOpener {
     fn open_url(&self, url: &str) -> UtilResult<()> {
-        Errc::InvalidArgument.reject_if(sanitized_http_url(url).is_none(),
-            "Refusing to open a non-web URL")?;
-        Ok(())
+        Errc::InvalidArgument.reject_if(!valid_http_url(url), "Refusing to open a non-web URL")
     }
 }
 
@@ -108,32 +106,24 @@ impl LoginState {
         matches!(self.phase, LoginPhase::Starting | LoginPhase::Browser)
     }
 
-    fn is_terminal(&self) -> bool {
-        !self.is_running()
-    }
-
     fn apply(&mut self, update: LoginUpdate) -> bool {
-        if self.is_terminal() {
+        if !self.is_running() {
             return false;
         }
         let seq = self.seq.saturating_add(1);
         match update {
             LoginUpdate::Url { url, launch_url, instructions } => {
                 self.phase = LoginPhase::Browser;
-                self.url = sanitized_http_url(&url);
-                self.copy_url = launch_url.as_deref().and_then(sanitized_http_url).or_else(|| self.url.clone());
+                self.url = valid_http_url(&url).then_some(url);
+                self.copy_url = launch_url.filter(|url| valid_http_url(url)).or_else(|| self.url.clone());
                 self.url_seq = self.url.as_ref().map(|_| seq);
                 self.instructions = instructions;
                 self.progress = None;
                 self.prompt = None;
             }
             LoginUpdate::Progress(message) => self.progress = Some(message),
-            LoginUpdate::Prompt { message, placeholder } => {
-                if self.phase != LoginPhase::Browser {
-                    return false;
-                }
-                self.prompt = Some(LoginPrompt { message, placeholder });
-            }
+            LoginUpdate::Prompt { .. } if self.phase != LoginPhase::Browser => return false,
+            LoginUpdate::Prompt { message, placeholder } => self.prompt = Some(LoginPrompt { message, placeholder }),
             LoginUpdate::Succeeded { account } => {
                 self.phase = LoginPhase::Succeeded;
                 self.account = account;
@@ -144,7 +134,7 @@ impl LoginState {
             }
             LoginUpdate::Cancelled => self.phase = LoginPhase::Cancelled,
         }
-        if self.is_terminal() {
+        if !self.is_running() {
             self.prompt = None;
         }
         self.seq = seq;
@@ -152,11 +142,10 @@ impl LoginState {
     }
 
     fn submit_input(&mut self) -> bool {
-        if self.phase != LoginPhase::Browser || self.prompt.is_none() {
+        if self.phase != LoginPhase::Browser || self.prompt.take().is_none() {
             return false;
         }
         self.seq = self.seq.saturating_add(1);
-        self.prompt = None;
         true
     }
 }
@@ -167,49 +156,28 @@ struct SignOutResult {
     remaining_source: Option<String>,
 }
 
-fn sanitized_http_url(raw: &str) -> Option<String> {
-    (raw.len() <= MAX_URL_BYTES && is_http_url(raw) && !raw.chars().any(char::is_control))
-        .then(|| raw.to_owned())
+fn valid_http_url(raw: &str) -> bool {
+    raw.len() <= MAX_URL_BYTES && is_http_url(raw) && !raw.chars().any(char::is_control)
 }
 
 fn provider_key(harness: String, provider: String) -> Result<ProviderKey> {
-    validate_key_part("harness", &harness)?;
-    validate_key_part("provider", &provider)?;
+    for (kind, value) in [("harness", &harness), ("provider", &provider)] {
+        if !(1..=128).contains(&value.len()) || value.starts_with('.')
+            || !value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(invalid(format!("Invalid {kind} identifier")));
+        }
+    }
     Ok(ProviderKey { harness, provider })
 }
 
-fn validate_key_part(kind: &str, value: &str) -> Result<()> {
-    if !value.is_empty()
-        && value.len() <= 128
-        && !value.starts_with('.')
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
-        Ok(())
-    } else {
-        Err(Error::new(Status::InvalidArg, format!("Invalid {kind} identifier")))
-    }
-}
-
 fn validate_session_id(kind: &str, value: &str) -> Result<()> {
-    if value.len() == 32
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        Ok(())
-    } else {
-        Err(Error::new(Status::InvalidArg, format!("Invalid {kind}")))
-    }
+    let valid = value.len() == 32 && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    valid.then_some(()).ok_or_else(|| invalid(format!("Invalid {kind}")))
 }
 
 fn validate_login_input(text: &str) -> Result<()> {
-    if !text.trim().is_empty() && text.len() <= MAX_INPUT_BYTES && !text.contains('\0') {
-        Ok(())
-    } else {
-        Err(Error::new(Status::InvalidArg, "Invalid login input"))
-    }
+    invalid_if(text.trim().is_empty() || text.len() > MAX_INPUT_BYTES || text.contains('\0'), "Invalid login input")
 }
 
 fn workspace_accounts(data_dir: &Path) -> Arc<WorkspaceAccounts> {
@@ -248,12 +216,13 @@ async fn accounts_backend(data_dir: String) -> Result<(Arc<WorkspaceAccounts>, B
     workspace_backend(data).await
 }
 
-async fn provider_entry(
+async fn provider_entry<T>(
     workspace: &WorkspaceAccounts,
     backend: &Backend,
     key: &ProviderKey,
-) -> Option<ProviderEntry> {
-    let find = |entries: &[ProviderEntry]| entries.iter().find(|entry| &entry.key == key).cloned();
+    read: impl Fn(&ProviderEntry) -> T,
+) -> Option<T> {
+    let find = |entries: &[ProviderEntry]| entries.iter().find(|entry| &entry.key == key).map(&read);
     if let Some(entry) = find(&workspace.providers.locked()) {
         return Some(entry);
     }
@@ -264,9 +233,7 @@ async fn provider_entry(
 }
 
 async fn login_session(data_dir: String, session_id: &str) -> Result<Option<Arc<LoginSession>>> {
-    let lease = Lease::acquire(data_dir).await?;
-    let workspace = workspace_accounts(lease.data_dir());
-    drop(lease);
+    let workspace = workspace_accounts(Lease::acquire(data_dir).await?.data_dir());
     Ok(workspace.logins.locked().get(session_id).cloned())
 }
 
@@ -292,8 +259,8 @@ pub(crate) async fn accounts_login(
 ) -> Result<String> {
     let key = provider_key(harness, provider)?;
     let (workspace, backend) = accounts_backend(data_dir).await?;
-    let entry = provider_entry(&workspace, &backend, &key).await;
-    if !entry.is_some_and(|entry| matches!(entry.auth, Auth::Login { .. })) {
+    let login = provider_entry(&workspace, &backend, &key, |entry| matches!(entry.auth, Auth::Login { .. })).await;
+    if login != Some(true) {
         return Err(Error::from_reason("This provider does not support sign in."));
     }
 
@@ -309,21 +276,17 @@ pub(crate) async fn accounts_login(
 
     {
         let mut logins = workspace.logins.locked();
-        if logins
-            .values()
-            .any(|existing| existing.key == session.key && existing.tx.borrow().is_running())
-        {
-            return Err(Error::from_reason(
-                "A sign in is already running for this provider.",
-            ));
+        let mut finished = Vec::new();
+        for previous in logins.values() {
+            if !previous.tx.borrow().is_running() {
+                finished.push(previous.created_order);
+            } else if previous.key == session.key {
+                return Err(Error::from_reason("A sign in is already running for this provider."));
+            }
         }
-        let mut finished: Vec<_> = logins.values()
-            .filter(|session| session.tx.borrow().is_terminal())
-            .map(|session| session.created_order)
-            .collect();
         finished.sort_unstable();
-        finished.truncate(finished.len().saturating_sub(MAX_FINISHED_SESSIONS));
-        logins.retain(|_, old| old.key != session.key && finished.binary_search(&old.created_order).is_err());
+        let expired = &finished[..finished.len().saturating_sub(MAX_FINISHED_SESSIONS)];
+        logins.retain(|_, old| old.key != session.key && expired.binary_search(&old.created_order).is_err());
         logins.insert(session_id, session.clone());
     }
 
@@ -331,19 +294,13 @@ pub(crate) async fn accounts_login(
     tokio::spawn(async move {
         while let Some(update) = updates.recv().await {
             if let LoginUpdate::Succeeded { account } = &update {
-                let mut providers = workspace.providers.locked();
-                if let Some(entry) = providers
-                    .iter_mut()
-                    .find(|e| e.key == session.key && matches!(e.auth, Auth::Login { .. }))
-                {
-                    entry.auth = Auth::Login {
-                        signed_in: true,
-                        account: account.clone(),
-                    };
+                let mut entries = workspace.providers.locked();
+                if let Some(entry) = entries.iter_mut().find(|e| e.key == session.key && matches!(e.auth, Auth::Login { .. })) {
+                    entry.auth = Auth::Login { signed_in: true, account: account.clone() };
                 }
             }
             session.tx.send_if_modified(|state| state.apply(update));
-            if session.tx.borrow().is_terminal() {
+            if !session.tx.borrow().is_running() {
                 return;
             }
         }
@@ -366,7 +323,7 @@ pub(crate) async fn accounts_login_updates(
     };
     let mut rx = session.tx.subscribe();
     let ready = |state: &LoginState| {
-        known_seq.is_none_or(|seq| state.seq > seq) || state.is_terminal()
+        known_seq.is_none_or(|seq| state.seq > seq) || !state.is_running()
     };
     let wait = Duration::from_millis(u64::from(wait_ms.unwrap_or(0).min(MAX_WAIT_MS)));
     if !wait.is_zero() {
@@ -413,7 +370,7 @@ pub(crate) async fn accounts_credentials(
 ) -> Result<String> {
     let key = provider_key(harness, provider)?;
     let (workspace, backend) = accounts_backend(data_dir).await?;
-    let entry = provider_entry(&workspace, &backend, &key).await
+    let entry = provider_entry(&workspace, &backend, &key, ProviderEntry::clone).await
         .filter(|entry| entry.removal != Removal::Unsupported && matches!(entry.auth, Auth::Login { signed_in: true, .. }))
         .ok_or_else(|| Error::from_reason("This provider has no removable sign in."))?;
     let credentials = backend
@@ -439,9 +396,7 @@ pub(crate) async fn accounts_sign_out(
 ) -> Result<String> {
     let key = provider_key(harness, provider)?;
     validate_session_id("sign-out ticket", &ticket)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let workspace = workspace_accounts(lease.data_dir());
-    drop(lease);
+    let workspace = workspace_accounts(Lease::acquire(data_dir).await?.data_dir());
 
     let expired = || Error::from_reason("The stored sign in confirmation expired. Check the account again.");
     let SignOutChoices { backend, entry, issued } = workspace.tickets.locked().remove(&key).ok_or_else(expired)?;
@@ -459,8 +414,7 @@ pub async fn with_model_files(run: impl AsyncFnOnce(&str)) {
 
     omgui_napi::test_host::with_workspace(async |dir| {
         let root = Path::new(dir);
-        let mut config = Executables::new();
-        config.insert("omp".into(), root.join("uninstalled-omp"));
+        let config = Executables::from([("omp".into(), root.join("uninstalled-omp"))]);
         let mut parts = (crate::factory().parts)(&config, Arc::new(HostUrlOpener));
         parts.files = omgui_models::service::FilesSource::Fixed(OmpFiles::new(root));
         parts.harnesses.clear();
@@ -476,19 +430,23 @@ mod tests {
     use super::*;
     use omgui_napi::test_host::response;
 
+    fn removed_provider(removal: Removal, signed_in: bool) -> ProviderEntry {
+        ProviderEntry {
+            key: ProviderKey::new("removed", "example"),
+            name: "Example".into(),
+            harness_name: "Removed".into(),
+            removal,
+            auth: Auth::Login { signed_in, account: None },
+        }
+    }
+
     #[tokio::test]
     async fn stale_provider_fails_login_and_cannot_be_used_for_sign_out() {
         with_model_files(async |dir| {
-            let harness = "removed";
-            let provider = "example";
-            workspace_accounts(Path::new(dir)).providers.locked().push(ProviderEntry {
-                key: ProviderKey::new(harness, provider),
-                name: "Example".into(),
-                harness_name: "Removed".into(),
-                removal: Removal::Listed,
-                auth: Auth::Login { signed_in: false, account: None },
-            });
-            let initial = response(accounts_login(dir.into(), harness.into(), provider.into()).await);
+            let entry = removed_provider(Removal::Listed, false);
+            let ProviderKey { harness, provider } = entry.key.clone();
+            workspace_accounts(Path::new(dir)).providers.locked().push(entry);
+            let initial = response(accounts_login(dir.into(), harness.clone(), provider.clone()).await);
             let id = initial["sessionId"].as_str().unwrap();
             let seq = initial["seq"].as_u64().unwrap() as u32;
             let update = accounts_login_updates(dir.into(), id.into(), Some(seq), Some(2000)).await.unwrap().unwrap();
@@ -502,9 +460,9 @@ mod tests {
             let after = accounts_login_updates(dir.into(), id.into(), None, None).await.unwrap();
             assert_eq!(after, Some(update));
 
-            let error = accounts_credentials(dir.into(), harness.into(), provider.into()).await.unwrap_err();
+            let error = accounts_credentials(dir.into(), harness.clone(), provider.clone()).await.unwrap_err();
             assert!(error.reason.contains("no removable sign in"));
-            let error = accounts_sign_out(dir.into(), harness.into(), provider.into(), id.into()).await.unwrap_err();
+            let error = accounts_sign_out(dir.into(), harness, provider, id.into()).await.unwrap_err();
             assert!(error.reason.contains("confirmation expired"));
 
             std::fs::write(Path::new(dir).join("config.toml"), "[").unwrap();
@@ -553,10 +511,10 @@ mod tests {
         assert_eq!(state.phase, LoginPhase::Starting);
         assert!(state.is_running());
 
-        assert!(!state.apply(LoginUpdate::Prompt {
-            message: "Early".into(),
-            placeholder: None,
-        }));
+        let prompt = |message: &str, placeholder: Option<&str>| LoginUpdate::Prompt {
+            message: message.into(), placeholder: placeholder.map(str::to_owned),
+        };
+        assert!(!state.apply(prompt("Early", None)));
 
         assert!(state.apply(LoginUpdate::Url {
             url: "https://auth.example/login".into(),
@@ -575,17 +533,10 @@ mod tests {
         assert!(state.apply(LoginUpdate::Progress("Waiting...".into())));
         assert_eq!(state.url_seq, url_seq);
 
-        assert!(state.apply(LoginUpdate::Prompt {
-            message: "Paste code".into(),
-            placeholder: Some("code".into()),
-        }));
-        assert_eq!(
-            state.prompt,
-            Some(LoginPrompt {
-                message: "Paste code".into(),
-                placeholder: Some("code".into()),
-            })
-        );
+        assert!(state.apply(prompt("Paste code", Some("code"))));
+        let waiting = state.prompt.as_ref().unwrap();
+        assert_eq!(waiting.message, "Paste code");
+        assert_eq!(waiting.placeholder.as_deref(), Some("code"));
         assert!(state.submit_input());
         assert_eq!(state.prompt, None);
 
@@ -630,19 +581,12 @@ mod tests {
     async fn sign_out_consumes_only_the_requested_providers_choices_even_on_failure() {
         with_model_files(async |dir| {
             let (workspace, backend) = accounts_backend(dir.into()).await.unwrap();
-            let key = ProviderKey::new("removed", "example");
-            let entry = ProviderEntry {
-                key: key.clone(),
-                name: "Example".into(),
-                harness_name: "Removed".into(),
-                removal: Removal::Command(omgui_account_api::SignInMethod::Subscription),
-                auth: Auth::Login { signed_in: true, account: None },
-            };
+            let entry = removed_provider(Removal::Command(omgui_account_api::SignInMethod::Subscription), true);
             let issued = ["a", "b"].map(|digit| Choice {
                 ticket: digit.repeat(32),
                 credential: Credential { id: None, label: "Primary".into(), detail: "OAuth".into(), active: true },
             }).into();
-            workspace.tickets.locked().insert(key, SignOutChoices { backend, entry, issued });
+            workspace.tickets.locked().insert(entry.key.clone(), SignOutChoices { backend, entry, issued });
             let attempt = |provider: &str, digit: &str| accounts_sign_out(
                 dir.into(), "removed".into(), provider.into(), digit.repeat(32),
             );
@@ -654,11 +598,13 @@ mod tests {
 
     #[test]
     fn validators_reject_path_traversal_and_control_characters() {
-        assert!(validate_key_part("provider", "llama.cpp").is_ok());
-        assert!(validate_key_part("provider", "openai-codex").is_ok());
-        assert!(validate_key_part("provider", "../secret").is_err());
-        assert!(validate_key_part("provider", ".hidden").is_err());
-        assert!(validate_key_part("harness", "a/b").is_err());
+        for provider in ["llama.cpp", "openai-codex"] {
+            assert!(provider_key("omp".into(), provider.into()).is_ok());
+        }
+        for provider in ["../secret", ".hidden"] {
+            assert!(provider_key("omp".into(), provider.into()).is_err());
+        }
+        assert!(provider_key("a/b".into(), "example".into()).is_err());
         assert!(validate_session_id("id", &"a".repeat(32)).is_ok());
         assert!(validate_session_id("id", "bad").is_err());
         assert!(validate_login_input("code").is_ok());

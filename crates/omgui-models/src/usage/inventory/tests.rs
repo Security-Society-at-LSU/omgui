@@ -25,13 +25,23 @@ fn preserves_report_and_reset_while_listing_other_sign_ins() {
     assert!(matches!(report.source, AccountSource::Report));
     assert_eq!(report.label, "a•••@e•••.org");
     assert_eq!(report.limits[0].fraction, Some(0.75));
-    assert_eq!(report.resets, (1, 1));
+    assert_eq!((report.saved_resets, report.usable_resets), (1, 1));
     assert!(report.reset_target.as_ref().unwrap().matches("anthropic", 71));
     for row in [first, second] {
         assert_eq!(row.label, "Shared");
         assert_no_quota(row);
     }
     assert!(!format!("{usage:?}").contains("alice+planning@example.org"));
+    let encoded = serde_json::to_string(&usage.clone().report(true)).unwrap();
+    assert!(!encoded.contains("alice+planning") && !encoded.contains("anthropic/71"));
+    let now = omgui_util_api::time::now_ms();
+    usage.providers[0].accounts[0].reset_reported_at = Some(now);
+    let report = serde_json::to_value(usage.clone().report(true)).unwrap();
+    let account = &report["providers"][0]["accounts"][0];
+    assert_eq!(account["resetTarget"], "anthropic/71");
+    assert_eq!(account["resetExpiresAt"], now + 300_000);
+    usage.report_error = Some("offline".into());
+    assert!(!serde_json::to_string(&usage.report(true)).unwrap().contains("anthropic/71"));
 }
 
 #[test]
