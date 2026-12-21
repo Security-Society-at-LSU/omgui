@@ -22,34 +22,18 @@ async fn only_a_still_permitted_head_can_spend_an_answer_wait() {
 }
 
 async fn parked(change: &str, schedule: &str, restore: bool) -> (bool, String) {
-    let data = tempfile::tempdir().unwrap();
-    let app = Application::open_local(data.path().into(), NodeKey([11; 32]), "local".into()).unwrap();
-    app.register_adapter(Arc::new(ScriptedAdapter::new("scripted")), &["always-ask"]);
     let id = "handoff";
-    let mut feed = app.subscribe();
-    let running = app.start("scripted", SessionConfig {
-        session_id: id.into(), cwd: data.path().into(), mode: Some(SessionMode::Plan),
-        approval_mode: Some("always-ask".into()), ..Default::default()
-    }).await.unwrap();
-    let writer = app.library().live(id).unwrap().writer;
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    let propose = |text| {
-        let status = if change == "remove B" { TurnStatus::Done } else { TurnStatus::Running };
-        let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, status)], "")).unwrap().node;
-        let msg = writer.commit(Draft::insert(turn, ElementKind::Message, [(attr::ROLE, Role::Assistant)], text)).unwrap().node;
-        if status == TurnStatus::Running { writer.commit(Draft::set(turn, attr::STATUS, TurnStatus::Done)).unwrap(); }
-        (turn, msg)
-    };
+    let started = start(11, id, Some(SessionMode::Plan)).await;
+    let Started { app, writer, mut feed, running, .. } = started;
+    let log = History::new(&writer);
+    let propose = |text| log.propose(if change == "remove B" { TurnStatus::Done } else { TurnStatus::Running }, text);
     let answers = answer_lock(&app.slot(id).unwrap(), &running).unwrap();
     let first = answers.clone().lock_owned().await;
     let (a, ma) = propose("A1");
     if change != "remove A" {
         writer.commit(Draft::set_text(ma, "")).unwrap();
         if schedule == "split" {
-            let through = writer.seq();
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while !matches!(feed.recv().await.unwrap(), AppEvent::Journal { seq, .. } if seq == through) {}
-            }).await.unwrap();
+            through(&mut feed, writer.seq()).await;
         }
     } else if schedule == "split" {
         tokio::task::yield_now().await;
@@ -94,12 +78,7 @@ async fn parked(change: &str, schedule: &str, restore: bool) -> (bool, String) {
         writer.commit(Draft::set_text(msg, text)).unwrap();
     }
     drop(guard);
-    let (card, text) = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if let Some(card) = writer.with_dom(|dom| dom.iter().find(|n| waiting(n)).map(|n| (n.id, n.text.clone()))) { break card; }
-            feed.recv().await.unwrap();
-        }
-    }).await.unwrap();
+    let (card, text) = card(&writer, &mut feed).await;
     approve_and_check(&app, id, card, &text).await;
     app.shutdown().await.unwrap();
     (early, text)
@@ -115,29 +94,16 @@ async fn a_completed_blank_wait_survives_step_exposure_and_rebinding() {
 }
 
 async fn successor(change: &str, split: bool) {
-    let data = tempfile::tempdir().unwrap();
-    let app = Application::open_local(data.path().into(), NodeKey([12; 32]), "local".into()).unwrap();
-    app.register_adapter(Arc::new(ScriptedAdapter::new("scripted")), &["always-ask"]);
     let id = "successor";
-    let mut feed = app.subscribe();
-    let running = app.start("scripted", SessionConfig {
-        session_id: id.into(), cwd: data.path().into(), mode: Some(SessionMode::Plan),
-        approval_mode: Some("always-ask".into()), ..Default::default()
-    }).await.unwrap();
-    let writer = app.library().live(id).unwrap().writer;
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    let propose = |text| {
-        let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
-        let message = writer.commit(Draft::insert(turn, ElementKind::Message, [(attr::ROLE, Role::Assistant)], text)).unwrap().node;
-        writer.commit(Draft::set(turn, attr::STATUS, TurnStatus::Done)).unwrap();
-        (turn, message)
-    };
+    let started = start(12, id, Some(SessionMode::Plan)).await;
+    let Started { app, writer, mut feed, running, .. } = started;
+    let log = History::new(&writer);
+    let propose = |text| log.propose(TurnStatus::Running, text);
     let answers = answer_lock(&app.slot(id).unwrap(), &running).unwrap();
     let first = answers.clone().lock_owned().await;
     let (_, a) = propose("A1");
     writer.commit(Draft::set_text(a, "")).unwrap();
-    let step = (change == "expose").then(|| writer.commit(Draft::insert(root, ElementKind::Todo,
-        [(attr::STATE, "in_progress")], "Revise the plan")).unwrap().node);
+    let step = (change == "expose").then(|| log.revise());
     let through = writer.seq();
     while !matches!(feed.recv().await.unwrap(), AppEvent::Journal { seq, .. } if seq >= through) {}
     let (b, _) = propose("B");
@@ -174,10 +140,8 @@ async fn successor(change: &str, split: bool) {
     writer.commit(Draft::set_text(a, "A3")).unwrap();
     drop(third);
     while !writer.with_dom(|dom| dom.iter().any(waiting)) { feed.recv().await.unwrap(); }
-    let dom = app.snapshot(id).unwrap();
     let expected = if change == "remove" { "A2" } else { "B" };
-    assert_eq!(dom.iter().filter(|n| waiting(n)).map(|n| n.text.as_str()).collect::<Vec<_>>(), [expected], "{change} {split}");
-    approve_and_check(&app, id, dom.iter().find(|n| waiting(n)).unwrap().id, expected).await;
+    check_only_plan(&app, id, expected).await;
     app.shutdown().await.unwrap();
 }
 
@@ -187,27 +151,18 @@ async fn a_withdrawn_rank_cannot_borrow_a_removed_wake_before_an_advisor() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     for schedule in ["together", "split", "parked"] {
-        let data = tempfile::tempdir().unwrap();
-        let app = Application::open_local(data.path().into(), NodeKey([13; 32]), "local".into()).unwrap();
-        app.register_adapter(Arc::new(ScriptedAdapter::new("scripted")), &["always-ask"]);
+        let (data, app, _) = scripted(13);
         app.config().edit(|cfg| cfg.set_session_hook("scripted", SessionHook::Advisor, true)).unwrap();
         let id = "advisor";
         let mut feed = app.subscribe();
-        let running = app.start("scripted", SessionConfig {
-            session_id: id.into(), cwd: data.path().into(), mode: Some(SessionMode::Plan),
-            approval_mode: Some("always-ask".into()), ..Default::default()
-        }).await.unwrap();
+        let running = app.start("scripted", plan_config(&data, id, Some(SessionMode::Plan))).await.unwrap();
         let writer = app.library().live(id).unwrap().writer;
-        let root = writer.with_dom(|dom| dom.root().unwrap().id);
-        let turn = |status| writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, status)], "")).unwrap().node;
-        let message = |t, text| writer.commit(Draft::insert(t, ElementKind::Message, [(attr::ROLE, Role::Assistant)], text)).unwrap().node;
-        let a = turn(TurnStatus::Done);
-        let text = message(a, "A2");
+        let log = History::new(&writer);
+        let a = log.turn(TurnStatus::Done);
+        let text = log.message(a, "A2");
         writer.commit(Draft::set(a, attr::STATUS, TurnStatus::Cancelled)).unwrap();
-        let through = writer.seq();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !matches!(feed.recv().await.unwrap(), AppEvent::Journal { seq, .. } if seq >= through) {}
-        }).await.unwrap();
+        let boundary = writer.seq();
+        journal(&mut feed, |seq| seq >= boundary).await;
         let restore = writer.clone();
         let selections = Arc::new(AtomicUsize::new(0));
         let count = selections.clone();
@@ -217,22 +172,18 @@ async fn a_withdrawn_rank_cannot_borrow_a_removed_wake_before_an_advisor() {
         }));
         let serial = answer_lock(&app.slot(id).unwrap(), &running).unwrap();
         let guard = serial.lock().await;
-        let b = turn(TurnStatus::Done);
-        message(b, "B");
+        let b = log.turn(TurnStatus::Done);
+        log.message(b, "B");
         if schedule == "parked" { tokio::task::yield_now().await; }
         writer.commit(Draft::remove(b)).unwrap();
         if schedule == "split" {
-            let through = writer.seq();
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while !matches!(feed.recv().await.unwrap(), AppEvent::Journal { seq, .. } if seq >= through) {}
-            }).await.unwrap();
+            let boundary = writer.seq();
+            journal(&mut feed, |seq| seq >= boundary).await;
         }
-        writer.commit(Draft::set(turn(TurnStatus::Running), attr::STATUS, TurnStatus::Done)).unwrap();
+        writer.commit(Draft::set(log.turn(TurnStatus::Running), attr::STATUS, TurnStatus::Done)).unwrap();
         writer.commit(Draft::set(a, attr::STATUS, TurnStatus::Done)).unwrap();
         drop(guard);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !writer.with_dom(|dom| dom.iter().any(waiting)) { feed.recv().await.unwrap(); }
-        }).await.unwrap();
+        card(&writer, &mut feed).await;
         let dom = app.snapshot(id).unwrap();
         assert_eq!(selections.load(Ordering::Relaxed), 2);
         assert_eq!(dom.iter().filter(|n| waiting(n)).map(|n| n.text.as_str()).collect::<Vec<_>>(), ["A3"]);
@@ -256,25 +207,16 @@ async fn reinstatement_keeps_rank_but_cannot_pass_an_advisor_or_denial() {
 
 async fn reinstated(effect: &str, parked: bool) -> String {
     use omgui_settings::app::SessionHook;
-    let data = tempfile::tempdir().unwrap();
-    let app = Application::open_local(data.path().into(), NodeKey([14; 32]), "local".into()).unwrap();
-    let adapter = ScriptedAdapter::new("scripted");
-    app.register_adapter(Arc::new(adapter.clone()), &["always-ask"]);
     let id = "reinstated";
-    let mut feed = app.subscribe();
-    let running = app.start("scripted", SessionConfig {
-        session_id: id.into(), cwd: data.path().into(), mode: Some(SessionMode::Plan),
-        approval_mode: Some("always-ask".into()), ..Default::default()
-    }).await.unwrap();
-    let writer = app.library().live(id).unwrap().writer;
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    let turn = |status| writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, status)], "")).unwrap().node;
-    let a = turn(if effect == "advisor" { TurnStatus::Running } else { TurnStatus::Done });
+    let started = start(14, id, Some(SessionMode::Plan)).await;
+    let Started { app, writer, mut feed, running, adapter, data } = started;
+    let log = History::new(&writer);
+    let a = log.turn(if effect == "advisor" { TurnStatus::Running } else { TurnStatus::Done });
     let through = writer.seq();
     while !matches!(feed.recv().await.unwrap(), AppEvent::Journal { seq, .. } if seq >= through) {}
     let serial = answer_lock(&app.slot(id).unwrap(), &running).unwrap();
     let first = serial.lock().await;
-    let text = writer.commit(Draft::insert(a, ElementKind::Message, [(attr::ROLE, Role::Assistant)], "A2")).unwrap().node;
+    let text = log.message(a, "A2");
     let advisor = matches!(effect, "advisor" | "empty advisor");
     if advisor {
         app.config().edit(|cfg| cfg.set_session_hook("scripted", SessionHook::Advisor, true)).unwrap();
@@ -288,7 +230,7 @@ async fn reinstated(effect: &str, parked: bool) -> String {
     if parked { tokio::task::yield_now().await; }
     writer.commit(Draft::set(a, attr::STATUS, TurnStatus::Cancelled)).unwrap();
     match effect {
-        "empty advisor" => { writer.commit(Draft::set(turn(TurnStatus::Running), attr::STATUS, TurnStatus::Done)).unwrap(); }
+        "empty advisor" => { writer.commit(Draft::set(log.turn(TurnStatus::Running), attr::STATUS, TurnStatus::Done)).unwrap(); }
         "denial" => running.send(Prompt { text: "ask".into(), ..Default::default() }).await.unwrap(),
         _ => {}
     }
@@ -336,24 +278,13 @@ async fn a_drain_between_adjacent_plan_wakes_cannot_change_the_approved_prompt()
 }
 
 async fn adjacent_wakes(restore_b: bool, early: bool) {
-    let data = tempfile::tempdir().unwrap();
-    let app = Application::open_local(data.path().into(), NodeKey([15; 32]), "local".into()).unwrap();
-    app.register_adapter(Arc::new(ScriptedAdapter::new("scripted")), &["always-ask"]);
     let id = "adjacent";
-    let mut feed = app.subscribe();
-    let running = app.start("scripted", SessionConfig {
-        session_id: id.into(), cwd: data.path().into(), mode: Some(SessionMode::Plan),
-        approval_mode: Some("always-ask".into()), ..Default::default()
-    }).await.unwrap();
-    let writer = app.library().live(id).unwrap().writer;
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
+    let started = start(15, id, Some(SessionMode::Plan)).await;
+    let Started { app, writer, mut feed, running, .. } = started;
+    let log = History::new(&writer);
     let through = writer.seq();
     while !matches!(feed.recv().await.unwrap(), AppEvent::Journal { seq, .. } if seq >= through) {}
-    let propose = |text| {
-        let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Done)], "")).unwrap().node;
-        let msg = writer.commit(Draft::insert(turn, ElementKind::Message, [(attr::ROLE, Role::Assistant)], text)).unwrap().node;
-        (turn, msg)
-    };
+    let propose = |text| log.propose(TurnStatus::Done, text);
     let serial = answer_lock(&app.slot(id).unwrap(), &running).unwrap();
     let first = serial.lock().await;
     let (a, ma) = propose("A");
@@ -390,8 +321,6 @@ async fn adjacent_wakes(restore_b: bool, early: bool) {
         "C"
     };
     while !writer.with_dom(|dom| dom.iter().any(waiting)) { feed.recv().await.unwrap(); }
-    let dom = app.snapshot(id).unwrap();
-    assert_eq!(dom.iter().filter(|n| waiting(n)).map(|n| n.text.as_str()).collect::<Vec<_>>(), [expected], "{restore_b} {early}");
-    approve_and_check(&app, id, dom.iter().find(|n| waiting(n)).unwrap().id, expected).await;
+    check_only_plan(&app, id, expected).await;
     app.shutdown().await.unwrap();
 }
