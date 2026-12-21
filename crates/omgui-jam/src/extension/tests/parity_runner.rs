@@ -99,10 +99,8 @@ fn invocation_starts_a_read_only_child_with_the_agent_and_board_prompt() {
     command(&app, ROOT, "check block=uart");
     let child = worker(&app, "plan");
     let host = app.host.borrow();
-    let config = &host.launches[0];
+    let config = host.worker_launch("worker-1", "test/planner", "medium");
     assert_eq!(config["access"], "read-only");
-    assert_eq!(config["model"], "test/planner");
-    assert_eq!(config["effort"], "medium");
     assert_eq!(config["title"], "plan");
     assert_eq!(config["harness"], "omp");
     assert_eq!(config["role"], "planner");
@@ -115,12 +113,9 @@ fn invocation_starts_a_read_only_child_with_the_agent_and_board_prompt() {
     assert!(manifest().contributes.tools.iter().any(|tool| tool.name == "jam_done" && tool.read_only));
     let prompt = config["task"].as_str().unwrap();
     assert!(prompt.starts_with("Draft the verification checklist."));
-    assert!(prompt.contains("Plan checks for uart."));
-    assert!(prompt.contains("jam_done with outcome one of [ready, blocked]"));
-    assert!(prompt.contains("Skim with board_titles"));
-    assert!(prompt.contains("Acceptance notes"));
-    assert!(!prompt.contains("Earlier check"));
-    assert!(!prompt.contains("Private details not in the opening prompt"));
+    assert_visibility(prompt, &[
+        "Plan checks for uart.", "jam_done with outcome one of [ready, blocked]", "Skim with board_titles", "Acceptance notes",
+    ], &["Earlier check", "Private details not in the opening prompt"]);
 }
 
 #[test]
@@ -135,9 +130,7 @@ fn node_model_role_and_effort_override_agent_defaults() {
             + "after = ['review']\nmodel = '@local-check:medium'\n",
     ].concat());
     worker(&app, "review");
-    let host = app.host.borrow();
-    assert_eq!(host.launches[0]["model"], "@slow");
-    assert_eq!(host.launches[0]["effort"], "high");
+    app.host.borrow().worker_launch("worker-1", "@slow", "high");
     let run = app.latest();
     assert_eq!(run.nodes[0].model.as_deref(), Some("@slow"));
     assert_eq!(run.nodes[0].effort.as_deref(), Some("high"));
@@ -404,10 +397,7 @@ fn sessions_in_the_same_project_choose_independent_jam_defaults_and_keep_live_ru
         assert_eq!(run.max_live, limit);
         let restarted = run.nodes[0].session.as_deref().unwrap();
         assert_ne!(restarted, old);
-        let index = restarted.strip_prefix("worker-").unwrap().parse::<usize>().unwrap() - 1;
-        let host = app.host.borrow();
-        assert_eq!(host.launches[index]["model"], model);
-        assert_eq!(host.launches[index]["effort"], effort);
+        app.host.borrow().worker_launch(restarted, model, effort);
     }
     assert!(!has_build());
 }

@@ -22,9 +22,7 @@ fn jammin_attaches_the_board_and_second_send_keeps_it() {
     let post = boards.post(LEAD, USER, None, "Review brief", "This stays on the board.").unwrap();
     let second = app.command("jammin");
     let second = second.as_str().unwrap();
-    assert!(second.contains("Board: 1 unread"));
-    assert!(second.contains("Review brief"));
-    assert!(!second.contains("Skim with board_titles"));
+    assert_visibility(second, &["Board: 1 unread", "Review brief"], &["Skim with board_titles"]);
     assert_eq!(boards.roots().unwrap(), [LEAD]);
     assert_eq!(boards.load(LEAD).unwrap().post(&post).unwrap().content, "This stays on the board.");
 }
@@ -55,10 +53,7 @@ fn omp_board_tools_respect_private_channels_and_persist_threads_and_unread() {
     let unseen = board_call(&app, LEAD, "board_post", json!({"title":"Later discussion", "content":"Another public note"}), 0);
     let opening = app.hook("delegate", Value::Null).unwrap();
     let opening = opening.as_str().unwrap();
-    for fragment in ["board_titles", "board_status", "Release preview", "Later discussion"] {
-        assert!(opening.contains(fragment), "missing {fragment:?} in {opening:?}");
-    }
-    assert!(!opening.contains("Public body marker"));
+    assert_visibility(opening, &["board_titles", "board_status", "Release preview", "Later discussion"], &["Public body marker"]);
     let child = "worker";
     app.boards().join(LEAD, child, "reviewer").unwrap();
     board_call(&app, LEAD, "board_channel", json!({"name":"#planning", "members":[]}), 0);
@@ -69,29 +64,19 @@ fn omp_board_tools_respect_private_channels_and_persist_threads_and_unread() {
     board_call(&app, LEAD, "board_edit", json!({"id":private, "content":"Revised announcement marker"}), 0);
     board_call(&app, child, "board_status", json!({"text":"Reviewing the release"}), 2);
     let lead_titles = board_call(&app, LEAD, "board_titles", json!({}), 0);
-    for fragment in ["@reviewer", "Reviewing the release", "Embargoed announcement", "replies: 1"] {
-        assert!(lead_titles.contains(fragment), "{lead_titles}");
-    }
+    let bodies = ["Public body marker", "Revised announcement marker", "Confidential reply marker"];
+    assert_visibility(&lead_titles, &["@reviewer", "Reviewing the release", "Embargoed announcement", "replies: 1"], &bodies);
     let reviewer_titles = board_call(&app, child, "board_titles", json!({}), 2);
-    assert!(reviewer_titles.contains("Release preview"));
-    for text in [&lead_titles, &reviewer_titles] {
-        for content in ["Public body marker", "Revised announcement marker", "Confidential reply marker"] {
-            assert!(!text.contains(content), "titles leaked {content}");
-        }
-    }
-    assert!(!reviewer_titles.contains("Embargoed announcement"));
-    assert!(!reviewer_titles.contains("#planning"));
+    assert_visibility(&reviewer_titles, &["Release preview"], &bodies);
+    assert_visibility(&reviewer_titles, &[], &["Embargoed announcement", "#planning"]);
     let filtered = board_call(&app, child, "board_titles", json!({"channel":"#planning"}), 2);
     assert!(!filtered.contains("Embargoed announcement"));
     let public_read = board_call(&app, child, "board_read", json!({"ids":[private, reply, posted(&public)]}), 1);
-    assert!(public_read.contains("Public body marker"));
-    for hidden in ["#planning", "Embargoed announcement", "Revised announcement marker", "Confidential reply marker"] {
-        assert!(!public_read.contains(hidden), "read leaked {hidden}");
-    }
+    assert_visibility(&public_read, &["Public body marker"], &[
+        "#planning", "Embargoed announcement", "Revised announcement marker", "Confidential reply marker",
+    ]);
     let private_read = board_call(&app, LEAD, "board_read", json!({"ids":[reply]}), 0);
-    assert!(private_read.contains("Revised announcement marker"));
-    assert!(!private_read.contains("Original embargoed text"));
-    assert!(private_read.contains("Confidential reply marker"));
+    assert_visibility(&private_read, &["Revised announcement marker", "Confidential reply marker"], &["Original embargoed text"]);
 
     assert_eq!(app.open(), LEAD);
     let snapshot = app.snapshot(LEAD, None, None).unwrap();
@@ -178,10 +163,9 @@ fn unfiltered_titles_include_every_visible_channel_for_scoped_workers() {
     assert!(contract.contains("in #contract."));
 
     let all = board_call(&app, child, "board_titles", json!({}), 2);
-    for title in ["Whole-jam update", "Worker notes", "Interface contract"] { assert!(all.contains(title), "{all}"); }
+    assert_visibility(&all, &["Whole-jam update", "Worker notes", "Interface contract"], &[]);
     let main = board_call(&app, child, "board_titles", json!({"channel":"#main"}), 2);
-    assert!(main.contains("Interface contract"), "{main}");
-    assert!(!main.contains("Whole-jam update") && !main.contains("Worker notes"), "{main}");
+    assert_visibility(&main, &["Interface contract"], &["Whole-jam update", "Worker notes"]);
 }
 
 impl TestHost {

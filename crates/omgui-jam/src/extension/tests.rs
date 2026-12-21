@@ -14,6 +14,7 @@ use omgui_ext_api::{SessionEvent, ToolContext};
 use std::{cell::RefCell, collections::VecDeque, path::{Path, PathBuf}};
 use crate::{tests as source, board::Boards, run::{Run, RunStore}};
 
+pub(super) use source::file;
 use source::instance;
 
 mod jam_access;
@@ -26,12 +27,6 @@ mod parity_board;
 mod parity_programs;
 mod parity_runner;
 mod snapshots;
-
-pub(super) fn file(path: PathBuf, text: &str) -> PathBuf {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, text).unwrap();
-    path
-}
 
 #[cfg(unix)]
 fn linked_workdirs(app: &Fixture, root: &Path) -> [PathBuf; 3] {
@@ -71,6 +66,17 @@ fn test_agent(source: &str) -> RpcResult {
         .find_map(|(key, value)| (key == name).then(|| value.trim().trim_matches(['"', '\''])));
     let model = field("model").and_then(|model| model.trim_matches(['[', ']']).split(',').next()).map(str::trim);
     Ok(json!({"body": agent.body, "model": model, "effort": field("thinkingLevel")}))
+}
+
+impl TestHost {
+    #[track_caller]
+    fn worker_launch(&self, worker: &str, model: &str, effort: &str) -> &Value {
+        let index = worker.strip_prefix("worker-").unwrap().parse::<usize>().unwrap() - 1;
+        let launch = &self.launches[index];
+        assert_eq!(launch["model"], model);
+        assert_eq!(launch["effort"], effort);
+        launch
+    }
 }
 
 impl Host for TestHost {
@@ -163,6 +169,16 @@ pub(super) struct Fixture {
 }
 
 const ROOT: &str = "lead";
+
+#[track_caller]
+fn assert_visibility(text: &str, visible: &[&str], hidden: &[&str]) {
+    for &fragment in visible {
+        assert!(text.contains(fragment), "missing {fragment:?} in {text:?}");
+    }
+    for &fragment in hidden {
+        assert!(!text.contains(fragment), "leaked {fragment:?}");
+    }
+}
 
 fn save_indexed(runs: &RunStore, boards: &Boards, root: &str, run: &Run, title: &str) {
     runs.save(root, run).unwrap();

@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) use crate::tests::zip;
+use crate::tests::{bundle, file};
 
 pub(super) const JAM: &str = "[[node]]\nid = 'a'\nrun = ['check.sh']\noutcomes = ['ok']\n";
 
@@ -46,10 +47,7 @@ fn archives_without_a_main_jam_or_with_unsafe_paths_leave_nothing_behind() {
 
 fn saved_graph() -> (tempfile::TempDir, Graph) {
     let dir = tempfile::tempdir().unwrap();
-    let folder = dir.path().join("original");
-    fs::create_dir(&folder).unwrap();
-    let entry = folder.join("original.jam");
-    fs::write(&entry, JAM).unwrap();
+    let entry = bundle(dir.path(), "original", JAM).join("original.jam");
     let graph = graph::parse(&entry, "description = 'Saved edit'\n").unwrap();
     (dir, graph)
 }
@@ -58,12 +56,8 @@ fn saved_graph() -> (tempfile::TempDir, Graph) {
 fn save_bundle_refuses_existing_configs_in_either_format() {
     let (dir, graph) = saved_graph();
     let jams = dir.path();
-    let standalone = jams.join("flat.toml");
-    let folder = jams.join("bundled");
-    fs::create_dir(&folder).unwrap();
-    let entry = folder.join("bundled.jam");
-    fs::write(&standalone, "existing standalone").unwrap();
-    fs::write(&entry, "existing bundle").unwrap();
+    let standalone = file(jams.join("flat.toml"), "existing standalone");
+    let entry = bundle(jams, "bundled", "existing bundle").join("bundled.jam");
 
     assert!(save_as(&graph, jams, "flat").is_err());
     assert!(save_as(&graph, jams, "bundled").is_err());
@@ -77,10 +71,8 @@ fn save_bundle_refuses_existing_configs_in_either_format() {
 fn save_bundle_rejects_entry_asset_collision_and_removes_its_directory() {
     let (dir, graph) = saved_graph();
     let jams = dir.path();
-    let asset = graph.path.with_file_name("copied.jam");
-    fs::write(&asset, "sibling graph").unwrap();
-    let unrelated = jams.join("keep.toml");
-    fs::write(&unrelated, "unrelated config").unwrap();
+    let asset = file(graph.path.with_file_name("copied.jam"), "sibling graph");
+    let unrelated = file(jams.join("keep.toml"), "unrelated config");
 
     let error = save_as(&graph, jams, "copied").unwrap_err();
     assert!(error.contains("copied.jam"), "{error}");
@@ -98,8 +90,7 @@ fn save_bundle_rejects_symlink_assets_and_nested_destinations() {
     let (dir, graph) = saved_graph();
     let jams = dir.path();
     let original = graph.path.parent().unwrap();
-    let outside = jams.join("outside.txt");
-    fs::write(&outside, "not a bundle asset").unwrap();
+    let outside = file(jams.join("outside.txt"), "not a bundle asset");
     symlink(&outside, original.join("external")).unwrap();
 
     let error = save_as(&graph, jams, "copied").unwrap_err();

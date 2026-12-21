@@ -27,10 +27,7 @@ impl Fixture {
 
     fn check_launch(&self, worker: &str, model: &str, effort: &str, prompt: &str, count: usize) {
         let host = self.host.borrow();
-        let index = worker.strip_prefix("worker-").unwrap().parse::<usize>().unwrap() - 1;
-        let args = &host.launches[index];
-        assert_eq!(args["model"], model);
-        assert_eq!(args["effort"], effort);
+        let args = host.worker_launch(worker, model, effort);
         assert!(args["task"].as_str().unwrap().starts_with(prompt));
         assert_eq!(host.launches.iter().filter(|args| args["task"].as_str().unwrap().starts_with(prompt)).count(), count);
     }

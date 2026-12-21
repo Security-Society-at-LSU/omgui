@@ -309,9 +309,7 @@ fn running_program_is_relaunched_from_the_saved_record() {
 }
 
 fn install_bundle(cwd: &Path, name: &str, source: &str) -> PathBuf {
-    let folder = cwd.join(".omp/jams").join(name);
-    file(folder.join(format!("{name}.jam")), source);
-    omgui_exec::paths::canonicalize(folder).unwrap()
+    omgui_exec::paths::canonicalize(source::bundle(&cwd.join(".omp/jams"), name, source)).unwrap()
 }
 
 #[test]

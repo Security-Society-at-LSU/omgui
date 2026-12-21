@@ -690,9 +690,7 @@ fn sibling_instances_keep_each_bundle_target_after_record_round_trip_and_edit() 
     let interface = "[interface]\noutcomes = ['ok']\n";
     let instance = |id: &str| source::instance(id, id);
     for bundle in ["a", "b"] {
-        let folder = dir.path().join(bundle);
-        std::fs::create_dir(&folder).unwrap();
-        std::fs::write(folder.join(format!("{bundle}.jam")), format!("{interface}{}", instance("step"))).unwrap();
+        let folder = source::bundle(dir.path(), bundle, &format!("{interface}{}", instance("step")));
         std::fs::write(folder.join("step.jam"), [
             interface.into(),
             source::agent("first", &format!("{bundle}: first"), &["next"]),

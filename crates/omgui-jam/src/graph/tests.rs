@@ -21,9 +21,7 @@ impl Jams {
     }
 
     fn put(&self, name: &str, text: &str) -> PathBuf {
-        let path = self.roots.global.join(format!("{name}.toml"));
-        std::fs::write(&path, text).unwrap();
-        path
+        source::file(self.roots.global.join(format!("{name}.toml")), text)
     }
 
     fn load(&self, name: &str) -> Result<Loaded, Vec<LoadError>> { load(name, &self.roots, BTreeMap::new()) }
@@ -215,9 +213,7 @@ fn recursive_inclusion_points_at_the_reference_in_the_child() {
 fn same_reference_name_as_root_in_a_different_file_is_not_recursive() {
     let jams = Jams::new();
     jams.put("step", "[[node]]\nid = 'entry'\ngraph = 'bundle'\n");
-    let folder = jams.roots.global.join("bundle");
-    std::fs::create_dir(&folder).unwrap();
-    std::fs::write(folder.join("bundle.jam"), "[interface]\noutcomes = ['ok']\n[[node]]\nid = 'local'\ngraph = 'step'\n").unwrap();
+    let folder = source::bundle(&jams.roots.global, "bundle", "[interface]\noutcomes = ['ok']\n[[node]]\nid = 'local'\ngraph = 'step'\n");
     std::fs::write(folder.join("step.jam"), "[interface]\noutcomes = ['ok']\n").unwrap();
     let loaded = jams.load("step").unwrap();
     let entry = loaded.instance_key(&loaded.root, &loaded.top().nodes[0]).unwrap();
@@ -253,8 +249,7 @@ fn rtl_slice_and_soc_use_project_override() {
     let mut jams = Jams::new();
     jams.roots.agents = ["planner", "rtl", "reviewer"].map(str::to_owned).to_vec();
     let global_child = jams.put("rtl-slice", NODE);
-    let project_child = jams.roots.project.as_ref().unwrap().join("rtl-slice.toml");
-    std::fs::write(&project_child, [
+    let project_child = source::file(jams.roots.project.as_ref().unwrap().join("rtl-slice.toml"), &[
         r#"
 name = "rtl-slice"
 description = "Model, RTL and review for one hardware slice"
@@ -274,7 +269,7 @@ items = "list of files changed"
             + "agent = 'reviewer'\nafter = ['impl']\n",
         source::edge("plan", "ready", "impl"),
         source::edge("review", "changes", "impl") + "max_visits = 3\n",
-    ].concat()).unwrap();
+    ].concat());
     let slice = |id: &str| source::instance(id, "rtl-slice");
     let soc = jams.put("soc", &[
         source::agent("plan", "Write the spec.", &["ready"]),
@@ -381,11 +376,8 @@ fn configs_are_sorted_by_file_stem_and_project_shadows_global() {
     let jams = Jams::new();
     jams.put("zed", "description = 'Global Z'");
     jams.put("alpha", "description = 'Global A'");
-    let bundle = jams.roots.global.join("alpha");
-    std::fs::create_dir(&bundle).unwrap();
-    std::fs::write(bundle.join("alpha.jam"), "description = 'Global bundle'").unwrap();
-    let path = jams.roots.project.as_ref().unwrap().join("alpha.toml");
-    std::fs::write(&path, "name = 'Human name'\ndescription = 'Project A'").unwrap();
+    source::bundle(&jams.roots.global, "alpha", "description = 'Global bundle'");
+    let path = source::file(jams.roots.project.as_ref().unwrap().join("alpha.toml"), "name = 'Human name'\ndescription = 'Project A'");
     std::fs::write(path.with_extension("txt"), "").unwrap();
     assert_eq!(list_configs(&jams.roots), [
         ConfigInfo { name: "alpha".into(), description: "Project A".into(), path, global: false },
@@ -438,9 +430,7 @@ fn consent_targets_only_new_or_changed_literal_commands() {
 #[test]
 fn jam_folders_load_before_toml_and_resolve_sibling_graphs_first() {
     let jams = Jams::new();
-    let folder = jams.roots.global.join("ci");
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("ci.jam"), format!("description = 'folder'\n{INSTANCE}args = {{ x = '1' }}\n")).unwrap();
+    let folder = source::bundle(&jams.roots.global, "ci", &format!("description = 'folder'\n{INSTANCE}args = {{ x = '1' }}\n"));
     std::fs::write(folder.join("child.jam"), format!("{CHILD}{NODE}")).unwrap();
     jams.put("ci", &format!("description = 'flat'\n{NODE}"));
     jams.put("child", "[interface]\noutcomes = ['other']\n");
@@ -459,9 +449,8 @@ fn jam_folders_load_before_toml_and_resolve_sibling_graphs_first() {
 #[test]
 fn node_descriptions_round_trip_and_edit_in_place() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("ci.toml");
     let source = "# keep this comment\n[[node]]\nid = 'a'\nprompt = 'run'  # and this one\noutcomes = ['ok']\n\n[[node]]\nid = 'b'\ndescription = 'old'\nrun = 'true'\noutcomes = ['ok']\n";
-    std::fs::write(&file, source).unwrap();
+    let file = source::file(dir.path().join("ci.toml"), source);
     let graph = parse(&file, source).unwrap();
     assert_eq!((graph.nodes[0].description.as_deref(), graph.nodes[1].description.as_deref()), (None, Some("old")));
     round_trip(&graph);
