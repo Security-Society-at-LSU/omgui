@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {waitFor, click, clickButton, expectPage, press, ready, screenshot, selectSession, typeMessage} from '../../../../tooling/driver/ui.mjs';
+import {waitFor, click, clickButton, clickTab, evaluate, expectPage, press, ready, screenshot, selectSession, typeMessage} from '../../../../tooling/driver/ui.mjs';
 import {protocolFrames, assertStopped} from '../../../../tooling/driver/fixtures/journal.mjs';
 import {orchard, station, steeringTurn} from '../../../../tooling/driver/fixtures/codex.mjs';
 
@@ -33,6 +33,22 @@ async function exerciseSteer(window) {
 
   const instruction = `Focus on: ${steeringTurn.focus}`;
   await typeMessage(contents, instruction);
+  await expectPage(contents, 'the running turn clock and indicator', ({main}) =>
+    Boolean(main.querySelector('.composer-elapsed') && main.querySelector('.composer-activity')));
+  await evaluate(contents, ({composer}) => { window.retainedEditor = composer; });
+  await clickButton(contents, 'Add tile', {pane: 'chat'});
+  await clickButton(contents, 'View', 'menu');
+  await clickButton(contents, 'Session', 'menu');
+  await expectPage(contents, 'the retained editor without the hidden turn clock or indicator', ({tabFor}) => {
+    const editor = window.retainedEditor;
+    const area = editor.closest('.composer-area');
+    return tabFor('session')?.getAttribute('aria-selected') === 'true' && !editor.isConnected &&
+      area && !area.querySelector('.composer-elapsed, .composer-activity, .composer-status');
+  });
+  await clickTab(contents, 'chat', {until: ({composer, main}, draft) =>
+    composer === window.retainedEditor && composer.value === draft &&
+    Boolean(main.querySelector('.composer-elapsed') && main.querySelector('.composer-activity')), untilArgs: [instruction]});
+  await evaluate(contents, () => { delete window.retainedEditor; });
   const stationDraft = 'Keep the platform notes for later';
   await selectSession(contents, station, orchard, {
     until: ({composer, transcript}) => composer.value === '' && !transcript.querySelector('.queued-bubble'),

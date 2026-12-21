@@ -65,9 +65,8 @@ export function useConversationFind(enabled: boolean, detached: boolean,
     const active = doc?.activeElement;
     returnFocus.current = view && active instanceof view.HTMLElement && active !== doc?.body ? active : null;
     index.current = 0;
-    revealHistory();
     setQuery('');
-  }, [revealHistory]);
+  }, []);
 
   function closeFind() {
     const prior = returnFocus.current;
@@ -178,6 +177,7 @@ export function useConversationFind(enabled: boolean, detached: boolean,
           onChange={value => {
             if (value === query) return;
             index.current = 0;
+            if (!query) revealHistory();
             setQuery(value);
           }} />
       </StackItem>

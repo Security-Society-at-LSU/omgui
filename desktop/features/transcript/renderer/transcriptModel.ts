@@ -1,7 +1,7 @@
 import {createSubscriptions} from '../../../ui/subscriptions';
 import type {SessionInvalidation} from '../../../ui/sessionFeed';
 import type {MessageDelta, OutputRef} from '../../../app/shared/api';
-import type {Transcript, TranscriptRead} from '../shared/api';
+import {currentTurnStart, type Transcript, type TranscriptRead} from '../shared/api';
 import {utf8Length} from '../../../app/shared/validation';
 
 function sameList<T>(before: readonly T[] | undefined, after: readonly T[] | undefined, same: (a: T, b: T) => boolean) {
@@ -85,9 +85,7 @@ function startStream(token: string, messages: Messages): ActiveStream {
   const rows = {assistant: new Map<string, number>(), reasoning: new Map<string, number>()};
   let insert = messages.length;
   while (insert && messages[insert - 1].role === 'queued') insert--;
-  let turnStart = insert;
-  while (turnStart && messages[turnStart - 1].role !== 'user') turnStart--;
-  return {token, next: 0, insert, turnStart, rows};
+  return {token, next: 0, insert, turnStart: currentTurnStart(messages), rows};
 }
 
 const outputIdleMs = 2000;

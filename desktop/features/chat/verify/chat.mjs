@@ -228,7 +228,7 @@ function compactState({button, composer, main, ready, transcript}, {reply, draft
   };
 }
 
-export async function exerciseChat(window, {click, clickButton, drag, evaluate, expectPage, press, screenshot, traceScrollReversal, typeMessage, waitFor, wheel}) {
+export async function exerciseChat(window, {click, clickButton, drag, evaluate, expectPage, press, screenshot, traceScrollReversal, type, typeMessage, waitFor, wheel}) {
   const {webContents: contents} = window;
   const editor = ({composer}) => composer;
   const log = ({transcript}) => transcript;
@@ -329,6 +329,24 @@ export async function exerciseChat(window, {click, clickButton, drag, evaluate, 
     return afterPrepend(label, state.count, count, state.anchor);
   }
 
+  async function findOldest() {
+    const input = ({main}) => main.querySelector('.conversation-find input');
+    const openFind = () => clickButton(contents, 'Find in conversation', 'main', {
+      until: ({main}) => main.querySelector('.conversation-find input:focus')?.value === '',
+    });
+    await openFind();
+    await freshTail();
+    await press(contents, 'Escape', {in: input, until: ({main}) => !main.querySelector('.conversation-find')});
+    await freshTail();
+
+    await openFind();
+    await type(contents, 'Find in conversation', input, historyTitle, {
+      until: ({main}) => main.querySelector('.conversation-find-status')?.textContent === '1 of 1',
+    });
+    await readHistory('Find to show the oldest message', state =>
+      state.count === totalRows && state.anchor?.text === historyTitle);
+  }
+
   async function compactDrafts() {
     const resize = async (width, height) => {
       window.setContentSize(width, height);
@@ -385,6 +403,9 @@ export async function exerciseChat(window, {click, clickButton, drag, evaluate, 
   try {
     await waitFor(() => window.isFocused() && contents.isFocused(), () => 'Chat smoke never gained native input focus');
     await select(historyTitle, initialLatest);
+    await freshTail();
+    await findOldest();
+    await reload();
     await freshTail();
     const saved = await wheelAtEdge('mouse wheel', false, 64);
     await capture('chat-wheel-anchor');

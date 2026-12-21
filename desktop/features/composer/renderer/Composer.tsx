@@ -71,7 +71,7 @@ const SessionTodos = memo(function SessionTodos({todos}: {todos: Transcript['tod
   );
 });
 
-export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, signal, editor, rotateWords}: ComposerProps) {
+export function Composer({read, shown, voice, voiceTrigger, voiceLabel, outputRate, signal, editor, rotateWords}: ComposerProps) {
   const {MobileChanges, SessionControls} = useSlots();
   const options = useComposer();
   const {id, project, harness, updateDraft, newSession, operations} = options;
@@ -406,11 +406,11 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
     <HStack gap={1} vAlign="center" wrap="wrap" role="group" aria-label="Chat controls" className="composer-toolbar">
       <HStack ref={chatSettings.attach} gap={0} className="session-settings-slot" />
       {!options.mobile && !isNonlocal && <HarnessPicker />}
-      <HStack gap={2} vAlign="center" hAlign="center" className="composer-progress">
+      {shown && <HStack gap={2} vAlign="center" hAlign="center" className="composer-progress">
         {startedAt !== undefined && <WorkingIndicator outputRate={outputRate} stream={simpleWorking || transcript?.composerActivity?.kind === 'thinking' ? stream : undefined} />}
         {acknowledgement ? <Text type="supporting" maxLines={1} aria-hidden="true">{acknowledgement}</Text> : status}
         {!simpleWorking && startedAt !== undefined && <Elapsed key={startedAt} startedAt={startedAt} />}
-      </HStack>
+      </HStack>}
       <HStack gap={1} vAlign="center" className="composer-tools">
         {voiceLabel && stop}
         {options.mobile && id && project && !isNonlocal

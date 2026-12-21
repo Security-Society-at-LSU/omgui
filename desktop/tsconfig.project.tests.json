@@ -16,6 +16,7 @@
     "features/accounts/shared/accounts.test.ts",
     "features/buttons/renderer/actionSession.test.ts",
     "features/buttons/renderer/buttonActions.test.ts",
+    "features/chat/renderer/MessageRows.test.tsx",
     "features/chat/renderer/transcriptFind.test.ts",
     "features/composer/renderer/ComposerSuggestions.test.ts",
     "features/composer/renderer/PendingMessage.test.tsx",
