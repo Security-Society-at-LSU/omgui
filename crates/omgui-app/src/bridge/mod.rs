@@ -39,7 +39,7 @@ struct Bridge {
 }
 
 struct Session {
-    rpc: RpcClient,
+    rpc: Arc<RpcClient>,
     events: Events,
     calls: u64,
     history_bytes: usize,

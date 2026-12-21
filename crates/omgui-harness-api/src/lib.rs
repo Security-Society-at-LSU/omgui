@@ -77,7 +77,7 @@ pub struct McpAuthStatus {
     pub connected: Vec<String>,
 }
 
-harness_enum!(QueueKind { Steering, FollowUp });
+harness_enum!(QueueKind + Serialize as "camelCase" { Steering, FollowUp });
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

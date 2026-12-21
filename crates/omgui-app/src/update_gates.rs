@@ -34,13 +34,13 @@ pub fn adapters() -> Adapters {
 }
 
 struct Resumed {
-    rpc: RpcClient,
+    rpc: Arc<RpcClient>,
     file: PathBuf,
     expected: Vec<Value>,
     _dir: TempDir,
 }
 
-async fn spawn(executable: &Path, args: impl IntoIterator<Item = String>, cwd: &Path) -> std::result::Result<RpcClient, RpcError> {
+async fn spawn(executable: &Path, args: impl IntoIterator<Item = String>, cwd: &Path) -> std::result::Result<Arc<RpcClient>, RpcError> {
     let mut opts = SpawnOptions::new(executable);
     opts.args = args.into_iter().map(Into::into).collect();
     opts.cwd = Some(cwd.to_owned());

@@ -1,5 +1,5 @@
 use omgui_rpc::rpc::{self, Framing, Inbound, Result, RpcError, STARTUP_TIMEOUT, StdioRpc};
-use omgui_harness_api::{AudioEvent, BtwRecord, CacheWarming, InterruptMode, QueueMode};
+use omgui_harness_api::{AudioEvent, BtwRecord, CacheWarming, InterruptMode, QueueKind, QueueMode};
 use omgui_harness_api::{NativeWorkerConfig, NativeWorkerStatus, unsupported};
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -14,7 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -46,7 +46,7 @@ pub enum Command {
         streaming_behavior: Option<&'static str>,
     },
     Steer { message: String },
-    RemoveQueuedMessage { message: String, queue: QueuedQueue },
+    RemoveQueuedMessage { message: String, queue: QueueKind },
     PromoteQueuedMessage { message: String },
     Abort,
     NewSession,
@@ -142,13 +142,6 @@ pub enum Command {
     GetBtwHistory,
     PredictWord { text: String, cursor: u32 },
     PredictWordFeedback { text: String, cursor: u32, suggestion: String, accepted: bool },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum QueuedQueue {
-    Steering,
-    FollowUp,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -266,28 +259,12 @@ pub struct CancellationResult {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NavigateTreeResult {
-    #[serde(default)]
-    pub cancelled: bool,
-    #[serde(default)]
-    pub aborted: bool,
-    pub editor_text: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct RpcModelPickerRow {
     pub provider: String,
     pub id: String,
     pub name: String,
     #[serde(default)]
     pub thinking: Vec<String>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ClearContextResult {
-    pub dropped_count: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -649,26 +626,12 @@ pub(crate) fn host_tool_result(id: &Value, output: ToolOutput) -> Value {
     frame
 }
 
-struct Inner {
+pub struct RpcClient {
     rpc: StdioRpc,
     ready: Ready,
     audio: broadcast::Sender<AudioEvent>,
     resume_hold: Option<Arc<AtomicBool>>,
     launcher: crate::platform::Launcher,
-}
-
-#[derive(Clone)]
-pub struct WeakRpcClient(Weak<Inner>);
-
-impl WeakRpcClient {
-    pub fn upgrade(&self) -> Option<RpcClient> {
-        self.0.upgrade().map(|inner| RpcClient { inner })
-    }
-}
-
-#[derive(Clone)]
-pub struct RpcClient {
-    inner: Arc<Inner>,
 }
 
 pub struct StartFailure {
@@ -677,11 +640,11 @@ pub struct StartFailure {
 }
 
 impl RpcClient {
-    pub async fn spawn(opts: SpawnOptions) -> Result<(RpcClient, Events)> {
+    pub async fn spawn(opts: SpawnOptions) -> Result<(Arc<Self>, Events)> {
         Self::start(opts).await.map_err(|failure| failure.error)
     }
 
-    pub async fn start(opts: SpawnOptions) -> Result<(RpcClient, Events), StartFailure> {
+    pub async fn start(opts: SpawnOptions) -> Result<(Arc<Self>, Events), StartFailure> {
         let fail = |stage, error| StartFailure { stage, error };
         let (events, rx) = mpsc::channel(EVENT_CAPACITY);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -690,12 +653,12 @@ impl RpcClient {
         let resume_hold = (!opts.host_tools.is_empty() && opts.args.iter().any(|arg| arg == "--resume"))
             .then(|| Arc::new(AtomicBool::new(true)));
         let keep_stderr = resume_stderr(&events);
+        let owner = if opts.ctx.session_id.is_empty() { Owner::Job("OMP RPC".into()) } else { Owner::Session(opts.ctx.session_id.clone()) };
         let inbound = OmpInbound {
-            audio: audio.clone(), events, ready: Mutex::new(Some(ready_tx)), tools: opts.host_tools, ctx: opts.ctx.clone(),
+            audio: audio.clone(), events, ready: Mutex::new(Some(ready_tx)), tools: opts.host_tools, ctx: opts.ctx,
             resume_hold: resume_hold.clone(),
             launcher_exited: Mutex::new(launcher_exited),
         };
-        let owner = if opts.ctx.session_id.is_empty() { Owner::Job("OMP RPC".into()) } else { Owner::Session(opts.ctx.session_id.clone()) };
         let command = track_tokio(command, owner).map_err(|error| fail("spawn", RpcError::Io(error)))?;
         let (rpc, _) = StdioRpc::spawn_filtered(command, OmpFrames::default(), |_| Arc::new(inbound), keep_stderr)
             .map_err(|error| fail("spawn", error))?;
@@ -719,31 +682,26 @@ impl RpcClient {
             return Err(fail("negotiate", RpcError::Version { offered, min: MIN_PROTOCOL, max: MAX_PROTOCOL }));
         };
         let launcher = private.connect().await;
-        let client = RpcClient { inner: Arc::new(Inner {
-            rpc, ready, audio, resume_hold,
-            launcher,
-        }) };
+        let client = Arc::new(Self { rpc, ready, audio, resume_hold, launcher });
         if chosen >= 2 && opts.negotiate {
             let request = client.request::<Value>(Command::NegotiateProtocol { protocol_version: chosen });
-            match tokio::time::timeout(STARTUP_TIMEOUT, request).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => return Err(fail("negotiate", error)),
-                Err(_) => return Err(fail("negotiate", RpcError::StartTimeout(STARTUP_TIMEOUT))),
-            }
+            tokio::time::timeout(STARTUP_TIMEOUT, request).await
+                .unwrap_or(Err(RpcError::StartTimeout(STARTUP_TIMEOUT)))
+                .map_err(|error| fail("negotiate", error))?;
         }
         Ok((client, rx))
     }
 
     pub fn audio_events(&self) -> broadcast::Receiver<AudioEvent> {
-        self.inner.audio.subscribe()
+        self.audio.subscribe()
     }
 
     pub fn ready(&self) -> &Ready {
-        &self.inner.ready
+        &self.ready
     }
 
     pub(super) fn native_worker_access(&self) -> &'static [AccessLevel] {
-        if !self.has_exited() && self.inner.launcher.is_open() {
+        if !self.has_exited() && self.launcher.is_open() {
             return &[AccessLevel::ReadOnly];
         }
         &[]
@@ -751,35 +709,35 @@ impl RpcClient {
 
     pub(super) async fn start_native_worker(&self, config: NativeWorkerConfig, tools: Vec<ToolSpec>) -> omgui_util_api::error::Result<NativeWorkerStatus> {
         if self.native_worker_access().contains(&config.access) {
-            return self.inner.launcher.start(config, tools).await;
+            return self.launcher.start(config, tools).await;
         }
         Err(unsupported(super::HARNESS, "native jam workers at this access level"))
     }
 
     pub(super) async fn native_worker_status(&self, attempt_id: &str) -> omgui_util_api::error::Result<NativeWorkerStatus> {
-        self.inner.launcher.status(attempt_id).await
+        self.launcher.status(attempt_id).await
     }
 
     pub(super) async fn cancel_native_worker(&self, attempt_id: &str) -> omgui_util_api::error::Result<NativeWorkerStatus> {
-        self.inner.launcher.cancel(attempt_id).await
+        self.launcher.cancel(attempt_id).await
     }
 
     pub fn has_exited(&self) -> bool {
-        self.inner.rpc.has_exited()
+        self.rpc.has_exited()
     }
 
-    pub(super) fn disconnect_reason(&self) -> Option<String> { self.inner.rpc.disconnect_reason() }
+    pub(super) fn disconnect_reason(&self) -> Option<String> { self.rpc.disconnect_reason() }
 
     pub fn reserve_id(&self) -> String {
-        format!("c{}", self.inner.rpc.next_id())
+        format!("c{}", self.rpc.next_id())
     }
 
     pub(super) fn reserve_prompt_id(&self) -> String {
-        format!("{PROMPT_ID_PREFIX}{}", self.inner.rpc.next_id())
+        format!("{PROMPT_ID_PREFIX}{}", self.rpc.next_id())
     }
 
     fn begin_work(&self) {
-        if let Some(hold) = &self.inner.resume_hold { hold.store(false, Ordering::Release); }
+        if let Some(hold) = &self.resume_hold { hold.store(false, Ordering::Release); }
     }
 
     fn allow_turn(&self, command: &Command) {
@@ -792,7 +750,7 @@ impl RpcClient {
     pub(super) fn send_prompt_as(&self, id: &str, message: String, images: Vec<ImageContent>, streaming_behavior: Option<&'static str>) -> Result<()> {
         let frame = serde_json::to_value(Command::Prompt { message, images, streaming_behavior })?;
         self.begin_work();
-        self.inner.rpc.send(&rpc::v1_command(&json!(id), "prompt", frame))
+        self.rpc.send(&rpc::v1_command(&json!(id), "prompt", frame))
     }
 
     pub async fn request_as<T: DeserializeOwned>(&self, id: String, command: Command) -> Result<T> {
@@ -803,7 +761,7 @@ impl RpcClient {
         let frame = serde_json::to_value(&command)?;
         let method = frame["type"].as_str().unwrap_or_default().to_owned();
         self.allow_turn(&command);
-        self.inner.rpc.begin_request_as(Value::String(id), &method, frame)
+        self.rpc.begin_request_as(Value::String(id), &method, frame)
     }
 
     pub async fn request<T: DeserializeOwned>(&self, command: Command) -> Result<T> {
@@ -813,7 +771,7 @@ impl RpcClient {
     pub fn send(&self, command: Command) -> Result<()> {
         let frame = serde_json::to_value(&command)?;
         self.allow_turn(&command);
-        self.inner.rpc.send(&frame)
+        self.rpc.send(&frame)
     }
 
     pub fn respond_ui(&self, response: &UiResponse) -> Result<()> {
@@ -826,21 +784,17 @@ impl RpcClient {
         };
         let mut frame = json!({"type": "extension_ui_response", "id": id, key: value});
         if matches!(response, UiResponse::TimedOut { .. }) { frame["timedOut"] = json!(true); }
-        self.inner.rpc.send(&frame)
-    }
-
-    pub fn downgrade(&self) -> WeakRpcClient {
-        WeakRpcClient(Arc::downgrade(&self.inner))
+        self.rpc.send(&frame)
     }
 
     pub fn kill(&self) {
-        self.inner.launcher.close();
-        self.inner.rpc.kill();
+        self.launcher.close();
+        self.rpc.kill();
     }
 
     pub async fn shutdown(&self, grace: Duration) -> Option<ExitStatus> {
-        self.inner.launcher.close();
-        self.inner.rpc.shutdown(grace).await
+        self.launcher.close();
+        self.rpc.shutdown(grace).await
     }
 }
 

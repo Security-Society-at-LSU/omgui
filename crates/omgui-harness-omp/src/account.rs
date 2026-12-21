@@ -75,7 +75,7 @@ fn login_frame(request: &wire::UiRequest) -> bool {
 
 struct Client {
     executable: Arc<Path>,
-    rpc: RpcClient,
+    rpc: Arc<RpcClient>,
     login: Arc<Mutex<Option<UnboundedSender<wire::UiRequest>>>>,
 }
 
@@ -93,7 +93,7 @@ impl Client {
         options.env = launch.env.clone();
         let (rpc, mut events) = RpcClient::spawn(options).await.map_err(rpc_error)?;
         let login = Arc::<Mutex<Option<UnboundedSender<wire::UiRequest>>>>::default();
-        let (reader, slot) = (rpc.downgrade(), login.clone());
+        let (reader, slot) = (Arc::downgrade(&rpc), login.clone());
         tokio::spawn(async move {
             while let Some(incoming) = events.recv().await {
                 let wire::Incoming::Ui(request) = incoming else { continue };

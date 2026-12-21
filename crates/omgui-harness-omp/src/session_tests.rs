@@ -472,7 +472,7 @@ fn rpc_commands_and_picker_mapping() {
     let gev: Event = serde_json::from_value(json!({"type": "goal_updated", "goal": {"id": "g1", "objective": "test", "status": "active", "tokensUsed": 42, "tokenBudget": 100}})).unwrap();
     assert!(matches!(gev, Event::GoalUpdated { goal: Some(g) } if g.objective == "test" && g.tokens_used == 42 && g.token_budget == Some(100)));
     let row = RpcModelPickerRow { provider: "anthropic".into(), id: "claude".into(), name: "Claude".into(), thinking: vec!["low".into(), "high".into()] };
-    let m = picker_model(&row);
+    let m = picker_model(row);
     assert_eq!(m.id, "anthropic/claude");
     assert_eq!(m.efforts, vec!["low", "high"]);
     let tree = vec![json!({
@@ -522,8 +522,8 @@ fn omp_commands_serialize_and_results_deserialize() {
         (Command::AbortBash, json!({"type":"abort_bash"})),
         (Command::PredictWord { text: "Hello wor".into(), cursor: 9 }, json!({"type":"predict_word","text":"Hello wor","cursor":9})),
         (Command::PredictWordFeedback { text: "Hello".into(), cursor: 5, suggestion: " world".into(), accepted: false }, json!({"type":"predict_word_feedback","text":"Hello","cursor":5,"suggestion":" world","accepted":false})),
-        (Command::RemoveQueuedMessage { message: "Use the parser".into(), queue: QueuedQueue::Steering }, json!({"type":"remove_queued_message","message":"Use the parser","queue":"steering"})),
-        (Command::RemoveQueuedMessage { message: "Then test".into(), queue: QueuedQueue::FollowUp }, json!({"type":"remove_queued_message","message":"Then test","queue":"followUp"})),
+        (Command::RemoveQueuedMessage { message: "Use the parser".into(), queue: QueueKind::Steering }, json!({"type":"remove_queued_message","message":"Use the parser","queue":"steering"})),
+        (Command::RemoveQueuedMessage { message: "Then test".into(), queue: QueueKind::FollowUp }, json!({"type":"remove_queued_message","message":"Then test","queue":"followUp"})),
         (Command::PromoteQueuedMessage { message: "Then test".into() }, json!({"type":"promote_queued_message","message":"Then test"})),
         (Command::DictationStart { capture_id: "cap-1".into() }, json!({"type":"dictation_start","captureId":"cap-1"})),
         (Command::DictationStop, json!({"type":"dictation_stop"})),

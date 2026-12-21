@@ -4,7 +4,7 @@ use omgui_journal::commands::COMMANDS_SINCE;
 use super::mapper::{Input, Mapper, RENAME, Reply};
 use super::native::{self, X_SESSION_FILE};
 use super::rpc::ModelInfo;
-use super::rpc::{self, BashResult, CancellationResult, Command, CompactionResult, Event, ImageContent, Incoming, PromoteQueuedResult, PromptAck, QueuedQueue, RemoveQueuedResult, RestoredQueue, RpcClient, RpcModelPickerResult, RpcModelPickerRow, SpawnOptions, StartFailure, WeakRpcClient, WordPrediction};
+use super::rpc::{self, BashResult, CancellationResult, Command, CompactionResult, Event, ImageContent, Incoming, PromoteQueuedResult, PromptAck, RemoveQueuedResult, RestoredQueue, RpcClient, RpcModelPickerResult, RpcModelPickerRow, SpawnOptions, StartFailure, WordPrediction};
 use super::{GOAL_CONTINUATION, HARNESS, MEMORY_OFF};
 use super::todo::{self, CurrentTodos};
 use omgui_rpc::proc::ExitCause;
@@ -804,7 +804,7 @@ impl OmpAdapter {
         }
         let mapper = Mutex::new(mapper);
         let shared = Arc::new(Shared {
-            sink, mapper, state: watch::Sender::new(initial), failure: Mutex::new(None), client: client.downgrade(),
+            sink, mapper, state: watch::Sender::new(initial), failure: Mutex::new(None), client: Arc::downgrade(&client),
             events: Mutex::new(config.session_events.take()),
             prompt_delivery: Mutex::default(),
             shell: Arc::default(),
@@ -938,17 +938,18 @@ fn session_file(dom: &Dom) -> Result<(NodeId, String, bool)> {
     Ok((root.id, file.to_owned(), root.str_attr(attr::TITLE).is_some_and(|title| !title.trim().is_empty())))
 }
 
-fn harness_model(model: &ModelInfo) -> HarnessModel {
+fn harness_model(model: ModelInfo) -> HarnessModel {
+    let id = model.selector();
     let efforts = model.extra.get("thinking").and_then(|t| t.get("efforts")).and_then(Json::as_array).filter(|_| model.reasoning);
     let efforts = efforts.into_iter().flatten().filter_map(|l| l.as_str().map(str::to_owned)).collect();
-    let name = if model.name.is_empty() { model.id.clone() } else { model.name.clone() };
-    HarnessModel { id: model.selector(), name, provider: model.provider.clone(), efforts }
+    let name = if model.name.is_empty() { model.id } else { model.name };
+    HarnessModel { id, name, provider: model.provider, efforts }
 }
 
-fn picker_model(row: &RpcModelPickerRow) -> HarnessModel {
+fn picker_model(row: RpcModelPickerRow) -> HarnessModel {
     let id = if row.provider.is_empty() { row.id.clone() } else { format!("{}/{}", row.provider, row.id) };
-    let name = if row.name.is_empty() { row.id.clone() } else { row.name.clone() };
-    HarnessModel { id, name, provider: row.provider.clone(), efforts: row.thinking.clone() }
+    let name = if row.name.is_empty() { row.id } else { row.name };
+    HarnessModel { id, name, provider: row.provider, efforts: row.thinking }
 }
 
 use omgui_core_api::schema::native_attr::OMP_REWIND_ENTRY as X_REWIND_ENTRY;
@@ -1027,7 +1028,7 @@ struct Shared {
     mapper: Mutex<Mapper>,
     state: watch::Sender<SessionState>,
     failure: Mutex<Option<String>>,
-    client: WeakRpcClient,
+    client: std::sync::Weak<RpcClient>,
     events: Mutex<Option<tokio::sync::mpsc::UnboundedSender<SessionEvent>>>,
     prompt_delivery: Mutex<Option<PromptDelivery>>,
     shell: Arc<tokio::sync::RwLock<()>>,
@@ -1178,7 +1179,7 @@ impl Shared {
 }
 
 pub struct OmpSession {
-    client: RpcClient,
+    client: Arc<RpcClient>,
     session_id: String,
     changes: tokio::sync::Mutex<()>,
     shared: Arc<Shared>,
@@ -1462,12 +1463,12 @@ impl HarnessSession for OmpSession {
     async fn models(&self) -> Result<Vec<HarnessModel>> {
         self.open()?;
         match self.client.request::<RpcModelPickerResult>(Command::GetModelPicker { query: None, limit: Some(10_000) }).await {
-            Ok(picker) if picker.total <= picker.rows.len() => return Ok(picker.rows.iter().map(picker_model).collect()),
+            Ok(picker) if picker.total <= picker.rows.len() => return Ok(picker.rows.into_iter().map(picker_model).collect()),
             Ok(_) => {}
             Err(RpcError::Command { message, .. }) if message.contains("Unknown command") => {}
             Err(err) => return Err(err.into()),
         }
-        Ok(self.client.request::<rpc::Models>(Command::GetAvailableModels).await?.models.iter().map(harness_model).collect())
+        Ok(self.client.request::<rpc::Models>(Command::GetAvailableModels).await?.models.into_iter().map(harness_model).collect())
     }
 
     async fn set_effort(&self, effort: String) -> Result<()> {
@@ -1519,10 +1520,6 @@ impl HarnessSession for OmpSession {
     }
 
     async fn remove_queued(&self, message: String, queue: QueueKind) -> Result<bool> {
-        let queue = match queue {
-            QueueKind::Steering => QueuedQueue::Steering,
-            QueueKind::FollowUp => QueuedQueue::FollowUp,
-        };
         Ok(self.request::<RemoveQueuedResult>(Command::RemoveQueuedMessage { message, queue }).await?.removed)
     }
 
