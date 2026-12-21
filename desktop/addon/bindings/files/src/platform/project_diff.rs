@@ -139,10 +139,8 @@ mod tests {
     #[test]
     fn diff_root_distinguishes_missing_paths_from_redirects_and_closed_handles() {
         let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().canonicalize().unwrap();
-        let checkout = base.join("checkout");
-        fs::create_dir(&checkout).unwrap();
-        symlink(&base, checkout.join(".git")).unwrap();
+        let checkout = temp.path().canonicalize().unwrap();
+        symlink("..", checkout.join(".git")).unwrap();
         let mut root = open_diff_project_root(checkout.to_str().unwrap().into()).unwrap();
         assert_eq!(root.open(vec!["missing".into()], false).unwrap(), None);
         assert!(root.open(vec![".git".into()], true).unwrap_err().reason.contains("without redirects"));

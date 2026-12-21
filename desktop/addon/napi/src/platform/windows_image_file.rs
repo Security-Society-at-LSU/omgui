@@ -2,9 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::os::windows::prelude::*;
 use std::path::{Component, Path, Prefix};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -71,7 +69,7 @@ fn open_with_sharing(root: &Path, relative: &Path, sharing: u32) -> io::Result<F
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, io::Read};
+    use std::fs;
 
     #[test]
     fn reads_the_scoped_file_but_not_parent_paths_streams_or_hardlinks() {
@@ -79,9 +77,8 @@ mod tests {
         let root = temp.path().join("session");
         fs::create_dir(&root).unwrap();
         fs::write(root.join("diagram.png"), b"inside").unwrap();
-        let mut contents = String::new();
-        open(&root, Path::new("diagram.png")).unwrap().read_to_string(&mut contents).unwrap();
-        assert_eq!(contents, "inside");
+        let file = open(&root, Path::new("diagram.png")).unwrap();
+        assert_eq!(io::read_to_string(file).unwrap(), "inside");
         let outside = temp.path().join("private.png");
         fs::write(&outside, b"outside").unwrap();
         fs::hard_link(&outside, root.join("alias.png")).unwrap();
@@ -96,11 +93,9 @@ mod tests {
         let root = temp.path();
         let journal = root.join("session.jsonl");
         fs::write(&journal, b"original").unwrap();
-        let mut file = open_for_history(root, Path::new("session.jsonl")).unwrap();
+        let file = open_for_history(root, Path::new("session.jsonl")).unwrap();
         fs::rename(&journal, root.join("previous.jsonl")).unwrap();
         fs::write(&journal, b"replacement").unwrap();
-        let mut contents = String::new();
-        file.read_to_string(&mut contents).unwrap();
-        assert_eq!(contents, "original");
+        assert_eq!(io::read_to_string(file).unwrap(), "original");
     }
 }

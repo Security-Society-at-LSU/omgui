@@ -44,8 +44,7 @@ pub fn write_atomic_checked(path: &Path, bytes: &[u8], mode: Option<u32>, before
     let staging = parents.next().ok_or(io::ErrorKind::NotFound)?;
     let mut tmp = tempfile::NamedTempFile::new_in(staging)?;
     tmp.write_all(bytes)?;
-    let perms = platform::permissions(mode);
-    if let Some(perms) = perms.or_else(|| target.metadata().ok().map(|meta| meta.permissions())) {
+    if let Some(perms) = platform::permissions(mode).or_else(|| target.metadata().ok().map(|meta| meta.permissions())) {
         tmp.as_file().set_permissions(perms)?;
     }
     tmp.as_file().sync_all()?;
@@ -103,11 +102,12 @@ impl Snapshot {
 
     pub fn is_current(&self) -> io::Result<bool> { Ok(read_optional(&self.path)? == self.original) }
 
-    pub fn ensure_current(&self) -> Result<()> {
-        if self.is_current().context(self.path.display())? { Ok(()) } else { self.conflict() }
+    fn checked(result: io::Result<bool>, path: &Path) -> Result<()> {
+        if result.context(path.display())? { return Ok(()); }
+        fail(Errc::Conflict, format!("{} changed on disk since it was loaded", path.display()))
     }
 
-    fn conflict<T>(&self) -> Result<T> { fail(Errc::Conflict, format!("{} changed on disk since it was loaded", self.path.display())) }
+    pub fn ensure_current(&self) -> Result<()> { Self::checked(self.is_current(), &self.path) }
 
     pub fn save(&mut self, bytes: &[u8]) -> io::Result<bool> {
         if !self.is_current()? {
@@ -118,9 +118,7 @@ impl Snapshot {
         Ok(true)
     }
 
-    pub fn save_checked(&mut self, bytes: &[u8]) -> Result<()> {
-        if self.save(bytes).context(self.path.display())? { Ok(()) } else { self.conflict() }
-    }
+    pub fn save_checked(&mut self, bytes: &[u8]) -> Result<()> { Self::checked(self.save(bytes), &self.path) }
 }
 
 #[cfg(test)]

@@ -8,13 +8,12 @@ use omgui_util_api::error::{Context, Errc, Result, fail};
 use std::{path::Path, process::{Command, Stdio}};
 
 pub fn validate_model_name(field: &str, name: &str) -> Result<()> {
-    if name.is_empty() {
-        return fail(Errc::InvalidArgument, format!("{field}: model name is empty"));
+    match name {
+        "" => fail(Errc::InvalidArgument, format!("{field}: model name is empty")),
+        _ if name.contains(|c: char| c.is_whitespace() || c.is_control()) =>
+            fail(Errc::InvalidArgument, format!("{field}: model name contains whitespace or control characters")),
+        _ => Ok(()),
     }
-    if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return fail(Errc::InvalidArgument, format!("{field}: model name contains whitespace or control characters"));
-    }
-    Ok(())
 }
 
 pub fn validate_effort(field: &str, effort: Option<&str>, allowed: &[&str]) -> Result<()> {

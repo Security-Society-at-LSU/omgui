@@ -1,7 +1,7 @@
 use omgui_journal::editor_files::JournalPrompt;
 use omgui_harness_api::{Prompt, SessionState};
 use omgui_core_api::writer::DomWriter;
-use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as E, JobStatus, MessageStatus, NodeId, Role, TurnStatus, attr};
+use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as E, MessageStatus, NodeId, Role, TurnStatus, attr};
 use omgui_util_api::error::Result;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -23,10 +23,10 @@ pub enum EndEvent<'a, K> {
 pub fn cancel_stale(dom: &Dom, w: &DomWriter) -> Result<()> {
     dom.iter().try_for_each(|node| match (node.kind, node.str_attr(attr::STATUS)) {
         (E::Message, Some("streaming")) => w.set(node.id, attr::STATUS, MessageStatus::Cancelled),
-        (E::Turn, _) if node.is_open_turn() => w.close(node.id, TurnStatus::Cancelled),
-        (E::Call, Some("running" | "pending")) => w.close(node.id, CallStatus::Cancelled),
-        (E::Decision, Some("waiting")) => w.close(node.id, DecisionStatus::Cancelled),
-        (E::Job, Some("running")) => w.close(node.id, JobStatus::Cancelled),
+        (E::Turn, Some("running" | "waiting"))
+        | (E::Call, Some("running" | "pending"))
+        | (E::Decision, Some("waiting"))
+        | (E::Job, Some("running")) => w.close(node.id, "cancelled"),
         _ => Ok(()),
     })
 }
@@ -73,7 +73,7 @@ impl<K: Hash + Eq> TurnLedger<K> {
     }
 
     pub fn begin_with(&mut self, w: &DomWriter, prompt: Option<&Prompt>) -> Result<NodeId> {
-        let node = w.insert(self.session, E::Turn, [(attr::STATUS, TurnStatus::Running.as_str())], "")?;
+        let node = w.insert(self.session, E::Turn, [(attr::STATUS, TurnStatus::Running)], "")?;
         if let Some(p) = prompt {
             let by = [(attr::ROLE, Role::User.as_str()), (attr::STATUS, MessageStatus::Done.as_str()), (attr::BY, p.by.as_str())];
             w.commit(p.journal_message(node, by)?)?;

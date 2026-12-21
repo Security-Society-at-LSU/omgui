@@ -3,79 +3,53 @@ use super::wire::{BODY, DomEvent, Frame, Handle, Input, NodeSpec, Op, ROOT, Repl
 use omgui_codec::ledger::TurnLedger;
 use omgui_rpc::rpc::id_key;
 use omgui_harness_api::{Answer, Prompt};
-use omgui_util_api::error::{Errc, Error, Result};
+use omgui_util_api::error::{Errc, Error, Result, err};
 use omgui_core_api::schema::{self, TEXT};
 use omgui_core_api::writer::DomWriter;
 use omgui_journal::{editor_files::JournalPrompt, todo::is_harness_root_todo};
-use omgui_core_api::{Attrs, DecisionKind, DecisionStatus, Dom, Draft, ElementKind as K, IntoAttrs, NodeId, TurnStatus, Value, answer, attr};
+use omgui_core_api::{DecisionKind, DecisionStatus, Dom, Draft, ElementKind as K, IntoAttrs, NodeId, TurnStatus, Value, answer, attr};
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const HANDLE_ATTR: &str = "x-omp2-handle";
 const DROPPED: &str = "order";
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Element { Turn, User, Block, Call, Input, Result, Usage, Todo, Job, Subagent, Compaction }
-use Element as E;
-
 type Fields = &'static [(&'static str, &'static str)];
 struct Mapping { kind: K, props: Fields, defaults: Fields }
+const EXT: &Mapping = &Mapping { kind: K::Ext, props: &[], defaults: &[] };
 
-impl Element {
-    fn mapping(self) -> Mapping {
-        use attr::*;
-        const JOB: Fields = &[("id", ID), ("status", STATUS), ("label", TITLE), ("agent", AGENT), ("exit", EXIT_CODE)];
-        let map = |kind, props: Fields, defaults: Fields| Mapping { kind, props, defaults };
-        match self {
-            E::Turn => map(K::Turn, &[("id", ID)], &[(STATUS, "running")]),
-            E::User => map(K::Message, &[("id", ID), ("text", TEXT), ("author", BY)], &[(ROLE, "user"), (STATUS, "done")]),
-            E::Block => map(K::Message, &[("text", TEXT), ("kind", KIND)], &[(ROLE, "assistant"), (STATUS, "streaming")]),
-            E::Call => map(K::Call, &[("id", CALL_ID), ("status", STATUS), ("i", TITLE)], &[(STATUS, "running")]),
-            E::Input => map(K::Input, &[("text", TEXT)], &[(FORMAT, "json")]),
-            E::Result => map(K::Result, &[("text", TEXT), ("truncated", TRUNCATED)], &[]),
-            E::Job => map(K::Job, JOB, &[(KIND, "shell")]),
-            E::Subagent => map(K::Job, JOB, &[(KIND, "subagent")]),
-            E::Todo => map(K::Todo, &[("label", TEXT), ("status", STATE), ("phase", PHASE)], &[]),
-            E::Compaction => map(K::Compaction, &[("summary", TEXT), ("tokens-before", TOKENS_BEFORE)], &[]),
-            E::Usage => map(K::Usage, &[
-                ("tokens-in", INPUT_TOKENS), ("tokens-out", OUTPUT_TOKENS),
-                ("cache-read", CACHE_READ_TOKENS), ("cache-write", CACHE_WRITE_TOKENS),
-                ("cost-nano-usd", COST), ("duration-ms", DURATION_MS), ("model", MODEL),
-            ], &[]),
-        }
-    }
-
-    fn kind(self) -> K { self.mapping().kind }
-}
-
-#[derive(Copy, Clone, PartialEq)]
-enum Rule { Flatten, Assistant, Element(Element), Ext }
-
-const ELEMENTS: [(&str, Element); 9] = [("turn", E::Turn), ("user", E::User), ("item", E::Todo), ("job", E::Job), ("subagent", E::Subagent), ("compaction", E::Compaction), ("input", E::Input), ("result", E::Result), ("usage", E::Usage)];
-
-fn lookup<T: Copy>(fields: &[(&str, T)], key: &str) -> Option<T> {
-    fields.iter().find(|(name, _)| *name == key).map(|(_, value)| *value)
-}
-
-fn rule(tag: &Tag, parent_tag: &Tag, parent: Option<K>) -> Rule {
-    let Some(parent) = parent else { return Rule::Ext };
-    let element = match (tag.custom, tag.name.as_str()) {
-        (true, "assistant-content") if parent == K::Turn && parent_tag.is("assistant") => Some(E::Block),
-        (true, _) if parent == K::Turn && parent_tag.is("turn") => Some(E::Call),
-        (true, _) => None,
-        (_, "meta" | "body" | "todo" | "jobs") => return Rule::Flatten,
-        (_, "assistant") => return Rule::Assistant,
-        (_, name) => lookup(&ELEMENTS, name),
+fn mapping(tag: &Tag, source: &Tag, parent: K, existing: bool) -> Option<&'static Mapping> {
+    use attr::*;
+    const JOB: Fields = &[("id", ID), ("status", STATUS), ("label", TITLE), ("agent", AGENT), ("exit", EXIT_CODE)];
+    let map = match (tag.custom, tag.name.as_str()) {
+        _ if parent == K::Ext => EXT,
+        (true, "assistant-content") if parent == K::Turn && source.is("assistant") =>
+            &Mapping { kind: K::Message, props: &[("text", TEXT), ("kind", KIND)], defaults: &[(ROLE, "assistant"), (STATUS, "streaming")] },
+        (true, _) if source.is("turn") =>
+            &Mapping { kind: K::Call, props: &[("id", CALL_ID), ("status", STATUS), ("i", TITLE)], defaults: &[(STATUS, "running")] },
+        (true, _) => EXT,
+        (_, "assistant") => return None,
+        (_, "meta" | "body" | "todo" | "jobs") if !existing => return None,
+        (_, "turn") => &Mapping { kind: K::Turn, props: &[("id", ID)], defaults: &[(STATUS, "running")] },
+        (_, "user") => &Mapping { kind: K::Message, props: &[("id", ID), ("text", TEXT), ("author", BY)], defaults: &[(ROLE, "user"), (STATUS, "done")] },
+        (_, "input") => &Mapping { kind: K::Input, props: &[("text", TEXT)], defaults: &[(FORMAT, "json")] },
+        (_, "result") => &Mapping { kind: K::Result, props: &[("text", TEXT), ("truncated", TRUNCATED)], defaults: &[] },
+        (_, "job") => &Mapping { kind: K::Job, props: JOB, defaults: &[(KIND, "shell")] },
+        (_, "subagent") => &Mapping { kind: K::Job, props: JOB, defaults: &[(KIND, "subagent")] },
+        (_, "item") => &Mapping { kind: K::Todo, props: &[("label", TEXT), ("status", STATE), ("phase", PHASE)], defaults: &[] },
+        (_, "compaction") => &Mapping { kind: K::Compaction, props: &[("summary", TEXT), ("tokens-before", TOKENS_BEFORE)], defaults: &[] },
+        (_, "usage") => &Mapping { kind: K::Usage, defaults: &[], props: &[
+            ("tokens-in", INPUT_TOKENS), ("tokens-out", OUTPUT_TOKENS),
+            ("cache-read", CACHE_READ_TOKENS), ("cache-write", CACHE_WRITE_TOKENS),
+            ("cost-nano-usd", COST), ("duration-ms", DURATION_MS), ("model", MODEL),
+        ] },
+        _ => EXT,
     };
-    element.filter(|e| e.kind().spec().parents.contains(&parent)).map_or(Rule::Ext, Rule::Element)
+    Some(if map.kind.spec().parents.contains(&parent) { map } else { EXT })
 }
 
-fn dest(e: Element, prop: &str) -> Option<&'static str> { lookup(e.mapping().props, prop) }
-
-fn fixed_attrs(e: Element, tag: &Tag) -> Attrs {
-    let mut attrs = e.mapping().defaults.iter().copied().into_attrs();
-    if e == E::Call { attrs.insert(attr::TOOL.into(), tag.name.clone().into()); }
-    attrs
+fn dest(map: &Mapping, prop: &str) -> Option<&'static str> {
+    map.props.iter().find(|(name, _)| *name == prop).map(|(_, value)| *value)
 }
 
 fn stop_status(reason: &str) -> &'static str {
@@ -104,9 +78,12 @@ fn enum_value(kind: K, raw: &str) -> Option<Value> {
     }))
 }
 
-fn element_write(e: Element, prop: &str, v: &Json) -> (String, Option<Value>) {
+fn project(e: &Mapping, prop: &str, v: &Json, h: Handle, replay: Replay<'_>) -> (String, Option<Value>) {
     let Some(name) = dest(e, prop) else { return (x(prop), to_value(v)) };
-    let kind = e.kind();
+    let kind = e.kind;
+    if name == TEXT && let Some(&text) = replay.and_then(|s| s.get(&(h, prop))) {
+        return (TEXT.into(), Some(text.into()));
+    }
     let mapped = match name {
         _ if v.is_null() => return (name.to_owned(), None),
         TEXT => v.as_str().map(Value::from),
@@ -120,14 +97,14 @@ fn element_write(e: Element, prop: &str, v: &Json) -> (String, Option<Value>) {
 }
 
 fn x(prop: &str) -> String { format!("{}{prop}", schema::EXTENSION_PREFIX) }
-fn bad(what: &str) -> Error { omgui_util_api::error::err(Errc::Protocol, format!("malformed omp2 event: {what}")) }
-fn unknown(h: Handle) -> Error { omgui_util_api::error::err(Errc::Protocol, format!("omp2 named node {}, which it never inserted", h.0)) }
+fn bad(what: &str) -> Error { err(Errc::Protocol, format!("malformed omp2 event: {what}")) }
+fn unknown(h: Handle) -> Error { err(Errc::Protocol, format!("omp2 named node {}, which it never inserted", h.0)) }
 
 #[derive(Copy, Clone)]
-struct AppParent { origin: Handle, id: NodeId, kind: Option<K> }
+struct AppParent { origin: Handle, id: NodeId, kind: K }
 
 #[derive(Copy, Clone)]
-enum Target { Unset, Root, Flat(AppParent), Node(NodeId, Option<Element>) }
+enum Target { Unset, Root, Flat(AppParent), Node(NodeId, &'static Mapping) }
 
 struct Node { tag: Tag, parent: Option<Handle>, kids: Vec<Handle>, props: Vec<(String, Json)>, content: Option<String>, target: Target }
 
@@ -142,13 +119,6 @@ impl Node {
 
 enum Stream { Text(NodeId), Prop(Handle, String, String), Ignored }
 type Replay<'a> = Option<&'a HashMap<(Handle, &'a str), &'a str>>;
-
-fn project(e: Element, prop: &str, value: &Json, h: Handle, replay: Replay<'_>) -> (String, Option<Value>) {
-    if let Some(&text) = replay.and_then(|s| s.get(&(h, prop))) && dest(e, prop) == Some(TEXT) {
-        return (TEXT.into(), Some(text.into()));
-    }
-    element_write(e, prop, value)
-}
 
 enum Pending { Approval { prompt_id: String, allow_session: bool }, Select { id: Json, options: Vec<String> } }
 
@@ -192,7 +162,7 @@ impl Omp2Mapper {
     }
 
     pub fn begin(&mut self, w: &DomWriter, prompt: &Prompt) -> Result<NodeId> {
-        let attrs = Attrs::from([(attr::STATUS.to_owned(), Value::from("running")), (attr::STARTED.to_owned(), Value::Int(w.now()))]);
+        let attrs = [(attr::STATUS, TurnStatus::Running.into()), (attr::STARTED, Value::Int(w.now()))].into_attrs();
         let turn = w.commit(Draft::Insert { parent: self.ledger.session, index: self.turn_index(), kind: K::Turn, attrs, text: String::new() })?;
         let user = w.commit(prompt.journal_message(turn, [(attr::ROLE, "user"), (attr::STATUS, "done"), (attr::BY, prompt.by.as_str())])?)?;
         (self.pending, self.turn) = (Some((turn, Some(user))), Some(turn));
@@ -279,16 +249,16 @@ impl Omp2Mapper {
     fn node(&self, h: Handle) -> Result<&Node> { self.tree.get(&h).ok_or_else(|| unknown(h)) }
     fn node_mut(&mut self, h: Handle) -> Result<&mut Node> { self.tree.get_mut(&h).ok_or_else(|| unknown(h)) }
     fn kids(&self, h: Handle) -> &[Handle] { self.tree.get(&h).map_or(&[], |n| &n.kids) }
-    fn target(&self, h: Handle) -> Option<Target> { self.tree.get(&h).map(|n| n.target) }
 
     fn app_nodes(&self, roots: &[Handle], slot: Option<Handle>) -> impl Iterator<Item = Option<NodeId>> + '_ {
         let mut stack: Vec<_> = roots.iter().rev().copied().collect();
         std::iter::from_fn(move || loop {
             let h = stack.pop()?;
-            match (slot, self.target(h)) {
-                (Some(at), _) if at == h => return Some(None),
-                (_, Some(Target::Node(id, _))) => return Some(Some(id)),
-                (None, Some(Target::Root)) | (_, Some(Target::Flat(_))) => stack.extend(self.kids(h).iter().rev()),
+            if slot == Some(h) { return Some(None) }
+            let Some(node) = self.tree.get(&h) else { continue };
+            match (slot, node.target) {
+                (_, Target::Node(id, _)) => return Some(Some(id)),
+                (None, Target::Root) | (_, Target::Flat(_)) => stack.extend(node.kids.iter().rev()),
                 _ => {}
             }
         })
@@ -386,26 +356,23 @@ impl Omp2Mapper {
         let node = self.node(h)?;
         let existing = match node.target { Target::Node(id, _) => Some(id), _ => None };
         let (target, restore) = if h == ROOT {
-            (existing.map_or(Target::Root, |id| Target::Node(id, None)), true)
+            (existing.map_or(Target::Root, |id| Target::Node(id, EXT)), true)
         } else {
             let origin = node.parent.ok_or_else(|| bad("a node without a parent"))?;
             let source = self.node(origin)?;
             let app = match source.target {
-                Target::Root => AppParent { origin, id: self.ledger.session, kind: Some(K::Session) },
-                Target::Node(id, e) => AppParent { origin, id, kind: e.map(Element::kind) },
+                Target::Root => AppParent { origin, id: self.ledger.session, kind: K::Session },
+                Target::Node(id, e) => AppParent { origin, id, kind: e.kind },
                 Target::Flat(parent) => parent,
                 Target::Unset => return Err(unknown(origin)),
             };
-            match (existing, rule(&node.tag, &source.tag, app.kind)) {
-                (_, Rule::Assistant) => (Target::Flat(app), existing.is_some()),
-                (None, Rule::Flatten) => (Target::Flat(app), true),
-                (Some(id), Rule::Element(e)) => (Target::Node(id, Some(e)), true),
-                (Some(id), _) => (Target::Node(id, None), true),
-                (None, rule) => {
-                    let element = match rule { Rule::Element(e) => Some(e), _ => None };
-                    let (id, e) = self.insert(w, h, app, element, insert, replay)?;
+            match (existing, mapping(&node.tag, &source.tag, app.kind, existing.is_some())) {
+                (_, None) => (Target::Flat(app), existing.is_some() || !node.tag.is("assistant")),
+                (Some(id), Some(map)) => (Target::Node(id, map), true),
+                (None, Some(map)) => {
+                    let (id, map) = self.insert(w, h, app, map, insert, replay)?;
                     self.back.insert(id, (h, app.id));
-                    (Target::Node(id, e), false)
+                    (Target::Node(id, map), false)
                 }
             }
         };
@@ -413,51 +380,52 @@ impl Omp2Mapper {
         if restore {
             self.write_props(w, h, None, replay)?;
         }
-        if let Target::Node(id, Some(E::Turn)) = target {
+        if let Target::Node(id, map) = target && map.kind == K::Turn {
             self.turn = Some(id);
             if self.ledger.turn().is_some_and(|t| t.node != id) {
                 self.ledger.adopt(id);
             }
         }
-        if let Target::Node(id, Some(E::Call)) = target && let Some(call) = self.tree[&h].prop("id").and_then(Json::as_str) {
+        if let Target::Node(id, map) = target && map.kind == K::Call && let Some(call) = self.tree[&h].prop("id").and_then(Json::as_str) {
             self.calls.insert(call.to_owned(), id);
         }
         self.node(h)?.kids.clone().into_iter().try_for_each(|kid| self.materialize(w, kid, false, replay))
     }
 
-    fn insert(&mut self, w: &DomWriter, h: Handle, app: AppParent, element: Option<Element>, insert: bool, replay: Replay<'_>) -> Result<(NodeId, Option<Element>)> {
-        let pending = match (element, &mut self.pending) {
-            (Some(E::Turn), Some((turn, _))) if app.id == self.ledger.session => Some(*turn),
-            (Some(E::User), Some((turn, user))) if app.id == *turn => user.take(),
+    fn insert(&mut self, w: &DomWriter, h: Handle, app: AppParent, e: &'static Mapping, insert: bool, replay: Replay<'_>) -> Result<(NodeId, &'static Mapping)> {
+        let node = self.tree.get(&h).ok_or_else(|| unknown(h))?;
+        let pending = match (e.kind, &mut self.pending) {
+            (K::Turn, Some((turn, _))) if app.id == self.ledger.session => Some(*turn),
+            (K::Message, Some((turn, user))) if !node.tag.custom && app.id == *turn => user.take(),
             _ => None,
         };
-        let node = self.node(h)?;
-        if let (Some(id), Some(e)) = (pending.filter(|id| !self.back.contains_key(id)), element) {
+        if let Some(id) = pending.filter(|id| !self.back.contains_key(id)) {
             w.set(id, HANDLE_ATTR, h.0)?;
             for (prop, v) in &node.props {
                 if !matches!(dest(e, prop), Some(TEXT | attr::BY | attr::STATUS)) {
-                    let (name, value) = element_write(e, prop, v);
+                    let (name, value) = project(e, prop, v, h, None);
                     w.commit(Draft::Set { node: id, name, value })?;
                 }
             }
-            return Ok((id, element));
+            return Ok((id, e));
         }
         let index = if replay.is_none() { self.app_index(app.origin, h) } else { None };
         let commit = |kind, attrs, text| w.commit(Draft::Insert { parent: app.id, index, kind, attrs, text });
         let ext = || {
             let mut attrs = [(attr::HARNESS, HARNESS.into()), (attr::TYPE, node.tag.name.as_str().into()), (HANDLE_ATTR, Value::from(h.0))].into_attrs();
             attrs.extend(node.props.iter().filter_map(|(prop, v)| Some((x(prop), to_value(v)?))));
-            commit(K::Ext, attrs, node.content.clone().unwrap_or_default()).map(|id| (id, None))
+            commit(K::Ext, attrs, node.content.clone().unwrap_or_default()).map(|id| (id, EXT))
         };
-        let Some(e) = element else { return ext() };
-        let mut attrs = fixed_attrs(e, &node.tag);
-        if e == E::Todo && app.kind == Some(K::Session) {
+        if e.kind == K::Ext { return ext() }
+        let mut attrs = e.defaults.iter().copied().into_attrs();
+        if e.kind == K::Call { attrs.insert(attr::TOOL.into(), node.tag.name.clone().into()); }
+        if e.kind == K::Todo && app.kind == K::Session {
             attrs.insert(attr::ORIGIN.to_owned(), "harness".into());
         }
-        if matches!(e, E::Turn | E::Call | E::Job | E::Subagent) && replay.is_none() {
+        if matches!(e.kind, K::Turn | K::Call | K::Job) && replay.is_none() {
             attrs.insert(attr::STARTED.to_owned(), Value::Int(w.now()));
         }
-        if e == E::Block {
+        if e.kind == K::Message && node.tag.custom {
             let assistant = self.node(node.parent.ok_or_else(|| bad("a block without a parent"))?)?;
             for (prop, name) in [("model", attr::MODEL), ("provider", "x-provider"), ("route", "x-route")] {
                 attrs.extend(assistant.prop(prop).and_then(to_value).map(|v| (name.to_owned(), v)));
@@ -472,24 +440,25 @@ impl Omp2Mapper {
         }));
         let text = match attrs.remove(TEXT) { Some(Value::Str(s)) => s, _ => node.content.clone().unwrap_or_default() };
         attrs.insert(HANDLE_ATTR.to_owned(), Value::from(h.0));
-        if omgui_core::schema::validate_insert(app.kind, e.kind(), attrs.iter().map(|(k, v)| (k.as_str(), v))).is_err() {
+        if omgui_core::schema::validate_insert(Some(app.kind), e.kind, attrs.iter().map(|(k, v)| (k.as_str(), v))).is_err() {
             return ext();
         }
         let status = attrs.get(attr::STATUS).and_then(Value::as_str);
-        let open = matches!((e, status), (E::Block, Some("streaming")) | (E::Call, Some("pending" | "running")));
-        let id = commit(e.kind(), attrs, text)?;
+        let open = matches!((e.kind, status), (K::Message, Some("streaming")) | (K::Call, Some("pending" | "running")));
+        let id = commit(e.kind, attrs, text)?;
         if open {
-            self.open.insert(id, e == E::Call);
+            self.open.insert(id, e.kind == K::Call);
         }
-        Ok((id, element))
+        Ok((id, e))
     }
 
     fn write_props(&mut self, w: &DomWriter, h: Handle, changed: Option<usize>, replay: Replay<'_>) -> Result<()> {
         let tree = &self.tree;
         let node = tree.get(&h).ok_or_else(|| unknown(h))?;
-        let children = |element| node.kids.iter().filter_map(move |k| match tree.get(k)?.target {
-            Target::Node(id, Some(e)) if e == element => Some(id),
-            _ => None,
+        let children = |kind| node.kids.iter().filter_map(move |k| {
+            let child = tree.get(k)?;
+            let Target::Node(id, map) = child.target else { return None };
+            (map.kind == kind && (kind != K::Message || child.tag.custom)).then_some(id)
         });
         let updates = changed.map_or(node.props.as_slice(), |i| std::slice::from_ref(&node.props[i]));
         updates.iter().try_for_each(|(prop, v)| {
@@ -502,7 +471,7 @@ impl Omp2Mapper {
                 Target::Flat(_) if node.tag.is("assistant") => {
                     if matches!(prop, "text" | "thinking") { return Ok(()) }
                     let status = v.as_str().map_or("done", stop_status);
-                    for id in children(E::Block) {
+                    for id in children(K::Message) {
                         if prop == "stop-reason" && (self.open.remove(&id).is_some() || status != "done") {
                             w.set(id, attr::STATUS, status)?;
                         }
@@ -511,19 +480,15 @@ impl Omp2Mapper {
                     return Ok(());
                 }
                 Target::Flat(parent) => return set(parent.id, x(&format!("{}-{prop}", node.tag.name))),
-                Target::Node(id, None) => return set(id, x(prop)),
-                Target::Node(id, Some(e)) => (id, e),
+                Target::Node(id, e) => (id, e),
             };
             let (name, value) = project(e, prop, v, h, replay);
-            if omgui_core::schema::validate_set(e.kind(), &name, value.as_ref()).is_err() {
-                return set(id, x(prop));
-            }
             if let (attr::STATUS, Some(Value::Str(status))) = (name.as_str(), &value) {
                 let terminal = matches!(status.as_str(), "done" | "error" | "cancelled");
                 if terminal && replay.is_none() { w.close(id, status.as_str())? } else { w.set(id, attr::STATUS, status.as_str())? }
-                if e == E::Call {
+                if e.kind == K::Call {
                     if terminal { self.open.remove(&id); } else { self.open.insert(id, true); }
-                    if status == "error" && let Some(result) = children(E::Result).next() {
+                    if status == "error" && let Some(result) = children(K::Result).next() {
                         w.set(result, attr::IS_ERROR, true)?;
                     }
                 }
@@ -534,12 +499,9 @@ impl Omp2Mapper {
     }
 
     fn stream(&mut self, w: &DomWriter, sid: u32, op: StreamOp, bound: Option<(Handle, String)>, text: Option<String>) -> Result<()> {
-        let missing = || omgui_util_api::error::err(Errc::Protocol, format!("omp2 used stream {sid}, which isn't open"));
+        let missing = || err(Errc::Protocol, format!("omp2 used stream {sid}, which isn't open"));
         match op {
-            StreamOp::Open => {
-                let (h, prop) = bound.ok_or_else(|| bad("stream open without node and prop"))?;
-                self.open_stream(sid, h, prop, None)?;
-            }
+            StreamOp::Open => return self.open_stream(sid, bound.ok_or_else(|| bad("stream open without node and prop"))?, None),
             StreamOp::Append => match (self.streams.get_mut(&sid).ok_or_else(missing)?, text.ok_or_else(|| bad("stream append without text"))?) {
                 (Stream::Text(id), text) => w.append(*id, text)?,
                 (Stream::Prop(_, _, buf), text) => buf.push_str(&text),
@@ -554,11 +516,11 @@ impl Omp2Mapper {
         Ok(())
     }
 
-    fn open_stream(&mut self, sid: u32, h: Handle, prop: String, seed: Option<String>) -> Result<()> {
+    fn open_stream(&mut self, sid: u32, (h, prop): (Handle, String), seed: Option<String>) -> Result<()> {
         let node = self.node(h)?;
         let stream = match node.target {
-            Target::Node(id, Some(e)) if dest(e, &prop) == Some(TEXT) => {
-                if seed.is_some() && e == E::Block {
+            Target::Node(id, e) if dest(e, &prop) == Some(TEXT) => {
+                if seed.is_some() && e.kind == K::Message && node.tag.custom {
                     self.open.insert(id, false);
                 }
                 Stream::Text(id)
@@ -577,9 +539,7 @@ impl Omp2Mapper {
     fn reset(&mut self, w: &DomWriter, snapshot: Snapshot) -> Result<()> {
         self.high_water = snapshot.high_water;
         self.tree = snapshot.nodes.into_iter().map(|n| (n.handle, Node::new(n.node, n.parent))).collect();
-        if !self.tree.contains_key(&ROOT) {
-            return Err(bad("a snapshot without the session root"));
-        }
+        self.tree.get(&ROOT).ok_or_else(|| bad("a snapshot without the session root"))?;
         self.streams.clear();
         self.open.retain(|_, is_call| *is_call);
         let stale: HashSet<_> = self.back.iter().filter(|(_, (h, _))| !self.tree.contains_key(h)).map(|(&id, _)| id).collect();
@@ -592,15 +552,15 @@ impl Omp2Mapper {
             self.forget(&self.back.keys().copied().filter(|id| self.under(*id, &stale)).collect());
         }
         for (&id, &(h, _)) in &self.back {
-            self.tree.get_mut(&h).ok_or_else(|| unknown(h))?.target = Target::Node(id, None);
+            self.tree.get_mut(&h).ok_or_else(|| unknown(h))?.target = Target::Node(id, EXT);
         }
         let streams = snapshot.streams.iter().map(|s| ((s.node, s.prop.0.as_str()), s.text.as_str())).collect();
         self.materialize(w, ROOT, false, Some(&streams))?;
-        snapshot.streams.into_iter().try_for_each(|s| self.open_stream(s.sid, s.node, s.prop.0, Some(s.text)))
+        snapshot.streams.into_iter().try_for_each(|s| self.open_stream(s.sid, (s.node, s.prop.0), Some(s.text)))
     }
 
     pub fn answer(&mut self, decision: NodeId, answer: &Answer, w: &DomWriter) -> Result<Reply> {
-        let pending = self.decisions.remove(&decision).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("unknown decision {decision}")))?;
+        let pending = self.decisions.remove(&decision).ok_or_else(|| err(Errc::NotFound, format!("unknown decision {decision}")))?;
         let (reply, recorded) = match pending {
             Pending::Approval { prompt_id, allow_session } => {
                 let (approved, scope, recorded) = match answer.values.first().map(String::as_str) {

@@ -44,12 +44,11 @@ impl Response {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "method", content = "params")]
+#[serde(tag = "method", content = "params", rename_all = "camelCase")]
 pub enum ExtensionCall {
-    #[serde(rename = "initialize")]
     Initialize { protocol: u32, manifest: Box<Manifest>, grants: Vec<Capability>, settings: Value },
-    #[serde(rename = "activate")] Activate {},
-    #[serde(rename = "deactivate")] Deactivate {},
+    Activate {},
+    Deactivate {},
     #[serde(rename = "tool/call")] Tool(ToolCall),
     #[serde(rename = "command/run")] Command { name: String, args: String, text: String, session: String, origin: String },
     #[serde(rename = "session/event")] Session(SessionEvent),
@@ -102,7 +101,6 @@ pub struct Spawn {
 pub struct BoardJoin { pub root: String, pub label: String }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Message {
     pub session: String, pub text: String, pub context: Option<String>, pub by: String,
     pub request: Option<String>, #[serde(default)] pub steer: bool,

@@ -6,10 +6,8 @@ pub(crate) fn git_sh() -> Option<PathBuf> {
     if let Some(sh) = crate::program::which("git").and_then(|git| git.ancestors().skip(1).take(3).find_map(sh_in_git_root)) {
         return Some(sh);
     }
-    let mut installs = ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"].into_iter()
-        .filter_map(std::env::var_os).map(|dir| PathBuf::from(dir).join("Git"))
-        .chain(std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Programs").join("Git")));
-    installs.find_map(|root| sh_in_git_root(&root))
+    let installs = [("ProgramW6432", "Git"), ("ProgramFiles", "Git"), ("ProgramFiles(x86)", "Git"), ("LOCALAPPDATA", r"Programs\Git")];
+    installs.into_iter().find_map(|(key, dir)| sh_in_git_root(&PathBuf::from(std::env::var_os(key)?).join(dir)))
 }
 
 #[cfg(windows)]

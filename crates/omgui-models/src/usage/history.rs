@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use super::{Account, AccountSource, Usage, decode, email_in, limit, omp, text, timestamp, valid_fraction};
+use super::{Account, AccountSource, Usage, decode, email_in, limit, omp, text, timestamp};
 
 pub async fn fetch_history(program: &Path) -> Result<Usage, String> {
     let args = ["usage", "--history", "--days", "1", "--json"].map(str::to_owned);
@@ -28,7 +28,7 @@ pub async fn fetch_history(program: &Path) -> Result<Usage, String> {
                 "7d" | "7 day" | "7 days" => "7d",
                 _ => window,
             };
-            limit(text(&entry["label"]), window, entry["usedFraction"].as_f64().and_then(valid_fraction), &entry["resetsAt"], Some(at))
+            limit(text(&entry["label"]), window, entry["usedFraction"].as_f64(), &entry["resetsAt"], Some(at))
         }).collect();
         report.add(provider, None, Account::identified(AccountSource::Report, limits, email, []));
     }

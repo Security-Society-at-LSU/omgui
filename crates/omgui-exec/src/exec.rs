@@ -48,14 +48,11 @@ pub fn parse_version(text: &str) -> Option<String> {
             return None;
         }
         let core = rest.split(|c: char| !c.is_ascii_digit() && c != '.').next()?.trim_end_matches('.');
-        if !core.contains('.') {
-            return None;
+        core.find('.')?;
+        if !rest[core.len()..].starts_with(['-', '+']) {
+            return Some(core.to_owned());
         }
-        let version = if rest[core.len()..].starts_with(['-', '+']) {
-            rest.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '+' | '.')).next()?
-        } else {
-            core
-        };
+        let version = rest.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '+' | '.')).next()?;
         Some(version.trim_end_matches('.').to_owned())
     })
 }

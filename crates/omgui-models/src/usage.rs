@@ -21,13 +21,6 @@ impl ResetTarget {
         self.0.rsplit_once('/').is_some_and(|(source, id)| source == provider && id.parse::<i64>() == Ok(credential_id))
     }
 
-    fn from_credential(provider: &str, credential: &Value) -> Option<Self> {
-        match credential.as_str() {
-            Some(id) => (!id.is_empty()).then(|| Self(format!("{provider}/{id}"))),
-            None => credential.as_i64().map(|id| Self(format!("{provider}/{id}"))),
-        }
-    }
-
     pub fn parse(value: &str) -> Option<Self> {
         let (provider, id) = value.split_once('/')?;
         (!provider.is_empty() && provider.len() <= 128
@@ -49,7 +42,8 @@ pub struct Limit {
     pub stale: bool,
 }
 
-fn limit(label: Option<&str>, window: &str, fraction: Option<f32>, reset: &Value, reported_at: Option<i64>) -> Limit {
+fn limit(label: Option<&str>, window: &str, fraction: Option<f64>, reset: &Value, reported_at: Option<i64>) -> Limit {
+    let fraction = fraction.map(|n| n as f32).filter(|n| n.is_finite() && *n >= 0.0);
     Limit { label: label.unwrap_or("Limit").into(), window: window.into(), fraction, resets_at: reset.as_i64(), reported_at, stale: false }
 }
 
@@ -103,11 +97,10 @@ pub struct Usage {
 impl Usage {
     fn add(&mut self, id: &str, service: Option<String>, account: Account) {
         if let Some(p) = self.providers.iter_mut().find(|p| p.id == id) {
-            p.accounts.push(account);
-        } else {
-            let name = service.filter(|s| display_text(s).is_some()).unwrap_or_else(|| provider_name(id));
-            self.providers.push(Provider { id: id.into(), name, accounts: vec![account], capacity: None });
+            return p.accounts.push(account);
         }
+        let name = service.filter(|s| display_text(s).is_some()).unwrap_or_else(|| provider_name(id));
+        self.providers.push(Provider { id: id.into(), name, accounts: vec![account], capacity: None });
     }
 }
 
@@ -167,7 +160,12 @@ fn report_account(id: &str, meta: &Value, source: AccountSource, limits: Vec<Lim
             .iter().filter_map(|key| meta[*key].as_str()).map(str::trim)
             .any(|secret| !secret.is_empty() && name.contains(secret))
     });
-    Account { reset_target: ResetTarget::from_credential(id, &meta["credentialId"]), ..Account::identified(source, limits, email, names) }
+    let credential = &meta["credentialId"];
+    let reset_target = match credential.as_str() {
+        Some(key) => (!key.is_empty()).then(|| ResetTarget(format!("{id}/{key}"))),
+        None => credential.as_i64().map(|key| ResetTarget(format!("{id}/{key}"))),
+    };
+    Account { reset_target, ..Account::identified(source, limits, email, names) }
 }
 
 fn safe_account_name(value: &str) -> Option<&str> {
@@ -181,9 +179,8 @@ fn safe_account_name(value: &str) -> Option<&str> {
             if after_account || word.len() > 4 { return None; }
             continue;
         }
-        if word.chars().count() > 24 || !word.chars().all(|c| c.is_alphabetic() || matches!(c, '\'' | '’' | '.')) {
-            return None;
-        }
+        let letter = |c: char| c.is_alphabetic() || matches!(c, '\'' | '’' | '.');
+        if word.chars().count() > 24 || !word.chars().all(letter) { return None; }
         after_account = word.trim_end_matches('.').eq_ignore_ascii_case("account");
         has_word |= !after_account && word.chars().any(char::is_alphabetic);
     }
@@ -218,17 +215,12 @@ fn mask_email(email: &str) -> String {
     format!("{}•••@{}•••{suffix}", initial(base), initial(first_domain_label))
 }
 
-fn valid_fraction(value: f64) -> Option<f32> {
-    let fraction = value as f32;
-    (fraction.is_finite() && fraction >= 0.0).then_some(fraction)
-}
-
-fn used_fraction(amount: &Value) -> Option<f32> {
+fn used_fraction(amount: &Value) -> Option<f64> {
     let limit = amount["limit"].as_f64().filter(|n| *n > 0.0)
         .or_else(|| (amount["unit"] == "percent").then_some(100.0));
     let used = amount["usedFraction"].as_f64().or_else(|| Some(amount["used"].as_f64()? / limit?));
     let remaining = amount["remainingFraction"].as_f64().filter(|n| (0.0..=1.0).contains(n));
-    valid_fraction(used.or_else(|| remaining.map(|n| 1.0 - n))?)
+    used.or_else(|| remaining.map(|n| 1.0 - n))
 }
 
 fn provider_name(id: &str) -> String {

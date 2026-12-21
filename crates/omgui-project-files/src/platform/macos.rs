@@ -1,4 +1,3 @@
-use std::ffi::CString;
 use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -23,23 +22,20 @@ impl Root {
         }
         let fd = open(path, OFlags::RDONLY | OFlags::DIRECTORY | NO_LINKS, Mode::empty())?;
         let fs_type = fstatfs(&fd)?.f_fstypename;
-        if fs_type.iter().take_while(|&&byte| byte != 0).map(|&byte| byte as u8).eq(*b"devfs") {
+        if fs_type.map(|byte| byte as u8).starts_with(b"devfs\0") {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let stat = fstat(&fd)?;
         Ok(Self { fd, id: (stat.st_dev, stat.st_ino) })
     }
 
-    pub(crate) fn canonical_path(&self) -> io::Result<CString> {
-        Ok(getpath(&self.fd)?)
+    pub(super) fn confine(&self) -> io::Result<()> {
+        super::sandbox::confine(&getpath(&self.fd)?)
     }
 
     pub(super) fn directory(&self, segments: &[String]) -> io::Result<OwnedFd> {
-        if !valid_path(segments, false) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | NO_LINKS;
-        let path = super::unix::relative_path(segments);
+        let path = super::unix::relative_path(segments)?;
         let mut rest = path.as_str();
         let mut parent = None;
         while rest.len() > MAX_LOOKUP_BYTES {
@@ -59,17 +55,13 @@ impl Root {
     fn check_inside(&self, dir: &OwnedFd, depth: usize) -> io::Result<()> {
         let up = if depth == 0 { ".".to_owned() } else { vec![".."; depth].join("/") };
         let ancestor = statat(dir, up.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
-        if (ancestor.st_dev, ancestor.st_ino) == self.id {
-            Ok(())
-        } else {
-            Err(io::ErrorKind::PermissionDenied.into())
-        }
+        ((ancestor.st_dev, ancestor.st_ino) == self.id).then_some(())
+            .ok_or(io::ErrorKind::PermissionDenied.into())
     }
 
     pub(crate) fn file(&self, segments: &[String]) -> io::Result<File> {
-        let Some((name, parents)) = segments.split_last().filter(|_| valid_path(segments, true)) else {
-            return Err(io::ErrorKind::InvalidInput.into());
-        };
+        let (name, parents) = segments.split_last().filter(|_| valid_path(segments, true))
+            .ok_or(io::ErrorKind::InvalidInput)?;
         let parent = self.directory(parents)?;
         let expected = statat(&parent, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
         if FileType::from_raw_mode(expected.st_mode) != FileType::RegularFile || expected.st_dev != self.id.0 {

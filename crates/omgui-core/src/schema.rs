@@ -1,8 +1,8 @@
 use omgui_core_api::{ElementKind, Value, schema::{ElementSpec, EXTENSION_PREFIX, TEXT}};
-use omgui_util_api::error::{Errc, Result, fail};
+use omgui_util_api::error::{Errc::InvalidArgument, Result, fail};
 
 fn required(kind: ElementKind, name: &str) -> Result<()> {
-    fail(Errc::InvalidArgument, format!("<{kind}> requires attribute `{name}`"))
+    fail(InvalidArgument, format!("<{kind}> requires attribute `{name}`"))
 }
 
 pub fn validate_insert<'a>(
@@ -13,21 +13,19 @@ pub fn validate_insert<'a>(
     let spec = kind.spec();
     if !parent.map_or(spec.parents.is_empty(), |p| spec.parents.contains(&p)) {
         let under = parent.map_or("the document".to_owned(), |p| format!("<{p}>"));
-        return fail(Errc::InvalidArgument, format!("<{kind}> can't sit under {under}"));
+        return fail(InvalidArgument, format!("<{kind}> can't sit under {under}"));
     }
     for (name, value) in attrs.clone() {
         validate_attr(spec, name, Some(value))?;
     }
-    match spec.attrs.iter().find(|a| a.required && !attrs.clone().into_iter().any(|(n, _)| n == a.name)) {
-        Some(missing) => required(kind, missing.name),
-        None => Ok(()),
-    }
+    spec.attrs.iter().find(|a| a.required && !attrs.clone().into_iter().any(|(n, _)| n == a.name))
+        .map_or(Ok(()), |a| required(kind, a.name))
 }
 
 pub fn validate_set(kind: ElementKind, name: &str, value: Option<&Value>) -> Result<()> {
     match (name, value) {
         (TEXT, None | Some(Value::Str(_))) => Ok(()),
-        (TEXT, _) => fail(Errc::InvalidArgument, format!("`{TEXT}` takes a string")),
+        (TEXT, _) => fail(InvalidArgument, format!("`{TEXT}` takes a string")),
         _ => validate_attr(kind.spec(), name, value),
     }
 }
@@ -37,15 +35,15 @@ fn validate_attr(spec: &ElementSpec, name: &str, value: Option<&Value>) -> Resul
     let attr = match spec.attr(name) {
         Some(attr) => attr,
         None if spec.open || name.starts_with(EXTENSION_PREFIX) => return Ok(()),
-        None => return fail(Errc::InvalidArgument, format!("<{kind}> has no attribute `{name}`")),
+        None => return fail(InvalidArgument, format!("<{kind}> has no attribute `{name}`")),
     };
     match value {
         None if attr.required => required(kind, name),
         Some(value) if value.value_type() != attr.ty => {
-            fail(Errc::InvalidArgument, format!("<{kind} {name}> expects {:?}, got {:?}", attr.ty, value.value_type()))
+            fail(InvalidArgument, format!("<{kind} {name}> expects {:?}, got {:?}", attr.ty, value.value_type()))
         }
         Some(Value::Str(text)) if !attr.values.is_empty() && !attr.values.contains(&text.as_str()) => {
-            fail(Errc::InvalidArgument, format!("<{kind} {name}> doesn't allow `{text}`"))
+            fail(InvalidArgument, format!("<{kind} {name}> doesn't allow `{text}`"))
         }
         _ => Ok(()),
     }

@@ -1,5 +1,5 @@
 use omgui_core_api::{Dom, ElementKind as K, Node, NodeId, attr};
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 pub fn is_harness_root_todo(root: &Node, node: &Node) -> bool {
     if root.kind != K::Session || node.parent != root.id || node.kind != K::Todo {
@@ -41,11 +41,11 @@ pub fn latest_todos(dom: &Dom) -> Vec<&Node> {
     latest_per_series(dom.iter().filter(|node| node.kind == K::Todo).collect(), None)
 }
 
-fn latest_per_series<'a>(mut todos: Vec<&'a Node>, exempt_parent: Option<NodeId>) -> Vec<&'a Node> {
-    let series_of = |node: &'a Node| node.str_attr(attr::TODO_SERIES).filter(|_| Some(node.parent) != exempt_parent);
-    let latest: HashMap<_, _> = todos.iter().filter_map(|&node| Some((series_of(node)?, node.id))).collect();
-    if !latest.is_empty() {
-        todos.retain(|node| series_of(node).is_none_or(|series| latest.get(series) == Some(&node.id)));
-    }
+fn latest_per_series(mut todos: Vec<&Node>, exempt_parent: Option<NodeId>) -> Vec<&Node> {
+    let mut seen = HashSet::new();
+    todos.reverse();
+    todos.retain(|&node| Some(node.parent) == exempt_parent
+        || node.str_attr(attr::TODO_SERIES).is_none_or(|series| seen.insert(series)));
+    todos.reverse();
     todos
 }

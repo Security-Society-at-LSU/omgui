@@ -22,9 +22,7 @@ mod tests {
     use omgui_napi::test_host::response;
     use serde_json::json;
     #[cfg(any(target_os = "linux", windows))]
-    use std::fs;
-    #[cfg(any(target_os = "linux", windows))]
-    use {omgui_project_files::{MAX_FILE_BYTES, MAX_SEARCH_RESULTS}, std::fs::File};
+    use {omgui_project_files::{MAX_FILE_BYTES, MAX_SEARCH_RESULTS}, std::fs};
 
     #[tokio::test]
     async fn invalid_paths_are_rejected_separately_from_a_missing_checkout() {
@@ -48,7 +46,7 @@ mod tests {
         fs::create_dir(&src).unwrap();
         fs::write(root.join("README"), "Intro").unwrap();
         fs::write(src.join("main.rs"), "fn main() {}\n").unwrap();
-        let data = File::create(src.join("data")).unwrap();
+        let data = fs::File::create(src.join("data")).unwrap();
         data.set_len(MAX_FILE_BYTES as u64).unwrap();
         let root = root.to_str().unwrap();
         assert_eq!(response(project_files(root.into(), vec![], false).await), json!({
@@ -85,8 +83,6 @@ mod tests {
         let limited = response(search("main").await);
         assert_eq!(limited["status"], "partial");
         assert_eq!(limited["limit"], "results");
-        assert_eq!(limited["paths"].as_array().unwrap().len(), MAX_SEARCH_RESULTS);
-        assert_eq!(limited["paths"][0], "src/Main");
         let mut expected = vec!["src/Main".to_owned()];
         expected.extend((0..MAX_SEARCH_RESULTS - 1).map(|i| format!("main-{i:02}")));
         assert_eq!(limited["paths"], json!(expected));

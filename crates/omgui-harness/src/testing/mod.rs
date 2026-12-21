@@ -6,6 +6,7 @@ use omgui_codec::native::NativeCodec;
 use omgui_core::MemorySink;
 use omgui_core_api::{Dom, Draft, NodeId, Patch, PatchSink, TextUpdate};
 use omgui_util_api::error::Result;
+use serde_json::Value;
 use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}, time::Duration};
 use tokio::sync::watch;
 
@@ -49,10 +50,7 @@ pub fn round_trip<C: NativeCodec>(native: &Path) {
 }
 
 #[derive(Debug, Clone)]
-pub struct FakeProcess {
-    dir: PathBuf,
-    executable: PathBuf,
-}
+pub struct FakeProcess(PathBuf);
 
 impl FakeProcess {
     pub fn install(dir: &Path, script: &str) -> io::Result<Self> {
@@ -67,15 +65,13 @@ impl FakeProcess {
         {
             fs::copy(fixture, &executable)?;
         }
-        Ok(Self { dir, executable })
+        Ok(Self(executable))
     }
 
-    pub fn executable(&self) -> &Path {
-        &self.executable
-    }
+    pub fn executable(&self) -> &Path { &self.0 }
 
     fn read(&self, log: &str) -> String {
-        fs::read_to_string(self.dir.join(log)).unwrap_or_default()
+        fs::read_to_string(self.0.with_file_name(log)).unwrap_or_default()
     }
 
     pub fn args(&self) -> Vec<String> {
@@ -86,15 +82,11 @@ impl FakeProcess {
         self.read("env").lines().filter_map(|line| line.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
     }
 
-    pub fn received(&self) -> Vec<serde_json::Value> {
-        self.received_on("stdin.log")
-    }
+    pub fn received(&self) -> Vec<Value> { self.received_on("stdin.log") }
 
-    pub fn received_on_jam_lane(&self) -> Vec<serde_json::Value> {
-        self.received_on("jam.log")
-    }
+    pub fn received_on_jam_lane(&self) -> Vec<Value> { self.received_on("jam.log") }
 
-    fn received_on(&self, log: &str) -> Vec<serde_json::Value> {
+    fn received_on(&self, log: &str) -> Vec<Value> {
         self.read(log).lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
     }
 }
@@ -113,9 +105,8 @@ pub fn reply(command: &str, data: &str) -> String {
     format!("< {command} {command}\n> {{\"type\":\"response\",\"id\":\"{{{{{command}}}}}\",\"command\":\"{command}\",\"success\":true,\"data\":{data}}}\n")
 }
 
-pub fn arbitrary_json() -> impl proptest::strategy::Strategy<Value = serde_json::Value> {
+pub fn arbitrary_json() -> impl proptest::strategy::Strategy<Value = Value> {
     use proptest::prelude::*;
-    use serde_json::Value;
 
     prop_oneof![
         Just(Value::Null),
@@ -138,6 +129,6 @@ pub fn arbitrary_json() -> impl proptest::strategy::Strategy<Value = serde_json:
 }
 
 pub trait Transcript {
-    fn frame(&mut self, frame: serde_json::Value, writer: &omgui_core_api::writer::DomWriter);
+    fn frame(&mut self, frame: Value, writer: &omgui_core_api::writer::DomWriter);
     fn answer(&mut self, id: NodeId, reply: &omgui_harness_api::Answer, writer: &omgui_core_api::writer::DomWriter);
 }

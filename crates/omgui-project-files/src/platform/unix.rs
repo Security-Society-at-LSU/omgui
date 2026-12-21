@@ -3,10 +3,13 @@ use std::io;
 use rustix::fs::{AtFlags, Dir, FileType, statat};
 
 use super::Root;
-use crate::{EntryKind, Listing};
+use crate::{EntryKind, Listing, valid_path};
 
-pub(super) fn relative_path(segments: &[String]) -> String {
-    if segments.is_empty() { ".".to_owned() } else { segments.join("/") }
+pub(super) fn relative_path(segments: &[String]) -> io::Result<String> {
+    if !valid_path(segments, false) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(if segments.is_empty() { ".".to_owned() } else { segments.join("/") })
 }
 
 impl Root {

@@ -217,11 +217,10 @@ impl Backend {
     pub fn login(&self, key: ProviderKey) -> UnboundedReceiver<LoginUpdate> {
         let (sender, controls) = unbounded_channel();
         let (updates, receiver) = unbounded_channel();
-        {
-            let mut logins = self.0.logins.locked();
-            logins.retain(|_, control| !control.is_closed());
-            logins.insert(key.clone(), sender);
-        }
+        let mut logins = self.0.logins.locked();
+        logins.retain(|_, control| !control.is_closed());
+        logins.insert(key.clone(), sender);
+        drop(logins);
         let backend = self.clone();
         tokio::spawn(async move {
             if let Err(error) = backend.run_login(key, controls, &updates).await {
@@ -300,10 +299,16 @@ impl Backend {
                 let process = exec::command(&command.program, &command.args, &command.env, command.current_dir.as_deref());
                 let process = exec::track_job(process, format!("{} sign-out", key.harness))?;
                 exec::run_checked(process).await.map_err(|error| err(Errc::Io, format!("`{}` failed: {error}", command_line(&command))))?;
-                Ok(match harness.sign_in_state().await {
-                    SignInState::SignedIn { method, .. } => Some(method_name(method)),
-                    SignInState::SignedOut | SignInState::Unknown { .. } => None,
-                })
+                let SignInState::SignedIn { method, .. } = harness.sign_in_state().await else { return Ok(None) };
+                use SignInMethod::*;
+                Ok(Some(match method {
+                    Subscription => "a subscription".into(),
+                    ApiKey => "an API key".into(),
+                    ApiKeyHelper => "an API key helper".into(),
+                    OAuthToken => "an OAuth token".into(),
+                    ThirdParty => "a third-party provider".into(),
+                    Other(method) => method,
+                }))
             }
             _ => fail(Errc::InvalidArgument, format!("{} has no such stored sign in", key.provider)),
         }
@@ -324,12 +329,12 @@ impl Backend {
         let stamp = SettingsStamp::of(&files);
         let previous = current.as_ref().filter(|_| !force);
         if let Some((old, result)) = previous && *old == stamp && (!retry_rejected || result.is_ok()) { return result.clone(); }
-        let valid = previous.is_some_and(|(old, result)| result.is_ok() && old.models == stamp.models);
+        let valid = matches!(previous, Some((old, Ok(()))) if old.models == stamp.models);
         let result = if stamp.models.is_some() && !valid {
             ModelsYml::load(&files.models())?.validate(self.0.parts.validator.as_ref()).await
         } else { Ok(()) };
         if result.is_ok() { self.0.parts.rpc.invalidate_catalog().await; }
-        if result.as_ref().is_err_and(|e| e.code != Errc::Rejected) { return result; }
+        if let Err(e) = &result && e.code != Errc::Rejected { return result; }
         *current = Some((stamp, result.clone()));
         result
     }
@@ -421,18 +426,6 @@ fn command_line(command: &CommandSpec) -> String {
     std::iter::once(program.as_ref()).chain(command.args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ")
 }
 
-fn method_name(method: SignInMethod) -> String {
-    use SignInMethod::*;
-    match method {
-        Subscription => "a subscription".into(),
-        ApiKey => "an API key".into(),
-        ApiKeyHelper => "an API key helper".into(),
-        OAuthToken => "an OAuth token".into(),
-        ThirdParty => "a third-party provider".into(),
-        Other(method) => method,
-    }
-}
-
 fn catalog(available: &[RpcModel], config: &OmpConfig, names: &HashMap<String, String>) -> Result<Catalog> {
     let assignments = config.model_roles()?;
     let models: Vec<_> = available.iter().map(|m| ModelInfo {
@@ -441,17 +434,17 @@ fn catalog(available: &[RpcModel], config: &OmpConfig, names: &HashMap<String, S
     let mut lookup = HashMap::new();
     for m in models.iter().rev() { lookup.insert(m.model.id.clone(), &m.model); }
     for m in models.iter().rev() { lookup.insert(m.model.selector(), &m.model); }
-    let mut resolved: HashMap<&str, &ModelRef> = HashMap::new();
+    let mut resolved = HashMap::new();
     for _depth in 0..=4 {
         resolved = assignments.iter().filter_map(|a| {
             let model = a.candidates.iter().find_map(|s| match s {
                 Selector::Model { model, .. } => lookup.get(model),
-                Selector::Role { role, .. } => resolved.get(role.as_str()),
+                Selector::Role { role, .. } => resolved.get(role),
             })?;
-            Some((a.role.as_str(), *model))
+            Some((&a.role, *model))
         }).collect();
     }
-    let roles = assignments.iter().filter_map(|a| resolved.get(a.role.as_str()).map(|&model| RoleAssignment { role: a.role.clone(), model: model.clone() })).collect();
+    let roles = assignments.iter().filter_map(|a| resolved.get(&a.role).map(|&model| RoleAssignment { role: a.role.clone(), model: model.clone() })).collect();
     Ok(Catalog { models, roles })
 }
 

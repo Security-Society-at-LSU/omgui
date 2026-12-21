@@ -3,7 +3,7 @@ use crate::token::{Chain, attenuate, mint};
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, OrCode, Result, fail};
 use rusqlite::types::Type;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
@@ -25,7 +25,7 @@ pub struct Narrowing {
     pub reshare: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Definition {
     Root(GrantSpec),
@@ -48,9 +48,7 @@ fn key(r: &Row<'_>, i: usize) -> rusqlite::Result<PublicKey> {
     PublicKey::from_hex(&r.get::<_, String>(i)?).map_err(|e| rusqlite::Error::FromSqlConversionFailure(i, Type::Text, e.into()))
 }
 
-pub struct GrantStore {
-    db: Mutex<Connection>,
-}
+pub struct GrantStore(Mutex<Connection>);
 
 impl std::fmt::Debug for GrantStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("GrantStore").finish_non_exhaustive() }
@@ -60,26 +58,26 @@ impl GrantStore {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path).or_code(Errc::Io)?;
         db.execute_batch(SCHEMA).or_code(Errc::Io)?;
-        Ok(Self { db: Mutex::new(db) })
+        Ok(Self(db.into()))
     }
 
     pub fn open_read_only(path: &Path) -> Result<Self> {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).or_code(Errc::Io)?;
-        Ok(Self { db: Mutex::new(db) })
+        Ok(Self(db.into()))
     }
 
-    fn execute(&self, sql: &str, params: impl rusqlite::Params) -> Result<usize> { self.db.locked().execute(sql, params).or_code(Errc::Io) }
+    fn execute(&self, sql: &str, params: impl rusqlite::Params) -> Result<usize> { self.0.locked().execute(sql, params).or_code(Errc::Io) }
 
     fn insert_issued(&self, issued: IssuedGrant, definition: &Definition, parent: Option<&GrantId>, now_ms: i64) -> Result<IssuedGrant> {
         self.execute(
             "INSERT INTO grants_issued (id, holder, spec, parent, created_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![issued.id.0, issued.holder.to_string(), serde_json::to_string(definition)?, parent.map(|p| &p.0), now_ms],
+            (&issued.id.0, issued.holder.to_string(), serde_json::to_string(definition)?, parent.map(GrantId::as_str), now_ms),
         )?;
         Ok(issued)
     }
 
     fn active(&self, id: &GrantId) -> Result<(PublicKey, Definition, Option<GrantId>)> {
-        match self.db.locked().query_row(&format!("{ISSUED} WHERE id = ?1"), params![id.0], issued_row).optional().or_code(Errc::Io)? {
+        match self.0.locked().query_row(&format!("{ISSUED} WHERE id = ?1"), [&id.0], issued_row).optional().or_code(Errc::Io)? {
             None => unknown(id),
             Some((.., Some(_))) => crate::denied(format!("grant {id} is revoked")),
             Some((_, holder, definition, parent, ..)) => Ok((holder, definition, parent)),
@@ -120,7 +118,7 @@ impl GrantStore {
         };
         spec.until_ms = until_ms;
         let issued = Self::mint_root(issuer, id, holder, &spec, now_ms)?;
-        self.execute("UPDATE grants_issued SET spec = ?2 WHERE id = ?1", params![id.0, serde_json::to_string(&Definition::Root(spec))?])?;
+        self.execute("UPDATE grants_issued SET spec = ?2 WHERE id = ?1", (&id.0, serde_json::to_string(&Definition::Root(spec))?))?;
         Ok(issued)
     }
 
@@ -153,26 +151,24 @@ impl GrantStore {
     }
 
     pub fn revoke(&self, issuer: &PublicKey, id: &GrantId, now_ms: i64) -> Result<()> {
-        if self.execute("UPDATE grants_issued SET revoked_ms = ?2 WHERE id = ?1 AND revoked_ms IS NULL", params![id.0, now_ms])? > 0 {
+        if self.execute("UPDATE grants_issued SET revoked_ms = ?2 WHERE id = ?1 AND revoked_ms IS NULL", (&id.0, now_ms))? > 0 {
             return self.record_revocation(id, issuer, now_ms);
         }
-        let known: rusqlite::Result<bool> = self.db.locked().query_row("SELECT EXISTS(SELECT 1 FROM grants_issued WHERE id = ?1)", params![id.0], |r| r.get(0));
+        let known: rusqlite::Result<bool> = self.0.locked().query_row("SELECT EXISTS(SELECT 1 FROM grants_issued WHERE id = ?1)", [&id.0], |r| r.get(0));
         if known.or_code(Errc::Io)? { Ok(()) } else { unknown(id) }
     }
 
     pub fn record_revocation(&self, id: &GrantId, issuer: &PublicKey, revoked_ms: i64) -> Result<()> {
-        self.execute("INSERT OR IGNORE INTO grants_revocations (id, issuer, revoked_ms) VALUES (?1, ?2, ?3)", params![id.0, issuer.to_string(), revoked_ms]).map(drop)
+        self.execute("INSERT OR IGNORE INTO grants_revocations (id, issuer, revoked_ms) VALUES (?1, ?2, ?3)", (&id.0, issuer.to_string(), revoked_ms)).map(drop)
     }
 
     pub fn is_revoked(&self, grant: &GrantId) -> bool {
         let sql = "SELECT EXISTS(SELECT 1 FROM grants_revocations WHERE id = ?1)";
-        self.db.locked().query_row(sql, params![grant.0], |r| r.get(0)).unwrap_or(true)
+        self.0.locked().query_row(sql, [&grant.0], |r| r.get(0)).unwrap_or(true)
     }
 
     fn list<T>(&self, sql: &str, row: fn(&Row<'_>) -> rusqlite::Result<T>) -> Result<Vec<T>> {
-        let db = self.db.locked();
-        let mut statement = db.prepare(sql).or_code(Errc::Io)?;
-        statement.query_map([], row).and_then(Iterator::collect).or_code(Errc::Io)
+        self.0.locked().prepare(sql).and_then(|mut stmt| stmt.query_map([], row)?.collect()).or_code(Errc::Io)
     }
 
     pub fn issued(&self) -> Result<Vec<IssuedRecord>> {
@@ -208,17 +204,17 @@ impl GrantStore {
             "INSERT INTO grants_received (id, issuer, root, token, expires_ms, reshare, refused_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)
              ON CONFLICT(id) DO UPDATE SET token = excluded.token, expires_ms = excluded.expires_ms, reshare = excluded.reshare, refused_ms = NULL
              WHERE excluded.issuer = grants_received.issuer AND excluded.root = grants_received.root",
-            params![received.id.0, received.issuer.to_string(), root.to_string(), received.token, expires_ms, reshare],
+            (&received.id.0, received.issuer.to_string(), root.to_string(), &received.token, expires_ms, reshare),
         )?;
         Ok(received)
     }
 
     pub fn mark_refused(&self, id: &GrantId, now_ms: i64) -> Result<()> {
-        self.execute("UPDATE grants_received SET refused_ms = ?2 WHERE id = ?1", params![id.0, now_ms]).map(drop)
+        self.execute("UPDATE grants_received SET refused_ms = ?2 WHERE id = ?1", (&id.0, now_ms)).map(drop)
     }
 
     pub fn received(&self, id: &GrantId) -> Result<Option<ReceivedGrant>> {
-        self.db.locked().query_row(&format!("{RECEIVED} WHERE id = ?1"), params![id.0], received_row).optional().or_code(Errc::Io)
+        self.0.locked().query_row(&format!("{RECEIVED} WHERE id = ?1"), [&id.0], received_row).optional().or_code(Errc::Io)
     }
 
     pub fn received_all(&self) -> Result<Vec<ReceivedGrant>> {

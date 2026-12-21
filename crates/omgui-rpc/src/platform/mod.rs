@@ -12,20 +12,6 @@ pub const PATH_OPENER: &str = if cfg!(target_os = "macos") { "open" } else if cf
 
 pub const HOME_KEY: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 
-pub const DELEGATION_SUPPORTED: bool = cfg!(target_os = "linux");
-
-pub fn private_dir() -> std::fs::DirBuilder {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = std::fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder
-    }
-    #[cfg(not(unix))]
-    std::fs::DirBuilder::new()
-}
-
 #[cfg(windows)]
 pub type ManagedChild = Box<dyn process_wrap::tokio::ChildWrapper>;
 #[cfg(not(windows))]

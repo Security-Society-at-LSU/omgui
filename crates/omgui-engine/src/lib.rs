@@ -3,7 +3,7 @@ use omgui_base_api::delegation::AccessLevel;
 use omgui_codec::ledger::TurnLedger;
 use omgui_core::MemorySink;
 use omgui_core_api::{Dom, ElementKind, NodeId, PatchSink, SessionMode, attr, writer::DomWriter};
-use omgui_harness_api::{Answer, Availability, AvailabilityStatus, Capabilities, DeliveryError, HarnessModel, LaunchReviewFile, ModelSelection, Prompt, SessionState, unsupported};
+use omgui_harness_api::{Answer, Availability, AvailabilityStatus::*, Capabilities, DeliveryError, HarnessModel, LaunchReviewFile, ModelSelection, Prompt, SessionState, unsupported};
 use omgui_harness_runtime::qualification::{self, Qualification};
 use omgui_harness_runtime::{Adapter, DelegationSupport, HarnessSession, SessionConfig, insert_root, publish_state, refuse_sandbox_launch};
 use omgui_rpc::rpc::{self, Framing, Inbound, RpcError, StdioRpc, Writer};
@@ -131,13 +131,13 @@ struct Shared<M: 'static> {
     executable: PathBuf,
 }
 
-fn report(result: Result<()>, harness: &str) {
-    if let Err(error) = result {
-        tracing::error!(%error, harness, "harness frame handling failed");
-    }
-}
-
 impl<M: Send + 'static> Shared<M> {
+    fn report(&self, result: Result<()>) {
+        if let Err(error) = result {
+            tracing::error!(%error, harness = self.dialect.harness, "harness frame handling failed");
+        }
+    }
+
     fn with<T>(&self, f: impl FnOnce(&mut M, &DomWriter) -> Result<T>) -> Result<T> {
         let mut mapper = self.mapper.locked();
         let result = f(&mut mapper, &DomWriter::new(&*self.sink));
@@ -148,27 +148,23 @@ impl<M: Send + 'static> Shared<M> {
     fn inbound(&self, frame: Frame<'_>, raw: &Json) {
         let request = if let Frame::Request(id, method, _) = frame { Some((id, method)) } else { None };
         let result = self.with(|m, w| (self.dialect.decode)(m, w, frame))
-            .and_then(|outs| outs.into_iter().try_for_each(|out| match (out, request) {
-                (Out::Frame(frame), _) => self.writer.send(&frame).map_err(Error::from),
-                (Out::Answer(reply), Some((id, method))) => {
-                    self.answer(id.clone(), method.to_owned(), reply);
-                    Ok(())
-                }
-                (Out::Answer(_), None) => fail(Errc::Internal, "an answer outside a request"),
+            .and_then(|outs| outs.into_iter().try_for_each(|out| match out {
+                Out::Frame(frame) => self.writer.send(&frame).map_err(Error::from),
+                Out::Answer(reply) => request.ok_or_else(|| err(Errc::Internal, "an answer outside a request"))
+                    .map(|(id, method)| self.answer(id.clone(), method.to_owned(), reply)),
             }));
-        let Err(error) = result else { return };
-        let kind = match error.code {
-            Errc::Parse => "unparsed",
-            Errc::Protocol => "untranslated",
-            _ => return report(Err(error), self.dialect.harness),
+        let (kind, message) = match result {
+            Err(Error { code: Errc::Parse, message }) => ("unparsed", message),
+            Err(Error { code: Errc::Protocol, message }) => ("untranslated", message),
+            other => return self.report(other),
         };
         let answered = request.map_or(Ok(()), |(id, method)| {
-            let refusal = self.dialect.framing.response(id.clone(), method, Err(RpcError::Protocol(error.message.clone())));
+            let refusal = self.dialect.framing.response(id.clone(), method, Err(RpcError::Protocol(message.clone())));
             self.writer.send(&refusal).map_err(Error::from)
         });
-        let attrs = [(attr::HARNESS, self.dialect.harness), (attr::TYPE, kind), ("x-error", error.message.as_str())];
+        let attrs = [(attr::HARNESS, self.dialect.harness), (attr::TYPE, kind), ("x-error", message.as_str())];
         let kept = self.with(|m, w| w.insert((self.dialect.ledger)(m).session, ElementKind::Ext, attrs, raw.to_string()).map(drop));
-        report(answered.and(kept), self.dialect.harness);
+        self.report(answered.and(kept));
     }
 
     fn answer(&self, id: Json, method: String, reply: Reply) {
@@ -183,15 +179,14 @@ impl<M: Send + 'static> Shared<M> {
 
     fn close(&self) {
         let (ledger, closing) = (self.dialect.ledger, self.closing.load(Ordering::Relaxed));
-        let result = self.with(|m, w| {
+        self.report(self.with(|m, w| {
             if ledger(m).state() == SessionState::Closed {
                 return Ok(());
             }
             let result = (self.dialect.decode)(m, w, Frame::Closed(closing)).map(drop);
             ledger(m).close();
             result
-        });
-        report(result, self.dialect.harness);
+        }));
     }
 }
 
@@ -277,8 +272,7 @@ impl<M: Send + 'static> Engine<M> {
 
     async fn apply_setting(&self, name: &str, requested: String, cmd: Cmd) -> Result<()> {
         let value = if let Json::String(applied) = self.run(cmd).await? { applied } else { requested };
-        let ledger = self.shared.dialect.ledger;
-        self.with(|m, w| w.set(ledger(m).session, name, value))
+        self.with(|m, w| w.set((self.shared.dialect.ledger)(m).session, name, value))
     }
 }
 
@@ -416,17 +410,18 @@ impl<M: Send + 'static> EngineAdapter<M> {
                 });
             }
         }
-        let mut effective = config.clone();
-        let program = effective.executable.get_or_insert_with(|| self.program.clone()).clone();
-        let mut cmd = omgui_rpc::proc::session_command(&program, &effective.cwd, &effective.env);
+        let program = config.executable.as_ref().unwrap_or(&self.program);
+        let fallback = config.executable.is_none().then(|| SessionConfig { executable: Some(program.clone()), ..config.clone() });
+        let effective = fallback.as_ref().unwrap_or(config);
+        let mut cmd = omgui_rpc::proc::session_command(program, &config.cwd, &config.env);
         cmd.args(&self.args);
         let guard = self.guard.as_ref().filter(|_| !matches!(start, Start::Probe)).map(|guard| guard.child());
         if let Some(guard) = &guard {
             guard.before_launch().await?;
         }
-        (dialect.launch)(&mut cmd, &effective, start)?;
+        (dialect.launch)(&mut cmd, effective, start)?;
         if let (Some(_), Some(hooks)) = (effective.delegated_access, self.hooks) {
-            hooks.launch(&program, &mut cmd, &effective)?;
+            hooks.launch(program, &mut cmd, effective)?;
         }
         let mut mapper = match start {
             Start::Resume(dom) | Start::Fork(dom) => (dialect.resume_mapper)(dom, config)?,
@@ -438,10 +433,10 @@ impl<M: Send + 'static> EngineAdapter<M> {
         let cmd = track_tokio(cmd, owner).map_err(|error| spawn_error(RpcError::Io(error)))?;
         let (link, shared) = StdioRpc::spawn_bound(cmd, dialect.framing, |writer| Arc::new(Shared {
             dialect, mapper: Mutex::new(mapper), sink, state, writer, closing: AtomicBool::new(false), guard,
-            delegation: self.delegation.clone(), hooks: self.hooks, executable: program,
+            delegation: self.delegation.clone(), hooks: self.hooks, executable: program.clone(),
         })).map_err(spawn_error)?;
         let engine = Engine { shared, link: Arc::new(link) };
-        let answer = (dialect.setup)(engine.clone(), &effective, start).await;
+        let answer = (dialect.setup)(engine.clone(), effective, start).await;
         if answer.is_err() {
             let _ = engine.shutdown().await;
         } else if let Some(guard) = &engine.shared.guard {
@@ -453,17 +448,17 @@ impl<M: Send + 'static> EngineAdapter<M> {
     async fn session(&self, config: SessionConfig, start: Start<'_>, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
         let harness = self.dialect.harness;
         refuse_sandbox_launch(harness, &config)?;
-        if matches!(start, Start::Resume(_) | Start::Fork(_)) && start.native().is_none() {
+        let previous = start.native();
+        if matches!(start, Start::Resume(_) | Start::Fork(_)) && previous.is_none() {
             return fail(Errc::Corrupt, format!("the {harness} session has no native session id"));
         }
         let (engine, native) = self.open(&config, &start, sink).await?;
-        let learned = engine.with(|m, w| {
-            if let Some(native) = native.filter(|native| Some(native.as_str()) != start.native()) {
+        *self.learned.locked() = Some(engine.with(|m, w| {
+            if let Some(native) = native.filter(|native| Some(native.as_str()) != previous) {
                 w.set((self.dialect.ledger)(m).session, attr::NATIVE_ID, native)?;
             }
             Ok((self.dialect.caps)(Some(m)))
-        })?;
-        *self.learned.locked() = Some(learned);
+        })?);
         Ok(Box::new(engine))
     }
 }
@@ -490,19 +485,18 @@ impl<M: Send + 'static> Adapter for EngineAdapter<M> {
         };
         let shown = config.executable.as_ref().unwrap_or(&self.program).display();
         let (status, reason) = match tokio::time::timeout(Availability::PROBE_TIMEOUT, probe).await {
-            Ok(Ok(answer)) if matches!(self.dialect.probe, Probe::Handshake) => return Availability { detail: answer, ..found },
+            Ok(Ok(detail)) if matches!(self.dialect.probe, Probe::Handshake) => return Availability { detail, ..found },
             Ok(Ok(_)) => return found,
             Ok(Err(error)) => {
-                let status = match error.code {
-                    Errc::NotFound => AvailabilityStatus::NotInstalled,
-                    Errc::Unsupported => AvailabilityStatus::Incompatible,
-                    Errc::Io => AvailabilityStatus::Unreachable,
-                    _ => AvailabilityStatus::Failed,
+                let (status, missing) = match error.code {
+                    Errc::NotFound => (NotInstalled, self.missing.clone()),
+                    Errc::Io => (Unreachable, self.missing.clone()),
+                    Errc::Unsupported => (Incompatible, None),
+                    _ => (Failed, None),
                 };
-                let missing = self.missing.clone().filter(|_| matches!(status, AvailabilityStatus::NotInstalled | AvailabilityStatus::Unreachable));
-                (status, missing.unwrap_or_else(|| format!("{shown}: {}", error.message)))
+                (status, missing.unwrap_or_else(|| format!("{shown}: {error}")))
             }
-            Err(_) => (AvailabilityStatus::Failed, format!("{shown} didn't answer")),
+            Err(_) => (Failed, format!("{shown} didn't answer")),
         };
         Availability { status, detail: Some(reason), ..found }
     }
@@ -527,13 +521,12 @@ impl<M: Send + 'static> Adapter for EngineAdapter<M> {
     }
 
     fn delegation_support(&self) -> DelegationSupport {
-        if let Some(support) = &self.delegation.locked().support {
-            return support.clone();
+        let support = self.delegation.locked().support.clone();
+        match support {
+            Some(support) => support,
+            None if self.probes_support() => DelegationSupport::unsupported("not probed"),
+            None => DelegationSupport::from_levels(self.delegation_access()),
         }
-        if self.probes_support() {
-            return DelegationSupport::unsupported("not probed");
-        }
-        DelegationSupport::from_levels(self.delegation_access())
     }
 
     fn delegation_reason(&self) -> Option<String> {
@@ -566,10 +559,10 @@ impl<M: Send + 'static> Adapter for EngineAdapter<M> {
     }
 
     fn import(&self, native: &Path, sink: &dyn PatchSink) -> Result<()> {
-        self.dialect.import.map_or_else(|| Err(unsupported(self.dialect.harness, "import")), |import| import(native, sink))
+        self.dialect.import.ok_or_else(|| unsupported(self.harness(), "import"))?(native, sink)
     }
 
     fn export(&self, dom: &Dom, out: &Path) -> Result<()> {
-        self.dialect.export.map_or_else(|| Err(unsupported(self.dialect.harness, "export")), |export| export(dom, out))
+        self.dialect.export.ok_or_else(|| unsupported(self.harness(), "export"))?(dom, out)
     }
 }

@@ -1,10 +1,10 @@
 use async_trait::async_trait;
 use omgui_base_api::delegation::AccessLevel;
-use omgui_core_api::{DecisionKind, DecisionStatus, Dom, Draft, ElementKind, NodeId, PatchSink, Role, SessionMode, TurnStatus, Value, answer, attr, writer::DomWriter};
+use omgui_core_api::{DecisionKind, DecisionStatus, Dom, ElementKind, NodeId, PatchSink, Role, SessionMode, TurnStatus, Value, answer, attr, writer::DomWriter};
 use omgui_harness_api::*;
 use omgui_harness_runtime::{Adapter, DelegationSupport, HarnessSession, SessionConfig};
 use omgui_journal::editor_files::JournalPrompt;
-use omgui_util_api::{LockExt, error::{Errc, Result, err, fail}, time::now_ms};
+use omgui_util_api::{LockExt, error::{Errc, Result, err, fail}};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 
 #[derive(Clone, Debug, Default)]
@@ -69,7 +69,7 @@ impl ScriptedAdapter {
         let approval_mode = config.approval_mode.clone();
         let plan_only = config.app_plan;
         self.seen.locked().configs.push(config);
-        Box::new(ScriptedSession { adapter: self.clone(), sink, root, waiting: Mutex::new(None), approval_mode, plan_only, running: AtomicBool::new(false) })
+        Box::new(ScriptedSession { adapter: self.clone(), sink, root, pending: Mutex::default(), approval_mode, plan_only })
     }
 }
 
@@ -115,21 +115,21 @@ struct ScriptedSession {
     adapter: ScriptedAdapter,
     sink: Arc<dyn PatchSink>,
     root: NodeId,
-    waiting: Mutex<Option<NodeId>>,
+    pending: Mutex<Option<NodeId>>,
     approval_mode: Option<String>,
     plan_only: bool,
-    running: AtomicBool,
 }
 
 impl ScriptedSession {
-    fn end(&self, turn: NodeId) -> Result<()> {
-        self.sink.commit(Draft::insert(turn, ElementKind::Message, [(attr::ROLE, Role::Assistant)], "ok"))?;
-        self.sink.commit(Draft::set(turn, attr::ENDED, now_ms()))?;
-        self.sink.commit(Draft::set(turn, attr::STATUS, TurnStatus::Done)).map(drop)
+    fn end(w: DomWriter<'_>, turn: NodeId) -> Result<()> {
+        w.insert(turn, ElementKind::Message, [(attr::ROLE, Role::Assistant)], "ok")?;
+        w.set(turn, attr::ENDED, w.now())?;
+        w.set(turn, attr::STATUS, TurnStatus::Done)
     }
 
-    fn set(&self, name: &str, value: impl Into<Value>) -> Result<()> {
-        self.sink.commit(Draft::set(self.root, name, value)).map(drop)
+    fn record_setting(&self, name: &str, value: String) -> Result<()> {
+        self.adapter.seen.locked().calls.push(format!("{name}:{value}"));
+        DomWriter::new(&*self.sink).set(self.root, name, value)
     }
 }
 
@@ -139,30 +139,28 @@ impl HarnessSession for ScriptedSession {
 
     async fn send(&self, prompt: Prompt) -> Result<()> {
         self.adapter.seen.locked().prompts.push(prompt.model_text().into_owned());
-        let started: [(&str, Value); 2] = [(attr::STATUS, TurnStatus::Running.into()), (attr::STARTED, now_ms().into())];
-        let turn = self.sink.commit(Draft::insert(self.root, ElementKind::Turn, started, ""))?.node;
-        self.sink.commit(prompt.journal_message(turn, [(attr::ROLE, Role::User.as_str()), (attr::BY, prompt.by.as_str())])?)?;
-        if self.adapter.hold {
-            self.running.store(true, Ordering::Release);
-            return Ok(());
+        let w = DomWriter::new(&*self.sink);
+        let started = [(attr::STATUS, Value::from(TurnStatus::Running)), (attr::STARTED, w.now().into())];
+        let turn = w.insert(self.root, ElementKind::Turn, started, "")?;
+        w.commit(prompt.journal_message(turn, [(attr::ROLE, Role::User.as_str()), (attr::BY, prompt.by.as_str())])?)?;
+        if !self.adapter.hold {
+            let (kind, title, body, options) = if self.adapter.question {
+                (DecisionKind::Question, "Color", "Which color should I use?", vec!["Red", "Blue"])
+            } else if prompt.text == "ask" {
+                (DecisionKind::Approval, "Run ls", "ls", vec![answer::ALLOW_ONCE, answer::ALLOW_SESSION, answer::DENY])
+            } else {
+                return Self::end(w, turn);
+            };
+            w.insert(turn, ElementKind::Decision, [
+                (attr::OPTIONS, Value::List(options.into_iter().map(Value::from).collect())),
+                (attr::KIND, kind.into()),
+                (attr::STATUS, DecisionStatus::Waiting.into()),
+                (attr::TITLE, title.into()),
+                (attr::REQUEST_ID, format!("scripted:{}", turn.0).into()),
+            ], body)?;
+            w.set(turn, attr::STATUS, TurnStatus::Waiting)?;
         }
-        let (kind, title, body, options) = if self.adapter.question {
-            (DecisionKind::Question, "Color", "Which color should I use?", vec!["Red", "Blue"])
-        } else if prompt.text == "ask" {
-            (DecisionKind::Approval, "Run ls", "ls", vec![answer::ALLOW_ONCE, answer::ALLOW_SESSION, answer::DENY])
-        } else {
-            return self.end(turn);
-        };
-        let attrs: [(&str, Value); 5] = [
-            (attr::OPTIONS, Value::List(options.into_iter().map(Value::from).collect())),
-            (attr::KIND, kind.into()),
-            (attr::STATUS, DecisionStatus::Waiting.into()),
-            (attr::TITLE, title.into()),
-            (attr::REQUEST_ID, format!("scripted:{}", turn.0).into()),
-        ];
-        self.sink.commit(Draft::insert(turn, ElementKind::Decision, attrs, body))?;
-        self.sink.commit(Draft::set(turn, attr::STATUS, TurnStatus::Waiting))?;
-        *self.waiting.locked() = Some(turn);
+        *self.pending.locked() = Some(turn);
         Ok(())
     }
 
@@ -200,22 +198,23 @@ impl HarnessSession for ScriptedSession {
     }
 
     async fn answer(&self, decision: NodeId, answer: Answer) -> Result<()> {
-        let turn = self.waiting.locked().take().ok_or_else(|| err(Errc::NotFound, format!("unknown decision {decision}")))?;
-        DomWriter::new(self.sink.as_ref()).answer(decision, answer.values, &answer.by, answer.reason.as_deref())?;
-        self.sink.commit(Draft::set(turn, attr::STATUS, TurnStatus::Running))?;
-        self.end(turn)
+        let turn = self.pending.locked().take_if(|_| !self.adapter.hold)
+            .ok_or_else(|| err(Errc::NotFound, format!("unknown decision {decision}")))?;
+        let w = DomWriter::new(&*self.sink);
+        w.answer(decision, answer.values, &answer.by, answer.reason.as_deref())?;
+        w.set(turn, attr::STATUS, TurnStatus::Running)?;
+        Self::end(w, turn)
     }
 
     async fn set_model(&self, selection: ModelSelection) -> Result<()> {
         if !self.adapter.models.iter().any(|model| model.id == selection.model) {
             return fail(Errc::Protocol, format!("unknown model {}", selection.model));
         }
-        self.adapter.seen.locked().calls.push(format!("model:{}", selection.model));
-        self.set(attr::MODEL, selection.model)
+        self.record_setting(attr::MODEL, selection.model)
     }
 
     async fn set_mode(&self, mode: SessionMode) -> Result<()> {
-        self.set(attr::MODE, mode.as_str())
+        DomWriter::new(&*self.sink).set(self.root, attr::MODE, mode)
     }
 
     async fn models(&self) -> Result<Vec<HarnessModel>> {
@@ -227,8 +226,7 @@ impl HarnessSession for ScriptedSession {
         if !self.adapter.effort {
             return Err(unsupported(self.adapter.id, "set_effort"));
         }
-        self.adapter.seen.locked().calls.push(format!("effort:{effort}"));
-        self.set(attr::EFFORT, effort)
+        self.record_setting(attr::EFFORT, effort)
     }
 
     async fn compact(&self, _: Option<String>) -> Result<()> {
@@ -246,7 +244,7 @@ impl HarnessSession for ScriptedSession {
     fn plan_only(&self) -> bool { self.plan_only }
 
     fn state(&self) -> SessionState {
-        if self.running.load(Ordering::Acquire) { SessionState::Running } else { SessionState::Idle }
+        if self.adapter.hold && self.pending.locked().is_some() { SessionState::Running } else { SessionState::Idle }
     }
 
     async fn wait_idle(&self) -> Result<()> {

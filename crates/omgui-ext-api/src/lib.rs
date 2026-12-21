@@ -26,22 +26,27 @@ pub fn valid_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Trust { Bundled, Trusted, Local, Imported }
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
-pub enum Capability {
-    #[serde(rename = "ui")] Ui,
-    #[serde(rename = "sessions.read")] SessionsRead,
-    #[serde(rename = "sessions.spawn")] SessionsSpawn,
-    #[serde(rename = "sessions.send")] SessionsSend,
-    #[serde(rename = "sessions.notice")] SessionsNotice,
-    #[serde(rename = "tools.register")] ToolsRegister,
-    #[serde(rename = "commands.register")] CommandsRegister,
-    #[serde(rename = "storage.extension")] StorageExtension,
-    #[serde(rename = "exec.gated")] ExecGated,
+macro_rules! manifest_enum {
+    ($name:ident $(+ $extra:ident)? { $($variant:ident $(=> $wire:literal)?),+ $(,)? }) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize $(, $extra)?)]
+        #[serde(rename_all = "camelCase")]
+        pub enum $name { $($(#[serde(rename = $wire)])? $variant),+ }
+    };
 }
+
+manifest_enum!(Trust { Bundled, Trusted, Local, Imported });
+
+manifest_enum!(Capability + Hash {
+    Ui,
+    SessionsRead => "sessions.read",
+    SessionsSpawn => "sessions.spawn",
+    SessionsSend => "sessions.send",
+    SessionsNotice => "sessions.notice",
+    ToolsRegister => "tools.register",
+    CommandsRegister => "commands.register",
+    StorageExtension => "storage.extension",
+    ExecGated => "exec.gated",
+});
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -67,20 +72,17 @@ pub struct Tile {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct View { pub kind: ViewKind, pub entry: String }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ViewKind { Builtin, Tree, Frame }
+manifest_enum!(ViewKind { Builtin, Tree, Frame });
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Slot { pub slot: SlotPoint, pub id: String }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum SlotPoint {
-    #[serde(rename = "chat.reviewBanner")] ChatReviewBanner,
-    #[serde(rename = "transcript.notice")] TranscriptNotice,
-    #[serde(rename = "composer.accessory")] ComposerAccessory,
-    #[serde(rename = "decisions.accessory")] DecisionsAccessory,
-}
+manifest_enum!(SlotPoint {
+    ChatReviewBanner => "chat.reviewBanner",
+    TranscriptNotice => "transcript.notice",
+    ComposerAccessory => "composer.accessory",
+    DecisionsAccessory => "decisions.accessory",
+});
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Notice { pub role: String, pub label: String }
@@ -93,9 +95,7 @@ pub struct Command {
     pub description: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum CommandMatch { Slash, LeadingKeyword }
+manifest_enum!(CommandMatch { Slash, LeadingKeyword });
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,9 +110,7 @@ pub struct Tool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings { pub schema: Value, pub scopes: Vec<Scope> }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Scope { User, Session }
+manifest_enum!(Scope { User, Session });
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GatedAction { pub action: String, pub tiles: Vec<String>, pub surfaces: Vec<String> }
@@ -120,6 +118,4 @@ pub struct GatedAction { pub action: String, pub tiles: Vec<String>, pub surface
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry { pub runtime: Runtime, pub main: String }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Runtime { Native, Js }
+manifest_enum!(Runtime { Native, Js });

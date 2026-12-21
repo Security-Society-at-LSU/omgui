@@ -41,7 +41,7 @@ impl DomEdit for Dom {
         while let Some(parent) = stack.pop() {
             let node = &dom.nodes[&parent];
             for child in node.children.iter().rev() {
-                if !(dom.get(*child).is_some_and(|n| n.parent == parent) && seen.insert(*child)) {
+                if dom.get(*child).is_none_or(|n| n.parent != parent) || !seen.insert(*child) {
                     return corrupt(format!("node {parent} lists child {child}, which is missing, listed twice or names another parent"));
                 }
                 stack.push(*child);
@@ -85,8 +85,10 @@ impl DomEdit for Dom {
                     Some(node) => node.children.insert(index.map_or(node.children.len(), |i| i as usize), id),
                     None => self.root = Some(id),
                 }
-                let (kind, parent, attrs, text) = (*kind, *parent, attrs.clone(), text.clone());
-                let node = Node { id, kind, parent, children: Vec::new(), attrs, text, created: patch.ts };
+                let node = Node {
+                    id, kind: *kind, parent: *parent, children: Vec::new(),
+                    attrs: attrs.clone(), text: text.clone(), created: patch.ts,
+                };
                 let activity = activity_of(&node, self.root);
                 self.nodes.insert(id, node);
                 update_activity(activity, Change::Add, self);
@@ -112,10 +114,11 @@ impl DomEdit for Dom {
             Op::Append { text } => self.nodes.get_mut(&id).expect("checked").text.push_str(text),
             Op::Remove => {
                 let parent = self.nodes[&id].parent;
-                let doomed: Vec<NodeId> = self.descendants(id).map(|n| n.id).collect();
-                for gone in doomed {
+                let mut stack = vec![id];
+                while let Some(gone) = stack.pop() {
                     let node = self.nodes.remove(&gone).expect("descendant");
                     update_activity(activity_of(&node, self.root), Change::Remove, self);
+                    stack.extend(node.children);
                 }
                 match self.nodes.get_mut(&parent) {
                     Some(node) => node.children.retain(|c| *c != id),

@@ -4,7 +4,7 @@ use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error};
 use serde::de::DeserializeOwned;
 use serde_json::Value as Json;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -237,23 +237,22 @@ impl<F: Framing> Core<F> {
     fn begin_request_as(self: &Arc<Self>, id: Json, method: &str, params: Json) -> Result<impl Future<Output = Result<Json>> + use<F>> {
         let key = id_key(&id);
         let (tx, rx) = oneshot::channel();
-        let send = {
-            let mut state = self.state.locked();
-            if let Some(exit) = &state.exit {
-                return Err(exit.error());
-            }
-            let std::collections::hash_map::Entry::Vacant(slot) = state.pending.entry(key.clone()) else {
-                return Err(RpcError::Protocol("duplicate outgoing request ID".to_owned()));
-            };
-            slot.insert(Some(tx));
-            !state.draining
+        let mut state = self.state.locked();
+        if let Some(exit) = &state.exit {
+            return Err(exit.error());
+        }
+        let Entry::Vacant(slot) = state.pending.entry(key.clone()) else {
+            return Err(RpcError::Protocol("duplicate outgoing request ID".to_owned()));
         };
+        slot.insert(Some(tx));
+        let draining = state.draining;
+        drop(state);
         let pending = scopeguard::guard(Arc::downgrade(self), move |core| {
             if let Some(core) = core.upgrade() {
                 core.state.locked().pending.remove(&key);
             }
         });
-        if send {
+        if !draining {
             let line = self.encode(&self.framing.request(&id, method, params), true)?;
             self.enqueue(line, || match &*self.state.locked() {
                 State { exit: Some(exit), .. } => Err(exit.error()),
@@ -262,9 +261,7 @@ impl<F: Framing> Core<F> {
             })?;
         }
         Ok(async move {
-            let result = rx.await.map_err(|_| pending.upgrade().map_or(RpcError::Closed, |core| core.gone()))?;
-            drop(pending);
-            result
+            rx.await.unwrap_or_else(|_| Err(pending.upgrade().map_or(RpcError::Closed, |core| core.gone())))
         })
     }
 
@@ -277,7 +274,7 @@ impl<F: Framing> Core<F> {
         self.dispatch_with_classifier(line, inbound, |framing, msg, _| framing.classify(msg)).await;
     }
 
-    async fn dispatch_with_classifier(self: &Arc<Self>, line: &[u8], inbound: &Arc<dyn Inbound>, classify: Classifier<F>) {
+    async fn dispatch_with_classifier<I: Inbound + ?Sized>(self: &Arc<Self>, line: &[u8], inbound: &Arc<I>, classify: Classifier<F>) {
         let line = line.trim_ascii();
         if line.is_empty() {
             return;
@@ -309,9 +306,7 @@ impl<F: Framing> Core<F> {
         }
     }
 
-    fn serve(self: &Arc<Self>, id: Json, method: String, params: Json, inbound: Arc<dyn Inbound>) {
-        use std::collections::hash_map::Entry;
-
+    fn serve<I: Inbound + ?Sized>(self: &Arc<Self>, id: Json, method: String, params: Json, inbound: Arc<I>) {
         let mut state = self.state.locked();
         let Entry::Vacant(slot) = state.tasks.entry(id.clone()) else {
             return tracing::warn!(method, "ignoring a duplicate in-flight harness request");
@@ -387,36 +382,81 @@ async fn finish_transport<F: Framing, C: Future<Output = ExitCause>>(
 
 const STREAM_EXIT_GRACE: Duration = Duration::from_millis(150);
 
+async fn wait_for_exit(
+    child: &mut proc::RpcChild,
+    kill: &mut watch::Receiver<()>,
+    stdin_failure: oneshot::Receiver<String>,
+    read: impl Future<Output = Option<String>>,
+) -> (Option<ExitStatus>, Option<String>) {
+    tokio::pin!(read);
+    let mut failure = None;
+    let mut read_done = false;
+    let broken_stream = async {
+        failure = tokio::select! {
+            biased;
+            Ok(error) = stdin_failure => Some(error),
+            error = &mut read => {
+                read_done = true;
+                error
+            }
+        };
+        tokio::time::sleep(STREAM_EXIT_GRACE).await;
+        failure.get_or_insert_with(|| "the harness output stream closed".into());
+    };
+    let status = tokio::select! {
+        biased;
+        _ = kill.changed() => {
+            child.stop();
+            child.wait().await
+        }
+        status = child.wait() => {
+            if !read_done {
+                tokio::select! {
+                    biased;
+                    _ = kill.changed() => {}
+                    result = tokio::time::timeout(STREAM_EXIT_GRACE, &mut read) => failure = failure.or(result.ok().flatten()),
+                }
+            }
+            status
+        }
+        () = broken_stream => {
+            child.stop_for(ExitCause::StreamCleanup);
+            child.wait().await
+        }
+    }.inspect_err(|error| {
+        failure.get_or_insert_with(|| format!("waiting for the harness process failed ({:?})", error.kind()));
+    }).ok();
+    (status, failure)
+}
+
 impl<F: Framing> StdioRpc<F> {
     pub fn spawn(cmd: impl Into<omgui_workload::Tracked>, framing: F, inbound: Arc<dyn Inbound>) -> Result<Self> {
         Self::spawn_with_classifier(cmd, framing, inbound, |framing, msg, _| framing.classify(msg), |_| true)
     }
 
     pub fn spawn_bound<I: Inbound>(cmd: impl Into<omgui_workload::Tracked>, framing: F, bind: impl FnOnce(Writer<F>) -> Arc<I>) -> Result<(Self, Arc<I>)> {
-        Self::start(cmd, framing, |rpc| {
-            let inbound = bind(rpc.writer());
-            (inbound.clone(), inbound)
-        }, |framing, msg, _| framing.classify(msg), |_| true)
+        Self::start(cmd, framing, bind, |framing, msg, _| framing.classify(msg), |_| true)
     }
 
     pub fn spawn_with_classifier(
         cmd: impl Into<omgui_workload::Tracked>, framing: F, inbound: Arc<dyn Inbound>, classify: Classifier<F>,
         keep_stderr: impl FnMut(&[u8]) -> bool + Send + 'static,
     ) -> Result<Self> {
-        Self::start(cmd, framing, |_| (inbound, ()), classify, keep_stderr).map(|(rpc, ())| rpc)
+        Self::start(cmd, framing, |_| inbound, classify, keep_stderr).map(|(rpc, _)| rpc)
     }
 
-    fn start<T>(
-        cmd: impl Into<omgui_workload::Tracked>, framing: F, bind: impl FnOnce(&Self) -> (Arc<dyn Inbound>, T), classify: Classifier<F>,
+    fn start<I: Inbound + ?Sized>(
+        cmd: impl Into<omgui_workload::Tracked>, framing: F, bind: impl FnOnce(Writer<F>) -> Arc<I>, classify: Classifier<F>,
         keep_stderr: impl FnMut(&[u8]) -> bool + Send + 'static,
-    ) -> Result<(Self, T)> {
+    ) -> Result<(Self, Arc<I>)> {
         let proc::Piped { mut child, mut stdin, stdout, stderr } = proc::spawn_piped_filtered(cmd.into(), keep_stderr)?;
         let (out, mut lines) = mpsc::unbounded_channel::<Vec<u8>>();
         let (stdin_failed, stdin_failure) = oneshot::channel();
         let core = Arc::new(Core { framing, out: Mutex::new(Some(out)), state: Mutex::default() });
         let (kill, mut kill_rx) = watch::channel(());
         let rpc = Self { core: core.clone(), next: AtomicU64::new(1), kill };
-        let (inbound, bound) = bind(&rpc);
+        let bound = bind(Writer(Arc::downgrade(&core)));
+        let inbound = bound.clone();
         tokio::spawn(async move {
             let state = &core.state;
             let writer = async move {
@@ -441,44 +481,7 @@ impl<F: Framing> StdioRpc<F> {
                         line.clear();
                     }
                 };
-                tokio::pin!(read);
-                let mut failure = None;
-                let mut read_done = false;
-                let broken_stream = async {
-                    failure = tokio::select! {
-                        biased;
-                        Ok(error) = stdin_failure => Some(error),
-                        error = &mut read => {
-                            read_done = true;
-                            error
-                        }
-                    };
-                    tokio::time::sleep(STREAM_EXIT_GRACE).await;
-                    failure.get_or_insert_with(|| "the harness output stream closed".into());
-                };
-                let status = tokio::select! {
-                    biased;
-                    _ = kill_rx.changed() => {
-                        child.stop();
-                        child.wait().await
-                    }
-                    status = child.wait() => {
-                        if !read_done {
-                            tokio::select! {
-                                biased;
-                                _ = kill_rx.changed() => {}
-                                result = tokio::time::timeout(STREAM_EXIT_GRACE, &mut read) => failure = failure.or(result.ok().flatten()),
-                            }
-                        }
-                        status
-                    }
-                    () = broken_stream => {
-                        child.stop_for(ExitCause::StreamCleanup);
-                        child.wait().await
-                    }
-                }.inspect_err(|error| {
-                    failure.get_or_insert_with(|| format!("waiting for the harness process failed ({:?})", error.kind()));
-                }).ok();
+                let (status, failure) = wait_for_exit(&mut child, &mut kill_rx, stdin_failure, read).await;
                 let closing = core.out.locked().is_none();
                 (status, failure, child.cause(status, closing))
             };
@@ -515,10 +518,6 @@ impl<F: Framing> StdioRpc<F> {
 
     pub fn send(&self, frame: &Json) -> Result<()> {
         self.core.send(frame)
-    }
-
-    pub fn writer(&self) -> Writer<F> {
-        Writer(Arc::downgrade(&self.core))
     }
 
     pub fn has_exited(&self) -> bool {

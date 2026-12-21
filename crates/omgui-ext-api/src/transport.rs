@@ -26,19 +26,18 @@ impl InProcess {
         std::thread::Builder::new().name("extension".into()).spawn(move || {
             let mut peer = Self { send: responses, receive: requests };
             while let Ok(frame) = peer.receive.recv() {
-                let Ok(request) = serde_json::from_value::<Request<ExtensionCall>>(frame) else { break };
-                let result = match request.call {
+                if peer.respond(frame, |call, host| match call {
                     ExtensionCall::Initialize { protocol, .. } if protocol != PROTOCOL => Err("unsupported Host RPC protocol".into()),
-                    call => extension.dispatch(call, &mut peer),
-                };
-                if peer.reply(request.id, result).is_err() { break; }
+                    call => extension.dispatch(call, host),
+                }).is_err() { break; }
             }
         })?;
         Ok(Self { send, receive })
     }
 
-    fn reply(&self, id: u64, result: RpcResult) -> Result<(), String> {
-        let response = serde_json::to_value(Response::new(id, result)).map_err(|e| e.to_string())?;
+    fn respond<M: serde::de::DeserializeOwned>(&mut self, frame: Value, dispatch: impl FnOnce(M, &mut Self) -> RpcResult) -> Result<(), String> {
+        let Request { id, call, .. }: Request<M> = serde_json::from_value(frame).map_err(|e| e.to_string())?;
+        let response = serde_json::to_value(Response::new(id, dispatch(call, self))).map_err(|e| e.to_string())?;
         self.send.send(response).map_err(|e| e.to_string())
     }
 }
@@ -58,8 +57,7 @@ impl Transport for InProcess {
         loop {
             let frame = self.receive.recv().map_err(|e| e.to_string())?;
             if frame.get("method").is_none() { return Ok(frame); }
-            let request: Request<HostCall> = serde_json::from_value(frame).map_err(|e| e.to_string())?;
-            self.reply(request.id, host.call(request.call))?;
+            self.respond(frame, |call, _| host.call(call))?;
         }
     }
 }

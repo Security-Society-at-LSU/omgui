@@ -49,13 +49,12 @@ pub(super) fn search_root(root: &Root, query: &str) -> String {
     let mut results_limited = false;
 
     while remaining > 0 && let Some(segments) = pending.pop_front() {
-        let listing = match root.list(&segments, &mut remaining) {
-            Ok(listing) => listing,
-            Err(_) if segments.is_empty() => return to_json(&SearchResult::Unavailable),
-            Err(_) => {
-                traversal_limited = true;
-                continue;
+        let Ok(listing) = root.list(&segments, &mut remaining) else {
+            if segments.is_empty() {
+                return to_json(&SearchResult::Unavailable);
             }
+            traversal_limited = true;
+            continue;
         };
         traversal_limited |= listing.truncated;
         let mut path = segments.join("/");
@@ -64,16 +63,14 @@ pub(super) fn search_root(root: &Root, query: &str) -> String {
         for Entry { name, kind } in listing.entries {
             path.truncate(prefix_len);
             path.push_str(&name);
-            if kind == EntryKind::Directory && skip_directory(&name, &path, scope) {
+            let directory = kind == EntryKind::Directory;
+            if directory && skip_directory(&name, &path, scope) {
                 continue;
             }
-            if path.len() >= MAX_PATH_BYTES {
+            let at_directory_limit = directories_left == 0 || segments.len() == MAX_SEARCH_DEPTH;
+            if path.len() >= MAX_PATH_BYTES || (directory && at_directory_limit) {
                 traversal_limited = true;
-            } else if kind == EntryKind::Directory {
-                if directories_left == 0 || segments.len() == MAX_SEARCH_DEPTH {
-                    traversal_limited = true;
-                    continue;
-                }
+            } else if directory {
                 directories_left -= 1;
                 let mut child = segments.clone();
                 child.push(name);

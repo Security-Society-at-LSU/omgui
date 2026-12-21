@@ -1,4 +1,4 @@
-use omgui_util_api::error::{Context, Errc, Error, OrCode, Result, err};
+use omgui_util_api::error::{Context, Errc, Error, OrCode, Result, err, fail};
 use omgui_fs::Snapshot;
 use serde_json::{Map, Value};
 use std::path::Path;
@@ -33,9 +33,7 @@ fn not_a(what: &str, parent: &str, kind: &str) -> Error {
     err(Errc::Unsupported, format!("{what}: {parent:?} is not {kind}"))
 }
 
-fn empty_path() -> Error {
-    err(Errc::InvalidArgument, "empty key path")
-}
+const EMPTY_PATH: &str = "empty key path";
 
 pub struct JsonDoc {
     pub root: Map<String, Value>,
@@ -45,8 +43,7 @@ pub struct JsonDoc {
 impl ConfigDoc for JsonDoc {
     fn parse(text: &str, what: &str) -> Result<Self> {
         let text = if text.trim().is_empty() { "{}" } else { text };
-        let value = serde_json::from_str(text).context(what)?;
-        let Value::Object(root) = value else { return Err(not_a(what, "the root", "an object")) };
+        let Value::Object(root) = serde_json::from_str(text).context(what)? else { return Err(not_a(what, "the root", "an object")) };
         Ok(Self { root, what: what.into() })
     }
 
@@ -56,14 +53,14 @@ impl ConfigDoc for JsonDoc {
     }
 
     fn set(&mut self, path: &[&str], value: Option<&str>) -> Result<()> {
-        let (key, parents) = path.split_last().ok_or_else(empty_path)?;
+        let [parents @ .., key] = path else { return fail(Errc::InvalidArgument, EMPTY_PATH) };
         let mut map = &mut self.root;
         if let Some(text) = value {
             for &parent in parents {
                 let item = map.entry(parent).or_insert_with(|| Value::Object(Map::new()));
                 map = item.as_object_mut().ok_or_else(|| not_a(&self.what, parent, "an object"))?;
             }
-            map.insert((*key).to_owned(), Value::from(text));
+            map.insert((*key).into(), text.into());
         } else if let Some(parent) = parents.iter().try_fold(map, |map, key| map.get_mut(*key)?.as_object_mut()) {
             parent.shift_remove(*key);
         }
@@ -91,18 +88,17 @@ impl ConfigDoc for TomlDoc {
     }
 
     fn set(&mut self, path: &[&str], setting: Option<&str>) -> Result<()> {
-        let (key, parents) = path.split_last().ok_or_else(empty_path)?;
-        let Some(text) = setting else {
-            let parent = parents.iter().try_fold(self.doc.as_item_mut(), |item, key| item.as_table_like_mut()?.get_mut(key));
-            if let Some(table) = parent.and_then(Item::as_table_like_mut) { table.remove(key); }
-            return Ok(());
-        };
+        let [parents @ .., key] = path else { return fail(Errc::InvalidArgument, EMPTY_PATH) };
         let mut table: &mut dyn toml_edit::TableLike = self.doc.as_table_mut();
         for parent in parents {
-            if !table.contains_key(parent) { table.insert(parent, Item::Table(Table::new())); }
-            table = table.get_mut(parent).and_then(Item::as_table_like_mut)
-                .ok_or_else(|| not_a(&self.what, parent, "a table"))?;
+            if setting.is_some() && !table.contains_key(parent) { table.insert(parent, Item::Table(Table::new())); }
+            table = match table.get_mut(parent).and_then(Item::as_table_like_mut) {
+                Some(child) => child,
+                None if setting.is_none() => return Ok(()),
+                None => return Err(not_a(&self.what, parent, "a table")),
+            };
         }
+        let Some(text) = setting else { table.remove(key); return Ok(()) };
         if let Some(existing) = table.get_mut(key).and_then(Item::as_value_mut) {
             let decor = std::mem::take(existing.decor_mut());
             *existing = toml_edit::Value::from(text);

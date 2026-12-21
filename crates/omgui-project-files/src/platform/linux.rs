@@ -8,7 +8,7 @@ use rustix::fs::{
     open, openat, openat2,
 };
 
-use crate::valid_path;
+const DIRECTORY: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
 
 pub struct Root(OwnedFd);
 
@@ -17,8 +17,7 @@ impl Root {
         if !path.is_absolute() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let root = openat2(CWD, path, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty(),
-            ResolveFlags::NO_SYMLINKS)?;
+        let root = openat2(CWD, path, DIRECTORY, Mode::empty(), ResolveFlags::NO_SYMLINKS)?;
         if fstatfs(&root)?.f_type == PROC_SUPER_MAGIC {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -26,11 +25,11 @@ impl Root {
     }
 
     pub fn open_relative(&self, segments: &[String], access: OFlags) -> io::Result<OwnedFd> {
-        let allowed = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::RDONLY;
-        if !allowed.contains(access) || !valid_path(segments, false) {
+        let allowed = DIRECTORY | OFlags::NONBLOCK | OFlags::RDONLY;
+        if !allowed.contains(access) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let path = super::unix::relative_path(segments);
+        let path = super::unix::relative_path(segments)?;
         Ok(openat2(&self.0, path, access | OFlags::CLOEXEC, Mode::empty(),
             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV)?)
     }
@@ -41,7 +40,7 @@ impl Root {
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let proc = open("/proc/self/fd", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
+        let proc = open("/proc/self/fd", DIRECTORY, Mode::empty())?;
         if fstatfs(&proc)?.f_type != PROC_SUPER_MAGIC {
             return Err(io::ErrorKind::Unsupported.into());
         }

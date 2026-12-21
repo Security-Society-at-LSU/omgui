@@ -58,15 +58,14 @@ struct LoginOutput {
 
 impl LoginOutput {
     fn push(&mut self, chunk: &str) -> Vec<LoginUpdate> {
-        let mut updates = Vec::new();
-        for part in chunk.split_inclusive('\n') {
+        chunk.split_inclusive('\n').filter_map(|part| {
             self.partial.push_str(part);
             let text = clean(&self.partial);
             let pending = !part.ends_with('\n');
-            if pending && !text.ends_with([':', '?', '>']) { continue; }
+            if pending && !text.ends_with([':', '?', '>']) { return None; }
             self.partial.clear();
-            if text.is_empty() { continue; }
-            let update = if pending || (self.url_sent && text.ends_with("press Enter:")) {
+            if text.is_empty() { return None; }
+            Some(if pending || (self.url_sent && text.ends_with("press Enter:")) {
                 LoginUpdate::Prompt { message: text, placeholder: None }
             } else if !self.url_sent && let Some(url) = first_url(&text) {
                 self.url_sent = true;
@@ -74,20 +73,16 @@ impl LoginOutput {
             } else {
                 self.last = Some(text.clone());
                 LoginUpdate::Progress(text)
-            };
-            updates.push(update);
-        }
-        updates
+            })
+        }).collect()
     }
 
     fn exit(self, status: std::process::ExitStatus) -> LoginUpdate {
-        match status.code() {
-            Some(0) => LoginUpdate::Succeeded { account: None },
-            Some(code) => LoginUpdate::Failed(match self.last {
-                Some(line) => format!("login exited with code {code}: {line}"),
-                None => format!("login exited with code {code}"),
-            }),
-            None => LoginUpdate::Failed("login was stopped".to_owned()),
+        match (status.code(), self.last) {
+            (Some(0), _) => LoginUpdate::Succeeded { account: None },
+            (Some(code), Some(line)) => LoginUpdate::Failed(format!("login exited with code {code}: {line}")),
+            (Some(code), None) => LoginUpdate::Failed(format!("login exited with code {code}")),
+            (None, _) => LoginUpdate::Failed("login was stopped".to_owned()),
         }
     }
 }

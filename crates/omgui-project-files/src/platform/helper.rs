@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub use super::{inspect, search};
-use super::{Root, operations, sandbox};
+use super::{Root, operations};
 use crate::{UNAVAILABLE, valid_path, valid_search_query};
 
 #[derive(Serialize, Deserialize)]
@@ -27,9 +27,7 @@ pub(super) fn ask<T: DeserializeOwned>(request: &Request) -> Option<String> {
     let written = child.stdin.take()?.write_all(&input);
     let output = child.wait_with_output().ok()?;
     written.ok()?;
-    if !output.status.success() {
-        return None;
-    }
+    output.status.success().then_some(())?;
     let response = String::from_utf8(output.stdout).ok()?;
     serde_json::from_str::<T>(&response).ok()?;
     Some(response)
@@ -45,7 +43,7 @@ pub fn serve() -> io::Result<()> {
     let Ok(root) = Root::open(path) else {
         return io::stdout().write_all(UNAVAILABLE.as_bytes());
     };
-    sandbox::confine(&root.canonical_path()?)?;
+    root.confine()?;
     let response = match request {
         Request::Inspect { segments, read, .. } => operations::inspect_root(&root, &segments, read),
         Request::Search { query, .. } => operations::search_root(&root, &query),

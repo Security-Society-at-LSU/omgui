@@ -21,7 +21,7 @@ pub fn validate_session_id(id: &str) -> Result<()> {
     ((1..=128).contains(&id.len())
         && !id.starts_with('.')
         && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        && platform::valid_suffix(id))
+        && (platform::ALLOW_TRAILING_DOT || !id.ends_with('.')))
         .then_some(())
         .ok_or_else(|| Error::new(Status::InvalidArg, "Invalid local session id"))
 }
