@@ -4,14 +4,14 @@ use omgui_project_files::{inspect, search};
 
 #[napi]
 async fn project_files(root: String, segments: Vec<String>, read: bool) -> Result<String> {
-    tokio::task::spawn_blocking(move || inspect(root.as_ref(), &segments, read)).await
+    tokio::task::spawn_blocking(move || inspect(root.into(), segments, read)).await
         .map_err(|_| Error::from_reason("Could not inspect project files"))?
         .ok_or_else(|| Error::from_reason("Invalid project file path"))
 }
 
 #[napi]
 async fn search_project_files(root: String, query: String) -> Result<String> {
-    tokio::task::spawn_blocking(move || search(root.as_ref(), &query)).await
+    tokio::task::spawn_blocking(move || search(root.into(), query)).await
         .map_err(|_| Error::from_reason("Could not search project files"))?
         .ok_or_else(|| Error::from_reason("Invalid project file search query"))
 }

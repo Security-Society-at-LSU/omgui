@@ -69,8 +69,8 @@ impl DiffProjectRoot {
 
     #[napi]
     pub fn list(&self, segments: Vec<String>, limit: u32) -> Result<Vec<DiffProjectEntry>> {
-        let entries = self.confined(|root| root.diff_entries(&segments, limit as usize))?.unwrap_or_default();
-        Ok(entries.into_iter().map(|(name, directory, link)| DiffProjectEntry { name, directory, link }).collect())
+        let entry = |name, directory, link| DiffProjectEntry { name, directory, link };
+        Ok(self.confined(|root| root.diff_entries(&segments, limit as usize, entry))?.unwrap_or_default())
     }
 
     #[napi]

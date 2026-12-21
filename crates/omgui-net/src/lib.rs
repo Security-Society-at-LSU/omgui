@@ -240,12 +240,9 @@ impl std::fmt::Debug for NetdSlot {
 impl NetdSlot {
     pub async fn get_or_spawn(&self, signer: Arc<dyn TlsVerifySigner>) -> Result<Arc<NetdClient>> {
         let _gate = self.0.gate.lock().await;
-        if let Some(client) = self.0.state.locked().as_ref() {
-            match (client.is_running(), client.0.pubkey == signer.public_key()) {
-                (true, true) => return Ok(client.clone()),
-                (true, false) => return fail(Errc::InvalidArgument, "running netd client serves a different public key"),
-                _ => {}
-            }
+        if let Some(client) = self.0.state.locked().as_ref().filter(|client| client.is_running()) {
+            ensure!(client.0.pubkey == signer.public_key(), Errc::InvalidArgument, "running netd client serves a different public key");
+            return Ok(client.clone());
         }
         let exe = find_netd().ok_or_else(|| err(Errc::NotFound, "omgui-netd executable not found"))?;
         let client = NetdClient::spawn(&exe, signer).await?;

@@ -33,7 +33,7 @@ impl Framing for Frames {
         result.unwrap_or_default()
     }
 
-    fn classify(&self, msg: Json) -> Option<Incoming> {
+    fn classify(&self, msg: Json, _: &dyn Fn(&str) -> bool) -> Option<Incoming> {
         if msg["type"] != "response" {
             return Some(Incoming::Notification { method: String::new(), params: msg });
         }

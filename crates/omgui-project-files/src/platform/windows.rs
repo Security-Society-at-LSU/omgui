@@ -75,14 +75,14 @@ impl Root {
                 return Ok(false);
             }
             if let Some(name) = name.filter(|_| !redirect) {
-                listing.add(&name, if directory { EntryKind::Directory } else { EntryKind::File });
+                listing.add(name, if directory { EntryKind::Directory } else { EntryKind::File });
             }
             Ok(true)
         })?;
         Ok(listing.sorted())
     }
 
-    pub fn diff_entries(&self, segments: &[String], limit: usize) -> io::Result<Vec<(String, bool, bool)>> {
+    pub fn diff_entries<T>(&self, segments: &[String], limit: usize, entry: impl Fn(String, bool, bool) -> T) -> io::Result<Vec<T>> {
         let mut entries = Vec::new();
         enumerate(self.open_relative(segments, true)?, |name, directory, redirect| {
             let name = name.ok_or(InvalidData)?;
@@ -93,7 +93,7 @@ impl Root {
                 return Err(io::Error::other("This project exceeds the diff viewer’s traversal limit."));
             }
             require(valid_segment(&name) && !name.ends_with([' ', '.']), InvalidInput)?;
-            entries.push((name, directory, redirect));
+            entries.push(entry(name, directory, redirect));
             Ok(true)
         })?;
         Ok(entries)

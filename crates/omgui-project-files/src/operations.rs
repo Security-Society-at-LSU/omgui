@@ -32,10 +32,10 @@ fn rank(path: &str, query: &str) -> Option<u8> {
     }
 }
 
-fn skip_directory(name: &str, path: &str, scope: Option<&str>) -> bool {
+fn skip_directory(name: &str, depth: usize, scope: Option<&str>) -> bool {
     matches!(name, ".git" | ".hg" | ".svn" | "node_modules" | ".venv" | "__pycache__")
-        || path == "target"
-        || scope.is_some_and(|folder| folder.split('/').zip(path.to_lowercase().split('/')).any(|(a, b)| a != b))
+        || (depth == 0 && name == "target")
+        || scope.and_then(|folder| folder.split('/').nth(depth)).is_some_and(|part| part != name.to_lowercase())
 }
 
 pub(super) fn search_root(root: &Root, query: &str) -> String {
@@ -64,7 +64,7 @@ pub(super) fn search_root(root: &Root, query: &str) -> String {
             path.truncate(prefix_len);
             path.push_str(&name);
             let directory = kind == EntryKind::Directory;
-            if directory && skip_directory(&name, &path, scope) {
+            if directory && skip_directory(&name, segments.len(), scope) {
                 continue;
             }
             let at_directory_limit = directories_left == 0 || segments.len() == MAX_SEARCH_DEPTH;

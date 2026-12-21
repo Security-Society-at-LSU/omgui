@@ -69,9 +69,9 @@ impl Listing {
         true
     }
 
-    fn add(&mut self, name: &str, kind: EntryKind) {
-        if valid_segment(name) {
-            self.entries.push(Entry { name: name.to_owned(), kind });
+    fn add(&mut self, name: impl AsRef<str> + Into<String>, kind: EntryKind) {
+        if valid_segment(name.as_ref()) {
+            self.entries.push(Entry { name: name.into(), kind });
         }
     }
 

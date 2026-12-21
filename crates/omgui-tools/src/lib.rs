@@ -31,11 +31,10 @@ where
     ToolSpec { name, description: description.into(), input_schema, read_only: false, destructive: false, run }
 }
 
-pub async fn call(tools: &[ToolSpec], ctx: CallCtx, name: &str, mut args: Json) -> Result<ToolOutput> {
+pub async fn call(tools: &[ToolSpec], ctx: CallCtx, name: &str, args: Json) -> Result<ToolOutput> {
     let Some(tool) = tools.iter().find(|t| t.name == name) else { return fail(Errc::NotFound, format!("unknown tool `{name}`")) };
-    if args.is_null() || args.as_str().is_some_and(|s| s.trim().is_empty()) {
-        args = serde_json::json!({});
-    }
+    let empty = args.is_null() || args.as_str().is_some_and(|s| s.trim().is_empty());
+    let args = if empty { Json::Object(Default::default()) } else { args };
     (tool.run)(ctx, args).await
 }
 

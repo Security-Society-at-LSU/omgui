@@ -73,10 +73,8 @@ pub async fn probe_cli(exe: &Path, args: &[&str], timeout: Duration) -> io::Resu
     match tokio::time::timeout(timeout, output(&mut command)).await {
         Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, format!("`{shown}` didn't answer {}", args.join(" ")))),
         Ok(Err(err)) => Err(io::Error::new(err.kind(), format!("`{shown}` didn't run: {err}"))),
-        Ok(Ok(out)) if !out.status.success() => {
-            Err(io::Error::other(format!("`{shown} {}` failed ({}): {}", args.join(" "), out.status, first_stderr(&out.stderr))))
-        }
-        Ok(Ok(out)) => Ok(String::from_utf8_lossy_owned(out.stdout)),
+        Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy_owned(out.stdout)),
+        Ok(Ok(out)) => Err(io::Error::other(format!("`{shown} {}` failed ({}): {}", args.join(" "), out.status, first_stderr(&out.stderr)))),
     }
 }
 
@@ -121,9 +119,7 @@ impl StderrTail {
         let (ring, tail) = watch::channel(VecDeque::new());
         let _ = std::thread::Builder::new().name("stderr-tail".into()).spawn(move || {
             use std::io::BufRead;
-            for line in std::io::BufReader::new(r).split(b'\n').map_while(io::Result::ok) {
-                push(&ring, &line, lines);
-            }
+            std::io::BufReader::new(r).split(b'\n').map_while(io::Result::ok).for_each(|line| push(&ring, &line, lines));
         });
         Self(tail)
     }

@@ -110,7 +110,7 @@ struct Shared<M: 'static> {
     mapper: Mutex<M>,
     sink: Arc<dyn PatchSink>,
     state: watch::Sender<SessionState>,
-    writer: Writer<&'static dyn Framing>,
+    writer: Writer,
     closing: AtomicBool,
     guard: Option<Arc<dyn LaunchGuard>>,
     delegation: Arc<Mutex<Option<Delegation>>>,
@@ -208,7 +208,7 @@ impl<M: Send + 'static> Inbound for Shared<M> {
 
 pub struct Engine<M: 'static> {
     shared: Arc<Shared<M>>,
-    link: StdioRpc<&'static dyn Framing>,
+    link: StdioRpc,
 }
 
 impl<M: Send + 'static> Engine<M> {
@@ -216,7 +216,7 @@ impl<M: Send + 'static> Engine<M> {
         Ok(self.link.request(method, params).await?)
     }
 
-    pub fn rpc(&self) -> &StdioRpc<&'static dyn Framing> { &self.link }
+    pub fn rpc(&self) -> &StdioRpc { &self.link }
 
     pub fn send(&self, frame: &Json) -> Result<()> {
         Ok(self.link.send(frame)?)

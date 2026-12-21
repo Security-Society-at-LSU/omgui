@@ -77,11 +77,8 @@ fn watchdog(wait: impl FnOnce() -> WaitResult, killer: Killer, timeout_ms: Optio
 }
 
 fn main() {
-    let root = std::env::args_os().nth(1).map(PathBuf::from);
-    let root = root.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
-    if proto::write_hello(&mut io::stdout().lock()).is_err() {
-        sys::exit(1);
-    }
+    let root = std::env::args_os().nth(1).map(PathBuf::from).or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("/"));
+    proto::write_hello(&mut io::stdout().lock()).unwrap_or_else(|_| sys::exit(1));
     let running = Running::default();
     let (mut stdin, mut buf) = (io::stdin().lock(), Vec::new());
     while let Ok(true) = proto::read_frame(&mut stdin, &mut buf) {

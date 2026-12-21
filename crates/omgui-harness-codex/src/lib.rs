@@ -142,9 +142,9 @@ struct Shared {
     mapper: Mutex<Option<Mapper>>,
     approval: Mutex<permission::Approval>,
     delegated: Option<delegated::Policy>,
-    rpc: OnceLock<Weak<StdioRpc<JsonRpc2>>>,
+    rpc: OnceLock<Weak<StdioRpc>>,
     sink: Arc<dyn PatchSink>,
-    writer: Writer<JsonRpc2>,
+    writer: Writer,
     state: watch::Sender<SessionState>,
     session_id: String,
     host_tools: Arc<[ToolSpec]>,
@@ -270,7 +270,7 @@ struct TurnSettings {
 
 struct CodexSession {
     shared: Arc<Shared>,
-    rpc: Arc<StdioRpc<JsonRpc2>>,
+    rpc: Arc<StdioRpc>,
     thread_id: Arc<str>,
     settings: Mutex<TurnSettings>,
 }

@@ -17,7 +17,7 @@ impl Framing for TestFraming {
     fn response(&self, id: Json, _: &str, result: Result<Json>) -> Json {
         json!({ "id": id, "result": result.unwrap() })
     }
-    fn classify(&self, msg: Json) -> Option<Incoming> {
+    fn classify(&self, msg: Json, _: &dyn Fn(&str) -> bool) -> Option<Incoming> {
         if msg.is_number() {
             return Some(Incoming::Notification { method: "test".to_owned(), params: msg });
         }
@@ -58,8 +58,7 @@ fn failed_writes_release_output_before_reporting_exit() {
     };
 
     for sender_present in [false, true] {
-        let (out, frames) = mpsc::unbounded_channel();
-        let core = Arc::new(Core { framing: TestFraming, out: Mutex::new(Some(out)), state: Mutex::default() });
+        let (core, frames) = Core::channel(TestFraming);
         let mut pending = std::pin::pin!(core.begin_request_as(json!("pending"), "test", Json::Null).unwrap());
         let wake = Arc::new(WakeFlag::default());
         let waker = Waker::from(wake.clone());
@@ -89,9 +88,9 @@ fn failed_writes_release_output_before_reporting_exit() {
 
 #[tokio::test(start_paused = true)]
 async fn timed_out_and_aborted_requests_release_their_slots() {
-    let (out, mut frames) = mpsc::unbounded_channel();
+    let (core, mut frames) = Core::channel(TestFraming);
     let rpc = Arc::new(StdioRpc {
-        core: Arc::new(Core { framing: TestFraming, out: Mutex::new(Some(out)), state: Mutex::default() }),
+        core,
         next: AtomicU64::new(0), kill: watch::channel(()).0,
     });
     let inbound: Arc<dyn Inbound> = Arc::new(TestInbound);
@@ -120,10 +119,10 @@ async fn timed_out_and_aborted_requests_release_their_slots() {
         tokio::spawn(async move { rpc.request_as(json!("current"), "test", Json::Null).await })
     };
     assert!(frames.recv().await.is_some());
-    rpc.core.dispatch(br#"{"id":"old","result":null}"#, &inbound, Core::CLASSIFY).await;
-    rpc.core.dispatch(br#"{"id":"cancelled","result":null}"#, &inbound, Core::CLASSIFY).await;
+    rpc.core.dispatch(br#"{"id":"old","result":null}"#, &inbound).await;
+    rpc.core.dispatch(br#"{"id":"cancelled","result":null}"#, &inbound).await;
     assert!(!request.is_finished());
-    rpc.core.dispatch(br#"{"id":"current","result":"ok"}"#, &inbound, Core::CLASSIFY).await;
+    rpc.core.dispatch(br#"{"id":"current","result":"ok"}"#, &inbound).await;
     assert_eq!(request.await.unwrap().unwrap(), "ok");
     assert!(rpc.core.state.locked().pending.is_empty());
 }
@@ -221,8 +220,7 @@ async fn duplicate_live_host_calls_keep_the_original_owner() {
         async fn on_closed(&self, _: Option<ExitStatus>, _: &str) {}
     }
 
-    let (out, mut frames) = mpsc::unbounded_channel();
-    let core = Arc::new(Core { framing: TestFraming, out: Mutex::new(Some(out)), state: Mutex::default() });
+    let (core, mut frames) = Core::channel(TestFraming);
     let (started, mut active) = mpsc::unbounded_channel();
     let inbound: Arc<dyn Inbound> = Arc::new(Calls(started));
     core.serve(json!("same"), "host_tool_call".into(), json!("original"), inbound.clone());
@@ -295,7 +293,7 @@ impl Framing for PausedReply {
         TestFraming.response(id, method, result)
     }
 
-    fn classify(&self, mut msg: Json) -> Option<Incoming> {
+    fn classify(&self, mut msg: Json, _: &dyn Fn(&str) -> bool) -> Option<Incoming> {
         if let Some(method) = msg["method"].as_str().map(str::to_owned) {
             return Some(Incoming::Request { id: msg["id"].take(), method, params: msg["params"].take() });
         }
@@ -358,8 +356,7 @@ async fn requests_during_stderr_drain_receive_final_exit_diagnostics() {
     };
 
     tokio::time::timeout(Duration::from_secs(3), async {
-        let (out, mut lines) = mpsc::unbounded_channel::<Vec<u8>>();
-        let core = Arc::new(Core { framing: TestFraming, out: Mutex::new(Some(out)), state: Mutex::default() });
+        let (core, mut lines) = Core::channel(TestFraming);
         let (mut stdin, mut peer) = tokio::io::duplex(1);
         let (exiting, exited) = oneshot::channel();
         let (draining, drain_started) = oneshot::channel();

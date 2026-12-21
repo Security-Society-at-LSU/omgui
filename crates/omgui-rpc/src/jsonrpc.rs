@@ -46,7 +46,7 @@ impl Framing for JsonRpc2 {
         self.frame(frame)
     }
 
-    fn classify(&self, mut msg: Json) -> Option<Incoming> {
+    fn classify(&self, mut msg: Json, _: &dyn Fn(&str) -> bool) -> Option<Incoming> {
         let msg = msg.as_object_mut()?;
         let id = msg.remove("id").filter(|id| !id.is_null());
         let params = msg.remove("params").unwrap_or_default();

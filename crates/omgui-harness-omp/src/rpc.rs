@@ -653,7 +653,7 @@ pub(crate) fn host_tool_result(id: &Value, output: ToolOutput) -> Value {
 }
 
 struct Inner {
-    rpc: StdioRpc<OmpFrames>,
+    rpc: StdioRpc,
     ready: Ready,
     audio: broadcast::Sender<AudioEvent>,
     resume_hold: Option<Arc<AtomicBool>>,
@@ -700,7 +700,7 @@ impl RpcClient {
         };
         let owner = if opts.ctx.session_id.is_empty() { Owner::Job("OMP RPC".into()) } else { Owner::Session(opts.ctx.session_id.clone()) };
         let command = track_tokio(command, owner).map_err(|error| fail("spawn", RpcError::Io(error)))?;
-        let rpc = StdioRpc::spawn_with_classifier(command, OmpFrames::default(), Arc::new(inbound), OmpFrames::classify_with_pending, keep_stderr)
+        let (rpc, _) = StdioRpc::spawn_filtered(command, OmpFrames::default(), |_| Arc::new(inbound), keep_stderr)
             .map_err(|error| fail("spawn", error))?;
         let ready = match tokio::time::timeout(opts.ready_timeout, async {
             tokio::select! {
@@ -914,18 +914,12 @@ impl Framing for OmpFrames {
         })
     }
 
-    fn classify(&self, msg: Value) -> Option<rpc::Incoming> {
-        self.classify_with_pending(msg, &|_| false)
-    }
-}
-
-impl OmpFrames {
-    fn classify_with_pending(&self, msg: Value, is_pending: &dyn Fn(&str) -> bool) -> Option<rpc::Incoming> {
+    fn classify(&self, msg: Value, is_pending: &dyn Fn(&str) -> bool) -> Option<rpc::Incoming> {
         let kind = msg["type"].as_str().unwrap_or_default().to_owned();
         if kind == "rpc_chunk" {
             let pushed = self.0.locked().push(&msg).and_then(|bytes| bytes.map(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string())).transpose());
             return match pushed {
-                Ok(Some(frame)) if frame["type"] != "rpc_chunk" => self.classify_with_pending(frame, is_pending),
+                Ok(Some(frame)) if frame["type"] != "rpc_chunk" => self.classify(frame, is_pending),
                 Ok(Some(_)) => {
                     tracing::warn!("a reassembled frame was itself a chunk");
                     None

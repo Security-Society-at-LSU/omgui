@@ -37,10 +37,9 @@ pub fn data_dir(app: &str) -> Option<PathBuf> {
 
 pub fn migrate_data_dir(base: &Path, old: &str, new: &str) -> std::io::Result<bool> {
     let (from, to) = (base.join(old), base.join(new));
-    if to.exists() || !from.exists() {
-        return Ok(false);
-    }
-    std::fs::rename(from, to).map(|()| true)
+    let migrate = !to.exists() && from.exists();
+    if migrate { fs::rename(from, to)?; }
+    Ok(migrate)
 }
 
 fn env_dir(key: &str) -> Option<PathBuf> { std::env::var_os(key).map(PathBuf::from).filter(|path| path.is_absolute()) }

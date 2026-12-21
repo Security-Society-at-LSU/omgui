@@ -53,8 +53,7 @@ pub fn write_atomic_checked(path: &Path, bytes: &[u8], mode: Option<u32>, before
             }
         }
         if staging != dir { before_commit()?; }
-        tmp.persist(target)?;
-        Ok(())
+        tmp.persist(target).map(drop).map_err(Into::into)
     };
     commit().inspect_err(|_| {
         for parent in created.into_iter().rev() { let _ = fs::remove_dir(parent); }
@@ -67,8 +66,7 @@ pub fn write_json_atomic<T: serde::Serialize>(path: &Path, v: &T) -> Result<()> 
 }
 
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    let Some(b) = read_optional(path).context(path.display())? else { return Ok(None) };
-    serde_json::from_slice(&b).map(Some).context(path.display())
+    read_optional(path).context(path.display())?.as_deref().map(serde_json::from_slice).transpose().context(path.display())
 }
 
 pub fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> { optional(fs::read(path)) }
@@ -125,27 +123,20 @@ fn rejecting_atomic_commit_preserves_the_target_and_leaves_no_staging_file() {
     let target = dir.path().join("target");
     fs::write(&target, b"original").unwrap();
 
-    let err = write_atomic_checked(&target, b"replacement", None, || {
-        Err(io::ErrorKind::PermissionDenied.into())
-    }).unwrap_err();
-
+    let denied = || Err(io::ErrorKind::PermissionDenied.into());
+    let err = write_atomic_checked(&target, b"replacement", None, denied).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(fs::read(&target).unwrap(), b"original");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 
     let parent = dir.path().join("new");
     let new_target = parent.join("file");
-    let denied = || Err(io::ErrorKind::PermissionDenied.into());
-    assert!(write_atomic_checked(&new_target, b"new", None, denied).is_err());
-    assert!(!parent.exists());
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-
-    let lost_during_commit = || {
-        if parent.exists() { Err(io::ErrorKind::PermissionDenied.into()) } else { Ok(()) }
-    };
-    assert!(write_atomic_checked(&new_target, b"new", None, lost_during_commit).is_err());
-    assert!(!parent.exists());
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    for reject_immediately in [true, false] {
+        let check = || if reject_immediately || parent.exists() { denied() } else { Ok(()) };
+        assert_eq!(write_atomic_checked(&new_target, b"new", None, check).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(!parent.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     write_atomic(&new_target, b"new", None).unwrap();
     assert_eq!(fs::read(new_target).unwrap(), b"new");

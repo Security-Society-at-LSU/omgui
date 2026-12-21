@@ -119,7 +119,7 @@ pub trait Framing: Send + Sync + 'static {
     fn request(&self, id: &Json, method: &str, params: Json) -> Json;
     fn notification(&self, method: &str, params: Json) -> Json;
     fn response(&self, id: Json, method: &str, result: Result<Json>) -> Json;
-    fn classify(&self, msg: Json) -> Option<Incoming>;
+    fn classify(&self, msg: Json, is_pending: &dyn Fn(&str) -> bool) -> Option<Incoming>;
     fn trace_frame(&self, _frame: &Json) -> bool { true }
     fn exit_stderr(&self, stderr: String) -> String { stderr }
 }
@@ -128,7 +128,7 @@ impl Framing for &'static dyn Framing {
     fn request(&self, id: &Json, method: &str, params: Json) -> Json { (**self).request(id, method, params) }
     fn notification(&self, method: &str, params: Json) -> Json { (**self).notification(method, params) }
     fn response(&self, id: Json, method: &str, result: Result<Json>) -> Json { (**self).response(id, method, result) }
-    fn classify(&self, msg: Json) -> Option<Incoming> { (**self).classify(msg) }
+    fn classify(&self, msg: Json, is_pending: &dyn Fn(&str) -> bool) -> Option<Incoming> { (**self).classify(msg, is_pending) }
     fn trace_frame(&self, frame: &Json) -> bool { (**self).trace_frame(frame) }
     fn exit_stderr(&self, stderr: String) -> String { (**self).exit_stderr(stderr) }
 }
@@ -198,18 +198,20 @@ struct State {
     draining: bool,
 }
 
-struct Core<F> {
-    framing: F,
+struct Core<F: ?Sized = dyn Framing> {
     out: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
     state: Mutex<State>,
+    framing: F,
 }
 
 const FRAMES: &str = "omgui_harness::frames";
 
-type Classifier<F> = fn(&F, Json, &dyn Fn(&str) -> bool) -> Option<Incoming>;
-
-impl<F: Framing> Core<F> {
-    const CLASSIFY: Classifier<F> = |framing, msg, _| framing.classify(msg);
+impl Core {
+    fn channel(framing: impl Framing) -> (Arc<Self>, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let (out, lines) = mpsc::unbounded_channel();
+        let core = Arc::new(Core { framing, out: Mutex::new(Some(out)), state: Mutex::default() });
+        (core, lines)
+    }
 
     fn send(&self, frame: &Json, trace: bool) -> Result<()> {
         self.enqueue(self.encode(frame, trace)?, || Err(self.gone()))
@@ -229,7 +231,7 @@ impl<F: Framing> Core<F> {
         if sent { Ok(()) } else { on_closed() }
     }
 
-    fn begin_request_as(self: &Arc<Self>, id: Json, method: &str, params: Json) -> Result<impl Future<Output = Result<Json>> + use<F>> {
+    fn begin_request_as(self: &Arc<Self>, id: Json, method: &str, params: Json) -> Result<impl Future<Output = Result<Json>> + use<>> {
         let key = id_key(&id);
         let (tx, rx) = oneshot::channel();
         let mut state = self.state.locked();
@@ -264,7 +266,7 @@ impl<F: Framing> Core<F> {
         self.state.locked().exit.as_deref().map_or(RpcError::Closed, Exit::error)
     }
 
-    async fn dispatch<I: Inbound + ?Sized>(self: &Arc<Self>, line: &[u8], inbound: &Arc<I>, classify: Classifier<F>) {
+    async fn dispatch<I: Inbound + ?Sized>(self: &Arc<Self>, line: &[u8], inbound: &Arc<I>) {
         let line = line.trim_ascii();
         if line.is_empty() {
             return;
@@ -276,7 +278,7 @@ impl<F: Framing> Core<F> {
         if self.framing.trace_frame(&msg) {
             tracing::trace!(target: FRAMES, frame = %String::from_utf8_lossy(line), "from harness");
         }
-        let Some(incoming) = classify(&self.framing, msg, &|id| self.state.locked().pending.contains_key(id)) else { return };
+        let Some(incoming) = self.framing.classify(msg, &|id| self.state.locked().pending.contains_key(id)) else { return };
         match incoming {
             Incoming::Response { id, result } => {
                 inbound.on_response(&id, &result).await;
@@ -338,14 +340,14 @@ impl<F: Framing> Core<F> {
     }
 }
 
-pub struct StdioRpc<F: Framing> {
-    core: Arc<Core<F>>,
+pub struct StdioRpc {
+    core: Arc<Core>,
     next: AtomicU64,
     kill: watch::Sender<()>,
 }
 
-async fn finish_transport<F: Framing, C: Future<Output = ExitCause>>(
-    core: &Core<F>,
+async fn finish_transport<C: Future<Output = ExitCause>>(
+    core: &Core,
     writer: impl Future<Output = ()>,
     status: impl Future<Output = (Option<ExitStatus>, Option<String>, C)>,
     stderr: impl Future<Output = String>,
@@ -407,30 +409,22 @@ async fn wait_for_exit(
     (status, failure)
 }
 
-impl<F: Framing> StdioRpc<F> {
-    pub fn spawn(cmd: impl Into<omgui_workload::Tracked>, framing: F, inbound: Arc<dyn Inbound>) -> Result<Self> {
-        Self::spawn_with_classifier(cmd, framing, inbound, Core::CLASSIFY, |_| true)
+impl StdioRpc {
+    pub fn spawn(cmd: impl Into<omgui_workload::Tracked>, framing: impl Framing, inbound: Arc<dyn Inbound>) -> Result<Self> {
+        Self::spawn_bound(cmd, framing, |_| inbound).map(|(rpc, _)| rpc)
     }
 
-    pub fn spawn_bound<I: Inbound>(cmd: impl Into<omgui_workload::Tracked>, framing: F, bind: impl FnOnce(Writer<F>) -> Arc<I>) -> Result<(Self, Arc<I>)> {
-        Self::start(cmd, framing, bind, Core::CLASSIFY, |_| true)
+    pub fn spawn_bound<I: Inbound + ?Sized>(cmd: impl Into<omgui_workload::Tracked>, framing: impl Framing, bind: impl FnOnce(Writer) -> Arc<I>) -> Result<(Self, Arc<I>)> {
+        Self::spawn_filtered(cmd, framing, bind, |_| true)
     }
 
-    pub fn spawn_with_classifier(
-        cmd: impl Into<omgui_workload::Tracked>, framing: F, inbound: Arc<dyn Inbound>, classify: Classifier<F>,
-        keep_stderr: impl FnMut(&[u8]) -> bool + Send + 'static,
-    ) -> Result<Self> {
-        Self::start(cmd, framing, |_| inbound, classify, keep_stderr).map(|(rpc, _)| rpc)
-    }
-
-    fn start<I: Inbound + ?Sized>(
-        cmd: impl Into<omgui_workload::Tracked>, framing: F, bind: impl FnOnce(Writer<F>) -> Arc<I>, classify: Classifier<F>,
+    pub fn spawn_filtered<I: Inbound + ?Sized>(
+        cmd: impl Into<omgui_workload::Tracked>, framing: impl Framing, bind: impl FnOnce(Writer) -> Arc<I>,
         keep_stderr: impl FnMut(&[u8]) -> bool + Send + 'static,
     ) -> Result<(Self, Arc<I>)> {
         let proc::Piped { mut child, mut stdin, stdout, stderr } = proc::spawn_piped_filtered(cmd.into(), keep_stderr)?;
-        let (out, mut lines) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (core, mut lines) = Core::channel(framing);
         let (stdin_failed, stdin_failure) = oneshot::channel();
-        let core = Arc::new(Core { framing, out: Mutex::new(Some(out)), state: Mutex::default() });
         let (kill, mut kill_rx) = watch::channel(());
         let rpc = Self { core: core.clone(), next: AtomicU64::new(1), kill };
         let bound = bind(Writer(Arc::downgrade(&core)));
@@ -454,7 +448,7 @@ impl<F: Framing> StdioRpc<F> {
                         match stdout.read_until(b'\n', &mut line).await {
                             Ok(0) => return None,
                             Err(error) => return Some(format!("reading the harness output failed ({:?})", error.kind())),
-                            Ok(_) => core.dispatch(&line, &inbound, classify).await,
+                            Ok(_) => core.dispatch(&line, &inbound).await,
                         }
                         line.clear();
                     }
@@ -486,7 +480,7 @@ impl<F: Framing> StdioRpc<F> {
         self.begin_request_as(id, method, params)?.await
     }
 
-    pub fn begin_request_as(&self, id: Json, method: &str, params: Json) -> Result<impl Future<Output = Result<Json>> + use<F>> {
+    pub fn begin_request_as(&self, id: Json, method: &str, params: Json) -> Result<impl Future<Output = Result<Json>> + use<>> {
         self.core.begin_request_as(id, method, params)
     }
 
@@ -525,22 +519,23 @@ impl<F: Framing> StdioRpc<F> {
     }
 }
 
-impl<F: Framing> Drop for StdioRpc<F> {
+impl Drop for StdioRpc {
     fn drop(&mut self) {
         self.core.out.locked().take();
     }
 }
 
-#[cfg_attr(any(test, feature = "testing"), derive(Default))]
-pub struct Writer<F>(std::sync::Weak<Core<F>>);
+#[derive(Clone)]
+pub struct Writer(std::sync::Weak<Core>);
 
-impl<F> Clone for Writer<F> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
+#[cfg(any(test, feature = "testing"))]
+impl Default for Writer {
+    fn default() -> Self {
+        Self(std::sync::Weak::<Core<&'static dyn Framing>>::new())
     }
 }
 
-impl<F: Framing> Writer<F> {
+impl Writer {
     pub async fn request_as(&self, id: Json, method: &str, params: Json) -> Result<Json> {
         self.0.upgrade().ok_or(RpcError::Closed)?.begin_request_as(id, method, params)?.await
     }

@@ -660,7 +660,7 @@ impl Adapter for ClaudeAdapter {
 }
 
 #[derive(Default)]
-pub(super) struct ClaudeControl {
+struct ClaudeControl {
     auth_started: AtomicBool,
 }
 
@@ -686,7 +686,7 @@ impl Framing for ClaudeControl {
         control_response(id.as_str().unwrap_or_default(), result)
     }
 
-    fn classify(&self, mut msg: Value) -> Option<Incoming> {
+    fn classify(&self, mut msg: Value, _: &dyn Fn(&str) -> bool) -> Option<Incoming> {
         if msg["type"] != "control_response" {
             let method = msg["type"].as_str().unwrap_or_default().to_owned();
             return Some(Incoming::Notification { method, params: msg });
@@ -780,8 +780,8 @@ struct Shared {
     app_gate: Arc<tokio::sync::Mutex<()>>,
     capture_epoch: Mutex<u64>,
     app_permissions: apps::Permissions,
-    writer: Writer<ClaudeControl>,
-    rpc: OnceLock<Weak<StdioRpc<ClaudeControl>>>,
+    writer: Writer,
+    rpc: OnceLock<Weak<StdioRpc>>,
     reset: Mutex<Option<Reset>>,
     delivery: Mutex<Option<PromptReceipt>>,
     mode_switch: tokio::sync::Mutex<()>,
@@ -805,7 +805,7 @@ struct Reset {
 }
 
 impl Shared {
-    fn new(config: SessionConfig, mapper: Mapper, writer: Writer<ClaudeControl>) -> Arc<Self> {
+    fn new(config: SessionConfig, mapper: Mapper, writer: Writer) -> Arc<Self> {
         let state = watch::Sender::new(mapper.state());
         Arc::new_cyclic(|me| Self {
             me: me.clone(), mapper: Mutex::new(mapper), state, apps: watch::Sender::new(Vec::new()), app_gate: Default::default(), capture_epoch: Default::default(), app_permissions: Default::default(), writer, rpc: OnceLock::new(), config,
@@ -1076,7 +1076,7 @@ enum PromptIntent {
 
 struct ClaudeSession {
     shared: Arc<Shared>,
-    rpc: Arc<StdioRpc<ClaudeControl>>,
+    rpc: Arc<StdioRpc>,
     models: Option<Vec<HarnessModel>>,
     changes: tokio::sync::Mutex<()>,
     rename: tokio::sync::Mutex<()>,
@@ -1086,7 +1086,7 @@ struct ClaudeSession {
 async fn watch_activity(
     mut deadline: watch::Receiver<Option<Deadline>>,
     shared: Weak<Shared>,
-    rpc: Weak<StdioRpc<ClaudeControl>>,
+    rpc: Weak<StdioRpc>,
 ) {
     loop {
         let current = *deadline.borrow_and_update();
@@ -1110,7 +1110,7 @@ async fn watch_activity(
 }
 
 impl ClaudeSession {
-    fn new(shared: Arc<Shared>, rpc: Arc<StdioRpc<ClaudeControl>>) -> Self {
+    fn new(shared: Arc<Shared>, rpc: Arc<StdioRpc>) -> Self {
         Self { shared, rpc, models: None, changes: Default::default(), rename: Default::default(), flags: Default::default() }
     }
 

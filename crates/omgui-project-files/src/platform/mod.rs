@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::PathBuf;
 
 use crate::{UNAVAILABLE, valid_path, valid_search_query};
 
@@ -32,24 +32,18 @@ fn require(valid: bool, error: std::io::ErrorKind) -> std::io::Result<()> {
     valid.then_some(()).ok_or_else(|| error.into())
 }
 
-macro_rules! query {
-    ($root:ident, $op:ident($($arg:ident),+), $request:ident, $reply:ident) => {{
-        #[cfg(any(target_os = "linux", windows))]
-        let result = Root::open($root).ok().map(|root| operations::$op(&root, $($arg),+));
-        #[cfg(target_os = "macos")]
-        let result = helper::ask::<crate::$reply>(&helper::Request::$request {
-            root: $root.to_owned(), $($arg: $arg.to_owned()),+
-        });
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        let result = None;
-        result.unwrap_or_else(|| UNAVAILABLE.to_owned())
-    }};
+pub fn inspect(root: PathBuf, segments: Vec<String>, read: bool) -> Option<String> {
+    valid_path(&segments, read).then(|| cfg_select! {
+        any(target_os = "linux", windows) => Root::open(&root).ok().map(|root| operations::inspect_root(&root, &segments, read)),
+        target_os = "macos" => helper::ask::<crate::ProjectFiles>(&helper::Request::Inspect { root, segments, read }),
+        _ => None,
+    }.unwrap_or_else(|| UNAVAILABLE.to_owned()))
 }
 
-pub fn inspect(root: &Path, segments: &[String], read: bool) -> Option<String> {
-    valid_path(segments, read).then(|| query!(root, inspect_root(segments, read), Inspect, ProjectFiles))
-}
-
-pub fn search(root: &Path, query: &str) -> Option<String> {
-    valid_search_query(query).then(|| query!(root, search_root(query), Search, SearchResult))
+pub fn search(root: PathBuf, query: String) -> Option<String> {
+    valid_search_query(&query).then(|| cfg_select! {
+        any(target_os = "linux", windows) => Root::open(&root).ok().map(|root| operations::search_root(&root, &query)),
+        target_os = "macos" => helper::ask::<crate::SearchResult>(&helper::Request::Search { root, query }),
+        _ => None,
+    }.unwrap_or_else(|| UNAVAILABLE.to_owned()))
 }

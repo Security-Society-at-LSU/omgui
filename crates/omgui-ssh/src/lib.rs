@@ -17,9 +17,7 @@ fn scan(file: &Path, base: &Path, depth: usize, out: &mut Vec<String>) {
                 if !out.contains(&word) { out.push(word); }
             }
         } else if depth < 16 && key.eq_ignore_ascii_case("include") {
-            for file in words.flat_map(|word| includes(base, word)) {
-                scan(&file, base, depth + 1, out);
-            }
+            words.flat_map(|word| includes(base, word)).for_each(|file| scan(&file, base, depth + 1, out));
         }
     }
 }
