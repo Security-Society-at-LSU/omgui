@@ -10,7 +10,7 @@ use omgui_core::MemorySink;
 use omgui_core_api::{Dom, Draft, ElementKind, Node, NodeId, SessionMode, attr};
 use omgui_core_api::answer;
 use omgui_harness_claude::{ClaudeAdapter, HOST_SERVER};
-use omgui_harness::testing::{FakeProcess, WatchSink, pending, poll_until, allow_once, assert_startup_error, vote};
+use omgui_harness::testing::{FakeProcess, WatchSink, fixture_dir, fixture_file, fixture_tree, pending, poll_until, allow_once, assert_startup_error, vote};
 use omgui_util_api::error::{Errc, Error};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -69,8 +69,7 @@ impl Files {
 
     fn resume_transcript(&self, native: &str) -> (SessionConfig, std::path::PathBuf) {
         let config = self.config(&[("CLAUDE_CONFIG_DIR", "fixture-config"), ("CLAUDE_CODE_RESUME_INTERRUPTED_TURN", "1")]);
-        let dir = self.dir.path().join("fixture-config/projects/another-project");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = fixture_tree(self.dir.path().join("fixture-config/projects/another-project"));
         (config, dir.join(format!("{native}.jsonl")))
     }
 
@@ -657,8 +656,7 @@ async fn launch_recovery(checkpoint: &VerifiedRewindCheckpoint, prefix: &Dom, co
 #[tokio::test]
 async fn unsent_claude_recovery_fork_reopens_at_the_bound_checkpoint_and_keeps_its_own_native_session() {
     let files = Files::new();
-    let transcripts = files.dir.path().join("transcripts");
-    std::fs::create_dir(&transcripts).unwrap();
+    let transcripts = fixture_dir(files.dir.path().join("transcripts"));
     let path = transcripts.display().to_string();
     let env = [("RECOVERY_TRANSCRIPTS", path.as_str())];
     let adapter = claude();
@@ -946,8 +944,7 @@ async fn ordinary_fork_reopens_before_its_first_native_receipt() {
 #[tokio::test]
 async fn gateway_version_requirement_names_the_endpoint_during_startup_and_turns() {
     let (files, config) = Files::setup(&[("CLAUDE_CONFIG_DIR", "claude-config"), ("ANTHROPIC_BASE_URL", "https://api.anthropic.com")]);
-    let settings_dir = files.dir.path().join("claude-config");
-    std::fs::create_dir(&settings_dir).unwrap();
+    let settings_dir = fixture_dir(files.dir.path().join("claude-config"));
     std::fs::write(
         settings_dir.join("settings.json"),
         r#"{"env":{"ANTHROPIC_BASE_URL":"https://example-user:secret@gateway.example.org:9443/api?key=hidden"}}"#,
@@ -1019,8 +1016,7 @@ async fn resume_audits_native_history_without_rewriting_it_or_replaying_a_failed
         resumed.shutdown().await.unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), transcript);
     }
-    let ambiguous = dir.parent().unwrap().join("second-copy");
-    std::fs::create_dir_all(&ambiguous).unwrap();
+    let ambiguous = fixture_tree(dir.parent().unwrap().join("second-copy"));
     let interrupted = format!("{known}\n{stop}\n");
     for location in [&path, &ambiguous.join(format!("{SESSION}.jsonl"))] { std::fs::write(location, &interrupted).unwrap(); }
     let (resumed_sink, resumed) = Resume.open(&claude(), config, &dom).await;
@@ -1055,8 +1051,7 @@ async fn claude_steer_detaches_only_the_foreground_agent_and_survives_the_previo
     sink.until("foreground tasks", |dom| nodes(dom, ElementKind::Job).count() == 2).await;
     assert_eq!(session.state(), SessionState::Running);
     let steer_text = "queue steer fixture [Image #1]";
-    let image = files.dir.path().join("steer.png");
-    std::fs::write(&image, b"\x89PNG\r\n\x1a\nsteer").unwrap();
+    let image = fixture_file(files.dir.path().join("steer.png"), b"\x89PNG\r\n\x1a\nsteer");
     let mut input = prompt(steer_text);
     input.attachments.push(omgui_harness_api::Attachment { path: image.clone(), mime: Some("image/png".into()) });
     input.editor_files.images.insert(1, image.clone());
@@ -1163,10 +1158,8 @@ async fn shell_tail_streams_live_text_and_drains_the_last_line() {
     let (files, mut config) = Files::setup(&[]);
     let temp = files.dir.path().join("native-temp");
     let uid = files.dir.path().metadata().unwrap().uid();
-    let tasks = temp.join(format!("claude-{uid}")).join("native-project-slug").join("11111111-2222-4333-8444-555555555555").join("tasks");
-    std::fs::create_dir_all(&tasks).unwrap();
-    let output = tasks.join("shell-live.output");
-    std::fs::write(&output, "first line\n").unwrap();
+    let tasks = fixture_tree(temp.join(format!("claude-{uid}")).join("native-project-slug").join("11111111-2222-4333-8444-555555555555").join("tasks"));
+    let output = fixture_file(tasks.join("shell-live.output"), "first line\n");
     config.env.insert("CLAUDE_CODE_TMPDIR".into(), temp.to_string_lossy().into_owned());
     config.env.insert("SHELL_TASK_OUTPUT".into(), output.to_string_lossy().into_owned());
     let (sink, session) = start(config).await;
@@ -1184,11 +1177,9 @@ async fn shell_tail_streams_live_text_and_drains_the_last_line() {
 async fn workflow_members_open_read_only_transcripts_and_coordinator_stop_is_confirmed() {
     let (files, config) = Files::setup(&[("CLAUDE_CONFIG_DIR", "claude-config")]);
     let subagents = config.cwd.join("claude-config/projects/hashed-project/11111111-2222-4333-8444-555555555555/subagents");
-    let canonical_project = config.cwd.join("claude-config/projects").join(project_slug(&config));
-    std::fs::create_dir_all(&canonical_project).unwrap();
+    let canonical_project = fixture_tree(config.cwd.join("claude-config/projects").join(project_slug(&config)));
     std::fs::write(canonical_project.join("11111111-2222-4333-8444-555555555555.jsonl"), "").unwrap();
-    let members = subagents.join("workflows").join("run-demo");
-    std::fs::create_dir_all(&members).unwrap();
+    let members = fixture_tree(subagents.join("workflows").join("run-demo"));
     let fixture = include_str!("../../omgui-harness/fixtures/claude/native/11111111-2222-4333-8444-555555555555/subagents/agent-sub-7.jsonl");
     std::fs::write(members.join("agent-agent_read.jsonl"), fixture).unwrap();
     std::fs::write(subagents.join("agent-record.meta.json"), r#"{"toolUseId":"other-tool"}"#).unwrap();

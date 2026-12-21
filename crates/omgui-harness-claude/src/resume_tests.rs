@@ -8,8 +8,7 @@ async fn configured_root_alias_allows_unique_native_project_and_skips_linked_pro
     let cwd = temp.path().canonicalize().unwrap();
     let mut config = SessionConfig { cwd: cwd.clone(), ..Default::default() };
     config.env.insert("CLAUDE_CONFIG_DIR".into(), "alias".into());
-    let projects = cwd.join("relocated-projects");
-    std::fs::create_dir(&projects).unwrap();
+    let projects = omgui_harness::testing::fixture_dir(cwd.join("relocated-projects"));
     std::fs::create_dir(cwd.join("config")).unwrap();
     symlink(&projects, cwd.join("config/projects")).unwrap();
     symlink(cwd.join("config"), cwd.join("alias")).unwrap();
@@ -30,8 +29,7 @@ async fn configured_root_alias_allows_unique_native_project_and_skips_linked_pro
 
 #[tokio::test]
 async fn resume_audit_accepts_a_line_at_the_read_boundary_and_skips_a_partial_append() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("transcript.jsonl");
+    let (_dir, path) = omgui_harness::testing::temporary_path("transcript.jsonl");
     let earlier = b"{\"type\":\"summary\"}\n";
     let recent = b"{\"type\":\"user\",\"uuid\":\"known\",\"message\":{\"content\":\"hi\"}}\n\
                        {\"type\":\"assistant\",\"uuid\":\"extra\",\"message\":{\"content\":\"reply\"}}\n";

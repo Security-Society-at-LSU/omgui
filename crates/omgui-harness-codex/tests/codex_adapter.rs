@@ -3,14 +3,14 @@ use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
 #[cfg(any(target_os = "linux", windows))]
 use omgui_harness_runtime::LevelStatus;
 #[cfg(any(target_os = "linux", windows))]
-use omgui_harness::testing::delegated;
+use omgui_harness::testing::{delegated, fixture_dir, fixture_file};
 use omgui_harness_api::Prompt;
 use omgui_account_api::{McpServerSpec, McpTransport};
 use omgui_core::MemorySink;
 use omgui_core_api::{ElementKind, attr};
 use omgui_core_api::answer;
 use omgui_harness_codex::CodexAdapter;
-use omgui_harness::testing::{FakeProcess, WatchSink, startup_failures, vote};
+use omgui_harness::testing::{FakeProcess, WatchSink, temporary_path, startup_failures, vote};
 use omgui_util_api::error::Errc;
 use serde_json::{Value as Json, json};
 use std::{path::Path, sync::Arc};
@@ -283,8 +283,7 @@ async fn reopen_requires_fresh_confirmation_for_the_right_thread() {
 
 #[test]
 fn review_includes_parent_codex_servers_and_local_hooks_but_not_instructions() {
-    let dir = tempfile::tempdir().unwrap();
-    let cwd = dir.path().join("work");
+    let (dir, cwd) = temporary_path("work");
     let config = dir.path().join(".codex/config.toml");
     std::fs::create_dir(dir.path().join(".codex")).unwrap();
     std::fs::create_dir_all(cwd.join(".codex")).unwrap();
@@ -383,8 +382,7 @@ async fn a_candidate_profile_makes_codex_advertise_its_levels_after_probe() {
 #[tokio::test]
 async fn delegated_codex_reapplies_the_grant_on_all_opens() {
     let Some((dir, _candidate)) = isolated_codex_home("delegated_codex_reapplies_the_grant_on_all_opens") else { return };
-    let cwd = dir.join("work");
-    std::fs::create_dir(&cwd).unwrap();
+    let cwd = fixture_dir(dir.join("work"));
     for (grant, preference, policy, mode) in [
         (AccessLevel::ReadOnly, "full", "on-request", "read-only"),
         (AccessLevel::Ask, "full", "untrusted", "workspace-write"),
@@ -409,8 +407,7 @@ async fn delegated_codex_reapplies_the_grant_on_all_opens() {
 #[tokio::test]
 async fn delegated_codex_edits_requires_opt_in_and_confirms_workspace_write() {
     let Some((dir, _candidate)) = isolated_codex_home("delegated_codex_edits_requires_opt_in_and_confirms_workspace_write") else { return };
-    let cwd = dir.join("work");
-    std::fs::create_dir(&cwd).unwrap();
+    let cwd = fixture_dir(dir.join("work"));
     let mut report = delegated_report(&cwd, "source", AccessLevel::Edits);
     let script = scripted_open("thread/start", report.clone(), "");
     let (fake, adapter) = fake_adapter(&dir, &script, Some(QUALIFIED));
@@ -505,17 +502,14 @@ async fn delegated_codex_does_not_open_with_extra_native_write_paths() {
 #[tokio::test]
 async fn delegated_codex_refuses_unsafe_native_startup_settings() {
     let Some((dir, _candidate)) = isolated_codex_home("delegated_codex_refuses_unsafe_native_startup_settings") else { return };
-    let native = dir.join(".codex");
-    std::fs::create_dir(&native).unwrap();
+    let native = fixture_dir(dir.join(".codex"));
     let (fake, adapter) = fake_adapter(&dir, "exit 1\n", Some(QUALIFIED));
     let cfg = delegated("", &dir, AccessLevel::ReadOnly);
-    let config = native.join("config.toml");
-    std::fs::write(&config, "[mcp_servers.unasked]\ncommand = 'never-run'\n").unwrap();
+    let config = fixture_file(native.join("config.toml"), "[mcp_servers.unasked]\ncommand = 'never-run'\n");
     let sink = Arc::new(MemorySink::new());
     assert_eq!(adapter.start(cfg.clone(), sink.clone()).await.err().unwrap().code, Errc::Rejected);
     std::fs::remove_file(config).unwrap();
-    let rules = native.join("rules");
-    std::fs::create_dir(&rules).unwrap();
+    let rules = fixture_dir(native.join("rules"));
     std::fs::write(rules.join("defaults.rules"), "prefix_rule(pattern=['touch'],decision='allow')").unwrap();
     assert_eq!(adapter.start(cfg, sink).await.err().unwrap().code, Errc::Rejected);
     assert!(fake.args().is_empty(), "rejected native settings started the app-server");
@@ -546,8 +540,7 @@ async fn delegated_codex_read_only_refuses_escalated_commands() {
 #[tokio::test]
 async fn delegated_codex_selects_windows_sandbox_only_for_restricted_windows_sessions() {
     let Some((dir, _candidate)) = isolated_codex_home("delegated_codex_selects_windows_sandbox_only_for_restricted_windows_sessions") else { return };
-    let cwd = dir.join("work");
-    std::fs::create_dir(&cwd).unwrap();
+    let cwd = fixture_dir(dir.join("work"));
     for grant in [AccessLevel::ReadOnly, AccessLevel::Ask, AccessLevel::Full] {
         let report = delegated_report(&cwd, "source", grant);
         let cfg = SessionConfig { cwd: cwd.clone(), ..delegated("windows-sandbox", &dir, grant) };

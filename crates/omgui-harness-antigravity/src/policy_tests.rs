@@ -65,8 +65,7 @@ fn writes_and_reads_inside_the_workspace_are_approved_and_escapes_ask() {
 fn read_only_reuses_workspace_checks_and_denies_all_non_read_tools() {
     let (_dir, root) = workspace();
     let policy = pinned(AccessLevel::ReadOnly, Some(&["git status"]));
-    let inside = root.join("inside.txt");
-    std::fs::write(&inside, "read me").unwrap();
+    let inside = omgui_harness::testing::fixture_file(root.join("inside.txt"), "read me");
     assert!(approved(&file(&policy, &root, "read_file", &inside)));
     for path in [root.join("../outside"), root.join(".git/config"), root.join(".agents/hooks.json"), "relative".into()] {
         assert_eq!(file(&policy, &root, "read_file", &path), Decision::AskUser, "{path:?}");
@@ -114,8 +113,7 @@ fn a_symlink_out_of_the_workspace_asks() {
 #[test]
 fn a_hard_link_asks() {
     let (_dir, root) = workspace();
-    let original = root.join("original.txt");
-    std::fs::write(&original, "kept").unwrap();
+    let original = omgui_harness::testing::fixture_file(root.join("original.txt"), "kept");
     if std::fs::hard_link(&original, root.join("link.txt")).is_err() {
         return;
     }

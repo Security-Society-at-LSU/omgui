@@ -22,8 +22,7 @@ fn auth_status_maps_to_sign_in_state() {
 #[test]
 fn model_settings_edit_only_their_keys() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("settings.json");
-    std::fs::write(&path, "{\n  \"env\": {\n    \"A\": \"1\"\n  },\n  \"model\": \"sonnet\"\n}\n").unwrap();
+    let path = omgui_harness::testing::fixture_file(dir.path().join("settings.json"), "{\n  \"env\": {\n    \"A\": \"1\"\n  },\n  \"model\": \"sonnet\"\n}\n");
     let claude = ClaudeCode::new("claude", &path);
     assert_eq!(claude.read_model().unwrap(), ModelSettings { model: Some("sonnet".into()), effort: None });
     claude.write_model(&ModelSettings { model: Some("opus".into()), effort: Some("xhigh".into()) }).unwrap();

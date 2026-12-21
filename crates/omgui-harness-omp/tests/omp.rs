@@ -16,7 +16,10 @@ use omgui_harness_omp::history::{delete_project_session, project_history, projec
 use omgui_harness_omp::mapper::{Input, Mapper};
 use omgui_harness_omp::rpc::{Incoming, RpcClient, SpawnOptions};
 use omgui_harness_omp::{MEMORY_OFF, OmpAdapter, OmpAdapterConfig, OmpNative, OneShot};
-use omgui_harness::testing::{FakeProcess, WatchSink, pending, poll_until, refused, assert_startup_error, startup_failures, vote, reply, round_trip, turn_done};
+use omgui_harness::testing::{
+    FakeProcess, WatchSink, pending, poll_until, refused, assert_startup_error, startup_failures, vote, reply, round_trip, turn_done,
+    fixture_dir, fixture_file, temporary_path,
+};
 use omgui_util_api::error::Errc;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -351,8 +354,7 @@ fn check_models(sink: &MemorySink, selected: &str, answer: &str, observed: &str)
 
 #[test]
 fn omp_native_import_projects_the_latest_canonical_todos_on_the_active_branch() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("todos.jsonl");
+    let (_dir, file) = temporary_path("todos.jsonl");
     let mut entries = vec![
         json!({"type":"session","id":"native","version":3}),
         json!({"type":"message","id":"call","parentId":null,"message":{"role":"assistant","content":[{"type":"toolCall","id":"a","name":"todo","arguments":{"op":"init"}}]}}),
@@ -406,8 +408,7 @@ fn native_import_times_calls_from_omp_start_and_result_stamps() {
     w.insert(call, ElementKind::Result, Vec::<(&str, omgui_core_api::Value)>::new(), "ok").unwrap();
     let draft = w.insert(turn, ElementKind::Call, [(attr::CALL_ID, "draft"), (attr::TOOL, "edit"), (attr::STATUS, "cancelled")], "").unwrap();
     w.insert(draft, ElementKind::Input, [(attr::FORMAT, "json")], r#"{"input":"[notes.txt#ABCD]"#).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("fresh.jsonl");
+    let (_dir, out) = temporary_path("fresh.jsonl");
     OmpNative::export(&sink.dom(), &out).unwrap();
     assert_eq!(native_calls(&out), (vec![(Some("x".to_owned()), 5000)], 1));
     round_trip::<OmpNative>(&out);
@@ -489,8 +490,7 @@ fn omp_exported_live_history_keeps_the_response_and_resume_models() {
         json!({"type":"config_update", "model":{"provider":"selected","id":"next-model"}}),
     ]);
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("live.jsonl");
+    let (_dir, path) = temporary_path("live.jsonl");
     let answer = exported_answer(&export_native(&dom, &path));
     assert_eq!(answer["api"], "openai-completions");
     assert_eq!(answer["provider"], "original");
@@ -502,8 +502,7 @@ fn omp_exported_live_history_keeps_the_response_and_resume_models() {
 
 #[test]
 fn omp_reexport_extends_native_history_without_inventing_a_model_selector() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("mixed.jsonl");
+    let (_dir, path) = temporary_path("mixed.jsonl");
     let native = concat!(
         "{\"type\":\"session\",\"version\":3,\"id\":\"source\",\"cwd\":\"/fixture\"}\n",
         "{\"type\":\"model_change\",\"id\":\"m\",\"parentId\":null,\"model\":\"old/selected\"}\n",
@@ -536,8 +535,7 @@ fn omp_reexport_persists_a_switch_back_to_default_without_a_turn() {
 }
 
 fn check_omp_selector_switch(role: &str, initial: &str, selection: &str) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("switched.jsonl");
+    let (_dir, path) = temporary_path("switched.jsonl");
     let native = [
         r#"{"type":"session","version":3,"id":"source","cwd":"/fixture"}"#,
         r#"{"type":"model_change","id":"a","parentId":null,"model":"fixture/a"}"#,
@@ -626,8 +624,7 @@ async fn one_shot_runs_a_role_without_session_or_memory_and_reports_failures() {
 async fn an_existing_summarizer_follows_omp_activation_and_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let install = |name: &str| {
-        let root = dir.path().join(name);
-        std::fs::create_dir(&root).unwrap();
+        let root = fixture_dir(dir.path().join(name));
         let fake = FakeProcess::install(&root, "").unwrap();
         std::fs::write(root.join("answer"), name).unwrap();
         fake.executable().to_owned()
@@ -711,8 +708,7 @@ async fn goal_continuation_defaults_to_rpc_without_overriding_explicit_omp_confi
         ("invalid project probe", Some(json!({})), json!([]), false, false, json!(["interactive"])),
     ] {
         let cwd = tempfile::tempdir_in(fake.dir()).unwrap();
-        let agent = cwd.path().join("agent");
-        std::fs::create_dir(&agent).unwrap();
+        let agent = fixture_dir(cwd.path().join("agent"));
         if let Some(global) = &global {
             std::fs::write(agent.join("config.json"), global.to_string()).unwrap();
         }
@@ -964,8 +960,7 @@ fn plugin_help() -> String {
 
 fn probe_fixture(help: &str) -> (FakeProcess, OmpAdapter, impl Fn() -> u64 + use<>) {
     let (adapter, fake) = fake_adapter("exit 88\n", help, "owner", "19.5.0");
-    let count = fake.dir().join("help-count");
-    std::fs::write(&count, "").unwrap();
+    let count = fixture_file(fake.dir().join("help-count"), "");
     (fake, adapter, move || std::fs::metadata(&count).unwrap().len())
 }
 
@@ -1014,8 +1009,7 @@ async fn omp_concurrent_availability_shares_help_and_preserves_instance_capabili
 async fn omp_concurrent_help_failure_shares_and_failed_launches_retry() {
     let (fake, first, probes) = probe_fixture(DELEGATION_HELP);
     let second = OmpAdapter::new(first.config.clone());
-    let failure = fake.dir().join("help-stderr");
-    std::fs::write(&failure, "probe failed\n").unwrap();
+    let failure = fixture_file(fake.dir().join("help-stderr"), "probe failed\n");
 
     let (first_probe, second_probe) = futures::join!(first.availability(), second.availability());
     for probe in [&first_probe, &second_probe] {
@@ -1046,8 +1040,7 @@ async fn omp_concurrent_availability_for_different_executables_does_not_share_he
 #[tokio::test]
 async fn omp_interop_probe_retries_failure_and_caches_negative_support() {
     let (fake, adapter, probes) = probe_fixture(DELEGATION_HELP);
-    let failure = fake.dir().join("help-stderr");
-    std::fs::write(&failure, "probe failed\n").unwrap();
+    let failure = fixture_file(fake.dir().join("help-stderr"), "probe failed\n");
 
     futures::join!(adapter.ensure_capabilities(), adapter.ensure_capabilities());
     assert_eq!(probes(), 1, "concurrent launches share one probe");
@@ -1126,8 +1119,7 @@ async fn delegated_omp_refuses_a_bash_grant_and_missing_source_restrictions_in_a
     assert!(error.message.contains("Bash allow patterns") && !error.message.contains("use Full"));
     assert!(fake.args().is_empty());
 
-    let checkout = cwd.join("worktree");
-    std::fs::create_dir(&checkout).unwrap();
+    let checkout = fixture_dir(cwd.join("worktree"));
     config.cwd = checkout.clone();
     let settings_file = |path: &Path| path.join("native-policy.json");
     let baseline = json!({
@@ -1160,8 +1152,7 @@ async fn delegated_omp_refuses_a_bash_grant_and_missing_source_restrictions_in_a
 async fn delegated_omp_ignores_harmless_worktree_differences_but_keeps_read_limits() {
     let (adapter, fake) = delegated_fake(&session_script(EMPTY_ROSTER), DELEGATION_HELP);
     let source = fake.dir();
-    let checkout = source.join("worktree");
-    std::fs::create_dir(&checkout).unwrap();
+    let checkout = fixture_dir(source.join("worktree"));
     let settings = |model: &str, theme: &str, provenance: &str, folders: Value| json!({
         "defaultModel": {"value":model},
         "theme": {"value":theme},
@@ -1363,8 +1354,7 @@ async fn omp_reopen_checks_that_the_saved_rewind_reaches_the_expected_leaf() {
 
 #[tokio::test]
 async fn omp_reopens_pending_calls_for_inspection_and_accepts_an_explicit_new_turn() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("native.jsonl");
+    let (dir, path) = temporary_path("native.jsonl");
     std::fs::write(&path, concat!(
         "{\"type\":\"session\",\"version\":3,\"id\":\"native-1\"}\n",
         "{\"type\":\"message\",\"id\":\"u\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"Earlier prompt\"}}\n",
@@ -1449,8 +1439,7 @@ async fn omp_pending_call_warning_is_redacted_from_an_exit_before_ready() {
 #[tokio::test]
 async fn omp_reopen_todos_restore_and_reuse_legacy_nodes_without_adopting_app_todos() {
     for state_has_todos in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("native.jsonl");
+        let (dir, path) = temporary_path("native.jsonl");
         let phase = todo_phase("Restored", &[("Current", "blocked"), ("Carry", "completed")]);
         let mut state = json!({"sessionId":"native-1","sessionFile":path,"isStreaming":false});
         if state_has_todos {
@@ -1631,8 +1620,7 @@ async fn acknowledged_image_prompts_are_journaled_without_assistant_events() {
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg==",
     ];
     let attachments = pngs.iter().enumerate().map(|(index, encoded)| {
-        let path = case.fake.dir().join(format!("{index}.png"));
-        std::fs::write(&path, base64::engine::general_purpose::STANDARD.decode(encoded).unwrap()).unwrap();
+        let path = fixture_file(case.fake.dir().join(format!("{index}.png")), base64::engine::general_purpose::STANDARD.decode(encoded).unwrap());
         Attachment { path, mime: Some("image/png".into()) }
     }).collect::<Vec<_>>();
     let image_only = vec!["a".repeat(24) + "1", "a".repeat(24) + "2"];

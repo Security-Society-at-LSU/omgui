@@ -61,8 +61,7 @@ fn live_shell_journals_deltas_between_bounded_compactions() {
         env: [("CLAUDE_CODE_TMPDIR".into(), "logs".into())].into(),
         ..Default::default()
     };
-    let directory = temp.path().join("logs").join(format!("claude-{}", unsafe { libc::getuid() })).join("project/s/tasks");
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = omgui_harness::testing::fixture_tree(temp.path().join("logs").join(format!("claude-{}", unsafe { libc::getuid() })).join("project/s/tasks"));
     let mut file = std::fs::File::create(directory.join("job.output")).unwrap();
     let limit = task_output::LIMIT;
     file.write_all(&vec![b'x'; limit]).unwrap();

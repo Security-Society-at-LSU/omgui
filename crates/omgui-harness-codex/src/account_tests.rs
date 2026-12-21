@@ -5,8 +5,7 @@ use omgui_backend::account_support::fake_program;
 async fn login_status_and_model_edits_use_the_codex_cli_and_config() {
     let dir = tempfile::tempdir().unwrap();
     let program = fake_program(dir.path(), "codex", "if [ \"$1 $2\" = 'login status' ]; then echo 'Logged in using ChatGPT'; exit 0; fi\nexit 64");
-    let path = dir.path().join("config.toml");
-    std::fs::write(&path, "# keep this\nmodel = 'old' # user's note\nmodel_reasoning_effort = 'medium'\n[projects.'/work']\ntrust_level = 'trusted'\n").unwrap();
+    let path = omgui_harness::testing::fixture_file(dir.path().join("config.toml"), "# keep this\nmodel = 'old' # user's note\nmodel_reasoning_effort = 'medium'\n[projects.'/work']\ntrust_level = 'trusted'\n");
     let codex = Codex::new(program, &path);
     assert_eq!(codex.sign_in_state().await, SignInState::SignedIn { method: SignInMethod::Subscription, account: None });
     assert_eq!(sign_in_state(Some(1), ""), SignInState::SignedOut);

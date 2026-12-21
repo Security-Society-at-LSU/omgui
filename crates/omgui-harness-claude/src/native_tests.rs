@@ -43,8 +43,7 @@ fn claude_native_import_projects_only_confirmed_todo_and_task_results() {
         ]}}),
         call("unanswered", "TodoWrite", json!({"todos":[]})),
     ];
-    let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join("claude.jsonl");
+    let (dir, input) = omgui_harness::testing::temporary_path("claude.jsonl");
     let output = dir.path().join("export.jsonl");
     let jsonl = lines.iter().map(J::to_string).collect::<Vec<_>>().join("\n");
     std::fs::write(&input, jsonl).unwrap();

@@ -8,7 +8,7 @@ use omgui_harness_antigravity as antigravity;
 use omgui_harness_antigravity::{HARNESS, launch_review};
 use omgui_engine::EngineAdapter;
 use omgui_harness_runtime::registry;
-use omgui_harness::testing::{FakeProcess, WatchSink, delegated, refused, poll_until, allow_once, turn_done, waiting_decision};
+use omgui_harness::testing::{FakeProcess, WatchSink, fixture_file, fixture_tree, temporary_path, delegated, refused, poll_until, allow_once, turn_done, waiting_decision};
 use omgui_util_api::error::{Errc, Error};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
@@ -204,8 +204,7 @@ async fn caller_mode_requires_a_trusted_launch_choice_and_never_increases_on_upd
 
 #[tokio::test]
 async fn a_delegated_ask_session_gets_strict_settings_a_private_temp_and_the_ask_mode() {
-    let dir = tempfile::tempdir().unwrap();
-    let private = dir.path().join("private");
+    let (dir, private) = temporary_path("private");
     let (gemini, tmp) = (private.join("gemini"), private.join("tmp"));
     std::fs::create_dir_all(&tmp).unwrap();
     std::fs::write(tmp.join("stale.txt"), "left over").unwrap();
@@ -275,8 +274,7 @@ async fn a_delegated_session_needs_an_ask_first_default_mode() {
 
 #[test]
 fn launch_review_walks_every_ancestor_with_its_level() {
-    let outer = tempfile::tempdir().unwrap();
-    let root = outer.path().join("repo");
+    let (outer, root) = temporary_path("repo");
     let cwd = root.join("src").join("deep");
     for dir in [cwd.join(".agents"), root.join(".agents"), outer.path().join(".agents"), root.join("src").join(".agents")] {
         std::fs::create_dir_all(dir).unwrap();
@@ -310,11 +308,9 @@ fn invalid_review(cwd: &Path, expected: &[&str]) {
 #[test]
 fn launch_review_refuses_a_linked_agents_folder() {
     let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("elsewhere");
-    std::fs::create_dir_all(&target).unwrap();
+    let target = fixture_tree(dir.path().join("elsewhere"));
     std::fs::write(target.join("hooks.json"), "{}").unwrap();
-    let cwd = dir.path().join("work");
-    std::fs::create_dir_all(&cwd).unwrap();
+    let cwd = fixture_tree(dir.path().join("work"));
     if link_dir(&target, cwd.join(".agents")).is_ok() {
         invalid_review(&cwd, &[".agents"]);
     }
@@ -323,11 +319,9 @@ fn launch_review_refuses_a_linked_agents_folder() {
 #[test]
 fn launch_review_refuses_a_linked_startup_file() {
     let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("elsewhere.json");
-    std::fs::write(&target, "{}").unwrap();
+    let target = fixture_file(dir.path().join("elsewhere.json"), "{}");
     let cwd = dir.path().join("work");
-    let agents = cwd.join(".agents");
-    std::fs::create_dir_all(&agents).unwrap();
+    let agents = fixture_tree(cwd.join(".agents"));
     if link_file(&target, agents.join("hooks.json")).is_ok() {
         invalid_review(&cwd, &["hooks.json"]);
     }
@@ -336,8 +330,7 @@ fn launch_review_refuses_a_linked_startup_file() {
 #[test]
 fn launch_review_refuses_an_oversize_startup_file() {
     let dir = tempfile::tempdir().unwrap();
-    let agents = dir.path().join(".agents");
-    std::fs::create_dir_all(&agents).unwrap();
+    let agents = fixture_tree(dir.path().join(".agents"));
     std::fs::write(agents.join("hooks.json"), "x".repeat(64 * 1024)).unwrap();
     let cwd = omgui_exec::paths::canonicalize(dir.path()).unwrap();
     let files = launch_review(&cwd).unwrap();
@@ -413,8 +406,7 @@ async fn a_delegated_resume_is_refused_when_startup_files_would_run() {
 "#;
     for (access, with_files) in [(AccessLevel::Ask, true), (AccessLevel::Ask, false), (AccessLevel::ReadOnly, true), (AccessLevel::ReadOnly, false)] {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().join("work");
-        std::fs::create_dir_all(&cwd).unwrap();
+        let cwd = fixture_tree(dir.path().join("work"));
         if with_files {
             std::fs::create_dir_all(cwd.join(".agents")).unwrap();
             std::fs::write(cwd.join(".agents").join("hooks.json"), "{}").unwrap();
@@ -736,8 +728,7 @@ fn reply(fake: &FakeProcess, id: &str) -> Option<Json> {
 #[tokio::test]
 async fn read_only_approves_workspace_reads_and_denies_mutations_without_prompting() {
     let dir = tempfile::tempdir().unwrap();
-    let inside = dir.path().join("inside.txt");
-    std::fs::write(&inside, "original").unwrap();
+    let inside = fixture_file(dir.path().join("inside.txt"), "original");
     let script = policy_script("1.5.25", "read_file", "read", &json!({ "Path": inside }));
     let setup = script.strip_suffix(END_TURN).unwrap();
     let permission = |id: &str, tool: &str, reject: bool| {
@@ -892,8 +883,7 @@ const EARLY_REQUEST: &str = r#"> {"jsonrpc":"2.0","id":"early","method":"session
 
 #[tokio::test]
 async fn a_permission_before_the_session_is_established_waits_for_the_user() {
-    let dir = tempfile::tempdir().unwrap();
-    let inside = dir.path().join("inside.txt");
+    let (dir, inside) = temporary_path("inside.txt");
     let request = EARLY_REQUEST.replace("ARGS", &json!({ "Path": inside, "Content": "hi" }).to_string());
     let script = initialize("1.5.25") + &request + &offer_modes(DEFAULT_MODES);
     let (fake, sink, session) = launch(dir.path(), &script, delegated("child-1", dir.path(), AccessLevel::Edits)).await;

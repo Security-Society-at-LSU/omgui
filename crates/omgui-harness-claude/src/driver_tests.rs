@@ -1,6 +1,6 @@
 use super::*;
 use crate::activity::Failure;
-use omgui_harness::testing::allow_once;
+use omgui_harness::testing::{allow_once, fixture_file};
 
 #[test]
 fn historical_transcript_requires_one_matching_metadata_file() {
@@ -9,8 +9,7 @@ fn historical_transcript_requires_one_matching_metadata_file() {
     let meta = r#"{"toolUseId":"same"}"#;
     std::fs::create_dir(dir.join("agent-folder.meta.json")).unwrap();
     std::fs::write(dir.join("agent-one.meta.json"), meta).unwrap();
-    let transcript = dir.join("agent-one.jsonl");
-    std::fs::write(&transcript, "").unwrap();
+    let transcript = fixture_file(dir.join("agent-one.jsonl"), "");
     assert_eq!(subagent_path(&dir, "historical", Some("same")).unwrap(), transcript);
     std::fs::write(dir.join("agent-two.meta.json"), meta).unwrap();
     assert_eq!(subagent_path(&dir, "historical", Some("same")).unwrap_err().code, Errc::NotFound);
@@ -22,8 +21,7 @@ fn transcript_and_metadata_links_are_ineligible() {
     use std::os::unix::fs::symlink;
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().canonicalize().unwrap();
-    let target = dir.join("other");
-    std::fs::write(&target, r#"{"toolUseId":"same"}"#).unwrap();
+    let target = fixture_file(dir.join("other"), r#"{"toolUseId":"same"}"#);
     symlink(&target, dir.join("agent-direct.jsonl")).unwrap();
     symlink(&target, dir.join("agent-history.meta.json")).unwrap();
     std::fs::write(dir.join("agent-history.jsonl"), "").unwrap();
