@@ -27,7 +27,7 @@ class FakeEvents implements WebEvents {
 type Status = 'approved' | 'pending' | 'unknown' | 'fail';
 type Rpc = (channel: string, signal: AbortSignal) => unknown;
 
-function setup({statuses = [] as Status[], rpc = (() => null) as Rpc} = {}) {
+function setup({pairFailed = false, statuses = [] as Status[], rpc = (() => null) as Rpc} = {}) {
   let time = 1_000_000;
   let timerId = 0;
   const timers = new Map<number, {at: number; run: () => void}>();
@@ -44,6 +44,7 @@ function setup({statuses = [] as Status[], rpc = (() => null) as Rpc} = {}) {
         return new Response(webProtocol.encodeWire({value}));
       }
       calls.push(url);
+      if (url === '/pair' && pairFailed) throw new TypeError('Failed to fetch');
       if (url === '/pair') return Response.json({approved: false, code: '123456'});
       const status = statuses.shift() ?? 'fail';
       if (status === 'fail') throw new TypeError('Failed to fetch');
@@ -290,6 +291,19 @@ test('wake deduplicates completed failures for one second without delaying a lat
   assert.deepEqual(page.calls, ['/status', '/status', '/status', '/events']);
 });
 
+test('a failed hidden status check retries on an immediate return without a scheduled timer', async () => {
+  const page = setup({statuses: ['fail', 'approved']});
+  page.state.visibilityState = 'hidden';
+  await page.web.revalidate();
+  await page.advance(500);
+  assert.equal(page.pendingTimers(), 0);
+  page.state.visibilityState = 'visible';
+  page.web.wake();
+  page.web.wake();
+  await page.settle();
+  assert.deepEqual(page.calls, ['/status', '/status', '/events']);
+});
+
 test('the backoff waits while hidden and resumes immediately on wake, once for duplicate signals', async () => {
   const page = setup({statuses: ['fail', 'fail', 'approved']});
   await page.web.revalidate();
@@ -364,6 +378,16 @@ test('an unpaired browser waits for the user to request access', async () => {
   page.web.network();
   await page.advance(60_000);
   assert.deepEqual(page.calls, ['/status']);
+});
+
+test('a failed access request recovers through status without requesting access again', async () => {
+  const page = setup({pairFailed: true, statuses: ['unknown', 'unknown']});
+  await page.web.revalidate();
+  await page.web.pair();
+  assert.equal(page.phase(), 'offline');
+  await page.advance(RETRY_BASE_MS);
+  assert.equal(page.phase(), 'unpaired');
+  assert.deepEqual(page.calls, ['/status', '/pair', '/status']);
 });
 
 test('a pending request resumes its stream without a new pairing request', async () => {

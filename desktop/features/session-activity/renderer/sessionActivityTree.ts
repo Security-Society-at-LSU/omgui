@@ -64,18 +64,16 @@ export function buildActivityTree(rows: readonly ActivityRow[]): ActivityTree {
     }
   }
 
-  for (const entry of byId.values()) {
-    const {row} = entry;
-    const turn = row.turn === undefined || row.kind === 'turn' ? undefined : byId.get(row.turn);
-    if (turn?.row.kind === 'turn') entry.turn = turn;
-  }
-
   const roots: TimelineEntry[] = [];
   for (const entry of byId.values()) {
-    const {row, turn} = entry;
-    const parent = row.parent === undefined || row.kind === 'turn' ? undefined : byId.get(row.parent);
-    entry.parent = parent && parent !== entry && (parent === turn
-      || (parent.row.kind !== 'turn' && parent.row.turn === row.turn)) ? parent : turn;
+    const {row} = entry;
+    if (row.kind !== 'turn') {
+      const turn = row.turn === undefined ? undefined : byId.get(row.turn);
+      if (turn?.row.kind === 'turn') entry.turn = turn;
+      const parent = row.parent === undefined ? undefined : byId.get(row.parent);
+      entry.parent = parent && parent !== entry && parent.row.kind !== 'turn' && parent.row.turn === row.turn
+        ? parent : entry.turn;
+    }
     if (entry.parent) (entry.parent.children ??= []).push(entry);
     else roots.push(entry);
   }
@@ -91,16 +89,13 @@ export function buildActivityTree(rows: readonly ActivityRow[]): ActivityTree {
       stack.push(entry);
     }
   }
-  function flatten() {
-    while (stack.length) {
-      const entry = stack.pop()!;
-      entry.index = entries.length;
-      entries.push(entry);
-      if (entry.children) push(entry.children, entry.depth + 1);
-    }
-  }
   push(roots, 1);
-  flatten();
+  while (stack.length) {
+    const entry = stack.pop()!;
+    entry.index = entries.length;
+    entries.push(entry);
+    if (entry.children) push(entry.children, entry.depth + 1);
+  }
   const range = end > start ? {start, span: end - start} : undefined;
   return {entries, byId, context, hasContext, range, running, failed, pending};
 }

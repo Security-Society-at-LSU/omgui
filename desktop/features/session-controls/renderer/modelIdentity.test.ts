@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {SessionControlState} from '../shared/api';
-import {buildModelControlPlan, humanizeProvider, parseModelId, resolveModelBrand, resolveModelIdentity} from './modelIdentity';
+import {buildModelControlPlan, filterModels, humanizeProvider, parseModelId, resolveModelBrand, resolveModelIdentity} from './modelIdentity';
 
 const baseState: SessionControlState = {
   harness: 'omp',
@@ -70,6 +70,12 @@ test('resolves first-party providers and humanizes provider captions', () => {
   });
   assert.equal(humanizeProvider('openrouter'), 'OpenRouter');
   assert.equal(humanizeProvider('my-custom-gw'), 'my-custom-gw');
+  assert.equal(humanizeProvider('GiTHub-Copilot'), 'GitHub Copilot');
+  assert.equal(humanizeProvider('azure-openai-responses'), 'Azure OpenAI');
+  assert.equal(humanizeProvider('huggingface'), 'Hugging Face');
+  assert.equal(humanizeProvider('Hugging-Face'), 'Hugging-Face');
+  assert.equal(humanizeProvider('constructor'), 'constructor');
+  assert.equal(resolveModelBrand('proxy/google-gemini-cli/gemini-2'), null);
 });
 
 test('handles proxies routing branded and unbranded models without branding the proxy itself', () => {
@@ -233,4 +239,6 @@ test('buildModelControlPlan handles default, inherited, role, manual, uncatalogu
   assert.equal(uncatalogued.options[0].description, 'OpenRouter');
   assert.equal(uncatalogued.options.at(-1)?.isAction, true);
   assert.equal(uncatalogued.options.at(-1)?.brand, null);
+  assert.deepEqual(filterModels(uncatalogued.options, '  OPENrouter  '), {filteredModels: uncatalogued.options, noMatches: false});
+  assert.deepEqual(filterModels(uncatalogued.options, 'missing'), {filteredModels: uncatalogued.options.slice(-1), noMatches: true});
 });

@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 use napi::Result;
 use omgui_app::Application;
 use omgui_napi::{self as workspace, blocking, operation_error};
@@ -23,7 +22,6 @@ struct State {
     netd: omgui_p2p::NetdSlot,
     user_tiles: Arc<Mutex<Catalog>>,
     projects: Arc<Mutex<()>>,
-    theme_system: AtomicU8,
 }
 
 #[async_trait::async_trait]
@@ -138,14 +136,6 @@ impl Lease {
     pub fn history_app(&self) -> Result<Option<SessionHandle>> { history(self) }
 
     pub fn open_history(&self) -> Result<SessionHandle> { Ok(self.state.open_history(self)?) }
-
-    pub fn observe_theme_system(&self, dark: bool) {
-        self.state.theme_system.store(if dark { 1 } else { 2 }, Ordering::Relaxed);
-    }
-
-    pub fn theme_system_dark(&self) -> bool {
-        self.state.theme_system.load(Ordering::Relaxed) != 2
-    }
 
     pub async fn lock_tiles(&self) -> OwnedMutexGuard<Catalog> {
         self.state.user_tiles.clone().lock_owned().await

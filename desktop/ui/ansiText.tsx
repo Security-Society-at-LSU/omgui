@@ -23,7 +23,7 @@ export function paintAnsiRange({text, spans}: AnsiOutput, start = 0, end = text.
     offset = Math.max(start, from);
     const underline = emphasis & ansiEmphasis.underline;
     const strike = emphasis & ansiEmphasis.strike;
-    parts.push(<Text key={offset} type="inherit" color="inherit"
+    parts.push(<Text key={offset} type="inherit"
       weight={emphasis & ansiEmphasis.bold ? 'bold' : undefined}
       style={{color: fg, backgroundColor: bg, WebkitTextFillColor: fg ? 'currentColor' : undefined,
         fontStyle: emphasis & ansiEmphasis.italic ? 'italic' : undefined,

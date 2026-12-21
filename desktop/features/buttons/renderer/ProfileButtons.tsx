@@ -1,12 +1,9 @@
 import {client} from './client';
 import {useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Dialog, DialogHeader} from '../../../ui/TileDialog';
-import {Icon, type IconName} from '@astryxdesign/core/Icon';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {Button, HStack, Icon, Text, VStack, type IconName} from '@astryxdesign/core';
+import {ActionDialog} from '../../../ui/TileDialog';
 import {useToast} from '@astryxdesign/core/Toast';
-import type {ActiveProfile, ButtonAction, PreparedButton, ProfileButton, ProfileButtonContext} from '../../profiles/shared/api';
+import type {ActiveProfile, PreparedButton, ProfileButton, ProfileButtonContext} from '../../profiles/shared/api';
 import {buttonCommand, buttonExtension} from './extension';
 import {analyzePreparedButton, executeMappedActions, type RendererActionHost} from './buttonActions';
 import {errorMessage} from '../../../app/shared/errorMessage';
@@ -18,30 +15,21 @@ const BUTTON_ICONS: Readonly<Record<string, IconName>> = {
   panels: 'viewColumns', search: 'search', square: 'stop', 'triangle-alert': 'warning', wrench: 'wrench',
 };
 
-function buttonIcon(button: Pick<ProfileButton, 'icon'>): IconName | undefined {
-  return button.icon && Object.hasOwn(BUTTON_ICONS, button.icon) ? BUTTON_ICONS[button.icon] : undefined;
-}
-
 type ButtonRun = {id: string; cancel?: () => void};
 type Pending = {button: ProfileButton; prepared: PreparedButton; answer(approved: boolean): void};
-type ShellAction = {kind: 'shell'; value: string};
 
-function describeAction(action: ButtonAction): string {
-  if (action.kind === 'set') return `Set ${action.key} = ${action.value}`;
-  switch (action.kind) {
-    case 'command': return `Run command ${action.value}`;
-    case 'prompt': return action.value.trim() ? `Send prompt: ${action.value}` : 'Send an empty prompt (no-op)';
-    case 'insert': return `Insert into the draft: ${action.value}`;
-    case 'shell': return `Shell: ${action.value}`;
-    case 'open': return `Open tile ${action.value}`;
-    case 'close': return `Close tile ${action.value}`;
-    case 'focus': return `Focus tile ${action.value}`;
-    case 'theme': return `Switch to theme ${action.value}`;
-    case 'profile': return `Switch to profile ${action.value}`;
-    case 'notify': return `Show notice: ${action.value}`;
-    case 'copy': return `Copy to the clipboard: ${action.value}`;
-  }
-}
+const actionLabels = {
+  command: 'Run command',
+  prompt: 'Send prompt:',
+  insert: 'Insert into the draft:',
+  open: 'Open tile',
+  close: 'Close tile',
+  focus: 'Focus tile',
+  theme: 'Switch to theme',
+  profile: 'Switch to profile',
+  notify: 'Show notice:',
+  copy: 'Copy to the clipboard:',
+};
 
 export function useButtonRunner(
   host: () => Omit<RendererActionHost, 'notify' | 'runShell'>,
@@ -59,15 +47,11 @@ export function useButtonRunner(
   }, []);
 
   const run = useCallback(async (button: ProfileButton) => {
-    if (!extension) {
-      toast({body: 'No active profile to run this button from.', type: 'error'});
-      return;
-    }
+    if (!extension) return void toast({body: 'No active profile to run this button from.', type: 'error'});
     if (running.current) {
-      toast({body: running.current.id === button.id
+      return void toast({body: running.current.id === button.id
         ? `Button “${button.label}” is already running.`
         : 'Wait for the running button to finish.'});
-      return;
     }
 
     const runState: ButtonRun = {id: button.id};
@@ -79,10 +63,9 @@ export function useButtonRunner(
         client().profilesPrepareButton(slug, id, context()));
       plan = prepared;
       if (running.current !== runState) return;
-      const analysis = analyzePreparedButton(prepared);
+      let analysis = analyzePreparedButton(prepared);
       if (!analysis.runnable) {
-        toast({body: `Button “${button.label}” can't run here. ${analysis.reason}`, type: 'error'});
-        return;
+        return void toast({body: `Button “${button.label}” can't run here. ${analysis.reason}`, type: 'error'});
       }
       if (analysis.needsConfirmation) {
         const approved = await new Promise<boolean>(answer => {
@@ -93,16 +76,14 @@ export function useButtonRunner(
         setPending(undefined);
         if (!approved) return;
       }
-      let actions = analysis.actions;
       if (prepared.origin === 'imported') {
         plan = await client().profilesConfirmButton(prepared.id);
         if (running.current !== runState) return;
-        const confirmed = analyzePreparedButton(plan);
-        if (!confirmed.runnable) throw new Error(confirmed.reason);
-        actions = confirmed.actions;
+        analysis = analyzePreparedButton(plan);
+        if (!analysis.runnable) throw new Error(analysis.reason);
       }
       const planId = plan.id;
-      await executeMappedActions(actions, {
+      await executeMappedActions(analysis.actions, {
         ...controls,
         notify: text => toast({body: text}),
         runShell: index => client().profilesRunButtonShell(planId, index),
@@ -115,52 +96,46 @@ export function useButtonRunner(
     }
   }, [context, extension, host, toast]);
 
-  const shellActions = pending?.prepared.actions.filter(
-    (action): action is ShellAction => action.kind === 'shell',
-  ) ?? [];
-  const otherActions = pending?.prepared.actions.filter(action => action.kind !== 'shell') ?? [];
-  const imported = pending?.prepared.origin === 'imported';
-  const dialog: ReactNode = pending && (
-    <Dialog
-      aria-label={imported ? 'Run imported button' : 'Run shell command'}
-      isOpen
-      width="min(90vw, 30rem)"
-      onOpenChange={open => { if (!open) pending.answer(false); }}
-    >
-      <VStack gap={3}>
-        <DialogHeader
-          title={imported ? 'Run imported button?' : 'Run shell command?'}
-          onOpenChange={open => { if (!open) pending.answer(false); }}
-        />
-        <Text as="p">
-          {imported
-            ? `“${pending.button.label}” comes from an imported profile. Review exactly what it will do before it runs.`
-            : `“${pending.button.label}” runs shell commands outside Oh My GUI.`}
-        </Text>
-        {shellActions.length > 0 && (
-          <VStack gap={1}>
-            <Text weight="semibold">Shell command{shellActions.length === 1 ? '' : 's'}</Text>
-            {shellActions.map((action, index) => (
-              <Text key={index} type="code" className="buttons-step-code">{action.value}</Text>
-            ))}
-            <Text type="supporting" color="secondary">Working folder</Text>
-            <Text type="code" className="buttons-step-code">{pending.prepared.shellCwd}</Text>
-          </VStack>
-        )}
-        {imported && otherActions.length > 0 && (
-          <VStack gap={1}>
-            <Text weight="semibold">Other effects from this imported button</Text>
-            {otherActions.map((action, index) => (
-              <Text key={index} type="code" className="buttons-step-code">{describeAction(action)}</Text>
-            ))}
-          </VStack>
-        )}
-        <HStack gap={2} hAlign="end">
-          <Button label="Cancel" size="sm" variant="ghost" onClick={() => pending.answer(false)} />
-          <Button label="Run once" size="sm" variant="primary" onClick={() => pending.answer(true)} />
-        </HStack>
-      </VStack>
-    </Dialog>
+  if (!pending) return {run, dialog: undefined};
+  const {button, prepared, answer} = pending;
+  const imported = prepared.origin === 'imported';
+  const title = imported ? 'Run imported button' : 'Run shell command';
+  const commands: string[] = [];
+  const effects: string[] = [];
+  for (const action of prepared.actions) {
+    const {kind, value} = action;
+    if (kind === 'shell') commands.push(value);
+    else if (imported) {
+      if (kind === 'set') effects.push(`Set ${action.key} = ${value}`);
+      else if (kind === 'prompt' && !value.trim()) effects.push('Send an empty prompt (no-op)');
+      else effects.push(`${actionLabels[kind]} ${value}`);
+    }
+  }
+  const codeLine = (line: string, index: number) => <Text key={index} type="code">{line}</Text>;
+  const dialog: ReactNode = (
+    <ActionDialog title={title + '?'} aria-label={title} showClose width="min(90vw, 30rem)"
+      onCancel={() => answer(false)}
+      confirm={{label: 'Run once', size: 'sm', variant: 'primary', onClick: () => answer(true)}}>
+      <Text as="p">
+        {imported
+          ? `“${button.label}” comes from an imported profile. Review exactly what it will do before it runs.`
+          : `“${button.label}” runs shell commands outside Oh My GUI.`}
+      </Text>
+      {commands.length > 0 && (
+        <VStack gap={1}>
+          <Text weight="semibold">Shell command{commands.length === 1 ? '' : 's'}</Text>
+          {commands.map(codeLine)}
+          <Text type="supporting">Working folder</Text>
+          <Text type="code">{prepared.shellCwd}</Text>
+        </VStack>
+      )}
+      {effects.length > 0 && (
+        <VStack gap={1}>
+          <Text weight="semibold">Other effects from this imported button</Text>
+          {effects.map(codeLine)}
+        </VStack>
+      )}
+    </ActionDialog>
   );
   return {run, dialog};
 }
@@ -170,7 +145,7 @@ export function ProfileButtonBar({buttons, label, run}: {buttons: readonly Profi
   return (
     <HStack gap={1} vAlign="center" wrap="wrap" role="toolbar" aria-label={label} className="profile-button-bar">
       {buttons.map(button => {
-        const icon = buttonIcon(button);
+        const icon = button.icon && Object.hasOwn(BUTTON_ICONS, button.icon) ? BUTTON_ICONS[button.icon] : undefined;
         return (
           <Button key={button.id} label={button.label} size="sm" variant="ghost" isDisabled={button.legacy !== null}
             tooltip={button.legacy !== null ? 'Recreate this legacy button in Buttons.' : button.tooltip || button.label}

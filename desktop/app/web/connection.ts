@@ -1,3 +1,4 @@
+import {createSubscriptions} from '../../ui/subscriptions';
 import type {SessionChangesMessage} from '../shared/ipc';
 
 type WebPhase = 'checking' | 'unpaired' | 'requesting' | 'pending' | 'connected' | 'reconnecting' | 'offline' | 'denied' | 'revoked' | 'busy' | 'full';
@@ -9,16 +10,13 @@ export interface WebConnection {
 }
 
 export function createStore<T>(value: T) {
-  const listeners = new Set<() => void>();
+  const {subscribe, notify} = createSubscriptions();
   return {
+    subscribe,
     get: () => value,
     set(next: T) {
       value = next;
-      for (const listener of listeners) listener();
-    },
-    subscribe(listener: () => void) {
-      listeners.add(listener);
-      return () => { listeners.delete(listener); };
+      notify();
     },
   };
 }
@@ -36,15 +34,7 @@ interface WebProtocol {
   awaitDelivery: string;
 }
 
-interface WebEnv {
-  fetch(url: string, init: RequestInit): Promise<Response>;
-  events(url: string): WebEvents;
-  now(): number;
-  setTimer(run: () => void, ms: number): () => void;
-  visible(): boolean;
-  online(): boolean;
-  workspaceChanged(): void;
-}
+type WebEnv = ReturnType<typeof browserEnvironment>;
 
 export const HEARTBEAT_GRACE_MS = 30_000;
 export const WAKE_PROBE_MS = 12_000;
@@ -63,8 +53,7 @@ function failed(status: number): Error {
 
 export function createWebConnection(env: WebEnv, protocol: WebProtocol) {
   const connection = createStore<WebConnection>({phase: 'checking', workspace: false});
-  const harnesses = new Set<() => void>();
-  const harnessesChanged = () => { for (const listener of harnesses) listener(); };
+  const {subscribe: onHarnessesChanged, notify: harnessesChanged} = createSubscriptions();
   const sessionChanges = new Set<(message: SessionChangesMessage) => void>();
   let source: WebEvents | undefined;
   let generation = 0;
@@ -72,8 +61,7 @@ export function createWebConnection(env: WebEnv, protocol: WebProtocol) {
   let opened = false;
   let lastEvent = 0;
   let deadline = 0;
-  let cancelWatchdog: (() => void) | undefined;
-  let cancelRetry: (() => void) | undefined;
+  let cancelTimer: (() => void) | undefined;
   let failures = 0;
   let lastAttempt = -Infinity;
   let offset = 0;
@@ -92,39 +80,33 @@ export function createWebConnection(env: WebEnv, protocol: WebProtocol) {
   function stop() {
     source?.close();
     source = undefined;
-    cancelWatchdog?.();
-    cancelWatchdog = undefined;
-    cancelRetry?.();
-    cancelRetry = undefined;
+    cancelTimer?.();
+    cancelTimer = undefined;
     return ++generation;
   }
 
-  function watch(at: number) {
-    cancelWatchdog?.();
-    deadline = at;
+  function schedule(delay: number, action: () => void) {
     const run = generation;
-    cancelWatchdog = env.setTimer(() => {
-      cancelWatchdog = undefined;
-      if (run === generation) lost();
-    }, Math.max(0, at - env.now()));
+    cancelTimer?.();
+    cancelTimer = env.setTimer(() => {
+      if (run !== generation) return;
+      cancelTimer = undefined;
+      action();
+    }, delay);
   }
 
-  function retryLater() {
-    if (!env.visible()) return;
-    const run = generation;
-    const delay = Math.min(RETRY_BASE_MS * 2 ** Math.max(0, failures - 1), RETRY_MAX_MS);
-    cancelRetry?.();
-    cancelRetry = env.setTimer(() => {
-      cancelRetry = undefined;
-      if (run === generation) void revalidate();
-    }, delay);
+  function watch(at: number) {
+    deadline = at;
+    schedule(Math.max(0, at - env.now()), lost);
   }
 
   function failedAttempt() {
     failures++;
     const {phase} = connection.get();
     if (!env.online() || failures >= QUIET_FAILURES || (phase !== 'checking' && phase !== 'reconnecting')) update({phase: 'offline'});
-    retryLater();
+    if (!env.visible()) return;
+    const delay = Math.min(RETRY_BASE_MS * 2 ** Math.max(0, failures - 1), RETRY_MAX_MS);
+    schedule(delay, revalidate);
   }
 
   function lost() {
@@ -188,11 +170,9 @@ export function createWebConnection(env: WebEnv, protocol: WebProtocol) {
       if (run !== generation) return;
       if (state === 'approved') listen();
       else if (state === 'pending') {
-        if (connection.get().code === undefined) void pair();
-        else {
-          update({phase: 'pending'});
-          listen();
-        }
+        if (connection.get().code === undefined) return void pair();
+        update({phase: 'pending'});
+        listen();
       } else if (state === 'unknown') {
         failures = 0;
         update({phase: connection.get().workspace ? 'revoked' : 'unpaired', code: undefined, workspace: false});
@@ -216,7 +196,7 @@ export function createWebConnection(env: WebEnv, protocol: WebProtocol) {
       if (result.approved !== true) update({phase: 'pending', code: 'code' in result ? String(result.code) : undefined});
       listen();
     } catch {
-      if (run === generation) update({phase: 'offline'});
+      if (run === generation) failedAttempt();
     }
   }
 
@@ -271,10 +251,7 @@ export function createWebConnection(env: WebEnv, protocol: WebProtocol) {
   return {
     connection,
     sessionChanges,
-    onHarnessesChanged(listener: () => void) {
-      harnesses.add(listener);
-      return () => { harnesses.delete(listener); };
-    },
+    onHarnessesChanged,
     rpc,
     revalidate,
     pair,
@@ -284,7 +261,7 @@ export function createWebConnection(env: WebEnv, protocol: WebProtocol) {
     },
     wake() {
       const now = env.now();
-      if (env.visible() && (source || now - lastAttempt >= WAKE_DEDUPE_MS)) recover(now);
+      if (env.visible() && (source || !cancelTimer || now - lastAttempt >= WAKE_DEDUPE_MS)) recover(now);
     },
     network() {
       if (source || env.online()) recover(env.now());
@@ -294,38 +271,31 @@ export function createWebConnection(env: WebEnv, protocol: WebProtocol) {
 
 export type WebClient = ReturnType<typeof createWebConnection>;
 
-export function browserEnvironment(page: Pick<Document, 'visibilityState'>): WebEnv {
+export function browserEnvironment(page: Pick<Document, 'visibilityState'>) {
   return {
-    fetch: (url, init) => fetch(url, init),
-    events: url => new EventSource(url),
+    fetch: (url: string, init: RequestInit) => fetch(url, init),
+    events: (url: string): WebEvents => new EventSource(url),
     now: () => Date.now(),
-    setTimer(run, ms) {
+    setTimer(run: () => void, ms: number) {
       const timer = setTimeout(run, ms);
       return () => clearTimeout(timer);
     },
     visible: () => page.visibilityState === 'visible',
     online: () => navigator.onLine,
-    workspaceChanged: () => window.dispatchEvent(new Event('omgui-workspace-changed')),
+    workspaceChanged() { window.dispatchEvent(new Event('omgui-workspace-changed')); },
   };
 }
 
 export function startWebConnection(web: WebClient): () => void {
-  const wake = () => web.wake();
-  const network = () => web.network();
+  const controller = new AbortController();
+  const {signal} = controller;
   const info = (navigator as Navigator & {connection?: EventTarget}).connection;
-  addEventListener('focus', wake);
-  addEventListener('pageshow', wake);
-  document.addEventListener('visibilitychange', wake);
-  addEventListener('online', network);
-  addEventListener('offline', network);
-  info?.addEventListener('change', network);
+  addEventListener('focus', web.wake, {signal});
+  addEventListener('pageshow', web.wake, {signal});
+  document.addEventListener('visibilitychange', web.wake, {signal});
+  addEventListener('online', web.network, {signal});
+  addEventListener('offline', web.network, {signal});
+  info?.addEventListener('change', web.network, {signal});
   void web.revalidate();
-  return () => {
-    removeEventListener('focus', wake);
-    removeEventListener('pageshow', wake);
-    document.removeEventListener('visibilitychange', wake);
-    removeEventListener('online', network);
-    removeEventListener('offline', network);
-    info?.removeEventListener('change', network);
-  };
+  return () => controller.abort();
 }

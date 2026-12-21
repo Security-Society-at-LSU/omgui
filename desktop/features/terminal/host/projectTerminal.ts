@@ -76,6 +76,7 @@ type Terminal = {
   output: string;
   truncated: boolean;
   exited?: string;
+  wake?: () => void;
 };
 
 function append(terminal: Terminal, text: string) {
@@ -86,6 +87,7 @@ function append(terminal: Terminal, text: string) {
     terminal.output = text.length >= terminalOutputLimit ? text.slice(-terminalOutputLimit)
       : terminal.output.slice(text.length - terminalOutputLimit) + text;
   }
+  terminal.wake?.();
 }
 
 export class ProjectTerminalHost {
@@ -121,6 +123,7 @@ export class ProjectTerminalHost {
         child.once('close', (code, killedBy) => {
           terminal.exited = killedBy ? `Terminal exited (${killedBy}).`
             : code ? `Terminal exited with code ${code}.` : 'Terminal exited.';
+          terminal.wake?.();
         });
         await once(child, 'spawn').catch(() => { throw new Error('Could not start the project shell.'); });
       } finally { await directory.close(); }
@@ -135,8 +138,18 @@ export class ProjectTerminalHost {
     }
   }
 
-  read(owner: object, session: string, handle: string): TerminalSnapshot {
-    return this.drain(owner, this.require(owner, session, handle));
+  read(owner: object, session: string, handle: string): Promise<TerminalSnapshot> {
+    const terminal = this.require(owner, session, handle);
+    if (terminal.output || terminal.exited) return Promise.resolve(this.drain(owner, terminal));
+    if (terminal.wake) throw new Error('A terminal read is already pending.');
+    return new Promise(resolve => {
+      terminal.wake = () => {
+        clearTimeout(timeout);
+        terminal.wake = undefined;
+        resolve(terminal.abort.signal.aborted ? cancelled() : this.drain(owner, terminal));
+      };
+      const timeout = setTimeout(terminal.wake, 5_000);
+    });
   }
 
   async submit(owner: object, session: string, handle: string, command: string): Promise<void> {
@@ -186,6 +199,7 @@ export class ProjectTerminalHost {
     if (this.terminals.get(owner) !== terminal) return;
     this.terminals.delete(owner);
     terminal.abort.abort();
+    terminal.wake?.();
     const child = terminal.child;
     if (child) {
       if (!terminal.exited) terminateTree(child);

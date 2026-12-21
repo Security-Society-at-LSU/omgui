@@ -27,38 +27,31 @@ export function useTileCatalog() {
       throw error;
     }
   }, []);
-  const retryTiles = useCallback(() => { void reloadTiles().catch(() => {}); }, [reloadTiles]);
+  const retryTiles = useCallback(() => reloadTiles().catch(() => {}), [reloadTiles]);
 
   useEffect(() => {
-    if (client().host === 'browser') {
-      const refresh = () => { if (document.visibilityState === 'visible') void reloadTiles().catch(() => {}); };
-      refresh();
-      window.addEventListener('omgui-workspace-changed', refresh);
-      window.addEventListener('focus', refresh);
-      document.addEventListener('visibilitychange', refresh);
-      return () => {
-        window.removeEventListener('omgui-workspace-changed', refresh);
-        window.removeEventListener('focus', refresh);
-        document.removeEventListener('visibilitychange', refresh);
-        tileRequest.current++;
-      };
-    }
+    const browser = client().host === 'browser';
+    const controller = new AbortController();
+    const {signal} = controller;
     let timer: number | undefined;
-    let disposed = false;
+
     async function refresh() {
-      try {
-        await reloadTiles();
-      } catch {
-      } finally {
-        if (!disposed) timer = window.setTimeout(() => void refresh(), tileRefreshMs);
-      }
+      if (browser && document.visibilityState !== 'visible') return;
+      await retryTiles();
+      if (!browser && !signal.aborted) timer = window.setTimeout(refresh, tileRefreshMs);
+    }
+
+    if (browser) {
+      window.addEventListener('omgui-workspace-changed', refresh, {signal});
+      window.addEventListener('focus', refresh, {signal});
+      document.addEventListener('visibilitychange', refresh, {signal});
     }
     void refresh();
     return () => {
-      disposed = true;
+      controller.abort();
       window.clearTimeout(timer);
       tileRequest.current++;
     };
-  }, [reloadTiles]);
+  }, [retryTiles]);
   return {tileCatalog, retryTiles, reloadTiles};
 }

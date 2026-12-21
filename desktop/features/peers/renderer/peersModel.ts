@@ -1,5 +1,5 @@
 import {isPeerKeyShape, MAX_GRANT_HOURS} from '../shared/peers';
-import type {GrantRequest, Permission, ResourceRow} from '../shared/api';
+import type {GrantRequest, PeerRow, Permission, ResourceRow} from '../shared/api';
 
 export type PeerSort = 'name' | 'online' | 'seen' | 'version';
 export const PEER_SORTS: readonly {value: PeerSort; label: string}[] = [
@@ -9,13 +9,13 @@ export const PEER_SORTS: readonly {value: PeerSort; label: string}[] = [
   {value: 'version', label: 'App version'},
 ];
 
-export interface Contact {
-  key: string;
-  name: string;
-  source: string;
-  online: boolean;
-  seenMs: number | null;
-  appVersion: string;
+type SearchableContact = Pick<PeerRow, 'key' | 'name' | 'source'>;
+export type Contact = SearchableContact & Pick<PeerRow, 'online' | 'lastSeenMs' | 'appVersion'>;
+
+export function filterContacts<T extends SearchableContact>(rows: readonly T[], filter: string): T[] {
+  const term = filter.trim().toLowerCase();
+  if (!term) return [...rows];
+  return rows.filter(row => [row.name, row.key, row.source].some(field => field.toLowerCase().includes(term)));
 }
 
 function version(text: string): number[] | null {
@@ -31,11 +31,9 @@ function compareVersions(a: string, b: string): number {
 }
 
 export function arrangeContacts<T extends Contact>(rows: readonly T[], filter: string, sort: PeerSort): T[] {
-  const term = filter.trim().toLowerCase();
-  const kept = term ? rows.filter(row => [row.name, row.key, row.source].some(field => field.toLowerCase().includes(term))) : [...rows];
-  return kept.sort((a, b) => {
+  return filterContacts(rows, filter).sort((a, b) => {
     const order = sort === 'online' ? Number(b.online) - Number(a.online)
-      : sort === 'seen' ? (b.seenMs ?? -1) - (a.seenMs ?? -1)
+      : sort === 'seen' ? (b.lastSeenMs ?? -1) - (a.lastSeenMs ?? -1)
       : sort === 'version' ? compareVersions(a.appVersion, b.appVersion)
       : 0;
     if (order) return order;
@@ -55,7 +53,7 @@ export function keyProblem(input: string, own: string | undefined): string | nul
   return own && bare === own.toLowerCase() ? OWN_KEY : null;
 }
 
-export interface GrantForm {
+interface GrantForm {
   resource: string | null;
   permission: Permission;
   ttlHours: string;
@@ -114,4 +112,32 @@ export function folderCrumbs(folder: string, path: string): [string, string][] {
 
 export function scanNotice(found: number): string {
   return `Tailnet scan found ${found} node${found === 1 ? '' : 's'}`;
+}
+
+export interface ForkNavigation {
+  navigation: {current: number};
+  select(session: string): void;
+  invalidateHistory(): void;
+}
+
+export async function forkRemoteSession(fork: () => Promise<{sessionId: string}>, {navigation, select, invalidateHistory}: ForkNavigation) {
+  const request = navigation.current;
+  const {sessionId} = await fork();
+  if (navigation.current === request) select(sessionId);
+  invalidateHistory();
+}
+
+const savingFiles = new Set<string>();
+
+export async function saveFolderDraft<T>(screen: string, path: string, base: string,
+  read: () => Promise<string | null>, write: () => Promise<T>) {
+  const key = JSON.stringify([screen, path]);
+  if (savingFiles.has(key)) throw new Error('Another tile is saving this file. Try again when it finishes.');
+  savingFiles.add(key);
+  try {
+    if (await read() !== base) throw new Error('This file changed. Copy your edits before reopening it to see the latest version.');
+    return await write();
+  } finally {
+    savingFiles.delete(key);
+  }
 }

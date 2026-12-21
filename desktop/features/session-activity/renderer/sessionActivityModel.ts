@@ -1,147 +1,91 @@
 import {client} from './client';
 import type {DelegatedChild} from './api';
-import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {
+  createContext, createElement, type ReactNode, useCallback, useContext, useEffect, useLayoutEffect,
+  useMemo, useRef, useState,
+} from 'react';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import type {
   ActivityTone, AgentItem, AgentPresence, BackgroundJobItem, BtwRecord, BtwSnapshot, HarnessAvailabilityStatus,
-  SessionActivitySnapshot, SessionTreeRow,
+  SessionActivitySnapshot, SessionTreeRow, SessionTreeSnapshot, AgentTranscriptPayload,
 } from '../shared/api';
-import {sessionStateChanged, useSessionChanges} from '../../../ui/sessionFeed';
+import {SessionFeed, useSessionChanges} from '../../../ui/sessionFeed';
+import {
+  createSessionReaders, type ChangeScope, type Load, type Poll, type Snapshot, type Subscribe,
+} from './sessionReaders';
+import {createTimelineSessions, readTimeline, type TimelineView} from './useSessionTimeline';
+
+export type TranscriptReading = Pick<AgentTranscriptPayload['transcript'], 'messages'> & {title?: string; working?: boolean};
 
 export const AGENT_TAIL_LINES = 200;
-const FEED_REFRESH_MS = 200;
 
-interface SnapshotState<T> {
-  snapshot?: T;
-  error?: string;
+export function createSnapshotSessions<T>(subscribe: Subscribe) {
+  return createSessionReaders<T, T>(subscribe, snapshot => snapshot);
 }
 
-type ChangeScope<T> = 'all' | 'selected'
-  | ((snapshot: T | undefined, changed: readonly string[], removed: readonly string[]) => boolean);
+function createActivitySessions(subscribe: Subscribe) {
+  return {
+    timelines: createTimelineSessions(subscribe),
+    activity: createSnapshotSessions<SessionActivitySnapshot>(subscribe),
+    trees: createSnapshotSessions<SessionTreeSnapshot>(subscribe),
+    questions: createSnapshotSessions<BtwSnapshot>(subscribe),
+    transcripts: createSnapshotSessions<TranscriptReading>(subscribe),
+  };
+}
 
-export function useSessionSnapshot<T>(
+type ActivityReaders = ReturnType<typeof createActivitySessions>;
+const ActivitySessions = createContext<ActivityReaders | null>(null);
+
+export function ActivitySessionProvider({children}: {children: ReactNode}) {
+  const subscribe = useSessionChanges();
+  const value = useMemo(() => createActivitySessions(subscribe), [subscribe]);
+  return createElement(ActivitySessions.Provider, {value}, children);
+}
+
+export function useActivitySessions(): ActivityReaders {
+  const sessions = useContext(ActivitySessions);
+  const feed = useContext(SessionFeed);
+  return useMemo(() => sessions ?? createActivitySessions(feed?.subscribe ?? (() => () => {})), [sessions, feed]);
+}
+
+export function useSessionTimeline(id: string | null, shown: boolean): TimelineView & {refresh(): void} {
+  const {timelines} = useActivitySessions();
+  const {current: {snapshot, error}, refresh} =
+    useSessionSnapshot(timelines, shown ? id : null, shown, readTimeline, 'selected');
+  return {...snapshot, error, refresh};
+}
+
+export function useSessionSnapshot<T, U>(
+  sessions: ReturnType<typeof createSessionReaders<T, U>>,
   sessionId: string | null,
   shown: boolean,
-  load: ((sessionId: string) => Promise<T>) & {invalidate?: (id: string) => void},
+  load: Load<U>,
   scope: ChangeScope<T>,
-  pollInterval?: (snapshot: T | undefined) => number | undefined,
+  poll?: Poll<T>,
+  key = sessionId,
 ) {
-  const subscribe = useSessionChanges();
-  const [current, setCurrent] = useState<SnapshotState<T> & {id?: string}>({});
-  const requestRef = useRef<(() => void) | undefined>(undefined);
-  const updateVersion = useRef(0);
-  const refresh = useCallback(() => {
-    if (sessionId) load.invalidate?.(sessionId);
-    requestRef.current?.();
-  }, [load, sessionId]);
-  const updateSnapshot = useCallback((update: (snapshot: T) => T) => {
-    updateVersion.current++;
-    setCurrent(prev => prev.snapshot === undefined ? prev : {...prev, snapshot: update(prev.snapshot)});
-    refresh();
-  }, [refresh]);
+  const source = useMemo(() => ({sessions, key}), [sessions, key]);
+  const [state, setState] = useState<{source: typeof source; current: Snapshot<T>}>();
+  const updateSnapshot = useCallback((update?: (snapshot: T) => T) => {
+    if (key) sessions.refresh(key, update);
+  }, [sessions, key]);
+  const refresh = useCallback(() => updateSnapshot(), [updateSnapshot]);
 
   useEffect(() => {
-    if (!shown || !sessionId) return;
-    const id: string = sessionId;
-    let active = true;
-    let running = false;
-    let queued = false;
-    let snapshot: T | undefined;
-    let timer: number | undefined;
-    let feedScheduled = false;
-    let lastReadAt = -Infinity;
-
-    function request() {
-      if (!active || queued) return;
-      window.clearTimeout(timer);
-      timer = undefined;
-      feedScheduled = false;
-      queued = true;
-      if (!running) queueMicrotask(run);
-    }
-
-    async function run() {
-      if (!active) return;
-      queued = false;
-      running = true;
-      lastReadAt = performance.now();
-      const version = updateVersion.current;
-      try {
-        const next = await load(id);
-        if (active && version === updateVersion.current) {
-          snapshot = next;
-          setCurrent({id, snapshot: next});
-        }
-      } catch (error) {
-        if (active && version === updateVersion.current) {
-          setCurrent(prev => ({id, snapshot: prev.id === id ? prev.snapshot : undefined, error: errorMessage(error)}));
-        }
-      } finally {
-        running = false;
-        if (active && queued) queueMicrotask(run);
-        else if (active && timer === undefined) {
-          const interval = pollInterval?.(snapshot);
-          if (interval !== undefined) timer = window.setTimeout(request, interval);
-        }
-      }
-    }
-
-    requestRef.current = request;
-    const unsubscribe = subscribe(changes => {
-      load.invalidate?.(id);
-      if (typeof scope === 'function' && !sessionStateChanged(changes, id)
-        && !scope(running ? undefined : snapshot, changes.changed, changes.removed)) return;
-      if (queued || feedScheduled) return;
-      const delay = lastReadAt + FEED_REFRESH_MS - performance.now();
-      if (delay <= 0) request();
-      else {
-        window.clearTimeout(timer);
-        feedScheduled = true;
-        timer = window.setTimeout(request, delay);
-      }
-    }, scope === 'selected' ? id : undefined);
-    request();
-    return () => {
-      active = false;
-      requestRef.current = undefined;
-      unsubscribe();
-      window.clearTimeout(timer);
-    };
-  }, [subscribe, sessionId, shown, load, scope, pollInterval]);
-
-  return {current: current.id === sessionId ? current : {}, refresh, updateSnapshot};
-}
-
-function affectsAgents(
-  snapshot: SessionActivitySnapshot | undefined,
-  changed: readonly string[],
-  removed: readonly string[],
-): boolean {
-  if (!snapshot) return changed.length > 0 || removed.length > 0;
-  return snapshot.agents.some(({childSessionId: id}) => id !== undefined
-    && (changed.includes(id) || removed.includes(id)));
-}
-
-function pollDelegatedPresence(snapshot: SessionActivitySnapshot | undefined): number | undefined {
-  if (snapshot?.agents.some(agent => agent.childSessionId && agent.presence !== 'asleep')) return 2_500;
-}
-
-export function createActivityRead(load: (id: string) => Promise<SessionActivitySnapshot>) {
-  const pending = new Map<string, Promise<SessionActivitySnapshot>>();
-  function read(id: string) {
-    const existing = pending.get(id);
-    if (existing) return existing;
-    const request = load(id).finally(() => {
-      if (pending.get(id) === request) pending.delete(id);
+    if (!source.key || !sessionId) return setState(undefined);
+    if (!shown) return;
+    return source.sessions.watch(source.key, sessionId, load, {
+      scope,
+      poll,
+      receive: current => setState({source, current}),
     });
-    pending.set(id, request);
-    return request;
-  }
-  read.invalidate = (id: string) => pending.delete(id);
-  return read;
+  }, [source, sessionId, shown, load, scope, poll]);
+
+  const current: Snapshot<T> = state?.source === source ? state.current : {};
+  return {current, refresh, updateSnapshot};
 }
 
-const readActivity = createActivityRead(id => client().sessionActivity(id));
+const readActivity = (id: string) => client().sessionActivity(id);
 
 export function localActivitySession(session: string | null) {
   return session?.startsWith('peer:') ? null : session;
@@ -149,14 +93,24 @@ export function localActivitySession(session: string | null) {
 
 const selectedSession = {scope: 'selected', poll: undefined} as const;
 export const activityRefresh = {
-  agents: {scope: affectsAgents, poll: pollDelegatedPresence},
+  agents: {
+    scope(snapshot: SessionActivitySnapshot | undefined, changed: readonly string[], removed: readonly string[]) {
+      if (!snapshot) return changed.length > 0 || removed.length > 0;
+      return snapshot.agents.some(({childSessionId: id}) => id !== undefined
+        && (changed.includes(id) || removed.includes(id)));
+    },
+    poll(snapshot?: SessionActivitySnapshot) {
+      if (snapshot?.agents.some(agent => agent.childSessionId && agent.presence !== 'asleep')) return 2_500;
+    },
+  },
   jobs: selectedSession,
   delegated: selectedSession,
 };
 
 export function useSessionActivity(sessionId: string | null, shown: boolean, view: keyof typeof activityRefresh) {
   const {scope, poll} = activityRefresh[view];
-  const {current, refresh} = useSessionSnapshot(localActivitySession(sessionId), shown, readActivity, scope, poll);
+  const {activity} = useActivitySessions();
+  const {current, refresh} = useSessionSnapshot(activity, localActivitySession(sessionId), shown, readActivity, scope, poll);
   return {current, refresh};
 }
 
@@ -176,6 +130,29 @@ export function useDelegatedChildren({session, visible}: {session: string | null
   return {children, stop, error: current.error};
 }
 
+export function usePanelActions<Pending extends object>() {
+  const [pending, setPending] = useState<Partial<Pending>>({});
+  const [error, setError] = useState<string>();
+
+  const run = useCallback(async <Key extends keyof Pending>(key: Key, target: Pending[Key], action: () => Promise<void>) => {
+    setError(undefined);
+    setPending(previous => ({...previous, [key]: target}));
+    try {
+      await action();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setPending(previous => {
+        const next = {...previous};
+        delete next[key];
+        return next;
+      });
+    }
+  }, []);
+
+  return {pending, error, run};
+}
+
 export function usePanelNavigationGuard() {
   const active = useRef(false);
   useLayoutEffect(() => {
@@ -185,58 +162,32 @@ export function usePanelNavigationGuard() {
   return active;
 }
 
-type AgentPresenceCounts = Record<AgentPresence, number>;
-
-export function agentCountsByPresence(agents: readonly AgentItem[]): AgentPresenceCounts {
-  const counts: AgentPresenceCounts = {live: 0, idle: 0, asleep: 0};
-  for (const agent of agents) {
-    counts[agent.presence]++;
-  }
+export function agentCountsByPresence(agents: readonly AgentItem[]) {
+  const counts = {live: 0, idle: 0, asleep: 0};
+  for (const agent of agents) counts[agent.presence]++;
   return counts;
 }
 
-export function filterAgentsByPresence(
-  agents: readonly AgentItem[],
-  presence: AgentPresence,
-): AgentItem[] {
+export function filterAgentsByPresence(agents: readonly AgentItem[], presence: AgentPresence) {
   return agents.filter(agent => agent.presence === presence);
 }
 
 export function chooseInitialAgentPresence(agents: readonly AgentItem[]): AgentPresence {
   const counts = agentCountsByPresence(agents);
-  if (counts.live > 0) return 'live';
-  if (counts.idle > 0) return 'idle';
-  if (counts.asleep > 0) return 'asleep';
-  return 'live';
+  if (!agents.length || counts.live) return 'live';
+  return counts.idle ? 'idle' : 'asleep';
 }
 
-export function runningJobCount(jobs: readonly BackgroundJobItem[]): number {
-  let count = 0;
-  for (const job of jobs) {
-    if (job.running) count++;
-  }
-  return count;
+export function runningJobCount(jobs: readonly BackgroundJobItem[]) {
+  return jobs.reduce((count, job) => job.running ? count + 1 : count, 0);
 }
 
-interface OutputTailView {
-  shown: string;
-  totalLines: number;
-  truncated: boolean;
-}
-
-export function tailLines(output: string, maxLines = AGENT_TAIL_LINES): OutputTailView {
-  if (!output) {
-    return {shown: '', totalLines: 0, truncated: false};
-  }
+export function tailLines(output: string, maxLines = AGENT_TAIL_LINES) {
+  if (!output) return {shown: '', totalLines: 0, truncated: false};
   const lines = output.split(/\r?\n/);
-  if (lines.length <= maxLines) {
-    return {shown: output, totalLines: lines.length, truncated: false};
-  }
-  return {
-    shown: lines.slice(-maxLines).join('\n'),
-    totalLines: lines.length,
-    truncated: true,
-  };
+  const truncated = lines.length > maxLines;
+  const shown = truncated ? lines.slice(-maxLines).join('\n') : output;
+  return {shown, totalLines: lines.length, truncated};
 }
 
 const secondsFormat = new Intl.NumberFormat(undefined, {maximumFractionDigits: 2});
@@ -261,85 +212,54 @@ export function formatDurationMs(elapsedMs?: number): string {
 export function formatTimestampMs(timestampMs?: number): string {
   if (timestampMs === undefined || !Number.isFinite(timestampMs) || timestampMs <= 0) return '';
   try {
-    return new Date(timestampMs).toLocaleTimeString([], {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    });
+    return new Date(timestampMs).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
   } catch {
     return String(timestampMs);
   }
 }
 
 export function toneClassName(tone: ActivityTone): string {
-  switch (tone) {
-    case 'accent': return 'activity-tone-accent';
-    case 'ok': return 'activity-tone-ok';
-    case 'warn': return 'activity-tone-warn';
-    case 'danger': return 'activity-tone-danger';
-    case 'muted': return 'activity-tone-muted';
-  }
+  return `activity-tone-${tone}`;
 }
 
-export function toggleSessionCollapsed(
-  collapsed: ReadonlySet<string>,
-  sessionId: string,
-): Set<string> {
+export function toggleSessionCollapsed(collapsed: ReadonlySet<string>, sessionId: string) {
   const next = new Set(collapsed);
-  if (next.has(sessionId)) next.delete(sessionId);
-  else next.add(sessionId);
+  if (!next.delete(sessionId)) next.add(sessionId);
   return next;
 }
 
-export function visibleTreeRows(
-  rows: readonly SessionTreeRow[],
-  collapsedIds: ReadonlySet<string>,
-): SessionTreeRow[] {
-  const visible: SessionTreeRow[] = [];
-  let skipAboveDepth: number | null = null;
-  for (const row of rows) {
-    if (skipAboveDepth !== null) {
-      if (row.depth > skipAboveDepth) continue;
-      skipAboveDepth = null;
-    }
-    visible.push(row);
-    if (row.kind === 'session' && row.hasChildren && collapsedIds.has(row.sessionId)) {
-      skipAboveDepth = row.depth;
-    }
-  }
-  return visible;
+export function visibleTreeRows(rows: readonly SessionTreeRow[], collapsedIds: ReadonlySet<string>) {
+  let collapsedDepth = Infinity;
+  return rows.filter(row => {
+    if (row.depth > collapsedDepth) return false;
+    const collapsed = row.kind === 'session' && row.hasChildren && collapsedIds.has(row.sessionId);
+    collapsedDepth = collapsed ? row.depth : Infinity;
+    return true;
+  });
 }
 
 export function isBtwRecordRunning(record: Pick<BtwRecord, 'status' | 'followUps'>): boolean {
-  if (record.status === 'running') return true;
-  return record.followUps.some(turn => turn.status === 'running');
+  return record.status === 'running' || record.followUps.some(turn => turn.status === 'running');
 }
 
 export function isBtwBusy(snapshot?: Pick<BtwSnapshot, 'running' | 'records'> | null): boolean {
-  if (!snapshot) return false;
-  return snapshot.running || snapshot.records.some(isBtwRecordRunning);
+  return !!snapshot && (snapshot.running || snapshot.records.some(isBtwRecordRunning));
 }
 
-export function canAskBtw(
-  snapshot: Pick<BtwSnapshot, 'available' | 'bound'> | null | undefined,
-  question: string,
-): boolean {
-  return Boolean(snapshot?.available && snapshot?.bound && question.trim().length > 0);
+type BtwAvailability = Pick<BtwSnapshot, 'available' | 'bound' | 'reason'>;
+
+export function canAskBtw(snapshot: Omit<BtwAvailability, 'reason'> | null | undefined, question: string) {
+  return Boolean(snapshot?.available && snapshot.bound && question.trim());
 }
 
-export function btwUnavailableMessage(
-  snapshot: Pick<BtwSnapshot, 'available' | 'bound' | 'reason'> | null | undefined,
-): string {
+export function btwUnavailableMessage(snapshot: BtwAvailability | null | undefined) {
   if (!snapshot) return 'Loading side questions…';
   if (!snapshot.available) return snapshot.reason ?? 'Side questions need an omp session';
   if (!snapshot.bound) return snapshot.reason ?? 'Send a message first to start this session';
   return '';
 }
 
-export function upsertBtwRecord(
-  records: readonly BtwRecord[],
-  updated: BtwRecord,
-): BtwRecord[] {
+export function upsertBtwRecord(records: readonly BtwRecord[], updated: BtwRecord) {
   const index = records.findIndex(record => record.id === updated.id);
   if (index < 0) return [updated, ...records];
   const next = records.slice();
@@ -347,16 +267,15 @@ export function upsertBtwRecord(
   return next;
 }
 
-export function harnessStatusPresentation(status: HarnessAvailabilityStatus): {
-  label: string;
-  tone: ActivityTone;
-} {
-  switch (status) {
-    case 'ready': return {label: 'Ready', tone: 'ok'};
-    case 'notInstalled': return {label: 'Not installed', tone: 'danger'};
-    case 'unreachable': return {label: 'Unreachable', tone: 'warn'};
-    case 'incompatible': return {label: 'Incompatible', tone: 'warn'};
-    case 'failed': return {label: 'Check failed', tone: 'danger'};
-    case 'unknown': return {label: 'Unchecked', tone: 'muted'};
-  }
+const harnessStatuses: Record<HarnessAvailabilityStatus, {readonly label: string; readonly tone: ActivityTone}> = {
+  ready: {label: 'Ready', tone: 'ok'},
+  notInstalled: {label: 'Not installed', tone: 'danger'},
+  unreachable: {label: 'Unreachable', tone: 'warn'},
+  incompatible: {label: 'Incompatible', tone: 'warn'},
+  failed: {label: 'Check failed', tone: 'danger'},
+  unknown: {label: 'Unchecked', tone: 'muted'},
+};
+
+export function harnessStatusPresentation(status: HarnessAvailabilityStatus) {
+  return harnessStatuses[status];
 }
