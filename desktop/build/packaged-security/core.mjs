@@ -32,7 +32,7 @@ export function validateExecutablePath(raw, platform = process.platform) {
   const actual = basename(raw);
   const matches = platform === 'win32' ? actual.toLowerCase() === expected : actual === expected;
   if (!matches) throw new Error(`Expected the extracted ${expected} executable, got ${actual}`);
-  if (platform === 'darwin' && !/\.app\/Contents\/MacOS$/.test(dirname(resolve(raw)))) {
+  if (platform === 'darwin' && !/\.app[\\/]Contents[\\/]MacOS$/.test(dirname(resolve(raw)))) {
     throw new Error('Expected the omgui executable inside an extracted .app bundle');
   }
   return resolve(raw);
@@ -65,7 +65,7 @@ export async function inspectPackagedApp(executable, platform = process.platform
   ];
   for (const entry of required) {
     const file = await stat(join(appDir, entry)).catch(() => null);
-    if (!file?.isFile()) throw new Error(`Missing packaged file: ${relative(root, appDir)}/${entry}`);
+    if (!file?.isFile()) throw new Error(`Missing packaged file: ${relative(root, appDir).replaceAll('\\', '/')}/${entry}`);
   }
   let manifest;
   try {

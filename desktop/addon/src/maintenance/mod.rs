@@ -4,6 +4,7 @@ use napi::{Error, Result, Status};
 use napi_derive::napi;
 use omgui_napi::{blocking, operation_error};
 
+#[cfg_attr(test, allow(dead_code, reason = "napi registers it outside test builds; calling it in tests would switch the test process to packaged helper lookup"))]
 #[napi]
 fn use_packaged_companions() -> Result<()> {
     let exe = std::env::current_exe().map_err(|error| operation_error("Find the packaged app", error))?;
