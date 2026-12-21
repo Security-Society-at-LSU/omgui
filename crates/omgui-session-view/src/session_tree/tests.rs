@@ -78,24 +78,16 @@ fn forks_hang_under_their_turns_and_cycles_become_roots() {
 
 #[test]
 fn collect_family_ids_breaks_cycles_and_marks_parents() {
-    let links = HashMap::from([
-        ("root", (None, None)),
-        ("child", (Some("root"), Some(5))),
-        ("grandchild", (Some("child"), Some(8))),
-        ("other", (None, None)),
-    ]);
-    let (mut family, parents) = collect_family_ids(&links, "grandchild");
-    family.sort();
-    assert_eq!(family, ["child", "grandchild", "root"]);
-    assert!(parents.contains("root"));
-    assert!(parents.contains("child"));
-    assert!(!parents.contains("grandchild"));
-    assert!(!family.contains(&"other".to_owned()));
+    let links = [("root", None), ("child", Some("root")), ("grandchild", Some("child")), ("other", None)];
+    let family = collect_family_ids(links, "grandchild");
+    assert_eq!(family, [("root".to_owned(), true), ("child".to_owned(), true), ("grandchild".to_owned(), false)]);
 
-    let cycle = HashMap::from([("a", (Some("b"), None)), ("b", (Some("a"), None))]);
-    let (mut cyc_family, _) = collect_family_ids(&cycle, "a");
-    cyc_family.sort();
-    assert_eq!(cyc_family, ["a", "b"]);
+    let broken = [("solo", Some("missing")), ("other", Some("missing"))];
+    assert_eq!(collect_family_ids(broken, "solo"), [("solo".to_owned(), false)]);
+
+    let mut cycle = collect_family_ids([("a", Some("b")), ("b", Some("a"))], "a");
+    cycle.sort();
+    assert_eq!(cycle, [("a".to_owned(), true), ("b".to_owned(), true)]);
 }
 
 #[test]

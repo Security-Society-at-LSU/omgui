@@ -56,35 +56,29 @@ pub struct SessionTreeSnapshot {
     pub rows: Vec<SessionTreeRow>,
 }
 
-pub fn collect_family_ids(
-    links: &HashMap<&str, (Option<&str>, Option<u64>)>,
+pub fn collect_family_ids<'a>(
+    links: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
     current: &str,
-) -> (Vec<String>, HashSet<String>) {
+) -> Vec<(String, bool)> {
+    let parents: HashMap<_, _> = links.into_iter().collect();
     let mut top = current;
     let mut seen = HashSet::from([top]);
-    while let Some(parent) = links.get(top).and_then(|link| link.0) {
-        if !links.contains_key(parent) || !seen.insert(parent) {
-            break;
-        }
+    while let Some(&Some(parent)) = parents.get(top) {
+        if !parents.contains_key(parent) || !seen.insert(parent) { break; }
         top = parent;
     }
     let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (&id, link) in links {
-        if let Some(parent) = link.0 {
-            children.entry(parent).or_default().push(id);
-        }
+    for (id, parent) in parents {
+        if let Some(parent) = parent { children.entry(parent).or_default().push(id); }
     }
     let mut family = Vec::new();
     let mut queue = vec![top];
-    let mut parents_with_children = HashSet::new();
     while let Some(id) = queue.pop() {
-        family.push(id.to_owned());
-        if let Some(branches) = children.get(id) {
-            parents_with_children.insert(id.to_owned());
-            queue.extend(branches.iter().copied().filter(|&child| child != top));
-        }
+        let branches = children.remove(id).unwrap_or_default();
+        family.push((id.to_owned(), !branches.is_empty()));
+        queue.extend(branches.into_iter().filter(|&child| child != top));
     }
-    (family, parents_with_children)
+    family
 }
 
 pub fn project_session_tree(
@@ -168,11 +162,6 @@ impl Tree<'_> {
         for &child in delegates {
             self.emit(child, depth + 1, rows);
         }
-        let point = |c: usize| {
-            let at = self.sessions[c].forked_at.unwrap_or(0);
-            let after = info.turns.partition_point(|t| t.seq <= at);
-            (after, after.checked_sub(1).map_or(at, |i| info.turns[i].seq))
-        };
         let mut turns = info.turns.iter().enumerate().peekable();
         let mut emit_turns = |through: usize, rows: &mut Vec<SessionTreeRow>| {
             if !is_current { return; }
@@ -180,15 +169,19 @@ impl Tree<'_> {
                 rows.push(row(Kind::Turn, format!("turn:{id}:{}", t.node_id), t.prompt.clone(), Some(t.node_id), Some(t.seq)));
             }
         };
-        for run in forks.chunk_by(|&a, &b| point(a) == point(b)) {
-            let (after, seq) = point(run[0]);
-            emit_turns(after, rows);
-            let turn = after.checked_sub(1).map(|i| &info.turns[i]);
-            let prompt = turn.map_or_else(|| format!("at #{seq}"), |t| t.prompt.clone());
-            rows.push(row(Kind::ForkPoint, format!("fork:{id}:{seq}"), prompt, turn.map(|t| t.node_id), Some(seq)));
-            for &child in run {
-                self.emit(child, depth + 2, rows);
+        let mut marker = None;
+        for &child in forks {
+            let at = self.sessions[child].forked_at.unwrap_or(0);
+            let after = info.turns.partition_point(|t| t.seq <= at);
+            let turn = info.turns[..after].last();
+            let seq = turn.map_or(at, |t| t.seq);
+            if marker != Some((after, seq)) {
+                marker = Some((after, seq));
+                emit_turns(after, rows);
+                let prompt = turn.map_or_else(|| format!("at #{seq}"), |t| t.prompt.clone());
+                rows.push(row(Kind::ForkPoint, format!("fork:{id}:{seq}"), prompt, turn.map(|t| t.node_id), Some(seq)));
             }
+            self.emit(child, depth + 2, rows);
         }
         emit_turns(info.turns.len(), rows);
     }

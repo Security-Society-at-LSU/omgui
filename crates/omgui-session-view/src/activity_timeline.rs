@@ -92,17 +92,17 @@ pub struct Usage {
 }
 
 impl Usage {
-    fn read(node: &Node, mode: UsageMode, explicitly_recorded: bool) -> Option<Self> {
+    fn read(node: &Node, mode: UsageMode, mut recorded: bool) -> Option<Self> {
+        let mut tokens = |name| count(node, name).inspect(|_| recorded = true);
         let usage = Self {
             mode,
-            input: count(node, attr::INPUT_TOKENS),
-            output: count(node, attr::OUTPUT_TOKENS),
-            total: count(node, attr::TOTAL_TOKENS),
-            cache_read: count(node, attr::CACHE_READ_TOKENS),
-            cache_write: count(node, attr::CACHE_WRITE_TOKENS),
+            input: tokens(attr::INPUT_TOKENS),
+            output: tokens(attr::OUTPUT_TOKENS),
+            total: tokens(attr::TOTAL_TOKENS),
+            cache_read: tokens(attr::CACHE_READ_TOKENS),
+            cache_write: tokens(attr::CACHE_WRITE_TOKENS),
         };
-        (explicitly_recorded || [usage.input, usage.output, usage.total, usage.cache_read, usage.cache_write]
-            .iter().any(Option::is_some)).then_some(usage)
+        recorded.then_some(usage)
     }
 
     fn add(self, next: Self) -> Self {
@@ -125,16 +125,17 @@ struct Readings {
 }
 
 fn readings(dom: &Dom, owner: &Node, harness: &str) -> Readings {
-    let children = || dom.children_of_kind(owner.id, E::Usage);
+    let mut children = dom.children_of_kind(owner.id, E::Usage).peekable();
+    let Some(first) = children.next() else { return Readings::default() };
     let legacy_mode = match (owner.kind, harness) {
-        (E::Turn, "codex") if children().nth(1).is_some() => UsageMode::Step,
+        (E::Turn, "codex") if children.peek().is_some() => UsageMode::Step,
         (E::Turn, "codex" | "claude-code" | "opencode") | (E::Job, "omp") => UsageMode::Cumulative,
         _ => UsageMode::Step,
     };
     let mut steps = None;
     let mut aggregate = None;
     let mut duration = None;
-    for node in children() {
+    for node in std::iter::once(first).chain(children) {
         let recorded = UsageMode::recorded(node);
         let mode = recorded.unwrap_or(legacy_mode);
         if (owner.kind != E::Turn || mode == UsageMode::Cumulative)
@@ -273,7 +274,6 @@ impl<'a> Projection<'a> {
     }
 
     fn mirrors_shell(&mut self, node: &Node) -> bool {
-        if node.str_attr(attr::KIND) != Some(JobKind::Shell.as_str()) { return false; }
         if node.attr(attr::CALL).is_some() { return linked_call(self.dom, node).is_some_and(|call| call.id.0 != 0); }
         self.harness == "omp" && self.legacy_shells.mirrors_call(self.dom, node)
     }
@@ -292,10 +292,12 @@ impl<'a> Projection<'a> {
             }
             E::Call if direct(dom, node) => (RowKind::Call, node.str_attr(attr::TOOL).unwrap_or("Tool call"), None, Some(node.id)),
             E::Job => {
-                let label = if node.str_attr(attr::KIND) == Some(JobKind::Shell.as_str()) { "Shell job" } else { "Delegated job" };
+                let shell = node.str_attr(attr::KIND) == Some(JobKind::Shell.as_str());
+                let label = if shell { "Shell job" } else { "Delegated job" };
                 let detail = number(node, attr::EXIT_CODE).map(|code| format!("Exit code: {code}"))
                     .or_else(|| node.str_attr(attr::MODEL).and_then(metadata));
-                (RowKind::Job, label, detail, (direct(dom, node) && !self.mirrors_shell(node)).then_some(node.id))
+                let anchored = direct(dom, node) && !(shell && self.mirrors_shell(node));
+                (RowKind::Job, label, detail, anchored.then_some(node.id))
             }
             E::Decision => {
                 let label = match node.str_attr(attr::KIND) {
@@ -407,6 +409,7 @@ impl Change {
 pub fn delta(dom: &Dom, changes: impl IntoIterator<Item = Change>) -> TimelineUpdate {
     let mut projection = Projection::new(dom);
     let mut changed = BTreeMap::<NodeId, bool>::new();
+    let mut scanned = HashSet::new();
     for change in changes {
         let id = match change {
             Change::Neutral => continue,
@@ -415,42 +418,39 @@ pub fn delta(dom: &Dom, changes: impl IntoIterator<Item = Change>) -> TimelineUp
         };
         let Some(node) = dom.get(id) else { continue; };
         if matches!(change, Change::Text(_)) && !matches!(node.kind, E::Compaction | E::Ext) { continue; }
+        let identity = matches!(change, Change::Identity(_));
+        let inserted = matches!(change, Change::Insert(_));
         match node.kind {
-            E::Session => {
-                if matches!(change, Change::Harness(_)) { return snapshot(dom); }
-                continue;
-            }
+            E::Session if matches!(change, Change::Harness(_)) => return snapshot(dom),
             E::Result if dom.get(node.parent).is_some_and(|call| call.attr(attr::STATUS).is_some()) => continue,
             E::Usage | E::Result => {
                 changed.entry(node.parent).or_default();
                 continue;
+            }
+            E::Message if identity || inserted && node.is_user_message() => {
+                if identity && scanned.insert((node.parent, E::Message)) {
+                    for sibling in dom.children_of_kind(node.parent, E::Message).filter(|n| assistant(n)) {
+                        changed.entry(sibling.id).or_default();
+                    }
+                }
+                if dom.get(node.parent).is_some_and(|parent| parent.kind == E::Turn) {
+                    changed.entry(node.parent).or_default();
+                }
+            }
+            E::Call if projection.harness == "omp" && (inserted || identity) && scanned.insert((node.parent, E::Job)) => {
+                for job in dom.children_of_kind(node.parent, E::Job)
+                    .filter(|job| job.str_attr(attr::KIND) == Some(JobKind::Shell.as_str()) && job.attr(attr::CALL).is_none() && job.attr(attr::ID).is_some())
+                {
+                    changed.entry(job.id).or_default();
+                }
             }
             E::Turn | E::Message | E::Call | E::Job | E::Decision | E::Ext | E::Compaction => {}
             _ => continue,
         }
         let may_disappear = !matches!(change, Change::Insert(_) | Change::Text(_)) && matches!(node.kind, E::Message | E::Ext);
         *changed.entry(id).or_default() |= may_disappear;
-        let identity = matches!(change, Change::Identity(_));
-        let inserted = matches!(change, Change::Insert(_));
-        if node.kind == E::Message && (identity || inserted && node.is_user_message()) {
-            if identity {
-                for sibling in dom.children_of_kind(node.parent, E::Message).filter(|n| assistant(n)) {
-                    changed.entry(sibling.id).or_default();
-                }
-            }
-            if dom.get(node.parent).is_some_and(|parent| parent.kind == E::Turn) {
-                changed.entry(node.parent).or_default();
-            }
-        }
-        if projection.harness == "omp" && node.kind == E::Call && (inserted || identity) {
-            for job in dom.children_of_kind(node.parent, E::Job)
-                .filter(|job| job.str_attr(attr::KIND) == Some(JobKind::Shell.as_str()) && job.attr(attr::CALL).is_none() && job.attr(attr::ID).is_some())
-            {
-                changed.entry(job.id).or_default();
-            }
-        }
-        if matches!(node.kind, E::Job | E::Decision) && matches!(change, Change::Link(_))
-            || node.kind == E::Message && identity
+        if matches!((node.kind, change), (E::Job | E::Decision, Change::Link(_)) | (E::Message, Change::Identity(_)))
+            && scanned.insert((id, E::Ext))
         {
             for notice in dom.descendants(id).skip(1).filter(|n| n.kind == E::Ext && notice_kind(n).is_some()) {
                 changed.entry(notice.id).or_default();

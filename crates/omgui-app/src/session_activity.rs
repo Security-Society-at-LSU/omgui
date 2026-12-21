@@ -30,44 +30,35 @@ pub(crate) fn spawn_btw_observer(
     mut rx: UnboundedReceiver<SessionEvent>,
 ) -> AbortHandle {
     tokio::spawn(async move {
-        let receive = |event| match event {
-            SessionEvent::BtwRecord(record) => {
-                store_btw(&mut btw.locked(), record, BtwSource::Stream);
-            }
-            SessionEvent::BtwDelta { record_id, delta } => {
-                if let Some(record) = btw.locked().iter_mut().find(|r| r.id == record_id) {
-                    record.follow_ups.last_mut().map_or(&mut record.answer, |t| &mut t.answer).push_str(&delta);
-                }
-            }
-            _ => {}
-        };
         let mut history = std::pin::pin!(tokio::time::timeout(BTW_HISTORY_DEADLINE, running.btw_history()));
-        let (result, closed) = loop {
+        let (mut streaming, mut loading) = (true, true);
+        while streaming || loading {
             tokio::select! {
-                result = &mut history => break (result, false),
-                event = rx.recv() => match event {
-                    Some(event) => receive(event),
+                result = &mut history, if loading => {
+                    loading = false;
+                    let Ok(Ok(records)) = result else { continue };
+                    let mut list = btw.locked();
+                    for record in records.into_iter().rev() {
+                        store_btw(&mut list, record, BtwSource::Snapshot);
+                    }
+                    if !streaming { interrupt_btw(&mut list); }
+                }
+                event = rx.recv(), if streaming => match event {
+                    Some(SessionEvent::BtwRecord(record)) => {
+                        store_btw(&mut btw.locked(), record, BtwSource::Stream);
+                    }
+                    Some(SessionEvent::BtwDelta { record_id, delta }) => {
+                        if let Some(record) = btw.locked().iter_mut().find(|r| r.id == record_id) {
+                            record.follow_ups.last_mut().map_or(&mut record.answer, |t| &mut t.answer).push_str(&delta);
+                        }
+                    }
+                    Some(_) => {}
                     None => {
+                        streaming = false;
                         interrupt_btw(&mut btw.locked());
-                        break (history.await, true);
                     }
                 }
             }
-        };
-        if let Ok(Ok(records)) = result {
-            let mut guard = btw.locked();
-            for record in records.into_iter().rev() {
-                store_btw(&mut guard, record, BtwSource::Snapshot);
-            }
-            if closed {
-                interrupt_btw(&mut guard);
-            }
-        }
-        if !closed {
-            while let Some(event) = rx.recv().await {
-                receive(event);
-            }
-            interrupt_btw(&mut btw.locked());
         }
     }).abort_handle()
 }
@@ -193,19 +184,14 @@ impl Application {
         if current.lineage.is_none() {
             current.lineage = Some(omgui_bus::SessionLineage::from_dom(self.snapshot(id)?.as_ref()));
         }
-        let (family, parents_with_children) = {
-            let links = catalog.iter().filter_map(|(id, entry)| {
-                let lineage = entry.lineage.as_ref()?;
-                Some((id, (lineage.parent.as_deref(), lineage.forked_at)))
-            }).collect();
-            collect_family_ids(&links, id)
-        };
-
+        let family = collect_family_ids(catalog.iter().filter_map(|(id, entry)| {
+            Some((id, entry.lineage.as_ref()?.parent.as_deref()))
+        }), id);
         let count = family.len();
         let mut infos = Vec::with_capacity(count);
-        for member_id in family {
+        for (member_id, has_children) in family {
             let entry = catalog.entry(&member_id);
-            let needs_turns = member_id == id || parents_with_children.contains(&member_id);
+            let needs_turns = member_id == id || has_children;
             if entry.row.is_none() || (needs_turns && entry.turns.is_none()) {
                 let dom = match self.snapshot(&member_id) {
                     Ok(dom) => dom,
@@ -238,9 +224,8 @@ impl Application {
         drop(catalog);
 
         if infos.len() != count {
-            let links = infos.iter().map(|info| (info.id.as_str(), (info.parent.as_deref(), info.forked_at))).collect();
-            let (connected, _) = collect_family_ids(&links, id);
-            let connected: std::collections::HashSet<_> = connected.into_iter().collect();
+            let links = infos.iter().map(|info| (info.id.as_str(), info.parent.as_deref()));
+            let connected: std::collections::HashSet<_> = collect_family_ids(links, id).into_iter().map(|(id, _)| id).collect();
             infos.retain(|info| connected.contains(&info.id));
         }
         Ok(project_session_tree(infos, id, harness_label))
@@ -369,8 +354,7 @@ mod tests {
         ask_entered: Notify,
         release_history: Notify,
         history_records: Mutex<Vec<BtwRecord>>,
-        fail_start: Mutex<Option<omgui_util_api::error::Error>>,
-        hang_start: Mutex<Option<Arc<Notify>>>,
+        start: Mutex<Option<futures::future::BoxFuture<'static, Result<()>>>>,
     }
 
     #[derive(Clone)]
@@ -394,15 +378,9 @@ mod tests {
             sink: Arc<dyn PatchSink>,
         ) -> Result<Box<dyn HarnessSession>> {
             *self.state.events_tx.locked() = config.session_events.clone();
-            let hang = self.state.hang_start.locked().clone();
-            if let Some(gate) = hang {
-                gate.notified().await;
-            }
-            if let Some(error) = self.state.fail_start.locked().take() {
-                return Err(error);
-            }
-            let w = DomWriter::new(&*sink);
-            let _root = omgui_harness_runtime::insert_root(&w, "omp", &config)?;
+            let start = self.state.start.locked().take();
+            if let Some(start) = start { start.await?; }
+            omgui_harness_runtime::insert_root(&DomWriter::new(&*sink), "omp", &config)?;
             Ok(Box::new(self.clone()))
         }
 
@@ -679,9 +657,7 @@ mod tests {
 
         let final_snap = app.btw_snapshot("s1").unwrap();
         assert!(!final_snap.running);
-        assert_eq!(final_snap.records.len(), 1);
-        assert_eq!(final_snap.records[0].status, "complete");
-        assert_eq!(final_snap.records[0].answer, "Because done.");
+        assert_eq!(final_snap.records, [returned]);
         app.shutdown().await.unwrap();
     }
 
@@ -748,7 +724,7 @@ mod tests {
     #[tokio::test]
     async fn failed_and_cancelled_launches_clear_starting_btw() {
         let (_dir, app, state) = mock_app();
-        *state.fail_start.locked() = Some(err(Errc::Unsupported, "launch failed"));
+        *state.start.locked() = Some(Box::pin(std::future::ready(fail(Errc::Unsupported, "launch failed"))));
         let err = launch(&app, "s-fail").await.unwrap_err();
         assert_eq!(err.code, Errc::Unsupported);
         assert!(
@@ -756,7 +732,7 @@ mod tests {
             "failed launch must drop staged starting_btw receiver"
         );
 
-        *state.hang_start.locked() = Some(Arc::new(Notify::new()));
+        *state.start.locked() = Some(Box::pin(std::future::pending()));
         *state.events_tx.locked() = None;
         let cancel_app = app.clone();
         let handle = tokio::spawn(async move { launch(&cancel_app, "s-cancel").await });

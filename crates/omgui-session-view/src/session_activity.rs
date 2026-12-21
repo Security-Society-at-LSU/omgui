@@ -315,8 +315,7 @@ pub fn agent_title<'a>(job: &'a Node, details: Option<&'a RunDetails>) -> &'a st
         .unwrap_or_else(|| job_label(job))
 }
 
-fn agent_activity_text(job: &Node, details: &RunDetails) -> Option<String> {
-    let tool = details.current_tool.as_ref().map(|tool| tool.name.as_str()).or_else(|| attr_of(job, attr::CURRENT_TOOL));
+fn agent_activity_text(details: &RunDetails, tool: Option<&str>) -> Option<String> {
     match (details.activity.as_ref(), tool) {
         (Some(Activity::WritingCall), Some(name)) => Some(format!("Writing tool call: {name}")),
         (Some(Activity::RunningTool) | None, Some(name)) => Some(format!("Running {name}")),
@@ -374,14 +373,10 @@ impl SectionBuilder {
 
     fn retry(&mut self, label: &str, retry: Option<&RunRetry>) {
         let Some(retry) = retry else { return };
-        if let Some(n) = retry.attempt {
-            let value = match retry.max_attempts {
-                Some(max) => format!("attempt {n} of {max}"),
-                None => format!("attempt {n}"),
-            };
-            self.push(label, value, None);
-        } else {
-            self.value("Maximum attempts", retry.max_attempts);
+        match (retry.attempt, retry.max_attempts) {
+            (Some(n), Some(max)) => self.push(label, format!("attempt {n} of {max}"), None),
+            (Some(n), None) => self.push(label, format!("attempt {n}"), None),
+            (None, max) => self.value("Maximum attempts", max),
         }
         self.value("Retry delay", retry.delay_ms.map(format_duration));
         self.field(
@@ -494,13 +489,16 @@ fn project_run(
     section.value("Context window tokens", context_window);
     section.finish("Model and usage");
 
-    if running {
-        if let Some(tool) = details.current_tool.as_ref() {
-            section.tool("Current tool", tool, Some(now_ms));
-        } else {
-            section.field("Current tool", attr_of(job, attr::CURRENT_TOOL));
-        }
-    }
+    let current_tool = if !running {
+        None
+    } else if let Some(tool) = &details.current_tool {
+        section.tool("Current tool", tool, Some(now_ms));
+        Some(tool.name.as_str())
+    } else {
+        let name = attr_of(job, attr::CURRENT_TOOL);
+        section.field("Current tool", name);
+        name
+    };
     for tool in &details.recent_tools {
         section.tool("Recent tool", tool, None);
     }
@@ -535,7 +533,7 @@ fn project_run(
     let sections = section.sections;
     item.details = (!sections.is_empty()).then_some(AgentDetailsView { sections });
     let activity = (running && !item.waiting_for_input)
-        .then(|| agent_activity_text(job, details))
+        .then(|| agent_activity_text(details, current_tool))
         .flatten()
         .map(|hint| clip_text(&hint, PREVIEW_CHARS).unwrap_or(hint));
     if job_model.is_some() || total_tokens.is_some() || context_tokens.zip(context_window).is_some() || cost.is_some() || activity.is_some() {
@@ -615,18 +613,18 @@ pub fn project_session_activity(
     let omp = dom.root().and_then(|n| n.str_attr(attr::HARNESS)) == Some("omp");
     let agents = ordered.into_iter().map(|((presence, waiting_for_input), job, child_id, open_local, detached)| {
         let running = presence == AgentPresence::Live;
-        let mut details_data = RunDetails::from_job(job);
+        let mut details = RunDetails::from_job(job);
         let usage = dom.children_of_kind(job.id, ElementKind::Usage).next();
-        let pending = running && details_data.as_ref().and_then(|d| d.pending) == Some(true);
+        let pending = running && details.as_ref().and_then(|d| d.pending) == Some(true);
         let (status_label, tone) = status_presentation(job, running, pending);
-        let (title, full_title) = titles(agent_title(job, details_data.as_ref()));
+        let (title, full_title) = titles(agent_title(job, details.as_ref()));
         let elapsed_ms = usage.filter(|_| !running).and_then(|u| u.int_attr(attr::DURATION_MS))
             .or_else(|| elapsed(job, running, now_ms));
-        let id = attr_of(job, attr::ID).map(str::to_owned);
+        let id = attr_of(job, attr::ID);
         let mut item = AgentItem {
             node_id: job.id.0,
             can_open: id.is_some(),
-            id,
+            id: id.map(str::to_owned),
             can_open_session: child_id.is_some(),
             child_session_id: child_id.map(str::to_owned),
             harness: attr_of(job, attr::HARNESS).map(str::to_owned),
@@ -652,13 +650,13 @@ pub fn project_session_activity(
             details: None,
         };
         let tool = linked_call(dom, job).and_then(|call| attr_of(call, attr::TOOL));
-        let parent = attr_of(job, attr::ID).filter(|_| omp || details_data.is_some()).and_then(|id| {
+        let parent = id.filter(|_| omp || details.is_some()).and_then(|id| {
             let (parent, _) = id.rsplit_once('.')?;
             let runs = by_id.get_or_init(|| subagents.iter()
                 .filter_map(|&n| Some(((attr_of(n, attr::ID)?, n.id), n))).collect::<BTreeMap<_, _>>());
             runs.range((parent, NodeId(0))..(parent, job.id)).next_back().map(|(_, &n)| job_label(n))
         });
-        project_run(&mut item, job, details_data.get_or_insert_default(), usage, tool, parent, now_ms);
+        project_run(&mut item, job, details.get_or_insert_default(), usage, tool, parent, now_ms);
         item
     }).collect();
 
