@@ -21,10 +21,7 @@ pub(crate) async fn theme_read(data_dir: String, dark: bool, revision: Option<St
 pub(crate) async fn theme_edit(data_dir: String, json: String) -> Result<()> {
     if json.len() > EDIT_BYTES { return Err(Error::from_reason("Theme edit request is too large")); }
     let command: ThemeCommand = serde_json::from_str(&json).map_err(|e| operation_error("Read theme edit", e))?;
-    let lease = Lease::acquire(data_dir).await?;
-    let tiles = lease.lock_tiles().await;
-    blocking(move || {
-        let _tiles = tiles;
+    Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
         let _edit = config_edit();
         ThemeService::new(lease.data_dir(), &omgui_settings::app::ThemePreferences).edit(lease.theme_system_dark(), command)
             .map_err(|e| Error::from_reason(e.message))

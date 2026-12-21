@@ -68,7 +68,7 @@ struct ActiveProfileView {
     origin: Origin,
     layout: LayoutDto,
     bars: Vec<Bar>,
-    buttons: Vec<ButtonDto>,
+    buttons: Vec<DesktopButton>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -103,8 +103,13 @@ struct LayoutDto {
     windows: Vec<WindowTabDto>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+struct DesktopButton(#[serde(with = "ButtonDto")] Button);
+
+// The renderer requires camelCase and explicit nulls, unlike the profile file.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Button", rename_all = "camelCase", deny_unknown_fields)]
 struct ButtonDto {
     id: String,
     label: String,
@@ -130,7 +135,7 @@ struct CreateProfileInput {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SaveButtonInput {
     previous_id: Option<String>,
-    button: ButtonDto,
+    button: DesktopButton,
     bars: Vec<String>,
 }
 
@@ -197,12 +202,6 @@ fn encode_json<T: Serialize>(value: &T, what: &str) -> Result<String> {
     serde_json::to_string(value).map_err(|e| operation_error(what, e))
 }
 
-impl From<Button> for ButtonDto {
-    fn from(Button { id, label, icon, tooltip, keys, icon_only, actions, legacy }: Button) -> Self {
-        Self { id, label, icon, tooltip, keys, icon_only, actions, legacy }
-    }
-}
-
 impl From<Layout> for LayoutDto {
     fn from(layout: Layout) -> Self {
         Self {
@@ -218,6 +217,23 @@ impl From<Layout> for LayoutDto {
     }
 }
 
+fn validate_tabs(tabs: &[String], active: usize, count: &mut usize, hidden: bool) -> Result<()> {
+    if tabs.is_empty() || active >= tabs.len() {
+        return Err(invalid_arg(if hidden { "Invalid hidden layout stack" } else { "Invalid layout pane" }));
+    }
+    *count += tabs.len();
+    if *count > MAX_LAYOUT_TILES {
+        return Err(invalid_arg("Layout has too many tiles"));
+    }
+    for tab in tabs {
+        if !hidden && tab.trim().is_empty() {
+            return Err(invalid_arg("Invalid layout tab ID"));
+        }
+        check_text(tab, MAX_NAME_BYTES, "Layout tab ID")?;
+    }
+    Ok(())
+}
+
 fn validate_tile(tile: &Tile, depth: usize, count: &mut usize) -> Result<()> {
     if depth >= MAX_LAYOUT_DEPTH {
         return Err(invalid_arg("Layout is too deeply nested"));
@@ -230,22 +246,7 @@ fn validate_tile(tile: &Tile, depth: usize, count: &mut usize) -> Result<()> {
             validate_tile(a, depth + 1, count)?;
             validate_tile(b, depth + 1, count)
         }
-        Tile::Stack { tabs, active } => {
-            if tabs.is_empty() || *active >= tabs.len() {
-                return Err(invalid_arg("Invalid layout pane"));
-            }
-            *count += tabs.len();
-            if *count > MAX_LAYOUT_TILES {
-                return Err(invalid_arg("Layout has too many tiles"));
-            }
-            for tab in tabs {
-                if tab.trim().is_empty() {
-                    return Err(invalid_arg("Invalid layout tab ID"));
-                }
-                check_text(tab, MAX_NAME_BYTES, "Layout tab ID")?;
-            }
-            Ok(())
-        }
+        Tile::Stack { tabs, active } => validate_tabs(tabs, *active, count, false),
     }
 }
 
@@ -257,16 +258,7 @@ fn convert_layout(dto: LayoutDto) -> Result<Layout> {
     }
     let mut hidden = Vec::with_capacity(dto.hidden.len());
     for HiddenStackDto { tabs, active, beside, beside_end, axis, after, ratio } in dto.hidden {
-        if tabs.is_empty() || active >= tabs.len() {
-            return Err(invalid_arg("Invalid hidden layout stack"));
-        }
-        count += tabs.len();
-        if count > MAX_LAYOUT_TILES {
-            return Err(invalid_arg("Layout has too many tiles"));
-        }
-        for tab in &tabs {
-            check_text(tab, MAX_NAME_BYTES, "Layout tab ID")?;
-        }
+        validate_tabs(&tabs, active, &mut count, true)?;
         check_text(&beside, MAX_NAME_BYTES, "Hidden anchor tab ID")?;
         if let Some(end) = &beside_end {
             check_text(end, MAX_NAME_BYTES, "Hidden anchor end tab ID")?;
@@ -338,7 +330,7 @@ fn snapshot_locked(data_dir: &Path) -> Result<ProfilesSnapshot> {
                 origin: profile.origin,
                 layout: profile.layout.into(),
                 bars: profile.bars,
-                buttons: profile.buttons.into_iter().map(ButtonDto::from).collect(),
+                buttons: profile.buttons.into_iter().map(DesktopButton).collect(),
             };
             (Some(view), None)
         }
@@ -516,29 +508,19 @@ pub(crate) async fn profiles_active_folder(data_dir: String) -> Result<String> {
     }).await
 }
 
-fn validate_button_input(dto: ButtonDto) -> Result<Button> {
-    check_control_id(&dto.id, "button")?;
-    let label = check_name(&dto.label)?.to_owned();
+fn validate_button_input(mut button: Button) -> Result<Button> {
+    check_control_id(&button.id, "button")?;
+    button.label = check_name(&button.label)?.to_owned();
     let optional = |value: Option<String>, limit, name| {
         value.as_deref().map(str::trim).filter(|s| !s.is_empty())
             .map(|s| check_text(s, limit, name).map(str::to_owned)).transpose()
     };
-    let icon = optional(dto.icon, MAX_CONTROL_ID, "Icon")?;
-    let tooltip = optional(dto.tooltip, MAX_TOOLTIP_BYTES, "Tooltip")?;
-    let keys = optional(dto.keys, MAX_CONTROL_ID, "Shortcut keys")?;
-    if dto.legacy.is_some() {
+    button.icon = optional(button.icon, MAX_CONTROL_ID, "Icon")?;
+    button.tooltip = optional(button.tooltip, MAX_TOOLTIP_BYTES, "Tooltip")?;
+    button.keys = optional(button.keys, MAX_CONTROL_ID, "Shortcut keys")?;
+    if button.legacy.is_some() {
         return Err(invalid_arg("Legacy buttons must be recreated as actions"));
     }
-    let button = Button {
-        id: dto.id,
-        label,
-        icon,
-        tooltip,
-        keys,
-        icon_only: dto.icon_only,
-        actions: dto.actions,
-        legacy: None,
-    };
     omgui_settings::app::validate_button(&button).map_err(invalid_arg)?;
     Ok(button)
 }
@@ -609,7 +591,7 @@ pub(crate) async fn profiles_save_button(data_dir: String, input: String) -> Res
     if let Some(prev) = &input.previous_id {
         check_control_id(prev, "button")?;
     }
-    let button = validate_button_input(input.button)?;
+    let button = validate_button_input(input.button.0)?;
     for bar in &input.bars {
         check_control_id(bar, "bar")?;
     }
@@ -1123,7 +1105,13 @@ mod tests {
 
     #[test]
     fn button_input_accepts_only_actions() {
-        let mut dto = ButtonDto::from(open_button("run"));
+        let mut dto = open_button("run");
+        for invalid in [
+            json!({"id":"run","label":"Run","actions":[]}),
+            json!({"id":"run","label":"Run","actions":[],"iconOnly":false,"legacyKey":"bad"}),
+        ] {
+            assert!(serde_json::from_value::<DesktopButton>(invalid).is_err());
+        }
         dto.label = " Run ".into();
         dto.icon = Some(" ".into());
         let button = validate_button_input(dto.clone()).unwrap();
