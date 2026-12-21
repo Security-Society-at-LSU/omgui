@@ -8,117 +8,73 @@ import type {ProjectDirectoryResult, ProjectFileResult} from '../shared/api';
 const rootPath: string[] = [];
 const unavailable = 'Project folder is unavailable.';
 const listStyle: CSSProperties = {margin: 0, listStyle: 'none'};
-const nestedListStyle: CSSProperties = {
-  ...listStyle, borderInlineStart: 'thin solid var(--color-border)',
-};
+const nestedListStyle: CSSProperties = {...listStyle, borderInlineStart: 'thin solid var(--color-border)', };
 const nameButtonStyle: CSSProperties = {minInlineSize: 0, maxInlineSize: '100%', justifyContent: 'start'};
-const previewStyle: CSSProperties = {
-  whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', overflow: 'auto', maxBlockSize: 'var(--file-preview-limit, 40vh)', margin: 0,
-  padding: 'var(--spacing-2)', border: 'thin solid var(--color-border)', borderRadius: 'var(--radius-element)',
-};
+const previewStyle: CSSProperties = { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', overflow: 'auto', maxBlockSize: 'var(--file-preview-limit, 40vh)', margin: 0,
+  padding: 'var(--spacing-2)', border: 'thin solid var(--color-border)', borderRadius: 'var(--radius-element)', };
 
-type Browse = {
-  session: string;
-  project: string;
-  onOpen: (segments: string[]) => void;
-};
+type Browse = { session: string; project: string; onOpen: (segments: string[]) => void; };
 
 function FileMessage({children, error = false}: {children: ReactNode; error?: boolean}) {
-  return <Text as="p" type="supporting" color={error ? 'inherit' : 'secondary'} role={error ? 'alert' : 'status'}
-    style={error ? {color: 'var(--color-text-error)'} : undefined}>{children}</Text>;
+  return <Text as="p" type="supporting" color={error ? 'inherit' : 'secondary'} role={error ? 'alert' : 'status'} style={error ? {color: 'var(--color-text-error)'} : undefined}>{children}</Text>;
 }
 
 function Folder({name, parent, ...browse}: Browse & {name: string; parent: string[]}) {
   const [path, setPath] = useState<string[]>();
-  return <>
-    <Button label={name} aria-label={name} width="100%" size="sm" variant="ghost" aria-expanded={!!path}
+  return <><Button label={name} aria-label={name} width="100%" size="sm" variant="ghost" aria-expanded={!!path}
       style={nameButtonStyle} icon={<Text aria-hidden="true" color="inherit">{path ? '▾' : '▸'}</Text>}
-      onClick={() => setPath(current => current ? undefined : [...parent, name])}>
-      <Text dir="auto" color="inherit" maxLines={1}>{name}</Text>
-    </Button>
-    {path && <Directory {...browse} path={path} />}
+      onClick={() => setPath(current => current ? undefined : [...parent, name])}><Text dir="auto" color="inherit" maxLines={1}>{name}</Text></Button>{path && <Directory {...browse} path={path} />}
   </>;
 }
 
 const Directory = memo(function Directory({session, project, path, onOpen}: Browse & {path: string[]}) {
-  const [listing, setListing] = useState<ProjectDirectoryResult>();
-  const [attempt, setAttempt] = useState(0);
+  const [listing, setListing] = useState<ProjectDirectoryResult>(); const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let current = true;
-    void client().listProjectFiles(session, path, project).then(result => {
-      if (current) setListing(result);
-    }, () => {
-      if (current) setListing({status: path.length ? 'inaccessible' : 'unavailable'});
+    void client().listProjectFiles(session, path, project).then(result => { if (current) setListing(result); }, () => { if (current) setListing({status: path.length ? 'inaccessible' : 'unavailable'});
     });
     return () => { current = false; };
   }, [session, project, path, attempt]);
 
   if (!listing) return <FileMessage>Loading files…</FileMessage>;
-  if (listing.status !== 'directory') return <>
-    <FileMessage error>{listing.status === 'unavailable' ? unavailable : 'Could not list this folder.'}</FileMessage>
-    <Button label="Retry listing files" size="sm" variant="ghost" onClick={() => {
-      setListing(undefined);
-      setAttempt(n => n + 1);
-    }} />
-  </>;
+  if (listing.status !== 'directory') return <><FileMessage error>{listing.status === 'unavailable' ? unavailable : 'Could not list this folder.'}</FileMessage>
+    <Button label="Retry listing files" size="sm" variant="ghost" onClick={() => { setListing(undefined); setAttempt(n => n + 1); }} /></>;
 
-  return <>
-    {listing.entries.length > 0 ? <VStack as="ul" role="list" aria-label={path.at(-1) ?? 'Project folder'}
+  return <>{listing.entries.length > 0 ? <VStack as="ul" role="list" aria-label={path.at(-1) ?? 'Project folder'}
       paddingInlineStart={path.length ? 2 : 0} style={path.length ? nestedListStyle : listStyle}>
-      {listing.entries.map(({name, kind}) => <FileRow key={name} name={name} directory={kind === 'directory'}
-        parent={path} session={session} project={project} onOpen={onOpen} />)}
-    </VStack> : !listing.truncated && <FileMessage>No browsable entries.</FileMessage>}
-    {listing.truncated && <FileMessage>This folder has more entries than can be shown.</FileMessage>}
-  </>;
+      {listing.entries.map(({name, kind}) => <FileRow key={name} name={name} directory={kind === 'directory'} parent={path} session={session} project={project} onOpen={onOpen} />)}
+    </VStack> : !listing.truncated && <FileMessage>No browsable entries.</FileMessage>}{listing.truncated && <FileMessage>This folder has more entries than can be shown.</FileMessage>}</>;
 });
 
 function FileRow({name, directory, parent, session, project, onOpen}: Browse & {name: string; directory: boolean; parent: string[]}) {
-  return <li>{directory
-    ? <Folder name={name} parent={parent} session={session} project={project} onOpen={onOpen} />
-    : <Button label={name} aria-label={name} width="100%" size="sm" variant="ghost" style={nameButtonStyle}
-      onClick={() => onOpen([...parent, name])}>
-      <Text dir="auto" color="inherit" maxLines={1}>{name}</Text>
-    </Button>}
-  </li>;
+  return <li>{directory ? <Folder name={name} parent={parent} session={session} project={project} onOpen={onOpen} />
+    : <Button label={name} aria-label={name} width="100%" size="sm" variant="ghost" style={nameButtonStyle} onClick={() => onOpen([...parent, name])}>
+      <Text dir="auto" color="inherit" maxLines={1}>{name}</Text></Button>}</li>;
 }
 
 export function ProjectFilePreview({session, path, project}: {session: string; path: string[]; project?: string}) {
   const [result, setResult] = useState<ProjectFileResult>();
   useEffect(() => {
     let current = true;
-    void client().readProjectFile(session, path, project).then(file => {
-      if (current) setResult(file);
-    }, () => {
-      if (current) setResult({status: 'inaccessible'});
-    });
+    void client().readProjectFile(session, path, project).then(file => { if (current) setResult(file); }, () => { if (current) setResult({status: 'inaccessible'}); });
     return () => { current = false; };
   }, [session, path, project]);
 
   const status = result?.status;
-  return <VStack as="section" aria-label="File preview" gap={1} paddingBlockStart={1}
-    style={{minInlineSize: 0, overflowWrap: 'anywhere', borderBlockStart: 'thin solid var(--color-border)'}}>
-    <Text as="p" type="supporting" color="secondary">{path.join('/')}</Text>
-    {result?.status === 'text' ? <pre tabIndex={0} style={previewStyle}>{result.text}</pre>
+  return <VStack as="section" aria-label="File preview" gap={1} paddingBlockStart={1} style={{minInlineSize: 0, overflowWrap: 'anywhere', borderBlockStart: 'thin solid var(--color-border)'}}>
+    <Text as="p" type="supporting" color="secondary">{path.join('/')}</Text>{result?.status === 'text' ? <pre tabIndex={0} style={previewStyle}>{result.text}</pre>
       : status === 'unavailable' ? <FileMessage error>{unavailable}</FileMessage>
       : status === 'inaccessible' ? <FileMessage error>Could not read this file.</FileMessage>
       : status === 'binary' ? <FileMessage>This file is not UTF-8 text.</FileMessage>
-      : status === 'tooLarge' ? <FileMessage>This file is too large to preview.</FileMessage>
-      : <FileMessage>Loading file…</FileMessage>}
-  </VStack>;
+      : status === 'tooLarge' ? <FileMessage>This file is too large to preview.</FileMessage> : <FileMessage>Loading file…</FileMessage>}</VStack>;
 }
 
 export function FilesPanel({session, project}: {session: string; project: string}) {
   const [selection, setSelection] = useState<{path: string[]; version: number}>();
-  const onOpen = useCallback((path: string[]) => {
-    setSelection(previous => ({path, version: (previous?.version ?? 0) + 1}));
-  }, []);
-  return <VStack as="section" aria-label="Project files" className="files-browser" data-preview={!!selection}
-    width="100%" height="100%" minHeight={0} isScrollable padding={3} gap={2}>
-    <Text as="p" type="supporting" color="secondary" maxLines={1}>Files for {project}</Text>
-    <VStack isScrollable className="files-tree">
-      <Directory session={session} project={project} path={rootPath} onOpen={onOpen} />
-    </VStack>
+  const onOpen = useCallback((path: string[]) => { setSelection(previous => ({path, version: (previous?.version ?? 0) + 1})); }, []);
+  return <VStack as="section" aria-label="Project files" className="files-browser" data-preview={!!selection} width="100%" height="100%" minHeight={0} isScrollable padding={3} gap={2}>
+    <Text as="p" type="supporting" color="secondary" maxLines={1}>Files for {project}</Text><VStack isScrollable className="files-tree">
+      <Directory session={session} project={project} path={rootPath} onOpen={onOpen} /></VStack>
     {selection ? <ProjectFilePreview key={selection.version} session={session} project={project} path={selection.path} />
-      : <Text as="p" type="supporting" color="secondary">Select a file to preview its text.</Text>}
-  </VStack>;
+      : <Text as="p" type="supporting" color="secondary">Select a file to preview its text.</Text>}</VStack>;
 }

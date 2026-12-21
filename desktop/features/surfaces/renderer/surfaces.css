@@ -1,89 +1,36 @@
-.surfaces-tile {
-  min-inline-size: 0;
-  overflow: hidden;
-}
+.surfaces-tile { min-inline-size: 0; overflow: hidden; }
 
-.surfaces-tile:not([data-document]) {
-  zoom: calc(var(--omgui-tile-zoom, 100) / 100);
-}
+.surfaces-tile:not([data-document]) { zoom: calc(var(--omgui-tile-zoom, 100) / 100); }
 
-.surfaces-strip {
-  min-inline-size: 0;
-  flex: none;
-}
+.surfaces-strip { min-inline-size: 0; flex: none; }
 
-.surfaces-strip > .tile-view-tabs {
-  flex: 1 1 auto;
-}
+.surfaces-strip > .tile-view-tabs { flex: 1 1 auto; }
 
-.surfaces-body,
-.surfaces-pages {
-  flex: 1 1 auto;
-  scrollbar-width: thin;
-  overscroll-behavior: contain;
-}
+.surfaces-body, .surfaces-pages { flex: 1 1 auto; scrollbar-width: thin; overscroll-behavior: contain; }
 
-.surfaces-body {
-  min-inline-size: 0;
-  overflow-wrap: anywhere;
-}
+.surfaces-body { min-inline-size: 0; overflow-wrap: anywhere; }
 
-.surfaces-launcher > * {
-  flex: none;
-  min-inline-size: 0;
-}
+.surfaces-launcher > * { flex: none; min-inline-size: 0; }
 
-.surfaces-launcher .surfaces-input {
-  background-color: var(--color-background-muted);
-}
+.surfaces-launcher .surfaces-input { background-color: var(--color-background-muted); }
 
-.surfaces-zoom {
-  flex: none;
-  overflow-x: auto;
-  scrollbar-width: thin;
-  white-space: nowrap;
-}
+.surfaces-zoom { flex: none; overflow-x: auto; scrollbar-width: thin; white-space: nowrap; }
 
-.surfaces-zoom > * {
-  flex: none;
-}
+.surfaces-zoom > * { flex: none; }
 
-.surfaces-field {
-  flex: 1 1 10rem;
-  min-inline-size: 0;
-}
+.surfaces-field { flex: 1 1 10rem; min-inline-size: 0; }
 
-.surfaces-warning {
-  color: var(--color-text-warning);
-}
+.surfaces-warning { color: var(--color-text-warning); }
 
 .surfaces-pixels {
-  display: block;
-  flex: 1 1 auto;
-  inline-size: 100%;
-  min-block-size: 0;
-  object-fit: contain;
-  border-radius: var(--radius-element);
-  background: var(--color-background-card);
-  touch-action: none;
+  display: block; flex: 1 1 auto; inline-size: 100%; min-block-size: 0; object-fit: contain; border-radius: var(--radius-element); background: var(--color-background-card); touch-action: none;
   outline-offset: calc(-1 * var(--focus-outline-width));
 }
 
-.surfaces-pixels:focus-visible {
-  outline: var(--focus-outline-width) solid var(--focus-outline-color);
-}
+.surfaces-pixels:focus-visible { outline: var(--focus-outline-width) solid var(--focus-outline-color); }
 
-.surfaces-pages {
-  inline-size: 100%;
-}
+.surfaces-pages { inline-size: 100%; }
 
-.surfaces-page {
-  display: block;
-  flex: none;
-  max-inline-size: none;
-  background: var(--color-background-card);
-}
+.surfaces-page { display: block; flex: none; max-inline-size: none; background: var(--color-background-card); }
 
-.surfaces-page[data-link="true"] {
-  cursor: pointer;
-}
+.surfaces-page[data-link="true"] { cursor: pointer; }

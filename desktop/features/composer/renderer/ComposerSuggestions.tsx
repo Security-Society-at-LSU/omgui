@@ -6,102 +6,63 @@ type Popup = 'commands' | 'files' | null;
 type Selection = {popup: NonNullable<Popup>; key: string};
 type Surface = 'options' | 'status' | null;
 
-type SuggestionKey = Pick<KeyboardEvent<HTMLTextAreaElement>,
-  'key' | 'defaultPrevented' | 'altKey' | 'ctrlKey' | 'metaKey' | 'shiftKey' | 'repeat'> & {
-  nativeEvent: Pick<KeyboardEvent['nativeEvent'], 'isComposing' | 'keyCode'>;
-};
+type SuggestionKey = Pick<KeyboardEvent<HTMLTextAreaElement>, 'key' | 'defaultPrevented' | 'altKey' | 'ctrlKey' | 'metaKey' | 'shiftKey' | 'repeat'> & {
+  nativeEvent: Pick<KeyboardEvent['nativeEvent'], 'isComposing' | 'keyCode'>; };
 
 export function suggestionKeyAction(event: SuggestionKey, surface: Surface) {
-  if (!surface || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
-    || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-  if (event.key === 'Escape') return event.repeat ? 'consume' : 'dismiss';
-  if (surface !== 'options') return;
-  switch (event.key) {
-    case 'ArrowUp': return 'previous';
-    case 'ArrowDown': return 'next';
-    case 'Tab':
-    case 'Enter': return event.repeat ? 'consume' : 'accept';
-  }
+  if (!surface || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+  if (event.key === 'Escape') return event.repeat ? 'consume' : 'dismiss'; if (surface !== 'options') return;
+  switch (event.key) { case 'ArrowUp': return 'previous'; case 'ArrowDown': return 'next'; case 'Tab': case 'Enter': return event.repeat ? 'consume' : 'accept'; }
 }
 
 export function suggestionIndex(rows: readonly ComposerSuggestion[], popup: Popup, selection: Selection | null, step = 0) {
   if (!popup || !rows.length) return -1;
-  const index = selection?.popup === popup ? rows.findIndex(row => row.key === selection.key) : -1;
-  return (rows.length + Math.max(0, index) + step) % rows.length;
+  const index = selection?.popup === popup ? rows.findIndex(row => row.key === selection.key) : -1; return (rows.length + Math.max(0, index) + step) % rows.length;
 }
 
 export function suggestionScrollOffset(top: number, bottom: number, viewportTop: number, height: number) {
-  if (!height) return 0;
-  if (top < viewportTop || bottom - top > height) return Math.floor(top - viewportTop);
+  if (!height) return 0; if (top < viewportTop || bottom - top > height) return Math.floor(top - viewportTop);
   return Math.max(0, Math.ceil(bottom - viewportTop - height));
 }
 
 function optionBounds(list: HTMLUListElement, option: HTMLLIElement) {
-  const {top, bottom} = option.getBoundingClientRect();
-  const viewportTop = list.getBoundingClientRect().top + list.clientTop;
-  return {top, bottom, viewportTop, height: list.clientHeight};
+  const {top, bottom} = option.getBoundingClientRect(); const viewportTop = list.getBoundingClientRect().top + list.clientTop; return {top, bottom, viewportTop, height: list.clientHeight};
 }
 
-export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
-  rows: readonly ComposerSuggestion[];
-  popup: Popup;
-  status?: string;
-  accept: (row: ComposerSuggestion) => void;
-  dismiss: () => void;
-}) {
-  const listboxId = useId();
-  const popupRef = useRef<HTMLElement>(null);
-  const listRef = useRef<HTMLUListElement>(null);
-  const optionRef = useRef<HTMLLIElement>(null);
-  const [selection, setSelection] = useState<Selection | null>(null);
-  const selected = rows[suggestionIndex(rows, popup, selection)];
+export function useComposerSuggestions({rows, popup, status, accept, dismiss}: { rows: readonly ComposerSuggestion[]; popup: Popup; status?: string; accept: (row: ComposerSuggestion) => void;
+  dismiss: () => void; }) {
+  const listboxId = useId(); const popupRef = useRef<HTMLElement>(null); const listRef = useRef<HTMLUListElement>(null); const optionRef = useRef<HTMLLIElement>(null);
+  const [selection, setSelection] = useState<Selection | null>(null); const selected = rows[suggestionIndex(rows, popup, selection)];
   if (selection && (selection.popup !== popup || selection.key !== selected?.key)) setSelection(null);
-  const hasList = selected !== undefined;
-  const statusMessage = popup ? status : undefined;
-  const surface: Surface = hasList ? 'options' : statusMessage ? 'status' : null;
+  const hasList = selected !== undefined; const statusMessage = popup ? status : undefined; const surface: Surface = hasList ? 'options' : statusMessage ? 'status' : null;
   const hasPopup = surface !== null;
   const optionId = (key: string) => `${listboxId}-option-${encodeURIComponent(key)}`;
   const activeDescendant = hasList ? optionId(selected.key) : undefined;
 
   function revealSelected() {
-    const list = listRef.current;
-    const option = optionRef.current;
+    const list = listRef.current; const option = optionRef.current;
     if (!list || !option) return;
-    const {top, bottom, viewportTop, height} = optionBounds(list, option);
-    const offset = suggestionScrollOffset(top, bottom, viewportTop, height);
+    const {top, bottom, viewportTop, height} = optionBounds(list, option); const offset = suggestionScrollOffset(top, bottom, viewportTop, height);
     if (offset) list.scrollTop += offset;
   }
 
   useLayoutEffect(() => {
-    const overlay = popupRef.current;
-    const anchor = overlay?.parentElement;
+    const overlay = popupRef.current; const anchor = overlay?.parentElement;
     if (!overlay || !anchor) return;
     const clippingAncestors: HTMLElement[] = [];
-    for (let element: HTMLElement | null = anchor; element; element = element.parentElement) {
-      if (getComputedStyle(element).overflowY !== 'visible') clippingAncestors.push(element);
-    }
+    for (let element: HTMLElement | null = anchor; element; element = element.parentElement) { if (getComputedStyle(element).overflowY !== 'visible') clippingAncestors.push(element); }
     const fit = () => {
       let top = 0;
-      for (const element of clippingAncestors) {
-        top = Math.max(top, element.getBoundingClientRect().top + element.clientTop);
-      }
+      for (const element of clippingAncestors) { top = Math.max(top, element.getBoundingClientRect().top + element.clientTop); }
       const height = Math.max(0, Math.floor(overlay.getBoundingClientRect().bottom - top));
-      overlay.style.setProperty('--composer-suggestions-available-height', `${height}px`);
-      revealSelected();
+      overlay.style.setProperty('--composer-suggestions-available-height', `${height}px`); revealSelected();
     };
     fit();
     const resize = new ResizeObserver(fit);
     resize.observe(anchor);
-    for (const element of clippingAncestors) {
-      resize.observe(element);
-      element.addEventListener('scroll', fit, {passive: true});
-    }
+    for (const element of clippingAncestors) { resize.observe(element); element.addEventListener('scroll', fit, {passive: true}); }
     window.addEventListener('resize', fit);
-    return () => {
-      resize.disconnect();
-      for (const element of clippingAncestors) element.removeEventListener('scroll', fit);
-      window.removeEventListener('resize', fit);
-    };
+    return () => { resize.disconnect(); for (const element of clippingAncestors) element.removeEventListener('scroll', fit); window.removeEventListener('resize', fit); };
   }, [hasPopup]);
 
   useLayoutEffect(revealSelected, [activeDescendant, rows, statusMessage]);
@@ -114,43 +75,29 @@ export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
       const step = action === 'previous' ? -1 : 1;
       setSelection(current => ({popup, key: rows[suggestionIndex(rows, popup, current, step)].key}));
     } else if (action === 'accept') {
-      const list = listRef.current;
-      const option = optionRef.current;
+      const list = listRef.current; const option = optionRef.current;
       if (selected && list && option && option.id === activeDescendant) {
         const {top, bottom, viewportTop, height} = optionBounds(list, option);
         if (height > 0 && top >= viewportTop - 1 && bottom <= viewportTop + height + 1) accepted = selected;
       }
       if (!accepted && event.key === 'Tab') return false;
     }
-    event.preventDefault();
-    event.stopPropagation();
+    event.preventDefault(); event.stopPropagation();
     if (action === 'dismiss') dismiss();
     if (accepted) accept(accepted);
     return true;
   }
 
-  const listbox = hasPopup ? (
-    <section ref={popupRef} className="composer-suggestions-popup" onWheel={event => event.stopPropagation()}>
-      {hasList && (
-        <ul id={listboxId} ref={listRef} role="listbox" aria-label={popup === 'commands' ? 'Commands' : 'Project files'}
-          className="composer-suggestions-listbox">
-          {rows.map(row => {
-            const id = optionId(row.key);
-            const active = row.key === selected.key;
-            const descriptionId = row.description ? `${id}:description` : undefined;
-            return (
-              <li key={row.key} id={id} ref={active ? optionRef : undefined} role="option" aria-selected={active}
+  const listbox = hasPopup ? (<section ref={popupRef} className="composer-suggestions-popup" onWheel={event => event.stopPropagation()}>{hasList && (
+        <ul id={listboxId} ref={listRef} role="listbox" aria-label={popup === 'commands' ? 'Commands' : 'Project files'} className="composer-suggestions-listbox">{rows.map(row => {
+            const id = optionId(row.key); const active = row.key === selected.key; const descriptionId = row.description ? `${id}:description` : undefined;
+            return (<li key={row.key} id={id} ref={active ? optionRef : undefined} role="option" aria-selected={active}
                 aria-label={row.label} aria-describedby={descriptionId} className="composer-suggestion-option"
-                onMouseDown={event => event.preventDefault()} onClick={() => accept(row)}>
-                <Text type="inherit" className="composer-suggestion-label">{row.label}</Text>
-                {descriptionId && <Text id={descriptionId} type="supporting" color="secondary" className="composer-suggestion-description">{row.description}</Text>}
-              </li>
+                onMouseDown={event => event.preventDefault()} onClick={() => accept(row)}><Text type="inherit" className="composer-suggestion-label">{row.label}</Text>
+                {descriptionId && <Text id={descriptionId} type="supporting" color="secondary" className="composer-suggestion-description">{row.description}</Text>}</li>
             );
-          })}
-        </ul>
-      )}
-      {statusMessage && <Text as="p" role="status" type="supporting" color="secondary" className="composer-suggestions-status"
-        onMouseDown={event => event.preventDefault()}>{statusMessage}</Text>}
+          })}</ul>
+      )}{statusMessage && <Text as="p" role="status" type="supporting" color="secondary" className="composer-suggestions-status" onMouseDown={event => event.preventDefault()}>{statusMessage}</Text>}
     </section>
   ) : null;
 

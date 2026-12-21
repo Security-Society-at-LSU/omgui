@@ -11,25 +11,10 @@ type CopyStatus = 'copying' | 'copied' | 'unavailable' | 'failed';
 
 function CopyFullOutput({sessionId, callId}: {sessionId: string; callId: string}) {
   const [status, setStatus] = useState<CopyStatus>();
-  const copy = async () => {
-    setStatus('copying');
-    try {
-      const result = await client().copyFullOutput(sessionId, callId);
-      setStatus(result.status);
-    } catch {
-      setStatus('failed');
-    }
-  };
-  return <HStack gap={2} wrap="wrap" vAlign="center">
-    <Button size="sm" variant="secondary" label="Copy full output" isDisabled={status === 'copying'} onClick={copy} />
-    <Text type="supporting" color="secondary" role="status">
-      {status === 'copying' ? 'Copying full output…'
-        : status === 'copied' ? 'Full output copied.'
-        : status === 'unavailable' ? unavailable
-        : status === 'failed' ? 'Could not copy full output. Try again.'
-        : null}
-    </Text>
-  </HStack>;
+  const copy = async () => { setStatus('copying'); try { const result = await client().copyFullOutput(sessionId, callId); setStatus(result.status); } catch { setStatus('failed'); } };
+  return <HStack gap={2} wrap="wrap" vAlign="center"><Button size="sm" variant="secondary" label="Copy full output" isDisabled={status === 'copying'} onClick={copy} />
+    <Text type="supporting" color="secondary" role="status">{status === 'copying' ? 'Copying full output…'
+        : status === 'copied' ? 'Full output copied.' : status === 'unavailable' ? unavailable : status === 'failed' ? 'Could not copy full output. Try again.' : null}</Text></HStack>;
 }
 
 export function FullOutputAction({sessionId, output}: FullOutputActionProps) {

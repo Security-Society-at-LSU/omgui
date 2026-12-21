@@ -10,8 +10,7 @@ const bareTail = /^[^\s"@]*/u;
 
 export function mentionCompletion(text: string, start: number, end: number) {
   if (start !== end) return null;
-  const offset = Math.max(0, start - maxMentionQuery - 3);
-  const match = mentionPrefix.exec(text.slice(offset, start));
+  const offset = Math.max(0, start - maxMentionQuery - 3); const match = mentionPrefix.exec(text.slice(offset, start));
   if (!match) return null;
   const query = match[1] ?? match[2];
   if (query.length > maxMentionQuery) return null;
@@ -22,14 +21,10 @@ export function mentionCompletion(text: string, start: number, end: number) {
   return {start: left, end: end + suffix.length, query};
 }
 
-export function projectMention(path: string) {
-  if (path.includes('"')) return undefined;
-  return /[\s@]/u.test(path) ? `@"${path}"` : `@${path}`;
-}
+export function projectMention(path: string) { if (path.includes('"')) return undefined; return /[\s@]/u.test(path) ? `@"${path}"` : `@${path}`; }
 
 export function mentionTrigger(text: string, start: number, end: number) {
-  const before = start > 0 && !/\s/u.test(text[start - 1]) ? ' ' : '';
-  const after = text[end] && !/\s/u.test(text[end]) ? ' ' : '';
+  const before = start > 0 && !/\s/u.test(text[start - 1]) ? ' ' : ''; const after = text[end] && !/\s/u.test(text[end]) ? ' ' : '';
   return {value: `${before}@${after}`, caret: start + before.length + 1};
 }
 
@@ -42,25 +37,16 @@ export function useProjectSuggestions(session: string | null, project: string | 
     if (!searchable || !session || !project || !query) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      void client().searchProjectFiles(session, query, project)
-        .catch((): ProjectFileSearchResult => ({status: 'unavailable'}))
-        .then(result => {
-          if (!cancelled) setFinished({session, project, query, result});
-        });
+      void client().searchProjectFiles(session, query, project).catch((): ProjectFileSearchResult => ({status: 'unavailable'})).then(result => {
+          if (!cancelled) setFinished({session, project, query, result}); });
     }, 120);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
+    return () => { cancelled = true; window.clearTimeout(timer); };
   }, [session, project, query, searchable]);
-  const result = searchable && finished?.session === session && finished.project === project && finished.query === query
-    ? finished.result : undefined;
+  const result = searchable && finished?.session === session && finished.project === project && finished.query === query ? finished.result : undefined;
   const rows = useMemo(() => {
     if (!result || result.status === 'unavailable') return noRows;
     const matches: ComposerSuggestion[] = [];
-    for (const path of result.paths) {
-      if (!path.includes('"')) matches.push({key: path, label: path});
-    }
+    for (const path of result.paths) { if (!path.includes('"')) matches.push({key: path, label: path}); }
     return matches;
   }, [result]);
   const status = query === undefined ? undefined
@@ -68,9 +54,7 @@ export function useProjectSuggestions(session: string | null, project: string | 
     : !searchable ? 'Enter a path relative to this project.'
     : !result ? 'Searching project files…'
     : result.status === 'unavailable' ? 'This project’s files are unavailable.'
-    : result.status === 'partial' ? result.limit === 'traversal'
-      ? 'Search stopped early. Try a project-relative folder path.'
-      : 'More matches are available. Refine your search.'
+    : result.status === 'partial' ? result.limit === 'traversal' ? 'Search stopped early. Try a project-relative folder path.' : 'More matches are available. Refine your search.'
     : !rows.length ? 'No matching project files.' : undefined;
   return {rows, status};
 }

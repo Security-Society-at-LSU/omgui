@@ -6,8 +6,7 @@ type TileCatalog = Pick<UserTileCatalog, 'definitions' | 'unavailable' | 'notice
 const tileRefreshMs = 1_000;
 
 export function useTileCatalog() {
-  const [tileCatalog, setTileCatalog] = useState<TileCatalog>({status: 'loading', definitions: [], unavailable: [], notices: []});
-  const tileRequest = useRef(0);
+  const [tileCatalog, setTileCatalog] = useState<TileCatalog>({status: 'loading', definitions: [], unavailable: [], notices: []}); const tileRequest = useRef(0);
   const tileRevision = useRef<string | null>(null);
 
   const reloadTiles = useCallback(async () => {
@@ -21,8 +20,7 @@ export function useTileCatalog() {
       }
     } catch (error) {
       if (request === tileRequest.current) {
-        tileRevision.current = null;
-        setTileCatalog(current => current.status === 'error' ? current : {status: 'error', definitions: [], unavailable: [], notices: []});
+        tileRevision.current = null; setTileCatalog(current => current.status === 'error' ? current : {status: 'error', definitions: [], unavailable: [], notices: []});
       }
       throw error;
     }
@@ -32,33 +30,15 @@ export function useTileCatalog() {
   useEffect(() => {
     if (client().host === 'browser') {
       const refresh = () => { if (document.visibilityState === 'visible') void reloadTiles().catch(() => {}); };
-      refresh();
-      window.addEventListener('omgui-workspace-changed', refresh);
-      window.addEventListener('focus', refresh);
-      document.addEventListener('visibilitychange', refresh);
+      refresh(); window.addEventListener('omgui-workspace-changed', refresh); window.addEventListener('focus', refresh); document.addEventListener('visibilitychange', refresh);
       return () => {
-        window.removeEventListener('omgui-workspace-changed', refresh);
-        window.removeEventListener('focus', refresh);
-        document.removeEventListener('visibilitychange', refresh);
-        tileRequest.current++;
+        window.removeEventListener('omgui-workspace-changed', refresh); window.removeEventListener('focus', refresh); document.removeEventListener('visibilitychange', refresh); tileRequest.current++;
       };
     }
-    let timer: number | undefined;
-    let disposed = false;
-    async function refresh() {
-      try {
-        await reloadTiles();
-      } catch {
-      } finally {
-        if (!disposed) timer = window.setTimeout(() => void refresh(), tileRefreshMs);
-      }
-    }
+    let timer: number | undefined; let disposed = false;
+    async function refresh() { try { await reloadTiles(); } catch { } finally { if (!disposed) timer = window.setTimeout(() => void refresh(), tileRefreshMs); } }
     void refresh();
-    return () => {
-      disposed = true;
-      window.clearTimeout(timer);
-      tileRequest.current++;
-    };
+    return () => { disposed = true; window.clearTimeout(timer); tileRequest.current++; };
   }, [reloadTiles]);
   return {tileCatalog, retryTiles, reloadTiles};
 }

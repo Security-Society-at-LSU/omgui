@@ -8,14 +8,9 @@ const separator = /^[\s.,·]*$/u;
 
 type Block = MarkdownAstBlockContent<MarkdownAstExtensionNode>;
 
-function previewableImage(url: string): boolean {
-  const path = imagePreviewPath(url);
-  return path !== 'disallowed' && path !== 'unsupported';
-}
+function previewableImage(url: string): boolean { const path = imagePreviewPath(url); return path !== 'disallowed' && path !== 'unsupported'; }
 
-function textValue(text: {value: string} | {content: string}) {
-  return 'value' in text ? text.value : text.content;
-}
+function textValue(text: {value: string} | {content: string}) { return 'value' in text ? text.value : text.content; }
 
 function blockPreviews(node: Block | BlockNodeWithMath): PreviewItem[] | undefined {
   if (node.type !== 'image' && node.type !== 'paragraph') return;
@@ -36,38 +31,16 @@ function blockPreviews(node: Block | BlockNodeWithMath): PreviewItem[] | undefin
   return items.length ? items : undefined;
 }
 
-export function mayGroupPreviews(text: string): boolean {
-  const first = text.indexOf('](');
-  return first !== -1 && text.includes('](', first + 2) || text.includes(']:');
-}
+export function mayGroupPreviews(text: string): boolean { const first = text.indexOf(']('); return first !== -1 && text.includes('](', first + 2) || text.includes(']:'); }
 
-export function isSettledPreview(node: BlockNodeWithMath): boolean {
-  return node.type === 'image' ? previewableReference(node.src, previewableImage) : blockPreviews(node) !== undefined;
-}
+export function isSettledPreview(node: BlockNodeWithMath): boolean { return node.type === 'image' ? previewableReference(node.src, previewableImage) : blockPreviews(node) !== undefined; }
 
-export function groupPreviews<Node extends Block, Group>(
-  nodes: readonly Node[], group: (items: PreviewItem[]) => Group,
-): (Node | Group)[] | undefined {
-  const out: (Node | Group)[] = [];
-  let run: PreviewItem[] | undefined;
-  let grouped = false;
+export function groupPreviews<Node extends Block, Group>(nodes: readonly Node[], group: (items: PreviewItem[]) => Group,): (Node | Group)[] | undefined {
+  const out: (Node | Group)[] = []; let run: PreviewItem[] | undefined; let grouped = false;
   for (let i = 0; i <= nodes.length; i++) {
-    const node = nodes[i];
-    const found = node && blockPreviews(node);
-    if (found) {
-      if (run) run.push(...found);
-      else run = found;
-      continue;
-    }
-    if (run) {
-      if (run.length > 1) {
-        out.push(group(run));
-        grouped = true;
-      } else {
-        out.push(nodes[i - 1]);
-      }
-      run = undefined;
-    }
+    const node = nodes[i]; const found = node && blockPreviews(node);
+    if (found) { if (run) run.push(...found); else run = found; continue; }
+    if (run) { if (run.length > 1) { out.push(group(run)); grouped = true; } else { out.push(nodes[i - 1]); } run = undefined; }
     if (node) out.push(node);
   }
   return grouped ? out : undefined;

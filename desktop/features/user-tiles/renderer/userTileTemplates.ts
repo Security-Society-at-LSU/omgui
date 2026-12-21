@@ -56,17 +56,5 @@ function view(state: {snapshot: Snapshot | null}, ctx) {
 }
 `;
 
-export const userTileStarters = [
-  {
-    title: 'Counter',
-    description: 'An interactive counter with independent state in each copy.',
-    source: counter,
-    sessionRead: false,
-  },
-  {
-    title: 'Read-only transcript',
-    description: 'Follow recent messages from the selected session after granting access.',
-    source: transcript,
-    sessionRead: true,
-  },
-];
+export const userTileStarters = [{ title: 'Counter', description: 'An interactive counter with independent state in each copy.', source: counter, sessionRead: false, },
+  { title: 'Read-only transcript', description: 'Follow recent messages from the selected session after granting access.', source: transcript, sessionRead: true, },];

@@ -13,51 +13,30 @@ const feed = remoteFeed(() => client().extensionList());
 
 export function useExtensionSettings() {
   useEffect(() => {
-    const stop = feed.subscribe(applyExtensionStates);
-    const event = hostClient().host === 'desktop' ? EXTENSIONS_CHANGED : 'omgui-workspace-changed';
+    const stop = feed.subscribe(applyExtensionStates); const event = hostClient().host === 'desktop' ? EXTENSIONS_CHANGED : 'omgui-workspace-changed';
     window.addEventListener(event, feed.refresh);
-    return () => {
-      window.removeEventListener(event, feed.refresh);
-      stop();
-    };
+    return () => { window.removeEventListener(event, feed.refresh); stop(); };
   }, []);
 }
 
 export function ExtensionSettings() {
-  const [states, setStates] = useState<ExtensionState[]>();
-  const [error, setError] = useState<string>();
-  const [busy, setBusy] = useState<string>();
-  const desktop = hostClient().host === 'desktop';
+  const [states, setStates] = useState<ExtensionState[]>(); const [error, setError] = useState<string>(); const [busy, setBusy] = useState<string>(); const desktop = hostClient().host === 'desktop';
   useEffect(() => feed.subscribe(setStates, setError), []);
   async function change({manifest, revision}: ExtensionState, action: ExtensionChange) {
-    setBusy(manifest.id);
-    setError(undefined);
+    setBusy(manifest.id); setError(undefined);
     try {
       const updated = await client().extensionChange(manifest.id, revision, action);
-      applyExtensionStates([updated]);
-      setStates(current => current?.map(state => state.manifest.id === manifest.id ? updated : state));
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
+      applyExtensionStates([updated]); setStates(current => current?.map(state => state.manifest.id === manifest.id ? updated : state));
+    } catch (cause) { setError(errorMessage(cause)); } finally {
       setBusy(undefined);
     }
   }
-  return <VStack gap={4}>
-    <Heading level={2}>Extensions</Heading>
-    {!desktop && <Text>Use the desktop app to change extensions and permissions.</Text>}
-    {error && <Text role="alert">{error}</Text>}
-    {!states && !error && <Text role="status">Loading extensions…</Text>}
-    {states?.length === 0 && <Text>No extensions installed.</Text>}
-    {states?.map(state => {
+  return <VStack gap={4}><Heading level={2}>Extensions</Heading>{!desktop && <Text>Use the desktop app to change extensions and permissions.</Text>}{error && <Text role="alert">{error}</Text>}
+    {!states && !error && <Text role="status">Loading extensions…</Text>}{states?.length === 0 && <Text>No extensions installed.</Text>}{states?.map(state => {
       const {manifest, enabled} = state;
-      return <VStack key={manifest.id} as="section" gap={2}>
-        <Switch label={manifest.title} labelPosition="start" labelSpacing="spread" width="100%" value={enabled}
-          description={`${manifest.id} · ${manifest.version} · ${manifest.trust}`}
-          isLoading={busy === manifest.id} isDisabled={!desktop || !!busy}
-          onChange={value => void change(state, value ? 'enable' : 'disable')} />
-        <GrantPrompt state={state} busy={!desktop || !!busy} onGrant={() => void change(state, 'approve')}
-          onRevoke={() => void change(state, 'revoke')} />
-      </VStack>;
-    })}
-  </VStack>;
+      return <VStack key={manifest.id} as="section" gap={2}><Switch label={manifest.title} labelPosition="start" labelSpacing="spread" width="100%" value={enabled}
+          description={`${manifest.id} · ${manifest.version} · ${manifest.trust}`} isLoading={busy === manifest.id} isDisabled={!desktop || !!busy}
+          onChange={value => void change(state, value ? 'enable' : 'disable')} /><GrantPrompt state={state} busy={!desktop || !!busy} onGrant={() => void change(state, 'approve')}
+          onRevoke={() => void change(state, 'revoke')} /></VStack>;
+    })}</VStack>;
 }

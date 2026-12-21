@@ -2,8 +2,7 @@ import {ACCOUNTS_POLL_WAIT_MS} from '../shared/accounts';
 import type {AccountCredential, AccountLoginState, AccountProviderEntry, AccountsApi, AccountProviderKey} from '../shared/api';
 import {errorMessage} from '../../../app/shared/errorMessage';
 
-export type AccountFlow =
-  | {phase: 'opening'}
+export type AccountFlow = | {phase: 'opening'}
   | AccountLoginState
   | {phase: 'failed'; error: string}
   | {phase: 'reading'}
@@ -11,69 +10,41 @@ export type AccountFlow =
   | {phase: 'removing'}
   | {phase: 'done'; message: string; tone: 'ok' | 'warn' | 'danger' | 'muted'};
 
-interface AccountsState {
-  providers: AccountProviderEntry[];
-  flows: Record<string, AccountFlow | undefined>;
-  loading: 'initial' | 'refresh' | null;
-  error?: string;
-}
+interface AccountsState { providers: AccountProviderEntry[]; flows: Record<string, AccountFlow | undefined>; loading: 'initial' | 'refresh' | null; error?: string; }
 
-interface AccountProviderGroup {
-  harnessName: string;
-  entries: AccountProviderEntry[];
-}
+interface AccountProviderGroup { harnessName: string; entries: AccountProviderEntry[]; }
 
-export function providerKeyId(key: AccountProviderKey): string {
-  return `${key.harness}\0${key.provider}`;
-}
+export function providerKeyId(key: AccountProviderKey): string { return `${key.harness}\0${key.provider}`; }
 
 export function removalActionLabel({auth, removal}: AccountProviderEntry): string | null {
   if (auth.kind !== 'login' || !auth.signedIn) return null;
-  switch (removal) {
-    case 'listed': return 'Check for stored sign-ins';
-    case 'command': return 'Review sign out';
-    case 'unsupported': return null;
-  }
+  switch (removal) { case 'listed': return 'Check for stored sign-ins'; case 'command': return 'Review sign out'; case 'unsupported': return null; }
 }
 
-export function reviewingSignOut(flow?: AccountFlow): boolean {
-  return flow?.phase === 'reading' || flow?.phase === 'confirm' || flow?.phase === 'removing';
-}
+export function reviewingSignOut(flow?: AccountFlow): boolean { return flow?.phase === 'reading' || flow?.phase === 'confirm' || flow?.phase === 'removing'; }
 
-function isPollableLogin(flow?: AccountFlow): flow is AccountLoginState & {phase: 'starting' | 'browser'} {
-  return flow?.phase === 'starting' || flow?.phase === 'browser';
-}
+function isPollableLogin(flow?: AccountFlow): flow is AccountLoginState & {phase: 'starting' | 'browser'} { return flow?.phase === 'starting' || flow?.phase === 'browser'; }
 
 export function signInActionLabel({auth}: AccountProviderEntry, flow?: AccountFlow): string | null {
-  if (auth.kind !== 'login' || flow?.phase === 'opening' || isPollableLogin(flow)) return null;
-  if (flow?.phase === 'failed') return 'Retry';
+  if (auth.kind !== 'login' || flow?.phase === 'opening' || isPollableLogin(flow)) return null; if (flow?.phase === 'failed') return 'Retry';
   return flow?.phase === 'succeeded' || auth.signedIn ? 'Sign in again' : 'Sign in';
 }
 
-export function providerPresentation({auth}: AccountProviderEntry): {
-  active: boolean; statusLabel: string; detail: string | null;
-} {
+export function providerPresentation({auth}: AccountProviderEntry): { active: boolean; statusLabel: string; detail: string | null; } {
   switch (auth.kind) {
-    case 'login': {
-      const statusLabel = auth.account ? `Signed in as ${auth.account}` : auth.signedIn ? 'Signed in' : 'Not signed in';
-      return {active: auth.signedIn, statusLabel, detail: null};
-    }
+    case 'login': { const statusLabel = auth.account ? `Signed in as ${auth.account}` : auth.signedIn ? 'Signed in' : 'Not signed in'; return {active: auth.signedIn, statusLabel, detail: null}; }
     case 'apiKey': {
-      const statusLabel = auth.configuredVia ? `Configured via ${auth.configuredVia}` : 'Not configured';
-      return {active: auth.configuredVia !== null, statusLabel, detail: auth.instructions};
+      const statusLabel = auth.configuredVia ? `Configured via ${auth.configuredVia}` : 'Not configured'; return {active: auth.configuredVia !== null, statusLabel, detail: auth.instructions};
     }
-    case 'unavailable':
-      return {active: false, statusLabel: 'Unavailable', detail: auth.reason};
+    case 'unavailable': return {active: false, statusLabel: 'Unavailable', detail: auth.reason};
   }
 }
 
 export function groupProviders(entries: readonly AccountProviderEntry[]): AccountProviderGroup[] {
   const groups = new Map<string, AccountProviderGroup>();
   for (const entry of entries) {
-    const {harnessName} = entry;
-    const group = groups.get(harnessName);
-    if (group) group.entries.push(entry);
-    else groups.set(harnessName, {harnessName, entries: [entry]});
+    const {harnessName} = entry; const group = groups.get(harnessName);
+    if (group) group.entries.push(entry); else groups.set(harnessName, {harnessName, entries: [entry]});
   }
   return [...groups.values()];
 }
@@ -93,33 +64,20 @@ export class AccountsStore {
     this.listeners.add(notify);
     if (this.listeners.size === 1) {
       void this.refresh(true);
-      for (const [id, flow] of Object.entries(this.state.flows)) {
-        if (isPollableLogin(flow)) void this.watch(id, flow);
-      }
-    } else if (!this.state.loading) {
-      void this.refresh();
-    }
+      for (const [id, flow] of Object.entries(this.state.flows)) { if (isPollableLogin(flow)) void this.watch(id, flow); }
+    } else if (!this.state.loading) { void this.refresh(); }
     return () => {
       this.listeners.delete(notify);
       if (this.listeners.size) return;
       this.request++;
-      const flows = Object.fromEntries(Object.entries(this.state.flows).filter(([, flow]) =>
-        flow?.phase === 'opening' || isPollableLogin(flow) || flow?.phase === 'removing'));
+      const flows = Object.fromEntries(Object.entries(this.state.flows).filter(([, flow]) => flow?.phase === 'opening' || isPollableLogin(flow) || flow?.phase === 'removing'));
       this.state = {providers: [], flows, loading: 'initial'};
     };
   };
 
-  private publish(next: AccountsState) {
-    this.state = next;
-    for (const notify of this.listeners) notify();
-  }
+  private publish(next: AccountsState) { this.state = next; for (const notify of this.listeners) notify(); }
 
-  private setFlow(id: string, flow?: AccountFlow) {
-    const flows = {...this.state.flows};
-    if (flow) flows[id] = flow;
-    else delete flows[id];
-    this.publish({...this.state, flows});
-  }
+  private setFlow(id: string, flow?: AccountFlow) { const flows = {...this.state.flows}; if (flow) flows[id] = flow; else delete flows[id]; this.publish({...this.state, flows}); }
 
   async refresh(initial = false) {
     const request = ++this.request;
@@ -135,21 +93,16 @@ export class AccountsStore {
         if (!next) delete flows[id];
         else if (reviewingSignOut(flow)) {
           const old = this.state.providers.find(matches);
-          if (old?.auth.kind !== 'login' || next.auth.kind !== 'login' || !removalActionLabel(next) ||
-              old.auth.account !== next.auth.account || old.removal !== next.removal) delete flows[id];
+          if (old?.auth.kind !== 'login' || next.auth.kind !== 'login' || !removalActionLabel(next) || old.auth.account !== next.auth.account || old.removal !== next.removal) delete flows[id];
         }
       }
       this.publish({providers, flows, loading: null});
-    } catch (error) {
-      if (request === this.request) this.publish({...this.state, loading: null, error: errorMessage(error)});
-    }
+    } catch (error) { if (request === this.request) this.publish({...this.state, loading: null, error: errorMessage(error)}); }
   }
 
   async start(entry: AccountProviderEntry, action: 'login' | 'signOut') {
-    const id = providerKeyId(entry.key);
-    const flow = this.state.flows[id];
-    if (!this.state.providers.includes(entry) || !signInActionLabel(entry, flow) || reviewingSignOut(flow)) return;
-    if (action === 'signOut' && !removalActionLabel(entry)) return;
+    const id = providerKeyId(entry.key); const flow = this.state.flows[id];
+    if (!this.state.providers.includes(entry) || !signInActionLabel(entry, flow) || reviewingSignOut(flow)) return; if (action === 'signOut' && !removalActionLabel(entry)) return;
 
     const pending = {phase: action === 'login' ? 'opening' : 'reading'} as const;
     this.setFlow(id, pending);
@@ -161,32 +114,24 @@ export class AccountsStore {
         if (isPollableLogin(login)) void this.watch(id, login);
       } else {
         const previous = this.credentialReads.get(id);
-        if (previous) {
-          await previous.catch(() => {});
-          if (this.state.flows[id] !== pending) return;
-        }
+        if (previous) { await previous.catch(() => {}); if (this.state.flows[id] !== pending) return; }
         const read = this.api.accountsCredentials(entry.key);
         this.credentialReads.set(id, read);
         const credentials = await read.finally(() => this.credentialReads.delete(id));
         if (this.state.flows[id] !== pending) return;
-        this.setFlow(id, credentials.length ? {phase: 'confirm', credentials}
-          : {phase: 'done', message: 'No stored sign in to remove', tone: 'muted'});
+        this.setFlow(id, credentials.length ? {phase: 'confirm', credentials} : {phase: 'done', message: 'No stored sign in to remove', tone: 'muted'});
       }
     } catch (error) {
       if (this.state.flows[id] !== pending) return;
-      this.setFlow(id, action === 'login' ? {phase: 'failed', error: errorMessage(error)}
-        : {phase: 'done', message: `Can't read the stored sign ins: ${errorMessage(error)}`, tone: 'danger'});
+      this.setFlow(id, action === 'login' ? {phase: 'failed', error: errorMessage(error)} : {phase: 'done', message: `Can't read the stored sign ins: ${errorMessage(error)}`, tone: 'danger'});
     }
   }
 
   private acceptLogin(id: string, login: AccountLoginState) {
     if (login.phase !== 'succeeded' || !this.listeners.size) return this.setFlow(id, login);
     const providers = this.state.providers.map(entry =>
-      providerKeyId(entry.key) === id && entry.auth.kind === 'login'
-        ? {...entry, auth: {kind: 'login' as const, signedIn: true, account: login.account}}
-        : entry);
-    this.publish({...this.state, providers, flows: {...this.state.flows, [id]: login}});
-    void this.refresh();
+      providerKeyId(entry.key) === id && entry.auth.kind === 'login' ? {...entry, auth: {kind: 'login' as const, signedIn: true, account: login.account}} : entry);
+    this.publish({...this.state, providers, flows: {...this.state.flows, [id]: login}}); void this.refresh();
   }
 
   private async watch(id: string, login: AccountLoginState) {
@@ -203,36 +148,26 @@ export class AccountsStore {
         if (!isPollableLogin(next)) return;
         login = next;
       }
-    } catch (error) {
-      if (this.state.flows[id] === login) this.setFlow(id, {phase: 'failed', error: errorMessage(error)});
-    } finally {
+    } catch (error) { if (this.state.flows[id] === login) this.setFlow(id, {phase: 'failed', error: errorMessage(error)}); } finally {
       this.polling.delete(sessionId);
     }
   }
 
   close(id: string, flow: AccountFlow) {
     if (this.state.flows[id] !== flow || flow.phase === 'removing' || flow.phase === 'opening') return;
-    if (isPollableLogin(flow)) {
-      this.setFlow(id, {...flow, phase: 'cancelled', prompt: null});
-      void this.api.accountsLoginCancel(flow.sessionId).catch(() => {});
-    } else {
-      this.setFlow(id);
-    }
+    if (isPollableLogin(flow)) { this.setFlow(id, {...flow, phase: 'cancelled', prompt: null}); void this.api.accountsLoginCancel(flow.sessionId).catch(() => {}); } else { this.setFlow(id); }
   }
 
   async remove(key: AccountProviderKey, review: AccountFlow, ticket: string) {
     const id = providerKeyId(key);
-    if (this.state.flows[id] !== review || review.phase !== 'confirm' ||
-        !review.credentials.some(credential => credential.ticket === ticket)) return;
+    if (this.state.flows[id] !== review || review.phase !== 'confirm' || !review.credentials.some(credential => credential.ticket === ticket)) return;
     this.setFlow(id, {phase: 'removing'});
     try {
       const {remainingSource} = await this.api.accountsSignOut(key, ticket);
       this.setFlow(id, remainingSource === null
         ? {phase: 'done', message: 'Sign in removed', tone: 'ok'}
         : {phase: 'done', message: `Sign in removed; still signed in through ${remainingSource}`, tone: 'warn'});
-    } catch (error) {
-      this.setFlow(id, {phase: 'done', message: `Sign out failed: ${errorMessage(error)}`, tone: 'danger'});
-    }
+    } catch (error) { this.setFlow(id, {phase: 'done', message: `Sign out failed: ${errorMessage(error)}`, tone: 'danger'}); }
     if (this.listeners.size) void this.refresh();
   }
 }

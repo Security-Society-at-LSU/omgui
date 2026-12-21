@@ -5,11 +5,8 @@ import type {ReactNode, SVGProps} from 'react';
 import type {ModelBrand} from './modelIdentity';
 
 function ModelGlyph(props: SVGProps<SVGSVGElement>) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
-      strokeLinecap="round" strokeLinejoin="round" {...props}>
-      <path d="M10 3.5Q10.8 11.2 17.5 12Q10.8 12.8 10 20.5Q9.2 12.8 2.5 12Q9.2 11.2 10 3.5zM19 2.5v4m-2-2h4m-1.5 12.5v3M18 18.5h3" />
-    </svg>
+  return (<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" {...props}>
+      <path d="M10 3.5Q10.8 11.2 17.5 12Q10.8 12.8 10 20.5Q9.2 12.8 2.5 12Q9.2 11.2 10 3.5zM19 2.5v4m-2-2h4m-1.5 12.5v3M18 18.5h3" /></svg>
   );
 }
 
@@ -30,28 +27,16 @@ function GoogleMark(props: SVGProps<SVGSVGElement>) {
     <path d="M23 12.245c0-.905-.075-1.565-.236-2.25h-10.54v4.083h6.186c-.124 1.014-.797 2.542-2.294 3.569l-.021.136 3.332 2.53.23.022C21.779 18.417 23 15.593 23 12.245z" fill="#4285F4" />
     <path d="M12.225 23c3.03 0 5.574-.978 7.433-2.665l-3.542-2.688c-.948.648-2.22 1.1-3.891 1.1a6.745 6.745 0 01-6.386-4.572l-.132.011-3.465 2.628-.045.124C4.043 20.531 7.835 23 12.225 23z" fill="#34A853" />
     <path d="M5.84 14.175A6.65 6.65 0 015.463 12c0-.758.138-1.491.361-2.175l-.006-.147-3.508-2.67-.115.054A10.831 10.831 0 001 12c0 1.772.436 3.447 1.197 4.938l3.642-2.763z" fill="#FBBC05" />
-    <path d="M12.225 5.253c2.108 0 3.529.892 4.34 1.638l3.167-3.031C17.787 2.088 15.255 1 12.225 1 7.834 1 4.043 3.469 2.197 7.062l3.63 2.763a6.77 6.77 0 016.398-4.572z" fill="#EB4335" />
-  </svg>;
+    <path d="M12.225 5.253c2.108 0 3.529.892 4.34 1.638l3.167-3.031C17.787 2.088 15.255 1 12.225 1 7.834 1 4.043 3.469 2.197 7.062l3.63 2.763a6.77 6.77 0 016.398-4.572z" fill="#EB4335" /></svg>;
 }
 
 function MistralMark(props: SVGProps<SVGSVGElement>) {
-  return <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" data-brand="mistral" {...props}>
-    <path d="M3.428 3.4h3.429v3.428H3.428V3.4zm13.714 0h3.43v3.428h-3.43V3.4z" fill="gold" />
-    <path d="M3.428 6.828h6.857v3.429H3.429V6.828zm10.286 0h6.857v3.429h-6.857V6.828z" fill="#FFAF00" />
-    <path d="M3.428 10.258h17.144v3.428H3.428v-3.428z" fill="#FF8205" />
+  return <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" data-brand="mistral" {...props}><path d="M3.428 3.4h3.429v3.428H3.428V3.4zm13.714 0h3.43v3.428h-3.43V3.4z" fill="gold" />
+    <path d="M3.428 6.828h6.857v3.429H3.429V6.828zm10.286 0h6.857v3.429h-6.857V6.828z" fill="#FFAF00" /><path d="M3.428 10.258h17.144v3.428H3.428v-3.428z" fill="#FF8205" />
     <path d="M3.428 13.686h3.429v3.428H3.428v-3.428zm6.858 0h3.429v3.428h-3.429v-3.428zm6.856 0h3.43v3.428h-3.43v-3.428z" fill="#FA500F" />
-    <path d="M0 17.114h10.286v3.429H0v-3.429zm13.714 0H24v3.429H13.714v-3.429z" fill="#E10500" />
-  </svg>;
+    <path d="M0 17.114h10.286v3.429H0v-3.429zm13.714 0H24v3.429H13.714v-3.429z" fill="#E10500" /></svg>;
 }
 
-const BRAND_COMPONENTS = {
-  anthropic: AnthropicMark,
-  openai: OpenAIMark,
-  google: GoogleMark,
-  mistral: MistralMark,
-} as const;
+const BRAND_COMPONENTS = { anthropic: AnthropicMark, openai: OpenAIMark, google: GoogleMark, mistral: MistralMark, } as const;
 
-export function modelMark(brand: ModelBrand | null): ReactNode {
-  if (!brand) return <Icon icon={ModelGlyph} size="sm" color="secondary" />;
-  return <Icon icon={BRAND_COMPONENTS[brand]} size="sm" />;
-}
+export function modelMark(brand: ModelBrand | null): ReactNode { if (!brand) return <Icon icon={ModelGlyph} size="sm" color="secondary" />; return <Icon icon={BRAND_COMPONENTS[brand]} size="sm" />; }
