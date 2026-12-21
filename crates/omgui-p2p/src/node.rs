@@ -2,9 +2,9 @@ use crate::auth::{Clock, GrantInfo, GrantService};
 use crate::discovery::{Availability, NearbyPeer};
 use crate::peers_db::{PeerDirectory, PeerInfo};
 use crate::protocols::extra::AddedProtocol;
-use crate::protocols::folder::{FolderEntry, SharedFolder};
+use crate::protocols::folder::SharedFolder;
 use crate::protocols::session::{RemoteSession, RemoteView};
-use crate::protocols::{PROTOCOLS, ProtocolState, ResourceLimits, Router, control, extra, folder, session};
+use crate::protocols::{PROTOCOLS, ProtocolState, ResourceLimits, Router, control, extra, session};
 use crate::sessions::{Library, Sessions};
 use crate::transport::{Connection, Net, Stream, TransportKind, availability, parse_peer};
 use crate::wire::{self, Control, GrantDelivery, GrantRevocation, Hello, ProtocolVersion};
@@ -610,14 +610,6 @@ impl Node {
             *folders.entry((peer, path)).or_default() |= scope.actions.contains(&Action::Write);
         }
         folders.into_iter().map(|((peer, path), can_write)| SharedFolder { peer, path, can_write }).collect()
-    }
-
-    pub async fn list_folder(&self, peer: &str, folder: &str, path: &str) -> Result<Vec<FolderEntry>> { folder::list_remote(self, Self::parse_key(peer)?, folder, path).await }
-
-    pub async fn read_folder_file(&self, peer: &str, folder: &str, path: &str) -> Result<Vec<u8>> { folder::read_remote(self, Self::parse_key(peer)?, folder, path).await }
-
-    pub async fn write_folder_file(&self, peer: &str, folder: &str, path: &str, bytes: &[u8]) -> Result<()> {
-        folder::write_remote(self, Self::parse_key(peer)?, folder, path, bytes).await
     }
 
     pub async fn list_remote(&self, peer: &str) -> Result<Vec<RemoteSession>> {

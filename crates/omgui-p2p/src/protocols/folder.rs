@@ -335,11 +335,7 @@ fn resolve(covered: &dyn Fn(&str) -> bool, op: Op, folder: &str, path: &str) -> 
     let base = folder_path.strip_prefix(anchor).map_err(|_| format!("{folder} leads outside the shared folder"))?;
     let relative = fs::RelativePath::parse(base.to_str().ok_or_else(|| format!("invalid folder: {folder}"))?, false)
         .map_err(|e| e.format_resolve(folder))?.join(requested);
-    match op {
-        Op::List => anchored.check_list(&relative),
-        Op::Read => anchored.check_read(&relative),
-        Op::Write => anchored.check_write(&relative),
-    }.map_err(|err| err.format_resolve(path))?;
+    anchored.check(op, &relative).map_err(|err| err.format_resolve(path))?;
     Ok(ResolvedTarget { anchored, relative })
 }
 
@@ -409,97 +405,103 @@ impl FolderOperation {
     }
 }
 
-async fn request(node: &Node, peer: NodeId, op: Op, folder: &str, path: &str, upload: &[u8], mut on_reply: impl FnMut(FolderReply) -> Result<bool>) -> Result<()> {
-    let io_limit = node.0.config.limits.io_idle_timeout;
+async fn send_upload(stream: &mut Stream, upload: &[u8], io_limit: std::time::Duration) -> Result<FolderReply> {
+    if upload.is_empty() {
+        return wire::expect_idle(&mut stream.recv, io_limit).await;
+    }
+    let send = async {
+        for chunk in upload.chunks(CHUNK) {
+            wire::send_idle(&mut stream.send, &FolderRequest { data: chunk.to_vec(), ..FolderRequest::default() }, io_limit).await?;
+        }
+        Ok::<(), Error>(())
+    };
+    let receive = async {
+        wire::recv_framed_idle::<FolderReply>(&mut stream.recv, io_limit).await?
+            .ok_or_else(|| protocol("the stream ended early"))?.into_ack()
+    };
+    tokio::pin!(receive);
+    tokio::select! {
+        biased;
+        sent = send => {
+            sent?;
+            tokio::time::timeout(io_limit, receive).await
+                .map_err(|_| omgui_util_api::error::err(Errc::Timeout, "folder upload acknowledgement timed out"))?
+        }
+        reply = &mut receive => {
+            reply?;
+            Err(protocol("the owner ended the upload before all bytes were sent"))
+        }
+    }
+}
+
+fn append<T>(out: &mut Vec<T>, part: Vec<T>) {
+    if out.is_empty() {
+        *out = part;
+    } else {
+        out.extend(part);
+    }
+}
+
+async fn request(node: &Node, peer: &str, op: Op, folder: &str, path: &str, upload: &[u8]) -> Result<FolderReply> {
+    let peer = Node::parse_key(peer)?;
+    if upload.len() as u64 > MAX_FILE {
+        return Err(omgui_util_api::error::err(Errc::InvalidArgument, too_big("written")));
+    }
+    let limits = &node.0.config.limits;
+    let io_limit = limits.io_idle_timeout;
     let opening = FolderRequest { op: op.as_str().into(), folder: folder.into(), path: path.into(), size: upload.len() as u64, data: Vec::new() };
     let (conn, mut stream) = super::open(node, peer, wire::FOLDER, &opening).await?;
     let result = async {
         if !wire::expect_idle::<FolderReply>(&mut stream.recv, io_limit).await?.ready {
             return Err(protocol("expected the owner's go-ahead"));
         }
-        if !upload.is_empty() {
-            let send = async {
-                for chunk in upload.chunks(CHUNK) {
-                    wire::send_idle(&mut stream.send, &FolderRequest { data: chunk.to_vec(), ..FolderRequest::default() }, io_limit).await?;
-                }
-                Ok::<(), Error>(())
-            };
-            let receive = async {
-                wire::recv_framed_idle::<FolderReply>(&mut stream.recv, io_limit).await?
-                    .ok_or_else(|| protocol("the stream ended early"))?.into_ack()
-            };
-            tokio::pin!(receive);
-            let first = tokio::select! {
-                biased;
-                sent = send => {
-                    sent?;
-                    tokio::time::timeout(io_limit, receive).await
-                        .map_err(|_| omgui_util_api::error::err(Errc::Timeout, "folder upload acknowledgement timed out"))?
-                }
-                reply = &mut receive => {
-                    reply?;
-                    return Err(protocol("the owner ended the upload before all bytes were sent"));
-                }
-            }?;
-            if on_reply(first)? { return Ok(()); }
+        if op == Op::Write {
+            let ack = send_upload(&mut stream, upload, io_limit).await?;
+            if !ack.done || ack.ready || !ack.data.is_empty() || !ack.entries.is_empty() {
+                return Err(protocol("expected a terminal upload acknowledgement"));
+            }
+            return Ok(ack);
         }
-        while !on_reply(wire::expect_idle::<FolderReply>(&mut stream.recv, io_limit).await?)? {}
-        Ok(())
-    }
-    .await;
+        let mut out = done_reply(Vec::new(), Vec::new());
+        let mut total_bytes = 0usize;
+        loop {
+            let reply = wire::expect_idle::<FolderReply>(&mut stream.recv, io_limit).await?;
+            if op == Op::Read {
+                if out.data.len().saturating_add(reply.data.len()) as u64 > MAX_FILE {
+                    return Err(protocol("the file is larger than the owner said"));
+                }
+                append(&mut out.data, reply.data);
+            } else {
+                if out.entries.len().saturating_add(reply.entries.len()) > limits.max_folder_list_entries {
+                    return Err(protocol("folder listing exceeds entry limit"));
+                }
+                for entry in &reply.entries {
+                    total_bytes = total_bytes.saturating_add(entry.name.len().saturating_add(LIST_ENTRY_OVERHEAD));
+                    if total_bytes > limits.max_folder_list_bytes {
+                        return Err(protocol("folder listing exceeds size limit"));
+                    }
+                }
+                append(&mut out.entries, reply.entries);
+            }
+            if reply.done { return Ok(out); }
+        }
+    }.await;
     conn.close(0, "done");
     result
 }
 
-pub(crate) async fn list_remote(node: &Node, peer: NodeId, folder: &str, path: &str) -> Result<Vec<FolderEntry>> {
-    let limits = &node.0.config.limits;
-    let mut out = Vec::new();
-    let mut total_bytes = 0usize;
-    request(node, peer, Op::List, folder, path, &[], |reply| {
-        if out.len().saturating_add(reply.entries.len()) > limits.max_folder_list_entries {
-            return Err(protocol("folder listing exceeds entry limit"));
-        }
-        for entry in &reply.entries {
-            total_bytes = total_bytes.saturating_add(entry.name.len().saturating_add(LIST_ENTRY_OVERHEAD));
-            if total_bytes > limits.max_folder_list_bytes {
-                return Err(protocol("folder listing exceeds size limit"));
-            }
-        }
-        if out.is_empty() {
-            out = reply.entries;
-        } else {
-            out.extend(reply.entries);
-        }
-        Ok(reply.done)
-    })
-    .await?;
-    Ok(out)
-}
-
-pub(crate) async fn read_remote(node: &Node, peer: NodeId, folder: &str, path: &str) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    request(node, peer, Op::Read, folder, path, &[], |reply| {
-        bytes.extend_from_slice(&reply.data);
-        if bytes.len() as u64 > MAX_FILE {
-            return Err(protocol("the file is larger than the owner said"));
-        }
-        Ok(reply.done)
-    })
-    .await?;
-    Ok(bytes)
-}
-
-pub(crate) async fn write_remote(node: &Node, peer: NodeId, folder: &str, path: &str, bytes: &[u8]) -> Result<()> {
-    if bytes.len() as u64 > MAX_FILE {
-        return Err(omgui_util_api::error::err(Errc::InvalidArgument, too_big("written")));
+impl Node {
+    pub async fn list_folder(&self, peer: &str, folder: &str, path: &str) -> Result<Vec<FolderEntry>> {
+        Ok(request(self, peer, Op::List, folder, path, &[]).await?.entries)
     }
-    request(node, peer, Op::Write, folder, path, bytes, |reply| {
-        if reply.done && !reply.ready && reply.data.is_empty() && reply.entries.is_empty() {
-            Ok(true)
-        } else {
-            Err(protocol("expected a terminal upload acknowledgement"))
-        }
-    }).await
+
+    pub async fn read_folder_file(&self, peer: &str, folder: &str, path: &str) -> Result<Vec<u8>> {
+        Ok(request(self, peer, Op::Read, folder, path, &[]).await?.data)
+    }
+
+    pub async fn write_folder_file(&self, peer: &str, folder: &str, path: &str, bytes: &[u8]) -> Result<()> {
+        request(self, peer, Op::Write, folder, path, bytes).await.map(drop)
+    }
 }
 
 #[cfg(test)]

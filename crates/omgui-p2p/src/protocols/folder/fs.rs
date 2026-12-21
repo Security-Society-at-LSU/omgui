@@ -1,3 +1,4 @@
+use super::Op;
 use crate::wire::WireEntry;
 use std::io;
 use std::path::{Component, Path};
@@ -73,17 +74,13 @@ impl RelativePath {
         Ok(Self { segments })
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.segments.is_empty()
+    fn file(&self, error: FsError) -> Result<&[String], FsError> {
+        (!self.segments.is_empty()).then_some(self.segments.as_slice()).ok_or(error)
     }
 
     pub(super) fn join(mut self, tail: Self) -> Self {
         self.segments.extend(tail.segments);
         self
-    }
-
-    pub(super) fn segments(&self) -> &[String] {
-        &self.segments
     }
 }
 
@@ -116,33 +113,20 @@ impl Root {
         &self.canonical
     }
 
-    pub(super) fn check_list(&self, rel: &RelativePath) -> Result<(), FsError> {
-        self.inner.check_list(rel.segments())
-    }
-
-    pub(super) fn check_read(&self, rel: &RelativePath) -> Result<(), FsError> {
-        if rel.is_empty() {
-            return Err(FsError::NotFile);
+    pub(super) fn check(&self, op: Op, rel: &RelativePath) -> Result<(), FsError> {
+        match op {
+            Op::List => self.inner.check_list(&rel.segments),
+            Op::Read => self.inner.check_read(rel.file(FsError::NotFile)?),
+            Op::Write => self.inner.check_write(rel.file(FsError::NameRequired)?),
         }
-        self.inner.check_read(rel.segments())
-    }
-
-    pub(super) fn check_write(&self, rel: &RelativePath) -> Result<(), FsError> {
-        if rel.is_empty() {
-            return Err(FsError::NameRequired);
-        }
-        self.inner.check_write(rel.segments())
     }
 
     pub(super) fn visit(&self, rel: &RelativePath, visit: impl FnMut(Option<WireEntry>) -> Result<(), FsError>) -> Result<(), FsError> {
-        self.inner.visit(rel.segments(), visit)
+        self.inner.visit(&rel.segments, visit)
     }
 
     pub(super) fn open_read(&self, rel: &RelativePath) -> Result<std::fs::File, FsError> {
-        if rel.is_empty() {
-            return Err(FsError::NotFile);
-        }
-        self.inner.open_read(rel.segments())
+        self.inner.open_read(rel.file(FsError::NotFile)?)
     }
 
     pub(super) fn write_atomic_checked(
@@ -151,10 +135,7 @@ impl Root {
         bytes: &[u8],
         before_commit: impl Fn() -> io::Result<()>,
     ) -> Result<(), FsError> {
-        if rel.is_empty() {
-            return Err(FsError::NameRequired);
-        }
-        self.inner.write_atomic_checked(rel.segments(), bytes, before_commit)
+        self.inner.write_atomic_checked(rel.file(FsError::NameRequired)?, bytes, before_commit)
     }
 }
 
@@ -187,9 +168,9 @@ mod tests {
 
     #[test]
     fn relative_path_rejects_escapes_and_accepts_normal_paths() {
-        assert!(RelativePath::parse("", false).unwrap().is_empty());
-        assert!(RelativePath::parse(".", false).unwrap().is_empty());
-        assert_eq!(RelativePath::parse("./docs/notes.txt", true).unwrap().segments(), ["docs", "notes.txt"]);
+        assert!(RelativePath::parse("", false).unwrap().segments.is_empty());
+        assert!(RelativePath::parse(".", false).unwrap().segments.is_empty());
+        assert_eq!(RelativePath::parse("./docs/notes.txt", true).unwrap().segments, ["docs", "notes.txt"]);
 
         for escape in ["../secret.txt", "docs/../../secret.txt", "/etc/passwd", "a\0b"] {
             assert!(matches!(RelativePath::parse(escape, false), Err(FsError::Outside)), "{escape}");
@@ -252,8 +233,8 @@ mod tests {
         let root = Root::open(&share).unwrap();
         assert!(matches!(root.read(&RelativePath::parse("link.txt", true).unwrap(), 1024), Err(FsError::Link)));
         assert!(matches!(root.list(&RelativePath::parse("link_dir", false).unwrap()), Err(FsError::Link)));
-        assert!(matches!(root.check_write(&RelativePath::parse("link.txt", true).unwrap()), Err(FsError::Link)));
-        assert!(matches!(root.check_write(&RelativePath::parse("link_dir/x.txt", true).unwrap()), Err(FsError::Link)));
+        assert!(matches!(root.check(Op::Write, &RelativePath::parse("link.txt", true).unwrap()), Err(FsError::Link)));
+        assert!(matches!(root.check(Op::Write, &RelativePath::parse("link_dir/x.txt", true).unwrap()), Err(FsError::Link)));
 
         let listed = root.list(&RelativePath::parse("", false).unwrap()).unwrap();
         assert_eq!(listed.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["inside.txt"]);
