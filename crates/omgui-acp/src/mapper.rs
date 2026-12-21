@@ -164,21 +164,23 @@ pub struct AcpMapper {
     pub(super) host: Arc<Host>,
     scratch: Option<Scratch>,
     pub(super) agent: Option<Box<dyn Agent>>,
-    pub(super) delegated: bool,
-    pub(super) read_only: bool,
     pub(super) delegated_access: Option<AccessLevel>,
     pub(super) unverified: bool,
-    pub(super) required_mode: Option<String>,
+    pub(super) required_mode: Option<&'static str>,
 }
 
 impl AcpMapper {
     pub(super) fn new(root: NodeId, model: Option<String>, host: Host) -> Self {
         let (ledger, turn, decisions, host) = (TurnLedger::new(root), Turn::default(), HashMap::new(), Arc::new(host));
-        Self { ledger, turn, model, native: None, mode_id: None, mode_updates: 0, caller_mode: None, modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, todos: Vec::new(), decisions, replay: false, host, scratch: None, agent: None, delegated: false, read_only: false, delegated_access: None, unverified: false, required_mode: None }
+        Self { ledger, turn, model, native: None, mode_id: None, mode_updates: 0, caller_mode: None, modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, todos: Vec::new(), decisions, replay: false, host, scratch: None, agent: None, delegated_access: None, unverified: false, required_mode: None }
+    }
+
+    pub(super) fn read_only(&self) -> bool {
+        self.delegated_access == Some(AccessLevel::ReadOnly)
     }
 
     pub fn with_agent(mut self, config: &SessionConfig, agent: Box<dyn Agent>) -> Self {
-        self.scratch = config.private_dir.as_ref().filter(|_| self.delegated).map(|dir| Scratch(dir.join("tmp")));
+        self.scratch = config.private_dir.as_ref().filter(|_| self.delegated_access.is_some()).map(|dir| Scratch(dir.join("tmp")));
         self.agent = Some(agent);
         self
     }
@@ -333,7 +335,7 @@ impl AcpMapper {
         if update["sessionUpdate"] == "current_mode_update" {
             self.clamp_caller_mode(update["currentModeId"].as_str());
             self.mode_updates += 1;
-            if self.read_only {
+            if self.read_only() {
                 return self.mode_changed(w, update["currentModeId"].as_str().unwrap_or_default());
             }
         }
@@ -544,7 +546,7 @@ impl AcpMapper {
             Ok(request) => request,
             Err(e) => return Ok(vec![json!({ "jsonrpc": "2.0", "id": rpc_id, "error": { "code": omgui_rpc::jsonrpc::INVALID_PARAMS, "message": e.to_string() } })]),
         };
-        let read_only = self.read_only;
+        let read_only = self.read_only();
         if self.delegated_access.is_some_and(|grant| grant != AccessLevel::Full) {
             request.options.retain(|option| option.kind != OptionKind::AllowAlways);
         }
