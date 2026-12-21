@@ -5,7 +5,6 @@ use omgui_exec::program::resolve;
 use omgui_harness_runtime::SessionConfig;
 use omgui_harness_runtime::platform::{base_environment, private_dir, verify_private_dir};
 use omgui_rpc::proc::{Piped, RpcChild, spawn_piped_filtered};
-use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Result, err, fail};
 use omgui_workload::process::NoWindow;
 use omgui_workload::{Owner, track_tokio};
@@ -14,8 +13,6 @@ use reqwest::Method;
 use serde_json::{Map, Value as Json, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -28,29 +25,9 @@ pub const MIN_ISOLATION_VERSION: (u64, u64, u64) = (1, 19, 6);
 
 pub(super) struct OwnedServer {
     pub(super) mcp: Vec<String>,
-    child: Mutex<Option<RpcChild>>,
+    child: Option<RpcChild>,
     root: PathBuf,
     persistent: bool,
-    cleaned: AtomicBool,
-}
-
-struct ReapOnDrop(Option<RpcChild>);
-
-impl Drop for ReapOnDrop {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            child.stop();
-            reap(child);
-        }
-    }
-}
-
-fn reap(mut child: RpcChild) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-        });
-    }
 }
 
 fn remove_path(path: &Path) {
@@ -63,9 +40,27 @@ fn remove_path(path: &Path) {
 }
 
 impl OwnedServer {
-    fn clean(&self) {
-        if self.cleaned.swap(true, Ordering::SeqCst) {
-            return;
+    pub(super) async fn shutdown(mut self, client: &Client) {
+        for name in &self.mcp {
+            let _ = tokio::time::timeout(Duration::from_secs(2), client.endpoint(Method::DELETE, &format!("/mcp/{name}"), None)).await;
+        }
+        if let Some(child) = &mut self.child {
+            child.stop();
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            self.child = None;
+        }
+    }
+}
+
+impl Drop for OwnedServer {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            child.stop();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+                });
+            }
         }
         if self.persistent {
             for sub in TRANSIENT {
@@ -74,39 +69,6 @@ impl OwnedServer {
         } else {
             remove_path(&self.root);
         }
-    }
-
-    fn teardown(&self) {
-        if let Some(mut child) = self.child.locked().take() {
-            child.stop();
-            reap(child);
-        }
-        self.clean();
-    }
-
-    pub(super) async fn shutdown(&self, client: &Client) {
-        struct Stop<'a>(&'a OwnedServer);
-        impl Drop for Stop<'_> {
-            fn drop(&mut self) {
-                self.0.teardown();
-            }
-        }
-        let _stop = Stop(self);
-        for name in &self.mcp {
-            let _ = tokio::time::timeout(Duration::from_secs(2), client.endpoint(Method::DELETE, &format!("/mcp/{name}"), None)).await;
-        }
-        let mut pending = ReapOnDrop(self.child.locked().take());
-        if let Some(child) = &mut pending.0 {
-            child.stop();
-            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-            pending.0 = None;
-        }
-    }
-}
-
-impl Drop for OwnedServer {
-    fn drop(&mut self) {
-        self.teardown();
     }
 }
 
@@ -216,7 +178,7 @@ pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<
     cmd.current_dir(&config.cwd);
     let root = root_path(config)?;
     let mut server = OwnedServer {
-        persistent: root.exists(), root, child: Mutex::new(None), cleaned: AtomicBool::new(false), mcp: Vec::new(),
+        persistent: root.exists(), root, child: None, mcp: Vec::new(),
     };
     configure(&mut cmd, config, &server.root)?;
     cmd.env("OPENCODE_SERVER_USERNAME", "opencode")
@@ -229,7 +191,7 @@ pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<
     let Piped { child, stdin, mut stdout, stderr: _ } = spawn_piped_filtered(tracked, move |line| !leaks(line, &secret))
         .map_err(|_| err(Errc::Io, "could not start OpenCode"))?;
     drop(stdin);
-    *server.child.locked() = Some(child);
+    server.child = Some(child);
     let base = match tokio::time::timeout(START_TIMEOUT, async {
         let mut lines = BufReader::new(&mut stdout).lines();
         while let Ok(Some(line)) = lines.next_line().await {

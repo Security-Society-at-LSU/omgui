@@ -56,14 +56,14 @@ impl NativeCodec for OpenCodeNative {
         let w = DomWriter::new(sink);
         let mut mapper = Mapper::start(&w.at(created), &SessionConfig { session_id: id, ..SessionConfig::default() }, file.info)?;
         let mut last = created;
-        for message in &file.messages {
+        for message in file.messages {
             let at = int_at(&message.info, "/time/created").unwrap_or(last);
-            mapper.message_updated(&w.at(at), &message.info)?;
-            for part in &message.parts {
-                let part_at = int_at(part, "/time/start").or_else(|| int_at(part, "/state/time/start")).unwrap_or(at);
+            last = int_at(&message.info, "/time/completed").unwrap_or(at).max(last);
+            mapper.message_updated(&w.at(at), message.info)?;
+            for part in message.parts {
+                let part_at = int_at(&part, "/time/start").or_else(|| int_at(&part, "/state/time/start")).unwrap_or(at);
                 mapper.part_updated(&w.at(part_at), part)?;
             }
-            last = int_at(&message.info, "/time/completed").unwrap_or(at).max(last);
         }
         mapper.finish(&w.at(last))
     }

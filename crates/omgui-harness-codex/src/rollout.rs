@@ -1,4 +1,4 @@
-use super::{HARNESS, canonical, str_at};
+use super::{HARNESS, canonical, mapper, str_at};
 use omgui_codec::residual::{join_parts, split_parts};
 use omgui_codec::native::{NativeCodec, NativeSession};
 use omgui_codec::native;
@@ -88,8 +88,8 @@ impl NativeCodec for CodexNative {
 
 pub(super) fn import(reader: impl BufRead, sink: &dyn PatchSink, node: &str) -> Result<()> {
     let mut importer = Importer {
-        sink, node, ts: 0, session: None, turn: None, calls: HashMap::new(), evidence: HashMap::new(),
-        turns: Vec::new(), covered: 0, model: None, effort: None, mode: None,
+        sink, node, ts: 0, session: None, turn: None, calls: HashMap::new(),
+        turns: Vec::new(), model: None, effort: None, mode: None,
     };
     for (index, line) in reader.lines().enumerate() {
         let line = line?;
@@ -129,8 +129,8 @@ enum CallLine {
     LocalShell,
 }
 
-#[derive(Default)]
-struct Evidence {
+struct Call {
+    node: NodeId,
     item: bool,
     flagged: bool,
 }
@@ -141,10 +141,8 @@ struct Importer<'a> {
     ts: i64,
     session: Option<NodeId>,
     turn: Option<Turn>,
-    calls: HashMap<String, NodeId>,
-    evidence: HashMap<NodeId, Evidence>,
+    calls: HashMap<String, Call>,
     turns: Vec<NodeId>,
-    covered: usize,
     model: Option<String>,
     effort: Option<String>,
     mode: Option<SessionMode>,
@@ -287,15 +285,14 @@ impl<'a> Importer<'a> {
             self.w().insert(call, E::Input, format, input)?;
         }
         if let Some(key) = key {
-            self.calls.insert(key, call);
+            self.calls.insert(key, Call { node: call, item: false, flagged: false });
         }
         self.turn.iter_mut().for_each(|t| t.open_calls.push(call));
         Ok(true)
     }
 
     fn output(&mut self, mut l: Line) -> Result<bool> {
-        let Some(call) = l.payload.get("call_id").and_then(Json::as_str).and_then(|id| self.calls.get(id)).copied() else { return Ok(false) };
-        l.payload.remove("call_id");
+        let Some(call) = take_str(&mut l.payload, "call_id").and_then(|id| self.calls.get_mut(&id)) else { return Ok(false) };
         let mut attrs = Attrs::new();
         let text = match l.payload.get("output") {
             Some(Json::String(_)) => take_str(&mut l.payload, "output").unwrap_or_default(),
@@ -309,10 +306,10 @@ impl<'a> Importer<'a> {
         };
         let is_error = l.rest.get(OMGUI_KEY).or_else(|| l.rest.get(LEGACY_KEY)).and_then(|x| x.get("is_error")).and_then(Json::as_bool) == Some(true);
         attrs.extend(is_error.then(|| (attr::IS_ERROR, true.into())));
+        call.flagged |= is_error;
+        let (call, item) = (call.node, call.item);
         self.put(call, E::Result, attrs, text, l)?;
-        let evidence = self.evidence.entry(call).or_default();
-        evidence.flagged |= is_error;
-        match (evidence.item, is_error) {
+        match (item, is_error) {
             (true, false) => {}
             (true, true) => self.w().set(call, attr::STATUS, CallStatus::Error)?,
             (false, _) => self.w().close(call, if is_error { CallStatus::Error } else { CallStatus::Done })?,
@@ -324,18 +321,13 @@ impl<'a> Importer<'a> {
     fn item_completed(&mut self, l: &Line) -> Result<()> {
         let Some(item) = l.payload.get("item") else { return Ok(()) };
         if str_at(item, "type") != Some("CommandExecution") { return Ok(()); }
-        let Some(call) = str_at(item, "id").and_then(|id| self.calls.get(id)).copied() else { return Ok(()) };
+        let Some(call) = str_at(item, "id").and_then(|id| self.calls.get_mut(id)) else { return Ok(()) };
+        call.item = true;
         let exit_code = item.get("exit_code").and_then(Json::as_i64);
-        let status = match str_at(item, "status") {
-            Some("failed") => Some(CallStatus::Error),
-            Some("declined" | "interrupted") => Some(CallStatus::Cancelled),
-            _ if exit_code.is_some_and(|code| code != 0) => Some(CallStatus::Error),
-            Some("completed") => Some(CallStatus::Done),
-            _ => None,
+        let status = if call.flagged { Some(CallStatus::Error) } else {
+            mapper::call_status(item, exit_code).or_else(|| (item["status"] == "completed").then_some(CallStatus::Done))
         };
-        let evidence = self.evidence.entry(call).or_default();
-        evidence.item = true;
-        let status = if evidence.flagged { Some(CallStatus::Error) } else { status };
+        let call = call.node;
         let w = self.w();
         if let Some(started) = l.payload.get("started_at_ms").and_then(Json::as_i64) {
             w.set(call, attr::STARTED, started)?;
@@ -351,9 +343,7 @@ impl<'a> Importer<'a> {
 
     fn compacted(&mut self, session: NodeId, mut l: Line) -> Result<bool> {
         let summary = take_str(&mut l.payload, "message").unwrap_or_default();
-        let covers = self.turns[self.covered..].iter().map(|t| Value::from(*t)).collect();
-        self.covered = self.turns.len();
-        let attrs: Attrs = vec![(attr::COVERS, Value::List(covers)), (attr::CREATED, self.ts.into())];
+        let attrs = mapper::compaction(&mut self.turns, self.ts);
         self.put(session, E::Compaction, attrs, summary, l).map(|_| true)
     }
 
@@ -410,7 +400,7 @@ impl<'a> Importer<'a> {
             Some("cumulative") => UsageMode::Cumulative,
             _ => UsageMode::Step,
         };
-        let attrs = super::mapper::TOKEN_COUNTERS.into_iter().filter_map(|(_, key, name)| Some((name, usage.get(key)?.as_i64()?.into())))
+        let attrs = mapper::TOKEN_COUNTERS.into_iter().filter_map(|(_, key, name)| Some((name, usage.get(key)?.as_i64()?.into())))
             .chain([(USAGE_MODE, mode.as_str().into())]).collect();
         self.put(turn.node, E::Usage, attrs, String::new(), l).map(|_| true)
     }
@@ -721,7 +711,7 @@ mod tests {
             ("thread/tokenUsage/updated", json!({"turnId":"t","tokenUsage":{"last":{"inputTokens":2,"totalTokens":3}}})),
             ("turn/completed", json!({"turn":{"id":"t","status":"completed"}})),
         ] {
-            mapper.handle(None, method, &params, &w).unwrap();
+            mapper.handle(None, method, params, &w).unwrap();
         }
         let live_usage = read(&live.dom());
         assert_eq!(live_usage.mode, UsageMode::Cumulative);

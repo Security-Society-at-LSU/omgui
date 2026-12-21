@@ -173,7 +173,7 @@ impl OpenCodeAdapter {
         let mode = Mutex::new(config.mode.unwrap_or(SessionMode::Normal));
         let inner = Arc::new(Inner { client, sink, mapper: Mutex::new(mapper), state, context: config.context, mode, failure: Mutex::default() });
         let worker = tokio::spawn(read_events(inner.clone(), events));
-        Ok(Box::new(OpenCodeSession { inner, worker, owned }))
+        Ok(Box::new(OpenCodeSession { inner, worker, owned: tokio::sync::Mutex::new(owned) }))
     }
 }
 
@@ -427,7 +427,7 @@ async fn read_events(inner: Arc<Inner>, mut events: Response) {
 }
 
 struct OpenCodeSession {
-    owned: Option<owned::OwnedServer>,
+    owned: tokio::sync::Mutex<Option<owned::OwnedServer>>,
     inner: Arc<Inner>,
     worker: JoinHandle<()>,
 }
@@ -564,7 +564,8 @@ impl HarnessSession for OpenCodeSession {
     async fn shutdown(&self) -> Result<()> {
         omgui_harness_runtime::publish_state(&self.inner.state, SessionState::Closed);
         self.worker.abort();
-        if let Some(owned) = &self.owned {
+        let mut server = self.owned.lock().await;
+        if let Some(owned) = server.take() {
             owned.shutdown(&self.inner.client).await;
         }
         Ok(())

@@ -59,20 +59,30 @@ fn current_todos_promote_retained_legacy_opencode_rows_without_touching_plan_row
 fn resumed_tool_updates_reconcile_existing_input_and_result_in_place() {
     let sink = MemorySink::new();
     let (w, mut mapper) = setup(&sink);
-    mapper.message_updated(&w, &json!({"id":"u","role":"user"})).unwrap();
-    mapper.message_updated(&w, &json!({"id":"m","role":"assistant","parentID":"u"})).unwrap();
+    mapper.message_updated(&w, json!({"id":"u","role":"user"})).unwrap();
+    mapper.message_updated(&w, json!({"id":"m","role":"assistant","parentID":"u"})).unwrap();
     let part = |input, output| json!({"type":"tool","id":"p","messageID":"m","tool":"lookup","callID":"c",
         "state":{"status":"completed","input":{"key":input},"output":output,"time":{"start":1,"end":2}}});
-    mapper.part_updated(&w, &part("a", "one")).unwrap();
+    mapper.part_updated(&w, part("a", "one")).unwrap();
     let before = sink.dom();
     let id = |kind| before.iter().find(|n| n.kind == kind).unwrap().id;
     let (input, result) = (id(K::Input), id(K::Result));
     let mut mapper = Mapper::from_dom(&before).unwrap();
-    mapper.part_updated(&w, &part("a", "one")).unwrap();
+    mapper.part_updated(&w, part("a", "one")).unwrap();
     assert_eq!(sink.with_dom(Dom::seq), before.seq());
-    mapper.part_updated(&w, &part("b", "one more")).unwrap();
+    mapper.part_updated(&w, part("b", "one more")).unwrap();
     let dom = sink.dom();
     assert_eq!(dom.get(input).unwrap().text, r#"{"key":"b"}"#);
     assert_eq!(dom.get(result).unwrap().text, "one more");
     assert!(sink.patches().iter().any(|p| p.node == result && matches!(&p.op, omgui_core_api::Op::Append { text } if text == " more")));
+}
+
+#[test]
+fn pending_tool_preserves_structured_input_beside_the_raw_fragment() {
+    let tool = ToolState::of(json!({"type":"tool", "callID":"a", "tool":"task", "state":{
+        "status":"pending", "input":{"description":"review"}, "raw":"{", "metadata":{"sessionId":"child"}
+    }}));
+    assert_eq!(tool.text, "{");
+    assert_eq!(tool.input["description"], "review");
+    assert_eq!(parse_object(&tool.oc).unwrap(), json!({"state":{"status":"pending","input":tool.input,"metadata":{"sessionId":"child"}}}));
 }

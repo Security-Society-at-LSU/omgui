@@ -194,7 +194,7 @@ impl Inbound for Shared {
                 return;
             }
         }
-        let reply = match self.mapped(|m, w| m.handle(Some(id.clone()), method, &params, w)) {
+        let reply = match self.mapped(|m, w| m.handle(Some(id.clone()), method, params, w)) {
             Ok(reply) => reply,
             Err(error) if error.code == Errc::Closed => Some(Reply::Error { id, code: omgui_rpc::jsonrpc::METHOD_NOT_FOUND, message: "not ready".to_owned() }),
             Err(error) => Some(Reply::Error { id, code: omgui_rpc::jsonrpc::INVALID_PARAMS, message: error.message }),
@@ -240,7 +240,7 @@ impl Inbound for Shared {
             }
             return;
         }
-        match self.mapped(|m, w| m.handle(None, method, &params, w)) {
+        match self.mapped(|m, w| m.handle(None, method, params, w)) {
             Err(error) if error.code != Errc::Closed => tracing::warn!(%error, "codex: couldn't record an event"),
             _ => {}
         }

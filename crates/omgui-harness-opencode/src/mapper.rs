@@ -28,13 +28,6 @@ pub(super) const X_FILE: &str = "x-omgui-host-opencode-file";
 pub const X_OWNED: &str = "x-omgui-host-opencode-owned";
 pub(super) const EXT_PART: &str = "part";
 
-const TEXT_FIELDS: &[&str] = &["/id", "/sessionID", "/messageID", "/type", "/text"];
-const EXT_FIELDS: &[&str] = &["/id", "/sessionID", "/messageID"];
-const TOOL_FIELDS: &[&str] = &["/id", "/sessionID", "/messageID", "/type", "/callID", "/tool", "/state/raw", "/state/title", "/state/output", "/state/error"];
-const SESSION_FIELDS: &[&str] = &["/id", "/title", "/directory", "/time/created"];
-const USER_FIELDS: &[&str] = &["/id", "/sessionID", "/role", "/time/created"];
-const ASSISTANT_FIELDS: &[&str] = &["/id", "/sessionID"];
-
 type Attrs<'a> = Vec<(&'a str, Value)>;
 
 pub(super) fn str_at<'a>(v: &'a Json, ptr: &str) -> Option<&'a str> {
@@ -46,21 +39,28 @@ pub(super) fn int_at(v: &Json, ptr: &str) -> Option<i64> {
     n.as_i64().or_else(|| n.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64))
 }
 
-fn without(v: &Json, ptrs: &[&str]) -> Json {
-    let mut copy = v.clone();
-    for (parent, key) in ptrs.iter().filter_map(|p| p.rsplit_once('/')) {
-        if let Some(Json::Object(map)) = copy.pointer_mut(parent) {
-            map.remove(key);
-        }
-    }
-    copy
+fn remove(value: &mut Json, key: &str) -> Option<Json> {
+    value.as_object_mut()?.remove(key)
 }
 
-fn residual_text(value: Json) -> String {
+fn take_string(value: &mut Json, key: &str) -> Option<String> {
+    match remove(value, key)? {
+        Json::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn residual_text(value: &Json) -> String {
     match value {
         Json::Object(map) if map.is_empty() => String::new(),
         other => other.to_string(),
     }
+}
+
+fn session_residual(mut info: Json) -> String {
+    for field in ["id", "title", "directory"] { remove(&mut info, field); }
+    if let Some(time) = info.get_mut("time") { remove(time, "created"); }
+    residual_text(&info)
 }
 
 pub(super) fn parse_object(text: &str) -> serde_json::Result<Json> {
@@ -210,16 +210,18 @@ struct Part {
     kind: PartKind,
 }
 
-struct ToolState<'a> {
+struct ToolState {
     status: CallStatus,
-    tool: &'a str,
-    call_id: &'a str,
-    title: Option<&'a str>,
+    tool: String,
+    call_id: String,
+    title: Option<String>,
     started: Option<i64>,
     ended: Option<i64>,
-    input: String,
+    input: Json,
+    text: String,
+    child: Option<String>,
     oc: String,
-    output: Option<(&'a str, bool)>,
+    output: Option<(String, bool)>,
 }
 
 type Usage = ([i64; 5], f64);
@@ -288,17 +290,18 @@ fn model_at(v: &Json, provider: &str, model: &str) -> Option<String> {
     Some(format!("{}/{}", str_at(v, provider)?, str_at(v, model)?))
 }
 
-fn sync_text(w: &DomWriter, node: NodeId, current: &mut String, full: &str) -> Result<()> {
-    match full.strip_prefix(current.as_str()) {
-        Some("") => {}
-        Some(tail) => {
-            w.append(node, tail)?;
-            current.push_str(tail);
-        }
-        None => {
-            w.set_text(node, full)?;
-            full.clone_into(current);
-        }
+fn sync_text(w: &DomWriter, node: NodeId, current: &str, full: &str) -> Result<()> {
+    match full.strip_prefix(current) {
+        Some("") => Ok(()),
+        Some(tail) => w.append(node, tail),
+        None => w.set_text(node, full),
+    }
+}
+
+fn sync_optional<T: PartialEq + Clone + Into<Value>>(w: &DomWriter, node: NodeId, name: &str, current: &mut Option<T>, value: Option<&T>) -> Result<()> {
+    if let Some(value) = value.filter(|v| current.as_ref() != Some(*v)) {
+        w.set(node, name, value.clone())?;
+        *current = Some(value.clone());
     }
     Ok(())
 }
@@ -319,33 +322,36 @@ fn unknown_decision(decision: NodeId) -> Error {
     omgui_util_api::error::err(Errc::NotFound, format!("unknown decision {decision}"))
 }
 
-impl<'a> ToolState<'a> {
-    fn of(part: &'a Json) -> Self {
-        let state = part.get("state").unwrap_or(&Json::Null);
-        let native = str_at(state, "/status").unwrap_or("pending");
-        let status = match native {
-            "pending" => CallStatus::Pending,
-            "running" => CallStatus::Running,
-            "error" => CallStatus::Error,
-            _ => CallStatus::Done,
+impl ToolState {
+    fn of(mut part: Json) -> Self {
+        remove(&mut part, "type");
+        let call_id = take_string(&mut part, "callID").unwrap_or_default();
+        let tool = take_string(&mut part, "tool").unwrap_or_default();
+        let mut missing = Json::Null;
+        let state = part.get_mut("state").unwrap_or(&mut missing);
+        let raw = take_string(state, "raw");
+        let title = take_string(state, "title");
+        let output = take_string(state, "output");
+        let error = take_string(state, "error");
+        let (status, output) = match str_at(state, "/status").unwrap_or("pending") {
+            "pending" => (CallStatus::Pending, None),
+            "running" => (CallStatus::Running, None),
+            "error" => (CallStatus::Error, Some((error.unwrap_or_default(), true))),
+            "completed" => (CallStatus::Done, Some((output.unwrap_or_default(), false))),
+            _ => (CallStatus::Done, None),
         };
-        let mut residual = without(part, TOOL_FIELDS);
-        let input = if native == "pending" {
-            str_at(state, "/raw").unwrap_or_default().to_owned()
+        let (started, ended) = (int_at(state, "/time/start"), int_at(state, "/time/end"));
+        let child = str_at(state, "/metadata/sessionId").map(str::to_owned);
+        let (input, text, oc) = if status == CallStatus::Pending {
+            let oc = residual_text(&part);
+            let input = part.pointer_mut("/state/input").map(Json::take).unwrap_or_default();
+            (input, raw.unwrap_or_default(), oc)
         } else {
-            if let Some(Json::Object(state)) = residual.get_mut("state") {
-                state.remove("input");
-            }
-            state.get("input").map_or_else(|| "{}".to_owned(), Json::to_string)
+            let input = remove(state, "input").unwrap_or_else(|| json!({}));
+            let text = input.to_string();
+            (input, text, residual_text(&part))
         };
-        let output = match native {
-            "completed" => Some((str_at(state, "/output").unwrap_or_default(), false)),
-            "error" => Some((str_at(state, "/error").unwrap_or_default(), true)),
-            _ => None,
-        };
-        let (tool, call_id) = (str_at(part, "/tool").unwrap_or_default(), str_at(part, "/callID").unwrap_or_default());
-        let (title, started, ended) = (str_at(state, "/title"), int_at(state, "/time/start"), int_at(state, "/time/end"));
-        ToolState { status, tool, call_id, title, started, ended, input, oc: residual_text(residual), output }
+        Self { status, tool, call_id, title, started, ended, input, text, child, oc, output }
     }
 }
 
@@ -361,8 +367,8 @@ impl Mapper {
         let created = int_at(&native, "/time/created").unwrap_or_else(|| w.now());
         let title = str_at(&native, "/title").map(str::to_owned);
         let cwd = Some(config.cwd.to_string_lossy().into_owned()).filter(|cwd| !cwd.is_empty()).or_else(|| str_at(&native, "/directory").map(str::to_owned));
-        let session_oc = residual_text(without(&native, SESSION_FIELDS));
         let revert = native.get("revert").filter(|r| !r.is_null()).map(Json::to_string);
+        let session_oc = session_residual(native);
         let mut attrs: Attrs = vec![(attr::ID, config.session_id.as_str().into()), (attr::HARNESS, HARNESS.into()), (attr::NODE, config.node.as_str().into())];
         attrs.extend([(attr::CREATED, created.into()), (attr::SCHEMA, i64::from(SCHEMA_VERSION).into())]);
         let (native, oc) = (Some(native_id.clone()).filter(|id| !id.is_empty()), Some(session_oc.clone()).filter(|oc| !oc.is_empty()));
@@ -477,7 +483,7 @@ impl Mapper {
             Known::QuestionRejected(at) => self.resolve(w, &at.request, |_| None),
             _ if child.is_some() => Ok(()),
             Known::SessionCreated { .. } => Ok(()),
-            Known::SessionUpdated { info } => self.session_updated(w, &info),
+            Known::SessionUpdated { info } => self.session_updated(w, info),
             Known::SessionStatus { status, .. } => match str_at(&status, "/type") {
                 Some("idle") => self.close_active(w, None),
                 Some("retry") => w.ext(self.active().unwrap_or(self.ledger.session), HARNESS, "session.status", status).map(drop),
@@ -485,9 +491,9 @@ impl Mapper {
             },
             Known::SessionIdle(_) => self.close_active(w, None),
             Known::SessionError { error, .. } => self.session_error(w, error),
-            Known::MessageUpdated { info, .. } => self.message_updated(w, &info),
+            Known::MessageUpdated { info, .. } => self.message_updated(w, info),
             Known::MessageRemoved(at) => self.message_removed(w, &at.message),
-            Known::PartUpdated { part, .. } => self.part_updated(w, &part),
+            Known::PartUpdated { part, .. } => self.part_updated(w, part),
             Known::PartDelta { at, field, delta } => match self.parts.get_mut(&at.part) {
                 Some(Part { kind: PartKind::Text { node, text, .. }, .. }) if field == "text" => {
                     text.push_str(&delta);
@@ -496,12 +502,12 @@ impl Mapper {
                 _ => Ok(()),
             },
             Known::PartRemoved(at) => self.parts.remove(&at.part).map_or(Ok(()), |part| w.remove(part.kind.node())),
-            Known::TodoUpdated { todos, .. } => self.sync_todos(w, &todos),
+            Known::TodoUpdated { todos, .. } => self.sync_todos(w, todos),
         }
     }
 
-    fn session_updated(&mut self, w: &DomWriter, info: &Json) -> Result<()> {
-        if let Some(title) = str_at(info, "/title").filter(|t| Some(*t) != self.title.as_deref()) {
+    fn session_updated(&mut self, w: &DomWriter, info: Json) -> Result<()> {
+        if let Some(title) = str_at(&info, "/title").filter(|t| Some(*t) != self.title.as_deref()) {
             w.set(self.ledger.session, attr::TITLE, title)?;
             self.title = Some(title.to_owned());
         }
@@ -513,7 +519,7 @@ impl Mapper {
             }
             self.revert = revert;
         }
-        sync_attr(w, self.ledger.session, X_OC, &mut self.session_oc, residual_text(without(info, SESSION_FIELDS)))
+        sync_attr(w, self.ledger.session, X_OC, &mut self.session_oc, session_residual(info))
     }
 
     fn session_error(&mut self, w: &DomWriter, error: Option<Json>) -> Result<()> {
@@ -527,18 +533,18 @@ impl Mapper {
         w.ext(turn.unwrap_or(self.ledger.session), HARNESS, "session.error", error).map(drop)
     }
 
-    pub(super) fn message_updated(&mut self, w: &DomWriter, info: &Json) -> Result<()> {
-        let Some(id) = str_at(info, "/id") else { return fail(Errc::Protocol, "message without id") };
-        if str_at(info, "/role") == Some("user") { self.user_message(w, id, info) } else { self.assistant_message(w, id, info) }
-    }
-
-    fn user_message(&mut self, w: &DomWriter, id: &str, info: &Json) -> Result<()> {
-        let oc = residual_text(without(info, USER_FIELDS));
-        if let Some(msg) = self.messages.get_mut(id) {
+    pub(super) fn message_updated(&mut self, w: &DomWriter, mut info: Json) -> Result<()> {
+        let Some(id) = take_string(&mut info, "id") else { return fail(Errc::Protocol, "message without id") };
+        remove(&mut info, "sessionID");
+        if info["role"] != "user" { return self.assistant_message(w, &id, &info); }
+        let created = int_at(&info, "/time/created");
+        remove(&mut info, "role");
+        if let Some(time) = info.get_mut("time") { remove(time, "created"); }
+        let oc = residual_text(&info);
+        if let Some(msg) = self.messages.get_mut(&id) {
             return sync_attr(w, msg.turn, X_OC, &mut msg.oc, oc);
         }
-        let created = int_at(info, "/time/created");
-        let turn = match self.turns.get(id).copied() {
+        let turn = match self.turns.get(&id).copied() {
             Some(turn) => {
                 if let Some(created) = created {
                     w.set(turn, attr::STARTED, created)?;
@@ -547,16 +553,16 @@ impl Mapper {
             }
             None => {
                 self.close_active(&w.at(self.current.last_ts), None)?;
-                self.insert_turn(w, Some(id), created.unwrap_or_else(|| w.now()))?
+                self.insert_turn(w, Some(&id), created.unwrap_or_else(|| w.now()))?
             }
         };
         if !oc.is_empty() {
             w.set(turn, X_OC, oc.as_str())?;
         }
-        if let Some(model) = model_at(info, "/model/providerID", "/model/modelID").filter(|_| self.active() == Some(turn)) {
+        if let Some(model) = model_at(&info, "/model/providerID", "/model/modelID").filter(|_| self.active() == Some(turn)) {
             self.current.model = Some(model);
         }
-        self.messages.insert(id.to_owned(), Msg { turn, ext: None, oc, model: None, compacted: false });
+        self.messages.insert(id, Msg { turn, ext: None, oc, model: None, compacted: false });
         Ok(())
     }
 
@@ -565,7 +571,7 @@ impl Mapper {
         if model.is_some() {
             self.model.clone_from(&model);
         }
-        let text = residual_text(without(info, ASSISTANT_FIELDS));
+        let text = residual_text(info);
         let turn = match self.messages.get_mut(id) {
             Some(msg) => {
                 if let Some(ext) = msg.ext.filter(|_| msg.oc != text) {
@@ -652,28 +658,31 @@ impl Mapper {
         doomed.into_iter().try_for_each(|node| w.remove(node))
     }
 
-    pub(super) fn part_updated(&mut self, w: &DomWriter, part: &Json) -> Result<()> {
+    pub(super) fn part_updated(&mut self, w: &DomWriter, mut part: Json) -> Result<()> {
         let protocol = |what: String| omgui_util_api::error::err(Errc::Protocol, what);
-        let id = str_at(part, "/id").ok_or_else(|| protocol("part without id".into()))?;
-        let message = str_at(part, "/messageID").ok_or_else(|| protocol(format!("part {id} has no message")))?;
-        let msg = self.messages.get(message).ok_or_else(|| protocol(format!("part {id} of unknown message {message}")))?;
+        let id = take_string(&mut part, "id").ok_or_else(|| protocol("part without id".into()))?;
+        remove(&mut part, "sessionID");
+        let message = take_string(&mut part, "messageID").ok_or_else(|| protocol(format!("part {id} has no message")))?;
+        let msg = self.messages.get(&message).ok_or_else(|| protocol(format!("part {id} of unknown message {message}")))?;
         let turn = msg.turn;
         let user = msg.ext.is_none();
-        match str_at(part, "/type") {
-            Some("text") if part.pointer("/synthetic").and_then(Json::as_bool) != Some(true) => self.text_part(w, id, message, part, (turn, user), false),
-            Some("reasoning") => self.text_part(w, id, message, part, (turn, user), true),
-            Some("tool") => self.tool_part(w, id, message, part, turn),
-            _ => self.ext_part(w, id, message, part, turn),
+        match str_at(&part, "/type") {
+            Some("text") if part["synthetic"] != true => self.text_part(w, &id, &message, part, (turn, user), false),
+            Some("reasoning") => self.text_part(w, &id, &message, part, (turn, user), true),
+            Some("tool") => self.tool_part(w, &id, &message, part, turn),
+            _ => self.ext_part(w, &id, &message, &part, turn),
         }
     }
 
-    fn text_part(&mut self, w: &DomWriter, id: &str, message: &str, part: &Json, (turn, user): (NodeId, bool), thinking: bool) -> Result<()> {
-        let full = str_at(part, "/text").unwrap_or_default();
-        let oc = residual_text(without(part, TEXT_FIELDS));
-        let status = if user || int_at(part, "/time/end").is_some() { MessageStatus::Done } else { MessageStatus::Streaming };
+    fn text_part(&mut self, w: &DomWriter, id: &str, message: &str, mut part: Json, (turn, user): (NodeId, bool), thinking: bool) -> Result<()> {
+        remove(&mut part, "type");
+        let full = take_string(&mut part, "text").unwrap_or_default();
+        let oc = residual_text(&part);
+        let status = if user || int_at(&part, "/time/end").is_some() { MessageStatus::Done } else { MessageStatus::Streaming };
         match self.parts.get_mut(id) {
             Some(Part { kind: PartKind::Text { node, text, status: current }, oc: old, .. }) => {
-                sync_text(w, *node, text, full)?;
+                sync_text(w, *node, text, &full)?;
+                *text = full;
                 sync_attr(w, *node, X_OC, old, oc)?;
                 if *current == MessageStatus::Streaming && status == MessageStatus::Done {
                     sync_attr(w, *node, attr::STATUS, current, status)?;
@@ -684,12 +693,12 @@ impl Mapper {
             None => {}
         }
         let node = match self.bind.take_if(|bind| user && !thinking && bind.0 == message) {
-            Some((_, node, mut text)) => {
+            Some((_, node, text)) => {
                 w.set(node, attr::ID, id)?;
                 if !oc.is_empty() {
                     w.set(node, X_OC, oc.as_str())?;
                 }
-                sync_text(w, node, &mut text, full)?;
+                sync_text(w, node, &text, &full)?;
                 node
             }
             None => {
@@ -698,49 +707,48 @@ impl Mapper {
                 attrs.extend(thinking.then(|| (attr::KIND, MessageKind::Thinking.into())));
                 attrs.extend(self.messages[message].model.as_deref().filter(|_| !user).map(|model| (attr::MODEL, model.into())));
                 attrs.extend((!oc.is_empty()).then(|| (X_OC, oc.as_str().into())));
-                w.at(int_at(part, "/time/start").unwrap_or_else(|| w.now())).insert(turn, K::Message, attrs, full)?
+                w.at(int_at(&part, "/time/start").unwrap_or_else(|| w.now())).insert(turn, K::Message, attrs, full.as_str())?
             }
         };
-        let kind = PartKind::Text { node, text: full.to_owned(), status };
+        let kind = PartKind::Text { node, text: full, status };
         self.parts.insert(id.to_owned(), Part { turn, message: message.to_owned(), oc, kind });
         Ok(())
     }
 
-    fn tool_part(&mut self, w: &DomWriter, id: &str, message: &str, part: &Json, turn: NodeId) -> Result<()> {
-        let tool = ToolState::of(part);
+    fn tool_part(&mut self, w: &DomWriter, id: &str, message: &str, part: Json, turn: NodeId) -> Result<()> {
+        let mut tool = ToolState::of(part);
         match self.parts.get_mut(id) {
-            Some(Part { kind: PartKind::Call(call), oc, .. }) => update_call(w, call, oc, &tool)?,
+            Some(Part { kind: PartKind::Call(call), oc, .. }) => update_call(w, call, oc, &mut tool)?,
             Some(_) => {}
             None => {
                 let call = new_call(w, turn, id, message, &tool)?;
-                self.calls.insert(tool.call_id.to_owned(), (call.node, turn));
-                self.parts.insert(id.to_owned(), Part { turn, message: message.to_owned(), oc: tool.oc.clone(), kind: PartKind::Call(call) });
+                self.calls.insert(std::mem::take(&mut tool.call_id), (call.node, turn));
+                self.parts.insert(id.to_owned(), Part { turn, message: message.to_owned(), oc: std::mem::take(&mut tool.oc), kind: PartKind::Call(call) });
             }
         }
-        let state = part.get("state").unwrap_or(&Json::Null);
-        match tool.tool {
-            "task" => self.task_job(w, id, turn, state),
-            "todowrite" if tool.status == CallStatus::Done && tool.output.is_some_and(|(_, error)| !error) => {
-                match state.pointer("/input/todos").map(|t| serde_json::from_value::<Vec<Todo>>(t.clone())) {
-                    Some(Ok(todos)) => self.sync_todos(&w.at(tool.ended.unwrap_or_else(|| w.now())), &todos),
-                    _ => Ok(()),
+        match tool.tool.as_str() {
+            "task" => self.task_job(w, id, turn, &tool),
+            "todowrite" if matches!(tool.output, Some((_, false))) => {
+                match Vec::<Todo>::deserialize(&tool.input["todos"]) {
+                    Ok(todos) => self.sync_todos(&w.at(tool.ended.unwrap_or_else(|| w.now())), todos),
+                    Err(_) => Ok(()),
                 }
             }
             _ => Ok(()),
         }
     }
 
-    fn task_job(&mut self, w: &DomWriter, part: &str, turn: NodeId, state: &Json) -> Result<()> {
+    fn task_job(&mut self, w: &DomWriter, part: &str, turn: NodeId, tool: &ToolState) -> Result<()> {
         let Some(Part { kind: PartKind::Call(call), .. }) = self.parts.get_mut(part) else { return Ok(()) };
         let job = match call.job {
             Some(job) => job,
             None => {
-                let Some(child) = str_at(state, "/metadata/sessionId") else { return Ok(()) };
+                let Some(child) = tool.child.as_deref() else { return Ok(()) };
                 let started = call.started.unwrap_or_else(|| w.now());
                 let mut attrs: Attrs = vec![(attr::KIND, JobKind::Subagent.into()), (attr::STATUS, JobStatus::Running.into()), (attr::CALL, call.node.into())];
                 attrs.extend([(attr::STARTED, started.into()), (X_NATIVE_SESSION, child.into())]);
-                attrs.extend(str_at(state, "/title").or_else(|| str_at(state, "/input/description")).map(|title| (attr::TITLE, title.into())));
-                attrs.extend(str_at(state, "/input/subagent_type").map(|agent| (attr::AGENT, agent.into())));
+                attrs.extend(tool.title.as_deref().or_else(|| str_at(&tool.input, "/description")).map(|title| (attr::TITLE, title.into())));
+                attrs.extend(str_at(&tool.input, "/subagent_type").map(|agent| (attr::AGENT, agent.into())));
                 let entry = self.children.entry(child.to_owned()).or_default();
                 let job = w.at(started).insert(call.node, K::Job, attrs, "")?;
                 *entry = Some(ActiveChild { job, call: call.node, turn });
@@ -763,7 +771,7 @@ impl Mapper {
     }
 
     fn ext_part(&mut self, w: &DomWriter, id: &str, message: &str, part: &Json, turn: NodeId) -> Result<()> {
-        let payload = without(part, EXT_FIELDS).to_string();
+        let payload = part.to_string();
         let file = str_at(part, "/type") == Some("file");
         let text = if file { omgui_journal::shared::FILE_PART_PLACEHOLDER } else { &payload };
         if str_at(part, "/type") == Some("step-finish") && self.active() == Some(turn) {
@@ -835,15 +843,16 @@ impl Mapper {
         Ok(())
     }
 
-    fn sync_todos(&mut self, w: &DomWriter, todos: &[Todo]) -> Result<()> {
-        for (i, todo) in todos.iter().enumerate() {
+    fn sync_todos(&mut self, w: &DomWriter, todos: Vec<Todo>) -> Result<()> {
+        let count = todos.len();
+        for (i, todo) in todos.into_iter().enumerate() {
             let state = todo_state(&todo.status);
             let Some(TrackedTodo { node, todo: current, legacy, raw_status }) = self.todos.get_mut(i) else {
                 let mut attrs: Attrs = vec![(attr::STATE, state.unwrap_or(TodoState::Pending).into()), (attr::ORIGIN, "harness".into())];
                 attrs.extend(state.is_none().then(|| (X_STATUS, todo.status.as_str().into())));
                 attrs.extend((!todo.priority.is_empty()).then(|| (X_PRIORITY, todo.priority.as_str().into())));
                 let node = w.insert(self.ledger.session, K::Todo, attrs, todo.content.as_str())?;
-                self.todos.push(TrackedTodo { node, todo: todo.clone(), legacy: false, raw_status: state.is_none() });
+                self.todos.push(TrackedTodo { node, todo, legacy: false, raw_status: state.is_none() });
                 continue;
             };
             if *legacy {
@@ -865,9 +874,9 @@ impl Mapper {
             if current.priority != todo.priority {
                 w.set(*node, X_PRIORITY, todo.priority.as_str())?;
             }
-            *current = todo.clone();
+            *current = todo;
         }
-        for TrackedTodo { node, .. } in self.todos.drain(todos.len().min(self.todos.len())..) {
+        for TrackedTodo { node, .. } in self.todos.drain(count.min(self.todos.len())..) {
             w.remove(node)?;
         }
         Ok(())
@@ -1105,16 +1114,16 @@ impl Mapper {
 
 fn new_call(w: &DomWriter, turn: NodeId, id: &str, message: &str, tool: &ToolState) -> Result<Call> {
     let at = tool.started.unwrap_or_else(|| w.now());
-    let mut attrs: Attrs = vec![(attr::TOOL, tool.tool.into()), (attr::CALL_ID, tool.call_id.into()), (attr::STATUS, tool.status.into())];
+    let mut attrs: Attrs = vec![(attr::TOOL, tool.tool.as_str().into()), (attr::CALL_ID, tool.call_id.as_str().into()), (attr::STATUS, tool.status.into())];
     attrs.extend([(attr::STARTED, at.into()), (X_PART, id.into()), (X_MESSAGE, message.into())]);
-    attrs.extend(tool.title.map(|title| (attr::TITLE, title.into())));
+    attrs.extend(tool.title.as_deref().map(|title| (attr::TITLE, title.into())));
     attrs.extend(tool.ended.map(|ended| (attr::ENDED, ended.into())));
     attrs.extend((!tool.oc.is_empty()).then(|| (X_OC, tool.oc.as_str().into())));
     let w = w.at(at);
     let node = w.insert(turn, K::Call, attrs, "")?;
-    let input = w.insert(node, K::Input, Attrs::new(), tool.input.as_str())?;
-    let result = tool.output.map(|(text, is_error)| insert_result(&w.at(tool.ended.unwrap_or(at)), node, text, is_error)).transpose()?;
-    let title = tool.title.map(str::to_owned);
+    let input = w.insert(node, K::Input, Attrs::new(), tool.text.as_str())?;
+    let result = tool.output.as_ref().map(|(text, is_error)| insert_result(&w.at(tool.ended.unwrap_or(at)), node, text, *is_error)).transpose()?;
+    let title = tool.title.clone();
     Ok(Call { node, input, result, status: tool.status, title, started: Some(at), ended: tool.ended, job: None })
 }
 
@@ -1123,33 +1132,20 @@ fn insert_result(w: &DomWriter, call: NodeId, text: &str, is_error: bool) -> Res
     w.insert(call, K::Result, attrs, text)
 }
 
-fn update_call(w: &DomWriter, call: &mut Call, oc: &mut String, tool: &ToolState) -> Result<()> {
-    w.reconcile_text(call.input, TextUpdate::Growing(&tool.input))?;
-    if let Some(title) = tool.title.filter(|t| Some(*t) != call.title.as_deref()) {
-        w.set(call.node, attr::TITLE, title)?;
-        call.title = Some(title.to_owned());
-    }
-    if let Some(started) = tool.started.filter(|s| Some(*s) != call.started) {
-        w.set(call.node, attr::STARTED, started)?;
-        call.started = Some(started);
-    }
-    match (tool.output, &mut call.result) {
+fn update_call(w: &DomWriter, call: &mut Call, oc: &mut String, tool: &mut ToolState) -> Result<()> {
+    w.reconcile_text(call.input, TextUpdate::Growing(&tool.text))?;
+    sync_optional(w, call.node, attr::TITLE, &mut call.title, tool.title.as_ref())?;
+    sync_optional(w, call.node, attr::STARTED, &mut call.started, tool.started.as_ref())?;
+    match (&tool.output, &mut call.result) {
         (Some((text, _)), Some(node)) => w.reconcile_text(*node, TextUpdate::Growing(text))?,
-        (Some((text, is_error)), result @ None) => *result = Some(insert_result(&w.at(tool.ended.unwrap_or_else(|| w.now())), call.node, text, is_error)?),
+        (Some((text, is_error)), result @ None) => *result = Some(insert_result(&w.at(tool.ended.unwrap_or_else(|| w.now())), call.node, text, *is_error)?),
         (None, _) => {}
     }
-    if let Some(ended) = tool.ended.filter(|e| Some(*e) != call.ended) {
-        w.set(call.node, attr::ENDED, ended)?;
-        call.ended = Some(ended);
-    }
+    sync_optional(w, call.node, attr::ENDED, &mut call.ended, tool.ended.as_ref())?;
     if call.status != CallStatus::Cancelled {
         sync_attr(w, call.node, attr::STATUS, &mut call.status, tool.status)?;
     }
-    if *oc != tool.oc {
-        w.set(call.node, X_OC, tool.oc.as_str())?;
-        oc.clone_from(&tool.oc);
-    }
-    Ok(())
+    sync_attr(w, call.node, X_OC, oc, std::mem::take(&mut tool.oc))
 }
 
 #[cfg(test)]

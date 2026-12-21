@@ -65,7 +65,7 @@ struct InputGroup {
 }
 
 type Notification = fn(&mut Mapper, &Json, &DomWriter) -> Result<()>;
-type Request = fn(&mut Mapper, Json, &Json, &DomWriter) -> Result<Option<Reply>>;
+type Request = fn(&mut Mapper, Json, &mut Json, &DomWriter) -> Result<Option<Reply>>;
 
 const NOTIFICATIONS: &[(&str, Notification)] = &[
     ("turn/started", |m, p, w| m.ensure_turn(p.pointer("/turn/id").and_then(Json::as_str), w).map(drop)),
@@ -96,14 +96,14 @@ const REQUESTS: &[(&str, Request)] = &[
         m.approval(id, p, ("Apply patch".into(), diff), Pending::Approval { session_option: true }, w)
     }),
     ("item/permissions/requestApproval", |m, id, p, w| {
-        let requested = p.get("permissions").cloned().unwrap_or(Json::Null);
+        let requested = p.get_mut("permissions").map(Json::take).unwrap_or_default();
         let body = ("Grant permissions".into(), canonical(requested.clone()));
         m.approval(id, p, body, Pending::Permissions(requested), w)
     }),
     ("item/tool/requestUserInput", Mapper::user_input),
     ("mcpServer/elicitation/request", Mapper::elicitation),
     ("item/tool/call", |_, id, p, _| {
-        let mut arguments = p.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let mut arguments = p.get_mut("arguments").map(Json::take).unwrap_or_else(|| json!({}));
         arguments.sort_all_objects();
         Ok(Some(Reply::HostTool { id, tool: str_at(p, "tool").unwrap_or_default().to_owned(), arguments }))
     }),
@@ -113,7 +113,6 @@ pub struct Mapper {
     pub(super) ledger: TurnLedger<Arc<str>>,
     pub(super) model: Option<String>,
     turns: Vec<NodeId>,
-    covered: usize,
     pub(super) turn_id: Option<String>,
     prompted: bool,
     once_approvals_only: bool,
@@ -124,6 +123,20 @@ pub struct Mapper {
     jobs: HashMap<String, NodeId>,
     decisions: HashMap<NodeId, (Json, Pending)>,
     groups: HashMap<Arc<str>, InputGroup>,
+}
+
+pub(super) fn compaction(turns: &mut Vec<NodeId>, created: i64) -> Attrs {
+    let covers = turns.drain(..).map(Value::from).collect();
+    vec![(attr::COVERS, Value::List(covers)), (attr::CREATED, created.into())]
+}
+
+pub(super) fn call_status(item: &Json, exit: Option<i64>) -> Option<CallStatus> {
+    match str_at(item, "status") {
+        Some("failed") => Some(CallStatus::Error),
+        Some("declined" | "interrupted") => Some(CallStatus::Cancelled),
+        _ if exit.is_some_and(|code| code != 0) => Some(CallStatus::Error),
+        _ => None,
+    }
 }
 
 fn reasoning_text(item: &Json) -> String {
@@ -162,7 +175,7 @@ impl Mapper {
 
     fn new(session: NodeId, model: Option<String>) -> Self {
         let (turns, todos, items, jobs, decisions, groups) = (Vec::new(), Vec::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        Self { ledger: TurnLedger::new(session), model, turns, covered: 0, turn_id: None, prompted: false, once_approvals_only: false, retry: None, items, usage: None, todos, jobs, decisions, groups }
+        Self { ledger: TurnLedger::new(session), model, turns, turn_id: None, prompted: false, once_approvals_only: false, retry: None, items, usage: None, todos, jobs, decisions, groups }
     }
 
     pub(super) fn require_once_approvals(&mut self) {
@@ -172,19 +185,20 @@ impl Mapper {
     pub fn attach(dom: &Dom, w: &DomWriter) -> Result<Self> {
         let Some(root) = dom.root().filter(|r| r.kind == E::Session) else { return fail(Errc::Parse, "the DOM has no <session> root") };
         let mut mapper = Self::new(root.id, root.str_attr(attr::MODEL).map(str::to_owned));
+        let mut covered = 0;
         for child in dom.children(root.id) {
             match child.kind {
                 E::Turn => mapper.turns.push(child.id),
                 E::Todo if is_harness_root_todo(root, child) => mapper.todos.push(child.id),
                 E::Compaction => {
                     if let Some(last) = child.attr(attr::COVERS).and_then(Value::as_list).and_then(<[_]>::last).and_then(Value::as_int) {
-                        let covered = mapper.turns.iter().position(|t| Value::from(*t).as_int() == Some(last));
-                        mapper.covered = covered.map_or(0, |p| p + 1);
+                        covered = mapper.turns.iter().position(|t| Value::from(*t).as_int() == Some(last)).map_or(0, |p| p + 1);
                     }
                 }
                 _ => {}
             }
         }
+        mapper.turns.drain(..covered);
         omgui_codec::ledger::cancel_stale(dom, w)?;
         Ok(mapper)
     }
@@ -235,20 +249,20 @@ impl Mapper {
         w.set(self.ledger.session, attr::MODEL, model)
     }
 
-    pub fn handle(&mut self, id: Option<Json>, method: &str, params: &Json, w: &DomWriter) -> Result<Option<Reply>> {
+    pub fn handle(&mut self, id: Option<Json>, method: &str, mut params: Json, w: &DomWriter) -> Result<Option<Reply>> {
         match id {
             Some(id) => match REQUESTS.iter().find(|(name, _)| *name == method) {
-                Some((_, handler)) => handler(self, id, params, w),
+                Some((_, handler)) => handler(self, id, &mut params, w),
                 None => Ok(Some(Reply::Error { id, code: omgui_rpc::jsonrpc::METHOD_NOT_FOUND, message: format!("{method} isn't supported") })),
             },
             None if self.ledger.state() == SessionState::Closed => Ok(None),
             None => match NOTIFICATIONS.iter().find(|(name, _)| *name == method) {
-                Some((_, handler)) => handler(self, params, w).map(|()| None),
+                Some((_, handler)) => handler(self, &params, w).map(|()| None),
                 None => {
-                    if let (Some(turn), Some(id)) = (self.ledger.turn(), str_at(params, "turnId"))
+                    if let (Some(turn), Some(id)) = (self.ledger.turn(), str_at(&params, "turnId"))
                         && self.turn_id.as_deref() == Some(id)
                     {
-                        w.ext(turn.node, HARNESS, method, canonical(params.clone()))?;
+                        w.ext(turn.node, HARNESS, method, canonical(params))?;
                     }
                     Ok(None)
                 }
@@ -406,9 +420,7 @@ impl Mapper {
             "agentMessage" | "plan" => (Kind::Message, str_at(item, "text").map(Cow::Borrowed)),
             "reasoning" => (Kind::Thinking, Some(Cow::Owned(reasoning_text(item)))),
             "contextCompaction" if !started => {
-                let covers: Vec<Value> = self.turns[self.covered..].iter().map(|t| Value::from(*t)).collect();
-                self.covered = self.turns.len();
-                let attrs: Attrs = vec![(attr::COVERS, Value::List(covers)), (attr::CREATED, now_ms().into())];
+                let attrs = compaction(&mut self.turns, now_ms());
                 return w.insert(self.ledger.session, E::Compaction, attrs, "").map(drop);
             }
             _ if started => return self.start_call(turn_id, item, w).map(drop),
@@ -481,12 +493,7 @@ impl Mapper {
             }
             _ => (None, CallStatus::Done),
         };
-        let status = match str_at(item, "status") {
-            Some("failed") => CallStatus::Error,
-            Some("declined" | "interrupted") => CallStatus::Cancelled,
-            _ if exit_code.is_some_and(|c| c != 0) => CallStatus::Error,
-            _ => status,
-        };
+        let status = call_status(item, exit_code).unwrap_or(status);
         let is_error = status == CallStatus::Error;
         let result = match entry.result {
             Some(result) => {
@@ -672,7 +679,7 @@ impl Mapper {
         self.decide(target, &id, pending, attrs, body, w).map(|()| None)
     }
 
-    fn command_approval(&mut self, id: Json, params: &Json, w: &DomWriter) -> Result<Option<Reply>> {
+    fn command_approval(&mut self, id: Json, params: &mut Json, w: &DomWriter) -> Result<Option<Reply>> {
         let session_option = str_at(params, "kind") != Some("humanCommand");
         let body = match params.get("networkApprovalContext").filter(|c| !c.is_null()) {
             Some(context) => {
@@ -684,7 +691,7 @@ impl Mapper {
         self.approval(id, params, body, Pending::Approval { session_option }, w)
     }
 
-    fn user_input(&mut self, id: Json, params: &Json, w: &DomWriter) -> Result<Option<Reply>> {
+    fn user_input(&mut self, id: Json, params: &mut Json, w: &DomWriter) -> Result<Option<Reply>> {
         let target = self.decision_target(params, w)?;
         let questions = params.get("questions").and_then(Json::as_array).map_or(&[][..], Vec::as_slice);
         if questions.is_empty() {
@@ -703,17 +710,15 @@ impl Mapper {
         Ok(None)
     }
 
-    fn elicitation(&mut self, id: Json, params: &Json, w: &DomWriter) -> Result<Option<Reply>> {
+    fn elicitation(&mut self, id: Json, params: &mut Json, w: &DomWriter) -> Result<Option<Reply>> {
         let target = self.decision_target(params, w)?;
+        let schema = params.get_mut("requestedSchema").map(Json::take);
         let (server, message) = (str_at(params, "serverName").unwrap_or_default(), str_at(params, "message").unwrap_or_default());
-        if matches!(str_at(params, "mode"), Some("form" | "openai/form")) {
-            let schema = params.get("requestedSchema").map(|v| canonical(v.clone())).unwrap_or_default();
-            let attrs = vec![(attr::TITLE, server.into()), (attr::FIELDS, schema.into())];
-            return self.decide(target, &id, Pending::Form, attrs, message.to_owned(), w).map(|()| None);
-        }
-        let body = format!("{message}\n\n{}", str_at(params, "url").unwrap_or_default());
-        let attrs = vec![(attr::TITLE, server.into()), (attr::OPTIONS, Self::options(false))];
-        self.decide(target, &id, Pending::Url, attrs, body, w).map(|()| None)
+        let (pending, detail, body) = match str_at(params, "mode") {
+            Some("form" | "openai/form") => (Pending::Form, (attr::FIELDS, schema.map(canonical).unwrap_or_default().into()), message.to_owned()),
+            _ => (Pending::Url, (attr::OPTIONS, Self::options(false)), format!("{message}\n\n{}", str_at(params, "url").unwrap_or_default())),
+        };
+        self.decide(target, &id, pending, vec![(attr::TITLE, server.into()), detail], body, w).map(|()| None)
     }
 
     pub fn answer(&mut self, decision: NodeId, answer: &Answer, w: &DomWriter) -> Result<Option<Reply>> {
@@ -749,7 +754,9 @@ impl Mapper {
                 entry.answers.insert(std::mem::take(question), json!({ "answers": answer.values }));
                 entry.waiting = entry.waiting.saturating_sub(1);
                 if entry.waiting == 0 {
-                    self.groups.remove(group).map(|e| Reply::Result { id: e.rpc_id, result: json!({ "answers": e.answers }) })
+                    self.groups.remove(group).map(|g| Reply::Result {
+                        id: g.rpc_id, result: Json::Object(Map::from_iter([("answers".into(), Json::Object(g.answers))])),
+                    })
                 } else {
                     None
                 }

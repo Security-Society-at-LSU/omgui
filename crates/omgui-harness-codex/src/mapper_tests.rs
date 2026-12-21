@@ -23,7 +23,7 @@ proptest! {
     ) {
         let sink = MemorySink::new();
         let (w, mut mapper) = setup(&sink);
-        let _ = mapper.handle(request.then(|| json!(1)), &method, &params, &w);
+        let _ = mapper.handle(request.then(|| json!(1)), &method, params, &w);
     }
 }
 
@@ -35,7 +35,7 @@ fn current_todos_replace_only_codex_owned_rows_after_attach() {
     let plan = w.insert(root, E::Todo, [(attr::ORIGIN, "plan")], "Plan note").unwrap();
     let ambiguous = w.insert(root, E::Todo, [(attr::STATE, "pending")], "Anonymous note").unwrap();
     let update = |mapper: &mut Mapper, plan: Json| {
-        mapper.handle(None, "turn/plan/updated", &plan, &w).unwrap();
+        mapper.handle(None, "turn/plan/updated", plan, &w).unwrap();
     };
     update(&mut mapper, json!({"plan": [
         {"step": "Compile", "status": "inProgress"}, {"step": "Review", "status": "pending"}
@@ -62,7 +62,7 @@ fn retry_notice_updates_until_codex_resumes_output_or_finishes() {
     let sink = MemorySink::new();
     let (w, mut mapper) = setup(&sink);
     let handle = |mapper: &mut Mapper, method, params: Json| {
-        mapper.handle(None, method, &params, &w).unwrap();
+        mapper.handle(None, method, params, &w).unwrap();
     };
     let report_retry = |mapper: &mut Mapper, turn, message| {
         handle(mapper, "error", json!({"turnId":turn,"willRetry":true,"error":{"message":message}}));
@@ -110,10 +110,10 @@ fn completed_messages_and_commands_reconcile_content_not_byte_counts() {
             ("commandExecution", "item/commandExecution/outputDelta", "aggregatedOutput"),
         ] {
             let mut item = json!({"id":kind, "type":kind});
-            mapper.handle(None, "item/started", &json!({"turnId":"t","item":item}), &w).unwrap();
-            mapper.handle(None, method, &json!({"turnId":"t","itemId":kind,"delta":delta}), &w).unwrap();
+            mapper.handle(None, "item/started", json!({"turnId":"t","item":item}), &w).unwrap();
+            mapper.handle(None, method, json!({"turnId":"t","itemId":kind,"delta":delta}), &w).unwrap();
             if let Some(text) = final_text { item[field] = json!(text); }
-            mapper.handle(None, "item/completed", &json!({"turnId":"t","item":item}), &w).unwrap();
+            mapper.handle(None, "item/completed", json!({"turnId":"t","item":item}), &w).unwrap();
         }
         let patches = sink.patches();
         let corrections = patches.iter().filter(|p| matches!(&p.op, omgui_core_api::Op::Set { name, .. } if name == TEXT)).count();

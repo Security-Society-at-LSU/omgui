@@ -431,7 +431,7 @@ server.serve_forever()
         let health = requests.iter().position(|e| e["path"] == "/global/health" && e["auth_ok"] == true).expect("health probe");
         let mcp = requests.iter().position(|e| e["method"] == "POST" && e["path"] == "/mcp").expect("mcp registration");
         assert!(health < mcp, "health must precede MCP registration");
-        session.shutdown().await.unwrap();
+        futures::future::try_join(session.shutdown(), session.shutdown()).await.unwrap();
         let deletes: Vec<_> = entries(dir.path()).into_iter().filter(|e| e["method"] == "DELETE" && e["path"] == "/mcp/loa").collect();
         assert_eq!(deletes.len(), 1, "registered MCP server is revoked on close");
     }
