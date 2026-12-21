@@ -1,9 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::Instant;
 
-use napi::{Error, Result, Status};
+use napi::{Error, Result};
 use napi_derive::napi;
 use crate::SessionHandle;
 use omgui_harness_api::SessionState;
@@ -19,7 +18,7 @@ use omgui_workload::{
 use serde::Serialize;
 
 use crate::Lease;
-use omgui_napi::{blocking, Operation, operation_error};
+use omgui_napi::{blocking, Operation, invalid, operation_error};
 
 const MAX_STOP_TICKETS: usize = 32;
 const MAX_TITLE_CHARS: usize = 60;
@@ -27,11 +26,9 @@ const WORKING_LABEL: &str = "Working…";
 const THINKING_LABEL: &str = "Thinking…";
 
 static MONOTONIC_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
-static STOP_TICKETS: LazyLock<Mutex<HashMap<PathBuf, HashMap<String, StopTicket>>>> =
-    LazyLock::new(Mutex::default);
 
-struct StopTicket {
-    group_id: u64,
+pub(super) struct StopTicket {
+    token: String,
     owner: Owner,
     order: u64,
     issued: Instant,
@@ -149,10 +146,8 @@ struct StopTicketResponse {
 struct SessionMeta {
     title: Option<String>,
     active_groups: usize,
-    live_state: Option<SessionState>,
-    has_pending_input: bool,
     rewind_blocked: bool,
-    dom_status: Option<(GroupStatus, String)>,
+    activity: Option<(GroupStatus, String)>,
 }
 
 fn monotonic_ms() -> u64 {
@@ -165,42 +160,26 @@ fn next_ticket_order() -> u64 {
 }
 
 fn parse_group_id(raw: &str) -> Result<u64> {
-    if !raw.is_empty()
-        && raw.len() <= 20
-        && !raw.starts_with('0')
-        && raw.bytes().all(|byte| byte.is_ascii_digit())
-        && let Ok(id) = raw.parse::<u64>()
-        && id > 0
-    {
-        return Ok(id);
-    }
-    Err(Error::new(Status::InvalidArg, "Invalid workload group ID"))
+    crate::decimal_id(raw).filter(|id| *id != 0).ok_or_else(|| invalid("Invalid workload group ID"))
 }
 
 fn validate_stop_ticket(raw: &str) -> Result<()> {
-    if raw.len() == 32
-        && raw
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        Ok(())
-    } else {
-        Err(Error::new(Status::InvalidArg, "Invalid workload stop confirmation"))
+    if raw.len() != 32 || !raw.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(invalid("Invalid workload stop confirmation"));
     }
+    Ok(())
 }
 
 fn clean_title(dom: &Dom, session_id: &str) -> Option<String> {
     omgui_core_api::session::title(dom).filter(|title| title != session_id)
 }
 
-fn dom_activity(dom: &Dom) -> (GroupStatus, String) {
-    let Some(turn) = crate::latest_turn(dom) else {
-        return (GroupStatus::Idle, "Idle".into());
-    };
+fn dom_activity(dom: &Dom) -> Option<(GroupStatus, String)> {
+    let turn = crate::latest_turn(dom)?;
     match turn.str_attr(attr::STATUS).and_then(TurnStatus::parse) {
         Some(TurnStatus::Running) => {}
-        Some(TurnStatus::Waiting) => return (GroupStatus::Waiting, "Waiting for input".into()),
-        _ => return (GroupStatus::Idle, "Idle".into()),
+        Some(TurnStatus::Waiting) => return Some((GroupStatus::Waiting, "Waiting for input".into())),
+        _ => return None,
     }
     let label = turn.children.iter().rev().filter_map(|id| dom.get(*id)).find_map(|node| match node.kind {
         ElementKind::Call
@@ -223,41 +202,24 @@ fn dom_activity(dom: &Dom) -> (GroupStatus, String) {
         }
         _ => None,
     });
-    (
-        GroupStatus::Working,
-        label.unwrap_or_else(|| WORKING_LABEL.to_owned()),
-    )
+    Some((GroupStatus::Working, label.unwrap_or_else(|| WORKING_LABEL.to_owned())))
 }
 
-fn collect_session_meta(app: Option<&SessionHandle>, groups: &[Group]) -> HashMap<String, SessionMeta> {
-    let mut meta = HashMap::new();
-    let Some(app) = app else {
-        return meta;
-    };
-    for group in groups {
-        let Owner::Session(id) = &group.owner else {
-            continue;
-        };
-        if meta.contains_key(id) {
-            continue;
-        }
-        let dom = app.snapshot(id).ok();
-        let binding = app.binding(id);
-        let entry = SessionMeta {
-            title: dom.as_deref().and_then(|dom| clean_title(dom, id)),
-            active_groups: 0,
-            live_state: binding.as_ref().map(|session| session.state()),
-            has_pending_input: binding
-                .as_ref()
-                .is_some_and(|session| session.has_pending_input()),
-            rewind_blocked: dom
-                .as_deref()
-                .is_some_and(|dom| recovery_block(dom).ok().flatten().is_some()),
-            dom_status: dom.as_deref().map(dom_activity),
-        };
-        meta.insert(id.clone(), entry);
+fn session_meta(app: &SessionHandle, id: &str) -> SessionMeta {
+    let dom = app.snapshot(id).ok();
+    let activity = app.binding(id).and_then(|session| {
+        let state = session.state();
+        if state == SessionState::Closed { return None; }
+        let busy = state == SessionState::Running || session.has_pending_input();
+        if let Some(activity) = dom.as_deref().and_then(dom_activity) { return Some(activity); }
+        Some(if busy { (GroupStatus::Working, "Working".into()) } else { (GroupStatus::Idle, "Idle".into()) })
+    });
+    SessionMeta {
+        title: dom.as_deref().and_then(|dom| clean_title(dom, id)),
+        rewind_blocked: activity.is_some() && dom.as_deref().is_some_and(|dom| recovery_block(dom).ok().flatten().is_some()),
+        activity,
+        active_groups: 0,
     }
-    meta
 }
 
 fn group_label(owner: &Owner, session_title: Option<&str>) -> String {
@@ -278,15 +240,7 @@ fn group_status(group: &Group, session: Option<&SessionMeta>) -> (GroupStatus, S
     if group.usage.tasks == 0 {
         return (GroupStatus::Exited, crate::platform::workload::EMPTY_GROUP.into());
     }
-    if let Some(session) = session {
-        let busy = session.live_state == Some(SessionState::Running) || session.has_pending_input;
-        return match &session.dom_status {
-            None | Some((GroupStatus::Idle, _)) if busy => (GroupStatus::Working, "Working".into()),
-            Some(status) => status.clone(),
-            None => (GroupStatus::Idle, "Idle".into()),
-        };
-    }
-    (GroupStatus::Running, "Running".into())
+    session.and_then(|meta| meta.activity.clone()).unwrap_or_else(|| (GroupStatus::Running, "Running".into()))
 }
 
 fn finite(value: Option<f64>) -> Option<f64> {
@@ -329,24 +283,30 @@ fn export_pressure(pressure: PressureStatus) -> ExportPressure {
     }
 }
 
+fn index_sessions(groups: &[Group], mut lookup: impl FnMut(&str) -> SessionMeta) -> HashMap<String, SessionMeta> {
+    let mut sessions = HashMap::<String, SessionMeta>::new();
+    for group in groups {
+        let Owner::Session(id) = &group.owner else { continue };
+        let active = usize::from(group.usage.tasks > 0);
+        if let Some(meta) = sessions.get_mut(id) {
+            meta.active_groups += active;
+        } else {
+            sessions.insert(id.clone(), SessionMeta { active_groups: active, ..lookup(id) });
+        }
+    }
+    sessions
+}
+
 fn build_report(
     sampled_ms: u64,
     sampled_at_unix_ms: u64,
     mut snapshot: Snapshot,
     pressure: PressureStatus,
     admission: Option<ExportAdmission>,
-    mut sessions: HashMap<String, SessionMeta>,
+    sessions: HashMap<String, SessionMeta>,
 ) -> WorkloadSnapshotReport {
     snapshot.groups.sort_unstable_by_key(|group| group.id);
     let largest_group_id = snapshot.largest_workload().map(|group| group.id.to_string());
-    for group in &snapshot.groups {
-        if group.usage.tasks > 0
-            && let Owner::Session(id) = &group.owner
-            && let Some(session) = sessions.get_mut(id)
-        {
-            session.active_groups += 1;
-        }
-    }
     let active_protection = matches!(snapshot.protection, Protection::Active(_));
     let protection = match snapshot.protection {
         Protection::Active(limits) => ExportProtection::Active { limits },
@@ -362,9 +322,7 @@ fn build_report(
             };
             let title = session.and_then(|meta| meta.title.as_deref());
             let label = group_label(&group.owner, title);
-            let live = session.filter(|meta| {
-                meta.active_groups == 1 && meta.live_state.is_some_and(|state| state != SessionState::Closed)
-            });
+            let live = session.filter(|meta| meta.active_groups == 1 && meta.activity.is_some());
             let (state, state_detail) = group_status(&group, live);
             let active = active_protection && group.usage.tasks > 0;
             let is_terminal = crate::platform::workload::TERMINAL_SIGNALS && matches!(group.owner, Owner::Terminal { .. });
@@ -430,7 +388,7 @@ pub(crate) async fn process_manager_snapshot(data_dir: String) -> Result<String>
         let sampled_at_unix_ms = u64::try_from(omgui_util_api::time::now_ms().max(0)).unwrap_or(0);
         let snapshot = omgui_workload::snapshot();
         let pressure = omgui_workload::pressure_status();
-        let sessions = collect_session_meta(app.as_ref(), &snapshot.groups);
+        let sessions = app.as_ref().map(|app| index_sessions(&snapshot.groups, |id| session_meta(app, id))).unwrap_or_default();
         let admission = app.as_ref().map(|app| {
             let status = app.launch_admission_status();
             ExportAdmission {
@@ -536,9 +494,9 @@ pub(crate) async fn process_manager_request_stop(
 ) -> Result<String> {
     let id = parse_group_id(&group_id)?;
     let lease = Lease::acquire(data_dir).await?;
-    let data = lease.data_dir().to_owned();
     let app = lease.app().cloned();
-    drop(lease);
+    let pending = lease.resources;
+    drop(lease.workspace);
     blocking(move || {
         let snapshot = omgui_workload::snapshot();
         let group = active_group_from_snapshot(&snapshot, id)?;
@@ -552,25 +510,17 @@ pub(crate) async fn process_manager_request_stop(
         let ticket = random_hex(16);
         let order = next_ticket_order();
         {
-            let mut by_workspace = STOP_TICKETS.locked();
-            let active_ids: HashSet<u64> = snapshot.groups.iter().map(|g| g.id).collect();
-            let tickets = by_workspace.entry(data).or_default();
-            tickets.retain(|_, item| item.group_id != id && active_ids.contains(&item.group_id));
+            let active: HashSet<_> = snapshot.groups.iter().map(|g| g.id).collect();
+            let mut tickets = pending.stop_tickets.locked();
+            tickets.retain(|group, entry| *group != id && active.contains(group) && entry.token != ticket);
             if tickets.len() >= MAX_STOP_TICKETS
-                && let Some((oldest, _)) = tickets.iter().min_by_key(|(_, item)| item.order)
+                && let Some((&oldest, _)) = tickets.iter().min_by_key(|(_, item)| item.order)
             {
-                let oldest = oldest.clone();
                 tickets.remove(&oldest);
             }
-            tickets.insert(
-                ticket.clone(),
-                StopTicket {
-                    group_id: id,
-                    owner: group.owner.clone(),
-                    order,
-                    issued: Instant::now(),
-                },
-            );
+            tickets.insert(id, StopTicket {
+                token: ticket.clone(), owner: group.owner.clone(), order, issued: Instant::now(),
+            });
         }
         serde_json::to_string(&StopTicketResponse {
             ticket,
@@ -589,19 +539,12 @@ pub(crate) async fn process_manager_confirm_stop(
 ) -> Result<()> {
     let id = parse_group_id(&group_id)?;
     validate_stop_ticket(&ticket)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let data = lease.data_dir().to_owned();
+    let workspace = Lease::acquire(data_dir).await?;
     blocking(move || {
-        let _lease = lease;
-        let expected = STOP_TICKETS.locked().get_mut(&data).and_then(|tickets| {
-            let found = tickets.get(&ticket).is_some_and(|item| item.group_id == id && item.issued.elapsed() < STOP_TICKET_TTL);
-            let expected = found.then(|| tickets.remove(&ticket)).flatten();
-            tickets.retain(|_, item| item.group_id != id);
-            expected
-        })
-        .ok_or_else(|| {
-            Error::from_reason("The force stop confirmation expired. Choose Force Stop again.")
-        })?;
+        let lease = workspace;
+        let expected = lease.resources.stop_tickets.locked().remove(&id)
+            .filter(|item| item.token == ticket && item.issued.elapsed() < STOP_TICKET_TTL)
+            .ok_or_else(|| Error::from_reason("The force stop confirmation expired. Choose Force Stop again."))?;
 
         let snapshot = omgui_workload::snapshot();
         let group = active_group_from_snapshot(&snapshot, id)?;
@@ -619,6 +562,7 @@ pub(crate) async fn process_manager_confirm_stop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use napi::Status;
     use omgui_napi::test_host::with_workspace;
     use omgui_core_api::writer::DomWriter;
     use omgui_core::MemorySink;
@@ -706,7 +650,7 @@ mod tests {
     fn validates_group_ids_and_stop_tickets() {
         assert_eq!(parse_group_id("1").unwrap(), 1);
         assert_eq!(parse_group_id("18446744073709551615").unwrap(), u64::MAX);
-        for bad in ["", "0", "01", "-1", "1\n", "12a", "18446744073709551616"] {
+        for bad in ["", "0", "01", "-1", "+1", "1\n", "12a", "18446744073709551616"] {
             assert!(parse_group_id(bad).is_err(), "accepted {bad:?}");
         }
         let good_ticket = "0123456789abcdef0123456789abcdef";
@@ -739,27 +683,26 @@ mod tests {
     #[tokio::test]
     async fn a_mismatched_stop_confirmation_invalidates_only_the_requested_group() {
         with_workspace(async |dir| {
-            let ticket = |group_id| StopTicket {
-                group_id,
+            let ticket = |token| StopTicket {
+                token,
                 owner: Owner::Job("index".into()),
                 order: next_ticket_order(),
                 issued: Instant::now(),
             };
             let first = "a".repeat(32);
             let second = "b".repeat(32);
-            let path = PathBuf::from(dir);
+            let pending = Lease::acquire(dir.into()).await.unwrap().resources;
             let group = u64::MAX;
-            STOP_TICKETS.locked().insert(path.clone(), HashMap::from([
-                (first.clone(), ticket(group - 1)),
-                (second.clone(), ticket(group)),
-            ]));
+            *pending.stop_tickets.locked() = HashMap::from([
+                (group - 1, ticket(first.clone())),
+                (group, ticket(second.clone())),
+            ]);
             let mismatch = process_manager_confirm_stop(dir.into(), group.to_string(), first.clone()).await;
             let replay = process_manager_confirm_stop(dir.into(), group.to_string(), second).await;
-            let remaining = STOP_TICKETS.locked().remove(&path).unwrap();
             for result in [mismatch, replay] {
                 assert!(result.unwrap_err().reason.contains("confirmation expired"));
             }
-            assert!(remaining.contains_key(&first));
+            assert_eq!(pending.stop_tickets.locked()[&(group - 1)].token, first);
         }).await;
     }
 
@@ -771,11 +714,10 @@ mod tests {
         Group { id, owner, usage, paused: false }
     }
 
-    fn session(title: Option<&str>, state: SessionState, status: GroupStatus, detail: &str) -> SessionMeta {
+    fn session(title: Option<&str>, status: GroupStatus, detail: &str) -> SessionMeta {
         SessionMeta {
             title: title.map(str::to_owned),
-            live_state: Some(state),
-            dom_status: Some((status, detail.into())),
+            activity: Some((status, detail.into())),
             ..SessionMeta::default()
         }
     }
@@ -810,16 +752,18 @@ mod tests {
             },
             groups,
         };
-        let active = session(Some("Fix parser"), SessionState::Running, GroupStatus::Working, "cargo test…");
-        let sessions = HashMap::from([("s1".into(), active)]);
+        let active = session(Some("Fix parser"), GroupStatus::Working, "cargo test…");
+        let mut sessions = HashMap::from([("s1", active)]);
+        let metadata = index_sessions(&snapshot.groups, |id| sessions.remove(id).unwrap());
         let report = build_report(
             2_500,
             1_700_000_002_500,
             snapshot,
             sample_pressure(PressureState::Watch, false, true),
             None,
-            sessions,
+            metadata,
         );
+        assert!(sessions.is_empty());
         let wire = serde_json::to_value(&report).unwrap();
         assert_eq!(wire["protection"], serde_json::json!({
             "kind": "active",
@@ -864,25 +808,27 @@ mod tests {
             .into_iter()
             .map(|(id, session)| group(id, Owner::Session(session.into()), usage(1, 0, 0)))
             .collect();
-        let mut blocked = session(Some("Rewinding"), SessionState::Idle, GroupStatus::Idle, "Idle");
+        let mut blocked = session(Some("Rewinding"), GroupStatus::Idle, "Idle");
         blocked.rewind_blocked = true;
-        let sessions = HashMap::from([
-            ("dup".into(), session(None, SessionState::Running, GroupStatus::Working, "Working…")),
-            ("blocked".into(), blocked),
+        let mut sessions = HashMap::from([
+            ("dup", session(None, GroupStatus::Working, "Working…")),
+            ("blocked", blocked),
         ]);
         let snapshot = Snapshot {
             protection: Protection::Active(Limits::default()),
             total: Usage::default(),
             groups,
         };
+        let metadata = index_sessions(&snapshot.groups, |id| sessions.remove(id).unwrap());
         let report = build_report(
             100,
             1_700_000_000_100,
             snapshot,
             sample_pressure(PressureState::Normal, false, false),
             None,
-            sessions,
+            metadata,
         );
+        assert!(sessions.is_empty());
         assert!(!report.groups[0].can_interrupt);
         assert_eq!(report.groups[0].state, GroupStatus::Running);
         assert!(!report.groups[2].can_interrupt);
@@ -922,7 +868,7 @@ mod tests {
         );
         assert_eq!(
             sink.with_dom(dom_activity),
-            (GroupStatus::Working, "cargo check…".into())
+            Some((GroupStatus::Working, "cargo check…".into()))
         );
         w.set(root, attr::TITLE, " s-dom ").unwrap();
         assert_eq!(sink.with_dom(|dom| clean_title(dom, "s-dom")), None);
@@ -930,7 +876,9 @@ mod tests {
         w.set(turn, attr::STATUS, TurnStatus::Waiting).unwrap();
         assert_eq!(
             sink.with_dom(dom_activity),
-            (GroupStatus::Waiting, "Waiting for input".into())
+            Some((GroupStatus::Waiting, "Waiting for input".into()))
         );
+        w.set(turn, attr::STATUS, TurnStatus::Done).unwrap();
+        assert_eq!(sink.with_dom(dom_activity), None);
     }
 }

@@ -26,9 +26,10 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_WAIT_MS: u32 = 25_000;
 
 #[derive(Default)]
-pub struct Changes {
+pub struct SessionResources {
     observer: Mutex<Option<Observer>>,
-    pub(super) sessions: std::sync::OnceLock<SessionHandle>,
+    pub(super) stop_tickets: Mutex<HashMap<u64, crate::workloads::StopTicket>>,
+    pub(super) app: std::sync::OnceLock<SessionHandle>,
 }
 
 struct Observer {
@@ -53,10 +54,11 @@ impl Observer {
 }
 
 #[async_trait::async_trait]
-impl omgui_napi::Resource for Changes {
+impl omgui_napi::Resource for SessionResources {
     fn order() -> omgui_napi::Shutdown { omgui_napi::Shutdown::Sessions }
 
     async fn shutdown(&self) -> Result<()> {
+        self.stop_tickets.locked().clear();
         if let Some(observer) = self.observer.locked().take() {
             observer.feed.close();
             observer.task.abort();
@@ -65,7 +67,7 @@ impl omgui_napi::Resource for Changes {
     }
 }
 
-impl Changes {
+impl SessionResources {
     pub(crate) fn attach(&self, app: &SessionHandle) {
         if let Some(observer) = self.observer.locked().as_mut() {
             observer.attach(app);
@@ -87,7 +89,7 @@ impl Changes {
 async fn watch_session_changes(data_dir: String, cursor: Option<String>, wait_ms: u32) -> Result<String> {
     let feed = {
         let lease = Lease::acquire(data_dir).await?;
-        let mut current = lease.changes.observer.locked();
+        let mut current = lease.resources.observer.locked();
         let observer = current.get_or_insert_with(|| Observer::new(lease.data_dir()));
         if let Some(app) = lease.app() { observer.attach(app); }
         Arc::clone(&observer.feed)
@@ -120,10 +122,14 @@ struct Replay {
 }
 
 impl Replay {
-    fn push(&mut self, change: Change) {
-        if self.changes.len() == REPLAY_LIMIT { self.changes.pop_front(); }
-        self.changes.push_back(change);
-        self.seq += 1;
+    fn publish(&mut self, changes: impl IntoIterator<Item = Change>, wake: &watch::Sender<()>) {
+        let previous = self.seq;
+        for change in changes {
+            if self.changes.len() == REPLAY_LIMIT { self.changes.pop_front(); }
+            self.changes.push_back(change);
+            self.seq += 1;
+        }
+        if self.seq != previous { wake.send_replace(()); }
     }
 }
 
@@ -174,10 +180,7 @@ impl Feed {
     }
 
     fn publish(&self, changes: impl IntoIterator<Item = Change>) {
-        let mut replay = self.replay.locked();
-        let previous = replay.seq;
-        for change in changes { replay.push(change); }
-        if replay.seq != previous { self.wake.send_replace(()); }
+        self.replay.locked().publish(changes, &self.wake);
     }
 
     fn fail(&self, error: String) {
@@ -193,13 +196,11 @@ impl Feed {
     fn reconcile(&self, changes: impl IntoIterator<Item = Change>) {
         let mut replay = self.replay.locked();
         if replay.closed { return; }
-        let previous = replay.seq;
         if replay.error.take().is_some() {
-            replay.push(Change::Resync);
+            replay.publish([Change::Resync], &self.wake);
         } else {
-            for change in changes { replay.push(change); }
+            replay.publish(changes, &self.wake);
         }
-        if replay.seq != previous { self.wake.send_replace(()); }
     }
 
     fn reply(&self, after: Option<u64>, timed_out: bool) -> Result<Option<String>> {
@@ -363,11 +364,13 @@ mod tests {
         let root = crate::test_root(&w, "s", "omp", "fixture");
         let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "").unwrap();
         let feed = Feed::new();
-        let start = || {
-            let (_, stream) = Stream::start(&writer);
-            let token = stream.token();
-            *feed.streams.locked() = VecDeque::from([stream]);
-            token
+        let start = || feed.subscribe(&library, "s", true).unwrap().1;
+        let refresh = async |before, previous: &Value| {
+            feed.journal("s", Some(before), writer.seq());
+            let batch = read(&feed, previous["cursor"].as_str()).await;
+            assert_eq!(batch["changed"], json!(["s"]));
+            assert!(batch.get("deltas").is_none());
+            batch
         };
         let token = start();
         let first = read(&feed, None).await;
@@ -391,10 +394,7 @@ mod tests {
         ]));
         let before = writer.seq();
         w.set_text(message, "corrected").unwrap();
-        feed.journal("s", Some(before), writer.seq());
-        let corrected = read(&feed, cursor).await;
-        assert_eq!(corrected["changed"], json!(["s"]));
-        assert!(corrected.get("deltas").is_none(), "a correction supersedes earlier appends");
+        let corrected = refresh(before, &first).await;
 
         let thought = w.insert(turn, ElementKind::Message,
             [(attr::ROLE, "assistant"), (attr::KIND, "thinking"), (attr::STATUS, "streaming")], "existing").unwrap();
@@ -410,35 +410,23 @@ mod tests {
         start();
         let before = writer.seq();
         w.append(private, " hidden").unwrap();
-        feed.journal("s", Some(before), writer.seq());
-        let hidden = read(&feed, batch["cursor"].as_str()).await;
-        assert_eq!(hidden["changed"], json!(["s"]));
-        assert!(hidden.get("deltas").is_none());
+        let hidden = refresh(before, &batch).await;
 
         start();
         let before = writer.seq();
         for _ in 0..300 { w.append(thought, "x").unwrap(); }
-        feed.journal("s", Some(before), writer.seq());
-        let lagged = read(&feed, hidden["cursor"].as_str()).await;
-        assert_eq!(lagged["changed"], json!(["s"]));
-        assert!(lagged.get("deltas").is_none(), "never emit partial text from an overrun subscription");
+        let lagged = refresh(before, &hidden).await;
 
         let before = writer.seq();
         w.set_text(thought, "revised").unwrap();
         start();
         w.append(thought, " again").unwrap();
-        feed.journal("s", Some(before), writer.seq());
-        let revised = read(&feed, lagged["cursor"].as_str()).await;
-        assert_eq!(revised["changed"], json!(["s"]));
-        assert!(revised.get("deltas").is_none());
+        let revised = refresh(before, &lagged).await;
 
         let before = writer.seq();
         w.set(turn, attr::STATUS, TurnStatus::Done).unwrap();
         start();
-        feed.journal("s", Some(before), writer.seq());
-        let finished = read(&feed, revised["cursor"].as_str()).await;
-        assert_eq!(finished["changed"], json!(["s"]));
-        assert!(finished.get("deltas").is_none());
+        refresh(before, &revised).await;
     }
 
     #[tokio::test]

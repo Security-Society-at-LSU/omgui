@@ -34,46 +34,41 @@ fn cost(node: &Node) -> Option<f64> {
 }
 
 fn tokens(node: &Node, harness: &str) -> Option<f64> {
-    let direct = node.int_attr(attr::TOTAL_TOKENS).filter(|&n| n >= 0);
-    if let Some(total) = direct { return Some(total as f64); }
-    let input = node.int_attr(attr::INPUT_TOKENS).filter(|&n| n >= 0);
-    let output = node.int_attr(attr::OUTPUT_TOKENS).filter(|&n| n >= 0);
-    let extra = if harness == "omp" || harness == "claude-code" {
-        [attr::CACHE_READ_TOKENS, attr::CACHE_WRITE_TOKENS].into_iter()
-            .filter_map(|key| node.int_attr(key).filter(|&n| n >= 0)).map(|n| n as f64).sum::<f64>()
-    } else { 0.0 };
-    input.zip(output).map(|(input, output)| (input as f64) + (output as f64) + extra)
+    let count = |key| node.int_attr(key).filter(|&n| n >= 0).map(|n| n as f64);
+    count(attr::TOTAL_TOKENS).or_else(|| {
+        let total = count(attr::INPUT_TOKENS)? + count(attr::OUTPUT_TOKENS)?;
+        let cached = match harness {
+            "omp" | "claude-code" => count(attr::CACHE_READ_TOKENS).unwrap_or_default() + count(attr::CACHE_WRITE_TOKENS).unwrap_or_default(),
+            _ => 0.0,
+        };
+        Some(total + cached)
+    })
 }
 
 fn add_metric(dom: &Dom, turn: &Node, metric: &mut Metric, harness: &str, read: impl Fn(&Node) -> Option<f64>) {
-    let summary = dom.children_of_kind(turn.id, Kind::Usage).last();
+    let usage = |id| dom.children_of_kind(id, Kind::Usage).last();
+    let summary = usage(turn.id);
     if let Some(value) = summary.and_then(&read) {
         metric.add(Some(value));
         return;
     }
-    let mut messages = dom.children_of_kind(turn.id, Kind::Message)
-        .filter(|message| message.str_attr(attr::ROLE) == Some("assistant")).peekable();
-    if messages.peek().is_none() {
-        if summary.is_some() || turn.str_attr(attr::STATUS) == Some("done") { metric.partial = true; }
-    } else {
-        for message in messages {
-            let reading = dom.children_of_kind(message.id, Kind::Usage).last().and_then(&read);
-            if reading.is_none() && harness == "omp" && let Some(id) = message.str_attr(attr::ID)
-                && dom.children_of_kind(turn.id, Kind::Message).any(|block| {
-                    block.id != message.id && block.str_attr(attr::ID) == Some(id) &&
-                        dom.children_of_kind(block.id, Kind::Usage).last().and_then(&read).is_some()
-                })
-            {
-                continue;
-            }
-            metric.add(reading);
+    let messages = || dom.children_of_kind(turn.id, Kind::Message);
+    let mut covered = None;
+    let mut has_assistant = false;
+    for message in messages().filter(|message| message.str_attr(attr::ROLE) == Some("assistant")) {
+        has_assistant = true;
+        let reading = usage(message.id).and_then(&read);
+        if reading.is_none() && harness == "omp" && let Some(id) = message.str_attr(attr::ID) {
+            let ids = covered.get_or_insert_with(|| messages()
+                .filter(|block| usage(block.id).and_then(&read).is_some())
+                .filter_map(|block| block.str_attr(attr::ID)).collect::<std::collections::HashSet<_>>());
+            if ids.contains(id) { continue; }
         }
+        metric.add(reading);
     }
-}
-
-fn add_turn(dom: &Dom, turn: &Node, harness: &str, result: &mut Totals) {
-    add_metric(dom, turn, &mut result.cost, harness, cost);
-    add_metric(dom, turn, &mut result.tokens, harness, |node| tokens(node, harness));
+    if !has_assistant && (summary.is_some() || turn.str_attr(attr::STATUS) == Some("done")) {
+        metric.partial = true;
+    }
 }
 
 fn totals(dom: &Dom) -> Totals {
@@ -81,7 +76,8 @@ fn totals(dom: &Dom) -> Totals {
     if let Some(root) = dom.root() {
         let harness = root.str_attr(attr::HARNESS).unwrap_or("");
         for turn in dom.children_of_kind(root.id, Kind::Turn) {
-            add_turn(dom, turn, harness, &mut result);
+            add_metric(dom, turn, &mut result.cost, harness, cost);
+            add_metric(dom, turn, &mut result.tokens, harness, |node| tokens(node, harness));
         }
     }
     result
@@ -122,8 +118,9 @@ mod tests {
     #[test]
     fn saved_omp_messages_sum_model_steps_without_double_counting_turn_or_tool_usage() {
         let usage = report("omp", vec![
-            node(2, 1, Kind::Turn, &[3, 4, 5, 9], &[(attr::STATUS, "done".into())]),
+            node(2, 1, Kind::Turn, &[3, 10, 4, 5, 9], &[(attr::STATUS, "done".into())]),
             node(3, 2, Kind::Message, &[6], &[(attr::ROLE, "assistant".into()), (attr::ID, "m1".into())]),
+            node(10, 2, Kind::Message, &[], &[(attr::ROLE, "assistant".into()), (attr::ID, "m2".into())]),
             node(4, 2, Kind::Message, &[7], &[(attr::ROLE, "assistant".into()), (attr::ID, "m2".into())]),
             node(5, 2, Kind::Call, &[8], &[(attr::TOOL, "read".into())]),
             node(6, 3, Kind::Usage, &[], &[(attr::COST, 0.01.into()), (attr::INPUT_TOKENS, 8_i64.into()), (attr::OUTPUT_TOKENS, 2_i64.into()), (attr::CACHE_READ_TOKENS, 4_i64.into())]),
@@ -131,7 +128,7 @@ mod tests {
             node(8, 5, Kind::Usage, &[], &[(attr::COST, 8.0.into()), (attr::TOTAL_TOKENS, 400_i64.into())]),
             node(9, 2, Kind::Message, &[], &[(attr::ROLE, "assistant".into()), (attr::ID, "m1".into())]),
         ], &[2]);
-        assert_eq!(usage["tokens"]["value"], 18.0);
+        assert_eq!(usage["tokens"], serde_json::json!({"value": 18.0, "partial": false}));
         assert!((usage["cost"]["value"].as_f64().unwrap() - 0.03).abs() < 1e-10);
         assert_eq!(usage["cost"]["partial"], false);
     }

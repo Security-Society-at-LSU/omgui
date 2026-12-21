@@ -13,7 +13,7 @@ use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_napi::{self as workspace, blocking, Operation, validate_session_id};
 use serde_json::Value;
-use session_changes::Changes;
+use session_changes::SessionResources;
 
 use omgui_core_api::{Dom, ElementKind, Node, attr};
 use omgui_session::library::Library;
@@ -50,7 +50,7 @@ pub fn install(open: OpenHistory) {
 
 pub struct Lease {
     workspace: workspace::Lease,
-    changes: Arc<Changes>,
+    resources: Arc<SessionResources>,
 }
 
 impl std::ops::Deref for Lease {
@@ -62,12 +62,12 @@ impl std::ops::Deref for Lease {
 impl Lease {
     pub async fn acquire(data_dir: String) -> Result<Self> {
         let workspace = workspace::Lease::acquire(data_dir).await?;
-        let changes = workspace.state().resource();
-        Ok(Self { workspace, changes })
+        let resources = workspace.state().resource();
+        Ok(Self { workspace, resources })
     }
 
     pub fn app(&self) -> Option<&SessionHandle> {
-        self.changes.sessions.get()
+        self.resources.app.get()
     }
 
     async fn history<T: Send + 'static>(
@@ -80,13 +80,12 @@ impl Lease {
 }
 
 pub fn attach(state: &workspace::State, app: SessionHandle) {
-    let changes = state.resource::<Changes>();
-    let app = changes.sessions.get_or_init(|| app);
-    changes.attach(app);
+    let resources = state.resource::<SessionResources>();
+    resources.attach(resources.app.get_or_init(|| app));
 }
 
 pub fn loaded(state: &workspace::State) -> Option<SessionHandle> {
-    state.resource::<Changes>().sessions.get().cloned()
+    state.resource::<SessionResources>().app.get().cloned()
 }
 
 async fn with_loaded_app<T: Send + 'static>(
@@ -99,6 +98,13 @@ async fn with_loaded_app<T: Send + 'static>(
         let _lease = workspace;
         read(&app).map(Some)
     }).await
+}
+
+fn decimal_id(raw: &str) -> Option<u64> {
+    if raw.len() > 20 || (raw.len() > 1 && raw.starts_with('0')) || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
 }
 
 pub fn not_running(id: &str) -> Error {
@@ -115,11 +121,11 @@ pub fn queued_row_id(sequence: u64) -> String {
 pub async fn transcript(data_dir: String, id: String) -> Result<String> {
     validate_session_id(&id)?;
     let lease = Lease::acquire(data_dir).await?;
-    let changes = lease.changes.clone();
+    let resources = lease.resources.clone();
     lease.history(move |app| {
         let app = app.ok_or_else(|| Error::from_reason(format!("Session {id} doesn't exist")))?;
         let binding = app.binding(&id);
-        let (dom, stream) = changes.snapshot(app, &id, binding.is_some())?;
+        let (dom, stream) = resources.snapshot(app, &id, binding.is_some())?;
         let mut projected = transcript::project_local_chat(&dom);
         if let Some(model) = dom.root().and_then(|root| root.str_attr(omgui_core_api::attr::MODEL)) {
             projected["model"] = Value::String(model.to_owned());

@@ -123,11 +123,6 @@ impl<'a> Pending<'a> {
         let d = &self.decision;
         let reason = (!reason.trim().is_empty()).then_some(reason);
         match d.kind {
-            DecisionKind::Approval => {
-                if !matches!(values.as_slice(), [v] if self.choices().any(|c| c.0 == v.as_str())) {
-                    return Err(invalid("Select one of the available approval options"));
-                }
-            }
             DecisionKind::Question => match values.as_slice() {
                 [] => (),
                 [v] if !v.trim().is_empty() || d.options.contains(v) => (),
@@ -139,11 +134,11 @@ impl<'a> Pending<'a> {
                     return Err(invalid("Submit a single text value or cancel the editor"));
                 }
             }
-            DecisionKind::Plan => {
+            DecisionKind::Approval | DecisionKind::Plan => {
                 if !matches!(values.as_slice(), [v] if self.choices().any(|c| c.0 == v.as_str())) {
-                    return Err(invalid("Select one of the available plan options"));
+                    return Err(invalid(format!("Select one of the available {} options", d.kind.as_str())));
                 }
-                if values[0] == value::EDIT && reason.is_none() {
+                if d.kind == DecisionKind::Plan && values[0] == value::EDIT && reason.is_none() {
                     return Err(invalid("Enter the edited plan before submitting it"));
                 }
             }
@@ -237,11 +232,7 @@ pub async fn answer(app: &SessionHandle, session: &str, decision: &str, values: 
 }
 
 fn decision_id(text: &str) -> Result<NodeId> {
-    if text.len() <= 20 && text.bytes().all(|b| b.is_ascii_digit()) && !(text.len() > 1 && text.starts_with('0'))
-        && let Ok(id) = text.parse() {
-            return Ok(NodeId(id));
-        }
-    Err(invalid("Decision ID must be an unsigned decimal 64-bit integer"))
+    crate::decimal_id(text).map(NodeId).ok_or_else(|| invalid("Decision ID must be an unsigned decimal 64-bit integer"))
 }
 
 fn distinct<T: PartialEq>(items: &[T]) -> bool {

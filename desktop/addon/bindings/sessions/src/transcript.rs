@@ -100,15 +100,16 @@ pub fn preview(dom: &Dom) -> Value {
 
 fn tail_lines(messages: Vec<Value>, mut remaining: usize) -> Value {
     let mut rows = Vec::new();
-    for message in messages.iter().rev() {
+    for mut message in messages.into_iter().rev() {
         if remaining == 0 {
             break;
         }
         let (id, role, activity) = (&message["id"], &message["role"], message.get("activity"));
         let text = message["text"].as_str().unwrap_or_default();
         if role == "tool" && let Some(activity) = activity.filter(|activity| activity.get("preview").is_some() || !text.is_empty()) {
-            let text = if activity.get("preview").is_some() { "" } else { text };
-            rows.push(serde_json::json!({ "id": id, "role": role, "text": text, "activity": activity }));
+            if activity.get("preview").is_some() { message["text"] = Value::String(String::new()); }
+            message.as_object_mut().expect("tool row").retain(|key, _| matches!(key.as_str(), "id" | "role" | "text" | "activity"));
+            rows.push(message);
             remaining -= 1;
             continue;
         }
@@ -116,9 +117,11 @@ fn tail_lines(messages: Vec<Value>, mut remaining: usize) -> Value {
         if content.is_empty() {
             continue;
         }
-        let lines: Vec<&str> = content.strip_suffix('\n').unwrap_or(content).rsplit('\n').take(remaining).collect();
+        let mut lines: Vec<_> = content.strip_suffix('\n').unwrap_or(content).rsplit('\n').take(remaining)
+            .map(|line| line.strip_suffix('\r').unwrap_or(line)).collect();
         remaining -= lines.len();
-        let text = lines.iter().rev().map(|line| line.strip_suffix('\r').unwrap_or(line)).collect::<Vec<_>>().join("\n");
+        lines.reverse();
+        let text = lines.join("\n");
         rows.push(serde_json::json!({ "id": id, "role": role, "text": text }));
     }
     rows.reverse();
@@ -425,21 +428,23 @@ fn duration(node: &Node, status: Option<&str>) -> Option<i64> {
     node.int_attr(attr::ENDED)?.checked_sub(node.int_attr(attr::STARTED)?).filter(|ms| *ms >= 0)
 }
 
-fn call_operation(tool: &str) -> (&str, &str, &str) {
-    const OPERATIONS: &[(&[&str], &str, &str, &str)] = &[
-        (&["read", "read_file", "view"], "file", "Read", "1 file"),
-        (&["edit", "multiedit", "apply_patch", "ast_edit"], "file", "Edited", "1 file"),
-        (&["write", "write_file"], "file", "Wrote", "1 file"),
-        (&["bash", "shell", "exec", "exec_command", "remote_bash"], "command", "Ran", "1 command"),
-        (&["grep", "search"], "search", "Searched", "1 pattern"),
-        (&["glob", "find", "ls"], "search", "Listed", "1 pattern"),
-        (&["fetch", "webfetch", "web_fetch"], "file", "Fetched", "1 page"),
-        (&["websearch", "web_search"], "search", "Searched the web for", "1 query"),
-        (&["task", "agent"], "agent", "Ran", "1 agent call"),
+type Operation<'a> = (&'static str, &'static str, &'a str, Option<&'static str>);
+
+fn call_operation(tool: &str) -> Operation<'_> {
+    const OPERATIONS: &[(&[&str], Operation<'static>)] = &[
+        (&["read", "read_file", "view"], ("file", "Read", "1 file", None)),
+        (&["edit", "multiedit", "apply_patch", "ast_edit"], ("file", "Edited", "1 file", Some("edit"))),
+        (&["write", "write_file"], ("file", "Wrote", "1 file", Some("write"))),
+        (&["bash", "shell", "exec", "exec_command", "remote_bash"], ("command", "Ran", "1 command", Some("command"))),
+        (&["grep", "search"], ("search", "Searched", "1 pattern", None)),
+        (&["glob", "find", "ls"], ("search", "Listed", "1 pattern", None)),
+        (&["fetch", "webfetch", "web_fetch"], ("file", "Fetched", "1 page", None)),
+        (&["websearch", "web_search"], ("search", "Searched the web for", "1 query", None)),
+        (&["task", "agent"], ("agent", "Ran", "1 agent call", None)),
     ];
-    OPERATIONS.iter().find_map(|&(names, kind, verb, count)| {
-        names.iter().any(|name| tool.eq_ignore_ascii_case(name)).then_some((kind, verb, count))
-    }).unwrap_or(("tool", "", tool))
+    OPERATIONS.iter().find_map(|&(names, operation)| {
+        names.iter().any(|name| tool.eq_ignore_ascii_case(name)).then_some(operation)
+    }).unwrap_or(("tool", "", tool, None))
 }
 
 fn json_string_prefix(text: &str) -> Option<String> {
@@ -563,15 +568,9 @@ fn project_call(dom: &Dom, approvals: &ApprovalLookup<'_>, call: &Node) -> Value
         text.push_str(": ");
         text.push_str(title);
     }
-    let (kind, verb, count) = call_operation(tool);
+    let (kind, verb, count, preview_kind) = call_operation(tool);
     let call_status = call.str_attr(attr::STATUS).and_then(CallStatus::parse);
     let started_at = call.int_attr(attr::STARTED);
-    let preview_kind = match (kind, verb) {
-        ("command", _) => Some("command"),
-        ("file", "Edited") => Some("edit"),
-        ("file", "Wrote") => Some("write"),
-        _ => None,
-    };
     let mut input = None;
     let mut result = None;
     let mut has_error_text = false;
@@ -695,13 +694,14 @@ fn project_job(job: &Node) -> Value {
     } else {
         format!("{name}{marker}\n\n{}", job.text)
     };
-    let (kind, noun) = if is_shell(job) { ("command", "Shell") } else { ("agent", "Agent") };
+    let shell = is_shell(job);
+    let (kind, noun) = if shell { ("command", "Shell") } else { ("agent", "Agent") };
     let label = summary_line(name).filter(|name| Some(*name) != job.str_attr(attr::KIND))
         .map_or_else(|| format!("{noun} job"), |name| format!("{noun}: {name}"));
     let status = status.map(JobStatus::as_str);
     let mut projected = row(job, "tool", text);
     let meta = activity(kind, &label, status, duration(job, status));
-    projected["activity"] = if is_shell(job) {
+    projected["activity"] = if shell {
         with_preview(meta, "command", job.str_attr(attr::COMMAND).unwrap_or_default().to_owned(), &job.text, None, job.int_attr(attr::STARTED))
     } else { meta };
     projected

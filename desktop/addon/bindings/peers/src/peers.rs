@@ -49,7 +49,7 @@ struct Slot {
 }
 
 struct Inner {
-    next_screen: u64,
+    screen_id: u64,
     peers: Option<Arc<dyn Peers>>,
     start_error: Option<String>,
     tailscale: TailscaleSettings,
@@ -62,7 +62,7 @@ struct Inner {
 impl Default for Inner {
     fn default() -> Self {
         Self {
-            next_screen: 0,
+            screen_id: 0,
             peers: None,
             start_error: None,
             tailscale: omgui_settings_api::DEFAULT_TAILSCALE,
@@ -79,18 +79,11 @@ enum Screen {
     #[default]
     Panel,
     Folder(Folder),
-    Remote(Remote),
-}
-
-struct Remote {
-    id: String,
-    peer_name: String,
-    binding: RemoteBinding,
+    Remote { peer_name: String, binding: RemoteBinding },
 }
 
 #[derive(Default)]
 struct Share {
-    id: String,
     peer: String,
     name: String,
     path: String,
@@ -112,16 +105,17 @@ struct OpenFile {
 }
 
 impl Inner {
-    fn next_screen_id(&mut self) -> String {
-        self.next_screen += 1;
-        self.next_screen.to_string()
+    fn open_screen(&mut self, screen: Screen) {
+        self.close_screen();
+        self.screen_id += 1;
+        self.screen = screen;
     }
 
     fn close_screen(&mut self) {
-        if let Screen::Remote(remote) = std::mem::take(&mut self.screen)
+        if let Screen::Remote { binding, .. } = std::mem::take(&mut self.screen)
             && let Some(app) = &self.peers
         {
-            app.close_remote_session(&remote.binding);
+            app.close_remote_session(&binding);
         }
     }
 
@@ -129,12 +123,11 @@ impl Inner {
         if screen.is_empty() || screen.len() > 20 || screen.bytes().any(|byte| !byte.is_ascii_digit()) {
             return Err(invalid("Invalid Peers screen"));
         }
-        let open = match &self.screen {
-            Screen::Panel => false,
-            Screen::Folder(folder) => folder.share.id == screen,
-            Screen::Remote(remote) => remote.id == screen,
-        };
-        if !open { return Err(Error::from_reason("This Peers screen is no longer open")); }
+        if matches!(self.screen, Screen::Panel) || (screen.len() > 1 && screen.starts_with('0'))
+            || screen.parse::<u64>() != Ok(self.screen_id)
+        {
+            return Err(Error::from_reason("This Peers screen is no longer open"));
+        }
         Ok(&mut self.screen)
     }
 
@@ -196,9 +189,9 @@ enum Permission {
     Fork,
 }
 
-impl Permission {
-    const ALL: [Self; 4] = [Self::View, Self::Suggest, Self::Drive, Self::Fork];
+type PermissionChoice = (Permission, &'static [Action]);
 
+impl Permission {
     fn as_str(self) -> &'static str {
         match self {
             Self::View => "view",
@@ -208,28 +201,21 @@ impl Permission {
         }
     }
 
-    fn actions(self, resource: &Resource) -> Option<&'static [Action]> {
+    fn choices(resource: &Resource) -> (Self, &'static [PermissionChoice]) {
         use Action as A;
-        Some(match (resource, self) {
-            (Resource::Sandbox, Self::Drive) => &[A::Exec],
-            (Resource::Sandbox, _) => return None,
-            (Resource::Folder { .. } | Resource::Ssh { .. }, Self::View) => &[A::Read],
-            (Resource::Folder { .. }, Self::Drive) => &[A::Read, A::Write],
-            (Resource::Ssh { .. }, Self::Drive) => &[A::Read, A::Write, A::Exec],
-            (Resource::Folder { .. } | Resource::Ssh { .. } | Resource::Surface { .. }, Self::Suggest | Self::Fork) => return None,
-            (_, Self::View) => &[A::View],
-            (_, Self::Suggest) => &[A::Suggest],
-            (_, Self::Drive) => &[A::Drive],
-            (_, Self::Fork) => &[A::Fork],
-        })
+        use Permission::*;
+        match resource {
+            Resource::Sandbox => (Drive, &[(Drive, &[A::Exec])]),
+            Resource::Folder { .. } => (View, &[(View, &[A::Read]), (Drive, &[A::Read, A::Write])]),
+            Resource::Ssh { .. } => (View, &[(View, &[A::Read]), (Drive, &[A::Read, A::Write, A::Exec])]),
+            Resource::Surface { .. } => (View, &[(View, &[A::View]), (Drive, &[A::Drive])]),
+            Resource::Session { .. } | Resource::Prompt { .. } | Resource::Project { .. } | Resource::FutureSessions { .. } =>
+                (Fork, &[(View, &[A::View]), (Suggest, &[A::Suggest]), (Drive, &[A::Drive]), (Fork, &[A::Fork])]),
+        }
     }
 
-    fn initial(resource: &Resource) -> Self {
-        match resource {
-            Resource::Folder { .. } | Resource::Ssh { .. } | Resource::Surface { .. } => Self::View,
-            Resource::Sandbox => Self::Drive,
-            _ => Self::Fork,
-        }
+    fn actions(self, resource: &Resource) -> Option<&'static [Action]> {
+        Self::choices(resource).1.iter().find_map(|&(permission, actions)| (permission == self).then_some(actions))
     }
 }
 
@@ -442,7 +428,7 @@ fn screen_json(inner: &Inner) -> Value {
         Screen::Panel => json!({ "kind": "panel" }),
         Screen::Folder(folder) => json!({
             "kind": "folder",
-            "id": folder.share.id,
+            "id": inner.screen_id.to_string(),
             "peer": folder.share.peer,
             "peerName": folder.share.name,
             "folder": folder.share.path,
@@ -451,23 +437,22 @@ fn screen_json(inner: &Inner) -> Value {
             "entries": folder.entries.iter().map(|entry| json!({ "name": entry.name, "dir": entry.dir, "size": entry.size })).collect::<Vec<_>>(),
             "file": folder.file.as_ref().map(|file| json!({ "path": file.path, "size": file.size, "binary": file.text.is_none() })),
         }),
-        Screen::Remote(remote) => {
-            let binding = &remote.binding;
+        Screen::Remote { binding, peer_name } => {
             let title = binding.journal().ok().and_then(|writer| writer.with_dom(omgui_core_api::session::title)).filter(|title| !title.is_empty());
             let ended = binding.ended();
             let can_drive = binding.can(Action::Drive);
             json!({
                 "kind": "remote",
-                "id": remote.id,
+                "id": inner.screen_id.to_string(),
                 "peer": binding.peer().to_string(),
-                "peerName": remote.peer_name,
+                "peerName": peer_name,
                 "session": binding.session(),
                 "title": title.unwrap_or_else(|| format!("Session {}", binding.session())),
                 "canDrive": can_drive,
                 "canFork": binding.with_actions(|actions| actions.contains(&Action::Fork)),
                 "notice": match ended {
-                    Some(reason) => Some(format!("No longer following {}: {reason}", remote.peer_name)),
-                    None if !can_drive => Some(format!("View only: {}'s grant doesn't let this node prompt or answer", remote.peer_name)),
+                    Some(reason) => Some(format!("No longer following {peer_name}: {reason}")),
+                    None if !can_drive => Some(format!("View only: {peer_name}'s grant doesn't let this node prompt or answer")),
                     None => None,
                 },
             })
@@ -578,14 +563,17 @@ async fn snapshot(Request { lease, app, slot }: &Request) -> Result<Value> {
         "reshare": grant.reshare,
         "ended": grant.ended,
     })).collect();
-    view["resources"] = resources.iter().map(|(resource, label)| json!({
-        "key": resource_key(resource),
-        "label": label,
-        "permissions": Permission::ALL.iter().filter(|permission| permission.actions(resource).is_some()).map(|permission| permission.as_str()).collect::<Vec<_>>(),
-        "initial": Permission::initial(resource).as_str(),
-        "prompt": matches!(resource, Resource::Prompt { .. }),
-        "ssh": matches!(resource, Resource::Ssh { .. }),
-    })).collect();
+    view["resources"] = resources.iter().map(|(resource, label)| {
+        let (initial, choices) = Permission::choices(resource);
+        json!({
+            "key": resource_key(resource),
+            "label": label,
+            "permissions": choices.iter().map(|(permission, _)| permission.as_str()).collect::<Vec<_>>(),
+            "initial": initial.as_str(),
+            "prompt": matches!(resource, Resource::Prompt { .. }),
+            "ssh": matches!(resource, Resource::Ssh { .. }),
+        })
+    }).collect();
     let details = &mut view["node"];
     details["key"] = status.key.to_string().into();
     details["name"] = status.name.into();
@@ -849,15 +837,11 @@ async fn peers_open_folder(data_dir: String, peer: String, folder: String) -> Re
         .ok_or_else(|| Error::from_reason("This folder is no longer shared with this node"))?;
     let entries = node.list_folder(&peer.to_string(), &share.path, "").await
         .map_err(|error| Error::from_reason(format!("{} didn't list the folder: {error}", node.peer_name(&peer))))?;
-    {
-        let mut inner = request.slot.inner.lock().await;
-        inner.close_screen();
-        let share = Share {
-            id: inner.next_screen_id(), peer: peer.to_string(), name: node.peer_name(&peer),
-            path: share.path, can_write: share.can_write,
-        };
-        inner.screen = Screen::Folder(Folder { share: Arc::new(share), entries, ..Default::default() });
-    }
+    let share = Share {
+        peer: peer.to_string(), name: node.peer_name(&peer),
+        path: share.path, can_write: share.can_write,
+    };
+    request.slot.inner.lock().await.open_screen(Screen::Folder(Folder { share: Arc::new(share), entries, ..Default::default() }));
     request.reply().await
 }
 
@@ -963,11 +947,8 @@ async fn peers_open_remote_session(data_dir: String, peer: String, session: Stri
     let binding = request.app.open_remote_session(&peer.to_string(), session).await.operation("Open the remote session")?;
     {
         let mut inner = request.slot.inner.lock().await;
-        let same = matches!(&inner.screen, Screen::Remote(open) if open.binding.same_binding(&binding));
-        if !same {
-            inner.close_screen();
-            let id = inner.next_screen_id();
-            inner.screen = Screen::Remote(Remote { id, peer_name: node.peer_name(&peer), binding });
+        if !matches!(&inner.screen, Screen::Remote { binding: open, .. } if open.same_binding(&binding)) {
+            inner.open_screen(Screen::Remote { peer_name: node.peer_name(&peer), binding });
         }
     }
     request.reply().await
@@ -976,7 +957,7 @@ async fn peers_open_remote_session(data_dir: String, peer: String, session: Stri
 async fn remote_binding(lease: &Lease, screen: &str) -> Result<RemoteBinding> {
     let slot = lease.state().resource::<Slot>();
     match slot.inner.lock().await.require_screen(screen)? {
-        Screen::Remote(remote) => Ok(remote.binding.clone()),
+        Screen::Remote { binding, .. } => Ok(binding.clone()),
         _ => Err(Error::from_reason("No remote session is open")),
     }
 }
@@ -1033,18 +1014,18 @@ mod tests {
     use super::*;
     use omgui_napi::test_host::{response, with_workspace};
 
-    async fn offline_node(dir: &str) {
-        let app = omgui_app_node::offline_peers(dir).await;
-        let lease = Lease::acquire(dir.into()).await.unwrap();
-        let slot = lease.state().resource::<Slot>();
-        let mut inner = slot.inner.lock().await;
-        inner.peers = Some(app);
+    async fn with_offline_node(run: impl AsyncFnOnce(&str)) {
+        with_workspace(async |dir| {
+            let app = omgui_app_node::offline_peers(dir).await;
+            let slot = Lease::acquire(dir.into()).await.unwrap().state().resource::<Slot>();
+            slot.inner.lock().await.peers = Some(app);
+            run(dir).await;
+        }).await;
     }
 
     #[tokio::test]
     async fn offline_peer_edits_round_trip_without_adding_this_node() {
-        with_workspace(async |dir| {
-            offline_node(dir).await;
+        with_offline_node(async |dir| {
             let initial = response(peers_snapshot(dir.into()).await);
             assert_eq!(initial["node"]["listening"], false);
             let own = initial["node"]["key"].as_str().unwrap();
@@ -1066,8 +1047,7 @@ mod tests {
 
     #[tokio::test]
     async fn offline_grants_require_a_saved_peer_and_revocation_survives_refresh() {
-        with_workspace(async |dir| {
-            offline_node(dir).await;
+        with_offline_node(async |dir| {
             let key = omgui_app_node::test_peer_id().to_string();
             let input = json!({
                 "peer":key, "resource":"folder", "permission":"view", "ttlHours":1,
@@ -1096,8 +1076,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_tailscale_keeps_settings_without_discovery_or_login() {
-        with_workspace(async |dir| {
-            offline_node(dir).await;
+        with_offline_node(async |dir| {
             let disabled = response(peers_set_tailscale_mode(dir.into(), "off".into()).await);
             assert_eq!(disabled["tailscale"]["mode"], "off");
             let error = peers_set_tailscale_mode(dir.into(), "Off".into()).await.unwrap_err();
@@ -1121,46 +1100,44 @@ mod tests {
 
     #[tokio::test]
     async fn folder_preview_is_private_to_the_current_screen_and_read_only() {
-        with_workspace(async |dir| {
-            offline_node(dir).await;
+        with_offline_node(async |dir| {
             let peer = omgui_app_node::test_peer_id().to_string();
             let error = peers_open_folder(dir.into(), peer.clone(), "/srv".into()).await.unwrap_err();
             assert_eq!(error.reason, "This folder is no longer shared with this node");
             let lease = Lease::acquire(dir.into()).await.unwrap();
             let slot = lease.state().resource::<Slot>();
-            let share = |id: &str| Arc::new(Share { id: id.into(), peer: peer.clone(), name: "Studio".into(), path: "/srv".into(), can_write: false });
-            slot.inner.lock().await.screen = Screen::Folder(Folder {
-                share: share("2"),
+            let share = || Arc::new(Share { peer: peer.clone(), name: "Studio".into(), path: "/srv".into(), can_write: false });
+            slot.inner.lock().await.open_screen(Screen::Folder(Folder {
+                share: share(),
                 file: Some(OpenFile { path: "a".into(), size: 6, text: Some("secret".into()) }),
                 ..Default::default()
-            });
+            }));
             drop(lease);
             let view = response(peers_snapshot(dir.into()).await);
             assert_eq!(view["screen"]["file"], json!({"path":"a","size":6,"binary":false}));
-            assert_eq!(peers_folder_file_text(dir.into(), "2".into(), "b".into()).await.unwrap(), None);
-            let error = peers_save_folder_file(dir.into(), "2".into(), "a".into(), "edit".into()).await.unwrap_err();
+            assert_eq!(peers_folder_file_text(dir.into(), "1".into(), "b".into()).await.unwrap(), None);
+            let error = peers_save_folder_file(dir.into(), "1".into(), "a".into(), "edit".into()).await.unwrap_err();
             assert_eq!(error.reason, "Studio shared this folder read only");
-            assert_eq!(peers_folder_file_text(dir.into(), "2".into(), "a".into()).await.unwrap().as_deref(), Some("secret"));
-            let closed = response(peers_close_folder_file(dir.into(), "2".into()).await);
+            assert_eq!(peers_folder_file_text(dir.into(), "1".into(), "a".into()).await.unwrap().as_deref(), Some("secret"));
+            let closed = response(peers_close_folder_file(dir.into(), "1".into()).await);
             assert!(closed["screen"]["file"].is_null());
-            let reopened = response(folder_request(dir.into(), "2".into(), async |_, _, _| {
-                slot.inner.lock().await.screen = Screen::Folder(Folder { share: share("3"), ..Default::default() });
+            let reopened = response(folder_request(dir.into(), "1".into(), async |_, _, _| {
+                slot.inner.lock().await.open_screen(Screen::Folder(Folder { share: share(), ..Default::default() }));
                 Ok(|folder: &mut Folder| folder.path = "stale".into())
             }).await);
-            assert_eq!(reopened["screen"]["id"], "3");
+            assert_eq!(reopened["screen"]["id"], "2");
             assert_eq!(reopened["screen"]["path"], "");
-            let panel = response(peers_close_screen(dir.into(), "3".into()).await);
+            let panel = response(peers_close_screen(dir.into(), "2".into()).await);
             assert_eq!(panel["screen"]["kind"], "panel");
             let stale = "This Peers screen is no longer open";
-            assert_eq!(peers_list_folder(dir.into(), "2".into(), String::new()).await.unwrap_err().reason, stale);
-            assert_eq!(peers_open_folder_file(dir.into(), "2".into(), "a".into()).await.unwrap_err().reason, stale);
+            assert_eq!(peers_list_folder(dir.into(), "1".into(), String::new()).await.unwrap_err().reason, stale);
+            assert_eq!(peers_open_folder_file(dir.into(), "1".into(), "a".into()).await.unwrap_err().reason, stale);
         }).await;
     }
 
     #[tokio::test]
     async fn remote_session_actions_reject_invalid_ids_and_stale_screens() {
-        with_workspace(async |dir| {
-            offline_node(dir).await;
+        with_offline_node(async |dir| {
             let peer = omgui_app_node::test_peer_id().to_string();
             let error = peers_open_remote_session(dir.into(), peer.clone(), String::new()).await.unwrap_err();
             assert_eq!(error.reason, "Invalid remote session id");
@@ -1224,9 +1201,9 @@ mod tests {
 
     #[test]
     fn permissions_match_the_native_form() {
-        assert_eq!(Permission::initial(&Resource::Ssh { host: "h".into() }), Permission::View);
-        assert_eq!(Permission::initial(&Resource::Sandbox), Permission::Drive);
-        assert_eq!(Permission::initial(&Resource::Session { id: "s".into() }), Permission::Fork);
+        assert_eq!(Permission::choices(&Resource::Ssh { host: "h".into() }).0, Permission::View);
+        assert_eq!(Permission::choices(&Resource::Sandbox).0, Permission::Drive);
+        assert_eq!(Permission::choices(&Resource::Session { id: "s".into() }).0, Permission::Fork);
         assert!(Permission::Fork.actions(&Resource::Folder { path: "/".into() }).is_none());
         assert_eq!(Permission::Drive.actions(&Resource::Ssh { host: "h".into() }), Some(&[Action::Read, Action::Write, Action::Exec][..]));
     }
@@ -1235,10 +1212,9 @@ mod tests {
     fn screen_operations_reject_another_or_closed_screen() {
         let mut inner = Inner::default();
         assert!(inner.require_screen("1").is_err());
-        inner.screen = Screen::Folder(Folder {
-            share: Arc::new(Share { id: "2".into(), path: "/srv".into(), ..Default::default() }),
-            ..Default::default()
-        });
+        inner.open_screen(Screen::Folder(Folder::default()));
+        inner.open_screen(Screen::Folder(Folder::default()));
+        assert!(inner.require_screen("02").is_err());
         assert!(inner.require_screen("2").is_ok());
         assert!(inner.require_screen("1").is_err());
         assert!(inner.require_screen("").is_err());
