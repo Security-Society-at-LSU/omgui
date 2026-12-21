@@ -28,6 +28,13 @@ fn claude_native_import_projects_only_confirmed_todo_and_task_results() {
         result("bad-todos", "Todos have been modified successfully.", json!({"newTodos":[{}]}), false),
         call("denied", "TodoWrite", json!({"todos":[]})),
         result("denied", "Todos have been modified successfully.", json!({"newTodos":[]}), true),
+        call("mixed", "Read", json!({"path":"example"})),
+        json!({"type":"user","message":{"content":[
+            {"type":"text","text":"before","annotation":true},
+            {"type":"tool_result","tool_use_id":"mixed","content":[{"type":"text","text":"read","extra":42}]},
+            {"type":"unknown","value":1},
+            {"type":"text","text":"after"}
+        ]}}),
         call("unanswered", "TodoWrite", json!({"todos":[]})),
     ];
     let dir = tempfile::tempdir().unwrap();
@@ -45,6 +52,7 @@ fn claude_native_import_projects_only_confirmed_todo_and_task_results() {
     }).collect();
     assert_eq!(todos, [("Confirmed first", "done"), ("Confirmed second", "pending")]);
 
+    assert_eq!(dom.children_of_kind(root, E::Turn).count(), 2);
     let tasks: Vec<_> = dom.children_of_kind(root, E::Turn)
         .flat_map(|turn| dom.children_of_kind(turn.id, E::Todo)).collect();
     let series = tasks[0].str_attr(attr::TODO_SERIES).unwrap();

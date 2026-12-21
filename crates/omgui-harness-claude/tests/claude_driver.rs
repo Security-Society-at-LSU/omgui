@@ -1,6 +1,6 @@
 use omgui_journal::editor_files::MessageAttachments;
 use futures::FutureExt;
-use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
+use omgui_harness_runtime::{Adapter, HarnessSession, McpApp, SessionConfig};
 use omgui_harness_api::{Answer, DeliveryError, Feature, ModelSelection, Prompt, RecoveredInput, RewindBinding, RewindOutcome, RewindReceipt, SessionEvent, SessionState};
 use omgui_account_api::{McpServerSpec, McpTransport};
 use omgui_base_api::delegation::AccessLevel;
@@ -86,6 +86,39 @@ fn claude() -> ClaudeAdapter {
     ClaudeAdapter::with_executable(FAKE_CLAUDE)
 }
 
+async fn start(config: SessionConfig) -> (Arc<WatchSink>, Box<dyn HarnessSession>) {
+    let sink = Arc::<WatchSink>::default();
+    let session = claude().start(config, sink.clone()).await.unwrap();
+    (sink, session)
+}
+
+async fn fixture() -> (Files, Arc<WatchSink>, Box<dyn HarnessSession>) {
+    let files = Files::new();
+    let (sink, session) = start(files.config(None)).await;
+    (files, sink, session)
+}
+
+async fn send_and_wait(session: &dyn HarnessSession, text: &str) {
+    session.send(prompt(text)).await.unwrap();
+    session.wait_idle().await.unwrap();
+}
+
+async fn assert_resumed_mode(config: SessionConfig, dom: &Dom, mode: &str) {
+    let session = claude().resume(config, dom, sink_from(dom)).await.unwrap();
+    assert_eq!(session.effective_approval_mode().as_deref(), Some(mode));
+    session.shutdown().await.unwrap();
+}
+
+const APP_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn capture_app(session: &dyn HarnessSession) -> Arc<McpApp> {
+    let mut apps = session.mcp_apps().unwrap();
+    session.send(prompt("test mcp app")).await.unwrap();
+    let app = tokio::time::timeout(APP_TIMEOUT, apps.wait_for(|apps| !apps.is_empty())).await.unwrap().unwrap()[0].clone();
+    session.wait_idle().await.unwrap();
+    app
+}
+
 fn prompt(text: &str) -> Prompt {
     Prompt { text: text.into(), by: "alice".into(), ..Default::default() }
 }
@@ -108,9 +141,7 @@ fn sink_from(dom: &Dom) -> Arc<WatchSink> {
 
 #[tokio::test]
 async fn claude_titles_travel_in_both_directions_without_adding_turns() {
-    let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(files.config(None), sink.clone()).await.unwrap();
+    let (files, sink, session) = fixture().await;
 
     session.rename(" App title ".into()).await.unwrap();
     assert_eq!(root_attr(&sink, attr::TITLE).as_deref(), Some("App title"));
@@ -121,8 +152,7 @@ async fn claude_titles_travel_in_both_directions_without_adding_turns() {
     assert_eq!(root_attr(&sink, attr::TITLE).as_deref(), Some("Slash title"));
     assert!(find(&sink.inner.dom(), ElementKind::Turn).is_empty());
 
-    session.send(prompt("native title fixture")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    send_and_wait(&*session, "native title fixture").await;
     assert_eq!(root_attr(&sink, attr::TITLE).as_deref(), Some("Claude title"));
     session.rename("App title before native change".into()).await.unwrap();
     assert_eq!(root_attr(&sink, attr::TITLE).as_deref(), Some("Newer native title"));
@@ -141,14 +171,11 @@ async fn claude_titles_travel_in_both_directions_without_adding_turns() {
 
 #[tokio::test]
 async fn recovered_rename_requires_the_bound_destination_and_distinguishes_denial_from_timeout() {
-    let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(files.config(None), sink.clone()).await.unwrap();
+    let (files, sink, session) = fixture().await;
     let recover = |title: &str| session.deliver_recovered(RecoveredInput::Prompt(prompt(&format!("/rename {title}"))));
     assert!(matches!(recover("Unconfirmed title").await, Err(DeliveryError::Rejected(_))));
     assert!(!files.stdin().iter().any(|frame| frame["request"]["subtype"] == "rename_session"));
-    session.send(prompt("native title fixture")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    send_and_wait(&*session, "native title fixture").await;
     assert!(matches!(recover("Rejected title").await, Err(DeliveryError::Rejected(error)) if error.message == "rename denied"));
     assert!(matches!(recover("Unsupported title").await, Err(DeliveryError::Rejected(error)) if error.code == Errc::Unsupported));
     recover("App title before native change").await.unwrap();
@@ -180,13 +207,12 @@ async fn recovered_rename_requires_the_bound_destination_and_distinguishes_denia
 async fn a_turn_with_approval_and_a_host_tool_runs_end_to_end() {
     let files = Files::new();
     let calls = Calls::default();
-    let sink = Arc::<WatchSink>::default();
     let mut config = files.config(Some(calls.clone()));
     config.mcp_servers.push(McpServerSpec {
         name: HOST_SERVER.into(),
         transport: McpTransport::Http { url: "https://example.test/not-the-host-server".into(), headers: Default::default() },
     });
-    let session = claude().start(config, sink.clone()).await.unwrap();
+    let (sink, session) = start(config).await;
 
     let args = files.args();
     let pair = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
@@ -237,7 +263,6 @@ async fn a_turn_with_approval_and_a_host_tool_runs_end_to_end() {
 #[tokio::test]
 async fn a_loa_server_is_registered_and_its_preapproved_tools_reach_the_launch_args() {
     let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
     let mut config = files.config(None);
     config.mcp_servers.push(McpServerSpec {
         name: "loa".into(),
@@ -247,7 +272,7 @@ async fn a_loa_server_is_registered_and_its_preapproved_tools_reach_the_launch_a
         },
     });
     config.allowed_tools = vec!["mcp__loa__session_info".into(), "mcp__loa__delegate".into()];
-    let session = claude().start(config, sink.clone()).await.unwrap();
+    let (_, session) = start(config).await;
 
     let args = files.args();
     let pair = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
@@ -273,8 +298,7 @@ async fn mcp_sign_in_uses_private_control_frames_and_reconnects() {
     assert!(adapter.capabilities().has(Feature::McpAuth));
     let session = adapter.start(config, sink.clone()).await.unwrap();
     for _ in 0..2 {
-        session.send(prompt("test mcp auth")).await.unwrap();
-        session.wait_idle().await.unwrap();
+        send_and_wait(&*session, "test mcp auth").await;
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(1), notices.recv()).await.unwrap(),
             Some(SessionEvent::McpAuthChanged),
@@ -322,9 +346,7 @@ async fn mcp_sign_in_uses_private_control_frames_and_reconnects() {
 
 #[tokio::test]
 async fn interrupt_model_and_mode_go_through_control_requests() {
-    let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(files.config(None), sink.clone()).await.unwrap();
+    let (files, sink, session) = fixture().await;
     let models = session.models().await.unwrap();
     let listed: Vec<(&str, &str, Vec<&str>)> = models.iter().map(|m| (m.id.as_str(), m.name.as_str(), m.efforts.iter().map(String::as_str).collect())).collect();
     assert_eq!(listed, [("default", "Default (recommended)", vec![]), ("haiku", "Haiku", vec!["low", "medium", "high"])]);
@@ -360,9 +382,8 @@ async fn stop_result_waits_for_ack_before_accepting_the_next_prompt() {
 }
 
 async fn check_stop_order(initial_prompt: &str, release: &str) {
-    let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
-    let session: Arc<dyn HarnessSession> = Arc::from(claude().start(files.config(None), sink.clone()).await.unwrap());
+    let (files, sink, session) = fixture().await;
+    let session: Arc<dyn HarnessSession> = session.into();
     session.send(prompt(initial_prompt)).await.unwrap();
     let stopping = session.clone();
     let mut stopped = tokio::spawn(async move { stopping.interrupt().await });
@@ -390,9 +411,7 @@ async fn check_stop_order(initial_prompt: &str, release: &str) {
 
 #[tokio::test]
 async fn stop_without_a_terminal_closes_the_cli_and_allows_resume() {
-    let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(files.config(None), sink.clone()).await.unwrap();
+    let (files, sink, session) = fixture().await;
     session.send(prompt("hold stop result")).await.unwrap();
     let error = tokio::time::timeout(Duration::from_secs(8), session.interrupt()).await.unwrap().unwrap_err();
     assert_eq!(error.code, Errc::Timeout);
@@ -441,12 +460,9 @@ fn apply_rewind_receipt(sink: &WatchSink, receipt: &RewindReceipt) -> omgui_util
 
 #[tokio::test]
 async fn claude_rewind_pins_native_resume_and_resets_root_to_a_fresh_session() {
-    let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(files.config(None), sink.clone()).await.unwrap();
+    let (files, sink, session) = fixture().await;
     for text in ["rollback fixture first", "rollback fixture second"] {
-        session.send(prompt(text)).await.unwrap();
-        session.wait_idle().await.unwrap();
+        send_and_wait(&*session, text).await;
     }
     let source = sink.inner.dom();
     let users: Vec<_> = source.iter().filter(|node| node.is_user_message()).collect();
@@ -495,13 +511,11 @@ async fn claude_rewind_pins_native_resume_and_resets_root_to_a_fresh_session() {
 async fn claude_records_only_a_correlated_ack_and_keeps_projection_writes_after_the_receipt() {
     for outcome in ["declined", "wrong-target", "lost", "journal-failed"] {
         let files = Files::new();
-        let sink = Arc::<WatchSink>::default();
         let mut config = files.config(None);
         config.env.insert("REWIND_ACK".into(), outcome.into());
-        let session = claude().start(config, sink.clone()).await.unwrap();
+        let (sink, session) = start(config).await;
         for text in ["rollback fixture first", "rollback fixture second"] {
-            session.send(prompt(text)).await.unwrap();
-            session.wait_idle().await.unwrap();
+            send_and_wait(&*session, text).await;
         }
         let dom = sink.inner.dom();
         let selected = dom.iter().filter(|node| node.is_user_message()).nth(1).unwrap();
@@ -538,12 +552,10 @@ async fn unsent_claude_recovery_fork_reopens_at_the_bound_checkpoint_and_keeps_i
     let sink = Arc::<WatchSink>::default();
     let session = adapter.start(configure(&files), sink.clone()).await.unwrap();
     assert!(adapter.verify_rewind_checkpoint(&sink.inner.dom()).is_none());
-    session.send(prompt("rollback fixture first")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    send_and_wait(&*session, "rollback fixture first").await;
     let prefix = sink.inner.dom();
     let checkpoint = adapter.verify_rewind_checkpoint(&prefix).expect("the completed turn has a native cutoff");
-    session.send(prompt("rollback fixture second")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    send_and_wait(&*session, "rollback fixture second").await;
     session.shutdown().await.unwrap();
     let source = root_attr(&sink, attr::NATIVE_ID).unwrap();
     let source_transcript = std::fs::read_to_string(transcripts.join(&source)).unwrap();
@@ -614,8 +626,7 @@ async fn first_claude_recovery_fork_launch_requires_its_own_native_identity() {
     config.env.insert("RECOVERY_TRANSCRIPTS".into(), files.dir.path().display().to_string());
     let sink = Arc::<WatchSink>::default();
     let session = adapter.start(config.clone(), sink.clone()).await.unwrap();
-    session.send(prompt("rollback fixture first")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    send_and_wait(&*session, "rollback fixture first").await;
     session.shutdown().await.unwrap();
     let prefix = sink.inner.dom();
     let source = root_attr(&sink, attr::NATIVE_ID).unwrap();
@@ -659,15 +670,11 @@ async fn first_claude_recovery_fork_launch_requires_its_own_native_identity() {
 
 #[tokio::test]
 async fn claude_rewind_audits_only_retained_history_and_does_not_replay_an_interrupted_turn() {
-    let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(files.config(None), sink.clone()).await.unwrap();
-    session.send(prompt("rollback fixture first")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    let (files, sink, session) = fixture().await;
+    send_and_wait(&*session, "rollback fixture first").await;
     session.send(prompt("rollback fixture hang")).await.unwrap();
     session.interrupt().await.unwrap();
-    session.send(prompt("rollback fixture target")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    send_and_wait(&*session, "rollback fixture target").await;
     let dom = sink.inner.dom();
     let turns = find(&dom, ElementKind::Turn);
     assert_eq!(turns[1].str_attr(attr::STATUS), Some("cancelled"));
@@ -719,11 +726,8 @@ async fn claude_rewind_audits_only_retained_history_and_does_not_replay_an_inter
 
 #[tokio::test]
 async fn crashes_and_missing_executables_fail_cleanly() {
-    let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(files.config(None), sink.clone()).await.unwrap();
-    session.send(prompt("die now")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    let (files, sink, session) = fixture().await;
+    send_and_wait(&*session, "die now").await;
     assert_eq!(session.state(), SessionState::Closed);
     assert_eq!(sink.inner.with_dom(|dom| status_of(dom, ElementKind::Turn)).as_deref(), Some("error"));
     assert_eq!(session.send(prompt("again")).await.unwrap_err().code, Errc::Closed);
@@ -740,6 +744,8 @@ async fn startup_errors_are_specific_and_exclude_claude_output() {
         ("root", Errc::PermissionDenied, "regular user"),
         ("exit", Errc::Closed, "23"),
         ("control-error", Errc::Rejected, "claude doctor"),
+        #[cfg(unix)]
+        ("signal", Errc::Closed, "signal"),
     ];
     for (kind, code, guidance) in rows {
         let files = Files::new();
@@ -750,19 +756,8 @@ async fn startup_errors_are_specific_and_exclude_claude_output() {
         assert!(error.message.contains(guidance), "{kind}: {error}");
         assert!(!error.message.contains("private-startup-value"), "{kind}: {error}");
     }
-    #[cfg(unix)]
-    {
-        let files = Files::new();
-        let mut config = files.config(None);
-        config.env.insert("STARTUP_KIND".into(), "signal".into());
-        let error = claude().start(config, Arc::<WatchSink>::default()).await.err().unwrap();
-        assert_eq!(error.code, Errc::Closed);
-        assert!(error.message.contains("signal"), "{error}");
-    }
 
-    let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(files.config(None), sink.clone()).await.unwrap();
+    let (files, sink, session) = fixture().await;
     session.send(prompt("hang please")).await.unwrap();
     sink.until("native session id", |dom| dom.root().unwrap().str_attr(attr::NATIVE_ID).is_some()).await;
     session.shutdown().await.unwrap();
@@ -777,8 +772,7 @@ async fn startup_errors_are_specific_and_exclude_claude_output() {
 #[tokio::test]
 async fn resume_and_fork_pass_the_native_session_to_the_cli() {
     let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(files.config(Some(Calls::default())), sink.clone()).await.unwrap();
+    let (sink, session) = start(files.config(Some(Calls::default()))).await;
     session.send(prompt("use the tool")).await.unwrap();
     sink.until("the approval", |dom| status_of(dom, ElementKind::Decision).as_deref() == Some("waiting")).await;
     session.shutdown().await.unwrap();
@@ -824,8 +818,7 @@ async fn ordinary_fork_reopens_before_its_first_native_receipt() {
     config.env.insert("RECOVERY_TRANSCRIPTS".into(), transcripts.path().display().to_string());
     let source = library.create(&config.session_id).unwrap();
     let session = adapter.start(config.clone(), source.writer.clone()).await.unwrap();
-    session.send(prompt("rollback fixture first")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    send_and_wait(&*session, "rollback fixture first").await;
     session.shutdown().await.unwrap();
     let original = source.writer.with_dom(Dom::clone);
     let native = original.root().unwrap().str_attr(attr::NATIVE_ID).unwrap();
@@ -928,10 +921,8 @@ async fn gateway_version_requirement_names_the_endpoint_during_startup_and_turns
         assert!(!error.message.contains(hidden));
     }
 
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(config, sink.clone()).await.unwrap();
-    session.send(prompt("reject version")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    let (sink, session) = start(config).await;
+    send_and_wait(&*session, "reject version").await;
     let dom = sink.inner.dom();
     assert_eq!(status_of(&dom, ElementKind::Turn).as_deref(), Some("error"));
     let warnings: Vec<_> = find(&dom, ElementKind::Message).into_iter().filter(|node| node.str_attr(attr::KIND) == Some("warning")).collect();
@@ -949,9 +940,7 @@ async fn gateway_version_requirement_names_the_endpoint_during_startup_and_turns
 #[tokio::test]
 async fn resume_audits_native_history_without_rewriting_it_or_replaying_a_failed_request() {
     const SESSION: &str = "11111111-2222-4333-8444-555555555555";
-    let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(files.config(None), sink.clone()).await.unwrap();
+    let (files, sink, session) = fixture().await;
     session.send(prompt("use the tool")).await.unwrap();
     sink.until("the approval", |dom| status_of(dom, ElementKind::Decision).as_deref() == Some("waiting")).await;
     session.shutdown().await.unwrap();
@@ -990,7 +979,7 @@ async fn resume_audits_native_history_without_rewriting_it_or_replaying_a_failed
             transcript.push('\n');
         }
         std::fs::write(&path, &transcript).unwrap();
-        let resumed_sink = Arc::new(WatchSink { inner: MemorySink::from_dom(dom.clone()), ..WatchSink::default() });
+        let resumed_sink = sink_from(&dom);
         let resumed = claude().resume(config.clone(), &dom, resumed_sink.clone()).await.unwrap();
         assert!(files.args().contains(&format!("--resume={SESSION}")));
         assert_eq!(
@@ -1018,9 +1007,7 @@ async fn resume_audits_native_history_without_rewriting_it_or_replaying_a_failed
 
 #[tokio::test]
 async fn explicit_claude_steer_leaves_the_current_tool_in_the_turn() {
-    let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(files.config(None), sink.clone()).await.unwrap();
+    let (files, sink, session) = fixture().await;
     session.send(prompt("begin active steer fixture")).await.unwrap();
     sink.until("foreground agent", |dom| find(dom, ElementKind::Job).iter().any(|node| node.str_attr(attr::STATUS) == Some("running"))).await;
     let turn = find(&sink.inner.dom(), ElementKind::Turn)[0].id;
@@ -1041,9 +1028,7 @@ async fn explicit_claude_steer_leaves_the_current_tool_in_the_turn() {
 
 #[tokio::test]
 async fn claude_steer_detaches_only_the_foreground_agent_and_survives_the_previous_result() {
-    let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(files.config(None), sink.clone()).await.unwrap();
+    let (files, sink, session) = fixture().await;
     session.send(prompt("start steer fixture")).await.unwrap();
     sink.until("foreground tasks", |dom| find(dom, ElementKind::Job).len() == 2).await;
     assert_eq!(session.state(), SessionState::Running);
@@ -1087,9 +1072,7 @@ async fn claude_steer_detaches_only_the_foreground_agent_and_survives_the_previo
 
 #[tokio::test]
 async fn result_before_queue_ack_preserves_the_next_command_and_concurrent_sends() {
-    let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(files.config(None), sink.clone()).await.unwrap();
+    let (files, sink, session) = fixture().await;
     session.send(prompt("open queue boundary")).await.unwrap();
     session.send(prompt("hold queued command")).await.unwrap();
     sink.until("old result arrived before the queue started", |dom| status_of(dom, ElementKind::Turn).as_deref() == Some("done")).await;
@@ -1120,9 +1103,7 @@ async fn result_before_queue_ack_preserves_the_next_command_and_concurrent_sends
 
 #[tokio::test]
 async fn stop_during_silent_queue_drain_closes_the_child_with_delivery_unconfirmed() {
-    let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(files.config(None), sink.clone()).await.unwrap();
+    let (_files, sink, session) = fixture().await;
     session.send(prompt("open queue boundary")).await.unwrap();
     session.send(prompt("hold queued command")).await.unwrap();
     sink.until("parent completed", |dom| status_of(dom, ElementKind::Turn).as_deref() == Some("done")).await;
@@ -1138,11 +1119,8 @@ async fn stop_during_silent_queue_drain_closes_the_child_with_delivery_unconfirm
 
 #[tokio::test]
 async fn a_resumed_agent_ignores_delayed_terminals_and_confirms_its_own_completion_or_stop() {
-    let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(files.config(None), sink.clone()).await.unwrap();
-    session.send(prompt("resume agent fixture")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    let (_files, sink, session) = fixture().await;
+    send_and_wait(&*session, "resume agent fixture").await;
     let statuses = || sink.inner.with_dom(|dom| find(dom, ElementKind::Job).into_iter()
         .filter(|job| job.str_attr(attr::ID) == Some("agent-other"))
         .map(|job| job.str_attr(attr::STATUS).unwrap().to_owned()).collect::<Vec<_>>());
@@ -1163,7 +1141,6 @@ async fn shell_tail_streams_live_text_and_drains_the_last_line() {
     use std::os::unix::fs::MetadataExt;
 
     let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
     let mut config = files.config(None);
     let temp = files.dir.path().join("native-temp");
     let uid = files.dir.path().metadata().unwrap().uid();
@@ -1173,7 +1150,7 @@ async fn shell_tail_streams_live_text_and_drains_the_last_line() {
     std::fs::write(&output, "first line\n").unwrap();
     config.env.insert("CLAUDE_CODE_TMPDIR".into(), temp.to_string_lossy().into_owned());
     config.env.insert("SHELL_TASK_OUTPUT".into(), output.to_string_lossy().into_owned());
-    let session = claude().start(config, sink.clone()).await.unwrap();
+    let (sink, session) = start(config).await;
     session.send(prompt("start shell fixture")).await.unwrap();
     sink.until("live shell output", |dom| find(dom, ElementKind::Job).iter().any(|node| node.text == "first line\n")).await;
     session.wait_idle().await.unwrap();
@@ -1189,7 +1166,6 @@ async fn workflow_members_open_read_only_transcripts_and_coordinator_stop_is_con
     use omgui_harness_api::Feature;
 
     let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
     let mut config = files.config(None);
     config.env.insert("CLAUDE_CONFIG_DIR".into(), "claude-config".into());
     let subagents = config.cwd.join("claude-config/projects/hashed-project/11111111-2222-4333-8444-555555555555/subagents");
@@ -1206,9 +1182,8 @@ async fn workflow_members_open_read_only_transcripts_and_coordinator_stop_is_con
 
     assert!(claude().capabilities().has(Feature::SubagentTranscripts));
     assert!(!claude().capabilities().has(Feature::SubagentMessages));
-    let session = claude().start(config.clone(), sink.clone()).await.unwrap();
-    session.send(prompt("test workflow")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    let (sink, session) = start(config.clone()).await;
+    send_and_wait(&*session, "test workflow").await;
     let job_status = |id: &str| sink.inner.with_dom(|dom| {
         find(dom, ElementKind::Job).into_iter().find(|job| job.str_attr(attr::ID) == Some(id)).and_then(|job| job.str_attr(attr::STATUS)).map(str::to_owned)
     });
@@ -1257,9 +1232,7 @@ async fn effort_and_fast_mode_update_on_the_same_claude_process() {
 
     assert!(claude().capabilities().has(Feature::FastMode));
     assert!(!claude().capabilities().has(Feature::SessionOptions));
-    let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(files.config(None), sink.clone()).await.unwrap();
+    let (files, sink, session) = fixture().await;
     session.set_mode(SessionMode::Plan).await.unwrap();
     session.rename("App title before native change".into()).await.unwrap();
     session.set_effort("medium".into()).await.unwrap();
@@ -1289,8 +1262,7 @@ async fn native_effort_tracks_the_model_and_remains_inherited_after_reopening() 
     let files = Files::new();
     let mut config = files.config(None);
     config.env.insert("FAKE_NATIVE_EFFORT".into(), "medium".into());
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(config.clone(), sink.clone()).await.unwrap();
+    let (sink, session) = start(config.clone()).await;
     assert_eq!(root_attr(&sink, attr::EFFORT).as_deref(), Some("medium"));
     session.set_model(ModelSelection { model: "low-effort".into(), role: None }).await.unwrap();
     assert_eq!(root_attr(&sink, attr::EFFORT).as_deref(), Some("low"));
@@ -1310,8 +1282,7 @@ async fn native_effort_tracks_the_model_and_remains_inherited_after_reopening() 
 async fn acknowledged_effort_survives_reopening_before_the_first_turn() {
     let files = Files::new();
     let config = files.config(None);
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(config.clone(), sink.clone()).await.unwrap();
+    let (sink, session) = start(config.clone()).await;
     session.set_effort("high".into()).await.unwrap();
     assert_eq!(root_attr(&sink, attr::EFFORT).as_deref(), Some("medium"));
     session.set_model(ModelSelection { model: "no-effort".into(), role: None }).await.unwrap();
@@ -1346,8 +1317,7 @@ async fn permission_modes_follow_claude_startup_and_runtime_policy() {
         let files = Files::new();
         let mut config = files.config(None);
         config.approval_mode = Some(mode.into());
-        let sink = Arc::<WatchSink>::default();
-        let session = claude().start(config, sink.clone()).await.unwrap();
+        let (sink, session) = start(config).await;
         assert_eq!(root_attr(&sink, NATIVE_MODE).as_deref(), Some(mode));
         assert_eq!(session.delegation_approval_mode().as_deref(), Some(mode));
         assert!(files.args().windows(2).any(|pair| pair[0] == "--permission-mode" && pair[1] == mode));
@@ -1363,8 +1333,7 @@ async fn permission_modes_follow_claude_startup_and_runtime_policy() {
         let mut config = files.config(None);
         config.approval_mode = Some("auto".into());
         config.env.insert("FAKE_CLAUDE_POLICY_SOURCE".into(), source.into());
-        let sink = Arc::<WatchSink>::default();
-        let session = claude().start(config, sink.clone()).await.unwrap();
+        let (sink, session) = start(config).await;
         assert_eq!(root_attr(&sink, NATIVE_MODE).as_deref(), Some("default"));
         assert_eq!(session.delegation_approval_mode().as_deref(), Some("default"));
         let frames = files.stdin();
@@ -1379,8 +1348,7 @@ async fn permission_modes_follow_claude_startup_and_runtime_policy() {
     config.approval_mode = Some("bypassPermissions".into());
     config.mode = Some(SessionMode::Plan);
     config.env.insert("FAKE_CLAUDE_POLICY_SOURCE".into(), "policySettings".into());
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(config, sink.clone()).await.unwrap();
+    let (sink, session) = start(config).await;
     assert_eq!(root_attr(&sink, NATIVE_MODE).as_deref(), Some("plan"));
     assert_eq!(session.delegation_approval_mode().as_deref(), Some("plan"));
     assert!(files.args().contains(&"--allow-dangerously-skip-permissions".to_owned()));
@@ -1412,8 +1380,7 @@ async fn claude_reports_can_only_lower_the_explicit_caller_mode() {
         config.env.insert("FAKE_CLAUDE_UPDATE_MODE".into(), update.into());
         let session = claude().start(config, Arc::<WatchSink>::default()).await.unwrap();
         assert_eq!(session.delegation_approval_mode().as_deref(), expected);
-        session.send(prompt("native permission change")).await.unwrap();
-        session.wait_idle().await.unwrap();
+        send_and_wait(&*session, "native permission change").await;
         assert_eq!(session.effective_approval_mode().as_deref(), Some(update));
         assert_eq!(session.delegation_approval_mode().as_deref(), expected);
         session.shutdown().await.unwrap();
@@ -1430,8 +1397,7 @@ async fn managed_bypass_disable_overrides_even_a_contradictory_init() {
         config.env.insert("FAKE_CLAUDE_INIT_MODE".into(), reported.into());
         config.env.insert("FAKE_CLAUDE_UPDATE_MODE".into(), "bypassPermissions".into());
         let session = claude().start(config, Arc::<WatchSink>::default()).await.unwrap();
-        session.send(prompt("native permission change")).await.unwrap();
-        session.wait_idle().await.unwrap();
+        send_and_wait(&*session, "native permission change").await;
         assert_eq!(session.delegation_approval_mode().as_deref(), expected);
         session.shutdown().await.unwrap();
     }
@@ -1443,13 +1409,10 @@ async fn a_native_plan_stays_locked_until_an_acknowledged_host_switch() {
     let mut config = files.config(None);
     config.approval_mode = Some("bypassPermissions".into());
     config.env.insert("FAKE_CLAUDE_UPDATE_MODE".into(), "plan".into());
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(config, sink.clone()).await.unwrap();
-    session.send(prompt("native permission change")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    let (sink, session) = start(config).await;
+    send_and_wait(&*session, "native permission change").await;
     assert_eq!(session.delegation_approval_mode().as_deref(), Some("plan"));
-    session.send(prompt("permission notifications fixture")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    send_and_wait(&*session, "permission notifications fixture").await;
     assert_eq!(session.effective_approval_mode().as_deref(), Some("default"));
     assert_eq!(session.delegation_approval_mode().as_deref(), Some("plan"));
     assert_eq!(claude().saved_approval_mode(&sink.inner.dom(), Some("bypassPermissions"), None), Some("plan"));
@@ -1464,10 +1427,8 @@ async fn fork_and_resume_scope_native_plan_changes_to_the_host_selection() {
     let mut config = files.config(None);
     config.approval_mode = Some("plan".into());
     config.approval_selection = Some("selected-plan".into());
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(config.clone(), sink.clone()).await.unwrap();
-    session.send(prompt("rollback fixture first")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    let (sink, session) = start(config.clone()).await;
+    send_and_wait(&*session, "rollback fixture first").await;
     let root = sink.inner.dom().root().unwrap().id;
     let writer = DomWriter::new(&*sink);
     writer.set(root, attr::MODE, SessionMode::Normal).unwrap();
@@ -1480,36 +1441,26 @@ async fn fork_and_resume_scope_native_plan_changes_to_the_host_selection() {
     let mut edited = config.clone();
     edited.approval_mode = Some("dontAsk".into());
     assert_eq!(claude().saved_approval_mode(&dom, Some("dontAsk"), edited.approval_selection.as_deref()), None);
-    let resumed = claude().resume(edited, &dom, sink_from(&dom)).await.unwrap();
-    assert_eq!(resumed.effective_approval_mode().as_deref(), Some("dontAsk"));
-    resumed.shutdown().await.unwrap();
+    assert_resumed_mode(edited, &dom, "dontAsk").await;
 
     session.set_mode(SessionMode::Normal).await.unwrap();
     session.shutdown().await.unwrap();
     writer.set(root, attr::MODE, SessionMode::Plan).unwrap();
     let dom = sink.inner.dom();
-    let resumed = claude().resume(config.clone(), &dom, sink_from(&dom)).await.unwrap();
-    assert_eq!(resumed.effective_approval_mode().as_deref(), Some("default"));
-    resumed.shutdown().await.unwrap();
+    assert_resumed_mode(config.clone(), &dom, "default").await;
 
     config.approval_selection = Some("reselected-plan".into());
-    let resumed = claude().resume(config.clone(), &dom, sink_from(&dom)).await.unwrap();
-    assert_eq!(resumed.effective_approval_mode().as_deref(), Some("plan"));
-    resumed.shutdown().await.unwrap();
+    assert_resumed_mode(config.clone(), &dom, "plan").await;
 
     writer.clear(root, "x-omgui-host-claude-launch-permission").unwrap();
     writer.set(root, "x-omgui-host-claude-approval-selection", "reselected-plan").unwrap();
     config.approval_mode = Some("dontAsk".into());
     let legacy = sink.inner.dom();
-    let resumed = claude().resume(config.clone(), &legacy, sink_from(&legacy)).await.unwrap();
-    assert_eq!(resumed.effective_approval_mode().as_deref(), Some("dontAsk"));
-    resumed.shutdown().await.unwrap();
+    assert_resumed_mode(config.clone(), &legacy, "dontAsk").await;
 
     config.approval_mode = None;
     config.approval_selection = None;
-    let resumed = claude().resume(config, &legacy, sink_from(&legacy)).await.unwrap();
-    assert_eq!(resumed.effective_approval_mode().as_deref(), Some("plan"));
-    resumed.shutdown().await.unwrap();
+    assert_resumed_mode(config, &legacy, "plan").await;
 }
 
 #[tokio::test]
@@ -1518,10 +1469,8 @@ async fn a_native_plan_survives_fork_until_a_new_host_access_choice() {
     let mut config = files.config(None);
     config.approval_mode = Some("acceptEdits".into());
     config.approval_selection = Some("first".into());
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(config.clone(), sink.clone()).await.unwrap();
-    session.send(prompt("rollback fixture first")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    let (sink, session) = start(config.clone()).await;
+    send_and_wait(&*session, "rollback fixture first").await;
     session.set_mode(SessionMode::Plan).await.unwrap();
     session.shutdown().await.unwrap();
     let dom = sink.inner.dom();
@@ -1531,9 +1480,7 @@ async fn a_native_plan_survives_fork_until_a_new_host_access_choice() {
     fork.shutdown().await.unwrap();
     config.approval_mode = Some("dontAsk".into());
     config.approval_selection = Some("next".into());
-    let resumed = claude().resume(config, &dom, sink_from(&dom)).await.unwrap();
-    assert_eq!(resumed.effective_approval_mode().as_deref(), Some("dontAsk"));
-    resumed.shutdown().await.unwrap();
+    assert_resumed_mode(config, &dom, "dontAsk").await;
 }
 
 #[tokio::test]
@@ -1542,11 +1489,9 @@ async fn effective_permission_ignores_unrelated_events_and_preserves_native_chan
     let files = Files::new();
     let mut config = files.config(None);
     config.env.insert("FAKE_CLAUDE_COMPETING_PERMISSION".into(), "yes".into());
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(config, sink.clone()).await.unwrap();
+    let (sink, session) = start(config).await;
 
-    session.send(prompt("permission notifications fixture")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    send_and_wait(&*session, "permission notifications fixture").await;
     assert_eq!(root_attr(&sink, attr::NATIVE_ID).as_deref(), Some("cc-fake"));
     assert_eq!(root_attr(&sink, NATIVE_MODE).as_deref(), Some("default"));
 
@@ -1566,8 +1511,7 @@ async fn removal_warning_waits_for_an_answer_in_effective_default_mode() {
         if managed_fallback {
             config.env.insert("FAKE_CLAUDE_POLICY_SOURCE".into(), "policySettings".into());
         }
-        let sink = Arc::<WatchSink>::default();
-        let session = claude().start(config, sink.clone()).await.unwrap();
+        let (sink, session) = start(config).await;
         assert_eq!(session.effective_approval_mode().as_deref(), Some("default"));
         session.send(prompt("request unsafe removal")).await.unwrap();
         sink.until("native removal approval", |dom| status_of(dom, ElementKind::Decision).as_deref() == Some("waiting")).await;
@@ -1587,11 +1531,9 @@ async fn permission_denials_protect_bypass_and_restore_plan_mode() {
     let files = Files::new();
     let mut config = files.config(None);
     config.approval_mode = Some("bypassPermissions".into());
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(config, sink.clone()).await.unwrap();
+    let (sink, session) = start(config).await;
     assert!(files.args().windows(2).any(|pair| pair[0] == "--disallowedTools" && pair[1] == "WebFetch"));
-    session.send(prompt("request unsafe removal")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    send_and_wait(&*session, "request unsafe removal").await;
     assert!(sink.inner.with_dom(|dom| find(dom, ElementKind::Decision).is_empty()));
     let stdin = files.stdin();
     let reply = &stdin.iter().find(|frame| frame["response"]["request_id"] == "rm-1").unwrap()["response"]["response"];
@@ -1621,8 +1563,7 @@ async fn allowing_exit_plan_tracks_the_effective_and_saved_permission() {
         if expected == "acceptEdits" {
             config.env.insert("FAKE_CLAUDE_PLAN_EXIT_STATUS".into(), "yes".into());
         }
-        let sink = Arc::<WatchSink>::default();
-        let session = claude().start(config, sink.clone()).await.unwrap();
+        let (sink, session) = start(config).await;
         assert_eq!(session.effective_approval_mode().as_deref(), Some("plan"));
         session.send(prompt("review the plan")).await.unwrap();
         sink.until("the plan approval and native status", |dom| {
@@ -1651,8 +1592,7 @@ async fn only_a_foreground_plan_approval_can_restore_the_previous_caller_ceiling
         let mut config = files.config(None);
         config.approval_mode = Some("acceptEdits".into());
         config.env.insert("FAKE_CLAUDE_PLAN_EXIT_STATUS".into(), "yes".into());
-        let sink = Arc::<WatchSink>::default();
-        let session = claude().start(config, sink.clone()).await.unwrap();
+        let (sink, session) = start(config).await;
         session.set_mode(SessionMode::Plan).await.unwrap();
         session.send(prompt(text)).await.unwrap();
         sink.until("waiting on plan", |dom| {
@@ -1670,12 +1610,9 @@ async fn only_a_foreground_plan_approval_can_restore_the_previous_caller_ceiling
 
 #[tokio::test]
 async fn offline_title_requires_the_expected_native_id_and_yields_to_newer_native_updates() {
-    let files = Files::new();
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(files.config(None), sink.clone()).await.unwrap();
+    let (files, sink, session) = fixture().await;
     assert!(session.restore_offline_title("cc-fake", "Offline title").await.is_err());
-    session.send(prompt("native title fixture")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    send_and_wait(&*session, "native title fixture").await;
     assert!(session.restore_offline_title("another-session", "Offline title").await.is_err());
     session.restore_offline_title("cc-fake", "Offline title").await.unwrap();
     assert_eq!(root_attr(&sink, attr::TITLE).as_deref(), Some("Claude title"));
@@ -1687,16 +1624,12 @@ async fn offline_title_requires_the_expected_native_id_and_yields_to_newer_nativ
 async fn mcp_apps_capture_trusted_resources_and_run_only_permitted_direct_calls() {
     for (direct_call, rules, permitted) in [(true, "[]", true), (false, "[]", false), (true, r#"[{"behavior":"deny","rule":"mcp__alias__*"}]"#, false)] {
         let files = Files::new();
-        let sink = Arc::<WatchSink>::default();
         let mut config = files.config(None);
         config.env.insert("APP_TEST".into(), "yes".into());
         if !direct_call { config.env.insert("APP_CAPTURE_ONLY".into(), "yes".into()); }
         config.env.insert("APP_RULES".into(), rules.into());
-        let session = claude().start(config, sink.clone()).await.unwrap();
-        let mut apps = session.mcp_apps().unwrap();
-        session.send(prompt("test mcp app")).await.unwrap();
-        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), apps.wait_for(|apps| !apps.is_empty())).await.unwrap().unwrap()[0].clone();
-        session.wait_idle().await.unwrap();
+        let (sink, session) = start(config).await;
+        let snapshot = capture_app(&*session).await;
         assert_eq!(snapshot.server_tools, direct_call);
         assert_eq!(snapshot.uri, "ui://example/weather");
         assert_eq!(snapshot.html, "<b>Forecast</b>");
@@ -1736,17 +1669,12 @@ async fn mcp_apps_capture_trusted_resources_and_run_only_permitted_direct_calls(
 async fn mcp_apps_native_permission_stays_out_of_the_model_turn() {
     for (native, answer) in [("ask", Some(true)), ("ask", Some(false)), ("deny", None)] {
         let files = Files::new();
-        let sink = Arc::<WatchSink>::default();
         let mut config = files.config(None);
         config.env.insert("APP_TEST".into(), "yes".into());
         config.env.insert("APP_NATIVE".into(), native.into());
-        let session = claude().start(config, sink.clone()).await.unwrap();
-        let mut apps = session.mcp_apps().unwrap();
+        let (sink, session) = start(config).await;
         let mut permission = session.mcp_app_permission().unwrap();
-        let limit = std::time::Duration::from_secs(5);
-        session.send(prompt("test mcp app")).await.unwrap();
-        let result = tokio::time::timeout(limit, apps.wait_for(|apps| !apps.is_empty())).await.unwrap().unwrap()[0].result;
-        session.wait_idle().await.unwrap();
+        let result = capture_app(&*session).await.result;
         let call = session.call_mcp_app_tool(1, result, "refresh.weather", json!({"region": "TX"}));
         let approval = async {
             if let Some(allow) = answer {
@@ -1759,7 +1687,7 @@ async fn mcp_apps_native_permission_stays_out_of_the_model_turn() {
                 session.answer_mcp_app_permission(1, result, &ask.request_id, allow).unwrap();
             }
         };
-        let (out, ()) = tokio::time::timeout(limit, async { tokio::join!(call, approval) }).await.unwrap();
+        let (out, ()) = tokio::time::timeout(APP_TIMEOUT, async { tokio::join!(call, approval) }).await.unwrap();
         assert_eq!(out.is_ok(), answer == Some(true));
         assert!(permission.borrow().is_none());
         let dom = sink.inner.dom();
@@ -1787,16 +1715,12 @@ async fn detached_mcp_call_keeps_the_session_busy_until_claude_replies() {
         config.env.insert("APP_TEST".into(), "yes".into());
         config.env.insert("APP_NATIVE".into(), "ask".into());
         let session = claude().start(config, Arc::<WatchSink>::default()).await.unwrap();
-        let mut apps = session.mcp_apps().unwrap();
         let mut permission = session.mcp_app_permission().unwrap();
-        session.send(prompt("test mcp app")).await.unwrap();
-        let limit = Duration::from_secs(5);
-        let result = tokio::time::timeout(limit, apps.wait_for(|v| !v.is_empty())).await.unwrap().unwrap()[0].result;
-        session.wait_idle().await.unwrap();
+        let result = capture_app(&*session).await.result;
         let mut call = session.call_mcp_app_tool(1, result, "refresh.weather", json!({}));
         let ask = tokio::select! {
             out = &mut call => panic!("completed before permission: {out:?}"),
-            ask = tokio::time::timeout(limit, permission.wait_for(Option::is_some)) => ask.unwrap().unwrap().as_ref().unwrap().clone(),
+            ask = tokio::time::timeout(APP_TIMEOUT, permission.wait_for(Option::is_some)) => ask.unwrap().unwrap().as_ref().unwrap().clone(),
         };
         assert_eq!(ask.request_id, "app-permission");
         assert!(session.answer_mcp_app_permission(2, result, &ask.request_id, true).is_err());
@@ -1814,7 +1738,7 @@ async fn detached_mcp_call_keeps_the_session_busy_until_claude_replies() {
         assert_eq!(session.send(prompt("next after stop")).await.unwrap_err().code, Errc::Busy);
         assert_eq!(session.set_mode(SessionMode::Plan).await.unwrap_err().code, Errc::Busy);
         std::fs::write(release, "").unwrap();
-        tokio::time::timeout(limit, async {
+        tokio::time::timeout(APP_TIMEOUT, async {
             loop {
                 match session.send(prompt("next after stop")).await {
                     Ok(()) => break,
@@ -1841,18 +1765,13 @@ async fn a_silent_dispatched_app_call_closes_the_cli_and_resumes_without_replay(
         config.env.insert("APP_RULES".into(), "[]".into());
         config.env.insert("APP_SILENT".into(), "yes".into());
         if close_view { config.env.insert("APP_NATIVE".into(), "ask".into()); }
-        let sink = Arc::<WatchSink>::default();
-        let session = claude().start(config, sink.clone()).await.unwrap();
-        let mut apps = session.mcp_apps().unwrap();
-        session.send(prompt("test mcp app")).await.unwrap();
-        let limit = Duration::from_secs(5);
-        let result = tokio::time::timeout(limit, apps.wait_for(|v| !v.is_empty())).await.unwrap().unwrap()[0].result;
-        session.wait_idle().await.unwrap();
+        let (sink, session) = start(config).await;
+        let result = capture_app(&*session).await.result;
         let mut call = session.call_mcp_app_tool(1, result, "refresh.weather", json!({}));
         tokio::select! {
             out = &mut call => panic!("silent call returned early: {out:?}"),
             () = async {
-                tokio::time::timeout(limit, async {
+                tokio::time::timeout(APP_TIMEOUT, async {
                     while !files.stdin().iter().any(|f| f["request"]["subtype"] == "mcp_call") {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
@@ -1880,7 +1799,7 @@ async fn a_silent_dispatched_app_call_closes_the_cli_and_resumes_without_replay(
         assert!(files.args().iter().any(|arg| arg == "--resume=cc-fake"));
         assert!(resumed.mcp_apps().unwrap().borrow().is_empty());
         resumed.send(prompt("next after stop")).await.unwrap();
-        tokio::time::timeout(limit, resumed.wait_idle()).await.unwrap().unwrap();
+        tokio::time::timeout(APP_TIMEOUT, resumed.wait_idle()).await.unwrap().unwrap();
         resumed.shutdown().await.unwrap();
         let frames = files.stdin();
         assert!(!frames.iter().any(|f| f["message"]["content"] == "too soon"));
@@ -2001,8 +1920,7 @@ async fn delegated_claude_reapplies_the_grant_on_start_resume_and_fork() {
         let writer = DomWriter::new(&sink.inner);
         writer.set(root, attr::PARENT_SESSION, "delegating-session").unwrap();
         writer.set(root, attr::DELEGATED_ACCESS, level.as_str()).unwrap();
-        session.send(prompt("settle fixture")).await.unwrap();
-        session.wait_idle().await.unwrap();
+        send_and_wait(&*session, "settle fixture").await;
         session.shutdown().await.unwrap();
         let dom = sink.inner.dom();
         let native = dom.root().unwrap().str_attr(attr::NATIVE_ID).unwrap();
@@ -2045,8 +1963,7 @@ async fn delegated_claude_approvals_are_one_shot_and_self_escalation_is_refused(
     let sink = Arc::<WatchSink>::default();
     let session = adapter.start(config, sink.clone()).await.unwrap();
     assert_eq!(session.set_mode(SessionMode::Normal).await.unwrap_err().code, Errc::PermissionDenied);
-    session.send(prompt("self-escalation probe")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    send_and_wait(&*session, "self-escalation probe").await;
     assert!(sink.inner.with_dom(|dom| find(dom, ElementKind::Decision).is_empty()));
     let frames = files.stdin();
     assert!(frames.iter().all(|frame| frame["request"]["subtype"] != "set_permission_mode"));

@@ -94,9 +94,15 @@ enum LaunchRecovery {
     PreserveLineage,
 }
 
+type Retry = Box<(StartupRetry, Mapper, SessionConfig)>;
+
 impl StartupRetry {
-    fn prepare(self, mapper: &Mapper) -> (Self, Mapper) {
-        (self, mapper.for_retry(self))
+    fn prepare(self, shared: &Shared) -> Option<Retry> {
+        let config = &shared.config;
+        (config.delegated_access.is_none() && !config.mcp_servers.is_empty()).then(|| {
+            let mapper = shared.mapper.locked().for_retry(self);
+            Box::new((self, mapper, config.clone()))
+        })
     }
 }
 
@@ -114,17 +120,16 @@ impl ClaudeAdapter {
         omgui_backend::target::prepare(&mut config, &self.executable, HARNESS, target::native).await?;
         if let Some(grant) = config.delegated_access { target::prepare(&mut config, grant)?; }
         mapper.restore_effort(&mut config);
-        let retry_config = (config.delegated_access.is_none() && !config.mcp_servers.is_empty()).then(|| config.clone());
         let (error, retry) = match self.launch_once(config, mapper, resume, false).await {
             Ok(session) => return Ok(session),
             Err(error) => error,
         };
-        let Some(config) = retry_config else { return Err(error) };
-        let (mapper, resume, legacy) = match retry.map(|retry| *retry) {
-            Some((StartupRetry::FreshSession, mapper)) if matches!(recovery, LaunchRecovery::AllowFreshSession) => (mapper, &[][..], false),
-            Some((StartupRetry::FreshSession, _)) => return Err(error),
-            Some((StartupRetry::LegacyMcp, mapper)) => (mapper, resume, true),
-            None => return Err(error),
+        let Some(retry) = retry else { return Err(error) };
+        let (reason, mapper, config) = *retry;
+        let (resume, legacy) = match reason {
+            StartupRetry::FreshSession if matches!(recovery, LaunchRecovery::AllowFreshSession) => (&[][..], false),
+            StartupRetry::FreshSession => return Err(error),
+            StartupRetry::LegacyMcp => (resume, true),
         };
         let confirmed_fork = resume.iter().any(|arg| arg == "--fork-session")
             .then(|| mapper.native_id().map(|id| [format!("--resume={id}")])).flatten();
@@ -133,10 +138,10 @@ impl ClaudeAdapter {
     }
 
     async fn launch_once(&self, config: SessionConfig, mapper: Mapper, resume: &[String], legacy: bool)
-        -> std::result::Result<Box<dyn HarnessSession>, (Error, Option<Box<(StartupRetry, Mapper)>>)>
+        -> std::result::Result<Box<dyn HarnessSession>, (Error, Option<Retry>)>
     {
-        let servers = mcp_servers(&config);
-        let mut launch_servers = if legacy { servers.clone() } else { Map::new() };
+        let mut servers = mcp_servers(&config);
+        let mut launch_servers = if legacy { std::mem::take(&mut servers) } else { Map::new() };
         if !config.host_tools.is_empty() {
             launch_servers.insert(HOST_SERVER.to_owned(), json!({"type": "sdk", "name": HOST_SERVER}));
         }
@@ -187,7 +192,7 @@ impl ClaudeAdapter {
             }
             Some(settings)
         } else { None };
-        if !legacy && !servers.is_empty() {
+        if !servers.is_empty() {
             match tokio::time::timeout(self.mcp_limit, session.request_control("mcp_set_servers", json!({"servers": servers}))).await {
                 Ok(Ok(reply)) => {
                     if let Some(errors) = reply["errors"].as_object().filter(|errors| !errors.is_empty()) {
@@ -195,10 +200,10 @@ impl ClaudeAdapter {
                     }
                 }
                 Ok(Err(RpcError::Command { message, .. })) if message.trim().eq_ignore_ascii_case("unsupported control request subtype: mcp_set_servers") => {
-                    let retry = StartupRetry::LegacyMcp.prepare(&session.shared.mapper.locked());
+                    let retry = StartupRetry::LegacyMcp.prepare(&session.shared);
                     session.abort_startup().await;
                     let error = omgui_util_api::error::err(Errc::Unsupported, "Claude Code requires MCP configuration at launch.");
-                    return Err((error, Some(Box::new(retry))));
+                    return Err((error, retry));
                 }
                 Ok(Err(error)) => {
                     let error = session.startup_error(error, !resume.is_empty());
@@ -206,10 +211,10 @@ impl ClaudeAdapter {
                     return Err((omgui_util_api::error::err(error.code, format!("Could not register Claude MCP servers. {error}")), None));
                 }
                 Err(_) => {
-                    let retry = StartupRetry::FreshSession.prepare(&session.shared.mapper.locked());
+                    let retry = StartupRetry::FreshSession.prepare(&session.shared);
                     session.abort_startup().await;
                     let error = omgui_util_api::error::err(Errc::Timeout, "Claude did not finish MCP registration within 90 seconds. Check the configured MCP server commands and endpoints.");
-                    return Err((error, Some(Box::new(retry))));
+                    return Err((error, retry));
                 }
             }
         }
@@ -1575,10 +1580,7 @@ impl HarnessSession for ClaudeSession {
                     if !shared.mapped(|mapper| mapper.reject_stop(turn))? {
                         return Ok(());
                     }
-                    return match error {
-                        RpcError::Command { message, .. } => fail(Errc::Protocol, message),
-                        other => Err(other.into()),
-                    };
+                    return Err(control_error(error));
                 }
                 Err(_) => "Claude did not acknowledge the interrupt",
             };

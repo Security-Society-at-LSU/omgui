@@ -38,6 +38,13 @@ fn removal_warnings_respect_native_reason_metadata() {
     }
 }
 
+fn mapper_fixture(session: &str) -> (Arc<omgui_core::MemorySink>, Mapper) {
+    let sink = Arc::new(omgui_core::MemorySink::new());
+    let config = SessionConfig { session_id: session.into(), ..Default::default() };
+    let mapper = Mapper::create(sink.clone(), &config).unwrap();
+    (sink, mapper)
+}
+
 fn owner_prompt(text: &str) -> Prompt {
     Prompt { text: text.into(), by: "owner".into(), ..Default::default() }
 }
@@ -106,9 +113,7 @@ fn live_shell_journals_deltas_between_bounded_compactions() {
 #[test]
 fn rewinding_a_resumed_agent_restores_the_surviving_execution() {
     for reopen in [false, true] {
-        let sink = Arc::new(omgui_core::MemorySink::new());
-        let config = SessionConfig { session_id: "agent-rewind".into(), ..Default::default() };
-        let mut mapper = Mapper::create(sink.clone(), &config).unwrap();
+        let (sink, mut mapper) = mapper_fixture("agent-rewind");
         let start = |mapper: &mut Mapper, tool: &str, run: &str| {
             mapper.handle(json!({"type":"system","subtype":"task_started","task_type":"local_agent",
                 "task_id":"agent","tool_use_id":tool,"run_id":run})).unwrap();
@@ -166,9 +171,7 @@ fn rewinding_a_resumed_agent_restores_the_surviving_execution() {
 #[test]
 fn fork_and_rewind_resumption_treat_the_source_identity_differently() {
     use super::*;
-    let sink = Arc::new(omgui_core::MemorySink::new());
-    let config = SessionConfig { session_id: "fork-lineage".into(), ..Default::default() };
-    Mapper::create(sink.clone(), &config).unwrap();
+    let (sink, _) = mapper_fixture("fork-lineage");
     let root = sink.dom().root().unwrap().id;
     DomWriter::new(&*sink).set(root, attr::NATIVE_ID, "source").unwrap();
     let source = sink.dom();
@@ -276,9 +279,7 @@ use super::*;
 #[test]
 fn shell_summary_is_written_once_on_either_side_of_the_final_read() {
     for drain_first in [false, true] {
-        let sink = Arc::new(omgui_core::MemorySink::new());
-        let config = SessionConfig { session_id: "shell-summary".into(), ..Default::default() };
-        let mut mapper = Mapper::create(sink.clone(), &config).unwrap();
+        let (sink, mut mapper) = mapper_fixture("shell-summary");
         mapper.handle(json!({"type":"system","subtype":"task_started","task_id":"shell","task_type":"local_bash"})).unwrap();
         mapper.handle(json!({"type":"system","subtype":"task_updated","task_id":"shell","patch":{"status":"completed"}})).unwrap();
         let poll = mapper.shell_tasks(false).pop().unwrap();
@@ -299,9 +300,7 @@ fn shell_summary_is_written_once_on_either_side_of_the_final_read() {
 
 #[test]
 fn claude_task_plan_updates_only_when_its_tool_succeeds() {
-    let sink = Arc::new(omgui_core::MemorySink::new());
-    let config = SessionConfig { session_id: "task-list-fixture".into(), ..Default::default() };
-    let mut mapper = Mapper::create(sink.clone(), &config).unwrap();
+    let (sink, mut mapper) = mapper_fixture("task-list-fixture");
     mapper.open_turn(&owner_prompt("plan"), "turn").unwrap();
     let use_tool = |mapper: &mut Mapper, id, name, input: Value| {
         mapper.handle(json!({"type":"assistant","message":{"id":id,"content":[
@@ -340,8 +339,7 @@ fn claude_task_plan_updates_only_when_its_tool_succeeds() {
 
 #[test]
 fn claude_rate_notices_use_effective_overage_and_preserve_explicit_errors() {
-    let sink = Arc::new(omgui_core::MemorySink::new());
-    let mut mapper = Mapper::create(sink.clone(), &SessionConfig { session_id: "limits".into(), ..Default::default() }).unwrap();
+    let (sink, mut mapper) = mapper_fixture("limits");
     mapper.open_turn(&owner_prompt("work"), "turn").unwrap();
     for (key, value) in [("overageStatus", json!("allowed")), ("overageStatus", json!("allowed_warning")),
         ("isUsingOverage", json!(true)), ("overageInUse", json!(true))] {
@@ -362,8 +360,7 @@ fn claude_rate_notices_use_effective_overage_and_preserve_explicit_errors() {
 
 #[test]
 fn claude_advisor_usage_separates_latest_message_context_from_billing() {
-    let sink = Arc::new(omgui_core::MemorySink::new());
-    let mut mapper = Mapper::create(sink.clone(), &SessionConfig { session_id: "advisor".into(), ..Default::default() }).unwrap();
+    let (sink, mut mapper) = mapper_fixture("advisor");
     mapper.open_turn(&owner_prompt("work"), "turn").unwrap();
     let mut stream = |event| { mapper.handle(json!({"type":"stream_event","event":event})).unwrap(); };
     stream(json!({"type":"message_start","message":{"id":"one","usage":{
@@ -417,8 +414,7 @@ fn claude_context_usage_honors_the_configured_target_and_clears_between_turns() 
 
 #[test]
 fn claude_stream_usage_keeps_known_counts_until_the_next_message() {
-    let sink = Arc::new(omgui_core::MemorySink::new());
-    let mut mapper = Mapper::create(sink.clone(), &SessionConfig { session_id: "partial-usage".into(), ..Default::default() }).unwrap();
+    let (sink, mut mapper) = mapper_fixture("partial-usage");
     mapper.open_turn(&owner_prompt("first"), "turn").unwrap();
     let rows = || sink.dom().iter().filter(|node| node.str_attr(attr::TYPE) == Some("Context usage"))
         .map(|node| node.text.clone()).collect::<Vec<_>>();
@@ -501,9 +497,7 @@ fn an_independent_native_abort_keeps_the_next_steer_until_its_own_result() {
 
 #[test]
 fn claude_steer_echoes_are_acknowledged_and_shutdown_cancels_unconsumed_steers() {
-    let sink = Arc::new(omgui_core::MemorySink::new());
-    let config = SessionConfig { session_id: "steer-fixture".into(), ..Default::default() };
-    let mut mapper = Mapper::create(sink.clone(), &config).unwrap();
+    let (sink, mut mapper) = mapper_fixture("steer-fixture");
     mapper.open_turn(&owner_prompt("initial prompt"), "initial").unwrap();
     mapper.steer(owner_prompt("accepted steer"), "steer-one").unwrap();
     mapper.steer(owner_prompt("unconsumed steer"), "steer-two").unwrap();
