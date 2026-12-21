@@ -337,4 +337,4 @@ async fn fetch_live_with_timeout(program: &Path, timeout: Duration) -> Result<Ve
 
 #[cfg(test)]
 #[path = "usage_tests.rs"]
-mod tests;
+pub(super) mod tests;

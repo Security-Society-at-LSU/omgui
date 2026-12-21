@@ -35,13 +35,30 @@ fn current_todos_promote_retained_legacy_acp_rows_without_touching_plan_rows() {
     assert_eq!(remaining, [(plan, "Plan note"), (ambiguous, "Anonymous note")]);
 }
 
+fn session() -> (tempfile::TempDir, MemorySink, AcpMapper) {
+    let sink = MemorySink::new();
+    let root = insert_root(&DomWriter::new(&sink), HARNESS, &SessionConfig { session_id: "session".into(), ..SessionConfig::default() }).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mapper = AcpMapper::new(root, None, Host::new(temp.path()).unwrap());
+    (temp, sink, mapper)
+}
+
+#[test]
+fn tool_call_update_completes_the_original_call() {
+    let (_temp, sink, mut mapper) = session();
+    let w = DomWriter::new(&sink);
+    mapper.prompt(&w, "p".into(), &Prompt::default()).unwrap();
+    mapper.update(&w, &json!({"sessionUpdate": "tool_call", "toolCallId": "t"})).unwrap();
+    let node = mapper.turn.calls["t"].node;
+    mapper.update(&w, &json!({"sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed"})).unwrap();
+    let call = &mapper.turn.calls["t"];
+    assert_eq!((call.node, call.status), (node, CallStatus::Done));
+}
+
 #[test]
 fn advertised_commands_are_read_and_later_updates_remove_them() {
-    let sink = MemorySink::new();
+    let (_temp, sink, mut mapper) = session();
     let w = DomWriter::new(&sink);
-    let root = insert_root(&w, HARNESS, &SessionConfig { session_id: "session".into(), ..SessionConfig::default() }).unwrap();
-    let temp = tempfile::tempdir().unwrap();
-    let mut mapper = AcpMapper::new(root, None, Host::new(temp.path()).unwrap());
     assert_eq!(latest_acp_commands(&sink.dom()), None);
 
     mapper.update(&w, &json!({"sessionUpdate": "available_commands_update", "availableCommands": [
@@ -65,17 +82,14 @@ fn advertised_commands_are_read_and_later_updates_remove_them() {
 
 #[test]
 fn a_replayed_command_advertisement_survives_session_load_but_history_does_not() {
-    let sink = MemorySink::new();
+    let (_temp, sink, mut mapper) = session();
     let w = DomWriter::new(&sink);
-    let root = insert_root(&w, HARNESS, &SessionConfig { session_id: "session".into(), ..SessionConfig::default() }).unwrap();
-    let temp = tempfile::tempdir().unwrap();
-    let mut mapper = AcpMapper::new(root, None, Host::new(temp.path()).unwrap());
     mapper.load("native-1");
     mapper.session_update(&w, &json!({"sessionId": "native-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "history"}}})).unwrap();
     mapper.session_update(&w, &json!({"sessionId": "native-1", "update": {"sessionUpdate": "available_commands_update", "availableCommands": [{"name": "resume"}]}})).unwrap();
 
     let dom = sink.dom();
-    let added: Vec<_> = dom.children(root).map(|node| (node.kind, node.str_attr(attr::TYPE))).collect();
+    let added: Vec<_> = dom.children(mapper.root()).map(|node| (node.kind, node.str_attr(attr::TYPE))).collect();
     assert_eq!(added, [(E::Ext, Some(COMMANDS))], "the replay only retains the command inventory");
     assert_eq!(latest_acp_commands(&dom), Some(vec![json!({"name": "resume"})]));
 }

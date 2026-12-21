@@ -215,8 +215,7 @@ async fn a_delegated_ask_session_gets_strict_settings_a_private_temp_and_the_ask
     std::fs::create_dir_all(&tmp).unwrap();
     std::fs::write(tmp.join("stale.txt"), "left over").unwrap();
     let modes = r#"{"currentModeId":"plan","availableModes":[{"id":"plan","name":"Plan"},{"id":"default","name":"Default"}]}"#;
-    let (fake, adapter) = agent(dir.path(), &modes_script("1.5.25", modes));
-    let session = adapter.start(delegated_config(dir.path()), Arc::new(WatchSink::default())).await.unwrap();
+    let (fake, _, session) = launch(dir.path(), &modes_script("1.5.25", modes), delegated_config(dir.path())).await;
 
     let gemini_arg = gemini.display().to_string();
     assert_eq!(fake.args(), ["acp", "--gemini-dir", gemini_arg.as_str(), "--app-data-dir", "omgui-delegated"]);
@@ -307,24 +306,9 @@ fn launch_review_walks_every_ancestor_with_its_level() {
 }
 
 #[cfg(unix)]
-fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
+use std::os::unix::fs::{symlink as link_dir, symlink as link_file};
 #[cfg(windows)]
-fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::windows::fs::symlink_dir(target, link)
-}
-
-#[cfg(unix)]
-fn link_file(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(windows)]
-fn link_file(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::windows::fs::symlink_file(target, link)
-}
+use std::os::windows::fs::{symlink_dir as link_dir, symlink_file as link_file};
 
 #[test]
 fn launch_review_refuses_a_linked_agents_folder() {
@@ -334,7 +318,7 @@ fn launch_review_refuses_a_linked_agents_folder() {
     std::fs::write(target.join("hooks.json"), "{}").unwrap();
     let cwd = dir.path().join("work");
     std::fs::create_dir_all(&cwd).unwrap();
-    if link_dir(&target, &cwd.join(".agents")).is_err() {
+    if link_dir(&target, cwd.join(".agents")).is_err() {
         return;
     }
     let error = launch_review(&cwd).unwrap_err();
@@ -350,7 +334,7 @@ fn launch_review_refuses_a_linked_startup_file() {
     let cwd = dir.path().join("work");
     let agents = cwd.join(".agents");
     std::fs::create_dir_all(&agents).unwrap();
-    if link_file(&target, &agents.join("hooks.json")).is_err() {
+    if link_file(&target, agents.join("hooks.json")).is_err() {
         return;
     }
     let error = launch_review(&cwd).unwrap_err();
@@ -398,8 +382,7 @@ async fn a_delegated_session_never_writes_through_the_client_or_runs_terminals()
 < t1
 "#;
     let dir = tempfile::tempdir().unwrap();
-    let (fake, adapter) = agent(dir.path(), script);
-    let session = adapter.start(delegated_config(dir.path()), Arc::new(WatchSink::default())).await.unwrap();
+    let (fake, _, session) = launch(dir.path(), script, delegated_config(dir.path())).await;
     let replied = |sent: &[serde_json::Value]| ["w1", "t1"].iter().all(|id| sent.iter().any(|frame| frame["id"] == **id));
     let sent = received_until(&fake, "the refused client actions", replied).await;
     assert_eq!(sent[0]["params"]["clientCapabilities"], json!({ "fs": { "readTextFile": true, "writeTextFile": false }, "terminal": false }));
@@ -1103,14 +1086,6 @@ fn acp_161_script(version: &str, access: AccessLevel, permission: Option<&serde_
     script
 }
 
-async fn run_161_case(version: &str, access: AccessLevel, workspace: &Path, permission: Option<&serde_json::Value>) -> (tempfile::TempDir, FakeProcess, Arc<WatchSink>, Box<dyn omgui_harness_runtime::HarnessSession>) {
-    let dir = tempfile::tempdir().unwrap();
-    let script = acp_161_script(version, access, permission);
-    let config = SessionConfig { cwd: workspace.to_owned(), ..child(dir.path(), access) };
-    let (fake, sink, session) = launch(dir.path(), &script, config).await;
-    (dir, fake, sink, session)
-}
-
 #[tokio::test]
 async fn unverified_agy_1_6_1_levels_use_offered_and_confirmed_native_modes_without_omgui_policy() {
     let _lock = CANDIDATE_LOCK.lock().await;
@@ -1194,7 +1169,10 @@ async fn verified_agy_1_5_x_keeps_default_mode_and_omgui_policy() {
 }
 
 async fn policy_outcome(version: &str, access: AccessLevel, workspace: &Path, call: &serde_json::Value) -> String {
-    let (_dir, fake, sink, session) = run_161_case(version, access, workspace, Some(call)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let script = acp_161_script(version, access, Some(call));
+    let config = SessionConfig { cwd: workspace.to_owned(), ..child(dir.path(), access) };
+    let (fake, sink, session) = launch(dir.path(), &script, config).await;
     session.send(omgui_harness_api::Prompt { text: "Go".into(), by: "owner".into(), ..Default::default() }).await.unwrap();
     let answered = || reply(&fake, "p1").and_then(|frame| frame["result"]["outcome"]["optionId"].as_str().map(str::to_owned));
     let decision = || sink.inner.with_dom(waiting_decision).is_some() || answered().is_some();

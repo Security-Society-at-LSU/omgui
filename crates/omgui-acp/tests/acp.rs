@@ -81,22 +81,17 @@ async fn canonical_answer_matches_kind_before_option_id() {
 
 #[tokio::test]
 async fn config_options_drive_model_and_effort() {
-    let script = r#"< initialize init
-> {"jsonrpc":"2.0","id":{{init}},"result":{"protocolVersion":1,"agentCapabilities":{}}}
-< session/new new
-> {"jsonrpc":"2.0","id":{{new}},"result":{"sessionId":"native-1","configOptions":[@models@,"currentValue":"quick"},@efforts@,"currentValue":"low"}]}}
-< session/set_config_option start
-> {"jsonrpc":"2.0","id":{{start}},"result":{"configOptions":[@models@,"currentValue":"smart"},@efforts@,"currentValue":"low"}]}}
-< session/set_config_option start_effort
-> {"jsonrpc":"2.0","id":{{start_effort}},"result":{"configOptions":[@models@,"currentValue":"smart"},@efforts@,"currentValue":"high"}]}}
-< session/set_config_option model
-> {"jsonrpc":"2.0","id":{{model}},"result":{"configOptions":[@models@,"currentValue":"quick"},@efforts@,"currentValue":"low"}]}}
-< session/set_config_option effort
-> {"jsonrpc":"2.0","id":{{effort}},"result":{"configOptions":[@models@,"currentValue":"quick"},@efforts@,"currentValue":"high"}]}}
-> {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-1","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","name":"Model","type":"select","currentValue":"smart","options":[{"value":"smart","name":"Smart"}]},{"id":"reasoning","name":"Reasoning","type":"select","category":"thought_level","currentValue":"high","options":[{"value":"high","name":"High"}]}]}}}
-"#
-    .replace("@models@", r#"{"id":"engine","name":"Model","type":"select","category":"model","options":[{"group":"default","name":"Default","options":[{"value":"quick","name":"Quick"}]},{"group":"advanced","name":"Advanced","options":[{"value":"smart","name":"Smart"}]}]"#)
-    .replace("@efforts@", r#"{"id":"reasoning","name":"Reasoning","type":"select","category":"thought_level","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]"#);
+    let grouped = |model: &str, effort: &str| serde_json::json!([
+        { "id": "engine", "name": "Model", "type": "select", "category": "model", "currentValue": model, "options": [
+            { "group": "default", "name": "Default", "options": [{ "value": "quick", "name": "Quick" }] },
+            { "group": "advanced", "name": "Advanced", "options": [{ "value": "smart", "name": "Smart" }] }
+        ]},
+        { "id": "reasoning", "name": "Reasoning", "type": "select", "category": "thought_level", "currentValue": effort,
+          "options": [{ "value": "low", "name": "Low" }, { "value": "high", "name": "High" }] }
+    ]).to_string();
+    let replies = [grouped("smart", "low"), grouped("smart", "high"), grouped("quick", "low"), grouped("quick", "high")];
+    let script = config_script(&grouped("quick", "low"), &replies) + r#"> {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-1","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","name":"Model","type":"select","currentValue":"smart","options":[{"value":"smart","name":"Smart"}]},{"id":"reasoning","name":"Reasoning","type":"select","category":"thought_level","currentValue":"high","options":[{"value":"high","name":"High"}]}]}}}
+"#;
     let (session, case) = start_with("app-3", &script, Some("smart"), Some("high")).await;
     let session = session.unwrap();
     assert_eq!(case.caps.model_switch, ModelSwitch::PerTurn);

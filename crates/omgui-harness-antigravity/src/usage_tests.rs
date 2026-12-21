@@ -90,7 +90,7 @@ fn report(recorder: &mut Recorder, model: Option<&str>) {
     recorder.flush();
 }
 
-fn lines(dir: &Path) -> Vec<serde_json::Value> {
+pub(crate) fn lines(dir: &Path) -> Vec<serde_json::Value> {
     std::fs::read_to_string(dir.join("agent").join("tokenmunchers").join("external-usage.jsonl"))
         .unwrap_or_default()
         .lines()

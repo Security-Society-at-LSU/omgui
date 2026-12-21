@@ -366,35 +366,39 @@ async fn set_config_option(e: &Engine<AcpMapper>, category: &str, wanted: &str) 
     if let Some(params) = params {
         e.request("session/set_config_option", params).await?;
     }
-    let current = e.with(|m, _| Ok(select_option(&m.config_options, category).and_then(|option| option["currentValue"].as_str().map(str::to_owned))))?;
-    if current.as_deref() == Some(value.as_str()) {
-        return Ok(Json::String(value));
-    }
-    let still = current.map_or_else(String::new, |current| format!(" (it is still {current})"));
-    fail(Errc::Protocol, format!("the agent didn't apply {label} {wanted}{still}"))
+    e.with(|m, _| {
+        let current = select_option(&m.config_options, category).and_then(|option| option["currentValue"].as_str());
+        if current == Some(value.as_str()) {
+            return Ok(Json::String(value));
+        }
+        let still = current.map_or_else(String::new, |current| format!(" (it is still {current})"));
+        fail(Errc::Protocol, format!("the agent didn't apply {label} {wanted}{still}"))
+    })
 }
 
 fn resolve_choice(option: &Json, label: &str, wanted: &str) -> Result<String> {
-    let choices: Vec<(&str, &str)> = select_values(option).filter_map(|choice| {
+    let choices = || select_values(option).filter_map(|choice| {
         let value = choice["value"].as_str()?;
-        Some((value, choice["name"].as_str().filter(|name| !name.is_empty() && *name != value).unwrap_or("")))
-    }).collect();
-    let list = |choices: &mut dyn Iterator<Item = &(&str, &str)>| {
-        choices.map(|&(value, name)| if name.is_empty() { value.to_owned() } else { format!("{value} ({name})") }).collect::<Vec<_>>().join(", ")
-    };
-    if let Some(&(value, _)) = choices.iter().find(|(value, _)| *value == wanted) {
-        return Ok(value.to_owned());
+        let name = choice["name"].as_str().filter(|name| *name != value).unwrap_or_default();
+        Some((value, name))
+    });
+    if choices().any(|(value, _)| value == wanted) {
+        return Ok(wanted.to_owned());
     }
     let key = normalized(wanted);
-    let mut matches = choices.iter().filter(|(value, name)| !key.is_empty() && (normalized(value) == key || normalized(name) == key));
-    match (matches.next(), matches.next()) {
-        (Some(&(value, _)), None) => Ok(value.to_owned()),
-        (Some(first), Some(second)) => {
-            let candidates = list(&mut [first, second].into_iter().chain(matches));
+    let matches: Vec<_> = choices().filter(|(value, name)| !key.is_empty() && (normalized(value) == key || normalized(name) == key)).collect();
+    let display = |(value, name): (&str, &str)| if name.is_empty() { value.to_owned() } else { format!("{value} ({name})") };
+    match matches.as_slice() {
+        [(value, _)] => Ok((*value).to_owned()),
+        [] => {
+            let all = choices().map(display).collect::<Vec<_>>();
+            let offered = if all.is_empty() { "it offers no choices".to_owned() } else { format!("available: {}", all.join(", ")) };
+            fail(Errc::Protocol, format!("the agent doesn't offer {label} {wanted}; {offered}"))
+        }
+        _ => {
+            let candidates = matches.into_iter().map(display).collect::<Vec<_>>().join(", ");
             fail(Errc::Protocol, format!("{label} {wanted} is ambiguous, the agent offers {candidates}"))
         }
-        _ if choices.is_empty() => fail(Errc::Protocol, format!("the agent doesn't offer {label} {wanted}; it offers no choices")),
-        _ => fail(Errc::Protocol, format!("the agent doesn't offer {label} {wanted}; available: {}", list(&mut choices.iter()))),
     }
 }
 
@@ -417,10 +421,11 @@ fn legacy_model_values(models: &Json) -> impl Iterator<Item = &Json> {
 
 fn offered_models(offered: &Json) -> Vec<HarnessModel> {
     let (options, provider) = (&offered["configOptions"], offered["harness"].as_str().unwrap_or(HARNESS));
+    let effort = select_option(options, "thought_level");
     let model = |m: &Json, key: &str| {
         let id = m[key].as_str()?;
         let name = m["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(id);
-        let efforts = select_option(options, "thought_level").filter(|_| offered["current"] == id).into_iter().flat_map(select_values).filter_map(|o| o["value"].as_str().map(str::to_owned)).collect();
+        let efforts = effort.filter(|_| offered["current"] == id).into_iter().flat_map(select_values).filter_map(|o| o["value"].as_str().map(str::to_owned)).collect();
         Some(HarnessModel { name: name.to_owned(), id: id.to_owned(), provider: provider.to_owned(), efforts })
     };
     if !offered["models"].is_null() {

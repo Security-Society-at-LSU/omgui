@@ -1,6 +1,12 @@
 use super::*;
 use serde_json::json;
 
+fn workspace() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = omgui_exec::paths::canonicalize(dir.path()).unwrap();
+    (dir, root)
+}
+
 fn pinned(access: AccessLevel, commands: Option<&[String]>) -> Policy {
     let config = SessionConfig { delegated_access: Some(access), delegated_commands: commands.map(<[String]>::to_vec), ..Default::default() };
     Policy::for_config(&config)
@@ -16,14 +22,24 @@ fn command(policy: &Policy, line: &str) -> Decision {
     policy.classify(Path::new("/"), &PolicyRequest { name: Some("run_command"), args: Some(&args), locations: None })
 }
 
+fn check_commands(policy: &Policy, allow: bool, lines: &[&str]) {
+    for line in lines {
+        let decision = command(policy, line);
+        if allow {
+            assert!(approved(&decision), "{line}");
+        } else {
+            assert_eq!(decision, Decision::AskUser, "{line}");
+        }
+    }
+}
+
 fn approved(decision: &Decision) -> bool {
     matches!(decision, Decision::Approve { .. })
 }
 
 #[test]
 fn writes_and_reads_inside_the_workspace_are_approved_and_escapes_ask() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = omgui_exec::paths::canonicalize(dir.path()).unwrap();
+    let (_dir, root) = workspace();
     std::fs::create_dir_all(root.join("src")).unwrap();
     let policy = pinned(AccessLevel::Edits, None);
     for name in ["read_file", "write_file", "edit_file"] {
@@ -39,8 +55,7 @@ fn writes_and_reads_inside_the_workspace_are_approved_and_escapes_ask() {
 
 #[test]
 fn read_only_reuses_workspace_checks_and_denies_all_non_read_tools() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = omgui_exec::paths::canonicalize(dir.path()).unwrap();
+    let (_dir, root) = workspace();
     let policy = pinned(AccessLevel::ReadOnly, Some(&["git status".into()]));
     let inside = root.join("inside.txt");
     std::fs::write(&inside, "read me").unwrap();
@@ -59,8 +74,7 @@ fn read_only_reuses_workspace_checks_and_denies_all_non_read_tools() {
 
 #[test]
 fn ask_and_undelegated_sessions_never_auto_approve() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = omgui_exec::paths::canonicalize(dir.path()).unwrap();
+    let (_dir, root) = workspace();
     for policy in [Policy::for_config(&SessionConfig::default()), pinned(AccessLevel::Ask, None)] {
         assert_eq!(file(&policy, &root, "write_file", root.join("a.txt")), Decision::AskUser);
         assert_eq!(command(&policy, "cargo test"), Decision::AskUser);
@@ -69,8 +83,7 @@ fn ask_and_undelegated_sessions_never_auto_approve() {
 
 #[test]
 fn the_deepest_existing_ancestor_is_canonicalized() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = omgui_exec::paths::canonicalize(dir.path()).unwrap();
+    let (_dir, root) = workspace();
     std::fs::create_dir_all(root.join("src")).unwrap();
     let policy = pinned(AccessLevel::Edits, None);
     let mixed = format!("{}/src\\missing\\new.txt", root.display());
@@ -81,8 +94,7 @@ fn the_deepest_existing_ancestor_is_canonicalized() {
 
 #[test]
 fn a_symlink_out_of_the_workspace_asks() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = omgui_exec::paths::canonicalize(dir.path()).unwrap();
+    let (_dir, root) = workspace();
     let outside = tempfile::tempdir().unwrap();
     let link = root.join("link");
     if link_dir(outside.path(), &link).is_err() {
@@ -96,8 +108,7 @@ fn a_symlink_out_of_the_workspace_asks() {
 
 #[test]
 fn a_hard_link_asks() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = omgui_exec::paths::canonicalize(dir.path()).unwrap();
+    let (_dir, root) = workspace();
     let original = root.join("original.txt");
     std::fs::write(&original, "kept").unwrap();
     if std::fs::hard_link(&original, root.join("link.txt")).is_err() {
@@ -111,8 +122,7 @@ fn a_hard_link_asks() {
 
 #[test]
 fn locations_must_agree_with_the_written_path() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = omgui_exec::paths::canonicalize(dir.path()).unwrap();
+    let (_dir, root) = workspace();
     let policy = pinned(AccessLevel::Edits, None);
     let args = json!({ "Path": root.join("src").join("new.txt").to_string_lossy() });
     let same = json!([{ "path": root.join("src").join("new.txt").to_string_lossy() }]);
@@ -123,20 +133,14 @@ fn locations_must_agree_with_the_written_path() {
 }
 
 #[cfg(unix)]
-fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
+use std::os::unix::fs::symlink as link_dir;
 #[cfg(windows)]
-fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::windows::fs::symlink_dir(target, link)
-}
+use std::os::windows::fs::symlink_dir as link_dir;
 
 #[cfg(windows)]
 #[test]
 fn windows_path_forms_resolve_like_the_shell_would() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = omgui_exec::paths::canonicalize(dir.path()).unwrap();
+    let (_dir, root) = workspace();
     std::fs::create_dir_all(root.join("src")).unwrap();
     let policy = pinned(AccessLevel::Edits, None);
     let upper = format!("{}\\SRC\\NEW.TXT", root.to_string_lossy().to_uppercase());
@@ -149,8 +153,7 @@ fn windows_path_forms_resolve_like_the_shell_would() {
 
 #[test]
 fn remote_paths_ask_by_syntax_before_any_probe() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = omgui_exec::paths::canonicalize(dir.path()).unwrap();
+    let (_dir, root) = workspace();
     let policy = pinned(AccessLevel::Edits, None);
     for path in [
         r"\\no-such-server-omgui\share\x.txt",
@@ -172,16 +175,14 @@ fn remote_paths_ask_by_syntax_before_any_probe() {
 #[test]
 fn drive_qualified_programs_and_globs_ask() {
     let policy = pinned(AccessLevel::Full, None);
-    for line in [
+    check_commands(&policy, false, &[
         "C:cargo test",
         r"c:\cargo test",
         "cargo test src/*.rs",
         "cargo test src/?.rs",
         "cargo test src/[ab].rs",
         "git diff ~/x",
-    ] {
-        assert!(!approved(&command(&policy, line)), "{line}");
-    }
+    ]);
     let custom: Vec<String> = vec!["C:cargo test".into(), "cargo test".into()];
     let policy = pinned(AccessLevel::Full, Some(&custom));
     assert!(!approved(&command(&policy, "C:cargo test")), "a drive-qualified custom rule never matches");
@@ -191,7 +192,7 @@ fn drive_qualified_programs_and_globs_ask() {
 #[test]
 fn git_operands_outside_the_workspace_and_short_abbreviations_ask() {
     let policy = pinned(AccessLevel::Full, None);
-    for line in [
+    check_commands(&policy, false, &[
         "git blame --contents x file",
         "git blame --con x file",
         "git log --ou f",
@@ -203,9 +204,7 @@ fn git_operands_outside_the_workspace_and_short_abbreviations_ask() {
         "git log --author=/etc/passwd",
         r"git log --author=C:\x",
         "git log --author=../x",
-    ] {
-        assert!(!approved(&command(&policy, line)), "{line}");
-    }
+    ]);
     assert!(approved(&command(&policy, "git diff HEAD~1 -- src")), "a revision and a workspace pathspec stay allowed");
     assert!(approved(&command(&policy, "git log --oneline -n 5")));
 }
@@ -213,8 +212,7 @@ fn git_operands_outside_the_workspace_and_short_abbreviations_ask() {
 #[cfg(windows)]
 #[test]
 fn windows_aliases_ask() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = omgui_exec::paths::canonicalize(dir.path()).unwrap();
+    let (_dir, root) = workspace();
     std::fs::create_dir_all(root.join("src")).unwrap();
     let policy = pinned(AccessLevel::Edits, None);
     let base = root.join("src");
@@ -238,7 +236,7 @@ fn windows_aliases_ask() {
 #[test]
 fn default_commands_approve_plain_invocations_only() {
     let policy = pinned(AccessLevel::Full, None);
-    for line in [
+    check_commands(&policy, true, &[
         "cargo test",
         "cargo test --all-features -- --nocapture",
         "cargo build --release",
@@ -255,10 +253,8 @@ fn default_commands_approve_plain_invocations_only() {
         "git grep need",
         "git ls-files",
         "git blame src/main.rs",
-    ] {
-        assert!(approved(&command(&policy, line)), "{line}");
-    }
-    for line in [
+    ]);
+    check_commands(&policy, false, &[
         "git status && echo done",
         "git status | cat",
         "git log > out.txt",
@@ -281,34 +277,30 @@ fn default_commands_approve_plain_invocations_only() {
         "npx vitest -p foo",
         "rm -rf src",
         r#"cargo test "unbalanced"#,
-    ] {
-        assert!(!approved(&command(&policy, line)), "{line}");
+    ]);
+    for flag in ["IsDaemon", "BypassSandbox"] {
+        let args = json!({ "CommandLine": "cargo test", (flag): true });
+        assert_eq!(policy.classify(Path::new("/"), &PolicyRequest { name: Some("run_command"), args: Some(&args), locations: None }), Decision::AskUser);
     }
-    let daemon = json!({ "CommandLine": "cargo test", "IsDaemon": true });
-    assert_eq!(policy.classify(Path::new("/"), &PolicyRequest { name: Some("run_command"), args: Some(&daemon), locations: None }), Decision::AskUser);
-    let sandbox = json!({ "CommandLine": "cargo test", "BypassSandbox": true });
-    assert_eq!(policy.classify(Path::new("/"), &PolicyRequest { name: Some("run_command"), args: Some(&sandbox), locations: None }), Decision::AskUser);
 }
 
 #[test]
 fn cargo_output_redirection_flags_ask() {
     let policy = pinned(AccessLevel::Full, None);
-    for line in [
+    check_commands(&policy, false, &[
         "cargo test --target-dir /tmp/out",
         "cargo build --target-dir=../elsewhere",
         "cargo test --artifact-dir /tmp/out",
         "cargo build --artifact-dir=out",
         "cargo test --out-dir /tmp/out",
         "cargo build --out-dir=out",
-    ] {
-        assert!(!approved(&command(&policy, line)), "{line}");
-    }
+    ]);
 }
 
 #[test]
 fn git_output_and_config_forms_ask() {
     let policy = pinned(AccessLevel::Full, None);
-    for line in [
+    check_commands(&policy, false, &[
         "git diff --no-index a b",
         "git diff --textconv",
         "git log --out f",
@@ -319,9 +311,7 @@ fn git_output_and_config_forms_ask() {
         "git log -c core.pager=cat",
         "git log -ccore.pager=cat",
         "git log --config-env=x=y",
-    ] {
-        assert!(!approved(&command(&policy, line)), "{line}");
-    }
+    ]);
     assert!(approved(&command(&policy, "git log --oneline -n 5")));
 }
 
@@ -329,7 +319,7 @@ fn git_output_and_config_forms_ask() {
 fn npx_runners_are_exact_and_its_escape_flags_ask() {
     let policy = pinned(AccessLevel::Full, None);
     assert!(approved(&command(&policy, "npx vitest run")));
-    for line in [
+    check_commands(&policy, false, &[
         "npx vitest@1 run",
         "npx --yes vitest run",
         "npx -y vitest run",
@@ -337,29 +327,23 @@ fn npx_runners_are_exact_and_its_escape_flags_ask() {
         "npx -p vitest vitest run",
         "npx --call 'vitest run'",
         "npx vitest -c vitest.config.ts",
-    ] {
-        assert!(!approved(&command(&policy, line)), "{line}");
-    }
+    ]);
 }
 
 #[test]
 fn programs_are_normalized_before_matching_and_denials() {
     let policy = pinned(AccessLevel::Full, None);
-    for line in ["cargo.exe test", "cargo.cmd test"] {
-        assert!(approved(&command(&policy, line)), "{line}");
-    }
+    check_commands(&policy, true, &["cargo.exe test", "cargo.cmd test"]);
     if cfg!(windows) {
         assert!(approved(&command(&policy, "Cargo test")), "program names are case-insensitive on Windows");
     }
-    for line in [
+    check_commands(&policy, false, &[
         "cargo.exe test --target-dir /tmp/out",
         "C:/tools/cargo test",
         r"C:\tools\cargo.exe test",
         "./cargo test",
         "../cargo test",
-    ] {
-        assert!(!approved(&command(&policy, line)), "{line}");
-    }
+    ]);
     let custom: Vec<String> = vec!["cargo.exe test".into()];
     let policy = pinned(AccessLevel::Full, Some(&custom));
     assert!(approved(&command(&policy, "cargo test --release")));
@@ -369,7 +353,7 @@ fn programs_are_normalized_before_matching_and_denials() {
 #[test]
 fn powershell_forms_ask() {
     let policy = pinned(AccessLevel::Full, None);
-    for line in [
+    check_commands(&policy, false, &[
         "cargo test @args",
         "cargo test 'a@b'",
         "git log '@{u}'",
@@ -379,25 +363,24 @@ fn powershell_forms_ask() {
         "cargo test –flag",
         "cargo test -EncodedCommand ZQBjAGgAbwA=",
         "cargo test -enc ZQBjAGgAbwA=",
+        "cargo test -ENc:payload",
+        "cargo test '-eNc'",
+        "cargo test \"-EncodedCommand:payload\"",
         "cargo test -Path:C:\\x",
-    ] {
-        assert!(!approved(&command(&policy, line)), "{line}");
-    }
+    ]);
 }
 
 #[test]
 fn single_quoted_git_grep_patterns_approve_but_everything_else_asks() {
     let policy = pinned(AccessLevel::Full, None);
-    for line in [
+    check_commands(&policy, true, &[
         "git grep -n -E '@[0-9a-f]{40}'",
         "git grep -n -F 'needle*'",
         "git grep -e '@[0-9a-f]{40}'",
         "git grep -n -E '@[0-9a-f]{40}' -- src",
         "git grep 'it''s'",
-    ] {
-        assert!(approved(&command(&policy, line)), "{line}");
-    }
-    for line in [
+    ]);
+    check_commands(&policy, false, &[
         "git grep -n -E \"@[0-9a-f]{40}\"",
         "git grep -n -E @[0-9a-f]{40}",
         "git grep -n -E '@[0-9a-f]{40}' -- '*.rs'",
@@ -421,15 +404,12 @@ fn single_quoted_git_grep_patterns_approve_but_everything_else_asks() {
         "git grep 'a!b'",
         "git grep 'x -Opager'",
         "git grep 'a b'",
-    ] {
-        assert!(!approved(&command(&policy, line)), "{line}");
-    }
+    ]);
 }
 
 #[test]
 fn edits_never_approve_commands_and_mcp_tools_never_do() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = omgui_exec::paths::canonicalize(dir.path()).unwrap();
+    let (_dir, root) = workspace();
     assert_eq!(command(&pinned(AccessLevel::Edits, None), "cargo test"), Decision::AskUser);
     let args = json!({ "Path": root.join("a.txt").to_string_lossy() });
     let full = pinned(AccessLevel::Full, None);
@@ -451,6 +431,7 @@ fn a_configured_list_replaces_the_defaults() {
     assert!(approved(&command(&policy, "npm run build")));
     assert!(approved(&command(&policy, "npm run a b")), "tail arguments are allowed after the prefix");
     assert!(!approved(&command(&policy, "npm run")), "the `*` needs one token");
-    let empty: Vec<String> = Vec::new();
-    assert!(!approved(&command(&pinned(AccessLevel::Full, Some(&empty)), "cargo test")));
+    for rules in [vec![], vec!["cargo".into()]] {
+        assert!(!approved(&command(&pinned(AccessLevel::Full, Some(&rules)), "cargo test")));
+    }
 }

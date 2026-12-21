@@ -15,7 +15,7 @@ use omgui_core_api::{DecisionKind, answer};
 use omgui_util_api::error::{Errc, Result};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -71,29 +71,17 @@ struct PermissionRequest {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "sessionUpdate", rename_all = "snake_case")]
+#[serde(tag = "sessionUpdate", rename_all = "snake_case", rename_all_fields = "camelCase")]
 enum SessionEvent {
-    AgentMessageChunk {
-        #[serde(default)]
-        content: Json,
-        #[serde(rename = "messageId")]
-        message_id: Option<String>,
-    },
-    AgentThoughtChunk {
-        #[serde(default)]
-        content: Json,
-        #[serde(rename = "messageId")]
-        message_id: Option<String>,
-    },
+    AgentMessageChunk { message_id: Option<String> },
+    AgentThoughtChunk { message_id: Option<String> },
+    #[serde(alias = "tool_call_update")]
     ToolCall(ToolCall),
-    ToolCallUpdate(ToolCall),
     Plan {
         #[serde(default)]
         entries: Vec<PlanEntry>,
     },
-    #[serde(rename_all = "camelCase")]
     CurrentModeUpdate { current_mode_id: String },
-    #[serde(rename_all = "camelCase")]
     ConfigOptionUpdate { config_options: Json },
     SessionInfoUpdate { title: Option<String> },
     #[serde(other)]
@@ -411,9 +399,9 @@ impl AcpMapper {
             Err(e) => return self.ext_here(w, kind, &format!("{e}: {update}")),
         };
         match parsed {
-            SessionEvent::AgentMessageChunk { content, message_id } => self.chunk(w, MessageKind::Text, &content, message_id, update),
-            SessionEvent::AgentThoughtChunk { content, message_id } => self.chunk(w, MessageKind::Thinking, &content, message_id, update),
-            SessionEvent::ToolCall(call) | SessionEvent::ToolCallUpdate(call) if self.turn_node().is_some() => self.tool_call(w, call).map(drop),
+            SessionEvent::AgentMessageChunk { message_id } => self.chunk(w, MessageKind::Text, message_id, update),
+            SessionEvent::AgentThoughtChunk { message_id } => self.chunk(w, MessageKind::Thinking, message_id, update),
+            SessionEvent::ToolCall(call) if self.turn_node().is_some() => self.tool_call(w, call).map(drop),
             SessionEvent::Plan { entries } => self.plan(w, entries),
             SessionEvent::CurrentModeUpdate { current_mode_id } => self.mode_changed(w, &current_mode_id),
             SessionEvent::ConfigOptionUpdate { config_options } => self.config_changed(w, config_options),
@@ -427,7 +415,8 @@ impl AcpMapper {
         }
     }
 
-    fn chunk(&mut self, w: &DomWriter, kind: MessageKind, content: &Json, message_id: Option<String>, update: &Json) -> Result<()> {
+    fn chunk(&mut self, w: &DomWriter, kind: MessageKind, message_id: Option<String>, update: &Json) -> Result<()> {
+        let content = &update["content"];
         let update_kind = update["sessionUpdate"].as_str().unwrap_or_default();
         let Some(text) = content["text"].as_str().filter(|_| content["type"] == "text") else { return self.ext_here(w, update_kind, update) };
         let Some(turn) = self.turn_node() else { return w.ext(self.root(), HARNESS, update_kind, text).map(drop) };
@@ -449,30 +438,30 @@ impl AcpMapper {
 
     fn tool_call(&mut self, w: &DomWriter, fields: ToolCall) -> Result<Option<NodeId>> {
         let Some(turn) = self.turn_node() else { return Ok(None) };
-        let id = fields.tool_call_id;
         let tool = fields.name.as_deref().or(fields.kind.as_deref());
-        let node = match self.turn.calls.get(&id) {
-            Some(call) => {
+        let call = match self.turn.calls.entry(fields.tool_call_id) {
+            Entry::Occupied(entry) => {
+                let call = entry.into_mut();
                 if let Some(title) = &fields.title {
                     w.set(call.node, attr::TITLE, title.as_str())?;
                 }
                 if let Some(tool) = tool {
                     w.set(call.node, attr::TOOL, tool)?;
                 }
-                call.node
+                call
             }
-            None => {
+            Entry::Vacant(entry) => {
+                let id = entry.key();
                 if let Some((message, ..)) = self.turn.message.take() {
                     w.set(message, attr::STATUS, MessageStatus::Done)?;
                 }
-                let title = fields.title.as_deref().unwrap_or(&id);
+                let title = fields.title.as_deref().unwrap_or(id);
                 let attrs = [(attr::TOOL, Value::from(tool.unwrap_or("other"))), (attr::CALL_ID, id.as_str().into()), (attr::TITLE, title.into()), (attr::STATUS, CallStatus::Pending.into()), (attr::STARTED, w.now().into())];
                 let node = w.insert(turn, E::Call, attrs, "")?;
-                self.turn.calls.insert(id.clone(), Call { node, input: None, status: CallStatus::Pending, content: Vec::new(), raw_output: None });
-                node
+                entry.insert(Call { node, input: None, status: CallStatus::Pending, content: Vec::new(), raw_output: None })
             }
         };
-        let Some(call) = self.turn.calls.get_mut(&id) else { return Ok(Some(node)) };
+        let node = call.node;
         if let Some(input) = fields.raw_input.filter(|v| !v.is_null()) {
             match call.input {
                 Some(existing) => w.set(existing, TEXT, input.to_string())?,
@@ -596,10 +585,7 @@ impl AcpMapper {
             attrs.extend(option.map(|option| (X_OPTION, option.option_id.as_str().into())));
         }
         let node = w.insert(parent, E::Decision, attrs, input.unwrap_or_default())?;
-        for mut item in content {
-            item.sort_all_objects();
-            w.ext(node, HARNESS, "tool_call_content", item)?;
-        }
+        write_content(w, node, content)?;
         if let Some((_, _, _, option)) = auto {
             let frame = match option {
                 Some(option) => respond(rpc_id, json!({ "outcome": { "optionId": option.option_id, "outcome": "selected" } })),
@@ -644,11 +630,16 @@ fn finish_call(w: &DomWriter, node: NodeId, status: CallStatus, content: Vec<Jso
         None => {}
     }
     w.insert(node, E::Result, attrs, text)?;
-    for mut item in other {
+    write_content(w, node, other)?;
+    w.close(node, status)
+}
+
+fn write_content(w: &DomWriter, node: NodeId, content: Vec<Json>) -> Result<()> {
+    for mut item in content {
         item.sort_all_objects();
         w.ext(node, HARNESS, "tool_call_content", item)?;
     }
-    w.close(node, status)
+    Ok(())
 }
 
 fn canonical(kind: OptionKind) -> &'static str {
