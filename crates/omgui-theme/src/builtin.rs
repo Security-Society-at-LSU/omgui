@@ -107,7 +107,7 @@ fn styles() -> HashMap<StyleKey, StyleStates> {
         ("container", "card", plain(Some(C::Card), Some(C::Text), Some(Role(C::Line)), Some(Card))),
         ("container", "attention", plain(Some(C::Card), Some(C::Text), Some(Role(C::Focus)), Some(Card))),
         ("container", "raised", plain(Some(C::Raised), Some(C::Text), Some(Role(C::Line)), Some(Card))),
-        ("container", "composer", plain(Some(C::Card), Some(C::Text), Some(Role(C::ControlBorder)), Some(Composer))),
+        ("container", "composer", plain(Some(C::Raised), Some(C::Text), None, Some(Composer))),
         ("container", "warning", plain(Some(C::WarnFill), Some(C::OnWarnFill), None, Some(Row))),
         ("container", "popup", popup),
         ("container", "tooltip", plain(Some(C::Raised), Some(C::Text), Some(Role(C::LineStrong)), Some(Chip))),

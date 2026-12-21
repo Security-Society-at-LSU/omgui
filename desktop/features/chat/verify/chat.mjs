@@ -209,14 +209,14 @@ function compactState({button, composer, main, ready, transcript}, {reply, draft
   const latest = marker?.textContent.trim() === reply && replyLines.length > 0 && replyLines.every(box =>
     box.top >= replyTop - 1 && box.bottom <= replyBottom + 1 && hit(marker, box));
   const toolbarReady = screen(toolbarRect) && toolbarRect.bottom <= editor.top + 1 &&
-    ready(rules) && hit(rules) && ready(palette) && hit(palette) &&
+    !rules && ready(palette) && hit(palette) &&
     [...toolbar.querySelectorAll('button, [role="combobox"]')].every(control =>
       screen(rect(control)) && (!ready(control) || hit(control)));
   const editorGutter = composer.offsetWidth - composer.clientWidth;
   const tall = draft.includes('\n');
   return {
     viewport: [innerWidth, innerHeight], latest, toolbar: toolbarReady, valueMatches: composer.value === draft,
-    send: screen(rect(send)) && (draft ? ready(send) && hit(send) : !ready(send)),
+    send: draft.trim() ? screen(rect(send)) && ready(send) && hit(send) : !send,
     editor: hit(composer), editorTop: composer.scrollTop,
     overflow: composer.scrollHeight - composer.clientHeight, editorGutter,
     transcriptHeight: replyBottom - replyTop, toolbarHeight: toolbarRect?.height, editorHeight: editor.height,

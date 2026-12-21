@@ -11,3 +11,10 @@ export function PlusIcon(props: SVGProps<SVGSVGElement>) {
     <path d="M12 5v14M5 12h14" />
   </svg>;
 }
+
+export function NewProjectIcon(props: SVGProps<SVGSVGElement>) {
+  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" {...props}>
+    <path d="M3 19V5a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z" />
+    <path d="M12 10v7m-3.5-3.5h7" />
+  </svg>;
+}

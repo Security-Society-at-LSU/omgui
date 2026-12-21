@@ -12,9 +12,9 @@ import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {InputIcon} from '../../../ui/InputIcons';
 import {modelMark} from './ModelMarks';
-import type {ModelPickerOptionPlan} from './modelIdentity';
+import {filterModels, type ModelPickerOptionPlan} from './modelIdentity';
 
-interface MobileModelSheetProps {
+export interface ModelPickerProps {
   isDefaultOpen: boolean;
   modelLabel: string | null;
   effortLabel: string | null;
@@ -46,7 +46,7 @@ export function MobileModelSheet({
   effortNote,
   isDisabled,
   isEffortDisabled,
-}: MobileModelSheetProps) {
+}: ModelPickerProps) {
   const {SheetTitle} = useSlots();
   const [open, setOpen] = useState(isDefaultOpen);
   const [query, setQuery] = useState('');
@@ -58,16 +58,7 @@ export function MobileModelSheet({
     setQuery('');
   };
 
-  const trimmedQuery = hasSearch ? query.trim().toLowerCase() : '';
-  const isFiltering = trimmedQuery.length > 0;
-  const filteredModels = isFiltering
-    ? models.filter(
-        item =>
-          item.isAction ||
-          item.searchLabel.toLowerCase().includes(trimmedQuery),
-      )
-    : models;
-  const hasMatchingModel = isFiltering && filteredModels.some(item => !item.isAction);
+  const {filteredModels, noMatches} = filterModels(models, hasSearch ? query : '');
 
   return (
     <>
@@ -122,7 +113,7 @@ export function MobileModelSheet({
                   hasSpellCheck={false}
                 />
               )}
-              {isFiltering && !hasMatchingModel && (
+              {noMatches && (
                 <Text role="status" color="secondary">
                   No matching models
                 </Text>

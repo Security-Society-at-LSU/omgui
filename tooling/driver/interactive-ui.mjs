@@ -1,5 +1,5 @@
 import {setTimeout as delay} from 'node:timers/promises';
-import {click as clickTarget, clickAndType, clickButton, clickRemote, evaluate, expectPage, focusElement, press, type, waitFor} from './ui.mjs';
+import {chooseFromPicker, click as clickTarget, clickButton, clickRemote, evaluate, expectPage, focusElement, press, type, waitFor} from './ui.mjs';
 
 const actionable = new Set(['button', 'toggleButton', 'tab', 'link', 'menuitem', 'menuitemcheckbox', 'menuitemradio',
   'checkbox', 'radio', 'switch', 'combobox', 'textbox', 'searchbox', 'option', 'slider', 'treeitem', 'listbox', 'disclosureTriangle']);
@@ -236,10 +236,12 @@ export async function sessions(contents, action, label, openProject) {
 
 export async function projectUI(contents, action, label, chooseFolder) {
   const projectsOpened = ({projectDialog, visible}) => visible(projectDialog);
-  if (!await evaluate(contents, projectsOpened)) {
-    if (!await evaluate(contents, ({button, ready}) => ready(button('Projects')))) await sessions(contents, 'new');
-    await clickButton(contents, 'Projects', null, {until: projectsOpened});
-  }
+  const manage = async () => {
+    await press(contents, 'K', {in: () => document.activeElement, modifiers: ['control'],
+      until: ({commandPalette}) => document.activeElement === commandPalette?.querySelector('input')});
+    await chooseFromPicker(contents, 'commandPalette', 'Manage projects', 'Manage projects', {until: projectsOpened});
+  };
+  if (!await evaluate(contents, projectsOpened)) await manage();
   if (action === 'open' && label === undefined) return {open: true};
   const current = await evaluate(contents, ({projectDialog}) =>
     projectDialog.querySelector('section[aria-label^="Project "]')?.getAttribute('aria-label').slice(8));
@@ -263,20 +265,25 @@ export async function projectUI(contents, action, label, chooseFolder) {
     list.includes(label) ? label : list.find(name => name.toLowerCase() === label.toLowerCase());
   if (!target) throw new Error(`No project named ${JSON.stringify(label)}. Use project list to see available projects.`);
   if (action === 'open' && !list.includes(target)) {
-    await clickButton(contents, 'New project', 'projectDialog');
-    await clickAndType(contents, 'dialog[open][aria-label="Projects"] input[placeholder="Launch plan"]', target);
-    await chooseFolder(label, () => clickButton(contents, 'Choose…', 'projectDialog', {
-      until: ({button, projectDialog, ready}) => ready(button('Create project', projectDialog)),
+    await chooseFolder(label, () => clickButton(contents, 'New project', 'projectDialog', {
+      until: () => {
+        const field = document.querySelector('dialog[open][aria-label="New project"] input');
+        return field && document.activeElement === field && field.selectionStart === 0 && field.selectionEnd === field.value.length;
+      },
     }));
-    await clickButton(contents, 'Create project', 'projectDialog');
-  } else {
-    const button = action === 'chat' ? 'New chat' : 'Open';
-    await clickTarget(contents, `the ${target} project (${button})`, ({projectDialog, button}, label, name) => {
-      const row = [...(projectDialog?.querySelectorAll('.project-summary-row') ?? [])]
-        .find(element => element.querySelector('span span')?.innerText.trim() === label);
-      return row && button(name, row);
-    }, {args: [target, button]});
+    await type(contents, 'the suggested project name', () =>
+      document.querySelector('dialog[open][aria-label="New project"] input'), target, {until: (_, name) =>
+      document.querySelector('dialog[open][aria-label="New project"] input')?.value === name, untilArgs: [target]});
+    await clickButton(contents, 'Create project', null, {until: ({projectDialog}) =>
+      !projectDialog && !document.querySelector('dialog[open][aria-label="New project"]')});
+    await manage();
   }
+  const button = action === 'chat' ? 'New chat' : 'Open';
+  await clickTarget(contents, `the ${target} project (${button})`, ({projectDialog, button}, label, name) => {
+    const row = [...(projectDialog?.querySelectorAll('.project-summary-row') ?? [])]
+      .find(element => element.querySelector('span span')?.innerText.trim() === label);
+    return row && button(name, row);
+  }, {args: [target, button]});
   if (action === 'chat') {
     await expectPage(contents, `a new chat draft in ${target}`, ({headingIs, projectDialog}, target) => !projectDialog && headingIs('New session') &&
       document.querySelector('.session-context-project')?.innerText === target, target);

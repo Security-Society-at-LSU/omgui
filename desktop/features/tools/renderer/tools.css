@@ -1,3 +1,35 @@
+.composer-plugin-list {
+  max-block-size: min(15rem, 38dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.composer-plugin-list .astryx-checkbox-indicator {
+  display: none;
+}
+
+.composer-plugin-list .plugin-switch {
+  inline-size: var(--spacing-7);
+  block-size: var(--spacing-4);
+  border-radius: var(--radius-full);
+  background: var(--color-border-emphasized);
+  padding: calc(var(--spacing-1) / 2);
+}
+
+.composer-plugin-list .plugin-switch::after {
+  content: "";
+  inline-size: var(--spacing-3);
+  block-size: var(--spacing-3);
+  border-radius: var(--radius-full);
+  background: var(--color-on-info);
+}
+
+.composer-plugin-list [aria-checked="true"] .plugin-switch {
+  justify-content: flex-end;
+  background: var(--color-info);
+}
+
 .tools-panel {
   display: grid;
   gap: var(--spacing-3);

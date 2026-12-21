@@ -10,7 +10,7 @@ use crate::configuration::sidebar_projects::resolve_project_session_folder;
 use omgui_napi::{blocking, operation_error, validate_session_id};
 
 fn parse<T: DeserializeOwned>(input: &str) -> Result<T> {
-    if input.len() > 4096 { return Err(Error::new(Status::InvalidArg, "Session selection is too long")); }
+    if input.len() > 65536 { return Err(Error::new(Status::InvalidArg, "Session selection is too long")); }
     serde_json::from_str(input).map_err(|error| Error::new(Status::InvalidArg, format!("Invalid session selection: {error}")))
 }
 

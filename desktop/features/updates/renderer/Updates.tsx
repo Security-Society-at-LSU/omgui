@@ -99,13 +99,13 @@ function ProductCard({product, busy, previousAppVersion, restoredAppVersion}: {
   );
 }
 
-export function UpdatesPanel() {
+export function UpdatesPanel({inDialog = false}: {inDialog?: boolean}) {
   useEffect(() => { store.activate(); }, []);
   const {overview, pending, error} = useSyncExternalStore(store.subscribe, store.getSnapshot);
   return (
     <section className="updates-panel" aria-label="Software updates">
       <HStack gap={2} align="center" justify="between" wrap="wrap">
-        <Heading level={2}>Updates</Heading>
+        {!inDialog && <Heading level={2}>Updates</Heading>}
         <Button label="Check all" size="sm" variant="secondary" isDisabled={pending !== null} onClick={() => void store.check()} />
       </HStack>
       <Text as="p" color="secondary">Download a desktop update, then install and restart when ready. Harness updates install side by side for new sessions.</Text>

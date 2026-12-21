@@ -370,7 +370,7 @@ const settingsGroups = [
   {label: 'Application', items: ['General', 'Appearance', 'Extensions']},
   {label: 'Connections', items: ['Accounts', 'Web app', 'Interop']},
 ] as const;
-type SettingsTab = typeof settingsGroups[number]['items'][number];
+export type SettingsTab = typeof settingsGroups[number]['items'][number];
 
 export type SettingsLeaveGuard = (proceed: () => void) => void;
 
@@ -893,7 +893,9 @@ const configsGroups = [
   {label: 'Files', items: ['Rules', 'Agents', 'Skills']},
   {label: 'Integrations', items: ['Tools & MCP']},
 ] as const;
-type ConfigsTab = typeof configsGroups[number]['items'][number];
+export const settingsTabs = settingsGroups.flatMap(group => [...group.items]);
+export const configTabs = configsGroups.flatMap(group => [...group.items]);
+export type ConfigsTab = typeof configsGroups[number]['items'][number];
 
 function NavGroup<T extends string>({label, items, active, onSelect}: {
   label: string; items: readonly T[]; active: T; onSelect: (tab: T) => void;

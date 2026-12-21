@@ -128,7 +128,7 @@ async function exerciseNarrowGallery(contents, expectPage, screenshot) {
   await screenshotGallery(contents, screenshot, 'gallery-narrow');
 }
 
-async function exerciseComposerAttachments(contents, folder, {clickButton, expectPage, screenshot}) {
+async function exerciseComposerAttachments(contents, folder, {click, clickButton, expectPage, screenshot}) {
   const images = [...localImages,
     {file: 'sample.bmp', width: 3, height: 2,
       base64: 'Qk1OAAAAAAAAADYAAAAoAAAAAwAAAAIAAAABABgAAAAAABgAAADEDgAAxA4AAAAAAAAAAAAATqkVTqkVTqkVAAAATqkVTqkVTqkVAAAA'},
@@ -145,18 +145,22 @@ async function exerciseComposerAttachments(contents, folder, {clickButton, expec
     ...references.map(file => writeFile(join(folder, file), 'Not an image')),
   ]);
   const files = [...images.map(({file}) => file), ...references];
-  const selector = 'dialog[open][aria-label="Attach files"] input[type=file]';
-  await clickButton(contents, 'Attach files', null, {until: (_, selector) => !!document.querySelector(selector), untilArgs: [selector]});
+  const selector = '.composer-area input[type=file]';
+  await click(contents, 'the composer Add menu', ({addMenu}) => addMenu);
   const cdp = contents.debugger;
   cdp.attach('1.3');
   try {
+    await cdp.sendCommand('Page.enable');
+    await cdp.sendCommand('Page.setInterceptFileChooserDialog', {enabled: true});
+    await click(contents, 'Add files or photos', () =>
+      [...document.querySelectorAll('[role="menuitem"]')].find(item => item.innerText === 'Add files or photos'));
     const {root} = await cdp.sendCommand('DOM.getDocument');
     const {nodeId} = await cdp.sendCommand('DOM.querySelector', {nodeId: root.nodeId, selector});
     await cdp.sendCommand('DOM.setFileInputFiles', {nodeId, files: files.map(file => join(folder, file))});
   } finally {
     cdp.detach();
   }
-  await clickButton(contents, 'Attach files', 'attachmentDialog', {until: ({visible, composer}, images) => {
+  await expectPage(contents, 'the attached image previews', ({visible, composer}, images) => {
     const draft = composer?.closest('.conversation-composer');
     return images.every(({file, width, height}) => {
       const preview = [...(draft?.querySelectorAll('canvas[role="img"]') ?? [])].find(canvas =>
@@ -164,7 +168,7 @@ async function exerciseComposerAttachments(contents, folder, {clickButton, expec
       return visible(preview) && preview.width === width && preview.height === height &&
         preview.getContext('2d').getImageData(0, 0, 1, 1).data[3] === 255;
     });
-  }, untilArgs: [images.map(({file, width, height}) => ({file, width, height}))]});
+  }, images.map(({file, width, height}) => ({file, width, height})));
   await expectPage(contents, 'Office and corrupt images remain removable file references', ({button, visible}, references) =>
     references.every(file => button(`Remove ${file}`)) &&
     ![...document.querySelectorAll('.composer-files canvas')].some(canvas =>

@@ -186,7 +186,7 @@ impl Slot {
         self.state.locked().live().is_some_and(|current| Arc::ptr_eq(&current.running, binding))
     }
 
-    fn has_queued(&self, running: &Arc<dyn HarnessSession>) -> bool {
+    pub(super) fn has_queued(&self, running: &Arc<dyn HarnessSession>) -> bool {
         let state = self.state.locked();
         state.bound.as_ref().filter(|bound| Arc::ptr_eq(&bound.running, running)).is_some_and(|bound| bound.prompts.pending())
     }

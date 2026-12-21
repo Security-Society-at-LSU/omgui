@@ -2,7 +2,8 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use omgui_base_api::delegation::AccessLevel;
 use omgui_core_api::session::role_note;
-use omgui_harness_api::{Feature, HarnessModel, ModelSelection, ModelSwitch, SessionState};
+use omgui_core_api::schema::native_attr::OMP_GOAL_STATUS;
+use omgui_harness_api::{Feature, GoalOp, HarnessModel, ModelSelection, ModelSwitch, SessionState};
 use omgui_harness_runtime::{HarnessSession, SessionConfig};
 use omgui_core_api::{Dom, Draft, Node, PatchSink, SessionMode, Value, attr};
 use omgui_harness_omp::{HARNESS as OMP, account::{OmpLaunch, OmpService}};
@@ -272,9 +273,9 @@ impl Application {
             Ok((harness.to_owned(), reg, delegated_access, override_pref.is_some(), permission,
                 root.and_then(ModelPick::read), read(attr::MODEL), read(attr::MODEL_ROLE), read(attr::EFFORT),
                 root.and_then(|root| root.str_attr(attr::MODE)).and_then(SessionMode::parse).unwrap_or(SessionMode::Normal),
-                with_catalog.then(|| read(attr::CWD)).flatten().map(PathBuf::from)))
+                read(OMP_GOAL_STATUS), with_catalog.then(|| read(attr::CWD)).flatten().map(PathBuf::from)))
         };
-        let (harness, reg, delegated_access, has_permission_override, permission, pending, model, role, effort, mode, cwd) = match session {
+        let (harness, reg, delegated_access, has_permission_override, permission, pending, model, role, effort, mode, goal_status, cwd) = match session {
             Some(id) => match self.library().live(id) {
                 Some(live) => live.writer.with_dom(|dom| project(Some(dom)))?,
                 None => project(Some(self.snapshot(id)?.as_ref()))?,
@@ -360,7 +361,7 @@ impl Application {
             }
             None => (model, role, effort),
         };
-        Ok(Controls { harness, model, role, effort, effort_supported, mode: mode.as_str(), plan_requires_ask,
+        Ok(Controls { harness, model, role, effort, effort_supported, mode: mode.as_str(), goal_status, plan_requires_ask,
             plan_unavailable, permission, delegated_access, models, roles, role_models,
             permissions: if delegated_access.is_some() { &[] } else { reg.approval_modes }, bound,
             model_pending, permission_on_resume: !bound && has_permission_override, model_unavailable, roles_unavailable })
@@ -442,6 +443,31 @@ impl Application {
                     }
                     None => writer.commit(Draft::set(root.id, NEXT_MODEL, role_pick(&roles, role)?.record())).map(drop)?,
                 }
+            }
+            Selection::Goal(_) | Selection::PauseGoal | Selection::ResumeGoal => {
+                if harness != OMP { return fail(Errc::Unsupported, "Goals require OMP"); }
+                if permission_is_locked(root) || root.str_attr(attr::NODE) != Some(self.node()) {
+                    return fail(Errc::PermissionDenied, "Goals require a local, non-delegated session");
+                }
+                let running = running.ok_or_else(|| omgui_util_api::error::err(Errc::Closed, "Resume the session first"))?;
+                if running.plan_only() || root.str_attr(attr::MODE) == Some("plan") {
+                    return fail(Errc::PermissionDenied, "Leave Plan mode before starting a goal");
+                }
+                if dom.waiting_decisions().next().is_some() || slot.has_queued(&running) {
+                    return fail(Errc::Busy, "Finish pending decisions and queued messages first");
+                }
+                let op = match selection {
+                    Selection::Goal(objective) => {
+                        idle(running.as_ref())?;
+                        if objective.trim().is_empty() || objective.contains('\0') {
+                            return fail(Errc::InvalidArgument, "Enter a goal");
+                        }
+                        GoalOp::Create { objective, token_budget: None }
+                    }
+                    Selection::ResumeGoal => { idle(running.as_ref())?; GoalOp::Resume }
+                    _ => GoalOp::Pause,
+                };
+                running.goal(op).await?;
             }
             Selection::ResetModel => clear_if_set(writer.as_ref(), root, NEXT_MODEL)?,
             Selection::Effort(effort) => {

@@ -138,7 +138,7 @@ export async function exerciseAskForm(window, {click, clickButton, evaluate, exp
   await press(contents, 'Enter', {in: choice, until: dismissed});
   assert.deepEqual(await replies(), [{type: 'extension_ui_response', id: 'required-color', data: {color: 'Blue', notes: '2\n'}}]);
 
-  await click(contents, 'the composer for the next question', ({button, composer, main}) => button('Send', main) && composer);
+  await click(contents, 'the composer for the next question', ({composer}) => composer);
   await ask(optionalPrompt);
   await expectPage(contents, 'an optional group with a No selection choice and no required announcement', ({main}) => {
     const group = main.querySelector('[role="radiogroup"]');

@@ -4,6 +4,7 @@
     "features/tools/host/tools.ts",
     "features/tools/host/toolsPlans.ts",
     "features/tools/host/wiring.ts",
+    "features/tools/renderer/PluginMenu.tsx",
     "features/tools/renderer/ToolPreview.tsx",
     "features/tools/renderer/ToolsPanel.tsx",
     "features/tools/renderer/client.ts",

@@ -6,6 +6,7 @@
     "features/sessions/host/sessions.ts",
     "features/sessions/host/wiring.ts",
     "features/sessions/renderer/SessionActionDialog.tsx",
+    "features/sessions/renderer/SessionTitleMenu.tsx",
     "features/sessions/renderer/SessionsScreen.tsx",
     "features/sessions/renderer/client.ts",
     "features/sessions/renderer/history.ts",

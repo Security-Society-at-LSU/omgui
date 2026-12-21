@@ -104,3 +104,9 @@ export function canCreateProject(
 ): boolean {
   return !pending && name.trim().length > 0 && folder.trim().length > 0 && token !== null;
 }
+
+export function projectFolderName(folder: string): string {
+  const path = folder.replace(/[\\/]+$/, '');
+  if (/^[a-z]:$/i.test(path)) return '';
+  return path.split(/[\\/]/).pop()!.replace(/\p{Cc}/gu, ' ').trim();
+}

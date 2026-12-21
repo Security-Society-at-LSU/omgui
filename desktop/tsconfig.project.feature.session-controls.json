@@ -3,6 +3,7 @@
   "files": [
     "features/session-controls/host/sessionControls.ts",
     "features/session-controls/host/wiring.ts",
+    "features/session-controls/renderer/DesktopModelMenu.tsx",
     "features/session-controls/renderer/MobileModelSheet.tsx",
     "features/session-controls/renderer/ModelMarks.tsx",
     "features/session-controls/renderer/SessionControls.tsx",

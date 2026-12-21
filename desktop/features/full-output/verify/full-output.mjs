@@ -87,12 +87,9 @@ export async function exerciseFullOutput(window, clipboard, {click, clickButton,
   const scheme = process.argv.includes('--dark') ? 'dark' : 'light';
   await expectPage(contents, `the ${scheme} workspace with OMP available`, ({harness, ready}, scheme) =>
     document.documentElement.dataset.theme === scheme && ready(harness) && /omp/i.test(harness.innerText), scheme);
-  await click(contents, 'an enabled OMP model picker', ({sessionPicker}) => sessionPicker('Model'), {
-    until: ({visible}) => [...document.querySelectorAll('[role="option"]')].some(visible),
-  });
-  await click(contents, 'the offline shell model', ({visible}) =>
-    [...document.querySelectorAll('[role="option"]')].find(option =>
-      visible(option) && option.innerText.includes('Offline shell replay')), {
+  await click(contents, 'an enabled OMP model picker', ({sessionPicker}) => sessionPicker('Model'));
+  await click(contents, 'More models', ({modelSubmenu}) => modelSubmenu('More models'));
+  await click(contents, 'the offline shell model', ({modelOption}) => modelOption('Offline shell replay'), {
     until: ({ready, composer}) => ready(composer),
   });
   await click(contents, 'the composer after choosing the offline shell model', ({composer}) => composer, {

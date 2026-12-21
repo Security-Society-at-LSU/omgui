@@ -456,3 +456,12 @@ test('the palette chord can close its own search dialog without overriding other
   assert.equal(matchShortcut(chord, {commandPalette, dialogOpen: true}), null);
   assert.equal(matchShortcut(keyEvent({key: 'p', ctrlKey: true, shiftKey: true, target}), {commandPalette}), null);
 });
+
+test('new project works in the message field and respects modal dialogs', () => {
+  for (const [platform, primary] of [['Linux', {ctrlKey: true}], ['MacIntel', {metaKey: true}]] as const) {
+    const event = keyEvent({...primary, key: 'N', code: 'KeyN', shiftKey: true, target: mockTarget({tagName: 'TEXTAREA'})});
+    assert.equal(matchShortcut(event, {platform})?.id, 'project.create');
+    assert.equal(matchShortcut(event, {platform, dialogOpen: true}), null);
+    assert.equal(matchShortcut({...event, repeat: true}, {platform}), null);
+  }
+});

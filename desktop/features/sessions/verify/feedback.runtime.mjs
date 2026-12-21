@@ -9,16 +9,24 @@ import {feedbackTurn, orchard, station} from '../../../../tooling/driver/fixture
 async function exerciseFeedback(window) {
   const contents = await ready(window);
   await selectSession(contents, station, orchard);
+  const measure = ({composer}) => {
+    const box = composer.closest('.conversation-composer').getBoundingClientRect();
+    const input = composer.getBoundingClientRect();
+    return [box.top, box.height, input.left, input.top].map(value => Math.round(value * devicePixelRatio));
+  };
+  const idle = await evaluate(contents, measure);
   await typeMessage(contents, feedbackTurn);
   const statusIncludes = (page, term) =>
     page.main.querySelector('.composer-status')?.innerText.toLowerCase().includes(term);
   const advance = name => writeFile(join(process.env.OMGUI_SMOKE_ROOT, name), '');
   await press(contents, 'Enter', {in: ({composer}) => composer, until: statusIncludes, untilArgs: ['thinking']});
   assert.ok(!await evaluate(contents, ({main}) => main.querySelector('.conversation-composer')?.innerText.includes('Message accepted by the session.')));
+  assert.deepEqual(await evaluate(contents, measure), idle, 'Thinking must not move the editor');
   await screenshot(contents, 'thinking');
   await advance('read-timetable');
   await expectPage(contents, 'the running tool at the composer', statusIncludes, 'read');
   await typeMessage(contents, 'Skip this follow-up');
+  assert.deepEqual(await evaluate(contents, measure), idle, 'Queue and interrupt must fit beside the draft');
   await press(contents, 'Enter', {in: ({composer}) => composer,
     until: ({button, transcript, ready}) => ready(button('Cancel queued message', transcript))});
   await chooseByKeyboard(contents, 'Cancel queued message', 'transcript', {

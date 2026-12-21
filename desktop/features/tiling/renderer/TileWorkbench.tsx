@@ -1,6 +1,6 @@
 import {client} from './client';
 import {newUserTile, type UserTileDef, type UnavailableUserTile, parseUserTileInstance, type UserTileInstance} from '../../user-tiles/shared/api';
-import {Activity, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
+import {Activity, createContext, useContext, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {extensionRegistry} from '../../extensions/shared/api';
 import type {CSSProperties, DragEvent as ReactDragEvent, KeyboardEvent, PointerEvent, ReactNode, RefObject} from 'react';
 import {createPortal} from 'react-dom';
@@ -9,6 +9,7 @@ import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
 import {Icon, type IconName} from '@astryxdesign/core/Icon';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
+import {TextInput} from '@astryxdesign/core/TextInput';
 import {useSlots} from './slots';
 import {DetachedTile, useDetachedTiles} from './detach';
 import {appendMount} from '../../../ui/resizeOwners';
@@ -95,9 +96,58 @@ function refocusTab() {
   });
 }
 
+const MenuQuery = createContext<readonly string[]>([]);
+
+function MenuContents({isOpen, children}: {isOpen: boolean; children: ReactNode}) {
+  const [query, setQuery] = useState('');
+  const search = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    if (isOpen) {
+      search.current?.closest('.tile-popover')?.scrollTo(0, 0);
+      search.current?.focus({preventScroll: true});
+    } else setQuery('');
+  }, [isOpen]);
+  const terms = useMemo(() => query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean), [query]);
+  function navigate(event: KeyboardEvent<HTMLElement>) {
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.ctrlKey || event.altKey || event.metaKey) return;
+    const root = event.currentTarget;
+    const input = root.querySelector('input');
+    if (event.key === 'Escape' && query) {
+      event.preventDefault();
+      setQuery('');
+      input?.focus();
+      return;
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Enter'].includes(event.key)) return;
+    const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('.tile-menu-item:enabled'))
+      .filter(button => button.getClientRects().length);
+    const index = buttons.findIndex(button => button === event.target);
+    if (event.key === 'Enter') {
+      if (event.target !== input || !terms.length) return;
+      event.preventDefault();
+      buttons[0]?.click();
+    } else {
+      event.preventDefault();
+      const next = event.key === 'ArrowDown' ? index + 1 : index < 0 ? buttons.length - 1 : index - 1;
+      (buttons[next] ?? input)?.focus();
+    }
+  }
+
+  return <VStack gap={0} className="tile-menu-content" onKeyDown={navigate} data-filtering={terms.length || undefined}>
+    <VStack className="tile-menu-search" padding={1}>
+      <TextInput ref={search} label="Search menu" isLabelHidden startIcon="search" size="sm" width="100%" hasClear
+        autoComplete="off" hasSpellCheck={false} placeholder="Search menu…" value={query} onChange={setQuery} />
+    </VStack>
+    <MenuQuery.Provider value={terms}>{children}</MenuQuery.Provider>
+    {terms.length > 0 && <Text className="tile-menu-empty" role="status" color="secondary">No matches</Text>}
+  </VStack>;
+}
+
 function MenuItem({label, icon, disabled, onClick}: {
   label: string; icon?: GlyphName; disabled?: boolean; onClick: () => void;
 }) {
+  const terms = useContext(MenuQuery);
+  if (terms.length && !terms.every(term => label.toLocaleLowerCase().includes(term))) return null;
   return <Button className="tile-menu-item" size="sm" variant="ghost" width="100%" label={label}
     icon={icon && <Glyph name={icon} />} isDisabled={disabled} onClick={onClick} />;
 }
@@ -118,6 +168,7 @@ function AddMenu({id, pane, available, reveal, hidden, canAdd, canSplit, titleFo
   onSplit: (side: SplitZone) => void;
 }) {
   const popover = useRef<HTMLElement>(null);
+  const [isOpen, setOpen] = useState(false);
   const hiddenChoices = hidden.map(other => ({id: other.id, title: titleFor(other.active)}))
     .sort((a, b) => a.title.localeCompare(b.title));
   function open(choice: TileChoice) {
@@ -129,8 +180,9 @@ function AddMenu({id, pane, available, reveal, hidden, canAdd, canSplit, titleFo
     popover.current?.hidePopover();
     onSplit(side);
   }
-  return <section ref={popover} id={id} className="tile-popover" popover="auto" role="dialog" aria-label="Add tile">
-    <VStack gap={0}>
+  return <section ref={popover} id={id} className="tile-popover" popover="auto" role="dialog" aria-label="Add tile"
+    onToggle={event => setOpen(event.newState === 'open')}>
+    <MenuContents isOpen={isOpen}>
       <MenuItem label="Split right" disabled={!canSplit} onClick={() => split('right')} />
       <MenuItem label="Split down" disabled={!canSplit} onClick={() => split('bottom')} />
       <AuthorMenuItems status={author.status} onRetry={() => {
@@ -152,7 +204,7 @@ function AddMenu({id, pane, available, reveal, hidden, canAdd, canSplit, titleFo
         dispatch({type: 'restore', pane: other.id});
         refocusTab();
       }} />)}
-    </VStack>
+    </MenuContents>
   </section>;
 }
 
@@ -198,6 +250,7 @@ function ArrangeMenu({id, pane, panes, available, reveal, hidden, locked, canAdd
 }) {
   const [mode, setMode] = useState<Arrangement | null>(null);
   const popover = useRef<HTMLElement>(null);
+  const [isOpen, setOpen] = useState(false);
   const splitAddId = useRef<string>(undefined);
   useLayoutEffect(() => {
     if (!splitRequest || !takeSplitRequest(splitRequest.nonce) || locked || !canSplit) return;
@@ -209,9 +262,6 @@ function ArrangeMenu({id, pane, panes, available, reveal, hidden, locked, canAdd
     if (splitRequest.addId) invoker?.focus();
     showPanePopover(element, invoker);
   }, [canSplit, id, locked, splitRequest, takeSplitRequest]);
-  useLayoutEffect(() => {
-    if (popover.current?.matches(':popover-open')) popover.current.querySelector('button')?.focus();
-  }, [mode]);
 
   function back() {
     setMode(null);
@@ -247,11 +297,12 @@ function ArrangeMenu({id, pane, panes, available, reveal, hidden, locked, canAdd
   }
   return <section ref={popover} id={id} className="tile-popover" popover="auto" role="dialog" aria-label="Arrange layout"
     onToggle={event => {
+      setOpen(event.newState === 'open');
       if (event.newState !== 'closed') return;
       splitAddId.current = undefined;
       setMode(null);
     }}>
-    <VStack gap={0}>
+    <MenuContents isOpen={isOpen} key={mode}>
       {locked ? <MenuItem label="Unlock layout" onClick={() => apply({type: 'lock'})} /> : mode === null ? <>
         <section className="tile-arrange-small">
           <MenuItem label="Add or reveal tile" disabled={!(canAdd && available.length || reveal.length)} onClick={() => setMode('add')} />
@@ -316,7 +367,7 @@ function ArrangeMenu({id, pane, panes, available, reveal, hidden, locked, canAdd
           refocusTab();
         }} />
       </>}
-    </VStack>
+    </MenuContents>
   </section>;
 }
 
@@ -492,7 +543,7 @@ type WorkbenchProps = {
   sessionsPicker?: RefObject<HTMLDialogElement | null>;
   runWorkspaceCommand: (command: WorkspaceShortcutId) => void;
   openTemplates: () => void;
-  composerActions?: readonly PickerAction[];
+  workspaceActions?: readonly PickerAction[];
   commandsRef?: RefObject<TileWorkbenchCommands | null>;
 };
 
@@ -513,7 +564,7 @@ const BuiltinTileContent = memo(function BuiltinTileContent({tile, shown, visibl
   previous.detached === next.detached && previous.tiles === next.tiles);
 
 export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, author, compact, initialSessionReady,
-  revealSidebarRequest, dialogOpen, workspaceDialogOpen, workspacePage, sessionsPicker, runWorkspaceCommand, composerActions,
+  revealSidebarRequest, dialogOpen, workspaceDialogOpen, workspacePage, sessionsPicker, runWorkspaceCommand, workspaceActions,
   openTemplates, commandsRef}: WorkbenchProps) {
   const {UnavailableTile} = useSlots();
   const revision = useSyncExternalStore(extensionRegistry.subscribe, extensionRegistry.snapshot);
@@ -523,7 +574,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
   const workbench = useRef<HTMLElement>(null);
   const startupFocus = useRef<LayoutState | 'settled'>(undefined);
   const [picker, setPicker] = useState<PickerRequest>();
-  const pickerDialog = useRef<HTMLDialogElement>(null);
+  const pickerDialog = useRef<HTMLElement>(null);
   const restoreDetached = useCallback((tile: Tile) => {
     setPicker(current => current?.source === tile ? undefined : current);
     dispatch({type: 'open', tile});
@@ -805,7 +856,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
         event.preventDefault();
         if (match.id === 'palette.toggle') {
           if (picker?.kind === 'commands' && picker.root === location.root) {
-            pickerDialog.current?.close();
+            pickerDialog.current?.hidePopover();
             setPicker(undefined);
           } else {
             setPicker({...location, kind: 'commands'});
@@ -1064,11 +1115,11 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     const actions: PickerAction[] = [];
 
     if (request.kind === 'commands') {
-      if (composerActions) actions.push(...composerActions);
       const platform = root?.ownerDocument.defaultView?.navigator.platform ?? navigator.platform;
       for (const entry of KEYMAP) {
         const {id, label, scope} = entry;
         if (scope === 'conversation' || id === 'palette.toggle') continue;
+        if (id === 'project.create' && client().host !== 'desktop') continue;
         if (scope === 'workspace') {
           actions.push({id, label, description: formatShortcut(entry.keys, platform), run: () => runWorkspaceAction(id, source)});
           continue;
@@ -1087,6 +1138,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
           }
         }});
       }
+      if (workspaceActions) actions.push(...workspaceActions);
       if (!locked && !compact) {
         if (canClose) {
           const tile = source ?? pane.active;
@@ -1119,7 +1171,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
       const detached = windows.has(tile);
       if (!detached && (compact && tile !== 'chat' || isHidden && locked)) return;
       const title = titleFor(tile);
-      actions.push({id: tile, label: commands ? `Open ${title} tile` : title, description: detached ? 'Detached' : isHidden ? 'Hidden' : 'In layout', run: () => {
+      actions.push({id: tile, tileTitle: title, label: commands ? `Open ${title} tile` : title, description: detached ? 'Detached' : isHidden ? 'Hidden' : 'In layout', run: () => {
         if (detached) {
           showWindow(tile);
         } else {
@@ -1132,7 +1184,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     for (const owner of allPanes) for (const tile of owner.tabs) addPlacedTile(tile, false);
     for (const owner of hidden) for (const tile of owner.tabs) addPlacedTile(tile, true);
     if (!locked && !compact && canAdd) for (const choice of available) {
-      actions.push({id: choice.key, label: commands ? `Open ${choice.label} tile` : choice.label, description: 'Add tile', run: () => {
+      actions.push({id: choice.key, tileTitle: choice.label, label: commands ? `Open ${choice.label} tile` : choice.label, description: 'Add tile', run: () => {
         if (!allPanes.includes(pane)) dispatch({type: 'restore', pane: pane.id});
         dispatch({type: 'open', pane: pane.id, tile: makeTile(choice)});
         window.focus();

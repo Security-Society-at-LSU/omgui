@@ -1,7 +1,7 @@
 import type {ThemeSnapshot} from '../shared/api';
 
 const select = ':is(:checked, [aria-selected="true"], [aria-pressed="true"], [data-checked="checked"], [data-selected="selected"])';
-const disable = ':is(:disabled, [aria-disabled="true"], [disabled], [data-disabled="disabled"], :has(> :is(input, textarea, button):disabled))';
+const disable = ':is(:disabled, [aria-disabled="true"], [disabled], [data-disabled="disabled"], :not(.tile-tab-group):has(> :is(input, textarea, button):disabled))';
 const button = ':focus-visible';
 const entry = ':focus-within';
 const rowSelected = `:is(${select}, .session-entry[data-active="true"])`;
@@ -29,7 +29,8 @@ const targets: RecipeTarget[] = [
   {part: 'button.activity', focus: button, selection: select},
   {part: 'button.tab', selector: '.astryx-tab, .astryx-segmented-control-item', focus: button, selection: select},
   {part: 'button.flat', selector: '.transcript-activity-trigger', focus: button},
-  {part: 'tile.tab', selector: '.tile-tab', focus: button, selection: select, cut: true},
+  {part: 'tile.tab', selector: '.tile-tab-group', focus: `:is(${button}, :has(> .tile-tab:focus-visible))`,
+    selection: `:is(${select}, :has(> .tile-tab[aria-selected="true"]))`, cut: true},
   {part: 'sidebar.list', selector: '.sidebar-list', mode: 'rail'},
   {part: 'container.ground', selector: '.tile-viewport, .detached-tile-body'},
   {part: 'container.side', selector: '.tile-bar, .detached-tile-header, .session-sidebar'},
@@ -39,14 +40,14 @@ const targets: RecipeTarget[] = [
   {part: 'container.raised', selector: '.astryx-chat-message-bubble[data-sender="user"], .user-bubble'},
   {part: 'container.composer', selector: '.astryx-chat-composer > :has(.composer-keyword-field, .astryx-chat-composer-input, textarea):not(.astryx-chat-composer-drawer)'},
   {part: 'container.warning', selector: '.astryx-banner[data-status="warning"], .harness-warning'},
-  {part: 'container.popup', selector: '.tile-popover, .astryx-popover:not(.astryx-tooltip), .astryx-dialog[data-variant="standard"], .astryx-trigger-menu'},
+  {part: 'container.popup', selector: '.tile-popover, .composer-suggestions-popup, .workbench-command-picker, .astryx-dropdown-menu:not(.astryx-popover *), .astryx-popover:not(.astryx-tooltip), .astryx-dialog[data-variant="standard"], .astryx-trigger-menu'},
   {part: 'container.tooltip', selector: '.astryx-tooltip'},
   {part: 'container.well', selector: '.astryx-code-block, .astryx-codeeditor, .terminal-output, .project-patch, pre.preferences-code'},
   {part: 'container.error', selector: '.action-error, .transcript-error, .preferences-error, .tile-error, .astryx-banner[data-status="error"]'},
   {part: 'container.badge', selector: '.astryx-badge:not(.updates-count)'},
   {part: 'container.scrim', selector: '.astryx-overlay-scrim'},
-  {part: 'input.field', selector: '.astryx-text-input, .session-search, .preferences-fields input:not([type="checkbox"])', focus: entry},
-  {part: 'input.bare', selector: '.astryx-command-palette-input, .astryx-selector-search .astryx-text-input', focus: entry},
+  {part: 'input.field', selector: '.astryx-text-input, .session-search:focus-within, .session-sidebar[data-mobile] .session-search, .preferences-fields input:not([type="checkbox"])', focus: entry},
+  {part: 'input.bare', selector: '.astryx-command-palette-input, :is(.astryx-selector-search, .workbench-command-picker[popover], [data-astryx-submenu-regions]) .astryx-text-input', focus: entry},
   {part: 'editor.field', selector: '.astryx-text-area-control, textarea:not(.composer-input, .astryx-text-area-control, .astryx-text-area textarea)', focus: entry},
   {part: 'editor.bare', selector: '.composer-keyword-field, .astryx-chat-composer-input:not(:has(.composer-keyword-field))', focus: entry},
   {part: 'pick.field', selector: '.astryx-selector:not(.session-control-trigger), .preferences-fields select', focus: ':is(:focus-within, :has([aria-expanded="true"]))'},
@@ -172,7 +173,7 @@ export function paintRecipes(recipes: ThemeSnapshot['recipes'], scope: string, {
       const pseudo = mode === 'scroll-scroller' ? 'thumb' : 'track';
       for (const [suffix, mask] of [['', 0], [':hover', hoverBit], [':active', hoverBit | pressedBit]] as const) {
         const style = readFace(recipe.faces[recipe.states[mask]]);
-        add(`${selector}::-webkit-scrollbar-${pseudo}${suffix}`, face(style));
+        add(`${selector}[data-omgui-scrolling]::-webkit-scrollbar-${pseudo}${suffix}`, face(style));
       }
       continue;
     }
@@ -182,6 +183,10 @@ export function paintRecipes(recipes: ThemeSnapshot['recipes'], scope: string, {
       const style = readFace(recipe.faces[index]);
       if (!hasGround && target.part === 'container.ground') style.bg = hex(recipe.solidBg) ?? style.bg;
       const declarations = face(style, target.cut);
+      if (target.part === 'container.composer' && style.radius) {
+        declarations['border-radius'] = `min(${style.radius}, var(--spacing-4))`;
+      }
+      if (target.part === 'container.popup') declarations['border-color'] = 'transparent';
       if (tint && style.bg) declarations['background-color'] = `color-mix(in srgb, ${style.bg} ${tint}%, transparent)`;
       if (mode === 'rail' && style['rail.color'] && style['rail.width'] !== '0px') {
         declarations['--omgui-rail-color'] = style['rail.color'];

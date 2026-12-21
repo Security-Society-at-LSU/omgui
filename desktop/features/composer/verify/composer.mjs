@@ -15,6 +15,8 @@ const commands = ['model', 'switch', 'effort'].map(name => ({name, source: 'buil
 const models = [
   {provider: 'example', id: 'reasoner', name: 'Fixture Reasoner', reasoning: true, thinking: {efforts: levels}},
   {provider: 'example', id: 'plain', name: 'Fixture Plain', reasoning: false},
+  ...['code', 'review', 'fast', 'research', 'small', 'large', 'vision'].map(id =>
+    ({provider: 'sample', id, name: 'Sample ' + id, reasoning: false})),
 ];
 const log = () => join(process.env.OMGUI_SMOKE_ROOT, 'composer-rpc.jsonl');
 
@@ -74,7 +76,12 @@ async function serve() {
       if (chat) emit({type: 'available_commands_update', commands});
     } else if (type === 'get_available_commands') answer({commands});
     else if (type === 'get_available_thinking_levels') answer({levels: model.reasoning ? levels : []});
-    else if (type === 'set_model') {
+    else if (type === 'goal') {
+      await trace(frame);
+      const goal = {id: 'test-goal', objective: 'Test the goal', status: frame.op === 'pause' ? 'paused' : 'active'};
+      emit({type: 'goal_updated', goal});
+      answer({goal});
+    } else if (type === 'set_model') {
       model = models.find(row => row.provider === frame.provider && row.id === frame.modelId);
       assert.ok(model, `Unexpected model: ${frame.provider}/${frame.modelId}`);
       effort = frame.thinkingLevel ?? (model.reasoning ? 'low' : 'off');
@@ -115,19 +122,45 @@ async function serve() {
   }
 }
 
-export async function exerciseComposer(window, {chooseByKeyboard, chooseFromPicker, click, clickButton, evaluate, expectPage, press, screenshot, type, waitFor}) {
+export async function exerciseComposer(window, {chooseByKeyboard, chooseFromPicker, click, clickButton, evaluate, expectPage, hover, pluginReview, press, screenshot, type, waitFor, wheel}) {
   const {webContents: contents} = window;
   const editor = ({composer}) => composer;
   const controlIs = ({sessionPicker}, name, value) => sessionPicker(name)?.innerText.includes(value);
   const control = (name, value) => expectPage(contents, `${name}: ${value}`, controlIs, name, value);
-  async function chooseControl(name, value) {
+  async function chooseControl(name, value, result = value) {
+    if (name === 'Effort') {
+      await click(contents, 'the model and effort menu', ({sessionPicker}) => sessionPicker('Model'), {
+        until: ({modelSubmenu, visible}) => visible(modelSubmenu('Effort')) && visible(modelSubmenu('More models')) &&
+          visible(document.querySelector('[aria-label="Model presets"] [aria-checked="true"] .model-menu-summary .astryx-token')),
+      });
+      await capture('model-overview');
+      await expectPage(contents, 'five preset rows scroll above fixed Effort and More models rows', ({modelSubmenu}) => {
+        const list = document.querySelector('[aria-label="Model presets"]');
+        const rows = list.querySelectorAll('[role="menuitemradio"]');
+        const effort = modelSubmenu('Effort').getBoundingClientRect();
+        const more = modelSubmenu('More models').getBoundingClientRect();
+        if (modelSubmenu('Permissions') || more.top < effort.bottom || more.left !== effort.left) return false;
+        if (rows.length <= 5 || Math.abs(list.clientHeight - 5 * rows[0].getBoundingClientRect().height) > 1) return false;
+        list.scrollTop = list.scrollHeight;
+        const pinned = list.scrollTop > 0 && modelSubmenu('Effort').getBoundingClientRect().top === effort.top &&
+          modelSubmenu('More models').getBoundingClientRect().top === more.top;
+        list.scrollTop = 0;
+        return pinned;
+      });
+      await click(contents, 'Effort', ({modelSubmenu}) => modelSubmenu('Effort'), {
+        until: ({modelOption, sessionPicker}) => modelOption(sessionPicker('Effort').innerText)?.getAttribute('aria-checked') === 'true',
+      });
+      await capture('model-effort');
+      await click(contents, value, ({modelOption}, value) => modelOption(value), {args: [value], until: controlIs, untilArgs: [name, value]});
+      return;
+    }
     await click(contents, `the ${name} picker`, ({sessionPicker}, name) => sessionPicker(name), {args: [name],
       until: ({visible}) => [...document.querySelectorAll('[role="option"]')].some(visible)});
     await click(contents, `the named ${value} option`, ({visible}, value) => {
       const labels = '.astryx-selector-option :is(span, a, button) > span:first-child';
       return [...document.querySelectorAll('[role="option"]')].find(row =>
         visible(row) && [...row.querySelectorAll(labels)].some(label => label.textContent.trim() === value));
-    }, {args: [value], until: controlIs, untilArgs: [name, value]});
+    }, {args: [value], until: controlIs, untilArgs: [name, result]});
   }
   async function palette(query, label) {
     await clickButton(contents, 'Command palette');
@@ -161,16 +194,24 @@ export async function exerciseComposer(window, {chooseByKeyboard, chooseFromPick
   const frames = async () => (await readFile(log(), 'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse);
 
   async function compactToolbar(draft = false) {
-    await expectPage(contents, 'chat controls above the box and model controls inside it', ({button, main, sessionPicker, ready}, draft) => {
+    await expectPage(contents, 'borderless composer with project below left and model below right', ({button, main, sessionPicker, ready}, draft) => {
       const composer = main.querySelector('.conversation-composer');
-      const fields = composer.querySelector('.session-controls-fields');
+      const context = main.querySelector('.composer-context');
+      const fields = context?.querySelector('.session-controls-fields');
+      const project = button('Projects', context);
+      if (!fields || !project) return false;
       const mode = sessionPicker('Chat mode');
       const voice = button('Live voice', main);
       if (!mode || sessionPicker('Model role') || (!draft && (!voice || voice.innerText.trim()))) return false;
-      const top = [mode, sessionPicker('Permissions'), button('Rules', main), button('Command palette', main)];
+      const harness = main.querySelector('.composer-toolbar .composer-harness [role="combobox"]');
+      if (!harness || main.querySelector('.session-settings-slot .session-control-trigger[aria-label="Permissions"]')) return false;
+      if (button('Rules', main)) return false;
+      const top = [mode, harness, button('Command palette', main)];
       const bottom = [sessionPicker('Model') ?? fields.querySelector('button')];
-      if (voice) bottom.push(voice);
+      if (voice && !composer.contains(voice)) return false;
       if (ready(mode) && sessionPicker('Effort')) bottom.push(sessionPicker('Effort'));
+      const bubble = composer.querySelector(':scope > :has(.composer-keyword-field)');
+      if (!bubble || getComputedStyle(bubble).borderColor !== 'rgba(0, 0, 0, 0)') return false;
       const bounds = composer.getBoundingClientRect();
       const inRow = (items, above) => {
         const first = items[0]?.getBoundingClientRect();
@@ -179,13 +220,16 @@ export async function exerciseComposer(window, {chooseByKeyboard, chooseFromPick
         return items.every(item => {
           if (!item) return false;
           const box = item.getBoundingClientRect();
-          return (above ? box.bottom <= bounds.top : composer.contains(item)) &&
+          return (above ? (draft ? composer.contains(item) : box.bottom <= bounds.top) : box.top >= bounds.bottom && context.contains(item)) &&
             box.top < middle && middle < box.bottom &&
             [...item.querySelectorAll('*')].every(child => !child.clientWidth || child.scrollWidth <= child.clientWidth + 1);
         });
       };
-      return !composer.querySelector('.session-controls-message')?.innerText.trim() &&
-        fields.scrollWidth <= fields.clientWidth && inRow(top, true) && inRow(bottom, false);
+      const left = project.getBoundingClientRect();
+      const right = fields.getBoundingClientRect();
+      return !context.querySelector('.session-controls-message')?.innerText.trim() &&
+        left.right <= right.left && Math.abs(left.left - bounds.left) < 2 && Math.abs(right.right - bounds.right) < 2 &&
+        fields.scrollWidth <= fields.clientWidth && inRow(top, true) && inRow([project, ...bottom], false);
     }, draft);
   }
 
@@ -195,23 +239,34 @@ export async function exerciseComposer(window, {chooseByKeyboard, chooseFromPick
     const resumeLayout = ({button, main, ready, visible}, width) => {
       if (innerWidth !== width) return false;
       const composer = main.querySelector('.conversation-composer');
-      const fields = composer?.querySelector('.session-controls-fields');
+      const fields = main.querySelector('.composer-context .session-controls-fields');
       const voice = button('Live voice', composer);
       if (!visible(fields) || !fields.innerText.includes('Plain') || !ready(fields.querySelector('button')) || !visible(voice)) return false;
       const model = fields.getBoundingClientRect();
       const mic = voice.getBoundingClientRect();
       return !button('Resume session', composer) &&
-        Math.abs(model.top + model.bottom - mic.top - mic.bottom) <= 2 && fields.scrollWidth <= fields.clientWidth;
+        model.top >= mic.bottom && fields.scrollWidth <= fields.clientWidth;
     };
     for (const width of [420, 1280]) {
       window.setContentSize(width, 800);
-      await expectPage(contents, `aligned model and voice controls at ${width}`, resumeLayout, width);
+      await expectPage(contents, `model controls below the voice button at ${width}`, resumeLayout, width);
       await capture(`composer-resume-${width}`);
     }
-    await click(contents, 'the saved model', ({main}) => main.querySelector('.conversation-composer .session-controls-fields button'),
-      {until: ({ready, sessionPicker, visible}) => ready(sessionPicker('Chat mode')) &&
-        [...document.querySelectorAll('[role="option"]')].some(row => visible(row) && row.innerText.includes('Fixture Reasoner'))});
+    await click(contents, 'the saved model', ({main}) => main.querySelector('.composer-context .session-controls-fields button'),
+      {until: ({ready, sessionPicker, modelSubmenu}) => ready(sessionPicker('Chat mode')) &&
+        ready(modelSubmenu('More models'))});
+    await click(contents, 'More models', ({modelSubmenu}) => modelSubmenu('More models'), {
+      until: ({modelOption, ready}) => ready(modelOption('Fixture Reasoner')),
+    });
     await capture('composer-models');
+    const searchModels = () => document.querySelector('input[placeholder="Search models"]');
+    await click(contents, 'the model search', searchModels);
+    await type(contents, 'the model search', searchModels, 'example/reas', {
+      until: ({modelOption}) => !!modelOption('Fixture Reasoner') && !modelOption('Fixture Plain'),
+    });
+    await press(contents, 'Down', {in: searchModels, until: ({modelOption}) => document.activeElement === modelOption('Fixture Reasoner')});
+    await press(contents, 'Left', {in: () => document.activeElement,
+      until: ({modelOption, modelSubmenu}) => !modelOption('Fixture Reasoner') && document.activeElement === modelSubmenu('More models')});
     await press(contents, 'Escape', {in: () => document.activeElement,
       until: ({sessionPicker}) => sessionPicker('Model')?.getAttribute('aria-expanded') === 'false'});
     await compactToolbar();
@@ -220,7 +275,48 @@ export async function exerciseComposer(window, {chooseByKeyboard, chooseFromPick
   }
 
   await expectPage(contents, 'the fresh omp composer', ({harness, ready}) => ready(harness) && /omp/i.test(harness.innerText));
+  await expectPage(contents, 'Projects heading above the project list', () =>
+    document.querySelector('[aria-label="Project sessions"] h2')?.textContent === 'Projects');
+  await hover(contents, 'Projects', ({button, nav}) => button('Manage projects', nav), {
+    until: ({nav, button}) => {
+      const trigger = button('Manage projects', nav);
+      const search = nav.querySelector('.session-search');
+      return trigger.matches(':hover') && Math.abs(trigger.offsetWidth - search.offsetWidth) <= 1;
+    },
+  });
+  await capture('projects-hover');
+  for (const text of ['   ', 'Hello', '']) {
+    await enterComposer(text);
+    await expectPage(contents, 'Send only when the draft contains text', ({button, main}, shown) =>
+      Boolean(button('Send', main)) === shown, Boolean(text.trim()));
+  }
   await control('Model', 'Fixture Reasoner');
+  await click(contents, 'the Add menu', ({addMenu}) => addMenu, {
+    until: ({modelSubmenu, ready}) => ready(modelSubmenu('Permissions')),
+  });
+  await capture('add-menu');
+  const pluginSearch = () => document.querySelector('input[placeholder="Search plugins"]');
+  await click(contents, 'the plugins submenu', ({modelSubmenu}) => modelSubmenu('Plugins'), {
+    until: () => document.querySelectorAll('.composer-plugin-list [role="menuitemcheckbox"]').length === 2 &&
+      !document.querySelector('.tools-panel'),
+  });
+  await click(contents, 'the plugin search', pluginSearch);
+  await capture('plugins');
+  await type(contents, 'the plugin search', pluginSearch, 'rev', {until: () => {
+    const rows = document.querySelectorAll('.composer-plugin-list [role="menuitemcheckbox"]');
+    return rows.length === 1 && rows[0].textContent.includes('review') && rows[0].getAttribute('aria-checked') === 'true';
+  }});
+  await click(contents, 'the review switch', () => document.querySelector('.composer-plugin-list [role="menuitemcheckbox"]'));
+  await waitFor(() => pluginReview()?.includes('review@team'), () => 'Missing plugin confirmation');
+  await expectPage(contents, 'declining the change leaves review enabled', () =>
+    document.querySelector('.composer-plugin-list [aria-checked="true"]:not([aria-disabled="true"])')?.textContent.includes('review'));
+  await click(contents, 'the permissions submenu', ({modelSubmenu}) => modelSubmenu('Permissions'));
+  await click(contents, 'Auto-edit', ({modelOption}) => modelOption('Auto-edit'),
+    {until: ({addMenu}) => addMenu?.getAttribute('aria-description') === 'Permissions: Auto-edit'});
+  await click(contents, 'the Add menu', ({addMenu}) => addMenu);
+  await click(contents, 'the updated permissions submenu', ({modelSubmenu}) => modelSubmenu('Permissions'));
+  await click(contents, 'Ask first', ({modelOption}) => modelOption('Ask first'),
+    {until: ({addMenu}) => addMenu?.getAttribute('aria-description') === 'Permissions: Ask first'});
   await chooseControl('Effort', 'Medium');
   await palette('effort high', 'Effort: High');
   await control('Effort', 'High');
@@ -240,6 +336,10 @@ export async function exerciseComposer(window, {chooseByKeyboard, chooseFromPick
     ready(composer) && main.querySelector('.session-context-project')?.textContent === 'Orchard'});
   await control('Model', 'Fixture Reasoner');
   await control('Effort', 'High');
+  await click(contents, 'model presets', ({sessionPicker}) => sessionPicker('Model'));
+  await click(contents, 'the smol preset', ({visible}) => [...document.querySelectorAll('[aria-label="Model presets"] [role="menuitemradio"]')]
+    .find(row => visible(row) && row.innerText.includes('Fixture Plain') && row.innerText.includes('smol')),
+    {until: controlIs, untilArgs: ['Model', 'Fixture Plain']});
   await enterComposer('/role plan');
   await editDraft('Tab', '/role plan ');
   await editDraft('Enter', '');
@@ -248,7 +348,9 @@ export async function exerciseComposer(window, {chooseByKeyboard, chooseFromPick
   await chooseControl('Effort', 'High');
   await chooseControl('Chat mode', 'Plan');
   await chooseControl('Chat mode', 'Normal');
-  await clickButton(contents, 'Rules', 'main', {until: ({visible}) => {
+  await click(contents, 'the Add menu', ({addMenu}) => addMenu);
+  await click(contents, 'Rules', ({visible}) => [...document.querySelectorAll('[role="menuitem"]')]
+    .find(row => visible(row) && row.innerText.trim() === 'Rules'), {until: ({visible}) => {
     const rules = document.querySelector('dialog[open] section[aria-label="Rules"]');
     return visible(rules) && rules.textContent.includes('Project: Orchard') && rules.textContent.includes('files omp actually loaded');
   }});
@@ -271,6 +373,17 @@ export async function exerciseComposer(window, {chooseByKeyboard, chooseFromPick
   assert.equal(launch.cwd, join(process.env.OMGUI_SMOKE_ROOT, 'orchard'));
   assert.equal(launch.model, reasoner);
   assert.equal(launch.effort, 'high');
+  await chooseControl('Chat mode', 'Goal');
+  await enterComposer('Test the goal');
+  await editDraft('Enter', '');
+  assert.equal((await chatFrames()).findLast(frame => frame.type === 'goal')?.objective, 'Test the goal');
+  await expectPage(contents, 'the running goal replaces the objective draft', ({composer, sessionPicker}) =>
+    composer.placeholder !== 'Describe your goal' && sessionPicker('Chat mode').innerText === 'Goal');
+  await chooseControl('Chat mode', 'Normal');
+  assert.equal((await chatFrames()).findLast(frame => frame.type === 'goal')?.op, 'pause');
+  await chooseControl('Chat mode', 'Resume goal', 'Goal');
+  assert.equal((await chatFrames()).findLast(frame => frame.type === 'goal')?.op, 'resume');
+  await chooseControl('Chat mode', 'Normal');
   await chooseControl('Chat mode', 'Plan');
   await expectPage(contents, 'the journal-backed Plan mode is shown', ({main, visible}) =>
     visible(main.querySelector('.session-context-mode')) && main.querySelector('.session-context-mode').textContent.includes('Plan'));
@@ -308,6 +421,28 @@ export async function exerciseComposer(window, {chooseByKeyboard, chooseFromPick
   const search = ({commandPalette}) => commandPalette?.querySelector('input');
   await clickButton(contents, 'Command palette', null, {until: ({commandPalette}) =>
     document.activeElement === commandPalette?.querySelector('input')});
+  const paletteIdle = ({commandPalette}) => {
+    const list = commandPalette?.querySelector('.workbench-command-results');
+    return list && list.scrollHeight > list.clientHeight && !list.hasAttribute('data-omgui-scrolling') &&
+      getComputedStyle(list).scrollbarColor === 'rgba(0, 0, 0, 0) rgba(0, 0, 0, 0)';
+  };
+  await expectPage(contents, 'a hidden scrollbar when the palette opens', paletteIdle);
+  await hover(contents, 'the idle command scrollbar', ({commandPalette, point}) =>
+    point(commandPalette.querySelector('.workbench-command-results'), ({right, top, height}) =>
+      ({x: right - 2, y: top + height / 2})), {until: ({commandPalette}) => {
+      const list = commandPalette.querySelector('.workbench-command-results');
+      return list.scrollTop === 0 && list.hasAttribute('data-omgui-scrolling') &&
+        !getComputedStyle(list).scrollbarColor.startsWith('rgba(0, 0, 0, 0)');
+    }});
+  await hover(contents, 'the palette search away from the scrollbar', search, {until: paletteIdle});
+  await wheel(contents, 'command results', ({commandPalette}) => commandPalette.querySelector('.workbench-command-results'),
+    {deltaY: 120}, {until: ({commandPalette}) => {
+      const list = commandPalette.querySelector('.workbench-command-results');
+      return list.scrollTop > 0 && list.hasAttribute('data-omgui-scrolling') &&
+        !getComputedStyle(list).scrollbarColor.startsWith('rgba(0, 0, 0, 0)');
+    }});
+  await expectPage(contents, 'a hidden scrollbar after scrolling stops', paletteIdle);
+  await capture('palette-idle');
   await type(contents, 'the palette search', search, 'effort', {until: ({button, commandPalette, ready}) =>
     ready(button('Effort: Low', commandPalette)) && ready(button('Effort: High', commandPalette))});
   await capture('composer-live-palette');

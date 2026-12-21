@@ -4,10 +4,9 @@ import {join} from 'node:path';
 const first = 'Orchard permission example';
 const second = 'Station permission example';
 const fullAccess = 'Full access';
-const unchanged = 'The default for other existing and future OMP chats is unchanged.';
-const existingScope = `Tools can run without asking. For this chat only, from your next message. ${unchanged}`;
-const draftScope = `Tools can run without asking. For this new chat only. ${unchanged}`;
-const defaultScope = 'The saved OMP default applies to existing and future OMP chats without a chat-specific choice.';
+const existingScope = 'Skip approvals for this chat only, starting next message';
+const draftScope = 'Skip approvals for this chat only';
+const defaultScope = 'Follow the saved OMP setting';
 
 export async function seedApprovalScope(native, data, root) {
   for (const [folder, title] of [['orchard', first], ['station', second]]) {
@@ -18,9 +17,8 @@ export async function seedApprovalScope(native, data, root) {
 
 export async function exerciseApprovalScope(contents, {clickButton, evaluate, expectPage, press, screenshot}, relaunch) {
   function permissionIs(value) {
-    return expectPage(contents, `Permissions showing ${value} with the menu closed`, ({ready, sessionPicker}, expected) => {
-      const control = sessionPicker('Permissions');
-      return ready(control) && control.getAttribute('aria-expanded') === 'false' && control.innerText.trim() === expected;
+    return expectPage(contents, `Permissions showing ${value} with the menu closed`, ({ready, addMenu: control}, expected) => {
+      return ready(control) && control.getAttribute('aria-expanded') === 'false' && control.getAttribute('aria-description') === `Permissions: ${expected}`;
     }, value);
   }
 
@@ -39,13 +37,14 @@ export async function exerciseApprovalScope(contents, {clickButton, evaluate, ex
     await permissionIs(value);
   }
 
-  const permissions = ({sessionPicker}) => sessionPicker('Permissions');
+  const permissions = ({addMenu}) => addMenu;
+  const focused = () => document.activeElement;
 
   async function focusPermissions() {
-    const tabStops = await expectPage(contents, 'an enabled Permissions picker', ({ready, sessionPicker}) =>
-      ready(sessionPicker('Permissions')) && document.querySelectorAll('button, a[href], input, select, textarea, [tabindex]').length + 2);
+    const tabStops = await expectPage(contents, 'an enabled Permissions picker', ({ready, addMenu}) =>
+      ready(addMenu) && document.querySelectorAll('button, a[href], input, select, textarea, [tabindex]').length + 2);
     for (let steps = 0; steps <= tabStops; steps++) {
-      if (await evaluate(contents, ({sessionPicker}) => document.activeElement === sessionPicker('Permissions'))) return;
+      if (await evaluate(contents, ({addMenu}) => document.activeElement === addMenu)) return;
       if (steps === tabStops) break;
       await press(contents, 'Tab', {in: () => document.activeElement});
     }
@@ -55,16 +54,13 @@ export async function exerciseApprovalScope(contents, {clickButton, evaluate, ex
   function menuIs(selected, active, disclosures = []) {
     return expectPage(contents, `the keyboard-open Permissions list with ${selected} selected and ${active} active` +
       (disclosures.length ? `, showing all of ${disclosures.map(([, copy]) => JSON.stringify(copy)).join(' and ')}` : ''),
-    ({ready, sessionPicker, visible}, selected, active, disclosures) => {
-      const picker = sessionPicker('Permissions');
-      if (!ready(picker) || document.activeElement !== picker || picker.getAttribute('aria-expanded') !== 'true') return false;
-      const list = document.getElementById(picker.getAttribute('aria-controls'));
-      if (!visible(list) || list.getAttribute('role') !== 'listbox') return false;
-
-      const selectedRow = list.querySelector('[role="option"][aria-selected="true"]');
-      const activeRow = document.getElementById(picker.getAttribute('aria-activedescendant'));
-      if (!list.contains(activeRow) || activeRow.getAttribute('role') !== 'option' || !ready(activeRow) ||
-          activeRow.getAttribute('aria-selected') !== String(selected === active)) return false;
+    ({ready, visible}, selected, active, disclosures) => {
+      const list = document.querySelector('[role="group"][aria-label="Permissions"]');
+      if (!visible(list)) return false;
+      const selectedRow = list.querySelector('[role="menuitemradio"][aria-checked="true"]');
+      const activeRow = document.activeElement;
+      if (!list.contains(activeRow) || !ready(activeRow) ||
+          activeRow.getAttribute('aria-checked') !== String(selected === active)) return false;
       const textIn = (row, text) => [...(row?.querySelectorAll('span') ?? [])]
         .find(node => !node.childElementCount && node.textContent === text);
       if (!textIn(selectedRow, selected) || !textIn(activeRow, active)) return false;
@@ -109,15 +105,17 @@ export async function exerciseApprovalScope(contents, {clickButton, evaluate, ex
   }
 
   async function previewFullAccess(selected, disclosures, variant) {
-    await press(contents, 'Down', {in: permissions});
+    await press(contents, 'Down', {in: permissions, until: ({modelSubmenu, ready}) => ready(modelSubmenu('Permissions'))});
+    await press(contents, 'End', {in: focused, until: ({modelSubmenu}) => document.activeElement === modelSubmenu('Permissions')});
+    await press(contents, 'Right', {in: focused});
     await menuIs(selected, selected);
-    await press(contents, 'End', {in: permissions});
+    await press(contents, 'End', {in: focused});
     await menuIs(selected, fullAccess, disclosures);
     await screenshot(contents, variant);
   }
 
   async function chooseFullAccess() {
-    await press(contents, 'Enter', {in: permissions});
+    await press(contents, 'Enter', {in: focused});
     await permissionIs(fullAccess);
   }
 
@@ -137,7 +135,8 @@ export async function exerciseApprovalScope(contents, {clickButton, evaluate, ex
   await focusPermissions();
   await previewFullAccess(inherited, [[inherited, defaultScope], [fullAccess, draftScope]], relaunch ? 'relaunch' : 'draft');
   if (relaunch) {
-    await press(contents, 'Escape', {in: permissions});
+    await press(contents, 'Left', {in: focused});
+    await press(contents, 'Escape', {in: focused});
     await permissionIs(defaultMode);
     return;
   }

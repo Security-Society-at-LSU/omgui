@@ -73,6 +73,15 @@ async function exercisePaneSplitMenu(window, BrowserWindow) {
         tabFor('chat')?.getAttribute('aria-selected') === 'false' && paneFor('chat')?.dataset.pane === chat &&
         paneFor('decisions')?.dataset.pane === chat && ids.length === panes.length && ids.every((id, index) => id === panes[index]);
     }, initial);
+  await expectPage(contents, 'one selected tab background around its title and close button', ({tabFor, button, ready}) => {
+    const tab = tabFor('decisions');
+    const group = tab.closest('.tile-tab-group');
+    const close = button('Close Decisions', group);
+    return ready(close) && getComputedStyle(group).backgroundColor !== 'rgba(0, 0, 0, 0)' &&
+      getComputedStyle(tab).backgroundColor === 'rgba(0, 0, 0, 0)' &&
+      group.getBoundingClientRect().right >= close.getBoundingClientRect().right;
+  });
+  await screenshot(contents, 'tab-close');
   await clickTab(contents, 'chat');
 
   await clickButton(contents, 'Add tile', {pane: 'chat'});

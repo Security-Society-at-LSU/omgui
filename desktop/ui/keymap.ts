@@ -46,6 +46,7 @@ const paneShortcuts = [
 
 export const KEYMAP = [
   shortcut('workspace', 'session.new', 'New session', 'n', ['primary']),
+  shortcut('workspace', 'project.create', 'New project', 'n', ['primary', 'shift']),
   shortcut('workspace', 'session.next', 'Next session', 'Tab', ['ctrl']),
   shortcut('workspace', 'session.previous', 'Previous session', 'Tab', ['ctrl', 'shift']),
   shortcut('workspace', 'session.first', 'First visible session', '1', ['primary']),
@@ -172,11 +173,11 @@ function asShortcutTarget(target: ShortcutEvent['target']): ShortcutTarget | nul
   return target && typeof target === 'object' ? (target as ShortcutTarget) : null;
 }
 
-function openDialogIn(doc: ShortcutDocument, ignoredDialog: ShortcutDialog | null | undefined): boolean {
+function openDialogIn(doc: ShortcutDocument, ignoredDialog: ShortcutDialog | null | undefined, palette: boolean): boolean {
   const popovers = doc.querySelectorAll?.(openPopoverSelector);
   if (popovers?.length) {
     for (let i = 0; i < popovers.length; i++) {
-      if ((popovers[i]!.getClientRects?.().length ?? 1) > 0) return true;
+      if ((!palette || popovers[i] !== ignoredDialog) && (popovers[i]!.getClientRects?.().length ?? 1) > 0) return true;
     }
   } else if (doc.querySelector?.(openPopoverSelector)) {
     return true;
@@ -193,18 +194,19 @@ function openDialogIn(doc: ShortcutDocument, ignoredDialog: ShortcutDialog | nul
 function isDialogOrPickerOpen(
   target: ShortcutEvent['target'],
   ignoredDialog: ShortcutDialog | null | undefined,
+  palette = false,
 ): boolean {
   const element = asShortcutTarget(target);
   if (!element) return false;
   const closestOverlay = element.closest?.(targetOverlaySelector);
   if (closestOverlay) {
     if (closestOverlay !== ignoredDialog) return true;
-    if (ignoredDialog?.matches?.(openPopoverSelector) || ignoredDialog?.parentElement?.closest?.(targetOverlaySelector)) {
+    if ((!palette && ignoredDialog?.matches?.(openPopoverSelector)) || ignoredDialog?.parentElement?.closest?.(targetOverlaySelector)) {
       return true;
     }
   }
   const doc = element.ownerDocument ?? (typeof element.querySelector === 'function' ? element : null);
-  return doc ? openDialogIn(doc, ignoredDialog) : false;
+  return doc ? openDialogIn(doc, ignoredDialog, palette) : false;
 }
 
 export function zoomDirection(
@@ -259,7 +261,7 @@ export function matchShortcut(event: ShortcutEvent, options: MatchShortcutOption
     if (!exceptionDialog && (!entry.global || optionText) &&
       (restrictedTarget ??= isEditableOrReservedTarget(event.target))) continue;
     const ignoredDialog = entry.id === 'input.focus' ? options.workspacePage : exceptionDialog;
-    return isDialogOrPickerOpen(event.target, ignoredDialog) ? null : entry;
+    return isDialogOrPickerOpen(event.target, ignoredDialog, entry.id === 'palette.toggle') ? null : entry;
   }
   return null;
 }

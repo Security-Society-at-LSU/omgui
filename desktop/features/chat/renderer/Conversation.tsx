@@ -170,6 +170,7 @@ interface ConversationOptions {
   openProjects: () => void;
   activityChatJump?: ActivityChatJump;
   title: string;
+  renderTitle?: (cwd?: string, branch?: string) => ReactNode;
   openChildSession: (id: string) => void;
   focusRequest: number;
   editor: RefObject<HTMLTextAreaElement | null>;
@@ -203,8 +204,7 @@ function SessionContext({id, title, project, harness, context, workspace, isSumm
     <VStack gap={1} className="session-context" aria-label="Session context">
       <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap" className="session-context-primary">
         <HStack gap={2} vAlign="center" wrap="wrap" className="session-context-leading">
-          <Text type="supporting" color="secondary" maxLines={1} className="session-context-project">{projectName}</Text>
-          {title && <Text type="supporting" color="secondary" aria-hidden="true" className="session-context-separator">/</Text>}
+          {isSummary && <Text type="supporting" color="secondary" maxLines={1}>{projectName}</Text>}
           {title}
         </HStack>
         {(showNewControls || harnessLabel || modeLabel) && (
@@ -228,7 +228,7 @@ function SessionContext({id, title, project, harness, context, workspace, isSumm
       )}
       {showNewControls && (
         <Text type="supporting" color="secondary">
-          {!project ? 'Choose a working folder when you start or send your first message. A project saves its folder for future chats.'
+          {!project ? 'Choose a folder when you start, or select a project below.'
             : workspace === undefined ? 'Checking the project’s working folder…'
             : workspace === null ? 'Could not read the project’s working folder.'
             : !workspace.available ? 'The project’s folder is unavailable. Start or send to review repair options.'
@@ -732,12 +732,18 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
   const voiceHistory = useVoiceHistory(id);
   const working = data?.working ?? false;
   const mobile = options.mobileActions;
+  const welcome = !id && !mobile && composer && !readFailed;
   const emptyState = id ? (
     <VStack gap={2} hAlign="center" className="chat-empty">
       {shown && <ExtensionSlot slot="chat.reviewBanner" sessionId={id} />}
       {data
         ? <Text color="secondary" role="status">{working ? 'Waiting for the first message…' : 'No messages yet'}</Text>
         : <Spinner label="Loading conversation…" />}
+    </VStack>
+  ) : welcome ? (
+    <VStack width="100%" gap={0} className="new-chat-stage">
+      <Heading level={2} weight="normal" className="new-chat-greeting">What’s up next?</Heading>
+      {composer}
     </VStack>
   ) : (
     <VStack hAlign="center" className="chat-empty">
@@ -828,7 +834,13 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
             {mobile ? <VStack gap={0} className="mobile-title">
               <Heading level={1} className="chat-title" maxLines={1}>{title}</Heading>
               <MobileHost project={project || (id?.startsWith('peer:') ? 'Remote workspace' : 'Workspace')} />
-            </VStack> : <SessionContext id={id} title={<Heading level={1} className="chat-title" maxLines={1}>{title}</Heading>}
+            </VStack> : id && options.renderTitle ? (
+              <HStack gap={1} vAlign="center" aria-label="Session context" aria-description={data?.cwd}>
+                {options.renderTitle(data?.cwd, data?.branch)}
+                {data?.mode && data.mode !== 'normal' && <Token size="sm" color="yellow" className="session-context-mode"
+                  label={data.mode === 'plan' ? 'Plan mode' : data.mode} />}
+              </HStack>
+            ) : <SessionContext id={id} title={<Heading level={1} className="chat-title" maxLines={1}>{title}</Heading>}
               project={project} harness={harness}
               context={data} workspace={workspace} isSummary={isSummary} />}
           </StackItem>
@@ -867,7 +879,7 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
           onClick={onTranscriptClick}
           density="balanced"
           emptyState={emptyState}
-          composer={composer}
+          composer={welcome ? null : composer}
         >
           {hasMessages || decisions || readFailed ? (
             <ChatMessageList ref={transcript} align="top" gap={4} aria-label="Transcript"

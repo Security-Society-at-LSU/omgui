@@ -1228,11 +1228,17 @@ function PluginsSection({project, query}: {project: string; query: string}) {
   </>;
 }
 
-export function ToolsPanel({detached = false}: ToolsPanelProps) {
+export function ToolsPanel({detached = false, pluginsRequest}: ToolsPanelProps) {
   const [project, setProject] = useState('');
   const [harness, setHarness] = useState<PluginHarness>('omp');
   const [section, setSection] = useState<ToolsSection>('builtin');
   const [query, setQuery] = useState('');
+  useEffect(() => {
+    if (!pluginsRequest) return;
+    setSection('plugins');
+    setProject(pluginsRequest.project);
+    setQuery('');
+  }, [pluginsRequest]);
   const [snapshot, setSnapshot] = useState<Load<ToolsSnapshot>>({});
   const [prompts, setPrompts] = useState<HostPrompt[]>([]);
   const {busy, error, change} = useToolChange();

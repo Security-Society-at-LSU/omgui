@@ -367,7 +367,7 @@ function DecisionRequest({decision, onAnswer}: DecisionProps) {
   const controls = {decision, disabled: cancelled || status !== 'ready', submit};
   const Controls = Object.hasOwn(controlByKind, decision.kind) ? controlByKind[decision.kind] : undefined;
   return (
-    <section aria-labelledby={titleId}>
+    <section aria-labelledby={titleId} data-pending-decision={!cancelled || undefined} tabIndex={-1}>
       <Card data-omgui-recipe={!cancelled && status === 'ready' ? 'container.attention' : undefined}>
         <VStack gap={3}>
           <Heading id={titleId} level={3}>{decision.title.trim() || 'Input requested'}</Heading>
