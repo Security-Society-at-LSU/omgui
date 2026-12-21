@@ -20,6 +20,7 @@ interface AccountsHostDeps {
 }
 
 interface HostLoginSession {
+  requestId: string;
   window: BrowserWindow;
   url: string | null;
   copyUrl: string | null;
@@ -60,6 +61,7 @@ export function registerAccounts(
   deps: AccountsHostDeps,
 ): void {
   const {openExternal, writeClipboard} = deps;
+  const starts = new Map<string, () => void>();
   const sessions = new Map<string, HostLoginSession>();
   const tickets = new Map<string, HostTicket>();
 
@@ -78,28 +80,18 @@ export function registerAccounts(
     }
   }
 
-  function attachWindowCleanup(window: BrowserWindow, sessionId: string): () => void {
+  function attachWindowCleanup(window: BrowserWindow, cleanup: () => void): () => void {
     const contents = window.webContents;
-    const cleanup = () => {
-      const session = sessions.get(sessionId);
-      if (!session) return;
-      const wasRunning = session.running;
-      releaseSession(sessionId);
-      sessions.delete(sessionId);
-      if (wasRunning) {
-        void native.accountsLoginCancel(dataDir, sessionId).catch(() => {});
-      }
-    };
-    const navigate = (_event: unknown, _url: string, _isInPlace: boolean, isMainFrame: boolean) => {
+    const navigate = ({isMainFrame}: {isMainFrame: boolean}) => {
       if (isMainFrame) cleanup();
     };
     contents.once('render-process-gone', cleanup);
     contents.once('destroyed', cleanup);
-    contents.on('did-start-navigation', navigate as never);
+    contents.on('did-start-navigation', navigate);
     return () => {
       contents.removeListener('render-process-gone', cleanup);
       contents.removeListener('destroyed', cleanup);
-      contents.removeListener('did-start-navigation', navigate as never);
+      contents.removeListener('did-start-navigation', navigate);
     };
   }
 
@@ -131,38 +123,67 @@ export function registerAccounts(
 
   handle(accountsRequests.accountsLogin, async (window, key) => {
     evictFinishedSessions();
-    const nativeState = parseNativeLoginState(await native.accountsLogin(dataDir, key.harness, key.provider));
+    const requestId = JSON.stringify([window.id, key.harness, key.provider]);
+    if (starts.has(requestId)) throw new Error('Sign-in is already starting for this provider.');
+    const detach = attachWindowCleanup(window, () => {
+      detach();
+      starts.delete(requestId);
+    });
+    starts.set(requestId, detach);
+    let nativeState: NativeAccountLoginState;
+    try {
+      nativeState = parseNativeLoginState(await native.accountsLogin(dataDir, key.harness, key.provider));
+      if (starts.get(requestId) !== detach) {
+        if (!isTerminal(nativeState.phase) && !sessions.has(nativeState.sessionId)) {
+          void native.accountsLoginCancel(dataDir, nativeState.sessionId).catch(() => {});
+        }
+        throw new Error('This sign-in session is no longer available.');
+      }
+    } finally {
+      if (starts.get(requestId) === detach) starts.delete(requestId);
+      detach();
+    }
+
+    const {sessionId} = nativeState;
+    for (const [id, previous] of sessions) {
+      if (id === sessionId || previous.requestId === requestId) releaseSession(id);
+    }
     const session: HostLoginSession = {
+      requestId,
       window,
       url: nativeState.url,
       copyUrl: nativeState.copyUrl,
       lastAutoOpenedSeq: 0,
       openErrorNote: null,
       running: !isTerminal(nativeState.phase),
-      detach: attachWindowCleanup(window, nativeState.sessionId),
+      detach: attachWindowCleanup(window, () => {
+        releaseSession(sessionId);
+        sessions.delete(sessionId);
+        void native.accountsLoginCancel(dataDir, sessionId).catch(() => {});
+      }),
     };
-    sessions.set(nativeState.sessionId, session);
-    await maybeAutoOpen(session, nativeState);
-    if (!session.running) releaseSession(nativeState.sessionId);
+    sessions.set(sessionId, session);
+    if (session.running) await maybeAutoOpen(session, nativeState);
+    else releaseSession(sessionId);
     return toRendererState(nativeState, session.openErrorNote);
   });
 
   handle(accountsRequests.accountsLoginUpdates, async (window, sessionId, knownSeq, waitMs) => {
     const session = sessions.get(sessionId);
-    if (!session || session.window !== window) return null;
+    if (!session?.running || session.window !== window) return null;
     const raw = await native.accountsLoginUpdates(dataDir, sessionId, knownSeq ?? undefined, waitMs);
+    if (!session.running || sessions.get(sessionId) !== session) return null;
     if (raw == null) {
       releaseSession(sessionId);
       sessions.delete(sessionId);
       return null;
     }
     const nativeState = parseNativeLoginState(raw);
+    if (nativeState.sessionId !== sessionId) return null;
     session.url = nativeState.url;
     session.copyUrl = nativeState.copyUrl;
-    await maybeAutoOpen(session, nativeState);
-    if (isTerminal(nativeState.phase)) {
-      releaseSession(sessionId);
-    }
+    if (isTerminal(nativeState.phase)) releaseSession(sessionId);
+    else await maybeAutoOpen(session, nativeState);
     return toRendererState(nativeState, session.openErrorNote);
   });
 
