@@ -88,10 +88,15 @@ fn resumed_tool_updates_reconcile_existing_input_and_result_in_place() {
 
 #[test]
 fn pending_tool_preserves_structured_input_beside_the_raw_fragment() {
-    let tool = ToolState::of(json!({"type":"tool", "callID":"a", "tool":"task", "state":{
+    let sink = MemorySink::new();
+    let (w, mut mapper) = setup(&sink);
+    mapper.message_updated(&w, json!({"id":"u","role":"user"})).unwrap();
+    mapper.part_updated(&w, json!({"id":"p","messageID":"u","type":"tool","callID":"a","tool":"task","state":{
         "status":"pending", "input":{"description":"review"}, "raw":"{", "metadata":{"sessionId":"child"}
-    }}));
-    assert_eq!(tool.text, "{");
-    assert_eq!(tool.input["description"], "review");
-    assert_eq!(parse_object(&tool.oc).unwrap(), json!({"state":{"status":"pending","input":tool.input,"metadata":{"sessionId":"child"}}}));
+    }})).unwrap();
+    let dom = sink.dom();
+    let call = dom.iter().find(|n| n.kind == K::Call).unwrap();
+    assert_eq!(dom.children_of_kind(call.id, K::Input).next().unwrap().text, "{");
+    assert_eq!(dom.children_of_kind(call.id, K::Job).next().unwrap().str_attr(attr::TITLE), Some("review"));
+    assert_eq!(parse_object(call.str_attr(X_OC).unwrap()).unwrap(), json!({"state":{"status":"pending","input":{"description":"review"},"metadata":{"sessionId":"child"}}}));
 }

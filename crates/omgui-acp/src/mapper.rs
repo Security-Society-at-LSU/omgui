@@ -510,7 +510,7 @@ impl AcpMapper {
         let parent = call.or(self.ledger.active()).unwrap_or(self.root());
         let options = &request.options;
         let list = |f: fn(&PermissionOption) -> String| Value::from(options.iter().map(f).collect::<Vec<_>>());
-        let request_id = rpc_id.as_str().map_or_else(|| rpc_id.to_string(), str::to_owned);
+        let request_id = omgui_rpc::rpc::id_key(&rpc_id);
         let offered = |a: &&str| options.iter().any(|o| canonical(o.kind) == *a);
         let canonical = [answer::ALLOW_ONCE, answer::ALLOW_SESSION, answer::DENY].into_iter().filter(offered).map(Value::from).collect();
         let mut attrs = vec![(attr::KIND, Value::from(DecisionKind::Approval)), (attr::STATUS, if auto.is_some() { DecisionStatus::Answered } else { DecisionStatus::Waiting }.into())];
@@ -558,21 +558,22 @@ pub(super) fn select_values(option: &Json) -> impl Iterator<Item = &Json> {
     })
 }
 
-fn finish_call(w: &DomWriter, node: NodeId, status: CallStatus, content: Vec<Json>, raw_output: Option<Json>) -> Result<()> {
-    let is_text = |item: &Json| item["type"] == "content" && item.pointer("/content/text").is_some_and(Json::is_string);
-    let (texts, other): (Vec<Json>, Vec<Json>) = content.into_iter().partition(is_text);
-    let mut text = texts.iter().filter_map(|item| item.pointer("/content/text").and_then(Json::as_str)).collect::<Vec<_>>().join("\n");
-    let mut format = None;
-    match raw_output.filter(|_| text.is_empty()) {
-        Some(Json::String(output)) => text = output,
-        Some(output) => {
-            format = Some((attr::FORMAT, "json".into()));
-            text = output.to_string();
-        }
-        None => {}
-    }
+fn finish_call(w: &DomWriter, node: NodeId, status: CallStatus, mut content: Vec<Json>, raw_output: Option<Json>) -> Result<()> {
+    let mut texts = Vec::new();
+    content.retain_mut(|item| {
+        if item["type"] != "content" { return true }
+        let Some(Json::String(text)) = item.pointer_mut("/content/text") else { return true };
+        texts.push(std::mem::take(text));
+        false
+    });
+    let text = texts.join("\n");
+    let (text, format) = match raw_output.filter(|_| text.is_empty()) {
+        Some(Json::String(output)) => (output, None),
+        Some(output) => (output.to_string(), Some((attr::FORMAT, "json".into()))),
+        None => (text, None),
+    };
     insert_result(w, node, text, Some(status == CallStatus::Error), format)?;
-    write_content(w, node, other)?;
+    write_content(w, node, content)?;
     w.close(node, status)
 }
 

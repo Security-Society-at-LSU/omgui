@@ -69,9 +69,16 @@ fn tool_call_update_completes_the_original_call() {
     mapper.prompt(&w, "p".into(), &Prompt::default()).unwrap();
     mapper.update(&w, &json!({"sessionUpdate": "tool_call", "toolCallId": "t"})).unwrap();
     let node = mapper.turn.calls["t"].node;
-    mapper.update(&w, &json!({"sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed"})).unwrap();
+    let text = |value: &str| json!({"type":"content", "content":{"text":value}});
+    let location = json!({"type":"location", "path":"tests.rs"});
+    mapper.update(&w, &json!({"sessionUpdate":"tool_call_update", "toolCallId":"t", "status":"completed",
+        "content":[text("first"), location, text("second")], "rawOutput":"fallback"})).unwrap();
     let call = &mapper.turn.calls["t"];
     assert_eq!((call.node, call.status), (node, CallStatus::Done));
+    let dom = sink.dom();
+    assert_eq!(dom.children_of_kind(node, E::Result).next().unwrap().text, "first\nsecond");
+    let ext = dom.children_of_kind(node, E::Ext).next().unwrap();
+    assert_eq!(serde_json::from_str::<Json>(&ext.text).unwrap(), location);
 }
 
 #[test]

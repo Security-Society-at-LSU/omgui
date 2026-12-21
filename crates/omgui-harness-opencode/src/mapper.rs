@@ -186,20 +186,6 @@ struct Part {
     kind: PartKind,
 }
 
-struct ToolState {
-    status: CallStatus,
-    tool: String,
-    call_id: String,
-    title: Option<String>,
-    started: Option<i64>,
-    ended: Option<i64>,
-    input: Json,
-    text: String,
-    child: Option<String>,
-    oc: String,
-    output: Option<String>,
-}
-
 type Usage = ([i64; 5], f64);
 
 #[derive(Default)]
@@ -277,49 +263,6 @@ fn sync_optional<T: PartialEq + Clone + Into<Value>>(w: &DomWriter, node: NodeId
 
 fn unknown_decision(decision: NodeId) -> Error {
     omgui_util_api::error::err(Errc::NotFound, format!("unknown decision {decision}"))
-}
-
-impl ToolState {
-    fn write_output(&mut self, w: &DomWriter, call: NodeId, result: Option<NodeId>) -> Result<Option<NodeId>> {
-        let Some(text) = self.output.take() else { return Ok(result) };
-        if let Some(node) = result {
-            w.reconcile_text(node, TextUpdate::Growing(&text))?;
-            return Ok(result);
-        }
-        let error = (self.status == CallStatus::Error).then_some(true);
-        insert_result(&w.at(self.ended.unwrap_or_else(|| w.now())), call, text, error, []).map(Some)
-    }
-
-    fn of(mut part: Json) -> Self {
-        remove(&mut part, "type");
-        let call_id = take_string(&mut part, "callID").unwrap_or_default();
-        let tool = take_string(&mut part, "tool").unwrap_or_default();
-        let mut missing = Json::Null;
-        let state = part.get_mut("state").unwrap_or(&mut missing);
-        let raw = take_string(state, "raw");
-        let title = take_string(state, "title");
-        let output = take_string(state, "output");
-        let error = take_string(state, "error");
-        let (status, output) = match str_at(state, "/status").unwrap_or("pending") {
-            "pending" => (CallStatus::Pending, None),
-            "running" => (CallStatus::Running, None),
-            "error" => (CallStatus::Error, Some(error.unwrap_or_default())),
-            "completed" => (CallStatus::Done, Some(output.unwrap_or_default())),
-            _ => (CallStatus::Done, None),
-        };
-        let (started, ended) = (int_at(state, "/time/start"), int_at(state, "/time/end"));
-        let child = str_at(state, "/metadata/sessionId").map(str::to_owned);
-        let (input, text, oc) = if status == CallStatus::Pending {
-            let oc = residual_text(&part);
-            let input = part.pointer_mut("/state/input").map(Json::take).unwrap_or_default();
-            (input, raw.unwrap_or_default(), oc)
-        } else {
-            let input = remove(state, "input").unwrap_or_else(|| json!({}));
-            let text = input.to_string();
-            (input, text, residual_text(&part))
-        };
-        Self { status, tool, call_id, title, started, ended, input, text, child, oc, output }
-    }
 }
 
 impl Mapper {
@@ -665,55 +608,77 @@ impl Mapper {
         Ok(())
     }
 
-    fn tool_part(&mut self, w: &DomWriter, id: String, message: String, part: Json, turn: NodeId) -> Result<()> {
-        let mut tool = ToolState::of(part);
-        let writes_todos = tool.tool == "todowrite" && tool.status == CallStatus::Done && tool.output.is_some();
-        let part = match self.parts.entry(id) {
+    fn tool_part(&mut self, w: &DomWriter, id: String, message: String, mut part: Json, turn: NodeId) -> Result<()> {
+        remove(&mut part, "type");
+        let call_id = take_string(&mut part, "callID").unwrap_or_default();
+        let tool = take_string(&mut part, "tool").unwrap_or_default();
+        let mut missing = Json::Null;
+        let state = part.get_mut("state").unwrap_or(&mut missing);
+        let raw = take_string(state, "raw");
+        let title = take_string(state, "title");
+        let output = take_string(state, "output");
+        let error = take_string(state, "error");
+        let (status, output) = match str_at(state, "/status").unwrap_or("pending") {
+            "pending" => (CallStatus::Pending, None),
+            "running" => (CallStatus::Running, None),
+            "error" => (CallStatus::Error, Some(error.unwrap_or_default())),
+            "completed" => (CallStatus::Done, Some(output.unwrap_or_default())),
+            _ => (CallStatus::Done, None),
+        };
+        let (started, ended) = (int_at(state, "/time/start"), int_at(state, "/time/end"));
+        let input = (status != CallStatus::Pending).then(|| remove(state, "input").unwrap_or_else(|| json!({})));
+        let text = input.as_ref().map_or_else(|| raw.unwrap_or_default(), Json::to_string);
+        let oc = residual_text(&part);
+        let input = input.as_ref().unwrap_or_else(|| &part["state"]["input"]);
+        let writes_todos = tool == "todowrite" && status == CallStatus::Done && output.is_some();
+        let write_output = |w: &DomWriter, node, result| match (output, result) {
+            (None, _) => Ok(result),
+            (Some(text), Some(id)) => w.reconcile_text(id, TextUpdate::Growing(&text)).map(|()| Some(id)),
+            (Some(text), None) => {
+                let error = (status == CallStatus::Error).then_some(true);
+                insert_result(&w.at(ended.unwrap_or_else(|| w.now())), node, text, error, []).map(Some)
+            }
+        };
+        let tracked = match self.parts.entry(id) {
             Entry::Occupied(slot) => {
-                let part = slot.into_mut();
-                if let PartKind::Call(call) = &mut part.kind {
-                    update_call(w, part.node, call, &mut part.oc, &mut tool)?;
+                let tracked = slot.into_mut();
+                if let PartKind::Call(call) = &mut tracked.kind {
+                    let node = tracked.node;
+                    w.reconcile_text(call.input, TextUpdate::Growing(&text))?;
+                    sync_optional(w, node, attr::TITLE, &mut call.title, title.as_ref())?;
+                    sync_optional(w, node, attr::STARTED, &mut call.started, started.as_ref())?;
+                    call.result = write_output(w, node, call.result)?;
+                    sync_optional(w, node, attr::ENDED, &mut call.ended, ended.as_ref())?;
+                    if call.status != CallStatus::Cancelled {
+                        sync_attr(w, node, attr::STATUS, &mut call.status, status)?;
+                    }
+                    sync_attr(w, node, X_OC, &mut tracked.oc, oc)?;
                 }
-                part
+                tracked
             }
             Entry::Vacant(slot) => {
-                let (node, call) = new_call(w, turn, slot.key(), &message, &mut tool)?;
-                self.calls.insert(std::mem::take(&mut tool.call_id), (node, turn));
-                slot.insert(Part { node, turn, message, oc: std::mem::take(&mut tool.oc), kind: PartKind::Call(call) })
+                let at = started.unwrap_or_else(|| w.now());
+                let w = w.at(at);
+                let mut attrs: Attrs = vec![(attr::TOOL, tool.as_str().into()), (attr::CALL_ID, call_id.as_str().into()), (attr::STATUS, status.into())];
+                attrs.extend([(attr::STARTED, at.into()), (X_PART, slot.key().as_str().into()), (X_MESSAGE, message.as_str().into())]);
+                attrs.extend(title.as_deref().map(|title| (attr::TITLE, title.into())));
+                attrs.extend(ended.map(|ended| (attr::ENDED, ended.into())));
+                attrs.extend((!oc.is_empty()).then(|| (X_OC, oc.as_str().into())));
+                let node = w.insert(turn, K::Call, attrs, "")?;
+                let input = w.insert(node, K::Input, Attrs::new(), text)?;
+                let result = write_output(&w, node, None)?;
+                let call = Call { input, result, status, title: title.clone(), started: Some(at), ended, job: None };
+                self.calls.insert(call_id, (node, turn));
+                slot.insert(Part { node, turn, message, oc, kind: PartKind::Call(call) })
             }
         };
         if writes_todos {
-            let Ok(todos) = Vec::<Todo>::deserialize(&tool.input["todos"]) else { return Ok(()) };
-            return self.sync_todos(&w.at(tool.ended.unwrap_or_else(|| w.now())), todos);
+            let Ok(todos) = Vec::<Todo>::deserialize(&input["todos"]) else { return Ok(()) };
+            return self.sync_todos(&w.at(ended.unwrap_or_else(|| w.now())), todos);
         }
-        let ("task", PartKind::Call(call)) = (tool.tool.as_str(), &mut part.kind) else { return Ok(()) };
-        let job = match call.job {
-            Some(job) => job,
-            None => {
-                let Some(child) = tool.child.as_deref() else { return Ok(()) };
-                let started = call.started.unwrap_or_else(|| w.now());
-                let mut attrs: Attrs = vec![(attr::KIND, JobKind::Subagent.into()), (attr::STATUS, JobStatus::Running.into()), (attr::CALL, part.node.into())];
-                attrs.extend([(attr::STARTED, started.into()), (X_NATIVE_SESSION, child.into())]);
-                attrs.extend(tool.title.as_deref().or_else(|| str_at(&tool.input, "/description")).map(|title| (attr::TITLE, title.into())));
-                attrs.extend(str_at(&tool.input, "/subagent_type").map(|agent| (attr::AGENT, agent.into())));
-                let entry = self.children.entry(child.to_owned()).or_default();
-                let job = w.at(started).insert(part.node, K::Job, attrs, "")?;
-                *entry = Some(ActiveChild { job, call: part.node, turn });
-                call.job = Some(job);
-                job
-            }
-        };
-        let status = match call.status {
-            CallStatus::Done => JobStatus::Done,
-            CallStatus::Error => JobStatus::Error,
-            CallStatus::Cancelled => JobStatus::Cancelled,
-            CallStatus::Pending | CallStatus::Running => return Ok(()),
-        };
-        if finish_child(&mut self.children, job) {
-            w.set(job, attr::STATUS, status)?;
-            w.set(job, attr::ENDED, call.ended.unwrap_or_else(|| w.now()))?;
-        }
-        Ok(())
+        let ("task", PartKind::Call(call)) = (tool.as_str(), &mut tracked.kind) else { return Ok(()) };
+        let child = str_at(&part, "/state/metadata/sessionId");
+        call.sync_job(w, &mut self.children, (tracked.node, turn), child, title.as_deref(), input)
     }
 
     fn ext_part(&mut self, w: &DomWriter, id: String, message: String, part: &Json, turn: NodeId) -> Result<()> {
@@ -1013,31 +978,32 @@ impl Mapper {
     }
 }
 
-fn new_call(w: &DomWriter, turn: NodeId, id: &str, message: &str, tool: &mut ToolState) -> Result<(NodeId, Call)> {
-    let at = tool.started.unwrap_or_else(|| w.now());
-    let mut attrs: Attrs = vec![(attr::TOOL, tool.tool.as_str().into()), (attr::CALL_ID, tool.call_id.as_str().into()), (attr::STATUS, tool.status.into())];
-    attrs.extend([(attr::STARTED, at.into()), (X_PART, id.into()), (X_MESSAGE, message.into())]);
-    attrs.extend(tool.title.as_deref().map(|title| (attr::TITLE, title.into())));
-    attrs.extend(tool.ended.map(|ended| (attr::ENDED, ended.into())));
-    attrs.extend((!tool.oc.is_empty()).then(|| (X_OC, tool.oc.as_str().into())));
-    let w = w.at(at);
-    let node = w.insert(turn, K::Call, attrs, "")?;
-    let input = w.insert(node, K::Input, Attrs::new(), std::mem::take(&mut tool.text))?;
-    let result = tool.write_output(&w, node, None)?;
-    let title = tool.title.clone();
-    Ok((node, Call { input, result, status: tool.status, title, started: Some(at), ended: tool.ended, job: None }))
-}
-
-fn update_call(w: &DomWriter, node: NodeId, call: &mut Call, oc: &mut String, tool: &mut ToolState) -> Result<()> {
-    w.reconcile_text(call.input, TextUpdate::Growing(&tool.text))?;
-    sync_optional(w, node, attr::TITLE, &mut call.title, tool.title.as_ref())?;
-    sync_optional(w, node, attr::STARTED, &mut call.started, tool.started.as_ref())?;
-    call.result = tool.write_output(w, node, call.result)?;
-    sync_optional(w, node, attr::ENDED, &mut call.ended, tool.ended.as_ref())?;
-    if call.status != CallStatus::Cancelled {
-        sync_attr(w, node, attr::STATUS, &mut call.status, tool.status)?;
+impl Call {
+    fn sync_job(&mut self, w: &DomWriter, children: &mut HashMap<String, Option<ActiveChild>>, (node, turn): (NodeId, NodeId), child: Option<&str>, title: Option<&str>, input: &Json) -> Result<()> {
+        if self.job.is_none() {
+            let Some(child) = child else { return Ok(()) };
+            let started = self.started.unwrap_or_else(|| w.now());
+            let mut attrs: Attrs = vec![(attr::KIND, JobKind::Subagent.into()), (attr::STATUS, JobStatus::Running.into()), (attr::CALL, node.into())];
+            attrs.extend([(attr::STARTED, started.into()), (X_NATIVE_SESSION, child.into())]);
+            attrs.extend(title.or_else(|| str_at(input, "/description")).map(|title| (attr::TITLE, title.into())));
+            attrs.extend(str_at(input, "/subagent_type").map(|agent| (attr::AGENT, agent.into())));
+            let entry = children.entry(child.to_owned()).or_default();
+            let job = w.at(started).insert(node, K::Job, attrs, "")?;
+            *entry = Some(ActiveChild { job, call: node, turn });
+            self.job = Some(job);
+        }
+        let status = match self.status {
+            CallStatus::Done => JobStatus::Done,
+            CallStatus::Error => JobStatus::Error,
+            CallStatus::Cancelled => JobStatus::Cancelled,
+            CallStatus::Pending | CallStatus::Running => return Ok(()),
+        };
+        if let Some(job) = self.job.filter(|job| finish_child(children, *job)) {
+            w.set(job, attr::STATUS, status)?;
+            w.set(job, attr::ENDED, self.ended.unwrap_or_else(|| w.now()))?;
+        }
+        Ok(())
     }
-    sync_attr(w, node, X_OC, oc, std::mem::take(&mut tool.oc))
 }
 
 #[cfg(test)]
