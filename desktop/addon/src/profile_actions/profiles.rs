@@ -296,19 +296,16 @@ fn snapshot_locked(data_dir: &Path) -> Result<ProfilesSnapshot> {
     let active_slug = config.profile.clone();
     check_slug(&active_slug)?;
     let store = ProfileStore::new(data_dir.join("profiles"));
-    let mut rows = store.list();
-
-    let mut notices = Vec::new();
-    let mut add_missing = |name: &str| {
-        if let Err(index) = rows.binary_search_by(|(slug, _)| slug.cmp(&active_slug)) {
-            rows.insert(index, (active_slug.clone(), name.to_owned()));
-        }
-    };
-    let (active, active_error) = match load_profile_or_seed(&store, data_dir, &config, &active_slug) {
-        Ok((mut profile, warnings, exists)) => {
-            if !exists { add_missing(&profile.name); }
-            notices = warnings;
-            notices.extend(profile.validate_controls());
+    let loaded = load_profile_or_seed(&store, data_dir, &config, &active_slug);
+    let known = loaded.as_ref().ok().and_then(|(profile, _, exists)| exists.then_some((active_slug.as_str(), profile.name.as_str())));
+    let mut rows = store.list_with(known);
+    if known.is_none() && let Err(index) = rows.binary_search_by(|(slug, _)| slug.cmp(&active_slug)) {
+        let name = loaded.as_ref().map_or(&active_slug, |(profile, ..)| &profile.name);
+        rows.insert(index, (active_slug.clone(), name.clone()));
+    }
+    let (active, active_error, notices) = match loaded {
+        Ok((mut profile, mut warnings, _)) => {
+            warnings.extend(profile.validate_controls());
             let view = ActiveProfileView {
                 slug: active_slug.clone(),
                 name: profile.name,
@@ -317,14 +314,10 @@ fn snapshot_locked(data_dir: &Path) -> Result<ProfilesSnapshot> {
                 bars: profile.bars,
                 buttons: profile.buttons.into_iter().map(DesktopButton).collect(),
             };
-            (Some(view), None)
+            (Some(view), None, warnings)
         }
-        Err(err) => {
-            add_missing(&active_slug);
-            (None, Some(err.reason))
-        }
+        Err(err) => (None, Some(err.reason), Vec::new()),
     };
-
     let profiles = rows.into_iter().map(|(slug, name)| ProfileRow {
         is_active: slug == active_slug,
         slug,
@@ -409,8 +402,9 @@ pub(crate) async fn profiles_rename(data_dir: String, slug: String, name: String
     check_slug(&slug)?;
     let name = check_name(&name)?.to_owned();
     change_profiles(data_dir, move |data_dir, store, config| {
-        ensure_profile_for_edit(store, data_dir, config, &slug)?;
-        store.rename(&slug, &name).operation("Rename profile")
+        let mut profile = ensure_profile_for_edit(store, data_dir, config, &slug)?;
+        profile.name = name;
+        store.save(&slug, &profile).operation("Rename profile")
     }).await
 }
 
@@ -439,8 +433,8 @@ pub(crate) async fn profiles_export(data_dir: String, slug: String, dest_path: S
         return Err(invalid_arg("Choose an absolute destination path"));
     }
     with_profiles(data_dir, move |data_dir, store, config| {
-        ensure_profile_for_edit(store, data_dir, config, &slug)?;
-        let warnings = store.export(&slug, &dest).operation("Export profile")?;
+        let profile = ensure_profile_for_edit(store, data_dir, config, &slug)?;
+        let warnings = store.export_snapshot(&slug, &profile, &dest).operation("Export profile")?;
         encode_json(&ProfileResult::Exported { path: dest_path, warnings }, "Serialize profile export")
     }).await
 }

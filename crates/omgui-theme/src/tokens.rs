@@ -210,7 +210,7 @@ pub struct TokenSet {
 
 pub(super) enum Setting<'a> {
     Number(f32),
-    Spacing(f32),
+    Scaled(f32, f32),
     Integer(u64),
     Flag(bool),
     Text(String),
@@ -657,6 +657,12 @@ impl TokenSet {
             ChromePaint::System => Text("system".into()),
             ChromePaint::Paint(p) => Color(p),
         };
+        for &r in TextRole::ALL { add("text", r.as_str(), Scaled(self.text_base(r), self.text_scale)); }
+        for &r in SpaceRole::ALL { add("space", r.as_str(), Scaled(self.space_base(r), self.space_scale)); }
+        for &r in RadiusRole::ALL { add("radius", r.as_str(), Number(self.radius(r))); }
+        for &r in AlphaRole::ALL { add("alpha", r.as_str(), Number(self.alpha(r))); }
+        for &r in LayoutRole::ALL { add("layout", r.as_str(), Number(self.layout(r))); }
+        for &r in LineRole::ALL { add("line", r.as_str(), Number(self.line(r))); }
         add("line", "height", Number(self.line_height));
         add("scale", "text", Number(self.text_scale));
         add("scale", "space", Number(self.space_scale));
@@ -683,7 +689,7 @@ impl TokenSet {
             if let Some(pattern) = &g.pattern {
                 add("window.ground.pattern", "kind", Text(pattern.kind.as_str().into()));
                 add("window.ground.pattern", "color", Color(pattern.color));
-                add("window.ground.pattern", "spacing", Spacing(pattern.spacing));
+                add("window.ground.pattern", "spacing", Scaled(pattern.spacing, self.space_scale));
                 add("window.ground.pattern", "size", Number(pattern.size));
                 add("window.ground.pattern", "seed", Integer(pattern.seed));
             }
@@ -705,18 +711,12 @@ impl TokenSet {
         }
         let mut out = toml::Table::new();
         out.insert("color".into(), section(ColorRole::ALL, ColorRole::as_str, |r| color_value(self.color(r))).into());
-        out.insert("text".into(), section(TextRole::ALL, TextRole::as_str, |r| number(self.text_base(r))).into());
-        out.insert("space".into(), section(SpaceRole::ALL, SpaceRole::as_str, |r| number(self.space_base(r))).into());
-        out.insert("radius".into(), section(RadiusRole::ALL, RadiusRole::as_str, |r| number(self.radius(r))).into());
-        out.insert("alpha".into(), section(AlphaRole::ALL, AlphaRole::as_str, |r| number(self.alpha(r))).into());
-        out.insert("layout".into(), section(LayoutRole::ALL, LayoutRole::as_str, |r| number(self.layout(r))).into());
-        out.insert("line".into(), section(LineRole::ALL, LineRole::as_str, |r| number(self.line(r))).into());
         out.insert("font".into(), section(TextRole::ALL, TextRole::as_str, |r| export_font(self.font(r))).into());
         self.settings(|section, name, value| {
             use Setting::*;
             let table = section.split('.').fold(&mut out, subtable);
             table.insert(name.into(), match value {
-                Number(n) | Spacing(n) => number(n),
+                Number(n) | Scaled(n, _) => number(n),
                 Integer(n) => toml::Value::Integer(n as i64),
                 Flag(b) => b.into(),
                 Text(s) => s.into(),
