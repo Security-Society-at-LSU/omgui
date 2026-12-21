@@ -14,6 +14,7 @@ mod session_tests;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::sync::Arc;
+use omgui_session::services::Sessions as _;
 use omgui_core_api::attr;
 
 use napi::bindgen_prelude::Buffer;

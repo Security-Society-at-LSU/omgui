@@ -15,7 +15,6 @@ pub static HARNESSES: omgui_harness_runtime::registry::Registry = omgui_harness_
 ]);
 
 mod api;
-mod capabilities;
 mod configuration;
 pub mod decision;
 pub mod delegation;

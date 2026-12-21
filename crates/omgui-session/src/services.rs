@@ -13,7 +13,7 @@ pub type Retirement = Shared<BoxFuture<'static, Result<()>>>;
 #[async_trait::async_trait]
 pub trait Sessions: Send + Sync {
     fn library(&self) -> &Arc<Library>;
-    fn snapshot(&self, id: &str) -> Result<Arc<Dom>>;
+    fn snapshot(&self, id: &str) -> Result<Arc<Dom>> { self.library().load(id) }
     fn bindings(&self) -> Vec<String>;
     fn binding(&self, id: &str) -> Option<Arc<dyn HarnessSession>>;
     fn binding_and_writer(&self, id: &str) -> Option<(Arc<dyn HarnessSession>, Arc<SessionWriter>)>;

@@ -28,6 +28,7 @@ use crate::turn_policy::TurnPolicy;
 use crate::{AppEvent, Application, RegisteredAdapter};
 
 mod prompt_queue;
+mod services;
 use omgui_session::workspace::PromptDelivery;
 use omgui_harness_api::workspace::{PromptMode, QueuedDelivery};
 use prompt_queue::PromptQueue;
@@ -284,8 +285,6 @@ impl Application {
     pub(crate) fn orchestration_revision(&self, id: &str) -> Option<(Arc<SessionWriter>, Arc<AtomicU64>)> {
         self.with_live(id, |bound| (bound.writer.clone(), bound.orchestration_revision.clone()))
     }
-
-    pub fn session_disconnect(&self, id: &str) -> Option<String> { self.existing_slot(id)?.state.locked().disconnect_reason() }
 
     pub fn snapshot(&self, id: &str) -> Result<Arc<Dom>> { self.library().load(id) }
 
@@ -701,10 +700,6 @@ impl Application {
         Some(state.selected_mut(expected)?.turn_policy.clone())
     }
 
-    pub fn binding_and_writer(&self, id: &str) -> Option<(Arc<dyn HarnessSession>, Arc<SessionWriter>)> {
-        self.with_live(id, |bound| (bound.running.clone(), bound.writer.clone()))
-    }
-
     fn with_live<T>(&self, id: &str, visit: impl FnOnce(&mut Bound) -> T) -> Option<T> {
         let slot = self.existing_slot(id)?;
         slot.state.locked().live().map(visit)
@@ -834,10 +829,6 @@ impl Application {
 
     pub async fn interrupt(&self, id: &str) -> Result<()> {
         self.interrupt_inner(id, None).await
-    }
-
-    pub async fn interrupt_bound(&self, id: &str, binding: &Arc<dyn HarnessSession>) -> Result<()> {
-        self.interrupt_inner(id, Some(binding)).await
     }
 
     async fn interrupt_inner(&self, id: &str, expected: Option<&Arc<dyn HarnessSession>>) -> Result<()> {

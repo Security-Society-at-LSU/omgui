@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use omgui_session::services::Sessions as _;
 use omgui_bus::SessionWriter;
 use omgui_harness_api::{NoticeAdmission, NoticeSender, Prompt, SessionState};
 use omgui_harness_runtime::HarnessSession;

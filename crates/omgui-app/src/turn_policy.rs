@@ -108,18 +108,6 @@ impl Application {
         });
     }
 
-    pub fn reset_turn_hooks(&self, harness: &str, hook: SessionHook) {
-        for id in self.bindings() {
-            let Some(running) = self.binding(&id).filter(|running| running.harness() == harness) else { continue; };
-            let Some(policy) = self.turn_policy(&id, &running) else { continue; };
-            let mut state = policy.locked();
-            match hook {
-                SessionHook::Rules => state.hooks.clear_rules(),
-                SessionHook::Advisor => { state.epoch += 1; state.hooks.clear_note(); }
-            }
-        }
-    }
-
     pub(super) fn clear_rewound_notes(&self, id: &str, running: &Arc<dyn HarnessSession>) {
         if let Some(policy) = self.turn_policy(id, running) {
             let mut policy = policy.locked();

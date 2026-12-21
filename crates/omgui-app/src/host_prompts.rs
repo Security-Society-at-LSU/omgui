@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use omgui_session::services::Sessions as _;
 use omgui_bus::SessionWriter;
 use omgui_harness_api::Answer;
 use omgui_harness_runtime::HarnessSession;
