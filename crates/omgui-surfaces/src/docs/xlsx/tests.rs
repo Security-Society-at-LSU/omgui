@@ -89,3 +89,29 @@ fn a_workbook_round_trips_to_sheets_cells_and_a_grid() {
     assert_eq!(doc.render_page(2, 1.0, &Fonts::none()).unwrap_err().code, Errc::InvalidArgument);
     assert_eq!(XlsxDoc::parse(b"PK\x03\x04 not a workbook").err().map(|e| e.code), Some(Errc::Parse));
 }
+
+#[test]
+fn sheet_bounds_include_uncached_formulas_and_allow_empty_sheets() {
+    use crate::docs::ooxml::tests::{rels, zip_parts};
+    let bytes = zip_parts([
+        ("_rels/.rels", rels(&[("rId1", "officeDocument", "xl/workbook.xml")])),
+        ("xl/workbook.xml", br#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+            <sheets><sheet name="Empty" sheetId="1" r:id="rId1"/><sheet name="Calc" sheetId="2" r:id="rId2"/></sheets>
+        </workbook>"#.to_vec()),
+        ("xl/_rels/workbook.xml.rels", rels(&[("rId1", "worksheet", "worksheets/empty.xml"), ("rId2", "worksheet", "worksheets/calc.xml")])),
+        ("xl/worksheets/empty.xml", b"<worksheet><sheetData/></worksheet>".to_vec()),
+        ("xl/worksheets/calc.xml", br#"<worksheet><sheetData>
+            <row r="2"><c r="B2"><v>3</v></c></row>
+            <row r="4"><c r="D4"><f>B2+1</f></c></row>
+        </sheetData></worksheet>"#.to_vec()),
+    ]);
+    let doc = XlsxDoc::parse(&bytes).unwrap();
+    assert_eq!(doc.sheets(), [
+        SheetInfo { name: "Empty".into(), rows: 0, columns: 0, start: None },
+        SheetInfo { name: "Calc".into(), rows: 3, columns: 3, start: Some("B2".into()) },
+    ]);
+    assert_eq!(doc.cells(None, "A1:Z100").unwrap().range, "A1");
+    let block = doc.cells(Some("Calc"), "B2:Z100").unwrap();
+    assert_eq!(block.range, "B2:D4");
+    assert_eq!(block.rows[2][2], CellOut { address: "D4".into(), value: Cell::Empty, formula: Some("B2+1".into()) });
+}
