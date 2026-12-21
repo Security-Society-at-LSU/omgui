@@ -56,7 +56,7 @@ fn rejects_a_tampered_or_incomplete_staged_payload() {
     let exe = app_handoff(root, &v("0.1.0")).expect("the staged build starts");
     std::fs::write(&exe, b"tampered").unwrap();
     assert_eq!(app_handoff(root, &v("0.1.0")), None, "a rewritten executable is not launched");
-    let extra = omgui_fs::testing::fixture_file(exe.parent().unwrap().join("injected"), b"void 0");
+    std::fs::write(exe.parent().unwrap().join("injected"), b"void 0").unwrap();
     assert_eq!(app_handoff(root, &v("0.1.0")), None, "an extra payload file is not launched");
 
     stage_active(root, "0.1.1-nightly.10", true);

@@ -317,8 +317,7 @@ fn program_approval_distinguishes_bundles_and_rechecks_a_changed_held_invocation
     let (dir, jam) = Fixture::with_permissions("ask");
     let cwd = dir.path();
     let source = single("['./check.sh', 'two words']");
-    let project = cwd.join("./check.sh");
-    std::fs::write(&project, "#!/bin/sh\nprintf 'project:%s\\n' \"$1\"\n").unwrap();
+    let project = omgui_fs::testing::fixture_file(cwd.join("./check.sh"), "#!/bin/sh\nprintf 'project:%s\\n' \"$1\"\n");
     std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755)).unwrap();
     let a = install_bundle(cwd, "bundle-a", &source).join("./check.sh");
     let b = install_bundle(cwd, "bundle-b", &source).join("./check.sh");
@@ -372,8 +371,7 @@ fn graph_apply_does_not_approve_a_bundle_invocation_that_changed_after_review() 
     let cwd = dir.path();
     let folder = install_bundle(cwd, "bundle", "description = 'Bundle under edit'\n");
     let script = omgui_fs::testing::fixture_file(folder.join("check.sh"), "echo bundled\n");
-    let project = cwd.join("check.sh");
-    std::fs::write(&project, "#!/bin/sh\necho project\n").unwrap();
+    let project = omgui_fs::testing::fixture_file(cwd.join("check.sh"), "#!/bin/sh\necho project\n");
     std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755)).unwrap();
     jam.start_bundle("bundle");
     let id = jam.latest().id;
