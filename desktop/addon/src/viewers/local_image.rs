@@ -16,10 +16,7 @@ use omgui_napi::{Operation, validate_session_id};
 enum Unavailable { Missing, Disallowed, Unsupported }
 
 fn local_root<'a>(dom: &'a Dom, id: &str, owner: &str) -> Option<&'a Path> {
-    let root = dom.root()?;
-    if root.str_attr(attr::ID) != Some(id) || root.str_attr(attr::NODE) != Some(owner) {
-        return None;
-    }
+    let root = super::owned_root(dom, id, owner)?;
     root.str_attr(attr::CWD).map(Path::new).filter(|path| path.is_absolute())
 }
 

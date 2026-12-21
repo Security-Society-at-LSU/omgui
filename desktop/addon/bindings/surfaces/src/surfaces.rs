@@ -16,7 +16,7 @@ use omgui_harness_api::Capabilities;
 use omgui_harness_runtime::SessionConfig;
 use crate::host;
 use omgui_surfaces::docs::{Format, LinkTarget, Paged, open_pages};
-use omgui_surfaces::pixels::{self, MAX_EDGE};
+use omgui_surfaces::pixels::{self, MAX_EDGE, RgbaImage};
 use omgui_surfaces::{CaptureMode, HubConfig, HubEvent, Listed, McpEndpoint, Opened, Origin, SurfaceHub, normalize_url, visible_to};
 use omgui_util_api::LockExt;
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,12 @@ const MAX_PAGE_PIXELS: f64 = 32.0 * 1024.0 * 1024.0;
 const SCALE_RANGE: (f64, f64) = (0.05, 8.0);
 
 type Stamp = (SystemTime, u64);
+type Cache<T> = HashMap<SurfaceUri, (Weak<dyn Surface>, Arc<T>)>;
+
+fn cached<T: ?Sized>(cache: &Cache<T>, opened: &Opened) -> Option<Arc<T>> {
+    let (source, value) = cache.get(&opened.info.uri)?;
+    source.ptr_eq(&Arc::downgrade(&opened.surface)).then(|| value.clone())
+}
 
 #[derive(Default)]
 struct Workspace(OnceCell<Arc<Surfaces>>);
@@ -64,15 +70,14 @@ struct Surfaces {
     data_dir: PathBuf,
     endpoint: OnceCell<Option<McpEndpoint>>,
     revision: watch::Sender<u64>,
-    viewers: Mutex<HashMap<SurfaceUri, Arc<Viewer>>>,
+    viewers: Mutex<Cache<Viewer>>,
     files: Mutex<HashMap<SurfaceUri, File>>,
-    remote_pages: Mutex<HashMap<SurfaceUri, Arc<dyn Paged>>>,
+    remote_pages: Mutex<Cache<dyn Paged>>,
     #[cfg(not(test))]
     snapshots: Mutex<HashMap<SurfaceUri, preview::SnapshotFile>>,
     #[cfg(not(test))]
     snapshot_open: tokio::sync::Mutex<()>,
-    pump: OnceLock<AbortHandle>,
-    mcp: OnceLock<AbortHandle>,
+    tasks: Mutex<[Option<AbortHandle>; 2]>,
     closed: AtomicBool,
 }
 
@@ -184,15 +189,15 @@ fn web_url(url: &str) -> Result<String> {
     }
 }
 
-async fn poll(counter: &watch::Sender<u64>, wait_ms: Option<u32>, newer: impl Fn(u64) -> bool) -> Option<u64> {
+async fn poll<T: Clone>(counter: &watch::Sender<T>, wait_ms: Option<u32>, newer: impl Fn(&T) -> bool) -> Option<T> {
     let mut changes = counter.subscribe();
-    if !newer(*changes.borrow_and_update()) {
+    if !newer(&changes.borrow_and_update()) {
         let wait = Duration::from_millis(u64::from(wait_ms.unwrap_or(0))).min(MAX_WAIT);
-        if wait.is_zero() || tokio::time::timeout(wait, changes.wait_for(|n| newer(*n))).await.is_err() {
+        if wait.is_zero() || tokio::time::timeout(wait, changes.wait_for(newer)).await.is_err() {
             return None;
         }
     }
-    Some(*counter.borrow())
+    Some(counter.borrow().clone())
 }
 
 fn is_html(path: &Path) -> bool {
@@ -280,7 +285,7 @@ impl omgui_napi::Resource for Workspace {
     async fn shutdown(&self) -> Result<()> {
         let Some(surfaces) = self.0.get() else { return Ok(()) };
         surfaces.closed.store(true, Ordering::Release);
-        for task in [surfaces.pump.get(), surfaces.mcp.get()].into_iter().flatten() {
+        for task in surfaces.tasks.locked().iter().flatten() {
             task.abort();
         }
         surfaces.hub.close_admission().await;
@@ -304,11 +309,9 @@ impl Surfaces {
             Ok(config)
         }).await?;
         let surfaces = Self::new(SurfaceHub::new(config), data_dir);
-        if let Some(watch) = (host().observe)(lease, surfaces.hub.clone(), surfaces.revision.clone()).await {
-            let _ = surfaces.mcp.set(watch);
-        }
+        let mcp = (host().observe)(lease, surfaces.hub.clone(), surfaces.revision.clone()).await;
         let pump = tokio::spawn(pump(Arc::downgrade(&surfaces), surfaces.hub.events()));
-        let _ = surfaces.pump.set(pump.abort_handle());
+        *surfaces.tasks.locked() = [Some(pump.abort_handle()), mcp];
         Ok(surfaces)
     }
 
@@ -325,8 +328,7 @@ impl Surfaces {
             snapshots: Mutex::default(),
             #[cfg(not(test))]
             snapshot_open: tokio::sync::Mutex::new(()),
-            pump: OnceLock::new(),
-            mcp: OnceLock::new(),
+            tasks: Mutex::default(),
             closed: AtomicBool::new(false),
         })
     }
@@ -340,10 +342,7 @@ impl Surfaces {
     }
 
     async fn show_agent_file(&self, path: PathBuf, owner: Option<String>) {
-        if self.closed.load(Ordering::Acquire) {
-            return;
-        }
-        if owner.as_deref().is_some_and(|owner| validate_session_id(owner).is_err()) {
+        if self.closed.load(Ordering::Acquire) || session_arg(owner.as_deref()).is_err() {
             return;
         }
         if let Err(error) = open_file_surface(self, owner.as_deref(), &path).await {
@@ -364,7 +363,8 @@ impl Surfaces {
 
     fn prune(&self) {
         let open = self.hub.open_surfaces();
-        let is_open = |uri: &SurfaceUri| open.iter().any(|opened| &opened.info.uri == uri);
+        let uris: std::collections::HashSet<_> = open.iter().map(|opened| &opened.info.uri).collect();
+        let is_open = |uri: &SurfaceUri| uris.contains(uri);
         self.viewers.locked().retain(|uri, _| is_open(uri));
         self.files.locked().retain(|uri, _| is_open(uri));
         self.remote_pages.locked().retain(|uri, _| is_open(uri));
@@ -378,15 +378,9 @@ impl Surfaces {
     }
 
     fn entry(&self, info: SurfaceInfo, origin: &Origin, shared: bool) -> Entry {
-        let offer = offer(info, origin);
-        let files = self.files.locked();
-        let file = files.get(&offer.uri);
-        Entry {
-            offer,
-            shared,
-            version: file.map_or(0, |file| file.version),
-            problem: file.and_then(|file| file.problem.clone()),
-        }
+        let (version, problem) = self.files.locked().get(&info.uri)
+            .map(|file| (file.version, file.problem.clone())).unwrap_or_default();
+        Entry { offer: offer(info, origin), shared, version, problem }
     }
 
     fn entry_json(&self, opened: &Opened) -> Result<String> {
@@ -429,22 +423,22 @@ impl Surfaces {
     }
 
     async fn check_files(&self) {
-        let tracked: Vec<(SurfaceUri, PathBuf, Option<Stamp>)> = self.files.locked().iter()
+        let tracked: Vec<_> = self.files.locked().iter()
             .map(|(uri, file)| (uri.clone(), file.path.clone(), file.stamp))
             .collect();
         if tracked.is_empty() {
             return;
         }
         let Ok(stamps) = tokio::task::spawn_blocking(move || {
-            tracked.into_iter().map(|(uri, path, old)| (uri, old, stamp(&path))).collect::<Vec<_>>()
+            tracked.into_iter().filter_map(|(uri, path, old)| {
+                let now = stamp(&path)?;
+                (old != Some(now)).then_some((uri, now))
+            }).collect::<Vec<_>>()
         }).await else { return };
-        for (uri, old, now) in stamps {
-            if now.is_none() || now == old {
-                continue;
-            }
+        for (uri, now) in stamps {
             let reloaded = self.hub.reload(&uri).await;
             if let Some(file) = self.files.locked().get_mut(&uri) {
-                file.stamp = now;
+                file.stamp = Some(now);
                 match reloaded {
                     Ok(()) => (file.version, file.problem) = (file.version.wrapping_add(1), None),
                     Err(error) => file.problem = Some(format!("Reloading the changed file failed: {error}")),
@@ -455,21 +449,21 @@ impl Surfaces {
     }
 
     fn expire_viewers(&self) {
-        self.viewers.locked().retain(|_, viewer| viewer.polled.locked().elapsed() < VIEWER_IDLE);
+        self.viewers.locked().retain(|_, (_, viewer)| viewer.polled.locked().elapsed() < VIEWER_IDLE);
     }
 
     fn viewer(&self, opened: &Opened) -> Result<Arc<Viewer>> {
         let uri = &opened.info.uri;
         let mut viewers = self.viewers.locked();
-        if let Some(viewer) = viewers.get(uri) {
+        if let Some(viewer) = cached(&viewers, opened) {
             viewer.touch();
-            return Ok(Arc::clone(viewer));
+            return Ok(viewer);
         }
         let frames = opened.surface.frames().operation("Follow the surface")?;
         let viewer = Arc::new(Viewer::new());
         let task = tokio::spawn(follow(Arc::downgrade(&viewer), Arc::clone(&opened.surface), frames));
         let _ = viewer.task.set(task.abort_handle());
-        viewers.insert(uri.clone(), Arc::clone(&viewer));
+        viewers.insert(uri.clone(), (Arc::downgrade(&opened.surface), Arc::clone(&viewer)));
         Ok(viewer)
     }
 
@@ -480,7 +474,7 @@ impl Surfaces {
                 let (version, pages) = self.hub.document(uri).operation("Read the document")?.pages();
                 (version, Some(pages))
             }
-            _ => (0, self.remote_pages.locked().get(uri).cloned()),
+            _ => (0, cached(&self.remote_pages.locked(), opened)),
         };
         if expected.is_some_and(|v| v != version) {
             return Err(Error::from_reason("The document changed on disk; it is reloading"));
@@ -492,7 +486,7 @@ impl Surfaces {
         let format = Format::from_mime(&document.mime)
             .ok_or_else(|| Error::from_reason(format!("{uri} is a {} document, which has no pages", document.mime)))?;
         let pages: Arc<dyn Paged> = blocking(move || open_pages(format, &document.data).operation("Open the document")).await?.into();
-        self.remote_pages.locked().insert(uri.clone(), pages.clone());
+        self.remote_pages.locked().insert(uri.clone(), (Arc::downgrade(&opened.surface), pages.clone()));
         Ok((version, pages))
     }
 }
@@ -500,7 +494,7 @@ impl Surfaces {
 async fn resolve(data_dir: String, session: Option<String>, uri: &SurfaceUri, mode: SurfaceMode) -> Result<(Arc<Surfaces>, Opened)> {
     let surfaces = surfaces(data_dir).await?;
     let opened = surfaces.visible(uri, session.as_deref())?;
-    match (opened.surface.info().mode, mode) {
+    match (opened.info.mode, mode) {
         (SurfaceMode::Document, SurfaceMode::Pixel) => Err(invalid(format!("{uri} is a document, it has no live picture"))),
         (SurfaceMode::Pixel, SurfaceMode::Document) => Err(invalid(format!("{uri} is a live surface, it has no pages"))),
         _ => Ok((surfaces, opened)),
@@ -533,17 +527,12 @@ async fn pump(surfaces: Weak<Surfaces>, mut events: broadcast::Receiver<HubEvent
 
 #[derive(Default)]
 struct Picture {
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
-    jpeg: Option<Bytes>,
-    seq: u64,
+    rgba: Option<Arc<RgbaImage>>,
     encoded: Option<Encoded>,
 }
 
 #[derive(Clone)]
 struct Encoded {
-    seq: u64,
     width: u32,
     height: u32,
     mime: &'static str,
@@ -564,24 +553,26 @@ impl Picture {
         if frame.encoding.is_video() {
             return fail(Errc::Unsupported, format!("the surface streams {:?} video, which this tile can't show", frame.encoding));
         }
-        let resized = (frame.width, frame.height) != (self.width, self.height);
+        let (width, height) = (frame.width, frame.height);
         if full_jpeg(frame) {
-            (self.width, self.height, self.jpeg) = (frame.width, frame.height, Some(frame.data.clone()));
-            if resized {
-                self.rgba = Vec::new();
-            }
-        } else {
-            let len = pixels::rgba_len(frame.width, frame.height).unwrap_or(usize::MAX);
-            match self.jpeg.take() {
-                Some(jpeg) if !resized => self.rgba = pixels::decode_jpeg(&jpeg)?.data,
-                _ => {}
-            }
-            if resized || self.rgba.len() != len {
-                (self.width, self.height, self.rgba) = (frame.width, frame.height, vec![0; len]);
-            }
-            pixels::apply_still(&mut self.rgba, self.width, self.height, frame)?;
+            self.rgba = None;
+            self.encoded = Some(Encoded { width, height, mime: "image/jpeg", data: frame.data.clone() });
+            return Ok(());
         }
-        self.seq += 1;
+        if let Some(image) = &mut self.rgba && (image.width, image.height) == (width, height) {
+            pixels::apply_still(&mut Arc::make_mut(image).data, width, height, frame)?;
+        } else {
+            let mut data = match &self.encoded {
+                Some(previous) if previous.mime == "image/jpeg" && (previous.width, previous.height) == (width, height) =>
+                    pixels::decode_jpeg(&previous.data)?.data,
+                _ => Vec::new(),
+            };
+            let len = pixels::rgba_len(width, height).unwrap_or(usize::MAX);
+            if data.len() != len { data = vec![0; len]; }
+            pixels::apply_still(&mut data, width, height, frame)?;
+            self.rgba = Some(Arc::new(RgbaImage { width, height, data }));
+        }
+        self.encoded = None;
         Ok(())
     }
 }
@@ -595,8 +586,7 @@ fn next_generation() -> u64 {
 struct Viewer {
     started: Instant,
     picture: Mutex<Picture>,
-    problem: Mutex<Option<String>>,
-    generation: watch::Sender<u64>,
+    generation: watch::Sender<(u64, Option<String>)>,
     polled: Mutex<Instant>,
     next_input: tokio::sync::Mutex<u64>,
     task: OnceLock<AbortHandle>,
@@ -615,8 +605,7 @@ impl Viewer {
         Self {
             started: Instant::now(),
             picture: Mutex::default(),
-            problem: Mutex::default(),
-            generation: watch::channel(next_generation()).0,
+            generation: watch::channel((next_generation(), None)).0,
             polled: Mutex::new(Instant::now()),
             next_input: tokio::sync::Mutex::new(1),
             task: OnceLock::new(),
@@ -628,38 +617,21 @@ impl Viewer {
     }
 
     fn show(&self, frame: &Frame) {
-        let applied = self.picture.locked().apply(frame);
-        *self.problem.locked() = applied.err().map(|error| error.to_string());
-        self.bump();
-    }
-
-    fn fail(&self, problem: &str) {
-        *self.problem.locked() = Some(problem.to_owned());
-        self.bump();
-    }
-
-    fn bump(&self) {
-        self.generation.send_replace(next_generation());
+        let problem = self.picture.locked().apply(frame).err().map(|error| error.to_string());
+        self.generation.send_replace((next_generation(), problem));
     }
 
     fn encoded(&self) -> omgui_util_api::error::Result<Option<Encoded>> {
-        let (seq, width, height, rgba) = {
+        let image = {
             let picture = self.picture.locked();
-            if picture.seq == 0 {
-                return Ok(None);
-            }
-            if let Some(encoded) = picture.encoded.as_ref().filter(|encoded| encoded.seq == picture.seq) {
-                return Ok(Some(encoded.clone()));
-            }
-            if let Some(jpeg) = &picture.jpeg {
-                let (seq, width, height) = (picture.seq, picture.width, picture.height);
-                return Ok(Some(Encoded { seq, width, height, mime: "image/jpeg", data: jpeg.clone() }));
-            }
-            (picture.seq, picture.width, picture.height, picture.rgba.clone())
+            if let Some(encoded) = &picture.encoded { return Ok(Some(encoded.clone())); }
+            let Some(image) = &picture.rgba else { return Ok(None) };
+            Arc::clone(image)
         };
-        let encoded = Encoded { seq, width, height, mime: "image/png", data: Bytes::from(png(width, height, &rgba)?) };
+        let (width, height) = (image.width, image.height);
+        let encoded = Encoded { width, height, mime: "image/png", data: Bytes::from(png(width, height, &image.data)?) };
         let mut picture = self.picture.locked();
-        if picture.seq == seq {
+        if picture.rgba.as_ref().is_some_and(|current| Arc::ptr_eq(current, &image)) {
             picture.encoded = Some(encoded.clone());
         }
         Ok(Some(encoded))
@@ -689,7 +661,7 @@ async fn follow(viewer: Weak<Viewer>, surface: Arc<dyn Surface>, mut frames: bro
                 let _ = surface.request_keyframe().await;
             }
             Err(RecvError::Closed) => {
-                viewer.fail("The surface closed");
+                viewer.generation.send_replace((next_generation(), Some("The surface closed".into())));
                 return;
             }
         }
@@ -773,7 +745,7 @@ pub(crate) async fn surfaces_snapshot(
 ) -> Result<Option<String>> {
     session_arg(session.as_deref())?;
     let surfaces = surfaces(data_dir).await?;
-    let newer = |n: u64| known.as_deref() != Some(n.to_string().as_str());
+    let newer = |n: &u64| known.as_deref() != Some(n.to_string().as_str());
     let Some(current) = poll(&surfaces.revision, wait_ms, newer).await else { return Ok(None) };
     surfaces.snapshot(current, session.as_deref()).await.map(Some)
 }
@@ -783,7 +755,6 @@ pub(crate) async fn surfaces_open_url(data_dir: String, session: Option<String>,
     session_arg(session.as_deref())?;
     let url = web_url(&url)?;
     let surfaces = surfaces(data_dir).await?;
-    surfaces.ensure_running()?;
     let opened = surfaces.hub.open_browser(&url, session.clone()).await.operation("Open the page")?;
     surfaces.opened_entry(&opened, session.as_deref())
 }
@@ -794,7 +765,6 @@ pub(crate) async fn surfaces_open_file(data_dir: String, session: Option<String>
     let path = PathBuf::from(path);
     omgui_napi::invalid_if(!path.is_absolute(), "Choose the file to open")?;
     let surfaces = surfaces(data_dir).await?;
-    surfaces.ensure_running()?;
     open_file_surface(&surfaces, session.as_deref(), &path).await
 }
 
@@ -843,7 +813,6 @@ pub(crate) async fn surfaces_connect(
     }
     let password = password.filter(|password| !password.is_empty());
     let surfaces = surfaces(data_dir).await?;
-    surfaces.ensure_running()?;
     let opened = surfaces.hub.open_vm(&address, password, session.clone()).await
         .operation(&format!("Connect to {address}"))?;
     surfaces.opened_entry(&opened, session.as_deref())
@@ -853,7 +822,6 @@ pub(crate) async fn surfaces_connect(
 pub(crate) async fn surfaces_open_available(data_dir: String, session: Option<String>, uri: String) -> Result<String> {
     let uri = session_uri(session.as_deref(), &uri)?;
     let surfaces = surfaces(data_dir).await?;
-    surfaces.ensure_running()?;
     if surfaces.hub.opened(&uri).is_some() {
         return surfaces.entry_json(&surfaces.visible(&uri, session.as_deref())?);
     }
@@ -910,22 +878,18 @@ pub(crate) async fn surfaces_frame(
     let (surfaces, opened) = resolve(data_dir, session, &uri, SurfaceMode::Pixel).await?;
     let viewer = surfaces.viewer(&opened)?;
     drop(surfaces);
-    let newer = |n: u64| known.is_none_or(|known| i64::try_from(n).unwrap_or(i64::MAX) > known);
-    let Some(current) = poll(&viewer.generation, wait_ms, newer).await else { return Ok(None) };
-    let problem = viewer.problem.locked().clone();
+    let generation = |n| i64::try_from(n).unwrap_or(i64::MAX);
+    let Some((current, problem)) = poll(&viewer.generation, wait_ms, |(n, _)| known.is_none_or(|k| generation(*n) > k)).await else {
+        return Ok(None);
+    };
     let reader = Arc::clone(&viewer);
     let encoded = blocking(move || reader.encoded().operation("Show the surface")).await?;
     viewer.touch();
-    Ok(Some(match encoded {
-        Some(Encoded { width, height, mime, data, .. }) => SurfaceFrame {
-            generation: i64::try_from(current).unwrap_or(i64::MAX),
-            width, height, mime: mime.to_owned(), data: Some(data.to_vec().into()), problem,
-        },
-        None => SurfaceFrame {
-            generation: i64::try_from(current).unwrap_or(i64::MAX),
-            width: 0, height: 0, mime: String::new(), data: None, problem,
-        },
-    }))
+    let (width, height, mime, data) = match encoded {
+        Some(frame) => (frame.width, frame.height, frame.mime, Some(frame.data.to_vec().into())),
+        None => (0, 0, "", None),
+    };
+    Ok(Some(SurfaceFrame { generation: generation(current), width, height, mime: mime.to_owned(), data, problem }))
 }
 
 #[napi]
@@ -956,7 +920,7 @@ pub(crate) async fn surfaces_document(data_dir: String, session: Option<String>,
     let uri = session_uri(session.as_deref(), &uri)?;
     let (surfaces, opened) = resolve(data_dir, session, &uri, SurfaceMode::Document).await?;
     let (version, document) = surfaces.paper(&opened, None).await?;
-    let format = Format::from_mime(opened.surface.info().mime.as_deref().unwrap_or_default());
+    let format = opened.surface.info().mime.as_deref().and_then(Format::from_mime);
     blocking(move || {
         let pages = (0..document.page_count()).map(|index| {
             let size = document.page_size(index).operation("Read the page size")?;

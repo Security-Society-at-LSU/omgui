@@ -80,7 +80,7 @@ impl Surfaces {
                 preview_page(pages.as_ref(), &fonts, EDGE).operation("Preview the page")
             }).await?
         } else {
-            let viewer = self.viewers.locked().get(&opened.info.uri).cloned();
+            let viewer = cached(&self.viewers.locked(), opened);
             let shown = match viewer {
                 Some(viewer) => blocking(move || viewer.encoded().operation("Read the picture")).await?,
                 None => None,

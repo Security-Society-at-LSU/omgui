@@ -23,10 +23,7 @@ struct Origin<'a> {
 }
 
 fn origin<'a>(dom: &'a Dom, session: &str, owner: &str, result_id: NodeId) -> Option<Origin<'a>> {
-    let root = dom.root()?;
-    if root.str_attr(attr::ID) != Some(session) || root.str_attr(attr::NODE) != Some(owner) {
-        return None;
-    }
+    let root = super::owned_root(dom, session, owner)?;
     let result = dom.get(result_id)?;
     let call = dom.get(result.parent)?;
     if dom.children_of_kind(call.id, ElementKind::Result).last()?.id != result_id {
@@ -134,6 +131,18 @@ mod tests {
     use omgui_core_api::{CallStatus, schema::native_attr::OMP_FULL_OUTPUT};
     use serde_json::json;
 
+    fn bash_call(w: &DomWriter<'_>, session: &str, owner: &str, native_id: &str, native_file: &str) -> (NodeId, NodeId) {
+        let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
+            (attr::HARNESS, omgui_core_api::Value::from("omp")), (attr::ID, session.into()), (attr::NODE, owner.into()),
+            (attr::NATIVE_ID, native_id.into()), (OMP_SESSION_FILE, native_file.into()), (attr::CREATED, 1i64.into()),
+        ], "").unwrap();
+        let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, "done")], "").unwrap();
+        let call = w.insert(turn, ElementKind::Call, [
+            (attr::TOOL, "bash"), (attr::CALL_ID, "call-A"), (attr::STATUS, CallStatus::Done.as_str()),
+        ], "").unwrap();
+        (root, call)
+    }
+
     fn result(tool_call: &str, artifact: &str, bytes: usize) -> Value {
         json!({
             "type":"message",
@@ -159,14 +168,7 @@ mod tests {
             fs::write(scoped.join("0.log"), output).unwrap();
             let writer = app.library().create("s").unwrap().writer;
             let w = DomWriter::new(&*writer);
-            let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-                (attr::HARNESS, omgui_core_api::Value::from("omp")), (attr::ID, "s".into()), (attr::NODE, app.node().into()),
-                (attr::NATIVE_ID, "first".into()), (OMP_SESSION_FILE, native.to_str().unwrap().into()), (attr::CREATED, 1i64.into()),
-            ], "").unwrap();
-            let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, "done")], "").unwrap();
-            let call = w.insert(turn, ElementKind::Call, [
-                (attr::TOOL, "bash"), (attr::CALL_ID, "call-A"), (attr::STATUS, CallStatus::Done.as_str()),
-            ], "").unwrap();
+            let (_, call) = bash_call(&w, "s", app.node(), "first", native.to_str().unwrap());
             let id = w.insert(call, ElementKind::Result, [(OMP_FULL_OUTPUT, format!("first:0:{}", output.len()))], "preview").unwrap();
             let read = async || read_full_output(dir.into(), "s".into(), format!("s:{}", id.0)).await.unwrap();
             let record = |call: &str| {
@@ -225,13 +227,7 @@ mod tests {
     fn full_output_capabilities_ignore_tool_text_and_cannot_cross_sessions() {
         let sink = MemorySink::default();
         let w = DomWriter::new(&sink);
-        let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-            (attr::HARNESS, omgui_core_api::Value::from("omp")), (attr::ID, "first".into()), (attr::NODE, "local".into()),
-            (attr::NATIVE_ID, "native-first".into()), (OMP_SESSION_FILE, "/example/first.jsonl".into()), (attr::CREATED, 1i64.into()),
-        ], "").unwrap();
-        let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, "done")], "").unwrap();
-        let call = w.insert(turn, ElementKind::Call, [(attr::TOOL, "bash"), (attr::CALL_ID, "call-A"),
-            (attr::STATUS, CallStatus::Done.as_str())], "").unwrap();
+        let (root, call) = bash_call(&w, "first", "local", "native-first", "/example/first.jsonl");
         let forged = w.insert(call, ElementKind::Result, [(attr::IS_ERROR, false)], "Full output: local://0.log\nfirst:1").unwrap();
         let dom = sink.dom();
         assert!(origin(&dom, "first", "local", forged).is_none());

@@ -1,7 +1,6 @@
 use super::*;
 use omgui_napi::test_host::{response, with_workspace};
 use omgui_surfaces::docs::Fonts;
-use omgui_surfaces::pixels::RgbaImage;
 use serde_json::{Value, json};
 
 fn frame(width: u32, height: u32, region: Rect, encoding: Encoding, data: Vec<u8>) -> Frame {
@@ -77,9 +76,9 @@ async fn an_agent_show_opens_the_document_for_its_session() {
 fn a_rebuilt_viewer_offers_a_newer_picture_than_the_expired_one() {
     let expired = Viewer::new();
     expired.show(&frame(2, 2, full(2, 2), Encoding::Rgba, [4; 16].to_vec()));
-    let seen = *expired.generation.borrow();
+    let seen = expired.generation.borrow().0;
     let rebuilt = Viewer::new();
-    assert!(*rebuilt.generation.borrow() > seen, "a viewer created later is never behind a generation the renderer saw");
+    assert!(rebuilt.generation.borrow().0 > seen, "a viewer created later is never behind a generation the renderer saw");
 }
 
 #[test]
@@ -101,28 +100,31 @@ fn pictures_compose_regions_and_pass_whole_jpegs_through() {
     assert_eq!(picture.pixel(3, 1), Some([0, 0, 255, 255]));
     let left = picture.pixel(0, 0).unwrap();
     assert!(left[0] > 200 && left[1] < 40 && left[2] < 40, "the JPEG under the region stays: {left:?}");
-    assert!(viewer.problem.locked().is_none());
+    assert!(viewer.generation.borrow().1.is_none());
 }
 
 #[test]
 fn pictures_follow_a_resize_and_report_frames_they_cannot_show() {
     let viewer = Viewer::new();
     viewer.show(&frame(2, 2, full(2, 2), Encoding::Rgba, [9; 16].to_vec()));
+    let reading = viewer.picture.locked().rgba.clone().unwrap();
+    viewer.show(&frame(2, 2, full(2, 2), Encoding::Rgba, [8; 16].to_vec()));
+    assert_eq!(reading.pixel(0, 0), Some([9; 4]), "an in-flight encoder keeps its own frame");
     viewer.show(&frame(3, 1, full(3, 1), Encoding::Rgba, [7; 12].to_vec()));
     let picture = decoded(&viewer.encoded().unwrap().unwrap());
     assert_eq!((picture.width, picture.height), (3, 1));
     assert_eq!(picture.pixel(2, 0), Some([7; 4]));
 
-    let generation = *viewer.generation.borrow();
+    let generation = viewer.generation.borrow().0;
     viewer.show(&frame(3, 1, full(3, 1), Encoding::H264, vec![0; 8]));
-    assert!(*viewer.generation.borrow() > generation, "a problem wakes the renderer");
-    assert!(viewer.problem.locked().as_deref().is_some_and(|problem| problem.contains("video")));
+    assert!(viewer.generation.borrow().0 > generation, "a problem wakes the renderer");
+    assert!(viewer.generation.borrow().1.as_deref().is_some_and(|problem| problem.contains("video")));
     assert_eq!(decoded(&viewer.encoded().unwrap().unwrap()).pixel(0, 0), Some([7; 4]), "the last picture stays up");
 
     viewer.show(&frame(3, 1, Rect { x: 2, y: 0, width: 2, height: 1 }, Encoding::Rgba, [1; 8].to_vec()));
-    assert!(viewer.problem.locked().is_some(), "a region outside the picture is refused");
+    assert!(viewer.generation.borrow().1.is_some(), "a region outside the picture is refused");
     viewer.show(&frame(3, 1, full(3, 1), Encoding::Rgba, [5; 12].to_vec()));
-    assert!(viewer.problem.locked().is_none(), "the next good frame clears the problem");
+    assert!(viewer.generation.borrow().1.is_none(), "the next good frame clears the problem");
 }
 
 #[test]
@@ -272,6 +274,10 @@ async fn documents_are_scoped_to_their_session_and_reload_from_disk() {
         let local = surfaces.hub.document(&opened.info.uri).unwrap();
         let (_, initial) = surfaces.paper(&opened, Some(0)).await.unwrap();
         assert!(Arc::ptr_eq(&initial, &local.pages().1));
+        let cache = Cache::from([(opened.info.uri.clone(), (Arc::downgrade(&opened.surface), initial.clone()))]);
+        assert!(cached(&cache, &opened).is_some());
+        let replacement = Opened { surface: Arc::new(local.clone()), ..opened.clone() };
+        assert!(cached(&cache, &replacement).is_none(), "a reused URI must not expose the previous surface");
         assert_eq!(surfaces_link_url(dir.into(), owner.clone(), uri.into(), 0, 0, 0).await.unwrap(), None);
         let missing = surfaces_page(dir.into(), owner.clone(), uri.into(), 0, 1, 1.0).await;
         assert!(matches!(missing, Err(error) if error.status == napi::Status::InvalidArg));
