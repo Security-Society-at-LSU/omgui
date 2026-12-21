@@ -1,4 +1,5 @@
-import {copyFile, mkdir} from 'node:fs/promises';
+import {copyFile, mkdir, rm, writeFile} from 'node:fs/promises';
+import {basename, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {build} from 'esbuild';
 
@@ -41,7 +42,16 @@ const browser = {
   minify: true,
 };
 
-await Promise.all([
+const web = new URL('dist/web/', desktop);
+const [webBuild] = await Promise.all([
+  build({
+    ...browser,
+    plugins: [mathModule],
+    define: {...common.define, 'process.platform': '"win32"'},
+    entryPoints: {index: 'app/web/main.tsx'},
+    outdir: 'dist/web',
+    write: false,
+  }),
   build({
     ...common,
     entryPoints: {main: 'app/host/main.ts', preload: 'app/host/preload.ts'},
@@ -56,16 +66,12 @@ await Promise.all([
   build({...browser, format: 'esm', entryPoints: [fileURLToPath(import.meta.resolve('temml'))],
     outfile: 'dist/renderer/temml.js'}),
   build({...browser, plugins: [resizeObserver, mathModule], entryPoints: {index: 'app/renderer/bootstrap.tsx', ...workers}, outdir: 'dist/renderer'}),
-  build({
-    ...browser,
-    plugins: [mathModule],
-    define: {...common.define, 'process.platform': '"win32"'},
-    entryPoints: {index: 'app/web/main.tsx', ...workers},
-    outdir: 'dist/web',
-  }),
 ]);
-for (const file of ['tile-host.worker.js', 'temml.js']) {
-  await copyFile(new URL(`dist/renderer/${file}`, desktop), new URL(`dist/web/${file}`, desktop));
+await rm(web, {recursive: true, force: true});
+await mkdir(web);
+for (const {path, contents} of webBuild.outputFiles) {
+  const output = basename(dirname(path)) === 'assets' ? new URL(`dist/renderer/assets/${basename(path)}`, desktop) : path;
+  await writeFile(output, contents);
 }
 
 const licenses = [
@@ -74,9 +80,7 @@ const licenses = [
   ['features/session-controls/renderer/LICENSE-LobeHub', 'LobeHub-LICENSE.txt'],
   ['node_modules/temml/LICENSE', 'Temml-LICENSE.txt'],
 ];
-for (const out of ['dist/renderer', 'dist/web']) {
-  for (const [from, to] of licenses) await copyFile(new URL(from, desktop), new URL(`${out}/assets/${to}`, desktop));
-}
+for (const [from, to] of licenses) await copyFile(new URL(from, desktop), new URL(`dist/renderer/assets/${to}`, desktop));
 await copyFile(new URL('app/renderer/index.html', desktop), new URL('dist/renderer/index.html', desktop));
 await copyFile(new URL('app/web/index.html', desktop), new URL('dist/web/index.html', desktop));
 await copyFile(new URL('app/web/manifest.webmanifest', desktop), new URL('dist/web/manifest.webmanifest', desktop));
