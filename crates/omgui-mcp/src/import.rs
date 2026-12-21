@@ -162,21 +162,20 @@ impl ImportReport {
 }
 
 pub fn plan_found(existing: &[ServerSpec], found: impl IntoIterator<Item = Found>) -> ImportReport {
-    let mut known = existing.to_vec();
-    let entries = found.into_iter().map(|Found { app, file, name, spec }| {
-        let outcome = match spec {
-            Err(reason) => Outcome::Unsupported { reason },
-            Ok(spec) => match known.iter().find(|other| other.same_server(&spec) || other.name == spec.name) {
-                Some(other) => Outcome::Duplicate { existing: other.name.clone() },
-                None => {
-                    known.push(spec.clone());
-                    Outcome::Imported(spec)
-                }
-            },
-        };
+    let mut entries: Vec<_> = found.into_iter().map(|Found { app, file, name, spec }| {
+        let outcome = spec.map_or_else(|reason| Outcome::Unsupported { reason }, Outcome::Imported);
         ImportEntry { app, file, name, outcome }
-    });
-    ImportReport { entries: entries.collect() }
+    }).collect();
+    let mut known: Vec<_> = existing.iter().collect();
+    for entry in &mut entries {
+        if let Outcome::Imported(spec) = &entry.outcome
+            && let Some(other) = known.iter().find(|other| other.name == spec.name || other.same_server(spec))
+        {
+            entry.outcome = Outcome::Duplicate { existing: other.name.clone() };
+        }
+        if let Outcome::Imported(spec) = &entry.outcome { known.push(spec); }
+    }
+    ImportReport { entries }
 }
 
 pub fn scan(files: &[Source]) -> (Vec<Found>, Vec<FileError>) {

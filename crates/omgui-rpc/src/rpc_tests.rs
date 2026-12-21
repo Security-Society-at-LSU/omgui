@@ -12,14 +12,6 @@ use std::task::{Context, Poll, Wake, Waker};
 
 const FRAMING: crate::jsonrpc::JsonRpc2 = crate::jsonrpc::JsonRpc2 { header: false };
 
-struct TestInbound;
-
-#[async_trait]
-impl Inbound for TestInbound {
-    async fn on_notification(&self, _: &str, _: Json) {}
-    async fn on_closed(&self, _: Option<ExitStatus>, _: &str) {}
-}
-
 fn failed_process(code: u8, stderr: &str) -> Exit {
     #[cfg(unix)]
     let status = ExitStatus::from_raw(i32::from(code) << 8);
@@ -84,7 +76,7 @@ fn failed_writes_release_output_before_reporting_exit() {
 async fn timed_out_and_aborted_requests_release_their_slots() {
     let (core, mut frames) = Core::channel(FRAMING);
     let rpc = Arc::new(StdioRpc { core, next: AtomicU64::new(0), kill: watch::channel(()).0 });
-    let inbound = Arc::new(TestInbound);
+    let inbound = Arc::new(wire::WireCall::default());
     let request = {
         let rpc = rpc.clone();
         tokio::spawn(async move {
@@ -345,7 +337,7 @@ async fn requests_during_stderr_drain_receive_final_exit_diagnostics() {
 
 #[cfg(unix)]
 async fn failed_request(script: &str) -> (RpcError, String) {
-    let rpc = shell(script, TestInbound);
+    let rpc = shell(script, wire::WireCall::default());
     let error = tokio::time::timeout(Duration::from_secs(3), rpc.request_as(json!(1), "test", Json::Null))
         .await.expect("a pending command must receive the exit diagnostic").unwrap_err();
     (error, rpc.disconnect_reason().unwrap())

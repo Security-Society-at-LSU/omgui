@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use libtest_mimic::{Arguments, Trial};
 use omgui_account_api::McpTransport;
-use omgui_tools_api::{CallCtx, OutputBlock, ToolOutput, ToolSpec};
+use omgui_tools_api::{CallCtx, OutputBlock, ToolOutput};
 use omgui_mcp::import::{self, App, Outcome, Source};
 use omgui_mcp::model::{CallToolRequestParams, ResourceContents};
 use omgui_mcp::{Backoff, Event, Manager, Options, Registry, ServerSpec, Status, allow_all};
@@ -279,12 +279,9 @@ async fn host_tools_route_calls_through_the_filter() {
 }
 
 async fn http_tool_server_filter_applies_to_discovery_and_invocation() {
-    let tool = |name: &'static str| ToolSpec {
-        name: name.into(), description: String::new(), input_schema: json!({"type": "object"}), read_only: false, destructive: false,
-        run: Arc::new(move |ctx: CallCtx, _: serde_json::Value| Box::pin(async move {
-            Ok::<ToolOutput, omgui_util_api::error::Error>(ToolOutput::text(format!("{name}:{}", ctx.session_id)))
-        })),
-    };
+    let tool = |name: &'static str| omgui_tools::typed(name, "", move |ctx: CallCtx, _: BTreeMap<String, serde_json::Value>| async move {
+        Ok(ToolOutput::text(format!("{name}:{}", ctx.session_id)))
+    });
     let server = omgui_mcp::ToolServer::new(vec![tool("allowed"), tool("blocked")], "loa")
         .with_tool_filter(|name, ctx| ctx.is_some_and(|ctx| ctx.session_id == "allowed") && name != "blocked");
     let host = omgui_mcp::HttpHost::start(vec![("loa".into(), server)]).await.unwrap();

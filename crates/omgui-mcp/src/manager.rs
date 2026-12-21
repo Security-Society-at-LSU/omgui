@@ -173,8 +173,7 @@ impl Manager {
     }
 
     pub(crate) fn with_http(options: Options, http: reqwest::Client) -> Self {
-        let (events, _) = broadcast::channel(256);
-        Self { inner: Arc::new(Inner { servers: Mutex::default(), events, options, http }) }
+        Self { inner: Arc::new(Inner { servers: Mutex::default(), events: broadcast::Sender::new(256), options, http }) }
     }
 
     pub fn events(&self) -> broadcast::Receiver<Event> {
@@ -188,9 +187,9 @@ impl Manager {
 
     fn insert(&self, spec: ServerSpec) -> Result<()> {
         let mut servers = self.inner.servers.locked();
-        if servers.contains_key(&spec.name) {
+        let std::collections::btree_map::Entry::Vacant(slot) = servers.entry(spec.name.clone()) else {
             return Err(taken(&spec.name));
-        }
+        };
         let shared = Arc::new(Shared {
             name: spec.name.clone(),
             status: watch::Sender::new(Status::Stopped),
@@ -200,7 +199,7 @@ impl Manager {
         });
         let mut entry = Entry { spec, shared, run: None };
         if entry.spec.enabled { entry.start(&self.inner); }
-        servers.insert(entry.spec.name.clone(), entry);
+        slot.insert(entry);
         Ok(())
     }
 
@@ -230,12 +229,10 @@ impl Manager {
     }
 
     pub async fn stop(&self, name: &str) -> Result<()> {
-        let run = {
-            let mut servers = self.inner.servers.locked();
-            let entry = servers.get_mut(name).ok_or_else(|| unknown(name))?;
+        let run = self.inner.servers.locked().get_mut(name).map(|entry| {
             entry.spec.enabled = false;
             entry.cancel()
-        };
+        }).ok_or_else(|| unknown(name))?;
         if let Some(task) = run { let _ = task.await; }
         Ok(())
     }
@@ -370,16 +367,14 @@ impl Shared {
 
         let cancel = service.cancellation_token();
         let mut waiting = std::pin::pin!(service.waiting());
-        let stopped = stop.run_until_cancelled(&mut waiting).await.is_none();
-        if stopped {
+        let exited = stop.run_until_cancelled(&mut waiting).await.map(drop);
+        if exited.is_none() {
             cancel.cancel();
             let _ = waiting.await;
         }
         *self.peer.locked() = None;
         *self.tools.locked() = Arc::new([]);
-        if stopped {
-            return None;
-        }
+        exited?;
         Some(match last_line(stderr).await {
             Some(line) => format!("the server exited: {line}"),
             None => "the server closed the connection".to_owned(),
