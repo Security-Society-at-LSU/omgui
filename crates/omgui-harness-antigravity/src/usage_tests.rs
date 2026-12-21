@@ -61,8 +61,8 @@ fn the_fixture_reports_exactly_its_two_model_calls() {
     std::fs::copy(FIXTURE, &db).unwrap();
     let found = steps(&db, -1).unwrap();
     let connection = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let present: usize = connection.query_row("SELECT count(metadata) FROM steps", [], |row| row.get(0)).unwrap();
-    assert_eq!(present, found.len());
+    let present: i64 = connection.query_row("SELECT count(metadata) FROM steps", [], |row| row.get(0)).unwrap();
+    assert_eq!(usize::try_from(present).unwrap(), found.len());
     let read: Vec<_> = found.iter().map(|step| (step.idx, step.status, step.usage.unwrap())).collect();
     assert_eq!(
         read,
