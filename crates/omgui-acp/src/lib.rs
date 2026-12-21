@@ -8,13 +8,12 @@ use omgui_rpc::rpc::{STARTUP_TIMEOUT, startup_error};
 use omgui_engine::{Cmd, Dialect, Engine, Frame, Fut, Out, Probe, Start};
 use omgui_rpc::jsonrpc::JsonRpc2;
 use omgui_rpc::rpc::RpcError;
-use host::Host;
 use omgui_account_api::McpTransport;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::{Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, ModelSwitch, Prompt, unsupported};
 use omgui_harness_runtime::{DelegationSupport, HarnessSession, SessionConfig, qualification};
 use omgui_core_api::writer::DomWriter;
-use omgui_core_api::{Dom, SCHEMA_VERSION, attr};
+use omgui_core_api::{SCHEMA_VERSION, attr};
 use omgui_core_api::DecisionKind;
 use omgui_util_api::error::fail;
 use omgui_util_api::error::{Errc, Result};
@@ -83,12 +82,8 @@ pub static DIALECT: Dialect<AcpMapper> = Dialect {
     models: |offered| Ok(offered_models(&offered)),
     ledger: |m| &mut m.ledger,
     quit: None,
-    new_mapper: |root, config| {
-        let mut mapper = AcpMapper::new(root, config.model.clone(), Host::new(&config.cwd)?);
-        mapper.delegated_access = config.delegated_access;
-        Ok(mapper)
-    },
-    resume_mapper,
+    new_mapper: AcpMapper::new,
+    resume_mapper: AcpMapper::resume,
     probe: Probe::Handshake,
     qualify: Some(qualify),
     support: None,
@@ -124,16 +119,6 @@ pub fn check_launch(config: &SessionConfig, start: &Start<'_>) -> Result<()> {
 
 fn launch(_: &mut Command, config: &SessionConfig, start: &Start<'_>) -> Result<()> {
     check_launch(config, start)
-}
-
-fn resume_mapper(dom: &Dom, config: &SessionConfig) -> Result<AcpMapper> {
-    let root = dom.root().ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "the session DOM is empty"))?;
-    let mut mapper = (DIALECT.new_mapper)(root.id, config)?;
-    if mapper.model.is_none() {
-        mapper.model = root.str_attr(attr::MODEL).map(str::to_owned);
-    }
-    mapper.adopt(dom);
-    Ok(mapper)
 }
 
 pub fn initialize_params(capabilities: Json) -> Json {
@@ -205,25 +190,23 @@ fn setup<'a>(e: &'a Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Sta
             let servers = if delegated && (read_only || !agy || unverified) { Vec::new() } else { mcp_servers(config, &agent, true)? };
             if read_only && let Some(profile) = profile { (profile.check_read_only)(&config.cwd)?; }
             let mut params = json!({ "cwd": cwd, "mcpServers": servers });
-            let (offered, native) = match start.native() {
-                Some(_) if agent["loadSession"] != true => return Err(unsupported(HARNESS, "resume")),
-                Some(native) => {
-                    params["sessionId"] = native.into();
-                    e.with(|m, _| {
-                        m.load(native);
-                        Ok(())
-                    })?;
-                    (e.rpc().request("session/load", params).await.map_err(|error| failed("session/load", error))?, None)
-                }
-                None => {
-                    let created = e.rpc().request("session/new", params).await.map_err(|error| failed("session/new", error))?;
-                    let id = created["sessionId"].as_str().ok_or_else(|| omgui_util_api::error::err(Errc::Protocol, "session/new returned no sessionId"))?.to_owned();
-                    e.with(|m, _| {
-                        m.native = Some(id.clone());
-                        Ok(())
-                    })?;
-                    (created, Some(id))
-                }
+            let resume = start.native();
+            let method = if let Some(native) = resume {
+                if agent["loadSession"] != true { return Err(unsupported(HARNESS, "resume")); }
+                params["sessionId"] = native.into();
+                e.with(|m, _| {
+                    m.load(native);
+                    Ok(())
+                })?;
+                "session/load"
+            } else { "session/new" };
+            let offered = e.rpc().request(method, params).await.map_err(|error| failed(method, error))?;
+            let native = if resume.is_some() { None } else {
+                let id = offered["sessionId"].as_str().ok_or_else(|| omgui_util_api::error::err(Errc::Protocol, "session/new returned no sessionId"))?;
+                e.with(|m, _| {
+                    m.native = Some(id.to_owned());
+                    Ok(Some(id.to_owned()))
+                })?
             };
             let required = config.delegated_access.filter(|_| agy).map(|access| (access, antigravity_target_mode(access, unverified)));
             adopt(e, config, &offered, profile.map_or(&[], |agent| agent.approval_modes), required).await

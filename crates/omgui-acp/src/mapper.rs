@@ -156,9 +156,14 @@ pub struct AcpMapper {
 }
 
 impl AcpMapper {
-    pub(super) fn new(root: NodeId, model: Option<String>, host: Host) -> Self {
-        let (ledger, turn, decisions, host) = (TurnLedger::new(root), Turn::default(), HashMap::new(), Arc::new(host));
-        Self { ledger, turn, model, native: None, mode_id: None, mode_updates: 0, caller_mode: None, modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, todos: Vec::new(), decisions, replay: false, host, scratch: None, agent: None, delegated_access: None, unverified: false, required_mode: None }
+    pub(super) fn new(root: NodeId, config: &SessionConfig) -> Result<Self> {
+        let host = Arc::new(Host::new(&config.cwd)?);
+        let (ledger, turn, decisions) = (TurnLedger::new(root), Turn::default(), HashMap::new());
+        Ok(Self {
+            ledger, turn, model: config.model.clone(), native: None, mode_id: None, mode_updates: 0, caller_mode: None,
+            modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, todos: Vec::new(), decisions,
+            replay: false, host, scratch: None, agent: None, delegated_access: config.delegated_access, unverified: false, required_mode: None,
+        })
     }
 
     pub(super) fn read_only(&self) -> bool {
@@ -171,11 +176,12 @@ impl AcpMapper {
         self
     }
 
-    pub(crate) fn adopt(&mut self, dom: &Dom) {
-        let root = dom.get(self.root());
-        self.todos = dom
-            .children_of_kind(self.root(), E::Todo)
-            .filter(|todo| root.is_some_and(|root| is_harness_root_todo(root, todo)))
+    pub(super) fn resume(dom: &Dom, config: &SessionConfig) -> Result<Self> {
+        let root = dom.root().ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "the session DOM is empty"))?;
+        let mut mapper = Self::new(root.id, config)?;
+        if mapper.model.is_none() { mapper.model = root.str_attr(attr::MODEL).map(str::to_owned); }
+        mapper.todos = dom.children_of_kind(root.id, E::Todo)
+            .filter(|todo| is_harness_root_todo(root, todo))
             .map(|todo| Todo {
                 node: todo.id,
                 text: todo.text.clone(),
@@ -184,7 +190,8 @@ impl AcpMapper {
                 legacy: todo.str_attr(attr::ORIGIN).is_none(),
             })
             .collect();
-        self.mode_id = root.and_then(|r| r.str_attr(X_MODE)).map(str::to_owned);
+        mapper.mode_id = root.str_attr(X_MODE).map(str::to_owned);
+        Ok(mapper)
     }
 
     pub(crate) fn root(&self) -> NodeId {

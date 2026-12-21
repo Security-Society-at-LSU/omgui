@@ -13,11 +13,8 @@ fn current_todos_promote_retained_legacy_acp_rows_without_touching_plan_rows() {
     let ambiguous = w.insert(root, E::Todo, [(attr::STATE, "pending")], "Anonymous note").unwrap();
     let legacy = w.insert(root, E::Todo, [(X_PRIORITY, "high")], "Compile").unwrap();
     let temp = tempfile::tempdir().unwrap();
-    let resume = || {
-        let mut mapper = AcpMapper::new(root, None, Host::new(temp.path()).unwrap());
-        mapper.adopt(&sink.dom());
-        mapper
-    };
+    let config = SessionConfig { cwd: temp.path().into(), ..Default::default() };
+    let resume = || AcpMapper::resume(&sink.dom(), &config).unwrap();
     let mut mapper = resume();
     mapper.update(&w, &json!({"sessionUpdate": "plan", "entries": [
         {"content": "Compile", "status": "completed"}, {"content": "Review", "status": "pending"}
@@ -37,9 +34,10 @@ fn current_todos_promote_retained_legacy_acp_rows_without_touching_plan_rows() {
 
 fn session() -> (tempfile::TempDir, MemorySink, AcpMapper) {
     let sink = MemorySink::new();
-    let root = insert_root(&DomWriter::new(&sink), HARNESS, &SessionConfig { session_id: "session".into(), ..SessionConfig::default() }).unwrap();
     let temp = tempfile::tempdir().unwrap();
-    let mapper = AcpMapper::new(root, None, Host::new(temp.path()).unwrap());
+    let config = SessionConfig { session_id: "session".into(), cwd: temp.path().into(), ..Default::default() };
+    let root = insert_root(&DomWriter::new(&sink), HARNESS, &config).unwrap();
+    let mapper = AcpMapper::new(root, &config).unwrap();
     (temp, sink, mapper)
 }
 

@@ -68,7 +68,7 @@ impl Recorder {
             }
             return;
         }
-        let Some(agent_dir) = self.agent_dir.clone() else { return };
+        let Some(agent_dir) = &self.agent_dir else { return };
         if !agent_dir.join("tokenmunchers").is_dir() {
             return;
         }
@@ -76,10 +76,9 @@ impl Recorder {
         if !db.is_file() {
             return;
         }
-        let parent = self.parent.clone();
         let model = model.unwrap_or("antigravity").to_owned();
-        let job = Job::Turn(Turn { conversation: conversation.to_owned(), db, agent_dir, model, ts: omgui_util_api::time::now_ms(), parent });
-        let worker = self.worker.get_or_init(|| start_worker(self.cursor.clone()));
+        let job = Job::Turn { conversation: conversation.to_owned(), db, model, ts: omgui_util_api::time::now_ms() };
+        let worker = self.worker.get_or_init(|| start_worker(self.cursor.clone(), agent_dir.clone(), self.parent.clone()));
         if worker.as_ref().is_some_and(|tx| tx.send(job).is_err()) {
             self.worker.take();
         }
@@ -96,28 +95,19 @@ impl Recorder {
 }
 
 enum Job {
-    Turn(Turn),
+    Turn { conversation: String, db: PathBuf, model: String, ts: i64 },
     #[cfg(test)]
     Flush(Sender<()>),
 }
 
-struct Turn {
-    conversation: String,
-    db: PathBuf,
-    agent_dir: PathBuf,
-    model: String,
-    ts: i64,
-    parent: Option<UsageParent>,
-}
-
-fn start_worker(cursor_path: PathBuf) -> Option<Sender<Job>> {
+fn start_worker(cursor_path: PathBuf, agent_dir: PathBuf, parent: Option<UsageParent>) -> Option<Sender<Job>> {
     let (tx, jobs) = mpsc::channel();
     std::thread::Builder::new().name("omgui-antigravity-usage".into()).spawn(move || {
         let next = std::fs::read(&cursor_path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-        let mut state = State { cursor_path, next, warned: HashSet::new() };
+        let mut state = State { cursor_path, agent_dir, parent, next, warned: HashSet::new() };
         for job in jobs {
             match job {
-                Job::Turn(turn) => state.report(turn),
+                Job::Turn { conversation, db, model, ts } => state.report(&conversation, &db, &model, ts),
                 #[cfg(test)]
                 Job::Flush(done) => {
                     let _ = done.send(());
@@ -130,16 +120,17 @@ fn start_worker(cursor_path: PathBuf) -> Option<Sender<Job>> {
 
 struct State {
     cursor_path: PathBuf,
+    agent_dir: PathBuf,
+    parent: Option<UsageParent>,
     next: HashMap<String, i64>,
     warned: HashSet<String>,
 }
 
 impl State {
-    fn report(&mut self, turn: Turn) {
-        let conversation = &turn.conversation;
+    fn report(&mut self, conversation: &str, db: &Path, model: &str, ts: i64) {
         let after = self.next.get(conversation).copied().unwrap_or(-1);
         let bad_format = "its conversation database isn't in the expected agy format, so its usage isn't reported";
-        let Ok(steps) = steps(&turn.db, after) else {
+        let Ok(steps) = steps(db, after) else {
             self.warn(conversation, bad_format);
             return;
         };
@@ -156,12 +147,12 @@ impl State {
                 Some(Ok(Some(tokens))) if !tokens.empty() => {
                     let call = Call {
                         id: format!("{conversation}:{}", step.idx),
-                        model: &turn.model,
-                        ts: turn.ts,
+                        model,
+                        ts,
                         tokens,
-                        parent: turn.parent.as_ref(),
+                        parent: self.parent.as_ref(),
                     };
-                    if usage::append(&turn.agent_dir, &call).is_err() {
+                    if usage::append(&self.agent_dir, &call).is_err() {
                         self.warn(conversation, "its usage couldn't be written to TokenMunchers' external usage file");
                         break;
                     }
@@ -173,7 +164,7 @@ impl State {
         if cursor <= after {
             return;
         }
-        self.next.insert(conversation.clone(), cursor);
+        self.next.insert(conversation.to_owned(), cursor);
         let Ok(bytes) = serde_json::to_vec(&self.next) else { return };
         if omgui_fs::write_atomic(&self.cursor_path, &bytes, None).is_err() {
             self.warn(conversation, "its usage cursor couldn't be saved, so calls may be reported again");
@@ -193,14 +184,14 @@ struct Step {
     usage: Option<Result<Option<Tokens>, ()>>,
 }
 
-fn steps(path: &Path, after: i64) -> Result<Vec<Step>, ()> {
-    let connection = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| ())?;
-    connection.busy_timeout(BUSY_TIMEOUT).map_err(|_| ())?;
-    let mut statement = connection.prepare("SELECT idx, status, metadata FROM steps WHERE idx > ?1 ORDER BY idx").map_err(|_| ())?;
+fn steps(path: &Path, after: i64) -> rusqlite::Result<Vec<Step>> {
+    let connection = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
+    let mut statement = connection.prepare("SELECT idx, status, metadata FROM steps WHERE idx > ?1 ORDER BY idx")?;
     statement.query_map([after], |row| {
         let metadata: Option<&[u8]> = row.get_ref(2)?.as_blob_or_null()?;
         Ok(Step { idx: row.get(0)?, status: row.get(1)?, usage: metadata.map(parse_usage) })
-    }).and_then(Iterator::collect).map_err(|_| ())
+    })?.collect()
 }
 
 fn parse_usage(mut metadata: &[u8]) -> Result<Option<Tokens>, ()> {
@@ -255,8 +246,7 @@ fn field<'a>(bytes: &mut &'a [u8]) -> Result<(u64, Value<'a>), ()> {
 fn varint(bytes: &mut &[u8]) -> Result<u64, ()> {
     let mut value = 0u64;
     for shift in (0..64).step_by(7) {
-        let (&byte, rest) = bytes.split_first().ok_or(())?;
-        *bytes = rest;
+        let byte = *bytes.split_off_first().ok_or(())?;
         if shift == 63 && byte > 1 {
             return Err(());
         }
