@@ -17,6 +17,7 @@ import {
 } from '../../profiles/shared/api';
 import {buttonEligibility, buttonShortcuts, mapButtonStep} from './buttonActions';
 import {parseShortcut} from '../../../ui/keymap';
+import {client} from './client';
 import {useSlots} from './slots';
 
 const actionOptions = [...buttonActionKinds];
@@ -47,7 +48,7 @@ function isPlace(value: string): value is ProfilePlace {
 
 export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
   const {useProfileEditor} = useSlots();
-  const {snapshot, error, loading, busy, notice, setError, saveButton, deleteButton: removeButton, editBar} = useProfileEditor();
+  const {snapshot, error, loading, busy, notice, setError, update: updateProfile} = useProfileEditor();
   const [drafts, setDrafts] = useState(() => new Map<string, ButtonDraft>());
   const [barId, setBarId] = useState('');
   const [barPlace, setBarPlace] = useState<ProfilePlace>('topbar');
@@ -94,15 +95,20 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
     if (keys && !parseShortcut(keys)) return setError('Invalid shortcut. Try ctrl+shift+r or alt+f5.');
     if (!actions.length) return setError('Add at least one action.');
     const button = {id, label, icon, iconOnly, keys, actions, tooltip: draft.tooltip?.trim() || null, legacy: null};
-    void saveButton({previousId, button, bars}, startEditing);
+    void updateProfile(() => client().profilesSaveButton({previousId, button, bars}), `Saved button “${label}”.`, current => {
+      const saved = current?.buttons.find(candidate => candidate.id === id);
+      if (saved && current) startEditing(saved, current.bars);
+    });
   };
 
-  const deleteButton = (id: string) => void removeButton(id, () => setDraft(undefined));
+  const deleteButton = (id: string) => void updateProfile(
+    () => client().profilesDeleteButton(id), `Deleted button “${id}”.`, () => setDraft(undefined),
+  );
 
   const addBar = (id: string, place: ProfilePlace) => {
     if (!isValidControlId(id)) return setError('Use only lowercase letters, digits and hyphens in the bar ID.');
     if (active?.bars.some(bar => bar.id === id)) return setError('A bar already has that ID.');
-    void editBar({kind: 'add', id, place}, () => {
+    void updateProfile(() => client().profilesSaveBar({kind: 'add', id, place}), `Added bar “${id}”.`, () => {
       if (id === barId.trim()) setBarId('');
     });
   };
@@ -113,14 +119,16 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
       value={place} options={placeOptions}
       onChange={value => {
         if (!isPlace(value) || value === place) return;
-        if (id) void editBar({kind: 'move', id, place: value});
-        else setBarPlace(value);
+        if (!id) return setBarPlace(value);
+        void updateProfile(() => client().profilesSaveBar({kind: 'move', id, place: value}),
+          `Moved bar “${id}” to ${BAR_PLACE_LABELS[value]}.`);
       }} />
   );
 
-  const removeBar = (id: string) => void editBar({kind: 'remove', id}, () => {
-    setDraft(current => ({...current, bars: current.bars.filter(bar => bar !== id)}));
-  });
+  const removeBar = (id: string) => void updateProfile(
+    () => client().profilesSaveBar({kind: 'remove', id}), `Removed bar “${id}”.`,
+    () => setDraft(current => ({...current, bars: current.bars.filter(bar => bar !== id)})),
+  );
 
   const edit = (change: Partial<ButtonDraft>) => setDraft(current => ({...current, ...change}));
   const moveAction = (from: number, to: number) => {

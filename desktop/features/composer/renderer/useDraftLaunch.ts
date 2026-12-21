@@ -4,7 +4,7 @@ import {useCallback, useEffect, useMemo, useRef, useState, type RefObject} from 
 import type {SessionRow} from '../../../app/shared/api';
 import {
   applyHarnessProbe, draftHarness, draftLaunchReadiness, draftModelReady, recordDraftModelReady,
-  type DraftModelReady, type DraftScope, type HarnessProbeUpdate,
+  type DraftScope, type HarnessProbeUpdate,
 } from './draftLaunch';
 import type {DraftStore} from './draftStore';
 import {outgoingMessage} from './outgoing';
@@ -54,10 +54,10 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, dr
   }), [harness, newProject, projectsRevision]);
   const draftScopeRef = useRef(draftScope);
   draftScopeRef.current = draftScope;
-  const [draftModelState, setDraftModelState] = useState<DraftModelReady>();
-  const modelReady = draftModelReady(draftModelState, draftScope);
+  const [readyScope, setReadyScope] = useState<DraftScope>();
+  const modelReady = draftModelReady(readyScope, draftScope);
   const onModelReady = useCallback((ready: boolean) => {
-    setDraftModelState(current => recordDraftModelReady(current, draftScopeRef.current, draftScope, ready));
+    setReadyScope(current => recordDraftModelReady(current, draftScopeRef.current, draftScope, ready));
   }, [draftScope]);
   const readiness = useMemo(() => draftLaunchReadiness({
     harness, harnesses, loadFailed, starting, modelReady, harnessCheck,
@@ -117,11 +117,9 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, dr
 
   const start = useCallback(async (sendDraft: boolean) => {
     if (launching.current) return;
-    const scope = draftScope;
-    if (draftScopeRef.current !== scope) return;
-    const current = readinessRef.current;
-    if (!current.ready) {
-      const message = current.block ?? 'The session is not ready to start.';
+    if (draftScopeRef.current !== draftScope) return;
+    const message = readinessRef.current.block;
+    if (message !== undefined) {
       if (sendDraft) launch({sendFeedback: {failed: true, message: `Session not started. ${message} Your draft remains.`}});
       else drafts.setError(null, message);
       return;
@@ -139,12 +137,12 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, dr
     setStarting(true);
     try {
       const choices = sessionLaunchChoices(harness, newProject);
-      if (draftScopeRef.current !== scope) {
+      if (draftScopeRef.current !== draftScope) {
         if (submitted) drafts.restore(null, submitted);
         return;
       }
       const result = await client().startSession(harness, choices, newProject);
-      const stillHere = navigation.current === request && draftScopeRef.current === scope;
+      const stillHere = navigation.current === request && draftScopeRef.current === draftScope;
       if (result.status !== 'started') {
         if (submitted) drafts.restore(null, submitted);
         if (result.status === 'project-repaired') {
@@ -168,17 +166,14 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, dr
       if (submitted) void send(session, submitted);
       return session;
     } catch (error) {
-      const stillHere = navigation.current === request && draftScopeRef.current === scope;
+      const stillHere = navigation.current === request && draftScopeRef.current === draftScope;
+      if (submitted) drafts.restore(null, submitted);
+      if (!stillHere) return;
       if (submitted) {
-        drafts.restore(null, submitted);
-        if (stillHere) {
-          launch({sendFeedback: {failed: true,
-            message: explain('Session did not start. Your message was not sent.', error)}});
-        }
-      } else if (stillHere) {
-        drafts.setError(null, explain('Could not start the session.', error));
-      }
-      if (stillHere) focusEditor();
+        const message = explain('Session did not start. Your message was not sent.', error);
+        launch({sendFeedback: {failed: true, message}});
+      } else drafts.setError(null, explain('Could not start the session.', error));
+      focusEditor();
     } finally {
       launching.current = false;
       launch({outgoing: undefined});
@@ -190,9 +185,8 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, dr
   async function startForPrompt() {
     if (hasDraftContent(drafts.getSnapshot(null).draft)) throw new Error('Send or clear the new session draft first.');
     if (draftScopeRef.current !== draftScope) throw new Error('The draft changed. Try again.');
-    const current = readinessRef.current;
-    if (!current.ready) {
-      const message = current.block ?? 'The session is not ready to start.';
+    const message = readinessRef.current.block;
+    if (message !== undefined) {
       drafts.setError(null, message);
       throw new Error(message);
     }

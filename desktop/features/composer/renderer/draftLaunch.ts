@@ -12,9 +12,8 @@ export function harnessIsReady(row: HarnessChoice | undefined): boolean {
 
 export function draftHarness(harnesses: readonly HarnessChoice[] | null | undefined, preferred: string): string {
   if (!harnesses) return '';
-  const preferredRow = preferred ? harnesses.find(row => row.id === preferred) : undefined;
-  if (preferredRow) return preferredRow.id;
-  return harnesses.find(row => harnessIsReady(row))?.id ?? '';
+  if (preferred && harnesses.some(row => row.id === preferred)) return preferred;
+  return harnesses.find(harnessIsReady)?.id ?? '';
 }
 
 export interface DraftHarnessCheck {
@@ -32,39 +31,32 @@ interface DraftReadinessInput {
   harnessCheck?: DraftHarnessCheck;
 }
 
-type DraftReadiness = {
-  cliReady: boolean;
-  ready: boolean;
-  block?: string;
-};
+type DraftReadiness =
+  | {ready: true; cliReady: true; block?: undefined}
+  | {ready: false; cliReady: boolean; block: string};
 
 export function draftLaunchReadiness({harness, harnesses, loadFailed, starting, modelReady, harnessCheck}: DraftReadinessInput): DraftReadiness {
-  const row = harness ? harnesses?.find(entry => entry.id === harness) : undefined;
-  const check = harnessCheck?.id === harness ? harnessCheck : undefined;
-  const checking = check?.status === 'checking';
-  const failed = check?.status === 'failed';
-  const cliReady = Boolean(harness && !starting && !loadFailed && harnessIsReady(row) && !checking && !failed);
-  const ready = cliReady && (harness !== 'omp' || modelReady);
-  if (ready) return {cliReady, ready};
-  let block: string;
-  if (starting) block = 'A session is already starting.';
-  else if (loadFailed) block = 'Could not load harnesses. Retry loading them before sending.';
-  else if (!harnesses) block = 'Harnesses are still loading. Try again when they are ready.';
-  else if (!harness) {
-    block = harnesses.some(entry => entry.deferred === true && entry.unavailableReason === null)
+  const blocked = (block: string, cliReady = false) => ({ready: false, cliReady, block} as const);
+  if (starting) return blocked('A session is already starting.');
+  if (loadFailed) return blocked('Could not load harnesses. Retry loading them before sending.');
+  if (!harnesses) return blocked('Harnesses are still loading. Try again when they are ready.');
+  if (!harness) {
+    return blocked(harnesses.some(entry => entry.deferred === true && entry.unavailableReason === null)
       ? 'Choose a harness and check its availability before starting.'
-      : 'No harness is available to start a session.';
-  } else if (checking) block = `Checking ${harness} availability. Wait for it to finish before starting.`;
-  else if (failed) {
-    block = `Could not check ${harness} availability.${check?.message ? ` ${check.message}` : ''} Select ${harness} again to retry.`;
-  } else if (row?.deferred === true) {
-    block = `${harness} availability has not been checked. Select ${harness} to check it before starting.`;
-  } else if (!harnessIsReady(row)) {
-    block = `${harness} is unavailable. Choose an available harness or check Harness recovery.`;
-  } else {
-    block = 'OMP model choices are not ready. Wait for the catalog to load, choose a model or role, or select Retry session controls, then try again.';
+      : 'No harness is available to start a session.');
   }
-  return {cliReady, ready: false, block};
+  if (harnessCheck?.id === harness) {
+    if (harnessCheck.status === 'checking') return blocked(`Checking ${harness} availability. Wait for it to finish before starting.`);
+    const detail = harnessCheck.message ? ` ${harnessCheck.message}` : '';
+    return blocked(`Could not check ${harness} availability.${detail} Select ${harness} again to retry.`);
+  }
+  const row = harnesses.find(entry => entry.id === harness);
+  if (row?.deferred) return blocked(`${harness} availability has not been checked. Select ${harness} to check it before starting.`);
+  if (!harnessIsReady(row)) return blocked(`${harness} is unavailable. Choose an available harness or check Harness recovery.`);
+  if (harness === 'omp' && !modelReady) {
+    return blocked('OMP model choices are not ready. Wait for the catalog to load, choose a model or role, or select Retry session controls, then try again.', true);
+  }
+  return {ready: true, cliReady: true};
 }
 
 export interface HarnessProbeUpdate {
@@ -91,22 +83,16 @@ export function applyHarnessProbe(
   };
 }
 
-export interface DraftModelReady {
-  scope: DraftScope;
-  ready: boolean;
-}
-
-export function draftModelReady(state: DraftModelReady | undefined, scope: DraftScope): boolean {
-  return state?.scope === scope && state.ready;
+export function draftModelReady(readyScope: DraftScope | undefined, scope: DraftScope): boolean {
+  return readyScope === scope;
 }
 
 export function recordDraftModelReady(
-  state: DraftModelReady | undefined,
+  readyScope: DraftScope | undefined,
   currentScope: DraftScope,
   scope: DraftScope,
   ready: boolean,
-): DraftModelReady | undefined {
-  if (scope !== currentScope) return state;
-  if (state?.scope === scope && state.ready === ready) return state;
-  return {scope, ready};
+): DraftScope | undefined {
+  if (scope !== currentScope) return readyScope;
+  return ready ? scope : undefined;
 }

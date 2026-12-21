@@ -2,7 +2,6 @@ import {createSubscriptions} from '../../../ui/subscriptions';
 import {client} from './client';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {useEffect, useState, useSyncExternalStore} from 'react';
-import {BAR_PLACE_LABELS} from '../shared/api';
 import type {ProfileLayout, ProfilesSnapshot} from '../shared/api';
 import type {ProfileEditor} from './api';
 
@@ -72,7 +71,7 @@ export async function activateProfile(slug: string, currentLayout: () => Profile
   return next;
 }
 
-export function useProfileManagement() {
+export function useProfileEditor() {
   const state = useProfiles();
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
@@ -98,35 +97,12 @@ export function useProfileManagement() {
     return `Created profile ${result.createdSlug}${input.chatFirstPreview ? ' — select Switch to try it' : ''}.`;
   });
 
-  return {...state, refresh: refreshProfiles, error: error ?? state.error, notice, setError, mutate, createProfile};
-}
-
-export function useProfileEditor() {
-  const {mutate, ...state} = useProfileManagement();
-
-  const saveButton: ProfileEditor['saveButton'] = (input, saved) => mutate(async commit => {
-    const next = await client().profilesSaveButton(input);
+  const update: ProfileEditor['update'] = (change, notice, saved) => mutate(async commit => {
+    const next = await change();
     commit(next);
-    const button = next.active?.buttons.find(candidate => candidate.id === input.button.id);
-    if (button && next.active) saved(button, next.active.bars);
-    return `Saved button “${input.button.label}”.`;
+    saved?.(next.active);
+    return notice;
   });
 
-  const deleteButton: ProfileEditor['deleteButton'] = (id, deleted) => mutate(async commit => {
-    commit(await client().profilesDeleteButton(id));
-    deleted();
-    return `Deleted button “${id}”.`;
-  });
-
-  const editBar: ProfileEditor['editBar'] = (input, edited) => mutate(async commit => {
-    commit(await client().profilesSaveBar(input));
-    edited?.();
-    switch (input.kind) {
-      case 'add': return `Added bar “${input.id}”.`;
-      case 'move': return `Moved bar “${input.id}” to ${BAR_PLACE_LABELS[input.place]}.`;
-      case 'remove': return `Removed bar “${input.id}”.`;
-    }
-  });
-
-  return {...state, saveButton, deleteButton, editBar};
+  return {...state, refresh: refreshProfiles, error: error ?? state.error, notice, setError, mutate, createProfile, update};
 }

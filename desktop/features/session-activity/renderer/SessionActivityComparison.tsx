@@ -69,22 +69,25 @@ export function SessionActivityComparison({sessionId, sessions, onOpenTimeline}:
   const [baselineId, setBaselineId] = useState<string | null>(null);
   const resolved = resolveComparisonSessions(selection, sessions);
   const comparing = selection.filter(id => id !== null).length >= 2;
-  const first = useComparisonTimeline(resolved[0], comparing);
-  const second = useComparisonTimeline(resolved[1], comparing);
-  const third = useComparisonTimeline(resolved[2], comparing);
-  const timelines = [first, second, third] as const;
-  const baselineIndex = baselineId === null ? -1 : selection.indexOf(baselineId);
-  const baseline = timelines[baselineIndex]?.summary;
-  const baselineUnavailable = baselineIndex >= 0 && (!resolved[baselineIndex] || timelines[baselineIndex].error);
-  const baselineOptions = slots.flatMap<SelectorOptionData>(slot => {
+  const timelines = [
+    useComparisonTimeline(resolved[0], comparing),
+    useComparisonTimeline(resolved[1], comparing),
+    useComparisonTimeline(resolved[2], comparing),
+  ] as const;
+  const columns = slots.flatMap(slot => {
     const id = selection[slot];
     if (id === null) return [];
     const session = resolved[slot];
-    if (!session || timelines[slot].error) {
-      return id === baselineId ? [{value: id, label: `Session ${slot + 1}: Unavailable`, disabled: true}] : [];
-    }
-    return [{value: id, label: `Session ${slot + 1}: ${session.title}`}];
+    const {summary, error, retry} = timelines[slot];
+    return [{slot, id, session, summary, retry, isBaseline: id === baselineId, unavailable: !session || !!error}];
   });
+  const baseline = columns.find(column => column.isBaseline);
+  const baselineOptions: SelectorOptionData[] = columns.filter(column => !column.unavailable || column.isBaseline)
+    .map(({slot, id, session, unavailable}) => ({
+      value: id,
+      label: `Session ${slot + 1}: ${unavailable ? 'Unavailable' : session?.title}`,
+      disabled: unavailable,
+    }));
 
   function chooseSession(slot: (typeof slots)[number], value: string | null | undefined) {
     const id = !value || value === noSelection ? null : value;
@@ -95,7 +98,6 @@ export function SessionActivityComparison({sessionId, sessions, onOpenTimeline}:
     if (baselineId === selection[slot] && baselineId !== id) setBaselineId(null);
   }
 
-  const columns = slots.filter(slot => selection[slot] !== null);
   return <VStack gap={4} aria-label="Session comparison">
     <HStack gap={3} className="activity-choices">
       {slots.map(slot => {
@@ -118,22 +120,19 @@ export function SessionActivityComparison({sessionId, sessions, onOpenTimeline}:
       </VStack>
     </HStack>
     {!comparing ? <Text role="status">Choose two or three local sessions to compare.</Text> : <>
-      {baselineUnavailable ? <Text role="status">The selected baseline is unavailable. Choose another baseline.</Text>
+      {baseline?.unavailable ? <Text role="status">The selected baseline is unavailable. Choose another baseline.</Text>
         : baselineId === null ? <Text role="status">Choose a baseline to see percentage differences.</Text> : null}
       <table className="activity-matrix" aria-label="Recorded session metrics">
         <thead><tr>
           <th scope="col"><Text weight="semibold">Metric</Text></th>
-          {columns.map(slot => {
-            const session = resolved[slot];
-            const {summary, error, retry} = timelines[slot];
+          {columns.map(({slot, session, summary, retry, isBaseline, unavailable}) => {
             const source = summary?.harness || session?.harness;
-            const isBaseline = baselineId === selection[slot];
             return <th key={slot} scope="col" data-activity-comparison-session={slot} data-baseline={isBaseline}>
               <VStack gap={1} hAlign="end">
                 <Text className="activity-column-label" weight="semibold" maxLines={2}>
                   {session?.title || `Session ${slot + 1}`}
                 </Text>
-                {!session || error ? <>
+                {!session || unavailable ? <>
                   <Text role="status">Unavailable</Text>
                   {session && <Button label="Retry" size="sm" onClick={retry} />}
                 </> : <>
@@ -150,13 +149,11 @@ export function SessionActivityComparison({sessionId, sessions, onOpenTimeline}:
         </tr></thead>
         <tbody>{activityMetrics.map(metric => <tr key={metric.key} data-metric={metric.key}>
           <th scope="row"><Text>{metric.comparisonLabel}</Text></th>
-          {columns.map(slot => {
-            const {summary} = timelines[slot];
-            const isBaseline = baselineId === selection[slot];
-            return <td key={slot} data-slot={slot} data-baseline={isBaseline}>
-              {summary && <MetricValue definition={metric} summary={summary} baseline={isBaseline ? undefined : baseline} />}
-            </td>;
-          })}
+          {columns.map(({slot, summary, isBaseline}) => (
+            <td key={slot} data-slot={slot} data-baseline={isBaseline}>
+              {summary && <MetricValue definition={metric} summary={summary} baseline={isBaseline ? undefined : baseline?.summary} />}
+            </td>
+          ))}
         </tr>)}</tbody>
       </table>
       <Text color="secondary">— Not reported. Differences require complete, comparable readings and a nonzero baseline.</Text>

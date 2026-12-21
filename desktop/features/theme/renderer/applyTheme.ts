@@ -285,7 +285,7 @@ export function applyTheme(snapshot: ThemeSnapshot | null, root: HTMLElement) {
   const sheet = new Sheet();
   const scope = `[data-omgui-theme="${state.id}"]`;
   const add = (selector: string, paint: Declarations) => {
-    const entries = Object.entries(paint);
+    const entries = Object.entries(paint).filter((entry): entry is [string, string] => entry[1] !== undefined);
     if (!entries.length) return;
     const index = sheet.insertRule(`${selector} {}`, sheet.cssRules.length);
     const style = (sheet.cssRules[index] as CSSStyleRule).style;
@@ -329,14 +329,13 @@ export function applyTheme(snapshot: ThemeSnapshot | null, root: HTMLElement) {
       'inline-size': `min(calc(100vw - 2 * var(--spacing-2)), ${popup})`,
     });
   }
-  const chrome: Declarations = {};
-  const bg = hex(values['window.caption.bg']);
   const fg = hex(values['window.caption.fg']);
-  const border = hex(values['window.border']);
-  if (bg) chrome['background-color'] = bg;
-  if (fg) chrome.color = chrome['--color-text-primary'] = fg;
-  if (border) chrome['border-color'] = border;
-  add(`${scope} .detached-tile-header`, chrome);
+  add(`${scope} .detached-tile-header`, {
+    'background-color': hex(values['window.caption.bg']),
+    'border-color': hex(values['window.border']),
+    color: fg,
+    '--color-text-primary': fg,
+  });
   syncFonts(root, state, assets);
   const previous = state.sheet;
   doc.adoptedStyleSheets = [...doc.adoptedStyleSheets.filter(candidate => candidate !== previous), sheet];

@@ -1,3 +1,4 @@
+import {createSubscriptions} from '../../ui/subscriptions';
 import type {SessionChangesMessage} from '../shared/ipc';
 
 export type WebPhase = 'checking' | 'unpaired' | 'requesting' | 'pending' | 'connected' | 'reconnecting' | 'offline' | 'denied' | 'revoked' | 'busy' | 'full';
@@ -9,16 +10,13 @@ export interface WebConnection {
 }
 
 export function createStore<T>(value: T) {
-  const listeners = new Set<() => void>();
+  const {subscribe, notify} = createSubscriptions();
   return {
+    subscribe,
     get: () => value,
     set(next: T) {
       value = next;
-      for (const listener of listeners) listener();
-    },
-    subscribe(listener: () => void) {
-      listeners.add(listener);
-      return () => { listeners.delete(listener); };
+      notify();
     },
   };
 }
@@ -36,15 +34,7 @@ interface WebProtocol {
   awaitDelivery: string;
 }
 
-interface WebEnv {
-  fetch(url: string, init: RequestInit): Promise<Response>;
-  events(url: string): WebEvents;
-  now(): number;
-  setTimer(run: () => void, ms: number): () => void;
-  visible(): boolean;
-  online(): boolean;
-  workspaceChanged(): void;
-}
+type WebEnv = ReturnType<typeof browserEnvironment>;
 
 export const HEARTBEAT_GRACE_MS = 30_000;
 export const WAKE_PROBE_MS = 12_000;
@@ -63,8 +53,7 @@ function failed(status: number): Error {
 
 export function createWebConnection(env: WebEnv, protocol: WebProtocol) {
   const connection = createStore<WebConnection>({phase: 'checking', workspace: false});
-  const harnesses = new Set<() => void>();
-  const harnessesChanged = () => { for (const listener of harnesses) listener(); };
+  const {subscribe: onHarnessesChanged, notify: harnessesChanged} = createSubscriptions();
   const sessionChanges = new Set<(message: SessionChangesMessage) => void>();
   let source: WebEvents | undefined;
   let generation = 0;
@@ -262,10 +251,7 @@ export function createWebConnection(env: WebEnv, protocol: WebProtocol) {
   return {
     connection,
     sessionChanges,
-    onHarnessesChanged(listener: () => void) {
-      harnesses.add(listener);
-      return () => { harnesses.delete(listener); };
-    },
+    onHarnessesChanged,
     rpc,
     revalidate,
     pair,
@@ -285,18 +271,18 @@ export function createWebConnection(env: WebEnv, protocol: WebProtocol) {
 
 export type WebClient = ReturnType<typeof createWebConnection>;
 
-export function browserEnvironment(page: Pick<Document, 'visibilityState'>): WebEnv {
+export function browserEnvironment(page: Pick<Document, 'visibilityState'>) {
   return {
-    fetch: (url, init) => fetch(url, init),
-    events: url => new EventSource(url),
+    fetch: (url: string, init: RequestInit) => fetch(url, init),
+    events: (url: string): WebEvents => new EventSource(url),
     now: () => Date.now(),
-    setTimer(run, ms) {
+    setTimer(run: () => void, ms: number) {
       const timer = setTimeout(run, ms);
       return () => clearTimeout(timer);
     },
     visible: () => page.visibilityState === 'visible',
     online: () => navigator.onLine,
-    workspaceChanged: () => window.dispatchEvent(new Event('omgui-workspace-changed')),
+    workspaceChanged() { window.dispatchEvent(new Event('omgui-workspace-changed')); },
   };
 }
 

@@ -3,8 +3,8 @@ import {test} from 'node:test';
 import type {WorkloadGroup, WorkloadPressure, WorkloadSnapshot} from '../shared/api';
 import {
   computeCpuPercent,
+  cpuByGroup,
   defaultSortDirection,
-  filterWorkloadRows,
   formatAdmission,
   formatBytes,
   formatCgroupPressure,
@@ -13,7 +13,6 @@ import {
   formatLargestWorkload,
   formatPressureDetails,
   formatPressureSummary,
-  groupCpuPercent,
   groupStateTone,
   ownerKindLabel,
   sortWorkloadRows,
@@ -194,10 +193,11 @@ test('computes total and per-group CPU percent across active snapshots', () => {
     groups: [makeGroup('5', 'Job: A', {usage: {...prev.groups[0].usage, cpuUsec: 1_500_000}})],
   };
 
-  assert.equal(groupCpuPercent(next, prev, null), 100);
-  assert.equal(groupCpuPercent(next, prev, '5'), 50);
-  assert.equal(groupCpuPercent(next, prev, '99'), null);
-  assert.equal(groupCpuPercent(next, null, '5'), null);
+  const cpu = cpuByGroup(next, prev);
+  assert.equal(cpu(null), 100);
+  assert.equal(cpu('5'), 50);
+  assert.equal(cpu('99'), null);
+  assert.equal(cpuByGroup(next)('5'), null);
 });
 
 test('filters and deterministically sorts workload rows across keys and directions', () => {
@@ -230,7 +230,7 @@ test('filters and deterministically sorts workload rows across keys and directio
   assert.equal(groupStateTone(session), 'normal');
 
   assert.deepEqual(
-    filterWorkloadRows(rows, 'terminal').map(r => r.group.id),
+    sortWorkloadRows(rows, 'cpu', 'desc', 'terminal').map(r => r.group.id),
     ['2'],
   );
   assert.deepEqual(

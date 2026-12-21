@@ -13,7 +13,7 @@ import {AgentDefinitionsScreen} from './AgentDefinitionsScreen';
 import {useDomainResource, type PollTarget} from '../../../ui/useDomainResource';
 import {modelErrorText} from '../../session-controls/shared/api';
 import {splitSelectors} from '../../preferences/shared/api';
-import {defaultOptions, Feedback, ResourceStatus, submit, textFields, useModelSuggestions} from './domainScreenControls';
+import {defaultSelect, Feedback, ResourceStatus, submit, textFields, useEditor, useModelSuggestions} from './domainScreenControls';
 import {InputIcon} from '../../../ui/InputIcons';
 import {PlusIcon} from 'lucide-react';
 import type {CustomProvider, HarnessDefault, ModelOverride, ModelSettings, ModelSettingsChange} from '../shared/api';
@@ -31,22 +31,21 @@ const apiName = (api: string) => api === 'openai-completions' ? 'OpenAI compatib
 function Overrides({settings, busy, change}: SettingsProps) {
   const [draft, setDraft] = useState<ModelOverride & {revision: string; existing: boolean}>();
   const cancel = () => setDraft(undefined);
+  const edit = (item?: ModelOverride) => setDraft({...(item ?? {selector: '', fields: {}}), revision: settings.revision, existing: !!item});
   const {id, suggestions} = useModelSuggestions(draft && settings.models);
   return <VStack gap={2}>
     {!draft && <HStack gap={1} wrap="wrap">
       {settings.overrides.map(item => <Button key={item.selector} label={`Edit ${item.selector}`} size="sm" variant="ghost"
-        isDisabled={busy} onClick={() => setDraft({...item, revision: settings.revision, existing: true})}>
+        isDisabled={busy} onClick={() => edit(item)}>
         {item.selector}
       </Button>)}
-      <Button label="Add override" size="sm" isDisabled={busy}
-        onClick={() => setDraft({selector: '', fields: {}, revision: settings.revision, existing: false})} />
+      <Button label="Add override" size="sm" isDisabled={busy} onClick={() => edit()} />
     </HStack>}
     {draft && <form className="preferences-fields" onSubmit={submit(() =>
       change({kind: 'override', value: {selector: draft.selector, fields: draft.fields}}, draft.revision, cancel))}>
       <label>Model selector
-        <input placeholder="Choose or enter provider/model" list={id} value={draft.selector}
-          required disabled={busy || draft.existing}
-          onChange={event => setDraft({...draft, selector: event.currentTarget.value})} />
+        <input placeholder="Choose or enter provider/model" list={id} required
+          {...textFields(draft, setDraft, busy || draft.existing)('selector')} />
       </label>
       {suggestions}
       <VStack className="models-fields" gap={2}>{settings.overrideFields.map(({key, kind}) => {
@@ -155,8 +154,8 @@ function ProviderEditor({settings, busy, change, editor, error, close}: Settings
   const modelInput = useRef<HTMLInputElement>(null);
   const modelIds = (text: string) => [...new Set([...provider.models, ...splitSelectors(text)])];
   const ids = modelIds(draft.pending);
-  function addModels(text: string) {
-    setDraft({...draft, value: {...provider, models: modelIds(text)}, pending: ''});
+  function setModels(models: string[], pending = draft.pending) {
+    setDraft({...draft, value: {...provider, models}, pending});
     modelInput.current?.focus();
   }
   const keepAuth = original && original.auth === provider.auth &&
@@ -185,9 +184,7 @@ function ProviderEditor({settings, busy, change, editor, error, close}: Settings
         pattern="(?:[a-zA-Z0-9_.]|-)+" title="Use letters, numbers, dots, underscores or hyphens."
         {...field('id')} />
       </label>
-      <label>API type<select {...field('api')}>
-        {defaultOptions(provider.api, settings.apis, apiName)}
-      </select></label>
+      {defaultSelect('API type', field('api'), settings.apis, apiName)}
       <label className="models-wide">Base URL<input type="url" maxLength={2048} pattern="https?://.+" title="Use an HTTP or HTTPS URL."
         placeholder="e.g. http://localhost:1234/v1"
         autoFocus={!!original} autoComplete="off" spellCheck={false}
@@ -223,28 +220,26 @@ function ProviderEditor({settings, busy, change, editor, error, close}: Settings
             onKeyDown={event => {
               if (event.nativeEvent.isComposing || !['Enter', ','].includes(event.key)) return;
               event.preventDefault();
-              addModels(draft.pending);
+              setModels(ids, '');
             }}
             onPaste={event => {
               const text = event.clipboardData.getData('text');
               if (!/[\n,]/.test(text)) return;
               event.preventDefault();
               const input = event.currentTarget;
-              addModels(input.value.slice(0, input.selectionStart ?? 0) + text + input.value.slice(input.selectionEnd ?? 0));
+              const pasted = input.value.slice(0, input.selectionStart ?? 0) + text + input.value.slice(input.selectionEnd ?? 0);
+              setModels(modelIds(pasted), '');
             }}
             onChange={event => setDraft({...draft, pending: event.currentTarget.value})} />
           </label>
           <Button label="Add model" icon={<Icon icon={PlusIcon} />}
-            isDisabled={busy || !draft.pending.trim()} onClick={() => addModels(draft.pending)} />
+            isDisabled={busy || !draft.pending.trim()} onClick={() => setModels(ids, '')} />
         </HStack>
         {provider.models.length ? <HStack gap={1} wrap="wrap" aria-label="Added models">
           {provider.models.map((model, index) => <HStack className="models-id" gap={1} vAlign="center" key={index}>
             <Text type="code">{model}</Text>
             <Button label={`Remove ${model}`} isIconOnly size="sm" variant="ghost" isDisabled={busy}
-              icon={<Icon icon="close" size="sm" />} onClick={() => {
-                setDraft({...draft, value: {...provider, models: provider.models.filter((_, i) => i !== index)}});
-                modelInput.current?.focus();
-              }} />
+              icon={<Icon icon="close" size="sm" />} onClick={() => setModels(provider.models.filter((_, i) => i !== index))} />
           </HStack>)}
         </HStack> : <Text type="supporting">Press Enter to add one, or paste a comma or newline list.</Text>}
       </VStack>
@@ -267,26 +262,22 @@ function ProviderEditor({settings, busy, change, editor, error, close}: Settings
 }
 
 function HarnessForm({item, busy, change, revision}: {item: HarnessDefault; busy: boolean; change: EditModel; revision: string}) {
-  const [draft, setDraft] = useState<{model: string; effort: string; revision: string; beforeModel: string; beforeEffort: string}>();
-  const value = draft ?? {model: item.model, effort: item.effort, revision, beforeModel: item.model, beforeEffort: item.effort};
-  const field = textFields(value, setDraft, busy);
-  const reset = () => setDraft(undefined);
+  const {model, effort} = item;
+  const {draft, dirty, revision: baseline, field, reset} = useEditor({
+    draft: {model, effort, beforeModel: model, beforeEffort: effort}, revision,
+  }, busy);
   return <form className="preferences-fields" onSubmit={submit(() => {
-    if (!draft) return;
-    const {revision: baseline, ...fields} = draft;
-    void change({kind: 'harness', id: item.harness, ...fields}, baseline, reset);
+    if (dirty) void change({kind: 'harness', id: item.harness, ...draft}, baseline, reset);
   })}>
     <Heading level={4}>{item.name}</Heading>
     {item.configPath && <Text type="supporting">{item.configPath}</Text>}
     <VStack className="models-fields" gap={2}>
       <label>Model<input placeholder="Harness default" {...field('model')} /></label>
-      <label>Thinking level<select {...field('effort')}>
-        {defaultOptions(value.effort, item.efforts)}
-      </select></label>
+      {defaultSelect('Thinking level', field('effort'), item.efforts)}
     </VStack>
     <HStack gap={2} wrap="wrap">
-      <Button label={`Save ${item.name} defaults`} type="submit" size="sm" isDisabled={busy || !draft}>Save defaults</Button>
-      {draft && <Button label="Discard changes" variant="ghost" size="sm" isDisabled={busy} onClick={reset} />}
+      <Button label={`Save ${item.name} defaults`} type="submit" size="sm" isDisabled={busy || !dirty}>Save defaults</Button>
+      {dirty && <Button label="Discard changes" variant="ghost" size="sm" isDisabled={busy} onClick={reset} />}
     </HStack>
   </form>;
 }

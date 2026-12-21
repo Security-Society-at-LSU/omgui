@@ -15,12 +15,12 @@ import {useSlots} from './slots';
 import {DetachedTile, TileMount, useDetachedTiles} from './detach';
 import {observeResize} from '../../../ui/sharedResizeObserver';
 import {isMobileBrowser} from '../../../ui/responsive';
-import {formatShortcut, KEYMAP, matchShortcut, zoomDirection, type LayoutShortcutId, type WorkspaceShortcutId} from '../../../ui/keymap';
+import {formatShortcut, KEYMAP, paneShortcut, matchShortcut, zoomDirection, type LayoutShortcutId, type WorkspaceShortcutId} from '../../../ui/keymap';
 import {CommandPicker, TileGroups, SwitchTileButton, type PickerAction} from './CommandPicker';
 import {builtinTiles, builtinKind, nextBuiltinInstance, isBuiltinInstance, type BuiltinInstance, isBuiltinTile, isCoreTile, type BuiltinTile, type CoreTile, type LayoutState, type TileMinimum, type Pane, type Split, type Tile, type Tree} from '../shared/api';
 import {MAX_LAYOUT_TILES, MAX_RATIO, MIN_RATIO, validMinimum} from '../shared/layout';
 import {tileCategory, tileMetadata, describeTile, tileScope, type TileIcon} from './catalog';
-import {adjacentPaneInDirection, minimumExtent, reducer, revealTileAction, tileChoices, visibleTiles, type LayoutAction, type LayoutSnapshot, type PaneDirection} from './model';
+import {adjacentPaneInDirection, minimumExtent, reducer, revealTileAction, tileChoices, visibleTiles, type LayoutAction, type LayoutSnapshot} from './model';
 import {useLayout} from './useLayout';
 import {bindZoomKeys, zoomTile} from '../../../ui/tileZoom';
 import './tiling.css';
@@ -179,20 +179,6 @@ type SplitZone = Exclude<Zone, 'center'>;
 type Arrangement = SplitZone | 'add' | 'move' | 'replace' | 'swap' | 'restore';
 type MenuMode = Arrangement | 'quickAdd' | null;
 type MenuRenderer = (mode: MenuMode, navigate: (mode: Arrangement | null) => void, dismiss: () => void) => ReactNode;
-
-const splitCommandSides: Partial<Record<LayoutShortcutId, SplitZone>> = {
-  'tile.split.left': 'left',
-  'tile.split.right': 'right',
-  'tile.split.up': 'top',
-  'tile.split.down': 'bottom',
-};
-
-const focusCommandDirections: Partial<Record<LayoutShortcutId, PaneDirection>> = {
-  'tile.focus.left': 'left',
-  'tile.focus.right': 'right',
-  'tile.focus.up': 'up',
-  'tile.focus.down': 'down',
-};
 
 function PaneMenu({id, filter, quickAdd, split, children}: {
   id: string; filter: ReactNode; quickAdd?: boolean; split?: RefObject<((side: SplitZone) => void) | null>; children: MenuRenderer;
@@ -729,30 +715,35 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     runWorkspaceCommand(command, source ? mounts.get(source) : activeTileHost());
   }, [activeTileHost, mounts, runWorkspaceCommand, windows]);
 
-  const handleLayoutCommand = useCallback((command: LayoutShortcutId) => {
-    if (resetFrom) return;
-    if (command === 'layout.lock.toggle') return dispatch({type: 'lock'});
+  const resolveLayoutCommand = useCallback((command: LayoutShortcutId, request?: PickerRequest) => {
+    if (command === 'panel.catalog' && request) return () => setPicker({...request, kind: 'catalog'});
+    if (command === 'layout.lock.toggle') return () => dispatch({type: 'lock'});
     if (command === 'panel.agents') {
-      if (focusDetached('agents')) return;
-      if (!layout || compact) return;
-      dispatch({type: 'open', tile: 'agents'});
-      requestAnimationFrame(() => document.getElementById(tabId('agents'))?.focus());
-      return;
+      const canOpen = !compact && (docked.includes('agents') || !locked && (placed.has('agents') || canAdd));
+      if (request && !windows.has('agents') && !canOpen) return;
+      return () => {
+        if (focusDetached('agents') || !layout || compact) return;
+        dispatch({type: 'open', tile: 'agents'});
+        requestAnimationFrame(() => document.getElementById(tabId('agents'))?.focus());
+      };
     }
     if (!layout || compact) return;
-    if (command === 'sidebar.toggle') {
+    if (command === 'sidebar.toggle') return () => {
       if (focusDetached('sidebar')) return;
       const pane = allPanes.find(item => item.active === 'sidebar');
       if (!pane || maximized && maximized !== pane) dispatch({type: 'open', tile: 'sidebar'});
       else if (!locked && allPanes.length > 1) apply({type: 'hide', pane: pane.id});
-      return;
-    }
-    const side = splitCommandSides[command];
-    if (side && !locked && canSplit) splitFocused.current?.(side);
-    const direction = focusCommandDirections[command];
-    const pane = direction && adjacentPaneInDirection(maximized ?? layout.root, layout.focus, direction);
-    if (pane) apply({type: 'focus', pane});
-  }, [allPanes, apply, canSplit, compact, dispatch, layout, locked, maximized, resetFrom, focusDetached]);
+    };
+    const action = paneShortcut(command);
+    if (!action) return;
+    if ('split' in action) return !locked && canSplit ? () => splitFocused.current?.(action.split) : undefined;
+    const pane = adjacentPaneInDirection(maximized ?? layout.root, layout.focus, action.focus);
+    if (pane) return () => apply({type: 'focus', pane});
+  }, [allPanes, apply, canAdd, canSplit, compact, dispatch, docked, focusDetached, layout, locked, maximized, placed, windows]);
+
+  const handleLayoutCommand = useCallback((command: LayoutShortcutId) => {
+    if (!resetFrom) resolveLayoutCommand(command)?.();
+  }, [resolveLayoutCommand, resetFrom]);
 
   useEffect(() => {
     function register(owner: Window, location: PickerLocation) {
@@ -1117,23 +1108,12 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
         const {id, label, scope} = entry;
         if (scope === 'conversation' || id === 'palette.toggle') continue;
         if (id === 'project.create' && client().host !== 'desktop') continue;
-        if (scope === 'workspace') {
-          actions.push({id, label, description: formatShortcut(entry.keys, platform), run: () => runWorkspaceAction(id, source)});
-          continue;
-        }
-        const direction = focusCommandDirections[id];
-        const isAvailable = id === 'panel.catalog' || id === 'layout.lock.toggle'
-          || id === 'panel.agents' && (windows.has('agents') || !compact && (docked.includes('agents') || !locked && (placed.has('agents') || canAdd)))
-          || !compact && (id === 'sidebar.toggle' || !!splitCommandSides[id] && !locked && canSplit
-            || direction && adjacentPaneInDirection(maximized ?? state.root, state.focus, direction));
-        if (!isAvailable) continue;
+        const run = scope === 'workspace' ? () => runWorkspaceAction(id, source) : resolveLayoutCommand(id, request);
+        if (!run) continue;
         const shortcut = formatShortcut(entry.keys, platform);
         actions.push({id, label, description: id === 'panel.agents' ? describeTile('agents', shortcut) : shortcut, run: () => {
-          if (id === 'panel.catalog') setPicker({...request, kind: 'catalog'});
-          else {
-            if (source && (splitCommandSides[id] || focusCommandDirections[id])) window.focus();
-            handleLayoutCommand(id);
-          }
+          if (source && paneShortcut(id)) window.focus();
+          if (scope === 'workspace' || id === 'panel.catalog' || !resetFrom) run();
         }});
       }
       for (const action of workspaceActions ?? []) actions.push({...action, run: () => action.run(host)});

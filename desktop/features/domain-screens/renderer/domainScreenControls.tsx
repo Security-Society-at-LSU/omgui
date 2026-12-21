@@ -30,12 +30,22 @@ export function submit(save: () => void) {
   };
 }
 
-export function defaultOptions(value: string, options: string[], label = (option: string) => option) {
-  return <>
+export function defaultSelect(title: string, field: {value: string; onChange: (event: ChangeEvent<TextControl>) => void},
+  options: string[], label = (option: string) => option) {
+  const {value} = field;
+  return <label>{title}<select {...field}>
     <option value="">Default</option>
     {value && !options.includes(value) && <option value={value}>{value}</option>}
     {options.map(option => <option key={option} value={option}>{label(option)}</option>)}
-  </>;
+  </select></label>;
+}
+
+export function useEditor<T extends {draft: object}>(initial: T, disabled?: boolean) {
+  const [selected, select] = useState<T & {dirty?: boolean}>();
+  const editor = selected ?? initial;
+  const update = (patch: Partial<T['draft']>) => select({...editor, draft: {...editor.draft, ...patch}, dirty: true});
+  const field = textFields<T['draft']>(editor.draft, update, disabled);
+  return {...editor, dirty: !!selected?.dirty, select, update, field, reset: () => select(undefined)};
 }
 
 export function Feedback({error, notice}: {error?: string; notice?: string}) {

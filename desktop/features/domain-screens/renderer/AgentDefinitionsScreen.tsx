@@ -9,7 +9,7 @@ import {Icon} from '@astryxdesign/core/Icon';
 import type {AgentChange, AgentDraft, AgentRef} from '../shared/api';
 import {splitSelectors, type PreferencesProject} from '../../preferences/shared/api';
 import {FolderIcon} from 'lucide-react';
-import {defaultOptions, Feedback, ModelSelectors, ResourceStatus, submit, textFields} from './domainScreenControls';
+import {defaultSelect, Feedback, ModelSelectors, ResourceStatus, submit, useEditor} from './domainScreenControls';
 
 const blank: AgentDraft = {name: '', description: '', model: [], thinking: '', tools: [], spawns: [], body: ''};
 const reference = ({id, revision}: AgentRef): AgentRef => ({id, revision});
@@ -84,8 +84,7 @@ function Definitions({actions, session, projectToken, onDirtyChange}: {
   const tools = useCallback(() => client().agentDefinitionChoices({session, projectToken}), [session, projectToken]);
   const listing = useDomainResource(load, actions);
   const choices = useDomainResource(tools, actions, deferred);
-  const [editor, setEditor] = useState(() => selection());
-  const {base, template, draft, dirty} = editor;
+  const {base, template, draft, dirty, select, update, field, reset} = useEditor(selection());
   useLayoutEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
   const {busy, feedback, clear, run} = useFormAction();
   const agents = listing.value?.agents ?? [];
@@ -94,23 +93,21 @@ function Definitions({actions, session, projectToken, onDirtyChange}: {
   const current = base && selected;
   const conflict = source !== null && selected?.revision !== source.revision;
   const clash = agents.find(agent => agent.id !== base?.id && agent.name === draft.name.trim());
-  const update = (draft: typeof editor.draft) => setEditor({...editor, dirty: true, draft});
-  const field = textFields(draft, update);
   function choose(agent?: AgentRef, copy = false) {
     if (busy) return;
     if (!agent) {
       clear();
-      return setEditor(selection());
+      return reset();
     }
     const ref = reference(agent);
-    return run(async () => setEditor(selection(ref, await client().agentDefinitionDraft(target, ref), copy)));
+    return run(async () => select(selection(ref, await client().agentDefinitionDraft(target, ref), copy)));
   }
   const save = (change: AgentChange) => run(async () => {
     const saved = await client().agentDefinitionEdit(target, change);
     if (!saved) return;
     listing.setValue(saved.listing);
     const row = saved.listing.agents.find(agent => agent.id === saved.selected);
-    setEditor(row && saved.draft ? selection(reference(row), saved.draft) : selection());
+    select(row && saved.draft ? selection(reference(row), saved.draft) : selection());
     return change.kind === 'delete' ? 'Agent deleted.' : change.kind === 'enabled'
       ? change.enabled ? 'Agent enabled.' : 'Agent disabled.' : 'Agent definition saved.';
   });
@@ -154,14 +151,12 @@ function Definitions({actions, session, projectToken, onDirtyChange}: {
             <label>Name · required<input placeholder="e.g. reviewer" required maxLength={64} {...field('name')} /></label>
             <label>Description · required<input placeholder="When to use this agent" required {...field('description')} /></label>
             <ModelSelectors placeholder="OMP default, @role or provider/model" {...field('model')} />
-            <label>Thinking level<select {...field('thinking')}>
-              {defaultOptions(draft.thinking, choices.value?.thinking ?? [])}
-            </select></label>
+            {defaultSelect('Thinking level', field('thinking'), choices.value?.thinking ?? [])}
           </VStack>
           <label>Prompt<textarea placeholder="Instructions for this agent" rows={5} {...field('body')} /></label>
-          <Checks legend="Tools" choices={choices.value?.tools ?? []} values={draft.tools} onChange={tools => update({...draft, tools})} />
+          <Checks legend="Tools" choices={choices.value?.tools ?? []} values={draft.tools} onChange={tools => update({tools})} />
           {choices.value?.toolNotice && <Text type="supporting">{choices.value.toolNotice}</Text>}
-          <Checks legend="Allowed subagents" choices={agents.map(agent => agent.name).filter(name => name !== draft.name.trim())} values={draft.spawns} onChange={spawns => update({...draft, spawns})} />
+          <Checks legend="Allowed subagents" choices={agents.map(agent => agent.name).filter(name => name !== draft.name.trim())} values={draft.spawns} onChange={spawns => update({spawns})} />
         </fieldset>
         <HStack className="models-actions" gap={2} width="100%" wrap="wrap" vAlign="center" hAlign="end">
           {current && !conflict && !dirty && <>

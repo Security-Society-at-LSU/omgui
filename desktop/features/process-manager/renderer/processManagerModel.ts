@@ -46,26 +46,21 @@ export function formatCpuPercent(percent: number | null): string {
   return `${percent.toFixed(1)}%`;
 }
 
-export function groupCpuPercent(
-  current: WorkloadSnapshot,
-  previous: WorkloadSnapshot | null,
-  groupId: string | null,
-): number | null {
-  if (
-    !previous ||
-    current.protection.kind !== 'active' ||
-    previous.protection.kind !== 'active'
-  ) {
-    return null;
+export function cpuByGroup(current: WorkloadSnapshot, previous?: WorkloadSnapshot) {
+  const readings = new Map<string | null, number | null>();
+  if (previous?.protection.kind === 'active' && current.protection.kind === 'active') {
+    const elapsed = current.sampledMs - previous.sampledMs;
+    readings.set(null, computeCpuPercent(current.total.cpuUsec, previous.total.cpuUsec, elapsed));
+    const prior = new Map<string, number>();
+    for (const {id, usage} of previous.groups) {
+      if (!prior.has(id)) prior.set(id, usage.cpuUsec);
+    }
+    for (const {id, usage} of current.groups) {
+      const before = prior.get(id);
+      if (before !== undefined && !readings.has(id)) readings.set(id, computeCpuPercent(usage.cpuUsec, before, elapsed));
+    }
   }
-  const elapsedMs = current.sampledMs - previous.sampledMs;
-  if (groupId === null) {
-    return computeCpuPercent(current.total.cpuUsec, previous.total.cpuUsec, elapsedMs);
-  }
-  const prior = previous.groups.find(group => group.id === groupId);
-  const next = current.groups.find(group => group.id === groupId);
-  if (!prior || !next) return null;
-  return computeCpuPercent(next.usage.cpuUsec, prior.usage.cpuUsec, elapsedMs);
+  return (groupId: string | null) => readings.get(groupId) ?? null;
 }
 
 export function formatPressureSummary(pressure: WorkloadPressure, admission: WorkloadSnapshot['admission']): {
@@ -176,14 +171,6 @@ export function groupStateTone(group: WorkloadGroup): WorkloadTone {
   return 'muted';
 }
 
-export function filterWorkloadRows(
-  rows: readonly WorkloadRow[],
-  filter: OwnerFilter,
-): WorkloadRow[] {
-  if (filter === 'all') return [...rows];
-  return rows.filter(row => row.group.owner.kind === filter);
-}
-
 function compareGroupIds(a: string, b: string): number {
   if (a === b) return 0;
   if (a.length !== b.length) return a.length < b.length ? -1 : 1;
@@ -201,6 +188,7 @@ export function sortWorkloadRows(
   rows: readonly WorkloadRow[],
   sortBy: ProcessSortKey,
   direction: SortDirection,
+  filter: OwnerFilter = 'all',
 ): WorkloadRow[] {
   const desc = direction === 'desc';
   const order = desc ? -1 : 1;
@@ -219,7 +207,8 @@ export function sortWorkloadRows(
         return order * a.group.label.localeCompare(b.group.label, undefined, {sensitivity: 'base'});
     }
   }
-  return [...rows].sort((a, b) => compare(a, b) || compareGroupIds(a.group.id, b.group.id));
+  const visible = rows.filter(row => filter === 'all' || row.group.owner.kind === filter);
+  return visible.sort((a, b) => compare(a, b) || compareGroupIds(a.group.id, b.group.id));
 }
 
 export function defaultSortDirection(sortBy: ProcessSortKey): SortDirection {

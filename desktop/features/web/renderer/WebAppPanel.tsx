@@ -1,5 +1,6 @@
 import {client} from './client';
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useFormSubmission, type SaveFeedback} from '../../../ui/useFormAction';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Switch} from '@astryxdesign/core/Switch';
@@ -30,30 +31,20 @@ function Qr({url}: {url: string}) {
 export function WebAppPanel() {
   const api = client().webAccess;
   const [state, setState] = useState<WebState | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string>();
+  const [notice, setNotice] = useState<string>();
   const choice = useRef(0);
 
-  const run = useCallback(async (action: () => Promise<WebState | void>) => {
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const next = await action();
-      if (next) setState(next);
-    } catch (failure) {
-      setError(errorMessage(failure));
-    } finally {
-      setBusy(false);
-    }
-  }, []);
+  function feedback({error}: SaveFeedback = {}) {
+    setError(error);
+    if (error === undefined) setNotice(undefined);
+  }
+  const {busy, run} = useFormSubmission(feedback, errorMessage);
 
-  const choose = useCallback(async (value: boolean) => {
+  async function choose(value: boolean) {
     if (!api) return;
     const request = ++choice.current;
-    setError(null);
-    setNotice(null);
+    feedback();
     setState(current => current && {...current, desired: value});
     try {
       const next = await api.setEnabled(value);
@@ -63,7 +54,7 @@ export function WebAppPanel() {
       setError(errorMessage(failure));
       await api.state().then(setState, () => {});
     }
-  }, [api]);
+  }
 
   useEffect(() => {
     if (!api) return;
@@ -121,7 +112,7 @@ export function WebAppPanel() {
             </VStack>
           </StackItem>
           <Button size="sm" label="Revoke" aria-label={`Revoke ${device.label}`} isDisabled={busy}
-            onClick={() => void run(() => api.revoke(device.id))} />
+            onClick={() => void run(async () => setState(await api.revoke(device.id)))} />
         </HStack>)}
     </VStack>}
     {error && <p className="preferences-error" role="alert">{error}</p>}

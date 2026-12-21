@@ -5,6 +5,7 @@ import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {ActionDialog} from '../../../ui/TileDialog';
+import {useFormAction} from '../../../ui/useFormAction';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {ProgressBar} from '@astryxdesign/core/ProgressBar';
@@ -15,8 +16,8 @@ import type {
   ProcessManagerApi, RustSharingStatus, WorkloadMemorySample, WorkloadGroup, WorkloadSnapshot, WorkloadStopTicket,
 } from '../shared/api';
 import {
+  cpuByGroup,
   defaultSortDirection,
-  filterWorkloadRows,
   formatAdmission,
   formatBytes,
   formatCgroupPressure,
@@ -25,7 +26,6 @@ import {
   formatLargestWorkload,
   formatPressureDetails,
   formatPressureSummary,
-  groupCpuPercent,
   groupStateTone,
   ownerKindLabel,
   sortWorkloadRows,
@@ -73,24 +73,13 @@ function RustSharing({result, api, refresh}: {
   api: ProcessManagerApi;
   refresh: (force: boolean) => Promise<void>;
 }) {
-  const [pending, setPending] = useState<'trust' | number | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const {busy, feedback: {field, error}, run} = useFormAction(errorMessage);
   const status = result.status === 'fulfilled' ? result.value : null;
   const state = status?.state ?? 'unavailable';
 
-  async function review(action: 'trust' | number) {
-    if (pending !== null) return;
-    setPending(action);
-    setError(null);
-    try {
-      if (action === 'trust') await api.processManagerRustTrust();
-      else await api.processManagerRustRevoke(action);
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setPending(null);
-      void refresh(true);
-    }
+  function review(action: 'trust' | number) {
+    return run(() => action === 'trust' ? api.processManagerRustTrust() : api.processManagerRustRevoke(action),
+      String(action)).finally(() => void refresh(true));
   }
 
   return (
@@ -104,8 +93,8 @@ function RustSharing({result, api, refresh}: {
           </Text>
           {status && <Text type="supporting" hasTabularNumbers>Servers: {status.servers} · Consumers: {status.consumers}</Text>}
         </HStack>
-        <Button label="Trust workspace…" size="sm" isLoading={pending === 'trust'}
-          isDisabled={!status || status.environmentOverride || pending !== null}
+        <Button label="Trust workspace…" size="sm" isLoading={busy && field === 'trust'}
+          isDisabled={!status || status.environmentOverride || busy}
           onClick={() => void review('trust')} />
       </HStack>
       <Text type="supporting" wordBreak="break-word">
@@ -130,7 +119,7 @@ function RustSharing({result, api, refresh}: {
             {status.workspaces.map((workspace, index) => (
               <ListItem key={workspace} label={<Text type="supporting" wordBreak="break-word">{workspace}</Text>}
                 endContent={<Button label="Revoke…" aria-label={`Revoke trust for ${workspace}`} size="sm" variant="ghost"
-                  isLoading={pending === index} isDisabled={pending !== null} onClick={() => void review(index)} />} />
+                  isLoading={busy && field === String(index)} isDisabled={busy} onClick={() => void review(index)} />} />
             ))}
           </List>
         </>
@@ -184,7 +173,7 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
   isDetached: boolean;
   api?: ProcessManagerApi;
 }) {
-  const [[sample, previous], setSamples] = useState<[WorkloadSnapshot | null, WorkloadSnapshot | null]>([null, null]);
+  const [sample, setSample] = useState<WorkloadSnapshot & {cpu: ReturnType<typeof cpuByGroup>}>();
   const [rust, setRust] = useState<PromiseSettledResult<RustSharingStatus> | null>(null);
   const [sampleError, setSampleError] = useState<string | null>(null);
   const [controlError, setControlError] = useState<string | null>(null);
@@ -197,8 +186,7 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
   const [sortDir, setSortDir] = useState<SortDirection>('desc');
 
   const mounted = useRef(true);
-  const requestSeq = useRef(0);
-  const inFlight = useRef(false);
+  const inFlight = useRef<symbol>(undefined);
 
   useEffect(() => {
     mounted.current = true;
@@ -209,27 +197,27 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
 
   const refresh = useCallback(async (force = false) => {
     if (inFlight.current && !force) return;
-    const seq = ++requestSeq.current;
-    inFlight.current = true;
+    const request = Symbol();
+    inFlight.current = request;
     setRefreshing(true);
     try {
       const [snapshot, sharing] = await Promise.allSettled([
         backend.processManagerSnapshot(), backend.processManagerRustStatus(),
       ]);
-      if (!mounted.current || seq !== requestSeq.current) return;
+      if (!mounted.current || request !== inFlight.current) return;
       setRust(sharing);
       if (snapshot.status === 'rejected') throw snapshot.reason;
       const next = snapshot.value;
-      setSamples(([current]) => [next, current]);
+      setSample(previous => ({...next, cpu: cpuByGroup(next, previous)}));
       setSampleError(null);
       setStopConfirm(ticket => ticket && next.protection.kind === 'active' &&
         next.groups.some(group => group.id === ticket.groupId && group.usage.tasks > 0) ? ticket : null);
     } catch (error) {
-      if (!mounted.current || seq !== requestSeq.current) return;
+      if (!mounted.current || request !== inFlight.current) return;
       setSampleError(errorMessage(error));
     } finally {
-      if (seq === requestSeq.current) {
-        inFlight.current = false;
+      if (request === inFlight.current) {
+        inFlight.current = undefined;
         if (mounted.current) setRefreshing(false);
       }
     }
@@ -292,17 +280,13 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
     }
   }
 
-  const rows = useMemo(() => {
+  const visibleRows = useMemo(() => {
     if (sample?.protection.kind !== 'active') return [];
-    return sample.groups.map(group => ({group, cpuPercent: groupCpuPercent(sample, previous, group.id)}));
-  }, [sample, previous]);
-  const visibleRows = useMemo(
-    () => sortWorkloadRows(filterWorkloadRows(rows, ownerFilter), sortBy, sortDir),
-    [rows, ownerFilter, sortBy, sortDir],
-  );
+    const rows = sample.groups.map(group => ({group, cpuPercent: sample.cpu(group.id)}));
+    return sortWorkloadRows(rows, sortBy, sortDir, ownerFilter);
+  }, [sample, ownerFilter, sortBy, sortDir]);
 
   const limits = sample?.protection.kind === 'active' ? sample.protection.limits : null;
-  const totalCpu = sample ? groupCpuPercent(sample, previous, null) : null;
   const pressureSummary = sample ? formatPressureSummary(sample.pressure, sample.admission) : null;
   const windows = sample?.total.memoryLimitHits !== undefined;
   const cgroup = sample && !windows ? formatCgroupPressure(sample.pressure) : null;
@@ -407,7 +391,7 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
           {largest && <Text weight="semibold" hasTabularNumbers wordBreak="break-word">{largest}</Text>}
           <Text type="supporting" hasTabularNumbers>
             {sample.groups.length} {sample.groups.length === 1 ? 'workload' : 'workloads'} ·{' '}
-            {windows ? 'Processes' : 'Tasks'} {sample.total.tasks} / {limits.tasks} · CPU {formatCpuPercent(totalCpu)} /{' '}
+            {windows ? 'Processes' : 'Tasks'} {sample.total.tasks} / {limits.tasks} · CPU {formatCpuPercent(sample.cpu(null))} /{' '}
             {windows && !limits.cpuPercent ? 'cap unavailable' : `${limits.cpuPercent}%`} ·{' '}
             {windows ? 'Private commit' : 'Charged memory'} {formatBytes(sample.total.memory)}{' '}
             {windows ? `(hard limit ${formatBytes(limits.memoryMax)})`

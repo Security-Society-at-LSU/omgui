@@ -1,6 +1,6 @@
 import {useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
 import {Button} from '@astryxdesign/core/Button';
-import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
+import {CheckboxList, CheckboxListItem} from '@astryxdesign/core/CheckboxList';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Markdown, type MarkdownComponents} from '@astryxdesign/core/Markdown';
@@ -85,7 +85,7 @@ function Members({members, channel, onMention}: {members: Member[]; channel?: Ch
     total++;
   }
   const now = Date.now();
-  return <aside className="jam-board-members" aria-label="Members" data-expanded={expanded}>
+  return <VStack as="aside" className="jam-board-members" aria-label="Members" data-expanded={expanded}>
     <h3 className="jam-board-rail-title jam-board-members-heading">Members <Text type="inherit">{total}</Text></h3>
     <Button className="jam-board-row jam-board-members-toggle" size="sm" variant="ghost"
       aria-expanded={expanded} aria-controls={listId} label={`${total} ${total === 1 ? 'member' : 'members'}`}
@@ -118,34 +118,28 @@ function Members({members, channel, onMention}: {members: Member[]; channel?: Ch
         </StackItem>)}
       </section>)}
     </StackItem>
-  </aside>;
+  </VStack>;
 }
 
 function CreateChannel({snapshot, busy, cancel, create}: {
   snapshot: JamSnapshot; busy: boolean; cancel: () => void; create: (name: string, members: string[]) => void;
 }) {
   const [name, setName] = useState('');
-  const [members, setMembers] = useState<Set<string>>(() => new Set());
+  const [members, setMembers] = useState<string[]>([]);
   const suffix = name.trim().replace(/^#+/, '');
   const channel = `#${suffix}`;
   const problem = !suffix ? undefined : /[#\s\u0085]/u.test(suffix) ? 'Use a name without spaces or extra # characters.'
     : snapshot.channels.some(item => item.name === channel) ? `${channel} already exists.` : undefined;
   return <form className="jam-board-form" aria-label="Create channel" aria-busy={busy}
-    onSubmit={event => { event.preventDefault(); if (!busy && suffix && !problem) create(channel, [...members]); }}>
+    onSubmit={event => { event.preventDefault(); if (!busy && suffix && !problem) create(channel, members); }}>
     <TextInput label="Channel name" placeholder="#channel" value={name} onChange={setName} isDisabled={busy} hasAutoFocus width="100%" />
-    <fieldset className="jam-board-invites">
-      <legend>Invite members to this private channel</legend>
+    <CheckboxList label="Invite members to this private channel" controlClassName="jam-board-invites"
+      value={members} onChange={setMembers} isDisabled={busy} density="compact" width="100%">
       {snapshot.members.filter(member => member.id !== 'user').map(member =>
-        <CheckboxInput key={member.id} label={`@${member.label}`} value={members.has(member.id)} isDisabled={busy}
-          onChange={checked => setMembers(current => {
-            const next = new Set(current);
-            if (checked) next.add(member.id);
-            else next.delete(member.id);
-            return next;
-          })} />)}
-    </fieldset>
+        <CheckboxListItem key={member.id} label={`@${member.label}`} value={member.id} />)}
+    </CheckboxList>
     {problem && <p className="jam-board-error">{problem}</p>}
-    <HStack className="jam-board-form-actions" gap={2} wrap="wrap">
+    <HStack className="jam-board-form-actions" gap={2} align="center" justify="end" wrap="wrap">
       <Button label="Cancel" size="sm" variant="ghost" isDisabled={busy} onClick={cancel} />
       <Button label="Create channel" size="sm" variant="primary" type="submit" isDisabled={!suffix || !!problem} isLoading={busy} />
     </HStack>
@@ -168,7 +162,7 @@ function Composer({draft, busy, onChange, cancel, send}: {
     </HStack>
     <TextArea label="Post body" isLabelHidden placeholder="Markdown. Use @name to mention someone." width="100%" rows={4}
       value={draft.body} onChange={body => onChange({...draft, body})} isDisabled={busy} />
-    <HStack className="jam-board-form-actions" gap={2} wrap="wrap">
+    <HStack className="jam-board-form-actions" gap={2} align="center" justify="end" wrap="wrap">
       <Text type="inherit" className={bytes > 8192 ? 'jam-board-error' : undefined}>{bytes} B of 8 KB</Text>
       <Button label="Cancel" size="sm" variant="ghost" isDisabled={busy} onClick={cancel} />
       <Button label="Post" tooltip="Ctrl+Enter to post" size="sm" variant="primary" type="submit" isDisabled={!ready} isLoading={busy} />
@@ -206,7 +200,7 @@ function Thread({post, open, toggle, reply, editReply, send, busy}: {
         </HStack>
       </HStack>
     </Button>
-    {open && <StackItem className="jam-board-thread-body" id={id}>
+    {open && <VStack className="jam-board-thread-body" id={id} gap={2} padding={3} paddingBlockStart={2} paddingInlineStart={6}>
       <Entry entry={post}>
         <Button label="Reply" size="sm" variant="ghost" onClick={() => input.current?.focus()} />
       </Entry>
@@ -218,7 +212,7 @@ function Thread({post, open, toggle, reply, editReply, send, busy}: {
         <Button label="Reply" tooltip="Ctrl+Enter to reply" size="sm" type="submit" isDisabled={!canReply} isLoading={busy} />
         {bytes > 8192 && <p className="jam-board-error">{bytes} B of 8 KB</p>}
       </form>
-    </StackItem>}
+    </VStack>}
   </article>;
 }
 
@@ -310,7 +304,7 @@ export function JamBoard({snapshot, act}: Props) {
 
   return <StackItem className="jam-board" size="fill">
     <StackItem className="jam-board-layout">
-      <nav className="jam-board-channels" aria-label="Channels" data-expanded={picker}>
+      <VStack as="nav" className="jam-board-channels" aria-label="Channels" data-expanded={picker}>
         <HStack className="jam-board-channel-top" gap={2} align="center">
           <h3 className="jam-board-rail-title">Channels</h3>
           <Button className="jam-board-row jam-board-channel-picker" size="sm"
@@ -330,10 +324,12 @@ export function JamBoard({snapshot, act}: Props) {
             </Button>;
           })}
         </StackItem>
-      </nav>
-      <section className="jam-board-center" aria-label="Channel posts">
-        {channel && <header className="jam-board-channel-header">
-          <h2><ChannelSymbol channel={channel} /><Text type="inherit">{nameOf(channel)}</Text>{channel.private && <small>private</small>}</h2>
+      </VStack>
+      <VStack as="section" className="jam-board-center" aria-label="Channel posts">
+        {channel && <HStack as="header" className="jam-board-channel-header" gap={2} align="center" justify="between" wrap="wrap">
+          <HStack as="h2" gap={2} align="center">
+            <ChannelSymbol channel={channel} /><Text type="inherit">{nameOf(channel)}</Text>{channel.private && <small>private</small>}
+          </HStack>
           <HStack className="jam-board-filters" gap={2} align="center" wrap="wrap">
             <Button label={unread > 0 ? `Unread ${unread}` : 'Unread'} aria-pressed={unreadOnly} size="sm"
               variant={unreadOnly ? 'primary' : 'secondary'} onClick={() => setUnreadOnly(!unreadOnly)} />
@@ -341,8 +337,8 @@ export function JamBoard({snapshot, act}: Props) {
               variant={mentionsOnly ? 'primary' : 'secondary'} onClick={() => setMentionsOnly(!mentionsOnly)} />
             <Button label="Mark all read" size="sm" variant="ghost" isDisabled={!unread} isLoading={pending.has(`mark:${channel.name}`)} onClick={markRead} />
           </HStack>
-        </header>}
-        {error && <HStack className="jam-board-alert" gap={2} align="center"><p className="jam-board-error" role="alert">{error}</p>
+        </HStack>}
+        {error && <HStack className="jam-board-alert" gap={2} align="center" justify="between" paddingBlock={1} paddingInline={3}><p className="jam-board-error" role="alert">{error}</p>
           <Button label="Dismiss" size="sm" variant="ghost" onClick={dismiss} />
         </HStack>}
         <StackItem ref={feed} className="jam-board-scroll jam-board-feed" size="fill" isScrollable aria-label="Threads">
@@ -365,7 +361,7 @@ export function JamBoard({snapshot, act}: Props) {
               setReplies(current => { const next = {...current}; delete next[post.id]; return next; });
             })} />)}
         </StackItem>
-      </section>
+      </VStack>
       <Members key={channel?.name} members={snapshot.members} channel={channel} onMention={mention} />
     </StackItem>
   </StackItem>;

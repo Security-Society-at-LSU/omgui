@@ -10,23 +10,17 @@ import {Heading, Text} from '@astryxdesign/core/Text';
 import type {SessionRow} from '../../../app/shared/api';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {sessionTitle, type SessionExportFormat} from '../shared/api';
-import type {HistoryState, SessionAction} from './api';
+import type {SessionHistoryProps, SessionAction} from './api';
 import {HistoryList, ListHeader, ListNotice, PinButton, useHistoryList} from '../../../ui/HistoryList';
 import {SessionActionDialog} from './SessionActionDialog';
 import {canExportNativeSession, filterSessions, formatSessionMeta, resolveExportTarget} from './sessionsScreenModel';
 
-interface SessionsScreenProps {
-  history: HistoryState;
+interface SessionsScreenProps extends SessionHistoryProps {
   rows: readonly SessionRow[];
-  hasDelegated: boolean;
-  showDelegated: boolean;
-  onShowDelegated: (show: boolean) => void;
-  pins: ReadonlySet<string> | null;
   activeSessionId: string | null;
   onSelectSession: (id: string) => void;
   onNewSession: () => void;
   onPinSession: (id: string, pinned: boolean) => Promise<void>;
-  onSessionChanged: (kind: SessionAction['kind'], id: string) => void;
   onRefresh: () => void;
 }
 

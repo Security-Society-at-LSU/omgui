@@ -9,8 +9,6 @@ type Feed<T> = {
   jamAction: JamApi['jamAction'];
 };
 
-const sessions = new Map<string, JamSession<JamSnapshot>>();
-const reviews = new Map<string, JamSession<JamReviews>>();
 export class JamSession<T extends {revision: string} = JamSnapshot> {
   constructor(readonly id: string, private api: Feed<T>, private onIdle?: () => void) {}
   private listeners = new Set<() => void>();
@@ -22,41 +20,31 @@ export class JamSession<T extends {revision: string} = JamSnapshot> {
   read = () => this.state;
   subscribe = (notify: () => void) => {
     this.listeners.add(notify);
-    if (!this.polling) {
-      this.polling = true;
-      void this.poll();
-    }
+    if (!this.polling) void this.poll();
     return () => { this.listeners.delete(notify); };
   };
   private async poll() {
-    while (this.listeners.size) {
-      if (this.immediate) {
-        await this.immediate;
-      } else if (await this.load(this.revision, 25_000, this.generation)) {
-        await new Promise<void>(resolve => setTimeout(resolve, 2_000));
-      }
-    }
+    this.polling = true;
+    while (this.listeners.size) await (this.immediate ?? this.load(25_000));
     this.polling = false;
     this.onIdle?.();
   }
-  private async load(revision: string | null, waitMs: number, generation: number) {
+  private async load(waitMs: number) {
+    const {generation, revision} = this;
+    const {detail} = this.state;
     let snapshot: T | null;
     try {
-      snapshot = await this.api.jamSnapshot(this.id, revision, this.state.detail, waitMs);
+      snapshot = await this.api.jamSnapshot(this.id, revision, detail, waitMs);
     } catch (cause) {
-      if (generation !== this.generation) return false;
+      if (generation !== this.generation) return;
       const error = cause instanceof Error ? cause.message : String(cause);
       if (error !== this.state.error) this.publish({...this.state, error});
-      return true;
+      if (waitMs) await new Promise<void>(resolve => setTimeout(resolve, 2_000));
+      return;
     }
-    if (generation !== this.generation) return false;
-    if (snapshot !== null) {
-      this.revision = snapshot.revision;
-      this.publish({detail: this.state.detail, snapshot});
-    } else if (this.state.error !== undefined) {
-      this.publish({detail: this.state.detail, snapshot: this.state.snapshot});
-    }
-    return false;
+    if (generation !== this.generation) return;
+    if (snapshot) this.revision = snapshot.revision;
+    if (snapshot || this.state.error !== undefined) this.publish({detail, snapshot: snapshot ?? this.state.snapshot});
   }
   private publish(state: State<T>) {
     this.state = state;
@@ -68,7 +56,7 @@ export class JamSession<T extends {revision: string} = JamSnapshot> {
   refresh = () => {
     const generation = ++this.generation;
     this.revision = null;
-    const request = this.load(null, 0, generation).then(() => {
+    const request = this.load(0).then(() => {
       if (generation === this.generation) this.immediate = undefined;
     });
     this.immediate = request;
@@ -87,21 +75,29 @@ export class JamSession<T extends {revision: string} = JamSnapshot> {
   };
 }
 
-function useFeed<T extends {revision: string}>(id: string, feeds: Map<string, JamSession<T>>, api: Feed<T>) {
-  const session = useMemo(() => ({
-    read: (): State<T> => feeds.get(id)?.read() ?? empty,
-    subscribe(notify: () => void) {
-      const entry = feeds.get(id) ?? new JamSession(id, api, () => feeds.delete(id));
-      feeds.set(id, entry);
-      return entry.subscribe(notify);
-    },
-    async act(action: JamAction) { await feeds.get(id)?.act(action); },
-    async refresh() { await feeds.get(id)?.refresh(); },
-    async setDetail(detail: string | null) { await feeds.get(id)?.setDetail(detail); },
-  }), [id, feeds, api]);
-  const state = useSyncExternalStore(session.subscribe, session.read);
-  return {state, act: session.act, refresh: session.refresh, setDetail: session.setDetail};
+function createJamFeed<T extends {revision: string}>(jamSnapshot: Feed<T>['jamSnapshot']) {
+  const sessions = new Map<string, JamSession<T>>();
+  const api: Feed<T> = {jamSnapshot, jamAction: (id, action) => client().jamAction(id, action)};
+  return function useFeed(id: string) {
+    const session = useMemo(() => ({
+      read: (): State<T> => sessions.get(id)?.read() ?? empty,
+      subscribe(notify: () => void) {
+        const entry = sessions.get(id) ?? new JamSession(id, api, () => sessions.delete(id));
+        sessions.set(id, entry);
+        return entry.subscribe(notify);
+      },
+      async act(action: JamAction) { await sessions.get(id)?.act(action); },
+      async refresh() { await sessions.get(id)?.refresh(); },
+      async setDetail(detail: string | null) { await sessions.get(id)?.setDetail(detail); },
+    }), [id]);
+    const state = useSyncExternalStore(session.subscribe, session.read);
+    return {state, act: session.act, refresh: session.refresh, setDetail: session.setDetail};
+  };
 }
+
+export const useJamSession = createJamFeed<JamSnapshot>((...args) => client().jamSnapshot(...args));
+export const useJamReviews = createJamFeed<JamReviews>((id, revision, _detail, waitMs) => client().jamReviews(id, revision, waitMs));
+export type JamReviewFeed = ReturnType<typeof useJamReviews>;
 
 export function useJamActions<T extends JamAction>(act: (action: T) => Promise<void>, onError?: () => Promise<void>) {
   type Pending = Map<string | T, T>;
@@ -128,23 +124,4 @@ export function useJamActions<T extends JamAction>(act: (action: T) => Promise<v
   }
 
   return {run, pending, error, dismiss: () => setError(undefined)};
-}
-
-export function useJamSession(id: string) {
-  return useFeed(id, sessions, client());
-}
-
-const reviewFeed: Feed<JamReviews> = {
-  jamSnapshot: (id, revision, _detail, waitMs) => client().jamReviews(id, revision, waitMs),
-  jamAction: (id, action) => client().jamAction(id, action),
-};
-
-export interface JamReviewFeed {
-  state: State<JamReviews>;
-  act(action: JamAction): Promise<void>;
-  refresh(): Promise<void>;
-}
-
-export function useJamReviews(id: string): JamReviewFeed {
-  return useFeed(id, reviews, reviewFeed);
 }

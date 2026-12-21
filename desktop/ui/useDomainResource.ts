@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useRef, useState, type RefObject} from 'react';
+import {useCallback, useEffect, useReducer, useRef, useState, type RefObject} from 'react';
 
 export const POLL_MS = 1_500;
 export type PollTarget = RefObject<HTMLElement | null>;
@@ -9,7 +9,7 @@ export function useDomainResource<T>(load: DomainLoader<T> | null,
   const stamp = typeof policy === 'function' ? policy : undefined;
   const deferred = typeof policy === 'object' ? policy : undefined;
   const [state, setState] = useState<{load: typeof load; value?: T; error?: string}>();
-  const [refresh, setRefresh] = useState(0);
+  const [refresh, reload] = useReducer((value: number) => value + 1, 0);
   const generation = useRef(0);
   const revision = useRef<string | null>(null);
   const setValue = useCallback((next: T) => {
@@ -55,7 +55,6 @@ export function useDomainResource<T>(load: DomainLoader<T> | null,
       clearInterval(timer);
     };
   }, [load, poll, deferred, refresh, setValue, stamp]);
-  const reload = () => setRefresh(current => current + 1);
   return {
     value: state?.load === load ? state.value : undefined,
     error: state?.load === load ? state.error : undefined,

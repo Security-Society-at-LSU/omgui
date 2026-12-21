@@ -33,11 +33,21 @@ export function sessionSections(
   selection: string | null,
   selectedProject?: string,
 ): SessionSections {
+  const activity = new Map<string, 'Running' | 'Done'>();
+  function include(row: SessionRow, project = row.project?.trim()) {
+    if (!project || row.waiting) return;
+    if (row.working) activity.set(project, 'Running');
+    else if (row.done && !activity.has(project)) activity.set(project, 'Done');
+  }
+  if (projects.size) for (const row of pinned) include(row);
+
   return {
     pinned,
     projects: Array.from(projects, ([project, rows]) => {
       const active = project === selectedProject || rows.some(row => row.id === selection);
-      return {project, rows, active, open: searching || (expanded.get(project) ?? active)};
+      for (const row of rows) include(row, project);
+      const status = activity.get(project);
+      return {project, rows, active, open: searching || (expanded.get(project) ?? active), ...(status && {activity: status})};
     }),
     recent,
   };

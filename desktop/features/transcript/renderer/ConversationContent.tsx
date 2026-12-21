@@ -408,7 +408,7 @@ function ActivityRow({activity, text, sessionId, autoExpandPreview, fullActivity
     </Button>
     <section id={id} hidden={!expanded} className="transcript-activity-detail" aria-label={`${label} details`}
       data-transcript-message={expanded && kind !== 'thought' ? '' : undefined}>
-      {filePreview && <header className="transcript-file-header">
+      {filePreview && <HStack as="header" className="transcript-file-header" vAlign="center" gap={1} paddingInline={2}>
         <Icon icon={FileText} size="xsm" />
         <strong>{filePreview.kind === 'edit' ? 'Edit:' : 'Write:'}</strong>
         <samp title={filePreview.path}><bdi>{filePreview.path}</bdi></samp>
@@ -417,14 +417,15 @@ function ActivityRow({activity, text, sessionId, autoExpandPreview, fullActivity
           {counts.added && counts.removed ? ' ' : null}
           {counts.removed ? <span data-count="removed">-{counts.removed}</span> : null}
         </span> : null}
-      </header>}
+      </HStack>}
       {expanded && (kind === 'thought' ? <Reasoning text={text} full={fullActivity} />
         : preview ? <ToolPreview {...preview} live={live} animateInitially={manualExpansion === undefined} />
         : <ToolPreview kind="text" output={text} live={live} animateInitially={false} />)}
       {expanded && activity.fullOutput && <FullOutputAction sessionId={sessionId} output={activity.fullOutput} />}
-      {commandFooter && duration && <footer className="transcript-command-clock" aria-label="Command execution time">
+      {commandFooter && duration && <HStack as="footer" className="transcript-command-clock" aria-label="Command execution time"
+        vAlign="center" gap={1} paddingInline={1}>
         execute · <Icon icon="clock" size="xsm" /><time className="transcript-activity-duration">{duration}</time>
-      </footer>}
+      </HStack>}
     </section>
   </VStack>;
 }

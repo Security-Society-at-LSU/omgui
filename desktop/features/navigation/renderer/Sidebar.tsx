@@ -15,24 +15,19 @@ import {Spinner} from '@astryxdesign/core/Spinner';
 import {Text} from '@astryxdesign/core/Text';
 import type {SessionRow} from '../../../app/shared/api';
 import {sessionTitle} from '../../sessions/shared/api';
-import {type HistoryState, type SessionAction, type SessionSections} from '../../sessions/renderer/api';
+import {type SessionHistoryProps, type SessionAction, type SessionSections} from '../../sessions/renderer/api';
 import {MobileHost} from './MobileNav';
 import type {ProjectAction} from '../../projects/renderer/api';
 import type {UsageSelection} from '../../usage/renderer/api';
 import {formatShortcut, KEYMAP} from '../../../ui/keymap';
 import {CircleCheck, FolderIcon, NotebookPen, Pencil, Pin, PlusIcon, Settings2, SlidersHorizontal} from 'lucide-react';
 
-interface SidebarProps {
-  history: HistoryState;
+interface SidebarProps extends SessionHistoryProps {
   sections: SessionSections;
   search: string;
   searching: boolean;
   onSearch: (query: string) => void;
   onSetProjectExpanded: (project: string, open: boolean) => void;
-  hasDelegated: boolean;
-  showDelegated: boolean;
-  onShowDelegated: (show: boolean) => void;
-  pins: ReadonlySet<string> | null;
   pinError: string | null;
   onPin: (id: string, pinned: boolean) => Promise<void>;
   projectPins: ReadonlySet<string> | null;
@@ -43,7 +38,6 @@ interface SidebarProps {
   onOpenProjects: () => void;
   onNewInProject: (project: string) => void;
   onMoveSession: (session: string, project: string | null) => Promise<void>;
-  onSessionChanged: (kind: SessionAction['kind'], id: string) => void;
   onProjectChanged: (project: string, renamedTo?: string) => void;
   onRetryPins: () => void;
   selection: string | null;
@@ -372,14 +366,6 @@ export const Sidebar = memo(function Sidebar({
     let frame = requestAnimationFrame(() => focusSearch(true));
     return () => cancelAnimationFrame(frame);
   }, [searchFocusRequest]);
-  const pinnedProjectStatuses = new Map<string, 'Running' | 'Done'>();
-  if (projects.length) for (const row of pinned) {
-    const project = row.project?.trim();
-    if (!project || row.waiting || (!row.working && !row.done)) continue;
-    if (row.working || !pinnedProjectStatuses.has(project)) {
-      pinnedProjectStatuses.set(project, row.working ? 'Running' : 'Done');
-    }
-  }
 
   function retryNotice(message: string, label: string, retry?: () => void, variant?: 'secondary') {
     return <VStack gap={1} className="rail-caption">
@@ -403,8 +389,9 @@ export const Sidebar = memo(function Sidebar({
   }
 
   return (
-    <VStack className="session-sidebar" data-mobile={mobile ? '' : undefined} role="navigation" aria-label="Sessions" gap={2}>
-      <VStack gap={mobile ? 2 : 0.5} className="sidebar-top">
+    <VStack className="session-sidebar" data-mobile={mobile ? '' : undefined} role="navigation" aria-label="Sessions"
+      height="100%" minHeight={0} padding={2} paddingBlockStart={3} gap={2}>
+      <VStack gap={mobile ? 2 : 0.5} className="sidebar-top" paddingInline={1}>
         <HStack gap={2} vAlign="center">
           {mobile ? <img src="./icon-192.png" alt="" className="mobile-logo" /> : <i className="local-dot" aria-hidden />}
           <StackItem size="fill">
@@ -419,7 +406,7 @@ export const Sidebar = memo(function Sidebar({
           aria-current={selection === null ? 'page' : undefined} icon={newSessionIcon} width="100%" onClick={() => onSelect(null)}>
           {mobile ? 'New session' : 'New'}
         </Button>
-        <label className="session-search">
+        <HStack as="label" className="session-search" vAlign="center" gap={2} paddingBlock={1} paddingInline={2}>
           <Icon icon="search" size="sm" color="secondary" aria-hidden />
           <input ref={searchInput} type="search" aria-label="Search sessions" placeholder={mobile ? 'Search sessions and projects' : 'Search'}
             value={search} onChange={event => onSearch(event.target.value)}
@@ -435,7 +422,7 @@ export const Sidebar = memo(function Sidebar({
               if (first) onSelect(first.id);
               else if (projects.length === 1) onNewInProject(projects[0]!.project);
             }} />
-        </label>
+        </HStack>
         <Button label="Manage projects" tooltip="Manage projects" size="sm" variant="ghost"
           width="100%" className="sidebar-action" icon={<Icon icon={FolderIcon} size="sm" />}
           aria-haspopup="dialog" onClick={onOpenProjects}>Projects</Button>
@@ -474,14 +461,11 @@ export const Sidebar = memo(function Sidebar({
             {desktop && <Button label="New project" isIconOnly icon={newSessionIcon} size="sm" variant="ghost"
               tooltip={projectShortcutHint()} onClick={() => { setProjectsCollapsed(false); onNewProject(); }} />}
           </HStack>
-          {showProjects && projects.map(({project, rows, active, open}) => {
+          {showProjects && projects.map(({project, rows, active, open, activity}) => {
             const isPinned = projectPins?.has(project);
             const create = () => onNewInProject(project);
             const newSession = <RowAction label="New session in project" target={project} icon={newSessionIcon} onClick={create} />;
-            const pinnedStatus = pinnedProjectStatuses.get(project);
-            const status = pinnedStatus === 'Running' || rows.some(row => row.working && !row.waiting) ? 'Running'
-              : pinnedStatus === 'Done' || rows.some(row => row.done && !row.waiting) ? 'Done'
-              : isPinned ? 'Pinned' : undefined;
+            const status = activity ?? (isPinned ? 'Pinned' : undefined);
             return (
               <section key={project} className="project-group" aria-label={project} {...dropTarget(project)}>
                 <SidebarRow label={project} kind="Project" status={status} active={active && (!open || !rows.length)} observe={observe}
@@ -518,21 +502,23 @@ export const Sidebar = memo(function Sidebar({
         <DialogHeader title="Project notes" />
         <NotesPanel project={projectNotes} onClose={() => setProjectNotes(undefined)} />
       </Dialog>}
-      {mobile ? <VStack as="section" gap={0} className="sidebar-tools" aria-label="Workspace tools">
-        <Button label="Inbox" variant="ghost" icon={<Icon icon="checkDouble" />} aria-haspopup="dialog"
-          endContent={mobile.waiting ? <Badge label={mobile.waiting} /> : undefined} onClick={mobile.onInbox} />
-        <UsageSummary compact onOpen={() => onOpenPage('Usage')} />
-        <HStack vAlign="center" hAlign="between" gap={2}>
-          <Button label="Settings" isIconOnly variant="ghost" icon={<Icon icon={Settings2} />} onClick={() => onOpenPage('Settings')} />
-          <MobileHost />
-        </HStack>
-      </VStack> : <VStack as="section" gap={0.5} className="sidebar-tools" aria-label="Workspace tools">
-        <UsageSummary onOpen={selection => onOpenPage('Usage', selection)} />
-        <Divider />
-        <UpdatesButton onOpen={() => onOpenPage('Updates')} />
-        <Button label="Configs" size="sm" variant="ghost" icon={<Icon icon={SlidersHorizontal} color="secondary" />} onClick={() => onOpenPage('Configs')} />
-        <Button label="Settings" size="sm" variant="ghost" icon={<Icon icon={Settings2} color="secondary" />} onClick={() => onOpenPage('Settings')} />
-      </VStack>}
+      <VStack as="section" gap={mobile ? 0 : 0.5} className="sidebar-tools" aria-label="Workspace tools" paddingBlockStart={2}>
+        {mobile ? <>
+          <Button label="Inbox" variant="ghost" icon={<Icon icon="checkDouble" />} aria-haspopup="dialog"
+            endContent={mobile.waiting ? <Badge label={mobile.waiting} /> : undefined} onClick={mobile.onInbox} />
+          <UsageSummary compact onOpen={() => onOpenPage('Usage')} />
+          <HStack vAlign="center" hAlign="between" gap={2}>
+            <Button label="Settings" isIconOnly variant="ghost" icon={<Icon icon={Settings2} />} onClick={() => onOpenPage('Settings')} />
+            <MobileHost />
+          </HStack>
+        </> : <>
+          <UsageSummary onOpen={selection => onOpenPage('Usage', selection)} />
+          <Divider />
+          <UpdatesButton onOpen={() => onOpenPage('Updates')} />
+          <Button label="Configs" size="sm" variant="ghost" icon={<Icon icon={SlidersHorizontal} color="secondary" />} onClick={() => onOpenPage('Configs')} />
+          <Button label="Settings" size="sm" variant="ghost" icon={<Icon icon={Settings2} color="secondary" />} onClick={() => onOpenPage('Settings')} />
+        </>}
+      </VStack>
     </VStack>
   );
 });

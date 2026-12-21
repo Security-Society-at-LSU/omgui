@@ -50,7 +50,7 @@
   grid-template-columns: minmax(0, 1fr);
 }
 
-.tools-panel :is(.tools-form > *, .astryx-button),
+.tools-panel :is(.tools-form > *, .astryx-button, .tools-row > :first-child),
 .tools-panel[data-tool-harness] :is(.tools-toolbar > *, .tools-inline > *, .tools-actions),
 .standalone-sandbox .tools-chips li {
   min-inline-size: 0;
@@ -66,19 +66,13 @@
   min-block-size: var(--spacing-8);
 }
 
-.tools-panel :is(.tools-toolbar, .tools-inline, .tools-card-head, .tools-actions, .tools-row-meta, .tools-plugin-row),
+.tools-panel :is(.tools-grid, .sandbox-providers > li) { min-inline-size: 0; }
+
+.tools-panel .tools-plugin-row,
 .tools-panel .tools-details li {
   display: flex;
   flex-wrap: wrap;
   gap: var(--spacing-2);
-}
-
-.tools-panel :is(.tools-card-head, .tools-actions, .tools-row-meta) {
-  align-items: center;
-}
-
-.tools-panel :is(.tools-toolbar, .tools-inline) {
-  align-items: end;
 }
 
 .tools-panel :is(.tools-toolbar, .tools-form, .tools-inline) > label {
@@ -94,12 +88,6 @@
 
 .tools-panel :focus-visible {
   outline: thin solid var(--color-info);
-}
-
-.tools-panel .tools-grid {
-  gap: var(--spacing-3);
-  min-inline-size: 0;
-  align-items: start;
 }
 
 @container tools-panel (width >= 44rem) {
@@ -121,10 +109,6 @@
   background: var(--color-background-card);
 }
 
-.tools-panel .tools-card-head {
-  justify-content: space-between;
-}
-
 .tools-panel .tools-card-head > .astryx-heading,
 .tools-panel :is(.tools-plugin-details, .tools-preview) dd,
 .tools-panel .tools-row-copy {
@@ -134,13 +118,7 @@
 
 .tools-panel .tools-row {
   grid-template-columns: minmax(0, 1fr) auto;
-  align-items: start;
-  gap: var(--spacing-1) var(--spacing-2);
   padding-block: var(--spacing-1);
-}
-
-.tools-panel .tools-row > :first-child {
-  min-inline-size: 0;
 }
 
 .tools-panel .tools-row-copy {
@@ -157,6 +135,8 @@
   display: grid;
   gap: var(--spacing-1);
 }
+
+.tools-panel .tools-list { gap: var(--spacing-2); }
 
 .tools-panel .tools-details {
   grid-column: 1 / -1;
@@ -209,7 +189,9 @@
 .tools-panel .tools-tone-warn { color: var(--color-text-warning); }
 .tools-panel :is(.tools-tone-danger, .tools-error) { color: var(--color-text-error); }
 
-.tools-panel :is(.tools-list, .tools-catalog),
+.tools-panel :is(.tools-grid, .tools-list, .tools-catalog),
+.tools-panel .sandbox-providers > li,
+.tools-panel .tools-row > :first-child,
 .tools-panel .tools-list > li {
   min-inline-size: 0;
 }
@@ -227,10 +209,6 @@
 
 .tools-panel .tools-plugin-row:hover {
   background: var(--color-background-body);
-}
-
-.tools-panel .tools-plugin-details {
-  gap: var(--spacing-2);
 }
 
 .tools-panel :is(.tools-code, .tools-plugin-details, .tools-audit) {
@@ -259,28 +237,9 @@
   }
 }
 
-.tools-panel :is(.tools-catalog, .tools-audit) {
-  gap: var(--spacing-1);
-}
-
-.tools-panel .tools-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--spacing-1);
-}
-
 .tools-panel .tools-chips li {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-1);
-  padding: var(--spacing-1) var(--spacing-2);
   border-radius: var(--radius-element);
   overflow-wrap: anywhere;
-}
-
-.tools-panel .tools-table-wrap {
-  overflow-x: auto;
-  min-inline-size: 0;
 }
 
 .tools-panel .tools-table :is(th, td) {
@@ -307,13 +266,6 @@
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
   gap: var(--spacing-3);
   overflow-wrap: anywhere;
-}
-
-.tools-panel .sandbox-providers > li {
-  display: grid;
-  align-content: start;
-  gap: var(--spacing-1);
-  min-inline-size: 0;
 }
 
 .standalone-sandbox .tools-inline > input {

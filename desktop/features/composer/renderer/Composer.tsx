@@ -84,7 +84,6 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   const {data, error: readFailed, revalidating} = read;
   const {needsDecision, needsInput} = useConversationStatus(read);
   const {readiness, onModelReady} = newSession;
-  const canStart = readiness.ready;
   const newChat = !id && !options.mobile;
   const working = data?.working ?? false;
   const [startingGoal, setStartingGoal] = useState(false);
@@ -268,7 +267,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   const shortcuts = useId();
   const promptHarness = harness && (id ? harness : harnessNames[harness] ?? harness);
   const hasSubmittableDraft = hasDraftContent(draft) && !sending && (id !== null || !newSession.starting);
-  const canSubmit = hasSubmittableDraft && (id !== null || canStart ||
+  const canSubmit = hasSubmittableDraft && (id !== null || readiness.ready ||
     (ompSession && !!applicableControls && draftModelCommand(draft.text) !== undefined));
   const images = useMemo(() => activeImages(draft), [draft]);
   const attachedFiles = draft.files;
@@ -330,8 +329,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
         setCompletion(null);
       });
     }
-    const blocked = sendBlock ?? (!id && !canStart ? 'Choose a model for the new session first.' : undefined);
-    if (blocked) return setDraftBlock({scope, reason: blocked});
+    if (sendBlock) return setDraftBlock({scope, reason: sendBlock});
     if (!id) return void newSession.start(true);
     const delivery = working ? (override ? alternate : mode) : undefined;
     if (delivery === 'steer' && !activeTurn) {

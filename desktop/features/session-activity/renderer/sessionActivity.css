@@ -1,13 +1,8 @@
 .activity-tile,
 .activity-list,
 .activity-card,
-.activity-details,
-.activity-detail-section,
-.activity-output,
-.tree-list,
 .btw-thread,
-.btw-followups,
-.harness-list {
+.btw-followups {
   display: grid;
   min-inline-size: 0;
 }
@@ -190,17 +185,7 @@
 .activity-tone-danger { color: var(--color-text-error); }
 .activity-tone-muted { color: var(--color-text-secondary); }
 
-.tree-list {
-  gap: var(--spacing-2);
-}
-
 .tree-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--spacing-2);
-  padding: var(--spacing-1) var(--spacing-2);
   padding-inline-start: calc(var(--spacing-2) + var(--tree-depth, 0) * var(--spacing-4));
   border-radius: var(--radius-element);
   border: thin solid transparent;
@@ -252,11 +237,6 @@
   min-inline-size: 0;
 }
 
-.btw-thread {
-  gap: var(--spacing-2);
-  padding-block: var(--spacing-2);
-}
-
 .btw-question {
   font-weight: var(--text-heading-4-weight);
 }
@@ -267,7 +247,6 @@
 }
 
 .btw-followups {
-  padding-inline-start: var(--spacing-3);
   border-inline-start: var(--spacing-1) solid var(--color-track);
 }
 
@@ -310,7 +289,6 @@
 
 .activity-timeline-panel {
   container: trace / size;
-  overflow: auto;
   scrollbar-width: thin;
   flex: 1;
   min-inline-size: 0;
@@ -391,7 +369,6 @@
 
 .activity-overview {
   border-block: var(--trace-rule);
-  padding-block: var(--spacing-3);
 }
 
 .activity-overview > * {
@@ -409,7 +386,6 @@
 
 .activity-timeline-panel .activity-stat-note,
 .activity-timeline-panel .activity-model-tokens { font-size: .93em; }
-.activity-toolbar { padding-block: var(--spacing-3); }
 .activity-tools { margin-inline-start: auto; }
 .activity-assist { position: absolute; clip-path: inset(50%); inline-size: 1em; block-size: 1em; overflow: hidden; }
 .activity-view [data-tone='running'] { --trace-tone: var(--color-text-info); }
@@ -430,13 +406,11 @@
 .activity-view .activity-grid {
   display: grid;
   grid-template-columns: var(--trace-columns);
-  align-items: center;
   column-gap: var(--spacing-3);
   padding-inline: var(--spacing-4);
 }
 
 .activity-columns {
-  padding-block: var(--spacing-2);
   border-block-end: var(--trace-rule);
   overflow: hidden;
   scrollbar-gutter: stable;
@@ -550,7 +524,6 @@
 .activity-inspector .activity-timeline-readings {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr));
-  gap: var(--spacing-3);
   margin: 0;
 }
 .activity-timeline-readings dd { margin: 0; }

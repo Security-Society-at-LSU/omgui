@@ -38,11 +38,19 @@ const directions = [
 ] as const;
 
 const paneShortcuts = [
-  ...directions.map(({side, key}) =>
-    shortcut('layout', `tile.split.${side}` as const, `Split focused pane ${side}`, key, ['primary'], false)),
-  ...directions.map(({side, key, focus}) =>
-    shortcut('layout', `tile.focus.${side}` as const, `Focus pane ${focus}`, key, ['ctrl', 'alt'])),
+  ...directions.map(({side, key}) => ({
+    ...shortcut('layout', `tile.split.${side}` as const, `Split focused pane ${side}`, key, ['primary'], false),
+    split: side === 'up' ? 'top' as const : side === 'down' ? 'bottom' as const : side,
+  })),
+  ...directions.map(({side, key, focus}) => ({
+    ...shortcut('layout', `tile.focus.${side}` as const, `Focus pane ${focus}`, key, ['ctrl', 'alt']),
+    focus: side,
+  })),
 ];
+
+export function paneShortcut(id: string) {
+  return paneShortcuts.find(entry => entry.id === id);
+}
 
 export const KEYMAP = [
   shortcut('workspace', 'session.new', 'New session', 'n', ['primary']),
@@ -65,7 +73,7 @@ export const KEYMAP = [
 ] as const;
 
 export function isPaneShortcut(id: string): id is (typeof paneShortcuts)[number]['id'] {
-  return paneShortcuts.some(entry => entry.id === id);
+  return !!paneShortcut(id);
 }
 
 export type ShortcutEntry = (typeof KEYMAP)[number];
@@ -92,16 +100,9 @@ export interface ShortcutTarget extends ShortcutDocument {
   readonly ownerDocument?: ShortcutDocument | null;
 }
 
-export interface ShortcutEvent {
-  readonly key: string;
+export interface ShortcutEvent extends Pick<KeyboardEvent,
+  'key' | 'ctrlKey' | 'metaKey' | 'shiftKey' | 'altKey' | 'repeat' | 'isComposing' | 'defaultPrevented'> {
   readonly code?: string;
-  readonly ctrlKey: boolean;
-  readonly metaKey: boolean;
-  readonly shiftKey: boolean;
-  readonly altKey: boolean;
-  readonly repeat: boolean;
-  readonly isComposing: boolean;
-  readonly defaultPrevented: boolean;
   readonly keyCode?: number;
   readonly target?: EventTarget | ShortcutTarget | null;
 }
@@ -126,16 +127,12 @@ const keyLabels: Record<string, readonly [other: string, mac: string]> = {
 
 const CTRL = 1, ALT = 2, SHIFT = 4, META = 8;
 
+const keyBits = {ctrl: CTRL, alt: ALT, shift: SHIFT, meta: META};
+
 function chordModifiers(chord: KeyChord, mac: boolean): number {
   let mask = 0;
   for (const modifier of chord.modifiers) {
-    switch (modifier) {
-      case 'primary': mask |= mac ? META : CTRL; break;
-      case 'ctrl': mask |= CTRL; break;
-      case 'alt': mask |= ALT; break;
-      case 'shift': mask |= SHIFT; break;
-      case 'meta': mask |= META; break;
-    }
+    mask |= modifier === 'primary' ? (mac ? META : CTRL) : keyBits[modifier];
   }
   return mask;
 }

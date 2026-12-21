@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {formatShortcut, KEYMAP, matchCustomShortcut, matchShortcut, zoomDirection, type ShortcutDialog, type ShortcutEvent, type ShortcutTarget} from './keymap';
+import {formatShortcut, KEYMAP, paneShortcut, matchCustomShortcut, matchShortcut, zoomDirection, type ShortcutDialog, type ShortcutEvent, type ShortcutTarget} from './keymap';
 import {usesCommandModifier} from './platform';
 
 function keyEvent(overrides: Partial<ShortcutEvent> = {}): ShortcutEvent {
@@ -74,6 +74,21 @@ test('pane zoom can run inside its own dialog but not another overlay', () => {
   assert.equal(zoomDirection(event(dialog), dialog), 1);
   assert.equal(zoomDirection(event(nested), dialog), 0);
   assert.equal(zoomDirection(event(dialog, true), dialog), 0);
+});
+
+test('pane commands resolve to the same action for the picker and keyboard', () => {
+  for (const [key, focus, split] of [
+    ['ArrowUp', 'up', 'top'], ['ArrowDown', 'down', 'bottom'],
+    ['ArrowLeft', 'left', 'left'], ['ArrowRight', 'right', 'right'],
+  ]) {
+    const move = paneShortcut('tile.focus.' + focus);
+    const divide = paneShortcut('tile.split.' + focus);
+    assert.ok(move && 'focus' in move && move.focus === focus);
+    assert.ok(divide && 'split' in divide && divide.split === split);
+    assert.equal(matchShortcut(keyEvent({key, ctrlKey: true, altKey: true}), {platform: 'Linux'}), move);
+    assert.equal(matchShortcut(keyEvent({key, metaKey: true}), {platform: 'MacIntel'}), divide);
+  }
+  assert.equal(paneShortcut('sidebar.toggle'), undefined);
 });
 
 test('KEYMAP entries have unique IDs, non-empty labels, and unique key chords', () => {

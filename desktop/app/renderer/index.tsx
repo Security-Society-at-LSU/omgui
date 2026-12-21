@@ -3,8 +3,9 @@
 import type {HostApi, WorkspaceApi, SessionRow} from '../shared/api';
 import type {ComposerApi} from '../../features/composer/shared/api';
 import type {TranscriptApi} from '../../features/transcript/shared/api';
-import type {ProjectsApi, ProjectWorkspace} from '../../features/projects/shared/api';
+import type {ProjectsApi} from '../../features/projects/shared/api';
 import type {NotesApi} from '../../features/notes/shared/api';
+import {useDomainResource} from '../../ui/useDomainResource';
 import {rendererClient} from '../../ui/client';
 import {WorkspaceManager, type WorkspaceTarget} from './WorkspaceManager';
 import {SessionTile, type SessionTab} from './SessionTile';
@@ -302,25 +303,8 @@ function useTileViews<T>() {
   return [views, update, reset] as const;
 }
 
-function useFocusRead<T>(read: () => Promise<T> | undefined, apply: (result?: T) => void, revision = 0) {
-  const generation = useRef(0);
-  const reload = useCallback(async () => {
-    const request = ++generation.current;
-    let result: T | undefined;
-    try { result = await read(); }
-    catch { result = undefined; }
-    if (generation.current === request) apply(result);
-  }, [read, apply]);
-  useEffect(() => {
-    void reload();
-    window.addEventListener('focus', reload);
-    return () => {
-      generation.current++;
-      window.removeEventListener('focus', reload);
-    };
-  }, [reload, revision]);
-  return reload;
-}
+const listProjects = () => client().listNoteProjects();
+const emptyProjects: string[] = [];
 
 function WorkspaceContent() {
   const compact = useCompact();
@@ -352,15 +336,7 @@ function WorkspaceContent() {
   const [pins, setPins] = useState<Set<string> | null>(null);
   const [projectPins, setProjectPins] = useState<Set<string> | null>(null);
   const [pinError, setPinError] = useState<string | null>(null);
-  const [projectNames, setProjectNames] = useState<string[]>([]);
-  const [projectListError, setProjectListError] = useState(false);
-  const loadProjects = useFocusRead(
-    useCallback(() => client().listNoteProjects(), []),
-    useCallback((names?: string[]) => {
-      if (names) setProjectNames(names);
-      setProjectListError(!names);
-    }, []),
-  );
+  const {value: projectNames = emptyProjects, error: projectListError, reload: loadProjects} = useDomainResource(listProjects);
   const loadPins = useCallback(async () => {
     try {
       const [sessions, projects] = await Promise.all([client().listSessionPins(), client().listProjectPins()]);
@@ -393,7 +369,8 @@ function WorkspaceContent() {
   const selection = useRef<SessionKey>(null);
   const listedSelection = useRef<SessionKey>(null);
   const [newProject, setNewProject] = useState<string>();
-  const [draftWorkspace, setDraftWorkspace] = useState<{project: string; folder?: ProjectWorkspace}>();
+  const {value: folder, error: folderError, reload: reloadFolder, setValue: setFolder} =
+    useDomainResource(useCallback(() => newProject ? client().projectWorkspace(newProject) : undefined, [newProject]));
   const navigation = useRef(0);
   const didSelectInitial = useRef(false);
   const [focusRequest, focusEditor] = useRevision();
@@ -416,14 +393,11 @@ function WorkspaceContent() {
   const [templates, setTemplates] = useState<{name: string; host: HTMLElement | null}>();
   const [revealSidebarRequest, revealSidebar] = useRevision();
   const [searchFocusRequest, focusSearch] = useRevision();
-  const [projectsRevision, refreshProjects] = useRevision();
-  useFocusRead(
-    useCallback(() => newProject ? client().projectWorkspace(newProject) : undefined, [newProject]),
-    useCallback((folder?: ProjectWorkspace) => {
-      if (newProject) setDraftWorkspace({project: newProject, folder});
-    }, [newProject]),
-    projectsRevision,
-  );
+  const [projectsRevision, bumpProjects] = useRevision();
+  const refreshProjects = useCallback(() => {
+    bumpProjects();
+    reloadFolder();
+  }, [bumpProjects, reloadFolder]);
 
   const showTileAuthor = useCallback((initial?: TileAuthorStart, host?: HTMLElement | null) => {
     if (tileCatalog.status === 'error') retryTiles();
@@ -461,14 +435,12 @@ function WorkspaceContent() {
     const disconnect = sessionChanges.connect(listener => client().watchSessionChanges(listener));
     const workspaceChanged = () => {
       sessionChanges.resync();
-      void loadProjects();
+      loadProjects();
       void loadPins();
     };
-    window.addEventListener('focus', sessionChanges.resync);
     window.addEventListener('omgui-workspace-changed', workspaceChanged);
     return () => {
       window.removeEventListener('omgui-workspace-changed', workspaceChanged);
-      window.removeEventListener('focus', sessionChanges.resync);
       disconnect();
       unsubscribe();
       cancel();
@@ -547,11 +519,16 @@ function WorkspaceContent() {
   const newInProject = useCallback((project: string) => selectChat(null, project), [selectChat]);
   const activeProfile = useProfiles().snapshot?.active ?? null;
   useEffect(() => {
-    const reload = () => void refreshProfiles();
-    reload();
-    window.addEventListener('focus', reload);
-    return () => window.removeEventListener('focus', reload);
-  }, []);
+    void refreshProfiles();
+    function onFocus() {
+      void refreshProfiles();
+      loadProjects();
+      reloadFolder();
+      sessionChanges.resync();
+    }
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [loadProjects, reloadFolder, sessionChanges]);
   const [fileViews, setFileView, resetFileViews] = useTileViews<FileView>();
   function openFiles(view: FileView) {
     setFileView('files', view);
@@ -634,8 +611,8 @@ function WorkspaceContent() {
     didSelectInitial, select, setCreated, focusEditor, invalidateHistory, sessionLaunchChoices, clearSessionLaunchChoices,
     projectRepaired(project, folder, stillHere) {
       refreshProjects();
-      void loadProjects();
-      if (stillHere && project) setDraftWorkspace({project, folder: {folder, available: true}});
+      loadProjects();
+      if (stillHere && project) setFolder({folder, available: true});
     },
   });
   const {harnesses} = draftLaunch;
@@ -658,7 +635,7 @@ function WorkspaceContent() {
     setCreated(current => current?.project?.trim() === project ? {...current, project: renamedTo ?? null} : current);
     invalidateHistory();
     void loadPins();
-    void loadProjects();
+    loadProjects();
     refreshProjects();
   }, [invalidateHistory, loadPins, loadProjects, refreshProjects]);
 
@@ -683,7 +660,7 @@ function WorkspaceContent() {
     } else {
       invalidateHistory();
     }
-    if (kind !== 'rename') void loadProjects();
+    if (kind !== 'rename') loadProjects();
     refreshProjects();
   }, [remove, operations, drafts, sessionRemoved, invalidateHistory, loadProjects, refreshProjects]);
 
@@ -796,7 +773,7 @@ function WorkspaceContent() {
   const sidebarProps = (host?: HTMLElement) => ({
     ...historyProps, ...projectProps, sections, search, searching, onSearch: setSearch, onSetProjectExpanded: setProjectExpanded,
     selection: id, newSessionIcon, searchFocusRequest, pinError, onRetryPins: loadPins,
-    projectListError, onRetryProjects: loadProjects, onPin: pinSession, onNewInProject: newInProject,
+    projectListError: projectListError !== undefined, onRetryProjects: loadProjects, onPin: pinSession, onNewInProject: newInProject,
     onMoveSession: async (session: string, project: string | null) => {
       await client().moveSession(session, project);
       sessionChanged('move', session);
@@ -811,7 +788,7 @@ function WorkspaceContent() {
     onInbox: () => setInboxOpen(true),
   }), [inbox.length]);
 
-  const workspace = draftWorkspace && draftWorkspace.project === newProject ? draftWorkspace.folder ?? null : undefined;
+  const workspace = folderError === undefined ? folder : null;
   const sessionContext = {
     id,
     project: id === null ? newProject : active?.project,

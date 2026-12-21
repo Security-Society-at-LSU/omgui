@@ -1,17 +1,17 @@
 import {client} from './client';
 import type {DelegatedChild} from './api';
-import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import type {
   ActivityTone, AgentItem, AgentPresence, BackgroundJobItem, BtwRecord, BtwSnapshot, HarnessAvailabilityStatus,
   SessionActivitySnapshot, SessionTreeRow,
 } from '../shared/api';
-import {sessionStateChanged, useSessionChanges} from '../../../ui/sessionFeed';
+import {sessionStateChanged, SessionFeed} from '../../../ui/sessionFeed';
 
 export const AGENT_TAIL_LINES = 200;
 const FEED_REFRESH_MS = 200;
 
-type ChangeScope<T> = 'all' | 'selected'
+type ChangeScope<T> = 'all' | 'selected' | 'no-feed'
   | ((snapshot: T | undefined, changed: readonly string[], removed: readonly string[]) => boolean);
 
 export function useSessionSnapshot<T>(
@@ -19,9 +19,10 @@ export function useSessionSnapshot<T>(
   shown: boolean,
   load: ((sessionId: string) => Promise<T>) & {invalidate?: (id: string) => void},
   scope: ChangeScope<T>,
-  pollInterval?: (snapshot: T | undefined) => number | undefined,
+  pollInterval?: (snapshot: T | undefined, failed: boolean) => number | undefined,
 ) {
-  const subscribe = useSessionChanges();
+  const feed = useContext(SessionFeed);
+  const subscribe = scope === 'no-feed' ? undefined : feed!.subscribe;
   const [current, setCurrent] = useState<{id?: string; snapshot?: T; error?: string}>({});
   const requestRef = useRef<() => void>(undefined);
   const updateVersion = useRef(0);
@@ -60,6 +61,7 @@ export function useSessionSnapshot<T>(
       queued = false;
       running = true;
       lastReadAt = performance.now();
+      let failed = false;
       const version = updateVersion.current;
       const isCurrent = () => active && version === updateVersion.current;
       try {
@@ -69,19 +71,20 @@ export function useSessionSnapshot<T>(
         setCurrent({id, snapshot});
       } catch (error) {
         if (!isCurrent()) return;
+        failed = true;
         setCurrent(prev => ({id, snapshot: prev.id === id ? prev.snapshot : undefined, error: errorMessage(error)}));
       } finally {
         running = false;
         if (active && queued) queueMicrotask(run);
         else if (active && timer === undefined) {
-          const interval = pollInterval?.(snapshot);
+          const interval = pollInterval?.(snapshot, failed);
           if (interval !== undefined) timer = window.setTimeout(request, interval);
         }
       }
     }
 
     requestRef.current = request;
-    const unsubscribe = subscribe(changes => {
+    const unsubscribe = subscribe?.(changes => {
       load.invalidate?.(id);
       if (typeof scope === 'function' && !sessionStateChanged(changes, id)
         && !scope(running ? undefined : snapshot, changes.changed, changes.removed)) return;
@@ -98,7 +101,7 @@ export function useSessionSnapshot<T>(
     return () => {
       active = false;
       requestRef.current = undefined;
-      unsubscribe();
+      unsubscribe?.();
       window.clearTimeout(timer);
     };
   }, [subscribe, sessionId, shown, load, scope, pollInterval]);

@@ -20,7 +20,8 @@ import {
 } from './sessionTimelineMetrics';
 import {useSessionTimeline} from './useSessionTimeline';
 
-interface SessionActivityPanelProps extends Pick<SessionTreeProps, 'sessionId' | 'shown' | 'onForked' | 'onRewound'> {
+interface SessionActivityPanelProps extends Pick<SessionTreeProps, 'shown' | 'onForked' | 'onRewound'> {
+  sessionId: string | null;
   sessions: readonly ActivityComparisonSession[];
   onOpenTimeline: (id: string) => void;
   onJumpToChat: (sessionId: string, anchor: string) => void;
@@ -104,10 +105,10 @@ function SessionActivityContent({sessionId, sessions, onOpenTimeline, onJumpToCh
   const metrics = useMemo(() => rows && summarizeActivity(rows, source ?? ''), [rows, source]);
   const comparisonToggle = useRef<HTMLButtonElement>(null);
   const comparisonId = useId();
-  const showBranches = branchesOpen && !comparing && !!sessionId;
+  const showBranches = branchesOpen && !comparing;
 
   return <VStack as="section" aria-label="Session Activity" data-session-activity
-    className="activity-timeline-panel" width="100%" height="100%" minHeight={0}>
+    className="activity-timeline-panel" isScrollable width="100%" height="100%" minHeight={0}>
     <HStack className="activity-heading" gap={2} vAlign="center" hAlign="between" paddingInline={4} paddingBlock={3}>
       <VStack gap={1} className="activity-identity">
         <Heading level={2} maxLines={1}>{comparing ? 'Compare sessions' : session?.title || 'Session Activity'}</Heading>
@@ -126,10 +127,11 @@ function SessionActivityContent({sessionId, sessions, onOpenTimeline, onJumpToCh
         {comparing ? 'Timeline' : 'Compare'}
       </Button>}
     </HStack>
-    <section hidden={!showBranches} className="activity-branches">
-      <SessionTreePanel sessionId={sessionId} shown={showBranches} onSelectSession={onOpenTimeline} onClose={() => onBranchesChange(false)}
+    {sessionId && <section hidden={!showBranches} className="activity-branches">
+      <SessionTreePanel key={sessionId} sessionId={sessionId} shown={showBranches}
+        onSelectSession={onOpenTimeline} onClose={() => onBranchesChange(false)}
         onForked={onForked} onRewound={onRewound} />
-    </section>
+    </section>}
     {comparing ? <VStack id={comparisonId} isScrollable className="activity-scroll" padding={4}>
       <SessionActivityComparison sessionId={comparisonSessionId} sessions={sessions} onOpenTimeline={id => {
         setComparisonSessionId(undefined);
@@ -165,7 +167,7 @@ const Overview = memo(function Overview({tree, readings}: {tree: ActivityTree; r
   const {wallMs, stepMs, tokens, inputTokens, outputTokens, failures, calls} = readings;
   const source = tree.context;
   const context = source?.context;
-  return <HStack className="activity-overview" aria-label="Session overview">
+  return <HStack className="activity-overview" paddingBlock={3} aria-label="Session overview">
     <Stat icon="clock" label="Wall time" value={metricValue(wallMs, duration)} partial={wallMs.coverage === 'partial'}>
       {stepMs.value === undefined ? 'No timed steps' : `${formatMetric(stepMs, duration)} in steps`}
     </Stat>
@@ -375,7 +377,7 @@ function ActivityTimeline({tree, metrics, onForked, onRewound, refresh, onTree, 
     {dialog}
     {actionError && <Text role="alert" className="activity-error">{actionError}</Text>}
     {statusMessage && <Text role="status">{statusMessage}</Text>}
-    <HStack className="activity-toolbar" vAlign="center" gap={2} paddingInline={4} wrap="wrap">
+    <HStack className="activity-toolbar" vAlign="center" gap={2} paddingInline={4} paddingBlock={3} wrap="wrap">
       <Heading level={3}>Timeline</Heading>
       <Text color="secondary" id={`${id}-instructions`}>{number.format(count)} records
         <Text className="activity-assist">. Arrows or Home and End move; Enter or Space selects. Escape closes details.
@@ -402,7 +404,7 @@ function ActivityTimeline({tree, metrics, onForked, onRewound, refresh, onTree, 
           tooltip="Session metrics" aria-expanded={showMetrics} onClick={() => setInspector(showMetrics ? undefined : 'metrics')} />
       </HStack>
     </HStack>
-    <HStack className="activity-columns activity-grid" aria-hidden="true" vAlign="center">
+    <HStack className="activity-columns activity-grid" paddingBlock={2} aria-hidden="true" vAlign="center">
       <Text>Activity</Text><Text className="activity-state-heading">Status</Text>
       {range && <HStack ref={axis} className="activity-axis" hAlign="between">
         <Text>{offset ? duration(offset) : '0s'}</Text><Text>{duration(offset + range.span / 2)}</Text>
@@ -421,7 +423,7 @@ function ActivityTimeline({tree, metrics, onForked, onRewound, refresh, onTree, 
             const label = recordName(entry);
             const turn = row.kind === 'turn' && Number.isSafeInteger(Number(row.id))
               ? {turnNodeId: Number(row.id), rowId: row.id, label} : undefined;
-            const content = <HStack className="activity-grid" height="100%" onClick={() => select(entry)}>
+            const content = <HStack className="activity-grid" vAlign="center" height="100%" onClick={() => select(entry)}>
               <RowLabel row={row} label={label} />
               {range && <Track row={row} range={range} />}
               <Text className="activity-duration" justify="end" hasTabularNumbers maxLines={1} hasTruncateTooltip={false}>
@@ -555,7 +557,7 @@ function formatCount(value?: number): string {
 }
 
 function Readings({values}: {values: Record<string, string | undefined>}) {
-  return <VStack as="dl" className="activity-timeline-readings">
+  return <VStack as="dl" className="activity-timeline-readings" gap={3}>
     {Object.entries(values).map(([label, value]) => value !== undefined && <VStack key={label} gap={0.5}>
       <dt><Text color="secondary">{label}</Text></dt>
       <dd><Text weight="medium" hasTabularNumbers>{value}</Text></dd>

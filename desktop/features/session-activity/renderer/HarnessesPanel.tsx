@@ -46,7 +46,7 @@ export function HarnessesPanel({shown}: {shown: boolean}) {
       ) : !overview ? (
         <Text color="secondary">Harness diagnostics unavailable.</Text>
       ) : (
-        <VStack gap={2} className="harness-list">
+        <VStack gap={2} className="activity-list">
           {overview.harnesses.map(harness => {
             const {id, label, version, isDefault, detail, executable, recoveryHint} = harness;
             const status = harnessStatusPresentation(harness.status);

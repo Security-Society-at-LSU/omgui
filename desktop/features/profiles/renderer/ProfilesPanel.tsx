@@ -11,7 +11,7 @@ import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import type {ProfileLayout} from '../shared/api';
 import {copyProfileName} from './profilesModel';
-import {useProfileManagement} from './profilesStore';
+import {useProfileEditor} from './profilesStore';
 import './profiles.css';
 
 interface ProfilesPanelProps {
@@ -28,7 +28,7 @@ const titles = {
 type ProfileEdit = {slug: string; kind: keyof typeof titles; draft: string};
 
 export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTemplates, toggleLayoutLock}: ProfilesPanelProps) {
-  const {snapshot, error, loading, busy, notice, setError, mutate, createProfile, refresh} = useProfileManagement();
+  const {snapshot, error, loading, busy, notice, setError, mutate, update, createProfile, refresh} = useProfileEditor();
   const [editing, setEditing] = useState<ProfileEdit>();
   const [imported, setImported] = useState<string>();
   const active = snapshot?.active;
@@ -57,13 +57,8 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
     const {slug, kind, draft} = editing;
     const name = draft.trim();
     if (kind !== 'delete' && !name) return;
-    if (kind === 'rename' || kind === 'delete') {
-      return void mutate(async commit => {
-        commit(await (kind === 'delete' ? client().profilesDelete(slug) : client().profilesRename(slug, name)));
-        close();
-        return kind === 'delete' ? `Deleted profile ${slug}.` : undefined;
-      });
-    }
+    if (kind === 'rename') return void update(() => client().profilesRename(slug, name), undefined, close);
+    if (kind === 'delete') return void update(() => client().profilesDelete(slug), `Deleted profile ${slug}.`, close);
     const layout = kind === 'copy' && slug === snapshot?.activeSlug ? currentLayout() : undefined;
     void createProfile({name, sourceSlug: slug, chatFirstPreview: kind === 'preview', ...(layout ? {layout} : {})}, close);
   };
@@ -83,11 +78,7 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
 
   const saveLayout = () => {
     const layout = currentLayout();
-    if (!layout) return;
-    void mutate(async commit => {
-      commit(await client().profilesSaveLayout(layout));
-      return 'Layout saved.';
-    });
+    if (layout) void update(() => client().profilesSaveLayout(layout), 'Layout saved.');
   };
 
   const editItems = (slug: string, current: boolean) => <>

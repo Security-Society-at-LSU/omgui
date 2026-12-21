@@ -1,6 +1,6 @@
 import {client} from './client';
 import {useSlots} from './slots';
-import {type ReactNode, useEffect, useMemo, useRef, useState} from 'react';
+import {type ReactNode, useCallback, useEffect, useMemo, useState} from 'react';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
@@ -26,8 +26,8 @@ import {
   usePanelActions,
   usePanelNavigationGuard,
   useSessionActivity,
+  useSessionSnapshot,
 } from './sessionActivityModel';
-import {errorMessage} from '../../../app/shared/errorMessage';
 import {paintAnsiRange} from '../../../ui/ansiText';
 import {parseAnsiOutput, type AnsiOutput} from '../../../ui/ansi';
 import './sessionActivity.css';
@@ -199,7 +199,7 @@ function OutputSection({item, panel, sessionId}: ItemProps & {sessionId?: string
   const tail = expanded ? tailLines(text, showAll ? Infinity : AGENT_TAIL_LINES) : undefined;
 
   return (
-    <VStack gap={1} className="activity-output">
+    <VStack gap={1} className="activity-list">
       {collapsed && (
         <Text type="supporting" maxLines={2}>
           {collapsed}
@@ -244,56 +244,75 @@ function formatAgentSummary({summary}: AgentItem) {
   ].filter(Boolean).join(' · ');
 }
 
-function TranscriptPreview({sessionId, agent, refreshVersion}: {
-  sessionId: string;
-  agent: AgentItem;
-  refreshVersion: number;
-}) {
+type AgentTranscriptProps = {sessionId: string; agent: AgentItem} & (
+  | {refreshVersion: number; onClose?: never}
+  | {refreshVersion?: never; onClose: () => void}
+);
+
+type TranscriptReading = {messages: Transcript['messages']; title?: string; working?: boolean};
+
+function AgentTranscript({sessionId, agent, refreshVersion, onClose}: AgentTranscriptProps) {
   const {MessageContent} = useSlots();
   const {nodeId, childSessionId, hasTranscript, canOpen, presence} = agent;
-  const available = Boolean(childSessionId || hasTranscript || canOpen);
-  const [preview, setPreview] = useState<Transcript['messages']>();
-  const [error, setError] = useState<string>();
-
-  useEffect(() => {
-    if (!available) return;
-    let active = true;
-    let timer: number | undefined;
-    async function read() {
-      try {
-        const messages = await client().sessionAgentTranscriptPreview(sessionId, nodeId);
-        if (!active) return;
-        setPreview(messages);
-        setError(undefined);
-        if (presence === 'live') timer = window.setTimeout(read, 2_500);
-      } catch (cause) {
-        if (active) setError(errorMessage(cause));
-      }
+  const preview = onClose === undefined;
+  const available = !preview || Boolean(childSessionId || hasTranscript || canOpen);
+  const load = useCallback(async (id: string): Promise<TranscriptReading> => {
+    if (preview) {
+      return {messages: await client().sessionAgentTranscriptPreview(id, nodeId)};
     }
-    void read();
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, [sessionId, nodeId, childSessionId, hasTranscript, available, presence, refreshVersion]);
+    const {title, transcript} = await client().sessionAgentTranscript(id, nodeId);
+    return {title, messages: transcript.messages, working: transcript.working};
+  }, [preview, nodeId, presence, childSessionId, hasTranscript, refreshVersion]);
 
-  if (!available) {
-    return <Text type="supporting">No transcript available.</Text>;
+  const poll = preview && presence === 'live' ? pollPreview : undefined;
+  const {current: {snapshot, error}} = useSessionSnapshot(sessionId, available, load, 'no-feed', poll);
+  if (!available) return <Text type="supporting">No transcript available.</Text>;
+
+  function content() {
+    if (error !== undefined) return preview
+      ? <Text type="supporting" className="activity-error">{error}</Text>
+      : <Text role="alert" className="activity-error">{error}</Text>;
+    if (!snapshot) return <Spinner label={preview ? 'Loading transcript preview…' : 'Loading transcript…'} />;
+    const {messages, working = presence === 'live'} = snapshot;
+    if (!messages.length) return preview
+      ? <Text type="supporting">No transcript messages yet.</Text>
+      : <Text color="secondary">No transcript messages yet.</Text>;
+
+    const latest = preview ? latestToolIndex(messages) : -1;
+    const rows = messages.map(({id, role, text, activity}, index) => {
+      if (preview && !activity && !isNotice(role)) {
+        return <Text key={id} as="p" type="supporting" className="agent-transcript-text">{text}</Text>;
+      }
+      const message = <MessageContent key={id} role={role} text={text} activity={activity}
+        sessionId={!preview && role === 'assistant' ? sessionId : undefined}
+        autoExpandPreview={index === latest || isLatestNotice(messages, index)}
+        working={working} />;
+      return preview ? message : <VStack key={id} gap={1}>
+        <Text type="label" color="secondary">{role}</Text>
+        {message}
+      </VStack>;
+    });
+    return preview ? (
+      <VStack as="section" gap={1} padding={2} className="agent-transcript-preview" aria-label="Transcript preview">
+        {rows}
+      </VStack>
+    ) : rows;
   }
-  if (error) return <Text type="supporting" className="activity-error">{error}</Text>;
-  if (preview === undefined) return <Spinner label="Loading transcript preview…" />;
-  if (!preview.length) return <Text type="supporting">No transcript messages yet.</Text>;
-  const latest = latestToolIndex(preview);
+
+  if (!onClose) return content();
+  const title = snapshot?.title ?? agent.fullTitle ?? agent.title;
+  const onOpenChange = (open: boolean) => { if (!open) onClose(); };
   return (
-    <VStack as="section" gap={1} padding={2} className="agent-transcript-preview" aria-label="Transcript preview">
-      {preview.map(({id, role, text, activity}, index) => activity || isNotice(role) ? (
-        <MessageContent key={id} role={role} text={text} activity={activity}
-          autoExpandPreview={index === latest || isLatestNotice(preview, index)} working={presence === 'live'} />
-      ) : (
-        <Text key={id} as="p" type="supporting" className="agent-transcript-text">{text}</Text>
-      ))}
-    </VStack>
+    <Dialog isOpen aria-label={`Agent transcript: ${title}`} width="min(90vw, 48rem)"
+      maxHeight="85dvh" onOpenChange={onOpenChange}>
+      <DialogHeader title={title} onOpenChange={onOpenChange} />
+      <section className="agent-transcript-dialog">{content()}</section>
+    </Dialog>
   );
+}
+
+function pollPreview(_reading: TranscriptReading | undefined, failed: boolean) {
+  if (!failed) return 2_500;
 }
 
 interface AgentCardProps {
@@ -354,13 +373,13 @@ function AgentCard({
       </HStack>
 
       {previewOpen && sessionId && (
-        <TranscriptPreview sessionId={sessionId} agent={agent} refreshVersion={refreshVersion} />
+        <AgentTranscript sessionId={sessionId} agent={agent} refreshVersion={refreshVersion} />
       )}
 
       {detailsOpen && agent.details && (
-        <VStack gap={2} className="activity-details">
+        <VStack gap={2} className="activity-list">
           {agent.details.sections.map(section => (
-            <VStack key={section.title} gap={1} className="activity-detail-section">
+            <VStack key={section.title} gap={1} className="activity-list">
               <Text type="label" weight="semibold">
                 {section.title}
               </Text>
@@ -396,7 +415,6 @@ export function LiveAgentsPanel(props: LiveAgentsProps) {
 
 function LiveAgentsContent(props: LiveAgentsProps) {
   const {sessionId, shown, onSelectSession} = props;
-  const {MessageContent} = useSlots();
   const panel = useActivityPanel(props, 'agents');
   const {snapshot, refresh} = panel;
   const [selectedPresence, setPresence] = useState<AgentPresence>();
@@ -404,27 +422,7 @@ function LiveAgentsContent(props: LiveAgentsProps) {
   const previews = useExpandedNodes();
   const details = useExpandedNodes();
   const [refreshVersion, setRefreshVersion] = useState(0);
-  const [modal, setModal] = useState<{title: string; transcript?: Transcript; error?: string}>();
-  const transcriptRequest = useRef(0);
-
-  function onOpenChange(open: boolean) {
-    if (open) return;
-    transcriptRequest.current++;
-    setModal(undefined);
-  }
-
-  async function openTranscript(agent: AgentItem) {
-    if (!sessionId) return;
-    const request = ++transcriptRequest.current;
-    const title = agent.fullTitle ?? agent.title;
-    setModal({title});
-    try {
-      const payload = await client().sessionAgentTranscript(sessionId, agent.nodeId);
-      if (request === transcriptRequest.current) setModal(payload);
-    } catch (cause) {
-      if (request === transcriptRequest.current) setModal({title, error: errorMessage(cause)});
-    }
-  }
+  const [transcriptAgent, setTranscriptAgent] = useState<AgentItem>();
 
   useEffect(() => {
     if (snapshot && !selectedPresence) {
@@ -477,35 +475,14 @@ function LiveAgentsContent(props: LiveAgentsProps) {
           {visibleAgents.map(agent => (
             <AgentCard key={agent.nodeId} agent={agent} panel={panel} sessionId={shown ? sessionId : null}
               previews={previews} details={details} refreshVersion={refreshVersion}
-              onSelectSession={onSelectSession} openTranscript={openTranscript} />
+              onSelectSession={onSelectSession} openTranscript={setTranscriptAgent} />
           ))}
         </ActivityList>
       )}
 
-      {sessionId && modal && (
-        <Dialog isOpen aria-label={`Agent transcript: ${modal.title}`} width="min(90vw, 48rem)"
-          maxHeight="85dvh" onOpenChange={onOpenChange}>
-          <DialogHeader title={modal.title} onOpenChange={onOpenChange} />
-          <section className="agent-transcript-dialog">
-            {modal.error !== undefined ? (
-              <Text role="alert" className="activity-error">{modal.error}</Text>
-            ) : !modal.transcript ? (
-              <Spinner label="Loading transcript…" />
-            ) : !modal.transcript.messages.length ? (
-              <Text color="secondary">No transcript messages yet.</Text>
-            ) : (
-              modal.transcript.messages.map(({id, role, text, activity}, index, messages) => (
-                <VStack key={id} gap={1}>
-                  <Text type="label" color="secondary">{role}</Text>
-                  <MessageContent role={role} text={text} activity={activity}
-                    sessionId={role === 'assistant' ? sessionId : undefined}
-                    autoExpandPreview={isLatestNotice(messages, index)}
-                    working={modal.transcript?.working} />
-                </VStack>
-              ))
-            )}
-          </section>
-        </Dialog>
+      {sessionId && transcriptAgent && (
+        <AgentTranscript key={transcriptAgent.nodeId} sessionId={sessionId} agent={transcriptAgent}
+          onClose={() => setTranscriptAgent(undefined)} />
       )}
     </section>
   );

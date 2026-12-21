@@ -15,7 +15,7 @@ import './sessionActivity.css';
 const loadTree = (id: string) => client().sessionTree(id);
 
 export interface SessionTreeProps {
-  sessionId: string | null;
+  sessionId: string;
   shown: boolean;
   onSelectSession: (sessionId: string) => void;
   onClose: () => void;
@@ -23,24 +23,11 @@ export interface SessionTreeProps {
   onRewound: (sessionId: string, result: RewindResult) => void;
 }
 
-export function SessionTreePanel(props: SessionTreeProps) {
-  return <SessionTreeContent key={props.sessionId ?? ''} {...props} />;
-}
-
-function SessionTreeContent({sessionId, shown, onSelectSession, onForked, onRewound, onClose}: SessionTreeProps) {
+export function SessionTreePanel({sessionId, shown, onSelectSession, onForked, onRewound, onClose}: SessionTreeProps) {
   const {current, refresh} = useSessionSnapshot(sessionId, shown, loadTree, 'all');
   const [collapsedIds, setCollapsedIds] = useState<ReadonlySet<string>>(() => new Set());
   const {busyRowId, turnActions, dialog, actionError, statusMessage} =
     useTurnActions({sessionId, onForked, onRewound}, refresh);
-  if (!sessionId) {
-    return (
-      <section className="activity-tile" aria-label="Session tree">
-        <Heading level={2}>Session tree</Heading>
-        <Text color="secondary">Select a session to view its branches and turns.</Text>
-      </section>
-    );
-  }
-
   const busy = busyRowId !== undefined;
   const rows = current.snapshot ? visibleTreeRows(current.snapshot.rows, collapsedIds) : [];
 
@@ -66,13 +53,15 @@ function SessionTreeContent({sessionId, shown, onSelectSession, onForked, onRewo
       ) : rows.length === 0 ? (
         <Text color="secondary">No branches or turns recorded yet.</Text>
       ) : (
-        <VStack gap={1} className="tree-list">
+        <VStack gap={2} className="activity-list">
           {rows.map(row => {
             const session = row.kind === 'session';
             const forkPoint = row.kind === 'forkPoint';
             const collapsed = session && collapsedIds.has(row.sessionId);
             return (
-              <section key={row.rowId} className="tree-row" data-kind={row.kind}
+              <HStack as="section" key={row.rowId} className="tree-row" data-kind={row.kind}
+                gap={2} wrap="wrap" vAlign="center" hAlign="between"
+                paddingBlock={1} paddingInlineEnd={2}
                 style={{'--tree-depth': row.depth} as CSSProperties}
                 data-current={row.isCurrent ? 'true' : undefined}
                 data-on-path={row.onPath ? 'true' : undefined}
@@ -115,7 +104,7 @@ function SessionTreeContent({sessionId, shown, onSelectSession, onForked, onRewo
                       <Button key={index} size="sm" variant="ghost" {...action} />
                     ))}
                 </HStack>
-              </section>
+              </HStack>
             );
           })}
         </VStack>
@@ -136,7 +125,7 @@ export function useTurnActions({sessionId, onForked, onRewound}: Pick<SessionTre
   const [statusMessage, setStatusMessage] = useState<string>();
 
   function runTurn({rowId, turnNodeId}: TurnTarget, action: 'fork' | 'rewind') {
-    if (!sessionId || turnNodeId === undefined) return;
+    if (turnNodeId === undefined) return;
     setStatusMessage(undefined);
     return run('busyRowId', rowId, async () => {
       if (action === 'fork') {

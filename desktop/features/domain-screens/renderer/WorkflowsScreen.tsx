@@ -7,7 +7,7 @@ import {VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import type {ManagedRules, Workflow, WorkflowChange} from '../shared/api';
 import {splitSelectors} from '../../preferences/shared/api';
-import {Feedback, ModelSelectors, ResourceStatus, submit, textFields} from './domainScreenControls';
+import {Feedback, ModelSelectors, ResourceStatus, submit, textFields, useEditor} from './domainScreenControls';
 import {useSlots} from './slots';
 
 const loadWorkflows = (_isCurrent: () => boolean, revision: string | null) => client().workflowDefinitions(revision);
@@ -15,8 +15,7 @@ const emptyRules: ManagedRules = {kind: 'managed', name: '', description: '', al
 type WorkflowDraft = Omit<Workflow, 'models'> & {models: string};
 const emptyWorkflow: WorkflowDraft = {role: '', models: '', rules: emptyRules};
 
-type RoutingReader = (isCurrent: () => boolean) => Promise<Map<string, boolean> | undefined> | undefined;
-function routingReader(session: string | null, pending: Set<string | null>): RoutingReader {
+function routingReader(session: string | null, pending: Set<string | null>) {
   let recent: {stamp: string; enabled: Map<string, boolean>; until: number} | undefined;
   let expiry: number | undefined;
   async function read(isCurrent: () => boolean) {
@@ -42,7 +41,7 @@ function routingReader(session: string | null, pending: Set<string | null>): Rou
 type Access = 'allow' | 'disallow' | '';
 function ManagedFields({rules, loadAgents, update}: {
   rules: ManagedRules;
-  loadAgents: RoutingReader;
+  loadAgents: ReturnType<typeof routingReader>;
   update: (value: ManagedRules) => void;
 }) {
   const field = textFields(rules, update);
@@ -57,7 +56,8 @@ function ManagedFields({rules, loadAgents, update}: {
     for (const {agent, note} of rules.routing) if (!notes.has(agent)) notes.set(agent, note);
     return Array.from(access, ([agent, value]) => ({agent, access: value, note: notes.get(agent) ?? ''}));
   }, [agents, rules.allowed, rules.disallowed, rules.routing]);
-  function setAccess(agent: string, access: Access) {
+  function setAccess(agent: string, access: string) {
+    if (access !== 'allow' && access !== 'disallow' && access !== '') return;
     const allowed = rules.allowed.filter(name => name !== agent);
     const disallowed = rules.disallowed.filter(name => name !== agent);
     if (access === 'allow') allowed.push(agent);
@@ -79,10 +79,7 @@ function ManagedFields({rules, loadAgents, update}: {
       <VStack gap={2}>{rows.map(({agent, access, note}) =>
         <VStack gap={1} key={agent}>
           <label>{agent}{!agents?.get(agent) && ' (disabled or unavailable)'}
-            <select value={access} onChange={event => {
-              const next = event.currentTarget.value;
-              if (next === 'allow' || next === 'disallow' || next === '') setAccess(agent, next);
-            }}>
+            <select value={access} onChange={event => setAccess(agent, event.currentTarget.value)}>
               <option value="">Not set</option><option value="allow">Allow</option><option value="disallow">Disallow</option>
             </select></label>
           {access === 'allow' && <label>Routing note for {agent}<input value={note} placeholder="When to use this agent" onChange={event => {
@@ -143,22 +140,19 @@ export function WorkflowsScreen({session, harness, project = null}: {
     const warning = await applyModelChoice({session, harness, project}, {kind: 'role', value});
     return warning ?? (session ? `Selected ${value} for the current session.` : `Selected ${value} for the next omp session.`);
   });
-  const [editor, setEditor] = useState<{revision: string; previousRole: string | null; draft: WorkflowDraft}>();
   const {busy, feedback, clear, run} = useFormAction();
   const data = definitions.value;
-  const {revision = data?.revision, previousRole = null, draft = emptyWorkflow} = editor ?? {};
+  const {draft, revision, previousRole, select, update, field} = useEditor({
+    draft: emptyWorkflow, revision: data?.revision, previousRole: null as string | null,
+  });
   const conflict = data?.revision !== revision;
   const {rules} = draft;
   function choose(workflow?: Workflow, copy = false, baseline = data?.revision) {
     const next = workflow && copy ? copyWorkflow(workflow) : workflow;
     const draft = next ? {...next, models: next.models.join(', ')} : emptyWorkflow;
     clear();
-    setEditor(baseline ? {revision: baseline, previousRole: copy ? null : workflow?.role ?? null, draft} : undefined);
+    select(baseline ? {revision: baseline, previousRole: copy ? null : workflow?.role ?? null, draft} : undefined);
   }
-  function update(draft: WorkflowDraft) {
-    if (revision) setEditor({revision, previousRole, draft});
-  }
-  const field = textFields(draft, update);
   function save(change: WorkflowChange) {
     if (!data || !revision || conflict) return;
     return run(async () => {
@@ -205,10 +199,10 @@ export function WorkflowsScreen({session, harness, project = null}: {
           {rules.kind === 'external' && <Text type="supporting">This workflow was edited outside Oh My GUI and cannot be renamed here.</Text>}
           <ModelSelectors placeholder="provider/model, @default" {...field('models')} />
           {rules.kind === 'managed' ?
-            <ManagedFields rules={rules} loadAgents={loadAgents} update={rules => update({...draft, rules})} />
+            <ManagedFields rules={rules} loadAgents={loadAgents} update={rules => update({rules})} />
             : rules.kind === 'none' ? <Text type="supporting">No RULES.md section for this role.</Text>
             : <label>Rules Markdown<textarea rows={8} value={rules.text}
-              onChange={event => update({...draft, rules: {...rules, text: event.currentTarget.value}})} /></label>}
+              onChange={event => update({rules: {...rules, text: event.currentTarget.value}})} /></label>}
         </fieldset>
         <VStack className="preferences-actions" gap={2}>
           <Button label="Save workflow" type="submit" isDisabled={busy || conflict || previousRole === 'default'} />

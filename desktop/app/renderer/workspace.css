@@ -176,21 +176,18 @@ body,
 }
 
 .session-sidebar {
-  background: var(--color-background-body);
   inline-size: 100%;
   min-inline-size: 0;
-  block-size: 100%;
-  min-block-size: 0;
-  padding: var(--spacing-3) var(--spacing-2) var(--spacing-2);
+  background: var(--color-background-body);
 }
 
 .astryx-dialog .session-sidebar {
   max-block-size: min(75dvh, 38rem);
 }
 
-.sidebar-top {
+.sidebar-top,
+.sidebar-tools {
   flex: none;
-  padding-inline: var(--spacing-1);
 }
 
 .local-dot {
@@ -223,10 +220,6 @@ body,
 }
 
 .session-search {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-2);
-  padding: var(--spacing-1) var(--spacing-2);
   min-block-size: var(--spacing-8);
   border: thin solid var(--color-border);
   border-radius: var(--radius-element);
@@ -272,8 +265,6 @@ body,
 }
 
 .sidebar-tools {
-  flex: none;
-  padding-block-start: var(--spacing-2);
   border-block-start: thin solid var(--color-border);
 }
 
@@ -1122,10 +1113,6 @@ body,
 }
 
 .transcript-file-header {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-1);
-  padding-inline: var(--spacing-2);
   margin-block-end: var(--spacing-1);
   color: var(--color-text-primary);
 }
@@ -1162,10 +1149,6 @@ body,
   inset-block-end: 0;
   inset-inline-start: var(--spacing-3);
   transform: translateY(50%);
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-1);
-  padding-inline: var(--spacing-1);
   border-radius: var(--radius-element);
   background: var(--color-background-body);
   color: var(--color-text-secondary);

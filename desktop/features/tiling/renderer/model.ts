@@ -115,7 +115,7 @@ function cutPane(node: Tree, pane: Pane): Cut | undefined {
   if (second) return {...second, root: {...node, second: second.root}};
 }
 
-export type PaneDirection = 'left' | 'right' | 'up' | 'down';
+type PaneDirection = 'left' | 'right' | 'up' | 'down';
 
 type PaneRect = {
   readonly id: string;

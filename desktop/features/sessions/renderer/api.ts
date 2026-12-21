@@ -7,7 +7,7 @@ export type HistoryState =
   | { status: 'error'; detail: string; rows?: SessionRow[] };
 
 export interface SessionSections extends Omit<SessionGroups, 'projects'> {
-  projects: {project: string; rows: SessionRow[]; active: boolean; open: boolean}[];
+  projects: {project: string; rows: SessionRow[]; active: boolean; open: boolean; activity?: 'Running' | 'Done'}[];
 }
 
 export interface SessionGroups {
@@ -28,4 +28,13 @@ export interface SessionActionDialogProps {
   action: SessionAction;
   onClose: () => void;
   onChanged: (kind: SessionAction['kind'], id: string) => void;
+}
+
+export interface SessionHistoryProps {
+  history: HistoryState;
+  hasDelegated: boolean;
+  showDelegated: boolean;
+  onShowDelegated: (show: boolean) => void;
+  pins: ReadonlySet<string> | null;
+  onSessionChanged: SessionActionDialogProps['onChanged'];
 }

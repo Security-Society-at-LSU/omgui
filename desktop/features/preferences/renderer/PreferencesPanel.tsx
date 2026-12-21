@@ -1,6 +1,7 @@
 import {useFormAction, type SaveFeedback} from '../../../ui/useFormAction';
 import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {client} from './client';
+import {fitsUtf8} from '../../../app/shared/validation';
 import {useSlots} from './slots';
 import {useDomainResource} from '../../../ui/useDomainResource';
 import {createContext, useContext, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject} from 'react';
@@ -22,7 +23,7 @@ import {
   supportsDelegation, type ConfigHarness, type ConfigsTab,
 } from './configScope';
 import {publishGlowSettings} from './composerGlowSettings';
-import {remoteFeed} from '../../../ui/remoteFeed';
+import {remoteFeed, type RemoteFeed} from '../../../ui/remoteFeed';
 import {chooseProjectFolder} from './chooseProjectFolder';
 import {
   CHAT_LINE_LENGTH_MAX, CHAT_LINE_LENGTH_MIN, CHAT_TEXT_SIZE_DEFAULT, CHAT_TEXT_SIZE_MAX, CHAT_TEXT_SIZE_MIN,
@@ -30,7 +31,6 @@ import {
 } from '../shared/preferences';
 import './preferences.css';
 
-const utf8 = new TextEncoder();
 const settingsFeed = remoteFeed(() => client().preferencesSettings(), 'focus');
 const rolesFeed = remoteFeed<RoleInventory | null>(previous => client().preferencesModelRoles(previous?.revision ?? null));
 let chosenProject: PreferencesProject | null = null;
@@ -59,23 +59,17 @@ export async function stepChatTextSize(direction: 1 | -1): Promise<void> {
   }
 }
 
-function applyPreferences(settings: PreferencesSettings) {
-  const {reduceMotion, chatLineLength, chatTextSize} = settings;
-  appliedChatSize = chatTextSize;
-  const root = document.documentElement;
-  if (reduceMotion === null) delete root.dataset.omguiReduceMotion;
-  else root.dataset.omguiReduceMotion = String(reduceMotion);
-  if (chatLineLength === null) root.style.removeProperty('--omgui-chat-width');
-  else root.style.setProperty('--omgui-chat-width', `${chatLineLength}ch`);
-  if (chatTextSize === CHAT_TEXT_SIZE_DEFAULT) root.style.removeProperty('--omgui-chat-text-scale');
-  else root.style.setProperty('--omgui-chat-text-scale', String(chatTextSize / 100));
-  publishGlowSettings(settings.composerGlow, settings.reduceMotion);
-}
-
 export function useDesktopPreferences() {
   const [busyMessageMode, setBusyMessageMode] = useState<BusySendMode>('queue');
   useEffect(() => settingsFeed.subscribe(settings => {
-    applyPreferences(settings);
+    const {reduceMotion, chatLineLength, chatTextSize} = settings;
+    appliedChatSize = chatTextSize;
+    const root = document.documentElement;
+    if (reduceMotion === null) delete root.dataset.omguiReduceMotion;
+    else root.dataset.omguiReduceMotion = String(reduceMotion);
+    root.style.setProperty('--omgui-chat-width', chatLineLength === null ? '' : `${chatLineLength}ch`);
+    root.style.setProperty('--omgui-chat-text-scale', chatTextSize === CHAT_TEXT_SIZE_DEFAULT ? '' : String(chatTextSize / 100));
+    publishGlowSettings(settings.composerGlow, reduceMotion);
     setBusyMessageMode(settings.busyMessageMode);
   }), []);
   return busyMessageMode;
@@ -161,12 +155,11 @@ function RuleEditor({document, documentKey, path, project, onSaved, onBack}: {
 }) {
   const original = document.text.replace(/\r\n?/g, '\n');
   const [draft, setDraft] = useState<PreferencesDocument>();
-  const text = draft?.text ?? original;
+  const {text, revision} = draft ?? {text: original, revision: document.revision};
   const {busy, feedback, run} = useFormAction();
   const dirty = draft !== undefined;
   useDraftGuard(dirty);
-  const tooLarge = text.length > MAX_RULE_BYTES || utf8.encode(text).length > MAX_RULE_BYTES;
-  const revision = draft ? draft.revision : document.revision;
+  const tooLarge = !fitsUtf8(text, MAX_RULE_BYTES);
   const canSave = !busy && !tooLarge && dirty && (revision !== null || !!text.trim());
 
   const edit = (next: string | null) => run(async () => {
@@ -278,6 +271,13 @@ function DocumentConfigs({tab, chatRules}: {tab: DocumentTab; chatRules?: ChatRu
   </>;
 }
 
+function useFeedForm<T>(feed: RemoteFeed<T>) {
+  const [value, setValue] = useState<T>();
+  const [error, setError] = useState<string>();
+  useEffect(() => feed.subscribe(setValue, setError), [feed]);
+  return {value, setValue, error, ...useFormAction()};
+}
+
 const emptySelectors: Selectors = {candidates: [], fallbacks: []};
 
 function newRoleDraft(target: string, before = emptySelectors) {
@@ -285,9 +285,7 @@ function newRoleDraft(target: string, before = emptySelectors) {
 }
 
 export function ModelRoles({settingsStamp, inEditor, onOpenEditor}: ModelRolesProps) {
-  const [value, setValue] = useState<RoleInventory | null>();
-  const [error, setError] = useState<string>();
-  useEffect(() => rolesFeed.subscribe(setValue, setError), []);
+  const {value, setValue, error, busy, feedback, run, clear} = useFeedForm(rolesFeed);
   const lastSettings = useRef(settingsStamp);
   useEffect(() => {
     if (settingsStamp !== lastSettings.current) {
@@ -295,10 +293,8 @@ export function ModelRoles({settingsStamp, inEditor, onOpenEditor}: ModelRolesPr
       void rolesFeed.validate(value ?? null);
     }
   }, [settingsStamp, value]);
-  const [role, setRole] = useState('default');
-  const [creating, setCreating] = useState(false);
+  const [{role, creating}, setSelection] = useState({role: 'default', creating: false});
   const [draft, setDraft] = useState<ReturnType<typeof newRoleDraft>>();
-  const {busy, feedback, run, clear} = useFormAction();
   useDraftGuard(draft !== undefined);
   const selected = value?.roles.find(item => item.role === role);
   const moved = draft && draft.target !== value?.target;
@@ -308,10 +304,9 @@ export function ModelRoles({settingsStamp, inEditor, onOpenEditor}: ModelRolesPr
   const canSave = draft && before && !busy && !moved && /^[A-Za-z0-9_-]{1,64}$/.test(role)
     && (!creating || !!draft.candidates || !!draft.fallbacks);
 
-  function select(next: string, custom = false) {
-    setRole(next);
-    setCreating(custom);
-    setDraft(custom && value ? newRoleDraft(value.target) : undefined);
+  function select(role: string, creating = false) {
+    setSelection({role, creating});
+    setDraft(creating && value ? newRoleDraft(value.target) : undefined);
     clear();
   }
   const save = canSave ? () => run(async () => {
@@ -319,8 +314,7 @@ export function ModelRoles({settingsStamp, inEditor, onOpenEditor}: ModelRolesPr
     await client().preferencesEditModelRole({target: draft.target, role, before: draft.before, after});
     setValue(undefined);
     void rolesFeed.refresh();
-    setDraft(undefined);
-    setCreating(false);
+    select(role);
     return 'Model role saved.';
   }) : undefined;
   const newRole = <Button size={inEditor ? 'sm' : 'md'} label={creating ? 'Cancel new role' : 'New role'}
@@ -343,7 +337,7 @@ export function ModelRoles({settingsStamp, inEditor, onOpenEditor}: ModelRolesPr
       </HStack>}
       <label>{inEditor ? creating ? 'New role name' : 'Global OMP role' : 'Role'}
         {creating ? <input value={role} placeholder="e.g. reviewer" maxLength={64} autoFocus autoComplete="off" disabled={busy} onChange={e => {
-          setRole(e.currentTarget.value);
+          setSelection({role: e.currentTarget.value, creating: true});
           if (!draft) setDraft(newRoleDraft(value.target));
         }} />
           : <Choice includeMissing value={role} disabled={busy || !!(inEditor && draft)} onChange={select}
@@ -374,10 +368,7 @@ export type SettingsLeaveGuard = (proceed: () => void) => void;
 type SaveOptions = {field?: string; saved?: string; onSaved?: () => void};
 
 function useSettingsEditor() {
-  const [value, setValue] = useState<PreferencesSettings>();
-  const [error, setError] = useState<string>();
-  useEffect(() => settingsFeed.subscribe(setValue, setError), []);
-  const {busy, feedback, run} = useFormAction();
+  const {value, error, busy, feedback, run} = useFeedForm(settingsFeed);
   const save: SaveSetting = (edit, {field = edit.kind, saved = 'Setting saved.', onSaved} = {}) => {
     const started = settingsFeed.version;
     return run(async () => {

@@ -157,7 +157,7 @@ function SideQuestionsContent({sessionId, shown, onFindSession}: SideQuestionsPr
             const running = isBtwRecordRunning(record);
             const cancelling = pending.cancel === record.id;
             return (
-              <article key={record.id} className="btw-thread">
+              <VStack as="article" key={record.id} className="btw-thread" gap={2} paddingBlock={2}>
                 <HStack gap={2} vAlign="center" hAlign="between">
                   <StackItem size="fill">
                     <Text className="btw-question">{record.question}</Text>
@@ -169,7 +169,7 @@ function SideQuestionsContent({sessionId, shown, onFindSession}: SideQuestionsPr
                 </HStack>
                 <BtwResponse turn={record} />
                 {record.followUps.length > 0 && (
-                  <VStack gap={2} className="btw-followups">
+                  <VStack gap={2} paddingInlineStart={3} className="btw-followups">
                     {record.followUps.map((turn, index) => (
                       <VStack key={`${record.id}:turn:${index}`} gap={1}>
                         <Text className="btw-question">{turn.question}</Text>
@@ -179,7 +179,7 @@ function SideQuestionsContent({sessionId, shown, onFindSession}: SideQuestionsPr
                   </VStack>
                 )}
                 {ready && !running && renderComposer(record)}
-              </article>
+              </VStack>
             );
           })}
         </VStack>
