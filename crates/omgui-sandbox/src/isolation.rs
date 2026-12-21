@@ -1,7 +1,7 @@
 #[path = "platform/checkout.rs"]
 mod platform;
 
-use omgui_fs::is_link;
+pub(crate) use platform::is_link;
 use platform::{Cleanup, NativeId, native_id, ovnfs_binary};
 use omgui_util_api::error::{Errc, Error, Result, fail};
 use omgui_workload::process::NoWindow;

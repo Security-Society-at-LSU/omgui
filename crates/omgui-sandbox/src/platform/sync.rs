@@ -69,7 +69,7 @@ fn check_sendable(dir: &Path, top: bool) -> Result<Vec<String>> {
             continue;
         }
         let meta = std::fs::symlink_metadata(entry.path())?;
-        if omgui_fs::is_link(&meta) {
+        if crate::isolation::is_link(&meta) {
             return Err(invalid(format!("{} is a link; links can't be copied to a guest from Windows", entry.path().display())));
         }
         if meta.is_dir() {

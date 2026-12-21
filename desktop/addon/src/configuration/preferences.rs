@@ -98,7 +98,7 @@ fn decode<T: DeserializeOwned>(json: &str) -> Result<T> {
 }
 
 fn entry(path: &Path, dir: bool) -> Io<Option<Metadata>> {
-    omgui_fs::checked_entry(path, dir, "preferences")
+    omgui_settings::app::checked_entry(path, dir, "preferences")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

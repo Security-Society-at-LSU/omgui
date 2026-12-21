@@ -43,6 +43,20 @@ pub(crate) struct UnknownKey {
     value: Value,
 }
 
+pub fn checked_entry(path: &Path, directory: bool, context: &str) -> std::io::Result<Option<std::fs::Metadata>> {
+    use std::io::{Error, ErrorKind};
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let expected = if directory { meta.is_dir() } else { meta.is_file() };
+    if omgui_fs::is_link(&meta) || !expected {
+        return Err(Error::new(ErrorKind::PermissionDenied, format!("Unsafe {context} path: {}", path.display())));
+    }
+    Ok(Some(meta))
+}
+
 pub type Stamp = (SystemTime, u64);
 type CachedConfig = (Stamp, Arc<Config>);
 

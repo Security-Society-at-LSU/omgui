@@ -8,9 +8,6 @@ fn writes_snapshots_through_symlinks() {
     let (real, link) = (dir.path().join("real"), dir.path().join("link"));
     write_atomic(&real, b"a", Some(0o600)).unwrap();
     std::os::unix::fs::symlink(&real, &link).unwrap();
-    assert_eq!(checked_entry(&link, false, "test").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-    assert!(checked_entry(&real, true, "test").is_err());
-    assert!(checked_entry(&real, false, "test").unwrap().is_some());
     let mut snap = Snapshot::load(&link).unwrap();
     assert!(snap.save(b"b").unwrap());
     assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());

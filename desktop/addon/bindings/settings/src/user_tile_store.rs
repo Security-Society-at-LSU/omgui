@@ -172,7 +172,7 @@ pub fn parse_instance(key: &str) -> io::Result<Instance<'_>> {
 }
 
 fn checked_entry(path: &Path, directory: bool) -> io::Result<Option<Metadata>> {
-    omgui_fs::checked_entry(path, directory, "tile storage")
+    omgui_settings::app::checked_entry(path, directory, "tile storage")
 }
 
 fn checked_dir(path: &Path, create: bool) -> io::Result<bool> {
@@ -1203,6 +1203,11 @@ tiles = [
         fs::write(outside.join("script.ts"), EDITED).unwrap();
         symlink(&outside, dir.join("scripts/linked")).unwrap();
         symlink(outside.join("absent.ts"), dir.join("scripts/dangling.ts")).unwrap();
+        let real = dir.join("scripts/counter.ts");
+        let linked = dir.join("scripts/linked");
+        assert_eq!(checked_entry(&linked, true).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(checked_entry(&real, true).is_err());
+        assert!(checked_entry(&real, false).unwrap().is_some());
         let snapshot: Value = serde_json::from_str(&Catalog::default().read(data, None).unwrap().unwrap()).unwrap();
         assert_eq!(snapshot["unavailable"], json!([]));
         assert_eq!(snapshot["definitions"][0]["id"], "counter");

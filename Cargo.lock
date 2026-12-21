@@ -3874,7 +3874,6 @@ version = "0.1.0"
 dependencies = [
  "data-encoding",
  "omgui-ext-api",
- "omgui-fs",
  "omgui-settings",
  "omgui-settings-api",
  "serde",
@@ -4061,7 +4060,6 @@ dependencies = [
  "omgui-bus-api",
  "omgui-core-api",
  "omgui-exec",
- "omgui-fs",
  "omgui-harness-api",
  "omgui-harness-runtime",
  "omgui-id",

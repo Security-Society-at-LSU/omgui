@@ -3,15 +3,6 @@ mod platform;
 use omgui_util_api::error::{Context, Errc, OrCode, Result, fail};
 use std::{fs, io::{self, Write}, path::{Path, PathBuf}};
 
-pub fn checked_entry(path: &Path, directory: bool, context: &str) -> io::Result<Option<fs::Metadata>> {
-    let Some(meta) = optional(path.symlink_metadata())? else { return Ok(None) };
-    let expected = if directory { meta.is_dir() } else { meta.is_file() };
-    if is_link(&meta) || !expected {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("Unsafe {context} path: {}", path.display())));
-    }
-    Ok(Some(meta))
-}
-
 pub fn confined(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     use std::path::Component::{CurDir, Normal};
     let mut path = root.to_path_buf();
