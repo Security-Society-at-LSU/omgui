@@ -443,9 +443,8 @@ impl Application {
             config.session_id = id.to_owned();
             let saved = session_controls::permission_ceiling(root);
             if let Some(grant) = config.delegated_access.or(saved) {
-                if saved.is_some_and(|ceiling| grant > ceiling) {
-                    return fail(Errc::InvalidArgument, "access_escalation_denied");
-                }
+                Errc::InvalidArgument.reject_if(saved.is_some_and(|ceiling| grant > ceiling),
+                    "access_escalation_denied")?;
                 let cwd = root.str_attr(attr::CWD).filter(|path| !path.is_empty())
                     .map(std::path::Path::new).unwrap_or(&config.cwd);
                 let caveat = self.admit_delegated(&reg.adapter, grant, cwd).await?;
@@ -771,9 +770,8 @@ impl Application {
             if dom.waiting_decisions().any(|node| plan::is_app_plan(dom, node.id)) { return fail(Errc::Busy, "Answer the plan review before sending another prompt"); }
             Ok(true)
         })?;
-        if running.plan_only() != plan {
-            return fail(Errc::Conflict, "Plan mode isn't enforced by the running process. Leave and re-enter Plan mode, then send again.");
-        }
+        Errc::Conflict.reject_if(running.plan_only() != plan,
+            "Plan mode isn't enforced by the running process. Leave and re-enter Plan mode, then send again.")?;
         if plan && shell { return fail(Errc::PermissionDenied, "Shell commands are blocked in Plan mode"); }
         Ok(plan)
     }
@@ -889,9 +887,8 @@ impl Application {
             let planning = self.registered(running.harness()).is_some_and(|reg| app_plan_active(&reg, dom));
             let review = plan::is_app_plan(dom, decision);
             if planning && review {
-                if !restricted {
-                    return fail(Errc::Conflict, "Plan mode isn't enforced by the running process. Leave and re-enter Plan mode, then answer the review.");
-                }
+                Errc::Conflict.reject_if(!restricted,
+                    "Plan mode isn't enforced by the running process. Leave and re-enter Plan mode, then answer the review.")?;
                 if executes { plan_transition_ready(dom, Some(decision), busy)?; }
             }
             let denial = planning.then(|| plan::verdict(node)).flatten();
@@ -1089,16 +1086,14 @@ fn missing_binding(id: &str) -> Error { omgui_util_api::error::err(Errc::Closed,
 fn steering_turn(running: &dyn HarnessSession, writer: &SessionWriter, expected: Option<NodeId>) -> Result<NodeId> {
     let state = running.state();
     writer.with_dom(|dom| {
-        if state == SessionState::Waiting || dom.waiting_decisions().len() != 0 {
-            return fail(Errc::Busy, "Answer the pending decision before steering the current turn.");
-        }
+        Errc::Busy.reject_if(state == SessionState::Waiting || dom.waiting_decisions().len() != 0,
+            "Answer the pending decision before steering the current turn.")?;
         if state == SessionState::Running
             && let Some(turn) = crate::delegation::sessions::turns(dom).next_back()
                 .filter(|turn| turn.str_attr(attr::STATUS) == Some(TurnStatus::Running.as_str()))
         {
-            if expected.is_some_and(|expected| expected != turn.id) {
-                return fail(Errc::Conflict, "The selected turn has already ended. Use Send or Queue instead.");
-            }
+            Errc::Conflict.reject_if(expected.is_some_and(|expected| expected != turn.id),
+                "The selected turn has already ended. Use Send or Queue instead.")?;
             return Ok(turn.id);
         }
         fail(Errc::Busy, "There is no active turn to steer. Use Send or Queue instead.")
@@ -1109,9 +1104,8 @@ fn waiting(node: &omgui_core_api::Node) -> bool { node.is_waiting_decision() }
 
 fn plan_transition_ready(dom: &Dom, exclude: Option<NodeId>, busy: bool) -> Result<()> {
     let other_waiting = dom.waiting_decisions().any(|node| Some(node.id) != exclude && !plan::is_app_plan(dom, node.id));
-    if other_waiting || busy || crate::delegation::sessions::dom_busy(dom) {
-        return fail(Errc::Busy, "Wait until the current turn ends and answer the pending decision before changing Plan mode");
-    }
+    Errc::Busy.reject_if(other_waiting || busy || crate::delegation::sessions::dom_busy(dom),
+        "Wait until the current turn ends and answer the pending decision before changing Plan mode")?;
     Ok(())
 }
 

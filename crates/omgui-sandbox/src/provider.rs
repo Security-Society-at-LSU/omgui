@@ -449,9 +449,8 @@ async fn ssh_start(m: &Machine, spec: SandboxSpec) -> Result<Sandbox> {
         (None, [only]) => only.as_str(),
         (None, _) => "",
     };
-    if host.is_empty() || host.starts_with('-') {
-        return fail(Errc::InvalidArgument, "ssh: a valid host is required");
-    }
+    Errc::InvalidArgument.reject_if(host.is_empty() || host.starts_with('-'),
+        "ssh: a valid host is required")?;
     let dir = format!("/tmp/omgui-sandbox/{}", spec.name);
     let (q_dir, q_root, q_stub) = (shell_quote(&dir), shell_quote(&format!("{dir}/workspace")), shell_quote(&format!("{dir}/omgui-sandbox-stub")));
     let remote = |script: String| {

@@ -222,9 +222,8 @@ async fn remote_shell_open(data_dir: String, host: String) -> Result<String> {
     refresh_hosts(&lease, false).await?;
     if service.hosts().get(&host).is_none() {
         refresh_hosts(&lease, true).await?;
-        if service.hosts().get(&host).is_none() {
-            return Err(invalid("Choose a configured remote host"));
-        }
+        omgui_napi::invalid_if(service.hosts().get(&host).is_none(),
+            "Choose a configured remote host")?;
     }
     let slot = lease.state().resource::<Slot>();
     let mut shells = slot.shells.locked();
@@ -271,9 +270,8 @@ async fn remote_shell_read(data_dir: String, id: String, cursor: i64) -> Result<
 
 #[napi]
 async fn remote_shell_write(data_dir: String, id: String, input: String) -> Result<()> {
-    if input.is_empty() || input.len() > MAX_INPUT {
-        return Err(invalid("Remote shell input must be between 1 byte and 16 KiB"));
-    }
+    omgui_napi::invalid_if(input.is_empty() || input.len() > MAX_INPUT,
+        "Remote shell input must be between 1 byte and 16 KiB")?;
     let lease = Lease::acquire(data_dir).await?;
     let entry = lease.state().resource::<Slot>().get(&id)?;
     let mut writer = entry.writer.lock().await;

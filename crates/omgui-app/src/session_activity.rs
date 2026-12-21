@@ -186,9 +186,8 @@ impl Application {
             .get(NodeId(node_id))
             .filter(|node| job_kind(node) == Some(JobKind::Subagent))
             .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "Subagent not found"))?;
-        if job.attr(attr::DELEGATED_ACCESS).is_none() || job_detached(job) {
-            return fail(Errc::Conflict, "This subagent cannot be detached");
-        }
+        Errc::Conflict.reject_if(job.attr(attr::DELEGATED_ACCESS).is_none() || job_detached(job),
+            "This subagent cannot be detached")?;
         let child_id = attr_of(job, attr::SESSION)
             .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "Delegated child session not found"))?;
         if !self.is_active_child(session_id, child_id) || self.library().live(child_id).is_none() {
@@ -337,9 +336,7 @@ impl Application {
         record_id: Option<String>,
     ) -> Result<BtwRecord> {
         let question = question.trim().to_owned();
-        if question.is_empty() {
-            return fail(Errc::InvalidArgument, "Enter a side question to ask");
-        }
+        Errc::InvalidArgument.reject_if(question.is_empty(), "Enter a side question to ask")?;
         self.check_activity_recovery(id)?;
         let (running, btw) = self
             .bound_btw_handle(id)
@@ -350,9 +347,8 @@ impl Application {
         {
             return fail(Errc::Unsupported, BTW_UNSUPPORTED);
         }
-        if btw.locked().iter().any(BtwRecord::running) {
-            return fail(Errc::Busy, "A side question is already running");
-        }
+        Errc::Busy.reject_if(btw.locked().iter().any(BtwRecord::running),
+            "A side question is already running")?;
         let record = running.btw(question, record_id).await?;
         Ok(store_btw(&mut btw.locked(), record, BtwSource::Snapshot).clone())
     }

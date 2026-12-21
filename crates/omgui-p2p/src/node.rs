@@ -277,9 +277,7 @@ impl Node {
 
     pub async fn add_peer(&self, key: &str, address: Option<&str>) -> Result<()> {
         let key = Self::parse_key(key)?;
-        if key == self.0.key {
-            return fail(Errc::InvalidArgument, "this is this node's own key");
-        }
+        Errc::InvalidArgument.reject_if(key == self.0.key, "this is this node's own key")?;
         let addresses = match address.map(str::trim).filter(|a| !a.is_empty()) {
             Some(address) => resolve(address).await?,
             None => self.0.peers.hints(&key),

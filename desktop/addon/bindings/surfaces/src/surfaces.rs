@@ -172,16 +172,12 @@ fn plain_text(text: &str) -> bool {
 }
 
 fn uri_arg(uri: &str) -> Result<SurfaceUri> {
-    if uri.len() > MAX_URI || !plain_text(uri) {
-        return Err(invalid("Invalid surface"));
-    }
+    omgui_napi::invalid_if(uri.len() > MAX_URI || !plain_text(uri), "Invalid surface")?;
     uri.parse().map_err(|_| invalid("Invalid surface"))
 }
 
 fn web_url(url: &str) -> Result<String> {
-    if url.len() > MAX_URL || !plain_text(url) {
-        return Err(invalid("Invalid page address"));
-    }
+    omgui_napi::invalid_if(url.len() > MAX_URL || !plain_text(url), "Invalid page address")?;
     let url = normalize_url(url);
     if let Some((scheme, address)) = url.split_once("://")
         && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
@@ -761,9 +757,8 @@ fn parse_input(json: &str) -> Result<Input> {
 }
 
 fn page_scale(width: f32, height: f32, scale: f64) -> Result<f32> {
-    if !scale.is_finite() || !(SCALE_RANGE.0..=SCALE_RANGE.1).contains(&scale) {
-        return Err(invalid("Invalid page scale"));
-    }
+    omgui_napi::invalid_if(!scale.is_finite() || !(SCALE_RANGE.0..=SCALE_RANGE.1).contains(&scale),
+        "Invalid page scale")?;
     let (width, height) = (f64::from(width.max(1.0)), f64::from(height.max(1.0)));
     let edge = f64::from(MAX_EDGE);
     let fit = (edge / width).min(edge / height).min((MAX_PAGE_PIXELS / (width * height)).sqrt());
@@ -798,9 +793,7 @@ pub(crate) async fn surfaces_open_url(data_dir: String, session: Option<String>,
 pub(crate) async fn surfaces_open_file(data_dir: String, session: Option<String>, path: String) -> Result<String> {
     session_arg(session.as_deref())?;
     let path = PathBuf::from(path);
-    if !path.is_absolute() {
-        return Err(invalid("Choose the file to open"));
-    }
+    omgui_napi::invalid_if(!path.is_absolute(), "Choose the file to open")?;
     let surfaces = surfaces(data_dir).await?;
     surfaces.ensure_running()?;
     open_file_surface(&surfaces, session.as_deref(), &path).await
@@ -994,18 +987,14 @@ pub(crate) async fn surfaces_page(
     scale: f64,
 ) -> Result<Buffer> {
     let uri = session_uri(session.as_deref(), &uri)?;
-    if page >= MAX_PAGES {
-        return Err(invalid("Invalid page"));
-    }
+    omgui_napi::invalid_if(page >= MAX_PAGES, "Invalid page")?;
     let (surfaces, opened) = resolve(data_dir, session, &uri, SurfaceMode::Document).await?;
     let paper = surfaces.paper(&opened, Some(version)).await?;
     let fonts = surfaces.hub.config().fonts.clone();
     drop(surfaces);
     let png = blocking(move || {
         let index = page as usize;
-        if index >= paper.pages.page_count() {
-            return Err(invalid("Invalid page"));
-        }
+        omgui_napi::invalid_if(index >= paper.pages.page_count(), "Invalid page")?;
         let size = paper.pages.page_size(index).operation("Read the page size")?;
         let scale = page_scale(size.width, size.height, scale)?;
         let picture = paper.pages.render_page(index, scale, &fonts).operation("Render the page")?;
@@ -1028,9 +1017,7 @@ pub(crate) async fn surfaces_link_url(
     let paper = surfaces.paper(&opened, Some(version)).await?;
     blocking(move || {
         let index = page as usize;
-        if index >= paper.pages.page_count() {
-            return Err(invalid("Invalid page"));
-        }
+        omgui_napi::invalid_if(index >= paper.pages.page_count(), "Invalid page")?;
         Ok(paper.pages.links(index).into_iter().nth(link as usize).and_then(|link| match link.target {
             LinkTarget::Url(url) => Some(url),
             LinkTarget::Page(_) => None,

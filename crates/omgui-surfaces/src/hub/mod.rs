@@ -221,9 +221,7 @@ impl SurfaceHub {
 
     fn admit(&self, owner: Option<&str>) -> Result<Admit<'_>> {
         let mut admission = self.admission.locked();
-        if admission.closed {
-            return Err(omgui_util_api::error::err(Errc::Closed, "the surface hub is closed"));
-        }
+        Errc::Closed.reject_if(admission.closed, "the surface hub is closed")?;
         if let Some(owner) = owner
             && admission.retired.contains(owner)
         {

@@ -173,9 +173,7 @@ impl Session {
                         output = Some(out);
                     }
                     Some(Incoming::Event(Event::PromptResult { id: Some(done), status, error, .. })) if done == id => {
-                        if aborted {
-                            return fail(Errc::Cancelled, "tool call cancelled");
-                        }
+                        Errc::Cancelled.reject_if(aborted, "tool call cancelled")?;
                         let status = format!("turn {}", format!("{status:?}").to_lowercase());
                         let reason = error.map_or_else(|| status.clone(), |e| format!("{status}: {}", e.message));
                         return output.ok_or_else(|| rejection.unwrap_or_else(|| not_run(reason)));

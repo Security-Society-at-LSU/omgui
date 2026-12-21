@@ -255,9 +255,8 @@ pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<
         .send()
         .await
         .map(|response| response.status());
-    if !matches!(unauthenticated, Ok(reqwest::StatusCode::UNAUTHORIZED)) {
-        return fail(Errc::Protocol, "the owned OpenCode server did not require authentication");
-    }
+    Errc::Protocol.reject_if(!matches!(unauthenticated, Ok(reqwest::StatusCode::UNAUTHORIZED)),
+        "the owned OpenCode server did not require authentication")?;
     server.persistent = true;
     let client = Client { password: Some(password), ..Client::new(&base, &config.cwd.to_string_lossy()) };
     Ok((client, server))

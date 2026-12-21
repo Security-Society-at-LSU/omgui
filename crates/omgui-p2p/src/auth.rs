@@ -218,9 +218,8 @@ impl Authorize for GrantAccess {
         if !crate::projection::can_link_call(dom, draft, &|dom, action, node| self.allows_in(requester, dom, action, node)) {
             return fail(Errc::PermissionDenied, "the change names a call outside the grant");
         }
-        if writes_private_record(draft, dom) {
-            return fail(Errc::PermissionDenied, "only the host can change native OpenCode records");
-        }
+        Errc::PermissionDenied.reject_if(writes_private_record(draft, dom),
+            "only the host can change native OpenCode records")?;
         let host_only = match draft {
             Draft::Insert { kind, attrs, .. } => attrs.keys().any(|name| is_host_only_field(*kind, name)),
             Draft::Set { node, name, .. } => dom.get(*node).is_some_and(|n| is_host_only_field(n.kind, name)),

@@ -21,16 +21,12 @@ pub fn configure_lsp_broker(route: &LspBroker, cwd: &Path, dir: &Path, options: 
     if !route.endpoint.ip().is_loopback() || route.endpoint.port() == 0 {
         return fail(Errc::InvalidArgument, "OMGUI shared LSP endpoint is unavailable");
     }
-    if !route.command.is_absolute() {
-        return fail(Errc::InvalidArgument, "OMGUI shared LSP requires an absolute path to the bridge executable");
-    }
+    Errc::InvalidArgument.reject_if(!route.command.is_absolute(),
+        "OMGUI shared LSP requires an absolute path to the bridge executable")?;
     let metadata = route.command.metadata().context("OMGUI shared LSP bridge is unavailable")?;
-    if !metadata.is_file() {
-        return fail(Errc::InvalidArgument, "OMGUI shared LSP bridge is not a file");
-    }
-    if !executable(&metadata) {
-        return fail(Errc::PermissionDenied, "OMGUI shared LSP bridge is not executable");
-    }
+    Errc::InvalidArgument.reject_if(!metadata.is_file(), "OMGUI shared LSP bridge is not a file")?;
+    Errc::PermissionDenied.reject_if(!executable(&metadata),
+        "OMGUI shared LSP bridge is not executable")?;
     if !cwd.is_absolute() || !dir.is_absolute() || route.token.is_empty() {
         return fail(Errc::InvalidArgument, "OMGUI shared LSP requires absolute session paths and a credential");
     }

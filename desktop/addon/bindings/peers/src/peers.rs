@@ -291,9 +291,8 @@ fn relative_path(raw: &str) -> Result<String> {
     if raw.is_empty() {
         return Ok(String::new());
     }
-    if raw.len() > 1024 || raw.contains(['\0', '\\']) || raw.starts_with('/') {
-        return Err(invalid("The path must stay inside the shared folder"));
-    }
+    omgui_napi::invalid_if(raw.len() > 1024 || raw.contains(['\0', '\\']) || raw.starts_with('/'),
+        "The path must stay inside the shared folder")?;
     let mut parts = Vec::new();
     for component in Path::new(raw).components() {
         match component {
@@ -636,14 +635,11 @@ async fn peers_restart_node(data_dir: String) -> Result<String> {
 #[napi]
 async fn peers_add_peer(data_dir: String, key: String, address: String) -> Result<String> {
     let address = address.trim();
-    if address.len() > 512 || address.chars().any(char::is_control) {
-        return Err(invalid("Invalid address"));
-    }
+    omgui_napi::invalid_if(address.len() > 512 || address.chars().any(char::is_control),
+        "Invalid address")?;
     let (request, node) = with_node(data_dir).await?;
     let key = key.trim();
-    if key.is_empty() {
-        return Err(invalid("Enter a peer's public key"));
-    }
+    omgui_napi::invalid_if(key.is_empty(), "Enter a peer's public key")?;
     if let Some(problem) = key_problem(key, node.key()) {
         return Err(invalid(problem));
     }
@@ -681,13 +677,10 @@ async fn peers_remove_peer(data_dir: String, key: String) -> Result<String> {
 
 #[napi]
 async fn peers_issue_grant(data_dir: String, input: String, chosen_folder: Option<String>) -> Result<String> {
-    if input.len() > 16 * 1024 {
-        return Err(invalid("The grant is too large"));
-    }
+    omgui_napi::invalid_if(input.len() > 16 * 1024, "The grant is too large")?;
     let input: GrantInput = serde_json::from_str(&input).map_err(|error| invalid(format!("Invalid grant: {error}")))?;
-    if input.ttl_hours == 0 || input.ttl_hours > MAX_HOURS {
-        return Err(invalid("A grant lasts between 1 and 87600 hours"));
-    }
+    omgui_napi::invalid_if(input.ttl_hours == 0 || input.ttl_hours > MAX_HOURS,
+        "A grant lasts between 1 and 87600 hours")?;
     let peer = parse_peer(&input.peer)?;
     let (request, node) = with_node(data_dir).await?;
     if !node.peers().iter().any(|known| known.key == peer) {
@@ -778,9 +771,8 @@ async fn peers_set_tailscale_mode(data_dir: String, mode: String) -> Result<Stri
 #[napi]
 async fn peers_save_tailscale_settings(data_dir: String, hostname: String, ssh_routing: bool) -> Result<String> {
     let hostname = hostname.trim().to_owned();
-    if hostname.len() > 63 || hostname.chars().any(char::is_control) {
-        return Err(invalid("The Tailscale hostname must be at most 63 characters"));
-    }
+    omgui_napi::invalid_if(hostname.len() > 63 || hostname.chars().any(char::is_control),
+        "The Tailscale hostname must be at most 63 characters")?;
     apply_tailscale(data_dir, move |settings| {
         settings.hostname = hostname;
         settings.ssh_routing = ssh_routing;
@@ -981,9 +973,7 @@ fn require_drive(binding: &RemoteBinding) -> Result<()> {
 #[napi]
 async fn peers_send_remote_prompt(data_dir: String, screen: String, text: String) -> Result<()> {
     let text = text.trim().to_owned();
-    if text.is_empty() || text.len() > 256 * 1024 {
-        return Err(invalid("Enter a message to send"));
-    }
+    omgui_napi::invalid_if(text.is_empty() || text.len() > 256 * 1024, "Enter a message to send")?;
     let lease = Lease::acquire(data_dir).await?;
     let binding = remote_binding(&lease, &screen).await?;
     require_drive(&binding)?;

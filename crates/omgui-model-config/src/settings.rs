@@ -189,9 +189,8 @@ pub fn apply_settings(config: &mut OmpConfig, models: &mut ModelsYml, before: &M
 }
 
 fn apply_enabled_models(config: &mut OmpConfig, toggles: &[ModelToggle]) -> Result<bool> {
-    if !toggles.iter().any(|t| t.enabled) {
-        return fail(Errc::InvalidArgument, "at least one model must stay enabled");
-    }
+    Errc::InvalidArgument.reject_if(!toggles.iter().any(|t| t.enabled),
+        "at least one model must stay enabled")?;
     let entries = config.scoped_list(ScopedList::EnabledModels);
     let mut list = Vec::new();
     if toggles.iter().any(|t| !t.enabled) {

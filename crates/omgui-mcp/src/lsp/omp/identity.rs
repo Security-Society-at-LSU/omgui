@@ -23,9 +23,8 @@ pub(super) fn launch(executable: &Path, session: &Path, overrides: &BTreeMap<Str
     if let Some(folders) = init.get("workspaceFolders").filter(|v| !v.is_null()) {
         let folders = folders.as_array().ok_or_else(|| omgui_util_api::error::err(Errc::Protocol, "Invalid workspaceFolders"))?;
         for folder in folders {
-            if file_path(&folder["uri"])? != root {
-                return fail(Errc::PermissionDenied, "Shared LSP requires one workspace root");
-            }
+            Errc::PermissionDenied.reject_if(file_path(&folder["uri"])? != root,
+                "Shared LSP requires one workspace root")?;
         }
     }
     let uri = Url::from_file_path(&root).map_err(|_| omgui_util_api::error::err(Errc::InvalidArgument, "Invalid workspace root"))?;

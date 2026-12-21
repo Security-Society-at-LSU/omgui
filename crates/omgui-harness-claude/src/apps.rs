@@ -192,9 +192,8 @@ pub(super) async fn call<F: Future<Output = Result<Value>>>(
     if !arguments.is_object() || serde_json::to_vec(&arguments).is_ok_and(|bytes| bytes.len() > MAX_DATA) {
         return fail(Errc::InvalidArgument, "MCP app tool arguments must be a JSON object of at most 1 MiB");
     }
-    if disabled.iter().any(|rule| mcp_rule(rule.trim_start())) {
-        return fail(Errc::Rejected, "A disabled tool rule may cover this MCP tool");
-    }
+    Errc::Rejected.reject_if(disabled.iter().any(|rule| mcp_rule(rule.trim_start())),
+        "A disabled tool rule may cover this MCP tool")?;
     let work = async {
         let servers = servers(writer).await?;
         let full_name = format!("{}{}", prefix(&app.server), name_part(tool));
@@ -207,15 +206,13 @@ pub(super) async fn call<F: Future<Output = Result<Value>>>(
             Some(permissions.begin(view, app, full_name, writer)?)
         } else {
             let rules = request(writer, "list_permission_rules", json!({}), "Claude could not read its permission rules").await?;
-            if !no_deny_rule(&rules["state"]) {
-                return fail(Errc::Rejected, "A Claude deny rule may cover this MCP tool or the rules could not be read");
-            }
+            Errc::Rejected.reject_if(!no_deny_rule(&rules["state"]),
+                "A Claude deny rule may cover this MCP tool or the rules could not be read")?;
             None
         };
         let result = dispatch(params)?.await?;
-        if !result["content"].is_array() {
-            return fail(Errc::Protocol, "Claude returned an invalid MCP app tool result");
-        }
+        Errc::Protocol.reject_if(!result["content"].is_array(),
+            "Claude returned an invalid MCP app tool result")?;
         let result = tool_output(&result);
         if serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() > MAX_DATA) {
             return fail(Errc::Protocol, "The MCP app tool result exceeds 1 MiB");
@@ -251,9 +248,7 @@ struct Active<'a> {
 impl Permissions {
     fn begin<'a>(&'a self, view: u64, app: &McpApp, tool: String, writer: &'a Writer) -> Result<Active<'a>> {
         let mut active = self.active.locked();
-        if active.is_some() {
-            return fail(Errc::Busy, "An MCP app tool is already running");
-        }
+        Errc::Busy.reject_if(active.is_some(), "An MCP app tool is already running")?;
         *active = Some(CheckedCall { view, result: app.result, server: app.server.clone(), tool, pending: None });
         Ok(Active { state: self, writer })
     }

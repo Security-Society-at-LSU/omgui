@@ -83,9 +83,8 @@ impl Application {
     }
 
     pub fn trust_rust_analyzer(&self, workspace: &Path, executable: &Path, sha256: &str) -> Result<()> {
-        if !canonical(workspace) || !workspace.is_dir() {
-            return fail(Errc::InvalidArgument, "Select an existing canonical local workspace folder.");
-        }
+        Errc::InvalidArgument.reject_if(!canonical(workspace) || !workspace.is_dir(),
+            "Select an existing canonical local workspace folder.")?;
         verified_file(executable, sha256)?;
         self.with_rust_resources(|slot| {
             let mut workspaces = match slot.as_ref().map(|resources| &resources.scope) {

@@ -421,9 +421,8 @@ pub(crate) async fn harnesses_set_executable(
     executable: Option<String>,
 ) -> Result<String> {
     let entry = omgui_app::HARNESSES.find(&id).ok_or_else(|| invalid(format!("Unknown harness {id:?}")))?;
-    if entry.traits.server_url {
-        return Err(invalid("Server-based harnesses do not use a local executable path"));
-    }
+    omgui_napi::invalid_if(entry.traits.server_url,
+        "Server-based harnesses do not use a local executable path")?;
     if let Some(value) = executable.as_deref()
         && (value.is_empty() || value.len() > MAX_EXECUTABLE_BYTES || value.chars().any(char::is_control)
             || !Path::new(value).is_absolute() || !Path::new(value).is_file())

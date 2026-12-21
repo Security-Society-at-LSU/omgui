@@ -314,14 +314,12 @@ impl Task {
     }
 
     async fn execute(&self, ctx: CallCtx, args: SandboxTaskArgs) -> Result<SandboxTaskResult> {
-        if args.task.trim().is_empty() {
-            return fail(Errc::InvalidArgument, "invalid arguments: task must not be empty");
-        }
+        Errc::InvalidArgument.reject_if(args.task.trim().is_empty(),
+            "invalid arguments: task must not be empty")?;
         self.check_access(&ctx)?;
         self.check_cancel()?;
-        if !self.adapter.capabilities().sandbox_only {
-            return fail(Errc::Unsupported, "this harness can't launch a sandbox-only worker");
-        }
+        Errc::Unsupported.reject_if(!self.adapter.capabilities().sandbox_only,
+            "this harness can't launch a sandbox-only worker")?;
         if !self.kinds.contains(&args.kind) {
             return fail(Errc::NotFound, format!("no provider for sandbox kind `{}`", args.kind));
         }

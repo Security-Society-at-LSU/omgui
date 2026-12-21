@@ -52,9 +52,8 @@ fn check_choice(name: &str, value: &str, limit: usize) -> Result<()> {
 
 fn check_model(reg: &RegisteredAdapter, model: &str) -> Result<()> {
     check_choice("model", model, 512)?;
-    if reg.adapter.capabilities().model_switch == ModelSwitch::Never {
-        return fail(Errc::Unsupported, "This harness does not offer model switching");
-    }
+    Errc::Unsupported.reject_if(reg.adapter.capabilities().model_switch == ModelSwitch::Never,
+        "This harness does not offer model switching")?;
     if reg.adapter.harness() == OMP && omgui_settings_api::selector::split_model(model).is_none() {
         return fail(Errc::InvalidArgument, "Choose a provider/model from the OMP catalog");
     }
@@ -63,9 +62,8 @@ fn check_model(reg: &RegisteredAdapter, model: &str) -> Result<()> {
 
 fn check_effort(reg: &RegisteredAdapter, effort: &str) -> Result<()> {
     check_choice("effort", effort, 64)?;
-    if !reg.adapter.capabilities().effort {
-        return fail(Errc::Unsupported, "This harness does not offer effort selection");
-    }
+    Errc::Unsupported.reject_if(!reg.adapter.capabilities().effort,
+        "This harness does not offer effort selection")?;
     Ok(())
 }
 
@@ -90,9 +88,8 @@ fn check_role(reg: &RegisteredAdapter, role: &str) -> Result<()> {
 }
 
 fn check_permission(reg: &RegisteredAdapter, mode: &str) -> Result<()> {
-    if !reg.approval_modes.contains(&mode) {
-        return fail(Errc::Unsupported, "This permission mode is not supported by the session's harness");
-    }
+    Errc::Unsupported.reject_if(!reg.approval_modes.contains(&mode),
+        "This permission mode is not supported by the session's harness")?;
     Ok(())
 }
 
@@ -182,9 +179,8 @@ fn catalog_result(result: Result<Vec<ModelChoice>>) -> (Vec<ModelChoice>, Option
 }
 
 fn idle(running: &dyn HarnessSession) -> Result<()> {
-    if running.state() != SessionState::Idle || running.has_pending_input() {
-        return fail(Errc::Busy, "Wait until the current turn ends");
-    }
+    Errc::Busy.reject_if(running.state() != SessionState::Idle || running.has_pending_input(),
+        "Wait until the current turn ends")?;
     Ok(())
 }
 
@@ -197,9 +193,8 @@ fn omp_launch(cwd: Option<PathBuf>, executable: Option<PathBuf>) -> OmpLaunch {
 impl Application {
     pub async fn configure_session_launch(&self, harness: &str, config: &mut SessionConfig, choices: LaunchChoices) -> Result<()> {
         let reg = self.require_adapter(harness)?;
-        if choices.model.is_some() && choices.role.is_some() {
-            return fail(Errc::InvalidArgument, "Choose either a model or a role");
-        }
+        Errc::InvalidArgument.reject_if(choices.model.is_some() && choices.role.is_some(),
+            "Choose either a model or a role")?;
         if let Some(model) = choices.model { check_model(&reg, &model)?; config.model = Some(model); }
         if let Some(role) = choices.role { check_role(&reg, &role)?; config.model_role = Some(role); }
         if let Some(effort) = choices.effort {
@@ -365,9 +360,8 @@ impl Application {
     pub async fn set_session_control(&self, id: &str, selection: Selection) -> Result<Option<String>> {
         if let Selection::Mode(mode) = &selection {
             let dom = self.snapshot(id)?;
-            if permission_is_locked(root(&dom)?) {
-                return fail(Errc::PermissionDenied, "Chat mode is fixed for delegated sessions");
-            }
+            Errc::PermissionDenied.reject_if(permission_is_locked(root(&dom)?),
+                "Chat mode is fixed for delegated sessions")?;
             self.set_mode(id, parse_mode(mode)?).await?;
             return Ok(None);
         }
@@ -403,9 +397,8 @@ impl Application {
                 if !reg.adapter.capabilities().has(Feature::PlanMode) && root.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str())
                     && let Some(reason) = crate::plan_access_block(false, reg.approval_modes, &mode)
                 { return fail(Errc::PermissionDenied, reason); }
-                if harness == "codex" && running.is_some() {
-                    return fail(Errc::Unsupported, "Close the session to change the Codex preset, then resume.");
-                }
+                Errc::Unsupported.reject_if(harness == "codex" && running.is_some(),
+                    "Close the session to change the Codex preset, then resume.")?;
                 if let Some(running) = &running { idle(running.as_ref())?; }
                 let pref = new_preference(mode);
                 writer.commit(Draft::set(root.id, APPROVAL, approval_record(&pref)))?;

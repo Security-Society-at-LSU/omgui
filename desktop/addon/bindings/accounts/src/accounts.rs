@@ -10,7 +10,7 @@ use crate::Executables;
 use omgui_account_api::{LoginUpdate, UrlOpener};
 use omgui_models::login::{Auth, Credential, ProviderEntry, ProviderKey, Removal};
 use omgui_util_api::LockExt;
-use omgui_util_api::error::{Errc, Result as UtilResult, fail};
+use omgui_util_api::error::{Errc, Result as UtilResult};
 use omgui_id::random_hex;
 use omgui_util_api::text::is_http_url;
 use serde::Serialize;
@@ -58,9 +58,8 @@ struct HostUrlOpener;
 
 impl UrlOpener for HostUrlOpener {
     fn open_url(&self, url: &str) -> UtilResult<()> {
-        if sanitized_http_url(url).is_none() {
-            return fail(Errc::InvalidArgument, "Refusing to open a non-web URL");
-        }
+        Errc::InvalidArgument.reject_if(sanitized_http_url(url).is_none(),
+            "Refusing to open a non-web URL")?;
         Ok(())
     }
 }

@@ -219,9 +219,8 @@ impl DispatchClaim {
     pub(crate) fn begin_dispatch(&mut self, dom: &Dom, mut denial: Option<Answer>) -> Result<Answer> {
         let node = waiting(dom, self.decision)?;
         let decision = capture(dom, node)?;
-        if node.created != self.created {
-            return fail(Errc::Conflict, "the selected decision was replaced");
-        }
+        Errc::Conflict.reject_if(node.created != self.created,
+            "the selected decision was replaced")?;
         let mut state = self.app.0.decisions.state.locked();
         let State { sessions, generation, policy, .. } = &mut *state;
         let entry = sessions.get_mut(self.origin.id.as_ref()).filter(|watch| Arc::ptr_eq(&watch.origin, &self.origin))
@@ -424,9 +423,8 @@ impl Application {
         let writer = origin.writer.upgrade().ok_or_else(|| err(Errc::Closed, "the selected journal is no longer open"))?;
         writer.with_dom(|dom| {
             let node = waiting(dom, decision)?;
-            if !origin.includes(node.id) && harness_request(node) {
-                return fail(Errc::Conflict, "the decision belongs to a retired binding");
-            }
+            Errc::Conflict.reject_if(!origin.includes(node.id) && harness_request(node),
+                "the decision belongs to a retired binding")?;
             let source = match manual {
                 Some(answer) => Source::Manual { captured: Box::new(capture(dom, node)?), request: node.str_attr(attr::REQUEST_ID).map(str::to_owned), answer },
                 None => Source::Plan,

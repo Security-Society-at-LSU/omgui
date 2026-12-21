@@ -100,9 +100,8 @@ impl OmpLspMux {
         let child = retry_busy(|| cmd.spawn()).context("starting OMP LSP mux")?;
         let mut worker = Worker { child, _runtime: dir, _memory: memory, _verified: file };
         let socket = loop {
-            if worker.child.try_wait()?.is_some() {
-                return fail(Errc::Closed, "OMP daemon exited before accepting an LSP connection");
-            }
+            Errc::Closed.reject_if(worker.child.try_wait()?.is_some(),
+                "OMP daemon exited before accepting an LSP connection")?;
             match connect(&endpoint).await {
                 Ok(socket) => break socket,
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => sleep(Duration::from_millis(20)).await,
@@ -133,9 +132,8 @@ fn protocol() -> Error { omgui_util_api::error::err(Errc::Protocol, "Invalid OMP
 async fn handshake(socket: Socket, hello: &Value) -> Result<BufReader<Socket>> {
     let mut stream = BufReader::new(socket);
     let welcome = exchange(&mut stream, hello).await?;
-    if welcome["v"] != 1 || welcome["caps"]["lsp"] != 1 {
-        return fail(Errc::Unsupported, "Requires OMP daemon v1 with LSP module v1");
-    }
+    Errc::Unsupported.reject_if(welcome["v"] != 1 || welcome["caps"]["lsp"] != 1,
+        "Requires OMP daemon v1 with LSP module v1")?;
     Ok(stream)
 }
 

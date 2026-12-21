@@ -565,15 +565,12 @@ impl Mapper {
     }
 
     pub(super) fn check_steer_turn(&self, turn: NodeId) -> Result<()> {
-        if self.state() == SessionState::Waiting {
-            return fail(Errc::Busy, "Answer the pending decision before steering the current turn.");
-        }
-        if self.turn() != Some(turn) {
-            return fail(Errc::Conflict, "The selected Claude turn has already ended.");
-        }
-        if self.pending_opening.is_some() {
-            return fail(Errc::Busy, "Claude has not acknowledged the previous prompt.");
-        }
+        Errc::Busy.reject_if(self.state() == SessionState::Waiting,
+            "Answer the pending decision before steering the current turn.")?;
+        Errc::Conflict.reject_if(self.turn() != Some(turn),
+            "The selected Claude turn has already ended.")?;
+        Errc::Busy.reject_if(self.pending_opening.is_some(),
+            "Claude has not acknowledged the previous prompt.")?;
         Ok(())
     }
 
@@ -606,12 +603,9 @@ impl Mapper {
     }
 
     pub(super) fn submit_opening_prompt(&mut self, prompt: &Prompt, uuid: &str, evidence: OpeningEvidence, write: impl FnOnce() -> Result<()>) -> Result<NodeId> {
-        if self.state() == SessionState::Closed {
-            return fail(Errc::Closed, "the session is closed");
-        }
-        if self.turn_open() || self.has_pending_steers() || self.stopping() {
-            return fail(Errc::Busy, "a turn is already running");
-        }
+        Errc::Closed.reject_if(self.state() == SessionState::Closed, "the session is closed")?;
+        Errc::Busy.reject_if(self.turn_open() || self.has_pending_steers() || self.stopping(),
+            "a turn is already running")?;
         let turn = self.begin_turn(uuid)?;
         let attrs = user_attrs(uuid, &prompt.by, MessageStatus::Streaming).into_iter().chain([(OPENING_UNCONFIRMED, true.into())]);
         let user = self.w().commit(prompt.journal_message(turn, attrs)?)?;
@@ -960,9 +954,8 @@ impl Mapper {
     pub(super) fn effective_approval_mode(&self) -> Option<String> { self.session.permission_mode.clone().filter(|_| self.confirmed_permission) }
 
     pub(super) fn bind_recovered_control(&mut self) -> Result<String> {
-        if self.state() != SessionState::Idle {
-            return fail(Errc::Busy, "Wait for the current turn before renaming the recovered session");
-        }
+        Errc::Busy.reject_if(self.state() != SessionState::Idle,
+            "Wait for the current turn before renaming the recovered session")?;
         let id = self.confirmed_destination().ok_or_else(|| omgui_util_api::error::err(Errc::Busy,
             "Claude has not confirmed the destination for this recovered rename"))?.to_owned();
         self.session.preserve_native_id = true;

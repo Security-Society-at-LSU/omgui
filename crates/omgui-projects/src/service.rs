@@ -179,9 +179,7 @@ impl ProjectService {
 
     pub fn create(&self, name: &str, settings: &ProjectSettings) -> Result<Option<PathBuf>> {
         let name = name.trim();
-        if name.is_empty() {
-            return fail(Errc::InvalidArgument, "the project name is empty");
-        }
+        Errc::InvalidArgument.reject_if(name.is_empty(), "the project name is empty")?;
         let _write = self.settings_write.locked();
         if self.settings.names(false)?.contains(name) {
             return fail(Errc::AlreadyExists, format!("a project named {name} already exists"));
@@ -193,9 +191,8 @@ impl ProjectService {
 
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
         let to = to.trim();
-        if from.trim().is_empty() || to.is_empty() {
-            return fail(Errc::InvalidArgument, "the project name is empty");
-        }
+        Errc::InvalidArgument.reject_if(from.trim().is_empty() || to.is_empty(),
+            "the project name is empty")?;
         let _write = self.settings_write.locked();
         let mut members = self.sessions.library.project_members(None)?;
         if from != to && members.iter().any(|info| info.project.trim() == to) {
@@ -253,9 +250,8 @@ impl ProjectService {
         let _write = self.settings_write.locked();
         let files = self.settings.project_files(project)?;
         let sessions = self.sessions.library.project_members(Some(project))?;
-        if files.iter().all(Option::is_none) && sessions.is_empty() {
-            return fail(Errc::NotFound, "Project not found");
-        }
+        Errc::NotFound.reject_if(files.iter().all(Option::is_none) && sessions.is_empty(),
+            "Project not found")?;
         let folder = if self.manage_links && files[0].is_some() { self.settings.load(project)?.folder } else { None };
         let moved = sessions.len();
         for info in sessions {

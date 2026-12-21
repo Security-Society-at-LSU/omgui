@@ -9,9 +9,7 @@ impl OmpRpc<Extra> for InventoryRpc {
 
     fn get_login_providers(&self) -> AccountFuture<'_, Result<Vec<LoginProvider>>> {
         Box::pin(async move {
-            if self.discovery_fails {
-                return fail(Errc::Io, "synthetic discovery failure");
-            }
+            Errc::Io.reject_if(self.discovery_fails, "synthetic discovery failure")?;
             let provider = |id: &str, name: &str, authenticated| LoginProvider { id: id.into(), name: name.into(), available: false, authenticated };
             Ok(vec![provider("failing", "Failing", true), provider("anthropic", "Anthropic", true), provider("signed-out", "Signed out", false)])
         })

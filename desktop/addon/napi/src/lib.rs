@@ -27,6 +27,10 @@ pub fn invalid(message: impl Into<String>) -> Error {
     Error::new(Status::InvalidArg, message.into())
 }
 
+pub fn invalid_if(condition: bool, message: &'static str) -> Result<()> {
+    if condition { Err(invalid(message)) } else { Ok(()) }
+}
+
 pub fn validate_session_id(id: &str) -> Result<()> {
     ((1..=128).contains(&id.len())
         && !id.starts_with('.')
@@ -136,9 +140,7 @@ pub async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send
 async fn workspace(data_dir: String, create: bool) -> Result<Option<(PathBuf, Slot)>> {
     blocking(move || {
         let path = Path::new(&data_dir);
-        if !path.is_absolute() {
-            return Err(invalid("The workspace data directory must be absolute"));
-        }
+        invalid_if(!path.is_absolute(), "The workspace data directory must be absolute")?;
         let path = canonical_dir(path).operation("Resolve workspace data directory")?;
         let mut workspaces = WORKSPACES.lock().unwrap_or_else(PoisonError::into_inner);
         if !create {

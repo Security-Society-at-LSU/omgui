@@ -237,9 +237,8 @@ impl HarnessAccount<Login> for Antigravity {
     }
 
     fn login(&self, kind: LoginKind) -> Result<Box<Login>> {
-        if kind != LoginKind::Browser {
-            return fail(Errc::Unsupported, "Antigravity supports browser login only");
-        }
+        Errc::Unsupported.reject_if(kind != LoginKind::Browser,
+            "Antigravity supports browser login only")?;
         Ok(Box::new(CliLogin { command: CommandSpec::new(&self.program, ["acp", "--login"]) }))
     }
 

@@ -638,9 +638,8 @@ impl Adapter for ClaudeAdapter {
         let adapter = self.clone();
         Some(VerifiedRewindCheckpoint::new(move |_config, dom| {
             let root = dom.root().ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "The Claude recovery fork has no session root"))?;
-            if rewind_checkpoint(dom) != Some((source, checkpoint)) {
-                return fail(Errc::Parse, "The Claude recovery checkpoint does not match the retained session history");
-            }
+            Errc::Parse.reject_if(rewind_checkpoint(dom) != Some((source, checkpoint)),
+                "The Claude recovery checkpoint does not match the retained session history")?;
             let fork = RecoveryFork { source, checkpoint, destination: Uuid::new_v4() };
             let owner = root.str_attr(attr::ID).ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "Missing Claude fork identity"))?;
             let mut initial = vec![fork.record(root.id), Draft::set(root.id, FORK_OWNER_ATTR, owner), Draft::clear(root.id, attr::NATIVE_ID),
@@ -1096,9 +1095,8 @@ impl ClaudeSession {
     }
 
     async fn apply_flags(&self, settings: Value) -> Result<()> {
-        if self.shared.config.delegated_access.is_some() {
-            return fail(Errc::Unsupported, "Delegated Claude launch settings cannot be changed in place");
-        }
+        Errc::Unsupported.reject_if(self.shared.config.delegated_access.is_some(),
+            "Delegated Claude launch settings cannot be changed in place")?;
         let result = tokio::time::timeout(Duration::from_secs(10), self.control("apply_flag_settings", json!({"settings": settings})))
             .await.map_err(|_| omgui_util_api::error::err(Errc::Timeout, "Claude Code did not apply the session settings within 10 seconds"))?;
         match result {
@@ -1291,12 +1289,9 @@ impl ClaudeSession {
             Ok(())
         };
         self.shared.mapped(|mapper| -> Result<()> {
-            if mapper.state() == SessionState::Closed {
-                return fail(Errc::Closed, "the session is closed");
-            }
-            if mapper.stopping() {
-                return fail(Errc::Busy, "the current turn is stopping");
-            }
+            Errc::Closed.reject_if(mapper.state() == SessionState::Closed,
+                "the session is closed")?;
+            Errc::Busy.reject_if(mapper.stopping(), "the current turn is stopping")?;
             if let PromptIntent::Steer(turn) = &intent {
                 mapper.check_steer_turn(*turn)?;
             }
@@ -1304,9 +1299,8 @@ impl ClaudeSession {
             let mut line = json!({"type": "user", "message": {"role": "user"}, "parent_tool_use_id": null, "session_id": session_id, "uuid": uuid});
             line["message"]["content"] = content;
             if mapper.turn_open() || mapper.has_pending_steers() {
-                if matches!(&intent, PromptIntent::Recovered(_)) {
-                    return fail(Errc::Busy, "Wait for the current turn to finish before sending the recovered draft");
-                }
+                Errc::Busy.reject_if(matches!(&intent, PromptIntent::Recovered(_)),
+                    "Wait for the current turn to finish before sending the recovered draft")?;
                 line["priority"] = "next".into();
                 mapper.steer(prompt, uuid)?;
                 if let Err(error) = write(&line) {
@@ -1584,9 +1578,8 @@ impl HarnessSession for ClaudeSession {
 
     async fn start_mcp_auth(&self, server: &str) -> Result<Option<McpAuthChallenge>> {
         let status = self.mcp_auth_status().await?;
-        if !status.required.iter().any(|name| name == server) {
-            return fail(Errc::Rejected, "This MCP server is no longer reporting that it needs sign-in");
-        }
+        Errc::Rejected.reject_if(!status.required.iter().any(|name| name == server),
+            "This MCP server is no longer reporting that it needs sign-in")?;
         let result = self.mcp_control("mcp_authenticate", json!({"serverName": server, "liveReply": true}), "Claude could not start MCP sign-in").await?;
         match result["authUrl"].as_str() {
             Some(url) if web_url(url).is_some() => Ok(Some(McpAuthChallenge {
@@ -1600,9 +1593,7 @@ impl HarnessSession for ClaudeSession {
 
     async fn finish_mcp_auth(&self, server: &str, callback: &str) -> Result<()> {
         let has_result = web_url(callback).is_some_and(|url| url.query_pairs().any(|(name, value)| matches!(name.as_ref(), "code" | "error") && !value.is_empty()));
-        if !has_result {
-            return fail(Errc::Parse, "Paste the full redirect URL from the browser");
-        }
+        Errc::Parse.reject_if(!has_result, "Paste the full redirect URL from the browser")?;
         self.mcp_control("mcp_oauth_callback_url", json!({"serverName": server, "callbackUrl": callback}),
             "Claude could not complete MCP sign-in. Paste the redirect URL from this attempt or start again").await?;
         Ok(())
@@ -1625,16 +1616,14 @@ impl HarnessSession for ClaudeSession {
         let gate = self.shared.app_gate.clone().try_lock_owned().map_err(|_| omgui_util_api::error::err(Errc::Busy, "An MCP app tool is running"))?;
         let app = self.shared.apps.borrow().iter().find(|app| app.result == result).cloned()
             .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "This MCP app is no longer available"))?;
-        if self.state() != SessionState::Idle {
-            return fail(Errc::Busy, "Wait for Claude to finish before calling an MCP app tool");
-        }
+        Errc::Busy.reject_if(self.state() != SessionState::Idle,
+            "Wait for Claude to finish before calling an MCP app tool")?;
         let (capabilities, in_plan) = {
             let mapper = self.shared.mapper.locked();
             (mapper.app_capabilities(), mapper.in_plan())
         };
-        if !capabilities.direct_call || in_plan {
-            return fail(Errc::Rejected, "Claude cannot run MCP app tools in this session mode");
-        }
+        Errc::Rejected.reject_if(!capabilities.direct_call || in_plan,
+            "Claude cannot run MCP app tools in this session mode")?;
         let permissions = capabilities.check_permissions.then_some((&self.shared.app_permissions, view));
         let gate = Arc::new(gate);
         apps::call(&self.shared.writer, &app, tool, arguments, &self.shared.config.disabled_tools, permissions,
@@ -1650,9 +1639,8 @@ impl HarnessSession for ClaudeSession {
     }
 
     async fn set_model(&self, selection: ModelSelection) -> Result<()> {
-        if selection.role.is_some() {
-            return fail(Errc::Unsupported, "claude-code doesn't support model roles");
-        }
+        Errc::Unsupported.reject_if(selection.role.is_some(),
+            "claude-code doesn't support model roles")?;
         let _flags = self.flags.lock().await;
         self.control("set_model", json!({"model": selection.model})).await?;
         let preference = self.shared.mapped(|mapper| {
@@ -1770,9 +1758,8 @@ impl HarnessSession for ClaudeSession {
             let mapper = self.shared.mapper.locked();
             (mapper.native_id().and_then(|id| uuid::Uuid::parse_str(id).ok()), mapper.transcript_tool(id).map(str::to_owned), mapper.workflow_member(id))
         };
-        if member.is_none() && !workflow::safe_id(id) {
-            return fail(Errc::InvalidArgument, "Invalid Claude subagent id");
-        }
+        Errc::InvalidArgument.reject_if(member.is_none() && !workflow::safe_id(id),
+            "Invalid Claude subagent id")?;
         let dir = match session {
             Some(session) => super::resume::native_path(&self.shared.config, session, super::resume::Artifact::Subagents).await,
             None => None,
@@ -1810,9 +1797,8 @@ impl HarnessSession for ClaudeSession {
                     if mapper.subagent_tool(id) != execution.as_deref() { return Ok(false) }
                     (mapper.state(), mapper.subagent_status(id))
                 };
-                if state == SessionState::Closed {
-                    return fail(Errc::Closed, "Claude closed before confirming the task stop");
-                }
+                Errc::Closed.reject_if(state == SessionState::Closed,
+                    "Claude closed before confirming the task stop")?;
                 match status {
                     Some(JobStatus::Cancelled) => return Ok(true),
                     Some(JobStatus::Running) => {},
@@ -1830,9 +1816,8 @@ impl HarnessSession for ClaudeSession {
     async fn set_effort(&self, effort: String) -> Result<()> {
         let known = super::account::EFFORTS.contains(&effort.as_str())
             || self.models.iter().flatten().any(|model| model.efforts.contains(&effort));
-        if !known {
-            return fail(Errc::InvalidArgument, "Claude Code does not recognize this effort level");
-        }
+        Errc::InvalidArgument.reject_if(!known,
+            "Claude Code does not recognize this effort level")?;
         let _flags = self.flags.lock().await;
         self.apply_flags(json!({"effortLevel": effort})).await?;
         self.record_effort(Some(&effort), &self.settings().await)

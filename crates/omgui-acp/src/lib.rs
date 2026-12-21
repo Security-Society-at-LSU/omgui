@@ -61,9 +61,8 @@ impl omgui_engine::DelegationHooks for DelegatedAgent {
     }
 
     fn launch(&self, program: &Path, command: &mut Command, config: &SessionConfig) -> Result<()> {
-        if acp_agent(program) != Some(self.agent) {
-            return fail(Errc::Unsupported, "target_access_unsupported: only the OpenCode ACP agent can run delegated sessions");
-        }
+        Errc::Unsupported.reject_if(acp_agent(program) != Some(self.agent),
+            "target_access_unsupported: only the OpenCode ACP agent can run delegated sessions")?;
         (self.refuse_startup)(&config.cwd)?;
         (self.configure)(command, config)
     }

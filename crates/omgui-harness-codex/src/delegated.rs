@@ -30,9 +30,8 @@ impl Policy {
         }
         let preset = permission::preset(access);
         config.cwd = omgui_exec::paths::canonicalize(&config.cwd)?;
-        if config.cwd.to_str().is_none() {
-            return fail(Errc::InvalidArgument, "Delegated Codex requires a UTF-8 workspace path");
-        }
+        Errc::InvalidArgument.reject_if(config.cwd.to_str().is_none(),
+            "Delegated Codex requires a UTF-8 workspace path")?;
         launch_review(&config.cwd)?;
         let codex_home = std::env::var_os("CODEX_HOME").filter(|value| !value.is_empty()).map(PathBuf::from);
         if codex_home.as_ref().is_some_and(|dir| !dir.is_absolute() || dir.to_str().is_none()) {

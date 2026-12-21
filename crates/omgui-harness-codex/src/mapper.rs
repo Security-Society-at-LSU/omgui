@@ -190,19 +190,15 @@ impl Mapper {
     }
 
     pub fn steer_turn(&self, turn: NodeId) -> Result<&str> {
-        if self.ledger.state() == SessionState::Waiting {
-            return fail(Errc::Busy, "Answer the pending decision before steering the current turn.");
-        }
-        if !self.ledger.turn().is_some_and(|current| current.node == turn) {
-            return fail(Errc::Conflict, "The selected Codex turn has already ended.");
-        }
+        Errc::Busy.reject_if(self.ledger.state() == SessionState::Waiting,
+            "Answer the pending decision before steering the current turn.")?;
+        Errc::Conflict.reject_if(!self.ledger.turn().is_some_and(|current| current.node == turn),
+            "The selected Codex turn has already ended.")?;
         self.turn_id.as_deref().ok_or_else(|| omgui_util_api::error::err(Errc::Busy, "Codex has not acknowledged the previous prompt."))
     }
 
     pub fn begin_turn(&mut self, prompt: &Prompt, w: &DomWriter) -> Result<()> {
-        if self.ledger.turn().is_some() {
-            return fail(Errc::Busy, "a turn is already running");
-        }
+        Errc::Busy.reject_if(self.ledger.turn().is_some(), "a turn is already running")?;
         let node = self.ledger.begin(w, Some(prompt))?;
         self.opened(node, None, true, w)
     }

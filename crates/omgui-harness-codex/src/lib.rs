@@ -538,9 +538,8 @@ impl HarnessSession for CodexSession {
     }
 
     async fn answer(&self, decision: NodeId, answer: Answer) -> Result<()> {
-        if self.shared.approval.locked().lock_broken {
-            return fail(Errc::Closed, "the delegated Codex policy is no longer confirmed");
-        }
+        Errc::Closed.reject_if(self.shared.approval.locked().lock_broken,
+            "the delegated Codex policy is no longer confirmed")?;
         let reply = self.shared.mapped(|m, w| m.answer(decision, &answer, w))?;
         reply.map_or(Ok(()), |reply| self.shared.reply(reply))
     }

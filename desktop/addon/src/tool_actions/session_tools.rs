@@ -39,9 +39,8 @@ struct ToolScope {
 
 impl ToolScope {
     async fn check(self: Arc<Self>, ctx: &CallCtx) -> Result<()> {
-        if ctx.session_id != self.session {
-            return Err(omgui_util_api::error::err(Errc::PermissionDenied, "These tools belong to a different session."));
-        }
+        Errc::PermissionDenied.reject_if(ctx.session_id != self.session,
+            "These tools belong to a different session.")?;
         tokio::task::spawn_blocking(move || {
             let (current, _) = self.app.tool_settings(self.project.as_deref().unwrap_or_default())?;
             let binding = self.app.binding(&self.session);

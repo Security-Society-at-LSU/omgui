@@ -130,9 +130,8 @@ impl State {
         loop {
             let mut frame = read_frame(reader).await?;
             if frame.get("method").is_none() {
-                if frame["jsonrpc"] != "2.0" || frame["id"] != 0 {
-                    return fail(Errc::Protocol, "unexpected LSP initialize response");
-                }
+                Errc::Protocol.reject_if(frame["jsonrpc"] != "2.0" || frame["id"] != 0,
+                    "unexpected LSP initialize response")?;
                 if let Some(error) = frame.get("error") {
                     return fail(Errc::Rejected, format!("LSP initialize failed: {error}"));
                 }

@@ -327,9 +327,7 @@ impl ProfileStore {
         if slug == active_slug {
             return fail(Errc::Busy, format!("profile `{slug}` is active and can't be deleted"));
         }
-        if self.list().len() <= 1 {
-            return fail(Errc::Rejected, "refusing to delete the last profile");
-        }
+        Errc::Rejected.reject_if(self.list().len() <= 1, "refusing to delete the last profile")?;
         let dir = self.dir(slug);
         std::fs::remove_dir_all(&dir).with_context(|| dir.display())
     }

@@ -192,9 +192,7 @@ async fn register_mcp(client: &Client, servers: &[McpServerSpec]) -> Result<()> 
 
 fn resumed(dom: &Dom) -> Result<Mapper> {
     let mapper = Mapper::from_dom(dom)?;
-    if mapper.native_id().is_empty() {
-        return fail(Errc::Parse, "the session has no OpenCode native_id");
-    }
+    Errc::Parse.reject_if(mapper.native_id().is_empty(), "the session has no OpenCode native_id")?;
     Ok(mapper)
 }
 
@@ -511,9 +509,8 @@ impl HarnessSession for OpenCodeSession {
         if selection.role.is_some() {
             return Err(unsupported(HARNESS, "model roles"));
         }
-        if !selection.model.contains('/') {
-            return fail(Errc::InvalidArgument, "the model must be provider/model");
-        }
+        Errc::InvalidArgument.reject_if(!selection.model.contains('/'),
+            "the model must be provider/model")?;
         self.idle()?;
         self.inner.write(|mapper, w| mapper.set_model(w, &selection.model))
     }

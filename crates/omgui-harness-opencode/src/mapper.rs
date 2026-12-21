@@ -421,9 +421,7 @@ impl Mapper {
     }
 
     pub fn begin_turn(&mut self, w: &DomWriter, message_id: &str, prompt: &Prompt) -> Result<NodeId> {
-        if self.active().is_some() {
-            return fail(Errc::Busy, "a turn is already running");
-        }
+        Errc::Busy.reject_if(self.active().is_some(), "a turn is already running")?;
         let turn = self.insert_turn(w, Some(message_id), w.now())?;
         let mut attrs: Attrs = vec![(attr::ROLE, Role::User.into()), (attr::STATUS, MessageStatus::Done.into()), (X_MESSAGE, message_id.into())];
         attrs.extend((!prompt.by.is_empty()).then(|| (attr::BY, prompt.by.as_str().into())));

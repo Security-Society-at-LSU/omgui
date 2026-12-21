@@ -375,9 +375,8 @@ fn config_value<'a>(config: &'a Json, key: &str) -> Result<&'a Json> {
 }
 
 fn delegated_mode(access: AccessLevel, native: &str, app: Option<&str>) -> Result<&'static str> {
-    if [Some(native), app].contains(&Some("always-ask-cached")) {
-        return fail(Errc::Unsupported, "OMP can't cap cached approvals for this delegation; choose Always Ask or Write instead");
-    }
+    Errc::Unsupported.reject_if([Some(native), app].contains(&Some("always-ask-cached")),
+        "OMP can't cap cached approvals for this delegation; choose Always Ask or Write instead")?;
     if [Some(native), app].contains(&Some("always-ask")) || access == AccessLevel::Ask {
         Ok("always-ask")
     } else {
@@ -394,9 +393,8 @@ fn writable_policy(config: &Json, access: AccessLevel, session: &SessionConfig) 
         .ok_or_else(|| omgui_util_api::error::err(Errc::Unsupported, "OMP couldn't report per-tool approvals"))?;
     let patterns = config_value(config, "bash.patterns")?.as_array()
         .ok_or_else(|| omgui_util_api::error::err(Errc::Unsupported, "OMP couldn't report Bash approval patterns"))?;
-    if patterns.iter().any(|rule| is_allow(&rule["approval"])) {
-        return fail(Errc::Unsupported, "OMP can't cap Bash allow patterns without changing ordered restrictions; remove the allow rules to delegate Ask or Edits access");
-    }
+    Errc::Unsupported.reject_if(patterns.iter().any(|rule| is_allow(&rule["approval"])),
+        "OMP can't cap Bash allow patterns without changing ordered restrictions; remove the allow rules to delegate Ask or Edits access")?;
     let mut approvals = host_approvals(&session.host_tools, Some(inherited), &session.disabled_tools);
     approvals.extend(inherited.iter().filter(|(_, value)| is_allow(value)).map(|(name, _)| (name.clone(), Json::Null)));
     approvals.extend(session.disabled_tools.iter().map(|name| (name.clone(), json!("deny"))));
@@ -568,16 +566,13 @@ impl OmpAdapter {
         }
         let probe = || omgui_rpc::proc::session_command(config.executable.as_deref().unwrap_or(&self.config.executable), &config.cwd, &config.env);
         if config.sandbox_only {
-            if config.delegated_access.is_some() {
-                return fail(Errc::PermissionDenied, "a sandbox worker can't also be a delegated session");
-            }
-            if !config.mcp_servers.is_empty() {
-                return fail(Errc::PermissionDenied, "a sandbox worker can't load MCP servers");
-            }
+            Errc::PermissionDenied.reject_if(config.delegated_access.is_some(),
+                "a sandbox worker can't also be a delegated session")?;
+            Errc::PermissionDenied.reject_if(!config.mcp_servers.is_empty(),
+                "a sandbox worker can't load MCP servers")?;
             let help = access_probe(probe(), "--help", &[]).await?;
-            if !sandbox_support(&String::from_utf8_lossy(&help)) {
-                return fail(Errc::Unsupported, "OMP lacks the flags to run a sandbox-only session without native tools, extensions or MCP; update OMP");
-            }
+            Errc::Unsupported.reject_if(!sandbox_support(&String::from_utf8_lossy(&help)),
+                "OMP lacks the flags to run a sandbox-only session without native tools, extensions or MCP; update OMP")?;
         }
         let plan_tools = if config.app_plan {
             if config.sandbox_only || config.delegated_access.is_some() {
@@ -585,9 +580,8 @@ impl OmpAdapter {
             }
             let help = access_probe(probe(), "--help", &[]).await?;
             let help = String::from_utf8_lossy(&help);
-            if !sandbox_support(&help) {
-                return fail(Errc::Unsupported, "OMP can't launch a verified read-only plan session; update OMP");
-            }
+            Errc::Unsupported.reject_if(!sandbox_support(&help),
+                "OMP can't launch a verified read-only plan session; update OMP")?;
             let exact = no_tools_help(&help).is_some_and(|description| description.contains("only the built-in tools named in --tools"));
             Some(if exact { plan_read_tools(&config.disabled_tools) } else { Vec::new() })
         } else { None };
@@ -598,13 +592,11 @@ impl OmpAdapter {
         let policy_file = if config.app_plan || config.sandbox_only {
             Some(add_config(&mut options, &self.config.state_dir, &sandbox_policy(&config.host_tools))?)
         } else if let Some(access) = config.delegated_access {
-            if !config.mcp_servers.is_empty() {
-                return fail(Errc::Unsupported, "target_access_unsupported");
-            }
+            Errc::Unsupported.reject_if(!config.mcp_servers.is_empty(),
+                "target_access_unsupported")?;
             let source = config.delegation_source_cwd.as_deref();
-            if source.is_none() && access != AccessLevel::ReadOnly {
-                return fail(Errc::Unsupported, "OMP can't delegate writable access without the lead's original project folder");
-            }
+            Errc::Unsupported.reject_if(source.is_none() && access != AccessLevel::ReadOnly,
+                "OMP can't delegate writable access without the lead's original project folder")?;
             let relocated = source.filter(|source| *source != config.cwd.as_path());
             let read_only = access == AccessLevel::ReadOnly;
             let strict = matches!(access, AccessLevel::Ask | AccessLevel::Edits);
@@ -612,15 +604,12 @@ impl OmpAdapter {
             let help = String::from_utf8_lossy(&help);
             let no_tools = no_tools_help(&help);
             let supported = delegation_support(&help, no_tools.as_deref());
-            if read_only && supported & READ_ONLY == 0 {
-                return fail(Errc::Unsupported, "OMP can't disable native MCP, extensions and custom tools; update OMP to delegate Read Only access");
-            }
-            if access == AccessLevel::Full && supported & FULL == 0 {
-                return fail(Errc::Unsupported, "OMP lacks the yolo session approval override; update OMP to delegate Full access");
-            }
-            if strict && supported & CAPPED_WRITES == 0 {
-                return fail(Errc::Unsupported, "OMP lacks session approval overrides; update OMP to delegate Ask or Edits access");
-            }
+            Errc::Unsupported.reject_if(read_only && supported & READ_ONLY == 0,
+                "OMP can't disable native MCP, extensions and custom tools; update OMP to delegate Read Only access")?;
+            Errc::Unsupported.reject_if(access == AccessLevel::Full && supported & FULL == 0,
+                "OMP lacks the yolo session approval override; update OMP to delegate Full access")?;
+            Errc::Unsupported.reject_if(strict && supported & CAPPED_WRITES == 0,
+                "OMP lacks session approval overrides; update OMP to delegate Ask or Edits access")?;
             let exact_reads = read_only && no_tools.is_some_and(|description| description.contains("only the built-in tools named in --tools"));
             let settings = if strict || relocated.is_some() || exact_reads || read_only && !config.host_tools.is_empty() {
                 Some(effective_config(probe()).await?)
@@ -632,9 +621,8 @@ impl OmpAdapter {
             } else {
                 source.is_some()
             };
-            if !same_policy && !read_only {
-                return fail(Errc::Unsupported, "OMP can't preserve the lead's settings for tool access in this checkout; delegate in the shared project folder");
-            }
+            Errc::Unsupported.reject_if(!same_policy && !read_only,
+                "OMP can't preserve the lead's settings for tool access in this checkout; delegate in the shared project folder")?;
             match access {
                 AccessLevel::ReadOnly => {
                     if same_policy && exact_reads && settings.as_ref().is_some_and(Json::is_object) {
@@ -1564,9 +1552,8 @@ impl HarnessSession for OmpSession {
     }
 
     async fn shell(&self, command: String, exclude_from_context: bool) -> Result<()> {
-        if self.plan_only {
-            return fail(Errc::PermissionDenied, "Plan mode blocks shell commands until a plan is approved");
-        }
+        Errc::PermissionDenied.reject_if(self.plan_only,
+            "Plan mode blocks shell commands until a plan is approved")?;
         let lease = self.shared.shell.clone().read_owned().await;
         self.open()?;
         if exclude_from_context && self.client.ready().supports_bash_exclude_from_context != Some(true) {
@@ -1574,9 +1561,8 @@ impl HarnessSession for OmpSession {
         }
         let (node, reply) = {
             let mut active = self.shared.active_shell.locked();
-            if *active != ShellState::Idle {
-                return fail(Errc::Busy, "an omp shell command is already running");
-            }
+            Errc::Busy.reject_if(*active != ShellState::Idle,
+                "an omp shell command is already running")?;
             let writer = DomWriter::new(&*self.shared.sink);
             let session = self.shared.mapper.locked().session();
             let node = writer.insert(session, ElementKind::Job, [(attr::KIND, Value::from(JobKind::Shell)), (attr::STATUS, JobStatus::Running.into()), (attr::COMMAND, command.as_str().into())], "")?;
@@ -1629,9 +1615,7 @@ impl HarnessSession for OmpSession {
 
     async fn message_subagent(&self, id: &str, text: String) -> Result<()> {
         self.open()?;
-        if text.trim().is_empty() {
-            return fail(Errc::InvalidArgument, "empty message");
-        }
+        Errc::InvalidArgument.reject_if(text.trim().is_empty(), "empty message")?;
         let error = match self.client.request::<Json>(Command::SteerSubagent { subagent_id: id.into(), message: text }).await {
             Ok(data) if data["success"] == false => data["error"].as_str().unwrap_or("steer_subagent failed").to_owned(),
             Ok(_) => return Ok(()),

@@ -12,7 +12,7 @@ use omgui_harness_api::LspBroker;
 use omgui_harness_runtime::SessionConfig;
 use omgui_core_api::attr;
 use omgui_mcp::lsp::{Launch, LspConnection, LspMuxStrategy, OmpLspMux};
-use omgui_util_api::error::{Errc, Error, Result, fail};
+use omgui_util_api::error::{Errc, Error, Result};
 use omgui_workload::{PressureState, broker::{Lease, Pool}, pressure_status};
 use omgui_exec::paths::canonicalize;
 use omgui_util_api::LockExt;
@@ -262,9 +262,8 @@ impl LanguageServers {
     fn key(&self, client: &Client, params: Value) -> Result<Arc<Key>> {
         client.authorize()?;
         let launch = self.mux.launch(&client.root, &client.env, params)?;
-        if self.sha256.is_some() && launch.root != client.root {
-            return fail(Errc::PermissionDenied, "Rust sharing requires the exact reviewed workspace root");
-        }
+        Errc::PermissionDenied.reject_if(self.sha256.is_some() && launch.root != client.root,
+            "Rust sharing requires the exact reviewed workspace root")?;
         Ok(Arc::new(Key { launch, project: client.project.clone() }))
     }
 
@@ -300,12 +299,9 @@ fn admit() -> Result<()> {
 }
 
 fn check_budget(hold: bool, tasks: Option<omgui_workload::TaskBudget>) -> Result<()> {
-    if hold {
-        return fail(Errc::Busy, "Memory pressure is high; retry after recovery");
-    }
-    if tasks.is_some_and(|b| b.limit.saturating_sub(b.current) < 64) {
-        return fail(Errc::Busy, "Not enough task headroom for a language server");
-    }
+    Errc::Busy.reject_if(hold, "Memory pressure is high; retry after recovery")?;
+    Errc::Busy.reject_if(tasks.is_some_and(|b| b.limit.saturating_sub(b.current) < 64),
+        "Not enough task headroom for a language server")?;
     Ok(())
 }
 

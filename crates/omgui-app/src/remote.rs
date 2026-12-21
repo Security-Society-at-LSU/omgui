@@ -132,9 +132,8 @@ impl Application {
         }).await.map_err(omgui_task::join_error)??;
         let generation = {
             let mut bindings = self.0.remote.bindings.locked();
-            if bindings.events.is_some() {
-                return Err(omgui_util_api::error::err(Errc::AlreadyExists, "a peer node is already attached"));
-            }
+            Errc::AlreadyExists.reject_if(bindings.events.is_some(),
+                "a peer node is already attached")?;
             let events = node.events();
             bindings.events = Some(OwnedTask::new(tokio::spawn(accept_peer_requests(Arc::downgrade(&self.0), events))));
             self.peer_slot().set(Some(node.clone()));

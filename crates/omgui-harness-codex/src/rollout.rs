@@ -97,9 +97,7 @@ pub(super) fn import(reader: impl BufRead, sink: &dyn PatchSink, node: &str) -> 
             importer.line(index, &line)?;
         }
     }
-    if importer.session.is_none() {
-        return fail(Errc::Parse, "the rollout has no session_meta line");
-    }
+    Errc::Parse.reject_if(importer.session.is_none(), "the rollout has no session_meta line")?;
     importer.close_turn(TurnStatus::Cancelled)
 }
 

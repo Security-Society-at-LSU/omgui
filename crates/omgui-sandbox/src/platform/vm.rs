@@ -69,9 +69,8 @@ pub(crate) async fn firecracker(m: Machine, spec: SandboxSpec) -> Result<Sandbox
         firecracker_reply(connection, path).await
     }
 
-    if spec.options.network == Some(true) {
-        return fail(Errc::Unsupported, "firecracker: network access requires a configured guest TAP device");
-    }
+    Errc::Unsupported.reject_if(spec.options.network == Some(true),
+        "firecracker: network access requires a configured guest TAP device")?;
     let (Some(kernel), Some(image)) = (m.config.firecracker_kernel, m.config.firecracker_rootfs) else {
         return fail(Errc::InvalidArgument, "firecracker: set a guest kernel and a rootfs");
     };

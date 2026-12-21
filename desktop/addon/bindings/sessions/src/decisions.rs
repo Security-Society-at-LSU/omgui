@@ -130,9 +130,8 @@ impl<'a> Pending<'a> {
                 _ => return Err(invalid("Enter a single answer or select available question options")),
             },
             DecisionKind::Plan if self.is_editor() => {
-                if values.len() > 1 {
-                    return Err(invalid("Submit a single text value or cancel the editor"));
-                }
+                omgui_napi::invalid_if(values.len() > 1,
+                    "Submit a single text value or cancel the editor")?;
             }
             DecisionKind::Approval | DecisionKind::Plan => {
                 if !matches!(values.as_slice(), [v] if self.choices().any(|c| c.0 == v.as_str())) {
@@ -268,9 +267,7 @@ fn validate_form(schema: Option<&str>, submission: &str) -> Result<String> {
             return Err(invalid(format!("Invalid value for form field '{}'", field.name)));
         }
     }
-    if known != object.len() {
-        return Err(invalid("The form answer contains an undeclared field"));
-    }
+    omgui_napi::invalid_if(known != object.len(), "The form answer contains an undeclared field")?;
     Ok(Value::Object(object).to_string())
 }
 

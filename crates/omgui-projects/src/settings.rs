@@ -208,9 +208,8 @@ impl FileSettingsStore {
         }
         let targets = [self.file(to, SETTINGS), self.file(to, NOTES)];
         for path in &targets {
-            if path.file_name().unwrap().len() > 255 {
-                return Err(omgui_util_api::error::err(Errc::InvalidArgument, "Invalid project name: it is too long"));
-            }
+            Errc::InvalidArgument.reject_if(path.file_name().unwrap().len() > 255,
+                "Invalid project name: it is too long")?;
             if exists(path)? {
                 return Err(at(path, Errc::AlreadyExists, format_args!("a project named {to} already exists")));
             }

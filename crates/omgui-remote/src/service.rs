@@ -284,9 +284,7 @@ impl RemoteService {
     async fn bash_inner(&self, session_id: &str, args: &BashArgs, command: &str, cancel: &CancellationToken) -> Result<ExecOutput> {
         let host = self.host(&args.host)?;
         host.entry.check_action(Action::Command)?;
-        if args.command.trim().is_empty() {
-            return fail(Errc::InvalidArgument, "command is empty");
-        }
+        Errc::InvalidArgument.reject_if(args.command.trim().is_empty(), "command is empty")?;
         if let Some(cwd) = args.cwd.as_deref() {
             host.entry.check_path(&normalize(cwd)?)?;
         }

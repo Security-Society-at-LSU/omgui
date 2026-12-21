@@ -78,9 +78,8 @@ async fn fork(resumed: &Resumed) -> Result<Vec<Value>> {
     resumed.rpc.request::<CancellationResult>(Command::Fork { entry_id: None }).await.context("fork")?;
     let state = resumed.rpc.request::<SessionState>(Command::GetState).await.context("get_state")?;
     let file = state.session_file.ok_or_else(|| protocol("get_state after fork has no sessionFile"))?;
-    if Path::new(&file) == resumed.file {
-        return fail(Errc::Protocol, "fork did not switch to a new session file");
-    }
+    Errc::Protocol.reject_if(Path::new(&file) == resumed.file,
+        "fork did not switch to a new session file")?;
     parse_lines(&std::fs::read_to_string(&file).with_context(|| format!("reading forked {file}"))?)
 }
 

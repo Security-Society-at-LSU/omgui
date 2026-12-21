@@ -115,9 +115,8 @@ impl Client {
     async fn login(&self, provider_id: &str, ui: UnboundedSender<wire::UiRequest>) -> Result<()> {
         {
             let mut slot = self.login.locked();
-            if slot.as_ref().is_some_and(|running| !running.is_closed()) {
-                return fail(Errc::Rejected, "omp login failed: another login is already running");
-            }
+            Errc::Rejected.reject_if(slot.as_ref().is_some_and(|running| !running.is_closed()),
+                "omp login failed: another login is already running")?;
             *slot = Some(ui);
         }
         let result = self.request::<Json>(Command::Login { provider_id: provider_id.to_owned() }).await;

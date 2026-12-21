@@ -242,9 +242,7 @@ async fn cancellable_call<T: DeserializeOwned>(
     params: &Value,
     cancel: &CancellationToken,
 ) -> Result<T> {
-    if cancel.is_cancelled() {
-        return Err(omgui_util_api::error::err(Errc::Cancelled, "SSH operation was cancelled"));
-    }
+    Errc::Cancelled.reject_if(cancel.is_cancelled(), "SSH operation was cancelled")?;
     let mut run = std::pin::pin!(client.call(method, params));
     let stop = async {
         cancel.cancelled().await;

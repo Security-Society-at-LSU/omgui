@@ -122,18 +122,14 @@ fn compaction_prompt(history: &str, instructions: Option<&str>) -> String {
 
 pub async fn compact(adapter: &dyn Adapter, library: &Library, summarize: &Summarize, request: Compaction<'_>) -> Result<Option<Box<dyn HarnessSession>>> {
     let Compaction { running, source, source_sink, next, smol_model, instructions } = request;
-    if running.state() != SessionState::Idle {
-        return fail(Errc::Busy, "session is not idle");
-    }
+    Errc::Busy.reject_if(running.state() != SessionState::Idle, "session is not idle")?;
     if adapter.capabilities().has(Feature::Compaction) {
         running.compact(instructions.map(str::to_owned)).await?;
         return Ok(None);
     }
     let summary = summarize(String::new(), compaction_prompt(&translated_history(source)?, instructions)).await?;
     let summary = summary.trim();
-    if summary.is_empty() {
-        return fail(Errc::Protocol, "the model returned an empty summary");
-    }
+    Errc::Protocol.reject_if(summary.is_empty(), "the model returned an empty summary")?;
     let session = source.root().ok_or_else(no_session)?;
     let covers = source.children_of_kind(session.id, ElementKind::Turn).map(|turn| Value::from(turn.id)).collect();
     let attrs = [(attr::COVERS, Value::List(covers)), (attr::MODEL, Value::from(smol_model)), (attr::CREATED, Value::Int(omgui_util_api::time::now_ms()))];

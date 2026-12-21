@@ -217,9 +217,8 @@ impl Boards {
         self.change(root, |dom, board| {
             require_member(dom, board, by)?;
             let (node, post) = require_item(dom, id)?;
-            if by != field(node, attr::BY) {
-                return fail(Errc::PermissionDenied, "Edit only posts or replies you authored.");
-            }
+            Errc::PermissionDenied.reject_if(by != field(node, attr::BY),
+                "Edit only posts or replies you authored.")?;
             let mut drafts = Vec::new();
             if let Some(title) = title {
                 if node.kind == K::Reply { return fail(Errc::InvalidArgument, "Edit the reply content without supplying a title."); }
@@ -246,9 +245,8 @@ impl Boards {
         self.change(root, |dom, board| {
             require_member(dom, board, by)?;
             let (node, post) = require_item(dom, id)?;
-            if by != USER && by != field(node, attr::BY) {
-                return fail(Errc::PermissionDenied, "Delete only posts or replies you authored, or ask the user to delete them.");
-            }
+            Errc::PermissionDenied.reject_if(by != USER && by != field(node, attr::BY),
+                "Delete only posts or replies you authored, or ask the user to delete them.")?;
             Ok(Change::one((), Draft::remove(node.id), Event::Deleted { root: root.into(), post: field(post, attr::ID).to_owned(),
                 reply: (node.kind == K::Reply).then(|| id.to_owned()) }))
         })
@@ -562,9 +560,8 @@ fn set_changed(drafts: &mut Vec<Draft>, node: &Node, name: &str, value: &str) {
 fn list(names: &[String]) -> Value { Value::List(names.iter().map(|name| Value::from(name.as_str())).collect()) }
 
 fn validate_label(label: &str) -> Result<()> {
-    if label.is_empty() || !label.bytes().all(label_byte) {
-        return fail(Errc::InvalidArgument, "Choose an @label using letters, digits, dots, underscores, slashes, brackets, @, or hyphens.");
-    }
+    Errc::InvalidArgument.reject_if(label.is_empty() || !label.bytes().all(label_byte),
+        "Choose an @label using letters, digits, dots, underscores, slashes, brackets, @, or hyphens.")?;
     Ok(())
 }
 

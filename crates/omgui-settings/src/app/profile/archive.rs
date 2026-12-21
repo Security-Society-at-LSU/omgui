@@ -145,9 +145,8 @@ pub(super) fn export(store: &ProfileStore, slug: &str, profile: &Profile, dest: 
     let out = tempfile::NamedTempFile::new_in(parent).with_context(|| parent.display())?;
 
     let bytes = ProfileStore::encode(profile)?.into_bytes();
-    if bytes.len() as u64 > MAX_BYTES {
-        return fail(Errc::Rejected, "profile.toml exceeds the portable archive size limit");
-    }
+    Errc::Rejected.reject_if(bytes.len() as u64 > MAX_BYTES,
+        "profile.toml exceeds the portable archive size limit")?;
 
     let mut bundle = Bundle {
         zip: zip::ZipWriter::new(out), slots: MAX_ENTRIES, remaining: MAX_BYTES, bytes, notices: Vec::new(),
