@@ -31,8 +31,7 @@ pub(super) fn read(app: &Runtime, owner: &str, session: &str) -> RpcResult {
 }
 
 fn agent(definition: &AgentDefinition) -> Value {
-    let model = definition.model();
-    let model = model.as_ref().and_then(|spec| spec.entries().first());
+    let model = definition.model().and_then(|models| models.into_iter().next());
     json!({"body":definition.body(),"model":model,"effort":definition.thinking_level().filter(|s| *s != "inherit")})
 }
 
