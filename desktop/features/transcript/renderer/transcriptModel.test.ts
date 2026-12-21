@@ -380,6 +380,28 @@ test('the chat receives appends without invalidating controls until layout or ac
   assert.equal(store.getSnapshot().data!.messages[0].text, 'final');
 });
 
+test('early replay and the next frame keep same-ID roles separate ahead of queued input', async () => {
+  const {store, reads, flushFrame, pendingFrames} = transcripts();
+  const queued = {role: 'queued', id: 'later', text: 'next'};
+  const initial = transcript('A');
+  initial.messages.push(queued);
+  store.select('a');
+  push(store, append('live', 0, 'B'), append('live', 1, 'X', 'reply', 'reasoning'), append('live', 2, 'Y', 'reply', 'reasoning'));
+  reads[0].resolve({...initial, stream: 'live'});
+  await Promise.resolve();
+  const replay = store.getSnapshot().data!;
+  assert.deepEqual(replay.messages.map(row => row.text), ['AB', 'XY', 'next']);
+  assert.equal(pendingFrames.size, 0);
+  push(store, append('live', 3, 'Z', 'reply', 'reasoning'), append('live', 4, 'C'));
+  flushFrame();
+  const {messages, composerActivity} = store.getSnapshot().data!;
+  assert.deepEqual(messages.map(row => row.text), ['ABC', 'XYZ', 'next']);
+  assert.equal(messages[2], queued);
+  assert.equal(composerActivity, replay.composerActivity);
+  assert.equal(replay.messages[1].text, 'XY');
+  assert.equal(initial.messages[0].text, 'A');
+});
+
 test('snapshot reconciliation uses only its own early deltas and accepts a new cursor even when the projection is unchanged', async () => {
   const {store, reads, shown, flushFrame} = transcripts();
   store.select('a');

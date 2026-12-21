@@ -57,115 +57,96 @@ function openTurn(row: ActivityRow) {
   return row.status === 'running' || row.status === 'waiting';
 }
 
-type Usage = NonNullable<ActivityRow['usage']>;
-const emptyTokens: TokenMetrics = {
-  tokens: unreported, inputTokens: unreported, outputTokens: unreported, cacheReadTokens: unreported, cacheWriteTokens: unreported,
-};
-
-interface UsageTotals {
-  units: number;
-  counts: Partial<Record<TokenField, {value: number; complete: number}>>;
-}
-
-function usageTotals(): UsageTotals { return {units: 0, counts: {}}; }
-
-function addCounter(total: UsageTotals, field: TokenField, value: number, complete: boolean) {
-  const count = total.counts[field] ??= {value: 0, complete: 0};
-  count.value += value;
-  if (complete) count.complete++;
-}
-
-function addReading(total: UsageTotals, usage: Usage | undefined) {
-  total.units++;
-  if (!usage) return;
-  for (const {field} of tokenFields) {
-    const value = usage[field];
-    if (value !== undefined) addCounter(total, field, value, true);
-  }
-}
-
-function tokenMetrics(total: UsageTotals | undefined): TokenMetrics {
-  if (!total) return emptyTokens;
-  const result = {...emptyTokens};
-  for (const {field, key} of tokenFields) {
-    const count = total.counts[field];
-    if (!count) continue;
-    const complete = count.complete === total.units;
-    result[key] = complete ? recorded(count.value) : {coverage: 'partial', value: count.value};
-  }
-  return result;
-}
-
-const scopeCounters = ['steps', 'timedSteps', 'stepMs', 'calls', 'callOutcomes', 'failures', 'compactions'] as const;
-
-type Scope = Record<(typeof scopeCounters)[number], number> & {
-  turn?: ActivityRow;
-  usage?: UsageTotals;
-  groups?: Map<string, ActivityRow>;
-};
-
-function scope(turn?: ActivityRow): Scope {
-  return {turn, steps: 0, timedSteps: 0, stepMs: 0, calls: 0, callOutcomes: 0, failures: 0, compactions: 0};
-}
-
-function countStep(scope: Scope, row: ActivityRow) {
-  scope.steps++;
-  const elapsed = row.durationMs ?? (interval(row) ? row.ended - row.started : undefined);
-  if (elapsed !== undefined) {
-    scope.timedSteps++;
-    scope.stepMs += elapsed;
-  }
-}
-
-function countCall(scope: Scope, status: ActivityRow['status']) {
-  scope.calls++;
-  if (status === 'error') scope.failures++;
-  if (status === 'done' || status === 'error' || status === 'cancelled') scope.callOutcomes++;
-}
-
-function recordModel(scope: Scope, row: ActivityRow) {
-  if (scope.turn?.usage) return;
-  if (row.usageGroup === undefined) {
-    addReading(scope.usage ??= usageTotals(), row.usage);
-    return;
-  }
-  const groups = scope.groups ??= new Map();
-  const previous = groups.get(row.usageGroup);
-  if (previous && !row.usage) return;
-  if (previous?.usage && row.usage) {
-    if (previous.usage.mode !== row.usage.mode && row.usage.mode !== 'cumulative') return;
-    if (previous.usage.mode === row.usage.mode && compareActivityIds(row.id, previous.id) <= 0) return;
-  }
-  groups.set(row.usageGroup, row);
-}
-
-function accumulateUsage(scope: Scope, session: UsageTotals) {
-  for (const row of scope.groups?.values() ?? []) addReading(scope.usage ??= usageTotals(), row.usage);
-  if (scope.turn?.usage) addReading(scope.usage ??= usageTotals(), scope.turn.usage);
-  if (scope.usage && scope.turn && openTurn(scope.turn)) scope.usage.units++;
-  if (scope.turn || scope.usage) session.units++;
-  scope.groups = undefined;
-  if (!scope.usage) return;
-  for (const {field} of tokenFields) {
-    const count = scope.usage.counts[field];
-    if (count) addCounter(session, field, count.value, count.complete === scope.usage.units);
-  }
-}
-
 const harnessAccounting: Partial<Record<string, {comparableTokens?: true}>> = {
   omp: {comparableTokens: true}, 'claude-code': {comparableTokens: true}, codex: {comparableTokens: true},
   omp2: {}, opencode: {},
 };
 
-function scopeMetrics(scope: Scope, harness: string, turns: number, wallMs: ActivityMetric, tokens: TokenMetrics): ActivityMetrics {
-  const calls = scope.calls || Object.hasOwn(harnessAccounting, harness) ? recorded(scope.calls) : unreported;
-  return {
-    ...tokens, wallMs,
-    stepMs: covered(scope.stepMs, scope.timedSteps, scope.steps),
-    turns: recorded(turns), calls,
-    failures: scope.calls ? covered(scope.failures, scope.callOutcomes, scope.calls) : calls,
-    compactions: scope.compactions ? recorded(scope.compactions) : unreported,
-  };
+class Totals {
+  steps = 0;
+  timedSteps = 0;
+  stepMs = 0;
+  calls = 0;
+  outcomes = 0;
+  failures = 0;
+  compactions = 0;
+  readings = 0;
+  usage?: Partial<Record<TokenField, {value: number; reported: number}>>;
+  groups?: Map<string, ActivityRow>;
+
+  constructor(readonly turn?: ActivityRow, readonly session?: Totals) {}
+
+  count(row: ActivityRow) {
+    this.session?.count(row);
+    if (row.kind === 'compaction') {
+      this.compactions++;
+      return;
+    }
+    this.steps++;
+    const elapsed = row.durationMs ?? (interval(row) ? row.ended - row.started : undefined);
+    if (elapsed !== undefined) {
+      this.timedSteps++;
+      this.stepMs += elapsed;
+    }
+    if (row.kind !== 'call') return;
+    this.calls++;
+    if (row.status === 'error') this.failures++;
+    if (row.status === 'done' || row.status === 'error' || row.status === 'cancelled') this.outcomes++;
+  }
+
+  read(usage: ActivityRow['usage']) {
+    this.session?.read(usage);
+    this.readings++;
+    if (!usage) return;
+    this.usage ??= {};
+    for (const {field} of tokenFields) {
+      const value = usage[field];
+      if (value === undefined) continue;
+      const total = this.usage[field] ??= {value: 0, reported: 0};
+      total.value += value;
+      total.reported++;
+    }
+  }
+
+  model(row: ActivityRow) {
+    if (this.turn?.usage) return;
+    if (row.usageGroup === undefined) return this.read(row.usage);
+    const groups = this.groups ??= new Map<string, ActivityRow>();
+    const previous = groups.get(row.usageGroup);
+    if (previous?.usage) {
+      if (!row.usage) return;
+      const preferred = row.usage.mode === previous.usage.mode
+        ? compareActivityIds(row.id, previous.id) > 0
+        : row.usage.mode === 'cumulative';
+      if (!preferred) return;
+    }
+    groups.set(row.usageGroup, row);
+  }
+
+  finish() {
+    if (this.groups) {
+      for (const row of this.groups.values()) this.read(row.usage);
+      this.groups = undefined;
+    }
+    if (this.turn?.usage) this.read(this.turn.usage);
+    if (this.turn && (!this.readings || openTurn(this.turn))) this.read(undefined);
+  }
+
+  metrics(harness: string, turns: number, wallMs: ActivityMetric): ActivityMetrics {
+    const calls = this.calls || Object.hasOwn(harnessAccounting, harness) ? recorded(this.calls) : unreported;
+    const tokens = {} as TokenMetrics;
+    for (const {field, key} of tokenFields) {
+      const total = this.usage?.[field];
+      tokens[key] = total ? covered(total.value, total.reported, this.readings) : unreported;
+    }
+    return {
+      ...tokens, wallMs,
+      stepMs: covered(this.stepMs, this.timedSteps, this.steps),
+      turns: recorded(turns), calls,
+      failures: this.calls ? covered(this.failures, this.outcomes, this.calls) : calls,
+      compactions: this.compactions ? recorded(this.compactions) : unreported,
+    };
+  }
 }
 
 export function summarizeActivity(rows: readonly ActivityRow[], harness: string): ActivitySummary {
@@ -175,23 +156,17 @@ export function summarizeActivity(rows: readonly ActivityRow[], harness: string)
     return jobs !== undefined && ((row.parent !== undefined && jobs.has(row.parent)) || row.ancestors.some(jobs.has, jobs));
   }
 
-  const scopes = new Map<string, Scope>();
-  for (const row of rows) if (row.kind === 'turn' && !child(row)) scopes.set(row.id, scope(row));
-  const unattached = scope();
+  const session = new Totals();
+  const scopes = new Map<string, Totals>();
+  for (const row of rows) if (row.kind === 'turn' && !child(row)) scopes.set(row.id, new Totals(row, session));
   for (const row of rows) {
     if ((row.kind !== 'model' && row.kind !== 'call' && row.kind !== 'compaction') || child(row)) continue;
-    const target = (row.turn === undefined ? undefined : scopes.get(row.turn)) ?? unattached;
-    if (row.kind === 'compaction') {
-      target.compactions++;
-    } else {
-      countStep(target, row);
-      if (row.kind === 'model') recordModel(target, row);
-      else countCall(target, row.status);
-    }
+    const target = (row.turn === undefined ? undefined : scopes.get(row.turn)) ?? session;
+    target.count(row);
+    if (row.kind === 'model') target.model(row);
   }
 
-  const sessionUsage = usageTotals();
-  accumulateUsage(unattached, sessionUsage);
+  session.finish();
   let first = Infinity;
   let last = -Infinity;
   let timedTurns = 0;
@@ -202,8 +177,7 @@ export function summarizeActivity(rows: readonly ActivityRow[], harness: string)
       last = Math.max(last, row.ended);
       timedTurns++;
     }
-    accumulateUsage(group, sessionUsage);
-    for (const counter of scopeCounters) unattached[counter] += group[counter];
+    group.finish();
   }
   function get(id: string) {
     const group = scopes.get(id);
@@ -211,11 +185,11 @@ export function summarizeActivity(rows: readonly ActivityRow[], harness: string)
     const row = group.turn!;
     const wallMs: ActivityMetric = openTurn(row) ? unreported : interval(row) ? recorded(row.ended - row.started)
       : row.durationMs === undefined ? unreported : {coverage: 'partial', value: row.durationMs};
-    return scopeMetrics(group, harness, 1, wallMs, tokenMetrics(group.usage));
+    return group.metrics(harness, 1, wallMs);
   }
   return {
     harness, turns: {get},
-    session: scopeMetrics(unattached, harness, scopes.size, covered(last - first, timedTurns, scopes.size), tokenMetrics(sessionUsage)),
+    session: session.metrics(harness, scopes.size, covered(last - first, timedTurns, scopes.size)),
   };
 }
 

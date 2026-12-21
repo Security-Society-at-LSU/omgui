@@ -4,7 +4,8 @@ import {setImmediate} from 'node:timers/promises';
 import {parseTimelineUpdate} from '../shared/sessionTimeline';
 import type {ActivityRow, TimelineUpdate} from '../shared/api';
 import type {StateChange} from '../../../ui/sessionFeed';
-import {applyTimelineUpdate, createTimelineSessions, type TimelineView} from './useSessionTimeline';
+import type {Load, Subscribe} from './sessionReaders';
+import {applyTimelineUpdate, createTimelineSessions, readTimeline, type TimelineView} from './useSessionTimeline';
 
 const turn: ActivityRow = {id: '2', kind: 'turn', ancestors: [], label: 'Turn'};
 const call: ActivityRow = {id: '9', kind: 'call', turn: '2', ancestors: ['2'], label: 'Read', status: 'running'};
@@ -12,10 +13,37 @@ const job: ActivityRow = {id: '10', kind: 'job', turn: '2', parent: '9', ancesto
 const compaction: ActivityRow = {id: '12', kind: 'compaction', chat: '12', ancestors: [], label: 'Compaction', covers: ['2']};
 const update: TimelineUpdate = {revision: '20', rows: [], removed: [], reset: false, harness: 'omp', live: true};
 
+function timelineWatcher(subscribe: Subscribe, load: Load<TimelineUpdate>) {
+  const sessions = createTimelineSessions(subscribe);
+  return (id: string, listener: (view: TimelineView) => void) => {
+    const close = sessions.watch(id, id, load, {
+      scope: 'selected',
+      receive: ({snapshot, error}) => listener(snapshot ?? {error}),
+    });
+    return {close, refresh: () => sessions.refresh(id)};
+  };
+}
+
+test('the timeline client forwards the selected session and its last applied revision', async t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const sessionTimeline = t.mock.fn(async (_id: string, _revision: string | null) => update);
+  Object.defineProperty(globalThis, 'window', {configurable: true, value: {omgui: {sessionTimeline}}});
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'window', previous);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  const tile = timelineWatcher(() => () => {}, readTimeline)('selected', () => {});
+  t.after(tile.close);
+  await setImmediate();
+  tile.refresh();
+  await setImmediate();
+  assert.deepEqual(sessionTimeline.mock.calls.map(call => call.arguments), [['selected', null], ['selected', update.revision]]);
+});
+
 function watchReadTimes() {
   let notify!: (change: StateChange) => void;
   const reads: number[] = [];
-  const watch = createTimelineSessions(listener => {
+  const watch = timelineWatcher(listener => {
     notify = listener;
     return () => {};
   }, async () => {
@@ -68,6 +96,15 @@ test('timeline reads serialize changes during slow requests and discard cancelle
   await setImmediate();
   t.mock.timers.tick(100);
   assert.deepEqual(reads, [100, 200, 300]);
+  const active = open();
+  active.refresh();
+  change();
+  await setImmediate();
+  t.mock.timers.tick(79);
+  assert.deepEqual(reads, [100, 200, 300, 400]);
+  t.mock.timers.tick(1);
+  assert.deepEqual(reads, [100, 200, 300, 400, 480]);
+  active.close();
 });
 
 test('projection patches update one canonical row and do not duplicate replayed entries', () => {
@@ -97,7 +134,7 @@ test('timeline IPC preserves large IDs and zero readings but rejects invalid row
 test('duplicate timelines share a cursor and projections until the last visible tile closes', async () => {
   let subscriptions = 0;
   const cursors: (string | null)[] = [];
-  const watch = createTimelineSessions((_listener, id) => {
+  const watch = timelineWatcher((_listener, id) => {
     assert.equal(id, 'a');
     subscriptions++;
     return () => { subscriptions--; };
@@ -140,7 +177,7 @@ test('duplicate timelines share a cursor and projections until the last visible 
 test('removing a session discards a slow timeline read and resets the shared cursor', async () => {
   let notify!: (change: StateChange) => void;
   const cursors: (string | null)[] = [];
-  const watch = createTimelineSessions(listener => {
+  const watch = timelineWatcher(listener => {
     notify = listener;
     return () => {};
   }, async (_, revision) => {
@@ -163,7 +200,7 @@ test('removing a session discards a slow timeline read and resets the shared cur
 
 test('timeline retries from scratch after a failed incremental read', async () => {
   const cursors: (string | null)[] = [];
-  const watch = createTimelineSessions(() => () => {}, async (_, revision) => {
+  const watch = timelineWatcher(() => () => {}, async (_, revision) => {
     cursors.push(revision);
     if (revision) throw new Error('offline');
     return {...update, rows: [turn]};

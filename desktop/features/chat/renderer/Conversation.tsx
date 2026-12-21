@@ -1,7 +1,7 @@
 import type {MobileActions} from '../../navigation/renderer/api';
 import {useSlots} from './slots';
 import {errorMessage} from '../../../app/shared/errorMessage';
-import {createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject} from 'react';
+import {createContext, createRef, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject} from 'react';
 import {createPortal} from 'react-dom';
 import {
   Button, ChatLayout, ChatMessageList, HStack, Heading, Icon,
@@ -97,16 +97,13 @@ function ReadError({message, retry}: {message: string; retry: () => void}) {
 }
 
 const followThreshold = 10;
-
-function isNearBottom(scroller: HTMLElement) {
-  return scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= followThreshold;
-}
-
 const messagePageSize = 32;
 type ReadingPosition = {first: number; top: number};
 type HistoryInput = 'page' | 'all' | 'home' | number;
-type PrependAnchor = 'top' | 'bottom' | {bottomOffset: number; row: Element | null; top: number};
-type ScrollRestore = {input?: HistoryInput; gesture?: boolean};
+
+function bottom(scroller: HTMLElement) {
+  return scroller.scrollHeight - scroller.clientHeight;
+}
 
 function isNearHistoryEdge(scroller: HTMLElement) {
   return scroller.scrollTop <= scroller.clientHeight / 2;
@@ -128,6 +125,14 @@ function visibleRow(scroller: HTMLElement, button: HTMLButtonElement | null) {
   return rows[lo];
 }
 
+function afterFrame(view: Window, run: () => void, afterGrowth = false) {
+  let frame = view.requestAnimationFrame(() => {
+    if (afterGrowth) frame = view.requestAnimationFrame(run);
+    else run();
+  });
+  return () => view.cancelAnimationFrame(frame);
+}
+
 function afterScrollFrame(scroller: HTMLElement, run: () => void, afterGrowth = false) {
   const view = scroller.ownerDocument.defaultView!;
   const observer = new view.ResizeObserver(() => {
@@ -135,203 +140,172 @@ function afterScrollFrame(scroller: HTMLElement, run: () => void, afterGrowth = 
     observer.disconnect();
     run();
   });
-  let frame = view.requestAnimationFrame(() => {
-    if (afterGrowth) frame = view.requestAnimationFrame(() => observer.observe(scroller));
-    else observer.observe(scroller);
-  });
+  const cancel = afterFrame(view, () => observer.observe(scroller), afterGrowth);
   return () => {
-    view.cancelAnimationFrame(frame);
+    cancel();
     observer.disconnect();
   };
 }
 
-function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boolean,
-  positions: Map<string, ReadingPosition>, messages: Transcript['messages'] | undefined,
-  jump?: ActivityChatJump, jumpIndex = -1) {
-  const ref = useRef<HTMLDivElement>(null);
-  const transcript = useRef<HTMLDivElement>(null);
-  const restore = useRef<ScrollRestore>(null);
-  const awaitingComposer = useRef<string | null>(null);
-  const [start, setStart] = useState(() => id ? positions.get(id)?.first : undefined);
-  const count = messages?.length ?? 0;
-  const first = messages ? activityPageStart(messages, Math.min(start ?? Infinity, Math.max(0, count - messagePageSize))) : 0;
-  if (count && start !== first) setStart(first);
-  const viewport = useRef({first, following: true, top: 0, height: 0}).current;
-  const earlier = useRef<HTMLButtonElement>(null);
-  const anchorRef = useRef<PrependAnchor | undefined>(undefined);
+function createTranscriptScroll(id: string | null, positions: Map<string, ReadingPosition>, setStart: (index: number) => void) {
+  const ref = createRef<HTMLDivElement>();
+  const transcript = createRef<HTMLDivElement>();
+  const earlier = createRef<HTMLButtonElement>();
+  let first = 0;
+  let lastTop = 0;
+  let viewportHeight = 0;
+  let following = true;
+  let awaitingComposer = false;
+  let completedJump: ActivityChatJump | undefined;
+  let restore: {input?: HistoryInput; gesture?: boolean} | undefined;
+  let afterPrepend: (() => void | (() => void)) | undefined;
 
-  const rememberPosition = useCallback((top: number, follow: boolean) => {
-    viewport.top = top;
-    viewport.following = follow;
+  function position(scroller: HTMLElement, follow: boolean, target?: number) {
+    if (target !== undefined) scroller.scrollTo({top: target, behavior: 'instant'});
+    lastTop = scroller.scrollTop;
+    following = follow;
     if (!id) return;
     if (follow) positions.delete(id);
-    else positions.set(id, {first: viewport.first, top});
-  }, [id, positions, viewport]);
+    else positions.set(id, {first, top: lastTop});
+  }
 
-  const prepend = useCallback((input: HistoryInput | 'fill') => {
+  function prepend(input: HistoryInput | 'fill') {
     const scroller = ref.current;
     if (!scroller?.clientHeight) return false;
-    const pending = restore.current;
-    if (pending) {
-      if (input === 'home' || input === 'all') pending.input = input;
-      else if (input !== 'fill' && typeof pending.input !== 'string') {
-        pending.input = input === 'page' ? input : (pending.input ?? 0) + input;
+    if (restore) {
+      if (input === 'home' || input === 'all') restore.input = input;
+      else if (input !== 'fill' && typeof restore.input !== 'string') {
+        restore.input = input === 'page' ? input : (restore.input ?? 0) + input;
       }
       return true;
     }
-    if (!viewport.first || (typeof input === 'number' && scroller.scrollTop >= 1)) return false;
+    if (!first || (typeof input === 'number' && scroller.scrollTop >= 1)) return false;
     const onePage = input !== 'all' && input !== 'home';
-    if (onePage && anchorRef.current !== undefined) return true;
-    if (input === 'home' || input === 'fill') {
-      anchorRef.current = input === 'home' ? 'top' : 'bottom';
+    if (onePage && afterPrepend) return true;
+    if (input === 'home') {
+      afterPrepend = () => {
+        const wait = following && scroller.scrollTop === 0;
+        const home = () => position(scroller, false, 0);
+        home();
+        if (wait) return afterScrollFrame(scroller, home, true);
+      };
+    } else if (input === 'fill') {
+      if (!following || bottom(scroller) > followThreshold || scroller.ownerDocument.activeElement === earlier.current) return false;
+      afterPrepend = () => {
+        position(scroller, following, scroller.scrollHeight);
+        if (first) return afterFrame(scroller.ownerDocument.defaultView!, () => prepend('fill'));
+      };
     } else {
       const row = visibleRow(scroller, earlier.current);
-      anchorRef.current = {bottomOffset: scroller.scrollHeight - scroller.scrollTop, row, top: row?.getBoundingClientRect().top ?? 0};
+      const y = row?.getBoundingClientRect().top ?? 0;
+      const offset = scroller.scrollHeight - scroller.scrollTop;
+      afterPrepend = () => position(scroller, following, row?.isConnected
+        ? scroller.scrollTop + row.getBoundingClientRect().top - y : scroller.scrollHeight - offset);
     }
-    setStart(onePage ? Math.max(0, viewport.first - messagePageSize) : 0);
+    setStart(onePage ? Math.max(0, first - messagePageSize) : 0);
     return true;
-  }, [viewport]);
-  const fillHistory = useCallback(() => {
-    if (!viewport.first) return;
+  }
+
+  function commit(index: number) {
+    first = index;
+    const apply = afterPrepend;
+    afterPrepend = undefined;
+    if (ref.current) return apply?.();
+  }
+
+  function jumpTo(jump: ActivityChatJump, index: number) {
     const scroller = ref.current;
-    if (scroller?.clientHeight && viewport.following && !restore.current &&
-        scroller.scrollHeight - scroller.clientHeight <= followThreshold &&
-        scroller.ownerDocument.activeElement !== earlier.current) prepend('fill');
-  }, [prepend, viewport]);
-  const revealHistory = useCallback(() => prepend('all'), [prepend]);
-  const showEarlier = useCallback(() => {
-    transcript.current?.focus({preventScroll: true});
-    prepend('page');
-  }, [prepend]);
-  const onTranscriptClick = useCallback((event: ReactMouseEvent<HTMLElement>) => {
+    if (!scroller || index < 0 || completedJump === jump) return;
+    if (first > index) return setStart(index);
+    return afterScrollFrame(scroller, () => {
+      const target = transcript.current?.querySelector<HTMLElement>(
+        `[data-activity-chat-anchor="${CSS.escape(jump.anchor)}"]`);
+      if (!target) return;
+      completedJump = jump;
+      restore = undefined;
+      target.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+      target.focus({preventScroll: true});
+      position(scroller, false);
+    }, true);
+  }
+
+  function onClick(event: ReactMouseEvent<HTMLElement>) {
     const doc = event.currentTarget.ownerDocument;
     if ((doc.activeElement === doc.body || doc.activeElement === event.currentTarget.closest('.conversation')) &&
         doc.getSelection()?.isCollapsed &&
         !(event.target as Element).closest('.composer-area, button, a, input, textarea, dialog')) {
       transcript.current?.focus({preventScroll: true});
     }
-  }, []);
-  const onTranscriptKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
-    if ((!viewport.first && !restore.current) || event.defaultPrevented || event.shiftKey || event.altKey || event.metaKey ||
+  }
+
+  function showEarlier(input: HistoryInput) {
+    transcript.current?.focus({preventScroll: true});
+    return prepend(input);
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if ((!first && !restore) || event.defaultPrevented || event.shiftKey || event.altKey || event.metaKey ||
         (event.target !== event.currentTarget && event.target !== earlier.current)) return;
     if (event.key === 'Home') {
       event.preventDefault();
-      event.currentTarget.focus({preventScroll: true});
-      prepend('home');
+      showEarlier('home');
     } else if (!event.ctrlKey && (event.key === 'PageUp' || event.key === 'ArrowUp')) {
-      if (event.target === earlier.current) event.currentTarget.focus({preventScroll: true});
       const pixels = event.key === 'PageUp' ? (ref.current?.clientHeight ?? 0) * 0.875 : 40;
-      if (prepend(pixels)) event.preventDefault();
+      if (showEarlier(pixels)) event.preventDefault();
     }
-  }, [prepend, viewport]);
+  }
 
-  useLayoutEffect(() => {
-    viewport.first = first;
+  function listen() {
     const scroller = ref.current;
-    const anchor = anchorRef.current;
-    if (!scroller || anchor === undefined) return;
-    anchorRef.current = undefined;
-    if (anchor === 'top') {
-      const goHome = () => {
-        scroller.scrollTop = 0;
-        rememberPosition(scroller.scrollTop, false);
-      };
-      const waitForGrowth = viewport.following && scroller.scrollTop === 0;
-      goHome();
-      if (waitForGrowth) return afterScrollFrame(scroller, goHome, true);
-      return;
-    }
-    if (anchor === 'bottom') scroller.scrollTop = scroller.scrollHeight;
-    else if (anchor.row?.isConnected) scroller.scrollTop += anchor.row.getBoundingClientRect().top - anchor.top;
-    else scroller.scrollTop = scroller.scrollHeight - anchor.bottomOffset;
-    rememberPosition(scroller.scrollTop, viewport.following);
-    if (anchor === 'bottom' && first) {
-      const view = scroller.ownerDocument.defaultView!;
-      const frame = view.requestAnimationFrame(fillHistory);
-      return () => view.cancelAnimationFrame(frame);
-    }
-  }, [first, rememberPosition, fillHistory, viewport]);
-
-  const completedJump = useRef<ActivityChatJump>(undefined);
-  useLayoutEffect(() => {
-    const scroller = ref.current;
-    if (!ready || !id || !scroller || !jump || jumpIndex < 0 || completedJump.current === jump) return;
-    if (first > jumpIndex) {
-      setStart(jumpIndex);
-      return;
-    }
-    return afterScrollFrame(scroller, () => {
-      const target = transcript.current?.querySelector<HTMLElement>(
-        `[data-activity-chat-anchor="${CSS.escape(jump.anchor)}"]`);
-      if (!target) return;
-      completedJump.current = jump;
-      restore.current = null;
-      target.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
-      target.focus({preventScroll: true});
-      rememberPosition(scroller.scrollTop, false);
-    }, true);
-  }, [id, ready, first, jump, jumpIndex, rememberPosition]);
-
-  useEffect(() => {
-    const scroller = ref.current;
-    if (!id || !ready || !scroller) return;
+    if (!id || !scroller) return;
     const saved = positions.get(id);
-    viewport.top = scroller.scrollTop;
-    viewport.following = saved === undefined;
-    restore.current = {};
+    lastTop = scroller.scrollTop;
+    following = !saved;
+    restore = {};
     const view = scroller.ownerDocument.defaultView!;
     let focusingEarlier = false;
     let touch: Touch | undefined;
-    const clearButtonFocusScroll = () => { focusingEarlier = false; };
-    const remember = () => {
-      const {clientHeight, scrollTop} = scroller;
-      if (!clientHeight) return;
-      const movement = scrollTop - viewport.top;
-      if (!movement) return;
-      const bottom = scroller.scrollHeight - clientHeight;
-      const clamped = viewport.following && viewport.height > 0 && clientHeight > viewport.height &&
-        viewport.top > bottom;
-      viewport.top = scrollTop;
-      if (clamped) return;
-      const remaining = bottom - scrollTop;
-      const movedTowardHistory = movement < 0 && !focusingEarlier && remaining >= 1;
-      clearButtonFocusScroll();
-      if (restore.current) {
-        if (movedTowardHistory && !restore.current.gesture) prepend(-movement);
-        return;
-      }
-      const towardHistory = viewport.first > 0 && movedTowardHistory && isNearHistoryEdge(scroller);
-      if (remaining <= followThreshold && !towardHistory) {
-        rememberPosition(scrollTop, true);
-      } else if (movement < 0 || !viewport.following) {
-        rememberPosition(scrollTop, false);
-        if (towardHistory) prepend('page');
-      }
-    };
-    const overHistory = (event: Event) =>
-      !(event.target as Element).closest('.composer-area, dialog, .transcript-activity-preview');
-    const requestUp = (pixels: number) => {
-      clearButtonFocusScroll();
-      if (restore.current) restore.current.gesture = true;
-      prepend(pixels);
-    };
-    const onWheel = (event: WheelEvent) => {
-      if (!viewport.first && !restore.current) return;
-      const unit = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? scroller.clientHeight : 1;
-      if (!event.ctrlKey && event.deltaY < 0 &&
-          -event.deltaY >= Math.abs(event.deltaX) && overHistory(event)) requestUp(-event.deltaY * unit);
-    };
+    const clearFocus = () => { focusingEarlier = false; };
     const listeners = new view.AbortController();
     const {signal} = listeners;
     const passive = {passive: true, signal};
-    scroller.addEventListener('scroll', remember, passive);
+    scroller.addEventListener('scroll', () => {
+      const {clientHeight, scrollTop} = scroller;
+      const movement = scrollTop - lastTop;
+      if (!clientHeight || !movement) return;
+      const end = bottom(scroller);
+      const clamped = following && viewportHeight > 0 && clientHeight > viewportHeight && lastTop > end;
+      lastTop = scrollTop;
+      if (clamped) return;
+      const remaining = end - scrollTop;
+      const up = movement < 0 && !focusingEarlier && remaining >= 1;
+      clearFocus();
+      if (restore) {
+        if (up && !restore.gesture) prepend(-movement);
+        return;
+      }
+      const load = first && up && isNearHistoryEdge(scroller);
+      if (remaining <= followThreshold && !load) position(scroller, true);
+      else if (movement < 0 || !following) position(scroller, false);
+      if (load) prepend('page');
+    }, passive);
     scroller.addEventListener('focusin', event => { focusingEarlier = event.target === earlier.current; }, {signal});
-    scroller.addEventListener('focusout', clearButtonFocusScroll, {signal});
-    scroller.addEventListener('pointerdown', clearButtonFocusScroll, passive);
-    scroller.addEventListener('wheel', onWheel, passive);
+    scroller.addEventListener('focusout', clearFocus, {signal});
+    scroller.addEventListener('pointerdown', clearFocus, passive);
+    const overHistory = (event: Event) => (first || restore) &&
+      !(event.target as Element).closest('.composer-area, dialog, .transcript-activity-preview');
+    const requestUp = (pixels: number) => {
+      clearFocus();
+      if (restore) restore.gesture = true;
+      prepend(pixels);
+    };
+    scroller.addEventListener('wheel', event => {
+      const unit = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? scroller.clientHeight : 1;
+      if (!event.ctrlKey && event.deltaY < 0 &&
+          -event.deltaY >= Math.abs(event.deltaX) && overHistory(event)) requestUp(-event.deltaY * unit);
+    }, passive);
     scroller.addEventListener('touchstart', event => {
-      touch = (viewport.first || restore.current) && event.touches.length === 1 && overHistory(event)
-        ? event.touches[0] : undefined;
+      touch = event.touches.length === 1 && overHistory(event) ? event.touches[0] : undefined;
     }, passive);
     scroller.addEventListener('touchmove', event => {
       if (!touch || event.touches.length !== 1) return;
@@ -343,96 +317,98 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
     scroller.addEventListener('click', event => {
       if (!(event.target as Element).closest('.astryx-chat-layout-scroll-button button')) return;
       stopRestore();
-      restore.current = null;
-      rememberPosition(scroller.scrollTop, true);
+      restore = undefined;
+      position(scroller, true);
     }, {capture: true, signal});
     const stopRestore = afterScrollFrame(scroller, () => {
-      if (!restore.current) return;
-      const requested = restore.current.input;
-      const up = typeof requested === 'number' ? requested : 0;
-      const move = up || requested === 'home';
+      if (!restore) return;
+      const {input} = restore;
+      restore = undefined;
+      const up = typeof input === 'number' ? input : 0;
+      const move = up || input === 'home';
       if (saved || move) {
-        const top = requested === 'home' ? 0 : (saved?.top ?? scroller.scrollHeight - scroller.clientHeight) - up;
-        scroller.scrollTo({top, behavior: 'instant'});
+        const target = input === 'home' ? 0 : (saved?.top ?? bottom(scroller)) - up;
+        scroller.scrollTo({top: target, behavior: 'instant'});
       }
-      restore.current = null;
-      rememberPosition(scroller.scrollTop, !saved && (!move || isNearBottom(scroller)));
-      if (typeof requested === 'string') prepend(requested);
-      else if (requested === undefined) fillHistory();
+      position(scroller, !saved && (!move || bottom(scroller) - scroller.scrollTop <= followThreshold));
+      if (typeof input === 'string') prepend(input);
+      else if (input === undefined) prepend('fill');
       else if (isNearHistoryEdge(scroller)) prepend('page');
     });
     return () => {
       listeners.abort();
       stopRestore();
-      restore.current = null;
+      restore = undefined;
     };
-  }, [id, ready, positions, rememberPosition, prepend, fillHistory, viewport]);
+  }
 
-  const hasEarlier = first > 0;
-  useEffect(() => {
+  function observe(ready: boolean, hasComposer: boolean) {
+    const reattached = awaitingComposer;
+    awaitingComposer = ready && !hasComposer;
     const scroller = ref.current;
     const list = transcript.current;
-    if (!ready || !hasEarlier || !scroller || !list) return;
-    const observer = new ResizeObserver(fillHistory);
-    observer.observe(scroller);
-    observer.observe(list);
-    return () => observer.disconnect();
-  }, [ready, hasEarlier, fillHistory]);
-
-  useEffect(() => {
-    const reattached = awaitingComposer.current === id;
-    awaitingComposer.current = ready && !hasComposer ? id : null;
-    const scroller = ref.current;
-    if (!id || !ready || !hasComposer || !scroller) return;
-    const composer = scroller.querySelector('.composer-area');
-    if (!composer) return;
-    if (reattached && !restore.current && viewport.following && scroller.clientHeight) {
-      scroller.scrollTo({top: scroller.scrollHeight, behavior: 'instant'});
-      rememberPosition(scroller.scrollTop, true);
-    }
+    if (!ready || !id || !scroller || !list) return;
+    const composer = hasComposer ? scroller.querySelector('.composer-area') : null;
+    if (!first && !composer) return;
+    if (composer && reattached && !restore && following && scroller.clientHeight) position(scroller, true, scroller.scrollHeight);
     const view = scroller.ownerDocument.defaultView!;
-    viewport.height = scroller.clientHeight;
-    let previousComposerHeight = composer.getBoundingClientRect().height;
-    let frame = 0;
-    const observer = new view.ResizeObserver(() => {
-      const height = scroller.clientHeight;
-      const composerHeight = composer.getBoundingClientRect().height;
-      const resized = height !== viewport.height;
-      viewport.height = height;
-      const growth = composerHeight - previousComposerHeight;
-      previousComposerHeight = composerHeight;
-      if (!height || (!resized && growth <= 0) || restore.current || !viewport.following) return;
-
+    viewportHeight = composer ? scroller.clientHeight : 0;
+    let composerHeight = composer?.getBoundingClientRect().height ?? 0;
+    let cancel: (() => void) | undefined;
+    const observer = new view.ResizeObserver(entries => {
+      if (first && entries.some(entry => entry.target !== composer)) prepend('fill');
+      if (!composer || entries.every(entry => entry.target === list)) return;
+      const resized = viewportHeight !== scroller.clientHeight;
+      viewportHeight = scroller.clientHeight;
+      const previous = composerHeight;
+      composerHeight = composer.getBoundingClientRect().height;
+      const growth = composerHeight - previous;
+      if (!viewportHeight || (!resized && growth <= 0) || restore || !following) return;
       const start = scroller.scrollTop;
-      const bottom = scroller.scrollHeight - height;
-      const gap = bottom - start;
+      const end = bottom(scroller);
+      const gap = end - start;
       if (gap <= 0 || (!resized && gap > Math.ceil(growth))) return;
-
-      view.cancelAnimationFrame(frame);
-      frame = view.requestAnimationFrame(() => {
-        frame = view.requestAnimationFrame(() => {
-          if (restore.current || !viewport.following || scroller.scrollTop !== start) return;
-          if (scroller.scrollHeight - scroller.clientHeight !== bottom) return;
-          scroller.scrollTo({top: bottom, behavior: 'instant'});
-          rememberPosition(scroller.scrollTop, true);
-        });
-      });
+      cancel?.();
+      cancel = afterFrame(view, () => {
+        if (!restore && following && scroller.scrollTop === start && bottom(scroller) === end) position(scroller, true, end);
+      }, true);
     });
-    observer.observe(composer, {box: 'border-box'});
+    if (composer) observer.observe(composer, {box: 'border-box'});
+    if (first) observer.observe(list);
     observer.observe(scroller);
     return () => {
       observer.disconnect();
-      view.cancelAnimationFrame(frame);
-      viewport.height = 0;
+      cancel?.();
+      viewportHeight = 0;
     };
-  }, [id, ready, hasComposer, rememberPosition, viewport]);
+  }
 
   return {
-    first, revealHistory,
-    layout: {ref, className: 'chat-layout', density: 'balanced' as const, onClick: onTranscriptClick},
-    list: {ref: transcript, align: 'top' as const, gap: 4 as const, onKeyDown: onTranscriptKeyDown},
-    earlier: hasEarlier && <Button ref={earlier} label="Show earlier messages" variant="ghost" size="sm" onClick={showEarlier} />,
+    commit, jumpTo, listen, observe, revealHistory: () => prepend('all'),
+    layout: {ref, className: 'chat-layout', density: 'balanced' as const, onClick},
+    list: {ref: transcript, align: 'top' as const, gap: 4 as const, onKeyDown},
+    earlier: <Button ref={earlier} label="Show earlier messages" variant="ghost" size="sm" onClick={() => showEarlier('page')} />,
   };
+}
+
+function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boolean,
+  positions: Map<string, ReadingPosition>, messages: Transcript['messages'] | undefined,
+  jump?: ActivityChatJump, jumpIndex = -1) {
+  const [start, setStart] = useState(() => id ? positions.get(id)?.first : undefined);
+  const count = messages?.length ?? 0;
+  const first = messages ? activityPageStart(messages, Math.min(start ?? Infinity, Math.max(0, count - messagePageSize))) : 0;
+  if (count && start !== first) setStart(first);
+  const scroll = useMemo(() => createTranscriptScroll(id, positions, setStart), [id, positions]);
+  const hasEarlier = first > 0;
+  useLayoutEffect(() => scroll.commit(first), [scroll, first]);
+  useLayoutEffect(() => {
+    if (ready && id && jump) return scroll.jumpTo(jump, jumpIndex);
+  }, [scroll, id, ready, first, jump, jumpIndex]);
+  useEffect(() => ready ? scroll.listen() : undefined, [scroll, ready]);
+  useEffect(() => scroll.observe(ready, hasComposer), [scroll, ready, hasComposer, hasEarlier]);
+
+  const {layout, list, earlier, revealHistory} = scroll;
+  return {first, layout, list, earlier: hasEarlier && earlier, revealHistory};
 }
 
 function DelegatedTranscript({agent, positions, stopChild, openChildSession, thoughtStream}: {

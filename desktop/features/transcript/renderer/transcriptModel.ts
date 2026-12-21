@@ -1,43 +1,30 @@
 import {createSubscriptions} from '../../../ui/subscriptions';
 import type {SessionInvalidation} from '../../../ui/sessionFeed';
-import type {MessageDelta, OutputRef} from '../../../app/shared/api';
+import type {MessageDelta} from '../../../app/shared/api';
 import {currentTurnStart, type Transcript, type TranscriptRead} from '../shared/api';
-import {utf8Length} from '../../../app/shared/validation';
+import {isRecord, utf8Length} from '../../../app/shared/validation';
 
-function sameList<T>(before: readonly T[] | undefined, after: readonly T[] | undefined, same: (a: T, b: T) => boolean) {
-  if (before === after) return true;
-  if (!before || !after || before.length !== after.length) return false;
-  return before.every((item, index) => same(item, after[index]));
-}
-
-function outputKey(output?: OutputRef) {
-  return output && ('callId' in output ? output.callId : null);
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a)) {
+    return Array.isArray(b) && a.length === b.length && a.every((value, index) => sameValue(value, b[index]));
+  }
+  if (!isRecord(a) || !isRecord(b)) return false;
+  for (const key in a) if (!sameValue(a[key], b[key])) return false;
+  for (const key in b) if (b[key] !== undefined && !Object.hasOwn(a, key)) return false;
+  return true;
 }
 
 export function sameTranscript(previous: Transcript, next: Transcript) {
-  return previous.cwd === next.cwd && previous.branch === next.branch && previous.mode === next.mode && previous.working === next.working && previous.status === next.status
-    && previous.activeTurn === next.activeTurn && previous.disconnect === next.disconnect
-    && previous.model === next.model
-    && sameList(previous.commands, next.commands, (a, b) =>
-      a.name === b.name && a.description === b.description && sameList(a.aliases, b.aliases, Object.is))
-    && sameList(previous.todos ?? [], next.todos ?? [], (a, b) =>
-      a.id === b.id && a.text === b.text && a.state === b.state && a.phase === b.phase)
-    && previous.composerActivity?.kind === next.composerActivity?.kind
-    && previous.composerActivity?.detail === next.composerActivity?.detail
-    && sameList(previous.messages, next.messages, (message, other) => {
-      const a = message.activity;
-      const b = other.activity;
-      return message.id === other.id && message.role === other.role && message.text === other.text
-        && a?.kind === b?.kind && a?.label === b?.label && a?.status === b?.status && a?.durationMs === b?.durationMs
-        && outputKey(a?.fullOutput) === outputKey(b?.fullOutput)
-        && a?.preview?.kind === b?.preview?.kind && a?.preview?.input === b?.preview?.input
-        && a?.preview?.path === b?.preview?.path
-        && a?.preview?.output === b?.preview?.output && a?.preview?.startedAt === b?.preview?.startedAt
-        && sameList(message.images, other.images, (x, y) => x.key === y.key && x.label === y.label)
-        && sameList(message.files, other.files, (x, y) => x.name === y.name && x.kind === y.kind && x.bytes === y.bytes);
-    })
-    && previous.decisions.length === next.decisions.length
-    && (!previous.decisions.length || JSON.stringify(previous.decisions) === JSON.stringify(next.decisions));
+  const {stream: oldStream, messages: before, todos: oldTodos = [], ...oldState} = previous;
+  const {stream, messages, todos = [], ...state} = next;
+  if (!sameValue(oldState, state) || !sameValue(oldTodos, todos)) return false;
+  if (before === messages) return true;
+  return before.length === messages.length && before.every((row, index) => {
+    const other = messages[index];
+    return row === other || (row.id === other.id && row.role === other.role && row.text === other.text
+      && sameValue(row.activity, other.activity) && sameValue(row.images, other.images) && sameValue(row.files, other.files));
+  });
 }
 
 type Messages = Transcript['messages'];
@@ -55,7 +42,7 @@ type ActiveStream = {
   rows: Record<MessageDelta['role'], Map<string, number>>;
   assistant?: string;
   output?: {since: number; last: number; bytes: number; rate?: number};
-  appends?: Map<number, string>;
+  appends: Map<number, string>;
   frame?: number;
 };
 type ActiveTranscript = {
@@ -85,7 +72,7 @@ function startStream(token: string, messages: Messages): ActiveStream {
   const rows = {assistant: new Map<string, number>(), reasoning: new Map<string, number>()};
   let insert = messages.length;
   while (insert && messages[insert - 1].role === 'queued') insert--;
-  return {token, next: 0, insert, turnStart: currentTurnStart(messages), rows};
+  return {token, next: 0, insert, turnStart: currentTurnStart(messages), rows, appends: new Map()};
 }
 
 const outputIdleMs = 2000;
@@ -107,63 +94,54 @@ function recordOutput(stream: ActiveStream, bytes: number, at: number) {
   sample.since = at;
 }
 
-function withMessages(data: Transcript, messages: Messages | undefined, thinking: boolean) {
-  if (!messages) return data;
-  return thinking && !data.composerActivity
-    ? {...data, messages, composerActivity: thinkingActivity}
-    : {...data, messages};
-}
+type DeltaBatch = {deltas: readonly MessageDelta[]; at: number; live: boolean};
 
-function flushAppends(data: Transcript, stream: ActiveStream, messages?: Messages, thinking = false) {
-  if (stream.appends) {
-    messages ??= data.messages.slice();
-    for (const [index, append] of stream.appends) {
-      const row = messages[index];
-      const text = row.text + append;
-      if (row.role === 'reasoning') {
-        messages[index] = {...row, text, activity: streamingThought};
-        thinking = true;
-      } else {
-        messages[index] = {...row, text};
-      }
-    }
-    stream.appends = undefined;
-  }
-  return withMessages(data, messages, thinking);
-}
+function updateRows(data: Transcript, stream: ActiveStream, batch?: DeltaBatch) {
+  const {appends} = stream;
+  let next = data;
+  let textOnly = true;
 
-function appendDeltas(id: string, data: Transcript, stream: ActiveStream, deltas: readonly MessageDelta[], defer: boolean, at: number) {
-  let messages: Messages | undefined;
-  let thinking = false;
-  let bytes = 0;
-  for (const {session, stream: token, from, to, id: rowId, role, text} of deltas) {
-    if (session !== id || token !== stream.token) continue;
-    if (from !== stream.next || to <= from) return undefined;
-    stream.next = to;
-    if (!text) continue;
-    stream.assistant = role === 'assistant' ? rowId : undefined;
-    bytes += utf8Length(text);
-    const rows = stream.rows[role];
-    let index = rows.get(rowId);
-    if (index === undefined) {
-      index = lastMessageIndex(data.messages, role, rowId);
-      if (index >= 0) rows.set(rowId, index);
+  function write(index: number, row: Messages[number]) {
+    if (next === data) next = {...data, messages: data.messages.slice()};
+    if (row.role === 'reasoning') {
+      row.activity = streamingThought;
+      next.composerActivity ??= thinkingActivity;
     }
-    if (index >= 0) {
-      const appends = stream.appends ??= new Map();
-      appends.set(index, (appends.get(index) ?? '') + text);
-    } else {
-      const row: Messages[number] = {id: rowId, role, text};
-      if (role === 'reasoning') {
-        row.activity = streamingThought;
-        thinking = true;
-      }
-      (messages ??= data.messages.slice()).splice(stream.insert, 0, row);
-      rows.set(rowId, stream.insert++);
-    }
+    if (index < stream.turnStart || index === stream.insert) textOnly = false;
+    if (index === stream.insert) next.messages.splice(stream.insert++, 0, row);
+    else next.messages[index] = row;
   }
-  if (bytes) recordOutput(stream, bytes, at);
-  return defer ? withMessages(data, messages, thinking) : flushAppends(data, stream, messages, thinking);
+
+  if (batch) {
+    let bytes = 0;
+    for (const {stream: token, from, to, id, role, text} of batch.deltas) {
+      if (token !== stream.token) continue;
+      if (from !== stream.next || to <= from) return;
+      stream.next = to;
+      if (!text) continue;
+      stream.assistant = role === 'assistant' ? id : undefined;
+      bytes += utf8Length(text);
+      const rows = stream.rows[role];
+      let index = rows.get(id);
+      if (index === undefined) {
+        index = lastMessageIndex(data.messages, role, id);
+        if (index < 0) index = stream.insert;
+        rows.set(id, index);
+      }
+      if (index === stream.insert) write(index, {id, role, text});
+      else appends.set(index, (appends.get(index) ?? '') + text);
+    }
+    if (!batch.live && stream.next && batch.deltas.at(-1)?.stream !== stream.token) return;
+    if (bytes) recordOutput(stream, bytes, batch.at);
+  }
+  if (!batch?.live) {
+    for (const [index, append] of appends) {
+      const row = next.messages[index];
+      write(index, {...row, text: row.text + append});
+    }
+    appends.clear();
+  }
+  return {data: next, textOnly: textOnly && next.composerActivity === data.composerActivity};
 }
 
 function transcriptCacheCost(data: Transcript) {
@@ -220,10 +198,14 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
     for (const listener of entry.listeners) listener();
   }
 
-  function dropCached(id: string) {
+  function dropCached(id: string, keepTurn = false) {
     const entry = cache.get(id);
-    if (entry) {
-      cacheCost -= entry.cost;
+    if (!entry) return;
+    cacheCost -= entry.cost;
+    if (keepTurn) {
+      entry.read = undefined;
+      entry.cost = 0;
+    } else {
       cache.delete(id);
     }
     return entry;
@@ -249,69 +231,50 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
     const stream = entry.stream;
     if (!stream) return;
     if (stream.frame !== undefined) frames.cancelAnimationFrame(stream.frame);
-    if (keepAppends && stream.appends) entry.read = {...entry.read, data: flushAppends(entry.read.data!, stream)};
+    if (keepAppends && stream.appends.size) entry.read = {...entry.read, data: updateRows(entry.read.data!, stream)!.data};
     entry.stream = undefined;
   }
 
   function receiveDeltas(entry: ActiveTranscript, deltas: readonly MessageDelta[] | undefined) {
-    if (!deltas) return false;
-    const {loading, stream} = entry;
-    let received = false;
-    let latest: MessageDelta | undefined;
-    for (const delta of deltas) {
-      if (delta.session !== entry.id) continue;
-      received = true;
-      if (delta.stream === entry.superseded) continue;
-      latest = delta;
-      if (loading && !entry.pending && entry.timer === undefined) {
-        if (loading.early && loading.early.length >= 512) {
-          queueRead(entry);
-          return true;
-        }
-        (loading.early ??= []).push(delta);
-      }
-    }
-    if (!latest) return received;
+    const {id, loading, stream, superseded} = entry;
+    if (!deltas?.length) return false;
+    const session = deltas.every(delta => delta.session === id) ? deltas : deltas.filter(delta => delta.session === id);
+    if (!session.length) return false;
+    const incoming = superseded === undefined ? session : session.filter(delta => delta.stream !== superseded);
+    if (!incoming.length) return true;
     if (loading && entry.timer === undefined) {
       entry.dirty = true;
-      return true;
-    }
-    if (!stream || stream.token !== latest.stream) {
-      queueRead(entry);
+      if (!entry.pending) {
+        const early = loading.early ??= [];
+        if (early.length + incoming.length > 512) queueRead(entry);
+        else early.push(...incoming);
+      }
       return true;
     }
 
     const previous = entry.read.data!;
     const at = now();
-    const data = appendDeltas(entry.id, previous, stream, deltas, true, at);
-    if (!data) {
+    const data = stream && stream.token === incoming.at(-1)?.stream
+      ? updateRows(previous, stream, {deltas: incoming, live: true, at})?.data
+      : undefined;
+    if (!stream || !data) {
       queueRead(entry);
       return true;
     }
     entry.superseded = undefined;
     entry.checkedAt = at;
-    if (stream.appends && stream.frame === undefined) {
+    if (stream.appends.size && stream.frame === undefined) {
       stream.frame = frames.requestAnimationFrame(() => {
         if (!isActive(entry) || stream !== entry.stream) return;
         stream.frame = undefined;
-        const before = entry.read.data!;
-        let currentTurnOnly = true;
-        if (stream.appends) for (const index of stream.appends.keys()) {
-          if (index < stream.turnStart) currentTurnOnly = false;
-        }
-        const data = flushAppends(before, stream);
-        publish(entry, {...entry.read, data, streamingId: stream.assistant},
-          currentTurnOnly && data.composerActivity === before.composerActivity);
+        const {data, textOnly} = updateRows(entry.read.data!, stream)!;
+        publish(entry, {...entry.read, data, streamingId: stream.assistant}, textOnly);
       });
     }
     if (data !== previous) {
       publish(entry, {...entry.read, data, streamingId: stream.assistant});
     }
     return true;
-  }
-
-  function retireStream(entry: ActiveTranscript, token: string | undefined) {
-    if (token !== undefined) entry.superseded = token;
   }
 
   async function drain(entry: ActiveTranscript) {
@@ -325,7 +288,7 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
         entry.loading = undefined;
         if (!isActive(entry)) continue;
         if (loading.discard) {
-          retireStream(entry, data.stream);
+          entry.superseded = data.stream ?? entry.superseded;
           continue;
         }
         const previous = entry.read;
@@ -334,14 +297,14 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
         if (before && sameTranscript(before, data)) {
           next = before.stream === data.stream ? before : {...before, stream: data.stream};
         }
-        if (before?.stream !== data.stream) retireStream(entry, before?.stream);
+        if (before?.stream !== undefined && before.stream !== data.stream) entry.superseded = before.stream;
         if (data.stream !== undefined) {
           if (entry.timer !== undefined) queueRead(entry);
           if (!entry.pending) {
             const stream = startStream(data.stream, next.messages);
-            const early = loading.early;
-            const superseded = early && early.at(-1)!.stream !== stream.token && early.some(delta => delta.stream === stream.token);
-            const reconciled = superseded ? undefined : early ? appendDeltas(entry.id, next, stream, early, false, now()) : next;
+            const reconciled = loading.early
+              ? updateRows(next, stream, {deltas: loading.early, live: false, at: now()})?.data
+              : next;
             if (reconciled) {
               entry.stream = stream;
               if (stream.next) entry.superseded = undefined;
@@ -410,14 +373,6 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
     remember(entry);
   }
 
-  function invalidateCached(id: string) {
-    const entry = cache.get(id);
-    if (!entry) return;
-    cacheCost -= entry.cost;
-    entry.read = undefined;
-    entry.cost = 0;
-  }
-
   return {
     subscribe,
     getSnapshot: () => selected?.read ?? emptyRead,
@@ -432,7 +387,10 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
     },
     refetch(id: string, block = true) {
       const entry = active.get(id);
-      if (!entry) return invalidateCached(id);
+      if (!entry) {
+        dropCached(id, true);
+        return;
+      }
       if (entry.loading) entry.loading.discard = true;
       if (block && entry.read.data && !entry.read.revalidating) {
         publish(entry, {...entry.read, revalidating: true});
@@ -467,12 +425,12 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
       };
     },
     invalidate({resync, changed, removed, deltas}: SessionInvalidation, polling = false) {
-      for (const id of resync ? cache.keys() : changed) invalidateCached(id);
+      for (const id of resync ? cache.keys() : changed) dropCached(id, true);
       for (const id of removed) dropCached(id);
       for (const entry of active.values()) {
         if (removed.includes(entry.id)) {
           entry.turn = undefined;
-          retireStream(entry, entry.read.data?.stream);
+          entry.superseded = entry.read.data?.stream ?? entry.superseded;
           stopStream(entry, false);
           publish(entry, {id: entry.id});
           queueRead(entry, 'restart');

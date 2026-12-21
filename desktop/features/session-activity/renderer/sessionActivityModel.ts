@@ -11,28 +11,16 @@ import type {
 } from '../shared/api';
 import {SessionFeed, useSessionChanges} from '../../../ui/sessionFeed';
 import {
-  createSessionReaders, type ChangeScope, type Observer, type Poll, type Snapshot, type Subscribe,
+  createSessionReaders, type ChangeScope, type Load, type Poll, type Snapshot, type Subscribe,
 } from './sessionReaders';
-import {createTimelineSessions, useTimeline} from './useSessionTimeline';
+import {createTimelineSessions, readTimeline, type TimelineView} from './useSessionTimeline';
 
 export type TranscriptReading = Pick<AgentTranscriptPayload['transcript'], 'messages'> & {title?: string; working?: boolean};
 
 export const AGENT_TAIL_LINES = 200;
 
-type SnapshotLoad<T> = (id: string) => Promise<T>;
-
 export function createSnapshotSessions<T>(subscribe: Subscribe) {
-  const sessions = createSessionReaders<T, T>(subscribe, 200, 'snapshot');
-  return {
-    watch(key: string, id: string, load: SnapshotLoad<T>, observer: Observer<T>) {
-      return sessions.watch(key, id, () => ({
-        load: () => load(id),
-        apply: snapshot => ({snapshot}),
-        fail: (error, previous) => ({...previous, error}),
-      }), observer).close;
-    },
-    refresh: sessions.refresh,
-  };
+  return createSessionReaders<T, T>(subscribe, snapshot => snapshot);
 }
 
 function createActivitySessions(subscribe: Subscribe) {
@@ -60,35 +48,40 @@ export function useActivitySessions(): ActivityReaders {
   return useMemo(() => sessions ?? createActivitySessions(feed?.subscribe ?? (() => () => {})), [sessions, feed]);
 }
 
-export function useSessionTimeline(id: string | null, shown: boolean): ReturnType<typeof useTimeline> {
-  return useTimeline(useActivitySessions().timelines, id, shown);
+export function useSessionTimeline(id: string | null, shown: boolean): TimelineView & {refresh(): void} {
+  const {timelines} = useActivitySessions();
+  const {current: {snapshot, error}, refresh} =
+    useSessionSnapshot(timelines, shown ? id : null, shown, readTimeline, 'selected');
+  return {...snapshot, error, refresh};
 }
 
-export function useSessionSnapshot<T>(
-  sessions: ReturnType<typeof createSnapshotSessions<T>>,
+export function useSessionSnapshot<T, U>(
+  sessions: ReturnType<typeof createSessionReaders<T, U>>,
   sessionId: string | null,
   shown: boolean,
-  load: SnapshotLoad<T>,
+  load: Load<U>,
   scope: ChangeScope<T>,
   poll?: Poll<T>,
   key = sessionId,
 ) {
-  const [state, setState] = useState<{sessions: typeof sessions; key: string; current: Snapshot<T>}>();
-  const refresh = useCallback(() => { if (key) sessions.refresh(key); }, [sessions, key]);
-  const updateSnapshot = useCallback((update: (snapshot: T) => T) => {
+  const source = useMemo(() => ({sessions, key}), [sessions, key]);
+  const [state, setState] = useState<{source: typeof source; current: Snapshot<T>}>();
+  const updateSnapshot = useCallback((update?: (snapshot: T) => T) => {
     if (key) sessions.refresh(key, update);
   }, [sessions, key]);
+  const refresh = useCallback(() => updateSnapshot(), [updateSnapshot]);
 
   useEffect(() => {
-    if (!shown || !sessionId || !key) return;
-    return sessions.watch(key, sessionId, load, {
+    if (!source.key || !sessionId) return setState(undefined);
+    if (!shown) return;
+    return source.sessions.watch(source.key, sessionId, load, {
       scope,
       poll,
-      receive: current => setState({sessions, key, current}),
+      receive: current => setState({source, current}),
     });
-  }, [sessions, sessionId, key, shown, load, scope, poll]);
+  }, [source, sessionId, shown, load, scope, poll]);
 
-  const current: Snapshot<T> = state?.sessions === sessions && state.key === key ? state.current : {};
+  const current: Snapshot<T> = state?.source === source ? state.current : {};
   return {current, refresh, updateSnapshot};
 }
 
