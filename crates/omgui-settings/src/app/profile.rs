@@ -173,6 +173,10 @@ pub struct ProfileStore {
 impl ProfileStore {
     pub fn new(root: PathBuf) -> Self { Self { root } }
 
+    pub fn seed(&self, config: &super::Config) -> Profile {
+        Profile::new(config.legacy_theme.clone().unwrap_or_default(), !self.root.exists())
+    }
+
     pub fn dir(&self, slug: &str) -> PathBuf { self.root.join(slug) }
 
     pub fn path(&self, slug: &str) -> PathBuf { self.dir(slug).join(PROFILE_FILE) }
@@ -345,7 +349,8 @@ impl ProfileStore {
         let dir = self.root.join(".recovery");
         std::fs::create_dir_all(&dir).with_context(|| dir.display())?;
         for _ in 0..100 {
-            let path = dir.join(format!("{slug}.{}.toml", unique_suffix()));
+            let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
+            let path = dir.join(format!("{slug}.{stamp}.toml"));
             if path.exists() {
                 continue;
             }
@@ -493,12 +498,6 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn unique_suffix() -> String {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or_else(|_| "0".to_owned(), |d| d.as_nanos().to_string())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

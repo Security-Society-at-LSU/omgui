@@ -247,54 +247,48 @@ fn convert_layout(dto: LayoutDto) -> Result<Layout> {
     validate_tile(&dto.main, 0, &mut count)?;
     invalid_if(dto.hidden.len() > MAX_LAYOUT_TILES || dto.windows.len() > MAX_LAYOUT_TILES,
         "Layout has too many hidden or detached tiles")?;
-    let mut hidden = Vec::with_capacity(dto.hidden.len());
-    for DesktopStack(stack) in dto.hidden {
+    for DesktopStack(stack) in &dto.hidden {
         validate_tabs(&stack.tabs, stack.active, &mut count, true)?;
         check_text(&stack.beside, MAX_NAME_BYTES, "Hidden anchor tab ID")?;
         if let Some(end) = &stack.beside_end {
             check_text(end, MAX_NAME_BYTES, "Hidden anchor end tab ID")?;
         }
         invalid_if(!stack.ratio.is_finite() || !(0.05..=0.95).contains(&stack.ratio), "Invalid hidden layout ratio")?;
-        hidden.push(stack);
     }
-    let mut windows = Vec::with_capacity(dto.windows.len());
-    for DesktopWindow(win) in dto.windows {
+    for DesktopWindow(win) in &dto.windows {
         check_text(&win.tab, MAX_NAME_BYTES, "Window tab ID")?;
         invalid_if(!win.width.is_finite() || !win.height.is_finite() || win.width <= 0.0 || win.height <= 0.0,
             "Invalid window dimensions")?;
-        windows.push(win);
     }
-    Ok(Layout { main: dto.main, hidden, windows })
+    Ok(Layout {
+        main: dto.main,
+        hidden: dto.hidden.into_iter().map(|stack| stack.0).collect(),
+        windows: dto.windows.into_iter().map(|window| window.0).collect(),
+    })
 }
 
-fn default_seed(data_dir: &Path, config: &Config) -> Profile {
-    let fresh = !data_dir.join("profiles").exists();
-    Profile::new(config.legacy_theme.clone().unwrap_or_default(), fresh)
-}
-
-fn load_profile_or_seed(store: &ProfileStore, data_dir: &Path, config: &Config, slug: &str) -> Result<(Profile, Vec<String>, bool)> {
+fn load_profile_or_seed(store: &ProfileStore, config: &Config, slug: &str) -> Result<(Profile, Vec<String>, bool)> {
     check_slug(slug)?;
     match store.load_with_warnings(slug) {
         Ok((profile, warnings)) => Ok((profile, warnings, true)),
-        Err(err) if err.code == Errc::NotFound && slug == "default" => Ok((default_seed(data_dir, config), Vec::new(), false)),
+        Err(err) if err.code == Errc::NotFound && slug == "default" => Ok((store.seed(config), Vec::new(), false)),
         Err(err) => Err(operation_error("Load profile", err)),
     }
 }
 
-fn ensure_profile_for_edit(store: &ProfileStore, data_dir: &Path, config: &Config, slug: &str) -> Result<Profile> {
-    let (profile, _, exists) = load_profile_or_seed(store, data_dir, config, slug)?;
+fn ensure_profile_for_edit(store: &ProfileStore, config: &Config, slug: &str) -> Result<Profile> {
+    let (profile, _, exists) = load_profile_or_seed(store, config, slug)?;
     if !exists {
         store.save(slug, &profile).operation("Seed default profile")?;
     }
     Ok(profile)
 }
 
-fn snapshot_locked(data_dir: &Path) -> Result<ProfilesSnapshot> {
+fn snapshot_locked(data_dir: &Path, store: &ProfileStore) -> Result<ProfilesSnapshot> {
     let config = load_config(data_dir)?;
-    let active_slug = config.profile.clone();
-    check_slug(&active_slug)?;
-    let store = ProfileStore::new(data_dir.join("profiles"));
-    let loaded = load_profile_or_seed(&store, data_dir, &config, &active_slug);
+    check_slug(&config.profile)?;
+    let loaded = load_profile_or_seed(store, &config, &config.profile);
+    let active_slug = config.profile;
     let known = loaded.as_ref().ok().and_then(|(profile, _, exists)| exists.then_some((active_slug.as_str(), profile.name.as_str())));
     let mut rows = store.list_with(known);
     if known.is_none() && let Err(index) = rows.binary_search_by(|(slug, _)| slug.cmp(&active_slug)) {
@@ -326,11 +320,11 @@ fn snapshot_locked(data_dir: &Path) -> Result<ProfilesSnapshot> {
 
 async fn with_profiles(
     data_dir: String,
-    run: impl FnOnce(&Path, &ProfileStore, &Config) -> Result<String> + Send + 'static,
+    run: impl FnOnce(&Path, &ProfileStore) -> Result<String> + Send + 'static,
 ) -> Result<String> {
     Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
         let dir = lease.data_dir();
-        run(dir, &ProfileStore::new(dir.join("profiles")), &load_config(dir)?)
+        run(dir, &ProfileStore::new(dir.join("profiles")))
     }).await
 }
 
@@ -338,9 +332,9 @@ async fn change_profiles(
     data_dir: String,
     change: impl FnOnce(&Path, &ProfileStore, &Config) -> Result<()> + Send + 'static,
 ) -> Result<String> {
-    with_profiles(data_dir, move |dir, store, config| {
-        change(dir, store, config)?;
-        encode_json(&snapshot_locked(dir)?, "Serialize profiles")
+    with_profiles(data_dir, move |dir, store| {
+        change(dir, store, &load_config(dir)?)?;
+        encode_json(&snapshot_locked(dir, store)?, "Serialize profiles")
     }).await
 }
 
@@ -348,8 +342,8 @@ async fn edit_active(
     data_dir: String, what: &'static str,
     change: impl FnOnce(&mut Profile) -> Result<()> + Send + 'static,
 ) -> Result<String> {
-    change_profiles(data_dir, move |dir, store, config| {
-        let mut profile = ensure_profile_for_edit(store, dir, config, &config.profile)?;
+    change_profiles(data_dir, move |_, store, config| {
+        let mut profile = ensure_profile_for_edit(store, config, &config.profile)?;
         change(&mut profile)?;
         store.save(&config.profile, &profile).operation(what)
     }).await
@@ -357,8 +351,8 @@ async fn edit_active(
 
 #[napi]
 pub(crate) async fn profiles_snapshot(data_dir: String) -> Result<String> {
-    Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
-        encode_json(&snapshot_locked(lease.data_dir())?, "Serialize profiles")
+    with_profiles(data_dir, |dir, store| {
+        encode_json(&snapshot_locked(dir, store)?, "Serialize profiles")
     }).await
 }
 
@@ -366,7 +360,7 @@ pub(crate) async fn profiles_snapshot(data_dir: String) -> Result<String> {
 pub(crate) async fn profiles_switch(data_dir: String, slug: String) -> Result<String> {
     check_slug(&slug)?;
     change_profiles(data_dir, move |data_dir, store, config| {
-        load_profile_or_seed(store, data_dir, config, &slug)?;
+        load_profile_or_seed(store, config, &slug)?;
         preferences::set_active_profile(data_dir, &slug)
     }).await
 }
@@ -377,8 +371,8 @@ pub(crate) async fn profiles_create(data_dir: String, input: String) -> Result<S
     let name = check_name(&input.name)?.to_owned();
     check_slug(&input.source_slug)?;
     let requested_layout = input.layout.map(convert_layout).transpose()?;
-    with_profiles(data_dir, move |data_dir, store, config| {
-        let mut source = ensure_profile_for_edit(store, data_dir, config, &input.source_slug)?;
+    with_profiles(data_dir, move |data_dir, store| {
+        let mut source = ensure_profile_for_edit(store, &load_config(data_dir)?, &input.source_slug)?;
         if input.chat_first_preview {
             source.chat_first = true;
             source.layout = Layout {
@@ -390,7 +384,7 @@ pub(crate) async fn profiles_create(data_dir: String, input: String) -> Result<S
         }
         let created_slug = store
             .create_from(&name, &source, &input.source_slug).operation("Create profile")?;
-        let snapshot = snapshot_locked(data_dir)?;
+        let snapshot = snapshot_locked(data_dir, store)?;
         encode_json(&ProfileResult::Created { created_slug, snapshot }, "Serialize created profile")
     }).await
 }
@@ -399,8 +393,8 @@ pub(crate) async fn profiles_create(data_dir: String, input: String) -> Result<S
 pub(crate) async fn profiles_rename(data_dir: String, slug: String, name: String) -> Result<String> {
     check_slug(&slug)?;
     let name = check_name(&name)?.to_owned();
-    change_profiles(data_dir, move |data_dir, store, config| {
-        let mut profile = ensure_profile_for_edit(store, data_dir, config, &slug)?;
+    change_profiles(data_dir, move |_, store, config| {
+        let mut profile = ensure_profile_for_edit(store, config, &slug)?;
         profile.name = name;
         store.save(&slug, &profile).operation("Rename profile")
     }).await
@@ -426,36 +420,29 @@ pub(crate) async fn profiles_save_layout(data_dir: String, layout: String) -> Re
 #[napi]
 pub(crate) async fn profiles_export(data_dir: String, slug: String, dest_path: String) -> Result<String> {
     check_slug(&slug)?;
-    let dest = PathBuf::from(&dest_path);
-    if dest_path.is_empty() || !dest.is_absolute() {
-        return Err(invalid_arg("Choose an absolute destination path"));
-    }
-    with_profiles(data_dir, move |data_dir, store, config| {
-        let profile = ensure_profile_for_edit(store, data_dir, config, &slug)?;
-        let warnings = store.export_snapshot(&slug, &profile, &dest).operation("Export profile")?;
+    invalid_if(!Path::new(&dest_path).is_absolute(), "Choose an absolute destination path")?;
+    with_profiles(data_dir, move |data_dir, store| {
+        let profile = ensure_profile_for_edit(store, &load_config(data_dir)?, &slug)?;
+        let warnings = store.export_snapshot(&slug, &profile, Path::new(&dest_path)).operation("Export profile")?;
         encode_json(&ProfileResult::Exported { path: dest_path, warnings }, "Serialize profile export")
     }).await
 }
 
 #[napi]
 pub(crate) async fn profiles_import(data_dir: String, src_path: String) -> Result<String> {
-    let src = PathBuf::from(&src_path);
-    if src_path.is_empty() || !src.is_absolute() {
-        return Err(invalid_arg("Choose an absolute profile archive path"));
-    }
-    Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
-        let data_dir = lease.data_dir();
-        let store = ProfileStore::new(data_dir.join("profiles"));
-        let (slug, warnings) = store.import(&src).operation("Import profile")?;
-        let snapshot = snapshot_locked(data_dir)?;
+    invalid_if(!Path::new(&src_path).is_absolute(), "Choose an absolute profile archive path")?;
+    with_profiles(data_dir, move |data_dir, store| {
+        let (slug, warnings) = store.import(Path::new(&src_path)).operation("Import profile")?;
+        let snapshot = snapshot_locked(data_dir, store)?;
         encode_json(&ProfileResult::Imported { slug, warnings, snapshot }, "Serialize profile import")
     }).await
 }
 
 #[napi]
 pub(crate) async fn profiles_active_folder(data_dir: String) -> Result<String> {
-    with_profiles(data_dir, move |data_dir, store, config| {
-        ensure_profile_for_edit(store, data_dir, config, &config.profile)?;
+    with_profiles(data_dir, move |data_dir, store| {
+        let config = load_config(data_dir)?;
+        ensure_profile_for_edit(store, &config, &config.profile)?;
         let dir = store.dir(&config.profile);
         let meta = std::fs::symlink_metadata(&dir).operation("Locate profile folder")?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -578,11 +565,7 @@ pub(crate) async fn profiles_save_bar(data_dir: String, input: String) -> Result
 }
 
 fn check_plan_id(plan: &str) -> Result<()> {
-    if plan.len() == MAX_PLAN_ID && plan.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        Ok(())
-    } else {
-        Err(invalid_arg("Invalid button run"))
-    }
+    invalid_if(plan.len() != MAX_PLAN_ID || !plan.bytes().all(|byte| byte.is_ascii_hexdigit()), "Invalid button run")
 }
 
 #[derive(Deserialize)]
@@ -720,7 +703,7 @@ fn profile_for_plan(data_dir: &Path, slug: &str) -> Result<Profile> {
         return Err(Error::from_reason(format!("Profile `{slug}` is not active")));
     }
     let store = ProfileStore::new(data_dir.join("profiles"));
-    let (profile, _, _) = load_profile_or_seed(&store, data_dir, &config, slug)?;
+    let (profile, _, _) = load_profile_or_seed(&store, &config, slug)?;
     Ok(profile)
 }
 
@@ -808,7 +791,7 @@ fn validate_plan(data_dir: &Path, app: Option<&Application>, plan: &Plan) -> Res
         return Err(revoked());
     }
     let store = ProfileStore::new(data_dir.join("profiles"));
-    let (profile, _, _) = load_profile_or_seed(&store, data_dir, &config, &plan.profile)
+    let (profile, _, _) = load_profile_or_seed(&store, &config, &plan.profile)
         .map_err(|_| revoked())?;
     if profile.origin != plan.origin {
         return Err(revoked());
