@@ -96,8 +96,6 @@ impl JamSettings {
     pub const DEFAULT_MAX_DEPTH: usize = 4;
     pub const DEFAULT_PROGRAM_TIMEOUT_SECS: u64 = 600;
 
-    pub fn is_default(&self) -> bool { self == &*DEFAULTS }
-
     pub fn with(&self, overrides: &JamOverrides) -> Self {
         Self {
             permissions: self.permissions.clone(),

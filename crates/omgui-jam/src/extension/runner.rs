@@ -720,7 +720,7 @@ pub(super) fn drive(app: &mut Runtime) {
 
 pub(super) fn launch_queued(app: &mut Runtime, key: &Key, path: &str, room: bool) -> Attempt {
     let Some(run) = run(app, key) else { return Attempt::Done; };
-    let Some((start, execution)) = run.pending_start(path) else { return Attempt::Done; };
+    let Some((start, execution)) = run.pending_agent(path) else { return Attempt::Done; };
     if run.status == RunStatus::Paused {
         return Attempt::Retry;
     }

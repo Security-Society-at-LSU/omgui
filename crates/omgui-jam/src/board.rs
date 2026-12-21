@@ -216,16 +216,6 @@ pub enum Event {
     Settings { root: String },
 }
 
-impl Event {
-    pub fn root(&self) -> &str {
-        match self {
-            Self::Created { root } | Self::Joined { root, .. } | Self::Posted { root, .. } | Self::Replied { root, .. }
-            | Self::Edited { root, .. } | Self::Deleted { root, .. } | Self::Channel { root, .. } | Self::Status { root, .. }
-            | Self::Run { root, .. } | Self::Approved { root } | Self::Permissions { root } | Self::Settings { root } => root,
-        }
-    }
-}
-
 pub fn mentions(text: &str) -> Vec<String> {
     let mut labels = Vec::new();
     add_mentions(text, &mut labels);

@@ -23,19 +23,6 @@ pub enum NodeState { #[default] Waiting, Running, Asked, Held, Done, Failed, Fau
 #[serde(rename_all = "snake_case")]
 pub enum FaultKind { Exited, NoOutcome, LaunchRefused, LaunchFailed, Disconnected, ProgramDidNotStart }
 
-impl FaultKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Exited => "exited",
-            Self::NoOutcome => "did not report an outcome",
-            Self::LaunchRefused => "launch refused",
-            Self::LaunchFailed => "launch failed",
-            Self::Disconnected => "disconnected",
-            Self::ProgramDidNotStart => "program did not start",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Resolution {
@@ -463,11 +450,7 @@ impl Run {
         else { format!("jam:{}:{row}:{attempt}", self.id) }
     }
 
-    pub fn pending_agent(&self, path: &str) -> Option<(&Start, Execution)> {
-        self.pending_start(path).map(|(start, execution)| (start.as_ref(), execution))
-    }
-
-    pub(crate) fn pending_start(&self, path: &str) -> Option<(&Arc<Start>, Execution)> {
+    pub(crate) fn pending_agent(&self, path: &str) -> Option<(&Arc<Start>, Execution)> {
         let row = self.agent_row(path)?;
         let node = &self.nodes[row];
         if node.session.is_some() || matches!(node.execution, Some(ExecutionBinding::Native { .. } | ExecutionBinding::Refused { .. })) {

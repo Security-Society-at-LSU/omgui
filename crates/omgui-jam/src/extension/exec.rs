@@ -124,17 +124,14 @@ pub(super) fn launch_queued(app: &mut Runtime, key: &Key, path: &mut String, roo
             Attempt::Retry
         }
         Ok(Authorization::Approved(command, by)) => {
-            let main = exec.main.clone();
-            let invocation = command.executable().map(|executable| Invocation {
-                executable: executable.into(), args: command.args().to_vec(), raw_arg: command.raw_arg().map(str::to_owned),
-                cwd: command.cwd().into(), label: exec.label.clone(), env: exec.env.to_vec(), timeout_ms: exec.timeout_ms,
-            }).ok_or_else(|| format!("Could not find executable for {}", command.display_command()));
+            let exec = exec.clone();
             runner::advance(app, key, |run| {
                 run.program_dispatched(path, &command);
                 run.program_approved(path, by);
                 Vec::new()
             });
-            let result = invocation.and_then(|invocation| spawn(app, &key.0, invocation));
+            let main = exec.main.clone();
+            let result = command.into_invocation(&exec).and_then(|invocation| spawn(app, &key.0, invocation));
             match result {
                 Ok(request) => {
                     app.state.exec.running.insert((key.clone(), std::mem::take(path)), Running { request, main, status: None });

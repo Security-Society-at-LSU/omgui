@@ -84,10 +84,14 @@ impl ResolvedInvocation {
     }
 
     pub fn approval_key(&self) -> &str { &self.approval_key }
-    pub fn cwd(&self) -> &Path { &self.cwd }
-    pub fn executable(&self) -> Option<&Path> { self.found.then_some(self.executable.as_path()) }
-    pub fn args(&self) -> &[OsString] { &self.args }
-    pub fn raw_arg(&self) -> Option<&str> { self.raw_arg.as_deref() }
+
+    pub(crate) fn into_invocation(self, exec: &Exec) -> Result<omgui_ext_api::Invocation, String> {
+        if !self.found { return Err(format!("Could not find executable for {}", self.display_command())); }
+        Ok(omgui_ext_api::Invocation {
+            executable: self.executable, args: self.args, raw_arg: self.raw_arg, cwd: self.cwd,
+            label: exec.label.clone(), env: exec.env.to_vec(), timeout_ms: exec.timeout_ms,
+        })
+    }
 
     pub fn display_command(&self) -> String {
         let mut command = format!("{:?}", self.executable.as_os_str());
@@ -155,7 +159,7 @@ pub(super) struct LiveProgram {
 
 impl LiveProgram {
     fn invocation(&self, resolved: &ResolvedInvocation) -> PendingExec {
-        PendingExec { command: resolved.display_command(), cwd: resolved.cwd().to_string_lossy().into_owned(),
+        PendingExec { command: resolved.display_command(), cwd: resolved.cwd.to_string_lossy().into_owned(),
             env: self.exec.env.clone(), timeout_ms: self.exec.timeout_ms, exit: self.exit.clone(),
             approval_key: Some(resolved.approval_key().to_owned()) }
     }
@@ -222,7 +226,7 @@ impl Run {
 
     pub fn held_exec(&self, path: &str) -> Option<&Exec> { Some(&self.programs[&self.held_program(path)?].exec) }
 
-    pub fn running_exec(&self, path: &str) -> Option<&Exec> { Some(&self.programs[&self.running_program(path)?].exec) }
+    pub(crate) fn running_exec(&self, path: &str) -> Option<&Arc<Exec>> { Some(&self.programs[&self.running_program(path)?].exec) }
 
     pub fn program_approved(&mut self, path: &str, by: &str) {
         let Some(row) = self.program_row(path) else { return };

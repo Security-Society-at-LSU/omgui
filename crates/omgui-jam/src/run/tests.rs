@@ -1063,7 +1063,7 @@ fn held_program_survives_restart_and_keeps_exact_command_on_release() {
     assert_eq!(recovered.held_exec("check"), Some(&initial));
     assert!(recovered.running_exec("check").is_none());
     assert_eq!(only_exec(&recovered.release("check")), &initial);
-    assert_eq!(recovered.running_exec("check"), Some(&initial));
+    assert_eq!(recovered.running_exec("check").map(Arc::as_ref), Some(&initial));
     assert_eq!(only_exec(&recovered.restarted()), &initial);
     assert_eq!(recovered.control(Control::Cancel, "user"), [
         Action::Kill { path: "check".into() }, Action::Finished(RunStatus::Cancelled),
