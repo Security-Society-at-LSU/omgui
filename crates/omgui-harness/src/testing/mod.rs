@@ -79,8 +79,7 @@ pub async fn startup_failures<S: PatchSink + Default + 'static, A: Adapter>(
     id: &str, cases: &[(&str, &str, Errc)], build: impl Fn(&mut SessionConfig, &FakeProcess, &str) -> A,
 ) {
     for &(stage, script, code) in cases {
-        let dir = tempfile::tempdir().unwrap();
-        let fake = FakeProcess::install(dir.path(), script).unwrap();
+        let (dir, fake) = FakeProcess::temporary(script).unwrap();
         let mut config = SessionConfig { session_id: id.into(), cwd: dir.path().to_owned(), ..Default::default() };
         let adapter = build(&mut config, &fake, stage);
         let error = adapter.start(config, Arc::<S>::default()).await.err().unwrap();
@@ -105,6 +104,12 @@ pub fn round_trip<C: NativeCodec>(native: &Path) {
 pub struct FakeProcess(PathBuf);
 
 impl FakeProcess {
+    pub fn temporary(script: &str) -> io::Result<(tempfile::TempDir, Self)> {
+        let dir = tempfile::tempdir()?;
+        let process = Self::install(dir.path(), script)?;
+        Ok((dir, process))
+    }
+
     pub fn install(dir: &Path, script: &str) -> io::Result<Self> {
         let dir = std::path::absolute(dir)?;
         let executable = dir.join(format!("harness{}", std::env::consts::EXE_SUFFIX));

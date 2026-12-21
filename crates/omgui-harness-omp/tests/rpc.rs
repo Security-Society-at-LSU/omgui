@@ -7,8 +7,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 fn fake(script: &str) -> (tempfile::TempDir, FakeProcess, SpawnOptions) {
-    let dir = tempfile::tempdir().unwrap();
-    let omp = FakeProcess::install(dir.path(), script).unwrap();
+    let (dir, omp) = FakeProcess::temporary(script).unwrap();
     let mut opts = SpawnOptions::new(omp.executable());
     opts.ready_timeout = Duration::from_secs(20);
     (dir, omp, opts)

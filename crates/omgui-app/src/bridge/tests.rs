@@ -61,8 +61,7 @@ async fn omp_bridge_serves_omp_tools_over_mcp() {
         format!("< prompt p{n}\n> {ack}\n> {end}\n> {done}\n")
     };
     let script = format!("{}< get_state s\n> {state}\n{}{}", handshake_v2(), call(1, "file text", false), call(2, "no such file", true));
-    let dir = tempfile::tempdir().unwrap();
-    let omp = FakeProcess::install(dir.path(), &script).unwrap();
+    let (dir, omp) = FakeProcess::temporary(&script).unwrap();
     let mut config = OmpBridgeConfig::new(dir.path(), dir.path().join("state"));
     (config.program, config.tools) = (omp.executable().to_owned(), vec!["read".into(), "edit".into()]);
     let executor = OmpExecutor::start(&config).await.unwrap();

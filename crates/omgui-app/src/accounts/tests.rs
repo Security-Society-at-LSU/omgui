@@ -28,8 +28,7 @@ async fn the_service_logs_in_lists_models_logs_out_and_dismisses_stray_dialogs()
     script.push_str(&reply("get_logout_accounts", accounts));
     script.push_str(&reply("logout", r#"{"remainingSource":"ANTHROPIC_API_KEY"}"#));
     script.push_str(&reply("logout", "{}"));
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
+    let (_dir, fake) = FakeProcess::temporary(&script).unwrap();
     let opener = Arc::new(Opener::default());
     let executables = BTreeMap::from([("omp".into(), fake.executable().to_owned())]);
     let parts = parts(&executables, opener.clone());
@@ -56,8 +55,7 @@ async fn the_service_logs_in_lists_models_logs_out_and_dismisses_stray_dialogs()
 
 #[tokio::test]
 async fn the_account_edits_the_default_role_without_losing_other_candidates() {
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), "exit 64\n").unwrap();
+    let (dir, fake) = FakeProcess::temporary("exit 64\n").unwrap();
     let config = dir.path().join("config.yml");
     std::fs::write(&config, "# keep\nmodelRoles:\n  default: old/model:low,other/model\n").unwrap();
     let launch = OmpLaunch { executable: fake.executable().to_owned().into(), cwd: None, env: vec![("PI_CODING_AGENT_DIR".into(), dir.path().as_os_str().into())] };

@@ -152,8 +152,7 @@ impl ConfigCase {
 }
 
 async fn start_with(id: &str, script: &str, model: Option<&str>, effort: Option<&str>) -> (omgui_util_api::error::Result<Box<dyn HarnessSession>>, ConfigCase) {
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), script).unwrap();
+    let (dir, fake) = FakeProcess::temporary(script).unwrap();
     let adapter = EngineAdapter::new(const { &Dialect { harness: "test-acp", probe: Probe::Handshake, ..DIALECT } }, fake.executable());
     let sink = Arc::new(WatchSink::default());
     let config = SessionConfig { session_id: id.into(), cwd: dir.path().to_owned(), model: model.map(Into::into), effort: effort.map(Into::into), ..Default::default() };
@@ -230,8 +229,7 @@ async fn a_configured_effort_without_an_effort_option_is_skipped() {
 #[tokio::test]
 async fn http_mcp_servers_the_agent_cannot_take_are_left_out() {
     use omgui_account_api::{McpServerSpec, McpTransport};
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), START).unwrap();
+    let (dir, fake) = FakeProcess::temporary(START).unwrap();
     let adapter = EngineAdapter::new(&DIALECT, fake.executable());
     let mcp_servers = vec![
         McpServerSpec { name: "surfaces".into(), transport: McpTransport::Http { url: "http://127.0.0.1:1/mcp".into(), headers: Default::default() } },
@@ -569,8 +567,7 @@ async fn resume_loads_the_stored_session_without_a_new_one_or_a_prompt() {
 < session/load load
 > {"jsonrpc":"2.0","id":{{load}},RESPONSE}
 "#.replace("RESPONSE", response);
-        let dir = tempfile::tempdir().unwrap();
-        let fake = FakeProcess::install(dir.path(), &script).unwrap();
+        let (dir, fake) = FakeProcess::temporary(&script).unwrap();
         let adapter = EngineAdapter::new(&DIALECT, fake.executable());
         let sink = Arc::new(MemorySink::new());
         let attrs: Vec<(&str, omgui_core_api::Value)> = vec![

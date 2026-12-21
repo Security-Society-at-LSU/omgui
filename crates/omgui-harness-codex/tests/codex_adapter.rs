@@ -15,8 +15,7 @@ use std::{path::Path, sync::Arc};
 
 #[tokio::test]
 async fn fake_codex_process_drives_turn_and_receives_session_overrides() {
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), include_str!("../../omgui-harness/fixtures/codex/driver.script")).unwrap();
+    let (dir, fake) = FakeProcess::temporary(include_str!("../../omgui-harness/fixtures/codex/driver.script")).unwrap();
     let cfg = SessionConfig {
         session_id: "session-invented".into(), node: "local-node".into(), cwd: dir.path().into(),
         model: Some("gpt-invented".into()),
@@ -75,15 +74,13 @@ async fn startup_errors_name_the_stage_and_hide_codex_output() {
 
 #[tokio::test]
 async fn resume_reopens_the_stored_thread_without_prompting() {
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), include_str!("../../omgui-harness/fixtures/codex/driver.script")).unwrap();
+    let (dir, fake) = FakeProcess::temporary(include_str!("../../omgui-harness/fixtures/codex/driver.script")).unwrap();
     let cfg = SessionConfig { session_id: "session-resumed".into(), cwd: dir.path().into(), ..SessionConfig::default() };
     let sink = Arc::new(MemorySink::new());
     let adapter = CodexAdapter::new("local-node").with_executable(fake.executable());
     adapter.start(cfg.clone(), sink.clone()).await.unwrap().shutdown().await.unwrap();
 
-    let dir = tempfile::tempdir().unwrap();
-    let resumed = FakeProcess::install(dir.path(), r#"< initialize init
+    let (_dir, resumed) = FakeProcess::temporary(r#"< initialize init
 > {"id":{{init}},"result":{}}
 < initialized
 < thread/resume resume
@@ -208,8 +205,7 @@ async fn settings_can_only_lower_the_ceiling_and_command_approval_does_not_resto
 > {"method":"thread/settings/updated","params":{"threadId":"source","threadSettings":{"approvalPolicy":"never"}}}
 > {"id":{{compact}},"result":{}}
 "#);
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
+    let (dir, fake) = FakeProcess::temporary(&script).unwrap();
     let adapter = CodexAdapter::new("local").with_executable(fake.executable());
     let cfg = SessionConfig {
         session_id: "settings".into(), cwd: dir.path().into(), approval_mode: Some("full".into()), ..Default::default()
@@ -289,8 +285,7 @@ fn review_includes_parent_codex_servers_and_local_hooks_but_not_instructions() {
 
 #[tokio::test]
 async fn codex_refuses_unqualified_delegated_launches_before_spawn() {
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), "exit 1\n").unwrap();
+    let (dir, fake) = FakeProcess::temporary("exit 1\n").unwrap();
     let adapter = CodexAdapter::new("local").with_executable(fake.executable());
     let _ = adapter.availability().await;
     assert!(adapter.delegation_access().is_empty());
@@ -594,8 +589,7 @@ async fn workspace_write_caller_selects_windows_sandbox_on_windows() {
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn a_silent_codex_times_out_during_startup() {
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), "# never answers\n").unwrap();
+    let (dir, fake) = FakeProcess::temporary("# never answers\n").unwrap();
     let adapter = CodexAdapter::new("local-node").with_executable(fake.executable());
     let cfg = SessionConfig { session_id: "session-silent".into(), cwd: dir.path().into(), ..SessionConfig::default() };
     let error = adapter.start(cfg, Arc::new(MemorySink::new())).await.err().unwrap();

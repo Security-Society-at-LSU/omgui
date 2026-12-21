@@ -591,8 +591,7 @@ async fn native_worker_private_lane_scopes_tools_and_revokes_cancelled_attempts(
     use omgui_tools_api::ToolOutput;
     use omgui_harness_api::NativeWorkerState;
 
-    let dir = tempfile::tempdir().unwrap();
-    let omp = FakeProcess::install(dir.path(), r#"> {"type":"ready"}
+    let (dir, omp) = FakeProcess::temporary(r#"> {"type":"ready"}
 jam > {"type":"ready","protocolVersion":1,"supportsJamWorkers":true,"jamWorkerAccess":["read-only","full"]}
 jam < start_jam_worker start
 jam > {"type":"host_tool_call","id":"early","jamAttemptId":"attempt-1","toolName":"identity","arguments":{"attemptId":"other-worker","sessionId":"lead"}}

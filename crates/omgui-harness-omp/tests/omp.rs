@@ -596,8 +596,7 @@ fn project_history_lists_titles_newest_first_once_and_deletes_with_sidecars() {
 
 #[tokio::test]
 async fn one_shot_runs_a_role_without_session_or_memory_and_reports_failures() {
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), "").unwrap();
+    let (dir, fake) = FakeProcess::temporary("").unwrap();
     std::fs::write(dir.path().join("answer"), "answer").unwrap();
     let omp = OneShot::new(fake.executable().to_owned(), dir.path());
     assert_eq!((omp.summarize())("Summarize: ".into(), "the input".into()).await.unwrap(), "answer");
@@ -664,8 +663,7 @@ fn adapter(dir: &Path, fake: &FakeProcess) -> OmpAdapter {
 async fn start_script<S: PatchSink + Default + 'static>(
     script: &str, id: &str, settings: SessionConfig,
 ) -> (tempfile::TempDir, FakeProcess, Arc<S>, Box<dyn HarnessSession>) {
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), script).unwrap();
+    let (dir, fake) = FakeProcess::temporary(script).unwrap();
     let sink = Arc::new(S::default());
     let config = SessionConfig { session_id: id.into(), cwd: dir.path().to_owned(), ..settings };
     let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
@@ -1427,8 +1425,7 @@ async fn omp_reopen_checks_that_the_saved_rewind_reaches_the_expected_leaf() {
             script.push_str(&reply("navigate_tree", r#"{"cancelled":false}"#));
             script.push_str(&reply("get_tree", &rewind_tree(leaf)));
         }
-        let dir = tempfile::tempdir().unwrap();
-        let fake = FakeProcess::install(dir.path(), &script).unwrap();
+        let (dir, fake) = FakeProcess::temporary(&script).unwrap();
         let (cfg, sink) = rewind_session(dir.path(), "e1", None);
         let dom = sink.inner.dom();
         match adapter(dir.path(), &fake).resume(cfg, &dom, sink.clone()).await {
@@ -1524,8 +1521,7 @@ async fn omp_reopens_pending_calls_for_inspection_and_accepts_an_explicit_new_tu
 
 #[tokio::test]
 async fn omp_pending_call_warning_is_redacted_from_an_exit_before_ready() {
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), concat!(
+    let (dir, fake) = FakeProcess::temporary(concat!(
         "stderr earlier diagnostic\n",
         "stderr \x1b[33mPrevious session ended while 1 tool call remained pending: bash old command `private-first-line\x1b[39m\n",
         "stderr \x1b[33mThe prior OMP process exited before recording tool result(s).\x1b[39m\n",
@@ -1594,8 +1590,7 @@ async fn omp_reopen_todos_after_rewind_come_from_the_verified_branch_not_startup
     let wrong = todo_phase("Wrong branch", &[("Later task", "completed")]);
     let mut script = session_script(&json!({"sessionId":"native-1","todoPhases":[wrong]}).to_string(), false);
     script.push_str(&navigation(rewind_todo_tree, r#"{"cancelled":false}"#, Some(json!("prior-edit"))));
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
+    let (dir, fake) = FakeProcess::temporary(&script).unwrap();
     let sink = Arc::new(WatchSink::default());
     let w = DomWriter::new(&sink.inner);
     w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, vec![
@@ -1634,8 +1629,7 @@ async fn rejected_startup_shuts_down_with_a_full_event_queue() {
     script.extend(std::iter::repeat_n(' ', 256 * 1024));
     script.push('\n');
 
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
+    let (dir, fake) = FakeProcess::temporary(&script).unwrap();
     let adapter = OmpAdapter::new(OmpAdapterConfig {
         executable: fake.executable().to_owned(),
         shutdown_grace: Duration::from_millis(180),
@@ -1657,8 +1651,7 @@ async fn dormant_omp_rewind_checks_the_native_identity_and_only_navigates_the_re
         if matches {
             script.push_str(&navigation(rewind_tree, r#"{"cancelled":false}"#, Some(Value::Null)));
         }
-        let dir = tempfile::tempdir().unwrap();
-        let fake = FakeProcess::install(dir.path(), &script).unwrap();
+        let (dir, fake) = FakeProcess::temporary(&script).unwrap();
         let (config, sink) = rewind_session(dir.path(), "prior-rewind-entry", Some("native-1"));
         let binding = rewind_target(&sink, "dormant", [(attr::ROLE, "user"), ("x-omp-entry", "e1")]);
         let source = sink.inner.dom();
@@ -1745,8 +1738,7 @@ async fn acknowledged_image_prompts_are_journaled_without_assistant_events() {
     for _ in 0..2 {
         script.push_str(&reply("prompt", r#"{"agentInvoked":false}"#));
     }
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
+    let (dir, fake) = FakeProcess::temporary(&script).unwrap();
     let pngs = [
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg==",
@@ -2350,8 +2342,7 @@ async fn closing_omp_persists_unfinished_work_without_overwriting_completed_work
         script.push_str(&format!("> {}\n", lifecycle("beta", "completed", &[])));
         script.push_str("< get_session_stats\nexit 7\n");
 
-        let dir = tempfile::tempdir().unwrap();
-        let fake = FakeProcess::install(dir.path(), &script).unwrap();
+        let (dir, fake) = FakeProcess::temporary(&script).unwrap();
         let store = Store::new(dir.path().join("journal"), JournalOptions::default()).unwrap();
         let library = Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly));
         let live = library.create("app").unwrap();
@@ -2650,8 +2641,7 @@ async fn side_questions_stream_records_and_deltas_against_a_fake_omp() {
 #[tokio::test]
 async fn the_validator_runs_omp_in_a_temporary_agent_dir_and_reports_refusals() {
     use omgui_settings_api::validation::SettingsValidator;
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), "").unwrap();
+    let (dir, fake) = FakeProcess::temporary("").unwrap();
     std::fs::write(dir.path().join("config-response"), r#"{"modelRoles":{"value":{"smol":"openai/gpt"}}}"#).unwrap();
     let validator = omgui_harness_omp::OmpProgram::from(fake.executable().to_owned());
     let roles = |smol: &str| [("modelRoles".to_owned(), json!({"smol": smol}))];
@@ -2664,8 +2654,7 @@ async fn the_validator_runs_omp_in_a_temporary_agent_dir_and_reports_refusals() 
 async fn a_launch_missing_some_built_in_tools_retries_with_the_rest_and_never_prompts() {
     let state = r#"{"sessionId":"native-1","isStreaming":false}"#;
     let script = format!("stderr Built-in tool wait is unavailable in this session: wait, todo.\nexit 3\n{}", session_script(state, false));
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
+    let (dir, fake) = FakeProcess::temporary(&script).unwrap();
     let config = SessionConfig { session_id: "app-retry".into(), cwd: dir.path().to_owned(), disabled_tools: vec!["web_search".into()], ..Default::default() };
     let error = adapter(dir.path(), &fake).start(config, Arc::new(WatchSink::default())).await.err().unwrap();
     assert_eq!(error.code, Errc::Closed);

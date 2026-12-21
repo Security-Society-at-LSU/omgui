@@ -81,8 +81,7 @@ async fn account_status_comes_from_session_list() {
         (r#""result":{"sessions":[]}"#, SignInState::SignedIn { method: SignInMethod::Other("unknown".into()), account: None }),
         (r#""error":{"code":-32601,"message":"Method not found"}"#, SignInState::Unknown { reason: unknown.into() }),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let fake = FakeProcess::install(dir.path(), &script.replace("RESPONSE", response)).unwrap();
+        let (_dir, fake) = FakeProcess::temporary(&script.replace("RESPONSE", response)).unwrap();
         let account = (antigravity::BACKEND.account)(Some(fake.executable().to_owned())).unwrap();
         assert_eq!(account.sign_in_state().await, expected);
         assert_eq!(fake.args(), ["acp"]);
