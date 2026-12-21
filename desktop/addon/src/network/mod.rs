@@ -21,21 +21,20 @@ pub fn peer_host() -> omgui_node_peers::PeerHost {
         load: |lease| Box::pin(crate::runtime::load_peers(lease)),
         netd: crate::runtime::netd,
         configure: |data, node| {
-            let config = ConfigStore::in_dir(data).load().unwrap_or_default();
+            let config = ConfigStore::in_dir(data).load_shared().unwrap_or_default();
             node.bind.set_port(config.network.port);
             node.mdns = config.network.discovery.mdns;
             node.tailscale = config.network.effective_tailscale();
         },
         sharing: |data| {
-            let config = ConfigStore::in_dir(data).load().unwrap_or_default();
-            (config.remote_hosts.into_keys().collect(), matches!(config.network.relay, Relay::Url(_)))
+            let config = ConfigStore::in_dir(data).load_shared().unwrap_or_default();
+            (config.remote_hosts.keys().cloned().collect(), matches!(config.network.relay, Relay::Url(_)))
         },
         save_tailscale: |data, change| {
             ConfigStore::in_dir(data).edit(|config| {
-                let previous = config.network.tailscale.take();
-                let mut settings = previous.clone().unwrap_or_else(|| config.network.effective_tailscale());
+                let mut settings = config.network.effective_tailscale();
                 change(&mut settings);
-                config.network.tailscale = Some(settings.clone());
+                let previous = config.network.tailscale.replace(settings.clone());
                 if let Err(error) = config.validate() {
                     config.network.tailscale = previous;
                     return Err(error.to_string());

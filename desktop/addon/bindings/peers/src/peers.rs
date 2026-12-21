@@ -48,6 +48,7 @@ struct Slot {
     inner: AsyncMutex<Inner>,
 }
 
+#[derive(Default)]
 struct Inner {
     screen_id: u64,
     peers: Option<Arc<dyn Peers>>,
@@ -57,21 +58,6 @@ struct Inner {
     tailscale_notice: Option<String>,
     system_tailscale: bool,
     screen: Screen,
-}
-
-impl Default for Inner {
-    fn default() -> Self {
-        Self {
-            screen_id: 0,
-            peers: None,
-            start_error: None,
-            tailscale: omgui_settings_api::DEFAULT_TAILSCALE,
-            tailscale_applying: false,
-            tailscale_notice: None,
-            system_tailscale: false,
-            screen: Screen::default(),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -147,27 +133,6 @@ impl Slot {
             app.stop_peer_node().await;
         }
     }
-}
-
-async fn start(lease: &Lease, app: &Arc<dyn Peers>, slot: &Slot) -> Result<()> {
-    let mut inner = slot.inner.lock().await;
-    if inner.peers.is_some() {
-        return Ok(());
-    }
-    let data = lease.data_dir().to_path_buf();
-    let mut node = NodeConfig::new(p2p_data_dir(lease.data_dir()), hostname(), env!("CARGO_PKG_VERSION"));
-    node.netd = (host().netd)(lease.state());
-    let (node, system_tailscale) = blocking(move || {
-        (host().configure)(&data, &mut node);
-        Ok((node, omgui_exec::program::which("tailscale").is_some()))
-    }).await?;
-
-    inner.tailscale = node.tailscale.clone();
-    inner.tailscale_notice = None;
-    inner.system_tailscale = system_tailscale;
-    inner.peers = Some(app.clone());
-    inner.start_error = app.start_peer_node(node).await.err().map(|error| error.to_string());
-    Ok(())
 }
 
 fn hostname() -> String {
@@ -309,8 +274,8 @@ fn remaining(ms: i64) -> String {
     format!("{}{name}", n.div_ceil(unit))
 }
 
-fn line(text: impl Into<String>, tone: &str) -> Value {
-    json!({ "text": text.into(), "tone": tone })
+fn line(text: impl AsRef<str>, tone: &str) -> Value {
+    json!({ "text": text.as_ref(), "tone": tone })
 }
 
 fn endpoint_line(endpoint: &Endpoint) -> Value {
@@ -327,7 +292,7 @@ fn endpoint_line(endpoint: &Endpoint) -> Value {
 fn availability_line(availability: &Availability) -> Value {
     match availability {
         Availability::Off(message) => line(format!("off: {message}"), "faint"),
-        Availability::Active(message) => line(message.clone(), "ok"),
+        Availability::Active(message) => line(message, "ok"),
         Availability::Failed(message) => line(format!("failed: {message}"), "faint"),
     }
 }
@@ -600,12 +565,33 @@ impl Request {
         let app = (host().load)(&lease).await?;
         let slot = lease.state().resource::<Slot>();
         if restart { slot.stop().await; }
-        start(&lease, &app, &slot).await?;
+        let mut inner = slot.inner.lock().await;
+        if inner.peers.is_none() {
+            let data = lease.data_dir().to_path_buf();
+            let mut node = NodeConfig::new(p2p_data_dir(&data), hostname(), env!("CARGO_PKG_VERSION"));
+            node.netd = (host().netd)(lease.state());
+            let (node, system_tailscale) = blocking(move || {
+                (host().configure)(&data, &mut node);
+                Ok((node, omgui_exec::program::which("tailscale").is_some()))
+            }).await?;
+
+            inner.tailscale = node.tailscale.clone();
+            inner.tailscale_notice = None;
+            inner.system_tailscale = system_tailscale;
+            inner.peers = Some(app.clone());
+            inner.start_error = app.start_peer_node(node).await.err().map(|error| error.to_string());
+        }
+        drop(inner);
         Ok(Self { lease, app, slot })
     }
 
     async fn reply(&self) -> Result<String> {
         to_string(&snapshot(self).await?)
+    }
+
+    async fn reply_with(&self, mut result: Value) -> Result<String> {
+        result["snapshot"] = snapshot(self).await?;
+        to_string(&result)
     }
 }
 
@@ -726,7 +712,7 @@ async fn peers_revoke_grant(data_dir: String, grant: String) -> Result<String> {
 async fn peers_scan_tailnet(data_dir: String) -> Result<String> {
     let (request, node) = with_node(data_dir).await?;
     let found = node.scan_tailscale().await.operation("Scan the tailnet")?;
-    to_string(&json!({ "found": found, "snapshot": snapshot(&request).await? }))
+    request.reply_with(json!({ "found": found })).await
 }
 
 async fn apply_tailscale(data_dir: String, change: impl FnOnce(&mut TailscaleSettings) + Send + 'static, auth_key: Option<String>, logout: bool) -> Result<String> {
@@ -996,7 +982,7 @@ async fn peers_fork_remote_session(data_dir: String, peer: String, session: Stri
     let session = parse_session(&session)?;
     let (request, _) = with_node(data_dir).await?;
     let id = request.app.fork_remote_session(&peer.to_string(), session).await.operation("Fork the remote session")?;
-    to_string(&json!({ "sessionId": id, "snapshot": snapshot(&request).await? }))
+    request.reply_with(json!({ "sessionId": id })).await
 }
 
 #[cfg(test)]
@@ -1004,23 +990,27 @@ mod tests {
     use super::*;
     use omgui_napi::test_host::{response, with_workspace};
 
-    async fn with_offline_node(run: impl AsyncFnOnce(&str)) {
+    #[track_caller]
+    fn rejects(result: Result<impl std::fmt::Debug>, reason: &str) {
+        assert_eq!(result.unwrap_err().reason, reason);
+    }
+
+    async fn with_offline_node(run: impl AsyncFnOnce(&str, &Slot)) {
         with_workspace(async |dir| {
             let app = omgui_app_node::offline_peers(dir).await;
             let slot = Lease::acquire(dir.into()).await.unwrap().state().resource::<Slot>();
             slot.inner.lock().await.peers = Some(app);
-            run(dir).await;
+            run(dir, &slot).await;
         }).await;
     }
 
     #[tokio::test]
     async fn offline_peer_edits_round_trip_without_adding_this_node() {
-        with_offline_node(async |dir| {
+        with_offline_node(async |dir, _| {
             let initial = response(peers_snapshot(dir.into()).await);
             assert_eq!(initial["node"]["listening"], false);
             let own = initial["node"]["key"].as_str().unwrap();
-            let error = peers_add_peer(dir.into(), own.into(), String::new()).await.unwrap_err();
-            assert_eq!(error.reason, OWN_KEY);
+            rejects(peers_add_peer(dir.into(), own.into(), String::new()).await, OWN_KEY);
 
             let key = omgui_app_node::test_peer_id().to_string();
             let added = response(peers_add_peer(dir.into(), key.clone(), String::new()).await);
@@ -1037,16 +1027,14 @@ mod tests {
 
     #[tokio::test]
     async fn offline_grants_require_a_saved_peer_and_revocation_survives_refresh() {
-        with_offline_node(async |dir| {
+        with_offline_node(async |dir, _| {
             let key = omgui_app_node::test_peer_id().to_string();
             let input = json!({
                 "peer":key, "resource":"folder", "permission":"view", "ttlHours":1,
                 "reshare":false, "futureSessions":false, "sshConfirmed":false
             }).to_string();
-            let error = peers_issue_grant(dir.into(), input.clone(), Some(dir.into())).await.unwrap_err();
-            assert_eq!(error.reason, "Add this peer before granting it access");
-            let error = peers_add_nearby(dir.into(), "not-a-key".into()).await.unwrap_err();
-            assert_eq!(error.reason, INVALID_KEY);
+            rejects(peers_issue_grant(dir.into(), input.clone(), Some(dir.into())).await, "Add this peer before granting it access");
+            rejects(peers_add_nearby(dir.into(), "not-a-key".into()).await, INVALID_KEY);
             peers_add_peer(dir.into(), key.clone(), String::new()).await.unwrap();
             let issued = response(peers_issue_grant(dir.into(), input, Some(dir.into())).await);
             let grant = &issued["grants"][0];
@@ -1066,48 +1054,39 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_tailscale_keeps_settings_without_discovery_or_login() {
-        with_offline_node(async |dir| {
+        with_offline_node(async |dir, _| {
             let disabled = response(peers_set_tailscale_mode(dir.into(), "off".into()).await);
             assert_eq!(disabled["tailscale"]["mode"], "off");
-            let error = peers_set_tailscale_mode(dir.into(), "Off".into()).await.unwrap_err();
-            assert_eq!(error.reason, "Invalid Tailscale mode");
+            rejects(peers_set_tailscale_mode(dir.into(), "Off".into()).await, "Invalid Tailscale mode");
             let saved = response(peers_save_tailscale_settings(dir.into(), "  studio  ".into(), false).await);
             assert_eq!(saved["tailscale"]["hostname"], "studio");
             assert_eq!(saved["tailscale"]["ready"], false);
             let error = peers_scan_tailnet(dir.into()).await.unwrap_err();
             assert!(error.reason.contains("Tailscale discovery is off"));
             assert_eq!(peers_tailscale_auth_url(dir.into()).await.unwrap(), None);
-            let error = peers_submit_tailscale_auth_key(dir.into(), "  ".into()).await.unwrap_err();
-            assert_eq!(error.reason, "Enter a Tailscale auth key");
-            let error = peers_tailscale_logout(dir.into()).await.unwrap_err();
-            assert_eq!(error.reason, "Built-in Tailscale is not selected");
+            rejects(peers_submit_tailscale_auth_key(dir.into(), "  ".into()).await, "Enter a Tailscale auth key");
+            rejects(peers_tailscale_logout(dir.into()).await, "Built-in Tailscale is not selected");
 
             omgui_napi::shutdown(dir.into()).await.unwrap();
-            let error = peers_restart_node(dir.into()).await.unwrap_err();
-            assert_eq!(error.reason, "The desktop workspace has shut down");
+            rejects(peers_restart_node(dir.into()).await, "The desktop workspace has shut down");
         }).await;
     }
 
     #[tokio::test]
     async fn folder_preview_is_private_to_the_current_screen_and_read_only() {
-        with_offline_node(async |dir| {
+        with_offline_node(async |dir, slot| {
             let peer = omgui_app_node::test_peer_id().to_string();
-            let error = peers_open_folder(dir.into(), peer.clone(), "/srv".into()).await.unwrap_err();
-            assert_eq!(error.reason, "This folder is no longer shared with this node");
-            let lease = Lease::acquire(dir.into()).await.unwrap();
-            let slot = lease.state().resource::<Slot>();
+            rejects(peers_open_folder(dir.into(), peer.clone(), "/srv".into()).await, "This folder is no longer shared with this node");
             let share = || Arc::new(Share { peer: peer.clone(), name: "Studio".into(), path: "/srv".into(), can_write: false });
             slot.inner.lock().await.open_screen(Screen::Folder(Folder {
                 share: share(),
                 file: Some(OpenFile { path: "a".into(), size: 6, text: Some("secret".into()) }),
                 ..Default::default()
             }));
-            drop(lease);
             let view = response(peers_snapshot(dir.into()).await);
             assert_eq!(view["screen"]["file"], json!({"path":"a","size":6,"binary":false}));
             assert_eq!(peers_folder_file_text(dir.into(), "1".into(), "b".into()).await.unwrap(), None);
-            let error = peers_save_folder_file(dir.into(), "1".into(), "a".into(), "edit".into()).await.unwrap_err();
-            assert_eq!(error.reason, "Studio shared this folder read only");
+            rejects(peers_save_folder_file(dir.into(), "1".into(), "a".into(), "edit".into()).await, "Studio shared this folder read only");
             assert_eq!(peers_folder_file_text(dir.into(), "1".into(), "a".into()).await.unwrap().as_deref(), Some("secret"));
             let closed = response(peers_close_folder_file(dir.into(), "1".into()).await);
             assert!(closed["screen"]["file"].is_null());
@@ -1120,24 +1099,21 @@ mod tests {
             let panel = response(peers_close_screen(dir.into(), "2".into()).await);
             assert_eq!(panel["screen"]["kind"], "panel");
             let stale = "This Peers screen is no longer open";
-            assert_eq!(peers_list_folder(dir.into(), "1".into(), String::new()).await.unwrap_err().reason, stale);
-            assert_eq!(peers_open_folder_file(dir.into(), "1".into(), "a".into()).await.unwrap_err().reason, stale);
+            rejects(peers_list_folder(dir.into(), "1".into(), String::new()).await, stale);
+            rejects(peers_open_folder_file(dir.into(), "1".into(), "a".into()).await, stale);
         }).await;
     }
 
     #[tokio::test]
     async fn remote_session_actions_reject_invalid_ids_and_stale_screens() {
-        with_offline_node(async |dir| {
+        with_offline_node(async |dir, _| {
             let peer = omgui_app_node::test_peer_id().to_string();
-            let error = peers_open_remote_session(dir.into(), peer.clone(), String::new()).await.unwrap_err();
-            assert_eq!(error.reason, "Invalid remote session id");
-            let error = peers_fork_remote_session(dir.into(), peer, "s".repeat(257)).await.unwrap_err();
-            assert_eq!(error.reason, "Invalid remote session id");
+            rejects(peers_open_remote_session(dir.into(), peer.clone(), String::new()).await, "Invalid remote session id");
+            rejects(peers_fork_remote_session(dir.into(), peer, "s".repeat(257)).await, "Invalid remote session id");
             let stale = "This Peers screen is no longer open";
-            assert_eq!(peers_remote_transcript(dir.into(), "1".into()).await.unwrap_err().reason, stale);
-            assert_eq!(peers_send_remote_prompt(dir.into(), "1".into(), "hello".into()).await.unwrap_err().reason, stale);
-            let error = peers_answer_remote_decision(dir.into(), "1".into(), "7".into(), vec!["Allow".into()], String::new()).await.unwrap_err();
-            assert_eq!(error.reason, stale);
+            rejects(peers_remote_transcript(dir.into(), "1".into()).await, stale);
+            rejects(peers_send_remote_prompt(dir.into(), "1".into(), "hello".into()).await, stale);
+            rejects(peers_answer_remote_decision(dir.into(), "1".into(), "7".into(), vec!["Allow".into()], String::new()).await, stale);
         }).await;
     }
 
