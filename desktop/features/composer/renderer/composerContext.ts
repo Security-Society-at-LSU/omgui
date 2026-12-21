@@ -14,7 +14,13 @@ interface ComposerOptions {
   id: string | null;
   project?: string | null;
   openRules: () => void;
+  pluginMenu: ReactNode;
+  chooseFolder?: () => Promise<string | undefined>;
+  newWithHarness: (harness: string) => void;
   openProjects: () => void;
+  openDecisions: () => void;
+  projectMenu?: ReactNode;
+  peerMenu?: ReactNode;
   commandSearch: ReactNode;
   onControlAccess?: (access: ComposerControlAccess | undefined) => void;
   harness?: string | null;

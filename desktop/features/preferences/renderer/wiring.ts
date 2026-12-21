@@ -1,5 +1,5 @@
 export {
-  AppearanceSettings, ModelRoles, PreferencesPanel, useDesktopPreferences, type ChatRulesContext, type SettingsLeaveGuard,
+  settingsTabs, configTabs, type ConfigsTab, type SettingsTab, AppearanceSettings, ModelRoles, PreferencesPanel, useDesktopPreferences, type ChatRulesContext, type SettingsLeaveGuard,
 } from './PreferencesPanel';
 export {providePreferences} from './slots';
 export {stepChatTextSize} from './PreferencesPanel';

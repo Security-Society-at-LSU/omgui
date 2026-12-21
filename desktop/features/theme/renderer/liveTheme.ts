@@ -45,7 +45,63 @@ export function watchThemeUpdates(events: EventTarget, desktop: boolean, onWorks
   return () => clearInterval(timer);
 }
 
+function trackScrolling(root: HTMLElement) {
+  const timers = new Map<Element, ReturnType<typeof setTimeout>>();
+  let hovered: Element | undefined;
+
+  function setHovered(element?: Element) {
+    if (element === hovered) return;
+    if (hovered && !timers.has(hovered)) hovered.removeAttribute('data-omgui-scrolling');
+    hovered = element;
+    hovered?.setAttribute('data-omgui-scrolling', '');
+  }
+
+  function pointerMove(event: PointerEvent) {
+    const element = event.target as HTMLElement;
+    if (event.pointerType === 'touch' || !element.offsetWidth) return setHovered();
+    const vertical = element.scrollHeight > element.clientHeight;
+    const horizontal = element.scrollWidth > element.clientWidth;
+    if (!vertical && !horizontal) return setHovered();
+
+    const rect = element.getBoundingClientRect();
+    const x = (event.clientX - rect.left) * element.offsetWidth / rect.width - element.clientLeft;
+    const y = (event.clientY - rect.top) * element.offsetHeight / rect.height - element.clientTop;
+    const onBar = (vertical && (x < 0 || x >= element.clientWidth)) ||
+      (horizontal && (y < 0 || y >= element.clientHeight));
+    setHovered(onBar ? element : undefined);
+  }
+
+  function pointerOut(event: PointerEvent) {
+    if (event.target === hovered) setHovered();
+  }
+
+  function reveal(event: Event) {
+    const element = event.target as Element;
+    if (!element?.classList) return;
+    if (!timers.has(element)) element.setAttribute('data-omgui-scrolling', '');
+    clearTimeout(timers.get(element));
+    timers.set(element, setTimeout(() => {
+      timers.delete(element);
+      if (element !== hovered) element.removeAttribute('data-omgui-scrolling');
+    }, 450));
+  }
+  root.addEventListener('pointermove', pointerMove, {capture: true, passive: true});
+  root.addEventListener('pointerout', pointerOut, true);
+  root.addEventListener('scroll', reveal, {capture: true, passive: true});
+  return () => {
+    root.removeEventListener('pointermove', pointerMove, true);
+    root.removeEventListener('pointerout', pointerOut, true);
+    root.removeEventListener('scroll', reveal, true);
+    setHovered();
+    for (const [element, timer] of timers) {
+      clearTimeout(timer);
+      element.removeAttribute('data-omgui-scrolling');
+    }
+  };
+}
+
 export function attachTheme(root: HTMLElement) {
+  const stopScrolling = trackScrolling(root);
   roots.add(root);
   if (painted) applyTheme(painted, root);
   if (roots.size === 1) {
@@ -60,6 +116,7 @@ export function attachTheme(root: HTMLElement) {
     document.addEventListener('visibilitychange', onVisibilityChange);
   }
   return () => {
+    stopScrolling();
     roots.delete(root);
     applyTheme(null, root);
     if (!roots.size) {

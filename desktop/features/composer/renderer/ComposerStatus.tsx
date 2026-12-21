@@ -86,11 +86,11 @@ export function ComposerStatus({phase, transcript, canInterrupt, rotateWords}: {
     <>
       <VisuallyHidden role="status">{rotating ? labels.working : label}</VisuallyHidden>
       {phase && (
-        <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap" className="composer-status" data-phase={phase} data-activity={activity?.kind}>
-          <HStack gap={2} vAlign="center" wrap="wrap" className="composer-status-primary">
+        <HStack gap={2} vAlign="center" hAlign="between" className="composer-status" data-phase={phase} data-activity={activity?.kind}>
+          <HStack gap={2} vAlign="center" className="composer-status-primary">
             {phase !== 'waiting' && phase !== 'working' && <Spinner size="sm" aria-hidden="true" />}
             <Text type="supporting" weight="semibold" className={phase === 'working' ? 'composer-working-label' : undefined}
-              color={phase === 'waiting' ? 'secondary' : 'primary'} wordBreak="break-word" aria-hidden="true">
+              color={phase === 'waiting' ? 'secondary' : 'primary'} maxLines={1} aria-hidden="true">
               {label}
             </Text>
           </HStack>

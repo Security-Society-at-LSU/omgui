@@ -29,8 +29,8 @@ export function ListHeader({title, count, children, onRefresh, loading}: {
         <Badge label={count} />
       </HStack>
       <HStack gap={2} align="center" wrap="wrap">
-        {children}
         <Button label="Refresh" size="sm" variant="ghost" isLoading={loading} onClick={onRefresh} />
+        {children}
       </HStack>
     </HStack>
   );
@@ -44,14 +44,17 @@ export function ListNotice({children, error}: {children: string; error?: boolean
   );
 }
 
-export function HistoryList({title, keepRowsWhileLoading, query, setQuery, placeholder, controls, loading, error, onRetry, children}: {
+export function HistoryList({title, keepRowsWhileLoading, onEnter, autoFocus, query, setQuery, placeholder, controls, loading, error, onRetry, children}: {
+  onEnter: () => void; autoFocus?: boolean;
   title: string; query: string; setQuery: (query: string) => void; placeholder: string; controls?: ReactNode;
   keepRowsWhileLoading?: boolean; loading: boolean | 'refreshing'; error?: string; onRetry: () => void; children: ReactNode[];
 }) {
   const noun = title.toLowerCase();
   return (
     <>
-      <TextInput label={`Search ${noun}`} isLabelHidden placeholder={placeholder} value={query} width="100%" onChange={setQuery} />
+      <TextInput label={`Search ${noun}`} isLabelHidden placeholder={placeholder} value={query} width="100%"
+        startIcon="search" hasClear hasAutoFocus={autoFocus} onChange={setQuery}
+        onEnter={() => { if (loading !== true && query.trim()) onEnter(); }} />
       {controls}
       {error && (
         <HStack gap={2} align="center" wrap="wrap">

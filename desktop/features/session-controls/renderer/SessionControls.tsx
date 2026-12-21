@@ -5,7 +5,7 @@ import {Button} from '@astryxdesign/core/Button';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Popover} from '@astryxdesign/core/Popover';
-import {Selector, SelectorOption} from '@astryxdesign/core/Selector';
+import {Selector} from '@astryxdesign/core/Selector';
 import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps} from 'react';
@@ -16,8 +16,8 @@ import {InputIcon} from '../../../ui/InputIcons';
 import {isOmpModelId, ompDraftReadiness} from './draftModel';
 import {modelErrorText} from '../shared/api';
 import {controlChanges} from './controlChanges';
-import {buildModelControlPlan} from './modelIdentity';
-import {modelMark} from './ModelMarks';
+import {buildModelControlPlan, resolveModelIdentity} from './modelIdentity';
+import {DesktopModelMenu} from './DesktopModelMenu';
 import {createCatalogWatches, mergeSessionCatalog, type CatalogWatches} from './sessionCatalog';
 import {useSessionChanges} from '../../../ui/sessionFeed';
 import {MobileModelSheet} from './MobileModelSheet';
@@ -78,10 +78,10 @@ export function effortLabel(value: string): string {
 }
 
 const permissionCopy: Record<string, [string, string]> = {
-  'always-ask': ['Ask first', 'Reads run; edits and commands ask'],
-  'always-ask-cached': ['Ask and remember', 'Asks before file reads and writes; Allow for this session remembers the approved file, folder, target or tool'],
-  write: ['Auto-edit', 'Reads and edits run; commands ask'],
-  yolo: ['Full access', 'Tools can run without asking'],
+  'always-ask': ['Ask first', 'Ask before edits and commands'],
+  'always-ask-cached': ['Ask and remember', 'Ask for reads too. Reuse session approvals.'],
+  write: ['Auto-edit', 'Ask only before commands'],
+  yolo: ['Full access', 'No approval prompts'],
   default: ['Ask when needed', 'Ask before tools that require approval'],
   plan: ['Plan', 'Review a plan before edits'],
   dontAsk: ['Approved tools only', 'Deny tools outside the allow rules'],
@@ -105,18 +105,14 @@ type PickerProps = Pick<ComponentProps<typeof Selector>,
   onChange: (value: string) => void;
 };
 
-function ControlPicker({label, icon, inheritedLabel, renderValue, ...props}: PickerProps & {
+function ControlPicker({label, icon, ...props}: PickerProps & {
   label: string;
   icon?: ComponentProps<typeof Selector>['startIcon'];
-  inheritedLabel?: string;
 }) {
   const mobile = useMobileBrowser();
   return <Selector {...props} label={label} isLabelHidden size="sm" variant="ghost" placement="above"
     presentation={mobile ? 'adaptive' : undefined}
-    containerClassName="session-control-picker" controlClassName="session-control-trigger" startIcon={icon}
-    renderValue={props.value === emptyChoice && inheritedLabel
-      ? () => <Text as="span" type="inherit" className="session-control-value" maxLines={1}>{inheritedLabel}</Text>
-      : renderValue} />;
+    containerClassName="session-control-picker" controlClassName="session-control-trigger" startIcon={icon} />;
 }
 
 function ModelEntry({label, model, isOmp, disabled, onSet, onReset}: {
@@ -163,8 +159,7 @@ function permissionOption(id: string, harness: string, isDraft: boolean) {
   const label = copy?.[0] ?? (harness === 'codex' ? 'Unverified' : id);
   let description = copy?.[1];
   if (harness === 'omp' && id === 'yolo') {
-    const applies = isDraft ? 'For this new chat only.' : 'For this chat only, from your next message.';
-    description = `${description}. ${applies} The default for other existing and future OMP chats is unchanged.`;
+    description = isDraft ? 'Skip approvals for this chat only' : 'Skip approvals for this chat only, starting next message';
   } else if (harness === 'antigravity' && id === 'auto') {
     description = 'Antigravity’s most permissive mode; tools can run without asking';
   }
@@ -181,7 +176,7 @@ export function SessionControls(props: SessionControlsProps) {
 }
 
 function Controls({session, harness, project = null, workspaceRevision, onControlAccess, onModelReady,
-  resume, resuming, sending, settingsHost, feedbackHost}: SessionControlsProps) {
+  resume, resuming, sending, settingsHost, feedbackHost, composingGoal, onComposeGoal}: SessionControlsProps) {
   const subscribeSession = useSessionChanges();
   const mobile = useMobileBrowser();
   const draft = useSyncExternalStore(subscribe, () => harness && !session ? sessionLaunchChoices(harness, project) : undefined);
@@ -247,7 +242,8 @@ function Controls({session, harness, project = null, workspaceRevision, onContro
         else if (catalogBound !== next.bound || (previous && next.bound && previous.model !== next.model &&
             !previous.models.some(model => model.id === next.model))) pending = true;
         if (!catalog && previous && previous.bound === next.bound && previous.model === next.model && previous.role === next.role &&
-            previous.effort === next.effort && previous.mode === next.mode && previous.planUnavailable === next.planUnavailable &&
+            previous.effort === next.effort && previous.mode === next.mode && previous.goalStatus === next.goalStatus &&
+            previous.planUnavailable === next.planUnavailable &&
             previous.permission === next.permission && previous.delegatedAccess === next.delegatedAccess &&
             previous.modelPending === next.modelPending && previous.permissionOnResume === next.permissionOnResume) return;
         if (catalog && next.harness === 'omp' && (next.modelUnavailable || next.rolesUnavailable)) {
@@ -391,25 +387,16 @@ function Controls({session, harness, project = null, workspaceRevision, onContro
     return commitChange(kind, value, modelEffort);
   }, [state, disabled, lockedPreset, commitChange]);
 
-  const controlAccess = useMemo((): ComposerControlAccess | undefined => state && ({
-    session, project, state, model: effectiveModel, role, effort, efforts, disabled, select: change,
-  }), [session, project, state, effectiveModel, role, effort, efforts, disabled, change]);
-  useLayoutEffect(() => { onControlAccess?.(controlAccess); }, [controlAccess, onControlAccess]);
-  useLayoutEffect(() => () => { onControlAccess?.(undefined); }, [onControlAccess]);
   const hasReset = Boolean(session && state?.modelPending);
-  const modelControls = useMemo(() => {
-    if (!state) return;
-    const plan = buildModelControlPlan({state, draft, isDraft, needsModel, hasReset, emptyChoice, resetChoice});
-    const options: ComponentProps<typeof Selector>['options'] = plan.options.map(option => ({
-      value: option.value,
-      label: plan.hasSearch ? option.searchLabel : option.displayLabel,
-      description: option.description,
-      icon: option.isAction ? undefined : modelMark(option.brand),
-    }));
-    return {plan, options};
-  }, [state, draft, isDraft, needsModel, hasReset]);
+  const plan = useMemo(() => state && buildModelControlPlan({
+    state, draft, isDraft, needsModel, hasReset, emptyChoice, resetChoice,
+  }), [state, draft, isDraft, needsModel, hasReset]);
   const permissionList = useMemo(() => {
-    if (!state) return;
+    if (!state || (!lockedPreset && !state.delegatedAccess && !state.permissions.length)) return;
+    if (state.delegatedAccess) return {
+      label: ceilingLabels[state.delegatedAccess] ?? state.delegatedAccess, value: emptyChoice,
+      options: [], locked: 'Permissions set by the delegating session',
+    };
     const permission = isDraft ? draft?.permission : state.permission;
     const optionFor = (id: string) => permissionOption(id, state.harness, isDraft);
     const permissions = state.permissions.map(optionFor);
@@ -421,55 +408,61 @@ function Controls({session, harness, project = null, workspaceRevision, onContro
     if (isDraft || !permission) permissions.unshift({
       value: emptyChoice, label: permissionDefault,
       description: state.harness === 'omp'
-        ? 'The saved OMP default applies to existing and future OMP chats without a chat-specific choice.'
+        ? 'Follow the saved OMP setting'
         : '',
     });
-    return {permission, inheritedPermission, permissions};
+    const selected = permissions.find(item => item.value === (permission ?? emptyChoice));
+    const label = !permission && inheritedPermission ? inheritedPermission : selected?.label ?? permissionDefault;
+    return {value: permission ?? emptyChoice, options: permissions, label, locked: lockedPreset ? codexRestart : undefined};
   }, [state, draft?.permission, isDraft, lockedPreset]);
 
   const resetModel = session && state?.modelPending ? () => void applySelection(session, {kind: 'resetModel'}) : undefined;
-  const showModel = Boolean(state && modelControls && (modelControls.plan.hasModels || state.modelUnavailable || resetModel));
-  const showPermissions = Boolean(state && (state.delegatedAccess || lockedPreset || state.permissions.length > 0));
+  const showModel = Boolean(state && plan && (plan.hasModels || state.modelUnavailable || resetModel));
+  const controlAccess = useMemo((): ComposerControlAccess | undefined => state && ({
+    session, project, state, model: effectiveModel, role, effort, efforts, disabled, permissions: permissionList, select: change,
+    startGoal: async (id, value) => { await controlChanges.apply(id, {kind: 'goal', value}); },
+  }), [session, project, state, effectiveModel, role, effort, efforts, disabled, change, permissionList]);
+  useLayoutEffect(() => { onControlAccess?.(controlAccess); }, [controlAccess, onControlAccess]);
+  useLayoutEffect(() => () => { onControlAccess?.(undefined); }, [onControlAccess]);
 
-  const modelControl = state && modelControls ? (
+  const modelControl = state && plan ? (
     waitingForModel ? (
-      <Button label={`Model: ${modelControls.plan.manualLabel}`} variant="ghost" size="sm" aria-haspopup={mobile ? 'dialog' : 'listbox'}
+      <Button label={`Model: ${plan.manualLabel}`} variant="ghost" size="sm" aria-haspopup="dialog"
         className="session-control-trigger" icon={<InputIcon name="model" />} endContent={<InputIcon name="down" />}
         isDisabled={disabled || sending || loading} isLoading={openingModel} onClick={() => void openModel()}>
-        {modelControls.plan.manualLabel}
+        {plan.manualLabel}
       </Button>
-    ) : modelControls.plan.manualModel ? (
-      <ModelEntry key="model" model={modelControls.plan.effectiveModel}
-        isOmp={state.harness === 'omp'} disabled={disabled} label={modelControls.plan.manualLabel}
+    ) : plan.manualModel ? (
+      <ModelEntry key="model" model={plan.effectiveModel}
+        isOmp={state.harness === 'omp'} disabled={disabled} label={plan.manualLabel}
         onSet={value => void change('model', value)} onReset={resetModel} />
-    ) : showModel ? (
-      <ControlPicker key="model" label="Model" icon={<InputIcon name="model" />} hasSearch={modelControls.plan.hasSearch}
-        isDefaultOpen={openingModel} ref={openingModel ? trigger => trigger?.focus({preventScroll: true}) : undefined}
-        value={model ?? emptyChoice} options={modelControls.options}
-        inheritedLabel={isDraft && role ? modelControls.plan.manualLabel
-          : modelControls.plan.inheritedModel ?? (needsModel ? 'Choose model' : undefined)}
-        isDisabled={disabled || (!modelControls.plan.hasModels && !resetModel)}
-        renderOption={option => <SelectorOption icon={option.icon}
-          label={modelControls.plan.displayLabels.get(option.value) ?? option.label ?? option.value}
-          description={option.description} />}
-        renderValue={option => <Text as="span" type="inherit" className="session-control-value" maxLines={1}>
-          {modelControls.plan.displayLabels.get(option.value) ?? option.label ?? option.value}
-        </Text>}
-        onChange={value => value === resetChoice ? resetModel?.() : void change('model', value ?? undefined)} />
     ) : null
   ) : null;
 
+  const goalAvailable = state?.harness === 'omp' && !state.delegatedAccess && (isDraft || state.bound) && !!onComposeGoal;
+  const activeGoal = state?.goalStatus === 'active';
+  async function chooseMode(value: string) {
+    if (value === 'goal') {
+      if (!goalAvailable || activeGoal) return;
+      if (mode === 'plan' && !await change('mode', 'normal')) return;
+      if (session && state?.goalStatus === 'paused') await applySelection(session, {kind: 'resumeGoal'});
+      else onComposeGoal?.(true);
+      return;
+    }
+    if (session && activeGoal && !await applySelection(session, {kind: 'pauseGoal'})) return;
+    onComposeGoal?.(false);
+    if (mode !== value) await change('mode', value);
+  }
   const modeControl = state && (
-    <ControlPicker key="mode" label="Chat mode" value={mode}
+    <ControlPicker key="mode" label="Chat mode" value={composingGoal || activeGoal ? 'goal' : mode}
       options={[
-        {value: 'normal', label: 'Normal', description: 'Use the selected tool permissions.'},
-        ...(!planUnavailable || mode === 'plan' ? [{value: 'plan', label: 'Plan', description: state.planRequiresAsk
-          ? 'Plan before making changes. Ask first access is required.'
-          : 'Use the harness’s planning mode before making changes.'}] : []),
+        {value: 'normal', label: 'Normal'},
+        ...(!planUnavailable || mode === 'plan' ? [{value: 'plan', label: 'Plan'}] : []),
+        ...(goalAvailable || activeGoal ? [{value: 'goal', label: state.goalStatus === 'paused' ? 'Resume goal' : 'Goal'}] : []),
       ]}
-      isDisabled={disabled || Boolean(planUnavailable && (mode !== 'plan' || !state.bound || state.delegatedAccess))}
-      disabledMessage={planUnavailable ?? undefined}
-      onChange={value => void change('mode', value)} />
+      isDisabled={disabled || sending || (!goalAvailable && Boolean(planUnavailable && (mode !== 'plan' || !state.bound || state.delegatedAccess)))}
+      disabledMessage={goalAvailable ? undefined : planUnavailable ?? undefined}
+      onChange={value => { if (value) void chooseMode(value); }} />
   );
   const savedEffort = !isDraft && state?.effortSupported && !state.bound && state.effort !== 'off' ? state.effort : null;
   const effortOptions = (savedEffort ? [savedEffort] : efforts).map(value => ({value, label: effortLabel(value)}));
@@ -480,12 +473,20 @@ function Controls({session, harness, project = null, workspaceRevision, onContro
       disabledMessage={savedEffort ? 'Resume the session to change effort' : undefined} onChange={value => void change('effort', value)} />
   );
 
-  const mobileModelSheet = mobile && state && modelControls && !waitingForModel && !modelControls.plan.manualModel && (showModel || effortOptions.length > 0) ? (() => {
-    const {plan} = modelControls;
+  const modelPicker = state && plan && !waitingForModel && !plan.manualModel && (showModel || (mobile && effortOptions.length > 0)) ? (() => {
+    const Picker = mobile ? MobileModelSheet : DesktopModelMenu;
+    const provider = effectiveModel ? resolveModelIdentity(effectiveModel, state.harness).providerLabel : undefined;
+    const presets = state.roles.flatMap(name => {
+      const preset = Object.hasOwn(state.roleModels, name) && state.roleModels[name];
+      if (!preset) return [];
+      const active = preset.model === effectiveModel && (role === name || (!role && name === 'default' && !model));
+      return [{name, label: plan.displayLabels.get(preset.model) ?? preset.model, active}];
+    });
     const modelValue = model ?? emptyChoice;
     const inheritedLabel = isDraft && role ? plan.manualLabel : plan.inheritedModel ?? (needsModel ? 'Choose model' : undefined);
     const effortValue = savedEffort ?? effort ?? emptyChoice;
-    return <MobileModelSheet key="model-sheet" isDefaultOpen={openingModel}
+    return <Picker key="model-picker" isDefaultOpen={openingModel} provider={provider} presets={presets}
+      onRole={(name: string) => void change('role', name)} hasModel={Boolean(effectiveModel)}
       modelLabel={showModel ? modelValue === emptyChoice && inheritedLabel ? inheritedLabel : plan.displayLabels.get(modelValue) ?? modelValue : null}
       effortLabel={effortOptions.length > 0 ? effortOptions.find(option => option.value === effortValue)?.label ?? 'Default' : null}
       models={showModel ? plan.options : []}
@@ -496,36 +497,11 @@ function Controls({session, harness, project = null, workspaceRevision, onContro
       isDisabled={disabled || (showModel && !plan.hasModels && !resetModel)} isEffortDisabled={disabled || Boolean(savedEffort)} />;
   })() : undefined;
 
-  const permissionsControl = state && modelControls ? (
-    state.delegatedAccess ? (
-      <HStack key="permissions" gap={1} vAlign="center" className="session-control-delegated">
-        <InputIcon name="shield" />
-        <Text type="supporting" color="secondary" maxLines={1}>Permissions: {ceilingLabels[state.delegatedAccess] ?? state.delegatedAccess} (delegated)</Text>
-      </HStack>
-    ) : showPermissions && permissionList ? (
-      <ControlPicker key="permissions" label="Permissions" icon={<InputIcon name="shield" />} options={permissionList.permissions}
-        inheritedLabel={permissionList.inheritedPermission} value={permissionList.permission ?? emptyChoice}
-        isDisabled={disabled || lockedPreset} disabledMessage={lockedPreset ? codexRestart : undefined}
-        renderOption={state.harness === 'omp' ? option => <SelectorOption label={option.label ?? option.value}
-          description={option.description && <Text as="span" type="inherit" textWrap="wrap">{option.description}</Text>} /> : undefined}
-        onKeyDownCapture={state.harness === 'omp' ? event => {
-          if (event.currentTarget.getAttribute('aria-expanded') === 'false' && event.key.length === 1 &&
-              event.key !== ' ' && !event.altKey && !event.ctrlKey && !event.metaKey) {
-            event.preventDefault();
-            event.stopPropagation();
-          }
-        } : undefined}
-        onChange={value => void change('permission', value ?? undefined)} />
-    ) : null
-  ) : null;
-
   return (
     <VStack gap={1} className="session-controls" role="group" aria-label="Session controls" aria-busy={disabled}>
       {state && createPortal(
         <HStack gap={1} vAlign="center" wrap="wrap" className="session-controls-fields" aria-busy={disabled}>
-          {mobile && permissionsControl}
           {modeControl}
-          {!mobile && permissionsControl}
         </HStack>, settingsHost)}
       {confirmFull && <Dialog aria-label="Allow Full access for Codex?" isOpen purpose="info" width="min(90vw, 28rem)"
         onOpenChange={setConfirmFull}>
@@ -543,7 +519,7 @@ function Controls({session, harness, project = null, workspaceRevision, onContro
         </VStack>
       </Dialog>}
       <HStack key="fields" gap={3} vAlign="center" wrap="wrap" className="session-controls-fields">
-        {mobileModelSheet ?? <>{modelControl}{effortControl}</>}
+        {modelPicker ?? <>{modelControl}{effortControl}</>}
       </HStack>
       {controlsError && createPortal(
         <HStack gap={2} vAlign="center" wrap="wrap" className="session-controls-error">

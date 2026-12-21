@@ -7,6 +7,7 @@ import {
   deleteProjectDescription,
   digestStatusText,
   projectEditor,
+  projectFolderName,
   filterProjects,
   formatProjectSessionMeta,
   formatProjectSummaryMeta,
@@ -138,4 +139,13 @@ test('project settings draft tracks dirtiness and pinned file additions/removals
   assert.equal(canCreateProject('Orchard', '/tmp', null, false), false);
   assert.equal(canCreateProject('Orchard', '/tmp', token, true), false);
   assert.equal(canCreateProject('Orchard', '/tmp', token, false), true);
+});
+
+test('project names default to the last folder, leaving roots editable', () => {
+  assert.equal(projectFolderName('/work/Release plan/'), 'Release plan');
+  assert.equal(projectFolderName('C:\\work\\Orchard'), 'Orchard');
+  assert.equal(projectFolderName('\\\\server\\share\\営業\\'), '営業');
+  assert.equal(projectFolderName('C:\\'), '');
+  assert.equal(projectFolderName('/'), '');
+  assert.equal(projectFolderName('/work/a\nb'), 'a b');
 });

@@ -14,6 +14,7 @@ import type {BusySendMode} from '../../preferences/shared/api';
 import {describePromptFileType} from '../shared/promptFiles';
 import {formatFileSize} from '../shared/api';
 import type {ComposerControlAccess} from '../../session-controls/shared/api';
+import {FolderIcon} from '../../../ui/SidebarIcons';
 import {InputIcon} from '../../../ui/InputIcons';
 import {useComposer, useConversationStatus} from './composerContext';
 import {AttachFiles} from './AttachImages';
@@ -21,6 +22,7 @@ import {
   commandSuggestions, completionInsertion, draftModelCommand, draftModelCommands, draftModelSelection,
   modelArgumentSuggestions, modelRoleCommand, sameCompletion, slashCompletion, type CompletionToken,
 } from './composerCompletion';
+import {HarnessPicker} from './NewSessionControls';
 import {ComposerGlow} from './ComposerGlow';
 import {mentionCompletion, mentionTrigger, projectMention, useProjectSuggestions} from './composerMentions';
 import {ComposerStatus, Elapsed, WorkingIndicator} from './ComposerStatus';
@@ -76,8 +78,10 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   const {needsDecision, needsInput} = useConversationStatus(read);
   const {readiness, onModelReady} = newSession;
   const canStart = readiness.ready;
+  const newChat = !id && !options.mobile;
   const working = data?.working ?? false;
-  const sending = operation?.send ?? false;
+  const [startingGoal, setStartingGoal] = useState(false);
+  const sending = startingGoal || Boolean(operation?.send);
   const reconnecting = operation?.reconnect ?? false;
   const feedback = operation?.deliveryFailure ?? operation?.sendFeedback;
   const sendBlock = id
@@ -115,6 +119,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
       </HStack>
     : <ComposerStatus phase={phase} rotateWords={rotateWords} canInterrupt={canEscapeInterrupt} transcript={transcript} />;
   const isNonlocal = Boolean(id?.startsWith('peer:'));
+  const projectLabel = project?.trim() || (isNonlocal ? 'Remote workspace' : 'No project');
   const draftSession = useRef(id);
   draftSession.current = id;
   const subscribe = useCallback((notify: () => void) => drafts.subscribe(id, notify), [drafts, id]);
@@ -129,8 +134,18 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   const ompSession = effectiveHarness === 'omp';
   const draftHarnessReady = !id && Boolean(newSession.harnesses?.some(row => row.id === newSession.harness && harnessIsReady(row)));
   const [controlAccess, setControlAccess] = useState<ComposerControlAccess>();
-  const [draftBlock, setDraftBlock] = useState<{scope: DraftScope; message: string} | null>(null);
-  useEffect(() => { setDraftBlock(null); }, [canStart, newSession.scope]);
+
+  const scope = id ?? newSession.scope;
+  const [goalScope, setGoalScope] = useState<DraftScope | string>();
+  const composingGoal = goalScope === scope && ompSession && controlAccess?.state.goalStatus !== 'active';
+  const [draftBlock, setDraftBlock] = useState<{scope: DraftScope | string; reason: string}>();
+  useEffect(() => { setDraftBlock(undefined); }, [scope, sendBlock]);
+  function reviewDecision() {
+    const card = editor.current?.ownerDocument.querySelector<HTMLElement>('[data-pending-decision]');
+    if (!card?.checkVisibility({visibilityProperty: true})) return options.openDecisions();
+    card.focus({preventScroll: true});
+    card.scrollIntoView({block: 'start'});
+  }
   const chatSettings = usePaneSlot();
   const controlFeedback = usePaneSlot();
   const {onControlAccess} = options;
@@ -140,6 +155,9 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   }, [onControlAccess]);
   const applicableControls = controlAccess?.session === id && controlAccess.state.harness === effectiveHarness &&
     (id || controlAccess.project === (project ?? null)) ? controlAccess : undefined;
+  useEffect(() => {
+    if (applicableControls?.state.goalStatus === 'active' && goalScope === scope) setGoalScope(undefined);
+  }, [applicableControls?.state.goalStatus, goalScope, scope]);
   const localRole = Boolean(applicableControls?.state.bound &&
     !commands?.some(command => command.name === 'role' || command.aliases?.includes('role')));
   const availableCommands = useMemo(() => !ompSession ? (id ? commands : undefined)
@@ -195,6 +213,30 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
     if (token.kind === 'commands' && !token.argument) readCompletion(input);
     else setCompletion(null);
   }
+  async function addFolder() {
+    const input = editor.current;
+    if (!input || !options.chooseFolder) return;
+    try {
+      const path = await options.chooseFolder();
+      if (!path || draftSession.current !== id || editor.current !== input) return;
+      input.focus({preventScroll: true});
+      const caret = input.selectionEnd;
+      const prefix = caret && !/\s/.test(input.value[caret - 1]) ? ' ' : '';
+      replaceDraftText(input, caret, caret, prefix + JSON.stringify(path) + ' ');
+    } catch {
+      drafts.setError(id, 'Could not choose a folder.');
+    }
+  }
+
+  function startCommand() {
+    const input = editor.current;
+    if (!input) return;
+    input.focus({preventScroll: true});
+    if (!input.value.startsWith('/')) replaceDraftText(input, 0, 0, input.value ? '/ ' : '/');
+    input.setSelectionRange(1, 1);
+    readCompletion(input);
+  }
+
   function startMention() {
     const input = editor.current;
     if (!input) return;
@@ -232,18 +274,47 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   const alternate = mode === 'queue' ? 'steer' : 'queue';
   const touchEditor = useMediaQuery('(pointer: coarse)') && options.mobile;
   const busyHelp = `${touchEditor ? 'Tap' : 'Enter to'} ${mode}; Ctrl+Enter to ${alternate}. Steer adds to this turn when supported; Queue sends after it ends.`;
-  const sendLabel = !working ? 'Send' : mode === 'queue' ? 'Queue' : 'Steer';
-  const placeholder = voiceLabel ?? (working ? `${sendLabel} a message…` : promptHarness ? `Ask ${promptHarness} anything…` : 'Ask anything…');
+  const sendLabel = composingGoal ? 'Start goal' : !working ? 'Send' : mode === 'queue' ? 'Queue' : 'Steer';
+  const placeholder = voiceLabel ?? (composingGoal ? 'Describe your goal' : working ? `${sendLabel} a message…` : newChat ? 'Describe a task or ask a question' : promptHarness ? `Ask ${promptHarness} anything…` : 'Ask anything…');
   const stop = working && (
-    <Button label="Interrupt" tooltip={canEscapeInterrupt ? 'Interrupt (Esc)' : 'Interrupt'} variant="secondary" size="sm"
-      className="composer-stop" isIconOnly isDisabled={!canInterrupt} icon={<InputIcon name="stop" />} onClick={() => {
+    <Button label="Interrupt" tooltip={canEscapeInterrupt ? 'Interrupt (Esc)' : 'Interrupt'} variant="primary" size="sm"
+      data-omgui-recipe="button.accent" className="composer-stop" isIconOnly isDisabled={!canInterrupt} icon={<InputIcon name="stop" />} onClick={() => {
         editor.current?.focus({preventScroll: true});
         interrupt();
       }} />
   );
+  async function startGoal(snapshot: Draft) {
+    if (sendBlock || working || !applicableControls || applicableControls.disabled) {
+      sendBlocked(sendBlock ?? 'Wait for the session to be ready.');
+      return;
+    }
+    if (!snapshot.text.trim() || snapshot.images.length || snapshot.files.length) {
+      sendBlocked('Enter a text goal without attachments.');
+      return;
+    }
+    setStartingGoal(true);
+    let target = id;
+    try {
+      target = id ?? await newSession.start(false) ?? null;
+      if (!target) return;
+      await applicableControls.startGoal(target, snapshot.text);
+      drafts.take(target, snapshot);
+      drafts.setError(target, undefined);
+      setGoalScope(current => current === scope ? target ?? undefined : current);
+    } catch (cause) {
+      drafts.setError(target, cause instanceof Error ? cause.message : String(cause));
+      if (target) setGoalScope(current => current === scope ? target ?? undefined : current);
+    } finally {
+      setStartingGoal(false);
+    }
+  }
   function sendDraft(override = false) {
     if (!hasSubmittableDraft) return;
     editor.current?.focus({preventScroll: true});
+    if (composingGoal) {
+      void startGoal(getSnapshot().draft);
+      return;
+    }
     const command = harness === 'omp' && !isNonlocal && unavailableOmpSessionCommand(getSnapshot().draft.text);
     if (command) {
       sendBlocked(`${command} is not available in the desktop composer.`);
@@ -272,8 +343,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
     }
     const blocked = sendBlock ?? (!id && !canStart ? 'Choose a model for the new session first.' : undefined);
     if (blocked) {
-      if (!id) setDraftBlock({scope: newSession.scope, message: `Message not sent. ${blocked} Your draft is unchanged.`});
-      else sendBlocked(blocked);
+      setDraftBlock({scope, reason: blocked});
       return;
     }
     if (!id) {
@@ -368,38 +438,54 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
     return undefined;
   }
 
+  const toolbar = (
+    <HStack gap={1} vAlign="center" wrap="wrap" role="group" aria-label="Chat controls" className="composer-toolbar">
+      <HStack ref={chatSettings.attach} gap={0} className="session-settings-slot" />
+      {!options.mobile && !isNonlocal && <HarnessPicker {...newSession} current={id ? harness ?? undefined : undefined}
+        chooseHarness={id ? options.newWithHarness : newSession.chooseHarness} />}
+      <HStack gap={2} vAlign="center" hAlign="center" className="composer-progress">
+        {startedAt !== undefined && <WorkingIndicator outputRate={outputRate} stream={simpleWorking || transcript?.composerActivity?.kind === 'thinking' ? stream : undefined} />}
+        {acknowledgement ? <Text type="supporting" maxLines={1} aria-hidden="true">{acknowledgement}</Text> : status}
+        {!simpleWorking && startedAt !== undefined && <Elapsed key={startedAt} startedAt={startedAt} />}
+      </HStack>
+      <HStack gap={1} vAlign="center" className="composer-tools">
+        {voiceLabel && stop}
+        {options.mobile && id && project && !isNonlocal
+          ? <MobileChanges key={id} session={id} project={project} branch={branch} />
+          : options.commandSearch}
+      </HStack>
+    </HStack>
+  );
+
   return (
-    <VStack gap={2} className="composer-area">
+    <VStack gap={2} className="composer-area" data-new-chat={newChat || undefined}>
       {id && <SessionTodos key={id} todos={todos} />}
       {error && <Text role="alert" type="supporting" className="action-error">{error}</Text>}
       {recovery}
       {voice}
       {!sending && feedback?.failed && <Text role="alert" type="supporting" className="action-error">{feedback.message}</Text>}
-      {!sending && draftBlock?.scope === newSession.scope && draftBlock.message === `Message not sent. ${sendBlock} Your draft is unchanged.`
-        && <Text role="alert" type="supporting" className="action-error">{draftBlock.message}</Text>}
-      <HStack gap={1} vAlign="center" wrap="wrap" role="group" aria-label="Chat controls" className="composer-toolbar">
-        {startedAt !== undefined && <WorkingIndicator outputRate={outputRate} stream={simpleWorking || transcript?.composerActivity?.kind === 'thinking' ? stream : undefined} />}
-        <HStack ref={chatSettings.attach} gap={0} className="session-settings-slot" />
-        <HStack gap={1} vAlign="center" className="composer-tools">
-          {voiceLabel && stop}
-          {!options.mobile && <Button label="Rules" tooltip="Inspect instruction sources and rule settings" size="sm" variant="ghost" onClick={options.openRules} />}
-          {options.mobile && id && project && !isNonlocal
-            ? <MobileChanges key={id} session={id} project={project} branch={branch} />
-            : options.commandSearch}
+      {!sending && draftBlock?.scope === scope && draftBlock.reason === sendBlock && (
+        <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap" role="alert" className="action-error">
+          <Text type="supporting" color="inherit">Message not sent. {sendBlock} Your draft is unchanged.</Text>
+          {needsDecision && <Button label="Review decision" size="sm" variant="secondary" onClick={reviewDecision} />}
         </HStack>
-      </HStack>
+      )}
+      <VStack ref={controlFeedback.attach} gap={0} className="session-feedback-slot" />
+      {!newChat && toolbar}
       <ChatComposer
         onSubmit={() => sendDraft()}
         value={draft.text}
         density="compact"
         elevation="none"
         className="conversation-composer"
+        data-inline={!newChat && !voiceLabel && !images.length && !attachedFiles.length || undefined}
         input={
           <VStack gap={2}>
+            {newChat && <svg aria-hidden="true" className="new-chat-companion" viewBox="0 0 18 12" fill="currentColor" shapeRendering="crispEdges">
+              <path fillRule="evenodd" d="M1 12V0h2v1h1v1h6V1h1V0h2v6h2V4h2v5h-2v3h-4v-1H5v1zm3-7v2h1V5zm5 0v2h1V5z" />
+            </svg>}
             <ComposerGlow state={phase === 'working' || phase === 'waiting' ? phase : undefined} voice={signal} />
-            {!simpleWorking && status}
             <VisuallyHidden role="status">{acknowledgement}</VisuallyHidden>
-            {acknowledgement && <Text type="supporting" aria-hidden="true">{acknowledgement}</Text>}
             {images.length > 0 && <HStack gap={2} wrap="wrap" className="composer-images" role="group" aria-label="Pasted images">
               {images.map(({file, number}) => <PastedImage key={number} file={file} number={number} remove={() => remove(number)} />)}
             </HStack>}
@@ -421,7 +507,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
                 Documents and binary files are shared as local file references; the harness reads them using its tools and permissions.
               </Text>
             </VStack>}
-            <div className="composer-suggestion-anchor">
+            <section className="composer-suggestion-anchor">
               {suggestions.listbox}
               <ComposerTextarea
                 ref={editor}
@@ -462,37 +548,48 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
                 }}
                 onKeyDown={onEditorKey}
               />
-            </div>
-            <VStack ref={controlFeedback.attach} gap={0} className="session-feedback-slot" />
+            </section>
           </VStack>
         }
         footerActions={(
           <>
-            <AttachFiles isNonlocal={isNonlocal} insert={attachFiles} mention={canMention ? startMention : undefined} />
-            <SessionControls
-              session={id} harness={id ? harness ?? null : draftHarnessReady ? newSession.harness || null : null}
-              project={project ?? null} onControlAccess={publishControls}
-              workspaceRevision={id ? undefined : newSession.scope.workspaceRevision}
-              resume={id ? reconnect : undefined} resuming={reconnecting} sending={sending}
-              onModelReady={onModelReady}
-              settingsHost={chatSettings.host} feedbackHost={controlFeedback.host} />
+            <AttachFiles key={id} isNonlocal={isNonlocal} insert={attachFiles}
+              mention={canMention ? startMention : undefined} folder={options.chooseFolder ? addFolder : undefined}
+              slash={availableCommands?.length ? startCommand : undefined} plugins={options.pluginMenu} rules={options.openRules}
+              controls={applicableControls} />
+            {newChat && toolbar}
             {options.composerControls}
             <VisuallyHidden id={shortcuts}>{touchEditor ? 'Enter' : 'Shift+Enter'} for a new line. While working, {busyHelp}</VisuallyHidden>
           </>
         )}
         sendButton={<HStack gap={3} vAlign="center" wrap="wrap" className="composer-send-actions">
           {voiceTrigger}
-          {!voiceLabel && <>
-            {simpleWorking && status}
-            {!simpleWorking && startedAt !== undefined && <Elapsed key={startedAt} startedAt={startedAt} />}
-            {stop}
-          </>}
-          {((!working && !voiceLabel) || hasDraftContent(draft)) &&
+          {!voiceLabel && stop}
+          {draft.text.trim() !== '' &&
             <Button label={sendLabel} tooltip={working ? busyHelp : 'Send'} variant="primary" type="button"
               data-omgui-recipe="button.accent" size="sm" isIconOnly={!working}
               isDisabled={!canSubmit} icon={<Icon icon="arrowUp" size="sm" />} onClick={() => sendDraft()} />}
         </HStack>}
       />
+      <HStack gap={1} vAlign="center" hAlign="between" className="composer-context">
+        {options.projectMenu ?? <Button label="Projects" aria-label="Projects" aria-description={projectLabel} aria-haspopup="dialog"
+          size="sm" variant="ghost" className="composer-project" icon={<Icon icon={FolderIcon} size="sm" />}
+          tooltip={project ? projectLabel : 'Choose a project'} isDisabled={newSession.starting} onClick={options.openProjects}>
+          <Text type="inherit" maxLines={1} className="session-context-project">{projectLabel}</Text>
+        </Button>}
+        {options.peerMenu}
+        <SessionControls
+          session={id} harness={id ? harness ?? null : draftHarnessReady ? newSession.harness || null : null}
+          project={project ?? null} onControlAccess={publishControls}
+          workspaceRevision={id ? undefined : newSession.scope.workspaceRevision}
+          resume={id ? reconnect : undefined} resuming={reconnecting} sending={sending}
+          composingGoal={composingGoal} onComposeGoal={enabled => {
+            setGoalScope(enabled ? scope : undefined);
+            if (enabled) requestAnimationFrame(() => editor.current?.focus());
+          }}
+          onModelReady={onModelReady}
+          settingsHost={chatSettings.host} feedbackHost={controlFeedback.host} />
+      </HStack>
     </VStack>
   );
 }

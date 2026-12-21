@@ -1,7 +1,11 @@
 import {client} from './client';
-import {useEffect, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
+import {DropdownMenu, DropdownMenuDivider, DropdownMenuItem} from '@astryxdesign/core/DropdownMenu';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Button} from '@astryxdesign/core/Button';
+import {Dialog} from '@astryxdesign/core/Dialog';
+import {Icon} from '@astryxdesign/core/Icon';
+import {FolderIcon, PlusIcon} from '../../../ui/SidebarIcons';
 import {Card} from '@astryxdesign/core/Card';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
@@ -9,7 +13,7 @@ import {List, ListItem} from '@astryxdesign/core/List';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {TextInput} from '@astryxdesign/core/TextInput';
-import type {ChosenProjectFolder, ProjectOverview, ProjectSettingsEdit, ProjectSummary} from '../shared/api';
+import type {ChosenProjectFolder, ProjectOverview, ProjectSettingsEdit, ProjectSummary, ProjectWorkspace} from '../shared/api';
 import {HistoryList, ListHeader, ListNotice, PinButton, useHistoryList} from '../../../ui/HistoryList';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {remoteFeed, type RemoteFeed} from '../../../ui/remoteFeed';
@@ -21,6 +25,7 @@ import {
   deleteProjectDescription,
   digestStatusText,
   projectEditor,
+  projectFolderName,
   type ProjectEditor,
   filterProjects,
   formatProjectSessionMeta,
@@ -30,18 +35,66 @@ import {
   sessionCountLabel,
 } from './projectsScreenModel';
 
+export function ProjectMenu({projects, current, onSelect, onCreate, onManage, sidebar, disabled, remote, workspace}: {
+  workspace?: ProjectWorkspace | null;
+  projects: string[]; current?: string | null; onSelect: (project?: string) => void; onCreate: () => void;
+  onManage: () => void; sidebar?: boolean; disabled?: boolean; remote?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const label = current || (remote ? 'Remote workspace' : 'No project');
+  const folder = workspace === null ? 'Could not read the project folder' : workspace?.available === false
+    ? workspace.folder ? `Folder unavailable: ${workspace.folder}` : 'Folder unavailable' : workspace?.folder;
+  const search = projects.length > 7;
+  const visible = search && query.trim() ? projects.filter(project =>
+    project.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())) : projects;
+  const toggle = (next: boolean) => {
+    setOpen(next);
+    if (!next) setQuery('');
+  };
+  return <DropdownMenu isMenuOpen={open} onOpenChange={toggle} placement={sidebar ? 'below' : 'above'}
+    menuWidth="min(18rem, 85vw)" renderTrigger={trigger => sidebar
+      ? <Button {...trigger} label="Manage projects" size="sm" variant="ghost" width="100%" className="sidebar-action"
+          icon={<Icon icon={FolderIcon} size="sm" />}>
+          Projects
+        </Button>
+      : <Button {...trigger} label="Projects" aria-description={folder ?? label} size="sm" variant="ghost"
+          className="composer-project" icon={<Icon icon={FolderIcon} size="sm" />}
+          tooltip={folder ?? (current ? label : 'Choose a project')} isDisabled={disabled}>
+          <Text type="inherit" maxLines={1} className="session-context-project">{label}</Text>
+        </Button>}
+    header={<VStack gap={1} className="project-picker">
+      <HStack vAlign="center" hAlign="between" paddingInlineStart={2}>
+        <Text type="supporting" color="secondary" weight="semibold">Projects</Text>
+        <Button label="New project" size="sm" variant="ghost" isIconOnly icon={<Icon icon={PlusIcon} size="sm" />}
+          onClick={() => { toggle(false); onCreate(); }} />
+      </HStack>
+      {search && <TextInput label="Search projects" isLabelHidden placeholder="Search projects" size="sm"
+        value={query} onChange={setQuery} autoComplete="off" hasSpellCheck={false} />}
+    </VStack>}>
+    {!query.trim() && <DropdownMenuItem label="No project" endContent={!current && <Icon icon="check" size="sm" color="blue" />}
+      onClick={() => onSelect()} />}
+    {visible.map(project => <DropdownMenuItem key={project} label={<Text type="inherit" maxLines={1}>{project}</Text>}
+      endContent={project === current && <Icon icon="check" size="sm" color="blue" />} onClick={() => onSelect(project)} />)}
+    {!visible.length && query.trim() && <DropdownMenuItem label="No matching projects" isDisabled />}
+    <DropdownMenuDivider />
+    <DropdownMenuItem label="Manage projects" icon="wrench" onClick={onManage} />
+  </DropdownMenu>;
+}
+
 interface ProjectsScreenProps {
   projectPins: ReadonlySet<string> | null;
   revision: number;
   onPinProject: (project: string, pinned: boolean) => Promise<void>;
   onSelectSession: (id: string) => void;
+  onClose?: () => void;
+  onNewProject: () => void;
   onNewInProject: (project: string) => void;
   onProjectChanged: (project: string, renamedTo?: string) => void;
 }
 
 type ScreenMode =
   | {kind: 'list'}
-  | {kind: 'create'}
   | {kind: 'detail'; project: string};
 
 function useProjectTask(setError: (message?: string) => void) {
@@ -65,6 +118,11 @@ const projectList = remoteFeed(() => client().listProjects(), 'focus');
 
 const overviews = new Map<string, RemoteFeed<ProjectOverview>>();
 
+function CloseProjects({onClose}: Pick<ProjectsScreenProps, 'onClose'>) {
+  return onClose && <Button label="Close projects" isIconOnly icon={<Icon icon="close" size="sm" />}
+    variant="ghost" size="sm" onClick={onClose} />;
+}
+
 export function ProjectsScreen(props: ProjectsScreenProps) {
   const {projectPins, revision, onPinProject, onNewInProject, onProjectChanged} = props;
   const [mode, setMode] = useState<ScreenMode>({kind: 'list'});
@@ -82,13 +140,6 @@ export function ProjectsScreen(props: ProjectsScreenProps) {
   }
 
   const back = () => setMode({kind: 'list'});
-
-  if (mode.kind === 'create') {
-    return <NewProject back={back} onCreated={name => {
-      onProjectChanged(name, name);
-      openProjectDetail(name);
-    }} />;
-  }
 
   const dialog = action && (
     <ProjectActionDialog
@@ -112,7 +163,9 @@ export function ProjectsScreen(props: ProjectsScreenProps) {
   return (
     <VStack as="section" aria-label="Projects" className="standalone-projects" gap={3}>
       <ListHeader title="Projects" count={projects.length} onRefresh={projectList.refresh} loading={loading}>
-        {client().host === 'desktop' && <Button label="New project" size="sm" variant="primary" onClick={() => setMode({kind: 'create'})} />}
+        {client().host === 'desktop' && <Button label="New project" tooltip="New project" size="sm" variant="ghost" isIconOnly
+          icon={<Icon icon={PlusIcon} size="sm" />} onClick={props.onNewProject} />}
+        <CloseProjects onClose={props.onClose} />
       </ListHeader>
 
       <HistoryList
@@ -120,6 +173,8 @@ export function ProjectsScreen(props: ProjectsScreenProps) {
         placeholder="Filter projects by name or folder…"
         query={query}
         setQuery={setQuery}
+        autoFocus={!!props.onClose}
+        onEnter={() => { if (filtered[0]) openProjectDetail(filtered[0].name); }}
         loading={loading && projects.length === 0}
         error={error && `Can't list projects: ${error}`}
         onRetry={projectList.refresh}
@@ -156,117 +211,113 @@ export function ProjectsScreen(props: ProjectsScreenProps) {
   );
 }
 
-function NewProject({back, onCreated}: {back: () => void; onCreated: (name: string) => void}) {
-  const [newName, setNewName] = useState('');
-  const [newFolder, setNewFolder] = useState<ChosenProjectFolder | null>(null);
-  const [newInstructions, setNewInstructions] = useState('');
-  const [createError, setCreateError] = useState<string>();
-  const [choosingFolder, chooseFolder] = useProjectTask(setCreateError);
-  const [creating, createProject] = useProjectTask(setCreateError);
+type NewProjectDraft = {folder: ChosenProjectFolder | null; error?: string};
 
-  function pickNewProjectFolder() {
-    if (creating) return;
-    return chooseFolder(async () => {
-      const chosen = await client().chooseProjectFolder();
-      if (chosen) setNewFolder(chosen);
+export function useNewProject() {
+  const [draft, setDraft] = useState<NewProjectDraft>();
+  const choosing = useRef(false);
+  const open = useCallback(async () => {
+    if (choosing.current || client().host !== 'desktop') return;
+
+    if (!document.hasFocus()) {
+      window.focus();
+      setDraft({folder: null});
+      return;
+    }
+    choosing.current = true;
+    try {
+      const folder = await client().chooseProjectFolder();
+      if (folder) setDraft({folder});
+    } catch (error) {
+      setDraft({folder: null, error: errorMessage(error)});
+    } finally {
+      choosing.current = false;
+    }
+  }, []);
+  return {draft, open, close: () => setDraft(undefined)};
+}
+
+export function NewProjectDialog({initial, projects, onClose, onCreated}: {
+  initial: NewProjectDraft;
+  projects: readonly string[];
+  onClose: () => void;
+  onCreated: (name: string) => void;
+}) {
+  const [folder, setFolder] = useState(initial.folder);
+  const [name, setName] = useState<string>();
+  const [instructions, setInstructions] = useState('');
+  const [error, setError] = useState(initial.error);
+  const [choosing, choose] = useProjectTask(setError);
+  const [creating, create] = useProjectTask(setError);
+  const input = useRef<HTMLInputElement>(null);
+  const projectName = name ?? projectFolderName(folder?.folder ?? '');
+  const duplicate = projects.includes(projectName.trim());
+  const busy = choosing || creating;
+  const canSubmit = !duplicate && canCreateProject(projectName, folder?.folder ?? '', folder?.token ?? null, busy);
+
+  useEffect(() => {
+    if (!folder) return;
+    const frame = requestAnimationFrame(() => {
+      input.current?.focus();
+      input.current?.select();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [folder]);
+
+  function changeFolder() {
+    return choose(async () => {
+      const next = await client().chooseProjectFolder();
+      if (next) setFolder(next);
     });
   }
 
-  const canSubmit = canCreateProject(newName, newFolder?.folder ?? '', newFolder?.token ?? null, creating);
-  function submitCreateProject() {
-    if (!canSubmit || !newFolder) return;
-    return createProject(async () => {
-      let createdName: string;
+  function submit() {
+    if (!canSubmit || !folder) return;
+    return create(async () => {
+      let created: string;
       try {
-        createdName = await client().createProject({
-          name: newName,
-          token: newFolder.token,
-          instructions: newInstructions,
-        });
-      } finally {
-        setNewFolder(null);
+        created = await client().createProject({name: projectName, token: folder.token, instructions});
+      } catch (failure) {
+
+        setName(projectName);
+        setFolder(null);
+        throw failure;
       }
-      onCreated(createdName);
+      onCreated(created);
     });
   }
 
   return (
-    <VStack as="section" aria-label="New project" className="standalone-projects" gap={3}>
-      <HStack gap={2} align="center" justify="between" wrap="wrap">
+    <Dialog aria-label="New project" isOpen purpose={busy ? 'required' : 'form'}
+      width="min(92dvw, 32rem)" maxHeight="90dvh" onOpenChange={open => { if (!open && !busy) onClose(); }}>
+      <VStack gap={3} className="page-dialog-body">
         <Heading level={2}>New project</Heading>
-        <Button label="Back to projects" size="sm" variant="ghost" isDisabled={creating} onClick={back} />
-      </HStack>
-
-      <Card>
-        <VStack gap={3}>
-          <TextInput
-            label="Name"
-            placeholder="Launch plan"
-            value={newName}
-            isReadOnly={creating}
-            hasAutoFocus
-            width="100%"
-            onChange={setNewName}
-            onEnter={() => void submitCreateProject()}
-          />
-          <VStack gap={1}>
-            <HStack gap={2} align="end" wrap="wrap">
-              <StackItem size="fill">
-                <TextInput
-                  label="Folder"
-                  placeholder="Choose a folder…"
-                  value={newFolder?.folder ?? ''}
-                  isReadOnly
-                  width="100%"
-                />
-              </StackItem>
-              <Button
-                label="Choose…"
-                size="sm"
-                variant="secondary"
-                isLoading={choosingFolder}
-                isDisabled={creating}
-                onClick={() => void pickNewProjectFolder()}
-              />
-            </HStack>
-            <Text type="supporting" color="secondary">
-              This is the working folder for new chats in this project.
-            </Text>
-          </VStack>
-          <VStack gap={1}>
-            <TextArea
-              label="Shared instructions"
-              placeholder="Conventions, constraints, where things live…"
-              rows={4}
-              width="100%"
-              value={newInstructions}
-              isReadOnly={creating}
-              onChange={setNewInstructions}
-            />
-            <Text type="supporting" color="secondary">
-              Optional. Given to every chat in this project, like a CLAUDE.md for the whole project.
-            </Text>
-          </VStack>
-          {createError && <ListNotice error>{createError}</ListNotice>}
-          <HStack gap={2} hAlign="end" wrap="wrap">
-            <Button label="Cancel" size="sm" variant="ghost" isDisabled={creating} onClick={back} />
-            <Button
-              label={creating ? 'Creating…' : 'Create project'}
-              size="sm"
-              variant="primary"
-              isLoading={creating}
-              isDisabled={!canSubmit}
-              onClick={() => void submitCreateProject()}
-            />
-          </HStack>
-        </VStack>
-      </Card>
-    </VStack>
+        <HStack gap={2} vAlign="center">
+          <Icon icon={FolderIcon} size="sm" color="secondary" />
+          <StackItem size="fill">
+            <Text wordBreak="break-word" color="secondary">{folder?.folder ?? 'Choose a working folder for this project.'}</Text>
+          </StackItem>
+          <Button label={folder ? 'Change folder' : 'Choose folder'} size="sm" variant="secondary"
+            isLoading={choosing} isDisabled={creating} onClick={changeFolder} />
+        </HStack>
+        <TextInput ref={input} label="Project name" value={projectName} width="100%" isReadOnly={busy}
+          onChange={setName} onEnter={submit} />
+        {duplicate && <ListNotice error>A project with this name already exists. Choose another name.</ListNotice>}
+        <TextArea label="Shared instructions (optional)" placeholder="What should every chat in this project know?"
+          rows={2} width="100%" value={instructions} isReadOnly={busy} onChange={setInstructions} />
+        {error && <ListNotice error>{error}</ListNotice>}
+        <HStack gap={2} hAlign="end" vAlign="center" wrap="wrap">
+          <Button label="Cancel" size="sm" variant="ghost" isDisabled={busy} onClick={onClose} />
+          <Button label="Create project" size="sm" variant="primary" isLoading={creating}
+            isDisabled={!canSubmit} onClick={submit} />
+        </HStack>
+      </VStack>
+    </Dialog>
   );
 }
 
 function ProjectDetail({
-  projectName, revision, now, projectPins, onPinProject, onNewInProject, onSelectSession, onProjectChanged, back, setAction, dialog,
+  projectName, revision, now, onClose, projectPins, onPinProject, onNewInProject, onSelectSession, onProjectChanged, back, setAction, dialog,
 }: ProjectsScreenProps & {
   projectName: string; now: number; back: () => void; setAction: (action: ProjectAction) => void; dialog: React.ReactNode;
 }) {
@@ -389,6 +440,7 @@ function ProjectDetail({
           <PinButton id={projectName} pinned={projectPins?.has(projectName)} onPin={onPinProject} variant="secondary" />
           <Button label="Rename…" size="sm" variant="secondary" onClick={() => setAction({kind: 'rename', project: projectName})} />
           <Button label="Refresh" size="sm" variant="ghost" isLoading={loading} onClick={refresh} />
+          <CloseProjects onClose={onClose} />
         </HStack>
       </HStack>
 

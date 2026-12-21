@@ -25,6 +25,14 @@ export interface ModelPickerOptionPlan {
   isAction?: boolean;
 }
 
+export function filterModels(models: readonly ModelPickerOptionPlan[], query: string) {
+  const term = query.trim().toLowerCase();
+  const filteredModels = term
+    ? models.filter(item => item.isAction || item.searchLabel.toLowerCase().includes(term))
+    : models;
+  return {filteredModels, noMatches: Boolean(term) && !filteredModels.some(item => !item.isAction)};
+}
+
 interface ModelControlPlan {
   effectiveModel: string | null;
   activeBrand: ModelBrand | null;

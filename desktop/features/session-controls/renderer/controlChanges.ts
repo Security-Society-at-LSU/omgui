@@ -25,7 +25,7 @@ export function createControlChanges(save: (id: string, selection: SessionContro
         return await save(id, selection) ?? undefined;
       } finally {
         pending.delete(id);
-        const catalog = selection.kind !== 'effort' && selection.kind !== 'mode';
+        const catalog = selection.kind === 'model' || selection.kind === 'role' || selection.kind === 'resetModel' || selection.kind === 'permission';
         listeners.get(id)?.forEach(listener => listener(false, catalog));
       }
     },

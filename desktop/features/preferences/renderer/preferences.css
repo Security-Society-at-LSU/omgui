@@ -58,12 +58,20 @@
   color: var(--color-text-primary);
 }
 
+.preferences-dialog .page-dialog-body,
+.preferences-panel.preferences-shell {
+  block-size: min(40rem, 85dvh);
+}
+
+.preferences-dialog .page-dialog-body {
+  padding: var(--spacing-4);
+}
+
 .preferences-panel.preferences-shell {
   flex: 1 1 auto;
   display: grid;
   min-block-size: 0;
   min-inline-size: 0;
-  block-size: min(40rem, 85dvh);
   grid-template-columns: minmax(11rem, 13rem) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   gap: 0;

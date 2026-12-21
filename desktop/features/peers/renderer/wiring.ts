@@ -1,2 +1,2 @@
-export {PeersTile} from './PeersPanel';
+export {PeerMenu, PeersTile} from './PeersPanel';
 export {providePeers} from './slots';

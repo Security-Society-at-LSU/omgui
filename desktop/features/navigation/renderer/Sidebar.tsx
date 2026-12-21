@@ -1,8 +1,9 @@
+import {createPortal} from 'react-dom';
 import {hostClient} from '../../../ui/client';
 import type {SidebarPage} from './api';
 import {useSlots} from './slots';
 import {formatRelativeTime} from '../../../ui/history';
-import {createContext, memo, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode, type SVGProps} from 'react';
+import {createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode, type SVGProps} from 'react';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Button} from '@astryxdesign/core/Button';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
@@ -51,7 +52,11 @@ interface SidebarProps {
   onPinProject: (project: string, pinned: boolean) => Promise<void>;
   projectListError: boolean;
   onRetryProjects: () => void;
+  onNewProject: () => void;
+  projectMenu?: ReactNode;
+  onOpenProjects: () => void;
   onNewInProject: (project: string) => void;
+  onMoveSession: (session: string, project: string | null) => Promise<void>;
   onSessionChanged: (kind: SessionAction['kind'], id: string) => void;
   onProjectChanged: (project: string, renamedTo?: string) => void;
   onRetryPins: () => void;
@@ -65,7 +70,8 @@ interface SidebarProps {
   searchFocusRequest?: number;
 }
 
-import {FolderIcon} from '../../../ui/SidebarIcons';
+import {formatShortcut, KEYMAP} from '../../../ui/keymap';
+import {FolderIcon, PlusIcon} from '../../../ui/SidebarIcons';
 
 function RenameIcon(props: SVGProps<SVGSVGElement>) {
   return <svg data-omgui-icon="pencil" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" {...props}>
@@ -90,6 +96,11 @@ function DoneIcon(props: SVGProps<SVGSVGElement>) {
   return <svg data-omgui-icon="circle-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" {...props}>
     <circle cx="12" cy="12" r="9" /><path d="m8 12 2.5 2.5L16 9" />
   </svg>;
+}
+
+function projectShortcutHint() {
+  const entry = KEYMAP.find(item => item.id === 'project.create')!;
+  return `${entry.label} (${formatShortcut(entry.keys, navigator.platform)})`;
 }
 
 type RowStatus = 'Needs you' | 'Running' | 'Done' | 'Pinned';
@@ -146,7 +157,8 @@ function SessionAge({updated}: {updated: number}) {
   </Text>;
 }
 
-function SidebarRow({label, kind, status, active, expanded, isDisabled, onClick, children, actions, observe, updated, shortcut}: {
+function SidebarRow({label, kind, status, active, expanded, isDisabled, onClick, children, actions, observe, updated, shortcut, dragSession}: {
+  dragSession?: (event: PointerEvent<HTMLElement>) => void;
   label: string;
   kind: 'Session' | 'Project';
   status?: RowStatus;
@@ -174,6 +186,7 @@ function SidebarRow({label, kind, status, active, expanded, isDisabled, onClick,
       data-actions-open={showActions ? '' : undefined} gap={0} vAlign="center">
       <Button label={label} tooltip={status ? `${label} · ${status}` : undefined} aria-description={status}
         aria-current={kind === 'Session' && active ? 'true' : undefined} aria-expanded={expanded}
+        draggable={false} onPointerDown={dragSession}
         className="session-row" variant="ghost" size="sm" isDisabled={isDisabled} onClick={onClick}>
         {children}
       </Button>
@@ -192,7 +205,8 @@ function SidebarRow({label, kind, status, active, expanded, isDisabled, onClick,
   );
 }
 
-const SessionEntry = memo(function SessionEntry({row, active, pinned, onSelect, onPin, onAction, observe, mobile}: {
+const SessionEntry = memo(function SessionEntry({row, active, pinned, onSelect, onPin, onAction, observe, mobile, startDrag}: {
+  startDrag: (row: SessionRow, event: PointerEvent<HTMLElement>) => void;
   row: SessionRow;
   active: boolean;
   pinned: boolean | undefined;
@@ -208,9 +222,10 @@ const SessionEntry = memo(function SessionEntry({row, active, pinned, onSelect, 
   const status = row.waiting ? 'Needs you' : row.working ? 'Running' : row.done ? 'Done' : pinned ? 'Pinned' : undefined;
   return (
     <SidebarRow label={label} kind="Session" status={status} active={active} observe={observe} updated={mobile ? row.updated : undefined}
+      dragSession={mobile ? undefined : event => startDrag(row, event)}
       onClick={() => onSelect(row.id)} actions={<>
-        <RowAction label="Move to project" target={title} icon={<Icon icon={FolderIcon} size="xsm" />}
-          onClick={() => onAction({kind: 'move', row})} />
+        {mobile && <RowAction label="Move to project" target={title} icon={<Icon icon={FolderIcon} size="xsm" />}
+          onClick={() => onAction({kind: 'move', row})} />}
         <RowAction label="Rename session" target={title} icon={<Icon icon={RenameIcon} size="xsm" />}
           onClick={() => onAction({kind: 'rename', row})} />
         <RowAction label={pinned ? 'Unpin session' : 'Pin session'} target={title}
@@ -227,19 +242,171 @@ const SessionEntry = memo(function SessionEntry({row, active, pinned, onSelect, 
   );
 });
 
+type SessionDrag = {
+  row: SessionRow;
+  source: HTMLElement;
+  list: HTMLElement;
+  pointer: number;
+  bounds: DOMRect;
+  grabX: number;
+  grabY: number;
+  x: number;
+  y: number;
+  moving: boolean;
+};
+
+function destination(drag: SessionDrag) {
+  const {list} = drag;
+  const hit = list.ownerDocument.elementFromPoint(drag.x, drag.y)?.closest<HTMLElement>('[data-session-destination]');
+  if (!hit || !list.contains(hit)) return;
+  const project = hit.dataset.sessionDestination || null;
+  if (project !== (drag.row.project?.trim() || null)) return project;
+}
+
+function SessionDragPill({drag, onTarget}: {
+  drag: SessionDrag;
+  onTarget: (project?: string | null) => void;
+}) {
+  const pill = useRef<HTMLElement>(null);
+  const {list} = drag;
+  const doc = list.ownerDocument;
+  useLayoutEffect(() => {
+    const view = doc.defaultView!;
+    const element = pill.current!;
+    const {height} = drag.bounds;
+    let frame = 0;
+    function position() {
+      frame = 0;
+      const {x, y} = drag;
+      element.style.transform = new DOMMatrix().translate(x - drag.grabX, y - drag.grabY).toString();
+      const bounds = list.getBoundingClientRect();
+      if (x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom) {
+        const edge = Math.min(height, bounds.height / 4);
+        const delta = Math.min(0, y - bounds.top - edge) + Math.max(0, y - bounds.bottom + edge);
+        if (delta) {
+          const before = list.scrollTop;
+          list.scrollTop += Math.sign(delta) * Math.ceil(Math.abs(delta) / 3);
+          if (before !== list.scrollTop) schedule();
+        }
+      }
+      onTarget(destination(drag));
+    }
+    function schedule() {
+      if (!frame) frame = view.requestAnimationFrame(position);
+    }
+    drag.source.setAttribute('data-session-dragging', '');
+    position();
+    drag.source.addEventListener('pointermove', schedule);
+    list.addEventListener('scroll', schedule);
+    return () => {
+      view.cancelAnimationFrame(frame);
+      drag.source.removeAttribute('data-session-dragging');
+      drag.source.removeEventListener('pointermove', schedule);
+      list.removeEventListener('scroll', schedule);
+    };
+  }, [doc, drag, list, onTarget]);
+  return createPortal(<HStack ref={pill} className="session-drag-pill" aria-hidden vAlign="center"
+    style={{width: drag.bounds.width, height: drag.bounds.height}}>
+    <Text weight={drag.source.hasAttribute('aria-current') ? 'semibold' : undefined} maxLines={1} color="inherit">
+      {sessionTitle(drag.row)}
+    </Text>
+  </HStack>, doc.body);
+}
+
 export const Sidebar = memo(function Sidebar({
   history, sections: {pinned, projects, recent}, search, searching, onSearch, onSetProjectExpanded,
   hasDelegated, showDelegated, onShowDelegated,
   pins, pinError, onPin, onRetryPins, projectPins, onPinProject, projectListError, onRetryProjects,
-  onNewInProject, onSessionChanged, onProjectChanged,
+  onNewProject, projectMenu, onOpenProjects, onNewInProject, onSessionChanged, onMoveSession, onProjectChanged,
   selection, newSessionIcon, onSelect, onRetry, onOpenPage, onClose, searchFocusRequest, mobile,
 }: SidebarProps) {
   const {SessionActionDialog, ProjectActionDialog, NotesPanel, UsageSummary, UpdatesButton} = useSlots();
   const [action, setAction] = useState<SessionAction>();
   const [projectAction, setProjectAction] = useState<ProjectAction>();
+  const [projectsCollapsed, setProjectsCollapsed] = useState(false);
   const [projectNotes, setProjectNotes] = useState<string>();
   const searchInput = useRef<HTMLInputElement>(null);
   const [observe] = useState(createRowObserver);
+  const gesture = useRef<SessionDrag | null>(null);
+  const suppressClick = useRef(false);
+  const [drag, setDrag] = useState<SessionDrag>();
+  const showProjects = !projectsCollapsed || searching || Boolean(drag);
+  const [target, setTarget] = useState<string | null>();
+  const [moveError, setMoveError] = useState<string>();
+
+  const startDrag = useCallback((row: SessionRow, event: PointerEvent<HTMLElement>) => {
+    if (!event.isPrimary || event.button !== 0 || event.pointerType === 'touch' || gesture.current) return;
+    const source = event.currentTarget;
+    const list = source.closest<HTMLElement>('.sidebar-list');
+    const bounds = source.closest('.session-entry')?.getBoundingClientRect();
+    if (!list || !bounds) return;
+    source.setPointerCapture(event.pointerId);
+    gesture.current = {
+      row, source, list, bounds, pointer: event.pointerId, moving: false,
+      grabX: event.clientX - bounds.left, grabY: event.clientY - bounds.top,
+      x: event.clientX, y: event.clientY,
+    };
+  }, []);
+
+  function moveDrag(event: PointerEvent<HTMLElement>) {
+    const active = gesture.current;
+    if (!active || active.pointer !== event.pointerId) return;
+    if (!active.moving) {
+      if (Math.hypot(event.clientX - active.x, event.clientY - active.y) < 5) return;
+      active.moving = true;
+      suppressClick.current = true;
+      setMoveError(undefined);
+      setDrag(active);
+    }
+    active.x = event.clientX;
+    active.y = event.clientY;
+  }
+
+  const cancelDrag = useCallback(() => {
+    const active = gesture.current;
+    gesture.current = null;
+    if (!active) return;
+    if (active.source.hasPointerCapture(active.pointer)) active.source.releasePointerCapture(active.pointer);
+    if (active.moving) {
+      setDrag(undefined);
+      setTarget(undefined);
+    }
+  }, []);
+
+  function finishDrag(event: PointerEvent<HTMLElement>) {
+    const active = gesture.current;
+    if (!active || active.pointer !== event.pointerId) return;
+    cancelDrag();
+    if (!active.moving || event.type !== 'pointerup') return;
+    active.x = event.clientX;
+    active.y = event.clientY;
+    const project = destination(active);
+    if (project) setProjectsCollapsed(false);
+    if (project !== undefined) void onMoveSession(active.row.id, project).catch(error => {
+      setMoveError(error instanceof Error ? error.message : 'Could not move session.');
+    });
+  }
+
+  useLayoutEffect(() => {
+    if (!drag) return;
+    const view = drag.source.ownerDocument.defaultView!;
+    function escape(event: KeyboardEvent) {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancelDrag();
+    }
+    view.addEventListener('keydown', escape, true);
+    view.addEventListener('blur', cancelDrag);
+    return () => {
+      view.removeEventListener('keydown', escape, true);
+      view.removeEventListener('blur', cancelDrag);
+    };
+  }, [drag, cancelDrag]);
+
+  function dropTarget(project: string | null) {
+    return {'data-session-destination': project ?? '', 'data-drop-target': target === project || undefined};
+  }
 
   useEffect(() => {
     if (!searchFocusRequest) return;
@@ -279,12 +446,12 @@ export const Sidebar = memo(function Sidebar({
 
   function sessionRow(row: SessionRow) {
     return <SessionEntry key={row.id} row={row} active={row.id === selection} pinned={pins?.has(row.id)}
-      onSelect={onSelect} onPin={onPin} onAction={setAction} observe={observe} mobile={!!mobile} />;
+      onSelect={onSelect} onPin={onPin} onAction={setAction} startDrag={startDrag} observe={observe} mobile={!!mobile} />;
   }
 
   return (
     <VStack className="session-sidebar" data-mobile={mobile ? '' : undefined} role="navigation" aria-label="Sessions" gap={2}>
-      <VStack gap={2} className="sidebar-top">
+      <VStack gap={mobile ? 2 : 0.5} className="sidebar-top">
         <HStack gap={2} vAlign="center">
           {mobile ? <img src="./icon-192.png" alt="" className="mobile-logo" /> : <i className="local-dot" aria-hidden />}
           <StackItem size="fill">
@@ -297,19 +464,48 @@ export const Sidebar = memo(function Sidebar({
         </HStack>
         <Button
           label="New session"
-          variant={mobile ? 'primary' : 'ghost'}
+          variant="primary"
           className="new-session"
+          aria-current={selection === null ? 'page' : undefined}
+          size={mobile ? 'md' : 'sm'}
           icon={newSessionIcon}
           width="100%"
           onClick={() => onSelect(null)}
-        />
+        >{mobile ? 'New session' : 'New'}</Button>
         <label className="session-search">
           <Icon icon="search" size="sm" color="secondary" aria-hidden />
-          <input ref={searchInput} type="search" aria-label="Search sessions" placeholder={mobile ? 'Search sessions' : 'Search'} value={search} onChange={event => onSearch(event.target.value)} />
+          <input ref={searchInput} type="search" aria-label="Search sessions" placeholder={mobile ? 'Search sessions and projects' : 'Search'}
+            value={search} onChange={event => onSearch(event.target.value)}
+            onKeyDown={event => {
+              if (event.key === 'Escape' && search && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                event.stopPropagation();
+                onSearch('');
+                return;
+              }
+              if (!searching || event.nativeEvent.isComposing || event.key !== 'Enter') return;
+              const first = pinned[0] ?? projects.find(group => group.rows.length)?.rows[0] ?? recent[0];
+              if (first) onSelect(first.id);
+              else if (projects.length === 1) onNewInProject(projects[0]!.project);
+            }} />
         </label>
+        {projectMenu ?? <Button label="Manage projects" tooltip="Manage projects" size="sm" variant="ghost"
+          aria-haspopup="dialog" onClick={onOpenProjects}>
+          <Text type="supporting" weight="semibold" color="secondary">Projects</Text>
+        </Button>}
       </VStack>
+      {drag && <SessionDragPill drag={drag} onTarget={setTarget} />}
       <SessionTimes enabled={!!mobile}>
-      <section className="sidebar-list" aria-label="Session history">
+      <section className="sidebar-list" aria-label="Session history" data-moving={drag ? '' : undefined}
+        onPointerDownCapture={() => { suppressClick.current = false; }} onPointerMove={moveDrag}
+        onPointerUp={finishDrag} onPointerCancel={finishDrag} onLostPointerCapture={finishDrag}
+        onClickCapture={event => {
+          if (suppressClick.current && event.detail) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}>
+        {moveError && <Text type="supporting" role="alert" className="rail-caption">{moveError}</Text>}
         {history.status === 'loading' && <Text type="supporting" color="secondary" role="status" className="rail-caption">Loading sessions…</Text>}
         {history.status === 'error' && (
           <VStack gap={1} className="rail-caption">
@@ -334,47 +530,58 @@ export const Sidebar = memo(function Sidebar({
             <VStack gap={0.5}>{pinned.map(sessionRow)}</VStack>
           </section>
         )}
-        {projects.length > 0 && (
-          <section aria-label="Projects" className="rail-group">
-            <Text as="h2" type="supporting" color="secondary" className="rail-caption">Projects</Text>
-            {projects.map(({project, rows, active, open}) => {
-              const isPinned = projectPins?.has(project);
-              const pinnedStatus = pinnedProjectStatuses.get(project);
-              const status = pinnedStatus === 'Running' || rows.some(row => row.working && !row.waiting) ? 'Running'
-                : pinnedStatus === 'Done' || rows.some(row => row.done && !row.waiting) ? 'Done'
-                : isPinned ? 'Pinned' : undefined;
-              return (
-                <section key={project} className="project-group" aria-label={project}>
-                  <SidebarRow label={project} kind="Project" status={status} active={active && !open} observe={observe}
-                    expanded={open} isDisabled={searching} onClick={() => onSetProjectExpanded(project, !open)}
-                    shortcut={mobile && <RowAction label="New session in project" target={project} icon={newSessionIcon}
+        <section aria-label="Project sessions" className="rail-group">
+          <HStack gap={0} vAlign="center" className="sidebar-project-actions">
+            <StackItem size="fill">
+              <Text as="h2" type="supporting" color="secondary">
+                <Button label="Projects" variant="ghost" size="sm" aria-expanded={showProjects}
+                  isDisabled={searching} onClick={() => setProjectsCollapsed(value => !value)}
+                  endContent={<Icon icon={showProjects ? 'chevronDown' : 'chevronRight'} size="xsm" color="secondary" />}>
+                  <Text type="supporting" color="secondary">Projects</Text>
+                </Button>
+              </Text>
+            </StackItem>
+            {hostClient().host === 'desktop' && <Button label="New project" isIconOnly icon={newSessionIcon} size="sm" variant="ghost"
+              tooltip={projectShortcutHint()} onClick={() => { setProjectsCollapsed(false); onNewProject(); }} />}
+          </HStack>
+          {showProjects && projects.map(({project, rows, active, open}) => {
+            const isPinned = projectPins?.has(project);
+            const pinnedStatus = pinnedProjectStatuses.get(project);
+            const status = pinnedStatus === 'Running' || rows.some(row => row.working && !row.waiting) ? 'Running'
+              : pinnedStatus === 'Done' || rows.some(row => row.done && !row.waiting) ? 'Done'
+              : isPinned ? 'Pinned' : undefined;
+            return (
+              <section key={project} className="project-group" aria-label={project} {...dropTarget(project)}>
+                <SidebarRow label={project} kind="Project" status={status} active={active && (!open || !rows.length)} observe={observe}
+                  expanded={rows.length ? open : undefined} isDisabled={searching && rows.length > 0}
+                  onClick={() => rows.length ? onSetProjectExpanded(project, !open) : onNewInProject(project)}
+                  shortcut={mobile && <RowAction label="New session in project" target={project} icon={newSessionIcon}
+                    onClick={() => onNewInProject(project)} />}
+                  actions={<>
+                    {!mobile && <RowAction label="New session in project" target={project} icon={newSessionIcon}
                       onClick={() => onNewInProject(project)} />}
-                    actions={<>
-                      {!mobile && <RowAction label="New session in project" target={project} icon={newSessionIcon}
-                        onClick={() => onNewInProject(project)} />}
-                      <RowAction label="Project notes" target={project} icon={<Icon icon={NotesIcon} size="xsm" />}
-                        onClick={() => setProjectNotes(project)} />
-                      <RowAction label="Rename project" target={project} icon={<Icon icon={RenameIcon} size="xsm" />}
-                        onClick={() => setProjectAction({kind: 'rename', project})} />
-                      <RowAction label={isPinned ? 'Unpin project' : 'Pin project'} target={project}
-                        icon={<Icon icon={PinIcon} size="xsm" />} isDisabled={!projectPins} onClick={() => onPinProject(project, !isPinned)} />
-                      <RowAction label="Delete project" target={project} icon={<Icon icon="close" size="xsm" />}
-                        onClick={() => setProjectAction({kind: 'delete', project})} />
-                    </>}>
-                    <HStack gap={1} vAlign="center" className="row-label">
-                      <Icon icon={open ? 'chevronDown' : 'chevronRight'} size="xsm" color="secondary" aria-hidden />
-                      <Icon icon={FolderIcon} size="sm" color="secondary" aria-hidden />
-                      <StackItem size="fill"><Text weight={active ? 'semibold' : undefined} maxLines={1} hasTruncateTooltip={!status}>{project}</Text></StackItem>
-                    </HStack>
-                  </SidebarRow>
-                  {open && <VStack gap={0.5} className="project-sessions">{rows.map(sessionRow)}</VStack>}
-                </section>
-              );
-            })}
-          </section>
-        )}
-        {recent.length > 0 && (
-          <section aria-label="Recents" className="rail-group">
+                    <RowAction label="Project notes" target={project} icon={<Icon icon={NotesIcon} size="xsm" />}
+                      onClick={() => setProjectNotes(project)} />
+                    <RowAction label="Rename project" target={project} icon={<Icon icon={RenameIcon} size="xsm" />}
+                      onClick={() => setProjectAction({kind: 'rename', project})} />
+                    <RowAction label={isPinned ? 'Unpin project' : 'Pin project'} target={project}
+                      icon={<Icon icon={PinIcon} size="xsm" />} isDisabled={!projectPins} onClick={() => onPinProject(project, !isPinned)} />
+                    <RowAction label="Delete project" target={project} icon={<Icon icon="close" size="xsm" />}
+                      onClick={() => setProjectAction({kind: 'delete', project})} />
+                  </>}>
+                  <HStack gap={1} vAlign="center" className="row-label">
+                    <Icon icon={!rows.length ? PlusIcon : open ? 'chevronDown' : 'chevronRight'} size="xsm" color="secondary" aria-hidden />
+                    <Icon icon={FolderIcon} size="sm" color="secondary" aria-hidden />
+                    <StackItem size="fill"><Text weight={active ? 'semibold' : undefined} maxLines={1} hasTruncateTooltip={!status}>{project}</Text></StackItem>
+                  </HStack>
+                </SidebarRow>
+                {open && <VStack gap={0.5} className="project-sessions">{rows.map(sessionRow)}</VStack>}
+              </section>
+            );
+          })}
+        </section>
+        {(recent.length > 0 || drag?.row.project) && (
+          <section aria-label="Recents" className="rail-group" {...dropTarget(null)}>
             <Text as="h2" type="supporting" color="secondary" className="rail-caption">Recents</Text>
             <VStack gap={0.5}>{recent.map(sessionRow)}</VStack>
           </section>
@@ -394,13 +601,13 @@ export const Sidebar = memo(function Sidebar({
       {mobile ? <VStack as="section" gap={0} className="sidebar-tools" aria-label="Workspace tools">
         <Button label="Inbox" variant="ghost" icon={<Icon icon="checkDouble" />} aria-haspopup="dialog"
           endContent={mobile.waiting ? <Badge label={mobile.waiting} /> : undefined} onClick={mobile.onInbox} />
-        <UsageSummary compact onOpen={() => onOpenPage('Usage')} onAccounts={() => onOpenPage('Accounts')} />
+        <UsageSummary compact onOpen={() => onOpenPage('Usage')} />
         <HStack vAlign="center" hAlign="between" gap={2}>
           <Button label="Settings" isIconOnly variant="ghost" icon={<Icon icon={SettingsIcon} />} onClick={() => onOpenPage('Settings')} />
           <MobileHost />
         </HStack>
       </VStack> : <VStack as="section" gap={0.5} className="sidebar-tools" aria-label="Workspace tools">
-        <UsageSummary onOpen={selection => onOpenPage('Usage', selection)} onAccounts={() => onOpenPage('Accounts')} />
+        <UsageSummary onOpen={selection => onOpenPage('Usage', selection)} />
         <Divider />
         <UpdatesButton onOpen={() => onOpenPage('Updates')} />
         <Button label="Configs" size="sm" variant="ghost" icon={<Icon icon={ConfigsIcon} color="secondary" />} onClick={() => onOpenPage('Configs')} />

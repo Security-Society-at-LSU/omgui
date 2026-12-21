@@ -38,7 +38,7 @@ export async function seedProjectWorktrees(root, env) {
 }
 
 export async function exerciseProjectWorkspace(window, dialog, consent, ui, root, restart) {
-  const {chooseByKeyboard, click, clickAndType, clickButton, clickTab, expectPage, focusButtonByKeyboard, press, protocolFrames, screenshot, typeMessage, waitFor} = ui;
+  const {chooseByKeyboard, click, type, clickButton, clickTab, expectPage, focusButtonByKeyboard, hover, press, protocolFrames, screenshot, typeMessage, waitFor} = ui;
   const contents = window.webContents;
   const original = join(root, 'orchard');
   const stationFolder = join(root, 'station');
@@ -55,14 +55,15 @@ export async function exerciseProjectWorkspace(window, dialog, consent, ui, root
   };
 
   const contextIs = ({visible}, cwd) =>
-    [...document.querySelectorAll('[aria-label="Session context"]')].some(context => visible(context) && context.innerText.includes(cwd));
+    [...document.querySelectorAll('[aria-label="Session context"], .composer-project')].some(context =>
+      visible(context) && (context.innerText.includes(cwd) || context.getAttribute('aria-description')?.endsWith(cwd)));
   const expectContext = path => expectPage(contents, `working folder ${path}`, contextIs, path);
   const editor = ({composer}) => composer;
   const submit = entry => press(contents, 'Enter', {in: editor,
     until: ({hasMessage}, reply) => hasMessage(reply), untilArgs: [entry.reply]});
   const send = async entry => {
-    await click(contents, 'the ready chat composer', ({button, composer, ready}) =>
-      ready(button('Start session')) && composer);
+    await click(contents, 'the ready chat composer', ({composer, harness, ready}) =>
+      ready(harness) && composer);
     await typeMessage(contents, entry.prompt);
     await submit(entry);
   };
@@ -104,26 +105,49 @@ export async function exerciseProjectWorkspace(window, dialog, consent, ui, root
 
   if (!restart) {
     window.setContentSize(720, 800);
-    await expectPage(contents, 'first-run working folder guidance', ({visible}) =>
-      [...document.querySelectorAll('[aria-label="Session context"]')].some(context => visible(context) && /choose.*folder/i.test(context.innerText)));
-    await chooseByKeyboard(contents, 'Projects', null, {until: ({projectDialog}) => Boolean(projectDialog)});
-    const create = async (name, folder, entry) => {
-      await chooseByKeyboard(contents, 'New project', 'projectDialog', {until: () =>
-        Boolean(document.querySelector('[aria-label="New project"] input'))});
-      await clickAndType(contents, '[aria-label="New project"] input', name);
+    await expectPage(contents, 'first-run project picker and compact navigation', ({button, main, ready}) =>
+      ready(button('Sessions', main)) && button('Projects', main)?.innerText.trim() === 'No project' &&
+      !main.querySelector('.session-context') && !button('Start session', main));
+    const create = async (name, folder, entry, scope) => {
       nextFolder = {title: 'Choose a project folder', folder};
-      await clickButton(contents, 'Choose…', 'projectDialog');
-      await clickButton(contents, 'Create project', 'projectDialog', {until: ({projectDialog}, cwd) =>
-        projectDialog?.querySelector('[aria-label^="Project "]')?.innerText.includes(cwd), untilArgs: [folder]});
-      await chooseByKeyboard(contents, 'New chat', 'projectDialog', {until: ({projectDialog}) => !projectDialog});
+      await chooseByKeyboard(contents, 'New project', scope, {until: (_, name) => {
+        const input = document.querySelector('dialog[open][aria-label="New project"] input');
+        return input && document.activeElement === input && input.value === name.toLowerCase() &&
+          input.selectionStart === 0 && input.selectionEnd === input.value.length;
+      }, untilArgs: [name]});
+      const field = () => document.querySelector('dialog[open][aria-label="New project"] input');
+      await type(contents, 'the suggested project name', field, name, {until: (_, name) =>
+        document.querySelector('dialog[open][aria-label="New project"] input')?.value === name, untilArgs: [name]});
+      const created = ({composer, projectDialog, projectPicker}) => !projectDialog && !projectPicker &&
+        !document.querySelector('dialog[open][aria-label="New project"]') && document.activeElement === composer;
+      if (scope === 'main') await press(contents, 'Enter', {in: field, until: created});
+      else await clickButton(contents, 'Create project', null, {until: created});
       await expectContext(folder);
       await send(entry);
     };
-    await create(alpha, original, orchard);
+    await create(alpha, original, orchard, 'main');
     window.setContentSize(1280, 800);
-    await clickButton(contents, 'New session', 'nav');
-    await clickButton(contents, 'Projects');
-    await create(beta, stationFolder, station);
+    await expectPage(contents, 'a single Projects button in the navigation header', ({nav, button, ready}) => {
+      const header = nav?.querySelector('.sidebar-top');
+      return header && ready(button('Manage projects', header)) && !button('New project', header);
+    });
+    await hover(contents, 'the Projects heading', ({button, nav}) => button('Projects', nav), {
+      until: ({button, nav}) => {
+        const toggle = button('Projects', nav);
+        const row = toggle.closest('.sidebar-project-actions');
+        return toggle.matches(':hover') && toggle.offsetWidth < row.offsetWidth / 2 &&
+          [row, toggle].every(element => getComputedStyle(element).backgroundColor === 'rgba(0, 0, 0, 0)');
+      },
+    });
+    await clickButton(contents, 'Projects', 'nav', {until: ({nav, button, ready}) =>
+      button('Projects', nav)?.getAttribute('aria-expanded') === 'false' &&
+      !nav.querySelector('.project-group') && ready(button('New project', nav.querySelector('.sidebar-project-actions')))});
+    await clickButton(contents, 'Projects', 'nav', {until: ({nav, button}) =>
+      button('Projects', nav)?.getAttribute('aria-expanded') === 'true' && !!nav.querySelector('.project-group')});
+    await clickButton(contents, 'Projects', 'main', {until: ({projectDialog, projectPicker, visible}) =>
+      visible(projectPicker) && !projectDialog});
+    await screenshot(contents, 'project-picker');
+    await create(beta, stationFolder, station, 'projectPicker');
 
     await clickButton(contents, 'New session', 'nav');
     nextFolder = {title: 'Choose a working folder for this chat', folder: standalone};
@@ -133,6 +157,13 @@ export async function exerciseProjectWorkspace(window, dialog, consent, ui, root
       .map(file => readFile(join(stationFolder, file))));
     const before = await stationSnapshot();
     await selectChat(station, beta);
+    await clickButton(contents, 'Session actions', 'main',
+      {until: () => [...document.querySelectorAll('[role="menuitem"]')].some(item => item.innerText === 'Rename')});
+    await screenshot(contents, 'session-title');
+    await click(contents, 'rename from the session actions menu', () =>
+      [...document.querySelectorAll('[role="menuitem"]')].find(item => item.innerText === 'Rename'),
+      {until: () => !!document.querySelector('dialog[open][aria-label="Rename session"]')});
+    await clickButton(contents, 'Cancel', null, {until: () => !document.querySelector('dialog[open][aria-label="Rename session"]')});
     await clickButton(contents, 'Add tile', {pane: 'chat'});
     await clickButton(contents, 'Split right', 'menu');
     await clickButton(contents, 'Files', 'menu', {until: toolsShow, untilArgs: [changed.station, changed.orchard]});
@@ -180,18 +211,34 @@ export async function exerciseProjectWorkspace(window, dialog, consent, ui, root
     }});
     await selectChat(station, beta);
     await tools(changed.station, changed.orchard);
-    const move = async destination => {
-      await rowAction('Session', station.prompt, `Move to project: ${station.prompt}`, {
-        until: () => Boolean(document.querySelector('dialog[open][aria-label="Move to project"]')),
+    const move = destination => ui.dragTo(contents, 'the Station session',
+      ({button, nav}, title) => button(title, nav),
+      ({button, nav}, _, name) => name === 'Recents' ? nav.querySelector('[aria-label="Recents"] .rail-caption') : button(name, nav), {
+        args: [station.prompt, destination],
+        beforeDrop: async (point, start) => {
+          await expectPage(contents, 'one solid row anchored at the grab point', (_, title, point, start) => {
+            const pills = document.querySelectorAll('.session-drag-pill');
+            const source = document.querySelector('[data-session-dragging] .row-label');
+            if (pills.length !== 1 || !source || getComputedStyle(source).visibility !== 'hidden') return false;
+            const pill = pills[0];
+            if (!pill || pill.textContent !== title || !document.querySelector('[data-drop-target]')) return false;
+            const original = source.closest('.session-entry').getBoundingClientRect();
+            const box = pill.getBoundingClientRect();
+            const css = getComputedStyle(pill);
+            return css.pointerEvents === 'none' && css.visibility === 'visible' && css.opacity === '1' &&
+              css.backgroundColor !== 'rgba(0, 0, 0, 0)' && parseFloat(css.borderRadius) > 0 &&
+              Math.abs(box.width - original.width) < 1 && Math.abs(box.height - original.height) < 1 &&
+              Math.abs(box.left - original.left - (point.x - start.x)) < 1 &&
+              Math.abs(box.top - original.top - (point.y - start.y)) < 1;
+          }, station.prompt, point, start);
+          if (destination === alpha) await screenshot(contents, 'session-drag');
+        },
+        until: ({button, nav}, title, name) => button(title, nav.querySelector(`section[aria-label="${name}"]`))
+          ?.getAttribute('aria-current') === 'true' && !nav.querySelector('[data-moving]') && !document.querySelector('.session-drag-pill'),
       });
-      await click(contents, 'destination project selector', () =>
-        document.querySelector('dialog[open][aria-label="Move to project"] [role="combobox"]'),
-        {until: ({visible}) => [...document.querySelectorAll('[role="option"]')].some(visible)});
-      await click(contents, `destination ${destination}`, ({visible}, name) =>
-        [...document.querySelectorAll('[role="option"]')].find(option => visible(option) && option.innerText.trim() === name),
-        {args: [destination], until: ({button, ready}) => ready(button('Move session'))});
-      await clickButton(contents, 'Move session', null, {until: () => !document.querySelector('dialog[open][aria-label="Move to project"]')});
-    };
+    await expectPage(contents, 'a session using pointer movement without native drag or a move button', ({button, nav}, title) =>
+      button(title, nav)?.draggable === false && !button(`Move to project: ${title}`, nav), station.prompt);
+    await move('Recents');
     await move(alpha);
     await expectPage(contents, 'Files refuses the moved chat’s mismatched cwd', ({paneFor}) =>
       paneFor('files')?.innerText.includes('Project folder is unavailable') && !paneFor('files').querySelector('[aria-label="Project folder"]'));
@@ -212,7 +259,7 @@ export async function exerciseProjectWorkspace(window, dialog, consent, ui, root
 
   const assertDraft = repaired => expectPage(contents, 'the retained draft and the result of the missing-folder prompt',
     ({composer, button, ready}, text, result) =>
-      composer?.value === text && document.activeElement === composer && ready(button('Start session')) &&
+      composer?.value === text && document.activeElement === composer && ready(button('Send')) &&
       composer?.closest('.composer-area')?.innerText.includes(result),
     prompt, repaired ? 'Review the new folder' : 'Your message remains in the draft');
   for (const [response, folder] of [[0, undefined], [1, null], [1, replacement]]) {

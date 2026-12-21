@@ -22,13 +22,14 @@ async function inPage(action, args, input) {
   const nav = [...document.querySelectorAll(':is(nav, [role="navigation"])[aria-label="Sessions"]')].find(visible);
   const notes = [...document.querySelectorAll('section[aria-label="Project notes"]')].find(visible);
   const dialog = document.querySelector('dialog[open][aria-label="Sessions"]');
-  const attachmentDialog = document.querySelector('dialog[open][aria-label="Attach files"]');
+  const addMenu = document.querySelector('.composer-area .composer-add');
   const notesCloseDialog = document.querySelector('dialog[open][aria-label="Unsaved project notes"]');
   const projectDialog = document.querySelector('dialog[open][aria-label="Projects"]');
+  const projectPicker = [...document.querySelectorAll('.project-picker')].find(visible);
   const settings = document.querySelector('dialog[open][aria-label="Settings"]');
   const resetDialog = document.querySelector('dialog[open][aria-label="Reset layout?"]');
   const menu = document.querySelector('.tile-popover:popover-open');
-  const commandPalette = document.querySelector('dialog[open][aria-label="Command palette"]');
+  const commandPalette = document.querySelector('[popover]:popover-open[aria-label="Command palette"]');
   const tileCatalog = document.querySelector('dialog[open][aria-label="Tile catalog"]');
   const main = [...document.querySelectorAll('main, [role="main"]')].find(visible);
   const button = (title, scope = document) => [...(scope?.querySelectorAll('button') ?? [])]
@@ -41,8 +42,13 @@ async function inPage(action, args, input) {
       .filter(node => node !== element).map(node => node.textContent).join(' ')).trim() === label);
   const composer = [...document.querySelectorAll('textarea[aria-label="Message"]')].find(visible);
   const harness = main?.querySelector('.composer-harness [role="combobox"]');
-  const sessionPicker = title => [...(main?.querySelectorAll('.composer-area label') ?? [])]
+  const sessionPicker = title => title === 'Model' ? main?.querySelector('.composer-area .model-menu-trigger')
+    : title === 'Effort' && main?.querySelector('.model-menu-effort') || [...(main?.querySelectorAll('.composer-area label') ?? [])]
     .find(label => label.textContent.trim() === title)?.control;
+  const modelSubmenu = title => [...document.querySelectorAll('[role="menuitem"][aria-haspopup]')]
+    .find(row => visible(row) && row.innerText.startsWith(title));
+  const modelOption = label => [...document.querySelectorAll('[role="group"]:not([aria-label="Model presets"]) > [role="menuitemradio"]')]
+    .find(row => visible(row) && row.innerText.startsWith(label));
   const transcript = main?.querySelector('[role="log"][aria-label="Transcript"]');
   const hasMessage = text => visible(transcript) && transcript.innerText.includes(text);
   const headingIs = title => [...(main?.querySelectorAll('h1, [role="heading"][aria-level="1"]') ?? [])]
@@ -84,8 +90,8 @@ async function inPage(action, args, input) {
     return hitPoint = {x, y};
   };
   if (input && !document.hasFocus()) return null;
-  const page = {attachmentDialog, author, button, commandPalette, composer, dialog, field, harness, hasMessage, headingIs, main, menu, name, nav,
-    notes, notesCloseDialog, paneFor, paneIds, paneRect, point, projectDialog, ready, resetDialog, sessionPicker, settings, settingsField, tabFor, tileCatalog,
+  const page = {addMenu, author, button, commandPalette, composer, dialog, field, harness, hasMessage, headingIs, main, menu, name, nav,
+    modelOption, modelSubmenu, notes, notesCloseDialog, paneFor, paneIds, paneRect, point, projectDialog, projectPicker, ready, resetDialog, sessionPicker, settings, settingsField, tabFor, tileCatalog,
     scopedButton, transcript, userTileFor, visible};
   let result = await action(page, ...args);
   if (input === 'pointer') {
@@ -204,6 +210,21 @@ export async function drag(contents, description, locate, delta, options = {}) {
   return afterInput(contents, `dragging ${description}`, options);
 }
 
+export async function dragTo(contents, description, source, target, options = {}) {
+  const from = await pointerTarget(contents, description, source, options);
+  contents.sendInputEvent({type: 'mouseMove', ...from});
+  buttonEvent(contents, 'mouseDown', from);
+  await paint(contents);
+  contents.sendInputEvent({type: 'mouseMove', modifiers: ['leftButtonDown'], x: from.x, y: from.y - 12});
+  await paint(contents);
+  const to = await pointerTarget(contents, 'the drop target', target, options);
+  contents.sendInputEvent({type: 'mouseMove', modifiers: ['leftButtonDown'], ...to});
+  await paint(contents);
+  await options.beforeDrop?.(to, from);
+  buttonEvent(contents, 'mouseUp', to);
+  return afterInput(contents, `dropping ${description}`, options);
+}
+
 export async function wheel(contents, description, locate, {deltaX = 0, deltaY}, options = {}) {
   const connection = contents.debugger;
   const attach = !connection.isAttached();
@@ -306,7 +327,7 @@ export function resizeBetween(contents, leading, trailing, delta, options = {}) 
     if (!second) return null;
     let split = paneFor(leading)?.closest('[data-split]');
     while (split && !split.contains(second)) split = split.parentElement?.closest('[data-split]');
-    return [...(split?.querySelectorAll('[role="separator"]') ?? [])]
+    return [...(split?.querySelectorAll('.tile-separator[role="separator"]') ?? [])]
       .find(element => element.closest('[data-split]') === split);
   }, delta, {...options, args: [leading, trailing]});
 }
@@ -403,6 +424,6 @@ export async function traceScrollReversal(contents) {
 }
 
 export const tileUI = {
-  appData, chooseByKeyboard, chooseFromPicker, click, clickAndType, clickButton, clickTab, drag, evaluate, expectPage, focusButtonByKeyboard,
+  appData, chooseByKeyboard, chooseFromPicker, click, clickAndType, clickButton, clickTab, drag, dragTo, evaluate, expectPage, focusButtonByKeyboard,
   focusElement, focusWindow, hover, press, resizeBetween, screenshot, selectSession, traceScrollReversal, type, typeMessage, waitFor, wheel,
 };

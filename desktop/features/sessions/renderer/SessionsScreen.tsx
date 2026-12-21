@@ -143,6 +143,7 @@ export function SessionsScreen({
           placeholder="Search sessions by title, project, or harness…"
           query={query}
           setQuery={setQuery}
+          onEnter={() => { if (filtered[0]) onSelectSession(filtered[0].id); }}
           controls={hasDelegated && <CheckboxInput size="sm" label="Show delegated sessions"
             value={showDelegated} onChange={onShowDelegated} />}
           loading={history.status === 'loading' && (rows.length ? 'refreshing' : true)}

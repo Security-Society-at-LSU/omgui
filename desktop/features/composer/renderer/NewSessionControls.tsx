@@ -12,21 +12,18 @@ import {harnessConfigLocation} from './platform';
 import type {useDraftLaunch} from './useDraftLaunch';
 import {useComposer} from './composerContext';
 
-function HarnessPicker({harness, harnesses, harnessCheck, loadFailed, starting, chooseHarness, retryHarnesses}: ReturnType<typeof useDraftLaunch>) {
+export function HarnessPicker({harness, harnesses, harnessCheck, loadFailed, starting, chooseHarness, retryHarnesses,
+  current, mobile}: ReturnType<typeof useDraftLaunch> & {current?: string; mobile?: boolean}) {
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   const recovery = useMemo(() => harnesses && harnessRecovery(harnesses), [harnesses]);
   const options = useMemo(() => harnesses?.map(({id, unavailableReason, deferred}) => {
     const deferredRow = deferred === true;
-    const check = harnessCheck?.id === id ? harnessCheck : undefined;
     return {
       value: id,
       label: harnessNames[id] ?? id,
       disabled: !deferredRow && unavailableReason !== null,
-      description: deferredRow
-        ? check?.status === 'checking' ? 'Checking…' : check?.status === 'failed' ? 'Check failed — select to retry' : 'Check on selection'
-        : unavailableReason === null ? undefined : 'Unavailable',
     };
-  }), [harnesses, harnessCheck]);
+  }).sort((a, b) => Number(a.disabled) - Number(b.disabled)), [harnesses]);
   const checking = harnesses === null && !loadFailed;
   const status = loadFailed ? 'Could not check harnesses.' : checking ? 'Checking harnesses…' : 'No harnesses available.';
   const recoveryRows = recoveryOpen && recovery?.size ? [...recovery] : null;
@@ -37,13 +34,15 @@ function HarnessPicker({harness, harnesses, harnessCheck, loadFailed, starting, 
   return (
     <>
       {options?.length ? (
-        <Selector label="Harness" isLabelHidden size="sm" variant="secondary" placement="below"
-          containerClassName="composer-harness" options={options} value={harness} isDisabled={starting || !hasChoices}
-          placeholder="No available harness" onChange={chooseHarness} />
+        <Selector label="Harness" isLabelHidden aria-description={current ? 'Selecting another harness opens a new chat' : undefined} size="sm" variant={mobile ? 'secondary' : 'ghost'}
+          placement={mobile ? 'below' : 'above'} controlClassName={mobile ? undefined : 'session-control-trigger'}
+          containerClassName="composer-harness" options={options} value={current ?? harness} isDisabled={starting || !hasChoices}
+          placeholder={current ? harnessNames[current] ?? current : 'No available harness'}
+          onChange={value => { if (value && value !== current) chooseHarness(value); }} />
       ) : (
         <Text role="status" type="supporting" color="secondary" className={loadFailed ? 'harness-warning' : undefined}>{status}</Text>
       )}
-      {(recovery?.size || probeFailure || recoveryOpen) ? (
+      {!current && (recovery?.size || probeFailure || recoveryOpen) ? (
         <Button label="Harness recovery" tooltip="Harness recovery" variant="ghost" size="sm" isIconOnly={Boolean(harness)}
           aria-haspopup="dialog" icon={<Icon icon="warning" size="sm" />} onClick={() => setRecoveryOpen(true)} />
       ) : !options?.length && !checking && (
@@ -114,11 +113,9 @@ function HarnessPicker({harness, harnesses, harnessCheck, loadFailed, starting, 
 export function NewSessionControls({mobile}: {mobile?: boolean}) {
   const {newSession, project, openProjects} = useComposer();
   return <>
-    <HarnessPicker {...newSession} />
+    {mobile && <HarnessPicker {...newSession} mobile />}
     {mobile ? <Button label={project || 'Choose project'} icon={<Icon icon={FolderIcon} size="sm" />} variant="secondary"
       isDisabled={newSession.starting} onClick={openProjects} /> : <>
-      <Button label="Projects" size="sm" variant="ghost" icon={<Icon icon={FolderIcon} size="sm" />}
-        isDisabled={newSession.starting} onClick={openProjects} />
       <Button label="Start session" tooltip="Start without sending your draft" variant="ghost" size="sm"
         isDisabled={!newSession.readiness.ready && !newSession.starting} isLoading={newSession.starting} onClick={() => newSession.start(false)} />
     </>}

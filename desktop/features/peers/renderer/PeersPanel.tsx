@@ -1,6 +1,10 @@
 import {client} from './client';
 import {useSlots} from './slots';
 import {useEffect, useMemo, useRef, useState} from 'react';
+import type {SVGProps} from 'react';
+import {DropdownMenu, DropdownMenuItem, DropdownMenuSubMenu} from '@astryxdesign/core/DropdownMenu';
+import {Icon} from '@astryxdesign/core/Icon';
+import {FolderIcon, PlusIcon} from '../../../ui/SidebarIcons';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
@@ -48,6 +52,60 @@ function Confirm({text, confirmLabel, onConfirm, onCancel}: {text: string; confi
       <Button label="Cancel" variant="ghost" size="sm" onClick={onCancel} />
     </HStack>
   </VStack>;
+}
+
+function LaptopIcon(props: SVGProps<SVGSVGElement>) {
+  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" {...props}>
+    <rect x="4" y="4" width="16" height="12" rx="2" />
+    <path d="M4 16 2 19q0 1 2 1h16q2 0 2-1l-2-3" />
+  </svg>;
+}
+
+export function PeerMenu({remote, onNew, onManage, onOpen}: {
+  remote: boolean; onNew: () => void; onManage: () => void; onOpen: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [snapshot, setSnapshot] = useState<PeersSnapshot>();
+  const [error, setError] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (open) return peersFeed.subscribe(setSnapshot, setError);
+  }, [open]);
+
+  async function visit(load: () => Promise<PeersSnapshot>) {
+    const version = peersFeed.version;
+    setBusy(true);
+    try {
+      const next = await load();
+      await peersFeed.commit(version, next);
+      onOpen();
+    } catch (cause) {
+      setError(errorMessage(cause));
+      setOpen(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const sessions = snapshot?.remoteSessions ?? [];
+  const folders = snapshot?.sharedFolders ?? [];
+  return <DropdownMenu placement="above" isMenuOpen={open} onOpenChange={setOpen}
+    renderTrigger={trigger => <Button {...trigger} variant="ghost" size="sm" label={remote ? 'Remote' : 'Local'}
+      className="composer-peers" icon={<Icon icon={LaptopIcon} size="sm" />} isLoading={busy} />}
+    footer={error && <Text role="alert" type="supporting" className="action-error">{error}</Text>}>
+    <DropdownMenuItem label="New local session" icon={<Icon icon={PlusIcon} size="sm" />} onClick={onNew} />
+    {sessions.length > 0 && <DropdownMenuSubMenu label="Shared sessions" icon="viewColumns">
+      {sessions.map(row => <DropdownMenuItem key={row.peer + ':' + row.id} label={row.title || row.id}
+        description={row.peerName} isDisabled={!row.online || busy}
+        onClick={() => void visit(() => client().peersOpenRemoteSession(row.peer, row.id))} />)}
+    </DropdownMenuSubMenu>}
+    {folders.length > 0 && <DropdownMenuSubMenu label="Shared folders" icon={<Icon icon={FolderIcon} size="sm" />}>
+      {folders.map(row => <DropdownMenuItem key={row.peer + ':' + row.path} label={row.path}
+        description={row.peerName} isDisabled={!row.online || busy}
+        onClick={() => void visit(() => client().peersOpenFolder(row.peer, row.path))} />)}
+    </DropdownMenuSubMenu>}
+    <DropdownMenuItem label="Manage peers" icon="arrowsUpDown" onClick={onManage} />
+  </DropdownMenu>;
 }
 
 export function PeersTile({screen, onSessionForked}: {screen: boolean; onSessionForked?: (session: string) => void}) {

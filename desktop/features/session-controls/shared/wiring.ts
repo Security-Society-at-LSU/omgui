@@ -59,9 +59,15 @@ export const sessionControlsRequests = {
     }
     const {kind, value} = selection;
     const id = parseSessionId(session);
-    if (kind === 'resetModel' && Reflect.ownKeys(selection).length === 1) return [id, {kind}];
+    if ((kind === 'resetModel' || kind === 'pauseGoal' || kind === 'resumeGoal') &&
+      Reflect.ownKeys(selection).length === 1) return [id, {kind}];
     if (Reflect.ownKeys(selection).length !== 2 || !Object.hasOwn(selection, 'value')) {
       throw new TypeError('Invalid session control selection');
+    }
+    if (kind === 'goal') {
+      if (typeof value !== 'string' || !value.trim() || value.includes('\0') ||
+          new TextEncoder().encode(JSON.stringify(selection)).length > 65536) throw new TypeError('Invalid goal objective');
+      return [id, {kind, value: value.trim()}];
     }
     if (kind === 'mode') return [id, {kind, value: chatMode(value)}];
     if (kind !== 'model' && kind !== 'role' && kind !== 'effort' && kind !== 'permission') {

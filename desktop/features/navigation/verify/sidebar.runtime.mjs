@@ -24,8 +24,10 @@ async function exerciseSidebar(window) {
   await focusWindow(window);
 
   await expectPage(contents, 'the loaded desktop workspace with keyboard focus',
-    ({composer, nav, ready, tabFor, visible}) => innerWidth === 1440 && innerHeight === 900 &&
+    ({button, composer, nav, ready, tabFor, visible}) => innerWidth === 1440 && innerHeight === 900 &&
       document.hasFocus() && ready(nav?.querySelector('input[aria-label="Search sessions"]')) &&
+      !button('Accounts', nav) && ready(button('Settings', nav)) &&
+      !nav.querySelector('.command-trigger') && visible(document.querySelector('.composer-area .command-trigger')) &&
       visible(tabFor('sidebar')) && !!nav?.querySelector('button[aria-current="true"]') &&
       visible(composer) && document.activeElement === composer);
 
