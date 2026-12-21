@@ -5,12 +5,12 @@ use std::path::{Component, Path, PathBuf};
 
 use omgui_ext_api::{self as ext, Capability};
 use omgui_settings::app::{PROFILE_VERSION, ConfigStore, Instances, Profile, TileDef};
-use omgui_settings_api::theme::{valid_control_id, valid_slug};
+use omgui_settings_api::theme::{reserved_device_name, valid_slug};
 use serde::{Deserialize, Serialize, de::IntoDeserializer};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::{Builder, NamedTempFile};
-use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, value};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, value};
 
 const PROFILE_FILE: &str = "profile.toml";
 const PRIVATE_DIR: &str = ".user-tiles";
@@ -47,10 +47,12 @@ struct UnavailableTile {
     script_path: String,
 }
 
-#[derive(Default)]
-struct CatalogEntries {
+#[derive(Default, Serialize)]
+struct Snapshot {
+    revision: String,
     definitions: Vec<UserTileDef>,
     unavailable: Vec<UnavailableTile>,
+    notices: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -110,26 +112,14 @@ impl Watch {
 impl Catalog {
     pub fn read(&mut self, data: &Path, known: Option<&str>) -> io::Result<Option<String>> {
         if self.json.is_none() || self.watch.changed() {
-            #[derive(Serialize)]
-            struct Snapshot<'a> {
-                revision: &'a str,
-                definitions: Vec<UserTileDef>,
-                unavailable: Vec<UnavailableTile>,
-                notices: Vec<String>,
-            }
-
             let mut watch = Watch::default();
-            let mut notices = Vec::new();
-            let CatalogEntries { definitions, unavailable } = match scan_catalog(data, &mut watch, &mut notices) {
-                Ok(entries) => entries,
-                Err(error) => {
-                    notice(&mut notices, format_args!("Could not read the active tile profile: {error}"));
-                    CatalogEntries::default()
-                }
-            };
+            let mut snapshot = Snapshot::default();
+            if let Err(error) = scan_catalog(data, &mut watch, &mut snapshot) {
+                notice(&mut snapshot.notices, format_args!("Could not read the active tile profile: {error}"));
+            }
             self.revision += 1;
-            let revision = self.revision.to_string();
-            self.json = Some(serde_json::to_string(&Snapshot { revision: &revision, definitions, unavailable, notices }).map_err(malformed)?);
+            snapshot.revision = self.revision.to_string();
+            self.json = Some(serde_json::to_string(&snapshot).map_err(malformed)?);
             self.watch = watch;
         }
         Ok(if known.and_then(|value| value.parse().ok()) == Some(self.revision) { None } else { self.json.clone() })
@@ -138,24 +128,16 @@ impl Catalog {
 
 fn notice(notices: &mut Vec<String>, message: std::fmt::Arguments<'_>) {
     if notices.len() < MAX_DEFS {
-        use std::fmt::Write as _;
-        struct Bounded(String);
-        impl std::fmt::Write for Bounded {
-            fn write_str(&mut self, text: &str) -> std::fmt::Result {
-                let remaining = 1_024 - self.0.len();
-                if text.len() > remaining {
-                    self.0.push_str(&text[..text.floor_char_boundary(remaining)]);
-                    return Err(std::fmt::Error);
-                }
-                self.0.push_str(text);
-                Ok(())
-            }
-        }
-        let mut result = Bounded(String::new());
-        let _ = result.write_fmt(message);
-        notices.push(result.0);
+        // The bounded writer may stop in the middle of a UTF-8 character.
+        let mut bytes = [0; 1_024];
+        let mut writer = &mut bytes[..];
+        let _ = writer.write_fmt(message);
+        let written = 1_024 - writer.len();
+        let text = bytes[..written].utf8_chunks().next().map_or("", |chunk| chunk.valid());
+        notices.push(text.to_owned());
     }
 }
+
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
@@ -226,7 +208,7 @@ fn read_file(path: &Path, limit: usize) -> io::Result<Option<(Vec<u8>, Metadata)
     if meta.len() > limit as u64 {
         return Err(malformed(format!("{} exceeds {limit} bytes", path.display())));
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
     File::open(path)?.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(malformed(format!("{} exceeds {limit} bytes", path.display())));
@@ -234,20 +216,19 @@ fn read_file(path: &Path, limit: usize) -> io::Result<Option<(Vec<u8>, Metadata)
     Ok(Some((bytes, meta)))
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    checked_entry(path, false)?;
-    let mut temporary = NamedTempFile::new_in(path.parent().expect("tile file has a parent"))?;
+fn stage(mut temporary: NamedTempFile, bytes: &[u8]) -> io::Result<NamedTempFile> {
     temporary.write_all(bytes)?;
     temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    Ok(temporary)
 }
 
-fn active_profile(data_dir: &Path, create_default: bool) -> io::Result<Option<ActiveProfile>> {
-    profile_observed(data_dir, create_default, |_| {})
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    checked_entry(path, false)?;
+    let temporary = NamedTempFile::new_in(path.parent().expect("tile file has a parent"))?;
+    stage(temporary, bytes)?.persist(path).map(drop).map_err(|error| error.error)
 }
 
-fn profile_observed(data_dir: &Path, create_default: bool, mut watch: impl FnMut(&Path)) -> io::Result<Option<ActiveProfile>> {
+fn active_profile(data_dir: &Path, create_default: bool, mut watch: impl FnMut(&Path)) -> io::Result<Option<ActiveProfile>> {
     watch(data_dir);
     let data_exists = checked_entry(data_dir, true)?.is_some();
     if !data_exists && !create_default {
@@ -283,9 +264,7 @@ fn profile_observed(data_dir: &Path, create_default: bool, mut watch: impl FnMut
     if create && checked_entry(&path, false)?.is_none() {
         let default = Profile::new(config.legacy_theme.unwrap_or_default(), fresh);
         let encoded = toml_edit::ser::to_string(&default).map_err(malformed)?;
-        let mut temporary = NamedTempFile::new_in(&profile.dir)?;
-        temporary.write_all(encoded.as_bytes())?;
-        temporary.as_file().sync_all()?;
+        let temporary = stage(NamedTempFile::new_in(&profile.dir)?, encoded.as_bytes())?;
         match temporary.persist_noclobber(&path) {
             Ok(_) => {},
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => { checked_entry(&path, false)?; },
@@ -316,11 +295,7 @@ impl ActiveProfile {
         Ok(Some(Manifest { doc, imported }))
     }
 
-    fn private_dir(&self, section: &str, create: bool) -> io::Result<Option<PathBuf>> {
-        self.private_dir_observed(section, create, |_| {})
-    }
-
-    fn private_dir_observed(&self, section: &str, create: bool, mut watch: impl FnMut(&Path)) -> io::Result<Option<PathBuf>> {
+    fn private_dir(&self, section: &str, create: bool, mut watch: impl FnMut(&Path)) -> io::Result<Option<PathBuf>> {
         if !checked_dir(&self.dir, false)? {
             return Ok(None);
         }
@@ -335,12 +310,12 @@ impl ActiveProfile {
     }
 
     fn grant_path(&self, id: &str, create: bool) -> io::Result<Option<PathBuf>> {
-        Ok(self.private_dir("grants", create)?.map(|dir| dir.join(id)))
+        Ok(self.private_dir("grants", create, |_| {})?.map(|dir| dir.join(id)))
     }
 
     fn grant_record(&self, id: &str, mut watch: impl FnMut(&Path)) -> io::Result<Option<Vec<u8>>> {
         let mut read = || {
-            let Some(dir) = self.private_dir_observed("grants", false, &mut watch)? else { return Ok(None) };
+            let Some(dir) = self.private_dir("grants", false, &mut watch)? else { return Ok(None) };
             let path = dir.join(id);
             watch(&path);
             read_bytes(&path, FINGERPRINT_LEN)
@@ -378,9 +353,8 @@ impl ActiveProfile {
         checked_dir(&scripts, true)?;
         let scripts = scripts.join(AUTHORED_DIR);
         checked_dir(&scripts, true)?;
-        let mut staged = Builder::new().prefix(&format!("{id}-")).suffix(".ts").tempfile_in(scripts)?;
-        staged.write_all(source.as_bytes())?;
-        staged.as_file().sync_all()?;
+        let file = Builder::new().prefix(&format!("{id}-")).suffix(".ts").tempfile_in(scripts)?;
+        let staged = stage(file, source.as_bytes())?;
         if fresh {
             return Ok((format!("{AUTHORED_DIR}/{id}.ts"), staged));
         }
@@ -401,7 +375,7 @@ fn validate_script_path(relative: &Path) -> io::Result<()> {
         let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_lowercase();
         if name.len() > 255 || name.contains(['<', '>', ':', '\\', '|', '?', '*', '"'])
             || name.ends_with(['.', ' ']) || name.chars().any(char::is_control)
-            || (valid_control_id(&stem) && !valid_slug(&stem))
+            || reserved_device_name(&stem)
             || matches!(stem.as_str(), "conin$" | "conout$" | "com¹" | "com²" | "com³" | "lpt¹" | "lpt²" | "lpt³")
         {
             return Err(invalid("Invalid tile script path component"));
@@ -410,82 +384,42 @@ fn validate_script_path(relative: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum Entries<'a> {
-    Empty,
-    Tables(&'a ArrayOfTables),
-    Inline(&'a Array),
+// Item indexing preserves the original positions of inline and [[array]] entries,
+// including non-table neighbors that must survive edits.
+fn entries<'a>(doc: &'a DocumentMut, key: &str) -> io::Result<impl ExactSizeIterator<Item = &'a Item> + Clone> {
+    let items = doc.get(key).unwrap_or(&Item::None);
+    let len = match items {
+        Item::None => 0,
+        Item::ArrayOfTables(tables) => tables.len(),
+        _ => items.as_array().ok_or_else(|| malformed(format!("Profile `{key}` must be an array")))?.len(),
+    };
+    Ok((0..len).map(move |index| &items[index]))
 }
 
-#[derive(Clone, Copy)]
-enum Entry<'a> {
-    Table(&'a Table),
-    Inline(&'a InlineTable),
+fn find<'a>(doc: &'a DocumentMut, id: &str) -> io::Result<Option<(usize, &'a Item)>> {
+    let mut matches = entries(doc, "tiles")?.enumerate()
+        .filter(|(_, entry)| entry.get("id").and_then(Item::as_str) == Some(id));
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(malformed(format!("Duplicate tile ID `{id}` in the active profile")));
+    }
+    Ok(first)
 }
 
-impl<'a> Entries<'a> {
-    fn get(doc: &'a DocumentMut, key: &str) -> io::Result<Self> {
-        match doc.get(key) {
-            None => Ok(Self::Empty),
-            Some(Item::ArrayOfTables(tables)) => Ok(Self::Tables(tables)),
-            Some(item) => item.as_array().map(Self::Inline).ok_or_else(|| malformed(format!("Profile `{key}` must be an array"))),
-        }
+fn decode(entry: &Item) -> io::Result<TileDef> {
+    let value = entry.clone().into_value().expect("tile with ID is a table");
+    let def = TileDef::deserialize(value.into_deserializer()).map_err(malformed)?;
+    omgui_settings::app::validate_tile(&def).map_err(malformed)?;
+    validate_id(&def.id)?;
+    validate_script_path(&def.file)?;
+    let legacy = def.file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rhai"));
+    let expected = if legacy { 1 } else { 2 };
+    if def.api != expected || !def.params.is_empty()
+        || def.capabilities.iter().any(|name| name != SESSION_READ && permission(name).is_none())
+    {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, format!("Tile `{}` uses unsupported API, parameters or capabilities", def.id)));
     }
-
-    fn len(self) -> usize {
-        match self {
-            Self::Empty => 0,
-            Self::Tables(tables) => tables.len(),
-            Self::Inline(array) => array.len(),
-        }
-    }
-
-    fn iter(self) -> impl Iterator<Item = (usize, Entry<'a>)> {
-        let (tables, array) = match self {
-            Self::Empty => (None, None),
-            Self::Tables(tables) => (Some(tables), None),
-            Self::Inline(array) => (None, Some(array)),
-        };
-        tables.into_iter().flat_map(ArrayOfTables::iter).enumerate().map(|(i, table)| (i, Entry::Table(table)))
-            .chain(array.into_iter().flat_map(Array::iter).enumerate().filter_map(|(i, val)| Some((i, Entry::Inline(val.as_inline_table()?)))))
-    }
-
-    fn find(self, id: &str) -> io::Result<Option<(usize, Entry<'a>)>> {
-        let mut matches = self.iter().filter(|(_, entry)| entry.string("id") == Some(id));
-        let first = matches.next();
-        if matches.next().is_some() {
-            return Err(malformed(format!("Duplicate tile ID `{id}` in the active profile")));
-        }
-        Ok(first)
-    }
-}
-
-impl<'a> Entry<'a> {
-    fn string(self, key: &str) -> Option<&'a str> {
-        match self {
-            Self::Table(table) => table.get(key)?.as_str(),
-            Self::Inline(table) => table.get(key)?.as_str(),
-        }
-    }
-
-    fn decode(self) -> io::Result<TileDef> {
-        let table = match self {
-            Self::Table(table) => table.clone().into_inline_table(),
-            Self::Inline(table) => table.clone(),
-        };
-        let def = TileDef::deserialize(toml_edit::Value::InlineTable(table).into_deserializer()).map_err(malformed)?;
-        omgui_settings::app::validate_tile(&def).map_err(malformed)?;
-        validate_id(&def.id)?;
-        validate_script_path(&def.file)?;
-        let legacy = def.file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rhai"));
-        let expected = if legacy { 1 } else { 2 };
-        if def.api != expected || !def.params.is_empty()
-            || def.capabilities.iter().any(|name| name != SESSION_READ && permission(name).is_none())
-        {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, format!("Tile `{}` uses unsupported API, parameters or capabilities", def.id)));
-        }
-        Ok(def)
-    }
+    Ok(def)
 }
 
 fn validate_title(title: &str) -> io::Result<()> {
@@ -534,7 +468,7 @@ fn permission(name: &str) -> Option<Capability> {
     match name {
         "shell" => Some(Capability::ExecGated),
         "fs.read" => Some(Capability::StorageExtension),
-        _ => Capability::deserialize(serde_json::Value::String(name.into())).ok(),
+        _ => Capability::deserialize(serde::de::value::StrDeserializer::<serde_json::Error>::new(name)).ok(),
     }
 }
 
@@ -572,8 +506,8 @@ enum Definition {
     MissingScript(TileDef),
 }
 
-fn read_definition(profile: &ActiveProfile, imported: bool, entry: Entry<'_>, mut watch: impl FnMut(&Path)) -> io::Result<Definition> {
-    let def = entry.decode()?;
+fn read_definition(profile: &ActiveProfile, imported: bool, entry: &Item, mut watch: impl FnMut(&Path)) -> io::Result<Definition> {
+    let def = decode(entry)?;
     validate_title(&def.title)?;
     let Some(script) = profile.script_path_observed(&def.file, &mut watch)? else {
         return Ok(Definition::MissingScript(def));
@@ -603,32 +537,37 @@ fn read_definition(profile: &ActiveProfile, imported: bool, entry: Entry<'_>, mu
     Ok(Definition::Ready(definition, grant_revision))
 }
 
-fn scan_catalog(data_dir: &Path, watch: &mut Watch, notices: &mut Vec<String>) -> io::Result<CatalogEntries> {
-    let Some(profile) = profile_observed(data_dir, false, |path| watch.add(path))? else { return Ok(CatalogEntries::default()) };
+fn scan_catalog(data_dir: &Path, watch: &mut Watch, catalog: &mut Snapshot) -> io::Result<()> {
+    let Some(profile) = active_profile(data_dir, false, |path| watch.add(path))? else { return Ok(()) };
     watch.add(&profile.dir.join(PROFILE_FILE));
-    let Some(manifest) = profile.manifest()? else { return Ok(CatalogEntries::default()) };
-    let entries = Entries::get(&manifest.doc, "tiles")?;
-    let mut counts = HashMap::new();
-    let mut tables = 0;
-    for (_, entry) in entries.iter() {
-        tables += 1;
-        if let Some(id) = entry.string("id") {
-            *counts.entry(id).or_insert(0usize) += 1;
+    let Some(manifest) = profile.manifest()? else { return Ok(()) };
+    let tiles = entries(&manifest.doc, "tiles")?;
+    let notices = &mut catalog.notices;
+    // Later rows can invalidate an earlier ID but need no catalog entry of their own.
+    let mut unique = HashMap::new();
+    let mut malformed_entries = false;
+    for (index, entry) in tiles.clone().enumerate() {
+        malformed_entries |= !entry.is_table_like();
+        if let Some(id) = entry.get("id").and_then(Item::as_str) {
+            if index < MAX_DEFS {
+                unique.entry(id).and_modify(|once| *once = false).or_insert(true);
+            } else if let Some(once) = unique.get_mut(id) {
+                *once = false;
+            }
         }
     }
-    if tables != entries.len() {
+    if malformed_entries {
         notice(notices, format_args!("Tile definitions must be TOML tables."));
     }
-    if entries.len() > MAX_DEFS {
+    if tiles.len() > MAX_DEFS {
         notice(notices, format_args!("Only the first {MAX_DEFS} tile definitions can be opened from this profile."));
     }
-    let mut catalog = CatalogEntries::default();
-    for (index, entry) in entries.iter().take_while(|(index, _)| *index < MAX_DEFS) {
-        let Some(id) = entry.string("id") else {
+    for (index, entry) in tiles.take(MAX_DEFS).enumerate().filter(|(_, item)| item.is_table_like()) {
+        let Some(id) = entry.get("id").and_then(Item::as_str) else {
             notice(notices, format_args!("Tile {} needs an ID.", index + 1));
             continue;
         };
-        if counts[id] != 1 {
+        if !unique[id] {
             notice(notices, format_args!("Duplicate tile ID “{id}” in the active profile."));
             continue;
         }
@@ -646,19 +585,21 @@ fn scan_catalog(data_dir: &Path, watch: &mut Watch, notices: &mut Vec<String>) -
             Err(error) => notice(notices, format_args!("Could not load “{id}”: {error}")),
         }
     }
-    Ok(catalog)
+    Ok(())
 }
 
 #[cfg(test)]
 fn list(data_dir: &Path) -> io::Result<Vec<UserTileDef>> {
-    Ok(scan_catalog(data_dir, &mut Watch::default(), &mut Vec::new())?.definitions)
+    let mut catalog = Snapshot::default();
+    scan_catalog(data_dir, &mut Watch::default(), &mut catalog)?;
+    Ok(catalog.definitions)
 }
 
 pub fn load(data_dir: &Path, id: &str) -> io::Result<LoadedTile> {
     validate_id(id)?;
-    let profile = active_profile(data_dir, false)?.ok_or_else(|| missing("No active tile profile"))?;
+    let profile = active_profile(data_dir, false, |_| {})?.ok_or_else(|| missing("No active tile profile"))?;
     let manifest = profile.manifest()?.ok_or_else(|| missing("No active tile profile"))?;
-    let (_, entry) = Entries::get(&manifest.doc, "tiles")?.find(id)?.ok_or_else(|| missing(format!("No user tile `{id}` in the active profile")))?;
+    let (_, entry) = find(&manifest.doc, id)?.ok_or_else(|| missing(format!("No user tile `{id}` in the active profile")))?;
     match read_definition(&profile, manifest.imported, entry, |_| {})? {
         Definition::Ready(definition, _) if definition.outdated => Err(invalid("Outdated tile: open in editor")),
         Definition::Ready(definition, grant_revision) => Ok(LoadedTile { profile, grant_revision, definition }),
@@ -668,16 +609,15 @@ pub fn load(data_dir: &Path, id: &str) -> io::Result<LoadedTile> {
 
 fn same_script(file: &Path, other: &str) -> bool {
     let other = other.replace('\\', "/");
-    file.components().map(|part| part.as_os_str().to_string_lossy())
-        .zip(Path::new(&other).components().map(|part| part.as_os_str().to_string_lossy()))
-        .all(|(left, right)| left.eq_ignore_ascii_case(&right))
-        && file.components().count() == Path::new(&other).components().count()
+    let mut parts = Path::new(&other).iter();
+    file.iter().all(|part| parts.next().is_some_and(|next| part.eq_ignore_ascii_case(next)))
+        && parts.next().is_none()
 }
 
-fn shared_script(doc: &DocumentMut, tiles: Entries<'_>, index: Option<usize>, path: &Path) -> io::Result<bool> {
-    Ok(tiles.iter().filter(|(i, _)| Some(*i) != index).map(|(_, entry)| entry)
-        .chain(Entries::get(doc, "buttons")?.iter().map(|(_, entry)| entry))
-        .filter_map(|entry| entry.string("file")).any(|file| same_script(path, file)))
+fn shared_script(doc: &DocumentMut, index: Option<usize>, path: &Path) -> io::Result<bool> {
+    let others = entries(doc, "tiles")?.enumerate().filter(|(i, _)| Some(*i) != index).map(|(_, item)| item);
+    Ok(others.chain(entries(doc, "buttons")?)
+        .filter_map(|item| item.get("file")?.as_str()).any(|file| same_script(path, file)))
 }
 
 fn edit_definition(doc: &mut DocumentMut, input: &SaveInput, index: Option<usize>, file: Option<&str>) {
@@ -699,12 +639,7 @@ fn edit_definition(doc: &mut DocumentMut, input: &SaveInput, index: Option<usize
 
     let entries = doc.entry("tiles").or_insert(Item::ArrayOfTables(ArrayOfTables::new()));
     if let Some(index) = index {
-        let table: &mut dyn TableLike = match entries {
-            Item::ArrayOfTables(tables) => tables.get_mut(index).expect("existing tile index"),
-            _ => entries.as_array_mut().and_then(|items| items.get_mut(index)).and_then(toml_edit::Value::as_inline_table_mut)
-                .expect("existing inline tile"),
-        };
-        set(table, input, file);
+        set(entries[index].as_table_like_mut().expect("existing tile table"), input, file);
     } else {
         let mut table = Table::new();
         table.insert("id", value(&input.id));
@@ -731,13 +666,12 @@ pub fn save(data_dir: &Path, input_json: &str) -> io::Result<()> {
         return Err(invalid("Invalid tile permissions"));
     }
 
-    let profile = active_profile(data_dir, true)?.ok_or_else(|| missing("No active tile profile"))?;
+    let profile = active_profile(data_dir, true, |_| {})?.ok_or_else(|| missing("No active tile profile"))?;
     let mut manifest = profile.manifest()?.ok_or_else(|| missing("No active tile profile"))?;
-    let entries = Entries::get(&manifest.doc, "tiles")?;
     let mut index = None;
     let mut keep_source = false;
-    if let Some((existing, entry)) = entries.find(&input.id)? {
-        let definition = entry.decode()?;
+    if let Some((existing, entry)) = find(&manifest.doc, &input.id)? {
+        let definition = decode(entry)?;
         index = Some(existing);
         if definition.api == 2 && let Some(path) = profile.script_path_observed(&definition.file, |_| {})? {
             let old = read_bytes(&path, MAX_SOURCE)?;
@@ -747,18 +681,18 @@ pub fn save(data_dir: &Path, input_json: &str) -> io::Result<()> {
             if metadata_unchanged && keep_source {
                 return Ok(());
             }
-            if metadata_unchanged && old.is_some() && !shared_script(&manifest.doc, entries, index, &definition.file)? {
+            if metadata_unchanged && old.is_some() && !shared_script(&manifest.doc, index, &definition.file)? {
                 profile.revoke(&input.id)?;
                 return write_atomic(&path, input.source.as_bytes());
             }
         }
-    } else if entries.len() >= MAX_DEFS {
+    } else if entries(&manifest.doc, "tiles")?.len() >= MAX_DEFS {
         return Err(invalid(format!("The active profile already has {MAX_DEFS} tile definitions")));
     }
 
     let fresh = index.is_none();
     let staged = if keep_source { None } else { Some(profile.new_script(&input.id, &input.source, fresh)?) };
-    if fresh && let Some((file, _)) = &staged && shared_script(&manifest.doc, entries, index, Path::new(file))? {
+    if fresh && let Some((file, _)) = &staged && shared_script(&manifest.doc, index, Path::new(file))? {
         return Err(invalid("Another control already references this tile file"));
     }
     edit_definition(&mut manifest.doc, &input, index, staged.as_ref().map(|(file, _)| file.as_str()));
@@ -807,7 +741,7 @@ fn review_json(loaded: &LoadedTile) -> io::Result<String> {
 pub fn set_grant(data_dir: &Path, id: &str, allow: bool, reviewed_json: Option<&str>) -> io::Result<()> {
     validate_id(id)?;
     if !allow {
-        return active_profile(data_dir, false)?.map_or(Ok(()), |profile| profile.revoke(id));
+        return active_profile(data_dir, false, |_| {})?.map_or(Ok(()), |profile| profile.revoke(id));
     }
     let reviewed = reviewed_json.filter(|json| json.len() <= MAX_INPUT)
         .ok_or_else(|| invalid("A host confirmation is required to grant session read access"))?;
@@ -826,7 +760,7 @@ impl LoadedTile {
         if instance.id != self.definition.id {
             return Err(invalid("Tile instance and definition do not match"));
         }
-        let Some(dir) = self.profile.private_dir("state", create)? else { return Ok(None) };
+        let Some(dir) = self.profile.private_dir("state", create, |_| {})? else { return Ok(None) };
         let dir = dir.join(instance.id);
         if !checked_dir(&dir, create)? { return Ok(None) }
         Ok(Some(dir.join(format!("{}.json", instance.uuid))))
@@ -888,6 +822,19 @@ mod tests {
         dir
     }
 
+    fn counter_manifest(data: &Path, header: &str, api: u32, file: &str, extra: &str) -> PathBuf {
+        create_manifest(data, "default", &format!(r#"
+name = "Counter fixture"
+{header}
+[[tiles]]
+id = "counter"
+api = {api}
+title = "Counter"
+file = '{file}'
+{extra}
+"#))
+    }
+
     fn grant(data: &Path, id: &str) {
         let reviewed = grant_review(data, id).unwrap();
         set_grant(data, id, true, Some(&reviewed)).unwrap();
@@ -936,16 +883,8 @@ mod tests {
     fn imported_task_declarations_are_gated_and_survive_editor_saves() {
         let scratch = tempdir().unwrap();
         let data = scratch.path();
-        let dir = create_manifest(data, "default", r#"
-name = "Example"
-origin = "imported"
-[[tiles]]
-id = "counter"
-api = 2
-title = "Count"
-file = "work.js"
-capabilities = ["shell", "sessions.read"]
-"#);
+        let dir = counter_manifest(data, r#"origin = "imported""#, 2, "work.js",
+            r#"capabilities = ["shell", "sessions.read"]"#);
         fs::write(dir.join("scripts/work.js"), SOURCE).unwrap();
         save_tile(data, "counter", "Renamed", EDITED, false).unwrap();
         let def = load(data, "counter").unwrap().definition;
@@ -959,15 +898,7 @@ capabilities = ["shell", "sessions.read"]
     fn catalog_recovers_when_a_missing_nested_script_is_created() {
         let scratch = tempdir().unwrap();
         let data = scratch.path();
-        let profile = create_manifest(data, "default", r#"
-name = "Live tile"
-[[tiles]]
-id = "counter"
-api = 2
-title = "Counter"
-file = 'nested\deep/counter.ts'
-capabilities = ["session.read"]
-"#);
+        let profile = counter_manifest(data, "", 2, r"nested\deep/counter.ts", r#"capabilities = ["session.read"]"#);
         let mut catalog = Catalog::default();
         let missing: Value = serde_json::from_str(&catalog.read(data, None).unwrap().unwrap()).unwrap();
         assert_eq!(missing["definitions"], json!([]));
@@ -987,6 +918,14 @@ capabilities = ["session.read"]
         assert_eq!(ready["unavailable"], json!([]));
         assert_eq!(ready["notices"], json!([]));
         assert!(catalog.read(data, ready["revision"].as_str()).unwrap().is_none());
+    }
+
+    #[test]
+    fn truncated_notices_end_at_a_character_boundary() {
+        let mut notices = Vec::new();
+        let prefix = "x".repeat(1_023);
+        notice(&mut notices, format_args!("{prefix}🙂"));
+        assert_eq!(notices, [prefix]);
     }
 
     #[test]
@@ -1021,16 +960,7 @@ tiles = [
     fn legacy_source_is_reference_only_until_recreated() {
         let scratch = tempdir().unwrap();
         let data = scratch.path();
-        let dir = create_manifest(data, "default", r#"
-version = 1
-name = "Legacy"
-[[tiles]]
-id = "counter"
-api = 1
-title = "Counter"
-file = "old.rhai"
-capabilities = ["session.read"]
-"#);
+        let dir = counter_manifest(data, "version = 1", 1, "old.rhai", r#"capabilities = ["session.read"]"#);
         fs::write(dir.join("scripts/old.rhai"), "fn init() {}").unwrap();
         let old = list(data).unwrap().pop().unwrap();
         assert!(old.outdated && !old.granted && !old.session_read);
@@ -1157,6 +1087,24 @@ tiles = [
     }
 
     #[test]
+    fn inline_edits_keep_invalid_neighbors_and_check_duplicates_beyond_the_catalog_limit() {
+        let scratch = tempdir().unwrap();
+        let data = scratch.path();
+        let tile = r#"{ id = "counter", api = 2, title = "Counter", file = "counter.ts" }"#;
+        let dir = create_manifest(data, "default", &format!("name = 'Mixed'\ntiles = [42, {tile}]"));
+        fs::write(dir.join("scripts/counter.ts"), SOURCE).unwrap();
+        save_tile(data, "counter", "Updated", SOURCE, false).unwrap();
+        let doc: DocumentMut = fs::read_to_string(dir.join(PROFILE_FILE)).unwrap().parse().unwrap();
+        assert_eq!(doc["tiles"][0].as_integer(), Some(42));
+        assert_eq!(list(data).unwrap()[0].title, "Updated");
+
+        let padding = "42, ".repeat(MAX_DEFS - 1);
+        create_manifest(data, "default", &format!("name = 'Mixed'\ntiles = [{tile}, {padding}{tile}]"));
+        assert!(list(data).unwrap().is_empty());
+        assert!(load(data, "counter").is_err());
+    }
+
+    #[test]
     fn grants_require_current_review_and_do_not_follow_edits_or_profile_switches() {
         let scratch = tempdir().unwrap();
         let data = scratch.path();
@@ -1248,14 +1196,7 @@ tiles = [
             assert!(parse_instance(&key).is_err());
         }
         assert!(save_tile(data, "counter", "Counter", &"x".repeat(MAX_SOURCE + 1), false).is_err());
-        let dir = create_manifest(data, "default", r#"
-name = "Traversal"
-[[tiles]]
-id = "counter"
-api = 2
-title = "Counter"
-file = "../outside.ts"
-"#);
+        let dir = counter_manifest(data, "", 2, "../outside.ts", "");
         let outside = dir.join("outside.ts");
         fs::write(&outside, SOURCE).unwrap();
         assert!(load(data, "counter").is_err());
@@ -1270,14 +1211,7 @@ file = "../outside.ts"
 
         let scratch = tempdir().unwrap();
         let data = scratch.path();
-        let dir = create_manifest(data, "default", r#"
-name = "Symlink test"
-[[tiles]]
-id = "counter"
-api = 2
-title = "Counter"
-file = "counter.ts"
-
+        let dir = counter_manifest(data, "", 2, "counter.ts", r#"
 [[tiles]]
 id = "unsafe"
 api = 2
