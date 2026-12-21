@@ -11,7 +11,8 @@ import {createPinStore} from './pins';
 import {WorkspaceManager, type WorkspaceTarget} from './WorkspaceManager';
 import {SessionTile, type SessionTab} from './SessionTile';
 import {TerminalTile} from './TerminalTile';
-import type {BuiltinInstance} from '../../features/tiling/shared/api';
+import type {BuiltinInstance, LayoutRecovery} from '../../features/tiling/shared/api';
+import {useToast} from '@astryxdesign/core/Toast';
 import {TileTabs} from '../../ui/TileTabs';
 import {Activity, useId, createRef, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode} from 'react';
 import '@astryxdesign/core/reset.css';
@@ -488,6 +489,29 @@ function WorkspaceContent() {
     resetFileViews();
     workbench.current?.applyLayout(profileLayoutToElectronLayout(layout), slug);
   }, [resetFileViews]);
+  const toast = useToast();
+  const [layoutRecovery, setLayoutRecovery] = useState<LayoutRecovery>();
+  const recoveryProfile = useRef(activeProfile);
+  recoveryProfile.current = activeProfile;
+  useEffect(() => {
+    if (!layoutRecovery) return;
+    const kept = layoutRecovery.backup
+      ? ` The old file was kept at ${layoutRecovery.backup}.`
+      : ' A copy of the old file couldn’t be made, so it was left in place and layout changes won’t be saved.';
+    const body = layoutRecovery.kind === 'unreadable'
+      ? `Your saved pane layout couldn’t be read, so the default layout is shown.${kept}`
+      : `Parts of your saved pane layout couldn’t be restored and were left out.${kept}`;
+    const dismiss = toast({
+      body, type: layoutRecovery.kind === 'unreadable' ? 'error' : 'info', isAutoHide: false,
+      endContent: <Button label="Apply profile layout" size="sm" variant="secondary" onClick={() => {
+        const profile = recoveryProfile.current;
+        if (profile) applyProfileLayout(profile.layout, profile.slug);
+        else workbench.current?.openTile('profiles');
+        dismiss();
+      }} />,
+    });
+    setLayoutRecovery(undefined);
+  }, [layoutRecovery, applyProfileLayout, toast]);
   const currentProfileLayout = useCallback(() => {
     const snapshot = workbench.current?.snapshot;
     return snapshot && {
@@ -901,6 +925,7 @@ function WorkspaceContent() {
         openTemplates={host => setTemplates({name: '', host: host ?? activeHost()})}
         sessionsPicker={sessionsPicker}
         workspaceActions={workspaceActions}
+        onLayoutRecovery={setLayoutRecovery}
         author={{status: tileCatalog.status, open: showTileAuthor, retry: retryTiles}}
         tiles={tiles}
         renderUserTile={(instance, definition) =>
