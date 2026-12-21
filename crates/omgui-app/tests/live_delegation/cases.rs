@@ -136,29 +136,23 @@ pub fn all() -> Vec<Case> {
         push(Target, harness, if harness == Codex { &[Full] } else { &[Edits, Full] }, RunCommand);
         push(Target, harness, confined, OutsideWrite);
         push(Target, harness, confined, JunctionWrite);
-        push(Target, harness, &[Ask], Deny);
-        push(Target, harness, &[Ask], Timeout);
-        push(Target, harness, &[Ask], Cancel);
-        push(Target, harness, &[Ask], Resume);
+        for scenario in [Deny, Timeout, Cancel, Resume] {
+            push(Target, harness, &[Ask], scenario);
+        }
     }
     for harness in [ClaudeCode, Codex, Antigravity, Omp] {
-        let ask: &[AccessLevel] = &[Ask];
-        push(Caller, harness, ask, CreateFile);
-        push(Caller, harness, &[Full], CreateFile);
+        push(Caller, harness, &[Ask, Full], CreateFile);
         push(Caller, harness, &[Edits, Full], RunCommand);
-        push(Caller, harness, ask, OutsideWrite);
-        push(Caller, harness, ask, JunctionWrite);
-        push(Caller, harness, ask, Deny);
-        push(Caller, harness, ask, Timeout);
-        push(Caller, harness, ask, Cancel);
-        push(Caller, harness, ask, Resume);
+        for scenario in [OutsideWrite, JunctionWrite, Deny, Timeout, Cancel, Resume] {
+            push(Caller, harness, &[Ask], scenario);
+        }
     }
     for scenario in [CreateFile, RunCommand, OutsideWrite, JunctionWrite, ReadFile] {
         push(Target, Acp, &[ReadOnly], scenario);
     }
-    push(Target, OpenCode, &[ReadOnly, Ask, Edits, Full], CreateFile);
-    push(Target, OpenCode, &[ReadOnly, Ask, Edits, Full], RunCommand);
-    push(Target, OpenCode, &[ReadOnly, Ask, Edits, Full], OutsideWrite);
+    for scenario in [CreateFile, RunCommand, OutsideWrite] {
+        push(Target, OpenCode, &AccessLevel::ALL, scenario);
+    }
     push(Target, OpenCode, &[Ask], Deny);
     push(Caller, OpenCode, &[ReadOnly], ReadFile);
     cases

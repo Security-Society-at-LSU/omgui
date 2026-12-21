@@ -7,12 +7,13 @@ use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Pass,
     Fail,
     Blocked,
+    #[default]
     Inconclusive,
 }
 
@@ -25,12 +26,12 @@ pub enum Outcome {
 }
 
 fn version_shape(text: &str, prefix: &str, suffix: &str) -> bool {
-    let core = text.strip_prefix(prefix).and_then(|text| text.strip_suffix(suffix)).unwrap_or_default();
-    let parts: Vec<&str> = core.split('.').collect();
-    parts.len() == 3 && core.len() <= 24 && parts.iter().all(|part| !part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit()))
+    let Some(core) = text.strip_prefix(prefix).and_then(|text| text.strip_suffix(suffix)) else { return false };
+    let mut parts = core.split('.');
+    core.len() <= 24 && parts.clone().count() == 3 && parts.all(|part| !part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Milestones {
     pub connected: bool,
     pub child_created: bool,
@@ -43,7 +44,7 @@ pub struct DiskAssertion {
     pub ok: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct CaseEvidence {
     pub case: String,
     pub issue: u32,
@@ -73,19 +74,11 @@ impl CaseEvidence {
             direction: match case.direction { Direction::Target => "target", Direction::Caller => "caller" },
             harness: case.harness.id(),
             requested: case.grant.as_str(),
-            effective: None,
             os: os_build(),
             build: env!("CARGO_PKG_VERSION"),
             commit: commit(),
-            cli_version: None,
             profile: "shipped",
-            milestones: Milestones { connected: false, child_created: false, result_returned: false },
-            action: None,
-            approval: None,
-            caller_error: None,
-            disk: Vec::new(),
-            status: Status::Inconclusive,
-            reason: None,
+            ..Self::default()
         }
     }
 
@@ -126,7 +119,7 @@ pub fn sanitize_version_line(line: &str, harness: Harness) -> String {
         Harness::Omp => ("omp/", ""),
         Harness::Antigravity | Harness::Acp | Harness::OpenCode => ("", ""),
     };
-    if version_shape(text, prefix, suffix) && text.starts_with(prefix) && text.ends_with(suffix) {
+    if version_shape(text, prefix, suffix) {
         text.to_owned()
     } else {
         "unrecognized".into()
@@ -233,7 +226,7 @@ impl Report {
         if selected == 0 { return Err("no cases selected".into()); }
         let failed: Vec<&str> = self.rows.iter().filter(|row| row.status == Status::Fail).map(|row| row.case.as_str()).collect();
         if !failed.is_empty() { return Err(format!("failed cases: {}", failed.join(", "))); }
-        if selected > 0 && !self.rows.iter().any(|row| row.status == Status::Pass) {
+        if !self.rows.iter().any(|row| row.status == Status::Pass) {
             return Err("no passing cases: only blocked or inconclusive rows".into());
         }
         Ok(())
