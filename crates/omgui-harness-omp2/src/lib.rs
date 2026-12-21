@@ -101,7 +101,7 @@ fn launch(command: &mut Command, config: &SessionConfig, start: &Start<'_>) -> R
     Ok(())
 }
 
-async fn command(e: Engine<Omp2Mapper>, cmd: Cmd) -> Result<Json> {
+async fn command(e: &Engine<Omp2Mapper>, cmd: Cmd) -> Result<Json> {
     let (method, params) = match cmd {
         Cmd::Interrupt => ("abort", json!({})),
         Cmd::Answer(decision, answer) => {

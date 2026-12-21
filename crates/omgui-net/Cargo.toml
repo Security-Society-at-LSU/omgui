@@ -15,6 +15,7 @@ scopeguard = "1"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["codec"] }
 futures.workspace = true
 data-encoding = "2"
 

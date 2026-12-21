@@ -44,15 +44,13 @@ impl<K: Hash + Eq> TurnLedger<K> {
     }
 
     pub fn from_dom(dom: &Dom) -> Self {
-        let session = dom.root().map_or(omgui_core_api::DOCUMENT, |root| root.id);
-        let mut ledger = Self::new(session);
-        if let Some(turn) = dom.children_of_kind(session, E::Turn).last().filter(|t| t.is_open_turn()) {
-            ledger.adopt(turn.id);
-            for decision in dom.descendants(turn.id).filter(|n| n.is_waiting_decision()) {
-                ledger.wait(decision.id);
-            }
-        }
-        ledger
+        let Some(root) = dom.root() else { return Self::new(omgui_core_api::DOCUMENT) };
+        let latest = root.children.iter().rev().filter_map(|&id| dom.get(id)).find(|n| n.kind == E::Turn);
+        let turn = latest.filter(|n| n.is_open_turn()).map(|t| {
+            let waiting = dom.descendants(t.id).filter(|n| n.is_waiting_decision()).map(|n| n.id).collect();
+            OpenTurn { node: t.id, open: HashMap::new(), waiting }
+        });
+        Self { session: root.id, turn, closed: false }
     }
 
     pub fn state(&self) -> SessionState {

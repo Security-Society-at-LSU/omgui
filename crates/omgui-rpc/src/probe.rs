@@ -33,23 +33,18 @@ impl<K, V> Default for ProbeFlights<K, V> {
 
 impl<K: Clone + Eq + Hash, V: Clone + Send + Sync> ProbeFlights<K, V> {
     pub async fn run(&self, key: K, probe: impl Future<Output = V>) -> V {
-        let tx = loop {
-            let mut rx = {
-                let mut entries = self.entries.locked();
-                let Some(rx) = entries.get(&key) else {
+        use std::collections::hash_map::Entry;
+        let leader = loop {
+            let mut rx = match self.entries.locked().entry(key.clone()) {
+                Entry::Occupied(entry) => entry.get().clone(),
+                Entry::Vacant(entry) => {
                     let (tx, rx) = watch::channel(None);
-                    entries.insert(key.clone(), rx);
-                    break tx;
-                };
-                rx.clone()
+                    entry.insert(rx);
+                    break scopeguard::guard(tx, move |_| { self.entries.locked().remove(&key); });
+                }
             };
-            if rx.changed().await.is_ok() && let Some(value) = rx.borrow().clone() {
-                return value;
-            }
+            if rx.changed().await.is_ok() && let Some(value) = rx.borrow().clone() { return value; }
         };
-        let leader = scopeguard::guard(tx, move |_tx| {
-            self.entries.locked().remove(&key);
-        });
         let value = probe.await;
         leader.send_replace(Some(value.clone()));
         value

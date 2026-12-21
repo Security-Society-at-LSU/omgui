@@ -3163,6 +3163,7 @@ dependencies = [
 name = "omgui-backend"
 version = "0.1.0"
 dependencies = [
+ "anstream",
  "omgui-account-api",
  "omgui-base-api",
  "omgui-exec",
@@ -3778,6 +3779,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "windows-sys 0.61.2",
 ]
 

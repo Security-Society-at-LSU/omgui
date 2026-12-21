@@ -3,7 +3,7 @@ use omgui_harness_api::{Availability, AvailabilityStatus};
 use omgui_harness_runtime::{DelegationSupport, SessionConfig, platform, qualification};
 use omgui_exec::exec;
 use omgui_util_api::LockExt;
-use omgui_util_api::error::{Errc, Result, err, fail};
+use omgui_util_api::error::{Context, Errc, OrCode, Result, err, fail};
 use std::{fs, path::Path, sync::{Arc, Mutex}};
 use tokio::process::Command;
 
@@ -33,10 +33,8 @@ impl Probe {
     }
 
     pub fn levels(&self) -> &'static [AccessLevel] {
-        match &*self.0.locked() {
-            ProbeState::Probed { profile: Some(profile), .. } => profile.target,
-            _ => &[],
-        }
+        let ProbeState::Probed { profile: Some(profile), .. } = &*self.0.locked() else { return &[] };
+        profile.target
     }
 
     pub fn support(&self, harness: &str, native: impl Fn(&str, AccessLevel) -> Option<(String, AccessLevel)>) -> DelegationSupport {
@@ -49,9 +47,8 @@ impl Probe {
 
     pub fn reason(&self, harness: &str, native: impl Fn(&str, AccessLevel) -> Option<(String, AccessLevel)>) -> Option<String> {
         match self.state() {
-            ProbeState::Unprobed if !probeable() =>
-                qualification::qualify(harness, None, "").unavailable().map(str::to_owned),
-            ProbeState::Unprobed => None,
+            ProbeState::Unprobed if probeable() => None,
+            ProbeState::Unprobed => qualification::qualify(harness, None, "").unavailable().map(str::to_owned),
             ProbeState::Failed(reason) => Some(reason),
             ProbeState::Probed { version, .. } => version_support(harness, &version, native).reason(),
         }
@@ -83,8 +80,7 @@ impl Probe {
 
 async fn version_line(exe: &Path) -> Result<String> {
     let mut cmd = Command::new(exe);
-    platform::base_environment(&mut cmd);
-    cmd.arg("--version");
+    platform::base_environment(cmd.arg("--version"));
     let mut cmd = exec::track_job(cmd, "CLI version probe".into())?;
     let output = tokio::time::timeout(Availability::PROBE_TIMEOUT, exec::output(&mut cmd)).await
         .map_err(|_| err(Errc::Io, format!("`{}` didn't answer --version", exe.display())))??;
@@ -97,13 +93,12 @@ pub async fn prepare(config: &mut SessionConfig, default: &Path, harness: &str, 
     let exe = omgui_exec::program::which(config.executable.as_deref().unwrap_or(default))
         .ok_or_else(|| err(Errc::NotFound, format!("{harness} executable not found")))?;
     let exe = std::path::absolute(exe)?;
-    let version = version_line(&exe).await.map_err(|error| err(
-        Errc::Unsupported, format!("target_access_unsupported: {error}")))?;
+    let version = version_line(&exe).await.or_code(Errc::Unsupported).context("target_access_unsupported")?;
     qualification::admit(&version_support(harness, &version, native), config, grant)?;
     let dir = config.private_dir.as_deref().filter(|dir| dir.is_absolute())
         .ok_or_else(|| err(Errc::InvalidArgument, "Delegated launch requires a private directory"))?;
     platform::private_dir().recursive(true).create(dir)?;
-    crate::platform::verify_private_dir(dir)?;
+    platform::verify_private_dir(dir, "Unsafe delegated session directory")?;
     config.executable = Some(exe);
     config.env.clear();
     if grant != AccessLevel::Full {

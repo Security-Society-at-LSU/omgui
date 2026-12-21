@@ -2,7 +2,7 @@ use omgui_util_api::ensure;
 mod platform;
 pub use platform::pipe;
 
-use futures::future::BoxFuture;
+use futures::{StreamExt, future::BoxFuture};
 use omgui_bus_api::{NodeKey, trust::TlsVerifySigner};
 use omgui_util_api::error::{Context, Errc, Result, err, fail};
 use omgui_util_api::{LockExt, RwLockExt};
@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard, broadcast, oneshot};
 use tokio::time::timeout;
+use tokio_util::codec::LengthDelimitedCodec;
 
 const MAX_FRAME: usize = 16 << 20;
 const EVENT_CAPACITY: usize = 8192;
@@ -43,14 +44,6 @@ async fn write_frame(mut w: MutexGuard<'_, BoxWriter>, frame: &Value) -> Result<
     buf[..4].copy_from_slice(&(len as u32).to_be_bytes());
     w.write_all(&buf).await?;
     w.flush().await.map_err(Into::into)
-}
-
-async fn read_frame(r: &mut BoxReader) -> Option<Value> {
-    let len = r.read_u32().await.ok()? as usize;
-    if len > MAX_FRAME { return None; }
-    let mut buf = vec![0; len];
-    r.read_exact(&mut buf).await.ok()?;
-    serde_json::from_slice(&buf).ok()
 }
 
 struct ClientInner {
@@ -97,24 +90,21 @@ fn handle_frame(client: Arc<ClientInner>, mut frame: Value) {
             let _ = write_frame(client.write.lock().await, &reply).await;
         });
     } else if let Some(tx) = frame["id"].as_u64().and_then(|id| client.pending.locked().remove(&id)) {
-        let result = match frame.get("error") {
-            Some(e) => {
-                let code = serde_json::from_value(json!(e["code"].as_str())).unwrap_or(Errc::Internal);
-                fail(code, e["msg"].as_str().unwrap_or_default())
-            }
+        let _ = tx.send(match frame.get("error") {
+            Some(e) => fail(
+                serde_json::from_value(json!(e["code"].as_str())).unwrap_or(Errc::Internal),
+                e["msg"].as_str().unwrap_or_default(),
+            ),
             None => Ok(frame["result"].take()),
-        };
-        let _ = tx.send(result);
+        });
     }
 }
 
-pub struct NetdClient {
-    inner: Arc<ClientInner>,
-}
+pub struct NetdClient(Arc<ClientInner>);
 
 impl std::fmt::Debug for NetdClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NetdClient").field("pid", &self.pid()).field("endpoint", &self.inner.endpoint).finish_non_exhaustive()
+        f.debug_struct("NetdClient").field("pid", &self.pid()).field("endpoint", &self.endpoint()).finish_non_exhaustive()
     }
 }
 
@@ -164,19 +154,19 @@ impl NetdClient {
             Err(e) => Some(format!("waiting on daemon: {e}")),
         };
         let stream = connect_auth(&endpoint, abort, 1, &secret, "control").await?;
-        let (mut read, write) = pipe::split_stream(stream);
+        let (read, write) = pipe::split_stream(stream);
         let inner = Arc::new(ClientInner {
             endpoint,
             write: AsyncMutex::new(write),
             next_id: AtomicU64::new(1),
             pending: Mutex::default(),
-            events: broadcast::channel(EVENT_CAPACITY).0,
+            events: broadcast::Sender::new(EVENT_CAPACITY),
             handlers: RwLock::default(),
             pubkey: signer.public_key(),
             child: Mutex::new(Some(child)),
         });
         let weak = Arc::downgrade(&inner);
-        let client = Arc::new(NetdClient { inner });
+        let client = Arc::new(NetdClient(inner));
         client.register_handler("auth.sign_tls_verify", Arc::new(move |params| {
             let signer = signer.clone();
             Box::pin(async move {
@@ -188,7 +178,9 @@ impl NetdClient {
             })
         }));
         tokio::spawn(async move {
-            while let Some(frame) = read_frame(&mut read).await {
+            let mut frames = LengthDelimitedCodec::builder().max_frame_length(MAX_FRAME).new_read(read);
+            while let Some(Ok(bytes)) = frames.next().await {
+                let Ok(frame) = serde_json::from_slice(&bytes) else { break };
                 let Some(inner) = weak.upgrade() else { return };
                 handle_frame(inner, frame);
             }
@@ -200,29 +192,29 @@ impl NetdClient {
     }
 
     pub async fn call<Req: Serialize + ?Sized, Resp: DeserializeOwned>(&self, method: &str, params: &Req) -> Result<Resp> {
-        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.inner.pending.locked().insert(id, tx);
-        let pending = scopeguard::guard(id, |id| { self.inner.pending.locked().remove(&id); });
-        write_frame(self.inner.write.lock().await, &json!({"id": id, "method": method, "params": params})).await
+        self.0.pending.locked().insert(id, tx);
+        let pending = scopeguard::guard(id, |id| { self.0.pending.locked().remove(&id); });
+        write_frame(self.0.write.lock().await, &json!({"id": id, "method": method, "params": params})).await
             .with_context(|| format!("calling {method}"))?;
         let response = rx.await.map_err(|_| err(Errc::Closed, "control channel closed"))?;
         scopeguard::ScopeGuard::into_inner(pending);
         serde_json::from_value(response?).map_err(|e| err(Errc::Parse, format!("decoding {method} result: {e}")))
     }
 
-    pub fn register_handler(&self, method: &str, handler: Handler) { self.inner.handlers.write_ok().insert(method.to_string(), handler); }
+    pub fn register_handler(&self, method: &str, handler: Handler) { self.0.handlers.write_ok().insert(method.to_string(), handler); }
 
-    pub fn subscribe_events(&self) -> broadcast::Receiver<Event> { self.inner.events.subscribe() }
+    pub fn subscribe_events(&self) -> broadcast::Receiver<Event> { self.0.events.subscribe() }
 
     pub async fn open_data_stream(&self, token: [u8; 16]) -> Result<(BoxReader, BoxWriter)> {
-        Ok(pipe::split_stream(connect_auth(&self.inner.endpoint, || None, 2, &token, "data stream").await?))
+        Ok(pipe::split_stream(connect_auth(self.endpoint(), || None, 2, &token, "data stream").await?))
     }
 
-    pub fn is_running(&self) -> bool { self.inner.child.locked().as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) }
+    pub fn is_running(&self) -> bool { self.0.child.locked().as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) }
 
     pub async fn shutdown(&self) {
-        let Some(mut child) = self.inner.child.locked().take() else { return };
+        let Some(mut child) = self.0.child.locked().take() else { return };
         child.stdin().take();
         if timeout(Duration::from_secs(1), child.wait()).await.is_err() {
             let _ = child.start_kill();
@@ -230,9 +222,9 @@ impl NetdClient {
         }
     }
 
-    pub fn pid(&self) -> Option<u32> { self.inner.child.locked().as_ref().and_then(|c| c.id()) }
+    pub fn pid(&self) -> Option<u32> { self.0.child.locked().as_ref().and_then(|c| c.id()) }
 
-    pub fn endpoint(&self) -> &str { &self.inner.endpoint }
+    pub fn endpoint(&self) -> &str { &self.0.endpoint }
 }
 
 #[derive(Clone, Default)]
@@ -252,7 +244,7 @@ impl NetdSlot {
     pub async fn get_or_spawn(&self, signer: Arc<dyn TlsVerifySigner>) -> Result<Arc<NetdClient>> {
         let _gate = self.0.gate.lock().await;
         if let Some(client) = self.0.state.locked().as_ref() {
-            match (client.is_running(), client.inner.pubkey == signer.public_key()) {
+            match (client.is_running(), client.0.pubkey == signer.public_key()) {
                 (true, true) => return Ok(client.clone()),
                 (true, false) => return fail(Errc::InvalidArgument, "running netd client serves a different public key"),
                 _ => {}

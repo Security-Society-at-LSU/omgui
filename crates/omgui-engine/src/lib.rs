@@ -90,10 +90,10 @@ pub struct Dialect<M: 'static> {
     pub framing: &'static dyn Framing,
     pub caps: fn(Option<&M>) -> Capabilities,
     pub launch: fn(&mut Command, &SessionConfig, &Start<'_>) -> Result<()>,
-    pub setup: for<'a> fn(Engine<M>, &'a SessionConfig, &'a Start<'a>) -> Fut<'a, Option<String>>,
+    pub setup: for<'a> fn(&'a Engine<M>, &'a SessionConfig, &'a Start<'a>) -> Fut<'a, Option<String>>,
     pub decode: fn(&mut M, &DomWriter<'_>, Frame<'_>) -> Result<Vec<Out>>,
-    pub prompt: fn(Engine<M>, Prompt) -> Fut<'static, (), DeliveryError>,
-    pub command: fn(Engine<M>, Cmd) -> Fut<'static, Json>,
+    pub prompt: fn(&Engine<M>, Prompt) -> Fut<'_, (), DeliveryError>,
+    pub command: fn(&Engine<M>, Cmd) -> Fut<'_, Json>,
     pub approval_mode: fn(&M, bool) -> Option<String>,
     pub models: fn(Json) -> Result<Vec<HarnessModel>>,
     pub ledger: fn(&mut M) -> &mut TurnLedger<String>,
@@ -215,30 +215,18 @@ impl<M: Send + 'static> Inbound for Shared<M> {
 
 pub struct Engine<M: 'static> {
     shared: Arc<Shared<M>>,
-    link: Arc<StdioRpc<&'static dyn Framing>>,
-}
-
-impl<M: 'static> Clone for Engine<M> {
-    fn clone(&self) -> Self {
-        Self { shared: self.shared.clone(), link: self.link.clone() }
-    }
+    link: StdioRpc<&'static dyn Framing>,
 }
 
 impl<M: Send + 'static> Engine<M> {
     pub async fn request(&self, method: &str, params: Json) -> Result<Json> {
-        Ok(self.request_raw(method, params).await?)
+        Ok(self.link.request(method, params).await?)
     }
 
-    pub async fn request_raw(&self, method: &str, params: Json) -> rpc::Result<Json> {
-        self.link.request(method, params).await
-    }
+    pub fn rpc(&self) -> &StdioRpc<&'static dyn Framing> { &self.link }
 
     pub fn send(&self, frame: &Json) -> Result<()> {
         Ok(self.link.send(frame)?)
-    }
-
-    pub fn next_id(&self) -> u64 {
-        self.link.next_id()
     }
 
     pub fn with<T>(&self, f: impl FnOnce(&mut M, &DomWriter) -> Result<T>) -> Result<T> {
@@ -258,8 +246,8 @@ impl<M: Send + 'static> Engine<M> {
         self.with(f)?.iter().try_for_each(|frame| self.send(frame))
     }
 
-    fn run(&self, cmd: Cmd) -> Fut<'static, Json> {
-        (self.shared.dialect.command)(self.clone(), cmd)
+    fn run(&self, cmd: Cmd) -> Fut<'_, Json> {
+        (self.shared.dialect.command)(self, cmd)
     }
 
     async fn apply_setting(&self, name: &str, requested: String, cmd: Cmd) -> Result<()> {
@@ -276,7 +264,7 @@ impl<M: Send + 'static> HarnessSession for Engine<M> {
 
     async fn send_with_delivery(&self, prompt: Prompt) -> Result<(), DeliveryError> {
         match self.state() {
-            SessionState::Idle => (self.shared.dialect.prompt)(self.clone(), prompt).await,
+            SessionState::Idle => (self.shared.dialect.prompt)(self, prompt).await,
             SessionState::Closed => Err(DeliveryError::Rejected(err(Errc::Closed, "the session is closed"))),
             _ => Err(DeliveryError::Rejected(err(Errc::Busy, "a turn is already running"))),
         }
@@ -420,8 +408,8 @@ impl<M: Send + 'static> EngineAdapter<M> {
             dialect, mapper: Mutex::new(mapper), sink, state, writer, closing: AtomicBool::new(false), guard,
             delegation: self.delegation.clone(), hooks: self.hooks, executable: program.clone(),
         })).map_err(spawn_error)?;
-        let engine = Engine { shared, link: Arc::new(link) };
-        let answer = (dialect.setup)(engine.clone(), effective, start).await;
+        let engine = Engine { shared, link };
+        let answer = (dialect.setup)(&engine, effective, start).await;
         if answer.is_err() {
             let _ = engine.shutdown().await;
         } else if let Some(guard) = &engine.shared.guard {

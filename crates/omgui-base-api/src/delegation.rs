@@ -21,9 +21,7 @@ impl AccessLevel {
     }
 
     pub fn parse(value: &str) -> Result<Self> {
-        if value == "plan" {
-            return Ok(Self::ReadOnly);
-        }
+        let value = if value == "plan" { Self::ReadOnly.as_str() } else { value };
         Self::ALL.into_iter().find(|level| level.as_str() == value)
             .ok_or_else(|| err(Errc::InvalidArgument, "unknown_access_level"))
     }

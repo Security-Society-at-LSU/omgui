@@ -1,5 +1,5 @@
 use omgui_core_api::SurfaceMode;
-use omgui_util_api::error::{Errc, Error, Result};
+use omgui_util_api::{ensure, error::{Errc, Error, Result}};
 use serde::{Deserialize, Serialize};
 
 pub const SCHEME: &str = "surface";
@@ -10,7 +10,7 @@ pub struct SurfaceUri(String);
 impl SurfaceUri {
     pub fn new(server: &str, name: &str) -> Result<Self> { format!("{SCHEME}://{server}/{name}").parse() }
     pub fn as_str(&self) -> &str { &self.0 }
-    fn parts(&self) -> (&str, &str) { self.0[SCHEME.len() + 3..].split_once('/').unwrap_or_default() }
+    fn parts(&self) -> (&str, &str) { self.0.strip_prefix(SCHEME).and_then(|s| s.strip_prefix("://")?.split_once('/')).unwrap_or_default() }
     pub fn server(&self) -> &str { self.parts().0 }
     pub fn name(&self) -> &str { self.parts().1 }
 }
@@ -19,11 +19,10 @@ impl std::str::FromStr for SurfaceUri {
     type Err = Error;
 
     fn from_str(text: &str) -> Result<Self> {
-        let rest = text.strip_prefix(SCHEME).and_then(|r| r.strip_prefix("://"));
-        match rest.and_then(|r| r.split_once('/')) {
-            Some((server, name)) if !server.is_empty() && !name.is_empty() => Ok(Self(text.to_owned())),
-            _ => Err(Error { code: Errc::InvalidArgument, message: format!("`{text}` isn't a surface://<server>/<name> uri") }),
-        }
+        let uri = Self(text.to_owned());
+        let (server, name) = uri.parts();
+        ensure!(!server.is_empty() && !name.is_empty(), Errc::InvalidArgument, "`{text}` isn't a surface://<server>/<name> uri");
+        Ok(uri)
     }
 }
 

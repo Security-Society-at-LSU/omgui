@@ -1,5 +1,4 @@
 use crate::value::{Value, ValueType};
-use crate::{DecisionKind, SurfaceMode};
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -10,13 +9,14 @@ pub const EXTENSION_PREFIX: &str = "x-";
 
 macro_rules! schema {
     (
-        enums { $($enum_name:ident { $($variant:ident => $text:literal),+ $(,)? })* }
+        enums { $($(#[$meta:meta])* $enum_name:ident { $($variant:ident => $text:literal),+ $(,)? })* }
         attrs { $($attr:ident = $attr_name:literal),* $(,)? }
         $($kind:ident = $tag:literal under $parents:tt $(, open = $open:literal)? {
             $($q:ident $name:ident : $ty:ident $(($enum:ident))?),* $(,)?
         })*
     ) => {
         $(
+            $(#[$meta])*
             #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
             pub enum $enum_name { $(#[serde(rename = $text)] $variant),+ }
 
@@ -66,10 +66,13 @@ schema! {
         MessageStatus { Streaming => "streaming", Done => "done", Error => "error", Cancelled => "cancelled" }
         TurnStatus { Running => "running", Waiting => "waiting", Done => "done", Error => "error", Cancelled => "cancelled" }
         CallStatus { Pending => "pending", Running => "running", Done => "done", Error => "error", Cancelled => "cancelled" }
+        #[non_exhaustive]
+        DecisionKind { Approval => "approval", Question => "question", Plan => "plan", Form => "form" }
         DecisionStatus { Waiting => "waiting", Answered => "answered", Expired => "expired", Cancelled => "cancelled" }
         JobKind { Shell => "shell", Subagent => "subagent" }
         JobStatus { Running => "running", Done => "done", Error => "error", Cancelled => "cancelled" }
         TodoState { Pending => "pending", InProgress => "in_progress", Blocked => "blocked", Done => "done", Cancelled => "cancelled" }
+        SurfaceMode { Pixel => "pixel", Document => "document" }
         SurfaceStatus { Open => "open", Closed => "closed" }
         SessionMode { Normal => "normal", Plan => "plan" }
     }

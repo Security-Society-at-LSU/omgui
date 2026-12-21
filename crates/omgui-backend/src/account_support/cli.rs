@@ -60,19 +60,21 @@ impl LoginOutput {
     fn push(&mut self, chunk: &str) -> Vec<LoginUpdate> {
         chunk.split_inclusive('\n').filter_map(|part| {
             self.partial.push_str(part);
-            let text = clean(&self.partial);
+            let mut plain = anstream::adapter::strip_str(&self.partial).to_string();
+            plain.retain(|c| !c.is_control() || c == '\t');
+            let text = plain.trim();
             let pending = !part.ends_with('\n');
             if pending && !text.ends_with([':', '?', '>']) { return None; }
             self.partial.clear();
             if text.is_empty() { return None; }
             Some(if pending || (self.url_sent && text.ends_with("press Enter:")) {
-                LoginUpdate::Prompt { message: text, placeholder: None }
-            } else if !self.url_sent && let Some(url) = first_url(&text) {
+                LoginUpdate::Prompt { message: text.to_owned(), placeholder: None }
+            } else if !self.url_sent && let Some(url) = first_url(text) {
                 self.url_sent = true;
                 LoginUpdate::Url { url: url.to_owned(), launch_url: None, instructions: None }
             } else {
-                self.last = Some(text.clone());
-                LoginUpdate::Progress(text)
+                self.last = Some(text.to_owned());
+                LoginUpdate::Progress(text.to_owned())
             })
         }).collect()
     }
@@ -91,27 +93,6 @@ fn first_url(text: &str) -> Option<&str> {
     let start = text.find("https://").or_else(|| text.find("http://"))?;
     let url = text[start..].split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']')).next()?;
     Some(url.trim_end_matches(['.', ',', ';']))
-}
-
-fn clean(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\u{1b}' => match chars.next() {
-                Some('[') => { chars.any(|c| c.is_ascii_alphabetic() || c == '~'); }
-                Some(']') => {
-                    while let Some(c) = chars.next() {
-                        if c == '\u{7}' || (c == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) { break; }
-                    }
-                }
-                _ => {}
-            },
-            c if c.is_control() && c != '\t' => {}
-            c => out.push(c),
-        }
-    }
-    out.trim().to_owned()
 }
 
 #[cfg(test)]

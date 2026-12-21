@@ -2,7 +2,7 @@ use omgui_util_api::error::{Context, Errc, Error, OrCode, Result, err, fail};
 use omgui_fs::Snapshot;
 use serde_json::{Map, Value};
 use std::path::Path;
-use toml_edit::{DocumentMut, Item, Table, value};
+use toml_edit::{DocumentMut, Item, Table};
 
 pub trait ConfigDoc: Sized {
     fn parse(text: &str, what: &str) -> Result<Self>;
@@ -99,13 +99,10 @@ impl ConfigDoc for TomlDoc {
             };
         }
         let Some(text) = setting else { table.remove(key); return Ok(()) };
-        if let Some(existing) = table.get_mut(key).and_then(Item::as_value_mut) {
-            let decor = std::mem::take(existing.decor_mut());
-            *existing = toml_edit::Value::from(text);
-            *existing.decor_mut() = decor;
-        } else {
-            table.insert(key, value(text));
-        }
+        let slot = table.entry(key).or_insert(Item::None);
+        let mut value = toml_edit::Value::from(text);
+        if let Some(old) = slot.as_value_mut() { std::mem::swap(old.decor_mut(), value.decor_mut()); }
+        *slot = Item::Value(value);
         Ok(())
     }
 

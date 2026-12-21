@@ -170,6 +170,18 @@ async fn probe_flights_cancellation_releases_key_and_follower_retries() {
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
 
+#[tokio::test]
+async fn a_parked_follower_does_not_block_a_new_probe_after_cancellation() {
+    let flights = ProbeFlights::<&str, u32>::default();
+    let mut first = Box::pin(flights.run("key", std::future::pending()));
+    let mut parked = Box::pin(flights.run("key", async { 2 }));
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    assert!(futures::poll!(parked.as_mut()).is_pending());
+    drop(first);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), flights.run("key", async { 3 })).await.unwrap(), 3);
+    assert_eq!(parked.await, 2);
+}
+
 #[test]
 fn probes_can_run_on_another_thread_with_a_send_only_key() {
     fn assert_send(_: impl Send) {}

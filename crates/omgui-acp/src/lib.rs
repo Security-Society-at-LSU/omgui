@@ -144,7 +144,7 @@ pub fn initialize_params(capabilities: Json) -> Json {
     })
 }
 
-fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'a>) -> Fut<'a, Option<String>> {
+fn setup<'a>(e: &'a Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'a>) -> Fut<'a, Option<String>> {
     Box::pin(async move {
         let profile = e.with(|m, _| Ok(m.agent.as_ref().map(|agent| agent.profile())))?;
         let read_only = config.delegated_access == Some(AccessLevel::ReadOnly);
@@ -165,7 +165,7 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
                     None => startup_error(label, stage, error),
                 }
             };
-            let mut init = e.request_raw("initialize", params).await.map_err(|error| failed("initialize", error))?;
+            let mut init = e.rpc().request("initialize", params).await.map_err(|error| failed("initialize", error))?;
             let version = init["protocolVersion"].as_u64();
             if version != Some(PROTOCOL_VERSION) {
                 return fail(Errc::Unsupported, match version {
@@ -221,10 +221,10 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
                         let _: () = m.load(native);
                         Ok(())
                     })?;
-                    (e.request_raw("session/load", params).await.map_err(|error| failed("session/load", error))?, None)
+                    (e.rpc().request("session/load", params).await.map_err(|error| failed("session/load", error))?, None)
                 }
                 None => {
-                    let created = e.request_raw("session/new", params).await.map_err(|error| failed("session/new", error))?;
+                    let created = e.rpc().request("session/new", params).await.map_err(|error| failed("session/new", error))?;
                     let id = created["sessionId"].as_str().ok_or_else(|| omgui_util_api::error::err(Errc::Protocol, "session/new returned no sessionId"))?.to_owned();
                     e.with(|m, _| {
                         let _: () = m.native = Some(id.clone());
@@ -233,7 +233,7 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
                     (created, Some(id))
                 }
             };
-            adopt(&e, config, &offered, profile.map_or(&[], |agent| agent.approval_modes)).await.map_err(|error| omgui_util_api::error::err(error.code, format!("Could not start {label} (config): {}", error.message)))?;
+            adopt(e, config, &offered, profile.map_or(&[], |agent| agent.approval_modes)).await.map_err(|error| omgui_util_api::error::err(error.code, format!("Could not start {label} (config): {}", error.message)))?;
             if agy && let Some(access) = config.delegated_access {
                 let wanted = antigravity_target_mode(access, unverified);
                 if e.with(|m, _| Ok(m.mode_id() == Some(wanted)))? {
@@ -468,9 +468,9 @@ fn decode(m: &mut AcpMapper, w: &DomWriter, frame: Frame<'_>) -> Result<Vec<Out>
     Ok(frames.into_iter().map(Out::Frame).collect())
 }
 
-fn prompt(e: Engine<AcpMapper>, prompt: Prompt) -> Fut<'static, (), DeliveryError> {
+fn prompt(e: &Engine<AcpMapper>, prompt: Prompt) -> Fut<'_, (), DeliveryError> {
     Box::pin(async move {
-        let id = e.next_id();
+        let id = e.rpc().next_id();
         let sent = e.with(|m, w| {
             if m.read_only && m.mode_id().is_some_and(|mode| mode != ASK_MODE) {
                 return fail(Errc::Unsupported, format!("read-only {} cannot run outside default mode", m.label()));
@@ -490,7 +490,7 @@ fn prompt(e: Engine<AcpMapper>, prompt: Prompt) -> Fut<'static, (), DeliveryErro
     })
 }
 
-fn command(e: Engine<AcpMapper>, cmd: Cmd) -> Fut<'static, Json> {
+fn command(e: &Engine<AcpMapper>, cmd: Cmd) -> Fut<'_, Json> {
     Box::pin(async move {
         match cmd {
             Cmd::Interrupt => e.feed(|m, w| m.interrupt(w))?,
@@ -502,10 +502,10 @@ fn command(e: Engine<AcpMapper>, cmd: Cmd) -> Fut<'static, Json> {
                 let offered = e.with(|m, _| Ok(m.models.as_ref().map(|models| legacy_model_values(models).any(|m| m["modelId"] == selection.model))))?;
                 match (offered, &selection.role) {
                     (_, Some(_)) => return Err(unsupported(HARNESS, "model roles")),
-                    (None, None) => return set_config_option(&e, "model", &selection.model).await,
+                    (None, None) => return set_config_option(e, "model", &selection.model).await,
                     (Some(false), None) => return fail(Errc::Protocol, format!("the agent doesn't offer model {}", selection.model)),
                     (Some(true), None) => {
-                        switch(&e, "model", &selection.model).await?;
+                        switch(e, "model", &selection.model).await?;
                         e.with(|m, _| {
                             let _: () = m.model = Some(selection.model);
                             Ok(())
@@ -520,7 +520,7 @@ fn command(e: Engine<AcpMapper>, cmd: Cmd) -> Fut<'static, Json> {
                 let (target, current) = e.with(|m, _| Ok((m.native_mode(mode), m.mode_id().map(str::to_owned))))?;
                 let target = target.ok_or_else(|| unsupported(HARNESS, "set_mode"))?;
                 if current.as_deref() != Some(target.as_str()) {
-                    switch_mode(&e, &target).await?;
+                    switch_mode(e, &target).await?;
                 }
             }
             Cmd::Models => return e.with(|m, _| {
@@ -529,7 +529,7 @@ fn command(e: Engine<AcpMapper>, cmd: Cmd) -> Fut<'static, Json> {
                 }
                 Ok(json!({ "harness": e.harness(), "current": m.model, "models": m.models, "configOptions": m.config_options }))
             }),
-            Cmd::SetEffort(effort) => return set_config_option(&e, "thought_level", &effort).await,
+            Cmd::SetEffort(effort) => return set_config_option(e, "thought_level", &effort).await,
             Cmd::Compact(_) => return Err(unsupported(HARNESS, "compact")),
         }
         Ok(Json::Null)

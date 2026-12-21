@@ -5,23 +5,19 @@ pub mod configdoc;
 pub mod process;
 
 use omgui_account_api::UrlOpener;
-use omgui_util_api::error::{Context, Errc, Result, fail};
+use omgui_util_api::error::{Context, Errc, Result};
 use std::{path::Path, process::{Command, Stdio}};
 
 pub fn validate_model_name(field: &str, name: &str) -> Result<()> {
-    match name {
-        "" => fail(Errc::InvalidArgument, format!("{field}: model name is empty")),
-        _ if name.contains(|c: char| c.is_whitespace() || c.is_control()) =>
-            fail(Errc::InvalidArgument, format!("{field}: model name contains whitespace or control characters")),
-        _ => Ok(()),
-    }
+    ensure!(!name.is_empty(), Errc::InvalidArgument, "{field}: model name is empty");
+    ensure!(!name.contains(|c: char| c.is_whitespace() || c.is_control()), Errc::InvalidArgument, "{field}: model name contains whitespace or control characters");
+    Ok(())
 }
 
 pub fn validate_effort(field: &str, effort: Option<&str>, allowed: &[&str]) -> Result<()> {
-    match effort.filter(|e| !allowed.contains(e)) {
-        Some(effort) => fail(Errc::InvalidArgument, format!("{field}: {effort:?} is not one of {}", allowed.join(", "))),
-        None => Ok(()),
-    }
+    let Some(effort) = effort else { return Ok(()) };
+    ensure!(allowed.contains(&effort), Errc::InvalidArgument, "{field}: {effort:?} is not one of {}", allowed.join(", "));
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -36,9 +32,8 @@ impl UrlOpener for SystemUrlOpener {
 
     fn open_path(&self, path: &Path) -> Result<()> {
         std::fs::metadata(path).with_context(|| format!("can't stat {}", path.display()))?;
-        if path.is_absolute() { return spawn_opener(PATH_OPENER, &[path]); }
-        let cwd = std::env::current_dir().context("can't get the working directory")?;
-        spawn_opener(PATH_OPENER, &[cwd.join(path)])
+        let path = std::path::absolute(path).context("can't get the working directory")?;
+        spawn_opener(PATH_OPENER, &[path])
     }
 }
 

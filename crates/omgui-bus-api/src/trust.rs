@@ -20,17 +20,6 @@ omgui_util_api::str_enum! {
     }
 }
 
-impl Action {
-    const fn implied(self) -> &'static [Action] {
-        match self {
-            Action::Drive => &[Action::Suggest, Action::View],
-            Action::Suggest | Action::Fork => &[Action::View],
-            Action::Write => &[Action::Read],
-            Action::View | Action::Read | Action::Exec => &[],
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Resource {
@@ -69,14 +58,15 @@ pub struct Scope {
 
 impl Scope {
     pub fn new(resource: Resource, actions: impl IntoIterator<Item = Action>) -> Result<Self> {
-        let takes = resource.permissions().1;
-        let mut set = BTreeSet::new();
-        for action in actions {
-            set.insert(action);
-            set.extend(action.implied().iter().filter(|implied| takes.contains(implied)));
-        }
-        let scope = Self { resource, actions: set };
+        use Action::*;
+        let mut scope = Self { resource, actions: actions.into_iter().collect() };
         scope.validate()?;
+        let allowed = scope.resource.permissions().1;
+        for (action, implied) in [(Drive, Suggest), (Drive, View), (Suggest, View), (Fork, View), (Write, Read)] {
+            if scope.actions.contains(&action) && allowed.contains(&implied) {
+                scope.actions.insert(implied);
+            }
+        }
         Ok(scope)
     }
 

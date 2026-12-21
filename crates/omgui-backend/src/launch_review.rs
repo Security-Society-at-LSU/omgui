@@ -17,12 +17,9 @@ pub fn visit(cwd: &Path, project_files: &[&str], mut found: impl FnMut(usize, Pa
         return Err(special(cwd, true));
     }
     let cwd = omgui_exec::paths::canonicalize(cwd)?;
-    fn parent(name: &str) -> Option<&Path> {
-        Path::new(name).parent().filter(|dir| !dir.as_os_str().is_empty())
-    }
     for (level, ancestor) in cwd.ancestors().enumerate() {
-        for group in project_files.chunk_by(|a, b| parent(a) == parent(b)) {
-            if let Some(dir) = parent(group[0]) && entry(&ancestor.join(dir), true)?.is_none() {
+        for group in project_files.chunk_by(|a, b| Path::new(a).parent() == Path::new(b).parent()) {
+            if let Some(dir) = Path::new(group[0]).parent() && !dir.as_os_str().is_empty() && entry(&ancestor.join(dir), true)?.is_none() {
                 continue;
             }
             for relative in group {
@@ -41,7 +38,7 @@ fn special(path: &Path, directory: bool) -> Error {
 
 fn entry(path: &Path, directory: bool) -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if !crate::platform::is_linked(&meta) && (if directory { meta.is_dir() } else { meta.is_file() }) => Ok(Some(meta)),
+        Ok(meta) if !omgui_fs::is_link(&meta) && (if directory { meta.is_dir() } else { meta.is_file() }) => Ok(Some(meta)),
         Ok(_) => Err(special(path, directory)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(err(Errc::Io, format!("{}: {e}", path.display()))),
