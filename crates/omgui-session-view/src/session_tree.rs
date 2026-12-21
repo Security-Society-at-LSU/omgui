@@ -91,18 +91,16 @@ pub fn collect_family_ids(
     }
     let mut family = Vec::new();
     let mut queue = vec![top];
-    let mut visited = HashSet::new();
+    let mut parents_with_children = HashSet::new();
+    seen.clear();
     while let Some(id) = queue.pop() {
-        if visited.insert(id) {
-            family.push(id.to_owned());
-            queue.extend(children.get(id).into_iter().flatten().copied());
+        if !seen.insert(id) { continue; }
+        family.push(id.to_owned());
+        if let Some(branches) = children.get(id) {
+            parents_with_children.insert(id.to_owned());
+            queue.extend(branches);
         }
     }
-    let parents_with_children = family
-        .iter()
-        .filter(|id| children.contains_key(id.as_str()))
-        .cloned()
-        .collect();
     (family, parents_with_children)
 }
 
@@ -116,15 +114,12 @@ pub fn build_tree_layout(sessions: Vec<TreeSessionInfo>, current: &str) -> TreeL
         .iter()
         .map(|s| s.parent.as_deref().and_then(|p| by_id.get(p).copied()))
         .collect();
-    let parent: Vec<_> = (0..n)
-        .map(|i| {
-            if (0..=n).try_fold(i, |at, _| declared[at]).is_some() {
-                None
-            } else {
-                declared[i]
-            }
-        })
-        .collect();
+    let mut parent = declared.clone();
+    for (i, edge) in parent.iter_mut().enumerate() {
+        if (0..=n).try_fold(i, |at, _| declared[at]).is_some() {
+            *edge = None;
+        }
+    }
     let mut children = vec![Vec::new(); n];
     for (i, p) in parent.iter().enumerate() {
         if let Some(p) = *p {
@@ -199,78 +194,45 @@ pub fn project_session_tree(
     harness_label: impl Fn(&str) -> String,
 ) -> SessionTreeSnapshot {
     let tree = build_tree_layout(sessions, current);
-    let rows = tree
-        .layout
-        .iter()
-        .enumerate()
-        .map(|(i, &(depth, slot))| match slot {
-            TreeSlot::Session(s) => {
-                let info = &tree.family[s];
-                let has_children = tree.layout.get(i + 1).is_some_and(|&(d, _)| d > depth);
-                SessionTreeRow {
-                    row_id: format!("session:{}", info.id),
-                    kind: SessionTreeRowKind::Session,
-                    depth,
-                    session_id: info.id.clone(),
-                    label: if info.title.is_empty() {
-                        info.id.clone()
-                    } else {
-                        info.title.clone()
-                    },
-                    harness: info.harness.as_deref().map(&harness_label),
-                    delegated: info.delegated,
-                    is_current: tree.current == Some(s),
-                    on_path: tree.on_path[s],
-                    has_children,
-                    turn_node_id: None,
-                    seq: None,
-                }
+    let rows = tree.layout.iter().enumerate().map(|(i, &(depth, slot))| {
+        use SessionTreeRowKind as Kind;
+        let session = match slot {
+            TreeSlot::Session(s) | TreeSlot::ForkPoint { session: s, .. } | TreeSlot::Turn { session: s, .. } => s,
+        };
+        let info = &tree.family[session];
+        let id = &info.id;
+        let (kind, row_id, label, turn_node_id, seq) = match slot {
+            TreeSlot::Session(_) => {
+                let label = if info.title.is_empty() { id } else { &info.title };
+                (Kind::Session, format!("session:{id}"), label.clone(), None, None)
             }
-            TreeSlot::ForkPoint { session, seq, turn } => {
-                let info = &tree.family[session];
-                let label = turn.map_or_else(
-                    || format!("at #{seq}"),
-                    |turn| info.turns[turn].prompt.clone(),
-                );
-                SessionTreeRow {
-                    row_id: format!("fork:{}:{seq}", info.id),
-                    kind: SessionTreeRowKind::ForkPoint,
-                    depth,
-                    session_id: info.id.clone(),
-                    label,
-                    harness: None,
-                    delegated: false,
-                    is_current: false,
-                    on_path: false,
-                    has_children: true,
-                    turn_node_id: turn.map(|t| info.turns[t].node_id),
-                    seq: Some(seq),
-                }
+            TreeSlot::ForkPoint { seq, turn, .. } => {
+                let turn = turn.map(|index| &info.turns[index]);
+                let prompt = turn.map_or_else(|| format!("at #{seq}"), |t| t.prompt.clone());
+                (Kind::ForkPoint, format!("fork:{id}:{seq}"), prompt, turn.map(|t| t.node_id), Some(seq))
             }
-            TreeSlot::Turn { session, turn } => {
-                let info = &tree.family[session];
+            TreeSlot::Turn { turn, .. } => {
                 let t = &info.turns[turn];
-                SessionTreeRow {
-                    row_id: format!("turn:{}:{}", info.id, t.node_id),
-                    kind: SessionTreeRowKind::Turn,
-                    depth,
-                    session_id: info.id.clone(),
-                    label: t.prompt.clone(),
-                    harness: None,
-                    delegated: false,
-                    is_current: false,
-                    on_path: false,
-                    has_children: false,
-                    turn_node_id: Some(t.node_id),
-                    seq: Some(t.seq),
-                }
+                (Kind::Turn, format!("turn:{id}:{}", t.node_id), t.prompt.clone(), Some(t.node_id), Some(t.seq))
             }
-        })
-        .collect();
-    SessionTreeSnapshot {
-        current_id: current.to_owned(),
-        rows,
-    }
+        };
+        let is_session = kind == Kind::Session;
+        SessionTreeRow {
+            row_id,
+            kind,
+            depth,
+            session_id: id.clone(),
+            label,
+            harness: info.harness.as_deref().filter(|_| is_session).map(&harness_label),
+            delegated: is_session && info.delegated,
+            is_current: is_session && tree.current == Some(session),
+            on_path: is_session && tree.on_path[session],
+            has_children: tree.layout.get(i + 1).is_some_and(|&(d, _)| d > depth),
+            turn_node_id,
+            seq,
+        }
+    }).collect();
+    SessionTreeSnapshot { current_id: current.to_owned(), rows }
 }
 
 #[cfg(test)]

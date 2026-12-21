@@ -3,11 +3,12 @@ use omgui_core_api::{CallStatus, Dom, ElementKind, JobKind, JobStatus, Node, att
 use omgui_core_api::NodeId;
 use omgui_core_api::schema::native_attr::OMP_FULL_OUTPUT;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 const TITLE_CHARS: usize = 240;
 const PREVIEW_CHARS: usize = 200;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentPresence {
     #[default]
@@ -272,11 +273,14 @@ pub fn recent_jobs(dom: &Dom, kind: JobKind) -> Vec<&Node> {
 }
 
 pub fn latest_subagent_jobs(dom: &Dom) -> Vec<&Node> {
+    let mut positions = HashMap::new();
     let mut latest: Vec<&Node> = Vec::new();
     for job in recent_jobs(dom, JobKind::Subagent) {
-        match attr_of(job, attr::ID).and_then(|id| latest.iter_mut().find(|seen| attr_of(seen, attr::ID) == Some(id))) {
-            Some(seen) => *seen = if job.id > seen.id { job } else { seen },
-            None => latest.push(job),
+        let index = attr_of(job, attr::ID).map_or(latest.len(), |id| *positions.entry(id).or_insert(latest.len()));
+        if index == latest.len() {
+            latest.push(job);
+        } else if latest[index].id < job.id {
+            latest[index] = job;
         }
     }
     latest
@@ -461,15 +465,12 @@ pub fn has_agent_details(dom: &Dom, job: &Node, details: Option<&RunDetails>, us
         .any(|key| job.attr(key).is_some())
 }
 
+#[derive(Default)]
 struct SectionBuilder {
     fields: Vec<AgentDetailField>,
 }
 
 impl SectionBuilder {
-    fn new() -> Self {
-        Self { fields: Vec::new() }
-    }
-
     fn field(&mut self, label: &str, value: Option<&str>) {
         self.value(label, value.filter(|s| !s.trim().is_empty()));
     }
@@ -555,7 +556,7 @@ pub fn project_agent_details(
     }
 
     let mut sections = Vec::new();
-    let mut identity = SectionBuilder::new();
+    let mut identity = SectionBuilder::default();
     identity.field("Run ID", attr_of(job, attr::ID));
     identity.field("Agent type", attr_of(job, attr::AGENT));
     identity.field("Parent tool call", parent_call_tool(dom, job));
@@ -576,11 +577,9 @@ pub fn project_agent_details(
         identity.value("Batch position", d.index.map(|i| i.saturating_add(1)));
         identity.flag("Spawned in background", d.background);
     }
-    if let Some(section) = identity.finish("Assignment") {
-        sections.push(section);
-    }
+    sections.extend(identity.finish("Assignment"));
 
-    let mut state = SectionBuilder::new();
+    let mut state = SectionBuilder::default();
     if running {
         let activity = details.and_then(|d| d.activity.as_ref());
         state.field(
@@ -603,12 +602,10 @@ pub fn project_agent_details(
         }
         state.retry("Retry failure", d.retry_failure.as_ref());
     }
-    if let Some(section) = state.finish("State and activity") {
-        sections.push(section);
-    }
+    sections.extend(state.finish("State and activity"));
 
     let job_model = attr_of(job, attr::MODEL).or_else(|| usage.and_then(|u| attr_of(u, attr::MODEL)));
-    let mut model = SectionBuilder::new();
+    let mut model = SectionBuilder::default();
     model.field("Model", job_model);
     if let Some(d) = details {
         model.field("Thinking level", d.thinking_level.as_deref());
@@ -641,11 +638,9 @@ pub fn project_agent_details(
     }
     model.value("Occupied context tokens", job.int_attr(attr::CONTEXT_TOKENS));
     model.value("Context window tokens", job.int_attr(attr::CONTEXT_WINDOW));
-    if let Some(section) = model.finish("Model and usage") {
-        sections.push(section);
-    }
+    sections.extend(model.finish("Model and usage"));
 
-    let mut recent = SectionBuilder::new();
+    let mut recent = SectionBuilder::default();
     if running {
         if let Some(tool) = details.and_then(|d| d.current_tool.as_ref()) {
             recent.tool("Current tool", tool, Some(now_ms));
@@ -661,11 +656,9 @@ pub fn project_agent_details(
             recent.field("Recent output preview", Some(output.as_str()));
         }
     }
-    if let Some(section) = recent.finish("Recent activity") {
-        sections.push(section);
-    }
+    sections.extend(recent.finish("Recent activity"));
 
-    let mut result = SectionBuilder::new();
+    let mut result = SectionBuilder::default();
     result.value("Exit code", job.int_attr(attr::EXIT_CODE));
     let outcome = details.and_then(|d| d.result.as_ref());
     if let Some(r) = outcome {
@@ -673,12 +666,9 @@ pub fn project_agent_details(
         result.field("Error", r.error.as_deref());
         result.flag("Aborted", r.aborted);
         result.field("Abort reason", r.abort_reason.as_deref());
-        match (r.output.as_deref(), r.stderr.as_deref()) {
-            (Some(o), Some(s)) if o == s => result.field("Output preview", Some(o)),
-            (output, stderr) => {
-                result.field("Output preview", output);
-                result.field("Stderr preview", stderr);
-            }
+        result.field("Output preview", r.output.as_deref());
+        if r.stderr != r.output {
+            result.field("Stderr preview", r.stderr.as_deref());
         }
         result.field("Structured result validation", r.structured_status.as_deref());
         result.flag("Isolated", r.isolated);
@@ -689,23 +679,16 @@ pub fn project_agent_details(
         "Output truncated",
         outcome.and_then(|r| r.truncated).or_else(|| job.bool_attr(attr::TRUNCATED)),
     );
-    if let Some(section) = result.finish("Result") {
-        sections.push(section);
-    }
+    sections.extend(result.finish("Result"));
 
     (!sections.is_empty()).then_some(AgentDetailsView { sections })
 }
 
 fn status_presentation(job: &Node, running: bool, pending: bool) -> (&'static str, ActivityTone) {
-    let effective = match job_status(job) {
-        _ if running => JobStatus::Running,
-        JobStatus::Running => JobStatus::Cancelled,
-        other => other,
-    };
-    match effective {
-        JobStatus::Running if running && pending => ("Pending", ActivityTone::Muted),
-        JobStatus::Running => ("Running", ActivityTone::Accent),
-        JobStatus::Cancelled => ("Stopped", ActivityTone::Muted),
+    match job_status(job) {
+        _ if running && pending => ("Pending", ActivityTone::Muted),
+        _ if running => ("Running", ActivityTone::Accent),
+        JobStatus::Running | JobStatus::Cancelled => ("Stopped", ActivityTone::Muted),
         JobStatus::Error => ("Failed", ActivityTone::Danger),
         JobStatus::Done => ("Done", ActivityTone::Ok),
     }
@@ -738,7 +721,6 @@ fn project_agent_summary(
         .map(|hint| clip_text(&hint, PREVIEW_CHARS).unwrap_or(hint));
     if model.is_none()
         && total_tokens.is_none()
-        && context_percent.is_none()
         && context_tokens.zip(context_window).is_none()
         && cost.is_none()
         && activity.is_none()
@@ -758,6 +740,19 @@ fn project_agent_summary(
     })
 }
 
+fn titles(raw: &str) -> (String, Option<String>) {
+    match clip_text(raw, TITLE_CHARS) {
+        Some(short) => (short, Some(raw.to_owned())),
+        None => (raw.to_owned(), None),
+    }
+}
+
+fn elapsed(job: &Node, running: bool, now_ms: i64) -> Option<i64> {
+    let start = job.int_attr(attr::STARTED)?;
+    let end = job.int_attr(attr::ENDED).or(running.then_some(now_ms))?;
+    Some((end - start).max(0))
+}
+
 pub fn project_session_activity(
     session_id: &str,
     dom: &Dom,
@@ -766,89 +761,58 @@ pub fn project_session_activity(
     child_state: impl Fn(&str) -> (ChildSessionState, bool),
 ) -> SessionActivitySnapshot {
     let wait_blocked = is_wait_blocked(dom);
-    let latest_agents = latest_subagent_jobs(dom);
-    let mut with_presence: Vec<(&Node, AgentPresence, bool)> = Vec::with_capacity(latest_agents.len());
-    for job in latest_agents {
-        let delegated = job.attr(attr::DELEGATED_ACCESS).is_some();
-        let (presence, open_local) = if delegated {
-            if let Some(child_id) = attr_of(job, attr::SESSION) {
-                let (state, open_local) = child_state(child_id);
-                let presence = resolve_agent_presence(job, parent_live, |_| state);
-                (presence, open_local)
-            } else {
-                (AgentPresence::Asleep, false)
-            }
-        } else {
-            (resolve_agent_presence(job, parent_live, |_| ChildSessionState::Asleep), false)
-        };
-        with_presence.push((job, presence, open_local));
-    }
-
-    let presence_pairs: Vec<(&Node, AgentPresence)> = with_presence.iter().map(|&(j, p, _)| (j, p)).collect();
-    let mut agents = Vec::with_capacity(with_presence.len());
-    for presence_tab in AgentPresence::ALL {
-        for (job, running) in order_agents_for_presence(&presence_pairs, presence_tab) {
-            let open_local = with_presence
-                .iter()
-                .find(|&&(j, _, _)| j.id == job.id)
-                .is_some_and(|&(_, _, open)| open);
-            let details_data = RunDetails::from_job(job);
-            let usage = dom.children_of_kind(job.id, ElementKind::Usage).next();
-            let detached = job_detached(job);
-            let pending = running && details_data.as_ref().and_then(|d| d.pending) == Some(true);
-            let waiting_for_input = running && job.bool_attr(attr::WAITING_FOR_INPUT) == Some(true);
-            let (status_label, tone) = status_presentation(job, running, pending);
-            let raw_title = agent_title(job, details_data.as_ref());
-            let clipped = clip_text(raw_title, TITLE_CHARS);
-            let title = clipped.clone().unwrap_or_else(|| raw_title.to_owned());
-            let full_title = clipped.map(|_| raw_title.to_owned());
-            let elapsed_ms = (!running)
-                .then(|| usage.and_then(|u| u.int_attr(attr::DURATION_MS)))
-                .flatten()
-                .or_else(|| {
-                    job.int_attr(attr::STARTED)
-                        .zip(job.int_attr(attr::ENDED).or(running.then_some(now_ms)))
-                        .map(|(start, end)| (end - start).max(0))
-                });
-            let delegated = job.attr(attr::DELEGATED_ACCESS).is_some();
-            let child_session_id = delegated.then(|| attr_of(job, attr::SESSION).map(str::to_owned)).flatten();
-            let can_open = attr_of(job, attr::ID).is_some();
-            let can_open_session = child_session_id.is_some();
-            let has_transcript = transcript_ref(job).is_some();
-            let can_detach = open_local && delegated && !detached;
-            let can_stop = !detached && can_stop_job(job);
-            let summary = project_agent_summary(job, usage, details_data.as_ref(), running, waiting_for_input);
-            let details = project_agent_details(dom, job, details_data.as_ref(), running, now_ms);
-            agents.push(AgentItem {
-                node_id: job.id.0,
-                id: attr_of(job, attr::ID).map(str::to_owned),
-                child_session_id,
-                harness: attr_of(job, attr::HARNESS).map(str::to_owned),
-                presence: presence_tab,
-                title,
-                full_title,
-                status_label: status_label.to_owned(),
-                tone,
-                running,
-                pending,
-                waiting_for_input,
-                waiting_on: wait_blocked && running,
-                delegated_access: attr_of(job, attr::DELEGATED_ACCESS).map(str::to_owned),
-                detached,
-                exit_code: job.int_attr(attr::EXIT_CODE).filter(|&c| c != 0 && !running),
-                elapsed_ms,
-                output: job.text.clone(),
-                output_preview: output_preview(&job.text),
-                can_open,
-                can_open_session,
-                has_transcript,
-                can_detach,
-                can_stop,
-                summary,
-                details,
-            });
+    let mut ordered: Vec<_> = latest_subagent_jobs(dom).into_iter().map(|job| {
+        let mut open_local = false;
+        let presence = resolve_agent_presence(job, parent_live, |child_id| {
+            let (state, open) = child_state(child_id);
+            open_local = open;
+            state
+        });
+        let waiting = presence == AgentPresence::Live && job.bool_attr(attr::WAITING_FOR_INPUT) == Some(true);
+        (job, presence, waiting, open_local)
+    }).collect();
+    ordered.sort_by_key(|&(_, presence, waiting, _)| (presence, waiting));
+    let agents = ordered.into_iter().map(|(job, presence, waiting_for_input, open_local)| {
+        let running = presence == AgentPresence::Live;
+        let details_data = RunDetails::from_job(job);
+        let usage = dom.children_of_kind(job.id, ElementKind::Usage).next();
+        let detached = job_detached(job);
+        let pending = running && details_data.as_ref().and_then(|d| d.pending) == Some(true);
+        let (status_label, tone) = status_presentation(job, running, pending);
+        let (title, full_title) = titles(agent_title(job, details_data.as_ref()));
+        let elapsed_ms = usage.filter(|_| !running).and_then(|u| u.int_attr(attr::DURATION_MS))
+            .or_else(|| elapsed(job, running, now_ms));
+        let id = attr_of(job, attr::ID).map(str::to_owned);
+        let child_session_id = job.attr(attr::DELEGATED_ACCESS).and_then(|_| attr_of(job, attr::SESSION)).map(str::to_owned);
+        AgentItem {
+            node_id: job.id.0,
+            can_open: id.is_some(),
+            id,
+            can_open_session: child_session_id.is_some(),
+            child_session_id,
+            harness: attr_of(job, attr::HARNESS).map(str::to_owned),
+            presence,
+            title,
+            full_title,
+            status_label: status_label.to_owned(),
+            tone,
+            running,
+            pending,
+            waiting_for_input,
+            waiting_on: wait_blocked && running,
+            delegated_access: attr_of(job, attr::DELEGATED_ACCESS).map(str::to_owned),
+            detached,
+            exit_code: job.int_attr(attr::EXIT_CODE).filter(|&c| c != 0 && !running),
+            elapsed_ms,
+            output: job.text.clone(),
+            output_preview: output_preview(&job.text),
+            has_transcript: transcript_ref(job).is_some(),
+            can_detach: open_local && !detached,
+            can_stop: !detached && can_stop_job(job),
+            summary: project_agent_summary(job, usage, details_data.as_ref(), running, waiting_for_input),
+            details: project_agent_details(dom, job, details_data.as_ref(), running, now_ms),
         }
-    }
+    }).collect();
 
     let jobs = recent_jobs(dom, JobKind::Shell)
         .into_iter()
@@ -856,14 +820,7 @@ pub fn project_session_activity(
             let detached = job_detached(job);
             let running = !detached && job_status(job) == JobStatus::Running;
             let (status_label, tone) = status_presentation(job, running, false);
-            let raw_title = job_label(job);
-            let clipped = clip_text(raw_title, TITLE_CHARS);
-            let title = clipped.clone().unwrap_or_else(|| raw_title.to_owned());
-            let full_title = clipped.map(|_| raw_title.to_owned());
-            let elapsed_ms = job
-                .int_attr(attr::STARTED)
-                .zip(job.int_attr(attr::ENDED).or(running.then_some(now_ms)))
-                .map(|(start, end)| (end - start).max(0));
+            let (title, full_title) = titles(job_label(job));
             BackgroundJobItem {
                 node_id: job.id.0,
                 title,
@@ -872,7 +829,7 @@ pub fn project_session_activity(
                 tone,
                 running,
                 exit_code: job.int_attr(attr::EXIT_CODE).filter(|&c| c != 0 && !running),
-                elapsed_ms,
+                elapsed_ms: elapsed(job, running, now_ms),
                 detached,
                 waiting_on: wait_blocked && running,
                 can_stop: !detached && can_stop_job(job),
