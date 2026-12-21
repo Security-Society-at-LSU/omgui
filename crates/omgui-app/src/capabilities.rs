@@ -7,8 +7,7 @@ use omgui_session::{library::Library, services::Sessions};
 use omgui_settings_api::{ProjectTools, SandboxSettings};
 use omgui_util_api::error::Result;
 use tokio::sync::broadcast;
-use omgui_p2p::{NetdSlot, NodeConfig, NodeSlot, RemoteSession, binding::{Peers, RemoteBinding}};
-use omgui_remote::{Audit, PromptView, RemoteService, RemoteServiceConfig, host_prompts::HostPrompts};
+use omgui_p2p::{NodeConfig, NodeSlot, RemoteSession, binding::{Peers, RemoteBinding}};
 use crate::Application;
 
 impl Application {
@@ -117,20 +116,5 @@ impl Peers for Application {
 
     async fn fork_remote_session(&self, peer: &str, session: &str) -> Result<String> {
         Application::fork_remote_session(self, peer, session).await
-    }
-}
-
-#[async_trait::async_trait]
-impl HostPrompts for Application {
-    fn configure_ssh(&self, audit: Audit, config: RemoteServiceConfig, netd: Option<(NetdSlot, Arc<dyn omgui_bus_api::trust::TlsVerifySigner>)>) -> Arc<RemoteService> {
-        self.configure_ssh(audit, config, netd)
-    }
-
-    fn pending_host_prompts(&self) -> Vec<PromptView> {
-        Application::pending_host_prompts(self)
-    }
-
-    async fn answer_host_prompt(&self, prompt: u64, value: &str) -> Result<()> {
-        Application::answer_host_prompt(self, prompt, value).await
     }
 }

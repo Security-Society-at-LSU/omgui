@@ -7,7 +7,6 @@ use omgui_napi::{self as workspace, blocking, operation_error};
 use omgui_node_sessions::SessionHandle;
 use omgui_node_settings::user_tile_store::Catalog;
 use omgui_p2p::binding::Peers;
-use omgui_remote::host_prompts::HostPrompts;
 use omgui_util_api::LockExt;
 use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
 
@@ -103,17 +102,9 @@ impl Lease {
         Ok(Self { workspace, state })
     }
 
-    pub fn hosts(&self) -> Option<Arc<dyn HostPrompts>> {
-        Some(self.state.app.get()?.clone())
-    }
-
     pub fn application(&self) -> Option<&AppHandle> { self.state.app.get() }
 
     pub fn netd(&self) -> &omgui_p2p::NetdSlot { &self.state.netd }
-
-    pub async fn load_hosts(&self) -> Result<Arc<dyn HostPrompts>> {
-        Ok(self.load().await?.clone())
-    }
 
     pub async fn load(&self) -> Result<&AppHandle> { self.state.load(self).await }
 

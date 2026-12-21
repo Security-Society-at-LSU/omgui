@@ -1,17 +1,5 @@
 use crate::{Action, HostKeyChange, Prompt, host_name};
 use omgui_core_api::answer;
-use std::sync::Arc;
-use omgui_net::NetdSlot;
-use omgui_bus_api::trust::TlsVerifySigner;
-use omgui_util_api::error::Result;
-use crate::{Audit, PromptView, RemoteService, RemoteServiceConfig};
-
-#[async_trait::async_trait]
-pub trait HostPrompts: Send + Sync {
-    fn configure_ssh(&self, audit: Audit, config: RemoteServiceConfig, netd: Option<(NetdSlot, Arc<dyn TlsVerifySigner>)>) -> Arc<RemoteService>;
-    fn pending_host_prompts(&self) -> Vec<PromptView>;
-    async fn answer_host_prompt(&self, prompt: u64, value: &str) -> Result<()>;
-}
 
 pub const TRUST: &str = "Trust";
 pub const REJECT: &str = "Reject";
