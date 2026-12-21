@@ -10,6 +10,18 @@ fn tree(root: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
     dir
 }
 
+fn archive_entry(kind: tar::EntryType, name: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(kind);
+    header.set_mode(0o644);
+    header.as_old_mut().name[..name.len()].copy_from_slice(name);
+    header.set_size(data.len() as u64);
+    header.set_cksum();
+    let mut archive = tar::Builder::new(Vec::new());
+    archive.append(&header, data).unwrap();
+    archive.into_inner().unwrap()
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn unpack_keeps_git_and_refuses_escapes() {
@@ -21,15 +33,8 @@ async fn unpack_keeps_git_and_refuses_escapes() {
     unpack_checked(&workspace, &archive, &base, || Ok(())).await.unwrap();
     assert_eq!(std::fs::read_to_string(workspace.join(".git/config")).unwrap(), "host");
     assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 2, "new.txt and .git; stale.txt is gone");
-    let mut escape = tar::Builder::new(Vec::new());
-    let mut header = tar::Header::new_gnu();
-    header.set_entry_type(tar::EntryType::Regular);
-    header.set_mode(0o644);
-    header.set_size(3);
-    header.as_old_mut().name[..10].copy_from_slice(b"../new.txt");
-    header.set_cksum();
-    escape.append(&header, &b"new"[..]).unwrap();
-    let error = unpack_checked(&workspace, &escape.into_inner().unwrap(), &base, || Ok(())).await.unwrap_err();
+    let escape = archive_entry(tar::EntryType::Regular, b"../new.txt", b"new");
+    let error = unpack_checked(&workspace, &escape, &base, || Ok(())).await.unwrap_err();
     assert_eq!(error.code, Errc::InvalidArgument, "{}", error.message);
     assert!(!root.path().join("new.txt").exists());
 }
@@ -162,12 +167,6 @@ fn names_are_checked() {
     }
     assert_eq!(check_collisions(["a.txt", "A.TXT"].into_iter(), "src").is_err(), cfg!(windows));
     assert_eq!(check_guest_name(".GIT", true).is_err(), cfg!(windows));
-    let mut fifo = tar::Builder::new(Vec::new());
-    let mut header = tar::Header::new_gnu();
-    header.set_entry_type(tar::EntryType::Fifo);
-    header.set_size(0);
-    header.set_path("./fifo").unwrap();
-    header.set_cksum();
-    fifo.append(&header, std::io::empty()).unwrap();
-    assert!(check_archive(&fifo.into_inner().unwrap()).is_err());
+    let fifo = archive_entry(tar::EntryType::Fifo, b"./fifo", b"");
+    assert!(check_archive(&fifo).unwrap_err().message.contains("unsupported stub entry: fifo"));
 }

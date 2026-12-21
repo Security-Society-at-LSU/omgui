@@ -8,21 +8,17 @@ use crate::tests::support::{archive, v};
 
 fn stage_active(root: &Path, version: &str, with_exe: bool) {
     let dir = stage::product_dir(root, APP).join(version);
-    let payload = dir.join("payload");
     let artifacts = dir.join("artifact");
-    std::fs::create_dir_all(&payload).unwrap();
     std::fs::create_dir_all(&artifacts).unwrap();
     let archive = archive(|add| {
         if with_exe {
-            let name = format!("omgui{}", std::env::consts::EXE_SUFFIX);
-            let path = payload.join(&name);
-            add(&name, b"fixture", 0o755);
-            std::fs::write(&path, b"fixture").unwrap();
-            crate::platform::set_mode(&path, 0o755).unwrap();
+            add(&format!("omgui{}", std::env::consts::EXE_SUFFIX), b"fixture", 0o755);
         }
     });
     let artifact_name = "omgui-linux-x64.tar.gz";
-    std::fs::write(artifacts.join(artifact_name), &archive).unwrap();
+    let artifact = artifacts.join(artifact_name);
+    std::fs::write(&artifact, &archive).unwrap();
+    crate::unpack::unpack(ArchiveFormat::TarGz, &artifact, &dir.join("payload")).unwrap();
     let manifest = StagedManifest {
         product: APP.into(),
         version: v(version),

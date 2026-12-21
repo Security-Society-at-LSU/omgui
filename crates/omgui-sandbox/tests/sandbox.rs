@@ -3,9 +3,9 @@ use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
 use omgui_harness_api::{Answer, Capabilities, Prompt, SessionState};
 use omgui_tools_api::{CallCtx, ToolSpec};
 use omgui_tools::call;
-use omgui_bus::{Authorize, Persist, SessionId, SessionWriter, WriterConfig};
+use omgui_bus::{LocalOnly, Persist, SessionId, SessionWriter, WriterConfig};
 use omgui_bus_api::NodeKey;
-use omgui_core_api::{Dom, Draft, ElementKind, Patch, PatchSink, SessionMode, Value, attr};
+use omgui_core_api::{Dom, Draft, ElementKind, Patch, PatchSink, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_sandbox::isolation::{apply_patch, patch_files};
 use omgui_sandbox::proto::{self, ExecRequest};
@@ -35,49 +35,32 @@ static STUB: LazyLock<PathBuf> = LazyLock::new(|| {
 });
 
 #[cfg(unix)]
-const BUSY_LOOP: &str = "while :; do :; done";
-#[cfg(windows)]
-const BUSY_LOOP: &str = "ping -n 60 127.0.0.1 > nul";
-
-#[cfg(unix)]
-fn stdout_stderr_exit_7() -> ExecRequest {
-    ExecRequest::shell("printf \"$1\"; printf err >&2; exit 7", &["out"])
+mod shell {
+    pub const BUSY_LOOP: &str = "while :; do :; done";
+    pub const STDOUT_STDERR_EXIT_7: (&str, &[&str]) = ("printf \"$1\"; printf err >&2; exit 7", &["out"]);
+    pub const CHANGE_FILES: &str = "rm gone.txt && mkdir new && echo new > new/file";
+    pub const PRINT_HOST_KEY: &str = r#"printf '%s' "${HOST_API_KEY-unset}""#;
+    pub const OVERWRITE_TRACKED: &str = r"printf 'changed\n' > tracked.txt";
 }
 
 #[cfg(windows)]
-fn stdout_stderr_exit_7() -> ExecRequest {
-    ExecRequest::shell("<nul set /p =out& <nul 1>&2 set /p =err& exit 7", &[])
+mod shell {
+    pub const BUSY_LOOP: &str = "ping -n 60 127.0.0.1 > nul";
+    pub const STDOUT_STDERR_EXIT_7: (&str, &[&str]) = ("<nul set /p =out& <nul 1>&2 set /p =err& exit 7", &[]);
+    pub const CHANGE_FILES: &str = r"del gone.txt && mkdir new && echo new> new\file";
+    pub const PRINT_HOST_KEY: &str = "if defined HOST_API_KEY (echo %HOST_API_KEY%) else (echo unset)";
+    pub const OVERWRITE_TRACKED: &str = "echo changed> tracked.txt";
 }
-
-#[cfg(unix)]
-const CHANGE_FILES: &str = "rm gone.txt && mkdir new && echo new > new/file";
-#[cfg(windows)]
-const CHANGE_FILES: &str = r"del gone.txt && mkdir new && echo new> new\file";
-
-#[cfg(unix)]
-const PRINT_HOST_KEY: &str = r#"printf '%s' "${HOST_API_KEY-unset}""#;
-#[cfg(windows)]
-const PRINT_HOST_KEY: &str = "if defined HOST_API_KEY (echo %HOST_API_KEY%) else (echo unset)";
-
-#[cfg(unix)]
-const OVERWRITE_TRACKED: &str = r"printf 'changed\n' > tracked.txt";
-#[cfg(windows)]
-const OVERWRITE_TRACKED: &str = "echo changed> tracked.txt";
 
 struct NoPersist;
 impl Persist for NoPersist {
     fn append(&mut self, _: &Patch) -> Result<()> { Ok(()) }
 }
 
-struct AllowAll;
-impl Authorize for AllowAll {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> { Ok(()) }
-}
-
 fn service() -> SandboxService {
     let journal: OpenJournal = Arc::new(|id: &str| -> omgui_util_api::error::Result<Arc<SessionWriter>> {
         let key = NodeKey([1; 32]);
-        Ok(Arc::new(SessionWriter::new(WriterConfig { session: SessionId::new(id), owner: key, local: key, dom: Dom::new(), persist: Box::new(NoPersist), authorize: Arc::new(AllowAll) })))
+        Ok(Arc::new(SessionWriter::new(WriterConfig { session: SessionId::new(id), owner: key, local: key, dom: Dom::new(), persist: Box::new(NoPersist), authorize: Arc::new(LocalOnly("unexpected remote request")) })))
     });
     SandboxService::new(omgui_settings::app::default_sandbox(), journal).with_stub(Some(STUB.clone()))
 }
@@ -206,7 +189,6 @@ impl HarnessSession for Session {
         self.answered.notify_one();
         Ok(())
     }
-    async fn set_mode(&self, _: SessionMode) -> Result<()> { Ok(()) }
     fn harness(&self) -> &'static str { "scripted" }
     fn state(&self) -> SessionState { SessionState::Idle }
     async fn wait_idle(&self) -> Result<()> {
@@ -305,11 +287,12 @@ async fn connect(root: &Path) -> (StubClient, Sandbox) {
 async fn the_stub_streams_output_and_reports_the_exit_status() {
     let root = tempfile::tempdir().unwrap();
     let (client, sandbox) = connect(root.path()).await;
-    let output = client.exec(stdout_stderr_exit_7()).await.unwrap();
+    let (script, args) = shell::STDOUT_STDERR_EXIT_7;
+    let output = client.exec(ExecRequest::shell(script, args)).await.unwrap();
     assert_eq!((output.stdout.as_slice(), output.stderr.as_slice(), output.status.code), (&b"out"[..], &b"err"[..], Some(7)));
     let error = client.run(ExecRequest { argv: vec!["missing-program".into()], ..ExecRequest::default() }).await.unwrap_err();
     assert!(error.to_string().contains("spawn"), "{error}");
-    let output = client.exec(ExecRequest { timeout_ms: Some(30), ..ExecRequest::shell(BUSY_LOOP, &[]) }).await.unwrap();
+    let output = client.exec(ExecRequest { timeout_ms: Some(30), ..ExecRequest::shell(shell::BUSY_LOOP, &[]) }).await.unwrap();
     assert!(output.status.timed_out && !output.status.success());
     client.shutdown().await.unwrap();
     sandbox.stop().await.unwrap();
@@ -324,7 +307,7 @@ async fn copied_workspaces_go_in_and_come_back_without_git_data() {
     let (client, sandbox) = connect(root.path()).await;
     let base = omgui_sandbox::copy_in(&client, workspace.path()).await.unwrap();
     assert!(!root.path().join(".git").exists() && root.path().join("kept.txt").exists());
-    client.run(ExecRequest::shell(CHANGE_FILES, &[])).await.unwrap();
+    client.run(ExecRequest::shell(shell::CHANGE_FILES, &[])).await.unwrap();
     omgui_sandbox::copy_out(&client, workspace.path(), &base).await.unwrap();
     let mut names: Vec<_> = std::fs::read_dir(workspace.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
     names.sort();
@@ -343,9 +326,9 @@ async fn an_isolated_run_keeps_secrets_on_the_host_and_returns_the_patch() {
     template.env.insert("HOST_API_KEY".into(), "host-only-value".into());
     let adapter = Arc::new(Scripted {
         calls: vec![
-            ("sandbox_bash", json!({ "command": PRINT_HOST_KEY })),
+            ("sandbox_bash", json!({ "command": shell::PRINT_HOST_KEY })),
             write("notes/hello.txt", "from the sandbox\n"),
-            ("sandbox_bash", json!({ "command": OVERWRITE_TRACKED })),
+            ("sandbox_bash", json!({ "command": shell::OVERWRITE_TRACKED })),
             ("sandbox_list", json!({ "path": "notes" })),
             ("sandbox_read", json!({ "path": "notes/hello.txt", "limit": 4 })),
         ],
