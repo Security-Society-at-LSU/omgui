@@ -9,13 +9,13 @@ use super::{GOAL_CONTINUATION, HARNESS, MEMORY_OFF};
 use super::todo::{self, CurrentTodos};
 use omgui_rpc::proc::ExitCause;
 use omgui_rpc::rpc::{RpcError, STARTUP_TIMEOUT, startup_error};
-use omgui_harness_runtime::insert_root;
+use omgui_harness_runtime::{insert_root, record_rewind, rewind_prompt};
 use async_trait::async_trait;
 use omgui_account_api::{McpServerSpec, McpTransport};
 use omgui_base_api::delegation::AccessLevel;
 use omgui_rpc::probe::{ProbeFlights, probe};
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
-use omgui_harness_api::{Answer, AudioCommand, AudioEvent, AudioRequest, BtwRecord, Availability, Capabilities, ContextDelivery, DeliveryError, DraftAttachments, Feature, GoalInfo, GoalOp, HarnessModel, ModelSelection, ModelSwitch, OMP_REWIND_TODOS_ATTR, OmpRewindTodo, Prompt, QueueKind, RecoveredInput, RewindBinding, RewindOutcome, RewindReceipt, RewindRecorder, SessionEvent, SessionOption, SessionState, SessionStats, SubagentTranscript, mention, unsupported};
+use omgui_harness_api::{Answer, AudioCommand, AudioEvent, AudioRequest, BtwRecord, Availability, Capabilities, ContextDelivery, DeliveryError, DraftAttachments, Feature, GoalInfo, GoalOp, HarnessModel, ModelSelection, ModelSwitch, OMP_REWIND_TODOS_ATTR, OmpRewindTodo, Prompt, QueueKind, RecoveredInput, RewindBinding, RewindOutcome, RewindRecorder, SessionEvent, SessionOption, SessionState, SessionStats, SubagentTranscript, mention, unsupported};
 use omgui_harness_api::{AvailabilityStatus, NativeWorkerConfig, NativeWorkerStatus};
 use omgui_tools_api::{CallCtx, ToolSpec};
 use omgui_tools::interop_tool;
@@ -40,7 +40,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 
@@ -757,7 +757,7 @@ impl OmpAdapter {
         }
         let mapper = Mutex::new(mapper);
         let shared = Arc::new(Shared {
-            sink, mapper, state: watch::Sender::new(initial), failure: Mutex::new(None), client: Arc::downgrade(&client),
+            sink, mapper, state: watch::Sender::new(initial), failure: OnceLock::new(), client: Arc::downgrade(&client),
             prompt_delivery: Mutex::default(),
             shell: Arc::default(),
             active_shell: Mutex::default(),
@@ -982,7 +982,7 @@ struct Shared {
     sink: Arc<dyn PatchSink>,
     mapper: Mutex<Mapper>,
     state: watch::Sender<SessionState>,
-    failure: Mutex<Option<String>>,
+    failure: OnceLock<String>,
     client: std::sync::Weak<RpcClient>,
     prompt_delivery: Mutex<Option<PromptDelivery>>,
     shell: Arc<tokio::sync::RwLock<()>>,
@@ -1110,18 +1110,17 @@ impl Shared {
         if let Err(error) = &settled {
             tracing::warn!(%error, "could not settle the omp journal");
         }
-        let delivery = pending.take().map(|delivery| (delivery, err(Errc::Closed, message.clone())));
-        *self.failure.locked() = Some(message);
+        let message = self.failure.get_or_init(|| message);
         self.state.send_replace(SessionState::Closed);
         drop(events);
-        if let Some((delivery, error)) = delivery {
-            let _ = delivery.reply.send(Err(DeliveryError::Uncertain(error)));
+        if let Some(delivery) = pending.take() {
+            let _ = delivery.reply.send(Err(DeliveryError::Uncertain(err(Errc::Closed, message))));
         }
         settled
     }
 
     fn closed(&self) -> Error {
-        self.failure.locked().clone().map_or_else(|| err(Errc::Closed, "the omp session is closed"), |msg| err(Errc::Protocol, msg))
+        self.failure.get().cloned().map_or_else(|| err(Errc::Closed, "the omp session is closed"), |msg| err(Errc::Protocol, msg))
     }
 
     fn write(&self, set: impl FnOnce(&DomWriter, NodeId) -> Result<()>) -> Result<()> {
@@ -1226,9 +1225,7 @@ impl OmpSession {
         }
         Errc::Busy.reject_if(self.shared.prompt_delivery.locked().is_some(),
             "Wait for omp to acknowledge the previous prompt before rewinding")?;
-        let selected = source.get(binding.target).filter(|node| node.is_user_message())
-            .ok_or_else(|| err(Errc::NotFound, "The selected prompt is absent from the source session"))?;
-        Errc::InvalidArgument.reject_if(selected.text != text, "The selected prompt no longer matches the rewind draft")?;
+        let selected = rewind_prompt(binding, source, text)?;
         let entry = native::message_entry_id(selected)?;
         let files = DraftAttachments::from_message(selected)?.files;
         let message = prompt_message(Prompt::model_text_from_message(selected), &files);
@@ -1594,9 +1591,7 @@ impl HarnessSession for OmpSession {
             if !todo::matches_projection(source, &rows) {
                 root_attrs.push((OMP_REWIND_TODOS_ATTR.to_owned(), Some(serde_json::to_string(&rows)?)));
             }
-            let receipt = RewindReceipt { binding: binding.clone(), editor_text: text.to_owned(), root_attrs };
-            record(&receipt)?;
-            Ok(receipt)
+            record_rewind(binding, text, root_attrs, record)
         });
         match recorded {
             Ok(receipt) => {
@@ -1663,7 +1658,7 @@ impl HarnessSession for OmpSession {
     }
 
     fn disconnect_reason(&self) -> Option<String> {
-        self.shared.failure.locked().clone().or_else(|| self.client.disconnect_reason())
+        self.shared.failure.get().cloned().or_else(|| self.client.disconnect_reason())
     }
 
     fn state_changes(&self) -> Option<watch::Receiver<SessionState>> {

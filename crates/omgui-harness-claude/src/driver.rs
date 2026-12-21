@@ -5,8 +5,8 @@ use omgui_rpc::rpc::{STARTUP_TIMEOUT, Writer};
 use omgui_rpc::rpc::{Framing, Inbound, Incoming, RpcError, StdioRpc};
 use omgui_codec::native::NativeCodec;
 use async_trait::async_trait;
-use omgui_harness_runtime::{Adapter, HarnessSession, McpApp, McpAppPermission, PreparedRewindFork, SessionConfig, VerifiedRewindCheckpoint, refuse_sandbox_launch};
-use omgui_harness_api::{Answer, Availability, Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, McpAuthChallenge, McpAuthStatus, ModelSelection, Prompt, RecoveredInput, RewindBinding, RewindOutcome, RewindReceipt, RewindRecorder, SessionEvent, SessionOption, SessionState, SubagentTranscript};
+use omgui_harness_runtime::{Adapter, HarnessSession, McpApp, McpAppPermission, PreparedRewindFork, SessionConfig, VerifiedRewindCheckpoint, record_rewind, refuse_sandbox_launch, rewind_prompt};
+use omgui_harness_api::{Answer, Availability, Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, McpAuthChallenge, McpAuthStatus, ModelSelection, Prompt, RecoveredInput, RewindBinding, RewindOutcome, RewindRecorder, SessionEvent, SessionOption, SessionState, SubagentTranscript};
 use omgui_account_api::McpTransport;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_tools_api::{CallCtx, ToolSpec};
@@ -849,12 +849,11 @@ impl Shared {
         })
     }
 
-    async fn wait_for_stop(&self, turn: NodeId) {
+    async fn wait_for_mapper<T>(&self, check: impl Fn(&Mapper) -> Option<T>) -> Option<T> {
         let mut changes = self.state.subscribe();
-        while self.mapper.locked().stop_pending(turn) {
-            if changes.changed().await.is_err() {
-                return;
-            }
+        loop {
+            if let Some(value) = check(&self.mapper.locked()) { return Some(value) }
+            changes.changed().await.ok()?;
         }
     }
 
@@ -1044,16 +1043,11 @@ enum PromptIntent {
     Recovered(oneshot::Sender<()>),
 }
 
-#[derive(Default)]
-struct PromptState {
-    pdf_bytes: usize,
-}
-
 struct ClaudeSession {
     shared: Arc<Shared>,
     rpc: Arc<StdioRpc>,
     models: Option<Vec<HarnessModel>>,
-    changes: tokio::sync::Mutex<PromptState>,
+    changes: tokio::sync::Mutex<usize>,
     rename: tokio::sync::Mutex<()>,
     flags: tokio::sync::Mutex<()>,
 }
@@ -1260,11 +1254,11 @@ impl ClaudeSession {
     }
 
     async fn enqueue_prompt(&self, prompt: Prompt, uuid: &str, intent: PromptIntent) -> Result<(), DeliveryError> {
-        let mut state = self.changes.lock().await;
+        let mut used_pdf_bytes = self.changes.lock().await;
         if self.state() == SessionState::Closed {
             return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Closed, "the session is closed")));
         }
-        let mut pdf_bytes = state.pdf_bytes;
+        let mut pdf_bytes = *used_pdf_bytes;
         let text = prompt.model_text();
         let content = if prompt.attachments.is_empty() {
             Value::String(text.into_owned())
@@ -1283,7 +1277,7 @@ impl ClaudeSession {
         let mut submitted = false;
         let mut write = |line: &Value| -> Result<()> {
             self.shared.write(line)?;
-            state.pdf_bytes = pdf_bytes;
+            *used_pdf_bytes = pdf_bytes;
             submitted = true;
             Ok(())
         };
@@ -1317,6 +1311,23 @@ impl ClaudeSession {
             mapper.submit_opening_prompt(&prompt, uuid, evidence, || write(&line))?;
             Ok(())
         }).map_err(|error| if submitted { DeliveryError::Uncertain(error) } else { DeliveryError::Rejected(error) })
+    }
+
+    fn rewind_target<'a>(&self, binding: &RewindBinding, source: &'a Dom, user_index: usize, text: &str) -> Result<(NodeId, &'a str)> {
+        Errc::InvalidArgument.reject_if(!binding.matches_session(source, &self.shared.config.session_id),
+            "The rewind belongs to a different session or operation")?;
+        let mapper = self.shared.mapper.locked();
+        match mapper.state() {
+            SessionState::Idle if !mapper.has_pending_steers() => {}
+            SessionState::Closed => return fail(Errc::Closed, "The Claude session is closed"),
+            _ => return fail(Errc::Busy, "Wait for the Claude turn to finish before rewinding"),
+        }
+        Errc::Busy.reject_if(mapper.fork_pending(), "The Claude recovery fork has no distinct destination session yet")?;
+        let entry = rewind_prompt(binding, source, text)?.str_attr(attr::ID).filter(|id| Uuid::parse_str(id).is_ok())
+            .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "The rewind point lacks a native Claude message id"))?;
+        let turn = mapper.rewind_target(entry, binding.target, user_index)
+            .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "The native Claude rewind point is unavailable"))?;
+        Ok((turn, entry))
     }
 
     async fn reset_conversation(&self) -> Result<String> {
@@ -1354,10 +1365,7 @@ impl ClaudeSession {
             let _gate = gate;
             tokio::pin!(response);
             let deadline = async {
-                tokio::select! {
-                    _ = detached => {}
-                    _ = tokio::time::sleep(apps::CALL_TIMEOUT) => {}
-                }
+                let _ = tokio::time::timeout(apps::CALL_TIMEOUT, detached).await;
                 tokio::time::sleep(EXIT_GRACE).await;
             };
             tokio::select! {
@@ -1530,7 +1538,8 @@ impl HarnessSession for ClaudeSession {
             let reason = match tokio::time::timeout_at(until, rpc.request_as(id, "interrupt", json!({}))).await {
                 Ok(Ok(_)) => {
                     shared.mapped(|mapper| mapper.acknowledge_stop(turn))?;
-                    if tokio::time::timeout_at(until, shared.wait_for_stop(turn)).await.is_ok() {
+                    let stopped = shared.wait_for_mapper(|mapper| (!mapper.stop_pending(turn)).then_some(()));
+                    if tokio::time::timeout_at(until, stopped).await.is_ok() {
                         return Ok(());
                     }
                     "Claude acknowledged the interrupt but did not finish the turn"
@@ -1665,32 +1674,10 @@ impl HarnessSession for ClaudeSession {
             Ok(permit) => permit,
             Err(error) => return RewindOutcome::Unchanged(error),
         };
-        let mut state = self.changes.lock().await;
-        if !binding.matches_session(source, &self.shared.config.session_id) {
-            return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::InvalidArgument, "The rewind belongs to a different session or operation"));
-        }
-        {
-            let mapper = self.shared.mapper.locked();
-            match mapper.state() {
-                SessionState::Idle if !mapper.has_pending_steers() => {}
-                SessionState::Closed => return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::Closed, "The Claude session is closed")),
-                _ => return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::Busy, "Wait for the Claude turn to finish before rewinding")),
-            }
-        }
-        if self.shared.mapper.locked().fork_pending() {
-            return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::Busy, "The Claude recovery fork has no distinct destination session yet"));
-        }
-        let Some(selected) = source.get(binding.target).filter(|node| node.is_user_message()) else {
-            return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::NotFound, "The selected prompt is absent from the source session"));
-        };
-        if selected.text != text {
-            return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::InvalidArgument, "The selected prompt no longer matches the rewind draft"));
-        }
-        let Some(entry) = selected.str_attr(attr::ID).filter(|id| uuid::Uuid::parse_str(id).is_ok()) else {
-            return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::NotFound, "The rewind point lacks a native Claude message id"));
-        };
-        let Some(turn) = self.shared.mapper.locked().rewind_target(entry, binding.target, user_index) else {
-            return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::NotFound, "The native Claude rewind point is unavailable"));
+        let mut used_pdf_bytes = self.changes.lock().await;
+        let (turn, entry) = match self.rewind_target(binding, source, user_index, text) {
+            Ok(target) => target,
+            Err(error) => return RewindOutcome::Unchanged(error),
         };
         if user_index == 0 {
             let fork = match RecoveryFork::read(source) {
@@ -1707,21 +1694,19 @@ impl HarnessSession for ClaudeSession {
                 let error = omgui_util_api::error::err(Errc::Protocol, "Claude returned the source session ID when resetting the recovery fork");
                 return self.unknown_rewind(error).await;
             }
-            let receipt = RewindReceipt {
-                binding: binding.clone(), editor_text: text.to_owned(),
-                root_attrs: vec![
-                    (attr::NATIVE_ID.to_owned(), Some(id.clone())),
-                    (RESUME_AT_ATTR.to_owned(), None),
-                    (REWIND_RESET_ATTR.to_owned(), Some("true".to_owned())),
-                ],
+            let attrs = vec![
+                (attr::NATIVE_ID.to_owned(), Some(id.clone())),
+                (RESUME_AT_ATTR.to_owned(), None),
+                (REWIND_RESET_ATTR.to_owned(), Some("true".to_owned())),
+            ];
+            let receipt = match record_rewind(binding, text, attrs, record) {
+                Ok(receipt) => receipt,
+                Err(error) => return self.unknown_rewind(error).await,
             };
-            if let Err(error) = record(&receipt) {
-                return self.unknown_rewind(error).await;
-            }
             self.shared.rewind_apps(None);
             self.shared.mapped(|mapper| mapper.after_reset(id));
             self.shared.reset.locked().take();
-            state.pdf_bytes = 0;
+            *used_pdf_bytes = 0;
             return RewindOutcome::Confirmed(receipt);
         }
         let Some(earlier_user) = self.shared.mapper.locked().before_rewind(entry) else {
@@ -1740,13 +1725,11 @@ impl HarnessSession for ClaudeSession {
             return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::Rejected, "Claude declined the requested rewind"));
         }
         let cursor = self.shared.mapper.locked().rewind_cursor(turn, &earlier_user, response["precedingAssistantUuid"].as_str());
-        let receipt = RewindReceipt {
-            binding: binding.clone(), editor_text: text.to_owned(),
-            root_attrs: vec![(RESUME_AT_ATTR.to_owned(), Some(cursor.clone()))],
+        let attrs = vec![(RESUME_AT_ATTR.to_owned(), Some(cursor.clone()))];
+        let receipt = match record_rewind(binding, text, attrs, record) {
+            Ok(receipt) => receipt,
+            Err(error) => return self.unknown_rewind(error).await,
         };
-        if let Err(error) = record(&receipt) {
-            return self.unknown_rewind(error).await;
-        }
         self.shared.rewind_apps(Some(turn));
         self.shared.mapped(|mapper| mapper.after_rewind(turn, cursor));
         RewindOutcome::Confirmed(receipt)
@@ -1782,7 +1765,6 @@ impl HarnessSession for ClaudeSession {
     }
 
     async fn cancel_subagent(&self, id: &str) -> Result<bool> {
-        let mut changes = self.shared.state.subscribe();
         let execution = {
             let mapper = self.shared.mapper.locked();
             if mapper.subagent_status(id) != Some(JobStatus::Running) { return Ok(false) }
@@ -1790,23 +1772,15 @@ impl HarnessSession for ClaudeSession {
         };
         let stop = async {
             self.control("stop_task", json!({"task_id": id})).await?;
-            loop {
-                let (state, status) = {
-                    let mapper = self.shared.mapper.locked();
-                    if mapper.subagent_tool(id) != execution.as_deref() { return Ok(false) }
-                    (mapper.state(), mapper.subagent_status(id))
-                };
-                Errc::Closed.reject_if(state == SessionState::Closed,
-                    "Claude closed before confirming the task stop")?;
-                match status {
-                    Some(JobStatus::Cancelled) => return Ok(true),
-                    Some(JobStatus::Running) => {},
-                    _ => return Ok(false),
+            let closed = || omgui_util_api::error::err(Errc::Closed, "Claude closed before confirming the task stop");
+            self.shared.wait_for_mapper(|mapper| {
+                if mapper.subagent_tool(id) != execution.as_deref() { return Some(Ok(false)) }
+                if mapper.state() == SessionState::Closed { return Some(Err(closed())) }
+                match mapper.subagent_status(id) {
+                    Some(JobStatus::Running) => None,
+                    status => Some(Ok(status == Some(JobStatus::Cancelled))),
                 }
-                if changes.changed().await.is_err() {
-                    return fail(Errc::Closed, "Claude closed before confirming the task stop");
-                }
-            }
+            }).await.ok_or_else(closed)?
         };
         tokio::time::timeout(Duration::from_secs(2), stop).await
             .map_err(|_| omgui_util_api::error::err(Errc::Timeout, "Claude did not confirm the task stop within two seconds"))?

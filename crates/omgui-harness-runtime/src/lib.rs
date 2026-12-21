@@ -22,6 +22,19 @@ pub fn refuse_sandbox_launch(harness: &str, config: &SessionConfig) -> Result<()
     Ok(())
 }
 
+pub fn rewind_prompt<'a>(binding: &RewindBinding, source: &'a Dom, text: &str) -> Result<&'a omgui_core_api::Node> {
+    let selected = source.get(binding.target).filter(|node| node.is_user_message())
+        .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "The selected prompt is absent from the source session"))?;
+    Errc::InvalidArgument.reject_if(selected.text != text, "The selected prompt no longer matches the rewind draft")?;
+    Ok(selected)
+}
+
+pub fn record_rewind(binding: &RewindBinding, text: &str, root_attrs: Vec<(String, Option<String>)>, record: &RewindRecorder) -> Result<RewindReceipt> {
+    let receipt = RewindReceipt { binding: binding.clone(), editor_text: text.to_owned(), root_attrs };
+    record(&receipt)?;
+    Ok(receipt)
+}
+
 pub type CheckpointFork = Pin<Box<dyn Future<Output = Result<Box<dyn HarnessSession>>> + Send>>;
 pub type LaunchRewindFork = Box<dyn FnOnce(SessionConfig, Dom, Arc<dyn PatchSink>) -> CheckpointFork + Send>;
 type PrepareRewindFork = dyn Fn(&SessionConfig, &Dom) -> Result<PreparedRewindFork> + Send + Sync;

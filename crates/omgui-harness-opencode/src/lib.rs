@@ -25,7 +25,7 @@ use reqwest::{Method, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::{Value as Json, json};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -173,7 +173,7 @@ impl OpenCodeAdapter {
         }
         let state = watch::Sender::new(mapper.state());
         let mode = Mutex::new(config.mode.unwrap_or(SessionMode::Normal));
-        let inner = Arc::new(Inner { client, sink, mapper: Mutex::new(mapper), state, context: config.context, mode, failure: Mutex::default() });
+        let inner = Arc::new(Inner { client, sink, mapper: Mutex::new(mapper), state, context: config.context, mode, failure: OnceLock::new() });
         let worker = tokio::spawn(read_events(inner.clone(), events));
         Ok(Box::new(OpenCodeSession { inner, worker, owned: tokio::sync::Mutex::new(owned) }))
     }
@@ -347,7 +347,7 @@ struct Inner {
     state: watch::Sender<SessionState>,
     context: Option<String>,
     mode: Mutex<SessionMode>,
-    failure: Mutex<Option<String>>,
+    failure: OnceLock<String>,
 }
 
 impl Inner {
@@ -403,7 +403,7 @@ async fn read_events(inner: Arc<Inner>, mut events: Response) {
         }
         buf.drain(..=prior + end);
     };
-    *inner.failure.locked() = Some(reason);
+    let _ = inner.failure.set(reason);
     omgui_harness_runtime::publish_state(&inner.state, SessionState::Closed);
     if let Err(error) = inner.write(Mapper::cancel_turn) {
         tracing::warn!(%error, "could not settle the OpenCode journal after losing its event stream");
@@ -537,7 +537,7 @@ impl HarnessSession for OpenCodeSession {
         *self.inner.state.borrow()
     }
 
-    fn disconnect_reason(&self) -> Option<String> { self.inner.failure.locked().clone() }
+    fn disconnect_reason(&self) -> Option<String> { self.inner.failure.get().cloned() }
 
     fn state_changes(&self) -> Option<watch::Receiver<SessionState>> {
         Some(self.inner.state.subscribe())
