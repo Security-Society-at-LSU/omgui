@@ -13,11 +13,10 @@ use tokio_util::sync::CancellationToken;
 use serde::{Deserialize, Serialize};
 use omgui_net::NetdSlot;
 use omgui_bus_api::trust::{Action as SshAction, TlsVerifySigner};
-use crate::netd::Signer;
 
 use crate::audit::{Action, Audit, Outcome};
 use crate::hosts::{Host, HostRegistry, Limits, normalize, refused, split, within};
-use crate::netd::{Connector, ExecEnd, ExecOutput, FileAttributes, Session, Shell, WriteMode};
+use crate::netd::{Connections, ExecEnd, ExecOutput, FileAttributes, Session, Shell, Signer, WriteMode};
 use crate::prompts::{Approval, ApprovalRequest, PromptQueue};
 
 pub const SERVER_NAME: &str = "remote";
@@ -152,9 +151,12 @@ type PeerAuthority = Arc<dyn Fn(&str, &str, SshAction) -> bool + Send + Sync>;
 
 pub struct RemoteService {
     hosts: HostRegistry,
-    connector: Connector,
+    pub(super) config: RemoteServiceConfig,
+    pub(super) slot: NetdSlot,
+    pub(super) connections: Connections,
+    pub(super) signer: Signer,
     audit: Arc<Audit>,
-    prompts: Arc<PromptQueue>,
+    pub(super) prompts: Arc<PromptQueue>,
     grants: Mutex<HashMap<GrantKey, Arc<Host>>>,
     peer_authority: Mutex<Option<PeerAuthority>>,
 }
@@ -169,8 +171,10 @@ impl RemoteService {
     }
 
     fn connect(audit: Audit, prompts: Arc<PromptQueue>, config: RemoteServiceConfig, slot: NetdSlot, signer: Signer) -> Self {
-        let connector = Connector::new(config, &prompts, slot, signer);
-        Self { hosts: HostRegistry::default(), connector, audit: Arc::new(audit), prompts, grants: Mutex::default(), peer_authority: Mutex::default() }
+        Self {
+            hosts: HostRegistry::default(), config, slot, connections: Arc::default(), signer, audit: Arc::new(audit),
+            prompts, grants: Mutex::default(), peer_authority: Mutex::default(),
+        }
     }
 
     pub fn set_peer_authority(&self, check: impl Fn(&str, &str, SshAction) -> bool + Send + Sync + 'static) {
@@ -207,10 +211,6 @@ impl RemoteService {
 
     pub fn audit(&self) -> &Arc<Audit> {
         &self.audit
-    }
-
-    pub async fn disconnect(&self, host: &str) {
-        self.connector.disconnect(host).await;
     }
 
     pub fn end_session(&self, session_id: &str) {
@@ -296,7 +296,7 @@ impl RemoteService {
             r = async {
                 self.approve(session_id, &host, Action::Command, &args.command, detail).await?;
                 check_access(Some(&host))?;
-                self.connector.session(&host).await
+                self.session(&host).await
             } => r?,
             () = cancel.cancelled() => return Err(cancelled()),
         };
@@ -313,7 +313,7 @@ impl RemoteService {
         let result = async {
             let host = self.host(host)?;
             host.entry.check_action(Action::Terminal)?;
-            self.connector.session(&host).await?.open_shell(cols, rows).await
+            self.session(&host).await?.open_shell(cols, rows).await
         };
         self.audited(TERMINAL_SESSION, host, Action::Terminal, "login shell", result.await, |_| (Outcome::Ok, format!("{cols}x{rows}")))
     }
@@ -352,7 +352,7 @@ impl RemoteService {
         }
         let check_access = |approved: Option<&Arc<Host>>| self.check_peer_access(session_id, &host.name, action, Some(&requested), approved);
         check_access(None)?;
-        let sftp = self.connector.session(&host).await?;
+        let sftp = self.session(&host).await?;
         let prefixes = check_access(None)?;
         let path = real_target(&host, &sftp, &requested, matches!(op, FileOp::Write(_)), &prefixes, target).await?;
         let write = async |bytes: &[u8], detail: String| {

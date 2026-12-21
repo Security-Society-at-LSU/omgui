@@ -98,7 +98,7 @@ async fn probe(config: SandboxSettings) -> Arc<[ProviderRow]> {
 }
 
 fn load(lease: &Lease) -> Result<SandboxSettings> {
-    ConfigStore::in_dir(lease.data_dir()).load().map(|config| config.sandbox).operation("Read sandbox settings")
+    ConfigStore::in_dir(lease.data_dir()).load_shared().map(|config| config.sandbox.clone()).operation("Read sandbox settings")
 }
 
 fn desktop_status(ProviderStatus { kind, availability, detail }: ProviderStatus) -> ProviderRow {
@@ -336,9 +336,10 @@ impl Guard {
             let current = mode.as_deref().unwrap_or("its default mode");
             return deny(format!("sandbox workers need omp Full access; this session is in {current}"));
         }
-        let (tools, sandbox) = self.app.tool_settings(self.project.as_deref().unwrap_or_default())?;
-        denied.reject_if(sandbox != self.settings, "sandbox settings changed; reconnect the session to use them")?;
-        denied.reject_if(tools.disabled_tools.contains(TOOL), "sandbox_task is disabled for this project")?;
+        let saved = self.app.config().load_shared()?;
+        denied.reject_if(saved.sandbox != self.settings, "sandbox settings changed; reconnect the session to use them")?;
+        let tools = saved.projects.get(self.project.as_deref().unwrap_or_default());
+        denied.reject_if(tools.is_some_and(|tools| tools.disabled_tools.contains(TOOL)), "sandbox_task is disabled for this project")?;
         self.registered.get_or_init(|| self.board.follow(&self.app, &self.session, self.cancel.clone()));
         denied.reject_if(self.app.binding(&self.session).is_none_or(|current| !Arc::ptr_eq(&current, &running)),
             "the session closed or rebound before its sandbox started")
@@ -364,7 +365,7 @@ pub async fn contribute(app: &AppHandle, harness: &str, session: Option<&str>, c
     let Ok(cwd) = omgui_exec::paths::canonicalize(&resolved.cwd) else { return };
     if !cwd.is_dir() { return }
     resolved.cwd = cwd.clone();
-    let Ok((_, sandbox)) = app.tool_settings(resolved.project.as_deref().unwrap_or_default()) else { return };
+    let Ok(sandbox) = app.config().load_shared().map(|config| config.sandbox.clone()) else { return };
     let board = board(app.data_dir());
     let service = service(app, Arc::clone(&board), sandbox.clone());
     let ready: Vec<_> = service.probe().await.into_iter()

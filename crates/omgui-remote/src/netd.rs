@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -17,8 +17,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::hosts::{AgentSocket, Host};
-use crate::prompts::{HostKeyPrompt, PromptQueue};
-use crate::service::RemoteServiceConfig;
+use crate::prompts::HostKeyPrompt;
+use crate::service::RemoteService;
 
 pub fn host_name(hostname: &str, port: u16) -> String {
     if port == 22 {
@@ -43,44 +43,21 @@ struct Prompt {
     key: HostKeyPrompt,
 }
 
-type Connections = Mutex<HashMap<String, CancellationToken>>;
+pub(super) type Connections = Arc<Mutex<HashMap<String, CancellationToken>>>;
 
 pub(crate) enum Signer {
     Shared(Arc<dyn TlsVerifySigner>),
     Standalone(LazyLock<Result<Arc<dyn TlsVerifySigner>>>),
 }
 
-pub(crate) struct Connector {
-    config: RemoteServiceConfig,
-    prompts: Weak<PromptQueue>,
-    slot: NetdSlot,
-    connections: Arc<Connections>,
-    signer: Signer,
-}
-
-impl Connector {
-    pub(crate) fn new(
-        config: RemoteServiceConfig,
-        prompts: &Arc<PromptQueue>,
-        slot: NetdSlot,
-        signer: Signer,
-    ) -> Self {
-        Self {
-            config,
-            prompts: Arc::downgrade(prompts),
-            slot,
-            connections: Arc::default(),
-            signer,
-        }
-    }
-
+impl RemoteService {
     async fn client(&self) -> Result<Arc<NetdClient>> {
         let signer = match &self.signer {
             Signer::Shared(signer) => signer.clone(),
             Signer::Standalone(signer) => LazyLock::force(signer).clone()?,
         };
         let client = self.slot.get_or_spawn(signer).await?;
-        let prompts = self.prompts.clone();
+        let prompts = Arc::downgrade(&self.prompts);
         let connections = Arc::downgrade(&self.connections);
         client.register_handler(
             "ssh.host_key_prompt",
@@ -110,7 +87,7 @@ impl Connector {
         Ok(client)
     }
 
-    pub(crate) async fn disconnect(&self, host: &str) {
+    pub async fn disconnect(&self, host: &str) {
         if let Some(netd) = self.slot.current() {
             let _: Result<()> = netd.call("ssh.disconnect", &json!({"host": host})).await;
         }

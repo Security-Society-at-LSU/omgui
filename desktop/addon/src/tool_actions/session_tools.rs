@@ -42,7 +42,7 @@ impl ToolScope {
         Errc::PermissionDenied.reject_if(ctx.session_id != self.session,
             "These tools belong to a different session.")?;
         tokio::task::spawn_blocking(move || {
-            let (current, _) = self.app.tool_settings(self.project.as_deref().unwrap_or_default())?;
+            let current = self.app.config().load_shared()?.project_tools(self.project.as_deref().unwrap_or_default());
             let binding = self.app.binding(&self.session);
             let session_matches = self.app.library().live(&self.session).is_some_and(|live| live.writer.with_dom(|dom| {
                 dom.root().is_some_and(|root| {
@@ -79,16 +79,13 @@ pub async fn contribute(lease: &Lease, app: &AppHandle, harness: &str, capabilit
     if config.delegated_access.is_some() || harness == "opencode" || app.binding(&config.session_id).is_some() { return None; }
     if !capabilities.mcp_servers && !capabilities.host_tools { return None; }
 
-    let project = config.project.clone().unwrap_or_default();
     let runtime = lease.tools();
     let saved = blocking({
         let data_dir = lease.data_dir().to_owned();
-        move || ConfigStore::in_dir(&data_dir).load()
-            .map(|mut saved| (saved.projects.remove(&project).unwrap_or_default(), saved.remote_hosts))
-            .operation("Read project tool settings")
+        move || ConfigStore::in_dir(&data_dir).load_shared().operation("Read project tool settings")
     }).await;
-    let (settings, hosts) = match saved {
-        Ok(saved) => saved,
+    let mut saved = match saved {
+        Ok(saved) => Arc::unwrap_or_clone(saved),
         Err(error) => {
             runtime.clear_hosts();
             eprintln!("Not contributing tools: the project tool settings could not be read ({})", error.reason);
@@ -96,12 +93,13 @@ pub async fn contribute(lease: &Lease, app: &AppHandle, harness: &str, capabilit
         }
     };
 
+    let settings = saved.projects.remove(config.project.as_deref().unwrap_or_default()).unwrap_or_default();
     let service = runtime.remote_service(lease, lease.application()?).await
         .inspect_err(|error| eprintln!("Remote tools are unavailable: {}", error.reason)).ok();
     if service.is_some() {
         let runtime = runtime.clone();
         let data_dir = lease.data_dir().to_owned();
-        match blocking(move || Ok(runtime.refresh_hosts(&data_dir, &hosts, false))).await {
+        match blocking(move || Ok(runtime.refresh_hosts(&data_dir, &saved.remote_hosts, false))).await {
             Ok(warnings) => for warning in warnings { eprintln!("A Remote host is unavailable: {warning}") },
             Err(error) => eprintln!("Could not refresh Remote hosts: {}", error.reason),
         }
