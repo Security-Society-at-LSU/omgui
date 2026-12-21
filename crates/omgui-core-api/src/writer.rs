@@ -1,6 +1,5 @@
-use omgui_util_api::time::now_ms;
 use crate::{DecisionStatus, Draft, ElementKind, IntoAttrs, NodeId, PatchSink, TextUpdate, Value, attr, schema::TEXT};
-use omgui_util_api::error::Result;
+use omgui_util_api::{error::Result, time::now_ms};
 
 #[derive(Clone, Copy)]
 pub struct DomWriter<'a> {
@@ -11,20 +10,28 @@ pub struct DomWriter<'a> {
 macro_rules! node_edit {
     (writer name) => { &str };
     (draft name) => { impl Into<String> };
+    ($target:ident kind) => { ElementKind };
+    ($target:ident attrs) => { impl IntoAttrs };
     ($target:ident text) => { impl Into<String> };
     ($target:ident value) => { impl Into<Value> };
     ($method:ident($node:ident $(, $arg:ident)*) => $draft:expr) => {
+        node_edit!($method($node $(, $arg)*) -> (), drop => $draft);
+    };
+    ($method:ident($node:ident $(, $arg:ident)*) -> $result:ty $(, $map:ident)? => $draft:expr) => {
         impl Draft {
             pub fn $method($node: NodeId $(, $arg: node_edit!(draft $arg))*) -> Self { $draft }
         }
         impl DomWriter<'_> {
-            pub fn $method(&self, $node: NodeId $(, $arg: node_edit!(writer $arg))*) -> Result<()> {
-                self.commit(Draft::$method($node $(, $arg)*)).map(drop)
+            pub fn $method(&self, $node: NodeId $(, $arg: node_edit!(writer $arg))*) -> Result<$result> {
+                self.commit(Draft::$method($node $(, $arg)*))$(.map($map))?
             }
         }
     };
 }
 
+node_edit!(insert(parent, kind, attrs, text) -> NodeId => Draft::Insert {
+    parent, index: None, kind, attrs: attrs.into_attrs(), text: text.into(),
+});
 node_edit!(set(node, name, value) => Draft::Set { node, name: name.into(), value: Some(value.into()) });
 node_edit!(clear(node, name) => Draft::Set { node, name: name.into(), value: None });
 node_edit!(set_text(node, text) => Draft::set(node, TEXT, text.into()));
@@ -46,16 +53,6 @@ impl<'a> DomWriter<'a> {
 
     pub fn commit(&self, draft: Draft) -> Result<NodeId> {
         Ok(self.sink.commit_at(draft, self.now())?.node)
-    }
-
-    pub fn insert(
-        &self,
-        parent: NodeId,
-        kind: ElementKind,
-        attrs: impl IntoAttrs,
-        text: impl Into<String>,
-    ) -> Result<NodeId> {
-        self.commit(Draft::insert(parent, kind, attrs, text))
     }
 
     pub fn reconcile_text(&self, node: NodeId, update: TextUpdate<'_>) -> Result<()> {

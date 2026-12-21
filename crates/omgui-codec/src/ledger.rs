@@ -45,11 +45,11 @@ impl<K: Hash + Eq> TurnLedger<K> {
     pub fn from_dom(dom: &Dom) -> Self {
         let Some(root) = dom.root() else { return Self::new(omgui_core_api::DOCUMENT) };
         let latest = root.children.iter().rev().filter_map(|&id| dom.get(id)).find(|n| n.kind == E::Turn);
-        let turn = latest.filter(|n| n.is_open_turn()).map(|t| {
-            let waiting = dom.descendants(t.id).filter(|n| n.is_waiting_decision()).map(|n| n.id).collect();
-            OpenTurn { node: t.id, open: HashMap::new(), waiting }
-        });
-        Self { session: root.id, turn, closed: false }
+        let mut ledger = Self::new(root.id);
+        if let Some(turn) = latest.filter(|n| n.is_open_turn()) {
+            ledger.adopt(turn.id).waiting = dom.descendants(turn.id).filter(|n| n.is_waiting_decision()).map(|n| n.id).collect();
+        }
+        ledger
     }
 
     pub fn state(&self) -> SessionState {
@@ -79,14 +79,12 @@ impl<K: Hash + Eq> TurnLedger<K> {
         Ok(node)
     }
 
-    pub fn adopt(&mut self, node: NodeId) {
-        self.turn = Some(OpenTurn { node, open: HashMap::new(), waiting: Vec::new() });
+    pub fn adopt(&mut self, node: NodeId) -> &mut OpenTurn<K> {
+        self.turn.insert(OpenTurn { node, open: HashMap::new(), waiting: Vec::new() })
     }
 
-    pub fn open(&mut self, key: K, node: NodeId) {
-        if let Some(turn) = &mut self.turn {
-            turn.open.insert(key, node);
-        }
+    pub fn open(&mut self, key: K, node: NodeId) -> Option<NodeId> {
+        self.turn.as_mut()?.open.insert(key, node)
     }
 
     pub fn get(&self, key: &K) -> Option<NodeId> {

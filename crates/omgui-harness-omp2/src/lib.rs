@@ -105,7 +105,7 @@ async fn command(e: &Engine<Omp2Mapper>, cmd: Cmd) -> Result<Json> {
     let (method, params) = match cmd {
         Cmd::Interrupt => ("abort", json!({})),
         Cmd::Answer(decision, answer) => {
-            let reply = e.with(|m, w| m.answer(decision, &answer, w))?;
+            let reply = e.with(|m, w| m.answer(decision, answer, w))?;
             let frame = serde_json::to_value(&reply)?;
             match reply {
                 Reply::Approve { .. } => ("approve", frame),

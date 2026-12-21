@@ -1,6 +1,6 @@
-macro_rules! value_from {
-    ($ty:ty, |$input:ident| $value:expr) => {
-        impl From<$ty> for $crate::Value {
+macro_rules! impl_from {
+    ($ty:ty => $target:ty, |$input:ident| $value:expr) => {
+        impl From<$ty> for $target {
             fn from($input: $ty) -> Self { $value }
         }
     };
@@ -17,10 +17,7 @@ pub mod writer;
 
 pub use dom::{Dom, Node};
 pub use patch::{Attrs, Draft, Op, Patch};
-pub use schema::{
-    CallStatus, DecisionKind, DecisionStatus, ElementKind, JobKind, JobStatus, MessageKind, MessageStatus, Role,
-    SCHEMA_VERSION, SessionMode, SurfaceMode, SurfaceStatus, TodoState, TurnStatus, attr,
-};
+pub use schema::{ElementKind, SCHEMA_VERSION, attr, enums::*};
 pub use sink::{PatchSink, TextUpdate};
 pub use value::{IntoAttrs, Value, ValueType};
 
@@ -33,14 +30,6 @@ pub const DOCUMENT: NodeId = NodeId(0);
 
 impl std::fmt::Display for NodeId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.0) }
-}
-
-impl From<DecisionKind> for &'static str {
-    fn from(kind: DecisionKind) -> Self { kind.as_str() }
-}
-
-impl From<SurfaceMode> for &'static str {
-    fn from(mode: SurfaceMode) -> Self { mode.as_str() }
 }
 
 pub mod answer {

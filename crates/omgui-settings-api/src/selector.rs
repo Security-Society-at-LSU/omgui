@@ -6,9 +6,8 @@ pub fn invalid(field: &str, reason: impl fmt::Display) -> Error {
     err(Errc::InvalidArgument, format!("invalid value for {field}: {reason}"))
 }
 
-pub const EFFORTS: [&str; 6] = ["off", "minimal", "low", "medium", "high", "xhigh"];
-
 pub const THINKING_LEVELS: [&str; 9] = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto", "inherit"];
+pub const EFFORTS: [&str; 6] = *THINKING_LEVELS.first_chunk().unwrap();
 
 pub const BUILTIN_ROLES: [&str; 16] = [
     "default", "smol", "slow", "vision", "plan", "commit", "tiny", "memory", "task", "advisor", "widget",
@@ -20,6 +19,8 @@ pub fn validate_role_name(role: &str) -> Result<()> {
         .then_some(()).ok_or_else(|| invalid("role", format_args!("`{role}` must be letters, digits, `_` or `-`")))
 }
 
+fn whitespace_or_control(c: char) -> bool { c.is_whitespace() || c.is_control() }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selector {
     target: String,
@@ -28,7 +29,7 @@ pub struct Selector {
 
 impl Selector {
     pub fn parse_launch(text: &str) -> Result<Self> {
-        if text.len() > 256 || text.starts_with('-') || text.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        if text.len() > 256 || text.starts_with('-') || text.contains(whitespace_or_control) {
             return Err(invalid("selector", "must be at most 256 bytes, contain no whitespace or control characters, and not start with `-`"));
         }
         Self::parse(text)
@@ -36,20 +37,18 @@ impl Selector {
 
     pub fn parse(text: &str) -> Result<Self> {
         let text = text.trim();
-        let (body, thinking) = match text.rsplit_once(':') {
-            Some((body, level)) if THINKING_LEVELS.contains(&level) => (body, Some(level.to_owned())),
-            _ => (text, None),
-        };
+        let (body, thinking) = text.rsplit_once(':').filter(|(_, level)| THINKING_LEVELS.contains(level))
+            .map_or((text, None), |(body, level)| (body, Some(level)));
         if let Some(role) = body.strip_prefix('@') {
             validate_role_name(role)?;
-        } else if body.is_empty() || body.chars().any(|c| c.is_whitespace() || c.is_control() || c == ',') {
+        } else if body.is_empty() || body.contains(|c| whitespace_or_control(c) || c == ',') {
             return Err(invalid("selector", format_args!("`{body}` must be non-empty without spaces or commas")));
         }
-        Ok(Self { target: body.to_owned(), thinking })
+        Ok(Self { target: body.to_owned(), thinking: thinking.map(str::to_owned) })
     }
 
     pub fn role_name(&self) -> Option<&str> { self.target.strip_prefix('@') }
-    pub fn model_name(&self) -> Option<&str> { (!self.target.starts_with('@')).then_some(&self.target) }
+    pub fn model_name(&self) -> Option<&str> { self.role_name().is_none().then_some(&self.target) }
     pub fn thinking(&self) -> Option<&str> { self.thinking.as_deref() }
 
     pub fn validate(&self) -> Result<()> {

@@ -17,7 +17,7 @@ macro_rules! variants {
                 match self { Value::$variant($v) => Some($get), _ => None }
             })*
         }
-        $(value_from!($ty, |v| Value::$variant(v));)*
+        $(impl_from!($ty => Value, |v| Value::$variant(v));)*
     };
 }
 
@@ -36,10 +36,10 @@ impl Value {
     }
 }
 
-value_from!(&str, |s| Value::Str(s.to_owned()));
-value_from!(Vec<String>, |items| Value::List(items.into_iter().map(Value::Str).collect()));
-value_from!(u64, |n| Value::Int(i64::try_from(n).unwrap_or(i64::MAX)));
-value_from!(NodeId, |id| Value::from(id.0));
+impl_from!(&str => Value, |s| Value::Str(s.to_owned()));
+impl_from!(Vec<String> => Value, |items| Value::List(items.into_iter().map(Value::Str).collect()));
+impl_from!(u64 => Value, |n| Value::Int(i64::try_from(n).unwrap_or(i64::MAX)));
+impl_from!(NodeId => Value, |id| Value::from(id.0));
 
 pub trait IntoAttrs {
     fn into_attrs(self) -> Attrs;

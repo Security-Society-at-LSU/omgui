@@ -9,15 +9,11 @@ pub trait JournalPrompt {
 impl JournalPrompt for Prompt {
     fn journal_message(&self, turn: NodeId, attrs: impl IntoAttrs) -> Result<Draft> {
         let mut attrs = attrs.into_attrs();
-        if let Some(context) = &self.context {
-            attrs.insert(attr::APP_CONTEXT.into(), context.clone().into());
-        }
+        attrs.extend(self.context.clone().map(|text| (attr::APP_CONTEXT.to_owned(), text.into())));
         if !self.editor_files.is_empty() {
             attrs.insert(attr::EDITOR_FILES.into(), serde_json::to_string(&self.editor_files)?.into());
         }
-        if !self.sent_images.is_empty() {
-            attrs.insert(native_attr::SENT_IMAGES.into(), self.sent_images.clone().into());
-        }
+        attrs.extend((!self.sent_images.is_empty()).then(|| (native_attr::SENT_IMAGES.to_owned(), self.sent_images.clone().into())));
         Ok(Draft::insert(turn, ElementKind::Message, attrs, &self.text))
     }
 }

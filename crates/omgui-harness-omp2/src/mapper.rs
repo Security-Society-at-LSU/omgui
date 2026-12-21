@@ -182,9 +182,8 @@ impl Omp2Mapper {
     }
 
     fn running_turn(&mut self) -> Option<NodeId> {
-        let turn = self.turn?;
-        if self.ledger.turn().is_none() { self.ledger.adopt(turn); }
-        Some(turn)
+        if self.ledger.turn().is_none() { self.ledger.adopt(self.turn?); }
+        self.turn
     }
 
     fn frame(&mut self, w: &DomWriter, frame: Frame) -> Result<()> {
@@ -544,24 +543,23 @@ impl Omp2Mapper {
         snapshot.streams.into_iter().try_for_each(|s| self.open_stream(s.sid, (s.node, s.prop.0), Some(s.text)))
     }
 
-    pub fn answer(&mut self, decision: NodeId, answer: &Answer, w: &DomWriter) -> Result<Reply> {
+    pub fn answer(&mut self, decision: NodeId, mut answer: Answer, w: &DomWriter) -> Result<Reply> {
         let pending = self.decisions.remove(&decision).ok_or_else(|| err(Errc::NotFound, format!("unknown decision {decision}")))?;
-        let (reply, recorded) = match pending {
+        let reply = match pending {
             Pending::Approval { prompt_id, allow_session } => {
-                let (approved, scope, recorded) = match answer.values.first().map(String::as_str) {
-                    Some(answer::ALLOW_ONCE) => (true, "once", answer.values.clone()),
-                    Some(answer::ALLOW_SESSION) if allow_session => (true, "session", answer.values.clone()),
-                    Some(answer::ALLOW_SESSION) => (true, "once", vec![answer::ALLOW_ONCE.into()]),
-                    _ => (false, "once", answer.values.clone()),
-                };
-                (Reply::Approve { prompt_id, approved, scope, reason: answer.reason.clone() }, recorded)
+                let choice = answer.values.first().map(String::as_str);
+                let approved = matches!(choice, Some(answer::ALLOW_ONCE | answer::ALLOW_SESSION));
+                let session = choice == Some(answer::ALLOW_SESSION);
+                let scope = if session && allow_session { "session" } else { "once" };
+                if session && !allow_session { answer.values = vec![answer::ALLOW_ONCE.into()] }
+                Reply::Approve { prompt_id, approved, scope, reason: answer.reason.clone() }
             }
             Pending::Select { id, options } => {
                 let (values, typed): (Vec<String>, Vec<String>) = answer.values.iter().cloned().partition(|v| options.contains(v));
-                (Reply::ExtensionUiResponse { id, values, custom_input: (!typed.is_empty()).then(|| typed.join("\n")) }, answer.values.clone())
+                Reply::ExtensionUiResponse { id, values, custom_input: (!typed.is_empty()).then(|| typed.join("\n")) }
             }
         };
-        w.answer(decision, recorded, &answer.by, answer.reason.as_deref())?;
+        w.answer(decision, answer.values, &answer.by, answer.reason.as_deref())?;
         self.ledger.answered(decision);
         if self.decisions.is_empty() && let Some(turn) = self.turn {
             w.set(turn, attr::STATUS, TurnStatus::Running)?;

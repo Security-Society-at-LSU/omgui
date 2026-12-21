@@ -1,4 +1,4 @@
-use crate::{NodeId, schema::ElementKind, value::{IntoAttrs, Value}};
+use crate::{ElementKind, NodeId, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -26,10 +26,4 @@ pub enum Draft {
     Set { node: NodeId, name: String, value: Option<Value> },
     Append { node: NodeId, text: String },
     Remove { node: NodeId },
-}
-
-impl Draft {
-    pub fn insert(parent: NodeId, kind: ElementKind, attrs: impl IntoAttrs, text: impl Into<String>) -> Self {
-        Draft::Insert { parent, index: None, kind, attrs: attrs.into_attrs(), text: text.into() }
-    }
 }

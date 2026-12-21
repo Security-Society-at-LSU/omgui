@@ -1,4 +1,4 @@
-use crate::{Attrs, ElementKind, NodeId, Value, schema};
+use crate::{Attrs, DecisionKind, DecisionStatus, ElementKind, MessageKind, NodeId, Role, TurnStatus, Value, attr};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -20,25 +20,21 @@ impl Node {
     pub fn int_attr(&self, name: &str) -> Option<i64> { self.attr(name)?.as_int() }
     pub fn bool_attr(&self, name: &str) -> Option<bool> { self.attr(name)?.as_bool() }
 
-    pub fn is_waiting_decision(&self) -> bool {
-        self.kind == ElementKind::Decision && self.str_attr(schema::attr::STATUS) == Some(schema::DecisionStatus::Waiting.as_str())
+    fn has(&self, element: ElementKind, name: &str, value: impl Into<&'static str>) -> bool {
+        self.kind == element && self.str_attr(name) == Some(value.into())
     }
+
+    pub fn is_waiting_decision(&self) -> bool { self.has(ElementKind::Decision, attr::STATUS, DecisionStatus::Waiting) }
+    pub fn is_user_message(&self) -> bool { self.has(ElementKind::Message, attr::ROLE, Role::User) }
+    pub fn is_thinking(&self) -> bool { self.has(ElementKind::Message, attr::KIND, MessageKind::Thinking) }
 
     pub fn is_waiting_approval(&self) -> bool {
-        self.is_waiting_decision() && self.str_attr(schema::attr::KIND) == Some(crate::DecisionKind::Approval.into())
-    }
-
-    pub fn is_user_message(&self) -> bool {
-        self.kind == ElementKind::Message && self.str_attr(schema::attr::ROLE) == Some(schema::Role::User.as_str())
-    }
-
-    pub fn is_thinking(&self) -> bool {
-        self.kind == ElementKind::Message && self.str_attr(schema::attr::KIND) == Some(schema::MessageKind::Thinking.as_str())
+        self.is_waiting_decision() && self.str_attr(attr::KIND) == Some(DecisionKind::Approval.into())
     }
 
     pub fn is_open_turn(&self) -> bool {
         self.kind == ElementKind::Turn
-            && matches!(self.str_attr(schema::attr::STATUS).and_then(schema::TurnStatus::parse), Some(schema::TurnStatus::Running | schema::TurnStatus::Waiting))
+            && matches!(self.str_attr(attr::STATUS).and_then(TurnStatus::parse), Some(TurnStatus::Running | TurnStatus::Waiting))
     }
 }
 

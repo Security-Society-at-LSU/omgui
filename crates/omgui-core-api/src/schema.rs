@@ -21,16 +21,18 @@ macro_rules! schema {
             pub enum $enum_name { $(#[serde(rename = $text)] $variant),+ }
 
             omgui_util_api::str_enum!(@traits $enum_name { $($variant => $text),+ });
-            value_from!($enum_name, |v| Value::from(v.as_str()));
+            impl_from!($enum_name => &'static str, |v| v.as_str());
+            impl_from!($enum_name => Value, |v| Value::from(v.as_str()));
         )*
 
+        pub(crate) mod enums { pub use super::{$($enum_name),*}; }
         pub mod attr { $(pub const $attr: &str = $attr_name;)* }
 
         #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
         pub enum ElementKind { $($kind),* }
 
         omgui_util_api::str_enum!(@names ElementKind { $($kind => $tag),* });
-        value_from!(ElementKind, |v| Value::from(v.as_str()));
+        impl_from!(ElementKind => Value, |v| Value::from(v.as_str()));
         impl ElementKind {
             pub fn spec(self) -> &'static ElementSpec {
                 match self {$(

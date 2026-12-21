@@ -13,7 +13,7 @@ use omgui_settings_api::{OmpFiles, validation::{OmpFilesResolver, SettingsValida
 use omgui_settings_api::selector::{Catalog, ModelInfo, RoleAssignment, Selector};
 use omgui_util_api::{LockExt, ensure, error::{Errc, Error, Result, err, fail}};
 use tokio::sync::{OnceCell, mpsc::{self, UnboundedReceiver, UnboundedSender, unbounded_channel}};
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, timeout_at};
 
 pub const OMP: &str = "omp";
 const ACCOUNT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,26 +46,6 @@ pub struct SubscriptionAccount {
 
 impl std::fmt::Debug for SubscriptionAccount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("SubscriptionAccount(..)") }
-}
-
-pub async fn subscription_accounts(rpc: &dyn OmpRpc<Extra>, harnesses: &[Arc<Account>]) -> Vec<SubscriptionAccount> {
-    let native = join_all(harnesses.iter().map(|h| async move {
-        let SignInState::SignedIn { method: SignInMethod::Subscription, account } = timeout(ACCOUNT_LOOKUP_TIMEOUT, h.sign_in_state()).await.ok()? else { return None };
-        Some(SubscriptionAccount { provider: format!("native:{}", h.id()), service: format!("{} (native)", h.name()), account, credential_id: None })
-    }));
-    let omp = async {
-        let deadline = Instant::now() + ACCOUNT_LOOKUP_TIMEOUT;
-        let Ok(Ok(providers)) = timeout_at(deadline, rpc.get_login_providers()).await else { return Vec::new() };
-        join_all(providers.into_iter().filter(|p| p.authenticated).map(|p| async move {
-            let accounts = timeout_at(deadline, rpc.get_logout_accounts(&p.id)).await.ok().and_then(Result::ok).unwrap_or_default();
-            accounts.into_iter().filter(move |a| a.provider == p.id && a.kind == "oauth").map(move |a| SubscriptionAccount {
-                provider: a.provider, service: p.name.clone(), credential_id: Some(a.credential_id),
-                account: (!a.label.trim().is_empty()).then_some(a.label),
-            })
-        })).await
-    };
-    let (omp, native) = tokio::join!(omp, native);
-    omp.into_iter().flatten().chain(native.into_iter().flatten()).collect()
 }
 
 pub struct SettingsLoad {
@@ -193,7 +173,23 @@ impl Backend {
     }
 
     pub async fn subscription_accounts(&self) -> Vec<SubscriptionAccount> {
-        subscription_accounts(self.0.parts.rpc.as_ref(), &self.0.parts.harnesses).await
+        let deadline = Instant::now() + ACCOUNT_LOOKUP_TIMEOUT;
+        let native = join_all(self.0.parts.harnesses.iter().map(|h| async move {
+            let SignInState::SignedIn { method: SignInMethod::Subscription, account } = timeout_at(deadline, h.sign_in_state()).await.ok()? else { return None };
+            Some(SubscriptionAccount { provider: format!("native:{}", h.id()), service: format!("{} (native)", h.name()), account, credential_id: None })
+        }));
+        let omp = async {
+            let Ok(Ok(providers)) = timeout_at(deadline, self.0.parts.rpc.get_login_providers()).await else { return Vec::new() };
+            join_all(providers.into_iter().filter(|p| p.authenticated).map(|p| async move {
+                let accounts = timeout_at(deadline, self.0.parts.rpc.get_logout_accounts(&p.id)).await.ok().and_then(Result::ok).unwrap_or_default();
+                accounts.into_iter().filter(move |a| a.provider == p.id && a.kind == "oauth").map(move |a| SubscriptionAccount {
+                    provider: a.provider, service: p.name.clone(), credential_id: Some(a.credential_id),
+                    account: (!a.label.trim().is_empty()).then_some(a.label),
+                })
+            })).await
+        };
+        let (omp, native) = tokio::join!(omp, native);
+        omp.into_iter().flatten().chain(native.into_iter().flatten()).collect()
     }
 
     async fn add_api_keys(&self, entries: &mut Vec<ProviderEntry>) {
@@ -320,12 +316,12 @@ impl Backend {
     async fn validate_catalog(&self, files: &OmpFiles, force: bool, retry_rejected: bool) -> Result<()> {
         let mut current = self.0.catalog_stamp.lock().await;
         let stamp = SettingsStamp::of(files);
-        let previous = current.as_ref().filter(|(_, result)| !force && (!retry_rejected || result.is_ok()));
-        if let Some((old, result)) = previous && *old == stamp { return result.clone(); }
-        let valid = matches!(previous, Some((old, Ok(()))) if old.models == stamp.models);
-        let result = if stamp.models.is_some() && !valid {
-            ModelsYml::load(&files.models())?.validate(self.0.parts.validator.as_ref()).await
-        } else { Ok(()) };
+        let result = match current.as_ref().filter(|_| !force) {
+            Some((old, result)) if *old == stamp && (!retry_rejected || result.is_ok()) => return result.clone(),
+            Some((old, Ok(()))) if old.models == stamp.models => Ok(()),
+            _ if stamp.models.is_some() => ModelsYml::load(&files.models())?.validate(self.0.parts.validator.as_ref()).await,
+            _ => Ok(()),
+        };
         if result.is_ok() { self.0.parts.rpc.invalidate_catalog().await; }
         if let Err(e) = &result && e.code != Errc::Rejected { return result; }
         *current = Some((stamp, result.clone()));
@@ -369,8 +365,7 @@ impl Backend {
         let edited = settings::apply_settings(&mut config, &mut models, &loaded.settings, &settings)?;
         let mut errors = Vec::new();
         let harness_edits: Vec<_> = settings.harnesses.iter().filter_map(|after| {
-            let before = loaded.settings.harnesses.iter().find(|b| b.harness == after.harness)?;
-            if before == after { return None; }
+            let before = loaded.settings.harnesses.iter().find(|b| b.harness == after.harness).filter(|&b| b != after)?;
             let harness = self.harness(&after.harness).ok()?;
             let message = if after.model.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 format!("model `{}` must have no spaces", after.model)
@@ -429,10 +424,7 @@ fn catalog(available: &[RpcModel], config: &OmpConfig, names: &HashMap<String, S
     let lookup: HashMap<_, _> = ids.chain(qualified).collect();
     let mut resolved = HashMap::new();
     for _depth in 0..=4 {
-        let resolve = |s: &Selector| match s.role_name() {
-            Some(role) => resolved.get(role),
-            None => lookup.get(s.model_name()?),
-        };
+        let resolve = |s: &Selector| s.role_name().map_or_else(|| lookup.get(s.model_name()?), |role| resolved.get(role));
         resolved = assignments.iter().filter_map(|a| Some((a.role.as_str(), *a.candidates.iter().find_map(resolve)?))).collect();
     }
     let roles = assignments.iter().filter_map(|a| resolved.get(a.role.as_str()).map(|&selector| RoleAssignment { role: a.role.clone(), selector: selector.clone() })).collect();
