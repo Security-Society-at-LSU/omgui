@@ -87,8 +87,7 @@ pub struct ReviewWindow {
     step: Option<NodeId>,
     reconsider: bool,
     last_card: NodeId,
-    ready: BTreeMap<NodeId, u64>,
-    withdrawn: BTreeMap<NodeId, u64>,
+    ranks: BTreeMap<NodeId, u64>,
     candidates: BTreeMap<Rank, u64>,
     interval_start: u64,
     yielded: Option<Rank>,
@@ -101,7 +100,7 @@ impl ReviewWindow {
             .filter(|node| is_app_plan(dom, node.id)).map(|node| node.id).fold(recorded_review(dom), NodeId::max);
         let mut window = Self {
             step: None, reconsider: false, last_card,
-            ready: BTreeMap::new(), withdrawn: BTreeMap::new(), candidates: BTreeMap::new(),
+            ranks: BTreeMap::new(), candidates: BTreeMap::new(),
             interval_start: 0, yielded: None, usable: OnceCell::new(),
         };
         if let Some(root) = dom.root().filter(|root| root.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str())) {
@@ -122,7 +121,7 @@ impl ReviewWindow {
     }
 
     fn offer(&mut self, turn: NodeId, seq: u64, since: u64) {
-        let rank = *self.ready.entry(turn).or_insert(seq);
+        let rank = *self.ranks.entry(turn).or_insert(seq);
         if self.includes(turn) { self.candidates.entry((rank, Reverse(turn))).or_insert(since); }
     }
 
@@ -132,14 +131,16 @@ impl ReviewWindow {
         match (self.step, next) {
             (_, None) => self.candidates.clear(),
             (Some(old), Some(new)) if old < new => {
-                for (&turn, &seq) in self.ready.range((Excluded(old), Excluded(new))) {
+                for (&turn, &seq) in self.ranks.range((Excluded(old), Excluded(new))) {
                     self.candidates.remove(&(seq, Reverse(turn)));
                 }
             }
             (old, Some(new)) => {
                 let since = self.interval_start.min(dom.seq());
-                for (&turn, &seq) in self.ready.range((Excluded(new), old.map_or(Unbounded, Excluded))) {
-                    self.candidates.insert((seq, Reverse(turn)), since);
+                for (&turn, &seq) in self.ranks.range((Excluded(new), old.map_or(Unbounded, Excluded))) {
+                    if dom.get(turn).is_some_and(done_turn) {
+                        self.candidates.insert((seq, Reverse(turn)), since);
+                    }
                 }
                 self.reconsider = !self.candidates.is_empty();
             }
@@ -147,42 +148,35 @@ impl ReviewWindow {
         self.step = next;
     }
 
-    fn update_turn(&mut self, turn: &Node, patch: &Patch) {
-        if turn.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str()) {
-            if let Some(seq) = self.withdrawn.remove(&turn.id) {
-                self.offer(turn.id, seq, self.interval_start);
-            }
-        } else if let Some(seq) = self.ready.remove(&turn.id) {
-            self.candidates.remove(&(seq, Reverse(turn.id)));
-            self.withdrawn.insert(turn.id, seq);
-        }
-        if matches!(&patch.op, Op::Set { value: Some(Value::Str(status)), .. } if status == TurnStatus::Done.as_str()) {
-            self.interval_start = patch.seq.saturating_add(1);
-        }
-    }
-
     fn observe_patch(&mut self, dom: &Dom, patch: &Patch) {
+        let id = patch.node;
         let status = match &patch.op {
             Op::Remove => {
-                self.withdrawn.remove(&patch.node);
-                if let Some(seq) = self.ready.remove(&patch.node) {
-                    self.candidates.remove(&(seq, Reverse(patch.node)));
-                }
+                if let Some(seq) = self.ranks.remove(&id) { self.candidates.remove(&(seq, Reverse(id))); }
                 return;
             }
             Op::Set { name, .. } => name == attr::STATUS,
-            Op::Insert { kind: ElementKind::Decision, .. } => false,
+            Op::Insert { kind: ElementKind::Decision, .. } => true,
             _ => return,
         };
-        let Some(node) = dom.get(patch.node) else { return };
-        if node.kind == ElementKind::Turn && status { self.update_turn(node, patch); }
-        if node.kind != ElementKind::Decision { return; }
-        if (status || matches!(patch.op, Op::Insert { .. })) && node.is_waiting_approval() {
-            self.interval_start = patch.seq.saturating_add(1);
+        let Some(node) = dom.get(id) else { return };
+        if node.kind == ElementKind::Decision {
+            if id > self.last_card && is_app_plan(dom, id) { self.last_card = id; }
+            if !status || !node.is_waiting_approval() { return; }
+        } else if node.kind == ElementKind::Turn && status {
+            if let Some(&seq) = self.ranks.get(&id) {
+                let rank = (seq, Reverse(id));
+                if done_turn(node) && self.includes(id) {
+                    self.candidates.entry(rank).or_insert(self.interval_start);
+                } else {
+                    self.candidates.remove(&rank);
+                }
+            }
+            if !matches!(&patch.op, Op::Set { value: Some(Value::Str(status)), .. } if status == TurnStatus::Done.as_str()) { return; }
+        } else {
+            return;
         }
-        if patch.node > self.last_card && is_app_plan(dom, patch.node) {
-            self.last_card = patch.node;
-        }
+        self.interval_start = patch.seq.saturating_add(1);
     }
 
     fn update_membership(&mut self, dom: &Dom, patches: &[Patch], events: &[(u64, NodeId)]) {
@@ -201,8 +195,7 @@ impl ReviewWindow {
             self.last_card = self.last_card.max(recorded_review(dom));
         }
         if self.last_card != previous {
-            self.ready.retain(|turn, _| *turn > self.last_card);
-            self.withdrawn.retain(|turn, _| *turn > self.last_card);
+            self.ranks.retain(|turn, _| *turn > self.last_card);
             self.candidates.retain(|&(_, Reverse(turn)), _| turn > self.last_card);
         } else if patches.iter().any(|patch| patch.node == self.last_card)
             && !dom.get(self.last_card).is_some_and(Node::is_waiting_decision)
@@ -217,8 +210,7 @@ impl ReviewWindow {
         self.update_membership(dom, patches, events);
         if dom.root().is_none_or(|root| root.str_attr(attr::MODE) != Some(SessionMode::Plan.as_str())) {
             self.interval_start = dom.seq().saturating_add(1);
-            self.ready.clear();
-            self.withdrawn.clear();
+            self.ranks.clear();
             self.yielded = None;
             self.candidates.clear();
             self.step = None;
@@ -270,7 +262,7 @@ impl ReviewOrder {
 
     pub fn contains(&self, turn: NodeId) -> bool {
         let window = self.0.locked();
-        window.includes(turn) && window.ready.contains_key(&turn)
+        window.ranks.get(&turn).is_some_and(|&seq| window.candidates.contains_key(&(seq, Reverse(turn))))
     }
 
     pub fn opportunity(&self, dom: &Dom, through: u64) -> Option<ReviewWait> {

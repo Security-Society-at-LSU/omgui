@@ -5,7 +5,7 @@ use omgui_base_api::Summarize;
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
 use omgui_harness_api::{Answer, Capabilities, Feature, Prompt, SessionState, unsupported};
 use omgui_core_api::{Dom, Draft, ElementKind as K, PatchSink, SessionMode, Value, attr};
-use omgui_core_api::NodeId;
+use omgui_core_api::{NodeId, writer::DomWriter};
 use omgui_session::hooks::{self, Advisor, TurnHooks};
 use omgui_session::library::{Library, Live};
 use omgui_harness_api::{OMP_REWIND_TODOS_ATTR, RewindBinding, RewindReceipt};
@@ -26,12 +26,18 @@ fn session_root(id: impl Into<String>, harness: &str, node: &str, created: i64) 
 
 struct Echo(Arc<dyn PatchSink>, NodeId, Arc<Mutex<Vec<SessionMode>>>);
 
+fn user_turn(writer: DomWriter<'_>, root: NodeId, text: &str) -> Result<NodeId> {
+    let turn = writer.insert(root, K::Turn, [(attr::STATUS, "done")], "")?;
+    writer.insert(turn, K::Message, [(attr::ROLE, "user")], text)?;
+    Ok(turn)
+}
+
 #[async_trait]
 impl HarnessSession for Echo {
     async fn send(&self, prompt: Prompt) -> Result<()> {
-        let turn = self.0.commit(Draft::insert(self.1, K::Turn, [(attr::STATUS, Value::from("done"))], ""))?.node;
-        self.0.commit(Draft::insert(turn, K::Message, [(attr::ROLE, Value::from("user"))], prompt.text.as_str()))?;
-        self.0.commit(Draft::insert(turn, K::Message, [(attr::ROLE, Value::from("assistant"))], format!("echo {}", prompt.text)))?;
+        let writer = DomWriter::new(self.0.as_ref());
+        let turn = user_turn(writer, self.1, &prompt.text)?;
+        writer.insert(turn, K::Message, [(attr::ROLE, "assistant")], format!("echo {}", prompt.text))?;
         Ok(())
     }
     async fn interrupt(&self) -> Result<()> { Ok(()) }
@@ -75,10 +81,8 @@ impl Adapter for EchoAdapter {
     fn import(&self, native: &Path, sink: &dyn PatchSink) -> Result<()> {
         let text = std::fs::read_to_string(native)?;
         let root = sink.commit_at(session_root("native-7", "echo", "", 5), 5)?.node;
-        for line in text.lines() {
-            let turn = sink.commit_at(Draft::insert(root, K::Turn, [(attr::STATUS, Value::from("done"))], ""), 6)?.node;
-            sink.commit_at(Draft::insert(turn, K::Message, [(attr::ROLE, Value::from("user"))], line), 6)?;
-        }
+        let writer = DomWriter::new(sink).at(6);
+        for line in text.lines() { user_turn(writer, root, line)?; }
         Ok(())
     }
     fn export(&self, dom: &Dom, out: &Path) -> Result<()> {

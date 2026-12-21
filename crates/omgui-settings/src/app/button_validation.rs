@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Component, Path};
 
 use super::{ActionKind, Button, ParamType, Profile, TileDef};
@@ -86,15 +87,16 @@ pub fn validate_tile(tile: &TileDef) -> std::result::Result<(), String> {
     Ok(())
 }
 
-fn retain_distinct<T>(
-    items: &mut Vec<T>, label: &str, check: impl Fn(&T) -> (&str, Result<(), String>), reasons: &mut Vec<String>,
-) -> std::collections::HashSet<String> {
-    let mut seen = std::collections::HashSet::new();
+fn retain_controls<T>(
+    items: &mut Vec<T>, label: &str, distinct: bool, reasons: &mut Vec<String>,
+    check: impl Fn(&T) -> (&str, Result<(), String>),
+) -> HashSet<String> {
+    let mut seen = HashSet::new();
     items.retain(|item| {
         let (id, result) = check(item);
         let reason = match result {
             Err(reason) => reason,
-            Ok(()) if !seen.insert(id.to_owned()) => "duplicate id".into(),
+            Ok(()) if distinct && !seen.insert(id.to_owned()) => "duplicate id".into(),
             Ok(()) => return true,
         };
         reasons.push(format!("{label} `{id}` skipped: {reason}"));
@@ -103,29 +105,31 @@ fn retain_distinct<T>(
     seen
 }
 
+pub(super) fn retain_buttons(buttons: &mut Vec<Button>, distinct: bool, reasons: &mut Vec<String>) -> HashSet<String> {
+    retain_controls(buttons, "Button", distinct, reasons, |button| (&button.id, validate_button(button)))
+}
+
 pub(super) fn retain_valid_tiles(tiles: &mut Vec<TileDef>, reasons: &mut Vec<String>) {
-    retain_distinct(tiles, "Tile", |tile| (&tile.id, validate_tile(tile)), reasons);
+    retain_controls(tiles, "Tile", true, reasons, |tile| (&tile.id, validate_tile(tile)));
 }
 
 impl Profile {
     pub fn validate_controls(&mut self) -> Vec<String> {
         let mut reasons = Vec::new();
-        let valid = retain_distinct(&mut self.buttons, "Button", |button| (&button.id, validate_button(button)), &mut reasons);
-        let mut seen_bars = std::collections::HashSet::new();
+        let valid = retain_buttons(&mut self.buttons, true, &mut reasons);
+        let mut seen = HashSet::new();
         self.bars.retain(|bar| {
-            if !valid_control_id(&bar.id) {
-                reasons.push(format!("Bar `{}` skipped: invalid id, must match [a-z0-9-]+", bar.id));
-                return false;
-            }
-            if !seen_bars.insert(bar.id.clone()) {
-                reasons.push(format!("Bar `{}` skipped: duplicate id", bar.id));
-                return false;
-            }
-            if let Some(missing) = bar.buttons.iter().find(|id| !valid.contains(id.as_str())) {
-                reasons.push(format!("Bar `{}` skipped: references missing button `{missing}`", bar.id));
-                return false;
-            }
-            true
+            let reason = if !valid_control_id(&bar.id) {
+                "invalid id, must match [a-z0-9-]+".to_owned()
+            } else if !seen.insert(bar.id.clone()) {
+                "duplicate id".to_owned()
+            } else if let Some(missing) = bar.buttons.iter().find(|id| !valid.contains(id.as_str())) {
+                format!("references missing button `{missing}`")
+            } else {
+                return true;
+            };
+            reasons.push(format!("Bar `{}` skipped: {reason}", bar.id));
+            false
         });
         retain_valid_tiles(&mut self.tiles, &mut reasons);
         reasons

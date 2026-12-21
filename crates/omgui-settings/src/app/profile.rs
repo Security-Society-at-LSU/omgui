@@ -186,18 +186,17 @@ impl ProfileStore {
         }
     }
 
+    fn entries(&self) -> impl Iterator<Item = (String, std::fs::DirEntry)> {
+        std::fs::read_dir(&self.root).into_iter().flatten().flatten()
+            .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry)))
+    }
+
     pub fn list(&self) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        let Ok(entries) = std::fs::read_dir(&self.root) else { return out };
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(slug) = file_name.to_str() else { continue };
-            if !valid_slug(slug) || !entry.path().is_dir() {
-                continue;
-            }
-            let name = self.load(slug).map_or_else(|_| slug.to_owned(), |p| p.name);
-            out.push((slug.to_owned(), name));
-        }
+        let mut out: Vec<_> = self.entries().filter(|(slug, entry)| valid_slug(slug) && entry.path().is_dir())
+            .map(|(slug, _)| {
+                let name = self.load(&slug).map_or_else(|_| slug.clone(), |profile| profile.name);
+                (slug, name)
+            }).collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
     }
@@ -231,10 +230,7 @@ impl ProfileStore {
                     Err(reason) => { warnings.push(format!("Button skipped: {reason}")); None }
                 }).collect()
         };
-        buttons.retain(|button| match super::validate_button(button) {
-            Ok(()) => true,
-            Err(reason) => { warnings.push(format!("Button `{}` skipped: {reason}", button.id)); false }
-        });
+        super::button_validation::retain_buttons(&mut buttons, false, &mut warnings);
         let bars = decode_controls::<Bar>(&mut doc, "bars", "Bar", &mut warnings)?;
         let mut tiles = decode_controls::<TileDef>(&mut doc, "tiles", "Tile", &mut warnings)?;
         super::button_validation::retain_valid_tiles(&mut tiles, &mut warnings);
@@ -367,10 +363,7 @@ impl ProfileStore {
     fn themes_dir(&self) -> PathBuf { self.root.parent().unwrap_or(Path::new("")).join("themes") }
 
     fn free_slug(&self, base: String) -> String {
-        let taken: HashSet<String> = match std::fs::read_dir(&self.root) {
-            Ok(entries) => entries.flatten().filter_map(|e| e.file_name().to_str().map(|n| n.to_ascii_lowercase())).collect(),
-            Err(_) => HashSet::new(),
-        };
+        let taken: HashSet<_> = self.entries().map(|(slug, _)| slug.to_ascii_lowercase()).collect();
         available_name(base, |slug| {
             !matches!(slug, "new" | "import" | "export" | "preview-chat-first") && valid_slug(slug) && !taken.contains(slug)
         })
@@ -388,12 +381,10 @@ fn decode_controls<T: serde::de::DeserializeOwned>(
     label: &str,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<T>> {
-    let Some(value) = doc.remove(key) else {
-        return Ok(Vec::new());
-    };
-    let entries = match value {
-        Value::Array(entries) => entries,
-        value => return Err(invalid(key, format!("must be an array, found {value}"))),
+    let entries = match doc.remove(key) {
+        None => return Ok(Vec::new()),
+        Some(Value::Array(entries)) => entries,
+        Some(value) => return Err(invalid(key, format!("must be an array, found {value}"))),
     };
     let mut kept = Vec::with_capacity(entries.len());
     for (index, entry) in entries.into_iter().enumerate() {

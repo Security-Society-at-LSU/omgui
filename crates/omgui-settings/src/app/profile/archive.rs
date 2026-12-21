@@ -432,6 +432,7 @@ pub(super) fn import(store: &ProfileStore, src: &Path) -> Result<(String, Vec<St
 
     let mut notices = Vec::new();
     let mut seen = HashSet::new();
+    let oversized = || omgui_util_api::error::err(Errc::Rejected, format!("the uncompressed archive exceeds the {} MiB limit", MAX_BYTES / (1024 * 1024)));
     let mut advertised = 0u64;
     let mut remaining = MAX_BYTES;
     let mut contents = Contents::default();
@@ -449,9 +450,7 @@ pub(super) fn import(store: &ProfileStore, src: &Path) -> Result<(String, Vec<St
             return Err(invalid("archive", format!("entry `{name}` is a symlink; symlinks are not imported")));
         }
         advertised = advertised.checked_add(entry.size()).ok_or_else(|| invalid("archive", "total size overflows"))?;
-        if advertised > MAX_BYTES {
-            return fail(Errc::Rejected, format!("the uncompressed archive exceeds the {} MiB limit", MAX_BYTES / (1024 * 1024)));
-        }
+        if advertised > MAX_BYTES { return Err(oversized()); }
         let rel = entry_rel(&name)?;
         let known_dir = rel.is_none() && matches!(name.split('/').next(), Some("scripts" | "fonts" | "themes"));
         let destination = rel.and_then(|path| contents.destination(path));
@@ -461,10 +460,7 @@ pub(super) fn import(store: &ProfileStore, src: &Path) -> Result<(String, Vec<St
             Some(bytes) => reader.read_to_end(bytes).map(|n| n as u64),
             None => io::copy(&mut reader, &mut io::sink()),
         }.map_err(|e| omgui_util_api::error::err(Errc::Io, format!("can't read archive entry `{name}`: {e}")))?;
-        if n > remaining {
-            return fail(Errc::Rejected, format!("the uncompressed archive exceeds the {} MiB limit", MAX_BYTES / (1024 * 1024)));
-        }
-        remaining -= n;
+        remaining = remaining.checked_sub(n).ok_or_else(oversized)?;
         if notice {
             notices.push(format!("Ignored archive entry `{name}`"));
         }

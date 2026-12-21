@@ -117,20 +117,24 @@ impl Library {
 
     pub fn stage(&self, id: &str) -> Result<Creating> {
         let staged = self.store.stage(id)?;
-        let writer = Arc::new(self.writer(id, Arc::clone(staged.journal()), Dom::new()));
+        let writer = Arc::new(self.writer(id.into(), Arc::clone(staged.journal()), Dom::new()));
         Ok(Creating { staged, reviews: crate::plan::ReviewOrder::track(&writer), writer })
     }
 
     pub fn publish(&self, Creating { staged, writer, reviews }: Creating) -> Result<Arc<SessionWriter>> {
-        let id = writer.session();
-        let mut live = self.live.locked();
-        if live.contains_key(id.as_str()) {
+        self.register(writer.session().clone(), |_| {
+            let journal = staged.publish()?;
+            Ok(Live { writer, journal, reviews, rewind: Arc::default() })
+        }).map(|live| live.writer)
+    }
+
+    fn register(&self, id: SessionId, start: impl FnOnce(SessionId) -> Result<Live>) -> Result<Live> {
+        let mut entries = self.live.locked();
+        let std::collections::btree_map::Entry::Vacant(slot) = entries.entry(id.clone()) else {
             return fail(Errc::AlreadyExists, format!("session {id} is already open"));
-        }
-        let journal = staged.publish()?;
-        let session = Live { writer: writer.clone(), journal, reviews, rewind: Arc::default() };
-        live.insert(id.clone(), Entry { live: session, closing: false });
-        Ok(writer)
+        };
+        let live = start(id)?;
+        Ok(slot.insert(Entry { live, closing: false }).live.clone())
     }
 
     pub fn open(&self, id: &str) -> Result<Live> {
@@ -170,21 +174,17 @@ impl Library {
     }
 
     fn attach(&self, id: &str, journal: Journal, dom: Dom) -> Result<Live> {
-        let journal = Arc::new(journal);
-        let mut live = self.live.locked();
-        if live.contains_key(id) {
-            return fail(Errc::AlreadyExists, format!("session {id} is already open"));
-        }
-        let writer = Arc::new(self.writer(id, Arc::clone(&journal), dom));
-        let reviews = crate::plan::ReviewOrder::track(&writer);
-        let session = Live { writer, journal, reviews, rewind: Arc::default() };
-        live.insert(session.writer.session().clone(), Entry { live: session.clone(), closing: false });
-        Ok(session)
+        self.register(id.into(), |id| {
+            let journal = Arc::new(journal);
+            let writer = Arc::new(self.writer(id, Arc::clone(&journal), dom));
+            let reviews = crate::plan::ReviewOrder::track(&writer);
+            Ok(Live { writer, journal, reviews, rewind: Arc::default() })
+        })
     }
 
-    fn writer(&self, id: &str, journal: Arc<Journal>, dom: Dom) -> SessionWriter {
+    fn writer(&self, session: SessionId, journal: Arc<Journal>, dom: Dom) -> SessionWriter {
         SessionWriter::new(WriterConfig {
-            session: id.into(),
+            session,
             owner: self.local,
             local: self.local,
             dom,
@@ -205,7 +205,7 @@ impl Library {
             }
             Err(error) => return Err(error),
         };
-        let writer = self.writer(id, Arc::clone(&journal), journal.load()?);
+        let writer = self.writer(id.into(), Arc::clone(&journal), journal.load()?);
         edit(&writer)?;
         journal.close()
     }
@@ -221,18 +221,16 @@ impl Library {
     pub fn activity_timeline(&self, id: &str, after: Option<u64>) -> Result<TimelineUpdate> {
         let read_live = |live: Live| live.writer.with_dom(|dom| -> Result<_> {
             let current = dom.seq();
-            match after {
-                Some(after) if after == current => Ok(activity_timeline::delta(dom, [])),
-                Some(after) if after < current && current - after <= MAX_ACTIVITY_DELTA => {
-                    let changes = live.journal.patches(after + 1)?
-                        .take((current - after) as usize)
-                        .map(|patch| patch.map(|patch| Change::from_patch(&patch)))
-                        .collect::<Result<Vec<_>>>()?;
-                    if changes.len() as u64 == current - after { Ok(activity_timeline::delta(dom, changes)) }
-                    else { Ok(activity_timeline::snapshot(dom)) }
-                }
-                _ => Ok(activity_timeline::snapshot(dom)),
+            if after == Some(current) { return Ok(activity_timeline::delta(dom, [])); }
+            if let Some(after) = after && after < current && current - after <= MAX_ACTIVITY_DELTA {
+                let count = current - after;
+                let changes = live.journal.patches(after + 1)?
+                    .take(count as usize)
+                    .map(|patch| patch.map(|patch| Change::from_patch(&patch)))
+                    .collect::<Result<Vec<_>>>()?;
+                if changes.len() as u64 == count { return Ok(activity_timeline::delta(dom, changes)); }
             }
+            Ok(activity_timeline::snapshot(dom))
         });
         if let Some(live) = self.live_for_read(id) {
             match read_live(live) {
@@ -351,10 +349,6 @@ impl Library {
         Ok(Arc::new(self.store.open(id)?))
     }
 
-    fn load_at(&self, id: &str, seq: u64) -> Result<Dom> {
-        self.journal(id)?.load_at(seq)
-    }
-
     fn each_patch(&self, id: &str, mut f: impl FnMut(&omgui_core_api::Patch)) -> Result<()> {
         let journal = self.live.locked().get(id).map(|entry| Arc::clone(&entry.live.journal));
         if let Some(journal) = journal {
@@ -394,14 +388,15 @@ impl Library {
                 seq = Some(patch.seq);
             }
         })?;
-        self.load_at(id, seq.ok_or_else(no_turn)? - 1)
+        let seq = seq.ok_or_else(no_turn)?;
+        self.journal(id)?.load_at(seq - 1)
     }
 
     pub fn through_turn(&self, id: &str, turn: NodeId) -> Result<Dom> {
         let turns = self.turn_seqs(id)?;
         let at = turns.iter().position(|(node, _)| *node == turn).ok_or_else(no_turn)?;
         match turns.get(at + 1) {
-            Some((_, next)) => self.load_at(id, next - 1),
+            Some((_, next)) => self.journal(id)?.load_at(next - 1),
             None => self.load(id).map(Arc::unwrap_or_clone),
         }
     }
