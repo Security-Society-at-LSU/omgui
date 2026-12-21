@@ -93,15 +93,6 @@ fn first_stderr(stderr: &[u8]) -> String {
     String::from_utf8_lossy(stderr).trim_start().lines().next().unwrap_or("no output").trim_end().to_owned()
 }
 
-pub async fn read_lines(input: impl AsyncRead + Unpin, capacity: usize, mut consume: impl AsyncFnMut(&[u8])) -> io::Result<()> {
-    let (mut reader, mut line) = (BufReader::new(input), Vec::with_capacity(capacity));
-    while reader.read_until(b'\n', &mut line).await? != 0 {
-        consume(&line).await;
-        line.clear();
-    }
-    Ok(())
-}
-
 #[derive(Clone, Debug)]
 pub struct StderrTail(watch::Receiver<VecDeque<String>>);
 
@@ -114,9 +105,13 @@ impl StderrTail {
         r: impl AsyncRead + Unpin + Send + 'static, lines: usize, mut keep: impl FnMut(&[u8]) -> bool + Send + 'static,
     ) -> Self {
         let (ring, tail) = watch::channel(VecDeque::new());
-        tokio::spawn(read_lines(r, 0, async move |line: &[u8]| {
-            if keep(line) { push(&ring, line, lines); }
-        }));
+        tokio::spawn(async move {
+            let (mut reader, mut line) = (BufReader::new(r), Vec::new());
+            while reader.read_until(b'\n', &mut line).await.is_ok_and(|n| n > 0) {
+                if keep(&line) { push(&ring, &line, lines); }
+                line.clear();
+            }
+        });
         Self(tail)
     }
 

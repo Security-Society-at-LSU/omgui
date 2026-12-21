@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value as Json;
 use std::{collections::{HashMap, hash_map::Entry}, process::ExitStatus, sync::atomic::{AtomicU64, Ordering}};
 use std::{sync::{Arc, Mutex}, time::Duration};
-use tokio::{io::AsyncWriteExt, sync::{mpsc, oneshot, watch}, task::AbortHandle};
+use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, sync::{mpsc, oneshot, watch}, task::AbortHandle};
 
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
@@ -445,8 +445,16 @@ impl StdioRpc {
             };
             let status = async {
                 let read = async {
-                    omgui_exec::exec::read_lines(stdout, 4096, async |line: &[u8]| core.dispatch(line, &inbound).await)
-                        .await.err().map(|error| format!("reading the harness output failed ({:?})", error.kind()))
+                    let mut stdout = BufReader::new(stdout);
+                    let mut line = Vec::with_capacity(4096);
+                    loop {
+                        match stdout.read_until(b'\n', &mut line).await {
+                            Ok(0) => return None,
+                            Err(error) => return Some(format!("reading the harness output failed ({:?})", error.kind())),
+                            Ok(_) => core.dispatch(&line, &inbound).await,
+                        }
+                        line.clear();
+                    }
                 };
                 let (status, failure) = wait_for_exit(&mut child, &mut kill_rx, stdin_failure, read).await;
                 let closing = core.out.locked().is_none();
