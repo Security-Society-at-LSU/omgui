@@ -441,7 +441,7 @@ impl Inner {
     }
 
     fn model(model: &str) -> Result<Json> {
-        let Some((provider, model)) = omgui_settings_api::selector::ModelRef::split(model) else { return fail(Errc::InvalidArgument, "the model must be provider/model") };
+        let Some((provider, model)) = omgui_settings_api::selector::split_model(model) else { return fail(Errc::InvalidArgument, "the model must be provider/model") };
         Ok(json!({ "providerID": provider, "modelID": model }))
     }
 

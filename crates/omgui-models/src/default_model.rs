@@ -11,8 +11,7 @@ impl OmpModelConfig for DefaultModel {
         let Some(mut selector) = OmpConfig::load(path)?.model_role("default")?.and_then(|role| role.candidates.into_iter().next()) else {
             return Ok(ModelSettings::default());
         };
-        let (Selector::Model { thinking, .. } | Selector::Role { thinking, .. }) = &mut selector;
-        let effort = thinking.take();
+        let effort = selector.thinking.take();
         Ok(ModelSettings { model: Some(selector.to_string()), effort })
     }
 
@@ -20,8 +19,7 @@ impl OmpModelConfig for DefaultModel {
         let mut config = OmpConfig::load(path)?;
         if let Some(model) = &settings.model {
             let mut selector = Selector::parse(model)?;
-            let (Selector::Model { thinking, .. } | Selector::Role { thinking, .. }) = &mut selector;
-            *thinking = settings.effort.clone();
+            selector.thinking = settings.effort.clone();
             let mut candidates = config.model_role("default")?.map(|role| role.candidates).unwrap_or_default();
             candidates.splice(..candidates.len().min(1), [selector]);
             config.set_model_role("default", &candidates)?;

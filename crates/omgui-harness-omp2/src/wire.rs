@@ -25,7 +25,6 @@ pub struct NodeSpec {
     pub props: Vec<(Prop, Json)>,
     #[serde(default)]
     pub kids: Vec<Handle>,
-    #[serde(default)]
     pub content: Option<String>,
 }
 

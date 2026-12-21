@@ -743,12 +743,11 @@ fn parse_non_program(table: Table<'_, '_>, roles: Option<&[String]>, errors: &mu
             if let Some(model) = &model {
                 match Selector::parse_launch(model) {
                     Err(error) => errors.push(table.error("model", format!("invalid model selector {model:?}: {error}", error = error.message))),
-                    Ok(Selector::Role { role, .. }) => {
-                        if let Some(roles) = roles && !roles.contains(&role) {
+                    Ok(selector) => {
+                        if let (Some(role), Some(roles)) = (selector.role_name(), roles) && !roles.iter().any(|name| name == role) {
                             errors.push(table.error("model", format!("unknown model role @{role}; available roles: {}", roles.join(", "))));
                         }
                     }
-                    Ok(_) => {}
                 }
             }
             let effort = table.read::<String>("effort")?;

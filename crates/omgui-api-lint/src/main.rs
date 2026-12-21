@@ -2,7 +2,7 @@ mod declarations;
 mod layers;
 mod names;
 
-use layers::{Layer::*, Rule, layer, rule};
+use layers::{Layer::*, layer, requires_dev_exception};
 use serde::Deserialize;
 use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, process::{Command, ExitCode}};
 
@@ -94,13 +94,12 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
             if !dev && source != Contract {
                 edges.insert((from, to), manifest);
             }
-            match (dev, rule(source, target)) {
-                (true, Rule::Private) => reject(format!("forbidden private dev-edge: {from} -> {to}")),
-                (_, Rule::Allowed) if !dev || target != Root => {}
-                (true, _) => {
+            match requires_dev_exception(source, target, dev) {
+                Err(reason) => reject(format!("{reason}: {from} -> {to}")),
+                Ok(true) => {
                     dev_edges.insert(format!("{from} -> {to}"), manifest);
                 }
-                (false, _) => reject(format!("forbidden boundary edge: {from} -> {to}")),
+                Ok(false) => {}
             }
         }
     }
@@ -141,8 +140,8 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
             reject(format!("invalid implementation edge entry: {entry}"));
             continue;
         };
-        if rule(layer(from), layer(to)) != Rule::Allowed {
-            reject(format!("forbidden boundary edge: {entry}"));
+        if let Err(reason) = requires_dev_exception(layer(from), layer(to), false) {
+            reject(format!("{reason}: {entry}"));
         }
         if previous.replace(entry).is_some_and(|prev| entry <= prev) {
             reject(format!("implementation edges must be strictly sorted and unique: {entry}"));

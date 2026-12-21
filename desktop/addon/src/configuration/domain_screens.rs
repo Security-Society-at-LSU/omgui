@@ -57,11 +57,7 @@ fn require_entry(path: &Path, directory: bool) -> Result<()> {
 pub(crate) async fn models_catalog(data_dir: String) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
     let catalog = models_backend(&lease).await?.catalog().await.map_err(|err| operation_error("Read model catalog", err.message))?;
-    let models = catalog.models.iter().map(|model| json!({
-        "selector": model.model.selector(), "name": model.display_name(), "provider": model.provider_display_name(),
-    })).collect::<Vec<_>>();
-    let roles = catalog.roles.iter().map(|role| json!({"role": role.role, "selector": role.model.selector()})).collect::<Vec<_>>();
-    encode(json!({"models": models, "roles": roles}))
+    encode(catalog)
 }
 
 #[napi]

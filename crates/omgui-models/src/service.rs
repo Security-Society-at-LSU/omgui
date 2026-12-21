@@ -10,8 +10,8 @@ use omgui_model_config::{config::OmpConfig, keys::{self, KeySource}, models_yml:
 use omgui_model_config::settings::{self, HarnessModel, ModelSettings, Section, ValidationError};
 use omgui_model_config::workflows::{Workflow, WorkflowFiles, WorkflowSnapshot};
 use omgui_settings_api::{OmpFiles, validation::{OmpFilesResolver, SettingsValidator}};
-use omgui_settings_api::selector::{Catalog, ModelInfo, ModelRef, RoleAssignment, Selector};
-use omgui_util_api::{LockExt, error::{Errc, Error, Result, err, fail}};
+use omgui_settings_api::selector::{Catalog, ModelInfo, RoleAssignment, Selector};
+use omgui_util_api::{LockExt, ensure, error::{Errc, Error, Result, err, fail}};
 use tokio::sync::{OnceCell, mpsc::{self, UnboundedReceiver, UnboundedSender, unbounded_channel}};
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -279,9 +279,8 @@ impl Backend {
         match (key.harness == OMP, credential.id) {
             (true, Some(id)) => {
                 let current = self.credentials(entry).await?;
-                if !current.iter().any(|c| c.id == Some(id) && c.label == credential.label && c.detail == credential.detail) {
-                    return fail(Errc::InvalidArgument, "The stored sign in changed. Check the account again");
-                }
+                ensure!(current.iter().any(|c| c.id == Some(id) && c.label == credential.label && c.detail == credential.detail),
+                    Errc::InvalidArgument, "The stored sign in changed. Check the account again");
                 self.0.parts.rpc.logout(&key.provider, id).await
             }
             (false, None) => {
@@ -290,9 +289,7 @@ impl Backend {
                     return fail(Errc::InvalidArgument, "No confirmed command sign in");
                 };
                 let expected = SignInState::SignedIn { method: method.clone(), account: account.clone() };
-                if harness.sign_in_state().await != expected {
-                    return fail(Errc::InvalidArgument, "The active sign in changed. Check the account again");
-                }
+                ensure!(harness.sign_in_state().await == expected, Errc::InvalidArgument, "The active sign in changed. Check the account again");
                 let process = exec::command(&command.program, &command.args, &command.env, command.current_dir.as_deref());
                 let process = exec::track_job(process, format!("{} sign-out", key.harness))?;
                 exec::run_checked(process).await.map_err(|error| err(Errc::Io, format!("`{}` failed: {error}", command_line(&command))))?;
@@ -423,20 +420,22 @@ fn command_line(command: &CommandSpec) -> String {
 fn catalog(available: &[RpcModel], config: &OmpConfig, names: &HashMap<String, String>) -> Result<Catalog> {
     let assignments = config.model_roles()?;
     let models: Vec<_> = available.iter().map(|m| ModelInfo {
-        model: ModelRef::new(&m.provider, &m.id), name: m.name.clone(), provider_name: names.get(&m.provider).cloned().unwrap_or_default(),
+        selector: m.selector(),
+        name: if m.name.is_empty() { &m.id } else { &m.name }.clone(),
+        provider: names.get(&m.provider).filter(|name| !name.is_empty()).unwrap_or(&m.provider).clone(),
     }).collect();
-    let ids = models.iter().rev().map(|m| (std::borrow::Cow::Borrowed(m.model.id.as_str()), &m.model));
-    let qualified = models.iter().rev().map(|m| (std::borrow::Cow::Owned(m.model.selector()), &m.model));
+    let ids = available.iter().zip(&models).rev().map(|(m, row)| (m.id.as_str(), &row.selector));
+    let qualified = models.iter().rev().map(|row| (row.selector.as_str(), &row.selector));
     let lookup: HashMap<_, _> = ids.chain(qualified).collect();
     let mut resolved = HashMap::new();
     for _depth in 0..=4 {
-        let resolve = |s: &Selector| match s {
-            Selector::Model { model, .. } => lookup.get(model.as_str()),
-            Selector::Role { role, .. } => resolved.get(role),
+        let resolve = |s: &Selector| match s.role_name() {
+            Some(role) => resolved.get(role),
+            None => lookup.get(s.model_name()?),
         };
-        resolved = assignments.iter().filter_map(|a| Some((&a.role, *a.candidates.iter().find_map(resolve)?))).collect();
+        resolved = assignments.iter().filter_map(|a| Some((a.role.as_str(), *a.candidates.iter().find_map(resolve)?))).collect();
     }
-    let roles = assignments.iter().filter_map(|a| resolved.get(&a.role).map(|&model| RoleAssignment { role: a.role.clone(), model: model.clone() })).collect();
+    let roles = assignments.iter().filter_map(|a| resolved.get(a.role.as_str()).map(|&selector| RoleAssignment { role: a.role.clone(), selector: selector.clone() })).collect();
     Ok(Catalog { models, roles })
 }
 

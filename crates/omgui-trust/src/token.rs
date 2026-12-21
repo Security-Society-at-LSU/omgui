@@ -4,7 +4,7 @@ use omgui_bus_api::trust::folder_ancestors;
 use biscuit_auth::builder::{Fact, Term, fact, int, set, string};
 use biscuit_auth::error::{FailedCheck, Logic, Token as BiscuitError};
 use biscuit_auth::{AuthorizerBuilder, AuthorizerLimits, Biscuit, BiscuitBuilder, BlockBuilder};
-use omgui_util_api::error::{Errc, Error, Result, err, fail};
+use omgui_util_api::{ensure, error::{Errc, Error, Result, err}};
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeSet, HashMap}, sync::LazyLock, time::Duration};
 
@@ -48,16 +48,12 @@ impl Chain {
             let holder = PublicKey::from_hex(&context.h).map_err(|_| broken())?;
             let issuer = if let Some(previous) = links.last() {
                 let signer = signer.as_ref().and_then(|s| public_key(s).ok()).filter(|s| *s == previous.holder).ok_or_else(broken)?;
-                if !previous.reshare {
-                    return crate::denied(format!("block {block} re-shares a grant that may not be re-shared"));
-                }
+                ensure!(previous.reshare, Errc::PermissionDenied, "block {block} re-shares a grant that may not be re-shared");
                 signer
             } else { *root };
             links.push(Link { grant: context.g, holder, issuer, expires_ms: context.e, reshare: context.r });
         }
-        if links.is_empty() {
-            return crate::denied("the token has no authority block");
-        }
+        ensure!(!links.is_empty(), Errc::PermissionDenied, "the token has no authority block");
         Ok(Self { biscuit, links })
     }
 }
@@ -146,12 +142,8 @@ impl GrantStore {
     pub fn verify(&self, root: &PublicKey, token: &[u8], proof: &Proof, requester: &PublicKey, challenge: &Challenge, now_ms: i64) -> Result<VerifiedGrant> {
         let chain = Chain::parse(token, root)?;
         let holder = chain.last().holder;
-        if holder != *requester {
-            return crate::denied(format!("the token was issued to {holder}, not to {requester}"));
-        }
-        if !proof_valid(requester, challenge, token, proof) {
-            return fail(Errc::Auth, "the holder's proof doesn't match the challenge");
-        }
+        ensure!(holder == *requester, Errc::PermissionDenied, "the token was issued to {holder}, not to {requester}");
+        ensure!(proof_valid(requester, challenge, token, proof), Errc::Auth, "the holder's proof doesn't match the challenge");
         if let Some(link) = chain.links.iter().find(|l| self.is_revoked(&l.grant)) {
             return crate::denied(format!("grant {} is revoked", link.grant));
         }

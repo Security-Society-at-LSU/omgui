@@ -162,7 +162,6 @@ pub struct GrantSpec {
     pub scopes: Vec<Scope>,
     pub ttl_ms: i64,
     pub reshare: bool,
-    #[serde(default)]
     pub until_ms: Option<i64>,
 }
 

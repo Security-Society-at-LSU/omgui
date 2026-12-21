@@ -114,7 +114,7 @@ async fn command(e: &Engine<Omp2Mapper>, cmd: Cmd) -> Result<Json> {
         }
         Cmd::SetModel(selection) if selection.role.is_some() => return Err(unsupported(HARNESS, "setting a model role over RPC")),
         Cmd::SetModel(selection) => {
-            let (provider, model) = omgui_settings_api::selector::ModelRef::split(&selection.model)
+            let (provider, model) = omgui_settings_api::selector::split_model(&selection.model)
                 .ok_or_else(|| err(Errc::InvalidArgument, format!("omp2 models are `provider/model`, got `{}`", selection.model)))?;
             ("set_model", json!({ "provider": provider, "modelId": model }))
         }

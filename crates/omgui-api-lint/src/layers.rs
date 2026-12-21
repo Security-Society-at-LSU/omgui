@@ -42,26 +42,17 @@ pub(super) fn layer(name: &str) -> Layer<'_> {
     }
 }
 
-#[derive(PartialEq, Eq)]
-pub(super) enum Rule {
-    Allowed,
-    Forbidden,
-    Private,
-}
-
-pub(super) fn rule(from: Layer<'_>, to: Layer<'_>) -> Rule {
+pub(super) fn requires_dev_exception(from: Layer<'_>, to: Layer<'_>, dev: bool) -> Result<bool, &'static str> {
     use Layer::*;
-    use Rule::*;
     match (from, to) {
-        (Root, target) if target != Unknown => Allowed,
-        (Domain(owner) | Driver(owner) | Binding(owner) | Internal(owner), Internal(target)) if owner == target => Allowed,
-        (_, Internal(_)) => Private,
-        (Unknown, _) => Forbidden,
-        (_, Contract) => Allowed,
-        (_, Primitive) if from != Contract => Allowed,
-        (Domain("providers") | Driver(_) | Internal("providers"), Driver(_)) => Private,
-        (Domain("providers"), Domain("providers")) => Forbidden,
-        (Domain(owner) | Binding(owner), Domain(target)) if owner == target => Allowed,
-        _ => Forbidden,
+        (Root, target) if target != Unknown => Ok(dev && target == Root),
+        (Domain(owner) | Driver(owner) | Binding(owner) | Internal(owner), Internal(target)) if owner == target => Ok(false),
+        (_, Internal(_)) | (Domain("providers") | Driver(_) | Internal("providers"), Driver(_))
+            if dev => Err("forbidden private dev-edge"),
+        (_, Contract) if from != Unknown => Ok(false),
+        (_, Primitive) if !matches!(from, Unknown | Contract) => Ok(false),
+        (Domain(owner) | Binding(owner), Domain(target)) if owner == target && from != Domain("providers") => Ok(false),
+        _ if dev => Ok(true),
+        _ => Err("forbidden boundary edge"),
     }
 }

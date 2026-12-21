@@ -11,10 +11,7 @@ use std::sync::{Arc, Mutex};
 pub struct Seen {
     pub configs: Vec<SessionConfig>,
     pub prompts: Vec<String>,
-    pub child_messages: Vec<(String, String)>,
     pub interrupts: usize,
-    pub promoted: Vec<String>,
-    pub removed: Vec<(QueueKind, String)>,
     pub steers: Vec<String>,
     pub calls: Vec<String>,
     pub probed: bool,
@@ -44,7 +41,6 @@ scripted_adapter! {
     hold: bool => holding() = true;
     question: bool => with_question() = true;
     effort: bool => effort() = true;
-    prediction: Option<String> => predict(suffix: &str) = Some(suffix.to_owned());
     capabilities: Capabilities => capabilities(caps: Capabilities) = caps;
     after_probe: Option<Capabilities> => capabilities_after_probe(caps: Capabilities) = Some(caps);
     delegation_access: &'static [AccessLevel] => with_delegation_access(levels: &'static [AccessLevel]) = levels;
@@ -164,25 +160,6 @@ impl HarnessSession for ScriptedSession {
         Ok(())
     }
 
-    async fn subagent_transcript(&self, _: &str) -> Result<SubagentTranscript> {
-        Ok(SubagentTranscript { dom: Dom::new(), addressable: true })
-    }
-
-    async fn message_subagent(&self, id: &str, text: String) -> Result<()> {
-        self.adapter.seen.locked().child_messages.push((id.to_owned(), text));
-        Ok(())
-    }
-
-    async fn promote_queued(&self, message: String) -> Result<bool> {
-        self.adapter.seen.locked().promoted.push(message);
-        Ok(true)
-    }
-
-    async fn remove_queued(&self, message: String, queue: QueueKind) -> Result<bool> {
-        self.adapter.seen.locked().removed.push((queue, message));
-        Ok(true)
-    }
-
     async fn interrupt(&self) -> Result<()> {
         self.adapter.seen.locked().interrupts += 1;
         Ok(())
@@ -230,10 +207,6 @@ impl HarnessSession for ScriptedSession {
 
     async fn compact(&self, _: Option<String>) -> Result<()> {
         Ok(())
-    }
-
-    async fn predict_word(&self, _: String, _: u32) -> Result<Option<String>> {
-        Ok(self.adapter.prediction.clone())
     }
 
     fn harness(&self) -> &'static str {

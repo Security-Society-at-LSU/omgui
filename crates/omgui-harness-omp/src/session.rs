@@ -1514,7 +1514,7 @@ impl HarnessSession for OmpSession {
 
     async fn set_model(&self, selection: ModelSelection) -> Result<()> {
         self.open()?;
-        let split = omgui_settings_api::selector::ModelRef::split(&selection.model);
+        let split = omgui_settings_api::selector::split_model(&selection.model);
         let (provider, model) = split.ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, format!("model `{}` isn't a provider/model selector", selection.model)))?;
         let model: ModelInfo = self.request(Command::SetModel { provider: provider.into(), model_id: model.into(), role: selection.role.clone() }).await?;
         self.shared.write(|w, session| w.set(session, attr::MODEL, model.selector()))

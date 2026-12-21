@@ -7,7 +7,7 @@ use omgui_harness_api::{Answer, Availability, AvailabilityStatus::*, Capabilitie
 use omgui_harness_runtime::qualification::{self, Qualification};
 use omgui_harness_runtime::{Adapter, DelegationSupport, HarnessSession, SessionConfig, insert_root, publish_state, refuse_sandbox_launch};
 use omgui_rpc::rpc::{self, Framing, Inbound, RpcError, StdioRpc, Writer};
-use omgui_util_api::{LockExt, error::{Errc, Error, Result, err, fail}};
+use omgui_util_api::{LockExt, ensure, error::{Errc, Error, Result, err, fail}};
 use omgui_workload::{Owner, track_tokio};
 use serde_json::Value as Json;
 use std::{path::{Path, PathBuf}, pin::Pin, sync::atomic::{AtomicBool, Ordering}, sync::{Arc, Mutex}};
@@ -417,9 +417,7 @@ impl<M: Send + 'static> EngineAdapter<M> {
         let harness = self.dialect.harness;
         refuse_sandbox_launch(harness, &config)?;
         let previous = start.native();
-        if matches!(start, Start::Resume(_) | Start::Fork(_)) && previous.is_none() {
-            return fail(Errc::Corrupt, format!("the {harness} session has no native session id"));
-        }
+        ensure!(matches!(start, Start::New | Start::Probe) || previous.is_some(), Errc::Corrupt, "the {harness} session has no native session id");
         let (engine, native) = self.open(&config, &start, sink).await?;
         *self.learned.locked() = Some(engine.with(|m, w| {
             if let Some(native) = native.filter(|native| Some(native.as_str()) != previous) {
