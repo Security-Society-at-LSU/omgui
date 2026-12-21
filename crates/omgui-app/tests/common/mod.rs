@@ -1,5 +1,8 @@
 mod test_node;
 mod turn;
+mod delegation;
+
+pub use delegation::*;
 
 pub use test_node::config;
 pub use turn::RunningTurn;
@@ -7,7 +10,6 @@ use omgui_app::Application;
 use omgui_harness::testing::ScriptedAdapter;
 use omgui_harness_api::Capabilities;
 use omgui_settings::app::SessionHook;
-use std::time::Duration;
 
 pub fn application() -> (tempfile::TempDir, Application) {
     let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
@@ -20,13 +22,8 @@ pub fn application() -> (tempfile::TempDir, Application) {
     (directory, app)
 }
 
-pub async fn until<T>(mut condition: impl FnMut() -> Option<T>) -> T {
-    tokio::time::timeout(Duration::from_secs(4), async {
-        loop {
-            if let Some(value) = condition() { return value; }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }).await.expect("the orchestrated action settles")
+pub async fn until<T>(condition: impl FnMut() -> Option<T>) -> T {
+    poll(4, "the orchestrated action settles", condition).await
 }
 
 pub async fn start(app: &Application, id: &str) {

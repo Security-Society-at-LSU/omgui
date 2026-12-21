@@ -1,10 +1,13 @@
 use super::*;
+#[path = "../../tests/common/approval.rs"]
+mod requests;
+use requests::ask;
 use crate::tests::fixture::{journal, through};
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::Prompt;
 use omgui_harness_runtime::SessionConfig;
 use omgui_core_api::{SessionMode, Value};
-use omgui_harness::testing::ScriptedAdapter;
+use omgui_harness::testing::{ScriptedAdapter, allow_once, vote};
 use omgui_settings::app::DecisionDefault;
 use tempfile::TempDir;
 
@@ -17,25 +20,15 @@ fn test_session() -> (TempDir, Application) {
     (dir, app)
 }
 
-async fn start(app: &Application, mode: Option<SessionMode>, delegated_access: Option<AccessLevel>) -> Arc<dyn HarnessSession> {
-    app.start("omp", SessionConfig {
-        approval_mode: Some("always-ask".into()), mode, delegated_access, ..app.test_config(SESSION)
-    }).await.unwrap()
-}
-
-async fn ask(app: &Application, access: Option<AccessLevel>) -> (Arc<dyn HarnessSession>, Arc<SessionWriter>, NodeId) {
-    let running = start(app, None, access).await;
-    app.send(SESSION, Prompt { text: "ask".into(), ..Default::default() }).await.unwrap();
-    let writer = app.library().live(SESSION).unwrap().writer;
-    let id = writer.with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval()).unwrap().id);
-    (running, writer, id)
+async fn pending(access: Option<AccessLevel>) -> (TempDir, Application, Arc<dyn HarnessSession>, Arc<SessionWriter>, NodeId) {
+    let (dir, app) = test_session();
+    let (running, writer, id) = ask(&app, SESSION, access).await;
+    (dir, app, running, writer, id)
 }
 
 fn policy(value: &str) -> UnattendedSettings {
     UnattendedSettings { approval: Some(DecisionDefault { timeout_secs: 0, answer: value.into(), reason: None }), ..Default::default() }
 }
-
-fn reply(value: &str) -> Answer { Answer { values: vec![value.into()], ..Default::default() } }
 
 fn recorded_answer(writer: &SessionWriter, id: NodeId) -> Vec<String> {
     writer.with_dom(|dom| dom.get(id).unwrap().attr(attr::ANSWER).into_iter().flat_map(Value::str_items).map(str::to_owned).collect())
@@ -53,7 +46,7 @@ fn take_timeout(app: &Application, id: NodeId) -> DispatchClaim {
 async fn removing_a_decision_after_a_text_burst_disarms_its_timeout() {
     let (_dir, app) = test_session();
     let mut feed = app.subscribe();
-    let (_, writer, id) = ask(&app, None).await;
+    let (_, writer, id) = ask(&app, SESSION, None).await;
     through(&mut feed, writer.seq()).await;
     let mut delayed = policy(answer::DENY);
     delayed.approval.as_mut().unwrap().timeout_secs = 600;
@@ -83,8 +76,7 @@ async fn removing_a_decision_after_a_text_burst_disarms_its_timeout() {
 async fn a_queued_allow_cannot_survive_a_policy_change_or_disable() {
     for replacement in [policy(answer::DENY), UnattendedSettings::default()] {
         let enabled = replacement.approval.is_some();
-        let (_dir, app) = test_session();
-        let (_, writer, id) = ask(&app, None).await;
+        let (_dir, app, _, writer, id) = pending(None).await;
         app.set_unattended(policy(answer::ALLOW_ONCE));
         let mut stale = take_timeout(&app, id);
         app.set_unattended(replacement);
@@ -95,7 +87,7 @@ async fn a_queued_allow_cannot_survive_a_policy_change_or_disable() {
             let mut current = take_timeout(&app, id);
             app.dispatch_answer(SESSION, &mut current).await.unwrap();
         } else {
-            app.answer(SESSION, id, reply(answer::DENY)).await.unwrap();
+            app.answer(SESSION, id, vote("", answer::DENY)).await.unwrap();
         }
         assert_eq!(recorded_answer(&writer, id), [answer::DENY]);
         app.shutdown().await.unwrap();
@@ -105,8 +97,7 @@ async fn a_queued_allow_cannot_survive_a_policy_change_or_disable() {
 #[tokio::test]
 async fn a_queued_timeout_obeys_the_live_default_and_deadline() {
     for extend_deadline in [false, true] {
-        let (_dir, app) = test_session();
-        let (running, writer, id) = ask(&app, None).await;
+        let (_dir, app, running, writer, id) = pending(None).await;
         let now = omgui_util_api::time::now_ms();
         writer.commit(Draft::set(id, attr::CREATED, now - 1_000)).unwrap();
         writer.commit(Draft::set(id, attr::TIMEOUT_MS, 100_i64)).unwrap();
@@ -130,8 +121,7 @@ async fn a_queued_timeout_obeys_the_live_default_and_deadline() {
 
 #[tokio::test]
 async fn a_queued_allow_cannot_cross_a_new_delegated_ceiling_but_deny_can() {
-    let (_dir, app) = test_session();
-    let (_, writer, id) = ask(&app, None).await;
+    let (_dir, app, _, writer, id) = pending(None).await;
     app.set_unattended(policy(answer::ALLOW_SESSION));
     let mut queued = take_timeout(&app, id);
     let root = writer.with_dom(|dom| dom.root().unwrap().id);
@@ -148,39 +138,36 @@ async fn a_queued_allow_cannot_cross_a_new_delegated_ceiling_but_deny_can() {
 
 #[tokio::test]
 async fn a_late_rescan_and_cleanup_cannot_displace_a_replacement_watch() {
-    let (_dir, app) = test_session();
-    let (old, old_writer, old_id) = ask(&app, None).await;
+    let (_dir, app, old, old_writer, old_id) = pending(None).await;
     let origin = app.decision_origin(SESSION, Some(&old), Some(&old_writer)).unwrap();
     app.close(SESSION, true).await.unwrap();
-    let (new, writer, id) = ask(&app, None).await;
+    let (new, writer, id) = ask(&app, SESSION, None).await;
     assert_eq!(id, old_id);
     app.rescan_decisions(SESSION, &origin);
     app.forget_decisions(SESSION, &origin);
-    app.answer_bound(SESSION, &new, id, reply(answer::DENY)).await.unwrap();
+    app.answer_bound(SESSION, &new, id, vote("", answer::DENY)).await.unwrap();
     assert_eq!(recorded_answer(&writer, id), [answer::DENY]);
     app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn cancelling_a_claim_blocked_before_dispatch_allows_a_new_answer() {
-    let (_dir, app) = test_session();
-    let (running, writer, id) = ask(&app, None).await;
+    let (_dir, app, running, writer, id) = pending(None).await;
     let slot = app.slot(SESSION).unwrap();
     let lane = slot.lane.write().await;
-    let mut queued = Box::pin(app.answer_bound(SESSION, &running, id, reply(answer::ALLOW_ONCE)));
+    let mut queued = Box::pin(app.answer_bound(SESSION, &running, id, allow_once("")));
     assert!(futures::poll!(&mut queued).is_pending());
-    assert_eq!(app.answer(SESSION, id, reply(answer::DENY)).await.unwrap_err().code, Errc::Busy);
+    assert_eq!(app.answer(SESSION, id, vote("", answer::DENY)).await.unwrap_err().code, Errc::Busy);
     drop(queued);
     drop(lane);
-    app.answer(SESSION, id, reply(answer::DENY)).await.unwrap();
+    app.answer(SESSION, id, vote("", answer::DENY)).await.unwrap();
     assert_eq!(recorded_answer(&writer, id), [answer::DENY]);
     app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn a_direct_ask_launch_keeps_its_deny_only_ceiling_and_persists_it() {
-    let (_dir, app) = test_session();
-    let (_, writer, id) = ask(&app, Some(AccessLevel::Ask)).await;
+    let (_dir, app, _, writer, id) = pending(Some(AccessLevel::Ask)).await;
     app.set_unattended(policy(answer::ALLOW_ONCE));
     assert!(armed_token(&app, id).is_none(), "a directly launched Ask session must not time out to allow");
     app.set_unattended(policy(answer::DENY));
@@ -198,7 +185,9 @@ async fn plan_refuses_the_live_approval_after_waiting_for_admission() {
     for change in ["title", "body", "cancel", "retire", "settle", "normal"] {
         let (_dir, app) = test_session();
         let mut feed = app.subscribe();
-        let running = start(&app, Some(SessionMode::Plan), None).await;
+        let running = app.start("omp", SessionConfig {
+            approval_mode: Some("always-ask".into()), mode: Some(SessionMode::Plan), ..app.test_config(SESSION)
+        }).await.unwrap();
         let writer = app.library().live(SESSION).unwrap().writer;
         journal(&mut feed, |_| true).await;
         let slot = app.slot(SESSION).unwrap();
@@ -252,16 +241,15 @@ async fn plan_refuses_the_live_approval_after_waiting_for_admission() {
 
 #[tokio::test]
 async fn abandonment_after_the_dispatch_boundary_does_not_retry() {
-    let (_dir, app) = test_session();
-    let (running, writer, id) = ask(&app, None).await;
+    let (_dir, app, running, writer, id) = pending(None).await;
     let origin = app.decision_origin(SESSION, Some(&running), Some(&writer)).unwrap();
-    let mut claim = app.claim_on(SESSION, origin.clone(), id, Some(reply(answer::ALLOW_ONCE))).unwrap();
+    let mut claim = app.claim_on(SESSION, origin.clone(), id, Some(allow_once(""))).unwrap();
     assert_eq!(app.deny_for_plan(SESSION, &origin, id).await.unwrap_err().code, Errc::Busy);
     writer.with_dom(|dom| claim.begin_dispatch(dom, None)).unwrap();
     drop(claim);
     assert!(app.released_denials(SESSION, &origin).is_empty());
     app.set_unattended(policy(answer::DENY));
     assert!(armed_token(&app, id).is_none(), "an uncertain delivery must not arm another answer");
-    assert_eq!(app.answer(SESSION, id, reply(answer::DENY)).await.unwrap_err().code, Errc::Busy);
+    assert_eq!(app.answer(SESSION, id, vote("", answer::DENY)).await.unwrap_err().code, Errc::Busy);
     app.shutdown().await.unwrap();
 }

@@ -58,6 +58,12 @@ impl Plan {
         Self { id, app, adapter, data }
     }
 
+    pub async fn started(key: u8, id: &'static str) -> (Self, History, Feed, Arc<dyn HarnessSession>) {
+        let plan = Self::new(key, id);
+        let (log, feed, running) = plan.start(Some(SessionMode::Plan)).await;
+        (plan, log, feed, running)
+    }
+
     #[track_caller]
     pub fn assert_executed(&self, text: &str) {
         let dom = self.app.snapshot(self.id).unwrap();

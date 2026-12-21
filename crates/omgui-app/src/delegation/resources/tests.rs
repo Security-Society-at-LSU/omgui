@@ -4,7 +4,7 @@ use omgui_harness_runtime::Adapter;
 use omgui_harness_api::Capabilities;
 use omgui_core_api::Draft;
 use omgui_harness::testing::ScriptedAdapter;
-use omgui_mcp::{Manager, Options, ServerSpec, Status, allow_all, to_output, lsp::{read_frame, write_frame}};
+use omgui_mcp::{Manager, Options, allow_all, to_output, lsp::{read_frame, write_frame}};
 use std::path::Path;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt, BufReader}, net::TcpStream, time::timeout};
 
@@ -28,24 +28,22 @@ fn environment() -> Resources {
     resources
 }
 
-fn application(dir: &Path) -> (Application, ScriptedAdapter) {
-    let (app, adapter) = host(dir);
+fn application() -> (tempfile::TempDir, Application, ScriptedAdapter) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, adapter) = host(dir.path());
     app.with_rust_resources(|slot| *slot = Some(environment()));
-    (app, adapter)
+    (dir, app, adapter)
 }
 
-fn config(root: &Path, id: &str, mode: &str) -> SessionConfig {
-    SessionConfig { session_id: id.into(), cwd: root.into(), approval_mode: Some(mode.into()), ..Default::default() }
+fn config(app: &Application, id: &str, mode: &str) -> SessionConfig {
+    SessionConfig { approval_mode: Some(mode.into()), ..app.test_config(id) }
 }
 
-async fn connect(app: &Application, adapter: &ScriptedAdapter, manager: &Manager, root: &Path, id: &str, mode: &str) {
-    app.start("omp", config(root, id, mode)).await.unwrap();
+async fn connect(app: &Application, adapter: &ScriptedAdapter, manager: &Manager, id: &str, mode: &str) {
+    app.start("omp", config(app, id, mode)).await.unwrap();
     let seen = adapter.seen();
     let config = seen.configs.iter().find(|c| c.session_id == id).unwrap();
-    let loa = config.mcp_servers.iter().find(|s| s.name == "loa").unwrap();
-    manager.add(ServerSpec::new(id, loa.transport.clone()).unwrap()).unwrap();
-    let mut status = manager.watch(id).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), status.wait_for(|s| *s == Status::Running)).await.unwrap().unwrap();
+    crate::tests::delegation::connect_loa(manager, id, config, 5).await;
 }
 
 fn client(app: &Application, id: &str) -> Arc<Client> {
@@ -64,10 +62,9 @@ async fn socket(route: &LspBroker) -> BufReader<TcpStream> {
 
 #[tokio::test]
 async fn only_the_registered_harness_can_attach_even_with_full_access() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, _) = application(dir.path());
+    let (_dir, app, _) = application();
     let mut resources = environment();
-    let mut config = config(dir.path(), "one", "yolo");
+    let mut config = config(&app, "one", "yolo");
     let mut ctx = CallCtx { session_id: "one".into(), harness: Some("omp".into()), approval_mode: Some("yolo".into()), ..Default::default() };
     let _binding = resources.register(&app, &mut config, Some(&ctx), None).unwrap();
     let stream = socket(config.lsp_broker.as_ref().unwrap()).await;
@@ -82,7 +79,7 @@ async fn only_the_registered_harness_can_attach_even_with_full_access() {
     ctx.parent = Some("parent".into());
     reject(config.clone(), &ctx);
     config.delegated_access = Some(AccessLevel::Full);
-    config.delegation_source_cwd = Some(dir.path().into());
+    config.delegation_source_cwd = Some(app.data_dir().into());
     ctx.approval_mode = Some("full".into());
     reject(config, &ctx);
 }
@@ -94,10 +91,9 @@ async fn expect_closed(mut stream: impl tokio::io::AsyncRead + Unpin) {
 #[tokio::test]
 async fn a_resumed_fork_owns_a_new_route_and_a_project_move_revokes_it() {
     use omgui_core_api::{PatchSink, attr};
-    let dir = tempfile::tempdir().unwrap();
-    let (app, adapter) = application(dir.path());
+    let (_dir, app, adapter) = application();
     let id = "fork";
-    let config = config(dir.path(), id, "yolo");
+    let config = config(&app, id, "yolo");
     let binding = app.start("omp", config.clone()).await.unwrap();
     let first = adapter.seen().configs[0].lsp_broker.clone().unwrap();
     let stream = socket(&first).await;
@@ -121,10 +117,9 @@ async fn a_resumed_fork_owns_a_new_route_and_a_project_move_revokes_it() {
 async fn plan_transitions_never_restore_a_previous_full_access_route() {
     use omgui_harness_api::workspace::Selection;
     use omgui_core_api::SessionMode;
-    let dir = tempfile::tempdir().unwrap();
-    let (app, adapter) = application(dir.path());
+    let (_dir, app, adapter) = application();
     let id = "planning";
-    app.start("omp", config(dir.path(), id, "yolo")).await.unwrap();
+    app.start("omp", config(&app, id, "yolo")).await.unwrap();
     let first = adapter.seen().configs[0].lsp_broker.clone().unwrap();
     let peer = socket(&first).await;
     assert_eq!(app.set_mode(id, SessionMode::Plan).await.unwrap_err().code, Errc::PermissionDenied);
@@ -147,16 +142,15 @@ async fn plan_transitions_never_restore_a_previous_full_access_route() {
 
 #[tokio::test]
 async fn authenticated_full_session_only_and_revocation_closes_live_transport() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, adapter) = application(dir.path());
+    let (_dir, app, adapter) = application();
     app.ensure_interop_host().await.unwrap();
     let manager = Manager::new(Options::default()).unwrap();
-    connect(&app, &adapter, &manager, dir.path(), "full", "yolo").await;
-    connect(&app, &adapter, &manager, dir.path(), "ask", "always-ask").await;
+    connect(&app, &adapter, &manager, "full", "yolo").await;
+    connect(&app, &adapter, &manager, "ask", "always-ask").await;
     let seen = adapter.seen();
     let route = seen.configs.iter().find(|c| c.session_id == "full").unwrap().lsp_broker.as_ref().unwrap();
     assert!(seen.configs.iter().find(|c| c.session_id == "ask").unwrap().lsp_broker.is_none());
-    let duplicate = app.start("omp", config(dir.path(), "full", "always-ask")).await;
+    let duplicate = app.start("omp", config(&app, "full", "always-ask")).await;
     assert_eq!(duplicate.err().unwrap().code, Errc::AlreadyExists);
     let mut invalid = TcpStream::connect(route.endpoint).await.unwrap();
     invalid.write_all(&[0; 32]).await.unwrap();

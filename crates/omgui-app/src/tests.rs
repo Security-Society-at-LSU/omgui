@@ -6,6 +6,12 @@ use omgui_harness_runtime::SessionConfig;
 #[path = "../tests/common/plan.rs"]
 pub(super) mod fixture;
 
+#[path = "../tests/common/delegation.rs"]
+pub(super) mod delegation;
+
+#[path = "../tests/common/turn.rs"]
+pub(super) mod turn;
+
 impl Application {
     pub(super) fn test_local(node: &str) -> (tempfile::TempDir, Self) {
         let dir = tempfile::tempdir().unwrap();

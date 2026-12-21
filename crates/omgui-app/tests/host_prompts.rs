@@ -4,11 +4,11 @@ mod fixture;
 use std::time::Duration;
 
 use omgui_app::{Application, TIMEOUT_BY};
-use omgui_bus::{Event, Policy};
+use omgui_bus::{Event, Policy, SessionWriter, Subscription};
 use omgui_tools_api::{CallCtx, ToolOutput, ToolSpec};
 use omgui_tools::call;
 use omgui_harness_api::Prompt;
-use omgui_core_api::{DecisionStatus, Draft, ElementKind, PatchSink, Value, attr};
+use omgui_core_api::{DecisionStatus, Dom, Draft, ElementKind, PatchSink, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_harness::testing::{ScriptedAdapter, allow_once, vote, waiting_decision};
@@ -33,9 +33,16 @@ fn application() -> (tempfile::TempDir, Application, Vec<ToolSpec>) {
     (directory, app, omgui_remote::tools(service))
 }
 
-async fn start(app: &Application, id: &str) -> std::sync::Arc<omgui_bus::SessionWriter> {
+async fn start(app: &Application, id: &str) -> std::sync::Arc<SessionWriter> {
     app.start("omp", fixture::config(app, id, None)).await.unwrap();
     app.library().live(id).unwrap().writer
+}
+
+async fn after_patch<T>(writer: &SessionWriter, patches: &mut Subscription, inspect: impl Fn(&Dom) -> Option<T>) -> T {
+    loop {
+        assert!(matches!(patches.recv().await, Some(Event::Patch(_))), "journal subscription closed");
+        if let Some(value) = writer.with_dom(&inspect) { return value; }
+    }
 }
 
 async fn ssh(tools: &[ToolSpec], session: &str) -> ToolOutput {
@@ -57,15 +64,9 @@ async fn unattended_ssh_denial_finishes_the_producer_not_the_harness() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let reply = ssh(&tools, "session").await;
         assert!(reply.is_error && reply.joined_text().contains("denied by the user: operator timed out"));
-        loop {
-            assert!(matches!(patches.recv().await, Some(Event::Patch(_))));
-            if writer.with_dom(|dom| dom.iter().any(|node| node.str_attr(attr::BY) == Some(TIMEOUT_BY)
-                && node.str_attr(attr::STATUS) == Some(DecisionStatus::Answered.as_str())
-                && node.attr(attr::ANSWER).is_some_and(|value| value.str_items().eq([answer::DENY]))))
-            {
-                break;
-            }
-        }
+        after_patch(&writer, &mut patches, |dom| dom.iter().any(|node| node.str_attr(attr::BY) == Some(TIMEOUT_BY)
+            && node.str_attr(attr::STATUS) == Some(DecisionStatus::Answered.as_str())
+            && node.attr(attr::ANSWER).is_some_and(|value| value.str_items().eq([answer::DENY]))).then_some(())).await;
     }).await.expect("the headless decision times out and resolves the SSH tool");
     assert!(app.pending_host_prompts().is_empty());
 
@@ -80,16 +81,10 @@ async fn a_different_sessions_card_cannot_answer_a_live_ssh_prompt() {
     let other = start(&app, "other").await;
     let (_, mut patches) = owner.subscribe(Policy::every_patch(64));
     let call = tokio::spawn(async move { ssh(&tools, "owner").await });
-    let (prompt, decision) = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let Some(Event::Patch(_)) = patches.recv().await else { panic!("journal subscription closed"); };
-            if let Some((marker, decision)) = owner.with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval())
-                .map(|node| (node.str_attr(attr::REQUEST_ID).unwrap().to_owned(), node.id)))
-            {
-                break (marker, decision);
-            }
-        }
-    }).await.expect("the SSH approval card appears without a frontend");
+    let approval = after_patch(&owner, &mut patches, |dom| dom.iter().find(|node| node.is_waiting_approval())
+        .map(|node| (node.str_attr(attr::REQUEST_ID).unwrap().to_owned(), node.id)));
+    let (prompt, decision) = tokio::time::timeout(Duration::from_secs(3), approval).await
+        .expect("the SSH approval card appears without a frontend");
     let root = other.with_dom(|dom| dom.root().unwrap().id);
     let attrs: [(&str, Value); 4] = [
         (attr::STATUS, DecisionStatus::Waiting.into()),

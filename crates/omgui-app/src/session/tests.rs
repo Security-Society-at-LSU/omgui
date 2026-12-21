@@ -23,12 +23,6 @@ impl History {
 type Answers = tokio::sync::OwnedMutexGuard<()>;
 
 impl Plan {
-    async fn started(key: u8, id: &'static str) -> (Self, History, Feed, Arc<dyn HarnessSession>) {
-        let plan = Self::new(key, id);
-        let (log, feed, running) = plan.start(Some(SessionMode::Plan)).await;
-        (plan, log, feed, running)
-    }
-
     fn answers(&self, running: &Arc<dyn HarnessSession>) -> Arc<AsyncMutex<()>> {
         answer_lock(&self.app.slot(self.id).unwrap(), running).unwrap()
     }

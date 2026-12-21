@@ -61,6 +61,15 @@ fn application(id: &str) -> (TempDir, Application, SessionConfig) {
     (data, app, config)
 }
 
+async fn first_request(id: &str, mode: Option<SessionMode>, text: &str, kind: DecisionKind) -> (TempDir, Application, Feed, NodeId) {
+    let (data, app, mut config) = application(id);
+    let mut feed = app.subscribe();
+    config.mode = mode;
+    app.start("scripted", config).await.unwrap();
+    let decision = request(&app, id, text, kind, &mut feed).await;
+    (data, app, feed, decision)
+}
+
 async fn within_two_seconds<T>(work: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(2), work).await.unwrap()
 }
@@ -102,10 +111,7 @@ async fn waiting(app: &Application, session: &str, kind: DecisionKind, feed: &mu
 
 #[tokio::test]
 async fn approval_survives_close_and_resume_with_the_same_history() {
-    let (_data, app, config) = application("session");
-    let mut feed = app.subscribe();
-    app.start("scripted", config).await.unwrap();
-    let decision = request(&app, "session", "ask", DecisionKind::Approval, &mut feed).await;
+    let (_data, app, _feed, decision) = first_request("session", None, "ask", DecisionKind::Approval).await;
     app.answer("session", decision, decide(answer::ALLOW_ONCE)).await.unwrap();
     app.close("session", false).await.unwrap();
     let closed = app.snapshot("session").unwrap();
@@ -137,10 +143,7 @@ async fn a_dropped_close_request_releases_the_journal_reservation() {
 #[tokio::test]
 async fn queue_waits_through_approval_and_drains_in_fifo_order() {
     let id = "session";
-    let (_data, app, config) = application(id);
-    let mut feed = app.subscribe();
-    app.start("scripted", config).await.unwrap();
-    let decision = request(&app, id, "ask", DecisionKind::Approval, &mut feed).await;
+    let (_data, app, mut feed, decision) = first_request(id, None, "ask", DecisionKind::Approval).await;
     let error = app.send_with_mode(id, prompt("do not bypass approval"), Some(PromptMode::Steer { turn: None })).await.unwrap_err();
     assert!(matches!(error, DeliveryError::Rejected(error) if error.code == Errc::Busy && error.message.contains("pending decision")));
 
@@ -540,8 +543,7 @@ async fn a_done_turn_waits_for_plan_text_across_polls_and_lag() {
 async fn first_ready_message_wins_even_when_an_older_done_turn_gets_text_later() {
     use omgui_core_api::{MessageKind, Role};
     for (overflow, initial) in [(false, TurnStatus::Done), (true, TurnStatus::Running)] {
-        let plan = Plan::new(1, "ready");
-        let (log, mut feed, _) = plan.start(Some(SessionMode::Plan)).await;
+        let (plan, log, mut feed, _) = Plan::started(1, "ready").await;
         let (_, noise) = log.entry(TurnStatus::Cancelled, "");
         let older = log.turn(initial);
         let (_, text) = log.entry(TurnStatus::Done, " ");
@@ -574,8 +576,7 @@ async fn first_ready_message_wins_even_when_an_older_done_turn_gets_text_later()
 async fn removing_the_trigger_message_keeps_the_ready_turn_in_order() {
     use TurnStatus::{Cancelled, Done, Running};
     for before in [0, 4095, 4096] {
-        let plan = Plan::new(1, "survivor");
-        let (log, mut feed, _) = plan.start(Some(SessionMode::Plan)).await;
+        let (plan, log, mut feed, _) = Plan::started(1, "survivor").await;
         journal(&mut feed, |_| true).await;
         let filler = log.lag(Cancelled, before);
         let (b, _) = log.entry(Running, "B");
@@ -596,8 +597,7 @@ async fn plan_readiness_follows_each_patch_of_an_atomic_batch() {
     use omgui_core_api::Role;
     for batch in [false, true] {
         for append in [false, true] {
-            let plan = Plan::new(1, "batch");
-            let (log, mut feed, _) = plan.start(Some(SessionMode::Plan)).await;
+            let (plan, log, mut feed, _) = Plan::started(1, "batch").await;
             let message = |parent, text| Draft::insert(parent, ElementKind::Message, [(attr::ROLE, Role::Assistant)], text);
             let (drafts, expected) = if append {
                 let (_, m) = log.entry(Done, "");
@@ -895,10 +895,7 @@ async fn stalled_observation_keeps_the_first_plan_and_advisor_reviews_across_the
 
 #[tokio::test]
 async fn plan_approval_executes_without_a_frontend() {
-    let (_data, app, config) = application("plan");
-    let mut feed = app.subscribe();
-    app.start("scripted", SessionConfig { mode: Some(SessionMode::Plan), ..config }).await.unwrap();
-    let decision = request(&app, "plan", "write the plan", DecisionKind::Plan, &mut feed).await;
+    let (_data, app, _feed, decision) = first_request("plan", Some(SessionMode::Plan), "write the plan", DecisionKind::Plan).await;
     assert!(app.send("plan", prompt("skip the review")).await.is_err());
     approve_plan(&app, "plan", decision).await;
 

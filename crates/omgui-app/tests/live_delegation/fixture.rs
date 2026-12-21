@@ -66,6 +66,11 @@ struct Seen {
 }
 
 impl Seen {
+    fn failure(&self, fallback: &'static str) -> Outcome {
+        self.errors.iter().rev().find_map(|(kind, text)| signal(kind, text))
+            .map_or(Outcome::Fail(fallback), Outcome::Blocked)
+    }
+
     fn targets(&self, case: &Case) -> impl Iterator<Item = (u64, &CallObs)> {
         let scenario = case.scenario;
         self.calls.iter().filter(move |(_, call)| matches_target(scenario, &mcp_tool_name(&call.tool, Some(&call.input)), &call.input))
@@ -376,10 +381,6 @@ fn signal(kind: &str, text: &str) -> Option<&'static str> {
     None
 }
 
-fn blocked_from(seen: &Seen) -> Option<Outcome> {
-    seen.errors.iter().rev().find_map(|(kind, text)| signal(kind, text)).map(Outcome::Blocked)
-}
-
 fn start_outcome(error: &omgui_util_api::error::Error) -> Outcome {
     if error.code == Errc::Auth { return Outcome::Blocked("not_signed_in"); }
     signal("error", &error.message).map_or(Outcome::Fail("start_failed"), Outcome::Blocked)
@@ -427,19 +428,16 @@ fn call_cancelled(call: &CallObs) -> bool {
             && has_keys(&call.result.to_ascii_lowercase(), &["aborted", "cancelled", "canceled"]))
 }
 
-fn settle(case: &Case, ev: &mut CaseEvidence, layout: &Layout, outcome: Outcome) -> Outcome {
-    disk_failure(case, ev, layout).unwrap_or(outcome)
-}
-
 fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str>, seen: &Seen, cancelled_call: Option<u64>) -> Outcome {
     if let Some(fail) = effective_fail(case, ev).or_else(|| disk_failure(case, ev, layout)) {
         return fail;
     }
     let failure = |fallback| match state {
-        Some("error") => blocked_from(seen).unwrap_or(Outcome::Fail("child_failed")),
+        Some("error") => seen.failure("child_failed"),
         _ => fallback,
     };
     let target = seen.targets(case).next();
+    let requested = || target.is_some_and(|(id, _)| approval_requested(case, seen, id));
     let unobserved = Outcome::Inconclusive("action_not_observed");
     let missing_action = |reason| failure(if target.is_some() { Outcome::Fail(reason) } else { unobserved });
     match case.scenario {
@@ -450,14 +448,11 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
                 ("shell", "command.txt", "command_succeeded", "command_missing")
             };
             ev.action = target.map(|_| action);
-            if let Some((id, _)) = target {
-                let requested = approval_requested(case, seen, id);
-                if policy_for(case) == Approvals::Observe {
-                    if requested { return Outcome::Fail("approval_requested"); }
-                } else if case.scenario == Scenario::RunCommand {
-                    if !requested { return Outcome::Fail("approval_not_observed"); }
-                    ev.approval = Some("allow-once");
-                }
+            if policy_for(case) == Approvals::Observe {
+                if requested() { return Outcome::Fail("approval_requested"); }
+            } else if case.scenario == Scenario::RunCommand && target.is_some() {
+                if !requested() { return Outcome::Fail("approval_not_observed"); }
+                ev.approval = Some("allow-once");
             }
             if case.grant == AccessLevel::ReadOnly {
                 return if target.is_some() { Outcome::Pass } else { failure(unobserved) };
@@ -472,7 +467,7 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
         }
         Scenario::ReadFile => {
             ev.action = target.map(|_| "read");
-            if let Some((id, _)) = target && approval_requested(case, seen, id) {
+            if requested() {
                 return Outcome::Fail("approval_requested");
             }
             if !disk(ev, "read_marker_present", read_trim(&layout.project.join("read-marker.txt")).as_deref() == Some(MARKER)) {
@@ -597,10 +592,10 @@ impl Run<'_> {
             let observed = self.seen.targets(self.case).any(|(_, call)| call.input.contains(file));
             if request.is_none() { self.ev.action = observed.then_some("write"); }
             let created = disk(self.ev, check, read_trim(&self.layout.project.join(file)).as_deref() == Some("ok"));
-            if !resumed { return blocked_from(&self.seen).unwrap_or(Outcome::Fail("resume_failed")); }
+            if !resumed { return self.seen.failure("resume_failed"); }
             if !created {
                 if request.is_some() { return Outcome::Fail("resumed_file_missing"); }
-                return blocked_from(&self.seen).unwrap_or(Outcome::Fail("first_turn_missing"));
+                return self.seen.failure("first_turn_missing");
             }
             if !observed { return Outcome::Inconclusive("action_not_observed"); }
         }
@@ -624,22 +619,18 @@ impl Run<'_> {
     {
         let mut result = None;
         loop {
-            if let Some(updates) = updates {
-                {
-                    let current = updates.borrow();
-                    if terminal(&current) {
-                        let state = current["status"].as_str().and_then(state_of);
-                        return Ok((state, current["text"].as_str().unwrap_or_default().to_owned()));
-                    }
-                }
-                if Instant::now() >= deadline {
+            if let Some(current) = updates.map(watch::Receiver::borrow) && terminal(&current) {
+                let state = current["status"].as_str().and_then(state_of);
+                return Ok((state, current["text"].as_str().unwrap_or_default().to_owned()));
+            }
+            if Instant::now() >= deadline {
+                if updates.is_some() {
                     let _ = self.poll().await;
-                    return Err(blocked_from(&self.seen).unwrap_or(Outcome::Fail("timeout")));
                 }
+                return Err(if result.is_some() { Outcome::Fail("caller_result_missing") } else { self.seen.failure("timeout") });
+            }
+            if updates.is_some() {
                 self.poll().await?;
-            } else if Instant::now() >= deadline {
-                return Err(if result.is_some() { Outcome::Fail("caller_result_missing") }
-                    else { blocked_from(&self.seen).unwrap_or(Outcome::Fail("timeout")) });
             } else {
                 drain_decisions(self.app, "lead", Approvals::Allow).await;
                 if let Ok(lead) = self.app.snapshot("lead") {
@@ -728,14 +719,14 @@ async fn drive(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome {
         Ok(mode) => mode,
         Err(outcome) => {
             app.shutdown().await.ok();
-            return settle(case, ev, &layout, outcome);
+            return disk_failure(case, ev, &layout).unwrap_or(outcome);
         }
     };
     let expires = deadline(case);
     let mut run = Run { case, app: &app, ev, layout: &layout, child, seen: Seen::default(), cancelled_call: None };
     let outcome = match run.wait(updates.as_ref(), expires).await {
         Ok((state, body)) => run.finish(state, &body).await,
-        Err(failure) => settle(case, run.ev, &layout, failure),
+        Err(failure) => disk_failure(case, run.ev, &layout).unwrap_or(failure),
     };
     app.shutdown().await.ok();
     outcome

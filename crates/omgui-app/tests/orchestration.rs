@@ -13,7 +13,7 @@ use omgui_harness_runtime::{Adapter, SessionConfig};
 use omgui_core_api::{Draft, ElementKind, PatchSink, Value, attr};
 use omgui_core_api::DecisionKind;
 use omgui_harness::testing::{ScriptedAdapter, allow_once, vote, waiting_decision};
-use omgui_mcp::{Manager, Options, ServerSpec, Status, allow_all, to_output};
+use omgui_mcp::{Manager, Options, allow_all, to_output};
 use omgui_util_api::error::Errc;
 use serde_json::{Value as Json, json};
 
@@ -71,14 +71,14 @@ async fn delegated_launch_requires_user_review_and_parent_can_answer_the_child_q
     let (_directory, app) = application();
     let child_adapter = register(&app, ScriptedAdapter::new("claude").capabilities(Capabilities::host_tools())
         .with_delegation_access(&[AccessLevel::ReadOnly]).with_question()
-        .with_launch_review(vec![LaunchReviewFile { level: 0, path: "startup.md".into(), content: "Review me".into() }]));
+        .with_launch_review(common::startup_review()));
     start(&app, "parent").await;
     start(&app, "stranger").await;
     let parent = app.library().live("parent").unwrap().writer;
     let args = json!({"task":"Choose a color", "harness":"claude", "access":"read-only", "answer_by":"parent", "mode":"async"});
     RunningTurn::new(&app, "parent").call("mcp__loa__delegate", &args);
     let (child, mut updates, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await.unwrap();
-    let review = parent.with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval() && node.text.contains("startup.md")).unwrap().id);
+    let review = common::review_card(&parent);
     assert!(child_adapter.seen().configs.is_empty());
     assert!(app.binding(&child).is_none());
     app.answer("parent", review, allow_once("user")).await.unwrap();
@@ -308,10 +308,7 @@ fn done(output: ToolOutput) -> Json {
 async fn connect(servers: &[(&str, &SessionConfig)]) -> Manager {
     let manager = Manager::new(Options::default()).unwrap();
     for &(name, config) in servers {
-        let loa = config.mcp_servers.iter().find(|server| server.name == "loa").unwrap();
-        manager.add(ServerSpec::new(name, loa.transport.clone()).unwrap()).unwrap();
-        let mut status = manager.watch(name).unwrap();
-        tokio::time::timeout(Duration::from_secs(4), status.wait_for(|status| *status == Status::Running)).await.unwrap().unwrap();
+        common::connect_loa(&manager, name, config, 4).await;
     }
     manager
 }
@@ -623,19 +620,10 @@ async fn unverified_mapping_effective_rights_are_bounded_by_caller_ceiling() {
     app.shutdown().await.unwrap();
 }
 
-fn antigravity_ask_support() -> omgui_harness_runtime::DelegationSupport {
-    use omgui_harness_runtime::{DelegationSupport, LevelStatus};
-    DelegationSupport([
-        LevelStatus::Unverified { caveat: "auto may execute".into(), effective: AccessLevel::ReadOnly },
-        LevelStatus::Unverified { caveat: "auto may execute".into(), effective: AccessLevel::Ask },
-        LevelStatus::Unsupported { reason: "no".into() }, LevelStatus::Unsupported { reason: "no".into() },
-    ])
-}
-
 #[tokio::test]
 async fn compatibility_ask_launch_keeps_admission_through_interop_preparation() {
     let (_dir, app) = application();
-    let target = register(&app, ScriptedAdapter::new("antigravity").with_delegation_support(antigravity_ask_support())
+    let target = register(&app, ScriptedAdapter::new("antigravity").with_delegation_support(common::antigravity_ask_support())
         .capabilities(Capabilities::host_tools()));
     app.config().edit(|config| config.interop.allow("antigravity", false, true)).unwrap();
     start(&app, "parent").await;
@@ -654,7 +642,7 @@ async fn compatibility_ask_launch_keeps_admission_through_interop_preparation() 
 #[tokio::test]
 async fn legacy_antigravity_ask_journal_resumes_and_records_its_caveat() {
     let (dir, app) = application();
-    register(&app, ScriptedAdapter::new("antigravity").with_delegation_support(antigravity_ask_support()));
+    register(&app, ScriptedAdapter::new("antigravity").with_delegation_support(common::antigravity_ask_support()));
     app.config().edit(|config| config.interop.allow("antigravity", false, true)).unwrap();
     let writer = app.library().create("legacy").unwrap().writer;
     let attrs = [

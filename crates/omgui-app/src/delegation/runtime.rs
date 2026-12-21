@@ -670,14 +670,12 @@ impl Application {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omgui_bus_api::NodeKey;
-    use omgui_core_api::{DecisionStatus, Draft, ElementKind, PatchSink, Role, Value};
+    use omgui_core_api::{DecisionStatus, Draft, ElementKind, Value};
     use omgui_core_api::DecisionKind;
 
     #[tokio::test]
     async fn nested_batches_dispatch_only_their_own_jobs() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = Application::open_local(dir.path().into(), NodeKey([1; 32]), "local".into()).unwrap();
+        let (_dir, app) = Application::test_local("local");
         let (sender, events) = std::sync::mpsc::channel();
         let record = |name: &'static str| {
             let sender = sender.clone();
@@ -701,27 +699,25 @@ mod tests {
     async fn delayed_text_event_observes_intervening_decisions_and_turn_end() {
         let id = "stream";
         let (_dir, app, _) = crate::delegation::tests::scripted(&[id]).await;
-        let writer = app.library().live(id).unwrap().writer;
-        let root = writer.with_dom(|dom| dom.root().unwrap().id);
-        let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
-        let message = writer.commit(Draft::insert(turn, ElementKind::Message, [(attr::ROLE, Role::Assistant)], "")).unwrap().node;
+        let log = crate::tests::fixture::History::new(app.library().live(id).unwrap().writer);
+        let (turn, message) = log.entry(TurnStatus::Running, "");
         app.observe_orchestration(id);
         let status = || app.with_orchestration(|runtime| child_decisions::status(runtime, id, None));
         let busy = || app.with_orchestration(|runtime| crate::delegation::session_tools::busy(runtime, id));
         let append = || {
-            writer.commit(Draft::append(message, "more")).unwrap();
-            writer.with_dom(Dom::seq)
+            log.commit(Draft::append(message, "more"));
+            log.writer.with_dom(Dom::seq)
         };
         let emitted = append();
         let attrs = [(attr::KIND, Value::from(DecisionKind::Question)), (attr::STATUS, DecisionStatus::Waiting.into())];
-        let decision = writer.commit(Draft::insert(root, ElementKind::Decision, attrs, "Question")).unwrap().node;
+        let decision = log.commit(Draft::insert(log.root, ElementKind::Decision, attrs, "Question")).node;
         append();
         app.observe_revision(id, Some(emitted));
         assert_eq!(status()["status"], "waiting_for_input");
 
         app.track_orchestration_send(id);
-        writer.commit(Draft::remove(decision)).unwrap();
-        writer.commit(Draft::set(turn, attr::STATUS, TurnStatus::Done)).unwrap();
+        log.commit(Draft::remove(decision));
+        log.status(turn, TurnStatus::Done);
         app.observe_revision(id, Some(append()));
         assert_eq!(status()["status"], "working");
         assert!(!busy());

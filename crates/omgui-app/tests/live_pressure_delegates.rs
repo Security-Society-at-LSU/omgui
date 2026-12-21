@@ -7,6 +7,7 @@ mod turn;
 
 #[path = "common/lead.rs"]
 mod lead;
+use omgui_app::Application;
 use omgui_harness_omp::{OmpAdapter, OmpAdapterConfig, OMP_APPROVAL_MODES};
 use omgui_workload::{PressureState, Protection};
 use serde_json::json;

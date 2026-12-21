@@ -1,38 +1,34 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
-use omgui_bus_api::NodeKey;
+use crate::tests::{delegation::{poll, review_card, startup_review}, turn::RunningTurn};
+use tokio::sync::watch;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_tools_api::CallCtx;
-use omgui_harness_api::{Answer, Capabilities, LaunchReviewFile, Prompt};
+use omgui_harness_api::{Capabilities, Prompt};
 use omgui_harness_runtime::SessionConfig;
 use omgui_core_api::{CallStatus, DecisionStatus, Draft, ElementKind, PatchSink, TurnStatus, Value, attr};
 use omgui_core_api::NodeId;
-use omgui_core_api::answer;
-use omgui_harness::testing::ScriptedAdapter;
+use omgui_harness::testing::{ScriptedAdapter, allow_once};
 use omgui_util_api::error::Errc;
 use serde_json::{Value as Json, json};
 
 use super::*;
 
-fn test_app(cwd: &Path) -> Application {
-    let app = Application::open_local(cwd.into(), NodeKey([1; 32]), "test-node".into()).unwrap();
+fn test_app() -> (tempfile::TempDir, Application) {
+    let (dir, app) = Application::test_local("test-node");
     task_sample(&app, None, false);
-    app
+    (dir, app)
 }
 
 async fn application(review: bool) -> (tempfile::TempDir, Application, ScriptedAdapter) {
-    let dir = tempfile::tempdir().unwrap();
-    let cwd = dir.path();
-    let app = test_app(cwd);
+    let (dir, app) = test_app();
     let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools())
         .with_delegation_access(&[AccessLevel::ReadOnly]).with_question();
     app.register_adapter(Arc::new(parent), &["always-ask"]);
     let child = ScriptedAdapter::new("claude").with_delegation_access(&[AccessLevel::ReadOnly]);
-    let child = if review { child.with_launch_review(vec![LaunchReviewFile {
-        level: 0, path: "startup.md".into(), content: "Review me".into(),
-    }]) } else { child };
+    let child = if review { child.with_launch_review(startup_review()) } else { child };
     app.register_adapter(Arc::new(child.clone()), &[]);
-    app.start("omp", SessionConfig { session_id: "parent".into(), cwd: cwd.into(), approval_mode: Some("always-ask".into()), ..Default::default() }).await.unwrap();
+    app.start("omp", SessionConfig { approval_mode: Some("always-ask".into()), ..app.test_config("parent") }).await.unwrap();
     (dir, app, child)
 }
 
@@ -59,14 +55,19 @@ fn update(app: &Application, wake: bool, set: impl FnOnce(&mut Queue)) {
 
 fn delegate_call(app: &Application, request: &str) -> (NodeId, Json) {
     let writer = app.library().live("parent").unwrap().writer;
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    let turn = writer.with_dom(|dom| dom.turns().next_back().map(|turn| turn.id)).unwrap_or_else(|| {
-        writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node
-    });
-    let call = writer.commit(Draft::insert(turn, ElementKind::Call, [(attr::TOOL, Value::from("mcp__loa__delegate")), (attr::STATUS, CallStatus::Running.into())], "")).unwrap().node;
+    let current = writer.with_dom(|dom| dom.turns().next_back().map(|turn| turn.id));
+    let turn = match current {
+        Some(id) => RunningTurn { writer, id },
+        None => RunningTurn::start(writer),
+    };
     let args = json!({"task": request, "request_id": request, "harness": "claude", "access": "read-only", "mode": "async"});
-    writer.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], args.to_string())).unwrap();
-    (call, args)
+    (turn.call("mcp__loa__delegate", &args), args)
+}
+
+async fn delegate(app: &Application, request: &str) -> (NodeId, String, watch::Receiver<Json>) {
+    let (call, args) = delegate_call(app, request);
+    let (id, updates, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await.unwrap();
+    (call, id, updates)
 }
 
 async fn tool(app: &Application, name: &str, args: Json) -> Json {
@@ -75,13 +76,8 @@ async fn tool(app: &Application, name: &str, args: Json) -> Json {
     serde_json::from_str(&output.joined_text()).unwrap()
 }
 
-async fn until<T>(mut predicate: impl FnMut() -> Option<T>) -> T {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if let Some(value) = predicate() { return value; }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }).await.expect("launch boundary did not settle")
+async fn until<T>(predicate: impl FnMut() -> Option<T>) -> T {
+    poll(3, "launch boundary did not settle", predicate).await
 }
 
 #[tokio::test]
@@ -92,8 +88,7 @@ async fn session_wait_ignores_sibling_text_but_observes_a_turn_waiting_under_a_r
     let (_dir, app, child) = application(false).await;
     app.register_adapter(Arc::new(child.holding()), &[]);
     let launch = async |name: &str| {
-        let (_, args) = delegate_call(&app, name);
-        let (id, _, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await.unwrap();
+        let (_, id, _) = delegate(&app, name).await;
         let writer = until(|| app.library().live(&id)).await.writer;
         let turn = until(|| writer.with_dom(|dom| dom.iter().find(|n| n.is_open_turn()).map(|n| n.id))).await;
         app.observe_orchestration(&id);
@@ -140,13 +135,12 @@ async fn session_wait_ignores_sibling_text_but_observes_a_turn_waiting_under_a_r
 #[tokio::test]
 async fn discarded_branches_cannot_replace_a_live_interop_caller() {
     use omgui_harness_api::Feature;
-    let dir = tempfile::tempdir().unwrap();
-    let app = test_app(dir.path());
+    let (_dir, app) = test_app();
     let caps = Capabilities { features: vec![Feature::Compaction], ..Capabilities::host_tools() };
     let adapter = ScriptedAdapter::new("omp").capabilities(caps);
     app.register_adapter(Arc::new(adapter.clone()), &["always-ask", "yolo"]);
     let config = |id: &str, mode: &str| SessionConfig {
-        session_id: id.into(), cwd: dir.path().into(), approval_mode: Some(mode.into()), ..Default::default()
+        approval_mode: Some(mode.into()), ..app.test_config(id)
     };
     let original = SessionConfig { project: Some("restricted".into()), ..config("source", "always-ask") };
     let live = app.start("omp", original).await.unwrap();
@@ -167,12 +161,11 @@ async fn discarded_branches_cannot_replace_a_live_interop_caller() {
 
 #[tokio::test]
 async fn translated_compaction_binds_only_the_admitted_successor() {
-    let (dir, app, _) = application(false).await;
-    let config = |id: &str| SessionConfig { session_id: id.into(), cwd: dir.path().into(), ..Default::default() };
-    let error = app.compact("parent", config("parent"), None).await.err().unwrap();
+    let (_dir, app, _) = application(false).await;
+    let error = app.compact("parent", app.test_config("parent"), None).await.err().unwrap();
     assert_eq!(error.code, Errc::InvalidArgument);
     let summarize: omgui_base_api::Summarize = Arc::new(|_, _| Box::pin(async { Ok("summary".into()) }));
-    let next = app.compact_prepared("parent", config("next"), None, summarize).await.unwrap().unwrap();
+    let next = app.compact_prepared("parent", app.test_config("next"), None, summarize).await.unwrap().unwrap();
     assert!(app.binding("parent").is_none());
     assert!(Arc::ptr_eq(&next, &app.binding("next").unwrap()));
     let dom = app.snapshot("next").unwrap();
@@ -194,12 +187,10 @@ async fn pressure_delegate_queue_deduplicates_cancels_and_wakes_one_per_sample()
     assert_eq!(tool(&app, "task_status", json!({"id": first_id})).await, first);
     assert_eq!(tool(&app, "task_wait", json!({"id": first_id, "timeout_ms": 0})).await, first);
 
-    let (_, args) = delegate_call(&app, "cancel");
-    let cancelled = tool(&app, "delegate", args).await;
+    let cancelled = tool(&app, "delegate", delegate_call(&app, "cancel").1).await;
     let cancelled = cancelled["id"].as_str().unwrap();
     assert_eq!(tool(&app, "task_cancel", json!({"id": cancelled})).await["status"], "cancelled");
-    let (_, args) = delegate_call(&app, "last");
-    let last = tool(&app, "delegate", args).await;
+    let last = tool(&app, "delegate", delegate_call(&app, "last").1).await;
     let last_id = last["id"].as_str().unwrap();
     assert_eq!(tool(&app, "workload_status", json!({})).await["admission"]["queued"]["delegates"], 2);
     let admission = app.launch_admission_status();
@@ -220,14 +211,11 @@ async fn pressure_delegate_queue_deduplicates_cancels_and_wakes_one_per_sample()
 
 #[tokio::test]
 async fn pressure_hold_leaves_existing_interactive_sessions_responsive() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = test_app(dir.path());
+    let (_dir, app) = test_app();
     let harness = ScriptedAdapter::new("omp");
     app.register_adapter(Arc::new(harness.clone()), &[]);
     for id in ["chat-a", "chat-b"] {
-        app.start("omp", SessionConfig {
-            session_id: id.into(), cwd: dir.path().into(), ..Default::default()
-        }).await.unwrap();
+        app.start("omp", app.test_config(id)).await.unwrap();
     }
     sample(&app, PressureState::Hold, 1, true, true);
     let first = app.send("chat-a", Prompt { text: "first chat".into(), ..Default::default() });
@@ -244,8 +232,7 @@ async fn pressure_hold_leaves_existing_interactive_sessions_responsive() {
 async fn pressure_delegate_revalidates_cancelled_call_and_closed_parent() {
     let (_dir, app, adapter) = application(false).await;
     sample(&app, PressureState::Hold, 1, true, false);
-    let (call, args) = delegate_call(&app, "cancelled call");
-    let (_, mut updates, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await.unwrap();
+    let (call, _, mut updates) = delegate(&app, "cancelled call").await;
     let writer = app.library().live("parent").unwrap().writer;
     writer.commit(Draft::set(call, attr::STATUS, CallStatus::Cancelled)).unwrap();
     sample(&app, PressureState::Watch, 2, true, true);
@@ -253,8 +240,7 @@ async fn pressure_delegate_revalidates_cancelled_call_and_closed_parent() {
     assert_eq!(updates.borrow_and_update()["text"], "parent_call_inactive");
 
     sample(&app, PressureState::Hold, 3, true, false);
-    let (_, args) = delegate_call(&app, "closed parent");
-    let (_, updates, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await.unwrap();
+    let (_, _, updates) = delegate(&app, "closed parent").await;
     app.close("parent", false).await.unwrap();
     sample(&app, PressureState::Normal, 4, true, true);
     assert_eq!(updates.borrow()["status"], "cancelled");
@@ -266,12 +252,11 @@ async fn pressure_delegate_revalidates_cancelled_call_and_closed_parent() {
 async fn pressure_review_stays_queued_after_approval_and_rechecks_policy() {
     let (_dir, app, adapter) = application(true).await;
     sample(&app, PressureState::Watch, 1, true, false);
-    let (_, args) = delegate_call(&app, "review");
-    let (id, updates, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await.unwrap();
+    let (_, id, updates) = delegate(&app, "review").await;
     let writer = app.library().live("parent").unwrap().writer;
-    let card = writer.with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval() && node.text.contains("startup.md")).unwrap().id);
+    let card = review_card(&writer);
     sample(&app, PressureState::Hold, 2, true, false);
-    app.answer("parent", card, Answer { values: vec![answer::ALLOW_ONCE.into()], by: "user".into(), ..Default::default() }).await.unwrap();
+    app.answer("parent", card, allow_once("user")).await.unwrap();
     assert_eq!(tool(&app, "task_status", json!({"id": id})).await["status"], "queued");
     assert!(adapter.seen().configs.is_empty());
     app.config().edit(|config| config.interop.enabled = false).unwrap();
@@ -286,8 +271,7 @@ async fn pressure_review_stays_queued_after_approval_and_rechecks_policy() {
 async fn pressure_shadow_reports_without_delaying_delegate() {
     let (_dir, app, adapter) = application(false).await;
     sample(&app, PressureState::Hold, 5, false, false);
-    let (_, args) = delegate_call(&app, "shadow");
-    let delegated = tool(&app, "delegate", args).await;
+    let delegated = tool(&app, "delegate", delegate_call(&app, "shadow").1).await;
     assert_ne!(delegated["status"], "queued");
     let id = delegated["id"].as_str().unwrap();
     until(|| app.binding(id)).await;
@@ -337,8 +321,7 @@ fn admission_probe(app: &Application) -> std::sync::mpsc::Receiver<String> {
 
 #[tokio::test]
 async fn extension_reservations_use_exact_program_and_session_budgets() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = test_app(dir.path());
+    let (_dir, app) = test_app();
     sample(&app, PressureState::Normal, 1, false, false);
     let budget = |current| Some(TaskBudget { current, limit: 768 });
     task_sample(&app, budget(700), false);
@@ -352,19 +335,16 @@ async fn extension_reservations_use_exact_program_and_session_budgets() {
             assert_eq!((counts.extension_agents, counts.extension_programs), (1, 1));
         });
     }
-    task_sample(&app, budget(688), true);
-    assert_eq!(launched.try_recv().unwrap(), "program");
-    task_sample(&app, budget(577), true);
-    assert!(launched.try_recv().is_err());
-    task_sample(&app, budget(576), true);
-    assert_eq!(launched.try_recv().unwrap(), "agent");
+    for (current, expected) in [(688, Some("program")), (577, None), (576, Some("agent"))] {
+        task_sample(&app, budget(current), true);
+        assert_eq!(launched.try_recv().ok().as_deref(), expected, "current={current}");
+    }
     app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn extension_launches_share_the_recovery_sample_and_defer_impossible_limits_to_the_kernel() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = test_app(dir.path());
+    let (_dir, app) = test_app();
     sample(&app, PressureState::Hold, 1, true, false);
     task_sample(&app, Some(TaskBudget { current: 0, limit: 100 }), false);
     let launched = admission_probe(&app);
@@ -397,8 +377,7 @@ async fn task_budget_leaves_a_session_reservation_that_cannot_fit_to_the_kernel(
     let (_dir, app, _) = application(false).await;
     sample(&app, PressureState::Normal, 1, false, false);
     task_sample(&app, Some(TaskBudget { current: 0, limit: 100 }), false);
-    let (_, args) = delegate_call(&app, "capacity");
-    let reply = tool(&app, "delegate", args).await;
+    let reply = tool(&app, "delegate", delegate_call(&app, "capacity").1).await;
     let id = reply["id"].as_str().unwrap();
     until(|| app.binding(id)).await;
     assert_ne!(reply["status"], "queued");
@@ -429,12 +408,11 @@ async fn task_budget_reports_host_capacity_while_a_delegate_is_queued() {
 async fn task_budget_defers_a_reviewed_launch_after_approval() {
     let (_dir, app, adapter) = application(true).await;
     sample(&app, PressureState::Normal, 1, false, false);
-    let (_, args) = delegate_call(&app, "review capacity");
-    let (id, mut updates, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await.unwrap();
+    let (_, id, mut updates) = delegate(&app, "review capacity").await;
     let writer = app.library().live("parent").unwrap().writer;
-    let card = writer.with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval() && node.text.contains("startup.md")).unwrap().id);
+    let card = review_card(&writer);
     task_sample(&app, Some(TaskBudget { current: 700, limit: 768 }), false);
-    app.answer("parent", card, Answer { values: vec![answer::ALLOW_ONCE.into()], by: "user".into(), ..Default::default() }).await.unwrap();
+    app.answer("parent", card, allow_once("user")).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), updates.wait_for(|status| status["reason"] == "host_capacity")).await.unwrap().unwrap();
     assert!(adapter.seen().configs.is_empty());
 

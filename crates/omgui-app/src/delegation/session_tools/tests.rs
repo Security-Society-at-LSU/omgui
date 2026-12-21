@@ -53,9 +53,7 @@ async fn ready_and_mixed_waits_do_not_register_and_a_change_before_first_poll_is
         record_lineage(&app.library().live(id).unwrap().writer, "parent", job, id, AccessLevel::ReadOnly).unwrap();
     }
     app.finish_delegation("done", JobStatus::Done, "finished".into());
-    let writer = app.library().live("busy").unwrap().writer;
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
+    let turn = crate::tests::turn::RunningTurn::new(&app, "busy");
     app.observe_orchestration("busy");
     let read = |ids: &[&str]| app.with_orchestration(|runtime| {
         let op = Operation::Wait(ids.iter().map(|id| id.to_string()).collect());
@@ -81,7 +79,7 @@ async fn ready_and_mixed_waits_do_not_register_and_a_change_before_first_poll_is
         if ids.len() == 2 { assert_eq!(value["sessions"][1]["status"], "working"); }
         assert_eq!(groups.locked().len(), 1);
     }
-    writer.commit(Draft::set(turn, attr::STATUS, TurnStatus::Waiting)).unwrap();
+    turn.writer.commit(Draft::set(turn.id, attr::STATUS, TurnStatus::Waiting)).unwrap();
     app.observe_orchestration("busy");
     for events in &held { assert!(events.receiver.has_changed().unwrap()); }
     let value = ready(&["busy"]);
