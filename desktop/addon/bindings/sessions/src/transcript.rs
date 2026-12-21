@@ -36,19 +36,26 @@ pub fn preview(dom: &Dom) -> Value {
 #[derive(PartialEq, Eq)]
 enum View { Transcript, LocalChat, History, Agent, Preview }
 
+enum Row<'a> {
+    Message(&'a Node, &'static str),
+    Call(&'a Node),
+    Job(&'a Node),
+    Ready(Value),
+}
+
 fn project_transcript(dom: &Dom, view: View) -> Value {
     let local = matches!(view, View::LocalChat | View::History);
     let live = matches!(view, View::Transcript | View::LocalChat);
     let root = dom.root();
     let latest_turn = crate::latest_turn(dom);
-    let approvals = collect_approvals(dom);
+    let mut approvals = ApprovalLookup::default();
+    let mut active_nodes = Vec::new();
     let mut shells = LegacyShells::default();
     let mut decisions = Vec::new();
     let mut messages = Vec::new();
     let (mut turn, mut trailing) = (Vec::new(), Vec::new());
     let mut last = 0;
     let mut working = false;
-    let mut current_activity = None;
     for child in root.into_iter().flat_map(|root| dom.children(root.id)) {
         let is_turn = child.kind == ElementKind::Turn;
         if is_turn { merge_turn(&mut messages, &mut turn, &mut trailing); }
@@ -62,19 +69,26 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
         let activity_parent = if is_turn { child.id } else { child.parent };
         for node in dom.descendants(child.id) {
             if live && active && node.parent == activity_parent {
-                consider_activity(dom, &approvals, &mut current_activity, node);
+                active_nodes.push(node);
             }
             let row = match node.kind {
-                ElementKind::Decision if !matches!(view, View::Agent | View::Preview) => {
-                    decisions.extend(crate::decisions::project_card(dom, node, latest_turn.map(|turn| turn.id), live));
+                ElementKind::Decision => {
+                    if node.id == child.id || is_turn && (node.parent == child.id || dom.get(node.parent)
+                        .is_some_and(|parent| parent.kind == ElementKind::Call && parent.parent == child.id))
+                    {
+                        approvals.record(dom, node);
+                    }
+                    if !matches!(view, View::Agent | View::Preview) {
+                        decisions.extend(crate::decisions::project_card(dom, node, latest_turn.map(|turn| turn.id), live));
+                    }
                     continue;
                 }
-                ElementKind::Message => project_message(node),
-                ElementKind::Call => Some(project_call(dom, &approvals, node)),
+                ElementKind::Message => message(node),
+                ElementKind::Call => Some(Row::Call(node)),
                 ElementKind::Compaction if local && !node.text.trim().is_empty() =>
-                    Some(row(node, "system", format!("Context compacted\n\n{}", node.text))),
-                ElementKind::Job if !mirrors_shell_call(dom, node, &mut shells) => Some(project_job(node)),
-                ElementKind::Ext => project_notice(node),
+                    Some(Row::Ready(row(node, "system", format!("Context compacted\n\n{}", node.text)))),
+                ElementKind::Job if !mirrors_shell_call(dom, node, &mut shells) => Some(Row::Job(node)),
+                ElementKind::Ext => project_notice(node).map(Row::Ready),
                 _ => None,
             };
             let Some(row) = row else { continue };
@@ -84,6 +98,12 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
         }
     }
     merge_turn(&mut messages, &mut turn, &mut trailing);
+    let messages = messages.into_iter().filter_map(|row| match row {
+        Row::Message(node, role) => project_message(node, role, false),
+        Row::Call(node) => Some(project_call(dom, &approvals, node)),
+        Row::Job(node) => Some(project_job(node)),
+        Row::Ready(value) => Some(value),
+    });
     if view == View::Preview { return tail_lines(messages, PREVIEW_LINES); }
     let status = match latest_turn.and_then(|turn| turn.str_attr(attr::STATUS)).and_then(TurnStatus::parse) {
         Some(TurnStatus::Running) => "Running",
@@ -94,7 +114,7 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
         _ => root.and_then(|root| root.str_attr(attr::STATUS)).unwrap_or_default().trim(),
     };
     let mut view = Map::from_iter([
-        ("messages".into(), Value::Array(messages)),
+        ("messages".into(), Value::Array(messages.collect())),
         ("status".into(), Value::String(status.to_owned())),
         ("working".into(), Value::Bool(live && working)),
         ("decisions".into(), Value::Array(decisions)),
@@ -103,7 +123,9 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
     if !todos.is_empty() {
         view.insert("todos".into(), Value::Array(todos.into_iter().map(project_todo).collect()));
     }
-    if let Some((_, _, kind, detail)) = current_activity {
+    let activity = active_nodes.into_iter().filter_map(|node| live_activity(dom, &approvals, node))
+        .max_by_key(|&(priority, id, _, _)| (priority, id));
+    if let Some((_, _, kind, detail)) = activity {
         let mut activity = serde_json::json!({ "kind": kind });
         if let Some(detail) = detail.and_then(summary_line) {
             let preview = clip_text(detail, 160).unwrap_or_else(|| detail.to_owned());
@@ -123,12 +145,11 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
 
 const PREVIEW_LINES: usize = 5;
 
-fn tail_lines(messages: Vec<Value>, mut remaining: usize) -> Value {
+fn tail_lines(messages: impl DoubleEndedIterator<Item = Value>, mut remaining: usize) -> Value {
     let mut rows = Vec::new();
-    for mut message in messages.into_iter().rev() {
-        if remaining == 0 {
-            break;
-        }
+    let mut messages = messages.rev();
+    while remaining > 0 {
+        let Some(mut message) = messages.next() else { break };
         let (id, role, activity) = (&message["id"], &message["role"], message.get("activity"));
         let text = message["text"].as_str().unwrap_or_default();
         if role == "tool" && let Some(activity) = activity.filter(|activity| activity.get("preview").is_some() || !text.is_empty()) {
@@ -157,7 +178,7 @@ pub(crate) fn project_commands(dom: &Dom, binding_harness: Option<&str>) -> Opti
     let binding_harness = binding_harness?;
     let root = dom.root()?;
     let protocol = root.str_attr(attr::HARNESS)?;
-    let commands = if protocol == HARNESS {
+    let mut commands = if protocol == HARNESS {
         if binding_harness != HARNESS { return None; }
         let since = root.int_attr(COMMANDS_SINCE).and_then(|id| u64::try_from(id).ok()).unwrap_or_default();
         latest_omp_commands(dom, NodeId(since))?
@@ -166,9 +187,9 @@ pub(crate) fn project_commands(dom: &Dom, binding_harness: Option<&str>) -> Opti
     } else {
         return None;
     };
-    let commands = commands.into_iter().filter_map(|mut command| {
-        let object = command.as_object_mut()?;
-        object.get("name")?.as_str()?;
+    commands.retain_mut(|command| {
+        let Some(object) = command.as_object_mut() else { return false };
+        if !object.get("name").is_some_and(Value::is_string) { return false; }
         object.retain(|key, value| match key.as_str() {
             "name" => true,
             "description" => value.is_string(),
@@ -178,9 +199,9 @@ pub(crate) fn project_commands(dom: &Dom, binding_harness: Option<&str>) -> Opti
             }),
             _ => false,
         });
-        Some(command)
+        true
     });
-    Some(Value::Array(commands.collect()))
+    Some(Value::Array(commands))
 }
 
 fn project_todo(node: &Node) -> Value {
@@ -216,6 +237,39 @@ struct ApprovalLookup<'a> {
 }
 
 impl<'a> ApprovalLookup<'a> {
+    fn record(&mut self, dom: &'a Dom, node: &'a Node) {
+        let Some(root) = dom.root() else { return };
+        if node.str_attr(attr::KIND) != Some(DecisionKind::Approval.into()) { return; }
+        let Some(call) = linked_call(dom, node) else {
+            if root.str_attr(attr::HARNESS) == Some("omp")
+                && node.attr(attr::OPTIONS).and_then(|options| options.as_list()).is_some_and(|options| {
+                    options.iter().any(|option| option.as_str() == Some(answer::DENY))
+                        && options.iter().any(|option| matches!(option.as_str(), Some(answer::ALLOW_ONCE | answer::ALLOW_SESSION)))
+                })
+            {
+                self.unlinked.entry(node.parent).or_default().push(node);
+            }
+            return;
+        };
+        let entry = self.linked.entry(call.id).or_insert((node.id, None));
+        if node.id < entry.0 { return; }
+        let choice = node.attr(attr::ANSWER).and_then(|values| values.as_list())
+            .and_then(|values| values.first()).and_then(|value| value.as_str());
+        let block = match node.str_attr(attr::STATUS).and_then(DecisionStatus::parse) {
+            Some(DecisionStatus::Waiting) => Some(ApprovalBlock::Waiting),
+            Some(DecisionStatus::Answered) if choice == Some(answer::DENY) => {
+                let by = node.str_attr(attr::BY).and_then(|by| {
+                    if Some(by) == root.str_attr(attr::NODE) { Some("the session owner") } else { summary_line(by) }
+                });
+                Some(ApprovalBlock::Denied(by))
+            }
+            Some(DecisionStatus::Cancelled) if !matches!(choice, Some(answer::ALLOW_ONCE | answer::ALLOW_SESSION)) =>
+                Some(ApprovalBlock::Cancelled),
+            _ => None,
+        };
+        *entry = (node.id, block);
+    }
+
     fn block(&self, call: NodeId) -> Option<ApprovalBlock<'a>> {
         self.linked.get(&call).and_then(|&(_, block)| block)
     }
@@ -241,60 +295,9 @@ fn linked_call<'a>(dom: &'a Dom, node: &Node) -> Option<&'a Node> {
     explicit_call(dom, node).or_else(|| dom.get(node.parent).filter(|n| n.kind == ElementKind::Call))
 }
 
-fn collect_approvals<'a>(dom: &'a Dom) -> ApprovalLookup<'a> {
-    let mut approvals = ApprovalLookup::default();
-    let Some(root) = dom.root() else { return approvals; };
-    let owner = root.str_attr(attr::NODE);
-    let mut record = |node: &'a Node| {
-        if node.str_attr(attr::KIND) != Some(DecisionKind::Approval.into()) { return; }
-        let Some(call) = linked_call(dom, node) else {
-            if root.str_attr(attr::HARNESS) == Some("omp")
-                && node.attr(attr::OPTIONS).and_then(|options| options.as_list()).is_some_and(|options| {
-                    options.iter().any(|option| option.as_str() == Some(answer::DENY))
-                        && options.iter().any(|option| matches!(option.as_str(), Some(answer::ALLOW_ONCE | answer::ALLOW_SESSION)))
-                })
-            {
-                approvals.unlinked.entry(node.parent).or_default().push(node);
-            }
-            return;
-        };
-        let entry = approvals.linked.entry(call.id).or_insert((node.id, None));
-        if node.id < entry.0 { return; }
-        let choice = node.attr(attr::ANSWER).and_then(|values| values.as_list())
-            .and_then(|values| values.first()).and_then(|value| value.as_str());
-        let block = match node.str_attr(attr::STATUS).and_then(DecisionStatus::parse) {
-            Some(DecisionStatus::Waiting) => Some(ApprovalBlock::Waiting),
-            Some(DecisionStatus::Answered) if choice == Some(answer::DENY) => {
-                let by = node.str_attr(attr::BY).and_then(|by| {
-                    if Some(by) == owner { Some("the session owner") } else { summary_line(by) }
-                });
-                Some(ApprovalBlock::Denied(by))
-            }
-            Some(DecisionStatus::Cancelled) if !matches!(choice, Some(answer::ALLOW_ONCE | answer::ALLOW_SESSION)) =>
-                Some(ApprovalBlock::Cancelled),
-            _ => None,
-        };
-        *entry = (node.id, block);
-    };
-    for node in dom.children(root.id) {
-        match node.kind {
-            ElementKind::Decision => record(node),
-            ElementKind::Turn => for child in dom.children(node.id) {
-                match child.kind {
-                    ElementKind::Decision => record(child),
-                    ElementKind::Call => dom.children_of_kind(child.id, ElementKind::Decision).for_each(&mut record),
-                    _ => {}
-                }
-            },
-            _ => {}
-        }
-    }
-    approvals
-}
-
 type LiveActivity<'a> = (u8, NodeId, &'static str, Option<&'a str>);
 
-fn consider_activity<'a>(dom: &Dom, approvals: &ApprovalLookup<'_>, current: &mut Option<LiveActivity<'a>>, node: &'a Node) {
+fn live_activity<'a>(dom: &Dom, approvals: &ApprovalLookup<'_>, node: &'a Node) -> Option<LiveActivity<'a>> {
     let (priority, kind, detail) = match node.kind {
         ElementKind::Message if is_omp_retry(node) =>
             (3, "retry", Some(node.text.strip_prefix("Retrying ").unwrap_or(&node.text))),
@@ -307,20 +310,18 @@ fn consider_activity<'a>(dom: &Dom, approvals: &ApprovalLookup<'_>, current: &mu
             let shell = is_shell(node);
             if shell && (!approvals.linked.is_empty() || !approvals.unlinked.is_empty())
                 && linked_call(dom, node).is_some_and(|call| !approvals.shows_live_call(dom, call)) {
-                return;
+                return None;
             }
             (2, "tool", Some(if shell { "shell" } else { "agent task" }))
         }
         ElementKind::Message if node.is_thinking() && node.str_attr(attr::STATUS) == Some(MessageStatus::Streaming.as_str()) =>
             (1, "thinking", None),
-        _ => return,
+        _ => return None,
     };
-    if current.is_none_or(|(previous, id, _, _)| (priority, node.id) > (previous, id)) {
-        *current = Some((priority, node.id, kind, detail));
-    }
+    Some((priority, node.id, kind, detail))
 }
 
-fn merge_turn(messages: &mut Vec<Value>, turn: &mut Vec<(i64, Value)>, trailing: &mut Vec<(i64, Value)>) {
+fn merge_turn<T>(messages: &mut Vec<T>, turn: &mut Vec<(i64, T)>, trailing: &mut Vec<(i64, T)>) {
     let mut trailing = trailing.drain(..).peekable();
     for (at, row) in turn.drain(..) {
         while let Some((_, row)) = trailing.next_if(|(started, _)| *started < at) { messages.push(row); }
@@ -329,7 +330,7 @@ fn merge_turn(messages: &mut Vec<Value>, turn: &mut Vec<(i64, Value)>, trailing:
     messages.extend(trailing.map(|(_, row)| row));
 }
 
-fn project_message(node: &Node) -> Option<Value> {
+fn message(node: &Node) -> Option<Row<'_>> {
     let role = match node.str_attr(attr::ROLE).and_then(Role::parse)? {
         _ if node.is_thinking() => "reasoning",
         Role::System if node.str_attr(attr::BY) == Some("irc") => "irc",
@@ -337,6 +338,14 @@ fn project_message(node: &Node) -> Option<Value> {
         Role::User if node.str_attr(attr::BY) == Some("delegate") => Role::System.as_str(),
         role => role.as_str(),
     };
+    if node.text.trim().is_empty() {
+        project_message(node, role, true).map(Row::Ready)
+    } else {
+        Some(Row::Message(node, role))
+    }
+}
+
+fn project_message(node: &Node, role: &str, blank: bool) -> Option<Value> {
     let text = node.text.as_str();
     let status = node.str_attr(attr::STATUS).and_then(MessageStatus::parse);
     let (images, files) = if role == Role::User.as_str() {
@@ -345,14 +354,14 @@ fn project_message(node: &Node) -> Option<Value> {
         Default::default()
     };
     let marker = match status {
-        Some(MessageStatus::Error) if role == Role::Assistant.as_str() || text.trim().is_empty() => Some("Failed"),
+        Some(MessageStatus::Error) if role == Role::Assistant.as_str() || blank => Some("Failed"),
         Some(MessageStatus::Cancelled) if role == Role::Assistant.as_str() => Some("[interrupted]"),
         _ => None,
     };
     let text = match marker {
-        Some(marker) if text.trim().is_empty() => marker.to_owned(),
+        Some(marker) if blank => marker.to_owned(),
         Some(marker) => format!("{text}\n\n{marker}"),
-        None if text.trim().is_empty() && images.is_empty() && files.is_empty() => return None,
+        None if blank && images.is_empty() && files.is_empty() => return None,
         None => text.to_owned(),
     };
     let mut projected = message_row(node.id.to_string(), role, text, images, files);
@@ -543,7 +552,9 @@ fn single_patch_path(input: &str) -> Option<&str> {
 
 fn with_preview(mut activity: Value, kind: &str, input: String, output: &str, path: Option<String>, started_at: Option<i64>) -> Value {
     if !input.is_empty() || !output.is_empty() || started_at.is_some() {
-        let mut preview = serde_json::json!({ "kind": kind, "input": input, "output": output });
+        let mut preview = serde_json::json!({ "kind": kind });
+        preview["input"] = input.into();
+        preview["output"] = output.into();
         if let Some(path) = path { preview["path"] = path.into(); }
         if let Some(started_at) = started_at { preview["startedAt"] = started_at.into(); }
         activity["preview"] = preview;
@@ -839,15 +850,20 @@ mod tests {
         ]));
     }
 
+    fn failed_inspection(w: DomWriter<'_>, turn: NodeId) -> NodeId {
+        let call = w.insert(turn, ElementKind::Call, [(attr::TOOL, "bash"), (attr::STATUS, "error")], "").unwrap();
+        w.insert(call, ElementKind::Input, [(attr::FORMAT, "text")], "inspect").unwrap();
+        w.insert(call, ElementKind::Result, [(attr::IS_ERROR, true)], "permission denied").unwrap();
+        call
+    }
+
     #[test]
     fn projects_journal_order_and_in_place_stream_updates() {
         let (sink, root, turn) = turn_fixture("omp", TurnStatus::Running);
         let w = DomWriter::new(&sink).at(1);
         let user = w.insert(turn, ElementKind::Message, [(attr::ROLE, Role::User)], "Check the result").unwrap();
         let thought = w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant"), (attr::KIND, "thinking")], "I should inspect it.").unwrap();
-        let call = w.insert(turn, ElementKind::Call, [(attr::TOOL, "bash"), (attr::STATUS, "error")], "").unwrap();
-        w.insert(call, ElementKind::Input, [(attr::FORMAT, "text")], "inspect").unwrap();
-        w.insert(call, ElementKind::Result, [(attr::IS_ERROR, true)], "permission denied").unwrap();
+        let call = failed_inspection(w, turn);
         w.insert(turn, ElementKind::Job, [(attr::KIND, Attr::from("shell")), (attr::CALL, call.into())], "permission denied").unwrap();
         let assistant = w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant"), (attr::STATUS, "streaming")], "").unwrap();
         let mut notice = Draft::insert(root, ElementKind::Message, [(attr::ROLE, Role::System)], "Restored session");
@@ -941,7 +957,9 @@ mod tests {
 
     fn omp_frame(sink: &MemorySink, mapper: &mut impl Transcript, at: i64, frame: Value) -> Value {
         mapper.frame(frame, &DomWriter::new(sink).at(at));
-        sink.with_dom(project)
+        let transcript = sink.with_dom(project);
+        assert_eq!(sink.with_dom(preview), tail(transcript["messages"].clone()));
+        transcript
     }
 
     #[test]
@@ -1116,6 +1134,7 @@ mod tests {
             assert!(waiting.get("composerActivity").is_none());
 
             let denied = answer_omp_approval(&sink, &mut mapper, &waiting, answer::DENY, by);
+            assert_eq!(sink.with_dom(preview), tail(denied["messages"].clone()));
             assert_eq!(denied["decisions"], json!([]));
             assert!(denied.get("composerActivity").is_none());
             assert_eq!(denied["messages"][0]["id"], waiting["messages"][0]["id"]);
@@ -1417,7 +1436,9 @@ mod tests {
             (omgui_core_api::schema::native_attr::OMP_ENTRY,
                 r#"{"message":{"content":[{"type":"image","data":"private"},{"type":"image","url":"https://example.invalid/"}]}}"#.into()),
         ], "").unwrap();
-        assert_eq!(sink.with_dom(project)["messages"], json!([
+        let messages = sink.with_dom(project)["messages"].take();
+        assert_eq!(sink.with_dom(preview), tail(messages.clone()));
+        assert_eq!(messages, json!([
             {"id":user.to_string(), "role":"user", "text":"", "images":[{"key":null,"label":"Image 7"}]},
             {"id":literal.to_string(), "role":"user", "text":"Type [Image #8] literally"},
             {"id":imported.to_string(), "role":"user", "text":"", "images":[{"key":null,"label":"Image 1"},{"key":null,"label":"Image 2"}]},
@@ -1431,7 +1452,7 @@ mod tests {
 
     fn tail(messages: Value) -> Value {
         let Value::Array(messages) = messages else { unreachable!() };
-        tail_lines(messages, PREVIEW_LINES)
+        tail_lines(messages.into_iter(), PREVIEW_LINES)
     }
 
     #[test]
@@ -1493,11 +1514,10 @@ mod tests {
         let (sink, _, turn) = turn_fixture("omp", TurnStatus::Running);
         let w = DomWriter::new(&sink).at(1);
         let user = w.insert(turn, ElementKind::Message, [(attr::ROLE, Role::User)], "earlier line\n".repeat(200)).unwrap();
-        let call = w.insert(turn, ElementKind::Call, [(attr::TOOL, "bash"), (attr::STATUS, "error")], "").unwrap();
-        w.insert(call, ElementKind::Input, [(attr::FORMAT, "text")], "inspect").unwrap();
-        w.insert(call, ElementKind::Result, [(attr::IS_ERROR, true)], "permission denied").unwrap();
+        let call = failed_inspection(w, turn);
         let answer = w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant")], "It failed.\r\nRetrying\n").unwrap();
         let (full, preview) = sink.with_dom(|dom| (project(dom), preview(dom)));
+        assert_eq!(preview, tail(full["messages"].clone()));
         assert_eq!(preview, json!([
             {"id":user.to_string(), "role":"user", "text":"earlier line\nearlier line"},
             {"id":call.to_string(), "role":"tool", "text":"", "activity":{"kind":"command", "label":"Ran inspect", "status":"error", "durationMs":null,

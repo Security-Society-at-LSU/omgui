@@ -273,28 +273,16 @@ fn validate_form(schema: Option<&str>, submission: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use omgui_core::DomEdit;
+    use crate::fixtures::{journal, node};
     use super::*;
     use omgui_core_api::Value as Attr;
 
     fn card(id: NodeId, kind: DecisionKind, attrs: &[(&str, Attr)]) -> Node {
-        let mut node = Node {
-            id, kind: ElementKind::Decision, parent: NodeId(1), children: Vec::new(),
-            attrs: [(attr::STATUS.into(), "waiting".into()), (attr::KIND.into(), kind.into())].into(),
-            text: "Prompt body".into(), created: 1,
-        };
-        node.attrs.extend(attrs.iter().map(|(name, v)| ((*name).into(), v.clone())));
-        node
-    }
-
-    fn journal(harness: &str, nodes: Vec<Node>) -> Dom {
-        let root = Node {
-            id: NodeId(1), kind: ElementKind::Session, parent: omgui_core_api::DOCUMENT,
-            children: nodes.iter().filter(|node| node.parent == NodeId(1)).map(|node| node.id).collect(),
-            attrs: [(attr::HARNESS.into(), harness.into())].into(), text: String::new(), created: 0,
-        };
-        let next = NodeId(nodes.iter().map(|node| node.id.0).max().unwrap_or(1) + 1);
-        Dom::from_parts(std::iter::once(root).chain(nodes), next, 1).unwrap()
+        let mut card = node(id.0, 1, ElementKind::Decision, &[], &[
+            (attr::STATUS, "waiting".into()), (attr::KIND, kind.into()),
+        ]);
+        card.attrs.extend(attrs.iter().map(|(name, v)| ((*name).into(), v.clone())));
+        Node { text: "Prompt body".into(), created: 1, ..card }
     }
 
     fn reply(dom: &Dom, id: u64, values: &[&str], reason: &str) -> Result<Answer> {
@@ -352,20 +340,14 @@ mod tests {
             source.send(prompt("An abandoned request")).await.unwrap();
             drop(source);
 
-            let waiting_id = |id| {
-                app.library().live(id).unwrap().writer.with_dom(|dom| {
+            let notice = |id: &str, title: &str| {
+                let waiting = app.library().live(id).unwrap().writer.with_dom(|dom| {
                     dom.iter().find(|node| node.is_waiting_decision()).unwrap().id.to_string()
-                })
+                });
+                json!({"session":id, "id":waiting, "title":title, "body":"Color: Which color should I use?"})
             };
-            let first_id = waiting_id("first");
-            let first = json!({
-                "session": "first", "id": first_id, "title": "general has a question",
-                "body": "Color: Which color should I use?",
-            });
-            let other = json!({
-                "session": "other", "id": waiting_id("other"), "title": "Other work has a question",
-                "body": "Color: Which color should I use?",
-            });
+            let first = notice("first", "general has a question");
+            let other = notice("other", "Other work has a question");
             let query = async |ids| response(pending_decision_notices(dir.into(), ids).await);
             assert_eq!(query(Either::B(Null)).await, json!([first, other]));
             assert_eq!(query(Either::A(Vec::new())).await, json!([]));
@@ -375,7 +357,7 @@ mod tests {
             ])).await, json!([first]));
             assert!(app.library().live("history").is_none());
 
-            answer(&sessions, "first", &first_id, vec!["Blue".into()], String::new()).await.unwrap();
+            answer(&sessions, "first", first["id"].as_str().unwrap(), vec!["Blue".into()], String::new()).await.unwrap();
             assert_eq!(query(Either::B(Null)).await, json!([other]));
             app.shutdown().await.unwrap();
         }));
@@ -412,25 +394,16 @@ mod tests {
     }
 
     fn linked_approval(id: u64, created: i64, tool: &str, arguments: &str, text: &str, attrs: &[(&str, Attr)]) -> Vec<Node> {
-        let [decision, turn, call, input] = [id, id + 1, id + 2, id + 3].map(NodeId);
-        let mut approval = card(decision, DecisionKind::Approval, attrs);
-        approval.parent = turn;
+        let (turn, call, input) = (id + 1, id + 2, id + 3);
+        let mut approval = card(NodeId(id), DecisionKind::Approval, attrs);
+        approval.parent = NodeId(turn);
         approval.text = text.into();
-        approval.attrs.insert(attr::CALL.into(), call.into());
+        approval.attrs.insert(attr::CALL.into(), NodeId(call).into());
         vec![
             approval,
-            Node {
-                id: turn, kind: ElementKind::Turn, parent: NodeId(1), children: vec![decision, call],
-                attrs: [(attr::STATUS.into(), "waiting".into())].into(), text: String::new(), created,
-            },
-            Node {
-                id: call, kind: ElementKind::Call, parent: turn, children: vec![input],
-                attrs: [(attr::TOOL.into(), tool.into())].into(), text: String::new(), created,
-            },
-            Node {
-                id: input, kind: ElementKind::Input, parent: call, children: Vec::new(),
-                attrs: Default::default(), text: arguments.into(), created,
-            },
+            Node { created, ..node(turn, 1, ElementKind::Turn, &[id, call], &[(attr::STATUS, "waiting".into())]) },
+            Node { created, ..node(call, turn, ElementKind::Call, &[input], &[(attr::TOOL, tool.into())]) },
+            Node { created, text: arguments.into(), ..node(input, call, ElementKind::Input, &[], &[]) },
         ]
     }
 
@@ -468,10 +441,7 @@ mod tests {
         ];
         let mut earlier = card(NodeId(8), DecisionKind::Approval, &cancelled);
         earlier.parent = NodeId(3);
-        let old_turn = Node {
-            id: NodeId(3), kind: ElementKind::Turn, parent: NodeId(1), children: vec![NodeId(8)],
-            attrs: [(attr::STATUS.into(), "cancelled".into())].into(), text: String::new(), created: 1,
-        };
+        let old_turn = Node { created: 1, ..node(3, 1, ElementKind::Turn, &[8], &[(attr::STATUS, "cancelled".into())]) };
         let mut nodes = vec![earlier, old_turn];
         nodes.extend(linked_approval(12, 2, "read", r#"{"path":"/workspace/proj/README.md"}"#, text, &cancelled));
         let dom = journal("omp", nodes);

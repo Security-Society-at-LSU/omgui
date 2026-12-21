@@ -36,26 +36,26 @@ pub(super) struct StopTicket {
 
 const STOP_TICKET_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
-enum ExportProtection {
+enum ExportProtection<'a> {
     Active { limits: Limits },
-    Unavailable { reason: String },
+    Unavailable { reason: &'a str },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
-enum ExportOwner {
+enum ExportOwner<'a> {
     Session {
-        session_id: String,
-        title: Option<String>,
+        session_id: &'a str,
+        title: Option<&'a str>,
     },
     Terminal {
         terminal_id: String,
-        label: String,
+        label: &'a str,
     },
     Job {
-        label: String,
+        label: &'a str,
     },
 }
 
@@ -70,39 +70,29 @@ enum GroupStatus {
     Exited,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ExportGroup {
-    id: String,
-    owner: ExportOwner,
-    label: String,
-    state: GroupStatus,
-    state_detail: String,
-    paused: bool,
-    can_interrupt: bool,
-    can_pause: bool,
-    can_resume: bool,
-    can_stop: bool,
-    usage: Usage,
+struct ExportGroup<'a> {
+    group: &'a Group,
+    session: Option<&'a SessionMeta>,
+    protected: bool,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct WorkloadSnapshotReport {
+struct WorkloadSnapshotReport<'a> {
     sampled_ms: u64,
     sampled_at_unix_ms: u64,
-    protection: ExportProtection,
+    protection: ExportProtection<'a>,
     #[serde(serialize_with = "serialize_pressure")]
     pressure: PressureStatus,
     #[serde(serialize_with = "serialize_admission")]
     admission: Option<LaunchAdmissionStatus>,
     largest_group_id: Option<String>,
     total: Usage,
-    groups: Vec<ExportGroup>,
+    groups: Vec<ExportGroup<'a>>,
     recent_memory: Vec<omgui_workload::MemorySample>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StopTicketResponse {
     ticket: String,
@@ -110,7 +100,7 @@ struct StopTicketResponse {
     label: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 struct SessionMeta {
     title: Option<String>,
     active_groups: usize,
@@ -190,14 +180,42 @@ fn group_label(owner: &Owner, session_title: Option<&str>) -> String {
     }
 }
 
-fn group_status(group: &Group, session: Option<&SessionMeta>) -> (GroupStatus, String) {
-    if group.paused {
-        return (GroupStatus::Paused, "Paused".into());
+impl Serialize for ExportGroup<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let group = self.group;
+        let title = self.session.and_then(|meta| meta.title.as_deref());
+        let owner = match &group.owner {
+            Owner::Session(session_id) => ExportOwner::Session { session_id, title },
+            Owner::Terminal { id, label } => ExportOwner::Terminal { terminal_id: id.to_string(), label },
+            Owner::Job(label) => ExportOwner::Job { label },
+        };
+        let live = self.session.filter(|meta| meta.active_groups == 1 && meta.activity.is_some());
+        let (state, detail) = if group.paused {
+            (GroupStatus::Paused, "Paused")
+        } else if group.usage.tasks == 0 {
+            (GroupStatus::Exited, crate::platform::workload::EMPTY_GROUP)
+        } else if let Some((state, detail)) = live.and_then(|meta| meta.activity.as_ref()) {
+            (*state, detail.as_str())
+        } else {
+            (GroupStatus::Running, "Running")
+        };
+        let active = self.protected && group.usage.tasks > 0;
+        let terminal = active && crate::platform::workload::TERMINAL_SIGNALS && matches!(group.owner, Owner::Terminal { .. });
+        let interrupt = active && !group.paused && live.is_some_and(|meta| !meta.rewind_blocked);
+        let mut out = serializer.serialize_struct("ExportGroup", 11)?;
+        out.serialize_field("id", &group.id.to_string())?;
+        out.serialize_field("owner", &owner)?;
+        out.serialize_field("label", &group_label(&group.owner, title))?;
+        out.serialize_field("state", &state)?;
+        out.serialize_field("stateDetail", detail)?;
+        out.serialize_field("paused", &group.paused)?;
+        out.serialize_field("canInterrupt", &interrupt)?;
+        out.serialize_field("canPause", &(terminal && !group.paused))?;
+        out.serialize_field("canResume", &(terminal && group.paused))?;
+        out.serialize_field("canStop", &active)?;
+        out.serialize_field("usage", &group.usage)?;
+        out.end()
     }
-    if group.usage.tasks == 0 {
-        return (GroupStatus::Exited, crate::platform::workload::EMPTY_GROUP.into());
-    }
-    session.and_then(|meta| meta.activity.clone()).unwrap_or_else(|| (GroupStatus::Running, "Running".into()))
 }
 
 fn serialize_admission<S: Serializer>(status: &Option<LaunchAdmissionStatus>, serializer: S) -> std::result::Result<S::Ok, S::Error> {
@@ -250,84 +268,44 @@ fn serialize_pressure<S: Serializer>(pressure: &PressureStatus, serializer: S) -
     out.end()
 }
 
-fn index_sessions(groups: &[Group], mut lookup: impl FnMut(&str) -> SessionMeta) -> HashMap<String, SessionMeta> {
-    let mut sessions = HashMap::<String, SessionMeta>::new();
+fn index_sessions(groups: &[Group], mut lookup: impl FnMut(&str) -> SessionMeta) -> HashMap<&str, SessionMeta> {
+    let mut sessions = HashMap::new();
     for group in groups {
-        let Owner::Session(id) = &group.owner else { continue };
-        let active = usize::from(group.usage.tasks > 0);
-        if let Some(meta) = sessions.get_mut(id) {
-            meta.active_groups += active;
-        } else {
-            sessions.insert(id.clone(), SessionMeta { active_groups: active, ..lookup(id) });
+        if let Owner::Session(id) = &group.owner {
+            let meta = sessions.entry(id.as_str()).or_insert_with(|| lookup(id));
+            meta.active_groups += usize::from(group.usage.tasks > 0);
         }
     }
     sessions
 }
 
-fn build_report(
+fn build_report<'a>(
     sampled_ms: u64,
     sampled_at_unix_ms: u64,
-    mut snapshot: Snapshot,
+    snapshot: &'a Snapshot,
     pressure: PressureStatus,
     admission: Option<LaunchAdmissionStatus>,
-    sessions: HashMap<String, SessionMeta>,
-) -> WorkloadSnapshotReport {
-    snapshot.groups.sort_unstable_by_key(|group| group.id);
-    let largest_group_id = snapshot.largest_workload().map(|group| group.id.to_string());
-    let active_protection = matches!(snapshot.protection, Protection::Active(_));
-    let protection = match snapshot.protection {
-        Protection::Active(limits) => ExportProtection::Active { limits },
-        Protection::Unavailable(reason) => ExportProtection::Unavailable { reason },
-    };
-    let groups = snapshot
-        .groups
-        .into_iter()
-        .map(|group| {
-            let session = match &group.owner {
-                Owner::Session(id) => sessions.get(id),
-                _ => None,
-            };
-            let title = session.and_then(|meta| meta.title.as_deref());
-            let label = group_label(&group.owner, title);
-            let live = session.filter(|meta| meta.active_groups == 1 && meta.activity.is_some());
-            let (state, state_detail) = group_status(&group, live);
-            let active = active_protection && group.usage.tasks > 0;
-            let is_terminal = crate::platform::workload::TERMINAL_SIGNALS && matches!(group.owner, Owner::Terminal { .. });
-            let can_interrupt = active && !group.paused && live.is_some_and(|meta| !meta.rewind_blocked);
-            let owner = match group.owner {
-                Owner::Session(session_id) => ExportOwner::Session {
-                    session_id,
-                    title: title.map(str::to_owned),
-                },
-                Owner::Terminal { id, label } => ExportOwner::Terminal {
-                    terminal_id: id.to_string(),
-                    label,
-                },
-                Owner::Job(label) => ExportOwner::Job { label },
-            };
-            ExportGroup {
-                id: group.id.to_string(),
-                owner,
-                label,
-                state,
-                state_detail,
-                paused: group.paused,
-                can_interrupt,
-                can_pause: active && is_terminal && !group.paused,
-                can_resume: active && is_terminal && group.paused,
-                can_stop: active,
-                usage: group.usage,
-            }
-        })
-        .collect();
-
+    sessions: &'a HashMap<&str, SessionMeta>,
+) -> WorkloadSnapshotReport<'a> {
+    let protected = matches!(snapshot.protection, Protection::Active(_));
+    let mut groups: Vec<_> = snapshot.groups.iter().map(|group| {
+        let session = match &group.owner {
+            Owner::Session(id) => sessions.get(id.as_str()),
+            _ => None,
+        };
+        ExportGroup { group, session, protected }
+    }).collect();
+    groups.sort_unstable_by_key(|item| item.group.id);
     WorkloadSnapshotReport {
         sampled_ms,
         sampled_at_unix_ms,
-        protection,
+        protection: match &snapshot.protection {
+            Protection::Active(limits) => ExportProtection::Active { limits: *limits },
+            Protection::Unavailable(reason) => ExportProtection::Unavailable { reason },
+        },
         pressure,
         admission,
-        largest_group_id,
+        largest_group_id: snapshot.largest_workload().map(|group| group.id.to_string()),
         total: snapshot.total,
         groups,
         recent_memory: omgui_workload::recent_memory(),
@@ -360,10 +338,10 @@ pub(crate) async fn process_manager_snapshot(data_dir: String) -> Result<String>
         let report = build_report(
             sampled_ms,
             sampled_at_unix_ms,
-            snapshot,
+            &snapshot,
             pressure,
             admission,
-            sessions,
+            &sessions,
         );
         serde_json::to_string(&report).operation("Serialize workload snapshot")
     })
@@ -682,12 +660,12 @@ mod tests {
         }
     }
 
-    fn report(snapshot: Snapshot, time: u64, pressure: PressureState, mut sessions: HashMap<&str, SessionMeta>) -> WorkloadSnapshotReport {
+    fn report(snapshot: Snapshot, time: u64, pressure: PressureState, mut sessions: HashMap<&str, SessionMeta>) -> serde_json::Value {
         let metadata = index_sessions(&snapshot.groups, |id| sessions.remove(id).unwrap());
         let pressure = sample_pressure(pressure, false, pressure != PressureState::Normal);
-        let report = build_report(time, 1_700_000_000_000 + time, snapshot, pressure, None, metadata);
+        let report = build_report(time, 1_700_000_000_000 + time, &snapshot, pressure, None, &metadata);
         assert!(sessions.is_empty());
-        report
+        serde_json::to_value(report).unwrap()
     }
 
     #[test]
@@ -721,34 +699,39 @@ mod tests {
             groups,
         };
         let active = session(Some("Fix parser"), GroupStatus::Working, "cargo test…");
-        let report = report(snapshot, 2_500, PressureState::Watch, HashMap::from([("s1", active)]));
-        let wire = serde_json::to_value(&report).unwrap();
+        let wire = report(snapshot, 2_500, PressureState::Watch, HashMap::from([("s1", active)]));
         assert_eq!(wire["protection"], serde_json::json!({
             "kind": "active",
             "limits": {"tasks": 8192, "memoryHigh": 10_000_000, "memoryMax": 12_000_000, "cpuPercent": 400}
         }));
         assert_eq!(wire["total"]["cpuUsec"], 650_000);
         assert_eq!(wire["total"]["resident"], 6656);
+        assert_eq!(wire["groups"][0]["owner"]["sessionId"], "s1");
+        assert_eq!(wire["groups"][0]["owner"]["title"], "Fix parser");
+        assert_eq!(wire["groups"][1]["owner"]["terminalId"], "4");
+        assert_eq!(wire["groups"][2]["owner"]["label"], "MCP: git");
         assert_eq!(wire["groups"][0]["usage"]["memory"], 8192);
         assert_eq!(wire["groups"][1]["usage"]["tasks"], 1);
         let usage = &wire["groups"][2]["usage"];
         assert_eq!(usage["memoryThrottles"], 1);
         assert_eq!(usage.get("memoryLimitHits").and_then(serde_json::Value::as_u64), cfg!(windows).then_some(2));
-        assert_eq!(report.largest_group_id.as_deref(), Some("10"));
+        assert_eq!(wire["largestGroupId"], "10");
         let expected = [
-            ("10", "Session: Fix parser (s1)", GroupStatus::Working, "cargo test…", true, false),
-            ("20", "Terminal 4: repo", GroupStatus::Paused, "Paused", false, !cfg!(windows)),
-            ("30", "Job: MCP: git", GroupStatus::Running, "Running", false, false),
+            ("10", "Session: Fix parser (s1)", "working", "cargo test…", true, false),
+            ("20", "Terminal 4: repo", "paused", "Paused", false, !cfg!(windows)),
+            ("30", "Job: MCP: git", "running", "Running", false, false),
         ];
-        assert_eq!(report.groups.len(), expected.len());
-        for (group, (id, label, state, detail, interrupt, resume)) in report.groups.iter().zip(expected) {
-            assert_eq!(group.id, id);
-            assert_eq!(group.label, label);
-            assert_eq!(group.state, state);
-            assert_eq!(group.state_detail, detail);
-            assert_eq!(group.can_interrupt, interrupt);
-            assert_eq!(group.can_resume, resume);
-            assert!(group.can_stop && !group.can_pause);
+        let groups = wire["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), expected.len());
+        for (group, (id, label, state, detail, interrupt, resume)) in groups.iter().zip(expected) {
+            assert_eq!(group["id"], id);
+            assert_eq!(group["label"], label);
+            assert_eq!(group["state"], state);
+            assert_eq!(group["stateDetail"], detail);
+            assert_eq!(group["canInterrupt"], interrupt);
+            assert_eq!(group["canResume"], resume);
+            assert_eq!(group["canStop"], true);
+            assert_eq!(group["canPause"], false);
         }
         assert_eq!(wire.get("admission"), Some(&serde_json::Value::Null));
         assert_eq!(wire["pressure"]["available"], true);
@@ -774,10 +757,10 @@ mod tests {
             groups,
         };
         let report = report(snapshot, 100, PressureState::Normal, sessions);
-        assert!(!report.groups[0].can_interrupt);
-        assert_eq!(report.groups[0].state, GroupStatus::Running);
-        assert!(!report.groups[2].can_interrupt);
-        assert!(report.groups[2].can_stop);
+        assert_eq!(report["groups"][0]["canInterrupt"], false);
+        assert_eq!(report["groups"][0]["state"], "running");
+        assert_eq!(report["groups"][2]["canInterrupt"], false);
+        assert_eq!(report["groups"][2]["canStop"], true);
     }
 
     #[test]

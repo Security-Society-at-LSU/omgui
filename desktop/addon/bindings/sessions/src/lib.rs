@@ -73,12 +73,18 @@ impl Lease {
         self.resources.app.get()
     }
 
-    async fn history<T: Send + 'static>(
-        self,
-        read: impl FnOnce(Option<&SessionHandle>) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
+    async fn history(
+        data_dir: String,
+        id: String,
+        read: impl FnOnce(&SessionHandle, &SessionResources, &str) -> Result<String> + Send + 'static,
+    ) -> Result<String> {
+        validate_session_id(&id)?;
+        let lease = Self::acquire(data_dir).await?;
         let open = OPEN_HISTORY.get().expect("addon must install session history");
-        blocking(move || read(open(&self.workspace)?.as_ref())).await
+        blocking(move || {
+            let app = open(&lease.workspace)?.ok_or_else(|| Error::from_reason(format!("Session {id} doesn't exist")))?;
+            read(&app, &lease.resources, &id)
+        }).await
     }
 }
 
@@ -122,13 +128,9 @@ pub fn queued_row_id(sequence: u64) -> String {
 
 #[napi]
 pub async fn transcript(data_dir: String, id: String) -> Result<String> {
-    validate_session_id(&id)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let resources = lease.resources.clone();
-    lease.history(move |app| {
-        let app = app.ok_or_else(|| Error::from_reason(format!("Session {id} doesn't exist")))?;
-        let binding = app.binding(&id);
-        let (dom, stream) = resources.snapshot(app, &id, binding.is_some())?;
+    Lease::history(data_dir, id, |app, resources, id| {
+        let binding = app.binding(id);
+        let (dom, stream) = resources.snapshot(app, id, binding.is_some())?;
         let mut projected = transcript::project_local_chat(&dom, binding.is_some());
         if let Some(token) = stream { projected["stream"] = Value::String(token); }
         if let Some(commands) = transcript::project_commands(&dom, binding.as_deref().map(|binding| binding.harness())) {
@@ -141,12 +143,12 @@ pub async fn transcript(data_dir: String, id: String) -> Result<String> {
             projected["activeTurn"] = Value::String(turn.id.0.to_string());
         }
         if binding.is_none() {
-            if let Some(reason) = app.session_disconnect(&id) {
+            if let Some(reason) = app.session_disconnect(id) {
                 projected["disconnect"] = Value::String(reason);
             }
         } else {
             let rows = projected["messages"].as_array_mut().expect("transcript message list");
-            app.visit_queued_prompts(&id, &mut |sequence, prompt| rows.push(transcript::queued(sequence, prompt)));
+            app.visit_queued_prompts(id, &mut |sequence, prompt| rows.push(transcript::queued(sequence, prompt)));
         }
         Ok(projected.to_string())
     }).await
@@ -226,5 +228,27 @@ mod startup_tests {
         assert!(child.try_wait().unwrap().is_none());
         process_manager_confirm_stop(dir.into(), id.into(), prompt["ticket"].as_str().unwrap().into()).await.unwrap();
         assert!(!child.wait().unwrap().success());
+    }
+}
+
+#[cfg(test)]
+mod fixtures {
+    use super::*;
+    use omgui_core::DomEdit;
+    use omgui_core_api::{NodeId, Value};
+
+    pub fn node(id: u64, parent: u64, kind: ElementKind, children: &[u64], attrs: &[(&str, Value)]) -> Node {
+        Node {
+            id: NodeId(id), parent: NodeId(parent), kind, children: children.iter().copied().map(NodeId).collect(),
+            attrs: attrs.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect(),
+            text: String::new(), created: 0,
+        }
+    }
+
+    pub fn journal(harness: &str, nodes: Vec<Node>) -> Dom {
+        let children: Vec<_> = nodes.iter().filter(|n| n.parent == NodeId(1)).map(|n| n.id.0).collect();
+        let root = node(1, 0, ElementKind::Session, &children, &[(attr::HARNESS, harness.into())]);
+        let next = NodeId(nodes.iter().map(|node| node.id.0).max().unwrap_or(1) + 1);
+        Dom::from_parts(std::iter::once(root).chain(nodes), next, 1).unwrap()
     }
 }
