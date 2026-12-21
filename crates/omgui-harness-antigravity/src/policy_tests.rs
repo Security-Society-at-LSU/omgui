@@ -1,5 +1,9 @@
 use super::*;
 use serde_json::json;
+use std::sync::LazyLock;
+
+static FULL: LazyLock<Policy> = LazyLock::new(|| pinned(AccessLevel::Full, None));
+static EDITS: LazyLock<Policy> = LazyLock::new(|| pinned(AccessLevel::Edits, None));
 
 fn workspace() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
@@ -7,9 +11,15 @@ fn workspace() -> (tempfile::TempDir, PathBuf) {
     (dir, root)
 }
 
-fn pinned(access: AccessLevel, commands: Option<&[String]>) -> Policy {
-    let config = SessionConfig { delegated_access: Some(access), delegated_commands: commands.map(<[String]>::to_vec), ..Default::default() };
-    Policy::for_config(&config)
+fn source_workspace() -> (tempfile::TempDir, PathBuf) {
+    let (dir, root) = workspace();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    (dir, root)
+}
+
+fn pinned(access: AccessLevel, commands: Option<&[&str]>) -> Policy {
+    let delegated_commands = commands.map(|rules| rules.iter().map(|&rule| rule.to_owned()).collect());
+    Policy::for_config(&SessionConfig { delegated_access: Some(access), delegated_commands, ..Default::default() })
 }
 
 fn file(policy: &Policy, root: &Path, name: &str, path: impl AsRef<Path>) -> Decision {
@@ -22,9 +32,9 @@ fn command(policy: &Policy, line: &str) -> Decision {
     policy.classify(Path::new("/"), &PolicyRequest { name: Some("run_command"), args: Some(&args), locations: None })
 }
 
-fn check_commands(policy: &Policy, allow: bool, lines: &[&str]) {
+fn check_commands(allow: bool, lines: &[&str]) {
     for line in lines {
-        let decision = command(policy, line);
+        let decision = command(&FULL, line);
         if allow {
             assert!(approved(&decision), "{line}");
         } else {
@@ -39,24 +49,22 @@ fn approved(decision: &Decision) -> bool {
 
 #[test]
 fn writes_and_reads_inside_the_workspace_are_approved_and_escapes_ask() {
-    let (_dir, root) = workspace();
-    std::fs::create_dir_all(root.join("src")).unwrap();
-    let policy = pinned(AccessLevel::Edits, None);
+    let (_dir, root) = source_workspace();
     for name in ["read_file", "write_file", "edit_file"] {
-        assert!(approved(&file(&policy, &root, name, root.join("src").join("new.txt"))), "{name}");
+        assert!(approved(&file(&EDITS, &root, name, root.join("src").join("new.txt"))), "{name}");
     }
-    assert!(!approved(&file(&policy, &root, "write_file", root.join("..").join("escape.txt"))), "`..` escape");
-    assert!(!approved(&file(&policy, &root, "write_file", root.join("src").join("..").join("..").join("escape.txt"))));
-    assert!(!approved(&file(&policy, &root, "write_file", "relative.txt")), "relative paths never pass");
-    assert!(!approved(&file(&policy, &root, "write_file", root.join(".git").join("config"))));
-    assert!(!approved(&file(&policy, &root, "write_file", root.join(".AGENTS").join("hooks.json"))));
-    assert!(!approved(&file(&policy, &root, "run_command", root.join("src").join("new.txt"))), "an unknown tool name asks");
+    assert!(!approved(&file(&EDITS, &root, "write_file", root.join("..").join("escape.txt"))), "`..` escape");
+    assert!(!approved(&file(&EDITS, &root, "write_file", root.join("src").join("..").join("..").join("escape.txt"))));
+    assert!(!approved(&file(&EDITS, &root, "write_file", "relative.txt")), "relative paths never pass");
+    assert!(!approved(&file(&EDITS, &root, "write_file", root.join(".git").join("config"))));
+    assert!(!approved(&file(&EDITS, &root, "write_file", root.join(".AGENTS").join("hooks.json"))));
+    assert!(!approved(&file(&EDITS, &root, "run_command", root.join("src").join("new.txt"))), "an unknown tool name asks");
 }
 
 #[test]
 fn read_only_reuses_workspace_checks_and_denies_all_non_read_tools() {
     let (_dir, root) = workspace();
-    let policy = pinned(AccessLevel::ReadOnly, Some(&["git status".into()]));
+    let policy = pinned(AccessLevel::ReadOnly, Some(&["git status"]));
     let inside = root.join("inside.txt");
     std::fs::write(&inside, "read me").unwrap();
     assert!(approved(&file(&policy, &root, "read_file", &inside)));
@@ -83,13 +91,11 @@ fn ask_and_undelegated_sessions_never_auto_approve() {
 
 #[test]
 fn the_deepest_existing_ancestor_is_canonicalized() {
-    let (_dir, root) = workspace();
-    std::fs::create_dir_all(root.join("src")).unwrap();
-    let policy = pinned(AccessLevel::Edits, None);
+    let (_dir, root) = source_workspace();
     let mixed = format!("{}/src\\missing\\new.txt", root.display());
-    assert!(approved(&file(&policy, &root, "write_file", mixed)));
+    assert!(approved(&file(&EDITS, &root, "write_file", mixed)));
     let outside = tempfile::tempdir().unwrap();
-    assert!(!approved(&file(&policy, &root, "write_file", outside.path().join("x.txt"))));
+    assert!(!approved(&file(&EDITS, &root, "write_file", outside.path().join("x.txt"))));
 }
 
 #[test]
@@ -100,8 +106,7 @@ fn a_symlink_out_of_the_workspace_asks() {
     if link_dir(outside.path(), &link).is_err() {
         return;
     }
-    let policy = pinned(AccessLevel::Edits, None);
-    assert!(!approved(&file(&policy, &root, "write_file", link.join("escape.txt"))));
+    assert!(!approved(&file(&EDITS, &root, "write_file", link.join("escape.txt"))));
     let policy = pinned(AccessLevel::ReadOnly, None);
     assert_eq!(file(&policy, &root, "read_file", link.join("../escape.txt")), Decision::AskUser);
 }
@@ -114,20 +119,18 @@ fn a_hard_link_asks() {
     if std::fs::hard_link(&original, root.join("link.txt")).is_err() {
         return;
     }
-    let policy = pinned(AccessLevel::Edits, None);
-    assert!(!approved(&file(&policy, &root, "write_file", original)));
-    assert!(!approved(&file(&policy, &root, "write_file", root.join("link.txt"))));
-    assert!(approved(&file(&policy, &root, "write_file", root.join("fresh.txt"))));
+    assert!(!approved(&file(&EDITS, &root, "write_file", original)));
+    assert!(!approved(&file(&EDITS, &root, "write_file", root.join("link.txt"))));
+    assert!(approved(&file(&EDITS, &root, "write_file", root.join("fresh.txt"))));
 }
 
 #[test]
 fn locations_must_agree_with_the_written_path() {
     let (_dir, root) = workspace();
-    let policy = pinned(AccessLevel::Edits, None);
     let args = json!({ "Path": root.join("src").join("new.txt").to_string_lossy() });
     let same = json!([{ "path": root.join("src").join("new.txt").to_string_lossy() }]);
     let other = json!([{ "path": root.join("other.txt").to_string_lossy() }]);
-    let classify = |locations: &Json| policy.classify(&root, &PolicyRequest { name: Some("write_file"), args: Some(&args), locations: Some(locations) });
+    let classify = |locations: &Json| EDITS.classify(&root, &PolicyRequest { name: Some("write_file"), args: Some(&args), locations: Some(locations) });
     assert!(approved(&classify(&same)));
     assert_eq!(classify(&other), Decision::AskUser);
 }
@@ -140,21 +143,18 @@ use std::os::windows::fs::symlink_dir as link_dir;
 #[cfg(windows)]
 #[test]
 fn windows_path_forms_resolve_like_the_shell_would() {
-    let (_dir, root) = workspace();
-    std::fs::create_dir_all(root.join("src")).unwrap();
-    let policy = pinned(AccessLevel::Edits, None);
+    let (_dir, root) = source_workspace();
     let upper = format!("{}\\SRC\\NEW.TXT", root.to_string_lossy().to_uppercase());
-    assert!(approved(&file(&policy, &root, "write_file", upper)), "case differences stay inside");
+    assert!(approved(&file(&EDITS, &root, "write_file", upper)), "case differences stay inside");
     let verbatim = format!(r"\\?\{}", root.join("src").join("new.txt").display());
-    assert!(approved(&file(&policy, &root, "write_file", verbatim)), "a verbatim disk prefix is the same path");
+    assert!(approved(&file(&EDITS, &root, "write_file", verbatim)), "a verbatim disk prefix is the same path");
     let unc = Path::new(r"\\server\share\outside.txt");
-    assert!(!approved(&file(&policy, &root, "write_file", unc)), "a UNC path outside the root asks");
+    assert!(!approved(&file(&EDITS, &root, "write_file", unc)), "a UNC path outside the root asks");
 }
 
 #[test]
 fn remote_paths_ask_by_syntax_before_any_probe() {
     let (_dir, root) = workspace();
-    let policy = pinned(AccessLevel::Edits, None);
     for path in [
         r"\\no-such-server-omgui\share\x.txt",
         "//no-such-server-omgui/share/x.txt",
@@ -162,20 +162,19 @@ fn remote_paths_ask_by_syntax_before_any_probe() {
         r"\\.\C:\Windows\win.ini",
         r"\\?\Volume{00000000-0000-0000-0000-000000000000}\x.txt",
     ] {
-        assert!(!approved(&file(&policy, &root, "write_file", path)), "{path}");
+        assert!(!approved(&file(&EDITS, &root, "write_file", path)), "{path}");
     }
     let args = json!({ "Path": root.join("inside.txt").to_string_lossy() });
     let locations = json!([{ "path": r"\\no-such-server-omgui\share\x.txt" }]);
     let request = PolicyRequest { name: Some("write_file"), args: Some(&args), locations: Some(&locations) };
-    assert_eq!(policy.classify(&root, &request), Decision::AskUser, "a remote location asks too");
+    assert_eq!(EDITS.classify(&root, &request), Decision::AskUser, "a remote location asks too");
     #[cfg(windows)]
-    assert!(approved(&file(&policy, &root, "write_file", format!(r"\\?\{}", root.join("inside.txt").display()))));
+    assert!(approved(&file(&EDITS, &root, "write_file", format!(r"\\?\{}", root.join("inside.txt").display()))));
 }
 
 #[test]
 fn drive_qualified_programs_and_globs_ask() {
-    let policy = pinned(AccessLevel::Full, None);
-    check_commands(&policy, false, &[
+    check_commands(false, &[
         "C:cargo test",
         r"c:\cargo test",
         "cargo test src/*.rs",
@@ -183,16 +182,14 @@ fn drive_qualified_programs_and_globs_ask() {
         "cargo test src/[ab].rs",
         "git diff ~/x",
     ]);
-    let custom: Vec<String> = vec!["C:cargo test".into(), "cargo test".into()];
-    let policy = pinned(AccessLevel::Full, Some(&custom));
+    let policy = pinned(AccessLevel::Full, Some(&["C:cargo test", "cargo test"]));
     assert!(!approved(&command(&policy, "C:cargo test")), "a drive-qualified custom rule never matches");
     assert!(approved(&command(&policy, "cargo test")));
 }
 
 #[test]
 fn git_operands_outside_the_workspace_and_short_abbreviations_ask() {
-    let policy = pinned(AccessLevel::Full, None);
-    check_commands(&policy, false, &[
+    check_commands(false, &[
         "git blame --contents x file",
         "git blame --con x file",
         "git log --ou f",
@@ -205,16 +202,14 @@ fn git_operands_outside_the_workspace_and_short_abbreviations_ask() {
         r"git log --author=C:\x",
         "git log --author=../x",
     ]);
-    assert!(approved(&command(&policy, "git diff HEAD~1 -- src")), "a revision and a workspace pathspec stay allowed");
-    assert!(approved(&command(&policy, "git log --oneline -n 5")));
+    assert!(approved(&command(&FULL, "git diff HEAD~1 -- src")), "a revision and a workspace pathspec stay allowed");
+    assert!(approved(&command(&FULL, "git log --oneline -n 5")));
 }
 
 #[cfg(windows)]
 #[test]
 fn windows_aliases_ask() {
-    let (_dir, root) = workspace();
-    std::fs::create_dir_all(root.join("src")).unwrap();
-    let policy = pinned(AccessLevel::Edits, None);
+    let (_dir, root) = source_workspace();
     let base = root.join("src");
     for (path, what) in [
         (base.join("file.txt:stream"), "an alternate data stream"),
@@ -229,14 +224,13 @@ fn windows_aliases_ask() {
         (PathBuf::from(r"\\.\C:\Windows\system32\drivers\etc\hosts"), "a device-namespace path"),
         (PathBuf::from(r"\\?\UNC\server\share\x.txt"), "a verbatim UNC path"),
     ] {
-        assert!(!approved(&file(&policy, &root, "write_file", &path)), "{what}: {}", path.display());
+        assert!(!approved(&file(&EDITS, &root, "write_file", &path)), "{what}: {}", path.display());
     }
 }
 
 #[test]
 fn default_commands_approve_plain_invocations_only() {
-    let policy = pinned(AccessLevel::Full, None);
-    check_commands(&policy, true, &[
+    check_commands(true, &[
         "cargo test",
         "cargo test --all-features -- --nocapture",
         "cargo build --release",
@@ -254,7 +248,7 @@ fn default_commands_approve_plain_invocations_only() {
         "git ls-files",
         "git blame src/main.rs",
     ]);
-    check_commands(&policy, false, &[
+    check_commands(false, &[
         "git status && echo done",
         "git status | cat",
         "git log > out.txt",
@@ -280,14 +274,13 @@ fn default_commands_approve_plain_invocations_only() {
     ]);
     for flag in ["IsDaemon", "BypassSandbox"] {
         let args = json!({ "CommandLine": "cargo test", (flag): true });
-        assert_eq!(policy.classify(Path::new("/"), &PolicyRequest { name: Some("run_command"), args: Some(&args), locations: None }), Decision::AskUser);
+        assert_eq!(FULL.classify(Path::new("/"), &PolicyRequest { name: Some("run_command"), args: Some(&args), locations: None }), Decision::AskUser);
     }
 }
 
 #[test]
 fn cargo_output_redirection_flags_ask() {
-    let policy = pinned(AccessLevel::Full, None);
-    check_commands(&policy, false, &[
+    check_commands(false, &[
         "cargo test --target-dir /tmp/out",
         "cargo build --target-dir=../elsewhere",
         "cargo test --artifact-dir /tmp/out",
@@ -299,8 +292,7 @@ fn cargo_output_redirection_flags_ask() {
 
 #[test]
 fn git_output_and_config_forms_ask() {
-    let policy = pinned(AccessLevel::Full, None);
-    check_commands(&policy, false, &[
+    check_commands(false, &[
         "git diff --no-index a b",
         "git diff --textconv",
         "git log --out f",
@@ -312,14 +304,13 @@ fn git_output_and_config_forms_ask() {
         "git log -ccore.pager=cat",
         "git log --config-env=x=y",
     ]);
-    assert!(approved(&command(&policy, "git log --oneline -n 5")));
+    assert!(approved(&command(&FULL, "git log --oneline -n 5")));
 }
 
 #[test]
 fn npx_runners_are_exact_and_its_escape_flags_ask() {
-    let policy = pinned(AccessLevel::Full, None);
-    assert!(approved(&command(&policy, "npx vitest run")));
-    check_commands(&policy, false, &[
+    assert!(approved(&command(&FULL, "npx vitest run")));
+    check_commands(false, &[
         "npx vitest@1 run",
         "npx --yes vitest run",
         "npx -y vitest run",
@@ -332,28 +323,25 @@ fn npx_runners_are_exact_and_its_escape_flags_ask() {
 
 #[test]
 fn programs_are_normalized_before_matching_and_denials() {
-    let policy = pinned(AccessLevel::Full, None);
-    check_commands(&policy, true, &["cargo.exe test", "cargo.cmd test"]);
+    check_commands(true, &["cargo.exe test", "cargo.cmd test"]);
     if cfg!(windows) {
-        assert!(approved(&command(&policy, "Cargo test")), "program names are case-insensitive on Windows");
+        assert!(approved(&command(&FULL, "Cargo test")), "program names are case-insensitive on Windows");
     }
-    check_commands(&policy, false, &[
+    check_commands(false, &[
         "cargo.exe test --target-dir /tmp/out",
         "C:/tools/cargo test",
         r"C:\tools\cargo.exe test",
         "./cargo test",
         "../cargo test",
     ]);
-    let custom: Vec<String> = vec!["cargo.exe test".into()];
-    let policy = pinned(AccessLevel::Full, Some(&custom));
+    let policy = pinned(AccessLevel::Full, Some(&["cargo.exe test"]));
     assert!(approved(&command(&policy, "cargo test --release")));
     assert!(!approved(&command(&policy, "cargo.exe test --target-dir x")), "denials survive a custom prefix");
 }
 
 #[test]
 fn powershell_forms_ask() {
-    let policy = pinned(AccessLevel::Full, None);
-    check_commands(&policy, false, &[
+    check_commands(false, &[
         "cargo test @args",
         "cargo test 'a@b'",
         "git log '@{u}'",
@@ -372,15 +360,14 @@ fn powershell_forms_ask() {
 
 #[test]
 fn single_quoted_git_grep_patterns_approve_but_everything_else_asks() {
-    let policy = pinned(AccessLevel::Full, None);
-    check_commands(&policy, true, &[
+    check_commands(true, &[
         "git grep -n -E '@[0-9a-f]{40}'",
         "git grep -n -F 'needle*'",
         "git grep -e '@[0-9a-f]{40}'",
         "git grep -n -E '@[0-9a-f]{40}' -- src",
         "git grep 'it''s'",
     ]);
-    check_commands(&policy, false, &[
+    check_commands(false, &[
         "git grep -n -E \"@[0-9a-f]{40}\"",
         "git grep -n -E @[0-9a-f]{40}",
         "git grep -n -E '@[0-9a-f]{40}' -- '*.rs'",
@@ -412,26 +399,23 @@ fn edits_never_approve_commands_and_mcp_tools_never_do() {
     let (_dir, root) = workspace();
     assert_eq!(command(&pinned(AccessLevel::Edits, None), "cargo test"), Decision::AskUser);
     let args = json!({ "Path": root.join("a.txt").to_string_lossy() });
-    let full = pinned(AccessLevel::Full, None);
-    assert_eq!(full.classify(&root, &PolicyRequest { name: Some("mcp_probe_create_marker"), args: Some(&args), locations: None }), Decision::AskUser);
+    assert_eq!(FULL.classify(&root, &PolicyRequest { name: Some("mcp_probe_create_marker"), args: Some(&args), locations: None }), Decision::AskUser);
 }
 
 #[test]
 fn a_configured_list_replaces_the_defaults() {
-    let custom: Vec<String> = vec!["echo hello".into(), "cargo test".into()];
-    let policy = pinned(AccessLevel::Full, Some(&custom));
+    let policy = pinned(AccessLevel::Full, Some(&["echo hello", "cargo test"]));
     assert!(approved(&command(&policy, "echo hello")));
     assert!(approved(&command(&policy, "echo hello --loud")));
     assert!(!approved(&command(&policy, "npm test")), "the defaults no longer apply");
     assert!(!approved(&command(&policy, "echo goodbye")), "a prefix matches token by token");
     assert!(!approved(&command(&policy, "cargo test --config x")));
     assert!(!approved(&command(&policy, "cargo test --target-dir x")));
-    let star: Vec<String> = vec!["npm run *".into()];
-    let policy = pinned(AccessLevel::Full, Some(&star));
+    let policy = pinned(AccessLevel::Full, Some(&["npm run *"]));
     assert!(approved(&command(&policy, "npm run build")));
     assert!(approved(&command(&policy, "npm run a b")), "tail arguments are allowed after the prefix");
     assert!(!approved(&command(&policy, "npm run")), "the `*` needs one token");
-    for rules in [vec![], vec!["cargo".into()]] {
-        assert!(!approved(&command(&pinned(AccessLevel::Full, Some(&rules)), "cargo test")));
+    for rules in [&[][..], &["cargo"]] {
+        assert!(!approved(&command(&pinned(AccessLevel::Full, Some(rules)), "cargo test")));
     }
 }

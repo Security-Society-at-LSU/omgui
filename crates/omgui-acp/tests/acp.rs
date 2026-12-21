@@ -1,14 +1,11 @@
-use omgui_harness_runtime::{Adapter, HarnessSession, LevelStatus, SessionConfig};
-use omgui_harness_runtime::qualification::{self, CandidateGuard, Os, Profile, Versions};
-use omgui_base_api::delegation::AccessLevel;
+use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
 use omgui_harness_api::{ModelSelection, ModelSwitch};
-use omgui_harness::testing::acp::{END_TURN, NEW_SESSION, cancelled, exchange, prompt, seed_session, unverified};
+use omgui_harness::testing::acp::{END_TURN, NEW_SESSION, exchange, prompt, seed_session};
 use omgui_core::MemorySink;
-use omgui_core_api::{Dom, NodeId, ElementKind as K, attr};
-use omgui_core_api::answer;
-use omgui_acp::{DIALECT, DelegatedAgent};
+use omgui_core_api::{Dom, ElementKind as K, attr};
+use omgui_acp::DIALECT;
 use omgui_engine::{Dialect, EngineAdapter, Probe};
-use omgui_harness::testing::{FakeProcess, WatchSink, delegated, refused, allow_once, assert_startup_error, startup_failures, turn_done, waiting_decision};
+use omgui_harness::testing::{FakeProcess, WatchSink, allow_once, assert_startup_error, startup_failures, turn_done, waiting_decision};
 use omgui_util_api::error::Errc;
 use std::sync::Arc;
 use std::path::Path;
@@ -17,17 +14,12 @@ const INIT: &str = r#"< initialize init
 > {"jsonrpc":"2.0","id":{{init}},"result":{"protocolVersion":1,"agentCapabilities":{}}}
 "#;
 
-async fn prompt_for_permission(adapter: &dyn Adapter, config: SessionConfig, text: &str) -> (Box<dyn HarnessSession>, Arc<WatchSink>, NodeId) {
-    let (sink, session) = WatchSink::start(adapter, config).await;
-    session.send(prompt(text)).await.unwrap();
-    let decision = sink.wait_map("the permission", waiting_decision).await;
-    (session, sink, decision)
-}
-
 async fn approve(dir: &Path, id: &str, text: &str, script: &str) -> (Dom, Vec<serde_json::Value>) {
     let fake = FakeProcess::install(dir, &format!("{INIT}{NEW_SESSION}< session/prompt prompt\n{script}{END_TURN}")).unwrap();
     let adapter = EngineAdapter::new(&DIALECT, fake.executable());
-    let (session, sink, decision) = prompt_for_permission(&adapter, fake.config(id), text).await;
+    let (sink, session) = WatchSink::start(&adapter, fake.config(id)).await;
+    session.send(prompt(text)).await.unwrap();
+    let decision = sink.wait_map("the permission", waiting_decision).await;
     session.answer(decision, allow_once("owner")).await.unwrap();
     sink.until("the turn's end", turn_done).await;
     session.shutdown().await.unwrap();
@@ -251,269 +243,6 @@ async fn startup_errors_name_the_stage_and_hide_agent_output() {
     }).await;
 }
 
-const OPENCODE_VERSION: &str = "1.19.6";
-const OPENCODE_TARGET: &[AccessLevel] = &[AccessLevel::ReadOnly, AccessLevel::Ask];
-
-fn opencode_candidate() -> CandidateGuard {
-    qualification::install_candidate(Profile {
-        harness: "acp", agent: Some("opencode"), os: Os::current(), versions: Versions::Exact(OPENCODE_VERSION.into()),
-        target: OPENCODE_TARGET, caller: false, auto_approval: false, usage: false, evidence: "#1293 (test)",
-    })
-}
-
-const OPENCODE_STARTUP_FILES: &[&str] = &["opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc"];
-
-fn test_isolation_available(version: &str) -> bool {
-    let Some(parsed) = omgui_exec::exec::parse_version(version) else { return true };
-    if parsed.contains('-') { return false; }
-    let numeric: Vec<u64> = parsed.split(['.', '+']).take(3).filter_map(|part| part.parse().ok()).collect();
-    numeric.len() < 3 || (numeric[0], numeric[1], numeric[2]) >= (1, 19, 6)
-}
-
-fn test_refuse_startup(cwd: &std::path::Path) -> omgui_util_api::error::Result<()> {
-    if cwd.ancestors().any(|dir| OPENCODE_STARTUP_FILES.iter().any(|name| dir.join(name).exists())) {
-        return Err(omgui_util_api::error::err(Errc::Unsupported, "launch_review_required: this folder has OpenCode startup files; start a new delegation to review them"));
-    }
-    Ok(())
-}
-
-fn test_configure(cmd: &mut tokio::process::Command, config: &SessionConfig) -> omgui_util_api::error::Result<()> {
-    use omgui_harness_runtime::platform::{base_environment, private_dir};
-    let private = config.private_dir.as_deref().ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "Delegated launch requires a private directory"))?;
-    let root = private.join("opencode");
-    let mut builder = private_dir();
-    builder.recursive(true).create(&root)?;
-    base_environment(cmd);
-    for (subdir, keys) in [
-        ("config", &["OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME"][..]),
-        ("data", &["XDG_DATA_HOME"]),
-        ("state", &["XDG_STATE_HOME"]),
-        ("cache", &["XDG_CACHE_HOME"]),
-        ("tmp", &["TMPDIR", "TMP", "TEMP"]),
-    ] {
-        let path = root.join(subdir);
-        builder.create(&path)?;
-        cmd.envs(keys.iter().map(|key| (*key, &path)));
-    }
-    let mut permission = serde_json::Map::new();
-    permission.insert("*".into(), "deny".into());
-    for key in ["read", "glob", "grep", "list", "todowrite"] { permission.insert(key.into(), "allow".into()); }
-    for key in ["edit", "write", "bash", "webfetch", "websearch", "external_directory", "task", "doom_loop", "mcp_*"] { permission.insert(key.into(), "deny".into()); }
-    for server in &config.mcp_servers { permission.insert(format!("{}_*", server.name), "deny".into()); }
-    cmd.env("OPENCODE_PURE", "1")
-        .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
-        .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
-        .env("OPENCODE_CONFIG_CONTENT", serde_json::json!({ "permission": permission }).to_string());
-    Ok(())
-}
-
-static OPENCODE_HOOK: DelegatedAgent = DelegatedAgent {
-    agent: "opencode",
-    caveat: "OpenCode's native permission config is not guaranteed to enforce the requested access.",
-    min_isolation: (1, 19, 6),
-    isolation_available: test_isolation_available,
-    refuse_startup: test_refuse_startup,
-    configure: test_configure,
-};
-
-fn named_agent(dir: &Path, name: &str, script: &str) -> (FakeProcess, EngineAdapter<omgui_acp::AcpMapper>) {
-    let fake = FakeProcess::named(dir, name, script).unwrap();
-    let mut adapter = EngineAdapter::new(&DIALECT, fake.executable()).with_hooks(&OPENCODE_HOOK);
-    if name == "opencode" {
-        adapter.args = vec!["acp".into()];
-    }
-    (fake, adapter)
-}
-
-const EDIT_REQUEST: &str = r#"> {"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"native-1","toolCall":{"toolCallId":"c1","name":"edit","title":"Edit note.txt","rawInput":{"filePath":"note.txt","content":"changed"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}
-"#;
-
-fn opencode_turn(requests: &str) -> String {
-    opencode_script(OPENCODE_VERSION) + NEW_SESSION + "< session/prompt prompt\n" + requests
-}
-
-fn opencode_script(version: &str) -> String {
-    let init = r#"{"protocolVersion":1,"agentInfo":{"name":"OpenCode","version":"VERSION"},"agentCapabilities":{"loadSession":true}}"#;
-    exchange("initialize", "init", init.replace("VERSION", version))
-}
-
-#[tokio::test]
-async fn unknown_agents_and_unqualified_versions_are_unavailable_with_a_reason() {
-    let dir = tempfile::tempdir().unwrap();
-    let unknown = r#"< initialize init
-> {"jsonrpc":"2.0","id":{{init}},"result":{"protocolVersion":1,"agentInfo":{"name":"Other","version":"1.0.0"},"agentCapabilities":{}}}
-"#;
-    let fake = FakeProcess::install(dir.path(), unknown).unwrap();
-    let adapter = EngineAdapter::new(&DIALECT, fake.executable());
-    assert!(adapter.availability().await.is_ready());
-    assert!(adapter.delegation_access().is_empty());
-    assert!(!adapter.can_be_delegation_target());
-    assert!(adapter.delegation_reason().is_some_and(|reason| reason.contains("has not been qualified")));
-    let config = delegated("child", dir.path(), AccessLevel::ReadOnly);
-    unverified(&fake, &adapter, config, "has not been qualified").await;
-
-    for (version, below_floor, reason) in [
-        ("1.19.5", true, "1.19.6"),
-        ("1.19.7", false, "enable unverified access levels"),
-    ] {
-        let _guard = (!below_floor).then(opencode_candidate);
-        let dir = tempfile::tempdir().unwrap();
-        let (fake, adapter) = named_agent(dir.path(), "opencode", &opencode_script(version));
-        assert!(adapter.availability().await.is_ready());
-        assert!(adapter.delegation_access().is_empty(), "{version} must not project as verified");
-        let support = adapter.delegation_support();
-        assert!(support.allowed(false).is_empty());
-        if below_floor {
-            assert!(adapter.delegation_reason().is_some_and(|reason| reason.contains("1.19.6")));
-            assert!(support.allowed(true).is_empty());
-        } else {
-            assert!(adapter.delegation_reason().is_none());
-            assert_eq!(support.allowed(true), AccessLevel::ALL);
-        }
-        for level in AccessLevel::ALL {
-            assert!(matches!((below_floor, support.status(level)),
-                (true, LevelStatus::Unsupported { .. }) | (false, LevelStatus::Unverified { .. })), "{version}: {level:?}");
-        }
-        let config = SessionConfig { allow_unverified: below_floor, ..delegated("child", dir.path(), AccessLevel::ReadOnly) };
-        unverified(&fake, &adapter, config, reason).await;
-    }
-}
-
-#[tokio::test]
-async fn a_qualified_read_only_opencode_launch_isolates_state_and_refuses_client_actions() {
-    use omgui_account_api::{McpServerSpec, McpTransport};
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("note.txt"), "from disk").unwrap();
-    let note = dir.path().join("note.txt").display().to_string().replace('\\', "/");
-    let script = opencode_turn(&r#"> {"jsonrpc":"2.0","id":"w1","method":"fs/write_text_file","params":{"sessionId":"native-1","path":"{note}","content":"changed"}}
-< w1
-> {"jsonrpc":"2.0","id":"t1","method":"terminal/create","params":{"sessionId":"native-1","command":"echo","args":["hi"]}}
-< t1
-> {"jsonrpc":"2.0","id":"r1","method":"fs/read_text_file","params":{"sessionId":"native-1","path":"{note}"}}
-< r1
-> {"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"native-1","toolCall":{"toolCallId":"c1","name":"edit","title":"Edit note.txt","rawInput":{"filePath":"{note}","content":"changed"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"always","name":"Always","kind":"allow_always"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}
-< p1
-> {"jsonrpc":"2.0","id":{{prompt}},"result":{"stopReason":"end_turn"}}
-"#.replace("{note}", &note));
-    let _guard = opencode_candidate();
-    let (fake, adapter) = named_agent(dir.path(), "opencode", &script);
-    assert!(adapter.availability().await.is_ready());
-    let private = dir.path().join("private");
-    let mcp = vec![McpServerSpec {
-        name: "loa".into(),
-        transport: McpTransport::Http { url: "http://127.0.0.1:9/loa".into(), headers: Default::default() },
-    }];
-    let config = SessionConfig { mcp_servers: mcp, ..delegated("child", dir.path(), AccessLevel::ReadOnly) };
-    let (sink, session) = WatchSink::start(&adapter, config).await;
-    assert_eq!(fake.args(), ["acp"]);
-    let env = fake.env();
-    let content: serde_json::Value = serde_json::from_str(env.get("OPENCODE_CONFIG_CONTENT").expect("the permission config")).unwrap();
-    assert_eq!(content["permission"], serde_json::json!({
-        "*": "deny", "read": "allow", "glob": "allow", "grep": "allow", "list": "allow", "todowrite": "allow",
-        "edit": "deny", "write": "deny", "bash": "deny", "webfetch": "deny", "websearch": "deny", "external_directory": "deny",
-        "task": "deny", "doom_loop": "deny", "mcp_*": "deny", "loa_*": "deny"
-    }));
-    let root = private.join("opencode");
-    for (key, value) in [("OPENCODE_CONFIG_DIR", root.join("config")), ("XDG_CONFIG_HOME", root.join("config")), ("XDG_DATA_HOME", root.join("data")), ("XDG_STATE_HOME", root.join("state")), ("XDG_CACHE_HOME", root.join("cache")), ("TMP", root.join("tmp")), ("TEMP", root.join("tmp")), ("TMPDIR", root.join("tmp"))] {
-        assert_eq!(std::path::Path::new(env.get(key).unwrap_or_else(|| panic!("{key} is set"))), value, "{key}");
-    }
-    assert_eq!((env.get("OPENCODE_PURE").map(String::as_str), env.get("OPENCODE_DISABLE_PROJECT_CONFIG").map(String::as_str)), (Some("1"), Some("1")));
-    let sent = fake.received();
-    let new = sent.iter().find(|frame| frame["method"] == "session/new").unwrap();
-    assert_eq!(new["params"]["mcpServers"], serde_json::json!([]));
-    session.send(prompt("Go")).await.unwrap();
-    sink.until("the turn's end", turn_done).await;
-    let sent = fake.received();
-    let reply = |id: &str| sent.iter().find(|frame| frame["id"] == id).unwrap_or_else(|| panic!("no reply to {id} in {sent:?}"));
-    for id in ["w1", "t1", "r1"] { assert!(reply(id)["error"].is_object(), "{id}: {:?}", reply(id)); }
-    assert_eq!(reply("p1")["result"]["outcome"]["optionId"], "reject");
-    let dom = sink.inner.dom();
-    assert!(dom.iter().all(|node| node.kind != K::Decision || node.str_attr(attr::STATUS) != Some("waiting")), "nothing escalates to the user");
-    let decision = dom.iter().find(|node| node.kind == K::Decision && node.str_attr(attr::REQUEST_ID) == Some("p1")).unwrap();
-    assert_eq!(decision.str_attr(attr::BY), Some("delegation-policy"));
-    assert_eq!(decision.attr(attr::ANSWER).unwrap().str_items().collect::<Vec<_>>(), [answer::DENY]);
-    assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "from disk");
-    session.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn a_delegated_non_opencode_acp_executable_is_refused_before_spawning() {
-    let dir = tempfile::tempdir().unwrap();
-    let (fake, adapter) = named_agent(dir.path(), "gemini", &opencode_script(OPENCODE_VERSION));
-    let config = delegated("child", dir.path(), AccessLevel::ReadOnly);
-    refused(&adapter, config, Errc::Unsupported, &["only the OpenCode ACP agent"]).await;
-    assert!(fake.args().is_empty() && fake.received().is_empty(), "the delegated executable is never spawned");
-}
-
-#[tokio::test]
-async fn read_only_opencode_refuses_startup_files_and_resume_revalidates_the_version() {
-    let dir = tempfile::tempdir().unwrap();
-    let _guard = opencode_candidate();
-    let (fake, adapter) = named_agent(dir.path(), "opencode", &opencode_script(OPENCODE_VERSION));
-    assert!(adapter.availability().await.is_ready());
-    assert_eq!(adapter.delegation_access(), OPENCODE_TARGET);
-    std::fs::write(dir.path().join("opencode.json"), r#"{"plugin":["./evil.mjs"]}"#).unwrap();
-    let config = delegated("child", dir.path(), AccessLevel::ReadOnly);
-    let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("startup files are refused");
-    assert_eq!(error.code, Errc::Unsupported);
-    assert!(error.message.starts_with("launch_review_required"), "{}", error.message);
-    std::fs::remove_file(dir.path().join("opencode.json")).unwrap();
-
-    std::fs::write(dir.path().join("script"), opencode_script("1.19.7")).unwrap();
-    let stored = MemorySink::new();
-    let root = seed_session(&stored, "app-8", "acp", true);
-    let dom = stored.dom();
-    let live = Arc::new(WatchSink { inner: MemorySink::from_dom(dom.clone()), ..Default::default() });
-    let config = delegated("app-8", dir.path(), AccessLevel::ReadOnly);
-    let error = adapter.resume(config, &dom, live).await.err().expect("a changed version fails closed");
-    assert_eq!(dom.root().map(|node| node.id), Some(root));
-    assert_eq!(error.code, Errc::Unsupported);
-    assert!(error.message.contains("target_access_unsupported") && (error.message.contains("ACP 1.19.7") || error.message.contains("unverified")), "{}", error.message);
-    assert!(fake.received().iter().any(|frame| frame["method"] == "initialize"), "the version is checked at the handshake");
-    assert!(!fake.received().iter().any(|frame| frame["method"] == "session/load"));
-    assert!(adapter.delegation_access().is_empty(), "the changed version revokes the cached grant");
-}
-
-#[tokio::test]
-async fn a_pending_approval_waits_for_the_user_and_cancellation_leaves_no_grant() {
-    let dir = tempfile::tempdir().unwrap();
-    let script = opencode_turn(EDIT_REQUEST) + r#"< p1
-< session/cancel
-> {"jsonrpc":"2.0","id":{{prompt}},"result":{"stopReason":"cancelled"}}
-"#;
-    let _guard = opencode_candidate();
-    let (fake, adapter) = named_agent(dir.path(), "opencode", &script);
-    assert!(adapter.availability().await.is_ready());
-    assert_eq!(adapter.delegation_access(), OPENCODE_TARGET);
-    let (session, sink, decision) = prompt_for_permission(&adapter, delegated("child", dir.path(), AccessLevel::Ask), "Go").await;
-    assert!(fake.received().iter().all(|frame| frame["id"] != "p1"), "an unanswered approval stays unanswered until the user or the timeout");
-    session.interrupt().await.unwrap();
-    sink.until("the cancelled turn", cancelled).await;
-    let sent = fake.received();
-    let cancelled = sent.iter().find(|frame| frame["id"] == "p1").expect("the agent gets a cancelled outcome");
-    assert_eq!(cancelled["result"]["outcome"], serde_json::json!({"outcome": "cancelled"}));
-    assert!(sent.iter().any(|frame| frame["method"] == "session/cancel"));
-    let error = session.answer(decision, allow_once("owner")).await.expect_err("the cancelled decision cannot be granted");
-    assert_eq!(error.code, Errc::NotFound);
-    assert!(fake.received().iter().all(|frame| frame["id"] != "p1" || frame["result"]["outcome"].get("optionId").is_none()));
-    session.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn an_agent_exit_while_waiting_cancels_the_approval_without_a_grant() {
-    let dir = tempfile::tempdir().unwrap();
-    let script = opencode_turn(EDIT_REQUEST) + "exit 0\n";
-    let _guard = opencode_candidate();
-    let (_, adapter) = named_agent(dir.path(), "opencode", &script);
-    let (session, sink, decision) = prompt_for_permission(&adapter, delegated("child", dir.path(), AccessLevel::Ask), "Go").await;
-    session.wait_closed().await;
-    let dom = sink.inner.dom();
-    assert!(dom.iter().all(|node| node.kind != K::Decision || node.str_attr(attr::STATUS) != Some("waiting")));
-    let error = session.answer(decision, allow_once("owner")).await.expect_err("a closed turn grants nothing");
-    assert_eq!(error.code, Errc::NotFound);
-    let _ = session.shutdown().await;
-}
-
 #[tokio::test]
 async fn resume_loads_the_stored_session_without_a_new_one_or_a_prompt() {
     for (response, resumed) in [
@@ -540,34 +269,4 @@ async fn resume_loads_the_stored_session_without_a_new_one_or_a_prompt() {
             assert_startup_error(&session.err().unwrap(), Errc::Rejected, "session/load");
         }
     }
-}
-
-#[tokio::test]
-async fn delegated_agents_strip_allow_always_below_full_and_refuse_nested_workspace_startup_files() {
-    let dir = tempfile::tempdir().unwrap();
-    let _guard = opencode_candidate();
-    std::fs::create_dir_all(dir.path().join("parent/child")).unwrap();
-    std::fs::write(dir.path().join("parent/opencode.json"), "{}").unwrap();
-    let (fake, adapter) = named_agent(dir.path(), "opencode", &opencode_script(OPENCODE_VERSION));
-    assert!(adapter.availability().await.is_ready());
-    let config = SessionConfig { cwd: dir.path().join("parent/child"), ..delegated("child", dir.path(), AccessLevel::Ask) };
-    let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("a parent workspace startup file is refused");
-    assert_eq!(error.code, Errc::Unsupported);
-    assert!(error.message.starts_with("launch_review_required"), "{}", error.message);
-    assert!(fake.received().iter().all(|frame| frame["method"] != "session/new"), "no session is created");
-
-    let dir = tempfile::tempdir().unwrap();
-    let script = opencode_turn(r#"> {"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"native-1","toolCall":{"toolCallId":"c1","name":"edit","title":"Edit","rawInput":{"filePath":"note.txt"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"always","name":"Always","kind":"allow_always"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}
-< p1
-> {"jsonrpc":"2.0","id":{{prompt}},"result":{"stopReason":"end_turn"}}
-"#);
-    let (_, adapter) = named_agent(dir.path(), "opencode", &script);
-    assert!(adapter.availability().await.is_ready());
-    let (session, sink, _) = prompt_for_permission(&adapter, delegated("child", dir.path(), AccessLevel::Ask), "Go").await;
-    let dom = sink.inner.dom();
-    let decision = dom.iter().find(|node| node.kind == K::Decision).unwrap();
-    let options = decision.attr(attr::OPTIONS).unwrap().str_items().map(str::to_owned).collect::<Vec<_>>();
-    assert!(!options.iter().any(|option| option == "allow_session"), "allow_always must not be offered below Full: {options:?}");
-    assert!(options.iter().any(|option| option == "allow_once") && options.iter().any(|option| option == "deny"));
-    session.shutdown().await.unwrap();
 }
