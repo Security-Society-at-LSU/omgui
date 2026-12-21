@@ -86,37 +86,31 @@ pub fn validate_tile(tile: &TileDef) -> std::result::Result<(), String> {
     Ok(())
 }
 
-pub(super) fn retain_valid_tiles(tiles: &mut Vec<TileDef>) -> Vec<String> {
-    let mut reasons = Vec::new();
+fn retain_distinct<T>(
+    items: &mut Vec<T>, label: &str, check: impl Fn(&T) -> (&str, Result<(), String>), reasons: &mut Vec<String>,
+) -> std::collections::HashSet<String> {
     let mut seen = std::collections::HashSet::new();
-    tiles.retain(|tile| {
-        let reason = match validate_tile(tile) {
+    items.retain(|item| {
+        let (id, result) = check(item);
+        let reason = match result {
             Err(reason) => reason,
-            Ok(()) if !seen.insert(tile.id.clone()) => "duplicate id".into(),
+            Ok(()) if !seen.insert(id.to_owned()) => "duplicate id".into(),
             Ok(()) => return true,
         };
-        reasons.push(format!("Tile `{}` skipped: {reason}", tile.id));
+        reasons.push(format!("{label} `{id}` skipped: {reason}"));
         false
     });
-    reasons
+    seen
+}
+
+pub(super) fn retain_valid_tiles(tiles: &mut Vec<TileDef>, reasons: &mut Vec<String>) {
+    retain_distinct(tiles, "Tile", |tile| (&tile.id, validate_tile(tile)), reasons);
 }
 
 impl Profile {
     pub fn validate_controls(&mut self) -> Vec<String> {
         let mut reasons = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        self.buttons.retain(|button| {
-            if let Err(reason) = validate_button(button) {
-                reasons.push(format!("Button `{}` skipped: {reason}", button.id));
-                return false;
-            }
-            if !seen.insert(button.id.clone()) {
-                reasons.push(format!("Button `{}` skipped: duplicate id", button.id));
-                return false;
-            }
-            true
-        });
-        let valid: std::collections::HashSet<_> = self.buttons.iter().map(|button| button.id.as_str()).collect();
+        let valid = retain_distinct(&mut self.buttons, "Button", |button| (&button.id, validate_button(button)), &mut reasons);
         let mut seen_bars = std::collections::HashSet::new();
         self.bars.retain(|bar| {
             if !valid_control_id(&bar.id) {
@@ -133,7 +127,7 @@ impl Profile {
             }
             true
         });
-        reasons.extend(retain_valid_tiles(&mut self.tiles));
+        retain_valid_tiles(&mut self.tiles, &mut reasons);
         reasons
     }
 }

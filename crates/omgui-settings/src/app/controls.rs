@@ -3,26 +3,16 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 mod slash_path {
-    use std::path::Path;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::path::{Path, PathBuf};
 
-    fn slash(path: &Path) -> String {
-        path.components()
-            .map(|component| component.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/")
+    pub fn serialize<S: Serializer>(file: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        let parts: Vec<_> = file.components().map(|component| component.as_os_str().to_string_lossy()).collect();
+        serializer.serialize_str(&parts.join("/"))
     }
 
-    pub mod required {
-        use serde::{Deserialize, Deserializer, Serializer};
-        use std::path::{Path, PathBuf};
-
-        pub fn serialize<S: Serializer>(file: &Path, serializer: S) -> Result<S::Ok, S::Error> {
-            serializer.serialize_str(&super::slash(file))
-        }
-
-        pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
-            String::deserialize(deserializer).map(|s| PathBuf::from(s.replace('\\', "/")))
-        }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
+        String::deserialize(deserializer).map(|s| PathBuf::from(s.replace('\\', "/")))
     }
 }
 
@@ -103,7 +93,7 @@ pub struct TileDef {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
-    #[serde(with = "slash_path::required")]
+    #[serde(with = "slash_path")]
     pub file: PathBuf,
     #[serde(default)]
     pub instances: Instances,

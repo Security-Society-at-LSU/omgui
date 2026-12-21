@@ -75,9 +75,12 @@ impl ConfigStore {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Config> {
-        let text = std::str::from_utf8(bytes).map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("the config isn't UTF-8: {e}")))?;
-        let doc: Table = text.parse().map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("the config isn't valid TOML: {e}")))?;
-        decode(doc)
+        let (doc, version) = document(bytes, "config", CURRENT_VERSION)?;
+        match version {
+            None => fail(Errc::InvalidArgument, "the config has no top level `version` key"),
+            Some(v) if v < CURRENT_VERSION => fail(Errc::Unsupported, format!("there is no migration from config version {v} to {}", v + 1)),
+            _ => decode(doc),
+        }
     }
 
     pub fn save(&self, config: &Config) -> Result<()> {
@@ -103,16 +106,24 @@ impl ConfigStore {
     pub fn stamp(&self) -> Option<Stamp> { stamp(&self.path) }
 }
 
-fn decode(mut doc: Table) -> Result<Config> {
-    let value = doc.remove("version").ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "the config has no top level `version` key"))?;
-    match value.as_integer().and_then(|v| u32::try_from(v).ok()) {
-        None => return Err(invalid("version", format!("must be a non-negative integer, found {value}"))),
-        Some(found) if found > CURRENT_VERSION => {
-            return fail(Errc::Unsupported, format!("the config is schema version {found} but this app understands up to version {CURRENT_VERSION}; update the app to use it"));
-        }
-        Some(found) if found < CURRENT_VERSION => return fail(Errc::Unsupported, format!("there is no migration from config version {found} to {}", found + 1)),
-        Some(_) => {}
+fn document(bytes: &[u8], label: &str, supported: u32) -> Result<(Table, Option<u32>)> {
+    let text = std::str::from_utf8(bytes).map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("the {label} isn't UTF-8: {e}")))?;
+    let mut doc: Table = text.parse().map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("the {label} isn't valid TOML: {e}")))?;
+    let Some(value) = doc.remove("version") else { return Ok((doc, None)) };
+    let found = value.as_integer().and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| invalid("version", format!("must be a non-negative integer, found {value}")))?;
+    if found > supported {
+        return fail(Errc::Unsupported, format!("the {label} is schema version {found} but this app understands up to version {supported}; update the app to use it"));
     }
+    Ok((doc, Some(found)))
+}
+
+fn field_error(error: serde_path_to_error::Error<toml::de::Error>) -> Error {
+    let key = error.path().to_string();
+    invalid(if key == "." { "(top level)".to_owned() } else { key }, error.into_inner().message().to_owned())
+}
+
+fn decode(mut doc: Table) -> Result<Config> {
     if let Some(legacy) = doc.remove("jam") {
         let Value::Table(legacy) = legacy else { return Err(invalid("jam", "expected a table")); };
         let mut target = &mut doc;
@@ -125,10 +136,7 @@ fn decode(mut doc: Table) -> Result<Config> {
     let source = doc.clone();
     let mut ignored = Vec::new();
     let mut on_ignored = |path: serde_ignored::Path<'_>| ignored.extend(segments(&path));
-    let mut config: Config = serde_path_to_error::deserialize(serde_ignored::Deserializer::new(doc, &mut on_ignored)).map_err(|e| {
-        let key = e.path().to_string();
-        invalid(if key == "." { "(top level)".to_owned() } else { key }, e.into_inner().message().to_owned())
-    })?;
+    let mut config: Config = serde_path_to_error::deserialize(serde_ignored::Deserializer::new(doc, &mut on_ignored)).map_err(field_error)?;
     if let Some(mode) = config.harness.approval_mode.take() {
         let adapter = match mode.as_str() {
             "always-ask" | "always-ask-cached" | "write" | "yolo" => Some("omp"),

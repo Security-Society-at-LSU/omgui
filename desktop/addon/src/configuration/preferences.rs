@@ -8,8 +8,8 @@ use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_harness_runtime::{Adapter, LevelStatus};
 use omgui_harness_api::Feature;
-use omgui_settings::app::{BrowserCapture, BusySendMode, CHAT_LINE_LENGTH_MAX, CHAT_LINE_LENGTH_MIN, CHAT_TEXT_SIZE_DEFAULT, CHAT_TEXT_SIZE_MAX, CHAT_TEXT_SIZE_MIN, CHAT_TEXT_SIZE_STEP,
-        CURRENT_VERSION, ComposerGlowPalette, ComposerGlowSettings, ComposerGlowSource, Config, ConfigStore, SessionHook, valid_chat_text_size};
+use omgui_settings::app::{BrowserCapture, BusySendMode, CHAT_TEXT_SIZE_DEFAULT,
+        CURRENT_VERSION, ComposerGlowPalette, ComposerGlowSettings, ComposerGlowSource, Config, ConfigStore, SessionHook};
 use omgui_settings_api::theme::ColorScheme;
 use omgui_model_config::config::OmpConfig;
 use omgui_settings_api::selector::{BUILTIN_ROLES, Selector, validate_role_name};
@@ -531,16 +531,11 @@ fn edit_setting(store: &ConfigStore, support: &dyn Fn(&str) -> Option<HarnessSup
             |v| v.map(|s| value(match s { ColorScheme::Light => "light", ColorScheme::Dark => "dark" })))?,
         Setting::ReduceMotion { value: choice } => set_scalar(snapshot, &["reduce_motion"], &mut config.reduce_motion, choice, |v| v.map(value))?,
         Setting::ChatLineLength { value: length } => {
-            if length.is_some_and(|length| !(CHAT_LINE_LENGTH_MIN..=CHAT_LINE_LENGTH_MAX).contains(&length)) {
-                return Err(Error::from_reason(format!("Chat line length must be between {CHAT_LINE_LENGTH_MIN} and {CHAT_LINE_LENGTH_MAX}")));
-            }
+            Config::check_chat_line_length(length).map_err(|e| Error::from_reason(format!("Chat line length {e}")))?;
             set_scalar(snapshot, &["chat_line_length"], &mut config.chat_line_length, length, |v| v.map(|n| value(i64::from(n))))?;
         }
         Setting::ChatTextSize { value: size } => {
-            if !valid_chat_text_size(size) {
-                return Err(Error::from_reason(format!(
-                    "Chat text size must be a multiple of {CHAT_TEXT_SIZE_STEP} between {CHAT_TEXT_SIZE_MIN} and {CHAT_TEXT_SIZE_MAX}")));
-            }
+            Config::check_chat_text_size(size).map_err(|e| Error::from_reason(format!("Chat text size {e}")))?;
             set_scalar(snapshot, &["chat_text_size"], &mut config.chat_text_size, size,
                 |&n| (n != CHAT_TEXT_SIZE_DEFAULT).then(|| value(i64::from(n))))?;
         }

@@ -12,3 +12,11 @@ fn reduce_motion_is_system_unless_set_and_only_saved_when_set() {
         assert!(toml::to_string(&loaded).unwrap().contains(text), "{text} survives a save");
     }
 }
+
+#[test]
+fn timeout_errors_still_precede_invalid_answers_across_unattended_rules() {
+    let mut c = config("[unattended.approval]\ntimeout_secs = 10\nanswer = 'maybe'\n[unattended.form]\ntimeout_secs = 0\nanswer = '[]'");
+    assert!(c.validate().unwrap_err().message.contains("unattended.form.timeout_secs"));
+    c.unattended.form.as_mut().unwrap().timeout_secs = 1;
+    assert!(c.validate().unwrap_err().message.contains("unattended.approval.answer"));
+}

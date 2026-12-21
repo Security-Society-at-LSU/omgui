@@ -172,29 +172,22 @@ pub struct Config {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct InteropSettings {
-    #[serde(default = "yes", skip_serializing_if = "yes_value")]
+    #[serde(skip_serializing_if = "yes_value")]
     pub enabled: bool,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub harness: BTreeMap<String, InteropHarness>,
-    #[serde(default = "delegation_depth")]
     pub max_depth: usize,
-    #[serde(default = "delegation_fanout")]
     pub max_children: usize,
-    #[serde(default = "delegation_total")]
     pub max_live: usize,
 }
-
-fn delegation_depth() -> usize { 3 }
-fn delegation_fanout() -> usize { 8 }
-fn delegation_total() -> usize { 32 }
 
 fn yes_value(value: &bool) -> bool { *value }
 
 impl Default for InteropSettings {
     fn default() -> Self { Self {
-        enabled: true, harness: BTreeMap::new(), max_depth: delegation_depth(),
-        max_children: delegation_fanout(), max_live: delegation_total(),
+        enabled: true, harness: BTreeMap::new(), max_depth: 3, max_children: 8, max_live: 32,
     } }
 }
 
@@ -220,14 +213,18 @@ impl InteropSettings {
         }).unwrap_or(harness != "antigravity")
     }
 
-    fn set_hook(&mut self, harness: &str, hook: SessionHook, enabled: bool) {
+    fn update(&mut self, harness: &str, change: impl FnOnce(&mut InteropHarness)) {
         let policy = self.harness.entry(harness.to_owned()).or_default();
-        let slot = match hook {
-            SessionHook::Rules => &mut policy.app_rules,
-            SessionHook::Advisor => &mut policy.advisor,
-        };
-        *slot = (enabled != (harness != "antigravity")).then_some(enabled);
+        change(policy);
         if *policy == InteropHarness::default() { self.harness.remove(harness); }
+    }
+
+    fn set_hook(&mut self, harness: &str, hook: SessionHook, enabled: bool) {
+        let flag = (enabled != (harness != "antigravity")).then_some(enabled);
+        self.update(harness, |policy| match hook {
+            SessionHook::Rules => policy.app_rules = flag,
+            SessionHook::Advisor => policy.advisor = flag,
+        });
     }
 
     pub fn follows_caller_mode(&self, harness: &str) -> bool {
@@ -235,9 +232,7 @@ impl InteropSettings {
     }
 
     pub fn follow_caller_mode(&mut self, harness: &str, enabled: bool) {
-        let policy = self.harness.entry(harness.to_owned()).or_default();
-        policy.caller_access = enabled.then_some(CallerAccess::Mode);
-        if *policy == InteropHarness::default() { self.harness.remove(harness); }
+        self.update(harness, |policy| policy.caller_access = enabled.then_some(CallerAccess::Mode));
     }
 
     pub fn commands(&self, harness: &str) -> Option<Vec<String>> {
@@ -249,9 +244,7 @@ impl InteropSettings {
     }
 
     pub fn allow_unverified(&mut self, harness: &str, enabled: bool) {
-        let policy = self.harness.entry(harness.to_owned()).or_default();
-        policy.allow_unverified_levels = enabled;
-        if *policy == InteropHarness::default() { self.harness.remove(harness); }
+        self.update(harness, |policy| policy.allow_unverified_levels = enabled);
     }
 
     pub fn allows(&self, harness: &str, injection: bool) -> bool {
@@ -260,10 +253,10 @@ impl InteropSettings {
     }
 
     pub fn allow(&mut self, harness: &str, injection: bool, enabled: bool) {
-        let policy = self.harness.entry(harness.to_owned()).or_default();
-        let slot = if injection { &mut policy.inject } else { &mut policy.target };
-        *slot = (enabled != interop_enabled_by_default(harness, injection)).then_some(enabled);
-        if *policy == InteropHarness::default() { self.harness.remove(harness); }
+        self.update(harness, |policy| {
+            let slot = if injection { &mut policy.inject } else { &mut policy.target };
+            *slot = (enabled != interop_enabled_by_default(harness, injection)).then_some(enabled);
+        });
     }
 }
 

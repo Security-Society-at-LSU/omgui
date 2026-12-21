@@ -159,16 +159,10 @@ impl Default for Profile {
 fn current_version() -> u32 { PROFILE_VERSION }
 
 fn slug_from_name(name: &str) -> String {
-    let slug: String = name.chars().filter_map(|c| {
-        if c.is_ascii_lowercase() || c.is_ascii_digit() {
-            Some(c)
-        } else if c.is_ascii_uppercase() {
-            Some(c.to_ascii_lowercase())
-        } else if c == '-' || c == '_' || c == ' ' {
-            Some('-')
-        } else {
-            None
-        }
+    let slug: String = name.chars().filter_map(|c| match c {
+        '-' | '_' | ' ' => Some('-'),
+        c if c.is_ascii_alphanumeric() => Some(c.to_ascii_lowercase()),
+        _ => None,
     }).collect();
     if valid_slug(&slug) { slug } else { "profile".to_owned() }
 }
@@ -241,19 +235,9 @@ impl ProfileStore {
     }
 
     fn decode_with(bytes: &[u8], mut source: impl FnMut(&Path) -> Option<String>) -> Result<(Profile, Vec<String>)> {
-        let text = std::str::from_utf8(bytes).map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("the profile isn't UTF-8: {e}")))?;
-        let mut doc: Table = text.parse().map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("the profile isn't valid TOML: {e}")))?;
-        if let Some(value) = doc.get("version") {
-            match value.as_integer().and_then(|v| u32::try_from(v).ok()) {
-                None => return Err(invalid("version", format!("must be a non-negative integer, found {value}"))),
-                Some(found) if found > PROFILE_VERSION => {
-                    return fail(Errc::Unsupported, format!("the profile is schema version {found} but this app understands up to version {PROFILE_VERSION}; update the app to use it"));
-                }
-                Some(_) => {}
-            }
-        }
+        let (mut doc, version) = super::document(bytes, "profile", PROFILE_VERSION)?;
         let mut warnings = Vec::new();
-        let mut buttons = if doc.get("version").and_then(Value::as_integer) == Some(PROFILE_VERSION.into()) {
+        let mut buttons = if version == Some(PROFILE_VERSION) {
             decode_controls::<Button>(&mut doc, "buttons", "Button", &mut warnings)?
         } else {
             decode_controls::<buttons::OldButton>(&mut doc, "buttons", "Button", &mut warnings)?
@@ -268,12 +252,8 @@ impl ProfileStore {
         });
         let bars = decode_controls::<Bar>(&mut doc, "bars", "Bar", &mut warnings)?;
         let mut tiles = decode_controls::<TileDef>(&mut doc, "tiles", "Tile", &mut warnings)?;
-        warnings.extend(super::button_validation::retain_valid_tiles(&mut tiles));
-        let mut profile: Profile = serde_path_to_error::deserialize(doc).map_err(|e| {
-            let key = e.path().to_string();
-            invalid(if key == "." { "(top level)".to_owned() } else { key }, e.into_inner().message().to_owned())
-        })?;
-        profile.version = PROFILE_VERSION;
+        super::button_validation::retain_valid_tiles(&mut tiles, &mut warnings);
+        let mut profile: Profile = serde_path_to_error::deserialize(doc).map_err(super::field_error)?;
         profile.buttons = buttons;
         profile.bars = bars;
         profile.tiles = tiles;
@@ -594,14 +574,8 @@ impl Layout {
     pub const CHAT_FIRST_INSPECTOR_RATIO: f32 = 736.0 / 1008.0;
 
     pub fn chat_first() -> Self {
-        let stack = |tab: &str| Box::new(Tile::Stack { tabs: vec![tab.to_owned()], active: 0 });
         Self {
-            main: Tile::Split {
-                split: Axis::Row,
-                ratio: Self::CHAT_FIRST_NAV_RATIO,
-                a: stack("sidebar"),
-                b: stack("chat"),
-            },
+            main: Tile::row(Self::CHAT_FIRST_NAV_RATIO, Tile::stack(&["sidebar"]), Tile::stack(&["chat"])),
             hidden: vec![HiddenStack {
                 tabs: vec!["btw".to_owned()],
                 active: 0,
@@ -616,21 +590,21 @@ impl Layout {
     }
 }
 
+impl Tile {
+    fn stack(tabs: &[&str]) -> Self {
+        Self::Stack { tabs: tabs.iter().map(|s| s.to_string()).collect(), active: 0 }
+    }
+
+    fn row(ratio: f32, a: Self, b: Self) -> Self {
+        Self::Split { split: Axis::Row, ratio, a: Box::new(a), b: Box::new(b) }
+    }
+}
+
 impl Default for Layout {
     fn default() -> Self {
-        let stack = |tabs: &[&str]| Tile::Stack { tabs: tabs.iter().map(|s| s.to_string()).collect(), active: 0 };
+        let inspector = Tile::stack(&["diff", "files", "terminal", "tools"]);
         Self {
-            main: Tile::Split {
-                split: Axis::Row,
-                ratio: 0.19,
-                a: Box::new(stack(&["sidebar"])),
-                b: Box::new(Tile::Split {
-                    split: Axis::Row,
-                    ratio: 0.70,
-                    a: Box::new(stack(&["chat"])),
-                    b: Box::new(stack(&["diff", "files", "terminal", "tools"])),
-                }),
-            },
+            main: Tile::row(0.19, Tile::stack(&["sidebar"]), Tile::row(0.70, Tile::stack(&["chat"]), inspector)),
             hidden: Vec::new(),
             windows: Vec::new(),
         }
