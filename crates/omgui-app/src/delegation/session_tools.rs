@@ -119,25 +119,6 @@ impl State {
     }
 }
 
-pub fn tool<A>(send: &mpsc::Sender<Request>, name: &str, description: &str, operation: fn(A) -> Operation) -> ToolSpec
-where A: serde::de::DeserializeOwned + JsonSchema + Send + 'static {
-    request_tool(send, name, description, move |args| super::Operation::Session(operation(args)))
-}
-
-pub fn specs(send: &mpsc::Sender<Request>) -> Vec<ToolSpec> {
-    let wait_send = send.clone();
-    vec![
-        tool(send, "sessions_list", "List the sessions you delegated, including indirect descendants.", |_: NoArgs| Operation::List).read_only(),
-        tool(send, READ, "Read a descendant's transcript in UTF-8 byte pages.", Operation::Read).read_only(),
-        tool(send, "session_send", "Send to a descendant. Queue follows the current turn. Steer sends during the current turn when supported.", Operation::Send),
-        omgui_tools::typed("session_wait", "Wait for any of the specified descendants to finish or need input, up to 45 seconds.", move |ctx, args: WaitArgs| {
-            let send = wait_send.clone();
-            async move { Ok(wait(send, ctx.session_id, args).await) }
-        }).read_only(),
-        tool(send, "session_interrupt", "Interrupt a descendant's current turn.", |args: TaskId| Operation::Interrupt(args.id)).destructive(),
-    ]
-}
-
 pub fn output(reply: Option<Reply>) -> ToolOutput {
     match reply {
         Some(Reply::Session(Ok(Answer::Output(output)))) => output,

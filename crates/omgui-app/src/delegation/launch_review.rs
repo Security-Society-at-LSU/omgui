@@ -1,24 +1,16 @@
 use omgui_bus::SessionWriter;
 use omgui_harness_api::{Answer, LaunchReviewFile, Prompt, same_launch_review};
-use omgui_core_api::writer::DomWriter;
 use omgui_core_api::{DecisionStatus, Draft, ElementKind, JobStatus, PatchSink, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_util_api::time::now_ms;
 
-use super::{AccessLevel, HOST_CAPACITY, Operation, ParentJournal, Request, Runtime, Spawn, check_capacity, finish, launch_wait_reason, sessions, show_queued, working};
-use super::admission::{self, Attempt, Entry, SESSION_TASKS};
+use super::{AccessLevel, Operation, ParentJournal, Request, Runtime, Spawn, check_capacity, finish, launch_wait_reason, sessions, show_queued, working};
+use super::admission::{self, Attempt, Entry};
 
 pub(super) const REQUEST: &str = "loa-launch-review";
 const ANSWERED: &str = "The launch review is already answered";
 const TITLE: &str = "Repository startup files";
-const DEFAULT_TIMEOUT_MS: u64 = 300_000;
-
-pub(super) fn timeout(app: &Runtime) -> std::time::Duration {
-    std::time::Duration::from_millis(app.handle.config().load_shared().ok()
-        .and_then(|config| config.unattended.approval.as_ref().map(|default| default.timeout_secs))
-        .map_or(DEFAULT_TIMEOUT_MS, |seconds| seconds.saturating_mul(1000)))
-}
 
 pub(super) struct Pending {
     pub spawn: Spawn,
@@ -31,9 +23,11 @@ pub(super) struct Pending {
 pub(super) fn raise(app: &Runtime, writer: &ParentJournal, harness: &str, files: &[LaunchReviewFile]) -> Result<NodeId, &'static str> {
     if app.writer(writer.id()).is_none() { return Err("parent_not_active"); }
     let label = app.target_label(harness).unwrap_or(harness);
-    let timeout = i64::try_from(timeout(app).as_millis()).unwrap_or(i64::MAX);
-    let owner = writer.with_dom(|dom| dom.turns().next_back().filter(|turn| turn.is_open_turn()).map(|turn| turn.id)
-        .or_else(|| dom.root().map(|root| root.id))).ok_or("parent_not_active")?;
+    let seconds = app.handle.config().load_shared().ok()
+        .and_then(|config| config.unattended.approval.as_ref().map(|default| default.timeout_secs)).unwrap_or(300);
+    let timeout = i64::try_from(seconds.saturating_mul(1000)).unwrap_or(i64::MAX);
+    let owner = writer.with_dom(|dom| super::child_decisions::open_turn(dom).or_else(|| dom.root().map(|root| root.id)))
+        .ok_or("parent_not_active")?;
     let attrs = [
         (attr::KIND, Value::from(DecisionKind::Approval)),
         (attr::STATUS, DecisionStatus::Waiting.into()),
@@ -65,8 +59,7 @@ pub(super) fn answer_card(app: &mut Runtime, writer: &SessionWriter, id: &str, d
     let open = writer.with_dom(|dom| dom.get(decision).is_some_and(|node| node.str_attr(attr::STATUS) == Some(DecisionStatus::Waiting.as_str())));
     if !open { return Err("The launch review is no longer waiting"); }
     Request::notify(&interop.send, child.clone(), Operation::LaunchReview(child.clone()))?;
-    DomWriter::new(writer).answer(decision, reply.values.clone(), &reply.by, reply.reason.as_deref())
-        .map_err(|_| "The answer could not be saved")?;
+    super::child_decisions::save_answer(writer, decision, reply)?;
     pending.approved = Some(matches!(reply.values.as_slice(), [value] if *value == answer::ALLOW_ONCE || *value == answer::ALLOW_SESSION));
     Ok(())
 }
@@ -79,32 +72,15 @@ pub(crate) fn settle(app: &mut Runtime, id: &str) {
     admission::drive(app)
 }
 
-pub(super) fn resume(app: &mut Runtime, id: &str) -> Attempt {
-    let Some(pending) = app.state.interop.launches.get(id) else { return Attempt::Done };
-    if app.state.interop.starting.is_some() || pending.graph && app.state.interop.extensions.paused(id) {
-        return Attempt::Retry;
+pub(super) fn resume(app: &mut Runtime, id: &str) -> Result<Attempt, &'static str> {
+    let Some(review) = app.state.interop.launches.get(id) else { return Ok(Attempt::Done) };
+    let graph = review.graph;
+    if app.state.interop.starting.is_some() || graph && app.state.interop.extensions.paused(id) {
+        return Ok(Attempt::Retry);
     }
-    if !app.state.admission.has_task_room(SESSION_TASKS) {
-        show_queued(app, id, HOST_CAPACITY);
-        return Attempt::Retry;
-    }
-    match validate(app, &pending.spawn, pending.graph) {
-        Ok(()) => {}
-        Err("too_many_children") => return Attempt::Retry,
-        Err(code) => {
-            fail_launch(app, id, code);
-            return Attempt::Done;
-        }
-    }
-    let pending = app.state.interop.launches.remove(id).unwrap();
-    app.state.interop.live[id].status.send_replace(working(id));
-    sessions::spawn(app, pending.spawn, pending.prompt);
-    Attempt::Launched
-}
-
-fn validate(app: &Runtime, pending: &Spawn, graph: bool) -> Result<(), &'static str> {
-    let id = &pending.config.session_id;
-    let child = app.state.interop.live.get(id).filter(|child| child.parent.id() == pending.parent).ok_or("parent_not_active")?;
+    app.state.admission.session_room()?;
+    let pending = &review.spawn;
+    let child = app.state.interop.live.get(&pending.config.session_id).filter(|child| child.parent.id() == pending.parent).ok_or("parent_not_active")?;
     let config = app.handle.config().load_shared().map_err(|_| "interop_disabled")?;
     let policy = &config.interop;
     let harness = pending.adapter.harness();
@@ -120,17 +96,20 @@ fn validate(app: &Runtime, pending: &Spawn, graph: bool) -> Result<(), &'static 
     if pending.config.delegated_access.is_some_and(|grant| grant > access || pending.adapter.delegation_support().effective(grant) > access) {
         return Err("access_escalation_denied");
     }
-    if policy.max_live == 0 || !graph && policy.max_children == 0 { return Err("too_many_children_disabled"); }
-    check_capacity(app, &pending.parent, id, policy, graph)?;
+    super::check_launch_enabled(policy, graph)?;
+    check_capacity(app, &pending.parent, &pending.config.session_id, policy, graph)?;
     if pending.checkout.is_none() && !pending.adapter.launch_review(&pending.config.cwd)
         .is_ok_and(|files| same_launch_review(&files, &pending.files))
     {
         return Err("launch_review_changed");
     }
-    Ok(())
+    let pending = app.state.interop.launches.remove(id).unwrap();
+    app.state.interop.live[id].status.send_replace(working(id));
+    sessions::spawn(app, pending.spawn, pending.prompt);
+    Ok(Attempt::Launched)
 }
 
-fn fail_launch(app: &mut Runtime, id: &str, code: &str) {
+pub(super) fn fail_launch(app: &mut Runtime, id: &str, code: &str) {
     finish(app, id, JobStatus::Error, code.into());
     crate::extensions::hooks(app, id, "sendFailed", serde_json::Value::Null);
 }

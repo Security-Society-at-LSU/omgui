@@ -315,8 +315,7 @@ fn queued(id: &str, reason: &str) -> Json { json!({"id": id, "status": "queued",
 
 fn launch_wait_reason(app: &mut Runtime) -> Option<&'static str> {
     let memory_pressure = app.state.admission.should_defer();
-    if !app.state.admission.has_task_room(admission::SESSION_TASKS) { Some(HOST_CAPACITY) }
-    else { memory_pressure.then_some("memory_pressure") }
+    app.state.admission.session_room().err().or(memory_pressure.then_some("memory_pressure"))
 }
 
 fn show_queued(app: &Runtime, id: &str, reason: &str) {
@@ -368,75 +367,75 @@ pub fn wait_timeout(timeout_ms: Option<u64>) -> Duration {
     Duration::from_millis(timeout_ms.unwrap_or(600_000).min(1_500_000))
 }
 
-#[doc(hidden)]
-pub async fn task_wait(send: mpsc::Sender<Request>, parent: String, id: String, mut status: watch::Receiver<Json>, delivery: Arc<Mutex<Delivery>>, timeout: Duration) -> Result<Json, &'static str> {
-    let result = wait_for_status(&id, &mut status, timeout).await;
-    if !terminal(&result) { return Ok(result); }
-    match submit(send, parent, Operation::Acknowledge { id, snapshot: result.clone(), status, delivery }).await {
-        Some(Reply::Acknowledged(value)) => Ok(value),
-        _ => Ok(result),
+async fn task_wait(send: mpsc::Sender<Request>, parent: String, TaskWait { id, timeout_ms }: TaskWait) -> ToolOutput {
+    let (mut status, delivery) = match submit(send.clone(), parent.clone(), Operation::Observe(id.clone())).await {
+        Some(Reply::Observe(Ok(observation))) => observation,
+        Some(Reply::Observe(Err(code))) => return problem(code),
+        _ => return problem("interop_busy"),
+    };
+    let result = wait_for_status(&id, &mut status, wait_timeout(timeout_ms)).await;
+    if terminal(&result)
+        && let Some(Reply::Acknowledged(value)) = submit(send, parent, Operation::Acknowledge { id, snapshot: result.clone(), status, delivery }).await {
+        return response(value);
     }
+    response(result)
 }
 
-fn request_tool<A>(send: &mpsc::Sender<Request>, name: &str, description: &str,
-    operation: impl Fn(A) -> Operation + Send + Sync + 'static) -> ToolSpec
-where A: serde::de::DeserializeOwned + JsonSchema + Send + 'static {
-    let send = send.clone();
-    omgui_tools::typed(name, description, move |ctx, args| execute_tool(send.clone(), ctx.session_id, operation(args)))
-}
-
-async fn execute_tool(send: mpsc::Sender<Request>, session: String, operation: Operation) -> omgui_util_api::error::Result<ToolOutput> {
+async fn execute_tool(send: mpsc::Sender<Request>, session: String, operation: Operation) -> ToolOutput {
     if let Operation::Delegate(args) | Operation::Subagent(args) = &operation {
         let mode = args.mode.clone();
         let timeout = Duration::from_millis(args.timeout_ms.unwrap_or(45_000).min(45_000));
-        return Ok(match submit(send.clone(), session.clone(), operation).await {
+        return match submit(send.clone(), session.clone(), operation).await {
             Some(Reply::Delegate(Ok((id, status, delivery)))) =>
                 response(delegate_result(send, session, id, status, delivery, mode, timeout).await),
             Some(Reply::Delegate(Err(code))) => problem(code),
             _ => problem("interop_busy"),
-        });
+        };
     }
-    Ok(match submit(send, session, operation).await {
+    match submit(send, session, operation).await {
         Some(Reply::Info(result) | Reply::Workload(result) | Reply::Status(result) | Reply::Cancel(result)
             | Reply::Answer(result) | Reply::Question(result)) => result.map_or_else(problem, response),
         Some(Reply::Capabilities(value)) if value.get("code").is_some() => ToolOutput::error(value.to_string()),
         Some(Reply::Capabilities(value)) => response(value),
         reply => session_tools::output(reply),
-    })
-}
-
-fn tool_specs(requests: &mpsc::Sender<Request>) -> Vec<ToolSpec> {
-    let send = requests.clone();
-    let wait = omgui_tools::typed("task_wait", "Wait for a task you delegated to finish or need input, up to the timeout, and return its result. Returns working if it is still running when the wait ends. The default timeout is 10 minutes and the cap is 25 minutes.", move |ctx, args: TaskWait| {
-        let send = send.clone();
-        async move {
-            let timeout = wait_timeout(args.timeout_ms);
-            let parent = ctx.session_id;
-            Ok(match submit(send.clone(), parent.clone(), Operation::Observe(args.id.clone())).await {
-                Some(Reply::Observe(Ok((status, delivery)))) => task_wait(send, parent, args.id, status, delivery, timeout).await.map_or_else(problem, response),
-                Some(Reply::Observe(Err(code))) => problem(code),
-                _ => problem("interop_busy"),
-            })
-        }
-    }).read_only();
-    let mut tools = vec![
-        request_tool(requests, "session_info", "Read the calling session's identity, harness, approval mode, effective caller access and parent.", |_: NoArgs| Operation::Info).read_only(),
-        request_tool(requests, "interop_capabilities", "List available delegation targets, unavailable harnesses with reasons, known models and grantable access.", |_: NoArgs| Operation::Capabilities).read_only(),
-        request_tool(requests, "workload_status", "Read current memory pressure, the largest workload's memory charge and the background launch queue.", |_: NoArgs| Operation::Workload).read_only(),
-        request_tool(requests, "subagent", "Start a worker on your current harness, if that harness supports restricted child sessions. Use this for ordinary subagent work; use delegate to explicitly start an independent session. Set mode to async to return the child ID immediately, or answer_by to parent to receive the child's questions.",
-            |args: Subagent| Operation::Subagent(args.for_harness(String::new()))),
-        request_tool(requests, "delegate", "Start an independent child session with an explicitly selected harness. Optional `cwd` selects an absolute folder in the caller's Git checkout or a registered worktree of the same repository; it cannot be combined with `isolation: worktree`. Use interop_capabilities to see target access. Set answer_by to parent to receive the child's questions. For Antigravity, `read-only` pre-approves safe workspace reads and refuses edits, commands and MCP calls. Access `edits` pre-approves workspace reads and writes; `full` also runs allowed build and test commands with your OS privileges. An allow-listed npx runner may download its package.", Operation::Delegate),
-        request_tool(requests, "task_status", "Read a delegated task’s status and acknowledge its result when it finishes.", |args: TaskId| Operation::Status(args.id)).read_only(),
-        wait,
-        request_tool(requests, "task_cancel", "Interrupt and close a task you delegated, including its descendants.", |args: TaskId| Operation::Cancel(args.id)).destructive(),
-        child_decisions::spec(requests),
-    ];
-    tools.extend(session_tools::specs(requests));
-    tools
+    }
 }
 
 impl Interop {
-    pub(crate) fn core_tools(&self) -> Vec<ToolSpec> { tool_specs(&self.send) }
+    fn tool<A, F>(&self, name: &str, description: &str, run: impl Fn(mpsc::Sender<Request>, String, A) -> F + Send + Sync + 'static) -> ToolSpec
+    where A: serde::de::DeserializeOwned + JsonSchema + Send + 'static, F: Future<Output = ToolOutput> + Send + 'static {
+        let send = self.send.clone();
+        omgui_tools::typed(name, description, move |ctx, args| {
+            let output = run(send.clone(), ctx.session_id, args);
+            async move { Ok(output.await) }
+        })
+    }
+
+    fn request<A>(&self, name: &str, description: &str, operation: fn(A) -> Operation) -> ToolSpec
+    where A: serde::de::DeserializeOwned + JsonSchema + Send + 'static {
+        self.tool(name, description, move |send, session, args| execute_tool(send, session, operation(args)))
+    }
+
+    pub(crate) fn core_tools(&self) -> Vec<ToolSpec> {
+        use session_tools::Operation as Session;
+        vec![
+            self.request("session_info", "Read the calling session's identity, harness, approval mode, effective caller access and parent.", |_: NoArgs| Operation::Info).read_only(),
+            self.request("interop_capabilities", "List available delegation targets, unavailable harnesses with reasons, known models and grantable access.", |_: NoArgs| Operation::Capabilities).read_only(),
+            self.request("workload_status", "Read current memory pressure, the largest workload's memory charge and the background launch queue.", |_: NoArgs| Operation::Workload).read_only(),
+            self.request("subagent", "Start a worker on your current harness, if that harness supports restricted child sessions. Use this for ordinary subagent work; use delegate to explicitly start an independent session. Set mode to async to return the child ID immediately, or answer_by to parent to receive the child's questions.",
+                |args: Subagent| Operation::Subagent(args.for_harness(String::new()))),
+            self.request("delegate", "Start an independent child session with an explicitly selected harness. Optional `cwd` selects an absolute folder in the caller's Git checkout or a registered worktree of the same repository; it cannot be combined with `isolation: worktree`. Use interop_capabilities to see target access. Set answer_by to parent to receive the child's questions. For Antigravity, `read-only` pre-approves safe workspace reads and refuses edits, commands and MCP calls. Access `edits` pre-approves workspace reads and writes; `full` also runs allowed build and test commands with your OS privileges. An allow-listed npx runner may download its package.", Operation::Delegate),
+            self.request("task_status", "Read a delegated task’s status and acknowledge its result when it finishes.", |args: TaskId| Operation::Status(args.id)).read_only(),
+            self.tool("task_wait", "Wait for a task you delegated to finish or need input, up to the timeout, and return its result. Returns working if it is still running when the wait ends. The default timeout is 10 minutes and the cap is 25 minutes.", task_wait).read_only(),
+            self.request("task_cancel", "Interrupt and close a task you delegated, including its descendants.", |args: TaskId| Operation::Cancel(args.id)).destructive(),
+            self.request("task_answer", "Answer a waiting question from a task you delegated with answer_by: parent. Use the decision ID from the notice or task_status, with a string answer or an array of selected options.", Operation::Answer),
+            self.request("sessions_list", "List the sessions you delegated, including indirect descendants.", |_: NoArgs| Operation::Session(Session::List)).read_only(),
+            self.request(session_tools::READ, "Read a descendant's transcript in UTF-8 byte pages.", |args| Operation::Session(Session::Read(args))).read_only(),
+            self.request("session_send", "Send to a descendant. Queue follows the current turn. Steer sends during the current turn when supported.", |args| Operation::Session(Session::Send(args))),
+            self.tool("session_wait", "Wait for any of the specified descendants to finish or need input, up to 45 seconds.", session_tools::wait).read_only(),
+            self.request("session_interrupt", "Interrupt a descendant's current turn.", |args: TaskId| Operation::Session(Session::Interrupt(args.id))).destructive(),
+        ]
+    }
 
     fn tools(&self, harness: Option<&str>, questions: bool) -> Vec<ToolSpec> {
         let mut tools = self.core_tools();
@@ -444,7 +443,9 @@ impl Interop {
         if harness.is_some_and(|name| !supports_session_subagent(name)) {
             tools.retain(|tool| tool.name != "subagent");
         }
-        if questions { tools.push(child_decisions::question_spec(&self.send)); }
+        if questions {
+            tools.push(self.request("task_question", "Ask a question when you need input to finish your delegated task. The tool waits for the user or your authorized parent to answer.", Operation::Question));
+        }
         tools
     }
 
@@ -730,7 +731,7 @@ pub(crate) fn spawn_extension(app: &mut Runtime, owner: &str, spawn: omgui_ext_a
     } else { caller_access(app, &spawn.session, Some(&config))? };
     let policy = &config.interop;
     if !policy.target(&args.harness) || !policy.inject(&args.harness) { return Err("target_disabled".into()); }
-    if !app.state.admission.has_task_room(admission::SESSION_TASKS) { return Err(HOST_CAPACITY.into()); }
+    app.state.admission.session_room()?;
     if let Some(join) = &spawn.board_join
         && ancestors(app, &spawn.session)?.last() != Some(&join.root) {
         return Err("invalid join root".into());
@@ -765,11 +766,9 @@ pub(super) fn native_run_owner(
     session.with_journal(|dom| {
         let node = dom.root().ok_or("parent_not_active")?;
         if access > run_source_access(app, root, dom, node, Some(harness), None) { return Err("access_escalation_denied"); }
-        let project = config.project_tools(node.str_attr(attr::PROJECT).unwrap_or_default());
-        if !project.disabled_tools.is_empty() || project.disabled_mcp_tools.get("loa").is_some_and(|tools| !tools.is_empty()) {
-            return Ok(None);
-        }
-        Ok(Some((owner, access)))
+        let disabled = config.projects.get(node.str_attr(attr::PROJECT).unwrap_or_default()).is_some_and(|project|
+            !project.disabled_tools.is_empty() || project.disabled_mcp_tools.get("loa").is_some_and(|tools| !tools.is_empty()));
+        Ok((!disabled).then_some((owner, access)))
     })
 }
 
@@ -835,6 +834,11 @@ fn requested_access(args: &Delegate, graph: bool) -> Result<Option<AccessLevel>,
     Ok(Some(level))
 }
 
+fn check_launch_enabled(policy: &InteropSettings, graph: bool) -> Result<(), &'static str> {
+    if policy.max_live == 0 || !graph && policy.max_children == 0 { return Err("too_many_children_disabled"); }
+    Ok(())
+}
+
 fn start_job(
     app: &mut Runtime, writer: ParentJournal, launch: Launch<'_>, args: &Delegate,
     policy: &InteropSettings, access_cap: AccessLevel,
@@ -882,7 +886,7 @@ fn start_job(
         Ok((access, caveat, call, root.id, PathBuf::from(cwd), root.str_attr(attr::PROJECT).map(str::to_owned), usage_parent, add_caveat))
     }).map_err(|_| "parent_not_active")??;
     if !cwd.is_absolute() || !cwd.is_dir() { return Err("parent_cwd_unavailable"); }
-    if policy.max_live == 0 || !graph && policy.max_children == 0 { return Err("too_many_children_disabled"); }
+    check_launch_enabled(policy, graph)?;
     let wait = if !graph && resume.is_none() { launch_wait_reason(app) } else { None };
     if let Some(reason) = wait && origin.is_some() { return Err(reason); }
     if wait.is_none() && app.state.interop.starting.is_some() { return Err("session_starting"); }
@@ -976,33 +980,19 @@ fn record_job(app: &mut Runtime, parent: ParentJournal, id: &str, args: &Delegat
     Ok(job)
 }
 
-fn resume_delegate(app: &mut Runtime, id: &str, parent: &str, call: NodeId, args: &Delegate) -> admission::Attempt {
-    use admission::Attempt;
+fn resume_delegate(app: &mut Runtime, id: &str, parent: &str, call: NodeId, args: &Delegate) -> Result<admission::Attempt, &'static str> {
     let Some(child) = app.state.interop.live.get(id).filter(|child| child.queued_delegate && child.parent.id() == parent) else {
-        return Attempt::Done;
+        return Ok(admission::Attempt::Done);
     };
-    let active = app.writer(parent)
-        .filter(|writer| matches!(&child.parent, ParentJournal::Open(original) if Arc::ptr_eq(writer, original)));
-    let result = (|| {
-        let writer = active.ok_or("parent_not_active")?;
-        let config = app.handle.config().load_shared().map_err(|_| "interop_disabled")?;
-        let access = caller_access(app, parent, Some(&config))?;
-        if config.interop.max_live == 0 || config.interop.max_children == 0 { return Err("too_many_children_disabled"); }
-        if !app.state.admission.has_task_room(admission::SESSION_TASKS) { return Err(HOST_CAPACITY); }
-        start_job(app, ParentJournal::Open(writer), Launch::Resume(id, call), args, &config.interop, access)
-    })();
-    match result {
-        Ok(_) if app.state.interop.starting.is_some() => Attempt::Launched,
-        Ok(_) => Attempt::Done,
-        Err(code @ ("session_starting" | "too_many_children" | HOST_CAPACITY)) => {
-            if code == HOST_CAPACITY { show_queued(app, id, code); }
-            Attempt::Retry
-        }
-        Err(code) => {
-            finish(app, id, JobStatus::Error, code.into());
-            Attempt::Done
-        }
-    }
+    let writer = app.writer(parent)
+        .filter(|writer| matches!(&child.parent, ParentJournal::Open(original) if Arc::ptr_eq(writer, original)))
+        .ok_or("parent_not_active")?;
+    let config = app.handle.config().load_shared().map_err(|_| "interop_disabled")?;
+    let access = caller_access(app, parent, Some(&config))?;
+    check_launch_enabled(&config.interop, false)?;
+    app.state.admission.session_room()?;
+    start_job(app, ParentJournal::Open(writer), Launch::Resume(id, call), args, &config.interop, access)?;
+    Ok(if app.state.interop.starting.is_some() { admission::Attempt::Launched } else { admission::Attempt::Done })
 }
 
 fn runner_job(dom: &Dom, job: &Node) -> bool {

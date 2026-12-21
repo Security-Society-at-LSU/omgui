@@ -242,8 +242,8 @@ impl Client {
             if live.plan_only() || live.harness() != OMP { return Err(denied()); }
             if let Some(mode) = live.effective_approval_mode()
                 && mode_access(live.harness(), Some(&mode)) != AccessLevel::Full { return Err(denied()); }
-            let project = config.project_tools(self.project.as_deref().unwrap_or_default());
-            if project.disabled_tools.iter().any(|tool| disabled(tool)) { return Err(denied()); }
+            if config.projects.get(self.project.as_deref().unwrap_or_default())
+                .is_some_and(|project| project.disabled_tools.iter().any(|tool| disabled(tool))) { return Err(denied()); }
             Ok(())
         })
     }

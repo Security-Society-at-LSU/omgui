@@ -4,7 +4,7 @@ use omgui_core_api::NodeId;
 use omgui_workload::{PressureState, PressureStatus, TaskBudget, pressure_status, task_budget};
 use omgui_harness_api::workspace::{LaunchAdmissionStatus, LaunchQueueCounts};
 
-use super::{Delegate, Runtime, launch_review};
+use super::{Delegate, HOST_CAPACITY, Runtime, launch_review};
 use crate::Application;
 
 pub(crate) const SESSION_TASKS: u64 = 128;
@@ -57,6 +57,10 @@ impl Queue {
             return true;
         };
         budget.current <= remaining
+    }
+
+    pub(super) fn session_room(&self) -> Result<(), &'static str> {
+        self.has_task_room(SESSION_TASKS).then_some(()).ok_or(HOST_CAPACITY)
     }
 
     fn blocked(&mut self, reading: PressureStatus) -> bool {
@@ -123,6 +127,29 @@ impl Queue {
     }
 }
 
+impl Entry {
+    fn attempt(&self, app: &mut Runtime) -> Attempt {
+        let (id, result) = match self {
+            Self::Delegate { id, parent, call, args } => (id, super::resume_delegate(app, id, parent, *call, args)),
+            Self::Review(id) => (id, launch_review::resume(app, id)),
+            Self::Extension { owner, session, request, program } => return crate::extensions::admit(app, owner, session, request, *program),
+        };
+        match result {
+            Ok(attempt) => attempt,
+            Err("session_starting" | "too_many_children") => Attempt::Retry,
+            Err(HOST_CAPACITY) => {
+                super::show_queued(app, id, HOST_CAPACITY);
+                Attempt::Retry
+            }
+            Err(code) => {
+                if matches!(self, Self::Review(_)) { launch_review::fail_launch(app, id, code); }
+                else { super::finish(app, id, omgui_core_api::JobStatus::Error, code.into()); }
+                Attempt::Done
+            }
+        }
+    }
+}
+
 pub(crate) fn drive(app: &mut Runtime) {
     if app.state.admission.driving || app.state.admission.entries.is_empty() { return; }
     app.state.admission.driving = true;
@@ -131,13 +158,8 @@ pub(crate) fn drive(app: &mut Runtime) {
         let reading = app.state.admission.read();
         let queue = &mut app.state.admission;
         if index >= queue.entries.len() || queue.blocked(reading) { break; }
-        let mut entry = queue.entries.remove(index).unwrap();
-        let attempt = match &mut entry {
-            Entry::Delegate { id, parent, call, args } => super::resume_delegate(app, id, parent, *call, args),
-            Entry::Review(id) => launch_review::resume(app, id),
-            Entry::Extension { owner, session, request, program } => crate::extensions::admit(app, owner, session, request, *program),
-        };
-        match attempt {
+        let entry = queue.entries.remove(index).unwrap();
+        match entry.attempt(app) {
             Attempt::Launched => app.state.admission.launched(reading),
             Attempt::Done => {}
             Attempt::Retry => {

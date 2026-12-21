@@ -1,8 +1,7 @@
 use super::sessions;
-use super::{AccessLevel, Runtime, Child, Json, Operation, Reply, Request, current_access, grant, request_tool, working};
+use super::{AccessLevel, Runtime, Child, Json, Reply, current_access, grant, working};
 use omgui_bus::SessionWriter;
 use omgui_harness_api::Answer;
-use omgui_tools_api::ToolSpec;
 use omgui_core_api::writer::DomWriter;
 use omgui_core_api::{DecisionStatus, Dom, Draft, ElementKind, Node, PatchSink, TurnStatus, Value, attr};
 use omgui_core_api::NodeId;
@@ -11,7 +10,7 @@ use omgui_session::decision::Decision;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 pub type Question = (NodeId, oneshot::Sender<Reply>);
 
@@ -27,10 +26,6 @@ pub struct Args { id: String, decision: u64, answer: Values }
 #[serde(untagged)]
 pub enum Values { Text(String), Choices(Vec<String>) }
 
-pub fn spec(send: &mpsc::Sender<Request>) -> ToolSpec {
-    request_tool(send, "task_answer", "Answer a waiting question from a task you delegated with answer_by: parent. Use the decision ID from the notice or task_status, with a string answer or an array of selected options.", Operation::Answer)
-}
-
 pub const QUESTION_REQUEST: &str = "loa-question";
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -43,10 +38,6 @@ pub struct QuestionArgs {
     multi: bool,
 }
 
-pub fn question_spec(send: &mpsc::Sender<Request>) -> ToolSpec {
-    request_tool(send, "task_question", "Ask a question when you need input to finish your delegated task. The tool waits for the user or your authorized parent to answer.", Operation::Question)
-}
-
 pub(crate) fn raise(app: &mut Runtime, session: &str, args: QuestionArgs, reply: &mut Option<oneshot::Sender<Reply>>) -> Result<(), &'static str> {
     let writer = app.writer(session).ok_or("task_not_active")?;
     let child = app.state.interop.live.get_mut(session).ok_or("task_not_found")?;
@@ -57,8 +48,7 @@ pub(crate) fn raise(app: &mut Runtime, session: &str, args: QuestionArgs, reply:
             option.trim().is_empty() || option.len() > 1024 || args.options[..index].contains(option)
         })
     { return Err("invalid_question"); }
-    let turn = writer.with_dom(|dom| dom.turns().next_back().filter(|turn| turn.is_open_turn()).map(|turn| turn.id))
-        .ok_or("task_not_active")?;
+    let turn = writer.with_dom(open_turn).ok_or("task_not_active")?;
     if let Some(old) = child.question.take() { cancel_question_in(Some(&writer), old); }
     let attrs = [
         (attr::KIND, Value::from(DecisionKind::Question)),
@@ -80,6 +70,11 @@ pub(super) fn cancel_question_in(writer: Option<&SessionWriter>, (node, reply): 
     let _ = reply.send(Reply::Question(Err("question_cancelled")));
 }
 
+pub(super) fn save_answer(writer: &SessionWriter, decision: NodeId, answer: &Answer) -> Result<(), &'static str> {
+    DomWriter::new(writer).answer(decision, answer.values.clone(), &answer.by, answer.reason.as_deref())
+        .map_err(|_| "The answer could not be saved")
+}
+
 pub(super) fn answer_card(app: &mut Runtime, writer: &SessionWriter, id: &str, decision: NodeId, answer: &Answer) -> Result<(), &'static str> {
     let child = app.state.interop.live.get_mut(id).ok_or("The delegated task has ended")?;
     let (_, reply) = child.question.as_ref().filter(|(node, _)| *node == decision)
@@ -88,14 +83,17 @@ pub(super) fn answer_card(app: &mut Runtime, writer: &SessionWriter, id: &str, d
         cancel_question_in(Some(writer), child.question.take().expect("waiting question"));
         return Err("The question was cancelled");
     }
-    DomWriter::new(writer).answer(decision, answer.values.clone(), &answer.by, answer.reason.as_deref())
-        .map_err(|_| "The answer could not be saved")?;
+    save_answer(writer, decision, answer)?;
     let (_, reply) = child.question.take().expect("waiting question");
     reply.send(Reply::Question(Ok(json!({"answers": answer.values})))).map_err(|_| "The question was cancelled")
 }
 
+pub(super) fn open_turn(dom: &Dom) -> Option<NodeId> {
+    dom.turns().next_back().filter(|turn| turn.is_open_turn()).map(|turn| turn.id)
+}
+
 pub fn waiting(dom: &Dom) -> impl Iterator<Item = &Node> {
-    let turn = dom.turns().next_back().filter(|turn| turn.is_open_turn()).map(|turn| turn.id);
+    let turn = open_turn(dom);
     let root = dom.root().map(|root| root.id);
     dom.waiting_decisions().filter(move |node|
         dom.ancestors(node.id).find(|ancestor| matches!(ancestor.kind, ElementKind::Turn | ElementKind::Session))
