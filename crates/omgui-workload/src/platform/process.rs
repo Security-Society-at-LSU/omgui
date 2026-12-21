@@ -8,7 +8,7 @@ pub fn job_tree(cmd: &mut process_wrap::tokio::CommandWrap) { tree(cmd.wrap(proc
 
 pub fn tree(cmd: &mut process_wrap::tokio::CommandWrap) {
     #[cfg(windows)]
-    cmd.wrap(process_wrap::tokio::JobObject).wrap(process_wrap::tokio::CreationFlags(windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(CREATE_NO_WINDOW)));
+    cmd.wrap(process_wrap::tokio::JobObject).wrap(process_wrap::tokio::CreationFlags(CREATE_NO_WINDOW));
     #[cfg(unix)]
     cmd.wrap(process_wrap::tokio::ProcessGroup::leader());
 }
