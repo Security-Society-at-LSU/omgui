@@ -191,8 +191,10 @@ fn sandbox_policy_allows_only_registered_host_tools() {
     let policy = sandbox_policy(&tools);
     assert_eq!((policy["extensions"].clone(), policy["mcp"]["enableProjectConfig"].clone()), (json!([]), json!(false)));
     assert_eq!(policy["tools"]["approval"], json!({"sandbox_bash": "allow", "sandbox_read": "allow"}));
-    assert_eq!(unexpected_tool(&[json!({"name": "sandbox_read"}), json!({"name": "bash"})], &tools), Some("bash"));
-    assert_eq!(unexpected_tool(&[json!({"name": "sandbox_bash"}), json!({"name": "sandbox_read"})], &tools), None);
+    assert_eq!(unexpected_tool(&[json!({"name": "sandbox_read"}), json!({"name": "bash"})], &[], &tools, true), Some("bash"));
+    assert_eq!(unexpected_tool(&[json!({"name": "sandbox_bash"}), json!({"name": "sandbox_read"})], &[], &tools, true), None);
+    assert_eq!(unexpected_tool(&[json!({})], &[], &tools, true), None);
+    assert_eq!(unexpected_tool(&[json!({})], &[], &tools, false), Some("an unnamed tool"));
 }
 
 #[test]

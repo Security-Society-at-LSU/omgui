@@ -18,35 +18,30 @@ pub fn request(client: &RpcClient, supported: bool, command: AudioCommand) -> Re
     if !supported {
         return Err(unsupported(HARNESS, "live voice"));
     }
-    let wire = match &command {
-        AudioCommand::StartLive => Command::LiveStart { voice: None, instructions: None },
-        AudioCommand::ConnectLive { sdp_offer } => Command::LiveConnect { sdp_offer: sdp_offer.clone(), voice: None, instructions: None },
-        AudioCommand::StopLive => Command::LiveStop,
-        AudioCommand::MuteLive(muted) => Command::LiveMute { muted: Some(*muted) },
+    let (wire, response): (_, fn(Value) -> Result<AudioResponse>) = match command {
+        AudioCommand::StartLive => (Command::LiveStart { voice: None, instructions: None }, |value| {
+            #[derive(Deserialize)]
+            struct Started { voice: String }
+            Ok(AudioResponse::LiveStarted { voice: decode::<Started>(value)?.voice })
+        }),
+        AudioCommand::ConnectLive { sdp_offer } => (Command::LiveConnect { sdp_offer, voice: None, instructions: None }, |value| {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Connected { voice: String, sdp_answer: String }
+            let Connected { voice, sdp_answer } = decode(value)?;
+            Ok(AudioResponse::LiveConnected { voice, sdp_answer })
+        }),
+        AudioCommand::StopLive => (Command::LiveStop, |_| Ok(AudioResponse::LiveStopped)),
+        AudioCommand::MuteLive(muted) => (Command::LiveMute { muted: Some(muted) }, |value| {
+            #[derive(Deserialize)]
+            struct Muted { muted: bool }
+            Ok(AudioResponse::LiveMuted { muted: decode::<Muted>(value)?.muted })
+        }),
     };
     let pending = client.begin_request_as(client.reserve_id(), wire)?;
     Ok(Box::pin(async move {
         let value = tokio::time::timeout(LIVE_TIMEOUT, pending).await.map_err(|_| omgui_util_api::error::err(Errc::Timeout, "omp timed out responding to the audio command"))??;
-        Ok(match command {
-            AudioCommand::StartLive => {
-                #[derive(Deserialize)]
-                struct Started { voice: String }
-                AudioResponse::LiveStarted { voice: decode::<Started>(value)?.voice }
-            }
-            AudioCommand::ConnectLive { .. } => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase")]
-                struct Connected { voice: String, sdp_answer: String }
-                let Connected { voice, sdp_answer } = decode(value)?;
-                AudioResponse::LiveConnected { voice, sdp_answer }
-            }
-            AudioCommand::StopLive => AudioResponse::LiveStopped,
-            AudioCommand::MuteLive(_) => {
-                #[derive(Deserialize)]
-                struct Muted { muted: bool }
-                AudioResponse::LiveMuted { muted: decode::<Muted>(value)?.muted }
-            }
-        })
+        response(value)
     }))
 }
 

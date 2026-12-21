@@ -177,6 +177,8 @@ enum RunReport {
     Task { live: bool },
 }
 
+type UsageAttrs = Vec<(&'static str, Value)>;
+
 #[derive(Debug)]
 struct SubagentJob {
     node: NodeId,
@@ -188,8 +190,7 @@ struct SubagentJob {
     details: RunDetails,
     last_encoded: String,
     shown: Vec<(&'static str, Option<Value>)>,
-    usage: Option<NodeId>,
-    usage_shown: Vec<(&'static str, Value)>,
+    usage: Option<(NodeId, UsageAttrs)>,
     delegates: HashMap<String, NodeId>,
 }
 
@@ -829,7 +830,7 @@ impl Mapper {
         let jobs = self.subagents.entry(id.to_owned()).or_default();
         let job = jobs.push_mut(SubagentJob {
             node, status, owner: owner.to_owned(), turn, call, session: session.map(str::to_owned),
-            details, last_encoded: encoded, shown: Vec::new(), usage: None, usage_shown: Vec::new(), delegates: HashMap::new(),
+            details, last_encoded: encoded, shown: Vec::new(), usage: None, delegates: HashMap::new(),
         });
         if matches!(report, RunReport::Progress { .. }) {
             job.details.pending = pending;
@@ -1264,46 +1265,29 @@ impl Mapper {
     }
 }
 
-fn set_job_attr(w: &DomWriter, job: &mut SubagentJob, name: &'static str, value: Option<Value>) -> Result<()> {
-    let previous = job.shown.iter_mut().find(|(n, _)| *n == name);
-    if previous.as_ref().is_some_and(|entry| entry.1 == value) { return Ok(()) }
-    w.commit(Draft::Set { node: job.node, name: name.into(), value: value.clone() })?;
-    match previous {
-        Some(entry) => entry.1 = value,
-        None => job.shown.push((name, value)),
-    }
-    Ok(())
-}
-
-fn sync_current_tool(w: &DomWriter, job: &mut SubagentJob) -> Result<()> {
-    set_job_attr(w, job, attr::CURRENT_TOOL, job.details.current_tool.as_ref().map(|t| t.name.clone().into()))
-}
-
-fn persist_details(w: &DomWriter, job: &mut SubagentJob) -> Result<()> {
-    if job.status != JobStatus::Running {
-        for (_, call) in job.delegates.drain() { w.close(call, CallStatus::Cancelled)?; }
-    }
-    job.details.last_update_ms = Some(w.now());
-    sync_attr(w, job.node, attr::RUN_DETAILS, &mut job.last_encoded, job.details.encode())
-}
-
-fn patch_usage(w: &DomWriter, job: &mut SubagentJob, mut usage: Vec<(&'static str, Value)>, force: bool) -> Result<bool> {
-    usage.retain(|entry| !job.usage_shown.contains(entry));
-    if usage.is_empty() || (!force && usage.iter().all(|(n, _)| *n == attr::DURATION_MS)) { return Ok(false); }
-    if let Some(node) = job.usage {
-        for (name, value) in usage {
-            w.set(node, name, value.clone())?;
-            job.usage_shown.retain(|(n, _)| *n != name);
-            job.usage_shown.push((name, value));
-        }
-    } else {
-        job.usage = Some(w.insert(job.node, K::Usage, usage.clone(), "")?);
-        job.usage_shown = usage;
-    }
-    Ok(true)
-}
-
 impl SubagentJob {
+    fn persist(&mut self, w: &DomWriter) -> Result<()> {
+        if self.status != JobStatus::Running {
+            for (_, call) in self.delegates.drain() { w.close(call, CallStatus::Cancelled)?; }
+        }
+        self.details.last_update_ms = Some(w.now());
+        sync_attr(w, self.node, attr::RUN_DETAILS, &mut self.last_encoded, self.details.encode())
+    }
+
+    fn attributes(&mut self, w: &DomWriter, attrs: impl IntoIterator<Item = (&'static str, Option<Value>)>) -> Result<()> {
+        let tool = self.details.current_tool.as_ref().map(|t| t.name.clone().into());
+        for (name, value) in attrs.into_iter().filter(|(_, v)| v.is_some()).chain([(attr::CURRENT_TOOL, tool)]) {
+            let previous = self.shown.iter_mut().find(|(key, _)| *key == name);
+            if previous.as_ref().is_some_and(|entry| entry.1 == value) { continue; }
+            w.commit(Draft::Set { node: self.node, name: name.into(), value: value.clone() })?;
+            match previous {
+                Some(entry) => entry.1 = value,
+                None => self.shown.push((name, value)),
+            }
+        }
+        Ok(())
+    }
+
     fn apply(&mut self, w: &DomWriter, report: RunReport, mut update: AgentRunUpdate) -> Result<()> {
         if self.status == JobStatus::Running {
             if let Some(status) = update.status.filter(|s| *s != JobStatus::Running) {
@@ -1328,18 +1312,31 @@ impl SubagentJob {
         if let Some(before) = before {
             self.publish(w, update, before != self.details, settled || task)
         } else {
-            persist_details(w, self)?;
-            sync_current_tool(w, self)
+            self.persist(w)?;
+            self.attributes(w, [])
         }
     }
 
     fn publish(&mut self, w: &DomWriter, update: AgentRunUpdate, changed: bool, force_usage: bool) -> Result<()> {
-        for (name, value) in update.attrs {
-            if value.is_some() { set_job_attr(w, self, name, value)?; }
+        self.attributes(w, update.attrs)?;
+        let mut usage = update.usage;
+        if let Some((_, shown)) = &self.usage {
+            usage.retain(|entry| !shown.contains(entry));
         }
-        sync_current_tool(w, self)?;
-        if patch_usage(w, self, update.usage, force_usage)? || changed {
-            persist_details(w, self)?;
+        let report_usage = !usage.is_empty() && (force_usage || usage.iter().any(|(key, _)| *key != attr::DURATION_MS));
+        if report_usage {
+            if let Some((node, shown)) = &mut self.usage {
+                for (name, value) in usage {
+                    w.set(*node, name, value.clone())?;
+                    shown.retain(|(key, _)| *key != name);
+                    shown.push((name, value));
+                }
+            } else {
+                self.usage = Some((w.insert(self.node, K::Usage, usage.iter().cloned(), "")?, usage));
+            }
+        }
+        if changed || report_usage {
+            self.persist(w)?;
         }
         Ok(())
     }
@@ -1453,7 +1450,7 @@ pub(crate) fn message_model(message: &Json) -> Option<String> {
     }
 }
 
-pub(crate) fn usage(message: &Json, model: impl FnOnce() -> Option<String>) -> Option<Vec<(&'static str, Value)>> {
+pub(crate) fn usage(message: &Json, model: impl FnOnce() -> Option<String>) -> Option<UsageAttrs> {
     let usage = message.get("usage").filter(|usage| usage.is_object())?;
     let mut attrs = super::rpc::token_usage(usage, usage["totalTokens"].as_i64(), None);
     attrs.extend(model().map(|model| (attr::MODEL, model.into())));

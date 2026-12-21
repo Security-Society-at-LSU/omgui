@@ -2114,13 +2114,19 @@ async fn live_voice_events_stay_ephemeral() {
 > {"type":"live_end"}
 > {"id":"{{stop}}","type":"response","command":"live_stop","success":true}
 "#);
+    script.push_str(&reply("live_connect", r#"{"voice":"sol","sdpAnswer":"answer"}"#));
     let case = start_script::<MemorySink>(&script, "audio", Default::default()).await;
     assert!(case.session.supports_live_voice());
     let mut events = case.session.audio_events().unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        assert_eq!(case.session.audio_request(AudioCommand::StartLive).unwrap().await.unwrap(), AudioResponse::LiveStarted { voice: "sol".into() });
-        assert_eq!(case.session.audio_request(AudioCommand::MuteLive(true)).unwrap().await.unwrap(), AudioResponse::LiveMuted { muted: true });
-        assert_eq!(case.session.audio_request(AudioCommand::StopLive).unwrap().await.unwrap(), AudioResponse::LiveStopped);
+        for (command, response) in [
+            (AudioCommand::StartLive, AudioResponse::LiveStarted { voice: "sol".into() }),
+            (AudioCommand::MuteLive(true), AudioResponse::LiveMuted { muted: true }),
+            (AudioCommand::StopLive, AudioResponse::LiveStopped),
+            (AudioCommand::ConnectLive { sdp_offer: "offer".into() }, AudioResponse::LiveConnected { voice: "sol".into(), sdp_answer: "answer".into() }),
+        ] {
+            assert_eq!(case.session.audio_request(command).unwrap().await.unwrap(), response);
+        }
 
         for expected in [
             AudioEvent::LivePhase { phase: LivePhase::Listening },
@@ -2135,6 +2141,7 @@ async fn live_voice_events_stay_ephemeral() {
     let frames = case.shutdown_frames().await;
     assert!(case.sink.dom().iter().all(|node| !node.text.contains("private")));
     assert!(frames.iter().any(|frame| frame["type"] == "live_mute" && frame["muted"] == true));
+    assert!(frames.iter().any(|frame| frame["type"] == "live_connect" && frame["sdpOffer"] == "offer"));
     assert!(frames.iter().all(|frame| frame["type"] != "prompt"));
 }
 

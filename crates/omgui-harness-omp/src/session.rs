@@ -287,22 +287,19 @@ fn sandbox_support(help: &str) -> bool {
     strict_no_tools && flags && approval
 }
 
-fn sandbox_policy(host_tools: &[ToolSpec]) -> Json {
-    let approvals: serde_json::Map<String, Json> =
-        host_tools.iter().map(|tool| (tool.name.clone(), json!("allow"))).collect();
+fn isolated_policy(approvals: serde_json::Map<String, Json>) -> Json {
     json!({"extensions": [], "mcp": {"enableProjectConfig": false}, "tools": {"approval": approvals}})
 }
 
-fn unexpected_tool<'a>(dumped: &'a [Json], host_tools: &[ToolSpec]) -> Option<&'a str> {
-    let registered: BTreeSet<&str> = host_tools.iter().map(|tool| tool.name.as_str()).collect();
-    dumped.iter().filter_map(|tool| tool.get("name").and_then(Json::as_str))
-        .find(|name| !registered.contains(name))
+fn sandbox_policy(host_tools: &[ToolSpec]) -> Json {
+    isolated_policy(host_tools.iter().map(|tool| (tool.name.clone(), json!("allow"))).collect())
 }
 
-fn unexpected_roster_tool<'a>(dumped: &'a [Json], permitted: &[&str]) -> Option<&'a str> {
-    dumped.iter().find_map(|tool| match tool.get("name").and_then(Json::as_str) {
-        Some(name) => (!permitted.contains(&name)).then_some(name),
-        None => Some("an unnamed tool"),
+fn unexpected_tool<'a>(dumped: &'a [Json], permitted: &[&str], host_tools: &[ToolSpec], sandbox: bool) -> Option<&'a str> {
+    let registered: BTreeSet<_> = host_tools.iter().map(|tool| tool.name.as_str()).collect();
+    dumped.iter().find_map(|tool| match tool["name"].as_str() {
+        Some(name) => (!permitted.contains(&name) && !registered.contains(name)).then_some(name),
+        None => (!sandbox).then_some("an unnamed tool"),
     })
 }
 
@@ -391,7 +388,7 @@ fn writable_policy(config: &Json, access: AccessLevel, session: &SessionConfig) 
     if tool_disabled(&session.disabled_tools, "task") {
         approvals.insert("task".into(), json!("deny"));
     }
-    Ok((mode, json!({"extensions": [], "mcp": {"enableProjectConfig": false}, "tools": {"approval": approvals}})))
+    Ok((mode, isolated_policy(approvals)))
 }
 
 fn is_allow(value: &Json) -> bool {
@@ -610,7 +607,7 @@ impl OmpAdapter {
                     let cached = settings.as_ref().is_some_and(|settings| settings["tools.approvalMode"]["value"] == "always-ask-cached");
                     let mode = if cached { "always-ask-cached" } else { "always-ask" };
                     options.args.extend(["--approval-mode".into(), mode.into()]);
-                    Some(add_config(&mut options, &self.config.state_dir, &json!({"extensions": [], "mcp": {"enableProjectConfig": false}, "tools": {"approval": approvals}}))?)
+                    Some(add_config(&mut options, &self.config.state_dir, &isolated_policy(approvals))?)
                 }
                 AccessLevel::Ask | AccessLevel::Edits => {
                     let home = config.env.get(omgui_rpc::platform::HOME_KEY)
@@ -678,31 +675,18 @@ impl OmpAdapter {
         let initialized = async {
             let state = startup?;
             if config.sandbox_only || config.app_plan || read_only {
-                let dumped = state.extra.get("dumpTools").and_then(Json::as_array)
-                    .ok_or_else(|| err(Errc::Unsupported, if config.app_plan {
-                        "OMP didn't report its active tools, so Plan mode's read-only roster can't be verified"
-                    } else if config.sandbox_only {
-                        "OMP didn't report its active tools, so a sandbox worker's tool isolation can't be verified"
-                    } else {
-                        "OMP didn't report its active tools, so a delegated read-only session's tool roster can't be verified"
-                    }))?;
-                let unexpected = if config.sandbox_only {
-                    unexpected_tool(dumped, &config.host_tools)
+                let (missing, unexpected) = if config.app_plan {
+                    ("Plan mode's read-only roster", "in Plan mode, which allows only read tools")
+                } else if config.sandbox_only {
+                    ("a sandbox worker's tool isolation", "to a sandbox-only worker")
                 } else {
-                    let mut permitted: Vec<&str> = permitted;
-                    if read_only {
-                        permitted.extend(config.host_tools.iter().map(|tool| tool.name.as_str()));
-                    }
-                    unexpected_roster_tool(dumped, &permitted)
+                    ("a delegated read-only session's tool roster", "to a read-only delegated session; delegate from the lead's project folder with a current OMP so it can be limited to read tools")
                 };
-                if let Some(name) = unexpected {
-                    return fail(Errc::PermissionDenied, if config.app_plan {
-                        format!("OMP offered `{name}` in Plan mode, which allows only read tools")
-                    } else if config.sandbox_only {
-                        format!("OMP offered `{name}` to a sandbox-only worker")
-                    } else {
-                        format!("OMP offered `{name}` to a read-only delegated session; delegate from the lead's project folder with a current OMP so it can be limited to read tools")
-                    });
+                let dumped = state.extra.get("dumpTools").and_then(Json::as_array)
+                    .ok_or_else(|| err(Errc::Unsupported, format!("OMP didn't report its active tools, so {missing} can't be verified")))?;
+                let hosts: &[ToolSpec] = if config.app_plan { &[] } else { &config.host_tools };
+                if let Some(name) = unexpected_tool(dumped, &permitted, hosts, config.sandbox_only) {
+                    return fail(Errc::PermissionDenied, format!("OMP offered `{name}` {unexpected}"));
                 }
             }
             let live_voice = audio::probe(&client).await;
