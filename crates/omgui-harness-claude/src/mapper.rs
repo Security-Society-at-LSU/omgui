@@ -17,6 +17,7 @@ use omgui_core_api::{DecisionKind, answer};
 use omgui_util_api::time::now_ms;
 use omgui_util_api::error::{Errc, Result, fail};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -67,26 +68,23 @@ const SUBAGENT_TOOLS: [&str; 2] = ["Task", "Agent"];
 fn proxy_cooldown(message: &str) -> Option<i64> {
     let (_, suffix) = message.split_once("reset after ")?;
     let mut text = suffix.trim_start();
-    let mut seconds = None;
+    let mut seconds = 0_i64;
     let mut previous = i64::MAX;
     loop {
         let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 { return None; }
         let amount = text[..digits].parse::<i64>().ok()?;
-        let tail = &text[digits..];
-        let unit = match tail.as_bytes().first() {
-            Some(b'h') => 3600,
-            Some(b'm') => 60,
-            Some(b's') => 1,
+        let unit = match text.as_bytes().get(digits)? {
+            b'h' => 3600,
+            b'm' => 60,
+            b's' => 1,
             _ => return None,
         };
         if unit >= previous { return None; }
-        seconds = Some(seconds.unwrap_or(0_i64).checked_add(amount.checked_mul(unit)?)?);
+        seconds = seconds.checked_add(amount.checked_mul(unit)?)?;
         previous = unit;
-        let rest = &tail[1..];
-        text = rest.trim_start();
+        text = text[digits + 1..].trim_start();
         if text.is_empty() || matches!(text.as_bytes(), [b'.' | b',' | b';' | b')' | b'!'] | [b'.' | b',' | b';' | b')' | b'!', b' ' | b'\n', ..]) {
-            return seconds;
+            return Some(seconds);
         }
     }
 }
@@ -98,8 +96,7 @@ fn rate_failure(message: &str) -> Option<(&'static str, Option<i64>)> {
     });
     let lower = message.to_ascii_lowercase();
     let cooldown = proxy_cooldown(&lower);
-    let status = STATUS.captures(&lower);
-    let failure = match status.as_ref().map(|matched| &matched[1]) {
+    let failure = match STATUS.captures(&lower).as_ref().map(|matched| &matched[1]) {
         Some("429") => "rate_limited",
         Some("529") => "overloaded",
         Some(_) => return None,
@@ -357,21 +354,24 @@ fn user_attrs(uuid: &str, by: &str, status: MessageStatus) -> [(&'static str, V)
     [(attr::ROLE, Role::User.into()), (attr::STATUS, status.into()), (attr::ID, uuid.into()), (attr::BY, by.into())]
 }
 
-fn block_kind(block: &Value) -> &'static str {
-    match block["type"].as_str() {
-        Some("text") => "text",
-        Some("thinking") => "thinking",
-        Some("tool_use" | "server_tool_use" | "mcp_tool_use") => "tool_use",
-        _ => "",
+fn block_kind(block: &Value) -> Option<&'static str> {
+    match block["type"].as_str()? {
+        "text" => Some("text"),
+        "thinking" => Some("thinking"),
+        "tool_use" | "server_tool_use" | "mcp_tool_use" => Some("tool_use"),
+        _ => None,
     }
 }
 
-fn content_text(content: &Value) -> Option<String> {
-    match content {
+fn render_content(content: &Value) -> (String, bool) {
+    let text = match content {
+        Value::Null => Some(String::new()),
         Value::String(text) => Some(text.clone()),
-        Value::Array(blocks) => blocks.iter().map(|b| (b["type"] == "text").then(|| b["text"].as_str().unwrap_or_default())).collect::<Option<Vec<_>>>().map(|t| t.join("\n")),
+        Value::Array(blocks) => blocks.iter().map(|b| (b["type"] == "text").then(|| b["text"].as_str().unwrap_or_default()))
+            .collect::<Option<Vec<_>>>().map(|lines| lines.join("\n")),
         _ => None,
-    }
+    };
+    text.map_or_else(|| (content.to_string(), true), |text| (text, false))
 }
 
 pub(crate) fn control_response(request_id: &str, outcome: std::result::Result<Value, String>) -> Value {
@@ -643,9 +643,12 @@ impl Mapper {
         Ok(())
     }
 
+    fn prompt_turn(&self) -> Option<NodeId> {
+        self.turn().or_else(|| self.steers.values().map(|steer| steer.turn).max())
+    }
+
     pub fn steer(&mut self, prompt: Prompt, uuid: &str) -> Result<()> {
-        let active = self.turn();
-        let turn = active.or_else(|| self.steers.values().map(|steer| steer.turn).max())
+        let turn = self.prompt_turn()
             .ok_or_else(|| omgui_util_api::error::err(Errc::Busy, "no turn is running"))?;
         let node = self.w().commit(prompt.journal_message(turn, user_attrs(uuid, &prompt.by, MessageStatus::Streaming))?)?;
         self.steers.insert(uuid.to_owned(), Steer { node, turn, prompt, interrupt_disposition: None });
@@ -659,10 +662,7 @@ impl Mapper {
     pub fn finish_steer(&mut self, uuid: &str, status: MessageStatus) -> Result<()> {
         let Some(steer) = self.steers.remove(uuid) else { return Ok(()) };
         let (turn, user, opening_order) = if status == MessageStatus::Done && self.turn() != Some(steer.turn) {
-            let turn = match self.turn() {
-                Some(turn) => turn,
-                None => self.begin_turn(uuid)?,
-            };
+            let turn = self.turn().map_or_else(|| self.begin_turn(uuid), Ok)?;
             let opening_order = self.queued_opening_order.take();
             let mut message = steer.prompt.journal_message(turn, user_attrs(uuid, &steer.prompt.by, status))?;
             if opening_order.is_some() && let Draft::Insert { index, .. } = &mut message {
@@ -750,10 +750,7 @@ impl Mapper {
     }
 
     fn current_turn(&mut self) -> Result<NodeId> {
-        match self.turn() {
-            Some(turn) => Ok(turn),
-            None => self.begin_turn(""),
-        }
+        self.turn().map_or_else(|| self.begin_turn(""), Ok)
     }
 
     fn end_turn(&mut self, status: TurnStatus, retain_steers: bool) -> Result<()> {
@@ -1078,7 +1075,7 @@ impl Mapper {
     }
 
     pub(super) fn timeout(&mut self, message: &str) -> Result<()> {
-        let note = self.turn().or_else(|| self.steers.values().map(|s| s.turn).max()).map_or(Ok(()), |turn| self.w().ext(turn, HARNESS, "error", message).map(drop));
+        let note = self.prompt_turn().map_or(Ok(()), |turn| self.w().ext(turn, HARNESS, "error", message).map(drop));
         note.and(self.exited())
     }
 
@@ -1090,7 +1087,7 @@ impl Mapper {
         let live: Vec<_> = self.subagents.keys().chain(self.shell_tasks.keys())
             .filter(|id| !self.terminal_tasks.contains_key(*id)).cloned().collect();
         for id in live {
-            self.end_task(Some(&id), JobStatus::Cancelled, None)?;
+            self.end_task(&id, JobStatus::Cancelled, None)?;
         }
         Ok(())
     }
@@ -1135,11 +1132,8 @@ impl Mapper {
     }
 
     pub fn handle(&mut self, mut raw: Value) -> Result<Option<Output>> {
-        if self.state() == SessionState::Closed {
-            return Ok(None);
-        }
         let kind = raw["type"].as_str().unwrap_or_default();
-        if !self.accepts_frame(kind, &raw) { return Ok(None); }
+        if self.state() == SessionState::Closed || !self.accepts_frame(kind, &raw) { return Ok(None); }
         if kind == "system" && raw["subtype"] == "init" && raw["parent_tool_use_id"].is_null()
             && let Some(Opening { evidence: OpeningEvidence::Recovered { destination: Some(id), .. }, .. }) = &self.pending_opening
             && raw["session_id"] != id.as_str()
@@ -1148,10 +1142,10 @@ impl Mapper {
             return self.timeout("Claude started a different session during recovered prompt delivery").map(|()| None);
         }
         if self.fork_pending() {
-            match raw["type"].as_str() {
-                Some("system") if raw["subtype"] == "init" => {}
-                Some("result") if raw["parent_tool_use_id"].is_null() => return self.reject_fork().map(|()| None),
-                Some("control_request" | "control_cancel_request") => {}
+            match kind {
+                "system" if raw["subtype"] == "init" => {}
+                "result" => return self.reject_fork().map(|()| None),
+                "control_request" | "control_cancel_request" => {}
                 _ => return Ok(None),
             }
         }
@@ -1195,25 +1189,19 @@ impl Mapper {
         let id = raw["session_id"].as_str();
         let foreground = raw["parent_tool_use_id"].is_null();
         let different_session = self.native.native_id.as_deref().zip(id).is_some_and(|(active, id)| active != id);
-        if self.native.fork_source.is_some()
-            && matches!(subtype, "init" | "status" | "session_title_changed")
-            && !(foreground && subtype == "init" && id.is_some_and(|id| !id.is_empty()))
-        {
-            return Ok(());
-        }
-        if foreground && subtype == "init"
-            && let Some(destination) = self.session.pending_fork
-            && id.and_then(|id| uuid::Uuid::parse_str(id).ok()) != Some(destination)
-        {
-            return self.reject_fork();
-        }
-        if foreground && subtype == "init" && different_session && self.session.preserve_native_id {
-            return self.exited();
-        }
-        if matches!(subtype, "init" | "status" | "session_title_changed")
-            && (!foreground || different_session)
-        {
-            return Ok(());
+        if matches!(subtype, "init" | "status" | "session_title_changed") {
+            if !foreground || self.native.fork_source.is_some()
+                && (subtype != "init" || id.is_none_or(str::is_empty))
+            {
+                return Ok(());
+            }
+            if subtype == "init" {
+                if self.session.pending_fork.is_some_and(|dest| id.and_then(|s| uuid::Uuid::parse_str(s).ok()) != Some(dest)) {
+                    return self.reject_fork();
+                }
+                if different_session && self.session.preserve_native_id { return self.exited(); }
+            }
+            if different_session { return Ok(()); }
         }
         if matches!(subtype, "init" | "status")
             && let Some(report) = raw.get("permissionMode").or_else(|| raw.get("current_permission_mode"))
@@ -1237,19 +1225,18 @@ impl Mapper {
             "init" => {
                 if let Some(destination) = self.session.pending_fork {
                     let id = destination.to_string();
-                    if let Err(error) = self.w().set(self.ledger.session, attr::NATIVE_ID, id.clone()) {
+                    if let Err(error) = self.w().set(self.ledger.session, attr::NATIVE_ID, id.as_str()) {
                         let _ = self.exited();
                         return Err(error);
                     }
                     self.native.native_id = Some(id);
                     self.session.pending_fork = None;
-                } else if let Some(id) = id
-                    && self.native.native_id.as_deref() != Some(id) {
-                        self.w().set(self.ledger.session, attr::NATIVE_ID, id)?;
-                        self.native.native_id = Some(id.to_owned());
-                        self.record_resume_at(None)?;
-                        self.native.fork_source = None;
-                    }
+                } else if let Some(id) = id.filter(|id| self.native_id() != Some(*id)) {
+                    self.w().set(self.ledger.session, attr::NATIVE_ID, id)?;
+                    self.native.native_id = Some(id.to_owned());
+                    self.record_resume_at(None)?;
+                    self.native.fork_source = None;
+                }
                 self.confirmed_init |= id.is_some();
                 if self.confirmed_destination().is_some()
                     && let Some(Opening { evidence: OpeningEvidence::Recovered { destination, .. }, .. }) = &mut self.pending_opening
@@ -1283,12 +1270,13 @@ impl Mapper {
             }
             "task_started" if task.is_some() => self.on_task_started(task.unwrap_or_default(), raw),
             "task_notification" | "task_updated" => {
+                let Some(task) = task else { return Ok(()) };
                 let (report, summary) = if subtype == "task_notification" {
-                    if let Some(task) = task { self.on_workflow_progress(task, raw)?; }
+                    self.on_workflow_progress(task, raw)?;
                     (raw, raw["summary"].as_str())
                 } else {
                     let patch = &raw["patch"];
-                    if patch["is_backgrounded"] == true && let Some(tool) = task.and_then(|id| self.foreground_agents.remove(id)) {
+                    if patch["is_backgrounded"] == true && let Some(tool) = self.foreground_agents.remove(task) {
                         self.agent_backgrounded(&tool);
                     }
                     (patch, None)
@@ -1331,18 +1319,18 @@ impl Mapper {
             || run.zip(current.run.as_deref()).is_some_and(|(a, b)| a != b) {
             return false;
         }
-        let mut older = prior.iter().chain(self.native.agent_tools.get(task).into_iter().flatten())
-            .chain(self.discarded_agents.get(task).into_iter().flatten()).peekable();
+        let mut older = prior.iter().chain(self.previous_agents(task)).peekable();
         older.peek().is_none() || (current.shares_identity(tool, run) && !older.any(|old| old.shares_identity(tool, run)))
+    }
+
+    fn previous_agents(&self, task: &str) -> impl Iterator<Item = &AgentExecution> {
+        self.native.agent_tools.get(task).into_iter().chain(self.discarded_agents.get(task)).flatten()
     }
 
     fn on_task_started(&mut self, task: &str, raw: &Value) -> Result<()> {
         let tool_use_id = raw["tool_use_id"].as_str();
         let run_id = raw["run_id"].as_str();
-        if self.native.agent_tools.get(task).into_iter().flatten().chain(self.discarded_agents.get(task).into_iter().flatten())
-            .any(|old| old.shares_identity(tool_use_id, run_id)) {
-            return Ok(());
-        }
+        if self.previous_agents(task).any(|old| old.shares_identity(tool_use_id, run_id)) { return Ok(()); }
         if self.terminal_tasks.contains_key(task) {
             if raw["task_type"] != "local_agent" || tool_use_id.is_none()
                 || (!self.native.agent_tools.contains_key(task) && !self.subagents.contains_key(task))
@@ -1374,18 +1362,19 @@ impl Mapper {
             Some(t) if t.contains("bash") || t.contains("shell") => JobKind::Shell,
             _ => JobKind::Subagent,
         };
-        let mut attrs = vec![(attr::KIND, V::from(kind)), (attr::STATUS, JobStatus::Running.into()), (attr::ID, task.into()), (attr::STARTED, V::Int(now_ms()))];
-        attrs.extend(raw["description"].as_str().map(|d| (attr::TITLE, d.into())));
-        attrs.extend(call.map(|call| (attr::CALL, V::from(call))));
-        if kind == JobKind::Subagent { attrs.extend(tool_use_id.map(|tool| (AGENT_TOOL_ID, tool.into()))); }
-        if kind == JobKind::Shell {
-            attrs.push((attr::CANCELLABLE, false.into()));
-        }
-        let job = if kind == JobKind::Subagent && let Some(job) = tool_use_id.and_then(|id| self.jobs.get(id)).copied() {
+        let job = if kind == JobKind::Subagent && let Some(tool) = tool_use_id && let Some(&job) = self.jobs.get(tool) {
             self.w().set(job, attr::ID, task)?;
-            if let Some(tool) = tool_use_id { self.w().set(job, AGENT_TOOL_ID, tool)?; }
+            self.w().set(job, AGENT_TOOL_ID, tool)?;
             job
         } else {
+            let mut attrs = vec![(attr::KIND, V::from(kind)), (attr::STATUS, JobStatus::Running.into()), (attr::ID, task.into()), (attr::STARTED, V::Int(now_ms()))];
+            attrs.extend(raw["description"].as_str().map(|d| (attr::TITLE, d.into())));
+            attrs.extend(call.map(|call| (attr::CALL, V::from(call))));
+            if kind == JobKind::Shell {
+                attrs.push((attr::CANCELLABLE, false.into()));
+            } else {
+                attrs.extend(tool_use_id.map(|tool| (AGENT_TOOL_ID, tool.into())));
+            }
             self.w().insert(scope, E::Job, attrs, "")?
         };
         if kind == JobKind::Subagent {
@@ -1393,14 +1382,11 @@ impl Mapper {
             self.subagents.entry(task.to_owned()).or_default().push(AgentExecution {
                 job, terminal: None, tool: tool_use_id.map(str::to_owned), run: run_id.map(str::to_owned),
             });
-        }
-        self.jobs.insert(task.to_owned(), job);
-        if kind == JobKind::Shell {
+        } else {
             self.shell_tasks.insert(task.to_owned(), ShellTask { cursor: None, node: job, text: String::new(), ended: false, summary: None });
         }
-        if let Some(id) = tool_use_id {
-            self.jobs.insert(id.to_owned(), job);
-        }
+        self.jobs.insert(task.to_owned(), job);
+        if let Some(id) = tool_use_id { self.jobs.insert(id.to_owned(), job); }
         Ok(())
     }
 
@@ -1409,20 +1395,18 @@ impl Mapper {
     }
 
     pub(super) fn shell_output(&mut self, poll: ShellPoll, text: Option<String>) -> Result<()> {
-        let Some(shell) = self.shell_tasks.get_mut(&poll.task).filter(|shell| shell.node == poll.node) else { return Ok(()) };
+        let Some(shell) = self.shell_tasks.get(&poll.task).filter(|s| poll.final_read && s.node == poll.node) else { return Ok(()) };
         let writer = DomWriter::new(&*self.sink);
-        if poll.final_read {
-            let mut text = text.unwrap_or_else(|| shell.text.clone());
-            if let Some(summary) = &shell.summary {
-                if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
-                text.push_str(summary);
-            }
-            let needs_newline = !text.is_empty() && !text.ends_with('\n');
-            if text != shell.text { writer.set_text(shell.node, text)?; }
-            if !shell.ended { writer.close(shell.node, JobStatus::Cancelled)?; }
-            self.terminal_tasks.entry(poll.task.clone()).or_insert_with(|| TerminalTask::new(JobStatus::Cancelled)).needs_newline = needs_newline;
-            self.shell_tasks.remove(&poll.task);
+        let mut text = text.unwrap_or_else(|| shell.text.clone());
+        if let Some(summary) = &shell.summary {
+            if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
+            text.push_str(summary);
         }
+        let needs_newline = !text.is_empty() && !text.ends_with('\n');
+        if text != shell.text { writer.set_text(shell.node, text)?; }
+        if !shell.ended { writer.close(shell.node, JobStatus::Cancelled)?; }
+        self.shell_tasks.remove(&poll.task);
+        self.terminal_tasks.entry(poll.task).or_insert_with(|| TerminalTask::new(JobStatus::Cancelled)).needs_newline = needs_newline;
         Ok(())
     }
 
@@ -1489,8 +1473,7 @@ impl Mapper {
         self.subagents.get(id)?.last()?.tool.as_deref()
     }
 
-    fn end_task(&mut self, task: Option<&str>, status: JobStatus, summary: Option<&str>) -> Result<()> {
-        let Some(task) = task else { return Ok(()) };
+    fn end_task(&mut self, task: &str, status: JobStatus, summary: Option<&str>) -> Result<()> {
         let Some(job) = self.jobs.get(task).copied() else { return Ok(()) };
         if let Some(tool) = self.foreground_agents.remove(task) && let Some(call) = self.calls.get_mut(&tool) {
             call.job = None;
@@ -1538,33 +1521,30 @@ impl Mapper {
             ("content_block_start", Some(index)) if event.get("content_block").is_some() => {
                 let (Some(turn), Some(_)) = (self.turn(), &self.stream) else { return Ok(()) };
                 let block = &event["content_block"];
-                let kind = block_kind(block);
-                let text = if kind == "tool_use" { "" } else { block[kind].as_str().unwrap_or_default() };
-                let block = if kind.is_empty() { None } else { Some(self.open_block(turn, block, kind, None, text)?) };
+                let opened = block_kind(block).map(|kind| {
+                    let text = if kind == "tool_use" { "" } else { block[kind].as_str().unwrap_or_default() };
+                    self.open_block(turn, block, kind, None, text)
+                }).transpose()?;
                 if let Some(stream) = &mut self.stream {
                     stream.blocks.resize(stream.blocks.len().max(index), None);
-                    stream.blocks.push(block);
+                    stream.blocks.push(opened);
                 }
             }
             ("content_block_delta", Some(index)) => {
                 let Some(Some(block)) = self.stream.as_mut().and_then(|s| s.blocks.get_mut(index)) else { return Ok(()) };
                 let delta = &event["delta"];
                 let field = match (delta["type"].as_str(), block.kind) {
-                    (Some("text_delta"), "text") => "text",
-                    (Some("thinking_delta"), "thinking") => "thinking",
+                    (Some("text_delta"), "text") | (Some("thinking_delta"), "thinking") => block.kind,
                     (Some("input_json_delta"), "tool_use") => "partial_json",
                     _ => return Ok(()),
                 };
-                let text = delta[field].as_str().unwrap_or_default();
-                if !text.is_empty() {
+                if let Some(text) = delta[field].as_str().filter(|t| !t.is_empty()) {
                     block.streamed = true;
-                    let target = block.target;
-                    self.w().append(target, text)?;
+                    DomWriter::new(&*self.sink).append(block.target, text)?;
                 }
             }
             ("content_block_stop", Some(index)) => {
-                let block = self.stream.as_ref().and_then(|s| s.blocks.get(index)).copied().flatten();
-                if let Some(block) = block.filter(|b| b.kind != "tool_use") {
+                if let Some(Some(block)) = self.stream.as_ref().and_then(|s| s.blocks.get(index)) && block.kind != "tool_use" {
                     self.finish_message(block.node)?;
                 }
             }
@@ -1573,7 +1553,7 @@ impl Mapper {
         Ok(())
     }
 
-    fn open_block(&mut self, turn: NodeId, block: &Value, kind: &'static str, message: Option<&Value>, text: &str) -> Result<StreamBlock> {
+    fn open_block(&mut self, turn: NodeId, block: &Value, kind: &'static str, message: Option<&Value>, text: impl Into<String>) -> Result<StreamBlock> {
         if kind == "tool_use" {
             let (id, tool) = (block["id"].as_str().unwrap_or_default(), block["name"].as_str().unwrap_or_default());
             let attrs = [(attr::TOOL, V::from(tool)), (attr::CALL_ID, id.into()), (attr::STATUS, CallStatus::Running.into()), (attr::STARTED, V::Int(now_ms()))];
@@ -1605,27 +1585,21 @@ impl Mapper {
     fn complete_call(&mut self, call: NodeId, mut block: Value) -> Result<()> {
         let mut input = block.get_mut("input").map(Value::take).unwrap_or_default();
         let (id, tool) = (block["id"].as_str().unwrap_or_default(), block["name"].as_str().unwrap_or_default());
+        let w = DomWriter::new(&*self.sink);
         let title = call_title(&input);
-        if self.app_capabilities.capture && tool.starts_with("mcp__") && let Some(entry) = self.calls.get_mut(id) {
+        let mut entry = self.calls.get_mut(id);
+        if self.app_capabilities.capture && tool.starts_with("mcp__") && let Some(entry) = &mut entry {
             entry.input = input.take();
         }
-        if let Some(title) = title {
-            self.w().set(call, attr::TITLE, title)?;
-        }
-        if let Some(entry) = self.calls.get_mut(id) {
-            entry.task = TaskProjection::prepare(tool, || input.take());
-        }
-        if !SUBAGENT_TOOLS.contains(&tool) || self.jobs.contains_key(id) {
-            return Ok(());
-        }
+        if let Some(title) = title { w.set(call, attr::TITLE, title)?; }
+        if let Some(entry) = &mut entry { entry.task = TaskProjection::prepare(tool, || input.take()); }
+        if !SUBAGENT_TOOLS.contains(&tool) || self.jobs.contains_key(id) { return Ok(()); }
         let mut attrs = vec![(attr::KIND, V::from(JobKind::Subagent)), (attr::STATUS, JobStatus::Running.into()), (attr::CALL, call.into()), (attr::STARTED, V::Int(now_ms()))];
         attrs.extend(input["subagent_type"].as_str().map(|a| (attr::AGENT, a.into())));
         attrs.extend(input["description"].as_str().map(|d| (attr::TITLE, d.into())));
-        let job = self.w().insert(call, E::Job, attrs, "")?;
+        let job = w.insert(call, E::Job, attrs, "")?;
         self.jobs.insert(id.to_owned(), job);
-        if input["run_in_background"] != true
-            && let Some(entry) = self.calls.get_mut(id)
-        {
+        if input["run_in_background"] != true && let Some(entry) = entry {
             entry.job = Some(job);
         }
         Ok(())
@@ -1642,31 +1616,29 @@ impl Mapper {
             return Ok(());
         }
         let turn = self.current_turn()?;
-        if !body.is_object() {
-            return Ok(());
-        }
+        if !body.is_object() { return Ok(()); }
         let (message_id, uuid) = (body["id"].as_str().unwrap_or_default(), raw["uuid"].as_str());
+        let error = raw["error"].is_string() || body["model"] == "<synthetic>";
         for block in blocks {
-            let kind = block_kind(&block);
-            if kind.is_empty() {
+            let Some(kind) = block_kind(&block) else {
                 self.w().ext(turn, HARNESS, &format!("block:{}", block["type"].as_str().unwrap_or_default()), block)?;
                 continue;
-            }
+            };
             let streamed = self.next_streamed(message_id, kind);
             let text = block[kind].as_str().unwrap_or_default();
-            let guidance = (kind == "text" && (raw["error"].is_string() || body["model"] == "<synthetic>"))
-                .then(|| self.version_guidance(text)).flatten();
-            self.version_warning |= guidance.is_some();
-            let input = (kind == "tool_use" && streamed.is_none_or(|b| !b.streamed)).then(|| block["input"].to_string());
-            let text = guidance.as_deref().or(input.as_deref()).unwrap_or(text);
-            let node = match streamed {
-                Some(streamed) => {
-                    if guidance.is_some() || (!streamed.streamed && !text.is_empty()) {
-                        self.w().set_text(streamed.target, text)?;
-                    }
-                    streamed.node
-                }
-                None => self.open_block(turn, &block, kind, Some(body), text)?.node,
+            let guidance = (error && kind == "text").then(|| self.version_guidance(text)).flatten();
+            let replace = guidance.is_some();
+            self.version_warning |= replace;
+            let text = match guidance {
+                Some(text) => Cow::Owned(text),
+                None if kind == "tool_use" && streamed.is_none_or(|b| !b.streamed) => Cow::Owned(block["input"].to_string()),
+                None => Cow::Borrowed(text),
+            };
+            let node = if let Some(streamed) = streamed {
+                if replace || (!streamed.streamed && !text.is_empty()) { self.w().set_text(streamed.target, text)?; }
+                streamed.node
+            } else {
+                self.open_block(turn, &block, kind, Some(body), text)?.node
             };
             if let Some(uuid) = uuid {
                 let cursor = self.allocate_cursor(turn, node)?;
@@ -1705,31 +1677,27 @@ impl Mapper {
         }
         if let Some(compaction) = self.open_compaction.filter(|_| raw["isCompactSummary"] == true) {
             self.open_compaction = None;
-            self.w().set_text(compaction, content_text(content).unwrap_or_else(|| content.to_string()))?;
+            self.w().set_text(compaction, render_content(content).0)?;
             return Ok(None);
         }
-        let Some(blocks) = raw["message"]["content"].as_array_mut().map(std::mem::take) else { return self.ext("user", &raw).map(|()| None) };
-        let single_result = blocks.iter().filter(|block| block["type"] == "tool_result").take(2).count() == 1;
-        let structured = if single_result { &raw["tool_use_result"] } else { &Value::Null };
-        let mut rest = Vec::new();
-        let mut candidates = Vec::new();
+        let Some(mut blocks) = raw["message"]["content"].as_array_mut().map(std::mem::take) else {
+            return self.ext("user", &raw).map(|()| None);
+        };
+        let single = blocks.iter().filter(|block| block["type"] == "tool_result").take(2).count() == 1;
+        let structured = if single { &raw["tool_use_result"] } else { &Value::Null };
         self.workflow_launch(&raw, &blocks)?;
         let background = blocks.len() == 1 && structured["status"] == "async_launched" && structured["isAsync"] == true;
-        for block in blocks {
-            if block["type"] == "tool_result" {
-                if background
-                    && let Some(tool) = block["tool_use_id"].as_str()
-                    && self.foreground_agents.values().any(|id| id == tool)
-                {
-                    self.agent_backgrounded(tool);
-                }
-                if let Some(candidate) = self.on_tool_result(block, structured, raw["uuid"].as_str())? { candidates.push(candidate); }
-            } else {
-                rest.push(block);
+        let mut candidates = Vec::new();
+        for block in blocks.extract_if(.., |block| block["type"] == "tool_result") {
+            if background && let Some(tool) = block["tool_use_id"].as_str()
+                && self.foreground_agents.values().any(|id| id == tool)
+            {
+                self.agent_backgrounded(tool);
             }
+            candidates.extend(self.on_tool_result(block, structured, raw["uuid"].as_str())?);
         }
-        if !rest.is_empty() {
-            raw["message"]["content"] = Value::Array(rest);
+        if !blocks.is_empty() {
+            raw["message"]["content"] = Value::Array(blocks);
             if let Some(output) = raw.get_mut("tool_use_result") { apps::strip_reference(output); }
             self.ext("user", &raw)?;
         }
@@ -1743,25 +1711,18 @@ impl Mapper {
         let candidate = (self.app_capabilities.capture && call.tool.starts_with("mcp__")).then(|| (call.tool.clone(), std::mem::take(&mut call.input)));
         let (node, job, task) = (call.node, call.job, call.task.take());
         let content = &block["content"];
-        let (text, json) = match content_text(content) {
-            _ if content.is_null() => (String::new(), false),
-            Some(text) => (text, false),
-            None => (content.to_string(), true),
-        };
+        let (text, json) = render_content(content);
         let mut attrs = Vec::new();
         let w = DomWriter::new(&*self.sink);
-        let mut is_error = block["is_error"] == true;
         if task.is_some() && !structured.is_null() {
             attrs.push((tasks::STRUCTURED_RESULT, structured.to_string().into()));
         }
-        if !is_error && let (Some(turn), Some(task)) = (self.turn(), task) {
-            is_error = match block.get("is_error") {
-                None | Some(Value::Bool(false)) => {
-                    self.native.lists.apply(&w, self.ledger.session, turn, task, structured, &text)?.record(&mut attrs)
-                }
-                _ => true,
-            };
-        }
+        let is_error = if let (Some(turn), Some(task)) = (self.turn(), task) {
+            !matches!(block.get("is_error"), None | Some(Value::Bool(false)))
+                || self.native.lists.apply(&w, self.ledger.session, turn, task, structured, &text)?.record(&mut attrs)
+        } else {
+            block["is_error"] == true
+        };
         attrs.push((attr::IS_ERROR, V::Bool(is_error)));
         attrs.extend(uuid.map(|uuid| (UUID_ATTR, uuid.into())));
         attrs.extend(json.then(|| (attr::FORMAT, "json".into())));
@@ -1771,7 +1732,7 @@ impl Mapper {
         self.ledger.take(&Key::Call(id.to_owned()));
         let status = if is_error { JobStatus::Error } else { JobStatus::Done };
         if let Some(task) = self.foreground_agents.iter().find_map(|(task, tool)| (tool == id).then(|| task.clone())) {
-            self.end_task(Some(&task), status, None)?;
+            self.end_task(&task, status, None)?;
         } else if let Some(job) = job { self.w().close(job, status)?; }
         Ok(candidate.filter(|_| !is_error).map(|(tool, input)| Candidate {
             server_tools: self.app_capabilities.direct_call,
@@ -1785,7 +1746,7 @@ impl Mapper {
 
     pub fn in_plan(&self) -> bool { self.session.mode == Some(SessionMode::Plan) }
 
-    fn record_rate_limit(&self, info: &Value, detail: Option<&str>) -> Result<()> {
+    fn record_rate_limit(&self, info: &Value, detail: Option<(&str, &str, Option<i64>)>) -> Result<()> {
         let overage_allowed = matches!(info["overageStatus"].as_str(), Some("allowed" | "allowed_warning"))
             || info["isUsingOverage"] == true || info["overageInUse"] == true;
         if detail.is_none() && (info["status"] != "rejected" || overage_allowed) {
@@ -1801,22 +1762,22 @@ impl Mapper {
             None => "API",
         };
         let status = info["status"].as_str().unwrap_or("rejected");
-        let failure = detail.and_then(rate_failure);
-        let relative_reset = failure.and_then(|(_, delay)| delay).and_then(|delay| now_ms().div_euclid(1_000).checked_add(delay));
+        let failure = detail.map(|(_, kind, _)| kind);
+        let relative_reset = detail.and_then(|(_, _, delay)| delay).and_then(|delay| now_ms().div_euclid(1_000).checked_add(delay));
         let reset = ["resetsAt", "overageResetsAt"].iter().filter_map(|key| info[*key].as_i64()).chain(relative_reset).max();
         let mut attrs = vec![(attr::HARNESS, V::from(HARNESS)), (attr::TYPE, "rate_limit".into()),
             ("window", window.into()), ("status", status.into())];
         attrs.extend(reset.map(|time| ("reset_at", time.into())));
-        attrs.extend(failure.map(|(kind, _)| ("failure", kind.into())));
+        attrs.extend(failure.map(|kind| ("failure", kind.into())));
         let mut text = match failure {
-            Some(("overloaded", _)) => "Claude API is overloaded (529)".to_owned(),
-            Some(("rate_limited", _)) => format!("Claude {window} rate limit reached"),
+            Some("overloaded") => "Claude API is overloaded (529)".to_owned(),
+            Some("rate_limited") => format!("Claude {window} rate limit reached"),
             _ => format!("Claude {window} limit: {}", status.replace('_', " ")),
         };
         if let Some(time) = reset {
             text.push_str(&format!(" (resets at Unix time {time})"));
         }
-        if let Some(detail) = detail {
+        if let Some((detail, _, _)) = detail {
             text.push_str(&format!(" — {detail}"));
         }
         let parent = self.turn().unwrap_or(self.ledger.session);
@@ -1838,17 +1799,15 @@ impl Mapper {
     fn result_context_window(&mut self, models: &Value) {
         let Some(models) = models.as_object() else { return };
         let measured = self.context_model();
-        let window = measured.and_then(|model| Some((model, models.get(model)?)))
-            .or_else(|| {
-                let streamed_model = self.stream.as_ref().and_then(|stream| stream.model.as_deref());
-                if streamed_model.is_some() || models.len() != 1 { return None }
-                let (key, usage) = models.iter().next()?;
-                Some((measured.unwrap_or(key), usage))
-            });
-        if let Some((model, usage)) = window
-            && let Some(value) = usage["contextWindow"].as_i64().filter(|&value| value > 0)
+        let usage = measured.and_then(|name| models.get(name).map(|usage| (name, usage))).or_else(|| {
+            if models.len() != 1 || self.stream.as_ref().is_some_and(|s| s.model.is_some()) { return None; }
+            let (name, usage) = models.iter().next()?;
+            Some((measured.unwrap_or(name), usage))
+        });
+        if let Some((model, usage)) = usage
+            && let Some(window) = usage["contextWindow"].as_i64().filter(|&value| value > 0)
         {
-            self.context_window = Some((model.to_owned(), value));
+            self.context_window = Some((model.to_owned(), window));
         }
     }
 
@@ -1903,7 +1862,9 @@ impl Mapper {
         let result_error = raw["is_error"] == true || raw["subtype"].as_str().is_some_and(|s| s.starts_with("error"));
         let errors = raw["errors"].as_array().into_iter().flatten().filter_map(Value::as_str);
         let result = raw["result"].as_str();
-        let detail = errors.clone().chain(result.filter(|_| result_error)).find(|error| rate_failure(error).is_some());
+        let detail = errors.clone().chain(result.filter(|_| result_error)).find_map(|error| {
+            rate_failure(error).map(|(kind, delay)| (error, kind, delay))
+        });
         if info.is_object() || detail.is_some() {
             self.record_rate_limit(info, detail)?;
         }
@@ -1917,19 +1878,19 @@ impl Mapper {
             self.w().insert(turn, E::Usage, attrs, "")?;
         }
         let failed = raw["is_error"] == true || raw["subtype"].as_str().is_some_and(|s| s != "success");
-        let status = if raw["terminal_reason"].as_str().is_some_and(|r| r.starts_with("aborted")) {
+        let aborted = raw["terminal_reason"].as_str().is_some_and(|r| r.starts_with("aborted"));
+        let status = if aborted {
             TurnStatus::Cancelled
+        } else if !self.version_warning && (failed || raw["terminal_reason"] == "api_error")
+            && let Some(guidance) = result.into_iter().chain(errors).find_map(|error| self.version_guidance(error))
+        {
+            let attrs = [(attr::ROLE, V::from(Role::System)), (attr::KIND, MessageKind::Warning.into())];
+            self.w().insert(turn, E::Message, attrs, guidance)?;
+            TurnStatus::Error
+        } else if failed || self.version_warning {
+            TurnStatus::Error
         } else {
-            let mut version_warning = self.version_warning;
-            if !version_warning && (failed || raw["terminal_reason"] == "api_error") {
-                let guidance = result.into_iter().chain(errors).find_map(|error| self.version_guidance(error));
-                if let Some(guidance) = guidance {
-                    let attrs = [(attr::ROLE, V::from(Role::System)), (attr::KIND, MessageKind::Warning.into())];
-                    self.w().insert(turn, E::Message, attrs, guidance)?;
-                    version_warning = true;
-                }
-            }
-            if failed || version_warning { TurnStatus::Error } else { TurnStatus::Done }
+            TurnStatus::Done
         };
         if self.session.resume_at.is_some() && !self.native.assistant_cursors.values().any(|cursor| cursor.turn == turn)
             && let Some(prompt) = self.native.cursors.iter().filter(|(id, cursor)| cursor.turn == turn && uuid::Uuid::parse_str(id).is_ok())
@@ -1963,9 +1924,9 @@ impl Mapper {
     }
 
     fn on_can_use_tool(&mut self, request_id: &str, mut request: Value, foreground: bool) -> Result<Option<Output>> {
+        let reply = |body| Ok(Some(Output::Write(control_response(request_id, Ok(body)))));
         if self.turn().is_some_and(|turn| self.stop_pending(turn)) {
-            let deny = json!({"behavior": "deny", "message": "The turn was interrupted."});
-            return Ok(Some(Output::Write(control_response(request_id, Ok(deny)))));
+            return reply(json!({"behavior": "deny", "message": "The turn was interrupted."}));
         }
         let turn = self.current_turn()?;
         let suggestions = request.get_mut("permission_suggestions").map(Value::take);
@@ -1973,8 +1934,7 @@ impl Mapper {
         if tool == "Bash" && self.effective_approval_mode().as_deref() == Some("bypassPermissions")
             && let Some(reason) = removal_safety_reason(&request)
         {
-            let deny = json!({"behavior": "deny", "message": format!("The desktop declined this request in Bypass permissions mode. Claude reported: {reason}")});
-            return Ok(Some(Output::Write(control_response(request_id, Ok(deny)))));
+            return reply(json!({"behavior": "deny", "message": format!("The desktop declined this request in Bypass permissions mode. Claude reported: {reason}")}));
         }
         let call = request["tool_use_id"].as_str().and_then(|id| self.calls.get(id)).map(|c| c.node);
         let kind = match tool {
@@ -1990,18 +1950,30 @@ impl Mapper {
             attrs
         };
         let mut rules = Value::Null;
-        let asks: Vec<_> = match kind {
-            DecisionKind::Question => input["questions"].as_array().into_iter().flatten().map(|q| {
+        let mut decisions = Vec::new();
+        let approval_options = self.approval_options();
+        let writer = DomWriter::new(&*self.sink);
+        let mut ask = |attrs: Vec<(&'static str, V)>, text: String| -> Result<()> {
+            let decision = writer.insert(call.unwrap_or(turn), E::Decision, attrs, text)?;
+            if kind == DecisionKind::Plan && foreground && !request_id.is_empty() {
+                self.caller.request_exit(decision);
+            }
+            self.ledger.wait(decision);
+            decisions.push((decision, None));
+            Ok(())
+        };
+        match kind {
+            DecisionKind::Question => for q in input["questions"].as_array().into_iter().flatten() {
                 let mut attrs = base(q["header"].as_str().map(str::to_owned));
                 let options = q["options"].as_array().into_iter().flatten();
                 attrs.push((attr::OPTIONS, V::List(options.filter_map(|o| o["label"].as_str()).map(V::from).collect())));
                 attrs.push((attr::MULTI, V::Bool(q["multiSelect"] == true)));
-                (attrs, q["question"].as_str().unwrap_or_default().to_owned())
-            }).collect(),
-            DecisionKind::Plan => vec![(base(Some("Plan".to_owned())), input["plan"].as_str().unwrap_or_default().to_owned())],
+                ask(attrs, q["question"].as_str().unwrap_or_default().to_owned())?;
+            },
+            DecisionKind::Plan => ask(base(Some("Plan".to_owned())), input["plan"].as_str().unwrap_or_default().to_owned())?,
             _ => {
                 let mut attrs = base(Some(request["title"].as_str().map_or_else(|| format!("Allow {tool}?"), str::to_owned)));
-                attrs.push((attr::OPTIONS, V::List(self.approval_options().iter().copied().map(V::from).collect())));
+                attrs.push((attr::OPTIONS, V::List(approval_options.iter().copied().map(V::from).collect())));
                 attrs.extend(request["decision_reason"].as_str().map(|r| ("x-claude-decision-reason", r.into())));
                 attrs.extend(request["blocked_path"].as_str().map(|p| ("x-claude-blocked-path", p.into())));
                 let text = match request["description"].as_str() {
@@ -2019,22 +1991,13 @@ impl Mapper {
                     let preview = if null_preview { &Value::Null } else { &rules };
                     attrs.push(("x-claude-session-permissions", pretty_json(preview).into()));
                 }
-                vec![(attrs, text)]
+                ask(attrs, text)?;
             }
-        };
-        let mut decisions = Vec::with_capacity(asks.len());
-        for (attrs, text) in asks {
-            let decision = self.w().insert(call.unwrap_or(turn), E::Decision, attrs, text)?;
-            if kind == DecisionKind::Plan && foreground && !request_id.is_empty() {
-                self.caller.request_exit(decision);
-            }
-            self.ledger.wait(decision);
-            decisions.push((decision, None));
         }
         let input = request.get_mut("input").map(Value::take).unwrap_or_default();
         let mut pending = Pending { request_id: request_id.to_owned(), kind, input, rules, decisions };
         if pending.decisions.is_empty() {
-            return Ok(Some(Output::Write(control_response(request_id, Ok(permission_response(&mut pending))))));
+            return reply(permission_response(&mut pending));
         }
         self.pending.push(pending);
         self.w().set(turn, attr::STATUS, TurnStatus::Waiting)?;
@@ -2073,8 +2036,7 @@ impl Mapper {
         if !allowed.is_empty() && !answer.values.first().is_some_and(|v| allowed.contains(&v.as_str())) {
             return fail(Errc::Protocol, format!("the answer must be one of {allowed:?}, got {:?}", answer.values));
         }
-        let w = self.w();
-        w.answer(decision, answer.values.clone(), &answer.by, answer.reason.as_deref())?;
+        self.w().answer(decision, answer.values.clone(), &answer.by, answer.reason.as_deref())?;
         self.ledger.answered(decision);
         self.pending[at].decisions[slot].1 = Some(answer);
         if self.pending[at].decisions.iter().any(|(_, a)| a.is_none()) {

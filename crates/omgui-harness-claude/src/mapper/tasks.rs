@@ -108,22 +108,13 @@ fn update_outcome(id: &str, input: &Value, structured: &Value, text: &str) -> Ta
     }
 }
 
-fn task_status(status: &str) -> Option<TodoState> {
-    match status {
+fn status(value: &str, todo: bool) -> Option<TodoState> {
+    match value {
         "completed" => Some(TodoState::Done),
-        "deleted" => Some(TodoState::Cancelled),
-        "pending" => Some(TodoState::Pending),
-        "in_progress" => Some(TodoState::InProgress),
+        "deleted" if !todo => Some(TodoState::Cancelled),
+        "pending" | "in_progress" => TodoState::parse(value),
+        "blocked" | "cancelled" if todo => TodoState::parse(value),
         _ => None,
-    }
-}
-
-fn todo_status(status: &str) -> Option<TodoState> {
-    match status {
-        "blocked" => Some(TodoState::Blocked),
-        "cancelled" => Some(TodoState::Cancelled),
-        "deleted" => None,
-        _ => task_status(status),
     }
 }
 
@@ -138,15 +129,15 @@ fn listed_tasks<'a>(structured: &'a Value, text: &'a str) -> Option<Vec<ListedTa
         return structured["tasks"].as_array()?.iter().map(|task| Some(ListedTask {
             id: task["id"].as_str()?,
             subject: task["subject"].as_str()?,
-            state: task_status(task["status"].as_str()?)?,
+            state: status(task["status"].as_str()?, false)?,
         })).collect();
     }
     if text.trim() == "No tasks found" { return Some(Vec::new()); }
     if text.trim().is_empty() { return None; }
     text.lines().map(|line| {
         let (id, rest) = line.strip_prefix('#')?.split_once(" [")?;
-        let (status, subject) = rest.split_once("] ")?;
-        Some(ListedTask { id, subject, state: task_status(status)? })
+        let (state, subject) = rest.split_once("] ")?;
+        Some(ListedTask { id, subject, state: status(state, false)? })
     }).collect()
 }
 
@@ -168,39 +159,28 @@ impl TaskLists {
         Ok(())
     }
 
-    fn store_task(&mut self, writer: &DomWriter<'_>, turn: NodeId, id: &str, subject: &str, state: TodoState) -> Result<()> {
-        let rows = self.tasks.entry(id.to_owned()).or_default();
+    fn store_task(writer: &DomWriter<'_>, turn: NodeId, id: &str, subject: String, state: TodoState, rows: &mut Vec<TaskRow>) -> Result<()> {
         if let Some(row) = rows.last_mut().filter(|row| row.turn == turn) {
-            writer.set_text(row.node, subject)?;
+            writer.set_text(row.node, &subject)?;
             writer.set(row.node, attr::STATE, state)?;
-            row.subject = subject.to_owned();
+            row.subject = subject;
             row.state = state;
-        } else {
-            let series = match rows.last_mut() {
-                Some(row) if row.series.is_some() => row.series.clone().unwrap(),
-                previous => {
-                    let series = uuid::Uuid::new_v4().to_string();
-                    if let Some(row) = previous {
-                        writer.set(row.node, attr::TODO_SERIES, series.as_str())?;
-                        row.series = Some(series.clone());
-                    }
-                    series
-                }
-            };
-            let attrs = [(attr::ID, V::from(id)), (attr::STATE, state.into()), (attr::TODO_SERIES, series.as_str().into())];
-            let node = writer.insert(turn, E::Todo, attrs, subject)?;
-            rows.push(TaskRow { turn, node, subject: subject.to_owned(), state, series: Some(series) });
+            return Ok(());
         }
+        let series = rows.last().and_then(|row| row.series.clone()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        if let Some(previous) = rows.last_mut().filter(|row| row.series.is_none()) {
+            writer.set(previous.node, attr::TODO_SERIES, series.as_str())?;
+            previous.series = Some(series.clone());
+        }
+        let attrs = [(attr::ID, V::from(id)), (attr::STATE, state.into()), (attr::TODO_SERIES, series.as_str().into())];
+        let node = writer.insert(turn, E::Todo, attrs, &subject)?;
+        rows.push(TaskRow { turn, node, subject, state, series: Some(series) });
         Ok(())
     }
 
     pub(crate) fn apply(&mut self, w: &DomWriter<'_>, root: NodeId, turn: NodeId, task: TaskProjection, structured: &Value, text: &str) -> Result<TaskOutcome> {
-        if !matches!(task, TaskProjection::Update(_)) && let Some(success) = structured.get("success") {
-            match success.as_bool() {
-                Some(true) => {}
-                Some(false) => return Ok(TaskOutcome::Rejected),
-                None => return Ok(TaskOutcome::Unrecognized),
-            }
+        if !matches!(task, TaskProjection::Update(_)) && let Some(success) = structured.get("success") && success != true {
+            return Ok(if success == false { TaskOutcome::Rejected } else { TaskOutcome::Unrecognized });
         }
         let valid_task = |id: &str, subject: &str| !id.is_empty() && !id.contains(char::is_whitespace) && !subject.trim().is_empty();
         match task {
@@ -217,7 +197,7 @@ impl TaskLists {
                 };
                 let Some(todos) = todos.as_array() else { return Ok(TaskOutcome::Unrecognized) };
                 let rows: Option<Vec<_>> = todos.iter().map(|todo| {
-                    Some((todo["content"].as_str()?, todo_status(todo["status"].as_str()?)?))
+                    Some((todo["content"].as_str()?, status(todo["status"].as_str()?, true)?))
                 }).collect();
                 let Some(rows) = rows else { return Ok(TaskOutcome::Unrecognized) };
                 self.write_todos(w, root, &rows)?;
@@ -231,7 +211,7 @@ impl TaskLists {
                     task["id"].as_str().zip(task["subject"].as_str())
                 };
                 let Some((id, subject)) = created.filter(|(id, subject)| valid_task(id, subject)) else { return Ok(TaskOutcome::Unrecognized) };
-                self.store_task(w, turn, id, subject, TodoState::Pending)?;
+                Self::store_task(w, turn, id, subject.to_owned(), TodoState::Pending, self.tasks.entry(id.to_owned()).or_default())?;
             }
             TaskProjection::List => {
                 let Some(tasks) = listed_tasks(structured, text) else { return Ok(TaskOutcome::Unrecognized) };
@@ -239,15 +219,14 @@ impl TaskLists {
                 if tasks.iter().any(|task| !valid_task(task.id, task.subject) || !listed.insert(task.id)) {
                     return Ok(TaskOutcome::Unrecognized);
                 }
-                let missing: Vec<_> = self.tasks.iter().filter_map(|(id, rows)| {
-                    let row = rows.last()?;
-                    (row.state != TodoState::Cancelled && !listed.contains(id.as_str())).then(|| (id.clone(), row.subject.clone()))
-                }).collect();
-                for (id, subject) in missing {
-                    self.store_task(w, turn, &id, &subject, TodoState::Cancelled)?;
+                for (id, rows) in &mut self.tasks {
+                    if let Some(row) = rows.last() && row.state != TodoState::Cancelled && !listed.contains(id.as_str()) {
+                        Self::store_task(w, turn, id, row.subject.clone(), TodoState::Cancelled, rows)?;
+                    }
                 }
                 for task in tasks {
-                    self.store_task(w, turn, task.id, task.subject, task.state)?;
+                    let rows = self.tasks.entry(task.id.to_owned()).or_default();
+                    Self::store_task(w, turn, task.id, task.subject.to_owned(), task.state, rows)?;
                 }
             }
             TaskProjection::Update(input) => {
@@ -258,15 +237,15 @@ impl TaskLists {
                     fields.as_array().is_some_and(|fields| fields.iter().any(|value| value.as_str() == Some(field))));
                 let subject = input["subject"].as_str().filter(|_| confirmed("subject"));
                 let state = if let Some(change) = structured.get("statusChange") {
-                    let Some(state) = change["to"].as_str().and_then(task_status) else { return Ok(TaskOutcome::Unrecognized) };
+                    let Some(state) = change["to"].as_str().and_then(|s| status(s, false)) else { return Ok(TaskOutcome::Unrecognized) };
                     Some(state)
                 } else {
-                    input["status"].as_str().filter(|_| confirmed("status")).and_then(task_status)
+                    input["status"].as_str().filter(|_| confirmed("status")).and_then(|s| status(s, false))
                 };
-                if let Some(row) = self.tasks.get(id).and_then(|rows| rows.last()).filter(|row| row.state != TodoState::Cancelled)
-                    && (subject.is_some() || state.is_some()) {
-                    let subject = subject.unwrap_or(&row.subject).to_owned();
-                    self.store_task(w, turn, id, &subject, state.unwrap_or(row.state))?;
+                if (subject.is_some() || state.is_some()) && let Some(rows) = self.tasks.get_mut(id)
+                    && let Some(row) = rows.last().filter(|row| row.state != TodoState::Cancelled)
+                {
+                    Self::store_task(w, turn, id, subject.unwrap_or(&row.subject).to_owned(), state.unwrap_or(row.state), rows)?;
                 }
             }
         }
