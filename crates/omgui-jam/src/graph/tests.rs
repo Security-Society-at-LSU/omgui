@@ -41,6 +41,18 @@ fn root_error(text: &str, child: Option<&str>, line: usize, message: &str) {
     location(jams.load("root").unwrap_err(), &file, line, message);
 }
 
+fn round_trip(graph: &Graph) {
+    assert_eq!(parse(&graph.path, &to_toml(graph)).unwrap(), *graph);
+}
+
+fn loaded_agent(jams: &Jams, fields: &str) -> AgentNode {
+    jams.put("agent", &format!("{NODE}{fields}"));
+    let loaded = jams.load("agent").unwrap();
+    round_trip(loaded.top());
+    let NodeKind::Agent(agent) = &loaded.top().nodes[0].kind else { panic!("expected agent") };
+    agent.clone()
+}
+
 fn parse_error(text: &str, line: usize, message: &str) {
     let file = Path::new("example.toml");
     location(parse(file, text).unwrap_err(), file, line, message);
@@ -58,7 +70,7 @@ fn agent_execution_modes_round_trip_and_reject_non_agent_uses() {
         let graph = parse(path, &format!("{NODE}{suffix}")).unwrap();
         let NodeKind::Agent(agent) = &graph.nodes[0].kind else { panic!("expected agent") };
         assert_eq!((agent.execution, agent.independent), (expected, independent));
-        assert_eq!(parse(path, &to_toml(&graph)).unwrap(), graph);
+        round_trip(&graph);
     }
     parse_error(&format!("{NODE}execution = 'unknown'\n"), 5, "execution: expected");
     parse_error(&format!("{NODE}independent = 'true'\n"), 5, "independent: expected a boolean");
@@ -142,13 +154,8 @@ fn canonical_agent_access_levels_load_and_round_trip() {
     let jams = Jams::new();
     for level in AccessLevel::ALL {
         let access = level.as_str();
-        let source = format!("{NODE}access = '{access}'\n");
-        let path = jams.put("agent", &source);
-        let loaded = jams.load("agent").unwrap();
-        let graph = loaded.top();
-        let NodeKind::Agent(agent) = &graph.nodes[0].kind else { panic!("expected agent") };
+        let agent = loaded_agent(&jams, &format!("access = '{access}'"));
         assert_eq!(agent.access.as_deref(), Some(access));
-        assert_eq!(parse(&path, &to_toml(graph)).unwrap(), *graph);
     }
 }
 
@@ -163,7 +170,7 @@ fn agent_cwd_round_trips_and_checks_its_template() {
     let graph = parse(file, &format!("args = {{ issue = 'required' }}\n{NODE}cwd = '.claude/worktrees/{{{{args.issue}}}}'\n")).unwrap();
     let NodeKind::Agent(agent) = &graph.nodes[0].kind else { panic!("expected agent") };
     assert_eq!(agent.cwd.as_deref(), Some(".claude/worktrees/{{args.issue}}"));
-    assert_eq!(parse(file, &to_toml(&graph)).unwrap(), graph);
+    round_trip(&graph);
     parse_error(&format!("{NODE}cwd = 'wt/{{{{args.ghost}}}}'\n"), 5, "unknown argument \"ghost\"");
 }
 
@@ -180,13 +187,9 @@ fn agent_model_selectors_and_effort_round_trip() {
     let mut jams = Jams::new();
     jams.roots.roles = Some(vec!["slow".into()]);
     for selector in ["@slow", "@slow:high", "anthropic/sonnet:high"] {
-        let path = jams.put("agent", &format!("{NODE}model = '{selector}'\neffort = 'high'\n"));
-        let loaded = jams.load("agent").unwrap();
-        let graph = loaded.top();
-        let NodeKind::Agent(agent) = &graph.nodes[0].kind else { panic!("expected agent") };
+        let agent = loaded_agent(&jams, &format!("model = '{selector}'\neffort = 'high'"));
         assert_eq!(agent.model.as_deref(), Some(selector));
         assert_eq!(agent.effort.as_deref(), Some("high"));
-        assert_eq!(parse(&path, &to_toml(graph)).unwrap(), *graph);
     }
 }
 
@@ -362,9 +365,7 @@ items = "list of files changed"
     assert_eq!(loaded.top().nodes[2].outcomes, ["approve", "blocked"]);
     let source = std::fs::read_to_string(&soc).unwrap();
     let raw = parse(&soc, &source).unwrap();
-    for graph in [child, loaded.top(), &raw] {
-        assert_eq!(parse(&graph.path, &to_toml(graph)).unwrap(), *graph);
-    }
+    for graph in [child, loaded.top(), &raw] { round_trip(graph); }
     let inline = load_source(&source, &jams.roots, BTreeMap::new()).unwrap();
     assert_eq!(inline.graph(inline.instance_key(&inline.root, &inline.top().nodes[1]).unwrap()), child);
     assert_eq!(inline.top().nodes, loaded.top().nodes);
@@ -415,32 +416,26 @@ fn layout_ranks_a_diamond_and_ignores_indirect_back_edge() {
 
 #[test]
 fn program_toml_round_trips_both_command_forms() {
-    let text = r#"
-args = { crate = "required" }
-[[node]]
-id = "checks"
-run = ["cargo", "test", "-p", "{{args.crate}}"]
-outcomes = ["pass", "fail"]
-exit = { "0" = "pass", "*" = "fail" }
-timeout_ms = 30000
-[[node]]
-id = "report"
-after = ["checks"]
-run = "printf '%s' \"$JAM_OUT_CHECKS_SUMMARY\""
-"#;
-    let path = Path::new("checks.toml");
-    let graph = parse(path, text).unwrap();
-    assert_eq!(parse(path, &to_toml(&graph)).unwrap(), graph);
+    let text = [
+        "args = { crate = 'required' }\n".into(),
+        source::program("checks", r#"["cargo", "test", "-p", "{{args.crate}}"]"#, &["pass", "fail"])
+            + "exit = { '0' = 'pass', '*' = 'fail' }\ntimeout_ms = 30000\n",
+        source::program("report", r#""printf '%s' \"$JAM_OUT_CHECKS_SUMMARY\"""#, &[]) + "after = ['checks']\n",
+    ].concat();
+    let graph = parse(Path::new("checks.toml"), &text).unwrap();
+    round_trip(&graph);
 }
 
 #[test]
 fn program_checks_flag_the_offending_toml_line() {
-    parse_error("[[node]]\nid = 'test'\nrun = 'echo {{args.secret}}'", 3, "shell commands cannot use templates");
-    parse_error("[[node]]\nid = 'test'\nrun = []", 3, "non-empty program");
-    parse_error("[[node]]\nid = 'test'\nrun = ['echo', '{{args.unknown}}']", 3, "unknown argument");
-    parse_error("[[node]]\nid = 'test'\nrun = ['true']\nagent = 'worker'", 4, "agent cannot be used with run");
-    parse_error("[[node]]\nid = 'test'\nrun = ['true']\noutcomes = ['pass']\n[node.exit]\nunknown = 'pass'", 6, "invalid exit code");
-    parse_error("[[node]]\nid = 'test'\nrun = ['true']\noutcomes = ['pass']\n[node.exit]\n'*' = 'oops'", 6, "unknown outcome");
+    let program = |command| source::program("test", command, &[]);
+    parse_error(&program("'echo {{args.secret}}'"), 3, "shell commands cannot use templates");
+    parse_error(&program("[]"), 3, "non-empty program");
+    parse_error(&program("['echo', '{{args.unknown}}']"), 3, "unknown argument");
+    parse_error(&(program("['true']") + "agent = 'worker'"), 4, "agent cannot be used with run");
+    let exit = source::program("test", "['true']", &["pass"]) + "[node.exit]\n";
+    parse_error(&format!("{exit}unknown = 'pass'"), 6, "invalid exit code");
+    parse_error(&format!("{exit}'*' = 'oops'"), 6, "unknown outcome");
 }
 
 #[test]
@@ -548,7 +543,7 @@ fn node_descriptions_round_trip_and_edit_in_place() {
     std::fs::write(&file, source).unwrap();
     let graph = parse(&file, source).unwrap();
     assert_eq!((graph.nodes[0].description.as_deref(), graph.nodes[1].description.as_deref()), (None, Some("old")));
-    assert_eq!(parse(&file, &to_toml(&graph)).unwrap(), graph);
+    round_trip(&graph);
 
     set_description(&file, "a", "Plans the fix.\nRead-only.").unwrap();
     set_description(&file, "b", "  ").unwrap();

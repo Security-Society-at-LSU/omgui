@@ -65,14 +65,13 @@ impl Run {
             self.ended = None;
             self.failure = None;
         }
-        actions.extend(self.pump());
-        Ok(actions)
+        Ok(self.pump(actions))
     }
 
     fn remap_scope(&mut self, scope: usize, name: PathBuf, previous: &Loaded, groups: Vec<usize>, by: &str) {
         let old = previous.graph(&self.scopes[scope].graph);
         let new = self.loaded.graph(&name);
-        let ids: HashMap<_, _> = new.nodes.iter().enumerate().map(|(i, node)| (node.id.as_str(), i)).collect();
+        let ids = new.node_indices();
         let map: Vec<_> = old.nodes.iter().map(|node| ids.get(node.id.as_str()).copied()).collect();
         let state = &mut self.scopes[scope];
         let mut progress = vec![Progress {
@@ -85,23 +84,21 @@ impl Run {
         state.graph = name;
 
         for id in groups {
-            let group = &self.groups[id];
+            let group = &mut self.groups[id];
             if let Some(index) = group.node {
                 let mapped = map[index];
                 let outcomes = &old.nodes[index].outcomes;
-                let snapshot = if group.remaining == 0 && group.outcome.is_none() {
-                    self.group_outcome(group, outcomes)
-                } else { None };
-                let group = &mut self.groups[id];
+                if group.remaining == 0 && group.outcome.is_none() {
+                    group.outcome = group.row_outcome(&self.nodes, outcomes);
+                }
                 group.node = mapped;
-                if snapshot.is_some() { group.outcome = snapshot; }
                 if let Some(node) = mapped && group.remaining > 0 && !group.rows.is_empty()
                     && group.outcomes.is_none() && *outcomes != new.nodes[node].outcomes
                 {
                     group.outcomes = Some(outcomes.clone());
                 }
             } else if let Some(&row) = group.rows.first() && let Some(&node) = ids.get(self.nodes[row].node.as_str()) {
-                let progress = &mut self.scopes[scope].progress[node];
+                let progress = &mut state.progress[node];
                 progress.visit = progress.visit.max(group.visit);
             }
         }
@@ -109,30 +106,28 @@ impl Run {
         let mut old_edges: HashMap<_, VecDeque<_>> = HashMap::new();
         for (i, edge) in old.edges.iter().enumerate() { old_edges.entry(edge_key(edge)).or_default().push_back(i); }
         let mut edge_map = vec![None; old.edges.len()];
-        let old_visits = std::mem::take(&mut self.scopes[scope].edge_visits);
-        let mut visits = vec![0; new.edges.len()];
-        let mut seed = Vec::new();
+        let old_visits = std::mem::replace(&mut state.edge_visits, vec![0; new.edges.len()]);
+        let old_triggers = std::mem::take(&mut state.triggers);
         for (index, edge) in new.edges.iter().enumerate() {
             if let Some(old) = old_edges.get_mut(&edge_key(edge)).and_then(VecDeque::pop_front) {
                 edge_map[old] = Some(index);
-                visits[index] = old_visits[old];
+                state.edge_visits[index] = old_visits[old];
             } else {
                 let (Some(&from), Some(&to)) = (ids.get(edge.from.as_str()), ids.get(edge.to.as_str())) else { continue };
-                let state = &self.scopes[scope];
                 if state.progress[to].latest.is_none() && state.progress[from].unfinished == 0
                     && state.progress[from].latest.is_some_and(|id| self.groups[id].outcome.as_deref() == Some(&edge.on))
                 {
-                    seed.push(index);
+                    state.trigger(index, edge.max_visits);
                 }
             }
         }
-        let state = &mut self.scopes[scope];
-        state.edge_visits = visits;
-        state.triggers = std::mem::take(&mut state.triggers).into_iter().filter_map(|trigger| match trigger {
-            Trigger::Edge { edge } => edge_map[edge].map(|edge| Trigger::Edge { edge }),
-            Trigger::LegacyTarget(node) => map[node].filter(|&to| new.edges.iter().any(|edge| edge.to == new.nodes[to].id)).map(Trigger::LegacyTarget),
-        }).collect();
-        for edge in seed { self.trigger(scope, edge); }
+        for trigger in old_triggers.into_iter().rev() {
+            let mapped = match trigger {
+                Trigger::Edge { edge } => edge_map[edge].map(|edge| Trigger::Edge { edge }),
+                Trigger::LegacyTarget(node) => map[node].filter(|&to| new.edges.iter().any(|edge| edge.to == new.nodes[to].id)).map(Trigger::LegacyTarget),
+            };
+            if let Some(trigger) = mapped { state.triggers.push_front(trigger); }
+        }
     }
 }
 

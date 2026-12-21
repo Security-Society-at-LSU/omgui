@@ -14,7 +14,7 @@ pub enum ArgReq {
     Optional,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Graph {
     pub name: String,
     pub description: String,
@@ -56,6 +56,10 @@ impl Graph {
     pub fn folder(&self) -> Option<&Path> {
         folder_at(&self.path)
     }
+
+    pub(crate) fn node_indices(&self) -> HashMap<&str, usize> {
+        self.nodes.iter().enumerate().map(|(i, node)| (node.id.as_str(), i)).collect()
+    }
 }
 
 fn folder_at(path: &Path) -> Option<&Path> {
@@ -80,6 +84,13 @@ pub struct Node {
     pub description: Option<String>,
 }
 
+impl Node {
+    pub(crate) fn prerequisites(&self) -> impl Iterator<Item = (&str, bool)> {
+        let source = self.for_each.as_deref().and_then(|value| value.strip_suffix(".items"));
+        self.after.iter().map(|id| (id.as_str(), false)).chain(source.map(|id| (id, true)))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum NodeKind {
     Agent(AgentNode),
@@ -100,7 +111,7 @@ impl Execution {
     pub(crate) fn legacy() -> Self { Self::Session }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentNode {
     pub agent: Option<String>,
     pub prompt: String,
@@ -203,8 +214,8 @@ impl LoadError {
         self
     }
 
-    fn at_edge(mut self, from: &str, on: &str, to: &str) -> Self {
-        self.edge = Some((from.into(), on.into(), to.into()));
+    fn at_edge(mut self, edge: &Edge) -> Self {
+        self.edge = Some((edge.from.clone(), edge.on.clone(), edge.to.clone()));
         self
     }
 }
@@ -400,7 +411,7 @@ pub fn to_toml(graph: &Graph) -> String {
 }
 
 pub fn layout(graph: &Graph) -> BTreeMap<String, (f32, f32)> {
-    let ids: HashMap<_, _> = graph.nodes.iter().enumerate().map(|(i, n)| (n.id.as_str(), i)).collect();
+    let ids = graph.node_indices();
     let mut links = vec![Vec::new(); graph.nodes.len()];
     let mut incoming = vec![0; links.len()];
     let mut add = |links: &mut [Vec<usize>], from: usize, to: usize| {
@@ -418,16 +429,15 @@ pub fn layout(graph: &Graph) -> BTreeMap<String, (f32, f32)> {
     }
     let mut seen = vec![false; links.len()];
     let mut stack = Vec::new();
-    for (from, to, _) in edges.filter(|&(_, _, bounded)| bounded) {
+    'bounded: for (from, to, _) in edges.filter(|&(_, _, bounded)| bounded) {
         seen.fill(false);
+        stack.clear();
         stack.push(to);
         while let Some(node) = stack.pop() {
-            if node == from { seen[from] = true; break }
+            if node == from { continue 'bounded }
             if !std::mem::replace(&mut seen[node], true) { stack.extend(&links[node]); }
         }
-        let cycle = seen[from];
-        stack.clear();
-        if !cycle { add(&mut links, from, to); }
+        add(&mut links, from, to);
     }
     let mut ranks = vec![0; links.len()];
     let mut next: Vec<_> = (0..links.len()).filter(|&i| incoming[i] == 0).collect();
@@ -531,6 +541,14 @@ impl<'a, 'text> Table<'a, 'text> {
         self.source.error(self.offset(key), message)
     }
 
+    fn reject(self, keys: &[&str], message: &str, errors: &mut Vec<LoadError>) {
+        for key in keys {
+            if let Some(offset) = self.key_offset(key) {
+                errors.push(self.source.error(offset, format!("{key} {message}")));
+            }
+        }
+    }
+
     fn read<T>(self, key: &str, parse: impl FnOnce(&DeValue<'text>) -> Field<T>) -> ParseResult<Option<T>> {
         self.body.get(key).map(|value| parse(value.get_ref())
             .map_err(|expected| Box::new(self.error(key, format!("{key}: expected {expected}"))))).transpose()
@@ -545,11 +563,7 @@ impl<'a, 'text> Table<'a, 'text> {
     }
 
     fn args(self) -> ParseResult<BTreeMap<String, ArgReq>> {
-        self.read("args", |value| fields(value, |arg| match arg.as_str() {
-            Some("required") => Ok(ArgReq::Required),
-            Some("optional") => Ok(ArgReq::Optional),
-            _ => Err(r#""required" or "optional""#),
-        })).map(Option::unwrap_or_default)
+        self.read("args", |value| fields(value, |arg| choice(arg, r#""required" or "optional""#))).map(Option::unwrap_or_default)
     }
 
     fn rows(self, key: &str) -> ParseResult<Vec<Self>> {
@@ -560,6 +574,11 @@ impl<'a, 'text> Table<'a, 'text> {
 }
 
 type Field<T> = Result<T, &'static str>;
+
+fn choice<T: serde::de::DeserializeOwned>(value: &DeValue<'_>, expected: &'static str) -> Field<T> {
+    let name = value.as_str().ok_or(expected)?;
+    T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name)).map_err(|_| expected)
+}
 
 fn string(value: &DeValue<'_>) -> Field<String> {
     value.as_str().map(str::to_owned).ok_or("a string")
@@ -651,9 +670,7 @@ fn parse_node(table: Table<'_, '_>, id: &str, roles: Option<&[String]>, errors: 
     let kind = match table.body.get("run") {
         Some(command) => parse_program(table, command, &outcomes, errors)?,
         None => {
-            for key in ["exit", "timeout_ms"] {
-                if table.key_offset(key).is_some() { errors.push(table.error(key, format!("{key} requires run"))); }
-            }
+            table.reject(&["exit", "timeout_ms"], "requires run", errors);
             parse_non_program(table, roles, errors)?
         }
     };
@@ -663,9 +680,8 @@ fn parse_node(table: Table<'_, '_>, id: &str, roles: Option<&[String]>, errors: 
 }
 
 fn parse_program(table: Table<'_, '_>, command: &Spanned<DeValue<'_>>, outcomes: &[String], errors: &mut Vec<LoadError>) -> ParseResult<NodeKind> {
-    for key in ["agent", "prompt", "graph", "args", "harness", "model", "access", "isolation", "cwd", "execution", "independent"] {
-        if table.key_offset(key).is_some() { errors.push(table.error(key, format!("{key} cannot be used with run"))); }
-    }
+    table.reject(&["agent", "prompt", "graph", "args", "harness", "model", "access", "isolation", "cwd", "execution", "independent"],
+        "cannot be used with run", errors);
     let (argv, shell) = if let Some(shell) = command.get_ref().as_str() {
         if shell.trim().is_empty() { errors.push(table.error("run", "shell command must not be empty")); }
         if shell.contains("{{") { errors.push(table.error("run", "shell commands cannot use templates; use JAM_* environment variables or argv")); }
@@ -731,23 +747,13 @@ fn parse_non_program(table: Table<'_, '_>, roles: Option<&[String]>, errors: &mu
             if let Some(effort) = effort.as_deref().filter(|effort| *effort == "inherit" || !THINKING_LEVELS.contains(effort)) {
                 errors.push(table.error("effort", format!("unknown effort {effort:?}")));
             }
-            let execution = table.read("execution", |value| match value.as_str() {
-                Some("auto") => Ok(Execution::Auto),
-                Some("native") => Ok(Execution::Native),
-                Some("session") => Ok(Execution::Session),
-                _ => Err(r#""auto", "native", or "session""#),
-            })?.unwrap_or_default();
+            let execution = table.read("execution", |value| choice(value, r#""auto", "native", or "session""#))?.unwrap_or_default();
             let independent = table.read("independent", |value| value.as_bool().ok_or("a boolean"))?.unwrap_or_default();
             NodeKind::Agent(AgentNode { agent: table.string("agent")?, prompt, harness, execution, independent, model, effort, access, isolation, cwd })
         }
         (None, Some(graph)) => {
             if !valid_name(&graph) { return Err(Box::new(table.error("graph", format!("invalid graph name {graph:?}")))); }
-            if cwd.is_some() { errors.push(table.error("cwd", "cwd cannot be used with graph; set it on the child graph's agent nodes")); }
-            for key in ["execution", "independent"] {
-                if table.key_offset(key).is_some() {
-                    errors.push(table.error(key, format!("{key} cannot be used with graph; set it on the child graph's agent nodes")));
-                }
-            }
+            table.reject(&["cwd", "execution", "independent"], "cannot be used with graph; set it on the child graph's agent nodes", errors);
             NodeKind::Graph { graph, args: table.read("args", |value| fields(value, string))?.unwrap_or_default() }
         }
         _ => return Err(Box::new(table.source.error(table.offset, "a node must specify exactly one of prompt or graph (or run for a program)"))),
@@ -771,9 +777,8 @@ fn validate(graph: &Graph, nodes: &[Table<'_, '_>], edges: &[Table<'_, '_>], err
 
     let mut links = vec![Vec::new(); nodes.len()];
     for (i, (node, &table)) in graph.nodes.iter().zip(nodes).enumerate() {
-        for (key, from) in node.after.iter().map(|id| ("after", id.as_str())).chain(
-            node.for_each.as_deref().and_then(|value| value.strip_suffix(".items")).map(|id| ("for_each", id)),
-        ) {
+        for (from, fanout) in node.prerequisites() {
+            let key = if fanout { "for_each" } else { "after" };
             if let Some(&from) = ids.get(from) {
                 links[from].push(Link { to: i, offset: table.offset(key), edge: None });
             } else {
@@ -809,7 +814,7 @@ fn validate(graph: &Graph, nodes: &[Table<'_, '_>], edges: &[Table<'_, '_>], err
         let to = ids.get(edge.to.as_str()).copied();
         for (id, key, index) in [(&edge.from, "from", from), (&edge.to, "to", to)] {
             if index.is_none() {
-                errors.push(table.error(key, format!("unknown node {id:?} in edge {key}")).at_edge(&edge.from, &edge.on, &edge.to));
+                errors.push(table.error(key, format!("unknown node {id:?} in edge {key}")).at_edge(edge));
             }
         }
         if let Some(from) = from {
@@ -819,7 +824,7 @@ fn validate(graph: &Graph, nodes: &[Table<'_, '_>], edges: &[Table<'_, '_>], err
                 && !(matches!(node.kind, NodeKind::Program(_)) && matches!(edge.on.as_str(), "failed" | "denied"))
             {
                 errors.push(table.error("on", format!("unknown outcome {:?} on node {:?}", edge.on, edge.from))
-                    .at_edge(&edge.from, &edge.on, &edge.to));
+                    .at_edge(edge));
             }
             if let Some(to) = to.filter(|_| edge.max_visits.is_none()) {
                 links[from].push(Link { to, offset: table.offset, edge: Some(index) });
@@ -854,30 +859,27 @@ fn check_template(
 fn check_cycles(graph: &Graph, links: &[Vec<Link>], source: &Source<'_>, errors: &mut Vec<LoadError>) {
     enum Mark { New, Visiting(usize), Done }
     let mut marks: Vec<_> = links.iter().map(|_| Mark::New).collect();
-    let mut stack: Vec<(usize, usize, Option<Link>)> = Vec::new();
+    let mut stack = Vec::new();
     for root in 0..links.len() {
         if !matches!(marks[root], Mark::New) { continue; }
         marks[root] = Mark::Visiting(0);
-        stack.push((root, 0, None));
+        stack.push((root, links[root].iter(), None));
         while let Some((node, next, _)) = stack.last_mut() {
-            let Some(&link) = links[*node].get(*next) else {
+            let Some(&link) = next.next() else {
                 marks[*node] = Mark::Done;
                 stack.pop();
                 continue;
             };
-            *next += 1;
+            let edge = link.edge.map(|index| (index, link.offset));
             match marks[link.to] {
                 Mark::New => {
                     marks[link.to] = Mark::Visiting(stack.len());
-                    stack.push((link.to, 0, Some(link)));
+                    stack.push((link.to, links[link.to].iter(), edge));
                 }
                 Mark::Visiting(start) => {
-                    let edge = link.edge.is_some().then_some(link).or_else(|| {
-                        stack[start + 1..].iter().rev().filter_map(|entry| entry.2).find(|link| link.edge.is_some())
-                    });
-                    let error = if let Some(link) = edge {
-                        let edge = &graph.edges[link.edge.unwrap()];
-                        source.error(link.offset, "cycle edge requires max_visits").at_edge(&edge.from, &edge.on, &edge.to)
+                    let edge = edge.or_else(|| stack[start + 1..].iter().rev().find_map(|entry| entry.2));
+                    let error = if let Some((index, offset)) = edge {
+                        source.error(offset, "cycle edge requires max_visits").at_edge(&graph.edges[index])
                     } else {
                         source.error(link.offset, "cyclic node prerequisites").at_node(&graph.nodes[link.to].id)
                     };
@@ -1025,7 +1027,7 @@ impl Loader<'_> {
         for &(line, edge) in edges {
             if !interface.outcomes.contains(&edge.on) {
                 self.errors.push(load_error(path, line, format!("edge outcome {:?} is not in graph {graph:?}'s interface", edge.on))
-                    .at_edge(&edge.from, &edge.on, &edge.to));
+                    .at_edge(edge));
             }
         }
     }

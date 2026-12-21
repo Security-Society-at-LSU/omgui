@@ -29,7 +29,7 @@ impl Run {
         node.waiting = None;
         self.count_live(scope, false);
         self.log(Some(row), format!("{path} faulted: {detail}"));
-        let mut actions = self.pump();
+        let mut actions = self.pump(Vec::new());
         actions.push(Action::Incident { id });
         actions
     }
@@ -63,7 +63,7 @@ impl Run {
                 }
                 self.count_live(scope, true);
                 self.incidents[index].resolution = Some(Resolution::Retried { by: by.into(), at });
-                Ok(self.pump())
+                Ok(self.pump(Vec::new()))
             }
             Resolve::Skip { outcome } => {
                 if outcome == "failed" || !self.row_outcomes(row).contains(&outcome) {
