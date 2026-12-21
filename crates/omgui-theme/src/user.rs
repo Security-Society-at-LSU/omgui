@@ -5,7 +5,7 @@ use omgui_settings_api::theme::{ThemeRef, valid_slug};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
-use omgui_util_api::error::{Context, Errc, Result, fail};
+use omgui_util_api::error::{Context, Errc, OrCode, Result, fail};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::SystemTime;
@@ -140,11 +140,9 @@ fn local_is_file(path: &Path) -> bool { local_metadata(path).is_ok_and(|m| m.is_
 fn local_is_dir(path: &Path) -> bool { local_metadata(path).is_ok_and(|m| m.is_dir()) }
 
 pub fn local_paths(dir: &Path, limit: usize) -> io::Result<Vec<PathBuf>> {
-    match local_metadata(dir) {
-        Ok(meta) if meta.is_dir() => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-        Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "expected a theme folder")),
+    let Some(meta) = omgui_fs::optional(local_metadata(dir))? else { return Ok(Vec::new()) };
+    if !meta.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected a theme folder"));
     }
     let mut paths = fs::read_dir(dir)?.take(limit + 1)
         .map(|entry| entry.map(|e| e.path())).collect::<io::Result<Vec<_>>>()?;
@@ -285,7 +283,7 @@ fn write_theme(dir: &Path, id: &str, name: &str, set: &TokenSet, mut table: toml
     if !table.contains_key("extends") {
         table.insert("base".into(), toml::Value::String(set.variant.as_str().to_owned()));
     }
-    let text = toml::to_string(&table).map_err(|e| omgui_util_api::error::err(Errc::Parse, e.to_string()))?;
+    let text = toml::to_string(&table).or_code(Errc::Parse)?;
     Errc::InvalidArgument.reject_if(text.len() as u64 > MAX_THEME_BYTES, "saved theme is too large")?;
     fs::create_dir_all(dir)?;
     Errc::InvalidArgument.reject_if(!local_is_dir(dir), "unsafe themes directory")?;
@@ -339,7 +337,7 @@ pub struct SaveOptions {
 
 impl ThemeCatalog {
     pub fn save_as_theme(&self, dir: &Path, name: &str, current: &Appearance, variant: Variant, include_sizing: bool, extend: bool) -> Result<(String, Appearance)> {
-        let id = slug_free(dir, slugify(name));
+        let id = slug_free(dir, name);
         let options = SaveOptions { variant, include_sizing, extend };
         self.save_as_theme_named(dir, &id, name, current, options).map(|appearance| (id, appearance))
     }
@@ -401,7 +399,7 @@ impl ThemeCatalog {
 }
 
 pub fn export_theme(dir: &Path, name: &str, set: &TokenSet) -> Result<String> {
-    let id = slug_free(dir, slugify(name));
+    let id = slug_free(dir, name);
     export_theme_named(dir, &id, name, set).map(|()| id)
 }
 
@@ -431,29 +429,7 @@ pub fn delete_theme(dir: &Path, id: &str) -> Result<()> {
     } else {
         return Ok(());
     };
-    match result {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
-    }
-}
-
-fn slugify(name: &str) -> String {
-    let mut slug = String::new();
-    let mut dashed = false;
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            dashed = false;
-        } else if !dashed {
-            slug.push('-');
-            dashed = true;
-        }
-        if slug.len() >= 100 { break; }
-    }
-    let slug = slug.trim_matches('-');
-    if slug.is_empty() { "theme".to_owned() }
-    else if valid_id(slug) { slug.to_owned() }
-    else { format!("{slug}-theme") }
+    omgui_fs::optional(result).map(|_| ()).map_err(Into::into)
 }
 
 fn taken(dir: &Path, id: &str) -> bool {
@@ -461,11 +437,21 @@ fn taken(dir: &Path, id: &str) -> bool {
         || [dir.join(format!("{id}.toml")), dir.join(id)].iter().any(|p| fs::symlink_metadata(p).is_ok())
 }
 
-fn slug_free(dir: &Path, slug: String) -> String {
-    if !taken(dir, &slug) { return slug }
-    for n in 2.. {
-        let candidate = format!("{slug}-{n}");
-        if !taken(dir, &candidate) { return candidate }
+fn slug_free(dir: &Path, name: &str) -> String {
+    let mut slug = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+        if slug.len() >= 100 { break; }
     }
-    unreachable!()
+    let slug = match slug.trim_matches('-') {
+        "" => "theme".to_owned(),
+        s if valid_id(s) => s.to_owned(),
+        s => format!("{s}-theme"),
+    };
+    if !taken(dir, &slug) { return slug }
+    (2..).map(|n| format!("{slug}-{n}")).find(|id| !taken(dir, id)).expect("available theme id")
 }

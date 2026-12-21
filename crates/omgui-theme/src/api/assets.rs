@@ -195,13 +195,13 @@ fn fonts(set: &TokenSet, profile_fonts: Option<&Path>, wire: &mut WireTokens, as
             let variable = face.variation_axes().into_iter().find(|axis| axis.tag == Tag::from_bytes(b"wght"));
             let weight = variable.map_or_else(|| face.weight().to_number().to_string(), |axis| format!("{} {}", axis.min_value.clamp(1.0, 1000.0), axis.max_value.clamp(1.0, 1000.0)));
             let style = if face.is_oblique() { "oblique" } else if face.is_italic() { "italic" } else { "normal" };
-            let stretch = crate::wire::CSS_STRETCHES[usize::from(face.width().to_number().clamp(1, 9) - 1)];
+            let stretch = crate::wire::css_stretch(face.width());
             loaded.insert(name.to_lowercase());
             assets.items.push(Asset { kind: "font", name, url, weight: Some(weight), style: Some(style), stretch: Some(stretch) });
         }
     }
     let mut missing = HashSet::new();
-    for (role, actual) in TextRole::ALL.iter().map(|&r| (r.as_str(), r)).chain([("ui", TextRole::Body)]) {
+    for (role, actual) in crate::wire::font_roles() {
         let Some(name) = crate::font_name(set.font(actual)) else { continue };
         if name.eq_ignore_ascii_case("Figtree") { continue; }
         let normalized = name.to_lowercase();

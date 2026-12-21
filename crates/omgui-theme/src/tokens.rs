@@ -445,9 +445,7 @@ impl TokenSet {
         mut declared: impl FnMut(&Self, &str),
     ) -> Vec<Error> {
         let mut errors = Vec::new();
-        let mut ui = FontPatch::default();
-        let mut fonts = [FontPatch::default(); TextRole::COUNT];
-        let mut font_keys = Vec::new();
+        let mut fonts = Vec::new();
         let mut scales = Vec::new();
         let mut aliases = Vec::new();
         let mut settings = Vec::new();
@@ -458,8 +456,8 @@ impl TokenSet {
             let bad = || err(Errc::InvalidArgument, format!("bad value for `{key}`: {value}"));
             let path = key.split_once('.').map_or((key.as_str(), None), |(head, rest)| (head, Some(rest)));
             match path {
-                ("font", Some(path)) => match font_entry(&mut ui, &mut fonts, &key, path, value) {
-                    Ok(()) => font_keys.push(key),
+                ("font", Some(path)) => match font_entry(&key, path, value) {
+                    Ok((role, edit)) => fonts.push((key, role, edit)),
                     Err(e) => errors.push(e),
                 },
                 ("scale", Some(_)) => match numeric(value) {
@@ -484,15 +482,17 @@ impl TokenSet {
                 Err(e) => errors.push(e),
             }
         }
-        if !font_keys.is_empty() {
-            for &role in TextRole::ALL {
-                let font = &mut self.text[role as usize].1;
-                if role != TextRole::Mono { ui.apply(font, false); }
-                fonts[role as usize].apply(font, role == TextRole::Mono);
+        fonts.sort_by_key(|(_, role, _)| role.is_some());
+        for (_, target, edit) in &fonts {
+            if let Some(role) = *target {
+                edit.apply(&mut self.text[role as usize].1, role);
+            } else {
+                for &role in TextRole::ALL.iter().filter(|&&role| role != TextRole::Mono) {
+                    edit.apply(&mut self.text[role as usize].1, role);
+                }
             }
         }
-        font_keys.sort_by_key(|key| !(key.as_str() == "font.ui" || key.starts_with("font.ui.")));
-        for key in font_keys { declared(self, &key); }
+        for (key, ..) in fonts { declared(self, &key); }
         for (k, value) in scales {
             if !(0.5..=3.0).contains(&value) {
                 errors.push(err(Errc::InvalidArgument, format!("`{k}` must be within [0.5, 3.0]")));
@@ -862,50 +862,48 @@ pub fn export_font(f: &Font) -> toml::Value {
     toml::Value::Table(t)
 }
 
-#[derive(Clone, Copy, Default)]
-struct FontPatch<'a> {
-    family: Option<&'a str>,
-    weight: Option<Weight>,
-    style: Option<FontStyle>,
-    stretch: Option<Stretch>,
+#[derive(Clone, Copy)]
+enum FontEdit<'a> {
+    Family(&'a str),
+    Weight(Weight),
+    Style(FontStyle),
+    Stretch(Stretch),
 }
 
-impl FontPatch<'_> {
-    fn apply(&self, font: &mut Font, mono: bool) {
-        if let Some(fam) = self.family {
-            font.family = match fam {
-                "default" if mono => Family::Monospace,
-                "default" => super::DEFAULT_FONT.family,
-                name => Family::Name(name.to_owned().into()),
-            };
+impl FontEdit<'_> {
+    fn apply(self, font: &mut Font, role: TextRole) {
+        match self {
+            Self::Family("default") if role == TextRole::Mono => font.family = Family::Monospace,
+            Self::Family("default") => font.family = super::DEFAULT_FONT.family,
+            Self::Family(name) => font.family = Family::Name(name.to_owned().into()),
+            Self::Weight(w) => font.weight = w,
+            Self::Style(s) => font.style = s,
+            Self::Stretch(s) => font.stretch = s,
         }
-        if let Some(w) = self.weight { font.weight = w; }
-        if let Some(s) = self.style { font.style = s; }
-        if let Some(s) = self.stretch { font.stretch = s; }
     }
 }
 
-fn font_entry<'a>(ui: &mut FontPatch<'a>, fonts: &mut [FontPatch<'a>; TextRole::COUNT], key: &str, path: &str, v: &'a toml::Value) -> Result<(), Error> {
+fn font_entry<'a>(key: &str, path: &str, v: &'a toml::Value) -> Result<(Option<TextRole>, FontEdit<'a>), Error> {
     let bad = |why: &str| bad_value(key, why);
     let unknown = || unknown_key(key);
     let (role, field) = path.split_once('.').unwrap_or((path, "family"));
     let text = || v.as_str().ok_or_else(|| bad("expected a string"));
-    let patch = if role == "ui" { ui } else { &mut fonts[TextRole::parse(role).ok_or_else(unknown)? as usize] };
-    match field {
+    let target = if role == "ui" { None } else { Some(TextRole::parse(role).ok_or_else(unknown)?) };
+    let edit = match field {
         "family" => {
             let name = text()?;
             if !super::valid_name(name) {
                 return Err(bad("expected a nonempty font family name of at most 256 bytes"));
             }
-            patch.family = Some(name);
+            FontEdit::Family(name)
         }
-        "weight" => patch.weight = Some(parse_weight(v)
+        "weight" => FontEdit::Weight(parse_weight(v)
             .ok_or_else(|| bad("expected thin, extralight, light, normal, medium, semibold, bold, extrabold, black or 100-900"))?),
-        "style" => patch.style = Some(font_value(text()?, &STYLES).ok_or_else(|| bad("expected normal, italic or oblique"))?),
-        "stretch" => patch.stretch = Some(font_value(text()?, &STRETCHES).ok_or_else(|| bad("expected a stretch such as condensed, normal or expanded"))?),
+        "style" => FontEdit::Style(font_value(text()?, &STYLES).ok_or_else(|| bad("expected normal, italic or oblique"))?),
+        "stretch" => FontEdit::Stretch(font_value(text()?, &STRETCHES).ok_or_else(|| bad("expected a stretch such as condensed, normal or expanded"))?),
         _ => return Err(unknown()),
-    }
-    Ok(())
+    };
+    Ok((target, edit))
 }
 
 const WEIGHTS: [(Weight, &str); 9] = [

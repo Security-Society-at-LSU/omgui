@@ -42,7 +42,7 @@ pub fn resolve(catalog: &ThemeCatalog, appearance: &Appearance, preferred: Varia
             let source = if origin == role { None } else { declared.get(&format!("color.{origin}")) };
             add(key, hex_string(set.color(role)), source.copied());
         }
-        for (name, role) in TextRole::ALL.iter().map(|&r| (r.as_str(), r)).chain([("ui", TextRole::Body)]) {
+        for (name, role) in font_roles() {
             let f = set.font(role);
             let family = font_name(f).unwrap_or(if role == TextRole::Mono { "monospace" } else { "sans-serif" });
             let family_key = format!("font.{name}.family");
@@ -50,7 +50,7 @@ pub fn resolve(catalog: &ThemeCatalog, appearance: &Appearance, preferred: Varia
             add(family_key, family.to_owned(), None);
             add(format!("font.{name}.weight"), ((f.weight as u16 + 1) * 100).to_string(), None);
             add(format!("font.{name}.style"), STYLES[f.style as usize].1.to_owned(), None);
-            add(format!("font.{name}.stretch"), CSS_STRETCHES[f.stretch as usize].to_owned(), None);
+            add(format!("font.{name}.stretch"), css_stretch(f.stretch).to_owned(), None);
         }
         set.settings(|section, name, value| {
             use crate::tokens::Setting::*;
@@ -79,7 +79,15 @@ pub fn resolve(catalog: &ThemeCatalog, appearance: &Appearance, preferred: Varia
     (set, WireTokens { values, overrides, sources, recipes }, errors)
 }
 
-pub(super) const CSS_STRETCHES: [&str; 9] = [
+pub(super) fn font_roles() -> impl Iterator<Item = (&'static str, TextRole)> {
+    TextRole::ALL.iter().map(|&r| (r.as_str(), r)).chain([("ui", TextRole::Body)])
+}
+
+pub(super) fn css_stretch(stretch: crate::model::font::Stretch) -> &'static str {
+    CSS_STRETCHES[usize::from(stretch.to_number() - 1)]
+}
+
+const CSS_STRETCHES: [&str; 9] = [
     "ultra-condensed", "extra-condensed", "condensed", "semi-condensed", "normal",
     "semi-expanded", "expanded", "extra-expanded", "ultra-expanded",
 ];

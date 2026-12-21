@@ -5,7 +5,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use omgui_util_api::error::{Context, Errc, Result, fail};
+use omgui_util_api::error::{Context, Errc, OrCode, Result, fail};
 use crate::Appearance;
 use crate::user::{builtin, valid_id};
 use omgui_settings_api::theme::{ColorScheme, DEFAULT_PROFILE, ThemeCodec, ThemeConfig, ThemeRef};
@@ -116,8 +116,7 @@ impl<'a, C: ThemeCodec<toml::Table>> ProfileSource<'a, C> {
 }
 
 fn parse_document(bytes: &[u8]) -> Result<DocumentMut> {
-    std::str::from_utf8(bytes).map_err(|e| omgui_util_api::error::err(Errc::Parse, e.to_string()))?
-        .parse::<DocumentMut>().map_err(|e| omgui_util_api::error::err(Errc::Parse, e.to_string()))
+    std::str::from_utf8(bytes).or_code(Errc::Parse)?.parse().or_code(Errc::Parse)
 }
 
 fn write_document(path: &Path, original: Option<&[u8]>, doc: DocumentMut) -> io::Result<()> {
@@ -148,8 +147,8 @@ fn clear_legacy_color_scheme(path: &Path, original: &[u8]) -> Result<()> {
 
 fn optional_dir(path: &Path) -> io::Result<bool> {
     match omgui_fs::optional(local_metadata(path))? {
-        None => Ok(false),
         Some(meta) if meta.is_dir() => Ok(true),
+        None => Ok(false),
         Some(_) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} isn't a directory", path.display()))),
     }
 }

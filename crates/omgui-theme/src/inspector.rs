@@ -1,19 +1,13 @@
-use super::{Interaction, Paint, StyleKey, ThemeCatalog, TokenSet, UserTheme, builtin_tokens};
+use super::{Interaction, Paint, StyleKey, ThemeCatalog, TokenSet, builtin_tokens};
 use crate::recipe::{FIELDS, Value};
 use std::collections::HashMap;
 use crate::Appearance;
 use std::fmt::Write;
-#[cfg(test)]
-use super::{ColorRole, Variant, hex_string};
 
 pub struct Field {
     pub name: &'static str,
     pub value: String,
     pub source: String,
-}
-
-pub fn inspect(catalog: &ThemeCatalog, set: &TokenSet, appearance: &Appearance, key: StyleKey, state: Interaction) -> Vec<Field> {
-    inspect_layers(set, &catalog.theme_chain(appearance.theme.as_str()), &appearance.overrides, key, state)
 }
 
 struct Dependencies<'a> {
@@ -38,7 +32,8 @@ impl Dependencies<'_> {
     }
 }
 
-fn inspect_layers(set: &TokenSet, chain: &[&UserTheme], overrides: &toml::Table, key: StyleKey, state: Interaction) -> Vec<Field> {
+pub fn inspect(catalog: &ThemeCatalog, set: &TokenSet, appearance: &Appearance, key: StyleKey, state: Interaction) -> Vec<Field> {
+    let chain = catalog.theme_chain(appearance.theme.as_str());
     let layers: Vec<_> = chain.iter().enumerate().map(|(i, theme)| {
         let kind = if i + 1 == chain.len() { "Active" } else { "Parent" };
         let mut source = format!("{kind} theme: {}", theme.name);
@@ -47,7 +42,7 @@ fn inspect_layers(set: &TokenSet, chain: &[&UserTheme], overrides: &toml::Table,
     }).collect();
     let mut deps = Dependencies { builtin: format!("Built-in ({})", set.variant), declared: HashMap::new(), scratch: None };
     let themes = layers.iter().map(|(table, label)| (*table, label.as_str()));
-    for (table, layer) in themes.chain([(overrides, "Profile override")]) {
+    for (table, layer) in themes.chain([(&appearance.overrides, "Profile override")]) {
         let mut relevant = table.iter().filter(|(key, _)| {
             matches!(key.split('.').next(), Some("style" | "color" | "radius" | "alpha" | "scale"))
         }).peekable();
