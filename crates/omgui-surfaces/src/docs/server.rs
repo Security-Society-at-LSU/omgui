@@ -128,12 +128,6 @@ impl DocSurface {
 }
 
 fn source_answer(format: Format, bytes: &[u8], part: Option<String>, page: Option<usize>) -> Result<Value> {
-    #[derive(Serialize)]
-    struct Listed {
-        name: String,
-        language: &'static str,
-        page: Option<usize>,
-    }
     if !source::has_source(format) {
         return Err(request(format!("{format} files have no source")));
     }
@@ -141,13 +135,7 @@ fn source_answer(format: Format, bytes: &[u8], part: Option<String>, page: Optio
         (Some(part), _) => part,
         (None, Some(page)) => source::part_for_page(format, bytes, page)
             .ok_or_else(|| request(format!("page {page} is out of range or has no source part")))?,
-        (None, None) => {
-            let parts = source::parts(format, bytes)?.into_iter();
-            let listed: Vec<Listed> = parts
-                .map(|p| Listed { page: source::page_for_part(format, bytes, &p.name), name: p.name, language: p.language })
-                .collect();
-            return json(&listed);
-        }
+        (None, None) => return json(&source::listed(format, bytes)?),
     };
     let text = source::part_text(format, bytes, &part)?;
     let language = if format == Format::Pdf { "pdf" } else { "xml" };

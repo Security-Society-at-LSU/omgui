@@ -51,29 +51,25 @@ struct Effect<'a> {
     items: Vec<Item<'a>>,
 }
 
+type ParagraphCounts = HashMap<u32, usize>;
+
 impl Effect<'_> {
-    fn keys(&self, paragraphs: &dyn Fn(u32) -> usize) -> Vec<Key> {
-        let mut keys = Vec::new();
-        for item in &self.items {
-            for k in target_keys(item.bhv.target.as_ref(), paragraphs) {
-                if !keys.contains(&k) {
-                    keys.push(k);
-                }
-            }
-        }
-        keys
+    fn keys(&self, counts: &ParagraphCounts) -> impl Iterator<Item = Key> {
+        self.items.iter().filter_map(|item| item.bhv.target.as_ref()).flat_map(move |target| target_keys(target, counts))
     }
 }
 
-fn target_keys(target: Option<&Target>, paragraphs: &dyn Fn(u32) -> usize) -> Vec<Key> {
-    let Some(t) = target else { return Vec::new() };
-    match t.sub {
-        TargetSub::Paragraphs(st, end) => {
-            let last = (end as usize).min(paragraphs(t.shape).saturating_sub(1).max(st as usize));
-            (st as usize..=last).map(|i| (t.shape, Some(i))).collect()
-        }
-        _ => vec![(t.shape, None)],
-    }
+fn target_keys(target: &Target, counts: &ParagraphCounts) -> impl Iterator<Item = Key> {
+    let id = target.shape;
+    let range = if let TargetSub::Paragraphs(start, end) = target.sub {
+        let count = counts.get(&id).copied().unwrap_or(0);
+        let last = (end as usize).min(count.saturating_sub(1).max(start as usize));
+        Some(start as usize..=last)
+    } else {
+        None
+    };
+    let whole = range.is_none().then_some((id, None));
+    whole.into_iter().chain(range.into_iter().flatten().map(move |i| (id, Some(i))))
 }
 
 struct Plan {
@@ -81,54 +77,46 @@ struct Plan {
     duration: f32,
 }
 
-#[derive(Copy, Clone)]
-struct Geo {
-    cx: f32,
-    cy: f32,
-    w: f32,
-    h: f32,
-}
-
+#[derive(Default)]
 pub(crate) struct SlideAnimation<'a> {
     effects: Vec<Effect<'a>>,
     plans: Vec<Plan>,
     hidden: HashSet<Key>,
     interactive: Vec<String>,
-    names: HashMap<u32, &'a str>,
-    paragraphs: HashMap<u32, usize>,
-    geo: HashMap<u32, Geo>,
+    elements: HashMap<u32, &'a Element>,
+    paragraphs: ParagraphCounts,
     size: (f32, f32),
 }
 
-pub(crate) struct Frame {
-    shapes: HashMap<u32, ShapeState>,
-    paragraphs: HashMap<(u32, usize), ShapeState>,
-}
+pub(crate) struct Frame(HashMap<Key, Acc>);
 
 impl Frame {
     pub fn shape(&self, id: u32) -> ShapeState {
-        self.shapes.get(&id).copied().unwrap_or_default()
+        self.0.get(&(id, None)).map(Acc::state).unwrap_or_default()
     }
 
     pub fn paragraph(&self, id: u32, index: usize) -> Option<ShapeState> {
-        let p = self.paragraphs.get(&(id, index))?;
-        let s = self.shape(id);
-        Some(ShapeState {
-            visible: s.visible && p.visible,
-            opacity: s.opacity * p.opacity,
-            offset: (s.offset.0 + p.offset.0, s.offset.1 + p.offset.1),
-            scale: (s.scale.0 * p.scale.0, s.scale.1 * p.scale.1),
-            rotation: s.rotation + p.rotation,
-            reveal: p.reveal.or(s.reveal),
-        })
+        let paragraph = self.0.get(&(id, Some(index)))?;
+        Some(self.shape(id).combine(paragraph.state()))
+    }
+}
+
+impl ShapeState {
+    fn combine(self, other: Self) -> Self {
+        Self {
+            visible: self.visible && other.visible,
+            opacity: self.opacity * other.opacity,
+            offset: (self.offset.0 + other.offset.0, self.offset.1 + other.offset.1),
+            scale: (self.scale.0 * other.scale.0, self.scale.1 * other.scale.1),
+            rotation: self.rotation + other.rotation,
+            reveal: other.reveal.or(self.reveal),
+        }
     }
 }
 
 fn index_elements<'a>(elements: &'a [Element], anim: &mut SlideAnimation<'a>) {
     for e in elements {
-        anim.names.entry(e.id).or_insert(&e.name);
-        let x = &e.xfrm;
-        anim.geo.entry(e.id).or_insert(Geo { cx: x.x + x.width / 2.0, cy: x.y + x.height / 2.0, w: x.width, h: x.height });
+        anim.elements.entry(e.id).or_insert(e);
         match &e.kind {
             ElementKind::Shape(s) => {
                 anim.paragraphs.entry(e.id).or_insert(s.text.as_ref().map_or(0, |t| t.paragraphs.len()));
@@ -263,58 +251,41 @@ impl<'a> Builder<'a> {
 
 impl<'a> SlideAnimation<'a> {
     pub fn new(pres: &Presentation, slide: &'a SlideModel) -> Self {
-        let mut anim = SlideAnimation {
-            effects: Vec::new(),
-            plans: Vec::new(),
-            hidden: HashSet::new(),
-            interactive: Vec::new(),
-            names: HashMap::new(),
-            paragraphs: HashMap::new(),
-            geo: HashMap::new(),
-            size: (pres.size.width, pres.size.height),
-        };
+        let mut anim = Self { size: (pres.size.width, pres.size.height), ..Self::default() };
+        let Some(root) = slide.timing.as_ref().and_then(|t| t.root.as_ref()) else { return anim };
         index_elements(&slide.elements, &mut anim);
-        let root = slide.timing.as_ref().and_then(|t| t.root.as_ref());
-        if let Some(root) = root {
-            let mut seqs = Vec::new();
-            find_interactive(root, &mut seqs);
-            let paragraphs = |id: u32| anim.paragraphs.get(&id).copied().unwrap_or(0);
-            let mut described = Vec::new();
-            for seq in seqs {
-                let trigger = seq.common.start.iter().find_map(|c| c.target.as_ref()).map_or_else(|| "a shape".to_owned(), |t| anim.name(t.shape));
-                let mut builder = Builder { effects: Vec::new(), step: 0 };
-                for child in &seq.children {
-                    builder.walk(child, 0.0, None, None);
-                }
-                for e in builder.effects.iter().filter(|e| e.class.is_some() || e.media) {
-                    described.push(format!("{} on click of {trigger} (not animated)", anim.describe(e, &paragraphs)));
-                }
+        let mut seqs = Vec::new();
+        find_interactive(root, &mut seqs);
+        for seq in seqs {
+            let trigger = seq.common.start.iter().find_map(|c| c.target.as_ref()).map_or_else(|| "a shape".to_owned(), |t| anim.name(t.shape));
+            let mut builder = Builder { effects: Vec::new(), step: 0 };
+            for child in &seq.children {
+                builder.walk(child, 0.0, None, None);
             }
-            anim.interactive = described;
+            for e in builder.effects.iter().filter(|e| e.class.is_some() || e.media) {
+                anim.interactive.push(format!("{} on click of {trigger} (not animated)", anim.describe(e)));
+            }
         }
-        let Some(main) = root.and_then(find_main) else { return anim };
+        let Some(main) = find_main(root) else { return anim };
         let mut builder = Builder { effects: Vec::new(), step: 0 };
         for (step, click) in main.children.iter().enumerate() {
             builder.step = step;
-            let (auto, start) = match click {
-                TimeNode::Par(c) | TimeNode::Excl(c) => (delay(&c.common).is_some(), delay(&c.common).unwrap_or(0.0)),
-                _ => (false, 0.0),
-            };
-            let end = match click {
-                TimeNode::Par(Container { children, .. }) | TimeNode::Excl(Container { children, .. }) => {
-                    children.iter().fold(start, |end, child| end.max(builder.walk(child, start, None, None)))
+            let (auto, end) = match click {
+                TimeNode::Par(c) | TimeNode::Excl(c) => {
+                    let delay = delay(&c.common);
+                    let start = delay.unwrap_or(0.0);
+                    let end = c.children.iter().fold(start, |end, child| end.max(builder.walk(child, start, None, None)));
+                    (delay.is_some(), end)
                 }
-                node => builder.walk(node, 0.0, None, None),
+                node => (false, builder.walk(node, 0.0, None, None)),
             };
             anim.plans.push(Plan { auto, duration: end });
         }
         anim.effects = builder.effects;
         anim.effects.sort_by(|a, b| (a.step, a.begin).partial_cmp(&(b.step, b.begin)).unwrap_or(std::cmp::Ordering::Equal));
         let mut seen = HashSet::new();
-        let counts = anim.paragraphs.clone();
-        let paragraphs = |id: u32| counts.get(&id).copied().unwrap_or(0);
         for e in &anim.effects {
-            for key in e.keys(&paragraphs) {
+            for key in e.keys(&anim.paragraphs) {
                 if seen.insert(key) && e.class == Some(PresetClass::Entrance) {
                     anim.hidden.insert(key);
                 }
@@ -324,17 +295,14 @@ impl<'a> SlideAnimation<'a> {
     }
 
     pub fn steps(&self) -> Vec<AnimationStep> {
-        let paragraphs = |id: u32| self.paragraphs.get(&id).copied().unwrap_or(0);
-        let mut steps: Vec<AnimationStep> = self
-            .plans
-            .iter()
-            .enumerate()
-            .map(|(i, plan)| AnimationStep {
-                duration_ms: plan.duration.max(0.0).round() as u32,
-                auto: plan.auto,
-                summary: self.effects.iter().filter(|e| e.step == i && (e.class.is_some() || e.media)).map(|e| self.summary(e, &paragraphs)).collect(),
-            })
-            .collect();
+        let mut steps: Vec<_> = self.plans.iter().map(|plan| AnimationStep {
+            duration_ms: plan.duration.max(0.0).round() as u32,
+            auto: plan.auto,
+            summary: Vec::new(),
+        }).collect();
+        for effect in self.effects.iter().filter(|e| e.class.is_some() || e.media) {
+            steps[effect.step].summary.push(self.summary(effect));
+        }
         if let Some(first) = steps.first_mut() {
             first.summary.extend(self.interactive.iter().cloned());
         }
@@ -346,22 +314,23 @@ impl<'a> SlideAnimation<'a> {
     }
 
     fn name(&self, id: u32) -> String {
-        self.names.get(&id).filter(|n| !n.is_empty()).map_or_else(|| format!("shape {id}"), |n| (*n).to_owned())
+        self.elements.get(&id).filter(|e| !e.name.is_empty()).map_or_else(|| format!("shape {id}"), |e| e.name.clone())
     }
 
-    fn summary(&self, e: &Effect<'_>, paragraphs: &dyn Fn(u32) -> usize) -> String {
-        let text = self.describe(e, paragraphs);
+    fn summary(&self, e: &Effect<'_>) -> String {
+        let text = self.describe(e);
         if e.supported { text } else { format!("{text} (not animated)") }
     }
 
-    fn describe(&self, e: &Effect<'_>, paragraphs: &dyn Fn(u32) -> usize) -> String {
-        let keys = e.keys(paragraphs);
-        let name = keys.first().map(|(id, _)| self.name(*id)).unwrap_or_else(|| "slide".to_owned());
-        let paras: Vec<usize> = keys.iter().filter_map(|k| k.1).collect();
-        let target = match paras.as_slice() {
-            [] => name,
-            [p] => format!("{name} (paragraph {})", p + 1),
-            [first, .., last] => format!("{name} (paragraphs {}–{})", first + 1, last + 1),
+    fn describe(&self, e: &Effect<'_>) -> String {
+        let mut keys = e.keys(&self.paragraphs).peekable();
+        let name = keys.peek().map(|(id, _)| self.name(*id)).unwrap_or_else(|| "slide".to_owned());
+        let mut seen = HashSet::new();
+        let mut paragraphs = keys.filter(|k| k.1.is_some() && seen.insert(*k)).filter_map(|k| k.1);
+        let target = match (paragraphs.next(), paragraphs.last()) {
+            (None, _) => name,
+            (Some(p), None) => format!("{name} (paragraph {})", p + 1),
+            (Some(first), Some(last)) => format!("{name} (paragraphs {}–{})", first + 1, last + 1),
         };
         match e.class {
             Some(PresetClass::Entrance) => format!("{} in {target}", preset_name(PresetClass::Entrance, e.preset_id)),
@@ -374,16 +343,18 @@ impl<'a> SlideAnimation<'a> {
     }
 
     pub fn frame(&self, step: usize, elapsed_ms: u32) -> Frame {
-        let paragraphs = |id: u32| self.paragraphs.get(&id).copied().unwrap_or(0);
-        let mut acc: HashMap<Key, Acc> = self.hidden.iter().map(|k| (*k, Acc { visible: false, ..Acc::default() })).collect();
+        let mut acc = HashMap::<Key, Acc>::with_capacity(self.hidden.len());
+        for &key in &self.hidden {
+            acc.entry(key).or_default().base.visible = false;
+        }
         for e in self.effects.iter().filter(|e| e.step <= step) {
             let t = if e.step < step { f32::INFINITY } else { elapsed_ms as f32 };
             if t <= e.begin {
                 continue;
             }
             if e.class == Some(PresetClass::Entrance) {
-                for key in e.keys(&paragraphs) {
-                    acc.entry(key).or_default().visible = true;
+                for key in e.keys(&self.paragraphs) {
+                    acc.entry(key).or_default().base.visible = true;
                 }
             }
             for item in &e.items {
@@ -391,34 +362,29 @@ impl<'a> SlideAnimation<'a> {
                     continue;
                 }
                 let p = item.progress(t);
-                for key in target_keys(item.bhv.target.as_ref(), &paragraphs) {
-                    let geo = self.geo.get(&key.0).copied().unwrap_or(Geo { cx: 0.0, cy: 0.0, w: 0.0, h: 0.0 });
-                    self.apply(acc.entry(key).or_default(), item.bhv, p, geo);
+                let Some(target) = item.bhv.target.as_ref() else { continue };
+                let xf = self.elements.get(&target.shape).map(|e| e.xfrm).unwrap_or_default();
+                let (sw, sh) = self.size;
+                let vars = Vars { x: (xf.x + xf.width / 2.0) / sw, y: (xf.y + xf.height / 2.0) / sh, w: xf.width / sw, h: xf.height / sh };
+                for key in target_keys(target, &self.paragraphs) {
+                    self.apply(acc.entry(key).or_default(), item.bhv, p, &vars);
                 }
             }
             if e.class == Some(PresetClass::Exit) && t >= e.end && !e.remove {
-                for key in e.keys(&paragraphs) {
-                    acc.entry(key).or_default().visible = false;
+                for key in e.keys(&self.paragraphs) {
+                    acc.entry(key).or_default().base.visible = false;
                 }
             }
         }
-        let mut frame = Frame { shapes: HashMap::new(), paragraphs: HashMap::new() };
-        for ((id, para), a) in acc {
-            match para {
-                None => frame.shapes.insert(id, a.state()),
-                Some(i) => frame.paragraphs.insert((id, i), a.state()),
-            };
-        }
-        frame
+        Frame(acc)
     }
 
-    fn apply(&self, acc: &mut Acc, bhv: &Behavior, p: f32, geo: Geo) {
+    fn apply(&self, acc: &mut Acc, bhv: &Behavior, p: f32, vars: &Vars) {
         let (sw, sh) = self.size;
-        let vars = Vars { x: geo.cx / sw, y: geo.cy / sh, w: geo.w / sw, h: geo.h / sh };
         match &bhv.kind {
             BehaviorKind::Set(value) => {
                 for attr in &bhv.attributes {
-                    acc.set(attr, value_of(value, &vars, None), str_of(value), &vars, (sw, sh));
+                    acc.set(attr, value_of(value, vars, None), str_of(value), vars, (sw, sh));
                 }
             }
             BehaviorKind::Anim { calc_mode, from, to, by, keyframes, .. } => {
@@ -426,20 +392,20 @@ impl<'a> SlideAnimation<'a> {
                 for attr in &bhv.attributes {
                     let base = vars.base(attr);
                     let (num, text) = if keyframes.is_empty() {
-                        let from = from.as_deref().and_then(|f| eval(f, &vars, None)).unwrap_or(base);
-                        let to = to.as_deref().and_then(|f| eval(f, &vars, None)).or_else(|| by.as_deref().and_then(|b| eval(b, &vars, None)).map(|b| from + b));
+                        let from = from.as_deref().and_then(|f| eval(f, vars, None)).unwrap_or(base);
+                        let to = to.as_deref().and_then(|f| eval(f, vars, None)).or_else(|| by.as_deref().and_then(|b| eval(b, vars, None)).map(|b| from + b));
                         (to.map(|to| if discrete { if p >= 1.0 { to } else { from } } else { from + (to - from) * p }), None)
                     } else {
-                        keyframe_value(keyframes, p, discrete, &vars)
+                        keyframe_value(keyframes, p, discrete, vars)
                     };
-                    acc.set(attr, num, text, &vars, (sw, sh));
+                    acc.set(attr, num, text, vars, (sw, sh));
                 }
             }
             BehaviorKind::Effect { transition, filter, .. } => {
                 let out = transition.as_deref() == Some("out");
                 let shown = if out { 1.0 - p } else { p };
                 match filter.as_deref() {
-                    Some("fade") => acc.fade = shown,
+                    Some("fade") => acc.effects.opacity = shown,
                     Some(f) if f.starts_with("wipe") => {
                         let from = match f {
                             "wipe(up)" => (0.0, 1.0),
@@ -447,7 +413,7 @@ impl<'a> SlideAnimation<'a> {
                             "wipe(right)" => (-1.0, 0.0),
                             _ => (0.0, -1.0),
                         };
-                        acc.reveal = (shown < 1.0).then_some(Reveal { progress: shown, from });
+                        acc.effects.reveal = (shown < 1.0).then_some(Reveal { progress: shown, from });
                     }
                     Some(f) if f.starts_with("barn") => {
                         acc.split = if f.contains("Horizontal") { (1.0, shown) } else { (shown, 1.0) };
@@ -458,54 +424,34 @@ impl<'a> SlideAnimation<'a> {
             BehaviorKind::Scale { from, to, by, .. } => {
                 let from = from.unwrap_or((1.0, 1.0));
                 let to = to.or_else(|| by.map(|b| (from.0 * b.0, from.1 * b.1))).unwrap_or(from);
-                acc.scale_mult.0 *= from.0 + (to.0 - from.0) * p;
-                acc.scale_mult.1 *= from.1 + (to.1 - from.1) * p;
+                acc.effects.scale.0 *= from.0 + (to.0 - from.0) * p;
+                acc.effects.scale.1 *= from.1 + (to.1 - from.1) * p;
             }
             BehaviorKind::Rotate { from, to, by } => {
                 let from = from.unwrap_or(0.0);
                 let to = to.or(by.map(|b| from + b)).unwrap_or(from);
-                acc.rotation += from + (to - from) * p;
+                acc.effects.rotation += from + (to - from) * p;
             }
             BehaviorKind::Motion { path, .. } => {
                 let (x, y) = path_point(path, p);
-                acc.motion.0 += x * sw;
-                acc.motion.1 += y * sh;
+                acc.effects.offset.0 += x * sw;
+                acc.effects.offset.1 += y * sh;
             }
             BehaviorKind::Color { .. } => {}
         }
     }
 }
 
-#[derive(Clone, Copy)]
+// Attribute setters replace base values while effects accumulate independently.
 struct Acc {
-    visible: bool,
-    opacity: f32,
-    fade: f32,
-    fly: (f32, f32),
-    motion: (f32, f32),
-    scale_ppt: (f32, f32),
-    scale_mult: (f32, f32),
+    base: ShapeState,
+    effects: ShapeState,
     split: (f32, f32),
-    rotation: f32,
-    rot_anim: f32,
-    reveal: Option<Reveal>,
 }
 
 impl Default for Acc {
     fn default() -> Self {
-        Self {
-            visible: true,
-            opacity: 1.0,
-            fade: 1.0,
-            fly: (0.0, 0.0),
-            motion: (0.0, 0.0),
-            scale_ppt: (1.0, 1.0),
-            scale_mult: (1.0, 1.0),
-            split: (1.0, 1.0),
-            rotation: 0.0,
-            rot_anim: 0.0,
-            reveal: None,
-        }
+        Self { base: ShapeState::default(), effects: ShapeState::default(), split: (1.0, 1.0) }
     }
 }
 
@@ -514,31 +460,25 @@ impl Acc {
         match attr {
             "style.visibility" => {
                 if let Some(t) = text {
-                    self.visible = t == "visible";
+                    self.base.visible = t == "visible";
                 }
             }
-            "style.opacity" => self.opacity = num.unwrap_or(self.opacity).clamp(0.0, 1.0),
-            "ppt_x" => self.fly.0 = num.map_or(self.fly.0, |v| (v - vars.x) * sw),
-            "ppt_y" => self.fly.1 = num.map_or(self.fly.1, |v| (v - vars.y) * sh),
-            "ppt_w" if vars.w > 0.0 => self.scale_ppt.0 = num.map_or(self.scale_ppt.0, |v| v / vars.w),
-            "ppt_h" if vars.h > 0.0 => self.scale_ppt.1 = num.map_or(self.scale_ppt.1, |v| v / vars.h),
-            "r" | "style.rotation" => self.rot_anim = num.unwrap_or(self.rot_anim),
+            "style.opacity" => self.base.opacity = num.unwrap_or(self.base.opacity).clamp(0.0, 1.0),
+            "ppt_x" => self.base.offset.0 = num.map_or(self.base.offset.0, |v| (v - vars.x) * sw),
+            "ppt_y" => self.base.offset.1 = num.map_or(self.base.offset.1, |v| (v - vars.y) * sh),
+            "ppt_w" if vars.w > 0.0 => self.base.scale.0 = num.map_or(self.base.scale.0, |v| v / vars.w),
+            "ppt_h" if vars.h > 0.0 => self.base.scale.1 = num.map_or(self.base.scale.1, |v| v / vars.h),
+            "r" | "style.rotation" => self.base.rotation = num.unwrap_or(self.base.rotation),
             _ => {}
         }
     }
 
     fn state(&self) -> ShapeState {
-        ShapeState {
-            visible: self.visible,
-            opacity: (self.opacity * self.fade).clamp(0.0, 1.0),
-            offset: (self.fly.0 + self.motion.0, self.fly.1 + self.motion.1),
-            scale: (
-                self.scale_ppt.0 * self.scale_mult.0 * self.split.0,
-                self.scale_ppt.1 * self.scale_mult.1 * self.split.1,
-            ),
-            rotation: self.rotation + self.rot_anim,
-            reveal: self.reveal,
-        }
+        let mut state = self.base.combine(self.effects);
+        state.opacity = state.opacity.clamp(0.0, 1.0);
+        state.scale.0 *= self.split.0;
+        state.scale.1 *= self.split.1;
+        state
     }
 }
 

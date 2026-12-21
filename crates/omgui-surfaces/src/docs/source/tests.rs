@@ -49,6 +49,10 @@ fn ooxml_parts_are_ordered_paged_and_pretty_printed() {
         "[Content_Types].xml", "ppt/presentation.xml",
     ]);
     assert!(listed.iter().all(|p| p.language == "xml"));
+    let pages = super::listed(Format::Pptx, &pptx).unwrap();
+    for entry in &pages {
+        assert_eq!(entry.page, page_for_part(Format::Pptx, &pptx, &entry.part.name));
+    }
     for page in 0..2 {
         let part = part_for_page(Format::Pptx, &pptx, page).unwrap();
         assert_eq!(page_for_part(Format::Pptx, &pptx, &part), Some(page));
@@ -106,6 +110,8 @@ fn ooxml_parts_are_ordered_paged_and_pretty_printed() {
 
 #[test]
 fn pretty_printing_deep_nesting_is_bounded() {
+    let mixed = "<a>\n  <b>é&amp;<![CDATA[<>]]></b>\n  <!--comment-->\n  <?go?>\n</a>\n";
+    assert_eq!(pretty_xml(mixed).unwrap(), mixed);
     let n = 200_000;
     let xml = format!("{}{}", "<a>".repeat(n), "</a>".repeat(n));
     let out = pretty_xml(&xml).unwrap();

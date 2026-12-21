@@ -6,6 +6,7 @@ use std::fmt::Write;
 use hayro::hayro_syntax::Pdf;
 use hayro::hayro_syntax::object::Object;
 use std::io::Cursor;
+use std::collections::HashMap;
 
 pub const MAX_TEXT: usize = 8 << 20;
 
@@ -22,19 +23,40 @@ pub fn has_source(format: Format) -> bool {
 }
 
 pub fn parts(format: Format, bytes: &[u8]) -> Result<Vec<Part>> {
+    Ok(listed(format, bytes)?.into_iter().map(|entry| entry.part).collect())
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct Listed {
+    #[serde(flatten)]
+    part: Part,
+    page: Option<usize>,
+}
+
+pub(super) fn listed(format: Format, bytes: &[u8]) -> Result<Vec<Listed>> {
     match format {
         Format::Pdf => {
             let count = open_pdf(bytes)?.pages().len();
-            let pages = (1..=count).map(|n| Part { name: format!("page {n}"), language: "pdf" });
-            Ok(pages.chain([Part { name: OBJECTS.into(), language: "pdf" }]).collect())
+            let pdf = |name, page| Listed { part: Part { name, language: "pdf" }, page };
+            let pages = (0..count).map(|i| pdf(format!("page {}", i + 1), Some(i)));
+            Ok(pages.chain([pdf(OBJECTS.into(), None)]).collect())
         }
         Format::Docx | Format::Xlsx | Format::Pptx => {
             let zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| invalid(format, e))?;
-            let names = zip.file_names().map(|n| n.map(|n| n.into_owned())).collect::<std::result::Result<Vec<_>, _>>();
-            let mut names: Vec<String> = names.map_err(|e| invalid(format, e))?.into_iter().filter(|n| is_xml(n)).collect();
-            let pages = page_parts(format, bytes)?;
-            names.sort_by_cached_key(|name| (rank(name, &pages), pages.iter().position(|p| p == name), natural(name)));
-            Ok(names.into_iter().map(|name| Part { name, language: "xml" }).collect())
+            let mut entries = Vec::new();
+            for name in zip.file_names() {
+                let name = name.map_err(|e| invalid(format, e))?;
+                if is_xml(&name) {
+                    entries.push(Listed { part: Part { name: name.into_owned(), language: "xml" }, page: None });
+                }
+            }
+            // The first reference wins when multiple pages point at one part.
+            let pages: HashMap<_, _> = page_parts(format, bytes)?.into_iter().enumerate().rev().map(|(i, name)| (name, i)).collect();
+            for entry in &mut entries {
+                entry.page = pages.get(&entry.part.name).copied();
+            }
+            entries.sort_by_cached_key(|e| (rank(&e.part.name, e.page), e.page, natural(&e.part.name)));
+            Ok(entries)
         }
         _ => Err(no_source(format)),
     }
@@ -139,9 +161,9 @@ fn page_parts(format: Format, bytes: &[u8]) -> Result<Vec<String>> {
     Ok(ids.unwrap_or_default().iter().filter_map(target).collect())
 }
 
-fn rank(name: &str, pages: &[String]) -> u8 {
+fn rank(name: &str, page: Option<usize>) -> u8 {
     let file = name.rsplit('/').next().unwrap_or(name);
-    if pages.iter().any(|p| p == name) {
+    if page.is_some() {
         0
     } else if name.ends_with(".rels") {
         4
@@ -170,87 +192,53 @@ fn natural(name: &str) -> Vec<(String, u64)> {
 
 fn pretty_xml(xml: &str) -> std::result::Result<String, String> {
     let mut reader = xml_reader(xml);
-    let mut out = String::with_capacity(xml.len() + xml.len() / 4);
+    let mut writer = quick_xml::Writer::new(Vec::with_capacity(xml.len() + xml.len() / 4));
     let mut depth = 0usize;
     let (mut open, mut inline) = (false, false);
     let mut pending_space = String::new();
-    let utf8 = |s: &str| Ok::<_, String>(s.to_owned());
-    let newline = |out: &mut String, depth: usize| {
+    let newline = |out: &mut Vec<u8>, depth: usize| {
         if !out.is_empty() {
-            out.push('\n');
+            out.push(b'\n');
         }
-        out.extend(std::iter::repeat_n("  ", depth));
+        out.resize(out.len() + 2 * depth, b' ');
     };
-    loop {
-        if out.len() > MAX_TEXT {
-            return Ok(out);
-        }
+    while writer.get_ref().len() <= MAX_TEXT {
         let event = reader.read_event().map_err(|e| e.to_string())?;
-        if !matches!(event, Event::Text(_)) && !matches!(event, Event::End(_)) {
-            pending_space.clear();
-        }
-        match event {
-            Event::Eof => break,
-            Event::Start(e) => {
-                newline(&mut out, depth);
-                write!(out, "<{}>", utf8(&e)?).ok();
-                depth += 1;
-                (open, inline) = (true, false);
+        let out = writer.get_mut();
+        match &event {
+            Event::Eof => {
+                out.push(b'\n');
+                break;
             }
-            Event::End(e) => {
+            Event::Text(t) if t.trim().is_empty() && !inline => {
+                pending_space.push_str(t);
+                continue;
+            }
+            Event::Text(_) => {
+                out.extend_from_slice(pending_space.as_bytes());
+                inline = true;
+            }
+            Event::GeneralRef(_) | Event::CData(_) => inline = true,
+            Event::End(_) => {
                 depth = depth.saturating_sub(1);
                 if open && !inline {
-                    out.push_str(&pending_space);
+                    out.extend_from_slice(pending_space.as_bytes());
                 } else if !inline {
-                    newline(&mut out, depth);
+                    newline(out, depth);
                 }
-                pending_space.clear();
-                write!(out, "</{}>", utf8(&e)?).ok();
                 (open, inline) = (false, false);
             }
-            Event::Empty(e) => {
-                newline(&mut out, depth);
-                write!(out, "<{}/>", utf8(&e)?).ok();
-                (open, inline) = (false, false);
+            Event::Start(_) | Event::Empty(_) => {
+                newline(out, depth);
+                (open, inline) = (matches!(event, Event::Start(_)), false);
+                depth += usize::from(open);
             }
-            Event::Text(t) => {
-                let text = utf8(&t)?;
-                if text.trim().is_empty() && !inline {
-                    pending_space.push_str(&text);
-                } else {
-                    out.push_str(&std::mem::take(&mut pending_space));
-                    out.push_str(&text);
-                    inline = true;
-                }
-            }
-            Event::GeneralRef(r) => {
-                write!(out, "&{};", utf8(&r)?).ok();
-                inline = true;
-            }
-            Event::CData(c) => {
-                write!(out, "<![CDATA[{}]]>", utf8(&c)?).ok();
-                inline = true;
-            }
-            Event::Comment(c) => {
-                newline(&mut out, depth);
-                write!(out, "<!--{}-->", utf8(&c)?).ok();
-            }
-            Event::Decl(d) => {
-                newline(&mut out, depth);
-                write!(out, "<?{}?>", utf8(&d)?).ok();
-            }
-            Event::PI(p) => {
-                newline(&mut out, depth);
-                write!(out, "<?{}?>", utf8(&p)?).ok();
-            }
-            Event::DocType(d) => {
-                newline(&mut out, depth);
-                write!(out, "<!DOCTYPE {}>", utf8(&d)?).ok();
-            }
+            _ => newline(out, depth),
         }
+        pending_space.clear();
+        writer.write_event(event).map_err(|e| e.to_string())?;
     }
-    out.push('\n');
-    Ok(out)
+    String::from_utf8(writer.into_inner()).map_err(|e| e.to_string())
 }
 
 fn pdf_text(bytes: &[u8], part: &str) -> Result<String> {

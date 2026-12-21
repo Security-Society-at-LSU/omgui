@@ -69,12 +69,10 @@ fn text_paragraphs(text: &model::TextBody) -> impl Iterator<Item = String> + '_ 
     text.paragraphs.iter().map(|p| p.runs.iter().map(|r| r.text.as_str()).collect())
 }
 
-fn flatten<'a>(elements: &'a [Element], out: &mut Vec<&'a Element>) {
-    for e in elements {
-        match &e.kind {
-            ElementKind::Group(children) => flatten(children, out),
-            _ => out.push(e),
-        }
+fn collect_shapes(e: &Element, out: &mut Vec<Shape>) {
+    match &e.kind {
+        ElementKind::Group(children) => children.iter().for_each(|child| collect_shapes(child, out)),
+        _ => out.push(shape_view(e)),
     }
 }
 
@@ -124,10 +122,10 @@ fn joined_text<'a>(paragraphs: impl Iterator<Item = &'a String>) -> Option<Strin
 }
 
 fn slide_view(model: &Presentation, slide: &SlideModel) -> Slide {
-    let mut leaves = Vec::new();
-    let own: Vec<Element> = slide.elements.iter().filter(|e| e.origin == model::Origin::Slide).cloned().collect();
-    flatten(&own, &mut leaves);
-    let shapes: Vec<Shape> = leaves.into_iter().map(shape_view).collect();
+    let mut shapes = Vec::new();
+    for e in slide.elements.iter().filter(|e| e.origin == model::Origin::Slide) {
+        collect_shapes(e, &mut shapes);
+    }
     let title_at = shapes.iter().position(|s| is_title(s.placeholder.as_deref()));
     let title = title_at.and_then(|i| joined_text(shapes[i].paragraphs.iter()));
     let body = shapes
