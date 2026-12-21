@@ -75,17 +75,13 @@ async fn startup_errors_name_the_stage_and_hide_codex_output() {
 #[tokio::test]
 async fn resume_reopens_the_stored_thread_without_prompting() {
     let (dir, fake) = FakeProcess::temporary(include_str!("../../omgui-harness/fixtures/codex/driver.script")).unwrap();
-    let cfg = SessionConfig { session_id: "session-resumed".into(), cwd: dir.path().into(), ..SessionConfig::default() };
+    let cfg = caller_config(dir.path(), "session-resumed", None);
     let sink = Arc::new(MemorySink::new());
     let adapter = CodexAdapter::new("local-node").with_executable(fake.executable());
     adapter.start(cfg.clone(), sink.clone()).await.unwrap().shutdown().await.unwrap();
 
-    let (_dir, resumed) = FakeProcess::temporary(r#"< initialize init
-> {"id":{{init}},"result":{}}
-< initialized
-< thread/resume resume
-> {"id":{{resume}},"result":{"thread":{"id":"thread-fake"}}}
-"#).unwrap();
+    let script = scripted_open("thread/resume", json!({"thread":{"id":"thread-fake"}}), "");
+    let (_dir, resumed) = FakeProcess::temporary(&script).unwrap();
     let adapter = CodexAdapter::new("local-node").with_executable(resumed.executable());
     let session = adapter.resume(cfg, &sink.dom(), Arc::new(MemorySink::new())).await.unwrap();
     assert_eq!(session.delegation_approval_mode(), None);
@@ -105,6 +101,16 @@ fn scripted_open(method: &str, mut report: Json, after: &str) -> String {
 < {method} thread
 > {{"id":{{{{thread}}}},"result":{report}}}
 {after}"#)
+}
+
+fn caller_config(dir: &Path, id: &str, mode: Option<&str>) -> SessionConfig {
+    SessionConfig {
+        session_id: id.into(), cwd: dir.into(), approval_mode: mode.map(str::to_owned), ..Default::default()
+    }
+}
+
+fn caller_report(policy: &str, sandbox: &str) -> Json {
+    json!({"approvalPolicy": policy, "sandbox": {"type":sandbox}, "approvalsReviewer":"user"})
 }
 
 fn scripted_adapter(dir: &Path, method: &str, report: Json) -> (FakeProcess, CodexAdapter) {
@@ -144,12 +150,10 @@ async fn presets_are_applied_and_confirmed_on_each_thread_open() {
     let explicit = PRESET_CASES.map(|(name, policy, sandbox, kind)| (Some(name), policy, sandbox, kind));
     for (selection, policy, sandbox, kind) in std::iter::once(default).chain(explicit) {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = SessionConfig {
-            session_id: "selected".into(), cwd: dir.path().into(), approval_mode: selection.map(str::to_owned), ..Default::default()
-        };
+        let cfg = caller_config(dir.path(), "selected", selection);
         let sink = Arc::new(MemorySink::new());
         for method in ["thread/start", "thread/resume", "thread/fork"] {
-            let report = json!({"approvalPolicy": policy, "sandbox": {"type":kind}, "approvalsReviewer":"user"});
+            let report = caller_report(policy, kind);
             let (fake, adapter) = scripted_adapter(dir.path(), method, report);
             let session = open_thread(method, &adapter, &cfg, &sink).await.unwrap();
             let params = assert_open_policy(&fake, method, policy, sandbox);
@@ -164,8 +168,8 @@ async fn presets_are_applied_and_confirmed_on_each_thread_open() {
 
 #[tokio::test]
 async fn unconfirmed_and_mismatched_reports_cannot_grant_authority() {
-    let full = json!({"approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"},"approvalsReviewer":"user"});
-    let ask = json!({"approvalPolicy":"untrusted","sandbox":{"type":"workspaceWrite"},"approvalsReviewer":"user"});
+    let full = caller_report("never", "dangerFullAccess");
+    let ask = caller_report("untrusted", "workspaceWrite");
     for (selection, report, effective, caller) in [
         (None, full.clone(), Some("full"), None),
         (Some("unknown"), full.clone(), Some("full"), None),
@@ -173,16 +177,14 @@ async fn unconfirmed_and_mismatched_reports_cannot_grant_authority() {
         (Some("full"), ask, Some("ask"), Some("ask")),
         (Some("full"), json!({}), None, None),
         (Some("full"), json!({"approvalPolicy":"never","sandbox":"danger-full-access","approvalsReviewer":"user"}), None, None),
-        (Some("full"), json!({"approvalPolicy":"never","sandbox":{"type":"workspaceWrite"},"approvalsReviewer":"user"}), None, None),
+        (Some("full"), caller_report("never", "workspaceWrite"), None, None),
         (Some("full"), json!({"approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"}}), None, None),
         (Some("ask"), json!({"approvalPolicy":"untrusted","sandbox":{"type":"workspaceWrite"},"approvalsReviewer":"auto_review"}), None, None),
         (Some("auto"), json!({"approvalPolicy":"on-request","sandbox":{"type":"workspaceWrite","networkAccess":"yes"},"approvalsReviewer":"user"}), None, None),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (_, adapter) = scripted_adapter(dir.path(), "thread/start", report);
-        let cfg = SessionConfig {
-            session_id: "unconfirmed".into(), cwd: dir.path().into(), approval_mode: selection.map(str::to_owned), ..Default::default()
-        };
+        let cfg = caller_config(dir.path(), "unconfirmed", selection);
         let session = adapter.start(cfg, Arc::new(MemorySink::new())).await.unwrap();
         assert_eq!(session.effective_approval_mode().as_deref(), effective);
         assert_eq!(session.delegation_approval_mode().as_deref(), caller);
@@ -192,7 +194,7 @@ async fn unconfirmed_and_mismatched_reports_cannot_grant_authority() {
 
 #[tokio::test]
 async fn settings_can_only_lower_the_ceiling_and_command_approval_does_not_restore_it() {
-    let full = json!({"approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"},"approvalsReviewer":"user"});
+    let full = caller_report("never", "dangerFullAccess");
     let script = scripted_open("thread/start", full, r#"> {"method":"thread/settings/updated","params":{"threadId":"source","threadSettings":{"approvalPolicy":"untrusted","sandboxPolicy":{"type":"workspaceWrite"},"approvalsReviewer":"user"}}}
 < turn/start turn
 > {"id":{{turn}},"result":{"turn":{"id":"t"}}}
@@ -207,9 +209,7 @@ async fn settings_can_only_lower_the_ceiling_and_command_approval_does_not_resto
 "#);
     let (dir, fake) = FakeProcess::temporary(&script).unwrap();
     let adapter = CodexAdapter::new("local").with_executable(fake.executable());
-    let cfg = SessionConfig {
-        session_id: "settings".into(), cwd: dir.path().into(), approval_mode: Some("full".into()), ..Default::default()
-    };
+    let cfg = caller_config(dir.path(), "settings", Some("full"));
     let (sink, session) = WatchSink::start(&adapter, cfg).await;
     session.send(Prompt { text: "Say hello".into(), by: "person".into(), ..Default::default() }).await.unwrap();
     let decision = sink.wait_map("command approval", |dom| dom.iter().find(|n| n.kind == ElementKind::Decision).map(|n| n.id)).await;
@@ -228,15 +228,13 @@ async fn settings_can_only_lower_the_ceiling_and_command_approval_does_not_resto
 #[tokio::test]
 async fn reopen_requires_fresh_confirmation_for_the_right_thread() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = SessionConfig {
-        session_id: "reopen".into(), cwd: dir.path().into(), approval_mode: Some("full".into()), ..Default::default()
-    };
+    let cfg = caller_config(dir.path(), "reopen", Some("full"));
     let sink = Arc::new(MemorySink::new());
-    let full = json!({"approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"},"approvalsReviewer":"user"});
+    let full = caller_report("never", "dangerFullAccess");
     for (method, report, expected) in [
         ("thread/start", full.clone(), Some("full")),
         ("thread/resume", json!({}), None),
-        ("thread/fork", json!({"approvalPolicy":"untrusted","sandbox":{"type":"workspaceWrite"},"approvalsReviewer":"user"}), Some("ask")),
+        ("thread/fork", caller_report("untrusted", "workspaceWrite"), Some("ask")),
     ] {
         let (_, adapter) = scripted_adapter(dir.path(), method, report);
         let target = if method == "thread/fork" { Arc::new(MemorySink::from_dom(sink.dom())) } else { sink.clone() };
@@ -314,7 +312,15 @@ fn isolated_codex_home(test: &str) -> Option<(std::path::PathBuf, omgui_harness_
 }
 
 #[cfg(any(target_os = "linux", windows))]
-fn delegated_report(cwd: &std::path::Path, id: &str, policy: &str, sandbox: Json) -> Json {
+fn delegated_report(cwd: &Path, id: &str, grant: AccessLevel) -> Json {
+    let (policy, sandbox) = match grant {
+        AccessLevel::ReadOnly => ("on-request", json!({"type":"readOnly","networkAccess":false})),
+        AccessLevel::Full => ("never", json!({"type":"dangerFullAccess"})),
+        AccessLevel::Ask | AccessLevel::Edits => {
+            let policy = if grant == AccessLevel::Ask { "untrusted" } else { "on-request" };
+            (policy, json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}))
+        }
+    };
     json!({
         "approvalPolicy": policy, "approvalsReviewer": "user", "sandbox": sandbox,
         "cwd": cwd, "runtimeWorkspaceRoots": [cwd], "activePermissionProfile": null,
@@ -366,11 +372,11 @@ async fn delegated_codex_reapplies_the_grant_on_all_opens() {
     let Some((dir, _candidate)) = isolated_codex_home("delegated_codex_reapplies_the_grant_on_all_opens") else { return };
     let cwd = dir.join("work");
     std::fs::create_dir(&cwd).unwrap();
-    for (grant, preference, policy, mode, sandbox) in [
-        (AccessLevel::ReadOnly, "full", "on-request", "read-only", json!({"type":"readOnly","networkAccess":false})),
-        (AccessLevel::Ask, "full", "untrusted", "workspace-write", json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true})),
-        (AccessLevel::Full, "full", "never", "danger-full-access", json!({"type":"dangerFullAccess"})),
-        (AccessLevel::ReadOnly, "read-only", "on-request", "read-only", json!({"type":"readOnly","networkAccess":false})),
+    for (grant, preference, policy, mode) in [
+        (AccessLevel::ReadOnly, "full", "on-request", "read-only"),
+        (AccessLevel::Ask, "full", "untrusted", "workspace-write"),
+        (AccessLevel::Full, "full", "never", "danger-full-access"),
+        (AccessLevel::ReadOnly, "read-only", "on-request", "read-only"),
     ] {
         let cfg = SessionConfig {
             approval_mode: Some(preference.into()),
@@ -380,7 +386,7 @@ async fn delegated_codex_reapplies_the_grant_on_all_opens() {
         let sink = Arc::new(MemorySink::new());
         for method in ["thread/start", "thread/resume", "thread/fork"] {
             let id = if method == "thread/fork" { "fork" } else { "source" };
-            let report = delegated_report(&cwd, id, policy, sandbox.clone());
+            let report = delegated_report(&cwd, id, grant);
             let (fake, adapter) = qualified_fake(&dir, &scripted_open(method, report, ""));
             adapter.availability().await;
             assert_eq!(adapter.delegation_access(), omgui_harness_runtime::qualification::CODEX_TARGET);
@@ -398,7 +404,7 @@ async fn delegated_codex_reapplies_the_grant_on_all_opens() {
         approval_mode: Some("read-only".into()),
         ..delegated_config(&dir, &cwd, "mismatch", AccessLevel::Full)
     };
-    let (fake, adapter) = qualified_fake(&dir, &scripted_open("thread/start", delegated_report(&cwd, "source", "never", json!({"type":"dangerFullAccess"})), ""));
+    let (fake, adapter) = qualified_fake(&dir, &scripted_open("thread/start", delegated_report(&cwd, "source", AccessLevel::Full), ""));
     let error = adapter.start(cfg, Arc::new(MemorySink::new())).await.err().unwrap();
     assert_eq!(error.code, Errc::Unsupported, "a lower approval_mode preference must not substitute for the requested grant");
     assert!(!fake.received().iter().any(|frame| frame["method"] == "thread/start"), "a mismatched grant must not open a thread");
@@ -410,9 +416,9 @@ async fn delegated_codex_edits_requires_opt_in_and_confirms_workspace_write() {
     let Some((dir, _candidate)) = isolated_codex_home("delegated_codex_edits_requires_opt_in_and_confirms_workspace_write") else { return };
     let cwd = dir.join("work");
     std::fs::create_dir(&cwd).unwrap();
-    let workspace = json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true});
-    let report = delegated_report(&cwd, "source", "on-request", workspace);
-    let (fake, adapter) = qualified_fake(&dir, &scripted_open("thread/start", report.clone(), ""));
+    let mut report = delegated_report(&cwd, "source", AccessLevel::Edits);
+    let script = scripted_open("thread/start", report.clone(), "");
+    let (fake, adapter) = qualified_fake(&dir, &script);
     adapter.availability().await;
     let support = adapter.delegation_support();
     assert_eq!(support.status(AccessLevel::Edits), &LevelStatus::Unverified {
@@ -431,10 +437,10 @@ async fn delegated_codex_edits_requires_opt_in_and_confirms_workspace_write() {
     assert_open_policy(&fake, "thread/start", "on-request", "workspace-write");
     session.shutdown().await.unwrap();
     let wrong = SessionConfig { delegated_caveat: Some("different".into()), ..opt_in.clone() };
-    let (_, adapter) = qualified_fake(&dir, &scripted_open("thread/start", report, ""));
+    let (_, adapter) = qualified_fake(&dir, &script);
     assert_eq!(adapter.start(wrong, Arc::new(MemorySink::new())).await.err().unwrap().code, Errc::Unsupported);
-    let full = delegated_report(&cwd, "source", "on-request", json!({"type":"dangerFullAccess"}));
-    let (_, adapter) = qualified_fake(&dir, &scripted_open("thread/start", full, ""));
+    report["sandbox"] = json!({"type":"dangerFullAccess"});
+    let (_, adapter) = qualified_fake(&dir, &scripted_open("thread/start", report, ""));
     assert_eq!(adapter.start(opt_in, Arc::new(MemorySink::new())).await.err().unwrap().code, Errc::Protocol);
 }
 
@@ -466,8 +472,7 @@ async fn delegated_codex_unverified_and_malformed_versions_are_classified() {
 #[tokio::test]
 async fn delegated_codex_ask_approves_only_one_action_and_stops_on_policy_drift() {
     let Some((dir, _candidate)) = isolated_codex_home("delegated_codex_ask_approves_only_one_action_and_stops_on_policy_drift") else { return };
-    let workspace = json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true});
-    let report = delegated_report(&dir, "source", "untrusted", workspace);
+    let report = delegated_report(&dir, "source", AccessLevel::Ask);
     let (fake, adapter) = qualified_fake(&dir, &scripted_open("thread/start", report, r#"< turn/start turn
 > {"id":{{turn}},"result":{"turn":{"id":"t"}}}
 > {"id":"permissions","method":"item/permissions/requestApproval","params":{"threadId":"source","turnId":"t","permissions":{"network":{"enabled":true}}}}
@@ -494,10 +499,8 @@ async fn delegated_codex_ask_approves_only_one_action_and_stops_on_policy_drift(
 #[tokio::test]
 async fn delegated_codex_does_not_open_with_extra_native_write_paths() {
     let Some((dir, _candidate)) = isolated_codex_home("delegated_codex_does_not_open_with_extra_native_write_paths") else { return };
-    let report = delegated_report(&dir, "source", "untrusted", json!({
-        "type":"workspaceWrite","writableRoots":[dir.join("outside")],
-        "networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true,
-    }));
+    let mut report = delegated_report(&dir, "source", AccessLevel::Ask);
+    report["sandbox"]["writableRoots"] = json!([dir.join("outside")]);
     let (_, adapter) = qualified_fake(&dir, &scripted_open("thread/start", report, ""));
     let cfg = delegated_config(&dir, &dir, "", AccessLevel::Ask);
     let sink = Arc::new(MemorySink::new());
@@ -530,7 +533,7 @@ async fn delegated_codex_refuses_unsafe_native_startup_settings() {
 #[tokio::test]
 async fn delegated_codex_read_only_refuses_escalated_commands() {
     let Some((dir, _candidate)) = isolated_codex_home("delegated_codex_read_only_refuses_escalated_commands") else { return };
-    let report = delegated_report(&dir, "source", "on-request", json!({"type":"readOnly","networkAccess":false}));
+    let report = delegated_report(&dir, "source", AccessLevel::ReadOnly);
     let (fake, adapter) = qualified_fake(&dir, &scripted_open("thread/start", report, r#"< turn/start turn
 > {"id":{{turn}},"result":{"turn":{"id":"t"}}}
 > {"id":"escape","method":"item/commandExecution/requestApproval","params":{"threadId":"source","turnId":"t","command":"write outside the workspace"}}
@@ -553,13 +556,9 @@ async fn delegated_codex_selects_windows_sandbox_only_for_restricted_windows_ses
     let Some((dir, _candidate)) = isolated_codex_home("delegated_codex_selects_windows_sandbox_only_for_restricted_windows_sessions") else { return };
     let cwd = dir.join("work");
     std::fs::create_dir(&cwd).unwrap();
-    let workspace = json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true});
-    for (grant, policy, sandbox) in [
-        (AccessLevel::ReadOnly, "on-request", json!({"type":"readOnly","networkAccess":false})),
-        (AccessLevel::Ask, "untrusted", workspace),
-        (AccessLevel::Full, "never", json!({"type":"dangerFullAccess"})),
-    ] {
-        let (fake, adapter) = qualified_fake(&dir, &scripted_open("thread/start", delegated_report(&cwd, "source", policy, sandbox), ""));
+    for grant in [AccessLevel::ReadOnly, AccessLevel::Ask, AccessLevel::Full] {
+        let report = delegated_report(&cwd, "source", grant);
+        let (fake, adapter) = qualified_fake(&dir, &scripted_open("thread/start", report, ""));
         let cfg = delegated_config(&dir, &cwd, "windows-sandbox", grant);
         adapter.availability().await;
         let session = adapter.start(cfg, Arc::new(MemorySink::new())).await.unwrap();
@@ -575,9 +574,9 @@ async fn delegated_codex_selects_windows_sandbox_only_for_restricted_windows_ses
 async fn workspace_write_caller_selects_windows_sandbox_on_windows() {
     for (selection, policy, sandbox, kind) in PRESET_CASES {
         let dir = tempfile::tempdir().unwrap();
-        let report = json!({"approvalPolicy": policy, "sandbox": {"type":kind}, "approvalsReviewer":"user"});
+        let report = caller_report(policy, kind);
         let (fake, adapter) = scripted_adapter(dir.path(), "thread/start", report);
-        let cfg = SessionConfig { session_id: "caller-sandbox".into(), cwd: dir.path().into(), approval_mode: Some(selection.into()), ..Default::default() };
+        let cfg = caller_config(dir.path(), "caller-sandbox", Some(selection));
         let session = adapter.start(cfg, Arc::new(MemorySink::new())).await.unwrap();
         let args = fake.args();
         let expected = cfg!(windows) && sandbox == "workspace-write";

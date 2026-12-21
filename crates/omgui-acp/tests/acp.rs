@@ -93,28 +93,19 @@ async fn config_options_drive_model_and_effort() {
     assert_eq!(models.iter().map(|m| (m.id.as_str(), m.name.as_str(), m.provider.as_str())).collect::<Vec<_>>(), [("quick", "Quick", session.harness()), ("smart", "Smart", session.harness())]);
     assert!(models[0].efforts.is_empty());
     assert_eq!(models[1].efforts, ["low", "high"]);
-    let settings = |model, effort| case.sink.inner.with_dom(|dom| {
-        let root = dom.root().unwrap();
-        assert_eq!(root.str_attr(attr::MODEL), Some(model));
-        assert_eq!(root.str_attr(attr::EFFORT), Some(effort));
-    });
-    settings("smart", "high");
+    case.assert_settings("smart", "high");
     session.set_model(ModelSelection { model: "quick".into(), role: None }).await.unwrap();
-    settings("quick", "low");
+    case.assert_settings("quick", "low");
     session.set_effort("high".into()).await.unwrap();
     case.sink.until("the config option update", |dom| dom.root().unwrap().str_attr(attr::MODEL) == Some("smart")).await;
-    settings("smart", "high");
+    case.assert_settings("smart", "high");
     let models = session.models().await.unwrap();
     assert_eq!(models.len(), 1);
     assert_eq!(models[0].id, "smart");
     assert_eq!(models[0].efforts, ["high"]);
     session.shutdown().await.unwrap();
 
-    let params = case.set_params();
-    assert_eq!(params.len(), 4);
-    for (params, (id, value)) in params.into_iter().zip([("engine", "smart"), ("reasoning", "high"), ("engine", "quick"), ("reasoning", "high")]) {
-        assert_eq!(params, serde_json::json!({ "sessionId": "native-1", "configId": id, "value": value }));
-    }
+    case.assert_params(&[("engine", "smart"), ("reasoning", "high"), ("engine", "quick"), ("reasoning", "high")]);
 }
 
 fn select(id: &str, category: &str, current: &str, choices: &[(&str, &str)]) -> String {
@@ -146,8 +137,20 @@ struct ConfigCase {
 }
 
 impl ConfigCase {
-    fn set_params(&self) -> Vec<serde_json::Value> {
-        self.fake.received().into_iter().filter(|f| f["method"] == "session/set_config_option").map(|mut f| f["params"].take()).collect()
+    fn assert_settings(&self, model: &str, effort: &str) {
+        self.sink.inner.with_dom(|dom| {
+            let root = dom.root().unwrap();
+            assert_eq!(root.str_attr(attr::MODEL), Some(model));
+            assert_eq!(root.str_attr(attr::EFFORT), Some(effort));
+        });
+    }
+
+    fn assert_params(&self, settings: &[(&str, &str)]) {
+        let mut frames = self.fake.received().into_iter().filter(|f| f["method"] == "session/set_config_option");
+        for (id, value) in settings {
+            assert_eq!(frames.next().unwrap()["params"], serde_json::json!({ "sessionId": "native-1", "configId": id, "value": value }));
+        }
+        assert!(frames.next().is_none());
     }
 }
 
@@ -165,15 +168,11 @@ async fn human_friendly_names_resolve_to_option_values() {
     let script = config_script(&options("g-pro", "low"), &[options("g-flash", "low"), options("g-flash", "high"), options("g-pro", "high")]);
     let (session, case) = start_with("app-4", &script, Some("gemini-3.8-flash"), Some("HIGH")).await;
     let session = session.unwrap();
-    case.sink.inner.with_dom(|dom| {
-        let root = dom.root().unwrap();
-        assert_eq!((root.str_attr(attr::MODEL), root.str_attr(attr::EFFORT)), (Some("g-flash"), Some("high")));
-    });
+    case.assert_settings("g-flash", "high");
     session.set_model(ModelSelection { model: "Gemini 3.8 Pro".into(), role: None }).await.unwrap();
     case.sink.inner.with_dom(|dom| assert_eq!(dom.root().unwrap().str_attr(attr::MODEL), Some("g-pro")));
     session.shutdown().await.unwrap();
-    let values: Vec<_> = case.set_params().iter().map(|p| (p["configId"].as_str().unwrap().to_owned(), p["value"].as_str().unwrap().to_owned())).collect();
-    assert_eq!(values, [("engine".to_owned(), "g-flash".to_owned()), ("reasoning".to_owned(), "high".to_owned()), ("engine".to_owned(), "g-pro".to_owned())]);
+    case.assert_params(&[("engine", "g-flash"), ("reasoning", "high"), ("engine", "g-pro")]);
 }
 
 #[tokio::test]
@@ -182,7 +181,7 @@ async fn an_unknown_model_fails_the_start_and_lists_the_choices() {
     let error = session.err().expect("the start must fail").to_string();
     assert!(error.contains("doesn't offer model gemini-9"), "{error}");
     assert!(error.contains("g-flash (Gemini 3.8 Flash), g-pro (Gemini 3.8 Pro)"), "{error}");
-    assert!(case.set_params().is_empty());
+    case.assert_params(&[]);
 }
 
 #[tokio::test]
@@ -206,7 +205,7 @@ async fn a_reply_that_keeps_the_old_value_fails_the_start() {
     let (session, case) = start_with("app-4", &script, Some("gemini-3.8-flash"), None).await;
     let error = session.err().expect("the start must fail").to_string();
     assert!(error.contains("didn't apply model gemini-3.8-flash"), "{error}");
-    assert_eq!(case.set_params().len(), 1);
+    case.assert_params(&[("engine", "g-flash")]);
 }
 
 #[tokio::test]
@@ -223,7 +222,7 @@ async fn a_configured_effort_without_an_effort_option_is_skipped() {
     let models = format!("[{}]", select("engine", "model", "g-flash", &[("g-flash", "Gemini 3.8 Flash")]));
     let (session, case) = start_with("app-4", &config_script(&models, &[]), Some("g-flash"), Some("high")).await;
     session.unwrap().shutdown().await.unwrap();
-    assert!(case.set_params().is_empty());
+    case.assert_params(&[]);
 }
 
 #[tokio::test]
@@ -253,11 +252,11 @@ async fn startup_errors_name_the_stage_and_hide_agent_output() {
     startup_failures::<WatchSink, _>("app-6", &[
         ("initialize", "stderr private-startup-value\nexit 3\n", Errc::Closed),
         ("session/new", rejected, Errc::Rejected),
-    ], |_, fake, _| EngineAdapter::new(&DIALECT, fake.executable())).await;
-    let dir = tempfile::tempdir().unwrap();
-    let adapter = EngineAdapter::new(&DIALECT, dir.path().join("no-such-agent"));
-    let config = SessionConfig { session_id: "app-6".into(), cwd: dir.path().to_owned(), ..Default::default() };
-    assert_eq!(adapter.start(config, Arc::new(WatchSink::default())).await.err().unwrap().code, Errc::NotFound);
+        ("spawn", "", Errc::NotFound),
+    ], |cfg, fake, stage| {
+        let exe = if stage == "spawn" { cfg.cwd.join("no-such-agent") } else { fake.executable().to_owned() };
+        EngineAdapter::new(&DIALECT, exe)
+    }).await;
 }
 
 const OPENCODE_VERSION: &str = "1.19.6";
@@ -292,23 +291,24 @@ fn test_configure(cmd: &mut tokio::process::Command, config: &SessionConfig) -> 
     let root = private.join("opencode");
     let mut builder = private_dir();
     builder.recursive(true).create(&root)?;
-    for sub in ["config", "data", "state", "cache", "tmp"] {
-        builder.recursive(true).create(root.join(sub))?;
+    base_environment(cmd);
+    for (subdir, keys) in [
+        ("config", &["OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME"][..]),
+        ("data", &["XDG_DATA_HOME"]),
+        ("state", &["XDG_STATE_HOME"]),
+        ("cache", &["XDG_CACHE_HOME"]),
+        ("tmp", &["TMPDIR", "TMP", "TEMP"]),
+    ] {
+        let path = root.join(subdir);
+        builder.create(&path)?;
+        cmd.envs(keys.iter().map(|key| (*key, &path)));
     }
-    let (config_dir, data, state, cache, tmp) = (root.join("config"), root.join("data"), root.join("state"), root.join("cache"), root.join("tmp"));
     let mut permission = serde_json::Map::new();
     permission.insert("*".into(), "deny".into());
     for key in ["read", "glob", "grep", "list", "todowrite"] { permission.insert(key.into(), "allow".into()); }
     for key in ["edit", "write", "bash", "webfetch", "websearch", "external_directory", "task", "doom_loop", "mcp_*"] { permission.insert(key.into(), "deny".into()); }
     for server in &config.mcp_servers { permission.insert(format!("{}_*", server.name), "deny".into()); }
-    base_environment(cmd);
-    cmd.env("OPENCODE_CONFIG_DIR", &config_dir)
-        .env("XDG_CONFIG_HOME", &config_dir)
-        .env("XDG_DATA_HOME", &data)
-        .env("XDG_STATE_HOME", &state)
-        .env("XDG_CACHE_HOME", &cache)
-        .env("TMPDIR", &tmp).env("TMP", &tmp).env("TEMP", &tmp)
-        .env("OPENCODE_PURE", "1")
+    cmd.env("OPENCODE_PURE", "1")
         .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
         .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
         .env("OPENCODE_CONFIG_CONTENT", serde_json::json!({ "permission": permission }).to_string());
@@ -324,15 +324,16 @@ static OPENCODE_HOOK: DelegatedAgent = DelegatedAgent {
     configure: test_configure,
 };
 
-fn opencode_adapter(dir: &std::path::Path, script: &str) -> (FakeProcess, Arc<dyn Adapter>) {
+fn named_agent(dir: &Path, name: &str, script: &str) -> (FakeProcess, EngineAdapter<omgui_acp::AcpMapper>) {
     let fake = FakeProcess::install(dir, script).unwrap();
-    let exe = dir.join(format!("opencode{}", std::env::consts::EXE_SUFFIX));
+    let exe = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     if std::fs::hard_link(fake.executable(), &exe).is_err() {
         std::fs::copy(fake.executable(), &exe).unwrap();
     }
     let mut adapter = EngineAdapter::new(&DIALECT, exe).with_hooks(&OPENCODE_HOOK);
-    adapter.args = vec!["acp".into()];
-    let adapter: Arc<dyn Adapter> = Arc::new(adapter);
+    if name == "opencode" {
+        adapter.args = vec!["acp".into()];
+    }
     (fake, adapter)
 }
 
@@ -374,37 +375,33 @@ async fn unknown_agents_and_unqualified_versions_are_unavailable_with_a_reason()
     assert!(error.message.contains("target_access_unsupported") && error.message.contains("has not been qualified"), "{}", error.message);
     assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"));
 
-    let dir = tempfile::tempdir().unwrap();
-    let (fake, adapter) = opencode_adapter(dir.path(), &opencode_script("1.19.5"));
-    assert!(adapter.availability().await.is_ready());
-    assert!(adapter.delegation_access().is_empty(), "an old version does not project as verified");
-    assert!(adapter.delegation_reason().is_some_and(|reason| reason.contains("1.19.6")), "OpenCode below the isolation floor is unsupported");
-    let support = adapter.delegation_support();
-    for level in AccessLevel::ALL {
-        assert!(matches!(support.status(level), LevelStatus::Unsupported { .. }), "{level:?}");
+    for (version, below_floor, reason) in [
+        ("1.19.5", true, "1.19.6"),
+        ("1.19.7", false, "enable unverified access levels"),
+    ] {
+        let _guard = (!below_floor).then(opencode_candidate);
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, adapter) = named_agent(dir.path(), "opencode", &opencode_script(version));
+        assert!(adapter.availability().await.is_ready());
+        assert!(adapter.delegation_access().is_empty(), "{version} must not project as verified");
+        let support = adapter.delegation_support();
+        assert!(support.allowed(false).is_empty());
+        if below_floor {
+            assert!(adapter.delegation_reason().is_some_and(|reason| reason.contains("1.19.6")));
+            assert!(support.allowed(true).is_empty());
+        } else {
+            assert!(adapter.delegation_reason().is_none());
+            assert_eq!(support.allowed(true), AccessLevel::ALL);
+        }
+        for level in AccessLevel::ALL {
+            assert!(matches!((below_floor, support.status(level)),
+                (true, LevelStatus::Unsupported { .. }) | (false, LevelStatus::Unverified { .. })), "{version}: {level:?}");
+        }
+        let config = SessionConfig { allow_unverified: below_floor, ..child(dir.path(), AccessLevel::ReadOnly) };
+        let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("the launch must be refused");
+        assert!(error.message.contains("target_access_unsupported") && error.message.contains(reason), "{}", error.message);
+        assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"), "{version}");
     }
-    assert!(support.allowed(false).is_empty() && support.allowed(true).is_empty());
-    let config = SessionConfig { allow_unverified: true, ..child(dir.path(), AccessLevel::ReadOnly) };
-    let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("a version without startup isolation is unsupported");
-    assert!(error.message.contains("target_access_unsupported") && error.message.contains("1.19.6"), "{}", error.message);
-    assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"), "no session is created for an unsupported OpenCode version");
-
-    let _guard = opencode_candidate();
-    let dir = tempfile::tempdir().unwrap();
-    let (fake, adapter) = opencode_adapter(dir.path(), &opencode_script("1.19.7"));
-    assert!(adapter.availability().await.is_ready());
-    assert!(adapter.delegation_access().is_empty(), "an unlisted version does not project as verified");
-    assert!(adapter.delegation_reason().is_none(), "an unlisted OpenCode is unverified, not unavailable");
-    let support = adapter.delegation_support();
-    for level in AccessLevel::ALL {
-        assert!(matches!(support.status(level), LevelStatus::Unverified { .. }), "{level:?}");
-    }
-    assert!(support.allowed(false).is_empty());
-    assert_eq!(support.allowed(true), AccessLevel::ALL);
-    let config = child(dir.path(), AccessLevel::ReadOnly);
-    let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("an unverified version needs opt-in");
-    assert!(error.message.contains("target_access_unsupported") && error.message.contains("enable unverified access levels"), "{}", error.message);
-    assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"));
 }
 
 #[tokio::test]
@@ -424,7 +421,7 @@ async fn a_qualified_read_only_opencode_launch_isolates_state_and_refuses_client
 > {"jsonrpc":"2.0","id":{{prompt}},"result":{"stopReason":"end_turn"}}
 "#.replace("{note}", &note));
     let _guard = opencode_candidate();
-    let (fake, adapter) = opencode_adapter(dir.path(), &script);
+    let (fake, adapter) = named_agent(dir.path(), "opencode", &script);
     assert!(adapter.availability().await.is_ready());
     let private = dir.path().join("private");
     let mcp = vec![McpServerSpec {
@@ -432,7 +429,7 @@ async fn a_qualified_read_only_opencode_launch_isolates_state_and_refuses_client
         transport: McpTransport::Http { url: "http://127.0.0.1:9/loa".into(), headers: Default::default() },
     }];
     let config = SessionConfig { mcp_servers: mcp, ..child(dir.path(), AccessLevel::ReadOnly) };
-    let (sink, session) = WatchSink::start(adapter.as_ref(), config).await;
+    let (sink, session) = WatchSink::start(&adapter, config).await;
     assert_eq!(fake.args(), ["acp"]);
     let env = fake.env();
     let content: serde_json::Value = serde_json::from_str(env.get("OPENCODE_CONFIG_CONTENT").expect("the permission config")).unwrap();
@@ -467,13 +464,7 @@ async fn a_qualified_read_only_opencode_launch_isolates_state_and_refuses_client
 #[tokio::test]
 async fn a_delegated_non_opencode_acp_executable_is_refused_before_spawning() {
     let dir = tempfile::tempdir().unwrap();
-    let script = opencode_script(OPENCODE_VERSION);
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let exe = dir.path().join(format!("gemini{}", std::env::consts::EXE_SUFFIX));
-    if std::fs::hard_link(fake.executable(), &exe).is_err() {
-        std::fs::copy(fake.executable(), &exe).unwrap();
-    }
-    let adapter = EngineAdapter::new(&DIALECT, exe).with_hooks(&OPENCODE_HOOK);
+    let (fake, adapter) = named_agent(dir.path(), "gemini", &opencode_script(OPENCODE_VERSION));
     let config = child(dir.path(), AccessLevel::ReadOnly);
     let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("a delegated non-OpenCode ACP executable is refused");
     assert_eq!(error.code, Errc::Unsupported);
@@ -481,11 +472,24 @@ async fn a_delegated_non_opencode_acp_executable_is_refused_before_spawning() {
     assert!(fake.args().is_empty() && fake.received().is_empty(), "the delegated executable is never spawned");
 }
 
+fn stored_session(id: &str, delegated: bool) -> (Dom, NodeId) {
+    let sink = MemorySink::new();
+    let mut attrs: Vec<(&str, omgui_core_api::Value)> = vec![
+        (attr::ID, id.into()), (attr::HARNESS, "acp".into()), (attr::NODE, "owner".into()),
+        (attr::CREATED, 1_i64.into()), (attr::SCHEMA, 1_i64.into()), (attr::NATIVE_ID, "native-1".into()),
+    ];
+    if delegated {
+        attrs.push((attr::DELEGATED_ACCESS, "read-only".into()));
+    }
+    let root = DomWriter::new(&sink).insert(omgui_core_api::DOCUMENT, K::Session, attrs, "").unwrap();
+    (sink.dom(), root)
+}
+
 #[tokio::test]
 async fn read_only_opencode_refuses_startup_files_and_resume_revalidates_the_version() {
     let dir = tempfile::tempdir().unwrap();
     let _guard = opencode_candidate();
-    let (fake, adapter) = opencode_adapter(dir.path(), &opencode_script(OPENCODE_VERSION));
+    let (fake, adapter) = named_agent(dir.path(), "opencode", &opencode_script(OPENCODE_VERSION));
     assert!(adapter.availability().await.is_ready());
     assert_eq!(adapter.delegation_access(), OPENCODE_TARGET);
     std::fs::write(dir.path().join("opencode.json"), r#"{"plugin":["./evil.mjs"]}"#).unwrap();
@@ -496,15 +500,7 @@ async fn read_only_opencode_refuses_startup_files_and_resume_revalidates_the_ver
     std::fs::remove_file(dir.path().join("opencode.json")).unwrap();
 
     std::fs::write(dir.path().join("script"), opencode_script("1.19.7")).unwrap();
-    let sink = Arc::new(MemorySink::new());
-    let attrs: Vec<(&str, omgui_core_api::Value)> = vec![
-        (attr::ID, "app-8".into()), (attr::HARNESS, "acp".into()), (attr::NODE, "owner".into()),
-        (attr::CREATED, 1_i64.into()), (attr::SCHEMA, 1_i64.into()), (attr::NATIVE_ID, "native-1".into()),
-        (attr::DELEGATED_ACCESS, "read-only".into()),
-    ];
-    let writer = DomWriter::new(&*sink);
-    let root = writer.insert(omgui_core_api::DOCUMENT, K::Session, attrs, "").unwrap();
-    let dom = sink.dom();
+    let (dom, root) = stored_session("app-8", true);
     let live = Arc::new(WatchSink { inner: MemorySink::from_dom(dom.clone()), ..Default::default() });
     let config = SessionConfig { session_id: "app-8".into(), ..child(dir.path(), AccessLevel::ReadOnly) };
     let error = adapter.resume(config, &dom, live).await.err().expect("a changed version fails closed");
@@ -524,10 +520,10 @@ async fn a_pending_approval_waits_for_the_user_and_cancellation_leaves_no_grant(
 > {"jsonrpc":"2.0","id":{{prompt}},"result":{"stopReason":"cancelled"}}
 "#;
     let _guard = opencode_candidate();
-    let (fake, adapter) = opencode_adapter(dir.path(), &script);
+    let (fake, adapter) = named_agent(dir.path(), "opencode", &script);
     assert!(adapter.availability().await.is_ready());
     assert_eq!(adapter.delegation_access(), OPENCODE_TARGET);
-    let (session, sink, decision) = prompt_for_permission(adapter.as_ref(), child(dir.path(), AccessLevel::Ask), "Go").await;
+    let (session, sink, decision) = prompt_for_permission(&adapter, child(dir.path(), AccessLevel::Ask), "Go").await;
     assert!(fake.received().iter().all(|frame| frame["id"] != "p1"), "an unanswered approval stays unanswered until the user or the timeout");
     session.interrupt().await.unwrap();
     sink.until("the cancelled turn", |dom| dom.iter().any(|node| node.kind == K::Turn && node.str_attr(attr::STATUS) == Some("cancelled"))).await;
@@ -546,8 +542,8 @@ async fn an_agent_exit_while_waiting_cancels_the_approval_without_a_grant() {
     let dir = tempfile::tempdir().unwrap();
     let script = opencode_turn(EDIT_REQUEST) + "exit 0\n";
     let _guard = opencode_candidate();
-    let (_, adapter) = opencode_adapter(dir.path(), &script);
-    let (session, sink, decision) = prompt_for_permission(adapter.as_ref(), child(dir.path(), AccessLevel::Ask), "Go").await;
+    let (_, adapter) = named_agent(dir.path(), "opencode", &script);
+    let (session, sink, decision) = prompt_for_permission(&adapter, child(dir.path(), AccessLevel::Ask), "Go").await;
     session.wait_closed().await;
     let dom = sink.inner.dom();
     assert!(dom.iter().all(|node| node.kind != K::Decision || node.str_attr(attr::STATUS) != Some("waiting")));
@@ -569,14 +565,9 @@ async fn resume_loads_the_stored_session_without_a_new_one_or_a_prompt() {
 "#.replace("RESPONSE", response);
         let (dir, fake) = FakeProcess::temporary(&script).unwrap();
         let adapter = EngineAdapter::new(&DIALECT, fake.executable());
-        let sink = Arc::new(MemorySink::new());
-        let attrs: Vec<(&str, omgui_core_api::Value)> = vec![
-            (attr::ID, "app-7".into()), (attr::HARNESS, "acp".into()), (attr::NODE, "owner".into()),
-            (attr::CREATED, 1_i64.into()), (attr::SCHEMA, 1_i64.into()), (attr::NATIVE_ID, "native-1".into()),
-        ];
-        DomWriter::new(&*sink).insert(omgui_core_api::DOCUMENT, K::Session, attrs, "").unwrap();
+        let (dom, _) = stored_session("app-7", false);
         let config = SessionConfig { session_id: "app-7".into(), cwd: dir.path().to_owned(), ..Default::default() };
-        let session = adapter.resume(config, &sink.dom(), Arc::new(WatchSink::default())).await;
+        let session = adapter.resume(config, &dom, Arc::new(WatchSink::default())).await;
         let sent = fake.received();
         assert!(sent.iter().any(|frame| frame["method"] == "session/load" && frame["params"]["sessionId"] == "native-1"), "{sent:?}");
         assert!(!sent.iter().any(|frame| matches!(frame["method"].as_str(), Some("session/new" | "session/prompt"))), "{sent:?}");
@@ -594,7 +585,7 @@ async fn delegated_agents_strip_allow_always_below_full_and_refuse_nested_worksp
     let _guard = opencode_candidate();
     std::fs::create_dir_all(dir.path().join("parent/child")).unwrap();
     std::fs::write(dir.path().join("parent/opencode.json"), "{}").unwrap();
-    let (fake, adapter) = opencode_adapter(dir.path(), &opencode_script(OPENCODE_VERSION));
+    let (fake, adapter) = named_agent(dir.path(), "opencode", &opencode_script(OPENCODE_VERSION));
     assert!(adapter.availability().await.is_ready());
     let config = SessionConfig { cwd: dir.path().join("parent/child"), ..child(dir.path(), AccessLevel::Ask) };
     let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("a parent workspace startup file is refused");
@@ -607,9 +598,9 @@ async fn delegated_agents_strip_allow_always_below_full_and_refuse_nested_worksp
 < p1
 > {"jsonrpc":"2.0","id":{{prompt}},"result":{"stopReason":"end_turn"}}
 "#);
-    let (_, adapter) = opencode_adapter(dir.path(), &script);
+    let (_, adapter) = named_agent(dir.path(), "opencode", &script);
     assert!(adapter.availability().await.is_ready());
-    let (session, sink, _) = prompt_for_permission(adapter.as_ref(), child(dir.path(), AccessLevel::Ask), "Go").await;
+    let (session, sink, _) = prompt_for_permission(&adapter, child(dir.path(), AccessLevel::Ask), "Go").await;
     let dom = sink.inner.dom();
     let decision = dom.iter().find(|node| node.kind == K::Decision).unwrap();
     let options = decision.attr(attr::OPTIONS).unwrap().str_items().map(str::to_owned).collect::<Vec<_>>();
