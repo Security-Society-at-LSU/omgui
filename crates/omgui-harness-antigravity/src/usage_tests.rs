@@ -5,15 +5,6 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1
 const FIXTURE_161: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.6.1-cache.db");
 const CONVERSATION: &str = "54f831b2-c638-4fd8-9257-fcbd71252257";
 
-fn keys(bytes: &[u8]) -> Vec<(u64, u8)> {
-    let mut fields = Fields::new(bytes);
-    let mut found = Vec::new();
-    while let Some((number, value)) = fields.next() {
-        found.push((number, if matches!(value, Value::Varint(_)) { 0 } else { 2 }));
-    }
-    found
-}
-
 #[test]
 fn varints_are_little_endian_and_bounded() {
     let mut bytes = &[0xac, 0x02][..];
@@ -27,33 +18,28 @@ fn varints_are_little_endian_and_bounded() {
 
 #[test]
 fn only_varint_and_length_delimited_fields_are_understood() {
-    assert_eq!(keys(&[0x08, 0x01, 0x12, 0x01, 0x00]), [(1, 0), (2, 2)]);
-    assert!(fields_bad(&[0x0d, 0, 0, 0, 0]));
-    assert!(fields_bad(&[0x09, 0, 0, 0, 0, 0, 0, 0, 0]));
-    assert!(fields_bad(&[0x0b]));
-    assert!(fields_bad(&[0x00]));
-}
-
-fn fields_bad(bytes: &[u8]) -> bool {
-    let mut fields = Fields::new(bytes);
-    while fields.next().is_some() {}
-    fields.bad
+    let mut bytes = &[0x08, 0x01, 0x12, 0x01, 0x00][..];
+    assert!(matches!(field(&mut bytes), Ok((1, Value::Varint(1)))));
+    assert!(matches!(field(&mut bytes), Ok((2, Value::Bytes([0])))));
+    assert!(bytes.is_empty());
+    assert!(field(&mut &[0x0d, 0, 0, 0, 0][..]).is_err());
+    assert!(field(&mut &[0x09, 0, 0, 0, 0, 0, 0, 0, 0][..]).is_err());
+    assert!(field(&mut &[0x0b][..]).is_err());
+    assert!(field(&mut &[0x00][..]).is_err());
 }
 
 #[test]
 fn an_oversized_length_is_rejected_not_allocated() {
-    let mut fields = Fields::new(&[0x4a, 0x7f, 0x08, 0x01]);
-    assert!(fields.next().is_none());
-    assert!(fields.bad);
-    let mut fields = Fields::new(&[0x4a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
-    assert!(fields.next().is_none());
-    assert!(fields.bad);
+    assert!(field(&mut &[0x4a, 0x7f, 0x08, 0x01][..]).is_err());
+    assert!(field(&mut &[0x4a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01][..]).is_err());
 }
 
 #[test]
 fn a_truncated_usage_message_is_rejected() {
     assert_eq!(parse_usage(&[0x4a, 0x02, 0x08]), Err(()));
     assert_eq!(parse_usage(&[0x48, 0x01]), Err(()));
+    assert_eq!(parse_usage(&[0x4a, 0x02, 0x10, 0x01, 0x80]), Err(()));
+    assert_eq!(parse_usage(&[0x4a, 0x03, 0x10, 0x01, 0x80]), Err(()));
 }
 
 #[test]
@@ -99,6 +85,11 @@ fn reported(dir: &Path, parent: Option<UsageParent>) -> Recorder {
     recorder
 }
 
+fn report(recorder: &mut Recorder, model: Option<&str>) {
+    recorder.turn_end(Some(CONVERSATION), model);
+    recorder.flush();
+}
+
 fn lines(dir: &Path) -> Vec<serde_json::Value> {
     std::fs::read_to_string(dir.join("agent").join("tokenmunchers").join("external-usage.jsonl"))
         .unwrap_or_default()
@@ -127,8 +118,7 @@ fn a_delegated_session_reads_its_private_app_data() {
 fn a_turn_reports_each_new_model_call_once() {
     let dir = tempfile::tempdir().unwrap();
     let mut recorder = reported(dir.path(), None);
-    recorder.turn_end(Some(CONVERSATION), Some("gemini-3.1-pro"));
-    recorder.flush();
+    report(&mut recorder, Some("gemini-3.1-pro"));
     let written = lines(dir.path());
     assert_eq!(written.len(), 2);
     assert_eq!(written[0]["id"], format!("{CONVERSATION}:1"));
@@ -142,8 +132,7 @@ fn a_turn_reports_each_new_model_call_once() {
     assert_eq!((&written[1]["input_tokens"], &written[1]["output_tokens"], &written[1]["cache_read_tokens"]), (&json!(2977), &json!(28), &json!(8604)));
     assert!(written.iter().all(|line| line.get("session_id").is_none() && line.get("session_file").is_none()), "a non-delegated session has no parent");
 
-    recorder.turn_end(Some(CONVERSATION), Some("gemini-3.1-pro"));
-    recorder.flush();
+    report(&mut recorder, Some("gemini-3.1-pro"));
     assert_eq!(lines(dir.path()).len(), 2, "a second turn must not report the same steps again");
 }
 
@@ -151,16 +140,14 @@ fn a_turn_reports_each_new_model_call_once() {
 fn a_restarted_app_does_not_report_earlier_calls_again() {
     let dir = tempfile::tempdir().unwrap();
     let mut first = reported(dir.path(), None);
-    first.turn_end(Some(CONVERSATION), Some("gemini-3.1-pro"));
-    first.flush();
+    report(&mut first, Some("gemini-3.1-pro"));
     assert_eq!(lines(dir.path()).len(), 2);
     let cursor: HashMap<String, i64> = serde_json::from_slice(&std::fs::read(dir.path().join("usage-cursor.json")).unwrap()).unwrap();
     assert_eq!(cursor.get(CONVERSATION).copied(), Some(3));
     drop(first);
 
     let mut restarted = reported(dir.path(), None);
-    restarted.turn_end(Some(CONVERSATION), Some("gemini-3.1-pro"));
-    restarted.flush();
+    report(&mut restarted, Some("gemini-3.1-pro"));
     assert_eq!(lines(dir.path()).len(), 2, "the persisted cursor keeps earlier calls from being reported again");
 }
 
@@ -176,14 +163,12 @@ fn an_unfinished_row_is_reported_once_it_finishes() {
     connection.execute("INSERT INTO steps (idx, status, metadata) VALUES (2, 1, x'4a080805100718034801')", []).unwrap();
     drop(connection);
 
-    recorder.turn_end(Some(CONVERSATION), None);
-    recorder.flush();
+    report(&mut recorder, None);
     assert_eq!(lines(dir.path()).len(), 1, "an unfinished step must not be reported");
     let connection = rusqlite::Connection::open(&db).unwrap();
     connection.execute("UPDATE steps SET status = 3 WHERE idx = 2", []).unwrap();
     drop(connection);
-    recorder.turn_end(Some(CONVERSATION), None);
-    recorder.flush();
+    report(&mut recorder, None);
     let written = lines(dir.path());
     assert_eq!(written.iter().map(|line| line["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>(), [format!("{CONVERSATION}:1"), format!("{CONVERSATION}:2")]);
 }
@@ -193,8 +178,7 @@ fn a_delegated_session_attributes_its_usage_to_the_parent() {
     let dir = tempfile::tempdir().unwrap();
     let parent = UsageParent { session_id: "omp-session".into(), session_file: Some(PathBuf::from("sessions/omp.jsonl")) };
     let mut recorder = reported(dir.path(), Some(parent));
-    recorder.turn_end(Some(CONVERSATION), None);
-    recorder.flush();
+    report(&mut recorder, None);
     let written = lines(dir.path());
     assert_eq!(written.len(), 2);
     assert_eq!(written[0]["model"], "antigravity");
@@ -210,8 +194,7 @@ fn an_unverified_version_reports_nothing() {
                     Some("1.5.24"), Some("1.5.25-beta"), Some("1.5.25+build."), Some("1.5.025"), Some("unknown1.5.25"),
                     Some("not a version"), Some("")] {
         recorder.set_version(version);
-        recorder.turn_end(Some(CONVERSATION), None);
-        recorder.flush();
+        report(&mut recorder, None);
         assert!(lines(dir.path()).is_empty(), "{version:?} must report nothing");
     }
 }
@@ -226,8 +209,7 @@ fn every_verified_patch_reads_the_fixture_identically() {
         let dir = tempfile::tempdir().unwrap();
         let mut recorder = reported(dir.path(), None);
         recorder.set_version(Some(version));
-        recorder.turn_end(Some(CONVERSATION), Some("gemini-3.1-pro"));
-        recorder.flush();
+        report(&mut recorder, Some("gemini-3.1-pro"));
         assert_eq!(lines(dir.path()).len(), 2, "{version} must report both fixture calls");
         match &expected {
             None => expected = Some(calls(dir.path())),
@@ -255,16 +237,14 @@ fn the_1_6_1_fixture_reports_its_model_calls_under_a_candidate_profile() {
     let recorder = || Recorder::at(conversations.clone(), dir.path().join("usage-cursor.json"), Some(dir.path().join("agent")), None);
     let mut unqualified = recorder();
     unqualified.set_version(Some("1.6.2"));
-    unqualified.turn_end(Some(CONVERSATION), Some("gemini-helium-high"));
-    unqualified.flush();
+    report(&mut unqualified, Some("gemini-helium-high"));
     assert!(lines(dir.path()).is_empty(), "an unqualified version reports nothing");
     drop(unqualified);
 
     let _guard = candidate_161();
     let mut qualified = recorder();
     qualified.set_version(Some("1.6.2"));
-    qualified.turn_end(Some(CONVERSATION), Some("gemini-helium-high"));
-    qualified.flush();
+    report(&mut qualified, Some("gemini-helium-high"));
     let written = lines(dir.path());
     assert_eq!(written.len(), 7);
     let expected = [
@@ -280,8 +260,7 @@ fn the_1_6_1_fixture_reports_its_model_calls_under_a_candidate_profile() {
         assert_eq!(line["id"], format!("{CONVERSATION}:{idx}"));
         assert_eq!((line["input_tokens"].as_u64(), line["output_tokens"].as_u64(), line["cache_read_tokens"].as_u64()), (Some(input), Some(output), Some(cache_read)));
     }
-    qualified.turn_end(Some(CONVERSATION), Some("gemini-helium-high"));
-    qualified.flush();
+    report(&mut qualified, Some("gemini-helium-high"));
     assert_eq!(lines(dir.path()).len(), 7, "a second turn must not report the same steps again");
 }
 
@@ -305,8 +284,7 @@ fn a_database_that_isnt_agy_format_reports_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let mut recorder = reported(dir.path(), None);
     std::fs::write(dir.path().join("conversations").join(format!("{CONVERSATION}.db")), "not a database").unwrap();
-    recorder.turn_end(Some(CONVERSATION), None);
-    recorder.flush();
+    report(&mut recorder, None);
     assert!(lines(dir.path()).is_empty());
 
     let db = dir.path().join("conversations").join(format!("{CONVERSATION}.db"));
@@ -316,9 +294,18 @@ fn a_database_that_isnt_agy_format_reports_nothing() {
     connection.execute("INSERT INTO steps (idx, status, metadata) VALUES (0, 3, x'4a01')", []).unwrap();
     connection.execute("INSERT INTO steps (idx, status, metadata) VALUES (1, 3, NULL)", []).unwrap();
     drop(connection);
-    recorder.turn_end(Some(CONVERSATION), None);
-    recorder.flush();
+    report(&mut recorder, None);
     assert!(lines(dir.path()).is_empty());
+
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    connection.execute("UPDATE steps SET metadata = x'4a021005' WHERE idx = 0", []).unwrap();
+    connection.execute("INSERT INTO steps VALUES (2, 3, x'4a01'), (3, 3, x'4a021006')", []).unwrap();
+    report(&mut recorder, None);
+    assert_eq!(lines(dir.path()).len(), 1, "a malformed step blocks later calls");
+    connection.execute("UPDATE steps SET metadata = NULL WHERE idx = 2", []).unwrap();
+    report(&mut recorder, None);
+    let written = lines(dir.path());
+    assert_eq!(written.iter().map(|call| call["input_tokens"].as_u64().unwrap()).collect::<Vec<_>>(), [5, 6]);
 }
 
 #[test]
@@ -326,10 +313,9 @@ fn a_missing_tokenmunchers_folder_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let mut recorder = reported(dir.path(), None);
     std::fs::remove_dir(dir.path().join("agent").join("tokenmunchers")).unwrap();
-    recorder.turn_end(Some(CONVERSATION), None);
-    recorder.flush();
+    report(&mut recorder, None);
     assert!(!dir.path().join("agent").join("tokenmunchers").exists());
-    assert!(recorder.worker.is_none(), "no worker is started when there is nowhere to report to");
+    assert!(recorder.worker.get().is_none(), "no worker is started when there is nowhere to report to");
 }
 
 #[test]
@@ -337,8 +323,7 @@ fn a_missing_conversation_database_is_skipped() {
     let dir = tempfile::tempdir().unwrap();
     let mut recorder = reported(dir.path(), None);
     std::fs::remove_file(dir.path().join("conversations").join(format!("{CONVERSATION}.db"))).unwrap();
-    recorder.turn_end(Some(CONVERSATION), None);
-    recorder.flush();
+    report(&mut recorder, None);
     assert!(lines(dir.path()).is_empty());
     recorder.turn_end(None, None);
     recorder.flush();

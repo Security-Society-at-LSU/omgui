@@ -1,7 +1,8 @@
 use super::*;
 
-fn call() -> Call {
-    Call { source: "agy", id: "conversation:1".into(), provider: "google-antigravity", model: "gemini".into(), ts: 1_700_000_000_000, input: 10, output: 2, cache_read: 3, session_id: None, session_file: None }
+fn call() -> Call<'static> {
+    let tokens = crate::usage::Tokens { input: 10, output: 2, cache_read: 3, ..Default::default() };
+    Call { id: "conversation:1".into(), model: "gemini", ts: 1_700_000_000_000, tokens, parent: None }
 }
 
 #[test]
@@ -15,7 +16,7 @@ fn a_missing_tokenmunchers_folder_is_left_alone() {
 fn a_call_without_tokens_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("tokenmunchers")).unwrap();
-    let empty = Call { input: 0, output: 0, cache_read: 0, ..call() };
+    let empty = Call { tokens: Default::default(), ..call() };
     append(dir.path(), &empty).unwrap();
     assert!(!dir.path().join("tokenmunchers").join("external-usage.jsonl").exists());
 }
@@ -46,7 +47,8 @@ fn lines_append_and_carry_the_optional_session() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("tokenmunchers")).unwrap();
     append(dir.path(), &call()).unwrap();
-    let owned = Call { session_id: Some("session".into()), session_file: Some(PathBuf::from("sessions/one.jsonl")), ..call() };
+    let parent = omgui_harness_api::UsageParent { session_id: "session".into(), session_file: Some(PathBuf::from("sessions/one.jsonl")) };
+    let owned = Call { parent: Some(&parent), ..call() };
     append(dir.path(), &owned).unwrap();
     let text = std::fs::read_to_string(dir.path().join("tokenmunchers").join("external-usage.jsonl")).unwrap();
     let lines: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
