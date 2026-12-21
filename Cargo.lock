@@ -3774,6 +3774,7 @@ dependencies = [
  "omgui-trust",
  "omgui-util-api",
  "process-wrap",
+ "scopeguard",
  "serde",
  "serde_json",
  "tokio",

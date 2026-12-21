@@ -20,13 +20,9 @@ pub fn confined(root: &Path, relative: &Path) -> io::Result<PathBuf> {
             Normal(name) => path.push(name),
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a relative path without '..'")),
         }
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if is_link(&meta) => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "symlinks are not permitted")),
-            Ok(meta) if parts.peek().is_some() && !meta.is_dir() => return Err(io::ErrorKind::NotADirectory.into()),
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+        let Some(meta) = optional(path.symlink_metadata())? else { continue };
+        if is_link(&meta) { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "symlinks are not permitted")); }
+        if parts.peek().is_some() && !meta.is_dir() { return Err(io::ErrorKind::NotADirectory.into()); }
     }
     Ok(path)
 }
@@ -40,18 +36,16 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<
 }
 
 pub fn write_atomic_checked(path: &Path, bytes: &[u8], mode: Option<u32>, before_commit: impl Fn() -> io::Result<()>) -> io::Result<()> {
-    let target = if path.is_symlink() { fs::canonicalize(path)? } else { path.to_path_buf() };
+    let resolved = path.is_symlink().then(|| path.canonicalize()).transpose()?;
+    let target = resolved.as_deref().unwrap_or(path);
     let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let mut parents = dir.ancestors().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p }).peekable();
-    let mut missing = Vec::new();
-    while let Some(parent) = parents.next_if(|p| !p.is_dir()) {
-        missing.push(parent);
-    }
+    let missing: Vec<_> = std::iter::from_fn(|| parents.next_if(|p| !p.is_dir())).collect();
     let staging = parents.next().ok_or(io::ErrorKind::NotFound)?;
     let mut tmp = tempfile::NamedTempFile::new_in(staging)?;
     tmp.write_all(bytes)?;
     let perms = platform::permissions(mode);
-    if let Some(perms) = perms.or_else(|| fs::metadata(&target).ok().map(|meta| meta.permissions())) {
+    if let Some(perms) = perms.or_else(|| target.metadata().ok().map(|meta| meta.permissions())) {
         tmp.as_file().set_permissions(perms)?;
     }
     tmp.as_file().sync_all()?;
@@ -66,13 +60,12 @@ pub fn write_atomic_checked(path: &Path, bytes: &[u8], mode: Option<u32>, before
             }
         }
         if staging != dir { before_commit()?; }
-        tmp.persist(&target)?;
+        tmp.persist(target)?;
         Ok(())
     };
-    if let Err(err) = commit() {
+    commit().inspect_err(|_| {
         for parent in created.into_iter().rev() { let _ = fs::remove_dir(parent); }
-        return Err(err);
-    }
+    })?;
     sync_dir(dir)
 }
 
@@ -85,8 +78,10 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T
     serde_json::from_slice(&b).map(Some).context(path.display())
 }
 
-pub fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    fs::read(path).map(Some).or_else(|err| if err.kind() == io::ErrorKind::NotFound { Ok(None) } else { Err(err) })
+pub fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> { optional(fs::read(path)) }
+
+fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    result.map(Some).or_else(|err| if err.kind() == io::ErrorKind::NotFound { Ok(None) } else { Err(err) })
 }
 
 pub use crate::platform::*;

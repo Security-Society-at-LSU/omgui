@@ -281,7 +281,8 @@ impl<M: Send + 'static> Engine<M> {
         (self.shared.dialect.command)(self.clone(), cmd)
     }
 
-    fn set_root(&self, name: &str, value: String) -> Result<()> {
+    async fn apply_setting(&self, name: &str, requested: String, cmd: Cmd) -> Result<()> {
+        let value = if let Json::String(applied) = self.run(cmd).await? { applied } else { requested };
         let ledger = self.shared.dialect.ledger;
         self.with(|m, w| w.set(ledger(m).session, name, value))
     }
@@ -313,9 +314,7 @@ impl<M: Send + 'static> HarnessSession for Engine<M> {
     }
 
     async fn set_model(&self, selection: ModelSelection) -> Result<()> {
-        let requested = selection.model.clone();
-        let applied = self.run(Cmd::SetModel(selection)).await?;
-        self.set_root(attr::MODEL, applied.as_str().map_or(requested, str::to_owned))
+        self.apply_setting(attr::MODEL, selection.model.clone(), Cmd::SetModel(selection)).await
     }
 
     async fn set_mode(&self, mode: SessionMode) -> Result<()> {
@@ -327,8 +326,7 @@ impl<M: Send + 'static> HarnessSession for Engine<M> {
     }
 
     async fn set_effort(&self, effort: String) -> Result<()> {
-        let applied = self.run(Cmd::SetEffort(effort.clone())).await?;
-        self.set_root(attr::EFFORT, applied.as_str().map_or(effort, str::to_owned))
+        self.apply_setting(attr::EFFORT, effort.clone(), Cmd::SetEffort(effort)).await
     }
 
     async fn compact(&self, instructions: Option<String>) -> Result<()> {

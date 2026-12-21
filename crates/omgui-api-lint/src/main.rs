@@ -36,42 +36,15 @@ struct Target {
     src_path: PathBuf,
 }
 
-impl Package {
-    fn check_api(&self, members: &BTreeMap<&str, layers::Layer<'_>>, problems: &mut Problems) {
-        let manifest = &self.manifest_path;
-        let from = self.name.as_str();
-        for dep in &self.dependencies {
-            let to = dep.name.as_str();
-            let target = members.get(to).copied();
-            let allowed = match (dep.kind.as_deref(), to) {
-                (Some("dev"), _) => from != "omgui-util-api" && matches!(target, None | Some(Contract)),
-                (None, "serde") => dep.features.iter().all(|feature| feature == "derive"),
-                (None, "serde_json") => matches!(from, "omgui-util-api" | "omgui-tools-api" | "omgui-ext-api"),
-                (None, "bytes") => from == "omgui-tools-api",
-                (None, _) => from != "omgui-util-api" && target == Some(Contract),
-                _ => false,
-            };
-            if !allowed {
-                let kind = dep.kind.as_deref().unwrap_or("normal");
-                problems.report(manifest, 1, format!("{from}: forbidden {kind} dependency {to}"));
-            }
-        }
-        let build = manifest.with_file_name("build.rs");
-        if build.exists() {
-            problems.report(&build, 1, "build.rs is forbidden");
-        }
-        for target in &self.targets {
-            let path = &target.src_path;
-            if target.kind.iter().any(|kind| kind == "custom-build") {
-                if *path != build {
-                    problems.report(path, 1, "custom build scripts are forbidden");
-                }
-                continue;
-            }
-            if target.kind.iter().any(|kind| kind == "proc-macro") {
-                problems.report(manifest, 1, "proc-macro crates are forbidden");
-            }
-            declarations::check(self, path, problems);
+impl Dependency {
+    fn allowed_in_api(&self, from: &str, target: Option<layers::Layer<'_>>) -> bool {
+        match (self.kind.as_deref(), self.name.as_str()) {
+            (Some("dev"), _) => from != "omgui-util-api" && matches!(target, None | Some(Contract)),
+            (None, "serde") => self.features.iter().all(|feature| feature == "derive"),
+            (None, "serde_json") => matches!(from, "omgui-util-api" | "omgui-tools-api" | "omgui-ext-api"),
+            (None, "bytes") => from == "omgui-tools-api",
+            (None, _) => from != "omgui-util-api" && target == Some(Contract),
+            _ => false,
         }
     }
 }
@@ -136,31 +109,35 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
             problems.report(manifest, 1, format!("unclassified workspace package: {from}"));
         }
         if source == Contract {
-            pkg.check_api(&members, &mut problems);
+            declarations::check(pkg, &mut problems);
         }
         for dep in &pkg.dependencies {
             let to = dep.name.as_str();
-            let Some(&target) = members.get(to) else { continue };
+            let target = members.get(to).copied();
+            if source == Contract && !dep.allowed_in_api(from, target) {
+                let kind = dep.kind.as_deref().unwrap_or("normal");
+                problems.report(manifest, 1, format!("{from}: forbidden {kind} dependency {to}"));
+            }
+            let Some(target) = target else { continue };
             if from == to || target == Contract { continue; }
             if dep.kind.is_none() && target == Primitive
                 && let Domain(owner) | Driver(owner) | Binding(owner) | Internal(owner) = source
             {
                 consumers.entry(to).or_default().insert(owner);
             }
-            let edge = format!("{from} -> {to}");
-            match (dep.kind.as_deref(), rule(source, target)) {
-                (Some("dev"), Rule::Private) => problems.report(manifest, 1, format!("forbidden private dev-edge: {edge}")),
-                (Some("dev"), Rule::Allowed) if target != Root => continue,
-                (Some("dev"), _) => {
-                    dev_edges.insert(edge, manifest);
+            let policy = rule(source, target);
+            if dep.kind.as_deref() == Some("dev") {
+                if policy == Rule::Private {
+                    problems.report(manifest, 1, format!("forbidden private dev-edge: {from} -> {to}"));
+                } else if policy != Rule::Allowed || target == Root {
+                    dev_edges.insert(format!("{from} -> {to}"), manifest);
                 }
-                (_, policy) => {
-                    if policy != Rule::Allowed {
-                        problems.report(manifest, 1, format!("forbidden boundary edge: {edge}"));
-                    }
-                    if source != Contract {
-                        edges.insert(edge, manifest);
-                    }
+            } else {
+                if policy != Rule::Allowed {
+                    problems.report(manifest, 1, format!("forbidden boundary edge: {from} -> {to}"));
+                }
+                if source != Contract {
+                    edges.insert((from, to), manifest);
                 }
             }
         }
@@ -181,7 +158,7 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         if entry.is_empty() {
             continue;
         }
-        let Some((from, to)) = entry.split_once(" -> ") else {
+        let Some(edge @ (from, to)) = entry.split_once(" -> ") else {
             problems.report(&path, index + 1, format!("invalid implementation edge entry: {entry}"));
             continue;
         };
@@ -191,17 +168,17 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         if previous.replace(entry).is_some_and(|prev| entry <= prev) {
             problems.report(&path, index + 1, format!("implementation edges must be strictly sorted and unique: {entry}"));
         }
-        if !edges.contains_key(entry) {
+        if !edges.contains_key(&edge) {
             problems.report(&path, 1, format!("stale implementation edge: remove {entry}"));
         }
-        allowed.insert(entry);
+        allowed.insert(edge);
     }
     println!("Implementation edges: {} (allowed: {})", edges.len(), allowed.len());
-    for (edge, manifest) in edges {
-        if !allowed.contains(edge.as_str()) {
-            problems.report(manifest, 1, format!("unexpected implementation edge: {edge}"));
+    for (edge @ (from, to), manifest) in edges {
+        if !allowed.contains(&edge) {
+            problems.report(manifest, 1, format!("unexpected implementation edge: {from} -> {to}"));
         }
-        println!("{edge}");
+        println!("{from} -> {to}");
     }
     if problems.messages.is_empty() {
         return Ok(ExitCode::SUCCESS);

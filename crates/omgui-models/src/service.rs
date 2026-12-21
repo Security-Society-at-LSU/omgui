@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 use futures::future::join_all;
 use omgui_account_api::{CommandSpec, LoginControl, LoginKind, LoginUpdate, SignInMethod, SignInState};
 use omgui_account_api::ports::{HarnessAccount, LoginStrategy, OmpProviderAccount};
+use omgui_exec::exec;
 use omgui_model_config::config::OmpConfig;
 use omgui_settings_api::OmpFiles;
 use omgui_settings_api::validation::{OmpFilesResolver, SettingsValidator};
@@ -17,7 +18,7 @@ use omgui_settings_api::selector::{Catalog, ModelInfo, ModelRef, RoleAssignment,
 use omgui_model_config::settings::{self, HarnessModel, ModelSettings, Section, ValidationError};
 use omgui_model_config::workflows::{Workflow, WorkflowFiles, WorkflowSnapshot};
 use omgui_util_api::LockExt;
-use omgui_util_api::error::{Errc, Error, Result, fail};
+use omgui_util_api::error::{Errc, Error, Result, err, fail};
 use tokio::sync::OnceCell;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -177,7 +178,7 @@ impl Backend {
     }
 
     fn harness(&self, id: &str) -> Result<&Account> {
-        self.0.parts.harnesses.iter().map(Arc::as_ref).find(|h| h.id() == id).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("unknown harness {id}")))
+        self.0.parts.harnesses.iter().map(Arc::as_ref).find(|h| h.id() == id).ok_or_else(|| err(Errc::NotFound, format!("unknown harness {id}")))
     }
 
     async fn refresh_login_providers(&self) -> Result<Vec<LoginProvider>> {
@@ -297,16 +298,18 @@ impl Backend {
         Ok(())
     }
 
-    pub fn submit_input(&self, key: &ProviderKey, text: String) {
+    fn send_control(&self, key: &ProviderKey, input: LoginControl) {
         if let Some(control) = self.0.logins.locked().get(key) {
-            let _ = control.send(LoginControl::SubmitInput(text));
+            let _ = control.send(input);
         }
     }
 
+    pub fn submit_input(&self, key: &ProviderKey, text: String) {
+        self.send_control(key, LoginControl::SubmitInput(text));
+    }
+
     pub fn cancel(&self, key: &ProviderKey) {
-        if let Some(control) = self.0.logins.locked().get(key) {
-            let _ = control.send(LoginControl::Cancel);
-        }
+        self.send_control(key, LoginControl::Cancel);
     }
 
     pub async fn credentials(&self, entry: &ProviderEntry) -> Result<Vec<Credential>> {
@@ -339,11 +342,9 @@ impl Backend {
                 if harness.sign_in_state().await != expected {
                     return fail(Errc::InvalidArgument, "The active sign in changed. Check the account again");
                 }
-                let process = omgui_exec::exec::command(&command.program, &command.args, &command.env, command.current_dir.as_deref());
-                let process = omgui_exec::exec::track_job(process, format!("{} sign-out", key.harness))?;
-                if let Err(error) = omgui_exec::exec::run_checked(process).await {
-                    return fail(Errc::Io, format!("`{}` failed: {error}", command_line(&command)));
-                }
+                let process = exec::command(&command.program, &command.args, &command.env, command.current_dir.as_deref());
+                let process = exec::track_job(process, format!("{} sign-out", key.harness))?;
+                exec::run_checked(process).await.map_err(|error| err(Errc::Io, format!("`{}` failed: {error}", command_line(&command))))?;
                 Ok(match harness.sign_in_state().await {
                     SignInState::SignedIn { method, .. } => Some(method_name(method)),
                     SignInState::SignedOut | SignInState::Unknown { .. } => None,
@@ -355,7 +356,7 @@ impl Backend {
 
     fn logout_command(&self, key: &ProviderKey) -> Result<(&Account, CommandSpec)> {
         let harness = self.harness(&key.harness)?;
-        let command = harness.logout_command().ok_or_else(|| omgui_util_api::error::err(Errc::Unsupported, format!("{} has no sign out", harness.name())))?;
+        let command = harness.logout_command().ok_or_else(|| err(Errc::Unsupported, format!("{} has no sign out", harness.name())))?;
         Ok((harness, command))
     }
 
@@ -418,14 +419,21 @@ impl Backend {
         let err = |location: &'static str| move |error: Error| vec![ValidationError { location: location.into(), message: error.message }];
         let SettingsDocuments { mut config, mut models, .. } = loaded.documents;
         let edited = settings::apply_settings(&mut config, &mut models, &loaded.settings, &settings)?;
-        let harness_edits: Vec<_> = settings.harnesses.iter().filter_map(|after| {
-            let before = loaded.settings.harnesses.iter().find(|b| b.harness == after.harness)?;
-            (before != after).then_some((self.harness(&after.harness).ok()?, before, after))
-        }).collect();
-        let errors: Vec<_> = harness_edits.iter().filter_map(|&(harness, _, after)| {
-            let message = check_harness_model(harness, after).err()?;
-            Some(ValidationError { location: harness.name().into(), message })
-        }).collect();
+        let mut errors = Vec::new();
+        let mut harness_edits = Vec::new();
+        for after in &settings.harnesses {
+            let Some(before) = loaded.settings.harnesses.iter().find(|b| b.harness == after.harness) else { continue };
+            if before == after { continue; }
+            let Ok(harness) = self.harness(&after.harness) else { continue };
+            let mut report = |message| errors.push(ValidationError { location: harness.name().into(), message });
+            if after.model.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                report(format!("model `{}` must have no spaces", after.model));
+            } else if !after.effort.is_empty() && !harness.efforts().contains(&after.effort.as_str()) {
+                report(format!("effort `{}` is not one of {}", after.effort, harness.efforts().join(", ")));
+            } else {
+                harness_edits.push((harness, before, after));
+            }
+        }
         if !errors.is_empty() { return Err(errors); }
         if edited.config {
             config.validate(self.0.parts.validator.as_ref()).await.map_err(err("config.yml"))?;
@@ -468,25 +476,15 @@ impl Backend {
     }
 }
 
-fn check_harness_model(harness: &Account, after: &HarnessModel) -> Result<(), String> {
-    if after.model.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(format!("model `{}` must have no spaces", after.model));
-    }
-    if !after.effort.is_empty() && !harness.efforts().contains(&after.effort.as_str()) {
-        return Err(format!("effort `{}` is not one of {}", after.effort, harness.efforts().join(", ")));
-    }
-    Ok(())
-}
-
 fn write_harness_model(harness: &Account, before: &HarnessModel, after: &HarnessModel) -> Result<()> {
-    let mut settings = harness.read_model()?;
-    if before.model != after.model {
-        settings.model = (!after.model.is_empty()).then(|| after.model.clone());
+    let mut current = harness.read_model()?;
+    for (field, old, new) in [
+        (&mut current.model, &before.model, &after.model),
+        (&mut current.effort, &before.effort, &after.effort),
+    ] {
+        if old != new { *field = (!new.is_empty()).then(|| new.clone()); }
     }
-    if before.effort != after.effort {
-        settings.effort = (!after.effort.is_empty()).then(|| after.effort.clone());
-    }
-    harness.write_model(&settings)
+    harness.write_model(&current)
 }
 
 fn command_credential(account: Option<&str>, command: &CommandSpec) -> Credential {

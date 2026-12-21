@@ -9,44 +9,39 @@ pub struct CliLogin {
 }
 
 impl LoginStrategy<mpsc::Receiver<LoginControl>, mpsc::Sender<LoginUpdate>> for CliLogin {
-    fn run(self: Box<Self>, controls: mpsc::Receiver<LoginControl>, updates: mpsc::Sender<LoginUpdate>) -> AccountFuture<'static, ()> {
-        Box::pin(self.execute(controls, updates))
-    }
-}
-
-impl CliLogin {
-    async fn execute(self, mut controls: mpsc::Receiver<LoginControl>, updates: mpsc::Sender<LoginUpdate>) {
-        let mut child = match process::spawn(&self.command) {
-            Ok(child) => child,
-            Err(err) => return drop(updates.send(LoginUpdate::Failed(err.message)).await),
-        };
-        let (tx, mut output) = mpsc::unbounded_channel();
-        tokio::spawn(pump(child.stdout.take().expect("piped stdout"), tx.clone()));
-        tokio::spawn(pump(child.stderr.take().expect("piped stderr"), tx));
-        let mut lines = LoginOutput::default();
-        let update = loop {
-            tokio::select! {
-                chunk = output.recv() => {
-                    for update in lines.push(chunk.as_deref().unwrap_or("\n")) {
-                        if updates.send(update).await.is_err() { return; }
+    fn run(self: Box<Self>, mut controls: mpsc::Receiver<LoginControl>, updates: mpsc::Sender<LoginUpdate>) -> AccountFuture<'static, ()> {
+        Box::pin(async move {
+            let mut child = match process::spawn(&self.command) {
+                Ok(child) => child,
+                Err(err) => return drop(updates.send(LoginUpdate::Failed(err.message)).await),
+            };
+            let (tx, mut output) = mpsc::unbounded_channel();
+            tokio::spawn(pump(child.stdout.take().expect("piped stdout"), tx.clone()));
+            tokio::spawn(pump(child.stderr.take().expect("piped stderr"), tx));
+            let mut lines = LoginOutput::default();
+            let update = loop {
+                tokio::select! {
+                    chunk = output.recv() => {
+                        for update in lines.push(chunk.as_deref().unwrap_or("\n")) {
+                            if updates.send(update).await.is_err() { return; }
+                        }
+                        if chunk.is_none() { break lines.exit(child.wait().await); }
                     }
-                    if chunk.is_none() { break lines.exit(child.wait().await); }
-                }
-                Some(control) = controls.recv() => match control {
-                    LoginControl::SubmitInput(text) => {
-                        if let Some(pipe) = &mut child.stdin {
+                    Some(control) = controls.recv() => match control {
+                        LoginControl::SubmitInput(text) => {
+                            let Some(pipe) = &mut child.stdin else { continue };
                             let line = format!("{}\n", text.trim_end_matches(['\r', '\n']));
                             if pipe.write_all(line.as_bytes()).await.is_err() || pipe.flush().await.is_err() { child.stdin = None; }
                         }
+                        LoginControl::Cancel => break match child.kill().await {
+                            Ok(()) => LoginUpdate::Cancelled,
+                            Err(err) => LoginUpdate::Failed(err.to_string()),
+                        },
                     }
-                    LoginControl::Cancel => break match child.kill().await {
-                        Ok(()) => LoginUpdate::Cancelled,
-                        Err(err) => LoginUpdate::Failed(err.to_string()),
-                    },
                 }
-            }
-        };
-        let _ = updates.send(update).await;
+            };
+            let _ = updates.send(update).await;
+        })
     }
 }
 

@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::ChildStdin;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard, broadcast, oneshot};
 use tokio::time::timeout;
 
@@ -64,13 +63,12 @@ struct ClientInner {
     handlers: RwLock<HashMap<String, Handler>>,
     pubkey: NodeKey,
     child: Mutex<Option<Box<dyn process_wrap::tokio::ChildWrapper>>>,
-    stdin: Mutex<Option<ChildStdin>>,
 }
 
 impl Drop for ClientInner {
     fn drop(&mut self) {
-        self.stdin.locked().take();
         if let Some(mut child) = self.child.locked().take() {
+            child.stdin().take();
             let deadline = Instant::now() + Duration::from_millis(250);
             while Instant::now() < deadline && !matches!(child.try_wait(), Ok(Some(_))) {
                 std::thread::sleep(Duration::from_millis(10));
@@ -99,8 +97,7 @@ fn handle_frame(client: Arc<ClientInner>, mut frame: Value) {
             };
             let _ = write_frame(client.write.lock().await, &reply).await;
         });
-    } else if let Some(id) = frame["id"].as_u64()
-        && let Some(tx) = client.pending.locked().remove(&id) {
+    } else if let Some(tx) = frame["id"].as_u64().and_then(|id| client.pending.locked().remove(&id)) {
         let result = match frame.get("error") {
             Some(e) => {
                 let code = serde_json::from_value(json!(e["code"].as_str())).unwrap_or(Errc::Internal);
@@ -120,11 +117,6 @@ impl std::fmt::Debug for NetdClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NetdClient").field("pid", &self.pid()).field("endpoint", &self.inner.endpoint).finish_non_exhaustive()
     }
-}
-
-fn daemon_detail(stderr_tail: &Option<omgui_exec::exec::StderrTail>, prefix: &str) -> String {
-    let tail = stderr_tail.as_ref().map(|t| t.joined()).unwrap_or_default();
-    if tail.is_empty() { prefix.to_string() } else { format!("{prefix}; stderr:\n{tail}") }
 }
 
 async fn connect_auth(
@@ -157,15 +149,19 @@ impl NetdClient {
         cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
         let mut cmd = omgui_exec::exec::job_tree(cmd, "OMGUI network companion".into())?;
         let mut child = cmd.spawn().map_err(|e| err(Errc::Io, format!("spawning {exe:?}: {e}")))?;
-        let mut stdin = child.stdin().take().ok_or_else(|| err(Errc::Io, "daemon stdin unavailable"))?;
         let stderr_tail = platform::stderr_tail(child.stderr().take())?;
+        let daemon_detail = |prefix: &str| {
+            let tail = stderr_tail.as_ref().map(|t| t.joined()).unwrap_or_default();
+            if tail.is_empty() { prefix.to_owned() } else { format!("{prefix}; stderr:\n{tail}") }
+        };
+        let stdin = child.stdin().as_mut().ok_or_else(|| err(Errc::Io, "daemon stdin unavailable"))?;
         let mut line = serde_json::to_vec(&json!({"pipe": endpoint, "secret": secret_hex}))?;
         line.push(b'\n');
         stdin.write_all(&line).await
-            .map_err(|e| err(Errc::Io, daemon_detail(&stderr_tail, &format!("writing bootstrap to daemon: {e}"))))?;
+            .map_err(|e| err(Errc::Io, daemon_detail(&format!("writing bootstrap to daemon: {e}"))))?;
         let abort = || match child.try_wait() {
             Ok(None) => None,
-            Ok(Some(_)) => Some(daemon_detail(&stderr_tail, "daemon exited")),
+            Ok(Some(_)) => Some(daemon_detail("daemon exited")),
             Err(e) => Some(format!("waiting on daemon: {e}")),
         };
         let stream = connect_auth(&endpoint, abort, 1, &secret, "control").await?;
@@ -179,7 +175,6 @@ impl NetdClient {
             handlers: RwLock::default(),
             pubkey: signer.public_key(),
             child: Mutex::new(Some(child)),
-            stdin: Mutex::new(Some(stdin)),
         });
         let weak = Arc::downgrade(&inner);
         let client = Arc::new(NetdClient { inner });
@@ -212,11 +207,12 @@ impl NetdClient {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.inner.pending.locked().insert(id, tx);
+        let pending = scopeguard::guard(id, |id| { self.inner.pending.locked().remove(&id); });
         write_frame(self.inner.write.lock().await, &json!({"id": id, "method": method, "params": params})).await
-            .inspect_err(|_| { self.inner.pending.locked().remove(&id); })
             .with_context(|| format!("calling {method}"))?;
-        let value = rx.await.map_err(|_| err(Errc::Closed, format!("control channel closed while calling {method}")))??;
-        serde_json::from_value(value).map_err(|e| err(Errc::Parse, format!("decoding {method} result: {e}")))
+        let response = rx.await.map_err(|_| err(Errc::Closed, format!("control channel closed while calling {method}")))?;
+        scopeguard::ScopeGuard::into_inner(pending);
+        serde_json::from_value(response?).map_err(|e| err(Errc::Parse, format!("decoding {method} result: {e}")))
     }
 
     pub fn register_handler(&self, method: &str, handler: Handler) { self.inner.handlers.write_ok().insert(method.to_string(), handler); }
@@ -230,13 +226,12 @@ impl NetdClient {
     pub fn is_running(&self) -> bool { self.inner.child.locked().as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) }
 
     pub async fn shutdown(&self) {
-        self.inner.stdin.locked().take();
-        let child = self.inner.child.locked().take();
-        if let Some(mut child) = child
-            && timeout(Duration::from_secs(1), child.wait()).await.is_err() {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-            }
+        let Some(mut child) = self.inner.child.locked().take() else { return };
+        child.stdin().take();
+        if timeout(Duration::from_secs(1), child.wait()).await.is_err() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
     }
 
     pub fn pid(&self) -> Option<u32> { self.inner.child.locked().as_ref().and_then(|c| c.id()) }
@@ -280,3 +275,6 @@ impl NetdSlot {
         if let Some(client) = client { client.shutdown().await; }
     }
 }
+
+#[cfg(test)]
+mod tests;

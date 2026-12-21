@@ -7,11 +7,28 @@ use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Expr, Item, Lit, Meta, TraitItem, Visibility};
 
-pub fn check(package: &Package, path: &Path, problems: &mut Problems) {
+pub fn check(package: &Package, problems: &mut Problems) {
     let roots = package.dependencies.iter().filter(|dep| dep.kind.is_none())
         .map(|dep| dep.rename.as_ref().unwrap_or(&dep.name).replace('-', "_")).collect();
-    Checker { roots, problems, scopes: Vec::new(), sources: Vec::new(), generics: Vec::new() }
-        .file(path, path.parent().unwrap());
+    let mut checker = Checker { roots, problems, scopes: Vec::new(), sources: Vec::new(), generics: Vec::new() };
+    let manifest = &package.manifest_path;
+    let build = manifest.with_file_name("build.rs");
+    if build.exists() {
+        checker.problems.report(&build, 1, "build.rs is forbidden");
+    }
+    for target in &package.targets {
+        let path = &target.src_path;
+        if target.kind.iter().any(|kind| kind == "custom-build") {
+            if *path != build {
+                checker.problems.report(path, 1, "custom build scripts are forbidden");
+            }
+            continue;
+        }
+        if target.kind.iter().any(|kind| kind == "proc-macro") {
+            checker.problems.report(manifest, 1, "proc-macro crates are forbidden");
+        }
+        checker.file(path, path.parent().unwrap());
+    }
 }
 
 struct Checker<'a> {

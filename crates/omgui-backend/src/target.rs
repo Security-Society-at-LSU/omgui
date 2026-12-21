@@ -62,12 +62,12 @@ impl Probe {
     }
 
     pub async fn probe(&self, executable: &Path, harness: &str, failure: impl Fn(&Path, &std::io::Error) -> String) -> Availability {
-        let failed = |status, reason: String| {
+        let failed = |status, reason: String, executable| {
             *self.0.locked() = ProbeState::Failed(reason.clone());
-            Availability::unavailable(status, reason)
+            Availability { executable, ..Availability::unavailable(status, reason) }
         };
         let Some(exe) = omgui_exec::program::which(executable) else {
-            return failed(AvailabilityStatus::NotInstalled, format!("`{}` not found", executable.display()));
+            return failed(AvailabilityStatus::NotInstalled, format!("`{}` not found", executable.display()), None);
         };
         match exec::probe_cli(&exe, &["--version"], Availability::PROBE_TIMEOUT).await {
             Ok(line) => {
@@ -76,10 +76,7 @@ impl Probe {
                 *self.0.locked() = ProbeState::Probed { version, profile };
                 Availability::ready(Some(exe), exec::parse_version(&line))
             }
-            Err(error) => {
-                let unavailable = failed(AvailabilityStatus::Failed, failure(&exe, &error));
-                Availability { executable: Some(exe), ..unavailable }
-            }
+            Err(error) => failed(AvailabilityStatus::Failed, failure(&exe, &error), Some(exe)),
         }
     }
 }
@@ -88,7 +85,7 @@ async fn version_line(exe: &Path) -> Result<String> {
     let mut cmd = Command::new(exe);
     platform::base_environment(&mut cmd);
     cmd.arg("--version");
-    let mut cmd = omgui_exec::exec::track_job(cmd, "CLI version probe".into())?;
+    let mut cmd = exec::track_job(cmd, "CLI version probe".into())?;
     let output = tokio::time::timeout(Availability::PROBE_TIMEOUT, exec::output(&mut cmd)).await
         .map_err(|_| err(Errc::Io, format!("`{}` didn't answer --version", exe.display())))??;
     if !output.status.success() { return fail(Errc::Io, format!("`{} --version` failed ({})", exe.display(), output.status)); }
