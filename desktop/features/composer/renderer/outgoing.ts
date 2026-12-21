@@ -3,7 +3,15 @@ import {describePromptFileType} from '../shared/promptFiles';
 import type {Draft} from './promptDraft';
 
 type Messages = Transcript['messages'];
+export type QueuedAction = 'edit' | 'cancel';
+export interface Submission {
+  receipt: string;
+  draft: Draft;
+  withdrawal?: {action: QueuedAction; navigation: number};
+}
+
 export interface Outgoing {
+  submission?: Submission;
   message: Messages[number];
   start: number;
   queueId?: string;

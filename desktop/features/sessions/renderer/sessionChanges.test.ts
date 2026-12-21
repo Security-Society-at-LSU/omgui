@@ -5,7 +5,7 @@ import type {SessionInvalidation} from '../../../ui/sessionFeed';
 import {createSessionChangeFeed} from './sessionChanges';
 
 test('text-only IDs do not hide a removal, resync or later structural change from the sidebar', () => {
-  const feed = createSessionChangeFeed();
+  const feed = createSessionChangeFeed(() => {});
   const updates: SessionInvalidation[] = [];
   feed.subscribe(change => updates.push(change));
   const batch: SessionInvalidation = {resync: false, removed: [], changed: ['a'], deltas: [
@@ -24,7 +24,8 @@ test('text-only IDs do not hide a removal, resync or later structural change fro
 
 test('the fallback resyncs during outages and stops after the feed recovers', t => {
   t.mock.timers.enable({apis: ['setInterval']});
-  const feed = createSessionChangeFeed();
+  const poll: boolean[] = [];
+  const feed = createSessionChangeFeed((_, polling) => poll.push(polling));
   const updates: SessionInvalidation[] = [];
   feed.subscribe(changes => updates.push(changes));
   let receive!: (changes: SessionChanges | null) => void;
@@ -49,11 +50,12 @@ test('the fallback resyncs during outages and stops after the feed recovers', t 
   receive(change);
   t.mock.timers.tick(60_000);
   assert.deepEqual(updates.splice(0), [recovered, change]);
+  assert.deepEqual(poll, [false, false, true, false, false]);
   disconnect();
 });
 
 test('recovery without a baseline invalidates stale controls even on an empty push', () => {
-  const feed = createSessionChangeFeed();
+  const feed = createSessionChangeFeed(() => {});
   const updates: SessionInvalidation[] = [];
   feed.subscribe(change => updates.push(change), 'active');
   const disconnect = feed.connect(receive => {
@@ -66,14 +68,13 @@ test('recovery without a baseline invalidates stale controls even on an empty pu
 });
 
 test('only transcripts see streaming text, even alongside another session finishing or disappearing', () => {
-  const feed = createSessionChangeFeed();
   const delta = {session: 'a', stream: 'stream', from: 0, to: 1, id: '2', role: 'assistant', text: 'reply'} as const;
   const text = {changed: ['a'], removed: [], resync: false, deltas: [delta]};
   const mixed = {...text, changed: ['a', 'b'], removed: ['c']};
   const transcripts: SessionInvalidation[] = [];
   const catalog: SessionInvalidation[] = [];
   const refreshed: string[] = [];
-  feed.subscribeMessages(changes => transcripts.push(changes));
+  const feed = createSessionChangeFeed(changes => transcripts.push(changes));
   feed.subscribe(changes => catalog.push(changes));
   for (const id of ['a', 'b', 'c']) feed.subscribe(() => refreshed.push(id), id);
   feed.publish(text);
@@ -81,4 +82,20 @@ test('only transcripts see streaming text, even alongside another session finish
   assert.deepEqual(transcripts, [text, mixed]);
   assert.deepEqual(catalog, [{changed: ['b'], removed: ['c'], resync: false}]);
   assert.deepEqual(refreshed, ['b', 'c']);
+});
+
+test('a late signal from a closed connection cannot restart polling or invalidate current readers', t => {
+  t.mock.timers.enable({apis: ['setInterval']});
+  const deliveries: SessionInvalidation[] = [];
+  const feed = createSessionChangeFeed(change => deliveries.push(change));
+  let stale!: (changes: SessionChanges | null) => void;
+  const close = feed.connect(listener => {
+    stale = listener;
+    return () => listener(null);
+  });
+  close();
+  stale({cursor: '1', resync: true, changed: [], removed: []});
+  stale(null);
+  t.mock.timers.tick(10_000);
+  assert.deepEqual(deliveries, []);
 });

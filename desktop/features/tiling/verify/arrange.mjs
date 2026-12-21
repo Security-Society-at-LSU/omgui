@@ -24,6 +24,16 @@ export async function exerciseTiling(window, BrowserWindow) {
   const expectWork = () => expectPage(contents, 'the orchard chat and retained draft',
     ({composer, hasMessage, headingIs}, title, reply, draft) => headingIs(title) && hasMessage(reply) &&
       composer?.value === draft, orchard.prompt, reply, draft);
+  const expectSplitChat = () => expectPage(contents, 'one editor per Chat with the same draft and only the original transcript',
+    ({paneFor, visible}, draft) => {
+      const original = paneFor('chat');
+      const copy = paneFor('chat#2');
+      if (!original || !copy || original === copy) return false;
+      return [original, copy].every(pane => {
+        const editors = [...pane.querySelectorAll('textarea[aria-label="Message"]')].filter(visible);
+        return editors.length === 1 && editors[0].value === draft;
+      }) && visible(original.querySelector('[aria-label="Transcript"]')) && !visible(copy.querySelector('[aria-label="Transcript"]'));
+    }, draft);
   const expectSession = () => expectPage(contents, 'a selected Session tab with its own content instead of chat',
     ({tabFor, transcript, visible}) => tabFor('session')?.getAttribute('aria-selected') === 'true' &&
       visible(document.querySelector('[aria-label="Pending decisions"]')) && !visible(transcript));
@@ -48,11 +58,7 @@ export async function exerciseTiling(window, BrowserWindow) {
 
   await split('chat', 'vertically', 'Chat');
   await clickButton(contents, 'Composer only', {pane: 'chat#2'});
-  await expectPage(contents, 'the second Chat shows just the shared draft', ({paneFor, visible}, draft) => {
-    const copy = paneFor('chat#2');
-    return copy?.querySelector('textarea[aria-label="Message"]')?.value === draft &&
-      !visible(copy.querySelector('[aria-label="Transcript"]')) && visible(paneFor('chat')?.querySelector('[aria-label="Transcript"]'));
-  }, draft);
+  await expectSplitChat();
   await expectPage(contents, 'the composer in a new pane below chat', ({paneRect}) => {
     const chat = paneRect('chat');
     const composer = paneRect('chat#2');
@@ -102,6 +108,7 @@ export async function exerciseTiling(window, BrowserWindow) {
   await waitFor(() => detached.isDestroyed(), () => 'Returning Composer did not close its native window');
   await focusWindow(window);
   await expectWork();
+  await expectSplitChat();
 
   await clickButton(contents, 'Show conversation', {pane: 'chat#2'});
   await expectPage(contents, 'the second Chat restores its transcript', ({paneFor, visible}) =>
@@ -115,6 +122,7 @@ export async function exerciseTiling(window, BrowserWindow) {
   await screenshot(contents, 'compact');
   await viewport(window, 1280, 800, false);
   await expectWork();
+  await expectSplitChat();
   await screenshot(contents);
 
   await clickButton(contents, 'Arrange layout', {pane: 'chat'});

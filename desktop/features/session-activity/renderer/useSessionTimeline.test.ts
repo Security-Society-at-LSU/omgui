@@ -3,7 +3,8 @@ import {test} from 'node:test';
 import {setImmediate} from 'node:timers/promises';
 import {parseTimelineUpdate} from '../shared/sessionTimeline';
 import type {ActivityRow, TimelineUpdate} from '../shared/api';
-import {applyTimelineUpdate, createTimelineReader} from './useSessionTimeline';
+import type {StateChange} from '../../../ui/sessionFeed';
+import {applyTimelineUpdate, createTimelineReader, createTimelineSessions, type TimelineView} from './useSessionTimeline';
 
 const turn: ActivityRow = {id: '2', kind: 'turn', ancestors: [], label: 'Turn'};
 const call: ActivityRow = {id: '9', kind: 'call', turn: '2', ancestors: ['2'], label: 'Read', status: 'running'};
@@ -77,4 +78,71 @@ test('timeline IPC preserves large IDs and zero readings but rejects invalid row
   for (const item of [{...row, chat: '0'}, {...row, context: {used: 0, window: 0}}, {...row, durationMs: -1}]) {
     assert.throws(() => parseTimelineUpdate(JSON.stringify({...update, rows: [item]})), TypeError);
   }
+});
+
+test('duplicate timelines share a cursor and projections until the last visible tile closes', async () => {
+  let subscriptions = 0;
+  const cursors: (string | null)[] = [];
+  const watch = createTimelineSessions((_listener, id) => {
+    assert.equal(id, 'a');
+    subscriptions++;
+    return () => { subscriptions--; };
+  }, async (_, revision) => {
+    cursors.push(revision);
+    if (!revision) return {...update, reset: true, rows: [turn]};
+    if (revision === '20') return {...update, revision: '21'};
+    return {...update, rows: [call], revision: '22'};
+  });
+  const first: TimelineView[] = [];
+  const second: TimelineView[] = [];
+  const a = watch('a', view => first.push(view));
+  const b = watch('a', view => second.push(view));
+  await setImmediate();
+  assert.equal(subscriptions, 1);
+  assert.deepEqual(cursors, [null]);
+  const projection = first[0].projection!;
+  assert.equal(projection.tree, second[0].projection!.tree);
+  assert.equal(projection.summary('omp'), second[0].projection!.summary('omp'));
+  a.refresh();
+  await setImmediate();
+  assert.equal(first.length, 1, 'empty updates advance the cursor without rebuilding the projection');
+  a.close();
+  assert.equal(subscriptions, 1);
+  b.refresh();
+  await setImmediate();
+  assert.equal(first.length, 1);
+  assert.deepEqual(second[1].projection!.rows, [turn, call]);
+  const late = watch('a', view => first.push(view));
+  assert.equal(first[1], second[1]);
+  late.close();
+  b.close();
+  assert.equal(subscriptions, 0);
+  const reopened = watch('a', () => {});
+  await setImmediate();
+  assert.deepEqual(cursors, [null, '20', '21', null]);
+  reopened.close();
+});
+
+test('removing a session discards a slow timeline read and resets the shared cursor', async () => {
+  let notify!: (change: StateChange) => void;
+  const cursors: (string | null)[] = [];
+  const watch = createTimelineSessions(listener => {
+    notify = listener;
+    return () => {};
+  }, async (_, revision) => {
+    cursors.push(revision);
+    return {...update, rows: [turn]};
+  });
+  const views: TimelineView[] = [];
+  const tile = watch('a', view => views.push(view));
+  await setImmediate();
+  tile.refresh();
+  notify({changed: [], removed: ['a'], resync: false});
+  await setImmediate();
+  assert.equal(views.length, 2);
+  assert.match(views[1].error!, /no longer available/);
+  tile.refresh();
+  await setImmediate();
+  assert.deepEqual(cursors, [null, '20', null]);
+  tile.close();
 });

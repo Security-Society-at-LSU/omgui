@@ -1,3 +1,4 @@
+import {createSubscriptions} from '../../../ui/subscriptions';
 import type {HistoryState, SessionSections, SessionGroups} from './api';
 import type {SessionRow} from '../../../app/shared/api';
 import {sessionTitle} from '../shared/api';
@@ -62,89 +63,147 @@ function sameRow(before: SessionRow, after: SessionRow, done: boolean | undefine
     && before.delegated === after.delegated && before.updated === after.updated;
 }
 
-export function createSessionHistoryLoader(
-  listSessions: () => Promise<SessionRow[]>,
-  publish: (state: HistoryState) => void,
-) {
+interface HistorySnapshot {
+  selectedId?: string | null;
+  newProject?: string;
+  active?: SessionRow;
+  history: HistoryState;
+  historyRows: SessionRow[];
+  rows: SessionRow[];
+  hasDelegated: boolean;
+}
+
+export function createSessionCatalog(listSessions: () => Promise<SessionRow[]>) {
+  const {subscribe, notify} = createSubscriptions();
+  const removed = new Set<(id: string) => void>();
+  const empty: SessionRow[] = [];
+  const listed = new Map<string, SessionRow>();
+  let snapshot: HistorySnapshot = {history: {status: 'loading'}, historyRows: empty, rows: empty, hasDelegated: false};
+  let created: SessionRow | undefined;
+  const navigation = {current: 0};
+  const selection = {get current() { return snapshot.selectedId ?? null; }};
+  const getRow = (id?: string | null) => id == null ? undefined : created?.id === id ? created : listed.get(id);
   let generation = 0;
-  let rows: SessionRow[] | undefined;
-  let selection: string | null = null;
-  let failure: string | undefined;
   let task: Promise<void> | undefined;
   let pending = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
-  function publishRows(current: SessionRow[]) {
-    rows = current;
-    publish(failure === undefined ? {status: 'ready', rows} : {status: 'error', detail: failure, rows});
+  function publish(history: HistoryState, {selectedId, newProject}: Pick<HistorySnapshot, 'selectedId' | 'newProject'> = snapshot) {
+    const historyRows = history.status === 'loading' ? empty : history.rows ?? empty;
+    if (historyRows !== snapshot.historyRows) {
+      listed.clear();
+      for (const row of historyRows) listed.set(row.id, row);
+      if (created && listed.has(created.id)) created = undefined;
+    }
+    const rows = !created ? historyRows
+      : snapshot.historyRows === historyRows && snapshot.rows[0] === created ? snapshot.rows : [created, ...historyRows];
+    const hasDelegated = rows === snapshot.rows ? snapshot.hasDelegated : rows.some(row => row.delegated);
+    snapshot = {history, historyRows, rows, hasDelegated, selectedId, newProject, active: getRow(selectedId)};
+    notify();
   }
 
-  function markSeen(id: string | null) {
-    selection = id;
-    if (id === null || !rows?.some(row => row.id === id && row.done)) return;
-    publishRows(rows.map(row => row.id === id ? {...row, done: false} : row));
+  function setCreated(row: SessionRow | undefined) {
+    const next = row && !listed.has(row.id) ? row : undefined;
+    if (next === created) return;
+    created = next;
+    publish(snapshot.history);
+  }
+
+  function projectChanged(project: string, renamedTo?: string) {
+    const renameDraft = snapshot.newProject === project;
+    if (created?.project?.trim() === project) created = {...created, project: renamedTo ?? null};
+    else if (!renameDraft) return;
+    publish(snapshot.history, {...snapshot, newProject: renameDraft ? renamedTo : snapshot.newProject});
+  }
+
+  function updateRows(rows: SessionRow[], target = snapshot) {
+    const {history} = snapshot;
+    publish(history.status === 'error' ? {...history, rows} : {status: 'ready', rows}, target);
+  }
+
+  function selectSession(selectedId: string | null, newProject?: string) {
+    navigation.current++;
+    const target = {...snapshot, selectedId, newProject};
+    if (selectedId !== null && listed.get(selectedId)?.done) {
+      updateRows(snapshot.historyRows.map(row => row.id === selectedId ? {...row, done: false} : row), target);
+    } else if (selectedId !== snapshot.selectedId || newProject !== snapshot.newProject) {
+      publish(snapshot.history, target);
+    }
+  }
+
+  function claimDraft() {
+    if (snapshot.selectedId === undefined) publish(snapshot.history, {selectedId: null});
   }
 
   function remove(id: string) {
     generation++;
-    if (!rows?.some(row => row.id === id)) return;
-    publishRows(rows.filter(row => row.id !== id));
+    if (created?.id === id) setCreated(undefined);
+    else if (listed.has(id)) updateRows(snapshot.historyRows.filter(row => row.id !== id));
   }
 
   function refresh({background = false} = {}) {
     clearTimeout(timer);
     timer = undefined;
-    if (!background && !rows) {
-      failure = undefined;
-      publish({status: 'loading'});
-    }
+    const {history} = snapshot;
+    if (!background && history.status === 'error' && !history.rows) publish({status: 'loading'});
     pending = true;
     return task ??= Promise.resolve().then(drain);
   }
 
   function invalidate() {
-    if (!task && !rows && failure === undefined) return void refresh({background: true});
+    if (!task && snapshot.history.status === 'loading') return void refresh({background: true});
     if (timer !== undefined) return;
     timer = setTimeout(() => { void refresh({background: true}); }, historyCoalesceMs);
   }
 
-  async function drain() {
-    while (pending) {
-      pending = false;
-      const request = generation;
-      try {
-        let next = await listSessions();
-        if (request !== generation) continue;
-        if (rows) {
-          const previous = new Map<string, SessionRow>();
-          for (const row of rows) previous.set(row.id, row);
-          let merged: SessionRow[] | undefined;
-          for (let index = 0; index < next.length; index++) {
-            const row = next[index];
-            const before = previous.get(row.id);
-            const completed = row.id !== selection && row.bound && !row.working && before
-              && (before.done || before.working || row.updated > before.updated);
-            const done = completed ? true : row.done;
-            const retained = before && sameRow(before, row, done) ? before
-              : done === row.done ? row : {...row, done};
-            if (!merged && rows[index] !== retained) merged = rows.slice(0, index);
-            merged?.push(retained);
-          }
-          if (!merged && rows.length === next.length && failure === undefined) continue;
-          next = merged ?? (rows.length === next.length ? rows : rows.slice(0, next.length));
-        }
-        failure = undefined;
-        publishRows(next);
-      } catch (error) {
-        if (request !== generation) continue;
-        const detail = error instanceof Error ? error.message : '';
-        if (detail === failure) continue;
-        failure = detail;
-        if (rows) publishRows(rows);
-        else publish({status: 'error', detail});
-      }
+  function reconcile(next: SessionRow[]) {
+    const {historyRows: rows} = snapshot;
+    if (!rows.length) return next.length ? next : rows;
+    let merged: SessionRow[] | undefined;
+    for (let index = 0; index < next.length; index++) {
+      const row = next[index];
+      const before = listed.get(row.id);
+      const completed = row.id !== selection.current && row.bound && !row.working && before
+        && (before.done || before.working || row.updated > before.updated);
+      const done = completed ? true : row.done;
+      const retained = before && sameRow(before, row, done) ? before
+        : done === row.done ? row : {...row, done};
+      if (!merged && rows[index] !== retained) merged = rows.slice(0, index);
+      merged?.push(retained);
     }
-    task = undefined;
+    return merged ?? (rows.length === next.length ? rows : rows.slice(0, next.length));
+  }
+
+  async function drain() {
+    try {
+      while (pending) {
+        pending = false;
+        const request = generation;
+        let next: SessionRow[];
+        try {
+          next = await listSessions();
+        } catch (error) {
+          if (request !== generation) continue;
+          const {history} = snapshot;
+          const detail = error instanceof Error ? error.message : '';
+          if (history.status === 'error' && history.detail === detail) continue;
+          const rows = history.status === 'loading' ? undefined : history.rows;
+          publish(rows ? {status: 'error', detail, rows} : {status: 'error', detail});
+          continue;
+        }
+        if (request !== generation) continue;
+        if (pending && selection.current && listed.has(selection.current) && !next.some(row => row.id === selection.current)) continue;
+        const rows = reconcile(next);
+        if (snapshot.history.status === 'ready' && snapshot.historyRows === rows) continue;
+        const previous = selection.current !== null && listed.has(selection.current) ? selection.current : null;
+        publish({status: 'ready', rows});
+        if (request === generation && previous !== null && selection.current === previous && !listed.has(previous)) {
+          for (const listener of removed) listener(previous);
+        }
+      }
+    } finally {
+      task = undefined;
+    }
   }
 
   function cancel() {
@@ -154,5 +213,14 @@ export function createSessionHistoryLoader(
     generation++;
   }
 
-  return {refresh, invalidate, cancel, markSeen, remove};
+  return {
+    subscribe,
+    getSnapshot: () => snapshot,
+    getRow, selection, navigation, claimDraft,
+    onRemoved(listener: (id: string) => void) {
+      removed.add(listener);
+      return () => { removed.delete(listener); };
+    },
+    refresh, invalidate, cancel, selectSession, remove, setCreated, projectChanged,
+  };
 }

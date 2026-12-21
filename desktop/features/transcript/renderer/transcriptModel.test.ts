@@ -505,3 +505,178 @@ test('a newer token observed during a read triggers recovery instead of replayin
   await Promise.resolve();
   assert.equal(shown(), 'base old new');
 });
+
+test('selected and delegated views share one stream until the last view leaves', async () => {
+  const {store, reads, pendingFrames, flushFrame} = transcripts();
+  const first = store.delegated('a');
+  const second = store.delegated('a');
+  let changes = 0;
+  const changed = () => { changes++; };
+  const leave = first.subscribe(changed);
+  store.select('a');
+  const close = second.subscribe(changed);
+  assert.deepEqual(reads.map(read => read.id), ['a']);
+  reads[0].resolve({...transcript('A'), stream: 'one'});
+  await Promise.resolve();
+  assert.equal(changes, 2);
+  assert.equal(first.getSnapshot(), store.getSnapshot());
+  leave();
+  leave();
+  push(store, append('one', 0, '1'));
+  store.select('b');
+  const selected = store.getSnapshot();
+  flushFrame();
+  assert.equal(changes, 3);
+  assert.equal(second.getSnapshot().data?.messages[0].text, 'A1');
+  assert.equal(store.getSnapshot(), selected);
+  assert.equal(store.getCached('a'), undefined);
+
+  store.select('a');
+  assert.equal(store.getLayoutSnapshot(), second.getSnapshot());
+  assert.equal(reads.length, 2);
+  close();
+  push(store, append('one', 1, '2'));
+  assert.equal(pendingFrames.size, 1);
+  store.select(null);
+  assert.equal(pendingFrames.size, 0);
+  assert.equal(store.getCached('a')?.data?.messages[0].text, 'A12');
+  assert.equal(changes, 3);
+});
+
+test('interleaved delegated and selected deltas have independent ordering and recovery', async () => {
+  const {store, reads, shown, flushFrame} = transcripts();
+  store.select('a');
+  const child = store.delegated('b');
+  const close = child.subscribe(() => {});
+  const childDelta = (from: number, text: string) => ({...append('cursor', from, text), session: 'b'});
+  push(store, childDelta(0, '1'), append('cursor', 0, '1'));
+  reads[1].resolve({...transcript('B'), stream: 'cursor'});
+  reads[0].resolve({...transcript('A'), stream: 'cursor'});
+  await Promise.resolve();
+  assert.equal(shown(), 'A1');
+  assert.equal(child.getSnapshot().data?.messages[0].text, 'B1');
+  push(store, childDelta(1, '2'), append('cursor', 1, '2'));
+  push(store, childDelta(3, 'gap'), append('cursor', 2, '3'));
+  flushFrame();
+  assert.equal(shown(), 'A123');
+  assert.equal(child.getSnapshot().data?.messages[0].text, 'B1');
+  assert.deepEqual(reads.map(read => read.id), ['a', 'b', 'b']);
+  reads[2].resolve({...transcript('B1234'), stream: 'fresh'});
+  await Promise.resolve();
+  push(store, {...append('fresh', 0, '5'), session: 'b'}, childDelta(4, 'late'));
+  flushFrame();
+  assert.equal(child.getSnapshot().data?.messages[0].text, 'B12345');
+  assert.equal(reads.length, 3);
+  close();
+});
+
+test('resync supersedes in-flight snapshots and removal discards delegated data and queued frames', async () => {
+  const {store, reads, shown, pendingFrames} = transcripts();
+  store.select('a');
+  const child = store.delegated('b');
+  const close = child.subscribe(() => {});
+  store.invalidate({resync: true, changed: [], removed: []});
+  reads[0].resolve(transcript('obsolete'));
+  reads[1].reject(new Error('late error'));
+  await Promise.resolve();
+  assert.equal(shown(), undefined);
+  assert.deepEqual(child.getSnapshot(), {id: 'b'});
+  assert.deepEqual(reads.map(read => read.id), ['a', 'b', 'a', 'b']);
+  reads[2].resolve(transcript('current'));
+  reads[3].resolve({...transcript('child'), stream: 'live'});
+  await Promise.resolve();
+  push(store, {...append('live', 0, ' buffered'), session: 'b'});
+  assert.equal(pendingFrames.size, 1);
+  store.invalidate({resync: false, changed: [], removed: ['b']});
+  assert.equal(pendingFrames.size, 0);
+  assert.deepEqual(child.getSnapshot(), {id: 'b'});
+  close();
+  assert.equal(store.getCached('b'), undefined);
+  const reopen = child.subscribe(() => {});
+  reads[5].resolve(transcript('reopened'));
+  reads[4].resolve(transcript('obsolete'));
+  await Promise.resolve();
+  assert.equal(child.getSnapshot().data?.messages[0].text, 'reopened');
+  assert.equal(shown(), 'current');
+  reopen();
+});
+
+test('idle cache pressure leaves observed sessions and the returning selection intact', async () => {
+  const {store, reads, shown} = transcripts();
+  const child = store.delegated('child');
+  const close = child.subscribe(() => {});
+  reads[0].resolve(transcript('child'));
+  for (let index = 0; index <= 6; index++) {
+    store.select(String(index));
+    reads.at(-1)!.resolve(transcript(String(index)));
+    await Promise.resolve();
+  }
+  store.select('0');
+  assert.equal(shown(), '0');
+  assert.equal(store.getSnapshot().revalidating, true);
+  close();
+  assert.equal(store.getCached('child')?.data?.messages[0].text, 'child');
+  assert.equal(store.getCached('1'), undefined);
+  assert.equal(store.getCached('2')?.data?.messages[0].text, '2');
+});
+
+test('delegated retries target only their session and the last unsubscribe cancels deferred reads', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const {store, reads} = transcripts();
+  store.select('a');
+  const child = store.delegated('b');
+  const close = child.subscribe(() => {});
+  reads[0].resolve(transcript('selected'));
+  reads[1].reject(new Error('disconnected'));
+  await Promise.resolve();
+  assert.equal(child.getSnapshot().error, 'disconnected');
+  const selected = store.getSnapshot();
+  child.refresh();
+  reads[2].resolve(transcript('recovered'));
+  await Promise.resolve();
+  assert.equal(child.getSnapshot().error, undefined);
+  store.refetch('b');
+  assert.equal(child.getSnapshot().revalidating, true);
+  reads[3].resolve(transcript('updated'));
+  await Promise.resolve();
+  assert.equal(child.getSnapshot().data?.messages[0].text, 'updated');
+  store.invalidate({resync: false, changed: ['b'], removed: []});
+  close();
+  t.mock.timers.tick(100);
+  assert.deepEqual(reads.map(read => read.id), ['a', 'b', 'b', 'b']);
+  assert.equal(store.getSnapshot(), selected);
+  assert.equal(store.getCached('b'), undefined);
+});
+
+test('slow reads survive polling and a reconnect can overtake an unresponsive read', async () => {
+  const {store, reads, shown} = transcripts();
+  const resync = {resync: true, changed: [], removed: []};
+  store.select('a');
+  for (const index of [0, 1]) {
+    store.invalidate(resync, true);
+    store.invalidate(resync, true);
+    reads[index].resolve(transcript(String(index)));
+    await Promise.resolve();
+    assert.equal(shown(), String(index));
+    assert.equal(reads.length, index + 2);
+  }
+  store.invalidate(resync);
+  reads[3].resolve(transcript('recovered'));
+  await Promise.resolve();
+  reads[2].resolve(transcript('obsolete'));
+  await Promise.resolve();
+  assert.equal(shown(), 'recovered');
+});
+
+test('promoting a failed delegated transcript retries it once', async () => {
+  const {store, reads, shown} = transcripts();
+  const close = store.delegated('child').subscribe(() => {});
+  reads[0].reject(new Error('offline'));
+  await Promise.resolve();
+  store.select('child');
+  close();
+  reads[1].resolve(transcript('recovered'));
+  await Promise.resolve();
+  assert.equal(shown(), 'recovered');
+  assert.equal(reads.length, 2);
+});

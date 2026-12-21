@@ -10,7 +10,6 @@ import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {TileTabs} from '../../../ui/TileTabs';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import type {Transcript} from '../../transcript/shared/api';
 import type {AgentItem, AgentPresence, BackgroundJobItem} from '../shared/api';
 import {isLatestNotice, isNotice, latestToolIndex} from '../../transcript/shared/api';
 import {
@@ -26,6 +25,8 @@ import {
   usePanelActions,
   usePanelNavigationGuard,
   useSessionActivity,
+  type TranscriptReading,
+  useActivitySessions,
   useSessionSnapshot,
 } from './sessionActivityModel';
 import {paintAnsiRange} from '../../../ui/ansiText';
@@ -244,14 +245,13 @@ function formatAgentSummary({summary}: AgentItem) {
   ].filter(Boolean).join(' · ');
 }
 
-type AgentTranscriptProps = {sessionId: string; agent: AgentItem} & (
-  | {refreshVersion: number; onClose?: never}
-  | {refreshVersion?: never; onClose: () => void}
-);
+function transcriptKey(session: string, node: number, preview: boolean) {
+  return JSON.stringify([session, node, preview]);
+}
 
-type TranscriptReading = {messages: Transcript['messages']; title?: string; working?: boolean};
+type AgentTranscriptProps = {sessionId: string; agent: AgentItem; onClose?: () => void};
 
-function AgentTranscript({sessionId, agent, refreshVersion, onClose}: AgentTranscriptProps) {
+function AgentTranscript({sessionId, agent, onClose}: AgentTranscriptProps) {
   const {MessageContent} = useSlots();
   const {nodeId, childSessionId, hasTranscript, canOpen, presence} = agent;
   const preview = onClose === undefined;
@@ -262,10 +262,12 @@ function AgentTranscript({sessionId, agent, refreshVersion, onClose}: AgentTrans
     }
     const {title, transcript} = await client().sessionAgentTranscript(id, nodeId);
     return {title, messages: transcript.messages, working: transcript.working};
-  }, [preview, nodeId, presence, childSessionId, hasTranscript, refreshVersion]);
+  }, [preview, nodeId, presence, childSessionId, hasTranscript]);
 
   const poll = preview && presence === 'live' ? pollPreview : undefined;
-  const {current: {snapshot, error}} = useSessionSnapshot(sessionId, available, load, 'no-feed', poll);
+  const {transcripts} = useActivitySessions();
+  const key = transcriptKey(sessionId, nodeId, preview);
+  const {current: {snapshot, error}} = useSessionSnapshot(transcripts, sessionId, available, load, 'no-feed', poll, key);
   if (!available) return <Text type="supporting">No transcript available.</Text>;
 
   function content() {
@@ -321,13 +323,12 @@ interface AgentCardProps {
   sessionId: string | null;
   previews: ReturnType<typeof useExpandedNodes>;
   details: ReturnType<typeof useExpandedNodes>;
-  refreshVersion: number;
   onSelectSession: (id: string) => void;
   openTranscript: (agent: AgentItem) => void;
 }
 
 function AgentCard({
-  agent, panel, sessionId, previews, details, refreshVersion, onSelectSession, openTranscript,
+  agent, panel, sessionId, previews, details, onSelectSession, openTranscript,
 }: AgentCardProps) {
   const {nodeId, childSessionId} = agent;
   const previewOpen = previews.ids.has(nodeId);
@@ -373,7 +374,7 @@ function AgentCard({
       </HStack>
 
       {previewOpen && sessionId && (
-        <AgentTranscript sessionId={sessionId} agent={agent} refreshVersion={refreshVersion} />
+        <AgentTranscript sessionId={sessionId} agent={agent} />
       )}
 
       {detailsOpen && agent.details && (
@@ -421,7 +422,7 @@ function LiveAgentsContent(props: LiveAgentsProps) {
   const presence = selectedPresence ?? 'live';
   const previews = useExpandedNodes();
   const details = useExpandedNodes();
-  const [refreshVersion, setRefreshVersion] = useState(0);
+  const {transcripts} = useActivitySessions();
   const [transcriptAgent, setTranscriptAgent] = useState<AgentItem>();
 
   useEffect(() => {
@@ -458,7 +459,7 @@ function LiveAgentsContent(props: LiveAgentsProps) {
             />
             <Button size="sm" variant="ghost" label="Refresh" onClick={() => {
               refresh();
-              setRefreshVersion(version => version + 1);
+              if (sessionId) for (const node of previews.ids) transcripts.refresh(transcriptKey(sessionId, node, true));
             }} />
           </HStack>
         </HStack>}
@@ -474,7 +475,7 @@ function LiveAgentsContent(props: LiveAgentsProps) {
         <ActivityList panel={panel} empty={`No ${presence} agents in this session.`}>
           {visibleAgents.map(agent => (
             <AgentCard key={agent.nodeId} agent={agent} panel={panel} sessionId={shown ? sessionId : null}
-              previews={previews} details={details} refreshVersion={refreshVersion}
+              previews={previews} details={details}
               onSelectSession={onSelectSession} openTranscript={setTranscriptAgent} />
           ))}
         </ActivityList>

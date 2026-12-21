@@ -1,12 +1,18 @@
 import {client} from './client';
 import type {DelegatedChild} from './api';
-import {useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {
+  createContext, createElement, type ReactNode, useCallback, useContext, useEffect, useLayoutEffect,
+  useMemo, useRef, useState,
+} from 'react';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import type {
   ActivityTone, AgentItem, AgentPresence, BackgroundJobItem, BtwRecord, BtwSnapshot, HarnessAvailabilityStatus,
-  SessionActivitySnapshot, SessionTreeRow,
+  SessionActivitySnapshot, SessionTreeRow, SessionTreeSnapshot, AgentTranscriptPayload,
 } from '../shared/api';
-import {sessionStateChanged, SessionFeed} from '../../../ui/sessionFeed';
+import {sessionStateChanged, SessionFeed, useSessionChanges} from '../../../ui/sessionFeed';
+import {createTimelineSessions, useTimeline} from './useSessionTimeline';
+
+export type TranscriptReading = Pick<AgentTranscriptPayload['transcript'], 'messages'> & {title?: string; working?: boolean};
 
 export const AGENT_TAIL_LINES = 200;
 const FEED_REFRESH_MS = 200;
@@ -14,42 +20,35 @@ const FEED_REFRESH_MS = 200;
 type ChangeScope<T> = 'all' | 'selected' | 'no-feed'
   | ((snapshot: T | undefined, changed: readonly string[], removed: readonly string[]) => boolean);
 
-export function useSessionSnapshot<T>(
-  sessionId: string | null,
-  shown: boolean,
-  load: ((sessionId: string) => Promise<T>) & {invalidate?: (id: string) => void},
-  scope: ChangeScope<T>,
-  pollInterval?: (snapshot: T | undefined, failed: boolean) => number | undefined,
-) {
-  const feed = useContext(SessionFeed);
-  const subscribe = scope === 'no-feed' ? undefined : feed!.subscribe;
-  const [current, setCurrent] = useState<{id?: string; snapshot?: T; error?: string}>({});
-  const requestRef = useRef<() => void>(undefined);
-  const updateVersion = useRef(0);
-  const refresh = useCallback(() => {
-    if (sessionId) load.invalidate?.(sessionId);
-    requestRef.current?.();
-  }, [load, sessionId]);
-  const updateSnapshot = useCallback((update: (snapshot: T) => T) => {
-    updateVersion.current++;
-    setCurrent(prev => prev.snapshot === undefined ? prev : {...prev, snapshot: update(prev.snapshot)});
-    refresh();
-  }, [refresh]);
+type Snapshot<T> = {snapshot?: T; error?: string};
+type SnapshotLoad<T> = (id: string) => Promise<T>;
+type Poll<T> = (snapshot: T | undefined, failed: boolean) => number | undefined;
+type Observer<T> = {receive: (value: Snapshot<T>) => void; scope: ChangeScope<T>; poll?: Poll<T>};
+type Subscribe = ReturnType<typeof useSessionChanges>;
 
-  useEffect(() => {
-    if (!shown || !sessionId) return;
-    const id = sessionId;
-    let active = true;
+export function createSnapshotSessions<T>(subscribe: Subscribe) {
+  const sessions = new Map<string, ReturnType<typeof open>>();
+
+  function open(key: string, id: string, load: SnapshotLoad<T>) {
+    const observers = new Set<Observer<T>>();
+    let current: Snapshot<T> = {};
+    let scope: ChangeScope<T> | undefined;
+    let unsubscribe: (() => void) | undefined;
     let running = false;
     let queued = false;
-    let snapshot: T | undefined;
-    let timer: number | undefined;
+    let version = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let feedScheduled = false;
     let lastReadAt = -Infinity;
 
+    function publish(value: Snapshot<T>) {
+      current = value;
+      for (const observer of observers) observer.receive(value);
+    }
+
     function request() {
-      if (!active || queued) return;
-      window.clearTimeout(timer);
+      if (!observers.size || queued) return;
+      clearTimeout(timer);
       timer = undefined;
       feedScheduled = false;
       queued = true;
@@ -57,74 +56,160 @@ export function useSessionSnapshot<T>(
     }
 
     async function run() {
-      if (!active) return;
+      if (!observers.size) return;
       queued = false;
       running = true;
       lastReadAt = performance.now();
-      let failed = false;
-      const version = updateVersion.current;
-      const isCurrent = () => active && version === updateVersion.current;
+      const reading = version;
       try {
-        const next = await load(id);
-        if (!isCurrent()) return;
-        snapshot = next;
-        setCurrent({id, snapshot});
+        const snapshot = await load(id);
+        if (reading === version) publish({snapshot});
       } catch (error) {
-        if (!isCurrent()) return;
-        failed = true;
-        setCurrent(prev => ({id, snapshot: prev.id === id ? prev.snapshot : undefined, error: errorMessage(error)}));
+        if (reading === version) publish({...current, error: errorMessage(error)});
       } finally {
         running = false;
-        if (active && queued) queueMicrotask(run);
-        else if (active && timer === undefined) {
-          const interval = pollInterval?.(snapshot, failed);
-          if (interval !== undefined) timer = window.setTimeout(request, interval);
+        if (queued) queueMicrotask(run);
+        else if (timer === undefined) {
+          let delay = Infinity;
+          for (const {poll} of observers) {
+            const interval = poll?.(current.snapshot, current.error !== undefined);
+            if (interval !== undefined) delay = Math.min(delay, interval);
+          }
+          if (delay < Infinity) timer = setTimeout(request, delay);
         }
       }
     }
 
-    requestRef.current = request;
-    const unsubscribe = subscribe?.(changes => {
-      load.invalidate?.(id);
-      if (typeof scope === 'function' && !sessionStateChanged(changes, id)
-        && !scope(running ? undefined : snapshot, changes.changed, changes.removed)) return;
-      if (queued || feedScheduled) return;
-      const delay = lastReadAt + FEED_REFRESH_MS - performance.now();
-      if (delay <= 0) request();
-      else {
-        window.clearTimeout(timer);
-        feedScheduled = true;
-        timer = window.setTimeout(request, delay);
-      }
-    }, scope === 'selected' ? id : undefined);
-    request();
-    return () => {
-      active = false;
-      requestRef.current = undefined;
+    function follow(next: ChangeScope<T>) {
+      if (scope === next) return;
       unsubscribe?.();
-      window.clearTimeout(timer);
+      scope = next;
+      if (next === 'no-feed') return;
+      unsubscribe = subscribe(changes => {
+        if (typeof next === 'function' && !sessionStateChanged(changes, id)
+          && !next(running ? undefined : current.snapshot, changes.changed, changes.removed)) return;
+        if (queued || feedScheduled) return;
+        const delay = lastReadAt + FEED_REFRESH_MS - performance.now();
+        if (delay <= 0) request();
+        else {
+          clearTimeout(timer);
+          feedScheduled = true;
+          timer = setTimeout(request, delay);
+        }
+      }, next === 'selected' ? id : undefined);
+    }
+
+    return {
+      join(observer: Observer<T>) {
+        observers.add(observer);
+        const wider = scope === 'selected' && observer.scope !== 'selected';
+        if (scope === undefined || wider) follow(observer.scope);
+        if (wider && running) version++;
+        if (observers.size === 1 || wider || current.error !== undefined || scope === 'no-feed') {
+          if (!running || wider || current.snapshot !== undefined) request();
+        } else if (!queued && !running && !feedScheduled && current.snapshot !== undefined) {
+          observer.receive(current);
+        }
+        return () => {
+          if (!observers.delete(observer)) return;
+          if (!observers.size) {
+            version++;
+            sessions.delete(key);
+            unsubscribe?.();
+            clearTimeout(timer);
+          } else {
+            const remaining = [...observers];
+            if (remaining.every(other => other.scope === 'selected')) follow('selected');
+            if (!feedScheduled && !remaining.some(other => other.poll)) {
+              clearTimeout(timer);
+              timer = undefined;
+            }
+          }
+        };
+      },
+      refresh(update?: (snapshot: T) => T) {
+        version++;
+        if (update && current.snapshot !== undefined) {
+          publish({...current, snapshot: update(current.snapshot)});
+        }
+        request();
+      },
     };
-  }, [subscribe, sessionId, shown, load, scope, pollInterval]);
-
-  return {current: current.id === sessionId ? current : {}, refresh, updateSnapshot};
-}
-
-export function createActivityRead(load: (id: string) => Promise<SessionActivitySnapshot>) {
-  const pending = new Map<string, Promise<SessionActivitySnapshot>>();
-  function read(id: string) {
-    const existing = pending.get(id);
-    if (existing) return existing;
-    const request = load(id).finally(() => {
-      if (pending.get(id) === request) pending.delete(id);
-    });
-    pending.set(id, request);
-    return request;
   }
-  read.invalidate = (id: string) => pending.delete(id);
-  return read;
+
+  return {
+    watch(key: string, id: string, load: SnapshotLoad<T>, observer: Observer<T>) {
+      let reader = sessions.get(key);
+      if (!reader) {
+        reader = open(key, id, load);
+        sessions.set(key, reader);
+      }
+      return reader.join(observer);
+    },
+    refresh(key: string, update?: (snapshot: T) => T) {
+      sessions.get(key)?.refresh(update);
+    },
+  };
 }
 
-const readActivity = createActivityRead(id => client().sessionActivity(id));
+function createActivitySessions(subscribe: Subscribe) {
+  return {
+    timelines: createTimelineSessions(subscribe),
+    activity: createSnapshotSessions<SessionActivitySnapshot>(subscribe),
+    trees: createSnapshotSessions<SessionTreeSnapshot>(subscribe),
+    questions: createSnapshotSessions<BtwSnapshot>(subscribe),
+    transcripts: createSnapshotSessions<TranscriptReading>(subscribe),
+  };
+}
+
+type ActivityReaders = ReturnType<typeof createActivitySessions>;
+const ActivitySessions = createContext<ActivityReaders | null>(null);
+
+export function ActivitySessionProvider({children}: {children: ReactNode}) {
+  const subscribe = useSessionChanges();
+  const value = useMemo(() => createActivitySessions(subscribe), [subscribe]);
+  return createElement(ActivitySessions.Provider, {value}, children);
+}
+
+export function useActivitySessions(): ActivityReaders {
+  const sessions = useContext(ActivitySessions);
+  const feed = useContext(SessionFeed);
+  return useMemo(() => sessions ?? createActivitySessions(feed?.subscribe ?? (() => () => {})), [sessions, feed]);
+}
+
+export function useSessionTimeline(id: string | null, shown: boolean): ReturnType<typeof useTimeline> {
+  return useTimeline(useActivitySessions().timelines, id, shown);
+}
+
+export function useSessionSnapshot<T>(
+  sessions: ReturnType<typeof createSnapshotSessions<T>>,
+  sessionId: string | null,
+  shown: boolean,
+  load: SnapshotLoad<T>,
+  scope: ChangeScope<T>,
+  poll?: Poll<T>,
+  key = sessionId,
+) {
+  const [state, setState] = useState<{sessions: typeof sessions; key: string; current: Snapshot<T>}>();
+  const refresh = useCallback(() => { if (key) sessions.refresh(key); }, [sessions, key]);
+  const updateSnapshot = useCallback((update: (snapshot: T) => T) => {
+    if (key) sessions.refresh(key, update);
+  }, [sessions, key]);
+
+  useEffect(() => {
+    if (!shown || !sessionId || !key) return;
+    return sessions.watch(key, sessionId, load, {
+      scope,
+      poll,
+      receive: current => setState({sessions, key, current}),
+    });
+  }, [sessions, sessionId, key, shown, load, scope, poll]);
+
+  const current: Snapshot<T> = state?.sessions === sessions && state.key === key ? state.current : {};
+  return {current, refresh, updateSnapshot};
+}
+
+const readActivity = (id: string) => client().sessionActivity(id);
 
 export function localActivitySession(session: string | null) {
   return session?.startsWith('peer:') ? null : session;
@@ -148,7 +233,8 @@ export const activityRefresh = {
 
 export function useSessionActivity(sessionId: string | null, shown: boolean, view: keyof typeof activityRefresh) {
   const {scope, poll} = activityRefresh[view];
-  const {current, refresh} = useSessionSnapshot(localActivitySession(sessionId), shown, readActivity, scope, poll);
+  const {activity} = useActivitySessions();
+  const {current, refresh} = useSessionSnapshot(activity, localActivitySession(sessionId), shown, readActivity, scope, poll);
   return {current, refresh};
 }
 

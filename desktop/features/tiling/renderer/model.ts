@@ -1,6 +1,6 @@
 import {adjacentPane, defaultLayout, findNode, validMinimum, MAX_LAYOUT_TILES, MAX_RATIO, MIN_RATIO} from '../shared/layout';
-import {builtinKind, type HiddenPane, type LayoutState, type Pane, type Split, type Tile, type TileMinimum, type Tree} from '../shared/api';
-import {parseUserTileInstance} from '../../user-tiles/shared/api';
+import {builtinKind, isBuiltinInstance, isBuiltinTile, type HiddenPane, type LayoutState, type Pane, type Split, type Tile, type TileMinimum, type Tree} from '../shared/api';
+import {parseUserTileInstance, type UserTileInstance} from '../../user-tiles/shared/api';
 
 export type LayoutAction =
   | {type: 'focus' | 'maximize' | 'hide' | 'restore'; pane: string}
@@ -22,6 +22,48 @@ export function visibleTiles(panes: readonly Pane[], maximized: Pane | undefined
   else if (maximized) active.add(maximized.active);
   else for (const pane of panes) active.add(pane.active);
   return active;
+}
+
+type Attachment = 'pane' | 'window' | 'hidden';
+const noInstances: ReadonlyMap<Tile, unknown> = new Map();
+
+export function tileLifecycle({
+  panes, hidden = [], maximized, compact = false, windows = noInstances, mounted = noInstances,
+}: {
+  panes: readonly Pane[];
+  hidden?: readonly Pane[];
+  maximized?: Pane;
+  compact?: boolean;
+  windows?: ReadonlyMap<Tile, unknown>;
+  mounted?: ReadonlyMap<Tile, unknown>;
+}) {
+  const docked = panes.flatMap(pane => pane.tabs);
+  const placed = new Set([...docked, ...windows.keys()]);
+  for (const pane of hidden) for (const tile of pane.tabs) placed.add(tile);
+  const instanceIds = new Map<UserTileInstance, string>();
+  for (const tile of placed) {
+    if (!isBuiltinInstance(tile)) instanceIds.set(tile, parseUserTileInstance(tile)!.definitionId);
+  }
+
+  const attachments = new Map<Tile, Attachment>();
+  let hostsChanged = false;
+  for (const tile of mounted.keys()) {
+    if (isBuiltinTile(tile) || placed.has(tile)) attachments.set(tile, 'hidden');
+    else hostsChanged = true;
+  }
+  const visible = visibleTiles(panes, maximized, compact, windows.keys());
+  for (const tile of visible) {
+    if (!mounted.has(tile)) hostsChanged = true;
+    attachments.set(tile, windows.has(tile) ? 'window' : 'pane');
+  }
+
+  const portals: Tile[] = [...attachments.keys()].filter(isBuiltinInstance);
+  for (const tile of visible) if (!isBuiltinInstance(tile)) portals.push(tile);
+  return {
+    docked, placed, instanceIds, attachments, visible, portals, hostsChanged,
+    canAdd: placed.size < MAX_LAYOUT_TILES,
+    canClose: docked.length > 1,
+  };
 }
 
 export function tileChoices<T extends {value: Tile | {id: string}}>(

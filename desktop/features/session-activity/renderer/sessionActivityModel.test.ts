@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {setImmediate} from 'node:timers/promises';
-import type {AgentItem, BackgroundJobItem, BtwRecord, SessionTreeRow} from '../shared/api';
+import type {AgentItem, BackgroundJobItem, BtwRecord, SessionActivitySnapshot, SessionTreeRow} from '../shared/api';
+import type {StateChange} from '../../../ui/sessionFeed';
 import {
   activityRefresh,
   agentCountsByPresence,
   btwUnavailableMessage,
   canAskBtw,
   chooseInitialAgentPresence,
-  createActivityRead,
+  createSnapshotSessions,
   delegatedChildren,
   localActivitySession,
   filterAgentsByPresence,
@@ -71,31 +72,54 @@ test('only the agents panel follows child changes and polls for live delegated p
 });
 
 test('panels share in-flight reads until invalidation and stale responses cannot evict the new read', async () => {
-  let reads = 0;
-  const read = createActivityRead(async sessionId => {
-    const nowMs = ++reads;
-    if (nowMs === 2) await setImmediate();
-    return {sessionId, nowMs, agents: [], jobs: [], waitBlocked: false};
-  });
-  const first = read('a');
-  const shared = read('a');
-  read.invalidate('a');
-  const next = read('a');
-  await first;
-  const results = await Promise.all([first, shared, next, read('a'), read('b')]);
-  assert.deepEqual(results.map(snapshot => snapshot.nowMs), [1, 1, 2, 2, 3]);
-  assert.equal((await read('a')).nowMs, 4);
+  const sessions = createSnapshotSessions<number>(() => () => {});
+  const reads: ((value: number) => void)[] = [];
+  const load = () => new Promise<number>(resolve => reads.push(resolve));
+  const seen: number[] = [];
+  function join(id: string) {
+    return sessions.watch(id, id, load, {scope: 'no-feed', receive: value => seen.push(value.snapshot!)});
+  }
+  const first = join('a');
+  await setImmediate();
+  const duplicate = join('a');
+  assert.equal(reads.length, 1);
+  sessions.refresh('a');
+  reads[0](1);
+  await setImmediate();
+  assert.deepEqual(seen, []);
+  const other = join('b');
+  await setImmediate();
+  assert.equal(reads.length, 3);
+  reads[1](2);
+  reads[2](3);
+  await setImmediate();
+  assert.deepEqual(seen, [2, 2, 3]);
+  first();
+  duplicate();
+  other();
+  const reopened = join('a');
+  await setImmediate();
+  assert.equal(reads.length, 4);
+  reads[3](4);
+  await setImmediate();
+  assert.equal(seen.at(-1), 4);
+  reopened();
 });
 
 test('a failed activity read does not prevent retrying the same chat', async () => {
   let offline = true;
-  const read = createActivityRead(async sessionId => {
+  const sessions = createSnapshotSessions<string>(() => () => {});
+  const seen: (string | undefined)[] = [];
+  const close = sessions.watch('a', 'a', async sessionId => {
     if (offline) throw new Error('offline');
-    return {sessionId, nowMs: 0, agents: [], jobs: [], waitBlocked: false};
-  });
-  await assert.rejects(read('a'), /offline/);
+    return sessionId;
+  }, {scope: 'selected', receive: value => seen.push(value.error ?? value.snapshot)});
+  await setImmediate();
   offline = false;
-  assert.equal((await read('a')).sessionId, 'a');
+  sessions.refresh('a');
+  await setImmediate();
+  assert.deepEqual(seen, ['offline', 'a']);
+  close();
 });
 
 test('agent presence grouping and initial tab selection follow live -> idle -> asleep', () => {
@@ -210,3 +234,111 @@ test('btw state helpers detect busy records, unavailability copy, and record ups
   assert.deepEqual(prepended.map(r => r.id), ['r2', 'r1']);
 });
 
+
+test('duplicate agents share polling and relinquish child updates when only jobs remain', async t => {
+  t.mock.timers.enable({apis: ['setTimeout', 'Date'], now: 0});
+  t.mock.method(performance, 'now', Date.now);
+  let notify: ((changes: StateChange) => void) | undefined;
+  let selected: string | undefined;
+  const sessions = createSnapshotSessions<SessionActivitySnapshot>((listener, id) => {
+    assert.equal(notify, undefined);
+    selected = id;
+    notify = listener;
+    return () => { notify = undefined; };
+  });
+  const agents = [makeAgent(1, 'live', {childSessionId: 'child'})];
+  let reads = 0;
+  const load = async (sessionId: string) => ({sessionId, nowMs: ++reads, agents, jobs: [], waitBlocked: false});
+  const jobs = sessions.watch('parent', 'parent', load, {...activityRefresh.jobs, receive() {}});
+  assert.equal(selected, 'parent');
+  const first = sessions.watch('parent', 'parent', load, {...activityRefresh.agents, receive() {}});
+  const seen: number[] = [];
+  const second = sessions.watch('parent', 'parent', load, {
+    ...activityRefresh.agents, receive: value => seen.push(value.snapshot!.nowMs),
+  });
+  await setImmediate();
+  assert.equal(selected, undefined);
+  assert.deepEqual(seen, [1]);
+  notify!({changed: ['child'], removed: [], resync: false});
+  t.mock.timers.tick(200);
+  await setImmediate();
+  first();
+  t.mock.timers.tick(2500);
+  await setImmediate();
+  assert.deepEqual(seen, [1, 2, 3]);
+  second();
+  assert.equal(selected, 'parent');
+  t.mock.timers.tick(2500);
+  await setImmediate();
+  assert.equal(reads, 3);
+  jobs();
+  assert.equal(notify, undefined);
+});
+
+test('optimistic answers reach all observers and an older read cannot overwrite them', async () => {
+  const sessions = createSnapshotSessions<number>(() => () => {});
+  let reads = 0;
+  const load = async () => ++reads;
+  const first: number[] = [];
+  const second: number[] = [];
+  const close = sessions.watch('a', 'a', load, {scope: 'selected', receive: value => first.push(value.snapshot!)});
+  await setImmediate();
+  const other = sessions.watch('a', 'a', load, {scope: 'selected', receive: value => second.push(value.snapshot!)});
+  sessions.refresh('a');
+  await Promise.resolve();
+  sessions.refresh('a', previous => previous + 10);
+  await setImmediate();
+  assert.deepEqual(first, [1, 11, 3]);
+  assert.deepEqual(second, first);
+  close();
+  other();
+});
+
+test('preview reads are isolated by workspace and node, including while a read is in flight', async () => {
+  const noFeed = () => { throw new Error('transcript previews do not subscribe to the feed'); };
+  const first = createSnapshotSessions<number>(noFeed);
+  const second = createSnapshotSessions<number>(noFeed);
+  const pending: ((value: number) => void)[] = [];
+  const load = () => new Promise<number>(resolve => pending.push(resolve));
+  const seen: number[] = [];
+  const observer = () => ({
+    scope: 'no-feed' as const,
+    receive: (value: {snapshot?: number}) => seen.push(value.snapshot!),
+  });
+  const close = first.watch('node1', 'a', load, observer());
+  await setImmediate();
+  const duplicate = first.watch('node1', 'a', load, observer());
+  const sibling = first.watch('node2', 'a', load, observer());
+  const separate = second.watch('node1', 'a', load, observer());
+  await setImmediate();
+  assert.equal(pending.length, 3);
+  close();
+  sibling();
+  pending.forEach((resolve, index) => resolve(index));
+  await setImmediate();
+  assert.deepEqual(seen, [0, 2]);
+  assert.equal(pending.length, 3);
+  duplicate();
+  separate();
+});
+
+test('new agent views wait for child-aware data when jobs were the only observer', async () => {
+  const sessions = createSnapshotSessions<SessionActivitySnapshot>(() => () => {});
+  let reads = 0;
+  const load = async (sessionId: string) => ({sessionId, nowMs: ++reads, agents: [], jobs: [], waitBlocked: false});
+  const jobs = sessions.watch('a', 'a', load, {...activityRefresh.jobs, receive() {}});
+  await setImmediate();
+  const seen: number[] = [];
+  function agents() {
+    return sessions.watch('a', 'a', load, {
+      ...activityRefresh.agents, receive: value => seen.push(value.snapshot!.nowMs),
+    });
+  }
+  const first = agents();
+  const second = agents();
+  await setImmediate();
+  assert.deepEqual(seen, [2, 2]);
+  first();
+  second();
+  jobs();
+});

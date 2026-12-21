@@ -1,5 +1,5 @@
 import {client} from './client';
-import {newUserTile, type UserTileDef, type UnavailableUserTile, parseUserTileInstance, type UserTileInstance} from '../../user-tiles/shared/api';
+import {newUserTile, type UserTileDef, type UnavailableUserTile, type UserTileInstance} from '../../user-tiles/shared/api';
 import {Activity, createContext, useContext, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {extensionRegistry} from '../../extensions/shared/api';
 import type {CSSProperties, DragEvent as ReactDragEvent, KeyboardEvent, PointerEvent, ReactNode, RefObject} from 'react';
@@ -17,10 +17,10 @@ import {observeResize} from '../../../ui/sharedResizeObserver';
 import {isMobileBrowser} from '../../../ui/responsive';
 import {formatShortcut, KEYMAP, paneShortcut, matchShortcut, zoomDirection, type LayoutShortcutId, type WorkspaceShortcutId} from '../../../ui/keymap';
 import {CommandPicker, TileGroups, SwitchTileButton, type PickerAction} from './CommandPicker';
-import {builtinTiles, builtinKind, nextBuiltinInstance, isBuiltinInstance, type BuiltinInstance, isBuiltinTile, isCoreTile, type BuiltinTile, type CoreTile, type LayoutState, type TileMinimum, type Pane, type Split, type Tile, type Tree} from '../shared/api';
-import {MAX_LAYOUT_TILES, MAX_RATIO, MIN_RATIO, validMinimum} from '../shared/layout';
+import {builtinTiles, builtinKind, nextBuiltinInstance, isBuiltinInstance, type BuiltinInstance, isCoreTile, type BuiltinTile, type CoreTile, type LayoutState, type TileMinimum, type Pane, type Split, type Tile, type Tree} from '../shared/api';
+import {MAX_RATIO, MIN_RATIO, validMinimum} from '../shared/layout';
 import {tileCategory, tileMetadata, describeTile, tileScope, type TileIcon} from './catalog';
-import {adjacentPaneInDirection, minimumExtent, reducer, revealTileAction, tileChoices, visibleTiles, type LayoutAction, type LayoutSnapshot} from './model';
+import {adjacentPaneInDirection, minimumExtent, reducer, revealTileAction, tileChoices, tileLifecycle, type LayoutAction, type LayoutSnapshot} from './model';
 import {useLayout} from './useLayout';
 import {bindZoomKeys, zoomTile} from '../../../ui/tileZoom';
 import './tiling.css';
@@ -485,6 +485,14 @@ const BuiltinTileContent = memo(function BuiltinTileContent({tile, tiles, ...vie
     ((renderer !== 'chat' && renderer !== 'session') || sameVisibleOrder(previous.visible, next.visible));
 });
 
+function createTileMount() {
+  const mount = document.createElement('section');
+  mount.className = 'tile-mount';
+  mount.tabIndex = -1;
+  bindZoomKeys(mount, direction => zoomTile(mount, direction));
+  return mount;
+}
+
 export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, author, compact, initialSessionReady,
   revealSidebarRequest, dialogOpen, workspaceDialogOpen, sessionsPicker, runWorkspaceCommand, workspaceActions,
   openTemplates, commandsRef}: WorkbenchProps) {
@@ -507,18 +515,6 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     dispatch({type: 'open', tile});
   }, [dispatch]);
   const {windows, open, redock, focusDetached, closeAll} = useDetachedTiles(restoreDetached);
-  const [mounts] = useState(() => new Map<Tile, HTMLElement>());
-  function mountFor(tile: Tile) {
-    const node = mounts.get(tile);
-    if (node) return node;
-    const mount = document.createElement('section');
-    mount.className = 'tile-mount';
-    mount.tabIndex = -1;
-    bindZoomKeys(mount, direction => zoomTile(mount, direction));
-    mounts.set(tile, mount);
-    return mount;
-  }
-  const [visited, setVisited] = useState<ReadonlySet<BuiltinInstance>>(() => new Set());
   const drag = useRef<Dragged | null>(null);
   const [drop, setDrop] = useState<DropTarget>();
   const [detachError, setDetachError] = useState<Tile>();
@@ -535,16 +531,23 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
   const root = layout?.root;
   const allPanes = useMemo(() => root ? panesIn(root) : [], [root]);
   const hidden = layout?.hidden ?? noPanes;
-  const {docked, placed, instanceIds} = useMemo(() => {
-    const docked = allPanes.flatMap(pane => pane.tabs);
-    const placed = new Set([...docked, ...windows.keys()]);
-    for (const pane of hidden) for (const tile of pane.tabs) placed.add(tile);
-    const instanceIds = new Map<UserTileInstance, string>();
-    for (const tile of placed) {
-      if (!isBuiltinInstance(tile)) instanceIds.set(tile, parseUserTileInstance(tile)!.definitionId);
-    }
-    return {docked, placed, instanceIds};
-  }, [allPanes, hidden, windows]);
+  const maximized = allPanes.find(pane => pane.id === layout?.maximized);
+  const [committed, setCommitted] = useState<ReadonlyMap<Tile, HTMLElement>>(() => new Map());
+  const {docked, placed, instanceIds, attachments, visible, portals, hostsChanged, canAdd, canClose} = useMemo(
+    () => tileLifecycle({panes: allPanes, hidden, maximized, compact, windows, mounted: committed}),
+    [allPanes, hidden, maximized, compact, windows, committed],
+  );
+
+  const mounts = useMemo(() => {
+    if (!hostsChanged) return committed;
+    const next = new Map<Tile, HTMLElement>();
+    for (const tile of attachments.keys()) next.set(tile, committed.get(tile) ?? createTileMount());
+    return next;
+  }, [attachments, committed, hostsChanged]);
+  useLayoutEffect(() => {
+    if (mounts !== committed) setCommitted(mounts);
+  }, [committed, mounts]);
+
   const definitionsById = useMemo(() => new Map(definitions.map(definition => [definition.id, definition])), [definitions]);
   const unavailableById = useMemo(() => new Map(unavailable.map(tile => [tile.id, tile])), [unavailable]);
   function titleFor(tile: Tile) {
@@ -560,9 +563,6 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     const kind = builtinKind(tile);
     return {key: tile, label: titleFor(tile), icon: kind ? tileMetadata(kind).icon : 'script', value: tile};
   }
-  const maximized = allPanes.find(pane => pane.id === layout?.maximized);
-  const visible = useMemo(() => visibleTiles(allPanes, maximized, compact, windows.keys()),
-    [allPanes, compact, maximized, windows]);
 
   useLayoutEffect(() => {
     const lists = workbench.current?.querySelectorAll<HTMLElement>('.tile-tabs');
@@ -658,20 +658,6 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     return () => listeners.abort();
   }, [allPanes, compact, dispatch, locked]);
 
-  const retained = useMemo(() => {
-    const next = new Set(visited);
-    for (const tile of visited) if (!isBuiltinTile(tile) && !placed.has(tile)) next.delete(tile);
-    for (const tile of visible) if (isBuiltinInstance(tile)) next.add(tile);
-    return sameVisibleOrder(visited, next) ? visited : next;
-  }, [placed, visible, visited]);
-
-  useLayoutEffect(() => {
-    for (const tile of mounts.keys()) if (!isBuiltinTile(tile) && !placed.has(tile)) mounts.delete(tile);
-    if (retained !== visited) setVisited(retained);
-  }, [mounts, placed, retained, visited]);
-
-  const canClose = docked.length > 1;
-  const canAdd = placed.size < MAX_LAYOUT_TILES;
   const available = useMemo(() => {
     const list: TileChoice[] = [];
     for (const kind of builtinTiles()) {
@@ -711,16 +697,16 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
   }, [activeTile, mounts, windows]);
 
   const runWorkspaceAction = useCallback((command: WorkspaceShortcutId, source?: Tile) => {
-    if (source && command === 'sidebar.search' && !windows.has('sidebar')) window.focus();
+    if (source && command === 'sidebar.search' && attachments.get('sidebar') !== 'window') window.focus();
     runWorkspaceCommand(command, source ? mounts.get(source) : activeTileHost());
-  }, [activeTileHost, mounts, runWorkspaceCommand, windows]);
+  }, [activeTileHost, attachments, mounts, runWorkspaceCommand]);
 
   const resolveLayoutCommand = useCallback((command: LayoutShortcutId, request?: PickerRequest) => {
     if (command === 'panel.catalog' && request) return () => setPicker({...request, kind: 'catalog'});
     if (command === 'layout.lock.toggle') return () => dispatch({type: 'lock'});
     if (command === 'panel.agents') {
       const canOpen = !compact && (docked.includes('agents') || !locked && (placed.has('agents') || canAdd));
-      if (request && !windows.has('agents') && !canOpen) return;
+      if (request && attachments.get('agents') !== 'window' && !canOpen) return;
       return () => {
         if (focusDetached('agents') || !layout || compact) return;
         dispatch({type: 'open', tile: 'agents'});
@@ -739,7 +725,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     if ('split' in action) return !locked && canSplit ? () => splitFocused.current?.(action.split) : undefined;
     const pane = adjacentPaneInDirection(maximized ?? layout.root, layout.focus, action.focus);
     if (pane) return () => apply({type: 'focus', pane});
-  }, [allPanes, apply, canAdd, canSplit, compact, dispatch, docked, focusDetached, layout, locked, maximized, placed, windows]);
+  }, [allPanes, apply, attachments, canAdd, canSplit, compact, dispatch, docked, focusDetached, layout, locked, maximized, placed]);
 
   const handleLayoutCommand = useCallback((command: LayoutShortcutId) => {
     if (!resetFrom) resolveLayoutCommand(command)?.();
@@ -867,7 +853,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     requestAnimationFrame(() => document.getElementById(tabId('chat'))?.focus());
   }
   function closeDetached(tile: Tile) {
-    if (windows.has(tile)) redock(tile);
+    if (attachments.get(tile) === 'window') redock(tile);
   }
   function closeTile(tile: Tile) {
     closeDetached(tile);
@@ -908,10 +894,10 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     document.getElementById(tabId(tile))?.focus();
   }
   function body(tile: Tile) {
-    return windows.has(tile)
+    return attachments.get(tile) === 'window'
       ? <DetachedPlaceholder tile={tile} title={titleFor(tile)} locked={locked} tabbed={!compact}
         onShow={() => focusDetached(tile)} onReturn={() => redock(tile)} />
-      : <TileMount className="tile-viewport" mount={mountFor(tile)} id={panelId(tile)}
+      : <TileMount className="tile-viewport" mount={mounts.get(tile)!} id={panelId(tile)}
         role={compact ? undefined : 'tabpanel'} aria-labelledby={compact ? undefined : tabId(tile)} />;
   }
   function userBody(tile: UserTileInstance) {
@@ -952,7 +938,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     const pane = tree;
     const addId = `workbench-add-${pane.id}`;
     const arrangeId = `workbench-arrange-${pane.id}`;
-    const isDetached = windows.has(pane.active);
+    const isDetached = attachments.get(pane.active) === 'window';
     const windowLabel = isDetached ? 'Reattach here' : 'Open in a window';
     const maximizeLabel = allPanes.length > 1 || maximized ? (maximized ? 'Restore pane' : 'Maximize pane') : undefined;
     function toggleWindow() {
@@ -1137,7 +1123,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     function addPlacedTile(tile: Tile, isHidden: boolean) {
       if (!commands && (hideOpen || tile === 'blank')) return;
       if (!locked && !compact && canDuplicate(tile)) return;
-      const detached = windows.has(tile);
+      const detached = attachments.get(tile) === 'window';
       if (!detached && (compact && tile !== 'chat' || isHidden && locked)) return;
       const title = titleFor(tile);
       actions.push({id: tile, category: tileCategory(tile), tileTitle: title, label: commands ? `Open ${title} tile` : title,
@@ -1182,14 +1168,14 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     }}>
     {compact ? body('chat') : renderGrid(maximized ?? layout.root)}
     {showSizing && <MinimumDialog key={sizing} tile={sizing} title={titleFor(sizing)} saved={layout.minimums?.[sizing]}
-      host={windows.has(sizing) ? undefined : mounts.get(sizing)} dispatch={dispatch} close={() => setSizing(undefined)} />}
+      host={attachments.get(sizing) === 'window' ? undefined : mounts.get(sizing)} dispatch={dispatch} close={() => setSizing(undefined)} />}
     {resetFrom && <ActionDialog title="Reset layout?" purpose="info" width="min(90vw, 27rem)"
       onCancel={() => cancelReset(resetFrom)} cancel={{ref: cancelResetButton}}
       confirm={{label: 'Reset layout', variant: 'destructive', onClick: confirmReset}}>
       <Text as="p">Restore the default pane, tab, and divider arrangement? Any detached tile windows will close.</Text>
     </ActionDialog>}
     {Array.from(windows, ([tile, {root}]) => (
-      <DetachedTile key={tile} tile={tile} root={root} title={titleFor(tile)} mount={mountFor(tile)}
+      <DetachedTile key={tile} tile={tile} root={root} title={titleFor(tile)} mount={mounts.get(tile)!}
         onReturn={() => redock(tile)} locked={locked} />
     ))}
     {activePicker && <Dialog key={activePicker.origin} host={mounts.get(activePicker.origin)} ref={pickerDialog}
@@ -1199,14 +1185,18 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
         filter={activePicker.kind === 'catalog' && tileFilter}
         onDismiss={() => setPicker(undefined)} />
     </Dialog>}
-    {Array.from(retained, tile => createPortal(
-      tile === 'blank' ? <VStack className="tile-placeholder" align="center" justify="center" gap={2}>
+    {portals.map(tile => {
+      const host = mounts.get(tile)!;
+      if (!isBuiltinInstance(tile)) return createPortal(userBody(tile), host, tile);
+      const attachment = attachments.get(tile)!;
+      const content = tile === 'blank' ? <VStack className="tile-placeholder" align="center" justify="center" gap={2}>
         {locked ? <Text>Unlock the layout to add a tile.</Text>
           : <Button label="Choose a tile" onClick={() => setPicker({kind: 'catalog', origin: 'blank'})} />}
-      </VStack> : <TileDialogHost.Provider value={mountFor(tile)}>
-        <BuiltinTileContent instance={tile} host={mountFor(tile)} tile={builtinKind(tile) as Exclude<BuiltinTile, 'blank'>} shown={visible.has(tile)} visible={visible} detached={windows.has(tile)} tiles={tiles} />
-      </TileDialogHost.Provider>,
-      mountFor(tile), tile))}
-    {Array.from(visible, tile => isBuiltinInstance(tile) ? null : createPortal(userBody(tile), mountFor(tile), tile))}
+      </VStack> : <TileDialogHost.Provider value={host}>
+        <BuiltinTileContent instance={tile} host={host} tile={builtinKind(tile) as Exclude<BuiltinTile, 'blank'>}
+          shown={attachment !== 'hidden'} visible={visible} detached={attachment === 'window'} tiles={tiles} />
+      </TileDialogHost.Provider>;
+      return createPortal(content, host, tile);
+    })}
   </section>;
 }

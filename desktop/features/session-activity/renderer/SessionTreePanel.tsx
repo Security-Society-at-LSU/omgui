@@ -8,7 +8,7 @@ import {Spinner} from '@astryxdesign/core/Spinner';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import type {RewindResult, SessionTreeRow} from '../shared/api';
 import {
-  toggleSessionCollapsed, usePanelActions, usePanelNavigationGuard, useSessionSnapshot, visibleTreeRows,
+  toggleSessionCollapsed, usePanelActions, usePanelNavigationGuard, useActivitySessions, useSessionSnapshot, visibleTreeRows,
 } from './sessionActivityModel';
 import './sessionActivity.css';
 
@@ -24,7 +24,8 @@ export interface SessionTreeProps {
 }
 
 export function SessionTreePanel({sessionId, shown, onSelectSession, onForked, onRewound, onClose}: SessionTreeProps) {
-  const {current, refresh} = useSessionSnapshot(sessionId, shown, loadTree, 'all');
+  const {trees} = useActivitySessions();
+  const {current, refresh} = useSessionSnapshot(trees, sessionId, shown, loadTree, 'all');
   const [collapsedIds, setCollapsedIds] = useState<ReadonlySet<string>>(() => new Set());
   const {busyRowId, turnActions, dialog, actionError, statusMessage} =
     useTurnActions({sessionId, onForked, onRewound}, refresh);

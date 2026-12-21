@@ -1,4 +1,4 @@
-import {memo, useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode} from 'react';
+import {memo, useCallback, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode} from 'react';
 import {ContextMenu} from '@astryxdesign/core/ContextMenu';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
@@ -9,16 +9,15 @@ import {Heading, Text} from '@astryxdesign/core/Text';
 import type {ActivityRow} from '../shared/api';
 import {SessionTreePanel, useTurnActions, type SessionTreeProps} from './SessionTreePanel';
 import {SessionActivityComparison} from './SessionActivityComparison';
-import {formatTimelineDuration as duration} from './sessionActivityModel';
+import {useSessionTimeline, formatTimelineDuration as duration} from './sessionActivityModel';
 import {
-  activityWindow, buildActivityTree, initialVisibleActivityRows, moveActivityFocus, relocateActivityAnchor, timeWindow,
+  activityWindow, initialVisibleActivityRows, moveActivityFocus, relocateActivityAnchor, timeWindow,
   type ActivityTree, type TimelineEntry,
 } from './sessionActivityTree';
 import {
-  activityMetrics, summarizeActivity, tokenFields,
+  activityMetrics, tokenFields,
   type ActivityComparisonSession, type ActivityMetric, type ActivityMetrics, type ActivitySummary,
 } from './sessionTimelineMetrics';
-import {useSessionTimeline} from './useSessionTimeline';
 
 interface SessionActivityPanelProps extends Pick<SessionTreeProps, 'shown' | 'onForked' | 'onRewound'> {
   sessionId: string | null;
@@ -98,11 +97,11 @@ function SessionActivityContent({sessionId, sessions, onOpenTimeline, onJumpToCh
   const [comparisonSessionId, setComparisonSessionId] = useState<string>();
   const comparing = comparisonSessionId !== undefined;
   const comparisonLabel = comparing ? 'Back to timeline' : 'Compare sessions';
-  const {rows, live, harness, error, refresh} = useSessionTimeline(sessionId, !comparing);
-  const tree = useMemo(() => rows && buildActivityTree(rows), [rows]);
+  const {projection, live, harness, error, refresh} = useSessionTimeline(sessionId, !comparing);
+  const tree = projection?.tree;
   const session = sessions.find(entry => entry.id === sessionId);
   const source = harness || session?.harness;
-  const metrics = useMemo(() => rows && summarizeActivity(rows, source ?? ''), [rows, source]);
+  const metrics = projection?.summary(source ?? '');
   const comparisonToggle = useRef<HTMLButtonElement>(null);
   const comparisonId = useId();
   const showBranches = branchesOpen && !comparing;

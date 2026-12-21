@@ -6,11 +6,11 @@ import type {Transcript} from '../../transcript/shared/api';
 import {useSlots} from './slots';
 import {AttachmentChips} from '../../../ui/FileChip';
 import {activeImages} from './promptDraft';
-import {useComposer} from './composerContext';
+import {useComposer, useQueuedSubmission} from './composerContext';
 
 export function PendingMessage({id, role, text, files}: Transcript['messages'][number]) {
-  const {id: session, operation, operations} = useComposer();
-  const item = operation?.queued?.get(id);
+  const {id: session, operations} = useComposer();
+  const item = useQueuedSubmission(session, operations, id);
   const withdrawing = item?.withdrawal !== undefined;
   const draft = item?.draft;
   const {MessageContent, ChatImage} = useSlots();

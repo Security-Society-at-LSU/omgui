@@ -15,6 +15,7 @@ import {
   isBtwRecordRunning,
   upsertBtwRecord,
   usePanelActions,
+  useActivitySessions,
   useSessionSnapshot,
 } from './sessionActivityModel';
 import './sessionActivity.css';
@@ -54,8 +55,9 @@ function BtwResponse({turn}: {turn: BtwTurn}) {
 }
 
 function SideQuestionsContent({sessionId, shown, onFindSession}: SideQuestionsProps) {
+  const {questions} = useActivitySessions();
   const {current: {snapshot, error}, refresh, updateSnapshot} =
-    useSessionSnapshot(sessionId, shown, loadBtw, 'selected', pollBtw);
+    useSessionSnapshot(questions, sessionId, shown, loadBtw, 'selected', pollBtw);
   const [drafts, setDrafts] = useState(() => new Map<string | null, string>());
   const {pending, error: actionError, run} = usePanelActions<{ask: string | null; cancel: string}>();
   const asking = useRef(false);

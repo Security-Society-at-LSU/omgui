@@ -13,7 +13,7 @@ import {describePromptFileType} from '../shared/promptFiles';
 import type {ComposerControlAccess} from '../../session-controls/shared/api';
 import {FolderIcon} from 'lucide-react';
 import {InputIcon} from '../../../ui/InputIcons';
-import {useComposer, useConversationStatus} from './composerContext';
+import {useComposer, useComposerStatus} from './composerContext';
 import {AttachFiles} from './AttachImages';
 import {
   commandSuggestions, completionInsertion, draftModelCommand, draftModelCommands, draftModelSelection,
@@ -80,9 +80,10 @@ const SessionTodos = memo(function SessionTodos({todos}: {todos: Transcript['tod
 export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, signal, editor, rotateWords}: ComposerProps) {
   const {MobileChanges, SessionControls} = useSlots();
   const options = useComposer();
-  const {id, project, harness, drafts, updateDraft, newSession, operations, operation} = options;
+  const {id, project, harness, updateDraft, newSession, operations} = options;
+  const {drafts} = operations;
   const {data, error: readFailed, revalidating} = read;
-  const {needsDecision, needsInput} = useConversationStatus(read);
+  const {needsDecision, needsInput, operation} = useComposerStatus(read);
   const {readiness, onModelReady} = newSession;
   const newChat = !id && !options.mobile;
   const working = data?.working ?? false;

@@ -3,7 +3,9 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {compareActivityIds} from '../shared/sessionTimeline';
 import type {ActivityRow, TimelineUpdate} from '../shared/api';
 import {errorMessage} from '../../../app/shared/errorMessage';
-import {useSessionChanges} from '../../../ui/sessionFeed';
+import type {useSessionChanges} from '../../../ui/sessionFeed';
+import {buildActivityTree, type ActivityTree} from './sessionActivityTree';
+import {summarizeActivity, type ActivitySummary} from './sessionTimelineMetrics';
 
 export function applyTimelineUpdate(previous: readonly ActivityRow[] | undefined, update: TimelineUpdate): readonly ActivityRow[] {
   const {removed, reset} = update;
@@ -24,11 +26,27 @@ export function applyTimelineUpdate(previous: readonly ActivityRow[] | undefined
   return merged;
 }
 
-interface TimelineView {
-  rows?: readonly ActivityRow[];
+export interface TimelineView {
+  projection?: ReturnType<typeof projectTimeline>;
   live?: boolean;
   harness?: string;
   error?: string;
+}
+
+function projectTimeline(rows: readonly ActivityRow[]) {
+  let tree: ActivityTree | undefined;
+  const summaries = new Map<string, ActivitySummary>();
+  return {
+    rows,
+    get tree() { return tree ??= buildActivityTree(rows); },
+    summary(harness: string) {
+      const existing = summaries.get(harness);
+      if (existing) return existing;
+      const summary = summarizeActivity(rows, harness);
+      summaries.set(harness, summary);
+      return summary;
+    },
+  };
 }
 
 const empty: TimelineView = {};
@@ -70,56 +88,97 @@ export function createTimelineReader(read: () => Promise<void>) {
   return {schedule, readNow, cancel};
 }
 
-export function useSessionTimeline(id: string | null, shown: boolean) {
-  const subscribe = useSessionChanges();
-  const source = useMemo(() => ({id, shown}), [id, shown]);
+type TimelineListener = (view: TimelineView) => void;
+
+export function createTimelineSessions(
+  subscribe: ReturnType<typeof useSessionChanges>,
+  load = (id: string, revision: string | null) => client().sessionTimeline(id, revision),
+) {
+  const sessions = new Map<string, ReturnType<typeof open>>();
+
+  function open(id: string) {
+    const listeners = new Set<TimelineListener>();
+    let generation = 0;
+    let revision: string | null = null;
+    let view = empty;
+
+    function publish(next: TimelineView) {
+      view = next;
+      for (const listener of listeners) listener(next);
+    }
+
+    const {schedule, readNow, cancel} = createTimelineReader(async () => {
+      const readingGeneration = generation;
+      try {
+        const next = await load(id, revision);
+        if (readingGeneration !== generation) return;
+        const previous = view.projection;
+        const rows = applyTimelineUpdate(previous?.rows, next);
+        revision = next.revision;
+        if (rows !== previous?.rows || view.live !== next.live || view.harness !== next.harness) {
+          const projection = previous?.rows === rows ? previous : projectTimeline(rows);
+          publish({projection, live: next.live, harness: next.harness});
+        }
+      } catch (error) {
+        if (readingGeneration !== generation) return;
+        revision = null;
+        publish({error: errorMessage(error)});
+      }
+    });
+
+    const unsubscribe = subscribe(change => {
+      if (change.removed.includes(id)) {
+        generation++;
+        revision = null;
+        cancel();
+        publish({error: 'This session is no longer available.'});
+      } else schedule();
+    }, id);
+
+    return (listener: TimelineListener) => {
+      listeners.add(listener);
+      if (view.projection) listener(view);
+      else if (listeners.size === 1 || view.error !== undefined) readNow();
+      return {
+        refresh() {
+          if (listeners.has(listener)) readNow();
+        },
+        close() {
+          if (!listeners.delete(listener) || listeners.size) return;
+          sessions.delete(id);
+          generation++;
+          unsubscribe();
+          cancel();
+        },
+      };
+    };
+  }
+
+  return (id: string, listener: TimelineListener) => {
+    let join = sessions.get(id);
+    if (!join) {
+      join = open(id);
+      sessions.set(id, join);
+    }
+    return join(listener);
+  };
+}
+
+export function useTimeline(watch: ReturnType<typeof createTimelineSessions>, id: string | null, shown: boolean) {
+  const source = useMemo(() => ({id, shown, watch}), [id, shown, watch]);
   const [state, setState] = useState<{source: typeof source; view: TimelineView}>();
   const request = useRef<() => void>(undefined);
   const refresh = useCallback(() => request.current?.(), []);
 
   useEffect(() => {
     if (!source.shown || !source.id) return;
-    const sessionId = source.id;
-    let active = true;
-    let generation = 0;
-    let revision: string | null = null;
-    let view = empty;
-    const {schedule, readNow, cancel} = createTimelineReader(async () => {
-      const readingGeneration = generation;
-      try {
-        const next = await client().sessionTimeline(sessionId, revision);
-        if (!active || readingGeneration !== generation) return;
-        const updated = applyTimelineUpdate(view.rows, next);
-        if (view.rows !== updated || view.live !== next.live || view.harness !== next.harness) {
-          view = {rows: updated, live: next.live, harness: next.harness};
-          setState({source, view});
-        }
-        revision = next.revision;
-      } catch (error) {
-        if (!active || readingGeneration !== generation) return;
-        revision = null;
-        view = {error: errorMessage(error)};
-        setState({source, view});
-      }
-    });
-    request.current = readNow;
-    const unsubscribe = subscribe(change => {
-      if (change.removed.includes(sessionId)) {
-        generation++;
-        revision = null;
-        view = {error: 'This session is no longer available.'};
-        cancel();
-        setState({source, view});
-      } else schedule();
-    }, sessionId);
-    readNow();
+    const reader = source.watch(source.id, view => setState({source, view}));
+    request.current = reader.refresh;
     return () => {
-      active = false;
       request.current = undefined;
-      unsubscribe();
-      cancel();
+      reader.close();
     };
-  }, [subscribe, source]);
+  }, [source]);
 
   return {...(state?.source === source ? state.view : empty), refresh};
 }

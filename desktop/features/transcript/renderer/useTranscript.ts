@@ -1,25 +1,12 @@
-import {client} from './client';
-import {createContext, createElement, useContext, useLayoutEffect, useState, useSyncExternalStore, type ReactNode} from 'react';
-import {useMessageChanges} from '../../../ui/sessionFeed';
-import {createTranscriptStore, type TranscriptStore} from './transcriptModel';
+import {createContext, createElement, useContext, useLayoutEffect, useMemo, useSyncExternalStore, type ReactNode} from 'react';
+import type {TranscriptStore} from './transcriptModel';
 import type {TranscriptRead} from '../shared/api';
 
 const Selection = createContext<TranscriptStore | null>(null);
 
-function useSelection(store: TranscriptStore, id: string | null) {
-  const subscribe = useMessageChanges();
-  useLayoutEffect(() => {
-    const unsubscribe = subscribe(store.invalidate);
-    return () => {
-      unsubscribe();
-      store.select(null);
-    };
-  }, [subscribe, store]);
-  useLayoutEffect(() => { store.select(id); }, [id, store]);
-}
-
 export function SelectedTranscript({store, id, children}: {store: TranscriptStore; id: string | null; children: ReactNode}) {
-  useSelection(store, id);
+  useLayoutEffect(() => () => store.select(null), [store]);
+  useLayoutEffect(() => store.select(id), [store, id]);
   return createElement(Selection, {value: store}, children);
 }
 
@@ -29,10 +16,10 @@ export function useLiveTranscript() {
 }
 
 export function useDelegatedTranscript(id: string) {
-  const [store] = useState(() => createTranscriptStore(session => client().transcript(session)));
-  useSelection(store, id);
-  const selected = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  return {read: currentRead(store, selected, id), retry: store.refresh};
+  const store = useContext(Selection)!;
+  const cursor = useMemo(() => store.delegated(id), [store, id]);
+  const read = useSyncExternalStore(cursor.subscribe, cursor.getSnapshot);
+  return {read, retry: cursor.refresh};
 }
 
 export function useSelectedTranscript(id: string | null) {

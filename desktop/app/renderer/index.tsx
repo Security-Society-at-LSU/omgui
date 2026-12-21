@@ -31,22 +31,21 @@ import '../composition/extensions';
 import {ExtensionSettings, GrantPrompt, extensionRenderers, useExtensionSettings} from '../../features/extensions/renderer/wiring';
 import {jamExtension} from '../../features/jam/renderer/wiring';
 import {
-  BackgroundJobsPanel, LiveAgentsPanel, SideQuestionsPanel, HarnessesPanel, SessionActivityPanel, useDelegatedChildren, provideSessionActivity,
+  BackgroundJobsPanel, LiveAgentsPanel, SideQuestionsPanel, HarnessesPanel, SessionActivityPanel, ActivitySessionProvider, useDelegatedChildren, provideSessionActivity,
 } from '../../features/session-activity/renderer/wiring';
 import {ConversationTile, ConversationTilesProvider, type ActivityChatJump, provideChat} from '../../features/chat/renderer/wiring';
 import {InputIcon} from '../../ui/InputIcons';
 import type {SessionActionResult} from '../../features/composer/renderer/api';
 import {
-  Composer, ComposerContext, Elapsed, NewSessionControls, PendingMessage, changeDraftText, type Draft, createDraftStore, createSessionOperations, emptyDraft, useDraftLaunch, provideComposer, useConversationStatus, useOutgoing, imageColor, imageTokens,
+  Composer, ComposerContext, Elapsed, NewSessionControls, PendingMessage, changeDraftText, type Draft, useSessionRevision, createSessionOperations, emptyDraft, useDraftLaunch, provideComposer, useConversationStatus, useOutgoing, imageColor, imageTokens,
 } from '../../features/composer/renderer/wiring';
 import {
   MessageContent, createTranscriptStore, SelectedTranscript, provideTranscript, useSelectedTranscript, useLiveTranscript, useDelegatedTranscript, copyTranscriptMath,
 } from '../../features/transcript/renderer/wiring';
 import {SessionFeed} from '../../ui/sessionFeed';
 import {sessionTitle} from '../../features/sessions/shared/api';
-import type {HistoryState} from '../../features/sessions/renderer/api';
 import {
-  SessionActionDialog, SessionTitleMenu, createSessionHistoryLoader, groupSessions, sessionSections, showSession, createSessionChangeFeed, sessionDestination, SessionsScreen,
+  SessionActionDialog, SessionTitleMenu, createSessionCatalog, groupSessions, sessionSections, showSession, createSessionChangeFeed, sessionDestination, SessionsScreen,
 } from '../../features/sessions/renderer/wiring';
 import {formatShortcut, KEYMAP, matchCustomShortcut, matchShortcut, type KeyChord, type WorkspaceShortcutId} from '../../ui/keymap';
 import {
@@ -306,6 +305,26 @@ function useTileViews<T>() {
 const listProjects = () => client().listNoteProjects();
 const emptyProjects: string[] = [];
 
+function createWorkspaceSessions(focusEditor: () => void) {
+  const api = client();
+  const catalog = createSessionCatalog(() => api.listSessions());
+  const transcripts = createTranscriptStore(id => api.transcript(id));
+  const operations = createSessionOperations({
+    api, transcripts, navigation: catalog.navigation, focusEditor, invalidateHistory: catalog.invalidate,
+  });
+  const sessionChanges = createSessionChangeFeed(transcripts.invalidate);
+  function connect() {
+    const unsubscribe = sessionChanges.subscribe(catalog.invalidate);
+    const disconnect = sessionChanges.connect(listener => api.watchSessionChanges(listener));
+    return () => {
+      disconnect();
+      unsubscribe();
+      catalog.cancel();
+    };
+  }
+  return {catalog, transcripts, operations, sessionChanges, connect};
+}
+
 function WorkspaceContent() {
   const compact = useCompact();
   const mobileWeb = compact && client().host === 'browser';
@@ -328,11 +347,15 @@ function WorkspaceContent() {
   const [projects, setProjects] = useState<{host: HTMLElement | null}>();
   const openProjects = useCallback((host?: HTMLElement | null) => setProjects({host: host ?? activeHost()}), [activeHost]);
   const sessionsPicker = useRef<HTMLDialogElement>(null);
-  const [history, setHistory] = useState<HistoryState>({status: 'loading'});
-  const [{refresh, invalidate: invalidateHistory, cancel, markSeen, remove}] = useState(() =>
-    createSessionHistoryLoader(() => client().listSessions(), setHistory));
-  const [sessionChanges] = useState(createSessionChangeFeed);
-  const [transcripts] = useState(() => createTranscriptStore(session => client().transcript(session)));
+  const [focusRequest, focusEditor] = useRevision();
+  const [{catalog, transcripts, operations, sessionChanges, connect}] = useState(() => createWorkspaceSessions(focusEditor));
+  useEffect(connect, [connect]);
+  const {selection, navigation, claimDraft, selectSession, setCreated, invalidate: invalidateHistory} = catalog;
+  const {history, historyRows, rows, hasDelegated, active, selectedId, newProject} =
+    useSyncExternalStore(catalog.subscribe, catalog.getSnapshot);
+  const id = selectedId ?? null;
+  const {drafts, send, invalidate, control} = operations;
+  const revision = useSessionRevision(id, operations);
   const [pins, setPins] = useState<Set<string> | null>(null);
   const [projectPins, setProjectPins] = useState<Set<string> | null>(null);
   const [pinError, setPinError] = useState<string | null>(null);
@@ -362,18 +385,9 @@ function WorkspaceContent() {
       return message;
     }
   }, []);
-  const [created, setCreated] = useState<SessionRow>();
-  const [selectedId, setId] = useState<SessionKey>();
   const [activityChatJump, setActivityChatJump] = useState<ActivityChatJump>();
-  const id = selectedId ?? null;
-  const selection = useRef<SessionKey>(null);
-  const listedSelection = useRef<SessionKey>(null);
-  const [newProject, setNewProject] = useState<string>();
   const {value: folder, error: folderError, reload: reloadFolder, setValue: setFolder} =
     useDomainResource(useCallback(() => newProject ? client().projectWorkspace(newProject) : undefined, [newProject]));
-  const navigation = useRef(0);
-  const didSelectInitial = useRef(false);
-  const [focusRequest, focusEditor] = useRevision();
   const composerEditor = useRef<HTMLTextAreaElement>(null);
   const [controlAccess, setControlAccess] = useState<ComposerControlAccess>();
   const composerActions = useMemo((): PickerAction[] | undefined => {
@@ -385,7 +399,6 @@ function WorkspaceContent() {
       run: () => { void controlAccess.select('effort', level); },
     }));
   }, [controlAccess]);
-  const [drafts] = useState(createDraftStore);
   const {tileCatalog, retryTiles, reloadTiles} = useTileCatalog();
   const [tileAuthor, setTileAuthor] = useState<{initial?: TileAuthorStart; host: HTMLElement | null}>();
   const [shortcuts, setShortcuts] = useState<{host: HTMLElement | null}>();
@@ -404,68 +417,45 @@ function WorkspaceContent() {
     setTileAuthor({initial, host: host ?? activeHost()});
   }, [activeHost, tileCatalog.status, retryTiles]);
 
-  const [operations] = useState(() => createSessionOperations({
-    api: client(), drafts, transcripts, navigation, focusEditor, invalidateHistory,
-  }));
-  const {send, invalidate, control} = operations;
-  const operation = useSyncExternalStore(operations.subscribe, () => operations.get(id));
-
   const activateSession = useCallback((session: SessionKey, project?: string) => {
-    didSelectInitial.current = true;
-    navigation.current++;
-    selection.current = session;
-    markSeen(session);
-    setId(session);
+    selectSession(session, project);
     setActivityChatJump(undefined);
-    setNewProject(project);
     setPicker(false);
-  }, [markSeen]);
+  }, [selectSession]);
 
   const select = useCallback((session: SessionKey, project?: string) => {
     activateSession(session, project);
     if (!mobileWeb) focusEditor();
   }, [activateSession, focusEditor, mobileWeb]);
 
-  const refreshHistory = useCallback(() => { void refresh({background: true}); }, [refresh]);
+  const refreshHistory = useCallback(() => { void catalog.refresh({background: true}); }, [catalog]);
   const newSession = useCallback(() => select(null), [select]);
   const closePicker = useCallback(() => setPicker(false), []);
 
   useEffect(() => {
-    const unsubscribe = sessionChanges.subscribe(invalidateHistory);
-    const disconnect = sessionChanges.connect(listener => client().watchSessionChanges(listener));
     const workspaceChanged = () => {
       sessionChanges.resync();
       loadProjects();
       void loadPins();
     };
     window.addEventListener('omgui-workspace-changed', workspaceChanged);
-    return () => {
-      window.removeEventListener('omgui-workspace-changed', workspaceChanged);
-      disconnect();
-      unsubscribe();
-      cancel();
-    };
-  }, [invalidateHistory, cancel, loadProjects, loadPins, sessionChanges]);
+    return () => window.removeEventListener('omgui-workspace-changed', workspaceChanged);
+  }, [loadProjects, loadPins, sessionChanges]);
 
   useEffect(() => {
-    if (didSelectInitial.current || history.status !== 'ready') return;
-    didSelectInitial.current = true;
+    if (history.status !== 'ready' || catalog.getSnapshot().selectedId !== undefined) return;
     const initial = history.rows.find(row => !row.delegated);
     if (initial) activateSession(initial.id);
-    else setId(null);
-  }, [history, activateSession]);
+    else claimDraft();
+  }, [history, catalog, activateSession, claimDraft]);
 
   useEffect(() => {
     if (!compact || tabletSidebar) setPicker(false);
     if (!mobileWeb) setInboxOpen(false);
   }, [compact, mobileWeb, tabletSidebar]);
 
-  const historyRows = history.status === 'loading' ? noRows : history.rows ?? noRows;
-  const rows = useMemo(() => created && !historyRows.some(row => row.id === created.id)
-    ? [created, ...historyRows] : historyRows, [created, historyRows]);
   const [search, setSearch] = useState('');
   const [showDelegated, setShowDelegated] = useState(false);
-  const hasDelegated = useMemo(() => rows.some(row => row.delegated), [rows]);
   const visibleRows = useMemo(() => showDelegated ? rows : rows.filter(row => showSession(row, pins, false)),
     [rows, pins, showDelegated]);
   const [expanded, setExpanded] = useState(new Map<string, boolean>());
@@ -474,7 +464,6 @@ function WorkspaceContent() {
   }, []);
   const terms = useMemo(() => search.toLocaleLowerCase().match(/\S+/g) ?? [], [search]);
   const searching = terms.length > 0;
-  const active = rows.find(row => row.id === id);
   const selectedProject = id === null ? newProject : active?.project?.trim();
   const groups = useMemo(() => {
     const groups = groupSessions(rows, terms, pins, showDelegated);
@@ -602,13 +591,13 @@ function WorkspaceContent() {
   }, [buttonBindings, dialogOpen, runButton]);
 
   const updateDraft = useCallback((session: SessionKey, draft: Draft) => {
-    didSelectInitial.current = true;
+    claimDraft();
     drafts.setDraft(session, draft);
-  }, [drafts]);
+  }, [claimDraft, drafts]);
 
   const draftLaunch = useDraftLaunch({
-    newProject, projectsRevision, historyLoading: history.status === 'loading', drafts, operations, navigation,
-    didSelectInitial, select, setCreated, focusEditor, invalidateHistory, sessionLaunchChoices, clearSessionLaunchChoices,
+    newProject, projectsRevision, historyLoading: history.status === 'loading', operations, navigation,
+    claimDraft, select, setCreated, focusEditor, invalidateHistory, sessionLaunchChoices, clearSessionLaunchChoices,
     projectRepaired(project, folder, stillHere) {
       refreshProjects();
       loadProjects();
@@ -631,18 +620,18 @@ function WorkspaceContent() {
       if (renamedTo) next.set(renamedTo, wasOpen);
       return next;
     });
-    setNewProject(current => current === project ? renamedTo : current);
-    setCreated(current => current?.project?.trim() === project ? {...current, project: renamedTo ?? null} : current);
+    catalog.projectChanged(project, renamedTo);
     invalidateHistory();
     void loadPins();
     loadProjects();
     refreshProjects();
-  }, [invalidateHistory, loadPins, loadProjects, refreshProjects]);
+  }, [catalog, invalidateHistory, loadPins, loadProjects, refreshProjects]);
 
   const sessionRemoved = useCallback((session: string) => {
     if (selection.current === session) select(null);
     sessionChanges.publish({resync: false, changed: [], removed: [session]});
-  }, [select, sessionChanges]);
+  }, [select, sessionChanges, selection]);
+  useEffect(() => catalog.onRemoved(sessionRemoved), [catalog, sessionRemoved]);
 
   const sessionForked = useCallback((session: string) => {
     select(session);
@@ -651,28 +640,16 @@ function WorkspaceContent() {
 
   const sessionChanged = useCallback((kind: 'rename' | 'move' | 'delete', session: string) => {
     if (kind === 'delete') {
-      remove(session);
+      catalog.remove(session);
       operations.clear(session);
-      setCreated(current => current?.id === session ? undefined : current);
       setPins(current => current?.has(session) ? withPin(current, session, false) : current);
-      drafts.clear(session);
       sessionRemoved(session);
     } else {
       invalidateHistory();
     }
     if (kind !== 'rename') loadProjects();
     refreshProjects();
-  }, [remove, operations, drafts, sessionRemoved, invalidateHistory, loadProjects, refreshProjects]);
-
-  useEffect(() => {
-    if (history.status !== 'ready') return;
-    if (created && history.rows.some(row => row.id === created.id)) {
-      setCreated(current => current === created ? undefined : current);
-    }
-    const previous = listedSelection.current;
-    listedSelection.current = id && history.rows.some(row => row.id === id) ? id : null;
-    if (id && previous === id && !listedSelection.current) sessionRemoved(id);
-  }, [history, created, id, sessionRemoved]);
+  }, [catalog, operations, sessionRemoved, invalidateHistory, loadProjects, refreshProjects]);
 
   const openRules = useCallback(() => {
     changePage({name: 'Configs', rules: {harness, project: selectedProject, remote}});
@@ -819,7 +796,7 @@ function WorkspaceContent() {
     openDecisions: () => openSessionTab('decisions'),
     onControlAccess: setControlAccess,
     waiting: active?.waiting ?? false,
-    drafts, updateDraft, operations, operation,
+    updateDraft, operations,
     newSession: draftLaunch,
     newWithHarness: (choice: string) => {
       draftLaunch.chooseHarness(choice);
@@ -962,12 +939,13 @@ function WorkspaceContent() {
         author={{status: tileCatalog.status, open: showTileAuthor, retry: retryTiles}}
         tiles={tiles}
         renderUserTile={(instance, definition) =>
-          <UserTileBody instance={instance} definition={definition} session={id} revision={operation?.revision} />} />
+          <UserTileBody instance={instance} definition={definition} session={id} revision={revision} />} />
   );
   return (
     <section className="workspace" data-mobile-nav={mobileWeb || undefined}>
       <NotesProvider project={active?.project ?? null} closeRequest={notesCloseRequest}>
       <SessionFeed value={sessionChanges}>
+      <ActivitySessionProvider>
         {tabletSidebar && <Sidebar {...sidebarProps()} mobile={mobileTools} />}
         <ChatSurfaces.Provider value={chatSurfaces}>
           <SelectedTranscript store={transcripts} id={id}>
@@ -981,11 +959,12 @@ function WorkspaceContent() {
           variant={phone ? 'fullscreen' : 'standard'} width="min(90vw, 23rem)" maxHeight="min(75dvh, 38rem)" padding={0}>
           <Sidebar {...sidebarProps()} mobile={phone ? mobileTools : undefined} onClose={closePicker} />
         </Dialog>}
+      </ActivitySessionProvider>
       </SessionFeed>
       </NotesProvider>
       {mobileWeb && inboxOpen && <MobileInbox inbox={inbox} onClose={() => setInboxOpen(false)}
         onSelect={session => { setInboxOpen(false); select(session); }} />}
-      {renderPages(id, operation?.revision, localHarness, harnesses)}
+      {renderPages(id, revision, localHarness, harnesses)}
       {templates && <TileDialogHost.Provider value={templates.host}>
         <LayoutTemplates initialName={templates.name} switchProfile={async (slug, review) => {
           await switchProfile(slug);

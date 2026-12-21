@@ -6,7 +6,7 @@ import {builtinTiles, builtinKind, nextBuiltinInstance, isBuiltinTile, LEGACY_TI
 import {decodeLayout, defaultLayout, findNode, MAX_LAYOUT_TILES} from '../shared/layout';
 import {parseLayout} from '../shared/wiring';
 import {tileMetadata, describeTile, tileScope} from './catalog';
-import {adjacentPaneInDirection, minimumExtent, reducer, revealTileAction, updateLayout, visibleTiles, type LayoutAction} from './model';
+import {adjacentPaneInDirection, minimumExtent, reducer, revealTileAction, tileLifecycle, updateLayout, visibleTiles, type LayoutAction} from './model';
 import {electronLayoutToProfileLayout, profileLayoutForSave, profileLayoutToElectronLayout, profileTabToTile} from './profileLayout';
 
 test('visible tiles include detached tabs even when their pane shows a different tab', () => {
@@ -17,6 +17,67 @@ test('visible tiles include detached tabs even when their pane shows a different
   assert.deepEqual([...visibleTiles(panes, files, false, ['files'])], ['files']);
   assert.deepEqual([...visibleTiles(panes, files, true, [])], ['chat']);
   assert.deepEqual([...visibleTiles(panes, undefined, true, ['btw'])], ['btw', 'chat']);
+});
+
+test('hidden terminals keep their first-visit order and copies retire after their final placement', () => {
+  const pane: Pane = {type: 'pane', id: 'main', active: 'terminal', tabs: ['terminal', 'terminal#2', 'files']};
+  const first = tileLifecycle({panes: [pane]});
+  assert.deepEqual([...first.attachments], [['terminal', 'pane']]);
+  const second = tileLifecycle({panes: [{...pane, active: 'terminal#2'}], mounted: first.attachments});
+  assert.equal(second.canClose, true);
+  assert.deepEqual(second.portals, ['terminal', 'terminal#2']);
+  assert.equal(second.attachments.get('terminal'), 'hidden');
+
+  const chat: Pane = {type: 'pane', id: 'chat', active: 'chat', tabs: ['chat']};
+  const hidden = tileLifecycle({panes: [chat], hidden: [pane], mounted: second.attachments});
+  assert.equal(hidden.canClose, false);
+  assert.deepEqual(hidden.portals, ['terminal', 'terminal#2', 'chat']);
+  assert.equal(hidden.attachments.get('terminal#2'), 'hidden');
+  assert.equal(hidden.attachments.has('files'), false);
+  const closed = tileLifecycle({panes: [chat], mounted: hidden.attachments});
+  assert.deepEqual([...closed.attachments], [['terminal', 'hidden'], ['chat', 'pane']]);
+});
+
+test('detached windows win over maximized and compact panes without duplicating their portals', () => {
+  const pane: Pane = {type: 'pane', id: 'main', active: 'terminal#2', tabs: ['terminal#2', 'files']};
+  const windows = new Map<Tile, object>([['terminal#2', {}], ['files', {}]]);
+  const maximized = tileLifecycle({panes: [pane], maximized: pane, windows});
+  assert.deepEqual([...maximized.attachments], [['terminal#2', 'window'], ['files', 'window']]);
+  assert.deepEqual(maximized.portals, ['terminal#2', 'files']);
+  const compact = tileLifecycle({panes: [pane], maximized: pane, compact: true, windows, mounted: maximized.attachments});
+  assert.deepEqual([...compact.visible], ['terminal#2', 'files', 'chat']);
+  assert.equal(compact.placed.has('chat'), false);
+  assert.equal(compact.attachments.get('chat'), 'pane');
+  const detached = tileLifecycle({panes: [], windows, mounted: compact.attachments});
+  assert.equal(detached.attachments.get('terminal#2'), 'window');
+  assert.equal(detached.portals.filter(tile => tile === 'terminal#2').length, 1);
+  const closed = tileLifecycle({panes: [], mounted: detached.attachments});
+  assert.equal(closed.attachments.has('terminal#2'), false);
+  assert.equal(closed.portals.includes('terminal#2'), false);
+  const redocked = tileLifecycle({panes: [pane], mounted: compact.attachments});
+  assert.equal(redocked.hostsChanged, false);
+  assert.deepEqual([...redocked.attachments], [['terminal#2', 'pane'], ['files', 'hidden'], ['chat', 'hidden']]);
+});
+
+test('a discarded render cannot register visits or remove the current user host', () => {
+  const tile = 'user:status:00000000-0000-0000-0000-000000000001';
+  const pane: Pane = {type: 'pane', id: 'main', active: tile, tabs: [tile, 'files']};
+  const current = tileLifecycle({panes: [pane]});
+  assert.equal(current.instanceIds.get(tile), 'status');
+  assert.deepEqual(current.portals, [tile]);
+  const abandoned = tileLifecycle({
+    panes: [{...pane, active: 'files', tabs: ['files']}],
+    mounted: current.attachments,
+  });
+  assert.equal(abandoned.hostsChanged, true);
+  assert.deepEqual([...abandoned.attachments], [['files', 'pane']]);
+  assert.deepEqual([...current.attachments], [[tile, 'pane']]);
+  const compact = tileLifecycle({panes: [pane], compact: true, mounted: current.attachments});
+  assert.deepEqual([...compact.attachments], [[tile, 'hidden'], ['chat', 'pane']]);
+  assert.deepEqual(compact.portals, ['chat']);
+  const restored = tileLifecycle({panes: [pane], mounted: compact.attachments});
+  assert.equal(restored.hostsChanged, false);
+  assert.deepEqual(restored.portals, ['chat', tile]);
 });
 
 function pane(tree: Tree): Pane {

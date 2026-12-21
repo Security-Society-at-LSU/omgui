@@ -1,19 +1,17 @@
-import {useEffect, useMemo, useState} from 'react';
+import {useEffect, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Selector, type SelectorOptionData} from '@astryxdesign/core/Selector';
 import {Text} from '@astryxdesign/core/Text';
-import {formatTimelineDuration} from './sessionActivityModel';
+import {useSessionTimeline, formatTimelineDuration} from './sessionActivityModel';
 import {
   activityMetrics,
   compareActivityMetric,
   resolveComparisonSessions,
-  summarizeActivity,
   type ActivityComparisonSelection,
   type ActivityComparisonSession,
   type ActivitySummary,
 } from './sessionTimelineMetrics';
-import {useSessionTimeline} from './useSessionTimeline';
 
 interface SessionActivityComparisonProps {
   sessionId: string;
@@ -33,13 +31,13 @@ function useComparisonTimeline(session: ActivityComparisonSession | undefined, e
   const id = session?.id;
   const [blocked, setBlocked] = useState<{id: string; error: string}>();
   const blockedError = blocked?.id === id ? blocked?.error : undefined;
-  const {rows, harness, error} = useSessionTimeline(id ?? null, enabled && id !== undefined && blockedError === undefined);
+  const {projection, harness, error} = useSessionTimeline(id ?? null, enabled && id !== undefined && blockedError === undefined);
   useEffect(() => {
     if (id !== undefined && error) setBlocked({id, error});
     else if (blocked && blocked.id !== id) setBlocked(undefined);
   }, [id, error, blocked]);
   const sourceHarness = harness ?? session?.harness ?? '';
-  const summary = useMemo(() => rows && summarizeActivity(rows, sourceHarness), [rows, sourceHarness]);
+  const summary = projection?.summary(sourceHarness);
   return {summary, error: error ?? blockedError, retry: () => setBlocked(undefined)};
 }
 

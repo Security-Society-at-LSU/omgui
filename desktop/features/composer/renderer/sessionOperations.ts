@@ -1,21 +1,18 @@
-import {createSubscriptions} from '../../../ui/subscriptions';
 import type {SessionActionResult} from './api';
 import type {ComposerApi} from '../shared/api';
 import type {DeliveryOutcome} from '../../../app/shared/api';
 import type {Transcript} from '../../transcript/shared/api';
 import type {BusySendMode} from '../../preferences/shared/api';
-import type {DraftStore} from './draftStore';
-import {outgoingMessage, type Outgoing} from './outgoing';
+import {createDraftStore, type DraftEdit, type SessionKey} from './draftStore';
+import {outgoingMessage, type Outgoing, type QueuedAction} from './outgoing';
 import {hasDraftContent, sendDraft, type Draft} from './promptDraft';
 
-type SessionKey = string | null;
-type QueuedAction = 'edit' | 'cancel';
 type Feedback = {message: string; failed?: boolean};
-type Submission = {receipt: string; draft: Draft; withdrawal?: {action: QueuedAction; navigation: number}};
-interface Operation {
+export interface Operation {
+  lifetime: symbol;
+  starting?: boolean;
   send?: boolean;
   outgoing?: Outgoing[];
-  queued?: ReadonlyMap<string, Submission>;
   interrupt?: boolean;
   reconnect?: boolean;
   sendFeedback?: Feedback;
@@ -27,9 +24,8 @@ export function explain(message: string, error: unknown) {
   return error instanceof Error && error.message ? `${message} ${error.message}` : message;
 }
 
-export function createSessionOperations({api, drafts, transcripts, navigation, focusEditor, invalidateHistory}: {
+export function createSessionOperations({api, transcripts, navigation, focusEditor, invalidateHistory}: {
   api: ComposerApi;
-  drafts: Pick<DraftStore, 'take' | 'restore' | 'setError'>;
   transcripts: {
     getSnapshot(): {id: string | null; data?: Pick<Transcript, 'messages'>};
     refetch(id: string, block?: boolean): void;
@@ -38,47 +34,46 @@ export function createSessionOperations({api, drafts, transcripts, navigation, f
   focusEditor(): void;
   invalidateHistory(): void;
 }) {
-  const operations = new Map<SessionKey, Operation>();
-  const {subscribe, notify} = createSubscriptions();
-  const get = (id: SessionKey) => operations.get(id);
-  function update(id: SessionKey, patch: Operation, revise = false) {
-    const next = {...get(id), ...patch};
+  const {getOperation: get, commit, ...drafts} = createDraftStore<Operation>();
+  function update(id: SessionKey, patch: Partial<Operation>, revise = false, edit: DraftEdit = {}) {
+    const next = {...(get(id) ?? {lifetime: Symbol()}), ...patch};
     if (revise) next.revision = (next.revision ?? 0) + 1;
-    operations.set(id, next);
+    commit(id, edit, next);
     if (id && (revise || patch.send)) transcripts.refetch(id, revise);
-    notify();
+    return next.lifetime;
   }
 
   async function withdrawQueued(id: string, row: string, action: QueuedAction) {
-    const item = get(id)?.queued?.get(row);
-    if (!item || item.withdrawal) return;
-    const withdrawing = {...item, withdrawal: {action, navigation: navigation.current}};
-    update(id, {queued: new Map(get(id)?.queued).set(row, withdrawing)});
-    drafts.setError(id, undefined);
+    const outgoing = get(id)?.outgoing;
+    const item = outgoing?.find(entry => entry.queueId === row && entry.submission);
+    if (!outgoing || !item?.submission || item.submission.withdrawal) return;
+    const withdrawal = {action, navigation: navigation.current};
+    const withdrawing = {...item, submission: {...item.submission, withdrawal}};
+    update(id, {outgoing: outgoing.map(entry => entry === item ? withdrawing : entry)}, false, {error: undefined});
     try {
-      await api.withdrawQueuedMessage(id, item.receipt);
+      await api.withdrawQueuedMessage(id, item.submission.receipt);
     } catch (error) {
-      const queue = get(id)?.queued;
-      if (queue?.get(row) !== withdrawing) return;
-      update(id, {queued: new Map(queue).set(row, item)}, true);
-      drafts.setError(id, explain(`Could not ${action} the queued message.`, error));
+      const current = get(id)?.outgoing;
+      if (!current?.includes(withdrawing)) return;
+      update(id, {outgoing: current.map(entry => entry === withdrawing ? item : entry)}, true,
+        {error: explain(`Could not ${action} the queued message.`, error)});
     }
   }
 
   async function control(id: string, action: 'interrupt' | 'reconnect'): Promise<SessionActionResult> {
     if (get(id)?.[action]) return `Another ${action} is already in progress.`;
-    drafts.setError(id, undefined);
-    update(id, action === 'interrupt' ? {interrupt: true} : {reconnect: true, sendFeedback: undefined});
+    const patch = action === 'interrupt' ? {interrupt: true} : {reconnect: true, sendFeedback: undefined};
+    const lifetime = update(id, patch, false, {error: undefined});
+    let failure: string | undefined;
     try {
       if (action === 'interrupt') await api.interrupt(id);
       else await api.reconnectSession(id);
-      return get(id)?.[action] ? true : 'The session was removed.';
+      return get(id)?.lifetime === lifetime ? true : 'The session was removed.';
     } catch (error) {
-      const message = explain(`Could not ${action} the session.`, error);
-      if (get(id)?.[action]) drafts.setError(id, message);
-      return message;
+      failure = explain(`Could not ${action} the session.`, error);
+      return failure;
     } finally {
-      if (get(id)?.[action]) update(id, {[action]: false}, true);
+      if (get(id)?.lifetime === lifetime) update(id, {[action]: false}, true, failure ? {error: failure} : {});
       invalidateHistory();
     }
   }
@@ -88,65 +83,66 @@ export function createSessionOperations({api, drafts, transcripts, navigation, f
     if (!hasDraftContent(draft)) return 'The message is empty.';
     const snapshot = transcripts.getSnapshot();
     const outgoing = outgoingMessage(draft, snapshot.id === id ? snapshot.data?.messages : undefined);
-    update(id, {send: true, sendFeedback: undefined, deliveryFailure: undefined,
-      outgoing: [...get(id)?.outgoing ?? [], outgoing]});
-    drafts.take(id, draft);
-    const result = await sendDraft({session: id, draft, mode, turn, send: api.send});
+    const lifetime = update(id, {send: true, sendFeedback: undefined, deliveryFailure: undefined,
+      outgoing: [...get(id)?.outgoing ?? [], outgoing]}, false, {take: draft});
+    const result = await sendDraft({session: id, draft, mode, turn, send: (...args) =>
+      get(id)?.lifetime === lifetime ? api.send(...args) : Promise.reject(new Error('The session was removed.'))});
     let outcome: DeliveryOutcome;
-    let pending = outgoing;
-    let queue: Map<string, Submission> | undefined;
     if (result.state === 'queued') {
       const {rowId, receipt} = result;
       const delivery = api.awaitDelivery(id, receipt).catch((error): DeliveryOutcome => ({
         state: 'unconfirmed', message: explain('The delivery receipt was lost.', error),
       }));
-      const state = get(id);
-      if (!state?.outgoing?.includes(outgoing)) return 'The session was removed.';
-      pending = {...outgoing, queueId: rowId};
-      update(id, {send: false, queued: new Map(state.queued).set(rowId, {draft, receipt}),
-        outgoing: state.outgoing.map(item => item === outgoing ? pending : item)}, true);
+      const rows = get(id)?.outgoing;
+      if (!rows?.includes(outgoing)) return 'The session was removed.';
+      const queued = {...outgoing, queueId: rowId, submission: {draft, receipt}};
+      const current = rows.filter(item => !item.submission || item.queueId !== rowId);
+      update(id, {send: false, outgoing: current.map(item =>
+        item === outgoing ? queued : item.queueId === rowId ? {...item, queueId: undefined} : item)}, true);
       invalidateHistory();
       outcome = await delivery;
-      const current = get(id)?.queued;
-      const item = current?.get(rowId);
-      if (!item || item.receipt !== receipt) return 'The queued message is no longer available.';
-      queue = new Map(current);
-      queue.delete(rowId);
-      if (outcome.state === 'withdrawn' && item.withdrawal?.action === 'edit') {
-        drafts.restore(id, draft);
-        if (navigation.current === item.withdrawal.navigation) focusEditor();
-      }
     } else {
       outcome = result;
     }
     const state = get(id);
-    if (!state?.outgoing?.includes(pending)) return 'The session was removed.';
+    const pending = state?.outgoing?.find(item => item.message === outgoing.message);
+    if (!state?.outgoing || !pending) {
+      return result.state === 'queued' ? 'The queued message is no longer available.' : 'The session was removed.';
+    }
+    const withdrawal = outcome.state === 'withdrawn' ? pending.submission?.withdrawal : undefined;
     let feedback: Feedback | undefined;
     if (outcome.state === 'rejected') {
-      drafts.restore(id, draft);
       feedback = {failed: true, message: `Message not sent. ${outcome.message} Your draft was restored.`};
     } else if (outcome.state === 'unconfirmed') {
       feedback = {failed: true, message: `Could not confirm delivery. ${outcome.message} Check the conversation before sending again.`};
     }
+    const restore = outcome.state === 'rejected' || withdrawal?.action === 'edit';
+    const accepted = {...outgoing, accepted: true, queueId: pending.queueId};
     update(id, {
       outgoing: outcome.state === 'accepted'
-        ? state.outgoing.map(item => item === pending ? {...item, accepted: true} : item)
+        ? state.outgoing.map(item => item === pending ? accepted : item)
         : state.outgoing.filter(item => item !== pending),
-      ...queue ? {queued: queue.size ? queue : undefined, deliveryFailure: feedback ?? state.deliveryFailure}
-        : {send: false, sendFeedback: feedback},
-    }, true);
+      ...pending.submission ? {deliveryFailure: feedback ?? state.deliveryFailure} : {send: false, sendFeedback: feedback},
+    }, true, restore ? {restore: draft} : {});
+    if (withdrawal?.action === 'edit' && navigation.current === withdrawal.navigation) focusEditor();
     invalidateHistory();
     return outcome.state === 'accepted' ? true : feedback?.message ?? 'The queued message was withdrawn.';
   }
 
   return {
-    get, send, withdrawQueued, control,
-    subscribe,
-    clear(id: string) {
-      if (operations.delete(id)) notify();
+    drafts, get, send, withdrawQueued, control,
+    subscribe: (id: SessionKey, listener: () => void) => drafts.subscribe(id, listener, 'operation'),
+    clear: drafts.clear,
+    invalidate: (id: string) => { update(id, {}, true); },
+    beginLaunch(submitted?: Draft) {
+      if (get(null)?.starting) return false;
+      const outgoing = submitted ? [outgoingMessage(submitted)] : undefined;
+      update(null, {starting: true, outgoing, sendFeedback: undefined}, false, {take: submitted, error: undefined});
+      return true;
     },
-    invalidate: (id: string) => update(id, {}, true),
-    launch: (patch: Pick<Operation, 'outgoing' | 'sendFeedback'>) => update(null, patch),
+    finishLaunch(sendFeedback?: Feedback, restore?: Draft, error?: string) {
+      update(null, {starting: false, outgoing: undefined, sendFeedback}, false, error ? {restore, error} : {restore});
+    },
     blocked(id: SessionKey, reason?: string) {
       update(id, {deliveryFailure: undefined, sendFeedback: reason
         ? {failed: true, message: `Message not sent. ${reason} Your draft is unchanged.`} : undefined});
