@@ -33,7 +33,6 @@ pub struct PendingExec {
     pub env: Arc<[(String, String)]>,
     pub timeout_ms: u64,
     pub exit: BTreeMap<String, String>,
-    #[serde(default)]
     approval_key: Option<String>,
 }
 

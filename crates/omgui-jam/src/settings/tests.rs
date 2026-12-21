@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 #[test]
 fn invalid_persisted_jam_settings_name_the_setting() {
@@ -19,7 +20,11 @@ fn invalid_persisted_jam_settings_name_the_setting() {
         ("first_prompt_titles", "101", "0 and 100"),
     ] {
         let settings: JamSettings = toml::from_str(&format!("{key} = {value}")).unwrap();
+        let overrides: JamOverrides = toml::from_str(&format!("{key} = {value}")).unwrap();
         let error = settings.validate().unwrap_err();
+        let override_error = validate_jam_overrides(&overrides).unwrap_err();
+        assert_eq!(override_error.code, error.code);
+        assert_eq!(override_error.message, error.message);
         assert_eq!(error.code, Errc::InvalidArgument);
         assert!(error.message.contains(&format!("jam.{key}")) && error.message.contains(reason), "{}", error.message);
     }

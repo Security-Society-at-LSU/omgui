@@ -77,7 +77,6 @@ pub struct Node {
     pub for_each: Option<String>,
     pub after: Vec<String>,
     pub channel: Option<String>,
-    #[serde(default)]
     pub description: Option<String>,
 }
 
@@ -111,11 +110,9 @@ pub struct AgentNode {
     #[serde(default)]
     pub independent: bool,
     pub model: Option<String>,
-    #[serde(default)]
     pub effort: Option<String>,
     pub access: Option<String>,
     pub isolation: Option<String>,
-    #[serde(default)]
     pub cwd: Option<String>,
 }
 
@@ -529,13 +526,25 @@ impl<'a, 'text> Table<'a, 'text> {
         self.source.error(self.offset(key), message)
     }
 
-    fn read<T: ReadField>(self, key: &str) -> ParseResult<Option<T>> {
-        self.body.get(key).map(|value| T::read_field(value.get_ref())
+    fn read<T>(self, key: &str, parse: impl FnOnce(&DeValue<'text>) -> Field<T>) -> ParseResult<Option<T>> {
+        self.body.get(key).map(|value| parse(value.get_ref())
             .map_err(|expected| Box::new(self.error(key, format!("{key}: expected {expected}"))))).transpose()
     }
 
-    fn require<T: ReadField>(self, key: &str) -> ParseResult<T> {
-        self.read(key)?.ok_or_else(|| Box::new(self.error(key, format!("missing {key:?}"))))
+    fn string(self, key: &str) -> ParseResult<Option<String>> {
+        self.read(key, string)
+    }
+
+    fn require(self, key: &str) -> ParseResult<String> {
+        self.string(key)?.ok_or_else(|| Box::new(self.error(key, format!("missing {key:?}"))))
+    }
+
+    fn args(self) -> ParseResult<BTreeMap<String, ArgReq>> {
+        self.read("args", |value| fields(value, |arg| match arg.as_str() {
+            Some("required") => Ok(ArgReq::Required),
+            Some("optional") => Ok(ArgReq::Optional),
+            _ => Err(r#""required" or "optional""#),
+        })).map(Option::unwrap_or_default)
     }
 
     fn rows(self, key: &str) -> ParseResult<Vec<Self>> {
@@ -545,69 +554,29 @@ impl<'a, 'text> Table<'a, 'text> {
     }
 }
 
-trait ReadField: Sized {
-    fn read_field(value: &DeValue<'_>) -> Result<Self, &'static str>;
+type Field<T> = Result<T, &'static str>;
+
+fn string(value: &DeValue<'_>) -> Field<String> {
+    value.as_str().map(str::to_owned).ok_or("a string")
 }
 
-impl ReadField for String {
-    fn read_field(value: &DeValue<'_>) -> Result<Self, &'static str> {
-        value.as_str().map(str::to_owned).ok_or("a string")
-    }
+fn strings(value: &DeValue<'_>) -> Field<Vec<String>> {
+    value.as_array().ok_or("an array")?.iter().map(|entry| string(entry.get_ref())).collect()
 }
 
-impl ReadField for u32 {
-    fn read_field(value: &DeValue<'_>) -> Result<Self, &'static str> {
-        value.as_integer().and_then(|n| i64::from_str_radix(n.as_str(), n.radix()).ok())
-            .and_then(|n| u32::try_from(n).ok()).ok_or("an unsigned 32-bit integer")
-    }
+fn fields<T>(value: &DeValue<'_>, parse: impl Fn(&DeValue<'_>) -> Field<T>) -> Field<BTreeMap<String, T>> {
+    value.as_table().ok_or("a table")?.iter().map(|(key, value)| {
+        Ok((key.get_ref().to_string(), parse(value.get_ref())?))
+    }).collect()
 }
 
-impl ReadField for u64 {
-    fn read_field(value: &DeValue<'_>) -> Result<Self, &'static str> {
-        value.as_integer().and_then(|n| i64::from_str_radix(n.as_str(), n.radix()).ok())
-            .and_then(|n| u64::try_from(n).ok()).ok_or("a nonnegative integer")
-    }
+fn integer(value: &DeValue<'_>) -> Option<i64> {
+    let n = value.as_integer()?;
+    i64::from_str_radix(n.as_str(), n.radix()).ok()
 }
 
-impl ReadField for ArgReq {
-    fn read_field(value: &DeValue<'_>) -> Result<Self, &'static str> {
-        match value.as_str() {
-            Some("required") => Ok(Self::Required),
-            Some("optional") => Ok(Self::Optional),
-            _ => Err("\"required\" or \"optional\""),
-        }
-    }
-}
-
-impl ReadField for Execution {
-    fn read_field(value: &DeValue<'_>) -> Result<Self, &'static str> {
-        match value.as_str() {
-            Some("auto") => Ok(Self::Auto),
-            Some("native") => Ok(Self::Native),
-            Some("session") => Ok(Self::Session),
-            _ => Err("\"auto\", \"native\", or \"session\""),
-        }
-    }
-}
-
-impl ReadField for bool {
-    fn read_field(value: &DeValue<'_>) -> Result<Self, &'static str> {
-        value.as_bool().ok_or("a boolean")
-    }
-}
-
-impl<T: ReadField> ReadField for Vec<T> {
-    fn read_field(value: &DeValue<'_>) -> Result<Self, &'static str> {
-        value.as_array().ok_or("an array")?.iter().map(|value| T::read_field(value.get_ref())).collect()
-    }
-}
-
-impl<T: ReadField> ReadField for BTreeMap<String, T> {
-    fn read_field(value: &DeValue<'_>) -> Result<Self, &'static str> {
-        value.as_table().ok_or("a table")?.iter().map(|(key, value)| {
-            Ok((key.get_ref().to_string(), T::read_field(value.get_ref())?))
-        }).collect()
-    }
+fn count(value: &DeValue<'_>) -> Field<u32> {
+    integer(value).and_then(|n| n.try_into().ok()).ok_or("an unsigned 32-bit integer")
 }
 
 struct Parsed {
@@ -632,30 +601,30 @@ fn parse_file(path: &Path, text: &str, roles: Option<&[String]>, errors: &mut Ve
     let interface = top.body.get("interface").map(|value| Table::new(&source, value)).transpose()?;
     let node_tables = top.rows("node")?;
     let edge_tables = top.rows("edge")?;
-    let mut args: BTreeMap<String, ArgReq> = top.read("args")?.unwrap_or_default();
+    let mut args = top.args()?;
     let interface_model = interface.map(|table| -> ParseResult<_> {
-        args = table.read("args")?.unwrap_or_default();
-        Ok(Interface { args: args.clone(), outcomes: table.read("outcomes")?.unwrap_or_default(), items: table.read("items")? })
+        args = table.args()?;
+        Ok(Interface { args: args.clone(), outcomes: table.read("outcomes", strings)?.unwrap_or_default(), items: table.string("items")? })
     }).transpose()?;
     let graph = Graph {
-        name: top.read("name")?.unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned()),
-        description: top.read("description")?.unwrap_or_default(),
+        name: top.string("name")?.unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned()),
+        description: top.string("description")?.unwrap_or_default(),
         path: path.to_owned(),
         args,
-        concurrency: top.read("concurrency")?,
+        concurrency: top.read("concurrency", count)?,
         interface: interface_model,
         nodes: node_tables.iter().map(|&table| {
-            let id: String = table.require("id")?;
+            let id = table.require("id")?;
             let before = errors.len();
             let node = parse_node(table, &id, roles, errors);
             for error in &mut errors[before..] { error.node = Some(id.clone()); }
             node.map_err(|mut error| { error.node = Some(id); error })
         }).collect::<Result<_, _>>()?,
         edges: edge_tables.iter().map(|table| {
-            let from: String = table.require("from")?;
-            let on: String = table.require("on")?;
-            let to: String = table.require("to")?;
-            let max_visits = table.read("max_visits").map_err(|mut error| { error.edge = Some((from.clone(), on.clone(), to.clone())); error })?;
+            let from = table.require("from")?;
+            let on = table.require("on")?;
+            let to = table.require("to")?;
+            let max_visits = table.read("max_visits", count).map_err(|mut error| { error.edge = Some((from.clone(), on.clone(), to.clone())); error })?;
             Ok(Edge { from, on, to, max_visits })
         }).collect::<ParseResult<_>>()?,
     };
@@ -673,7 +642,7 @@ fn parse_file(path: &Path, text: &str, roles: Option<&[String]>, errors: &mut Ve
 }
 
 fn parse_node(table: Table<'_, '_>, id: &str, roles: Option<&[String]>, errors: &mut Vec<LoadError>) -> ParseResult<Node> {
-    let outcomes: Vec<String> = table.read("outcomes")?.unwrap_or_default();
+    let outcomes: Vec<String> = table.read("outcomes", strings)?.unwrap_or_default();
     let kind = match table.body.get("run") {
         Some(command) => parse_program(table, command, &outcomes, errors)?,
         None => {
@@ -683,9 +652,9 @@ fn parse_node(table: Table<'_, '_>, id: &str, roles: Option<&[String]>, errors: 
             parse_non_program(table, roles, errors)?
         }
     };
-    Ok(Node { id: id.into(), kind, outcomes, for_each: table.read("for_each")?,
-        after: table.read("after")?.unwrap_or_default(), channel: table.read("channel")?,
-        description: table.read::<String>("description")?.filter(|text| !text.trim().is_empty()) })
+    Ok(Node { id: id.into(), kind, outcomes, for_each: table.string("for_each")?,
+        after: table.read("after", strings)?.unwrap_or_default(), channel: table.string("channel")?,
+        description: table.string("description")?.filter(|text| !text.trim().is_empty()) })
 }
 
 fn parse_program(table: Table<'_, '_>, command: &Spanned<DeValue<'_>>, outcomes: &[String], errors: &mut Vec<LoadError>) -> ParseResult<NodeKind> {
@@ -697,13 +666,13 @@ fn parse_program(table: Table<'_, '_>, command: &Spanned<DeValue<'_>>, outcomes:
         if shell.contains("{{") { errors.push(table.error("run", "shell commands cannot use templates; use JAM_* environment variables or argv")); }
         (None, Some(shell.to_owned()))
     } else {
-        let argv = Vec::<String>::read_field(command.get_ref()).map_err(|_| table.error("run", "run must be a shell string or an array of strings"))?;
+        let argv = strings(command.get_ref()).map_err(|_| table.error("run", "run must be a shell string or an array of strings"))?;
         if argv.first().is_none_or(|program| program.trim().is_empty()) {
             errors.push(table.error("run", "argv must start with a non-empty program"));
         }
         (Some(argv), None)
     };
-    let exit: BTreeMap<String, String> = table.read("exit")?.unwrap_or_default();
+    let exit: BTreeMap<String, String> = table.read("exit", |value| fields(value, string))?.unwrap_or_default();
     if let Some(entries) = table.body.get("exit").and_then(|v| v.get_ref().as_table()) {
         for (key, _) in entries {
             let code = key.get_ref().as_ref();
@@ -716,13 +685,16 @@ fn parse_program(table: Table<'_, '_>, command: &Spanned<DeValue<'_>>, outcomes:
             }
         }
     }
-    Ok(NodeKind::Program(ProgramNode { argv, shell, exit, timeout_ms: table.read("timeout_ms")? }))
+    let timeout_ms = table.read("timeout_ms", |value| {
+        integer(value).and_then(|n| u64::try_from(n).ok()).ok_or("a nonnegative integer")
+    })?;
+    Ok(NodeKind::Program(ProgramNode { argv, shell, exit, timeout_ms }))
 }
 
 fn parse_non_program(table: Table<'_, '_>, roles: Option<&[String]>, errors: &mut Vec<LoadError>) -> ParseResult<NodeKind> {
-    let harness = table.read::<String>("harness")?;
-    let access = table.read::<String>("access")?;
-    let isolation = table.read::<String>("isolation")?;
+    let harness = table.string("harness")?;
+    let access = table.string("access")?;
+    let isolation = table.string("isolation")?;
     for (key, value, allowed) in [
         ("harness", harness.as_deref(), &["omp"][..]),
         ("access", access.as_deref(), &AccessLevel::ALL.map(AccessLevel::as_str)),
@@ -732,14 +704,14 @@ fn parse_non_program(table: Table<'_, '_>, roles: Option<&[String]>, errors: &mu
             errors.push(table.error(key, format!("unsupported {key} {value:?}; use {}", allowed.join(" or "))));
         }
     }
-    let cwd = table.read::<String>("cwd")?;
+    let cwd = table.string("cwd")?;
     if cwd.as_deref().is_some_and(|cwd| cwd.trim().is_empty()) { errors.push(table.error("cwd", "cwd must not be empty")); }
     if cwd.is_some() && isolation.as_deref() == Some("worktree") {
         errors.push(table.error("cwd", "cwd cannot be used with isolation = \"worktree\""));
     }
-    Ok(match (table.read("prompt")?, table.read::<String>("graph")?) {
+    Ok(match (table.string("prompt")?, table.string("graph")?) {
         (Some(prompt), None) => {
-            let model = table.read::<String>("model")?;
+            let model = table.string("model")?;
             if let Some(model) = &model {
                 match Selector::parse_launch(model) {
                     Err(error) => errors.push(table.error("model", format!("invalid model selector {model:?}: {error}", error = error.message))),
@@ -750,13 +722,18 @@ fn parse_non_program(table: Table<'_, '_>, roles: Option<&[String]>, errors: &mu
                     }
                 }
             }
-            let effort = table.read::<String>("effort")?;
+            let effort = table.string("effort")?;
             if let Some(effort) = effort.as_deref().filter(|effort| *effort == "inherit" || !THINKING_LEVELS.contains(effort)) {
                 errors.push(table.error("effort", format!("unknown effort {effort:?}")));
             }
-            let execution = table.read("execution")?.unwrap_or_default();
-            let independent = table.read("independent")?.unwrap_or_default();
-            NodeKind::Agent(AgentNode { agent: table.read("agent")?, prompt, harness, execution, independent, model, effort, access, isolation, cwd })
+            let execution = table.read("execution", |value| match value.as_str() {
+                Some("auto") => Ok(Execution::Auto),
+                Some("native") => Ok(Execution::Native),
+                Some("session") => Ok(Execution::Session),
+                _ => Err(r#""auto", "native", or "session""#),
+            })?.unwrap_or_default();
+            let independent = table.read("independent", |value| value.as_bool().ok_or("a boolean"))?.unwrap_or_default();
+            NodeKind::Agent(AgentNode { agent: table.string("agent")?, prompt, harness, execution, independent, model, effort, access, isolation, cwd })
         }
         (None, Some(graph)) => {
             if !valid_name(&graph) { return Err(Box::new(table.error("graph", format!("invalid graph name {graph:?}")))); }
@@ -766,7 +743,7 @@ fn parse_non_program(table: Table<'_, '_>, roles: Option<&[String]>, errors: &mu
                     errors.push(table.error(key, format!("{key} cannot be used with graph; set it on the child graph's agent nodes")));
                 }
             }
-            NodeKind::Graph { graph, args: table.read("args")?.unwrap_or_default() }
+            NodeKind::Graph { graph, args: table.read("args", |value| fields(value, string))?.unwrap_or_default() }
         }
         _ => return Err(Box::new(table.source.error(table.offset, "a node must specify exactly one of prompt or graph (or run for a program)"))),
     })

@@ -54,7 +54,6 @@ pub struct Incident {
     pub session: Option<String>,
     pub at: i64,
     pub resolution: Option<Resolution>,
-    #[serde(default)]
     pub card: Option<u64>,
 }
 
@@ -115,25 +114,17 @@ pub struct NodeRun {
     pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<ExecutionBinding>,
-    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
     pub effort: Option<String>,
     #[serde(default)]
     launch_settings_recorded: bool,
     #[serde(default)]
     pub visits: Vec<Visit>,
-    #[serde(default)]
     pub added_by: Option<String>,
-    #[serde(default)]
     pub added_at: Option<i64>,
-    #[serde(default)]
     pub pending: Option<PendingExec>,
-    #[serde(default)]
     pub invocation: Option<PendingExec>,
-    #[serde(default)]
     pub approval: Option<String>,
-    #[serde(default)]
     pub approval_at: Option<i64>,
 }
 
@@ -149,11 +140,9 @@ pub struct Start {
     #[serde(default)]
     pub independent: bool,
     pub model: Option<String>,
-    #[serde(default)]
     pub effort: Option<String>,
     pub access: String,
     pub isolation: String,
-    #[serde(default)]
     pub cwd: Option<String>,
     pub main: String,
     pub channel: Option<String>,
@@ -216,17 +205,12 @@ pub struct Run {
     pub agent_efforts: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub folder_agent_settings: BTreeMap<PathBuf, BTreeMap<String, AgentSettings>>,
-    #[serde(default)]
     pub config: Option<String>,
     #[serde(default)]
     pub started: i64,
-    #[serde(default)]
     pub ended: Option<i64>,
-    #[serde(default)]
     pub paused: Option<(i64, String)>,
-    #[serde(default)]
     pub cancelled_by: Option<String>,
-    #[serde(default)]
     pub failure: Option<String>,
     #[serde(default)]
     pub activity: VecDeque<Activity>,
@@ -234,7 +218,6 @@ pub struct Run {
     pub incidents: Vec<Incident>,
     #[serde(default)]
     clock: i64,
-    #[serde(default)]
     initial_author: Option<String>,
     scopes: Vec<Scope>,
     groups: Vec<Group>,
@@ -244,7 +227,6 @@ pub struct Run {
     #[serde(default)]
     programs: BTreeMap<usize, program::LiveProgram>,
     terminal: Option<String>,
-    #[serde(default)]
     terminal_failure: Option<String>,
 }
 
@@ -274,9 +256,7 @@ struct Progress {
     visit: u32,
     latest: Option<usize>,
     unfinished: usize,
-    #[serde(default)]
     added_by: Option<String>,
-    #[serde(default)]
     added_at: Option<i64>,
 }
 
@@ -289,9 +269,7 @@ struct Group {
     rows: Vec<usize>,
     summary: String,
     items: Vec<String>,
-    #[serde(default)]
     outcome: Option<String>,
-    #[serde(default)]
     outcomes: Option<Vec<String>>,
 }
 
@@ -643,7 +621,7 @@ impl Run {
         Ok(run)
     }
 
-    fn active(&self) -> bool { matches!(self.status, RunStatus::Running | RunStatus::Paused) }
+    pub(crate) fn active(&self) -> bool { matches!(self.status, RunStatus::Running | RunStatus::Paused) }
 
     pub fn agent_role_folder(&self, path: &str) -> Option<&Path> {
         self.role_folder(&self.agents[&self.agent_row(path)?])
@@ -1118,7 +1096,7 @@ impl NodeRun {
 
 fn item_source(reference: &str) -> Option<&str> { reference.strip_suffix(".items") }
 
-fn qualify(prefix: &str, name: &str) -> String {
+pub(crate) fn qualify(prefix: &str, name: &str) -> String {
     if prefix.is_empty() { name.to_owned() } else { format!("{prefix}/{name}") }
 }
 

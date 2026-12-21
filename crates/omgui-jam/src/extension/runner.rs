@@ -265,7 +265,7 @@ fn apply_graph_inner(app: &mut Runtime, root: &str, id: Option<&str>, source: &s
         let mut run = current.into_owned();
         run.set_clock(now_ms());
         let actions = run.reconfigure_by(loaded, by)?;
-        if live(&run) && let Some(entry) = live_entry.filter(|entry| entry.id != run.id) {
+        if run.active() && let Some(entry) = live_entry.filter(|entry| entry.id != run.id) {
             return Err(live_error(entry));
         }
         (run, actions, changes, approvals)
@@ -402,10 +402,8 @@ fn start_prepared(run: &mut Run, paused: bool, by: &str) -> Vec<Action> {
     run.start()
 }
 
-fn live(run: &Run) -> bool { matches!(run.status, RunStatus::Running | RunStatus::Paused) }
-
 fn install_run(app: &mut Runtime, key: Key, run: Run, agents: Agents, actions: Vec<Action>) -> Effects {
-    if actions.is_empty() && !live(&run) { return Effects::none(); }
+    if actions.is_empty() && !run.active() { return Effects::none(); }
     app.state.runs.active.insert(key.clone(), Active { run, agents });
     incidents::close_cards(app, &key);
     let effects = apply(app, &key, actions);
@@ -457,7 +455,7 @@ pub(super) fn user_control_by(
     let allowed = match control {
         Control::Pause => current.status == RunStatus::Running,
         Control::Resume => current.status == RunStatus::Paused,
-        Control::Cancel => live(current),
+        Control::Cancel => current.active(),
     };
     if !allowed {
         return Err(format!("Cannot {} jam run {id:?}: it is {}.",
@@ -501,7 +499,7 @@ pub(super) fn user_rerun(app: &mut Runtime, root: &str, id: &str) -> Result<Effe
     let board = app.services.boards.load(root).map_err(|error| error.to_string())?;
     let entry = run_entry(&board, id)?;
     let run = app.services.run_store.load(root, &entry.id).map_err(|error| error.to_string())?;
-    if live(&run) || self::run(app, &(root.into(), id.into())).is_some_and(live) {
+    if run.active() || self::run(app, &(root.into(), id.into())).is_some_and(Run::active) {
         return Err(format!("Jam run {id:?} is still live."));
     }
     let graph = run.loaded.graphs.get(&run.loaded.root).ok_or("The saved run has no root graph.")?;
@@ -565,7 +563,7 @@ pub fn boot(app: &mut Runtime) -> Effects {
         for entry in board.runs.iter().filter(|entry| matches!(entry.status.as_str(), "running" | "paused")) {
             let run = app.services.run_store.load(&root, &entry.id);
             let Some(mut run) = app.report("Can't restore jam run", run) else { continue };
-            if !matches!(run.status, RunStatus::Running | RunStatus::Paused) { continue; }
+            if !run.active() { continue; }
             let agents = Agents::load(app, &root).unwrap_or_default().resolve(app, &mut run);
             let key = (root.clone(), run.id.clone());
             app.state.runs.active.insert(key.clone(), Active { run, agents });

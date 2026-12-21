@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use crate::USER;
 use crate::board::{AutoState, Board, BoardSnapshot, Boards, Post};
 use crate::graph::Edge;
-use crate::run::{FaultKind, Incident, NodeState, Resolution, Run, RunStatus, RunStore};
+use crate::run::{qualify, FaultKind, Incident, NodeState, Resolution, Run, RunStatus, RunStore};
 use omgui_util_api::LockExt;
 use serde::{Deserialize, Serialize};
 
@@ -334,7 +334,7 @@ struct ReviewSnapshot<'a> {
 }
 
 fn program_reviews(root: &str, revision: &str, run: &Run) -> String {
-    let live = matches!(run.status, RunStatus::Running | RunStatus::Paused);
+    let live = run.active();
     let programs: Vec<_> = run.nodes.iter().filter_map(|node| {
         let invocation = node.pending.as_ref().or(node.invocation.as_ref());
         if invocation.is_none() && node.outcome.as_deref() != Some("denied") { return None; }
@@ -707,10 +707,6 @@ impl GraphProjection<'_> {
         }
         String::new()
     }
-}
-
-fn qualify(scope: &str, id: &str) -> String {
-    if scope.is_empty() { id.to_owned() } else { format!("{scope}/{id}") }
 }
 
 fn node_state(state: NodeState) -> &'static str {

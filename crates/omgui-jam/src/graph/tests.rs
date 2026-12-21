@@ -67,6 +67,14 @@ fn agent_execution_modes_round_trip_and_reject_non_agent_uses() {
 }
 
 #[test]
+fn graph_numbers_keep_their_radix_and_range_diagnostics() {
+    let graph = parse(Path::new("counts.toml"), "concurrency = 0xff\n").unwrap();
+    assert_eq!(graph.concurrency, Some(255));
+    parse_error("concurrency = 4294967296", 1, "concurrency: expected an unsigned 32-bit integer");
+    parse_error("[[node]]\nid = 'x'\nrun = 'true'\ntimeout_ms = -1", 4, "timeout_ms: expected a nonnegative integer");
+}
+
+#[test]
 fn unknown_edge_endpoints() {
     let file = Path::new("example.toml");
     let errors = parse(file, &format!("{NODE}\n[[edge]]\nfrom = 'ghost'\non = 'ok'\nto = 'lost'\n")).unwrap_err();
