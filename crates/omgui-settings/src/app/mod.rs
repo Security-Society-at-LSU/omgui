@@ -28,6 +28,10 @@ use omgui_util_api::LockExt;
 use omgui_util_api::error::{Context, Errc, Error, Result, fail};
 use toml::{Table, Value};
 
+fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(d: D) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 pub(crate) fn invalid(key: impl Into<String>, reason: impl Into<String>) -> Error {
     omgui_util_api::error::err(Errc::InvalidArgument, format!("`{}` {}", key.into(), reason.into()))
 }
@@ -133,9 +137,16 @@ fn decode(mut doc: Table) -> Result<Config> {
         }
         for (key, value) in legacy { target.entry(key).or_insert(value); }
     }
-    let source = doc.clone();
-    let mut ignored = Vec::new();
-    let mut on_ignored = |path: serde_ignored::Path<'_>| ignored.extend(segments(&path));
+    let mut source = doc.clone();
+    let mut unknown = Vec::new();
+    let mut on_ignored = |path: serde_ignored::Path<'_>| {
+        if let Some(path) = segments(&path)
+            && let Some((last, parents)) = path.split_last()
+            && let Some(value) = nested_table(&mut source, parents).and_then(|table| table.remove(last))
+        {
+            unknown.push(UnknownKey { path, value });
+        }
+    };
     let mut config: Config = serde_path_to_error::deserialize(serde_ignored::Deserializer::new(doc, &mut on_ignored)).map_err(field_error)?;
     if let Some(mode) = config.harness.approval_mode.take() {
         let adapter = match mode.as_str() {
@@ -147,7 +158,7 @@ fn decode(mut doc: Table) -> Result<Config> {
             config.harness.approval_modes.entry(adapter.to_owned()).or_insert(ApprovalPreference { mode, selection: String::new() });
         }
     }
-    config.unknown = ignored.into_iter().filter_map(|path| Some(UnknownKey { value: lookup(&source, &path)?.clone(), path })).collect();
+    config.unknown = unknown;
     config.validate()?;
     Ok(config)
 }
@@ -161,7 +172,7 @@ fn encode(config: &Config) -> Result<String> {
         if parents.first().is_some_and(|key| key == "composer_glow") {
             doc.entry("composer_glow").or_insert_with(|| Value::Table(Table::new()));
         }
-        if let Some(table) = parents.iter().try_fold(&mut doc, |table, k| table.get_mut(k)?.as_table_mut()) {
+        if let Some(table) = nested_table(&mut doc, parents) {
             table.entry(last.clone()).or_insert_with(|| key.value.clone());
         }
     }
@@ -185,7 +196,6 @@ fn segments(path: &serde_ignored::Path<'_>) -> Option<Vec<String>> {
     }
 }
 
-fn lookup<'a>(doc: &'a Table, path: &[String]) -> Option<&'a Value> {
-    let (last, parents) = path.split_last()?;
-    parents.iter().try_fold(doc, |table, key| table.get(key)?.as_table())?.get(last)
+fn nested_table<'a>(doc: &'a mut Table, path: &[String]) -> Option<&'a mut Table> {
+    path.iter().try_fold(doc, |table, key| table.get_mut(key)?.as_table_mut())
 }

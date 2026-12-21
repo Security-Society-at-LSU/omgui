@@ -118,6 +118,10 @@ fn unknown_keys_survive_load_edit_save() {
     assert!(edited.get("theme").is_none(), "the legacy theme never survives a save:\n{edited}");
     store.save(&load_from_disk(&store)).unwrap();
     assert_eq!(raw(&store), edited);
+
+    let (_, saved) = round_trip_table("version = 1\n[network]\n'future.flag' = true\nfuture.flag = false");
+    assert_eq!(saved["network"]["future.flag"].as_bool(), Some(true));
+    assert_eq!(saved["network"]["future"]["flag"].as_bool(), Some(false));
 }
 
 #[test]

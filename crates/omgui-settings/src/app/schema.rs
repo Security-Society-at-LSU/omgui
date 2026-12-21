@@ -28,7 +28,7 @@ macro_rules! serde_default {
         }
     )*};
 }
-serde_default!(Config, SurfaceSettings, HarnessSettings, NetworkSettings, Discovery, UpdaterSettings);
+serde_default!(Config, HarnessSettings, NetworkSettings, Discovery, UpdaterSettings);
 
 pub(super) fn yes() -> bool { true }
 fn omp() -> String { "omp".to_owned() }
@@ -41,9 +41,7 @@ fn is_default_chat_text_size(size: &u16) -> bool { *size == CHAT_TEXT_SIZE_DEFAU
 pub fn default_sandbox() -> SandboxSettings { Table::new().try_into().expect("serde defaults deserialize") }
 fn is_default_sandbox(value: &SandboxSettings) -> bool { *value == default_sandbox() }
 
-fn tailscale<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<TailscaleSettings>, D::Error> {
-    TailscaleSettings::deserialize(d).map(Some)
-}
+pub(super) fn is_default<T: Default + PartialEq>(value: &T) -> bool { value == &T::default() }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -77,8 +75,6 @@ impl Default for ComposerGlowSettings {
 }
 
 impl ComposerGlowSettings {
-    fn is_default(&self) -> bool { *self == Self::default() }
-
     pub fn valid_colors(&self) -> bool {
         self.colors.iter().all(|color| color.len() == 7 && color.starts_with('#')
             && color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit))
@@ -91,10 +87,6 @@ pub enum BusySendMode {
     #[default]
     Queue,
     Steer,
-}
-
-impl BusySendMode {
-    fn is_queue(&self) -> bool { *self == Self::Queue }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -134,9 +126,9 @@ pub struct Config {
     pub chat_line_length: Option<u16>,
     #[serde(default = "chat_text_size", skip_serializing_if = "is_default_chat_text_size")]
     pub chat_text_size: u16,
-    #[serde(default, skip_serializing_if = "ComposerGlowSettings::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub composer_glow: ComposerGlowSettings,
-    #[serde(default, skip_serializing_if = "BusySendMode::is_queue")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub busy_message_mode: BusySendMode,
 
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -163,7 +155,7 @@ pub struct Config {
     pub projects: BTreeMap<String, ProjectTools>,
     #[serde(default = "default_sandbox", skip_serializing_if = "is_default_sandbox")]
     pub sandbox: SandboxSettings,
-    #[serde(default, skip_serializing_if = "InteropSettings::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub interop: InteropSettings,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extensions: BTreeMap<String, ExtensionConfig>,
@@ -200,8 +192,6 @@ fn interop_enabled_by_default(harness: &str, injection: bool) -> bool {
 }
 
 impl InteropSettings {
-    fn is_default(&self) -> bool { self == &Self::default() }
-
     pub fn inject(&self, harness: &str) -> bool { self.enabled && self.allows(harness, true) }
 
     pub fn target(&self, harness: &str) -> bool { self.enabled && self.allows(harness, false) }
@@ -293,7 +283,7 @@ pub struct ActiveProject {
 
 pub type Appearance = omgui_settings_api::theme::Appearance<Table>;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SurfaceSettings {
     #[serde(default)] pub browser_capture: BrowserCapture,
 }
@@ -329,7 +319,7 @@ pub struct NetworkSettings {
     #[serde(default = "port")] pub port: u16,
     #[serde(default)] pub relay: Relay,
     #[serde(default)] pub discovery: Discovery,
-    #[serde(default, deserialize_with = "tailscale", skip_serializing_if = "Option::is_none")] pub tailscale: Option<TailscaleSettings>,
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")] pub tailscale: Option<TailscaleSettings>,
 }
 
 impl NetworkSettings {

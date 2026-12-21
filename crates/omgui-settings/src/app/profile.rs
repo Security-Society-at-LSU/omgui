@@ -75,8 +75,6 @@ impl TilePresentation {
             Self::Detailed => false,
         }
     }
-
-    fn is_preset(&self) -> bool { *self == Self::Preset }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -88,11 +86,11 @@ pub struct Profile {
     pub origin: Origin,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chat_first: bool,
-    #[serde(default, skip_serializing_if = "TilePresentation::is_preset")]
+    #[serde(default, skip_serializing_if = "super::schema::is_default")]
     pub transcript_style: TilePresentation,
-    #[serde(default, skip_serializing_if = "TilePresentation::is_preset")]
+    #[serde(default, skip_serializing_if = "super::schema::is_default")]
     pub composer_style: TilePresentation,
-    #[serde(default, skip_serializing_if = "TilePresentation::is_preset")]
+    #[serde(default, skip_serializing_if = "super::schema::is_default")]
     pub sidebar_style: TilePresentation,
     #[serde(default = "super::schema::yes")]
     pub show_usage_summary: bool,
@@ -279,7 +277,7 @@ impl ProfileStore {
     }
 
     fn create_with(&self, name: &str, profile: &Profile, fill: impl FnOnce(&Path) -> Result<()>) -> Result<String> {
-        let slug = self.free_slug(&slug_from_name(name));
+        let slug = self.free_slug(slug_from_name(name));
         let mut profile = profile.clone();
         profile.name = name.to_owned();
         self.stage(&slug, |staging| {
@@ -386,22 +384,22 @@ impl ProfileStore {
         archive::import(self, src)
     }
 
-    fn free_slug(&self, base: &str) -> String {
+    fn free_slug(&self, base: String) -> String {
         let taken: HashSet<String> = match std::fs::read_dir(&self.root) {
             Ok(entries) => entries.flatten().filter_map(|e| e.file_name().to_str().map(|n| n.to_ascii_lowercase())).collect(),
             Err(_) => HashSet::new(),
         };
-        let free = |slug: &str| valid_slug(slug) && !taken.contains(slug);
-        if !matches!(base, "new" | "import" | "export" | "preview-chat-first") && free(base) {
-            return base.to_owned();
-        }
-        (2u32..).find_map(|n| {
-            let candidate = format!("{base}-{n}");
-            free(&candidate).then_some(candidate)
-        }).unwrap()
+        available_name(base, |slug| {
+            !matches!(slug, "new" | "import" | "export" | "preview-chat-first") && valid_slug(slug) && !taken.contains(slug)
+        })
     }
-
 }
+
+fn available_name(base: String, free: impl Fn(&str) -> bool) -> String {
+    if free(&base) { return base; }
+    (2u32..).map(|n| format!("{base}-{n}")).find(|candidate| free(candidate)).expect("free name")
+}
+
 fn decode_controls<T: serde::de::DeserializeOwned>(
     doc: &mut Table,
     key: &str,

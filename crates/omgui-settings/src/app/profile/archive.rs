@@ -298,18 +298,10 @@ fn theme_extends(bytes: &[u8]) -> Option<toml::Spanned<String>> {
 }
 
 fn free_theme_id(dir: &Path, id: &str, slug: &str) -> String {
-    let base = format!("{id}-{slug}");
-    let free = |candidate: &str| {
+    super::available_name(format!("{id}-{slug}"), |candidate| {
         std::fs::symlink_metadata(dir.join(format!("{candidate}.toml"))).is_err()
             && std::fs::symlink_metadata(dir.join(candidate)).is_err()
-    };
-    if free(&base) {
-        return base;
-    }
-    (2u32..).find_map(|n| {
-        let candidate = format!("{base}-{n}");
-        free(&candidate).then_some(candidate)
-    }).expect("free theme file name")
+    })
 }
 
 fn install_theme_exclusive(dir: &Path, id: &str, slug: &str, bytes: &[u8]) -> Result<String> {
@@ -538,7 +530,7 @@ pub(super) fn import(store: &ProfileStore, src: &Path) -> Result<(String, Vec<St
     assets.retain(|(rel, _)| rel.strip_prefix("scripts").map_or(true, |file| tiles.contains(file)));
     notices.extend(skipped_controls);
     profile.origin = Origin::Imported;
-    let slug = store.free_slug(&slug_from_name(&profile.name));
+    let slug = store.free_slug(slug_from_name(&profile.name));
 
     let themes_dir = store.root.parent().map(Path::to_path_buf).unwrap_or_default().join("themes");
     let theme_id = &profile.appearance.theme.0;

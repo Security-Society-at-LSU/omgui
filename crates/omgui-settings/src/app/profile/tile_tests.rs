@@ -3,7 +3,7 @@ use crate::app::{Instances, ParamType};
 
 #[test]
 fn decode_keeps_valid_tiles_and_skips_bad_ones_with_reasons() {
-    let text = r#"name = "X"
+    let mut text = String::from(r#"name = "X"
 [[tiles]]
 id = "actions"
 api = 1
@@ -16,43 +16,21 @@ capabilities = ["shell", "timer"]
 type = "number"
 label = "Runs to show"
 default = 10
-[[tiles]]
-id = "actions"
-api = 1
-title = "Dup"
-file = "a.rhai"
-[[tiles]]
-id = "Bad"
-api = 1
-title = "B"
-file = "a.rhai"
-[[tiles]]
-id = "zero"
-api = 0
-title = "Z"
-file = "a.rhai"
-[[tiles]]
-id = "abs"
-api = 1
-title = "A"
-file = "../a.rhai"
-[[tiles]]
-id = "param"
-api = 1
-title = "P"
-file = "a.rhai"
-params.flag = { type = "bool", label = "F", default = "yes" }
-[[tiles]]
-id = "extra"
-api = 1
-title = "E"
-file = "a.rhai"
-bogus = 1
-[[tiles]]
-id = "nofile"
-api = 1
-title = "N"
-"#;
+"#);
+    for (id, api, title, file, extra) in [
+        ("actions", 1, "Dup", "a.rhai", ""),
+        ("Bad", 1, "B", "a.rhai", ""),
+        ("zero", 0, "Z", "a.rhai", ""),
+        ("abs", 1, "A", "../a.rhai", ""),
+        ("param", 1, "P", "a.rhai", "params.flag = { type = 'bool', label = 'F', default = 'yes' }"),
+        ("extra", 1, "E", "a.rhai", "bogus = 1"),
+        ("nofile", 1, "N", "", ""),
+    ] {
+        use std::fmt::Write;
+        writeln!(text, "[[tiles]]\nid = '{id}'\napi = {api}\ntitle = '{title}'").unwrap();
+        if !file.is_empty() { writeln!(text, "file = '{file}'").unwrap(); }
+        writeln!(text, "{extra}").unwrap();
+    }
     let (profile, warnings) = ProfileStore::decode(text.as_bytes()).unwrap();
     let [tile] = profile.tiles.as_slice() else { panic!("{:?}", profile.tiles) };
     assert_eq!((tile.file.to_str(), tile.instances, tile.capabilities.len()), (Some("sub/actions.rhai"), Instances::Multi, 2));

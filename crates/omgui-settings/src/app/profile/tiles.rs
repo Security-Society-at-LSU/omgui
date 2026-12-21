@@ -9,10 +9,9 @@ use std::path::PathBuf;
 const PREFIX: &str = "tile.";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TileInstance {
-    #[serde(default)]
     pub params: Map<String, Value>,
-    #[serde(default)]
     pub saved: Option<Value>,
 }
 

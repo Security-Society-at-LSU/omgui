@@ -545,21 +545,19 @@ fn folder_theme_with_images_and_icons_round_trips() {
     let theme = b"name = \"Nord\"\nbase = \"dark\"\n[window.ground]\nimage = \"images/starfield.jpg\"\n[icon]\nset = \"custom\"\n";
     folder_theme(&tmp_a, "nord", theme, &[]);
     let folder = themes_dir(&tmp_a).join("nord");
-    write_asset(folder.join("images/starfield.jpg"), b"image-bytes");
-    write_asset(folder.join("images/sub/small.png"), b"small");
-    write_asset(folder.join("icons/check.svg"), b"<svg/>");
-    write_asset(folder.join("icons/note.txt"), b"notes");
+    let media: [(&str, &[u8]); 4] = [
+        ("icons/check.svg", b"<svg/>"),
+        ("icons/note.txt", b"notes"),
+        ("images/starfield.jpg", b"image-bytes"),
+        ("images/sub/small.png", b"small"),
+    ];
+    for (path, bytes) in media { write_asset(folder.join(path), bytes); }
 
     let zip_path = tmp_a.path().join("media.omgui-profile");
     export_clean(&store_a, &slug, &zip_path);
-    let expected = [
-        "profile.toml",
-        "themes/nord/icons/check.svg",
-        "themes/nord/icons/note.txt",
-        "themes/nord/images/starfield.jpg",
-        "themes/nord/images/sub/small.png",
-        "themes/nord/theme.toml",
-    ];
+    let mut expected = vec!["profile.toml".to_owned()];
+    expected.extend(media.map(|(path, _)| format!("themes/nord/{path}")));
+    expected.push("themes/nord/theme.toml".into());
     assert_eq!(archive_names(&zip_path), expected);
 
     let (tmp_b, store_b) = store();
@@ -567,10 +565,9 @@ fn folder_theme_with_images_and_icons_round_trips() {
     assert_eq!(store_b.load(&slug2).unwrap().appearance.theme.0, "nord");
     let installed = themes_dir(&tmp_b).join("nord");
     assert_eq!(fs::read(installed.join("theme.toml")).unwrap(), theme);
-    assert_eq!(fs::read(installed.join("images/starfield.jpg")).unwrap(), b"image-bytes");
-    assert_eq!(fs::read(installed.join("images/sub/small.png")).unwrap(), b"small");
-    assert_eq!(fs::read(installed.join("icons/check.svg")).unwrap(), b"<svg/>");
-    assert_eq!(fs::read(installed.join("icons/note.txt")).unwrap(), b"notes");
+    for (path, bytes) in media {
+        assert_eq!(fs::read(installed.join(path)).unwrap(), bytes, "{path}");
+    }
 
     let re_zip = tmp_b.path().join("media-re.omgui-profile");
     export_clean(&store_b, &slug2, &re_zip);
