@@ -5,7 +5,7 @@ use omgui_journal::todo::latest_todos;
 use omgui_core_api::{CallStatus, Dom, Draft, ElementKind as K, JobStatus, Node, Role, TodoState, Value, attr};
 use omgui_core_api::NodeId;
 use crate::model::{DigestContent, DigestState, FileNote};
-use omgui_util_api::error::{Errc, Error, Result};
+use omgui_util_api::error::{Context, Errc, Error, Result};
 use omgui_util_api::text::clip;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -73,7 +73,7 @@ Every key is required; use [] when there is nothing. Pointers must be labels tha
 
 pub(crate) fn build_prompt(dom: &Dom) -> Result<(String, Vec<NodeId>)> {
     let root = dom.root();
-    let turns: Vec<_> = root.into_iter().flat_map(|r| dom.children_of_kind(r.id, K::Turn)).map(|turn| turn.id).collect();
+    let turns: Vec<_> = dom.turns().map(|turn| turn.id).collect();
     let (Some(root), false) = (root, turns.is_empty()) else { return Err(omgui_util_api::error::err(Errc::InvalidArgument, "the session has no turns to digest")) };
     let mut text = String::from("\n# Session\n");
     if let Some(title) = root.str_attr(attr::TITLE) {
@@ -112,11 +112,8 @@ fn render_open_items(dom: &Dom, out: &mut String) {
     let todos = latest_todos(dom).into_iter().filter(|node| {
         !matches!(node.str_attr(attr::STATE).and_then(TodoState::parse), Some(TodoState::Done | TodoState::Cancelled))
     });
-    let mut items = todos.chain(dom.waiting_decisions()).peekable();
-    if items.peek().is_some() {
-        out.push_str("\n## Open\n");
-    }
-    for n in items {
+    for (i, n) in todos.chain(dom.waiting_decisions()).enumerate() {
+        if i == 0 { out.push_str("\n## Open\n"); }
         let (what, text) = if n.kind == K::Todo { ("todo", n.text.as_str()) } else { ("waiting for an answer", n.str_attr(attr::TITLE).unwrap_or(&n.text)) };
         let _ = writeln!(out, "- {what}: {}", clip(text, BRIEF_CHARS));
     }
@@ -189,21 +186,20 @@ pub(crate) fn parse_answer(text: &str, labels: &[NodeId]) -> Result<DigestConten
         (Some(start), Some(end)) if start < end => &text[start..=end],
         _ => return Err(bad("no JSON object in the answer")),
     };
-    let answer: DigestContent<Vec<String>> = serde_json::from_str(json).map_err(|e| bad(&e.to_string()))?;
-    let summary = answer.summary.trim();
-    if summary.is_empty() {
-        return Err(bad("empty summary"));
+    let mut answer: DigestContent<Vec<String>> = serde_json::from_str(json).map_err(|e| bad(&e.to_string()))?;
+    let trim = |s: &mut String| {
+        let trimmed = s.trim();
+        if trimmed.len() != s.len() { *s = trimmed.to_owned(); }
+        !s.is_empty()
+    };
+    if !trim(&mut answer.summary) { return Err(bad("empty summary")); }
+    answer.decisions.retain_mut(trim);
+    answer.open_items.retain_mut(trim);
+    for file in &mut answer.files {
+        if !trim(&mut file.path) { return Err(bad("a file entry has an empty path")); }
+        trim(&mut file.note);
     }
-    let lines = |items: Vec<String>| items.into_iter().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
-    let mut files = Vec::with_capacity(answer.files.len());
-    for file in answer.files {
-        let path = file.path.trim();
-        if path.is_empty() {
-            return Err(bad("a file entry has an empty path"));
-        }
-        files.push(FileNote { path: path.to_owned(), note: file.note.trim().to_owned() });
-    }
-    let mut pointers = Vec::new();
+    let mut pointers = Vec::with_capacity(answer.pointers.len());
     for label in &answer.pointers {
         let label = label.trim();
         let index = label.strip_prefix(['T', 't']).and_then(|n| n.parse::<usize>().ok());
@@ -213,7 +209,7 @@ pub(crate) fn parse_answer(text: &str, labels: &[NodeId]) -> Result<DigestConten
             pointers.push(id);
         }
     }
-    Ok(DigestContent { summary: summary.to_owned(), decisions: lines(answer.decisions), files, open_items: lines(answer.open_items), pointers })
+    Ok(DigestContent { pointers, ..answer })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -261,17 +257,15 @@ async fn handle(sessions: &LiveSessions, settings: &FileSettingsStore, summarize
         Ok(dom) => dom,
         Err(e) => return RebuildOutcome::Failed { session, error: e.to_string() },
     };
-    let has_turns = dom.root().is_some_and(|root| dom.children_of_kind(root.id, K::Turn).next().is_some());
-    if is_excluded(&dom) || !has_turns { return RebuildOutcome::Skipped { session }; }
     let (previous, state) = digest_node(&dom);
-    if state == DigestState::Fresh {
+    if is_excluded(&dom) || state == DigestState::Fresh || dom.turns().next().is_none() {
         return RebuildOutcome::Skipped { session };
     }
     let rebuilt = async {
         let model = session_project(&dom).map(|project| settings.load(project)).transpose()?.and_then(|s| s.digest_model);
         let (prompt, labels) = build_prompt(&dom)?;
         let (summarize, model) = summarizers(model.as_deref());
-        let answer = summarize(INSTRUCTIONS.to_owned(), prompt).await.map_err(|e| omgui_util_api::error::err(e.code, format!("summarizer failed: {e}")))?;
+        let answer = summarize(INSTRUCTIONS.to_owned(), prompt).await.context("summarizer failed")?;
         let content = parse_answer(&answer, &labels)?;
         for draft in write_drafts(&dom, content, model.as_deref(), omgui_util_api::time::now_ms()) {
             sessions.library.commit(&session, draft)?;

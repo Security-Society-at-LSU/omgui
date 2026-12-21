@@ -1,8 +1,8 @@
 use crate::digest::digest_of;
 use crate::sessions::{LiveSessions, is_excluded};
 use crate::settings::FileSettingsStore;
-use crate::model::{DigestContent, DigestState, ProjectSettings};
-use omgui_util_api::error::Result;
+use crate::model::{DigestContent, DigestState};
+use omgui_util_api::error::{Error, Result};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -60,11 +60,11 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     words.map(str::to_lowercase).filter(|w| !STOP.contains(&w.as_str()))
 }
 
-fn bm25(ranked: &mut [(f64, &Candidate)], query: &str) {
+fn bm25(ranked: &mut [(f64, &Candidate)], query: &str) -> f64 {
     const K1: f64 = 1.2;
     const B: f64 = 0.75;
     let mut terms: BTreeMap<_, Vec<(usize, usize)>> = words(query).map(|word| (word, Vec::new())).collect();
-    if terms.is_empty() || ranked.is_empty() { return; }
+    if terms.is_empty() || ranked.is_empty() { return 1.0; }
     let mut lengths = vec![0usize; ranked.len()];
     for (i, (_, candidate)) in ranked.iter().enumerate() {
         for word in candidate.fields().flat_map(words) {
@@ -86,19 +86,19 @@ fn bm25(ranked: &mut [(f64, &Candidate)], query: &str) {
             ranked[i].0 += idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * lengths[i] as f64 / avg));
         }
     }
-    let best = ranked.iter().map(|(r, _)| *r).fold(0.0, f64::max);
-    if best > 0.0 { for (score, _) in ranked { *score /= best; } }
+    ranked.iter().map(|(score, _)| *score).reduce(f64::max).filter(|&best| best > 0.0).unwrap_or(1.0)
 }
 
 pub(crate) fn rank_and_pack<'a>(candidates: &'a [Candidate], query: &str, now: i64, mut budget: usize) -> impl Iterator<Item = (&'a str, String)> {
     let mut ranked: Vec<_> = candidates.iter().map(|c| (0.0, c)).collect();
-    bm25(&mut ranked, query);
+    let best = bm25(&mut ranked, query);
     for (score, c) in &mut ranked {
         let recency = 0.5f64.powf(now.saturating_sub(c.last_active).max(0) as f64 / HALF_LIFE_MS);
-        *score = RELEVANCE * *score + (1.0 - RELEVANCE) * recency;
+        *score = RELEVANCE * (*score / best) + (1.0 - RELEVANCE) * recency;
     }
     ranked.sort_unstable_by(|(sa, a), (sb, b)| sb.total_cmp(sa).then(b.last_active.cmp(&a.last_active)).then_with(|| a.session.cmp(&b.session)));
     ranked.into_iter().filter_map(move |(_, c)| {
+        if budget == 0 { return None; }
         let section = c.section();
         budget = budget.checked_sub(section.len().div_ceil(4))?;
         Some((c.session.as_str(), section))
@@ -107,41 +107,18 @@ pub(crate) fn rank_and_pack<'a>(candidates: &'a [Candidate], query: &str, now: i
 
 pub fn project_context(sessions: &LiveSessions, store: &FileSettingsStore, project: &str, session: Option<&str>, query: &str) -> Result<Option<String>> {
     let settings = store.load(project)?;
-    let notes = settings.notes_in_context.then(|| store.note_snapshot(project)).and_then(|notes| {
-        notes.and_then(|file| file.text().map(str::to_owned))
-            .inspect_err(|error| tracing::warn!(project, %error, "leaving unreadable notes out of the project context"))
-            .ok().filter(|text| !text.trim().is_empty())
-    });
-    let notes = if notes.is_some() && !store.load(project)?.notes_in_context { None } else { notes };
-    let mut candidates = Vec::new();
-    sessions.library.visit_project(project, &mut |info, dom| {
-        if session != Some(&info.id) && !is_excluded(dom) && let Some((digest, state)) = digest_of(dom) {
-            candidates.push(Candidate { session: info.id.clone(), title: omgui_core_api::session::title(dom), digest, state, last_active: info.last_active });
-        }
-    })?;
-    let mut out = render_header(project, &settings, notes.as_deref());
-    let budget = CONTEXT_BUDGET.saturating_sub((out.len() + DIGEST_HEADER.len()).div_ceil(4));
-    let mut digests = rank_and_pack(&candidates, query, omgui_util_api::time::now_ms(), budget).peekable();
-    if digests.peek().is_some() {
-        out.push_str(DIGEST_HEADER);
-        out.extend(digests.map(|(_, section)| section));
-    } else if settings.instructions.trim().is_empty() && settings.pinned.is_empty() && notes.is_none() {
-        return Ok(None);
-    }
-    Ok(Some(out))
-}
-
-const DIGEST_HEADER: &str = "\n## Other sessions in this project\n\nDigests of other sessions. Call `project_search` to search \
-    them, and `project_read` with a session id (and a node id from the turns listed) to read the full record.\n";
-
-fn render_header(project: &str, settings: &ProjectSettings, notes: Option<&str>) -> String {
     let mut out = format!("# Project context: {project}\n");
+    let title_len = out.len();
     let instructions = settings.instructions.trim();
     if !instructions.is_empty() {
         let _ = write!(out, "\n## Shared instructions\n\n{instructions}\n");
     }
-    if let Some(notes) = notes {
-        let _ = write!(out, "\n## Project notes\n\nThe user's own notes for this project.\n\n{}\n", notes.trim());
+    let warn = |error: &Error| tracing::warn!(project, %error, "leaving unreadable notes out of the project context");
+    if settings.notes_in_context && let Ok(notes) = store.note_snapshot(project).inspect_err(warn)
+        && let Ok(text) = notes.text().inspect_err(warn)
+        && !text.trim().is_empty() && store.load(project)?.notes_in_context
+    {
+        let _ = write!(out, "\n## Project notes\n\nThe user's own notes for this project.\n\n{}\n", text.trim());
     }
     if !settings.pinned.is_empty() {
         out.push_str("\n## Pinned files\n\n");
@@ -150,5 +127,20 @@ fn render_header(project: &str, settings: &ProjectSettings, notes: Option<&str>)
         let note = file.note.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(|n| format!(": {n}"));
         let _ = writeln!(out, "- `{}`{}", file.path, note.unwrap_or_default());
     }
-    out
+    let header_len = out.len();
+    let budget = CONTEXT_BUDGET.saturating_sub((header_len + DIGEST_HEADER.len()).div_ceil(4));
+    let mut candidates = Vec::new();
+    sessions.library.visit_project(project, &mut |info, dom| {
+        if budget > 0 && session != Some(&info.id) && !is_excluded(dom) && let Some((digest, state)) = digest_of(dom) {
+            candidates.push(Candidate { session: info.id.clone(), title: omgui_core_api::session::title(dom), digest, state, last_active: info.last_active });
+        }
+    })?;
+    for (_, section) in rank_and_pack(&candidates, query, omgui_util_api::time::now_ms(), budget) {
+        if out.len() == header_len { out.push_str(DIGEST_HEADER); }
+        out.push_str(&section);
+    }
+    Ok((out.len() > title_len).then_some(out))
 }
+
+const DIGEST_HEADER: &str = "\n## Other sessions in this project\n\nDigests of other sessions. Call `project_search` to search \
+    them, and `project_read` with a session id (and a node id from the turns listed) to read the full record.\n";

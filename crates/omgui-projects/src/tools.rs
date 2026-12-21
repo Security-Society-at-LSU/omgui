@@ -91,6 +91,7 @@ fn search(sessions: &LiveSessions, caller: &str, mut args: SearchArgs) -> Result
     }
     let wanted = |id: &String| args.sessions.as_ref().map_or(id != caller, |only| only.contains(id));
     let (mut hits, mut total) = (Vec::new(), 0);
+    let mut pending = Vec::with_capacity(needles.len());
     let mut members = sessions.library.project_members(Some(&project))?;
     members.retain(|info| wanted(&info.id));
     members.sort_unstable_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
@@ -103,7 +104,7 @@ fn search(sessions: &LiveSessions, caller: &str, mut args: SearchArgs) -> Result
         let mut title = None;
         for node in dom.iter() {
             let visible = total >= skip && hits.len() < limit;
-            let Some(snippet) = matches(&args, kind, &needles, &dom, node, visible) else { continue };
+            let Some(snippet) = matches(&args, kind, &needles, &mut pending, &dom, node, visible) else { continue };
             total += 1;
             if visible {
                 let mut path: Vec<String> = dom.ancestors(node.id).map(label).collect();
@@ -119,7 +120,7 @@ fn search(sessions: &LiveSessions, caller: &str, mut args: SearchArgs) -> Result
     Ok(ToolOutput::text(json!({"total": total, "hits": hits, "next_cursor": next_cursor}).to_string()))
 }
 
-fn matches(args: &SearchArgs, kind: Option<ElementKind>, needles: &[String], dom: &Dom, node: &Node, visible: bool) -> Option<String> {
+fn matches<'a>(args: &SearchArgs, kind: Option<ElementKind>, needles: &'a [String], pending: &mut Vec<&'a str>, dom: &Dom, node: &Node, mut visible: bool) -> Option<String> {
     if kind.is_some_and(|k| k != node.kind) {
         return None;
     }
@@ -139,22 +140,23 @@ fn matches(args: &SearchArgs, kind: Option<ElementKind>, needles: &[String], dom
         return Some(format!("{prefix}{}", one_line(clip(shown, BEFORE + AFTER))).trim_end().to_owned());
     }
     let scope = std::iter::once(node).chain(kind.into_iter().flat_map(|_| dom.descendants(node.id).skip(1)));
-    let mut found = vec![false; needles.len()];
-    let mut missing = needles.len();
+    pending.clear();
+    pending.extend(needles.iter().map(String::as_str));
+    let mut lower = String::new();
     for field in scope.flat_map(|n| std::iter::once(shared_text(n.kind, &n.attrs, &n.text)).chain(
         n.attrs.iter().filter(|(name, _)| is_shared_field(n.kind, name, true)).flat_map(|(_, value)| strings(value)))) {
-        let lower: String = field.chars().flat_map(char::to_lowercase).collect();
-        for (i, needle) in needles.iter().enumerate() {
-            if found[i] { continue; }
-            let Some(at) = lower.find(needle.as_str()) else { continue };
-            if visible && missing == needles.len() {
+        lower.clear();
+        lower.extend(field.chars().flat_map(char::to_lowercase));
+        pending.retain(|&needle| {
+            let Some(at) = lower.find(needle) else { return true };
+            if visible {
                 let back = |at| if field.is_ascii() { at } else { original_offset(field, at) };
                 prefix.push_str(&window(field, back(at), back(at + needle.len())));
+                visible = false;
             }
-            found[i] = true;
-            missing -= 1;
-            if missing == 0 { return Some(prefix); }
-        }
+            false
+        });
+        if pending.is_empty() { return Some(prefix); }
     }
     None
 }
@@ -246,16 +248,19 @@ pub(crate) fn page_size(max: usize) -> usize {
 
 pub(crate) fn render_subtree(dom: &Dom, node: NodeId) -> String {
     let mut out = String::new();
-    let base = dom.ancestors(node).count();
+    let mut parents = Vec::new();
     for n in dom.descendants(node) {
-        let indent = "  ".repeat(dom.ancestors(n.id).count() - base);
-        let _ = write!(out, "{indent}{} #{}", n.kind, n.id);
+        let depth = parents.iter().rposition(|&id| id == n.parent).map_or(0, |i| i + 1);
+        parents.truncate(depth);
+        if !n.children.is_empty() { parents.push(n.id); }
+        let width = depth * 2;
+        let _ = write!(out, "{:width$}{} #{}", "", n.kind, n.id);
         for (name, value) in n.attrs.iter().filter(|(name, _)| is_shared_field(n.kind, name, true)) {
             let _ = write!(out, " {name}={}", render_value(value));
         }
         out.push('\n');
         for line in shared_text(n.kind, &n.attrs, &n.text).lines() {
-            let _ = writeln!(out, "{indent}  {line}");
+            let _ = writeln!(out, "{:width$}  {line}", "");
         }
     }
     out
