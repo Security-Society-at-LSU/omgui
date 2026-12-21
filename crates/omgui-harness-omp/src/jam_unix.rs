@@ -76,7 +76,7 @@ impl Launcher {
                 _ = exited => {},
             }
         });
-        Some(Self { requests, task })
+        Some(Self { requests, task: omgui_task::OwnedTask::new(task) })
     }
 }
 

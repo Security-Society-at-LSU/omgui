@@ -20,6 +20,7 @@ pub async fn probe(program: &Path, version_args: &[&str]) -> Availability {
 type ProbeKey = (PathBuf, Vec<String>);
 static PROBES: LazyLock<ProbeFlights<ProbeKey, Availability>> = LazyLock::new(ProbeFlights::default);
 
+#[derive(Debug)]
 pub struct ProbeFlights<K, V> {
     entries: Mutex<HashMap<K, watch::Receiver<Option<V>>>>,
 }

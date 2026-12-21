@@ -11,7 +11,7 @@ use super::HARNESS;
 const CAPABILITY_TIMEOUT: Duration = Duration::from_secs(2);
 const LIVE_TIMEOUT: Duration = Duration::from_secs(60);
 pub async fn probe(client: &RpcClient) -> bool {
-    matches!(tokio::time::timeout(CAPABILITY_TIMEOUT, client.request::<Value>(Command::LiveStop)).await, Ok(Ok(_)))
+    matches!(tokio::time::timeout(CAPABILITY_TIMEOUT, client.request_value(Command::LiveStop)).await, Ok(Ok(_)))
 }
 
 pub fn request(client: &RpcClient, supported: bool, command: AudioCommand) -> Result<AudioRequest> {

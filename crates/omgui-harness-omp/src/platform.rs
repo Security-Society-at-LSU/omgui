@@ -1,6 +1,5 @@
 use omgui_tools_api::{CallCtx, ToolSpec};
 use omgui_harness_api::NativeWorkerStatus;
-use omgui_workload::process::NoWindow;
 use omgui_util_api::error::Result;
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
@@ -8,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use crate::rpc::WorkerRequest;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
 
 #[cfg(unix)]
 #[path = "jam_unix.rs"]
@@ -48,16 +46,13 @@ pub(crate) fn bridge_path<'a>(command: &'a Path, dir: &Path) -> std::io::Result<
 pub(crate) fn create_plugin_root(state_dir: &Path) -> std::io::Result<PathBuf> {
     let parent = std::path::absolute(state_dir)?.join("mcp");
     let mut builder = omgui_harness_runtime::platform::private_dir();
+    builder.recursive(true);
     #[cfg(windows)]
-    {
-        builder.recursive(true).migrate(true).create(&parent)?;
-        builder.recursive(false).migrate(false);
-    }
-    #[cfg(not(windows))]
-    {
-        builder.recursive(true).create(&parent)?;
-        builder.recursive(false);
-    }
+    builder.migrate(true);
+    builder.create(&parent)?;
+    builder.recursive(false);
+    #[cfg(windows)]
+    builder.migrate(false);
     loop {
         let root = parent.join(format!("omgui-{}", omgui_id::random_hex(4)));
         match builder.create(&root) {
@@ -108,8 +103,7 @@ impl SpawnOptions {
     }
 
     pub(crate) fn command(&self) -> (tokio::process::Command, Option<oneshot::Sender<()>>, impl Future<Output = Option<Launcher>> + use<>) {
-        let mut command = tokio::process::Command::new(omgui_exec::program::resolve(&self.executable));
-        command.no_window();
+        let mut command = omgui_exec::exec::command(&self.executable, &[], &[], self.cwd.as_deref());
         command.arg("--mode").arg(if self.rpc_ui { "rpc-ui" } else { "rpc" });
         if self.no_ui {
             command.arg("--no-ui");
@@ -125,9 +119,6 @@ impl SpawnOptions {
             && let Some(marker) = omgui_workload::launch_marker()
         {
             command.env("OMGUI_LAUNCH_ADMISSION", marker);
-        }
-        if let Some(cwd) = &self.cwd {
-            command.current_dir(cwd);
         }
         #[cfg(unix)]
         let (exited, pending) = if let Some(path) = &self.jam_extension && let Ok(socket) = jam::inherit(&mut command, path) {
@@ -149,8 +140,8 @@ impl SpawnOptions {
 type Reply = oneshot::Sender<Result<NativeWorkerStatus>>;
 
 pub(crate) struct Launcher {
+    task: omgui_task::OwnedTask,
     requests: mpsc::Sender<(WorkerRequest, Reply)>,
-    task: JoinHandle<()>,
 }
 
 impl Launcher {
@@ -166,8 +157,4 @@ impl Launcher {
             response.await.map_err(|_| closed())?
         }).await.map_err(|_| err(Errc::Timeout, "OMP did not answer the jam worker request"))?
     }
-}
-
-impl Drop for Launcher {
-    fn drop(&mut self) { self.close(); }
 }

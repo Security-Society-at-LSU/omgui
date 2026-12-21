@@ -39,7 +39,7 @@ use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
@@ -473,9 +473,8 @@ impl Drop for PluginDir {
 
 #[derive(Debug, Default)]
 struct CapabilityProbe {
-    lock: tokio::sync::Mutex<()>,
+    launches: ProbeFlights<(), ()>,
     support: AtomicU8,
-    attempts: AtomicU64,
 }
 
 static OMP_HELP_PROBES: LazyLock<ProbeFlights<PathBuf, Result<u8>>> = LazyLock::new(ProbeFlights::default);
@@ -663,7 +662,7 @@ impl OmpAdapter {
                 commands.push(("set_host_tools", Command::SetHostTools { tools: tools.collect() }));
             }
             for (stage, command) in commands {
-                client.request::<Json>(command).await.map_err(|error| (stage, error))?;
+                client.request_value(command).await.map_err(|error| (stage, error))?;
             }
             client.request::<rpc::SessionState>(Command::GetState).await.map_err(|error| ("get_state", error))
         };
@@ -803,15 +802,13 @@ impl Adapter for OmpAdapter {
 
     async fn ensure_capabilities(&self) {
         if self.probe.support.load(Ordering::Acquire) & PROBED != 0 { return; }
-        let seen = self.probe.attempts.load(Ordering::Acquire);
-        let _guard = self.probe.lock.lock().await;
-        if self.probe.support.load(Ordering::Acquire) & PROBED != 0 { return; }
-        if self.probe.attempts.load(Ordering::Acquire) != seen { return; }
-        let availability = self.detect().await;
-        self.probe.attempts.fetch_add(1, Ordering::Release);
-        if !availability.is_ready() {
-            tracing::warn!(detail = availability.detail.as_deref().unwrap_or_default(), "could not detect OMP capabilities; launching with root-only tools");
-        }
+        self.probe.launches.run((), async {
+            if self.probe.support.load(Ordering::Acquire) & PROBED != 0 { return; }
+            let availability = self.detect().await;
+            if !availability.is_ready() {
+                tracing::warn!(detail = availability.detail.as_deref().unwrap_or_default(), "could not detect OMP capabilities; launching with root-only tools");
+            }
+        }).await;
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -1211,7 +1208,7 @@ impl OmpSession {
     }
 
     async fn read_rewind_tree(client: &RpcClient) -> Result<Json> {
-        Ok(tokio::time::timeout(Duration::from_secs(10), client.request(Command::GetTree)).await
+        Ok(tokio::time::timeout(Duration::from_secs(10), client.request_value(Command::GetTree)).await
             .map_err(|_| err(Errc::Timeout, "omp did not provide its active tree"))??)
     }
 
@@ -1253,7 +1250,7 @@ impl OmpSession {
         if restoring && old_leaf == parent {
             return Ok(before);
         }
-        let request = client.request::<Json>(Command::NavigateTree { entry_id: entry.to_owned() });
+        let request = client.request_value(Command::NavigateTree { entry_id: entry.to_owned() });
         let response = match tokio::time::timeout(Duration::from_secs(10), request).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) if matches!(error.code(), Some("entry_not_found" | "session_busy")) => return Err(Unchanged(error.into())),
@@ -1397,7 +1394,7 @@ impl HarnessSession for OmpSession {
         let Some(Reply { response, steer }) = self.shared.update(|mapper, w| mapper.answer(decision, &answer, w))? else { return Ok(()) };
         self.client.respond_ui(&response)?;
         if let Some(steer) = steer {
-            self.client.request::<Json>(Command::Steer { message: steer }).await?;
+            self.client.request_value(Command::Steer { message: steer }).await?;
         }
         Ok(())
     }
@@ -1423,7 +1420,7 @@ impl HarnessSession for OmpSession {
     }
 
     async fn set_effort(&self, effort: String) -> Result<()> {
-        self.request::<Json>(Command::SetThinkingLevel { level: effort.clone() }).await?;
+        self.open()?.request_value(Command::SetThinkingLevel { level: effort.clone() }).await?;
         self.shared.write(|w, session| w.set(session, attr::EFFORT, effort))
     }
 
@@ -1432,11 +1429,11 @@ impl HarnessSession for OmpSession {
     }
 
     async fn rename(&self, name: String) -> Result<()> {
-        self.request::<Json>(Command::SetSessionName { name }).await.map(drop)
+        self.open()?.request_value(Command::SetSessionName { name }).await.map(drop).map_err(Error::from)
     }
 
     async fn clear_context(&self) -> Result<()> {
-        self.request::<Json>(Command::ClearContext).await?;
+        self.open()?.request_value(Command::ClearContext).await?;
         self.shared.write(|w, session| w.insert(session, ElementKind::Compaction, std::iter::empty::<(&str, Value)>(), CONTEXT_CLEARED).map(drop))
     }
 
@@ -1484,7 +1481,7 @@ impl HarnessSession for OmpSession {
     }
 
     async fn set_option(&self, option: SessionOption) -> Result<()> {
-        self.request::<Json>(option_command(option)).await.map(drop)
+        self.open()?.request_value(option_command(option)).await.map(drop).map_err(Error::from)
     }
 
     async fn predict_word(&self, text: String, cursor: u32) -> Result<Option<String>> {
@@ -1530,7 +1527,7 @@ impl HarnessSession for OmpSession {
     }
 
     async fn subagent_transcript(&self, id: &str) -> Result<SubagentTranscript> {
-        let list: Json = self.request(Command::GetSubagents).await?;
+        let list = self.open()?.request_value(Command::GetSubagents).await?;
         let running = |agent: &Json| agent["status"].as_str().is_some_and(|s| !matches!(s, "completed" | "failed" | "aborted" | "cancelled"));
         let addressable = list["subagents"].as_array().into_iter().flatten().any(|agent| agent["id"] == id && running(agent));
         let child = Arc::clone(self.transcripts.locked().entry(id.to_owned()).or_default());
@@ -1560,7 +1557,7 @@ impl HarnessSession for OmpSession {
     async fn message_subagent(&self, id: &str, text: String) -> Result<()> {
         self.open()?;
         Errc::InvalidArgument.reject_if(text.trim().is_empty(), "empty message")?;
-        let error = match self.client.request::<Json>(Command::SteerSubagent { subagent_id: id.into(), message: text }).await {
+        let error = match self.client.request_value(Command::SteerSubagent { subagent_id: id.into(), message: text }).await {
             Ok(data) if data["success"] == false => data["error"].as_str().unwrap_or("steer_subagent failed").to_owned(),
             Ok(_) => return Ok(()),
             Err(RpcError::Command { message, .. }) => message,
@@ -1611,16 +1608,16 @@ impl HarnessSession for OmpSession {
     }
 
     async fn goal(&self, op: GoalOp) -> Result<Option<GoalInfo>> {
-        let mut res: Json = self.request(Command::Goal { op }).await?;
+        let mut res = self.open()?.request_value(Command::Goal { op }).await?;
         res.get_mut("goal").filter(|v| !v.is_null()).map(|v| serde_json::from_value(v.take())).transpose().map_err(|e| err(Errc::Protocol, e.to_string()))
     }
 
     async fn handoff(&self, instructions: Option<String>) -> Result<()> {
-        self.request::<Option<Json>>(Command::Handoff { custom_instructions: instructions }).await.map(drop)
+        self.open()?.request_value(Command::Handoff { custom_instructions: instructions }).await.map(drop).map_err(Error::from)
     }
 
     async fn export_html(&self, output_path: Option<String>) -> Result<String> {
-        let res: Json = self.request(Command::ExportHtml { output_path }).await?;
+        let res = self.open()?.request_value(Command::ExportHtml { output_path }).await?;
         res.get("path").and_then(Json::as_str).map(str::to_owned).ok_or_else(|| err(Errc::Protocol, "export_html missing path"))
     }
 

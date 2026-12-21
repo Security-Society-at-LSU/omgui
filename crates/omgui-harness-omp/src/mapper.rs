@@ -413,7 +413,6 @@ impl Mapper {
             Event::ToolExecutionUpdate { tool_call_id, args, partial_result } => self.tool_update(w, tool_call_id, args.as_ref(), partial_result.as_ref()),
             Event::ToolStreamUpdate { tool_call_id, update } => self.tool_stream_update(w, tool_call_id, update.as_ref()),
             Event::ToolExecutionEnd { tool_call_id, result, is_error } => self.tool_end(w, tool_call_id, result.as_ref(), *is_error),
-            Event::TodoReminder | Event::TodoAutoClear => Ok(()),
             Event::SubagentLifecycle(l) => self.subagent(w, l),
             Event::SubagentProgress(progress) => self.subagent_progress(w, progress),
             Event::AutoCompactionStart { reason, .. } => self.compaction_start(w, Some(reason.as_str())),

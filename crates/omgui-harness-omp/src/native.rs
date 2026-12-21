@@ -532,14 +532,17 @@ impl Writer {
         if let Some(previous) = self.entries.last_mut().filter(|entry| entry["type"] == "compaction") {
             previous.insert("firstKeptEntryId".to_owned(), Json::String(id.clone()));
         }
-        let Json::Object(fields) = fields else { return };
-        let mut entry = Map::new();
-        entry.insert("type".to_owned(), fields["type"].clone());
-        entry.insert("id".to_owned(), Json::String(id.clone()));
-        entry.insert("parentId".to_owned(), std::mem::replace(&mut self.parent, Json::String(id)));
-        entry.insert("timestamp".to_owned(), Json::String(omgui_time::format_iso_ms(ts)));
-        entry.extend(fields.into_iter().filter(|(name, _)| name != "type"));
+        let Json::Object(mut entry) = fields else { return };
+        entry.shift_insert(1, "id".to_owned(), Json::String(id.clone()));
+        entry.shift_insert(2, "parentId".to_owned(), std::mem::replace(&mut self.parent, Json::String(id)));
+        entry.shift_insert(3, "timestamp".to_owned(), Json::String(omgui_time::format_iso_ms(ts)));
         self.entries.push(entry);
+    }
+
+    fn message(&mut self, node: NodeId, ts: i64, message: Json) {
+        let mut entry = json!({"type": "message"});
+        entry["message"] = message;
+        self.emit(node, ts, entry);
     }
 
     fn turn(&mut self, dom: &Dom, turn: &Node) {
@@ -550,7 +553,7 @@ impl Writer {
                 (K::Message, Some(Role::User)) => {
                     self.assistant(dom, turn.id, &mut group, ts);
                     let message = json!({"role": "user", "content": [{"type": "text", "text": item.text}], "timestamp": ts});
-                    self.emit(item.id, ts, json!({"type": "message", "message": message}));
+                    self.message(item.id, ts, message);
                 }
                 (K::Message, Some(Role::Assistant)) => group.push(item),
                 (K::Call, _) if item.int_attr(attr::STARTED).is_some()
@@ -572,7 +575,8 @@ impl Writer {
                 if item.kind == K::Call {
                     let input = dom.children_of_kind(item.id, K::Input).next();
                     let arguments = input.and_then(|input| serde_json::from_str::<Json>(&input.text).ok()).filter(Json::is_object).unwrap_or_else(|| json!({}));
-                    let mut block = json!({"type": "toolCall", "id": item.str_attr(attr::CALL_ID).unwrap_or_default(), "name": item.str_attr(attr::TOOL).unwrap_or_default(), "arguments": arguments});
+                    let mut block = json!({"type": "toolCall", "id": item.str_attr(attr::CALL_ID).unwrap_or_default(), "name": item.str_attr(attr::TOOL).unwrap_or_default(), "arguments": null});
+                    block["arguments"] = arguments;
                     if let Some(intent) = item.str_attr(attr::TITLE) {
                         block["intent"] = intent.into();
                     }
@@ -609,8 +613,10 @@ impl Writer {
         let total = usage.and_then(|usage| usage.int_attr(attr::TOTAL_TOKENS)).unwrap_or_else(|| input.saturating_add(output));
         let usage = json!({"input": input, "output": output, "cacheRead": count(attr::CACHE_READ_TOKENS), "cacheWrite": count(attr::CACHE_WRITE_TOKENS), "totalTokens": total,
             "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": cost}});
-        let message = json!({"role": "assistant", "content": content, "api": api, "provider": provider, "model": model, "usage": usage, "stopReason": stop_reason, "timestamp": ts});
-        self.emit(first, ts, json!({"type": "message", "message": message}));
+        let mut message = json!({"role": "assistant", "content": null, "api": api, "provider": provider, "model": model, "usage": null, "stopReason": stop_reason, "timestamp": ts});
+        message["content"] = Json::Array(content);
+        message["usage"] = usage;
+        self.message(first, ts, message);
         for call in group.drain(..).filter(|item| item.kind == K::Call) {
             let id = call.str_attr(attr::CALL_ID).unwrap_or_default();
             let started = call.int_attr(attr::STARTED).unwrap_or(ts);
@@ -619,7 +625,7 @@ impl Writer {
             let ended = call.int_attr(attr::ENDED).unwrap_or(started).max(started);
             let message = json!({"role": "toolResult", "toolCallId": id, "toolName": call.str_attr(attr::TOOL).unwrap_or_default(),
                 "content": [{"type": "text", "text": result.text}], "isError": result.bool_attr(attr::IS_ERROR).unwrap_or(false), "timestamp": ended});
-            self.emit(result.id, ended, json!({"type": "message", "message": message}));
+            self.message(result.id, ended, message);
         }
     }
 }

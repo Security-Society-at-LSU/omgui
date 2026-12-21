@@ -116,7 +116,7 @@ pub enum Incoming {
 }
 
 pub trait Framing: Send + Sync + 'static {
-    fn request(&self, id: &Json, method: &str, params: Json) -> Json;
+    fn request(&self, id: &Json, method: &str, params: Json) -> Json { v1_command(id, method, params) }
     fn response(&self, id: Json, method: &str, result: Result<Json>) -> Json;
     fn classify(&self, msg: Json, is_pending: &dyn Fn(&str) -> bool) -> Option<Incoming>;
     fn trace_frame(&self, _frame: &Json) -> bool { true }
@@ -158,12 +158,21 @@ pub fn v1_command(id: &Json, method: &str, params: Json) -> Json {
     Json::Object(frame)
 }
 
-pub fn v1_result(msg: &Json) -> Result<Json> {
+fn v1_status(msg: &Json) -> Result<()> {
     let text = |key: &str| msg[key].as_str().unwrap_or_default().to_owned();
     match &msg["success"] {
-        Json::Bool(true) => Ok(msg["data"].clone()),
+        Json::Bool(true) => Ok(()),
         _ => Err(RpcError::Command { command: text("command"), message: text("error"), code: msg["code"].as_str().map(str::to_owned), data: None }),
     }
+}
+
+pub fn v1_result(msg: &Json) -> Result<Json> {
+    v1_status(msg).map(|()| msg["data"].clone())
+}
+
+pub fn v1_response(mut msg: Json) -> Incoming {
+    let result = v1_status(&msg).map(|()| msg.get_mut("data").map_or(Json::Null, Json::take));
+    Incoming::Response { id: id_key(&msg["id"]), result }
 }
 
 pub fn decode<T: DeserializeOwned>(data: Json) -> Result<T> {

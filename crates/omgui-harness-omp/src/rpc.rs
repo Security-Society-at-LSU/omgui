@@ -731,7 +731,7 @@ impl RpcClient {
         let launcher = private.await;
         let client = Arc::new(Self { rpc, ready, audio, resume_hold, launcher });
         if chosen >= 2 && opts.negotiate {
-            let request = client.request::<Value>(Command::NegotiateProtocol { protocol_version: chosen });
+            let request = client.request_value(Command::NegotiateProtocol { protocol_version: chosen });
             tokio::time::timeout(STARTUP_TIMEOUT, request).await
                 .unwrap_or(Err(RpcError::StartTimeout(STARTUP_TIMEOUT)))
                 .map_err(|error| fail("negotiate", error))?;
@@ -814,6 +814,10 @@ impl RpcClient {
         let frame = self.frame(command)?;
         let method = frame["type"].as_str().unwrap_or_default().to_owned();
         self.rpc.begin_request_as(Value::String(id), &method, frame)
+    }
+
+    pub(super) async fn request_value(&self, command: Command) -> Result<Value> {
+        self.begin_request_as(self.reserve_id(), command)?.await
     }
 
     pub async fn request<T: DeserializeOwned>(&self, command: Command) -> Result<T> {
@@ -900,10 +904,6 @@ impl Chunks {
 }
 
 impl Framing for OmpFrames {
-    fn request(&self, id: &Value, method: &str, params: Value) -> Value {
-        rpc::v1_command(id, method, params)
-    }
-
     fn response(&self, id: Value, method: &str, result: Result<Value>) -> Value {
         result.unwrap_or_else(|err| match method {
             "host_uri_request" => json!({"type": "host_uri_result", "id": id, "isError": true, "error": err.to_string()}),
@@ -930,7 +930,7 @@ impl Framing for OmpFrames {
         if kind == "response" && let Some(id) = msg["id"].as_str()
             && (!id.starts_with(PROMPT_ID_PREFIX) || is_pending(id))
         {
-            return Some(rpc::Incoming::Response { id: id.to_owned(), result: rpc::v1_result(&msg) });
+            return Some(rpc::v1_response(msg));
         }
         Some(match kind {
             "host_tool_call" | "host_uri_request" => rpc::Incoming::Request { id: msg["id"].clone(), method: kind.to_owned(), params: msg },
