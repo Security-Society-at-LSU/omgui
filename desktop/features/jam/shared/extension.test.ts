@@ -78,7 +78,8 @@ test('disabled extensions round-trip existing saved layouts but cannot authorize
   const layout = {root: {type: 'pane', id: 'main', tabs: ['jam', 'jam.board', 'jam.graph'], active: 'jam.board'},
     focus: 'main', maximized: null, locked: false};
   const saved = new TextEncoder().encode(JSON.stringify(layout));
-  assert.deepEqual(parseStoredLayout(saved)?.root, {...layout.root, tabs: ['jam'], active: 'jam'});
+  assert.deepEqual(parseStoredLayout(saved)?.layout.root, {...layout.root, tabs: ['jam'], active: 'jam'});
+  assert.equal(parseStoredLayout(saved)?.repaired, false);
   assert.equal(parseStoredTileKey('tile:jam.board'), 'tile:jam');
   assert.equal(allowsDetachedGesture('jam', 'jamReview'), false);
 });

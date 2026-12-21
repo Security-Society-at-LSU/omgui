@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import '../../../app/composition/extensions';
 import type {ProfileLayout} from '../../profiles/shared/api';
 import {builtinTiles, builtinKind, nextBuiltinInstance, isBuiltinTile, LEGACY_TILE_IDS, type LayoutState, type Pane, type Split, type Tile, type Tree} from '../shared/api';
-import {decodeLayout, defaultLayout, findNode, MAX_LAYOUT_TILES} from '../shared/layout';
+import {decodeLayout, defaultLayout, findNode, MAX_LAYOUT_TILES, repairLayout} from '../shared/layout';
 import {parseLayout, parseSavedLayout} from '../shared/wiring';
 import {tileMetadata, describeTile, tileScope} from './catalog';
 import {adjacentPaneInDirection, minimumExtent, reducer, revealTileAction, tileLifecycle, updateLayout, visibleTiles, type LayoutAction} from './model';
@@ -313,7 +313,7 @@ test('a previously saved hidden stack without placement can be restored beside t
   assert.deepEqual(split(restored.root).second, hidden);
 });
 
-test('persistence rejects structurally invalid layouts and decode falls back for malformed structures', () => {
+test('persistence rejects structurally invalid layouts and decode repairs what it can', () => {
   const state = defaultLayout();
   const root = split(state.root);
   const extra = {type: 'pane', id: 'extra', active: 'profiles', tabs: ['profiles']};
@@ -345,7 +345,14 @@ test('persistence rejects structurally invalid layouts and decode falls back for
   ];
   for (const [reason, invalid] of malformedCases) {
     assert.equal(parseLayout(invalid), null, reason);
-    assert.deepEqual(decodeLayout(invalid), state, reason);
+    if (reason === 'non-object root' || reason === 'array root') {
+      assert.equal(repairLayout(invalid), null, reason);
+      assert.deepEqual(decodeLayout(invalid), state, reason);
+      continue;
+    }
+    const repaired = repairLayout(invalid);
+    assert.equal(repaired?.repaired, true, reason);
+    assert.deepEqual(parseLayout(repaired.layout), repaired.layout, reason);
   }
 
   const strictOnlyCases: [string, unknown][] = [
@@ -921,7 +928,7 @@ test('reloading a structural edit retains the owner through focus changes and a 
   const edited = updateLayout(initial, {type: 'resize', split: 'workspace', ratio: 0.4});
   const saved = parseLayout(storedLayout(edited));
   assert.ok(saved);
-  const restored = restoreLayoutSnapshot(parseSavedLayout(JSON.parse(JSON.stringify(saved))));
+  const restored = restoreLayoutSnapshot(parseSavedLayout(JSON.parse(JSON.stringify(saved)))?.layout);
   assert.deepEqual(restored, edited);
   const focused = updateLayout(restored, {type: 'focus', pane: 'sidebar'});
   assert.throws(() => profileLayoutForSave(focused, 'other'), /another profile/);
@@ -934,7 +941,7 @@ test('viewing, fresh startup and legacy layouts never schedule a profile write a
   const layout = reducer(defaultLayout(), {type: 'open', tile: 'files'});
   const viewed = updateLayout({layout, dirty: false, profileSlug: 'work'}, {type: 'select', pane: 'chat', tile: 'chat'});
   for (const raw of [storedLayout(viewed), layout, null]) {
-    const loaded = restoreLayoutSnapshot(parseSavedLayout(raw));
+    const loaded = restoreLayoutSnapshot(parseSavedLayout(raw)?.layout);
     assert.equal(profileLayoutForSave(loaded, 'work'), undefined);
     assert.deepEqual(loaded.layout, raw === null ? defaultLayout() : raw === layout ? layout : viewed.layout);
   }
@@ -1009,4 +1016,93 @@ test('tile minimums follow the active instance, survive decoding and clear on cl
   assert.equal(reducer(closed, {type: 'minimum', tile: 'chat', size: {width: 0, height: 0}}).minimums, undefined);
   assert.equal(parseLayout({...chat, minimums: {chat: {width: -1, height: 0}}}), null);
   assert.equal(reducer({...chat, locked: true}, {type: 'minimum', tile: 'chat', size: {width: 120, height: 0}}).minimums, chat.minimums);
+});
+
+const olderSavedLayout = () => ({
+  root: {
+    type: 'split', id: 'workspace', axis: 'row', ratio: 0.2,
+    first: {type: 'pane', id: 'sidebar', tabs: ['sidebar'], active: 'sidebar'},
+    second: {
+      type: 'split', id: 'main', axis: 'column', ratio: 0.6,
+      first: {type: 'pane', id: 'chat', tabs: ['chat'], active: 'chat'},
+      second: {
+        type: 'split', id: 'tools', axis: 'row', ratio: 0.5,
+        first: {type: 'pane', id: 'files', tabs: ['files'], active: 'files'},
+        second: {type: 'pane', id: 'terminal', tabs: ['terminal'], active: 'terminal'},
+      },
+    },
+  },
+  focus: 'chat',
+  locked: true,
+  maximized: null,
+} as const);
+
+test('a saved layout with an unknown key keeps its arrangement and lock and is marked repaired', () => {
+  const saved = olderSavedLayout();
+  const withKeys = {...saved, theme: 'dark', root: {...saved.root, first: {...saved.root.first, pinned: true}}};
+  assert.deepEqual(repairLayout(withKeys), {layout: saved, repaired: true});
+  assert.deepEqual(repairLayout(saved), {layout: saved, repaired: false});
+});
+
+test('a saved layout with an unknown tile drops only that tile and is marked repaired', () => {
+  const saved = olderSavedLayout();
+  const chat = saved.root.second.first;
+  const withTile = {...saved, root: {...saved.root, second: {...saved.root.second,
+    first: {...chat, tabs: ['retired-tile', 'chat'], active: 'retired-tile'}}}};
+  assert.deepEqual(repairLayout(withTile), {layout: saved, repaired: true});
+  const legacy = {...saved, root: {...saved.root, second: {...saved.root.second,
+    first: {...chat, tabs: ['chat', 'notes'], active: 'chat'}}}};
+  assert.equal(repairLayout(legacy)?.repaired, false);
+});
+
+test('a saved layout with a malformed node keeps the rest of the arrangement and lock', () => {
+  const saved = olderSavedLayout();
+  const tools = saved.root.second.second;
+  const malformed = {...saved, root: {...saved.root, second: {...saved.root.second,
+    second: {...tools, second: {type: 'pane', id: 'terminal', tabs: 'terminal'}}}}};
+  const repaired = repairLayout(malformed);
+  assert.equal(repaired?.repaired, true);
+  assert.deepEqual(repaired.layout, {...saved, root: {...saved.root, second: {...saved.root.second, second: tools.first}}});
+  const badRatio = {...saved, root: {...saved.root, ratio: 2, id: 'bad id'}};
+  const fixed = repairLayout(badRatio);
+  assert.equal(fixed?.repaired, true);
+  assert.equal(fixed.layout.locked, true);
+  assert.equal(split(fixed.layout.root).ratio, 0.95);
+  assert.deepEqual(split(fixed.layout.root).second, saved.root.second);
+  assert.deepEqual(parseLayout(fixed.layout), fixed.layout);
+  for (const unreadable of [null, [], 'layout', {focus: 'chat', locked: true}, {...saved, root: {type: 'pane', id: 'chat', tabs: []}}]) {
+    assert.equal(repairLayout(unreadable), null);
+  }
+});
+
+test('repair fills missing split metadata, never reuses a saved id, and flags a corrected active tab', () => {
+  const saved = olderSavedLayout();
+  const {ratio: _ratio, ...noRatio} = saved.root;
+  const filled = repairLayout({...saved, root: noRatio});
+  assert.equal(filled?.repaired, true);
+  assert.deepEqual(filled.layout, {...saved, root: {...saved.root, ratio: 0.5}});
+
+  const files = saved.root.second.second.first;
+  const terminal = saved.root.second.second.second;
+  const clash = {...saved, focus: 'pane-repaired-1', root: {...saved.root, second: {...saved.root.second,
+    second: {...saved.root.second.second, first: {...files, id: 'bad id'}, second: {...terminal, id: 'pane-repaired-1'}}}}};
+  const renamed = repairLayout(clash);
+  assert.equal(renamed?.repaired, true);
+  const tools = split(split(renamed.layout.root).second).second;
+  assert.equal(pane(split(tools).second).id, 'pane-repaired-1');
+  assert.notEqual(pane(split(tools).first).id, 'pane-repaired-1');
+  assert.equal(renamed.layout.focus, 'pane-repaired-1');
+
+  const chat = saved.root.second.first;
+  const wrongActive = {...saved, root: {...saved.root, second: {...saved.root.second, first: {...chat, tabs: ['chat', 'btw'], active: 'retired-tile'}}}};
+  assert.equal(repairLayout(wrongActive)?.repaired, true);
+});
+
+test('repair keeps a hidden legacy composer stack and still rejects an oversized hidden list', () => {
+  const visible = {type: 'pane', id: 'sidebar', tabs: ['sidebar'], active: 'sidebar'};
+  const legacy = {root: visible, focus: 'sidebar', locked: true, maximized: null,
+    hidden: [{type: 'pane', id: 'composer', tabs: ['composer'], active: 'composer'}]};
+  assert.deepEqual(repairLayout(legacy), {layout: {...legacy, hidden: [{type: 'pane', id: 'composer', tabs: ['chat'], active: 'chat'}]}, repaired: false});
+  const many = Array.from({length: MAX_LAYOUT_TILES + 1}, (_, i) => ({type: 'pane', id: `h${i}`, tabs: [counter(i)], active: counter(i)}));
+  assert.equal(repairLayout({...legacy, hidden: many}), null);
 });
