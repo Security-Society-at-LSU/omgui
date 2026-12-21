@@ -67,13 +67,10 @@ pub fn rules_context(rules: &[Rule]) -> Option<String> {
     for rule in rules.iter().filter(|r| r.always) {
         let _ = writeln!(out, "\n## Rule: {}\n{}", rule.name, rule.body);
     }
-    let mut listed = rules.iter().filter(|r| !r.always).peekable();
-    if listed.peek().is_some() {
-        out.push_str("\nRules to read when they apply:\n");
-        for rule in listed {
-            let what = rule.description.as_deref().unwrap_or("no description");
-            let _ = writeln!(out, "- {}: {what} ({})", rule.name, rule.path.display());
-        }
+    for (index, rule) in rules.iter().filter(|r| !r.always).enumerate() {
+        if index == 0 { out.push_str("\nRules to read when they apply:\n"); }
+        let what = rule.description.as_deref().unwrap_or("no description");
+        let _ = writeln!(out, "- {}: {what} ({})", rule.name, rule.path.display());
     }
     Some(out)
 }
@@ -141,13 +138,13 @@ impl Advisor {
         );
         if let Some(root) = dom.root() {
             let (harness, model) = (root.str_attr(attr::HARNESS).unwrap_or("unknown"), root.str_attr(attr::MODEL).unwrap_or("unknown"));
-            prompt.push_str(&format!(
+            let _ = writeln!(prompt,
                 "\nThe agent runs on the {harness} harness with model {model}. You run elsewhere: never judge the agent's \
-                 identity, harness or models by your own.\n"
-            ));
+                 identity, harness or models by your own."
+            );
         }
         if let Some(rules) = rules {
-            prompt.push_str(&format!("\nProject rules:\n{}\n", rules.trim_end()));
+            let _ = writeln!(prompt, "\nProject rules:\n{}", rules.trim_end());
         }
         prompt.push_str("\nThe agent's last turn:\n");
         push_turn(dom, turn, &mut prompt);

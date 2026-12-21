@@ -1,5 +1,5 @@
 use super::Library;
-use omgui_bus::{Journal, JournalFingerprint, SessionId, SessionLineage, SessionWriter, Store};
+use omgui_bus::{JournalFingerprint, SessionId, SessionLineage, SessionWriter, Store};
 use omgui_session_view::session::{SessionSummary, TitleSource};
 use omgui_session_view::session_tree::TreeTurn;
 use serde::{Deserialize, Serialize};
@@ -91,9 +91,11 @@ pub struct Catalog {
     saved: BTreeMap<String, (Option<JournalFingerprint>, CatalogEntry)>,
 }
 
-enum CatalogSource<'a> {
-    Live(&'a Dom, &'a Journal),
-    Saved(JournalFingerprint),
+#[derive(Clone, Copy)]
+enum Query<'a> {
+    Tree,
+    Rows,
+    Metadata(Option<&'a str>),
 }
 
 impl Catalog {
@@ -108,13 +110,7 @@ impl Catalog {
         &mut self.saved.get_mut(id).expect("saved session was just registered").1
     }
 
-    fn refresh(&mut self, library: &Library, mut visit: impl FnMut(&str, &mut CatalogEntry, CatalogSource<'_>) -> Result<()>) -> Result<()> {
-        let mut refresh = |id: &str, entry: &mut CatalogEntry, source: CatalogSource<'_>| {
-            if let Err(error) = visit(id, entry, source) {
-                *entry = CatalogEntry::default();
-                tracing::warn!(session = %id, %error, "skipping an unreadable session journal");
-            }
-        };
+    fn refresh(&mut self, library: &Library, query: Query<'_>, mut visit: impl FnMut(&str, &Metadata, Option<&Dom>)) -> Result<()> {
         let mut disk = Store::fingerprints(library.store.root())?;
         let writers: Vec<_> = {
             let live = library.live.locked();
@@ -128,7 +124,22 @@ impl Catalog {
                 let fresh = || (Arc::downgrade(&writer), revision, CatalogEntry::default());
                 let entry = self.live.entry(writer.session().clone()).or_insert_with(fresh);
                 if entry.1 != revision || entry.0.as_ptr() != Arc::as_ptr(&writer) { *entry = fresh(); }
-                refresh(id, &mut entry.2, CatalogSource::Live(dom, &journal));
+                let entry = &mut entry.2;
+                if let Query::Metadata(project) = query {
+                    let meta = entry.metadata.get_or_insert_with(|| Metadata::of(id, dom));
+                    visit(id, meta, meta.selected(project).then_some(dom));
+                    return;
+                }
+                entry.lineage.get_or_insert_with(|| journal.parent().cloned()
+                    .map_or_else(|| SessionLineage::from_dom(dom), SessionLineage::from));
+                if matches!(query, Query::Rows) && entry.row.is_none() { entry.project_row(dom); }
+                if let Some(Some(row)) = &mut entry.row {
+                    if row.seq != dom.seq() {
+                        entry.title.refresh(dom, &mut row.title);
+                        row.seq = dom.seq();
+                    }
+                    row.working = dom.has_open_turn() || dom.has_running_shell();
+                }
             });
         }
         self.saved.retain(|id, (at, value)| {
@@ -137,8 +148,20 @@ impl Catalog {
             true
         });
         self.saved.extend(disk.into_iter().map(|(id, at)| (id, (Some(at), CatalogEntry::default()))));
-        for (id, (at, value)) in &mut self.saved {
-            refresh(id, value, CatalogSource::Saved(at.expect("refreshed journal")));
+        for (id, (at, entry)) in &mut self.saved {
+            let at = at.expect("refreshed journal");
+            let result = match query {
+                Query::Tree if entry.lineage.is_some() => continue,
+                Query::Tree => library.store.session_lineage(id).map(|lineage| entry.lineage = Some(lineage)),
+                Query::Rows => entry.load(library, id, at, None).map(drop),
+                Query::Metadata(project) => entry.load(library, id, at, project).map(|snapshot| {
+                    if let Some(meta) = &entry.metadata { visit(id, meta, snapshot.as_deref()); }
+                }),
+            };
+            if let Err(error) = result {
+                *entry = CatalogEntry::default();
+                tracing::warn!(session = %id, %error, "skipping an unreadable session journal");
+            }
         }
         Ok(())
     }
@@ -147,48 +170,13 @@ impl Catalog {
 impl Library {
     pub fn session_catalog(&self, rows: bool) -> Result<MutexGuard<'_, Catalog>> {
         let mut catalog = self.catalog.locked();
-        catalog.refresh(self, |id, entry, source| {
-            match source {
-                CatalogSource::Saved(at) if rows => { entry.load(self, id, at, None)?; }
-                CatalogSource::Saved(_) if entry.lineage.is_none() => entry.lineage = Some(self.store.session_lineage(id)?),
-                CatalogSource::Saved(_) => {}
-                CatalogSource::Live(dom, journal) => {
-                    entry.lineage.get_or_insert_with(|| journal.parent().cloned()
-                        .map_or_else(|| SessionLineage::from_dom(dom), SessionLineage::from));
-                    if rows && entry.row.is_none() { entry.project_row(dom); }
-                    if let Some(Some(row)) = &mut entry.row {
-                        if row.seq != dom.seq() {
-                            entry.title.refresh(dom, &mut row.title);
-                            row.seq = dom.seq();
-                        }
-                        row.working = dom.has_open_turn() || dom.has_running_shell();
-                    }
-                }
-            }
-            Ok(())
-        })?;
+        catalog.refresh(self, if rows { Query::Rows } else { Query::Tree }, |_, _, _| {})?;
         Ok(catalog)
-    }
-
-    fn visit_catalog(&self, project: Option<&str>, mut visit: impl FnMut(&str, &Metadata, Option<&Dom>)) -> Result<()> {
-        self.catalog.locked().refresh(self, |id, entry, source| {
-            match source {
-                CatalogSource::Live(dom, _) => {
-                    let meta = entry.metadata.get_or_insert_with(|| Metadata::of(id, dom));
-                    visit(id, meta, meta.selected(project).then_some(dom));
-                }
-                CatalogSource::Saved(at) => {
-                    let snapshot = entry.load(self, id, at, project)?;
-                    if let Some(meta) = &entry.metadata { visit(id, meta, snapshot.as_deref()); }
-                }
-            }
-            Ok(())
-        })
     }
 
     pub fn project_members(&self, project: Option<&str>) -> Result<Vec<Arc<ProjectMember>>> {
         let mut members = Vec::new();
-        self.visit_catalog(None, |_, metadata, _| {
+        self.catalog.locked().refresh(self, Query::Metadata(None), |_, metadata, _| {
             if let Some(member) = &metadata.member && project.is_none_or(|p| member.project.trim() == p) {
                 members.push(Arc::clone(member));
             }
@@ -197,14 +185,14 @@ impl Library {
     }
 
     pub fn visit_project(&self, project: &str, mut visit: impl FnMut(&Arc<ProjectMember>, &Dom)) -> Result<()> {
-        self.visit_catalog(Some(project), |_, meta, dom| {
+        self.catalog.locked().refresh(self, Query::Metadata(Some(project)), |_, meta, dom| {
             if let (Some(member), Some(dom)) = (&meta.member, dom) { visit(member, dom); }
         })
     }
 
     pub fn native_sessions(&self, harness: &str) -> Result<HashMap<String, String>> {
         let mut imported = HashMap::new();
-        self.visit_catalog(None, |id, metadata, _| {
+        self.catalog.locked().refresh(self, Query::Metadata(None), |id, metadata, _| {
             if let Some((source, native)) = &metadata.native && source == harness {
                 imported.entry(native.clone()).or_insert_with(|| id.to_owned());
             }

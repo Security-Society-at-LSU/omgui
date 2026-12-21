@@ -111,15 +111,9 @@ impl Usage {
     }
 }
 
-#[derive(Default)]
-struct Readings {
-    usage: Option<Usage>,
-    duration: Option<i64>,
-}
-
-fn readings(dom: &Dom, owner: &Node, harness: &str) -> Readings {
+fn readings(dom: &Dom, owner: &Node, harness: &str) -> (Option<Usage>, Option<i64>) {
     let mut children = dom.children_of_kind(owner.id, E::Usage).peekable();
-    let Some(first) = children.next() else { return Readings::default() };
+    let Some(first) = children.next() else { return (None, None) };
     let legacy_mode = match (owner.kind, harness) {
         (E::Turn, "codex") if children.peek().is_some() => UsageMode::Step,
         (E::Turn, "codex" | "claude-code" | "opencode") | (E::Job, "omp") => UsageMode::Cumulative,
@@ -147,7 +141,7 @@ fn readings(dom: &Dom, owner: &Node, harness: &str) -> Readings {
             if mode == UsageMode::Cumulative { cumulative = Some(node.id); }
         }
     }
-    Readings { usage, duration: duration.map(|(_, ms)| ms) }
+    (usage, duration.map(|(_, ms)| ms))
 }
 
 fn number(node: &Node, name: &str) -> Option<i64> {
@@ -320,12 +314,12 @@ impl<'a> Projection<'a> {
             _ => number(node, attr::STARTED),
         };
         let ended = (node.kind != E::Ext).then(|| number(node, attr::ENDED)).flatten();
-        let recorded = match kind {
+        let (usage, recorded_duration) = match kind {
             RowKind::Turn | RowKind::Model | RowKind::Call | RowKind::Job => readings(dom, node, self.harness),
-            _ => Readings::default(),
+            _ => (None, None),
         };
         let duration_ms = started.zip(ended).map(|(start, end)| end - start)
-            .filter(|ms| (0..=MAX_SAFE_NUMBER).contains(ms)).or(recorded.duration);
+            .filter(|ms| (0..=MAX_SAFE_NUMBER).contains(ms)).or(recorded_duration);
         let status = match node.kind {
             E::Ext => (label == "Session error").then(|| "error".to_owned()),
             E::Call if node.attr(attr::STATUS).is_none()
@@ -348,7 +342,7 @@ impl<'a> Projection<'a> {
             id: node.id.to_string(), kind, turn,
             parent: ancestors.first().cloned(), chat: chat.map(|id| id.to_string()), ancestors,
             label: metadata(label).unwrap_or_else(|| "Tool call".to_owned()), status, started, ended, duration_ms, detail, covers,
-            context, usage: recorded.usage, usage_group: if kind == RowKind::Model {
+            context, usage, usage_group: if kind == RowKind::Model {
                 attr_of(node, attr::ID).and_then(|native| self.usage_groups(node.parent, |_| {}).get(native).map(ToString::to_string))
             } else { None },
         })
