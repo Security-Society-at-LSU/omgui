@@ -1,5 +1,4 @@
-use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::{ffi::OsStr, path::{Path, PathBuf}};
 
 use crate::platform::program::{first_executable, git_sh};
 pub use crate::platform::program::{is_executable, is_path_var};
@@ -17,10 +16,9 @@ pub fn resolve_in(program: &Path, path_var: Option<&OsStr>) -> PathBuf {
 }
 
 pub fn which_in(program: &Path, path_var: Option<&OsStr>, pathext: Option<&OsStr>) -> Option<PathBuf> {
-    if program.as_os_str().is_empty() {
-        return None;
-    }
-    if program.components().count() > 1 || program.has_root() {
+    let mut parts = program.components();
+    parts.next()?;
+    if parts.next().is_some() || program.has_root() {
         return first_executable(program, pathext, false);
     }
     std::env::split_paths(path_var?)

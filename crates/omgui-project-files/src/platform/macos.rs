@@ -1,7 +1,6 @@
 use std::fs::File;
 use std::io::{self, ErrorKind::{CrossesDevices, InvalidData, InvalidInput, PermissionDenied, Unsupported}};
-use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::{os::fd::OwnedFd, path::Path};
 
 use rustix::fs::{AtFlags, Dev, FileType, Mode, OFlags, fstat, fstatfs, getpath, open, openat, statat};
 

@@ -3,8 +3,7 @@ use omgui_harness_api::{Prompt, SessionState};
 use omgui_core_api::writer::DomWriter;
 use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as E, MessageStatus, NodeId, Role, TurnStatus, attr};
 use omgui_util_api::error::Result;
-use std::collections::HashMap;
-use std::hash::Hash;
+use std::{collections::HashMap, hash::Hash};
 
 #[derive(Debug)]
 pub struct OpenTurn<K> {

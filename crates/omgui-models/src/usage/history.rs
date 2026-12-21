@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use super::{Account, AccountSource, Usage, decode, email_in, limit, omp, text, timestamp};
+use super::{Account, AccountSource, Path, Usage, decode, email_in, limit, omp, text, timestamp};
 
 pub async fn fetch_history(program: &Path) -> Result<Usage, String> {
     let args = ["usage", "--history", "--days", "1", "--json"].map(str::to_owned);

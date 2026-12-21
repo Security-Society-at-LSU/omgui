@@ -4,8 +4,7 @@ use omgui_codec::ledger::TurnLedger;
 use omgui_rpc::rpc::id_key;
 use omgui_harness_api::{Answer, Prompt};
 use omgui_util_api::error::{Errc, Error, Result, err};
-use omgui_core_api::schema::{self, TEXT};
-use omgui_core_api::writer::DomWriter;
+use omgui_core_api::{schema::{self, TEXT}, writer::DomWriter};
 use omgui_journal::{editor_files::JournalPrompt, todo::is_harness_root_todo};
 use omgui_core_api::{DecisionKind, DecisionStatus, Dom, Draft, ElementKind as K, IntoAttrs, NodeId, TurnStatus, Value, answer, attr};
 use serde_json::Value as Json;
@@ -50,7 +49,7 @@ fn mapping(tag: &str, source: &str, parent: K, existing: bool) -> Option<&'stati
 }
 
 fn dest(map: &Mapping, prop: &str) -> Option<&'static str> {
-    map.props.iter().find(|(name, _)| *name == prop).map(|(_, value)| *value)
+    map.props.iter().find_map(|&(name, dest)| (name == prop).then_some(dest))
 }
 
 fn stop_status(reason: &str) -> &'static str {
@@ -116,7 +115,7 @@ impl Node {
     }
 
     fn name(&self) -> &str { self.tag.strip_prefix("tool:").unwrap_or(&self.tag) }
-    fn prop(&self, name: &str) -> Option<&Json> { self.props.iter().find(|(key, _)| key == name).map(|(_, v)| v) }
+    fn prop(&self, name: &str) -> Option<&Json> { self.props.iter().find_map(|(key, v)| (key == name).then_some(v)) }
 }
 
 enum Stream { Text(NodeId), Prop(Handle, String, String), Ignored }
@@ -149,10 +148,8 @@ impl Omp2Mapper {
         let mut mapper = Self::with_ledger(TurnLedger::from_dom(dom));
         let root = dom.get(mapper.ledger.session);
         for node in dom.iter() {
-            if root.is_some_and(|root| node.kind == K::Todo && node.parent == root.id && !is_harness_root_todo(root, node)) {
-                continue;
-            }
-            if let Some(h) = node.int_attr(HANDLE_ATTR).and_then(|h| u64::try_from(h).ok()) {
+            if let Some(h) = node.int_attr(HANDLE_ATTR).and_then(|h| u64::try_from(h).ok())
+                && root.is_none_or(|root| node.kind != K::Todo || node.parent != root.id || is_harness_root_todo(root, node)) {
                 mapper.back.insert(node.id, (Handle(h), node.parent));
             }
             if let (K::Call, Some(call_id)) = (node.kind, node.str_attr(attr::CALL_ID)) {
@@ -193,7 +190,7 @@ impl Omp2Mapper {
     fn frame(&mut self, w: &DomWriter, frame: Frame) -> Result<()> {
         let (call, mut attrs, text, pending) = match frame {
             Frame::AgentEnd { cancelled, error } => {
-                for (decision, _) in std::mem::take(&mut self.decisions) {
+                for decision in std::mem::take(&mut self.decisions).into_keys() {
                     w.close(decision, DecisionStatus::Cancelled)?;
                     self.ledger.answered(decision);
                 }
@@ -298,14 +295,13 @@ impl Omp2Mapper {
         self.app_nodes(&[h], None).flatten().try_for_each(|id| w.remove(id))?;
         let (mut stack, mut gone) = (vec![h], HashSet::new());
         while let Some(at) = stack.pop() {
-            if let Some(node) = self.tree.get_mut(&at) {
-                if let Target::Node(id, _) = std::mem::replace(&mut node.target, Target::Unset) {
-                    gone.insert(id);
-                }
-                stack.extend(&node.kids);
-                if remove {
-                    self.tree.remove(&at);
-                }
+            let Some(node) = self.tree.get_mut(&at) else { continue };
+            if let Target::Node(id, _) = std::mem::replace(&mut node.target, Target::Unset) {
+                gone.insert(id);
+            }
+            stack.extend(&node.kids);
+            if remove {
+                self.tree.remove(&at);
             }
         }
         self.forget(&gone);
@@ -416,13 +412,10 @@ impl Omp2Mapper {
         };
         if e.kind == K::Ext { return ext() }
         let mut attrs = e.defaults.iter().copied().into_attrs();
-        if e.kind == K::Call { attrs.insert(attr::TOOL.into(), node.name().into()); }
-        if e.kind == K::Todo && app.kind == K::Session {
-            attrs.insert(attr::ORIGIN.to_owned(), "harness".into());
-        }
-        if matches!(e.kind, K::Turn | K::Call | K::Job) && replay.is_none() {
-            attrs.insert(attr::STARTED.to_owned(), Value::Int(w.now()));
-        }
+        attrs.extend((e.kind == K::Call).then(|| (attr::TOOL.to_owned(), node.name().into())));
+        attrs.extend((e.kind == K::Todo && app.kind == K::Session).then(|| (attr::ORIGIN.to_owned(), "harness".into())));
+        let timed = replay.is_none() && matches!(e.kind, K::Turn | K::Call | K::Job);
+        attrs.extend(timed.then(|| (attr::STARTED.to_owned(), Value::Int(w.now()))));
         if e.kind == K::Message && node.tag != "user" {
             let assistant = self.node(node.parent.ok_or_else(|| bad("a block without a parent"))?)?;
             for (prop, name) in [("model", attr::MODEL), ("provider", "x-provider"), ("route", "x-route")] {
@@ -444,9 +437,7 @@ impl Omp2Mapper {
         let status = attrs.get(attr::STATUS).and_then(Value::as_str);
         let open = matches!((e.kind, status), (K::Message, Some("streaming")) | (K::Call, Some("pending" | "running")));
         let id = commit(e.kind, attrs, text)?;
-        if open {
-            self.open.insert(id, e.kind == K::Call);
-        }
+        self.open.extend(open.then_some((id, e.kind == K::Call)));
         Ok((id, e))
     }
 
@@ -542,11 +533,7 @@ impl Omp2Mapper {
         self.open.retain(|_, is_call| *is_call);
         let stale: HashSet<_> = self.back.iter().filter(|(_, (h, _))| !self.tree.contains_key(h)).map(|(&id, _)| id).collect();
         if !stale.is_empty() {
-            for &id in &stale {
-                if !self.under(self.back[&id].1, &stale) {
-                    w.remove(id)?;
-                }
-            }
+            stale.iter().filter(|&id| !self.under(self.back[id].1, &stale)).try_for_each(|&id| w.remove(id))?;
             self.forget(&self.back.keys().copied().filter(|id| self.under(*id, &stale)).collect());
         }
         for (&id, &(h, _)) in &self.back {

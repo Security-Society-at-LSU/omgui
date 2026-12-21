@@ -1,7 +1,4 @@
-use std::io;
-use std::path::Path;
-#[cfg(unix)]
-use std::process::Stdio;
+use std::{io, path::Path};
 
 #[cfg(unix)]
 pub fn write_executable(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
@@ -9,7 +6,7 @@ pub fn write_executable(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<(
     let mut writer = std::process::Command::new("/bin/sh")
         .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
         .arg(path)
-        .stdin(Stdio::piped())
+        .stdin(std::process::Stdio::piped())
         .spawn()?;
     let written = writer.stdin.take().expect("stdin is piped").write_all(contents.as_ref());
     let status = writer.wait()?;

@@ -1,7 +1,4 @@
-use std::env;
-use std::io::{self, Write};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::{env, io::{self, Write}, path::PathBuf, process::{Command, Stdio}};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 

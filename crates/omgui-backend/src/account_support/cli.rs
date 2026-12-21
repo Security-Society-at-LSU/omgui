@@ -1,8 +1,6 @@
 use super::process;
-use omgui_account_api::{CommandSpec, LoginControl, LoginUpdate};
-use omgui_account_api::ports::{AccountFuture, LoginStrategy};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use omgui_account_api::{CommandSpec, LoginControl, LoginUpdate, ports::{AccountFuture, LoginStrategy}};
+use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, sync::mpsc};
 
 pub struct CliLogin {
     pub command: CommandSpec,

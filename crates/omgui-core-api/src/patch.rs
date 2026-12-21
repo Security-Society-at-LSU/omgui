@@ -1,6 +1,4 @@
-use crate::NodeId;
-use crate::schema::{ElementKind, TEXT};
-use crate::value::{IntoAttrs, Value};
+use crate::{NodeId, schema::{ElementKind, TEXT}, value::{IntoAttrs, Value}};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

@@ -1,8 +1,6 @@
 use omgui_util_api::ensure;
 use crate::NodeKey;
-use std::path::PathBuf;
-use std::pin::Pin;
-use std::sync::Arc;
+use std::{path::PathBuf, pin::Pin, sync::Arc};
 use omgui_core_api::NodeId;
 use omgui_util_api::error::{Errc, Result, fail};
 use serde::{Deserialize, Serialize};

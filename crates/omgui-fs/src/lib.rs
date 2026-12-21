@@ -1,9 +1,7 @@
 mod platform;
 
 use omgui_util_api::error::{Context, Errc, OrCode, Result, fail};
-use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::{fs, io::{self, Write}, path::{Path, PathBuf}};
 
 pub fn confined(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     use std::path::Component::{CurDir, Normal};

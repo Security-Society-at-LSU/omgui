@@ -14,10 +14,9 @@ use omgui_base_api::delegation::AccessLevel;
 use omgui_core_api::{Dom, Node, NodeId, TodoState, attr};
 use omgui_util_api::error::{Errc, Error, Result, err};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
 
-type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+type BoxFuture<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
 
 pub fn unsupported(harness: &str, what: &str) -> Error {
     err(Errc::Unsupported, format!("{harness} doesn't support {what}"))
@@ -179,10 +178,9 @@ impl Prompt {
 }
 
 fn model_text_with_context<'a>(text: &'a str, context: Option<&str>) -> Cow<'a, str> {
-    match context {
-        None => Cow::Borrowed(text),
-        Some(context) => Cow::Owned(format!("{text}\n\n<app-context source=\"omgui\">\n{context}\n</app-context>")),
-    }
+    context.map_or(Cow::Borrowed(text), |context| {
+        Cow::Owned(format!("{text}\n\n<app-context source=\"omgui\">\n{context}\n</app-context>"))
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -286,15 +284,15 @@ pub struct GoalInfo {
     pub token_budget: Option<u64>,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheWarming { Off, Streaming, Idle }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum QueueMode { All, OneAtATime }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InterruptMode { Immediate, Wait }
 

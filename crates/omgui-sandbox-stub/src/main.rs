@@ -3,13 +3,8 @@ mod platform;
 use platform::{command, exit_signal, spawn};
 use omgui_sandbox::proto::{self, ExecRequest, ExitStatus, Request, Response};
 use omgui_util_api::LockExt;
-use std::collections::HashMap;
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{self as sys, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::{collections::HashMap, io::{self, Read, Write}, path::{Path, PathBuf}, process::{self as sys, Stdio}};
+use std::{sync::{Arc, Mutex, mpsc}, thread::{self, JoinHandle}, time::Duration};
 
 type WaitResult = io::Result<sys::ExitStatus>;
 type Killer = Arc<dyn Fn() + Send + Sync>;

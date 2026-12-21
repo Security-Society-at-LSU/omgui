@@ -1,18 +1,16 @@
-use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::{ffi::OsStr, path::{Path, PathBuf}};
 
 #[cfg(windows)]
 pub(crate) fn git_sh() -> Option<PathBuf> {
-    if let Some(sh) = crate::program::which("git").and_then(|git| git.ancestors().skip(1).take(3).find_map(sh_in_git_root)) {
-        return Some(sh);
-    }
+    let git = crate::program::which("git");
     let installs = [("ProgramW6432", "Git"), ("ProgramFiles", "Git"), ("ProgramFiles(x86)", "Git"), ("LOCALAPPDATA", r"Programs\Git")];
-    installs.into_iter().find_map(|(key, dir)| sh_in_git_root(&PathBuf::from(std::env::var_os(key)?).join(dir)))
+    git.and_then(|path| path.ancestors().skip(1).take(3).find_map(sh_in_git_root))
+        .or_else(|| installs.into_iter().find_map(|(key, dir)| sh_in_git_root(&PathBuf::from(std::env::var_os(key)?).join(dir))))
 }
 
 #[cfg(windows)]
 pub(crate) fn sh_in_git_root(root: &Path) -> Option<PathBuf> {
-    [root.join("bin").join("sh.exe"), root.join("usr").join("bin").join("sh.exe")].into_iter().find(|sh| is_executable(sh))
+    [r"bin\sh.exe", r"usr\bin\sh.exe"].into_iter().map(|path| root.join(path)).find(|sh| is_executable(sh))
 }
 
 #[cfg(not(windows))]
@@ -33,20 +31,17 @@ pub(crate) fn first_executable(base: &Path, pathext: Option<&OsStr>, searched: b
     }
     let exts = pathext.map(OsStr::to_string_lossy).filter(|p| !p.trim().is_empty());
     exts.as_deref().unwrap_or(".COM;.EXE;.BAT;.CMD").split(';').map(str::trim).filter(|e| !e.is_empty()).find_map(|ext| {
-        let mut name = base.as_os_str().to_owned();
-        if !ext.starts_with('.') { name.push("."); }
-        name.push(ext.to_ascii_lowercase());
-        let candidate = PathBuf::from(name);
+        let sep = if ext.starts_with('.') { "" } else { "." };
+        let candidate = PathBuf::from([base.as_os_str(), OsStr::new(&ext.to_ascii_lowercase())].join(OsStr::new(sep)));
         is_executable(&candidate).then_some(candidate)
     })
 }
 
+#[cfg(unix)]
 pub fn is_executable(file: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    file.is_file()
+    use std::os::unix::fs::PermissionsExt;
+    file.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
+
+#[cfg(not(unix))]
+pub fn is_executable(file: &Path) -> bool { file.is_file() }

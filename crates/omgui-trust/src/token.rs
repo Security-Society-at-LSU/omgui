@@ -1,5 +1,4 @@
-use crate::key::{biscuit_key, proof_valid, public_key};
-use crate::scope::{KINDS, SANDBOX, parts};
+use crate::{key::{biscuit_key, proof_valid, public_key}, scope::{KINDS, SANDBOX, parts}};
 use crate::{Action, Challenge, GrantId, GrantStore, NodeIdentity, Proof, PublicKey, Request, Scope, Target};
 use omgui_bus_api::trust::folder_ancestors;
 use biscuit_auth::builder::{Fact, Term, fact, int, set, string};
@@ -7,9 +6,7 @@ use biscuit_auth::error::{FailedCheck, Logic, Token as BiscuitError};
 use biscuit_auth::{AuthorizerBuilder, AuthorizerLimits, Biscuit, BiscuitBuilder, BlockBuilder};
 use omgui_util_api::error::{Errc, Error, Result, err, fail};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
-use std::sync::LazyLock;
-use std::time::Duration;
+use std::{collections::{BTreeSet, HashMap}, sync::LazyLock, time::Duration};
 
 #[derive(Serialize, Deserialize)]
 struct BlockContext {

@@ -1,7 +1,6 @@
 use crate::{Dom, Draft, ElementKind, NodeId, Patch, attr};
 use omgui_util_api::error::Result;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 pub trait ProjectSessions: Send + Sync {
     fn load(&self, id: &str) -> Result<Arc<Dom>>;

@@ -1,6 +1,5 @@
 use omgui_core_api::{Dom, SCHEMA_VERSION, Value};
-use base64::display::Base64Display;
-use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::{display::Base64Display, engine::general_purpose::STANDARD as BASE64};
 use std::fmt::{self, Write};
 
 pub fn to_string(dom: &Dom) -> String {

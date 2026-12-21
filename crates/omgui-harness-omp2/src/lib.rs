@@ -9,7 +9,7 @@ use omgui_rpc::rpc::{Framing, Incoming, RpcError, id_key, v1_command, v1_result}
 use omgui_harness_api::{Capabilities, DeliveryError, Feature, HarnessModel, ModelSwitch, Prompt, unsupported};
 use omgui_harness_runtime::SessionConfig;
 use omgui_core_api::{DecisionKind, SCHEMA_VERSION, SessionMode, TurnStatus};
-use omgui_util_api::error::{Errc, Result, err, fail};
+use omgui_util_api::error::{Errc, Result, err};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 use tokio::process::Command;
@@ -114,9 +114,8 @@ async fn command(e: &Engine<Omp2Mapper>, cmd: Cmd) -> Result<Json> {
         }
         Cmd::SetModel(selection) if selection.role.is_some() => return Err(unsupported(HARNESS, "setting a model role over RPC")),
         Cmd::SetModel(selection) => {
-            let Some((provider, model)) = omgui_settings_api::selector::ModelRef::split(&selection.model) else {
-                return fail(Errc::InvalidArgument, format!("omp2 models are `provider/model`, got `{}`", selection.model));
-            };
+            let (provider, model) = omgui_settings_api::selector::ModelRef::split(&selection.model)
+                .ok_or_else(|| err(Errc::InvalidArgument, format!("omp2 models are `provider/model`, got `{}`", selection.model)))?;
             ("set_model", json!({ "provider": provider, "modelId": model }))
         }
         Cmd::SetEffort(level) => ("set_thinking_level", json!({ "level": level })),

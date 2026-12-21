@@ -1,9 +1,7 @@
 use crate::{Package, names::Names};
 use proc_macro2::Span;
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use syn::{ext::IdentExt, spanned::Spanned};
-use syn::visit::{self, Visit};
+use std::{collections::HashSet, path::{Path, PathBuf}};
+use syn::{ext::IdentExt, spanned::Spanned, visit::{self, Visit}};
 use syn::{Expr, ExprLit, Item, Lit, TraitItem, Visibility};
 
 pub fn check(package: &Package, report: &mut dyn FnMut(&Path, usize, String)) {

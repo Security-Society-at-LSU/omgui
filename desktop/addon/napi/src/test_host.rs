@@ -1,5 +1,4 @@
-use std::panic::{AssertUnwindSafe, resume_unwind};
-use std::path::Path;
+use std::{panic::{AssertUnwindSafe, resume_unwind}, path::Path};
 
 use futures::FutureExt;
 use serde_json::Value;

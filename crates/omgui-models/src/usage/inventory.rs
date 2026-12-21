@@ -23,10 +23,9 @@ pub fn merge(usage: &mut Usage, mut accounts: Vec<SubscriptionAccount>) {
             let (UnlinkedSignIn, None, Some(email)) = (row.source, &row.reset_target, &row.email) else { continue };
             if only(provider.accounts.iter().filter(|r| r.email == row.email)).is_none() { continue; }
             let matches = accounts.iter().enumerate().filter(|(_, a)| a.provider == provider.id && a.account.as_deref().map(str::trim) == Some(email.0.as_str()));
-            if let Some((j, _)) = only(matches) {
-                accounts.remove(j);
-                provider.accounts[i].source = SignedIn;
-            }
+            let Some((j, _)) = only(matches) else { continue };
+            accounts.remove(j);
+            provider.accounts[i].source = SignedIn;
         }
     }
 

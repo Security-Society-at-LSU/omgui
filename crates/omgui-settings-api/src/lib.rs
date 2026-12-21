@@ -5,8 +5,7 @@ pub mod theme;
 pub mod validation;
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OmpFiles { pub agent_dir: PathBuf }
@@ -18,9 +17,10 @@ impl OmpFiles {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProjectTools {
-    #[serde(default)] pub disabled_tools: BTreeSet<String>,
-    #[serde(default)] pub disabled_mcp_tools: BTreeMap<String, BTreeSet<String>>,
+    pub disabled_tools: BTreeSet<String>,
+    pub disabled_mcp_tools: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl ProjectTools {

@@ -1,10 +1,5 @@
-use std::fs::File;
-use std::io;
-use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
-use std::ptr::{null, null_mut};
+use std::{fs::File, io, mem::size_of, os::windows::ffi::OsStrExt};
+use std::{os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}, path::Path, ptr::{null, null_mut}};
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{

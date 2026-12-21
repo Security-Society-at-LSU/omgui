@@ -2,11 +2,7 @@ pub mod platform;
 #[cfg(any(test, feature = "testing"))]
 pub mod test_host;
 
-use std::any::{Any, TypeId};
-use std::collections::{BTreeMap, HashMap};
-use std::fmt::Display;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::{any::{Any, TypeId}, collections::{BTreeMap, HashMap}, fmt::Display, io, path::{Path, PathBuf}};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use napi::{Error, Result, Status};

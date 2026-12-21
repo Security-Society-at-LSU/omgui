@@ -35,11 +35,8 @@ impl Default for ThemeRef {
     fn default() -> Self { Self(Self::SYSTEM.to_owned()) }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(from = "AppearanceRepr<T>", into = "AppearanceRepr<T>", bound(
-    serialize = "T: Serialize + Clone + Default + PartialEq",
-    deserialize = "T: Deserialize<'de> + Default"
-))]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(from = "AppearanceRepr<T>", bound = "T: Deserialize<'de> + Default")]
 pub struct Appearance<T> {
     pub theme: ThemeRef,
     pub overrides: T,
@@ -47,11 +44,11 @@ pub struct Appearance<T> {
 
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
-enum AppearanceRepr<T> {
-    Name(ThemeRef),
+enum AppearanceRepr<T, N = ThemeRef> {
+    Name(N),
     Table {
         #[serde(default)]
-        name: ThemeRef,
+        name: N,
         #[serde(flatten)]
         overrides: T,
     },
@@ -66,9 +63,10 @@ impl<T: Default> From<AppearanceRepr<T>> for Appearance<T> {
     }
 }
 
-impl<T: Default + PartialEq> From<Appearance<T>> for AppearanceRepr<T> {
-    fn from(a: Appearance<T>) -> Self {
-        if a.overrides == T::default() { Self::Name(a.theme) } else { Self::Table { name: a.theme, overrides: a.overrides } }
+impl<T: Serialize + Default + PartialEq> Serialize for Appearance<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.overrides == T::default() { return self.theme.serialize(serializer); }
+        AppearanceRepr::Table { name: &self.theme, overrides: &self.overrides }.serialize(serializer)
     }
 }
 

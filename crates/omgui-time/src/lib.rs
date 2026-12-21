@@ -1,6 +1,4 @@
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
-use time::macros::format_description;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339, macros::format_description};
 
 pub fn parse_iso_ms(s: &str) -> Option<i64> {
     let at = OffsetDateTime::parse(s, &Rfc3339).ok()?;

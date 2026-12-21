@@ -2,10 +2,7 @@ use std::{fs, io, path::Path};
 
 pub fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        if meta.file_attributes() & 0x400 != 0 { return true; }
-    }
+    if std::os::windows::fs::MetadataExt::file_attributes(meta) & 0x400 != 0 { return true; }
     meta.is_symlink()
 }
 
@@ -38,10 +35,8 @@ pub(crate) fn permissions(mode: Option<u32>) -> Option<fs::Permissions> {
 #[cfg(not(unix))]
 pub(crate) fn permissions(_: Option<u32>) -> Option<fs::Permissions> { None }
 
-pub fn sync_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    fs::File::open(dir)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
-}
+#[cfg(unix)]
+pub fn sync_dir(dir: &Path) -> io::Result<()> { fs::File::open(dir)?.sync_all() }
+
+#[cfg(not(unix))]
+pub fn sync_dir(_: &Path) -> io::Result<()> { Ok(()) }

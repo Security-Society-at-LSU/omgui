@@ -1,8 +1,5 @@
 use omgui_harness_api::{Availability, AvailabilityStatus};
-use std::collections::HashMap;
-use std::hash::Hash;
-use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::{collections::HashMap, hash::Hash, path::{Path, PathBuf}, sync::{LazyLock, Mutex}};
 use omgui_exec::exec;
 use omgui_util_api::LockExt;
 use tokio::sync::watch;

@@ -4,9 +4,7 @@ mod names;
 
 use layers::{Layer::*, Rule, layer, rule};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, process::{Command, ExitCode}};
 
 #[derive(Deserialize)]
 struct Workspace {

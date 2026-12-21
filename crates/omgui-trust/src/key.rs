@@ -1,6 +1,4 @@
-use std::fmt;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::{fmt, io, path::{Path, PathBuf}};
 use crate::{Challenge, KeySource, Proof, PublicKey};
 
 use biscuit_auth::{Algorithm, PrivateKey};

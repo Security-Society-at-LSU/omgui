@@ -28,19 +28,18 @@ fn includes(base: &Path, word: &str) -> Vec<PathBuf> {
     let pattern = word.strip_prefix("~/").map_or_else(|| base.join(word), |p| omgui_exec::paths::home().unwrap_or_default().join(p));
     let mut paths = vec![PathBuf::new()];
     for part in pattern.iter().map(|s| s.to_string_lossy()) {
-        if !part.contains(['*', '?']) {
+        if part.contains(['*', '?']) {
+            for dir in std::mem::take(&mut paths) {
+                let Ok(entries) = dir.read_dir() else { continue };
+                let names = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+                paths.extend(names.filter(|n| !n.starts_with('.') && wildcard_match(&part, n)).map(|n| dir.join(n)));
+            }
+        } else {
             for path in &mut paths { path.push(&*part); }
-            continue;
-        }
-        for dir in std::mem::take(&mut paths) {
-            let Ok(entries) = dir.read_dir() else { continue };
-            let names = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned());
-            let start = paths.len();
-            paths.extend(names.filter(|n| !n.starts_with('.') && wildcard_match(&part, n)).map(|n| dir.join(n)));
-            paths[start..].sort_unstable();
         }
     }
     paths.retain(|p| p.is_file());
+    paths.sort_unstable();
     paths
 }
 

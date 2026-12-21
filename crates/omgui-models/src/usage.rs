@@ -23,7 +23,7 @@ impl ResetTarget {
 
     pub fn parse(value: &str) -> Option<Self> {
         let (provider, id) = value.split_once('/')?;
-        (!provider.is_empty() && provider.len() <= 128
+        ((1..=128).contains(&provider.len())
             && provider.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
             && id.bytes().all(|c| c.is_ascii_digit()) && id.parse::<i64>().is_ok_and(|id| id > 0))
             .then(|| Self(value.to_owned()))
@@ -77,6 +77,19 @@ impl Account {
         let label = email.map(mask_email).unwrap_or_else(|| names.into_iter().find_map(safe_account_name).unwrap_or("Email unavailable").into());
         Self { label, email: email.map(|s| Email(s.into())), source, reset_target: None, reset_reported_at: None, limits, resets: (0, 0) }
     }
+
+    fn from_metadata(id: &str, meta: &Value, source: AccountSource, limits: Vec<Limit>) -> Self {
+        let email = ["email", "displayName"].into_iter().find_map(|key| email_in(meta[key].as_str()?));
+        let names = ["orgName", "displayName"].into_iter().filter_map(|key| meta[key].as_str()).filter(|name| {
+            !["credentialId", "accountId", "orgId", "organizationId", "apiKey", "token", "accessToken", "refreshToken"]
+                .iter().filter_map(|key| meta[*key].as_str()).map(str::trim)
+                .any(|secret| !secret.is_empty() && name.contains(secret))
+        });
+        let credential = &meta["credentialId"];
+        let reset_target = credential.as_str().filter(|key| !key.is_empty()).map(|key| ResetTarget(format!("{id}/{key}")))
+            .or_else(|| credential.as_i64().map(|key| ResetTarget(format!("{id}/{key}"))));
+        Self { reset_target, ..Self::identified(source, limits, email, names) }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -117,25 +130,22 @@ pub fn parse(json: &str) -> Result<Usage, String> {
             let window = text(&l["window"]["id"]);
             limit(text(&l["label"]).or(window), window.unwrap_or_default(), used_fraction(&l["amount"]), &l["window"]["resetsAt"], reported_at)
         }).collect();
-        let mut account = report_account(id, &report["metadata"], AccountSource::Report, limits);
+        let mut account = Account::from_metadata(id, &report["metadata"], AccountSource::Report, limits);
         account.reset_reported_at = timestamp(report.get("fetchedAt").unwrap_or(&root["generatedAt"]));
-        let credits = &report["resetCredits"];
-        account.resets = (credits["availableCount"].as_u64().unwrap_or(0), credits["redeemableCount"].as_u64().unwrap_or(0));
+        account.resets = ["availableCount", "redeemableCount"].map(|key| report["resetCredits"][key].as_u64().unwrap_or(0)).into();
         usage.add(id, None, account);
     }
     for meta in rows(&root["accountsWithoutUsage"]) {
         let id = text(&meta["provider"]).unwrap_or("unknown");
-        usage.add(id, None, report_account(id, meta, AccountSource::SignedIn, Vec::new()));
+        usage.add(id, None, Account::from_metadata(id, meta, AccountSource::SignedIn, Vec::new()));
     }
     for p in &mut usage.providers {
-        let parts: Vec<String> = rows(&root["capacity"][&p.id]).filter_map(|w| {
-            let accounts = w["accounts"].as_f64().filter(|n| *n > 0.0)?;
-            let used = w["usedAccounts"].as_f64()? / accounts;
+        p.capacity = rows(&root["capacity"][&p.id]).filter_map(|w| {
+            let used = w["usedAccounts"].as_f64()? / w["accounts"].as_f64().filter(|n| *n > 0.0)?;
             let meter = text(&w["meter"]).map(|m| format!(" {m}")).unwrap_or_default();
             let window = text(&w["window"]).unwrap_or("");
             Some(format!("{window}{meter} {:.0}% used", used * 100.0))
-        }).collect();
-        p.capacity = (!parts.is_empty()).then(|| parts.join(" · "));
+        }).reduce(|summary, part| summary + " · " + &part);
     }
     Ok(usage)
 }
@@ -152,31 +162,12 @@ fn display_text(value: &str) -> Option<&str> {
     Some(value.trim()).filter(|text| !text.is_empty() && !text.contains('@') && !text.chars().any(char::is_control))
 }
 
-fn report_account(id: &str, meta: &Value, source: AccountSource, limits: Vec<Limit>) -> Account {
-    let display = meta["displayName"].as_str();
-    let email = meta["email"].as_str().and_then(email_in).or_else(|| display.and_then(email_in));
-    let names = [meta["orgName"].as_str(), display].into_iter().flatten().filter(|name| {
-        !["credentialId", "accountId", "orgId", "organizationId", "apiKey", "token", "accessToken", "refreshToken"]
-            .iter().filter_map(|key| meta[*key].as_str()).map(str::trim)
-            .any(|secret| !secret.is_empty() && name.contains(secret))
-    });
-    let credential = &meta["credentialId"];
-    let reset_target = credential.as_str().filter(|key| !key.is_empty()).map(|key| ResetTarget(format!("{id}/{key}")))
-        .or_else(|| credential.as_i64().map(|key| ResetTarget(format!("{id}/{key}"))));
-    Account { reset_target, ..Account::identified(source, limits, email, names) }
-}
-
 fn safe_account_name(value: &str) -> Option<&str> {
-    let name = display_text(value)?;
+    let name = display_text(value).filter(|name| name.chars().count() <= 64)?;
     let mut has_word = false;
     let mut after_account = false;
-    if name.chars().count() > 64 { return None; }
-    for word in name.split_whitespace() {
-        if matches!(word, "&" | "and") { continue; }
-        if word.bytes().all(|b| b.is_ascii_digit()) {
-            if after_account || word.len() > 4 { return None; }
-            continue;
-        }
+    for word in name.split_whitespace().filter(|w| !matches!(*w, "&" | "and")) {
+        if !after_account && word.len() <= 4 && word.bytes().all(|b| b.is_ascii_digit()) { continue; }
         let letter = |c: char| c.is_alphabetic() || matches!(c, '\'' | '’' | '.');
         if word.chars().count() > 24 || !word.chars().all(letter) { return None; }
         after_account = word.trim_end_matches('.').eq_ignore_ascii_case("account");
@@ -186,8 +177,7 @@ fn safe_account_name(value: &str) -> Option<&str> {
 }
 
 fn only<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
-    let first = values.next()?;
-    values.next().is_none().then_some(first)
+    values.next().filter(|_| values.next().is_none())
 }
 
 fn email_in(value: &str) -> Option<&str> {
@@ -201,16 +191,15 @@ fn email_in(value: &str) -> Option<&str> {
 }
 
 fn mask_email(email: &str) -> String {
-    fn initial(part: &str) -> &str {
+    fn initial(value: &str, separator: char) -> &str {
+        let part = value.split(separator).next().unwrap_or_default();
         part.graphemes(true).next().filter(|s| s.len() < part.len() && s.starts_with(char::is_alphanumeric)).unwrap_or("")
     }
     let (local, domain) = email.split_once('@').expect("validated mailbox");
     let suffix = domain.rsplit_once('.')
         .filter(|(_, tld)| tld.len() <= 24 && tld.chars().all(char::is_alphabetic))
         .map_or("", |(prefix, _)| &domain[prefix.len()..]);
-    let base = local.split('+').next().unwrap_or_default();
-    let first_domain_label = domain.split('.').next().unwrap_or_default();
-    format!("{}•••@{}•••{suffix}", initial(base), initial(first_domain_label))
+    format!("{}•••@{}•••{suffix}", initial(local, '+'), initial(domain, '.'))
 }
 
 fn used_fraction(amount: &Value) -> Option<f64> {

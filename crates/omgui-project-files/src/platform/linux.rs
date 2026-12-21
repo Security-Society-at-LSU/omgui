@@ -1,7 +1,5 @@
-use std::fs::File;
-use std::io::{self, ErrorKind::{InvalidData, InvalidInput, Unsupported}};
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::Path;
+use std::{fs::File, io::{self, ErrorKind::{InvalidData, InvalidInput, Unsupported}}};
+use std::{os::fd::{AsRawFd, OwnedFd}, path::Path};
 
 use rustix::fs::{
     CWD, FileType, Mode, OFlags, PROC_SUPER_MAGIC, ResolveFlags, fstat, fstatfs,

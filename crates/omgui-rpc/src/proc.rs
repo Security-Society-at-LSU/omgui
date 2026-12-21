@@ -1,8 +1,6 @@
 use omgui_exec::exec::{StderrTail, retry_busy};
-use std::io;
-use std::process::Stdio;
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::oneshot;
+use std::{io, process::Stdio};
+use tokio::{process::{Child, ChildStdin, ChildStdout, Command}, sync::oneshot};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitCause {
     Other,

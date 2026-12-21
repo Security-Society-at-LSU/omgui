@@ -16,10 +16,8 @@ pub const BUILTIN_ROLES: [&str; 16] = [
 ];
 
 pub fn validate_role_name(role: &str) -> Result<()> {
-    if role.is_empty() || !role.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-        return Err(invalid("role", format!("`{role}` must be letters, digits, `_` or `-`")));
-    }
-    Ok(())
+    (!role.is_empty() && role.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+        .then_some(()).ok_or_else(|| invalid("role", format_args!("`{role}` must be letters, digits, `_` or `-`")))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,14 +61,14 @@ impl Selector {
         match self {
             Self::Role { role, .. } => validate_role_name(role)?,
             Self::Model { model, .. } if model.is_empty() || model.chars().any(|c| c.is_whitespace() || c.is_control() || c == ',') => {
-                return Err(invalid("selector", format!("`{model}` must be non-empty without spaces or commas")));
+                return Err(invalid("selector", format_args!("`{model}` must be non-empty without spaces or commas")));
             }
             Self::Model { .. } => {}
         }
-        if let Some(level) = self.thinking().filter(|level| !THINKING_LEVELS.contains(level)) {
-            return Err(invalid("selector", format!("unknown thinking level `{level}`")));
+        match self.thinking() {
+            Some(level) if !THINKING_LEVELS.contains(&level) => Err(invalid("selector", format_args!("unknown thinking level `{level}`"))),
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 

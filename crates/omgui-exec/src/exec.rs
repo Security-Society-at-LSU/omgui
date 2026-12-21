@@ -1,13 +1,6 @@
-use std::collections::VecDeque;
-use std::ffi::OsStr;
-use std::io;
-use std::path::Path;
-use std::process::Stdio;
-use std::time::Duration;
+use std::{collections::VecDeque, ffi::OsStr, io, path::Path, process::Stdio, time::Duration};
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::{io::{AsyncBufReadExt, AsyncRead, BufReader}, process::Command, sync::watch};
 
 use crate::program::{is_path_var, resolve, resolve_in};
 use omgui_workload::process::NoWindow;
@@ -49,11 +42,10 @@ pub fn parse_version(text: &str) -> Option<String> {
         }
         let core = rest.split(|c: char| !c.is_ascii_digit() && c != '.').next()?.trim_end_matches('.');
         core.find('.')?;
-        if !rest[core.len()..].starts_with(['-', '+']) {
-            return Some(core.to_owned());
-        }
-        let version = rest.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '+' | '.')).next()?;
-        Some(version.trim_end_matches('.').to_owned())
+        let version = if rest[core.len()..].starts_with(['-', '+']) {
+            rest.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '+' | '.')).next()?.trim_end_matches('.')
+        } else { core };
+        Some(version.to_owned())
     })
 }
 
@@ -100,8 +92,7 @@ pub async fn output(cmd: &mut omgui_workload::Tracked) -> io::Result<std::proces
 }
 
 fn first_stderr(stderr: &[u8]) -> String {
-    let text = String::from_utf8_lossy(stderr);
-    text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("no output").to_owned()
+    String::from_utf8_lossy(stderr).trim_start().lines().next().unwrap_or("no output").trim_end().to_owned()
 }
 
 #[derive(Clone, Debug)]

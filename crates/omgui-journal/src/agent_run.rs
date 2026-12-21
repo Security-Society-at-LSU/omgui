@@ -1,5 +1,4 @@
-use omgui_core_api::schema::{attr, native_attr};
-use omgui_core_api::Node;
+use omgui_core_api::{schema::{attr, native_attr}, Node};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

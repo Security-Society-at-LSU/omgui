@@ -1,10 +1,6 @@
-use std::ffi::OsStr;
-use std::fs::File;
-use std::io::{self, ErrorKind::{InvalidData, InvalidInput, NotFound}};
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::MetadataExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::path::{Component, Path, Prefix};
+use std::{ffi::OsStr, fs::File, io::{self, ErrorKind::{InvalidData, InvalidInput, NotFound}}};
+use std::{os::windows::ffi::OsStrExt, os::windows::fs::MetadataExt};
+use std::{os::windows::io::{AsRawHandle, FromRawHandle}, path::{Component, Path, Prefix}};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;

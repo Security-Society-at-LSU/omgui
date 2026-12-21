@@ -1,5 +1,4 @@
-use crate::NodeId;
-use crate::patch::Attrs;
+use crate::{NodeId, patch::Attrs};
 use serde::{Deserialize, Serialize};
 
 macro_rules! variants {

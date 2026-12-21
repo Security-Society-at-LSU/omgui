@@ -2,8 +2,7 @@ mod platform;
 
 pub use platform::*;
 
-use std::fs::File;
-use std::io::{self, Read};
+use std::{fs::File, io::{self, Read}};
 
 use serde::{Deserialize, Serialize};
 

@@ -1,9 +1,7 @@
 use super::{ManagedChild, take_output};
-use crate::proc::{self, ExitCause, Piped};
-use crate::rpc::RpcError;
+use crate::{proc::{self, ExitCause, Piped}, rpc::RpcError};
 use omgui_exec::exec::{StderrTail, retry_busy};
-use std::io;
-use std::process::ExitStatus;
+use std::{io, process::ExitStatus};
 #[cfg(not(windows))]
 use tokio::process::Child;
 

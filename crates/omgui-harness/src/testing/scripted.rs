@@ -1,12 +1,11 @@
-use omgui_util_api::ensure;
 use async_trait::async_trait;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_core_api::{DecisionKind, DecisionStatus, Dom, ElementKind, NodeId, PatchSink, Role, SessionMode, TurnStatus, Value, answer, attr, writer::DomWriter};
 use omgui_harness_api::*;
 use omgui_harness_runtime::{Adapter, DelegationSupport, HarnessSession, SessionConfig};
 use omgui_journal::editor_files::JournalPrompt;
-use omgui_util_api::{LockExt, error::{Errc, Result, err, fail}};
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use omgui_util_api::{ensure, LockExt, error::{Errc, Result, err, fail}};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, Default)]
 pub struct Seen {
@@ -18,6 +17,7 @@ pub struct Seen {
     pub removed: Vec<(QueueKind, String)>,
     pub steers: Vec<String>,
     pub calls: Vec<String>,
+    pub probed: bool,
 }
 
 macro_rules! scripted_adapter {
@@ -25,14 +25,13 @@ macro_rules! scripted_adapter {
         #[derive(Clone)]
         pub struct ScriptedAdapter {
             id: &'static str,
-            probed: Arc<AtomicBool>,
             seen: Arc<Mutex<Seen>>,
             $($field: $ty,)*
         }
 
         impl ScriptedAdapter {
             pub fn new(id: &'static str) -> Self {
-                Self { id, probed: Arc::default(), seen: Arc::default(), $($field: Default::default(),)* }
+                Self { id, seen: Arc::default(), $($field: Default::default(),)* }
             }
             $(pub fn $method(self, $($arg: $input)?) -> Self {
                 Self { $field: $value, ..self }
@@ -84,10 +83,10 @@ impl Adapter for ScriptedAdapter {
         Availability::ready(None, Some("1.0".into()))
     }
 
-    async fn ensure_capabilities(&self) { self.probed.store(true, Ordering::Release); }
+    async fn ensure_capabilities(&self) { self.seen.locked().probed = true; }
 
     fn capabilities(&self) -> Capabilities {
-        self.after_probe.as_ref().filter(|_| self.probed.load(Ordering::Acquire))
+        self.after_probe.as_ref().filter(|_| self.seen.locked().probed)
             .unwrap_or(&self.capabilities).clone()
     }
 

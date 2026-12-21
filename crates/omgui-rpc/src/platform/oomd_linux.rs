@@ -1,11 +1,8 @@
 use super::ExitCause;
 use omgui_workload::{Enrollment, tracked_child};
 use serde::Deserialize;
-use std::borrow::Cow;
-use std::process::Stdio;
-use std::time::Duration;
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use std::{borrow::Cow, process::Stdio, time::Duration};
+use tokio::{io::AsyncReadExt, process::Command};
 
 pub(super) fn now() -> Option<u64> {
     let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };

@@ -1,13 +1,10 @@
 use omgui_util_api::ensure;
 use crate::{GrantId, GrantSpec, IssuedGrant, IssuedRecord, NodeIdentity, PublicKey, ReceivedGrant, Scope};
 use crate::token::{Chain, attenuate, mint};
-use omgui_util_api::LockExt;
-use omgui_util_api::error::{Errc, OrCode, Result, fail};
-use rusqlite::types::Type;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row};
+use omgui_util_api::{LockExt, error::{Errc, OrCode, Result, fail}};
+use rusqlite::{types::Type, Connection, OpenFlags, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-use std::sync::Mutex;
+use std::{path::Path, sync::Mutex};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS grants_issued (id TEXT PRIMARY KEY, holder TEXT NOT NULL, spec TEXT NOT NULL, parent TEXT,
