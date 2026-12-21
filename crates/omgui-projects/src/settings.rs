@@ -1,4 +1,4 @@
-use crate::model::{Notes, ProjectSettings};
+use crate::model::ProjectSettings;
 use omgui_util_api::error::{Context, Errc, Error, Result};
 use omgui_fs::Snapshot;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
@@ -21,19 +21,15 @@ fn at(path: &Path, code: Errc, e: impl std::fmt::Display) -> Error {
     omgui_util_api::error::err(code, format!("{}: {e}", path.display()))
 }
 
-fn remove_file(path: &Path) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e).with_context(|| path.display()),
-        _ => Ok(()),
+fn optional<T>(path: &Path, result: io::Result<T>) -> Result<Option<T>> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        other => other.map(Some).with_context(|| path.display()),
     }
 }
 
 fn exists(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e).with_context(|| path.display()),
-    }
+    Ok(optional(path, fs::symlink_metadata(path))?.is_some())
 }
 
 fn move_file(from: &Path, to: &Path) -> Result<()> {
@@ -89,12 +85,7 @@ impl FileSettingsStore {
     }
 
     fn entries(&self) -> Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
-        match fs::read_dir(&self.dir) {
-            Ok(entries) => Ok(Some(entries)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| self.dir.display()),
-        }
-        .map(|entries| entries.into_iter().flatten())
+        Ok(optional(&self.dir, fs::read_dir(&self.dir))?.into_iter().flatten())
     }
 
     pub(crate) fn names(&self, include_notes: bool) -> Result<BTreeSet<String>> {
@@ -122,24 +113,6 @@ impl FileSettingsStore {
         Ok(exists(&self.file(name, SETTINGS))? || exists(&self.file(name, NOTES))?)
     }
 
-    fn matching_folders(&self, folder: &Path) -> Result<Vec<String>> {
-        let mut matches = Vec::new();
-        for name in self.names(false)? {
-            if let Some(existing) = self.load(&name)?.folder
-                && (existing == folder || omgui_exec::paths::canonicalize(&existing).is_ok_and(|path| path == folder))
-            {
-                matches.push(name);
-            }
-        }
-        Ok(matches)
-    }
-
-    pub fn project_for_folder(&self, folder: &Path) -> Result<Option<String>> {
-        let folder = omgui_exec::paths::canonicalize(folder)?;
-        let mut matches = self.matching_folders(&folder)?;
-        Ok(if matches.len() == 1 { matches.pop() } else { None })
-    }
-
     pub fn register_folder(&self, folder: &Path, session_projects: &BTreeSet<String>) -> Result<String> {
         if !folder.is_absolute() {
             return Err(at(folder, Errc::InvalidArgument, "choose an absolute project folder"));
@@ -148,12 +121,19 @@ impl FileSettingsStore {
         if !fs::metadata(&folder)?.is_dir() {
             return Err(at(&folder, Errc::InvalidArgument, "the project folder must be a directory"));
         }
-        let mut matches = self.matching_folders(&folder)?;
-        match matches.len() {
-            0 => {}
-            1 => return Ok(matches.pop().unwrap()),
-            _ => return Err(at(&folder, Errc::AlreadyExists, "this folder belongs to more than one project; choose a project by name")),
+        let mut found = None;
+        let mut ambiguous = false;
+        for name in self.names(false)? {
+            if let Some(existing) = self.load(&name)?.folder
+                && (existing == folder || omgui_exec::paths::canonicalize(&existing).is_ok_and(|path| path == folder))
+            {
+                ambiguous |= found.replace(name).is_some();
+            }
         }
+        if ambiguous {
+            return Err(at(&folder, Errc::AlreadyExists, "this folder belongs to more than one project; choose a project by name"));
+        }
+        if let Some(name) = found { return Ok(name); }
 
         let base = folder.file_name().and_then(|name| name.to_str()).map(str::trim)
             .filter(|name| !name.is_empty() && self.file(name, NOTES).file_name().unwrap().len() <= 230)
@@ -219,18 +199,12 @@ impl FileSettingsStore {
 
     pub(crate) fn remove(&self, [settings, notes]: [Option<PathBuf>; 2]) -> Result<()> {
         for path in [notes, settings].into_iter().flatten() {
-            remove_file(&path)?;
+            optional(&path, fs::remove_file(&path))?;
         }
         Ok(())
     }
 
-    pub(crate) fn load_notes(&self, project: &str) -> Result<Notes> {
-        let file = self.note_snapshot(project)?;
-        let text = file.text()?.to_owned();
-        Ok(Notes { text, file })
-    }
-
-    fn note_snapshot(&self, project: &str) -> Result<Snapshot> {
+    pub(crate) fn note_snapshot(&self, project: &str) -> Result<Snapshot> {
         let path = self.file(project, NOTES);
         Snapshot::load(&path).with_context(|| path.display())
     }
@@ -239,14 +213,14 @@ impl FileSettingsStore {
         Ok((self.load(project)?.notes_in_context, self.note_snapshot(project)?))
     }
 
-    pub fn save_note_checked(&self, project: &str, (was_shared, seen): (bool, Snapshot), text: &str, shared: bool) -> Result<Snapshot> {
-        if was_shared == shared && seen.text()? != text {
-            return self.save_notes(project, seen, text);
-        }
-
-        let path = self.file(project, NOTES);
-        if seen.path() != path {
+    pub fn save_note_checked(&self, project: &str, (was_shared, mut seen): (bool, Snapshot), text: &str, shared: bool) -> Result<Snapshot> {
+        let text_only = was_shared == shared && seen.text()? != text;
+        if seen.path() != self.file(project, NOTES) {
             return Err(at(seen.path(), Errc::InvalidArgument, format_args!("not the notes file of {project}")));
+        }
+        if text_only {
+            seen.save_checked(text.as_bytes())?;
+            return Ok(seen);
         }
         seen.ensure_current()?;
         if was_shared == shared { return Ok(seen); }
@@ -263,20 +237,11 @@ impl FileSettingsStore {
         else { fields.remove("ideas_in_context"); }
         let bytes = serde_json::to_vec_pretty(&json).with_context(|| path.display())?;
         if !shared { settings_file.save_checked(&bytes)?; }
-        let file = if seen.text()? == text { seen } else { self.save_notes(project, seen, text)? };
+        if seen.text()? != text { seen.save_checked(text.as_bytes())?; }
         if shared {
-            file.ensure_current()?;
+            seen.ensure_current()?;
             settings_file.save_checked(&bytes)?;
         }
-        Ok(file)
-    }
-
-    pub(crate) fn save_notes(&self, project: &str, mut seen: Snapshot, text: &str) -> Result<Snapshot> {
-        let path = self.file(project, NOTES);
-        if seen.path() != path {
-            return Err(at(seen.path(), Errc::InvalidArgument, format_args!("not the notes file of {project}")));
-        }
-        seen.save_checked(text.as_bytes())?;
         Ok(seen)
     }
 }

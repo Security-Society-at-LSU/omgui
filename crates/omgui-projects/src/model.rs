@@ -1,5 +1,4 @@
 use omgui_core_api::NodeId;
-use omgui_fs::Snapshot;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -72,9 +71,6 @@ pub struct SessionRow {
     pub digest_summary: Option<String>,
     pub digest_decisions: Vec<String>,
 }
-
-#[derive(Clone, Debug)]
-pub struct Notes { pub text: String, pub file: Snapshot }
 
 #[derive(Clone, Debug)]
 pub struct ProjectOverview {

@@ -345,19 +345,21 @@ async fn projects_are_listed_created_moved_and_deleted_with_their_folders_links_
     let sessions = LiveSessions::new(env.library.clone());
     let settings = FileSettingsStore::in_data_dir(env._dir.path());
     let context = || project_context(&sessions, &settings, "docs", None, "").unwrap();
-    let seen = svc.load_notes("docs").unwrap().1.unwrap().file;
+    let seen = settings.load_note_snapshot("docs").unwrap();
+    assert_eq!(settings.save_note_checked("other", seen.clone(), "x", false).unwrap_err().code, Errc::InvalidArgument);
     let stale_settings = svc.overview("docs").unwrap().settings;
-    let saved = svc.save_notes("docs", None, Some(("- try iroh relays\r\n".into(), seen.clone()))).unwrap().unwrap().file;
+    let text = "- try iroh relays\r\n";
+    let saved = settings.save_note_checked("docs", seen.clone(), text, false).unwrap();
     assert!(!context().unwrap_or_default().contains("iroh"));
-    svc.save_notes("docs", Some(true), None).unwrap();
+    let shared = settings.save_note_checked("docs", (false, saved), text, true).unwrap();
     svc.save_settings("docs", ProjectSettings { instructions: "Use rustls.".into(), ..stale_settings }).unwrap();
     assert!(context().unwrap().contains("## Project notes\n\nThe user's own notes for this project.\n\n- try iroh relays\n"));
-    assert_eq!(svc.save_notes("docs", None, Some(("stale".into(), seen))).unwrap_err().code, Errc::Conflict);
+    assert_eq!(settings.save_note_checked("docs", seen, "stale", false).unwrap_err().code, Errc::Conflict);
     let notes = env._dir.path().join("projects/docs.ideas.md");
     assert_eq!(std::fs::read(&notes).unwrap(), b"- try iroh relays\r\n");
     std::fs::write(&notes, [0xff, 0xfe]).unwrap();
-    assert_eq!(svc.save_notes("docs", None, Some(("x".into(), saved))).unwrap_err().code, Errc::Conflict);
-    assert!(svc.load_notes("docs").unwrap().1.is_err_and(|e| e.contains("docs.ideas.md")));
+    assert_eq!(settings.save_note_checked("docs", (true, shared), "x", true).unwrap_err().code, Errc::Conflict);
+    assert!(settings.load_note_snapshot("docs").unwrap().1.text().is_err_and(|e| e.to_string().contains("docs.ideas.md")));
     assert_eq!(svc.overview("docs").unwrap().sessions.len(), 1);
     assert!(context().unwrap().contains("Use rustls."), "unreadable notes are left out");
 }
@@ -412,10 +414,10 @@ async fn native_sessions_ignore_copied_journals_without_a_project() {
 
     let sessions = LiveSessions::new(env.library.clone());
     for _ in 0..2 {
-        assert_eq!(sessions.native_sessions("omp").await.unwrap()["imported"], "z");
+        assert_eq!(sessions.library.native_sessions("omp").unwrap()["imported"], "z");
     }
     env.library.delete("z").unwrap();
-    assert!(sessions.native_sessions("omp").await.unwrap().is_empty());
+    assert!(sessions.library.native_sessions("omp").unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -427,7 +429,7 @@ async fn warm_project_queries_follow_live_and_closing_edits_without_turn_end() {
     env.library.close("s").unwrap();
     assert!(env.service.projects().unwrap().is_empty());
     let sessions = LiveSessions::new(env.library.clone());
-    assert_eq!(sessions.native_sessions("omp").await.unwrap()["imported"], "s");
+    assert_eq!(sessions.library.native_sessions("omp").unwrap()["imported"], "s");
 
     let writer = env.library.open("s").unwrap().writer;
     writer.commit(Draft::set(root, attr::PROJECT, "one")).unwrap();
@@ -466,8 +468,8 @@ async fn rename_preserves_project_files_and_live_and_closed_sessions() {
     };
     svc.create(from, &settings).unwrap();
     let note = "- original note\r\n";
-    let seen = svc.load_notes(from).unwrap().1.unwrap().file;
-    svc.save_notes(from, None, Some((note.into(), seen))).unwrap();
+    let store = FileSettingsStore::in_data_dir(env._dir.path());
+    store.save_note_checked(from, store.load_note_snapshot(from).unwrap(), note, true).unwrap();
 
     let cwd = folder.to_str().unwrap();
     let live = open(&env, "live", Some(from), cwd, 10);
@@ -482,9 +484,10 @@ async fn rename_preserves_project_files_and_live_and_closed_sessions() {
     assert_eq!(overview.settings, settings);
     assert_eq!(overview.cwd.as_deref(), Some(cwd));
     assert_eq!(overview.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["closed", "live"]);
-    let (_shared, saved) = svc.load_notes(to).unwrap();
-    assert_eq!(saved.unwrap().file.contents(), Some(note.as_bytes()));
-    assert_eq!(svc.load_notes(from).unwrap().1.unwrap().file.contents(), None);
+    let (shared, saved) = store.load_note_snapshot(to).unwrap();
+    assert!(shared);
+    assert_eq!(saved.contents(), Some(note.as_bytes()));
+    assert_eq!(store.note_snapshot(from).unwrap().contents(), None);
     assert!(svc.projects().unwrap().iter().all(|p| p.name != from));
     assert_eq!(std::fs::read_to_string(folder.join("guide.md")).unwrap(), "guide");
 
@@ -541,13 +544,13 @@ async fn rename_restores_settings_when_destination_notes_appear_during_rename() 
     let svc = &env.service;
     let settings = ProjectSettings { instructions: "keep me".into(), ..Default::default() };
     svc.create("old", &settings).unwrap();
-    let seen = svc.load_notes("old").unwrap().1.unwrap().file;
-    svc.save_notes("old", None, Some(("old notes".into(), seen))).unwrap();
-    let plan = FileSettingsStore::new(&dir).plan_rename("old", "new", false).unwrap();
+    let store = FileSettingsStore::new(&dir);
+    store.save_note_checked("old", store.load_note_snapshot("old").unwrap(), "old notes", false).unwrap();
+    let plan = store.plan_rename("old", "new", false).unwrap();
     std::fs::write(dir.join("new.ideas.md"), "new notes").unwrap();
     assert_eq!(plan.apply().unwrap_err().code, Errc::AlreadyExists);
     assert_eq!(svc.overview("old").unwrap().settings, settings);
-    assert_eq!(svc.load_notes("old").unwrap().1.unwrap().text, "old notes");
-    assert_eq!(svc.load_notes("new").unwrap().1.unwrap().text, "new notes");
+    assert_eq!(store.note_snapshot("old").unwrap().text().unwrap(), "old notes");
+    assert_eq!(store.note_snapshot("new").unwrap().text().unwrap(), "new notes");
     assert!(!dir.join("new.json").exists());
 }

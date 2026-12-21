@@ -12,4 +12,6 @@ fn project_extension_overrides_round_trip_without_core_interpreting_them() {
     let settings = store.load(project).unwrap();
     store.save(project, &settings).unwrap();
     assert_eq!(store.load(project).unwrap().jam["digest_items"], 3);
+    store.save_note_checked(project, store.load_note_snapshot(project).unwrap(), "notes", true).unwrap();
+    assert_eq!(store.load(project).unwrap().jam, settings.jam);
 }

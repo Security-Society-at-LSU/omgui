@@ -1,14 +1,13 @@
 use crate::Summarizers;
 use crate::digest::{RebuildOutcome, digest_node, spawn_rebuilds};
-use crate::sessions::{LiveSessions, blocking, is_excluded, not_found, session_project};
+use crate::sessions::{LiveSessions, is_excluded, not_found, session_project};
 use crate::settings::FileSettingsStore;
 use omgui_tools_api::ToolSpec;
 use omgui_core_api::{Dom, Draft, ElementKind, attr};
-use crate::model::{Notes, ProjectOverview, ProjectSettings, SessionRow};
+use crate::model::{ProjectOverview, ProjectSettings, SessionRow};
 use omgui_core_api::projects::ProjectMember;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Context, Errc, Result, fail};
-use omgui_fs::Snapshot;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
@@ -127,10 +126,6 @@ impl ProjectService {
     pub fn start(sessions: LiveSessions, settings: FileSettingsStore, summarizers: Summarizers) -> (Self, mpsc::UnboundedReceiver<RebuildOutcome>) {
         let (rebuild, outcomes) = spawn_rebuilds(sessions.clone(), settings.clone(), summarizers, DEBOUNCE);
         (Self { sessions, settings, settings_write: Arc::default(), rebuild: Some(rebuild), manage_links: true }, outcomes)
-    }
-
-    pub async fn run<T: Send + 'static>(&self, work: impl FnOnce(&Self) -> Result<T> + Send + 'static) -> Result<T> {
-        blocking(self.clone(), work).await
     }
 
     pub fn notify(&self, session: &str) -> bool {
@@ -293,27 +288,12 @@ impl ProjectService {
         Ok(ProjectOverview { name: project.to_owned(), cwd, settings, sessions })
     }
 
-    pub fn load_notes(&self, project: &str) -> Result<(bool, std::result::Result<Notes, String>)> {
-        let shared = self.settings.load(project)?.notes_in_context;
-        Ok((shared, self.settings.load_notes(project).map_err(|e| e.to_string())))
-    }
-
     pub fn save_settings(&self, project: &str, mut settings: ProjectSettings) -> Result<ProjectSettings> {
         let _write = self.settings_write.locked();
         let current = self.settings.load(project)?;
         (settings.folder, settings.notes_in_context) = (current.folder, current.notes_in_context);
         self.settings.save(project, &settings)?;
         Ok(settings)
-    }
-
-    pub fn save_notes(&self, project: &str, shared: Option<bool>, notes: Option<(String, Snapshot)>) -> Result<Option<Notes>> {
-        let _write = self.settings_write.locked();
-        if let Some(shared) = shared {
-            let mut settings = self.settings.load(project)?;
-            settings.notes_in_context = shared;
-            self.settings.save(project, &settings)?;
-        }
-        notes.map(|(text, seen)| self.settings.save_notes(project, seen, &text).map(|file| Notes { text, file })).transpose()
     }
 
     pub fn set_excluded(&self, session: &str, excluded: bool) -> Result<bool> {

@@ -53,10 +53,6 @@ impl HostRegistry {
         }).collect();
     }
 
-    pub fn get(&self, name: &str) -> Option<Host> {
-        self.0.read_ok().get(name).map(|host| (**host).clone())
-    }
-
     pub fn contains(&self, name: &str) -> bool {
         self.0.read_ok().contains_key(name)
     }

@@ -8,7 +8,6 @@ publish.workspace = true
 [dependencies]
 omgui-workload.workspace = true
 omgui-tools-api.workspace = true
-omgui-account-api.workspace = true
 omgui-tools.workspace = true
 omgui-exec = { workspace = true, features = ["paths", "process"] }
 omgui-id.workspace = true
@@ -30,6 +29,7 @@ schemars = "1"
 scopeguard = "1"
 
 [dev-dependencies]
+omgui-account-api.workspace = true
 omgui-trust = { path = "../omgui-trust" }
 omgui-mcp = { path = "../omgui-mcp" }
 tempfile.workspace = true

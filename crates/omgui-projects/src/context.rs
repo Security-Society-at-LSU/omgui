@@ -107,9 +107,10 @@ pub(crate) fn rank_and_pack<'a>(candidates: &'a [Candidate], query: &str, now: i
 
 pub fn project_context(sessions: &LiveSessions, store: &FileSettingsStore, project: &str, session: Option<&str>, query: &str) -> Result<Option<String>> {
     let settings = store.load(project)?;
-    let notes = settings.notes_in_context.then(|| store.load_notes(project)).and_then(|notes| {
-        notes.inspect_err(|error| tracing::warn!(project, %error, "leaving unreadable notes out of the project context"))
-            .ok().map(|notes| notes.text).filter(|text| !text.trim().is_empty())
+    let notes = settings.notes_in_context.then(|| store.note_snapshot(project)).and_then(|notes| {
+        notes.and_then(|file| file.text().map(str::to_owned))
+            .inspect_err(|error| tracing::warn!(project, %error, "leaving unreadable notes out of the project context"))
+            .ok().filter(|text| !text.trim().is_empty())
     });
     let notes = if notes.is_some() && !store.load(project)?.notes_in_context { None } else { notes };
     let mut candidates = Vec::new();

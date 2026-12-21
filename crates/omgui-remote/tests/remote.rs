@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 use omgui_account_api::McpTransport;
 use omgui_settings_api::RemoteHost;
-use omgui_remote::{Action, Approval, Host, OpenSshCli, Outcome, REMOTE_BASH, REMOTE_FILE, RemoteHttp, import_aliases, load};
+use omgui_tools_api::{CallCtx, mcp::{McpServer, Route}};
+use omgui_remote::{Action, Approval, Host, OpenSshCli, Outcome, REMOTE_BASH, REMOTE_FILE, SERVER_NAME, import_aliases, load};
 use serde_json::{Value, json};
 use support::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -185,11 +186,15 @@ async fn status(url: &str, authorization: &str) -> u16 {
 #[tokio::test]
 async fn http_serves_a_session_only_while_its_token_is_valid() {
     let rig = Rig::new(open(), Setup::default()).await;
-    let http = RemoteHttp::start(rig.tools.clone(), omgui_mcp::HttpServer).await.unwrap();
-    let McpTransport::Http { url, headers } = http.session_spec("claude-session").transport else { panic!("an HTTP spec") };
+    let instructions = "Work on SSH hosts that do not run the app. Host names come from the user's Remote hosts list.";
+    let route = Route { path: "mcp", name: SERVER_NAME.into(), instructions: Some(instructions), tools: rig.tools.clone(), resources: None };
+    let http = omgui_mcp::HttpServer.start(vec![route]).await.unwrap();
+    let session = "claude-session";
+    let token = http.token(CallCtx { session_id: session.into(), ..Default::default() });
+    let McpTransport::Http { url, headers } = http.spec(SERVER_NAME, "mcp", &token).transport else { panic!("an HTTP spec") };
     let token = &headers["Authorization"];
     assert_ne!(status(&url, token).await, 401);
-    http.forget("claude-session");
+    http.forget(session);
     assert_eq!((status(&url, token).await, status(&url, "Bearer nope").await), (401, 401));
 }
 

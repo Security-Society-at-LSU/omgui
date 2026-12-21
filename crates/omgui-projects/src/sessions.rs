@@ -1,7 +1,6 @@
 use omgui_core_api::{Dom, attr};
 use omgui_core_api::projects::ProjectSessions;
 use omgui_util_api::error::{Errc, Error, Result};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(crate) fn session_project(dom: &Dom) -> Option<&str> {
@@ -28,10 +27,6 @@ pub struct LiveSessions {
 impl LiveSessions {
     pub fn new(library: Arc<impl ProjectSessions + 'static>) -> Self {
         Self { library }
-    }
-
-    pub async fn native_sessions(&self, harness: &'static str) -> Result<HashMap<String, String>> {
-        blocking(self.clone(), move |s| s.library.native_sessions(harness)).await
     }
 
     pub(crate) fn load(&self, session: &str) -> Result<Option<Arc<Dom>>> {
