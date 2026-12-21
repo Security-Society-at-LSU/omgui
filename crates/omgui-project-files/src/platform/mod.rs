@@ -4,16 +4,15 @@ use crate::{UNAVAILABLE, valid_path, valid_search_query};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(windows)]
-mod windows;
+#[cfg(any(target_os = "linux", windows))]
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
+mod native;
+#[cfg(any(target_os = "linux", windows))]
+pub use native::Root;
+
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(target_os = "linux")]
-pub use linux::Root;
-#[cfg(windows)]
-pub use windows::Root;
 #[cfg(target_os = "macos")]
 use macos::Root;
 
@@ -33,30 +32,24 @@ fn require(valid: bool, error: std::io::ErrorKind) -> std::io::Result<()> {
     valid.then_some(()).ok_or_else(|| error.into())
 }
 
-pub fn inspect(root: &Path, segments: &[String], read: bool) -> Option<String> {
-    valid_path(segments, read).then(|| {
+macro_rules! query {
+    ($root:ident, $op:ident($($arg:ident),+), $request:ident, $reply:ident) => {{
         #[cfg(any(target_os = "linux", windows))]
-        let result = Root::open(root).ok().map(|root| operations::inspect_root(&root, segments, read));
+        let result = Root::open($root).ok().map(|root| operations::$op(&root, $($arg),+));
         #[cfg(target_os = "macos")]
-        let result = helper::ask::<crate::ProjectFiles>(&helper::Request::Inspect {
-            root: root.to_owned(), segments: segments.to_vec(), read,
+        let result = helper::ask::<crate::$reply>(&helper::Request::$request {
+            root: $root.to_owned(), $($arg: $arg.to_owned()),+
         });
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let result = None;
         result.unwrap_or_else(|| UNAVAILABLE.to_owned())
-    })
+    }};
+}
+
+pub fn inspect(root: &Path, segments: &[String], read: bool) -> Option<String> {
+    valid_path(segments, read).then(|| query!(root, inspect_root(segments, read), Inspect, ProjectFiles))
 }
 
 pub fn search(root: &Path, query: &str) -> Option<String> {
-    valid_search_query(query).then(|| {
-        #[cfg(any(target_os = "linux", windows))]
-        let result = Root::open(root).ok().map(|root| operations::search_root(&root, query));
-        #[cfg(target_os = "macos")]
-        let result = helper::ask::<crate::SearchResult>(&helper::Request::Search {
-            root: root.to_owned(), query: query.to_owned(),
-        });
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        let result = None;
-        result.unwrap_or_else(|| UNAVAILABLE.to_owned())
-    })
+    valid_search_query(query).then(|| query!(root, search_root(query), Search, SearchResult))
 }

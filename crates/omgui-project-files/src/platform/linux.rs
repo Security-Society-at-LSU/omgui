@@ -31,7 +31,7 @@ impl Root {
     pub fn file(&self, segments: &[String]) -> io::Result<File> {
         let file = self.open_relative(segments, OFlags::PATH)?;
         let stat = fstat(&file)?;
-        require(FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile, InvalidInput)?;
+        require(FileType::from_raw_mode(stat.st_mode).is_file(), InvalidInput)?;
         let proc = open("/proc/self/fd", DIRECTORY, Mode::empty())?;
         require(fstatfs(&proc)?.f_type == PROC_SUPER_MAGIC, Unsupported)?;
         let readable = openat(&proc, file.as_raw_fd().to_string(), OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,

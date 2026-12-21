@@ -2,14 +2,10 @@ use super::{ManagedChild, take_output};
 use crate::{proc::{self, ExitCause, Piped}, rpc::RpcError};
 use omgui_exec::exec::{StderrTail, retry_busy};
 use std::{io, process::ExitStatus};
-#[cfg(not(windows))]
-use tokio::process::Child;
 
 #[cfg(target_os = "linux")]
 #[path = "oomd_linux.rs"]
 mod oomd;
-
-const STDERR_LINES: usize = 64;
 
 pub fn spawn_filtered(mut cmd: omgui_workload::Tracked, keep_stderr: impl FnMut(&[u8]) -> bool + Send + 'static) -> Result<Piped, RpcError> {
     #[cfg(unix)]
@@ -41,13 +37,13 @@ pub fn spawn_filtered(mut cmd: omgui_workload::Tracked, keep_stderr: impl FnMut(
     let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
         return Err(RpcError::Protocol("child pipes were not created".to_owned()));
     };
-    Ok(Piped { child, stdin, stdout, stderr: StderrTail::spawn_filtered(stderr, STDERR_LINES, keep_stderr) })
+    Ok(Piped { child, stdin, stdout, stderr: StderrTail::spawn_filtered(stderr, 64, keep_stderr) })
 }
 
 pub struct RpcChild {
     inner: ManagedChild,
     #[cfg(unix)]
-    guardian: Child,
+    guardian: ManagedChild,
     stop: Option<ExitCause>,
     #[cfg(target_os = "linux")]
     workload: Option<oomd::Workload>,
@@ -58,7 +54,7 @@ impl RpcChild {
     fn leader(&mut self) -> &mut dyn process_wrap::tokio::ChildWrapper { self.inner.inner_mut() }
 
     #[cfg(not(windows))]
-    fn leader(&mut self) -> &mut Child { &mut self.inner }
+    fn leader(&mut self) -> &mut ManagedChild { &mut self.inner }
 
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         let status = self.leader().wait().await;
@@ -88,21 +84,20 @@ impl RpcChild {
     }
 
     pub(crate) async fn cause(self, status: Option<ExitStatus>, closing: bool) -> ExitCause {
-        if self.stop == Some(ExitCause::AppShutdown) { return ExitCause::AppShutdown; }
         #[cfg(unix)]
-        if status.and_then(|s| std::os::unix::process::ExitStatusExt::signal(&s)) == Some(libc::SIGKILL) {
+        if status.as_ref().and_then(std::os::unix::process::ExitStatusExt::signal) == Some(libc::SIGKILL) {
             #[cfg(target_os = "linux")]
             if let Some(workload) = self.workload {
                 return workload.cause(self.stop).await;
             }
             return self.stop.unwrap_or(ExitCause::UnknownKill);
         }
-        self.stop.unwrap_or_else(|| if closing && status.is_some() { ExitCause::AppShutdown } else { ExitCause::Other })
+        self.stop.unwrap_or(if closing && status.is_some() { ExitCause::AppShutdown } else { ExitCause::Other })
     }
 }
 
 #[cfg(unix)]
-fn group_guardian(child: &mut tokio::process::Command) -> io::Result<Child> {
+fn group_guardian(child: &mut tokio::process::Command) -> io::Result<ManagedChild> {
     use std::process::Stdio;
     let mut command = tokio::process::Command::new("/bin/sh");
     command.args(["-c", "read -r owner; kill -KILL 0"])

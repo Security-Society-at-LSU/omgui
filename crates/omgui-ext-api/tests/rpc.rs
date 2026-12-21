@@ -65,3 +65,11 @@ fn program_admission_requires_exec_permission() {
         assert_eq!(call.capability(), capability);
     }
 }
+
+#[test]
+fn malformed_extension_requests_retire_the_worker() {
+    let mut transport = InProcess::new(Box::new(Echo)).unwrap();
+    assert!(transport.request(Value::Null, &mut Colors).is_err());
+    let valid = json!({"jsonrpc":"2.0","id":7,"method":"activate","params":{}});
+    assert!(transport.request(valid, &mut Colors).is_err());
+}

@@ -40,11 +40,13 @@ async fn write_frame(mut w: MutexGuard<'_, BoxWriter>, frame: &Value) -> Result<
     w.flush().await.map_err(Into::into)
 }
 
+type Pending = HashMap<u64, oneshot::Sender<Result<Value>>>;
+
 struct ClientInner {
     endpoint: String,
     write: AsyncMutex<BoxWriter>,
     next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>,
+    pending: Mutex<Option<Pending>>,
     events: broadcast::Sender<Event>,
     handlers: RwLock<HashMap<String, Handler>>,
     pubkey: NodeKey,
@@ -83,7 +85,7 @@ fn handle_frame(client: Arc<ClientInner>, mut frame: Value) {
             };
             let _ = write_frame(client.write.lock().await, &reply).await;
         });
-    } else if let Some(tx) = frame["id"].as_u64().and_then(|id| client.pending.locked().remove(&id)) {
+    } else if let Some(tx) = frame["id"].as_u64().and_then(|id| client.pending.locked().as_mut()?.remove(&id)) {
         let _ = tx.send(match frame.get("error") {
             Some(e) => fail(
                 serde_json::from_value(json!(e["code"].as_str())).unwrap_or(Errc::Internal),
@@ -153,7 +155,7 @@ impl NetdClient {
             endpoint,
             write: AsyncMutex::new(write),
             next_id: AtomicU64::new(1),
-            pending: Mutex::default(),
+            pending: Mutex::new(Some(Pending::new())),
             events: broadcast::Sender::new(EVENT_CAPACITY),
             handlers: RwLock::default(),
             pubkey: signer.public_key(),
@@ -179,7 +181,7 @@ impl NetdClient {
                 handle_frame(inner, frame);
             }
             if let Some(inner) = weak.upgrade() {
-                let _pending = std::mem::take(&mut *inner.pending.locked());
+                let _pending = inner.pending.locked().take();
             }
         });
         Ok(client)
@@ -188,11 +190,12 @@ impl NetdClient {
     pub async fn call<Req: Serialize + ?Sized, Resp: DeserializeOwned>(&self, method: &str, params: &Req) -> Result<Resp> {
         let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.0.pending.locked().insert(id, tx);
-        let pending = scopeguard::guard(id, |id| { self.0.pending.locked().remove(&id); });
+        let closed = || err(Errc::Closed, "control channel closed");
+        self.0.pending.locked().as_mut().ok_or_else(closed)?.insert(id, tx);
+        let pending = scopeguard::guard(id, |id| { self.0.pending.locked().as_mut().and_then(|p| p.remove(&id)); });
         write_frame(self.0.write.lock().await, &json!({"id": id, "method": method, "params": params})).await
             .with_context(|| format!("calling {method}"))?;
-        let response = rx.await.map_err(|_| err(Errc::Closed, "control channel closed"))?;
+        let response = rx.await.map_err(|_| closed())?;
         scopeguard::ScopeGuard::into_inner(pending);
         serde_json::from_value(response?).map_err(|e| err(Errc::Parse, format!("decoding {method} result: {e}")))
     }

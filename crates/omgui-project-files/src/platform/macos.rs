@@ -8,6 +8,7 @@ use super::{require, unix::relative_path};
 use crate::valid_path;
 
 const NO_LINKS: OFlags = OFlags::NOFOLLOW_ANY.union(OFlags::CLOEXEC);
+const DIRECTORY: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(NO_LINKS);
 const MAX_LOOKUP_BYTES: usize = 1023;
 
 pub(crate) struct Root {
@@ -18,7 +19,7 @@ pub(crate) struct Root {
 impl Root {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
         require(path.is_absolute(), InvalidInput)?;
-        let fd = open(path, OFlags::RDONLY | OFlags::DIRECTORY | NO_LINKS, Mode::empty())?;
+        let fd = open(path, DIRECTORY, Mode::empty())?;
         let fs_type = fstatfs(&fd)?.f_fstypename;
         require(!fs_type.map(|byte| byte as u8).starts_with(b"devfs\0"), Unsupported)?;
         let stat = fstat(&fd)?;
@@ -30,17 +31,17 @@ impl Root {
     }
 
     pub(super) fn directory(&self, segments: &[String]) -> io::Result<OwnedFd> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | NO_LINKS;
+        let open_dir = |fd: &OwnedFd, path: &str| openat(fd, path, DIRECTORY, Mode::empty());
         let path = relative_path(segments)?;
         let mut rest = path.as_str();
         let mut parent = None;
         while rest.len() > MAX_LOOKUP_BYTES {
             let end = rest.as_bytes()[..=MAX_LOOKUP_BYTES].iter()
                 .rposition(|&c| c == b'/').ok_or(InvalidInput)?;
-            parent = Some(openat(parent.as_ref().unwrap_or(&self.fd), &rest[..end], flags, Mode::empty())?);
+            parent = Some(open_dir(parent.as_ref().unwrap_or(&self.fd), &rest[..end])?);
             rest = &rest[end + 1..];
         }
-        let dir = openat(parent.as_ref().unwrap_or(&self.fd), rest, flags, Mode::empty())?;
+        let dir = open_dir(parent.as_ref().unwrap_or(&self.fd), rest)?;
         require(fstat(&dir)?.st_dev == self.id.0, CrossesDevices)?;
         self.check_inside(&dir, segments.len())?;
         Ok(dir)
@@ -53,16 +54,15 @@ impl Root {
     }
 
     pub(crate) fn file(&self, segments: &[String]) -> io::Result<File> {
-        let (name, parents) = segments.split_last().filter(|_| valid_path(segments, true))
-            .ok_or(InvalidInput)?;
+        require(valid_path(segments, true), InvalidInput)?;
+        let (name, parents) = segments.split_last().ok_or(InvalidInput)?;
         let parent = self.directory(parents)?;
         let expected = statat(&parent, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
-        require(FileType::from_raw_mode(expected.st_mode) == FileType::RegularFile, InvalidInput)?;
-        require(expected.st_dev == self.id.0, InvalidInput)?;
-        let file = openat(&parent, name.as_str(), OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | NO_LINKS,
-            Mode::empty())?;
+        require(expected.st_dev == self.id.0 && FileType::from_raw_mode(expected.st_mode).is_file(), InvalidInput)?;
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | NO_LINKS;
+        let file = openat(&parent, name.as_str(), flags, Mode::empty())?;
         let opened = fstat(&file)?;
-        require(FileType::from_raw_mode(opened.st_mode) == FileType::RegularFile, InvalidData)?;
+        require(FileType::from_raw_mode(opened.st_mode).is_file(), InvalidData)?;
         require((opened.st_dev, opened.st_ino) == (expected.st_dev, expected.st_ino), InvalidData)?;
         self.check_inside(&parent, parents.len())?;
         Ok(File::from(file))
