@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use omgui_exec::paths::confine;
 use serde_json::{Value, json};
 use url::Url;
 
-use super::{Id, notification};
+use super::{Id, Peer, notification};
 
 type Digest = u64;
 
@@ -45,6 +45,7 @@ impl Document {
 pub(super) struct Documents {
     root: PathBuf,
     open: HashMap<PathBuf, Document>,
+    diagnostics: VecDeque<(Option<i64>, Value)>,
     version: i64,
 }
 
@@ -109,7 +110,7 @@ async fn disk(root: &Path, file: &Path) -> Option<Option<String>> {
 }
 
 impl Documents {
-    pub(super) fn new(root: PathBuf) -> Self { Self { root, open: HashMap::new(), version: 0 } }
+    pub(super) fn new(root: PathBuf) -> Self { Self { root, ..Self::default() } }
 
     pub(super) fn dirty(&self) -> bool { self.open.values().any(|doc| doc.author.is_some()) }
 
@@ -275,23 +276,45 @@ impl Documents {
         Ok(())
     }
 
-    pub(super) fn version(&self, uri: &Value) -> Option<i64> {
+    pub(super) async fn publish(&mut self, peers: &mut VecDeque<Peer>, message: Value) {
+        const RECENT: usize = 32;
+        let params = &message["params"];
+        let generation = self.version(&params["uri"]);
+        if params["version"].as_i64().is_some_and(|v| generation != Some(v)) || !self.scoped(params).await { return; }
+        for peer in peers.iter_mut().filter(|p| p.ready) {
+            self.send_diagnostic(peer, &message);
+        }
+        if !self.dirty() {
+            self.diagnostics.retain(|(_, old)| old["params"]["uri"] != params["uri"]);
+            if self.diagnostics.len() == RECENT { self.diagnostics.pop_front(); }
+            self.diagnostics.push_back((generation, message));
+        }
+    }
+
+    pub(super) fn replay(&self, peer: &mut Peer, uri: Option<&Value>) {
+        for (generation, message) in &self.diagnostics {
+            let target = &message["params"]["uri"];
+            if uri.is_none_or(|uri| uri == target) && *generation == self.version(target) {
+                self.send_diagnostic(peer, message);
+            }
+        }
+    }
+
+    fn version(&self, uri: &Value) -> Option<i64> {
         self.open.get(&path(uri.as_str()?)?).map(|doc| doc.version)
     }
 
-    pub(super) fn diagnostic(&self, peer: Id, message: &Value) -> Option<Value> {
-        if !self.visible(peer) { return None; }
+    fn send_diagnostic(&self, peer: &mut Peer, message: &Value) {
+        if !self.visible(peer.id) { return; }
         let params = &message["params"];
         let version = params.get("version").filter(|v| v.is_number());
-        let mapped_version = self.map_version(peer, params["uri"].as_str()?, version)?;
-        let mut mapped = message.clone();
-        if version.is_some() {
-            mapped["params"]["version"] = Value::from(mapped_version);
-        }
-        Some(mapped)
+        let Some(mapped) = params["uri"].as_str().and_then(|uri| self.map_version(peer.id, uri, version)) else { return };
+        let mut message = message.clone();
+        if version.is_some() { message["params"]["version"] = Value::from(mapped); }
+        peer.send(message);
     }
 
-    pub(super) fn edits(&self, peer: Id, value: &mut Value) -> Option<()> {
+    fn edits(&self, peer: Id, value: &mut Value) -> Option<()> {
         match value {
             Value::Array(values) => for value in values { self.edits(peer, value)?; },
             Value::Object(map) => {

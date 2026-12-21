@@ -23,9 +23,6 @@ bytes.workspace = true
 futures.workspace = true
 http = "1"
 omgui-core-api.workspace = true
-http-body-util = "0.1"
-hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
 process-wrap = { version = "10", default-features = false, features = ["tokio1", "process-group"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rmcp = { version = "3.11", default-features = false, features = [

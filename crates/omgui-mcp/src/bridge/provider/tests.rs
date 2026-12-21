@@ -1,7 +1,14 @@
 use super::*;
 
-#[test]
-fn only_a_marked_user_message_of_an_agent_request_gets_its_tool_call() {
+#[tokio::test]
+async fn only_a_marked_user_message_of_an_agent_request_gets_its_tool_call() {
+    let provider = ScriptedProvider::start("test").await.unwrap();
+    let client = reqwest::Client::builder().tls_backend_preconfigured(omgui_tls::client_config().unwrap()).no_proxy().build().unwrap();
+    let url = format!("{}/chat/completions", provider.base_url());
+    assert_eq!(client.get(&url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(client.get(&url).bearer_auth("test").send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    let post = || client.post(&url).bearer_auth("test");
+    assert_eq!(post().body("bad").send().await.unwrap().status(), StatusCode::BAD_REQUEST);
     let args: Map<String, Value> = [("input".to_owned(), json!("[a.txt#B6C1]\n+BETA\n"))].into_iter().collect();
     let marked = json!([{"type": "text", "text": "<system-reminder/>"}, {"type": "text", "text": call_prompt("c7", "edit", args.clone())}]);
     let tools = json!([{"type": "function", "function": {"name": "edit"}}]);
@@ -15,7 +22,11 @@ fn only_a_marked_user_message_of_an_agent_request_gets_its_tool_call() {
         if !tools.is_null() {
             request["tools"] = tools;
         }
-        let stream = completion(&serde_json::to_vec(&request).unwrap()).unwrap();
+        let response = post().body(serde_json::to_vec(&request).unwrap()).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "text/event-stream");
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-cache");
+        let stream = response.bytes().await.unwrap();
         let text = std::str::from_utf8(&stream).unwrap();
         assert!(text.ends_with("data: [DONE]\n\n"));
         let events: Vec<Value> = text.split("\n\n").filter_map(|e| serde_json::from_str(e.strip_prefix("data: ")?).ok()).collect();

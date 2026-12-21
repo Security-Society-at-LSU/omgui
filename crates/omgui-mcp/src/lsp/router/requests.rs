@@ -42,7 +42,7 @@ fn declined(id: Value) -> Value {
 
 impl State {
     pub(super) async fn client(&mut self, peer: Id, mut message: Value) {
-        let client = self.peer(peer);
+        let client = self.peers.iter_mut().find(|p| p.id == peer).unwrap();
         if message["jsonrpc"] != "2.0" || message.get("id").is_some_and(|id| !valid_id(id)) {
             client.failed = true;
             return;
@@ -89,22 +89,15 @@ impl State {
                 }
             }
             "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didSave" | "textDocument/didClose" => {
-                let cached = matches!(method, "textDocument/didOpen" | "textDocument/didChange")
-                    .then(|| self.replay.diagnostic(&params["textDocument"]["uri"]))
-                    .flatten();
+                let replay = matches!(method, "textDocument/didOpen" | "textDocument/didChange")
+                    .then(|| params["textDocument"]["uri"].clone());
                 if self.documents.sync(peer, message, &mut self.upstream).await.is_none() {
-                    self.peer(peer).failed = true;
-                } else if let Some((generation, cached)) = cached
-                    && *generation == self.documents.version(&cached["params"]["uri"])
-                    && let Some(mapped) = self.documents.diagnostic(peer, cached)
-                {
-                    self.peer(peer).send(mapped);
+                    client.failed = true;
+                } else if let Some(uri) = replay {
+                    self.documents.replay(client, Some(&uri));
                 }
                 if self.documents.dirty() {
-                    let blocked: Vec<_> = self.pending.iter().filter_map(|(&wire, request)| {
-                        (!self.documents.visible(request.peer)).then_some(wire)
-                    }).collect();
-                    for wire in blocked { self.cancel(wire, true); }
+                    self.cancel_matching(|state, owner| !state.documents.visible(owner), true);
                 }
             }
             "workspace/didChangeWatchedFiles" | "workspace/didRenameFiles" | "workspace/didCreateFiles" | "workspace/didDeleteFiles"
@@ -174,9 +167,13 @@ impl State {
         if reply { self.peer(request.peer).send(error(request.original, -32800, "Request cancelled")); }
     }
 
+    fn cancel_matching(&mut self, matches: impl Fn(&Self, Id) -> bool, reply: bool) {
+        let ids: Vec<_> = self.pending.iter().filter_map(|(&wire, request)| matches(self, request.peer).then_some(wire)).collect();
+        for wire in ids { self.cancel(wire, reply); }
+    }
+
     pub(super) fn cancel_all(&mut self, peer: Id) {
-        let ids: Vec<_> = self.pending.iter().filter_map(|(&wire, request)| (request.peer == peer).then_some(wire)).collect();
-        for wire in ids { self.cancel(wire, false); }
+        self.cancel_matching(|_, owner| owner == peer, false);
         if let Some(command) = self.executing.as_mut().filter(|command| command.peer == peer) {
             self.upstream.extend(command.edits.drain().map(|(_, id)| declined(id)));
             if command.reply.is_some() { self.next_command(); }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -147,9 +147,7 @@ impl Shared {
     }
 }
 
-struct Client(Arc<Shared>);
-
-impl ClientHandler for Client {
+impl ClientHandler for Shared {
     fn get_info(&self) -> ClientConfig {
         ClientConfig::new(ClientCapabilities::default(), Implementation::new("omgui", env!("CARGO_PKG_VERSION")))
     }
@@ -157,15 +155,15 @@ impl ClientHandler for Client {
     async fn on_tool_list_changed(&self, context: NotificationContext<RoleClient>) {
         match context.peer.list_all_tools().await {
             Ok(tools) => {
-                *self.0.tools.locked() = tools.into();
-                let _ = self.0.events.send(Event::ToolsChanged { server: self.0.name.clone() });
+                *self.tools.locked() = tools.into();
+                let _ = self.events.send(Event::ToolsChanged { server: self.name.clone() });
             }
-            Err(e) => tracing::warn!(server = self.0.name, "relisting tools: {e}"),
+            Err(e) => tracing::warn!(server = self.name, "relisting tools: {e}"),
         }
     }
 
     async fn on_resource_list_changed(&self, _context: NotificationContext<RoleClient>) {
-        let _ = self.0.events.send(Event::ResourcesChanged { server: self.0.name.clone() });
+        let _ = self.events.send(Event::ResourcesChanged { server: self.name.clone() });
     }
 }
 
@@ -185,6 +183,10 @@ impl Manager {
 
     pub fn add(&self, spec: ServerSpec) -> Result<()> {
         spec.validate()?;
+        self.insert(spec)
+    }
+
+    fn insert(&self, spec: ServerSpec) -> Result<()> {
         let mut servers = self.inner.servers.locked();
         if servers.contains_key(&spec.name) {
             return Err(taken(&spec.name));
@@ -219,7 +221,7 @@ impl Manager {
             return Err(taken(&spec.name));
         }
         self.remove_if_present(name).await;
-        self.add(spec)
+        self.insert(spec)
     }
 
     pub fn start(&self, name: &str) -> Result<()> {
@@ -269,14 +271,19 @@ impl Manager {
             .collect()
     }
 
-    pub fn view(&self, filter: &Filter) -> Vec<ServerView> {
-        let servers = self.inner.servers.locked();
-        let view = |entry: &Entry| {
+    pub(crate) fn catalog<R>(&self, project: impl Fn(&ServerSpec, Status, Arc<[Tool]>) -> R) -> Vec<R> {
+        self.inner.servers.locked().values().map(|entry| {
             let tools = entry.shared.tools.locked().clone();
-            let tools = tools.iter().map(|tool| ToolView { allowed: filter(&entry.spec.name, &tool.name), tool: tool.clone() });
-            ServerView { spec: entry.spec.clone(), status: entry.shared.status.borrow().clone(), tools: tools.collect() }
-        };
-        servers.values().map(view).collect()
+            let status = entry.shared.status.borrow().clone();
+            project(&entry.spec, status, tools)
+        }).collect()
+    }
+
+    pub fn view(&self, filter: &Filter) -> Vec<ServerView> {
+        self.catalog(|spec, status, tools| {
+            let tools = tools.iter().map(|tool| ToolView { allowed: filter(&spec.name, &tool.name), tool: tool.clone() });
+            ServerView { spec: spec.clone(), status, tools: tools.collect() }
+        })
     }
 
     pub fn tools(&self, server: &str, filter: &Filter) -> Result<Vec<Tool>> {
@@ -329,12 +336,12 @@ impl Shared {
         let mut attempt = 0;
         loop {
             self.set_status(Status::Starting);
-            let connecting = connect(&spec, Client(self.clone()), &http, options.connect_timeout);
+            let connecting = connect(&spec, self.clone(), &http, options.connect_timeout);
             let Some(connected) = stop.run_until_cancelled(connecting).await else { break };
             let failure = match connected {
                 Ok(connection) => {
                     let started = Instant::now();
-                    let Some(message) = self.serve(connection, &stop).await else { break };
+                    let Some(message) = self.run_service(connection, &stop).await else { break };
                     if started.elapsed() >= options.backoff.max {
                         attempt = 0;
                     }
@@ -351,7 +358,7 @@ impl Shared {
         self.set_status(Status::Stopped);
     }
 
-    async fn serve(&self, (mut service, stderr): Connection<Client>, stop: &CancellationToken) -> Option<String> {
+    async fn run_service(&self, (mut service, stderr): Connection<Arc<Self>>, stop: &CancellationToken) -> Option<String> {
         let listed = stop.run_until_cancelled(service.list_all_tools()).await;
         let Some(Ok(tools)) = listed else {
             let _ = service.close().await;
@@ -410,12 +417,8 @@ async fn connect<H: ClientHandler>(spec: &ServerSpec, handler: H, http: &reqwest
             });
             (tokio::time::timeout(timeout, handler.serve(transport)).await, stderr)
         }
-        McpTransport::Http { url, headers: extra } => {
-            let mut headers = HashMap::with_capacity(extra.len());
-            for (name, value) in extra {
-                let bad = |e: &dyn std::fmt::Display| failed(format!("header `{name}`: {e}"));
-                headers.insert(http::HeaderName::from_bytes(name.as_bytes()).map_err(|e| bad(&e))?, http::HeaderValue::from_str(value).map_err(|e| bad(&e))?);
-            }
+        McpTransport::Http { url, headers } => {
+            let headers = headers.iter().map(|(key, value)| crate::spec::client_header(key, value)).collect::<Result<_>>()?;
             let config = StreamableHttpClientTransportConfig::with_uri(url.as_str()).custom_headers(headers);
             let transport = StreamableHttpClientTransport::with_client(http.clone(), config);
             (tokio::time::timeout(timeout, handler.serve(transport)).await, None)

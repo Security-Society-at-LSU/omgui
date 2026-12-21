@@ -95,14 +95,16 @@ fn validate_transport(transport: &McpTransport) -> Result<()> {
     if parsed.host_str().is_none_or(str::is_empty) {
         return Err(bad("there is no host"));
     }
-    for (name, value) in headers {
-        let header = http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| bad_header(name))?;
-        if RESERVED_HEADERS.contains(&header.as_str()) {
-            return fail(Errc::InvalidArgument, format!("the `{name}` header is set by the MCP client and can't be overridden"));
-        }
-        http::HeaderValue::from_str(value).map_err(|_| bad_header(&format!("{name}: {value}")))?;
+    headers.iter().try_for_each(|(name, value)| client_header(name, value).map(drop))
+}
+
+pub(crate) fn client_header(name: &str, value: &str) -> Result<(http::HeaderName, http::HeaderValue)> {
+    let header = http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| bad_header(name))?;
+    if RESERVED_HEADERS.contains(&header.as_str()) {
+        return fail(Errc::InvalidArgument, format!("the `{name}` header is set by the MCP client and can't be overridden"));
     }
-    Ok(())
+    let value = http::HeaderValue::from_str(value).map_err(|_| bad_header(&format!("{name}: {value}")))?;
+    Ok((header, value))
 }
 
 pub fn parse_header(line: &str) -> Result<(String, String)> {

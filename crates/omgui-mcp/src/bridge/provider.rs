@@ -1,12 +1,12 @@
-use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
-use hyper::{Method, Request, Response, StatusCode, body::Incoming, server::conn::http1, service::service_fn};
-use hyper_util::rt::TokioIo;
+use axum::body::{Bytes, to_bytes};
+use axum::extract::{Request, State};
+use axum::handler::Handler;
+use axum::response::{IntoResponse, Response};
+use http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
+use http::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
@@ -28,7 +28,7 @@ pub fn call_prompt(id: &str, tool: &str, arguments: Map<String, Value>) -> Strin
 }
 
 pub struct ScriptedProvider {
-    _task: OwnedTask,
+    _task: OwnedTask<std::io::Result<()>>,
     addr: SocketAddr,
 }
 
@@ -37,17 +37,8 @@ impl ScriptedProvider {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
         let expected: Arc<str> = format!("Bearer {token}").into();
-        let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let expected = expected.clone();
-                tokio::spawn(async move {
-                    let service = service_fn(move |request| handle(request, expected.clone()));
-                    if let Err(error) = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await {
-                        tracing::debug!(%error, "scripted provider connection ended");
-                    }
-                });
-            }
-        });
+        let service = handle.with_state(expected).into_make_service();
+        let task = tokio::spawn(axum::serve(listener, service).into_future());
         Ok(Self { _task: OwnedTask::new(task), addr })
     }
 
@@ -56,25 +47,17 @@ impl ScriptedProvider {
     }
 }
 
-async fn handle(request: Request<Incoming>, expected: Arc<str>) -> Result<Response<Full<Bytes>>, Infallible> {
-    let status = |code| {
-        let mut response = Response::new(Full::new(Bytes::new()));
-        *response.status_mut() = code;
-        Ok(response)
-    };
+async fn handle(State(expected): State<Arc<str>>, request: Request) -> Response {
     if request.headers().get(AUTHORIZATION).is_none_or(|value| value.as_bytes() != expected.as_bytes()) {
-        return status(StatusCode::UNAUTHORIZED);
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     if request.method() != Method::POST || !request.uri().path().ends_with("/chat/completions") {
-        return status(StatusCode::NOT_FOUND);
+        return StatusCode::NOT_FOUND.into_response();
     }
-    let Some(stream) = request.into_body().collect().await.ok().and_then(|body| completion(&body.to_bytes())) else {
-        return status(StatusCode::BAD_REQUEST);
+    let Some(stream) = to_bytes(request.into_body(), usize::MAX).await.ok().and_then(|body| completion(&body)) else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
-    let mut response = Response::new(Full::new(stream));
-    response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    Ok(response)
+    ([(CONTENT_TYPE, "text/event-stream"), (CACHE_CONTROL, "no-cache")], stream).into_response()
 }
 
 fn completion(body: &[u8]) -> Option<Bytes> {
