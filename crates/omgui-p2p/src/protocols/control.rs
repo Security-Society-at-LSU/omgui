@@ -29,16 +29,7 @@ pub(crate) async fn call(node: &Node, conn: &Connection, request: Control) -> Re
 
 pub(crate) fn presence() -> Control { Control::Presence(Presence { online: true, last_seen_ms: Some(now_ms()) }) }
 
-pub(crate) async fn serve(node: Node, conn: Connection, mut stream: Stream) -> Result<()> {
-    let mut closed = conn.closed_watch();
-    tokio::select! {
-        biased;
-        _ = closed.wait_for(Option::is_some) => Err(omgui_util_api::error::err(Errc::Cancelled, "control stream closed")),
-        result = serve_inner(&node, &conn, &mut stream) => result,
-    }
-}
-
-async fn serve_inner(node: &Node, conn: &Connection, stream: &mut Stream) -> Result<()> {
+pub(crate) async fn serve(node: &Node, conn: &Connection, stream: &mut Stream) -> Result<()> {
     let peer = conn.remote();
     let limits = &node.0.config.limits;
     hello(node, conn, stream).await?;

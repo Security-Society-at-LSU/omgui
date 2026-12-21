@@ -4,12 +4,11 @@ use crate::peers_db::{DiscoverySource, PeerDirectory, PeerInfo};
 use crate::protocols::extra::AddedProtocol;
 use crate::protocols::folder::{FolderEntry, SharedFolder};
 use crate::protocols::session::{RemoteSession, RemoteView};
-use crate::protocols::{OverloadReply, PROTOCOLS, ProtocolState, ResourceLimits, control, extra, folder, handler, session};
+use crate::protocols::{PROTOCOLS, ProtocolState, ResourceLimits, Router, control, extra, folder, session};
 use crate::sessions::{Library, Sessions};
-use crate::transport::{BindOptions, Connection, Discovery, Net, OnDiscovery, Router, Stream, TransportKind};
+use crate::transport::{Connection, Discovery, Net, Stream, TransportKind};
 use crate::wire::{self, Control, GrantDelivery, GrantRevocation, Hello, ProtocolVersion};
 use crate::{NetdSlot, NodeId};
-use futures::FutureExt;
 use omgui_bus::SessionWriter;
 use omgui_id::PublicKey;
 use omgui_settings_api::{DEFAULT_PORT, TailscaleMode, TailscaleSettings};
@@ -18,7 +17,7 @@ use omgui_util_api::LockExt;
 use omgui_util_api::error::{Context, Errc, Error, Result, fail};
 use omgui_exec::program::which;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, Weak};
@@ -41,7 +40,7 @@ pub fn resource_label(resource: &Resource) -> String {
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub fn local_protocols() -> Vec<String> { PROTOCOLS.iter().map(|p| String::from_utf8_lossy(p.label).into_owned()).collect() }
+pub fn local_protocols() -> Vec<String> { PROTOCOLS.iter().map(|(label, _)| String::from_utf8_lossy(label).into_owned()).collect() }
 
 pub fn data_dir(app_data: &Path) -> PathBuf { app_data.join("node") }
 
@@ -138,16 +137,12 @@ pub(crate) struct Inner {
 struct State {
     status: NodeStatus,
     added: Vec<AddedProtocol>,
-    tasks: Vec<JoinHandle<()>>,
+    presence: Option<JoinHandle<()>>,
 }
 
 fn timed_out(what: &str) -> Error { omgui_util_api::error::err(Errc::Timeout, format!("{what} timed out")) }
 
 fn not_running() -> Error { omgui_util_api::error::err(Errc::Closed, "the peer endpoint is not running") }
-
-fn unmapped(ip: IpAddr) -> IpAddr {
-    match ip { IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4), ip => ip }
-}
 
 fn system_tailscale(mode: TailscaleMode) -> Availability {
     match (mode, which("tailscale")) {
@@ -170,15 +165,10 @@ fn web_mode(mode: TailscaleMode, builtin: &BuiltinTailscaleState, system_install
 
 impl Node {
     pub fn open(config: NodeConfig, key_source: KeySource, library: Arc<Library>, grants: Arc<dyn Authority<PublicKey>>) -> Result<Self> {
-        Self::open_with_clock_inner(config, key_source, library, grants, Clock::system())
+        Self::open_with_clock(config, key_source, library, grants, Clock::system())
     }
 
-    #[cfg(test)]
     pub(crate) fn open_with_clock(config: NodeConfig, key_source: KeySource, library: Arc<Library>, grants: Arc<dyn Authority<PublicKey>>, clock: Clock) -> Result<Self> {
-        Self::open_with_clock_inner(config, key_source, library, grants, clock)
-    }
-
-    fn open_with_clock_inner(config: NodeConfig, key_source: KeySource, library: Arc<Library>, grants: Arc<dyn Authority<PublicKey>>, clock: Clock) -> Result<Self> {
         std::fs::create_dir_all(&config.data_dir).with_context(|| config.data_dir.display())?;
         let key = PublicKey::from(grants.public_key());
         let tailscale = system_tailscale(config.tailscale.mode);
@@ -195,7 +185,7 @@ impl Node {
             config,
             key,
             net: Mutex::new(None),
-            state: Mutex::new(State { status, added: Vec::new(), tasks: Vec::new() }),
+            state: Mutex::new(State { status, added: Vec::new(), presence: None }),
             events: broadcast::channel(256).0,
         })))
     }
@@ -221,62 +211,40 @@ impl Node {
         Err(error)
     }
 
+    pub(crate) fn discovered(&self, event: Discovery) {
+        match event {
+            Discovery::Nearby(found) => {
+                self.0.peers.found(found);
+                self.changed();
+            }
+            Discovery::Tailscale(status) => {
+                self.0.state.locked().status.builtin_tailscale = status;
+                self.emit(NodeEvent::TailscaleChanged);
+            }
+            Discovery::TailscalePeers => self.emit(NodeEvent::TailscaleChanged),
+            Discovery::Mdns(status) => self.0.state.locked().status.mdns = status,
+        }
+    }
+
     pub async fn start(&self) -> Result<()> {
         if self.0.net.locked().is_some() {
             return Ok(());
         }
         self.status_with(|s| s.endpoint = Endpoint::Starting);
         let weak = Arc::downgrade(&self.0);
-        let mut router = Router::default();
-        for protocol in PROTOCOLS {
-            router.0.insert(protocol.label.to_vec(), handler(weak.clone(), protocol.overload, protocol.serve));
-        }
-        let added = self.0.state.locked().added.clone();
-        for protocol in added {
-            let serve = handler(weak.clone(), OverloadReply::Frame, {
-                let protocol = protocol.clone();
-                move |node, conn, stream| extra::serve(node, conn, stream, protocol.clone()).boxed()
-            });
-            router.0.insert(protocol.label(), serve);
-        }
+        let router = Router::new(weak.clone(), self.0.state.locked().added.clone());
         let config = &self.0.config;
         let identity = &self.0.grants.store;
         let netd = match self.0.config.netd.get_or_spawn(identity.clone()).await {
             Ok(client) => client,
             Err(error) => return self.fail_start(error),
         };
-        let on_discovery: OnDiscovery = Arc::new({
-            let weak = weak.clone();
-            move |event| {
-                let Some(node) = weak.upgrade().map(Node) else { return };
-                match event {
-                    Discovery::Nearby(found) => {
-                        node.0.peers.found(found);
-                        node.changed();
-                    }
-                    Discovery::Tailscale(status) => {
-                        node.0.state.locked().status.builtin_tailscale = status;
-                        node.emit(NodeEvent::TailscaleChanged);
-                    }
-                    Discovery::TailscalePeers => node.emit(NodeEvent::TailscaleChanged),
-                    Discovery::Mdns(status) => {
-                        node.0.state.locked().status.mdns = status;
-                    }
-                }
-            }
-        });
-        let options = BindOptions {
-            bind: config.bind,
-            mdns: config.mdns,
-            name: &config.name,
-            limits: &config.limits,
-        };
-        let (net, bound) = match Net::bind(netd, identity.as_ref(), options, router, on_discovery).await {
+        let (net, bound) = match Net::bind(netd, identity.as_ref(), config, router).await {
             Ok(bound) => bound,
             Err(error) => return self.fail_start(error),
         };
         *self.0.net.locked() = Some(Arc::new(net));
-        self.0.state.locked().tasks = vec![tokio::spawn(background(weak, config.presence_interval))];
+        self.0.state.locked().presence = Some(tokio::spawn(background(weak, config.presence_interval)));
         self.status_with(|s| (s.endpoint, s.mdns) = (Endpoint::Listening { udp: bound.udp, tcp: bound.tcp }, bound.mdns));
         let settings = self.0.tailscale.lock().await;
         if let Err(error) = self.apply_tailscale(&settings, None).await {
@@ -286,7 +254,9 @@ impl Node {
     }
 
     pub async fn stop(&self) {
-        std::mem::take(&mut self.0.state.locked().tasks).iter().for_each(JoinHandle::abort);
+        if let Some(presence) = self.0.state.locked().presence.take() {
+            presence.abort();
+        }
         let net = self.0.net.locked().take();
         if let Some(net) = net {
             net.close().await;
@@ -374,13 +344,14 @@ impl Node {
     }
 
     pub(crate) fn observe(&self, peer: NodeId, hello: &Hello, kind: TransportKind, from: Option<SocketAddr>) {
-        let dial_back = from.zip(u16::try_from(hello.port).ok().filter(|port| *port != 0)).map(|(addr, port)| SocketAddr::new(unmapped(addr.ip()), port));
+        let dial_back = from.zip(u16::try_from(hello.port).ok().filter(|port| *port != 0)).map(|(addr, port)| SocketAddr::new(addr.ip().to_canonical(), port));
         self.0.peers.observe(peer, hello, kind, dial_back);
         self.changed();
     }
 
     pub(crate) fn hello(&self) -> Hello {
-        let protocols = local_protocols().into_iter().filter_map(|label| {
+        let protocols = PROTOCOLS.iter().filter_map(|(bytes, _)| {
+            let label = std::str::from_utf8(bytes).ok()?;
             let (name, version) = label.rsplit_once('/')?;
             Some(ProtocolVersion { name: name.to_owned(), version: version.parse().ok()? })
         });

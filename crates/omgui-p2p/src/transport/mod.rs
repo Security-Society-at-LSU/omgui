@@ -1,11 +1,10 @@
 use crate::BuiltinTailscaleState;
 use omgui_settings_api::TailscaleSettings;
 use crate::discovery::{Availability, NearbyPeer, NearbySource};
-use crate::protocols::{PeerQuota, QuotaReservation, ResourceLimits};
+use crate::protocols::{PeerQuota, QuotaReservation, Router};
 use crate::wire;
-use crate::{NodeId, protocol};
+use crate::{NodeConfig, NodeId, protocol};
 use data_encoding::{BASE64, HEXLOWER, HEXLOWER_PERMISSIVE};
-use futures::future::BoxFuture;
 use omgui_net::NetdClient;
 use omgui_util_api::error::{Errc, Error, OrCode, Result};
 use omgui_util_api::LockExt;
@@ -21,7 +20,6 @@ use std::time::Duration;
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
-const CLOSE_NO_HANDLER: u32 = 0x404;
 const CLOSE_BUSY: u32 = 0x503;
 const INBOUND_QUEUE: usize = 64;
 const MAX_CLOSED: usize = 256;
@@ -52,14 +50,22 @@ pub struct Stream {
     pub recv: RecvHalf,
 }
 
+#[cfg(test)]
+pub(crate) fn duplex_pair() -> (Stream, Stream) {
+    let (a_rx, b_tx) = tokio::io::duplex(64 * 1024);
+    let (b_rx, a_tx) = tokio::io::duplex(64 * 1024);
+    (
+        Stream { send: Box::new(a_tx), recv: Box::new(a_rx) },
+        Stream { send: Box::new(b_tx), recv: Box::new(b_rx) },
+    )
+}
+
 pub(crate) enum Discovery {
     Nearby(NearbyPeer),
     Mdns(Availability),
     Tailscale(BuiltinTailscaleState),
     TailscalePeers,
 }
-
-pub(crate) type OnDiscovery = Arc<dyn Fn(Discovery) + Send + Sync>;
 
 pub(crate) struct Bound {
     pub udp: Vec<SocketAddr>,
@@ -98,21 +104,14 @@ struct Link {
 
 #[derive(Default)]
 struct ConnState {
-    conns: Mutex<BTreeMap<u64, Link>>,
-    closed_ids: Mutex<BTreeMap<u64, String>>,
+    conns: BTreeMap<u64, Link>,
+    closed_ids: BTreeMap<u64, String>,
 }
 
 struct InboundBudget {
     conns: Arc<PeerQuota>,
     pending_streams: Arc<PeerQuota>,
     attach_timeout: Duration,
-}
-
-pub(crate) struct BindOptions<'a> {
-    pub bind: SocketAddr,
-    pub mdns: bool,
-    pub name: &'a str,
-    pub limits: &'a ResourceLimits,
 }
 
 impl Connection {
@@ -122,17 +121,20 @@ impl Connection {
         peer: NodeId,
         alpn: Vec<u8>,
         (kind, remote_addr): (TransportKind, Option<SocketAddr>),
-        state: &ConnState,
+        state: &Mutex<ConnState>,
         permit: Option<QuotaReservation>,
     ) -> Self {
         let (streams, inbound) = mpsc::channel(INBOUND_QUEUE);
         let (done, _) = watch::channel(None);
-        let reason = state.closed_ids.locked().remove(&conn_id);
-        if let Some(reason) = reason {
+        // A close event can race the response to dial. Register the link and
+        // consume any early close under the same lock.
+        let mut state = state.locked();
+        if let Some(reason) = state.closed_ids.remove(&conn_id) {
             done.send_replace(Some(reason));
         } else {
-            state.conns.locked().insert(conn_id, Link { peer, streams, done: done.clone() });
+            state.conns.insert(conn_id, Link { peer, streams, done: done.clone() });
         }
+        drop(state);
         Self {
             inner: Arc::new(ConnectionInner {
                 netd,
@@ -166,20 +168,7 @@ impl Connection {
 
     pub async fn accept_stream(&self) -> Result<Stream> {
         let mut inbound = self.inner.inbound.lock().await;
-        let mut done = self.inner.done.subscribe();
-        loop {
-            tokio::select! {
-                stream = inbound.recv() => match stream {
-                    Some(queued) => return Ok(queued.stream),
-                    None => return Err(closed()),
-                },
-                changed = done.changed() => {
-                    if changed.is_err() || done.borrow_and_update().is_some() {
-                        return Err(closed());
-                    }
-                }
-            }
-        }
+        next_stream(&mut inbound, self.closed_watch()).await
     }
 
     pub fn close(&self, code: u32, reason: &[u8]) {
@@ -207,20 +196,6 @@ async fn close_conn(netd: Arc<NetdClient>, conn_id: u64, code: u32, reason: Cow<
 fn spawn_best_effort(future: impl Future<Output = ()> + Send + 'static) {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(future);
-    }
-}
-
-pub(crate) type Handler = Arc<dyn Fn(Connection) -> BoxFuture<'static, ()> + Send + Sync>;
-
-#[derive(Clone, Default)]
-pub(crate) struct Router(pub BTreeMap<Vec<u8>, Handler>);
-
-impl Router {
-    async fn dispatch(&self, conn: Connection) {
-        match self.0.get(conn.alpn()) {
-            Some(handler) => handler(conn).await,
-            None => conn.close(CLOSE_NO_HANDLER, b"no handler"),
-        }
     }
 }
 
@@ -264,6 +239,13 @@ fn hex16(text: &str) -> Result<[u8; 16]> {
     bytes.try_into().map_err(|_| omgui_util_api::error::err(Errc::Protocol, format!("expected 32 hex characters, got {}", text.len())))
 }
 
+async fn next_stream(inbound: &mut mpsc::Receiver<QueuedStream>, mut done: watch::Receiver<Option<String>>) -> Result<Stream> {
+    tokio::select! {
+        stream = inbound.recv() => stream.map(|queued| queued.stream).ok_or_else(closed),
+        _ = done.wait_for(Option::is_some) => Err(closed()),
+    }
+}
+
 fn closed() -> Error {
     omgui_util_api::error::err(Errc::Closed, "the connection ended")
 }
@@ -284,8 +266,7 @@ async fn run_events(
     netd: Arc<NetdClient>,
     mut events: broadcast::Receiver<omgui_net::Event>,
     router: Router,
-    on_discovery: OnDiscovery,
-    state: Arc<ConnState>,
+    state: Arc<Mutex<ConnState>>,
     inbound: InboundBudget,
 ) {
     let rejects = Arc::new(Semaphore::new(16));
@@ -294,7 +275,7 @@ async fn run_events(
             Ok(event) => event,
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 tracing::warn!(skipped, "dropped netd events; resetting tracked peer links");
-                for (_, link) in std::mem::take(&mut *state.conns.locked()) {
+                for (_, link) in std::mem::take(&mut state.locked().conns) {
                     link.done.send_replace(Some("network event stream overflowed".into()));
                 }
                 continue;
@@ -323,13 +304,12 @@ async fn run_events(
                     }
                 };
                 let conn = Connection::open(netd.clone(), conn_id, peer, alpn, (kind, remote_addr), &state, Some(permit));
-                let router = router.clone();
-                tokio::spawn(async move { router.dispatch(conn).await });
+                router.dispatch(conn);
             }
             "p2p.inbound_stream" => {
                 let Some(conn_id) = event.data.get("conn_id").and_then(Value::as_u64) else { continue };
                 let Some(token) = event.data.get("stream_token").and_then(Value::as_str).and_then(|hex| hex16(hex).ok()) else { continue };
-                let Some(link) = state.conns.locked().get(&conn_id).cloned() else { continue };
+                let Some(link) = state.locked().conns.get(&conn_id).cloned() else { continue };
                 let Some((pending, permit)) = try_reserve_inbound(&inbound.pending_streams, &link) else { continue };
                 let netd = netd.clone();
                 let timeout = inbound.attach_timeout;
@@ -346,33 +326,32 @@ async fn run_events(
             "p2p.conn_closed" => {
                 let Some(conn_id) = event.data.get("conn_id").and_then(Value::as_u64) else { continue };
                 let reason = event.data.get("reason").and_then(Value::as_str).unwrap_or_default().to_owned();
-                let link = state.conns.locked().remove(&conn_id);
-                match link {
-                    Some(link) => _ = link.done.send_replace(Some(reason)),
-                    None => {
-                        let mut closed = state.closed_ids.locked();
-                        if !closed.contains_key(&conn_id) && closed.len() >= MAX_CLOSED
-                            && let Some(&oldest) = closed.keys().next() {
-                                closed.remove(&oldest);
-                            }
-                        _ = closed.insert(conn_id, reason);
+                let mut state = state.locked();
+                if let Some(link) = state.conns.remove(&conn_id) {
+                    drop(state);
+                    link.done.send_replace(Some(reason));
+                } else {
+                    let closed = &mut state.closed_ids;
+                    if closed.len() >= MAX_CLOSED && !closed.contains_key(&conn_id) {
+                        closed.pop_first();
                     }
+                    closed.insert(conn_id, reason);
                 }
             }
             "p2p.nearby_peer" => match parse_peer(&event.data) {
-                Some(peer) => on_discovery(Discovery::Nearby(peer)),
+                Some(peer) => router.discovered(Discovery::Nearby(peer)),
                 None => tracing::debug!(data = %event.data, "unparsable nearby peer"),
             },
             "tsnet.state_changed" => {
                 if let Ok(status) = serde_json::from_value(event.data) {
-                    on_discovery(Discovery::Tailscale(status));
+                    router.discovered(Discovery::Tailscale(status));
                 }
             }
-            "tsnet.peers_changed" => on_discovery(Discovery::TailscalePeers),
+            "tsnet.peers_changed" => router.discovered(Discovery::TailscalePeers),
             "p2p.mdns_status" => {
                 let state = event.data.get("state").and_then(Value::as_str).unwrap_or_default();
                 let reason = event.data.get("reason").and_then(Value::as_str).unwrap_or_default();
-                on_discovery(Discovery::Mdns(availability(state, reason)));
+                router.discovered(Discovery::Mdns(availability(state, reason)));
             }
             _ => {}
         }
@@ -381,7 +360,7 @@ async fn run_events(
 
 pub(crate) struct Net {
     netd: Arc<NetdClient>,
-    state: Arc<ConnState>,
+    state: Arc<Mutex<ConnState>>,
     events: JoinHandle<()>,
     closed: AtomicBool,
 }
@@ -405,12 +384,11 @@ impl Net {
     pub async fn bind(
         netd: Arc<NetdClient>,
         identity: &dyn omgui_bus_api::trust::Authority<NodeId>,
-        options: BindOptions<'_>,
+        options: &NodeConfig,
         router: Router,
-        on_discovery: OnDiscovery,
     ) -> Result<(Self, Bound)> {
         let cert = BASE64.encode(&identity.self_signed_tls_cert_der());
-        let alpns = router.0.keys().map(|label| alpn_text(label)).collect::<Result<Vec<_>>>()?;
+        let alpns = router.labels().map(alpn_text).collect::<Result<Vec<_>>>()?;
         let events = netd.subscribe_events();
         let resp: Value = netd.call("p2p.bind", &json!({
             "bind_addr": options.bind.to_string(),
@@ -427,7 +405,7 @@ impl Net {
             status.get("state").and_then(Value::as_str).unwrap_or_default(),
             status.get("reason").and_then(Value::as_str).unwrap_or_default(),
         );
-        let state = Arc::new(ConnState::default());
+        let state = Arc::new(Mutex::new(ConnState::default()));
         let inbound = InboundBudget {
             conns: PeerQuota::new(options.limits.max_inbound_conns_per_peer, options.limits.max_inbound_conns_global, "inbound connection"),
             pending_streams: PeerQuota::new(options.limits.max_pending_streams_per_peer, options.limits.max_pending_streams_global, "pending stream"),
@@ -437,7 +415,6 @@ impl Net {
             netd.clone(),
             events,
             router,
-            on_discovery,
             state.clone(),
             inbound,
         ));
@@ -468,11 +445,7 @@ impl Net {
         })).await?;
         let array = peers.as_array().ok_or_else(|| protocol("p2p.scan_tailscale returned no list"))?;
         let mut found = Vec::with_capacity(array.len());
-        for peer in array {
-            if let Some(peer) = parse_peer(peer) {
-                found.push(peer);
-            }
-        }
+        found.extend(array.iter().filter_map(parse_peer));
         Ok(found)
     }
 
@@ -512,7 +485,7 @@ impl Net {
         if let Err(error) = self.netd.call::<_, Value>("p2p.stop", &json!({})).await {
             tracing::debug!(%error, "stopping p2p failed");
         }
-        let links = std::mem::take(&mut *self.state.conns.locked());
+        let links = std::mem::take(&mut self.state.locked().conns);
         for (_, link) in links {
             link.done.send_replace(Some("stopped".to_owned()));
         }
@@ -524,6 +497,15 @@ impl Net {
 mod tests {
     use super::*;
     use omgui_trust::NodeIdentity;
+
+    #[tokio::test]
+    async fn stream_accept_observes_a_close_before_subscribing() {
+        let (_sender, mut inbound) = mpsc::channel(1);
+        let (done, _) = watch::channel(Some("closed".to_owned()));
+        let accept = next_stream(&mut inbound, done.subscribe());
+        tokio::pin!(accept);
+        assert!(matches!(futures::poll!(&mut accept), std::task::Poll::Ready(Err(error)) if error.code == Errc::Closed));
+    }
 
     fn dummy_stream() -> Stream {
         let (a_rx, a_tx) = tokio::io::duplex(1024);

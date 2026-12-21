@@ -14,7 +14,6 @@ use omgui_util_api::LockExt;
 use omgui_util_api::error::fail;
 use omgui_util_api::time::now_ms;
 use omgui_util_api::error::{Errc, Result};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -55,37 +54,21 @@ fn refusal(error: impl ToString) -> Body { Body::Ack(Ack { error: error.to_strin
 
 fn ack(result: Result<()>) -> Body { refusal(result.err().map(|e| e.to_string()).unwrap_or_default()) }
 
-pub(crate) async fn serve(node: Node, conn: Connection, mut stream: Stream) -> Result<()> {
-    let mut closed = conn.closed_watch();
-    tokio::select! {
-        biased;
-        _ = closed.wait_for(Option::is_some) => Err(omgui_util_api::error::err(Errc::Cancelled, "session stream closed")),
-        result = serve_inner(&node, conn.remote(), &mut stream) => result,
-    }
-}
-
-async fn serve_inner(node: &Node, peer: NodeId, stream: &mut Stream) -> Result<()> {
+pub(crate) async fn serve(node: &Node, peer: NodeId, mut stream: Stream) -> Result<()> {
     let limits = &node.0.config.limits;
     let request = wire::expect_idle::<Frame>(&mut stream.recv, limits.handshake_idle_timeout).await?.body;
-    let lease = tokio::time::timeout(limits.handshake_idle_timeout, node.0.grants.challenge_leased(peer, stream))
+    let lease = tokio::time::timeout(limits.handshake_idle_timeout, node.0.grants.challenge_leased(peer, &mut stream))
         .await
         .map_err(|_| omgui_util_api::error::err(Errc::Timeout, "session challenge timed out"))??;
-    match request {
-        Some(Body::ListSessions(_)) => {
-            send_idle(&mut stream.send, Body::SessionList(SessionList { sessions: visible(node, peer) }), limits.io_idle_timeout).await
-        }
-        Some(Body::Prompt(prompt)) => {
-            let result = node
-                .0
-                .sessions
-                .writer(&prompt.session)
-                .ok_or_else(|| refused("no such session"))
-                .and_then(|writer| prompted(node, peer, &writer, prompt));
-            send_idle(&mut stream.send, ack(result), limits.io_idle_timeout).await
-        }
-        Some(Body::Subscribe(subscribe)) => subscription(node, peer, subscribe, stream, lease).await,
-        _ => send_idle(&mut stream.send, refusal("not a request"), limits.io_idle_timeout).await,
-    }
+    let answer = match request {
+        Some(Body::ListSessions(_)) => Body::SessionList(SessionList { sessions: visible(node, peer) }),
+        Some(Body::Prompt(prompt)) => ack(node.0.sessions.writer(&prompt.session)
+            .ok_or_else(|| refused("no such session"))
+            .and_then(|writer| prompted(node, peer, &writer, prompt))),
+        Some(Body::Subscribe(subscribe)) => return subscription(node, peer, subscribe, stream, lease).await,
+        _ => refusal("not a request"),
+    };
+    send_idle(&mut stream.send, answer, limits.io_idle_timeout).await
 }
 
 fn visible(node: &Node, peer: NodeId) -> Vec<SessionEntry> {
@@ -137,10 +120,10 @@ fn answered(node: &Node, peer: NodeId, session: &str, projection: &Projection, w
     }
 }
 
-async fn subscription(node: &Node, peer: NodeId, subscribe: Subscribe, stream: &mut Stream, _lease: GrantLease) -> Result<()> {
-    let (tx, rx) = (&mut stream.send, &mut stream.recv);
+async fn subscription(node: &Node, peer: NodeId, subscribe: Subscribe, mut stream: Stream, _lease: GrantLease) -> Result<()> {
+    let (tx, mut rx) = (&mut stream.send, stream.recv);
     let io_limit = node.0.config.limits.io_idle_timeout;
-    let access = Arc::clone(&node.0.grants.access);
+    let access = &node.0.grants.access;
     let (writer, key) = (node.0.sessions.writer(&subscribe.session), key(peer));
     let allows = |dom: &Dom, action, node| access.allows_in(&key, dom, action, node);
     let readable = |dom: &Dom| allows(dom, Action::View, None) || dom.iter().any(|n| n.kind == ElementKind::Turn && allows(dom, Action::View, Some(n.id)));
@@ -153,7 +136,6 @@ async fn subscription(node: &Node, peer: NodeId, subscribe: Subscribe, stream: &
     let (mut projection, seed) = Projection::seeded(dom, &allows, subscribe.supports_continuations, &actions)?;
     send_idle(tx, Body::Seed(seed), io_limit).await?;
     let (requests_tx, mut requests) = tokio::sync::mpsc::channel(16);
-    let mut rx = std::mem::replace(rx, Box::new(tokio::io::empty()));
     let _reader = AbortOnDrop(tokio::spawn(async move {
         while let Ok(Some(Frame { body: Some(body) })) = wire::recv_framed_idle(&mut rx, io_limit).await {
             if requests_tx.send(body).await.is_err() {
@@ -181,7 +163,7 @@ async fn subscription(node: &Node, peer: NodeId, subscribe: Subscribe, stream: &
                 Some(Body::Drive(drive)) => {
                     #[cfg(test)]
                     test_hooks::pause_drive(&subscribe.session).await;
-                    Body::DriveResult(driven(&writer, &projection, &access, key, drive))
+                    Body::DriveResult(driven(&writer, &projection, access, key, drive))
                 }
                 Some(Body::Prompt(prompt)) if prompt.session != subscribe.session => refusal("a prompt on this stream must name its session"),
                 Some(Body::Prompt(prompt)) => ack(prompted(node, peer, &writer, prompt)),
@@ -250,7 +232,20 @@ pub enum DriveOutcome {
     Conflict { current: u64 },
 }
 
-type Pending = Arc<Mutex<VecDeque<oneshot::Sender<Result<Body>>>>>;
+// The send lock is held until the answer arrives. Closing and registering
+// the single outstanding call must be atomic with respect to each other.
+#[derive(Default)]
+struct Replies {
+    pending: Option<oneshot::Sender<Result<Body>>>,
+    ended: Option<String>,
+}
+
+impl Replies {
+    fn end(&mut self, reason: String) {
+        self.ended = Some(reason);
+        self.pending = None;
+    }
+}
 
 pub struct RemoteView {
     peer: NodeId,
@@ -259,8 +254,7 @@ pub struct RemoteView {
     writer: Arc<SessionWriter>,
     source_seq: Arc<AtomicU64>,
     send: tokio::sync::Mutex<SendHalf>,
-    pending: Pending,
-    ended: Arc<Mutex<Option<String>>>,
+    replies: Arc<Mutex<Replies>>,
     pump: tokio::task::JoinHandle<()>,
     conn: Connection,
     io_limit: Duration,
@@ -282,17 +276,10 @@ impl std::fmt::Debug for RemoteView {
 pub(crate) async fn subscribe(node: &Node, peer: NodeId, session: &str) -> Result<(Connection, Stream, Seed)> {
     let (conn, mut stream) = request(node, peer, Body::Subscribe(Subscribe { session: session.to_owned(), after_source_seq: 0, supports_continuations: true })).await?;
     let answer = wire::expect_idle::<Frame>(&mut stream.recv, node.0.config.limits.io_idle_timeout).await;
-    let body = match answer {
-        Ok(frame) => frame.body,
-        Err(error) => {
-            conn.close(0, b"subscribe failed");
-            return Err(error);
-        }
-    };
-    let Some(Body::Seed(seed)) = body else {
-        conn.close(0, b"subscribe failed");
-        return Err(protocol("expected the session seed"));
-    };
+    let seed = answer.and_then(|frame| match frame.body {
+        Some(Body::Seed(seed)) => Ok(seed),
+        _ => Err(protocol("expected the session seed")),
+    }).inspect_err(|_| conn.close(0, b"subscribe failed"))?;
     Ok((conn, stream, seed))
 }
 
@@ -333,11 +320,12 @@ impl Seed {
 pub(crate) async fn open(node: &Node, peer: NodeId, session: &str) -> Result<RemoteView> {
     let io_limit = node.0.config.limits.io_idle_timeout;
     let (conn, Stream { send: tx, recv: rx }, seed) = subscribe(node, peer, session).await?;
-    let (source_seq, pending, ended) = (Arc::new(AtomicU64::new(seed.source_seq)), Pending::default(), Arc::new(Mutex::new(None)));
+    let source_seq = Arc::new(AtomicU64::new(seed.source_seq));
+    let replies = Arc::new(Mutex::new(Replies::default()));
     let actions = wire::actions(&seed.actions);
     let writer = Arc::new(seed.replica(session, peer, node.key(), ReplicaLog(None))?);
-    let pump = tokio::spawn(pump_idle(rx, Arc::clone(&writer), Arc::clone(&source_seq), Arc::clone(&pending), Arc::clone(&ended), io_limit));
-    Ok(RemoteView { peer, session: session.to_owned(), actions, writer, source_seq, send: tokio::sync::Mutex::new(tx), pending, ended, pump, conn, io_limit })
+    let pump = tokio::spawn(pump(rx, writer.clone(), source_seq.clone(), replies.clone(), io_limit));
+    Ok(RemoteView { peer, session: session.to_owned(), actions, writer, source_seq, send: tokio::sync::Mutex::new(tx), replies, pump, conn, io_limit })
 }
 
 fn replicate(writer: &SessionWriter, patch: omgui_bus::proto::Patch) -> Result<()> {
@@ -345,19 +333,7 @@ fn replicate(writer: &SessionWriter, patch: omgui_bus::proto::Patch) -> Result<(
     writer.replicate(patch)
 }
 
-#[cfg(test)]
-async fn pump(rx: RecvHalf, writer: Arc<SessionWriter>, source: Arc<AtomicU64>, pending: Pending, ended: Arc<Mutex<Option<String>>>) {
-    pump_idle(rx, writer, source, pending, ended, Duration::from_secs(30)).await
-}
-
-async fn pump_idle(
-    mut rx: RecvHalf,
-    writer: Arc<SessionWriter>,
-    source: Arc<AtomicU64>,
-    pending: Pending,
-    ended: Arc<Mutex<Option<String>>>,
-    frame_limit: Duration,
-) {
+async fn pump(mut rx: RecvHalf, writer: Arc<SessionWriter>, source: Arc<AtomicU64>, replies: Arc<Mutex<Replies>>, frame_limit: Duration) {
     let reason = loop {
         let body = match wire::recv_framed_idle::<Frame>(&mut rx, frame_limit).await {
             Ok(Some(Frame { body: Some(body) })) => body,
@@ -376,14 +352,13 @@ async fn pump_idle(
             continue;
         }
         let answer = Frame::from(body).into_ack().map(|frame| frame.body.expect("an ack has a body"));
-        match (pending.locked().pop_front(), answer) {
+        match (replies.locked().pending.take(), answer) {
             (Some(waiter), answer) => drop(waiter.send(answer)),
             (None, Err(error)) => break error.to_string(),
             (None, Ok(_)) => break "unexpected answer".to_owned(),
         }
     };
-    *ended.locked() = Some(reason);
-    pending.locked().clear();
+    replies.locked().end(reason);
     writer.close();
 }
 
@@ -394,24 +369,26 @@ impl RemoteView {
     pub fn actions(&self) -> &[Action] { &self.actions }
     pub fn can(&self, action: Action) -> bool { self.actions.contains(&action) }
     pub fn source_seq(&self) -> u64 { self.source_seq.load(Ordering::Acquire) }
-    pub fn ended(&self) -> Option<String> { self.ended.locked().clone() }
+    pub fn ended(&self) -> Option<String> { self.replies.locked().ended.clone() }
 
     async fn call(&self, body: Body) -> Result<Body> {
         struct InFlight<'a>(Option<&'a RemoteView>);
         impl Drop for InFlight<'_> {
             fn drop(&mut self) {
                 if let Some(view) = self.0 {
-                    *view.ended.locked() = Some("the remote call ended without a reply".into());
-                    view.pending.locked().clear();
+                    view.replies.locked().end("the remote call ended without a reply".into());
                     view.conn.close(0, b"call cancelled");
                 }
             }
         }
 
         let mut send_half = self.send.lock().await;
-        if let Some(reason) = self.ended() { return Err(refused(reason)); }
         let (tx, rx) = oneshot::channel();
-        self.pending.locked().push_back(tx);
+        {
+            let mut replies = self.replies.locked();
+            if let Some(reason) = &replies.ended { return Err(refused(reason.clone())); }
+            replies.pending = Some(tx);
+        }
         let mut in_flight = InFlight(Some(self));
         send_idle(&mut send_half, body, self.io_limit).await?;
         let reply = tokio::time::timeout(self.io_limit, rx).await
@@ -446,25 +423,22 @@ impl RemoteView {
 mod test_hooks {
     use omgui_util_api::LockExt;
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{LazyLock, Mutex};
     use tokio::sync::oneshot;
 
     type DriveBarrier = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
-    fn drive_barriers() -> &'static Mutex<HashMap<String, DriveBarrier>> {
-        static BARRIERS: OnceLock<Mutex<HashMap<String, DriveBarrier>>> = OnceLock::new();
-        BARRIERS.get_or_init(Default::default)
-    }
+    static BARRIERS: LazyLock<Mutex<HashMap<String, DriveBarrier>>> = LazyLock::new(Default::default);
 
     pub(super) fn install_drive_barrier(session: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered_tx, entered_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
-        drive_barriers().locked().insert(session.to_owned(), (entered_tx, release_rx));
+        BARRIERS.locked().insert(session.to_owned(), (entered_tx, release_rx));
         (entered_rx, release_tx)
     }
 
     pub(super) async fn pause_drive(session: &str) {
-        let barrier = drive_barriers().locked().remove(session);
+        let barrier = BARRIERS.locked().remove(session);
         if let Some((entered_tx, release_rx)) = barrier {
             let _ = entered_tx.send(());
             let _ = release_rx.await;

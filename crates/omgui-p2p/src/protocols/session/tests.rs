@@ -140,10 +140,10 @@ async fn a_fork_uses_only_its_own_filtered_seed_even_while_an_older_view_updates
     }
     drop(tx);
     let seq = Arc::new(AtomicU64::new(8));
-    let ended = Arc::new(Mutex::new(None));
-    pump(Box::new(rx), view.clone(), seq.clone(), Pending::default(), ended.clone()).await;
+    let replies = Arc::new(Mutex::new(Replies::default()));
+    pump(Box::new(rx), view.clone(), seq.clone(), replies.clone(), Duration::from_secs(30)).await;
     assert_eq!(seq.load(Ordering::Acquire), 10);
-    assert_eq!(ended.locked().as_deref(), Some("patch 12 is not next after 10"));
+    assert_eq!(replies.locked().ended.as_deref(), Some("patch 12 is not next after 10"));
     for expected in [3, 4] {
         assert!(matches!(events.try_recv(), Some(Event::Patch(p)) if p.seq == expected));
     }
@@ -264,7 +264,10 @@ async fn cancelled_remote_view_call_reclaims_stream_quota() {
             entered = entered_rx => entered.unwrap(),
             res = &mut drive_fut => panic!("drive finished before cancellation: {res:?}"),
         }
+        let mut queued = Box::pin(view.prompt("waiting for the drive"));
+        assert!(futures::poll!(&mut queued).is_pending());
         drop(drive_fut);
+        assert_eq!(queued.await.unwrap_err().code, Errc::Rejected);
     })
     .await
     .unwrap();

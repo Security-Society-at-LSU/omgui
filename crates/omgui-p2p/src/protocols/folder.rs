@@ -220,19 +220,14 @@ async fn run_cancellable<T>(cancel: &GuardedCancel, fut: impl Future<Output = Re
     }
 }
 
-pub(crate) async fn serve(node: Node, conn: Connection, mut stream: Stream) -> Result<()> {
-    let mut closed = conn.closed_watch();
-    let cancel = CancelToken { closed: Some(closed.clone()), ..CancelToken::new() };
+pub(crate) async fn serve(node: &Node, conn: &Connection, stream: &mut Stream) -> Result<()> {
+    let cancel = CancelToken { closed: Some(conn.closed_watch()), ..CancelToken::new() };
     let hooks = Hooks::with_budgets(
         node.0.config.limits.clone(),
         Arc::clone(&node.0.protocols.transfer_memory),
         Arc::clone(&node.0.protocols.blocking_jobs),
     );
-    tokio::select! {
-        biased;
-        _ = closed.wait_for(Option::is_some) => Err(cancelled_err()),
-        result = serve_inner(&node.0.grants, conn.remote(), &mut stream, cancel, hooks) => result,
-    }
+    serve_inner(&node.0.grants, conn.remote(), stream, cancel, hooks).await
 }
 
 async fn serve_inner(grants: &GrantService, peer: NodeId, stream: &mut Stream, external_cancel: CancelToken, hooks: Hooks) -> Result<()> {

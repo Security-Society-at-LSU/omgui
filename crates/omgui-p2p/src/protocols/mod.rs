@@ -6,13 +6,11 @@ pub mod session;
 use crate::NodeId;
 use crate::auth::DEFAULT_MAX_INACTIVE_PEERS;
 use crate::node::{Inner, Node};
-use crate::transport::{Connection, Handler, SendHalf, Stream};
+use crate::transport::{Connection, Discovery, SendHalf, Stream};
 use crate::wire::{self, Envelope};
-use futures::FutureExt;
-use futures::future::BoxFuture;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -85,31 +83,9 @@ impl PeerQuota {
     }
 
     pub fn try_reserve(self: &Arc<Self>, peer: NodeId, amount: usize) -> Result<QuotaReservation> {
-        if amount > 0 {
-            let mut state = self.state.locked();
-            Self::check_and_commit(&mut state, peer, amount, self.per_peer_limit, self.global_limit, self.resource)?;
-        }
-        Ok(QuotaReservation { quota: Arc::clone(self), peer, amount })
-    }
-
-    fn check_and_commit(
-        state: &mut QuotaState,
-        peer: NodeId,
-        additional: usize,
-        per_peer_limit: usize,
-        global_limit: usize,
-        resource: &'static str,
-    ) -> Result<()> {
-        let peer_used = state.per_peer.get(&peer).copied().unwrap_or(0);
-        if peer_used.checked_add(additional).is_none_or(|next| next > per_peer_limit) {
-            return Err(omgui_util_api::error::err(Errc::Busy, format!("server busy; peer {resource} limit reached")));
-        }
-        if state.global_used.checked_add(additional).is_none_or(|next| next > global_limit) {
-            return Err(omgui_util_api::error::err(Errc::Busy, format!("server busy; global {resource} limit reached")));
-        }
-        state.global_used += additional;
-        *state.per_peer.entry(peer).or_insert(0) += additional;
-        Ok(())
+        let mut reservation = QuotaReservation { quota: self.clone(), peer, amount: 0 };
+        reservation.grow(amount)?;
+        Ok(reservation)
     }
 
     #[cfg(test)]
@@ -135,15 +111,18 @@ impl QuotaReservation {
         if additional == 0 {
             return Ok(());
         }
-        let mut state = self.quota.state.locked();
-        PeerQuota::check_and_commit(
-            &mut state,
-            self.peer,
-            additional,
-            self.quota.per_peer_limit,
-            self.quota.global_limit,
-            self.quota.resource,
-        )?;
+        let quota = &self.quota;
+        let mut state = quota.state.locked();
+        let peer_used = state.per_peer.get(&self.peer).copied().unwrap_or(0);
+        let busy = |scope| omgui_util_api::error::err(Errc::Busy, format!("server busy; {scope} {} limit reached", quota.resource));
+        if peer_used.checked_add(additional).is_none_or(|next| next > quota.per_peer_limit) {
+            return Err(busy("peer"));
+        }
+        if state.global_used.checked_add(additional).is_none_or(|next| next > quota.global_limit) {
+            return Err(busy("global"));
+        }
+        state.global_used += additional;
+        *state.per_peer.entry(self.peer).or_default() += additional;
         self.amount += additional;
         Ok(())
     }
@@ -181,32 +160,110 @@ impl ProtocolState {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum OverloadReply {
+#[derive(Clone)]
+pub(crate) enum Protocol {
     Control,
-    Frame,
+    Session,
+    Folder,
+    Added(Arc<extra::AddedProtocol>),
 }
 
-impl OverloadReply {
-    async fn send(self, tx: &mut SendHalf, reason: &str) -> Result<()> {
-        match self {
-            Self::Control => wire::send(tx, &wire::ControlFrame::ack(Some(reason.to_owned()))).await,
-            Self::Frame => wire::send(tx, &wire::Frame::ack(Some(reason.to_owned()))).await,
+pub(crate) static PROTOCOLS: &[(&[u8], Protocol)] = &[
+    (wire::CONTROL, Protocol::Control),
+    (wire::SESSION, Protocol::Session),
+    (wire::FOLDER, Protocol::Folder),
+];
+
+pub(crate) struct Router {
+    node: Weak<Inner>,
+    routes: BTreeMap<Vec<u8>, Protocol>,
+}
+
+impl Router {
+    pub fn new(node: Weak<Inner>, added: Vec<extra::AddedProtocol>) -> Self {
+        let builtins = PROTOCOLS.iter().map(|(label, protocol)| (label.to_vec(), protocol.clone()));
+        let mut routes: BTreeMap<_, _> = builtins.collect();
+        for protocol in added {
+            routes.insert(protocol.label(), Protocol::Added(Arc::new(protocol)));
+        }
+        Self { node, routes }
+    }
+
+    pub fn labels(&self) -> impl Iterator<Item = &[u8]> {
+        self.routes.keys().map(Vec::as_slice)
+    }
+
+    pub fn discovered(&self, event: Discovery) {
+        if let Some(inner) = self.node.upgrade() {
+            Node(inner).discovered(event);
+        }
+    }
+
+    pub fn dispatch(&self, conn: Connection) {
+        match self.routes.get(conn.alpn()) {
+            Some(protocol) => {
+                tokio::spawn(protocol.clone().accept(self.node.clone(), conn));
+            }
+            None => conn.close(0x404, b"no handler"),
         }
     }
 }
 
-pub(crate) struct Protocol {
-    pub label: &'static [u8],
-    pub overload: OverloadReply,
-    pub serve: fn(Node, Connection, Stream) -> BoxFuture<'static, Result<()>>,
-}
+impl Protocol {
+    async fn overloaded(&self, tx: &mut SendHalf, reason: String) -> Result<()> {
+        match self {
+            Self::Control => wire::send(tx, &wire::ControlFrame::ack(Some(reason))).await,
+            _ => wire::send(tx, &wire::Frame::ack(Some(reason))).await,
+        }
+    }
 
-pub(crate) static PROTOCOLS: &[Protocol] = &[
-    Protocol { label: wire::CONTROL, overload: OverloadReply::Control, serve: |node, conn, stream| control::serve(node, conn, stream).boxed() },
-    Protocol { label: wire::SESSION, overload: OverloadReply::Frame, serve: |node, conn, stream| session::serve(node, conn, stream).boxed() },
-    Protocol { label: wire::FOLDER, overload: OverloadReply::Frame, serve: |node, conn, stream| folder::serve(node, conn, stream).boxed() },
-];
+    async fn accept(self, node: Weak<Inner>, conn: Connection) {
+        let peer = conn.remote();
+        while let Ok(mut stream) = conn.accept_stream().await {
+            let Some(inner) = node.upgrade() else { return };
+            let permit = match inner.protocols.streams.try_reserve(peer, 1) {
+                Ok(permit) => permit,
+                Err(error) => {
+                    let timeout = inner.config.limits.overload_reply_timeout;
+                    let _ = tokio::time::timeout(timeout, self.overloaded(&mut stream.send, error.message)).await;
+                    continue;
+                }
+            };
+            let (protocol, conn) = (self.clone(), conn.clone());
+            tokio::spawn(async move {
+                let _permit = permit;
+                let node = Node(inner);
+                if conn.alpn() != wire::CONTROL {
+                    node.peer_connected(peer);
+                }
+                let mut closed = conn.closed_watch();
+                let result = tokio::select! {
+                    biased;
+                    _ = closed.wait_for(Option::is_some) => {
+                        let message = match protocol {
+                            Self::Control => "control stream closed",
+                            Self::Session => "session stream closed",
+                            Self::Folder => "folder request cancelled",
+                            Self::Added(_) => "protocol stream closed",
+                        };
+                        Err(omgui_util_api::error::err(Errc::Cancelled, message))
+                    }
+                    result = async {
+                        match &protocol {
+                            Self::Control => control::serve(&node, &conn, &mut stream).await,
+                            Self::Session => session::serve(&node, peer, stream).await,
+                            Self::Folder => folder::serve(&node, &conn, &mut stream).await,
+                            Self::Added(added) => extra::serve(&node, peer, stream, added).await,
+                        }
+                    } => result,
+                };
+                if let Err(error) = result {
+                    tracing::debug!(%peer, %error, "peer stream ended");
+                }
+            });
+        }
+    }
+}
 
 pub(crate) async fn open(node: &Node, peer: NodeId, label: &[u8], opening: &impl prost::Message) -> Result<(Connection, Stream)> {
     let timeout = node.0.config.limits.handshake_idle_timeout;
@@ -227,40 +284,6 @@ pub(crate) async fn open(node: &Node, peer: NodeId, label: &[u8], opening: &impl
         return Err(error);
     }
     Ok((conn, stream))
-}
-
-pub(crate) fn handler<F>(node: Weak<Inner>, overload: OverloadReply, serve: F) -> Handler
-where F: Fn(Node, Connection, Stream) -> BoxFuture<'static, Result<()>> + Send + Sync + 'static {
-    let serve = Arc::new(serve);
-    Arc::new(move |conn: Connection| {
-        let (node, serve) = (node.clone(), Arc::clone(&serve));
-        async move {
-            while let Ok(mut stream) = conn.accept_stream().await {
-                let Some(inner) = node.upgrade() else { return };
-                let peer = conn.remote();
-                let permit = match inner.protocols.streams.try_reserve(peer, 1) {
-                    Ok(permit) => permit,
-                    Err(error) => {
-                        let timeout = inner.config.limits.overload_reply_timeout;
-                        let _ = tokio::time::timeout(timeout, overload.send(&mut stream.send, &error.message)).await;
-                        continue;
-                    }
-                };
-                let (serve, conn) = (Arc::clone(&serve), conn.clone());
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let node = Node(inner);
-                    if conn.alpn() != wire::CONTROL {
-                        node.peer_connected(peer);
-                    }
-                    if let Err(error) = serve(node, conn, stream).await {
-                        tracing::debug!(%peer, %error, "peer stream ended");
-                    }
-                });
-            }
-        }
-        .boxed()
-    })
 }
 
 #[cfg(test)]

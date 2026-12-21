@@ -1,5 +1,5 @@
 use crate::node::Node;
-use crate::transport::{Connection, Stream};
+use crate::transport::Stream;
 use crate::wire::{self, Ack, Body, Envelope, Frame};
 use crate::{NodeId, refused};
 use futures::future::BoxFuture;
@@ -65,31 +65,20 @@ impl Authorize for WeakSlot {
     }
 }
 
-pub(crate) async fn serve(node: Node, conn: Connection, mut stream: Stream, protocol: AddedProtocol) -> Result<()> {
-    let mut closed = conn.closed_watch();
-    let peer = conn.remote();
-    let limits = node.0.config.limits.clone();
-    tokio::select! {
-        biased;
-        _ = closed.wait_for(Option::is_some) => Err(omgui_util_api::error::err(Errc::Cancelled, "protocol stream closed")),
-        result = async {
-            wire::expect_idle::<Frame>(&mut stream.recv, limits.handshake_idle_timeout).await?;
-            let _lease = tokio::time::timeout(
-                limits.handshake_idle_timeout,
-                node.0.grants.challenge_leased(peer, &mut stream),
-            )
-            .await
-            .map_err(|_| omgui_util_api::error::err(Errc::Timeout, "protocol challenge timed out"))??;
-            let (resource, action) = &protocol.required;
-            let error = (!node.0.grants.covers(peer, resource, *action)).then(|| format!("no grant for {} on this node", protocol.name));
-            wire::send_idle(&mut stream.send, &Frame::ack(error.clone()), limits.io_idle_timeout).await?;
-            if let Some(error) = error {
-                return Err(refused(error));
-            }
-            (protocol.handler)(peer, stream).await;
-            Ok(())
-        } => result,
+pub(crate) async fn serve(node: &Node, peer: NodeId, mut stream: Stream, protocol: &AddedProtocol) -> Result<()> {
+    let limits = &node.0.config.limits;
+    wire::expect_idle::<Frame>(&mut stream.recv, limits.handshake_idle_timeout).await?;
+    let _lease = tokio::time::timeout(limits.handshake_idle_timeout, node.0.grants.challenge_leased(peer, &mut stream))
+        .await
+        .map_err(|_| omgui_util_api::error::err(Errc::Timeout, "protocol challenge timed out"))??;
+    let (resource, action) = &protocol.required;
+    let error = (!node.0.grants.covers(peer, resource, *action)).then(|| format!("no grant for {} on this node", protocol.name));
+    wire::send_idle(&mut stream.send, &Frame::ack(error.clone()), limits.io_idle_timeout).await?;
+    if let Some(error) = error {
+        return Err(refused(error));
     }
+    (protocol.handler)(peer, stream).await;
+    Ok(())
 }
 
 pub(crate) async fn open(node: &Node, peer: NodeId, name: &str, version: u32) -> Result<Stream> {

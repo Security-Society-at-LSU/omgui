@@ -58,15 +58,6 @@ impl ManualClock {
     fn advance(&self, delta_ms: i64) { self.0.fetch_add(delta_ms, Ordering::AcqRel); }
 }
 
-fn duplex_pair(buffer: usize) -> (Stream, Stream) {
-    let (a_rx, b_tx) = tokio::io::duplex(buffer);
-    let (b_rx, a_tx) = tokio::io::duplex(buffer);
-    (
-        Stream { send: Box::new(a_tx), recv: Box::new(a_rx) },
-        Stream { send: Box::new(b_tx), recv: Box::new(b_rx) },
-    )
-}
-
 #[cfg(any(target_os = "linux", windows))]
 struct StageBarrier {
     reached: tokio::sync::oneshot::Receiver<()>,
@@ -164,7 +155,7 @@ impl FolderHarness {
     }
 
     async fn open(&self, guest: &GrantService, request: FolderRequest, cancel: CancelToken, hooks: Hooks) -> Result<Transfer> {
-        let (mut client, mut server) = duplex_pair(64 * 1024);
+        let (mut client, mut server) = crate::transport::duplex_pair();
         let grants = self.owner_grants.clone();
         let peer = guest.key();
         let task = tokio::spawn(async move { serve_inner(&grants, peer, &mut server, cancel, hooks).await });
