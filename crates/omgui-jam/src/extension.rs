@@ -73,7 +73,14 @@ pub fn manifest() -> Manifest {
 fn dispatch(app: &mut Runtime, call: ToolCall) -> Result<String, String> {
     let spec = board_specs().iter().find(|spec| spec.tool.name == call.name).ok_or("unknown board tool")?;
     let op = (spec.parse)(call.args).map_err(|error| error.to_string())?;
-    handle(app, &call.ctx.session, op)
+    let caller = call.ctx.session.as_str();
+    let root = root_of(app, caller).ok_or("This session is not in a jam. The user can start one by sending jammin.")?;
+    board::join(app, &root, caller)?;
+    let mut result = board::handle(app, &root, caller, op);
+    let snapshot = app.board(&root)?;
+    let text = match &mut result { Ok(text) | Err(text) => text };
+    let _ = write!(text, "\n\n{} unread", unread_count(&snapshot, caller));
+    result
 }
 
 struct Definition {
@@ -104,26 +111,6 @@ fn spec<A: DeserializeOwned + JsonSchema + 'static>(name: &str, description: &st
             read_only: true, destructive: false },
         parse: Box::new(move |args| serde_json::from_value(args).map(op)),
     }
-}
-
-fn handle(app: &mut Runtime, caller: &str, op: Op) -> Result<String, String> {
-    let root = root_of(app, caller).ok_or("This session is not in a jam. The user can start one by sending jammin.")?;
-    board::join(app, &root, caller)?;
-    let mut result = match op {
-        Op::Done(args) => runner::done(app, caller, args),
-        Op::GraphWrite(_) if caller != root => Err("Only the jam lead can change the graph. Use jam_graph to read it.".into()),
-        Op::GraphWrite(args) => runner::write_graph(app, &root, args.run.as_deref(), &args.toml, args.paused),
-        Op::Incident(_) if caller != root => Err("Only the jam lead can resolve incidents.".into()),
-        Op::Incident(args) => incident_action(&args.action, args.outcome).and_then(|action| {
-            runner::resolve_incident(app, &root, &args.run, args.incident, action, caller)?;
-            Ok(format!("Resolved jam incident {}#{}.", args.run, args.incident))
-        }),
-        op => board::handle(app, &root, caller, op),
-    };
-    let snapshot = app.board(&root)?;
-    let text = match &mut result { Ok(text) | Err(text) => text };
-    let _ = write!(text, "\n\n{} unread", unread_count(&snapshot, caller));
-    result
 }
 
 fn unread_count(board: &Board, viewer: &str) -> usize {
@@ -174,14 +161,9 @@ A JSON object on the last non-empty stdout line can override the exit mapping wi
 While it runs, a program can print status lines such as {\"status\": \"tests\", \"step\": 2, \"steps\": 5} (no outcome key); the graph shows the latest one and a progress bar on its node. \
 Unless the board is on Full access, new program commands wait for the user's approval before they run.";
 
-fn first_prompt(app: &Runtime, parent: &str) -> Option<String> {
-    let root = root_of(app, parent)?;
-    opening_prompt(app, &root, "", None)
-}
-
 fn opening_prompt(app: &Runtime, root: &str, viewer: &str, pending: Option<&crate::run::Start>) -> Option<String> {
     let board = app.services.boards.load(root).ok()?;
-    let effective = runner::effective_settings(app, root, &board).ok()?;
+    let effective = runner::effective_settings(app, root, &board.settings).ok()?;
     let mut text = String::new();
     write_introduction(&mut text, &board, viewer, effective.jam.first_prompt_titles, pending);
     Some(text)
@@ -219,11 +201,6 @@ fn create(app: &mut Runtime, session: &str) -> Result<(String, bool), String> {
     Ok((root, created))
 }
 
-fn open(app: &mut Runtime, session: &str) -> Result<String, String> {
-    let (root, _) = create(app, session)?;
-    Ok(root)
-}
-
 fn prepare_send(app: &mut Runtime, id: &str, command: Option<&str>) -> Option<String> {
     let mut design_graph = false;
     let (root, first) = if let Some(text) = command {
@@ -239,13 +216,15 @@ fn prepare_send(app: &mut Runtime, id: &str, command: Option<&str>) -> Option<St
         } else {
             design_graph = true;
         }
+        if root != id { return None; }
         (root, created)
     } else {
-        (root_of(app, id)?, false)
+        let root = root_of(app, id)?;
+        if root != id { return pings::context(app, &root, id); }
+        (root, false)
     };
-    if root != id { return None; }
     let board = app.services.boards.load(&root).ok()?;
-    let effective = match runner::effective_settings(app, &root, &board) {
+    let effective = match runner::effective_settings(app, &root, &board.settings) {
         Ok(effective) => effective,
         Err(error) => { app.notify(format!("Can't read jam settings: {error}")); return None; }
     };
@@ -404,18 +383,14 @@ fn process(app: &mut Runtime, call: ExtensionCall) -> RpcResult {
         ExtensionCall::Session(event) => changed(app, &event.session, event.kind),
         ExtensionCall::Action { action, payload, gesture, .. } => return actions::handle(app, &action, payload, gesture),
         ExtensionCall::Hook { session, event, data } => match event.as_str() {
-            "prompt" => {
-                let context = if root_of(app, &session).is_some_and(|root| root != session) { pings::context(app, &session) }
-                    else { prepare_send(app, &session, None) };
-                return Ok(json!(context));
-            }
+            "prompt" => return Ok(json!(prepare_send(app, &session, None))),
             "joined" => {
                 if let Some(root) = root_of(app,&session) && root != session {
                     board::join(app, &root, &session)?;
                 }
                 return Ok(Value::Null);
             }
-            "delegate" => return Ok(json!(first_prompt(app, &session))),
+            "delegate" => return Ok(json!(root_of(app, &session).and_then(|root| opening_prompt(app, &root, "", None)))),
             "admit" => return runtime::admit(app, data),
             "answer" => return incidents::answer_card(app, &session, data),
             "sendFailed" => runner::launch_settled(app, &session, false),

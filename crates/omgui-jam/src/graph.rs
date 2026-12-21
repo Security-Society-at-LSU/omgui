@@ -199,7 +199,7 @@ impl Loaded {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LoadError {
     pub file: PathBuf,
     pub line: usize,
@@ -261,7 +261,7 @@ impl Roots {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ConfigInfo {
     pub name: String,
     pub description: String,
@@ -316,6 +316,10 @@ pub fn parse(path: &Path, text: &str) -> Result<Graph, Vec<LoadError>> {
 }
 
 pub fn load(name: &str, roots: &Roots, args: BTreeMap<String, String>) -> Result<Loaded, Vec<LoadError>> {
+    load_config(name, roots, args).map(|(loaded, _)| loaded)
+}
+
+pub(crate) fn load_config(name: &str, roots: &Roots, args: BTreeMap<String, String>) -> Result<(Loaded, PathBuf), Vec<LoadError>> {
     let file = find(name, roots).ok_or_else(|| {
         let path = if valid_name(name) { roots.global.join(format!("{name}.toml")) } else { roots.global.clone() };
         vec![load_error(&path, 0, format!("unknown graph {name:?}"))]
@@ -323,7 +327,7 @@ pub fn load(name: &str, roots: &Roots, args: BTreeMap<String, String>) -> Result
     let key = omgui_exec::paths::canonicalize(&file).map_err(|error| vec![load_error(&file, 0, error.to_string())])?;
     let mut loader = Loader { roots, files: HashMap::new(), errors: Vec::new() };
     let Some(root) = loader.read(&key) else { return Err(loader.errors) };
-    loader.finish(key, root, Some(args))
+    loader.finish(key, root, Some(args)).map(|loaded| (loaded, file))
 }
 
 const SESSION_GRAPH_PATH: &str = "session graph";

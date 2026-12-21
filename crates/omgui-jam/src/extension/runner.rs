@@ -34,20 +34,22 @@ pub(super) type Key = (String, String);
 #[derive(Deserialize)]
 struct AgentDefinition { body: String, model: Option<String>, effort: Option<String> }
 
-type Definitions = BTreeMap<String, AgentDefinition>;
-
 #[derive(Default, Deserialize)]
 struct Agents {
     roles: Vec<String>,
     complete: bool,
     #[serde(default)]
-    defaults: Definitions,
-    #[serde(skip)]
-    folders: BTreeMap<PathBuf, Definitions>,
+    defaults: BTreeMap<String, AgentDefinition>,
+}
+
+#[derive(Default)]
+struct Prompts {
+    defaults: BTreeMap<String, String>,
+    folders: BTreeMap<PathBuf, BTreeMap<String, String>>,
 }
 
 struct Binding { key: Key, path: String, main: String, channel: Option<String>, terminal: bool }
-struct Active { run: Run, agents: Agents }
+struct Active { run: Run, prompts: Prompts }
 struct Notice { ask: bool, text: String }
 
 #[derive(Default)]
@@ -89,12 +91,11 @@ pub fn start_config(app: &mut Runtime, root: &str, name: &str, args: BTreeMap<St
     let board = app.board(root)?;
     let previous = board.live_run();
     if let Some(entry) = previous.filter(|_| !replace) { return Err(live_error(entry)); }
-    let effective = effective_settings(app, root, &board)?;
+    let effective = effective_settings(app, root, &board.settings)?;
     let (roots, agents) = graph_roots(app, &effective)?;
-    let file = graph::find(name, &roots);
-    let loaded = graph::load(name, &roots, args).map_err(load_errors)?;
+    let (loaded, file) = graph::load_config(name, &roots, args).map_err(load_errors)?;
     let run = prepare_run(app, loaded, effective)?;
-    install_config(app, root, previous, run, agents, name, file.as_deref())
+    install_config(app, root, previous, run, agents, name, &file)
 }
 
 pub(super) fn start_library_config(
@@ -107,30 +108,30 @@ pub(super) fn start_library_config(
     let loaded = graph::load_source_at(reviewed, path, &roots, BTreeMap::new()).map_err(load_errors)?;
     verify_current(&effective)?;
     let run = prepare_run(app, loaded, effective)?;
-    install_config(app, root, None, run, agents, name, Some(path))
+    install_config(app, root, None, run, agents, name, path)
 }
 
 fn install_config(
-    app: &mut Runtime, root: &str, previous: Option<&RunEntry>, mut run: Run, agents: Agents, name: &str, file: Option<&Path>,
+    app: &mut Runtime, root: &str, previous: Option<&RunEntry>, mut run: Run, agents: Agents, name: &str, file: &Path,
 ) -> Result<(), String> {
     run.config = Some(name.into());
     let id = run.id.clone();
     install_replacement(app, root, previous, run, agents)?;
-    if let Some(layout) = file.and_then(|file| std::fs::read_to_string(graph::layout_path(file)).ok()) {
+    if let Ok(layout) = std::fs::read_to_string(graph::layout_path(file)) {
         app.report("Can't copy the jam layout", app.services.run_store.save_layout(root, &id, &layout));
     }
     Ok(())
 }
 
 pub(super) fn settings_for_root(app: &Runtime, root: &str) -> Result<Effective, String> {
-    if !app.services.boards.exists(root) { return effective(app, root, &Default::default()); }
+    if !app.services.boards.exists(root) { return effective_settings(app, root, &Default::default()); }
     let board = app.board(root)?;
-    effective_settings(app, root, &board)
+    effective_settings(app, root, &board.settings)
 }
 
 pub(super) fn preview(app: &Runtime, root: &str, name: &str) -> Result<(Loaded, PathBuf), String> {
     let board = app.board(root)?;
-    let roots = library_graph_roots(app, &effective_settings(app, root, &board)?)?;
+    let roots = library_graph_roots(app, &effective_settings(app, root, &board.settings)?)?;
     let file = graph::find(name, &roots).ok_or_else(|| format!("No saved jam named {name:?}."))?;
     let source = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let args = graph::parse(&file, &source).map(|graph| graph.args.into_keys().map(|arg| (arg, String::new())).collect()).unwrap_or_default();
@@ -146,13 +147,13 @@ pub(super) fn save_config(app: &Runtime, root: &str, name: &str, graph: &Graph, 
 
 pub(super) fn import_config(app: &Runtime, root: &str, zip: &Path) -> Result<String, String> {
     let board = app.board(root)?;
-    let dir = effective_settings(app, root, &board)?.project_graph_dir()?.ok_or("The jam's root session has no working directory.")?;
+    let dir = effective_settings(app, root, &board.settings)?.project_graph_dir()?.ok_or("The jam's root session has no working directory.")?;
     crate::folder::import_zip(zip, &dir)
 }
 
 pub(super) fn validate_graph(app: &Runtime, root: &str, run: &Run, source: &str) -> Vec<LoadError> {
     let roots = app.board(root)
-        .and_then(|board| effective_settings(app, root, &board))
+        .and_then(|board| effective_settings(app, root, &board.settings))
         .and_then(|effective| library_graph_roots(app, &effective));
     let roots = match roots {
         Ok(roots) => roots,
@@ -168,12 +169,12 @@ pub(super) fn catalog(app: &Runtime, root: &str) -> Result<Value, String> {
         session_dir.push(effective.jam.project_dir);
         (session_dir.as_os_str() != scan_dir.as_os_str()).then_some((session_dir, scan_dir))
     });
-    let entries: Vec<_> = graph::list_configs(&roots).into_iter().map(|mut item| {
-        if !item.global && let Some((session_dir, scan_dir)) = &project_remap {
+    let mut entries = graph::list_configs(&roots);
+    if let Some((session_dir, scan_dir)) = project_remap {
+        for item in entries.iter_mut().filter(|item| !item.global) {
             item.path = session_dir.join(item.path.strip_prefix(scan_dir).unwrap());
         }
-        json!({"name":item.name,"description":item.description,"path":item.path,"global":item.global})
-    }).collect();
+    }
     Ok(json!({"configs":entries,"roles":Agents::load(app, root)?.roles}))
 }
 
@@ -198,12 +199,12 @@ fn install_replacement(app: &mut Runtime, root: &str, previous: Option<&RunEntry
         if let Some(active) = app.state.runs.active.get_mut(&key) {
             active.run = old;
         } else {
-            app.state.runs.active.insert(key.clone(), Active { run: old, agents: Agents::default() });
+            app.state.runs.active.insert(key.clone(), Active { run: old, prompts: Prompts::default() });
         }
         incidents::close_cards(app, &key);
         apply(app, &key, actions);
     }
-    let agents = agents.resolve(app, &mut run);
+    let prompts = agents.resolve(app, &mut run);
     let actions = start_prepared(&mut run, false, USER);
     if let Err(error) = app.services.save_run(root, &run) {
         if previous.is_none() { return Err(error); }
@@ -211,7 +212,7 @@ fn install_replacement(app: &mut Runtime, root: &str, previous: Option<&RunEntry
         return Ok(());
     }
     let key = (root.to_owned(), run.id.clone());
-    install_run(app, key, run, agents, actions);
+    install_run(app, key, run, prompts, actions);
     Ok(())
 }
 
@@ -231,7 +232,7 @@ fn apply_graph_inner(app: &mut Runtime, root: &str, id: Option<&str>, source: &s
     if let Some(id) = id && !board.runs.iter().any(|entry| entry.id == id) {
         return Err(format!("No jam run with ID {id:?}."));
     }
-    let effective = effective_settings(app, root, &board)?;
+    let effective = effective_settings(app, root, &board.settings)?;
     let mut key = (root.to_owned(), id.unwrap_or_default().to_owned());
     let current = id.map(|_| current_run(app, &key)).transpose()?;
     let (roots, agents) = graph_roots(app, &effective)?;
@@ -256,7 +257,7 @@ fn apply_graph_inner(app: &mut Runtime, root: &str, id: Option<&str>, source: &s
         key.1.clone_from(&run.id);
         (run, actions)
     };
-    let agents = agents.resolve(app, &mut run);
+    let prompts = agents.resolve(app, &mut run);
     for command in approvals {
         app.services.boards.approve_command(root, &command).map_err(|e| e.to_string())?;
     }
@@ -266,7 +267,7 @@ fn apply_graph_inner(app: &mut Runtime, root: &str, id: Option<&str>, source: &s
     app.services.save_run(root, &run)?;
     let result = app.services.boards.post(root, author, Some(MAIN), "Jam graph changed", &text[..text.floor_char_boundary(CONTENT_MAX.min(text.len()))]);
     app.report("Can't post jam graph change", result);
-    install_run(app, key, run, agents, actions);
+    install_run(app, key, run, prompts, actions);
     Ok((id, text))
 }
 
@@ -290,11 +291,7 @@ pub(super) struct Effective {
     limit: usize,
 }
 
-pub(super) fn effective_settings(app: &Runtime, root: &str, board: &Board) -> Result<Effective, String> {
-    effective(app, root, &board.settings)
-}
-
-fn effective(app: &Runtime, root: &str, overrides: &JamOverrides) -> Result<Effective, String> {
+pub(super) fn effective_settings(app: &Runtime, root: &str, overrides: &JamOverrides) -> Result<Effective, String> {
     let mut context = app.context(root)?;
     let project: JamOverrides = serde_json::from_value(context["overrides"].take()).map_err(|e| e.to_string())?;
     validate_jam_overrides(&project).map_err(|e| e.to_string())?;
@@ -380,9 +377,9 @@ fn start_prepared(run: &mut Run, paused: bool, by: &str) -> Vec<Action> {
     run.start()
 }
 
-fn install_run(app: &mut Runtime, key: Key, run: Run, agents: Agents, actions: Vec<Action>) {
+fn install_run(app: &mut Runtime, key: Key, run: Run, prompts: Prompts, actions: Vec<Action>) {
     if actions.is_empty() && !run.active() { return; }
-    app.state.runs.active.insert(key.clone(), Active { run, agents });
+    app.state.runs.active.insert(key.clone(), Active { run, prompts });
     incidents::close_cards(app, &key);
     apply(app, &key, actions);
     drive(app);
@@ -417,14 +414,6 @@ fn append_action_changes(summary: &mut String, actions: &[Action]) {
         }
     }
     if summary.is_empty() { summary.push_str("no nodes added, removed, started, or stopped"); }
-}
-
-pub(super) fn user_control(app: &mut Runtime, root: &str, id: &str, control: Control) -> Result<(), String> {
-    edit(app, &(root.into(), id.into()), Edit::Control(control), USER, |_| {})
-}
-
-pub(super) fn resolve_incident(app: &mut Runtime, root: &str, run: &str, id: u32, action: Resolve, by: &str) -> Result<(), String> {
-    edit(app, &(root.into(), run.into()), Edit::Resolve(id, action), by, |_| {})
 }
 
 pub(super) enum Edit {
@@ -480,7 +469,7 @@ pub(super) fn user_rerun(app: &mut Runtime, root: &str, id: &str) -> Result<(), 
     let source = graph::to_toml(graph);
     let board = app.board(root)?;
     if let Some(entry) = board.live_run() { return Err(live_error(entry)); }
-    let effective = effective_settings(app, root, &board)?;
+    let effective = effective_settings(app, root, &board.settings)?;
     let (roots, agents) = graph_roots(app, &effective)?;
     let loaded = graph::load_source_at(&source, &graph.path, &roots, run.loaded.args).map_err(load_errors)?;
     let next = prepare_run(app, loaded, effective)?;
@@ -539,9 +528,9 @@ pub fn boot(app: &mut Runtime) {
             let run = app.services.run_store.load(&root, &entry.id);
             let Some(mut run) = app.report("Can't restore jam run", run) else { continue };
             if !run.active() { continue; }
-            let agents = Agents::load(app, &root).unwrap_or_default().resolve(app, &mut run);
+            let prompts = Agents::load(app, &root).unwrap_or_default().resolve(app, &mut run);
             let key = (root.clone(), run.id.clone());
-            app.state.runs.active.insert(key.clone(), Active { run, agents });
+            app.state.runs.active.insert(key.clone(), Active { run, prompts });
             restored.push(key);
         }
         incidents::restore(app, &root, true);
@@ -577,49 +566,40 @@ impl Agents {
         serde_json::from_value(app.call(HostCall::Agents { session: root.into(), source: None })?).map_err(|e| e.to_string())
     }
 
-    fn resolve(mut self, app: &Runtime, run: &mut Run) -> Self {
-        let mut names_by_folder = BTreeMap::<&Path, BTreeSet<&str>>::new();
-        for graph in run.loaded.graphs.values() {
-            let Some(folder) = graph.folder() else { continue };
-            let names = names_by_folder.entry(folder).or_default();
-            names.extend(graph.nodes.iter().filter_map(|node| match &node.kind {
-                NodeKind::Agent(agent) => agent.agent.as_deref(),
+    fn resolve(self, app: &Runtime, run: &mut Run) -> Prompts {
+        let mut prompts = Prompts::default();
+        let bundled = run.loaded.graphs.values().filter_map(|graph| Some((graph.folder()?, &graph.nodes)))
+            .flat_map(|(folder, nodes)| nodes.iter().filter_map(move |node| match &node.kind {
+                NodeKind::Agent(agent) => Some((folder, agent.agent.as_deref()?)),
                 _ => None,
             }));
+        let mut folders = BTreeMap::<&Path, BTreeMap<String, AgentSettings>>::new();
+        let mut bodies = BTreeMap::<&Path, BTreeMap<String, String>>::new();
+        for (folder, name) in bundled.chain(run.live_bundled_agents()).collect::<BTreeSet<_>>() {
+            let Some(source) = bundled_source(folder, name) else { continue };
+            let Ok(value) = app.call(HostCall::Agents { session: String::new(), source: Some(source) }) else { continue };
+            let Ok(AgentDefinition { body, model, effort }) = serde_json::from_value(value) else { continue };
+            folders.entry(folder).or_default().insert(name.into(), AgentSettings { model, effort });
+            bodies.entry(folder).or_default().insert(name.into(), body);
         }
-        for (folder, name) in run.live_bundled_agents() {
-            names_by_folder.entry(folder).or_default().insert(name);
-        }
-        self.folders = names_by_folder.into_iter().filter_map(|(folder, names)| {
-            let definitions = names.into_iter().filter_map(|name| {
-                let source = bundled_source(folder, name)?;
-                let value = app.call(HostCall::Agents { session: String::new(), source: Some(source) }).ok()?;
-                Some((name.to_owned(), serde_json::from_value(value).ok()?))
-            }).collect::<Definitions>();
-            (!definitions.is_empty()).then(|| (folder.to_owned(), definitions))
-        }).collect();
+        prompts.folders = bodies.into_iter().map(|(folder, entries)| (folder.to_owned(), entries)).collect();
+        run.folder_agent_settings = folders.into_iter().map(|(folder, entries)| (folder.to_owned(), entries)).collect();
         run.agent_models.clear();
         run.agent_efforts.clear();
-        for (name, definition) in &self.defaults {
-            let AgentSettings { model, effort } = definition_settings(definition);
+        for (name, AgentDefinition { body, model, effort }) in self.defaults {
             if let Some(model) = model { run.agent_models.insert(name.clone(), model); }
             if let Some(effort) = effort { run.agent_efforts.insert(name.clone(), effort); }
+            prompts.defaults.insert(name, body);
         }
-        run.folder_agent_settings = self.folders.iter().map(|(folder, definitions)| {
-            let settings = definitions.iter().map(|(name, definition)| (name.clone(), definition_settings(definition))).collect();
-            (folder.clone(), settings)
-        }).collect();
-        self
-    }
-
-    fn get(&self, folder: Option<&Path>, name: &str) -> Option<&AgentDefinition> {
-        folder.and_then(|folder| self.folders.get(folder)?.get(name))
-            .or_else(|| self.defaults.get(name))
+        prompts
     }
 }
 
-fn definition_settings(definition: &AgentDefinition) -> AgentSettings {
-    AgentSettings { model: definition.model.clone(), effort: definition.effort.clone() }
+impl Prompts {
+    fn get(&self, folder: Option<&Path>, name: &str) -> Option<&str> {
+        folder.and_then(|folder| self.folders.get(folder)?.get(name))
+            .or_else(|| self.defaults.get(name)).map(String::as_str)
+    }
 }
 
 impl Services {
@@ -736,7 +716,7 @@ pub(super) fn has_queued_ask(app: &Runtime, id: &str) -> bool {
 pub fn release(app: &mut Runtime, id: &str) -> bool {
     let Some(notice) = app.state.runs.notices.get(id).and_then(VecDeque::front) else { return false };
     let text = notice.text.clone();
-    let context = pings::context(app, id);
+    let context = super::root_of(app, id).and_then(|root| pings::context(app, &root, id));
     if !app.notice(id, text, context, None, false) { return false; }
     app.report("Release capacity", app.call(HostCall::Awaiting { session: id.into(), waiting: false }));
     let queues = &mut app.state.runs.notices;
@@ -838,7 +818,7 @@ fn append_prompt(args: &mut Value, context: Option<String>) {
 fn start_args(app: &Runtime, key: &Key, start: &Start) -> Result<(Value, AgentSettings), &'static str> {
     let active = &app.state.runs.active[key];
     let folder = active.run.agent_role_folder(&start.path);
-    let definition = start.agent.as_deref().map(|name| active.agents.get(folder, name).ok_or("agent_definition_unavailable")).transpose()?;
+    let definition = start.agent.as_deref().map(|name| active.prompts.get(folder, name).ok_or("agent_definition_unavailable")).transpose()?;
     let outcomes = active.run.outcomes(&start.path).unwrap();
     let task = opening(start, definition, outcomes);
     let (model, effort) = active.run.start_settings(folder, start);
@@ -875,9 +855,9 @@ pub(super) fn enroll_channels(app: &Runtime, key: &Key, path: &str, main: &str, 
     Ok(())
 }
 
-fn opening(start: &Start, definition: Option<&AgentDefinition>, outcomes: &[String]) -> String {
+fn opening(start: &Start, definition: Option<&str>, outcomes: &[String]) -> String {
     let mut prompt = String::new();
-    if let Some(body) = definition.map(|definition| definition.body.trim()).filter(|body| !body.is_empty()) {
+    if let Some(body) = definition.map(str::trim).filter(|body| !body.is_empty()) {
         prompt.push_str(body);
         prompt.push_str("\n\n");
     }

@@ -59,13 +59,11 @@ pub(super) fn release(app: &mut Runtime, member: &str) {
     let queue = &app.state.pings;
     let Some(pending) = queue.pending.get(member) else { return };
     if queue.steering.contains_key(member) { return; }
-    if runner::suppress_ping(app, member, None) || root_of(app, member).as_deref() != Some(pending.root.as_str()) {
-        discard(app, member);
-        return;
-    }
-    let steer = member == pending.root && pending.urgent;
+    let root = if runner::suppress_ping(app, member, None) { None } else { root_of(app, member) };
+    let Some(root) = root.filter(|root| *root == pending.root) else { return discard(app, member) };
+    let steer = member == root && pending.urgent;
     let text = pending.prompt();
-    let context = if root_of(app, member).as_deref() == Some(member) { None } else { context(app, member) };
+    let context = if member == root { None } else { context(app, &root, member) };
     if !app.notice(member, text, context, Some("ping"), steer) {
         app.state.pings.pending.get_mut(member).unwrap().capacity_blocked = true;
         return;
@@ -110,11 +108,10 @@ pub(crate) fn release_blocked(app: &mut Runtime, skip: &str) {
     for id in blocked { release(app, &id); }
 }
 
-pub(super) fn context(app: &mut Runtime, member: &str) -> Option<String> {
-    let root = root_of(app, member)?;
-    super::board::join(app, &root, member).ok()?;
-    let board = app.services.boards.load(&root).ok()?;
-    let effective = runner::effective_settings(app, &root, &board).ok()?;
+pub(super) fn context(app: &mut Runtime, root: &str, member: &str) -> Option<String> {
+    super::board::join(app, root, member).ok()?;
+    let board = app.services.boards.load(root).ok()?;
+    let effective = runner::effective_settings(app, root, &board.settings).ok()?;
     let unread = board.unread(member);
     let mut text = String::new();
     digest(&mut text, &unread, effective.jam.digest_items);

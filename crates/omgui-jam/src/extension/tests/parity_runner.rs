@@ -3,9 +3,9 @@ use crate::{USER, graph, run::{NodeState, RunStatus}, settings::JamOverrides};
 use std::fs;
 
 fn dispatch(app: &Fixture, call: ExtensionCall) -> Vec<String> {
-    app.host.borrow_mut().runner = Some(RunnerTrace { limit: 4, messages: Vec::new() });
+    app.host.borrow_mut().runner_messages = Some(Vec::new());
     app.request(call).unwrap();
-    app.host.borrow_mut().runner.take().unwrap().messages
+    app.host.borrow_mut().runner_messages.take().unwrap()
 }
 
 fn command(app: &Fixture, root: &str, args: &str) -> Vec<String> {

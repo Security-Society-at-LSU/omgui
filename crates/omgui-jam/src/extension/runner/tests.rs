@@ -14,7 +14,6 @@ fn reports_graph_membership_changes_and_stopped_worker_paths() {
 
 #[test]
 fn opening_keeps_agent_body_and_outcomes() {
-    let definition = AgentDefinition { body: "Review for correctness.".into(), model: None, effort: None };
     let start = Start {
         path: "chip/review".into(), label: "chip/review".into(), agent: Some("reviewer".into()),
         prompt: "Inspect this change.".into(), harness: "omp".into(), model: None, effort: None, access: "read-only".into(),
@@ -22,6 +21,6 @@ fn opening_keeps_agent_body_and_outcomes() {
         execution: Execution::Auto, independent: false,
     };
     let outcomes = ["approve".into(), "changes".into()];
-    let prompt = opening(&start, Some(&definition), &outcomes);
+    let prompt = opening(&start, Some("Review for correctness."), &outcomes);
     assert_eq!(prompt, "Review for correctness.\n\nInspect this change.\n\nFor this node, #main is #chip.\n\nFinish by calling jam_done with outcome one of [approve, changes] and a summary.");
 }

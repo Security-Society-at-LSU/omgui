@@ -41,9 +41,9 @@ pub struct GraphArgs { run: Option<String> }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct GraphWriteArgs { pub(super) toml: String, pub(super) run: Option<String>, #[serde(default)] pub(super) paused: bool }
+pub struct GraphWriteArgs { toml: String, run: Option<String>, #[serde(default)] paused: bool }
 
-pub(super) fn handle(app: &Runtime, root: &str, caller: &str, op: Op) -> Result<String, String> {
+pub(super) fn handle(app: &mut Runtime, root: &str, caller: &str, op: Op) -> Result<String, String> {
     let boards = &app.services.boards;
     let err = |error: omgui_util_api::error::Error| error.to_string();
     Ok(match op {
@@ -100,7 +100,16 @@ pub(super) fn handle(app: &Runtime, root: &str, caller: &str, op: Op) -> Result<
             let board = app.board(root)?;
             graph_text(app, root, &board, args.run.as_deref())?
         }
-        Op::Done(_) | Op::GraphWrite(_) | Op::Incident(_) => unreachable!("the runner handles jam_done, jam_graph_write, and jam_incident"),
+        Op::Done(args) => return runner::done(app, caller, args),
+        Op::GraphWrite(_) if caller != root => return Err("Only the jam lead can change the graph. Use jam_graph to read it.".into()),
+        Op::GraphWrite(args) => return runner::write_graph(app, root, args.run.as_deref(), &args.toml, args.paused),
+        Op::Incident(_) if caller != root => return Err("Only the jam lead can resolve incidents.".into()),
+        Op::Incident(args) => {
+            let action = super::incident_action(&args.action, args.outcome)?;
+            let key = (root.to_owned(), args.run);
+            runner::edit(app, &key, runner::Edit::Resolve(args.incident, action), caller, |_| {})?;
+            format!("Resolved jam incident {}#{}.", key.1, args.incident)
+        }
     })
 }
 

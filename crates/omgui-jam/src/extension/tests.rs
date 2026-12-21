@@ -42,11 +42,6 @@ fn linked_workdirs(app: &Fixture, root: &Path) -> [PathBuf; 3] {
     [cwd, first, second]
 }
 
-struct RunnerTrace {
-    limit: usize,
-    messages: Vec<String>,
-}
-
 #[derive(Default)]
 pub(super) struct TestHost {
     data: PathBuf,
@@ -56,7 +51,7 @@ pub(super) struct TestHost {
     launches: Vec<Value>,
     settings: Vec<String>,
     answers: Vec<(String, u64, Value)>,
-    runner: Option<RunnerTrace>,
+    runner_messages: Option<Vec<String>>,
     busy_worker: Option<String>,
     closed: Vec<String>,
     cards: Vec<Value>,
@@ -84,7 +79,7 @@ impl Host for TestHost {
             HostCall::Mount {} => return Ok(json!({"root":self.data.join("extensions/jam"),"home":self.data,"global":self.data.join("jams")})),
             HostCall::Subscribe { .. } | HostCall::Changed { .. } | HostCall::Recover { .. } | HostCall::Policy { .. } | HostCall::Awaiting { .. } => (),
             HostCall::Notify { message } => {
-                if let Some(runner) = &mut self.runner { runner.messages.push(message); }
+                if let Some(messages) = &mut self.runner_messages { messages.push(message); }
             }
             HostCall::Unique {} => { self.sequence += 1; return Ok(json!(format!("run-{}", self.sequence))); }
             HostCall::Ancestors { session } => return match session.as_str() {
@@ -107,7 +102,7 @@ impl Host for TestHost {
             }
             HostCall::Agents { source: Some(source), .. } => return test_agent(&source),
             HostCall::Context { .. } => {
-                let limit = self.runner.as_ref().map_or(8, |runner| runner.limit);
+                let limit = if self.runner_messages.is_some() { 4 } else { 8 };
                 return Ok(json!({"enabled":true,"limit":limit,"cwd":self.cwd,"overrides":self.overrides}));
             }
             HostCall::Admit { request, program, .. } => {
@@ -142,9 +137,9 @@ impl Host for TestHost {
             }
             HostCall::Cancel { request } => self.closed.push(request),
             HostCall::Card { session, request, card } => {
-                if let Some(runner) = &mut self.runner && card.get("options").is_some() {
+                if let Some(messages) = &mut self.runner_messages && card.get("options").is_some() {
                     assert_eq!(session, ROOT);
-                    runner.messages.push(request);
+                    messages.push(request);
                 }
                 self.cards.push(card);
                 return Ok(json!(self.cards.len()));

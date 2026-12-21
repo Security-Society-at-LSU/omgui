@@ -1,6 +1,6 @@
 use crate::{USER, run::Control};
 
-use super::Runtime;
+use super::{Runtime, runner::Edit};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use super::{exec, incident_action, runner, snapshot::{review_token, session_board_root}};
@@ -47,7 +47,7 @@ pub(super) fn handle(app: &mut Runtime, action: &str, mut payload: Value, gestur
                 Some("validate") => {
                     let run = saved_run()?;
                     let errors = runner::validate_graph(app, &root, &run, required("source")?);
-                    Ok(Value::Array(errors.into_iter().map(|e| json!({"file":e.file,"line":e.line,"message":e.message,"node":e.node,"edge":e.edge})).collect()))
+                    Ok(json!(errors))
                 }
                 Some("apply") => {
                     let id = runner::apply_graph(app, &root, request["run"].as_str(), required("source")?, request["paused"] == true, Some(&[]))?;
@@ -65,7 +65,7 @@ pub(super) fn handle(app: &mut Runtime, action: &str, mut payload: Value, gestur
                 _ => super::library::handle(app, &root, request),
             }
         }
-        "open" => Ok(json!(super::open(app, &session)?)),
+        "open" => Ok(json!(super::create(app, &session)?.0)),
         "jamReview" | "action" => {
             let action = serde_json::from_value(payload["action"].take()).map_err(|e| e.to_string())?;
             if matches!(action, JamAction::Review { .. }) && !gesture { return Err("gesture required".into()); }
@@ -81,6 +81,7 @@ fn apply(runtime: &mut Runtime, session: &str, action: JamAction) -> Result<(), 
     let boards = &runtime.services.boards;
     let run_store = &runtime.services.run_store;
     let error = |error: omgui_util_api::error::Error| error.to_string();
+    let change = |runtime: &mut Runtime, key, edit| runner::edit(runtime, &key, edit, USER, |_| {});
     match action {
         JamAction::Post { channel, title, body } => {
             return boards.post(&root, USER, Some(&channel), &title, &body).map(drop).map_err(error);
@@ -124,9 +125,9 @@ fn apply(runtime: &mut Runtime, session: &str, action: JamAction) -> Result<(), 
             }
             return run_store.save_layout(&root, &run, "{}").map_err(error);
         }
-        JamAction::Pause { run } => runner::user_control(runtime, &root, &run, Control::Pause)?,
-        JamAction::Resume { run } => runner::user_control(runtime, &root, &run, Control::Resume)?,
-        JamAction::Cancel { run } => runner::user_control(runtime, &root, &run, Control::Cancel)?,
+        JamAction::Pause { run } => change(runtime, (root, run), Edit::Control(Control::Pause))?,
+        JamAction::Resume { run } => change(runtime, (root, run), Edit::Control(Control::Resume))?,
+        JamAction::Cancel { run } => change(runtime, (root, run), Edit::Control(Control::Cancel))?,
         JamAction::Rerun { run } => runner::user_rerun(runtime, &root, &run)?,
         JamAction::Review { run, path, token, allow } => {
             let key = (root, run);
@@ -144,7 +145,8 @@ fn apply(runtime: &mut Runtime, session: &str, action: JamAction) -> Result<(), 
             return Ok(());
         }
         JamAction::Resolve { run, incident, action, outcome } => {
-            runner::resolve_incident(runtime, &root, &run, incident, incident_action(&action, outcome)?, USER)?
+            let edit = Edit::Resolve(incident, incident_action(&action, outcome)?);
+            change(runtime, (root, run), edit)?
         }
     };
     runtime.close_sessions();

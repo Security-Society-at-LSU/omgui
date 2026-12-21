@@ -48,7 +48,7 @@ pub(super) fn handle(app: &mut Runtime, root: &str, request: serde_json::Value) 
             let entry = find(&dir, &name)?;
             if read(&entry)? != source { return Err(changed()); }
             {
-                super::open(app, root)?;
+                super::create(app, root)?;
                 let effective = runner::settings_for_root(app, root)?;
                 runner::start_library_config(app, root, &name, &entry, &source, effective, |effective| {
                     let cwd = effective.cwd.as_deref().ok_or_else(changed)?;
