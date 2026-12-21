@@ -1,4 +1,4 @@
-use super::{configured_pids, Control, Group, Limits, Owner, Protection, Snapshot, TaskBudget, Usage};
+use super::{policy, Control, Group, Limits, Owner, Protection, Snapshot, TaskBudget, Usage};
 use omgui_util_api::LockExt;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -14,14 +14,13 @@ use std::time::Duration;
 pub(crate) mod budget;
 #[path = "history.rs"]
 pub(crate) mod history;
-pub(super) use budget::{Reservation, analyzer_admission, reserve_analyzer};
-pub(super) use history::recent_memory;
+pub(super) use budget::{Reservation, reserve_analyzer};
+pub use budget::analyzer_admission;
+pub use history::recent_memory;
 
-const CGROUP: &str = "/sys/fs/cgroup";
+pub(super) const CGROUP: &str = "/sys/fs/cgroup";
 const SCOPE_PREFIX: &str = "omgui-work-";
 const MAX_GROUPS: usize = 128;
-const INSTANCE_PIDS: u64 = 8192;
-const WORKLOAD_PIDS: u64 = 1024;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(4);
 
 const KEEPER: &str = r#"
@@ -50,7 +49,7 @@ pub(super) fn pressure_root() -> Option<&'static Path> {
     MANAGER.get()?.as_ref().ok().map(|manager| manager.root.as_path())
 }
 
-pub(super) fn init() -> Protection {
+pub fn init() -> Protection {
     match MANAGER.get_or_init(|| host_limits().and_then(Manager::start).map_err(|e| format!("Linux cgroup protection unavailable: {e}"))) {
         Ok(manager) => {
             super::pressure_status();
@@ -60,11 +59,11 @@ pub(super) fn init() -> Protection {
     }
 }
 
-pub(super) fn shutdown() {
+pub fn shutdown() {
     if let Some(Ok(manager)) = MANAGER.get() { manager.shutdown(); }
 }
 
-pub(super) fn snapshot() -> Snapshot {
+pub fn snapshot() -> Snapshot {
     match MANAGER.get() {
         Some(Ok(manager)) => manager.snapshot().unwrap_or_else(|e| Snapshot::unavailable(format!("Can't read Linux workload accounting: {e}"))),
         Some(Err(reason)) => Snapshot::unavailable(reason),
@@ -72,20 +71,20 @@ pub(super) fn snapshot() -> Snapshot {
     }
 }
 
-pub(super) fn task_budget() -> Option<TaskBudget> {
+pub fn task_budget() -> Option<TaskBudget> {
     let Some(Ok(manager)) = MANAGER.get() else { return None; };
     let current = number(&manager.root, "pids.current").ok()?;
     Some(TaskBudget { current, limit: manager.limits.tasks })
 }
 
-pub(super) fn control(id: u64, action: Control) -> io::Result<()> {
+pub fn control(id: u64, action: Control) -> io::Result<()> {
     match MANAGER.get() {
         Some(Ok(manager)) => manager.control(id, action),
         _ => Err(io::Error::new(io::ErrorKind::Unsupported, "Linux process protection is not active")),
     }
 }
 
-pub(super) fn enroll(owner: Owner) -> io::Result<Option<Enrollment>> {
+pub fn enroll(owner: Owner) -> io::Result<Option<Enrollment>> {
     match MANAGER.get() {
         Some(Ok(manager)) => manager.enroll_as(owner, false).map(Some),
         _ => Ok(None),
@@ -126,6 +125,15 @@ struct Leaf {
     kill_requested: Mutex<bool>,
     analyzer: bool,
     created: std::time::Instant,
+}
+
+impl Leaf {
+    fn new(path: PathBuf, owner: Owner, analyzer: bool, stopped: Arc<AtomicBool>) -> Self {
+        Self {
+            procs: path.join("cgroup.procs"), path, owner, analyzer, stopped, created: std::time::Instant::now(),
+            entered: AtomicBool::default(), closing: Mutex::default(), kill_requested: Mutex::default(),
+        }
+    }
 }
 
 pub struct Enrollment(Arc<Leaf>);
@@ -180,7 +188,7 @@ impl Manager {
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let (root, stdin) = start_keeper(child, scope, STARTUP_TIMEOUT)?;
         let manager = Self {
-            root, limits, workload_pids: configured_pids("OMGUI_WORKLOAD_PIDS_MAX", WORKLOAD_PIDS).min((limits.tasks / 2).max(1)),
+            root, limits, workload_pids: policy::workload_pids(limits.tasks),
             keeper: Mutex::new(Some(stdin)), stopped: Arc::default(), groups: Mutex::default(),
         };
 
@@ -227,17 +235,12 @@ impl Manager {
         }
         let id = groups.last_id + 1;
         let path = self.root.join(id.to_string());
-        let procs = path.join("cgroup.procs");
         fs::create_dir(&path)?;
         if let Err(error) = fs::write(path.join("pids.max"), self.workload_pids.to_string()) {
             let _ = fs::remove_dir(&path);
             return Err(error);
         }
-        let leaf = Arc::new(Leaf {
-            owner, path, procs, stopped: Arc::clone(&self.stopped), entered: AtomicBool::new(false), closing: Mutex::new(false),
-            kill_requested: Mutex::new(false),
-            analyzer, created: std::time::Instant::now(),
-        });
+        let leaf = Arc::new(Leaf::new(path, owner, analyzer, self.stopped.clone()));
         groups.last_id = id;
         groups.rows.insert(id, Arc::clone(&leaf));
         Ok(Enrollment(leaf))
@@ -320,13 +323,12 @@ fn host_limits() -> io::Result<Limits> {
         if let Ok(value) = number(ancestor, "pids.max") { tasks = tasks.min(value); }
     }
     let cores = std::thread::available_parallelism()?.get() as u64;
-    let tasks = (tasks / 4 * 3).min(configured_pids("OMGUI_INSTANCE_PIDS_MAX", INSTANCE_PIDS));
+    let tasks = (tasks / 4 * 3).min(policy::instance_pids());
     if tasks == 0 || memory < 64 * 1024 * 1024 {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "not enough resources for a separate workload budget"));
     }
     let memory_max = memory / 8 * 7;
-    let budget_cores = (cores * 3 / 4).min((memory_max / (1024 * 1024 * 1024)).max(1));
-    Ok(Limits { tasks, memory_high: memory / 5 * 3, memory_max, cpu_percent: (budget_cores * 100).max(50) })
+    Ok(Limits { tasks, memory_high: memory / 5 * 3, memory_max, cpu_percent: policy::cpu_percent(cores, memory_max) })
 }
 
 fn usage(path: &Path) -> io::Result<Usage> {
@@ -342,16 +344,18 @@ fn usage(path: &Path) -> io::Result<Usage> {
     })
 }
 
-fn number(path: &Path, file: &str) -> io::Result<u64> {
+pub(super) fn number(path: &Path, file: &str) -> io::Result<u64> {
     let text = fs::read_to_string(path.join(file))?;
     text.trim().parse().map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn field(text: &str, key: &str) -> u64 {
+fn field(text: &str, key: &str) -> u64 { optional_field(text, key).unwrap_or_default() }
+
+pub(super) fn optional_field(text: &str, key: &str) -> Option<u64> {
     text.lines().find_map(|line| {
         let mut words = line.split_ascii_whitespace();
         if words.next()? == key { words.next()?.parse().ok() } else { None }
-    }).unwrap_or_default()
+    })
 }
 
 pub fn join_terminal(procs: &Path) -> io::Result<()> {
@@ -420,24 +424,20 @@ fn start_keeper(mut child: Child, scope: String, timeout: Duration) -> io::Resul
         mpsc::RecvTimeoutError::Timeout => io::Error::new(io::ErrorKind::TimedOut, "systemd workload scope did not become ready"),
         mpsc::RecvTimeoutError::Disconnected => io::Error::other("systemd workload keeper stopped before becoming ready"),
     })).and_then(|root| root);
-    match root {
+    let error = match root {
         Ok(root) => match child_tx.send(child) {
-            Ok(()) => Ok((root, stdin)),
+            Ok(()) => return Ok((root, stdin)),
             Err(error) => {
-                drop(stdin);
-                let mut child = error.0;
-                let _ = child.kill();
-                let _ = child.wait();
-                Err(io::Error::other("systemd workload keeper reaper stopped"))
+                child = error.0;
+                io::Error::other("systemd workload keeper reaper stopped")
             }
         },
-        Err(error) => {
-            drop(stdin);
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(error)
-        }
-    }
+        Err(error) => error,
+    };
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(error)
 }
 
 #[cfg(test)]

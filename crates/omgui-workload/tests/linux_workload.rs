@@ -33,14 +33,7 @@ fn worker(script: &str) -> Child {
     omgui_workload::track(&mut cmd, Owner::Job("pressure test".into())).unwrap().spawn().unwrap()
 }
 fn ready(child: &mut Child) -> String {
-    let mut line = String::new();
-    assert!(
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap()
-            > 0
-    );
-    line.trim().to_owned()
+    BufReader::new(child.stdout.take().unwrap()).lines().next().unwrap().unwrap().trim().to_owned()
 }
 fn release(child: &mut Child) {
     child.stdin.take().unwrap().write_all(b"go\n").unwrap();
@@ -126,21 +119,21 @@ fn wait_for(state: PressureState, timeout: Duration) {
     }
 }
 
-fn cap_private_scope() -> PathBuf {
-    let mut probe = worker("print(open('/proc/self/cgroup').read().strip())");
-    let line = ready(&mut probe);
-    assert!(probe.wait().unwrap().success());
+fn private_leaf(child: &mut Child) -> PathBuf {
+    let line = ready(child);
     let leaf = PathBuf::from("/sys/fs/cgroup").join(line.strip_prefix("0::/").unwrap());
     let root = leaf.parent().unwrap();
     assert_eq!(root.file_name(), Some(Path::new("work").as_os_str()));
-    assert!(
-        root.parent()
-            .unwrap()
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with(&format!("omgui-work-{}-", std::process::id()))
-    );
+    let scope = root.parent().unwrap().file_name().unwrap().to_string_lossy();
+    assert!(scope.starts_with(&format!("omgui-work-{}-", std::process::id())));
+    leaf
+}
+
+fn cap_private_scope() -> PathBuf {
+    let mut probe = worker("print(open('/proc/self/cgroup').read().strip())");
+    let leaf = private_leaf(&mut probe);
+    assert!(probe.wait().unwrap().success());
+    let root = leaf.parent().unwrap();
     let cap = 128 * 1024 * 1024;
     fs::write(root.join("memory.swap.max"), "0").unwrap();
     fs::write(root.join("memory.max"), cap.to_string()).unwrap();
@@ -152,13 +145,9 @@ fn cap_private_scope() -> PathBuf {
 fn hold_refuses_new_work_and_preserves_running_process_and_sample() {
     let _scope = Managed::start();
     let mut active = worker("print(open('/proc/self/cgroup').read().strip()); input()");
-    let line = ready(&mut active);
-    let leaf = PathBuf::from("/sys/fs/cgroup").join(line.strip_prefix("0::/").unwrap());
+    let leaf = private_leaf(&mut active);
     let root = leaf.parent().unwrap();
     let id = leaf.file_name().unwrap().to_str().unwrap();
-    assert_eq!(root.file_name().unwrap(), "work");
-    assert!(root.parent().unwrap().file_name().unwrap().to_string_lossy()
-        .starts_with(&format!("omgui-work-{}-", std::process::id())));
     fs::write(root.join("memory.high"), (128 * 1024 * 1024).to_string()).unwrap();
     wait_for(PressureState::Hold, Duration::from_secs(5));
     let refusal = omgui_workload::enroll(Owner::Session("new".into())).err().unwrap();

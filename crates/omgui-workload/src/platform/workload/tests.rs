@@ -2,6 +2,14 @@ use super::*;
 use std::time::Instant;
 
 impl Manager {
+    fn fixture(root: &Path, tasks: u64) -> Self {
+        fs::write(root.join("pids.current"), "0").unwrap();
+        Self {
+            root: root.into(), limits: Limits { tasks, ..Limits::default() }, workload_pids: 1,
+            keeper: Mutex::default(), stopped: Arc::default(), groups: Mutex::default(),
+        }
+    }
+
     fn enroll(&self, owner: Owner) -> io::Result<Enrollment> {
         self.create(&mut self.groups.locked(), owner, false)
     }
@@ -20,15 +28,7 @@ fn eventually(mut check: impl FnMut() -> bool) {
 #[test]
 fn confirmed_terminal_does_not_count_as_a_pending_task() {
     let temp = tempfile::tempdir().unwrap();
-    fs::write(temp.path().join("pids.current"), "0").unwrap();
-    let manager = Manager {
-        root: temp.path().into(),
-        limits: Limits { tasks: 2, ..Limits::default() },
-        workload_pids: 1,
-        keeper: Mutex::new(None),
-        stopped: Arc::default(),
-        groups: Mutex::default(),
-    };
+    let manager = Manager::fixture(temp.path(), 2);
     let terminal = manager.enroll(Owner::Terminal { id: 1, label: "shell".into() }).unwrap();
     fs::write(temp.path().join("pids.current"), "1").unwrap();
     let pending = manager.enroll(Owner::Job("pending".into()));
@@ -47,11 +47,7 @@ fn confirmed_terminal_does_not_count_as_a_pending_task() {
 fn child_membership_requires_the_exact_registered_leaf() {
     let mut groups = Groups::default();
     let path = Path::new(CGROUP).join("user.slice/omgui-work-123-0123456789abcdef.scope/work/29");
-    groups.rows.insert(29, Arc::new(Leaf {
-        owner: Owner::Session("chat".into()), procs: path.join("cgroup.procs"), path,
-        stopped: Arc::default(), entered: AtomicBool::new(false), closing: Mutex::default(), kill_requested: Mutex::default(),
-        analyzer: false, created: Instant::now(),
-    }));
+    groups.rows.insert(29, Arc::new(Leaf::new(path, Owner::Session("chat".into()), false, Arc::default())));
     let membership = "0::/user.slice/omgui-work-123-0123456789abcdef.scope/work/29\n";
     let group = groups.member(membership).unwrap();
     assert_eq!(group.cgroup_name(), Some("/user.slice/omgui-work-123-0123456789abcdef.scope/work/29"));
@@ -64,12 +60,8 @@ fn child_membership_requires_the_exact_registered_leaf() {
 #[test]
 fn child_observes_only_its_local_oom_events_and_successful_app_stops() {
     let temp = tempfile::tempdir().unwrap();
-    fs::write(temp.path().join("pids.current"), "0").unwrap();
     fs::write(temp.path().join("memory.events"), "oom_kill 8\n").unwrap();
-    let manager = Manager {
-        root: temp.path().into(), limits: Limits { tasks: 4, ..Limits::default() }, workload_pids: 1,
-        keeper: Mutex::new(None), stopped: Arc::default(), groups: Mutex::default(),
-    };
+    let manager = Manager::fixture(temp.path(), 4);
     let first = manager.enroll(Owner::Session("chat".into())).unwrap();
     let second = manager.enroll(Owner::Session("other".into())).unwrap();
     assert_eq!(first.kernel_oom_kills(), None);
@@ -90,15 +82,7 @@ fn child_observes_only_its_local_oom_events_and_successful_app_stops() {
 #[test]
 fn closing_terminal_is_thawed_and_cannot_be_paused_again() {
     let temp = tempfile::tempdir().unwrap();
-    fs::write(temp.path().join("pids.current"), "0").unwrap();
-    let manager = Manager {
-        root: temp.path().into(),
-        limits: Limits { tasks: 2, ..Limits::default() },
-        workload_pids: 1,
-        keeper: Mutex::new(None),
-        stopped: Arc::default(),
-        groups: Mutex::default(),
-    };
+    let manager = Manager::fixture(temp.path(), 2);
     let terminal = manager.enroll(Owner::Terminal { id: 1, label: "shell".into() }).unwrap();
     terminal.entered();
     let id = manager.groups.locked().last_id;
@@ -125,16 +109,8 @@ fn enrollment_can_reuse_a_command_without_advancing_the_file_offset() {
     let procs = temp.path().join("cgroup.procs");
     fs::write(&procs, "original").unwrap();
     let stopped = Arc::new(AtomicBool::new(false));
-    let enrollment = Enrollment(Arc::new(Leaf {
-        owner: Owner::Job("reusable command".into()),
-        path: temp.path().into(),
-        procs: procs.clone(),
-        stopped: Arc::clone(&stopped),
-        entered: AtomicBool::new(false),
-        closing: Mutex::new(false),
-        kill_requested: Mutex::default(),
-        analyzer: false, created: Instant::now(),
-    }));
+    let leaf = Leaf::new(temp.path().into(), Owner::Job("reusable command".into()), false, stopped.clone());
+    let enrollment = Enrollment(Arc::new(leaf));
     let mut command = Command::new("/bin/true");
     enrollment.attach(&mut command).unwrap();
     for _ in 0..2 { assert!(command.status().unwrap().success()); }

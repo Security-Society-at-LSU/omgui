@@ -57,10 +57,7 @@ impl Tracked {
         if let Some(group) = &self.launch.group {
             self.command.creation_flags(super::backend::SUSPENDED);
             let mut child = self.command.spawn()?;
-            if let Err(error) = group.start(&child, true) {
-                let _ = child.start_kill();
-                return Err(error);
-            }
+            group.start(&mut child, true)?;
             return Ok(child);
         }
         self.command.spawn()

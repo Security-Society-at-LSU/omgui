@@ -1,4 +1,5 @@
 use serde::Serialize;
+#[cfg(any(windows, target_os = "linux"))]
 use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -95,7 +96,7 @@ pub struct PressureTransition {
     pub observed: PressureSignals,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct PressureStatus {
     pub state: PressureState,
     pub enforce: bool,
@@ -107,21 +108,6 @@ pub struct PressureStatus {
     pub last_transition: Option<PressureTransition>,
 }
 
-impl PressureStatus {
-    fn new(enforce: bool) -> Self {
-        Self {
-            state: PressureState::Normal,
-            enforce,
-            available: false,
-            sample_seq: 0,
-            sampled_at_unix_ms: None,
-            signals: PressureSignals::default(),
-            thresholds: THRESHOLDS,
-            last_transition: None,
-        }
-    }
-}
-
 pub fn pressure_status() -> PressureStatus {
     #[cfg(any(windows, target_os = "linux"))]
     {
@@ -131,8 +117,7 @@ pub fn pressure_status() -> PressureStatus {
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        static STATUS: LazyLock<PressureStatus> = LazyLock::new(|| PressureStatus::new(false));
-        *STATUS
+        PressureStatus::default()
     }
 }
 
@@ -145,13 +130,13 @@ pub(super) mod sampler {
     use std::{
         sync::Mutex,
         thread,
-        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+        time::{Duration, Instant},
     };
 
     const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
     const MAX_SAMPLE_GAP: Duration = Duration::from_secs(2);
     #[cfg(target_os = "linux")]
-    const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
+    use super::super::backend::{CGROUP as CGROUP_MOUNT, optional_field as field, number};
 
     pub(super) fn start(shared: &'static LazyLock<Mutex<PressureStatus>>) -> Mutex<PressureStatus> {
         let start = Instant::now();
@@ -188,13 +173,11 @@ pub(super) mod sampler {
             }
         }) {
             Ok(_) => Mutex::new(initial),
-            Err(_) => Mutex::new(PressureStatus::new(initial.enforce)),
+            Err(_) => Mutex::new(PressureStatus { enforce, ..Default::default() }),
         }
     }
 
-    fn unix_ms() -> u64 {
-        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as u64)
-    }
+    fn unix_ms() -> u64 { omgui_util_api::time::now_ms() as u64 }
 
     #[cfg(target_os = "linux")]
     pub(in crate::platform::workload) fn current_cgroup() -> Option<PathBuf> {
@@ -226,14 +209,14 @@ pub(super) mod sampler {
                 read_psi(&text, &mut signals.cgroup);
             }
             let group = &mut signals.cgroup;
-            let current = read_number(root, "memory.current");
-            group.memory_headroom_pct = read_number(root, "memory.max").zip(current)
+            let current = number(root, "memory.current").ok();
+            group.memory_headroom_pct = number(root, "memory.max").ok().zip(current)
                 .and_then(|(max, current)| percent(max.saturating_sub(current), max));
             if kind == PressureScope::Omgui {
                 group.memory_current_bytes = current;
-                group.memory_high_bytes = read_number(root, "memory.high");
-                group.swap_current_bytes = read_number(root, "memory.swap.current");
-                group.swap_max_bytes = read_number(root, "memory.swap.max");
+                group.memory_high_bytes = number(root, "memory.high").ok();
+                group.swap_current_bytes = number(root, "memory.swap.current").ok();
+                group.swap_max_bytes = number(root, "memory.swap.max").ok();
                 if let Ok(text) = fs::read_to_string(root.join("memory.events")) {
                     group.memory_high_events = field(&text, "high");
                     group.oom_kill_count = field(&text, "oom_kill");
@@ -241,11 +224,6 @@ pub(super) mod sampler {
             }
         }
         signals
-    }
-
-    #[cfg(target_os = "linux")]
-    fn read_number(root: &Path, file: &str) -> Option<u64> {
-        fs::read_to_string(root.join(file)).ok()?.trim().parse().ok()
     }
 
     #[cfg(target_os = "linux")]
@@ -260,14 +238,6 @@ pub(super) mod sampler {
             *output = words.find_map(|word| word.strip_prefix("avg10="))
                 .and_then(|number| number.parse::<f64>().ok()).filter(|number| (0.0..=100.0).contains(number));
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn field(text: &str, key: &str) -> Option<u64> {
-        text.lines().find_map(|line| {
-            let mut words = line.split_ascii_whitespace();
-            (words.next()? == key).then(|| words.next()?.parse().ok()).flatten()
-        })
     }
 
     #[cfg(target_os = "linux")]
@@ -306,10 +276,7 @@ pub(super) mod sampler {
         launch_only: bool,
     }
 
-    struct Trigger {
-        reason: PressureReason,
-        duration_s: u64,
-    }
+    type Trigger = (PressureReason, u64);
 
     struct ScopeDecision {
         watch: Option<Trigger>,
@@ -323,6 +290,7 @@ pub(super) mod sampler {
         }
 
         fn observe(&mut self, now: Duration, values: &PressureReadings, managed: bool, oom_counter_known: bool, short: bool) -> ScopeDecision {
+            use PressureReason::*;
             let t = THRESHOLDS;
             let stalls = self.some.observe(now,
                 values.memory_some_avg10_pct.is_some_and(|value| value >= t.watch_some_avg10_pct), t.entry_seconds);
@@ -338,15 +306,13 @@ pub(super) mod sampler {
                 t.entry_seconds);
             let oom = managed && values.oom_kill_delta.is_some_and(|count| count > 0);
             let hold = if oom {
-                Some(Trigger { reason: PressureReason::OomKill, duration_s: 0 })
+                Some((OomKill, 0))
             } else if short {
-                Some(Trigger { reason: PressureReason::LowMemoryHeadroom, duration_s: 0 })
+                Some((LowMemoryHeadroom, 0))
             } else {
-                severe.map(|duration_s| Trigger { reason: PressureReason::SustainedMemoryPressure, duration_s })
-                    .or_else(|| reclaim.map(|duration_s| Trigger { reason: PressureReason::SustainedWorkloadReclaim, duration_s }))
+                severe.map(|s| (SustainedMemoryPressure, s)).or_else(|| reclaim.map(|s| (SustainedWorkloadReclaim, s)))
             };
-            let watch = stalls.map(|duration_s| Trigger { reason: PressureReason::SustainedMemoryStalls, duration_s })
-                .or_else(|| low.map(|duration_s| Trigger { reason: PressureReason::LowMemoryHeadroom, duration_s }));
+            let watch = stalls.map(|s| (SustainedMemoryStalls, s)).or_else(|| low.map(|s| (LowMemoryHeadroom, s)));
             if !self.held { self.launch_only = short; }
             if oom || severe.is_some() || reclaim.is_some() { self.launch_only = false; }
             self.held |= hold.is_some();
@@ -379,6 +345,7 @@ pub(super) mod sampler {
             && readings.memory_headroom_pct.is_none_or(|value| value >= t.watch_headroom_below_pct)
     }
 
+    #[derive(Default)]
     struct Machine {
         status: PressureStatus,
         host: ScopeTiming,
@@ -391,11 +358,7 @@ pub(super) mod sampler {
 
     impl Machine {
         fn new(enforce: bool) -> Self {
-            Self {
-                status: PressureStatus::new(enforce), host: ScopeTiming::default(), cgroup: ScopeTiming::default(),
-                watch_recovery: Timer::default(), last_sample: None, last_oom_count: None,
-                last_high_count: None,
-            }
+            Self { status: PressureStatus { enforce, ..Default::default() }, ..Default::default() }
         }
 
         fn update(&mut self, now: Duration, wall_ms: u64, mut signals: PressureSignals, short: bool) {
@@ -424,37 +387,34 @@ pub(super) mod sampler {
                 .and_then(|(current, previous)| current.checked_sub(previous));
             self.status.sample_seq += 1;
             self.status.sampled_at_unix_ms = Some(wall_ms);
-            self.status.available = has_pressure_data(&signals.host) || has_pressure_data(&signals.cgroup)
-                || (managed && signals.cgroup.oom_kill_count.is_some());
+            let pressure_data = has_pressure_data(&signals.host) || has_pressure_data(&signals.cgroup);
+            self.status.available = pressure_data || (managed && signals.cgroup.oom_kill_count.is_some());
             self.status.signals = signals;
 
             let host = self.host.observe(now, &signals.host, false, false, short && !managed);
             let group = self.cgroup.observe(now, &signals.cgroup, managed, managed && self.last_oom_count.is_some(), short && managed);
             use PressureState::{Hold, Normal, Watch};
             let from = self.status.state;
+            let host_scope = Some(PressureScope::Host);
+            let first = |to, local: Option<Trigger>, group: Option<Trigger>| {
+                local.map(|(reason, seconds)| (to, host_scope, reason, seconds))
+                    .or_else(|| group.map(|(reason, seconds)| (to, cgroup_scope, reason, seconds)))
+            };
             let next = if from == Hold {
                 if self.host.held || self.cgroup.held {
                     None
-                } else if let Some(seconds) = host.recovered {
-                    Some((Watch, Some(PressureScope::Host), PressureReason::Recovered, seconds))
-                } else if let Some(seconds) = group.recovered {
-                    Some((Watch, cgroup_scope, PressureReason::Recovered, seconds))
-                } else if lost_hold {
-                    Some((Watch, previous_scope, PressureReason::ScopeChanged, 0))
                 } else {
-                    None
+                    let recovered = |seconds| (PressureReason::Recovered, seconds);
+                    first(Watch, host.recovered.map(recovered), group.recovered.map(recovered))
+                        .or_else(|| lost_hold.then_some((Watch, previous_scope, PressureReason::ScopeChanged, 0)))
                 }
-            } else if let Some((scope, trigger)) = if group.hold.as_ref().is_some_and(|trigger| trigger.reason == PressureReason::OomKill) {
-                group.hold.map(|trigger| (cgroup_scope, trigger))
-            } else {
-                host.hold.map(|trigger| (Some(PressureScope::Host), trigger)).or_else(|| group.hold.map(|trigger| (cgroup_scope, trigger)))
-            } {
-                Some((Hold, scope, trigger.reason, trigger.duration_s))
+            } else if let Some((PressureReason::OomKill, seconds)) = group.hold {
+                Some((Hold, cgroup_scope, PressureReason::OomKill, seconds))
+            } else if host.hold.is_some() || group.hold.is_some() {
+                first(Hold, host.hold, group.hold)
             } else if from == Normal {
-                host.watch.map(|trigger| (Some(PressureScope::Host), trigger)).or_else(|| group.watch.map(|trigger| (cgroup_scope, trigger)))
-                    .map(|(scope, trigger)| (Watch, scope, trigger.reason, trigger.duration_s))
+                first(Watch, host.watch, group.watch)
             } else {
-                let pressure_data = has_pressure_data(&signals.host) || has_pressure_data(&signals.cgroup);
                 self.watch_recovery.observe(now,
                     pressure_data && watch_healthy(&signals.host) && watch_healthy(&signals.cgroup), THRESHOLDS.recovery_seconds)
                     .map(|seconds| (Normal, None, PressureReason::Recovered, seconds))
@@ -487,6 +447,13 @@ pub(super) mod sampler {
             machine.status.state
         }
 
+        #[track_caller]
+        fn during(machine: &mut Machine, seconds: impl Iterator<Item = u64>, signals: PressureSignals, state: PressureState) {
+            for second in seconds {
+                assert_eq!(at(machine, second, signals), state, "at second {second}");
+            }
+        }
+
         #[test]
         fn insufficient_launch_room_holds_before_stalls_and_waits_for_stable_recovery() {
             let mut machine = Machine::new(true);
@@ -497,7 +464,7 @@ pub(super) mod sampler {
             machine.update(Duration::ZERO, 0, signals, true);
             assert_eq!(machine.status.state, Hold);
             assert_eq!(machine.status.last_transition.unwrap().reason, PressureReason::LowMemoryHeadroom);
-            for second in 1..=30 { assert_eq!(at(&mut machine, second, signals), Hold); }
+            during(&mut machine, 1..=30, signals, Hold);
             assert_eq!(at(&mut machine, 31, signals), Watch);
         }
 
@@ -505,14 +472,10 @@ pub(super) mod sampler {
         fn watch_requires_one_continuous_condition_and_resets_after_missing_readings() {
             let mut machine = Machine::new(false);
             let stall = PressureSignals { host: readings(5.0, 0.0, 30.0), ..PressureSignals::default() };
-            for t in 0..=9 {
-                assert_eq!(at(&mut machine, t, stall), Normal);
-            }
+            during(&mut machine, 0..=9, stall, Normal);
             assert_eq!(at(&mut machine, 10, PressureSignals::default()), Normal);
             let low = PressureSignals { host: readings(0.0, 0.0, 9.0), ..PressureSignals::default() };
-            for t in 11..=20 {
-                assert_eq!(at(&mut machine, t, low), Normal);
-            }
+            during(&mut machine, 11..=20, low, Normal);
             assert_eq!(at(&mut machine, 21, low), Watch);
             let change = machine.status.last_transition.unwrap();
             assert_eq!(change.scope, Some(PressureScope::Host));
@@ -543,9 +506,7 @@ pub(super) mod sampler {
                 cgroup_scope: Some(PressureScope::CurrentCgroup),
                 host: readings(0.0, 0.0, 50.0),
             };
-            for t in 0..10 {
-                assert_eq!(at(&mut machine, t, severe), Normal);
-            }
+            during(&mut machine, 0..10, severe, Normal);
             assert_eq!(at(&mut machine, 10, severe), Hold);
             let status = serde_json::to_value(machine.status).unwrap();
             assert_eq!(status["state"], "hold");
@@ -556,21 +517,15 @@ pub(super) mod sampler {
             assert_eq!(status["thresholds"]["recover_hold_headroom_above_pct"], 8.0);
 
             let healthy = PressureSignals { cgroup: readings(0.0, 0.0, 30.0), ..severe };
-            for t in 11..=40 {
-                assert_eq!(at(&mut machine, t, healthy), Hold);
-            }
+            during(&mut machine, 11..=40, healthy, Hold);
             let boundary = PressureSignals { cgroup: readings(0.0, 0.0, 8.0), ..severe };
             assert_eq!(at(&mut machine, 41, boundary), Hold);
-            for t in 42..=71 {
-                assert_eq!(at(&mut machine, t, healthy), Hold);
-            }
+            during(&mut machine, 42..=71, healthy, Hold);
             assert_eq!(at(&mut machine, 72, healthy), Watch);
             let change = machine.status.last_transition.unwrap();
             assert_eq!(change.scope, Some(PressureScope::CurrentCgroup));
             assert_eq!(change.condition_duration_s, 30);
-            for t in 73..=102 {
-                assert_eq!(at(&mut machine, t, healthy), Watch);
-            }
+            during(&mut machine, 73..=102, healthy, Watch);
             assert_eq!(at(&mut machine, 103, healthy), Normal);
         }
 
@@ -585,13 +540,9 @@ pub(super) mod sampler {
             }
             assert_eq!(machine.status.state, Hold);
             signals.host = good;
-            for t in 11..=45 {
-                assert_eq!(at(&mut machine, t, signals), Hold);
-            }
+            during(&mut machine, 11..=45, signals, Hold);
             signals.cgroup = good;
-            for t in 46..=75 {
-                assert_eq!(at(&mut machine, t, signals), Hold);
-            }
+            during(&mut machine, 46..=75, signals, Hold);
             assert_eq!(at(&mut machine, 76, signals), Watch);
             assert_eq!(machine.status.last_transition.unwrap().scope, Some(PressureScope::Omgui));
         }
@@ -625,9 +576,7 @@ pub(super) mod sampler {
 
                 signals.cgroup.memory_full_avg10_pct = Some(0.0);
                 signals.cgroup.memory_some_avg10_pct = Some(0.0);
-                for t in 24..54 {
-                    assert_eq!(at(&mut machine, t, signals), Hold);
-                }
+                during(&mut machine, 24..54, signals, Hold);
                 assert_eq!(at(&mut machine, 54, signals), Watch);
             }
         }
@@ -682,17 +631,26 @@ pub(super) mod sampler {
             let change = machine.status.last_transition.unwrap();
             assert_eq!(change.reason, PressureReason::OomKill);
             assert_eq!(change.observed.cgroup.oom_kill_delta, Some(1));
-            for t in 6..=40 {
-                assert_eq!(at(&mut machine, t, managed(None)), Hold);
-            }
-            for t in 41..=70 {
-                assert_eq!(at(&mut machine, t, managed(Some(2))), Hold);
-            }
+            during(&mut machine, 6..=40, managed(None), Hold);
+            during(&mut machine, 41..=70, managed(Some(2)), Hold);
             assert_eq!(at(&mut machine, 71, managed(Some(3))), Hold);
-            for t in 72..=101 {
-                assert_eq!(at(&mut machine, t, managed(Some(3))), Hold);
-            }
+            during(&mut machine, 72..=101, managed(Some(3)), Hold);
             assert_eq!(at(&mut machine, 102, managed(Some(3))), Watch);
+        }
+
+        #[test]
+        fn managed_oom_takes_precedence_over_simultaneous_host_pressure() {
+            let mut machine = Machine::new(true);
+            let mut signals = PressureSignals {
+                host: readings(6.0, 2.0, 3.0),
+                cgroup: PressureReadings { oom_kill_count: Some(1), ..Default::default() },
+                cgroup_scope: Some(PressureScope::Omgui),
+            };
+            during(&mut machine, 0..10, signals, Normal);
+            signals.cgroup.oom_kill_count = Some(2);
+            assert_eq!(at(&mut machine, 10, signals), Hold);
+            let change = machine.status.last_transition.unwrap();
+            assert_eq!((change.reason, change.scope, change.condition_duration_s), (PressureReason::OomKill, signals.cgroup_scope, 0));
         }
 
         #[test]
@@ -706,9 +664,7 @@ pub(super) mod sampler {
             let hot = PressureSignals { host: readings(5.0, 2.0, 4.0), ..PressureSignals::default() };
             assert_eq!(at(&mut machine, 1, hot), Normal);
             assert_eq!(at(&mut machine, 20, hot), Normal);
-            for t in 21..=29 {
-                assert_eq!(at(&mut machine, t, hot), Normal);
-            }
+            during(&mut machine, 21..=29, hot, Normal);
             assert_eq!(at(&mut machine, 30, hot), Hold);
         }
 

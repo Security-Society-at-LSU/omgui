@@ -9,7 +9,7 @@ use std::{fs, path::Path};
 const KEEP: usize = 32;
 static HISTORY: Mutex<BTreeMap<u64, MemorySample>> = Mutex::new(BTreeMap::new());
 
-pub(crate) fn recent_memory() -> Vec<MemorySample> {
+pub fn recent_memory() -> Vec<MemorySample> {
     let mut peaks: Vec<_> = HISTORY.locked().values().cloned().collect();
     peaks.sort_unstable_by_key(|peak| std::cmp::Reverse(peak.sampled_at_unix_ms));
     peaks

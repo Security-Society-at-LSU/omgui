@@ -1,13 +1,13 @@
-use super::{Control, Group, Limits, MemorySample, Owner, PressureSignals, PressureState, Protection, Snapshot, TaskBudget, Usage, pressure_status};
+use super::{policy::{self, SESSION, estimate}, Control, Group, Limits, Owner, PressureSignals, PressureState, Protection, Snapshot, TaskBudget, Usage, pressure_status};
+use crate::MemorySample;
 use omgui_util_api::LockExt;
 use std::{collections::BTreeMap, io, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle}, sync::{Arc, Mutex, OnceLock}, time::Instant};
 use windows::{Win32::{Foundation::*, System::{Diagnostics::ToolHelp::*, IO::*, JobObjects::*, Memory::*, ProcessStatus::*, SystemInformation::*, SystemServices::{JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT, JOB_OBJECT_MSG_JOB_MEMORY_LIMIT}, Threading::*}}, core::{BOOL, PWSTR}};
 
 #[path = "history.rs"]
 pub(crate) mod history;
-pub(super) use history::recent_memory;
+pub use history::recent_memory;
 
-const MIB: u64 = 1024 * 1024;
 pub(super) const SUSPENDED: u32 = CREATE_NO_WINDOW.0 | CREATE_SUSPENDED.0;
 static MANAGER: OnceLock<Result<Manager, String>> = OnceLock::new();
 
@@ -93,21 +93,18 @@ struct Hits { process: u64, memory: u64 }
 struct Leaf { charged: u64, job: Arc<Job>, owner: Owner, created: Instant, analyzer: bool, hits: Hits }
 #[derive(Default)]
 struct Groups { next: u64, rows: BTreeMap<u64, Leaf>, hits: Hits, closed: bool }
+impl Groups {
+    fn reap(&mut self) {
+        self.rows.retain(|_, leaf| Arc::strong_count(&leaf.job) > 1 || !leaf.job.accounting().is_ok_and(|a| a.ActiveProcesses == 0));
+    }
+}
+
 struct Manager { sampling: Mutex<()>, root: Job, port: OwnedHandle, low: OwnedHandle, limits: Limits, per_job: u64, groups: Mutex<Groups> }
 
 fn memory_status() -> io::Result<MEMORYSTATUSEX> {
     let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     unsafe { GlobalMemoryStatusEx(&mut status)?; }
     Ok(status)
-}
-
-fn estimate(owner: &Owner, analyzer: bool, total: u64) -> u64 {
-    if analyzer { return (total / 5).clamp(512 * MIB, 6144 * MIB); }
-    match owner {
-        Owner::Session(_) => 256 * MIB,
-        Owner::Job(label) if label.starts_with("Jam: ") => 256 * MIB,
-        _ => 32 * MIB,
-    }
 }
 
 impl Manager {
@@ -118,9 +115,9 @@ impl Manager {
         unsafe { GetSystemInfo(&mut info); }
         let page = u64::from(info.dwPageSize);
         let memory_max = total / 8 * 7 / page * page;
-        let cpu_percent = ((cores * 3 / 4).min((memory_max >> 30).max(1)) * 100).max(50);
-        let tasks = super::configured_pids("OMGUI_INSTANCE_PIDS_MAX", 8192);
-        let per_job = super::configured_pids("OMGUI_WORKLOAD_PIDS_MAX", 1024).min((tasks / 2).max(1));
+        let cpu_percent = policy::cpu_percent(cores, memory_max);
+        let tasks = policy::instance_pids();
+        let per_job = policy::workload_pids(tasks);
         let mut limits = Limits { tasks, memory_high: 0, memory_max, cpu_percent };
         let port = own(unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1)? });
         let low = own(unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification)? });
@@ -191,7 +188,7 @@ impl Manager {
             let mut state = self.groups.locked();
             self.drain(&mut state);
             let mut jobs = Vec::new();
-            state.rows.retain(|_, leaf| Arc::strong_count(&leaf.job) > 1 || !leaf.job.accounting().is_ok_and(|a| a.ActiveProcesses == 0));
+            state.reap();
             for (&id, leaf) in &state.rows {
                 let usage = leaf.job.usage(leaf.hits)?;
                 if usage.tasks > 0 { jobs.push((id, leaf.owner.clone(), leaf.job.clone(), usage)); }
@@ -219,14 +216,14 @@ impl Manager {
 
 fn manager() -> Option<&'static Manager> { MANAGER.get()?.as_ref().ok() }
 
-pub(super) fn init() -> Protection {
+pub fn init() -> Protection {
     match MANAGER.get_or_init(|| Manager::new().map_err(|e| format!("Windows Job Object protection unavailable: {e}"))) {
         Ok(m) => { pressure_status(); Protection::Active(m.limits) }
         Err(reason) => Protection::Unavailable(reason.clone()),
     }
 }
 
-pub(super) fn shutdown() {
+pub fn shutdown() {
     if let Some(m) = manager() {
         let mut state = m.groups.locked();
         state.closed = true;
@@ -235,7 +232,7 @@ pub(super) fn shutdown() {
     }
 }
 
-pub(super) fn snapshot() -> Snapshot {
+pub fn snapshot() -> Snapshot {
     match MANAGER.get() {
         Some(Ok(m)) => m.snapshot(omgui_util_api::time::now_ms() as u64).unwrap_or_else(|e| Snapshot::unavailable(format!("Windows workload accounting unavailable: {e}"))),
         Some(Err(reason)) => Snapshot::unavailable(reason),
@@ -243,12 +240,12 @@ pub(super) fn snapshot() -> Snapshot {
     }
 }
 
-pub(super) fn task_budget() -> Option<TaskBudget> {
+pub fn task_budget() -> Option<TaskBudget> {
     let m = manager()?;
     Some(TaskBudget { current: m.root.accounting().ok()?.ActiveProcesses.into(), limit: m.limits.tasks })
 }
 
-pub(super) fn control(id: u64, action: Control) -> io::Result<()> {
+pub fn control(id: u64, action: Control) -> io::Result<()> {
     if action != Control::Kill { return Err(io::Error::new(io::ErrorKind::Unsupported, "Windows workloads cannot be paused or resumed")); }
     let m = manager().ok_or_else(|| io::Error::other("Windows protection is not active"))?;
     let state = m.groups.locked();
@@ -260,11 +257,11 @@ pub(super) fn pressure() -> (PressureSignals, bool) {
     let mut signals = PressureSignals::default();
     let Ok(status) = memory_status() else { return (signals, false) };
     signals.host.memory_headroom_pct = Some(100. * status.ullAvailPhys as f64 / status.ullTotalPhys as f64);
-    let short = manager().and_then(|m| m.room(&m.groups.locked(), &status).ok()).is_some_and(|free| free < 256 * MIB);
+    let short = manager().and_then(|m| m.room(&m.groups.locked(), &status).ok()).is_some_and(|free| free < SESSION);
     (signals, short)
 }
 
-pub(super) fn analyzer_admission() -> io::Result<()> {
+pub fn analyzer_admission() -> io::Result<()> {
     if let Some(m) = manager() {
         let status = pressure_status();
         m.admit(&mut m.groups.locked(), &Owner::Job(String::new()), true, status.enforce)?;
@@ -272,7 +269,7 @@ pub(super) fn analyzer_admission() -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn enroll(owner: Owner) -> io::Result<Option<Enrollment>> { reserve(owner, false) }
+pub fn enroll(owner: Owner) -> io::Result<Option<Enrollment>> { reserve(owner, false) }
 
 pub(super) fn reserve(owner: Owner, analyzer: bool) -> io::Result<Option<Enrollment>> {
     let Some(m) = manager() else { return Ok(None) };
@@ -282,7 +279,7 @@ pub(super) fn reserve(owner: Owner, analyzer: bool) -> io::Result<Option<Enrollm
     }
     let mut state = m.groups.locked();
     if state.rows.len() >= 128 {
-        state.rows.retain(|_, leaf| Arc::strong_count(&leaf.job) > 1 || !leaf.job.accounting().is_ok_and(|a| a.ActiveProcesses == 0));
+        state.reap();
         if state.rows.len() >= 128 { return Err(io::Error::new(io::ErrorKind::WouldBlock, "workload_group_limit: 128 groups occupied")); }
     }
     m.admit(&mut state, &owner, analyzer, status.enforce)?;
@@ -310,8 +307,10 @@ impl Enrollment {
         Ok(())
     }
 
-    pub(super) fn start(&self, child: &tokio::process::Child, resume: bool) -> io::Result<()> {
-        self.assign(child.raw_handle().ok_or_else(|| io::Error::other("Missing workload process handle"))?, resume)
+    pub(super) fn start(&self, child: &mut tokio::process::Child, resume: bool) -> io::Result<()> {
+        child.raw_handle().ok_or_else(|| io::Error::other("Missing workload process handle"))
+            .and_then(|handle| self.assign(handle, resume))
+            .inspect_err(|_| { let _ = child.start_kill(); })
     }
 }
 
@@ -323,11 +322,7 @@ impl process_wrap::tokio::CommandWrapper for Enrollment {
 
     fn post_spawn(&mut self, _: &mut tokio::process::Command, child: &mut tokio::process::Child,
         core: &process_wrap::tokio::CommandWrap) -> io::Result<()> {
-        if let Err(e) = self.start(child, !core.has_wrap::<process_wrap::tokio::JobObject>()) {
-            let _ = child.start_kill();
-            return Err(e);
-        }
-        Ok(())
+        self.start(child, !core.has_wrap::<process_wrap::tokio::JobObject>())
     }
 }
 

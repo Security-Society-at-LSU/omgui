@@ -1,4 +1,4 @@
-use crate::{Control, MemorySample, Owner, Protection, Snapshot, TaskBudget};
+use crate::{Control, Owner, Protection, Snapshot, TaskBudget};
 #[cfg(any(windows, target_os = "linux"))]
 use crate::{Group, Limits};
 use std::io;
@@ -6,13 +6,40 @@ use std::io;
 use std::process::Command;
 
 #[cfg(any(windows, target_os = "linux"))]
-fn configured_pids(name: &str, fallback: u64) -> u64 {
-    match std::env::var(name) {
-        Ok(value) => value.parse::<u32>().ok().filter(|n| *n > 0).map(u64::from).unwrap_or_else(|| {
+mod policy {
+    use super::Owner;
+
+    pub(super) const MIB: u64 = 1024 * 1024;
+    pub(super) const SESSION: u64 = 256 * MIB;
+    pub(super) const JOB: u64 = 32 * MIB;
+
+    pub(super) fn analyzer(total: u64) -> u64 { (total / 5).clamp(512 * MIB, 6144 * MIB) }
+
+    pub(super) fn estimate(owner: &Owner, is_analyzer: bool, total: u64) -> u64 {
+        if is_analyzer { return analyzer(total); }
+        match owner {
+            Owner::Session(_) => SESSION,
+            Owner::Job(label) if label.starts_with("Jam: ") => SESSION,
+            Owner::Job(_) | Owner::Terminal { .. } => JOB,
+        }
+    }
+
+    pub(super) fn cpu_percent(cores: u64, memory_max: u64) -> u64 {
+        ((cores * 3 / 4).min((memory_max >> 30).max(1)) * 100).max(50)
+    }
+
+    pub(super) fn instance_pids() -> u64 { configured_pids("OMGUI_INSTANCE_PIDS_MAX", 8192) }
+
+    pub(super) fn workload_pids(tasks: u64) -> u64 {
+        configured_pids("OMGUI_WORKLOAD_PIDS_MAX", 1024).min((tasks / 2).max(1))
+    }
+
+    fn configured_pids(name: &str, fallback: u64) -> u64 {
+        let Ok(value) = std::env::var(name) else { return fallback };
+        value.parse::<u32>().ok().filter(|n| *n > 0).map(u64::from).unwrap_or_else(|| {
             eprintln!("Ignoring invalid {name}; using {fallback}");
             fallback
-        }),
-        Err(_) => fallback,
+        })
     }
 }
 
@@ -30,24 +57,9 @@ pub struct Usage {
     pub oom_kills: u64,
 }
 
-pub fn init() -> Protection { backend::init() }
-
-pub fn shutdown() { backend::shutdown() }
-
-pub fn snapshot() -> Snapshot { backend::snapshot() }
-
-pub fn task_budget() -> Option<TaskBudget> { backend::task_budget() }
-
+pub use backend::{Enrollment, analyzer_admission, control, enroll, init, recent_memory, shutdown, snapshot, task_budget};
 #[cfg(target_os = "linux")]
-pub fn launch_marker() -> Option<std::path::PathBuf> {
-    backend::budget::marker()
-}
-
-pub fn analyzer_admission() -> io::Result<()> {
-    #[cfg(any(windows, target_os = "linux"))]
-    backend::analyzer_admission()?;
-    Ok(())
-}
+pub use backend::{budget::marker as launch_marker, join_terminal, tracked_child};
 
 pub struct AnalyzerReservation {
     #[cfg(target_os = "linux")]
@@ -68,27 +80,12 @@ pub fn track_analyzer(mut command: tokio::process::Command) -> io::Result<(Track
     }
 }
 
-pub fn recent_memory() -> Vec<MemorySample> {
-    #[cfg(any(windows, target_os = "linux"))]
-    { backend::recent_memory() }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    { Vec::new() }
-}
-
 mod pressure;
 
 pub use pressure::{
     PressureReadings, PressureReason, PressureScope, PressureSignals, PressureState, PressureStatus, PressureThresholds,
     PressureTransition, pressure_status,
 };
-
-pub fn control(id: u64, action: Control) -> io::Result<()> { backend::control(id, action) }
-
-pub use backend::Enrollment;
-#[cfg(target_os = "linux")]
-pub use backend::{join_terminal, tracked_child};
-
-pub fn enroll(owner: Owner) -> io::Result<Option<Enrollment>> { backend::enroll(owner) }
 
 mod launch;
 pub use launch::{Tracked, track, track_tokio};
@@ -111,10 +108,12 @@ mod backend {
         pub(super) fn attach(self, _: &mut Command) -> io::Result<()> { Ok(()) }
     }
 
-    pub(super) fn init() -> Protection { Protection::Unavailable(REASON.into()) }
-    pub(super) fn shutdown() {}
-    pub(super) fn snapshot() -> Snapshot { Snapshot::unavailable(REASON) }
-    pub(super) fn task_budget() -> Option<TaskBudget> { None }
-    pub(super) fn control(_: u64, _: Control) -> io::Result<()> { Err(io::Error::new(io::ErrorKind::Unsupported, REASON)) }
-    pub(super) fn enroll(_: Owner) -> io::Result<Option<Enrollment>> { Ok(None) }
+    pub fn analyzer_admission() -> io::Result<()> { Ok(()) }
+    pub fn recent_memory() -> Vec<crate::MemorySample> { Vec::new() }
+    pub fn init() -> Protection { Protection::Unavailable(REASON.into()) }
+    pub fn shutdown() {}
+    pub fn snapshot() -> Snapshot { Snapshot::unavailable(REASON) }
+    pub fn task_budget() -> Option<TaskBudget> { None }
+    pub fn control(_: u64, _: Control) -> io::Result<()> { Err(io::Error::new(io::ErrorKind::Unsupported, REASON)) }
+    pub fn enroll(_: Owner) -> io::Result<Option<Enrollment>> { Ok(None) }
 }

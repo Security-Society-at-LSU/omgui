@@ -1,15 +1,13 @@
 use super::*;
-use std::{future::{pending, ready}, pin::pin, sync::atomic::{AtomicBool, Ordering}};
+use std::{future::pending, pin::Pin, task::{Context, Waker}, sync::atomic::{AtomicBool, Ordering}};
 use tokio::{sync::{OwnedSemaphorePermit, Semaphore, oneshot}, time::timeout};
 
 const IDLE: Duration = Duration::from_secs(60);
 
-async fn assert_pending(future: impl Future) {
-    tokio::select! {
-        biased;
-        _ = future => panic!("acquisition completed early"),
-        _ = ready(()) => (),
-    }
+fn pending_start<F: Future>(future: F) -> Pin<Box<F>> {
+    let mut future = Box::pin(future);
+    assert!(future.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending(), "acquisition completed early");
+    future
 }
 
 #[tokio::test]
@@ -29,8 +27,7 @@ async fn verilator_build_inputs_coalesce_but_source_changes_invalidate() {
         }, |_| true).await
     });
     started.await.unwrap();
-    let mut joined = pin!(pool.acquire(inputs, || async { Ok("duplicate".into()) }, |_| true));
-    assert_pending(joined.as_mut()).await;
+    let joined = pending_start(pool.acquire(inputs, || async { Ok("duplicate".into()) }, |_| true));
     assert_eq!(pool.usage(|_| true), (0, 0));
 
     let changed = Inputs { digest: 2, ..inputs };
@@ -59,13 +56,11 @@ async fn verilator_build_inputs_coalesce_but_source_changes_invalidate() {
 async fn failed_generation_wakes_waiters_without_unpinning_its_replacement() {
     let pool = Pool::<u8, u8>::new(1, Duration::ZERO);
     let (fail_now, gate) = oneshot::channel();
-    let mut starter = pin!(pool.acquire(1, || async {
+    let starter = pending_start(pool.acquire(1, || async {
         gate.await.unwrap();
         fail(Errc::Io, "start failed")
     }, |_| true));
-    assert_pending(starter.as_mut()).await;
-    let mut waiter = pin!(pool.acquire(1, || async { Ok(2) }, |_| true));
-    assert_pending(waiter.as_mut()).await;
+    let waiter = pending_start(pool.acquire(1, || async { Ok(2) }, |_| true));
     fail_now.send(()).unwrap();
     let error = starter.await.err().unwrap();
     assert_eq!(error.code, Errc::Io);
@@ -80,15 +75,12 @@ async fn failed_generation_wakes_waiters_without_unpinning_its_replacement() {
 #[tokio::test]
 async fn cancelled_starter_releases_capacity_or_hands_over_to_a_waiter() {
     let pool = Pool::<u8, u8>::new(1, IDLE);
-    let mut only = Box::pin(pool.acquire(1, pending, |_| true));
-    assert_pending(only.as_mut()).await;
+    let only = pending_start(pool.acquire(1, pending, |_| true));
     drop(only);
     assert_eq!(pool.status()["allocated"], 0);
 
-    let mut starter = Box::pin(pool.acquire(2, pending, |_| true));
-    assert_pending(starter.as_mut()).await;
-    let mut waiter = pin!(pool.acquire(2, || async { Ok(4) }, |_| true));
-    assert_pending(waiter.as_mut()).await;
+    let starter = pending_start(pool.acquire(2, pending, |_| true));
+    let waiter = pending_start(pool.acquire(2, || async { Ok(4) }, |_| true));
     drop(starter);
     let lease = waiter.await.unwrap();
     assert_eq!(*lease, 4);
@@ -125,10 +117,8 @@ async fn capacity_evicts_idle_and_shutdown_cancels_starts_but_preserves_leases()
     let idle = pool.acquire(2, start, |_| true).await.unwrap();
     let evicted = Arc::downgrade(&idle);
     drop(idle);
-    let mut starting = pin!(pool.acquire(3, pending, |_| true));
-    assert_pending(starting.as_mut()).await;
-    let mut waiting = pin!(pool.acquire(3, start, |_| true));
-    assert_pending(waiting.as_mut()).await;
+    let starting = pending_start(pool.acquire(3, pending, |_| true));
+    let waiting = pending_start(pool.acquire(3, start, |_| true));
     let extra = pool.acquire(4, start, |_| true).await.unwrap();
     assert!(evicted.upgrade().is_none());
     let released = Arc::downgrade(&extra);
