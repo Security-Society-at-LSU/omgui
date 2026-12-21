@@ -14,12 +14,6 @@ pub fn validate_model_name(field: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn validate_effort(field: &str, effort: Option<&str>, allowed: &[&str]) -> Result<()> {
-    let Some(effort) = effort else { return Ok(()) };
-    ensure!(allowed.contains(&effort), Errc::InvalidArgument, "{field}: {effort:?} is not one of {}", allowed.join(", "));
-    Ok(())
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemUrlOpener;
 

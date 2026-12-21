@@ -30,3 +30,16 @@ fn removing_an_absent_key_leaves_parent_containers_untouched() {
     check(JsonDoc::parse(r#"{"scalar":true}"#, "settings").unwrap());
     check(TomlDoc::parse("scalar = true\n", "config").unwrap());
 }
+
+#[test]
+fn an_explicit_model_reset_preserves_unrecognized_effort() {
+    let fields = ModelFields { effort_key: "effortLevel", efforts: &["high"], default_model: Some("default") };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let raw = r#"{"model":"default","effortLevel":"future"}"#;
+    std::fs::write(&path, raw).unwrap();
+    fields.write::<JsonDoc>(&path, &ModelSettings::default()).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    fields.write::<JsonDoc>(&path, &ModelSettings { model: Some("default".into()), effort: None }).unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "{\n  \"effortLevel\": \"future\"\n}\n");
+}

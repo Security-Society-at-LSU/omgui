@@ -1,3 +1,4 @@
+use omgui_account_api::ModelSettings;
 use omgui_util_api::error::{Context, Errc, Error, OrCode, Result, err, fail};
 use omgui_fs::Snapshot;
 use serde_json::{Map, Value};
@@ -11,22 +12,41 @@ pub trait ConfigDoc: Sized {
     fn render(&self) -> String;
 }
 
-pub fn edit_file<D: ConfigDoc>(snapshot: &mut Snapshot, text: &str, edit: impl FnOnce(&mut D) -> Result<()>) -> Result<bool> {
-    let what = snapshot.path().display().to_string();
-    let mut doc = D::parse(text, &what)?;
-    let before = doc.render();
-    edit(&mut doc)?;
-    let after = doc.render();
-    if before == after { return Ok(false); }
-    D::parse(&after, &what)?;
-    snapshot.save_checked(after.as_bytes())?;
-    Ok(true)
+pub struct ModelFields {
+    pub effort_key: &'static str,
+    pub efforts: &'static [&'static str],
+    pub default_model: Option<&'static str>,
 }
 
-pub fn load(path: &Path) -> Result<(Snapshot, String)> {
-    let snapshot = Snapshot::load(path).with_context(|| path.display())?;
-    let text = snapshot.text()?.to_owned();
-    Ok((snapshot, text))
+impl ModelFields {
+    fn load<D: ConfigDoc>(&self, path: &Path) -> Result<(Snapshot, D, ModelSettings)> {
+        let snapshot = Snapshot::load(path).with_context(|| path.display())?;
+        let doc = D::parse(snapshot.text()?, &path.display().to_string())?;
+        let model = doc.get(&["model"]).filter(|name| Some(name.as_str()) != self.default_model);
+        let effort = doc.get(&[self.effort_key]).filter(|e| self.efforts.contains(&e.as_str()));
+        Ok((snapshot, doc, ModelSettings { model, effort }))
+    }
+
+    pub fn read<D: ConfigDoc>(&self, path: &Path) -> Result<ModelSettings> {
+        self.load::<D>(path).map(|(_, _, settings)| settings)
+    }
+
+    pub fn write<D: ConfigDoc>(&self, path: &Path, settings: &ModelSettings) -> Result<()> {
+        if let Some(effort) = settings.effort.as_deref() && !self.efforts.contains(&effort) {
+            return fail(Errc::InvalidArgument, format!("{}: {effort:?} is not one of {}", self.effort_key, self.efforts.join(", ")));
+        }
+        let model = settings.model.as_deref().filter(|&name| Some(name) != self.default_model);
+        if let Some(name) = model { super::validate_model_name("model", name)?; }
+        let (mut snapshot, mut doc, current) = self.load::<D>(path)?;
+        if current == *settings { return Ok(()) }
+        let original = doc.render();
+        if current.model != settings.model { doc.set(&["model"], model)?; }
+        if current.effort != settings.effort { doc.set(&[self.effort_key], settings.effort.as_deref())?; }
+        let updated = doc.render();
+        if updated == original { return Ok(()) }
+        D::parse(&updated, &path.display().to_string())?;
+        snapshot.save_checked(updated.as_bytes())
+    }
 }
 
 fn not_a(what: &str, parent: &str, kind: &str) -> Error {
