@@ -147,18 +147,24 @@ function targetKey(target: SurfacePreviewTarget, cwd?: string): string {
   return `surface:${target.value}`;
 }
 
-function collectMarkdownTargets(texts: readonly string[], cwd?: string): Set<string> {
-  const linked = new Set<string>();
+type ReferenceMap = ReadonlyMap<string, readonly SurfaceReferenceItem[]>;
+type ParseMarkdown = (text: string, options: {math: true}) => MarkdownAstNode<never>;
+type MarkdownTargets = Map<string, readonly SurfacePreviewTarget[]>;
+
+const targetsByGallery = new WeakMap<ReferenceMap, {parseMarkdown: ParseMarkdown; targets: MarkdownTargets}>();
+
+function collectMarkdownTargets(root: MarkdownAstNode<never>): SurfacePreviewTarget[] {
+  const linked: SurfacePreviewTarget[] = [];
   function visit(node: MarkdownAstNode<never>) {
     if (node.type === 'link' || node.type === 'image') {
       const target = surfaceTarget(node.url);
-      if (target) linked.add(targetKey(target, cwd));
+      if (target) linked.push(target);
     }
     if ('children' in node) {
       for (const child of node.children) visit(child);
     }
   }
-  for (const text of texts) visit(parseMarkdownAst(text, {math: true}));
+  visit(root);
   return linked;
 }
 
@@ -174,10 +180,15 @@ export function turnSurfaceReferences(
   options: {
     working: boolean;
     cwd?: string;
-    previous?: ReadonlyMap<string, readonly SurfaceReferenceItem[]>;
+    previous?: ReferenceMap;
+    parseMarkdown?: ParseMarkdown;
   },
-): ReadonlyMap<string, readonly SurfaceReferenceItem[]> {
+): ReferenceMap {
   const {working, cwd, previous} = options;
+  const parseMarkdown: ParseMarkdown = options.parseMarkdown ?? parseMarkdownAst;
+  const cached = previous && targetsByGallery.get(previous);
+  const priorTargets = cached?.parseMarkdown === parseMarkdown ? cached.targets : undefined;
+  const targets: MarkdownTargets = new Map();
   const browserUris = new Map<string, string>();
   const result = new Map<string, readonly SurfaceReferenceItem[]>();
   let unchanged = previous !== undefined;
@@ -187,7 +198,12 @@ export function turnSurfaceReferences(
 
   function finishTurn() {
     if (lastAssistantId === undefined || !candidates.length) return;
-    const seen = collectMarkdownTargets(assistantTexts, cwd);
+    const seen = new Set<string>();
+    for (const text of assistantTexts) {
+      const linked = targets.get(text) ?? priorTargets?.get(text) ?? collectMarkdownTargets(parseMarkdown(text, {math: true}));
+      targets.set(text, linked);
+      for (const target of linked) seen.add(targetKey(target, cwd));
+    }
     const items: SurfaceReferenceItem[] = [];
     for (const candidate of candidates) {
       const key = targetKey(candidate.target, cwd);
@@ -221,6 +237,7 @@ export function turnSurfaceReferences(
     }
   }
   if (!working) finishTurn();
-  if (unchanged && previous && result.size === previous.size) return previous;
-  return result;
+  const galleries = unchanged && previous && cached && result.size === previous.size ? previous : result;
+  targetsByGallery.set(galleries, {parseMarkdown, targets});
+  return galleries;
 }

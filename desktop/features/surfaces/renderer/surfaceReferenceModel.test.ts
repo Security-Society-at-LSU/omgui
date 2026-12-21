@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {parseMarkdownAst} from '@astryxdesign/core/Markdown/parser';
 import type {Transcript, TranscriptActivity} from '../../transcript/shared/api';
 import {canonicalWebUrl, turnSurfaceReferences} from './surfaceReferenceModel';
 
@@ -193,6 +194,40 @@ test('reuses arrays from previous map when content is unchanged', () => {
     previous: second,
   });
   assert.equal(third, second);
+});
+
+test('reuses completed Markdown across updates while resolving current paths and browser URLs', t => {
+  const parseMarkdown = t.mock.fn((text: string) => parseMarkdownAst(text, {math: true}));
+  const uri = 'surface://browser/tab1';
+  const report = '[report](./report.pdf)';
+  const page = '[page](https://one.example/)';
+  const rows = (url: string, summary = page) => [
+    userRow('u1'),
+    toolRow('open', 'surface_open_browser', {url}, {uri}),
+    assistantRow('a1', 'Opened.'),
+    userRow('u2'),
+    toolRow('file', 'surface_open_file', {path: '/repo/report.pdf'}),
+    assistantRow('a2', report),
+    toolRow('read', 'surface_page_text', {uri}),
+    assistantRow('a3', summary),
+    userRow('u3'),
+    toolRow('pending', 'surface_open_file', {path: 'pending.pdf'}),
+    assistantRow('a4', 'Streaming…'),
+  ];
+  const options = {working: true, cwd: '/repo', parseMarkdown};
+  const first = turnSurfaceReferences(rows('one.example'), options);
+  assert.equal(first.has('a3'), false);
+  assert.deepEqual(parseMarkdown.mock.calls.map(call => call.arguments[0]), ['Opened.', report, page]);
+
+  const repeated = turnSurfaceReferences(rows('one.example'), {...options, previous: first});
+  assert.equal(repeated, first);
+  const changed = turnSurfaceReferences(rows('two.example'), {...options, previous: repeated, cwd: '/other'});
+  assert.deepEqual(changed.get('a3')?.map(item => item.target.value), ['/repo/report.pdf', 'https://two.example/']);
+  assert.equal(parseMarkdown.mock.callCount(), 3);
+
+  const edited = turnSurfaceReferences(rows('two.example', '[new](https://two.example/)'), {...options, previous: changed});
+  assert.equal(edited.has('a3'), false);
+  assert.equal(parseMarkdown.mock.callCount(), 4);
 });
 
 test('ignores malformed JSON and oversized sections without throwing', () => {
