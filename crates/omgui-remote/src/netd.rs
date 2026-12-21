@@ -6,7 +6,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
-use omgui_net::{BoxReader, BoxWriter, NetdClient, NetdSlot};
+use omgui_net::{BoxReader, BoxWriter, NetdClient};
 use omgui_bus_api::trust::TlsVerifySigner;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result, err};
