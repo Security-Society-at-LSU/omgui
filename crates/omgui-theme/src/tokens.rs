@@ -4,7 +4,7 @@ use crate::recipe::{FIELDS, Value};
 use omgui_util_api::error::{Errc, Error, err};
 use crate::model::font::{Family, Stretch, Style as FontStyle, Weight};
 use crate::model::{Border, Color, Font, Shadow};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -203,16 +203,12 @@ const LINE_RANGE: std::ops::RangeInclusive<f32> = 0.8..=3.0;
 
 impl TokenSet {
     pub fn color(&self, r: ColorRole) -> Color {
-        if !self.is_explicit(r) {
-            if let Some(source) = r.syntax_source().filter(|source| self.is_explicit(*source)) {
-                return self.colors[source as usize];
-            }
-            if let Some(paint) = r.fallback() {
-                return self.paint(paint);
-            }
+        match r.inherited(|role| self.is_explicit(role)) {
+            Some(paint) => self.paint(paint),
+            None => self.colors[r as usize],
         }
-        self.colors[r as usize]
     }
+
     pub fn active_ground(&self) -> Option<&GroundSpec> {
         if self.window.plain { None } else { self.ground.as_ref() }
     }
@@ -342,10 +338,6 @@ impl TokenSet {
         let bad = |why: &str| bad_value(key, why);
         let unknown = || unknown_key(key);
         let (kind, name) = key.split_once('.').ok_or_else(unknown)?;
-        let num = |v: &TokenValue| match v {
-            TokenValue::Number(n) if n.is_finite() => Ok(*n),
-            _ => Err(bad("expected a finite number")),
-        };
         let target = match kind {
             "color" => {
                 let r = ColorRole::parse(name).ok_or_else(unknown)?;
@@ -353,21 +345,8 @@ impl TokenSet {
                 self.explicit_colors |= 1 << r as usize;
                 return Ok(());
             }
-            "line" => {
-                let role = match name {
-                    "height" => None,
-                    _ => Some(LineRole::parse(name.strip_prefix("height.").unwrap_or(name)).ok_or_else(unknown)?),
-                };
-                let n = num(&v)?;
-                if !LINE_RANGE.contains(&n) {
-                    return Err(err(Errc::InvalidArgument, format!("`{key}` must be within [0.8, 3.0]")));
-                }
-                match role {
-                    Some(r) => self.lines[r as usize] = n,
-                    None => self.line_height = n,
-                }
-                return Ok(());
-            }
+            "line" if name == "height" => Some(&mut self.line_height),
+            "line" => LineRole::parse(name.strip_prefix("height.").unwrap_or(name)).map(|r| &mut self.lines[r as usize]),
             "text" => TextRole::parse(name).map(|r| &mut self.text[r as usize].0),
             "space" => SpaceRole::parse(name).map(|r| &mut self.space[r as usize]),
             "radius" => RadiusRole::parse(name).map(|r| &mut self.radii[r as usize]),
@@ -377,7 +356,10 @@ impl TokenSet {
             _ => None,
         };
         let target = target.ok_or_else(unknown)?;
-        let n = num(&v)?;
+        let n = v.finite_number().ok_or_else(|| bad("expected a finite number"))?;
+        if kind == "line" && !LINE_RANGE.contains(&n) {
+            return Err(err(Errc::InvalidArgument, format!("`{key}` must be within [0.8, 3.0]")));
+        }
         if kind == "alpha" && !(0.0..=1.0).contains(&n) { return Err(bad("must be within [0, 1]")); }
         *target = n;
         Ok(())
@@ -406,7 +388,7 @@ impl TokenSet {
 
     fn apply_style(&mut self, path: &str, v: &TokenValue) -> Option<()> {
         let (key, state, field) = self.style_path(path)?;
-        let number = match v { TokenValue::Number(n) if n.is_finite() => Some(*n), _ => None };
+        let number = v.finite_number();
         let size = number.filter(|n| *n >= 0.0);
         let mut spec = self.styles.get(&key)?.0[state as usize].unwrap_or_default();
         let cut = matches!((key.component, key.part), ("button", "new_session") | ("tile", "tab"));
@@ -468,41 +450,41 @@ impl TokenSet {
         folder: Option<&Path>,
         mut declared: impl FnMut(&Self, &str),
     ) -> Vec<Error> {
-        let mut flat = Vec::new();
-        flatten("", t, &mut flat);
         let mut errors = Vec::new();
         let mut ui = FontPatch::default();
         let mut fonts = [FontPatch::default(); TextRole::COUNT];
         let mut font_keys = Vec::new();
         let mut scales = Vec::new();
-        let mut rest = Vec::new();
-        let mut alias = Vec::new();
+        let mut aliases = Vec::new();
         let mut settings = Vec::new();
-        for (k, v) in &flat {
-            if let Some(path) = k.strip_prefix("font.") {
-                match font_entry(&mut ui, &mut fonts, k, path, v) {
-                    Ok(()) => font_keys.push(k),
+        let mut literals = Vec::new();
+        let mut references = Vec::new();
+        let mut invalid = Vec::new();
+        visit("", t, &mut |key, value| {
+            let bad = || err(Errc::InvalidArgument, format!("bad value for `{key}`: {value}"));
+            let path = key.split_once('.').map_or((key.as_str(), None), |(head, rest)| (head, Some(rest)));
+            match path {
+                ("font", Some(path)) => match font_entry(&mut ui, &mut fonts, &key, path, value) {
+                    Ok(()) => font_keys.push(key),
                     Err(e) => errors.push(e),
-                }
-            } else if k.starts_with("scale.") {
-                match numeric(v) {
-                    Some(n) => scales.push((k, n)),
-                    None => errors.push(err(Errc::InvalidArgument, format!("bad value for `{k}`: {v}"))),
-                }
-            } else {
-                match k.split('.').next() {
-                    Some("ground") => alias.push((format!("window.{k}"), *v)),
-                    Some("window" | "icon" | "motion" | "chat") => settings.push((k.as_str(), *v)),
-                    _ => rest.push((k.as_str(), *v)),
-                }
+                },
+                ("scale", Some(_)) => match numeric(value) {
+                    Some(n) => scales.push((key, n)),
+                    None => errors.push(bad()),
+                },
+                ("ground", _) => aliases.push((format!("window.{key}"), value)),
+                ("window" | "icon" | "motion" | "chat", _) => settings.push((key, value)),
+                _ => match TokenValue::from_toml(value) {
+                    Some(v @ (TokenValue::Ref(_) | TokenValue::Alpha { .. })) => references.push((key, v)),
+                    Some(v) => literals.push((key, v)),
+                    None => invalid.push(bad()),
+                },
             }
-        }
-        for (k, v) in &alias {
-            if !settings.iter().any(|(name, _)| *name == k.as_str()) {
-                settings.push((k, *v));
-            }
-        }
-        for (key, value) in settings {
+        });
+        let mut seen = HashSet::<&str>::new();
+        if !aliases.is_empty() { seen.extend(settings.iter().map(|(key, _)| key.as_str())); }
+        let aliases = aliases.iter().filter(|&entry| seen.insert(entry.0.as_str()));
+        for (key, value) in settings.iter().chain(aliases) {
             match self.apply_setting(key, value, folder) {
                 Ok(()) => declared(self, key),
                 Err(e) => errors.push(e),
@@ -516,7 +498,7 @@ impl TokenSet {
             }
         }
         font_keys.sort_by_key(|key| !(key.as_str() == "font.ui" || key.starts_with("font.ui.")));
-        for key in font_keys { declared(self, key); }
+        for key in font_keys { declared(self, &key); }
         for (k, value) in scales {
             if !(0.5..=3.0).contains(&value) {
                 errors.push(err(Errc::InvalidArgument, format!("`{k}` must be within [0.5, 3.0]")));
@@ -526,21 +508,16 @@ impl TokenSet {
                 "scale.text" => self.text_scale = value,
                 "scale.space" => self.space_scale = value,
                 _ => {
-                    errors.push(unknown_key(k));
+                    errors.push(unknown_key(&k));
                     continue;
                 }
             }
-            declared(self, k);
+            declared(self, &k);
         }
-        let mut values: Vec<_> = rest.into_iter().filter_map(|(k, v)| {
-            let value = TokenValue::from_toml(v);
-            if value.is_none() { errors.push(err(Errc::InvalidArgument, format!("bad value for `{k}`: {v}"))); }
-            Some((k, value?))
-        }).collect();
-        values.sort_by_key(|(_, v)| matches!(v, TokenValue::Ref(_) | TokenValue::Alpha { .. }));
-        for (key, value) in values {
-            match self.apply(key, value) {
-                Ok(()) => declared(self, key),
+        errors.append(&mut invalid);
+        for (key, value) in literals.into_iter().chain(references) {
+            match self.apply(&key, value) {
+                Ok(()) => declared(self, &key),
                 Err(error) => errors.push(error),
             }
         }
@@ -685,82 +662,73 @@ impl TokenSet {
     }
 
     pub fn export_table(&self) -> toml::Table {
-        fn section<R: Copy>(all: &[R], name: impl Fn(R) -> &'static str, value: impl Fn(R) -> toml::Value) -> toml::Value {
-            toml::Value::Table(all.iter().map(|r| (name(*r).to_owned(), value(*r))).collect())
+        fn section<R: Copy>(all: &[R], name: impl Fn(R) -> &'static str, value: impl Fn(R) -> toml::Value) -> toml::Table {
+            all.iter().map(|&r| (name(r).to_owned(), value(r))).collect()
         }
         let mut out = toml::Table::new();
-        out.insert("color".into(), section(ColorRole::ALL, ColorRole::as_str, |r| color_value(self.color(r))));
-        out.insert("text".into(), section(TextRole::ALL, TextRole::as_str, |r| number(self.text_base(r))));
-        out.insert("space".into(), section(SpaceRole::ALL, SpaceRole::as_str, |r| number(self.space_base(r))));
-        out.insert("radius".into(), section(RadiusRole::ALL, RadiusRole::as_str, |r| number(self.radius(r))));
-        out.insert("alpha".into(), section(AlphaRole::ALL, AlphaRole::as_str, |r| number(self.alpha(r))));
-        out.insert("layout".into(), section(LayoutRole::ALL, LayoutRole::as_str, |r| number(self.layout(r))));
-        let toml::Value::Table(mut line) = section(LineRole::ALL, LineRole::as_str, |r| number(self.line(r))) else { unreachable!() };
+        out.insert("color".into(), section(ColorRole::ALL, ColorRole::as_str, |r| color_value(self.color(r))).into());
+        out.insert("text".into(), section(TextRole::ALL, TextRole::as_str, |r| number(self.text_base(r))).into());
+        out.insert("space".into(), section(SpaceRole::ALL, SpaceRole::as_str, |r| number(self.space_base(r))).into());
+        out.insert("radius".into(), section(RadiusRole::ALL, RadiusRole::as_str, |r| number(self.radius(r))).into());
+        out.insert("alpha".into(), section(AlphaRole::ALL, AlphaRole::as_str, |r| number(self.alpha(r))).into());
+        out.insert("layout".into(), section(LayoutRole::ALL, LayoutRole::as_str, |r| number(self.layout(r))).into());
+        let mut line = section(LineRole::ALL, LineRole::as_str, |r| number(self.line(r)));
         line.insert("height".into(), number(self.line_height));
         out.insert("line".into(), toml::Value::Table(line));
-        out.insert("scale".into(), toml::Value::Table([("text".to_owned(), number(self.text_scale)), ("space".to_owned(), number(self.space_scale))].into_iter().collect()));
-        out.insert("font".into(), section(TextRole::ALL, TextRole::as_str, |r| export_font(self.font(r))));
-        let window = {
-            let mut window = toml::Table::new();
-            window.insert("opacity".into(), number(self.window.opacity));
-            window.insert("backdrop".into(), toml::Value::String(self.window.backdrop.as_str().into()));
-            let chrome = |p: ChromePaint| match p {
-                ChromePaint::System => toml::Value::String("system".into()),
-                ChromePaint::Paint(p) => paint_value(p),
-            };
-            let mut caption = toml::Table::new();
-            caption.insert("bg".into(), chrome(self.window.caption_bg));
-            caption.insert("fg".into(), chrome(self.window.caption_fg));
-            window.insert("caption".into(), toml::Value::Table(caption));
-            window.insert("border".into(), chrome(self.window.border));
-            window.insert("plain".into(), toml::Value::Boolean(self.window.plain));
-            window.insert("glass".into(), toml::Value::Boolean(self.window.glass));
-            if let Some(g) = &self.ground {
-                let mut gt = toml::Table::new();
-                if let Some(file) = g.image.as_ref().and_then(|image| image.file_name()) {
-                    gt.insert("image".into(), toml::Value::String(format!("images/{}", file.to_string_lossy())));
-                }
-                gt.insert("fit".into(), toml::Value::String(g.fit.as_str().into()));
-                gt.insert("align".into(), toml::Value::String(g.align.as_str().into()));
-                gt.insert("opacity".into(), number(g.opacity));
-                if let Some(tint) = &g.tint { gt.insert("tint".into(), paint_value(*tint)); }
-                gt.insert("attach".into(), toml::Value::String(g.attach.as_str().into()));
-                if let Some(grad) = &g.gradient {
-                    let mut gg = toml::Table::new();
-                    gg.insert("angle".into(), number(grad.angle));
-                    let stops: Vec<toml::Value> = grad.stops.iter().map(|(p, o)| toml::Value::Array(vec![paint_value(*p), number(*o)])).collect();
-                    gg.insert("stops".into(), toml::Value::Array(stops));
-                    gt.insert("gradient".into(), toml::Value::Table(gg));
-                }
-                if let Some(pat) = &g.pattern {
-                    let mut gp = toml::Table::new();
-                    gp.insert("kind".into(), toml::Value::String(pat.kind.as_str().into()));
-                    gp.insert("color".into(), paint_value(pat.color));
-                    gp.insert("spacing".into(), number(pat.spacing));
-                    gp.insert("size".into(), number(pat.size));
-                    gp.insert("seed".into(), toml::Value::Integer(pat.seed as i64));
-                    gt.insert("pattern".into(), toml::Value::Table(gp));
-                }
-                gt.insert("min_contrast".into(), number(g.min_contrast));
-                window.insert("ground".into(), toml::Value::Table(gt));
-            }
-            toml::Value::Table(window)
+        let scale = subtable(&mut out, "scale");
+        scale.insert("text".into(), number(self.text_scale));
+        scale.insert("space".into(), number(self.space_scale));
+        out.insert("font".into(), section(TextRole::ALL, TextRole::as_str, |r| export_font(self.font(r))).into());
+        let window = subtable(&mut out, "window");
+        window.insert("opacity".into(), number(self.window.opacity));
+        window.insert("backdrop".into(), self.window.backdrop.as_str().into());
+        let chrome = |p: ChromePaint| match p {
+            ChromePaint::System => "system".into(),
+            ChromePaint::Paint(p) => paint_value(p),
         };
-        out.insert("window".into(), window);
-        let mut icon = toml::Table::new();
+        let caption = subtable(window, "caption");
+        caption.insert("bg".into(), chrome(self.window.caption_bg));
+        caption.insert("fg".into(), chrome(self.window.caption_fg));
+        window.insert("border".into(), chrome(self.window.border));
+        window.insert("plain".into(), self.window.plain.into());
+        window.insert("glass".into(), self.window.glass.into());
+        if let Some(g) = &self.ground {
+            let ground = subtable(window, "ground");
+            if let Some(file) = g.image.as_ref().and_then(|image| image.file_name()) {
+                ground.insert("image".into(), toml::Value::String(format!("images/{}", file.to_string_lossy())));
+            }
+            ground.insert("fit".into(), g.fit.as_str().into());
+            ground.insert("align".into(), g.align.as_str().into());
+            ground.insert("opacity".into(), number(g.opacity));
+            if let Some(tint) = &g.tint { ground.insert("tint".into(), paint_value(*tint)); }
+            ground.insert("attach".into(), g.attach.as_str().into());
+            if let Some(grad) = &g.gradient {
+                let gradient = subtable(ground, "gradient");
+                gradient.insert("angle".into(), number(grad.angle));
+                let stops: Vec<toml::Value> = grad.stops.iter().map(|(p, o)| toml::Value::Array(vec![paint_value(*p), number(*o)])).collect();
+                gradient.insert("stops".into(), toml::Value::Array(stops));
+            }
+            if let Some(pat) = &g.pattern {
+                let pattern = subtable(ground, "pattern");
+                pattern.insert("kind".into(), pat.kind.as_str().into());
+                pattern.insert("color".into(), paint_value(pat.color));
+                pattern.insert("spacing".into(), number(pat.spacing));
+                pattern.insert("size".into(), number(pat.size));
+                pattern.insert("seed".into(), toml::Value::Integer(pat.seed as i64));
+            }
+            ground.insert("min_contrast".into(), number(g.min_contrast));
+        }
+        let icon = subtable(&mut out, "icon");
         if let Some(stroke) = self.icon.stroke { icon.insert("stroke".into(), number(stroke)); }
         icon.insert("scale".into(), number(self.icon.scale));
-        if self.icon.dir.is_some() { icon.insert("set".into(), toml::Value::String("custom".into())); }
-        out.insert("icon".into(), toml::Value::Table(icon));
-        let mut motion = toml::Table::new();
+        if self.icon.dir.is_some() { icon.insert("set".into(), "custom".into()); }
+        let motion = subtable(&mut out, "motion");
         motion.insert("shimmer.cycle".into(), toml::Value::Integer(self.motion.shimmer_cycle_ms as i64));
         motion.insert("shimmer.band".into(), number(self.motion.shimmer_band));
         motion.insert("spinner.turns".into(), number(self.motion.spinner_turns));
         motion.insert("frame".into(), toml::Value::Integer(self.motion.frame_ms as i64));
-        out.insert("motion".into(), toml::Value::Table(motion));
-        let mut chat = toml::Table::new();
-        chat.insert("thought_stream".into(), toml::Value::String(self.chat.thought_stream.as_str().into()));
-        out.insert("chat".into(), toml::Value::Table(chat));
+        let chat = subtable(&mut out, "chat");
+        chat.insert("thought_stream".into(), self.chat.thought_stream.as_str().into());
         out.insert("style".into(), toml::Value::Table(self.export_styles(None)));
         out
     }
@@ -897,9 +865,9 @@ pub fn export_font(f: &Font) -> toml::Value {
     if (f.weight, f.style, f.stretch) == (Weight::Normal, FontStyle::Normal, Stretch::Normal) { return family }
     let mut t = toml::Table::new();
     t.insert("family".into(), family);
-    if f.weight != Weight::Normal { t.insert("weight".into(), toml::Value::String(weight_name(f.weight).into())); }
-    if f.style != FontStyle::Normal { t.insert("style".into(), toml::Value::String(style_name(f.style).into())); }
-    if f.stretch != Stretch::Normal { t.insert("stretch".into(), toml::Value::String(stretch_name(f.stretch).into())); }
+    if f.weight != Weight::Normal { t.insert("weight".into(), WEIGHTS[f.weight as usize].1.into()); }
+    if f.style != FontStyle::Normal { t.insert("style".into(), STYLES[f.style as usize].1.into()); }
+    if f.stretch != Stretch::Normal { t.insert("stretch".into(), STRETCHES[f.stretch as usize].1.into()); }
     toml::Value::Table(t)
 }
 
@@ -929,29 +897,22 @@ impl FontPatch<'_> {
 fn font_entry<'a>(ui: &mut FontPatch<'a>, fonts: &mut [FontPatch<'a>; TextRole::COUNT], key: &str, path: &str, v: &'a toml::Value) -> Result<(), Error> {
     let bad = |why: &str| bad_value(key, why);
     let unknown = || unknown_key(key);
-    let (role, field) = path.split_once('.').map_or((path, None), |(r, f)| (r, Some(f)));
+    let (role, field) = path.split_once('.').unwrap_or((path, "family"));
     let text = || v.as_str().ok_or_else(|| bad("expected a string"));
     let patch = if role == "ui" { ui } else { &mut fonts[TextRole::parse(role).ok_or_else(unknown)? as usize] };
     match field {
-        None | Some("family") => {
+        "family" => {
             let name = text()?;
             if name.trim().is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
                 return Err(bad("expected a nonempty font family name of at most 256 bytes"));
             }
             patch.family = Some(name);
         }
-        Some("weight") => {
-            patch.weight = Some(match v {
-                toml::Value::Integer(n) => weight_number(*n),
-                toml::Value::Float(n) if n.fract() == 0.0 => weight_number(*n as i64),
-                toml::Value::String(s) => parse_weight(s),
-                _ => None,
-            }
-            .ok_or_else(|| bad("expected thin, extralight, light, normal, medium, semibold, bold, extrabold, black or 100-900"))?)
-        }
-        Some("style") => patch.style = Some(parse_style(text()?).ok_or_else(|| bad("expected normal, italic or oblique"))?),
-        Some("stretch") => patch.stretch = Some(parse_stretch(text()?).ok_or_else(|| bad("expected a stretch such as condensed, normal or expanded"))?),
-        Some(_) => return Err(unknown()),
+        "weight" => patch.weight = Some(parse_weight(v)
+            .ok_or_else(|| bad("expected thin, extralight, light, normal, medium, semibold, bold, extrabold, black or 100-900"))?),
+        "style" => patch.style = Some(font_value(text()?, &STYLES).ok_or_else(|| bad("expected normal, italic or oblique"))?),
+        "stretch" => patch.stretch = Some(font_value(text()?, &STRETCHES).ok_or_else(|| bad("expected a stretch such as condensed, normal or expanded"))?),
+        _ => return Err(unknown()),
     }
     Ok(())
 }
@@ -967,50 +928,36 @@ const STRETCHES: [(Stretch, &str); 9] = [
     (Stretch::Expanded, "expanded"), (Stretch::ExtraExpanded, "extraexpanded"), (Stretch::UltraExpanded, "ultraexpanded"),
 ];
 
-fn weight_number(n: i64) -> Option<Weight> {
+pub(super) const STYLES: [(FontStyle, &str); 3] = [
+    (FontStyle::Normal, "normal"), (FontStyle::Italic, "italic"), (FontStyle::Oblique, "oblique"),
+];
+
+fn font_value<T: Copy>(text: &str, choices: &[(T, &str)]) -> Option<T> {
+    let text = text.trim();
+    choices.iter().find(|(_, name)| text.eq_ignore_ascii_case(name)).map(|&(value, _)| value)
+}
+
+fn parse_weight(value: &toml::Value) -> Option<Weight> {
+    let n = match value {
+        toml::Value::Integer(n) => *n,
+        toml::Value::Float(n) if n.fract() == 0.0 => *n as i64,
+        toml::Value::String(s) if s.trim().eq_ignore_ascii_case("regular") => return Some(Weight::Normal),
+        toml::Value::String(s) => match s.trim().parse::<i64>() {
+            Ok(n) => n,
+            Err(_) => return font_value(s, &WEIGHTS),
+        },
+        _ => return None,
+    };
     if !(100..=900).contains(&n) { return None }
-    Some(WEIGHTS[((n + 50) / 100 - 1).clamp(0, 8) as usize].0)
+    Some(WEIGHTS[((n + 50) / 100 - 1) as usize].0)
 }
 
-fn parse_weight(s: &str) -> Option<Weight> {
-    let s = s.trim().to_ascii_lowercase();
-    if s == "regular" { return Some(Weight::Normal) }
-    if let Ok(n) = s.parse::<i64>() { return weight_number(n) }
-    WEIGHTS.iter().find(|(_, name)| *name == s).map(|(w, _)| *w)
-}
-
-fn weight_name(w: Weight) -> &'static str { WEIGHTS.iter().find(|(v, _)| *v == w).map_or("normal", |(_, n)| n) }
-
-fn parse_style(s: &str) -> Option<FontStyle> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "normal" => Some(FontStyle::Normal),
-        "italic" => Some(FontStyle::Italic),
-        "oblique" => Some(FontStyle::Oblique),
-        _ => None,
-    }
-}
-
-pub(super) fn style_name(s: FontStyle) -> &'static str {
-    match s {
-        FontStyle::Normal => "normal",
-        FontStyle::Italic => "italic",
-        FontStyle::Oblique => "oblique",
-    }
-}
-
-fn parse_stretch(s: &str) -> Option<Stretch> {
-    let s = s.trim().to_ascii_lowercase();
-    STRETCHES.iter().find(|(_, name)| *name == s).map(|(v, _)| *v)
-}
-
-fn stretch_name(s: Stretch) -> &'static str { STRETCHES.iter().find(|(v, _)| *v == s).map_or("normal", |(_, n)| n) }
-
-pub(super) fn flatten<'a>(prefix: &str, t: impl IntoIterator<Item = (&'a String, &'a toml::Value)>, out: &mut Vec<(String, &'a toml::Value)>) {
+pub(super) fn visit<'a>(prefix: &str, t: impl IntoIterator<Item = (&'a String, &'a toml::Value)>, leaf: &mut impl FnMut(String, &'a toml::Value)) {
     for (k, v) in t {
         let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
         match v {
-            toml::Value::Table(inner) if key != "window.glass" => flatten(&key, inner, out),
-            v => out.push((key, v)),
+            toml::Value::Table(inner) if key != "window.glass" => visit(&key, inner, leaf),
+            v => leaf(key, v),
         }
     }
 }
@@ -1032,6 +979,13 @@ fn numeric(v: &toml::Value) -> Option<f32> {
 }
 
 impl TokenValue {
+    fn finite_number(&self) -> Option<f32> {
+        match self {
+            Self::Number(n) if n.is_finite() => Some(*n),
+            _ => None,
+        }
+    }
+
     fn from_toml(v: &toml::Value) -> Option<Self> {
         match v {
             toml::Value::String(s) => Some(Self::parse(s)),

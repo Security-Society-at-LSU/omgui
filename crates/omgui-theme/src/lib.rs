@@ -84,6 +84,11 @@ impl ColorRole {
 
     pub fn chip(n: u32) -> Self { Self::ALL[Self::Chip1 as usize + (n.saturating_sub(1) as usize % 5)] }
 
+    fn inherited(self, explicit: impl Fn(Self) -> bool) -> Option<Paint> {
+        if explicit(self) { return None; }
+        self.syntax_source().filter(|&role| explicit(role)).map(Paint::Role).or_else(|| self.fallback())
+    }
+
     fn syntax_source(self) -> Option<Self> {
         Some(match self {
             Self::SyntaxComment => Self::Text3,

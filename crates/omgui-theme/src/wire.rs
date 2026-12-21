@@ -6,9 +6,8 @@ pub use recipes::Recipes;
 use crate::Appearance;
 use omgui_util_api::error::Error;
 
-use crate::model::font::Weight;
 use crate::recipe::{RecipeField, FIELDS, Value};
-use crate::tokens::{flatten, style_name};
+use crate::tokens::{STYLES, visit};
 use crate::{AlphaRole, ColorRole, LayoutRole, LineRole, Paint, RadiusRole, SpaceRole, StyleKey, StyleSpec, StyleState, TextRole, ThemeCatalog, TokenSet, Variant, font_name, hex_string};
 
 pub type Values = BTreeMap<String, String>;
@@ -36,20 +35,11 @@ pub fn resolve(catalog: &ThemeCatalog, appearance: &Appearance, preferred: Varia
         };
         for &role in ColorRole::ALL {
             let key = format!("color.{role}");
-            let source = declared.get(&key).or_else(|| {
-                let fallback = match role.fallback() {
-                    Some(Paint::Role(other) | Paint::Alpha(other, _)) => Some(other),
-                    _ => None,
-                };
-                let mut role = role.syntax_source().or(fallback)?;
-                loop {
-                    if let Some(source) = declared.get(&format!("color.{role}")) { break Some(source); }
-                    match role.fallback() {
-                        Some(Paint::Role(other)) => role = other,
-                        _ => break None,
-                    }
-                }
-            });
+            let mut origin = role;
+            while let Some(Paint::Role(next) | Paint::Alpha(next, _)) = origin.inherited(|r| set.is_explicit(r)) {
+                origin = next;
+            }
+            let source = if origin == role { None } else { declared.get(&format!("color.{origin}")) };
             add(key, hex_string(set.color(role)), source.map(String::as_str));
         }
         for &r in SpaceRole::ALL { add(format!("space.{r}"), set.space(r).to_string(), None); }
@@ -64,8 +54,8 @@ pub fn resolve(catalog: &ThemeCatalog, appearance: &Appearance, preferred: Varia
             let family_key = format!("font.{name}.family");
             add(format!("font.{name}"), family.to_owned(), declared.get(&family_key).map(String::as_str));
             add(family_key, family.to_owned(), None);
-            add(format!("font.{name}.weight"), weight(f.weight).to_string(), None);
-            add(format!("font.{name}.style"), style_name(f.style).to_owned(), None);
+            add(format!("font.{name}.weight"), ((f.weight as u16 + 1) * 100).to_string(), None);
+            add(format!("font.{name}.style"), STYLES[f.style as usize].1.to_owned(), None);
             add(format!("font.{name}.stretch"), CSS_STRETCHES[f.stretch as usize].to_owned(), None);
         }
         let mut add_value = |key: &str, value: String| add(key.to_owned(), value, None);
@@ -131,9 +121,10 @@ pub fn resolve(catalog: &ThemeCatalog, appearance: &Appearance, preferred: Varia
             }
         }
     }
-    let mut overrides = Vec::new();
-    flatten("", &appearance.overrides, &mut overrides);
-    let overrides = overrides.into_iter().map(|(key, value)| (key, value.as_str().map_or_else(|| value.to_string(), str::to_owned))).collect();
+    let mut overrides = Values::new();
+    visit("", &appearance.overrides, &mut |key, value| {
+        overrides.insert(key, value.as_str().map_or_else(|| value.to_string(), str::to_owned));
+    });
     let recipes = recipes::resolve(&set, &declared);
     (set, WireTokens { values, overrides, sources, recipes }, errors)
 }
@@ -151,13 +142,6 @@ fn fields(set: &TokenSet, spec: StyleSpec, mut add: impl FnMut(RecipeField, Stri
             Value::Padding(n) => (n * set.space_scale).to_string(),
             Value::Pixels(n) => n.to_string(),
         });
-    }
-}
-
-fn weight(w: Weight) -> u16 {
-    match w {
-        Weight::Thin => 100, Weight::ExtraLight => 200, Weight::Light => 300, Weight::Normal => 400,
-        Weight::Medium => 500, Weight::Semibold => 600, Weight::Bold => 700, Weight::ExtraBold => 800, Weight::Black => 900,
     }
 }
 

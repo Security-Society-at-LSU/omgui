@@ -40,19 +40,15 @@ impl fmt::Display for Layer<'_> {
 struct Dependencies<'a> {
     builtin: Layer<'a>,
     declared: HashMap<String, Layer<'a>>,
+    scratch: Option<TokenSet>,
 }
 
 impl Dependencies<'_> {
     fn color(&self, color: ColorRole, out: &mut String) {
-        let key = format!("color.{color}");
-        if !self.declared.contains_key(&key) {
-            if let Some(source) = color.syntax_source() {
-                let source = format!("color.{source}");
-                if self.declared.contains_key(&source) { return self.note(out, &source); }
-            }
-            if let Some(fallback) = color.fallback() { return self.paint(fallback, out); }
+        match color.inherited(|role| self.scratch.as_ref().is_some_and(|set| set.is_explicit(role))) {
+            Some(paint) => self.paint(paint, out),
+            None => self.note(out, &format!("color.{color}")),
         }
-        self.note(out, &key);
     }
 
     fn paint(&self, paint: Paint, out: &mut String) {
@@ -74,8 +70,7 @@ impl Dependencies<'_> {
 }
 
 fn inspect_layers(set: &TokenSet, chain: &[&UserTheme], overrides: &toml::Table, key: StyleKey, state: Interaction) -> Vec<Field> {
-    let mut deps = Dependencies { builtin: Layer::Builtin(set.variant), declared: HashMap::new() };
-    let mut scratch = None;
+    let mut deps = Dependencies { builtin: Layer::Builtin(set.variant), declared: HashMap::new(), scratch: None };
     let layers = chain.iter().enumerate().map(|(i, theme)| {
         let source = if i + 1 == chain.len() { Layer::Active(theme) } else { Layer::Parent(theme) };
         (&theme.table, source)
@@ -85,7 +80,7 @@ fn inspect_layers(set: &TokenSet, chain: &[&UserTheme], overrides: &toml::Table,
             matches!(key.split('.').next(), Some("style" | "color" | "radius" | "alpha" | "scale"))
         }).peekable();
         if relevant.peek().is_none() { continue; }
-        let scratch = scratch.get_or_insert_with(|| (*builtin_tokens(set.variant)).clone());
+        let scratch = deps.scratch.get_or_insert_with(|| (*builtin_tokens(set.variant)).clone());
         let _ = scratch.apply_table_traced(relevant, None, |tokens, key| {
             tokens.canonical_keys(key, |name| { deps.declared.insert(name.to_owned(), layer); });
         });
