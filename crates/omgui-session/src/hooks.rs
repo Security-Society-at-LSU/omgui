@@ -6,6 +6,7 @@ use omgui_core_api::NodeId;
 use omgui_util_api::error::Result;
 use omgui_settings_api::front_matter::split_front_matter;
 use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 pub const ADVISOR: &str = "advisor";
@@ -64,14 +65,14 @@ pub fn rules_context(rules: &[Rule]) -> Option<String> {
     }
     let mut out = String::from("Rules for this project. Follow them.\n");
     for rule in rules.iter().filter(|r| r.always) {
-        out.push_str(&format!("\n## Rule: {}\n{}\n", rule.name, rule.body));
+        let _ = writeln!(out, "\n## Rule: {}\n{}", rule.name, rule.body);
     }
-    let listed: Vec<_> = rules.iter().filter(|r| !r.always).collect();
-    if !listed.is_empty() {
+    let mut listed = rules.iter().filter(|r| !r.always).peekable();
+    if listed.peek().is_some() {
         out.push_str("\nRules to read when they apply:\n");
         for rule in listed {
             let what = rule.description.as_deref().unwrap_or("no description");
-            out.push_str(&format!("- {}: {what} ({})\n", rule.name, rule.path.display()));
+            let _ = writeln!(out, "- {}: {what} ({})", rule.name, rule.path.display());
         }
     }
     Some(out)
@@ -94,25 +95,21 @@ impl TurnHooks {
 
     pub fn before_turn(&mut self, rules: Option<Option<String>>, advisor: bool, text: &mut String) {
         let mut prefix = String::new();
-        match rules {
-            Some(rules) if rules != self.rules => {
-                match &rules {
-                    Some(rules) => {
-                        let header = if self.rules.is_some() { "[The project rules changed]" } else { "[Project rules]" };
-                        prefix.push_str(header);
-                        prefix.push('\n');
-                        prefix.push_str(rules);
-                        prefix.push_str("\n\n");
-                    }
-                    None => prefix.push_str("[The project rules were removed]\n\n"),
+        if let Some(next) = rules {
+            if self.rules != next {
+                if let Some(body) = &next {
+                    let header = if self.rules.is_some() { "The project rules changed" } else { "Project rules" };
+                    let _ = write!(prefix, "[{header}]\n{body}\n\n");
+                } else {
+                    prefix.push_str("[The project rules were removed]\n\n");
                 }
-                self.rules = rules;
+                self.rules = next;
             }
-            None => self.rules = None,
-            _ => {}
+        } else {
+            self.clear_rules();
         }
         if let Some(note) = self.note.take().filter(|_| advisor) {
-            prefix.push_str(&format!("[Advisor note on your last turn]\n{note}\n\n"));
+            let _ = write!(prefix, "[Advisor note on your last turn]\n{note}\n\n");
         }
         if !prefix.is_empty() {
             prefix.push_str(text);
@@ -172,19 +169,19 @@ pub fn record_note(sink: &dyn PatchSink, turn: NodeId, note: &str) -> Result<Nod
 
 pub fn predict_prompt(model: Summarize, dom: &Dom, alternatives: bool) -> Option<impl Future<Output = Vec<String>> + Send + 'static> {
     let root = dom.root()?;
-    let turns: Vec<NodeId> = dom.children_of_kind(root.id, ElementKind::Turn).map(|turn| turn.id).collect();
     let (mut chunks, mut size) = (Vec::new(), 0);
-    for turn in turns.into_iter().rev() {
+    for &turn in root.children.iter().rev() {
         if size >= PREDICTION_CONTEXT { break }
+        if dom.get(turn).is_none_or(|node| node.kind != ElementKind::Turn) { continue; }
         let (mut chunk, mut reply) = (String::new(), None);
         for item in dom.children(turn).filter(|item| item.kind == ElementKind::Message && !item.is_thinking()) {
             match (item.str_attr(attr::ROLE), item.str_attr(attr::BY)) {
-                (Some("user"), by) if !by.is_some_and(|by| by.starts_with("delegate")) => chunk.push_str(&format!("user: {}\n", tail(&item.text))),
+                (Some("user"), by) if !by.is_some_and(|by| by.starts_with("delegate")) => { let _ = writeln!(chunk, "user: {}", tail(&item.text)); }
                 (Some("assistant"), _) => reply = Some(item.text.as_str()),
                 _ => {}
             }
         }
-        if let Some(reply) = reply { chunk.push_str(&format!("assistant: {}\n", tail(reply))) }
+        if let Some(reply) = reply { let _ = writeln!(chunk, "assistant: {}", tail(reply)); }
         size += chunk.len();
         chunks.push(chunk);
     }
@@ -217,7 +214,7 @@ pub fn predict_prompt(model: Summarize, dom: &Dom, alternatives: bool) -> Option
 fn tail(text: &str) -> &str {
     let text = text.trim();
     let cut = text.len().saturating_sub(PREDICTION_MESSAGE);
-    &text[(cut..).find(|&at| text.is_char_boundary(at)).unwrap_or(text.len())..]
+    &text[text.ceil_char_boundary(cut)..]
 }
 
 fn parse_prediction(reply: &str) -> Option<String> {

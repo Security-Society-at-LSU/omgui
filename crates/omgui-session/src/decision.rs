@@ -54,11 +54,9 @@ impl Decision {
 
     pub fn is_waiting(&self) -> bool { self.status == DecisionStatus::Waiting }
 
-    pub fn approvals(&self) -> Vec<Choice> { APPROVALS.into_iter().filter(|c| c.0 != answer::ALLOW_SESSION || self.options.iter().any(|o| o == answer::ALLOW_SESSION)).collect() }
-
     pub fn approval(&self, value: &str) -> Option<Choice> {
         let c = find(&APPROVALS, value)?;
-        Some(if c.0 == answer::ALLOW_SESSION && self.approvals().len() < 3 { APPROVALS[0] } else { c })
+        Some(if c.0 == answer::ALLOW_SESSION && !self.options.iter().any(|option| option == answer::ALLOW_SESSION) { APPROVALS[0] } else { c })
     }
 
     pub fn default_values(&self) -> Option<Vec<String>> {
@@ -80,8 +78,7 @@ impl Decision {
             K::Plan => find(&PLANS, configured).filter(|c| c.0 != answer::EDIT).map(|c| (c.0.to_owned(), c.0 == answer::REJECT)),
             K::Form => {
                 let Ok(serde_json::Value::Object(overrides)) = serde_json::from_str(configured) else { return None };
-                let defaults = self.fields.as_deref().and_then(|s| Form::parse(s).ok()?.submit()).and_then(|json| serde_json::from_str(&json).ok());
-                let mut values: serde_json::Map<String, serde_json::Value> = defaults.unwrap_or_default();
+                let mut values = self.fields.as_deref().and_then(|s| Form::parse(s).ok()?.defaults()).unwrap_or_default();
                 values.extend(overrides);
                 Some((serde_json::Value::Object(values).to_string(), false))
             }
@@ -115,15 +112,5 @@ fn file_target(dom: &Dom, call: &Node, tool: &str) -> Option<String> {
 pub type Choice = (&'static str, &'static str, &'static str);
 pub const APPROVALS: [Choice; 3] = [(answer::ALLOW_ONCE, "Allow once", "Allowed"), (answer::ALLOW_SESSION, "Allow for this session", "Allowed for this session"), (answer::DENY, "Deny", "Denied")];
 pub const PLANS: [Choice; 3] = [(answer::APPROVE, "Approve", "Approved"), (answer::EDIT, "Edit", "Approved with edits"), (answer::REJECT, "Reject", "Rejected")];
-pub fn answer_label(value: &str) -> Option<&'static str> { find(&APPROVALS, value).map(|c| c.1) }
 
 pub fn find(choices: &[Choice], value: &str) -> Option<Choice> { choices.iter().copied().find(|c| c.0 == value) }
-
-pub fn presets(kind: K) -> Vec<(&'static str, &'static str)> {
-    match kind {
-        K::Approval => APPROVALS.iter().rev().map(|c| (c.0, c.1)).collect(),
-        K::Plan => vec![(PLANS[2].0, PLANS[2].1), (PLANS[0].0, PLANS[0].1)],
-        K::Form => vec![("{}", "Submit the form's defaults")],
-        _ => Vec::new(),
-    }
-}

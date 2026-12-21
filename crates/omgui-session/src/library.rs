@@ -201,17 +201,13 @@ impl Library {
         let journal = match self.store.open(id) {
             Ok(journal) => Arc::new(journal),
             Err(error) if error.code == Errc::Locked => {
-                return match self.live(id) {
-                    Some(live) => edit(&live.writer),
-                    None => Err(error),
-                };
+                return edit(&self.live(id).ok_or(error)?.writer);
             }
             Err(error) => return Err(error),
         };
         let writer = self.writer(id, Arc::clone(&journal), journal.load()?);
         edit(&writer)?;
-        journal.close()?;
-        Ok(())
+        journal.close()
     }
 
     pub fn live(&self, id: &str) -> Option<Live> {
@@ -390,10 +386,8 @@ impl Library {
 
     pub fn before_turn(&self, id: &str, node: NodeId) -> Result<Dom> {
         let dom = self.load(id)?;
-        let turn = std::iter::once(node)
-            .chain(dom.ancestors(node).map(|n| n.id))
-            .find(|n| dom.get(*n).is_some_and(|n| n.kind == ElementKind::Turn))
-            .ok_or_else(no_turn)?;
+        let turn = dom.get(node).into_iter().chain(dom.ancestors(node))
+            .find(|n| n.kind == ElementKind::Turn).ok_or_else(no_turn)?.id;
         let mut seq = None;
         self.each_patch(id, |patch| {
             if seq.is_none() && patch.node == turn && matches!(patch.op, Op::Insert { .. }) {
@@ -413,24 +407,9 @@ impl Library {
     }
 
     pub fn import(&self, adapter: &dyn Adapter, native: &Path, id: &str, node: &str) -> Result<Live> {
-        self.import_with(id, node, None, |live| adapter.import(native, live.writer.as_ref()))
-    }
-
-    pub fn import_staged(&self, id: &str, node: &str, project: &str, load: impl FnOnce(&Path, &Path, &dyn PatchSink) -> Result<()>) -> Result<()> {
-        const STAGE: &str = "Can't stage the imported session";
-        let staging = tempfile::Builder::new().prefix(".import-").tempdir_in(self.store.root()).context(STAGE)?;
-        let scratch = Self::new(self.store.with_root(staging.path())?, self.local, self.authorize.clone());
-        let target = self.store.root().join(id);
-        let staged = staging.path().join(id);
-        scratch.import_with(id, node, Some(project), |live| load(&staged, &target, live.writer.as_ref()))?;
-        scratch.close(id)?;
-        std::fs::rename(&staged, &target).context(STAGE)
-    }
-
-    fn import_with(&self, id: &str, node: &str, project: Option<&str>, load: impl FnOnce(&Live) -> Result<()>) -> Result<Live> {
         let live = self.create(id)?;
-        let imported = load(&live).and_then(|()| {
-            let writer = &live.writer;
+        let writer = &live.writer;
+        let imported = adapter.import(native, writer.as_ref()).and_then(|()| {
             let root = writer.with_dom(|dom| dom.root().cloned()).ok_or_else(no_session)?;
             if let Some(native_id) = root.str_attr(attr::ID).filter(|n| *n != id) {
                 if root.attr(attr::NATIVE_ID).is_none() {
@@ -440,9 +419,6 @@ impl Library {
             }
             if root.str_attr(attr::NODE) != Some(node) {
                 writer.commit(Draft::set(root.id, attr::NODE, node))?;
-            }
-            if let Some(project) = project {
-                writer.commit(Draft::set(root.id, attr::PROJECT, project))?;
             }
             live.journal.sync()
         });

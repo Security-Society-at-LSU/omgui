@@ -7,6 +7,7 @@ pub mod plan;
 pub mod rewind;
 
 use library::Library;
+use std::fmt::Write;
 use omgui_base_api::Summarize;
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
 use omgui_harness_api::{Capabilities, Feature, ModelSelection, ModelSwitch, SessionState};
@@ -36,18 +37,16 @@ fn translated_history(dom: &Dom) -> Result<String> {
     let mut covered = std::collections::HashSet::new();
     let mut summaries = std::collections::HashMap::new();
     for node in dom.children_of_kind(session.id, ElementKind::Compaction) {
-        let ids: Vec<NodeId> = node.attr(attr::COVERS).and_then(Value::as_list).unwrap_or_default().iter().filter_map(|id| u64::try_from(id.as_int()?).ok()).map(NodeId).filter(|id| dom.get(*id).is_some()).collect();
-        covered.extend(ids.iter().copied());
-        if let Some(first) = ids.first() {
-            summaries.insert(*first, node.text.as_str());
-        }
+        let mut ids = node.attr(attr::COVERS).and_then(Value::as_list).unwrap_or_default().iter()
+            .filter_map(|id| u64::try_from(id.as_int()?).ok()).map(NodeId).filter(|id| dom.contains(*id)).peekable();
+        if let Some(&first) = ids.peek() { summaries.insert(first, node.text.as_str()); }
+        covered.extend(ids);
     }
     let mut history = String::new();
     for node in dom.children(session.id) {
-        if let Some(summary) = summaries.get(&node.id) {
-            history.push_str(&format!("Summary of earlier turns:\n{summary}\n\n"));
-        }
-        if node.kind == ElementKind::Turn && !covered.contains(&node.id) {
+        if let Some(text) = summaries.get(&node.id) {
+            let _ = write!(history, "Summary of earlier turns:\n{text}\n\n");
+        } else if node.kind == ElementKind::Turn && !covered.contains(&node.id) {
             push_turn(dom, node, &mut history);
             history.push('\n');
         }
@@ -60,20 +59,12 @@ fn push_turn(dom: &Dom, turn: &Node, out: &mut String) {
         match item.kind {
             ElementKind::Message if !item.is_thinking() => {
                 let who = item.str_attr(attr::BY).filter(|by| *by == hooks::ADVISOR).or(item.str_attr(attr::ROLE)).unwrap_or("message");
-                out.push_str(who);
-                out.push_str(": ");
-                out.push_str(&item.text);
-                out.push('\n');
+                let _ = writeln!(out, "{who}: {}", item.text);
             }
             ElementKind::Call => {
-                out.push_str("tool ");
-                out.push_str(item.str_attr(attr::TOOL).unwrap_or("unknown"));
-                out.push_str(":\n");
+                let _ = writeln!(out, "tool {}:", item.str_attr(attr::TOOL).unwrap_or("unknown"));
                 for part in dom.children(item.id) {
-                    out.push_str(part.kind.as_str());
-                    out.push_str(": ");
-                    out.push_str(&part.text);
-                    out.push('\n');
+                    let _ = writeln!(out, "{}: {}", part.kind.as_str(), part.text);
                 }
             }
             _ => {}
@@ -123,9 +114,9 @@ fn compaction_prompt(history: &str, instructions: Option<&str>) -> String {
          no preamble.\n",
     );
     if let Some(instructions) = instructions.map(str::trim).filter(|i| !i.is_empty()) {
-        prompt.push_str(&format!("\nAlso follow these instructions: {instructions}\n"));
+        let _ = writeln!(prompt, "\nAlso follow these instructions: {instructions}");
     }
-    prompt.push_str(&format!("\n<conversation>\n{history}</conversation>\n\nNow write the summary of the conversation above. Do not answer or continue it.\n"));
+    let _ = writeln!(prompt, "\n<conversation>\n{history}</conversation>\n\nNow write the summary of the conversation above. Do not answer or continue it.");
     prompt
 }
 
