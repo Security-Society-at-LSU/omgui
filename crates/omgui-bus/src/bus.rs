@@ -6,7 +6,7 @@ use omgui_core_api::NodeId;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Context, Errc, Result, fail};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::sync::{Notify, watch};
 
 type ApplyChanges<T, C, E> = fn(&mut T, &mut C, &Dom, &[Patch], &mut [(u64, E)]);
@@ -70,7 +70,7 @@ struct Inner {
     projection_revision: u64,
     projection_neutral: Option<fn(&Patch) -> bool>,
     persist: Box<dyn Persist>,
-    subs: Vec<Arc<Queue>>,
+    subs: Vec<Weak<Queue>>,
     observers: Vec<Observer>,
     closed: bool,
 }
@@ -104,8 +104,8 @@ impl SessionWriter {
 
     pub fn subscribe(&self, policy: Policy) -> (Dom, Subscription) {
         let mut inner = self.inner.locked();
-        let queue = Queue::new(policy);
-        if inner.closed { queue.close() } else { inner.subs.push(Arc::clone(&queue)) }
+        let queue = Arc::new(Queue::new(policy, inner.closed));
+        if !inner.closed { inner.subs.push(Arc::downgrade(&queue)); }
         (inner.dom.clone(), Subscription { queue })
     }
 
@@ -133,23 +133,17 @@ impl SessionWriter {
     }
 
     pub fn request(&self, requester: &NodeKey, expected_seq: Option<u64>, draft: Draft, ts: i64) -> Result<Patch> {
-        let mut inner = self.writable()?;
-        inner.check_revision(expected_seq)?;
+        let mut inner = self.writable(expected_seq)?;
         self.authorize.authorize(&self.session, requester, &draft, &inner.dom)?;
-        let patch = inner.dom.prepare(draft, ts);
-        inner.write(patch)
+        inner.commit(draft, ts)
     }
 
     pub fn commit_if_revision(&self, revision: u64, draft: Draft) -> Result<Patch> {
-        let mut inner = self.writable()?;
-        inner.check_revision(Some(revision))?;
-        let patch = inner.dom.prepare(draft, omgui_util_api::time::now_ms());
-        inner.write(patch)
+        self.writable(Some(revision))?.commit(draft, omgui_util_api::time::now_ms())
     }
 
     pub fn commit_batch_if_revision(&self, revision: u64, drafts: impl IntoIterator<Item = Draft>) -> Result<()> {
-        let mut inner = self.writable()?;
-        inner.check_revision(Some(revision))?;
+        let mut inner = self.writable(Some(revision))?;
         let mut dom = inner.dom.clone();
         let result = drafts.into_iter().map(|draft| {
             let patch = dom.commit(draft, omgui_util_api::time::now_ms())?;
@@ -180,13 +174,15 @@ impl SessionWriter {
 
     pub fn close(&self) { self.inner.locked().shut() }
 
-    fn writable(&self) -> Result<std::sync::MutexGuard<'_, Inner>> {
+    fn writable(&self, expected: Option<u64>) -> Result<std::sync::MutexGuard<'_, Inner>> {
         let inner = self.inner.locked();
-        match (inner.closed, self.is_writer()) {
-            (true, _) => fail(Errc::Closed, "the session is closed"),
-            (_, false) => fail(Errc::PermissionDenied, "only the owner node writes this session"),
-            _ => Ok(inner),
+        if inner.closed { return fail(Errc::Closed, "the session is closed"); }
+        if !self.is_writer() { return fail(Errc::PermissionDenied, "only the owner node writes this session"); }
+        let actual = inner.dom.seq();
+        if let Some(expected) = expected.filter(|e| *e != actual) {
+            return fail(Errc::Conflict, format!("stale session revision: expected {expected}, actual {actual}"));
         }
+        Ok(inner)
     }
 }
 
@@ -215,17 +211,16 @@ impl Inner {
         }));
     }
 
-    fn check_revision(&self, expected: Option<u64>) -> Result<()> {
-        let actual = self.dom.seq();
-        if let Some(expected) = expected.filter(|e| *e != actual) {
-            return fail(Errc::Conflict, format!("stale session revision: expected {expected}, actual {actual}"));
-        }
-        Ok(())
+    fn commit(&mut self, draft: Draft, ts: i64) -> Result<Patch> {
+        self.write(self.dom.prepare(draft, ts))
     }
 
     fn shut(&mut self) {
         self.closed = true;
-        self.subs.drain(..).for_each(|queue| queue.close());
+        for queue in self.subs.drain(..).filter_map(|weak| weak.upgrade()) {
+            queue.state.locked().closed = true;
+            queue.notify.notify_one();
+        }
         self.observers.clear();
     }
 
@@ -244,8 +239,8 @@ impl Inner {
         }
         if self.subs.is_empty() { return patch; }
         let shared = Arc::new(patch);
-        self.subs.retain(|queue| queue.push(&shared));
-        Arc::try_unwrap(shared).unwrap_or_else(|shared| Patch::clone(&shared))
+        self.subs.retain(|weak| weak.upgrade().is_some_and(|queue| queue.push(&shared)));
+        Arc::unwrap_or_clone(shared)
     }
 }
 
@@ -255,16 +250,13 @@ impl PatchSink for SessionWriter {
     }
 
     fn commit_at(&self, draft: Draft, ts: i64) -> Result<Patch> {
-        let mut inner = self.writable()?;
-        let patch = inner.dom.prepare(draft, ts);
-        inner.write(patch)
+        self.writable(None)?.commit(draft, ts)
     }
 
     fn reconcile_text_at(&self, node: NodeId, update: TextUpdate<'_>, ts: i64) -> Result<Option<u64>> {
-        let mut inner = self.writable()?;
+        let mut inner = self.writable(None)?;
         let Some(draft) = omgui_core::sink::text_draft(update, &inner.dom, node)? else { return Ok(None) };
-        let patch = inner.dom.prepare(draft, ts);
-        Ok(Some(inner.write(patch)?.seq))
+        Ok(Some(inner.commit(draft, ts)?.seq))
     }
 }
 
@@ -312,15 +304,14 @@ struct QueueState {
 }
 
 impl Queue {
-    fn new(policy: Policy) -> Arc<Self> {
+    fn new(policy: Policy, closed: bool) -> Self {
         let policy = Policy { capacity: policy.capacity.max(1), ..policy };
         let items = VecDeque::with_capacity(policy.capacity.min(1024));
-        Arc::new(Self { state: Mutex::new(QueueState { items, lagged: None, closed: false }), notify: Notify::new(), policy })
+        Self { state: Mutex::new(QueueState { items, lagged: None, closed }), notify: Notify::new(), policy }
     }
 
     fn push(&self, patch: &Arc<Patch>) -> bool {
         let mut state = self.state.locked();
-        if state.closed || state.lagged.is_some() { return false; }
         if self.policy.coalesce_appends
             && let Op::Append { text } = &patch.op
             && let Some(last) = state.items.back_mut()
@@ -329,25 +320,21 @@ impl Queue {
             return true;
         }
         let taken = state.items.len() < self.policy.capacity;
-        if taken { state.items.push_back(Event::Patch(Arc::clone(patch))) } else { state.lagged = Some(patch.seq) }
+        if taken {
+            state.items.push_back(Event::Patch(Arc::clone(patch)));
+        } else {
+            state.closed = true;
+            state.lagged = Some(patch.seq);
+        }
         drop(state);
         self.notify.notify_one();
         taken
     }
 
-    fn close(&self) {
-        self.state.locked().closed = true;
-        self.notify.notify_one();
-    }
-
     fn take(&self) -> (Option<Event>, bool) {
         let mut state = self.state.locked();
-        if let Some(item) = state.items.pop_front() { return (Some(item), false); }
-        if let Some(resync_from) = state.lagged.take() {
-            state.closed = true;
-            return (Some(Event::Lagged { resync_from }), false);
-        }
-        (None, state.closed)
+        let event = state.items.pop_front().or_else(|| state.lagged.take().map(|resync_from| Event::Lagged { resync_from }));
+        (event, state.closed)
     }
 }
 
@@ -384,14 +371,6 @@ impl Subscription {
                 (None, false) => self.queue.notify.notified().await,
             }
         }
-    }
-}
-
-impl Drop for Subscription {
-    fn drop(&mut self) {
-        let mut state = self.queue.state.locked();
-        state.closed = true;
-        state.items.clear();
     }
 }
 

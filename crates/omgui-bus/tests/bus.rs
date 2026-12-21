@@ -56,20 +56,21 @@ fn snapshot_path(root: &Path, seq: u64) -> PathBuf {
     root.join("s").join(format!("snap-{seq:020}.loas"))
 }
 
-fn journal_writer(journal: Arc<omgui_bus::Journal>) -> SessionWriter {
+fn journal_writer(every: u64, initial: u64) -> (tempfile::TempDir, Store, Arc<omgui_bus::Journal>, SessionWriter) {
+    let (dir, store, _) = store(every, &[]);
+    let journal = Arc::new(store.open("s").unwrap());
     let owner = NodeKey([1; 32]);
-    SessionWriter::new(WriterConfig {
+    let writer = SessionWriter::new(WriterConfig {
         session: "s".into(), owner, local: owner, dom: Dom::new(),
-        persist: Box::new(journal), authorize: Arc::new(TextOnly),
-    })
+        persist: Box::new(journal.clone()), authorize: Arc::new(TextOnly),
+    });
+    for i in 0..initial { writer.commit(draft(i)).unwrap(); }
+    (dir, store, journal, writer)
 }
 
 #[test]
 fn full_text_reconciliation_persists_only_changes_and_preserves_patch_semantics() {
-    let (_dir, store, _) = store(0, &[]);
-    let journal = Arc::new(store.open("s").unwrap());
-    let writer = journal_writer(journal.clone());
-    for i in 0..3 { writer.commit(draft(i)).unwrap(); }
+    let (_dir, _, journal, writer) = journal_writer(0, 3);
     let w = DomWriter::new(&writer).at(42);
     w.append(MSG, "hé").unwrap();
     w.reconcile_text(MSG, TextUpdate::Growing("hé")).unwrap();
@@ -231,9 +232,7 @@ fn writers_order_persist_and_publish_patches() {
 
 #[tokio::test]
 async fn projections_keep_the_subscription_cut_and_never_consume_a_peers_patches() {
-    let (_dir, store, _) = store(0, &[]);
-    let writer = journal_writer(Arc::new(store.open("s").unwrap()));
-    for i in 0..3 { writer.commit(draft(i)).unwrap(); }
+    let (_dir, _, _, writer) = journal_writer(0, 3);
     let (seed, mut changes) = writer.watch(|dom| (dom.seq(), dom.seq()), |dom, _| Some(dom.seq()), |seqs: &mut Vec<u64>, cursor, dom, patches, events| {
         assert_eq!(*cursor + 1, patches[0].seq);
         assert_eq!(dom.seq(), patches.last().unwrap().seq);
@@ -257,6 +256,7 @@ async fn projections_keep_the_subscription_cut_and_never_consume_a_peers_patches
         replica.apply(&patch).unwrap();
     }
     assert_eq!(replica, writer.with_dom(Dom::clone));
+    assert!(writer.subscribe(Policy::every_patch(1)).1.recv().await.is_none());
 }
 
 #[test]
@@ -268,8 +268,7 @@ fn dropping_an_unread_projection_releases_its_payload_on_an_idle_writer() {
         fn drop(&mut self) { LIVE.fetch_sub(1, Ordering::Relaxed); }
     }
 
-    let (_dir, store, _) = store(0, &[]);
-    let writer = journal_writer(Arc::new(store.open("s").unwrap()));
+    let (_dir, _, _, writer) = journal_writer(0, 0);
     let (_, changes) = writer.watch(|_| ((), ()), |_, _| Some(()), |items: &mut Vec<Item>, _, _, _, events| {
         for _ in events {
             LIVE.fetch_add(1, Ordering::Relaxed);
@@ -285,10 +284,7 @@ fn dropping_an_unread_projection_releases_its_payload_on_an_idle_writer() {
 
 #[tokio::test]
 async fn failed_batches_leave_pending_projections_and_peer_history_untouched() {
-    let (_dir, store, _) = store(0, &[]);
-    let journal = Arc::new(store.open("s").unwrap());
-    let writer = journal_writer(journal.clone());
-    for i in 0..3 { writer.commit(draft(i)).unwrap(); }
+    let (_dir, store, journal, writer) = journal_writer(0, 3);
     let (_, mut peer) = writer.subscribe(Policy::every_patch(8));
     let (_, mut changes) = writer.watch(|dom| ((), dom.seq()), |dom, _| Some(dom.get(MSG)?.text.clone()),
         |texts: &mut Vec<String>, cursor, dom, patches, events| {
@@ -313,13 +309,23 @@ async fn failed_batches_leave_pending_projections_and_peer_history_untouched() {
 }
 
 #[test]
+fn lineage_applies_the_tail_to_the_snapshot_root() {
+    let (dir, store, _, writer) = journal_writer(3, 1);
+    let root = NodeId(1);
+    writer.commit(Draft::set(root, attr::PARENT_SESSION, "parent")).unwrap();
+    writer.commit(Draft::set(root, attr::FORKED_AT, 2i64)).unwrap();
+    writer.commit(Draft::set(root, attr::FORKED_AT, 7i64)).unwrap();
+    let lineage = store.session_lineage("s").unwrap();
+    assert!(snapshot_path(dir.path(), 3).is_file());
+    assert_eq!((lineage.parent.as_deref(), lineage.forked_at), (Some("parent"), Some(7)));
+}
+
+#[test]
 fn failed_checkpoints_back_off_without_losing_patches() {
-    let (tmp, store, _) = store(4, &[]);
+    let (tmp, store, journal, writer) = journal_writer(4, 0);
     let snapshot = |seq| snapshot_path(tmp.path(), seq);
     fs::create_dir(snapshot(4)).unwrap();
     fs::create_dir(snapshot(68)).unwrap();
-    let journal = Arc::new(store.open("s").unwrap());
-    let writer = journal_writer(Arc::clone(&journal));
     let (_, mut feed) = writer.subscribe(Policy::every_patch(160));
     for i in 0..130 {
         assert_eq!(writer.commit_at(draft(i), i as i64).unwrap().seq, i + 1);
@@ -367,9 +373,8 @@ fn writing_a_checkpoint_explicitly_bypasses_the_automatic_backoff() {
 
 #[test]
 fn failed_checkpoint_pruning_does_not_delay_later_checkpoints() {
-    let (tmp, store, _) = store(4, &[]);
+    let (tmp, _, _, writer) = journal_writer(4, 0);
     let snapshot = |seq| snapshot_path(tmp.path(), seq);
-    let writer = journal_writer(Arc::new(store.open("s").unwrap()));
     for i in 0..8 { writer.commit_at(draft(i), 0).unwrap(); }
     fs::remove_file(snapshot(4)).unwrap();
     fs::create_dir(snapshot(4)).unwrap();
@@ -384,8 +389,7 @@ fn measure_checkpoint_fault_cost() {
     use std::time::Instant;
 
     for blocked in [false, true] {
-        let (tmp, store, _) = store(4, &[]);
-        let writer = journal_writer(Arc::new(store.open("s").unwrap()));
+        let (tmp, _, _, writer) = journal_writer(4, 0);
         writer.commit_at(draft(0), 0).unwrap();
         writer.commit_at(draft(1), 0).unwrap();
         writer.commit_at(Draft::insert(NodeId(2), ElementKind::Message,
