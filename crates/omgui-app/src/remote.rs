@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use futures::StreamExt;
 use omgui_bus::{SessionId, SessionWriter};
+use omgui_bus_api::NodeKey;
 use omgui_harness_api::{Answer, Prompt};
 use omgui_harness_runtime::SessionConfig;
 use omgui_p2p::{Node, NodeConfig, NodeEvent, NodeId as PeerId, NodeSlot, RemoteView};
@@ -23,28 +24,10 @@ pub(crate) struct RemoteSessions {
     peer: NodeSlot,
     grants: Mutex<Option<Arc<GrantStore>>>,
     bindings: Mutex<Bindings>,
-    drivers: Mutex<HashMap<String, Driver>>,
-}
-
-struct Driver {
-    writer: Weak<SessionWriter>,
-    peers: Vec<PeerId>,
 }
 
 impl RemoteSessions {
     pub(crate) fn new(peer: NodeSlot) -> Self { Self { peer, ..Self::default() } }
-
-    fn peer_writer(&self, session: &str, peer: PeerId, origin: Weak<SessionWriter>) -> Result<Arc<SessionWriter>> {
-        let writer = origin.upgrade().ok_or_else(|| omgui_util_api::error::err(Errc::Conflict, "the peer's target journal was replaced or closed"))?;
-        let mut drivers = self.drivers.locked();
-        let entry = drivers.entry(session.to_owned()).or_insert_with(|| Driver { writer: origin.clone(), peers: Vec::new() });
-        if !entry.writer.ptr_eq(&origin) {
-            entry.writer = origin;
-            entry.peers.clear();
-        }
-        if !entry.peers.contains(&peer) { entry.peers.push(peer); }
-        Ok(writer)
-    }
 }
 
 #[derive(Default)]
@@ -168,15 +151,7 @@ impl Peers for Application {
 
 impl Application {
     pub fn peer_drivers(&self, session: &str) -> Vec<PeerId> {
-        let live = self.library().live(session);
-        let mut drivers = self.0.remote.drivers.locked();
-        if let Some(entry) = drivers.get(session)
-            && live.as_ref().is_some_and(|live| Arc::as_ptr(&live.writer) == entry.writer.as_ptr())
-        {
-            return entry.peers.clone();
-        }
-        drivers.remove(session);
-        Vec::new()
+        self.library().peer_drivers(session).into_iter().map(|key| omgui_trust::PublicKey(key.0)).collect()
     }
 
     pub fn peer_remote_guard(&self) -> impl Fn(&str, &str, Action) -> bool + Send + Sync + 'static {
@@ -212,14 +187,14 @@ impl Application {
     async fn apply_peer_request(&self, event: NodeEvent) {
         let (peer, session, action, result) = match event {
             NodeEvent::PromptRequested { peer, session, origin, text } => {
-                let result = match self.0.remote.peer_writer(&session, peer, origin) {
+                let result = match self.library().peer_writer(&session, NodeKey(peer.0), &origin) {
                     Ok(writer) => self.send_peer_prompt(&session, &writer, Prompt { text, by: peer.to_string(), ..Default::default() }).await,
                     Err(error) => Err(error),
                 };
                 (peer, session, "prompt", result)
             }
             NodeEvent::AnswerRequested { peer, session, origin, decision, values, reason } => {
-                let result = match self.0.remote.peer_writer(&session, peer, origin) {
+                let result = match self.library().peer_writer(&session, NodeKey(peer.0), &origin) {
                     Ok(writer) => self.answer_in(&session, &writer, decision, Answer { values, reason, by: peer.to_string() }).await,
                     Err(error) => Err(error),
                 };
@@ -334,8 +309,14 @@ mod tests {
             peer, session: session.to_owned(), origin, decision, values: vec!["Blue".to_owned()], reason: None
         }).await;
 
-        let dom = app.snapshot(session).unwrap();
         assert!(app.peer_drivers(session).is_empty(), "stale requests cannot claim the new journal");
+        let current = app.library().live(session).unwrap().writer;
+        let active = omgui_trust::PublicKey([3; 32]);
+        app.library().peer_writer(session, NodeKey(active.0), &Arc::downgrade(&current)).unwrap();
+        assert!(app.library().peer_writer(session, NodeKey(peer.0), &Arc::downgrade(&old_writer)).is_err());
+        assert_eq!(app.peer_drivers(session), [active]);
+        assert!(!app.peer_remote_guard()(session, "build", Action::Exec));
+        let dom = app.snapshot(session).unwrap();
         assert_eq!(dom.iter().filter(|node| node.is_user_message()).count(), 1);
         assert!(dom.get(decision).unwrap().is_waiting_decision());
         app.shutdown().await.unwrap();

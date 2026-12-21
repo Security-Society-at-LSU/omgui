@@ -56,6 +56,7 @@ pub struct Library {
 
 struct Entry {
     live: Live,
+    drivers: Vec<NodeKey>,
     closing: bool,
 }
 
@@ -134,7 +135,7 @@ impl Library {
             return fail(Errc::AlreadyExists, format!("session {id} is already open"));
         };
         let live = start(id)?;
-        Ok(slot.insert(Entry { live, closing: false }).live.clone())
+        Ok(slot.insert(Entry { live, closing: false, drivers: Vec::new() }).live.clone())
     }
 
     pub fn open(&self, id: &str) -> Result<Live> {
@@ -212,6 +213,18 @@ impl Library {
 
     pub fn live(&self, id: &str) -> Option<Live> {
         self.live.locked().get(id).filter(|entry| !entry.closing).map(|entry| entry.live.clone())
+    }
+
+    pub fn peer_writer(&self, id: &str, peer: NodeKey, origin: &std::sync::Weak<SessionWriter>) -> Result<Arc<SessionWriter>> {
+        let mut live = self.live.locked();
+        let entry = live.get_mut(id).filter(|e| !e.closing && Arc::as_ptr(&e.live.writer) == origin.as_ptr())
+            .ok_or_else(|| omgui_util_api::error::err(Errc::Conflict, "the peer's target journal was replaced or closed"))?;
+        if !entry.drivers.contains(&peer) { entry.drivers.push(peer); }
+        Ok(entry.live.writer.clone())
+    }
+
+    pub fn peer_drivers(&self, id: &str) -> Vec<NodeKey> {
+        self.live.locked().get(id).map(|entry| entry.drivers.clone()).unwrap_or_default()
     }
 
     pub fn live_for_read(&self, id: &str) -> Option<Live> {
