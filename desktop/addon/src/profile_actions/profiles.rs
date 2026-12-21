@@ -248,81 +248,79 @@ impl From<&Layout> for LayoutDto {
     }
 }
 
-fn validate_tile(tile: &Tile, depth: usize, count: &mut usize) -> Result<()> {
-    if depth >= MAX_LAYOUT_DEPTH {
-        return Err(invalid_arg("Layout is too deeply nested"));
-    }
-    match tile {
-        Tile::Split { ratio, a, b, .. } => {
-            if !ratio.is_finite() || !(0.05..=0.95).contains(ratio) {
-                return Err(invalid_arg("Invalid layout split ratio"));
-            }
-            validate_tile(a, depth + 1, count)?;
-            validate_tile(b, depth + 1, count)
+fn validate_layout(layout: &Layout, valid_ratio: fn(f32) -> bool) -> Result<()> {
+    fn tab_id(value: &str) -> Result<()> {
+        if value.chars().all(|c| c.is_whitespace() || c == '\u{feff}') {
+            return Err(invalid_arg("Invalid layout tab ID"));
         }
-        Tile::Stack { tabs, active } => {
-            if tabs.is_empty() || *active >= tabs.len() {
-                return Err(invalid_arg("Invalid layout pane"));
-            }
-            *count += tabs.len();
-            if *count > MAX_LAYOUT_TILES {
-                return Err(invalid_arg("Layout has too many tiles"));
-            }
-            for tab in tabs {
-                if tab.trim().is_empty() {
-                    return Err(invalid_arg("Invalid layout tab ID"));
-                }
-                check_text(tab, MAX_NAME_BYTES, "Layout tab ID", false)?;
-            }
-            Ok(())
-        }
+        check_text(value, MAX_NAME_BYTES, "Layout tab ID", false)?;
+        Ok(())
     }
-}
 
-fn convert_layout(dto: LayoutDto) -> Result<Layout> {
-    let mut count = 0usize;
-    validate_tile(&dto.main, 0, &mut count)?;
-    if dto.hidden.len() > MAX_LAYOUT_TILES || dto.windows.len() > MAX_LAYOUT_TILES {
-        return Err(invalid_arg("Layout has too many hidden or detached tiles"));
-    }
-    let mut hidden = Vec::with_capacity(dto.hidden.len());
-    for stack in dto.hidden {
-        if stack.tabs.is_empty() || stack.active >= stack.tabs.len() {
-            return Err(invalid_arg("Invalid hidden layout stack"));
+    fn stack(tabs: &[String], active: usize, count: &mut usize) -> Result<()> {
+        if active >= tabs.len() {
+            return Err(invalid_arg("Invalid layout pane"));
         }
-        count += stack.tabs.len();
-        if count > MAX_LAYOUT_TILES {
+        *count += tabs.len();
+        if *count > MAX_LAYOUT_TILES {
             return Err(invalid_arg("Layout has too many tiles"));
         }
-        for tab in &stack.tabs {
-            check_text(tab, MAX_NAME_BYTES, "Layout tab ID", false)?;
+        tabs.iter().try_for_each(|tab| tab_id(tab))
+    }
+
+    // Detached tabs rejoin the focused pane when the desktop opens a profile.
+    let mut count = layout.windows.len();
+    let mut pending = vec![(&layout.main, 0)];
+    while let Some((tile, depth)) = pending.pop() {
+        if depth >= MAX_LAYOUT_DEPTH {
+            return Err(invalid_arg("Layout is too deeply nested"));
         }
-        check_text(&stack.beside, MAX_NAME_BYTES, "Hidden anchor tab ID", false)?;
-        if let Some(end) = &stack.beside_end {
+        match tile {
+            Tile::Split { ratio, a, b, .. } => {
+                if !valid_ratio(*ratio) {
+                    return Err(invalid_arg("Invalid layout split ratio"));
+                }
+                pending.push((b, depth + 1));
+                pending.push((a, depth + 1));
+            }
+            Tile::Stack { tabs, active } => stack(tabs, *active, &mut count)?,
+        }
+    }
+    if layout.hidden.len() > MAX_LAYOUT_TILES || layout.windows.len() > MAX_LAYOUT_TILES {
+        return Err(invalid_arg("Layout has too many hidden or detached tiles"));
+    }
+    for hidden in &layout.hidden {
+        stack(&hidden.tabs, hidden.active, &mut count)?;
+        tab_id(&hidden.beside)?;
+        if let Some(end) = &hidden.beside_end {
             check_text(end, MAX_NAME_BYTES, "Hidden anchor end tab ID", false)?;
         }
-        if !stack.ratio.is_finite() || !(0.05..=0.95).contains(&stack.ratio) {
+        if !valid_ratio(hidden.ratio) {
             return Err(invalid_arg("Invalid hidden layout ratio"));
         }
-        hidden.push(HiddenStack {
-            tabs: stack.tabs,
-            active: stack.active,
-            beside: stack.beside,
-            beside_end: stack.beside_end,
-            axis: stack.axis,
-            after: stack.after,
-            ratio: stack.ratio,
-        });
     }
-    let mut windows = Vec::with_capacity(dto.windows.len());
-    for win in dto.windows {
-        check_text(&win.tab, MAX_NAME_BYTES, "Window tab ID", false)?;
+    for win in &layout.windows {
+        tab_id(&win.tab)?;
         if !win.width.is_finite() || !win.height.is_finite() || win.width <= 0.0 || win.height <= 0.0 {
             return Err(invalid_arg("Invalid window dimensions"));
         }
-        windows.push(WindowTab { tab: win.tab, width: win.width, height: win.height });
     }
-    Ok(Layout { main: dto.main, hidden, windows })
+    Ok(())
+}
+
+fn convert_layout(dto: LayoutDto) -> Result<Layout> {
+    let layout = Layout {
+        main: dto.main,
+        hidden: dto.hidden.into_iter().map(|s| HiddenStack {
+            tabs: s.tabs, active: s.active, beside: s.beside, beside_end: s.beside_end,
+            axis: s.axis, after: s.after, ratio: s.ratio,
+        }).collect(),
+        windows: dto.windows.into_iter().map(|win| WindowTab {
+            tab: win.tab, width: win.width, height: win.height,
+        }).collect(),
+    };
+    validate_layout(&layout, |ratio| (0.05..=0.95).contains(&ratio))?;
+    Ok(layout)
 }
 
 fn load_config(data_dir: &Path) -> Result<Config> {
@@ -337,7 +335,11 @@ fn default_seed(data_dir: &Path, config: &Config) -> Profile {
 fn load_profile_or_seed(store: &ProfileStore, data_dir: &Path, config: &Config, slug: &str) -> Result<(Profile, Vec<String>, bool)> {
     check_slug(slug)?;
     match store.load_with_warnings(slug) {
-        Ok((profile, warnings)) => Ok((profile, warnings, true)),
+        Ok((profile, warnings)) => {
+            // The renderer clamps legacy ratios, but cannot open an invalid stack.
+            validate_layout(&profile.layout, |ratio| ratio > 0.0 && ratio < 1.0)?;
+            Ok((profile, warnings, true))
+        },
         Err(err) if err.code == Errc::NotFound && slug == "default" => Ok((default_seed(data_dir, config), Vec::new(), false)),
         Err(err) => Err(operation_error("Load profile", err)),
     }
@@ -1290,8 +1292,33 @@ mod tests {
         let split = Tile::Split { split: Axis::Row, ratio: 0.99, a: Box::new(stack(&["a"])), b: Box::new(stack(&["b"])) };
         assert!(convert_layout(layout(split)).is_err(), "ratio past the Electron limit");
         let many: Vec<String> = (0..=MAX_LAYOUT_TILES).map(|n| format!("t{n}")).collect();
+        assert!(convert_layout(layout(stack(&["\u{feff}"]))).is_err());
+        let mut full = layout(Tile::Stack { tabs: many[1..].to_vec(), active: 0 });
+        full.windows.push(WindowTabDto { tab: "files".into(), width: 800.0, height: 600.0 });
+        assert!(convert_layout(full).is_err(), "detached tabs also use the tile budget");
         let crowded = Tile::Stack { tabs: many, active: 0 };
         assert!(convert_layout(layout(crowded)).is_err(), "too many tabs");
+    }
+
+    #[tokio::test]
+    async fn invalid_saved_layouts_allow_recovery_but_cannot_be_activated() {
+        with_workspace(async |dir| {
+            let store = ProfileStore::new(Path::new(dir).join("profiles"));
+            let mut profile = Profile::default();
+            profile.layout.main = Tile::Stack { tabs: vec!["chat".into()], active: 5 };
+            store.save("broken", &profile).unwrap();
+            assert!(profiles_switch(dir.into(), "broken".into()).await.is_err());
+            assert_eq!(response(profiles_snapshot(dir.into()).await)["activeSlug"], "default");
+
+            store.save("default", &profile).unwrap();
+            let snapshot = response(profiles_snapshot(dir.into()).await);
+            assert!(snapshot["active"].is_null());
+            assert!(snapshot["activeError"].as_str().unwrap().contains("Invalid layout pane"));
+            store.save("working", &Profile::default()).unwrap();
+            let switched = response(profiles_switch(dir.into(), "working".into()).await);
+            assert_eq!(switched["active"]["slug"], "working");
+            assert_eq!(store.load("default").unwrap().layout, profile.layout);
+        }).await;
     }
 
     #[tokio::test]
