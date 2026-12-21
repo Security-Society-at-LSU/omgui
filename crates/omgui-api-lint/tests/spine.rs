@@ -13,7 +13,8 @@ fn package(root: &Path, name: &str, manifest: &str, source: &str) {
 fn workspace(edges: &[&str]) -> TempDir {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("Cargo.toml"), "[workspace]\nmembers = ['omgui-*']\nresolver = '3'\n").unwrap();
-    let lint = omgui_fs::testing::fixture_tree(root.path().join("crates/omgui-api-lint"));
+    let lint = root.path().join("crates/omgui-api-lint");
+    fs::create_dir_all(&lint).unwrap();
     let content = if edges.is_empty() { String::new() } else { format!("{}\n", edges.join("\n")) };
     fs::write(lint.join("implementation-edges.txt"), content).unwrap();
     fs::write(lint.join("dev-edges.txt"), "").unwrap();
@@ -236,7 +237,8 @@ fn forbidden_items_report_source_lines_even_in_nested_and_conditional_modules() 
         ("union Bits { x: u32 }", "only API declarations"),
     ];
     package(root, "omgui-data-api", "", "#[cfg(any())] mod outer { mod nested; }");
-    let dir = omgui_fs::testing::fixture_dir(root.join("omgui-data-api/src/outer"));
+    let dir = root.join("omgui-data-api/src/outer");
+    fs::create_dir(&dir).unwrap();
     fs::write(dir.join("nested.rs"), cases.iter().map(|(line, _)| *line).collect::<Vec<_>>().join("\n")).unwrap();
     let (_, errors) = lint(root, false);
     for (index, (_, message)) in cases.iter().enumerate() {
