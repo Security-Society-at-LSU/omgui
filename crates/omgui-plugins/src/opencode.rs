@@ -1,4 +1,4 @@
-use super::{Action, ActionKind, Capability, Details, Installed, Listing, Outcome, Plugin, Preview, Source};
+use super::{Action, ActionKind, Capability, Details, Installed, Listing, Plugin, Preview, Source};
 use jsonc_parser::ast::{Array, Object, Value};
 use jsonc_parser::common::Ranged;
 use jsonc_parser::tokens::Token;
@@ -80,30 +80,18 @@ pub(super) fn preview(action: Action, program: &Path, cwd: &Path, row: Option<Pl
     })
 }
 
-pub(super) async fn run(preview: Preview) -> Outcome {
-    let mut outcome = Outcome {
-        action: preview.action.clone(), ok: false, summary: String::new(), code: None,
-        stdout: String::new(), stderr: String::new(), reload: None,
-    };
-    match tokio::task::spawn_blocking(move || {
+pub(super) async fn apply(preview: Preview) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
         let paths = Paths::load(&preview.cwd);
         let plan = preview.opencode_edit.expect("native OpenCode preview");
         let current = draft(&paths, &preview.action, preview.expected.as_deref())
             .map_err(|reason| format!("{STALE} {reason}"))?;
         if current.edit != plan { return Err(STALE.into()) }
-        plan.apply()
-    }).await {
-        Ok(Ok(())) => {
-            outcome.ok = true;
-            outcome.summary = if outcome.action.kind == ActionKind::Remove {
-                "OpenCode plugin reference removed from the selected configuration."
-            } else { "OpenCode plugin reference saved; runtime loading has not been verified." }.into();
-            outcome.reload = Some(RELOAD.into());
-        }
-        Ok(Err(err)) => outcome.summary = err,
-        Err(err) => outcome.summary = format!("Could not edit OpenCode configuration: {err}"),
-    }
-    outcome
+        plan.apply()?;
+        Ok(if preview.action.kind == ActionKind::Remove {
+            "OpenCode plugin reference removed from the selected configuration."
+        } else { "OpenCode plugin reference saved; runtime loading has not been verified." }.into())
+    }).await.map_err(|err| format!("Could not edit OpenCode configuration: {err}"))?
 }
 
 fn v2_program(program: &Path) -> bool {
@@ -189,6 +177,7 @@ impl Paths {
                 }
                 for directory in dirs.iter().rev() { pair(&mut files, &directory.join(".opencode"), *directory == cwd); }
                 for directory in dirs { pair(&mut files, directory, directory == cwd); }
+                files.retain(|file| !self.is_user_config(&file.path));
             }
         }
         Ok(files)
@@ -210,7 +199,6 @@ impl Paths {
         for scope in [Scope::Project, Scope::User] {
             match self.candidates(scope) {
                 Ok(files) => for file in files {
-                    if scope == Scope::Project && self.is_user_config(&file.path) { continue }
                     let contents = match read(&file.path) {
                         Ok(Some(text)) => text,
                         Ok(None) => continue,
@@ -535,10 +523,7 @@ fn draft(paths: &Paths, action: &Action, previous: Option<&Plugin>) -> Result<Dr
         _ => None,
     };
     if requested.is_some_and(|id| !id.starts_with("opencode:edit:")) { return Err(MANUAL.into()) }
-    let mut candidates = paths.candidates(scope)?;
-    if scope == Scope::Project {
-        candidates.retain(|candidate| !paths.is_user_config(&candidate.path));
-    }
+    let candidates = paths.candidates(scope)?;
     let mut files = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let text = read(&candidate.path)?;

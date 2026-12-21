@@ -1,4 +1,4 @@
-use super::{Action, ActionKind, Capability, Installed, LIST_TIMEOUT, Outcome, Plugin, Preview, TIMEOUT, TRUSTED, execute_native, outcome_of};
+use super::{Action, ActionKind, Capability, Installed, LIST_TIMEOUT, Outcome, Plugin, Preview, TIMEOUT, TRUSTED, execute_native, not_run};
 use crate::{Component, ComponentKind, Details, Listing, Source};
 use serde::Deserialize;
 use std::{collections::BTreeSet, path::{Path, PathBuf}};
@@ -119,16 +119,13 @@ fn same_plugin(a: &Plugin, b: &Plugin) -> bool {
         && a.native_details == b.native_details
 }
 
-pub(super) async fn run(preview: Preview) -> Outcome {
-    let mut outcome = outcome_of(&preview);
+pub(super) async fn verify(preview: &Preview, outcome: &mut Outcome) -> Result<String, String> {
     let action = preview.action();
     let kind = action.kind;
     let requested = catalog_id(&action.target);
     let name = requested.map_or(action.target.as_str(), |(name, _, _)| name);
-    let before = match list(preview.program(), preview.cwd()).await {
-        Ok(rows) => rows.into_iter().find(|row| row.id.eq_ignore_ascii_case(name)),
-        Err(message) => { outcome.summary = format!("Not run: {message}"); return outcome }
-    };
+    let selected = |rows: Vec<Plugin>| rows.into_iter().find(|row| row.id.eq_ignore_ascii_case(name));
+    let before = selected(list(preview.program(), preview.cwd()).await.map_err(not_run)?);
     let toggle = match kind { ActionKind::Enable => Some(true), ActionKind::Disable => Some(false), _ => None };
     let allowed = if kind == ActionKind::Install { before.is_none() } else {
         before.as_ref().zip(preview.expected.as_deref()).is_some_and(|(actual, selected)| {
@@ -137,20 +134,15 @@ pub(super) async fn run(preview: Preview) -> Outcome {
         })
     };
     if !allowed {
-        outcome.summary = "Not run: the plugin name is already installed or the selected installation changed. Refresh and try again.".into();
-        return outcome;
+        return Err("Not run: the plugin name is already installed or the selected installation changed. Refresh and try again.".into());
     }
     let result = execute_native(preview.program(), preview.args(), preview.cwd(), TIMEOUT, true).await;
     outcome.code = result.code;
     if result.error.is_some() || result.timed_out || outcome.code != Some(0) {
-        outcome.summary = format!("agy did not complete the plugin action. {HANDOFF}");
-        return outcome;
+        return Err(format!("agy did not complete the plugin action. {HANDOFF}"));
     }
-    let after = match list(preview.program(), preview.cwd()).await {
-        Ok(rows) => rows.into_iter().find(|row| row.id.eq_ignore_ascii_case(name)),
-        Err(message) => { outcome.summary = format!("Action not verified: {message}"); return outcome }
-    };
-    outcome.ok = match (kind, after.as_ref()) {
+    let after = selected(list(preview.program(), preview.cwd()).await.map_err(|message| format!("Action not verified: {message}"))?);
+    let verified = match (kind, after.as_ref()) {
         (ActionKind::Install, Some(row)) => requested.is_some_and(|(name, catalog, _)| {
             row.id == name && row.catalog.as_deref().is_none_or(|reported| reported == catalog)
         }),
@@ -159,10 +151,13 @@ pub(super) async fn run(preview: Preview) -> Outcome {
             && row.installed == Installed::Yes { enabled: toggle },
         _ => false,
     };
-    outcome.summary = if !outcome.ok { format!("agy reported success, but its inventory does not show the requested change. {HANDOFF}") }
-        else if kind == ActionKind::Install && after.is_some_and(|row| row.catalog.is_none()) { format!("{name} is installed. agy did not report its catalog or ACP status.") }
-        else { format!("{} verified in the Antigravity profile for {name}.", kind.label()) };
-    outcome
+    if !verified {
+        Err(format!("agy reported success, but its inventory does not show the requested change. {HANDOFF}"))
+    } else if kind == ActionKind::Install && after.is_some_and(|row| row.catalog.is_none()) {
+        Ok(format!("{name} is installed. agy did not report its catalog or ACP status."))
+    } else {
+        Ok(format!("{} verified in the Antigravity profile for {name}.", kind.label()))
+    }
 }
 
 #[cfg(test)]

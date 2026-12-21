@@ -311,8 +311,12 @@ impl Manager {
     }
 
     async fn run_at(&self, dir: &Path, kind: ActionKind, before: &[Row], after: &[Row], body: &str) -> Outcome {
-        std::fs::write(dir.join("state"), self.inventory(dir, before)).unwrap();
-        std::fs::write(dir.join("after"), self.inventory(dir, after)).unwrap();
+        self.snapshots(dir, kind, &self.inventory(dir, before), &self.inventory(dir, after), body).await
+    }
+
+    async fn snapshots(&self, dir: &Path, kind: ActionKind, before: &str, after: &str, body: &str) -> Outcome {
+        std::fs::write(dir.join("state"), before).unwrap();
+        std::fs::write(dir.join("after"), after).unwrap();
         let script = format!("if [ \"$1\" = plugin ] && [ \"$2\" = list ]; then cat state; exit 0; fi\ncat after > state\n{body}");
         self.script(dir, kind, &script).await
     }
@@ -617,17 +621,8 @@ printf '%s\n' '{success}'"#);
 #[tokio::test]
 async fn failed_readback_keeps_the_successful_commands_evidence() {
     let dir = tempfile::tempdir().unwrap();
-    let script = r#"
-        if [ "$2" = list ]; then
-            if [ -f ran ]; then printf '{"installed":[{}]}\n'; else printf '{"installed":[]}\n'; fi
-        else
-            touch ran
-            printf 'added\n'
-        fi
-    "#;
-    let program = omgui_backend::account_support::fake_program(dir.path(), "fake-codex-readback", script);
-    let action = Action { harness: "codex".into(), kind: ActionKind::Install, target: "review@team".into(), scope: Some("user".into()) };
-    let outcome = run(preview(action, &program, dir.path()).unwrap()).await;
+    let cli = Manager { harness: "codex", scope: "user" };
+    let outcome = cli.snapshots(dir.path(), ActionKind::Install, r#"{"installed":[]}"#, r#"{"installed":[{}]}"#, "printf 'added\\n'").await;
     assert!(!outcome.ok);
     assert_eq!(outcome.code, Some(0));
     assert_eq!(outcome.stdout.trim(), "added");
@@ -734,9 +729,7 @@ mod codex_run {
 
     #[tokio::test]
     async fn an_unrecognized_list_is_a_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let body = "if [ \"$2\" = list ]; then\nprintf '%s\\n' '{\"available\":[]}'\nexit 0\nfi\nexit 0";
-        let outcome = CLI.script(dir.path(), ActionKind::Install, body).await;
+        let outcome = CLI.list_only(r#"{"available":[]}"#).await;
         assert!(!outcome.ok);
         assert_eq!(outcome.summary, "Not run: Unrecognized Codex plugin list output.");
     }
@@ -767,9 +760,7 @@ mod codex_run {
 
     #[tokio::test]
     async fn trailing_junk_after_the_json_is_a_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let body = "if [ \"$2\" = list ]; then\nprintf '%s\\n' '{\"installed\":[]}'\nprintf 'WARNING: after\\n'\nexit 0\nfi\nexit 0";
-        let outcome = CLI.script(dir.path(), ActionKind::Install, body).await;
+        let outcome = CLI.list_only("{\"installed\":[]}\nWARNING: after").await;
         assert!(!outcome.ok);
         assert!(outcome.summary.starts_with("Not run: `codex plugin list --json` printed unreadable JSON: "), "{}", outcome.summary);
     }
@@ -790,12 +781,9 @@ mod codex_run {
     #[tokio::test]
     async fn an_install_is_allowed_over_a_row_codex_reports_as_not_installed() {
         let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("state.json");
-        std::fs::write(&state, r#"{"installed":[{"pluginId":"code-review@team","installed":false}]}"#).unwrap();
-        let after = dir.path().join("after.json");
-        std::fs::write(&after, r#"{"installed":[{"pluginId":"code-review@team","name":"code-review","marketplaceName":"team","version":"1.0.1","installed":true}]}"#).unwrap();
-        let script = "if [ \"$2\" = list ]; then\ncat state.json\nprintf '\\n'\nexit 0\nfi\ncat after.json > state.json";
-        let outcome = CLI.script(dir.path(), ActionKind::Install, script).await;
+        let before = r#"{"installed":[{"pluginId":"code-review@team","installed":false}]}"#;
+        let after = r#"{"installed":[{"pluginId":"code-review@team","name":"code-review","marketplaceName":"team","version":"1.0.1","installed":true}]}"#;
+        let outcome = CLI.snapshots(dir.path(), ActionKind::Install, before, after, "").await;
         assert!(outcome.ok, "{}", outcome.summary);
         assert_eq!(outcome.summary, "Installed code-review@team for Codex (1.0.1).");
     }

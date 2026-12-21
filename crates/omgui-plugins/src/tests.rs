@@ -48,6 +48,7 @@ async fn codex_plugins_reports_an_old_binary_instead_of_an_empty_catalog() {
     let program = omgui_backend::account_support::fake_program(dir.path(), "old-codex", "echo 'error: unrecognized subcommand plugin' >&2\nexit 2");
     let installed_rows = installed("codex", &program, dir.path()).await;
     assert_eq!(installed_rows.notices, ["This Codex version does not support JSON plugin discovery."]);
+    assert_eq!(available("codex", &program, dir.path()).await.notices, ["This Codex version cannot list catalog plugins."]);
 }
 
 #[test]

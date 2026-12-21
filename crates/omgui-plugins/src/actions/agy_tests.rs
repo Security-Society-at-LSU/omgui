@@ -48,7 +48,7 @@ async fn agy_install_needs_native_readback_and_accepts_disabled_installation() {
                   *) exit 7 ;;
                 esac
             "#));
-        let outcome = run(preview(action(ActionKind::Install, &id), &program, dir.path()).unwrap()).await;
+        let outcome = crate::run(preview(action(ActionKind::Install, &id), &program, dir.path()).unwrap()).await;
         assert_eq!(outcome.ok, ok, "{}", outcome.summary);
     }
 }
@@ -71,8 +71,10 @@ async fn agy_lifecycle_acts_only_on_the_selected_installation() {
                 esac
             "#));
         let plan = super::super::preview_with_row(action(kind, "review"), &program, dir.path(), selected).unwrap();
-        let outcome = run(plan).await;
+        let outcome = crate::run(plan).await;
         assert_eq!(outcome.ok, !stale, "{}", outcome.summary);
+        assert_eq!(outcome.code, (!stale).then_some(0));
+        assert_eq!(outcome.reload.as_deref(), Some(ACP));
         assert_eq!(dir.path().join("ran").exists(), !stale);
     }
 }

@@ -237,30 +237,24 @@ fn resolve_local(root: Option<&Path>, source: &Path) -> Option<PathBuf> {
 }
 
 pub async fn installed(id: &str, program: &Path, cwd: &Path) -> Listing {
-
-    match id {
-        "opencode" => opencode::installed(program, cwd).await,
-        "antigravity" => actions::agy::installed(program, cwd).await,
-        "codex" => codex_installed(program, cwd).await,
-        "claude" => metadata(cwd, claude::list, false).await,
-        "omp" => metadata(cwd, omp::list, false).await,
-        _ => Listing::noticed(format!("Plugin inventory is unsupported for {id}.")),
-    }
+    inventory(id, program, cwd, false).await
 }
 
 pub async fn available(id: &str, program: &Path, cwd: &Path) -> Listing {
-
-    match id {
-        "opencode" => Listing::noticed("No OpenCode gallery is available here. Enter an exact npm name, name@1.2.3, or an absolute local plugin path. OpenCode resolves it after restart.".into()),
-        "codex" => codex_available(program, cwd).await,
-        "claude" => metadata(cwd, claude::list, true).await,
-        "omp" => metadata(cwd, omp::list, true).await,
-        "antigravity" => Listing::noticed(format!("Browse Antigravity's native catalog at {AGY_MARKETPLACE}.")),
-        _ => Listing::noticed(format!("Plugin inventory is unsupported for {id}.")),
-    }
+    inventory(id, program, cwd, true).await
 }
 
-async fn metadata(cwd: &Path, read: fn(&Path, &Path) -> Inventory, available: bool) -> Listing {
+async fn inventory(id: &str, program: &Path, cwd: &Path, available: bool) -> Listing {
+    let read: fn(&Path, &Path) -> Inventory = match id {
+        "opencode" if available => return Listing::noticed("No OpenCode gallery is available here. Enter an exact npm name, name@1.2.3, or an absolute local plugin path. OpenCode resolves it after restart.".into()),
+        "opencode" => return opencode::installed(program, cwd).await,
+        "antigravity" if available => return Listing::noticed(format!("Browse Antigravity's native catalog at {AGY_MARKETPLACE}.")),
+        "antigravity" => return actions::agy::installed(program, cwd).await,
+        "codex" => return codex(program, cwd, available).await.unwrap_or_else(Listing::noticed),
+        "claude" => claude::list,
+        "omp" => omp::list,
+        _ => return Listing::noticed(format!("Plugin inventory is unsupported for {id}.")),
+    };
     let Some(home) = omgui_exec::paths::home() else { return Listing::noticed("Cannot locate the harness home directory.".into()) };
     let cwd = cwd.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -369,23 +363,6 @@ fn parse_source(value: &serde_json::Value) -> Option<Source> {
     }
 }
 
-async fn codex_installed(program: &Path, cwd: &Path) -> Listing {
-    let unsupported = "This Codex version does not support JSON plugin discovery.";
-    let mut listing = match codex_output(program, cwd, &["plugin", "list", "--json"], std::time::Duration::from_secs(10), "Codex plugin discovery timed out.", unsupported).await
-        .and_then(|(stdout, _)| parse_codex(&stdout, false)) {
-        Ok(listing) => listing,
-        Err(message) => return Listing::noticed(message),
-    };
-    let Some(home) = omgui_exec::paths::home() else { return listing };
-    let codex = omgui_exec::paths::tool_home("CODEX_HOME", &home, ".codex");
-    tokio::task::spawn_blocking(move || {
-        codex_bundles(&mut listing.rows, &codex);
-        listing
-    })
-    .await
-    .unwrap_or_else(|err| Listing::noticed(err.to_string()))
-}
-
 fn codex_bundles(rows: &mut [Plugin], codex: &Path) {
     let part = |part: &str| !part.is_empty() && Path::new(part).components().count() == 1
         && matches!(Path::new(part).components().next(), Some(std::path::Component::Normal(_)));
@@ -406,55 +383,61 @@ fn codex_bundles(rows: &mut [Plugin], codex: &Path) {
     }
 }
 
-async fn codex_available(program: &Path, cwd: &Path) -> Listing {
-    let unsupported = "This Codex version cannot list catalog plugins.";
-    codex_output(program, cwd, &["plugin", "list", "--available", "--json"], std::time::Duration::from_secs(30), "Codex catalog download timed out after 30 s.", unsupported).await
-        .and_then(|(stdout, stderr)| {
-            let mut listing = parse_codex(&stdout, true)?;
-            if String::from_utf8_lossy(&stderr).contains("failed to list remote marketplace") {
-                listing.notices.push("Codex could not read its remote catalog; local results are shown.".into());
-            }
-            if listing.rows.is_empty() && listing.notices.is_empty() {
-                listing.notices.push("Codex returned no plugins from its marketplaces.".into());
-            }
-            Ok(listing)
-        })
-        .unwrap_or_else(Listing::noticed)
-}
-
-async fn codex_output(program: &Path, cwd: &Path, args: &[&str], timeout: std::time::Duration, timed_out: &str, unsupported: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
-    use omgui_workload::{Owner, track_tokio};
+async fn codex(program: &Path, cwd: &Path, available: bool) -> Result<Listing, String> {
+    use omgui_exec::exec::{output, track_job};
     use std::io::ErrorKind;
-    use tokio::process::Command;
+    use std::time::Duration;
 
-    let mut cmd = Command::new(omgui_exec::program::resolve(program));
-    cmd.args(args).current_dir(cwd);
-    let mut cmd = track_tokio(cmd, Owner::Job("Codex plugin discovery".into()))
-        .map_err(|error| format!("Could not run Codex plugin discovery: {error}"))?;
-    match tokio::time::timeout(timeout, omgui_exec::exec::output(&mut cmd)).await {
-        Err(_) => Err(timed_out.into()),
-        Ok(Err(err)) if err.kind() == ErrorKind::NotFound => Err("Codex executable not found.".into()),
-        Ok(Err(err)) => Err(format!("Could not run Codex plugin discovery: {err}")),
-        Ok(Ok(output)) if output.status.success() => Ok((output.stdout, output.stderr)),
-        Ok(Ok(output)) => {
-            let message = String::from_utf8_lossy(&output.stderr);
-            if message.contains("unrecognized subcommand") || message.contains("unexpected argument") {
-                Err(unsupported.into())
-            } else if message.contains("failed to load configured marketplace") {
-                Err("Codex could not load a configured marketplace. Check the catalog with the Codex CLI.".into())
-            } else {
-                Err(format!("Codex plugin discovery failed ({}).", output.status))
-            }
-        }
+    let mut cmd = tokio::process::Command::new(omgui_exec::program::resolve(program));
+    cmd.current_dir(cwd).args(["plugin", "list"]);
+    let (seconds, timed_out, unsupported) = if available {
+        cmd.arg("--available");
+        (30, "Codex catalog download timed out after 30 s.", "This Codex version cannot list catalog plugins.")
+    } else {
+        (10, "Codex plugin discovery timed out.", "This Codex version does not support JSON plugin discovery.")
+    };
+    cmd.arg("--json");
+    let failed = |error| format!("Could not run Codex plugin discovery: {error}");
+    let mut cmd = track_job(cmd, "Codex plugin discovery".into()).map_err(failed)?;
+    let output = tokio::time::timeout(Duration::from_secs(seconds), output(&mut cmd)).await
+        .map_err(|_| timed_out)?.map_err(|error| match error.kind() {
+            ErrorKind::NotFound => "Codex executable not found.".into(),
+            _ => failed(error),
+        })?;
+    drop(cmd);
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr);
+        return Err(if message.contains("unrecognized subcommand") || message.contains("unexpected argument") {
+            unsupported.into()
+        } else if message.contains("failed to load configured marketplace") {
+            "Codex could not load a configured marketplace. Check the catalog with the Codex CLI.".into()
+        } else {
+            format!("Codex plugin discovery failed ({}).", output.status)
+        });
     }
+    let mut listing = parse_codex(&output.stdout, available)?;
+    if available {
+        if String::from_utf8_lossy(&output.stderr).contains("failed to list remote marketplace") {
+            listing.notices.push("Codex could not read its remote catalog; local results are shown.".into());
+        }
+        if listing.rows.is_empty() && listing.notices.is_empty() {
+            listing.notices.push("Codex returned no plugins from its marketplaces.".into());
+        }
+        return Ok(listing);
+    }
+    drop(output);
+    let Some(home) = omgui_exec::paths::home() else { return Ok(listing) };
+    let codex = omgui_exec::paths::tool_home("CODEX_HOME", &home, ".codex");
+    tokio::task::spawn_blocking(move || {
+        codex_bundles(&mut listing.rows, &codex);
+        listing
+    }).await.map_err(|err| err.to_string())
 }
 
 fn codex_json(stdout: &[u8]) -> Result<serde_json::Value, String> {
     let text = String::from_utf8_lossy(stdout);
-    let Some(start) = text.lines().position(|line| line.starts_with('{')) else {
-        return Err("no JSON document".into());
-    };
-    let payload = text.lines().skip(start).collect::<Vec<_>>().join("\n");
+    let payload = text.lines().skip_while(|line| !line.starts_with('{')).collect::<Vec<_>>().join("\n");
+    if payload.is_empty() { return Err("no JSON document".into()) }
     serde_json::from_str(&payload).map_err(|err| err.to_string())
 }
 

@@ -336,10 +336,14 @@ fn repo_reference(source: &str) -> bool {
 }
 
 pub async fn run(preview: Preview) -> Outcome {
-    if preview.action().harness == "opencode" { return super::opencode::run(preview).await }
-    if preview.action().harness == agy::ID { return agy::run(preview).await }
     let mut outcome = outcome_of(&preview);
     let result = match preview.action().harness.as_str() {
+        "opencode" => {
+            let result = super::opencode::apply(preview).await;
+            if result.is_err() { outcome.reload = None; }
+            result
+        }
+        agy::ID => agy::verify(&preview, &mut outcome).await,
         "omp" if preview.action().kind == ActionKind::AddMarketplace => verify_marketplace(&preview, None, &mut outcome).await,
         "omp" | "codex" => verify_plugin(&preview, None, &mut outcome).await,
         "claude" => {
@@ -758,7 +762,7 @@ async fn drain(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> Captured {
         bytes.extend_from_slice(&chunk[..keep]);
         truncated |= keep < read;
     };
-    Captured { text: String::from_utf8_lossy(&bytes).into_owned(), truncated, error }
+    Captured { text: String::from_utf8_lossy_owned(bytes), truncated, error }
 }
 
 #[cfg(test)]
