@@ -15,17 +15,13 @@ pub(crate) async fn process_manager_rust_status(data_dir: String) -> Result<Stri
 
 #[napi]
 pub(crate) async fn process_manager_rust_trust(data_dir: String, workspace: String, executable: String, sha256: String) -> Result<()> {
-    let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load().await?.clone();
-    blocking(move || app.trust_rust_analyzer(Path::new(&workspace), Path::new(&executable), &sha256)
+    Lease::acquire(data_dir).await?.run_loaded(move |app| app.trust_rust_analyzer(Path::new(&workspace), Path::new(&executable), &sha256)
         .operation("Trust Rust workspace")).await
 }
 
 #[napi]
 pub(crate) async fn process_manager_rust_revoke(data_dir: String, workspace: String) -> Result<()> {
-    let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load().await?.clone();
-    blocking(move || app.revoke_rust_analyzer(Path::new(&workspace))
+    Lease::acquire(data_dir).await?.run_loaded(move |app| app.revoke_rust_analyzer(Path::new(&workspace))
         .operation("Revoke Rust workspace")).await
 }
 

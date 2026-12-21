@@ -63,21 +63,16 @@ struct HarnessesOverview {
 }
 
 fn recovery_hint(entry: &Harness, availability: &Availability, omp_ready: bool) -> Option<String> {
-    if availability.is_ready() || availability.status == AvailabilityStatus::Unknown {
-        return None;
-    }
+    let action = match availability.status {
+        AvailabilityStatus::Ready | AvailabilityStatus::Unknown => return None,
+        AvailabilityStatus::NotInstalled => "Install",
+        _ => "Update or reinstall",
+    };
     match entry.id {
-        "claude-code" | "codex" => {
-            let action = if availability.status == AvailabilityStatus::NotInstalled {
-                "Install"
-            } else {
-                "Update or reinstall"
-            };
-            Some(format!(
-                "{action} the {} CLI, or set its executable in Harnesses. Then choose Recheck.",
-                entry.label
-            ))
-        }
+        "claude-code" | "codex" => Some(format!(
+            "{action} the {} CLI, or set its executable in Harnesses. Then choose Recheck.",
+            entry.label
+        )),
         "omp2" => {
             let fallback = if omp_ready {
                 " Use regular omp for now."
@@ -335,7 +330,7 @@ pub(crate) async fn session_btw_cancel(
 
 #[napi]
 pub(crate) async fn harnesses_set_default(data_dir: String, id: String) -> Result<String> {
-    let entry = omgui_app::HARNESSES.find(&id).ok_or_else(|| invalid(format!("Unknown harness {id:?}")))?;
+    let entry = super::require_harness(&id)?;
     let (lease, _, targets) = probe_targets(data_dir.clone(), Probe::Candidate(entry)).await?;
     let target = targets.first().expect("candidate comes from the harness registry");
     if !target.adapter.availability().await.is_ready() {
@@ -365,7 +360,7 @@ pub(crate) async fn harnesses_set_executable(
     id: String,
     executable: Option<String>,
 ) -> Result<String> {
-    let entry = omgui_app::HARNESSES.find(&id).ok_or_else(|| invalid(format!("Unknown harness {id:?}")))?;
+    let entry = super::require_harness(&id)?;
     invalid_if(entry.traits.server_url,
         "Server-based harnesses do not use a local executable path")?;
     invalid_if(executable.as_deref().is_some_and(|value| {

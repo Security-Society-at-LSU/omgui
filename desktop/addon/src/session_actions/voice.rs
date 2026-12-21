@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use napi::{Error, Result, Status};
+use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_harness_api::{AudioCommand, AudioEvent, AudioResponse, Feature, LivePhase, LiveRole, SessionState};
 use omgui_harness_runtime::HarnessSession;
@@ -159,9 +159,7 @@ fn available(app: Option<&AppHandle>, id: &str) -> Result<bool> {
 
 async fn voice_lease(data_dir: String, session: &str, token: &str) -> Result<Lease> {
     validate_session_id(session)?;
-    if token.len() != 32 || !token.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err(Error::new(Status::InvalidArg, "Invalid live voice token"));
-    }
+    omgui_napi::invalid_if(!omgui_napi::valid_hex_token(token, 32), "Invalid live voice token")?;
     Lease::acquire(data_dir).await
 }
 

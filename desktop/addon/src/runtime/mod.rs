@@ -108,6 +108,11 @@ impl Lease {
 
     pub async fn load(&self) -> Result<&AppHandle> { self.state.load(self).await }
 
+    pub async fn run_loaded<T: Send + 'static>(&self, run: impl FnOnce(AppHandle) -> Result<T> + Send + 'static) -> Result<T> {
+        let app = self.load().await?.clone();
+        blocking(move || run(app)).await
+    }
+
     pub fn application_history(&self) -> Result<Option<AppHandle>> { self.state.history(self) }
 
     pub async fn history<T: Send + 'static>(

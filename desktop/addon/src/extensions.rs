@@ -95,9 +95,7 @@ pub(crate) async fn extension_list(data_dir: String, ids: Vec<String>) -> Result
 
 #[napi]
 pub(crate) async fn extension_set_enabled(data_dir: String, id: String, enabled: bool) -> Result<()> {
-    let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load().await?.clone();
-    blocking(move || {
+    Lease::acquire(data_dir).await?.run_loaded(move |app| {
         let _edit = config_edit();
         let config = app.config().load_shared().map_err(reason)?;
         let settings = config.extensions.get(&id).map(|item| item.settings.clone()).unwrap_or_default();
@@ -152,9 +150,7 @@ pub(crate) async fn extension_frame_source(root: String, id: String, entry: Stri
 
 #[napi]
 pub(crate) async fn extension_frame_action(data_dir: String, id: String, tile: String, action: String, payload: String) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load().await?.clone();
-    blocking(move || {
+    Lease::acquire(data_dir).await?.run_loaded(move |app| {
         let m = app.extension_manifest(&id).map_err(Error::from_reason)?;
         if !matches!(m.trust, Trust::Bundled | Trust::Trusted)
             || !m.contributes.tiles.iter().any(|t| t.id == tile && t.view.kind == ViewKind::Frame)

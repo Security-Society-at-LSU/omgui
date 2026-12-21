@@ -345,8 +345,14 @@ async fn claude_uses_its_authenticated_loa_board_tools() {
     app.shutdown().await.unwrap();
 }
 
-async fn raise_approval(app: &Application) {
+async fn with_approval(
+    mode: Option<&str>, tool: &'static str, input: Option<&'static str>, check: impl AsyncFnOnce(&Application),
+) {
+    let (_dir, app, _) = jam(omp().with_approval_call((tool, input))).await;
+    if let Some(mode) = mode { permissions(&app, LEAD, mode); }
     app.binding(LEAD).unwrap().send(Prompt { text: "ask".into(), ..Default::default() }).await.unwrap();
+    check(&app).await;
+    app.shutdown().await.unwrap();
 }
 
 fn approval_status(dom: &Dom) -> Option<DecisionStatus> {
@@ -370,22 +376,17 @@ async fn expect_allowed_once(app: &Application) {
 
 #[tokio::test]
 async fn raising_jam_permissions_sweeps_a_waiting_delegate_approval() {
-    let (_dir, app, _) = jam(omp().with_approval_call(("delegate", None))).await;
-    raise_approval(&app).await;
-    expect_waiting(&app).await;
-    permissions(&app, LEAD, "tools");
-    expect_allowed_once(&app).await;
-    app.shutdown().await.unwrap();
+    with_approval(None, "delegate", None, async |app| {
+        expect_waiting(app).await;
+        permissions(app, LEAD, "tools");
+        expect_allowed_once(app).await;
+    }).await;
 }
 
 #[tokio::test]
 async fn agent_modes_auto_answer_new_app_tool_approvals() {
     for (mode, tool) in [("tools", "delegate"), ("full", "mcp__loa__delegate")] {
-        let (_dir, app, _) = jam(omp().with_approval_call((tool, None))).await;
-        permissions(&app, LEAD, mode);
-        raise_approval(&app).await;
-        expect_allowed_once(&app).await;
-        app.shutdown().await.unwrap();
+        with_approval(Some(mode), tool, None, expect_allowed_once).await;
     }
 }
 
@@ -423,18 +424,16 @@ async fn jam_permissions_never_auto_approve_wrapped_acp_tool_approvals() {
 }
 
 async fn assert_manual_approval(mode: &str, tool: &'static str, input: Option<&'static str>) {
-    let (_dir, app, _) = jam(omp().with_approval_call((tool, input))).await;
-    permissions(&app, LEAD, mode);
-    raise_approval(&app).await;
-    expect_waiting(&app).await;
-    if let Some(input) = input {
-        writer(&app).with_dom(|dom| {
-            let call = dom.iter().find(|node| node.str_attr(attr::TOOL) == Some(tool)).unwrap();
-            assert!(dom.children_of_kind(call.id, ElementKind::Decision).next().is_some());
-            assert_eq!(dom.children_of_kind(call.id, ElementKind::Input).next().unwrap().text, input);
-        });
-    }
-    permissions(&app, LEAD, "full");
-    assert_eq!(writer(&app).with_dom(approval_status), Some(DecisionStatus::Waiting));
-    app.shutdown().await.unwrap();
+    with_approval(Some(mode), tool, input, async |app| {
+        expect_waiting(app).await;
+        if let Some(input) = input {
+            writer(app).with_dom(|dom| {
+                let call = dom.iter().find(|node| node.str_attr(attr::TOOL) == Some(tool)).unwrap();
+                assert!(dom.children_of_kind(call.id, ElementKind::Decision).next().is_some());
+                assert_eq!(dom.children_of_kind(call.id, ElementKind::Input).next().unwrap().text, input);
+            });
+        }
+        permissions(app, LEAD, "full");
+        assert_eq!(writer(app).with_dom(approval_status), Some(DecisionStatus::Waiting));
+    }).await;
 }

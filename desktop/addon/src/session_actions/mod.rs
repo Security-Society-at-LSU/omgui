@@ -18,7 +18,7 @@ use omgui_session::services::Sessions as _;
 use omgui_core_api::attr;
 
 use napi::bindgen_prelude::Buffer;
-use napi::{Error, Result, Status};
+use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_session::workspace::PromptDelivery;
 use omgui_harness_api::workspace::{PromptMode, QueuedDelivery};
@@ -32,7 +32,7 @@ use crate::runtime::{AppHandle, Lease};
 use crate::with_application;
 use crate::configuration::{notes, sidebar_projects::{configured_folder, is_local_absolute, registered_folder_available}};
 use omgui_node_sessions::{with_session_dom, QUEUED_ROW_PREFIX, decisions, not_running, queued_row_id, sent_files, sent_images};
-use omgui_napi::{blocking, Operation, invalid_if, operation_error, validate_session_id};
+use omgui_napi::{blocking, Operation, invalid, invalid_if, operation_error, validate_session_id};
 
 fn archived_jam(app: &omgui_app::Application, session: &str) -> Result<Option<(String, omgui_jam::board::Boards, omgui_jam::run::RunStore)>> {
     static JAM: std::sync::LazyLock<omgui_ext_api::Manifest> = std::sync::LazyLock::new(omgui_jam::extension::manifest);
@@ -89,24 +89,20 @@ async fn jam_snapshot(
             snapshot => Some(snapshot.to_string()),
         })
     };
-    let (snapshot, read) = blocking(move || Ok((read(&lease)?, read))).await?;
-    if let Some(snapshot) = snapshot {
-        return Ok(snapshot);
+    let (mut snapshot, read) = blocking(move || Ok((read(&lease)?, read))).await?;
+    if snapshot.is_none() && !wait.is_zero() {
+        if let Some(changes) = changes.as_mut() {
+            let _ = tokio::time::timeout(wait, async {
+                while let Ok(path) = changes.recv().await {
+                    if !reviews_only || path == "runs" { break; }
+                }
+            }).await;
+        } else {
+            tokio::time::sleep(wait).await;
+        }
+        let lease = Lease::acquire(data_dir).await?;
+        snapshot = blocking(move || read(&lease)).await?;
     }
-    if wait.is_zero() {
-        return Ok("null".into());
-    }
-    if let Some(changes) = changes.as_mut() {
-        let _ = tokio::time::timeout(wait, async {
-            while let Ok(path) = changes.recv().await {
-                if !reviews_only || path == "runs" { break; }
-            }
-        }).await;
-    } else {
-        tokio::time::sleep(wait).await;
-    }
-    let lease = Lease::acquire(data_dir).await?;
-    let snapshot = blocking(move || read(&lease)).await?;
     Ok(snapshot.unwrap_or_else(|| "null".into()))
 }
 
@@ -124,7 +120,7 @@ async fn jam_library(data_dir: String, session_id: String, request: String) -> R
 async fn jam_action(data_dir: String, session_id: String, action: String) -> Result<()> {
     validate_session_id(&session_id)?;
     let action = serde_json::from_str::<serde_json::Value>(&action)
-        .map_err(|error| Error::new(Status::InvalidArg, format!("Invalid Jam action: {error}")))?;
+        .map_err(|error| invalid(format!("Invalid Jam action: {error}")))?;
     with_application(data_dir, move |app| {
         let review = action["kind"] == "review";
         let method = if review { "jamReview" } else { "action" };
@@ -163,6 +159,10 @@ async fn session_project_root(
         }
         folder.into_os_string().into_string().map_err(|_| unavailable())
     }).await
+}
+
+fn require_harness(id: &str) -> Result<&'static Harness> {
+    omgui_app::HARNESSES.find(id).ok_or_else(|| invalid(format!("Unknown harness {id:?}")))
 }
 
 enum Probe {
@@ -250,9 +250,7 @@ fn infer_workspace_project(projects: &FileSettingsStore, cwd: &Path) -> omgui_ut
 
 #[napi]
 async fn start_session(data_dir: String, harness: String, cwd: String, choices: Option<String>, project: Option<String>) -> Result<String> {
-    if omgui_app::HARNESSES.find(&harness).is_none() {
-        return Err(Error::new(Status::InvalidArg, format!("Unknown harness {harness:?}")));
-    }
+    require_harness(&harness)?;
     invalid_if(project.as_deref().is_some_and(|name| !notes::valid_project(name)), "Invalid project name")?;
     let lease = Lease::acquire(data_dir).await?;
     let _projects = lease.lock_projects().await;
@@ -336,13 +334,10 @@ enum SendResult {
 async fn withdraw_queued_message(data_dir: String, id: String, row_id: String) -> Result<()> {
     validate_session_id(&id)?;
     let sequence = row_id.strip_prefix(QUEUED_ROW_PREFIX).and_then(|value| value.parse().ok())
-        .ok_or_else(|| Error::new(Status::InvalidArg, "Invalid queued message ID"))?;
+        .ok_or_else(|| invalid("Invalid queued message ID"))?;
     let lease = Lease::acquire(data_dir).await?;
-    if lease.application().is_some_and(|app| app.withdraw_queued_message(&id, sequence)) {
-        Ok(())
-    } else {
-        Err(Error::from_reason("Queued message can no longer be withdrawn"))
-    }
+    let withdrawn = lease.application().is_some_and(|app| app.withdraw_queued_message(&id, sequence));
+    omgui_napi::fail_if(!withdrawn, "Queued message can no longer be withdrawn")
 }
 
 fn mode_command(text: &str) -> Option<(SessionMode, Option<&str>)> {
@@ -486,9 +481,7 @@ impl Batches {
 #[napi]
 async fn sent_image(data_dir: String, id: String, key: String) -> Result<Option<Buffer>> {
     validate_session_id(&id)?;
-    if sent_images::split_key(&key).is_none() {
-        return Err(Error::new(Status::InvalidArg, "Invalid sent image key"));
-    }
+    invalid_if(sent_images::split_key(&key).is_none(), "Invalid sent image key")?;
     let lease = Lease::acquire(data_dir).await?;
     let data_dir = lease.data_dir().to_owned();
     lease.history(move |app| {
