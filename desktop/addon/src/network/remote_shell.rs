@@ -1,10 +1,10 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use napi::{Error, Result, Status};
 use napi_derive::napi;
-use omgui_remote::host_prompts::HostPrompts;
 use omgui_remote::{HostKeyChange, Prompt, RemoteService, ShellRead, ShellWriter};
 use omgui_settings::app::ConfigStore;
 use omgui_settings_api::RemoteHost;
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
-use crate::runtime::Lease;
+use crate::runtime::{AppHandle, Lease};
 use omgui_napi::{blocking, operation_error};
 
 const SCROLLBACK: usize = 64 * 1024;
@@ -22,7 +22,7 @@ const MAX_INPUT: usize = 16 * 1024;
 const DEFAULT_COLS: u16 = 120;
 const DEFAULT_ROWS: u16 = 32;
 
-type HostSnapshot = (BTreeMap<String, RemoteHost>, Vec<String>, Vec<String>);
+type HostSnapshot = (BTreeMap<String, RemoteHost>, Vec<String>);
 
 use crate::tool_actions::Tools;
 
@@ -86,15 +86,15 @@ impl Output {
     fn read(&self, cursor: u64) -> (String, u64, bool) {
         let truncated = cursor < self.base;
         let start = cursor.clamp(self.base, self.end());
-        let skip = usize::try_from(start - self.base).unwrap_or(usize::MAX);
+        let skip = (start - self.base) as usize;
         let (front, back) = self.bytes.as_slices();
-        let mut tail = Vec::with_capacity(self.bytes.len() - skip);
-        if skip < front.len() {
-            tail.extend_from_slice(&front[skip..]);
-            tail.extend_from_slice(back);
+        let tail = if skip >= front.len() {
+            Cow::Borrowed(&back[skip - front.len()..])
+        } else if back.is_empty() {
+            Cow::Borrowed(&front[skip..])
         } else {
-            tail.extend_from_slice(&back[skip - front.len()..]);
-        }
+            Cow::Owned([&front[skip..], back].concat())
+        };
         let lead = if truncated { tail.iter().take(3).take_while(|byte| *byte & 0xC0 == 0x80).count() } else { 0 };
         let end = complete_prefix(&tail);
         let text = String::from_utf8_lossy(&tail[lead.min(end)..end]).into_owned();
@@ -145,7 +145,7 @@ fn parse_id(id: &str) -> Result<u64> {
     id.parse().ok().filter(|id| *id > 0).ok_or_else(|| invalid("Invalid remote shell id"))
 }
 
-async fn service(lease: &Lease, app: &Arc<dyn HostPrompts>) -> Result<Arc<RemoteService>> {
+async fn service(lease: &Lease, app: &AppHandle) -> Result<Arc<RemoteService>> {
     let runtime = lease.tools();
     let netd = lease.netd().clone();
     let data = lease.data_dir().to_path_buf();
@@ -153,36 +153,23 @@ async fn service(lease: &Lease, app: &Arc<dyn HostPrompts>) -> Result<Arc<Remote
     blocking(move || runtime.remote_service(&data, &netd, &app).map_err(Error::from_reason)).await
 }
 
-async fn configured_hosts(lease: &Lease) -> Result<(BTreeMap<String, RemoteHost>, Vec<String>)> {
-    let data = lease.data_dir().to_path_buf();
-    blocking(move || {
-        let hosts = ConfigStore::in_dir(&data).load().map_err(|error| operation_error("Read remote hosts", error))?.remote_hosts;
-        let names = hosts.keys().cloned().collect();
-        Ok((hosts, names))
-    }).await
+fn configured_hosts(data: &std::path::Path) -> Result<BTreeMap<String, RemoteHost>> {
+    ConfigStore::in_dir(data).load().map(|config| config.remote_hosts)
+        .map_err(|error| operation_error("Read remote hosts", error))
 }
 
-async fn hosts(lease: &Lease, force: bool) -> Result<(Vec<String>, Vec<String>)> {
-    let (configured, _) = configured_hosts(lease).await?;
-    let cached = lease.state().resource::<Slot>().hosts.locked().clone();
-    if !force
-        && cached.as_ref().is_some_and(|(cached_config, _, _)| cached_config == &configured)
-    {
-        let (_, names, problems) = cached.unwrap();
-        return Ok((names, problems));
-    }
-    let loaded = reload_hosts(lease).await?;
-    *lease.state().resource::<Slot>().hosts.locked() = Some((configured, loaded.0.clone(), loaded.1.clone()));
-    Ok(loaded)
-}
-
-async fn reload_hosts(lease: &Lease) -> Result<(Vec<String>, Vec<String>)> {
+async fn refresh_hosts(lease: &Lease, force: bool) -> Result<()> {
     let data = lease.data_dir().to_path_buf();
     let runtime = lease.tools();
+    let slot = lease.state().resource::<Slot>();
     blocking(move || {
-        let entries = ConfigStore::in_dir(&data).load().map_err(|error| operation_error("Read remote hosts", error))?.remote_hosts;
-        let refresh = runtime.refresh_hosts(&data, &entries, true);
-        Ok((refresh.names, refresh.problems))
+        let entries = configured_hosts(&data)?;
+        if !force && slot.hosts.locked().as_ref().is_some_and(|(cached, _)| cached == &entries) {
+            return Ok(());
+        }
+        let problems = runtime.refresh_hosts(&data, &entries, true);
+        *slot.hosts.locked() = Some((entries, problems));
+        Ok(())
     }).await
 }
 
@@ -198,7 +185,7 @@ fn state_json(entry: &Entry) -> Value {
     json!({ "state": state, "message": message })
 }
 
-fn host_prompts(app: &Arc<dyn HostPrompts>) -> Vec<Value> {
+fn host_prompts(app: &omgui_app::Application) -> Vec<Value> {
     app.pending_host_prompts().into_iter().filter_map(|view| match view.prompt {
         Prompt::HostKey(prompt) => Some(json!({
             "id": view.id.to_string(),
@@ -220,28 +207,30 @@ fn to_json(value: &Value) -> Result<String> {
 #[napi]
 async fn remote_shell_state(data_dir: String) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load_hosts().await?;
-    let (configured, hosts) = configured_hosts(&lease).await?;
-    let problems = lease.state().resource::<Slot>().hosts.locked().clone()
-        .filter(|(cached, _, _)| cached == &configured)
-        .map_or_else(Vec::new, |(_, _, problems)| problems);
-    let shells: Vec<Value> = lease.state().resource::<Slot>().shells.locked().open.iter().map(|(id, entry)| {
+    let app = lease.load().await?;
+    let data = lease.data_dir().to_path_buf();
+    let configured = blocking(move || configured_hosts(&data)).await?;
+    let slot = lease.state().resource::<Slot>();
+    let problems = slot.hosts.locked().as_ref().filter(|(cached, _)| cached == &configured)
+        .map_or_else(Vec::new, |(_, problems)| problems.clone());
+    let hosts: Vec<_> = configured.into_keys().collect();
+    let shells: Vec<Value> = slot.shells.locked().open.iter().map(|(id, entry)| {
         let mut row = state_json(entry);
         row["id"] = Value::String(id.to_string());
         row["host"] = Value::String(entry.host.clone());
         row
     }).collect();
-    to_json(&json!({ "hosts": hosts, "problems": problems, "shells": shells, "hostKeys": host_prompts(&app) }))
+    to_json(&json!({ "hosts": hosts, "problems": problems, "shells": shells, "hostKeys": host_prompts(app) }))
 }
 
 #[napi]
 async fn remote_shell_open(data_dir: String, host: String) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load_hosts().await?;
-    let service = service(&lease, &app).await?;
-    hosts(&lease, false).await?;
+    let app = lease.load().await?;
+    let service = service(&lease, app).await?;
+    refresh_hosts(&lease, false).await?;
     if service.hosts().get(&host).is_none() {
-        hosts(&lease, true).await?;
+        refresh_hosts(&lease, true).await?;
         if service.hosts().get(&host).is_none() {
             return Err(invalid("Choose a configured remote host"));
         }
@@ -316,7 +305,7 @@ async fn remote_shell_close(data_dir: String, id: String) -> Result<()> {
 async fn remote_shell_answer_host_key(data_dir: String, prompt: String, trust: bool) -> Result<()> {
     let prompt: u64 = prompt.parse().map_err(|_| invalid("Invalid host key prompt"))?;
     let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load_hosts().await?;
+    let app = lease.load().await?;
     let waiting = app.pending_host_prompts().into_iter().any(|view| view.id == prompt && matches!(view.prompt, Prompt::HostKey(_)));
     if !waiting {
         return Err(Error::from_reason("This host key question is no longer waiting"));
