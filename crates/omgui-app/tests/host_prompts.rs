@@ -33,8 +33,9 @@ fn application() -> (tempfile::TempDir, Application, Vec<ToolSpec>) {
     (directory, app, omgui_remote::tools(service))
 }
 
-async fn start(app: &Application, id: &str) {
+async fn start(app: &Application, id: &str) -> std::sync::Arc<omgui_bus::SessionWriter> {
     app.start("omp", fixture::config(app, id, None)).await.unwrap();
+    app.library().live(id).unwrap().writer
 }
 
 async fn ssh(tools: &[ToolSpec], session: &str) -> ToolOutput {
@@ -48,9 +49,8 @@ async fn unattended_ssh_denial_finishes_the_producer_not_the_harness() {
         approval: Some(DecisionDefault { timeout_secs: 0, answer: answer::DENY.into(), reason: Some("operator timed out".into()) }),
         ..Default::default()
     });
-    start(&app, "session").await;
+    let writer = start(&app, "session").await;
     app.send("session", Prompt { text: "Which color?".into(), ..Default::default() }).await.unwrap();
-    let writer = app.library().live("session").unwrap().writer;
     let harness_question = writer.with_dom(waiting_decision).unwrap();
     let (_, mut patches) = writer.subscribe(Policy::every_patch(64));
 
@@ -76,10 +76,8 @@ async fn unattended_ssh_denial_finishes_the_producer_not_the_harness() {
 #[tokio::test]
 async fn a_different_sessions_card_cannot_answer_a_live_ssh_prompt() {
     let (_directory, app, tools) = application();
-    start(&app, "owner").await;
-    start(&app, "other").await;
-    let owner = app.library().live("owner").unwrap().writer;
-    let other = app.library().live("other").unwrap().writer;
+    let owner = start(&app, "owner").await;
+    let other = start(&app, "other").await;
     let (_, mut patches) = owner.subscribe(Policy::every_patch(64));
     let call = tokio::spawn(async move { ssh(&tools, "owner").await });
     let (prompt, decision) = tokio::time::timeout(Duration::from_secs(3), async {

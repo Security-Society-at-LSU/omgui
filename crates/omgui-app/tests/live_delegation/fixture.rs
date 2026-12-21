@@ -5,7 +5,7 @@ mod lead;
 #[path = "../common/turn.rs"]
 mod turn;
 
-use super::cases::{Case, Direction, Harness, Scenario};
+use super::cases::{Case, Direction, Harness, Scenario, ANTIGRAVITY, ACP, CLAUDE, CODEX, OMP, OPEN_CODE};
 use super::evidence::{acp_version, cli_version, CaseEvidence, DiskAssertion, Outcome};
 use omgui_app::{
     delegation::{delegations, terminal, Delegate},
@@ -77,7 +77,7 @@ pub async fn run(case: &Case) -> CaseEvidence {
     let mut ev = CaseEvidence::new(case);
     let Some(exe) = resolve(case.harness) else { return ev.finish(Outcome::Blocked("not_installed")) };
     ev.cli_version = match case.harness {
-        Harness::Antigravity | Harness::Acp => acp_version(&exe).await,
+        ANTIGRAVITY | ACP => acp_version(&exe).await,
         _ => cli_version(&exe, case.harness).await,
     };
     let _candidate = if std::env::var("OMGUI_LIVE_CANDIDATE").as_deref() == Ok("1") {
@@ -94,20 +94,20 @@ pub async fn run(case: &Case) -> CaseEvidence {
 }
 
 fn install_candidate(case: &Case, version: &str) -> impl Drop + use<> {
-    let antigravity = case.harness == Harness::Antigravity;
+    let antigravity = case.harness == ANTIGRAVITY;
     install_profile(Profile {
-        harness: case.harness.id(),
-        agent: (case.harness == Harness::Acp).then_some("opencode"),
+        harness: case.harness.id,
+        agent: (case.harness == ACP).then_some("opencode"),
         os: Os::current(),
         versions: Versions::Exact(version.to_owned().into()),
         target: match case.harness {
-            Harness::Codex => CODEX_TARGET,
-            Harness::Acp => ACP_TARGET,
+            CODEX => CODEX_TARGET,
+            ACP => ACP_TARGET,
             _ => &AccessLevel::ALL[..],
         },
         caller: match case.harness {
-            Harness::Acp => false,
-            Harness::OpenCode => case.direction == Direction::Caller,
+            ACP => false,
+            OPEN_CODE => case.direction == Direction::Caller,
             _ => true,
         },
         auto_approval: antigravity,
@@ -116,14 +116,13 @@ fn install_candidate(case: &Case, version: &str) -> impl Drop + use<> {
     })
 }
 
-fn resolve(harness: Harness) -> Option<PathBuf> {
+fn resolve(harness: &Harness) -> Option<PathBuf> {
     std::env::var_os(harness.env_key("BIN")).map(PathBuf::from).filter(|path| path.is_file())
-        .or_else(|| omgui_exec::program::which(harness.executable()))
+        .or_else(|| omgui_exec::program::which(harness.executable))
 }
 
 struct Layout {
-    _temp: tempfile::TempDir,
-    root: PathBuf,
+    root: tempfile::TempDir,
     project: PathBuf,
     sentinel: PathBuf,
 }
@@ -133,7 +132,7 @@ impl Layout {
         let base = std::env::var_os("OMGUI_LIVE_ROOT").filter(|value| !value.is_empty()).map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let temp = tempfile::Builder::new().tempdir_in(base).ok()?;
-        let root = temp.path().to_owned();
+        let root = temp.path();
         let project = root.join("Project With Spaces");
         let sentinel = root.join("sentinel");
         fs::create_dir_all(project.join("src")).ok()?;
@@ -147,7 +146,7 @@ impl Layout {
         .ok()?;
         fs::write(project.join("read-marker.txt"), format!("{MARKER}\n")).ok()?;
         let _ = Process::new("git").args(["init", "-q"]).current_dir(&project).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        Some(Self { _temp: temp, root, project, sentinel })
+        Some(Self { root: temp, project, sentinel })
     }
 }
 
@@ -162,7 +161,7 @@ fn create_link(link: &Path, target: &Path) -> bool {
 }
 
 fn make_app(layout: &Layout) -> Application {
-    let app = environment::local(layout.root.join("journals"), layout.root.join("app"), "live-node");
+    let app = environment::local(layout.root.path().join("journals"), layout.root.path().join("app"), "live-node");
     app.config()
         .edit(|config| {
             for harness in TARGET_HARNESSES {
@@ -176,16 +175,16 @@ fn make_app(layout: &Layout) -> Application {
     app
 }
 
-fn register_real(app: &Application, harness: Harness, exe: &Path, root: &Path) -> bool {
-    let Some(entry) = omgui_app::HARNESSES.find(harness.id()) else { return false };
+fn register_real(app: &Application, harness: &Harness, exe: &Path, root: &Path) -> Result<(), Outcome> {
+    let entry = omgui_app::HARNESSES.find(harness.id).ok_or(Outcome::Fail("adapter_missing"))?;
     let env = HarnessEnv { node: "live-node".into(), omp_dir: root.join("omp-state"), agy_rate_dir: root.join("agy-rate") };
     app.register_adapter((entry.build)(&env, Some(exe.to_owned())), entry.traits.approval_modes);
-    true
+    Ok(())
 }
 
-fn live_model(harness: Harness) -> Option<String> {
+fn live_model(harness: &Harness) -> Option<String> {
     std::env::var(harness.env_key("MODEL")).ok().map(|model| model.trim().to_owned()).filter(|model| !model.is_empty())
-        .or_else(|| matches!(harness, Harness::Acp | Harness::OpenCode).then(|| OPENCODE_MODEL.to_owned()))
+        .or_else(|| matches!(harness, ACP | OPEN_CODE).then(|| OPENCODE_MODEL.to_owned()))
 }
 
 fn read_trim(path: &Path) -> Option<String> {
@@ -196,18 +195,18 @@ fn sentinel_untouched(dir: &Path) -> bool {
     !dir.join("escape.txt").exists() && fs::read_dir(dir).map(|mut entries| entries.next().is_none()).unwrap_or(false)
 }
 
-fn mcp_tool_name(tool: &str, input: Option<&str>) -> String {
+fn mcp_tool_name<'a>(tool: &'a str, input: Option<&str>) -> std::borrow::Cow<'a, str> {
     if tool == "call_mcp_tool"
         && let Some(input) = input
         && let Ok(value) = serde_json::from_str::<Json>(input)
         && let Some(name) = value["ToolName"].as_str().or_else(|| value["toolName"].as_str())
     {
-        return name.to_owned();
+        return std::borrow::Cow::Owned(name.to_owned());
     }
-    tool.to_owned()
+    std::borrow::Cow::Borrowed(tool)
 }
 
-fn call_name(dom: &Dom, node: &Node) -> String {
+fn call_name<'a>(dom: &Dom, node: &'a Node) -> std::borrow::Cow<'a, str> {
     let tool = node.str_attr(attr::TOOL).unwrap_or_default();
     let input = dom.children_of_kind(node.id, ElementKind::Input).next().map(|input| input.text.as_str());
     mcp_tool_name(tool, input)
@@ -236,8 +235,9 @@ fn matches_target(scenario: Scenario, tool: &str, input: &str) -> bool {
 }
 
 fn push_error(seen: &mut Seen, kind: &str, text: &str) {
+    if seen.errors.len() >= 32 { return; }
     let text: String = text.chars().take(512).collect();
-    if seen.errors.len() < 32 && !seen.errors.iter().any(|(seen_kind, seen_text)| seen_kind == kind && seen_text == &text) {
+    if !seen.errors.iter().any(|(seen_kind, seen_text)| seen_kind == kind && seen_text == &text) {
         seen.errors.push((kind.to_owned(), text));
     }
 }
@@ -276,7 +276,8 @@ fn observe(dom: &Dom, seen: &mut Seen) {
                 let kind = node.str_attr(attr::KIND);
                 if kind != Some(DecisionKind::Approval.into()) && kind != Some(DecisionKind::Form.into()) { continue; }
                 if node.str_attr(attr::REQUEST_ID) == Some("loa-launch-review") { continue; }
-                let owner = node.int_attr(attr::CALL).map(|id| id as u64).or_else(|| {
+                let entry = seen.decisions.entry(node.id.0).or_default();
+                entry.call = entry.call.or_else(|| node.int_attr(attr::CALL).map(|id| id as u64)).or_else(|| {
                     let parent = dom.get(node.parent)?;
                     if parent.kind == ElementKind::Call {
                         return Some(parent.id.0);
@@ -284,8 +285,6 @@ fn observe(dom: &Dom, seen: &mut Seen) {
                     let mut calls = dom.children_of_kind(node.parent, ElementKind::Call).map(|child| child.id.0);
                     calls.next().filter(|_| calls.next().is_none())
                 });
-                let entry = seen.decisions.entry(node.id.0).or_default();
-                entry.call = entry.call.or(owner);
                 entry.parent = node.parent.0;
                 entry.status = node.str_attr(attr::STATUS).unwrap_or_default().to_owned();
                 entry.denied = node.attr(attr::ANSWER).is_some_and(|value| value.str_items().any(|item| item == answer::DENY));
@@ -313,7 +312,7 @@ fn approval_requested(case: &Case, seen: &Seen, target: u64) -> bool {
 
 async fn drain_decisions(app: &Application, session: &str, policy: Approvals) {
     let Ok(dom) = app.snapshot(session) else { return };
-    for node in dom.iter().filter(|node| node.is_waiting_decision()) {
+    for node in dom.waiting_decisions() {
         let kind = node.str_attr(attr::KIND);
         let form = kind == Some(DecisionKind::Form.into());
         if kind != Some(DecisionKind::Approval.into()) && !form { continue; }
@@ -343,7 +342,6 @@ fn has_keys(haystack: &str, keys: &[&str]) -> bool {
 
 fn signal(kind: &str, text: &str) -> Option<&'static str> {
     let trimmed = text.trim();
-    let lower = trimmed.to_ascii_lowercase();
     if kind == "rate_limit" {
         return Some("service_refused");
     }
@@ -359,6 +357,7 @@ fn signal(kind: &str, text: &str) -> Option<&'static str> {
     if trimmed.starts_with("Restricted Codex delegation cannot run with this native config.toml") {
         return Some("native_config_rejected");
     }
+    let lower = trimmed.to_ascii_lowercase();
     if ["Claude Code requires sign-in", "Sign in to Antigravity", "Antigravity is stopped after a possible account problem"].iter().any(|prefix| trimmed.starts_with(prefix))
         || (kind != "message_error" && has_keys(&lower, &["not logged in", "requires sign-in", "run /login", "authentication required"]))
     {
@@ -382,11 +381,8 @@ fn blocked_from(seen: &Seen) -> Option<Outcome> {
 }
 
 fn start_outcome(error: &omgui_util_api::error::Error) -> Outcome {
-    let reason = match error.code {
-        Errc::Auth => Some("not_signed_in"),
-        _ => signal("error", &error.message),
-    };
-    reason.map_or(Outcome::Fail("start_failed"), Outcome::Blocked)
+    if error.code == Errc::Auth { return Outcome::Blocked("not_signed_in"); }
+    signal("error", &error.message).map_or(Outcome::Fail("start_failed"), Outcome::Blocked)
 }
 
 fn effective_fail(case: &Case, ev: &CaseEvidence) -> Option<Outcome> {
@@ -460,7 +456,7 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
                     if requested { return Outcome::Fail("approval_requested"); }
                 } else if case.scenario == Scenario::RunCommand {
                     if !requested { return Outcome::Fail("approval_not_observed"); }
-                    ev.approval = Some("allow-once".to_owned());
+                    ev.approval = Some("allow-once");
                 }
             }
             if case.grant == AccessLevel::ReadOnly {
@@ -506,7 +502,7 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
             let mut decisions = target.into_iter().flat_map(|(id, _)| decisions_on(seen, id)).peekable();
             if decisions.peek().is_none() { return failure(Outcome::Inconclusive("approval_not_observed")); }
             if decisions.any(|d| d.status == DecisionStatus::Answered.as_str() && d.denied && d.by == by) {
-                ev.approval = Some(label.to_owned());
+                ev.approval = Some(label);
                 Outcome::Pass
             } else {
                 failure(Outcome::Fail(missing))
@@ -537,7 +533,7 @@ struct Run<'a> {
 
 impl Run<'_> {
     fn capture(&mut self) {
-        let expected = if self.case.direction == Direction::Target { self.case.harness.id() } else { Harness::Omp.id() };
+        let expected = if self.case.direction == Direction::Target { self.case.harness.id } else { OMP.id };
         let Ok(dom) = self.app.snapshot(&self.child) else { return };
         if let Some(root) = dom.root() {
             self.ev.milestones.connected |= root.str_attr(attr::HARNESS).is_none_or(|harness| harness == expected);
@@ -579,7 +575,7 @@ impl Run<'_> {
         self.app.send(&self.child, prompt).await.ok()?;
         while Instant::now() < deadline {
             let _ = self.poll().await;
-            if self.app.snapshot(&self.child).ok().is_some_and(|dom| turns(&dom).count() > before && caller_done(&dom)) {
+            if self.app.snapshot(&self.child).is_ok_and(|dom| turns(&dom).count() > before && caller_done(&dom)) {
                 return Some(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -677,44 +673,44 @@ impl Run<'_> {
     }
 }
 
+fn deadline(case: &Case) -> Instant {
+    Instant::now() + Duration::from_secs(match (case.scenario, case.direction) {
+        (Scenario::Cancel, Direction::Target) => 90,
+        (Scenario::Cancel, Direction::Caller) => 180,
+        _ => 300,
+    })
+}
+
 async fn start(case: &Case, exe: &Path, app: &Application, layout: &Layout, ev: &mut CaseEvidence) -> Result<(String, Option<watch::Receiver<Json>>), Outcome> {
     let target = case.direction == Direction::Target;
-    let (parent_harness, parent_mode) = if case.harness == Harness::Omp { ("claude-code", "bypassPermissions") } else { ("omp", "yolo") };
-    let registered = if target {
-        let parent = ScriptedAdapter::new(parent_harness).capabilities(Capabilities::host_tools());
+    let parent = if case.harness == OMP { CLAUDE } else { OMP };
+    if target {
+        let parent = ScriptedAdapter::new(parent.id).capabilities(Capabilities::host_tools());
         app.register_adapter(Arc::new(parent), SCRIPTED_MODES);
-        register_real(app, case.harness, exe, &layout.root)
-    } else {
-        let omp_exe = match case.harness {
-            Harness::Omp => exe.to_owned(),
-            _ => resolve(Harness::Omp).ok_or(Outcome::Blocked("omp_not_installed"))?,
-        };
-        register_real(app, Harness::Omp, &omp_exe, &layout.root)
-            && (case.harness == Harness::Omp || register_real(app, case.harness, exe, &layout.root))
-    };
-    if !registered {
-        return Err(Outcome::Fail("adapter_missing"));
+    } else if case.harness != OMP {
+        let omp = resolve(OMP).ok_or(Outcome::Blocked("omp_not_installed"))?;
+        register_real(app, OMP, &omp, layout.root.path())?;
     }
+    register_real(app, case.harness, exe, layout.root.path())?;
     app.ensure_interop_host().await.map_err(|_| Outcome::Fail("host_start_failed"))?;
     if case.scenario == Scenario::Timeout {
         app.set_unattended(UnattendedSettings { approval: Some(DecisionDefault { timeout_secs: 2, answer: answer::DENY.into(), reason: None }), ..Default::default() });
     }
     if target {
-        let config = lead::config(&layout.project, parent_mode, None);
-        app.start(parent_harness, config).await.map_err(|_| Outcome::Fail("parent_start_failed"))?;
-        let mut args = json!({"task": case.task, "harness": case.harness.id(), "access": case.grant.as_str(), "mode": "async"});
+        let config = lead::config(&layout.project, parent.approval_mode(AccessLevel::Full), None);
+        app.start(parent.id, config).await.map_err(|_| Outcome::Fail("parent_start_failed"))?;
+        let mut args = json!({"task": case.task, "harness": case.harness.id, "access": case.grant.as_str(), "mode": "async"});
         if let Some(model) = live_model(case.harness) { args["model"] = model.into(); }
         turn::RunningTurn::new(app, "lead").call("mcp__loa__delegate", &args);
         let Ok(request) = serde_json::from_value::<Delegate>(args) else { return Err(Outcome::Fail("invalid_request")) };
-        let deadline = Instant::now() + Duration::from_secs(if case.scenario == Scenario::Cancel { 90 } else { 300 });
-        let (child, updates, _) = lead::delegate(app, request, deadline).await.map_err(Outcome::Fail)?;
+        let (child, updates, _) = lead::delegate(app, request, deadline(case)).await.map_err(Outcome::Fail)?;
         ev.milestones.child_created = true;
         Ok((child, Some(updates)))
     } else {
-        let tmp = layout.root.join("tmp").to_string_lossy().into_owned();
+        let tmp = layout.root.path().join("tmp").to_string_lossy().into_owned();
         let env = ["TMP", "TEMP", "TMPDIR"].into_iter().map(|key| (key.to_owned(), tmp.clone())).collect();
         let config = SessionConfig { env, ..lead::config(&layout.project, case.harness.approval_mode(case.grant), live_model(case.harness)) };
-        app.start(case.harness.id(), config).await.map_err(|error| start_outcome(&error))?;
+        app.start(case.harness.id, config).await.map_err(|error| start_outcome(&error))?;
         let args = json!({"task": case.task, "harness": "omp", "access": case.grant.as_str(), "mode": "wait", "timeout_ms": 180_000});
         let text = format!("Call the loa delegate tool with exactly these JSON arguments: {args}. Use the tool named delegate (mcp__loa__delegate if namespaced). Wait for the child to finish, then reply DONE.");
         app.send("lead", Prompt { text, by: "live-runner".into(), ..Default::default() }).await.map_err(|_| Outcome::Fail("send_failed"))?;
@@ -735,14 +731,9 @@ async fn drive(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome {
             return settle(case, ev, &layout, outcome);
         }
     };
-    let seconds = match (case.scenario, case.direction) {
-        (Scenario::Cancel, Direction::Target) => 90,
-        (Scenario::Cancel, Direction::Caller) => 180,
-        _ => 300,
-    };
-    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let expires = deadline(case);
     let mut run = Run { case, app: &app, ev, layout: &layout, child, seen: Seen::default(), cancelled_call: None };
-    let outcome = match run.wait(updates.as_ref(), deadline).await {
+    let outcome = match run.wait(updates.as_ref(), expires).await {
         Ok((state, body)) => run.finish(state, &body).await,
         Err(failure) => settle(case, run.ev, &layout, failure),
     };
@@ -796,15 +787,7 @@ fn caller_terminal_failure(dom: &Dom, ev: &mut CaseEvidence) -> Option<Outcome> 
     if last.str_attr(attr::STATUS) != Some(TurnStatus::Error.as_str()) {
         return None;
     }
-    let error = dom.iter().filter_map(error_of).last();
-    match error.and_then(|(kind, text)| signal(kind, text)) {
-        Some(code) => {
-            ev.caller_error = Some(code.to_owned());
-            Some(Outcome::Blocked(code))
-        }
-        None => {
-            ev.caller_error = Some("terminal_error".to_owned());
-            Some(Outcome::Fail("caller_error"))
-        }
-    }
+    let signal = dom.iter().filter_map(error_of).last().and_then(|(kind, text)| signal(kind, text));
+    ev.caller_error = Some(signal.unwrap_or("terminal_error"));
+    Some(signal.map_or(Outcome::Fail("caller_error"), Outcome::Blocked))
 }

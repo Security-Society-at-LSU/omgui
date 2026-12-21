@@ -34,21 +34,20 @@ fn policy(kind: DecisionKind, value: &str) -> UnattendedSettings {
     }
 }
 
-fn values(decision: &Decision, policy: &UnattendedSettings, delegated: bool) -> Option<Vec<String>> {
-    unattended_answer(decision, 0, policy, delegated).map(|(_, answer)| answer.values)
+fn values(decision: &Decision, configured: &str, delegated: bool) -> Option<Vec<String>> {
+    unattended_answer(decision, 0, &policy(decision.kind, configured), delegated).map(|(_, answer)| answer.values)
 }
 
 #[test]
 fn unattended_timeouts_never_grant_a_delegated_childs_approval() {
     let approval = approval();
-    let configured = |value| policy(DecisionKind::Approval, value);
-    assert_eq!(values(&approval, &configured(answer::ALLOW_ONCE), false), Some(vec![answer::ALLOW_ONCE.to_owned()]));
-    assert_eq!(values(&approval, &configured(answer::ALLOW_ONCE), true), None, "a delegated child's approval waits for the user");
-    assert_eq!(values(&approval, &configured(answer::DENY), true), Some(vec![answer::DENY.to_owned()]), "refusals still apply");
+    assert_eq!(values(&approval, answer::ALLOW_ONCE, false), Some(vec![answer::ALLOW_ONCE.to_owned()]));
+    assert_eq!(values(&approval, answer::ALLOW_ONCE, true), None, "a delegated child's approval waits for the user");
+    assert_eq!(values(&approval, answer::DENY, true), Some(vec![answer::DENY.to_owned()]), "refusals still apply");
     for (default, permitted) in [(answer::ALLOW_ONCE, false), (answer::ALLOW_SESSION, false), (answer::DENY, true)] {
         let own = Decision { options: vec![answer::ALLOW_SESSION.into()], default: vec![default.into()], ..approval.clone() };
-        assert_eq!(values(&own, &configured(answer::DENY), false).unwrap(), [default], "the decision's own default wins over the policy");
-        assert_eq!(values(&own, &configured(answer::ALLOW_ONCE), true).is_some(), permitted);
+        assert_eq!(values(&own, answer::DENY, false).unwrap(), [default], "the decision's own default wins over the policy");
+        assert_eq!(values(&own, answer::ALLOW_ONCE, true).is_some(), permitted);
     }
 }
 
@@ -70,14 +69,14 @@ fn the_decisions_own_timeout_wins_and_the_policy_times_the_rest() {
 #[test]
 fn policy_answers_fit_each_kind() {
     let question = Decision { kind: DecisionKind::Question, options: vec!["Keep".into(), "Drop".into()], timeout_ms: None, ..approval() };
-    assert_eq!(values(&question, &policy(DecisionKind::Question, "drop"), false).unwrap(), ["Drop"], "a configured option matches case-insensitively");
+    assert_eq!(values(&question, "drop", false).unwrap(), ["Drop"], "a configured option matches case-insensitively");
     let plan = Decision { kind: DecisionKind::Plan, timeout_ms: None, ..approval() };
-    assert_eq!(values(&plan, &policy(DecisionKind::Plan, answer::REJECT), false).unwrap(), [answer::REJECT]);
-    assert_eq!(values(&plan, &policy(DecisionKind::Plan, answer::EDIT), false), None, "nobody can edit a plan unattended");
+    assert_eq!(values(&plan, answer::REJECT, false).unwrap(), [answer::REJECT]);
+    assert_eq!(values(&plan, answer::EDIT, false), None, "nobody can edit a plan unattended");
     let form = Decision { kind: DecisionKind::Form, fields: Some(r#"{"properties":{"n":{"type":"integer","default":2},"s":{"type":"string"}}}"#.into()), timeout_ms: None, ..approval() };
-    assert_eq!(values(&plan, &policy(DecisionKind::Plan, answer::APPROVE), true), None);
-    assert_eq!(values(&plan, &policy(DecisionKind::Plan, answer::REJECT), true).unwrap(), [answer::REJECT]);
-    assert_eq!(values(&form, &policy(DecisionKind::Form, r#"{"s":"x"}"#), false).unwrap(), [r#"{"n":2,"s":"x"}"#], "overrides merge into the form's defaults");
+    assert_eq!(values(&plan, answer::APPROVE, true), None);
+    assert_eq!(values(&plan, answer::REJECT, true).unwrap(), [answer::REJECT]);
+    assert_eq!(values(&form, r#"{"s":"x"}"#, false).unwrap(), [r#"{"n":2,"s":"x"}"#], "overrides merge into the form's defaults");
 }
 
 #[test]
@@ -88,15 +87,12 @@ fn timeouts_read_as_minutes_when_whole() {
 #[tokio::test]
 async fn a_closing_binding_settles_its_waiting_decision_without_touching_another_binding() {
     let (_directory, app) = application();
-    let (_, closing) = ask(&app, "exiting").await;
-    let (_, live) = ask(&app, "staying").await;
+    let (_, _, closing) = ask(&app, "exiting").await;
+    let (_, _, live) = ask(&app, "staying").await;
 
     app.close("exiting", false).await.unwrap();
 
-    let dom = app.snapshot("exiting").unwrap();
-    let node = dom.get(closing).unwrap();
-    assert_eq!(node.str_attr(attr::STATUS), Some(DecisionStatus::Cancelled.as_str()), "the dead approval is settled, not left waiting");
-    assert_eq!(node.str_attr(attr::REASON), Some("omp stopped before this was answered"));
+    assert_settled(&app.snapshot("exiting").unwrap(), closing);
     assert!(app.binding("exiting").is_none(), "the snapshot above is of the closed journal");
     let untouched = app.snapshot("staying").unwrap();
     assert!(untouched.get(live).unwrap().is_waiting_approval(), "another live binding keeps its waiting decision");
@@ -108,37 +104,43 @@ async fn a_closing_binding_settles_its_waiting_decision_without_touching_another
     app.shutdown().await.unwrap();
 }
 
+fn assert_settled(dom: &omgui_core_api::Dom, id: NodeId) {
+    let node = dom.get(id).unwrap();
+    assert_eq!(node.str_attr(attr::STATUS), Some(DecisionStatus::Cancelled.as_str()), "the dead approval is settled, not left waiting");
+    assert_eq!(node.str_attr(attr::REASON), Some("omp stopped before this was answered"));
+}
+
 fn application() -> (tempfile::TempDir, Application) {
     fixture::application(ScriptedAdapter::new("omp"), &["always-ask"])
 }
 
-async fn ask(app: &Application, name: &str) -> (Arc<dyn HarnessSession>, NodeId) {
+async fn ask(app: &Application, name: &str) -> (Arc<dyn HarnessSession>, Arc<omgui_bus::SessionWriter>, NodeId) {
     let running = app.start("omp", fixture::config(app, name, Some("always-ask"))).await.unwrap();
-    (running, waiting_approval(app, name).await)
+    let (writer, decision) = waiting_approval(app, name).await;
+    (running, writer, decision)
 }
 
-async fn waiting_approval(app: &Application, name: &str) -> NodeId {
+async fn waiting_approval(app: &Application, name: &str) -> (Arc<omgui_bus::SessionWriter>, NodeId) {
     app.send(name, Prompt { text: "ask".into(), ..Default::default() }).await.unwrap();
     let writer = app.library().live(name).unwrap().writer;
-    writer.with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval()).unwrap().id)
+    let decision = writer.with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval()).unwrap().id);
+    (writer, decision)
 }
 
 #[tokio::test]
 async fn a_replacement_binding_keeps_its_own_waiting_decision() {
     let (_directory, app) = application();
     let name = "replaced";
-    let (running, original) = ask(&app, name).await;
+    let (running, _, original) = ask(&app, name).await;
 
     let retirement = app.retire(name, &running).unwrap();
     let replacement = app.resume(name, fixture::config(&app, name, Some("always-ask"))).await.unwrap();
-    let replacement_decision = waiting_approval(&app, name).await;
+    let (_, replacement_decision) = waiting_approval(&app, name).await;
     retirement.await.unwrap();
     assert_ne!(original, replacement_decision);
 
     let dom = app.snapshot(name).unwrap();
-    let settled = dom.get(original).unwrap();
-    assert_eq!(settled.str_attr(attr::STATUS), Some(DecisionStatus::Cancelled.as_str()));
-    assert_eq!(settled.str_attr(attr::REASON), Some("omp stopped before this was answered"));
+    assert_settled(&dom, original);
     let kept = dom.get(replacement_decision).unwrap();
     assert!(kept.is_waiting_approval(), "the replacement's decision is not the retired binding's");
     assert_eq!(kept.str_attr(attr::REASON), None);
@@ -151,7 +153,7 @@ async fn retiring_does_not_overwrite_an_answer_in_flight() {
     let (_directory, app) = application();
 
     let answered = "answered";
-    let (running, decision) = ask(&app, answered).await;
+    let (running, _, decision) = ask(&app, answered).await;
     app.answer(answered, decision, allow_once("owner")).await.unwrap();
     app.retire(answered, &running).unwrap().await.unwrap();
     let dom = app.snapshot(answered).unwrap();
@@ -161,7 +163,7 @@ async fn retiring_does_not_overwrite_an_answer_in_flight() {
     assert_eq!(node.str_attr(attr::REASON), None, "a cancellation reason never replaces the answer's");
 
     let raced = "raced";
-    let (running, decision) = ask(&app, raced).await;
+    let (running, _, decision) = ask(&app, raced).await;
     let (answered, retirement) = tokio::join!(app.answer(raced, decision, allow_once("owner")), app.retire(raced, &running).unwrap());
     retirement.unwrap();
     let dom = app.snapshot(raced).unwrap();
@@ -184,10 +186,10 @@ async fn closing_a_binding_leaves_orchestration_decisions_alone() {
     let writer = app.library().live(name).unwrap().writer;
     let root = writer.with_dom(|dom| dom.root().unwrap().id);
     let card = |request: &str| {
-        let attrs: [(&str, omgui_core_api::Value); 3] = [
-            (attr::KIND, DecisionKind::Question.into()),
-            (attr::STATUS, DecisionStatus::Waiting.into()),
-            (attr::REQUEST_ID, request.into()),
+        let attrs = [
+            (attr::KIND, DecisionKind::Question.as_str()),
+            (attr::STATUS, DecisionStatus::Waiting.as_str()),
+            (attr::REQUEST_ID, request),
         ];
         writer.commit(Draft::insert(root, ElementKind::Decision, attrs, "body")).unwrap().node
     };
@@ -202,9 +204,7 @@ async fn closing_a_binding_leaves_orchestration_decisions_alone() {
     for (decision, label) in [(incident, "an extension incident"), (delegated, "a delegated question"), (host, "a host prompt")] {
         assert!(dom.get(decision).unwrap().is_waiting_decision(), "{label} belongs to another owner");
     }
-    let settled = dom.get(rpc).unwrap();
-    assert_eq!(settled.str_attr(attr::STATUS), Some(DecisionStatus::Cancelled.as_str()));
-    assert_eq!(settled.str_attr(attr::REASON), Some("omp stopped before this was answered"));
+    assert_settled(&dom, rpc);
     app.shutdown().await.unwrap();
 }
 
@@ -212,14 +212,10 @@ async fn closing_a_binding_leaves_orchestration_decisions_alone() {
 async fn a_queued_answer_and_its_cleanup_cannot_move_to_a_recreated_session() {
     let (_directory, app) = application();
     let name = "recreated";
-    let start = || async {
-        let (running, decision) = ask(&app, name).await;
-        (running, app.library().live(name).unwrap().writer, decision)
-    };
-    let (old, old_writer, original) = start().await;
+    let (old, old_writer, original) = ask(&app, name).await;
     let stale = app.answer_bound(name, &old, original, allow_once(""));
     app.close(name, true).await.unwrap();
-    let (_, writer, replacement) = start().await;
+    let (_, writer, replacement) = ask(&app, name).await;
     assert_eq!(original, replacement, "the replacement contains the same decision ID");
     let current = app.answer_in(name, &writer, replacement, vote("", answer::DENY));
 
