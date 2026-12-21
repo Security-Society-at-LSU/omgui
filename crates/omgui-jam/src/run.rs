@@ -756,8 +756,9 @@ impl Run {
 
     fn enqueue(&mut self, scope: usize, node: usize) {
         let group = self.groups.len();
-        let items = self.graph(scope).nodes[node].for_each.as_deref().and_then(item_source)
-            .map(|source| &self.groups[self.output_group(scope, source).unwrap()].items);
+        let source = self.graph(scope).nodes[node].for_each.as_deref().and_then(item_source)
+            .map(|source| self.output_group(scope, source).unwrap());
+        let items = source.map(|index| &self.groups[index].items);
         let remaining = items.map_or(1, Vec::len);
         let progress = &mut self.scopes[scope].progress[node];
         progress.visit += 1;
