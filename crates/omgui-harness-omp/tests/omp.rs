@@ -15,12 +15,16 @@ use omgui_harness_omp::history::{delete_project_session, project_history, projec
 use omgui_harness_omp::mapper::{Input, Mapper};
 use omgui_harness_omp::rpc::{Incoming, RpcClient, SpawnOptions};
 use omgui_harness_omp::{MEMORY_OFF, OmpAdapter, OmpAdapterConfig, OmpNative, OneShot};
-use omgui_harness::testing::{FakeProcess, WatchSink, assert_startup_error, startup_failures, vote, handshake_v2, reply, round_trip};
+use omgui_harness::testing::{FakeProcess, WatchSink, assert_startup_error, startup_failures, vote, handshake_v2, reply, round_trip, turn_done};
 use omgui_util_api::error::Errc;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+fn prompt(text: impl Into<String>, by: &str) -> Prompt {
+    Prompt { text: text.into(), by: by.into(), ..Default::default() }
+}
 
 fn project(lines: &[Value]) -> Dom {
     feed_into(Mapper::new, lines).1.dom()
@@ -30,22 +34,26 @@ fn feed_into(mapper: impl FnOnce(NodeId) -> Mapper, lines: &[Value]) -> (Mapper,
     let sink = MemorySink::new();
     let attrs: Vec<(&str, omgui_core_api::Value)> = vec![(attr::ID, "s".into()), (attr::HARNESS, "omp".into()), (attr::NODE, "owner".into()), (attr::CREATED, 1_i64.into()), (attr::SCHEMA, 1_i64.into())];
     let mut mapper = mapper(sink.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, "")).unwrap().node);
-    let w = DomWriter::new(&sink);
-    for line in lines.iter().cloned() {
+    feed(&mut mapper, &sink, lines.iter().cloned());
+    (mapper, sink)
+}
+
+fn feed(mapper: &mut Mapper, sink: &MemorySink, lines: impl IntoIterator<Item = Value>) {
+    let w = DomWriter::new(sink);
+    for line in lines {
         if line["$"] == "send" {
             let id = line["id"].as_str().unwrap();
-            let prompt = Prompt { text: line["text"].as_str().unwrap().into(), by: "owner".into(), ..Default::default() };
+            let prompt = prompt(line["text"].as_str().unwrap(), "owner");
             mapper.apply(Input::Sent { id: id.into(), prompt }, &w).unwrap();
             mapper.acknowledge_prompt(&w, id, Some(true)).unwrap();
         } else {
             mapper.apply(Input::Frame(Incoming::from_json(line)), &w).unwrap();
         }
     }
-    (mapper, sink)
 }
 
 fn turn(status: &str) -> Vec<Value> {
-    vec![json!({"$": "send", "id": "p", "text": "read a.rs"}), json!({"type": "agent_start"}), json!({"type": "prompt_result", "id": "p", "agentInvoked": true, "status": status})]
+    vec![json!({"$": "send", "id": "p", "text": "read a.rs"}), json!({"type": "agent_start"}), prompt_result("p", status)]
 }
 
 fn job<'a>(dom: &'a Dom, id: &str) -> &'a Node {
@@ -117,7 +125,7 @@ fn a_cancelled_turn_keeps_running_subagents_and_late_lifecycles_update_the_same_
         json!({"$": "send", "id": "p1", "text": "go"}), json!({"type": "agent_start"}),
         lifecycle("sub-a", "started"), lifecycle("sub-b", "started"),
         json!({"type": "subagent_progress", "payload": {"index": 0, "progress": {"id": "sub-a", "currentTool": "grep"}}}),
-        json!({"type": "prompt_result", "id": "p1", "agentInvoked": true, "status": "aborted"}),
+        prompt_result("p1", "aborted"),
     ];
     let cards = |dom: &Dom| dom.iter().filter(|n| n.kind == ElementKind::Job && n.str_attr(attr::ID).is_some()).map(|n| (n.str_attr(attr::ID).unwrap_or("").to_owned(), n.str_attr(attr::STATUS).unwrap_or("").to_owned(), n.text.clone())).collect::<Vec<_>>();
     let dom = project(&start);
@@ -197,18 +205,20 @@ fn live_tool_calls_shell_jobs_and_subagents_record_start_and_end_times() {
     assert_eq!(timed, [(ElementKind::Call, true), (ElementKind::Job, true), (ElementKind::Job, true)]);
 }
 
+fn echo(id: &str, text: &str) -> Value {
+    json!({"type": "message_start", "messageId": id, "message": {"role": "user", "content": text}})
+}
+
 #[test]
 fn a_steered_message_lands_in_the_running_turn() {
-    let said = |id: &str, text: &str| json!({"type": "message_start", "messageId": id, "message": {"role": "user", "content": text}});
     let dom = project(&[
-        json!({"$": "send", "id": "p1", "text": "go"}), json!({"type": "agent_start"}), said("m1", "go"),
-        json!({"$": "send", "id": "p2", "text": "steer now"}), said("m2", "steer now"),
-        json!({"type": "prompt_result", "id": "p2", "agentInvoked": true, "status": "completed"}),
-        json!({"type": "prompt_result", "id": "p1", "agentInvoked": true, "status": "completed"}),
+        json!({"$": "send", "id": "p1", "text": "go"}), json!({"type": "agent_start"}), echo("m1", "go"),
+        json!({"$": "send", "id": "p2", "text": "steer now"}), echo("m2", "steer now"),
+        prompt_result("p2", "completed"),
+        prompt_result("p1", "completed"),
     ]);
-    let turns: Vec<_> = dom.iter().filter(|n| n.kind == ElementKind::Turn).collect();
-    assert_eq!(turns.len(), 1);
-    let users: Vec<&str> = dom.children_of_kind(turns[0].id, ElementKind::Message).filter(|m| m.str_attr(attr::ROLE) == Some("user")).map(|m| m.text.as_str()).collect();
+    let [turn] = turns(&dom);
+    let users: Vec<&str> = dom.children_of_kind(turn.id, ElementKind::Message).filter(|m| m.str_attr(attr::ROLE) == Some("user")).map(|m| m.text.as_str()).collect();
     assert_eq!(users, ["go", "steer now"]);
 }
 
@@ -296,19 +306,14 @@ fn omp_live_todos_replace_the_list_and_ignore_incomplete_or_non_mutating_frames(
     ]);
 
     let root = sink.dom().root().unwrap().id;
-    let w = DomWriter::new(&sink);
     let before = sink.with_dom(|dom| dom.children_of_kind(root, ElementKind::Todo).next().unwrap().id);
-    for frame in todo_tool("todo", "shorter", "rm", &[todo_phase("Deploy", &[("Release", "pending")])], false) {
-        mapper.apply(Input::Frame(Incoming::from_json(frame)), &w).unwrap();
-    }
+    feed(&mut mapper, &sink, todo_tool("todo", "shorter", "rm", &[todo_phase("Deploy", &[("Release", "pending")])], false));
     sink.with_dom(|dom| {
         assert_eq!(todo_rows(dom), [("Release", Some("pending"), Some("Deploy"))]);
         let ids: Vec<_> = dom.children_of_kind(root, ElementKind::Todo).map(|node| node.id).collect();
         assert_eq!(ids, [before]);
     });
-    for frame in todo_tool("todo", "clear", "rm", &[], false) {
-        mapper.apply(Input::Frame(Incoming::from_json(frame)), &w).unwrap();
-    }
+    feed(&mut mapper, &sink, todo_tool("todo", "clear", "rm", &[], false));
     assert!(sink.with_dom(|dom| dom.children_of_kind(root, ElementKind::Todo).next().is_none()));
 }
 
@@ -391,34 +396,31 @@ fn native_import_times_calls_from_omp_start_and_result_stamps() {
     round_trip::<OmpNative>(&out);
 }
 
-fn update(event: Value) -> Value {
-    json!({"type":"message_update","messageId":"m","message":{"role":"assistant"},"assistantMessageEvent":event})
+fn message_update(id: &str, event: Value) -> Value {
+    json!({"type":"message_update","messageId":id,"message":{"role":"assistant"},"assistantMessageEvent":event})
 }
 
 #[test]
 fn omp_narration_is_visible_in_place_but_replays_as_signed_thinking() {
     let (mut mapper, sink) = feed_into(Mapper::new, &[
         json!({"$":"send","id":"p","text":"Check the scores"}),
-        update(json!({"type":"thinking_start","contentIndex":0})),
-        update(json!({"type":"thinking_end","contentIndex":0,"content":"Check the totals.",
+        message_update("m", json!({"type":"thinking_start","contentIndex":0})),
+        message_update("m", json!({"type":"thinking_end","contentIndex":0,"content":"Check the totals.",
             "block":{"type":"thinking","narration":false}})),
-        update(json!({"type":"thinking_start","contentIndex":1})),
-        update(json!({"type":"thinking_delta","contentIndex":1,"delta":"Wave 3 is done."})),
+        message_update("m", json!({"type":"thinking_start","contentIndex":1})),
+        message_update("m", json!({"type":"thinking_delta","contentIndex":1,"delta":"Wave 3 is done."})),
     ]);
     let id = sink.with_dom(|dom| dom.iter().find(|n| n.text == "Wave 3 is done." && n.is_thinking()).unwrap().id);
-    let w = DomWriter::new(&sink);
-    let end = update(json!({"type":"thinking_end","contentIndex":1,"content":"Wave 3 is done.",
+    let end = message_update("m", json!({"type":"thinking_end","contentIndex":1,"content":"Wave 3 is done.",
         "block":{"type":"thinking","narration":true,"thinkingSignature":"signed-update"}}));
-    mapper.apply(Input::Frame(Incoming::from_json(end)), &w).unwrap();
+    feed(&mut mapper, &sink, [end]);
     sink.with_dom(|dom| assert!(!dom.get(id).unwrap().is_thinking()));
-    for frame in [
+    feed(&mut mapper, &sink, [
         json!({"type":"message_end","messageId":"m","message":{"role":"assistant"}}),
         json!({"type":"tool_execution_start","toolCallId":"run","toolName":"read","args":{}}),
         json!({"type":"tool_execution_end","toolCallId":"run","toolName":"read","result":{"content":[]}}),
-        json!({"type":"prompt_result","id":"p","agentInvoked":true,"status":"completed"}),
-    ] {
-        mapper.apply(Input::Frame(Incoming::from_json(frame)), &w).unwrap();
-    }
+        prompt_result("p", "completed"),
+    ]);
     let check = |dom: &Dom| {
         let turn = dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap();
         let rows: Vec<_> = dom.children(turn.id).filter(|n| n.str_attr(attr::ROLE) == Some("assistant") || n.kind == ElementKind::Call)
@@ -445,13 +447,13 @@ fn omp_narration_is_visible_in_place_but_replays_as_signed_thinking() {
 #[test]
 fn omp_narration_uses_the_matching_full_update_or_unfinished_message_block() {
     let dom = project(&[
-        update(json!({"type":"thinking_start","contentIndex":0})),
-        update(json!({"type":"thinking_end","contentIndex":0,"content":"Ordinary thought"})),
-        update(json!({"type":"thinking_start","contentIndex":1})),
-        update(json!({"type":"thinking_end","contentIndex":1,"content":"First update",
+        message_update("m", json!({"type":"thinking_start","contentIndex":0})),
+        message_update("m", json!({"type":"thinking_end","contentIndex":0,"content":"Ordinary thought"})),
+        message_update("m", json!({"type":"thinking_start","contentIndex":1})),
+        message_update("m", json!({"type":"thinking_end","contentIndex":1,"content":"First update",
             "partial":{"content":[{"type":"thinking"},{"type":"thinking","narration":true}]}})),
-        update(json!({"type":"thinking_start","contentIndex":2})),
-        update(json!({"type":"thinking_delta","contentIndex":2,"delta":"Second update"})),
+        message_update("m", json!({"type":"thinking_start","contentIndex":2})),
+        message_update("m", json!({"type":"thinking_delta","contentIndex":2,"delta":"Second update"})),
         json!({"type":"message_end","messageId":"m","message":{"role":"assistant","content":[
             {"type":"thinking"},{"type":"thinking","narration":true},{"type":"thinking","narration":true}]}}),
     ]);
@@ -466,11 +468,11 @@ fn omp_exported_live_history_keeps_the_response_and_resume_models() {
         json!({"$":"send", "id":"p", "text":"What is two plus two?"}),
         json!({"type":"agent_start"}),
         json!({"type":"message_start", "messageId":"m", "message":{"role":"assistant"}}),
-        update(json!({"type":"text_start","contentIndex":0})),
-        update(json!({"type":"text_end","contentIndex":0,"content":"Four."})),
+        message_update("m", json!({"type":"text_start","contentIndex":0})),
+        message_update("m", json!({"type":"text_end","contentIndex":0,"content":"Four."})),
         json!({"type":"message_end", "messageId":"m", "message":{"role":"assistant",
             "api":"openai-completions", "provider":"original", "model":"route/model", "usage":{"input":12,"output":2}}}),
-        json!({"type":"prompt_result", "id":"p", "agentInvoked":true, "status":"completed"}),
+        prompt_result("p", "completed"),
         json!({"type":"config_update", "model":{"provider":"selected","id":"next-model"}}),
     ]);
 
@@ -646,8 +648,8 @@ fn setup_script() -> String {
     script
 }
 
-fn session_script(state: &str, audio: bool) -> String {
-    ready_script(setup_script(), state, audio)
+fn session_script(state: &str) -> String {
+    ready_script(setup_script(), state, false)
 }
 
 fn ready_script(mut script: String, state: &str, audio: bool) -> String {
@@ -700,12 +702,15 @@ const SANDBOX_HELP: &str = r#"
   --approval-mode=<value>    Override tools.approvalMode for this session (always-ask|always-ask-cached|write|yolo)
 "#;
 
-#[cfg(unix)]
-fn sandbox_tool(name: &str) -> ToolSpec {
+fn fixture_tool(name: &str, description: &str, run: impl Fn(Value) -> &'static str + Send + Sync + 'static) -> ToolSpec {
+    let run = Arc::new(run);
     ToolSpec {
-        name: name.into(), description: "A sandbox tool".into(), input_schema: json!({"type": "object"}),
+        name: name.into(), description: description.into(), input_schema: json!({"type": "object"}),
         read_only: false, destructive: false,
-        run: Arc::new(|_: CallCtx, _: Value| async { Ok(ToolOutput::text("")) }.boxed()),
+        run: Arc::new(move |_: CallCtx, args: Value| {
+            let run = run.clone();
+            async move { Ok(ToolOutput::text(run(args))) }.boxed()
+        }),
     }
 }
 
@@ -718,7 +723,7 @@ fn sandbox_script(state: &str) -> String {
 fn sandbox_config(dir: &Path) -> SessionConfig {
     SessionConfig {
         session_id: "worker".into(), cwd: dir.to_owned(), sandbox_only: true, approval_mode: Some("yolo".into()),
-        host_tools: ["sandbox_bash", "sandbox_read", "sandbox_write", "sandbox_list"].map(sandbox_tool).to_vec(),
+        host_tools: ["sandbox_bash", "sandbox_read", "sandbox_write", "sandbox_list"].map(|name| fixture_tool(name, "A sandbox tool", |_| "")).to_vec(),
         ..Default::default()
     }
 }
@@ -727,7 +732,7 @@ fn sandbox_config(dir: &Path) -> SessionConfig {
 async fn goal_continuation_defaults_to_rpc_without_overriding_explicit_omp_config() {
     let dir = tempfile::tempdir().unwrap();
     let state = json!({"sessionId":"native-1","sessionFile":"native.jsonl","isStreaming":false});
-    let fake = FakeProcess::install(dir.path(), &session_script(&state.to_string(), false)).unwrap();
+    let fake = FakeProcess::install(dir.path(), &session_script(&state.to_string())).unwrap();
     let program = fake.executable().to_owned();
     std::fs::write(dir.path().join("help"), DELEGATION_HELP).unwrap();
     let adapter = OmpAdapter::new(OmpAdapterConfig::new("owner", dir.path().join("state")));
@@ -817,6 +822,13 @@ fn delegated_config(dir: &Path, level: AccessLevel) -> SessionConfig {
     }
 }
 
+async fn launch_args(adapter: &OmpAdapter, config: SessionConfig, fake: &FakeProcess) -> Vec<String> {
+    let (_, session) = WatchSink::start(adapter, config).await;
+    session.shutdown().await.unwrap();
+    fake.args()
+}
+
+const NATIVE: &str = r#"{"sessionId":"native-1","isStreaming":false}"#;
 const EMPTY_ROSTER: &str = r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[]}"#;
 const READ_ROSTER: &str = r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"grep"},{"name":"glob"},{"name":"find"}]}"#;
 
@@ -829,7 +841,7 @@ async fn delegated_omp_scopes_native_tools_and_approval_to_the_granted_level() {
         (AccessLevel::Full, "yolo"),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let (mut adapter, fake) = delegated_fake(dir.path(), &session_script(READ_ROSTER, false));
+        let (mut adapter, fake) = delegated_fake(dir.path(), &session_script(READ_ROSTER));
         if level == AccessLevel::Full {
             adapter.config.approval_mode = Some("always-ask".into());
             native_policy(dir.path(), "always-ask", json!({"edit":"deny"}), json!([]));
@@ -838,9 +850,7 @@ async fn delegated_omp_scopes_native_tools_and_approval_to_the_granted_level() {
         assert!(adapter.availability().await.is_ready());
         assert_eq!(adapter.delegation_access(), &AccessLevel::ALL);
         let config = SessionConfig { effort: Some("low".into()), ..delegated_config(dir.path(), level) };
-        let session = adapter.start(config, Arc::new(WatchSink::default())).await.unwrap();
-        session.shutdown().await.unwrap();
-        let args = fake.args();
+        let args = launch_args(&adapter, config, &fake).await;
         assert!(!args.iter().any(|arg| arg == "--allow-home"));
         assert_eq!(args.iter().any(|arg| arg == "--no-tools"), level == AccessLevel::ReadOnly);
         assert_eq!(args.iter().any(|arg| arg == "--no-extensions"), level != AccessLevel::Full);
@@ -867,7 +877,7 @@ async fn refused(adapter: &OmpAdapter, config: SessionConfig, code: Errc, needle
 #[tokio::test]
 async fn delegated_omp_requires_verified_tool_isolation_and_approval_support() {
     let dir = tempfile::tempdir().unwrap();
-    let script = session_script(r#"{"sessionId":"native-1","isStreaming":false}"#, false);
+    let script = session_script(NATIVE);
     let (modern, _) = delegated_fake(dir.path(), &script);
     assert!(modern.availability().await.is_ready());
     let legacy = tempfile::tempdir().unwrap();
@@ -875,59 +885,52 @@ async fn delegated_omp_requires_verified_tool_isolation_and_approval_support() {
     let (old, fake) = delegated_fake_with_help(legacy.path(), &script, help);
     assert!(old.availability().await.is_ready());
     assert!(old.delegation_access().is_empty());
-    let config = SessionConfig {
-        session_id: "child".into(), cwd: dir.path().to_owned(), delegation_source_cwd: Some(dir.path().to_owned()),
-        executable: Some(old.config.executable.clone()), ..Default::default()
-    };
     for (level, message) in [
         (AccessLevel::ReadOnly, "can't disable native MCP"),
         (AccessLevel::Ask, "lacks session approval overrides"),
         (AccessLevel::Full, "lacks the yolo session approval override"),
     ] {
-        refused(&modern, SessionConfig { delegated_access: Some(level), ..config.clone() }, Errc::Unsupported, message).await;
+        let mut config = delegated_config(dir.path(), level);
+        config.executable = Some(old.config.executable.clone());
+        refused(&modern, config, Errc::Unsupported, message).await;
     }
     assert!(fake.args().is_empty(), "the configured default's support must not authorize launching a different executable");
 }
 
 #[tokio::test]
 async fn delegated_omp_can_fall_back_to_a_verified_no_native_tools_session() {
-    let dir = tempfile::tempdir().unwrap();
-    let script = session_script(EMPTY_ROSTER, false);
-    let help = unpinned_help();
-    let (adapter, fake) = delegated_fake_with_help(dir.path(), &script, &help);
-    assert!(adapter.availability().await.is_ready());
-    assert!(adapter.delegation_access().contains(&AccessLevel::ReadOnly));
-    let config = delegated_config(dir.path(), AccessLevel::ReadOnly);
-    let session = adapter.start(config, Arc::new(WatchSink::default())).await.unwrap();
-    session.shutdown().await.unwrap();
-    assert!(fake.args().iter().any(|arg| arg == "--no-tools"));
-    assert!(!fake.args().iter().any(|arg| arg.starts_with("--tools=")));
+    read_only_roster(&unpinned_help(), EMPTY_ROSTER, &[], Roster::Fallback).await;
 }
 
 fn unpinned_help() -> String {
     DELEGATION_HELP.replace("Allow only the built-in tools named in --tools;", "Disable all built-in tools;")
 }
 
-enum Roster<'a> { Allowed(Option<&'a str>), Refused(Errc, &'a str) }
+enum Roster<'a> { Fallback, Allowed(Option<&'a str>), Refused(Errc, &'a str) }
 
 async fn read_only_roster(help: &str, state: &str, disabled: &[&str], expected: Roster<'_>) {
     let dir = tempfile::tempdir().unwrap();
-    let (adapter, fake) = delegated_fake_with_help(dir.path(), &session_script(state, false), help);
+    let (adapter, fake) = delegated_fake_with_help(dir.path(), &session_script(state), help);
     let config = SessionConfig {
         disabled_tools: disabled.iter().map(|name| (*name).to_owned()).collect(),
         ..delegated_config(dir.path(), AccessLevel::ReadOnly)
     };
-    match expected {
-        Roster::Refused(code, needle) => refused(&adapter, config, code, needle).await,
-        Roster::Allowed(pinned) => {
-            let session = adapter.start(config, Arc::<WatchSink>::default()).await.unwrap();
-            session.shutdown().await.unwrap();
-            let args = fake.args();
-            match pinned {
-                Some(flag) => assert!(args.iter().any(|arg| arg == flag), "{args:?}"),
-                None => assert!(!args.iter().any(|arg| arg.starts_with("--tools=")), "{args:?}"),
-            }
+    let pinned = match expected {
+        Roster::Refused(code, needle) => return refused(&adapter, config, code, needle).await,
+        Roster::Allowed(pinned) => pinned,
+        Roster::Fallback => {
+            assert!(adapter.availability().await.is_ready());
+            assert!(adapter.delegation_access().contains(&AccessLevel::ReadOnly));
+            None
         }
+    };
+    let args = launch_args(&adapter, config, &fake).await;
+    if matches!(expected, Roster::Fallback) {
+        assert!(args.iter().any(|arg| arg == "--no-tools"));
+    }
+    match pinned {
+        Some(flag) => assert!(args.iter().any(|arg| arg == flag), "{args:?}"),
+        None => assert!(!args.iter().any(|arg| arg.starts_with("--tools=")), "{args:?}"),
     }
 }
 
@@ -935,9 +938,8 @@ const BASH_ROSTER: &str = r#"{"sessionId":"native-1","isStreaming":false,"dumpTo
 
 #[tokio::test]
 async fn delegated_omp_read_only_verifies_its_active_tool_roster() {
-    let missing = r#"{"sessionId":"native-1","isStreaming":false}"#;
     let filtered = r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"glob"},{"name":"find"}]}"#;
-    read_only_roster(DELEGATION_HELP, missing, &[], Roster::Refused(Errc::Unsupported, "read-only")).await;
+    read_only_roster(DELEGATION_HELP, NATIVE, &[], Roster::Refused(Errc::Unsupported, "read-only")).await;
     read_only_roster(DELEGATION_HELP, BASH_ROSTER, &[], Roster::Refused(Errc::PermissionDenied, "bash")).await;
     read_only_roster(DELEGATION_HELP, READ_ROSTER, &["grep"], Roster::Refused(Errc::PermissionDenied, "grep")).await;
     read_only_roster(DELEGATION_HELP, filtered, &["grep"], Roster::Allowed(Some("--tools=read,glob,find"))).await;
@@ -1156,7 +1158,7 @@ async fn delegated_omp_refuses_app_mcp() {
 #[tokio::test]
 async fn delegated_edits_keep_operator_denies_and_downgrade_grants_without_rewriting_bash() {
     let dir = tempfile::tempdir().unwrap();
-    let (adapter, fake) = delegated_fake(dir.path(), &session_script(r#"{"sessionId":"native-1","isStreaming":false}"#, false));
+    let (adapter, fake) = delegated_fake(dir.path(), &session_script(NATIVE));
     let cwd = dir.path().to_owned();
     let config = SessionConfig { disabled_tools: vec!["debug".into()], ..delegated_config(&cwd, AccessLevel::Edits) };
     let bash = json!([
@@ -1229,7 +1231,7 @@ async fn delegated_omp_ignores_harmless_worktree_differences_but_keeps_read_limi
     let source = dir.path();
     let checkout = source.join("worktree");
     std::fs::create_dir(&checkout).unwrap();
-    let (adapter, fake) = delegated_fake(source, &session_script(EMPTY_ROSTER, false));
+    let (adapter, fake) = delegated_fake(source, &session_script(EMPTY_ROSTER));
     let settings = |model: &str, theme: &str, provenance: &str, folders: Value| json!({
         "defaultModel": {"value":model},
         "theme": {"value":theme},
@@ -1250,35 +1252,28 @@ async fn delegated_omp_ignores_harmless_worktree_differences_but_keeps_read_limi
         (AccessLevel::Full, json!(["private"]), false),
     ] {
         std::fs::write(checkout.join("native-policy.json"), settings("child/model", "light", "local", folders)).unwrap();
-        let state = if native_reads {
-            json!({"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"grep"},{"name":"glob"},{"name":"find"}]}).to_string()
-        } else {
-            json!({"sessionId":"native-1","isStreaming":false,"dumpTools":[]}).to_string()
-        };
-        std::fs::write(source.join("script"), session_script(&state, false)).unwrap();
-        let session = adapter.start(SessionConfig { delegated_access: Some(level), ..config.clone() }, Arc::new(WatchSink::default())).await.unwrap();
-        session.shutdown().await.unwrap();
-        assert_eq!(fake.args().iter().any(|arg| arg == "--tools=read,grep,glob,find"), native_reads, "{level:?}");
+        let state = if native_reads { READ_ROSTER } else { EMPTY_ROSTER };
+        std::fs::write(source.join("script"), session_script(state)).unwrap();
+        let args = launch_args(&adapter, SessionConfig { delegated_access: Some(level), ..config.clone() }, &fake).await;
+        assert_eq!(args.iter().any(|arg| arg == "--tools=read,grep,glob,find"), native_reads, "{level:?}");
     }
 }
 
 #[tokio::test]
 async fn delegated_omp_ask_surfaces_and_replies_to_native_write_approval() {
     let dir = tempfile::tempdir().unwrap();
-    let mut script = session_script(r#"{"sessionId":"native-1","isStreaming":false}"#, false);
-    script.push_str(&reply("prompt", r#"{"agentInvoked":true}"#));
-    script.push_str(r#"> {"type":"agent_start"}
-> {"type":"tool_execution_start","toolCallId":"write-1","toolName":"write","args":{"path":"note.txt","content":"note"}}
+    let mut script = session_script(NATIVE);
+    script.push_str(&accepted_prompt());
+    script.push_str(r#"> {"type":"tool_execution_start","toolCallId":"write-1","toolName":"write","args":{"path":"note.txt","content":"note"}}
 > {"type":"extension_ui_request","id":"write-approval","method":"select","title":"Allow tool: write\nPath: note.txt","options":["Approve","Deny"]}
 < extension_ui_response
 > {"type":"tool_execution_end","toolCallId":"write-1","toolName":"write","result":"denied","isError":true}
 > {"type":"prompt_result","status":"completed","agentInvoked":true}
 "#);
     let (adapter, fake) = delegated_fake(dir.path(), &script);
-    let sink = Arc::new(WatchSink::default());
     let config = SessionConfig { named: true, ..delegated_config(dir.path(), AccessLevel::Ask) };
-    let session = adapter.start(config, sink.clone()).await.unwrap();
-    session.send(Prompt { text: "Write a note".into(), by: "owner".into(), ..Default::default() }).await.unwrap();
+    let (sink, session) = WatchSink::start(&adapter, config).await;
+    session.send(prompt("Write a note", "owner")).await.unwrap();
     let decision = sink.wait_map("native write approval", |dom| {
         let decision = dom.iter().find(|node| node.kind == ElementKind::Decision)?;
         let call = dom.iter().find(|node| node.kind == ElementKind::Call).unwrap();
@@ -1294,12 +1289,10 @@ async fn delegated_omp_ask_surfaces_and_replies_to_native_write_approval() {
 #[tokio::test]
 async fn omp_edits_confinement_blocks_writes_resolving_outside_the_workspace() {
     let dir = tempfile::tempdir().unwrap();
-    let (adapter, fake) = delegated_fake(dir.path(), &session_script(r#"{"sessionId":"native-1","isStreaming":false}"#, false));
+    let (adapter, fake) = delegated_fake(dir.path(), &session_script(NATIVE));
     for (level, guarded) in [(AccessLevel::Ask, false), (AccessLevel::Edits, true)] {
         let config = delegated_config(dir.path(), level);
-        let session = adapter.start(config, Arc::new(WatchSink::default())).await.unwrap();
-        session.shutdown().await.unwrap();
-        let args = fake.args();
+        let args = launch_args(&adapter, config, &fake).await;
         assert!(args.iter().any(|arg| arg == "--no-extensions"), "{level:?} must disable discovered extensions");
         let extensions: Vec<_> = args.windows(2).filter(|pair| pair[0] == "--extension").map(|pair| std::path::PathBuf::from(&pair[1])).collect();
         assert_eq!(extensions.len(), usize::from(guarded), "{level:?}: {args:?}");
@@ -1350,7 +1343,7 @@ async fn omp_rewind_requires_a_matched_tree_entry_and_verified_destination() {
         (r#"{"cancelled":false}"#, Some(json!("wrong-leaf")), Some(Errc::Protocol)),
         (r#"{}"#, None, Some(Errc::Protocol)),
     ] {
-        let script = session_script(r#"{"sessionId":"native-1","isStreaming":false}"#, false)
+        let script = session_script(NATIVE)
             + &navigation(rewind_todo_tree, response, leaf);
         let (_dir, _fake, sink, session) = start_script::<WatchSink>(&script, "app-1", Default::default()).await;
         let binding = rewind_target(&sink, "fixture", [(attr::ROLE, "user"), ("x-omp-entry", r#"{"id":"e1"}"#)]);
@@ -1385,7 +1378,7 @@ async fn omp_rewind_requires_a_matched_tree_entry_and_verified_destination() {
 
 #[tokio::test]
 async fn omp_rewind_matches_background_file_mentions_and_context_without_restoring_them_as_text() {
-    let mut script = session_script(r#"{"sessionId":"native-1","isStreaming":false}"#, false);
+    let mut script = session_script(NATIVE);
     let tree = |leaf| rewind_tree(leaf).replace(r#""target""#, r#""target\n\n<app-context source=\"omgui\">\nBoard digest\n</app-context>\n\n@notes.txt @\"my report.pdf\"""#);
     script.push_str(&navigation(tree, r#"{"cancelled":false}"#, Some(Value::Null)));
     let (_dir, _fake, sink, session) = start_script::<WatchSink>(&script, "app-1", Default::default()).await;
@@ -1424,7 +1417,7 @@ async fn omp_reopen_checks_that_the_saved_rewind_reaches_the_expected_leaf() {
         (json!("e1"), Some(json!("different-leaf")), false),
         (Value::Null, None, true),
     ] {
-        let mut script = session_script(r#"{"sessionId":"native-1","isStreaming":false}"#, false);
+        let mut script = session_script(NATIVE);
         script.push_str(&reply("get_tree", &rewind_tree(initial_leaf)));
         let should_navigate = restored_leaf.is_some();
         if let Some(leaf) = restored_leaf {
@@ -1464,8 +1457,7 @@ async fn omp_reopens_pending_calls_for_inspection_and_accepts_an_explicit_new_tu
 < host_tool_result
 > {"type":"response","id":"{{tools}}","command":"set_host_tools","success":true,"data":{}}
 "#);
-    script.push_str(&reply("get_state", r#"{"sessionId":"native-1","sessionFile":"native.jsonl","isStreaming":false}"#));
-    script.push_str(&failure("live_stop", "Unknown command: live_stop"));
+    script = ready_script(script, r#"{"sessionId":"native-1","sessionFile":"native.jsonl","isStreaming":false}"#, false);
     script.push_str(r#"< prompt fresh
 > {"type":"response","id":"{{fresh}}","command":"prompt","success":true,"data":{"agentInvoked":true}}
 > {"type":"host_tool_call","id":"fresh-tool","toolName":"fixture_tool","arguments":{"path":"new-work"}}
@@ -1476,21 +1468,11 @@ async fn omp_reopens_pending_calls_for_inspection_and_accepts_an_explicit_new_tu
     let fake = FakeProcess::install(dir.path(), &script).unwrap();
     let (mut config, sink, _) = saved_session(dir.path(), Path::new("native.jsonl"), &[(attr::TITLE, "Named")], false);
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let tool = ToolSpec {
-        name: "fixture_tool".into(), description: "Record an explicit tool request".into(),
-        input_schema: json!({"type":"object"}), read_only: false, destructive: false,
-        run: Arc::new({
-            let calls = calls.clone();
-            move |_: CallCtx, args: Value| {
-                let calls = calls.clone();
-                async move {
-                    calls.lock().unwrap().push(args);
-                    Ok(ToolOutput::text("fresh tool ran"))
-                }.boxed()
-            }
-        }),
-    };
-    config.host_tools = vec![tool];
+    let seen = calls.clone();
+    config.host_tools = vec![fixture_tool("fixture_tool", "Record an explicit tool request", move |args| {
+        seen.lock().unwrap().push(args);
+        "fresh tool ran"
+    })];
     let session = tokio::time::timeout(
         Duration::from_secs(5), adapter(dir.path(), &fake).resume(config, &sink.inner.dom(), sink.clone()),
     ).await.expect("reopening must not wait for a stale tool to run").unwrap();
@@ -1508,15 +1490,14 @@ async fn omp_reopens_pending_calls_for_inspection_and_accepts_an_explicit_new_tu
             && node.text.contains("Check the transcript and any changes before retrying")
     })).await;
     sink.inner.with_dom(|dom| assert!(!omgui_core::xml::to_string(dom).contains("/private/fixture-stale")));
-    tokio::time::timeout(Duration::from_secs(3), session.send(Prompt { text: "New work".into(), by: "owner".into(), ..Default::default() }))
+    tokio::time::timeout(Duration::from_secs(3), session.send(prompt("New work", "owner")))
         .await.expect("the explicit prompt should be acknowledged").unwrap();
     sink.until("the new turn to finish", |dom| dom.iter().any(|node| node.kind == ElementKind::Turn && node.int_attr(attr::ENDED).is_some())).await;
     session.shutdown().await.unwrap();
     assert_eq!(*calls.lock().unwrap(), [json!({"path":"new-work"})]);
     let frames = fake.received();
-    let prompts: Vec<_> = frames.iter().filter(|frame| frame["type"] == "prompt").collect();
-    assert_eq!(prompts.len(), 1);
-    assert_eq!(prompts[0]["message"], "New work");
+    let [fresh] = prompts(&frames);
+    assert_eq!(fresh["message"], "New work");
     assert!(frames.iter().any(|frame| frame["id"] == "fresh-tool"
         && frame["result"]["content"][0]["text"] == "fresh tool ran" && frame["isError"].is_null()));
 }
@@ -1558,7 +1539,7 @@ async fn omp_reopen_todos_restore_and_reuse_legacy_nodes_without_adopting_app_to
             let edit = json!({"type":"custom","id":"edit","parentId":null,"customType":"user_todo_edit","data":{"phases":[phase]}});
             std::fs::write(&path, format!("{header}\n{edit}\n")).unwrap();
         }
-        let mut script = session_script(&state.to_string(), false);
+        let mut script = session_script(&state.to_string());
         script.push_str(&reply("prompt", r#"{"agentInvoked":true}"#));
         for frame in todo_tool("todo", "next-call", "rm", &[todo_phase("Live", &[("Next", "in_progress")])], false) {
             script.push_str(&format!("> {frame}\n"));
@@ -1570,7 +1551,7 @@ async fn omp_reopen_todos_restore_and_reuse_legacy_nodes_without_adopting_app_to
         let legacy = w.insert(root, ElementKind::Todo, [(attr::ID, "0"), (attr::STATE, "cancelled")], "Stale").unwrap();
         let session = adapter(dir.path(), &fake).resume(config, &sink.inner.dom(), sink.clone()).await.unwrap();
         assert_eq!(todo_rows(&sink.inner.dom()), [("Current", Some("blocked"), Some("Restored")), ("Carry", Some("done"), Some("Restored"))]);
-        session.send(Prompt { text: "Continue".into(), by: "owner".into(), ..Default::default() }).await.unwrap();
+        session.send(prompt("Continue", "owner")).await.unwrap();
         sink.until("current todo replacement", |dom| todo_rows(dom) == [("Next", Some("in_progress"), Some("Live"))]).await;
         sink.inner.with_dom(|dom| {
             assert_eq!(dom.get(legacy).unwrap().text, "Next");
@@ -1585,7 +1566,7 @@ async fn omp_reopen_todos_restore_and_reuse_legacy_nodes_without_adopting_app_to
 #[tokio::test]
 async fn omp_reopen_todos_after_rewind_come_from_the_verified_branch_not_startup_state() {
     let wrong = todo_phase("Wrong branch", &[("Later task", "completed")]);
-    let mut script = session_script(&json!({"sessionId":"native-1","todoPhases":[wrong]}).to_string(), false);
+    let mut script = session_script(&json!({"sessionId":"native-1","todoPhases":[wrong]}).to_string());
     script.push_str(&navigation(rewind_todo_tree, r#"{"cancelled":false}"#, Some(json!("prior-edit"))));
     let (dir, fake) = FakeProcess::temporary(&script).unwrap();
     let (config, sink, _) = saved_session(dir.path(), Path::new("native.jsonl"), &[("x-rewind-entry", "e1")], false);
@@ -1638,7 +1619,7 @@ async fn dormant_omp_rewind_checks_the_native_identity_and_only_navigates_the_re
     for actual_id in ["native-1", "wrong-session"] {
         let matches = actual_id == "native-1";
         let state = json!({"sessionId":actual_id, "sessionFile":"native.jsonl", "isStreaming":false});
-        let mut script = session_script(&state.to_string(), false);
+        let mut script = session_script(&state.to_string());
         if matches {
             script.push_str(&navigation(rewind_tree, r#"{"cancelled":false}"#, Some(Value::Null)));
         }
@@ -1670,16 +1651,15 @@ async fn dormant_omp_rewind_checks_the_native_identity_and_only_navigates_the_re
 
 #[tokio::test]
 async fn a_session_streams_asks_and_settles_against_a_fake_omp() {
-    let mut script = session_script(r#"{"sessionId":"native-1","sessionFile":"/tmp/native-1.jsonl","isStreaming":false}"#, false);
-    script.push_str(&reply("prompt", r#"{"agentInvoked":true}"#));
-    let update = |event: &str| format!("> {{\"type\":\"message_update\",\"messageId\":\"m1\",\"message\":{{\"role\":\"assistant\"}},\"assistantMessageEvent\":{event}}}\n");
-    script.push_str("> {\"type\":\"agent_start\"}\n");
-    script.push_str(&update(r#"{"type":"text_start","contentIndex":0}"#));
-    script.push_str(&update(r#"{"type":"text_delta","contentIndex":0,"delta":"Working"}"#));
+    let mut script = session_script(r#"{"sessionId":"native-1","sessionFile":"/tmp/native-1.jsonl","isStreaming":false}"#);
+    script.push_str(&accepted_prompt());
+    let update = |event| format!("> {}\n", message_update("m1", event));
+    script.push_str(&update(json!({"type":"text_start","contentIndex":0})));
+    script.push_str(&update(json!({"type":"text_delta","contentIndex":0,"delta":"Working"})));
     script.push_str("> {\"type\":\"tool_execution_start\",\"toolCallId\":\"call-1\",\"toolName\":\"read\",\"args\":{\"path\":\"a.rs\"}}\n");
     script.push_str("> {\"type\":\"tool_execution_end\",\"toolCallId\":\"call-1\",\"toolName\":\"read\",\"result\":\"file text\"}\n");
     script.push_str("> {\"type\":\"extension_ui_request\",\"id\":\"approval\",\"method\":\"confirm\",\"title\":\"Run?\",\"message\":\"write files\",\"timeout\":1000}\n< extension_ui_response\n");
-    script.push_str(&update(r#"{"type":"text_end","contentIndex":0,"content":"Working"}"#));
+    script.push_str(&update(json!({"type":"text_end","contentIndex":0,"content":"Working"})));
     script.push_str("> {\"type\":\"prompt_result\",\"status\":\"completed\",\"agentInvoked\":true}\n");
     script.push_str("< prompt rename\n> {\"type\":\"response\",\"id\":\"{{rename}}\",\"command\":\"prompt\",\"success\":true,\"data\":{\"agentInvoked\":false}}\n");
     script.push_str("> {\"type\":\"session_info_update\",\"title\":\"Read a file\",\"sessionId\":\"native-1\"}\n");
@@ -1690,7 +1670,7 @@ async fn a_session_streams_asks_and_settles_against_a_fake_omp() {
     assert!(!session.supports_live_voice());
     assert!(matches!(session.audio_request(AudioCommand::StartLive), Err(error) if error.code == Errc::Unsupported));
     let editor_files = DraftAttachments { files: vec!["a.rs".into(), "my notes.txt".into()], ..Default::default() };
-    session.send(Prompt { text: "Please read".into(), by: "owner".into(), editor_files: editor_files.clone(), ..Default::default() }).await.unwrap();
+    session.send(Prompt { editor_files: editor_files.clone(), ..prompt("Please read", "owner") }).await.unwrap();
     let decision = sink.wait_map("the approval", |dom| {
         let card = dom.iter().find(|n| n.kind == ElementKind::Decision)?;
         assert_eq!(card.int_attr(attr::TIMEOUT_MS), Some(1000));
@@ -1710,12 +1690,12 @@ async fn a_session_streams_asks_and_settles_against_a_fake_omp() {
     assert_eq!(DraftAttachments::from_message(user).unwrap(), editor_files);
     assert!(dom.iter().any(|n| n.kind == ElementKind::Message && n.text == "Working"));
     assert!(dom.iter().any(|n| n.kind == ElementKind::Result && n.text == "file text"));
-    assert!(dom.iter().any(|n| n.kind == ElementKind::Turn && n.str_attr(attr::STATUS) == Some("done")));
+    assert!(turn_done(&dom));
     session.shutdown().await.unwrap();
     let frames = fake.received();
     assert_eq!(frames.iter().find(|frame| frame["id"] == "approval").unwrap()["confirmed"], json!(true));
-    let prompts: Vec<_> = frames.iter().filter(|frame| frame["type"] == "prompt").map(|frame| frame["message"].as_str().unwrap()).collect();
-    assert_eq!(prompts, ["Please read\n\n@a.rs @\"my notes.txt\"", "/rename"]);
+    let sent = prompts::<2>(&frames).map(|frame| frame["message"].as_str().unwrap());
+    assert_eq!(sent, ["Please read\n\n@a.rs @\"my notes.txt\"", "/rename"]);
     let args = fake.args();
     let file = |flag: &str| std::fs::read_to_string(&args[args.iter().position(|arg| arg == flag).unwrap() + 1]).unwrap();
     assert_eq!((&args[..2], file("--config"), file("--append-system-prompt")), (&["--mode".to_owned(), "rpc-ui".to_owned()][..], MEMORY_OFF.to_owned(), "Digest\n\nRole".to_owned()));
@@ -1727,10 +1707,7 @@ async fn acknowledged_image_prompts_are_journaled_without_assistant_events() {
     use omgui_harness_api::Attachment;
     use omgui_core_api::schema::native_attr;
 
-    let mut script = session_script(r#"{"sessionId":"native-1","isStreaming":false}"#, false);
-    for _ in 0..2 {
-        script.push_str(&reply("prompt", r#"{"agentInvoked":false}"#));
-    }
+    let script = session_script(NATIVE) + &reply("prompt", r#"{"agentInvoked":false}"#).repeat(2);
     let (dir, fake) = FakeProcess::temporary(&script).unwrap();
     let pngs = [
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
@@ -1758,8 +1735,7 @@ async fn acknowledged_image_prompts_are_journaled_without_assistant_events() {
 
     session.shutdown().await.unwrap();
     let frames = fake.received();
-    let wire = frames.iter().filter(|f| f["type"] == "prompt").collect::<Vec<_>>();
-    assert_eq!(wire.len(), 2);
+    let wire = prompts::<2>(&frames);
     assert_eq!(wire[0]["message"], "");
     assert_eq!(wire[0]["images"], json!(pngs.map(|data| json!({"type":"image","data":data,"mimeType":"image/png"}))));
     assert_eq!(wire[1]["images"], json!([{"type":"image","data":pngs[1],"mimeType":"image/png"}]));
@@ -1777,6 +1753,28 @@ async fn wait_for_omp_command(fake: &FakeProcess, command: &str, count: usize) {
     }).await.unwrap_or_else(|_| panic!("OMP did not read {count} {command} frame(s)"));
 }
 
+const AGENT_START: &str = "> {\"type\":\"agent_start\"}\n";
+const SETTLED: &str = "> {\"type\":\"session_settled\"}\n";
+
+fn accepted_prompt() -> String {
+    reply("prompt", r#"{"agentInvoked":true}"#) + AGENT_START
+}
+
+fn assistant_text(id: &str, content: &str) -> String {
+    let start = message_update(id, json!({"type":"text_start","contentIndex":0}));
+    let end = message_update(id, json!({"type":"text_end","contentIndex":0,"content":content}));
+    format!("> {start}\n> {end}\n")
+}
+
+fn gate_with_effort(gate: &str, frame: Value, effort: &str) -> String {
+    let marker = json!({"type":"thinking_level_changed","thinkingLevel":effort});
+    format!("await-file {gate}\n> {frame}\n> {marker}\n")
+}
+
+fn prompt_result(id: &str, status: &str) -> Value {
+    json!({"type":"prompt_result","id":id,"agentInvoked":true,"status":status})
+}
+
 struct OmpCase {
     session: Box<dyn HarnessSession>,
     sink: Arc<WatchSink>,
@@ -1786,7 +1784,7 @@ struct OmpCase {
 
 impl OmpCase {
     async fn start(events: &str, named: bool) -> Self {
-        let script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false) + events;
+        let script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#) + events;
         let settings = SessionConfig { named, ..Default::default() };
         let (dir, fake, sink, session) = start_script(&script, "app", settings).await;
         Self { session, sink, fake, dir }
@@ -1796,9 +1794,9 @@ impl OmpCase {
         std::fs::write(self.dir.path().join(gate), "").unwrap();
     }
 
-    async fn to_text(&self, gate: &str, text: &str) {
+    async fn to_text(&self, gate: &str, text: &str) -> NodeId {
         self.release(gate);
-        self.sink.until(text, |dom| dom.iter().any(|n| n.text == text)).await;
+        self.sink.wait_map(text, |dom| dom.iter().find(|n| n.text == text).map(|n| n.parent)).await
     }
 
     async fn to_effort(&self, gate: &str, level: &str) {
@@ -1815,29 +1813,49 @@ impl OmpCase {
         self.session.shutdown().await.unwrap();
     }
 
+    async fn shell_while(&self, command: &str, count: usize, during: impl Future<Output = ()>) {
+        let (result, ()) = tokio::join!(self.session.shell(command.into(), false), async {
+            wait_for_omp_command(&self.fake, "bash", count).await;
+            during.await;
+        });
+        result.unwrap();
+    }
+
     async fn detach(&self, count: usize, text: &str, by: &str, file: &str) -> Prompt {
         let editor_files = DraftAttachments { files: vec![file.into()], ..Default::default() };
-        let prompt = Prompt { text: text.into(), by: by.into(), editor_files, ..Default::default() };
+        let prompt = Prompt { editor_files, ..prompt(text, by) };
         detach_command(&self.fake, "prompt", count, self.session.send(prompt.clone())).await;
         prompt
     }
 }
 
+#[track_caller]
+fn prompts<const N: usize>(frames: &[Value]) -> [&Value; N] {
+    frames.iter().filter(|frame| frame["type"] == "prompt").collect::<Vec<_>>().try_into().expect("prompt count")
+}
+
+#[track_caller]
+fn messages<'a, const N: usize>(dom: &'a Dom, turn: NodeId, expected: [(&str, &str); N]) -> [&'a Node; N] {
+    let rows: [&Node; N] = dom.children_of_kind(turn, ElementKind::Message).collect::<Vec<_>>().try_into().expect("message count");
+    assert_eq!(rows.map(|n| (n.str_attr(attr::ROLE), n.text.as_str())), expected.map(|(role, text)| (Some(role), text)));
+    rows
+}
+
+fn turns<const N: usize>(dom: &Dom) -> [&Node; N] {
+    dom.iter().filter(|n| n.kind == ElementKind::Turn).collect::<Vec<_>>().try_into().expect("turn count")
+}
+
 fn finished_turns<const N: usize>(dom: &Dom) -> [&Node; N] {
-    let turns: Vec<_> = dom.iter().filter(|n| n.kind == ElementKind::Turn).collect();
-    assert_eq!(turns.len(), N);
+    let turns = turns(dom);
     assert!(turns.iter().all(|n| n.str_attr(attr::STATUS) == Some("done")));
-    turns.try_into().unwrap()
+    turns
 }
 
 fn assert_exchange(dom: &Dom, turn: &Node, sent: &Prompt, output: &str) {
-    let rows: Vec<_> = dom.children_of_kind(turn.id, ElementKind::Message).collect();
-    let [prompt, reply] = rows.as_slice() else { panic!("expected one prompt and its reply") };
+    let [prompt, _] = messages(dom, turn.id, [("user", &sent.text), ("assistant", output)]);
     assert!(prompt.is_user_message());
-    assert_eq!(prompt.text, sent.text);
     assert_eq!(prompt.str_attr(attr::BY), Some(sent.by.as_str()));
     assert_eq!(DraftAttachments::from_message(prompt).unwrap(), sent.editor_files);
-    assert_eq!((reply.str_attr(attr::ROLE), reply.text.as_str()), (Some("assistant"), output));
 }
 
 #[tokio::test]
@@ -1860,25 +1878,21 @@ await-file acknowledge-third
     let sent = case.detach(1, &detached, "original author", "notes.txt").await;
 
     for _ in 1..8 {
-        let error = tokio::time::timeout(Duration::from_secs(1), case.session.send(Prompt {
-            text: "y".repeat(256 * 1024), ..Default::default()
-        })).await.expect("overlap should be rejected without waiting for the missing ACK").unwrap_err();
-        assert_eq!(error.code, Errc::Busy);
+        expect_busy(case.session.send(prompt("y".repeat(256 * 1024), ""))).await;
     }
     case.release("acknowledge");
     case.idle().await;
-    let mut waiter = Box::pin(case.session.send(Prompt { text: "latest prompt".into(), by: "new author".into(), ..Default::default() }));
+    let mut waiter = Box::pin(case.session.send(prompt("latest prompt", "new author")));
     tokio::select! {
         result = &mut waiter => panic!("an anonymous agent_start cannot acknowledge the send: {result:?}"),
         () = case.sink.until("the actual turn", |dom| dom.iter().any(|n| n.kind == ElementKind::Turn && n.str_attr(attr::STATUS) == Some("running"))) => {}
     }
     assert!(case.sink.inner.with_dom(|dom| dom.iter().all(|n| n.text != "latest prompt")));
     drop(waiter);
-    let overlap = tokio::time::timeout(Duration::from_secs(1), case.session.send(Prompt { text: "overlap".into(), ..Default::default() })).await.unwrap().unwrap_err();
-    assert_eq!(overlap.code, Errc::Busy);
+    expect_busy(case.session.send(prompt("overlap", ""))).await;
     case.release("complete-turn");
     case.idle().await;
-    let mut waiter = Box::pin(case.session.send(Prompt { text: "after identified result".into(), by: "third author".into(), ..Default::default() }));
+    let mut waiter = Box::pin(case.session.send(prompt("after identified result", "third author")));
     tokio::select! {
         biased;
         result = &mut waiter => panic!("the late ACK settled a different request: {result:?}"),
@@ -1900,24 +1914,18 @@ await-file acknowledge-third
         finished_turns::<3>(dom);
     });
     let frames = case.fake.received();
-    let prompts: Vec<_> = frames.iter().filter(|f| f["type"] == "prompt").collect();
-    assert_eq!(prompts.len(), 3);
-    assert_eq!(prompts[1]["message"], "latest prompt");
+    let [_, latest, _] = prompts(&frames);
+    assert_eq!(latest["message"], "latest prompt");
 }
 
 #[tokio::test]
 async fn cancelled_prompt_rejected_after_unrelated_anonymous_start_is_not_journaled() {
-    let case = OmpCase::start(r#"< prompt rejected
-await-file start-unrelated
-> {"type":"agent_start"}
-> {"type":"message_update","messageId":"unrelated","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_start","contentIndex":0}}
-> {"type":"message_update","messageId":"unrelated","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"Unrelated work"}}
-await-file reject
-> {"type":"response","id":"{{rejected}}","command":"prompt","success":false,"error":"not accepted"}
-> {"type":"thinking_level_changed","thinkingLevel":"low"}
-await-file settle-unrelated
-> {"type":"session_settled"}
-"#, true).await;
+    let rejection = json!({"type":"response","id":"{{rejected}}","command":"prompt","success":false,"error":"not accepted"});
+    let script = String::from("< prompt rejected\nawait-file start-unrelated\n") + AGENT_START
+        + &assistant_text("unrelated", "Unrelated work")
+        + &gate_with_effort("reject", rejection, "low")
+        + "await-file settle-unrelated\n" + SETTLED;
+    let case = OmpCase::start(&script, true).await;
     case.detach(1, "rejected text", "rejected author", "rejected.txt").await;
 
     case.to_text("start-unrelated", "Unrelated work").await;
@@ -1929,61 +1937,36 @@ await-file settle-unrelated
 
     case.sink.inner.with_dom(|dom| {
         let [turn] = finished_turns(dom);
-        let rows: Vec<_> = dom.children_of_kind(turn.id, ElementKind::Message).collect();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].text, "Unrelated work");
-        assert_eq!(rows[0].str_attr(attr::ROLE), Some("assistant"));
+        messages(dom, turn.id, [("assistant", "Unrelated work")]);
         assert!(dom.iter().all(|n| !n.is_user_message() && n.str_attr(attr::BY) != Some("rejected author") && n.attr(attr::EDITOR_FILES).is_none()));
     });
 }
 
 #[tokio::test]
 async fn cancelled_prompt_result_targets_the_turn_after_unrelated_named_result() {
-    check_cancelled_prompt_result_target(UnrelatedResultTiming::SettlesTurn).await;
+    check_cancelled_prompt_result_target(OTHER_RESULT, "").await;
 }
 
 #[tokio::test]
 async fn cancelled_prompt_result_targets_the_next_turn_when_the_unrelated_turn_settles_first() {
-    check_cancelled_prompt_result_target(UnrelatedResultTiming::AfterSettlement).await;
+    check_cancelled_prompt_result_target(&format!("{SETTLED}{OTHER_RESULT}"), "").await;
 }
 
 #[tokio::test]
 async fn cancelled_prompt_result_targets_the_next_turn_when_the_unrelated_result_arrives_late() {
-    check_cancelled_prompt_result_target(UnrelatedResultTiming::AfterDetachedReply).await;
+    check_cancelled_prompt_result_target(SETTLED, OTHER_RESULT).await;
 }
 
-enum UnrelatedResultTiming {
-    SettlesTurn,
-    AfterSettlement,
-    AfterDetachedReply,
-}
-
-async fn check_cancelled_prompt_result_target(timing: UnrelatedResultTiming) {
-    let other_result = r#"> {"type":"prompt_result","id":"other-request","status":"completed","agentInvoked":true}
+const OTHER_RESULT: &str = r#"> {"type":"prompt_result","id":"other-request","status":"completed","agentInvoked":true}
 "#;
-    let mut script = String::from(r#"< prompt detached
-await-file start-turns
-> {"type":"agent_start"}
-> {"type":"message_update","messageId":"other","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_start","contentIndex":0}}
-> {"type":"message_update","messageId":"other","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"Unrelated reply"}}
-"#);
-    if !matches!(timing, UnrelatedResultTiming::SettlesTurn) {
-        script.push_str("> {\"type\":\"session_settled\"}\n");
-    }
-    if !matches!(timing, UnrelatedResultTiming::AfterDetachedReply) {
-        script.push_str(other_result);
-    }
-    script.push_str(r#"> {"type":"agent_start"}
-> {"type":"message_update","messageId":"actual","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_start","contentIndex":0}}
-> {"type":"message_update","messageId":"actual","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"Detached reply"}}
-await-file complete-detached
-"#);
-    if matches!(timing, UnrelatedResultTiming::AfterDetachedReply) {
-        script.push_str(other_result);
-    }
-    script.push_str(r#"> {"type":"prompt_result","id":"{{detached}}","status":"completed","agentInvoked":true}
+
+async fn check_cancelled_prompt_result_target(before_reply: &str, after_reply: &str) {
+    let script = String::from("< prompt detached\nawait-file start-turns\n") + AGENT_START
+        + &assistant_text("other", "Unrelated reply") + before_reply + AGENT_START
+        + &assistant_text("actual", "Detached reply") + "await-file complete-detached\n" + after_reply
+        + r#"> {"type":"prompt_result","id":"{{detached}}","status":"completed","agentInvoked":true}
 > {"type":"thinking_level_changed","thinkingLevel":"low"}
-"#);
+"#;
     let case = OmpCase::start(&script, true).await;
     let sent = case.detach(1, "detached text", "detached author", "detached.txt").await;
 
@@ -1993,13 +1976,15 @@ await-file complete-detached
 
     case.sink.inner.with_dom(|dom| {
         let [other, actual] = finished_turns(dom);
-        let mut rows = dom.children_of_kind(other.id, ElementKind::Message);
-        let reply = rows.next().unwrap();
-        assert_eq!((reply.str_attr(attr::ROLE), reply.text.as_str()), (Some("assistant"), "Unrelated reply"));
-        assert!(rows.next().is_none(), "the unrelated turn must not acquire the detached prompt");
+        messages(dom, other.id, [("assistant", "Unrelated reply")]);
         assert_exchange(dom, actual, &sent, "Detached reply");
     });
     case.finish().await;
+}
+
+async fn expect_busy(request: impl Future<Output = omgui_util_api::error::Result<()>>) {
+    let error = tokio::time::timeout(Duration::from_secs(1), request).await.expect("overlap should fail immediately").unwrap_err();
+    assert_eq!(error.code, Errc::Busy);
 }
 
 async fn detach_command<T: std::fmt::Debug>(fake: &FakeProcess, command: &str, count: usize, request: impl Future<Output = T>) {
@@ -2011,16 +1996,13 @@ async fn detach_command<T: std::fmt::Debug>(fake: &FakeProcess, command: &str, c
 
 #[tokio::test]
 async fn cancelled_slash_command_without_agent_invoked_ack_keeps_its_early_output() {
-    let case = OmpCase::start(r#"< prompt detached
-await-file emit-command-output
-> {"type":"command_output","text":"Early command output"}
-await-file acknowledge-command
-> {"type":"response","id":"{{detached}}","command":"prompt","success":true,"data":{}}
-> {"type":"thinking_level_changed","thinkingLevel":"low"}
-await-file complete-command
-> {"type":"prompt_result","id":"{{detached}}","status":"completed","agentInvoked":false}
-> {"type":"thinking_level_changed","thinkingLevel":"high"}
-"#, true).await;
+    let ack = json!({"type":"response","id":"{{detached}}","command":"prompt","success":true,"data":{}});
+    let done = json!({"type":"prompt_result","id":"{{detached}}","status":"completed","agentInvoked":false});
+    let script = String::from("< prompt detached\nawait-file emit-command-output\n")
+        + "> {\"type\":\"command_output\",\"text\":\"Early command output\"}\n"
+        + &gate_with_effort("acknowledge-command", ack, "low")
+        + &gate_with_effort("complete-command", done, "high");
+    let case = OmpCase::start(&script, true).await;
     let sent = case.detach(1, "/test", "command author", "notes.txt").await;
 
     case.to_text("emit-command-output", "Early command output").await;
@@ -2036,34 +2018,22 @@ await-file complete-command
 
 #[tokio::test]
 async fn cancelled_prompt_keeps_running_after_prior_turns_late_result() {
-    let case = OmpCase::start(r#"< prompt prior
-> {"type":"response","id":"{{prior}}","command":"prompt","success":true,"data":{"agentInvoked":true}}
-> {"type":"agent_start"}
-> {"type":"session_settled"}
-< prompt detached
-await-file start-detached
-> {"type":"agent_start"}
-> {"type":"message_update","messageId":"detached-reply","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_start","contentIndex":0}}
-> {"type":"message_update","messageId":"detached-reply","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"Detached reply"}}
-await-file complete-prior
-> {"type":"prompt_result","id":"{{prior}}","agentInvoked":true,"status":"completed"}
-> {"type":"thinking_level_changed","thinkingLevel":"low"}
-await-file complete-detached
-> {"type":"prompt_result","id":"{{detached}}","agentInvoked":true,"status":"completed"}
-> {"type":"thinking_level_changed","thinkingLevel":"high"}
-"#, true).await;
-    case.session.send(Prompt { text: "Prior prompt".into(), ..Default::default() }).await.unwrap();
-    case.sink.until("the prior turn to settle", |dom| dom.iter().any(|n| n.kind == ElementKind::Turn && n.str_attr(attr::STATUS) == Some("done"))).await;
+    let script = accepted_prompt() + SETTLED
+        + "< prompt detached\nawait-file start-detached\n" + AGENT_START
+        + &assistant_text("detached-reply", "Detached reply")
+        + &gate_with_effort("complete-prior", prompt_result("{{prompt}}", "completed"), "low")
+        + &gate_with_effort("complete-detached", prompt_result("{{detached}}", "completed"), "high");
+    let case = OmpCase::start(&script, true).await;
+    case.session.send(prompt("Prior prompt", "")).await.unwrap();
+    case.sink.until("the prior turn to settle", turn_done).await;
     case.idle().await;
 
     let sent = case.detach(2, "Detached prompt", "detached author", "detached.txt").await;
     let frames = case.fake.received();
-    let ids: Vec<_> = frames.iter().filter(|frame| frame["type"] == "prompt").map(|frame| frame["id"].as_str().unwrap()).collect();
-    assert_eq!(ids.len(), 2);
-    assert_ne!(ids[0], ids[1]);
+    let [prior, detached] = prompts::<2>(&frames).map(|frame| frame["id"].as_str().unwrap());
+    assert_ne!(prior, detached);
 
-    case.to_text("start-detached", "Detached reply").await;
-    let actual = case.sink.inner.with_dom(|dom| dom.iter().find(|n| n.text == "Detached reply").unwrap().parent);
+    let actual = case.to_text("start-detached", "Detached reply").await;
     case.to_effort("complete-prior", "low").await;
     assert_eq!(case.session.state(), SessionState::Running);
     case.sink.inner.with_dom(|dom| assert_eq!(dom.get(actual).unwrap().str_attr(attr::STATUS), Some("running")));
@@ -2090,70 +2060,51 @@ async fn cancelled_steer_keeps_its_echo_position_when_result_precedes_ack() {
 }
 
 async fn check_cancelled_steer_echo_position(ack_first: bool) {
-    let steer_ack = "> {\"type\":\"response\",\"id\":\"{{steer}}\",\"command\":\"prompt\",\"success\":true,\"data\":{\"agentInvoked\":true}}\n";
-    let steer_result = "> {\"type\":\"prompt_result\",\"id\":\"{{steer}}\",\"agentInvoked\":true,\"status\":\"completed\"}\n";
-    let mut script = String::from(r#"< prompt primary
-> {"type":"response","id":"{{primary}}","command":"prompt","success":true,"data":{"agentInvoked":true}}
-> {"type":"agent_start"}
-> {"type":"message_start","messageId":"primary-echo","message":{"role":"user","content":"Inspect the project"}}
-> {"type":"message_update","messageId":"before-steer","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_start","contentIndex":0}}
-> {"type":"message_update","messageId":"before-steer","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"Before steering"}}
-< prompt steer
-await-file echo-steer
-> {"type":"message_start","messageId":"steer-echo","message":{"role":"user","content":"Use the parser\n\n@parser.rs"}}
-> {"type":"message_update","messageId":"after-steer","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_start","contentIndex":0}}
-> {"type":"message_update","messageId":"after-steer","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"After steering"}}
-await-file complete-primary
-> {"type":"prompt_result","id":"{{primary}}","agentInvoked":true,"status":"completed"}
-> {"type":"thinking_level_changed","thinkingLevel":"low"}
-await-file settle-steer
-"#);
-    script.push_str(if ack_first { steer_ack } else { steer_result });
-    script.push_str(r#"> {"type":"thinking_level_changed","thinkingLevel":"medium"}
-< prompt following
-> {"type":"response","id":"{{following}}","command":"prompt","success":true,"data":{"agentInvoked":true}}
-> {"type":"agent_start"}
-> {"type":"message_update","messageId":"following-reply","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_start","contentIndex":0}}
-> {"type":"message_update","messageId":"following-reply","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"Next reply"}}
-await-file send-late-steer-frame
-"#);
-    script.push_str(if ack_first { steer_result } else { steer_ack });
-    script.push_str(r#"> {"type":"thinking_level_changed","thinkingLevel":"high"}
-await-file complete-following
-> {"type":"prompt_result","id":"{{following}}","agentInvoked":true,"status":"completed"}
-"#);
+    let ack = json!({"type":"response","id":"{{steer}}","command":"prompt","success":true,"data":{"agentInvoked":true}});
+    let done = prompt_result("{{steer}}", "completed");
+    let (first, late) = if ack_first { (ack, done) } else { (done, ack) };
+    let script = accepted_prompt()
+        + &format!("> {}\n", echo("primary-echo", "Inspect the project"))
+        + &assistant_text("before-steer", "Before steering")
+        + &format!("< prompt steer\nawait-file echo-steer\n> {}\n", echo("steer-echo", "Use the parser\n\n@parser.rs"))
+        + &assistant_text("after-steer", "After steering")
+        + &gate_with_effort("complete-primary", prompt_result("{{prompt}}", "completed"), "low")
+        + &gate_with_effort("settle-steer", first, "medium")
+        + &accepted_prompt()
+        + &assistant_text("following-reply", "Next reply")
+        + &gate_with_effort("send-late-steer-frame", late, "high")
+        + &format!("await-file complete-following\n> {}\n", prompt_result("{{prompt}}", "completed"));
     let case = OmpCase::start(&script, true).await;
-    case.session.send(Prompt { text: "Inspect the project".into(), ..Default::default() }).await.unwrap();
+    case.session.send(prompt("Inspect the project", "")).await.unwrap();
     case.sink.until("the reply before the steer", |dom| dom.iter().any(|n| n.text == "Before steering")).await;
 
     let editor_files = DraftAttachments { files: vec!["parser.rs".into()], ..Default::default() };
     let target = case.sink.inner.with_dom(|dom| dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap().id);
     detach_command(&case.fake, "prompt", 2, case.session.steer_with_delivery(target, Prompt {
-        text: "Use the parser".into(), by: "steering author".into(), editor_files: editor_files.clone(), ..Default::default()
+        editor_files: editor_files.clone(), ..prompt("Use the parser", "steering author")
     })).await;
     case.to_text("echo-steer", "After steering").await;
     case.to_effort("complete-primary", "low").await;
     case.to_effort("settle-steer", "medium").await;
     let primary = case.sink.inner.with_dom(|dom| {
         let [turn] = finished_turns(dom);
-        let rows: Vec<_> = dom.children_of_kind(turn.id, ElementKind::Message).collect();
-        assert_eq!(rows.iter().map(|n| (n.str_attr(attr::ROLE), n.text.as_str())).collect::<Vec<_>>(),
-            [(Some("user"), "Inspect the project"), (Some("assistant"), "Before steering"),
-             (Some("user"), "Use the parser"), (Some("assistant"), "After steering")]);
+        let rows = messages(dom, turn.id, [
+            ("user", "Inspect the project"), ("assistant", "Before steering"),
+            ("user", "Use the parser"), ("assistant", "After steering"),
+        ]);
         assert_eq!(rows[2].str_attr(attr::BY), Some("steering author"));
         assert_eq!(DraftAttachments::from_message(rows[2]).unwrap(), editor_files);
         turn.id
     });
     case.idle().await;
-    let stale = || case.session.steer_with_delivery(primary, Prompt { text: "Stale guidance".into(), ..Default::default() });
+    let stale = || case.session.steer_with_delivery(primary, prompt("Stale guidance", ""));
     assert_eq!(stale().await.unwrap_err().into_error().code, Errc::Busy);
 
-    case.session.send(Prompt { text: "Next prompt".into(), ..Default::default() }).await.unwrap();
+    case.session.send(prompt("Next prompt", "")).await.unwrap();
     case.sink.until("the reply in the next turn", |dom| dom.iter().any(|n| n.text == "Next reply")).await;
     assert_eq!(stale().await.unwrap_err().into_error().code, Errc::Busy);
     let frames = case.fake.received();
-    let prompts: Vec<_> = frames.iter().filter(|frame| frame["type"] == "prompt").collect();
-    let [first, steer, following] = prompts.as_slice() else { panic!("expected exactly three prompt requests") };
+    let [first, steer, following] = prompts(&frames);
     let [first_id, steer_id, following_id] = [first, steer, following].map(|frame| frame["id"].as_str().unwrap());
     assert!(first_id != steer_id && first_id != following_id && steer_id != following_id);
     assert_eq!(steer["streamingBehavior"], "steer");
@@ -2171,8 +2122,7 @@ await-file complete-following
     case.sink.inner.with_dom(|dom| {
         assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Turn).count(), 2);
         assert_eq!(dom.iter().filter(|n| n.is_user_message() && n.text == "Use the parser").map(|n| n.parent).collect::<Vec<_>>(), [primary]);
-        let rows: Vec<_> = dom.children_of_kind(following, ElementKind::Message).map(|n| (n.str_attr(attr::ROLE), n.text.as_str())).collect();
-        assert_eq!(rows, [(Some("user"), "Next prompt"), (Some("assistant"), "Next reply")]);
+        messages(dom, following, [("user", "Next prompt"), ("assistant", "Next reply")]);
         assert_eq!(dom.get(following).unwrap().str_attr(attr::STATUS), Some("done"));
     });
     case.session.shutdown().await.unwrap();
@@ -2189,30 +2139,22 @@ async fn cancelled_prompt_records_error_result_after_anonymous_settlement() {
 }
 
 async fn check_cancelled_prompt_result_after_settlement(wire_status: &str, journal_status: &str) {
-    let mut script = String::from(r#"< prompt detached
-await-file run-detached
-> {"type":"agent_start"}
-> {"type":"message_update","messageId":"partial","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_start","contentIndex":0}}
-> {"type":"message_update","messageId":"partial","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Partial reply"}}
-> {"type":"session_settled"}
-await-file send-result
-"#);
-    script.push_str(&format!("> {}\n", json!({"type": "prompt_result", "id": "{{detached}}", "agentInvoked": true, "status": wire_status})));
-    script.push_str("> {\"type\":\"thinking_level_changed\",\"thinkingLevel\":\"low\"}\n");
+    let start = message_update("partial", json!({"type":"text_start","contentIndex":0}));
+    let delta = message_update("partial", json!({"type":"text_delta","contentIndex":0,"delta":"Partial reply"}));
+    let script = format!("< prompt detached\nawait-file run-detached\n{AGENT_START}> {start}\n> {delta}\n{SETTLED}")
+        + &gate_with_effort("send-result", prompt_result("{{detached}}", wire_status), "low");
     let case = OmpCase::start(&script, true).await;
-    detach_command(&case.fake, "prompt", 1, case.session.send(Prompt { text: "Detached prompt".into(), ..Default::default() })).await;
+    detach_command(&case.fake, "prompt", 1, case.session.send(prompt("Detached prompt", ""))).await;
     case.release("run-detached");
-    case.sink.until("the anonymous settlement", |dom| dom.iter().any(|n| n.kind == ElementKind::Turn && n.str_attr(attr::STATUS) == Some("done"))).await;
+    case.sink.until("the anonymous settlement", turn_done).await;
     let settled = case.sink.inner.with_dom(|dom| dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap().id);
 
     case.to_effort("send-result", "low").await;
     case.sink.inner.with_dom(|dom| {
-        let turns: Vec<_> = dom.iter().filter(|n| n.kind == ElementKind::Turn).collect();
-        let [turn] = turns.as_slice() else { panic!("the named result must update the already settled turn") };
+        let [turn] = turns(dom);
         assert_eq!(turn.id, settled);
         assert_eq!(turn.str_attr(attr::STATUS), Some(journal_status));
-        let rows: Vec<_> = dom.children_of_kind(turn.id, ElementKind::Message).map(|n| (n.str_attr(attr::ROLE), n.text.as_str())).collect();
-        assert_eq!(rows, [(Some("user"), "Detached prompt"), (Some("assistant"), "Partial reply")]);
+        messages(dom, turn.id, [("user", "Detached prompt"), ("assistant", "Partial reply")]);
     });
     case.finish().await;
 }
@@ -2228,21 +2170,16 @@ async fn prompt_ack_places_the_message_in_the_settled_turn() {
 }
 
 async fn check_prompt_ack_places_the_message(settled_first: bool) {
-    let mut script = String::from(r#"< prompt accepted
-> {"type":"agent_start"}
-> {"type":"message_start","messageId":"echo","message":{"role":"user","content":"original"}}
-> {"type":"message_update","messageId":"answer","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_start","contentIndex":0}}
-> {"type":"message_update","messageId":"answer","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"answer before ACK"}}
-"#);
-    if settled_first {
-        script.push_str("> {\"type\":\"session_settled\"}\n");
-    }
-    script.push_str(r#"await-file acknowledge
+    let script = String::from("< prompt accepted\n") + AGENT_START
+        + &format!("> {}\n", echo("echo", "original"))
+        + &assistant_text("answer", "answer before ACK")
+        + if settled_first { SETTLED } else { "" }
+        + r#"await-file acknowledge
 > {"type":"response","id":"{{accepted}}","command":"prompt","success":true,"data":{"agentInvoked":true}}
 > {"type":"prompt_result","status":"completed","agentInvoked":true}
-"#);
+"#;
     let case = OmpCase::start(&script, true).await;
-    let mut waiter = Box::pin(case.session.send(Prompt { text: "original".into(), by: "owner".into(), ..Default::default() }));
+    let mut waiter = Box::pin(case.session.send(prompt("original", "owner")));
     tokio::select! {
         result = &mut waiter => panic!("anonymous events settled the send: {result:?}"),
         () = case.sink.until("assistant output before ACK", |dom| dom.iter().any(|n| n.text == "answer before ACK")) => {}
@@ -2253,9 +2190,8 @@ async fn check_prompt_ack_places_the_message(settled_first: bool) {
     case.idle().await;
     case.sink.inner.with_dom(|dom| {
         let turn = dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap();
-        let rows = dom.children_of_kind(turn.id, ElementKind::Message)
-            .map(|n| (n.str_attr(attr::ROLE), n.text.as_str(), n.str_attr(attr::BY))).collect::<Vec<_>>();
-        assert_eq!(rows, [(Some("user"), "original", Some("owner")), (Some("assistant"), "answer before ACK", None)]);
+        let rows = messages(dom, turn.id, [("user", "original"), ("assistant", "answer before ACK")]);
+        assert_eq!(rows.map(|n| n.str_attr(attr::BY)), [Some("owner"), None]);
         assert_eq!(turn.str_attr(attr::STATUS), Some("done"));
     });
     case.session.shutdown().await.unwrap();
@@ -2263,7 +2199,7 @@ async fn check_prompt_ack_places_the_message(settled_first: bool) {
 
 #[tokio::test]
 async fn live_voice_events_stay_ephemeral() {
-    let mut script = session_script(r#"{"sessionId":"audio","isStreaming":false}"#, true);
+    let mut script = ready_script(setup_script(), r#"{"sessionId":"audio","isStreaming":false}"#, true);
     script.push_str(&reply("live_start", r#"{"voice":"sol"}"#));
     script.push_str(r#"> {"type":"live_phase","phase":"listening"}
 > {"type":"live_levels","input":0.5,"output":0.25}
@@ -2321,16 +2257,14 @@ async fn closing_omp_persists_unfinished_work_without_overwriting_completed_work
     }
 
     for child_exits in [false, true] {
-        let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false);
-        script.push_str(&reply("prompt", r#"{"agentInvoked":true}"#));
-        script.push_str("> {\"type\":\"agent_start\"}\n");
+        let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#);
+        script.push_str(&accepted_prompt());
         for id in ["alpha", "beta"] {
             script.push_str(&format!("> {}\n", lifecycle(id, "started", &[])));
         }
         script.push_str(&format!("> {}\n", progress(0, "alpha", "running", &[], &[("currentTool", json!("read"))])));
         script.push_str("> {\"type\":\"prompt_result\",\"status\":\"completed\",\"agentInvoked\":true}\n");
-        script.push_str(&reply("prompt", r#"{"agentInvoked":true}"#));
-        script.push_str("> {\"type\":\"agent_start\"}\n");
+        script.push_str(&accepted_prompt());
         script.push_str("> {\"type\":\"tool_execution_start\",\"toolCallId\":\"shell\",\"toolName\":\"bash\",\"args\":{\"command\":\"pwd\"}}\n");
         script.push_str(&format!("> {}\n", lifecycle("beta", "completed", &[])));
         script.push_str("< get_session_stats\nexit 7\n");
@@ -2341,7 +2275,7 @@ async fn closing_omp_persists_unfinished_work_without_overwriting_completed_work
         let live = library.create("app").unwrap();
         let config = SessionConfig { session_id: "app".into(), cwd: dir.path().to_owned(), named: true, ..Default::default() };
         let session = adapter(dir.path(), &fake).start(config, live.writer.clone()).await.unwrap();
-        let send = |text: &str| session.send(Prompt { text: text.to_owned(), ..Default::default() });
+        let send = |text: &str| session.send(prompt(text, ""));
         send("completed turn").await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), session.wait_idle()).await.unwrap().unwrap();
         send("incomplete turn").await.unwrap();
@@ -2408,8 +2342,7 @@ await-file finish-bash
         assert_eq!(row.int_attr(attr::ENDED).is_some(), expected != "running");
     });
     status("running", "running");
-    let overlap = tokio::time::timeout(Duration::from_secs(1), case.session.shell("overlap".into(), false)).await.unwrap().unwrap_err();
-    assert_eq!(overlap.code, Errc::Busy);
+    expect_busy(case.session.shell("overlap".into(), false)).await;
     detach_command(&case.fake, "abort_bash", 1, case.session.interrupt()).await;
     for _ in 0..3 {
         tokio::time::timeout(Duration::from_secs(1), case.session.interrupt()).await.unwrap().unwrap();
@@ -2442,25 +2375,21 @@ await-file finish-bash
 > {"type":"response","id":"{{running}}","command":"bash","success":true,"data":{"output":"partial output","cancelled":true}}
 "#, false).await;
 
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(case.session.shell("running".into(), false), async {
-            wait_for_omp_command(&case.fake, "bash", 1).await;
-            detach_command(&case.fake, "abort_bash", 1, case.session.interrupt()).await;
-            case.session.interrupt().await.unwrap();
-            case.release("reject-abort");
+    tokio::time::timeout(Duration::from_secs(5), case.shell_while("running", 1, async {
+        detach_command(&case.fake, "abort_bash", 1, case.session.interrupt()).await;
+        case.session.interrupt().await.unwrap();
+        case.release("reject-abort");
 
-            loop {
-                case.session.interrupt().await.unwrap();
-                if received_count(&case.fake, "abort_bash") == 2 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        loop {
             case.session.interrupt().await.unwrap();
-            case.release("finish-bash");
-        })
-    }).await.expect("the rejected abort should be retried and the shell should finish");
-    result.unwrap();
+            if received_count(&case.fake, "abort_bash") == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        case.session.interrupt().await.unwrap();
+        case.release("finish-bash");
+    })).await.expect("the rejected abort should be retried and the shell should finish");
     case.session.shutdown().await.unwrap();
     check_shell(&case.sink, &[("running", "cancelled", "partial output")]);
     assert_eq!(received_count(&case.fake, "abort_bash"), 2);
@@ -2482,24 +2411,15 @@ await-file finish-bash
 
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut stale = Box::pin(case.session.interrupt());
-        let (first, ()) = tokio::join!(case.session.shell("first".into(), false), async {
-            wait_for_omp_command(&case.fake, "bash", 1).await;
-            tokio::select! {
-                result = &mut stale => panic!("the old abort answered before the newer shell started: {result:?}"),
-                () = wait_for_omp_command(&case.fake, "abort_bash", 1) => {}
-            }
-        });
-        first.unwrap();
+        case.shell_while("first", 1, detach_command(&case.fake, "abort_bash", 1, &mut stale)).await;
 
-        let (second, ()) = tokio::join!(case.session.shell("second".into(), false), async {
-            wait_for_omp_command(&case.fake, "bash", 2).await;
+        case.shell_while("second", 2, async {
             case.session.interrupt().await.unwrap();
             case.release("reject-stale-abort");
             assert_eq!((&mut stale).await.unwrap_err().code, Errc::Rejected);
             case.session.interrupt().await.unwrap();
             case.release("finish-bash");
-        });
-        second.unwrap();
+        }).await;
         case.session.interrupt().await.unwrap();
     }).await.expect("a stale rejection should not block or repeat the newer abort");
     case.session.shutdown().await.unwrap();
@@ -2509,13 +2429,12 @@ await-file finish-bash
 
 #[tokio::test]
 async fn interrupt_closes_a_turn_that_omp_already_settled() {
-    let mut script = session_script(r#"{"sessionId":"native-2","isStreaming":false}"#, false);
-    script.push_str(&reply("prompt", r#"{"agentInvoked":true}"#));
-    script.push_str("> {\"type\":\"agent_start\"}\n");
+    let idle = r#"{"sessionId":"native-2","isStreaming":false}"#;
+    let mut script = session_script(idle) + &accepted_prompt();
     script.push_str(&reply("abort_and_restore_queue", r#"{"steering":[],"followUp":[]}"#));
-    script.push_str(&reply("get_state", r#"{"sessionId":"native-2","isStreaming":false}"#));
+    script.push_str(&reply("get_state", idle));
     let (_dir, _fake, sink, session) = start_script::<WatchSink>(&script, "app-2", Default::default()).await;
-    session.send(Prompt { text: "go".into(), by: "owner".into(), ..Default::default() }).await.unwrap();
+    session.send(prompt("go", "owner")).await.unwrap();
     sink.until("the turn opens", |dom| dom.iter().any(|node| node.kind == ElementKind::Turn && node.is_open_turn())).await;
     session.interrupt().await.unwrap();
     let dom = sink.inner.dom();
@@ -2527,7 +2446,7 @@ async fn interrupt_closes_a_turn_that_omp_already_settled() {
 
 #[tokio::test]
 async fn subagent_transcripts_and_messages_use_the_parent_rpc() {
-    let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false);
+    let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#);
     let header = json!({"type":"session","version":3,"id":"child"});
     let message = json!({"type":"message","id":"5de0cb6e","parentId":null,"timestamp":"2026-11-26T04:18:15.732Z","message":{"role":"user","content":[{"type":"text","text":"PINEAPPLE-307"}]}});
     let second = json!({"type":"message","id":"second","parentId":"5de0cb6e","message":{"role":"user","content":[{"type":"text","text":"SECOND"}]}});
@@ -2563,18 +2482,26 @@ async fn subagent_transcripts_and_messages_use_the_parent_rpc() {
     assert_eq!((&steer["subagentId"], &steer["message"]), (&json!("alpha"), &json!("hello")));
 }
 
-async fn next_event(rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionEvent>) -> SessionEvent {
+type Events = tokio::sync::mpsc::UnboundedReceiver<SessionEvent>;
+
+async fn start_events(id: &str, events: &str) -> (tempfile::TempDir, FakeProcess, Arc<MemorySink>, Box<dyn HarnessSession>, Events) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let settings = SessionConfig { session_events: Some(tx), ..Default::default() };
+    let state = json!({"sessionId":format!("native-{id}"),"isStreaming":false});
+    let script = session_script(&state.to_string()) + events;
+    let (dir, fake, sink, session) = start_script(&script, &format!("app-{id}"), settings).await;
+    (dir, fake, sink, session, rx)
+}
+
+async fn next_event(rx: &mut Events) -> SessionEvent {
     tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.unwrap().unwrap()
 }
 
 #[tokio::test]
 async fn queued_messages_stream_to_the_host_and_can_be_promoted_against_a_fake_omp() {
-    let mut script = session_script(r#"{"sessionId":"native-q","isStreaming":false}"#, false);
-    script.push_str("> {\"type\":\"queue_update\",\"steering\":[\"steer\"],\"followUp\":[\"next\"]}\n");
-    script.push_str(&reply("promote_queued_message", r#"{"promoted":true}"#));
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let settings = SessionConfig { session_events: Some(tx), ..Default::default() };
-    let (_dir, fake, _sink, session) = start_script::<MemorySink>(&script, "app-q", settings).await;
+    let script = String::from("> {\"type\":\"queue_update\",\"steering\":[\"steer\"],\"followUp\":[\"next\"]}\n")
+        + &reply("promote_queued_message", r#"{"promoted":true}"#);
+    let (_dir, fake, _sink, session, mut rx) = start_events("q", &script).await;
     assert_eq!(next_event(&mut rx).await, SessionEvent::QueueUpdate { steering: vec!["steer".into()], follow_up: vec!["next".into()] });
     assert!(session.promote_queued("next".into()).await.unwrap());
     session.shutdown().await.unwrap();
@@ -2584,17 +2511,13 @@ async fn queued_messages_stream_to_the_host_and_can_be_promoted_against_a_fake_o
 
 #[tokio::test]
 async fn dictation_frames_reach_the_host_and_stop_returns_the_text() {
-    let mut script = session_script(r#"{"sessionId":"native-d","isStreaming":false}"#, false);
-    script.push_str("< dictation_start ds\n");
-    script.push_str("> {\"type\":\"dictation_state\",\"captureId\":\"cap-1\",\"state\":\"starting\"}\n");
-    script.push_str("> {\"type\":\"dictation_transcript\",\"captureId\":\"cap-1\",\"text\":\"hello there\"}\n");
-    script.push_str("> {\"type\":\"dictation_end\",\"captureId\":\"cap-1\",\"text\":\"hello there\"}\n");
-    script.push_str("> {\"type\":\"response\",\"id\":\"{{ds}}\",\"command\":\"dictation_start\",\"success\":true,\"data\":{}}\n");
-    script.push_str("< dictation_stop stop\n");
-    script.push_str("> {\"type\":\"response\",\"id\":\"{{stop}}\",\"command\":\"dictation_stop\",\"success\":true,\"data\":{\"text\":\"hello there\"}}\n");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let settings = SessionConfig { session_events: Some(tx), ..Default::default() };
-    let (_dir, fake, _sink, session) = start_script::<MemorySink>(&script, "app-d", settings).await;
+    let script = String::from(r#"< dictation_start ds
+> {"type":"dictation_state","captureId":"cap-1","state":"starting"}
+> {"type":"dictation_transcript","captureId":"cap-1","text":"hello there"}
+> {"type":"dictation_end","captureId":"cap-1","text":"hello there"}
+> {"type":"response","id":"{{ds}}","command":"dictation_start","success":true,"data":{}}
+"#) + &reply("dictation_stop", r#"{"text":"hello there"}"#);
+    let (_dir, fake, _sink, session, mut rx) = start_events("d", &script).await;
     session.dictation_start("cap-1".into()).await.unwrap();
     assert_eq!(next_event(&mut rx).await, SessionEvent::DictationState { capture_id: "cap-1".into(), state: "starting".into() });
     assert_eq!(next_event(&mut rx).await, SessionEvent::DictationTranscript { capture_id: "cap-1".into(), text: "hello there".into() });
@@ -2610,16 +2533,13 @@ async fn dictation_frames_reach_the_host_and_stop_returns_the_text() {
 async fn side_questions_stream_records_and_deltas_against_a_fake_omp() {
     let started = r#"{"id":"r1","leafId":null,"question":"why","answer":"","status":"running","updatedAt":1}"#;
     let done = r#"{"id":"r1","leafId":null,"question":"why","answer":"Two ","status":"complete","updatedAt":3}"#;
-    let mut script = session_script(r#"{"sessionId":"native-btw","isStreaming":false}"#, false);
-    script.push_str("< btw btw\n");
+    let mut script = String::from("< btw btw\n");
     script.push_str(&format!("> {{\"type\":\"btw_record\",\"record\":{started}}}\n"));
     script.push_str(&format!("> {{\"type\":\"response\",\"id\":\"{{{{btw}}}}\",\"command\":\"btw\",\"success\":true,\"data\":{{\"record\":{started}}}}}\n"));
     script.push_str("> {\"type\":\"btw_delta\",\"recordId\":\"r1\",\"delta\":\"Two \"}\n");
     script.push_str(&format!("> {{\"type\":\"btw_record\",\"record\":{done}}}\n"));
     script.push_str("> {\"type\":\"notice\",\"level\":\"error\",\"source\":\"btw-history\",\"message\":\"side question answer was lost\"}\n");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let settings = SessionConfig { session_events: Some(tx), ..Default::default() };
-    let (_dir, fake, sink, session) = start_script::<MemorySink>(&script, "app-btw", settings).await;
+    let (_dir, fake, sink, session, mut rx) = start_events("btw", &script).await;
     let asked = session.btw("why".into(), None).await.unwrap();
     assert_eq!(asked, BtwRecord { id: "r1".into(), question: "why".into(), status: "running".into(), updated_at: 1.0, ..BtwRecord::default() });
     assert_eq!(next_event(&mut rx).await, SessionEvent::BtwRecord(asked.clone()));
@@ -2645,8 +2565,8 @@ async fn the_validator_runs_omp_in_a_temporary_agent_dir_and_reports_refusals() 
 
 #[tokio::test]
 async fn a_launch_missing_some_built_in_tools_retries_with_the_rest_and_never_prompts() {
-    let state = r#"{"sessionId":"native-1","isStreaming":false}"#;
-    let script = format!("stderr Built-in tool wait is unavailable in this session: wait, todo.\nexit 3\n{}", session_script(state, false));
+    let state = NATIVE;
+    let script = format!("stderr Built-in tool wait is unavailable in this session: wait, todo.\nexit 3\n{}", session_script(state));
     let (dir, fake) = FakeProcess::temporary(&script).unwrap();
     let config = SessionConfig { session_id: "app-retry".into(), cwd: dir.path().to_owned(), disabled_tools: vec!["web_search".into()], ..Default::default() };
     let error = adapter(dir.path(), &fake).start(config, Arc::new(WatchSink::default())).await.err().unwrap();
@@ -2843,17 +2763,16 @@ fn run_details_retry_backoff_and_failure_are_reported_then_cleared() {
 
 #[test]
 fn run_details_terminal_lifecycles_close_the_card_and_clear_transient_activity() {
-    let start = || vec![
-        lifecycle("sub-a", "started", &[]),
-        progress(0, "sub-a", "running", &[], &[
-            ("currentTool", json!("grep")),
-            ("tokens", json!(500)),
-            ("retryState", json!({"attempt": 1, "maxAttempts": 2, "delayMs": 500, "errorMessage": "429"})),
-        ]),
-    ];
     for (end, expected) in [("completed", "done"), ("failed", "error"), ("aborted", "cancelled")] {
-        let mut frames = start();
-        frames.push(lifecycle("sub-a", end, &[]));
+        let mut frames = vec![
+            lifecycle("sub-a", "started", &[]),
+            progress(0, "sub-a", "running", &[], &[
+                ("currentTool", json!("grep")),
+                ("tokens", json!(500)),
+                ("retryState", json!({"attempt": 1, "maxAttempts": 2, "delayMs": 500, "errorMessage": "429"})),
+            ]),
+            lifecycle("sub-a", end, &[]),
+        ];
         let dom = project(&frames);
         let (node, d) = details(&dom, "sub-a");
         assert_eq!(node.str_attr(attr::STATUS), Some(expected), "{end}");
@@ -2981,7 +2900,7 @@ fn run_details_matched_final_result_enriches_a_terminated_run_without_changing_l
         "progress": [],
         }
     }});
-    mapper.apply(Input::Frame(Incoming::from_json(result)), &DomWriter::new(&sink)).unwrap();
+    feed(&mut mapper, &sink, [result]);
     let dom = sink.dom();
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 1, "enrichment reuses the card");
     let (node, d) = details(&dom, "sub-a");
