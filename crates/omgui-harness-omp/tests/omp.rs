@@ -1,3 +1,5 @@
+mod support;
+use support::{adapter_for, failure, fake_adapter, ready_script, session_script, setup_script};
 use omgui_journal::editor_files::MessageAttachments;
 use omgui_journal::agent_run::{Activity, RunDetails};
 use omgui_base_api::delegation::AccessLevel;
@@ -14,7 +16,7 @@ use omgui_harness_omp::history::{delete_project_session, project_history, projec
 use omgui_harness_omp::mapper::{Input, Mapper};
 use omgui_harness_omp::rpc::{Incoming, RpcClient, SpawnOptions};
 use omgui_harness_omp::{MEMORY_OFF, OmpAdapter, OmpAdapterConfig, OmpNative, OneShot};
-use omgui_harness::testing::{FakeProcess, WatchSink, pending, poll_until, refused, assert_startup_error, startup_failures, vote, handshake_v2, reply, round_trip, turn_done};
+use omgui_harness::testing::{FakeProcess, WatchSink, pending, poll_until, refused, assert_startup_error, startup_failures, vote, reply, round_trip, turn_done};
 use omgui_util_api::error::Errc;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -63,6 +65,14 @@ fn job<'a>(dom: &'a Dom, id: &str) -> &'a Node {
 fn details<'a>(dom: &'a Dom, id: &str) -> (&'a Node, RunDetails) {
     let node = job(dom, id);
     (node, RunDetails::from_job(node).expect("run details snapshot"))
+}
+
+#[track_caller]
+fn assert_private(node: &Node, excluded: &[&str]) {
+    let raw = node.str_attr(attr::RUN_DETAILS).unwrap();
+    for &needle in excluded {
+        assert!(!raw.contains(needle), "{needle} must not appear in the run details snapshot");
+    }
 }
 
 fn only_usage(dom: &Dom, parent: NodeId) -> &Node {
@@ -325,6 +335,11 @@ fn export_native(dom: &Dom, path: &Path) -> String {
     std::fs::read_to_string(path).unwrap()
 }
 
+fn exported_answer(raw: &str) -> Value {
+    let entries: Vec<Value> = raw.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    entries.into_iter().find(|entry| entry["message"]["role"] == "assistant").unwrap()["message"].take()
+}
+
 #[track_caller]
 fn check_models(sink: &MemorySink, selected: &str, answer: &str, observed: &str) {
     sink.with_dom(|dom| {
@@ -435,9 +450,7 @@ fn omp_narration_is_visible_in_place_but_replays_as_signed_thinking() {
     check(&reopened);
     let path = dir.path().join("live.jsonl");
     let raw = export_native(&reopened, &path);
-    let answer = raw.lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .find(|entry| entry["message"]["role"] == "assistant").unwrap();
-    assert_eq!(answer["message"]["content"][1], json!({"type":"thinking","thinking":"Wave 3 is done.",
+    assert_eq!(exported_answer(&raw)["content"][1], json!({"type":"thinking","thinking":"Wave 3 is done.",
         "narration":true,"thinkingSignature":"signed-update"}));
     let imported = import_native(&path);
     imported.with_dom(check);
@@ -478,13 +491,11 @@ fn omp_exported_live_history_keeps_the_response_and_resume_models() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("live.jsonl");
-    let exported = export_native(&dom, &path);
-    let entries: Vec<Value> = exported.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    let assistant = entries.iter().find(|entry| entry["message"]["role"] == "assistant").unwrap();
-    assert_eq!(assistant["message"]["api"], "openai-completions");
-    assert_eq!(assistant["message"]["provider"], "original");
-    assert_eq!(assistant["message"]["model"], "route/model");
-    assert_eq!(assistant["message"]["usage"]["input"], 12);
+    let answer = exported_answer(&export_native(&dom, &path));
+    assert_eq!(answer["api"], "openai-completions");
+    assert_eq!(answer["provider"], "original");
+    assert_eq!(answer["model"], "route/model");
+    assert_eq!(answer["usage"]["input"], 12);
 
     check_models(&import_native(&path), "selected/next-model", "Four.", "original/route/model");
 }
@@ -540,9 +551,10 @@ fn check_omp_selector_switch(role: &str, initial: &str, selection: &str) {
 
     std::fs::write(&path, &native).unwrap();
     let imported = import_native(&path);
-    let (root, initial_model) = imported.with_dom(|dom| {
+    let root = imported.with_dom(|dom| {
         let root = dom.root().unwrap();
-        (root.id, root.str_attr(attr::MODEL).unwrap().to_owned())
+        assert_eq!(root.str_attr(attr::MODEL), Some(initial), "{role}");
+        root.id
     });
     assert_eq!(export(&imported), native, "an untouched export must preserve the active branch and native selection");
 
@@ -553,7 +565,6 @@ fn check_omp_selector_switch(role: &str, initial: &str, selection: &str) {
     assert_eq!(change["type"], "model_change");
     assert_eq!(change["parentId"], "leaf");
     assert_eq!(change["model"], selection);
-    assert_eq!(initial_model, initial);
     let restored = import_native(&path);
     check_models(&restored, selection, "Earlier response", "fixture/a");
     assert_eq!(export(&restored), switched, "the appended selection must round-trip without further changes");
@@ -631,37 +642,11 @@ async fn an_existing_summarizer_follows_omp_activation_and_fallback() {
     assert_eq!(ask().await.unwrap(), "configured");
 }
 
-fn failure(command: &str, error: &str) -> String {
-    format!("< {command} {command}\n> {{\"type\":\"response\",\"id\":\"{{{{{command}}}}}\",\"command\":\"{command}\",\"success\":false,\"error\":\"{error}\"}}\n")
-}
-
-fn setup_script() -> String {
-    let mut script = handshake_v2();
-    for command in ["set_event_filter", "set_subagent_subscription", "set_ask_dialog"] {
-        script.push_str(&reply(command, "{}"));
-    }
-    script
-}
-
-fn session_script(state: &str) -> String {
-    ready_script(setup_script(), state, false)
-}
-
-fn ready_script(mut script: String, state: &str, audio: bool) -> String {
-    script.push_str(&reply("get_state", state));
-    let stop = if audio { reply("live_stop", "null") } else { failure("live_stop", "Unknown command: live_stop") };
-    script + &stop
-}
-
-fn adapter(fake: &FakeProcess) -> OmpAdapter {
-    OmpAdapter::new(OmpAdapterConfig { executable: fake.executable().to_owned(), ..OmpAdapterConfig::new("owner", fake.dir().join("state")) })
-}
-
 async fn start_script<S: PatchSink + Default + 'static>(script: &str, id: &str, settings: SessionConfig) -> OmpCase<S> {
     let fake = FakeProcess::scripted(script);
     let sink = Arc::<S>::default();
     let config = SessionConfig { session_id: id.into(), cwd: fake.dir().to_owned(), ..settings };
-    let session = adapter(&fake).start(config, sink.clone()).await.unwrap();
+    let session = adapter_for(&fake, "owner").start(config, sink.clone()).await.unwrap();
     OmpCase { session, sink, fake }
 }
 
@@ -682,18 +667,8 @@ const DELEGATION_HELP: &str = r#"
 "#;
 
 #[cfg(unix)]
-const SANDBOX_HELP: &str = r#"
-  --no-tools    Allow only the built-in tools named in --tools; load no MCP,
-                LSP, extensions, custom tools or memory
-  --no-extensions    Disable extension discovery
-  --no-lsp    Disable language servers
-  --no-skills    Disable skills
-  --no-prewalk    Disable prewalk
-  --no-rules    Disable rules
-  --no-context-files    Disable context files
-  --no-title    Disable session titles
-  --approval-mode=<value>    Override tools.approvalMode for this session (always-ask|always-ask-cached|write|yolo)
-"#;
+#[path = "support/isolation.rs"]
+mod isolation;
 
 fn fixture_tool(name: &str, description: &str, run: impl Fn(Value) -> &'static str + Send + Sync + 'static) -> ToolSpec {
     let run = Arc::new(run);
@@ -791,11 +766,8 @@ async fn goal_continuation_defaults_to_rpc_without_overriding_explicit_omp_confi
 }
 
 fn delegated_fake(script: &str, help: &str) -> (OmpAdapter, FakeProcess) {
-    let fake = FakeProcess::scripted(script);
+    let (mut adapter, fake) = fake_adapter(script, help, "owner", "19.4.1");
     native_policy(fake.dir(), "yolo", json!({}), json!([]));
-    std::fs::write(fake.dir().join("help"), help).unwrap();
-    std::fs::write(fake.dir().join("version"), "19.4.1\n").unwrap();
-    let mut adapter = adapter(&fake);
     adapter.config.approval_mode = Some("yolo".into());
     (adapter, fake)
 }
@@ -881,40 +853,34 @@ async fn delegated_omp_requires_verified_tool_isolation_and_approval_support() {
 
 #[tokio::test]
 async fn delegated_omp_can_fall_back_to_a_verified_no_native_tools_session() {
-    read_only_roster(&unpinned_help(), EMPTY_ROSTER, &[], Roster::Fallback).await;
+    let (adapter, fake) = delegated_fake(&session_script(EMPTY_ROSTER), &unpinned_help());
+    let config = delegated_config(fake.dir(), AccessLevel::ReadOnly);
+    assert!(adapter.availability().await.is_ready());
+    assert!(adapter.delegation_access().contains(&AccessLevel::ReadOnly));
+    let args = launch_args(&adapter, config, &fake).await;
+    assert!(args.iter().any(|arg| arg == "--no-tools"));
+    assert!(!args.iter().any(|arg| arg.starts_with("--tools=")), "{args:?}");
 }
 
 fn unpinned_help() -> String {
     DELEGATION_HELP.replace("Allow only the built-in tools named in --tools;", "Disable all built-in tools;")
 }
 
-enum Roster<'a> { Fallback, Allowed(Option<&'a str>), Refused(Errc, &'a str) }
-
-async fn read_only_roster(help: &str, state: &str, disabled: &[&str], expected: Roster<'_>) {
+async fn read_only_roster(help: &str, state: &str, disabled: &[&str], expected: Result<Option<&str>, (Errc, &str)>) {
     let (adapter, fake) = delegated_fake(&session_script(state), help);
     let config = SessionConfig {
         disabled_tools: disabled.iter().map(|name| (*name).to_owned()).collect(),
         ..delegated_config(fake.dir(), AccessLevel::ReadOnly)
     };
-    let pinned = match expected {
-        Roster::Refused(code, needle) => {
+    match expected {
+        Err((code, needle)) => {
             refused(&adapter, config, code, &[needle]).await;
-            return;
         }
-        Roster::Allowed(pinned) => pinned,
-        Roster::Fallback => {
-            assert!(adapter.availability().await.is_ready());
-            assert!(adapter.delegation_access().contains(&AccessLevel::ReadOnly));
-            None
+        Ok(pinned) => {
+            let args = launch_args(&adapter, config, &fake).await;
+            let tools = args.iter().filter(|arg| arg.starts_with("--tools=")).map(String::as_str);
+            assert!(tools.eq(pinned), "expected {pinned:?} for {state}: {args:?}");
         }
-    };
-    let args = launch_args(&adapter, config, &fake).await;
-    if matches!(expected, Roster::Fallback) {
-        assert!(args.iter().any(|arg| arg == "--no-tools"));
-    }
-    match pinned {
-        Some(flag) => assert!(args.iter().any(|arg| arg == flag), "{args:?}"),
-        None => assert!(!args.iter().any(|arg| arg.starts_with("--tools=")), "{args:?}"),
     }
 }
 
@@ -923,18 +889,18 @@ const BASH_ROSTER: &str = r#"{"sessionId":"native-1","isStreaming":false,"dumpTo
 #[tokio::test]
 async fn delegated_omp_read_only_verifies_its_active_tool_roster() {
     let filtered = r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"glob"},{"name":"find"}]}"#;
-    read_only_roster(DELEGATION_HELP, NATIVE, &[], Roster::Refused(Errc::Unsupported, "read-only")).await;
-    read_only_roster(DELEGATION_HELP, BASH_ROSTER, &[], Roster::Refused(Errc::PermissionDenied, "bash")).await;
-    read_only_roster(DELEGATION_HELP, READ_ROSTER, &["grep"], Roster::Refused(Errc::PermissionDenied, "grep")).await;
-    read_only_roster(DELEGATION_HELP, filtered, &["grep"], Roster::Allowed(Some("--tools=read,glob,find"))).await;
+    read_only_roster(DELEGATION_HELP, NATIVE, &[], Err((Errc::Unsupported, "read-only"))).await;
+    read_only_roster(DELEGATION_HELP, BASH_ROSTER, &[], Err((Errc::PermissionDenied, "bash"))).await;
+    read_only_roster(DELEGATION_HELP, READ_ROSTER, &["grep"], Err((Errc::PermissionDenied, "grep"))).await;
+    read_only_roster(DELEGATION_HELP, filtered, &["grep"], Ok(Some("--tools=read,glob,find"))).await;
 }
 
 #[tokio::test]
 async fn delegated_omp_read_only_accepts_read_tools_it_could_not_pin() {
     let help = unpinned_help();
     let state = r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"grep"}]}"#;
-    read_only_roster(&help, state, &[], Roster::Allowed(None)).await;
-    read_only_roster(&help, BASH_ROSTER, &[], Roster::Refused(Errc::PermissionDenied, "`bash`")).await;
+    read_only_roster(&help, state, &[], Ok(None)).await;
+    read_only_roster(&help, BASH_ROSTER, &[], Err((Errc::PermissionDenied, "`bash`"))).await;
 }
 
 #[cfg(unix)]
@@ -944,15 +910,13 @@ async fn sandbox_only_omp_launch_offers_only_the_explicit_host_tools() {
         {"name": "sandbox_bash"}, {"name": "sandbox_read"}, {"name": "sandbox_write"}, {"name": "sandbox_list"},
     ]);
     let state = json!({"sessionId": "native-1", "isStreaming": false, "dumpTools": dumped}).to_string();
-    let (adapter, fake) = delegated_fake(&sandbox_script(&state), SANDBOX_HELP);
+    let (adapter, fake) = delegated_fake(&sandbox_script(&state), isolation::HELP);
     assert!(adapter.capabilities().sandbox_only, "OMP implements the sandbox-only launch");
     let session = adapter.start(sandbox_config(fake.dir()), Arc::new(WatchSink::default())).await.unwrap();
     let args = fake.args();
-    for flag in ["--no-tools", "--no-extensions", "--no-lsp", "--no-skills", "--no-prewalk", "--no-rules", "--no-context-files", "--no-title"] {
-        assert!(args.iter().any(|arg| arg == flag), "missing {flag}: {args:?}");
-    }
-    assert!(!args.iter().any(|arg| arg.starts_with("--tools=")), "a worker gets no built-in tools: {args:?}");
-    assert!(args.windows(2).any(|pair| pair[0] == "--approval-mode" && pair[1] == "always-ask"), "the parent's yolo must not carry over: {args:?}");
+    isolation::assert_isolated(&args, None, &[
+        "--no-tools", "--no-extensions", "--no-lsp", "--no-skills", "--no-prewalk", "--no-rules", "--no-context-files", "--no-title",
+    ]);
     let overlay = config_overlay(&args);
     assert_eq!((overlay["extensions"].clone(), overlay["mcp"]["enableProjectConfig"].clone()), (json!([]), json!(false)), "{overlay}");
     let approvals = overlay["tools"]["approval"].as_object().unwrap();
@@ -978,7 +942,7 @@ async fn sandbox_only_omp_launch_refuses_an_unverifiable_or_wider_tool_roster() 
         (json!({"sessionId": "native-1", "isStreaming": false}), Errc::Unsupported, "active tools"),
         (json!({"sessionId": "native-1", "isStreaming": false, "dumpTools": [{"name": "sandbox_read"}, {"name": "bash"}]}), Errc::PermissionDenied, "bash"),
     ] {
-        let (adapter, fake) = delegated_fake(&sandbox_script(&state.to_string()), SANDBOX_HELP);
+        let (adapter, fake) = delegated_fake(&sandbox_script(&state.to_string()), isolation::HELP);
         refused(&adapter, sandbox_config(fake.dir()), code, &[needle]).await;
         assert!(!fake.args().is_empty(), "the roster is checked on the running session");
     }
@@ -999,12 +963,9 @@ fn plugin_help() -> String {
 }
 
 fn probe_fixture(help: &str) -> (FakeProcess, OmpAdapter, impl Fn() -> u64 + use<>) {
-    let fake = FakeProcess::scripted("exit 88\n");
-    std::fs::write(fake.dir().join("version"), "19.5.0\n").unwrap();
-    std::fs::write(fake.dir().join("help"), help).unwrap();
+    let (adapter, fake) = fake_adapter("exit 88\n", help, "owner", "19.5.0");
     let count = fake.dir().join("help-count");
     std::fs::write(&count, "").unwrap();
-    let adapter = adapter(&fake);
     (fake, adapter, move || std::fs::metadata(&count).unwrap().len())
 }
 
@@ -1037,10 +998,10 @@ async fn omp_concurrent_availability_shares_help_and_preserves_instance_capabili
         assert!(instance.capabilities().has(Feature::McpPluginDirs), "each instance records the shared help");
     }
 
-    assert!(first.availability().await.is_ready());
-    assert_eq!(probes(), 2, "an explicit probe refreshes after completion");
-    assert!(first.availability().await.is_ready());
-    assert_eq!(probes(), 3, "completed probes are not cached");
+    for expected in [2, 3] {
+        assert!(first.availability().await.is_ready());
+        assert_eq!(probes(), expected, "an explicit probe refreshes after completion");
+    }
 
     std::fs::write(fake.dir().join("help"), DELEGATION_HELP).unwrap();
     assert!(second.availability().await.is_ready());
@@ -1100,10 +1061,10 @@ async fn omp_interop_probe_retries_failure_and_caches_negative_support() {
     adapter.ensure_capabilities().await;
     assert_eq!(probes(), 2, "a warm launch spawns no probe");
 
-    assert!(adapter.availability().await.is_ready());
-    assert_eq!(probes(), 3);
-    assert!(adapter.availability().await.is_ready());
-    assert_eq!(probes(), 4, "an explicit probe always refreshes");
+    for expected in [3, 4] {
+        assert!(adapter.availability().await.is_ready());
+        assert_eq!(probes(), expected, "an explicit probe always refreshes");
+    }
     std::fs::write(fake.dir().join("help"), plugin_help()).unwrap();
     assert!(adapter.availability().await.is_ready());
     assert!(adapter.capabilities().has(Feature::McpPluginDirs), "plugin support follows the installed help");
@@ -1387,7 +1348,7 @@ async fn omp_reopen_checks_that_the_saved_rewind_reaches_the_expected_leaf() {
         let fake = FakeProcess::scripted(&script);
         let (cfg, sink, _) = saved_session(fake.dir(), Path::new("native.jsonl"), &[("x-rewind-entry", "e1")], true);
         let dom = sink.inner.dom();
-        match adapter(&fake).resume(cfg, &dom, sink.clone()).await {
+        match adapter_for(&fake, "owner").resume(cfg, &dom, sink.clone()).await {
             Ok(session) if verified => session.shutdown().await.unwrap(),
             Err(error) if !verified => assert_eq!(error.code, Errc::Protocol),
             _ => panic!("unexpected reopen result for verified={verified}"),
@@ -1434,7 +1395,7 @@ async fn omp_reopens_pending_calls_for_inspection_and_accepts_an_explicit_new_tu
         "fresh tool ran"
     })];
     let session = tokio::time::timeout(
-        Duration::from_secs(5), adapter(&fake).resume(config, &sink.inner.dom(), sink.clone()),
+        Duration::from_secs(5), adapter_for(&fake, "owner").resume(config, &sink.inner.dom(), sink.clone()),
     ).await.expect("reopening must not wait for a stale tool to run").unwrap();
     assert!(fake.args().windows(2).any(|args| args[0] == "--resume" && args[1] == "native.jsonl"));
     let before = fake.received();
@@ -1509,7 +1470,7 @@ async fn omp_reopen_todos_restore_and_reuse_legacy_nodes_without_adopting_app_to
         let w = DomWriter::new(&sink.inner);
         let app_todo = w.insert(root, ElementKind::Todo, [(attr::ID, "0"), (attr::ORIGIN, "app"), (attr::STATE, "in_progress")], "Plan mode").unwrap();
         let legacy = w.insert(root, ElementKind::Todo, [(attr::ID, "0"), (attr::STATE, "cancelled")], "Stale").unwrap();
-        let session = adapter(&fake).resume(config, &sink.inner.dom(), sink.clone()).await.unwrap();
+        let session = adapter_for(&fake, "owner").resume(config, &sink.inner.dom(), sink.clone()).await.unwrap();
         assert_eq!(todo_rows(&sink.inner.dom()), [("Current", Some("blocked"), Some("Restored")), ("Carry", Some("done"), Some("Restored"))]);
         session.send(prompt("Continue", "owner")).await.unwrap();
         sink.until("current todo replacement", |dom| todo_rows(dom) == [("Next", Some("in_progress"), Some("Live"))]).await;
@@ -1530,7 +1491,7 @@ async fn omp_reopen_todos_after_rewind_come_from_the_verified_branch_not_startup
     script.push_str(&navigation(rewind_todo_tree, r#"{"cancelled":false}"#, Some(json!("prior-edit"))));
     let fake = FakeProcess::scripted(&script);
     let (config, sink, _) = saved_session(fake.dir(), Path::new("native.jsonl"), &[("x-rewind-entry", "e1")], false);
-    let session = adapter(&fake).resume(config, &sink.inner.dom(), sink.clone()).await.unwrap();
+    let session = adapter_for(&fake, "owner").resume(config, &sink.inner.dom(), sink.clone()).await.unwrap();
     assert_eq!(todo_rows(&sink.inner.dom()), [("Prior task", Some("blocked"), Some("Earlier"))]);
     session.shutdown().await.unwrap();
 }
@@ -1546,7 +1507,7 @@ async fn startup_errors_name_the_stage_and_hide_omp_output() {
         if stage == "spawn" {
             config.executable = Some(config.cwd.join("no-such-omp"));
         }
-        adapter(fake)
+        adapter_for(fake, "owner")
     }).await;
 }
 
@@ -1562,7 +1523,7 @@ async fn rejected_startup_shuts_down_with_a_full_event_queue() {
     script.push('\n');
 
     let fake = FakeProcess::scripted(&script);
-    let mut adapter = adapter(&fake);
+    let mut adapter = adapter_for(&fake, "owner");
     adapter.config.shutdown_grace = Duration::from_millis(180);
     let config = fake.config("app");
     let result = tokio::time::timeout(Duration::from_secs(3), adapter.start(config, Arc::new(WatchSink::default())))
@@ -1586,7 +1547,7 @@ async fn dormant_omp_rewind_checks_the_native_identity_and_only_navigates_the_re
         ], true);
         let binding = rewind_target(&sink, "dormant", [(attr::ROLE, "user"), ("x-omp-entry", "e1")]);
         let source = sink.inner.dom();
-        let reopened = adapter(&fake).resume_for_rewind(config, &source, sink.clone()).await;
+        let reopened = adapter_for(&fake, "owner").resume_for_rewind(config, &source, sink.clone()).await;
         if matches {
             let reopened = reopened.expect("the native session matches the journal");
             assert!(!fake.received().iter().any(|frame| frame["type"] == "navigate_tree"));
@@ -1757,6 +1718,14 @@ impl OmpCase {
         self.sink.until(gate, |dom| dom.root().and_then(|root| root.str_attr(attr::EFFORT)) == Some(level)).await;
     }
 
+    fn finished<const N: usize, T>(&self, check: impl FnOnce(&Dom, [&Node; N]) -> T) -> T {
+        self.sink.inner.with_dom(|dom| {
+            let rows = turns(dom);
+            assert!(rows.iter().all(|n| n.str_attr(attr::STATUS) == Some("done")));
+            check(dom, rows)
+        })
+    }
+
     async fn idle(&self) {
         tokio::time::timeout(Duration::from_secs(3), self.session.wait_idle()).await.unwrap().unwrap();
     }
@@ -1803,12 +1772,6 @@ fn exactly<T, const N: usize>(mut items: impl Iterator<Item = T>) -> [T; N] {
 
 fn turns<const N: usize>(dom: &Dom) -> [&Node; N] {
     exactly(dom.iter().filter(|n| n.kind == ElementKind::Turn))
-}
-
-fn finished_turns<const N: usize>(dom: &Dom) -> [&Node; N] {
-    let turns = turns(dom);
-    assert!(turns.iter().all(|n| n.str_attr(attr::STATUS) == Some("done")));
-    turns
 }
 
 fn assert_exchange(dom: &Dom, turn: &Node, sent: &Prompt, output: &str) {
@@ -1860,7 +1823,7 @@ await-file acknowledge-third
     waiter.await.unwrap();
     let frames = case.shutdown_frames().await;
 
-    case.sink.inner.with_dom(|dom| {
+    case.finished::<3, _>(|dom, _| {
         let messages = exactly::<_, 3>(dom.iter().filter(|n| n.is_user_message()));
         assert_eq!(messages.map(|n| (n.text.as_str(), n.str_attr(attr::BY))),
             [(detached.as_str(), Some("original author")), ("latest prompt", Some("new author")), ("after identified result", Some("third author"))]);
@@ -1869,7 +1832,6 @@ await-file acknowledge-third
         let output = dom.iter().find(|n| n.text == "command output before ACK").unwrap();
         assert_eq!(output.parent, local_turn);
         assert_eq!(dom.children_of_kind(local_turn, ElementKind::Message).next().unwrap().id, messages[0].id);
-        finished_turns::<3>(dom);
     });
     let [_, latest, _] = prompts(&frames);
     assert_eq!(latest["message"], "latest prompt");
@@ -1892,8 +1854,7 @@ async fn cancelled_prompt_rejected_after_unrelated_anonymous_start_is_not_journa
     case.release("settle-unrelated");
     case.finish().await;
 
-    case.sink.inner.with_dom(|dom| {
-        let [turn] = finished_turns(dom);
+    case.finished::<1, _>(|dom, [turn]| {
         messages(dom, turn.id, [("assistant", "Unrelated work")]);
         assert!(dom.iter().all(|n| !n.is_user_message() && n.str_attr(attr::BY) != Some("rejected author") && n.attr(attr::EDITOR_FILES).is_none()));
     });
@@ -1931,8 +1892,7 @@ async fn check_cancelled_prompt_result_target(before_reply: &str, after_reply: &
     assert!(case.sink.inner.with_dom(|dom| dom.iter().all(|n| !n.is_user_message())));
     case.to_effort("complete-detached", "low").await;
 
-    case.sink.inner.with_dom(|dom| {
-        let [other, actual] = finished_turns(dom);
+    case.finished::<2, _>(|dom, [other, actual]| {
         messages(dom, other.id, [("assistant", "Unrelated reply")]);
         assert_exchange(dom, actual, &sent, "Detached reply");
     });
@@ -1963,10 +1923,7 @@ async fn cancelled_slash_command_without_agent_invoked_ack_keeps_its_early_outpu
     case.to_effort("acknowledge-command", "low").await;
     case.to_effort("complete-command", "high").await;
 
-    case.sink.inner.with_dom(|dom| {
-        let [turn] = finished_turns(dom);
-        assert_exchange(dom, turn, &sent, "Early command output");
-    });
+    case.finished::<1, _>(|dom, [turn]| assert_exchange(dom, turn, &sent, "Early command output"));
     case.finish().await;
 }
 
@@ -1993,11 +1950,9 @@ async fn cancelled_prompt_keeps_running_after_prior_turns_late_result() {
     case.sink.inner.with_dom(|dom| assert_eq!(dom.get(actual).unwrap().str_attr(attr::STATUS), Some("running")));
 
     case.to_effort("complete-detached", "high").await;
-    case.sink.inner.with_dom(|dom| {
-        let [prior, detached] = finished_turns(dom);
+    case.finished::<2, _>(|dom, [prior, detached]| {
         assert_eq!(detached.id, actual);
-        let prior_rows: Vec<_> = dom.children_of_kind(prior.id, ElementKind::Message).map(|n| n.text.as_str()).collect();
-        assert_eq!(prior_rows, ["Prior prompt"]);
+        messages(dom, prior.id, [("user", "Prior prompt")]);
         assert_exchange(dom, detached, &sent, "Detached reply");
     });
     case.finish().await;
@@ -2040,8 +1995,7 @@ async fn check_cancelled_steer_echo_position(ack_first: bool) {
     case.to_text("echo-steer", "After steering").await;
     case.to_effort("complete-primary", "low").await;
     case.to_effort("settle-steer", "medium").await;
-    let primary = case.sink.inner.with_dom(|dom| {
-        let [turn] = finished_turns(dom);
+    let primary = case.finished::<1, _>(|dom, [turn]| {
         let rows = messages(dom, turn.id, [
             ("user", "Inspect the project"), ("assistant", "Before steering"),
             ("user", "Use the parser"), ("assistant", "After steering"),
@@ -2073,8 +2027,7 @@ async fn check_cancelled_steer_echo_position(ack_first: bool) {
 
     case.release("complete-following");
     case.idle().await;
-    case.sink.inner.with_dom(|dom| {
-        let [first, second] = finished_turns(dom);
+    case.finished::<2, _>(|dom, [first, second]| {
         assert_eq!((first.id, second.id), (primary, following));
         assert_eq!(dom.iter().filter(|n| n.is_user_message() && n.text == "Use the parser").map(|n| n.parent).collect::<Vec<_>>(), [primary]);
         messages(dom, following, [("user", "Next prompt"), ("assistant", "Next reply")]);
@@ -2140,8 +2093,7 @@ async fn check_prompt_ack_places_the_message(settled_first: bool) {
     case.release("acknowledge");
     tokio::time::timeout(Duration::from_secs(3), waiter).await.unwrap().unwrap();
     case.idle().await;
-    case.sink.inner.with_dom(|dom| {
-        let [turn] = finished_turns(dom);
+    case.finished::<1, _>(|dom, [turn]| {
         let rows = messages(dom, turn.id, [("user", "original"), ("assistant", "answer before ACK")]);
         assert_eq!(rows.map(|n| n.str_attr(attr::BY)), [Some("owner"), None]);
     });
@@ -2210,7 +2162,7 @@ async fn closing_omp_persists_unfinished_work_without_overwriting_completed_work
         let library = Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly("local only")));
         let live = library.create("app").unwrap();
         let config = SessionConfig { named: true, ..fake.config("app") };
-        let session = adapter(&fake).start(config, live.writer.clone()).await.unwrap();
+        let session = adapter_for(&fake, "owner").start(config, live.writer.clone()).await.unwrap();
         let send = |text: &str| session.send(prompt(text, ""));
         send("completed turn").await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), session.wait_idle()).await.unwrap().unwrap();
@@ -2496,7 +2448,7 @@ async fn a_launch_missing_some_built_in_tools_retries_with_the_rest_and_never_pr
     let script = format!("stderr Built-in tool wait is unavailable in this session: wait, todo.\nexit 3\n{}", session_script(NATIVE));
     let fake = FakeProcess::scripted(&script);
     let config = SessionConfig { disabled_tools: vec!["web_search".into()], ..fake.config("app-retry") };
-    let error = adapter(&fake).start(config, Arc::new(WatchSink::default())).await.err().unwrap();
+    let error = adapter_for(&fake, "owner").start(config, Arc::new(WatchSink::default())).await.err().unwrap();
     assert_eq!(error.code, Errc::Closed);
     let tools = fake.args().iter().find_map(|arg| arg.strip_prefix("--tools=").map(str::to_owned)).unwrap();
     assert!(tools.split(',').any(|tool| tool == "read"), "{tools}");
@@ -2587,8 +2539,7 @@ fn run_details_rich_snapshot_maps_status_model_usage_and_activity() {
     assert_eq!(d.tool_count, Some(5));
     assert_eq!(d.pending, Some(true));
     check_usage(&dom, node, 900, 1200);
-    let raw = node.str_attr(attr::RUN_DETAILS).unwrap();
-    assert!(!raw.contains("sessions/A.jsonl"), "session file path never enters the snapshot");
+    assert_private(node, &["sessions/A.jsonl"]);
 }
 
 #[test]
@@ -2707,6 +2658,16 @@ fn run_details_terminal_lifecycles_close_the_card_and_clear_transient_activity()
     }
 }
 
+#[track_caller]
+fn check_task_run(dom: &Dom, id: &str, index: i64, description: &str, tokens: i64) {
+    let call = dom.iter().find(|n| n.kind == ElementKind::Call && n.str_attr(attr::CALL_ID) == Some("task-1")).expect("parent call");
+    let (node, d) = details(dom, id);
+    assert_eq!(node.attr(attr::CALL), Some(&call.id.into()), "{id} stays linked to its original call");
+    assert_eq!(d.index, Some(index), "{id} keeps its batch index");
+    assert_eq!(d.description.as_deref(), Some(description), "{id}");
+    assert_eq!(only_usage(dom, node.id).int_attr(attr::TOTAL_TOKENS), Some(tokens), "{id}");
+}
+
 #[test]
 fn run_details_concurrent_runs_share_the_parent_call_and_keep_distinct_index() {
     let dom = project([
@@ -2716,14 +2677,8 @@ fn run_details_concurrent_runs_share_the_parent_call_and_keep_distinct_index() {
         reported_run(0, &[("parentToolCallId", json!("task-1"))], "left", 100),
         progress(1, "sub-b", "running", &[("parentToolCallId", json!("task-1"))], json!({"description": "right", "tokens": 200})),
     ]);
-    let call = dom.iter().find(|n| n.kind == ElementKind::Call && n.str_attr(attr::CALL_ID) == Some("task-1")).expect("parent call");
-    for (id, index, description, tokens) in [("sub-a", 0, "left", 100), ("sub-b", 1, "right", 200)] {
-        let (node, d) = details(&dom, id);
-        assert_eq!(node.attr(attr::CALL), Some(&call.id.into()));
-        assert_eq!(d.index, Some(index));
-        assert_eq!(d.description.as_deref(), Some(description));
-        assert_eq!(only_usage(&dom, node.id).int_attr(attr::TOTAL_TOKENS), Some(tokens));
-    }
+    check_task_run(&dom, "sub-a", 0, "left", 100);
+    check_task_run(&dom, "sub-b", 1, "right", 200);
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 2);
 }
 
@@ -2843,10 +2798,7 @@ fn run_details_matched_final_result_enriches_a_terminated_run_without_changing_l
     let token_kinds = [attr::INPUT_TOKENS, attr::OUTPUT_TOKENS, attr::CACHE_READ_TOKENS, attr::CACHE_WRITE_TOKENS];
     assert_eq!(token_kinds.map(|key| usage.int_attr(key)), [1200, 300, 0, 0].map(Some));
     assert!(d.activity.is_none() && d.current_tool.is_none(), "transients stay cleared on terminal cards");
-    let raw = node.str_attr(attr::RUN_DETAILS).unwrap();
-    for needle in ["/home/u/", "/tmp/omp/", "patch.diff", "sessions/A.jsonl", "secretSchemaField", "private-patch-body"] {
-        assert!(!raw.contains(needle), "{needle} must not leak into the snapshot");
-    }
+    assert_private(node, &["/home/u/", "/tmp/omp/", "patch.diff", "sessions/A.jsonl", "secretSchemaField", "private-patch-body"]);
 }
 
 #[test]
@@ -2875,10 +2827,7 @@ fn run_details_privacy_keeps_paths_credentials_and_unknown_payloads_out() {
     ]);
     let (node, d) = details(&dom, "sub-a");
     assert_eq!(d.transcript_available, Some(true), "availability is shown, not a path");
-    let raw = node.str_attr(attr::RUN_DETAILS).unwrap();
-    for needle in [secret, host_path, "/private/etc/passwd", "https://private.example", "internalSchema", "apiKey", "debugPayload", "diff --git", "context line repeated"] {
-        assert!(!raw.contains(needle), "{needle} must not appear in the run details snapshot");
-    }
+    assert_private(node, &[secret, host_path, "/private/etc/passwd", "https://private.example", "internalSchema", "apiKey", "debugPayload", "diff --git", "context line repeated"]);
     assert_eq!(d.recent_tools.len(), 1);
     let tool = &d.recent_tools[0];
     assert_eq!(tool.preview, None);
@@ -2944,13 +2893,7 @@ fn run_details_contradictory_call_batch_index_progress_does_not_retarget_the_car
         reported_run(0, owner, "impostor", 1),
     ]);
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 1);
-    let (node, d) = details(&dom, "sub-a");
-    assert_eq!(d.index, Some(3), "a contradictory batch index does not rewrite the established position");
-    assert_eq!(d.description.as_deref(), Some("real run"));
-    let call = dom.iter().find(|n| n.kind == ElementKind::Call && n.str_attr(attr::CALL_ID) == Some("task-1")).expect("parent call");
-    assert_eq!(node.attr(attr::CALL), Some(&call.id.into()), "the card stays linked to its original call");
-    let usage = only_usage(&dom, node.id);
-    assert_eq!(usage.int_attr(attr::TOTAL_TOKENS), Some(500));
+    check_task_run(&dom, "sub-a", 3, "real run", 500);
 }
 
 #[test]
@@ -2963,8 +2906,7 @@ fn run_details_progress_learns_transcript_availability_without_leaking_the_path_
     let (node, d) = details(&dom, "sub-a");
     assert_eq!(d.transcript_available, Some(true), "progress teaches the availability");
     assert!(node.str_attr(attr::SESSION).is_none(), "the host transcript path never becomes the legacy session attribute");
-    let raw = node.str_attr(attr::RUN_DETAILS).unwrap();
-    assert!(!raw.contains(host_path), "the path stays out of the snapshot");
+    assert_private(node, &[host_path]);
 }
 
 #[test]

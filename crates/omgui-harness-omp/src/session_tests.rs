@@ -1,20 +1,16 @@
 use omgui_harness_api::{CacheWarming, InterruptMode, QueueMode};
 use super::*;
 #[cfg(unix)]
-use omgui_harness::testing::{FakeProcess, assert_startup_error, handshake_v2, reply};
+#[path = "../tests/support/mod.rs"]
+mod support;
+#[cfg(unix)]
+use omgui_harness::testing::{FakeProcess, assert_startup_error, reply};
+#[cfg(unix)]
+use support::{fake_adapter, session_script};
 
-const HELP: &str = r#"
-  --no-tools    Allow only the built-in tools named in --tools; load no MCP,
-                LSP, extensions, custom tools or memory
-  --no-extensions    Disable extension discovery
-  --no-lsp    Disable language servers
-  --no-skills    Disable skills
-  --no-prewalk    Disable prewalk
-  --no-rules    Disable rules
-  --no-context-files    Disable context files
-  --no-title    Disable session titles
-  --approval-mode=<value>    Override tools.approvalMode for this session (always-ask|always-ask-cached|write|yolo)
-"#;
+#[path = "../tests/support/isolation.rs"]
+mod isolation;
+use isolation::{HELP, assert_isolated};
 
 fn omp(memory: MemoryMode) -> (tempfile::TempDir, OmpAdapterConfig) {
     let dir = tempfile::tempdir().unwrap();
@@ -45,26 +41,15 @@ fn last_overlay(options: &SpawnOptions) -> Json {
 }
 
 #[cfg(unix)]
-fn fake_adapter(script: &str, help: &str, node: &str, version: &str) -> (tempfile::TempDir, FakeProcess, OmpAdapter) {
-    let (dir, fake) = FakeProcess::temporary(script).unwrap();
-    std::fs::write(dir.path().join("help"), help).unwrap();
-    std::fs::write(dir.path().join("version"), format!("{version}\n")).unwrap();
-    let adapter = OmpAdapter::new(OmpAdapterConfig {
-        executable: fake.executable().to_owned(), ..OmpAdapterConfig::new(node, dir.path().join("state"))
-    });
-    (dir, fake, adapter)
-}
-
-#[cfg(unix)]
 #[tokio::test]
 async fn failed_access_probe_is_unknown_and_preserves_verified_support() {
     let help = "  --no-tools    load no MCP, extensions or custom tools\n";
-    let (dir, _, adapter) = fake_adapter("", help, "test", "19.4.1");
+    let (adapter, fake) = fake_adapter("", help, "test", "19.4.1");
     let ready = adapter.availability().await;
     assert!(ready.is_ready());
     assert_eq!(adapter.delegation_access(), &[AccessLevel::ReadOnly]);
 
-    std::fs::write(dir.path().join("help-stderr"), format!("{:2048}help probe stderr", "")).unwrap();
+    std::fs::write(fake.dir().join("help-stderr"), format!("{:2048}help probe stderr", "")).unwrap();
     let unknown = adapter.availability().await;
     assert_eq!(unknown.status, AvailabilityStatus::Unknown);
     assert_eq!(unknown.detail.as_deref(), Some("probe_failed: --help exit 1"));
@@ -73,8 +58,7 @@ async fn failed_access_probe_is_unknown_and_preserves_verified_support() {
     assert_eq!(adapter.delegation_access(), &[AccessLevel::ReadOnly]);
 
     let config = SessionConfig {
-        cwd: dir.path().to_owned(), session_id: "child".into(), delegated_access: Some(AccessLevel::ReadOnly),
-        ..Default::default()
+        delegated_access: Some(AccessLevel::ReadOnly), ..fake.config("child")
     };
     let error = adapter.start(config, Arc::new(MemorySink::new())).await.err().unwrap();
     assert_eq!(error.message, "probe_failed: --help exit 1");
@@ -84,9 +68,9 @@ async fn failed_access_probe_is_unknown_and_preserves_verified_support() {
 #[tokio::test]
 async fn delegated_launch_reports_target_and_source_config_probe_failures() {
     let help = "  --approval-mode <value>    always-ask|always-ask-cached|write|yolo\n  --no-extensions\n";
-    let (dir, _, adapter) = fake_adapter("", help, "test", "19.0.0");
-    let source = dir.path().join("source");
-    let checkout = dir.path().join("checkout");
+    let (adapter, fake) = fake_adapter("", help, "test", "19.0.0");
+    let source = fake.dir().join("source");
+    let checkout = fake.dir().join("checkout");
     std::fs::create_dir(&source).unwrap();
     std::fs::create_dir(&checkout).unwrap();
     let config = SessionConfig {
@@ -175,17 +159,6 @@ fn omp_launch_discards_approval_modes_from_other_adapters() {
     assert!(!config.spawn_options(&session, None).unwrap().args.iter().any(|arg| arg == "--approval-mode"));
 }
 
-fn assert_isolated(args: &[impl AsRef<std::ffi::OsStr> + std::fmt::Debug], pinned: Option<&str>) {
-    assert!(args.iter().any(|arg| arg.as_ref() == "--no-tools"), "{args:?}");
-    let tools = args.iter().map(|arg| arg.as_ref()).filter(|arg| arg.to_string_lossy().starts_with("--tools="));
-    assert!(tools.eq(pinned.map(std::ffi::OsStr::new)), "expected native tools {pinned:?}: {args:?}");
-    for flag in SANDBOX_FLAGS {
-        assert!(args.iter().any(|arg| arg.as_ref() == flag), "missing {flag}: {args:?}");
-    }
-    assert!(args.windows(2).any(|pair| pair[0].as_ref() == "--approval-mode" && pair[1].as_ref() == "always-ask"),
-        "the caller's yolo must not carry over: {args:?}");
-}
-
 #[test]
 fn sandbox_only_launch_keeps_the_workers_harness_off_host_tools() {
     let dir = tempfile::tempdir().unwrap();
@@ -198,7 +171,7 @@ fn sandbox_only_launch_keeps_the_workers_harness_off_host_tools() {
             disabled_tools: vec!["bash".into()], ..Default::default()
         };
         let args = config.spawn_options(&session, None).unwrap().args;
-        assert_isolated(&args, None);
+        assert_isolated(&args, None, &SANDBOX_FLAGS);
     }
 }
 
@@ -706,17 +679,11 @@ async fn app_plan_rejects_unsafe_or_unverified_roster() {
         if let Some(tools) = roster {
             state["dumpTools"] = tools;
         }
-        let mut script = handshake_v2();
-        for command in ["set_event_filter", "set_subagent_subscription", "set_ask_dialog"] {
-            script.push_str(&reply(command, "{}"));
-        }
-        script.push_str(&reply("get_state", &state.to_string()));
-        script.push_str("< live_stop live_stop\n> {\"type\":\"response\",\"id\":\"{{live_stop}}\",\"command\":\"live_stop\",\"success\":false,\"error\":\"Unknown command: live_stop\"}\n");
-        let (dir, fake, adapter) = fake_adapter(&script, help, "owner", "19.5.0");
+        let (adapter, fake) = fake_adapter(&session_script(&state.to_string()), help, "owner", "19.5.0");
         let config = SessionConfig {
-            session_id: "plan".into(), cwd: dir.path().to_owned(), app_plan: true,
+            app_plan: true,
             disabled_tools: disabled.into_iter().map(str::to_owned).collect(),
-            approval_mode: Some("always-ask".into()), ..Default::default()
+            approval_mode: Some("always-ask".into()), ..fake.config("plan")
         };
         let result = adapter.start(config, Arc::new(MemorySink::new())).await;
         match expected {
@@ -729,7 +696,7 @@ async fn app_plan_rejects_unsafe_or_unverified_roster() {
             Ok(pinned) => {
                 let session = result.unwrap();
                 let args = fake.args();
-                assert_isolated(&args, pinned);
+                assert_isolated(&args, pinned, &SANDBOX_FLAGS);
                 assert!(!args.iter().any(|arg| arg == "--plugin-dir"), "a plan launch never loads MCP plugins: {args:?}");
                 session.shutdown().await.unwrap();
             }
