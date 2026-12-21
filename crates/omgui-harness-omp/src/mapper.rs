@@ -212,7 +212,7 @@ impl PendingPrompt {
     fn disprove_primary(&mut self) -> Option<NodeId> {
         let target = self.first_target.filter(|target| !matches!(target, PromptTarget::Steer { .. }))?;
         self.first_target = self.later_targets.pop_front();
-        Some(target.delivery().turn())
+        Some(target.turn())
     }
 }
 
@@ -231,10 +231,9 @@ enum PromptTarget {
 }
 
 impl PromptTarget {
-    fn delivery(self) -> DeliveredPrompt {
+    fn turn(self) -> NodeId {
         match self {
-            Self::Start { turn, .. } | Self::LocalOutput(turn) => DeliveredPrompt::Primary(turn),
-            Self::Steer { turn, .. } => DeliveredPrompt::Steer(turn),
+            Self::Start { turn, .. } | Self::Steer { turn, .. } | Self::LocalOutput(turn) => turn,
         }
     }
 
@@ -248,20 +247,6 @@ impl PromptTarget {
     fn invokes_agent(self) -> bool { !matches!(self, Self::LocalOutput(_)) }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum DeliveredPrompt {
-    Primary(NodeId),
-    Steer(NodeId),
-}
-
-impl DeliveredPrompt {
-    fn turn(self) -> NodeId {
-        match self {
-            Self::Primary(turn) | Self::Steer(turn) => turn,
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct Mapper {
     ledger: TurnLedger<String>,
@@ -269,7 +254,7 @@ pub struct Mapper {
     subagents: HashMap<String, Vec<SubagentJob>>,
     queued: VecDeque<QueuedPrompt>,
     pending: Option<PendingPrompt>,
-    delivered: HashMap<String, DeliveredPrompt>,
+    delivered: HashMap<String, PromptTarget>,
     turns: Vec<NodeId>,
     pub(super) todos: CurrentTodos,
     status_items: BTreeMap<String, String>,
@@ -539,8 +524,9 @@ impl Mapper {
             self.open.echo = false;
         } else if let Some(turn) = self.turn() {
             if let Some(QueuedPrompt { id, prompt, .. }) = self.pop_queued_prompt() {
+                let index = self.open.children;
                 self.journal_prompt(w, turn, &prompt, None)?;
-                self.delivered.insert(id, DeliveredPrompt::Steer(turn));
+                self.delivered.insert(id, PromptTarget::Steer { turn, index });
             } else if let Some(pending) = &mut self.pending {
                 match pending.latest_target_mut() {
                     Some(PromptTarget::Start { turn: started, echoed }) if *started == turn => *echoed = true,
@@ -1114,48 +1100,34 @@ impl Mapper {
         let target = if agent_invoked == Some(true) { pending.target_for(true) } else { pending.first_target };
         let PendingPrompt { id, prompt, .. } = pending;
         if let Some(target) = target.filter(|target| target.invokes_agent()) {
-            let delivery = target.delivery();
-            let turn = delivery.turn();
+            let turn = target.turn();
             self.journal_prompt(w, turn, &prompt, Some(target.index()))?;
             if let PromptTarget::Start { echoed, .. } = target && self.turn() == Some(turn) {
                 self.open.primary = Some(id);
                 self.open.echo = !echoed;
             } else {
-                self.delivered.insert(id, delivery);
+                self.delivered.insert(id, target);
             }
         } else {
-            let local_output = target.map(|target| target.delivery().turn());
+            let local_output = target.map(PromptTarget::turn);
             self.queued.push_back(QueuedPrompt { id, prompt, local_output });
         }
         Ok(())
     }
 
-    fn take_delivered(&mut self, id: &str) -> Option<DeliveredPrompt> {
-        if self.open.primary.as_deref() == Some(id) && let Some(turn) = self.turn() {
-            self.open.primary = None;
-            Some(DeliveredPrompt::Primary(turn))
-        } else {
-            self.delivered.remove(id)
+    fn take_delivered(&mut self, id: Option<&str>) -> Option<PromptTarget> {
+        if let Some(turn) = self.turn()
+            && self.open.primary.take_if(|primary| id.is_none_or(|id| primary.as_str() == id)).is_some()
+        {
+            return Some(PromptTarget::Start { turn, echoed: !self.open.echo });
         }
-    }
-
-    fn take_legacy_primary(&mut self) -> Option<NodeId> {
-        if let Some(turn) = self.turn() {
-            return self.open.primary.take().map(|_| turn);
-        }
-        if self.pending.is_some() || !self.queued.is_empty() {
-            return None;
-        }
-        let mut primaries = self.delivered.values().filter_map(|delivery| match delivery {
-            DeliveredPrompt::Primary(turn) => Some(*turn),
-            DeliveredPrompt::Steer(_) => None,
-        });
-        let turn = primaries.next()?;
-        if primaries.next().is_some() || self.turns.last() != Some(&turn) {
-            return None;
-        }
-        self.delivered.retain(|_, delivery| !matches!(delivery, DeliveredPrompt::Primary(_)));
-        Some(turn)
+        if let Some(id) = id { return self.delivered.remove(id); }
+        if self.turn().is_some() || self.pending.is_some() || !self.queued.is_empty() { return None; }
+        let mut primaries = self.delivered.values().filter(|target| matches!(target, PromptTarget::Start { .. }));
+        let primary = *primaries.next()?;
+        if primaries.next().is_some() || self.turns.last() != Some(&primary.turn()) { return None; }
+        self.delivered.retain(|_, target| !matches!(target, PromptTarget::Start { .. }));
+        Some(primary)
     }
 
     fn take_unjournaled(&mut self, id: &str, agent_invoked: bool) -> Option<(Prompt, Option<PromptTarget>)> {
@@ -1185,37 +1157,32 @@ impl Mapper {
             PromptStatus::Aborted => TurnStatus::Cancelled,
             PromptStatus::Error => TurnStatus::Error,
         };
-        let delivery = if let Some(id) = id {
-            if let Some(delivery) = self.take_delivered(id) {
-                delivery
-            } else if let Some((prompt, target)) = self.take_unjournaled(id, agent_invoked) {
-                if let Some(target) = target {
-                    let delivery = target.delivery();
-                    self.journal_prompt(w, delivery.turn(), &prompt, Some(target.index()))?;
-                    delivery
-                } else {
-                    let turn = w.insert(self.session(), K::Turn, [(attr::STATUS, status.as_str())], "")?;
-                    w.set(turn, attr::ENDED, w.now())?;
-                    self.turns.push(turn);
-                    self.journal_prompt(w, turn, &prompt, None)?;
-                    return self.prompt_error(w, Some(turn), error);
-                }
-            } else {
+        let target = if let Some(delivered) = self.take_delivered(id) {
+            delivered
+        } else if let Some(id) = id {
+            let Some((prompt, target)) = self.take_unjournaled(id, agent_invoked) else {
                 let turn = self.unknown_prompt_turn(agent_invoked);
                 if turn.is_some() && turn == self.turn() {
                     self.finish(w, status)?;
                 }
                 return self.prompt_error(w, turn, error);
-            }
-        } else if let Some(turn) = self.take_legacy_primary() {
-            DeliveredPrompt::Primary(turn)
+            };
+            let Some(target) = target else {
+                let turn = w.insert(self.session(), K::Turn, [(attr::STATUS, status.as_str())], "")?;
+                w.set(turn, attr::ENDED, w.now())?;
+                self.turns.push(turn);
+                self.journal_prompt(w, turn, &prompt, None)?;
+                return self.prompt_error(w, Some(turn), error);
+            };
+            self.journal_prompt(w, target.turn(), &prompt, Some(target.index()))?;
+            target
         } else {
             let turn = self.turn();
             self.finish(w, status)?;
             return self.prompt_error(w, turn, error);
         };
-        let turn = delivery.turn();
-        if let DeliveredPrompt::Primary(_) = delivery {
+        let turn = target.turn();
+        if !matches!(target, PromptTarget::Steer { .. }) {
             if self.turn() == Some(turn) {
                 self.finish(w, status)?;
             } else {
@@ -1258,7 +1225,7 @@ impl Mapper {
         };
         let mut open = take(&mut self.open);
         if let Some(id) = open.primary.take() {
-            self.delivered.insert(id, DeliveredPrompt::Primary(turn));
+            self.delivered.insert(id, PromptTarget::Start { turn, echoed: !open.echo });
         }
         open.settle_blocks(w, message)?;
         let (call_status, job_status) = if status == TurnStatus::Error {

@@ -786,7 +786,6 @@ struct Shared {
     reset: Mutex<Option<Reset>>,
     permission_request: Mutex<Option<PermissionRequest>>,
     config: SessionConfig,
-    pdf_bytes: Mutex<usize>,
     deadline: watch::Sender<Option<Deadline>>,
 }
 
@@ -801,7 +800,7 @@ impl Shared {
         let state = watch::Sender::new(mapper.state());
         Arc::new_cyclic(|me| Self {
             me: me.clone(), mapper: Mutex::new(mapper), state, apps: watch::Sender::new(Vec::new()), app_gate: Default::default(), capture_epoch: Default::default(), app_permissions: Default::default(), writer, rpc: OnceLock::new(), config,
-            reset: Mutex::default(), permission_request: Mutex::default(), pdf_bytes: Mutex::default(), deadline: watch::Sender::new(None),
+            reset: Mutex::default(), permission_request: Mutex::default(), deadline: watch::Sender::new(None),
         })
     }
 
@@ -1047,11 +1046,16 @@ enum PromptIntent {
     Recovered(oneshot::Sender<()>),
 }
 
+#[derive(Default)]
+struct PromptState {
+    pdf_bytes: usize,
+}
+
 struct ClaudeSession {
     shared: Arc<Shared>,
     rpc: Arc<StdioRpc>,
     models: Option<Vec<HarnessModel>>,
-    changes: tokio::sync::Mutex<()>,
+    changes: tokio::sync::Mutex<PromptState>,
     rename: tokio::sync::Mutex<()>,
     flags: tokio::sync::Mutex<()>,
 }
@@ -1085,6 +1089,10 @@ async fn watch_activity(
 impl ClaudeSession {
     fn new(shared: Arc<Shared>, rpc: Arc<StdioRpc>) -> Self {
         Self { shared, rpc, models: None, changes: Default::default(), rename: Default::default(), flags: Default::default() }
+    }
+
+    fn app_permit(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        self.shared.app_gate.try_lock().map_err(|_| omgui_util_api::error::err(Errc::Busy, "An MCP app tool is running"))
     }
 
     async fn apply_flags(&self, settings: Value) -> Result<()> {
@@ -1169,7 +1177,7 @@ impl ClaudeSession {
                 fail(Errc::PermissionDenied, "Delegated Claude permissions are locked; reopen the session to lower access")
             };
         }
-        let _gate = self.shared.app_gate.try_lock().map_err(|_| omgui_util_api::error::err(Errc::Busy, "An MCP app tool is running"))?;
+        let _gate = self.app_permit()?;
         self.shared.mapper.locked().caller.begin_switch(requested);
         let (response, revision) = self.request_permission("set_permission_mode", json!({ "mode": requested })).await;
         let (response, revision, fallback, rejected) = match response {
@@ -1255,12 +1263,11 @@ impl ClaudeSession {
     }
 
     async fn enqueue_prompt(&self, prompt: Prompt, uuid: &str, intent: PromptIntent) -> Result<(), DeliveryError> {
-        let _change = self.changes.lock().await;
+        let mut state = self.changes.lock().await;
         if self.state() == SessionState::Closed {
             return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Closed, "the session is closed")));
         }
-        let mut pdf_bytes = *self.shared.pdf_bytes.locked();
-        let previous_bytes = pdf_bytes;
+        let mut pdf_bytes = state.pdf_bytes;
         let text = prompt.model_text();
         let content = if prompt.attachments.is_empty() {
             Value::String(text.into_owned())
@@ -1269,7 +1276,6 @@ impl ClaudeSession {
             blocks.extend(attachments::blocks(&prompt.attachments, &mut pdf_bytes).await.map_err(DeliveryError::Rejected)?);
             Value::Array(blocks)
         };
-        let message = json!({"role": "user", "content": content});
         if matches!(&intent, PromptIntent::Recovered(_)) && self.shared.mapper.locked().turn_open() {
             return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Busy, "Wait for the current turn to finish before sending the recovered draft")));
         }
@@ -1277,15 +1283,10 @@ impl ClaudeSession {
             return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Busy, "the current turn is stopping")));
         }
         if !matches!(&intent, PromptIntent::Steer(_)) { self.background_agents().await; }
-        let mut sent = self.shared.pdf_bytes.locked();
-        let added = pdf_bytes - previous_bytes;
-        if *sent + added > attachments::PDF_SESSION_LIMIT {
-            return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Parse, "Claude PDF attachments are limited to 28 MB per session")));
-        }
         let mut submitted = false;
         let mut write = |line: &Value| -> Result<()> {
             self.shared.write(line)?;
-            *sent += added;
+            state.pdf_bytes = pdf_bytes;
             submitted = true;
             Ok(())
         };
@@ -1300,7 +1301,8 @@ impl ClaudeSession {
                 mapper.check_steer_turn(*turn)?;
             }
             let session_id = mapper.input_session_id();
-            let mut line = json!({"type": "user", "message": message, "parent_tool_use_id": null, "session_id": session_id, "uuid": uuid});
+            let mut line = json!({"type": "user", "message": {"role": "user"}, "parent_tool_use_id": null, "session_id": session_id, "uuid": uuid});
+            line["message"]["content"] = content;
             if mapper.turn_open() || mapper.has_pending_steers() {
                 if matches!(&intent, PromptIntent::Recovered(_)) {
                     return fail(Errc::Busy, "Wait for the current turn to finish before sending the recovered draft");
@@ -1460,7 +1462,7 @@ impl HarnessSession for ClaudeSession {
             let _change = self.changes.lock().await;
             return self.rename(title.to_owned()).await.map_err(DeliveryError::Uncertain);
         }
-        let _gate = self.shared.app_gate.try_lock().map_err(|_| DeliveryError::Rejected(omgui_util_api::error::err(Errc::Busy, "An MCP app tool is running")))?;
+        let _gate = self.app_permit().map_err(DeliveryError::Rejected)?;
         self.enqueue_prompt(prompt, &Uuid::new_v4().to_string(), PromptIntent::Auto).await
     }
 
@@ -1468,7 +1470,7 @@ impl HarnessSession for ClaudeSession {
         if Self::prompt_title(&prompt).is_some() {
             return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Unsupported, "Use Send or Queue for the /rename command.")));
         }
-        let _gate = self.shared.app_gate.try_lock().map_err(|_| DeliveryError::Rejected(omgui_util_api::error::err(Errc::Busy, "An MCP app tool is running")))?;
+        let _gate = self.app_permit().map_err(DeliveryError::Rejected)?;
         self.enqueue_prompt(prompt, &Uuid::new_v4().to_string(), PromptIntent::Steer(turn)).await
     }
 
@@ -1503,7 +1505,7 @@ impl HarnessSession for ClaudeSession {
         let uuid = Uuid::new_v4().to_string();
         let (completion, response) = oneshot::channel();
         {
-            let _gate = self.shared.app_gate.try_lock().map_err(|_| DeliveryError::Rejected(omgui_util_api::error::err(Errc::Busy, "An MCP app tool is running")))?;
+            let _gate = self.app_permit().map_err(DeliveryError::Rejected)?;
             self.enqueue_prompt(prompt, &uuid, PromptIntent::Recovered(completion)).await?;
         }
         let result = tokio::time::timeout(EXIT_GRACE, response).await;
@@ -1672,10 +1674,11 @@ impl HarnessSession for ClaudeSession {
     }
 
     async fn rewind_in_place(&self, binding: &RewindBinding, source: &Dom, user_index: usize, text: &str, record: &RewindRecorder) -> RewindOutcome {
-        let Ok(_gate) = self.shared.app_gate.try_lock() else {
-            return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::Busy, "An MCP app tool is running"));
+        let _gate = match self.app_permit() {
+            Ok(permit) => permit,
+            Err(error) => return RewindOutcome::Unchanged(error),
         };
-        let _change = self.changes.lock().await;
+        let mut state = self.changes.lock().await;
         if !binding.matches_session(source, &self.shared.config.session_id) {
             return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::InvalidArgument, "The rewind belongs to a different session or operation"));
         }
@@ -1731,7 +1734,7 @@ impl HarnessSession for ClaudeSession {
             self.shared.rewind_apps(None);
             self.shared.mapped(|mapper| mapper.after_reset(id));
             self.shared.reset.locked().take();
-            *self.shared.pdf_bytes.locked() = 0;
+            state.pdf_bytes = 0;
             return RewindOutcome::Confirmed(receipt);
         }
         let Some(earlier_user) = self.shared.mapper.locked().before_rewind(entry) else {

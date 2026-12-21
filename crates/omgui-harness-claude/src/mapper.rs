@@ -176,9 +176,8 @@ struct Call {
 struct Pending {
     request_id: String,
     kind: DecisionKind,
-    tool: String,
     input: Value,
-    suggestions: Option<Value>,
+    rules: Value,
     decisions: Vec<(NodeId, Option<Answer>)>,
 }
 
@@ -376,12 +375,12 @@ fn content_text(content: &Value) -> Option<String> {
 }
 
 pub(crate) fn control_response(request_id: &str, outcome: std::result::Result<Value, String>) -> Value {
-    let mut response = match outcome {
-        Ok(response) => json!({"subtype": "success", "response": response}),
-        Err(error) => json!({"subtype": "error", "error": error}),
+    let (subtype, key, payload) = match outcome {
+        Ok(response) => ("success", "response", response),
+        Err(error) => ("error", "error", Value::String(error)),
     };
-    response["request_id"] = request_id.into();
-    let mut line = json!({"type": "control_response", "response": response});
+    let mut line = json!({"type": "control_response", "response": {"request_id": request_id, "subtype": subtype}});
+    line["response"][key] = payload;
     line.sort_all_objects();
     line
 }
@@ -1193,7 +1192,7 @@ impl Mapper {
             "result" => self.on_result(&raw),
             "rate_limit_event" => self.record_rate_limit(&raw["rate_limit_info"], None),
             "command_lifecycle" => self.command_lifecycle(&raw),
-            "control_request" => return self.on_control(&raw),
+            "control_request" => return self.on_control(raw),
             "control_cancel_request" => raw["request_id"].as_str().map_or(Ok(()), |id| self.on_cancel(id)),
             "stream_event" | "keep_alive" | "tool_progress" => Ok(()),
             _ => self.ext(kind, &raw),
@@ -1973,8 +1972,9 @@ impl Mapper {
         self.end_turn(status, !stopped)
     }
 
-    fn on_control(&mut self, raw: &Value) -> Result<Option<Output>> {
-        let (request_id, request) = (raw["request_id"].as_str().unwrap_or_default(), &raw["request"]);
+    fn on_control(&mut self, mut raw: Value) -> Result<Option<Output>> {
+        let mut request = raw.get_mut("request").map(Value::take).unwrap_or_default();
+        let request_id = raw["request_id"].as_str().unwrap_or_default();
         let error = |e: String| Ok(Some(Output::Write(control_response(request_id, Err(e)))));
         match request["subtype"].as_str().unwrap_or_default() {
             _ if request.is_null() => error("missing request".to_owned()),
@@ -1984,21 +1984,22 @@ impl Mapper {
             }
             "mcp_message" => {
                 let server = request["server_name"].as_str().unwrap_or_default().to_owned();
-                Ok(Some(Output::Mcp { request_id: request_id.to_owned(), server, message: request["message"].clone() }))
+                Ok(Some(Output::Mcp { request_id: request_id.to_owned(), server, message: request["message"].take() }))
             }
             other => error(format!("unsupported control request `{other}`")),
         }
     }
 
-    fn on_can_use_tool(&mut self, request_id: &str, request: &Value, foreground: bool) -> Result<Option<Output>> {
+    fn on_can_use_tool(&mut self, request_id: &str, mut request: Value, foreground: bool) -> Result<Option<Output>> {
         if self.turn().is_some_and(|turn| self.stop_pending(turn)) {
             let deny = json!({"behavior": "deny", "message": "The turn was interrupted."});
             return Ok(Some(Output::Write(control_response(request_id, Ok(deny)))));
         }
         let turn = self.current_turn()?;
+        let suggestions = request.get_mut("permission_suggestions").map(Value::take);
         let (tool, input) = (request["tool_name"].as_str().unwrap_or_default(), &request["input"]);
         if tool == "Bash" && self.effective_approval_mode().as_deref() == Some("bypassPermissions")
-            && let Some(reason) = removal_safety_reason(request)
+            && let Some(reason) = removal_safety_reason(&request)
         {
             let deny = json!({"behavior": "deny", "message": format!("The desktop declined this request in Bypass permissions mode. Claude reported: {reason}")});
             return Ok(Some(Output::Write(control_response(request_id, Ok(deny)))));
@@ -2016,6 +2017,7 @@ impl Mapper {
             attrs.extend(title.map(|t| (attr::TITLE, t.into())));
             attrs
         };
+        let mut rules = Value::Null;
         let asks: Vec<_> = match kind {
             DecisionKind::Question => input["questions"].as_array().into_iter().flatten().map(|q| {
                 let mut attrs = base(q["header"].as_str().map(str::to_owned));
@@ -2040,7 +2042,10 @@ impl Mapper {
                     None => pretty_json(input),
                 };
                 if self.delegated_mode.is_none() {
-                    attrs.push(("x-claude-session-permissions", pretty_json(&session_permission_rules(tool, request.get("permission_suggestions"))).into()));
+                    let null_preview = suggestions == Some(Value::Null);
+                    rules = session_permission_rules(tool, suggestions.filter(|s| !s.is_null()));
+                    let preview = if null_preview { &Value::Null } else { &rules };
+                    attrs.push(("x-claude-session-permissions", pretty_json(preview).into()));
                 }
                 vec![(attrs, text)]
             }
@@ -2054,10 +2059,10 @@ impl Mapper {
             self.ledger.wait(decision);
             decisions.push((decision, None));
         }
-        let suggestions = self.delegated_mode.is_none().then(|| request.get("permission_suggestions").filter(|s| !s.is_null()).cloned()).flatten();
-        let pending = Pending { request_id: request_id.to_owned(), kind, tool: tool.to_owned(), input: input.clone(), suggestions, decisions };
+        let input = request.get_mut("input").map(Value::take).unwrap_or_default();
+        let mut pending = Pending { request_id: request_id.to_owned(), kind, input, rules, decisions };
         if pending.decisions.is_empty() {
-            return Ok(Some(Output::Write(control_response(request_id, Ok(permission_response(&pending))))));
+            return Ok(Some(Output::Write(control_response(request_id, Ok(permission_response(&mut pending))))));
         }
         self.pending.push(pending);
         self.w().set(turn, attr::STATUS, TurnStatus::Waiting)?;
@@ -2103,8 +2108,8 @@ impl Mapper {
         if self.pending[at].decisions.iter().any(|(_, a)| a.is_none()) {
             return Ok(None);
         }
-        let pending = self.pending.remove(at);
-        let response = permission_response(&pending);
+        let mut pending = self.pending.remove(at);
+        let response = permission_response(&mut pending);
         if pending.kind == DecisionKind::Plan {
             if response["behavior"] == "allow" {
                 let restored = self.effective_approval_mode();
@@ -2142,25 +2147,21 @@ fn removal_safety_reason(request: &Value) -> Option<&str> {
 
 fn pretty_json(value: &Value) -> String { serde_json::to_string_pretty(value).unwrap_or_default() }
 
-fn session_permission_rules(tool: &str, suggestions: Option<&Value>) -> Value {
-    let mut rules = suggestions.cloned().unwrap_or_else(|| json!([{"type": "addRules", "rules": [{"toolName": tool}], "behavior": "allow"}]));
+fn session_permission_rules(tool: &str, suggestions: Option<Value>) -> Value {
+    let mut rules = suggestions.unwrap_or_else(|| json!([{"type": "addRules", "rules": [{"toolName": tool}], "behavior": "allow"}]));
     for rule in rules.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
         drop(rule.insert("destination".into(), "session".into()));
     }
     rules
 }
 
-fn permission_response(pending: &Pending) -> Value {
+fn permission_response(pending: &mut Pending) -> Value {
     let first = pending.decisions.first().and_then(|(_, a)| a.as_ref());
     let value = first.and_then(|a| a.values.first()).map_or("", String::as_str);
     let reason = first.and_then(|a| a.reason.as_deref());
-    let mut input = pending.input.clone();
+    let mut input = pending.input.take();
     match (pending.kind, value) {
-        (DecisionKind::Approval, answer::ALLOW_SESSION) => {
-            let rules = session_permission_rules(&pending.tool, pending.suggestions.as_ref());
-            return json!({"behavior": "allow", "updatedInput": input, "updatedPermissions": rules});
-        }
-        (DecisionKind::Approval, answer::ALLOW_ONCE) | (DecisionKind::Plan, answer::APPROVE) => {}
+        (DecisionKind::Approval, answer::ALLOW_ONCE | answer::ALLOW_SESSION) | (DecisionKind::Plan, answer::APPROVE) => {}
         (DecisionKind::Approval, _) => return json!({"behavior": "deny", "message": reason.unwrap_or("The user denied this tool call.")}),
         (DecisionKind::Plan, answer::EDIT) => {
             if let (Some(plan), Some(object)) = (reason, input.as_object_mut()) {
@@ -2169,19 +2170,21 @@ fn permission_response(pending: &Pending) -> Value {
         }
         (DecisionKind::Plan, _) => return json!({"behavior": "deny", "message": reason.unwrap_or("The user rejected the plan.")}),
         _ => {
-            let questions = pending.input["questions"].as_array();
-            let mut answers = serde_json::Map::new();
-            for (at, (_, answer)) in pending.decisions.iter().enumerate() {
-                if let (Some(question), Some(answer)) = (questions.and_then(|q| q.get(at)?["question"].as_str()), answer) {
-                    answers.insert(question.to_owned(), answer.values.join(", ").into());
-                }
-            }
+            let questions = input["questions"].as_array().into_iter().flatten();
+            let answers = questions.zip(&pending.decisions).filter_map(|(question, (_, answer))| {
+                Some((question["question"].as_str()?.to_owned(), answer.as_ref()?.values.join(", ").into()))
+            }).collect();
             if let Some(object) = input.as_object_mut() {
                 object.insert("answers".into(), Value::Object(answers));
             }
         }
     }
-    json!({"behavior": "allow", "updatedInput": input})
+    let mut allowed = json!({"behavior": "allow"});
+    allowed["updatedInput"] = input;
+    if pending.kind == DecisionKind::Approval && value == answer::ALLOW_SESSION {
+        allowed["updatedPermissions"] = pending.rules.take();
+    }
+    allowed
 }
 
 #[cfg(test)]

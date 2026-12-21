@@ -526,7 +526,7 @@ fn approval_without_linked_call_preserves_input_and_session_scope() {
     let mut mapper = Mapper::create(sink.clone(), &SessionConfig::default()).unwrap();
     let turn = mapper.open_turn(&owner_prompt("Check the current branch"), "turn").unwrap();
     let input = json!({"command": "git branch --show-current"});
-    mapper.on_can_use_tool("permission-request", &json!({
+    mapper.on_can_use_tool("permission-request", json!({
         "tool_name": "Bash", "tool_use_id": "unseen-call", "description": "Show the current branch", "input": input,
         "permission_suggestions": [
             {"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "git branch *"}],
@@ -545,20 +545,23 @@ fn approval_without_linked_call_preserves_input_and_session_scope() {
 
 #[test]
 fn allow_session_rewrites_suggestion_destinations_to_session() {
-    let pending = Pending {
-        request_id: "req-1".into(),
-        kind: DecisionKind::Approval,
-        tool: "Bash".into(),
-        input: json!({"command": "ls"}),
-        suggestions: Some(json!([
+    let (sink, mut mapper) = mapper_fixture("allow-session");
+    mapper.handle(json!({"type": "control_request", "request_id": "req-1", "request": {
+        "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"},
+        "permission_suggestions": [
             {"type": "addRules", "rules": [{"toolName": "Bash"}], "behavior": "allow", "destination": "localSettings"},
             {"type": "addRules", "rules": [{"toolName": "Read"}], "behavior": "allow", "destination": "userSettings"},
             {"type": "setMode", "mode": "acceptEdits", "destination": "projectSettings"}
-        ])),
-        decisions: vec![(NodeId(1), Some(Answer { values: vec![answer::ALLOW_SESSION.into()], reason: None, by: "u".into() }))],
-    };
-    let resp = permission_response(&pending);
+        ]
+    }})).unwrap();
+    let dom = sink.dom();
+    let card = dom.iter().find(|node| node.is_waiting_decision()).unwrap();
+    let answer = Answer { values: vec![answer::ALLOW_SESSION.into()], reason: None, by: "u".into() };
+    let line = mapper.answer(card.id, answer).unwrap().unwrap();
+    let resp = &line["response"]["response"];
+    assert_eq!(resp["updatedInput"], json!({"command":"ls"}));
     let perms = resp["updatedPermissions"].as_array().unwrap();
+    assert_eq!(resp["updatedPermissions"], serde_json::from_str::<Value>(card.str_attr("x-claude-session-permissions").unwrap()).unwrap());
     assert_eq!(perms.len(), 3);
     assert!(perms.iter().all(|p| p["destination"] == "session"));
     assert_eq!(perms[0]["rules"][0]["toolName"], "Bash");
