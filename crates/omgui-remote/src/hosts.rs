@@ -18,7 +18,7 @@ pub enum AgentSocket {
     Disabled,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Endpoint {
     pub alias: String,
     pub hostname: String,
@@ -38,6 +38,28 @@ pub struct Host {
 impl Host {
     pub fn hops(&self) -> impl Iterator<Item = &Endpoint> {
         self.jumps.iter().chain(std::iter::once(&self.target))
+    }
+
+    pub(crate) fn check_action(&self, action: Action) -> Result<()> {
+        if self.entry.read_only && action.mutates() {
+            return Err(refused(format!("host is read only; {action} refused")));
+        }
+        if action == Action::Command && !self.entry.commands {
+            return Err(refused("commands are not allowed on this host"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_path(&self, normalized: &str) -> Result<Vec<String>> {
+        let paths = &self.entry.allowed_paths;
+        if paths.is_empty() {
+            return Err(refused(format!("{normalized} refused: no paths are allowed on this host")));
+        }
+        let prefixes: Vec<_> = paths.iter().filter_map(|p| normalize(p).ok()).collect();
+        if prefixes.iter().any(|p| within(normalized, p)) {
+            return Ok(prefixes);
+        }
+        Err(refused(format!("{normalized} is outside the allowed paths ({})", paths.join(", "))))
     }
 }
 
@@ -66,34 +88,6 @@ pub(crate) fn refused(why: impl std::fmt::Display) -> Error {
     err(Errc::PermissionDenied, format!("refused by host limits: {why}"))
 }
 
-pub(crate) trait Limits {
-    fn check_action(&self, action: Action) -> Result<()>;
-    fn check_path(&self, normalized: &str) -> Result<Vec<String>>;
-}
-
-impl Limits for RemoteHost {
-    fn check_action(&self, action: Action) -> Result<()> {
-        if self.read_only && action.mutates() {
-            return Err(refused(format!("host is read only; {action} refused")));
-        }
-        if action == Action::Command && !self.commands {
-            return Err(refused("commands are not allowed on this host"));
-        }
-        Ok(())
-    }
-
-    fn check_path(&self, normalized: &str) -> Result<Vec<String>> {
-        if self.allowed_paths.is_empty() {
-            return Err(refused(format!("{normalized} refused: no paths are allowed on this host")));
-        }
-        let prefixes: Vec<_> = self.allowed_paths.iter().filter_map(|p| normalize(p).ok()).collect();
-        if prefixes.iter().any(|p| within(normalized, p)) {
-            return Ok(prefixes);
-        }
-        Err(refused(format!("{normalized} is outside the allowed paths ({})", self.allowed_paths.join(", "))))
-    }
-}
-
 pub(crate) fn normalize(path: &str) -> Result<String> {
     if path.contains('\0') {
         return Err(refused("path contains a NUL byte"));
@@ -120,14 +114,6 @@ pub(crate) fn within(path: &str, prefix: &str) -> bool {
     prefix == "/" || path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-pub(crate) fn split(path: &str) -> (&str, &str) {
-    match path.rfind('/') {
-        Some(0) => ("/", &path[1..]),
-        Some(i) => (&path[..i], &path[i + 1..]),
-        None => ("/", path),
-    }
-}
-
 const MAX_JUMPS: usize = 16;
 
 #[derive(Clone, Debug)]
@@ -145,7 +131,7 @@ impl OpenSshCli {
         omgui_ssh::aliases(&self.config)
     }
 
-    pub fn lookup(&self, host: &str, user: Option<&str>, port: Option<u16>) -> Result<ResolvedHost> {
+    fn lookup(&self, host: &str, user: Option<&str>, port: Option<u16>) -> Result<(Endpoint, Option<String>)> {
         let mut command = std::process::Command::new(&self.program);
         let config = if self.config.is_file() { self.config.display().to_string() } else { "none".to_owned() };
         command.no_window().arg("-G").arg("-F").arg(config);
@@ -163,38 +149,32 @@ impl OpenSshCli {
         if !output.status.success() {
             return fail(Errc::InvalidArgument, format!("resolving {host}: ssh -G: {}", String::from_utf8_lossy(&output.stderr).trim()));
         }
-        let resolved = ResolvedHost::parse(&String::from_utf8_lossy(&output.stdout));
-        if resolved.hostname.is_empty() || resolved.port == 0 {
-            return fail(Errc::InvalidArgument, format!("resolving {host}: ssh -G printed no hostname or port"));
-        }
-        Ok(resolved)
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ResolvedHost {
-    pub hostname: String,
-    pub user: String,
-    pub port: u16,
-    pub proxy_jump: Option<String>,
-    pub identity_agent: Option<String>,
-}
-
-impl ResolvedHost {
-    fn parse(text: &str) -> Self {
-        let mut out = Self::default();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut endpoint = Endpoint { alias: host.to_owned(), ..Endpoint::default() };
+        let mut proxy_jump = None;
+        let mut agent = None;
         for (key, value) in text.lines().filter_map(|l| l.trim().split_once(' ')) {
-            let set = || (!value.eq_ignore_ascii_case("none")).then(|| value.to_owned());
+            let setting = || (!value.eq_ignore_ascii_case("none")).then_some(value);
             match key {
-                "hostname" => out.hostname = value.to_owned(),
-                "user" => out.user = value.to_owned(),
-                "port" => out.port = value.parse().unwrap_or(0),
-                "proxyjump" => out.proxy_jump = set(),
-                "identityagent" => out.identity_agent = set(),
+                "hostname" => endpoint.hostname = value.to_owned(),
+                "user" => endpoint.user = value.to_owned(),
+                "port" => endpoint.port = value.parse().unwrap_or(0),
+                "proxyjump" => proxy_jump = setting().map(str::to_owned),
+                "identityagent" => agent = setting(),
                 _ => {}
             }
         }
-        out
+        if endpoint.hostname.is_empty() || endpoint.port == 0 {
+            return fail(Errc::InvalidArgument, format!("resolving {host}: ssh -G printed no hostname or port"));
+        }
+        endpoint.agent = match agent {
+            None | Some("SSH_AUTH_SOCK" | "$SSH_AUTH_SOCK") => AgentSocket::Default,
+            Some(v) => AgentSocket::Path(match v.strip_prefix('~').and_then(|path| path.strip_prefix(std::path::is_separator)) {
+                Some(rest) => omgui_exec::paths::home().unwrap_or_default().join(rest),
+                None => PathBuf::from(v),
+            }),
+        };
+        Ok((endpoint, proxy_jump))
     }
 }
 
@@ -237,8 +217,8 @@ fn chain(ssh: &OpenSshCli, host: &str, user: Option<&str>, port: Option<u16>, ju
     if stack.len() > MAX_JUMPS {
         return too_deep(&stack[0]);
     }
-    let resolved = ssh.lookup(host, user, port)?;
-    let list = jump.or(resolved.proxy_jump.as_deref()).filter(|l| !l.eq_ignore_ascii_case("none"));
+    let (target, proxy_jump) = ssh.lookup(host, user, port)?;
+    let list = jump.or(proxy_jump.as_deref()).filter(|l| !l.eq_ignore_ascii_case("none"));
     let mut jumps = Vec::new();
     for (i, spec) in list.into_iter().flat_map(|l| l.split(',')).enumerate() {
         let (h, u, p) = parse_jump(spec.trim()).map_err(|message| err(Errc::InvalidArgument, format!("resolving {host}: {message}")))?;
@@ -249,25 +229,13 @@ fn chain(ssh: &OpenSshCli, host: &str, user: Option<&str>, port: Option<u16>, ju
             jumps = before;
             jumps.push(first);
         } else {
-            jumps.push(endpoint(h, ssh.lookup(h, u, p)?));
+            jumps.push(ssh.lookup(h, u, p)?.0);
         }
     }
     if jumps.len() > MAX_JUMPS {
         return too_deep(host);
     }
-    Ok((endpoint(host, resolved), jumps))
-}
-
-fn endpoint(alias: &str, r: ResolvedHost) -> Endpoint {
-    let agent = match r.identity_agent.as_deref() {
-        None | Some("SSH_AUTH_SOCK" | "$SSH_AUTH_SOCK") => AgentSocket::Default,
-        Some(v) if v.eq_ignore_ascii_case("none") => AgentSocket::Disabled,
-        Some(v) => AgentSocket::Path(match v.strip_prefix('~').and_then(|path| path.strip_prefix(std::path::is_separator)) {
-            Some(rest) => omgui_exec::paths::home().unwrap_or_default().join(rest),
-            None => PathBuf::from(v),
-        }),
-    };
-    Endpoint { alias: alias.to_owned(), hostname: r.hostname, port: r.port, user: r.user, agent }
+    Ok((target, jumps))
 }
 
 fn parse_jump(spec: &str) -> std::result::Result<(&str, Option<&str>, Option<u16>), String> {

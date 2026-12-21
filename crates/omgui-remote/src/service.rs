@@ -1,7 +1,7 @@
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result, err, fail};
 use omgui_exec::exec::shell_quote;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -15,7 +15,7 @@ use omgui_net::NetdSlot;
 use omgui_bus_api::trust::{Action as SshAction, TlsVerifySigner};
 
 use crate::audit::{Action, Audit, Outcome};
-use crate::hosts::{Host, HostRegistry, Limits, normalize, refused, split, within};
+use crate::hosts::{Host, HostRegistry, normalize, refused, within};
 use crate::netd::{Connections, ExecEnd, ExecOutput, FileAttributes, Session, Shell, Signer, WriteMode};
 use crate::prompts::{Approval, ApprovalRequest, PromptQueue};
 
@@ -193,9 +193,9 @@ impl RemoteService {
         if approved.is_some_and(|grant| !Arc::ptr_eq(&current, grant)) {
             return fail(Errc::Rejected, format!("host `{host}` changed while approval was pending; ask again"));
         }
-        current.entry.check_action(action)?;
+        current.check_action(action)?;
         let prefixes = match path {
-            Some(path) => current.entry.check_path(&normalize(path)?)?,
+            Some(path) => current.check_path(&normalize(path)?)?,
             None => Vec::new(),
         };
         let check = self.peer_authority.locked().clone();
@@ -238,15 +238,11 @@ impl RemoteService {
             return Ok(());
         }
         let key = (session_id.to_owned(), host.name.clone(), action == Action::Command);
-        {
-            let mut grants = self.grants.locked();
-            if let Some(granted) = grants.get(&key) {
-                if Arc::ptr_eq(granted, host) {
-                    return Ok(());
-                }
-                grants.remove(&key);
-            }
-        }
+        let key = match self.grants.locked().entry(key) {
+            Entry::Occupied(grant) if Arc::ptr_eq(grant.get(), host) => return Ok(()),
+            Entry::Occupied(grant) => grant.remove_entry().0,
+            Entry::Vacant(slot) => slot.into_key(),
+        };
         let request = ApprovalRequest { session_id: session_id.to_owned(), host: host.name.clone(), action, target: target.to_owned(), detail };
         match self.prompts.approve(request).await {
             Approval::AllowOnce => Ok(()),
@@ -280,10 +276,10 @@ impl RemoteService {
 
     async fn bash_inner(&self, session_id: &str, args: &BashArgs, command: &str, cancel: &CancellationToken) -> Result<ExecOutput> {
         let host = self.host(&args.host)?;
-        host.entry.check_action(Action::Command)?;
+        host.check_action(Action::Command)?;
         Errc::InvalidArgument.reject_if(args.command.trim().is_empty(), "command is empty")?;
         if let Some(cwd) = args.cwd.as_deref() {
-            host.entry.check_path(&normalize(cwd)?)?;
+            host.check_path(&normalize(cwd)?)?;
         }
         let check_access = |approved: Option<&Arc<Host>>| self.check_peer_access(session_id, &host.name, Action::Command, args.cwd.as_deref(), approved);
         check_access(None)?;
@@ -312,7 +308,7 @@ impl RemoteService {
     pub async fn open_shell(&self, host: &str, cols: u16, rows: u16) -> Result<Shell> {
         let result = async {
             let host = self.host(host)?;
-            host.entry.check_action(Action::Terminal)?;
+            host.check_action(Action::Terminal)?;
             self.session(&host).await?.open_shell(cols, rows).await
         };
         self.audited(TERMINAL_SESSION, host, Action::Terminal, "login shell", result.await, |_| (Outcome::Ok, format!("{cols}x{rows}")))
@@ -341,10 +337,10 @@ impl RemoteService {
 
     async fn file_inner(&self, session_id: &str, host: &str, op: &FileOp, action: Action, target: &mut String) -> Result<FileOutput> {
         let host = self.host(host)?;
-        host.entry.check_action(action)?;
+        host.check_action(action)?;
         let requested = normalize(target)?;
         target.clone_from(&requested);
-        host.entry.check_path(&requested)?;
+        host.check_path(&requested)?;
         match op {
             FileOp::Write(content) => check_size(&requested, content.len())?,
             FileOp::Edit { old, .. } if old.is_empty() => return fail(Errc::InvalidArgument, "edit needs a non-empty `old` string"),
@@ -400,8 +396,8 @@ async fn real_target(host: &Host, sftp: &Session, path: &str, creating: bool, pr
         if sftp.stat(path, false).await?.is_some() {
             return Err(refused(format!("{path} references an unresolved target")));
         }
-        let (dir, name) = split(path);
-        let dir = sftp.realpath(dir).await?;
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("/", path));
+        let dir = sftp.realpath(if dir.is_empty() { "/" } else { dir }).await?;
         format!("{}/{name}", dir.trim_end_matches('/'))
     } else {
         sftp.realpath(path).await?

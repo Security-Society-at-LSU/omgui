@@ -59,20 +59,18 @@ impl RemoteService {
         let client = self.slot.get_or_spawn(signer).await?;
         let prompts = Arc::downgrade(&self.prompts);
         let connections = Arc::downgrade(&self.connections);
+        let pending = move |operation: &str| {
+            let prompts = prompts.upgrade()?;
+            let cancel = connections.upgrade()?.locked().get(operation)?.clone();
+            Some((prompts, cancel))
+        };
         client.register_handler(
             "ssh.host_key_prompt",
             Arc::new(move |params| {
-                let prompts = prompts.clone();
-                let connections = connections.clone();
+                let pending = pending.clone();
                 Box::pin(async move {
                     let p: Prompt = serde_json::from_value(params)?;
-                    let Some(prompts) = prompts.upgrade() else {
-                        return Ok(Value::Bool(false));
-                    };
-                    let Some(cancel) = connections
-                        .upgrade()
-                        .and_then(|live| live.locked().get(&p.operation).cloned())
-                    else {
+                    let Some((prompts, cancel)) = pending(&p.operation) else {
                         return Ok(Value::Bool(false));
                     };
                     let accepted = tokio::select! {
@@ -189,9 +187,8 @@ impl Session {
                 _netd: Arc::clone(&self.netd),
             },
             writer: ShellWriter {
-                host: self.host,
                 frames: Some(frames),
-                _netd: self.netd,
+                session: self,
             },
         })
     }
@@ -284,9 +281,8 @@ pub struct ShellReader {
 }
 
 pub struct ShellWriter {
-    host: String,
     frames: Option<mpsc::Sender<ShellFrame>>,
-    _netd: Arc<NetdClient>,
+    session: Session,
 }
 
 pub struct Shell {
@@ -333,11 +329,11 @@ async fn write_shell_frames(mut pipe: BoxWriter, mut receiver: mpsc::Receiver<Sh
 
 impl ShellWriter {
     pub fn host(&self) -> &str {
-        &self.host
+        &self.session.host
     }
 
     async fn send(&self, frame: Vec<u8>) -> Result<()> {
-        let closed = || err(Errc::Closed, format!("the shell on {} is closed", self.host));
+        let closed = || err(Errc::Closed, format!("the shell on {} is closed", self.host()));
         let sender = self.frames.as_ref().ok_or_else(closed)?;
         let (sent, result) = oneshot::channel();
         sender.send((frame, sent)).await.map_err(|_| closed())?;
@@ -356,10 +352,9 @@ impl ShellWriter {
     }
 
     pub async fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        let mut frame = vec![RESIZE];
-        frame.extend_from_slice(&cols.to_be_bytes());
-        frame.extend_from_slice(&rows.to_be_bytes());
-        self.send(frame).await
+        let [col_hi, col_lo] = cols.to_be_bytes();
+        let [row_hi, row_lo] = rows.to_be_bytes();
+        self.send(vec![RESIZE, col_hi, col_lo, row_hi, row_lo]).await
     }
 
     pub async fn close(&mut self) -> Result<()> {

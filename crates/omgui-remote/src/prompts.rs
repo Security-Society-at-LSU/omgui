@@ -120,19 +120,20 @@ impl PromptQueue {
     }
 
     pub fn answer<R: Send + 'static>(&self, id: u64, reply: R) -> bool {
-        let mut queue = self.queue.locked();
-        if !queue.pending.get(&id).is_some_and(|(_, tx)| tx.is::<oneshot::Sender<R>>()) {
+        let answer = self.queue.locked().pending.extract_if(id..=id, |_, (_, tx)| tx.is::<oneshot::Sender<R>>()).next();
+        let Some((_, (_, tx))) = answer else {
             return false;
-        }
-        let tx = queue.pending.remove(&id).and_then(|(_, tx)| tx.downcast::<oneshot::Sender<R>>().ok());
-        drop(queue);
+        };
         self.bump();
-        tx.is_some_and(|tx| tx.send(reply).is_ok())
+        tx.downcast::<oneshot::Sender<R>>().is_ok_and(|tx| tx.send(reply).is_ok())
     }
 
     pub fn deny_session(&self, session_id: &str) {
-        for view in self.pending().into_iter().filter(|v| matches!(&v.prompt, Prompt::Approval(r) if r.session_id == session_id)) {
-            self.answer(view.id, Approval::Deny { reason: Some("the session ended".into()) });
+        let ids: Vec<_> = self.queue.locked().pending.iter().filter_map(|(&id, (prompt, _))| {
+            matches!(prompt, Prompt::Approval(r) if r.session_id == session_id).then_some(id)
+        }).collect();
+        for id in ids {
+            self.answer(id, Approval::Deny { reason: Some("the session ended".into()) });
         }
     }
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::{Arc, Mutex, Weak};
 
 use futures::StreamExt;
@@ -133,12 +133,9 @@ impl Peers for Application {
     }
 
     fn close_remote_session(&self, binding: &RemoteBinding) -> bool {
-        let retired = {
-            let mut bindings = self.0.remote.bindings.locked();
-            if !bindings.open.get(binding.id()).is_some_and(|open| open.binding.same_binding(binding)) {
-                return false;
-            }
-            bindings.open.remove(binding.id())
+        let retired = match self.0.remote.bindings.locked().open.entry(binding.id().clone()) {
+            Entry::Occupied(open) if open.get().binding.same_binding(binding) => open.remove(),
+            _ => return false,
         };
         drop(retired);
         true
