@@ -1,5 +1,6 @@
 use super::*;
 
+use omgui_core_api::TurnStatus;
 use omgui_harness_runtime::HarnessSession;
 use std::collections::BTreeMap;
 
@@ -181,18 +182,18 @@ pub(crate) fn with_local_dom<T>(app: &Runtime, id: &str, read: impl FnOnce(&Dom)
 }
 
 impl Descendant {
-    fn with_transcript<T>(&self, app: &Runtime, read: impl FnOnce(&Dom) -> T) -> Option<T> {
+    fn with_transcript<T>(&self, app: &Runtime, read: impl FnOnce(&Dom, &Node) -> T) -> Option<T> {
         with_local_dom(app, &self.id, |dom| {
             let root = dom.root()?;
             (self.call.is_some() && root.int_attr(attr::PARENT_CALL) == self.call
                 && root.str_attr(attr::PARENT_SESSION) == Some(self.parent.as_str())
-                && root.str_attr(attr::DELEGATED_ACCESS).is_some()).then(|| read(dom))
+                && root.str_attr(attr::DELEGATED_ACCESS).is_some()).then(|| read(dom, root))
         }).flatten()
     }
 
     fn check_access(&self, app: &Runtime, caller_access: AccessLevel) -> Result<(), &'static str> {
         let recorded = self.access.ok_or("access_escalation_denied")?;
-        let journal = self.with_transcript(app, |dom| dom.root().and_then(grant));
+        let journal = self.with_transcript(app, |_, root| grant(root));
         if recorded > caller_access || journal.is_some_and(|access| access.is_none_or(|access| access > caller_access)) {
             return Err("access_escalation_denied");
         }
@@ -201,7 +202,7 @@ impl Descendant {
 
     fn binding(&self, app: &Runtime) -> Option<Arc<dyn HarnessSession>> {
         let harness = app.session(&self.id)?.live_harness()?;
-        self.with_transcript(app, |_| ()).map(|()| harness)
+        self.with_transcript(app, |_, _| harness)
     }
 
     fn send_binding(&self, app: &Runtime, access: AccessLevel) -> Result<Arc<dyn HarnessSession>, &'static str> {
@@ -213,14 +214,14 @@ impl Descendant {
         let live = app.state.interop.live.get(&self.id).is_some_and(|child| child.parent == self.parent);
         let idle = if live { "working" } else { self.status };
         let Some(session) = app.session(&self.id).filter(|session| session.live_harness().is_some()) else { return idle };
-        self.with_transcript(app, |dom| {
+        self.with_transcript(app, |dom, _| {
             let turn = dom.turns().next_back();
-            let status = turn.and_then(|turn| turn.str_attr(attr::STATUS)).and_then(TurnStatus::parse);
-            if status == Some(TurnStatus::Waiting) || turn.is_some_and(|turn| {
-                turn.is_open_turn() && dom.waiting_decisions().any(|node| dom.ancestors(node.id).any(|a| a.id == turn.id))
+            if turn.is_some_and(|turn| {
+                turn.str_attr(attr::STATUS) == Some(TurnStatus::Waiting.as_str())
+                    || turn.is_open_turn() && dom.waiting_decisions().any(|node| dom.ancestors(node.id).any(|a| a.id == turn.id))
             }) { return "waiting_for_input"; }
             if live || session.sent || sessions::dom_busy(dom) { return "working"; }
-            completed_turn(status).map_or(self.status, task_state)
+            turn.and_then(completed_status).map_or(self.status, task_state)
         }).unwrap_or(idle)
     }
 
@@ -230,9 +231,9 @@ impl Descendant {
 }
 
 pub fn direct_children(dom: &Dom, parent: &str) -> Vec<Descendant> {
-    delegations(dom).filter(|job| job.bool_attr(attr::DELEGATION_DETACHED) != Some(true)).filter_map(|job| {
+    delegations(dom).filter(|job| !job_detached(job)).filter_map(|job| {
         let id = job.str_attr(attr::SESSION)?.to_owned();
-        let status = task_state(stored_status(job));
+        let status = task_state(completed_status(job).unwrap_or(JobStatus::Cancelled));
         let call = if runner_job(dom, job) { Some(job.id.0 as i64) } else { job.int_attr(attr::CALL) };
         Some(Descendant { id, parent: parent.to_owned(), call,
             title: job.str_attr(attr::TITLE).map(str::to_owned),
@@ -246,7 +247,7 @@ fn descendants(app: &Runtime, caller: &str) -> BTreeMap<String, Descendant> {
     while let Some(child) = pending.pop() {
         if child.id == caller { continue; }
         let std::collections::btree_map::Entry::Vacant(slot) = children.entry(child.id.clone()) else { continue };
-        pending.extend(child.with_transcript(app, |dom| direct_children(dom, &child.id)).unwrap_or_default());
+        pending.extend(child.with_transcript(app, |dom, _| direct_children(dom, &child.id)).unwrap_or_default());
         slot.insert(child);
     }
     children
@@ -259,10 +260,9 @@ pub(crate) fn handle(app: &mut Runtime, caller: &str, operation: Operation, acce
         Operation::List => Ok(Answer::Output(response(json!({"sessions":children.values().map(|child| child.info(app)).collect::<Vec<_>>()})))),
         Operation::Read(args) => {
             let child = find(&args.id)?;
-            let output = child.with_transcript(app, |dom| dom.root().map(|root|
-                omgui_projects::transcript_page(dom, root.id, &args.id, READ, args.offset, args.max_bytes)
-            )).flatten().ok_or("session_not_found")?;
-            Ok(Answer::Output(output))
+            child.with_transcript(app, |dom, root| {
+                Answer::Output(omgui_projects::transcript_page(dom, root.id, &args.id, READ, args.offset, args.max_bytes))
+            }).ok_or("session_not_found")
         }
         Operation::Send(args) => send_prompt(app, caller, find(&args.id)?, args, access),
         Operation::Wait(ids) => {

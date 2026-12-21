@@ -150,7 +150,7 @@ fn save(data: &Path, grant: &Grant) -> Result<()> {
 }
 
 fn omp(data: &Path) -> PathBuf {
-    let configured = omgui_settings::app::ConfigStore::in_dir(data).load().ok().and_then(|mut cfg| cfg.harness.executables.remove("omp"));
+    let configured = omgui_settings::app::ConfigStore::in_dir(data).into_config().ok().and_then(|mut cfg| cfg.harness.executables.remove("omp"));
     let program = configured.unwrap_or_else(|| "omp".into());
     which(&program).unwrap_or(program)
 }
