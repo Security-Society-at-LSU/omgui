@@ -390,15 +390,15 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
     entry.running = false;
   }
 
-  function queueRead(entry: ActiveTranscript, dirty = true) {
+  function queueRead(entry: ActiveTranscript, reason: 'refresh' | 'restart' | 'activate' = 'refresh') {
     if (!isActive(entry)) return;
     stopStream(entry, false);
     if (entry.loading) entry.loading.early = undefined;
-    entry.dirty ||= dirty;
+    entry.dirty ||= reason !== 'activate';
     clearTimeout(entry.timer);
     entry.timer = undefined;
     entry.pending = true;
-    if (!entry.running) void drain(entry);
+    if (!entry.running || (reason === 'restart' && entry.loading)) void drain(entry);
   }
 
   function activate(id: string) {
@@ -411,7 +411,7 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
       checkedAt: cached?.checkedAt ?? 0, turn: cached?.turn, dirty: !read, generation: 0, pending: false, running: false,
     };
     active.set(id, entry);
-    queueRead(entry, false);
+    queueRead(entry, 'activate');
     return entry;
   }
 
@@ -490,10 +490,9 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
           retireStream(entry, entry.read.data?.stream);
           stopStream(entry, false);
           publish(entry, {id: entry.id});
-          queueRead(entry);
+          queueRead(entry, 'restart');
         } else if (resync) {
-          if (!polling && entry.loading) entry.running = false;
-          queueRead(entry);
+          queueRead(entry, polling ? 'refresh' : 'restart');
         } else if (changed.includes(entry.id) && !receiveDeltas(entry, deltas)) {
           const data = entry.read.data;
           if ((data?.stream !== undefined && data.composerActivity?.kind !== 'tool') || entry.loading?.early) {

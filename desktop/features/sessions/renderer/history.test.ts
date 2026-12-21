@@ -308,3 +308,20 @@ test('a queued refresh confirms removal before selection changes', async () => {
   assert.deepEqual(removed, []);
   assert.equal(loader.getSnapshot().active?.id, row.id);
 });
+
+test('a coalesced invalidation confirms removal once even during sustained changes', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  let reads = 0;
+  const catalog = createSessionCatalog(async () => {
+    if (++reads === 1) return [row];
+    if (reads < 5) catalog.invalidate();
+    return [];
+  });
+  await catalog.refresh();
+  catalog.selectSession(row.id);
+  const removed: number[] = [];
+  catalog.onRemoved(() => removed.push(reads));
+  await catalog.refresh();
+  assert.deepEqual(removed, [3]);
+  catalog.cancel();
+});

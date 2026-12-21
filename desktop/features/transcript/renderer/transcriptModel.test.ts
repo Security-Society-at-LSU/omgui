@@ -680,3 +680,18 @@ test('promoting a failed delegated transcript retries it once', async () => {
   assert.equal(shown(), 'recovered');
   assert.equal(reads.length, 2);
 });
+
+test('a removal during recovery bypasses a hung delegated read', async () => {
+  const {store, reads} = transcripts();
+  const child = store.delegated('child');
+  const close = child.subscribe(() => {});
+  store.invalidate({resync: true, changed: [], removed: ['child']});
+  assert.equal(reads.length, 2);
+  reads[1].reject(new Error('No longer available'));
+  await Promise.resolve();
+  reads[0].resolve(transcript('stale'));
+  await Promise.resolve();
+  assert.equal(child.getSnapshot().error, 'No longer available');
+  assert.equal(child.getSnapshot().data, undefined);
+  close();
+});

@@ -175,6 +175,7 @@ export function createSessionCatalog(listSessions: () => Promise<SessionRow[]>) 
   }
 
   async function drain() {
+    let confirming: string | null = null;
     try {
       while (pending) {
         pending = false;
@@ -192,10 +193,15 @@ export function createSessionCatalog(listSessions: () => Promise<SessionRow[]>) 
           continue;
         }
         if (request !== generation) continue;
-        if (pending && selection.current && listed.has(selection.current) && !next.some(row => row.id === selection.current)) continue;
+        const previous = selection.current !== null && listed.has(selection.current) ? selection.current : null;
+        if (previous && previous !== confirming && (pending || timer !== undefined) && !next.some(row => row.id === previous)) {
+          confirming = previous;
+          void refresh({background: true});
+          continue;
+        }
+        confirming = null;
         const rows = reconcile(next);
         if (snapshot.history.status === 'ready' && snapshot.historyRows === rows) continue;
-        const previous = selection.current !== null && listed.has(selection.current) ? selection.current : null;
         publish({status: 'ready', rows});
         if (request === generation && previous !== null && selection.current === previous && !listed.has(previous)) {
           for (const listener of removed) listener(previous);
