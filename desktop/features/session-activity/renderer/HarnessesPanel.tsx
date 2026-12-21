@@ -39,7 +39,7 @@ export function HarnessesPanel({shown}: {shown: boolean}) {
     <section className="activity-tile" aria-label="Harnesses">
       <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
         <Heading level={2}>Harnesses</Heading>
-        <Button size="sm" variant="secondary" label={loading ? 'Rechecking…' : 'Recheck'}
+        <Button size="sm" label={loading ? 'Rechecking…' : 'Recheck'}
           isDisabled={loading || Boolean(busyId)} onClick={() => void recheck()} />
       </HStack>
       {error && <Text type="supporting" role="alert" className="activity-error">{error}</Text>}
@@ -60,17 +60,17 @@ export function HarnessesPanel({shown}: {shown: boolean}) {
                     <Text weight="semibold">{label}</Text>
                     <Text type="code" color="secondary">{id}</Text>
                     <Text type="supporting" className={toneClassName(status.tone)}>{status.label}</Text>
-                    {version && <Text type="supporting" color="secondary">{version}</Text>}
+                    {version && <Text type="supporting">{version}</Text>}
                   </HStack>
                   {isDefault ? (
                     <Text type="supporting" className="activity-tone-accent">New sessions</Text>
                   ) : (
-                    <Button size="sm" variant="secondary" label={busyId === id ? 'Updating…' : 'Use'}
+                    <Button size="sm" label={busyId === id ? 'Updating…' : 'Use'}
                       isDisabled={busy} onClick={() => void update(() => client().harnessesSetDefault(id), id)} />
                   )}
                 </HStack>
 
-                {detail && <Text type="supporting" color="secondary" className="harness-diagnostic">{detail}</Text>}
+                {detail && <Text type="supporting" className="harness-diagnostic">{detail}</Text>}
                 {executable && (
                   <Text type="code" color="secondary" className="harness-diagnostic">Path: {executable}</Text>
                 )}
@@ -80,7 +80,7 @@ export function HarnessesPanel({shown}: {shown: boolean}) {
 
                 {!harness.serverUrl && (
                   <HStack gap={2} wrap="wrap" vAlign="center">
-                    <Button size="sm" variant="secondary" label="Choose program…" isDisabled={busy}
+                    <Button size="sm" label="Choose program…" isDisabled={busy}
                       tooltip={`Pick the ${label} program instead of ${harness.program} on PATH`}
                       onClick={() => void update(() => client().harnessesChooseExecutable(id), id)} />
                     {harness.configured && (

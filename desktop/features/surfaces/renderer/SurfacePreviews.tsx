@@ -95,7 +95,7 @@ export function SurfaceReference({session, target, description, fallback, classN
 
   if (!enabled || !navigation) return fallback;
   if (preview === null && fallback !== undefined) return fallback;
-  if (optional && !preview) return <Text as="span" type="inherit" ref={element}>{fallback}</Text>;
+  if (optional && !preview) return <Text type="inherit" ref={element}>{fallback}</Text>;
   const uri = opened ?? preview?.uri ?? (kind === 'surface' ? value : undefined);
   const name = kind === 'url' ? new URL(value).host : kind === 'surface' ? description || value : value.split(/[/\\]/).at(-1) || value;
   const open = async () => {
@@ -114,18 +114,18 @@ export function SurfaceReference({session, target, description, fallback, classN
       setError(failure instanceof Error ? failure.message : 'Could not open this surface.');
     } finally { setBusy(false); }
   };
-  return <Text as="span" type="inherit" ref={element}
+  return <Text type="inherit" ref={element}
     className={className ? `surface-preview-reference ${className}` : 'surface-preview-reference'} data-transcript-text="">
     <SurfacePreviewCard name={name} description={description} kind={type} preview={preview}
       active={!!uri && navigation.active === uri} busy={busy} onOpen={() => void open()} />
-    {error && <Text as="span" type="supporting" role="alert">{error}</Text>}
+    {error && <Text type="supporting" role="alert">{error}</Text>}
   </Text>;
 }
 
 export function SurfaceGallery({session, references}: SurfaceGalleryProps) {
   if (references.length === 0) return null;
   return (
-    <Text as="span" type="inherit" className="surface-preview-gallery">
+    <Text type="inherit" className="surface-preview-gallery">
       {references.map(({target, label}) => (
         <SurfaceReference key={`${target.kind}\0${target.value}`} session={session} target={target}
           description={label} fallback={null} className="surface-preview-item" />

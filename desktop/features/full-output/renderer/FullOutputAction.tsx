@@ -21,8 +21,8 @@ function CopyFullOutput({sessionId, callId}: {sessionId: string; callId: string}
     }
   };
   return <HStack gap={2} wrap="wrap" vAlign="center">
-    <Button size="sm" variant="secondary" label="Copy full output" isDisabled={status === 'copying'} onClick={copy} />
-    <Text type="supporting" color="secondary" role="status">
+    <Button size="sm" label="Copy full output" isDisabled={status === 'copying'} onClick={copy} />
+    <Text type="supporting" role="status">
       {status === 'copying' ? 'Copying full output…'
         : status === 'copied' ? 'Full output copied.'
         : status === 'unavailable' ? unavailable
@@ -36,5 +36,5 @@ export function FullOutputAction({sessionId, output}: FullOutputActionProps) {
   if (!sessionId || !output) return null;
   return 'callId' in output
     ? <CopyFullOutput key={JSON.stringify([sessionId, output.callId])} sessionId={sessionId} callId={output.callId} />
-    : <Text type="supporting" color="secondary">{unavailable}</Text>;
+    : <Text type="supporting">{unavailable}</Text>;
 }

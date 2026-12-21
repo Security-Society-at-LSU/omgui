@@ -118,7 +118,7 @@ function SessionActivityContent({sessionId, sessions, onOpenTimeline, onJumpToCh
           {source && <Text color="secondary" maxLines={1}>{source}</Text>}
         </HStack>}
       </VStack>
-      {(sessionId || comparing) && <Button ref={comparisonToggle} size="sm" variant="secondary"
+      {(sessionId || comparing) && <Button ref={comparisonToggle} size="sm"
         icon={<Glyph name={comparing ? 'back' : 'compare'} />}
         aria-label={comparisonLabel} label={comparisonLabel}
         aria-expanded={comparing} aria-controls={comparing ? comparisonId : undefined}
@@ -139,7 +139,7 @@ function SessionActivityContent({sessionId, sessions, onOpenTimeline, onJumpToCh
     </VStack> : !sessionId ? <Text color="secondary">Select a local session to view its activity.</Text> :
       error !== undefined ? <VStack gap={1} hAlign="start" padding={4} isScrollable>
         <Text role="alert">Session activity unavailable: {error}</Text>
-        <Button size="sm" variant="secondary" label="Retry" onClick={refresh} />
+        <Button size="sm" label="Retry" onClick={refresh} />
       </VStack> : !tree || !metrics ? <Spinner label="Loading session activity…" /> : !tree.entries.length ? (
         <Text color="secondary">No activity recorded for this session yet.</Text>
       ) : <ActivityTimeline key={sessionId} tree={tree} metrics={metrics}
@@ -155,7 +155,7 @@ function Stat({icon, label, value, partial, children}: {
     <HStack vAlign="center" gap={1.5}><Glyph name={icon} /><Text color="secondary" weight="medium">{label}</Text></HStack>
     <HStack vAlign="center" gap={2} wrap="wrap">
       <Text className="activity-figure" weight="semibold" hasTabularNumbers>{value ?? '—'}</Text>
-      {partial && <Text type="supporting" color="secondary">Partial</Text>}
+      {partial && <Text type="supporting">Partial</Text>}
     </HStack>
     <Text color="secondary" className="activity-stat-note">{children}</Text>
   </VStack>;
@@ -382,11 +382,11 @@ function ActivityTimeline({tree, metrics, onForked, onRewound, refresh, onTree, 
           Scroll over the time axis or bars to zoom. Bars show recorded intervals, rings mark starts, dots mark zero duration. A dash means not recorded.</Text>
       </Text>
       {range && full && <HStack gap={0} vAlign="center" role="group" aria-label="Timeline zoom">
-        <Button size="sm" variant="secondary" label="Zoom out" isDisabled={range.span >= full.span}
+        <Button size="sm" label="Zoom out" isDisabled={range.span >= full.span}
           onClick={() => zoom(-1)}>−</Button>
         <Button size="sm" variant="ghost" label="Reset timeline zoom" tooltip="Fit whole session"
           onClick={() => setView(undefined)}>{zoomLabel.format(full.span / range.span)}×</Button>
-        <Button size="sm" variant="secondary" label="Zoom in" isDisabled={range.span <= 1}
+        <Button size="sm" label="Zoom in" isDisabled={range.span <= 1}
           onClick={() => zoom(1)}>+</Button>
       </HStack>}
       <HStack className="activity-tools" gap={1} vAlign="center" wrap="wrap">
@@ -506,7 +506,7 @@ function RowDetails({entry, tree, turnMetrics, onSelectTurn, onClose, sessionId,
     </VStack>}
     {row.kind === 'compaction' && <>
       <CoveredTurns covers={row.covers} tree={tree} onSelect={onSelectTurn} />
-      <Text color="secondary" type="supporting">{chat
+      <Text type="supporting">{chat
         ? 'Open this compaction in Chat for any recorded summary.' : 'No Chat source was recorded for this compaction.'}</Text>
     </>}
   </VStack>;
@@ -538,7 +538,7 @@ function CoveredTurns({covers, tree, onSelect}: {
         const entry = tree.byId.get(id);
         return entry?.row.kind === 'turn' ? <Button key={`${id}-${start + index}`} size="sm" variant="ghost"
           label={`Turn #${id}`} data-activity-covered-turn={id} onClick={() => onSelect(entry)} />
-          : <Text key={`${id}-${start + index}`} type="supporting" color="secondary">Turn #{id} (unavailable)</Text>;
+          : <Text key={`${id}-${start + index}`} type="supporting">Turn #{id} (unavailable)</Text>;
       })}
     </HStack>
     {covers.length > coversPageSize && <HStack gap={1} wrap="wrap" vAlign="center">

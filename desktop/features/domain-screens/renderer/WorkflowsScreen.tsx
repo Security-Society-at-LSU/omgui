@@ -99,12 +99,12 @@ function ManagedFields({rules, loadAgents, update}: {
       <VStack gap={2}>{rules.steps.map((step, index) => <VStack key={index} gap={1}>
         <label>Step {index + 1}<input value={step} onChange={event => update({...rules, steps: rules.steps.map((value, at) => at === index ? event.currentTarget.value : value)})} /></label>
         <VStack className="preferences-actions" gap={2}>
-          <Button label={`Move step ${index + 1} up`} size="sm" type="button" variant="ghost" isDisabled={index === 0} onClick={() => moveStep(index, index - 1)} />
-          <Button label={`Move step ${index + 1} down`} size="sm" type="button" variant="ghost" isDisabled={index + 1 === rules.steps.length} onClick={() => moveStep(index, index + 1)} />
-          <Button label={`Remove step ${index + 1}`} size="sm" type="button" variant="ghost" onClick={() => update({...rules, steps: rules.steps.filter((_, at) => at !== index)})} />
+          <Button label={`Move step ${index + 1} up`} size="sm" variant="ghost" isDisabled={index === 0} onClick={() => moveStep(index, index - 1)} />
+          <Button label={`Move step ${index + 1} down`} size="sm" variant="ghost" isDisabled={index + 1 === rules.steps.length} onClick={() => moveStep(index, index + 1)} />
+          <Button label={`Remove step ${index + 1}`} size="sm" variant="ghost" onClick={() => update({...rules, steps: rules.steps.filter((_, at) => at !== index)})} />
         </VStack>
       </VStack>)}</VStack>
-      <Button label="Add step" type="button" size="sm" variant="secondary" onClick={() => update({...rules, steps: [...rules.steps, '']})} />
+      <Button label="Add step" size="sm" onClick={() => update({...rules, steps: [...rules.steps, '']})} />
     </fieldset>
     <fieldset>
       <legend>Rule blocks</legend>
@@ -114,10 +114,10 @@ function ManagedFields({rules, loadAgents, update}: {
         return <VStack key={index} gap={1}>
           <label>Block {index + 1} heading<input {...blockField('heading')} /></label>
           <label>Block {index + 1} Markdown<textarea {...blockField('text')} /></label>
-          <Button label={`Remove block ${index + 1}`} size="sm" type="button" variant="ghost" onClick={() => update({...rules, blocks: rules.blocks.filter((_, at) => index !== at)})} />
+          <Button label={`Remove block ${index + 1}`} size="sm" variant="ghost" onClick={() => update({...rules, blocks: rules.blocks.filter((_, at) => index !== at)})} />
         </VStack>;
       })}</VStack>
-      <Button label="Add block" type="button" size="sm" variant="secondary" onClick={() => update({...rules, blocks: [...rules.blocks, {heading: '', text: ''}]})} />
+      <Button label="Add block" size="sm" onClick={() => update({...rules, blocks: [...rules.blocks, {heading: '', text: ''}]})} />
     </fieldset>
     <label>Notes<textarea {...field('notes')} /></label>
   </>;
@@ -181,14 +181,14 @@ export function WorkflowsScreen({session, harness, project = null}: {
     <ResourceStatus loading={!data} error={definitions.error} reload={definitions.reload} />
     {data && <>
       <VStack className="preferences-actions" gap={2}>
-        <Button label="New workflow" variant="secondary" size="sm" isDisabled={busy} onClick={() => choose()} />
+        <Button label="New workflow" size="sm" isDisabled={busy} onClick={() => choose()} />
         <Button label="Refresh workflows" variant="ghost" size="sm" isDisabled={busy} onClick={definitions.reload} />
       </VStack>
       <ul className="preferences-list" aria-label="Workflows">{data.workflows.map(workflow => <li key={workflow.role}>
         <VStack gap={0}><Text as="p">{workflow.role}{workflow.rules.kind === 'managed' && ` · ${workflow.rules.name}`}</Text>
           <Text type="supporting">{workflow.models.join(', ') || 'No model selectors'}</Text></VStack>
         <VStack className="preferences-actions" gap={2}>
-          <Button label={`Edit ${workflow.role}`} variant="secondary" size="sm" aria-pressed={previousRole === workflow.role} isDisabled={busy} onClick={() => choose(workflow)} />
+          <Button label={`Edit ${workflow.role}`} size="sm" aria-pressed={previousRole === workflow.role} isDisabled={busy} onClick={() => choose(workflow)} />
           {workflow.rules.kind !== 'none' && <Button label={`Copy ${workflow.role}`} size="sm" variant="ghost" isDisabled={busy} onClick={() => choose(workflow, true)} />}
           {harness === 'omp' && <Button label={`Use role ${workflow.role}`} size="sm" variant="ghost" isDisabled={apply.busy} onClick={() => void applyRole(workflow.role)} />}
         </VStack>
@@ -212,7 +212,7 @@ export function WorkflowsScreen({session, harness, project = null}: {
         </fieldset>
         <VStack className="preferences-actions" gap={2}>
           <Button label="Save workflow" type="submit" isDisabled={busy || conflict || previousRole === 'default'} />
-          {previousRole && previousRole !== 'default' && <Button label="Delete workflow…" type="button" variant="secondary" size="sm" isDisabled={busy || conflict}
+          {previousRole && previousRole !== 'default' && <Button label="Delete workflow…" size="sm" isDisabled={busy || conflict}
             onClick={() => void save({kind: 'delete', role: previousRole})} />}
         </VStack>
       </form>

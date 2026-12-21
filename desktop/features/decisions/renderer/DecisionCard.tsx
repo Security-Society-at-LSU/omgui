@@ -136,7 +136,7 @@ function ReviewControls({decision, disabled, submit}: ControlsProps) {
       data-approval-choices={numbered || undefined} onKeyDown={numbered ? focusNumberedChoice : undefined}>
       {decision.options.map(({value, label}, index) => {
         const shortcut = numbered && index < 9 ? String(index + 1) : undefined;
-        return <Button key={value} label={label} variant="secondary" isDisabled={disabled}
+        return <Button key={value} label={label} isDisabled={disabled}
           aria-label={shortcut ? label : undefined} aria-keyshortcuts={shortcut}
           icon={shortcut && <kbd aria-hidden="true">{shortcut}</kbd>}
           onClick={() => {
@@ -318,7 +318,7 @@ function DecisionRequest({decision, onAnswer}: {decision: PendingDecision; onAns
         {body && kind !== 'editor' && (kind === 'approval'
           ? <Text as="p" display="block" type="code" style={{whiteSpace: 'pre-wrap', overflowWrap: 'anywhere'}}>{body}</Text>
           : <MessageContent role={kind === 'plan' ? 'assistant' : 'system'} text={body} />)}
-        {note && <Text type="supporting" color="secondary">{note}</Text>}
+        {note && <Text type="supporting">{note}</Text>}
         {cancelled ? <Text role="status" type="supporting">{decision.reason || 'This request was cancelled.'}</Text> : <>
           {Controls ? <Controls key={kind} decision={decision} disabled={status !== 'ready'} submit={submit} />
             : <DecisionError>This request type is not supported.</DecisionError>}
@@ -336,7 +336,7 @@ export function DecisionCards({decisions, onAnswer}: DecisionCardsProps) {
   const unambiguous = approvals === 1;
   return <>
     {decisions.map(decision => <DecisionRequest key={decision.id} decision={decision} onAnswer={onAnswer} />)}
-    {approvals > 0 && <Text as="p" type="supporting" color="secondary" tabIndex={0} className="approval-shortcut-hint"
+    {approvals > 0 && <Text as="p" type="supporting" tabIndex={0} className="approval-shortcut-hint"
       onKeyDown={unambiguous ? event => focusNumberedChoice(event, event.currentTarget.parentElement) : undefined}>
       {unambiguous
         ? 'Numbers stay as text while typing. Tab or Shift+Tab to this hint or a choice, press its number, then Enter.'

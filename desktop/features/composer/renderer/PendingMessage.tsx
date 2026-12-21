@@ -19,7 +19,7 @@ export function PendingMessage({id, role, text, files}: Transcript['messages'][n
     <ChatMessage sender="user">
       <ChatMessageBubble className="user-bubble queued-bubble">
         <VStack gap={1}>
-          <Text type="supporting" weight="semibold" color="secondary">{role === 'sending' ? 'Sending…' : 'Queued · Not sent yet'}</Text>
+          <Text type="supporting" weight="semibold">{role === 'sending' ? 'Sending…' : 'Queued · Not sent yet'}</Text>
           {text && <MessageContent role={role} text={text} />}
           {images && images.length > 0 && <HStack gap={2} wrap="wrap" className="sent-images">
             {images.map(({file, number}) => <ChatImage key={number} name={`Image #${number}`} file={file} />)}

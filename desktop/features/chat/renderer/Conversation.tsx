@@ -24,7 +24,7 @@ import {AttachmentChips} from '../../../ui/FileChip';
 import {harnessNames} from '../../../ui/harnessNames';
 import './composerKeywords.css';
 import './composerSuggestions.css';
-import {FolderIcon} from '../../../ui/SidebarIcons';
+import {FolderIcon} from 'lucide-react';
 import {useConversationFind} from './ConversationFind';
 import type {DelegatedChild} from '../../session-activity/renderer/api';
 import type {SurfaceReferenceItem} from '../../surfaces/renderer/api';
@@ -106,7 +106,7 @@ const Message = memo(function Message({id, sessionId, role, text, images, files,
 const VoiceMessage = memo(function VoiceMessage({turn}: {turn: VoiceTurn}) {
   const label = <HStack gap={1} vAlign="center">
     <Icon icon="microphone" size="xsm" />
-    <Text type="supporting" color="secondary">{turn.role === 'user' ? 'You · Voice' : 'Assistant · Voice'}</Text>
+    <Text type="supporting">{turn.role === 'user' ? 'You · Voice' : 'Assistant · Voice'}</Text>
   </HStack>;
   const text = <Text as="p" display="block" className="voice-message-text" color={turn.isFinal ? 'primary' : 'secondary'}
     data-transcript-message="">{turn.text}</Text>;
@@ -198,11 +198,11 @@ function SessionContext({id, title, project, harness, context, workspace}: Sessi
     </HStack>
     {cwd && <HStack gap={2} vAlign="center" className="session-context-directory">
       <Icon icon={FolderIcon} size="sm" color="secondary" />
-      <Text type="supporting" color="secondary" maxLines={id ? 1 : undefined} wordBreak="break-word"
+      <Text type="supporting" maxLines={id ? 1 : undefined} wordBreak="break-word"
         className="session-context-folder">{cwd}</Text>
       {context?.branch && <Token size="sm" label={context.branch} className="session-context-branch" />}
     </HStack>}
-    {!id && <Text type="supporting" color="secondary">
+    {!id && <Text type="supporting">
       {!project ? 'Choose a folder when you start, or select a project below.'
         : workspace === undefined ? 'Checking the project’s working folder…'
         : workspace === null ? 'Could not read the project’s working folder.'
@@ -215,7 +215,7 @@ function SessionContext({id, title, project, harness, context, workspace}: Sessi
 function ReadError({message, retry}: {message: string; retry: () => void}) {
   return <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap" className="transcript-error">
     <Text role="alert" type="supporting">Could not load the conversation. {message} Retrying automatically.</Text>
-    <Button label="Retry conversation" size="sm" variant="secondary" onClick={retry} />
+    <Button label="Retry conversation" size="sm" onClick={retry} />
   </HStack>;
 }
 
@@ -609,7 +609,7 @@ function DelegatedTranscript({agent, positions, stopChild, openChildSession, tho
       {harness && <Token size="sm" label={harness} />}
       <Token size="sm" label={model ?? 'Model not reported'} />
       {agent.delegatedAccess && <Token size="sm" label={agent.delegatedAccess} />}
-      <Text type="supporting" role="status" color="secondary">
+      <Text type="supporting" role="status">
         {agent.waitingForInput ? 'Needs input' : agent.statusLabel}
       </Text>
       {data && <Button label="Open child session" variant="ghost" size="sm" onClick={() => openChildSession(id)} />}
@@ -627,7 +627,7 @@ function DelegatedTranscript({agent, positions, stopChild, openChildSession, tho
           <Message key={message.id} sessionId={id} {...message} thoughtStream={thoughtStream} autoExpandPreview={first + index === messages.length - 1}
             streaming={message.id === streamingId}
             working={data?.working === true && message.role === 'tool'} />)}
-        {!!data?.decisions.length && <Text type="supporting" color="secondary">Open the child session to answer its pending input.</Text>}
+        {!!data?.decisions.length && <Text type="supporting">Open the child session to answer its pending input.</Text>}
       </ChatMessageList>
     </ChatLayout>
   </VStack>;
@@ -766,7 +766,7 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
   const session = {id, project, harness, workspace, context: data};
   const showControls = welcome || (!mobile && !selectedChild);
   const heading = <Heading level={1} className="chat-title" maxLines={1}>{title}</Heading>;
-  return <Layout ref={bindChatZoom} tabIndex={-1} height="fill" role="main" padding={0} className="conversation" header={
+  return <Layout ref={bindChatZoom} tabIndex={-1} role="main" padding={0} className="conversation" header={
     <LayoutHeader hasDivider={!welcome} padding={0} className={welcome ? undefined : 'chat-header'}>
       <HStack gap={3} vAlign="center" className="chat-header-row" data-existing-session={welcome ? undefined : Boolean(id)}>
         {compactNav}
@@ -783,7 +783,7 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
         </StackItem>}
         {showControls && topbarControls}
         {!welcome && !selectedChild && status && (
-          <Text type="supporting" color="secondary" role="status" className="chat-status"
+          <Text type="supporting" role="status" className="chat-status"
             data-tone={['Error', 'Disconnected', 'Unavailable'].includes(status) ? 'error' : needsInput ? 'waiting' : undefined}>{status}</Text>
         )}
         {!welcome && !mobile && find.trigger}
@@ -797,7 +797,7 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
       </HStack>
       {!welcome && find.panel}
       {!welcome && jump && jumpIndex === -1 && transcriptReady && !read.revalidating && parentVisible &&
-        <Text role="status" type="supporting" color="secondary">That activity source is no longer available in Chat.</Text>}
+        <Text role="status" type="supporting">That activity source is no longer available in Chat.</Text>}
       {!welcome && children?.length ? <HStack paddingInline={2}>
         <TileTabs label="Delegated sessions" scroll value={selectedChild?.childSessionId ?? 'parent'} onChange={setChildTab}
           options={[{value: 'parent', label: 'Parent session'}, ...children.map(child => ({value: child.childSessionId, label: child.title}))]} />
@@ -907,7 +907,7 @@ export function ConversationTilesProvider({options, children, sessionTabs}: {
       ? <section className="decision-slot" ref={decision.attach} />
       : <section className="decision-slot"><DecisionCards key={id} decisions={decisions} onAnswer={answer} /></section>
       : null;
-    const title = <Text type="supporting" color="secondary" maxLines={1}>{options.title}</Text>;
+    const title = <Text type="supporting" maxLines={1}>{options.title}</Text>;
     const error = readFailed && <ReadError message={readFailed} retry={retry} />;
     if (tile === 'session') {
       const empty = id && !data ? <Spinner label="Loading decisions…" />

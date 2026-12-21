@@ -82,7 +82,7 @@ export function SessionsScreen({
   return (
     <VStack as="section" aria-label="Sessions" className="standalone-sessions" gap={3}>
       <ListHeader title="Sessions" count={rows.length} onRefresh={onRefresh}>
-        <Button label="New session" size="sm" variant="secondary" onClick={onNewSession} />
+        <Button label="New session" size="sm" onClick={onNewSession} />
         <Button label="Import native session…" size="sm" variant="primary"
           isLoading={transfer === 'import'} isDisabled={transferBusy} onClick={() => void handleTransfer()} />
       </ListHeader>
@@ -90,13 +90,13 @@ export function SessionsScreen({
       <Card>
         <VStack gap={2}>
           <Heading level={3}>Import and export</Heading>
-          <Text as="p" type="supporting" color="secondary">
+          <Text as="p" type="supporting">
             Import an omp, Claude Code, Codex, or OpenCode session file, or export a session using a native file dialog.
           </Text>
           {exportTarget ? (
             <HStack gap={2} align="center" justify="between" wrap="wrap">
               <StackItem size="fill">
-                <Text type="supporting" color="secondary">
+                <Text type="supporting">
                   Selected for export: {sessionTitle(exportTarget)}
                   {exportTarget.harness ? ` (${exportTarget.harness})` : ''}
                 </Text>
@@ -107,7 +107,7 @@ export function SessionsScreen({
               </HStack>
             </HStack>
           ) : (
-            <Text type="supporting" color="secondary">
+            <Text type="supporting">
               Open a session or choose Export on a row below to export it.
             </Text>
           )}

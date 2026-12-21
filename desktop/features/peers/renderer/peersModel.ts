@@ -1,5 +1,5 @@
 import {isPeerKeyShape, MAX_GRANT_HOURS} from '../shared/peers';
-import type {GrantRequest, Permission, ResourceRow} from '../shared/api';
+import type {GrantRequest, PeerRow, Permission, ResourceRow} from '../shared/api';
 
 export type PeerSort = 'name' | 'online' | 'seen' | 'version';
 export const PEER_SORTS: readonly {value: PeerSort; label: string}[] = [
@@ -9,13 +9,13 @@ export const PEER_SORTS: readonly {value: PeerSort; label: string}[] = [
   {value: 'version', label: 'App version'},
 ];
 
-export interface Contact {
-  key: string;
-  name: string;
-  source: string;
-  online: boolean;
-  seenMs: number | null;
-  appVersion: string;
+type SearchableContact = Pick<PeerRow, 'key' | 'name' | 'source'>;
+export type Contact = SearchableContact & Pick<PeerRow, 'online' | 'lastSeenMs' | 'appVersion'>;
+
+export function filterContacts<T extends SearchableContact>(rows: readonly T[], filter: string): T[] {
+  const term = filter.trim().toLowerCase();
+  if (!term) return [...rows];
+  return rows.filter(row => [row.name, row.key, row.source].some(field => field.toLowerCase().includes(term)));
 }
 
 function version(text: string): number[] | null {
@@ -31,11 +31,9 @@ function compareVersions(a: string, b: string): number {
 }
 
 export function arrangeContacts<T extends Contact>(rows: readonly T[], filter: string, sort: PeerSort): T[] {
-  const term = filter.trim().toLowerCase();
-  const kept = term ? rows.filter(row => [row.name, row.key, row.source].some(field => field.toLowerCase().includes(term))) : [...rows];
-  return kept.sort((a, b) => {
+  return filterContacts(rows, filter).sort((a, b) => {
     const order = sort === 'online' ? Number(b.online) - Number(a.online)
-      : sort === 'seen' ? (b.seenMs ?? -1) - (a.seenMs ?? -1)
+      : sort === 'seen' ? (b.lastSeenMs ?? -1) - (a.lastSeenMs ?? -1)
       : sort === 'version' ? compareVersions(a.appVersion, b.appVersion)
       : 0;
     if (order) return order;

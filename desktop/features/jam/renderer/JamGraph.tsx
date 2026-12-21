@@ -398,7 +398,7 @@ const Inspector = memo(function Inspector({run, layout, selectedIndex: at, choos
           const date = entry.at > 0 ? new Date(entry.at) : null;
           return <li key={`${entry.at}-${index}`}>
             {date && <time dateTime={date.toISOString()} title={date.toLocaleString()}>{clock.format(date)}</time>}
-            <Text type="inherit" color="inherit">{entry.text}</Text>
+            <Text type="inherit">{entry.text}</Text>
           </li>;
         })}
       </ol>}

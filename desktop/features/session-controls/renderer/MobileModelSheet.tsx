@@ -36,7 +36,7 @@ export interface ModelPickerProps {
 function ChoiceSection({title, children}: {title: string; children: ReactNode}) {
   const heading = useId();
   return <VStack as="section" gap={2} aria-labelledby={heading}>
-    <Text type="supporting" color="secondary" as="h3" id={heading}>{title}</Text>
+    <Text type="supporting" as="h3" id={heading}>{title}</Text>
     {children}
   </VStack>;
 }
@@ -96,7 +96,7 @@ export function MobileModelSheet({
               value={effort} isDisabled={isEffortDisabled} onChange={onEffort}>
               {efforts.map(item => <SegmentedControlItem key={item.value} value={item.value} label={item.label} />)}
             </SegmentedControl>}
-          {effortNote && <Text type="supporting" color="secondary">{effortNote}</Text>}
+          {effortNote && <Text type="supporting">{effortNote}</Text>}
         </ChoiceSection>}
         <Button label="Done" variant="primary" size="lg" width="100%" onClick={close} />
       </VStack>

@@ -97,7 +97,7 @@ export function ProjectFilePreview({session, path, project}: {session: string; p
   const status = result?.status;
   return <VStack as="section" aria-label="File preview" gap={1} paddingBlockStart={1}
     style={{minInlineSize: 0, overflowWrap: 'anywhere', borderBlockStart: 'thin solid var(--color-border)'}}>
-    <Text as="p" type="supporting" color="secondary">{path.join('/')}</Text>
+    <Text as="p" type="supporting">{path.join('/')}</Text>
     {result?.status === 'text' ? <pre tabIndex={0} style={previewStyle}>{result.text}</pre>
       : status === 'unavailable' ? <FileMessage error>{unavailable}</FileMessage>
       : status === 'inaccessible' ? <FileMessage error>Could not read this file.</FileMessage>
@@ -114,11 +114,11 @@ export function FilesPanel({session, project}: {session: string; project: string
   }, []);
   return <VStack as="section" aria-label="Project files" className="files-browser" data-preview={!!selection}
     width="100%" height="100%" minHeight={0} isScrollable padding={3} gap={2}>
-    <Text as="p" type="supporting" color="secondary" maxLines={1}>Files for {project}</Text>
+    <Text as="p" type="supporting" maxLines={1}>Files for {project}</Text>
     <VStack isScrollable className="files-tree">
       <Directory session={session} project={project} path={rootPath} onOpen={onOpen} />
     </VStack>
     {selection ? <ProjectFilePreview key={selection.version} session={session} project={project} path={selection.path} />
-      : <Text as="p" type="supporting" color="secondary">Select a file to preview its text.</Text>}
+      : <Text as="p" type="supporting">Select a file to preview its text.</Text>}
   </VStack>;
 }

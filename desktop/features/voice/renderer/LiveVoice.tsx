@@ -253,7 +253,7 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onSignal, 
             isDisabled={muteRequest || status.mutePending} onClick={() => void toggleMute()} />
         </>}
         {active.current && <Elapsed startedAt={active.current.startedAt} />}
-        <Button label="End live voice" tooltip="End live voice" variant="secondary" size="sm" isIconOnly
+        <Button label="End live voice" tooltip="End live voice" size="sm" isIconOnly
           className="composer-stop" icon={<InputIcon name="stop" />} isDisabled={phase === 'stopping'}
           onClick={() => { if (active.current) void end(active.current); }} />
       </HStack>;

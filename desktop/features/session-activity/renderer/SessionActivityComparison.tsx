@@ -135,7 +135,7 @@ export function SessionActivityComparison({sessionId, sessions, onOpenTimeline}:
                 </Text>
                 {!session || error ? <>
                   <Text role="status">Unavailable</Text>
-                  {session && <Button label="Retry" size="sm" variant="secondary" onClick={retry} />}
+                  {session && <Button label="Retry" size="sm" onClick={retry} />}
                 </> : <>
                   <HStack gap={1} vAlign="center" hAlign="end" wrap="wrap">
                     <Text color="secondary">{isBaseline ? 'Baseline · ' : ''}{source ? harnessNames[source] ?? source : 'Harness not reported'}</Text>

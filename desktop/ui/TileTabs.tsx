@@ -27,8 +27,8 @@ export function TileTabs<T extends string>({label, options, value, onChange, cla
       data-omgui-recipe="button.tab" role="tab" aria-selected={value === option.value} aria-controls={option.panelId}
       data-value={option.value} tabIndex={value === option.value ? 0 : -1} onClick={() => onChange(option.value)}>
       {option.short && <>
-        <Text type="inherit" color="inherit" className="tile-view-full">{option.label}</Text>
-        <Text type="inherit" color="inherit" className="tile-view-short">{option.short}</Text>
+        <Text type="inherit" className="tile-view-full">{option.label}</Text>
+        <Text type="inherit" className="tile-view-short">{option.short}</Text>
       </>}
     </Button>)}
   </HStack>;

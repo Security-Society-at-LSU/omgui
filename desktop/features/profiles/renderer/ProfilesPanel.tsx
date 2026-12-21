@@ -151,7 +151,7 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
       {notice && <Banner status="info" container="section" role="status" collapsible={false} title={notice} />}
       {imported && snapshot?.activeSlug !== imported && (
         <HStack gap={2} wrap="wrap">
-          <Button label="Switch now" size="sm" variant="secondary" isDisabled={busy} onClick={() => switchTo(imported)} />
+          <Button label="Switch now" size="sm" isDisabled={busy} onClick={() => switchTo(imported)} />
           <Button label="Dismiss" size="sm" variant="ghost" onClick={() => setImported(undefined)} />
         </HStack>
       )}

@@ -8,7 +8,7 @@ import {Text} from '@astryxdesign/core/Text';
 import {Icon} from '@astryxdesign/core/Icon';
 import type {AgentChange, AgentDraft, AgentRef} from '../shared/api';
 import {splitSelectors, type PreferencesProject} from '../../preferences/shared/api';
-import {FolderIcon} from '../../../ui/SidebarIcons';
+import {FolderIcon} from 'lucide-react';
 import {defaultOptions, Feedback, ModelSelectors, ResourceStatus, submit, textFields} from './domainScreenControls';
 
 const blank: AgentDraft = {name: '', description: '', model: [], thinking: '', tools: [], spawns: [], body: ''};
@@ -26,7 +26,7 @@ function Checks({legend, choices, values, onChange}: {legend: string; choices: s
     <summary>{legend} · {values.length || (legend === 'Tools' ? 'OMP defaults' : 'None')}</summary>
     <VStack className="models-checks" gap={1}>{options.map(name => <label key={name}>
       <input type="checkbox" checked={values.includes(name)} onChange={event => onChange(event.currentTarget.checked
-        ? [...values, name] : values.filter(value => value !== name))} /><Text type="inherit" color="inherit">{name}</Text>
+        ? [...values, name] : values.filter(value => value !== name))} /><Text type="inherit">{name}</Text>
     </label>)}</VStack>
   </details>;
 }
@@ -129,9 +129,9 @@ function Definitions({actions, session, projectToken, onDirtyChange}: {
             {agent.name} · {agent.scope === 'user' ? 'User' : 'Project'}{agent.enabled ? '' : ' · Disabled'}
           </option>)}
         </select></label>
-        {current && !dirty && <Button label="New agent" size="sm" variant="secondary" isDisabled={busy}
+        {current && !dirty && <Button label="New agent" size="sm" isDisabled={busy}
           onClick={() => void choose()} />}
-        {current && !conflict && !dirty && <Button label="Duplicate agent" size="sm" variant="secondary" isDisabled={busy}
+        {current && !conflict && !dirty && <Button label="Duplicate agent" size="sm" isDisabled={busy}
           onClick={() => void choose(current, true)}>Duplicate</Button>}
         {!listing.error && <Button label="Refresh agent list" size="sm" variant="ghost" isDisabled={busy} onClick={listing.reload}>Reload</Button>}
       </HStack>
@@ -165,18 +165,18 @@ function Definitions({actions, session, projectToken, onDirtyChange}: {
         </fieldset>
         <HStack className="models-actions" gap={2} width="100%" wrap="wrap" vAlign="center" hAlign="end">
           {current && !conflict && !dirty && <>
-            <Button label="Delete agent…" type="button" size="sm" variant="ghost" isDisabled={busy} onClick={() => void save({kind: 'delete', base: reference(current)})} />
-            <Button label={current.enabled ? 'Disable agent' : 'Enable agent'} type="button" size="sm" variant="secondary" isDisabled={busy}
+            <Button label="Delete agent…" size="sm" variant="ghost" isDisabled={busy} onClick={() => void save({kind: 'delete', base: reference(current)})} />
+            <Button label={current.enabled ? 'Disable agent' : 'Enable agent'} size="sm" isDisabled={busy}
               onClick={() => void save({kind: 'enabled', base: reference(current), enabled: !current.enabled})} />
           </>}
           <HStack gap={2} vAlign="center" wrap="wrap">
-            {dirty && <Button label="Discard agent edits" type="button" size="sm" variant="ghost" isDisabled={busy}
+            {dirty && <Button label="Discard agent edits" size="sm" variant="ghost" isDisabled={busy}
               onClick={() => void choose(current ?? undefined)}>Discard</Button>}
             <Button label={clash ? 'Replace agent…' : 'Save agent'} variant="primary" type="submit" isDisabled={busy || conflict || !choices.value} />
           </HStack>
         </HStack>
       </form>
-      <Text type="supporting" color="secondary">Applies to new OMP sessions.</Text>
+      <Text type="supporting">Applies to new OMP sessions.</Text>
     </VStack>}
   </>;
 }

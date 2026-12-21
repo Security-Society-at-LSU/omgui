@@ -71,14 +71,14 @@ function ImageReference({session, target, description}: {session: string; target
   }, [status]);
 
   if (status === 'ready') {
-    return <Text as="span" type="inherit" ref={control}>
+    return <Text type="inherit" ref={control}>
       <SurfaceReference session={session} target={{kind: 'file', value: path}} description={description}
         fallback={<ImageInspector label={`Open ${label}`} alt={description || name}
           load={() => client().readSessionImage(session, target)} />} />
     </Text>;
   }
   return <>
-    <Text as="span" type="inherit" role="status">{checking
+    <Text type="inherit" role="status">{checking
       ? `Checking image: ${label}…`
       : `Image unavailable: ${label}. ${status ? unavailable[status] : ''}`}
     </Text>
@@ -151,7 +151,7 @@ function TranscriptMath({value, display}: {value: string; display: 'inline' | 'b
     }
   }, [Temml, display, value, withinLimit]);
 
-  return <Text as="span" type="inherit" color="inherit" display={display} ref={ref}>{null}</Text>;
+  return <Text type="inherit" display={display} ref={ref}>{null}</Text>;
 }
 
 function TranscriptLink({href, children}: {href: string; children: ReactNode}) {
@@ -193,8 +193,8 @@ const galleries = [createMarkdownPlugin<'previews', Gallery>({
     return children ? {...document, children} : document;
   },
   renderers: {gallery: {
-    render: ({node}) => <Text as="span" type="inherit" className="surface-preview-gallery">
-      {node.data.map(({url, label, image}, index) => <Text as="span" type="inherit" className="surface-preview-item" key={`${index}:${url}`}>
+    render: ({node}) => <Text type="inherit" className="surface-preview-gallery">
+      {node.data.map(({url, label, image}, index) => <Text type="inherit" className="surface-preview-item" key={`${index}:${url}`}>
         {image ? <TranscriptImage src={url} alt={label} /> : <TranscriptLink href={url}>{label}</TranscriptLink>}
       </Text>)}
     </Text>,
@@ -398,13 +398,13 @@ function ActivityRow({activity, text, sessionId, autoExpandPreview, fullActivity
       aria-expanded={expanded} aria-controls={id} onClick={() => setManualExpansion(!expanded)}
       icon={<Icon icon={activityIcons[kind]} color={status === 'error' ? 'error' : 'secondary'} size="sm" />}
       endContent={<HStack as="span" gap={2} vAlign="center">
-        {statusText && <Text type="supporting" color="secondary" className="transcript-activity-status"
+        {statusText && <Text type="supporting" className="transcript-activity-status"
           data-active={active || undefined}>{statusText}</Text>}
-        {headerDuration && <Text type="supporting" color="secondary" className="transcript-activity-duration"
+        {headerDuration && <Text type="supporting" className="transcript-activity-duration"
           hasTabularNumbers>{headerDuration}</Text>}
         <Icon icon={expanded ? 'chevronDown' : 'chevronRight'} size="xsm" color="secondary" />
       </HStack>}>
-      <Text type="supporting" color="secondary">{label}</Text>
+      <Text type="supporting">{label}</Text>
     </Button>
     <section id={id} hidden={!expanded} className="transcript-activity-detail" aria-label={`${label} details`}
       data-transcript-message={expanded && kind !== 'thought' ? '' : undefined}>

@@ -21,7 +21,7 @@ import {Dialog, DialogHeader, PopupPlacementProvider, TileDialogHost, tileDialog
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
-import {NewProjectIcon, PlusIcon} from '../../ui/SidebarIcons';
+import {FolderPlus, PlusIcon} from 'lucide-react';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {ProjectFileLink, FilesPanel} from '../../features/files/renderer/wiring';
 import {TerminalView, TerminalPanel} from '../../features/terminal/renderer/wiring';
@@ -148,22 +148,23 @@ const manageTilesIcon = (
 
 const projectPanels = {files: FilesPanel, terminal: TerminalPanel, diff: DiffPanel};
 type FileView = 'files' | 'diff';
-function FilesTile({mode, onChange, browse, diff}: {
-  mode: FileView; onChange: (view: FileView) => void; browse: ReactNode; diff: ReactNode;
+function FilesTile({mode, onChange, ...panels}: Record<FileView, ReactNode> & {
+  mode: FileView; onChange: (view: FileView) => void;
 }) {
   const id = useId();
+  const tabs = [
+    {label: 'Browse', value: 'files', panelId: id + '-files'},
+    {label: 'Diff', value: 'diff', panelId: id + '-diff'},
+  ] as const;
   return <VStack className="files-tile" width="100%" height="100%" minHeight={0} gap={0}>
     <VStack paddingInline={3}>
-      <TileTabs label="Project views" value={mode} onChange={onChange} options={[
-        {label: 'Browse', value: 'files', panelId: id + '-files'}, {label: 'Diff', value: 'diff', panelId: id + '-diff'},
-      ]} />
+      <TileTabs label="Project views" value={mode} onChange={onChange} options={tabs} />
     </VStack>
-    <Activity mode={mode === 'files' ? 'visible' : 'hidden'}>
-      <VStack role="tabpanel" aria-label="Browse" id={id + '-files'} minHeight={0} style={{flex: 1}}>{browse}</VStack>
-    </Activity>
-    <Activity mode={mode === 'diff' ? 'visible' : 'hidden'}>
-      <VStack role="tabpanel" aria-label="Diff" id={id + '-diff'} minHeight={0} style={{flex: 1}}>{diff}</VStack>
-    </Activity>
+    {tabs.map(({value, label, panelId}) => (
+      <Activity key={value} mode={mode === value ? 'visible' : 'hidden'}>
+        <VStack role="tabpanel" aria-label={label} id={panelId} minHeight={0} style={{flex: 1}}>{panels[value]}</VStack>
+      </Activity>
+    ))}
   </VStack>;
 }
 
@@ -243,7 +244,7 @@ function useWorkspacePages(workbench: React.RefObject<TileWorkbenchCommands | nu
       if (name === 'Usage') return (
         <Dialog key={key} {...dialog} data-workspace-page="" aria-label={name} width="min(90vw, 48rem)">
           <section className="page-dialog-body"><UsagePanel selection={page.selection} session={id} revision={revision} /></section>
-          <Button label="Close" size="sm" variant="secondary" onClick={close} />
+          <Button label="Close" size="sm" onClick={close} />
         </Dialog>
       );
       return (
@@ -515,12 +516,7 @@ function WorkspaceContent() {
     return groups;
   }, [rows, terms, pins, projectNames, showDelegated]);
   const sections = useMemo(() => {
-    const result = sessionSections(groups, searching, expanded, id);
-    const selected = selectedProject && result.projects.find(entry => entry.project === selectedProject);
-    if (selected && !selected.active) {
-      selected.active = true;
-      selected.open = searching || (expanded.get(selected.project) ?? true);
-    }
+    const result = sessionSections(groups, searching, expanded, id, selectedProject || undefined);
     if (projectPins?.size) result.projects.sort((a, b) => Number(projectPins.has(b.project)) - Number(projectPins.has(a.project)));
     return result;
   }, [groups, searching, expanded, id, projectPins, selectedProject]);
@@ -889,7 +885,7 @@ function WorkspaceContent() {
       <HStack className="compact-navigation" gap={1} vAlign="center">
         <Button label="Sessions" size="sm" variant="ghost" icon={<Icon icon="viewColumns" size="sm" />} onClick={showPicker} />
         <Button label="New project" tooltip="New project" size="sm" variant="ghost" isIconOnly
-          icon={<Icon icon={NewProjectIcon} size="sm" />} onClick={event => createProject(tileDialogHost(event.currentTarget))} />
+          icon={<Icon icon={FolderPlus} size="sm" />} onClick={event => createProject(tileDialogHost(event.currentTarget))} />
         <Button label="Manage tiles" tooltip="Manage tiles" size="sm" variant="ghost" isIconOnly
           icon={manageTilesIcon} onClick={() => showTileAuthor()} />
       </HStack>
@@ -913,7 +909,7 @@ function WorkspaceContent() {
     ...sharedTiles,
     sidebar: ({host}) => <Sidebar {...sidebarProps(host)} />,
     files: useCallback(view => <FilesTile mode={fileViews.get(view.instance) ?? 'files'} onChange={mode => setFileView(view.instance, mode)}
-      browse={projectTool('files', view)} diff={projectTool('diff', view)} />, [fileViews, setFileView, projectTool]),
+      files={projectTool('files', view)} diff={projectTool('diff', view)} />, [fileViews, setFileView, projectTool]),
     terminal: useCallback(view => <TerminalTile shown={view.shown} detached={view.detached}
       local={projectTool('terminal', view)} remote={<RemoteShellPanel />} />, [projectTool]),
     surfaces,
@@ -1043,11 +1039,11 @@ function WorkspaceContent() {
             })))}
           </VStack>}
           {notices.map(notice => (
-            <Text key={notice} type="supporting" color="secondary">{notice}</Text>
+            <Text key={notice} type="supporting">{notice}</Text>
           ))}
         </VStack>
         <HStack hAlign="end">
-          <Button label="Close" size="sm" variant="secondary" onClick={() => setShortcuts(undefined)} />
+          <Button label="Close" size="sm" onClick={() => setShortcuts(undefined)} />
         </HStack>
       </Dialog>}
       {tileAuthor && <TileDialogHost.Provider value={tileAuthor.host}>

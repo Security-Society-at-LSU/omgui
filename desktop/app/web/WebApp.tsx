@@ -56,7 +56,7 @@ function MountedWorkspace({attachTheme, children}: Pick<WebAppProps, 'attachThem
 
 function InstallHint() {
   const installed = useMediaQuery('(display-mode: standalone)');
-  return installed ? null : <Text as="p" type="supporting" color="secondary">
+  return installed ? null : <Text as="p" type="supporting">
     Want an app icon? Choose Install app in your browser menu or Share → Add to Home Screen, then request access from the installed app. It may need separate approval.
   </Text>;
 }

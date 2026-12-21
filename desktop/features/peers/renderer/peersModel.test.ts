@@ -6,8 +6,8 @@ import {
   keyProblem, selectResource, type Contact,
 } from './peersModel';
 
-function contact(key: string, name: string, online: boolean, seenMs: number | null, appVersion: string, source = 'LAN (mDNS)'): Contact {
-  return {key, name, source, online, seenMs, appVersion};
+function contact(key: string, name: string, online: boolean, lastSeenMs: number | null, appVersion: string, source = 'LAN (mDNS)'): Contact {
+  return {key, name, source, online, lastSeenMs, appVersion};
 }
 
 test('arrangeContacts filters by name, key or source and breaks ties by name then key', () => {

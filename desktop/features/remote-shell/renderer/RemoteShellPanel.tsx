@@ -108,7 +108,7 @@ export function RemoteShellPanel() {
 
   return <VStack as="section" aria-label="Remote shell" width="100%" height="100%" minHeight={0} gap={2}
     isScrollable style={{minWidth: 0}}>
-    <Text type="supporting" color="secondary">Shells run on configured remote hosts. Nothing here runs on this machine.</Text>
+    <Text type="supporting">Shells run on configured remote hosts. Nothing here runs on this machine.</Text>
     {error && <Text role="alert" type="supporting" wordBreak="break-word" style={{color: 'var(--color-error)'}}>{error}</Text>}
     {notice && <Text role="status" type="supporting" style={{color: 'var(--color-success)'}}>{notice}</Text>}
     {!overview
@@ -116,13 +116,13 @@ export function RemoteShellPanel() {
       : <>
         {overview.problems.length > 0 && <VStack gap={1} padding={2} className="terminal-notice">
           <Text weight="semibold">Host configuration problems</Text>
-          {overview.problems.map(problem => <Text key={problem} type="supporting" color="secondary">{problem}</Text>)}
+          {overview.problems.map(problem => <Text key={problem} type="supporting">{problem}</Text>)}
         </VStack>}
 
         {overview.hostKeys.map(key => <VStack key={key.id} gap={2} padding={2} className="terminal-notice">
           <Text weight="semibold">{key.changed ? 'Remote host key changed' : 'New remote host key'}</Text>
           <Text type="supporting">{key.hostname}:{key.port} · {key.keyType} · {key.fingerprint}</Text>
-          <Text type="supporting" color="secondary">
+          <Text type="supporting">
             {key.changed
               ? 'Trust it only if you know why the host key changed.'
               : 'Trust this host to let the shell connect.'}
@@ -165,14 +165,14 @@ export function RemoteShellPanel() {
         {shellId && <VStack gap={2} width="100%" minHeight={0} style={{flex: '1 1 auto'}}>
           <HStack gap={2} wrap="wrap" vAlign="center">
             <Text weight="semibold">Remote shell</Text>
-            <Text type="supporting" color="secondary">{selected?.host ?? host} · {status ?? 'connecting'}</Text>
+            <Text type="supporting">{selected?.host ?? host} · {status ?? 'connecting'}</Text>
             <Button label="Interrupt (Ctrl+C)" size="sm" variant="ghost" isDisabled={!running || busy}
               onClick={() => void run(() => client().remoteShellKey(shellId, 'interrupt'))} />
             <Button label="End input (Ctrl+D)" size="sm" variant="ghost" isDisabled={!running || busy}
               onClick={() => void run(() => client().remoteShellKey(shellId, 'eof'))} />
           </HStack>
-          {statusMessage && <Text type="supporting" color="secondary">{statusMessage}</Text>}
-          {state?.truncated && <Text type="supporting" color="secondary">Older remote output was omitted.</Text>}
+          {statusMessage && <Text type="supporting">{statusMessage}</Text>}
+          {state?.truncated && <Text type="supporting">Older remote output was omitted.</Text>}
           <TerminalView text={state?.output ?? ''} label="Remote shell output" />
           <form onSubmit={event => { event.preventDefault(); void submit(); }}>
             <HStack className="terminal-action" gap={2} vAlign="end" wrap="wrap">

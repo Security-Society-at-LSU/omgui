@@ -76,7 +76,7 @@ export function PastedImage({file, number, remove}: {file: File; number: number;
   return <VStack gap={1} padding={2} hAlign="center" className="composer-image" data-image-color={imageColor(number)} data-image-number={number}>
     <HStack gap={1} vAlign="center" className="composer-image-header">
       <HStack gap={1} vAlign="center">
-        <Icon icon={ImageGlyph} color="inherit" size="sm" />
+        <Icon icon={ImageGlyph} size="sm" />
         <Text type="supporting" color="inherit" weight="semibold">#{number}</Text>
       </HStack>
       <Button label={`Remove image ${number}`} tooltip={`Remove image ${number}`} isIconOnly size="sm"

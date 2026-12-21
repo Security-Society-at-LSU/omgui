@@ -27,7 +27,7 @@ function RunControls({run, hasLiveRun, act}: {run: JamRun; hasLiveRun: boolean; 
     void submit('control', {kind, run: run.id});
   }
   function button(kind: RunCommand, ask = false) {
-    return <Button size="sm" variant="secondary" label={commands[kind]} isDisabled={pending.size > 0}
+    return <Button size="sm" label={commands[kind]} isDisabled={pending.size > 0}
       onClick={() => ask ? setConfirm(kind) : apply(kind)} />;
   }
   return <>
@@ -58,7 +58,7 @@ function IncidentCallout({run, incident, act}: {run: string; incident: JamIncide
 
   return <Banner status="error" container="section" role="alert" title={`Jam node ${incident.path} is on hold`}
     description={<>{incident.detail}{error && <Text role="alert">{error}</Text>}</>}
-    endContent={incident.options.map(option => <Button key={option} size="sm" variant="secondary"
+    endContent={incident.options.map(option => <Button key={option} size="sm"
       label={option} isDisabled={pending.size > 0} onClick={() => apply(option)} />)} />;
 }
 

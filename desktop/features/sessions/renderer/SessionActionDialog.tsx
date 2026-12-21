@@ -30,7 +30,7 @@ const loadProjects = () => client().listNoteProjects();
 
 function MoveSession({id, from, onClose, onSuccess}: {id: string; from: string; onClose: () => void; onSuccess: () => void}) {
   const [project, setProject] = useState(from);
-  const {value: projects, error, reload} = useDomainResource(loadProjects);
+  const {value: projects, error, retry} = useDomainResource(loadProjects);
   const options = [{label: 'No project', value: noProject}, ...(projects ?? []).map(name => ({label: name, value: name}))];
   if (from !== noProject && !projects?.includes(from)) {
     options.push({label: from, value: from});
@@ -43,7 +43,7 @@ function MoveSession({id, from, onClose, onSuccess}: {id: string; from: string; 
         isDisabled={pending} isLoading={!projects && !error} hasSearch={options.length > 8} />
       {error && <HStack gap={2} vAlign="center" wrap="wrap">
         <Text type="supporting" role="alert">Could not load projects.</Text>
-        <Button label="Retry" size="sm" onClick={reload} />
+        <Button label="Retry" size="sm" onClick={retry} />
       </HStack>}
     </>}
   </HistoryActionDialog>;

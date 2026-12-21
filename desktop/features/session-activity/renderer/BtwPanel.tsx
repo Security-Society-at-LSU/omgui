@@ -45,7 +45,7 @@ function BtwResponse({turn}: {turn: BtwTurn}) {
       ) : turn.status === 'running' ? (
         <Spinner label="Thinking…" />
       ) : null}
-      {turn.status === 'cancelled' && !turn.error && <Text type="supporting" color="secondary">Cancelled</Text>}
+      {turn.status === 'cancelled' && !turn.error && <Text type="supporting">Cancelled</Text>}
       {turn.error && <Text type="supporting" role="alert" className="activity-error">{turn.error}</Text>}
     </>
   );
@@ -174,7 +174,7 @@ function SideQuestionsContent({sessionId, shown, onFindSession}: SideQuestionsPr
                     <Text className="btw-question">{record.question}</Text>
                   </StackItem>
                   {running && (
-                    <Button size="sm" variant="secondary" label={cancelling ? 'Cancelling…' : 'Cancel'}
+                    <Button size="sm" label={cancelling ? 'Cancelling…' : 'Cancel'}
                       isDisabled={cancelling} onClick={() => void cancelRecord(record)} />
                   )}
                 </HStack>

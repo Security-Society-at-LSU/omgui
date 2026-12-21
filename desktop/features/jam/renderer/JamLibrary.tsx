@@ -85,7 +85,7 @@ export function JamLibrary({sessionId, hasLiveRun, onRun}: {
   }
 
   return <>
-    <Button label="Saved jams" size="sm" variant="secondary" aria-haspopup="dialog" onClick={() => {
+    <Button label="Saved jams" size="sm" aria-haspopup="dialog" onClick={() => {
       setIsOpen(true);
       void request({kind: 'list'});
     }} />
@@ -111,7 +111,7 @@ export function JamLibrary({sessionId, hasLiveRun, onRun}: {
           {names && (names.length === 0 ? <Text>No saved jams in this project.</Text> : <HStack align="end" gap={2} wrap="wrap">
             <Selector label="Project graph" placeholder="Choose a saved jam" options={names} value={selected}
               hasClear hasSearch isDisabled={!!pending || !!draft} onChange={name => setGraph({selected: name})} />
-            <Button label="Open" variant="secondary" isLoading={pending === 'open'} isDisabled={!selected || !!draft || (!!pending && pending !== 'open')}
+            <Button label="Open" isLoading={pending === 'open'} isDisabled={!selected || !!draft || (!!pending && pending !== 'open')}
               onClick={() => { if (selected) void request({kind: 'open', name: selected}); }} />
           </HStack>)}
           {preview && <>
@@ -131,14 +131,14 @@ export function JamLibrary({sessionId, hasLiveRun, onRun}: {
           {!draft && preview && hasLiveRun && <Text type="supporting">Finish or cancel the active run before starting another.</Text>}
           <HStack hAlign="end" gap={2} wrap="wrap">
             <Button label="Close" variant="ghost" isDisabled={!!pending} onClick={() => exit(true)} />
-            {!names && error && <Button label="Retry" variant="secondary" onClick={() => void request({kind: 'list'})} />}
+            {!names && error && <Button label="Retry" onClick={() => void request({kind: 'list'})} />}
             {preview && (draft ? <>
               <Button label="Cancel edit" variant="ghost" isDisabled={!!pending} onClick={() => exit(false)} />
               <Button label="Save copy" variant="primary" isLoading={pending === 'save'} isDisabled={!copyName || nameTaken || !draft.source.trim()}
                 onClick={() => void request({kind: 'save', from: preview.name, name: copyName, source: draft.source})} />
             </> : <>
-              <Button label="Edit TOML" variant="secondary" onClick={() => setGraph({selected, preview, draft: {name: '', source: preview.source}})} />
-              <Button label="Run" variant="secondary" isDisabled={hasLiveRun} onClick={() => setGraph({selected, preview, confirm: 'run'})} />
+              <Button label="Edit TOML" onClick={() => setGraph({selected, preview, draft: {name: '', source: preview.source}})} />
+              <Button label="Run" isDisabled={hasLiveRun} onClick={() => setGraph({selected, preview, confirm: 'run'})} />
             </>)}
           </HStack>
         </>}

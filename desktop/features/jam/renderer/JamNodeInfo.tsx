@@ -24,8 +24,8 @@ export function stateLabel(state: string) {
 
 export const NodePreview = memo(function NodePreview({node, brief}: {node: JamNode; brief?: boolean}) {
   const label = <>
-    <Text type="inherit" color="inherit" className="jam-graph-node-name">{node.label || node.id}</Text>
-    <Text type="inherit" color="inherit" className="jam-graph-state">{stateLabel(node.state)}</Text>
+    <Text type="inherit" className="jam-graph-node-name">{node.label || node.id}</Text>
+    <Text type="inherit" className="jam-graph-state">{stateLabel(node.state)}</Text>
   </>;
   if (brief) return label;
   const spec = node.runtime ?? node.definition;
@@ -36,8 +36,8 @@ export const NodePreview = memo(function NodePreview({node, brief}: {node: JamNo
     : configured?.description || (spec?.kind === 'agent' ? spec.prompt : undefined);
   return <>
     {label}
-    <Text type="inherit" color="inherit" className="jam-node-identity">{identity(node)}</Text>
-    {purpose && <Text type="inherit" color="inherit" className="jam-node-purpose">{purpose}</Text>}
+    <Text type="inherit" className="jam-node-identity">{identity(node)}</Text>
+    {purpose && <Text type="inherit" className="jam-node-purpose">{purpose}</Text>}
   </>;
 });
 
@@ -82,7 +82,7 @@ export function NodeIncidents({path, incidents}: {path: string; incidents: JamIn
     <h4>Execution incidents</h4>
     <dl>{matching.map(({id, kind, detail, resolved}) => <Fragment key={id}>
       <dt data-state={resolved === null ? 'faulted' : undefined}>
-        <Text type="inherit" color="inherit" className="jam-graph-state">#{id} · {kind.replaceAll('_', ' ')} · {resolved ?? 'Awaiting resolution'}</Text>
+        <Text type="inherit" className="jam-graph-state">#{id} · {kind.replaceAll('_', ' ')} · {resolved ?? 'Awaiting resolution'}</Text>
       </dt>
       <dd>{detail}</dd>
     </Fragment>)}</dl>

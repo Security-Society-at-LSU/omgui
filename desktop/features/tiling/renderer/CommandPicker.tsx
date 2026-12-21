@@ -102,7 +102,7 @@ export function CommandPicker({title, actions, filter, onDismiss}: {
       label={action.label} aria-description={action.description} onClick={() => activate(action)} />
     {action.switchTo ? <SwitchTileButton title={action.switchTo.title}
       onClick={() => { onDismiss(); action.switchTo!.run(); }} /> : action.description &&
-      <Text type="supporting" color="secondary" className="workbench-command-detail">{action.description}</Text>}
+      <Text type="supporting" className="workbench-command-detail">{action.description}</Text>}
   </HStack>;
 
   return <VStack gap={2} padding={3} onKeyDown={onKeyDown}>

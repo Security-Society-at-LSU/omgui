@@ -143,13 +143,13 @@ export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
                 aria-label={row.label} aria-describedby={descriptionId} className="composer-suggestion-option"
                 onMouseDown={event => event.preventDefault()} onClick={() => accept(row)}>
                 <Text type="inherit" className="composer-suggestion-label">{row.label}</Text>
-                {descriptionId && <Text id={descriptionId} type="supporting" color="secondary" className="composer-suggestion-description">{row.description}</Text>}
+                {descriptionId && <Text id={descriptionId} type="supporting" className="composer-suggestion-description">{row.description}</Text>}
               </li>
             );
           })}
         </ul>
       )}
-      {statusMessage && <Text as="p" role="status" type="supporting" color="secondary" className="composer-suggestions-status"
+      {statusMessage && <Text as="p" role="status" type="supporting" className="composer-suggestions-status"
         onMouseDown={event => event.preventDefault()}>{statusMessage}</Text>}
     </section>
   ) : null;

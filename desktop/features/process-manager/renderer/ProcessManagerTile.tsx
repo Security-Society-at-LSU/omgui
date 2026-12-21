@@ -99,7 +99,7 @@ function RustSharing({result, api, refresh}: {
       </Text>
       {error && <Text type="supporting" role="alert" className="process-manager-tone-danger">{error}</Text>}
       {status && (
-        <Text type="supporting" color="secondary">
+        <Text type="supporting">
           {status.environmentOverride
             ? 'To use saved trust, unset OMGUI_BROKER_RUST_ANALYZER and restart. Revoking saved trust does not disable the override.'
             : 'Choose a workspace and the toolchain’s rust-analyzer, not a rustup proxy. Trust persists until revoked. Start a new local Full-access OMP session with interop enabled.'}
@@ -109,7 +109,7 @@ function RustSharing({result, api, refresh}: {
       {status?.executable && <Text type="supporting" wordBreak="break-word">Executable: {status.executable}</Text>}
       {status && status.workspaces.length > 0 && (
         <>
-          <Text type="supporting" color="secondary">
+          <Text type="supporting">
             Saved workspaces · Revoke all before changing the executable or its hash.
           </Text>
           <List density="compact" edge="flush" hasDividers>
@@ -140,7 +140,7 @@ function RecentMemory({samples}: {samples: WorkloadMemorySample[]}) {
             aria-expanded={expanded} onClick={() => setExpanded(!expanded)} />
         )}
       </HStack>
-      <Text type="supporting" color="secondary">
+      <Text type="supporting">
         Highest sampled resident memory per group. Classes are measured together. Shared pages may count more than once.
       </Text>
       <List density="compact" edge="flush" hasDividers>
@@ -151,7 +151,7 @@ function RecentMemory({samples}: {samples: WorkloadMemorySample[]}) {
                 <Text weight="semibold" hasTabularNumbers>
                   Group #{row.groupId} · {row.exited ? 'Exited' : 'Active'} · {formatBytes(row.peakBytes)} RSS
                 </Text>
-                <Text type="supporting" color="secondary" hasTabularNumbers>{sampleTime.format(row.sampledAtUnixMs)}</Text>
+                <Text type="supporting" hasTabularNumbers>{sampleTime.format(row.sampledAtUnixMs)}</Text>
               </HStack>
             }
             description={
@@ -319,7 +319,7 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
           <Text as="h2" weight="semibold">Process Manager</Text>
           {sample && limits && <Badge label={sample.groups.length} />}
         </HStack>
-        <Button label="Refresh" size="sm" variant="secondary" isLoading={refreshing}
+        <Button label="Refresh" size="sm" isLoading={refreshing}
           isDisabled={stopping} onClick={() => void refresh(true)} />
       </HStack>
 
@@ -359,11 +359,11 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
                   className={sample.pressure.oomKillCount ? 'process-manager-tone-danger' : undefined}>
                   {cgroup.events}
                 </Text>
-                <Text type="supporting" color="secondary">
+                <Text type="supporting">
                   PSI measures time stalled on memory. Kernel OOM counts exclude userspace kills.
                 </Text>
               </>
-            ) : <Text type="supporting" color="secondary">Windows reports available RAM and low-memory notifications.</Text>}
+            ) : <Text type="supporting">Windows reports available RAM and low-memory notifications.</Text>}
           </VStack>
         </VStack>
       )}
@@ -391,8 +391,8 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
               variant={memoryFraction >= 0.9 ? 'error' : memoryFraction >= 0.7 ? 'warning' : 'neutral'}
             />
           )}
-          <Text type="supporting" hasTabularNumbers color="secondary">{windows ? formatEventsSummary(sample.total) : `Task limit hits: ${sample.total.taskLimitHits}`}</Text>
-          <Text type="supporting" color="secondary">
+          <Text type="supporting" hasTabularNumbers>{windows ? formatEventsSummary(sample.total) : `Task limit hits: ${sample.total.taskLimitHits}`}</Text>
+          <Text type="supporting">
             CPU is measured between samples; 100% is one core. {' '}
             {windows ? 'Processes exclude threads. Working sets can include shared pages. Limit notifications are best effort.'
               : 'Tasks include threads. Charged memory includes cache. Anonymous resident memory is not total RSS.'}
@@ -404,7 +404,7 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
 
       {sample?.recentMemory && sample.recentMemory.length > 0 && <RecentMemory samples={sample.recentMemory} />}
 
-      <Text type="supporting" color="secondary">
+      <Text type="supporting">
         Only managed local workloads are included. Remote processes and external daemons are not measured or controlled here.
       </Text>
 
@@ -459,7 +459,7 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
                     }
                     description={
                       <VStack gap={0.5}>
-                        <Text type="supporting" color="secondary" hasTabularNumbers>
+                        <Text type="supporting" hasTabularNumbers>
                           Group #{group.id} · {ownerKindLabel(group.owner)} · {tasks} {unit} · CPU {formatCpuPercent(cpuPercent)} ·{' '}
                           {windows ? 'Private commit' : 'Charged memory'} {formatBytes(memory)} ·{' '}
                           {windows ? 'Working set' : 'Anonymous resident'} {formatBytes(resident)}

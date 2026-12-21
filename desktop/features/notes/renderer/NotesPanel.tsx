@@ -295,7 +295,7 @@ export function NotesPanel({project, onClose, closeRequest}: {
       {listError && <NotesError>{listError}</NotesError>}
       {chooseError && <NotesError>{chooseError}</NotesError>}
       {target === null ? <Text as="p" color="secondary">Select a project or choose a folder to write notes without starting a session.</Text> : <>
-        <Text as="p" type="supporting" color="secondary" maxLines={2} wordBreak="break-all">Notes for {target}</Text>
+        <Text as="p" type="supporting" maxLines={2} wordBreak="break-all">Notes for {target}</Text>
         {unavailable ? <VStack gap={2} align="start">
           <NotesError>{unavailable}</NotesError>
           <Button label="Retry loading notes" size="sm" onClick={() => setLoadAttempt(n => n + 1)} />
@@ -313,9 +313,9 @@ export function NotesPanel({project, onClose, closeRequest}: {
               <Button label="Reload saved notes" size="sm" variant="ghost"
                 isDisabled={(!dirty && !note.error) || choosing || closing || !!note.pending} onClick={() => void finish('reload')} />
             </HStack>
-            {dirty && note.error !== PROJECT_NOTE_STALE && <Text type="supporting" color="secondary">{replacementWarning}</Text>}
+            {dirty && note.error !== PROJECT_NOTE_STALE && <Text type="supporting">{replacementWarning}</Text>}
           </>}
-          <VStack role="status"><Text type="supporting" color="secondary">{status}</Text></VStack>
+          <VStack role="status"><Text type="supporting">{status}</Text></VStack>
           {note?.error && <NotesError>{note.error === PROJECT_NOTE_STALE && dirty
             ? `${note.error} Copy any text you want to keep. ${replacementWarning}`
             : note.error}</NotesError>}

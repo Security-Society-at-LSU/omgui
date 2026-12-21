@@ -39,10 +39,10 @@ function ProductCard({product, busy, overview}: {product: UpdateProduct; busy: b
     <article className="updates-product" aria-label={label}>
       <HStack gap={2} align="center" justify="between" wrap="wrap">
         <Heading level={3}>{label}</Heading>
-        {update && <Button size="sm" variant="secondary" isDisabled={busy} onClick={update}
+        {update && <Button size="sm" isDisabled={busy} onClick={update}
           label={download ? `Download ${offered}` : id === 'app' ? `Install ${offered} and restart` : held ? `Retry checks and install ${offered}` : `Check and install ${offered}`} />}
       </HStack>
-      <Text as="p" type="supporting" color="secondary">
+      <Text as="p" type="supporting">
         Current: {current ?? 'Not detected'}{newest !== null && <> · Latest: {newest}</>}
       </Text>
       {available && <Text as="p" className="updates-offer">
@@ -50,20 +50,20 @@ function ProductCard({product, busy, overview}: {product: UpdateProduct; busy: b
           action === 'install' ? `${offered} downloaded; ${id === 'app' ? 'ready to install and restart' : 'ready for compatibility checks'}` : `Update available: ${offered}`}
       </Text>}
       {error && <Text as="p" type="supporting" className="updates-error">{error}</Text>}
-      {!error && !available && current && <Text as="p" type="supporting" color="secondary">
+      {!error && !available && current && <Text as="p" type="supporting">
         {product.lastCheckUnix === null ? 'Not checked yet' : 'Up to date'}
       </Text>}
-      {blocked && <Text as="p" type="supporting" color="secondary">{blocked}</Text>}
+      {blocked && <Text as="p" type="supporting">{blocked}</Text>}
       {id === 'app' && !blocked && <section className="updates-restore" aria-label="Restore previous version">
         {restoredAppVersion ? <Text as="p" type="supporting">
           Oh My GUI {restoredAppVersion} is selected. Quit and reopen the desktop to finish restoring it.
         </Text> : previousAppVersion ? <>
           <Text as="p" weight="semibold">Restore previous managed version: {previousAppVersion}</Text>
-          <Text as="p" type="supporting" color="secondary">Restore this verified build and restart if the current version is not working.</Text>
-          <Button size="sm" variant="secondary" isDisabled={busy} label={`Restore ${previousAppVersion} and restart`}
+          <Text as="p" type="supporting">Restore this verified build and restart if the current version is not working.</Text>
+          <Button size="sm" isDisabled={busy} label={`Restore ${previousAppVersion} and restart`}
             onClick={() => void store.run(`Restoring ${label} ${previousAppVersion} and restarting…`,
               api => api.updatesRestoreApp(previousAppVersion))} />
-        </> : <Text as="p" type="supporting" color="secondary">
+        </> : <Text as="p" type="supporting">
           No previous managed version to restore. Only a verified Oh My GUI build installed by the updater has a managed predecessor; a first install or a standalone executable has none.
         </Text>}
       </section>}
@@ -100,7 +100,7 @@ export function UpdatesPanel({inDialog = false}: {inDialog?: boolean}) {
   return <section className="updates-panel" aria-label="Software updates">
     <HStack gap={2} align="center" justify="between" wrap="wrap">
       {!inDialog && <Heading level={2}>Updates</Heading>}
-      <Button label="Check all" size="sm" variant="secondary" isDisabled={busy} onClick={() => void store.check()} />
+      <Button label="Check all" size="sm" isDisabled={busy} onClick={() => void store.check()} />
     </HStack>
     <Text as="p" color="secondary">Download a desktop update, then install and restart when ready. Harness updates install side by side for new sessions.</Text>
     {pending && <Text as="p" role="status" type="supporting">{pending}</Text>}
@@ -119,7 +119,7 @@ export function UpdatesPanel({inDialog = false}: {inDialog?: boolean}) {
       <section className="updates-products" aria-label="Products">
         {overview.products.map(product => <ProductCard key={product.id} product={product} busy={busy} overview={overview} />)}
       </section>
-      {overview.githubRequestsLeft !== null && <Text as="p" type="supporting" color="secondary">
+      {overview.githubRequestsLeft !== null && <Text as="p" type="supporting">
         GitHub API: {overview.githubRequestsLeft} requests remaining
       </Text>}
     </>}

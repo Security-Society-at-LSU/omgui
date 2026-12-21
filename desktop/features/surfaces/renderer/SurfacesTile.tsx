@@ -200,10 +200,10 @@ function Launcher({api, sessionId, snapshot, pending, error, run}: {
       {source === 'file' && <VStack as="section" aria-label="Document" gap={2}>
         <Heading level={3}>Document</Heading>
         <HStack gap={2} align="center" wrap="wrap">
-          <Button label="Open a file…" size="sm" variant="secondary" isDisabled={busy}
+          <Button label="Open a file…" size="sm" isDisabled={busy}
             onClick={() => void run('Opening the file', () => api.surfacesOpenFile(sessionId))} />
         </HStack>
-        <Text type="supporting" color="secondary">
+        <Text type="supporting">
           PDF, XLSX, DOCX, PPTX, PNG, JPEG, GIF, WebP and BMP. Pages render here, so scrolling and zoom stay local.
           HTML files open in the browser. A file that changes on disk reloads.
         </Text>
@@ -224,7 +224,7 @@ function Launcher({api, sessionId, snapshot, pending, error, run}: {
       {source === 'mcp' && <VStack as="section" aria-label="From MCP servers" gap={2}>
         <Heading level={3}>From MCP servers</Heading>
         <OfferList offers={offers} busy={busy} onOpen={openOffer} />
-        {!offers.length && <Text type="supporting" color="secondary">No MCP server declares a surface.</Text>}
+        {!offers.length && <Text type="supporting">No MCP server declares a surface.</Text>}
       </VStack>}
     </VStack>
   );
@@ -381,7 +381,7 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: SurfacePro
         onKeyDown={event => onKey(event, true)}
         onKeyUp={event => onKey(event, false)}
         onBlur={() => queue.releaseHeld()} />
-      <Text type="supporting" color="secondary" hasTabularNumbers>
+      <Text type="supporting" hasTabularNumbers>
         {kindLabel(entry.server, entry.mode)}{size ? ` · ${size.width}×${size.height}` : ' · Waiting for the first frame…'}
         {entry.shared ? ' · Shared with every session' : ''}
       </Text>
@@ -435,7 +435,7 @@ function DocumentSurface({api, sessionId, entry, isVisible}: SurfaceProps) {
         <Button label="Zoom in" tooltip="Zoom in" size="sm" variant="ghost" isDisabled={zoom >= ZOOM.max} onClick={() => adjustZoom(true)}>+</Button>
         <Button label="Actual size" size="sm" variant="ghost" isDisabled={zoom === 1} onClick={() => setZoom(1)} />
         {width > space && <Button label="Fit width" size="sm" variant="ghost" isDisabled={manualZoom === undefined} onClick={() => setZoom(undefined)} />}
-        {doc && <Text type="supporting" color="secondary">
+        {doc && <Text type="supporting">
           {doc.format.toUpperCase()} · {doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}
         </Text>}
       </HStack>

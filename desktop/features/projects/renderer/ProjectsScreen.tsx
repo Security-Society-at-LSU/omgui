@@ -5,7 +5,7 @@ import {Badge} from '@astryxdesign/core/Badge';
 import {Button} from '@astryxdesign/core/Button';
 import {Dialog} from '../../../ui/TileDialog';
 import {Icon} from '@astryxdesign/core/Icon';
-import {FolderIcon, PlusIcon} from '../../../ui/SidebarIcons';
+import {FolderIcon, PlusIcon} from 'lucide-react';
 import {Card} from '@astryxdesign/core/Card';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
@@ -56,7 +56,7 @@ export function ProjectMenu({projects, current, onSelect, onCreate, onManage, si
         </Button>}
     header={<VStack gap={1} className="project-picker">
       <HStack vAlign="center" hAlign="between" paddingInlineStart={2}>
-        <Text type="supporting" color="secondary" weight="semibold">Projects</Text>
+        <Text type="supporting" weight="semibold">Projects</Text>
         <Button label="New project" size="sm" variant="ghost" isIconOnly icon={<Icon icon={PlusIcon} size="sm" />}
           onClick={() => { toggle(false); onCreate(); }} />
       </HStack>
@@ -153,10 +153,10 @@ export function ProjectsScreen(props: ProjectsScreenProps) {
         return <ListItem key={name} className="project-summary-row" description={formatProjectSummaryMeta(project, now)}
           label={<HStack gap={2} align="center">
             <Text weight="semibold">{name}</Text>
-            {projectPins?.has(name) && <Text type="supporting" color="secondary">Pinned</Text>}
+            {projectPins?.has(name) && <Text type="supporting">Pinned</Text>}
           </HStack>}
           endContent={<HStack gap={1} align="center" wrap="wrap">
-            <Button label="Open" size="sm" variant="secondary" onClick={() => select(name)} />
+            <Button label="Open" size="sm" onClick={() => select(name)} />
             {actions(name)}
             <Button label="Delete…" size="sm" variant="ghost" onClick={() => setAction({kind: 'delete', project: name})} />
           </HStack>} />;
@@ -249,7 +249,7 @@ export function NewProjectDialog({initial, projects, onClose, onCreated}: {
           <StackItem size="fill">
             <Text wordBreak="break-word" color="secondary">{folder?.folder ?? 'Choose a working folder for this project.'}</Text>
           </StackItem>
-          <Button label={folder ? 'Change folder' : 'Choose folder'} size="sm" variant="secondary"
+          <Button label={folder ? 'Change folder' : 'Choose folder'} size="sm"
             isLoading={pending === 'choose'} isDisabled={pending === 'create'} onClick={changeFolder} />
         </HStack>
         <TextInput ref={input} label="Project name" value={projectName} width="100%" isReadOnly={busy}
@@ -367,7 +367,7 @@ function ProjectDetail({
           </HStack>
           {overview && (
             <HStack gap={2} align="center" wrap="wrap">
-              <Text type="supporting" color="secondary" wordBreak="break-all">
+              <Text type="supporting" wordBreak="break-all">
                 {overview.cwd ?? 'No folder'} · {sessionCountLabel(overview.sessions.length)}
               </Text>
               {client().host === 'desktop' && <Button label={overview.cwd ? 'Change folder…' : 'Set folder…'}
@@ -384,16 +384,16 @@ function ProjectDetail({
 
       {error && <VStack gap={2} hAlign="start">
         <ListNotice error>{`Can't load project ${projectName}: ${error}`}</ListNotice>
-        <Button label="Retry" size="sm" variant="secondary" onClick={refresh} />
+        <Button label="Retry" size="sm" onClick={refresh} />
       </VStack>}
-      {!overview && !error && <Text role="status" type="supporting" color="secondary">Loading project…</Text>}
+      {!overview && !error && <Text role="status" type="supporting">Loading project…</Text>}
 
       {overview && draft && <>
         <Card>
           <VStack gap={3}>
             <VStack gap={1}>
               <Heading level={3}>Shared instructions</Heading>
-              <Text type="supporting" color="secondary">
+              <Text type="supporting">
                 Given to every chat in this project, like a CLAUDE.md for the whole project.
               </Text>
               <TextArea label="Shared instructions" isLabelHidden placeholder="Conventions, constraints, where things live…"
@@ -403,7 +403,7 @@ function ProjectDetail({
 
             <VStack gap={2}>
               <Heading level={3}>Pinned files</Heading>
-              {draft.pinned.length === 0 ? <Text type="supporting" color="secondary">
+              {draft.pinned.length === 0 ? <Text type="supporting">
                 No pinned files. Type the path of a file every chat should know about.
               </Text> : <List edge="flush" density="compact" hasDividers>
                 {draft.pinned.map((pin, index) => <ListItem key={pin.path}
@@ -414,14 +414,14 @@ function ProjectDetail({
               <HStack gap={2} align="end" wrap="wrap">
                 {pinInput('path', 'File path', 'src/main.ts')}
                 {pinInput('note', 'Why it matters (optional)')}
-                <Button label="Add pin" size="sm" variant="secondary" isDisabled={savingSettings || !newPin.path.trim()}
+                <Button label="Add pin" size="sm" isDisabled={savingSettings || !newPin.path.trim()}
                   onClick={handleAddPin} />
               </HStack>
             </VStack>
 
             <VStack gap={1}>
               <Heading level={3}>Digest model</Heading>
-              <Text type="supporting" color="secondary">
+              <Text type="supporting">
                 Model or role that writes session digests. Empty uses omp’s smol role.
               </Text>
               <TextInput label="Digest model" isLabelHidden placeholder="@smol" value={draft.digestModel ?? ''}
@@ -446,7 +446,7 @@ function ProjectDetail({
               <Heading level={3}>Sessions</Heading>
               <Badge label={overview.sessions.length} />
             </HStack>
-            <Text type="supporting" color="secondary">
+            <Text type="supporting">
               Each session’s digest is shared with new chats in this project. Turn a session off to keep it out.
             </Text>
             {overview.sessions.length === 0 ? <Text color="secondary">No sessions in this project yet.</Text>
@@ -456,13 +456,13 @@ function ProjectDetail({
                   return <ListItem key={session.id}
                     label={<VStack gap={0.5}>
                       <Text weight="semibold">{session.title?.trim() || 'Untitled session'}</Text>
-                      <Text type="supporting" color="secondary"
+                      <Text type="supporting"
                         style={status.tone === 'warn' ? {color: 'var(--color-text-warning)'} : undefined}>
                         {formatProjectSessionMeta(session, now, status)}
                       </Text>
-                      {session.digestSummary && <Text type="supporting" color="secondary">{session.digestSummary}</Text>}
+                      {session.digestSummary && <Text type="supporting">{session.digestSummary}</Text>}
                       {session.digestDecisions.map((decision, idx) =>
-                        <Text key={idx} type="supporting" color="secondary">• {decision}</Text>)}
+                        <Text key={idx} type="supporting">• {decision}</Text>)}
                     </VStack>}
                     endContent={<HStack gap={2} align="center" wrap="wrap">
                       <CheckboxInput label="In context" size="sm" value={!session.excluded}
@@ -478,9 +478,9 @@ function ProjectDetail({
         <Card>
           <VStack gap={2}>
             <Heading level={3}>Delete project</Heading>
-            <Text type="supporting" color="secondary">{deleteProjectDescription(overview.sessions.length)}</Text>
+            <Text type="supporting">{deleteProjectDescription(overview.sessions.length)}</Text>
             <HStack gap={2} hAlign="end" wrap="wrap">
-              <Button label="Delete project" size="sm" variant="secondary" onClick={onDelete} />
+              <Button label="Delete project" size="sm" onClick={onDelete} />
             </HStack>
           </VStack>
         </Card>

@@ -113,7 +113,7 @@ function Members({members, channel, onMention}: {members: Member[]; channel?: Ch
               {member.status && <Text type="inherit" className="jam-board-member-status">{member.status}</Text>}
             </VStack>
           </Button>
-          {selected === member.id && <Button className="jam-board-mention-button" variant="secondary" size="sm" label="Mention"
+          {selected === member.id && <Button className="jam-board-mention-button" size="sm" label="Mention"
             onClick={() => { setSelected(undefined); onMention(member.label); }} />}
         </StackItem>)}
       </section>)}
@@ -215,7 +215,7 @@ function Thread({post, open, toggle, reply, editReply, send, busy}: {
         onSubmit={event => { event.preventDefault(); if (canReply && !busy) send(); }}>
         <TextArea ref={input} label="Reply body" isLabelHidden placeholder="Reply… Markdown, @mention" rows={2}
           width="100%" value={reply} onChange={editReply} isDisabled={busy} />
-        <Button label="Reply" tooltip="Ctrl+Enter to reply" size="sm" variant="secondary" type="submit" isDisabled={!canReply} isLoading={busy} />
+        <Button label="Reply" tooltip="Ctrl+Enter to reply" size="sm" type="submit" isDisabled={!canReply} isLoading={busy} />
         {bytes > 8192 && <p className="jam-board-error">{bytes} B of 8 KB</p>}
       </form>
     </StackItem>}
@@ -313,7 +313,7 @@ export function JamBoard({snapshot, act}: Props) {
       <nav className="jam-board-channels" aria-label="Channels" data-expanded={picker}>
         <HStack className="jam-board-channel-top" gap={2} align="center">
           <h3 className="jam-board-rail-title">Channels</h3>
-          <Button className="jam-board-row jam-board-channel-picker" size="sm" variant="secondary"
+          <Button className="jam-board-row jam-board-channel-picker" size="sm"
             label={channelLabel(channel)} aria-expanded={picker} aria-controls={channelListId} onClick={() => setPicker(!picker)}>
             {channelRow(channel, data, true)}
           </Button>
@@ -355,7 +355,7 @@ export function JamBoard({snapshot, act}: Props) {
               setDrafts(current => { const next = {...current}; delete next[channel.name]; return next; });
               setComposing(current => current === channel.name ? undefined : current);
             })} /> : <Button className="jam-board-row jam-board-compose" label={`New post in ${channel.name}…`}
-            icon={<Icon icon={Plus} />} variant="secondary" size="sm" onClick={() => setComposing(channel.name)} />)}
+            icon={<Icon icon={Plus} />} size="sm" onClick={() => setComposing(channel.name)} />)}
           {!visible?.length && <p className="jam-board-empty">{!channel ? 'No channels yet.' : unreadOnly || mentionsOnly
             ? 'No matching posts. Turn off a filter to see all.'
             : `Nothing in ${channel.name} yet. Agents post here when they plan, get blocked or finish.`}</p>}

@@ -21,7 +21,7 @@ function ProgramCard({program, snapshot, feed, onReview, dismiss}: {
   return <VStack as="section" gap={2} padding={3} aria-label={`Jam program ${path}`}
     style={{overflowWrap: 'anywhere', background: 'var(--color-background-card)'}}>
     <Text weight="semibold">{title} · {path}</Text>
-    <Text type="supporting" color="secondary">Run {run} · Visit {program.visit}</Text>
+    <Text type="supporting">Run {run} · Visit {program.visit}</Text>
     {held ? <>
       <Text type="label">Command and arguments</Text>
       <Text type="code" style={{whiteSpace: 'pre-wrap'}}>{program.command}</Text>
@@ -32,7 +32,7 @@ function ProgramCard({program, snapshot, feed, onReview, dismiss}: {
       {error && <Text role="alert">{error}</Text>}
       <HStack gap={2} wrap="wrap">
         <Button label={paused ? 'Approve' : 'Approve and run'} size="sm" isDisabled={disabled} onClick={() => answer(true)} />
-        <Button label="Deny" size="sm" variant="secondary" isDisabled={disabled} onClick={() => answer(false)} />
+        <Button label="Deny" size="sm" isDisabled={disabled} onClick={() => answer(false)} />
       </HStack>
     </> : <>
       <HStack gap={2} vAlign="center" wrap="wrap">

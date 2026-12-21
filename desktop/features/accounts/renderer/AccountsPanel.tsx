@@ -88,7 +88,7 @@ function BrowserLogin({login}: {login: AccountLoginState}) {
       </HStack>
     </>}
     {instructions && <Text type="label">{instructions}</Text>}
-    {progress && <Text type="supporting" color="secondary">{progress}</Text>}
+    {progress && <Text type="supporting">{progress}</Text>}
     {loginError(actionNote)}
     <Text type="label" color="secondary">Waiting for sign in to finish in the browser…</Text>
     {prompt && <LoginPrompt key={prompt.message} prompt={prompt} sessionId={sessionId} />}
@@ -110,7 +110,7 @@ function providerFlow(entry: AccountProviderEntry, flow: AccountFlow, store: Acc
     case 'starting':
       return view(flow.phase === 'opening' ? null : 'Cancel', <>
         <Text type="label" color="secondary">Waiting for the sign in URL…</Text>
-        {flow.phase === 'starting' && flow.progress && <Text type="supporting" color="secondary">{flow.progress}</Text>}
+        {flow.phase === 'starting' && flow.progress && <Text type="supporting">{flow.progress}</Text>}
       </>);
     case 'browser':
       return view('Cancel', <BrowserLogin key={flow.sessionId} login={flow} />);
@@ -139,7 +139,7 @@ function providerFlow(entry: AccountProviderEntry, flow: AccountFlow, store: Acc
               <StackItem size="fill">
                 <VStack gap={0.5} className="accounts-credential-about">
                   <Text weight="semibold">{label}</Text>
-                  <Text type="supporting" color="secondary">{detail}</Text>
+                  <Text type="supporting">{detail}</Text>
                 </VStack>
               </StackItem>
               {active && <Text type="supporting" className="accounts-tone-ok">In use</Text>}
@@ -157,7 +157,7 @@ function ProviderRow({entry, flow, store}: {
   const {active, statusLabel, detail} = providerPresentation(entry);
   const signIn = signInActionLabel(entry, flow);
   function action(label: string | null, kind: 'login' | 'signOut') {
-    return label && <Button label={label} size="sm" variant="secondary" isDisabled={reviewingSignOut(flow)}
+    return label && <Button label={label} size="sm" isDisabled={reviewingSignOut(flow)}
       onClick={() => void store.start(entry, kind)} />;
   }
 
@@ -173,7 +173,7 @@ function ProviderRow({entry, flow, store}: {
         {action(removalActionLabel(entry), 'signOut')}
       </HStack>}
     </HStack>
-    {detail && <Text type="supporting" color="secondary">{detail}</Text>}
+    {detail && <Text type="supporting">{detail}</Text>}
     {flow && providerFlow(entry, flow, store)}
   </article>;
 }
@@ -186,7 +186,7 @@ export function AccountsPanel() {
   return <section className="accounts-panel" aria-label="Accounts and sign-in">
     <HStack gap={2} align="center" justify="between" wrap="wrap">
       <Heading level={2}>Accounts</Heading>
-      <Button label="Refresh" size="sm" variant="secondary" isLoading={loading === 'refresh'}
+      <Button label="Refresh" size="sm" isLoading={loading === 'refresh'}
         isDisabled={initial} onClick={() => void store.refresh()} />
     </HStack>
     {client().host !== 'desktop' && <Text as="p" type="supporting">Manage sign-in on the desktop computer.</Text>}
@@ -208,7 +208,7 @@ export function AccountsPanel() {
     </> : initial ? <Text as="p" role="status" color="secondary">Reading sign in status…</Text>
       : error ? <VStack gap={2} hAlign="start">
         <Text as="p" role="alert" className="accounts-tone-danger">{error}</Text>
-        <Button label="Retry" size="sm" variant="secondary" onClick={() => void store.refresh(true)} />
+        <Button label="Retry" size="sm" onClick={() => void store.refresh(true)} />
       </VStack> : <Text as="p" color="secondary">No providers</Text>}
   </section>;
 }

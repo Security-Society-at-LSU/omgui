@@ -184,7 +184,7 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
               {(draft.legacy === null || draft.recreating) && (
                 <VStack gap={2}>
                   <Heading level={4}>Actions</Heading>
-                  <Text type="supporting" color="secondary">
+                  <Text type="supporting">
                     Actions run in order. Shell commands require confirmation.
                   </Text>
                   {draft.actions.map((action, index) => {
@@ -211,7 +211,7 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
                           onChange={key => update({...action, key})} />}
                         <TextArea label="Value" rows={2} value={action.value} isDisabled={busy} hasSpellCheck={false}
                           onChange={value => update({...action, value})} />
-                        {'reason' in result && <Text type="supporting" color="secondary">{result.reason}</Text>}
+                        {'reason' in result && <Text type="supporting">{result.reason}</Text>}
                         <HStack gap={1}>
                           {ghostButton('Up', () => moveAction(index, index - 1), index === 0)}
                           {ghostButton('Down', () => moveAction(index, index + 1), index + 1 >= draft.actions.length)}
@@ -220,14 +220,14 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
                       </VStack>
                     );
                   })}
-                  <Button label="Add action" size="sm" variant="secondary" isDisabled={busy || draft.actions.length >= 64}
+                  <Button label="Add action" size="sm" isDisabled={busy || draft.actions.length >= 64}
                     onClick={() => edit({actions: [...draft.actions, {kind: 'notify', value: ''}]})} />
                 </VStack>
               )}
               <VStack gap={1}>
                 <Heading level={4}>Bar membership</Heading>
                 {active.bars.length === 0
-                  ? <Text type="supporting" color="secondary">Add a bar below to place this button.</Text>
+                  ? <Text type="supporting">Add a bar below to place this button.</Text>
                   : active.bars.map(bar => (
                     <CheckboxInput key={bar.id} {...control} label={`${bar.id} (${BAR_PLACE_LABELS[bar.place]})`}
                       value={draft.bars.includes(bar.id)}
@@ -244,7 +244,7 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
           )}
 
           <VStack gap={2}>
-            {!draft && active.buttons.length === 0 ? <Text type="supporting" color="secondary">No buttons in this profile.</Text> : active.buttons.length > 0 && (
+            {!draft && active.buttons.length === 0 ? <Text type="supporting">No buttons in this profile.</Text> : active.buttons.length > 0 && (
               <List aria-label="Profile buttons" edge="flush" density="compact">
                 {active.buttons.map(button => {
                   const eligibility = buttonEligibility(button, active.origin);
@@ -258,7 +258,7 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
                       </HStack>}
                       description={`${eligibility.summary}${bars.length ? ` · ${bars.join(', ')}` : ''}`}
                       endContent={<HStack gap={1} vAlign="center">
-                        <Button label="Run" size="sm" variant="secondary" isDisabled={busy || !eligibility.runnable} onClick={() => run(button)} />
+                        <Button label="Run" size="sm" isDisabled={busy || !eligibility.runnable} onClick={() => run(button)} />
                         {ghostButton('Edit', () => startEditing(button))}
                       </HStack>} />
                   );
@@ -291,7 +291,7 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
               <TextInput {...control} label="Bar ID" placeholder="review-tools" value={barId}
                 onChange={setBarId} onEnter={addCustomBar} />
               {placement(barPlace)}
-              <Button label="Add bar" size="sm" variant="secondary" isDisabled={busy || !barId.trim()}
+              <Button label="Add bar" size="sm" isDisabled={busy || !barId.trim()}
                 onClick={addCustomBar} />
             </HStack>
           </VStack>

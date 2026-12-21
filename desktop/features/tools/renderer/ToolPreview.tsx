@@ -243,7 +243,7 @@ const PlainOutput = memo(function PlainOutput({output}: {output: string}) {
   const terminal = parseAnsiOutput(output);
   const latest = Math.max(0, latestLineStart(terminal.text, terminal.text.length));
   return <pre className="transcript-activity-preview-output tool-wrapped-output">
-    {latest > 0 && <Text type="inherit" color="inherit" className="tool-past-lines">{paintAnsiRange(terminal, 0, latest)}</Text>}
+    {latest > 0 && <Text type="inherit" className="tool-past-lines">{paintAnsiRange(terminal, 0, latest)}</Text>}
     {paintAnsiRange(terminal, latest)}
   </pre>;
 });

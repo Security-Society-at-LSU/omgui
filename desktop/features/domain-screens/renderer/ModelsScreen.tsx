@@ -15,7 +15,7 @@ import {modelErrorText} from '../../session-controls/shared/api';
 import {splitSelectors} from '../../preferences/shared/api';
 import {defaultOptions, Feedback, ResourceStatus, submit, textFields} from './domainScreenControls';
 import {InputIcon} from '../../../ui/InputIcons';
-import {PlusIcon} from '../../../ui/SidebarIcons';
+import {PlusIcon} from 'lucide-react';
 import type {CustomProvider, HarnessDefault, ModelOverride, ModelSettings, ModelSettingsChange} from '../shared/api';
 
 const loadSettings = () => client().modelsSettings();
@@ -42,7 +42,7 @@ function Overrides({settings, busy, change}: SettingsProps) {
         isDisabled={busy} onClick={() => setDraft({...item, revision: settings.revision, existing: true})}>
         {item.selector}
       </Button>)}
-      <Button label="Add override" size="sm" variant="secondary" isDisabled={busy}
+      <Button label="Add override" size="sm" isDisabled={busy}
         onClick={() => setDraft({selector: '', fields: {}, revision: settings.revision, existing: false})} />
     </HStack>}
     {draft && <form className="preferences-fields" onSubmit={submit(() =>
@@ -66,9 +66,9 @@ function Overrides({settings, busy, change}: SettingsProps) {
       })}</VStack>
       <VStack className="preferences-actions" gap={2}>
         <Button label="Save override" type="submit" isDisabled={busy || !draft.selector.trim()} />
-        {draft.existing && <Button label="Remove override" type="button" variant="secondary" isDisabled={busy}
+        {draft.existing && <Button label="Remove override" isDisabled={busy}
           onClick={() => void change({kind: 'removeOverride', id: draft.selector}, draft.revision, cancel)} />}
-        <Button label="Cancel" type="button" variant="ghost" isDisabled={busy} onClick={cancel} />
+        <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={cancel} />
       </VStack>
     </form>}
   </VStack>;
@@ -121,13 +121,13 @@ function ProviderList({settings, busy, change, edit}: SettingsProps & {edit: (pr
         <Button label="Add provider" variant="primary" size="sm" isDisabled={busy}
           icon={<Icon icon={PlusIcon} />} onClick={() => edit('new')} />
       </HStack>
-      {!settings.customProviders.length && <Text type="supporting" color="secondary">No custom providers yet.</Text>}
+      {!settings.customProviders.length && <Text type="supporting">No custom providers yet.</Text>}
       {settings.customProviders.length > 0 && <ul className="preferences-list models-rows">
         {settings.customProviders.map(item => <li key={item.id}>
           {enabled(item.id)}
           <VStack gap={0}>
             <Text weight="medium">{item.id}</Text>
-            <Text type="supporting" color="secondary">{item.models.length === 1 ? '1 model' : `${item.models.length} models`} · {apiName(item.api)}</Text>
+            <Text type="supporting">{item.models.length === 1 ? '1 model' : `${item.models.length} models`} · {apiName(item.api)}</Text>
           </VStack>
           <Button label={`Edit ${item.id}`} variant="ghost" size="sm" isDisabled={busy} onClick={() => edit(item)}>Edit</Button>
         </li>)}
@@ -234,31 +234,31 @@ function ProviderEditor({settings, busy, change, editor, error, close}: Settings
             }}
             onChange={event => setDraft({...draft, pending: event.currentTarget.value})} />
           </label>
-          <Button label="Add model" type="button" variant="secondary" icon={<Icon icon={PlusIcon} />}
+          <Button label="Add model" icon={<Icon icon={PlusIcon} />}
             isDisabled={busy || !draft.pending.trim()} onClick={() => addModels(draft.pending)} />
         </HStack>
         {provider.models.length ? <HStack gap={1} wrap="wrap" aria-label="Added models">
           {provider.models.map((model, index) => <HStack className="models-id" gap={1} vAlign="center" key={index}>
             <Text type="code">{model}</Text>
-            <Button label={`Remove ${model}`} type="button" isIconOnly size="sm" variant="ghost" isDisabled={busy}
+            <Button label={`Remove ${model}`} isIconOnly size="sm" variant="ghost" isDisabled={busy}
               icon={<Icon icon="close" size="sm" />} onClick={() => {
                 setDraft({...draft, value: {...provider, models: provider.models.filter((_, i) => i !== index)}});
                 modelInput.current?.focus();
               }} />
           </HStack>)}
-        </HStack> : <Text type="supporting" color="secondary">Press Enter to add one, or paste a comma or newline list.</Text>}
+        </HStack> : <Text type="supporting">Press Enter to add one, or paste a comma or newline list.</Text>}
       </VStack>
       {stale && (canResume ? <>
         <Text as="p" role="status">Settings changed on disk. Review the endpoint before continuing. Private credentials may have changed.</Text>
-        <Button label="Continue draft with latest settings" type="button" size="sm" isDisabled={busy}
+        <Button label="Continue draft with latest settings" size="sm" isDisabled={busy}
           onClick={() => setDraft({...draft, revision: settings.revision})} />
       </> : <Feedback error="This provider changed on disk. Your draft is still here. Copy any changes to keep, then cancel and reopen the form." />)}
       <Feedback error={error} />
       <HStack className="models-actions" gap={2} width="100%" wrap="wrap" vAlign="center" hAlign="between" paddingBlockStart={3}>
-        {original && <Button label="Remove provider…" type="button" variant="ghost" size="sm" isDisabled={busy || stale}
+        {original && <Button label="Remove provider…" variant="ghost" size="sm" isDisabled={busy || stale}
           onClick={() => void change({kind: 'removeCustomProvider', id: original.id}, draft.revision, close)} />}
         <HStack gap={2} vAlign="center" wrap="wrap">
-          <Button label="Cancel" type="button" variant="ghost" isDisabled={busy} onClick={() => close(true)} />
+          <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={() => close(true)} />
           <Button label="Save provider" variant="primary" type="submit" isLoading={busy}
             isDisabled={busy || invalid} />
         </HStack>
@@ -286,7 +286,7 @@ function HarnessForm({item, busy, change, revision}: {item: HarnessDefault; busy
     </VStack>
     <HStack gap={2} wrap="wrap">
       <Button label={`Save ${item.name} defaults`} type="submit" size="sm" isDisabled={busy || !draft}>Save defaults</Button>
-      {draft && <Button label="Discard changes" type="button" variant="ghost" size="sm" isDisabled={busy} onClick={reset} />}
+      {draft && <Button label="Discard changes" variant="ghost" size="sm" isDisabled={busy} onClick={reset} />}
     </HStack>
   </form>;
 }
@@ -323,7 +323,7 @@ function Settings({screen, providers = false}: {screen: PollTarget; providers?: 
     {editor && <HStack gap={2} vAlign="center" wrap="wrap">
       <InputIcon name="model" />
       <Heading level={3}>{editor === 'new' ? 'Add provider' : `Edit ${editor.id}`}</Heading>
-      <Text type="supporting" color="secondary">Global</Text>
+      <Text type="supporting">Global</Text>
     </HStack>}
     {!providers && <ModelRoles inEditor settingsStamp={settings?.stamp} />}
     <ResourceStatus error={resource.error && modelErrorText(resource.error)} reload={resource.reload} loading={!settings} />

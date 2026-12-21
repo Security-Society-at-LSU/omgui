@@ -187,9 +187,9 @@ function RuleEditor({document, documentKey, path, project, onSaved, onBack}: {
     <Notice error={tooLarge ? 'Rule text must be at most 256 KiB.' : feedback.error} notice={feedback.notice} />
     <Actions>
       {submit.button}
-      {document.revision && <Button type="button" variant="secondary" label="Delete rule" isDisabled={busy || dirty} onClick={() => void edit(null)} />}
-      {dirty && <Button type="button" variant="ghost" label="Discard changes" isDisabled={busy} onClick={() => setDraft(undefined)} />}
-      <Button type="button" variant="ghost" label="Back to rules" isDisabled={busy || dirty} onClick={onBack} />
+      {document.revision && <Button label="Delete rule" isDisabled={busy || dirty} onClick={() => void edit(null)} />}
+      {dirty && <Button variant="ghost" label="Discard changes" isDisabled={busy} onClick={() => setDraft(undefined)} />}
+      <Button variant="ghost" label="Back to rules" isDisabled={busy || dirty} onClick={onBack} />
     </Actions>
   </form>;
 }
@@ -265,8 +265,8 @@ function DocumentConfigs({tab, chatRules}: {tab: DocumentTab; chatRules?: ChatRu
       <Actions>
         {project && !sharedOnly && <Button variant="ghost" size="sm" label="Show global files only" isDisabled={picking}
           onClick={() => {chosenProject = null; setProject(null);}} />}
-        {client().host === 'desktop' && <Button variant="secondary" size="sm" label={project ? 'Change project folder…' : 'Choose project folder…'} isDisabled={picking} onClick={() => void chooseProject()} />}
-        {tab === 'rules' && <Button variant="secondary" size="sm" label="New rule" isDisabled={picking} onClick={() => setSelection('new')} />}
+        {client().host === 'desktop' && <Button size="sm" label={project ? 'Change project folder…' : 'Choose project folder…'} isDisabled={picking} onClick={() => void chooseProject()} />}
+        {tab === 'rules' && <Button size="sm" label="New rule" isDisabled={picking} onClick={() => setSelection('new')} />}
         {(!sharedOnly || project) && <Button variant="ghost" size="sm" label="Refresh" isDisabled={picking} onClick={reload} />}
       </Actions>
       {project && <Text type="supporting" className="preferences-path">{project.label}</Text>}
@@ -275,7 +275,7 @@ function DocumentConfigs({tab, chatRules}: {tab: DocumentTab; chatRules?: ChatRu
         : <ul className="preferences-list">{value.map(row => <li key={`${row.key.scope}:${row.key.kind}:${row.key.name}`}>
           <div><strong>{row.key.name}</strong><p>{scopeName[row.key.scope]} · {row.path}
             {row.key.name.endsWith('.md.disabled') ? ' · Disabled' : ''}</p></div>
-          <Button size="sm" variant="secondary" label={row.exists ? `Open ${row.key.name}` : `Create ${row.key.name}`}
+          <Button size="sm" label={row.exists ? `Open ${row.key.name}` : `Create ${row.key.name}`}
             isDisabled={picking} onClick={() => setSelection(row)} />
         </li>)}</ul>}
     </>}
@@ -327,7 +327,7 @@ export function ModelRoles({settingsStamp, inEditor, onOpenEditor}: ModelRolesPr
     setCreating(false);
     return 'Model role saved.';
   }) : undefined);
-  const newRole = <Button type="button" variant="secondary" size={inEditor ? 'sm' : 'md'} label={creating ? 'Cancel new role' : 'New role'}
+  const newRole = <Button size={inEditor ? 'sm' : 'md'} label={creating ? 'Cancel new role' : 'New role'}
     isDisabled={busy || !!(inEditor && !creating && draft)} onClick={() => select(creating ? 'default' : '', !creating)} />;
   if (inEditor && !settingsStamp && (!value || error)) return null;
   return <>
@@ -355,13 +355,13 @@ export function ModelRoles({settingsStamp, inEditor, onOpenEditor}: ModelRolesPr
           onChange={e => setDraft({...fields, candidates: e.currentTarget.value})} /></label>
         <label>{inEditor ? 'Fallback models' : 'Fallback chain'}<textarea value={fields.fallbacks} placeholder="e.g. provider/fallback, @default" disabled={busy}
           onChange={e => setDraft({...fields, fallbacks: e.currentTarget.value})} /></label>
-        {inEditor && <Text type="supporting" color="secondary">Separate selectors with commas. Clear a field to reset it.</Text>}
+        {inEditor && <Text type="supporting">Separate selectors with commas. Clear a field to reset it.</Text>}
       </>}
       <Notice {...feedback} />
       <Actions>
         {submit.button}
         {!inEditor && newRole}
-        {(!inEditor || draft && !creating) && <Button type="button" variant="ghost" label={inEditor ? 'Discard role edits' : 'Refresh'}
+        {(!inEditor || draft && !creating) && <Button variant="ghost" label={inEditor ? 'Discard role edits' : 'Refresh'}
           isDisabled={busy} onClick={() => {setDraft(undefined); clear(); void rolesFeed.refresh();}} />}
       </Actions>
     </form>}
@@ -530,7 +530,7 @@ function AppearanceSettings({onAdvanced}: {onAdvanced?: () => void}) {
     <div className="preferences-content">
       <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
         <Heading level={2}>Appearance</Heading>
-        {onAdvanced && <Button label="Advanced appearance" size="sm" variant="secondary" onClick={onAdvanced} />}
+        {onAdvanced && <Button label="Advanced appearance" size="sm" onClick={onAdvanced} />}
       </HStack>
       <ThemeAppearance />
       <ComposerGlowControls glow={value.composerGlow} busy={busy} save={save} feedback={feedback} />
@@ -548,7 +548,7 @@ function AppearanceSettings({onAdvanced}: {onAdvanced?: () => void}) {
             options={textSizes}
             onChange={size => void save({kind: 'chatTextSize', value: Number(size)}, {saved: `Text size saved: ${size}%.`})} />
           <Text as="p" id={textSizeHelpId} type="supporting">Chat zoom · Ctrl + / −</Text>
-          <Actions><Button type="button" size="sm" variant="ghost" label="Reset text size"
+          <Actions><Button size="sm" variant="ghost" label="Reset text size"
             isDisabled={busy || value.chatTextSize === CHAT_TEXT_SIZE_DEFAULT}
             onClick={event => {
               const reset = event.currentTarget;
@@ -572,7 +572,7 @@ function AppearanceSettings({onAdvanced}: {onAdvanced?: () => void}) {
               : `Not applied. ${lengthHint}`) : null}</p>
           <Actions>
             {submit.button}
-            <Button type="button" size="sm" variant="ghost" label="Reset line length" isDisabled={busy || lengthValue === null && savedLength === null}
+            <Button size="sm" variant="ghost" label="Reset line length" isDisabled={busy || lengthValue === null && savedLength === null}
               onClick={() => applyLength(null)} />
           </Actions>
           {lengthFeedback.content}
@@ -592,7 +592,7 @@ function AppearanceSettings({onAdvanced}: {onAdvanced?: () => void}) {
           <p className="preferences-error" role="alert">Couldn’t apply chat line length. {lengthFeedback.error}</p>}
         <HStack gap={2} hAlign="end" wrap="wrap">
           <Button label="Continue editing" variant="ghost" isDisabled={busy} onClick={continueEditing} />
-          <Button label="Discard" variant="secondary" isDisabled={busy} onClick={finishLengthEdit} />
+          <Button label="Discard" isDisabled={busy} onClick={finishLengthEdit} />
           <Button label="Apply" variant="primary" isLoading={busy} isDisabled={!applyPending} onClick={applyPending} />
         </HStack>
       </VStack>
@@ -825,7 +825,7 @@ function NavGroup<T extends string>({label, items, active, onSelect}: {
 }) {
   const labelId = useId();
   return <VStack gap={1} role="group" aria-labelledby={labelId} className="preferences-nav-group">
-    <Text as="p" id={labelId} type="supporting" color="secondary" className="preferences-nav-label">{label}</Text>
+    <Text as="p" id={labelId} type="supporting" className="preferences-nav-label">{label}</Text>
     {items.map(tab => {
       const current = tab === active;
       return <Button key={tab} label={tab} size="sm" variant={current ? 'secondary' : 'ghost'}
@@ -952,7 +952,7 @@ export function PreferencesPanel({page, initialConfig, initialSettings = 'Genera
         <DialogHeader title="Discard configuration changes?" />
         <Text as="p">You have unsaved changes in {config}.</Text>
         <HStack gap={2} hAlign="end">
-          <Button label="Continue editing" variant="secondary" onClick={() => setDiscard(null)} />
+          <Button label="Continue editing" onClick={() => setDiscard(null)} />
           <Button label="Discard" variant="destructive" onClick={() => {activeDraft.current = null; setDiscard(null); discard();}} />
         </HStack>
       </VStack>

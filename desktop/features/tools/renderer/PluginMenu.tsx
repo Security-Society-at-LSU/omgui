@@ -63,7 +63,7 @@ export function PluginMenu({harness, project, onAccounts, onManage}: {
           {row.scope && rows?.some(other => other !== row && other.name === row.name) && ' · ' + row.scope}
         </Text>;
         if (action !== 'enable' && action !== 'disable') return <DropdownMenuItem key={key} label={label} icon={Puzzle}
-          isDisabled endContent={<Text type="supporting" color="secondary">{row.installed}</Text>} />;
+          isDisabled endContent={<Text type="supporting">{row.installed}</Text>} />;
         return <DropdownMenuCheckboxItem key={key} label={label} icon={Puzzle} isDisabled={busy}
           value={action === 'disable'} onChange={() => void toggle(row, action)}
           endContent={<HStack aria-hidden className="plugin-switch" />} />;

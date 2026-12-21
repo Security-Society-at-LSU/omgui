@@ -62,10 +62,10 @@ export function HistoryList({title, keepRowsWhileLoading, onEnter, autoFocus, qu
       {error && (
         <HStack gap={2} align="center" wrap="wrap">
           <ListNotice error>{error}</ListNotice>
-          <Button label="Retry" size="sm" variant="secondary" onClick={onRetry} />
+          <Button label="Retry" size="sm" onClick={onRetry} />
         </HStack>
       )}
-      {loading === true && <Text role="status" type="supporting" color="secondary">Loading {noun}…</Text>}
+      {loading === true && <Text role="status" type="supporting">Loading {noun}…</Text>}
       {!loading && !children.length ? (
         <Text color="secondary">{query.trim() ? `No matching ${noun}.` : `No ${noun} yet.`}</Text>
       ) : (!loading || keepRowsWhileLoading) && (

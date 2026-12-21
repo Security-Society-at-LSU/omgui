@@ -52,11 +52,11 @@ function ToolButton(props: ButtonProps) {
 }
 
 function Inline(props: TextProps) {
-  return <Text as="span" type="inherit" color="inherit" {...props} />;
+  return <Text type="inherit" {...props} />;
 }
 
 function Supporting({tone, className, children}: {tone?: Tone; className?: string; children: ReactNode}) {
-  return <Text type="supporting" color={tone ? undefined : 'secondary'} className={tone ? toneClass(tone) : className}>
+  return <Text type="supporting" className={tone ? toneClass(tone) : className}>
     {children}
   </Text>;
 }
@@ -472,7 +472,7 @@ function ActionPair({label, cancelLabel = 'Cancel', busy, isDisabled, onAction, 
 }) {
   return <Actions wrap={wrap}>
     <Button type={onAction ? 'button' : 'submit'} size={size} variant="primary" label={label} isDisabled={busy || isDisabled} onClick={onAction} />
-    <Button type="button" size={size} variant="ghost" label={cancelLabel} isDisabled={busy} onClick={onCancel} />
+    <Button size={size} variant="ghost" label={cancelLabel} isDisabled={busy} onClick={onCancel} />
   </Actions>;
 }
 

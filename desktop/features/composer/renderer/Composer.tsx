@@ -11,7 +11,7 @@ import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import type {Transcript} from '../../transcript/shared/api';
 import {describePromptFileType} from '../shared/promptFiles';
 import type {ComposerControlAccess} from '../../session-controls/shared/api';
-import {FolderIcon} from '../../../ui/SidebarIcons';
+import {FolderIcon} from 'lucide-react';
 import {InputIcon} from '../../../ui/InputIcons';
 import {useComposer, useConversationStatus} from './composerContext';
 import {AttachFiles} from './AttachImages';
@@ -60,13 +60,13 @@ const SessionTodos = memo(function SessionTodos({todos}: {todos: Transcript['tod
     <details className="session-todos" open>
       <summary>
         <Text type="supporting" weight="semibold">Session todos</Text>
-        <Text type="supporting" color="secondary"> · {done} of {todos.length} done</Text>
+        <Text type="supporting"> · {done} of {todos.length} done</Text>
       </summary>
       <ul className="todo-list" aria-label="Session todos" role="list">
         {todos.map(({id, text, state, phase}) => (
           <li key={id}>
             <Text as="p" type="supporting">{text}</Text>
-            <Text as="p" type="supporting" color="secondary">
+            <Text as="p" type="supporting">
               <Text type="inherit" className="todo-status" data-state={state}>{todoStatus[state]}</Text>
               {phase && <> · Phase: {phase}</>}
             </Text>
@@ -114,7 +114,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
     <Text role="alert" type="supporting" className="action-error">
       Session disconnected: {data.disconnect} Check the transcript before resending.
     </Text>
-    <Button label={reconnecting ? 'Reconnecting…' : 'Reconnect'} variant="secondary" size="sm"
+    <Button label={reconnecting ? 'Reconnecting…' : 'Reconnect'} size="sm"
       isDisabled={reconnecting || sending} onClick={reconnect} />
   </HStack>;
   const simpleWorking = !rotateWords && phase === 'working' && !transcript?.composerActivity && startedAt !== undefined;
@@ -434,7 +434,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
       {!sending && draftBlock?.scope === scope && draftBlock.reason === sendBlock && (
         <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap" role="alert" className="action-error">
           <Text type="supporting" color="inherit">Message not sent. {sendBlock} Your draft is unchanged.</Text>
-          {needsDecision && <Button label="Review decision" size="sm" variant="secondary" onClick={reviewDecision} />}
+          {needsDecision && <Button label="Review decision" size="sm" onClick={reviewDecision} />}
         </HStack>
       )}
       <VStack ref={controlFeedback.attach} gap={0} className="session-feedback-slot" />
@@ -465,7 +465,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
                   </AttachedImagePreview>
                 ))}
               </HStack>
-              <Text type="supporting" color="secondary">
+              <Text type="supporting">
                 Documents and binary files are shared as local file references; the harness reads them using its tools and permissions.
               </Text>
             </VStack>}
@@ -521,7 +521,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
           {voiceTrigger}
           {!voiceLabel && stop}
           {draft.text.trim() !== '' &&
-            <Button label={sendLabel} tooltip={working ? busyHelp : 'Send'} variant="primary" type="button"
+            <Button label={sendLabel} tooltip={working ? busyHelp : 'Send'} variant="primary"
               data-omgui-recipe="button.accent" size="sm" isIconOnly={!working}
               isDisabled={!canSubmit} icon={<Icon icon="arrowUp" size="sm" />} onClick={() => sendDraft()} />}
         </HStack>}

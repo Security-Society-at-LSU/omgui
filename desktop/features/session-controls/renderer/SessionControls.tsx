@@ -125,9 +125,9 @@ function ModelEntry({label, model, isOmp, disabled, onSet, onReset}: {
             size="sm" value={modelId} isDisabled={disabled} hasAutoFocus autoComplete="off" hasSpellCheck={false}
             onChange={setModelId} />
           <HStack hAlign="end">
-            {onReset && <Button type="button" label="Undo change" variant="ghost" size="sm"
+            {onReset && <Button label="Undo change" variant="ghost" size="sm"
               onClick={() => { setOpen(false); setModelId(''); onReset(); }} />}
-            <Button type="submit" label="Set model" variant="secondary" size="sm" isDisabled={disabled || !canSet} />
+            <Button type="submit" label="Set model" size="sm" isDisabled={disabled || !canSet} />
           </HStack>
         </VStack>
       }>

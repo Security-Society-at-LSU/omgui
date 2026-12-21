@@ -98,7 +98,7 @@ export function DesktopModelMenu({
             value={item.value} icon={modelMark(item.brand)}
             label={<Text type="inherit" maxLines={1}>{item.displayLabel}</Text>}
             endContent={<HStack gap={2} vAlign="center">
-              {item.description && <Text type="supporting" color="secondary" maxLines={1}>{item.description}</Text>}
+              {item.description && <Text type="supporting" maxLines={1}>{item.description}</Text>}
               {item.value === model && check}
             </HStack>} />)}
         </DropdownMenuRadioGroup>

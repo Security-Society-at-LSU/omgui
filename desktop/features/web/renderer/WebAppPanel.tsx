@@ -87,7 +87,7 @@ export function WebAppPanel() {
     {status && <Text as="p" role="status" type="supporting">{status}</Text>}
     {state?.error && <p className="preferences-error" role="alert">{state.error}</p>}
     {state?.status === 'waiting' && <HStack gap={2}>
-      <Button size="sm" variant="secondary" label="Try now" onClick={() => void choose(true)} />
+      <Button size="sm" label="Try now" onClick={() => void choose(true)} />
     </HStack>}
     {!url && <VStack gap={1}>
       <Text as="p" type="label">Before you connect</Text>
@@ -102,7 +102,7 @@ export function WebAppPanel() {
         <VStack gap={2} className="web-app-url">
           <Text as="p" className="web-app-url">{url}</Text>
           <HStack gap={2}>
-            <Button size="sm" variant="secondary" label="Copy address" isDisabled={busy}
+            <Button size="sm" label="Copy address" isDisabled={busy}
               onClick={() => void run(async () => { await api.copy(); setNotice('Address copied.'); })} />
           </HStack>
           <Text as="p" type="supporting">Open this address in a browser on a device signed in to your tailnet, or scan the code.</Text>
@@ -120,7 +120,7 @@ export function WebAppPanel() {
               <Text as="p" type="supporting">Last seen {new Date(device.lastSeen).toLocaleString()}</Text>
             </VStack>
           </StackItem>
-          <Button size="sm" variant="secondary" label="Revoke" aria-label={`Revoke ${device.label}`} isDisabled={busy}
+          <Button size="sm" label="Revoke" aria-label={`Revoke ${device.label}`} isDisabled={busy}
             onClick={() => void run(() => api.revoke(device.id))} />
         </HStack>)}
     </VStack>}

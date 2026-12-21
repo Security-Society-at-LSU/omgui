@@ -31,11 +31,12 @@ export function sessionSections(
   searching: boolean,
   expanded: ReadonlyMap<string, boolean>,
   selection: string | null,
+  selectedProject?: string,
 ): SessionSections {
   return {
     pinned,
     projects: Array.from(projects, ([project, rows]) => {
-      const active = rows.some(row => row.id === selection);
+      const active = project === selectedProject || rows.some(row => row.id === selection);
       return {project, rows, active, open: searching || (expanded.get(project) ?? active)};
     }),
     recent,

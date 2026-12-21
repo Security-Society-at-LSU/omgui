@@ -128,7 +128,7 @@ export function ImageInspector({label, alt, load, preview = false}: ImageInspect
   const open = () => setRequest(load().catch(() => null));
   const close = (open: boolean) => { if (!open) setRequest(null); };
   return <>
-    <Button ref={trigger} size="sm" variant="secondary" className={preview ? 'sent-image-trigger' : undefined}
+    <Button ref={trigger} size="sm" className={preview ? 'sent-image-trigger' : undefined}
       label={unavailable ? `Image unavailable · Retry ${alt}` : label} onClick={open}>
       {preview ? <Thumbnail load={load} alt={alt} /> : undefined}
     </Button>

@@ -83,7 +83,7 @@ function ThoughtStreamControl({snapshot, busy, apply}: ThemeControls) {
         void apply({kind: 'override', key: thoughtStreamKey, value: value === 'theme' ? null : value},
           value === 'theme' ? 'Thought stream follows the theme again.' : 'Thought stream saved.');
       }} />
-    <Text type="supporting" color="secondary">Works with any harness. Chat can only show the details it shares.</Text>
+    <Text type="supporting">Works with any harness. Chat can only show the details it shares.</Text>
   </VStack>;
 }
 
@@ -184,7 +184,7 @@ function ThemeGallery({values}: {values: ThemeSnapshot['values']}) {
             : tab === 'Changes' ? <pre style={codeStyle}><del>− radius = "card"</del>{'\n'}<ins>+ radius = "row"</ins></pre>
               : <List edge="flush">{['theme.toml', 'fonts/', 'images/'].map(path => <ListItem key={path} label={<Text type="inherit">{path}</Text>} />)}</List>}
           <TextInput label="Sample field" value={field} onChange={setField} />
-          <HStack gap={2} wrap="wrap"><Button label="Secondary action" variant="secondary" onClick={() => setField('Sample value')} />
+          <HStack gap={2} wrap="wrap"><Button label="Secondary action" onClick={() => setField('Sample value')} />
             <Button label="Disabled action" variant="primary" isDisabled /></HStack>
         </VStack>
       </HStack>
@@ -234,7 +234,7 @@ function ThemeFiles({snapshot, busy, apply}: ThemeControls) {
           onChange={value => setParent(value ? active : undefined)} />}
         <HStack gap={2} wrap="wrap">
           <Button size="sm" label="Save as theme" variant="primary" isDisabled={!canSave} onClick={save} />
-          <Button size="sm" label="Export resolved theme" variant="secondary" isDisabled={busy || exportName.length > 256}
+          <Button size="sm" label="Export resolved theme" isDisabled={busy || exportName.length > 256}
             onClick={() => void apply({kind: 'export', id: availableThemeId(exportName, choices), name: exportName}, `Exported “${exportName}”.`)} />
         </HStack>
         {exportName.length > 256 && <Text type="supporting">Enter a shorter name to export the resolved theme.</Text>}

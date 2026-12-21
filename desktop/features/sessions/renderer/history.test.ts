@@ -49,6 +49,18 @@ test('history, Sessions and navigation hide both project and unfiled delegated c
   assert.deepEqual(groupSessions(rows, [], new Set([child.id])).pinned, [child]);
 });
 
+test('selecting a project opens it unless collapsed explicitly, and search still exposes matches', () => {
+  const session = {...row, project: 'Garden'};
+  const groups = groupSessions([session], [], null);
+  const expanded = new Map<string, boolean>();
+  const selected = (searching = false) => sessionSections(groups, searching, expanded, null, 'Garden').projects[0];
+  assert.deepEqual(selected(), {project: 'Garden', rows: [session], active: true, open: true});
+  expanded.set('Garden', false);
+  assert.equal(selected().open, false);
+  assert.equal(selected().active, true);
+  assert.equal(selected(true).open, true);
+});
+
 test('previous session wraps from the first pin to recents in displayed order', () => {
   const station = {...row, id: 'station'};
   const orchard = {...row, id: 'orchard'};

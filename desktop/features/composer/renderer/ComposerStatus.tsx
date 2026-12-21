@@ -36,7 +36,7 @@ function OutputRate({outputRate}: {outputRate: () => number | undefined}) {
 
   if (rate === undefined) return null;
   return <Tooltip content="Estimated output tokens per second from streamed text" hasHoverIndication={false}>
-    <Text type="supporting" color="secondary" hasTabularNumbers textWrap="nowrap">≈{rate.toFixed(1)} tok/s</Text>
+    <Text type="supporting" hasTabularNumbers textWrap="nowrap">≈{rate.toFixed(1)} tok/s</Text>
   </Tooltip>;
 }
 
@@ -64,7 +64,7 @@ export function Elapsed({startedAt}: {startedAt: number}) {
   const elapsed = minutes === 0 ? `${seconds}s`
     : minutes < 60 ? `${minutes}m ${String(seconds % 60).padStart(2, '0')}s`
     : `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, '0')}m`;
-  return <Text type="supporting" color="secondary" className="composer-elapsed" hasTabularNumbers>{elapsed}</Text>;
+  return <Text type="supporting" className="composer-elapsed" hasTabularNumbers>{elapsed}</Text>;
 }
 
 export function ComposerStatus({phase, transcript, canInterrupt, rotateWords}: {
@@ -94,7 +94,7 @@ export function ComposerStatus({phase, transcript, canInterrupt, rotateWords}: {
               {label}
             </Text>
           </HStack>
-          {canInterrupt && <Text type="supporting" color="secondary" className="composer-interrupt-hint">esc to interrupt</Text>}
+          {canInterrupt && <Text type="supporting" className="composer-interrupt-hint">esc to interrupt</Text>}
         </HStack>
       )}
     </>

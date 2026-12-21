@@ -56,7 +56,7 @@ function SessionTreeContent({sessionId, shown, onSelectSession, onForked, onRewo
       {(current.error || actionError) && (
         <Text type="supporting" role="alert" className="activity-error">{actionError ?? current.error}</Text>
       )}
-      {statusMessage && <Text type="supporting" color="secondary" role="status">{statusMessage}</Text>}
+      {statusMessage && <Text type="supporting" role="status">{statusMessage}</Text>}
 
       {!current.snapshot && !current.error ? (
         <Spinner label="Loading session tree…" />
@@ -90,14 +90,14 @@ function SessionTreeContent({sessionId, shown, onSelectSession, onForked, onRewo
                         {row.label}
                       </Text>
                     </StackItem>
-                    {session && row.harness && <Text type="supporting" color="secondary">{row.harness}</Text>}
-                    {session && row.delegated && <Text type="supporting" color="secondary">agent</Text>}
+                    {session && row.harness && <Text type="supporting">{row.harness}</Text>}
+                    {session && row.delegated && <Text type="supporting">agent</Text>}
                   </HStack>
                 </StackItem>
 
                 <HStack gap={1} vAlign="center">
                   {session && !row.isCurrent && (
-                    <Button size="sm" variant="secondary" label="Open" isDisabled={busy}
+                    <Button size="sm" label="Open" isDisabled={busy}
                       onClick={() => onSelectSession(row.sessionId)} />
                   )}
                   {row.kind === 'turn' && row.turnNodeId !== undefined && (
@@ -169,7 +169,7 @@ export function useTurnActions({sessionId, onForked, onRewound}: Pick<SessionTre
           Rewind to turn “{confirmRewind.label}”? Turns after this point will be discarded and that prompt restored to your composer.
         </Text>
         <HStack gap={2} hAlign="end">
-          <Button size="sm" variant="secondary" label="Cancel" isDisabled={busy}
+          <Button size="sm" label="Cancel" isDisabled={busy}
             onClick={() => setConfirmRewind(undefined)} />
           <Button size="sm" variant="destructive" label={busyRowId === confirmRewind.rowId ? 'Rewinding…' : 'Rewind'}
             isDisabled={busy} onClick={() => void run(confirmRewind, 'rewind')} />

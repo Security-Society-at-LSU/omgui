@@ -25,7 +25,7 @@ export function TerminalOutput({text, label}: TerminalViewProps) {
     }} style={{flex: '1 1 auto', minHeight: 'var(--spacing-8)', overflow: 'auto', margin: 0, padding: 'var(--spacing-2)',
       whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', background: 'var(--color-background-body)', borderRadius: 'var(--radius-element)'}}>
     {typeof runs === 'string' ? runs : runs.map(({text: chunk, fg, bg}, index) => fg || bg
-      ? <Text key={index} type="inherit" color="inherit" style={{color: fg, backgroundColor: bg}}>{chunk}</Text>
+      ? <Text key={index} type="inherit" style={{color: fg, backgroundColor: bg}}>{chunk}</Text>
       : <Fragment key={index}>{chunk}</Fragment>)}
   </pre>;
 }
@@ -152,7 +152,7 @@ export function TerminalPanel({session, project}: {session: string; project: str
         ? <Button label="Start terminal" size="sm" variant="primary" onClick={() => void start()} />
         : <Button label={phase === 'starting' ? 'Cancel start' : 'Stop terminal'} size="sm"
           isDisabled={phase === 'stopping'} onClick={() => { if (active.current) void stop(active.current); }} />}
-      <Text role="status" type="supporting" color="secondary">{notice}</Text>
+      <Text role="status" type="supporting">{notice}</Text>
     </HStack>
     {error && <VStack role="alert" style={{color: 'var(--color-error)'}}>
       <Text type="supporting" color="inherit" wordBreak="break-word">{error}</Text>

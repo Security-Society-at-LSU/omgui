@@ -73,7 +73,7 @@ export const DiffPanel = memo(function DiffPanel({session, project, mobile}: Dif
               : <ul style={{margin: 0, paddingInlineStart: '1.5em'}}>
                 {group ? group.files.map(file => <li key={file.path}>
                   <Text>{diffPath(file)}</Text>{' '}
-                  <Text type="supporting" color="secondary">
+                  <Text type="supporting">
                     {file.added === null ? 'Binary file' : `+${file.added}/−${file.removed}`}
                   </Text>
                 </li>) : result.untracked.map(path => <li key={path}><Text>{path}</Text></li>)}

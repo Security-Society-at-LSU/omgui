@@ -185,7 +185,7 @@ export function useConversationFind(enabled: boolean, detached: boolean,
             setQuery(value);
           }} />
       </StackItem>
-      <Text type="supporting" color="secondary" hasTabularNumbers role="status" className="conversation-find-status">
+      <Text type="supporting" hasTabularNumbers role="status" className="conversation-find-status">
         {query && (status.count ? `${status.index + 1} of ${status.count}` : 'No matches')}
       </Text>
       <Button label="Previous match" isIconOnly icon={<Icon icon="arrowUp" size="sm" />} size="sm" variant="ghost"

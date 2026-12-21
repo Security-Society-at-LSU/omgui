@@ -9,7 +9,7 @@ import {List, ListItem} from '@astryxdesign/core/List';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import type {SessionRow} from '../../../app/shared/api';
 import {sessionTitle} from '../../sessions/shared/api';
-import {FolderIcon} from '../../../ui/SidebarIcons';
+import {FolderIcon} from 'lucide-react';
 
 export const WebConnected = createContext(false);
 
@@ -18,7 +18,7 @@ export function MobileHost({project}: {project?: string}) {
   const host = location.hostname.replace(/\.([^.]+\.)?ts\.net$/, '');
   return <HStack gap={1} vAlign="center" className="mobile-host">
     <i className="local-dot" data-connected={connected} aria-hidden />
-    <Text type="supporting" color="secondary" maxLines={1}>
+    <Text type="supporting" maxLines={1}>
       {project && `${project} · `}{host}{!connected ? ' · Reconnecting…' : !project && ' · Connected'}
     </Text>
   </HStack>;

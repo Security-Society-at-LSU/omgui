@@ -132,7 +132,7 @@ export function useButtonRunner(
           <VStack gap={1}>
             <Text weight="semibold">Shell command{commands.length === 1 ? '' : 's'}</Text>
             {commands.map(codeLine)}
-            <Text type="supporting" color="secondary">Working folder</Text>
+            <Text type="supporting">Working folder</Text>
             <Text type="code">{prepared.shellCwd}</Text>
           </VStack>
         )}

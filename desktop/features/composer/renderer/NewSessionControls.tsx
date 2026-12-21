@@ -6,7 +6,7 @@ import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Text} from '@astryxdesign/core/Text';
 import {harnessNames} from '../../../ui/harnessNames';
-import {FolderIcon} from '../../../ui/SidebarIcons';
+import {FolderIcon} from 'lucide-react';
 import {harnessRecovery} from './harnessRecovery';
 import {harnessConfigLocation} from './platform';
 import type {useDraftLaunch} from './useDraftLaunch';
@@ -18,7 +18,7 @@ function RecoveryItem({label, reason, action, executableKey, children}: {
   return <VStack as="li" gap={1}>
     <Text weight="semibold">{label}</Text>
     <Text as="p" type="supporting" wordBreak="break-word">{reason}</Text>
-    <Text as="p" type="supporting" color="secondary" wordBreak="break-word">{action}{executableKey &&
+    <Text as="p" type="supporting" wordBreak="break-word">{action}{executableKey &&
       <> TOML key: <code>{executableKey}</code> under <code>[harness.executables]</code>.</>}</Text>
     {children}
   </VStack>;
@@ -49,7 +49,7 @@ export const HarnessPicker = memo(function HarnessPicker({harness, harnesses, ha
           placeholder={current ? harnessNames[current] ?? current : 'No available harness'}
           onChange={value => { if (value && value !== current) chooseHarness(value); }} />
       ) : (
-        <Text role="status" type="supporting" color="secondary" className={loadFailed ? 'harness-warning' : undefined}>{status}</Text>
+        <Text role="status" type="supporting" className={loadFailed ? 'harness-warning' : undefined}>{status}</Text>
       )}
       {!current && (recovery?.size || probeFailure || recoveryOpen) ? (
         <Button label="Harness recovery" tooltip="Harness recovery" variant="ghost" size="sm" isIconOnly={Boolean(harness)}
@@ -68,13 +68,13 @@ export const HarnessPicker = memo(function HarnessPicker({harness, harnesses, ha
                   {recoveryRows.map(([id, row]) => <RecoveryItem key={id} {...row} />)}
                 </VStack>
                 {recoveryRows.some(([, row]) => row.executableKey) && (
-                  <Text as="p" type="supporting" color="secondary" wordBreak="break-word">
+                  <Text as="p" type="supporting" wordBreak="break-word">
                     {harnessConfigLocation(navigator.platform)} Under <code>[harness.executables]</code>, set the key
                     listed for your harness to its quoted absolute path, or remove the key to use PATH.
                     If creating the file, put <code>version = 1</code> at the top.
                   </Text>
                 )}
-                <Text as="p" type="supporting" color="secondary">
+                <Text as="p" type="supporting">
                   Relaunch OMGUI if you changed PATH itself. Detection does not check model setup or provider sign-in.
                 </Text>
               </>
@@ -85,14 +85,14 @@ export const HarnessPicker = memo(function HarnessPicker({harness, harnesses, ha
                   reason={`Could not check ${probeLabel} availability.${probeFailure.message ? ` ${probeFailure.message}` : ''}`}
                   action={`Select ${probeLabel} in the harness picker to try again, or use Retry harnesses.`}>
                   <HStack hAlign="start">
-                    <Button label={`Check ${probeLabel} again`} size="sm" variant="secondary" isDisabled={starting}
+                    <Button label={`Check ${probeLabel} again`} size="sm" isDisabled={starting}
                       onClick={() => { setRecoveryOpen(false); chooseHarness(probeFailure.id); }} />
                   </HStack>
                 </RecoveryItem>
               </VStack>
             )}
             {!recoveryRows && !probeFailure && (
-              <Text role="status" type="supporting" color="secondary">
+              <Text role="status" type="supporting">
                 {options?.length
                   ? harnesses?.some(row => row.deferred === true)
                     ? 'Choose a deferred harness in the picker to check its availability.'
@@ -113,7 +113,7 @@ export function NewSessionControls({mobile}: {mobile?: boolean}) {
     isDisabled={!newSession.readiness.ready && !newSession.starting} isLoading={newSession.starting} onClick={() => newSession.start(false)} />;
   return <>
     <HarnessPicker {...newSession} mobile />
-    <Button label={project || 'Choose project'} icon={<Icon icon={FolderIcon} size="sm" />} variant="secondary"
+    <Button label={project || 'Choose project'} icon={<Icon icon={FolderIcon} size="sm" />}
       isDisabled={newSession.starting} onClick={openProjects} />
   </>;
 }

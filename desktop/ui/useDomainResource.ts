@@ -55,10 +55,15 @@ export function useDomainResource<T>(load: DomainLoader<T> | null,
       clearInterval(timer);
     };
   }, [load, poll, deferred, refresh, setValue, stamp]);
+  const reload = () => setRefresh(current => current + 1);
   return {
     value: state?.load === load ? state.value : undefined,
     error: state?.load === load ? state.error : undefined,
-    reload: () => setRefresh(current => current + 1),
+    reload,
+    retry: () => {
+      setState(undefined);
+      reload();
+    },
     setValue,
   };
 }

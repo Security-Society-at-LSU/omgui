@@ -98,19 +98,19 @@ export function SurfacePreviewCard({name, description, kind, preview, active, bu
               <span className="surface-preview-name">{name}</span>
               {metaText && (
                 <span className="surface-preview-meta">
-                  <Text type="supporting" color="secondary">{metaText}</Text>
+                  <Text type="supporting">{metaText}</Text>
                 </span>
               )}
             </span>
             {showDescription && (
               <span className="surface-preview-description" title={description}>
-                <Text type="supporting" color="secondary">{description}</Text>
+                <Text type="supporting">{description}</Text>
               </span>
             )}
           </span>
           <span className="surface-preview-open">
             <span className="surface-preview-open-label">
-              <Text type="supporting" color="secondary">Open in Surfaces</Text>
+              <Text type="supporting">Open in Surfaces</Text>
             </span>
             <Icon icon="externalLink" size="xsm" color="secondary" />
           </span>

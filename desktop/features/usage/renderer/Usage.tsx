@@ -112,7 +112,7 @@ function CompactMeters({peaks, now, stale = false}: {peaks: UsagePeaks; now: num
         : stale || peak?.stale ? ', last reported' : '';
       const label = peak === null ? `${period} usage not reported` : `${period} usage: ${percent(peak.fraction)}${lastReported}`;
       return <VStack key={window} gap={0.5} className="usage-meter">
-        <Text type="supporting" color="secondary" hasTabularNumbers textWrap="nowrap" aria-label={label}>
+        <Text type="supporting" hasTabularNumbers textWrap="nowrap" aria-label={label}>
           {window} {peak === null ? '—' : percent(peak.fraction)}{peak && (stale || peak.stale) ? '*' : ''}
         </Text>
         {peak && <Meter fraction={peak.fraction} label={label} />}
@@ -170,7 +170,7 @@ export function UsageSummary({onOpen, compact}: UsageSummaryProps) {
   if (compact) {
     const peak = peaks['5h'] ?? peaks['7d'];
     return <Button label="Usage" variant="ghost" icon={<Icon icon={GaugeIcon} />} aria-haspopup="dialog" onClick={() => onOpen()}
-      endContent={showMeters !== false && peak ? <Text type="supporting" color="secondary" hasTabularNumbers>
+      endContent={showMeters !== false && peak ? <Text type="supporting" hasTabularNumbers>
         {peaks['5h'] ? '5h' : '7d'} · {percent(peak.fraction)}{peak.stale || stale ? ' · Last reported' : ''}
       </Text> : undefined} />;
   }
@@ -193,7 +193,7 @@ export function UsageSummary({onOpen, compact}: UsageSummaryProps) {
         {providers.map(provider => <ProviderSummary key={provider.id} provider={provider} now={now} stale={stale} onOpen={onOpen} />)}
       </VStack> : null}
     </section>
-    {caption && <Text type="supporting" color="secondary" role="status" className="usage-summary-note">{caption}</Text>}
+    {caption && <Text type="supporting" role="status" className="usage-summary-note">{caption}</Text>}
   </VStack>;
 }
 
@@ -205,10 +205,10 @@ function LimitRow({limit, now, stale}: {limit: UsageLimit; now: number; stale: b
   return <VStack gap={0.5} className="usage-limit">
     <HStack gap={2} justify="between" align="center">
       <Text>{label}</Text>
-      <Text type="supporting" color="secondary">{amount}</Text>
+      <Text type="supporting">{amount}</Text>
     </HStack>
     {fraction !== null && <Meter fraction={fraction} label={`${label}: ${amount}`} />}
-    {resetsAt !== null && <Text type="supporting" color="secondary">{resetCaption(resetsAt, now)}</Text>}
+    {resetsAt !== null && <Text type="supporting">{resetCaption(resetsAt, now)}</Text>}
   </VStack>;
 }
 
@@ -228,15 +228,15 @@ function AccountRow({account, now, spending, stale, recorded, selected = false}:
       <VStack gap={0.5}>
         {selected && <Text type="supporting" color="accent">Selected account</Text>}
         <Text as="h3" tabIndex={selected ? -1 : undefined}>{account.label}</Text>
-        {status === 'unlinked-report' && <Text type="supporting" color="secondary">Unlinked quota report</Text>}
-        {status === 'unlinked-sign-in' && <Text type="supporting" color="secondary">Unlinked sign-in</Text>}
-        {reported && (!recorded || usableResets > 0) && <Text type="supporting" color="secondary">{resetLabel}</Text>}
-        {reported && reason && <Text type="supporting" color="secondary">{reason}</Text>}
+        {status === 'unlinked-report' && <Text type="supporting">Unlinked quota report</Text>}
+        {status === 'unlinked-sign-in' && <Text type="supporting">Unlinked sign-in</Text>}
+        {reported && (!recorded || usableResets > 0) && <Text type="supporting">{resetLabel}</Text>}
+        {reported && reason && <Text type="supporting">{reason}</Text>}
       </VStack>
       {canRedeem && resetTarget && <Button label={busy ? 'Using…' : 'Use a reset'} size="sm" isLoading={busy}
         isDisabled={!!spending && !busy} clickAction={() => redeem(resetTarget)} />}
     </HStack>
-    {account.limits.length === 0 && <Text type="supporting" color="secondary">Quota not reported</Text>}
+    {account.limits.length === 0 && <Text type="supporting">Quota not reported</Text>}
     {account.limits.map((limit, index) => <LimitRow key={index} limit={limit} now={now} stale={stale} />)}
   </VStack>;
 }
@@ -252,7 +252,7 @@ function Providers({providers, now, spending, stale = false, recorded = false, s
       return <details key={provider.id} className="usage-provider" open={!selection || selection.provider.id === provider.id}>
         <summary><Text>{provider.name} · {unlinked ? 'accounts and unlinked entries' : `${count} ${count === 1 ? 'account' : 'accounts'}`}</Text></summary>
         {provider.accounts.map((account, index) => <AccountRow key={index} account={account} selected={account === selected} now={now} spending={spending} stale={stale} recorded={recorded} />)}
-        {provider.capacity && <Text type="supporting" color="secondary" className="usage-capacity">Pooled capacity: {provider.capacity}</Text>}
+        {provider.capacity && <Text type="supporting" className="usage-capacity">Pooled capacity: {provider.capacity}</Text>}
       </details>;
     })}
   </VStack>;
@@ -261,7 +261,7 @@ function Providers({providers, now, spending, stale = false, recorded = false, s
 function SessionTotals({session, revision}: {session: string | null; revision: number}) {
   const load = useCallback(() => session ? client().sessionUsage(session) : undefined, [session, revision]);
   const {value, error} = useDomainResource(load);
-  if (!session) return <Text type="supporting" color="secondary">Select a session to see its spend and tokens.</Text>;
+  if (!session) return <Text type="supporting">Select a session to see its spend and tokens.</Text>;
   if (error !== undefined) return <Text role="alert">Could not read saved session usage.</Text>;
   if (!value) return <Text role="status">Reading saved session usage…</Text>;
   const {cost, tokens} = value;
@@ -296,11 +296,11 @@ export function UsagePanel({selection, session = null, revision = 0}: {selection
   }, [selection, selectionView]);
   return <VStack ref={panel} gap={3} className="usage-panel">
     <HStack gap={2} align="center" justify="between" wrap="wrap">
-      <Text type="supporting" color="secondary" role="status">{live.loading || !report ? 'Reading subscriptions and usage…' : updated}</Text>
+      <Text type="supporting" role="status">{live.loading || !report ? 'Reading subscriptions and usage…' : updated}</Text>
       <Button label="Refresh" size="sm" isLoading={live.loading} isDisabled={!!spending} onClick={() => void refresh('live', true)} />
     </HStack>
     <SessionTotals session={session} revision={revision} />
-    <Text type="supporting" color="secondary">Account limits span chats. Session totals cover this chat.</Text>
+    <Text type="supporting">Account limits span chats. Session totals cover this chat.</Text>
     {resetError && <Text role="alert" className="usage-error">{resetError}</Text>}
     {report?.reportError && <Text role="alert" className="usage-error">{report.reportError}</Text>}
     {report && !failed && report.providers.length === 0 && <Text color="secondary">No subscriptions or usage reported.</Text>}
