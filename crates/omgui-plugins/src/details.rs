@@ -83,15 +83,19 @@ fn is_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
 }
 
-fn object(root: &Path, relative: &str) -> Result<Option<Value>, String> {
+fn local_entry(root: &Path, relative: &str) -> Result<Option<(PathBuf, std::fs::FileType)>, String> {
     let path = omgui_exec::paths::confine(root, Path::new(relative)).map_err(|err| format!("{relative}: {err}"))?;
     match std::fs::symlink_metadata(&path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("{relative}: {err}")),
-        Ok(meta) if meta.file_type().is_symlink() => return Err(format!("{relative} is a symlink")),
-        Ok(meta) if !meta.file_type().is_file() => return Err(format!("{relative} is not a regular file")),
-        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("{relative}: {err}")),
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!("{relative} is a symlink")),
+        Ok(meta) => Ok(Some((path, meta.file_type()))),
     }
+}
+
+fn object(root: &Path, relative: &str) -> Result<Option<Value>, String> {
+    let Some((path, kind)) = local_entry(root, relative)? else { return Ok(None) };
+    if !kind.is_file() { return Err(format!("{relative} is not a regular file")) }
     match read_json::<Value>(&path) {
         Ok(Some(value)) if value.is_object() => Ok(Some(value)),
         Ok(Some(_)) => Err(format!("{relative} is not a JSON object")),
@@ -142,14 +146,8 @@ fn listed(items: &[String]) -> String {
 }
 
 fn children(root: &Path, relative: &str) -> Result<Vec<(PathBuf, String)>, String> {
-    let dir = omgui_exec::paths::confine(root, Path::new(relative)).map_err(|err| format!("{relative}: {err}"))?;
-    match std::fs::symlink_metadata(&dir) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(format!("{relative}: {err}")),
-        Ok(meta) if meta.file_type().is_symlink() => return Err(format!("{relative} is a symlink")),
-        Ok(meta) if !meta.file_type().is_dir() => return Err(format!("{relative} is not a directory")),
-        Ok(_) => {}
-    }
+    let Some((dir, kind)) = local_entry(root, relative)? else { return Ok(Vec::new()) };
+    if !kind.is_dir() { return Err(format!("{relative} is not a directory")) }
     let entries = std::fs::read_dir(dir).map_err(|err| format!("{relative}: {err}"))?;
     let mut names = Vec::new();
     for entry in entries {

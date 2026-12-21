@@ -11,11 +11,9 @@ pub(super) fn list(home: &Path, cwd: &Path) -> Inventory {
 }
 
 fn list_at(config: &Path, plugins: &Path, cwd: &Path) -> Inventory {
-    let mut inventory = Inventory::default();
-    read_installed(&plugins.join("installed_plugins.json"), config, cwd, &mut inventory.installed);
-    if !inventory.installed.notices.is_empty() {
-        inventory.available.notices.push("Install state is incomplete; catalog results may include installed plugins.".into());
-    }
+    let mut installed = Listing::default();
+    read_installed(&plugins.join("installed_plugins.json"), config, cwd, &mut installed);
+    let mut inventory = Inventory::from_installed(installed);
     if config.join("plugins/synced").read_dir().is_ok_and(|mut entries| entries.next().is_some()) {
         inventory
             .installed
@@ -27,11 +25,7 @@ fn list_at(config: &Path, plugins: &Path, cwd: &Path) -> Inventory {
 }
 
 fn read_installed(path: &Path, config: &Path, cwd: &Path, out: &mut Listing) {
-    let value = match read_json::<Value>(path) {
-        Ok(Some(value)) => value,
-        Ok(None) => return,
-        Err(err) => return out.notices.push(format!("Could not read Claude's installed plugin registry: {err}", err = err.message)),
-    };
+    let Some(value) = out.metadata::<Value>(path, "Claude's installed plugin registry") else { return };
     let cwd = super::canonical(cwd);
     let git = git_root(&cwd);
     let mut add = |id: String, install: Install| {
@@ -129,7 +123,6 @@ struct Install {
     scope: Option<String>,
     project_path: Option<PathBuf>,
     version: Option<String>,
-    #[serde(rename = "installPath", default)]
     install_path: Option<PathBuf>,
 }
 

@@ -1,9 +1,5 @@
 use super::*;
-
-fn write(path: &Path, contents: &str) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, contents).unwrap();
-}
+use crate::tests::write;
 
 fn bundle() -> (tempfile::TempDir, Plugin) {
     let dir = tempfile::tempdir().unwrap();

@@ -1,9 +1,10 @@
 use super::{Action, ActionKind, Capability, Details, Installed, Listing, Plugin, Preview, Source};
-use jsonc_parser::ast::{Array, Object, Value};
-use jsonc_parser::common::Ranged;
+use jsonc_parser::ast::Value;
+use jsonc_parser::common::{Range as Span, Ranged};
 use jsonc_parser::tokens::Token;
 use jsonc_parser::{ParseOptions, Scanner, parse_to_ast};
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{ErrorKind, Read, Write};
@@ -162,7 +163,7 @@ impl Paths {
                 }
                 pair(&mut files, user, true);
                 files.push(Candidate { path: user.join("config.json"), editable: true });
-                if exists(&user.join("config"))? {
+                if metadata(&user.join("config"))?.is_some() {
                     return Err(format!("OpenCode uses a legacy user configuration at {}. {MANUAL}", user.join("config").display()));
                 }
             }
@@ -173,7 +174,7 @@ impl Paths {
                 if self.is_user_config(cwd) { return Err("The selected directory is OpenCode's user configuration, not a project.".into()) }
                 for directory in cwd.ancestors() {
                     dirs.push(directory);
-                    if exists(&directory.join(".git"))? { break }
+                    if metadata(&directory.join(".git"))?.is_some() { break }
                 }
                 for directory in dirs.iter().rev() { pair(&mut files, &directory.join(".opencode"), *directory == cwd); }
                 for directory in dirs { pair(&mut files, directory, directory == cwd); }
@@ -210,15 +211,12 @@ impl Paths {
                     };
                     let editable = file.editable && self.custom.is_none()
                         && fs::symlink_metadata(&file.path).is_ok_and(|meta| !meta.permissions().readonly());
-                    let mut seen = HashSet::new();
-                    let mut duplicates = HashSet::new();
-                    for entry in config.entries() {
-                        if !seen.insert(entry.spec) { duplicates.insert(entry.spec); }
-                    }
-                    if !duplicates.is_empty() {
+                    let mut counts = HashMap::<&str, usize>::new();
+                    for entry in &config.entries { *counts.entry(entry.spec.as_ref()).or_insert(0) += 1; }
+                    if counts.len() != config.entries.len() {
                         listing.notices.push(at(&file.path, "Duplicate plugin declarations; edit them in OpenCode, then refresh."));
                     }
-                    listing.rows.extend(config.entries().filter(|entry| !duplicates.contains(entry.spec))
+                    listing.rows.extend(config.entries.iter().filter(|entry| counts[entry.spec.as_ref()] == 1)
                         .map(|entry| entry.row(&file.path, scope, editable)));
                 },
                 Err(message) => listing.notices.push(message),
@@ -239,26 +237,21 @@ fn pair(files: &mut Vec<Candidate>, directory: &Path, editable: bool) {
     }
 }
 
-fn exists(path: &Path) -> Result<bool, String> {
+fn metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
     match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(at(path, err)),
     }
 }
 
 fn safe_parent(path: &Path) -> Result<(), String> {
     for directory in path.ancestors().skip(1) {
-        match fs::symlink_metadata(directory) {
-            Ok(meta) if meta.is_dir() => return match omgui_exec::paths::canonicalize(directory) {
-                Ok(canonical) if canonical == directory => Ok(()),
-                Ok(_) => Err(at(path, format!("A config directory is redirected. {MANUAL}"))),
-                Err(err) => Err(at(directory, err)),
-            },
-            Ok(_) => return Err(at(directory, format!("Not a regular config directory. {MANUAL}"))),
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(at(directory, err)),
-        }
+        let Some(meta) = metadata(directory)? else { continue };
+        if !meta.is_dir() { return Err(at(directory, format!("Not a regular config directory. {MANUAL}"))) }
+        let canonical = omgui_exec::paths::canonicalize(directory).map_err(|err| at(directory, err))?;
+        if canonical != directory { return Err(at(path, format!("A config directory is redirected. {MANUAL}"))) }
+        return Ok(());
     }
     unreachable!("absolute config paths have an existing root")
 }
@@ -266,12 +259,8 @@ fn safe_parent(path: &Path) -> Result<(), String> {
 fn at(path: &Path, message: impl std::fmt::Display) -> String { format!("{}: {message}", path.display()) }
 
 fn read(path: &Path) -> Result<Option<String>, String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Err(at(path, format!("Not a regular config file. {MANUAL}"))),
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(at(path, err)),
-    }
+    let Some(meta) = metadata(path)? else { return Ok(None) };
+    if !meta.is_file() { return Err(at(path, format!("Not a regular config file. {MANUAL}"))) }
     safe_parent(path)?;
     let options = crate::platform::metadata_options(false);
     let file = options.open(path).map_err(|err| at(path, err))?;
@@ -282,48 +271,47 @@ fn read(path: &Path) -> Result<Option<String>, String> {
     Ok(Some(text))
 }
 
+#[derive(Default)]
 struct Config<'a> {
-    root: Option<Object<'a>>,
-    plugin: Option<usize>,
+    container: Option<Span>,
+    last: Option<Span>,
+    plugin: bool,
+    entries: Vec<Entry<'a>>,
 }
 
 impl<'a> Config<'a> {
     fn parse(text: &'a str) -> Result<Self, String> {
-        if text.is_empty() { return Ok(Self { root: None, plugin: None }) }
+        if text.is_empty() { return Ok(Self::default()) }
         let parse_error = || format!("Invalid OpenCode JSON/JSONC. {MANUAL}");
         validate_jsonc(text).map_err(|()| parse_error())?;
         let options = ParseOptions { allow_loose_object_property_names: false, ..ParseOptions::default() };
         let Some(Value::Object(root)) = parse_to_ast(text, &Default::default(), &options).map_err(|_| parse_error())?.value
             else { return Err(parse_error()) };
-        let mut plugin = None;
-        for (index, property) in root.properties.iter().enumerate() {
+        let mut config = Self { container: Some(root.range), last: root.properties.last().map(Ranged::range), ..Self::default() };
+        for property in root.properties {
             match property.name.as_str() {
                 name if substituted(name) => return Err(format!("OpenCode substitutes configuration keys in this file. {MANUAL}")),
                 "plugins" | "permissions" => return Err(V2.into()),
                 "$schema" if property.value.as_string_lit().is_some_and(|s| s.value.contains("/v2/")) => return Err(V2.into()),
                 "plugin" => {
-                    if plugin.replace(index).is_some() { return Err(format!("Duplicate OpenCode `plugin` fields. {MANUAL}")) }
-                    let array = property.value.as_array().ok_or_else(parse_error)?;
-                    for value in &array.elements {
+                    if config.plugin { return Err(format!("Duplicate OpenCode `plugin` fields. {MANUAL}")) }
+                    let Value::Array(array) = property.value else { return Err(parse_error()) };
+                    config.plugin = true;
+                    config.container = Some(array.range);
+                    config.last = array.elements.last().map(Ranged::range);
+                    config.entries = Vec::with_capacity(array.elements.len());
+                    for value in array.elements {
                         let entry = Entry::parse(value).ok_or_else(parse_error)?;
-                        if substituted(entry.spec) {
+                        if substituted(&entry.spec) {
                             return Err(format!("OpenCode substitutes variables in this plugin list. {MANUAL}"));
                         }
+                        config.entries.push(entry);
                     }
                 }
                 _ => {}
             }
         }
-        Ok(Self { root: Some(root), plugin })
-    }
-
-    fn array(&self) -> Option<&Array<'a>> {
-        let property = &self.root.as_ref()?.properties[self.plugin?];
-        property.value.as_array()
-    }
-
-    fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
-        self.array().into_iter().flat_map(|array| array.elements.iter()).filter_map(Entry::parse)
+        Ok(config)
     }
 }
 
@@ -359,38 +347,40 @@ fn validate_jsonc(text: &str) -> Result<(), ()> {
     serde_json::from_slice::<serde::de::IgnoredAny>(bytes).map(|_| ()).map_err(|_| ())
 }
 
-struct Entry<'a> { spec: &'a str, spec_range: Range<usize>, range: Range<usize> }
+struct Entry<'a> { spec: Cow<'a, str>, spec_range: Range<usize>, range: Range<usize> }
 
 impl<'a> Entry<'a> {
-    fn parse(value: &'a Value<'_>) -> Option<Self> {
+    fn parse(value: Value<'a>) -> Option<Self> {
+        let range = value.start()..value.end();
         let string = match value {
             Value::StringLit(string) => string,
-            Value::Array(array) => match array.elements.as_slice() {
+            Value::Array(array) => match <[_; 2]>::try_from(array.elements).ok()? {
                 [Value::StringLit(string), Value::Object(_)] => string,
                 _ => return None,
             },
             _ => return None,
         };
         (!string.value.trim().is_empty() && !string.value.chars().any(char::is_control))
-            .then(|| Self { spec: &string.value, spec_range: string.range.start..string.range.end, range: value.start()..value.end() })
+            .then_some(Self { spec: string.value, spec_range: string.range.start..string.range.end, range })
     }
 
     fn row(&self, path: &Path, scope: Scope, editable: bool) -> Plugin {
-        let (name, source, version) = if let Some(path) = configured_local(self.spec, path) {
-            (path.file_name().and_then(|name| name.to_str()).unwrap_or(self.spec).to_owned(), Source::Path(path), None)
-        } else if let Some((name, version)) = exact_npm(self.spec) {
-            (name.into(), Source::Npm(self.spec.into()), version.map(str::to_owned))
+        let spec = self.spec.as_ref();
+        let (name, source, version) = if let Some(path) = configured_local(spec, path) {
+            (path.file_name().and_then(|name| name.to_str()).unwrap_or(spec).to_owned(), Source::Path(path), None)
+        } else if let Some((name, version)) = exact_npm(spec) {
+            (name.into(), Source::Npm(spec.into()), version.map(str::to_owned))
         } else {
             ("Custom plugin source".into(), Source::Other("Manage in OpenCode".into()), None)
         };
         let mut editable = editable && !matches!(source, Source::Other(_));
         let id = if matches!(source, Source::Other(_)) {
-            opaque_row_id(path, self.spec)
+            opaque_row_id(path, spec)
         } else {
-            let id = row_id(path, self.spec, if editable { "edit" } else { "readonly" });
+            let id = row_id(path, spec, if editable { "edit" } else { "readonly" });
             if id.len() <= MAX_ROW_ID { id } else {
                 editable = false;
-                opaque_row_id(path, self.spec)
+                opaque_row_id(path, spec)
             }
         };
         Plugin {
@@ -447,15 +437,15 @@ fn configured_local(spec: &str, config: &Path) -> Option<PathBuf> {
 }
 
 #[derive(PartialEq, Eq)]
-enum Identity { Local(PathBuf), Npm(String), Other(String) }
+enum Identity<'a> { Local(PathBuf), Npm(&'a str), Other(&'a str) }
 
-fn identity(spec: &str, config: &Path) -> Identity {
+fn identity<'a>(spec: &'a str, config: &Path) -> Identity<'a> {
     if let Some(path) = configured_local(spec, config) {
         Identity::Local(omgui_exec::paths::canonicalize(&path).unwrap_or(path))
     } else if let Some((name, _)) = npm(spec) {
-        Identity::Npm(name.into())
+        Identity::Npm(name)
     } else {
-        Identity::Other(spec.into())
+        Identity::Other(spec)
     }
 }
 
@@ -535,13 +525,13 @@ fn draft(paths: &Paths, action: &Action, previous: Option<&Plugin>) -> Result<Dr
     let mut same_identity = None;
     let new_identity = target.as_ref().map(|spec| identity(spec, paths.default_target(scope)));
     for (index, ((file, _), config)) in files.iter().zip(&configs).enumerate() {
-        for entry in config.entries() {
-            let is_requested = file.editable && requested.is_some_and(|id| row_id(&file.path, entry.spec, "edit") == id);
+        for (position, entry) in config.entries.iter().enumerate() {
+            let is_requested = file.editable && requested.is_some_and(|id| row_id(&file.path, &entry.spec, "edit") == id);
             if is_requested {
-                if matching.replace((index, entry)).is_some() {
+                if matching.replace((index, position)).is_some() {
                     return Err(at(&file.path, format!("Duplicate plugin declarations. {MANUAL}")));
                 }
-            } else if new_identity.as_ref().is_some_and(|key| *key == identity(entry.spec, &file.path)) {
+            } else if new_identity.as_ref().is_some_and(|key| *key == identity(&entry.spec, &file.path)) {
                 same_identity = Some(&file.path);
             }
         }
@@ -550,34 +540,32 @@ fn draft(paths: &Paths, action: &Action, previous: Option<&Plugin>) -> Result<Dr
         return Err(at(path, "This plugin already has a declaration in the selected scope. Select its configured row to update or remove it."));
     }
     let (path, changes, effect) = if let Some(id) = requested {
-        let (index, entry) = matching.ok_or("The selected OpenCode plugin is not configured at this scope. Refresh and select it again.")?;
+        let (index, position) = matching.ok_or("The selected OpenCode plugin is not configured at this scope. Refresh and select it again.")?;
         let (file, text) = &files[index];
-        if configured_local(entry.spec, &file.path).is_none() && exact_npm(entry.spec).is_none() {
+        let entry = &configs[index].entries[position];
+        if configured_local(&entry.spec, &file.path).is_none() && exact_npm(&entry.spec).is_none() {
             return Err(MANUAL.into());
         }
         let text = text.as_deref().expect("entries require config text");
-        let changes = if let Some(replacement) = &target {
-            match (identity(entry.spec, &file.path), new_identity.expect("update has replacement")) {
+        let (changes, effect) = if let Some(replacement) = &target {
+            match (identity(&entry.spec, &file.path), new_identity.expect("update has replacement")) {
                 (Identity::Npm(old), Identity::Npm(new)) if old == new => {}
                 (Identity::Local(old), Identity::Local(new)) if old != new => {}
                 _ => return Err("Choose a different source for the local plugin, or a different exact version of the same npm package.".into()),
             }
-            if entry.spec == replacement { return Err("Choose a different exact plugin version.".into()) }
-            vec![(entry.spec_range.clone(), quoted(replacement))]
+            if entry.spec == replacement.as_str() { return Err("Choose a different exact plugin version.".into()) }
+            let effect = format!("Replace {} with {replacement} in OpenCode {} configuration.", entry.spec, scope.as_str());
+            (vec![(entry.spec_range.clone(), quoted(replacement))], effect)
         } else {
-            let array = configs[index].array().expect("entries require plugin array");
-            removal(text, array, entry.range.clone())
+            let effect = format!("Remove {} from OpenCode {} configuration.", entry.spec, scope.as_str());
+            (removal(text, &configs[index], position), effect)
         };
         if previous.is_some_and(|row| row.id != id) { return Err(STALE.into()) }
-        let effect = match &target {
-            Some(replacement) => format!("Replace {} with {replacement} in OpenCode {} configuration.", entry.spec, scope.as_str()),
-            None => format!("Remove {} from OpenCode {} configuration.", entry.spec, scope.as_str()),
-        };
         (file.path.clone(), changes, effect)
     } else {
         let parent = paths.default_target(scope);
         let existing = (scope == Scope::User).then(|| files.iter().zip(&configs)
-            .position(|((file, _), config)| file.editable && config.plugin.is_some())).flatten()
+            .position(|((file, _), config)| file.editable && config.plugin)).flatten()
             .or_else(|| files.iter().position(|(file, text)| file.editable && text.is_some()));
         let spec = target.as_deref().expect("install has target");
         let (path, changes) = if let Some(index) = existing {
@@ -585,7 +573,7 @@ fn draft(paths: &Paths, action: &Action, previous: Option<&Plugin>) -> Result<Dr
             (file.path.clone(), insertion(text.as_deref().unwrap_or_default(), &configs[index], spec))
         } else {
             let path = parent.join("opencode.jsonc");
-            (path, insertion("", &Config { root: None, plugin: None }, spec))
+            (path, insertion("", &Config::default(), spec))
         };
         (path, changes, format!("Add {spec} to OpenCode {} configuration.", scope.as_str()))
     };
@@ -633,7 +621,13 @@ impl Edit {
 
 fn quoted(spec: &str) -> String { serde_json::to_string(spec).expect("string serialization") }
 
-fn append(text: &str, start: usize, close: usize, last: Option<Range<usize>>, member: &str) -> Vec<(Range<usize>, String)> {
+fn insertion(text: &str, config: &Config<'_>, spec: &str) -> Vec<(Range<usize>, String)> {
+    let value = quoted(spec);
+    let Some(container) = config.container else {
+        return vec![(0..0, format!("{{\n  \"$schema\": \"{SCHEMA}\",\n  \"plugin\": [{value}]\n}}\n"))];
+    };
+    let (start, close, last) = (container.start, container.end - 1, config.last);
+    let member = if config.plugin { value } else { format!("\"plugin\": [{value}]") };
     let mut changes = Vec::with_capacity(2);
     let trailing = last.as_ref().is_some_and(|last| comma(text, last.end, close).is_some());
     if let Some(last) = &last && !trailing { changes.push((last.end..last.end, ",".into())); }
@@ -654,17 +648,6 @@ fn append(text: &str, start: usize, close: usize, last: Option<Range<usize>>, me
     changes
 }
 
-fn insertion(text: &str, config: &Config<'_>, spec: &str) -> Vec<(Range<usize>, String)> {
-    let value = quoted(spec);
-    if let Some(array) = config.array() {
-        append(text, array.range.start, array.range.end - 1, array.elements.last().map(|value| value.start()..value.end()), &value)
-    } else if let Some(root) = &config.root {
-        append(text, root.range.start, root.range.end - 1, root.properties.last().map(|prop| prop.start()..prop.end()), &format!("\"plugin\": [{value}]"))
-    } else {
-        vec![(0..0, format!("{{\n  \"$schema\": \"{SCHEMA}\",\n  \"plugin\": [{value}]\n}}\n"))]
-    }
-}
-
 fn comma(text: &str, start: usize, end: usize) -> Option<usize> {
     let mut scanner = Scanner::new(&text[start..end]);
     while let Some(token) = scanner.scan().expect("gap belongs to a parsed config") {
@@ -673,13 +656,14 @@ fn comma(text: &str, start: usize, end: usize) -> Option<usize> {
     None
 }
 
-fn removal(text: &str, array: &Array<'_>, range: Range<usize>) -> Vec<(Range<usize>, String)> {
-    let index = array.elements.iter().position(|value| value.start() == range.start).expect("selected entry belongs to array");
-    let after = array.elements.get(index + 1).map_or(array.range.end - 1, Ranged::start);
+fn removal(text: &str, config: &Config<'_>, index: usize) -> Vec<(Range<usize>, String)> {
+    let range = config.entries[index].range.clone();
+    let close = config.container.expect("entries require plugin array").end - 1;
+    let after = config.entries.get(index + 1).map_or(close, |entry| entry.range.start);
     if let Some(comma) = comma(text, range.end, after) {
         return vec![(range, String::new()), (comma..comma + 1, String::new())];
     }
-    if index > 0 && let Some(comma) = comma(text, array.elements[index - 1].end(), range.start) {
+    if index > 0 && let Some(comma) = comma(text, config.entries[index - 1].range.end, range.start) {
         return vec![(comma..comma + 1, String::new()), (range, String::new())];
     }
     vec![(range, String::new())]

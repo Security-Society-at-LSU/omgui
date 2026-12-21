@@ -30,20 +30,8 @@ pub fn capabilities(harness: &str, plugin: Option<&Plugin>) -> Vec<Capability> {
             _ => Vec::new(),
         };
     };
-    let (installed, enabled) = match plugin.installed {
-        Installed::Yes { enabled } => (true, enabled),
-        Installed::No => (false, None),
-        Installed::Configured => return Vec::new(),
-    };
     if harness == agy::ID { return agy::capabilities(plugin) }
-    if harness == "codex" {
-        return codex_capabilities(plugin, installed, enabled);
-    }
     let id = &plugin.id;
-    if !matches!(harness, "omp" | "claude") {
-        let kind = if installed { ActionKind::Remove } else { ActionKind::Install };
-        return vec![Capability::Unavailable(kind, format!("OMGUI cannot manage {harness} plugins."))];
-    }
     let native = plugin.catalog.is_some() && !id.ends_with("@builtin");
     let offer = |kind| {
         if native { return Capability::Native(kind) }
@@ -54,33 +42,32 @@ pub fn capabilities(harness: &str, plugin: Option<&Plugin>) -> Vec<Capability> {
         };
         handoff(kind, command)
     };
-    if !installed { return vec![offer(ActionKind::Install)] }
-    let mut actions = vec![offer(ActionKind::Update), offer(ActionKind::Remove)];
-    if enabled.is_some() || (native && harness == "omp") {
-        actions.push(offer(toggle(enabled)));
+    match (harness, plugin.installed) {
+        (_, Installed::Configured) => Vec::new(),
+        ("codex", Installed::Yes { enabled }) => vec![
+            Capability::Native(ActionKind::Remove),
+            Capability::Unavailable(ActionKind::Update, CODEX_UPDATE.into()),
+            Capability::Unavailable(toggle(enabled), CODEX_TOGGLE.into()),
+        ],
+        ("codex", Installed::No) => match plugin.install_policy.as_deref() {
+            Some(policy) if policy != "AVAILABLE" => vec![Capability::Unavailable(ActionKind::Install, format!("Codex reports this plugin as {policy}."))],
+            _ => vec![offer(ActionKind::Install)],
+        },
+        ("omp" | "claude", Installed::No) => vec![offer(ActionKind::Install)],
+        ("omp" | "claude", Installed::Yes { enabled }) => {
+            let mut actions = vec![offer(ActionKind::Update), offer(ActionKind::Remove)];
+            if enabled.is_some() || (native && harness == "omp") { actions.push(offer(toggle(enabled))); }
+            actions
+        }
+        _ => {
+            let kind = if plugin.installed == Installed::No { ActionKind::Install } else { ActionKind::Remove };
+            vec![Capability::Unavailable(kind, format!("OMGUI cannot manage {harness} plugins."))]
+        }
     }
-    actions
 }
 
 fn handoff(kind: ActionKind, command: String) -> Capability {
     Capability::Handoff(kind, format!("Run `{command}` in a terminal, then Refresh."))
-}
-
-fn codex_capabilities(plugin: &Plugin, installed: bool, enabled: Option<bool>) -> Vec<Capability> {
-    if installed {
-        return vec![
-            Capability::Native(ActionKind::Remove),
-            Capability::Unavailable(ActionKind::Update, CODEX_UPDATE.into()),
-            Capability::Unavailable(toggle(enabled), CODEX_TOGGLE.into()),
-        ];
-    }
-    if let Some(policy) = plugin.install_policy.as_deref().filter(|policy| *policy != "AVAILABLE") {
-        return vec![Capability::Unavailable(ActionKind::Install, format!("Codex reports this plugin as {policy}."))];
-    }
-    if plugin.catalog.is_some() && !plugin.id.ends_with("@builtin") {
-        return vec![Capability::Native(ActionKind::Install)];
-    }
-    vec![handoff(ActionKind::Install, format!("codex plugin add {}", plugin.id))]
 }
 
 fn toggle(enabled: Option<bool>) -> ActionKind {
@@ -98,6 +85,8 @@ fn plugin_id(raw: &str) -> Result<String, String> {
 
 fn verb(harness: &str, kind: ActionKind) -> &'static str {
     match kind {
+        ActionKind::Install if harness == "codex" => "add",
+        ActionKind::Remove if harness == "codex" => "remove",
         ActionKind::Install => "install",
         ActionKind::Update if harness == "omp" => "upgrade",
         ActionKind::Update => "update",
@@ -207,18 +196,16 @@ pub fn preview(action: Action, program: &Path, cwd: &Path) -> Result<Preview, St
         ("codex", ActionKind::Install | ActionKind::Remove) => {
             let id = plugin_id(&action.target)?;
             plugin_scope(&action)?;
-            let verb = if kind == ActionKind::Install {
+            if kind == ActionKind::Install {
                 effects.push(format!("Installs {id} for Codex for your user (every project)."));
                 effects.push(format!("Adds `[plugins.\"{id}\"] enabled = true` to Codex's config.toml through the Codex CLI."));
                 effects.push("omp, Claude Code and other harnesses are not changed.".into());
                 warnings.push(TRUSTED.into());
                 warnings.push(CODEX_SIGN_IN.into());
-                "add"
             } else {
                 effects.push(format!("Uninstalls {id} from Codex and removes its local cache."));
-                "remove"
-            };
-            (vec!["plugin".into(), verb.into(), id, "--json".into()], Some(RELOAD_CODEX))
+            }
+            (vec!["plugin".into(), verb(harness, kind).into(), id, "--json".into()], Some(RELOAD_CODEX))
         }
         _ => return Err(format!(
             "{} is not available natively for {harness} in OMGUI. Run the {harness} command in a terminal instead.",
@@ -390,21 +377,21 @@ impl Preview {
         if executed.timed_out {
             return Err(format!("`{harness} plugin list --json` did not finish within 30 s."));
         }
-        if executed.stdout_truncated {
+        if executed.stdout.truncated {
             return Err(format!("`{harness} plugin list --json` printed more than 1 MiB of output."));
         }
         if executed.code != Some(0) {
             let code = executed.code.map_or_else(|| "unknown".into(), |code| code.to_string());
-            return Err(format!("`{harness} plugin list --json` exited {code}.{}", first_line(&executed.stderr)));
+            return Err(format!("`{harness} plugin list --json` exited {code}.{}", first_line(&executed.stderr.text)));
         }
         let unreadable = |err: String| format!("`{harness} plugin list --json` printed unreadable JSON: {err}");
         if harness == "codex" {
-            return super::codex_json(executed.stdout.as_bytes()).map_err(|err| match err.as_str() {
+            return super::codex_json(executed.stdout.text.as_bytes()).map_err(|err| match err.as_str() {
                 "no JSON document" => "`codex plugin list --json` printed no JSON.".into(),
                 _ => unreadable(err),
             });
         }
-        let list: Value = serde_json::from_str(executed.stdout.trim()).map_err(|err| unreadable(err.to_string()))?;
+        let list: Value = serde_json::from_str(executed.stdout.text.trim()).map_err(|err| unreadable(err.to_string()))?;
         if harness == "claude" && !list.as_array().is_some_and(|rows| rows.iter().all(claude_list_row)) {
             return Err("Unrecognized Claude Code plugin list output.".into());
         }
@@ -427,10 +414,10 @@ impl Outcome {
 
     async fn execute_action(&mut self, preview: &Preview) -> Result<(String, Option<Value>), String> {
         let executed = execute_native(preview.program(), preview.args(), preview.cwd(), TIMEOUT, false).await;
-        let truncated = executed.stdout_truncated || executed.stderr_truncated;
+        let truncated = executed.stdout.truncated || executed.stderr.truncated;
         self.code = executed.code;
-        self.stdout = executed.stdout;
-        self.stderr = executed.stderr;
+        self.stdout = executed.stdout.text;
+        self.stderr = executed.stderr.text;
         let name = preview.manager();
         if let Some(error) = executed.error {
             return Err(format!("Could not run {name}: {error}"));
@@ -438,7 +425,7 @@ impl Outcome {
         if executed.timed_out {
             return Err(format!("{name} did not finish within 120 s; its process tree was stopped."));
         }
-        if executed.stdout_truncated && self.action.harness != "omp" {
+        if executed.stdout.truncated && self.action.harness != "omp" {
             return Err(format!("{name}'s output exceeded 1 MiB and was truncated; its result cannot be trusted."));
         }
         let id = &self.action.target;
@@ -511,15 +498,19 @@ async fn verify_plugin(preview: &Preview, config: Option<&Path>, outcome: &mut O
     let cwd = preview.cwd();
     let before = preview.plugin_list().await.map_err(not_run)?;
     let (old, other) = plugin_entries(&before, harness, id, scope, cwd).map_err(not_run)?;
-    let settings = || claude_other_settings(scope, cwd, config, id);
+    let settings = || ["user", "project", "local"].map(|other| {
+        if other == scope { None } else { super::claude::scope_enabled(other, cwd, config, id) }
+    });
     let scope_enabled = || super::claude::scope_enabled(scope, cwd, config, id);
 
+    if harness != "omp" && (kind == ActionKind::Install) == old.is_some() {
+        let state = if old.is_some() { "already installed" } else { "not installed" };
+        let location = if harness == "codex" { "in Codex".into() } else { format!("at {scope} scope") };
+        return Err(format!("{id} is {state} {location}."));
+    }
     let previous_settings = if harness == "claude" {
         let enabled = scope_enabled();
         match kind {
-            ActionKind::Install if old.is_some() => return Err(format!("{id} is already installed at {scope} scope.")),
-            ActionKind::Install => {}
-            _ if old.is_none() => return Err(format!("{id} is not installed at {scope} scope.")),
             ActionKind::Enable if enabled.is_none() =>
                 return Err(format!("Claude Code does not report whether {id} is enabled at {scope} scope.")),
             ActionKind::Enable if enabled == Some(true) => return Err(format!("{id} is already enabled at {scope} scope.")),
@@ -527,13 +518,7 @@ async fn verify_plugin(preview: &Preview, config: Option<&Path>, outcome: &mut O
             _ => {}
         }
         Some(settings())
-    } else {
-        match (harness, kind) {
-            ("codex", ActionKind::Install) if old.is_some() => return Err(format!("{id} is already installed in Codex.")),
-            ("codex", ActionKind::Remove) if old.is_none() => return Err(format!("{id} is not installed in Codex.")),
-            _ => None,
-        }
-    };
+    } else { None };
 
     let (note, result) = outcome.execute_action(preview).await?;
     let after = preview.plugin_list().await.map_err(|e| preview.unverified(e))?;
@@ -602,42 +587,38 @@ fn with_version(event: std::fmt::Arguments<'_>, version: Option<&str>, note: &st
 }
 
 fn plugin_entries<'a>(list: &'a Value, harness: &str, id: &str, scope: &str, cwd: &Path) -> Result<(Option<&'a Value>, Vec<&'a Value>), String> {
-    if harness == "omp" { return omp_entries(list, id, scope) }
-    let mut target = None;
-    let codex = harness == "codex";
-    let rows: &[Value] = if codex { super::codex_installed_rows(list)? } else { list.as_array().expect("validated Claude inventory") };
-    let project = (!codex).then(|| super::canonical(cwd));
-    for row in rows {
-        let selected = match &project {
-            Some(cwd) => claude_is_match(row, id, scope, cwd),
-            None => row["installed"] == true && row["pluginId"] == id,
-        };
-        if selected && target.replace(row).is_some() {
-            let at = if codex { String::new() } else { format!(" at {scope} scope") };
-            return Err(format!("`{harness} plugin list --json` lists {id} more than once{at}."));
-        }
-    }
-    Ok((target, Vec::new()))
-}
-
-fn omp_entries<'a>(list: &'a Value, id: &str, scope: &str) -> Result<(Option<&'a Value>, Vec<&'a Value>), String> {
-    let invalid = "Unrecognized omp plugin list output.";
     let mut target = None;
     let mut other = Vec::new();
     let mut duplicate = false;
-    for item in list["marketplace"].as_array().ok_or(invalid)? {
-        let entries = item["entries"].as_array().ok_or(invalid)?;
-        if item["id"] != id { continue }
-        let fallback = item["scope"].as_str();
-        for entry in entries {
-            if entry["scope"].as_str().or(fallback) == Some(scope) {
-                duplicate |= target.replace(entry).is_some();
-            } else {
-                other.push(entry);
+    if harness == "omp" {
+        let invalid = "Unrecognized omp plugin list output.";
+        for item in list["marketplace"].as_array().ok_or(invalid)? {
+            let entries = item["entries"].as_array().ok_or(invalid)?;
+            if item["id"] != id { continue }
+            let fallback = item["scope"].as_str();
+            for entry in entries {
+                if entry["scope"].as_str().or(fallback) == Some(scope) {
+                    duplicate |= target.replace(entry).is_some();
+                } else {
+                    other.push(entry);
+                }
             }
         }
+    } else {
+        let codex = harness == "codex";
+        let rows = if codex { super::codex_installed_rows(list)? } else { list.as_array().expect("validated Claude inventory").as_slice() };
+        let project = (!codex).then(|| super::canonical(cwd));
+        let mut selected = rows.iter().filter(|row| match &project {
+            Some(cwd) => claude_is_match(row, id, scope, cwd),
+            None => row["installed"] == true && row["pluginId"] == id,
+        });
+        target = selected.next();
+        duplicate = selected.next().is_some();
     }
-    if duplicate { return Err(format!("`omp plugin list --json` lists {id} more than once at {scope} scope.")) }
+    if duplicate {
+        let at = if harness == "codex" { String::new() } else { format!(" at {scope} scope") };
+        return Err(format!("`{harness} plugin list --json` lists {id} more than once{at}."));
+    }
     Ok((target, other))
 }
 
@@ -680,14 +661,6 @@ fn claude_other_scopes(list: &Value, id: &str, scope: &str, cwd: &Path) -> Vec<S
     rows
 }
 
-fn claude_other_settings(scope: &str, cwd: &Path, config: Option<&Path>, id: &str) -> Vec<(&'static str, Option<bool>)> {
-    ["user", "project", "local"]
-        .into_iter()
-        .filter(|other| *other != scope)
-        .map(|other| (other, super::claude::scope_enabled(other, cwd, config, id)))
-        .collect()
-}
-
 fn first_line(stderr: &str) -> String {
     stderr.lines().map(str::trim).find(|line| !line.is_empty()).map_or_else(String::new, |line| format!(" {line}"))
 }
@@ -700,10 +673,8 @@ fn first_output(stdout: &str, stderr: &str) -> String {
 #[derive(Default)]
 struct Executed {
     code: Option<i32>,
-    stdout: String,
-    stderr: String,
-    stdout_truncated: bool,
-    stderr_truncated: bool,
+    stdout: Captured,
+    stderr: Captured,
     timed_out: bool,
     error: Option<String>,
 }
@@ -714,29 +685,15 @@ async fn execute_native(program: &Path, args: &[String], cwd: &Path, timeout: Du
         Err(err) => return Executed { error: Some(err.to_string()), ..Executed::default() },
     };
     let (stdout, stderr) = take_output(&mut child);
-    let collected = tokio::time::timeout(timeout, async {
+    let Ok((mut stdout, mut stderr, status)) = tokio::time::timeout(timeout, async {
         let (stdout, stderr) = tokio::join!(drain(stdout), drain(stderr));
         (stdout, stderr, child.wait().await)
-    })
-    .await;
-    match collected {
-        Ok((stdout, stderr, status)) => {
-            let error = stdout.error.or(stderr.error).map(|error| format!("reading the native command's output failed: {error}"));
-            Executed {
-                code: status.ok().and_then(|status| status.code()),
-                stdout: stdout.text,
-                stderr: stderr.text,
-                stdout_truncated: stdout.truncated,
-                stderr_truncated: stderr.truncated,
-                timed_out: false,
-                error,
-            }
-        }
-        Err(_) => {
-            kill_tree(&mut child).await;
-            Executed { timed_out: true, ..Executed::default() }
-        }
-    }
+    }).await else {
+        kill_tree(&mut child).await;
+        return Executed { timed_out: true, ..Executed::default() };
+    };
+    let error = stdout.error.take().or(stderr.error.take()).map(|error| format!("reading the native command's output failed: {error}"));
+    Executed { code: status.ok().and_then(|status| status.code()), stdout, stderr, timed_out: false, error }
 }
 
 #[derive(Default)]

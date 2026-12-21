@@ -1,13 +1,9 @@
 use super::*;
+use crate::tests::write;
 
 fn inventory(home: &Path, cwd: &Path) -> Inventory {
     let base = home.join(".omp");
     list_at(home, cwd, Path::new(".omp"), &base, &base)
-}
-
-fn write(path: &Path, contents: &str) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, contents).unwrap();
 }
 
 fn write_catalog(home: &Path, name: &str, plugins: &str) -> String {
@@ -17,14 +13,15 @@ fn write_catalog(home: &Path, name: &str, plugins: &str) -> String {
     path.display().to_string()
 }
 
-fn home() -> tempfile::TempDir {
-    tempfile::tempdir().unwrap()
+fn home() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    (dir, home)
 }
 
 #[test]
 fn lists_installed_available_and_runtime_entries() {
-    let dir = home();
-    let home = dir.path().join("home");
+    let (_dir, home) = home();
     let plugins = home.join(".omp").join("plugins");
     write(&plugins.join("installed_plugins.json"), r#"{"version":2,"plugins":{"alpha@market":[{"scope":"user","version":"1.2.3","installPath":"/nowhere"}]}}"#);
     write(&plugins.join("omp-plugins.lock.json"), r#"{"plugins":{"dev-link":{"version":"9.9.9","enabled":true}}}"#);
@@ -49,8 +46,7 @@ fn lists_installed_available_and_runtime_entries() {
 
 #[test]
 fn corrupt_sources_are_reported_without_hiding_good_catalogs() {
-    let dir = home();
-    let home = dir.path().join("home");
+    let (_dir, home) = home();
     let plugins = home.join(".omp").join("plugins");
     write(&plugins.join("installed_plugins.json"), r#"{"version":2,"plugins":[]}"#);
     let good = write_catalog(&home, "good", r#"{"name":"alpha","version":"1.0.0"}"#);
@@ -72,8 +68,7 @@ fn corrupt_sources_are_reported_without_hiding_good_catalogs() {
 
 #[test]
 fn project_scope_uses_the_nearest_omp_ancestor() {
-    let dir = home();
-    let home = dir.path().join("home");
+    let (_dir, home) = home();
     let project = home.join("project");
     let nested = project.join("src").join("nested");
     std::fs::create_dir_all(&nested).unwrap();
@@ -90,8 +85,7 @@ fn project_scope_uses_the_nearest_omp_ancestor() {
 
 #[test]
 fn project_scan_ignores_the_user_config_root() {
-    let dir = home();
-    let home = dir.path().join("home");
+    let (_dir, home) = home();
     write(&home.join(".omp").join("plugins").join("installed_plugins.json"), r#"{"version":2,"plugins":{"user@market":[{"scope":"user","version":"1.0.0"}]}}"#);
     std::fs::create_dir_all(home.join("work")).unwrap();
 
@@ -102,8 +96,7 @@ fn project_scan_ignores_the_user_config_root() {
 
 #[test]
 fn named_profile_reads_legacy_catalog_without_adopting_it() {
-    let dir = home();
-    let home = dir.path().join("home");
+    let (dir, home) = home();
     let base = profiled(home.join(".omp"), profile_name("work").unwrap());
     let data = profiled(dir.path().join("xdg/omp"), profile_name("work").unwrap());
     let catalog = write_catalog(&home, "team", r#"{"name":"review"}"#);

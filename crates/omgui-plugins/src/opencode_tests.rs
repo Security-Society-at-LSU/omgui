@@ -39,10 +39,15 @@ fn row(paths: &Paths, scope: &str, name: &str) -> Plugin {
     paths.listing().rows.into_iter().find(|row| row.scope.as_deref() == Some(scope) && row.name == name).unwrap()
 }
 
-#[test]
-fn project_lifecycle_uses_native_file_urls_and_leaves_sources_and_other_project_alone() {
+fn project() -> (Fixture, Paths) {
     let f = Fixture::new();
     let paths = f.paths(&f.project);
+    (f, paths)
+}
+
+#[test]
+fn project_lifecycle_uses_native_file_urls_and_leaves_sources_and_other_project_alone() {
+    let (f, paths) = project();
     let other = f.paths(&f.other);
     let v1 = f.local("plugin café #1.js");
     let v2 = f.local("plugin v2.js");
@@ -60,7 +65,7 @@ fn project_lifecycle_uses_native_file_urls_and_leaves_sources_and_other_project_
     assert_eq!(first.source, Some(Source::Path(v1.clone())));
     let bytes = fs::read_to_string(&config).unwrap();
     let declared = Config::parse(&bytes).unwrap();
-    let spec = declared.entries().next().unwrap().spec;
+    let spec = declared.entries[0].spec.as_ref();
     assert!(spec.starts_with("file://") && spec.contains("%23"));
     assert_eq!(file_path(spec), Some(v1.clone()));
 
@@ -80,8 +85,7 @@ fn project_lifecycle_uses_native_file_urls_and_leaves_sources_and_other_project_
 
 #[test]
 fn updating_tuple_and_removing_entry_preserve_unrelated_jsonc_bytes() {
-    let f = Fixture::new();
-    let paths = f.paths(&f.project);
+    let (f, paths) = project();
     let config = f.project.join("opencode.jsonc");
     let original = concat!("{\r\n",
         "  // retained top comment\r\n",
@@ -106,8 +110,7 @@ fn updating_tuple_and_removing_entry_preserve_unrelated_jsonc_bytes() {
 
 #[test]
 fn preserves_user_array_precedence_and_exact_scoped_identity() {
-    let f = Fixture::new();
-    let paths = f.paths(&f.project);
+    let (f, paths) = project();
     fs::create_dir_all(&f.user).unwrap();
     let jsonc = f.user.join("opencode.jsonc");
     let json = f.user.join("opencode.json");
@@ -134,8 +137,7 @@ fn preserves_user_array_precedence_and_exact_scoped_identity() {
 
 #[test]
 fn stale_plan_does_not_overwrite_same_or_newly_appeared_config() {
-    let f = Fixture::new();
-    let paths = f.paths(&f.project);
+    let (f, paths) = project();
     let config = f.project.join("opencode.jsonc");
     let alternate = f.project.join("opencode.json");
     fs::write(&config, "{\"plugin\":[\"old\"]}").unwrap();
@@ -153,8 +155,7 @@ fn stale_plan_does_not_overwrite_same_or_newly_appeared_config() {
 
 #[test]
 fn unsupported_and_malformed_configs_are_not_treated_as_empty() {
-    let f = Fixture::new();
-    let paths = f.paths(&f.project);
+    let (f, paths) = project();
     let config = f.project.join("opencode.jsonc");
     let install = action(ActionKind::Install, "project", "benign@1.2.3");
     for (text, notice) in [
@@ -170,6 +171,10 @@ fn unsupported_and_malformed_configs_are_not_treated_as_empty() {
         assert!(paths.listing().notices.iter().any(|message| message.contains(notice)), "{text}");
         assert_eq!(fs::read_to_string(&config).unwrap(), text);
     }
+    fs::write(&config, r#"{"plugin":["dupe",["d\u0075pe",{}],"other"]}"#).unwrap();
+    let listing = paths.listing();
+    assert!(listing.notices.iter().any(|message| message.contains("Duplicate plugin declarations")));
+    assert_eq!(listing.rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), ["other"]);
     let mut custom = paths;
     custom.custom = Some("OPENCODE_CONFIG_DIR handoff".into());
     assert_eq!(draft(&custom, &install, None).err().unwrap(), "OPENCODE_CONFIG_DIR handoff");
@@ -250,8 +255,7 @@ fn inherited_project_rows_are_read_only_without_touching_ancestor_config() {
 #[test]
 fn redirected_configs_are_never_written() {
     use std::os::unix::fs::symlink;
-    let f = Fixture::new();
-    let paths = f.paths(&f.project);
+    let (f, paths) = project();
     let external = f.other.join("opencode.jsonc");
     fs::write(&external, "{\"plugin\":[\"other-project\"]}").unwrap();
     symlink(&external, f.project.join("opencode.jsonc")).unwrap();

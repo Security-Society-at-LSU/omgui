@@ -1,11 +1,17 @@
 use super::*;
 
+pub(super) fn write(path: &Path, contents: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, contents).unwrap();
+}
+
+const CODEX_INSTALLED: &str = r#"{"installed":[{"pluginId":"review@team","name":"review","marketplaceName":"team","version":"1.0"}],"available":[]}"#;
+
 #[tokio::test]
 async fn codex_plugins_split_installed_and_available_listings() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("project");
-    std::fs::create_dir(&cwd).unwrap();
-    std::fs::write(cwd.join("installed.json"), br#"{"installed":[{"pluginId":"review@team","name":"review","marketplaceName":"team","version":"1.0"}],"available":[]}"#).unwrap();
+    write(&cwd.join("installed.json"), CODEX_INSTALLED);
     std::fs::write(cwd.join("available.json"), br#"{"installed":[],"available":[{"pluginId":"review@other","name":"review","marketplaceName":"other"}]}"#).unwrap();
     let program = omgui_backend::account_support::fake_program(dir.path(), "codex-list", r#"
 case "$*" in
@@ -26,7 +32,7 @@ esac
 #[tokio::test]
 async fn codex_available_failures_stay_out_of_the_installed_listing() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("fixture.json"), br#"{"installed":[{"pluginId":"review@team","name":"review","marketplaceName":"team","version":"1.0"}],"available":[]}"#).unwrap();
+    write(&dir.path().join("fixture.json"), CODEX_INSTALLED);
     let program = omgui_backend::account_support::fake_program(dir.path(), "codex-available-fails", r#"
 case "$*" in
   'plugin list --json') cat fixture.json ;;
@@ -80,6 +86,7 @@ fn codex_inventory_skips_leading_warning_lines_and_rejects_trailing_junk() {
     .unwrap();
     assert_eq!(listing.rows[0].id, "review@team");
     assert_eq!(codex_json(b"only noise\n").unwrap_err(), "no JSON document");
+    assert_eq!(codex_json(b"warning\r\n{\r\n}\r\n").unwrap(), serde_json::Value::Object(Default::default()));
     assert!(parse_codex(b"{\"installed\":[]}\njunk", false).is_err());
     assert!(parse_codex(b"{\"installed\":[]}\n{\"installed\":[]}", false).is_err());
 }
@@ -88,8 +95,7 @@ fn codex_inventory_skips_leading_warning_lines_and_rejects_trailing_junk() {
 fn installed_codex_bundles_are_found_in_its_cache_and_fill_the_row() {
     let dir = tempfile::tempdir().unwrap();
     let bundle = dir.path().join("plugins/cache/remote/github/0.1.13");
-    std::fs::create_dir_all(bundle.join(".codex-plugin")).unwrap();
-    std::fs::write(bundle.join(".codex-plugin/plugin.json"), r#"{"name":"github","description":"Inspect repositories.","author":{"name":"OpenAI"},"homepage":"https://github.com/","interface":{"category":"Developer Tools"}}"#).unwrap();
+    write(&bundle.join(".codex-plugin/plugin.json"), r#"{"name":"github","description":"Inspect repositories.","author":{"name":"OpenAI"},"homepage":"https://github.com/","interface":{"category":"Developer Tools"}}"#);
     let mut listing = parse_codex(br#"{"installed":[
             {"pluginId":"github@remote","name":"github","marketplaceName":"remote","version":"0.1.13","installed":true,"source":{"source":"remote"}},
             {"pluginId":"gone@remote","name":"gone","marketplaceName":"remote","version":"1.0","installed":true},

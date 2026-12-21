@@ -64,11 +64,11 @@ fn parse(stdout: &str) -> Result<Vec<Plugin>, String> {
 async fn list(program: &Path, cwd: &Path) -> Result<Vec<Plugin>, String> {
     let args = ["plugin".into(), "list".into(), "--json".into()];
     let result = execute_native(program, &args, cwd, LIST_TIMEOUT, true).await;
-    match (result.error, result.timed_out, result.stdout_truncated, result.code) {
+    match (result.error, result.timed_out, result.stdout.truncated, result.code) {
         (Some(error), _, _, _) => Err(format!("Could not run agy: {error}")),
         (_, true, _, _) => Err("Antigravity plugin inventory timed out.".into()),
         (_, _, true, _) => Err("Antigravity plugin inventory exceeded 1 MiB.".into()),
-        (_, _, _, Some(0)) => parse(&result.stdout),
+        (_, _, _, Some(0)) => parse(&result.stdout.text),
         (_, _, _, code) => Err(format!("agy plugin list --json failed (exit {}). {HANDOFF}", code.map_or_else(|| "unknown".into(), |n| n.to_string()))),
     }
 }
@@ -90,7 +90,7 @@ pub(super) fn capabilities(plugin: &Plugin) -> Vec<Capability> {
     let Installed::Yes { enabled } = plugin.installed else { return Vec::new() };
     if !name_ok(&plugin.id) || plugin.local.is_none() { return vec![Capability::Handoff(ActionKind::Remove, HANDOFF.into())] }
     let mut actions = vec![Capability::Native(ActionKind::Remove)];
-    if let Some(enabled) = enabled { actions.push(Capability::Native(if enabled { ActionKind::Disable } else { ActionKind::Enable })); }
+    if enabled.is_some() { actions.push(Capability::Native(super::toggle(enabled))); }
     actions.push(Capability::Unavailable(ActionKind::Update, "agy has no plugin update command. Check the native Marketplace.".into()));
     actions
 }
@@ -98,18 +98,18 @@ pub(super) fn capabilities(plugin: &Plugin) -> Vec<Capability> {
 pub(super) fn preview(action: Action, program: &Path, cwd: &Path) -> Result<Preview, String> {
     if action.scope.as_deref() != Some("user") { return Err("Antigravity plugins apply to your user profile, not one project.".into()) }
     let id = &action.target;
-    let (verb, effect) = match action.kind {
+    let effect = match action.kind {
         ActionKind::Install => {
             let (_, _, catalog) = catalog_id(id).ok_or_else(|| format!("Enter an exact catalog ID: name@{GOOGLE} or name@{PARTNERS}."))?;
-            ("install", format!("Installs {id} from the {catalog} for your Antigravity profile (every project)."))
+            format!("Installs {id} from the {catalog} for your Antigravity profile (every project).")
         }
-        ActionKind::Remove if name_ok(id) => ("uninstall", format!("Uninstalls {id} from your Antigravity profile (every project).")),
-        ActionKind::Enable if name_ok(id) => ("enable", format!("Enables {id} for your Antigravity profile (every project).")),
-        ActionKind::Disable if name_ok(id) => ("disable", format!("Disables {id} for your Antigravity profile without uninstalling it.")),
+        ActionKind::Remove if name_ok(id) => format!("Uninstalls {id} from your Antigravity profile (every project)."),
+        ActionKind::Enable if name_ok(id) => format!("Enables {id} for your Antigravity profile (every project)."),
+        ActionKind::Disable if name_ok(id) => format!("Disables {id} for your Antigravity profile without uninstalling it."),
         _ => return Err(format!("{} cannot be run for this Antigravity plugin. {HANDOFF}", action.kind.label())),
     };
     let warnings = if matches!(action.kind, ActionKind::Install | ActionKind::Enable) { vec![TRUSTED.into(), HANDOFF.into()] } else { Vec::new() };
-    Ok(Preview { args: vec!["plugin".into(), verb.into(), id.clone()], action, program: executable(program)?,
+    Ok(Preview { args: vec!["plugin".into(), super::verb(ID, action.kind).into(), id.clone()], action, program: executable(program)?,
         cwd: cwd.to_owned(), effects: vec![effect], warnings, reload: Some(ACP.into()), expected: None,
         opencode_edit: None })
 }

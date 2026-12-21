@@ -201,12 +201,27 @@ pub struct Outcome {
 }
 
 impl Listing {
+    fn metadata<T: serde::de::DeserializeOwned>(&mut self, path: &Path, label: impl std::fmt::Display) -> Option<T> {
+        read_json(path).unwrap_or_else(|err| {
+            self.notices.push(format!("Could not read {label}: {}", err.message));
+            None
+        })
+    }
+
     fn noticed(message: String) -> Self {
         Self { rows: Vec::new(), notices: vec![message] }
     }
 }
 
 impl Inventory {
+    fn from_installed(installed: Listing) -> Self {
+        let mut available = Listing::default();
+        if !installed.notices.is_empty() {
+            available.notices.push("Install state is incomplete; catalog results may include installed plugins.".into());
+        }
+        Self { installed, available }
+    }
+
     fn unavailable(message: String) -> Self {
         Self { installed: Listing::noticed(message.clone()), available: Listing::noticed(message) }
     }
@@ -436,9 +451,14 @@ async fn codex(program: &Path, cwd: &Path, available: bool) -> Result<Listing, S
 
 fn codex_json(stdout: &[u8]) -> Result<serde_json::Value, String> {
     let text = String::from_utf8_lossy(stdout);
-    let payload = text.lines().skip_while(|line| !line.starts_with('{')).collect::<Vec<_>>().join("\n");
-    if payload.is_empty() { return Err("no JSON document".into()) }
-    serde_json::from_str(&payload).map_err(|err| err.to_string())
+    let start = if text.starts_with('{') { 0 } else { text.find("\n{").ok_or("no JSON document")? + 1 };
+    let payload = &text[start..];
+    let normalized;
+    let json = if payload.contains("\r\n") {
+        normalized = payload.replace("\r\n", "\n");
+        normalized.as_str()
+    } else { payload };
+    serde_json::from_str(json.strip_suffix('\n').unwrap_or(json)).map_err(|err| err.to_string())
 }
 
 fn codex_installed_rows(list: &serde_json::Value) -> Result<&[serde_json::Value], String> {
