@@ -57,12 +57,13 @@ fn steps_without_field_nine_are_not_model_calls() {
 #[test]
 fn the_fixture_reports_exactly_its_two_model_calls() {
     let dir = tempfile::tempdir().unwrap();
-    let conversations = dir.path().join("conversations");
-    std::fs::create_dir_all(&conversations).unwrap();
-    let db = conversations.join(format!("{CONVERSATION}.db"));
+    let db = dir.path().join(format!("{CONVERSATION}.db"));
     std::fs::copy(FIXTURE, &db).unwrap();
     let found = steps(&db, -1).unwrap();
-    let read: Vec<_> = found.iter().map(|step| (step.idx, step.status, step.usage.unwrap().unwrap())).collect();
+    let connection = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let present: usize = connection.query_row("SELECT count(metadata) FROM steps", [], |row| row.get(0)).unwrap();
+    assert_eq!(present, found.len());
+    let read: Vec<_> = found.iter().map(|step| (step.idx, step.status, step.usage.unwrap())).collect();
     assert_eq!(
         read,
         [
@@ -75,23 +76,36 @@ fn the_fixture_reports_exactly_its_two_model_calls() {
     assert_eq!(steps(&db, 1).unwrap().iter().map(|step| step.idx).collect::<Vec<_>>(), [2, 3]);
 }
 
-fn reported(dir: &Path, parent: Option<UsageParent>) -> Recorder {
+pub(crate) fn recorder(dir: &Path, parent: Option<UsageParent>) -> Recorder {
     let conversations = dir.join("conversations");
     std::fs::create_dir_all(&conversations).unwrap();
     std::fs::create_dir_all(dir.join("agent").join("tokenmunchers")).unwrap();
-    std::fs::copy(FIXTURE, conversations.join(format!("{CONVERSATION}.db"))).unwrap();
-    let mut recorder = Recorder::at(conversations, dir.join("usage-cursor.json"), Some(dir.join("agent")), parent);
+    Recorder::at(conversations, dir.join("usage-cursor.json"), Some(dir.join("agent")), parent)
+}
+
+pub(crate) fn create_steps(dir: &Path, id: &str, rows: &str) -> PathBuf {
+    let db = dir.join("conversations").join(format!("{id}.db"));
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    connection.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, metadata BLOB)", []).unwrap();
+    connection.execute(&format!("INSERT INTO steps VALUES {rows}"), []).unwrap();
+    db
+}
+
+fn reported(dir: &Path, parent: Option<UsageParent>) -> Recorder {
+    let mut recorder = recorder(dir, parent);
+    std::fs::copy(FIXTURE, recorder.conversations.join(format!("{CONVERSATION}.db"))).unwrap();
     recorder.set_version(Some("1.5.25"));
     recorder
 }
 
-fn report(recorder: &mut Recorder, model: Option<&str>) {
+fn report(recorder: &mut Recorder, model: Option<&str>) -> Vec<serde_json::Value> {
     recorder.turn_end(Some(CONVERSATION), model);
     recorder.flush();
+    lines(recorder.agent_dir.as_ref().unwrap())
 }
 
-pub(crate) fn lines(dir: &Path) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(dir.join("agent").join("tokenmunchers").join("external-usage.jsonl"))
+pub(crate) fn lines(agent: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(agent.join("tokenmunchers").join("external-usage.jsonl"))
         .unwrap_or_default()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -118,58 +132,42 @@ fn a_delegated_session_reads_its_private_app_data() {
 fn a_turn_reports_each_new_model_call_once() {
     let dir = tempfile::tempdir().unwrap();
     let mut recorder = reported(dir.path(), None);
-    report(&mut recorder, Some("gemini-3.1-pro"));
-    let written = lines(dir.path());
-    assert_eq!(written.len(), 2);
-    assert_eq!(written[0]["id"], format!("{CONVERSATION}:1"));
+    let written = report(&mut recorder, Some("gemini-3.1-pro"));
+    assert_calls(&written, &[(1, 10653, 58, 0), (3, 2977, 28, 8604)]);
     assert_eq!(written[0]["v"], 1);
     assert_eq!(written[0]["source"], "agy");
     assert_eq!(written[0]["provider"], "google-antigravity");
     assert_eq!(written[0]["model"], "gemini-3.1-pro");
-    assert_eq!((&written[0]["input_tokens"], &written[0]["output_tokens"], &written[0]["cache_read_tokens"]), (&json!(10653), &json!(58), &json!(0)));
     assert!(written[0]["ts"].as_i64().is_some_and(|ts| ts > 1_500_000_000_000), "{written:?}");
-    assert_eq!(written[1]["id"], format!("{CONVERSATION}:3"));
-    assert_eq!((&written[1]["input_tokens"], &written[1]["output_tokens"], &written[1]["cache_read_tokens"]), (&json!(2977), &json!(28), &json!(8604)));
     assert!(written.iter().all(|line| line.get("session_id").is_none() && line.get("session_file").is_none()), "a non-delegated session has no parent");
 
-    report(&mut recorder, Some("gemini-3.1-pro"));
-    assert_eq!(lines(dir.path()).len(), 2, "a second turn must not report the same steps again");
+    assert_eq!(report(&mut recorder, Some("gemini-3.1-pro")).len(), 2, "a second turn must not report the same steps again");
 }
 
 #[test]
 fn a_restarted_app_does_not_report_earlier_calls_again() {
     let dir = tempfile::tempdir().unwrap();
     let mut first = reported(dir.path(), None);
-    report(&mut first, Some("gemini-3.1-pro"));
-    assert_eq!(lines(dir.path()).len(), 2);
+    assert_eq!(report(&mut first, Some("gemini-3.1-pro")).len(), 2);
     let cursor: HashMap<String, i64> = serde_json::from_slice(&std::fs::read(dir.path().join("usage-cursor.json")).unwrap()).unwrap();
     assert_eq!(cursor.get(CONVERSATION).copied(), Some(3));
     drop(first);
 
     let mut restarted = reported(dir.path(), None);
-    report(&mut restarted, Some("gemini-3.1-pro"));
-    assert_eq!(lines(dir.path()).len(), 2, "the persisted cursor keeps earlier calls from being reported again");
+    assert_eq!(report(&mut restarted, Some("gemini-3.1-pro")).len(), 2, "the persisted cursor keeps earlier calls from being reported again");
 }
 
 #[test]
 fn an_unfinished_row_is_reported_once_it_finishes() {
     let dir = tempfile::tempdir().unwrap();
-    let mut recorder = reported(dir.path(), None);
-    let db = dir.path().join("conversations").join(format!("{CONVERSATION}.db"));
-    std::fs::remove_file(&db).unwrap();
-    let connection = rusqlite::Connection::open(&db).unwrap();
-    connection.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, metadata BLOB)").unwrap();
-    connection.execute("INSERT INTO steps (idx, status, metadata) VALUES (1, 3, x'4a080805100718034801')", []).unwrap();
-    connection.execute("INSERT INTO steps (idx, status, metadata) VALUES (2, 1, x'4a080805100718034801')", []).unwrap();
-    drop(connection);
-
-    report(&mut recorder, None);
-    assert_eq!(lines(dir.path()).len(), 1, "an unfinished step must not be reported");
+    let mut recorder = recorder(dir.path(), None);
+    recorder.set_version(Some("1.5.25"));
+    let db = create_steps(dir.path(), CONVERSATION, "(1, 3, x'4a080805100718034801'), (2, 1, x'4a080805100718034801')");
+    assert_eq!(report(&mut recorder, None).len(), 1, "an unfinished step must not be reported");
     let connection = rusqlite::Connection::open(&db).unwrap();
     connection.execute("UPDATE steps SET status = 3 WHERE idx = 2", []).unwrap();
     drop(connection);
-    report(&mut recorder, None);
-    let written = lines(dir.path());
+    let written = report(&mut recorder, None);
     assert_eq!(written.iter().map(|line| line["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>(), [format!("{CONVERSATION}:1"), format!("{CONVERSATION}:2")]);
 }
 
@@ -178,8 +176,7 @@ fn a_delegated_session_attributes_its_usage_to_the_parent() {
     let dir = tempfile::tempdir().unwrap();
     let parent = UsageParent { session_id: "omp-session".into(), session_file: Some(PathBuf::from("sessions/omp.jsonl")) };
     let mut recorder = reported(dir.path(), Some(parent));
-    report(&mut recorder, None);
-    let written = lines(dir.path());
+    let written = report(&mut recorder, None);
     assert_eq!(written.len(), 2);
     assert_eq!(written[0]["model"], "antigravity");
     assert_eq!(written[0]["session_id"], "omp-session");
@@ -194,27 +191,28 @@ fn an_unverified_version_reports_nothing() {
                     Some("1.5.24"), Some("1.5.25-beta"), Some("1.5.25+build."), Some("1.5.025"), Some("unknown1.5.25"),
                     Some("not a version"), Some("")] {
         recorder.set_version(version);
-        report(&mut recorder, None);
-        assert!(lines(dir.path()).is_empty(), "{version:?} must report nothing");
+        assert!(report(&mut recorder, None).is_empty(), "{version:?} must report nothing");
     }
 }
 
 #[test]
 fn every_verified_patch_reads_the_fixture_identically() {
-    let calls = |dir: &Path| {
-        lines(dir).into_iter().map(|line| (line["id"].clone(), line["input_tokens"].clone(), line["output_tokens"].clone(), line["cache_read_tokens"].clone())).collect::<Vec<_>>()
-    };
-    let mut expected: Option<Vec<_>> = None;
     for version in ["1.5.25", "1.5.26", "1.5.30", "1.5.99"] {
         let dir = tempfile::tempdir().unwrap();
         let mut recorder = reported(dir.path(), None);
         recorder.set_version(Some(version));
-        report(&mut recorder, Some("gemini-3.1-pro"));
-        assert_eq!(lines(dir.path()).len(), 2, "{version} must report both fixture calls");
-        match &expected {
-            None => expected = Some(calls(dir.path())),
-            Some(expected) => assert_eq!(&calls(dir.path()), expected, "{version} must decode like 1.5.25"),
-        }
+        let calls = report(&mut recorder, Some("gemini-3.1-pro"));
+        assert_calls(&calls, &[(1, 10653, 58, 0), (3, 2977, 28, 8604)]);
+    }
+}
+
+fn assert_calls(written: &[serde_json::Value], expected: &[(usize, u64, u64, u64)]) {
+    assert_eq!(written.len(), expected.len());
+    for (line, &(idx, input, output, cache_read)) in written.iter().zip(expected) {
+        assert_eq!(line["id"], format!("{CONVERSATION}:{idx}"));
+        assert_eq!(line["input_tokens"], input);
+        assert_eq!(line["output_tokens"], output);
+        assert_eq!(line["cache_read_tokens"], cache_read);
     }
 }
 
@@ -230,24 +228,20 @@ fn candidate_161() -> omgui_harness_runtime::qualification::CandidateGuard {
 #[test]
 fn the_1_6_1_fixture_reports_its_model_calls_under_a_candidate_profile() {
     let dir = tempfile::tempdir().unwrap();
-    let conversations = dir.path().join("conversations");
-    std::fs::create_dir_all(&conversations).unwrap();
-    std::fs::create_dir_all(dir.path().join("agent").join("tokenmunchers")).unwrap();
-    std::fs::copy(FIXTURE_161, conversations.join(format!("{CONVERSATION}.db"))).unwrap();
-    let recorder = || Recorder::at(conversations.clone(), dir.path().join("usage-cursor.json"), Some(dir.path().join("agent")), None);
-    let mut unqualified = recorder();
-    unqualified.set_version(Some("1.6.2"));
-    report(&mut unqualified, Some("gemini-helium-high"));
-    assert!(lines(dir.path()).is_empty(), "an unqualified version reports nothing");
+    let run = || {
+        let mut session = recorder(dir.path(), None);
+        session.set_version(Some("1.6.2"));
+        session
+    };
+    let mut unqualified = run();
+    std::fs::copy(FIXTURE_161, unqualified.conversations.join(format!("{CONVERSATION}.db"))).unwrap();
+    assert!(report(&mut unqualified, Some("gemini-helium-high")).is_empty(), "an unqualified version reports nothing");
     drop(unqualified);
 
     let _guard = candidate_161();
-    let mut qualified = recorder();
-    qualified.set_version(Some("1.6.2"));
-    report(&mut qualified, Some("gemini-helium-high"));
-    let written = lines(dir.path());
-    assert_eq!(written.len(), 7);
-    let expected = [
+    let mut qualified = run();
+    let written = report(&mut qualified, Some("gemini-helium-high"));
+    assert_calls(&written, &[
         (1, 11620, 629, 0),
         (3, 2998, 331, 9283),
         (6, 2460, 106, 10232),
@@ -255,56 +249,50 @@ fn the_1_6_1_fixture_reports_its_model_calls_under_a_candidate_profile() {
         (10, 2172, 58, 10780),
         (12, 2156, 88, 10903),
         (14, 2173, 512, 11010),
-    ];
-    for (line, (idx, input, output, cache_read)) in written.iter().zip(expected) {
-        assert_eq!(line["id"], format!("{CONVERSATION}:{idx}"));
-        assert_eq!((line["input_tokens"].as_u64(), line["output_tokens"].as_u64(), line["cache_read_tokens"].as_u64()), (Some(input), Some(output), Some(cache_read)));
-    }
-    report(&mut qualified, Some("gemini-helium-high"));
-    assert_eq!(lines(dir.path()).len(), 7, "a second turn must not report the same steps again");
+    ]);
+    assert_eq!(report(&mut qualified, Some("gemini-helium-high")).len(), 7, "a second turn must not report the same steps again");
 }
 
 #[test]
 fn live_usage_parses_the_1_6_1_response_shape() {
     let fixture = r#"{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t55%\t2026-12-22T13:56:07Z\nGemini Models\tFive Hour Limit Remaining\t100%\t2026-12-19T09:13:46Z\n","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"command":{"name":"usage","data":{"description":"Within each group, models share a weekly limit and a 5-hour limit.","groups":[{"name":"Gemini Models","description":"Models within this group: Gemini Helium, Gemini Hydrogen","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"...","window":"weekly","remaining_fraction":0.5468730330467224,"reset_time":"2026-12-22T13:56:07Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","description":"...","window":"5h","remaining_fraction":1,"reset_time":"2026-12-19T09:13:46Z"}]}]}}}"#;
+    assert_gemini(fixture, [(0.5468730330467224, 1_797_947_767_000), (1.0, 1_797_671_626_000)]);
+}
+
+fn assert_gemini(fixture: &str, expected: [(f64, i64); 2]) {
     let parsed = parse_live(fixture).unwrap();
     assert_eq!(parsed.len(), 2);
-    assert_eq!(parsed[0].label, "Gemini Models · 7d");
-    assert_eq!(parsed[0].window, "7d");
-    assert!((parsed[0].fraction - (1.0 - 0.5468730330467224) as f32).abs() < 1e-6);
-    assert_eq!(parsed[0].resets_at, Some(1_797_947_767_000));
-    assert_eq!(parsed[1].label, "Gemini Models · 5h");
-    assert_eq!(parsed[1].window, "5h");
-    assert_eq!(parsed[1].fraction, 0.0);
-    assert_eq!(parsed[1].resets_at, Some(1_797_671_626_000));
+    for ((limit, window), (remaining, resets_at)) in parsed.iter().zip(["7d", "5h"]).zip(expected) {
+        assert_eq!(limit.label, format!("Gemini Models · {window}"));
+        assert_eq!(limit.window, window);
+        let fraction = (1.0 - remaining) as f32;
+        if fraction == 0.0 {
+            assert_eq!(limit.fraction, fraction);
+        } else {
+            assert!((limit.fraction - fraction).abs() < 1e-6);
+        }
+        assert_eq!(limit.resets_at, Some(resets_at));
+    }
 }
 
 #[test]
 fn a_database_that_isnt_agy_format_reports_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let mut recorder = reported(dir.path(), None);
-    std::fs::write(dir.path().join("conversations").join(format!("{CONVERSATION}.db")), "not a database").unwrap();
-    report(&mut recorder, None);
-    assert!(lines(dir.path()).is_empty());
+    let db = recorder.conversations.join(format!("{CONVERSATION}.db"));
+    std::fs::write(&db, "not a database").unwrap();
+    assert!(report(&mut recorder, None).is_empty());
 
-    let db = dir.path().join("conversations").join(format!("{CONVERSATION}.db"));
     std::fs::remove_file(&db).unwrap();
-    let connection = rusqlite::Connection::open(&db).unwrap();
-    connection.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, metadata BLOB)", []).unwrap();
-    connection.execute("INSERT INTO steps (idx, status, metadata) VALUES (0, 3, x'4a01')", []).unwrap();
-    connection.execute("INSERT INTO steps (idx, status, metadata) VALUES (1, 3, NULL)", []).unwrap();
-    drop(connection);
-    report(&mut recorder, None);
-    assert!(lines(dir.path()).is_empty());
+    create_steps(dir.path(), CONVERSATION, "(0, 3, x'4a01'), (1, 3, NULL)");
+    assert!(report(&mut recorder, None).is_empty());
 
     let connection = rusqlite::Connection::open(&db).unwrap();
     connection.execute("UPDATE steps SET metadata = x'4a021005' WHERE idx = 0", []).unwrap();
     connection.execute("INSERT INTO steps VALUES (2, 3, x'4a01'), (3, 3, x'4a021006')", []).unwrap();
-    report(&mut recorder, None);
-    assert_eq!(lines(dir.path()).len(), 1, "a malformed step blocks later calls");
+    assert_eq!(report(&mut recorder, None).len(), 1, "a malformed step blocks later calls");
     connection.execute("UPDATE steps SET metadata = NULL WHERE idx = 2", []).unwrap();
-    report(&mut recorder, None);
-    let written = lines(dir.path());
+    let written = report(&mut recorder, None);
     assert_eq!(written.iter().map(|call| call["input_tokens"].as_u64().unwrap()).collect::<Vec<_>>(), [5, 6]);
 }
 
@@ -313,7 +301,7 @@ fn a_missing_tokenmunchers_folder_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let mut recorder = reported(dir.path(), None);
     std::fs::remove_dir(dir.path().join("agent").join("tokenmunchers")).unwrap();
-    report(&mut recorder, None);
+    assert!(report(&mut recorder, None).is_empty());
     assert!(!dir.path().join("agent").join("tokenmunchers").exists());
     assert!(recorder.worker.get().is_none(), "no worker is started when there is nowhere to report to");
 }
@@ -323,51 +311,36 @@ fn a_missing_conversation_database_is_skipped() {
     let dir = tempfile::tempdir().unwrap();
     let mut recorder = reported(dir.path(), None);
     std::fs::remove_file(dir.path().join("conversations").join(format!("{CONVERSATION}.db"))).unwrap();
-    report(&mut recorder, None);
-    assert!(lines(dir.path()).is_empty());
+    assert!(report(&mut recorder, None).is_empty());
     recorder.turn_end(None, None);
     recorder.flush();
-    assert!(lines(dir.path()).is_empty());
+    assert!(lines(&dir.path().join("agent")).is_empty());
+}
+
+fn live_payload(groups: serde_json::Value) -> String {
+    json!({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": groups}}}).to_string()
 }
 
 #[test]
 fn live_usage_parses_supplied_fixture_and_clamping() {
     let fixture = r#"{"status":"SUCCESS","response":"tsv text","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Hydrogen","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"...","window":"weekly","remaining_fraction":0.7143301367759705,"reset_time":"2026-12-15T13:56:07Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","description":"...","window":"5h","remaining_fraction":0.9484438896179199,"reset_time":"2026-12-11T05:45:25Z"}]}]}}}"#;
 
-    let parsed = parse_live(fixture).unwrap();
-    assert_eq!(parsed.len(), 2);
-    assert_eq!(parsed[0].label, "Gemini Models · 7d");
-    assert_eq!(parsed[0].window, "7d");
-    assert!((parsed[0].fraction - (1.0 - 0.7143301367759705) as f32).abs() < 1e-6);
-    assert_eq!(parsed[0].resets_at, Some(1_797_342_967_000));
-    assert_eq!(parsed[1].label, "Gemini Models · 5h");
-    assert_eq!(parsed[1].window, "5h");
-    assert!((parsed[1].fraction - (1.0 - 0.9484438896179199) as f32).abs() < 1e-6);
-    assert_eq!(parsed[1].resets_at, Some(1_796_967_925_000));
+    assert_gemini(fixture, [(0.7143301367759705, 1_797_342_967_000), (0.9484438896179199, 1_796_967_925_000)]);
 
-    let clamped = json!({
-        "status": "SUCCESS",
-        "command": {
-            "name": "usage",
-            "data": {
-                "groups": [
-                    {
-                        "buckets": [
-                            {"window": "5h", "remaining_fraction": -0.25, "reset_time": "not-rfc3339"},
-                            {"window": "weekly", "remaining_fraction": 1.5}
-                        ]
-                    },
-                    {
-                        "name": "alice@example.org",
-                        "buckets": [
-                            {"window": "5h", "remaining_fraction": 0.0, "reset_time": "2026-01-02T05:04:05+02:00"}
-                        ]
-                    }
-                ]
-            }
+    let clamped = live_payload(json!([
+        {
+            "buckets": [
+                {"window": "5h", "remaining_fraction": -0.25, "reset_time": "not-rfc3339"},
+                {"window": "weekly", "remaining_fraction": 1.5}
+            ]
+        },
+        {
+            "name": "alice@example.org",
+            "buckets": [
+                {"window": "5h", "remaining_fraction": 0.0, "reset_time": "2026-01-02T05:04:05+02:00"}
+            ]
         }
-    })
-    .to_string();
+    ]));
     assert_eq!(
         parse_live(&clamped).unwrap(),
         vec![
@@ -405,16 +378,10 @@ fn live_usage_rejects_malformed_and_unknown_inputs() {
 #[tokio::test]
 async fn live_usage_async_reader_runs_agy_usage_json_with_bounded_timeout() {
     let dir = tempfile::tempdir().unwrap();
-    let payload = json!({
-        "status": "SUCCESS",
-        "command": {
-            "name": "usage",
-            "data": {
-                "groups": [{"name": "Gemini Models", "buckets": [{"window": "5h", "remaining_fraction": 0.4, "reset_time": "2026-01-02T03:04:05Z"}]}]
-            }
-        }
-    })
-    .to_string();
+    let payload = live_payload(json!([{
+        "name": "Gemini Models",
+        "buckets": [{"window": "5h", "remaining_fraction": 0.4, "reset_time": "2026-01-02T03:04:05Z"}]
+    }]));
     let ok_agy = omgui_backend::account_support::fake_program(
         dir.path(),
         "agy-ok",

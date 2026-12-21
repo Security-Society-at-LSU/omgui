@@ -68,10 +68,7 @@ impl Recorder {
             }
             return;
         }
-        let Some(agent_dir) = &self.agent_dir else { return };
-        if !agent_dir.join("tokenmunchers").is_dir() {
-            return;
-        }
+        let Some(agent_dir) = self.agent_dir.as_ref().filter(|dir| dir.join("tokenmunchers").is_dir()) else { return };
         let db = self.conversations.join(format!("{conversation}.db"));
         if !db.is_file() {
             return;
@@ -140,11 +137,11 @@ impl State {
                 break;
             }
             match step.usage {
-                Some(Err(())) => {
+                Err(()) => {
                     self.warn(conversation, bad_format);
                     break;
                 }
-                Some(Ok(Some(tokens))) if !tokens.empty() => {
+                Ok(Some(tokens)) if !tokens.empty() => {
                     let call = Call {
                         id: format!("{conversation}:{}", step.idx),
                         model,
@@ -181,7 +178,7 @@ impl State {
 struct Step {
     idx: i64,
     status: i64,
-    usage: Option<Result<Option<Tokens>, ()>>,
+    usage: Result<Option<Tokens>, ()>,
 }
 
 fn steps(path: &Path, after: i64) -> rusqlite::Result<Vec<Step>> {
@@ -190,7 +187,7 @@ fn steps(path: &Path, after: i64) -> rusqlite::Result<Vec<Step>> {
     let mut statement = connection.prepare("SELECT idx, status, metadata FROM steps WHERE idx > ?1 ORDER BY idx")?;
     statement.query_map([after], |row| {
         let metadata: Option<&[u8]> = row.get_ref(2)?.as_blob_or_null()?;
-        Ok(Step { idx: row.get(0)?, status: row.get(1)?, usage: metadata.map(parse_usage) })
+        Ok(Step { idx: row.get(0)?, status: row.get(1)?, usage: metadata.map_or(Ok(None), parse_usage) })
     })?.collect()
 }
 
@@ -265,26 +262,25 @@ fn parse_live(json: &str) -> Option<Vec<QuotaLimit>> {
     if root.get("status").is_some_and(|status| status.as_str() != Some("SUCCESS")) {
         return None;
     }
-    let command = root.get("command")?.as_object()?;
+    let command = root.get("command")?;
     if command.get("name").is_some_and(|name| name.as_str() != Some("usage")) {
         return None;
     }
     let groups = command.get("data")?.get("groups")?.as_array()?;
     let mut limits = Vec::new();
     for group in groups {
-        let group = group.as_object()?;
         let buckets = group.get("buckets")?.as_array()?;
         let group_name = group.get("name").and_then(serde_json::Value::as_str).and_then(clean_label);
         for bucket in buckets {
-            let bucket = bucket.as_object()?;
-            let Some(window) = map_window(bucket.get("window")?.as_str()?) else { continue };
+            let window = match bucket.get("window")?.as_str()?.trim() {
+                "5h" => "5h",
+                "weekly" => "7d",
+                _ => continue,
+            };
             let remaining = bucket.get("remaining_fraction")?.as_f64().filter(|v| v.is_finite())?;
             let fraction = (1.0 - remaining).clamp(0.0, 1.0) as f32;
             let resets_at = bucket.get("reset_time").and_then(serde_json::Value::as_str).and_then(|s| omgui_time::parse_iso_ms(s.trim()));
-            let label = match group_name {
-                Some(name) => format!("{name} · {window}"),
-                None => window.to_owned(),
-            };
+            let label = group_name.map_or_else(|| window.to_owned(), |name| format!("{name} · {window}"));
             limits.push(QuotaLimit { label, window, fraction, resets_at });
         }
     }
@@ -294,14 +290,6 @@ fn parse_live(json: &str) -> Option<Vec<QuotaLimit>> {
 fn clean_label(text: &str) -> Option<&str> {
     let trimmed = text.trim();
     (!trimmed.is_empty() && !trimmed.contains('@') && !trimmed.chars().any(char::is_control)).then_some(trimmed)
-}
-
-fn map_window(raw: &str) -> Option<&'static str> {
-    match raw.trim() {
-        "5h" => Some("5h"),
-        "weekly" => Some("7d"),
-        _ => None,
-    }
 }
 
 pub async fn fetch_live(program: &Path) -> Result<Vec<QuotaLimit>, LiveUsageError> {

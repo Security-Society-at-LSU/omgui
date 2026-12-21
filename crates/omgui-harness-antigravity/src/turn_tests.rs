@@ -12,15 +12,8 @@ impl Drop for Session {
 }
 
 fn usage_recorder(temp: &std::path::Path) -> Recorder {
-    let conversations = temp.join("conversations");
-    std::fs::create_dir_all(&conversations).unwrap();
-    let connection = rusqlite::Connection::open(conversations.join("native-1.db")).unwrap();
-    connection
-        .execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, metadata BLOB); INSERT INTO steps (idx, status, metadata) VALUES (0, 3, x'4a080805100718034801')")
-        .unwrap();
-    drop(connection);
-    std::fs::create_dir_all(temp.join("agent").join("tokenmunchers")).unwrap();
-    let mut recorder = Recorder::at(conversations, temp.join("usage-cursor.json"), Some(temp.join("agent")), None);
+    let mut recorder = usage::tests::recorder(temp, None);
+    usage::tests::create_steps(temp, "native-1", "(0, 3, x'4a080805100718034801')");
     recorder.set_version(Some("1.5.25"));
     recorder
 }
@@ -39,7 +32,7 @@ fn report_turn(stop_reason: &str) -> Json {
     mapper.response(&w, "p1", Ok(&json!({ "stopReason": stop_reason }))).unwrap();
     drop(mapper);
 
-    let mut written = usage::tests::lines(temp.path());
+    let mut written = usage::tests::lines(&temp.path().join("agent"));
     assert_eq!(written.len(), 1, "a {stop_reason} turn's finished model call should be charged");
     assert_eq!(written[0]["id"], "native-1:0");
     written.pop().unwrap()
