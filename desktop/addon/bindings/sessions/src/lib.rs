@@ -204,7 +204,7 @@ mod startup_tests {
 mod fixtures {
     use super::*;
     use omgui_core::DomEdit;
-    use omgui_core_api::{ElementKind, NodeId, TurnStatus, Value, writer::DomWriter};
+    use omgui_core_api::{ElementKind, NodeId, Role, TurnStatus, Value, writer::DomWriter};
 
     pub fn session(writer: &DomWriter<'_>, id: &str, harness: &str, origin: &str) -> NodeId {
         writer.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
@@ -216,6 +216,15 @@ mod fixtures {
         let root = session(writer, id, harness, origin);
         let turn = writer.insert(root, ElementKind::Turn, [(attr::STATUS, status)], "").unwrap();
         (root, turn)
+    }
+
+    pub fn message(w: DomWriter<'_>, parent: NodeId, role: Role, text: impl Into<String>) -> NodeId {
+        w.insert(parent, ElementKind::Message, [(attr::ROLE, role)], text).unwrap()
+    }
+
+    pub fn call(w: DomWriter<'_>, turn: NodeId, tool: &str, attrs: impl IntoIterator<Item = (&'static str, Value)>) -> NodeId {
+        let fields = std::iter::once((attr::TOOL, tool.into())).chain(attrs);
+        w.insert(turn, ElementKind::Call, fields, "").unwrap()
     }
 
     pub fn node(id: u64, parent: u64, kind: ElementKind, children: &[u64], attrs: &[(&str, Value)]) -> Node {

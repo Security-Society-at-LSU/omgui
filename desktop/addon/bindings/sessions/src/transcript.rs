@@ -746,6 +746,7 @@ mod tests {
     use omgui_core_api::writer::DomWriter;
     use omgui_core::MemorySink;
     use omgui_core_api::{Draft, Value as Attr};
+    use crate::fixtures::{call, message as chat};
     use omgui_harness::testing::Transcript;
     use serde_json::json;
 
@@ -767,7 +768,7 @@ mod tests {
         let w = DomWriter::new(&sink).at(1);
         let text = "[pool Team → Team-1]\n\n[Team#1] Inspect the project";
         let irc = w.insert(root, ElementKind::Message, [(attr::ROLE, "system"), (attr::BY, "irc")], text).unwrap();
-        let notice = w.insert(root, ElementKind::Message, [(attr::ROLE, Role::System)], text).unwrap();
+        let notice = chat(w, root, Role::System, text);
         let pings = "Jam board pings:\n- #main p1 @worker mentioned you: Build finished";
         let jam = w.insert(root, ElementKind::Message, [(attr::ROLE, "user"), (attr::BY, "jam")], pings).unwrap();
         let delegate = w.insert(root, ElementKind::Message, [(attr::ROLE, "user"), (attr::BY, "delegate")], "Child finished").unwrap();
@@ -784,10 +785,10 @@ mod tests {
         let (sink, root) = session_fixture("omp");
         let at = |ts| DomWriter::new(&sink).at(ts);
         let turn = at(2).insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "").unwrap();
-        let start = at(3).insert(turn, ElementKind::Message, [(attr::ROLE, Role::Assistant)], "Starting workers").unwrap();
+        let start = chat(at(3), turn, Role::Assistant, "Starting workers");
         let worker = at(4).insert(root, ElementKind::Job, [(attr::KIND, Attr::from("subagent")), (attr::TITLE, "worker".into()), (attr::STATUS, JobStatus::Running.into())], "").unwrap();
-        let question = at(5).insert(turn, ElementKind::Message, [(attr::ROLE, Role::User)], "Are you there?").unwrap();
-        let reply = at(6).insert(turn, ElementKind::Message, [(attr::ROLE, Role::Assistant)], "Yes").unwrap();
+        let question = chat(at(5), turn, Role::User, "Are you there?");
+        let reply = chat(at(6), turn, Role::Assistant, "Yes");
         let ids: Vec<_> = sink.with_dom(project)["messages"].as_array().unwrap().iter().map(|row| row["id"].clone()).collect();
         assert_eq!(ids, [start, worker, question, reply].map(|id| json!(id.to_string())));
         let preview = sink.with_dom(preview);
@@ -799,7 +800,7 @@ mod tests {
         for harness in ["omp", "omp2"] {
             let (sink, root, turn) = turn_fixture(harness, TurnStatus::Done);
             let w = DomWriter::new(&sink).at(1);
-            w.insert(turn, ElementKind::Call, [(attr::TOOL, "bash"), (attr::CALL_ID, "cmd")], "").unwrap();
+            call(w, turn, "bash", [(attr::CALL_ID, "cmd".into())]);
             let job = |parent| w.insert(parent, ElementKind::Job, [(attr::KIND, "shell"), (attr::ID, "cmd")], "out").unwrap();
             let first = job(turn);
             let next = job(w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Done)], "").unwrap());
@@ -827,11 +828,12 @@ mod tests {
     fn activity_chat_anchor_names_each_recorded_compaction_summary() {
         let (sink, root) = session_fixture("omp");
         let w = DomWriter::new(&sink).at(1);
-        let first = w.insert(root, ElementKind::Compaction, std::iter::empty::<(&str, Attr)>(), "First summary").unwrap();
+        let compact = |text: &str| w.insert(root, ElementKind::Compaction, std::iter::empty::<(&str, Attr)>(), text).unwrap();
+        let first = compact("First summary");
         let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Done)], "").unwrap();
-        let message = w.insert(turn, ElementKind::Message, [(attr::ROLE, Role::User)], "Continue").unwrap();
-        w.insert(root, ElementKind::Compaction, std::iter::empty::<(&str, Attr)>(), " ").unwrap();
-        let second = w.insert(root, ElementKind::Compaction, std::iter::empty::<(&str, Attr)>(), "Second summary").unwrap();
+        let message = chat(w, turn, Role::User, "Continue");
+        compact(" ");
+        let second = compact("Second summary");
         assert_eq!(sink.with_dom(project)["messages"], json!([
             {"id": message.to_string(), "role": "user", "text": "Continue"},
         ]));
@@ -844,7 +846,7 @@ mod tests {
     }
 
     fn failed_inspection(w: DomWriter<'_>, turn: NodeId) -> NodeId {
-        let call = w.insert(turn, ElementKind::Call, [(attr::TOOL, "bash"), (attr::STATUS, "error")], "").unwrap();
+        let call = call(w, turn, "bash", [(attr::STATUS, "error".into())]);
         w.insert(call, ElementKind::Input, [(attr::FORMAT, "text")], "inspect").unwrap();
         w.insert(call, ElementKind::Result, [(attr::IS_ERROR, true)], "permission denied").unwrap();
         call
@@ -854,7 +856,7 @@ mod tests {
     fn projects_journal_order_and_in_place_stream_updates() {
         let (sink, root, turn) = turn_fixture("omp", TurnStatus::Running);
         let w = DomWriter::new(&sink).at(1);
-        let user = w.insert(turn, ElementKind::Message, [(attr::ROLE, Role::User)], "Check the result").unwrap();
+        let user = chat(w, turn, Role::User, "Check the result");
         let thought = w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant"), (attr::KIND, "thinking")], "I should inspect it.").unwrap();
         let call = failed_inspection(w, turn);
         w.insert(turn, ElementKind::Job, [(attr::KIND, Attr::from("shell")), (attr::CALL, call.into())], "permission denied").unwrap();
@@ -896,11 +898,11 @@ mod tests {
     fn activity_summary_uses_journal_status_and_timing_not_payload_text() {
         let (sink, _, turn) = turn_fixture("omp", TurnStatus::Running);
         let w = DomWriter::new(&sink).at(1);
-        let read = w.insert(turn, ElementKind::Call, [(attr::TOOL, "read")], "").unwrap();
+        let read = call(w, turn, "read", []);
         w.set(read, attr::STARTED, 20i64).unwrap();
         w.set(read, attr::STATUS, CallStatus::Running).unwrap();
         w.insert(read, ElementKind::Result, [(attr::IS_ERROR, false)], "Error:\n[interrupted]").unwrap();
-        let command = w.insert(turn, ElementKind::Call, [(attr::TOOL, "bash")], "").unwrap();
+        let command = call(w, turn, "bash", []);
         w.insert(command, ElementKind::Input, [(attr::FORMAT, "json")], r#"{"cmd":"wc -l orchard.txt\npwd"}"#).unwrap();
         w.insert(command, ElementKind::Result, [(attr::IS_ERROR, true)], "").unwrap();
         let live = sink.with_dom(project);
@@ -920,7 +922,7 @@ mod tests {
     fn omp_task_batch_labels_the_call_and_keeps_same_type_jobs_separate() {
         let (sink, _, turn) = turn_fixture("omp", TurnStatus::Done);
         let w = DomWriter::new(&sink).at(1);
-        let call = w.insert(turn, ElementKind::Call, [(attr::TOOL, Attr::from("task")), (attr::STATUS, CallStatus::Done.into())], "").unwrap();
+        let call = call(w, turn, "task", [(attr::STATUS, CallStatus::Done.into())]);
         let input = r#"{"agent":"builder","tasks":[{"id":"build-a","task":"Build A"},{"id":"build-b","task":"Build B"}]}"#;
         w.insert(call, ElementKind::Input, [(attr::FORMAT, "json")], input).unwrap();
         w.insert(call, ElementKind::Result, [(attr::IS_ERROR, false)], "Batch finished.").unwrap();
@@ -1038,6 +1040,11 @@ mod tests {
         assert_eq!(sink.with_dom(|dom| project_commands(dom, Some("claude"))), None, "a protocol without ACP advertisements reads nothing");
     }
 
+    fn preview_frames() -> impl FnMut(i64, Value) -> Value {
+        let (sink, mut mapper) = omp_preview_fixture();
+        move |at, value| omp_frame(&sink, &mut mapper, at, value)
+    }
+
     fn start_bash(id: &str, command: &str) -> Value {
         json!({"type":"tool_execution_start","toolCallId":id,"toolName":"bash","args":{"command":command}})
     }
@@ -1081,8 +1088,7 @@ mod tests {
 
     #[test]
     fn omp_live_preview_streams_command_snapshots_on_the_call_and_settles_with_real_duration() {
-        let (sink, mut mapper) = omp_preview_fixture();
-        let mut frame = |at, value| omp_frame(&sink, &mut mapper, at, value);
+        let mut frame = preview_frames();
         let pending = frame(10, pending_tool(0, "cmd", "bash"));
         let id = &pending["messages"][0]["id"];
         let started = frame(250, start_bash("cmd", "printf 'one\\ntwo\\n'"));
@@ -1172,9 +1178,7 @@ mod tests {
         let (sink, _, turn) = turn_fixture("omp", TurnStatus::Running);
         let w = DomWriter::new(&sink).at(1);
         let make_call = || {
-            let call = w.insert(turn, ElementKind::Call, [
-                (attr::TOOL, Attr::from("bash")), (attr::STATUS, CallStatus::Running.into()), (attr::STARTED, 20i64.into()),
-            ], "").unwrap();
+            let call = call(w, turn, "bash", [(attr::STATUS, CallStatus::Running.into()), (attr::STARTED, 20i64.into())]);
             w.insert(call, ElementKind::Input, [(attr::FORMAT, "text")], "cat notes.txt").unwrap();
             call
         };
@@ -1228,9 +1232,7 @@ mod tests {
     fn omp2_cancelled_command_without_start_time_keeps_recorded_output() {
         let (sink, _, turn) = turn_fixture("omp2", TurnStatus::Cancelled);
         let w = DomWriter::new(&sink).at(1);
-        let call = w.insert(turn, ElementKind::Call, [
-            (attr::TOOL, Attr::from("bash")), (attr::STATUS, CallStatus::Cancelled.into()),
-        ], "").unwrap();
+        let call = call(w, turn, "bash", [(attr::STATUS, CallStatus::Cancelled.into())]);
         w.insert(call, ElementKind::Input, [(attr::FORMAT, "text")], "printf ok").unwrap();
         w.insert(call, ElementKind::Result, [(attr::IS_ERROR, false)], "ok").unwrap();
         assert_eq!(sink.with_dom(project)["messages"][0]["activity"], json!({
@@ -1258,8 +1260,7 @@ mod tests {
 
     #[test]
     fn omp_live_preview_decodes_incomplete_write_arguments_without_starting_the_clock() {
-        let (sink, mut mapper) = omp_preview_fixture();
-        let mut frame = |at, value| omp_frame(&sink, &mut mapper, at, value);
+        let mut frame = preview_frames();
         frame(10, tool_block(0, "toolcall_start", json!({
             "partial":{"content":[{"id":"write","name":"write","arguments":{},"type":"toolCall"}]}
         })));
@@ -1288,8 +1289,7 @@ mod tests {
 
     #[test]
     fn omp_live_preview_shows_edit_diff_frames_and_stops_abandoned_pending_calls() {
-        let (sink, mut mapper) = omp_preview_fixture();
-        let mut frame = |at, value| omp_frame(&sink, &mut mapper, at, value);
+        let mut frame = preview_frames();
         frame(10, tool_block(0, "toolcall_start", json!({
             "block":{"id":"edit","name":"edit","arguments":{},"type":"toolCall","customWireName":"apply_patch"}
         })));
@@ -1363,24 +1363,28 @@ mod tests {
         assert_eq!(view["messages"], json!([]));
     }
 
+    fn retry(w: DomWriter<'_>, parent: NodeId, text: &str) -> NodeId {
+        w.insert(parent, ElementKind::Message, [
+            (attr::ROLE, Attr::from(Role::System)), (attr::BY, "retry".into()), (attr::STATUS, MessageStatus::Streaming.into()),
+        ], text).unwrap()
+    }
+
     #[test]
     fn composer_activity_tracks_active_turn_signals_without_reusing_history() {
         let (sink, root, turn) = turn_fixture("omp", TurnStatus::Running);
         let w = DomWriter::new(&sink).at(1);
-        w.insert(turn, ElementKind::Message, [(attr::ROLE, Role::Assistant)], "Retrying in 5s").unwrap();
+        chat(w, turn, Role::Assistant, "Retrying in 5s");
         let thought = w.insert(turn, ElementKind::Message, [
             (attr::ROLE, Attr::from(Role::Assistant)), (attr::KIND, "thinking".into()), (attr::STATUS, MessageStatus::Streaming.into()),
         ], "").unwrap();
-        w.insert(turn, ElementKind::Call, [(attr::TOOL, "bash"), (attr::STATUS, "pending")], "").unwrap();
+        call(w, turn, "bash", [(attr::STATUS, "pending".into())]);
         let activity = || sink.with_dom(project)["composerActivity"].clone();
         assert_eq!(activity(), json!({"kind":"thinking"}));
 
-        let tool = w.insert(turn, ElementKind::Call, [(attr::TOOL, "read"), (attr::STATUS, "running")], "").unwrap();
+        let tool = call(w, turn, "read", [(attr::STATUS, "running".into())]);
         assert_eq!(activity(), json!({"kind":"tool", "detail":"read"}));
 
-        let retry = w.insert(turn, ElementKind::Message, [
-            (attr::ROLE, Attr::from(Role::System)), (attr::BY, "retry".into()), (attr::STATUS, MessageStatus::Streaming.into()),
-        ], "Retrying (2/3) in 1s: HTTP 503").unwrap();
+        let retry = retry(w, turn, "Retrying (2/3) in 1s: HTTP 503");
         assert_eq!(activity(), json!({"kind":"retry","detail":"(2/3) in 1s: HTTP 503"}));
         w.set(retry, attr::STATUS, MessageStatus::Done).unwrap();
         assert_eq!(activity(), json!({"kind":"tool", "detail":"read"}));
@@ -1402,9 +1406,7 @@ mod tests {
     fn root_retry_is_visible_until_the_harness_settles_it() {
         let (sink, root) = session_fixture("omp");
         let w = DomWriter::new(&sink).at(1);
-        let retry = w.insert(root, ElementKind::Message, [
-            (attr::ROLE, Attr::from(Role::System)), (attr::BY, "retry".into()), (attr::STATUS, MessageStatus::Streaming.into()),
-        ], "Retrying (1/3) in 1s: Unavailable").unwrap();
+        let retry = retry(w, root, "Retrying (1/3) in 1s: Unavailable");
         let view = sink.with_dom(project);
         assert_eq!(view["working"], true);
         assert_eq!(view["composerActivity"], json!({"kind":"retry","detail":"(1/3) in 1s: Unavailable"}));
@@ -1424,7 +1426,7 @@ mod tests {
             ..Default::default()
         };
         let user = w.commit(legacy.journal_message(turn, [(attr::ROLE, Role::User)]).unwrap()).unwrap();
-        let literal = w.insert(turn, ElementKind::Message, [(attr::ROLE, Role::User)], "Type [Image #8] literally").unwrap();
+        let literal = chat(w, turn, Role::User, "Type [Image #8] literally");
         let imported = w.insert(turn, ElementKind::Message, [
             (attr::ROLE, Attr::from(Role::User.as_str())),
             (omgui_core_api::schema::native_attr::OMP_ENTRY,
@@ -1507,9 +1509,9 @@ mod tests {
     fn preview_carries_only_the_tail_of_a_journal() {
         let (sink, _, turn) = turn_fixture("omp", TurnStatus::Running);
         let w = DomWriter::new(&sink).at(1);
-        let user = w.insert(turn, ElementKind::Message, [(attr::ROLE, Role::User)], "earlier line\n".repeat(200)).unwrap();
+        let user = chat(w, turn, Role::User, "earlier line\n".repeat(200));
         let call = failed_inspection(w, turn);
-        let answer = w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant")], "It failed.\r\nRetrying\n").unwrap();
+        let answer = chat(w, turn, Role::Assistant, "It failed.\r\nRetrying\n");
         let (full, preview) = sink.with_dom(|dom| (project(dom), preview(dom)));
         assert_eq!(preview, tail(full["messages"].clone()));
         assert_eq!(preview, json!([

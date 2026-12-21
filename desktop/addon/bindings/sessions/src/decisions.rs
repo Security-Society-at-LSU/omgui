@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use napi::bindgen_prelude::{Either, Null};
@@ -14,7 +13,7 @@ use omgui_core_api::{DecisionKind, answer as value};
 use omgui_session::decision::form::{FieldType, Form};
 use omgui_session::decision::{APPROVALS, Choice, Decision, PLANS};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 struct Pending<'a> {
     node: &'a Node,
@@ -53,16 +52,13 @@ impl<'a> Pending<'a> {
         })
     }
 
-    fn approval_body(&self, dom: &Dom) -> Cow<'_, str> {
-        let mut body = Cow::Borrowed(self.decision.body.as_str());
+    fn add_approval_details(&mut self, dom: &Dom) {
+        let body = &mut self.decision.body;
         let mut append = |label: &str, detail: Option<&str>| {
             if let Some(detail) = detail.filter(|s| !s.trim().is_empty() && !body.contains(*s)) {
-                let text = body.to_mut();
-                if !text.is_empty() {
-                    text.push_str("\n\n");
-                }
-                text.push_str(label);
-                text.push_str(detail);
+                if !body.is_empty() { body.push_str("\n\n"); }
+                body.push_str(label);
+                body.push_str(detail);
             }
         };
         append("Tool: ", self.decision.tool.as_deref());
@@ -80,43 +76,40 @@ impl<'a> Pending<'a> {
             }
         }
         append("Allow for this session would grant:\n", self.node.str_attr("x-claude-session-permissions"));
-        body
     }
 
-    fn project(self, dom: &Dom) -> Value {
+    fn project(mut self, dom: &Dom) -> Value {
+        if self.decision.kind == DecisionKind::Approval { self.add_approval_details(dom); }
         let d = &self.decision;
-        let (kind, title) = match d.kind {
-            DecisionKind::Approval => ("approval", d.tool.as_deref().unwrap_or("Approval required")),
-            DecisionKind::Question => ("question", "Question"),
-            DecisionKind::Plan if self.is_editor() => ("editor", "Edit text"),
-            DecisionKind::Plan => ("plan", "Review plan"),
-            DecisionKind::Form => ("form", "Form"),
-            kind => (kind.into(), "Decision"),
-        };
         let option = |value: &str, label: &str| json!({ "value": value, "label": label });
         let options: Vec<_> = if d.kind == DecisionKind::Question {
             d.options.iter().map(|o| option(o, o)).collect()
         } else {
             self.choices().map(|(v, label, _)| option(v, label)).collect()
         };
-        let body = if d.kind == DecisionKind::Approval {
-            self.approval_body(dom)
-        } else {
-            Cow::Borrowed(d.body.as_str())
+        let editor = self.is_editor();
+        let d = self.decision;
+        let (kind, title) = match d.kind {
+            DecisionKind::Approval => ("approval", d.tool.as_deref().unwrap_or("Approval required")),
+            DecisionKind::Question => ("question", "Question"),
+            DecisionKind::Plan if editor => ("editor", "Edit text"),
+            DecisionKind::Plan => ("plan", "Review plan"),
+            DecisionKind::Form => ("form", "Form"),
+            kind => (kind.into(), "Decision"),
         };
-        json!({
-            "id": d.id.to_string(),
-            "kind": kind,
-            "title": d.title.as_deref().unwrap_or(title),
-            "body": body,
-            "options": options,
-            "multi": d.kind == DecisionKind::Question && d.multi,
-            "fields": d.fields,
-            "target": d.target,
-            "sessionScope": d.session_scope,
-            "status": d.status,
-            "reason": d.reason,
-        })
+        Value::Object(Map::from_iter([
+            ("id".into(), d.id.to_string().into()),
+            ("kind".into(), kind.into()),
+            ("title".into(), d.title.unwrap_or_else(|| title.to_owned()).into()),
+            ("body".into(), d.body.into()),
+            ("options".into(), Value::Array(options)),
+            ("multi".into(), (d.kind == DecisionKind::Question && d.multi).into()),
+            ("fields".into(), d.fields.into()),
+            ("target".into(), d.target.into()),
+            ("sessionScope".into(), d.session_scope.into()),
+            ("status".into(), d.status.as_str().into()),
+            ("reason".into(), d.reason.into()),
+        ]))
     }
 
     fn validate(&self, mut values: Vec<String>, reason: String) -> Result<Answer> {
@@ -142,11 +135,8 @@ impl<'a> Pending<'a> {
                 }
             }
             DecisionKind::Form => match values.as_mut_slice() {
-                [] => {
-                    if d.harness.as_deref() == Some("codex") {
-                        values.push(value::DENY.into());
-                    }
-                }
+                [] if d.harness.as_deref() == Some("codex") => values.push(value::DENY.into()),
+                [] => {}
                 [submission] => *submission = validate_form(d.fields.as_deref(), submission)?,
                 _ => return Err(invalid("Submit one JSON object for the form")),
             },

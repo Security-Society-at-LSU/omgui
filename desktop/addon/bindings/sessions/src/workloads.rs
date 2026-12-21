@@ -18,7 +18,7 @@ use omgui_workload::{
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 
 use crate::Lease;
-use omgui_napi::{blocking, Operation, invalid, operation_error};
+use omgui_napi::{blocking, fail_if, Operation, invalid, operation_error};
 
 const MAX_STOP_TICKETS: usize = 32;
 const MAX_TITLE_CHARS: usize = 60;
@@ -230,19 +230,14 @@ fn serialize_admission<S: Serializer>(status: &Option<LaunchAdmissionStatus>, se
 fn serialize_pressure<S: Serializer>(pressure: &PressureStatus, serializer: S) -> std::result::Result<S::Ok, S::Error> {
     let finite = |value: Option<f64>| value.filter(|number| number.is_finite());
     let available = pressure.available || pressure.state != PressureState::Normal;
-    let psi = |readings: &omgui_workload::PressureReadings| {
-        (finite(readings.memory_some_avg10_pct), finite(readings.memory_full_avg10_pct))
-    };
-    let (some, full) = psi(&pressure.signals.cgroup);
-    let (psi_scope, some, full) = match pressure.signals.cgroup_scope {
-        Some(scope) if some.is_some() || full.is_some() => (Some(scope), some, full),
-        _ => {
-            let (some, full) = psi(&pressure.signals.host);
-            let scope = (some.is_some() || full.is_some()).then_some(PressureScope::Host);
-            (scope, some, full)
-        }
-    };
     let cgroup = &pressure.signals.cgroup;
+    let psi = |scope, readings: &omgui_workload::PressureReadings| {
+        let some = finite(readings.memory_some_avg10_pct);
+        let full = finite(readings.memory_full_avg10_pct);
+        (some.is_some() || full.is_some()).then_some((Some(scope), some, full))
+    };
+    let (psi_scope, some, full) = pressure.signals.cgroup_scope.and_then(|scope| psi(scope, cgroup))
+        .or_else(|| psi(PressureScope::Host, &pressure.signals.host)).unwrap_or_default();
     let mut out = serializer.serialize_struct("ExportPressure", 18)?;
     out.serialize_field("available", &available)?;
     out.serialize_field("state", &pressure.state)?;
@@ -310,7 +305,7 @@ fn build_report<'a>(
 }
 
 fn active_group_from_snapshot(snapshot: &Snapshot, id: u64) -> Result<&Group> {
-    omgui_napi::fail_if(!matches!(snapshot.protection, Protection::Active(_)), "Local process protection is not active")?;
+    fail_if(!matches!(snapshot.protection, Protection::Active(_)), "Local process protection is not active")?;
     snapshot
         .groups
         .iter()
@@ -352,23 +347,17 @@ pub(crate) async fn process_manager_interrupt(data_dir: String, group_id: String
     let (session_id, binding) = blocking(move || {
         let snapshot = omgui_workload::snapshot();
         let group = active_group_from_snapshot(&snapshot, id)?;
-        omgui_napi::fail_if(group.paused, "Cannot interrupt a paused workload")?;
+        fail_if(group.paused, "Cannot interrupt a paused workload")?;
         let Owner::Session(session_id) = &group.owner else {
             return Err(Error::from_reason(
                 "Interrupt is only supported for active local sessions",
             ));
         };
         let mut live = snapshot.groups.iter().filter(|other| other.usage.tasks > 0 && other.owner == group.owner);
-        if live.nth(1).is_some() {
-            return Err(Error::from_reason(
-                "Multiple workload groups share this session; interrupt it from chat or stop a specific group",
-            ));
-        }
-        if let Ok(Ok(Some(_))) = crate::with_session_dom(running_app.library(), session_id, recovery_block) {
-            return Err(Error::from_reason(
-                "Resolve the pending recovery on this session before interrupting",
-            ));
-        }
+        fail_if(live.nth(1).is_some(),
+            "Multiple workload groups share this session; interrupt it from chat or stop a specific group")?;
+        fail_if(matches!(crate::with_session_dom(running_app.library(), session_id, recovery_block), Ok(Ok(Some(_)))),
+            "Resolve the pending recovery on this session before interrupting")?;
         let binding = running_app.binding(session_id).ok_or_else(|| crate::not_running(session_id))?;
         Ok((session_id.clone(), binding))
     })
@@ -380,37 +369,50 @@ pub(crate) async fn process_manager_interrupt(data_dir: String, group_id: String
 
 #[napi]
 pub(crate) async fn process_manager_pause(data_dir: String, group_id: String) -> Result<()> {
-    control_terminal_group(data_dir, group_id, Control::Pause).await
+    control_group(data_dir, group_id, Command::Pause).await
 }
 
 #[napi]
 pub(crate) async fn process_manager_resume(data_dir: String, group_id: String) -> Result<()> {
-    control_terminal_group(data_dir, group_id, Control::Resume).await
+    control_group(data_dir, group_id, Command::Resume).await
 }
 
-async fn control_terminal_group(data_dir: String, group_id: String, action: Control) -> Result<()> {
+enum Command {
+    Pause,
+    Resume,
+    Stop(String),
+}
+
+async fn control_group(data_dir: String, group_id: String, command: Command) -> Result<()> {
     let id = parse_group_id(&group_id)?;
-    let lease = Lease::acquire(data_dir).await?;
+    if let Command::Stop(ticket) = &command { validate_stop_ticket(ticket)?; }
+    let workspace = Lease::acquire(data_dir).await?;
     blocking(move || {
-        let _lease = lease;
+        let lease = workspace;
+        let expected = match &command {
+            Command::Stop(ticket) => Some(lease.resources.stop_tickets.locked().remove(&id)
+                .filter(|item| item.token == *ticket && item.issued.elapsed() < STOP_TICKET_TTL)
+                .ok_or_else(|| Error::from_reason("The force stop confirmation expired. Choose Force Stop again."))?),
+            _ => None,
+        };
         let snapshot = omgui_workload::snapshot();
         let group = active_group_from_snapshot(&snapshot, id)?;
-        if !matches!(group.owner, Owner::Terminal { .. }) {
-            return Err(Error::from_reason(
-                "Only local terminals can be paused or resumed",
-            ));
-        }
-        let verb = match action {
-            Control::Pause if group.paused => return Err(Error::from_reason("This terminal is already paused")),
-            Control::Resume if !group.paused => return Err(Error::from_reason("This terminal is not paused")),
-            Control::Pause => "Pause",
-            Control::Resume => "Resume",
-            Control::Kill => unreachable!(),
+        let (action, verb) = if let Some(ticket) = expected {
+            fail_if(group.owner != ticket.owner, "This workload was replaced. Refresh before stopping it.")?;
+            (Control::Kill, "Force stop")
+        } else {
+            fail_if(!matches!(group.owner, Owner::Terminal { .. }), "Only local terminals can be paused or resumed")?;
+            if matches!(command, Command::Pause) {
+                fail_if(group.paused, "This terminal is already paused")?;
+                (Control::Pause, "Pause")
+            } else {
+                fail_if(!group.paused, "This terminal is not paused")?;
+                (Control::Resume, "Resume")
+            }
         };
         omgui_workload::control(id, action)
             .map_err(|error| operation_error(&format!("{verb} workload (group #{id})"), error))
-    })
-    .await
+    }).await
 }
 
 #[napi]
@@ -463,26 +465,7 @@ pub(crate) async fn process_manager_confirm_stop(
     group_id: String,
     ticket: String,
 ) -> Result<()> {
-    let id = parse_group_id(&group_id)?;
-    validate_stop_ticket(&ticket)?;
-    let workspace = Lease::acquire(data_dir).await?;
-    blocking(move || {
-        let lease = workspace;
-        let expected = lease.resources.stop_tickets.locked().remove(&id)
-            .filter(|item| item.token == ticket && item.issued.elapsed() < STOP_TICKET_TTL)
-            .ok_or_else(|| Error::from_reason("The force stop confirmation expired. Choose Force Stop again."))?;
-
-        let snapshot = omgui_workload::snapshot();
-        let group = active_group_from_snapshot(&snapshot, id)?;
-        if group.owner != expected.owner {
-            return Err(Error::from_reason(
-                "This workload was replaced. Refresh before stopping it.",
-            ));
-        }
-        omgui_workload::control(id, Control::Kill)
-            .map_err(|error| operation_error(&format!("Force stop workload (group #{id})"), error))
-    })
-    .await
+    control_group(data_dir, group_id, Command::Stop(ticket)).await
 }
 
 #[cfg(test)]
@@ -571,6 +554,12 @@ mod tests {
         assert_eq!(fallback["psiScope"], "host");
         assert_eq!(fallback["memorySomeAvg10Pct"], 1.5);
         assert_eq!(fallback["memoryFullAvg10Pct"], 0.25);
+        status.signals.host.memory_some_avg10_pct = Some(f64::NAN);
+        status.signals.host.memory_full_avg10_pct = None;
+        let missing = serialize_pressure(&status, serde_json::value::Serializer).unwrap();
+        for field in ["psiScope", "memorySomeAvg10Pct", "memoryFullAvg10Pct"] {
+            assert_eq!(missing.get(field), Some(&serde_json::Value::Null));
+        }
     }
 
     #[test]
@@ -595,6 +584,7 @@ mod tests {
                 process_manager_pause(dir.into(), "01".into()).await.unwrap_err(),
                 process_manager_resume(dir.into(), "0".into()).await.unwrap_err(),
                 process_manager_request_stop(dir.into(), "18446744073709551616".into()).await.unwrap_err(),
+                process_manager_confirm_stop(dir.into(), "0".into(), "bad".into()).await.unwrap_err(),
             ] {
                 assert_eq!(error.status, Status::InvalidArg);
                 assert!(error.reason.contains("group ID"));
@@ -622,6 +612,9 @@ mod tests {
                 (group - 1, ticket(first.clone())),
                 (group, ticket(second.clone())),
             ]);
+            let malformed = process_manager_confirm_stop(dir.into(), group.to_string(), "bad".into()).await;
+            omgui_napi::test_host::expect_invalid(malformed);
+            assert_eq!(pending.stop_tickets.locked()[&group].token, second);
             let mismatch = process_manager_confirm_stop(dir.into(), group.to_string(), first.clone()).await;
             let replay = process_manager_confirm_stop(dir.into(), group.to_string(), second).await;
             for result in [mismatch, replay] {
@@ -745,25 +738,10 @@ mod tests {
         let sink = MemorySink::new();
         let w = DomWriter::new(&sink).at(1);
         let (root, turn) = crate::fixtures::turn(&w, "s-dom", "omp", "local", TurnStatus::Running);
-        w.insert(
-            turn,
-            ElementKind::Message,
-            [(attr::ROLE, omgui_core_api::Role::User)],
-            "Investigate memory pressure",
-        )
-        .unwrap();
-        let call = w
-            .insert(
-                turn,
-                ElementKind::Call,
-                [
-                    (attr::TOOL, omgui_core_api::Value::from("bash")),
-                    (attr::TITLE, "cargo check".into()),
-                    (attr::STATUS, CallStatus::Running.into()),
-                ],
-                "",
-            )
-            .unwrap();
+        crate::fixtures::message(w, turn, omgui_core_api::Role::User, "Investigate memory pressure");
+        let call = crate::fixtures::call(w, turn, "bash", [
+            (attr::TITLE, "cargo check".into()), (attr::STATUS, CallStatus::Running.into()),
+        ]);
         let title = || sink.with_dom(|dom| clean_title(dom, "s-dom"));
         let expect_activity = |status, detail: &str| {
             assert_eq!(sink.with_dom(dom_activity), Some((status, detail.to_owned())), "{status:?}");
