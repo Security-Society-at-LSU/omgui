@@ -22,10 +22,8 @@ fn time_node(node: &Node, colors: Colors<'_>) -> Option<TimeNode> {
             let ctn = node.child("cTn");
             let common = common_time(ctn);
             let mut children = Vec::new();
-            if let Some(list) = ctn.and_then(|c| c.child("childTnLst")) {
-                for child in &list.children {
-                    children.extend(time_node(child, colors));
-                }
+            for child in ctn.and_then(|c| c.child("childTnLst")).into_iter().flat_map(|list| &list.children) {
+                children.extend(time_node(child, colors));
             }
             match tag {
                 "par" => TimeNode::Par(Container { common, children }),
@@ -36,8 +34,8 @@ fn time_node(node: &Node, colors: Colors<'_>) -> Option<TimeNode> {
                     concurrent: node.flag("concurrent").unwrap_or(false),
                     next_action: node.attr("nextAc").map(str::to_owned),
                     prev_action: node.attr("prevAc").map(str::to_owned),
-                    next_conditions: conditions(node.child("nextCondLst")),
-                    prev_conditions: conditions(node.child("prevCondLst")),
+                    next_conditions: conditions(node, "nextCondLst"),
+                    prev_conditions: conditions(node, "prevCondLst"),
                 }),
             }
         }
@@ -173,13 +171,13 @@ fn common_time(ctn: Option<&Node>) -> CommonTime {
         decelerate: ctn.percent("decel", 0.0),
         auto_reverse: ctn.flag("autoRev").unwrap_or(false),
         group_id: ctn.uint("grpId"),
-        start: conditions(ctn.child("stCondLst")),
-        end: conditions(ctn.child("endCondLst")),
+        start: conditions(ctn, "stCondLst"),
+        end: conditions(ctn, "endCondLst"),
     }
 }
 
-fn conditions(list: Option<&Node>) -> Vec<Condition> {
-    list.into_iter().flat_map(|list| list.all("cond"))
+fn conditions(parent: &Node, list: &str) -> Vec<Condition> {
+    parent.items(list, "cond")
         .map(|c| Condition {
             delay: time(c.attr("delay")).unwrap_or(Time::Ms(0)),
             event: c.attr("evt").map(str::to_owned),

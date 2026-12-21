@@ -935,7 +935,7 @@ fn draw_error(ctx: &Ctx, pixmap: &mut Pixmap, opts: &RenderOpts, error: &str) {
     }
 }
 
-fn table_cells<'a>(table: &'a Table, fonts: &Fonts) -> Vec<(&'a TableCell, TextRect)> {
+fn table_cells<'a>(table: &'a Table, fonts: &Fonts) -> impl Iterator<Item = (&'a TableCell, TextRect)> {
     let mut col_x = vec![0.0f32];
     for w in &table.columns {
         col_x.push(col_x.last().copied().unwrap_or(0.0) + w);
@@ -961,16 +961,16 @@ fn table_cells<'a>(table: &'a Table, fonts: &Fonts) -> Vec<(&'a TableCell, TextR
         }
         row_y.push(row_y[ri] + height);
     }
-    cells.into_iter().map(|(ri, cell, x, width)| {
+    cells.into_iter().map(move |(ri, cell, x, width)| {
         let end = (ri + cell.row_span.max(1) as usize).min(table.rows.len());
         (cell, (x, row_y[ri], width, row_y[end] - row_y[ri]))
-    }).collect()
+    })
 }
 
 fn draw_table(ctx: &Ctx, px: &mut PixmapMut, table: &Table, space: PaintSpace) {
     let PaintSpace { ts, size: (width, _), alpha } = space;
     let (text_ts, mirrored) = text_space(ts, width);
-    let cells = table_cells(table, ctx.fonts);
+    let cells: Vec<_> = table_cells(table, ctx.fonts).collect();
     for &(cell, (x, y, w, h)) in &cells {
         if let Some(rect) = Rect::from_xywh(0.0, 0.0, w.max(0.01), h.max(0.01)) {
             let space = PaintSpace { size: (w, h), ts: ts.pre_translate(x, y), alpha };
@@ -986,8 +986,8 @@ fn draw_table(ctx: &Ctx, px: &mut PixmapMut, table: &Table, space: PaintSpace) {
             }
         }
     }
-    for &(cell, (x, y, w, h)) in &cells {
-        let layout = text_layout::layout(&cell.text, cell_text_rect((x, y, w, h), mirrored.then_some(width)), ctx.fonts);
+    for (cell, rect) in cells {
+        let layout = text_layout::layout(&cell.text, cell_text_rect(rect, mirrored.then_some(width)), ctx.fonts);
         let layout_ts = text_ts.pre_concat(layout.to_local);
         for line in &layout.lines {
             draw_text_line(ctx, px, line, layout_ts, alpha);

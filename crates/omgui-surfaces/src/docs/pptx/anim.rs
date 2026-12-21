@@ -44,7 +44,6 @@ struct Effect<'a> {
     common: &'a CommonTime,
     begin: f32,
     end: f32,
-    supported: bool,
     media: bool,
     items: Vec<Item<'a>>,
 }
@@ -78,7 +77,7 @@ struct Plan {
 pub(crate) struct SlideAnimation<'a> {
     effects: Vec<Effect<'a>>,
     plans: Vec<Plan>,
-    interactive: Vec<String>,
+    interactive: Vec<&'a Sequence>,
     elements: HashMap<u32, &'a Element>,
     paragraphs: ParagraphCounts,
     size: (f32, f32),
@@ -166,7 +165,6 @@ impl<'a> SlideAnimation<'a> {
             common: c,
             begin,
             end: begin,
-            supported: !matches!(c.preset_class, Some(PresetClass::Verb | PresetClass::MediaCall)),
             media: false,
             items: Vec::new(),
         });
@@ -198,7 +196,6 @@ impl<'a> SlideAnimation<'a> {
                 let item = Item { begin: b, dur, bhv };
                 let end = b + item.total();
                 let e = &mut self.effects[effect];
-                e.supported &= supported(bhv);
                 e.end = e.end.max(end);
                 e.items.push(item);
                 end
@@ -206,7 +203,6 @@ impl<'a> SlideAnimation<'a> {
             TimeNode::Media { common, .. } => {
                 let b = begin + delay(common).unwrap_or(0.0);
                 let e = effect.unwrap_or_else(|| self.new_effect(common, b));
-                self.effects[e].supported = false;
                 self.effects[e].media = true;
                 b
             }
@@ -222,18 +218,8 @@ impl<'a> SlideAnimation<'a> {
                 anim.paragraphs.entry(e.id).or_insert(s.text.as_ref().map_or(0, |t| t.paragraphs.len()));
             }
         });
-        let mut seqs = Vec::new();
         let mut main = None;
-        sequences(root, &mut main, &mut seqs, false);
-        for seq in seqs {
-            let trigger = seq.common.start.iter().find_map(|c| c.target.as_ref()).map_or_else(|| "a shape".to_owned(), |t| anim.name(t.shape));
-            for child in &seq.children {
-                anim.walk(child, 0.0, None, None);
-            }
-            for e in std::mem::take(&mut anim.effects).iter().filter(|e| e.common.preset_class.is_some() || e.media) {
-                anim.interactive.push(format!("{} on click of {trigger} (not animated)", anim.describe(e)));
-            }
-        }
+        sequences(root, &mut main, &mut anim.interactive, false);
         let Some(main) = main else { return anim };
         for click in &main.children {
             let first = anim.effects.len();
@@ -260,19 +246,35 @@ impl<'a> SlideAnimation<'a> {
         }).collect();
         for effect in self.effects.iter().filter(|e| e.common.preset_class.is_some() || e.media) {
             let mut summary = self.describe(effect);
-            if !effect.supported {
+            if effect.media || matches!(effect.common.preset_class, Some(PresetClass::Verb | PresetClass::MediaCall))
+                || !effect.items.iter().all(|item| supported(item.bhv)) {
                 summary.push_str(" (not animated)");
             }
             steps[effect.step].summary.push(summary);
         }
         if let Some(first) = steps.first_mut() {
-            first.summary.extend(self.interactive.iter().cloned());
+            self.describe_interactive(&mut first.summary);
         }
         steps
     }
 
     pub fn notices(&self) -> Vec<String> {
-        if self.plans.is_empty() { self.interactive.clone() } else { Vec::new() }
+        let mut out = Vec::new();
+        if self.plans.is_empty() { self.describe_interactive(&mut out); }
+        out
+    }
+
+    fn describe_interactive(&self, out: &mut Vec<String>) {
+        let mut scratch = Self::default();
+        for seq in &self.interactive {
+            let trigger = seq.common.start.iter().find_map(|c| c.target.as_ref()).map_or_else(|| "a shape".to_owned(), |t| self.name(t.shape));
+            for child in &seq.children {
+                scratch.walk(child, 0.0, None, None);
+            }
+            for e in scratch.effects.drain(..).filter(|e| e.common.preset_class.is_some() || e.media) {
+                out.push(format!("{} on click of {trigger} (not animated)", self.describe(&e)));
+            }
+        }
     }
 
     fn name(&self, id: u32) -> String {

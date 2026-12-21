@@ -11,17 +11,28 @@ pub(super) fn fixture() -> PptxDoc {
 pub(super) fn with_seqs(doc: &PptxDoc, seqs: &str) -> SlideModel {
     let src = format!(r#"<p:timing xmlns:p="p"><p:tnLst><p:par><p:cTn id="1" dur="indefinite" nodeType="tmRoot"><p:childTnLst>{seqs}</p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"#);
     let n = xml::parse(&src).unwrap();
-    let n = if n.name.is_empty() { n.children.into_iter().next().unwrap() } else { n };
     let (theme, map) = (Theme::default(), ClrMap::default());
     let mut slide = doc.model().slides[0].clone();
     slide.timing = Some(timing::parse_timing(&n, Colors { theme: &theme, map: &map, placeholder: None }));
     slide
 }
 
+pub(super) fn click(delay: impl std::fmt::Display, inner: &str) -> String {
+    format!(r#"<p:par><p:cTn fill="hold"><p:stCondLst><p:cond delay="{delay}"/></p:stCondLst><p:childTnLst>{inner}</p:childTnLst></p:cTn></p:par>"#)
+}
+
+pub(super) fn bhvr(spid: u32, dur: u32, delay: u32, attrs: &str) -> String {
+    let attrs = if attrs.is_empty() { String::new() } else { format!("<p:attrNameLst>{}</p:attrNameLst>", attrs.split(',').map(|a| format!("<p:attrName>{a}</p:attrName>")).collect::<String>()) };
+    format!(r#"<p:cBhvr><p:cTn dur="{dur}" fill="hold"><p:stCondLst><p:cond delay="{delay}"/></p:stCondLst></p:cTn><p:tgtEl><p:spTgt spid="{spid}"/></p:tgtEl>{attrs}</p:cBhvr>"#)
+}
+
+pub(super) fn show(spid: u32, val: &str, delay: u32) -> String {
+    format!(r#"<p:set>{}<p:to><p:strVal val="{val}"/></p:to></p:set>"#, bhvr(spid, 1, delay, "style.visibility"))
+}
+
 fn appear(spid: u32) -> String {
-    format!(
-        r#"<p:par><p:cTn presetID="1" presetClass="entr" nodeType="clickEffect" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:set><p:cBhvr><p:cTn dur="1" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst></p:cTn><p:tgtEl><p:spTgt spid="{spid}"/></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="visible"/></p:to></p:set></p:childTnLst></p:cTn></p:par>"#
-    )
+    let behavior = show(spid, "visible", 0);
+    format!(r#"<p:par><p:cTn presetID="1" presetClass="entr" nodeType="clickEffect" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst>{behavior}</p:childTnLst></p:cTn></p:par>"#)
 }
 
 pub(super) fn main_seq(pars: &str) -> String {
@@ -53,10 +64,10 @@ fn with_previous_first_effect_makes_an_auto_step() {
 fn trigger_effects_stay_visible_and_are_reported() {
     let doc = fixture();
     let model = doc.model();
-    let trigger = SlideAnimation::new(model, &model.slides[0]).name(4);
-    let expected = format!("Appear in {} on click of {trigger} (not animated)", SlideAnimation::new(model, &model.slides[0]).name(3));
-
-    let both = with_seqs(&doc, &(main_seq(&format!(r#"<p:par><p:cTn fill="hold"><p:stCondLst><p:cond delay="indefinite"/></p:stCondLst><p:childTnLst><p:par><p:cTn fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst>{}</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par>"#, appear(5))) + &interactive_seq(4, 3)));
+    let original = SlideAnimation::new(model, &model.slides[0]);
+    let expected = format!("Appear in {} on click of {} (not animated)", original.name(3), original.name(4));
+    let main = main_seq(&click("indefinite", &click(0, &appear(5))));
+    let both = with_seqs(&doc, &(main + &interactive_seq(4, 3)));
     let anim = SlideAnimation::new(model, &both);
     let steps = anim.steps();
     assert_eq!(steps.len(), 1);

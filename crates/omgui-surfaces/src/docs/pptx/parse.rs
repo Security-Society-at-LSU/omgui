@@ -217,18 +217,6 @@ pub(crate) fn parse_presentation(bytes: &[u8]) -> Result<Presentation> {
         let part = rels.get(rid).filter(|r| r.kind.ends_with("/slide")).map(|r| r.target.as_str());
         slide_parts.push((rid, part));
     }
-    let mut slide_sections = vec![None; slide_parts.len()];
-    let mut sections = Vec::new();
-    for ext in root.items("extLst", "ext") {
-        for section in ext.items("sectionLst", "section") {
-            let slides = section
-                .items("sldIdLst", "sldId")
-                .filter_map(|s| by_id.get(s.attr("id")?).copied())
-                .inspect(|&i| { slide_sections[i].get_or_insert(sections.len()); })
-                .collect();
-            sections.push(Section { name: section.attr("name").unwrap_or_default().to_owned(), slides });
-        }
-    }
     let table_styles = rels.kind("/tableStyles").and_then(|r| pkg.parsed(&r.target, xml::parse).ok().flatten());
     let mut loader = Loader {
         pkg,
@@ -249,10 +237,15 @@ pub(crate) fn parse_presentation(bytes: &[u8]) -> Result<Presentation> {
         let mut slide = parsed.unwrap_or_else(|e| SlideModel {
             index, part: part.unwrap_or_default().to_owned(), error: Some(e.message), ..SlideModel::default()
         });
-        slide.section = slide_sections[index];
         slide.unsupported = std::mem::take(&mut loader.notices);
         slides.push(slide);
     }
+    let sections = root.items("extLst", "ext").flat_map(|ext| ext.items("sectionLst", "section"))
+        .enumerate().map(|(index, section)| {
+            let members = section.items("sldIdLst", "sldId").filter_map(|s| by_id.get(s.attr("id")?).copied())
+                .inspect(|&i| { slides[i].section.get_or_insert(index); }).collect();
+            Section { name: section.attr("name").unwrap_or_default().to_owned(), slides: members }
+        }).collect();
     Ok(Presentation { size, slides, sections, media: loader.media })
 }
 
@@ -425,21 +418,17 @@ impl Loader<'_, '_> {
     }
 
     fn element(&mut self, s: &Scope<'_>, node: &Node) -> Result<Option<Element>> {
-        match node.name.as_str() {
-            "sp" | "cxnSp" | "pic" | "graphicFrame" | "grpSp" => {}
+        let own_xfrm = match node.name.as_str() {
+            "sp" | "cxnSp" | "pic" => node.path(&["spPr", "xfrm"]),
+            "graphicFrame" => node.child("xfrm"),
+            "grpSp" => node.path(&["grpSpPr", "xfrm"]),
             "contentPart" => return self.skip("ink (p:contentPart) is not drawn".to_owned()),
             UNSUPPORTED => return self.skip(unsupported_message(node.attr("requires").unwrap_or_default())),
             _ => return Ok(None),
-        }
-        let nv = non_visual(node);
-        let c_nv = nv.and_then(|n| n.child("cNvPr"));
+        };
+        let c_nv = non_visual(node).and_then(|n| n.child("cNvPr"));
         let placeholder = placeholder_of(node).map(|(kind, idx)| Placeholder { kind: kind.to_owned(), idx });
         let sources = placeholder.as_ref().map(|ph| placeholder_sources(s, ph)).unwrap_or_default();
-        let own_xfrm = match node.name.as_str() {
-            "graphicFrame" => node.child("xfrm"),
-            "grpSp" => node.path(&["grpSpPr", "xfrm"]),
-            _ => node.path(&["spPr", "xfrm"]),
-        };
         let xfrm = own_xfrm.or_else(|| sources.iter().rev().flatten().find_map(|n| n.path(&["spPr", "xfrm"])));
         let placement = s.map.place(xfrm, node.name == "grpSp");
         let name = c_nv.and_then(|c| c.attr("name")).unwrap_or_default().to_owned();

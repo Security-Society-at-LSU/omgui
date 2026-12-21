@@ -1,24 +1,10 @@
 use super::*;
-use super::hardening_tests::{fixture, main_seq, with_seqs};
+use super::hardening_tests::{bhvr, click, fixture, main_seq, show, with_seqs};
 use crate::docs::Paged;
 
-fn click(delay: &str, inner: &str) -> String {
-    format!(r#"<p:par><p:cTn fill="hold"><p:stCondLst><p:cond delay="{delay}"/></p:stCondLst><p:childTnLst>{inner}</p:childTnLst></p:cTn></p:par>"#)
-}
-
 fn effect(class: &str, preset: u32, node_type: &str, delay: u32, behaviors: &str) -> String {
-    format!(
-        r#"<p:par><p:cTn fill="hold"><p:stCondLst><p:cond delay="{delay}"/></p:stCondLst><p:childTnLst><p:par><p:cTn presetID="{preset}" presetClass="{class}" nodeType="{node_type}" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst>{behaviors}</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par>"#
-    )
-}
-
-fn bhvr(spid: u32, dur: u32, delay: u32, attrs: &str) -> String {
-    let attrs = if attrs.is_empty() { String::new() } else { format!("<p:attrNameLst>{}</p:attrNameLst>", attrs.split(',').map(|a| format!("<p:attrName>{a}</p:attrName>")).collect::<String>()) };
-    format!(r#"<p:cBhvr><p:cTn dur="{dur}" fill="hold"><p:stCondLst><p:cond delay="{delay}"/></p:stCondLst></p:cTn><p:tgtEl><p:spTgt spid="{spid}"/></p:tgtEl>{attrs}</p:cBhvr>"#)
-}
-
-fn show(spid: u32, val: &str, delay: u32) -> String {
-    format!(r#"<p:set>{}<p:to><p:strVal val="{val}"/></p:to></p:set>"#, bhvr(spid, 1, delay, "style.visibility"))
+    let inner = format!(r#"<p:par><p:cTn presetID="{preset}" presetClass="{class}" nodeType="{node_type}" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst>{behaviors}</p:childTnLst></p:cTn></p:par>"#);
+    click(delay, &inner)
 }
 
 fn near(a: f32, b: f32) -> bool {
