@@ -24,7 +24,7 @@ fn a_call_without_tokens_writes_nothing() {
 #[test]
 fn a_file_claimed_between_open_and_write_is_written_again() {
     let dir = tempfile::tempdir().unwrap();
-    let plugin = omgui_harness::testing::fixture_dir(dir.path().join("tokenmunchers"));
+    let plugin = omgui_fs::testing::fixture_dir(dir.path().join("tokenmunchers"));
     let live = plugin.join("external-usage.jsonl");
     let claimed = plugin.join("external-usage.draining");
     let mut renamed = false;

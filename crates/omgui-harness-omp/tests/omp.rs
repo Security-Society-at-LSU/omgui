@@ -16,9 +16,9 @@ use omgui_harness_omp::history::{delete_project_session, project_history, projec
 use omgui_harness_omp::mapper::{Input, Mapper};
 use omgui_harness_omp::rpc::{Incoming, RpcClient, SpawnOptions};
 use omgui_harness_omp::{MEMORY_OFF, OmpAdapter, OmpAdapterConfig, OmpNative, OneShot};
+use omgui_fs::testing::{fixture_dir, fixture_file, temporary_path};
 use omgui_harness::testing::{
     FakeProcess, WatchSink, pending, poll_until, refused, assert_startup_error, startup_failures, vote, reply, round_trip, turn_done,
-    fixture_dir, fixture_file, temporary_path,
 };
 use omgui_util_api::error::Errc;
 use serde_json::{Value, json};

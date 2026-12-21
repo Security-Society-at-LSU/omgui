@@ -182,7 +182,7 @@ async fn chat_mode_uses_the_plan_access_gate_without_changing_permissions() {
 #[tokio::test]
 async fn an_omp_role_uses_native_candidates_and_the_next_prompt_announces_the_new_role() {
     use std::os::unix::fs::PermissionsExt as _;
-    use omgui_harness::testing::{fixture_dir, temporary_path};
+    use omgui_fs::testing::{fixture_dir, temporary_path};
 
     let (data, executable) = temporary_path("omp");
     let files = fixture_dir(data.path().join("agent"));

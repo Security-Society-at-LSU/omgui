@@ -1,4 +1,6 @@
 mod platform;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 use omgui_util_api::error::{Context, Errc, OrCode, Result, fail};
 use std::{fs, io::{self, Write}, path::{Path, PathBuf}};

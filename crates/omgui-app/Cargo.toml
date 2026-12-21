@@ -63,6 +63,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 omgui-p2p = { path = "../omgui-p2p", features = ["testing"] }
 rmcp = { version = "3.11", default-features = false, features = ["client", "server"] }
 omgui-harness = { workspace = true, features = ["testing"] }

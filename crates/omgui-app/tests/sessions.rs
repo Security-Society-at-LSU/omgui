@@ -14,7 +14,8 @@ use omgui_core_api::{DecisionStatus, Dom, Draft, ElementKind, PatchSink, Session
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_harness_codex::CodexAdapter;
-use omgui_harness::testing::{FakeProcess, ScriptedAdapter, fixture_file};
+use omgui_fs::testing::fixture_file;
+use omgui_harness::testing::{FakeProcess, ScriptedAdapter};
 use omgui_util_api::error::{Errc, Result};
 use tempfile::TempDir;
 

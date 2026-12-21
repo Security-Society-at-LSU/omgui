@@ -1,6 +1,7 @@
 use super::*;
 use crate::activity::Failure;
-use omgui_harness::testing::{allow_once, fixture_file};
+use omgui_fs::testing::fixture_file;
+use omgui_harness::testing::allow_once;
 
 #[test]
 fn historical_transcript_requires_one_matching_metadata_file() {

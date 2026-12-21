@@ -24,7 +24,7 @@ fn shell_tail_bounds_reads_and_handles_utf8_and_rotated_files() {
     let completed = read_contained(&path, false, Some(&bumped.cursor)).unwrap();
     assert!(completed.append);
     assert_eq!(completed.text, "€\n");
-    let rotated = omgui_harness::testing::fixture_file(core.join("rotated.output"), b"replacement");
+    let rotated = omgui_fs::testing::fixture_file(core.join("rotated.output"), b"replacement");
     std::fs::rename(&rotated, &path).unwrap();
     let replacement = read_contained(&path, false, Some(&completed.cursor)).unwrap();
     assert!(!replacement.append);
@@ -40,10 +40,10 @@ fn shell_tail_resolves_relative_overrides_and_project_aliases() {
     let temp = tempfile::tempdir().unwrap();
     let config = SessionConfig { cwd: temp.path().to_owned(), env: [("CLAUDE_CODE_TMPDIR".into(), " logs ".into())].into(), ..Default::default() };
     let root = Root::discover(&config).unwrap();
-    let tasks = omgui_harness::testing::fixture_tree(root.directory.join("alternate-project").join("s-1").join("tasks"));
+    let tasks = omgui_fs::testing::fixture_tree(root.directory.join("alternate-project").join("s-1").join("tasks"));
     std::fs::write(tasks.join("job.output"), "hello\n").unwrap();
     assert_eq!(root.read("s-1", "job", false, None).unwrap().text, "hello\n");
-    let duplicate = omgui_harness::testing::fixture_tree(root.directory.join("another-project/s-1/tasks"));
+    let duplicate = omgui_fs::testing::fixture_tree(root.directory.join("another-project/s-1/tasks"));
     std::fs::write(duplicate.join("job.output"), "another job").unwrap();
     assert_eq!(root.read("s-1", "job", false, None).unwrap_err().kind(), io::ErrorKind::InvalidData);
     assert_eq!(root.read("..", "job", false, None).unwrap_err().kind(), io::ErrorKind::InvalidInput);
