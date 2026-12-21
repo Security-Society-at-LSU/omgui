@@ -145,8 +145,8 @@ fn hostname() -> String {
         .unwrap_or_else(|| "this device".to_owned())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Deserialize)]
+#[serde(remote = "Action", rename_all = "lowercase")]
 enum Permission {
     View,
     Suggest,
@@ -154,34 +154,22 @@ enum Permission {
     Fork,
 }
 
-type PermissionChoice = (Permission, &'static [Action]);
+type PermissionChoice = (Action, &'static [Action]);
 
-impl Permission {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::View => "view",
-            Self::Suggest => "suggest",
-            Self::Drive => "drive",
-            Self::Fork => "fork",
-        }
+fn choices(resource: &Resource) -> (Action, &'static [PermissionChoice]) {
+    use Action::*;
+    match resource {
+        Resource::Sandbox => (Drive, &[(Drive, &[Exec])]),
+        Resource::Folder { .. } => (View, &[(View, &[Read]), (Drive, &[Read, Write])]),
+        Resource::Ssh { .. } => (View, &[(View, &[Read]), (Drive, &[Read, Write, Exec])]),
+        Resource::Surface { .. } => (View, &[(View, &[View]), (Drive, &[Drive])]),
+        Resource::Session { .. } | Resource::Prompt { .. } | Resource::Project { .. } | Resource::FutureSessions { .. } =>
+            (Fork, &[(View, &[View]), (Suggest, &[Suggest]), (Drive, &[Drive]), (Fork, &[Fork])]),
     }
+}
 
-    fn choices(resource: &Resource) -> (Self, &'static [PermissionChoice]) {
-        use Action as A;
-        use Permission::*;
-        match resource {
-            Resource::Sandbox => (Drive, &[(Drive, &[A::Exec])]),
-            Resource::Folder { .. } => (View, &[(View, &[A::Read]), (Drive, &[A::Read, A::Write])]),
-            Resource::Ssh { .. } => (View, &[(View, &[A::Read]), (Drive, &[A::Read, A::Write, A::Exec])]),
-            Resource::Surface { .. } => (View, &[(View, &[A::View]), (Drive, &[A::Drive])]),
-            Resource::Session { .. } | Resource::Prompt { .. } | Resource::Project { .. } | Resource::FutureSessions { .. } =>
-                (Fork, &[(View, &[A::View]), (Suggest, &[A::Suggest]), (Drive, &[A::Drive]), (Fork, &[A::Fork])]),
-        }
-    }
-
-    fn actions(self, resource: &Resource) -> Option<&'static [Action]> {
-        Self::choices(resource).1.iter().find_map(|&(permission, actions)| (permission == self).then_some(actions))
-    }
+fn actions(resource: &Resource, permission: Action) -> Option<&'static [Action]> {
+    choices(resource).1.iter().find_map(|&(choice, actions)| (choice == permission).then_some(actions))
 }
 
 #[derive(Debug, Deserialize)]
@@ -189,14 +177,15 @@ impl Permission {
 struct GrantInput {
     peer: String,
     resource: String,
-    permission: Permission,
+    #[serde(with = "Permission")]
+    permission: Action,
     ttl_hours: u64,
     reshare: bool,
     future_sessions: bool,
     ssh_confirmed: bool,
 }
 
-fn scopes(mut resource: Resource, permission: Permission, future: bool, now: i64) -> UtilResult<Vec<Scope>> {
+fn scopes(mut resource: Resource, permission: Action, future: bool, now: i64) -> UtilResult<Vec<Scope>> {
     match &mut resource {
         Resource::FutureSessions { after_ms } => *after_ms = now,
         Resource::Folder { path } => {
@@ -212,8 +201,8 @@ fn scopes(mut resource: Resource, permission: Permission, future: bool, now: i64
         }
         _ => {}
     }
-    let actions = permission.actions(&resource)
-        .ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, format!("{} does not apply to this resource", permission.as_str())))?;
+    let actions = actions(&resource, permission)
+        .ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, format!("{permission} does not apply to this resource")))?;
     let add_future = future && matches!(resource, Resource::Prompt { .. });
     let mut out = vec![Scope::new(resource, actions.iter().copied())?];
     if add_future {
@@ -238,11 +227,11 @@ fn parse_peer(key: &str) -> Result<NodeId> {
     Node::parse_key(key.trim()).map_err(|_| invalid(INVALID_KEY))
 }
 
-fn parse_grant_id(text: &str) -> Result<GrantId> {
+fn parse_grant_id(text: String) -> Result<GrantId> {
     if text.is_empty() || text.len() > 128 || text.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(invalid("Invalid grant id"));
     }
-    Ok(GrantId(text.to_owned()))
+    Ok(GrantId(text))
 }
 
 fn parse_session(session: &str) -> Result<&str> {
@@ -252,20 +241,17 @@ fn parse_session(session: &str) -> Result<&str> {
     Ok(session)
 }
 
-fn relative_path(raw: &str) -> Result<String> {
-    if raw.is_empty() {
-        return Ok(String::new());
-    }
-    omgui_napi::invalid_if(raw.len() > 1024 || raw.contains(['\0', '\\']) || raw.starts_with('/'),
-        "The path must stay inside the shared folder")?;
-    let mut parts = Vec::new();
+fn relative_path(raw: &str, file: bool) -> Result<String> {
+    let outside = "The path must stay inside the shared folder";
+    omgui_napi::invalid_if(raw.len() > 1024 || raw.contains(['\0', '\\']) || raw.starts_with('/'), outside)?;
+    let mut path = String::with_capacity(raw.len());
     for component in Path::new(raw).components() {
-        match component {
-            Component::Normal(part) => parts.push(part.to_str().ok_or_else(|| invalid("The path must be UTF-8"))?),
-            _ => return Err(invalid("The path must stay inside the shared folder")),
-        }
+        let Component::Normal(part) = component else { return Err(invalid(outside)) };
+        if !path.is_empty() { path.push('/'); }
+        path.push_str(part.to_str().ok_or_else(|| invalid("The path must be UTF-8"))?);
     }
-    Ok(parts.join("/"))
+    omgui_napi::invalid_if(file && path.is_empty(), "Choose a file in the shared folder")?;
+    Ok(path)
 }
 
 fn remaining(ms: i64) -> String {
@@ -390,17 +376,23 @@ async fn load_config(lease: &Lease) -> Result<(Vec<String>, bool)> {
 fn screen_json(inner: &Inner) -> Value {
     match &inner.screen {
         Screen::Panel => json!({ "kind": "panel" }),
-        Screen::Folder(folder) => json!({
-            "kind": "folder",
-            "id": inner.screen_id.to_string(),
-            "peer": folder.share.peer,
-            "peerName": folder.share.name,
-            "folder": folder.share.path,
-            "canWrite": folder.share.can_write,
-            "path": folder.path,
-            "entries": folder.entries.iter().map(|entry| json!({ "name": entry.name, "dir": entry.dir, "size": entry.size })).collect::<Vec<_>>(),
-            "file": folder.file.as_ref().map(|file| json!({ "path": file.path, "size": file.size, "binary": file.text.is_none() })),
-        }),
+        Screen::Folder(folder) => {
+            let mut screen = json!({
+                "kind": "folder",
+                "id": inner.screen_id.to_string(),
+                "peer": folder.share.peer,
+                "peerName": folder.share.name,
+                "folder": folder.share.path,
+                "canWrite": folder.share.can_write,
+                "path": folder.path,
+                "entries": [],
+                "file": folder.file.as_ref().map(|file| json!({ "path": file.path, "size": file.size, "binary": file.text.is_none() })),
+            });
+            screen["entries"] = folder.entries.iter().map(|entry| json!({
+                "name": entry.name, "dir": entry.dir, "size": entry.size,
+            })).collect();
+            screen
+        }
         Screen::Remote { binding, peer_name } => {
             let title = binding.journal().ok().and_then(|writer| writer.with_dom(omgui_core_api::session::title)).filter(|title| !title.is_empty());
             let ended = binding.ended();
@@ -528,12 +520,12 @@ async fn snapshot(Request { lease, app, slot }: &Request) -> Result<Value> {
         "ended": grant.ended,
     })).collect();
     view["resources"] = resources.iter().map(|(resource, label)| {
-        let (initial, choices) = Permission::choices(resource);
+        let (initial, choices) = choices(resource);
         json!({
             "key": resource_key(resource),
             "label": label,
-            "permissions": choices.iter().map(|(permission, _)| permission.as_str()).collect::<Vec<_>>(),
-            "initial": initial.as_str(),
+            "permissions": choices.iter().map(|(permission, _)| permission).collect::<Vec<_>>(),
+            "initial": initial,
             "prompt": matches!(resource, Resource::Prompt { .. }),
             "ssh": matches!(resource, Resource::Ssh { .. }),
         })
@@ -691,7 +683,7 @@ async fn peers_issue_grant(data_dir: String, input: String, chosen_folder: Optio
 
 #[napi]
 async fn peers_renew_grant(data_dir: String, grant: String) -> Result<String> {
-    let id = parse_grant_id(&grant)?;
+    let id = parse_grant_id(grant)?;
     let (request, node) = with_node(data_dir).await?;
     let record = node.issued_grants().operation("Renew grant")?.into_iter().find(|record| record.id == id)
         .ok_or_else(|| Error::from_reason("Renew grant: unknown grant"))?;
@@ -702,7 +694,7 @@ async fn peers_renew_grant(data_dir: String, grant: String) -> Result<String> {
 
 #[napi]
 async fn peers_revoke_grant(data_dir: String, grant: String) -> Result<String> {
-    let id = parse_grant_id(&grant)?;
+    let id = parse_grant_id(grant)?;
     let (request, node) = with_node(data_dir).await?;
     node.revoke_grant(&id).await.operation("Revoke grant")?;
     request.reply().await
@@ -842,15 +834,9 @@ async fn folder_request<F: FnOnce(&mut Folder)>(
     request.reply().await
 }
 
-fn file_path(path: &str) -> Result<String> {
-    let path = relative_path(path)?;
-    if path.is_empty() { return Err(invalid("Choose a file in the shared folder")); }
-    Ok(path)
-}
-
 #[napi]
 async fn peers_list_folder(data_dir: String, screen: String, path: String) -> Result<String> {
-    let path = relative_path(&path)?;
+    let path = relative_path(&path, false)?;
     folder_request(data_dir, screen, async move |node, target, _| {
         let entries = node.list_folder(&target.peer, &target.path, &path).await
             .map_err(|error| Error::from_reason(format!("{} didn't list the folder: {error}", target.name)))?;
@@ -860,7 +846,7 @@ async fn peers_list_folder(data_dir: String, screen: String, path: String) -> Re
 
 #[napi]
 async fn peers_open_folder_file(data_dir: String, screen: String, path: String) -> Result<String> {
-    let path = file_path(&path)?;
+    let path = relative_path(&path, true)?;
     folder_request(data_dir, screen, async move |node, target, _| {
         let bytes = node.read_folder_file(&target.peer, &target.path, &path).await
             .map_err(|error| Error::from_reason(format!("{} didn't open {path}: {error}", target.name)))?;
@@ -881,7 +867,7 @@ async fn peers_folder_file_text(data_dir: String, screen: String, path: String) 
 
 #[napi]
 async fn peers_save_folder_file(data_dir: String, screen: String, path: String, content: String) -> Result<String> {
-    let path = file_path(&path)?;
+    let path = relative_path(&path, true)?;
     folder_request(data_dir, screen, async move |node, target, shown| {
         if !target.can_write {
             return Err(Error::from_reason(format!("{} shared this folder read only", target.name)));
@@ -1123,14 +1109,14 @@ mod tests {
         let path = dir.path().to_str().unwrap().to_owned();
         let folder = Resource::Folder { path: path.clone() };
         let now = 55;
-        assert!(scopes(folder.clone(), Permission::Suggest, false, now).is_err());
-        assert!(scopes(Resource::Sandbox, Permission::View, false, now).is_err());
-        assert!(scopes(Resource::Folder { path: "relative".into() }, Permission::View, false, now).is_err());
+        assert!(scopes(folder.clone(), Action::Suggest, false, now).is_err());
+        assert!(scopes(Resource::Sandbox, Action::View, false, now).is_err());
+        assert!(scopes(Resource::Folder { path: "relative".into() }, Action::View, false, now).is_err());
 
-        let future = scopes(Resource::FutureSessions { after_ms: 0 }, Permission::View, false, now).unwrap();
+        let future = scopes(Resource::FutureSessions { after_ms: 0 }, Action::View, false, now).unwrap();
         assert_eq!(future[0].resource, Resource::FutureSessions { after_ms: now });
 
-        let resolved = scopes(folder, Permission::Drive, false, now).unwrap();
+        let resolved = scopes(folder, Action::Drive, false, now).unwrap();
         let real = omgui_exec::paths::canonicalize(&path).unwrap().into_os_string().into_string().unwrap();
         assert_eq!(resolved[0].resource, Resource::Folder { path: real });
         assert_eq!(resolved[0].actions, [Action::Read, Action::Write].into());
@@ -1139,18 +1125,19 @@ mod tests {
     #[test]
     fn prompt_grants_can_cover_future_sessions() {
         let prompt = Resource::Prompt { session: "s".into(), turn: omgui_core_api::NodeId(4) };
-        let both = scopes(prompt.clone(), Permission::Suggest, true, 9).unwrap();
+        let both = scopes(prompt.clone(), Action::Suggest, true, 9).unwrap();
         assert_eq!(both.len(), 2);
         assert_eq!(both[1].resource, Resource::FutureSessions { after_ms: 9 });
-        assert_eq!(scopes(Resource::Session { id: "s".into() }, Permission::Fork, true, 9).unwrap().len(), 1);
+        assert_eq!(scopes(Resource::Session { id: "s".into() }, Action::Fork, true, 9).unwrap().len(), 1);
     }
 
     #[test]
     fn folder_paths_stay_inside_the_share() {
-        assert_eq!(relative_path("").unwrap(), "");
-        assert_eq!(relative_path("a/b/c.txt").unwrap(), "a/b/c.txt");
+        assert_eq!(relative_path("", false).unwrap(), "");
+        rejects(relative_path("", true), "Choose a file in the shared folder");
+        assert_eq!(relative_path("a/b/c.txt", true).unwrap(), "a/b/c.txt");
         for bad in ["../secret", "a/../../b", "/etc/passwd", "a\\b", "a\0b", "./a"] {
-            assert!(relative_path(bad).is_err(), "{bad}");
+            assert!(relative_path(bad, false).is_err(), "{bad}");
         }
     }
 
@@ -1167,11 +1154,14 @@ mod tests {
 
     #[test]
     fn permissions_match_the_native_form() {
-        assert_eq!(Permission::choices(&Resource::Ssh { host: "h".into() }).0, Permission::View);
-        assert_eq!(Permission::choices(&Resource::Sandbox).0, Permission::Drive);
-        assert_eq!(Permission::choices(&Resource::Session { id: "s".into() }).0, Permission::Fork);
-        assert!(Permission::Fork.actions(&Resource::Folder { path: "/".into() }).is_none());
-        assert_eq!(Permission::Drive.actions(&Resource::Ssh { host: "h".into() }), Some(&[Action::Read, Action::Write, Action::Exec][..]));
+        for action in [Action::Read, Action::Write, Action::Exec] {
+            assert!(Permission::deserialize(json!(action)).is_err());
+        }
+        assert_eq!(choices(&Resource::Ssh { host: "h".into() }).0, Action::View);
+        assert_eq!(choices(&Resource::Sandbox).0, Action::Drive);
+        assert_eq!(choices(&Resource::Session { id: "s".into() }).0, Action::Fork);
+        assert!(actions(&Resource::Folder { path: "/".into() }, Action::Fork).is_none());
+        assert_eq!(actions(&Resource::Ssh { host: "h".into() }, Action::Drive), Some(&[Action::Read, Action::Write, Action::Exec][..]));
     }
 
     #[test]

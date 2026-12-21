@@ -15,7 +15,7 @@ use omgui_core_api::SurfaceMode;
 use omgui_harness_api::Capabilities;
 use omgui_harness_runtime::SessionConfig;
 use crate::host;
-use omgui_surfaces::docs::{Format, LinkTarget, Paged, open_pages};
+use omgui_surfaces::docs::{Format, LinkTarget, PageSize, Paged, open_pages};
 use omgui_surfaces::pixels::{self, MAX_EDGE, RgbaImage};
 use omgui_surfaces::{CaptureMode, HubConfig, HubEvent, Listed, McpEndpoint, Opened, Origin, SurfaceHub, normalize_url, visible_to};
 use omgui_util_api::LockExt;
@@ -140,10 +140,9 @@ struct DocumentView {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct PageView {
-    width: f32,
-    height: f32,
+    #[serde(flatten)]
+    size: PageSize,
     links: Vec<LinkView>,
 }
 
@@ -841,11 +840,9 @@ pub(crate) async fn surfaces_close(data_dir: String, session: Option<String>, ur
 
 #[napi]
 pub(crate) async fn surfaces_set_capture(data_dir: String, capture: String) -> Result<()> {
-    let mode = match capture.as_str() {
-        "screencast" => CaptureMode::Screencast,
-        "virtualDisplay" => CaptureMode::VirtualDisplay,
-        _ => return Err(invalid("Invalid browser capture")),
-    };
+    let mode = [CaptureMode::Screencast, CaptureMode::VirtualDisplay].into_iter()
+        .find(|&mode| capture_name(mode) == capture)
+        .ok_or_else(|| invalid("Invalid browser capture"))?;
     let surfaces = surfaces(data_dir).await?;
     if surfaces.hub.capture() == mode {
         return Ok(());
@@ -886,7 +883,7 @@ pub(crate) async fn surfaces_frame(
     let encoded = blocking(move || reader.encoded().operation("Show the surface")).await?;
     viewer.touch();
     let (width, height, mime, data) = match encoded {
-        Some(frame) => (frame.width, frame.height, frame.mime, Some(frame.data.to_vec().into())),
+        Some(frame) => (frame.width, frame.height, frame.mime, Some(Vec::from(frame.data).into())),
         None => (0, 0, "", None),
     };
     Ok(Some(SurfaceFrame { generation: generation(current), width, height, mime: mime.to_owned(), data, problem }))
@@ -932,7 +929,7 @@ pub(crate) async fn surfaces_document(data_dir: String, session: Option<String>,
                 };
                 LinkView { x: link.x, y: link.y, width: link.width, height: link.height, page, url }
             }).collect();
-            Ok(PageView { width: size.width, height: size.height, links })
+            Ok(PageView { size, links })
         }).collect::<Result<_>>()?;
         let format = format.ok_or_else(|| Error::from_reason("The document has no known format"))?;
         serde_json::to_string(&DocumentView { version, format, pages })
