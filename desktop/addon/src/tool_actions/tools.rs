@@ -11,7 +11,7 @@ use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_account_api::{McpServerSpec, McpTransport};
 use omgui_tools_api::{CallCtx, ToolSpec};
-use omgui_plugins::{self as harness, Action as PluginAction, ActionKind, Capability, ComponentKind, Details, Listing, Plugin, Preview};
+use omgui_plugins::{self as harness, Action as PluginAction, ActionKind, Capability, Details, Listing, Plugin, Preview, capabilities};
 use omgui_mcp::import::{self, Found, Outcome as ImportOutcome};
 use omgui_mcp::{HttpHost, Manager, Options, Registry, ServerSpec, Status, ToolServer};
 use super::sandbox::ProviderRow;
@@ -902,48 +902,16 @@ fn plugin_harness(id: &str) -> Result<&'static str> {
 }
 
 #[derive(Serialize)]
-struct CapabilityView { kind: ActionKind, label: &'static str, mode: &'static str, text: Option<String> }
-
-fn capabilities(id: &str, plugin: Option<&Plugin>) -> Vec<CapabilityView> {
-    harness::capabilities(id, plugin).into_iter().map(|capability| match capability {
-        Capability::Native(kind) => CapabilityView { kind, label: kind.label(), mode: "native", text: None },
-        Capability::Handoff(kind, text) => CapabilityView { kind, label: kind.label(), mode: "handoff", text: Some(text) },
-        Capability::Unavailable(kind, text) => CapabilityView { kind, label: kind.label(), mode: "unavailable", text: Some(text) },
-    }).collect()
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ComponentView<'a> { kind: ComponentKind, label: &'static str, name: &'a str }
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DetailsView<'a> {
-    components: Option<Vec<ComponentView<'a>>>,
-    components_error: Option<&'a str>,
-    facts: &'a [(&'static str, String)],
-    warnings: &'a [String],
-}
-
-fn details_view(details: &Details) -> DetailsView<'_> {
-    let components = details.components.as_ref().ok().map(|items| items.iter().map(|c| ComponentView {
-        kind: c.kind, label: c.kind.label(), name: &c.name,
-    }).collect());
-    let components_error = details.components.as_ref().err().map(String::as_str);
-    DetailsView { components, components_error, facts: &details.facts, warnings: &details.warnings }
-}
-
-#[derive(Serialize)]
 struct PluginView<'a> {
     #[serde(flatten)]
     plugin: &'a Plugin,
-    details: Option<DetailsView<'a>>,
-    capabilities: Vec<CapabilityView>,
+    details: Option<&'a Details>,
+    capabilities: Vec<Capability>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ListingView<'a> { harness: &'static str, label: &'static str, cwd: String, rows: Vec<PluginView<'a>>, notices: &'a [String], capabilities: Vec<CapabilityView> }
+struct ListingView<'a> { harness: &'static str, label: &'static str, cwd: String, rows: Vec<PluginView<'a>>, notices: &'a [String], capabilities: Vec<Capability> }
 
 #[napi]
 pub(crate) async fn tools_plugins(data_dir: String, harness: String, project: String, available: bool) -> Result<String> {
@@ -958,7 +926,7 @@ pub(crate) async fn tools_plugins(data_dir: String, harness: String, project: St
     let view = encode(ListingView {
         harness: id, label: harness_label(id), cwd: cwd.display().to_string(),
         rows: listing.rows.iter().map(|plugin| PluginView {
-            plugin, details: plugin.native_details.as_ref().map(details_view), capabilities: capabilities(id, Some(plugin)),
+            plugin, details: plugin.native_details.as_ref(), capabilities: capabilities(id, Some(plugin)),
         }).collect(),
         notices: &listing.notices,
         capabilities: capabilities(id, None),
@@ -971,11 +939,11 @@ pub(crate) async fn tools_plugins(data_dir: String, harness: String, project: St
     view
 }
 
-fn find_plugin(listings: &Listings, id: &'static str, cwd: &Path, plugin: &str, scope: Option<&str>) -> Option<Plugin> {
+fn find_plugin<'a>(listings: &'a Listings, id: &'static str, cwd: &Path, plugin: &str, scope: Option<&str>) -> Option<&'a Plugin> {
     [false, true].into_iter()
         .filter_map(|want| listings.iter().find(|((cached, available, at), _)| *cached == id && *available == want && at == cwd))
         .flat_map(|(_, listing)| listing.rows.iter())
-        .find(|row| row.id == plugin && row.scope.as_deref() == scope).cloned()
+        .find(|row| row.id == plugin && row.scope.as_deref() == scope)
 }
 
 fn plugin_text(value: &str) -> Result<()> { invalid_if(!text(value, 1024), "Invalid plugin name") }
@@ -988,8 +956,9 @@ pub(crate) async fn tools_plugin_details(data_dir: String, harness: String, proj
     let lease = Lease::acquire(data_dir).await?;
     let runtime = lease.tools();
     let cwd = blocking(move || plugin_cwd(&lease, &project)).await?;
-    let row = find_plugin(&runtime.listings.locked(), id, &cwd, &plugin, scope.as_deref()).ok_or_else(|| Error::from_reason("Refresh the plugins and try again"))?;
-    encode(details_view(&harness::details(row).await))
+    let details = find_plugin(&runtime.listings.locked(), id, &cwd, &plugin, scope.as_deref())
+        .map(harness::details).ok_or_else(|| Error::from_reason("Refresh the plugins and try again"))?;
+    encode(details.await)
 }
 
 #[derive(Deserialize)]
@@ -1038,7 +1007,7 @@ pub(crate) async fn tools_plugin_preview(data_dir: String, project: String, acti
             _ => None,
         };
         let row = row_identity.and_then(|(id, target)| {
-            find_plugin(&runtime_for_preview.listings.locked(), id, &cwd, target, action.scope.as_deref())
+            find_plugin(&runtime_for_preview.listings.locked(), id, &cwd, target, action.scope.as_deref()).cloned()
         });
         let preview = harness::preview_with_row(action, &program, &cwd, row).map_err(Error::from_reason)?;
         Ok((project, preview))

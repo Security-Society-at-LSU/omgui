@@ -372,10 +372,6 @@ impl Preview {
         }
         Ok(list)
     }
-
-    fn unverified(&self, message: String) -> String {
-        format!("{} reported success but {message}", self.manager())
-    }
 }
 
 fn not_run(message: String) -> String { format!("Not run: {message}") }
@@ -436,23 +432,6 @@ impl Executed {
     }
 }
 
-fn verified(
-    kind: ActionKind, before: Option<&Value>, after: Option<&Value>,
-    enabled: Option<bool>, up_to_date: bool,
-) -> bool {
-    match kind {
-        ActionKind::Install => before.is_none() && after.is_some(),
-        ActionKind::Remove => before.is_some() && after.is_none(),
-        ActionKind::Enable | ActionKind::Disable => {
-            before.is_some() && after.is_some() && enabled == Some(kind == ActionKind::Enable)
-        }
-        ActionKind::Update => before.zip(after).is_some_and(|(old, new)| {
-            up_to_date || old.get("version") != new.get("version") || old.get("lastUpdated") != new.get("lastUpdated")
-        }),
-        ActionKind::AddMarketplace => false,
-    }
-}
-
 async fn verify_marketplace(
     preview: &Preview, paths: Option<super::omp::MarketplacePaths>, executed: &mut Executed,
 ) -> Result<String, String> {
@@ -499,28 +478,38 @@ async fn verify_plugin(preview: &Preview, config: Option<&Path>, executed: &mut 
     } else { None };
 
     let (note, result) = executed.execute_action(preview).await?;
-    let after = preview.plugin_list().await.map_err(|e| preview.unverified(e))?;
+    let unverified = |message: String| format!("{} reported success but {message}", preview.manager());
+    let after = preview.plugin_list().await.map_err(unverified)?;
     if let Some(previous) = previous_settings
         && (claude_other_scopes(&before, id, scope, cwd) != claude_other_scopes(&after, id, scope, cwd) || previous != settings())
     {
         return Err(format!("Claude Code reported success but {id} at another scope changed unexpectedly."));
     }
-    let (target, remaining) = plugin_entries(&after, harness, id, scope, cwd).map_err(|e| preview.unverified(e))?;
+    let (target, remaining) = plugin_entries(&after, harness, id, scope, cwd).map_err(unverified)?;
     if other != remaining {
         return Err(format!("omp reported success but {id} at the other scope changed unexpectedly."));
     }
 
-    let toggle = match (harness, kind) {
-        ("claude", _) => scope_enabled(),
-        ("omp", ActionKind::Enable | ActionKind::Disable) => old.zip(target).and_then(|(old, new)| {
-            let was = old["enabled"] != false;
-            let now = new["enabled"] != false;
-            (was != now).then_some(now)
-        }),
-        _ => None,
-    };
+    let enabled = if harness == "claude" { scope_enabled() } else { None };
     let current = kind == ActionKind::Update && result.as_ref().is_some_and(|row| row["updateOutcome"] == "up_to_date");
-    if !verified(kind, old, target, toggle, current) {
+    let verified = match (kind, old, target) {
+        (ActionKind::Install, None, Some(_)) | (ActionKind::Remove, Some(_), None) => true,
+        (ActionKind::Update, Some(old), Some(new)) => {
+            current || old.get("version") != new.get("version") || old.get("lastUpdated") != new.get("lastUpdated")
+        }
+        (ActionKind::Enable | ActionKind::Disable, Some(old), Some(new)) => {
+            let requested = kind == ActionKind::Enable;
+            if harness == "omp" {
+                let was = old["enabled"] != false;
+                let now = new["enabled"] != false;
+                was != now && now == requested
+            } else {
+                enabled == Some(requested)
+            }
+        }
+        _ => false,
+    };
+    if !verified {
         if harness == "codex" {
             let state = if kind == ActionKind::Remove { "still installed" } else { "not installed" };
             return Err(format!("Codex reported success but {id} was {state}.{note}"));

@@ -5,6 +5,18 @@ pub(super) fn write(path: &Path, contents: &str) {
     std::fs::write(path, contents).unwrap();
 }
 
+#[test]
+fn desktop_plugin_wire_distinguishes_empty_components_from_failed_inspection() {
+    let mut details = Details { components: Ok(Vec::new()), ..Details::default() };
+    assert_eq!(serde_json::to_string(&details).unwrap(), r#"{"components":[],"componentsError":null,"facts":[],"warnings":[]}"#);
+    details.components = Err("unknown".into());
+    assert_eq!(serde_json::to_string(&details).unwrap(), r#"{"components":null,"componentsError":"unknown","facts":[],"warnings":[]}"#);
+    let server = Component { kind: ComponentKind::McpServer, name: "test".into() };
+    assert_eq!(serde_json::to_string(&server).unwrap(), r#"{"kind":"mcpServer","label":"MCP servers","name":"test"}"#);
+    assert_eq!(serde_json::to_string(&Capability::Native(ActionKind::AddMarketplace)).unwrap(),
+        r#"{"kind":"addMarketplace","label":"Add marketplace","mode":"native","text":null}"#);
+}
+
 const CODEX_INSTALLED: &str = r#"{"installed":[{"pluginId":"review@team","name":"review","marketplaceName":"team","version":"1.0"}],"available":[]}"#;
 
 #[tokio::test]

@@ -18,7 +18,7 @@ fn bundle() -> (tempfile::TempDir, Plugin) {
 #[tokio::test]
 async fn inspects_a_local_bundle_and_warns_about_what_it_runs() {
     let (_dir, plugin) = bundle();
-    let details = details(plugin).await;
+    let details = details(&plugin).await;
     let components = details.components.as_ref().unwrap();
     let listed: Vec<_> = components.iter().map(|component| (component.kind, component.name.as_str())).collect();
     assert_eq!(listed, [
@@ -41,7 +41,7 @@ async fn reads_both_mcp_manifest_shapes_and_omp_extensions() {
     let root = plugin.local.clone().unwrap();
     write(&root.join(".mcp.json"), r#"{"mcpServers":{"remote":{"url":"https://example.com"}}}"#);
     write(&root.join("package.json"), r#"{"name":"alpha","omp":{"extensions":["dist/index.js",{"name":"tools"}]}}"#);
-    let details = details(plugin).await;
+    let details = details(&plugin).await;
     let components = details.components.as_ref().unwrap();
     assert!(components.iter().any(|component| component.kind == ComponentKind::McpServer && component.name == "remote"));
     assert_eq!(components.iter().filter(|component| component.kind == ComponentKind::Extension).map(|component| component.name.as_str()).collect::<Vec<_>>(), ["dist/index.js", "tools"]);
@@ -54,7 +54,7 @@ async fn reads_a_codex_connector_bundle() {
     write(&dir.path().join(".codex-plugin/plugin.json"), r#"{"name":"github","license":"MIT","repository":"https://github.com/openai/plugins","apps":"./.app.json"}"#);
     write(&dir.path().join(".app.json"), r#"{"apps":{"github":{"id":"connector_1","required":true}}}"#);
     let plugin = Plugin { id: "github@remote".into(), name: "github".into(), local: Some(dir.path().to_owned()), ..Plugin::default() };
-    let details = details(plugin).await;
+    let details = details(&plugin).await;
     assert_eq!(details.components, Ok(Vec::new()), "an inspected connector bundle is known, not unknown");
     assert_eq!(details.facts, vec![("License", "MIT".to_owned()), ("Repository", "https://github.com/openai/plugins".to_owned()), ("Hosted apps", "github".to_owned())]);
     assert_eq!(details.warnings, ["Connects to hosted apps: github. Codex asks you to sign in to them."]);
@@ -62,10 +62,10 @@ async fn reads_a_codex_connector_bundle() {
 
 #[tokio::test]
 async fn a_missing_bundle_is_unknown_not_empty() {
-    let not_local = details(Plugin::default()).await;
+    let not_local = details(&Plugin::default()).await;
     assert_eq!(not_local.components.unwrap_err(), UNKNOWN);
     let installed = Plugin { local: Some(PathBuf::from("/definitely/absent")), ..Plugin::default() };
-    assert_eq!(details(installed).await.components.unwrap_err(), UNKNOWN);
+    assert_eq!(details(&installed).await.components.unwrap_err(), UNKNOWN);
 }
 
 #[tokio::test]
@@ -73,11 +73,11 @@ async fn a_malformed_manifest_fails_the_inspection_instead_of_listing_a_partial_
     let (_dir, plugin) = bundle();
     let root = plugin.local.as_deref().unwrap();
     write(&root.join("hooks/hooks.json"), "{not json");
-    let problem = details(plugin.clone()).await.components.unwrap_err();
+    let problem = details(&plugin).await.components.unwrap_err();
     assert!(problem.starts_with("Could not fully inspect the bundle:"), "{problem}");
     assert!(problem.contains("hooks/hooks.json"), "{problem}");
     write(&root.join("package.json"), "[]");
-    let details = details(plugin).await;
+    let details = details(&plugin).await;
     let problem = details.components.unwrap_err();
     assert!(problem.contains("hooks/hooks.json") && problem.contains("package.json"), "expected both inspection errors: {problem}");
     assert!(details.warnings.iter().any(|warning| warning.starts_with("Starts MCP servers:")));
@@ -94,7 +94,7 @@ async fn symlinks_are_not_followed() {
     std::fs::create_dir_all(root.join("skills")).unwrap();
     symlink(&outside, root.join("skills/escaped")).unwrap();
     symlink(outside.join("SKILL.md"), root.join("commands/link.md")).unwrap();
-    let details = details(plugin).await;
+    let details = details(&plugin).await;
     let components = details.components.unwrap();
     assert!(!components.iter().any(|component| component.name == "escaped" || component.name == "link"), "{components:?}");
 }

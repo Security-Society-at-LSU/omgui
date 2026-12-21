@@ -223,8 +223,8 @@ impl Outcome {
 
     #[track_caller]
     fn rejected(&self, reason: &str) {
-        assert!(!self.ok);
-        assert!(self.summary.contains(reason), "{}", self.summary);
+        assert!(!self.ok, "expected {reason:?} for {:?}", self.action);
+        assert!(self.summary.contains(reason), "{:?}: expected {reason:?}, got {}", self.action, self.summary);
     }
 }
 
@@ -345,15 +345,6 @@ impl Manager {
         self.script(dir.path(), ActionKind::Install, &script).await
     }
 
-    async fn reject_lists(&self, manager: &str, lists: &[&str]) {
-        let expected = format!("Not run: Unrecognized {manager} plugin list output.");
-        for list in lists {
-            let outcome = self.list_only(list).await;
-            assert!(!outcome.ok, "{:?}: {list}", outcome.action);
-            assert_eq!(outcome.summary, expected, "{:?}: {list}", outcome.action);
-        }
-    }
-
     async fn blocked(&self, kind: ActionKind, rows: &[Row], expected: &str) {
         let dir = tempfile::tempdir().unwrap();
         self.blocked_at(dir.path(), kind, &self.inventory(dir.path(), rows), expected).await;
@@ -376,10 +367,52 @@ impl Manager {
     }
 }
 
+#[tokio::test]
+async fn malformed_native_rows_reject_the_entire_plugin_list() {
+    for (cli, manager, lists) in [
+        (omp_scoped_run::CLI, "omp", &[
+            r#"{"npm":[]}"#,
+            r#"{"npm":[],"marketplace":[{"id":"code-review@team","scope":"user"}]}"#,
+            r#"{"marketplace":[{"id":"code-review@team","entries":[{"scope":"project"},{"scope":"project"}]},{"id":"other"}]}"#,
+        ][..]),
+        (claude_run::CLI, "Claude Code", &[
+            r#"[{"id":"code-review@team","scope":"project"}]"#,
+            r#"[{"id":"code-review@team","scope":"elsewhere","enabled":true}]"#,
+            r#"[{"id":"code-review@team","scope":"project","enabled":true}]"#,
+            r#"[{"id":"code-review@team","scope":"user","enabled":"yes"}]"#,
+            r#"[{"scope":"user","enabled":true}]"#,
+            r#"[{}]"#,
+        ][..]),
+        (codex_run::CLI, "Codex", &[
+            r#"{"available":[]}"#,
+            r#"{"installed":[{"pluginId":5,"installed":true}]}"#,
+            r#"{"installed":[{"pluginId":"code-review@team"}]}"#,
+            r#"{"installed":[{"pluginId":"code-review@team","installed":"yes"}]}"#,
+            r#"{"installed":[{"pluginId":"","installed":true}]}"#,
+            r#"{"installed":[{"pluginId":"code-review@team","installed":true},{"name":"other","installed":true}]}"#,
+        ][..]),
+    ] {
+        let expected = format!("Not run: Unrecognized {manager} plugin list output.");
+        for list in lists {
+            let outcome = cli.list_only(list).await;
+            assert!(!outcome.ok, "{:?}: {list}", outcome.action);
+            assert_eq!(outcome.summary, expected, "{:?}: {list}", outcome.action);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_truncated_list_is_rejected() {
+    for cli in [omp_scoped_run::CLI, codex_run::CLI] {
+        let message = format!("Not run: `{} plugin list --json` printed more than 1 MiB of output.", cli.harness);
+        cli.list_command(LARGE_OUTPUT).await.check(Err(&message));
+    }
+}
+
 mod omp_scoped_run {
     use super::*;
 
-    const CLI: Manager = Manager { harness: "omp", scope: "project" };
+    pub(super) const CLI: Manager = Manager { harness: "omp", scope: "project" };
 
     #[tokio::test]
     async fn install_is_verified_from_the_native_list() {
@@ -401,11 +434,6 @@ mod omp_scoped_run {
     }
 
     #[tokio::test]
-    async fn a_change_at_the_other_scope_is_a_failure() {
-        CLI.action(ActionKind::Install, &[USER], &[CHANGED_USER, NEW_PROJECT], "").await.rejected("the other scope changed unexpectedly");
-    }
-
-    #[tokio::test]
     async fn a_nonzero_exit_names_the_failed_verb_and_stderr() {
         let outcome = CLI.action(ActionKind::Install, &[], &[], "printf 'boom\\n' >&2\nexit 1").await
             .check(Err("omp could not install code-review@team (exit 1). boom"));
@@ -413,28 +441,16 @@ mod omp_scoped_run {
     }
 
     #[tokio::test]
-    async fn an_unrecognized_list_shape_is_a_failure() {
-        CLI.reject_lists("omp", &[
-            r#"{"npm":[]}"#,
-            r#"{"npm":[],"marketplace":[{"id":"code-review@team","scope":"user"}]}"#,
-            r#"{"marketplace":[{"id":"code-review@team","entries":[{"scope":"project"},{"scope":"project"}]},{"id":"other"}]}"#,
-        ]).await;
-    }
-
-    #[tokio::test]
-    async fn disabling_an_already_disabled_plugin_is_a_failure() {
-        CLI.action(ActionKind::Disable, &[DISABLED], &[DISABLED], "exit 0").await.rejected("still disabled at project scope");
-    }
-
-    #[tokio::test]
-    async fn updating_a_plugin_that_was_absent_is_a_failure() {
-        CLI.action(ActionKind::Update, &[], &[NEW_PROJECT], "").await.rejected("is still not installed at project scope");
-    }
-
-    #[tokio::test]
-    async fn duplicate_entries_at_the_verified_scope_are_ambiguous() {
+    async fn rejected_scope_transitions_report_the_native_list_evidence() {
         let duplicate = [PROJECT, PROJECT];
-        CLI.action(ActionKind::Disable, &duplicate, &duplicate, "exit 0").await.rejected("more than once at project scope");
+        for (kind, before, after, command, reason) in [
+            (ActionKind::Install, &[USER][..], &[CHANGED_USER, NEW_PROJECT][..], "", "the other scope changed unexpectedly"),
+            (ActionKind::Disable, &[DISABLED][..], &[DISABLED][..], "exit 0", "still disabled at project scope"),
+            (ActionKind::Update, &[][..], &[NEW_PROJECT][..], "", "is still not installed at project scope"),
+            (ActionKind::Disable, &duplicate[..], &duplicate[..], "exit 0", "more than once at project scope"),
+        ] {
+            CLI.action(kind, before, after, command).await.rejected(reason);
+        }
     }
 
     #[test]
@@ -453,18 +469,12 @@ mod omp_scoped_run {
         Manager { scope: "user", ..CLI }.action(ActionKind::Install, &[], &[installed], LARGE_OUTPUT).await
             .check(Ok("Installed code-review@team at user scope (1). omp's output exceeded 1 MiB and was truncated."));
     }
-
-    #[tokio::test]
-    async fn a_truncated_list_is_rejected() {
-        let outcome = CLI.list_command(LARGE_OUTPUT).await;
-        outcome.rejected("more than 1 MiB");
-    }
 }
 
 mod claude_run {
     use super::*;
 
-    const CLI: Manager = Manager { harness: "claude", scope: "project" };
+    pub(super) const CLI: Manager = Manager { harness: "claude", scope: "project" };
 
     fn result(json: &str) -> String { format!("printf '%s\\n' '{json}'") }
 
@@ -508,8 +518,12 @@ mod claude_run {
 
     #[tokio::test]
     async fn disable_is_verified_from_the_scope_settings() {
-        let outcome = disable(&CLI, &[USER, PROJECT], &[DISABLED_USER, DISABLED]).await;
-        outcome.check(Ok("Disabled code-review@team at project scope."));
+        for (scope, before, after, expected) in [
+            ("project", &[USER, PROJECT][..], &[DISABLED_USER, DISABLED][..], "Disabled code-review@team at project scope."),
+            ("user", &[USER][..], &[DISABLED_USER][..], "Disabled code-review@team at user scope."),
+        ] {
+            disable(&Manager { scope, ..CLI }, before, after).await.check(Ok(expected));
+        }
     }
 
     #[tokio::test]
@@ -529,12 +543,6 @@ mod claude_run {
         let body = format!(r#"printf '%s' '{{"enabledPlugins":{{"code-review@team":false}}}}' > '{folder}/settings.json'
 printf '%s\n' '{success}'"#);
         cli.run_at(dir.path(), ActionKind::Disable, before, after, &body).await
-    }
-
-    #[tokio::test]
-    async fn user_scope_disable_is_verified_from_user_settings() {
-        let outcome = disable(&Manager { scope: "user", ..CLI }, &[USER], &[DISABLED_USER]).await;
-        outcome.check(Ok("Disabled code-review@team at user scope."));
     }
 
     #[tokio::test]
@@ -562,38 +570,22 @@ printf '%s\n' '{success}'"#);
     }
 
     #[tokio::test]
-    async fn a_malformed_list_is_not_read_as_an_empty_one() {
-        CLI.reject_lists("Claude Code", &[
-            r#"[{"id":"code-review@team","scope":"project"}]"#,
-            r#"[{"id":"code-review@team","scope":"elsewhere","enabled":true}]"#,
-            r#"[{"id":"code-review@team","scope":"project","enabled":true}]"#,
-            r#"[{"id":"code-review@team","scope":"user","enabled":"yes"}]"#,
-            r#"[{"scope":"user","enabled":true}]"#,
-            r#"[{}]"#,
-        ]).await;
-    }
-
-    #[tokio::test]
     async fn an_update_without_a_change_is_a_failure() {
         reported_success(ActionKind::Update, "update", &[PROJECT], &[PROJECT]).await
             .check(Err("Claude Code reported success but code-review@team is still unchanged at project scope."));
     }
 
     #[tokio::test]
-    async fn an_unreadable_result_line_is_a_failure() {
-        let body = "printf '%s\\n' '{not json'";
-        CLI.action(ActionKind::Install, &[], &[], body).await.rejected("result line is unreadable JSON");
-    }
-
-    #[tokio::test]
-    async fn only_the_last_result_line_is_parsed() {
-        let body = "printf '%s\\n' '{\"outcome\":\"ok\",\"updateOutcome\":\"up_to_date\"}'\nprintf '%s\\n' '{still not json'";
-        CLI.action(ActionKind::Install, &[], &[], body).await.rejected("result line is unreadable JSON");
-    }
-
-    #[tokio::test]
-    async fn a_truncated_action_output_is_rejected() {
-        CLI.action(ActionKind::Install, &[], &[], &format!("{LARGE_OUTPUT}\nexit 0")).await.rejected("truncated");
+    async fn claude_requires_a_readable_untruncated_final_result() {
+        let truncated = format!("{LARGE_OUTPUT}\nexit 0");
+        for (body, reason) in [
+            ("printf '%s\\n' '{not json'", "result line is unreadable JSON"),
+            ("printf '%s\\n' '{\"outcome\":\"ok\",\"updateOutcome\":\"up_to_date\"}'\nprintf '%s\\n' '{still not json'", "result line is unreadable JSON"),
+            (truncated.as_str(), "truncated"),
+        ] {
+            let outcome = CLI.action(ActionKind::Install, &[], &[], body).await;
+            assert!(!outcome.ok && outcome.summary.contains(reason), "{body}: expected {reason}, got {}", outcome.summary);
+        }
     }
 }
 
@@ -614,7 +606,7 @@ async fn failed_readback_keeps_the_successful_commands_evidence() {
 mod codex_run {
     use super::*;
 
-    const CLI: Manager = Manager { harness: "codex", scope: "user" };
+    pub(super) const CLI: Manager = Manager { harness: "codex", scope: "user" };
     const ABSENT: &str = r#"{"installed":[{"pluginId":"code-review@team","installed":false}]}"#;
 
     #[test]
@@ -676,51 +668,25 @@ mod codex_run {
     }
 
     #[tokio::test]
-    async fn removing_an_absent_plugin_stops_before_running_codex() {
-        CLI.blocked(ActionKind::Remove, &[], "code-review@team is not installed in Codex.").await;
-    }
-
-    #[tokio::test]
-    async fn installing_an_installed_plugin_stops_before_running_codex() {
+    async fn lifecycle_preconditions_stop_before_running_codex() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = "code-review@team is not installed in Codex.";
+        CLI.blocked(ActionKind::Remove, &[], absent).await;
+        CLI.blocked_at(dir.path(), ActionKind::Remove, ABSENT, absent).await;
         CLI.blocked(ActionKind::Install, &[USER], "code-review@team is already installed in Codex.").await;
     }
 
     #[tokio::test]
-    async fn success_without_the_plugin_in_the_list_is_a_failure() {
-        let body = "printf '{\"pluginId\":\"code-review@team\"}\\n'\nexit 0";
-        let outcome = CLI.action(ActionKind::Install, &[], &[], body).await
-            .check(Err("Codex reported success but code-review@team was not installed."));
-        assert_eq!(outcome.code, Some(0));
-    }
-
-    #[tokio::test]
-    async fn a_missing_plugin_exit_names_the_stderr() {
-        let body = "printf 'Error: plugin `nope` was not found in marketplace `omgui-test`\\n' >&2\nexit 1";
-        let outcome = CLI.action(ActionKind::Install, &[], &[], body).await
-            .check(Err("Codex could not add code-review@team (exit 1). Error: plugin `nope` was not found in marketplace `omgui-test`"));
-        assert_eq!(outcome.code, Some(1));
-    }
-
-    #[tokio::test]
-    async fn an_unrecognized_list_is_a_failure() {
-        CLI.reject_lists("Codex", &[r#"{"available":[]}"#]).await;
-    }
-
-    #[tokio::test]
-    async fn a_truncated_list_is_rejected() {
-        let outcome = CLI.list_command(LARGE_OUTPUT).await;
-        outcome.check(Err("Not run: `codex plugin list --json` printed more than 1 MiB of output."));
-    }
-
-    #[tokio::test]
-    async fn one_malformed_installed_row_rejects_the_snapshot() {
-        CLI.reject_lists("Codex", &[
-            r#"{"installed":[{"pluginId":5,"installed":true}]}"#,
-            r#"{"installed":[{"pluginId":"code-review@team"}]}"#,
-            r#"{"installed":[{"pluginId":"code-review@team","installed":"yes"}]}"#,
-            r#"{"installed":[{"pluginId":"","installed":true}]}"#,
-            r#"{"installed":[{"pluginId":"code-review@team","installed":true},{"name":"other","installed":true}]}"#,
-        ]).await;
+    async fn failed_install_keeps_the_exit_code_and_diagnostic() {
+        for (code, body, summary) in [
+            (0, "printf '{\"pluginId\":\"code-review@team\"}\\n'\nexit 0",
+                "Codex reported success but code-review@team was not installed."),
+            (1, "printf 'Error: plugin `nope` was not found in marketplace `omgui-test`\\n' >&2\nexit 1",
+                "Codex could not add code-review@team (exit 1). Error: plugin `nope` was not found in marketplace `omgui-test`"),
+        ] {
+            let outcome = CLI.action(ActionKind::Install, &[], &[], body).await.check(Err(summary));
+            assert_eq!(outcome.code, Some(code));
+        }
     }
 
     #[tokio::test]
@@ -728,12 +694,6 @@ mod codex_run {
         let outcome = CLI.list_only("{\"installed\":[]}\nWARNING: after").await;
         assert!(!outcome.ok);
         assert!(outcome.summary.starts_with("Not run: `codex plugin list --json` printed unreadable JSON: "), "{}", outcome.summary);
-    }
-
-    #[tokio::test]
-    async fn a_row_codex_reports_as_not_installed_counts_as_absent() {
-        let dir = tempfile::tempdir().unwrap();
-        CLI.blocked_at(dir.path(), ActionKind::Remove, ABSENT, "code-review@team is not installed in Codex.").await;
     }
 
     #[tokio::test]

@@ -130,11 +130,27 @@ pub struct Component {
     pub name: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+impl Serialize for Component {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Row<'a> { kind: ComponentKind, label: &'static str, name: &'a str }
+        Row { kind: self.kind, label: self.kind.label(), name: &self.name }.serialize(serializer)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Details {
+    #[serde(flatten, serialize_with = "serialize_components")]
     pub components: Result<Vec<Component>, String>,
     pub facts: Vec<(&'static str, String)>,
     pub warnings: Vec<String>,
+}
+
+fn serialize_components<S: serde::Serializer>(components: &Result<Vec<Component>, String>, serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct State<'a> { components: Option<&'a [Component]>, components_error: Option<&'a String> }
+    State { components: components.as_deref().ok(), components_error: components.as_ref().err() }.serialize(serializer)
 }
 
 impl Default for Details {
@@ -165,6 +181,19 @@ pub enum Capability {
     Native(ActionKind),
     Handoff(ActionKind, String),
     Unavailable(ActionKind, String),
+}
+
+impl Serialize for Capability {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Row<'a> { kind: ActionKind, label: &'static str, mode: &'static str, text: Option<&'a str> }
+        let (kind, mode, text) = match self {
+            Self::Native(kind) => (*kind, "native", None),
+            Self::Handoff(kind, text) => (*kind, "handoff", Some(text.as_str())),
+            Self::Unavailable(kind, text) => (*kind, "unavailable", Some(text.as_str())),
+        };
+        Row { kind, label: kind.label(), mode, text }.serialize(serializer)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

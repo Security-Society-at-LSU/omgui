@@ -6,9 +6,13 @@ use std::path::{Path, PathBuf};
 const UNKNOWN: &str = "Unknown until installed: the bundle is not on this computer.";
 const LIMIT: usize = 1000;
 
-pub async fn details(plugin: Plugin) -> Details {
-    if let Some(details) = plugin.native_details { return details }
-    tokio::task::spawn_blocking(move || inspect(plugin.local.as_deref())).await.unwrap_or_default()
+pub fn details(plugin: &Plugin) -> impl Future<Output = Details> + use<> {
+    let native = plugin.native_details.clone();
+    let local = plugin.local.clone();
+    async move {
+        if let Some(details) = native { return details }
+        tokio::task::spawn_blocking(move || inspect(local.as_deref())).await.unwrap_or_default()
+    }
 }
 
 fn collect<T: Default>(item: Result<T, String>, problems: &mut Vec<String>) -> T {
