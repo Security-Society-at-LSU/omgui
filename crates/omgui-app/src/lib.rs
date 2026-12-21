@@ -165,12 +165,13 @@ impl Application {
         CloseRegistration { app: self.clone(), id: id.to_owned(), key }
     }
 
-    fn take_close_hooks(&self, id: &str) -> Vec<CloseHook> {
-        self.0.closers.locked().remove(id).map(|hooks| hooks.into_values().collect()).unwrap_or_default()
-    }
-
-    pub(crate) async fn run_close_hooks(&self, id: &str) {
-        futures::future::join_all(self.take_close_hooks(id).into_iter().map(|hook| hook())).await;
+    fn take_close_hooks(&self, id: &str) -> impl Future<Output = ()> + use<> {
+        let hooks = self.0.closers.locked().remove(id);
+        async move {
+            if let Some(hooks) = hooks {
+                futures::future::join_all(hooks.into_values().map(|hook| hook())).await;
+            }
+        }
     }
 }
 

@@ -226,7 +226,7 @@ impl CloseSession {
             let mut state = self.slot.state.locked();
             (state.bound.take(), state.retiring.take())
         };
-        self.app.run_close_hooks(&self.id).await;
+        self.app.take_close_hooks(&self.id).await;
         let retired = match retiring {
             Some(previous) => previous.shutdown.await,
             None => Ok(()),
@@ -315,9 +315,8 @@ impl Application {
         let harness = adapter.harness();
         let settings = self.config().load_shared()?;
         if !settings.interop.target(harness) { return fail(Errc::PermissionDenied, "target_disabled"); }
-        if matches!(harness, "claude-code" | "codex" | "opencode") && !adapter.launch_review(cwd)?.is_empty() {
-            return fail(Errc::PermissionDenied, "launch_review_required: start a new delegation to review repository startup files");
-        }
+        Errc::PermissionDenied.reject_if(matches!(harness, "claude-code" | "codex" | "opencode") && !adapter.launch_review(cwd)?.is_empty(),
+            "launch_review_required: start a new delegation to review repository startup files")?;
         if !adapter.delegation_support().supports_any(true) { adapter.availability().await; }
         let support = adapter.delegation_support();
         let setting = settings.interop.allow_unverified_levels(harness);
@@ -329,9 +328,8 @@ impl Application {
         })?;
         if let Some(root) = recorded {
             let old = root.str_attr(attr::DELEGATED_ACCESS_CAVEAT);
-            if caveat.as_deref() != old && !crate::delegation::legacy_agy_ask_caveat(harness, access, old, caveat.as_deref()) {
-                return fail(Errc::Unsupported, "target_access_unsupported: the delegated access status changed since this session was recorded");
-            }
+            Errc::Unsupported.reject_if(caveat.as_deref() != old && !crate::delegation::legacy_agy_ask_caveat(harness, access, old, caveat.as_deref()),
+                "target_access_unsupported: the delegated access status changed since this session was recorded")?;
             if let Some(reason) = adapter.interop_restriction() { return fail(Errc::Unsupported, reason); }
         }
         config.delegated_access = Some(access);
@@ -478,7 +476,7 @@ impl Application {
             }
             (state.retiring.as_ref().map(|old| old.shutdown.clone()), state.bound.take())
         };
-        self.run_close_hooks(id).await;
+        self.take_close_hooks(id).await;
         if let Some(mut closed) = closed {
             closed.settle(false).await;
             self.forget_decisions(id, &closed.decisions);
@@ -605,7 +603,7 @@ impl Application {
         let hooks = self.take_close_hooks(id);
         let retire = async move {
             if let Some(previous) = previous { let _ = previous.shutdown.await; }
-            futures::future::join_all(hooks.into_iter().map(|hook| hook())).await;
+            hooks.await;
             bound.settle(false).await;
             bound.running.shutdown().await
         }.boxed().shared();
@@ -616,7 +614,7 @@ impl Application {
     }
 
     pub(super) async fn unbind_closed(&self, id: &str) {
-        self.run_close_hooks(id).await;
+        self.take_close_hooks(id).await;
         let closed = self.existing_slot(id).and_then(|slot| slot.state.locked().bound.take());
         if let Some(mut bound) = closed {
             bound.settle(false).await;
@@ -863,9 +861,8 @@ impl Application {
         decision: NodeId, by: &str, verdict: plan::Verdict) -> Result<()> {
         let dom = live.writer.with_dom(Dom::clone);
         let reg = self.require_adapter(running.harness())?;
-        if !app_plan_active(&reg, &dom) || !dom.get(decision).is_some_and(Node::is_waiting_decision) {
-            return fail(Errc::Conflict, "the plan review is no longer waiting");
-        }
+        Errc::Conflict.reject_if(!app_plan_active(&reg, &dom) || !dom.get(decision).is_some_and(Node::is_waiting_decision),
+            "the plan review is no longer waiting")?;
         let executes = matches!(&verdict, plan::Verdict::Approve | plan::Verdict::Edit(_));
         if executes { plan_transition_ready(&dom, Some(decision), binding_busy(slot, running))?; }
         let by = if by.is_empty() { self.node() } else { by };
@@ -894,12 +891,10 @@ impl Application {
         let active = app_plan_active(&reg, &dom);
         let restricted = running.as_ref().is_some_and(|running| running.plan_only());
         match mode {
-            SessionMode::Plan if restricted => Ok(()),
-            SessionMode::Plan => {
+            SessionMode::Plan if !restricted => {
                 let running = running.ok_or_else(|| missing_binding(id))?;
-                if running.state() != SessionState::Idle || running.has_pending_input() || slot.has_queued(&running) || crate::delegation::sessions::dom_busy(&dom) {
-                    return fail(Errc::Busy, "Wait until the current turn ends");
-                }
+                session_controls::idle(running.as_ref())?;
+                Errc::Busy.reject_if(slot.has_queued(&running) || crate::delegation::sessions::dom_busy(&dom), session_controls::WAIT_FOR_TURN)?;
                 self.check_live_plan(&reg, harness, running.as_ref(), &dom)?;
                 self.swap_restriction(&slot, id, &running, &reg, true).await?;
                 plan::begin(&live.writer.with_dom(Dom::clone), live.writer.as_ref())?;

@@ -45,10 +45,8 @@ fn check_model(reg: &RegisteredAdapter, model: &str) -> Result<()> {
     check_choice("model", model, 512)?;
     Errc::Unsupported.reject_if(reg.adapter.capabilities().model_switch == ModelSwitch::Never,
         "This harness does not offer model switching")?;
-    if reg.adapter.harness() == OMP && omgui_settings_api::selector::split_model(model).is_none() {
-        return fail(Errc::InvalidArgument, "Choose a provider/model from the OMP catalog");
-    }
-    Ok(())
+    Errc::InvalidArgument.reject_if(reg.adapter.harness() == OMP && omgui_settings_api::selector::split_model(model).is_none(),
+        "Choose a provider/model from the OMP catalog")
 }
 
 fn check_effort(reg: &RegisteredAdapter, effort: &str) -> Result<()> {
@@ -65,7 +63,8 @@ fn check_model_effort(models: &[ModelChoice], model: Option<&str>, effort: &str)
     Ok(())
 }
 
-fn parse_mode(mode: &str) -> Result<SessionMode> {
+fn parse_mode(mode: &str, delegated: bool) -> Result<SessionMode> {
+    Errc::PermissionDenied.reject_if(delegated, "Chat mode is fixed for delegated sessions")?;
     SessionMode::parse(mode).ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "Unknown chat mode"))
 }
 
@@ -75,7 +74,10 @@ fn check_role(reg: &RegisteredAdapter, role: &str) -> Result<()> {
     Errc::Unsupported.reject_if(!supported, "This harness does not offer model roles")
 }
 
-fn check_permission(reg: &RegisteredAdapter, mode: &str) -> Result<()> {
+const LOCKED_PERMISSION: &str = "Delegated access is fixed by its grant";
+
+fn check_permission(reg: &RegisteredAdapter, mode: &str, delegated: bool) -> Result<()> {
+    Errc::PermissionDenied.reject_if(delegated, LOCKED_PERMISSION)?;
     Errc::Unsupported.reject_if(!reg.approval_modes.contains(&mode),
         "This permission mode is not supported by the session's harness")
 }
@@ -155,9 +157,10 @@ fn normalize_models(models: &mut Vec<ModelChoice>) {
     models.dedup_by(|left, right| left.id == right.id);
 }
 
-fn idle(running: &dyn HarnessSession) -> Result<()> {
-    Errc::Busy.reject_if(running.state() != SessionState::Idle || running.has_pending_input(),
-        "Wait until the current turn ends")
+pub(super) const WAIT_FOR_TURN: &str = "Wait until the current turn ends";
+
+pub(super) fn idle(running: &dyn HarnessSession) -> Result<()> {
+    Errc::Busy.reject_if(running.state() != SessionState::Idle || running.has_pending_input(), WAIT_FOR_TURN)
 }
 
 impl Application {
@@ -190,12 +193,10 @@ impl Application {
             config.effort = Some(effort);
         }
         if let Some(mode) = choices.mode {
-            if config.delegated_access.is_some() { return fail(Errc::PermissionDenied, "Chat mode is fixed for delegated sessions"); }
-            config.mode = Some(parse_mode(&mode)?);
+            config.mode = Some(parse_mode(&mode, config.delegated_access.is_some())?);
         }
         if let Some(mode) = choices.permission {
-            if config.delegated_access.is_some() { return fail(Errc::PermissionDenied, "Delegated access is fixed by its grant"); }
-            check_permission(&reg, &mode)?;
+            check_permission(&reg, &mode, config.delegated_access.is_some())?;
             let pref = new_preference(mode);
             config.approval_mode = Some(pref.mode);
             config.approval_selection = Some(pref.selection);
@@ -335,15 +336,12 @@ impl Application {
     pub async fn set_session_control(&self, id: &str, selection: Selection) -> Result<Option<String>> {
         let locked = || read_journal(self.library(), id, |dom| root(dom).map(permission_is_locked))?;
         if let Selection::Mode(mode) = &selection {
-            Errc::PermissionDenied.reject_if(locked()?, "Chat mode is fixed for delegated sessions")?;
-            self.set_mode(id, parse_mode(mode)?).await?;
+            self.set_mode(id, parse_mode(mode, locked()?)?).await?;
             return Ok(None);
         }
         let slot = self.slot(id)?;
         let _lane = slot.lane.write().await;
-        if matches!(selection, Selection::Permission(_)) && locked()? {
-            return fail(Errc::PermissionDenied, "Delegated access is fixed by its grant");
-        }
+        Errc::PermissionDenied.reject_if(matches!(selection, Selection::Permission(_)) && locked()?, LOCKED_PERMISSION)?;
         let running = slot.binding();
         let read = |dom: &Dom| root(dom).map(|root| (root.clone(), dom.waiting_decisions().len()));
         let (writer, (ref root, waiting)) = if running.is_some() {
@@ -358,8 +356,7 @@ impl Application {
         let reg = self.require_adapter(harness)?;
         match selection {
             Selection::Permission(mode) => {
-                if permission_is_locked(root) { return fail(Errc::PermissionDenied, "Delegated access is fixed by its grant"); }
-                check_permission(&reg, &mode)?;
+                check_permission(&reg, &mode, permission_is_locked(root))?;
                 if !reg.adapter.capabilities().has(Feature::PlanMode) && root.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str())
                     && let Some(reason) = crate::plan_access_block(false, reg.approval_modes, &mode)
                 { return fail(Errc::PermissionDenied, reason); }
@@ -400,22 +397,17 @@ impl Application {
             }
             Selection::Goal(_) | Selection::PauseGoal | Selection::ResumeGoal => {
                 if harness != OMP { return fail(Errc::Unsupported, "Goals require OMP"); }
-                if permission_is_locked(root) || root.str_attr(attr::NODE) != Some(self.node()) {
-                    return fail(Errc::PermissionDenied, "Goals require a local, non-delegated session");
-                }
+                Errc::PermissionDenied.reject_if(permission_is_locked(root) || root.str_attr(attr::NODE) != Some(self.node()),
+                    "Goals require a local, non-delegated session")?;
                 let running = running.ok_or_else(|| omgui_util_api::error::err(Errc::Closed, "Resume the session first"))?;
-                if running.plan_only() || root.str_attr(attr::MODE) == Some("plan") {
-                    return fail(Errc::PermissionDenied, "Leave Plan mode before starting a goal");
-                }
-                if waiting > 0 || slot.has_queued(&running) {
-                    return fail(Errc::Busy, "Finish pending decisions and queued messages first");
-                }
+                Errc::PermissionDenied.reject_if(running.plan_only() || root.str_attr(attr::MODE) == Some("plan"),
+                    "Leave Plan mode before starting a goal")?;
+                Errc::Busy.reject_if(waiting > 0 || slot.has_queued(&running),
+                    "Finish pending decisions and queued messages first")?;
                 if !matches!(selection, Selection::PauseGoal) { idle(running.as_ref())?; }
                 let op = match selection {
                     Selection::Goal(objective) => {
-                        if objective.trim().is_empty() || objective.contains('\0') {
-                            return fail(Errc::InvalidArgument, "Enter a goal");
-                        }
+                        Errc::InvalidArgument.reject_if(objective.trim().is_empty() || objective.contains('\0'), "Enter a goal")?;
                         GoalOp::Create { objective, token_budget: None }
                     }
                     Selection::ResumeGoal => GoalOp::Resume,
