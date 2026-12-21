@@ -47,6 +47,8 @@ struct BindingSink {
 }
 
 impl PatchSink for BindingSink {
+    fn read(&self, f: &mut dyn FnMut(&Dom)) { self.writer.read(f); }
+
     fn commit_at(&self, draft: Draft, ts: i64) -> Result<Patch> {
         let _admission = if matches!(draft, Draft::Insert { kind: ElementKind::Turn | ElementKind::Decision, .. }) {
             let retired = self.retired.locked();

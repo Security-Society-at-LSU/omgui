@@ -21,6 +21,8 @@ pub struct WatchSink {
 }
 
 impl PatchSink for WatchSink {
+    fn read(&self, f: &mut dyn FnMut(&Dom)) { self.inner.read(f); }
+
     fn commit_at(&self, draft: Draft, ts: i64) -> Result<Patch> {
         self.inner.commit_at(draft, ts).inspect(|patch| { self.seq.send_replace(patch.seq); })
     }

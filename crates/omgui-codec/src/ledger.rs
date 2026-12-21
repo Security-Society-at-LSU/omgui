@@ -1,9 +1,9 @@
 use omgui_journal::editor_files::JournalPrompt;
+use omgui_journal::todo::is_harness_root_todo;
 use omgui_harness_api::{Prompt, SessionState};
 use omgui_core_api::writer::DomWriter;
-use omgui_core_api::{CallStatus, DecisionStatus, Dom, Draft, ElementKind as E, MessageKind, MessageStatus, Node, NodeId, Role, TodoState, TurnStatus, Value, attr};
+use omgui_core_api::{CallStatus, DecisionStatus, Dom, Draft, ElementKind as E, MessageKind, MessageStatus, NodeId, Role, TurnStatus, Value, attr};
 use omgui_util_api::error::Result;
-use std::borrow::Cow;
 
 pub fn approval_options(session: bool) -> Value {
     use omgui_core_api::answer;
@@ -156,70 +156,27 @@ impl TurnLedger {
     }
 }
 
-struct Todo {
-    node: NodeId,
-    text: String,
-    status: Cow<'static, str>,
-    priority: Option<String>,
-    legacy: bool,
-    raw: bool,
-}
-
-pub struct TodoList {
-    rows: Vec<Todo>,
-    priority: &'static str,
-    default_priority: Option<&'static str>,
-    raw_status: Option<&'static str>,
-}
-
-impl TodoList {
-    pub fn new(priority: &'static str, default_priority: Option<&'static str>, raw_status: Option<&'static str>) -> Self {
-        Self { rows: Vec::new(), priority, default_priority, raw_status }
-    }
-
-    pub fn restore(&mut self, todo: &Node) {
-        let raw = self.raw_status.and_then(|key| todo.str_attr(key));
-        let status = match (raw, todo.str_attr(attr::STATE)) {
-            (Some(raw), _) => Cow::Owned(raw.to_owned()),
-            (_, Some("done")) => Cow::Borrowed("completed"),
-            (_, Some(name)) if self.raw_status.is_some() => Cow::Owned(name.to_owned()),
-            (_, name) => Cow::Borrowed(name.and_then(TodoState::parse).unwrap_or(TodoState::Pending).as_str()),
-        };
-        let priority = todo.str_attr(self.priority).or(self.default_priority).map(str::to_owned);
-        let legacy = todo.str_attr(attr::ORIGIN).is_none();
-        self.rows.push(Todo { node: todo.id, text: todo.text.clone(), status, priority, legacy, raw: raw.is_some() });
-    }
-
-    pub fn sync(&mut self, w: &DomWriter, session: NodeId, entries: impl ExactSizeIterator<Item = (String, Cow<'static, str>, Option<String>)>) -> Result<()> {
-        let kept = entries.len();
-        for (index, (text, status, priority)) in entries.enumerate() {
-            let state = if status == "completed" { Some(TodoState::Done) } else { TodoState::parse(&status) };
-            let raw = self.raw_status.filter(|_| state.is_none());
-            let state = state.unwrap_or(TodoState::Pending);
-            let Some(row) = self.rows.get_mut(index) else {
-                let attrs = [(attr::STATE, Value::from(state)), (attr::ORIGIN, "harness".into())].into_iter()
-                    .chain(raw.map(|key| (key, status.as_ref().into())))
-                    .chain(priority.as_deref().filter(|p| Some(*p) != self.default_priority).map(|p| (self.priority, p.into())));
-                let node = w.insert(session, E::Todo, attrs, text.as_str())?;
-                self.rows.push(Todo { node, text, status, priority, legacy: false, raw: raw.is_some() });
+pub fn sync_todos<const N: usize>(
+    w: &DomWriter, session: NodeId, rows: impl IntoIterator<Item = (String, [(&'static str, Option<Value>); N])>,
+) -> Result<()> {
+    let mut rows = rows.into_iter();
+    let mut drafts = Vec::new();
+    w.read(&mut |dom| {
+        let Some(root) = dom.get(session) else { return };
+        for node in dom.children(session).filter(|node| is_harness_root_todo(root, node)) {
+            let Some((text, attrs)) = rows.next() else {
+                drafts.push(Draft::remove(node.id));
                 continue;
             };
-            if row.legacy {
-                w.set(row.node, attr::ORIGIN, "harness")?;
-                if self.raw_status.is_some() { row.legacy = false; }
-            }
-            update_attr(w, row.node, omgui_core_api::schema::TEXT, Some(row.text.as_str()), Some(text.as_str()))?;
-            if row.status != status || (row.raw && raw.is_none()) {
-                w.set(row.node, attr::STATE, state)?;
-                if let Some(key) = self.raw_status {
-                    let previous = row.raw.then_some(row.status.as_ref());
-                    update_attr(w, row.node, key, previous, raw.map(|_| status.as_ref()))?;
-                    row.raw = raw.is_some();
-                }
-            }
-            update_attr(w, row.node, self.priority, row.priority.as_deref(), priority.as_deref())?;
-            *row = Todo { text, status, priority, legacy: false, ..*row };
+            if node.text != text { drafts.push(Draft::set_text(node.id, text)); }
+            drafts.extend(attrs.into_iter().chain([(attr::ORIGIN, Some("harness".into()))])
+                .filter(|(name, value)| node.attr(name) != value.as_ref())
+                .map(|(name, value)| Draft::Set { node: node.id, name: name.into(), value }));
         }
-        self.rows.drain(kept..).try_for_each(|row| w.remove(row.node))
-    }
+    });
+    drafts.into_iter().try_for_each(|draft| w.commit(draft).map(drop))?;
+    rows.try_for_each(|(text, attrs)| {
+        let attrs = attrs.into_iter().filter_map(|(name, value)| Some((name, value?))).chain([(attr::ORIGIN, "harness".into())]);
+        w.insert(session, E::Todo, attrs, &text).map(drop)
+    })
 }

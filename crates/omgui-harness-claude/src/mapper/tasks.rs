@@ -1,4 +1,5 @@
 use super::{DomWriter, Draft, E, NodeId, Result, TodoState, V, Value, attr};
+use omgui_codec::ledger::sync_todos;
 use omgui_core_api::Dom;
 use std::collections::{HashMap, HashSet};
 
@@ -8,7 +9,6 @@ pub(crate) const STRUCTURED_RESULT: &str = "x-claude-task-result";
 #[derive(Clone, Default)]
 pub(crate) struct TaskLists {
     pub(super) tasks: HashMap<String, Vec<TaskRow>>,
-    pub(super) todos: Vec<NodeId>,
 }
 
 fn todo_attrs(state: TodoState) -> [(&'static str, V); 2] {
@@ -119,23 +119,6 @@ fn listed_tasks<'a>(structured: &'a Value, text: &'a str) -> Option<Vec<ListedTa
 }
 
 impl TaskLists {
-    fn write_todos(&mut self, w: &DomWriter<'_>, root: NodeId, todos: &[(&str, TodoState)]) -> Result<()> {
-        for (index, &(text, state)) in todos.iter().enumerate() {
-            if let Some(node) = self.todos.get(index).copied() {
-                w.set_text(node, text)?;
-                w.set(node, attr::STATE, state)?;
-            } else {
-                let node = w.insert(root, E::Todo, todo_attrs(state), text)?;
-                self.todos.push(node);
-            }
-        }
-        while self.todos.len() > todos.len() {
-            w.remove(*self.todos.last().unwrap())?;
-            self.todos.pop();
-        }
-        Ok(())
-    }
-
     fn store_task(writer: &DomWriter<'_>, turn: NodeId, id: &str, subject: String, state: TodoState, rows: &mut Vec<TaskRow>) -> Result<()> {
         if let Some(row) = rows.last_mut().filter(|row| row.turn == turn) {
             writer.set_text(row.node, &subject)?;
@@ -189,7 +172,7 @@ impl TaskLists {
                     Some((todo["content"].as_str()?, status(todo["status"].as_str()?, true)?))
                 }).collect();
                 let Some(rows) = rows else { return Ok(false) };
-                self.write_todos(w, root, &rows)?;
+                sync_todos(w, root, rows.iter().map(|&(text, state)| (text.to_owned(), [(attr::STATE, Some(state.into()))])))?;
                 let snapshot = rows.into_iter().flat_map(|(text, state)| [text.into(), state.into()]).collect();
                 attrs.push((TODO_SNAPSHOT, V::List(snapshot)));
             }

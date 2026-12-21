@@ -1,11 +1,10 @@
 use omgui_journal::editor_files::JournalPrompt;
-use omgui_codec::ledger::{TodoList, TurnLedger, insert_result, sync_attr, update_attr};
+use omgui_codec::ledger::{TurnLedger, insert_result, sync_attr, sync_todos, update_attr};
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::{Answer, Prompt, SessionState};
 use omgui_harness_runtime::SessionConfig;
 use omgui_core_api::writer::DomWriter;
-use omgui_journal::todo::is_harness_root_todo;
-use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as K, JobKind, JobStatus, MessageKind, MessageStatus, Node, Role, SCHEMA_VERSION, TextUpdate, TurnStatus, Value, attr};
+use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as K, JobKind, JobStatus, MessageKind, MessageStatus, Node, Role, SCHEMA_VERSION, TextUpdate, TodoState, TurnStatus, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_util_api::error::{Errc, Error, Result, fail};
@@ -235,7 +234,6 @@ pub struct Mapper {
     calls: HashMap<String, (NodeId, NodeId)>,
     requests: HashMap<Arc<str>, Request>,
     waiting: HashMap<NodeId, Arc<str>>,
-    todos: TodoList,
     children: HashMap<String, Option<ActiveChild>>,
     model: Option<String>,
     delegated: Option<AccessLevel>,
@@ -268,9 +266,8 @@ fn unknown_decision(decision: NodeId) -> Error {
 impl Mapper {
     fn new(root: NodeId, model: Option<String>, native_id: String, session_oc: String, title: Option<String>, revert: Option<String>) -> Self {
         let (turns, messages, parts, calls, children) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        let todos = TodoList::new(X_PRIORITY, Some(""), Some(X_STATUS));
         let (current, turn_seq, requests, waiting, ledger) = (TurnState::default(), Vec::new(), HashMap::new(), HashMap::new(), TurnLedger::new(root));
-        Mapper { native_id, session_oc, title, revert, ledger, current, turns, turn_seq, covered: 0, bind: None, messages, parts, calls, requests, waiting, todos, children, model, delegated: None }
+        Mapper { native_id, session_oc, title, revert, ledger, current, turns, turn_seq, covered: 0, bind: None, messages, parts, calls, requests, waiting, children, model, delegated: None }
     }
 
     pub fn start(w: &DomWriter, config: &SessionConfig, native: Json) -> Result<Self> {
@@ -750,9 +747,15 @@ impl Mapper {
         Ok(())
     }
 
-    fn sync_todos(&mut self, w: &DomWriter, todos: Vec<Todo>) -> Result<()> {
-        let rows = todos.into_iter().map(|todo| (todo.content, todo.status.into(), Some(todo.priority)));
-        self.todos.sync(w, self.ledger.session, rows)
+    fn sync_todos(&self, w: &DomWriter, todos: Vec<Todo>) -> Result<()> {
+        sync_todos(w, self.ledger.session, todos.into_iter().map(|Todo { content, status, priority }| {
+            let state = if status == "completed" { Some(TodoState::Done) } else { TodoState::parse(&status) };
+            (content, [
+                (attr::STATE, Some(state.unwrap_or(TodoState::Pending).into())),
+                (X_STATUS, state.is_none().then(|| status.into())),
+                (X_PRIORITY, (!priority.is_empty()).then(|| priority.into())),
+            ])
+        }))
     }
 
     fn track(&mut self, id: Arc<str>, slot: Slot, waiting: bool, count: usize) {
@@ -893,7 +896,6 @@ impl Mapper {
         for child in dom.children(root.id) {
             match child.kind {
                 K::Turn => m.index_turn(dom, child),
-                K::Todo if is_harness_root_todo(root, child) => m.todos.restore(child),
                 K::Compaction => {
                     let last = child.attr(attr::COVERS).and_then(Value::as_list).and_then(|l| l.iter().filter_map(Value::as_int).max());
                     if let Some(at) = last.and_then(|n| m.turn_seq.iter().position(|t| Value::from(*t) == Value::Int(n))) {

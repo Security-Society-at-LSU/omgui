@@ -1,6 +1,6 @@
 use super::HARNESS;
 use super::mapper::{X_API, X_NARRATION, X_THINKING_SIGNATURE, message_model, usage};
-use super::todo::{self, CurrentTodos};
+use super::todo;
 use omgui_codec::native::{NativeCodec, NativeSession};
 use omgui_codec::native;
 use omgui_harness_api::OmpRewindTodo;
@@ -133,7 +133,7 @@ pub(crate) fn import_str(text: &str, sink: &dyn PatchSink, node: &str) -> Result
     }
     importer.close_turn()?;
     let ts = path.first().map_or(header.ts, |&i| entries[i].ts);
-    CurrentTodos::default().replace(&writer.at(ts), session, latest_todos(&entries, path.into_iter()))?;
+    todo::replace(&writer.at(ts), session, latest_todos(&entries, path.into_iter()))?;
     for entry in entries.iter().filter(|entry| !entry.active) {
         writer.at(entry.ts).insert(session, K::Ext, ext_attrs("branch", entry), entry.raw.as_ref())?;
     }

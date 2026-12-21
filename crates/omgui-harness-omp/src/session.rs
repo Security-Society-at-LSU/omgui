@@ -6,7 +6,7 @@ use super::native::{self, X_SESSION_FILE};
 use super::rpc::ModelInfo;
 use super::rpc::{self, BashResult, CancellationResult, Command, CompactionResult, Event, ImageContent, Incoming, PromoteQueuedResult, PromptAck, RemoveQueuedResult, RestoredQueue, RpcClient, RpcModelPickerResult, RpcModelPickerRow, SpawnOptions, StartFailure, WordPrediction};
 use super::{GOAL_CONTINUATION, HARNESS, MEMORY_OFF};
-use super::todo::{self, CurrentTodos};
+use super::todo;
 use omgui_rpc::proc::ExitCause;
 use omgui_rpc::rpc::{RpcError, STARTUP_TIMEOUT, startup_error};
 use omgui_harness_runtime::{insert_root, record_rewind, rewind_prompt};
@@ -729,9 +729,8 @@ impl OmpAdapter {
         mapper.native_output_scope = state.session_id;
         if let Some((dom, rows)) = reopened {
             w.set(root, COMMANDS_SINCE, dom.next_id())?;
-            mapper.todos = CurrentTodos::adopt(dom);
             if let Some(rows) = rows {
-                mapper.todos.replace(&w, root, rows)?;
+                todo::replace(&w, root, rows)?;
             }
         }
         let mapper = Mutex::new(mapper);
@@ -1569,10 +1568,6 @@ impl HarnessSession for OmpSession {
             }
             Err(error) => self.unknown_rewind(error),
         }
-    }
-
-    fn rewind_applied(&self, dom: &Dom) {
-        self.shared.mapper.locked().todos = CurrentTodos::adopt(dom);
     }
 
     async fn stats(&self) -> Result<SessionStats> {

@@ -1,15 +1,14 @@
 use super::HARNESS;
 use super::host::Host;
 use crate::agent::{Agent, Decision, PolicyRequest};
-use omgui_codec::ledger::{TodoList, TurnLedger, assistant_attrs, insert_result, update_attr};
+use omgui_codec::ledger::{TurnLedger, assistant_attrs, insert_result, sync_todos, update_attr};
 use omgui_harness_runtime::delegation::mode_access;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::{Answer, Prompt};
 use omgui_harness_runtime::SessionConfig;
 use omgui_core_api::schema::TEXT;
 use omgui_core_api::writer::DomWriter;
-use omgui_journal::todo::is_harness_root_todo;
-use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as E, MessageKind, MessageStatus, SessionMode, TurnStatus, Value, attr};
+use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as E, MessageKind, MessageStatus, SessionMode, TodoState, TurnStatus, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_util_api::error::{Errc, Result};
@@ -143,7 +142,6 @@ pub struct AcpMapper {
     pub(super) initial_mode: Option<String>,
     pub(super) models: Option<Json>,
     pub(super) config_options: Json,
-    todos: TodoList,
     decisions: HashMap<NodeId, (Json, Vec<PermissionOption>)>,
     replay: bool,
     pub(super) host: Arc<Host>,
@@ -160,7 +158,7 @@ impl AcpMapper {
         let (ledger, turn, decisions) = (TurnLedger::new(root), Turn::default(), HashMap::new());
         Ok(Self {
             ledger, turn, model: config.model.clone(), native: None, mode_id: None, mode_updates: 0, caller_mode: None,
-            modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, todos: TodoList::new(X_PRIORITY, None, None), decisions,
+            modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, decisions,
             replay: false, host, scratch: None, agent: None, delegated_access: config.delegated_access, unverified: false, required_mode: None,
         })
     }
@@ -179,9 +177,6 @@ impl AcpMapper {
         let root = dom.root().ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "the session DOM is empty"))?;
         let mut mapper = Self::new(root.id, config)?;
         if mapper.model.is_none() { mapper.model = root.str_attr(attr::MODEL).map(str::to_owned); }
-        for todo in dom.children_of_kind(root.id, E::Todo).filter(|todo| is_harness_root_todo(root, todo)) {
-            mapper.todos.restore(todo);
-        }
         mapper.mode_id = root.str_attr(X_MODE).map(str::to_owned);
         Ok(mapper)
     }
@@ -389,8 +384,14 @@ impl AcpMapper {
             SessionEvent::AgentMessageChunk { message_id } => self.chunk(w, MessageKind::Text, message_id, update),
             SessionEvent::AgentThoughtChunk { message_id } => self.chunk(w, MessageKind::Thinking, message_id, update),
             SessionEvent::Plan { entries } => {
-                let rows = entries.into_iter().map(|entry| (entry.content, entry.status.as_str().into(), entry.priority));
-                self.todos.sync(w, self.ledger.session, rows)
+                sync_todos(w, self.ledger.session, entries.into_iter().map(|entry| {
+                    let state = match entry.status {
+                        PlanStatus::Pending => TodoState::Pending,
+                        PlanStatus::InProgress => TodoState::InProgress,
+                        PlanStatus::Completed => TodoState::Done,
+                    };
+                    (entry.content, [(attr::STATE, Some(state.into())), (X_PRIORITY, entry.priority.map(Value::from))])
+                }))
             }
             SessionEvent::CurrentModeUpdate { current_mode_id } => self.mode_changed(w, &current_mode_id),
             SessionEvent::ConfigOptionUpdate { config_options } => self.config_changed(w, config_options),

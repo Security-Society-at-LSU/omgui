@@ -507,6 +507,8 @@ struct ApprovalsSink {
 }
 
 impl PatchSink for ApprovalsSink {
+    fn read(&self, f: &mut dyn FnMut(&Dom)) { self.writer.read(f); }
+
     fn commit_at(&self, draft: Draft, ts: i64) -> Result<Patch> {
         let patch = self.writer.commit_at(draft, ts)?;
         let touches_status = matches!(&patch.op, Op::Insert { kind: ElementKind::Decision, .. })

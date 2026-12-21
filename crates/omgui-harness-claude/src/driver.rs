@@ -606,18 +606,11 @@ impl Adapter for ClaudeAdapter {
     async fn fork(&self, mut config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
         target::inherit(&mut config, dom)?;
         let fork = OrdinaryFork::from_prefix(dom)?;
-        let mut staged_todos = None;
         if let Some(root) = dom.root().filter(|root| root.attr(attr::NATIVE_ID).is_some()) {
             let writer = DomWriter::new(&*sink);
-            let todos = staged_todos.insert(Vec::new());
-            for draft in fork.drafts(dom, root)? {
-                let inserts_todo = matches!(&draft, Draft::Insert { kind: ElementKind::Todo, .. });
-                let node = writer.commit(draft)?;
-                if inserts_todo { todos.push(node); }
-            }
+            for draft in fork.drafts(dom, root)? { writer.commit(draft)?; }
         }
-        let mut mapper = Mapper::attach(sink, dom)?.expect_fork_init(fork.source);
-        if let Some(todos) = staged_todos { mapper.use_fork_todos(todos); }
+        let mapper = Mapper::attach(sink, dom)?.expect_fork_init(fork.source);
         self.launch_with_retry(config, mapper, &fork.launch_args(), LaunchRecovery::PreserveLineage).await
     }
 

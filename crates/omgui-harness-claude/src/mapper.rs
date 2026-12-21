@@ -417,7 +417,6 @@ impl Mapper {
                 match node.kind {
                     E::Turn => native.uncompacted.push(node.id),
                     E::Compaction => native.uncompacted.clear(),
-                    E::Todo if tasks::harness_todo(node) => native.lists.todos.push(node.id),
                     _ => {}
                 }
             }
@@ -462,10 +461,6 @@ impl Mapper {
         self.native.native_id = None;
         self.native.fork_source = Some(source.to_owned());
         self
-    }
-
-    pub(super) fn use_fork_todos(&mut self, todos: Vec<NodeId>) {
-        self.native.lists.todos = todos;
     }
 
     fn new_attempt(sink: Arc<dyn PatchSink>, root: NodeId, session: SessionProjection, native: NativeHistory) -> Self {
@@ -521,10 +516,7 @@ impl Mapper {
 
     pub(super) fn for_retry(&self, reason: StartupRetry) -> Self {
         let native = match reason {
-            StartupRetry::FreshSession => NativeHistory {
-                lists: TaskLists { todos: self.native.lists.todos.clone(), ..Default::default() },
-                ..Default::default()
-            },
+            StartupRetry::FreshSession => NativeHistory::default(),
             StartupRetry::LegacyMcp => self.native.clone(),
         };
         Self::new_attempt(self.sink.clone(), self.ledger.session, self.session.clone(), native)
@@ -865,7 +857,6 @@ impl Mapper {
         self.confirmed_init = true;
         self.native = NativeHistory {
             native_id: Some(id),
-            lists: TaskLists { todos: std::mem::take(&mut self.native.lists.todos), ..Default::default() },
             ..Default::default()
         };
         self.jobs.clear();

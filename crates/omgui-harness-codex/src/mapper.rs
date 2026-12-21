@@ -1,13 +1,11 @@
 use super::{HARNESS, array_at, canonical, str_at};
 use omgui_rpc::rpc::id_key;
-use omgui_codec::ledger::{TurnLedger, approval_options, assistant_attrs, insert_result};
+use omgui_codec::ledger::{TurnLedger, approval_options, assistant_attrs, insert_result, sync_todos};
 use omgui_harness_runtime::insert_root;
 use omgui_journal::usage::{USAGE_MODE, UsageMode};
 use omgui_harness_api::{Answer, Prompt, SessionState};
 use omgui_harness_runtime::SessionConfig;
-use omgui_core_api::schema::TEXT;
 use omgui_core_api::writer::DomWriter;
-use omgui_journal::todo::is_harness_root_todo;
 use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as E, JobKind, JobStatus, MessageStatus, Role, TextUpdate, TodoState, TurnStatus, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
@@ -111,7 +109,6 @@ pub struct Mapper {
     retry: Option<NodeId>,
     items: HashMap<String, Item>,
     usage: Option<[Option<i64>; TOKEN_COUNTERS.len()]>,
-    todos: Vec<NodeId>,
     jobs: HashMap<String, NodeId>,
     decisions: HashMap<NodeId, (Json, Pending)>,
     groups: HashMap<Arc<str>, InputGroup>,
@@ -160,8 +157,8 @@ impl Mapper {
     }
 
     fn new(session: NodeId, model: Option<String>) -> Self {
-        let (turns, todos, items, jobs, decisions, groups) = (Vec::new(), Vec::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        Self { ledger: TurnLedger::new(session), model, turns, turn_id: None, prompted: false, once_approvals_only: false, retry: None, items, usage: None, todos, jobs, decisions, groups }
+        let (turns, items, jobs, decisions, groups) = (Vec::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+        Self { ledger: TurnLedger::new(session), model, turns, turn_id: None, prompted: false, once_approvals_only: false, retry: None, items, usage: None, jobs, decisions, groups }
     }
 
     pub(super) fn require_once_approvals(&mut self) {
@@ -175,7 +172,6 @@ impl Mapper {
         for child in dom.children(root.id) {
             match child.kind {
                 E::Turn => mapper.turns.push(child.id),
-                E::Todo if is_harness_root_todo(root, child) => mapper.todos.push(child.id),
                 E::Compaction => {
                     if let Some(last) = child.attr(attr::COVERS).and_then(Value::as_list).and_then(<[_]>::last).and_then(Value::as_int) {
                         covered = Some((mapper.turns.len(), last));
@@ -517,22 +513,14 @@ impl Mapper {
 
     fn plan_updated(&mut self, params: &mut Json, w: &DomWriter) -> Result<()> {
         let Some(steps) = params.get("plan").and_then(Json::as_array) else { return Ok(()) };
-        for (index, step) in steps.iter().enumerate() {
+        sync_todos(w, self.ledger.session, steps.iter().map(|step| {
             let state = match str_at(step, "status") {
                 Some("completed") => TodoState::Done,
                 Some("inProgress") => TodoState::InProgress,
                 _ => TodoState::Pending,
             };
-            let text = str_at(step, "step").unwrap_or_default();
-            match self.todos.get(index).copied() {
-                Some(todo) => {
-                    w.set(todo, attr::STATE, state)?;
-                    w.set(todo, TEXT, text)?;
-                }
-                None => self.todos.push(w.insert(self.ledger.session, E::Todo, [(attr::STATE, Value::from(state)), (attr::ORIGIN, "harness".into())], text)?),
-            }
-        }
-        self.todos.drain(steps.len()..).try_for_each(|todo| w.remove(todo))
+            (str_at(step, "step").unwrap_or_default().to_owned(), [(attr::STATE, Some(state.into()))])
+        }))
     }
 
     fn token_usage(&mut self, params: &Json) {

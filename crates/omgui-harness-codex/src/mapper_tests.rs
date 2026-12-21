@@ -115,7 +115,7 @@ fn completed_messages_and_commands_reconcile_content_not_byte_counts() {
             mapper.notify(&w, "item/completed", json!({"turnId":"t","item":item}));
         }
         let patches = sink.patches();
-        let corrections = patches.iter().filter(|p| matches!(&p.op, omgui_core_api::Op::Set { name, .. } if name == TEXT)).count();
+        let corrections = patches.iter().filter(|p| matches!(&p.op, omgui_core_api::Op::Set { name, .. } if name == omgui_core_api::schema::TEXT)).count();
         assert_eq!(corrections, if delta == expected { 0 } else { 2 });
         let mut replay = Dom::new();
         for patch in &patches { replay.apply(patch).unwrap(); }

@@ -264,6 +264,8 @@ impl Inner {
 }
 
 impl PatchSink for SessionWriter {
+    fn read(&self, f: &mut dyn FnMut(&Dom)) { self.with_dom(f); }
+
     fn commit_at(&self, draft: Draft, ts: i64) -> Result<Patch> {
         self.writable(None)?.commit(draft, ts)
     }

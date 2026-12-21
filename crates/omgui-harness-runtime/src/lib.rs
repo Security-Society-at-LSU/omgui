@@ -382,8 +382,6 @@ pub trait HarnessSession: Send + Sync {
         RewindOutcome::Unchanged(unsupported(self.harness(), "rewind in place"))
     }
 
-    fn rewind_applied(&self, _dom: &Dom) {}
-
     async fn stats(&self) -> Result<SessionStats> {
         Err(unsupported(self.harness(), "session stats"))
     }

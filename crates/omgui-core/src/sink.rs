@@ -29,6 +29,8 @@ impl MemorySink {
 }
 
 impl PatchSink for MemorySink {
+    fn read(&self, f: &mut dyn FnMut(&Dom)) { self.with_dom(f); }
+
     fn commit_at(&self, draft: Draft, ts: i64) -> Result<Patch> {
         let mut state = self.state.locked();
         let patch = state.0.commit(draft, ts)?;

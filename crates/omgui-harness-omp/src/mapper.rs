@@ -1,7 +1,7 @@
 use omgui_journal::editor_files::JournalPrompt;
 use super::HARNESS;
 use super::rpc::{AgentRunUpdate, AskAnswer, AskQuestion, AssistantEvent, CompactionResult, Event, Incoming, PromptError, PromptStatus, SubagentStatus, UiRequest, UiResponse, task_run_results};
-use super::todo::{self, CurrentTodos};
+use super::todo;
 use omgui_codec::ledger::{TurnLedger, insert_result, sync_attr};
 use omgui_journal::agent_run::RunDetails;
 use omgui_journal::output::omp_bash_spill;
@@ -232,7 +232,6 @@ pub struct Mapper {
     pending: Option<PendingPrompt>,
     delivered: HashMap<String, PromptTarget>,
     turns: Vec<NodeId>,
-    pub(super) todos: CurrentTodos,
     status_items: BTreeMap<String, String>,
     current_message: Option<String>,
     commands: Option<Json>,
@@ -246,7 +245,7 @@ pub struct Mapper {
 impl Mapper {
     pub fn new(session: NodeId) -> Self {
         let ledger = TurnLedger::new(session);
-        Self { ledger, open: Open::default(), subagents: HashMap::new(), queued: VecDeque::new(), pending: None, delivered: HashMap::new(), turns: Vec::new(), todos: CurrentTodos::default(), status_items: BTreeMap::new(), current_message: None, commands: None, native_output_scope: String::new(), titled: false, rename: Rename::Idle, retrying: None, compaction: None }
+        Self { ledger, open: Open::default(), subagents: HashMap::new(), queued: VecDeque::new(), pending: None, delivered: HashMap::new(), turns: Vec::new(), status_items: BTreeMap::new(), current_message: None, commands: None, native_output_scope: String::new(), titled: false, rename: Rename::Idle, retrying: None, compaction: None }
     }
 
     pub fn apply(&mut self, input: Input, w: &DomWriter) -> Result<Vec<Reply>> {
@@ -647,7 +646,7 @@ impl Mapper {
         if tool.name == TASK_TOOL { return self.task_results(w, id, result, false); }
         if tool.name == "todo" && let Some(todos) = todo::tool_snapshot(result, is_error) {
             let root = self.session();
-            self.todos.replace(w, root, todos)?;
+            todo::replace(w, root, todos)?;
         }
         Ok(())
     }

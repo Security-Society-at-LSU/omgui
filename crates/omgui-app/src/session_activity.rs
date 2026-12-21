@@ -256,9 +256,6 @@ impl Application {
         let (draft, message) = match recovery {
             Some(rewind::Recovery::Completed { operation, draft }) => {
                 if let Some(live) = self.library().live(id) {
-                    if let Some(harness) = self.binding(id) {
-                        harness.rewind_applied(&live.writer.with_dom(Dom::clone));
-                    }
                     rewind::consume(&live, operation)?;
                 }
                 (draft, None)

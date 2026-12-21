@@ -1,4 +1,4 @@
-use crate::{DecisionStatus, Draft, ElementKind, IntoAttrs, NodeId, PatchSink, TextUpdate, Value, attr, schema::TEXT};
+use crate::{DecisionStatus, Dom, Draft, ElementKind, IntoAttrs, NodeId, PatchSink, TextUpdate, Value, attr, schema::TEXT};
 use omgui_util_api::{error::Result, time::now_ms};
 
 #[derive(Clone, Copy)]
@@ -50,6 +50,8 @@ impl<'a> DomWriter<'a> {
     pub fn now(&self) -> i64 {
         self.ts.unwrap_or_else(now_ms)
     }
+
+    pub fn read(&self, f: &mut dyn FnMut(&Dom)) { self.sink.read(f); }
 
     pub fn commit(&self, draft: Draft) -> Result<NodeId> {
         Ok(self.sink.commit_at(draft, self.now())?.node)
