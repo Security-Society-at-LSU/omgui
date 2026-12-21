@@ -46,9 +46,18 @@ fn tool_schema_diff() {
         let result = check_tool_schemas(&tool(old_edit()), &tool(new), USED);
         assert_eq!((result.verdict, result.details.iter().map(String::as_str).collect::<Vec<_>>()), (*verdict, details.to_vec()), "{name}");
     }
-    assert_eq!(check_session_format(1, 3, MIGRATIONS).details, ["~ 1 -> 3: migrated via 1 -> 2 -> 3"]);
     assert!(parse_review("```json\n{\"breaking\": [], \"removed\": [\"b\"]}\n```").is_ok_and(|r| r.removed == ["b"]));
     for junk in ["{\"breaking\": [], \"removed\": [], \"notes\": []}", "Here: {}", "[[], []]"] {
         assert!(parse_review(junk).is_err(), "{junk}");
+    }
+}
+
+#[test]
+fn session_migration_only_follows_known_forward_steps() {
+    assert_eq!(check_session_format(1, 3).details, ["~ 1 -> 3: migrated via 1 -> 2 -> 3"]);
+    assert_eq!(check_session_format(2, 3).details, ["~ 2 -> 3: migrated via 2 -> 3"]);
+    assert_eq!(check_session_format(4, 4).verdict, Verdict::Pass);
+    for (old, new) in [(3, 2), (0, 1), (2, 4)] {
+        assert_eq!(check_session_format(old, new).verdict, Verdict::Harmful);
     }
 }

@@ -225,13 +225,17 @@ impl Updater {
         stage::product_dir(&self.0.config.root, id).join("active.json")
     }
 
+    fn managed(&self, p: &Product, active: Active) -> Result<Current> {
+        let executable = staged_executable(p, &self.staged(&p.id, &active.current)?).ok();
+        Ok(Current { version: active.current, executable })
+    }
+
     fn current(&self, p: &Product) -> Result<Option<Current>> {
         if let Installed::Running(version) = &p.installed {
             return Ok(Some(Current { version: version.clone(), executable: None }));
         }
         if let Some(active) = self.active(&p.id)? {
-            let executable = staged_executable(p, &self.staged(&p.id, &active.current)?).ok();
-            return Ok(Some(Current { version: active.current, executable }));
+            return self.managed(p, active).map(Some);
         }
         let installed = self.0.installed.locked();
         Ok(installed.get(&p.id).and_then(|found| found.as_ref().ok()).map(|(v, path)| Current { version: v.clone(), executable: Some(path.clone()) }))
@@ -385,10 +389,7 @@ impl Updater {
                 _ => self.run_checks(p, &current, &staged_executable(p, &staged)?, &release.version).await,
             };
             let report = GateReport { product: id.to_owned(), from: current.version, to: release.version, checks, gated_by: self.app_version().cloned() };
-            self.edit(|state| {
-                state.record(&report, now_secs());
-                state.reports.insert(id.to_owned(), report.clone());
-            })?;
+            self.edit(|state| state.record(&report, now_secs()))?;
             Ok(report)
         }
         .await;
@@ -644,29 +645,28 @@ impl Updater {
     fn status(&self, p: &Product) -> ProductStatus {
         let id = p.id.clone();
         let mut error = self.0.errors.locked().get(&id).cloned();
-        let active = self.active(&id).unwrap_or_else(|e| {
+        let active = self.active(&id).inspect_err(|e| {
             error.get_or_insert_with(|| e.to_string());
-            None
         });
-        let current = self.current(p).ok().flatten();
-        let installed = match (&p.installed, &active) {
-            (Installed::Running(_), _) => InstalledStatus::Running,
-            (_, Some(_)) => current
-                .as_ref()
-                .and_then(|c| c.executable.clone())
-                .map_or_else(|| InstalledStatus::Missing("the active version has no executable".into()), InstalledStatus::Managed),
-            (Installed::Executable(_), None) => match self.0.installed.locked().get(&id) {
-                None => InstalledStatus::Unknown,
-                Some(Ok((_, path))) => InstalledStatus::System(path.clone()),
-                Some(Err(reason)) => InstalledStatus::Missing(reason.clone()),
+        let (current, installed) = match (&p.installed, active) {
+            (Installed::Running(version), _) => (Some(version.clone()), InstalledStatus::Running),
+            (_, Ok(Some(active))) => match self.managed(p, active) {
+                Ok(Current { version, executable: Some(path) }) => (Some(version), InstalledStatus::Managed(path)),
+                other => (other.ok().map(|c| c.version), InstalledStatus::Missing("the active version has no executable".into())),
+            },
+            (_, active) => match self.0.installed.locked().get(&id) {
+                None => (None, InstalledStatus::Unknown),
+                Some(Ok((version, path))) => (active.is_ok().then(|| version.clone()), InstalledStatus::System(path.clone())),
+                Some(Err(reason)) => (None, InstalledStatus::Missing(reason.clone())),
             },
         };
-        let version = current.as_ref().map_or_else(|| Version::new(0, 0, 0), |c| c.version.clone());
-        let offer = self.offer(p, &version);
+        let unknown = Version::new(0, 0, 0);
+        let version = current.as_ref().unwrap_or(&unknown);
+        let offer = self.offer(p, version);
         let newest = self.0.cache.locked().get(&feeds::cache_key(p)).and_then(|feed| {
             feed.releases.iter().filter(|r| p.prereleases || r.version.pre.is_empty()).map(|r| &r.version).max().cloned()
         });
-        let changelog = offer.as_ref().map(|o| self.changelog(p, &version, &o.version)).unwrap_or_default();
+        let changelog = offer.as_ref().map(|o| self.changelog(p, version, &o.version)).unwrap_or_default();
         let signature = offer.as_ref().and_then(|o| self.0.signatures.locked().get(&(id.clone(), o.version.clone())).cloned());
         let source = match &p.feed {
             Feed::GitHub { owner, repo } => format!("GitHub {owner}/{repo}"),
@@ -678,7 +678,7 @@ impl Updater {
             label: p.label.clone(),
             kind: p.kind.clone(),
             source,
-            current: current.map(|c| c.version),
+            current,
             installed,
             offer,
             newest,

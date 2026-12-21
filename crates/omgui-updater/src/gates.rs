@@ -5,7 +5,7 @@ use omgui_util_api::error::{Errc, Result, fail};
 use semver::Version;
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,7 +26,7 @@ pub const USED_TOOLS: &[(&str, &[&str])] =
     &[("bash", &["command"]), ("todo", &[]), ("read", &[]), ("edit", &[]), ("ast_grep", &[]), ("ast_edit", &[]), ("lsp", &[]), ("debug", &[])];
 const WRITTEN_KEYS: &[&str] =
     &["modelRoles", "retry.fallbackChains", "enabledModels", "disabledProviders", "modelProviderOrder", "memory.backend"];
-const MIGRATIONS: &[(u32, u32)] = &[(1, 2), (2, 3)];
+const SESSION_FORMATS: RangeInclusive<u32> = 1..=3;
 const RPC_SUPPORTED: RangeInclusive<u32> = 1..=2;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,7 +64,7 @@ pub(crate) async fn run(omp: Option<(&Adapters, &Path)>, new: &Path, review: Opt
         );
         vec![
             pair(GateCheck::ToolSchemas, old_tools, tools, |o, n| check_tool_schemas(&o, &n, USED_TOOLS)),
-            pair(GateCheck::SessionFormat, old_format, format, |o, n| check_session_format(o, n, MIGRATIONS)),
+            pair(GateCheck::SessionFormat, old_format, format, check_session_format),
             pair(GateCheck::ConfigSchema, Ok(()), config, |(), s| check_config_schema(WRITTEN_KEYS, &s)),
             pair(GateCheck::RpcProtocol, Ok(()), protocols, |(), o| check_rpc_protocol(&o, RPC_SUPPORTED)),
             pair(GateCheck::ContractTests, Ok(()), failures, |(), f| check_contract(&f)),
@@ -72,7 +72,7 @@ pub(crate) async fn run(omp: Option<(&Adapters, &Path)>, new: &Path, review: Opt
     };
     let changelog = async {
         let (summarize, notes) = review?;
-        Some(review_changelog(&summarize, notes).await.map_or_else(|e| CheckResult::failed_to_run(GateCheck::Changelog, e), |r| check_changelog(&r)))
+        Some(review_changelog(&summarize, notes).await.unwrap_or_else(|e| CheckResult::failed_to_run(GateCheck::Changelog, e)))
     };
     let (mut checks, changelog) = futures::join!(probes, changelog);
     checks.extend(changelog);
@@ -82,16 +82,18 @@ pub(crate) async fn run(omp: Option<(&Adapters, &Path)>, new: &Path, review: Opt
 const REVIEW_CHUNK: usize = 96 * 1024;
 const REVIEW_PARALLEL: usize = 4;
 
-async fn review_changelog(summarize: &Summarize, notes: &str) -> Result<ChangelogReview> {
+async fn review_changelog(summarize: &Summarize, notes: &str) -> Result<CheckResult> {
     use futures::{StreamExt, TryStreamExt};
     let requests: Vec<_> = changelog_chunks(notes, REVIEW_CHUNK).into_iter().map(|chunk| summarize(REVIEW_PROMPT.to_owned(), chunk.to_owned())).collect();
     let replies: Vec<String> = futures::stream::iter(requests).buffered(REVIEW_PARALLEL).try_collect().await?;
-    replies.iter().try_fold(ChangelogReview::default(), |mut all, reply| {
-        let review = parse_review(reply)?;
-        all.breaking.extend(review.breaking);
-        all.removed.extend(review.removed);
-        Ok(all)
-    })
+    let (mut breaking, mut removed) = (Vec::new(), Vec::new());
+    for reply in replies {
+        let review = parse_review(&reply)?;
+        breaking.extend(review.breaking.into_iter().map(|entry| format!("- breaking: {entry}")));
+        removed.extend(review.removed.into_iter().map(|entry| format!("- removed: {entry}")));
+    }
+    breaking.extend(removed);
+    Ok(CheckResult::flag(GateCheck::Changelog, breaking))
 }
 
 fn changelog_chunks(notes: &str, limit: usize) -> Vec<&str> {
@@ -179,28 +181,23 @@ fn diff_used(tool: &str, old: Option<&Value>, new: &Value, fields: &[&str], harm
         }
     }
     for level in &levels {
-        let Some(node) = resolve_node(new, level) else { continue };
-        let before = old.and_then(|s| resolve_node(s, level)).map(required).unwrap_or_default();
+        let Some(node) = resolve(new, level) else { continue };
+        let before = old.and_then(|s| resolve(s, level)).map(required).unwrap_or_default();
         harmful.extend(required(node).into_iter().filter(|f| !before.contains(f)).map(|f| format!("~ {tool}.{}: now required", join(level, f))));
     }
 }
 
 fn find_rename(old: &Value, new: &Value, parent: &[&str], field: &Value) -> Option<String> {
-    let before = properties(resolve_node(old, parent)?)?;
-    properties(resolve_node(new, parent)?)?.iter().find(|(name, schema)| !before.contains_key(*name) && *schema == field).map(|(n, _)| n.clone())
+    let before = properties(resolve(old, parent)?)?;
+    properties(resolve(new, parent)?)?.iter().find(|(name, schema)| !before.contains_key(*name) && *schema == field).map(|(n, _)| n.clone())
 }
 
 fn join(parent: &[&str], field: &str) -> String {
     parent.iter().copied().chain([field]).collect::<Vec<_>>().join(".")
 }
 
-fn resolve_node<'v>(schema: &'v Value, segments: &[&str]) -> Option<&'v Value> {
-    if segments.is_empty() { Some(schema) } else { resolve(schema, segments) }
-}
-
 fn resolve<'v>(schema: &'v Value, segments: &[&str]) -> Option<&'v Value> {
-    let (last, parent) = segments.split_last()?;
-    properties(resolve_node(schema, parent)?)?.get(*last)
+    segments.iter().try_fold(schema, |node, field| properties(node)?.get(*field))
 }
 
 fn object(schema: &Value) -> &Value {
@@ -215,27 +212,13 @@ fn required(schema: &Value) -> BTreeSet<&str> {
     object(schema).get("required").and_then(Value::as_array).map(|r| r.iter().filter_map(Value::as_str).collect()).unwrap_or_default()
 }
 
-fn check_session_format(old: u32, new: u32, migrations: &[(u32, u32)]) -> CheckResult {
+fn check_session_format(old: u32, new: u32) -> CheckResult {
     if old == new {
         return CheckResult::pass(GateCheck::SessionFormat, vec![format!("unchanged at {old}")]);
     }
-    let mut previous: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut queue = VecDeque::from([old]);
-    while let Some(at) = queue.pop_front() {
-        if at == new {
-            let mut path = vec![new];
-            while let Some(&prev) = previous.get(path.last().unwrap_or(&new)) {
-                path.push(prev);
-            }
-            let steps: Vec<String> = path.iter().rev().map(u32::to_string).collect();
-            return CheckResult::pass(GateCheck::SessionFormat, vec![format!("~ {old} -> {new}: migrated via {}", steps.join(" -> "))]);
-        }
-        for &(_, to) in migrations.iter().filter(|(from, _)| *from == at) {
-            if to != old && !previous.contains_key(&to) {
-                previous.insert(to, at);
-                queue.push_back(to);
-            }
-        }
+    if old < new && SESSION_FORMATS.contains(&old) && SESSION_FORMATS.contains(&new) {
+        let steps: Vec<_> = (old..=new).map(|version| version.to_string()).collect();
+        return CheckResult::pass(GateCheck::SessionFormat, vec![format!("~ {old} -> {new}: migrated via {}", steps.join(" -> "))]);
     }
     CheckResult::harmful(GateCheck::SessionFormat, vec![format!("~ {old} -> {new}: no migration")])
 }
@@ -268,7 +251,7 @@ fn check_contract(failures: &[ContractFailure]) -> CheckResult {
     CheckResult::flag(GateCheck::ContractTests, details)
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChangelogReview {
     breaking: Vec<String>,
@@ -310,11 +293,6 @@ pub(crate) fn changelog_text(mut notes: Vec<(&Version, &str)>) -> String {
         writeln!(text, "## {version}\n\n{}", note.trim()).unwrap();
     }
     text
-}
-
-fn check_changelog(review: &ChangelogReview) -> CheckResult {
-    let breaking = review.breaking.iter().map(|e| format!("- breaking: {e}"));
-    CheckResult::flag(GateCheck::Changelog, breaking.chain(review.removed.iter().map(|e| format!("- removed: {e}"))).collect())
 }
 
 #[cfg(test)]

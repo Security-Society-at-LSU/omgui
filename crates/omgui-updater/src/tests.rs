@@ -14,7 +14,7 @@ fn verdicts_from_another_app_build_are_forgotten() {
     let mut state = UpdaterState::default();
     let report = harmful("19.0.0", Some("0.1.1-nightly.11"));
     state.record(&report, 0);
-    state.reports.insert("omp".into(), report);
+    assert_eq!(state.reports["omp"], report);
     state.pending_swap.insert("codex".into(), v("1.0.0"));
     let mut same = state.clone();
     same.forget_stale_gates(Some(&v("0.1.1-nightly.11")));

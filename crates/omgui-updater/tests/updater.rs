@@ -265,6 +265,11 @@ async fn launches_wait_only_for_their_own_product_and_resolve_the_activated_exec
     assert!(matches!(update.await.unwrap(), SwapOutcome::Swapped { .. }));
     let lease = next_launch.await.unwrap();
     assert_eq!(lease.executable().unwrap(), updater.executable("managed").unwrap());
+    drop(lease);
+    std::fs::write(updater.config().root.join("versions/managed/active.json"), "{").unwrap();
+    let status = updater.product_status("managed").unwrap();
+    assert!(matches!(status.installed, InstalledStatus::System(_)));
+    assert!(status.current.is_none() && status.error.is_some());
 }
 
 #[cfg(target_os = "linux")]
