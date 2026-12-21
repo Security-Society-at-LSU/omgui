@@ -4,7 +4,7 @@ import {useCallback, useEffect, useMemo, useRef, useState, type RefObject} from 
 import type {SessionRow} from '../../../app/shared/api';
 import {
   applyHarnessProbe, draftHarness, draftLaunchReadiness, draftModelReady, recordDraftModelReady,
-  type DraftScope, type HarnessProbeUpdate,
+  type DraftHarnessCheck, type DraftScope, type HarnessProbeUpdate,
 } from './draftLaunch';
 import {hasDraftContent} from './promptDraft';
 import {useSessionStarting} from './composerContext';
@@ -96,7 +96,7 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, op
       return;
     }
     if (harnessCheck?.id === choice && harnessCheck.status === 'checking') return;
-    const check = {id: choice, status: 'checking'} as const;
+    const check: DraftHarnessCheck = {id: choice, status: 'checking'};
     setCatalog(({harnesses}) => ({harnesses, harnessCheck: check}));
     probeHarness(choice).then(({rows, failure}) => {
       setCatalog(current => current.harnessCheck === check ? applyHarnessProbe(current.harnesses, choice, rows, failure) : current);

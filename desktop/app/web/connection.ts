@@ -1,7 +1,7 @@
 import {createSubscriptions} from '../../ui/subscriptions';
 import type {SessionChangesMessage} from '../shared/ipc';
 
-export type WebPhase = 'checking' | 'unpaired' | 'requesting' | 'pending' | 'connected' | 'reconnecting' | 'offline' | 'denied' | 'revoked' | 'busy' | 'full';
+type WebPhase = 'checking' | 'unpaired' | 'requesting' | 'pending' | 'connected' | 'reconnecting' | 'offline' | 'denied' | 'revoked' | 'busy' | 'full';
 
 export interface WebConnection {
   readonly phase: WebPhase;

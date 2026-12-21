@@ -1,5 +1,5 @@
 import {createSubscriptions} from '../../../ui/subscriptions';
-import type {ThemeApi, ThemeEdit, ThemeSnapshot} from '../shared/api';
+import type {ThemeApi, ThemeEdit, ThemeSnapshot, ThemeTarget} from '../shared/api';
 
 type State = {snapshot: ThemeSnapshot | null; error: string | null; switching: boolean};
 
@@ -46,7 +46,7 @@ export function createThemeStore(api: ThemeApi, dark: () => boolean) {
         publish({...state, switching: false});
       }
     },
-    async edit(command: ThemeEdit, target = state.snapshot?.target) {
+    async edit(command: ThemeEdit, target: ThemeTarget | null | undefined = state.snapshot?.target) {
       if (state.switching) throw new Error('Wait for the profile switch to finish.');
       if (!target || state.error) throw new Error('The active theme is unavailable.');
       try {

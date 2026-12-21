@@ -1,6 +1,6 @@
 import {usesCommandModifier} from './platform';
 
-export type KeyModifier = 'primary' | 'ctrl' | 'alt' | 'shift' | 'meta';
+type KeyModifier = 'primary' | 'ctrl' | 'alt' | 'shift' | 'meta';
 type ShortcutScope = 'workspace' | 'layout' | 'conversation';
 
 export interface KeyChord {
@@ -93,7 +93,7 @@ export interface ShortcutDialog {
   readonly parentElement?: ShortcutTarget | null;
 }
 
-export interface ShortcutDocument {
+interface ShortcutDocument {
   querySelector?(selector: string): unknown;
   querySelectorAll?(selector: string): ArrayLike<ShortcutDialog>;
 }
