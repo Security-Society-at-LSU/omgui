@@ -121,7 +121,7 @@ pub(crate) fn export_extension(harness: &str, xml: bool) -> &'static str {
     }
 }
 
-fn harness_label(harness: &str) -> &str {
+pub(super) fn harness_label(harness: &str) -> &str {
     omgui_app::HARNESSES.find(harness).map_or(harness, |entry| entry.label)
 }
 
@@ -136,6 +136,15 @@ fn parse_transfer_path(raw: &str, message: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn exporter(app: &omgui_app::Application, id: &str) -> Result<(&'static str, std::sync::Arc<dyn omgui_harness_runtime::Adapter>)> {
+    let dom = app.snapshot(id).map_err(|error| operation_error("Read session", error))?;
+    let harness = dom.root().and_then(|root| root.str_attr(attr::HARNESS)).filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::from_reason("Can't export a session without a harness"))?;
+    let adapter = app.adapter(harness).filter(|adapter| adapter.capabilities().export)
+        .ok_or_else(|| Error::from_reason(format!("{} sessions can't be exported", harness_label(harness))))?;
+    Ok((export_extension(harness, false), adapter))
+}
+
 #[napi]
 async fn session_export_extension(data_dir: String, id: String, xml: bool) -> Result<String> {
     validate_session_id(&id)?;
@@ -148,18 +157,7 @@ async fn session_export_extension(data_dir: String, id: String, xml: bool) -> Re
         }).await;
     }
     let app = lease.load().await?.clone();
-    blocking(move || {
-        let dom = app.snapshot(&id).map_err(|error| operation_error("Read session", error))?;
-        let harness = dom.root().and_then(|root| root.str_attr(attr::HARNESS)).unwrap_or_default();
-        if harness.is_empty() {
-            return Err(Error::from_reason("Can't export a session without a harness"));
-        }
-        let label = harness_label(harness);
-        if app.adapter(harness).filter(|adapter| adapter.capabilities().export).is_none() {
-            return Err(Error::from_reason(format!("{label} sessions can't be exported")));
-        }
-        Ok(export_extension(harness, false).to_owned())
-    }).await
+    blocking(move || exporter(&app, &id).map(|(extension, _)| extension.to_owned())).await
 }
 
 #[napi]
@@ -175,14 +173,7 @@ async fn export_session(data_dir: String, id: String, out_path: String, xml: boo
         if xml {
             return app.library().export_xml(&id, &out).map_err(|error| operation_error("Export session XML", error));
         }
-        let dom = app.snapshot(&id).map_err(|error| operation_error("Read session", error))?;
-        let harness = dom.root().and_then(|root| root.str_attr(attr::HARNESS)).unwrap_or_default();
-        if harness.is_empty() {
-            return Err(Error::from_reason("Can't export a session without a harness"));
-        }
-        let label = harness_label(harness);
-        let adapter = app.adapter(harness).filter(|adapter| adapter.capabilities().export)
-            .ok_or_else(|| Error::from_reason(format!("{label} sessions can't be exported")))?;
+        let (_, adapter) = exporter(&app, &id)?;
         app.library().export(adapter.as_ref(), &id, &out).map_err(|error| operation_error("Export session", error))
     }).await
 }

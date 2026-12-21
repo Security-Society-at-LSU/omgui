@@ -12,6 +12,7 @@ use omgui_core::MemorySink;
 use omgui_core_api::{Dom, JobKind, attr};
 use omgui_core_api::NodeId;
 use omgui_harness_runtime::registry::{Harness, HarnessEnv};
+use super::sidebar_sessions::harness_label;
 use omgui_settings::app::ConfigStore;
 use serde::Serialize;
 use serde_json::Value;
@@ -29,16 +30,18 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 fn parse_node_id(text: &str) -> Result<u64> {
-    if !text.is_empty()
-        && text.len() <= 20
-        && text.bytes().all(|b| b.is_ascii_digit())
-        && !(text.len() > 1 && text.starts_with('0'))
-        && let Ok(id) = text.parse::<u64>()
-        && id >= 1
+    if text.len() <= 20 && matches!(text.as_bytes().first(), Some(b'1'..=b'9'))
+        && let Ok(id) = text.parse()
     {
         return Ok(id);
     }
     Err(invalid("Node ID must be a positive unsigned 64-bit integer"))
+}
+
+async fn node_request(data_dir: String, session: &str, node: &str) -> Result<(Lease, u64)> {
+    validate_session_id(session)?;
+    let node = parse_node_id(node)?;
+    Ok((Lease::acquire(data_dir).await?, node))
 }
 
 fn validate_btw_record_id(record_id: Option<&str>) -> Result<()> {
@@ -48,10 +51,6 @@ fn validate_btw_record_id(record_id: Option<&str>) -> Result<()> {
         return Err(invalid("Invalid side question record ID"));
     }
     Ok(())
-}
-
-fn harness_label(id: &str) -> String {
-    omgui_app::HARNESSES.find(id).map_or_else(|| id.to_owned(), |entry| entry.label.to_owned())
 }
 
 fn sanitize_readonly_transcript(dom: &Dom) -> Value {
@@ -67,9 +66,9 @@ fn sanitize_readonly_transcript(dom: &Dom) -> Value {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HarnessDiagnostic {
-    id: String,
-    label: String,
-    program: String,
+    id: &'static str,
+    label: &'static str,
+    program: &'static str,
     server_url: bool,
     is_default: bool,
     available: bool,
@@ -171,39 +170,21 @@ async fn probe_harnesses_overview(lease: &Lease) -> Result<HarnessesOverview> {
         .iter()
         .any(|(entry, _, availability)| entry.id == "omp" && availability.is_ready());
 
-    let harnesses = probed
-        .into_iter()
-        .map(|(entry, configured, availability)| {
-            let available = availability.is_ready();
-            let status = availability_status_key(availability.status);
-            let version = availability.version.clone();
-            let detail = availability
-                .detail
-                .as_deref()
-                .filter(|d| Some(*d) != version.as_deref())
-                .map(str::to_owned);
-            let hint = recovery_hint(entry, &availability, omp_ready);
-            HarnessDiagnostic {
-                id: entry.id.to_owned(),
-                label: entry.label.to_owned(),
-                program: entry.program.to_owned(),
-                server_url: entry.traits.server_url,
-                is_default: entry.id == default_id,
-                available,
-                status,
-                version,
-                detail,
-                executable: availability.executable.map(|p| p.display().to_string()),
-                configured: configured.map(|p| p.display().to_string()),
-                recovery_hint: hint,
-            }
-        })
-        .collect();
-
-    Ok(HarnessesOverview {
-        default_id,
-        harnesses,
-    })
+    let harnesses = probed.into_iter().map(|(entry, configured, availability)| HarnessDiagnostic {
+        id: entry.id,
+        label: entry.label,
+        program: entry.program,
+        server_url: entry.traits.server_url,
+        is_default: entry.id == default_id,
+        available: availability.is_ready(),
+        status: availability_status_key(availability.status),
+        recovery_hint: recovery_hint(entry, &availability, omp_ready),
+        detail: availability.detail.filter(|d| Some(d) != availability.version.as_ref()),
+        version: availability.version,
+        executable: availability.executable.map(|p| p.display().to_string()),
+        configured: configured.map(|p| p.display().to_string()),
+    }).collect();
+    Ok(HarnessesOverview { default_id, harnesses })
 }
 
 async fn read_snapshot<T: Serialize>(
@@ -226,9 +207,7 @@ pub(crate) async fn session_activity(data_dir: String, session_id: String) -> Re
 }
 
 async fn agent_transcript(data_dir: String, session_id: String, node_id: String) -> Result<(String, Arc<Dom>)> {
-    validate_session_id(&session_id)?;
-    let node_id = parse_node_id(&node_id)?;
-    let lease = Lease::acquire(data_dir).await?;
+    let (lease, node_id) = node_request(data_dir, &session_id, &node_id).await?;
     let history = lease
         .application_history()?
         .ok_or_else(|| Error::from_reason(format!("Session {session_id} doesn't exist")))?;
@@ -241,14 +220,7 @@ async fn agent_transcript(data_dir: String, session_id: String, node_id: String)
         .get(NodeId(node_id))
         .filter(|node| job_kind(node) == Some(JobKind::Subagent))
         .ok_or_else(|| Error::from_reason("Subagent job not found"))?;
-    let title = {
-        let run = omgui_session_view::session_activity::agent_title(job, None);
-        if run.is_empty() {
-            job_label(job).to_owned()
-        } else {
-            run.to_owned()
-        }
-    };
+    let title = job_label(job).to_owned();
     let dom = if job.attr(attr::DELEGATED_ACCESS).is_some() {
         let child = attr_of(job, attr::SESSION)
             .ok_or_else(|| Error::from_reason("Delegated subagent session is unavailable"))?;
@@ -285,13 +257,11 @@ async fn agent_transcript(data_dir: String, session_id: String, node_id: String)
             })
             .await?
         }
-    } else if let Some(agent_id) = attr_of(job, attr::ID) {
-        let app = lease
-            .application()
-            .ok_or_else(|| Error::from_reason("No transcript is available for this subagent"))?;
-        let running = app
-            .binding(&session_id)
-            .ok_or_else(|| Error::from_reason("No transcript is available for this subagent"))?;
+    } else {
+        let unavailable = || Error::from_reason("No transcript is available for this subagent");
+        let agent_id = attr_of(job, attr::ID).ok_or_else(unavailable)?;
+        let app = lease.application().ok_or_else(unavailable)?;
+        let running = app.binding(&session_id).ok_or_else(unavailable)?;
         let supported = app.adapter(running.harness()).is_some_and(|adapter| {
             let caps = adapter.capabilities();
             caps.has(Feature::SubagentTranscripts) || caps.has(Feature::SubagentMessages)
@@ -304,8 +274,6 @@ async fn agent_transcript(data_dir: String, session_id: String, node_id: String)
             .await
             .map_err(|error| operation_error("Read subagent transcript", error.message))?;
         Arc::new(read.dom)
-    } else {
-        return Err(Error::from_reason("No transcript is available for this subagent"));
     };
     Ok((title, dom))
 }
@@ -361,9 +329,7 @@ pub(crate) async fn session_agent_detach(
     session_id: String,
     node_id: String,
 ) -> Result<String> {
-    validate_session_id(&session_id)?;
-    let node_id = parse_node_id(&node_id)?;
-    let lease = Lease::acquire(data_dir).await?;
+    let (lease, node_id) = node_request(data_dir, &session_id, &node_id).await?;
     let app = lease.application().ok_or_else(|| not_running(&session_id))?.clone();
     blocking(move || {
         app.detach_session_agent(&session_id, node_id)
@@ -378,9 +344,7 @@ pub(crate) async fn session_job_stop(
     session_id: String,
     node_id: String,
 ) -> Result<()> {
-    validate_session_id(&session_id)?;
-    let node_id = parse_node_id(&node_id)?;
-    let lease = Lease::acquire(data_dir).await?;
+    let (lease, node_id) = node_request(data_dir, &session_id, &node_id).await?;
     let app = lease.application().ok_or_else(|| not_running(&session_id))?;
     app.stop_session_job(&session_id, node_id)
         .await
@@ -389,7 +353,7 @@ pub(crate) async fn session_job_stop(
 
 #[napi]
 pub(crate) async fn session_tree(data_dir: String, session_id: String) -> Result<String> {
-    read_snapshot(data_dir, session_id, "session tree", |app, id| app.session_tree(id, harness_label)).await
+    read_snapshot(data_dir, session_id, "session tree", |app, id| app.session_tree(id, |harness| harness_label(harness).to_owned())).await
 }
 
 #[napi]
@@ -398,9 +362,7 @@ pub(crate) async fn session_tree_fork(
     session_id: String,
     node_id: String,
 ) -> Result<String> {
-    validate_session_id(&session_id)?;
-    let node_id = parse_node_id(&node_id)?;
-    let lease = Lease::acquire(data_dir).await?;
+    let (lease, node_id) = node_request(data_dir, &session_id, &node_id).await?;
     let _projects = lease.lock_projects().await;
     let app = super::launch::refresh(&lease).await?;
     app.fork_at_turn(&session_id, node_id)
@@ -414,9 +376,7 @@ pub(crate) async fn session_tree_rewind(
     session_id: String,
     node_id: String,
 ) -> Result<String> {
-    validate_session_id(&session_id)?;
-    let node_id = parse_node_id(&node_id)?;
-    let lease = Lease::acquire(data_dir).await?;
+    let (lease, node_id) = node_request(data_dir, &session_id, &node_id).await?;
     let _projects = lease.lock_projects().await;
     let app = super::launch::refresh(&lease).await?;
     let outcome = app
@@ -653,7 +613,7 @@ mod tests {
     fn parse_node_id_accepts_positive_u64_and_rejects_malformed() {
         assert_eq!(parse_node_id("1").unwrap(), 1);
         assert_eq!(parse_node_id("18446744073709551615").unwrap(), u64::MAX);
-        for bad in ["", "0", "01", "-1", "abc", "18446744073709551616", "1\n"] {
+        for bad in ["", "0", "01", "-1", "+1", "abc", "18446744073709551616", "1\n"] {
             assert!(parse_node_id(bad).is_err(), "{bad}");
         }
     }

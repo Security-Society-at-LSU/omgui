@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
-use std::future::pending;
+use futures::future::OptionFuture;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use napi::{Error, Result, Status};
 use napi_derive::napi;
-use omgui_harness_api::{AudioCommand, AudioEvent, AudioRequest, AudioResponse, Feature, LivePhase, LiveRole, SessionState};
+use omgui_harness_api::{AudioCommand, AudioEvent, AudioResponse, Feature, LivePhase, LiveRole, SessionState};
 use omgui_harness_runtime::{HarnessSession, SessionConfig};
 use omgui_core_api::{ElementKind, attr};
 use omgui_harness_runtime::registry::HarnessEnv;
@@ -149,12 +149,12 @@ fn available(app: Option<&AppHandle>, id: &str) -> Result<bool> {
     Ok(adapter.is_some_and(|adapter| adapter.capabilities().has(Feature::LiveVoice)))
 }
 
-fn validate_token(token: &str) -> Result<()> {
-    if token.len() == 32 && token.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
-        Ok(())
-    } else {
-        Err(Error::new(Status::InvalidArg, "Invalid live voice token"))
+async fn voice_lease(data_dir: String, session: &str, token: &str) -> Result<Lease> {
+    validate_session_id(session)?;
+    if token.len() != 32 || !token.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(Error::new(Status::InvalidArg, "Invalid live voice token"));
     }
+    Lease::acquire(data_dir).await
 }
 
 fn capture_for(data_dir: &Path, session: &str, token: &str) -> Option<Arc<Capture>> {
@@ -169,9 +169,7 @@ pub(crate) async fn voice_available(data_dir: String, session: String) -> Result
 
 #[napi]
 pub(crate) async fn voice_start(data_dir: String, session: String, token: String, sdp_offer: Option<String>) -> Result<()> {
-    validate_session_id(&session)?;
-    validate_token(&token)?;
-    let lease = Lease::acquire(data_dir).await?;
+    let lease = voice_lease(data_dir, &session, &token).await?;
     let (control, stop) = watch::channel(Control::Running);
     let (mute, mutes) = mpsc::channel(1);
     let capture = Arc::new(Capture {
@@ -196,17 +194,13 @@ pub(crate) async fn voice_start(data_dir: String, session: String, token: String
 
 #[napi]
 pub(crate) async fn voice_status(data_dir: String, session: String, token: String) -> Result<Option<String>> {
-    validate_session_id(&session)?;
-    validate_token(&token)?;
-    let lease = Lease::acquire(data_dir).await?;
+    let lease = voice_lease(data_dir, &session, &token).await?;
     capture_for(lease.data_dir(), &session, &token).map(|capture| capture.status.locked().drain()).transpose()
 }
 
 #[napi]
 pub(crate) async fn voice_mute(data_dir: String, session: String, token: String, muted: bool) -> Result<()> {
-    validate_session_id(&session)?;
-    validate_token(&token)?;
-    let lease = Lease::acquire(data_dir).await?;
+    let lease = voice_lease(data_dir, &session, &token).await?;
     let capture = capture_for(lease.data_dir(), &session, &token).ok_or_else(|| Error::from_reason("Live voice has ended"))?;
     let mut status = capture.status.locked();
     if status.voice.is_none() || *capture.control.borrow() != Control::Running {
@@ -221,9 +215,7 @@ pub(crate) async fn voice_mute(data_dir: String, session: String, token: String,
 
 #[napi]
 pub(crate) async fn voice_stop(data_dir: String, session: String, token: String) -> Result<Option<String>> {
-    validate_session_id(&session)?;
-    validate_token(&token)?;
-    let lease = Lease::acquire(data_dir).await?;
+    let lease = voice_lease(data_dir, &session, &token).await?;
     let Some(capture) = capture_for(lease.data_dir(), &session, &token) else { return Ok(None) };
     drop(lease);
     let mut control = capture.control.subscribe();
@@ -275,31 +267,28 @@ async fn run(capture: &Capture, lease: Lease, mut control: watch::Receiver<Contr
         Ok(request) => Some(request),
         Err(error) => return Some(operation_error("Start live voice", error).reason),
     };
-    let mut starting = true;
     let error = loop {
         tokio::select! {
             biased;
             _ = control.wait_for(|state| *state == Control::Stop) => break None,
-            response = audio_reply(&mut reply) => {
+            Some(response) = OptionFuture::from(reply.as_mut()) => {
                 reply = None;
                 let mut status = capture.status.locked();
                 match response {
-                    Ok(AudioResponse::LiveStarted { voice }) if starting => {
-                        starting = false;
+                    Ok(AudioResponse::LiveStarted { voice }) if status.voice.is_none() => {
                         status.started = true;
                         status.voice = Some(voice);
                     }
-                    Ok(AudioResponse::LiveConnected { voice, sdp_answer }) if starting => {
-                        starting = false;
+                    Ok(AudioResponse::LiveConnected { voice, sdp_answer }) if status.voice.is_none() => {
                         status.started = true;
                         status.voice = Some(voice);
                         status.sdp_answer = Some(sdp_answer);
                     }
-                    Ok(AudioResponse::LiveMuted { muted }) if !starting => {
+                    Ok(AudioResponse::LiveMuted { muted }) if status.voice.is_some() => {
                         status.muted = muted;
                         status.mute_pending = false;
                     }
-                    Err(error) if starting => break Some(operation_error("Start live voice", error).reason),
+                    Err(error) if status.voice.is_none() => break Some(operation_error("Start live voice", error).reason),
                     Err(error) => {
                         status.error = Some(operation_error("Mute live voice", error).reason);
                         status.mute_pending = false;
@@ -332,13 +321,6 @@ async fn run(capture: &Capture, lease: Lease, mut control: watch::Receiver<Contr
     capture.status.locked().reset(Phase::Stopping, None);
     let stop_error = stop(&app, &capture.session, &running, &mut events, &capture.status).await;
     error.or(stop_error)
-}
-
-async fn audio_reply(request: &mut Option<AudioRequest>) -> omgui_util_api::error::Result<AudioResponse> {
-    match request {
-        Some(request) => request.await,
-        None => pending().await,
-    }
 }
 
 async fn stop(

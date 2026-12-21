@@ -14,6 +14,16 @@ use serde_json::json;
 use std::sync::Arc;
 mod parity_programs_tests;
 
+#[cfg(unix)]
+pub(super) async fn until<T>(mut ready: impl FnMut() -> Option<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if let Some(value) = ready() { return value; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap()
+}
+
 async fn desktop(dir: &str) -> AppHandle {
     let app = install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
     ConfigStore::in_dir(app.data_dir()).edit(|config| {
@@ -89,21 +99,29 @@ async fn withdrawing_a_queued_attachment_does_not_answer_or_replay_the_pending_q
         let first = send_prompt(dir.into(), id.clone(), "choose".into(), vec![], vec![], None).await.unwrap();
         let SendResult::Settled(outcome) = first else { panic!("first message queued") };
         assert_eq!(outcome.state, "accepted", "{:?}", outcome.message);
-        let file = sent_files::RawPromptFile { name: "draft.txt".into(), bytes: b"private draft".to_vec() };
-        let queued = send_prompt(dir.into(), id.clone(), "later".into(), vec![], vec![file], None).await.unwrap();
-        let SendResult::Queued { sequence, task } = queued else { panic!("sent during a pending decision") };
-        let row_id = queued_row_id(sequence);
         let pending = chat().await;
-        let row = pending["messages"].as_array().unwrap().last().unwrap();
-        assert_eq!(row["id"], row_id);
-        assert_eq!(row["files"][0]["name"], "draft.txt");
-        assert!(!row.to_string().contains("private draft"));
-        withdraw_queued_message(dir.into(), id.clone(), row_id.clone()).await.unwrap();
-        assert_eq!(task.await.unwrap().state, "withdrawn");
-        assert!(!chat().await["messages"].as_array().unwrap().iter().any(|row| row["id"] == row_id));
-        assert!(!std::fs::read_dir(app.data_dir().join("sessions").join(&id)).unwrap()
-            .any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("files-")));
-
+        for images in [vec![], vec![photo()]] {
+            let with_image = !images.is_empty();
+            let file = sent_files::RawPromptFile { name: "draft.txt".into(), bytes: b"private draft".to_vec() };
+            let queued = send_prompt(dir.into(), id.clone(), "later".into(), images, vec![file], None).await.unwrap();
+            let SendResult::Queued { sequence, task } = queued else { panic!("sent during a pending decision") };
+            let row_id = queued_row_id(sequence);
+            let pending = chat().await;
+            let row = pending["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(row["id"], row_id);
+            assert_eq!(row["files"][0]["name"], "draft.txt");
+            let session_dir = sent_images::session_dir(app.data_dir(), &id);
+            let has_batch = |prefix: &str| std::fs::read_dir(&session_dir).unwrap()
+                .any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with(prefix));
+            assert!(has_batch("files-"));
+            assert_eq!(has_batch("sent-"), with_image);
+            assert!(!row.to_string().contains("private draft"));
+            withdraw_queued_message(dir.into(), id.clone(), row_id.clone()).await.unwrap();
+            assert_eq!(task.await.unwrap().state, "withdrawn");
+            assert!(!chat().await["messages"].as_array().unwrap().iter().any(|row| row["id"] == row_id));
+            assert!(!has_batch("files-") && !has_batch("sent-"));
+            assert_eq!(pending["decisions"], chat().await["decisions"]);
+        }
         let decision = pending["decisions"][0]["id"].as_str().unwrap();
         let reply = async || answer(dir.into(), id.clone(), decision.into(), vec!["Blue".into()], None).await;
         reply().await.unwrap();
@@ -113,21 +131,26 @@ async fn withdrawing_a_queued_attachment_does_not_answer_or_replay_the_pending_q
     }).await;
 }
 
+fn photo() -> Vec<u8> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    png.into_inner()
+}
+
 #[tokio::test]
 async fn sent_image_keys_are_scoped_to_the_owning_journal() {
     with_workspace(async |dir| {
         let _app = desktop(dir).await;
         let id = launch(dir).await;
         let other = launch(dir).await;
-        let mut png = std::io::Cursor::new(Vec::new());
-        image::RgbaImage::new(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let sent = send_prompt(dir.into(), id.clone(), "photo".into(), vec![png.get_ref().clone()], vec![], None).await.unwrap();
+        let png = photo();
+        let sent = send_prompt(dir.into(), id.clone(), "photo".into(), vec![png.clone()], vec![], None).await.unwrap();
         let SendResult::Settled(outcome) = sent else { panic!("unexpected queued image") };
         assert_eq!(outcome.state, "accepted", "{:?}", outcome.message);
         let chat = response(transcript(dir.into(), id.clone()).await);
         let key = chat["messages"][0]["images"][0]["key"].as_str().unwrap();
         let bytes = sent_image(dir.into(), id, key.into()).await.unwrap().unwrap();
-        assert_eq!(&bytes[..], png.get_ref());
+        assert_eq!(&bytes[..], &png);
         assert!(sent_image(dir.into(), other, key.into()).await.unwrap().is_none());
     }).await;
 }

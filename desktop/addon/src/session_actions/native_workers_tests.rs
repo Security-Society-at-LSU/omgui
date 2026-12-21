@@ -155,29 +155,15 @@ to = 'consume'
         .filter_map(|n| n.summary.as_deref())
         .collect();
     assert_eq!(summaries, HashSet::from(["alpha", "beta"]));
-    let plan = board
-        .posts
-        .iter()
-        .find(|p| p.channel == "#plan" && p.title == "Plan")
-        .unwrap();
-    let audit = board
-        .posts
-        .iter()
-        .find(|p| p.channel == "#audit" && p.title == "Audit")
-        .unwrap();
+    let find_post = |channel: &str, title: &str| board.posts.iter()
+        .find(|p| p.channel == channel && p.title == title).unwrap();
+    let plan = find_post("#plan", "Plan");
+    let audit = find_post("#audit", "Audit");
     assert_ne!(plan.author, audit.author);
-    assert_ne!(plan.author, root);
-    assert_ne!(audit.author, root);
-    assert!(
-        board
-            .read(&plan.author, std::slice::from_ref(&audit.id))
-            .is_empty()
-    );
-    assert!(
-        board
-            .read(&audit.author, std::slice::from_ref(&plan.id))
-            .is_empty()
-    );
+    for (owner, other) in [(plan, audit), (audit, plan)] {
+        assert_ne!(owner.author, root);
+        assert!(board.read(&owner.author, std::slice::from_ref(&other.id)).is_empty());
+    }
     match mode.as_str() {
         "native" | "auto" => assert_eq!(spawned, 0, "this acceptance run requires a native-capable stock OMP"),
         "session" => assert!(spawned >= 4),
@@ -189,14 +175,7 @@ to = 'consume'
 #[tokio::test]
 async fn native_jam_cancellation_revokes_board_mutations_before_the_worker_acknowledges_start() {
     use omgui_harness::testing::FakeProcess;
-    async fn until<T>(mut check: impl FnMut() -> Option<T>) -> T {
-        tokio::time::timeout(Duration::from_secs(6),async move {
-            loop {
-                if let Some(value) = check() { return value; }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }).await.unwrap()
-    }
+    use super::session_tests::until;
 
     let directory = tempfile::tempdir().unwrap();
     let d = directory.path();

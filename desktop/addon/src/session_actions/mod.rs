@@ -14,7 +14,7 @@ mod session_tests;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::sync::Arc;
-use omgui_session::library::Library;
+use omgui_core_api::attr;
 
 use napi::bindgen_prelude::Buffer;
 use napi::{Error, Result, Status};
@@ -144,18 +144,13 @@ async fn session_project_root(
     protect_data: Option<bool>,
     project: Option<String>,
 ) -> Result<String> {
-    use omgui_core_api::attr;
-
     validate_session_id(&id)?;
     let lease = Lease::acquire(data_dir).await?;
     let app = lease.load().await?.clone();
     blocking(move || {
         let unavailable = || Error::from_reason("The local project folder is unavailable");
         let dom = app.snapshot(&id).map_err(|_| unavailable())?;
-        let root = dom.root().ok_or_else(unavailable)?;
-        if root.str_attr(attr::ID) != Some(id.as_str()) || root.str_attr(attr::NODE) != Some(app.node()) {
-            return Err(unavailable());
-        }
+        let root = local_root(&dom, &app, &id).ok_or_else(unavailable)?;
         let registered = root.str_attr(attr::PROJECT).filter(|p| !p.is_empty()).ok_or_else(unavailable)?;
         if project.as_deref().is_some_and(|selected| selected != registered) {
             return Err(Error::from_reason("This chat no longer belongs to the selected project"));
@@ -353,179 +348,145 @@ fn mode_command(text: &str) -> Option<(SessionMode, Option<&str>)> {
     text.strip_prefix("/plan ").map(|rest| (SessionMode::Plan, Some(rest.trim())))
 }
 
+fn local_root<'a>(dom: &'a omgui_core_api::Dom, app: &omgui_app::Application, id: &str) -> Option<&'a omgui_core_api::Node> {
+    dom.root().filter(|root| root.str_attr(attr::ID) == Some(id) && root.str_attr(attr::NODE) == Some(app.node()))
+}
+
+async fn local_session(app: &crate::runtime::AppHandle, id: &str, harness: Option<&'static str>) -> Result<bool> {
+    let (app, id) = (app.clone(), id.to_owned());
+    blocking(move || {
+        let dom = app.snapshot(&id).map_err(|error| operation_error("Inspect session", error))?;
+        Ok(local_root(&dom, &app, &id).is_some_and(|root| harness.is_none_or(|name| root.str_attr(attr::HARNESS) == Some(name))))
+    }).await
+}
+
 async fn send_prompt(data_dir: String, id: String, mut text: String, images: Vec<Vec<u8>>, files: Vec<sent_files::RawPromptFile>, mode: Option<PromptMode>) -> Result<SendResult> {
     let lease = Lease::acquire(data_dir).await?;
+    let reject = |reason| Ok(SendResult::Settled(DeliveryOutcome::rejected(reason)));
     let app = {
         let _projects = lease.lock_projects().await;
         let app = lease.load().await?;
         if !files.is_empty() {
-            let check_app = app.clone();
-            let check_id = id.clone();
-            let is_local = blocking(move || {
-                let dom = check_app.snapshot(&check_id)
-                    .map_err(|error| operation_error("Inspect session", error))?;
-                Ok(dom.root().is_some_and(|root| {
-                    root.str_attr(omgui_core_api::attr::ID) == Some(check_id.as_str())
-                        && root.str_attr(omgui_core_api::attr::NODE) == Some(check_app.node())
-                }))
-            }).await;
-            match is_local {
+            match local_session(app, &id, None).await {
                 Ok(true) => {}
-                Ok(false) => {
-                    return Ok(SendResult::Settled(DeliveryOutcome::rejected(
-                        "File attachments are only supported in local sessions.".into(),
-                    )));
-                }
-                Err(error) => return Ok(SendResult::Settled(DeliveryOutcome::rejected(error.reason))),
+                Ok(false) => return reject("File attachments are only supported in local sessions.".into()),
+                Err(error) => return reject(error.reason),
             }
         }
         if app.binding(&id).is_none() {
             if let Some(reason) = app.session_disconnect(&id) {
-                return Ok(SendResult::Settled(DeliveryOutcome::rejected(format!("Reconnect this session before sending. {reason}"))));
+                return reject(format!("Reconnect this session before sending. {reason}"));
             }
             if matches!(mode, Some(PromptMode::Steer { .. })) {
-                return Ok(SendResult::Settled(DeliveryOutcome::rejected("There is no active turn to steer. Use Send or Queue instead.".into())));
+                return reject("There is no active turn to steer. Use Send or Queue instead.".into());
             }
             if let Err(error) = launch::resume(&lease, &id, SessionConfig::default()).await {
-                return Ok(SendResult::Settled(DeliveryOutcome::rejected(error.reason)));
+                return reject(error.reason);
             }
         }
         app
     };
     if !files.is_empty() && sent_files::is_rename_command(&text)
         && app.binding(&id).is_some_and(|binding| binding.harness() == "claude-code") {
-        return Ok(SendResult::Settled(DeliveryOutcome::rejected(
-            "Remove the attached files before using Claude’s /rename command.".into(),
-        )));
+        return reject("Remove the attached files before using Claude’s /rename command.".into());
     }
-    if let Some((target, remainder)) = mode_command(&text) {
-        let check_app = app.clone();
-        let check_id = id.clone();
-        let local_omp = blocking(move || {
-            Ok(check_app.snapshot(&check_id).ok().is_some_and(|dom| dom.root().is_some_and(|root| {
-                root.str_attr(omgui_core_api::attr::ID) == Some(check_id.as_str())
-                    && root.str_attr(omgui_core_api::attr::NODE) == Some(check_app.node())
-                    && root.str_attr(omgui_core_api::attr::HARNESS) == Some("omp")
-            })))
-        }).await.unwrap_or(false);
-        if local_omp {
-            if !images.is_empty() || !files.is_empty() {
-                return Ok(SendResult::Settled(DeliveryOutcome::rejected(
-                    "A mode command can't carry attachments.".into(),
-                )));
-            }
-            if let Err(error) = app.set_mode(&id, target).await {
-                return Ok(SendResult::Settled(DeliveryOutcome::rejected(error.to_string())));
-            }
-            match remainder.filter(|rest| !rest.is_empty()) {
-                Some(rest) => text = rest.to_owned(),
-                None => return Ok(SendResult::Settled(DeliveryOutcome::from(Ok(())))),
-            }
+    if let Some((target, remainder)) = mode_command(&text)
+        && local_session(app, &id, Some("omp")).await.unwrap_or(false)
+    {
+        if !images.is_empty() || !files.is_empty() {
+            return reject("A mode command can't carry attachments.".into());
+        }
+        if let Err(error) = app.set_mode(&id, target).await {
+            return reject(error.to_string());
+        }
+        match remainder.filter(|rest| !rest.is_empty()) {
+            Some(rest) => text = rest.to_owned(),
+            None => return Ok(SendResult::Settled(DeliveryOutcome::from(Ok(())))),
         }
     }
     let mut prompt = Prompt { text, ..Prompt::default() };
-    let staged = if images.is_empty() {
+    let staged = if images.is_empty() && files.is_empty() {
         None
     } else {
         let dir = sent_images::session_dir(lease.data_dir(), &id);
-        let (staged, attachments, keys) = match blocking(move || {
-            sent_images::persist(&dir, images).map_err(|error| operation_error("Store sent images", error))
-        }).await {
-            Ok(persisted) => persisted,
-            Err(error) => return Ok(SendResult::Settled(DeliveryOutcome::rejected(error.reason))),
-        };
-        (prompt.attachments, prompt.sent_images) = (attachments, keys);
-        Some(staged)
-    };
-    let staged_files = if files.is_empty() {
-        None
-    } else {
-        let dir = sent_images::session_dir(lease.data_dir(), &id);
-        let (batch, manifest) = match blocking(move || {
-            sent_files::persist(&dir, files).map_err(|error| operation_error("Store attached files", error))
-        }).await {
-            Ok(persisted) => persisted,
-            Err(error) => return Ok(SendResult::Settled(DeliveryOutcome::rejected(error.reason))),
-        };
-        prompt.context = Some(match prompt.context {
-            Some(existing) if !existing.is_empty() => format!("{existing}\n\n{manifest}"),
-            _ => manifest,
-        });
-        Some(batch)
-    };
-    let delivery = match app.send_with_mode(&id, prompt, mode.or(Some(PromptMode::Queue))).await {
-        Ok(PromptDelivery::Queued { sequence, receipt }) => {
-            let staged = staged.map(|staged| (staged, app.library().clone()));
-            let staged_files = staged_files.map(|batch| (batch, app.library().clone()));
-            let task = tokio::spawn(async move {
-                let delivery = match receipt.await {
-                    Ok(Ok(QueuedDelivery::Withdrawn)) => {
-                        if let Some((staged, _)) = staged {
-                            blocking(move || staged.close().map_err(|error| operation_error("Remove withdrawn prompt images", error)))
-                                .await.unwrap_or_else(|error| eprintln!("{error}"));
-                        }
-                        if let Some((batch, _)) = staged_files {
-                            blocking(move || batch.close().map_err(|error| operation_error("Remove withdrawn prompt files", error)))
-                                .await.unwrap_or_else(|error| eprintln!("{error}"));
-                        }
-                        return DeliveryOutcome { state: "withdrawn".into(), message: None };
-                    }
-                    Ok(result) => DeliveryOutcome::from(result.map(|_| ())),
-                    Err(_) => DeliveryOutcome::unconfirmed("The delivery receipt was lost.".into()),
-                };
-                if let Some((staged, library)) = staged {
-                    finish_sent_images(library, id.clone(), staged, delivery.state == "rejected").await;
-                }
-                if let Some((batch, library)) = staged_files {
-                    finish_sent_files(library, id, batch, delivery.state == "rejected").await;
-                }
-                delivery
-            });
-            return Ok(SendResult::Queued { sequence, task });
+        let batches = blocking(move || {
+            let mut batches = Batches::default();
+            if !images.is_empty() {
+                let (batch, attachments, keys) = sent_images::persist(&dir, images)
+                    .map_err(|error| operation_error("Store sent images", error))?;
+                batches.images = Some(batch);
+                (prompt.attachments, prompt.sent_images) = (attachments, keys);
+            }
+            if !files.is_empty() {
+                let (batch, manifest) = sent_files::persist(&dir, files)
+                    .map_err(|error| operation_error("Store attached files", error))?;
+                batches.files = Some(batch);
+                prompt.context = Some(manifest);
+            }
+            Ok((prompt, batches))
+        }).await;
+        match batches {
+            Ok((ready, batches)) => {
+                prompt = ready;
+                Some((batches, app.library().clone()))
+            }
+            Err(error) => return reject(error.reason),
         }
-        Ok(PromptDelivery::Sent) => DeliveryOutcome::from(Ok(())),
-        Err(error) => DeliveryOutcome::from(Err(error)),
     };
-    if let Some(staged) = staged {
-        finish_sent_images(app.library().clone(), id.clone(), staged, delivery.state == "rejected").await;
-    }
-    if let Some(batch) = staged_files {
-        finish_sent_files(app.library().clone(), id, batch, delivery.state == "rejected").await;
-    }
-    Ok(SendResult::Settled(delivery))
+    let sent = app.send_with_mode(&id, prompt, mode.or(Some(PromptMode::Queue))).await;
+    let settle = move |delivery: DeliveryOutcome| async move {
+        if let Some((batches, library)) = staged {
+            batches.finish(&delivery.state, library, id).await;
+        }
+        delivery
+    };
+    Ok(match sent {
+        Ok(PromptDelivery::Queued { sequence, receipt }) => {
+            let task = tokio::spawn(async move {
+                settle(match receipt.await {
+                    Ok(Ok(QueuedDelivery::Withdrawn)) => DeliveryOutcome { state: "withdrawn".into(), message: None },
+                    Ok(result) => DeliveryOutcome::from(result.map(drop)),
+                    Err(_) => DeliveryOutcome::unconfirmed("The delivery receipt was lost.".into()),
+                }).await
+            });
+            SendResult::Queued { sequence, task }
+        }
+        result => SendResult::Settled(settle(DeliveryOutcome::from(result.map(drop))).await),
+    })
 }
 
-async fn finish_sent_images(library: Arc<Library>, id: String, staged: tempfile::TempDir, rejected: bool) {
-    if rejected {
-        blocking(move || {
-            if sent_images::recorded(&library, &id, &sent_images::first_key(&staged)) == Some(false) {
-                if let Err(error) = staged.close() {
-                    eprintln!("Remove rejected prompt images: {error}");
-                }
-            } else {
-                let _ = staged.keep();
-            }
-            Ok(())
-        }).await.unwrap_or_else(|error| eprintln!("Finish sent prompt images: {error}"));
-    } else {
-        let _ = staged.keep();
-    }
+#[derive(Default)]
+struct Batches {
+    images: Option<tempfile::TempDir>,
+    files: Option<tempfile::TempDir>,
 }
 
-async fn finish_sent_files(library: Arc<Library>, id: String, staged: tempfile::TempDir, rejected: bool) {
-    if rejected {
+impl Batches {
+    async fn finish(self, state: &str, library: Arc<omgui_session::library::Library>, id: String) {
+        if !matches!(state, "rejected" | "withdrawn") {
+            for batch in self.images.into_iter().chain(self.files) { let _ = batch.keep(); }
+            return;
+        }
+        let withdrawn = state == "withdrawn";
         blocking(move || {
-            if sent_files::recorded(&library, &id, sent_files::batch_dir_name(&staged)) == Some(false) {
-                if let Err(error) = staged.close() {
-                    eprintln!("Remove rejected prompt files: {error}");
+            let finish = |batch: tempfile::TempDir, kind: &str, remove: bool| {
+                if !remove {
+                    let _ = batch.keep();
+                } else if let Err(error) = batch.close() {
+                    let reason = if withdrawn { "withdrawn" } else { "rejected" };
+                    eprintln!("Remove {reason} prompt {kind}: {error}");
                 }
-            } else {
-                let _ = staged.keep();
+            };
+            if let Some(batch) = self.images {
+                let remove = withdrawn || sent_images::recorded(&library, &id, &sent_images::first_key(&batch)) == Some(false);
+                finish(batch, "images", remove);
+            }
+            if let Some(batch) = self.files {
+                let remove = withdrawn || sent_files::recorded(&library, &id, sent_files::batch_dir_name(&batch)) == Some(false);
+                finish(batch, "files", remove);
             }
             Ok(())
-        }).await.unwrap_or_else(|error| eprintln!("Finish sent prompt files: {error}"));
-    } else {
-        let _ = staged.keep();
+        }).await.unwrap_or_else(|error| eprintln!("Finish prompt attachments: {error}"));
     }
 }
 
