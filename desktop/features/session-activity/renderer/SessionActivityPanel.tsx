@@ -1,30 +1,37 @@
 import {useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode} from 'react';
+import {ContextMenu} from '@astryxdesign/core/ContextMenu';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {Slider} from '@astryxdesign/core/Slider';
+import {bindTileZoom} from '../../../ui/tileZoom';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import type {ActivityRow} from '../shared/api';
+import {SessionTreePanel, useTurnActions, type SessionTreeProps} from './SessionTreePanel';
 import {SessionActivityComparison} from './SessionActivityComparison';
 import {formatTimelineDuration as duration} from './sessionActivityModel';
 import {
-  activityWindow, buildActivityTree, initialVisibleActivityRows, moveActivityFocus, relocateActivityAnchor,
+  activityWindow, buildActivityTree, initialVisibleActivityRows, moveActivityFocus, relocateActivityAnchor, timeWindow,
   type ActivityTree, type TimelineEntry,
 } from './sessionActivityTree';
 import {summarizeActivity, type ActivityMetric, type ActivityMetrics, type ActivitySummary} from './sessionTimelineMetrics';
 import {useSessionTimeline} from './useSessionTimeline';
 
-interface SessionActivityPanelProps {
+interface SessionActivityPanelProps extends Pick<SessionTreeProps, 'onForked' | 'onRewound'> {
   sessionId: string | null;
   shown: boolean;
   sessions: readonly {id: string; title: string; harness: string}[];
   onOpenTimeline: (id: string) => void;
   onJumpToChat: (sessionId: string, anchor: string) => void;
   onOpenDecisions: () => void;
+  branchesOpen: boolean;
+  onBranchesChange: (open: boolean) => void;
 }
 
 type RowActions = Pick<SessionActivityPanelProps, 'onJumpToChat' | 'onOpenDecisions'> & {sessionId: string};
 const notRecorded = 'Not recorded';
 const number = new Intl.NumberFormat();
+const zoomLabel = new Intl.NumberFormat(undefined, {maximumFractionDigits: 2});
 const percent = new Intl.NumberFormat(undefined, {style: 'percent', maximumFractionDigits: 1});
 const kinds: Record<ActivityRow['kind'], string> = {
   turn: 'Turn', model: 'Model', call: 'Tool call', job: 'Job', decision: 'Decision', error: 'Error', compaction: 'Compaction',
@@ -85,7 +92,7 @@ export function SessionActivityPanel({shown, ...props}: SessionActivityPanelProp
   return shown ? <SessionActivityContent {...props} /> : null;
 }
 
-function SessionActivityContent({sessionId, sessions, onOpenTimeline, onJumpToChat, onOpenDecisions}:
+function SessionActivityContent({sessionId, sessions, onOpenTimeline, onJumpToChat, onOpenDecisions, onForked, onRewound, branchesOpen, onBranchesChange}:
   Omit<SessionActivityPanelProps, 'shown'>) {
   const [comparisonSessionId, setComparisonSessionId] = useState<string>();
   const comparing = comparisonSessionId !== undefined;
@@ -96,6 +103,7 @@ function SessionActivityContent({sessionId, sessions, onOpenTimeline, onJumpToCh
   const metrics = useMemo(() => rows && summarizeActivity(rows, source ?? ''), [rows, source]);
   const comparisonToggle = useRef<HTMLButtonElement>(null);
   const comparisonId = useId();
+  const showBranches = branchesOpen && !comparing && !!sessionId;
 
   return <VStack as="section" aria-label="Session Activity" data-session-activity
     className="activity-timeline-panel" width="100%" height="100%" minHeight={0}>
@@ -118,6 +126,10 @@ function SessionActivityContent({sessionId, sessions, onOpenTimeline, onJumpToCh
         {comparing ? 'Timeline' : 'Compare'}
       </Button>}
     </HStack>
+    <section hidden={!showBranches} className="activity-branches">
+      <SessionTreePanel sessionId={sessionId} shown={showBranches} onSelectSession={onOpenTimeline} onClose={() => onBranchesChange(false)}
+        onForked={onForked} onRewound={onRewound} />
+    </section>
     {comparisonSessionId !== undefined ? <VStack id={comparisonId} isScrollable className="activity-scroll" padding={4}>
       <SessionActivityComparison sessionId={comparisonSessionId} sessions={sessions} onOpenTimeline={id => {
         setComparisonSessionId(undefined);
@@ -131,6 +143,7 @@ function SessionActivityContent({sessionId, sessions, onOpenTimeline, onJumpToCh
       </VStack> : !tree || !metrics ? <Spinner label="Loading session activity…" /> : !tree.entries.length ? (
         <Text color="secondary">No activity recorded for this session yet.</Text>
       ) : <ActivityTimeline key={sessionId} tree={tree} metrics={metrics}
+        onForked={onForked} onRewound={onRewound} refresh={refresh} onTree={() => onBranchesChange(true)}
         sessionId={sessionId} onJumpToChat={onJumpToChat} onOpenDecisions={onOpenDecisions} />}
   </VStack>;
 }
@@ -187,10 +200,15 @@ function Track({row, range}: {row: ActivityRow; range: NonNullable<ActivityTree[
 
 interface Viewport {first: number; visible: number}
 
-function ActivityTimeline({tree, metrics, ...actions}: RowActions & {
+function ActivityTimeline({tree, metrics, onForked, onRewound, refresh, onTree, ...actions}: RowActions &
+  Pick<SessionTreeProps, 'onForked' | 'onRewound'> & {
+  refresh: () => void;
+  onTree: () => void;
   tree: ActivityTree;
   metrics: ActivitySummary;
 }) {
+  const {busyRowId, forkAt, setConfirmRewind, dialog, actionError, statusMessage} =
+    useTurnActions({sessionId: actions.sessionId, onForked, onRewound}, refresh);
   const {entries, byId} = tree;
   const count = entries.length;
   const id = useId();
@@ -278,6 +296,13 @@ function ActivityTimeline({tree, metrics, ...actions}: RowActions & {
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
+    if ((event.key === 'ContextMenu' || event.key === 'F10' && event.shiftKey) && focused.row.kind === 'turn') {
+      event.preventDefault();
+      const doc = event.currentTarget.ownerDocument;
+      const target = doc.getElementById(rowId(focused))?.querySelector('.activity-grid');
+      target?.dispatchEvent(new doc.defaultView!.MouseEvent('contextmenu', {bubbles: true, cancelable: true}));
+      return;
+    }
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     if (event.key === 'Escape' && (selected || showMetrics)) {
       event.stopPropagation();
@@ -299,15 +324,62 @@ function ActivityTimeline({tree, metrics, ...actions}: RowActions & {
   }
 
   const rowId = (entry: TimelineEntry) => `${id}-row-${entry.row.id}`;
-  const {range} = tree;
+  const full = tree.range;
+  const [view, setView] = useState<ActivityTree['range']>();
+  const range = full && timeWindow(full, view);
+  const offset = full && range ? range.start - full.start : 0;
+  const axis = useRef<HTMLElement>(null);
+  const zoom = useCallback((steps: number, point = 0.5) => {
+    if (!full) return;
+    setView(current => {
+      const next = timeWindow(full, current, 1.25 ** steps, point);
+      return next.span === full.span ? undefined : next;
+    });
+  }, [full]);
+  useLayoutEffect(() => {
+    if (!full) return;
+    const element = viewport.current!;
+    const unbind = bindTileZoom(element, zoom);
+    const scale = axis.current!;
+    const wheel = (event: WheelEvent) => {
+      if (!event.deltaY || event.shiftKey) return;
+      const target = (event.target as Element).closest('.activity-track, .activity-axis');
+      if (!target && !event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const track = (target ?? scale).getBoundingClientRect();
+      const point = track.width && event.clientX >= track.left && event.clientX <= track.right
+        ? (event.clientX - track.left) / track.width : 0.5;
+      const unit = event.deltaMode === 0 ? 100 : event.deltaMode === 1 ? 3 : 1;
+      zoom(Math.max(-1, Math.min(1, -event.deltaY / unit)), point);
+    };
+    scale.addEventListener('wheel', wheel, {passive: false});
+    element.addEventListener('wheel', wheel, {passive: false});
+    return () => {
+      scale.removeEventListener('wheel', wheel);
+      element.removeEventListener('wheel', wheel);
+      unbind();
+    };
+  }, [zoom, full]);
   return <VStack className="activity-view" minHeight={0} data-timed={Boolean(range)}>
     <Overview tree={tree} readings={metrics.session} />
+    {dialog}
+    {actionError && <Text role="alert" className="activity-error">{actionError}</Text>}
+    {statusMessage && <Text role="status">{statusMessage}</Text>}
     <HStack className="activity-toolbar" vAlign="center" gap={2} paddingInline={4} wrap="wrap">
       <Heading level={3}>Timeline</Heading>
       <Text color="secondary" id={`${id}-instructions`}>{number.format(count)} records
         <Text className="activity-assist">. Arrows or Home and End move; Enter or Space selects. Escape closes details.
-          Bars show recorded intervals, rings mark starts, dots mark zero duration. A dash means not recorded.</Text>
+          Scroll over the time axis or bars to zoom. Bars show recorded intervals, rings mark starts, dots mark zero duration. A dash means not recorded.</Text>
       </Text>
+      {range && full && <HStack gap={0} vAlign="center" role="group" aria-label="Timeline zoom">
+        <Button size="sm" variant="secondary" label="Zoom out" isDisabled={range.span >= full.span}
+          onClick={() => zoom(-1)}>−</Button>
+        <Button size="sm" variant="ghost" label="Reset timeline zoom" tooltip="Fit whole session"
+          onClick={() => setView(undefined)}>{zoomLabel.format(full.span / range.span)}×</Button>
+        <Button size="sm" variant="secondary" label="Zoom in" isDisabled={range.span <= 1}
+          onClick={() => zoom(1)}>+</Button>
+      </HStack>}
       <HStack className="activity-tools" gap={1} vAlign="center" wrap="wrap">
         {tree.running > 0 && <Button size="sm" variant="ghost" icon={<Glyph name="running" />} data-tone="running"
           label={`${tree.running} running`} tooltip="Jump to next running step"
@@ -326,8 +398,9 @@ function ActivityTimeline({tree, metrics, ...actions}: RowActions & {
     </HStack>
     <HStack className="activity-columns activity-grid" aria-hidden="true" vAlign="center">
       <Text>Activity</Text><Text className="activity-state-heading">Status</Text>
-      {range && <HStack className="activity-axis" hAlign="between">
-        <Text>0s</Text><Text>{duration(range.span / 2)}</Text><Text>{duration(range.span)}</Text>
+      {range && <HStack ref={axis} className="activity-axis" hAlign="between">
+        <Text>{offset ? duration(offset) : '0s'}</Text><Text>{duration(offset + range.span / 2)}</Text>
+        <Text>{duration(offset + range.span)}</Text>
       </HStack>}
       <Text justify="end">Duration</Text>
     </HStack>
@@ -339,13 +412,9 @@ function ActivityTimeline({tree, metrics, ...actions}: RowActions & {
         <VStack ref={canvas} className="activity-timeline-canvas" role="presentation">
           {entries.slice(start, end).map(entry => {
             const {row, index, depth, position, siblingCount} = entry;
-            return <VStack key={row.id} id={rowId(entry)} role="treeitem" aria-level={depth}
-              aria-posinset={position} aria-setsize={siblingCount} aria-selected={row.id === selectedId}
-              aria-expanded={entry.children?.length ? true : undefined} data-activity-row={row.id}
-              data-kind={row.kind} data-activity-focused={row.id === focused.row.id || undefined}
-              className="activity-timeline-row activity-grid" data-tone={stateIcon(row.status)}
-              style={{'--activity-index': index, '--activity-indent': Math.min(depth - 1, 4)} as CSSProperties}
-              onClick={() => select(entry, true)}>
+            const turn = row.kind === 'turn' && Number.isSafeInteger(Number(row.id))
+              ? {turnNodeId: Number(row.id), rowId: row.id, label: recordName(entry)} : undefined;
+            const content = <HStack className="activity-grid" height="100%" onClick={() => select(entry, true)}>
               <HStack className="activity-name" vAlign="center" gap={2}>
                 <Glyph name={row.kind} />
                 <Text weight={row.kind === 'turn' ? 'bold' : 'medium'} maxLines={1} hasTruncateTooltip={false}>
@@ -362,10 +431,28 @@ function ActivityTimeline({tree, metrics, ...actions}: RowActions & {
               <Text className="activity-duration" justify="end" hasTabularNumbers maxLines={1} hasTruncateTooltip={false}>
                 {row.durationMs === undefined ? '—' : duration(row.durationMs)}
               </Text>
+            </HStack>;
+            return <VStack key={row.id} id={rowId(entry)} role="treeitem" aria-level={depth}
+              aria-posinset={position} aria-setsize={siblingCount} aria-selected={row.id === selectedId}
+              aria-expanded={entry.children?.length ? true : undefined} data-activity-row={row.id}
+              data-kind={row.kind} data-activity-focused={row.id === focused.row.id || undefined}
+              className="activity-timeline-row" data-tone={stateIcon(row.status)}
+              style={{'--activity-index': index, '--activity-indent': Math.min(depth - 1, 4)} as CSSProperties}
+              aria-haspopup={turn ? 'menu' : undefined}>
+              {turn ? <ContextMenu label={turn.label + ' actions'} size="sm" items={[
+                {label: 'Fork', isDisabled: !!busyRowId, onClick: () => void forkAt(turn)},
+                {label: 'Rewind', isDisabled: !!busyRowId, onClick: () => setConfirmRewind(turn)},
+                {label: 'Session tree', onClick: onTree},
+              ]}>{content}</ContextMenu> : content}
             </VStack>;
           })}
         </VStack>
       </VStack>
+    {range && full && range.span < full.span && <HStack paddingInline={4} gap={2} vAlign="center">
+      <Slider label="Pan timeline" isLabelHidden width="100%" value={offset} min={0} max={full.span - range.span}
+        step={Math.max(1, Math.round(range.span / 100))} formatValue={duration}
+        onChange={(value: number) => setView({start: full.start + value, span: range.span})} />
+    </HStack>}
     {showMetrics ? <VStack className="activity-inspector" isScrollable padding={4} gap={3}>
       <HStack hAlign="between" vAlign="center">
         <Heading level={3}>Session metrics</Heading>

@@ -16,6 +16,10 @@
   --omgui-mono-stretch: var(--omgui-font-mono-stretch, normal);
 }
 
+[data-omgui-theme] .astryx-card {
+  background-image: linear-gradient(var(--color-overlay-hover), var(--color-overlay-hover));
+}
+
 [data-omgui-theme] :is(.workspace, .detached-tile) {
   font-family: var(--font-family-body);
   font-size: var(--text-body-size);
@@ -129,6 +133,34 @@
 .astryx-code-block code::highlight(astryx-variable), .astryx-codeeditor code::highlight(astryx-variable),
 .astryx-token-variable { color: var(--color-syntax-variable); }
 
+[data-omgui-theme] .workspace-manager .workspace-editor [data-workspace-field] :is(.astryx-selector, .astryx-text-input, .astryx-text-area-control),
+[data-omgui-theme] .preferences-panel.models-screen .preferences-fields :is(input:not([type='checkbox']), textarea, select) {
+  background-color: color-mix(in srgb, var(--color-background-surface), var(--color-text-primary) 15%) !important;
+}
+
+[data-omgui-theme] .workspace-manager .workspace-editor [data-workspace-field] :is(.astryx-selector, .astryx-text-input, .astryx-text-area-control):is(:hover, :focus-within),
+[data-omgui-theme] .preferences-panel.models-screen .preferences-fields :is(input:not([type='checkbox']), textarea, select):enabled:is(:hover, :focus) {
+  background-color: color-mix(in srgb, var(--color-background-surface), var(--color-text-primary) 20%) !important;
+}
+
+[data-omgui-theme] .preferences-panel.models-screen .preferences-fields input:read-only:not([type='checkbox']) {
+  background-color: var(--color-background-muted) !important;
+}
+
+[data-omgui-theme] .preferences-panel.models-screen .astryx-button[data-variant]:disabled {
+  color: var(--color-text-secondary) !important;
+  opacity: 1;
+}
+
+[data-omgui-theme] .models-screen .preferences-fields input[type='checkbox'] {
+  border-radius: var(--radius-inner) !important;
+  inline-size: var(--spacing-4);
+  block-size: var(--spacing-4);
+}
+[data-omgui-theme] .models-screen .preferences-fields input[type='checkbox']:not(:checked) {
+  background-color: color-mix(in srgb, var(--color-text-primary) 27%, var(--color-background-surface)) !important;
+}
+
 [data-omgui-theme] .preferences-fields input[type='checkbox'] {
   appearance: none;
   inline-size: 1em;
@@ -187,9 +219,6 @@
 [data-omgui-theme] [data-image-color='4'] { --prompt-image-color: var(--omgui-color-chip-4, var(--color-text-green)); }
 [data-omgui-theme] [data-image-color='5'] { --prompt-image-color: var(--omgui-color-chip-5, var(--color-text-pink)); }
 
-[data-omgui-theme] .pane-session-title {
-  inline-size: min(100%, var(--omgui-chat-width, var(--omgui-layout-composer-width, 43.75rem)));
-}
 [data-omgui-theme] .astryx-dialog .session-sidebar { inline-size: min(100%, var(--omgui-layout-nav-width, 100%)); }
 [data-omgui-theme] .chat-header-row { min-block-size: var(--omgui-layout-bar-height, 4rem); }
 [data-omgui-theme] .tile-bar { min-block-size: var(--omgui-layout-tile-bar-height, var(--spacing-12)); }
@@ -342,25 +371,16 @@
 }
 [data-omgui-glass] .tile-pane {
   border-radius: var(--radius-container);
-  outline: thin solid var(--color-border);
-  outline-offset: calc(-1 * var(--border-width));
-  box-shadow: inset 0 var(--border-width) var(--color-border);
-}
-[data-omgui-glass] .tile-pane[data-focused='true'] {
-  outline-color: var(--color-border-emphasized);
 }
 [data-omgui-glass] .tile-separator {
   background: transparent;
-}
-[data-omgui-glass] .workbench-command-picker:not([popover])::backdrop {
-  background: var(--color-overlay);
 }
 [data-omgui-glass] :is(.tile-bar, .detached-tile-header, .new-session,
     .astryx-card, .astryx-chat-message-bubble[data-sender='user'], .user-bubble, [data-omgui-recipe='container.card']) {
   background-image: var(--omgui-glass-sheen);
 }
 [data-omgui-glass] :is(.astryx-dialog, .astryx-popover, .astryx-trigger-menu, .tile-popover,
-    .workbench-command-picker, .composer-suggestions-popup,
+    .composer-suggestions-popup,
     .astryx-chat-composer > :has(.composer-keyword-field, .astryx-chat-composer-input, textarea):not(.astryx-chat-composer-drawer)) {
   background-image: var(--omgui-glass-sheen);
   backdrop-filter: var(--omgui-glass-frost);

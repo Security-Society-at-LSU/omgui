@@ -1,8 +1,9 @@
 .jam-board {
   flex: 1 1 auto;
   min-inline-size: 0;
-  min-block-size: 0;
-  overflow: hidden;
+  min-block-size: 13rem;
+  overflow: auto;
+  scrollbar-width: thin;
   container: jam-board / size;
   background: var(--color-background-body);
   color: var(--color-text-primary);
@@ -32,12 +33,10 @@
 
 .jam-board-channels {
   grid-area: channels;
-  border-inline-end: thin solid var(--color-border);
 }
 
 .jam-board-members {
   grid-area: members;
-  border-inline-start: thin solid var(--color-border);
 }
 
 .jam-board-center { grid-area: center; }
@@ -47,7 +46,6 @@
   min-block-size: 0;
   overflow: auto;
   scrollbar-width: thin;
-  overscroll-behavior: contain;
 }
 
 .jam-board-rail-title {
@@ -83,7 +81,6 @@
   justify-content: space-between;
   flex-wrap: wrap;
   padding: var(--spacing-2) var(--spacing-3);
-  border-block-end: thin solid var(--color-border);
 }
 
 .jam-board-channel-header h2 {
@@ -196,6 +193,8 @@
 
 .jam-board-feed {
   flex: 1;
+  min-block-size: 8rem;
+  overflow-wrap: anywhere;
   padding: var(--spacing-2) var(--spacing-3) var(--spacing-3);
 }
 
@@ -209,7 +208,6 @@
   display: grid;
   gap: var(--spacing-2);
   padding: var(--spacing-2);
-  border: thin solid var(--color-border);
   border-radius: var(--radius-element);
 }
 
@@ -238,7 +236,7 @@
 .jam-board-form-actions { justify-content: flex-end; flex-wrap: wrap; }
 .jam-board-form-actions > span { margin-inline-end: auto; }
 
-.jam-board-thread { border-block-end: thin solid var(--color-border); }
+.jam-board-thread { border-block-end: thin solid color-mix(in srgb, var(--color-border) 50%, transparent); }
 .jam-board-thread[data-open='true'] {
   background: var(--color-background-surface);
   border-radius: var(--radius-element);
@@ -274,7 +272,7 @@
 .jam-board-entry .jam-board-meta { margin-block-end: var(--spacing-1); }
 .jam-board-entry .jam-board-meta strong { color: var(--color-text-primary); }
 .jam-board-entry .jam-board-meta button { margin-inline-start: auto; }
-.jam-board-reply { min-inline-size: 0; padding-inline-start: var(--spacing-2); border-inline-start: thin solid var(--color-border); }
+.jam-board-reply { min-inline-size: 0; padding-inline-start: var(--spacing-2); border-inline-start: thin solid color-mix(in srgb, var(--color-border) 50%, transparent); }
 
 .jam-board-reply-form {
   display: grid;
@@ -288,9 +286,9 @@
 .jam-board .jam-board-error { color: var(--color-text-error); overflow-wrap: anywhere; }
 .jam-board-empty { padding: var(--spacing-2); font-size: var(--text-supporting-size); }
 
-@container jam-board (width < 900px) {
+@container jam-board (width < 56.25rem) {
   .jam-board-layout { grid-template: 'members members' auto 'channels center' minmax(0, 1fr) / 10.5rem minmax(0, 1fr); }
-  .jam-board-members { padding-block: 0; border-inline-start: 0; border-block-end: thin solid var(--color-border); }
+  .jam-board-members { padding-block: 0; }
   .jam-board-members-heading,
   .jam-board-members[data-expanded='false'] .jam-board-member-list { display: none; }
   .jam-board-members-toggle { display: flex; block-size: auto; min-block-size: var(--spacing-8); }
@@ -305,12 +303,11 @@
   .jam-board-member-list { max-block-size: min(12rem, 26cqh); }
 }
 
-@container jam-board (width < 600px) {
+@container jam-board (width < 37.5rem) {
   .jam-board-layout { grid-template: 'members' auto 'channels' auto 'center' minmax(0, 1fr) / minmax(0, 1fr); }
-  .jam-board-channels { border-inline-end: 0; border-block-end: thin solid var(--color-border); }
   .jam-board-channel-top .jam-board-rail-title,
   .jam-board-channels[data-expanded='false'] .jam-board-channel-list { display: none; }
-  .jam-board-channel-picker { display: flex; }
+  .jam-board-channel-picker { display: flex; min-inline-size: 0; }
   .jam-board-channel-list { max-block-size: min(10rem, 22cqh); }
   .jam-board-channel-header h2 { display: none; }
   .jam-board-channel-header,
@@ -322,4 +319,10 @@
   }
   .jam-board-thread-toggle .jam-board-meta { grid-column: 2; max-inline-size: none; }
   .jam-board-thread-body { padding-inline: var(--spacing-2); }
+}
+
+@container jam-board (width < 18rem) {
+  .jam-board-reply-form { grid-template-columns: minmax(0, 1fr); }
+  .jam-board-reply-form button { justify-self: end; }
+  .jam-board-title-input { flex-wrap: wrap; justify-content: end; }
 }

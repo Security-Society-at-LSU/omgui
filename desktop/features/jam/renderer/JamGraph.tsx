@@ -1,3 +1,4 @@
+import {TileTabs} from '../../../ui/TileTabs';
 import {memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type Dispatch, type FocusEvent, type KeyboardEvent, type MouseEvent, type PointerEvent, type SetStateAction} from 'react';
 import {Button} from '@astryxdesign/core/Button';
@@ -522,8 +523,8 @@ function RunGraph({run: snapshot, act}: {run: DetailedJamRun; act: (action: JamA
     }
   }}>
     <header className="jam-graph-views" role="group" aria-label="Graph view">
-      <Button label="Canvas" size="sm" variant="ghost" aria-pressed={view === 'canvas'} onClick={() => setMode('canvas')} />
-      <Button label="Outline" size="sm" variant="ghost" aria-pressed={view === 'outline'} onClick={() => setMode('outline')} />
+      <TileTabs label="Graph view" value={view} onChange={setMode}
+        options={[{value: 'canvas', label: 'Canvas'}, {value: 'outline', label: 'Outline'}]} />
       {hidden > 0 && <Button label={showHistory ? 'Hide completed visits' : `Show ${hidden} completed ${hidden === 1 ? 'visit' : 'visits'}`}
         size="sm" variant="ghost" onClick={() => {
           setShowHistory(!showHistory);

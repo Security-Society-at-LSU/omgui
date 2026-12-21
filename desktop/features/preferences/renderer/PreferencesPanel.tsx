@@ -1,11 +1,13 @@
+import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {client} from './client';
 import {useSlots} from './slots';
 import {useDomainResource} from '../../../ui/useDomainResource';
-import {useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject} from 'react';
+import {createContext, useContext, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject} from 'react';
 import {Button} from '@astryxdesign/core/Button';
-import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
+import {Dialog, DialogHeader, PopupSettings} from '../../../ui/TileDialog';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
+import {Selector} from '@astryxdesign/core/Selector';
 import {Switch} from '@astryxdesign/core/Switch';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {
@@ -13,6 +15,11 @@ import {
   type DocumentTab, type InteropLimits, type RoleInventory, type PreferencesDocument, type PreferencesProject,
   type PreferencesSettings, type Selectors, type SettingEdit,
 } from '../shared/api';
+import type {HarnessChoice} from '../../../app/shared/api';
+import {
+  configEditor, configGroupsFor, configsGroups, configTabLabel, initialConfigTarget, sectionForTarget,
+  supportsDelegation, type ConfigHarness, type ConfigsTab,
+} from './configScope';
 import {publishGlowSettings} from './composerGlowSettings';
 import {remoteFeed} from '../../../ui/remoteFeed';
 import {chooseProjectFolder} from './chooseProjectFolder';
@@ -86,12 +93,16 @@ function Notice({message, error}: {message?: string; error?: string}) {
   return <>{error && <p className="preferences-error" role="alert">{error}</p>}{message && <p role="status">{message}</p>}</>;
 }
 
-const names: Record<DocumentTab, string> = {rules: 'Rules', agents: 'Agents', skills: 'Skills'};
-const descriptions: Record<DocumentTab, string> = {
-  rules: 'Edit instruction files and rules used by omp and supported harnesses. Which files are loaded depends on the harness.',
-  agents: 'Agent definitions available in omp’s global and project agents folders.',
-  skills: 'Skills available in omp’s global and project skills folders.',
-};
+const ConfigDraft = createContext<((dirty: boolean) => void) | undefined>(undefined);
+function useConfigDraft(dirty: boolean) {
+  const report = useContext(ConfigDraft);
+  useLayoutEffect(() => {
+    report?.(dirty);
+    return () => report?.(false);
+  }, [dirty, report]);
+}
+
+const names: Record<DocumentTab, string> = {projectInstructions: 'Shared project instructions', rules: 'Rules', agents: 'Agents', skills: 'Skills'};
 const scopeName: Record<DocumentKey['scope'], string> = {global: 'All projects', project: 'This project'};
 
 export interface ChatRulesContext {
@@ -106,14 +117,11 @@ function ChatRulesSummary({harness, project, remote}: ChatRulesContext) {
     {project && <Text type="supporting">Project: {project}</Text>}
     <Text as="p" type="supporting">
       {remote
-        ? 'This chat runs on another machine. The files below are local and do not show the rules for the remote chat.'
+        ? 'Remote chat. Only local files are shown.'
         : harness === 'omp'
-          ? 'omp discovers instructions in its agent folder and the working directory. OMGUI does not receive a list of the files omp actually loaded.'
-          : 'The harness and the App rules setting in Settings → Interop determine which instructions apply. This list is not a record of what was sent to the model.'}
+          ? 'OMGUI cannot confirm which files omp actually loaded.'
+          : 'See Settings → Interop for app rules.'}
     </Text>
-    {!remote && <Text as="p" type="supporting">
-      Rules are instructions, not tool permissions or Chat mode. To inspect editable project rules, choose this chat’s working folder below.
-    </Text>}
   </VStack>;
 }
 
@@ -128,6 +136,7 @@ function RuleEditor({document, documentKey, path, project, onSaved, onBack}: {
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
   const dirty = draft !== undefined;
+  useConfigDraft(dirty);
   const tooLarge = text.length > MAX_RULE_BYTES || utf8.encode(text).length > MAX_RULE_BYTES;
   const revision = draft ? draft.revision : document.revision;
   const canSave = !busy && !tooLarge && dirty && (revision !== null || !!text.trim());
@@ -152,7 +161,7 @@ function RuleEditor({document, documentKey, path, project, onSaved, onBack}: {
   }
 
   return <form className="preferences-fields" onSubmit={event => {event.preventDefault(); if (canSave) void edit(text);}}>
-    <Text type="supporting" className="preferences-path">{path}</Text>
+    <Text type="supporting" className="preferences-path">{scopeName[documentKey.scope]} · {path}</Text>
     <label>Rule Markdown
       <textarea autoFocus spellCheck={false} className="preferences-code" value={text} disabled={busy}
         onChange={event => {
@@ -195,12 +204,13 @@ function NewRule({project, onSelect, onBack}: {
 }) {
   const [name, setName] = useState('');
   const [scope, setScope] = useState<DocumentKey['scope']>(project ? 'project' : 'global');
+  useConfigDraft(name.length > 0);
   const valid = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name);
   function open(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!valid) return;
     const filename = `${name}.md`;
-    const prefix = scope === 'global' ? '~/.omp/agent/rules' : '.omp/rules';
+    const prefix = scope === 'global' ? '~/.omp/agent/rules' : `${project?.label}/.omp/rules`;
     onSelect({key: {kind: 'rules', scope, name: filename}, path: `${prefix}/${filename}`, exists: false});
   }
   return <form onSubmit={open} className="preferences-fields">
@@ -216,20 +226,21 @@ function NewRule({project, onSelect, onBack}: {
 }
 
 function DocumentConfigs({tab, chatRules}: {tab: DocumentTab; chatRules?: ChatRulesContext}) {
-  const [project, setProject] = useState(chatRules ? null : chosenProject);
+  const sharedOnly = tab === 'projectInstructions';
+  const [project, setProject] = useState(chatRules || sharedOnly ? null : chosenProject);
   const [picking, setPicking] = useState(false);
   const [pickError, setPickError] = useState<string>();
   const [selection, setSelection] = useState<DocumentRow>();
   const [creating, setCreating] = useState(false);
   const fetch = useCallback(() => client().preferencesDocuments(project?.token ?? null, tab), [project, tab]);
-  const {value, error, reload} = useDomainResource(fetch);
+  const {value, error, reload} = useDomainResource(sharedOnly && !project ? null : fetch);
   async function chooseProject() {
     setPicking(true);
     setPickError(undefined);
     try {
       const next = await chooseProjectFolder();
       if (next) {
-        chosenProject = next;
+        chosenProject = sharedOnly ? null : next;
         setProject(next);
       }
     } catch (cause) {
@@ -242,21 +253,23 @@ function DocumentConfigs({tab, chatRules}: {tab: DocumentTab; chatRules?: ChatRu
   return <>
     {chatRules && <ChatRulesSummary {...chatRules} />}
     <Heading level={2}>{names[tab]}</Heading>
-    <Text type="supporting">{descriptions[tab]}</Text>
+    {sharedOnly && !project && <Text as="p" type="supporting">{client().host === 'desktop'
+      ? 'Choose a folder to edit shared instructions. Each harness decides which files to read.'
+      : 'Use the desktop app to choose a local project folder.'}</Text>}
     {selection ? <OpenDocument selection={selection} project={project?.token ?? null} onChanged={reload} onBack={() => setSelection(undefined)} />
       : creating ? <NewRule project={project} onSelect={row => {setCreating(false); setSelection(row);}} onBack={() => setCreating(false)} />
       : null}
     {listing && <>
       <Actions>
-        {project && <Button variant="ghost" size="sm" label="Show global files only" isDisabled={picking}
+        {project && !sharedOnly && <Button variant="ghost" size="sm" label="Show global files only" isDisabled={picking}
           onClick={() => {chosenProject = null; setProject(null);}} />}
         {client().host === 'desktop' && <Button variant="secondary" size="sm" label={project ? 'Change project folder…' : 'Choose project folder…'} isDisabled={picking} onClick={() => void chooseProject()} />}
         {tab === 'rules' && <Button variant="secondary" size="sm" label="New rule" isDisabled={picking} onClick={() => setCreating(true)} />}
-        <Button variant="ghost" size="sm" label="Refresh" isDisabled={picking} onClick={reload} />
+        {(!sharedOnly || project) && <Button variant="ghost" size="sm" label="Refresh" isDisabled={picking} onClick={reload} />}
       </Actions>
-      <Text type="supporting" className="preferences-path">{project?.label ?? 'Choose a folder to include project files.'}</Text>
+      {project && <Text type="supporting" className="preferences-path">{project.label}</Text>}
       <Notice error={pickError} />
-      {!value || error ? <LoadState error={error} reload={reload} /> : value.length === 0 ? <p>No {tab} found.</p>
+      {sharedOnly && !project ? null : !value || error ? <LoadState error={error} reload={reload} /> : value.length === 0 ? <p>No {names[tab].toLowerCase()} found.</p>
         : <ul className="preferences-list">{value.map(row => <li key={`${row.key.scope}:${row.key.kind}:${row.key.name}`}>
           <div><strong>{row.key.name}</strong><p>{scopeName[row.key.scope]} · {row.path}
             {row.key.name.endsWith('.md.disabled') ? ' · Disabled' : ''}</p></div>
@@ -273,7 +286,7 @@ function newRoleDraft(target: string) {
   return {target, before: emptySelectors, candidates: '', fallbacks: ''};
 }
 
-export function ModelRoles({settingsStamp}: ModelRolesProps) {
+export function ModelRoles({settingsStamp, inEditor, onOpenEditor}: ModelRolesProps) {
   const [value, setValue] = useState<RoleInventory | null>();
   const [error, setError] = useState<string>();
   useEffect(() => rolesFeed.subscribe(setValue, setError), []);
@@ -290,6 +303,7 @@ export function ModelRoles({settingsStamp}: ModelRolesProps) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string>();
   const [saveError, setSaveError] = useState<string>();
+  useConfigDraft(draft !== undefined);
   const selected = value?.roles.find(item => item.role === role);
   const moved = draft && draft.target !== value?.target;
   const before = selected && 'error' in selected ? undefined
@@ -328,47 +342,52 @@ export function ModelRoles({settingsStamp}: ModelRolesProps) {
       setBusy(false);
     }
   }
+  if (inEditor && !settingsStamp && (!value || error)) return null;
   return <>
-    <Heading level={2}>Model roles</Heading>
-    <Text type="supporting">Configure ordered model selectors and fallback chains in omp’s global config. An empty field removes that override.</Text>
+    {!inEditor && <HStack gap={2} vAlign="center" wrap="wrap" hAlign="between" width="100%">
+      <Heading level={2}>Model roles</Heading>
+      {onOpenEditor && <Button label="Open OMP editor" size="sm" onClick={onOpenEditor} />}
+    </HStack>}
     {!value || error ? <LoadState error={error} reload={rolesFeed.refresh} /> : <form className="preferences-fields" onSubmit={save}>
-      <label>Role
-        {creating ? <input value={role} maxLength={64} autoFocus autoComplete="off" disabled={busy} onChange={e => {
+      {inEditor && <HStack hAlign="between" width="100%" gap={2} vAlign="center">
+        <Heading level={3}>Model roles</Heading>
+        <Button type="button" variant="secondary" size="sm" label={creating ? 'Cancel new role' : 'New role'}
+          isDisabled={busy || !creating && !!draft} onClick={() => select(creating ? 'default' : '', !creating)} />
+      </HStack>}
+      <label>{inEditor ? creating ? 'New role name' : 'Global OMP role' : 'Role'}
+        {creating ? <input value={role} placeholder="e.g. reviewer" maxLength={64} autoFocus autoComplete="off" disabled={busy} onChange={e => {
           setRole(e.currentTarget.value);
           if (!draft) setDraft(newRoleDraft(value.target));
         }} />
-          : <select value={role} disabled={busy} onChange={e => select(e.currentTarget.value, false)}>
+          : <select value={role} disabled={busy || !!(inEditor && draft)} onChange={e => select(e.currentTarget.value, false)}>
             {!selected && <option value={role}>{role}</option>}
             {value.roles.map(item => <option key={item.role} value={item.role}>{item.role}{'error' in item && ' (invalid)'}</option>)}
           </select>}
       </label>
       {selected && 'error' in selected && <Notice error={selected.error} />}
-      {moved && <Notice error="The omp config location changed. Refresh before editing." />}
+      {moved && <Notice error="The OMP config location changed. Discard these edits before continuing." />}
       {fields && <>
-        <label>Model selectors<textarea value={fields.candidates} placeholder="provider/model:medium, @smol" disabled={busy}
+        <label>{inEditor ? 'Preferred models' : 'Model selectors'}<textarea value={fields.candidates} placeholder="e.g. provider/model:medium, @smol" disabled={busy}
           onChange={e => setDraft({...fields, candidates: e.currentTarget.value})} /></label>
-        <label>Fallback chain<textarea value={fields.fallbacks} placeholder="provider/fallback, @default" disabled={busy}
+        <label>{inEditor ? 'Fallback models' : 'Fallback chain'}<textarea value={fields.fallbacks} placeholder="e.g. provider/fallback, @default" disabled={busy}
           onChange={e => setDraft({...fields, fallbacks: e.currentTarget.value})} /></label>
+        {inEditor && <Text type="supporting" color="secondary">Separate selectors with commas. Clear a field to reset it.</Text>}
       </>}
       <Notice error={saveError} message={notice} />
       <Actions>
         <Button type="submit" variant="primary" label="Save model role" isDisabled={!canSave} />
-        <Button type="button" variant="secondary" label={creating ? 'Cancel new role' : 'New role'} isDisabled={busy}
-          onClick={() => select(creating ? 'default' : '', !creating)} />
-        <Button type="button" variant="ghost" label="Refresh" isDisabled={busy} onClick={() => {resetDraft(); void rolesFeed.refresh();}} />
+        {!inEditor && <Button type="button" variant="secondary" label={creating ? 'Cancel new role' : 'New role'} isDisabled={busy}
+          onClick={() => select(creating ? 'default' : '', !creating)} />}
+        {(!inEditor || draft && !creating) && <Button type="button" variant="ghost" label={inEditor ? 'Discard role edits' : 'Refresh'}
+          isDisabled={busy} onClick={() => {resetDraft(); void rolesFeed.refresh();}} />}
       </Actions>
     </form>}
   </>;
 }
 
-function Tools() {
-  const {ToolsPanel} = useSlots();
-  return <ToolsPanel />;
-}
-
 const settingsGroups = [
   {label: 'Application', items: ['General', 'Appearance', 'Extensions']},
-  {label: 'Connections', items: ['Accounts', 'Web app', 'Interop']},
+  {label: 'Connections', items: ['Harnesses', 'Accounts', 'Web app', 'Interop']},
 ] as const;
 export type SettingsTab = typeof settingsGroups[number]['items'][number];
 
@@ -419,7 +438,6 @@ function FieldFeedback({statusId, errorId, label, show, notice, error}: {
 }
 
 const glowSwitches = [
-  ['enabled', 'Enable composer glow'],
   ['working', 'While the agent is working'],
   ['voice', 'During voice chat'],
   ['waiting', 'While waiting for your input'],
@@ -428,61 +446,62 @@ const glowSwitches = [
 function ComposerGlowControls({glow, busy, save, notice, error}: {
   glow: ComposerGlowSettings; busy: boolean; save: SaveSetting; notice?: string; error?: string;
 }) {
-  const headingId = useId();
   const statusId = useId();
   const errorId = useId();
   const update = (patch: Partial<ComposerGlowSettings>) => void save({kind: 'composerGlow', value: {...glow, ...patch}},
     {field: 'composerGlow', saved: 'Composer glow saved.'});
 
-  return <VStack as="section" gap={3} width="100%" className="preferences-group preferences-groups"
-    aria-labelledby={headingId} aria-busy={busy} aria-describedby={error ? errorId : statusId}>
-    <Heading level={3} id={headingId}>Composer glow</Heading>
-    <VStack gap={2}>
-      {glowSwitches.map(([key, label]) => (
-        <VStack key={key} className="preferences-switch-row">
-          <Switch label={label} value={glow[key]} isDisabled={busy || (key !== 'enabled' && !glow.enabled)}
-            size="sm" labelPosition="start" labelSpacing="spread" width="100%"
-            onChange={checked => update({[key]: checked})} />
-        </VStack>
-      ))}
-    </VStack>
-    <fieldset className="preferences-fields" disabled={busy || !glow.enabled} aria-label="Glow options">
-      <label>Voice source<select value={glow.source} disabled={!glow.voice}
-        onChange={event => update({source: event.currentTarget.value as ComposerGlowSettings['source']})}>
-        <option value="microphone">Microphone</option>
-        <option value="speech">AI speech</option>
-        <option value="both">Both</option>
-      </select></label>
-      <label>Glow palette<select value={glow.palette}
-        onChange={event => update({palette: event.currentTarget.value as ComposerGlowSettings['palette']})}>
-        <option value="lime">Lime · Blue · Lavender</option>
-        <option value="sunset">Lavender · Teal · Orange</option>
-        <option value="white">White</option>
-        <option value="custom">Custom</option>
-      </select></label>
-      {glow.palette === 'custom' && <HStack gap={2} width="100%" className="preferences-glow-colors">
-        {glow.colors.map((color, index) => (
-          <label key={index}>Color {index + 1}
-            <input type="color" defaultValue={color} ref={input => {
-              if (!input) return;
-              input.value = color;
-              const commit = () => {
-                const colors: ComposerGlowSettings['colors'] = [...glow.colors];
-                colors[index] = input.value;
-                update({colors});
-              };
-              input.addEventListener('change', commit);
-              return () => input.removeEventListener('change', commit);
-            }} />
-          </label>
+  return <VStack as="section" gap={1} width="100%" aria-label="Composer glow" aria-busy={busy} aria-describedby={error ? errorId : statusId}>
+    <Switch label="Enable composer glow" value={glow.enabled} isDisabled={busy} size="sm" labelPosition="start"
+      labelSpacing="spread" width="100%" onChange={enabled => update({enabled})} />
+    <Collapsible trigger="Glow options" defaultIsOpen={false}>
+      <VStack gap={2}>
+        {glowSwitches.map(([key, label]) => (
+          <VStack key={key} className="preferences-switch-row">
+            <Switch label={label} value={glow[key]} isDisabled={busy || !glow.enabled}
+              size="sm" labelPosition="start" labelSpacing="spread" width="100%"
+              onChange={checked => update({[key]: checked})} />
+          </VStack>
         ))}
-      </HStack>}
-    </fieldset>
+      </VStack>
+      <fieldset className="preferences-fields" disabled={busy || !glow.enabled} aria-label="Glow options">
+        <label>Voice source<select value={glow.source} disabled={!glow.voice}
+          onChange={event => update({source: event.currentTarget.value as ComposerGlowSettings['source']})}>
+          <option value="microphone">Microphone</option>
+          <option value="speech">AI speech</option>
+          <option value="both">Both</option>
+        </select></label>
+        <label>Glow palette<select value={glow.palette}
+          onChange={event => update({palette: event.currentTarget.value as ComposerGlowSettings['palette']})}>
+          <option value="lime">Lime · Blue · Lavender</option>
+          <option value="sunset">Lavender · Teal · Orange</option>
+          <option value="white">White</option>
+          <option value="custom">Custom</option>
+        </select></label>
+        {glow.palette === 'custom' && <HStack gap={2} width="100%" className="preferences-glow-colors">
+          {glow.colors.map((color, index) => (
+            <label key={index}>Color {index + 1}
+              <input type="color" defaultValue={color} ref={input => {
+                if (!input) return;
+                input.value = color;
+                const commit = () => {
+                  const colors: ComposerGlowSettings['colors'] = [...glow.colors];
+                  colors[index] = input.value;
+                  update({colors});
+                };
+                input.addEventListener('change', commit);
+                return () => input.removeEventListener('change', commit);
+              }} />
+            </label>
+          ))}
+        </HStack>}
+      </fieldset>
+    </Collapsible>
     <FieldFeedback statusId={statusId} errorId={errorId} label="composer glow" show notice={notice} error={error} />
   </VStack>;
 }
 
-export function AppearanceSettings({leaveGuard}: {leaveGuard?: RefObject<SettingsLeaveGuard | null>} = {}) {
+export function AppearanceSettings({leaveGuard, onAdvanced}: {leaveGuard?: RefObject<SettingsLeaveGuard | null>; onAdvanced?: () => void} = {}) {
   const {ThemeAppearance} = useSlots();
   const {value, error, reload, busy, notice, saveError, field, save} = useSettingsEditor();
   const [lengthDraft, setLengthDraft] = useState<string>();
@@ -535,8 +554,13 @@ export function AppearanceSettings({leaveGuard}: {leaveGuard?: RefObject<Setting
 
   return <div className="preferences-panel appearance-settings">
     <div className="preferences-content">
-      <Heading level={2}>Appearance</Heading>
+      <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
+        <Heading level={2}>Appearance</Heading>
+        {onAdvanced && <Button label="Advanced appearance" size="sm" variant="secondary" onClick={onAdvanced} />}
+      </HStack>
       <ThemeAppearance />
+      <ComposerGlowControls glow={value.composerGlow} busy={busy} save={save}
+        notice={field === 'composerGlow' ? notice : undefined} error={field === 'composerGlow' ? saveError : undefined} />
       <div className="preferences-fields" aria-busy={busy}>
         <div className="preferences-fields">
           <label>Reduce motion<select value={value.reduceMotion === null ? 'system' : String(value.reduceMotion)}
@@ -563,7 +587,7 @@ export function AppearanceSettings({leaveGuard}: {leaveGuard?: RefObject<Setting
               {size === CHAT_TEXT_SIZE_DEFAULT ? `${size}% (default)` : `${size}%`}
             </option>)}
           </select></label>
-          <Text as="p" id={textSizeHelpId} type="supporting">Scales text and inline previews in Chat. Use Ctrl + or Ctrl − with Chat focused.</Text>
+          <Text as="p" id={textSizeHelpId} type="supporting">Chat zoom · Ctrl + / −</Text>
           <Actions><Button type="button" size="sm" variant="ghost" label="Reset text size"
             isDisabled={busy || value.chatTextSize === CHAT_TEXT_SIZE_DEFAULT}
             onClick={event => {
@@ -585,7 +609,7 @@ export function AppearanceSettings({leaveGuard}: {leaveGuard?: RefObject<Setting
           <label>Chat line length<input ref={lengthRef} inputMode="numeric" value={length} placeholder="Theme default" readOnly={busy}
             onChange={event => setLengthDraft(event.currentTarget.value)} aria-invalid={!validLength}
             aria-describedby={`${lengthHelpId} ${lengthPendingId} ${field === 'chatLineLength' && saveError ? lengthErrorId : lengthStatusId}`} /></label>
-          <Text as="p" id={lengthHelpId} type="supporting">Approximate characters per line ({CHAT_LINE_LENGTH_MIN}–{CHAT_LINE_LENGTH_MAX}). Leave empty for the theme default.</Text>
+          <Text as="p" id={lengthHelpId} type="supporting">{CHAT_LINE_LENGTH_MIN}–{CHAT_LINE_LENGTH_MAX} characters</Text>
           <p id={lengthPendingId} className={`preferences-field-status ${validLength ? 'preferences-pending' : 'preferences-error'}`}
             role="status">{lengthPending ? (validLength
               ? 'Unapplied change. Select Apply line length to save it.'
@@ -598,8 +622,7 @@ export function AppearanceSettings({leaveGuard}: {leaveGuard?: RefObject<Setting
             show={field === 'chatLineLength'} notice={notice} error={saveError} />
         </form>
       </div>
-      <ComposerGlowControls glow={value.composerGlow} busy={busy} save={save}
-        notice={field === 'composerGlow' ? notice : undefined} error={field === 'composerGlow' ? saveError : undefined} />
+
     </div>
     {leaving && lengthPending && <Dialog aria-label="Apply chat line length?" isOpen purpose="form" width="min(90vw, 28rem)"
       onOpenChange={open => { if (!open && !busy) continueEditing(); }}>
@@ -611,7 +634,7 @@ export function AppearanceSettings({leaveGuard}: {leaveGuard?: RefObject<Setting
         <Text as="p" type="supporting">Discard keeps the saved line length. Other saved settings don’t change.</Text>
         {field === 'chatLineLength' && saveError &&
           <p className="preferences-error" role="alert">Couldn’t apply chat line length. {saveError}</p>}
-        <HStack gap={2} hAlign="end">
+        <HStack gap={2} hAlign="end" wrap="wrap">
           <Button label="Continue editing" variant="ghost" isDisabled={busy} onClick={continueEditing} />
           <Button label="Discard" variant="secondary" isDisabled={busy} onClick={() => {
             setLengthDraft(undefined);
@@ -637,6 +660,49 @@ const interopLimitFields = [
 
 type SaveSetting = (edit: SettingEdit, options?: SaveOptions) => Promise<void>;
 
+function DelegationSwitches({harness, disabled, busy, save, supportedOnly}: {
+  harness: ConfigHarness; busy: boolean; disabled: boolean; save: SaveSetting; supportedOnly?: boolean;
+}) {
+  return <>
+    {harness.interopRestriction && <Text as="p" type="supporting">Unavailable: {harness.interopRestriction}</Text>}
+    {harness.interopInject !== null ? <Switch label={`Inject session tools for ${harness.label}`} value={harness.interopInject === true}
+      description={harness.interopCallerRestriction ?? undefined}
+      isDisabled={disabled} size="sm" labelPosition="start" labelSpacing="spread" width="100%"
+      onChange={checked => void save({kind: 'interopHarness', harness: harness.id, injection: true, value: checked})} />
+      : !supportedOnly && <Text as="p" type="supporting">{harness.interopCallerRestriction ?? 'This harness does not accept app session tools.'}</Text>}
+    {harness.interopCallerMode !== null && <Switch label={`Use ${harness.label} permissions for delegation`}
+      description={`When off, delegation is read-only. When on, ${harness.label} can start other sessions with up to Full access, allowing them to edit files and run commands without asking.`}
+      value={harness.interopCallerMode} isDisabled={disabled} size="sm" labelPosition="start" labelSpacing="spread" width="100%"
+      onChange={checked => void save({kind: 'interopCallerMode', harness: harness.id, value: checked})} />}
+    {harness.interopTarget !== null || (!supportedOnly && harness.interopTargetReason) ? <Switch label={`Allow ${harness.label} as a delegation target`} value={harness.interopTarget === true}
+      description={harness.interopTarget === null ? `Unavailable: ${harness.interopTargetReason ?? 'enforcement of delegated access has not been verified.'}`
+        : harness.id === 'claude-code' || harness.id === 'codex'
+          ? 'Other sessions can use your CLI account and quota. Verified levels are enforced. Unverified levels need opt-in.'
+          : undefined}
+      isDisabled={disabled || harness.interopTarget === null} size="sm" labelPosition="start" labelSpacing="spread" width="100%"
+      onChange={checked => void save({kind: 'interopHarness', harness: harness.id, injection: false, value: checked})} />
+      : !supportedOnly && <Text as="p" type="supporting">Unavailable: {harness.interopTargetReason ?? 'enforcement of delegated access has not been verified.'}</Text>}
+    {harness.interopLevels.length > 0 && <VStack gap={1}>
+      {harness.interopLevels.map(level => <Text key={level.level} as="p" type="supporting">
+        {level.level}: {level.status === 'verified' ? 'Verified' : level.status === 'unverified' ? `Unverified — ${level.caveat ?? 'not verified by live evidence'}` : `Unsupported — ${level.reason ?? 'not supported'}`}
+      </Text>)}
+    </VStack>}
+    {harness.interopAllowUnverified !== null && <Switch label={`Allow unverified access levels for ${harness.label}`}
+      description="Unverified levels use a native mapping that live evidence has not confirmed. Disabling is always allowed."
+      value={harness.interopAllowUnverified} isDisabled={busy} size="sm" labelPosition="start" labelSpacing="spread" width="100%"
+      onChange={checked => void save({kind: 'interopUnverified', harness: harness.id, value: checked})} />}
+  </>;
+}
+
+function AppRulesSwitch({harness, busy, save, label = harness.label}: {
+  harness: ConfigHarness; busy: boolean; save: SaveSetting; label?: string;
+}) {
+  if (harness.appRules === null) return null;
+  return <Switch label={label} value={harness.appRules} isDisabled={busy}
+    size="sm" labelPosition="start" labelSpacing="spread" width="100%"
+    onChange={checked => void save({kind: 'appRules', harness: harness.id, value: checked})} />;
+}
+
 function InteropControls({value, busy, save}: {
   value: PreferencesSettings; busy: boolean; save: SaveSetting;
 }) {
@@ -652,50 +718,21 @@ function InteropControls({value, busy, save}: {
     <VStack as="section" gap={3} className="preferences-group">
       <Heading level={3}>Delegation</Heading>
       <Switch label="Enable session interop"
-        description="Adds tools to new sessions. Turning this off also blocks tool calls from existing sessions."
+        description="Turning off blocks existing sessions too."
         value={value.interopEnabled} isDisabled={busy} size="sm" labelPosition="start" labelSpacing="spread" width="100%"
         onChange={checked => void save({kind: 'interopEnabled', value: checked})} />
       <Text as="p" type="supporting">Targets must also enforce the granted access and be available on this device.</Text>
       {value.harnesses.map(harness => (
         <VStack key={harness.id} gap={1} className="preferences-switch-row">
           <Text as="p" type="label">{harness.label}</Text>
-          {harness.interopRestriction && <Text as="p" type="supporting">Unavailable: {harness.interopRestriction}</Text>}
-          {harness.interopCallerRestriction && <Text as="p" type="supporting">Unavailable: {harness.interopCallerRestriction}</Text>}
-          <>
-            {harness.interopInject !== null ? <Switch label={`Inject session tools for ${harness.label}`} value={harness.interopInject === true}
-              description={harness.interopCallerRestriction ?? undefined}
-              isDisabled={disabled || harness.interopInject === null} size="sm" labelPosition="start" labelSpacing="spread" width="100%"
-              onChange={checked => void save({kind: 'interopHarness', harness: harness.id, injection: true, value: checked})} />
-              : <Text as="p" type="supporting">{harness.interopCallerRestriction ?? 'This harness does not accept app session tools.'}</Text>}
-            {harness.interopCallerMode !== null && <Switch label={`Use ${harness.label} permissions for delegation`}
-              description={`When off, delegation is read-only. When on, ${harness.label} can start other sessions with up to Full access, allowing them to edit files and run commands without asking.`}
-              value={harness.interopCallerMode} isDisabled={disabled} size="sm" labelPosition="start" labelSpacing="spread" width="100%"
-              onChange={checked => void save({kind: 'interopCallerMode', harness: harness.id, value: checked})} />}
-            {harness.interopTarget !== null || harness.interopTargetReason ? <Switch label={`Allow ${harness.label} as a delegation target`} value={harness.interopTarget === true}
-              description={harness.interopTarget === null ? `Unavailable: ${harness.interopTargetReason ?? 'enforcement of delegated access has not been verified.'}`
-                : harness.id === 'claude-code' || harness.id === 'codex'
-                  ? 'Other sessions can use your CLI account and quota. Verified levels are enforced; unverified levels need opt-in.'
-                  : undefined}
-              isDisabled={disabled || harness.interopTarget === null} size="sm" labelPosition="start" labelSpacing="spread" width="100%"
-              onChange={checked => void save({kind: 'interopHarness', harness: harness.id, injection: false, value: checked})} />
-              : <Text as="p" type="supporting">Unavailable: {harness.interopTargetReason ?? 'enforcement of delegated access has not been verified.'}</Text>}
-            {harness.interopLevels.length > 0 && <VStack gap={1}>
-              {harness.interopLevels.map(level => <Text key={level.level} as="p" type="supporting">
-                {level.level}: {level.status === 'verified' ? 'Verified' : level.status === 'unverified' ? `Unverified — ${level.caveat ?? 'not verified by live evidence'}` : `Unsupported — ${level.reason ?? 'not supported'}`}
-              </Text>)}
-            </VStack>}
-            {harness.interopAllowUnverified !== null && <Switch label={`Allow unverified access levels for ${harness.label}`}
-              description="Unverified levels use a native mapping that live evidence has not confirmed. Disabling is always allowed."
-              value={harness.interopAllowUnverified} isDisabled={busy} size="sm" labelPosition="start" labelSpacing="spread" width="100%"
-              onChange={checked => void save({kind: 'interopUnverified', harness: harness.id, value: checked})} />}
-          </>
+          <DelegationSwitches busy={busy} harness={harness} disabled={disabled} save={save} />
         </VStack>
       ))}
     </VStack>
     <VStack as="section" gap={3} className="preferences-group">
       <Heading level={3}>Delegation limits</Heading>
       <Text as="p" type="supporting">
-        These limits apply to app-owned delegation, not native omp task workers. Zero blocks new work at that limit.
+        Zero blocks new delegations.
       </Text>
       <form className="preferences-fields" onSubmit={event => {
         event.preventDefault();
@@ -719,6 +756,7 @@ function InteropControls({value, busy, save}: {
 }
 
 function WindowSettings() {
+  const popups = useContext(PopupSettings);
   const [enabled, setEnabled] = useState<boolean>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
@@ -739,12 +777,18 @@ function WindowSettings() {
   }
   return <VStack as="section" gap={3} className="preferences-group">
     <Heading level={3}>Window</Heading>
-    <Switch label="Keep running in the background when I close the window"
-      description="Keep agents and jobs running after the last window closes. Launch the app again to reopen it, or use the tray menu if available."
+    <Switch label="Keep running after closing the window"
       value={enabled ?? false} isDisabled={enabled === undefined || saving} size="sm"
       labelPosition="start" labelSpacing="spread" width="100%" onChange={next => void change(next)} />
+    <Switch label="Open popups inside tiles" htmlName="tilePopups"
+      value={popups.local ?? false} isDisabled={popups.local === undefined || saving} size="sm"
+      labelPosition="start" labelSpacing="spread" width="100%" onChange={next => {
+        setSaving(true);
+        setError(undefined);
+        void popups.save(next).catch(cause => setError(String(cause))).finally(() => setSaving(false));
+      }} />
     <VStack className="preferences-setting-row">
-      <Text as="p" type="supporting">Quit stops all work and closes every window.</Text>
+      <Text as="p" type="supporting">Quit stops all work.</Text>
       <Button size="sm" label="Quit app" isDisabled={saving}
         onClick={() => void client().quitApp().catch(cause => setError(String(cause)))} />
     </VStack>
@@ -774,8 +818,8 @@ function FastRefreshSettings({busy}: {busy: boolean}) {
       <VStack gap={1} className="preferences-setting-copy">
         <Text as="p" type="label">Fast Refresh is {refresh.enabled ? 'on' : 'off'}</Text>
         <Text as="p" type="supporting">
-          {refresh.enabled ? 'UI changes appear when you save. Turn off to return to the last bundled UI.'
-            : 'Update the UI when you save CSS or React files in this checkout. Stays on until you quit.'}
+          {refresh.enabled ? 'Reloads UI edits on save.'
+            : 'Reload UI edits until quit.'}
         </Text>
       </VStack>
       <Button size="sm" label={refresh.enabled ? 'Disable Fast Refresh' : 'Enable Fast Refresh'}
@@ -785,7 +829,7 @@ function FastRefreshSettings({busy}: {busy: boolean}) {
   </VStack>;
 }
 
-function GeneralOrInteropSettings({tab}: {tab: Exclude<SettingsTab, 'Appearance' | 'Accounts' | 'Web app'>}) {
+function GeneralOrInteropSettings({tab}: {tab: Exclude<SettingsTab, 'Appearance' | 'Harnesses' | 'Accounts' | 'Web app'>}) {
   const {value, error, reload, busy, notice, saveError, save} = useSettingsEditor();
   const defaultHarnessId = useId();
   const defaultHarnessHelpId = useId();
@@ -799,11 +843,6 @@ function GeneralOrInteropSettings({tab}: {tab: Exclude<SettingsTab, 'Appearance'
 
   return <>
     <Heading level={2}>{tab}</Heading>
-    <Text as="p" type="supporting">
-      {tab === 'General'
-        ? client().host === 'desktop' ? 'Window behavior, default harness and message delivery.' : 'Default harness and message delivery.'
-        : 'Cross-harness delegation and app-managed rules.'}
-    </Text>
     <VStack gap={3} width="100%" className="preferences-groups" aria-busy={busy}>
       {tab === 'General' ? <>
         {client().host === 'desktop' && <WindowSettings />}
@@ -813,7 +852,7 @@ function GeneralOrInteropSettings({tab}: {tab: Exclude<SettingsTab, 'Appearance'
             <VStack gap={1} className="preferences-setting-copy">
               <label htmlFor={defaultHarnessId}>Default harness</label>
               <Text as="p" id={defaultHarnessHelpId} type="supporting">
-                Used when opening the new-session picker if that harness is available.
+                For new chats.
               </Text>
             </VStack>
             <VStack className="preferences-setting-control">
@@ -833,7 +872,7 @@ function GeneralOrInteropSettings({tab}: {tab: Exclude<SettingsTab, 'Appearance'
             <VStack gap={1} className="preferences-setting-copy">
               <Text as="p" id={busyModeLabelId} type="label">Messages while busy</Text>
               <Text as="p" id={busyModeHelpId} type="supporting">
-                Queue sends messages in order after the current turn ends. Steer adds a message to the current turn at the next available step, such as after a tool finishes. If Steer is unavailable, the message stays in your draft. Ctrl+Enter uses the other mode for one message.
+                Queue waits for the next turn. Steer joins the current turn. Ctrl+Enter switches once.
               </Text>
             </VStack>
             <VStack className="preferences-setting-control">
@@ -858,16 +897,7 @@ function GeneralOrInteropSettings({tab}: {tab: Exclude<SettingsTab, 'Appearance'
             <VStack gap={2} className="preferences-switch-list">
               {appRuleHarnesses.map(harness => (
                 <VStack key={harness.id} className="preferences-switch-row">
-                  <Switch
-                    label={harness.label}
-                    value={harness.appRules}
-                    isDisabled={busy}
-                    size="sm"
-                    labelPosition="start"
-                    labelSpacing="spread"
-                    width="100%"
-                    onChange={checked => void save({kind: 'appRules', harness: harness.id, value: checked})}
-                  />
+                  <AppRulesSwitch harness={harness} busy={busy} save={save} />
                 </VStack>
               ))}
             </VStack>
@@ -879,23 +909,20 @@ function GeneralOrInteropSettings({tab}: {tab: Exclude<SettingsTab, 'Appearance'
   </>;
 }
 
-function Settings({tab, appearanceGuard}: {tab: SettingsTab; appearanceGuard: RefObject<SettingsLeaveGuard | null>}) {
-  const {AccountsPanel, WebAppPanel, ExtensionSettings} = useSlots();
+function Settings({tab, appearanceGuard, onAdvanced}: {onAdvanced?: () => void; tab: SettingsTab; appearanceGuard: RefObject<SettingsLeaveGuard | null>}) {
+  const {AccountsPanel, HarnessesPanel, WebAppPanel, ExtensionSettings} = useSlots();
+  if (tab === 'Harnesses') return <HarnessesPanel shown />;
   if (tab === 'Extensions') return <ExtensionSettings />;
-  if (tab === 'Appearance') return <AppearanceSettings leaveGuard={appearanceGuard} />;
+  if (tab === 'Appearance') return <AppearanceSettings leaveGuard={appearanceGuard} onAdvanced={onAdvanced} />;
   if (tab === 'Accounts') return <AccountsPanel />;
   if (tab === 'Web app') return <WebAppPanel />;
   return <GeneralOrInteropSettings tab={tab} />;
 }
 
-const configsGroups = [
-  {label: 'Models', items: ['Model roles']},
-  {label: 'Files', items: ['Rules', 'Agents', 'Skills']},
-  {label: 'Integrations', items: ['Tools & MCP']},
-] as const;
+export {configTabLabel, type ConfigsTab};
+
 export const settingsTabs = settingsGroups.flatMap(group => [...group.items]);
 export const configTabs = configsGroups.flatMap(group => [...group.items]);
-export type ConfigsTab = typeof configsGroups[number]['items'][number];
 
 function NavGroup<T extends string>({label, items, active, onSelect}: {
   label: string; items: readonly T[]; active: T; onSelect: (tab: T) => void;
@@ -922,47 +949,136 @@ function NavGroup<T extends string>({label, items, active, onSelect}: {
   );
 }
 
-export function PreferencesPanel({page, initialConfig = 'Model roles', initialSettings = 'General', leaveRef, chatRules}: {
+type OpenOmpEditor = (section: 'roles' | 'agents') => void;
+
+function Configs({tab, target, onTarget, onSelect, harnesses, chatRules, contentRef, onOpenOmpEditor}: {
+  tab: ConfigsTab; target: string | null; onTarget: (harness: ConfigHarness) => void; onSelect: (tab: ConfigsTab) => void;
+  harnesses?: HarnessChoice[] | null; chatRules?: ChatRulesContext; contentRef: RefObject<HTMLElement | null>;
+  onOpenOmpEditor?: OpenOmpEditor;
+}) {
+  const {ToolsPanel} = useSlots();
+  const {value, error, reload, busy, save, saveError, notice, field} = useSettingsEditor();
+  if (!value) return <VStack gap={2} padding={3}><LoadState error={error} reload={reload} /></VStack>;
+  const choices = value.harnesses.map(item => ({
+    ...item, label: item.id === 'omp' ? 'OMP' : item.label,
+    unavailableReason: harnesses?.find(h => h.id === item.id)?.unavailableReason,
+  }));
+  const selected = choices.find(option => option.id === target);
+  const omp = choices.find(option => option.id === 'omp');
+  const harness = selected?.id ?? null;
+  const editor = configEditor(tab, harness);
+  const feedback = `${harness}/${tab}`;
+  const saveForTarget: SaveSetting = edit => save(edit, {field: feedback});
+  return <>
+    <nav className="preferences-nav configs-nav" aria-label="Configs sections">
+      <Selector label="Configuration harness" placeholder="Choose a harness" size="sm" width="100%"
+        containerClassName="configs-target" options={choices.map(({id, label}) => ({value: id, label}))}
+        value={harness ?? undefined} isDisabled={busy} onChange={id => {
+          const next = choices.find(item => item.id === id);
+          if (next) onTarget(next);
+        }} />
+      {configGroupsFor(selected).map(group => <NavGroup<ConfigsTab> key={group.label}
+        label={group.label} items={group.items} active={tab} onSelect={onSelect} />)}
+    </nav>
+    <section ref={contentRef} className="preferences-content" aria-label={tab} tabIndex={0}>
+      {target && !selected && <Text as="p" role="status">This device has no registered harness for {target}.</Text>}
+      {selected?.unavailableReason && <Text as="p" role="status">{selected.label} is unavailable. {selected.unavailableReason}</Text>}
+      {editor === null ? <>
+        <Heading level={2}>{tab}</Heading>
+        <Text as="p" type="supporting">{selected?.label ?? 'This harness'} does not use OMP files.</Text>
+        {omp && <Button label="Configure OMP" size="sm" onClick={() => onTarget(omp)} />}
+      </> : editor === 'delegation' ? <>
+        <Heading level={2}>Delegation</Heading>
+        {selected && supportsDelegation(selected) ? <VStack className="preferences-groups" width="100%" gap={3}>
+          {!value.interopEnabled && <Text as="p" type="supporting">Enable Settings → Interop to edit.</Text>}
+          <DelegationSwitches busy={busy} harness={selected} disabled={busy || !value.interopEnabled} save={saveForTarget} supportedOnly />
+        </VStack> : <Text as="p" type="supporting">{selected?.interopRestriction ?? 'Choose a harness that supports delegation.'}</Text>}
+      </> : editor === 'tools' ? <ToolsPanel harness={harness} harnesses={choices} embedded />
+        : editor === 'roles' ? <ModelRoles onOpenEditor={onOpenOmpEditor && (() => onOpenOmpEditor('roles'))} />
+        : editor === 'agents' ? <>
+          <Heading level={2}>Agent definitions</Heading>
+          <Text as="p" type="supporting">Global and project agents.</Text>
+          {onOpenOmpEditor && <Button label="Open OMP editor" size="sm" onClick={() => onOpenOmpEditor('agents')} />}
+        </> : <>
+          {tab === 'Rules' && selected && selected.appRules !== null && <VStack className="preferences-groups" width="100%" gap={1}>
+            <AppRulesSwitch harness={selected} busy={busy} save={saveForTarget} label={`Provide app rules to ${selected.label}`} />
+          </VStack>}
+          <DocumentConfigs key={`${editor}:${harness}`} tab={editor}
+            chatRules={tab === 'Rules' && target === initialConfigTarget(undefined, chatRules) ? chatRules : undefined} />
+        </>}
+      {field === feedback && <Notice error={saveError} message={notice} />}
+    </section>
+  </>;
+}
+
+export function PreferencesPanel({page, initialConfig, initialSettings = 'General', leaveRef, chatRules, harness, harnesses, onOpenOmpEditor, onAdvanced}: {
+  onAdvanced?: () => void;
+  onOpenOmpEditor?: OpenOmpEditor;
+  harness?: string | null; harnesses?: HarnessChoice[] | null;
   page: 'Configs' | 'Settings'; initialConfig?: ConfigsTab; initialSettings?: SettingsTab; chatRules?: ChatRulesContext;
   leaveRef?: RefObject<SettingsLeaveGuard | null>;
 }) {
-  const {AgentDefinitionsScreen} = useSlots();
-  const [config, setConfig] = useState<ConfigsTab>(initialConfig);
+  const [target, setTarget] = useState(() => initialConfigTarget(harness, chatRules));
+  const [config, setConfig] = useState<ConfigsTab>(initialConfig ?? (target === 'omp' ? 'Model roles' : 'Rules'));
   const [settings, setSettings] = useState<SettingsTab>(initialSettings);
+  const dirty = useRef(false);
+  const report = useCallback((next: boolean) => { dirty.current = next; }, []);
+  const [discard, setDiscard] = useState<(() => void) | null>(null);
   const contentRef = useRef<HTMLElement>(null);
   const appearanceGuard = useRef<SettingsLeaveGuard | null>(null);
   const activeTab = page === 'Settings' ? settings : config;
   const leave = useCallback<SettingsLeaveGuard>(proceed => {
     const guard = appearanceGuard.current;
     if (guard) guard(proceed);
+    else if (dirty.current) setDiscard(current => current ?? proceed);
     else proceed();
   }, []);
 
   useEffect(() => {
-    if (!leaveRef || page !== 'Settings') return;
+    if (!leaveRef) return;
     leaveRef.current = leave;
     return () => { leaveRef.current = null; };
-  }, [leaveRef, leave, page]);
+  }, [leaveRef, leave]);
 
   useLayoutEffect(() => {
     contentRef.current?.scrollTo({top: 0, left: 0, behavior: 'instant'});
-  }, [page, activeTab]);
+  }, [page, activeTab, target]);
 
+  const selectConfig = (tab: ConfigsTab) => {
+    if (tab !== config) leave(() => setConfig(tab));
+  };
+  const selectTarget = (next: ConfigHarness) => {
+    if (next.id !== target) leave(() => {
+      setTarget(next.id);
+      setConfig(sectionForTarget(config, next));
+    });
+  };
   const selectSettings = (tab: SettingsTab) => {
     if (tab !== settings) leave(() => setSettings(tab));
   };
 
   return <VStack gap={0} className="preferences-panel preferences-shell">
-    <nav className="preferences-nav" aria-label={`${page} sections`}>
-      {page === 'Configs'
-        ? configsGroups.map(group => <NavGroup<ConfigsTab> key={group.label} label={group.label} items={group.items} active={config} onSelect={setConfig} />)
-        : settingsGroups.map(group => <NavGroup<SettingsTab> key={group.label} label={group.label}
-          items={'webAccess' in client() ? group.items : group.items.filter(item => item !== 'Web app')} active={settings} onSelect={selectSettings} />)}
-    </nav>
-    <section ref={contentRef} className="preferences-content" aria-label={activeTab} tabIndex={0}>
-      {page === 'Settings' ? <Settings tab={settings} appearanceGuard={appearanceGuard} /> : config === 'Model roles' ? <ModelRoles /> : config === 'Tools & MCP' ? <Tools />
-        : config === 'Agents' ? <AgentDefinitionsScreen session={null} embedded />
-        : <DocumentConfigs key={config} tab={config === 'Rules' ? 'rules' : 'skills'} chatRules={config === 'Rules' ? chatRules : undefined} />}
-    </section>
+    {page === 'Configs' ? <ConfigDraft.Provider value={report}>
+      <Configs tab={config} target={target} onTarget={selectTarget} onSelect={selectConfig} harnesses={harnesses}
+        chatRules={chatRules} contentRef={contentRef} onOpenOmpEditor={onOpenOmpEditor} />
+    </ConfigDraft.Provider> : <>
+      <nav className="preferences-nav" aria-label="Settings sections">
+        {settingsGroups.map(group => <NavGroup<SettingsTab> key={group.label}
+          label={group.label} items={'webAccess' in client() ? group.items : group.items.filter(item => item !== 'Web app')} active={settings} onSelect={selectSettings} />)}
+      </nav>
+      <section ref={contentRef} className="preferences-content" aria-label={activeTab} tabIndex={0}>
+        <Settings tab={settings} appearanceGuard={appearanceGuard} onAdvanced={onAdvanced} />
+      </section>
+    </>}
+    {discard && <Dialog isOpen aria-label="Discard configuration changes?" purpose="form" onOpenChange={open => {if (!open) setDiscard(null);}}>
+      <VStack gap={3}>
+        <DialogHeader title="Discard configuration changes?" />
+        <Text as="p">You have unsaved changes in {config}.</Text>
+        <HStack gap={2} hAlign="end">
+          <Button label="Continue editing" variant="secondary" onClick={() => setDiscard(null)} />
+          <Button label="Discard" variant="destructive" onClick={() => {dirty.current = false; setDiscard(null); discard();}} />
+        </HStack>
+      </VStack>
+    </Dialog>}
   </VStack>;
 }

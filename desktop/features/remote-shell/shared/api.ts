@@ -34,7 +34,7 @@ export interface RemoteShellApi {
 }
 
 export const shellGestures = {
-  'remote-shell': [
+  terminal: [
     'remoteShellOpen', 'remoteShellSubmit', 'remoteShellKey', 'remoteShellAnswerHostKey',
   ],
 } as const;

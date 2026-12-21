@@ -9,7 +9,7 @@ import {useClipboard} from '@astryxdesign/core/hooks';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, Layout, LayoutContent, LayoutHeader, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Spinner} from '@astryxdesign/core/Spinner';
-import {Tab, TabList} from '@astryxdesign/core/TabList';
+import {TileTabs} from '../../../ui/TileTabs';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
 import type {Transcript} from '../../transcript/shared/api';
@@ -18,7 +18,8 @@ import type {TranscriptRead} from '../../transcript/shared/api';
 import {formatFileSize, type VoiceSignal} from '../../composer/shared/api';
 import type {VoiceTurn} from '../../voice/shared/api';
 import {activityHistory, activityPageStart, isLatestNotice, latestToolIndex} from '../../transcript/shared/api';
-import type {Tile} from '../../tiling/shared/api';
+import {builtinKind, type Tile, type BuiltinInstance} from '../../tiling/shared/api';
+import {TileDialogHost} from '../../../ui/TileDialog';
 import type {VoiceBlock} from '../../voice/renderer/api';
 import {usePaneSlot} from '../../../ui/usePaneSlot';
 import {FileChipIcon} from '../../../ui/FileChipIcon';
@@ -187,24 +188,21 @@ type SessionContextProps = {
   harness?: string | null;
   context?: Pick<Transcript, 'cwd' | 'branch' | 'mode'>;
   workspace?: ProjectWorkspace | null;
-  isSummary?: boolean;
 };
 
-function SessionContext({id, title, project, harness, context, workspace, isSummary = false}: SessionContextProps) {
+function SessionContext({id, title, project, harness, context, workspace}: SessionContextProps) {
   const {NewSessionControls} = useSlots();
-  const projectName = project?.trim() || (id?.startsWith('peer:') ? 'Remote workspace' : id ? 'Local workspace' : 'No project selected');
   const harnessLabel = harness ? (harnessNames[harness] ?? harness) : undefined;
   const modeLabel = context?.mode && context.mode !== 'normal'
     ? (context.mode === 'plan' ? 'Plan mode' : context.mode)
     : undefined;
-  const showNewControls = !id && !isSummary;
+  const showNewControls = !id;
   const cwd = id ? context?.cwd : showNewControls ? workspace?.folder : undefined;
 
   return (
     <VStack gap={1} className="session-context" aria-label="Session context">
       <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap" className="session-context-primary">
         <HStack gap={2} vAlign="center" wrap="wrap" className="session-context-leading">
-          {isSummary && <Text type="supporting" color="secondary" maxLines={1}>{projectName}</Text>}
           {title}
         </HStack>
         {(showNewControls || harnessLabel || modeLabel) && (
@@ -705,13 +703,13 @@ type ChatProps = {
   positions: Map<string, ReadingPosition>;
   needsInput: boolean;
   status?: string;
-  isSummary: boolean;
+  collapse: ReactNode;
   composer?: ReactNode;
   decisions?: ReactNode;
   retry: () => void;
 };
 
-function Conversation({options, read, shown, detached, positions, needsInput, status, isSummary, composer, decisions, retry, thoughtStream}: ChatProps) {
+function Conversation({options, read, shown, detached, positions, needsInput, status, collapse, composer, decisions, retry, thoughtStream}: ChatProps) {
   const {ExtensionSlot, MobileHost, MobileNav, NewSessionControls, PendingMessage,
     useLiveTranscript, useOutgoing, useDelegatedChildren, useVoiceHistory, copyTranscriptMath,
     turnSurfaceReferences, voiceAnchors, stepChatTextSize} = useSlots();
@@ -827,10 +825,11 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
 
   return (
     <Layout ref={bindChatZoom} tabIndex={-1} height="fill" role="main" padding={0} className="conversation" header={welcome ? (
-      (compactNav || topbarControls) && <LayoutHeader padding={0} hasDivider={false}>
+      <LayoutHeader padding={0} hasDivider={false}>
         <HStack gap={3} vAlign="center" className="chat-header-row">
           {compactNav}
           {topbarControls}
+          {collapse}
         </HStack>
       </LayoutHeader>
     ) : (
@@ -849,7 +848,7 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
               </HStack>
             ) : <SessionContext id={id} title={<Heading level={1} className="chat-title" maxLines={1}>{title}</Heading>}
               project={project} harness={harness}
-              context={data} workspace={workspace} isSummary={isSummary} />}
+              context={data} workspace={workspace} />}
           </StackItem>
           {!mobile && !selectedChild && topbarControls}
           {!selectedChild && status && (
@@ -857,6 +856,7 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
               data-tone={['Error', 'Disconnected', 'Unavailable'].includes(status) ? 'error' : needsInput ? 'waiting' : undefined}>{status}</Text>
           )}
           {!mobile && find.trigger}
+          {!mobile && !selectedChild && collapse}
           {compactNew}
           {mobile && <MobileNav id={id} title={title} actions={mobile}
             openProjects={options.openProjects} find={find.show}>
@@ -869,11 +869,8 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
         {jump && jumpIndex === -1 && transcriptReady && !read.revalidating && parentVisible &&
           <Text role="status" type="supporting" color="secondary">That activity source is no longer available in Chat.</Text>}
         {Boolean(children?.length) && <HStack paddingInline={2}>
-          <TabList aria-label="Delegated sessions" size="sm" overflow="scroll" value={selectedChild?.childSessionId ?? 'parent'}
-            onChange={setChildTab}>
-            <Tab value="parent" label="Parent session" />
-            {children?.map(child => <Tab key={child.childSessionId} value={child.childSessionId} label={child.title} />)}
-          </TabList>
+          <TileTabs label="Delegated sessions" scroll value={selectedChild?.childSessionId ?? 'parent'} onChange={setChildTab}
+            options={[{value: 'parent', label: 'Parent session'}, ...(children ?? []).map(child => ({value: child.childSessionId, label: child.title}))]} />
         </HStack>}
       </LayoutHeader>
     )} content={
@@ -906,19 +903,29 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
   );
 }
 
-type RenderConversationTile = (tile: Exclude<Tile, 'sidebar'>, visible: ReadonlySet<Tile>, detached: boolean) => ReactNode;
+type ConversationView = 'chat' | 'session';
+type ConversationViewProps = {
+  tile: ConversationView; instance: BuiltinInstance; visible: ReadonlySet<Tile>; detached: boolean;
+};
+type RenderConversationTile = (view: ConversationViewProps & {composerOnly: boolean; toggle: () => void}, positions: Map<string, ReadingPosition>,
+  localEditor: RefObject<HTMLTextAreaElement | null>) => ReactNode;
 const ConversationTileContext = createContext<RenderConversationTile | null>(null);
 
-export function ConversationTile({tile, visible, detached}: {tile: Exclude<Tile, 'sidebar'>; visible: ReadonlySet<Tile>; detached: boolean}) {
-  return useContext(ConversationTileContext)!(tile, visible, detached);
+export function ConversationTile(view: ConversationViewProps) {
+  const [positions] = useState(() => new Map<string, ReadingPosition>());
+  const localEditor = useRef<HTMLTextAreaElement>(null);
+  const [composerOnly, setComposerOnly] = useState(false);
+  const toggle = () => setComposerOnly(current => !current);
+  return useContext(ConversationTileContext)!({...view, composerOnly, toggle}, positions, localEditor);
 }
 
-export function ConversationTilesProvider({options, children}: {options: ConversationOptions; children: ReactNode}) {
+export function ConversationTilesProvider({options, children, sessionTabs}: {
+  options: ConversationOptions; children: ReactNode; sessionTabs: ReadonlyMap<BuiltinInstance, string>;
+}) {
   const {Composer, DecisionCards, LiveVoice, ExtensionSlot, VoiceHistory,
     useSelectedTranscript, useConversationStatus, useThoughtStream} = useSlots();
   const {id, focusRequest, editor, answer} = options;
   const {read, retry, outputRate} = useSelectedTranscript(id);
-  const [positions] = useState(() => new Map<string, ReadingPosition>());
   const {data, error: readFailed, revalidating} = read;
   const [signal, setSignal] = useState<VoiceSignal | null>(null);
   const [voiceLabel, setVoiceLabel] = useState<string>();
@@ -954,54 +961,62 @@ export function ConversationTilesProvider({options, children}: {options: Convers
   const voiceTrigger = usePaneSlot();
   const thoughtStream = useThoughtStream();
   const decision = usePaneSlot();
-  const decisionSlot = decisions?.length ? <section className="decision-slot" ref={decision.attach} /> : null;
-  const portals = (
-    <>
-      {createPortal(<Composer read={read}
-        voice={<VStack ref={voice.attach} gap={0} className="live-voice-slot" />}
-        signal={signal}
-        voiceTrigger={<HStack ref={voiceTrigger.attach} gap={0} className="session-control-voice-slot" />}
-        voiceLabel={voiceLabel} outputRate={outputRate} editor={editor} rotateWords={thoughtStream.rotateWords} />, composer.host)}
-      {decisions?.length ? createPortal(<>
-        <DecisionCards decisions={decisions} onAnswer={answer} />
-        {id && <ExtensionSlot slot="decisions.accessory" sessionId={id} />}
-      </>, decision.host, id) : null}
-    </>
-  );
+  function renderComposer(input: RefObject<HTMLTextAreaElement | null>, primary: boolean) {
+    return <Composer read={read}
+      voice={primary && <VStack ref={voice.attach} gap={0} className="live-voice-slot" />}
+      signal={signal}
+      voiceTrigger={primary && <HStack ref={voiceTrigger.attach} gap={0} className="session-control-voice-slot" />}
+      voiceLabel={primary ? voiceLabel : undefined} outputRate={outputRate} editor={input} rotateWords={thoughtStream.rotateWords} />;
+  }
+  const portals = <>
+    {createPortal(<TileDialogHost.Provider value={composer.host}>{renderComposer(editor, true)}</TileDialogHost.Provider>, composer.host)}
+    {decisions?.length ? createPortal(<TileDialogHost.Provider value={decision.host}>
+      <DecisionCards decisions={decisions} onAnswer={answer} />
+      {id && <ExtensionSlot slot="decisions.accessory" sessionId={id} />}
+    </TileDialogHost.Provider>, decision.host, id) : null}
+  </>;
 
-  function renderTile(tile: Exclude<Tile, 'sidebar'>, visible: ReadonlySet<Tile>, detached: boolean) {
-    const composerSlot = <>
+  const renderTile: RenderConversationTile = ({tile, instance, visible, detached, composerOnly, toggle}, positions, localEditor) => {
+    const shown = visible.has(instance);
+    const first = (kind: ConversationView) => [...visible].find(item =>
+      builtinKind(item) === kind && (kind !== 'session' || (sessionTabs.get(item as BuiltinInstance) ?? 'decisions') === 'decisions'));
+    const chat = first('chat');
+    const decisionsInSession = first('session');
+    const decisionSlot = decisions?.length ? (decisionsInSession ?? chat) === instance
+      ? <section className="decision-slot" ref={decision.attach} />
+      : <section className="decision-slot"><DecisionCards key={id} decisions={decisions} onAnswer={answer} /></section>
+      : null;
+    const composerSlot = chat === instance ? <>
       {id && <ExtensionSlot slot="composer.accessory" sessionId={id} />}
       <section ref={composer.attach} />
       {!detached && createPortal(<LiveVoice session={id} controlsHost={voiceTrigger.host} after={voiceAfter}
         transcriptReady={data !== undefined && !revalidating} onSignal={setSignal}
         onLabel={setVoiceLabel} />, voice.host)}
-    </>;
-    const shown = visible.has(tile);
+    </> : renderComposer(localEditor, false);
     switch (tile) {
-      case 'chat':
+      case 'chat': {
+        const label = composerOnly ? 'Show conversation' : 'Composer only';
+        const modeButton = <Button label={label} tooltip={label} isIconOnly size="sm" variant="ghost"
+          icon={<Icon icon={composerOnly ? 'arrowUp' : 'arrowDown'} size="sm" />} onClick={toggle} />;
+        const inlineDecisions = shown && !decisionsInSession ? decisionSlot : undefined;
+        if (composerOnly) return <section className="chat-composer-only" aria-label="Session composer">
+          <HStack gap={2} vAlign="center" hAlign="between" className="composer-only-header">
+            {options.compactNav}
+            <Text type="supporting" color="secondary" maxLines={1}>{options.title}</Text>
+            {modeButton}
+          </HStack>
+          {shown && <>
+            {readFailed && <ReadError message={readFailed} retry={retry} />}
+            {inlineDecisions}
+            {composerSlot}
+          </>}
+        </section>;
         return <Conversation key={id} options={options} read={read} shown={shown} detached={detached} positions={positions}
-          thoughtStream={thoughtStream}
-          needsInput={needsInput} status={status} isSummary={visible.has('composer')} retry={retry}
-          composer={shown && !visible.has('composer') ? composerSlot : undefined}
-          decisions={shown && !visible.has('decisions') ? decisionSlot : undefined} />;
-      case 'composer':
-        return (
-          <section className="standalone-composer" aria-label="Session composer">
-            <Text type="supporting" color="secondary" maxLines={1} className="pane-session-title">{options.title}</Text>
-            {shown && (
-              <>
-                {readFailed && !visible.has('chat') && !visible.has('decisions') && <ReadError message={readFailed} retry={retry} />}
-                <VStack gap={0} className="standalone-composer-context">
-                  <SessionContext id={id} project={options.project} harness={options.harness}
-                    context={data} workspace={options.workspace} />
-                </VStack>
-                {composerSlot}
-              </>
-            )}
-          </section>
-        );
-      case 'decisions':
+          thoughtStream={thoughtStream} collapse={modeButton}
+          needsInput={needsInput} status={status} retry={retry}
+          composer={shown ? composerSlot : undefined} decisions={inlineDecisions} />;
+      }
+      case 'session':
         return (
           <section className="standalone-decisions" aria-label="Pending decisions">
             <VStack gap={3}>
@@ -1009,7 +1024,7 @@ export function ConversationTilesProvider({options, children}: {options: Convers
               <Text type="supporting" color="secondary" maxLines={1}>{options.title}</Text>
               {shown && (
                 <>
-                  {readFailed && !visible.has('chat') && <ReadError message={readFailed} retry={retry} />}
+                  {readFailed && !chat && <ReadError message={readFailed} retry={retry} />}
                   {decisionSlot}
                   {id ? <ExtensionSlot slot="chat.reviewBanner" sessionId={id} empty={!decisionSlot && !readFailed && (data
                     ? <Text color="secondary" role="status">No pending decisions.</Text>
@@ -1021,7 +1036,7 @@ export function ConversationTilesProvider({options, children}: {options: Convers
           </section>
         );
     }
-  }
+  };
 
   return <VoiceHistory>
     <ConversationTileContext.Provider value={renderTile}>{children}{portals}</ConversationTileContext.Provider>

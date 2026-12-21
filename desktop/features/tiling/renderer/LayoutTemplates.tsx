@@ -1,7 +1,7 @@
 import {useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {ClickableCard} from '@astryxdesign/core/ClickableCard';
-import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
+import {Dialog, DialogHeader} from '../../../ui/TileDialog';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
@@ -21,30 +21,30 @@ const templates = [
   {
     name: 'Code review',
     description: 'Chat on the left third, Diff on the right two-thirds',
-    main: {split: 'row', ratio: 1 / 3, a: pane('chat'), b: pane('diff')},
+    main: {split: 'row', ratio: 1 / 3, a: pane('chat'), b: pane('files')},
   },
   {name: 'Blank', description: 'One empty pane. Choose your first tile.', main: pane('blank')},
 ] satisfies {name: string; description: string; main: ProfileLayoutTile}[];
 
-function Preview({node, flex = 1}: {node: ProfileLayoutTile; flex?: number}) {
+function Preview({node, flex = 1, review}: {node: ProfileLayoutTile; flex?: number; review: boolean}) {
   if ('split' in node) {
     const Stack = node.split === 'row' ? HStack : VStack;
     return <Stack gap={1} style={{flex}}>
-      <Preview node={node.a} flex={node.ratio} />
-      <Preview node={node.b} flex={1 - node.ratio} />
+      <Preview review={review} node={node.a} flex={node.ratio} />
+      <Preview review={review} node={node.b} flex={1 - node.ratio} />
     </Stack>;
   }
   const tile = node.tabs[node.active];
   return <VStack align="center" justify="center" style={{flex, borderRadius: 'var(--radius-inner)',
     background: tile === 'chat' ? 'var(--color-accent-muted)' : 'var(--color-background-body)',
     border: tile === 'blank' ? 'thin dashed var(--color-border-emphasized)' : 'thin solid var(--color-border)'}}>
-    <Text type="supporting" weight="medium">{tile === 'blank' ? 'Choose a tile' : isBuiltinTile(tile) && tileMetadata(tile).title}</Text>
+    <Text type="supporting" weight="medium">{review && tile === 'files' ? 'Files · Diff' : tile === 'blank' ? 'Choose a tile' : isBuiltinTile(tile) && tileMetadata(tile).title}</Text>
   </VStack>;
 }
 
 export function LayoutTemplates({initialName, switchProfile, onClose}: {
   initialName: string;
-  switchProfile: (slug: string) => Promise<void>;
+  switchProfile: (slug: string, review: boolean) => Promise<void>;
   onClose: () => void;
 }) {
   const {useProfileEditor} = useSlots();
@@ -59,7 +59,7 @@ export function LayoutTemplates({initialName, switchProfile, onClose}: {
       layout: {main: template.main, hidden: [], windows: []},
     }, async slug => {
       setCreated(slug);
-      await switchProfile(slug);
+      await switchProfile(slug, template.name === 'Code review');
       onClose();
     });
   }
@@ -81,7 +81,7 @@ export function LayoutTemplates({initialName, switchProfile, onClose}: {
             onClick={() => void open(template)}>
             <VStack gap={2}>
               <VStack role="img" aria-label={template.description} height="8rem">
-                <Preview node={template.main} />
+                <Preview review={template.name === 'Code review'} node={template.main} />
               </VStack>
               <Text weight="semibold" justify="center" display="block">{template.name}</Text>
             </VStack>

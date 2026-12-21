@@ -1,12 +1,12 @@
 import {Activity, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
-import {Dialog} from '@astryxdesign/core/Dialog';
+import {Dialog} from '../../../ui/TileDialog';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {ProgressBar} from '@astryxdesign/core/ProgressBar';
-import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
+import {TileTabs} from '../../../ui/TileTabs';
 import {Selector} from '@astryxdesign/core/Selector';
-import {Text} from '@astryxdesign/core/Text';
+import {Heading, Text} from '@astryxdesign/core/Text';
 import type {JamAction, JamIncident, JamRun} from '../shared/api';
 import {JamBoard} from './JamBoard';
 import {JamGraph} from './JamGraph';
@@ -15,7 +15,6 @@ import {JamProgramReviews} from './JamProgramReviews';
 import {useJamSession} from './jamSession';
 import './jamPanel.css';
 
-type Tile = keyof ReturnType<typeof jamRenderers>;
 type RunCommand = 'pause' | 'resume' | 'cancel' | 'rerun';
 const commands = {pause: 'Pause', resume: 'Resume', cancel: 'Cancel run', rerun: 'Run again'};
 const live = (run: JamRun) => run.state === 'running' || run.state === 'paused';
@@ -42,7 +41,7 @@ function RunControls({run, hasLiveRun, act}: {run: JamRun; hasLiveRun: boolean; 
       <VStack gap={3}>
         <Text weight="semibold">{confirm === 'cancel' ? `Cancel ${run.title}?` : `Run ${run.title} again?`}</Text>
         <Text>{confirm === 'cancel' ? 'This stops the active run.' : 'This starts a new run of this graph with the Jam’s current permissions.'}</Text>
-        <HStack justify="end" gap={2}>
+        <HStack justify="end" gap={2} wrap="wrap">
           <Button label="Back" variant="ghost" onClick={() => setConfirm(undefined)} />
           <Button label={commands[confirm]} onClick={() => void apply(confirm)} />
         </HStack>
@@ -80,9 +79,20 @@ function IncidentCallout({run, incident, act}: {run: string; incident: JamIncide
       label={option} isDisabled={pending} onClick={() => void apply(option)} />)} />;
 }
 
-function SessionJam({tile, sessionId}: {tile: Tile; sessionId: string}) {
+function JamEmpty({title, children}: {title: string; children: string}) {
+  return <VStack gap={3} padding={3}>
+    <Heading level={2}>{title}</Heading>
+    <Text color="secondary">{children}</Text>
+  </VStack>;
+}
+
+function JamTabs({page, select, unread = 0}: {page: string; select: (value: string) => void; unread?: number}) {
+  return <TileTabs label="Jam view" value={page} onChange={select}
+    options={[{value: 'board', label: unread ? `Board ${unread}` : 'Board'}, {value: 'graph', label: 'Graph'}]} />;
+}
+
+function SessionJam({sessionId, page, setPage}: {sessionId: string; page: string; setPage: (value: string) => void}) {
   const {state: {snapshot, error, detail}, act, refresh, setDetail} = useJamSession(sessionId);
-  const [page, setPage] = useState(tile === 'jam.graph' ? 'graph' : 'board');
   const [visitedBoth, setVisitedBoth] = useState(false);
   const runs = snapshot?.runs;
   const active = runs?.find(live);
@@ -106,10 +116,7 @@ function SessionJam({tile, sessionId}: {tile: Tile; sessionId: string}) {
         ? <IncidentCallout key={`${active.id}:${incident.id}`} run={active.id} incident={incident} act={act} /> : null)}
     </VStack>
     <HStack as="header" className="jam-toolbar" align="center" wrap="wrap" gap={2}>
-      <SegmentedControl label="Jam view" value={page} onChange={next => { setVisitedBoth(true); setPage(next); }} size="sm">
-        <SegmentedControlItem value="board" label={unread ? `Board ${unread}` : 'Board'} />
-        <SegmentedControlItem value="graph" label="Graph" />
-      </SegmentedControl>
+      <JamTabs page={page} unread={unread} select={next => { setVisitedBoth(true); setPage(next); }} />
       <JamLibrary sessionId={sessionId} hasLiveRun={!!active} onRun={showStartedRun} />
       {run && <>
         <Text className="jam-run-state" data-state={run.state}>{run.state}</Text>
@@ -126,9 +133,9 @@ function SessionJam({tile, sessionId}: {tile: Tile; sessionId: string}) {
         </HStack>
       </>}
     </HStack>
-    {error && <HStack className="jam-notice" gap={2} align="center"><Text role="alert">{error}</Text><Button label="Retry" size="sm" onClick={() => void refresh()} /></HStack>}
+    {error && <HStack className="jam-notice" gap={2} align="center" wrap="wrap"><Text role="alert">{error}</Text><Button label="Retry" size="sm" onClick={() => void refresh()} /></HStack>}
     {!snapshot ? !error && <Text className="jam-notice" role="status">Loading Jam…</Text>
-      : !snapshot.root ? <Text className="jam-notice">No Jam in this conversation. Send a message containing “jammin” to start one.</Text>
+      : !snapshot.root ? <JamEmpty title="No Jam in this conversation">Send a message containing “jammin” to start one.</JamEmpty>
       : <>
         {(page === 'board' || visitedBoth) && <Activity mode={page === 'board' ? 'visible' : 'hidden'}>
           <JamBoard snapshot={snapshot} act={act} />
@@ -138,7 +145,7 @@ function SessionJam({tile, sessionId}: {tile: Tile; sessionId: string}) {
             <Text className="jam-run-banner" data-state={graphRun.state}>{graphRun.title} · {graphRun.state}{graphRun.outcome ? ` with outcome ${graphRun.outcome}` : ''}</Text>
             {graphRun.detailed ? <JamGraph run={graphRun} act={act} />
               : <Text className="jam-notice" role="status">Loading run…</Text>}
-          </> : <Text className="jam-notice">No graph runs yet. Ask the lead to create a Jam graph in this conversation.</Text>}
+          </> : <JamEmpty title="No graph runs yet">Open a saved jam or ask the lead to create a graph in this conversation.</JamEmpty>}
         </Activity>}
       </>}
   </>;
@@ -146,15 +153,17 @@ function SessionJam({tile, sessionId}: {tile: Tile; sessionId: string}) {
 
 export function jamRenderers(sessionId: string | null) {
   return {
-    jam: () => <JamPanel tile="jam" sessionId={sessionId} />,
-    'jam.board': () => <JamPanel tile="jam.board" sessionId={sessionId} />,
-    'jam.graph': () => <JamPanel tile="jam.graph" sessionId={sessionId} />,
+    jam: () => <JamPanel sessionId={sessionId} />,
   };
 }
 
-function JamPanel({tile, sessionId}: {tile: Tile; sessionId: string | null}) {
-  return <VStack as="section" className="jam-workspace" aria-label={tile === 'jam.graph' ? 'Jam Graph' : tile === 'jam.board' ? 'Jam Board' : 'Jam'} gap={0}>
-    {sessionId ? <SessionJam key={sessionId} tile={tile} sessionId={sessionId} />
-      : <Text className="jam-notice">Select a conversation to open its Jam workspace.</Text>}
+function JamPanel({sessionId}: {sessionId: string | null}) {
+  const [page, setPage] = useState('board');
+  return <VStack as="section" className="jam-workspace" aria-label="Jam" gap={0}>
+    {sessionId ? <SessionJam key={sessionId} sessionId={sessionId} page={page} setPage={setPage} />
+      : <VStack padding={2}>
+        <JamTabs page={page} select={setPage} />
+        <JamEmpty title="Jam">{page === 'board' ? 'Select a conversation to view its board.' : 'Select a conversation to view its graph runs.'}</JamEmpty>
+      </VStack>}
   </VStack>;
 }

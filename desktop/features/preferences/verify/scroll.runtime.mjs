@@ -3,7 +3,7 @@ import {once} from 'node:events';
 import {access, realpath} from 'node:fs/promises';
 import {dirname, join} from 'node:path';
 import {renderer} from '../../../../tooling/driver/isolation.mjs';
-import {clickButton, clickTab, expectPage, focusWindow, press, screenshot, wheel} from '../../../../tooling/driver/ui.mjs';
+import {click, clickButton, clickTab, expectPage, focusWindow, press, screenshot, wheel} from '../../../../tooling/driver/ui.mjs';
 
 async function exerciseSettingsScroll(window) {
   const {webContents: contents} = window;
@@ -85,7 +85,14 @@ async function exerciseSettingsScroll(window) {
   const settingsRegion = tab => [`dialog[open][aria-label="Settings"] .preferences-shell > .preferences-content[aria-label="${tab}"]`, [tab]];
   const appearanceRegion = settingsRegion('Appearance');
   const interopRegion = settingsRegion('Interop');
-  await clickButton(contents, 'Settings', 'nav');
+  await clickButton(contents, 'Settings', 'nav', {until: ({settings}) =>
+    settings?.matches(':modal') && settings.querySelector('input[name="tilePopups"]')?.checked === false});
+  await click(contents, 'Open popups inside tiles', ({settings}) => settings.querySelector('input[name="tilePopups"]'), {
+    until: ({settings}) => settings?.matches(':modal') && settings.querySelector('input[name="tilePopups"]')?.checked,
+  });
+  await clickButton(contents, 'Close', 'settings', {until: ({settings}) => !settings});
+  await clickButton(contents, 'Settings', 'nav', {until: ({settings}) =>
+    settings?.matches('[data-tile-dialog]') && settings.querySelector('input[name="tilePopups"]')?.checked});
   await clickButton(contents, 'Appearance', 'settings', {until: ({settings}) =>
     Boolean(settings?.querySelector('[aria-label="Appearance"] [role="combobox"]'))});
   const appearance = await record('appearance-bottom', await wheelToEdge(appearanceRegion));
@@ -93,31 +100,32 @@ async function exerciseSettingsScroll(window) {
   const interop = await atTop(interopRegion, 'interop-top');
   sameScroller(interop, appearance, 'Appearance → Interop');
   await record('interop-bottom', await wheelToEdge(interopRegion));
+  const harnesses = settingsRegion('Harnesses');
+  const openHarnesses = () => clickButton(contents, 'Harnesses', 'settings', {until: (_page, selector) =>
+    document.querySelector(selector)?.querySelectorAll('.harness-card').length > 1, untilArgs: [harnesses[0]]});
+  await openHarnesses();
+  const initialHarnesses = await atTop(harnesses, 'harnesses-top');
+  sameScroller(initialHarnesses, interop, 'Interop → Harnesses');
+  await record('harnesses-bottom', await wheelToEdge(harnesses));
   await clickButton(contents, 'Appearance', 'settings', {until: measure, untilArgs: appearanceRegion});
   const appearanceReturn = await atTop(appearanceRegion, 'appearance-return-top');
-  sameScroller(appearanceReturn, appearance, 'Interop → Appearance');
+  sameScroller(appearanceReturn, appearance, 'Harnesses → Appearance');
+  await openHarnesses();
+  sameScroller(await atTop(harnesses, 'harnesses-return'), initialHarnesses, 'Harnesses re-entry');
   await press(contents, 'Escape', {in: ({settings}) => settings?.contains(document.activeElement) && document.activeElement,
     until: ({settings}) => !settings});
 
   const tileRegion = (tile, label, ...markers) =>
     [`[data-pane][data-active-tile="${tile}"] section[aria-label="${label}"]`, [label, ...markers]];
-  const harnesses = tileRegion('harnesses', 'Harnesses');
   const peers = tileRegion('peers', 'Peers', 'This node', 'Key:', 'failed: omgui-netd executable not found');
   await clickButton(contents, 'Add tile', {pane: 'chat'});
-  await clickButton(contents, 'Harnesses', 'menu', {until: (_page, selector) =>
-    document.querySelector(selector)?.querySelectorAll('.harness-card').length > 1, untilArgs: [harnesses[0]]});
-  const initialHarnesses = await record('harnesses-bottom', await wheelToEdge(harnesses));
-  await clickButton(contents, 'Add tile', {pane: 'harnesses'});
+  await clickButton(contents, 'Manage', 'menu');
   await clickButton(contents, 'Peers', 'menu', {until: ({paneFor}) =>
-    Boolean(paneFor('harnesses') && paneFor('harnesses') === paneFor('peers'))});
+    Boolean(paneFor('chat') && paneFor('chat') === paneFor('peers'))});
   const firstPeers = await atTop(peers, 'peers-first-top');
-  assert.equal(firstPeers.pane, initialHarnesses.pane, 'Adding Peers must not switch panes');
-  assert.notEqual(firstPeers.scroller, initialHarnesses.scroller, 'The two tiles must have separate scrollers');
+  assert.notEqual(firstPeers.scroller, initialHarnesses.scroller, 'Settings and Peers must have separate scrollers');
 
-  const returnedHarnesses = await record('harnesses-return',
-    await clickTab(contents, 'harnesses', {until: measure, untilArgs: harnesses}));
-  sameScroller(returnedHarnesses, initialHarnesses, 'Harnesses re-entry');
-  if (!atEdge(returnedHarnesses, 'bottom')) await record('harnesses-return-bottom', await wheelToEdge(harnesses));
+  await clickTab(contents, 'chat');
   await clickTab(contents, 'peers', {until: measure, untilArgs: peers});
   const nextPeers = await atTop(peers, 'peers-return-top');
   sameScroller(nextPeers, firstPeers, 'Peers re-entry');

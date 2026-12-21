@@ -1,7 +1,7 @@
 import type {ProjectFileLinkProps} from './api';
 import {useState} from 'react';
 import {createPortal} from 'react-dom';
-import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
+import {Dialog, DialogHeader} from '../../../ui/TileDialog';
 import {VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
 import {ProjectFilePreview} from './FilesPanel';

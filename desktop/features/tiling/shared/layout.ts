@@ -1,11 +1,11 @@
 import {
   type LayoutState, type Tree, type Pane, type Tile, type Split, type HiddenPane, resolveTileId, isTile,
-  type Placement,
+  type Placement, MAX_LAYOUT_TILES, builtinKind,
 } from './api';
 
 export const MIN_RATIO = 0.05;
 export const MAX_RATIO = 0.95;
-export const MAX_LAYOUT_TILES = 64;
+export {MAX_LAYOUT_TILES};
 
 export function defaultLayout(): LayoutState {
   return {
@@ -33,6 +33,7 @@ export function adjacentPane(node: Tree, last: boolean): Pane {
 type RecordValue = Record<string, unknown>;
 type ReadContext = {
   repair: boolean;
+  composer: 'defer' | 'seen' | 'restore';
   ids: Set<string>;
   tiles: Set<Tile>;
   rawPaneIds: Set<string>;
@@ -48,12 +49,12 @@ type TreeResult =
 
 const MAX_RAW_TILE_ID_LENGTH = 256;
 
-function hasKeys(value: unknown, required: string[], optional?: string): value is RecordValue {
+function hasKeys(value: unknown, required: string[], ...optional: string[]): value is RecordValue {
   if (value === null || typeof value !== 'object') return false;
   const proto = Object.getPrototypeOf(value);
   return (proto === Object.prototype || proto === null) &&
     required.every(key => Object.hasOwn(value, key)) &&
-    Object.keys(value).every(key => key === optional || required.includes(key));
+    Object.keys(value).every(key => optional.includes(key) || required.includes(key));
 }
 
 function isId(id: unknown): id is string {
@@ -73,8 +74,13 @@ function isAxis(axis: unknown): axis is Split['axis'] {
 function isRatio(ratio: unknown): ratio is number {
   return typeof ratio === 'number' && ratio >= MIN_RATIO && ratio <= MAX_RATIO;
 }
+
+export function isLegacyComposer(tile: string) {
+  return tile === 'composer' || tile.startsWith('composer#') && builtinKind('chat' + tile.slice('composer'.length)) === 'chat';
+}
+
 function readPane(value: unknown, ctx: ReadContext, hidden: boolean): PaneResult<HiddenPane> {
-  if (!hasKeys(value, ['type', 'id', 'tabs', 'active'], hidden ? 'placement' : undefined)) return {malformed: true};
+  if (!hasKeys(value, ['type', 'id', 'tabs', 'active'], ...(hidden ? ['placement'] : []))) return {malformed: true};
   const {type, id, tabs, active, placement} = value;
   if (type !== 'pane' || !claimId(id, ctx.ids) || !Array.isArray(tabs) || !tabs.length) return {malformed: true};
   if (ctx.repair) {
@@ -95,7 +101,12 @@ function readPane(value: unknown, ctx: ReadContext, hidden: boolean): PaneResult
       if (typeof rawTab !== 'string' || rawTab.length === 0 || rawTab.length > MAX_RAW_TILE_ID_LENGTH) {
         return {malformed: true};
       }
-      const tile = resolveTileId(rawTab);
+      const composer = isLegacyComposer(rawTab);
+      if (composer && ctx.composer !== 'restore') {
+        ctx.composer = 'seen';
+        continue;
+      }
+      const tile = composer ? 'chat' : resolveTileId(rawTab);
       if (tile === null || ctx.tiles.has(tile)) continue;
       if (ctx.tiles.size >= MAX_LAYOUT_TILES) return {malformed: true};
       ctx.tiles.add(tile);
@@ -121,7 +132,7 @@ function readPane(value: unknown, ctx: ReadContext, hidden: boolean): PaneResult
 
   let selected: Tile | undefined;
   if (ctx.repair) {
-    const resolvedActive = resolveTileId(active);
+    const resolvedActive = isLegacyComposer(active) ? 'chat' : resolveTileId(active);
     selected = resolvedActive !== null && validated.includes(resolvedActive) ? resolvedActive : validated[0];
   } else {
     selected = validated.find(tab => tab === active);
@@ -160,12 +171,17 @@ function readTree(value: unknown, ctx: ReadContext, depth: number): TreeResult {
   return {malformed: false, tree: {type: 'split', id, axis, ratio, first: first.tree, second: second.tree}, hasFocus};
 }
 
-export function readLayout(raw: unknown, repair: boolean): LayoutState | null {
-  if (!hasKeys(raw, ['root', 'focus', 'locked', 'maximized'], 'hidden')) return null;
+export function validMinimum(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 65535;
+}
+
+export function readLayout(raw: unknown, repair: boolean, restoreComposer = false): LayoutState | null {
+  if (!hasKeys(raw, ['root', 'focus', 'locked', 'maximized'], 'hidden', 'minimums')) return null;
   const {focus, locked, maximized} = raw;
   if (!isId(focus) || typeof locked !== 'boolean' || (maximized !== null && !isId(maximized))) return null;
   const ctx: ReadContext = {
     repair,
+    composer: restoreComposer ? 'restore' : 'defer',
     ids: new Set(),
     tiles: new Set(),
     rawPaneIds: new Set(),
@@ -175,19 +191,35 @@ export function readLayout(raw: unknown, repair: boolean): LayoutState | null {
   const rootResult = readTree(raw.root, ctx, 0);
   if (rootResult.malformed || !rootResult.hasFocus) return null;
   if (maximized !== null && !ctx.rawPaneIds.has(maximized)) return null;
+  if (ctx.composer === 'seen' && ![...ctx.tiles].some(tile => builtinKind(tile) === 'chat')) {
+    return readLayout(raw, true, true);
+  }
   const root = rootResult.tree;
   if (!root) return null;
   const resolvedMaximized = maximized !== null && findNode(root, maximized)?.type === 'pane' ? maximized : null;
   const state: LayoutState = {root, focus: ctx.focus, locked, maximized: resolvedMaximized};
-  if (!Object.hasOwn(raw, 'hidden')) return state;
-  if (!Array.isArray(raw.hidden) || raw.hidden.length > MAX_LAYOUT_TILES - (repair ? 0 : ctx.tiles.size)) return null;
-  const hidden: HiddenPane[] = [];
-  for (const item of raw.hidden) {
-    const paneResult = readPane(item, ctx, true);
-    if (paneResult.malformed) return null;
-    if (paneResult.tree) hidden.push(paneResult.tree);
+  if (Object.hasOwn(raw, 'hidden')) {
+    if (!Array.isArray(raw.hidden) || raw.hidden.length > MAX_LAYOUT_TILES - (repair ? 0 : ctx.tiles.size)) return null;
+    state.hidden = [];
+    for (const item of raw.hidden) {
+      const paneResult = readPane(item, ctx, true);
+      if (paneResult.malformed) return null;
+      if (paneResult.tree) state.hidden.push(paneResult.tree);
+    }
   }
-  return {...state, hidden};
+  if (Object.hasOwn(raw, 'minimums')) {
+    const items = raw.minimums;
+    if (!items || typeof items !== 'object' || Array.isArray(items) || Object.keys(items).length > MAX_LAYOUT_TILES) return null;
+    for (const [tile, size] of Object.entries(items)) {
+      if (!isTile(tile) || !ctx.tiles.has(tile) || !hasKeys(size, ['width', 'height']) ||
+        !validMinimum(size.width) || !validMinimum(size.height)) {
+        if (repair) continue;
+        return null;
+      }
+      (state.minimums ??= {})[tile] = {width: size.width, height: size.height};
+    }
+  }
+  return state;
 }
 
 export function decodeLayout(raw: unknown): LayoutState {

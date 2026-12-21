@@ -1,7 +1,7 @@
 import {client} from './client';
 import {useRef, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
-import {Card} from '@astryxdesign/core/Card';
+import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Markdown} from '@astryxdesign/core/Markdown';
 import {Spinner} from '@astryxdesign/core/Spinner';
@@ -28,13 +28,14 @@ function pollBtw(snapshot: BtwSnapshot | undefined): number | undefined {
 interface SideQuestionsProps {
   sessionId: string | null;
   shown: boolean;
+  onFindSession: () => void;
 }
 
 export function SideQuestionsPanel(props: SideQuestionsProps) {
   return <SideQuestionsContent key={props.sessionId ?? ''} {...props} />;
 }
 
-function SideQuestionsContent({sessionId, shown}: SideQuestionsProps) {
+function SideQuestionsContent({sessionId, shown, onFindSession}: SideQuestionsProps) {
   const {current, refresh, updateSnapshot} =
     useSessionSnapshot(sessionId, shown, loadBtw, 'selected', pollBtw);
   const [question, setQuestion] = useState('');
@@ -89,9 +90,14 @@ function SideQuestionsContent({sessionId, shown}: SideQuestionsProps) {
 
   if (!sessionId) {
     return (
-      <section className="activity-tile" aria-label="Side questions">
-        <Heading level={2}>Side questions</Heading>
-        <Text color="secondary">Select a session to ask side questions.</Text>
+      <section className="activity-tile btw-panel btw-empty" aria-label="Side questions">
+        <VStack gap={2} hAlign="center" className="btw-intro">
+          <Heading level={2}>Side questions</Heading>
+          <Text color="secondary" justify="center" textWrap="balance">
+            Choose a session to ask a question without interrupting the main conversation.
+          </Text>
+          <Button label="Find a session" size="sm" icon={<Icon icon="search" size="sm" />} onClick={onFindSession} />
+        </VStack>
       </section>
     );
   }
@@ -103,7 +109,7 @@ function SideQuestionsContent({sessionId, shown}: SideQuestionsProps) {
   const records = snapshot?.records ?? [];
 
   return (
-    <section className="activity-tile" aria-label="Side questions">
+    <section className="activity-tile btw-panel" aria-label="Side questions">
       <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
         <Heading level={2}>Side questions</Heading>
         <Button size="sm" variant="ghost" label="Refresh" onClick={refresh} />
@@ -117,17 +123,17 @@ function SideQuestionsContent({sessionId, shown}: SideQuestionsProps) {
 
       {!snapshot && !current.error ? (
         <Spinner label="Loading side questions…" />
-      ) : !ready ? (
+      ) : snapshot && !ready ? (
         <Text color="secondary" role="status">
           {unavailableNote}
         </Text>
-      ) : (
-        <HStack gap={2} vAlign="center">
+      ) : ready ? (
+        <HStack gap={2} vAlign="center" className="btw-compose">
           <StackItem size="fill">
             <TextInput
               label="Ask a side question"
               isLabelHidden
-              placeholder="Ask a side question without interrupting the main turn…"
+              placeholder="Ask a side question…"
               width="100%"
               value={question}
               isDisabled={askingTarget === '__root__'}
@@ -143,21 +149,21 @@ function SideQuestionsContent({sessionId, shown}: SideQuestionsProps) {
             onClick={() => void askQuestion(question, null)}
           />
         </HStack>
-      )}
+      ) : null}
 
       {ready && records.length === 0 && (
-        <Text color="secondary">No side questions asked in this session yet.</Text>
+        <Text color="secondary">Side questions won’t interrupt the main conversation.</Text>
       )}
 
       {records.length > 0 && (
-        <VStack gap={2} className="activity-list">
+        <VStack gap={2} className="activity-list btw-history">
           {records.map(record => {
             const recordRunning = isBtwRecordRunning(record);
             const followUpDraft = followUps[record.id] ?? '';
             const sendingFollowUp = askingTarget === record.id;
 
             return (
-              <Card key={record.id} className="btw-card">
+              <article key={record.id} className="btw-thread">
                 <HStack gap={2} vAlign="center" hAlign="between">
                   <StackItem size="fill">
                     <Text className="btw-question">{record.question}</Text>
@@ -221,7 +227,7 @@ function SideQuestionsContent({sessionId, shown}: SideQuestionsProps) {
                 )}
 
                 {ready && !recordRunning && (
-                  <HStack gap={2} vAlign="center">
+                  <HStack gap={2} vAlign="center" className="btw-compose">
                     <StackItem size="fill">
                       <TextInput
                         label={`Follow-up for ${record.question}`}
@@ -243,7 +249,7 @@ function SideQuestionsContent({sessionId, shown}: SideQuestionsProps) {
                     />
                   </HStack>
                 )}
-              </Card>
+              </article>
             );
           })}
         </VStack>

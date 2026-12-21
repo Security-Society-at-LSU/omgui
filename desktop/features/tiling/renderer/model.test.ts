@@ -1,21 +1,22 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import '../../../app/composition/extensions';
 import type {ProfileLayout} from '../../profiles/shared/api';
-import {builtinTiles, isBuiltinTile, LEGACY_TILE_IDS, type LayoutState, type Pane, type Split, type Tile, type Tree} from '../shared/api';
+import {builtinTiles, builtinKind, nextBuiltinInstance, isBuiltinTile, LEGACY_TILE_IDS, type LayoutState, type Pane, type Split, type Tile, type Tree} from '../shared/api';
 import {decodeLayout, defaultLayout, findNode, MAX_LAYOUT_TILES} from '../shared/layout';
 import {parseLayout} from '../shared/wiring';
-import {tileMetadata} from './catalog';
-import {adjacentPaneInDirection, reducer, revealTileAction, updateLayout, visibleTiles, type LayoutAction} from './model';
+import {tileMetadata, describeTile, tileScope} from './catalog';
+import {adjacentPaneInDirection, minimumExtent, reducer, revealTileAction, updateLayout, visibleTiles, type LayoutAction} from './model';
 import {electronLayoutToProfileLayout, profileLayoutForSave, profileLayoutToElectronLayout, profileTabToTile} from './profileLayout';
 
 test('visible tiles include detached tabs even when their pane shows a different tab', () => {
-  const files: Pane = {type: 'pane', id: 'a', active: 'files', tabs: ['files', 'notes']};
+  const files: Pane = {type: 'pane', id: 'a', active: 'files', tabs: ['files', 'btw']};
   const chat: Pane = {type: 'pane', id: 'b', active: 'chat', tabs: ['chat']};
   const panes = [files, chat];
-  assert.deepEqual([...visibleTiles(panes, undefined, false, ['notes'])], ['notes', 'files', 'chat']);
+  assert.deepEqual([...visibleTiles(panes, undefined, false, ['btw'])], ['btw', 'files', 'chat']);
   assert.deepEqual([...visibleTiles(panes, files, false, ['files'])], ['files']);
   assert.deepEqual([...visibleTiles(panes, files, true, [])], ['chat']);
-  assert.deepEqual([...visibleTiles(panes, undefined, true, ['notes'])], ['notes', 'chat']);
+  assert.deepEqual([...visibleTiles(panes, undefined, true, ['btw'])], ['btw', 'chat']);
 });
 
 function pane(tree: Tree): Pane {
@@ -42,29 +43,29 @@ test('a blank pane survives reload and is filled, not stacked, by the first open
 
 test('same-pane drops insert before the named tab in either direction', () => {
   let state = defaultLayout();
-  state = reducer(state, {type: 'open', pane: 'chat', tile: 'composer'});
-  state = reducer(state, {type: 'open', pane: 'chat', tile: 'decisions'});
+  state = reducer(state, {type: 'open', pane: 'chat', tile: 'profiles'});
+  state = reducer(state, {type: 'open', pane: 'chat', tile: 'session'});
   const original = state;
-  state = reducer(state, {type: 'move', tile: 'chat', pane: 'chat', zone: 'center', before: 'decisions'});
-  assert.deepEqual(pane(split(state.root).second).tabs, ['composer', 'chat', 'decisions']);
-  state = reducer(state, {type: 'move', tile: 'decisions', pane: 'chat', zone: 'center', before: 'composer'});
-  assert.deepEqual(pane(split(state.root).second).tabs, ['decisions', 'composer', 'chat']);
-  state = reducer(state, {type: 'move', tile: 'decisions', pane: 'chat', zone: 'center'});
-  assert.deepEqual(pane(split(state.root).second).tabs, ['composer', 'chat', 'decisions']);
+  state = reducer(state, {type: 'move', tile: 'chat', pane: 'chat', zone: 'center', before: 'session'});
+  assert.deepEqual(pane(split(state.root).second).tabs, ['profiles', 'chat', 'session']);
+  state = reducer(state, {type: 'move', tile: 'session', pane: 'chat', zone: 'center', before: 'profiles'});
+  assert.deepEqual(pane(split(state.root).second).tabs, ['session', 'profiles', 'chat']);
+  state = reducer(state, {type: 'move', tile: 'session', pane: 'chat', zone: 'center'});
+  assert.deepEqual(pane(split(state.root).second).tabs, ['profiles', 'chat', 'session']);
   state = reducer(state, {type: 'move', tile: 'chat', pane: 'chat', zone: 'center', before: 'chat'});
-  assert.deepEqual(pane(split(state.root).second).tabs, ['composer', 'chat', 'decisions']);
+  assert.deepEqual(pane(split(state.root).second).tabs, ['profiles', 'chat', 'session']);
   assert.equal(pane(split(state.root).second).active, 'chat');
-  assert.deepEqual(pane(split(original.root).second).tabs, ['chat', 'composer', 'decisions']);
+  assert.deepEqual(pane(split(original.root).second).tabs, ['chat', 'profiles', 'session']);
 });
 
 test('cross-pane drops that empty the source collapse the divider without losing the destination', () => {
-  let state = reducer(defaultLayout(), {type: 'open', pane: 'chat', tile: 'composer'});
-  state = reducer(state, {type: 'move', pane: 'chat', tile: 'sidebar', zone: 'center', before: 'composer'});
-  assert.deepEqual(state.root, {type: 'pane', id: 'chat', tabs: ['chat', 'sidebar', 'composer'], active: 'sidebar'});
+  let state = reducer(defaultLayout(), {type: 'open', pane: 'chat', tile: 'profiles'});
+  state = reducer(state, {type: 'move', pane: 'chat', tile: 'sidebar', zone: 'center', before: 'profiles'});
+  assert.deepEqual(state.root, {type: 'pane', id: 'chat', tabs: ['chat', 'sidebar', 'profiles'], active: 'sidebar'});
   assert.equal(state.focus, 'chat');
-  state = reducer(state, {type: 'open', pane: 'chat', tile: 'composer'});
-  assert.deepEqual(pane(state.root).tabs, ['chat', 'sidebar', 'composer']);
-  assert.equal(pane(state.root).active, 'composer');
+  state = reducer(state, {type: 'open', pane: 'chat', tile: 'profiles'});
+  assert.deepEqual(pane(state.root).tabs, ['chat', 'sidebar', 'profiles']);
+  assert.equal(pane(state.root).active, 'profiles');
 });
 
 test('each edge splits only its target and places the new tile on the requested side', () => {
@@ -72,38 +73,38 @@ test('each edge splits only its target and places the new tile on the requested 
   for (const [zone, axis, newFirst] of [
     ['left', 'row', true], ['right', 'row', false], ['top', 'column', true], ['bottom', 'column', false],
   ] as const) {
-    const action = {type: 'move', tile: 'composer', pane: 'chat', zone} as const;
+    const action = {type: 'move', tile: 'profiles', pane: 'chat', zone} as const;
     const moved = reducer(state, action);
     const root = split(moved.root);
     const nested = split(root.second);
-    const composer = pane(newFirst ? nested.first : nested.second);
+    const jobs = pane(newFirst ? nested.first : nested.second);
     const chat = pane(newFirst ? nested.second : nested.first);
     assert.equal(nested.axis, axis, zone);
     assert.equal(chat.id, 'chat', zone);
-    assert.equal(composer.active, 'composer', zone);
-    assert.equal(moved.focus, composer.id, zone);
+    assert.equal(jobs.active, 'profiles', zone);
+    assert.equal(moved.focus, jobs.id, zone);
     assert.equal(pane(root.first).active, 'sidebar', zone);
     assert.deepEqual(moved, reducer(state, action), zone);
   }
 });
 
-test('a saved Notes split reopens beside Chat without replacing it', () => {
-  const state = reducer(defaultLayout(), {type: 'move', tile: 'notes', pane: 'chat', zone: 'right'});
+test('a saved Files split reopens beside Chat without replacing it', () => {
+  const state = reducer(defaultLayout(), {type: 'move', tile: 'files', pane: 'chat', zone: 'right'});
   const restored = decodeLayout(JSON.parse(JSON.stringify(state)));
   const pair = split(split(restored.root).second);
   assert.equal(pane(pair.first).active, 'chat');
-  assert.equal(pane(pair.second).active, 'notes');
+  assert.equal(pane(pair.second).active, 'files');
   assert.equal(pair.axis, 'row');
 });
 
 test('edge drops never leave an empty source pane or duplicate an existing tile', () => {
   const initial = defaultLayout();
   assert.strictEqual(reducer(initial, {type: 'move', tile: 'chat', pane: 'chat', zone: 'bottom'}), initial);
-  let state = reducer(initial, {type: 'open', pane: 'chat', tile: 'composer'});
-  state = reducer(state, {type: 'move', tile: 'composer', pane: 'chat', zone: 'bottom'});
+  let state = reducer(initial, {type: 'open', pane: 'chat', tile: 'profiles'});
+  state = reducer(state, {type: 'move', tile: 'profiles', pane: 'chat', zone: 'bottom'});
   const splitChat = split(split(state.root).second);
   assert.deepEqual(pane(splitChat.first).tabs, ['chat']);
-  assert.deepEqual(pane(splitChat.second).tabs, ['composer']);
+  assert.deepEqual(pane(splitChat.second).tabs, ['profiles']);
   state = reducer(state, {type: 'move', tile: 'sidebar', pane: 'chat', zone: 'top'});
   const root = split(state.root);
   assert.equal(root.id, splitChat.id);
@@ -114,14 +115,14 @@ test('edge drops never leave an empty source pane or duplicate an existing tile'
 
 test('closing a tab retains the active neighbor, and closing a pane hands focus to its sibling', () => {
   let state = defaultLayout();
-  state = reducer(state, {type: 'open', pane: 'chat', tile: 'composer'});
-  state = reducer(state, {type: 'open', pane: 'chat', tile: 'decisions'});
-  state = reducer(state, {type: 'select', pane: 'chat', tile: 'composer'});
+  state = reducer(state, {type: 'open', pane: 'chat', tile: 'profiles'});
+  state = reducer(state, {type: 'open', pane: 'chat', tile: 'session'});
+  state = reducer(state, {type: 'select', pane: 'chat', tile: 'profiles'});
   const closedInactive = reducer(state, {type: 'close', tile: 'chat'});
-  assert.equal(pane(split(closedInactive.root).second).active, 'composer');
-  state = reducer(state, {type: 'close', tile: 'composer'});
-  assert.equal(pane(split(state.root).second).active, 'decisions');
-  state = reducer(state, {type: 'close', tile: 'decisions'});
+  assert.equal(pane(split(closedInactive.root).second).active, 'profiles');
+  state = reducer(state, {type: 'close', tile: 'profiles'});
+  assert.equal(pane(split(state.root).second).active, 'session');
+  state = reducer(state, {type: 'close', tile: 'session'});
   assert.equal(pane(split(state.root).second).active, 'chat');
   state = reducer(state, {type: 'maximize', pane: 'chat'});
   state = reducer(state, {type: 'close', tile: 'chat'});
@@ -132,7 +133,7 @@ test('closing a tab retains the active neighbor, and closing a pane hands focus 
 });
 
 test('resizing a nested divider clamps the ratio while leaving its outer divider intact', () => {
-  const state = reducer(defaultLayout(), {type: 'move', tile: 'composer', pane: 'chat', zone: 'bottom'});
+  const state = reducer(defaultLayout(), {type: 'move', tile: 'profiles', pane: 'chat', zone: 'bottom'});
   const root = split(state.root);
   const nested = split(root.second);
   const small = reducer(state, {type: 'resize', split: nested.id, ratio: -0.1});
@@ -144,19 +145,19 @@ test('resizing a nested divider clamps the ratio while leaving its outer divider
 });
 
 test('locked layouts still allow tab selection and pane focus but reject edit actions', () => {
-  let state = reducer(defaultLayout(), {type: 'open', pane: 'chat', tile: 'composer'});
-  state = reducer(state, {type: 'move', pane: 'chat', tile: 'decisions', zone: 'bottom'});
+  let state = reducer(defaultLayout(), {type: 'open', pane: 'chat', tile: 'profiles'});
+  state = reducer(state, {type: 'move', pane: 'chat', tile: 'session', zone: 'bottom'});
   const root = split(state.root);
   const decisions = pane(split(root.second).second);
   state = reducer(state, {type: 'hide', pane: decisions.id});
   state = reducer(state, {type: 'lock'});
   const edits: LayoutAction[] = [
-    {type: 'move', pane: 'sidebar', tile: 'composer', zone: 'center'},
+    {type: 'move', pane: 'sidebar', tile: 'profiles', zone: 'center'},
     {type: 'resize', split: root.id, ratio: 0.7},
-    {type: 'open', pane: 'sidebar', tile: 'decisions'},
-    {type: 'replace', pane: 'chat', tile: 'decisions'},
+    {type: 'open', pane: 'sidebar', tile: 'session'},
+    {type: 'replace', pane: 'chat', tile: 'session'},
     {type: 'swap', pane: 'chat', target: 'sidebar'},
-    {type: 'close', tile: 'composer'},
+    {type: 'close', tile: 'profiles'},
     {type: 'maximize', pane: 'chat'},
     {type: 'hide', pane: 'sidebar'},
     {type: 'restore', pane: decisions.id},
@@ -183,8 +184,8 @@ test('maximize toggles without flattening splits and focusing another pane resto
 });
 
 test('hiding and restoring a stack round-trips its order, active tile and original placement', () => {
-  let state = reducer(defaultLayout(), {type: 'open', pane: 'sidebar', tile: 'composer'});
-  state = reducer(state, {type: 'move', pane: 'chat', tile: 'decisions', zone: 'bottom'});
+  let state = reducer(defaultLayout(), {type: 'open', pane: 'sidebar', tile: 'profiles'});
+  state = reducer(state, {type: 'move', pane: 'chat', tile: 'session', zone: 'bottom'});
   state = reducer(state, {type: 'resize', split: state.root.id, ratio: 0.37});
   state = reducer(state, {type: 'maximize', pane: 'sidebar'});
   const hidden = reducer(state, {type: 'hide', pane: 'sidebar'});
@@ -198,17 +199,17 @@ test('hiding and restoring a stack round-trips its order, active tile and origin
   assert.equal(restored.focus, 'sidebar');
   assert.deepEqual(restored.hidden, []);
   const revealed = reducer(fromDisk, {type: 'open', pane: 'chat', tile: 'sidebar'});
-  assert.deepEqual(pane(split(revealed.root).first).tabs, ['sidebar', 'composer']);
+  assert.deepEqual(pane(split(revealed.root).first).tabs, ['sidebar', 'profiles']);
   assert.equal(pane(split(revealed.root).first).active, 'sidebar');
 });
 
 test('restoring beside a missing sibling uses current focus, not a new pane with a recycled ID', () => {
-  let state = reducer(defaultLayout(), {type: 'move', pane: 'chat', tile: 'composer', zone: 'top'});
+  let state = reducer(defaultLayout(), {type: 'move', pane: 'chat', tile: 'profiles', zone: 'top'});
   const formerSibling = pane(split(split(state.root).second).first).id;
   state = reducer(state, {type: 'hide', pane: 'chat'});
-  state = reducer(state, {type: 'close', tile: 'composer'});
+  state = reducer(state, {type: 'close', tile: 'profiles'});
   assert.strictEqual(reducer(state, {type: 'hide', pane: 'sidebar'}), state);
-  state = reducer(state, {type: 'move', pane: 'sidebar', tile: 'decisions', zone: 'right'});
+  state = reducer(state, {type: 'move', pane: 'sidebar', tile: 'session', zone: 'right'});
   assert.notEqual(pane(split(state.root).second).id, formerSibling);
   state = reducer(state, {type: 'focus', pane: 'sidebar'});
   const restored = reducer(state, {type: 'restore', pane: 'chat'});
@@ -217,27 +218,27 @@ test('restoring beside a missing sibling uses current focus, not a new pane with
   assert.equal(restoredBranch.axis, 'column');
   assert.equal(pane(restoredBranch.first).active, 'sidebar');
   assert.equal(pane(restoredBranch.second).active, 'chat');
-  assert.equal(pane(root.second).active, 'decisions');
+  assert.equal(pane(root.second).active, 'session');
 });
 
 test('swap moves stacks without changing their divider; replace affects only the active slot', () => {
-  let state = reducer(defaultLayout(), {type: 'open', pane: 'sidebar', tile: 'composer'});
+  let state = reducer(defaultLayout(), {type: 'open', pane: 'sidebar', tile: 'profiles'});
   const root = split(state.root);
   state = reducer(state, {type: 'swap', pane: 'sidebar', target: 'chat'});
   assert.deepEqual(state.root, {...root, first: root.second, second: root.first});
   assert.strictEqual(reducer(state, {type: 'replace', pane: 'sidebar', tile: 'chat'}), state);
-  state = reducer(state, {type: 'replace', pane: 'sidebar', tile: 'decisions'});
-  assert.deepEqual(split(state.root).second, {type: 'pane', id: 'sidebar', tabs: ['sidebar', 'decisions'], active: 'decisions'});
+  state = reducer(state, {type: 'replace', pane: 'sidebar', tile: 'session'});
+  assert.deepEqual(split(state.root).second, {type: 'pane', id: 'sidebar', tabs: ['sidebar', 'session'], active: 'session'});
 });
 
 test('placing a hidden tab in another pane keeps the remaining hidden tabs restorable', () => {
-  let state = reducer(defaultLayout(), {type: 'open', pane: 'sidebar', tile: 'composer'});
+  let state = reducer(defaultLayout(), {type: 'open', pane: 'sidebar', tile: 'profiles'});
   state = reducer(state, {type: 'hide', pane: 'sidebar'});
-  state = reducer(state, {type: 'replace', pane: 'chat', tile: 'composer'});
-  assert.deepEqual(pane(state.root).tabs, ['composer']);
+  state = reducer(state, {type: 'replace', pane: 'chat', tile: 'profiles'});
+  assert.deepEqual(pane(state.root).tabs, ['profiles']);
   state = reducer(state, {type: 'restore', pane: 'sidebar'});
   assert.deepEqual(split(state.root).first, {type: 'pane', id: 'sidebar', tabs: ['sidebar'], active: 'sidebar'});
-  assert.equal(pane(split(state.root).second).active, 'composer');
+  assert.equal(pane(split(state.root).second).active, 'profiles');
 });
 
 test('a previously saved hidden stack without placement can be restored beside the focused pane', () => {
@@ -254,7 +255,7 @@ test('a previously saved hidden stack without placement can be restored beside t
 test('persistence rejects structurally invalid layouts and decode falls back for malformed structures', () => {
   const state = defaultLayout();
   const root = split(state.root);
-  const extra = {type: 'pane', id: 'extra', active: 'composer', tabs: ['composer']};
+  const extra = {type: 'pane', id: 'extra', active: 'profiles', tabs: ['profiles']};
   const malformedCases: [string, unknown][] = [
     ['non-object root', null],
     ['array root', []],
@@ -288,10 +289,10 @@ test('persistence rejects structurally invalid layouts and decode falls back for
 
   const strictOnlyCases: [string, unknown][] = [
     ['unknown tile', {...state, root: {...root, second: {...root.second, tabs: ['mail'], active: 'mail'}}}],
-    ['active tab absent from pane', {...state, root: {...root, first: {...root.first, active: 'decisions'}}}],
+    ['active tab absent from pane', {...state, root: {...root, first: {...root.first, active: 'session'}}}],
     ['duplicate tab in one pane', {...state, root: {...root, second: {...root.second, tabs: ['chat', 'chat']}}}],
     ['duplicate tile across panes', {...state, root: {...root, second: {...root.second, tabs: ['chat', 'sidebar']}}}],
-    ['tab shared with a hidden pane', {...state, hidden: [{...extra, tabs: ['composer', 'chat']}]}],
+    ['tab shared with a hidden pane', {...state, hidden: [{...extra, tabs: ['profiles', 'chat']}]}],
   ];
   for (const [reason, invalid] of strictOnlyCases) {
     assert.equal(parseLayout(invalid), null, reason);
@@ -302,17 +303,64 @@ test('catalog entries have unique IDs, titles and icons, and aliases target cata
   assert.equal(MAX_LAYOUT_TILES, 64);
   const tiles = builtinTiles();
   assert.equal(new Set(tiles).size, tiles.length);
-  for (const requiredId of ['agents', 'jobs', 'session', 'session-activity', 'btw', 'harnesses', 'tools', 'sandbox', 'process-manager', 'surfaces', 'screen.sessions', 'screen.projects', 'screen.models', 'screen.agents', 'screen.workflows', 'usage', 'screen.updates', 'appearance', 'profiles', 'buttons', 'peers', 'screen.peers', 'remote-shell']) {
+  for (const requiredId of ['agents', 'session', 'btw', 'tools', 'sandbox', 'process-manager', 'surfaces', 'screen.models', 'profiles', 'peers']) {
     assert.ok(isBuiltinTile(requiredId), `missing catalog entry ${requiredId}`);
   }
   for (const id of builtinTiles()) {
+    assert.ok(tileScope(id)?.trim(), `missing scope for ${id}`);
     assert.ok(tileMetadata(id).title.trim(), `missing title for ${id}`);
     assert.ok(tileMetadata(id).icon.trim(), `missing icon for ${id}`);
   }
-  assert.equal(LEGACY_TILE_IDS['screen.decisions'], 'decisions');
+  for (const retired of ['appearance', 'buttons', 'screen.workflows', 'jobs', 'diff', 'screen.peers', 'composer', 'usage', 'harnesses', 'screen.updates', 'screen.agents', 'decisions', 'notes', 'remote-shell']) {
+    assert.equal(isBuiltinTile(retired), false, retired);
+  }
+  assert.equal(LEGACY_TILE_IDS['screen.decisions'], 'session');
+  assert.equal(tileMetadata('screen.models').title, 'OMP editor');
   for (const [alias, target] of Object.entries(LEGACY_TILE_IDS)) {
     assert.ok(isBuiltinTile(target), `alias ${alias} points to unknown target ${target}`);
   }
+});
+
+test('picker descriptions explain the same scope when adding, revealing or restoring a tile', () => {
+  for (const action of ['Add tile', 'In layout', 'Hidden', 'Detached']) {
+    assert.equal(describeTile('btw', action), `OMP session · ${action}`);
+    assert.equal(describeTile('agents', action), `Session · ${action}`);
+    assert.equal(describeTile('screen.models', action), `Models, providers, agents and workflows · ${action}`);
+    assert.equal(describeTile('sandbox', action), `App and OMP workers · ${action}`);
+    assert.equal(describeTile('sidebar', action), `Workspace · ${action}`);
+  }
+  assert.equal(describeTile({id: 'agents', title: 'Agent Definitions'}, 'Add tile'), 'Add tile');
+  assert.equal(describeTile('user:agents:12345678-1234-1234-1234-123456789abc', 'In layout'), 'In layout');
+});
+
+test('merged tiles restore once and save with canonical IDs', () => {
+  for (const id of ['notes', 'decisions', 'jobs', 'session-activity', 'screen.sessions']) assert.equal(profileTabToTile(id), 'session');
+  assert.equal(profileTabToTile('diff'), 'files');
+  assert.equal(profileTabToTile('screen.peers'), 'peers');
+  assert.equal(profileTabToTile('screen.projects'), 'sidebar');
+  assert.equal(profileTabToTile('remote-shell'), 'terminal');
+  const tabs = ['notes', 'decisions', 'session', 'screen.agents', 'screen.models', 'session-activity', 'screen.workflows', 'diff', 'files'];
+  const state = profileLayoutToElectronLayout({main: {tabs, active: 3}, hidden: [], windows: []});
+  assert.deepEqual(pane(state.root).tabs, ['session', 'screen.models', 'files']);
+  assert.equal(pane(state.root).active, 'screen.models');
+  assert.deepEqual(electronLayoutToProfileLayout(state).main, {tabs: ['session', 'screen.models', 'files'], active: 1});
+  assert.equal(profileTabToTile('screen.workflows'), 'screen.models');
+  assert.equal(profileTabToTile('screen.agents'), 'screen.models');
+});
+
+test('old Composer tabs give way to the existing Chat pane or restore Chat when it was missing', () => {
+  const main: ProfileLayout['main'] = {split: 'column', ratio: 0.2,
+    a: {tabs: ['composer'], active: 0}, b: {tabs: ['files', 'chat'], active: 0}};
+  const restored = profileLayoutToElectronLayout({main, hidden: [], windows: []});
+  assert.deepEqual(restored.root, {type: 'pane', id: 'pane-2', tabs: ['files', 'chat'], active: 'files'});
+  assert.equal(restored.focus, 'pane-2');
+  const root = {type: 'pane', id: 'input', active: 'composer', tabs: ['composer', 'composer#2']};
+  const legacy = {root, focus: 'input', locked: false, maximized: null};
+  assert.equal(parseLayout(legacy), null);
+  assert.deepEqual(decodeLayout(legacy), {...legacy, root: {...root, tabs: ['chat'], active: 'chat'}});
+  const split = {...legacy, root: {type: 'split', id: 'both', axis: 'row', ratio: 0.2,
+    first: root, second: {type: 'pane', id: 'messages', active: 'chat#2', tabs: ['chat#2']}}};
+  assert.deepEqual(decodeLayout(split), {...legacy, root: split.root.second, focus: 'messages'});
 });
 
 test('decodeLayout aliases legacy tile IDs while parseLayout stays strict', () => {
@@ -324,15 +372,15 @@ test('decodeLayout aliases legacy tile IDs while parseLayout stays strict', () =
       ...root,
       second: {type: 'pane', id: 'chat', tabs: ['chat', 'screen.decisions'], active: 'screen.decisions'},
     },
-    hidden: [{type: 'pane', id: 'extra', tabs: ['notes'], active: 'notes'}],
+    hidden: [{type: 'pane', id: 'extra', tabs: ['btw'], active: 'btw'}],
   };
   assert.equal(parseLayout(raw), null);
   const decoded = decodeLayout(raw);
   assert.deepEqual(pane(split(decoded.root).second), {
     type: 'pane',
     id: 'chat',
-    tabs: ['chat', 'decisions'],
-    active: 'decisions',
+    tabs: ['chat', 'session'],
+    active: 'session',
   });
 
   const hiddenAlias = {
@@ -341,7 +389,7 @@ test('decodeLayout aliases legacy tile IDs while parseLayout stays strict', () =
   };
   assert.equal(parseLayout(hiddenAlias), null);
   assert.deepEqual(decodeLayout(hiddenAlias).hidden, [
-    {type: 'pane', id: 'extra', tabs: ['decisions'], active: 'decisions'},
+    {type: 'pane', id: 'extra', tabs: ['session'], active: 'session'},
   ]);
 });
 
@@ -353,40 +401,40 @@ test('decodeLayout drops duplicate tabs from aliases keeping first and repairs a
     ...base,
     root: {
       ...root,
-      second: {type: 'pane', id: 'chat', tabs: ['screen.decisions', 'decisions'], active: 'screen.decisions'},
+      second: {type: 'pane', id: 'chat', tabs: ['screen.decisions', 'session'], active: 'screen.decisions'},
     },
   };
   assert.deepEqual(pane(split(decodeLayout(aliasFirst).root).second), {
     type: 'pane',
     id: 'chat',
-    tabs: ['decisions'],
-    active: 'decisions',
+    tabs: ['session'],
+    active: 'session',
   });
 
   const canonicalFirst = {
     ...base,
     root: {
       ...root,
-      second: {type: 'pane', id: 'chat', tabs: ['decisions', 'screen.decisions'], active: 'screen.decisions'},
+      second: {type: 'pane', id: 'chat', tabs: ['session', 'screen.decisions'], active: 'screen.decisions'},
     },
   };
   assert.deepEqual(pane(split(decodeLayout(canonicalFirst).root).second), {
     type: 'pane',
     id: 'chat',
-    tabs: ['decisions'],
-    active: 'decisions',
+    tabs: ['session'],
+    active: 'session',
   });
 
   const crossPaneRepair = {
     ...base,
     root: {
       ...root,
-      first: {type: 'pane', id: 'sidebar', tabs: ['sidebar', 'decisions'], active: 'sidebar'},
+      first: {type: 'pane', id: 'sidebar', tabs: ['sidebar', 'session'], active: 'sidebar'},
       second: {type: 'pane', id: 'chat', tabs: ['screen.decisions', 'chat'], active: 'screen.decisions'},
     },
   };
   const repaired = decodeLayout(crossPaneRepair);
-  assert.deepEqual(pane(split(repaired.root).first).tabs, ['sidebar', 'decisions']);
+  assert.deepEqual(pane(split(repaired.root).first).tabs, ['sidebar', 'session']);
   assert.deepEqual(pane(split(repaired.root).second), {
     type: 'pane',
     id: 'chat',
@@ -399,28 +447,28 @@ test('decodeLayout drops duplicate tabs from aliases keeping first and repairs a
     focus: 'chat',
     root: {
       ...root,
-      first: {type: 'pane', id: 'sidebar', tabs: ['decisions'], active: 'decisions'},
+      first: {type: 'pane', id: 'sidebar', tabs: ['session'], active: 'session'},
       second: {type: 'pane', id: 'chat', tabs: ['screen.decisions'], active: 'screen.decisions'},
     },
   };
   const collapsed = decodeLayout(crossPaneCollapse);
-  assert.deepEqual(collapsed.root, {type: 'pane', id: 'sidebar', tabs: ['decisions'], active: 'decisions'});
+  assert.deepEqual(collapsed.root, {type: 'pane', id: 'sidebar', tabs: ['session'], active: 'session'});
   assert.equal(collapsed.focus, 'sidebar');
 
   const hiddenDuplicate = {
     ...base,
     root: {
       ...root,
-      second: {type: 'pane', id: 'chat', tabs: ['chat', 'decisions'], active: 'chat'},
+      second: {type: 'pane', id: 'chat', tabs: ['chat', 'session'], active: 'chat'},
     },
     hidden: [
-      {type: 'pane', id: 'h1', tabs: ['screen.decisions', 'notes'], active: 'screen.decisions'},
+      {type: 'pane', id: 'h1', tabs: ['screen.decisions', 'btw'], active: 'screen.decisions'},
       {type: 'pane', id: 'h2', tabs: ['screen.decisions'], active: 'screen.decisions'},
     ],
   };
   const decodedHidden = decodeLayout(hiddenDuplicate);
   assert.deepEqual(decodedHidden.hidden, [
-    {type: 'pane', id: 'h1', tabs: ['notes'], active: 'notes'},
+    {type: 'pane', id: 'h1', tabs: ['btw'], active: 'btw'},
   ]);
 });
 
@@ -474,7 +522,7 @@ test('decodeLayout drops unknown tabs, collapses empty panes and splits, and kee
         axis: 'column',
         ratio: 0.5,
         first: {type: 'pane', id: 'chat', tabs: ['chat'], active: 'chat'},
-        second: {type: 'pane', id: 'notesPane', tabs: ['notes'], active: 'notes'},
+        second: {type: 'pane', id: 'notesPane', tabs: ['btw'], active: 'btw'},
       },
     },
   };
@@ -510,11 +558,11 @@ test('decodeLayout drops unknown tabs, collapses empty panes and splits, and kee
     ...base,
     hidden: [
       {type: 'pane', id: 'deadHidden', tabs: ['unknown.one'], active: 'unknown.one'},
-      {type: 'pane', id: 'notesHidden', tabs: ['unknown.two', 'notes'], active: 'unknown.two'},
+      {type: 'pane', id: 'notesHidden', tabs: ['unknown.two', 'btw'], active: 'unknown.two'},
     ],
   };
   assert.deepEqual(decodeLayout(hiddenCollapsed).hidden, [
-    {type: 'pane', id: 'notesHidden', tabs: ['notes'], active: 'notes'},
+    {type: 'pane', id: 'notesHidden', tabs: ['btw'], active: 'btw'},
   ]);
 
   const allUnknown = {
@@ -526,6 +574,32 @@ test('decodeLayout drops unknown tabs, collapses empty panes and splits, and kee
     },
   };
   assert.deepEqual(decodeLayout(allUnknown), base);
+});
+
+test('built-in copies retain their own tabs, placements and identity across both layout formats', () => {
+  for (const kind of builtinTiles()) {
+    if (kind === 'blank') continue;
+    const copy = nextBuiltinInstance(kind, new Set([kind]))!;
+    assert.equal(copy, `${kind}#2`);
+    assert.equal(builtinKind(copy), kind);
+    assert.equal(tileScope(copy), tileScope(kind));
+    let state = reducer(defaultLayout(), {type: 'open', tile: kind});
+    state = reducer(state, {type: 'move', pane: 'chat', tile: copy, zone: 'right'});
+    assert.equal(pane(split(split(state.root).second).second).active, copy);
+    state = reducer(state, {type: 'hide', pane: state.focus});
+    assert.deepEqual(parseLayout(state), state);
+    assert.deepEqual(decodeLayout(state), state);
+    const profile = electronLayoutToProfileLayout(state);
+    assert.deepEqual(electronLayoutToProfileLayout(profileLayoutToElectronLayout(profile)), profile);
+    assert.equal(nextBuiltinInstance(kind, new Set([kind, copy])), `${kind}#3`);
+    const closed = reducer(state, {type: 'close', tile: copy});
+    assert.ok(!closed.hidden?.length);
+    assert.ok(pane(kind === 'sidebar' ? split(closed.root).first : split(closed.root).second).tabs.includes(kind));
+  }
+  for (const invalid of ['blank#2', 'chat#1', 'chat#02', 'chat#2#2', 'chat#65', 'unknown#2', 'chat#2\n']) {
+    assert.equal(builtinKind(invalid), undefined);
+    assert.equal(profileTabToTile(invalid), null);
+  }
 });
 
 test('all-catalog tiles round-trip through persistence and decode', () => {
@@ -583,8 +657,8 @@ test('valid layouts with many nested instances round-trip and cannot grow past t
 });
 
 test('persistence accepts four nested panes but rejects deep or cyclic untrusted input', () => {
-  let valid = reducer(defaultLayout(), {type: 'move', pane: 'chat', tile: 'composer', zone: 'left'});
-  valid = reducer(valid, {type: 'move', pane: 'chat', tile: 'decisions', zone: 'bottom'});
+  let valid = reducer(defaultLayout(), {type: 'move', pane: 'chat', tile: 'profiles', zone: 'left'});
+  valid = reducer(valid, {type: 'move', pane: 'chat', tile: 'session', zone: 'bottom'});
   assert.deepEqual(parseLayout(JSON.parse(JSON.stringify(valid))), valid);
   const state: LayoutState = defaultLayout();
   const leaf = split(state.root).first;
@@ -626,7 +700,7 @@ test('adjacentPaneInDirection navigates split geometry without wrapping', () => 
       axis: 'column',
       ratio: 0.2,
       first: {type: 'pane', id: 'tl', tabs: ['sidebar'], active: 'sidebar'},
-      second: {type: 'pane', id: 'bl', tabs: ['notes'], active: 'notes'},
+      second: {type: 'pane', id: 'bl', tabs: ['btw'], active: 'btw'},
     },
     second: {
       type: 'split',
@@ -657,8 +731,11 @@ function uuid(n: number): string {
 }
 
 test('profile tab ids map legacy, scripted and bar tiles through the single catalog', () => {
-  assert.equal(profileTabToTile('screen.decisions'), 'decisions');
-  assert.equal(profileTabToTile('bar.review'), 'buttons');
+  assert.equal(profileTabToTile('screen.decisions'), 'session');
+  assert.equal(tileMetadata('profiles').title, 'Workspace manager');
+  const restored = profileLayoutToElectronLayout({main: {tabs: ['appearance', 'buttons', 'profiles', 'bar.review'], active: 1}, hidden: [], windows: []});
+  assert.deepEqual(pane(restored.root).tabs, ['profiles']);
+  assert.equal(profileTabToTile('bar.review'), 'profiles');
   assert.equal(profileTabToTile('tile.hello#2', () => uuid(9)), `user:hello:${uuid(9)}`);
   assert.equal(profileTabToTile('tile.hello', () => uuid(4)), `user:hello:${uuid(4)}`);
   assert.equal(profileTabToTile('tile.hello#02'), null, 'instance numbers must be canonical');
@@ -684,10 +761,10 @@ test('a profile layout becomes an Electron layout with hidden placement and fold
   assert.deepEqual(pane(root.first).tabs, ['sidebar']);
   const right = split(root.second);
   assert.equal(right.ratio, 0.6);
-  assert.deepEqual(pane(right.first).tabs, ['chat', 'decisions', 'files']);
-  assert.equal(pane(right.first).active, 'decisions');
-  assert.deepEqual(pane(right.second).tabs, ['user:notes:' + uuid(1), 'user:notes:' + uuid(2), 'buttons']);
-  assert.equal(pane(right.second).active, 'buttons');
+  assert.deepEqual(pane(right.first).tabs, ['chat', 'session', 'files']);
+  assert.equal(pane(right.first).active, 'session');
+  assert.deepEqual(pane(right.second).tabs, ['user:notes:' + uuid(1), 'user:notes:' + uuid(2), 'profiles']);
+  assert.equal(pane(right.second).active, 'profiles');
   assert.equal(state.focus, 'pane-2');
   assert.deepEqual(state.hidden?.[0], {
     type: 'pane', id: 'pane-4', tabs: ['btw'], active: 'btw',
@@ -706,8 +783,8 @@ test('the Electron layout converts back to profile tabs, hidden anchors and no d
     root: {type: 'split', id: 'outer', axis: 'row', ratio: 0.3,
       first: {type: 'pane', id: 'side', tabs: ['sidebar'], active: 'sidebar'},
       second: {type: 'split', id: 'inner', axis: 'column', ratio: 0.5,
-        first: {type: 'pane', id: 'main', tabs: ['chat', 'decisions', instance], active: 'decisions'},
-        second: {type: 'pane', id: 'edge', tabs: ['notes'], active: 'notes'}}},
+        first: {type: 'pane', id: 'main', tabs: ['chat', 'session', instance], active: 'session'},
+        second: {type: 'pane', id: 'edge', tabs: ['btw'], active: 'btw'}}},
     focus: 'main',
     locked: true,
     maximized: null,
@@ -717,22 +794,22 @@ test('the Electron layout converts back to profile tabs, hidden anchors and no d
   assert.deepEqual(electronLayoutToProfileLayout(state), {
     main: {split: 'row', ratio: 0.3, a: {tabs: ['sidebar'], active: 0}, b: {
       split: 'column', ratio: 0.5,
-      a: {tabs: ['chat', 'screen.decisions', 'tile.notes'], active: 1},
-      b: {tabs: ['notes'], active: 0},
+      a: {tabs: ['chat', 'session', 'tile.notes'], active: 1},
+      b: {tabs: ['btw'], active: 0},
     }},
-    hidden: [{tabs: ['files'], active: 0, beside: 'screen.decisions', besideEnd: null, axis: 'row', after: true, ratio: 0.6}],
+    hidden: [{tabs: ['files'], active: 0, beside: 'session', besideEnd: null, axis: 'row', after: true, ratio: 0.6}],
     windows: [],
   });
 });
 
 test('revealing a docked tile never overwrites unsupported profile tabs or detached windows', () => {
   const layout = profileLayoutToElectronLayout({
-    main: {tabs: ['chat', 'future.view', 'notes'], active: 0},
+    main: {tabs: ['chat', 'future.view', 'btw'], active: 0},
     hidden: [], windows: [{tab: 'files', width: 900, height: 700}],
   });
   assert.equal(profileLayoutForSave(undefined), undefined);
-  const revealed = updateLayout({layout, dirty: false}, {type: 'open', pane: layout.focus, tile: 'notes'});
-  assert.equal(pane(revealed.layout.root).active, 'notes');
+  const revealed = updateLayout({layout, dirty: false}, {type: 'open', pane: layout.focus, tile: 'btw'});
+  assert.equal(pane(revealed.layout.root).active, 'btw');
   assert.equal(profileLayoutForSave(revealed), undefined);
   const locked = updateLayout(revealed, {type: 'lock'});
   const focused = updateLayout(locked, {type: 'open', tile: 'files'});
@@ -742,9 +819,9 @@ test('revealing a docked tile never overwrites unsupported profile tabs or detac
 });
 
 test('only structural changes are saved, and navigation after an edit keeps the edit', () => {
-  const layout = reducer(defaultLayout(), {type: 'open', tile: 'notes'});
+  const layout = reducer(defaultLayout(), {type: 'open', tile: 'btw'});
   const dropped = updateLayout({layout, dirty: false}, {
-    type: 'move', pane: 'chat', tile: 'chat', zone: 'center', before: 'notes',
+    type: 'move', pane: 'chat', tile: 'chat', zone: 'center', before: 'btw',
   });
   assert.equal(pane(split(dropped.layout.root).second).active, 'chat');
   assert.equal(profileLayoutForSave(dropped), undefined);
@@ -754,10 +831,10 @@ test('only structural changes are saved, and navigation after an edit keeps the 
   assert.equal(revealed.layout.maximized, null);
   assert.equal(profileLayoutForSave(revealed), undefined);
   const added = updateLayout(revealed, {type: 'open', tile: 'files'});
-  const selected = updateLayout(added, {type: 'select', pane: 'chat', tile: 'notes'});
+  const selected = updateLayout(added, {type: 'select', pane: 'chat', tile: 'btw'});
   assert.deepEqual(profileLayoutForSave(selected)?.main, {
     split: 'row', ratio: split(layout.root).ratio,
-    a: {tabs: ['sidebar', 'files'], active: 1}, b: {tabs: ['chat', 'notes'], active: 1},
+    a: {tabs: ['sidebar', 'files'], active: 1}, b: {tabs: ['chat', 'btw'], active: 1},
   });
 });
 
@@ -809,4 +886,21 @@ test('revealing Surfaces splits it beside Chat, selects it elsewhere, and opens 
 
   const noChat = reducer(base, {type: 'close', tile: 'chat'});
   assert.deepEqual(revealTileAction(noChat, 'surfaces', 'chat'), open);
+});
+
+test('tile minimums follow the active instance, survive decoding and clear on close or reset', () => {
+  const chat = reducer(defaultLayout(), {type: 'minimum', tile: 'chat', size: {width: 510, height: 320}});
+  const duplicate = reducer(chat, {type: 'open', tile: 'chat#2'});
+  assert.equal(minimumExtent(duplicate.root, 'row', duplicate.minimums, 4), 104);
+  const resized = reducer(duplicate, {type: 'minimum', tile: 'chat#2', size: {width: 400, height: 0}});
+  assert.deepEqual(parseLayout(resized), resized);
+  assert.deepEqual(decodeLayout(resized), resized);
+  assert.equal(minimumExtent(resized.root, 'row', resized.minimums, 4), 454);
+  assert.equal(minimumExtent(resized.root, 'column', resized.minimums, 4), 50);
+  const closed = reducer(resized, {type: 'close', tile: 'chat#2'});
+  assert.deepEqual(closed.minimums, chat.minimums);
+  assert.equal(minimumExtent(closed.root, 'column', closed.minimums, 4), 320);
+  assert.equal(reducer(closed, {type: 'minimum', tile: 'chat', size: {width: 0, height: 0}}).minimums, undefined);
+  assert.equal(parseLayout({...chat, minimums: {chat: {width: -1, height: 0}}}), null);
+  assert.equal(reducer({...chat, locked: true}, {type: 'minimum', tile: 'chat', size: {width: 120, height: 0}}).minimums, chat.minimums);
 });

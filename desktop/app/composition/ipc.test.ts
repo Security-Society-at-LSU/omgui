@@ -62,7 +62,7 @@ test('rejects unexpected IPC arguments, including a renderer-supplied project or
 });
 
 const layout = {
-  root: { type: 'pane', id: 'session', tabs: ['chat', 'composer'], active: 'chat' },
+  root: { type: 'pane', id: 'session', tabs: ['chat', 'session'], active: 'chat' },
   focus: 'session',
   locked: false,
   maximized: null,
@@ -74,7 +74,8 @@ test('saves a valid layout but rejects malformed or unbounded layout IPC payload
     null,
     JSON.stringify(layout),
     { ...layout, focus: 'missing' },
-    { ...layout, root: { ...layout.root, active: 'decisions' } },
+    { ...layout, root: { ...layout.root, active: 'files' } },
+    { ...layout, root: { ...layout.root, tabs: ['chat', 'composer'] } },
     { ...layout, root: { ...layout.root, tabs: ['chat', 'chat'] } },
     { ...layout, root: { ...layout.root, id: 'x'.repeat(MAX_LAYOUT_BYTES) } },
     { ...layout, path: '/tmp/other-config' },
@@ -113,6 +114,7 @@ test('opens only a granted tile window and consumes that grant once', () => {
   assert.equal(policy.take({ ...blankPopup, frameName }, 2), null);
   const expired = policy.authorize('chat', 'too-old', 3);
   assert.equal(policy.take({ ...blankPopup, frameName: expired }, 10_000), null);
+  assert.throws(() => bridgeRequests.authorizeTileWindow.parse(['composer']), /Invalid desktop tile/);
   assert.throws(() => bridgeRequests.authorizeTileWindow.parse(['../sidebar']), /Invalid desktop tile/);
 });
 

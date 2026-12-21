@@ -181,6 +181,7 @@ async function exerciseSidebar(window) {
   await expectPage(contents, `the ${sidebarFirst} chat selected`, activeSession, sidebarFirst);
 
   await clickButton(contents, 'Add tile', {pane: 'chat'});
+  await clickButton(contents, 'View', 'menu');
   await clickButton(contents, 'Files', 'menu');
   await expectPage(contents, 'the Files tile for the selected local project', ({menu, tabFor, visible}) =>
     !menu && tabFor('files')?.getAttribute('aria-selected') === 'true' &&

@@ -1,6 +1,5 @@
 import {client} from './client';
-import type {NotesPanelProps} from './api';
-import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject} from 'react';
 import {createPortal} from 'react-dom';
 import {Button} from '@astryxdesign/core/Button';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
@@ -42,7 +41,11 @@ function NotesError({children}: {children: string}) {
   </VStack>;
 }
 
-export function NotesPanel({project, onClose, closeRequest}: NotesPanelProps) {
+type CloseRequest = RefObject<((id: number) => void) | null>;
+
+function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
+  const [visited, setVisited] = useState(false);
+  const picking = useRef(false);
   const [selected, setSelected] = useState<string | null>(null);
   const [projects, setProjects] = useState<string[]>([]);
   const [listError, setListError] = useState<string>();
@@ -67,13 +70,25 @@ export function NotesPanel({project, onClose, closeRequest}: NotesPanelProps) {
   const [loadAttempt, setLoadAttempt] = useState(0);
 
   const dirty = hasChanges(editor);
-  const requested = selected ?? project;
+  const requested = visited ? selected ?? project : null;
   const target = editor && (dirty || editor.pending) ? editor.project : requested;
   const note = editor?.project === target ? editor : null;
   const locked = dirty || !!note?.pending || closing;
   const unavailable = loadError?.project === target ? loadError.text : undefined;
 
+  const selectProject = useCallback((value: string) => {
+    if (picking.current || closeId.current !== null || operation.current || hasChanges(currentEditor.current)) return;
+    setChooseError(undefined);
+    setSelected(value === followActive ? null : value);
+  }, []);
+
+  const visit = useCallback((requestedProject?: string | null) => {
+    setVisited(true);
+    if (requestedProject) selectProject(requestedProject);
+  }, [selectProject]);
+
   useEffect(() => {
+    if (!visited) return;
     let cancelled = false;
     setListError(undefined);
     void client().listNoteProjects().then(found => {
@@ -82,7 +97,7 @@ export function NotesPanel({project, onClose, closeRequest}: NotesPanelProps) {
       if (!cancelled) setListError(`Could not list projects. ${message(error)}`);
     });
     return () => { cancelled = true; };
-  }, [listAttempt]);
+  }, [visited, listAttempt]);
 
   useEffect(() => {
     let cancelled = false;
@@ -108,6 +123,8 @@ export function NotesPanel({project, onClose, closeRequest}: NotesPanelProps) {
   }, [project, projects, selected]);
 
   async function choose() {
+    if (picking.current || closeId.current !== null || operation.current || hasChanges(currentEditor.current)) return;
+    picking.current = true;
     setChoosing(true);
     setChooseError(undefined);
     try {
@@ -119,20 +136,21 @@ export function NotesPanel({project, onClose, closeRequest}: NotesPanelProps) {
     } catch (error) {
       setChooseError(`Could not open the project folder. ${message(error)}`);
     } finally {
+      picking.current = false;
       setChoosing(false);
     }
   }
 
   function edit(values: Partial<Pick<Editor, 'text' | 'shared'>>) {
     const current = currentEditor.current;
-    if (current && current.project === target && !operation.current && closeId.current === null && !choosing) {
+    if (current && current.project === target && !operation.current && closeId.current === null && !picking.current) {
       writeEditor({...current, ...values});
     }
   }
 
   function finish(action: 'save' | 'reload', duringClose = false): Promise<boolean> | undefined {
     const current = currentEditor.current;
-    if (!current || operation.current || choosing || (!duringClose && closeId.current !== null) ||
+    if (!current || current.project !== target || operation.current || picking.current || (!duringClose && closeId.current !== null) ||
         (!hasChanges(current) && (action === 'save' || !current.error))) return;
     const working = {...current, pending: action, error: undefined};
     writeEditor(working);
@@ -157,7 +175,7 @@ export function NotesPanel({project, onClose, closeRequest}: NotesPanelProps) {
     return run;
   }
 
-  async function answerClose(answer: NotesCloseAnswer) {
+  const answerClose = useCallback(async (answer: NotesCloseAnswer) => {
     const id = closeId.current;
     if (id === null || resolving.current) return;
     resolving.current = true;
@@ -180,10 +198,10 @@ export function NotesPanel({project, onClose, closeRequest}: NotesPanelProps) {
         setAnswering(false);
       }
     }
-  }
+  }, []);
 
   useLayoutEffect(() => {
-    if (!closeRequest) return;
+    if (!visited || !closeRequest) return;
     closeRequest.current = async id => {
       closeId.current = id;
       setClosing(true);
@@ -196,7 +214,7 @@ export function NotesPanel({project, onClose, closeRequest}: NotesPanelProps) {
       await answerClose('prompt');
     };
     return () => { closeRequest.current = null; };
-  });
+  }, [visited, closeRequest, answerClose]);
 
   const status = note?.pending === 'save' ? 'Saving notes…'
     : note?.pending === 'reload' ? 'Reloading notes…'
@@ -228,14 +246,48 @@ export function NotesPanel({project, onClose, closeRequest}: NotesPanelProps) {
       </VStack>
     </Dialog>, document.body);
 
+  return {
+    visit, selected, selectProject, options, locked, choosing, choose, chooseError,
+    listError, setListAttempt, target, unavailable, setLoadAttempt, note, dirty, closing,
+    edit, finish, status, closeDialog,
+  };
+}
+
+const NotesContext = createContext<ReturnType<typeof useProjectNotes> | null>(null);
+
+export function NotesProvider({project, closeRequest, children}: {
+  project: string | null; closeRequest?: CloseRequest; children: ReactNode;
+}) {
+  const workspace = useProjectNotes(project, closeRequest);
+  return <NotesContext.Provider value={workspace}>
+    {children}
+    {workspace.closeDialog}
+  </NotesContext.Provider>;
+}
+
+export function NotesPanel({project, onClose, closeRequest}: {
+  project?: string | null; onClose?: () => void; closeRequest?: CloseRequest;
+}) {
+  const workspace = useContext(NotesContext);
+  const visit = workspace?.visit;
+  useLayoutEffect(() => { visit?.(project); }, [visit, project]);
+  if (!workspace) return <NotesProvider project={project ?? null} closeRequest={closeRequest}>
+    <NotesPanel onClose={onClose} />
+  </NotesProvider>;
+
+  const {
+    selected, selectProject, options, locked, choosing, choose, chooseError,
+    listError, setListAttempt, target, unavailable, setLoadAttempt, note, dirty, closing, edit, finish, status,
+  } = workspace;
   return (
-    <><VStack as="section" aria-label="Project notes" width="100%" minHeight={0} isScrollable padding={3} gap={3}
+    <VStack as="section" aria-label="Project notes" width="100%" minHeight={0} isScrollable padding={3} gap={3}
       style={{minWidth: 0, overflowWrap: 'anywhere'}}>
+      {project && project !== target && <VStack gap={1} hAlign="start">
+        <Text type="supporting">All Notes views share one project. {locked && 'Finish editing the current note before switching.'}</Text>
+        <Button label={`Open notes for ${project}`} size="sm" isDisabled={locked || choosing} onClick={() => workspace.visit(project)} />
+      </VStack>}
       <Selector label="Project" value={selected ?? followActive} options={options} width="100%" size="sm"
-        isDisabled={locked || choosing || options.length === 1} hasSearch={options.length > 8} onChange={value => {
-          setChooseError(undefined);
-          setSelected(value === followActive ? null : value);
-        }} />
+        isDisabled={locked || choosing || options.length === 1} hasSearch={options.length > 8} onChange={selectProject} />
       <HStack gap={2} wrap="wrap">
         {client().host === 'desktop' && <Button label="Choose project folder…" size="sm" isDisabled={locked} isLoading={choosing} onClick={() => void choose()} />}
         {listError && <Button label="Retry listing projects" size="sm" variant="ghost" onClick={() => setListAttempt(n => n + 1)} />}
@@ -272,6 +324,6 @@ export function NotesPanel({project, onClose, closeRequest}: NotesPanelProps) {
       {onClose && <HStack hAlign="end">
         <Button label="Close" isDisabled={locked || choosing} onClick={onClose} />
       </HStack>}
-    </VStack>{closeDialog}</>
+    </VStack>
   );
 }

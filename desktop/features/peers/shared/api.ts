@@ -122,4 +122,4 @@ const peerActions = [
   'peersCopyTailscaleLogin', 'peersSaveFolderFile', 'peersSendRemotePrompt', 'peersAnswerRemoteDecision',
 ] as const;
 
-export const peerGestures = {peers: peerActions, 'screen.peers': peerActions} as const;
+export const peerGestures = {peers: peerActions} as const;

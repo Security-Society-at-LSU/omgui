@@ -1,15 +1,17 @@
 use super::tokens::{ChatSpec, IconSpec, MotionSpec, Paint, StyleKey, StyleSpec, StyleStates, TokenSet, WindowSpec};
 use super::{AlphaRole, ColorRole as C, RadiusRole, StyleState, TextRole, Variant, astryx};
 use super::DEFAULT_FONT as DEFAULT;
-use crate::model::{Font, font::Weight};
+use crate::model::{Color, Font, font::Weight};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 fn set(variant: Variant) -> TokenSet {
-    let (name, colors) = match variant {
+    let (name, mut colors) = match variant {
         Variant::Dark => ("Astryx Neutral Dark", astryx::DARK),
         Variant::Light => ("Astryx Neutral Light", astryx::LIGHT),
     };
+    colors[C::Line as usize] = Color::TRANSPARENT;
+    colors[C::ControlBorder as usize] = Color::TRANSPARENT;
     TokenSet {
         name: name.into(),
         variant,
@@ -78,11 +80,11 @@ fn styles() -> HashMap<StyleKey, StyleStates> {
     new_session[Focused as usize] = border(C::Focus);
     let field = states(&[
         (Base, spec(Some(Role(C::Ground)), Some(C::Text), Some(Role(C::ControlBorder)), Some(Row))),
-        (Hover, border(C::Text3)),
+        (Hover, spec(Some(Role(C::Pressed)), None, None, None)),
         (Focused, border(C::Focus)),
         (Disabled, spec(Some(Role(C::Raised)), Some(C::DisabledText), Some(Role(C::Line)), None)),
     ]);
-    let mut popup = plain(Some(C::Card), Some(C::Text), Some(Role(C::LineStrong)), Some(Card));
+    let mut popup = plain(Some(C::Card), Some(C::Text), Some(Role(C::Line)), Some(Card));
     if let Some(base) = &mut popup[Base as usize] {
         base.shadow = Some(Role(C::Shadow));
         base.shadow_y = Some(4.0);
@@ -92,7 +94,11 @@ fn styles() -> HashMap<StyleKey, StyleStates> {
         ("button", "primary", filled(C::Accent, C::OnAccent, Row)),
         ("button", "accent", filled(C::Accent, C::OnAccent, Row)),
         ("button", "danger", filled(C::DangerFill, C::OnDangerFill, Row)),
-        ("button", "secondary", states(&[(Base, spec(None, Some(C::Text), Some(Role(C::ControlBorder)), Some(Row))), (Hover, hover), (Pressed, pressed), (Disabled, disabled)])),
+        ("button", "secondary", states(&[
+            (Base, spec(Some(Role(C::Pressed)), Some(C::Text), Some(Role(C::ControlBorder)), Some(Row))),
+            (Hover, spec(Some(Role(C::Selected)), None, None, None)),
+            (Pressed, pressed), (Disabled, disabled),
+        ])),
         ("button", "ghost", states(&[(Base, spec(None, Some(C::Text2), None, Some(Row))), (Hover, hover), (Disabled, disabled)])),
         ("button", "row", states(&[(Base, spec(None, Some(C::Text), None, Some(Row))), (Hover, hover), (Pressed, pressed), (Selected, selected), (Disabled, disabled)])),
         ("button", "activity", states(&[])),
@@ -110,8 +116,8 @@ fn styles() -> HashMap<StyleKey, StyleStates> {
         ("container", "composer", plain(Some(C::Raised), Some(C::Text), None, Some(Composer))),
         ("container", "warning", plain(Some(C::WarnFill), Some(C::OnWarnFill), None, Some(Row))),
         ("container", "popup", popup),
-        ("container", "tooltip", plain(Some(C::Raised), Some(C::Text), Some(Role(C::LineStrong)), Some(Chip))),
-        ("container", "well", plain(Some(C::Ground), Some(C::Text), Some(Role(C::LineStrong)), Some(Chip))),
+        ("container", "tooltip", plain(Some(C::Raised), Some(C::Text), Some(Role(C::Line)), Some(Chip))),
+        ("container", "well", plain(Some(C::Ground), Some(C::Text), Some(Role(C::Line)), Some(Chip))),
         ("container", "error", plain(Some(C::DangerFill), Some(C::OnDangerFill), None, Some(Row))),
         ("container", "badge", plain(None, Some(C::Text3), None, None)),
         ("container", "scrim", plain(Some(C::Scrim), None, None, None)),
@@ -124,7 +130,7 @@ fn styles() -> HashMap<StyleKey, StyleStates> {
             "check",
             "box",
             states(&[
-                (Base, spec(None, Some(C::OnAccent), Some(Role(C::ControlBorder)), Some(Chip))),
+                (Base, spec(Some(Role(C::Selected)), Some(C::OnAccent), Some(Role(C::ControlBorder)), Some(Chip))),
                 (Hover, border(C::Focus)),
                 (Selected, spec(Some(Role(C::Accent)), None, Some(Role(C::Accent)), None)),
             ]),
@@ -133,7 +139,7 @@ fn styles() -> HashMap<StyleKey, StyleStates> {
         ("slider", "handle", states(&[(Base, spec(Some(Role(C::EffortHandle)), None, None, None)), (Hover, border(C::Focus))])),
         ("progress", "track", only_bg(Role(C::LineStrong), Pill)),
         ("progress", "fill", only_bg(Role(C::Text2), Pill)),
-        ("scrollbar", "scroller", states(&[(Base, spec(Some(Role(C::ControlBorder)), None, None, Some(Pill))), (Hover, spec(Some(Role(C::Text3)), None, None, None))])),
+        ("scrollbar", "scroller", states(&[(Base, spec(Some(Role(C::LineStrong)), None, None, Some(Pill))), (Hover, spec(Some(Role(C::Text3)), None, None, None))])),
         ("scrollbar", "rail", states(&[])),
         ("meter", "track", only_bg(Role(C::LineStrong), Dot)),
         ("meter", "fill", only_bg(Role(C::Accent), Dot)),

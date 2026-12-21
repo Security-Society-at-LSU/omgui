@@ -57,7 +57,7 @@ export const KEYMAP = [
   shortcut('workspace', 'input.focus', 'Focus the input', 'l', ['primary']),
   shortcut('layout', 'palette.toggle', 'Command palette', 'k', ['primary'], false),
   shortcut('layout', 'panel.catalog', 'Open tile catalog', 'p', ['primary', 'shift'], false),
-  shortcut('layout', 'panel.agents', 'Open Live Agents', 'a', ['alt']),
+  shortcut('layout', 'panel.agents', 'Open Agents', 'a', ['alt']),
   shortcut('layout', 'layout.lock.toggle', 'Lock or unlock tile layout', 'l', ['primary', 'shift']),
   shortcut('layout', 'sidebar.toggle', 'Hide or show sidebar', 'b', ['primary']),
   ...paneShortcuts,
@@ -73,6 +73,7 @@ export type WorkspaceShortcutId = Extract<ShortcutEntry, {scope: 'workspace'}>['
 export type LayoutShortcutId = Extract<ShortcutEntry, {scope: 'layout'}>['id'];
 
 export interface ShortcutDialog {
+  closest?(selector: string): unknown;
   getClientRects?(): {readonly length: number};
   matches?(selector: string): boolean;
   readonly parentElement?: ShortcutTarget | null;
@@ -173,11 +174,15 @@ function asShortcutTarget(target: ShortcutEvent['target']): ShortcutTarget | nul
   return target && typeof target === 'object' ? (target as ShortcutTarget) : null;
 }
 
+function blocksDocument(node: ShortcutDialog): boolean {
+  return !node.closest?.('dialog[open][data-tile-dialog]') && (node.getClientRects?.().length ?? 1) > 0;
+}
+
 function openDialogIn(doc: ShortcutDocument, ignoredDialog: ShortcutDialog | null | undefined, palette: boolean): boolean {
   const popovers = doc.querySelectorAll?.(openPopoverSelector);
   if (popovers?.length) {
     for (let i = 0; i < popovers.length; i++) {
-      if ((!palette || popovers[i] !== ignoredDialog) && (popovers[i]!.getClientRects?.().length ?? 1) > 0) return true;
+      if ((!palette || popovers[i] !== ignoredDialog) && blocksDocument(popovers[i]!)) return true;
     }
   } else if (doc.querySelector?.(openPopoverSelector)) {
     return true;
@@ -186,7 +191,7 @@ function openDialogIn(doc: ShortcutDocument, ignoredDialog: ShortcutDialog | nul
   if (!dialogs) return false;
   for (let i = 0; i < dialogs.length; i++) {
     const node = dialogs[i]!;
-    if (node !== ignoredDialog && (node.getClientRects?.().length ?? 1) > 0) return true;
+    if (node !== ignoredDialog && blocksDocument(node)) return true;
   }
   return false;
 }

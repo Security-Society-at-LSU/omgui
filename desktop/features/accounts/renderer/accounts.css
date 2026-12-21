@@ -1,6 +1,4 @@
 .accounts-panel,
-.accounts-groups,
-.accounts-group,
 .accounts-row,
 .accounts-flow,
 .accounts-credential-about {
@@ -12,13 +10,9 @@
   gap: var(--spacing-4);
 }
 
-.accounts-groups {
-  gap: var(--spacing-3);
-}
-
-.accounts-group {
-  gap: var(--spacing-3);
-  padding: var(--spacing-3);
+.accounts-panel .astryx-collapsible-trigger > .astryx-icon {
+  order: 1;
+  margin-inline: var(--spacing-2) 0;
 }
 
 .accounts-row {

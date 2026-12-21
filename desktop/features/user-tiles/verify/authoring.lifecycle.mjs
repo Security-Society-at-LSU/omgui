@@ -19,7 +19,8 @@ export async function run({window, root, electron: {BrowserWindow, dialog}}) {
     await selectSession(contents, orchard, station);
     await clickButton(contents, 'Arrange layout', {pane: 'chat'});
     await clickButton(contents, 'Split vertically', 'menu');
-    await clickButton(contents, 'Composer', 'menu');
+    await clickButton(contents, 'View', 'menu');
+    await clickButton(contents, 'Files', 'menu');
     return exerciseUserTiles(window, BrowserWindow, consent, tileUI);
   }).finally(consent.restore);
 }

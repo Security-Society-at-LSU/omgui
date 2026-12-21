@@ -49,10 +49,10 @@ export function DiffPanel({session, project, mobile}: DiffPanelProps) {
     return () => { cancelled = true; };
   }, [session, project, attempt]);
 
-  return <VStack as="section" aria-label="Project diff" width="100%" minHeight={0} isScrollable padding={3} gap={3}
+  return <VStack as="section" aria-label="Project diff" className="files-diff" width="100%" minHeight={0} isScrollable padding={3} gap={3}
     style={{minWidth: 0, overflowWrap: 'anywhere'}}>
-    <HStack gap={2} wrap="wrap">
-      <Text color="secondary">{project}</Text>
+    <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap">
+      <Text color="secondary" maxLines={1} style={{minWidth: 0, flex: '1 1 6rem'}}>{project}</Text>
       <Button label="Refresh diff" size="sm" variant="ghost" isDisabled={!result} onClick={() => setAttempt(n => n + 1)} />
     </HStack>
     {!result ? <Text as="p" color="secondary" role="status">Loading diff…</Text>
@@ -78,7 +78,7 @@ export function DiffPanel({session, project, mobile}: DiffPanelProps) {
                   </Text>
                 </li>) : result.untracked.map(path => <li key={path}><Text>{path}</Text></li>)}
               </ul>)}
-            {group?.patch && <CodeBlock code={group.patch} isDiff className="project-patch" />}
+            {group?.patch && <CodeBlock code={group.patch} isDiff isWrapped width="100%" hasLanguageLabel={false} className="project-patch" />}
           </VStack>;
         })}
       </VStack>}

@@ -26,6 +26,8 @@ type PreparedButtonAnalysis =
 
 export interface RendererActionHost {
   openTile(tile: Tile): void;
+  openWorkspace(field: 'profiles' | 'appearance' | 'buttons'): void;
+  openDiff(): void;
   closeTile(tile: Tile): void;
   focusTile(tile: Tile): void;
   closeActiveTile(): void;
@@ -36,7 +38,7 @@ export interface RendererActionHost {
   focusSidebarSearch(): void;
   toggleSessionPin(): Promise<SessionActionResult>;
   showKeymap(): void;
-  openPage(page: 'Configs'): void;
+  openPage(page: 'Configs' | 'Harnesses' | 'Updates' | 'Usage' | 'Projects'): void;
   insertDraft(text: string): void;
   sendPrompt(text: string): Promise<SessionActionResult>;
   selectTheme(id: string): Promise<void>;
@@ -50,17 +52,17 @@ export interface RendererActionHost {
 }
 
 const commandDestinations: Readonly<Record<string, string>> = {
-  sessions: 'the Sessions tile',
+  sessions: 'Session → History',
   composer: 'the composer controls',
   harness: 'the composer controls',
   surfaces: 'the Surfaces tile',
   peers: 'the Peers tile',
-  projects: 'the Projects tile',
+  projects: 'Projects in the sidebar',
   tools: 'Configs → Tools & MCP',
-  agents: 'the Live Agents tile',
-  workflows: 'the Live Agents tile',
+  agents: 'the Agents tile',
+  workflows: 'OMP editor → Workflows',
   sandbox: 'Settings',
-  decisions: 'Settings',
+  decisions: 'Session → Decisions',
 };
 
 function unmappableCommandReason(id: string): string {
@@ -87,7 +89,16 @@ function unmappableCommandReason(id: string): string {
 const PROFILE_BAR_TAB = /^bar\.[a-z0-9-]+$/;
 
 function mapTile(rawTile: string, method: 'openTile' | 'closeTile' | 'focusTile'): Effect | string {
-  const tile = PROFILE_BAR_TAB.test(rawTile) ? 'buttons' : resolveTileId(rawTile);
+  if (method !== 'closeTile') {
+    if (PROFILE_BAR_TAB.test(rawTile)) return host => host.openWorkspace('buttons');
+    if (rawTile === 'appearance' || rawTile === 'profiles' || rawTile === 'buttons') return host => host.openWorkspace(rawTile);
+    if (rawTile === 'diff') return host => host.openDiff();
+    if (rawTile === 'screen.projects') return host => host.openPage('Projects');
+    if (rawTile === 'usage') return host => host.openPage('Usage');
+    if (rawTile === 'harnesses') return host => host.openPage('Harnesses');
+    if (rawTile === 'screen.updates') return host => host.openPage('Updates');
+  }
+  const tile = PROFILE_BAR_TAB.test(rawTile) ? 'profiles' : resolveTileId(rawTile);
   return tile ? host => host[method](tile) : `Tile \`${rawTile}\` does not exist in Electron.`;
 }
 
@@ -116,19 +127,19 @@ function mapCommand(id: string): Effect | string {
     case 'profile.import':
     case 'profile.export':
     case 'profile.preview-chat-first':
-      return `Command \`${id}\` opens a profile flow; use the Profiles tile in Electron.`;
+      return `Command \`${id}\` is available in Workspace manager.`;
     case 'tile.close': return host => host.closeActiveTile();
     case 'tile.maximize': return host => host.maximizeActivePane();
     case 'layout.reset': return host => host.resetLayout();
     case 'panel.agents': return host => host.openTile('agents');
-    case 'appearance.open': return host => host.openTile('appearance');
-    case 'profiles.open': return host => host.openTile('profiles');
+    case 'appearance.open': return host => host.openWorkspace('appearance');
+    case 'profiles.open': return host => host.openWorkspace('profiles');
     case 'sidebar.peers': return host => host.openTile('peers');
     case 'models.settings':
     case 'sidebar.tools': return host => host.openPage('Configs');
     case 'updater.open':
     case 'updater.check':
-      return host => host.openTile('screen.updates');
+      return host => host.openPage('Updates');
   }
   if (id === 'layout.lock.toggle' || isPaneShortcut(id)) return host => host.runLayoutCommand(id);
   if (id.startsWith('tab.')) return mapTile(id.slice('tab.'.length), 'openTile');

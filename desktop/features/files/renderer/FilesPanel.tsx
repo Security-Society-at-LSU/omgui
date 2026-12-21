@@ -9,12 +9,11 @@ const rootPath: string[] = [];
 const unavailable = 'Project folder is unavailable.';
 const listStyle: CSSProperties = {margin: 0, listStyle: 'none'};
 const nestedListStyle: CSSProperties = {
-  ...listStyle, marginInlineStart: 'var(--spacing-2)', borderInlineStart: 'thin solid var(--color-border)',
+  ...listStyle, borderInlineStart: 'thin solid var(--color-border)',
 };
-const fillStyle: CSSProperties = {minInlineSize: 0};
-const nameButtonStyle: CSSProperties = {maxInlineSize: '100%'};
+const nameButtonStyle: CSSProperties = {minInlineSize: 0, maxInlineSize: '100%', justifyContent: 'start'};
 const previewStyle: CSSProperties = {
-  whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', overflow: 'auto', maxBlockSize: '40vh', margin: 0,
+  whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', overflow: 'auto', maxBlockSize: 'var(--file-preview-limit, 40vh)', margin: 0,
   padding: 'var(--spacing-2)', border: 'thin solid var(--color-border)', borderRadius: 'var(--radius-element)',
 };
 
@@ -32,7 +31,7 @@ function FileMessage({children, error = false}: {children: ReactNode; error?: bo
 function Folder({name, parent, ...browse}: Browse & {name: string; parent: string[]}) {
   const [path, setPath] = useState<string[]>();
   return <>
-    <Button label={name} aria-label={name} size="sm" variant="ghost" aria-expanded={!!path}
+    <Button label={name} aria-label={name} width="100%" size="sm" variant="ghost" aria-expanded={!!path}
       style={nameButtonStyle} icon={<Text aria-hidden="true" color="inherit">{path ? '▾' : '▸'}</Text>}
       onClick={() => setPath(current => current ? undefined : [...parent, name])}>
       <Text dir="auto" color="inherit" maxLines={1}>{name}</Text>
@@ -76,7 +75,7 @@ function Directory({session, project, path, onOpen}: Browse & {path: string[]}) 
 function FileRow({name, directory, parent, session, project, onOpen}: Browse & {name: string; directory: boolean; parent: string[]}) {
   return <li>{directory
     ? <Folder name={name} parent={parent} session={session} project={project} onOpen={onOpen} />
-    : <Button label={name} aria-label={name} size="sm" variant="ghost" style={nameButtonStyle}
+    : <Button label={name} aria-label={name} width="100%" size="sm" variant="ghost" style={nameButtonStyle}
       onClick={() => onOpen([...parent, name])}>
       <Text dir="auto" color="inherit" maxLines={1}>{name}</Text>
     </Button>}
@@ -110,10 +109,10 @@ export function ProjectFilePreview({session, path, project}: {session: string; p
 
 export function FilesPanel({session, project}: {session: string; project: string}) {
   const [selection, setSelection] = useState<{path: string[]; version: number}>();
-  return <VStack as="section" aria-label="Project files" width="100%" minHeight={0} isScrollable padding={3} gap={2}
-    style={fillStyle}>
-    <Text as="p" type="supporting" color="secondary" wordBreak="break-all">Files for {project}</Text>
-    <VStack isScrollable minHeight={0} style={selection ? {...fillStyle, maxBlockSize: '45%'} : fillStyle}>
+  return <VStack as="section" aria-label="Project files" className="files-browser" data-preview={!!selection}
+    width="100%" height="100%" minHeight={0} isScrollable padding={3} gap={2}>
+    <Text as="p" type="supporting" color="secondary" maxLines={1}>Files for {project}</Text>
+    <VStack isScrollable className="files-tree">
       <Directory session={session} project={project} path={rootPath}
         onOpen={path => setSelection(previous => ({path, version: (previous?.version ?? 0) + 1}))} />
     </VStack>

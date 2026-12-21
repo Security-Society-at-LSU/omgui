@@ -8,7 +8,7 @@ import {Badge} from '@astryxdesign/core/Badge';
 import {Button} from '@astryxdesign/core/Button';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {Divider} from '@astryxdesign/core/Divider';
-import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
+import {Dialog, DialogHeader} from '../../../ui/TileDialog';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Spinner} from '@astryxdesign/core/Spinner';
@@ -490,9 +490,8 @@ export const Sidebar = memo(function Sidebar({
             }} />
         </label>
         {projectMenu ?? <Button label="Manage projects" tooltip="Manage projects" size="sm" variant="ghost"
-          aria-haspopup="dialog" onClick={onOpenProjects}>
-          <Text type="supporting" weight="semibold" color="secondary">Projects</Text>
-        </Button>}
+          width="100%" className="sidebar-action" icon={<Icon icon={FolderIcon} size="sm" />}
+          aria-haspopup="dialog" onClick={onOpenProjects}>Projects</Button>}
       </VStack>
       {drag && <SessionDragPill drag={drag} onTarget={setTarget} />}
       <SessionTimes enabled={!!mobile}>

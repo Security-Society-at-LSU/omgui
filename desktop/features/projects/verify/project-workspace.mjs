@@ -38,7 +38,7 @@ export async function seedProjectWorktrees(root, env) {
 }
 
 export async function exerciseProjectWorkspace(window, dialog, consent, ui, root, restart) {
-  const {chooseByKeyboard, click, type, clickButton, clickTab, expectPage, focusButtonByKeyboard, hover, press, protocolFrames, screenshot, typeMessage, waitFor} = ui;
+  const {chooseByKeyboard, click, type, clickButton, expectPage, focusButtonByKeyboard, hover, press, protocolFrames, screenshot, typeMessage, waitFor} = ui;
   const contents = window.webContents;
   const original = join(root, 'orchard');
   const stationFolder = join(root, 'station');
@@ -95,6 +95,8 @@ export async function exerciseProjectWorkspace(window, dialog, consent, ui, root
       button(title, nav?.querySelector(`section[aria-label="${group}"]`) ?? null)?.getAttribute('aria-current') === 'true',
     untilArgs: [entry.prompt, group]});
   };
+  const fileView = (label, options) => click(contents, label + ' in Files', ({paneFor}, label) =>
+    [...paneFor('files').querySelectorAll('[role="tab"]')].find(tab => tab.innerText.trim() === label), {...options, args: [label]});
   const toolsShow = ({visible}, correct, wrong, diff = false) => {
     const panel = document.querySelector(`[aria-label="${diff ? 'Changed files' : 'Project folder'}"]`);
     return visible(panel) && panel.innerText.includes(correct) && !panel.innerText.includes(wrong);
@@ -164,15 +166,15 @@ export async function exerciseProjectWorkspace(window, dialog, consent, ui, root
       [...document.querySelectorAll('[role="menuitem"]')].find(item => item.innerText === 'Rename'),
       {until: () => !!document.querySelector('dialog[open][aria-label="Rename session"]')});
     await clickButton(contents, 'Cancel', null, {until: () => !document.querySelector('dialog[open][aria-label="Rename session"]')});
-    await clickButton(contents, 'Add tile', {pane: 'chat'});
-    await clickButton(contents, 'Split right', 'menu');
+    await clickButton(contents, 'Arrange layout', {pane: 'chat'});
+    await clickButton(contents, 'Split horizontally', 'menu');
+    await clickButton(contents, 'View', 'menu');
     await clickButton(contents, 'Files', 'menu', {until: toolsShow, untilArgs: [changed.station, changed.orchard]});
     await selectChat(orchard, alpha);
     await tools(changed.orchard, changed.station);
     await expectContext(original);
 
-    await clickButton(contents, 'Add tile', {pane: 'files'});
-    await clickButton(contents, 'Diff', 'menu', {until: toolsShow, untilArgs: [changed.orchard, changed.station, true]});
+    await fileView('Diff', {until: toolsShow, untilArgs: [changed.orchard, changed.station, true]});
     await selectChat(station, beta);
     await tools(changed.station, changed.orchard, true);
     await expectContext(stationFolder);
@@ -190,22 +192,22 @@ export async function exerciseProjectWorkspace(window, dialog, consent, ui, root
     const saved = join(root, 'station-metadata');
     await rename(metadata, saved);
     await clickButton(contents, 'Refresh diff', null, {until: ({paneFor}) =>
-      paneFor('diff')?.innerText.includes('not a Git repository')});
+      paneFor('files')?.innerText.includes('not a Git repository')});
     await rename(saved, metadata);
     const git = (...args) => execFileSync('git', args, {cwd: stationFolder,
       env: {...process.env, GIT_CONFIG_NOSYSTEM: '1'}});
     git('add', changed.station, 'loose file.txt');
     git('-c', 'user.name=Smoke', '-c', 'user.email=smoke@example.invalid', 'commit', '--quiet', '-m', 'Clean fixture');
     await clickButton(contents, 'Refresh diff', null, {until: ({paneFor}) =>
-      paneFor('diff')?.innerText.includes('Working tree is clean.')});
+      paneFor('files')?.innerText.includes('Working tree is clean.')});
 
     await selectChat(standaloneProjectSmoke, 'Recents');
     await expectContext(standalone);
     await expectPage(contents, 'Diff no longer shows the previous project for a standalone recent', ({paneFor, visible}) => {
-      const diff = paneFor('diff');
+      const diff = paneFor('files');
       return visible(diff) && /registered|not available/i.test(diff.innerText) && !diff.querySelector('[aria-label="Changed files"]');
     });
-    await clickTab(contents, 'files', {until: ({paneFor, visible}) => {
+    await fileView('Browse', {until: ({paneFor, visible}) => {
       const files = paneFor('files');
       return visible(files) && /registered|not available/i.test(files.innerText) && !files.querySelector('[aria-label="Project folder"]');
     }});
@@ -242,12 +244,12 @@ export async function exerciseProjectWorkspace(window, dialog, consent, ui, root
     await move(alpha);
     await expectPage(contents, 'Files refuses the moved chat’s mismatched cwd', ({paneFor}) =>
       paneFor('files')?.innerText.includes('Project folder is unavailable') && !paneFor('files').querySelector('[aria-label="Project folder"]'));
-    await clickTab(contents, 'diff', {until: ({paneFor}) =>
-      paneFor('diff')?.innerText.includes('no longer matches') && !paneFor('diff').querySelector('[aria-label="Changed files"]')});
+    await fileView('Diff', {until: ({paneFor}) =>
+      paneFor('files')?.innerText.includes('no longer matches') && !paneFor('files').querySelector('[aria-label="Changed files"]')});
     await move(beta);
     await expectPage(contents, 'original clean checkout after moving back', ({paneFor}) =>
-      paneFor('diff')?.innerText.includes('Working tree is clean.'));
-    await clickTab(contents, 'files', {until: toolsShow, untilArgs: [changed.station, changed.orchard]});
+      paneFor('files')?.innerText.includes('Working tree is clean.'));
+    await fileView('Browse', {until: toolsShow, untilArgs: [changed.station, changed.orchard]});
     return;
   }
 
@@ -281,12 +283,12 @@ export async function exerciseProjectWorkspace(window, dialog, consent, ui, root
   await submit(repairedProjectSmoke);
   await expectContext(replacement);
   assert.deepEqual(await recordedStarts(), [original, stationFolder, standalone, replacement]);
-  await clickTab(contents, 'diff', {until: toolsShow, untilArgs: [changed.orchard, changed.station, true]});
-  await clickTab(contents, 'files', {until: toolsShow, untilArgs: [changed.orchard, changed.station]});
+  await fileView('Diff', {until: toolsShow, untilArgs: [changed.orchard, changed.station, true]});
+  await fileView('Browse', {until: toolsShow, untilArgs: [changed.orchard, changed.station]});
   await selectChat(orchard, alpha);
   await expectContext(original);
   await expectPage(contents, 'the old chat does not acquire the replacement Files root', ({paneFor}) =>
     !!paneFor('files')?.querySelector('[role="alert"]') && !paneFor('files')?.querySelector('[aria-label="Project folder"]'));
-  await clickTab(contents, 'diff', {until: ({paneFor}) =>
-    !!paneFor('diff')?.querySelector('[role="alert"]') && !paneFor('diff')?.querySelector('[aria-label="Changed files"]')});
+  await fileView('Diff', {until: ({paneFor}) =>
+    !!paneFor('files')?.querySelector('[role="alert"]') && !paneFor('files')?.querySelector('[aria-label="Changed files"]')});
 }

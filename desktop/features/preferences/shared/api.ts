@@ -2,8 +2,8 @@ export function splitSelectors(value: string) {
   return value.split(/[\n,]/).map(item => item.trim()).filter(Boolean);
 }
 
-export type DocumentTab = 'rules' | 'agents' | 'skills';
-type DocumentKind = DocumentTab | 'instructions';
+type DocumentKind = 'rules' | 'agents' | 'skills' | 'instructions';
+export type DocumentTab = Exclude<DocumentKind, 'instructions'> | 'projectInstructions';
 export interface DocumentKey {kind: DocumentKind; scope: 'global' | 'project'; name: string}
 export interface DocumentRow {key: DocumentKey; path: string; exists: boolean}
 export interface PreferencesDocument {text: string; revision: string | null}
@@ -85,4 +85,4 @@ export interface WindowSettingsApi {
   readonly fastRefresh?: {enabled: boolean; toggle(): Promise<void>};
 }
 
-export type ModelRolesProps = {settingsStamp?: string};
+export type ModelRolesProps = {settingsStamp?: string; inEditor?: boolean; onOpenEditor?: () => void};

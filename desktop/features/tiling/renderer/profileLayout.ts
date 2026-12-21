@@ -1,5 +1,5 @@
-import {adjacentPane, decodeLayout, findNode, MAX_RATIO, MIN_RATIO} from '../shared/layout';
-import {LEGACY_TILE_IDS, resolveTileId, type LayoutState, type Pane, type Tile, type Tree} from '../shared/api';
+import {adjacentPane, decodeLayout, findNode, isLegacyComposer, MAX_RATIO, MIN_RATIO} from '../shared/layout';
+import {resolveTileId, type LayoutState, type Pane, type Tile, type Tree} from '../shared/api';
 import {userTileFromProfile, userTileProfileWriter} from '../../user-tiles/shared/api';
 import type {ProfileHiddenStack, ProfileLayout, ProfileLayoutTile} from '../../profiles/shared/api';
 import type {LayoutSnapshot} from './model';
@@ -7,14 +7,11 @@ import type {LayoutSnapshot} from './model';
 type RecordValue = Record<string, unknown>;
 
 const PROFILE_BAR_TAB = /^bar\.[a-z0-9-]+$/;
-const PROFILE_TAB_IDS: ReadonlyMap<Tile, string> = new Map(
-  Object.entries(LEGACY_TILE_IDS).map(([legacy, tile]) => [tile, legacy] as const),
-);
 
 export function profileTabToTile(tab: string, newInstanceId: () => string = () => crypto.randomUUID()): Tile | null {
   const user = userTileFromProfile(tab, newInstanceId);
   if (user) return resolveTileId(user);
-  if (PROFILE_BAR_TAB.test(tab)) return 'buttons';
+  if (PROFILE_BAR_TAB.test(tab)) return 'profiles';
   return resolveTileId(tab);
 }
 
@@ -38,7 +35,7 @@ export function profileLayoutToElectronLayout(
     const tabs: string[] = [];
     let selected: string | undefined;
     rawTabs.forEach((raw, index) => {
-      const tile = profileTabToTile(raw, newInstanceId);
+      const tile = isLegacyComposer(raw) ? raw : profileTabToTile(raw, newInstanceId);
       if (!tile) return;
       tabs.push(tile);
       if (index === active) selected = tile;
@@ -76,7 +73,7 @@ export function profileLayoutToElectronLayout(
   });
   const focused = paneRecords.get(focus)!;
   for (const window of layout.windows) {
-    const tile = profileTabToTile(window.tab, newInstanceId);
+    const tile = isLegacyComposer(window.tab) ? window.tab : profileTabToTile(window.tab, newInstanceId);
     if (tile) focused.tabs.push(tile);
   }
   return decodeLayout({root, focus, locked: false, maximized: null, hidden});
@@ -88,7 +85,7 @@ export function electronLayoutToProfileLayout(state: LayoutState): ProfileLayout
   function tab(tile: Tile): string {
     let mapped = tabs.get(tile);
     if (mapped) return mapped;
-    mapped = userTab(tile) ?? PROFILE_TAB_IDS.get(tile) ?? tile;
+    mapped = userTab(tile) ?? tile;
     tabs.set(tile, mapped);
     return mapped;
   }

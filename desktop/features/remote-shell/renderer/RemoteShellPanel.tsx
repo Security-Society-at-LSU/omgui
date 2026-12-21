@@ -2,7 +2,6 @@ import {client} from './client';
 import {useSlots} from './slots';
 import {useEffect, useRef, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
-import {Card} from '@astryxdesign/core/Card';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Text} from '@astryxdesign/core/Text';
@@ -107,42 +106,37 @@ export function RemoteShellPanel() {
     void shells.refresh();
   }, trust ? 'Host key trusted' : 'Host key rejected');
 
-  return <VStack as="section" aria-label="Remote shell" width="100%" height="100%" minHeight={0} padding={3} gap={2}
+  return <VStack as="section" aria-label="Remote shell" width="100%" height="100%" minHeight={0} gap={2}
     isScrollable style={{minWidth: 0}}>
-    <Text as="h2">Remote shell</Text>
     <Text type="supporting" color="secondary">Shells run on configured remote hosts. Nothing here runs on this machine.</Text>
     {error && <Text role="alert" type="supporting" wordBreak="break-word" style={{color: 'var(--color-error)'}}>{error}</Text>}
     {notice && <Text role="status" type="supporting" style={{color: 'var(--color-success)'}}>{notice}</Text>}
     {!overview
       ? <Text color="secondary">Loading remote hosts…</Text>
       : <>
-        {overview.problems.length > 0 && <Card>
-          <VStack gap={1}>
-            <Text weight="semibold">Host configuration problems</Text>
-            {overview.problems.map(problem => <Text key={problem} type="supporting" color="secondary">{problem}</Text>)}
-          </VStack>
-        </Card>}
+        {overview.problems.length > 0 && <VStack gap={1} padding={2} className="terminal-notice">
+          <Text weight="semibold">Host configuration problems</Text>
+          {overview.problems.map(problem => <Text key={problem} type="supporting" color="secondary">{problem}</Text>)}
+        </VStack>}
 
-        {overview.hostKeys.map(key => <Card key={key.id}>
-          <VStack gap={2}>
-            <Text weight="semibold">{key.changed ? 'Remote host key changed' : 'New remote host key'}</Text>
-            <Text type="supporting">{key.hostname}:{key.port} · {key.keyType} · {key.fingerprint}</Text>
-            <Text type="supporting" color="secondary">
-              {key.changed
-                ? 'Trust it only if you know why the host key changed.'
-                : 'Trust this host to let the shell connect.'}
-            </Text>
-            <HStack gap={2}>
-              <Button label="Trust host key" size="sm" variant="primary" isDisabled={busy} onClick={() => answer(key, true)} />
-              <Button label="Reject" size="sm" variant="destructive" isDisabled={busy} onClick={() => answer(key, false)} />
-            </HStack>
-          </VStack>
-        </Card>)}
+        {overview.hostKeys.map(key => <VStack key={key.id} gap={2} padding={2} className="terminal-notice">
+          <Text weight="semibold">{key.changed ? 'Remote host key changed' : 'New remote host key'}</Text>
+          <Text type="supporting">{key.hostname}:{key.port} · {key.keyType} · {key.fingerprint}</Text>
+          <Text type="supporting" color="secondary">
+            {key.changed
+              ? 'Trust it only if you know why the host key changed.'
+              : 'Trust this host to let the shell connect.'}
+          </Text>
+          <HStack gap={2} wrap="wrap">
+            <Button label="Trust host key" size="sm" variant="primary" isDisabled={busy} onClick={() => answer(key, true)} />
+            <Button label="Reject" size="sm" variant="destructive" isDisabled={busy} onClick={() => answer(key, false)} />
+          </HStack>
+        </VStack>)}
 
         {overview.hosts.length === 0
           ? <Text color="secondary">No remote hosts are configured. Add them to the omp config's remote hosts, listed under Configs › Tools &amp; MCP.</Text>
-          : <HStack gap={2} wrap="wrap" vAlign="end">
-            <Selector label="Remote host" value={host || undefined} width="100%"
+          : <HStack className="terminal-action" gap={2} wrap="wrap" vAlign="end">
+            <Selector label="Remote host" size="sm" value={host || undefined} width="100%"
               options={overview.hosts.map(name => ({label: name, value: name}))}
               onChange={value => setHost(value ?? '')} hasSearch={overview.hosts.length > 8} />
             <Button label={busy ? 'Opening…' : 'Open shell'} size="sm" variant="primary" isDisabled={busy || !host} onClick={() => void open()} />
@@ -181,8 +175,8 @@ export function RemoteShellPanel() {
           {state?.truncated && <Text type="supporting" color="secondary">Older remote output was omitted.</Text>}
           <TerminalView text={state?.output ?? ''} label="Remote shell output" />
           <form onSubmit={event => { event.preventDefault(); void submit(); }}>
-            <VStack gap={2} align="start">
-              <TextArea label="Command" controlClassName="terminal-command reserves-keyboard" width="100%" rows={1} value={command?.text ?? ''}
+            <HStack className="terminal-action" gap={2} vAlign="end" wrap="wrap">
+              <TextArea label="Command" size="sm" isLabelHidden placeholder="Command" controlClassName="terminal-command reserves-keyboard" width="100%" rows={1} value={command?.text ?? ''}
                 enterKeyHint="go" hasAutoCorrect={false} hasSpellCheck={false} autoCapitalize="none"
                 isDisabled={!running || busy} onChange={text => {
                   setCommands(current => ({...current, [shellId]: {text}}));
@@ -190,7 +184,7 @@ export function RemoteShellPanel() {
                 }} />
               <Button type="submit" label="Run command" size="sm" isDisabled={!running || busy || !command?.text.trim()}
                 isLoading={busy} />
-            </VStack>
+            </HStack>
           </form>
         </VStack>}
       </>}

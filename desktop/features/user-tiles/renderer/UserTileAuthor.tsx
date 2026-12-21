@@ -2,7 +2,7 @@ import {client} from './client';
 import {preview} from './workerHost';
 import {useSlots} from './slots';
 import {Button} from '@astryxdesign/core/Button';
-import {Dialog} from '@astryxdesign/core/Dialog';
+import {Dialog} from '../../../ui/TileDialog';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {useState, type FormEvent} from 'react';

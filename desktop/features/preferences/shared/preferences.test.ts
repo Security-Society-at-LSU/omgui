@@ -8,6 +8,10 @@ const rule = {kind: 'rules', scope: 'project', name: 'review.md'};
 
 test('configuration IPC uses a host-issued project grant and scoped file IDs, not filesystem paths', () => {
   assert.throws(() => requests.preferencesDocuments.parse(['/home/user/project', 'rules']), /project selection/);
+  assert.deepEqual(requests.preferencesDocuments.parse([project, 'projectInstructions']), [project, 'projectInstructions']);
+  assert.throws(() => requests.preferencesReadDocument.parse([project, {...rule, kind: 'projectInstructions'}]));
+  assert.throws(() => requests.preferencesEditRule.parse([project,
+    {key: {...rule, kind: 'projectInstructions'}, revision: null, text: 'Draft'}]));
   for (const name of ['../private.md', '/private.md', '..\\private.md', 'C:private.md', 'NUL.md', 'x.md\0']) {
     assert.throws(() => requests.preferencesReadDocument.parse([project, {...rule, name}]), /document name/);
   }

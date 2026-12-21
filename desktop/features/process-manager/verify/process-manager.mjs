@@ -28,6 +28,7 @@ export async function exerciseProcessManager(contents, ipcMain, {clickButton, ex
   }
 
   await clickButton(contents, 'Add tile', {pane: 'chat'});
+  await clickButton(contents, 'Manage', 'menu');
   await clickButton(contents, 'Process Manager', 'menu');
   await clickButton(contents, 'Maximize pane', {pane: 'process-manager'});
   await expectPage(contents, 'a native Process Manager snapshot', ({paneRect, visible}, windows) => {

@@ -6,7 +6,13 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 
 const project = 'Orchard Study';
-const activity = 'session-activity';
+const activity = 'session';
+
+function selectSessionView(contents, click, view) {
+  return click(contents, `the ${view} view in Session`, (_, view) =>
+    document.querySelector(`.session-tile [role="tab"][data-value="${view}"]`), {args: [view]});
+}
+
 const title = 'Review the orchard stations';
 const followUp = 'Check the plot ledger and both stations';
 const reply = 'The orchard station review is ready for sign-off.';
@@ -170,7 +176,7 @@ function observe(page, action, id, value) {
   const panel = document.querySelector('[data-session-activity]');
   const viewport = panel?.querySelector('[data-activity-timeline]');
   const row = viewport?.querySelector(`[data-activity-row="${id}"]`);
-  if (action === 'closed') return !page.tabFor('session-activity') && !page.visible(panel);
+  if (action === 'closed') return !page.tabFor('session') && !page.visible(panel);
   if (action === 'hidden') return !page.visible(panel);
   if (!page.visible(panel)) return false;
   if (action === 'point') return page.point(row);
@@ -214,13 +220,20 @@ function paintedActivity(_page, id, used, window, title) {
 }
 
 export async function exerciseSessionActivity(window, native, data, ui, requests, reopened) {
-  const {chooseByKeyboard, click, clickButton, clickTab, evaluate, expectPage, press, screenshot, waitFor} = ui;
+  const {chooseByKeyboard, click, clickButton, clickTab, evaluate, expectPage, press, rightClick, screenshot, waitFor, wheel} = ui;
   const contents = window.webContents;
   window.setContentSize(1440, 960);
   const timeline = async (id, revision = null) => JSON.parse(await native.sessionTimeline(data, id, revision));
   const openActivity = async pane => {
-    await clickButton(contents, 'Add tile', {pane});
-    await clickButton(contents, 'Session Activity', 'menu');
+    await expectPage(contents, 'the restored workspace', ({tabFor, visible}) => visible(tabFor('chat')));
+    if (await evaluate(contents, ({tabFor}) => Boolean(tabFor('session')))) {
+      await clickTab(contents, activity);
+    } else {
+      await clickButton(contents, 'Add tile', {pane});
+      await clickButton(contents, 'View', 'menu');
+      await clickButton(contents, 'Session', 'menu');
+    }
+    await selectSessionView(contents, click, 'activity');
   };
   const expandProject = async () => {
     const expanded = await expectPage(contents, `the ${project} project`, ({button, nav}, name) =>
@@ -274,6 +287,7 @@ export async function exerciseSessionActivity(window, native, data, ui, requests
     assert.deepEqual(actual.rows, saved.rows, 'Canonical IDs, links, statuses and metrics must survive an Electron restart');
     await selectSession(title);
     await clickTab(contents, activity);
+    await selectSessionView(contents, click, 'activity');
     const compact = actual.rows.find(row => row.kind === 'compaction');
     await selectRow(compact);
     await snapshot('reopened');
@@ -321,6 +335,20 @@ export async function exerciseSessionActivity(window, native, data, ui, requests
   assert.equal(JSON.parse(await native.listSessions(data)).find(row => row.id === id)?.title, title);
 
   await selectSession(title);
+  await clickButton(contents, 'Add tile', {pane: 'chat'});
+  await clickButton(contents, 'Manage', 'menu');
+  await clickButton(contents, 'Agents', 'menu');
+  await expectPage(contents, 'agent filters in the populated session', ({paneFor, visible}) => {
+    const tile = paneFor('agents');
+    const tabs = [...(tile?.querySelectorAll('[aria-label="Agent presence"] [role="tab"]') ?? [])];
+    return tabs.length === 3 && tabs.every(tab => visible(tab) && tab.clientWidth > 50) &&
+      !tile.innerText.includes('No session selected') && !tile.innerText.includes('Loading live agents');
+  });
+  await screenshot(contents, 'agent-tabs');
+  await click(contents, 'Idle agents', ({paneFor}) => paneFor('agents').querySelector('[data-value="idle"]'), {
+    until: ({paneFor}) => paneFor('agents').querySelector('[data-value="idle"]')?.getAttribute('aria-selected') === 'true',
+  });
+  await clickButton(contents, 'Close Agents', {pane: 'agents'});
   await openActivity('chat');
   await expectRow(turn);
   await expectPage(contents, 'overlapping measured intervals and no fabricated span for untimed or open work',
@@ -331,6 +359,37 @@ export async function exerciseSessionActivity(window, native, data, ui, requests
       return !mark(model) && mark(task)?.dataset.mark === 'start' && a && b && a.left < b.left &&
         b.left < a.right && a.right < b.right;
     }, assistant.id, parent.id, ...live.rows.filter(row => row.turn === firstTurn.turn && row.kind === 'call').map(row => row.id));
+  const overTime = ({point}, selector) => {
+    const target = document.querySelector(selector);
+    return point(target.closest('[data-activity-row], .activity-view'), () => {
+      const {left, width, top, height} = target.getBoundingClientRect();
+      return {x: left + width / 3, y: top + height / 2};
+    });
+  };
+  await wheel(contents, 'a timeline bar', overTime, {deltaY: -100}, {args: ['[data-kind="turn"] .activity-track']});
+  await expectPage(contents, 'zoomed timeline with a pan control', ({button, visible}) =>
+    button('Reset timeline zoom')?.innerText.includes(new Intl.NumberFormat().format(1.25) + '×') && visible(document.querySelector('.activity-view [role="slider"], .activity-view input[type="range"]')));
+  await screenshot(contents, 'timeline-zoom');
+  await wheel(contents, 'the time axis', overTime, {deltaY: 100}, {args: ['.activity-axis']});
+  await expectPage(contents, 'the whole timeline', ({button}) => button('Reset timeline zoom')?.innerText.includes('1×'));
+  await clickButton(contents, 'Zoom in');
+  await clickButton(contents, 'Reset timeline zoom');
+  const turnAction = async label => {
+    await rightClick(contents, 'a turn', (_, id) => document.querySelector(`[data-activity-row="${id}"] .activity-name`), {args: [turn.id]});
+    await expectPage(contents, 'turn actions', ({visible}) => {
+      const items = [...document.querySelectorAll('[role="menuitem"]')].filter(visible);
+      return ['Fork', 'Rewind'].every(name => items.some(item => item.innerText.trim() === name));
+    });
+    await click(contents, label, ({visible}, name) => [...document.querySelectorAll('[role="menuitem"]')]
+      .find(item => visible(item) && item.innerText.trim() === name), {args: [label]});
+  };
+  await turnAction('Rewind');
+  await expectPage(contents, 'rewind confirmation', ({visible}) => visible(document.querySelector('[aria-label="Rewind session"]')));
+  await click(contents, 'cancel rewind', ({button}) => button('Cancel', document.querySelector('[aria-label="Rewind session"]')));
+  await turnAction('Session tree');
+  await expectPage(contents, 'branch controls alongside the activity timeline', ({visible}) =>
+    visible(document.querySelector('[aria-label="Session tree"]')) && visible(document.querySelector('[data-activity-timeline]')));
+  await clickButton(contents, 'Close session tree');
   await expectPage(contents, 'explicitly nested workers one level below their task call', (_, parent, jobs) => {
     const row = id => document.querySelector(`[data-activity-row="${id}"]`);
     const level = Number(row(parent)?.getAttribute('aria-level'));
@@ -380,7 +439,7 @@ export async function exerciseSessionActivity(window, native, data, ui, requests
   assert.equal(compaction.turn, undefined);
   assert.deepEqual(compaction.covers, [firstTurn.turn, turn.id]);
   assert.deepEqual(completed.rows.filter(row => jobs.some(job => job.id === row.id)).map(row => row.status).sort(), ['done', 'error']);
-  await clickTab(contents, activity);
+  await selectSessionView(contents, click, 'activity');
   await compareSessions(contents, ui, snapshot);
   await exerciseScale(contents, ui, requests, {start, send, settled, timeline, expandProject, focusTimeline});
   await selectSession(title);
@@ -441,7 +500,7 @@ function timelineTarget() {
   return document.querySelector('[data-session-activity] [data-activity-timeline]');
 }
 
-async function exerciseScale(contents, {clickButton, clickTab, evaluate, expectPage, metric, press, waitFor}, requests,
+async function exerciseScale(contents, {click, clickButton, clickTab, evaluate, expectPage, metric, press, waitFor}, requests,
   {start, send, settled, timeline, expandProject, focusTimeline}) {
   const id = await start();
   let previous = {turn: null, revision: '0'};
@@ -471,7 +530,10 @@ async function exerciseScale(contents, {clickButton, clickTab, evaluate, expectP
     })]);
     return painted;
   };
-  const loaded = await measurePaint(first.id, onDispatch => clickButton(contents, scaleTitle, 'nav', {
+  await clickTab(contents, 'chat');
+  await clickButton(contents, scaleTitle, 'nav', {until: ({button, nav, tabFor}, title) =>
+    button(title, nav)?.getAttribute('aria-current') === 'true' && tabFor('chat')?.getAttribute('aria-selected') === 'true'});
+  const loaded = await measurePaint(first.id, onDispatch => clickTab(contents, activity, {
     onDispatch, until: observe, untilArgs: ['row', first.id],
   }), scaleTitle);
   metric('initialLoad', loaded.elapsed, {unit: 'ms'});
@@ -522,12 +584,12 @@ async function exerciseScale(contents, {clickButton, clickTab, evaluate, expectP
     await delay(350);
     assert.equal(count(), before, `Activity must stop requesting the journal after ${description}`);
   };
-  await clickTab(contents, 'decisions');
+  await selectSessionView(contents, click, 'decisions');
   await expectPage(contents, 'Activity hidden behind Decisions', observe, 'hidden');
   await withoutReads(sampleCount + 1, 'hiding');
-  await clickTab(contents, activity);
+  await selectSessionView(contents, click, 'activity');
   await expectPage(contents, 'the resumed view reads the metadata it missed while hidden', observe, 'context', contextStart + sampleCount + 1, contextWindow);
-  await clickButton(contents, 'Close Session Activity', {pane: activity});
+  await clickButton(contents, 'Close Session', {pane: activity});
   await expectPage(contents, 'Activity was removed from the layout', observe, 'closed');
   await withoutReads(sampleCount + 2, 'closing');
 }

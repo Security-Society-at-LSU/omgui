@@ -76,7 +76,7 @@ async function exerciseFeedback(window) {
     until: ({composer, main, transcript}, prompt) => {
       const bubble = transcript.querySelector('.queued-bubble');
       const sent = transcript.querySelector('.user-bubble:not(.queued-bubble)');
-      return !composer.value && bubble && getComputedStyle(bubble).outlineStyle === 'dashed' &&
+      return !composer.value && bubble && getComputedStyle(bubble).backgroundImage !== 'none' &&
         sent && bubble.getBoundingClientRect().right < sent.getBoundingClientRect().right &&
         bubble.innerText.includes('Queued') && bubble.innerText.includes(prompt) &&
         /read/i.test(main.querySelector('.composer-status')?.innerText);
