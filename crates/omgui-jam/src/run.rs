@@ -464,6 +464,10 @@ impl Run {
     }
 
     pub fn pending_agent(&self, path: &str) -> Option<(&Start, Execution)> {
+        self.pending_start(path).map(|(start, execution)| (start.as_ref(), execution))
+    }
+
+    pub(crate) fn pending_start(&self, path: &str) -> Option<(&Arc<Start>, Execution)> {
         let row = self.agent_row(path)?;
         let node = &self.nodes[row];
         if node.session.is_some() || matches!(node.execution, Some(ExecutionBinding::Native { .. } | ExecutionBinding::Refused { .. })) {

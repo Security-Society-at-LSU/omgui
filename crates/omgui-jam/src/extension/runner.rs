@@ -88,36 +88,30 @@ pub fn done(app: &mut Runtime, caller: &str, args: DoneArgs) -> Result<String, S
 }
 
 pub fn start_config(app: &mut Runtime, root: &str, name: &str, args: BTreeMap<String, String>, replace: bool) -> Result<(), String> {
+    start_from(app, root, replace, None, |_, roots| {
+        let (loaded, file) = graph::load_config(name, roots, args).map_err(load_errors)?;
+        Ok((loaded, Some((name.to_owned(), file))))
+    })
+}
+
+pub(super) fn start_from(
+    app: &mut Runtime, root: &str, replace: bool, effective: Option<Effective>,
+    load: impl FnOnce(&Effective, &Roots) -> Result<(Loaded, Option<(String, PathBuf)>), String>,
+) -> Result<(), String> {
     let board = app.board(root)?;
     let previous = board.live_run();
     if let Some(entry) = previous.filter(|_| !replace) { return Err(live_error(entry)); }
-    let effective = effective_settings(app, root, &board.settings)?;
+    let effective = match effective {
+        Some(settings) => settings,
+        None => effective_settings(app, root, &board.settings)?,
+    };
     let (roots, agents) = graph_roots(app, &effective)?;
-    let (loaded, file) = graph::load_config(name, &roots, args).map_err(load_errors)?;
-    let run = prepare_run(app, loaded, effective)?;
-    install_config(app, root, previous, run, agents, name, &file)
-}
-
-pub(super) fn start_library_config(
-    app: &mut Runtime, root: &str, name: &str, path: &Path, reviewed: &str,
-    effective: Effective, verify_current: impl FnOnce(&Effective) -> Result<(), String>,
-) -> Result<(), String> {
-    let board = app.board(root)?;
-    if let Some(entry) = board.live_run() { return Err(live_error(entry)); }
-    let (roots, agents) = graph_roots(app, &effective)?;
-    let loaded = graph::load_source_at(reviewed, path, &roots, BTreeMap::new()).map_err(load_errors)?;
-    verify_current(&effective)?;
-    let run = prepare_run(app, loaded, effective)?;
-    install_config(app, root, None, run, agents, name, path)
-}
-
-fn install_config(
-    app: &mut Runtime, root: &str, previous: Option<&RunEntry>, mut run: Run, agents: Agents, name: &str, file: &Path,
-) -> Result<(), String> {
-    run.config = Some(name.into());
-    let id = run.id.clone();
+    let (loaded, config) = load(&effective, &roots)?;
+    let mut run = prepare_run(app, loaded, effective)?;
+    let (name, layout) = config.map(|(name, file)| (name, (run.id.clone(), file))).unzip();
+    run.config = name;
     install_replacement(app, root, previous, run, agents)?;
-    if let Ok(layout) = std::fs::read_to_string(graph::layout_path(file)) {
+    if let Some((id, file)) = layout && let Ok(layout) = std::fs::read_to_string(graph::layout_path(&file)) {
         app.report("Can't copy the jam layout", app.services.run_store.save_layout(root, &id, &layout));
     }
     Ok(())
@@ -467,13 +461,10 @@ pub(super) fn user_rerun(app: &mut Runtime, root: &str, id: &str) -> Result<(), 
     }
     let graph = run.loaded.graphs.get(&run.loaded.root).ok_or("The saved run has no root graph.")?;
     let source = graph::to_toml(graph);
-    let board = app.board(root)?;
-    if let Some(entry) = board.live_run() { return Err(live_error(entry)); }
-    let effective = effective_settings(app, root, &board.settings)?;
-    let (roots, agents) = graph_roots(app, &effective)?;
-    let loaded = graph::load_source_at(&source, &graph.path, &roots, run.loaded.args).map_err(load_errors)?;
-    let next = prepare_run(app, loaded, effective)?;
-    install_replacement(app, root, None, next, agents)
+    start_from(app, root, false, None, |_, roots| {
+        let loaded = graph::load_source_at(&source, &graph.path, roots, run.loaded.args).map_err(load_errors)?;
+        Ok((loaded, None))
+    })
 }
 
 fn run_entry<'a>(board: &'a Board, id: &str) -> Result<&'a RunEntry, String> {
@@ -598,6 +589,11 @@ impl Prompts {
 }
 
 impl Services {
+    fn record_launch(&self, root: &str, run: &mut Run, change: impl FnOnce(&mut Run) -> bool) -> Option<Result<(), String>> {
+        run.set_clock(now_ms());
+        change(run).then(|| self.save_run(root, run))
+    }
+
     fn save_run(&self, root: &str, run: &Run) -> Result<(), String> {
         self.run_store.save(root, run).map_err(|e| e.to_string())?;
         self.boards.index_run(root, &run.id, &run.loaded.top().name, run.status.as_str()).map_err(|e| e.to_string())
@@ -644,15 +640,15 @@ fn node_event(app: &mut Runtime, session: &str, closed: bool, step: impl FnOnce(
 
 fn retire_binding(app: &mut Runtime, session: &str) {
     if let Some(binding) = app.state.runs.sessions.get_mut(session) { binding.terminal = true; }
-    remove_ask(app, session);
+    release_capacity(app, session, |queue| queue.retain(|notice| !notice.ask));
     pings::discard(app, session);
 }
 
-fn remove_ask(app: &mut Runtime, session: &str) {
+fn release_capacity(app: &mut Runtime, session: &str, remove: impl FnOnce(&mut VecDeque<Notice>)) {
     app.report("Release capacity", app.call(HostCall::Awaiting { session: session.into(), waiting: false }));
     let notices = &mut app.state.runs.notices;
     if let Some(queue) = notices.get_mut(session) {
-        queue.retain(|notice| !notice.ask);
+        remove(queue);
         if queue.is_empty() { notices.remove(session); }
     }
 }
@@ -712,11 +708,7 @@ pub fn release(app: &mut Runtime, id: &str) -> bool {
     let text = notice.text.clone();
     let context = super::root_of(app, id).and_then(|root| pings::context(app, &root, id));
     if !app.notice(id, text, context, None, false) { return false; }
-    app.report("Release capacity", app.call(HostCall::Awaiting { session: id.into(), waiting: false }));
-    let queues = &mut app.state.runs.notices;
-    let queue = queues.get_mut(id).unwrap();
-    queue.pop_front();
-    if queue.is_empty() { queues.remove(id); }
+    release_capacity(app, id, |queue| { queue.pop_front(); });
     true
 }
 
@@ -728,7 +720,7 @@ pub(super) fn drive(app: &mut Runtime) {
 
 pub(super) fn launch_queued(app: &mut Runtime, key: &Key, path: &str, room: bool) -> Attempt {
     let Some(run) = run(app, key) else { return Attempt::Done; };
-    let Some((start, execution)) = run.pending_agent(path) else { return Attempt::Done; };
+    let Some((start, execution)) = run.pending_start(path) else { return Attempt::Done; };
     if run.status == RunStatus::Paused {
         return Attempt::Retry;
     }
@@ -737,15 +729,14 @@ pub(super) fn launch_queued(app: &mut Runtime, key: &Key, path: &str, room: bool
         Ok(args) => args,
         Err(reason) => return refuse(app, key, path, reason),
     };
+    let start = start.clone();
     if execution != Execution::Session {
-        match native::route(app, key, start, &args) {
-            Ok(native::Route::Start) => return native::launch(app, key, path, args, settings),
+        match native::route(app, key, &start, &args) {
+            Ok(native::Route::Start) => return native::launch(app, key, path, &start, args, settings),
             Ok(native::Route::Session(reason)) if execution == Execution::Auto => {
                 let run = &mut app.state.runs.active.get_mut(key).unwrap().run;
-                run.set_clock(now_ms());
-                if !run.session_fallback(path, reason) { return Attempt::Done; }
-                if let Err(error) = app.services.save_run(&key.0, run) {
-                    app.notify(format!("Can't save jam node fallback: {error}"));
+                let Some(saved) = app.services.record_launch(&key.0, run, |run| run.session_fallback(path, reason)) else { return Attempt::Done; };
+                if app.report("Can't save jam node fallback", saved).is_none() {
                     return refuse(app, key, path, "run_record_unavailable");
                 }
             }
@@ -758,21 +749,16 @@ pub(super) fn launch_queued(app: &mut Runtime, key: &Key, path: &str, room: bool
         return Attempt::Retry;
     }
     let mut args = args;
-    let (start, _) = self::run(app, key).unwrap().pending_agent(path).unwrap();
-    append_prompt(&mut args, opening_prompt(app, &key.0, "", Some(start)));
-    let label = start.label.clone();
+    append_prompt(&mut args, opening_prompt(app, &key.0, "", Some(&start)));
     let spawn = Spawn { session: key.0.clone(), by: "jam".into(), native: false,
-        board_join: Some(BoardJoin { root: key.0.clone(), label: label.clone() }), args };
+        board_join: Some(BoardJoin { root: key.0.clone(), label: start.label.clone() }), args };
     match app.call(HostCall::Spawn(spawn)) {
         Ok(result) => {
             let Some(session) = result["session"].as_str().map(str::to_owned) else { return refuse(app, key, path, "missing session"); };
-            let start = match enroll(app, key, path, &session, &label) {
-                Ok(start) => start,
-                Err(reason) => {
-                    app.closing.push(session);
-                    return refuse(app, key, path, reason);
-                }
-            };
+            if let Err(reason) = enroll(app, key, path, &session, &start) {
+                app.closing.push(session);
+                return refuse(app, key, path, reason);
+            }
             let binding = Binding {
                 key: key.clone(), path: path.into(), main: start.main.clone(), channel: start.channel.clone(), terminal: false,
             };
@@ -824,11 +810,9 @@ fn start_args(app: &Runtime, key: &Key, start: &Start) -> Result<(Value, AgentSe
     Ok((args, AgentSettings { model, effort }))
 }
 
-fn enroll<'a>(app: &'a mut Runtime<'_>, key: &Key, path: &str, session: &str, label: &str) -> Result<&'a Start, &'static str> {
-    join_as(app, &key.0, session, label).and_then(|()| {
-        let (start, _) = run(app, key).unwrap().pending_agent(path).unwrap();
-        link_member(app, key, path, &start.main, start.channel.as_deref(), session.to_owned())?;
-        Ok(start)
+fn enroll(app: &mut Runtime, key: &Key, path: &str, session: &str, start: &Start) -> Result<(), &'static str> {
+    join_as(app, &key.0, session, &start.label).and_then(|()| {
+        link_member(app, key, path, &start.main, start.channel.as_deref(), session.to_owned())
     }).map_err(|error| {
         app.notify(error);
         "board_membership_unavailable"

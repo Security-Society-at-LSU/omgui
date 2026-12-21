@@ -149,21 +149,19 @@ impl Boards {
             let (revision, board) = live.snapshot(root)?;
             return Ok(BoardSnapshot::Changed { revision, board });
         }
-        if let Some(known) = known {
-            match self.0.store.inspect(root) {
-                Ok(info) if info.last_seq == 0 => return Ok(BoardSnapshot::Missing),
-                Ok(info) if info.last_seq == known => return Ok(BoardSnapshot::Unchanged),
-                Ok(_) => {}
-                Err(error) if error.code == Errc::NotFound => return Ok(BoardSnapshot::Missing),
-                Err(error) => return Err(error),
-            }
+        match self.saved_snapshot(root, known) {
+            Err(error) if error.code == Errc::NotFound => Ok(BoardSnapshot::Missing),
+            result => result,
         }
-        let dom = match self.0.store.read(root) {
-            Ok(dom) => dom,
-            Err(error) if error.code == Errc::NotFound => return Ok(BoardSnapshot::Missing),
-            Err(error) => return Err(error),
-        };
-        if dom.root().is_none() { return Ok(BoardSnapshot::Missing); }
+    }
+
+    fn saved_snapshot(&self, root: &str, known: Option<u64>) -> Result<BoardSnapshot> {
+        if let Some(known) = known {
+            let seq = self.0.store.inspect(root)?.last_seq;
+            if seq == 0 { return Ok(BoardSnapshot::Missing); }
+            if seq == known { return Ok(BoardSnapshot::Unchanged); }
+        }
+        let dom = self.0.store.read(root)?;
         let board = Arc::new(Board::project(&dom, board_root(&dom, root)?)?);
         Ok(BoardSnapshot::Changed { revision: dom.seq(), board })
     }

@@ -50,11 +50,12 @@ pub(super) fn handle(app: &mut Runtime, root: &str, request: serde_json::Value) 
             {
                 super::create(app, root)?;
                 let effective = runner::settings_for_root(app, root)?;
-                runner::start_library_config(app, root, &name, &entry, &source, effective, |effective| {
+                runner::start_from(app, root, false, Some(effective), |effective, roots| {
+                    let loaded = graph::load_source_at(&source, &entry, roots, Default::default()).map_err(runner::load_errors)?;
                     let cwd = effective.cwd.as_deref().ok_or_else(changed)?;
                     let current = find(&project_dir(cwd, &effective.jam.project_dir)?, &name)?;
                     if current != entry || read(&current)? != source { return Err(changed()); }
-                    Ok(())
+                    Ok((loaded, Some((name, entry))))
                 })?;
                 app.close_sessions();
             }

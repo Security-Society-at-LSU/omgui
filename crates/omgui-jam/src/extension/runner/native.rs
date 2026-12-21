@@ -36,17 +36,13 @@ pub(super) fn route(app: &Runtime, key: &Key, start: &Start, args: &Value) -> Re
     }
 }
 
-pub(super) fn launch(app: &mut Runtime, key: &Key, path: &str, mut args: Value, settings: AgentSettings) -> Attempt {
+pub(super) fn launch(app: &mut Runtime, key: &Key, path: &str, start: &Start, mut args: Value, settings: AgentSettings) -> Attempt {
     let member = run(app, key).unwrap().member_id(path);
     let attempt_id = match app.unique() { Ok(id) => id, Err(e) => return refuse(app, key, path, &e) };
-    let main = match enroll(app, key, path, &member, args["title"].as_str().expect("Jam starts have a label")) {
-        Ok(start) => start.main.clone(),
-        Err(reason) => return refuse(app, key, path, reason),
-    };
+    if let Err(reason) = enroll(app, key, path, &member, start) { return refuse(app, key, path, reason); }
     let active = app.state.runs.active.get_mut(key).unwrap();
-    active.run.set_clock(super::now_ms());
-    if !active.run.native_intent(path, &key.0, &attempt_id) { return Attempt::Done; }
-    let saved = app.services.save_run(&key.0, &active.run);
+    let Some(saved) = app.services.record_launch(&key.0, &mut active.run, |run| run.native_intent(path, &key.0, &attempt_id))
+        else { return Attempt::Done; };
     if app.report("Can't save native jam worker intent", saved).is_none() {
         advance(app, key, |run| run.native_failed(path, "run_record_unavailable"));
         return Attempt::Done;
@@ -59,7 +55,7 @@ pub(super) fn launch(app: &mut Runtime, key: &Key, path: &str, mut args: Value, 
         advance(app, key, |run| run.native_failed(path, &error));
         return Attempt::Done;
     }
-    app.state.runs.native.insert(member, Binding { key: key.clone(), path: path.into(), main, attempt_id, owner_session: key.0.clone(), settings: Some(settings) });
+    app.state.runs.native.insert(member, Binding { key: key.clone(), path: path.into(), main: start.main.clone(), attempt_id, owner_session: key.0.clone(), settings: Some(settings) });
     Attempt::Launched
 }
 
@@ -106,9 +102,8 @@ pub(in crate::extension) fn worker_started(app: &mut Runtime, data: Value) -> om
         run.nodes.iter().find(|node| node.path == binding.path)
             .map(|node| (node.model.clone(), node.effort.clone())).unwrap_or_default()
     });
-    run.set_clock(super::now_ms());
-    if !run.native_started(&binding.path, attempt, worker, model, effort) { return Ok(json!(false)); }
-    let saved = app.services.save_run(&binding.key.0, run);
+    let Some(saved) = app.services.record_launch(&binding.key.0, run, |run| run.native_started(&binding.path, attempt, worker, model, effort))
+        else { return Ok(json!(false)); };
     Ok(json!(app.report("Can't save native jam worker identity", saved).is_some()))
 }
 
