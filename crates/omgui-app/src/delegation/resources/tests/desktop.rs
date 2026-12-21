@@ -35,10 +35,6 @@ async fn session(app: &Application, adapter: &ScriptedAdapter, path: &Path, id: 
     adapter.seen().configs.into_iter().find(|config| config.session_id == id).unwrap()
 }
 
-fn client(app: &Application, id: &str) -> Arc<Client> {
-    app.with_rust_resources(|slot| slot.as_ref().unwrap().clients[id].upgrade().unwrap().client.clone())
-}
-
 fn params(root: &Path) -> Value {
     json!({"rootUri":format!("file://{}", root.display()), "capabilities":{}, "initializationOptions":{}})
 }

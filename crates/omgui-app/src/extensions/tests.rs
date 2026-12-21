@@ -1,23 +1,12 @@
 use super::*;
-use omgui_bus::{Authorize, JournalOptions, Store};
 use omgui_bus_api::NodeKey;
 use omgui_core_api::{Dom, Draft};
 use omgui_ext_api::{ExtensionHandle, InProcess};
-use omgui_session::library::Library;
 use omgui_settings::app::ConfigStore;
 use serde_json::json;
 
-struct LocalOnly;
-impl Authorize for LocalOnly {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> omgui_util_api::error::Result<()> {
-        omgui_util_api::error::fail(omgui_util_api::error::Errc::PermissionDenied, "local only")
-    }
-}
-
 fn application(path: &Path) -> Application {
-    let store = Store::new(path.join("sessions"), JournalOptions::default()).unwrap();
-    let library = Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly));
-    Application::new(Arc::new(library), path.to_owned(), "fixture".into())
+    Application::open_local(path.into(), NodeKey([1; 32]), "fixture".into()).unwrap()
 }
 
 fn manifest(id: &str) -> Manifest {

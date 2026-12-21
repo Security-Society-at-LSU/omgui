@@ -1,29 +1,18 @@
 use super::*;
-use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
 use omgui_bus_api::NodeKey;
 use omgui_harness_runtime::Adapter;
 use omgui_harness_api::Capabilities;
-use omgui_core_api::{Dom, Draft};
+use omgui_core_api::Draft;
 use omgui_harness::testing::ScriptedAdapter;
 use omgui_mcp::{Manager, Options, ServerSpec, Status, allow_all, to_output, lsp::{read_frame, write_frame}};
 use std::path::Path;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt, BufReader}, net::TcpStream, time::timeout};
-use omgui_session::library::Library;
 
 #[cfg(unix)]
 mod desktop;
 
-struct Local;
-impl Authorize for Local {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> {
-        fail(Errc::PermissionDenied, "local only")
-    }
-}
-
 fn host(dir: &Path) -> (Application, ScriptedAdapter) {
-    let store = Store::new(dir.join("sessions"), JournalOptions::default()).unwrap();
-    let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(Local)));
-    let app = Application::new(library, dir.into(), "test-node".into());
+    let app = Application::open_local(dir.into(), NodeKey([1; 32]), "test-node".into()).unwrap();
     let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::mcp_servers())
         .with_delegation_access(&AccessLevel::ALL).holding();
     let target: Arc<dyn Adapter> = Arc::new(adapter.clone());
@@ -55,6 +44,10 @@ async fn connect(app: &Application, adapter: &ScriptedAdapter, manager: &Manager
     manager.add(ServerSpec::new(id, loa.transport.clone()).unwrap()).unwrap();
     let mut status = manager.watch(id).unwrap();
     tokio::time::timeout(Duration::from_secs(5), status.wait_for(|s| *s == Status::Running)).await.unwrap().unwrap();
+}
+
+fn client(app: &Application, id: &str) -> Arc<Client> {
+    app.with_rust_resources(|slot| slot.as_ref().unwrap().clients[id].upgrade().unwrap().client.clone())
 }
 
 async fn socket(route: &LspBroker) -> BufReader<TcpStream> {
@@ -121,9 +114,7 @@ async fn a_resumed_fork_owns_a_new_route_and_a_project_move_revokes_it() {
     app.resume(id, config).await.unwrap();
     let next = adapter.seen().configs[1].lsp_broker.clone().unwrap();
     assert!(first.token != next.token);
-    let client = app.with_orchestration(|runtime|
-        runtime.state.interop.resources.as_ref().unwrap().clients[id].upgrade().unwrap().client.clone()
-    );
+    let client = client(&app, id);
     client.authorize().unwrap();
     writer.commit(Draft::set(root, attr::PROJECT, "other")).unwrap();
     assert_eq!(client.authorize().unwrap_err().code, Errc::PermissionDenied);

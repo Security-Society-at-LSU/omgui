@@ -1,29 +1,21 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
-use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
 use omgui_bus_api::NodeKey;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_tools_api::CallCtx;
 use omgui_harness_api::{Answer, Capabilities, LaunchReviewFile, Prompt};
 use omgui_harness_runtime::SessionConfig;
-use omgui_core_api::{CallStatus, DecisionStatus, Dom, Draft, ElementKind, PatchSink, TurnStatus, Value, attr};
+use omgui_core_api::{CallStatus, DecisionStatus, Draft, ElementKind, PatchSink, TurnStatus, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::answer;
 use omgui_harness::testing::ScriptedAdapter;
-use omgui_session::library::Library;
-use omgui_util_api::error::{Errc, Result, fail};
+use omgui_util_api::error::Errc;
 use serde_json::{Value as Json, json};
 
 use super::*;
 
-struct Local;
-impl Authorize for Local {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> { fail(Errc::PermissionDenied, "local only") }
-}
-
 fn test_app(cwd: &Path) -> Application {
-    let store = Store::new(cwd.join("sessions"), JournalOptions::default()).unwrap();
-    let app = Application::new(Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(Local))), cwd.to_owned(), "test-node".into());
+    let app = Application::open_local(cwd.into(), NodeKey([1; 32]), "test-node".into()).unwrap();
     task_sample(&app, None, false);
     app
 }
@@ -66,14 +58,14 @@ fn task_sample(app: &Application, reading: Option<TaskBudget>, wake: bool) {
     });
 }
 
-fn delegate_call(app: &Application, request: &str, harness: &str) -> (NodeId, Json) {
+fn delegate_call(app: &Application, request: &str) -> (NodeId, Json) {
     let writer = app.library().live("parent").unwrap().writer;
     let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    let turn = writer.with_dom(|dom| super::super::sessions::turns(dom).last().map(|turn| turn.id)).unwrap_or_else(|| {
+    let turn = writer.with_dom(|dom| super::super::sessions::turns(dom).next_back().map(|turn| turn.id)).unwrap_or_else(|| {
         writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node
     });
     let call = writer.commit(Draft::insert(turn, ElementKind::Call, [(attr::TOOL, Value::from("mcp__loa__delegate")), (attr::STATUS, CallStatus::Running.into())], "")).unwrap().node;
-    let args = json!({"task": request, "request_id": request, "harness": harness, "access": "read-only", "mode": "async"});
+    let args = json!({"task": request, "request_id": request, "harness": "claude", "access": "read-only", "mode": "async"});
     writer.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], args.to_string())).unwrap();
     (call, args)
 }
@@ -102,7 +94,7 @@ async fn session_wait_ignores_sibling_text_but_observes_a_turn_waiting_under_a_r
     let (app, child) = application(dir.path(), false).await;
     app.register_adapter(Arc::new(child.holding()), &[]);
     let launch = async |name: &str| {
-        let (_, args) = delegate_call(&app, name, "claude");
+        let (_, args) = delegate_call(&app, name);
         let (id, _, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await.unwrap();
         let writer = until(|| app.library().live(&id)).await.writer;
         let turn = until(|| writer.with_dom(|dom| dom.iter().find(|n| n.is_open_turn()).map(|n| n.id))).await;
@@ -158,7 +150,8 @@ async fn discarded_branches_cannot_replace_a_live_interop_caller() {
     let config = |id: &str, mode: &str| SessionConfig {
         session_id: id.into(), cwd: dir.path().into(), approval_mode: Some(mode.into()), ..Default::default()
     };
-    let live = app.start("omp", config("source", "always-ask")).await.unwrap();
+    let original = SessionConfig { project: Some("restricted".into()), ..config("source", "always-ask") };
+    let live = app.start("omp", original).await.unwrap();
     assert!(app.compact("source", config("unused", "yolo"), None).await.unwrap().is_none());
     let error = app.fork("source", None, config("source", "yolo")).await.err().unwrap();
     assert_eq!(error.code, Errc::AlreadyExists);
@@ -166,6 +159,7 @@ async fn discarded_branches_cannot_replace_a_live_interop_caller() {
     app.with_orchestration(|runtime| {
         let callers = &runtime.state.interop.callers;
         assert!(!callers.contains_key("unused"));
+        assert_eq!(callers["source"].project.as_deref(), Some("restricted"));
         assert_eq!(callers["source"].ctx.approval_mode.as_deref(), Some("always-ask"));
     });
     app.fork("source", None, config("fork", "always-ask")).await.unwrap();
@@ -194,7 +188,7 @@ async fn pressure_delegate_queue_deduplicates_cancels_and_wakes_one_per_sample()
     let dir = tempfile::tempdir().unwrap();
     let (app, adapter) = application(dir.path(), false).await;
     sample(&app, PressureState::Hold, 10, true, false);
-    let (first_call, args) = delegate_call(&app, "first", "claude");
+    let (first_call, args) = delegate_call(&app, "first");
     let first = tool(&app, "delegate", args.clone()).await;
     assert_eq!(first["status"], "queued");
     let first_id = first["id"].as_str().unwrap();
@@ -204,11 +198,11 @@ async fn pressure_delegate_queue_deduplicates_cancels_and_wakes_one_per_sample()
     assert_eq!(tool(&app, "task_status", json!({"id": first_id})).await, first);
     assert_eq!(tool(&app, "task_wait", json!({"id": first_id, "timeout_ms": 0})).await, first);
 
-    let (_, args) = delegate_call(&app, "cancel", "claude");
+    let (_, args) = delegate_call(&app, "cancel");
     let cancelled = tool(&app, "delegate", args).await;
     let cancelled = cancelled["id"].as_str().unwrap();
     assert_eq!(tool(&app, "task_cancel", json!({"id": cancelled})).await["status"], "cancelled");
-    let (_, args) = delegate_call(&app, "last", "claude");
+    let (_, args) = delegate_call(&app, "last");
     let last = tool(&app, "delegate", args).await;
     let last_id = last["id"].as_str().unwrap();
     assert_eq!(tool(&app, "workload_status", json!({})).await["admission"]["queued"]["delegates"], 2);
@@ -255,7 +249,7 @@ async fn pressure_delegate_revalidates_cancelled_call_and_closed_parent() {
     let dir = tempfile::tempdir().unwrap();
     let (app, adapter) = application(dir.path(), false).await;
     sample(&app, PressureState::Hold, 1, true, false);
-    let (call, args) = delegate_call(&app, "cancelled call", "claude");
+    let (call, args) = delegate_call(&app, "cancelled call");
     let (_, mut updates, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await.unwrap();
     let writer = app.library().live("parent").unwrap().writer;
     writer.commit(Draft::set(call, attr::STATUS, CallStatus::Cancelled)).unwrap();
@@ -264,7 +258,7 @@ async fn pressure_delegate_revalidates_cancelled_call_and_closed_parent() {
     assert_eq!(updates.borrow_and_update()["text"], "parent_call_inactive");
 
     sample(&app, PressureState::Hold, 3, true, false);
-    let (_, args) = delegate_call(&app, "closed parent", "claude");
+    let (_, args) = delegate_call(&app, "closed parent");
     let (_, updates, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await.unwrap();
     app.close("parent", false).await.unwrap();
     sample(&app, PressureState::Normal, 4, true, true);
@@ -278,7 +272,7 @@ async fn pressure_review_stays_queued_after_approval_and_rechecks_policy() {
     let dir = tempfile::tempdir().unwrap();
     let (app, adapter) = application(dir.path(), true).await;
     sample(&app, PressureState::Watch, 1, true, false);
-    let (_, args) = delegate_call(&app, "review", "claude");
+    let (_, args) = delegate_call(&app, "review");
     let (id, updates, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await.unwrap();
     let writer = app.library().live("parent").unwrap().writer;
     let card = writer.with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval() && node.text.contains("startup.md")).unwrap().id);
@@ -299,7 +293,7 @@ async fn pressure_shadow_reports_without_delaying_delegate() {
     let dir = tempfile::tempdir().unwrap();
     let (app, adapter) = application(dir.path(), false).await;
     sample(&app, PressureState::Hold, 5, false, false);
-    let (_, args) = delegate_call(&app, "shadow", "claude");
+    let (_, args) = delegate_call(&app, "shadow");
     let delegated = tool(&app, "delegate", args).await;
     assert_ne!(delegated["status"], "queued");
     let id = delegated["id"].as_str().unwrap();
@@ -411,7 +405,7 @@ async fn task_budget_leaves_a_session_reservation_that_cannot_fit_to_the_kernel(
     let (app, _) = application(dir.path(), false).await;
     sample(&app, PressureState::Normal, 1, false, false);
     task_sample(&app, Some(TaskBudget { current: 0, limit: 100 }), false);
-    let (_, args) = delegate_call(&app, "capacity", "claude");
+    let (_, args) = delegate_call(&app, "capacity");
     let reply = tool(&app, "delegate", args).await;
     let id = reply["id"].as_str().unwrap();
     until(|| app.binding(id)).await;
@@ -425,7 +419,7 @@ async fn task_budget_reports_host_capacity_while_a_delegate_is_queued() {
     let (app, adapter) = application(dir.path(), false).await;
     sample(&app, PressureState::Normal, 1, false, false);
     task_sample(&app, Some(TaskBudget { current: 700, limit: 768 }), false);
-    let (_, args) = delegate_call(&app, "capacity", "claude");
+    let (_, args) = delegate_call(&app, "capacity");
     let queued = tool(&app, "delegate", args.clone()).await;
     let id = queued["id"].as_str().unwrap();
     assert_eq!(queued["status"], "queued");
@@ -445,7 +439,7 @@ async fn task_budget_defers_a_reviewed_launch_after_approval() {
     let dir = tempfile::tempdir().unwrap();
     let (app, adapter) = application(dir.path(), true).await;
     sample(&app, PressureState::Normal, 1, false, false);
-    let (_, args) = delegate_call(&app, "review capacity", "claude");
+    let (_, args) = delegate_call(&app, "review capacity");
     let (id, mut updates, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await.unwrap();
     let writer = app.library().live("parent").unwrap().writer;
     let card = writer.with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval() && node.text.contains("startup.md")).unwrap().id);
