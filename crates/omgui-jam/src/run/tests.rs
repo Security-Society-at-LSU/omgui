@@ -15,9 +15,15 @@ fn agent(id: &str, prompt: &str, outcomes: &[&str]) -> Node {
 
 fn strings(values: &[&str]) -> Vec<String> { values.iter().map(|value| (*value).into()).collect() }
 
-fn graph(name: &str, nodes: Vec<Node>, edges: Vec<Edge>) -> Graph {
+fn fanout(prompt: &str, outcomes: &[&str]) -> Node {
+    let mut node = agent("impl", prompt, outcomes);
+    node.for_each = Some("plan.items".into());
+    node
+}
+
+fn graph(nodes: Vec<Node>, edges: Vec<Edge>) -> Graph {
     Graph {
-        name: name.into(), description: String::new(), path: Default::default(), args: BTreeMap::new(),
+        name: "top".into(), description: String::new(), path: Default::default(), args: BTreeMap::new(),
         concurrency: None, interface: None, nodes, edges,
     }
 }
@@ -30,6 +36,17 @@ fn run(top: Graph, children: Vec<Graph>, limit: u32) -> Run {
     let root = top.name.as_str().into();
     let graphs = std::iter::once(top).chain(children).map(|graph| (graph.name.as_str().into(), graph)).collect();
     Run::new("run", Loaded { root, graphs, targets: BTreeMap::new(), args: BTreeMap::new() }, limit)
+}
+
+fn agents(ids: &[&str], limit: u32, concurrency: Option<u32>) -> Run {
+    let nodes = ids.iter().map(|id| agent(id, "", &["ok"])).collect();
+    let mut top = graph(nodes, vec![]);
+    top.concurrency = concurrency;
+    run(top, vec![], limit)
+}
+
+fn review_run(prompt: &str) -> Run {
+    run(graph(vec![agent("review", prompt, &["ok"])], vec![]), vec![], 1)
 }
 
 fn run_store() -> (tempfile::TempDir, RunStore) {
@@ -51,7 +68,7 @@ fn legacy_record(run: &Run) -> serde_json::Value {
 
 #[test]
 fn run_state_excludes_the_graph_and_round_trips() {
-    let top = graph("top", vec![agent("a", "first prompt", &["ok"]), agent("b", "unlaunched prompt", &["ok"])], vec![]);
+    let top = graph(vec![agent("a", "first prompt", &["ok"]), agent("b", "unlaunched prompt", &["ok"])], vec![]);
     let mut run = run(top, vec![], 1);
     assert_eq!(paths(&run.start()), ["a"]);
     let state = run.to_state();
@@ -62,8 +79,7 @@ fn run_state_excludes_the_graph_and_round_trips() {
 
 #[test]
 fn legacy_record_splits() {
-    let top = graph("top", vec![agent("review", "Review this.", &["ok"])], vec![]);
-    let mut run = run(top, vec![], 1);
+    let mut run = review_run("Review this.");
     run.start();
     run.started("review", "old-worker", None, None);
     let record = legacy_record(&run);
@@ -77,8 +93,7 @@ fn run_store_keeps_graph_revisions_separate_from_state_and_layout() {
     let (dir, store) = run_store();
     let other = RunStore::open(dir.path().join(".")).unwrap();
     let mut changes = other.changes();
-    let top = graph("top", vec![agent("review", "old prompt", &["ok"])], vec![]);
-    let mut run = run(top, vec![], 1);
+    let mut run = review_run("old prompt");
     let run_dir = dir.path().join("lead/run");
     let old_graph_path = run_dir.join("graph-0.json");
 
@@ -121,7 +136,7 @@ fn run_store_keeps_graph_revisions_separate_from_state_and_layout() {
 #[test]
 fn run_store_invalidates_live_readers_if_only_the_revision_write_fails() {
     let (dir, store) = run_store();
-    let mut run = run(graph("top", vec![agent("review", "Review", &["ok"])], vec![]), vec![], 1);
+    let mut run = review_run("Review");
     store.save("lead", &run).unwrap();
     let previous = store.revision("lead");
     let revision = dir.path().join("lead/revision");
@@ -149,7 +164,7 @@ fn run_store_invalidates_visible_writes_even_when_directory_sync_fails() {
     use std::os::unix::fs::PermissionsExt;
 
     let (dir, store) = run_store();
-    let mut run = run(graph("top", vec![agent("review", "Review", &["ok"])], vec![]), vec![], 1);
+    let mut run = review_run("Review");
     store.save("lead", &run).unwrap();
     let run_dir = dir.path().join("lead/run");
     std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
@@ -183,8 +198,7 @@ fn run_store_does_not_publish_a_failed_layout_rename() {
 #[test]
 fn run_store_leaves_state_unchanged_if_the_new_graph_cannot_be_written() {
     let (dir, store) = run_store();
-    let top = graph("top", vec![agent("review", "Review this.", &["ok"])], vec![]);
-    let mut run = run(top, vec![], 1);
+    let mut run = review_run("Review this.");
     store.save("lead", &run).unwrap();
     let previous = store.load("lead", "run").unwrap();
     let graph = revised(&run, |top| top.description = "Edited".into());
@@ -214,19 +228,21 @@ fn run_store_rejects_invalid_path_components() {
     assert_eq!(store.read_state("lead", "missing").unwrap(), None);
 }
 
-fn paths(actions: &[Action]) -> Vec<&str> {
+fn starts(actions: &[Action]) -> impl Iterator<Item = &Start> {
     actions.iter().map(|action| match action {
-        Action::Start(start) => start.path.as_str(),
+        Action::Start(start) => start,
         other => panic!("unexpected action: {other:?}"),
-    }).collect()
+    })
+}
+
+fn paths(actions: &[Action]) -> Vec<&str> {
+    starts(actions).map(|start| start.path.as_str()).collect()
 }
 
 #[test]
 fn default_concurrency_limits_graphs_without_an_explicit_limit() {
     for (explicit, expected) in [(None, &["a"][..]), (Some(2), &["a", "b"][..])] {
-        let mut top = graph("top", vec![agent("a", "", &["ok"]), agent("b", "", &["ok"]), agent("c", "", &["ok"])], Vec::new());
-        top.concurrency = explicit;
-        let mut run = run(top, Vec::new(), 2);
+        let mut run = agents(&["a", "b", "c"], 2, explicit);
         run.defaults.concurrency = Some(1);
         let mut run = round_trip(&run);
         assert_eq!(paths(&run.start()), expected);
@@ -245,7 +261,7 @@ fn finished(outcome: &str) -> Vec<Action> {
 
 #[test]
 fn native_intent_and_ack_round_trip_for_reconciliation_even_while_paused() {
-    let mut run = run(graph("top", vec![agent("a", "", &["ok"]), agent("b", "", &["ok"])], vec![]), vec![], 2);
+    let mut run = agents(&["a", "b"], 2, None);
     assert_eq!(paths(&run.start()), ["a", "b"]);
     assert!(run.native_intent("a", "lead", "attempt-a"));
     assert!(!run.native_intent("b", "lead", "attempt-a"));
@@ -283,13 +299,12 @@ fn native_intent_and_ack_round_trip_for_reconciliation_even_while_paused() {
 
 #[test]
 fn removing_and_readding_a_path_cannot_reauthorize_a_retired_attempt() {
-    let mut run = run(graph("top", vec![agent("step", "", &["ok"])], vec![]), vec![], 1);
+    let mut run = agents(&["step"], 1, None);
     let original = run.loaded.clone();
     assert_eq!(paths(&run.start()), ["step"]);
     assert!(run.native_intent("step", "lead", "old-attempt"));
     let old_member = run.member_id("step");
-    let mut empty = original.clone();
-    empty.graphs.get_mut(&empty.root).unwrap().nodes.clear();
+    let empty = revised(&run, |graph| graph.nodes.clear());
     assert!(matches!(run.reconfigure(empty).unwrap().first(), Some(Action::StopNative { attempt_id, .. }) if attempt_id == "old-attempt"));
     assert_eq!(paths(&run.reconfigure(original).unwrap()), ["step@2"]);
     assert!(run.native_intent("step@2", "lead", "new-attempt"));
@@ -302,10 +317,9 @@ fn removing_and_readding_a_path_cannot_reauthorize_a_retired_attempt() {
 
 #[test]
 fn a_deferred_visit_keeps_its_prompt_and_outcomes_across_a_graph_edit() {
-    let mut run = run(graph("top", vec![agent("step", "original", &["ok"])], vec![]), vec![], 1);
+    let mut run = run(graph(vec![agent("step", "original", &["ok"])], vec![]), vec![], 1);
     assert_eq!(paths(&run.start()), ["step"]);
-    let mut edited = run.loaded.clone();
-    edited.graphs.get_mut(&edited.root).unwrap().nodes[0] = agent("step", "replacement", &["other"]);
+    let edited = revised(&run, |graph| graph.nodes[0] = agent("step", "replacement", &["other"]));
     assert!(run.reconfigure(edited).unwrap().is_empty());
     let (start, execution) = run.pending_agent("step").unwrap();
     assert_eq!(start.prompt, "original");
@@ -317,7 +331,7 @@ fn a_deferred_visit_keeps_its_prompt_and_outcomes_across_a_graph_edit() {
 fn fallback_binding_survives_restart_without_affecting_later_visits() {
     let mut retry = edge("step", "retry", "step");
     retry.max_visits = Some(1);
-    let mut run = run(graph("top", vec![agent("begin", "", &["go"]), agent("step", "", &["retry", "ok"])],
+    let mut run = run(graph(vec![agent("begin", "", &["go"]), agent("step", "", &["retry", "ok"])],
         vec![edge("begin", "go", "step"), retry]), vec![], 1);
     assert_eq!(paths(&run.start()), ["begin"]);
     assert_eq!(paths(&finish(&mut run, "begin", "go", "", &[])), ["step"]);
@@ -352,7 +366,7 @@ fn independent_strict_native_is_refused_without_starting_a_session() {
     let NodeKind::Agent(options) = &mut step.kind else { unreachable!() };
     options.execution = Execution::Native;
     options.independent = true;
-    let mut run = run(graph("top", vec![step], vec![]), vec![], 1);
+    let mut run = run(graph(vec![step], vec![]), vec![], 1);
     assert!(matches!(&run.start()[..], [Action::Start(start)] if start.execution == Execution::Native && start.independent));
     assert!(!run.native_intent("step", "lead", "attempt"));
     assert!(!run.session_fallback("step", "independent lifetime required"));
@@ -367,7 +381,7 @@ fn independent_strict_native_is_refused_without_starting_a_session() {
 
 #[test]
 fn legacy_agent_run_restarts_and_launches_queued_visits_as_sessions() {
-    let mut run = run(graph("top", vec![agent("a", "", &["ok"]), agent("b", "", &["ok"])], vec![]), vec![], 1);
+    let mut run = agents(&["a", "b"], 1, None);
     assert_eq!(paths(&run.start()), ["a"]);
     run.started("a", "old-session", None, None);
     let mut json = legacy_record(&run);
@@ -391,7 +405,7 @@ fn legacy_agent_run_restarts_and_launches_queued_visits_as_sessions() {
 
 #[test]
 fn a_refused_session_fallback_faults_the_visit() {
-    let mut run = run(graph("top", vec![agent("step", "", &["ok"])], vec![]), vec![], 1);
+    let mut run = agents(&["step"], 1, None);
     assert_eq!(paths(&run.start()), ["step"]);
     assert!(run.session_fallback("step", "native worker unavailable"));
     assert_eq!(run.launch_refused("step", "session launch denied"), [Action::Incident { id: 1 }]);
@@ -407,7 +421,7 @@ fn a_refused_session_fallback_faults_the_visit() {
 
 #[test]
 fn outcome_selects_only_the_matching_branch() {
-    let mut run = run(graph("top", vec![
+    let mut run = run(graph(vec![
         agent("plan", "", &["ready", "blocked"]), agent("build", "", &["done"]), agent("ask", "", &["answered"]),
     ], vec![edge("plan", "ready", "build"), edge("plan", "blocked", "ask")]), vec![], 3);
     assert_eq!(paths(&run.start()), ["plan"]);
@@ -419,11 +433,10 @@ fn outcome_selects_only_the_matching_branch() {
 
 #[test]
 fn fan_out_joins_all_workers_and_takes_worst_outcome_in_item_order() {
-    let mut imp = agent("impl", "build {{item}}", &["ok", "blocked"]);
-    imp.for_each = Some("plan.items".into());
+    let imp = fanout("build {{item}}", &["ok", "blocked"]);
     let mut review = agent("review", "{{impl.summary}} | {{impl.items}}", &["reviewed"]);
     review.after = strings(&["impl"]);
-    let mut run = run(graph("top", vec![agent("plan", "", &["ready"]), imp, review], vec![
+    let mut run = run(graph(vec![agent("plan", "", &["ready"]), imp, review], vec![
         edge("plan", "ready", "impl"), edge("plan", "ready", "review"), edge("impl", "ok", "review"),
     ]), vec![], 4);
     assert_eq!(paths(&run.start()), ["plan"]);
@@ -439,29 +452,24 @@ fn fan_out_joins_all_workers_and_takes_worst_outcome_in_item_order() {
 
 #[test]
 fn fan_out_workers_start_in_their_items_checkout() {
-    let mut imp = agent("impl", "fix {{item}}", &["ok"]);
-    imp.for_each = Some("plan.items".into());
+    let mut imp = fanout("fix {{item}}", &["ok"]);
     let NodeKind::Agent(agent_node) = &mut imp.kind else { unreachable!() };
     agent_node.cwd = Some(".claude/worktrees/issue-{{item}}".into());
-    let mut run = run(graph("top", vec![agent("plan", "", &["ready"]), imp], vec![edge("plan", "ready", "impl")]), vec![], 4);
+    let mut run = run(graph(vec![agent("plan", "", &["ready"]), imp], vec![edge("plan", "ready", "impl")]), vec![], 4);
     assert!(matches!(&run.start()[..], [Action::Start(start)] if start.cwd.is_none()));
     let actions = finish(&mut run, "plan", "ready", "", &["12", "34"]);
-    let cwds: Vec<_> = actions.iter().map(|action| match action {
-        Action::Start(start) => start.cwd.as_deref(),
-        other => panic!("unexpected action: {other:?}"),
-    }).collect();
+    let cwds: Vec<_> = starts(&actions).map(|start| start.cwd.as_deref()).collect();
     assert_eq!(cwds, [Some(".claude/worktrees/issue-12"), Some(".claude/worktrees/issue-34")]);
 }
 
 #[test]
 fn bounded_loop_revisits_fanout_and_automatic_join() {
-    let mut imp = agent("impl", "{{item}}", &["ok"]);
-    imp.for_each = Some("plan.items".into());
+    let imp = fanout("{{item}}", &["ok"]);
     let mut review = agent("review", "", &["again"]);
     review.after = strings(&["impl"]);
     let mut retry = edge("review", "again", "impl");
     retry.max_visits = Some(1);
-    let mut run = run(graph("top", vec![agent("plan", "", &["ready"]), imp, review], vec![edge("plan", "ready", "impl"), retry]), vec![], 3);
+    let mut run = run(graph(vec![agent("plan", "", &["ready"]), imp, review], vec![edge("plan", "ready", "impl"), retry]), vec![], 3);
     assert_eq!(paths(&run.start()), ["plan"]);
     assert_eq!(paths(&finish(&mut run, "plan", "ready", "", &["solo"])), ["impl[0]"]);
     assert_eq!(paths(&finish(&mut run, "impl[0]", "ok", "", &[])), ["review"]);
@@ -473,10 +481,7 @@ fn bounded_loop_revisits_fanout_and_automatic_join() {
 #[test]
 fn capacity_uses_the_lower_limit_and_refills_in_fifo_order() {
     for (concurrency, max_live) in [(2, 3), (3, 2)] {
-        let nodes = ["a", "b", "c", "d"].into_iter().map(|id| agent(id, "", &["ok"])).collect();
-        let mut top = graph("top", nodes, vec![]);
-        top.concurrency = Some(concurrency);
-        let mut run = run(top, vec![], max_live);
+        let mut run = agents(&["a", "b", "c", "d"], max_live, Some(concurrency));
         assert_eq!(paths(&run.start()), ["a", "b"]);
         assert_eq!(paths(&finish(&mut run, "b", "ok", "", &[])), ["c"]);
         assert_eq!(paths(&finish(&mut run, "a", "ok", "", &[])), ["d"]);
@@ -485,46 +490,49 @@ fn capacity_uses_the_lower_limit_and_refills_in_fifo_order() {
     }
 }
 
+fn recover_worker(outcome: &str) -> Run {
+    let nodes = vec![agent("worker", "", &[outcome]), agent("recovery", "", &["saved"])];
+    run(graph(nodes, vec![edge("worker", "failed", "recovery")]), vec![], 1)
+}
+
+fn routed_failure(run: &Run, kind: FaultKind) {
+    let [incident] = run.incidents.as_slice() else { panic!("expected one incident") };
+    assert_eq!(incident.kind, kind);
+    assert_eq!(incident.resolution, Some(Resolution::Graph));
+    assert_eq!(run.nodes[0].state, NodeState::Failed);
+    assert_eq!(run.nodes[0].outcome.as_deref(), Some("failed"));
+}
+
 #[test]
 fn asks_once_then_follows_the_failed_edge() {
     let mut fallback = agent("fallback", "", &["recovered"]);
     fallback.after = strings(&["worker"]);
-    let mut run = run(graph("top", vec![agent("worker", "", &["ok"]), fallback], vec![edge("worker", "failed", "fallback")]), vec![], 1);
+    let mut run = run(graph(vec![agent("worker", "", &["ok"]), fallback], vec![edge("worker", "failed", "fallback")]), vec![], 1);
     assert_eq!(paths(&run.start()), ["worker"]);
     run.started("worker", "s", None, None);
     assert_eq!(run.ended("worker"), [Action::Ask { path: "worker".into(), session: "s".into() }]);
     assert_eq!(paths(&run.ended("worker")), ["fallback"]);
-    assert_eq!(run.nodes[0].state, NodeState::Failed);
-    assert_eq!(run.nodes[0].outcome.as_deref(), Some("failed"));
-    let [incident] = run.incidents.as_slice() else { panic!("expected one incident") };
-    assert_eq!(incident.kind, FaultKind::NoOutcome);
-    assert_eq!(incident.resolution, Some(Resolution::Graph));
+    routed_failure(&run, FaultKind::NoOutcome);
     assert_eq!(finish(&mut run, "fallback", "recovered", "", &[]), finished("recovered"));
 }
 
 #[test]
 fn launch_fault_releases_capacity_and_follows_failed_branch_without_asking() {
-    let top = graph("top", vec![agent("worker", "", &["ok"]), agent("recovery", "", &["saved"])],
-        vec![edge("worker", "failed", "recovery")]);
-    let mut run = run(top, vec![], 1);
+    let mut run = recover_worker("ok");
     assert_eq!(paths(&run.start()), ["worker"]);
     assert_eq!(run.outcomes("worker"), Some(strings(&["ok"]).as_slice()));
     assert_eq!(paths(&run.fault("worker", FaultKind::LaunchFailed, "launch failed")), ["recovery"]);
-    assert_eq!(run.nodes[0].state, NodeState::Failed);
     assert_eq!(run.outcomes("worker"), None);
-    let [incident] = run.incidents.as_slice() else { panic!("expected one incident") };
-    assert_eq!(incident.kind, FaultKind::LaunchFailed);
-    assert_eq!(incident.resolution, Some(Resolution::Graph));
+    routed_failure(&run, FaultKind::LaunchFailed);
     assert_eq!(finish(&mut run, "recovery", "saved", "", &[]), finished("saved"));
 }
 
 #[test]
 fn unhandled_fault_frees_a_slot_without_finishing_its_run_or_child_scope() {
-    let mut child = graph("slice", vec![
+    let child = slice(vec![
         agent("worker", "", &["pass"]), agent("sibling", "", &["done"]), agent("downstream", "", &["approved"]),
     ], vec![edge("worker", "pass", "downstream")]);
-    child.interface = Some(Interface { args: BTreeMap::new(), outcomes: strings(&["approved"]), items: None });
-    let mut run = run(graph("top", vec![instance("uart")], vec![]), vec![child], 1);
+    let mut run = run(graph(vec![instance("uart")], vec![]), vec![child], 1);
     assert_eq!(paths(&run.start()), ["uart/worker"]);
     run.started("uart/worker", "old-session", None, None);
     run.set_clock(10);
@@ -560,10 +568,7 @@ fn cancelling_faulted_rows_resolves_incidents_without_stopping_old_workers() {
 
 #[test]
 fn retry_relaunches_the_same_row_with_a_new_visit_even_when_the_slot_is_taken() {
-    let mut top = graph("top", vec![agent("worker", "", &["ok"]), agent("sibling", "", &["ok"]),
-        agent("queued", "", &["ok"])], vec![]);
-    top.concurrency = Some(1);
-    let mut run = run(top, vec![], 1);
+    let mut run = agents(&["worker", "sibling", "queued"], 1, Some(1));
     run.set_clock(5);
     assert_eq!(paths(&run.start()), ["worker"]);
     run.started("worker", "old-session", None, None);
@@ -584,7 +589,7 @@ fn retry_relaunches_the_same_row_with_a_new_visit_even_when_the_slot_is_taken() 
 
 #[test]
 fn explicitly_failing_an_incident_finishes_the_run_as_failed() {
-    let mut run = run(graph("top", vec![agent("worker", "", &["ok"])], vec![]), vec![], 1);
+    let mut run = agents(&["worker"], 1, None);
     run.start();
     run.fault("worker", FaultKind::LaunchFailed, "launcher unavailable");
     run.set_clock(18);
@@ -597,7 +602,7 @@ fn explicitly_failing_an_incident_finishes_the_run_as_failed() {
 
 #[test]
 fn a_faulted_worker_cannot_complete_through_a_late_report() {
-    let mut run = run(graph("top", vec![agent("worker", "", &["ok"])], vec![]), vec![], 1);
+    let mut run = agents(&["worker"], 1, None);
     run.start();
     run.started("worker", "old-session", None, None);
     assert_eq!(run.fault("worker", FaultKind::Exited, "worker closed"), [Action::Incident { id: 1 }]);
@@ -613,8 +618,7 @@ fn a_faulted_worker_cannot_complete_through_a_late_report() {
 
 #[test]
 fn a_reported_failed_outcome_does_not_raise_an_incident() {
-    let mut run = run(graph("top", vec![agent("worker", "", &["failed"]), agent("recovery", "", &["saved"])],
-        vec![edge("worker", "failed", "recovery")]), vec![], 1);
+    let mut run = recover_worker("failed");
     assert_eq!(paths(&run.start()), ["worker"]);
     assert_eq!(paths(&finish(&mut run, "worker", "failed", "", &[])), ["recovery"]);
     assert!(run.incidents.is_empty());
@@ -622,7 +626,7 @@ fn a_reported_failed_outcome_does_not_raise_an_incident() {
 
 #[test]
 fn pause_holds_queue_resume_refills_and_cancel_stops_asked_agents() {
-    let mut run = run(graph("top", vec![agent("a", "", &["ok"]), agent("b", "", &["ok"]), agent("c", "", &["ok"])], vec![]), vec![], 1);
+    let mut run = agents(&["a", "b", "c"], 1, None);
     assert_eq!(paths(&run.start()), ["a"]);
     assert!(run.control(Control::Pause, "lead").is_empty());
     assert_eq!(run.status, RunStatus::Paused);
@@ -637,6 +641,11 @@ fn pause_holds_queue_resume_refills_and_cancel_stops_asked_agents() {
     assert!(run.control(Control::Resume, "user").is_empty());
 }
 
+fn slice(nodes: Vec<Node>, edges: Vec<Edge>) -> Graph {
+    let interface = Interface { args: BTreeMap::new(), outcomes: strings(&["approved"]), items: None };
+    Graph { name: "slice".into(), interface: Some(interface), ..graph(nodes, edges) }
+}
+
 fn instance(id: &str) -> Node {
     Node {
         id: id.into(), outcomes: strings(&["approved"]), for_each: None, after: vec![], channel: Some(format!("#{id}-main")), description: None,
@@ -646,16 +655,14 @@ fn instance(id: &str) -> Node {
 
 #[test]
 fn instances_share_no_state_scope_channels_and_transport_interface_outputs() {
-    let mut imp = agent("impl", "{{args.area}} {{item}}", &["approved"]);
+    let mut imp = fanout("{{args.area}} {{item}}", &["approved"]);
     imp.channel = Some("#impl".into());
-    imp.for_each = Some("plan.items".into());
-    let mut child = graph("slice", vec![agent("plan", "plan {{args.area}}", &["ready"]), imp], vec![edge("plan", "ready", "impl")]);
-    child.interface = Some(Interface { args: BTreeMap::new(), outcomes: strings(&["approved"]), items: None });
+    let mut child = slice(vec![agent("plan", "plan {{args.area}}", &["ready"]), imp], vec![edge("plan", "ready", "impl")]);
     child.concurrency = Some(1);
     let mut collect = agent("collect", "{{uart.summary}} / {{dma.items}} / {{item}}", &["done"]);
     collect.after = strings(&["dma"]);
     collect.for_each = Some("uart.items".into());
-    let top = graph("top", vec![instance("uart"), instance("dma"), collect], vec![edge("uart", "approved", "collect")]);
+    let top = graph(vec![instance("uart"), instance("dma"), collect], vec![edge("uart", "approved", "collect")]);
     let run = run(top, vec![child], 3);
     let mut run = round_trip(&run);
     assert_eq!(paths(&run.start()), ["uart/plan", "dma/plan"]);
@@ -703,9 +710,9 @@ graph = "step"
     for order in [["a", "b"], ["b", "a"]] {
         let mut run = round_trip(&Run::new("run", load(order), 2));
         let actions = run.start();
-        for (action, bundle) in actions.iter().zip(order) {
-            assert!(matches!(action, Action::Start(start)
-                if start.path == format!("{bundle}/step/first") && start.prompt == format!("{bundle}: first")));
+        for (start, bundle) in starts(&actions).zip(order) {
+            assert_eq!(start.path, format!("{bundle}/step/first"));
+            assert_eq!(start.prompt, format!("{bundle}: first"));
         }
         assert_eq!(actions.len(), order.len());
 
@@ -727,7 +734,7 @@ graph = "step"
 
 #[test]
 fn restart_round_trip_restarts_only_unfinished_agents_and_preserves_queue() {
-    let mut run = run(graph("top", ["a", "b", "c", "d"].into_iter().map(|id| agent(id, id, &["ok"])).collect(), vec![]), vec![], 2);
+    let mut run = run(graph(["a", "b", "c", "d"].into_iter().map(|id| agent(id, id, &["ok"])).collect(), vec![]), vec![], 2);
     assert_eq!(paths(&run.start()), ["a", "b"]);
     run.started("a", "old-a", None, None);
     run.started("b", "old-b", None, None);
@@ -753,7 +760,7 @@ fn standalone_role_stays_unbundled_but_legacy_records_use_the_current_scope() {
     let mut worker = agent("review", "Review this.", &["ok"]);
     let NodeKind::Agent(role) = &mut worker.kind else { panic!("expected an agent node") };
     role.agent = Some("reviewer".into());
-    let mut top = graph("top", vec![worker], vec![]);
+    let mut top = graph(vec![worker], vec![]);
     top.path = "top.toml".into();
     let mut run = run(top, vec![], 1);
     run.start();
@@ -783,11 +790,10 @@ fn standalone_role_stays_unbundled_but_legacy_records_use_the_current_scope() {
 
 #[test]
 fn empty_fanout_releases_join_without_creating_a_worker() {
-    let mut imp = agent("impl", "", &["ok"]);
-    imp.for_each = Some("plan.items".into());
+    let imp = fanout("", &["ok"]);
     let mut review = agent("review", "{{impl.summary}}", &["done"]);
     review.after = strings(&["impl"]);
-    let mut run = run(graph("top", vec![agent("plan", "", &["ready"]), imp, review], vec![edge("plan", "ready", "impl")]), vec![], 1);
+    let mut run = run(graph(vec![agent("plan", "", &["ready"]), imp, review], vec![edge("plan", "ready", "impl")]), vec![], 1);
     assert_eq!(paths(&run.start()), ["plan"]);
     assert_eq!(paths(&finish(&mut run, "plan", "ready", "", &[])), ["review"]);
     assert_eq!(finish(&mut run, "review", "done", "", &[]), finished("done"));
@@ -795,11 +801,10 @@ fn empty_fanout_releases_join_without_creating_a_worker() {
 
 #[test]
 fn interface_exit_stops_live_siblings_and_discards_queued_child_work() {
-    let mut child = graph("slice", vec![
+    let child = slice(vec![
         agent("exit", "", &["approved"]), agent("live", "", &["done"]), agent("queued", "", &["done"]),
     ], vec![]);
-    child.interface = Some(Interface { args: BTreeMap::new(), outcomes: strings(&["approved"]), items: None });
-    let top = graph("top", vec![instance("uart"), agent("outside", "", &["done"])], vec![]);
+    let top = graph(vec![instance("uart"), agent("outside", "", &["done"])], vec![]);
     let mut run = run(top, vec![child], 3);
     assert_eq!(paths(&run.start()), ["outside", "uart/exit", "uart/live"]);
     run.started("uart/live", "child-session", None, None);
@@ -812,7 +817,7 @@ fn interface_exit_stops_live_siblings_and_discards_queued_child_work() {
 
 #[test]
 fn restart_of_paused_run_waits_for_resume() {
-    let mut run = run(graph("top", vec![agent("a", "", &["ok"]), agent("b", "", &["ok"])], vec![]), vec![], 1);
+    let mut run = agents(&["a", "b"], 1, None);
     assert_eq!(paths(&run.start()), ["a"]);
     run.started("a", "old", None, None);
     run.control(Control::Pause, "lead");
@@ -831,7 +836,7 @@ fn revised(run: &Run, edit: impl FnOnce(&mut Graph)) -> Loaded {
 
 #[test]
 fn edits_reopen_finished_run_and_use_completed_edge_and_join() {
-    let mut run = run(graph("top", vec![agent("plan", "", &["ready"])], vec![]), vec![], 3);
+    let mut run = run(graph(vec![agent("plan", "", &["ready"])], vec![]), vec![], 3);
     run.start();
     assert_eq!(finish(&mut run, "plan", "ready", "design", &["one"]), finished("ready"));
     let loaded = revised(&run, |g| {
@@ -856,7 +861,7 @@ fn edits_remap_live_rows_and_preserve_bounded_edge_visits() {
     retry.max_visits = Some(1);
     let mut review = agent("review", "", &["retry"]);
     review.after = strings(&["impl"]);
-    let mut run = run(graph("top", vec![
+    let mut run = run(graph(vec![
         agent("plan", "", &["ready"]), agent("impl", "original", &["ok"]), review, agent("extra", "", &["ok"]),
     ], vec![edge("plan", "ready", "impl"), retry]), vec![], 3);
     run.start();
@@ -883,7 +888,7 @@ fn edits_remap_live_rows_and_preserve_bounded_edge_visits() {
 
 #[test]
 fn paused_edits_queue_and_cancelled_edits_are_refused() {
-    let mut run = run(graph("top", vec![], vec![]), vec![], 1);
+    let mut run = run(graph(vec![], vec![]), vec![], 1);
     run.control(Control::Pause, "user");
     assert!(run.start().is_empty());
     run.set_clock(20);
@@ -911,6 +916,10 @@ fn only_exec(actions: &[Action]) -> &Exec {
     exec
 }
 
+fn check_run() -> Run {
+    program_run(&check_graph(), &[], 1)
+}
+
 fn check_graph() -> String {
     [
         source::program("check", "['check-tool']", &["pass", "fail", "failed"]) + "exit = { '7' = 'pass', '*' = 'fail' }\n",
@@ -923,7 +932,7 @@ fn check_graph() -> String {
 
 #[test]
 fn skipping_a_faulted_program_routes_the_chosen_outcome() {
-    let mut run = program_run(&check_graph(), &[], 1);
+    let mut run = check_run();
     assert_eq!(only_exec(&run.start()).path, "check");
     assert_eq!(run.fault("check", FaultKind::ProgramDidNotStart, "missing executable"), [Action::Incident { id: 1 }]);
     for invalid in ["unknown", "failed"] {
@@ -989,7 +998,7 @@ fn program_output_branches_on_exact_exit_wildcard_or_stdout_json() {
             "stderr", "ok", "pass", "checked"),
         (1, "ordinary", "{\"outcome\":\"pass\"}", "fix", "fail", "ordinary\n{\"outcome\":\"pass\"}"),
     ] {
-        let mut run = program_run(&check_graph(), &[], 1);
+        let mut run = check_run();
         assert_eq!(only_exec(&run.start()).timeout_ms, 600_000);
         assert_eq!(paths(&run.exited_with_stderr("check", Some(code), stdout, stderr)), [follow]);
         assert_eq!(run.nodes[0].outcome.as_deref(), Some(outcome));
@@ -1012,11 +1021,8 @@ fn a_program_fault_routes_a_failed_edge_and_keeps_the_diagnostic() {
     let mut run = recovery_run();
     assert_eq!(only_exec(&run.start()).path, "check");
     assert_eq!(paths(&run.fault("check", FaultKind::ProgramDidNotStart, "missing executable")), ["recover"]);
-    let node = &run.nodes[0];
-    assert_eq!(node.state, NodeState::Failed);
-    assert_eq!(node.outcome.as_deref(), Some("failed"));
-    assert_eq!(node.visits[0].output.as_deref(), Some("missing executable"));
-    assert_eq!(run.incidents[0].resolution, Some(Resolution::Graph));
+    routed_failure(&run, FaultKind::ProgramDidNotStart);
+    assert_eq!(run.nodes[0].visits[0].output.as_deref(), Some("missing executable"));
 }
 
 #[test]
@@ -1033,7 +1039,7 @@ fn program_timeout_uses_failed_even_if_stdout_looks_successful() {
 
 #[test]
 fn held_program_survives_restart_and_keeps_exact_command_on_release() {
-    let mut run = program_run(&check_graph(), &[], 1);
+    let mut run = check_run();
     let initial = only_exec(&run.start()).clone();
     run.hold("check", &initial.resolve(Path::new("/project")));
     assert_eq!(run.nodes[0].state, NodeState::Held);
@@ -1080,9 +1086,8 @@ fn program_fanout_templates_argv_and_env_without_splitting_args() {
 
 #[test]
 fn reconfigure_stops_removed_instance_and_refills_under_new_limit() {
-    let mut child = graph("slice", vec![agent("worker", "", &["approved"])], vec![]);
-    child.interface = Some(Interface { args: BTreeMap::new(), outcomes: strings(&["approved"]), items: None });
-    let top = graph("top", vec![instance("first"), instance("second")], vec![]);
+    let child = slice(vec![agent("worker", "", &["approved"])], vec![]);
+    let top = graph(vec![instance("first"), instance("second")], vec![]);
     let mut run = run(top, vec![child], 3);
     assert_eq!(paths(&run.start()), ["first/worker", "second/worker"]);
     run.started("first/worker", "first-session", None, None);
@@ -1100,7 +1105,7 @@ fn reconfigure_stops_removed_instance_and_refills_under_new_limit() {
 
 #[test]
 fn removing_a_held_program_cancels_approval_without_reexecuting_it() {
-    let mut run = program_run(&check_graph(), &[], 1);
+    let mut run = check_run();
     let actions = run.start();
     run.hold("check", &only_exec(&actions).resolve(Path::new("/project")));
     let loaded = revised(&run, |g| {
@@ -1142,7 +1147,7 @@ fn program_visits_keep_exit_and_output_across_a_loop() {
 
 #[test]
 fn activity_tracks_holds_edits_and_controls_with_the_injected_clock() {
-    let mut run = program_run(&check_graph(), &[], 1);
+    let mut run = check_run();
     run.set_clock(10);
     let loaded = run.loaded.clone();
     let actions = run.reconfigure_by(loaded, "lead").unwrap();
@@ -1183,7 +1188,7 @@ fn activity_tracks_holds_edits_and_controls_with_the_injected_clock() {
 
 #[test]
 fn activity_keeps_only_the_newest_two_hundred_entries() {
-    let mut run = program_run(&check_graph(), &[], 1);
+    let mut run = check_run();
     run.start();
     for at in 1..=120 {
         run.set_clock(at);
@@ -1221,7 +1226,7 @@ fn denied_program_starts_its_branch_and_releases_a_join() {
 
 #[test]
 fn approval_key_tracks_argument_boundaries_and_distinguishes_environment_from_jam_outputs() {
-    let mut run = program_run(&check_graph(), &[], 1);
+    let mut run = check_run();
     let mut exec = only_exec(&run.start()).clone();
     exec.argv = Some(strings(&["check", "two words"]));
     let approval_key = |exec: &Exec, cwd: &str| exec.resolve(Path::new(cwd)).approval_key().to_owned();
@@ -1243,7 +1248,7 @@ fn approval_key_tracks_argument_boundaries_and_distinguishes_environment_from_ja
 
 #[test]
 fn legacy_record_without_metadata_can_finish_a_live_visit() {
-    let mut run = program_run(&check_graph(), &[], 1);
+    let mut run = check_run();
     run.start();
     let mut json = legacy_record(&run);
     let object = json.as_object_mut().unwrap();

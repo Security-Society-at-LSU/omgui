@@ -56,12 +56,8 @@ impl Run {
             group.node.is_some() && !self.scopes[group.scope].closed
         });
         let mut actions = Vec::new();
-        let removed: Vec<_> = self.live_rows().filter_map(|(row, group)| {
-            let group = &self.groups[group];
-            (group.node.is_none() || self.scopes[group.scope].closed).then_some(row)
-        }).collect();
-        for row in removed { self.stop(row, &mut actions); }
-        for scope in 0..self.scopes.len() { self.activate_new(scope); }
+        self.stop_matching(&mut actions, |run, group| group.node.is_none() || run.scopes[group.scope].closed);
+        for scope in 0..self.scopes.len() { self.activate(scope, false); }
 
         if !self.active() {
             if self.queue.is_empty() && self.settled.is_empty() { return Ok(actions) }
@@ -79,9 +75,9 @@ impl Run {
         let ids: HashMap<_, _> = new.nodes.iter().enumerate().map(|(i, node)| (node.id.as_str(), i)).collect();
         let map: Vec<_> = old.nodes.iter().map(|node| ids.get(node.id.as_str()).copied()).collect();
         let state = &mut self.scopes[scope];
-        let mut progress: Vec<_> = new.nodes.iter().map(|_| Progress {
+        let mut progress = vec![Progress {
             added_by: Some(by.into()), added_at: Some(self.clock), ..Progress::default()
-        }).collect();
+        }; new.nodes.len()];
         for (index, was) in std::mem::take(&mut state.progress).into_iter().enumerate() {
             if let Some(node) = map[index] { progress[node] = was; }
         }

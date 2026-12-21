@@ -81,7 +81,7 @@ pub struct Activity {
     pub text: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Visit {
     pub n: u32,
     pub started: i64,
@@ -382,7 +382,6 @@ impl Run {
         }
         node.execution.get_or_insert(ExecutionBinding::Session { fallback_reason: None });
         node.session = Some(session.into());
-        node.waiting = None;
         node.record_launch_settings(model, effort);
     }
 
@@ -406,7 +405,6 @@ impl Run {
         if expected.as_str() != attempt_id { return false }
         if let Some(existing) = worker { return existing.as_str() == worker_id }
         *worker = Some(worker_id.into());
-        node.waiting = None;
         node.record_launch_settings(model, effort);
         true
     }
@@ -427,7 +425,7 @@ impl Run {
         let node = &mut self.nodes[row];
         if !node.can_refuse_launch() { return Vec::new() }
         node.execution = Some(ExecutionBinding::Refused { reason: reason.into() });
-        self.fault(path, FaultKind::LaunchRefused, reason)
+        self.fault_row(row, path, FaultKind::LaunchRefused, reason)
     }
 
     pub fn member_id(&self, path: &str) -> String {
@@ -490,7 +488,7 @@ impl Run {
             return self.finish_worker(row, NodeState::Done);
         }
         if matches!(node.execution, Some(ExecutionBinding::Native { .. })) {
-            return self.fault(path, FaultKind::NoOutcome, "Native worker exited without reporting an outcome");
+            return self.fault_row(row, path, FaultKind::NoOutcome, "Native worker exited without reporting an outcome");
         }
         if node.state == NodeState::Running {
             let Some(session) = node.session.clone() else { return Vec::new() };
@@ -498,7 +496,7 @@ impl Run {
             self.log(Some(row), format!("{path} asked for an outcome"));
             return vec![Action::Ask { path: path.into(), session }];
         }
-        self.fault(path, FaultKind::NoOutcome, "Worker ended its turn without calling jam_done after a reminder")
+        self.fault_row(row, path, FaultKind::NoOutcome, "Worker ended its turn without calling jam_done after a reminder")
     }
 
     pub fn native_failed(&mut self, path: &str, reason: &str) -> Vec<Action> {
@@ -511,7 +509,7 @@ impl Run {
             "native_worker_owner_lost" | "native_worker_status_unavailable" | "native_worker_attempt_lost" => FaultKind::Disconnected,
             _ => FaultKind::Exited,
         };
-        self.fault(path, kind, reason)
+        self.fault_row(row, path, kind, reason)
     }
 
     pub fn control(&mut self, control: Control, by: &str) -> Vec<Action> {
@@ -592,7 +590,7 @@ impl Run {
 
     pub fn channel_origin(&self, path: &str, channel: &str) -> Option<&str> {
         if channel == crate::MAIN { return None; }
-        let (row, group) = self.live_rows().find(|&(row, _)| self.nodes[row].path == path)?;
+        let (row, group, _) = self.workers().find(|&(row, _, _)| self.nodes[row].path == path)?;
         let mut scope = self.groups[group].scope;
         if self.scopes[scope].main != channel { return Some(self.nodes[row].path.as_str()); }
         while let Some((instance, group)) = self.scopes[scope].parent {
@@ -666,17 +664,17 @@ impl Run {
 
     fn open(&mut self, graph: PathBuf, prefix: String, main: String, args: BTreeMap<String, String>, parent: Option<(usize, usize)>) {
         let model = self.loaded.graph(&graph);
-        let progress = model.nodes.iter().map(|_| Progress {
+        let progress = vec![Progress {
             added_by: parent.map_or_else(|| self.initial_author.clone(), |(row, _)| self.nodes[row].added_by.clone()),
             added_at: parent.and_then(|(row, _)| self.nodes[row].added_at),
             ..Progress::default()
-        }).collect();
+        }; model.nodes.len()];
         let scope = self.scopes.len();
         self.scopes.push(Scope {
             progress, edge_visits: vec![0; model.edges.len()],
             graph, prefix, main, args, parent, closed: false, live: 0, triggers: VecDeque::new(),
         });
-        self.activate(scope);
+        self.activate(scope, true);
     }
 
     fn dependency(&self, scope: usize, node: &str) -> Option<usize> {
@@ -685,10 +683,10 @@ impl Run {
         if progress.unfinished == 0 { progress.latest } else { None }
     }
 
-    fn output(&self, scope: usize, node: &str) -> Option<(&str, &[String])> {
+    fn output_group(&self, scope: usize, node: &str) -> Option<usize> {
         let index = self.graph(scope).nodes.iter().position(|value| value.id == node)?;
-        let group = &self.groups[self.scopes[scope].progress[index].latest?];
-        (group.remaining == 0).then_some((group.summary.as_str(), group.items.as_slice()))
+        let group = self.scopes[scope].progress[index].latest?;
+        (self.groups[group].remaining == 0).then_some(group)
     }
 
     fn ready(&self, scope: usize, node: usize, automatic: bool) -> bool {
@@ -702,13 +700,7 @@ impl Run {
         !automatic || fresh
     }
 
-    fn activate_new(&mut self, scope: usize) { self.activate_with(scope, false); }
-
-    fn activate(&mut self, scope: usize) {
-        self.activate_with(scope, true);
-    }
-
-    fn activate_with(&mut self, scope: usize, revisit: bool) {
+    fn activate(&mut self, scope: usize, revisit: bool) {
         if self.scopes[scope].closed { return }
         for _ in 0..self.scopes[scope].triggers.len() {
             let trigger = self.scopes[scope].triggers.pop_front().unwrap();
@@ -734,24 +726,52 @@ impl Run {
         }
     }
 
+    fn render(&self, scope: usize, mut template: &str, item: Option<&str>) -> String {
+        let output = |node: &str| self.output_group(scope, node).map(|id| &self.groups[id]);
+        let mut result = String::with_capacity(template.len());
+        while let Some((before, rest)) = template.split_once("{{") {
+            let Some((token, after)) = rest.split_once("}}") else { break };
+            result.push_str(before);
+            let key = token.trim();
+            if key == "item" {
+                result.push_str(item.unwrap_or_default());
+            } else if let Some(arg) = key.strip_prefix("args.") {
+                if let Some(value) = self.scopes[scope].args.get(arg) { result.push_str(value); }
+            } else if let Some(node) = key.strip_suffix(".summary") {
+                if let Some(group) = output(node) { result.push_str(&group.summary); }
+            } else if let Some(node) = item_source(key) {
+                if let Some(group) = output(node) {
+                    append_lines(&mut result, group.items.iter());
+                }
+            } else {
+                result.push_str("{{");
+                result.push_str(token);
+                result.push_str("}}");
+            }
+            template = after;
+        }
+        result.push_str(template);
+        result
+    }
+
     fn enqueue(&mut self, scope: usize, node: usize) {
         let group = self.groups.len();
         let items = self.graph(scope).nodes[node].for_each.as_deref().and_then(item_source)
-            .map(|source| self.output(scope, source).unwrap().1.to_vec());
-        let remaining = items.as_ref().map_or(1, Vec::len);
+            .map(|source| &self.groups[self.output_group(scope, source).unwrap()].items);
+        let remaining = items.map_or(1, Vec::len);
         let progress = &mut self.scopes[scope].progress[node];
         progress.visit += 1;
         progress.latest = Some(group);
         progress.unfinished += 1;
+        if let Some(items) = items {
+            self.queue.extend(items.iter().cloned().enumerate().map(|(slot, item)| Job { group, slot: Some(slot), item: Some(item) }));
+        } else {
+            self.queue.push_back(Job { group, slot: None, item: None });
+        }
         self.groups.push(Group {
             scope, node: Some(node), visit: progress.visit, remaining, rows: Vec::with_capacity(remaining),
             summary: String::new(), items: Vec::new(), outcome: None, outcomes: None,
         });
-        if let Some(items) = items {
-            self.queue.extend(items.into_iter().enumerate().map(|(slot, item)| Job { group, slot: Some(slot), item: Some(item) }));
-        } else {
-            self.queue.push_back(Job { group, slot: None, item: None });
-        }
         if remaining == 0 { self.settled.push_back(group); }
     }
 
@@ -760,7 +780,8 @@ impl Run {
         let scope = group.scope;
         let context = &self.scopes[scope];
         let graph = self.graph(scope);
-        let model = &graph.nodes[group.node.unwrap()];
+        let index = group.node.unwrap();
+        let model = &graph.nodes[index];
         let mut path = qualify(&context.prefix, &model.id);
         use std::fmt::Write as _;
         if let Some(slot) = job.slot { let _ = write!(path, "[{slot}]"); }
@@ -769,17 +790,17 @@ impl Run {
             if name == "#main" { context.main.clone() }
             else { format!("#{}", qualify(&context.prefix, name.trim_start_matches('#'))) }
         });
-        let expand = |template| render_with(template, &context.args, job.item.as_deref(), &|node| self.output(scope, node));
         let row = self.nodes.len();
         let node = NodeRun {
-            path: path.clone(), node: model.id.clone(), instance: context.prefix.clone(), item: job.item.clone(),
+            path: path.clone(), node: model.id.clone(), instance: context.prefix.clone(), item: job.item,
             visit: group.visit, state: NodeState::Running, outcome: None, summary: None, items: Vec::new(), session: None,
             waiting: None,
             execution: None, model: None, effort: None, launch_settings_recorded: false,
-            visits: vec![Visit { n: group.visit, started: self.clock, ended: None, outcome: None, exit: None, output: None }],
-            added_by: context.progress[group.node.unwrap()].added_by.clone(), added_at: context.progress[group.node.unwrap()].added_at,
+            visits: vec![Visit { n: group.visit, started: self.clock, ..Visit::default() }],
+            added_by: context.progress[index].added_by.clone(), added_at: context.progress[index].added_at,
             pending: None, invocation: None, approval: None, approval_at: None,
         };
+        let expand = |template: &str| self.render(scope, template, node.item.as_deref());
         let action = match &model.kind {
             NodeKind::Agent(agent) => {
                 let start = Start {
@@ -801,7 +822,7 @@ impl Run {
             NodeKind::Program(program) => {
                 let exec = Exec {
                     label: path.clone(), argv: program.argv.as_ref().map(|argv| argv.iter().map(|arg| expand(arg)).collect()),
-                    shell: program.shell.clone(), env: self.program_env(scope, &path, job.item.as_deref()), path,
+                    shell: program.shell.clone(), env: self.program_env(scope, &path, node.item.as_deref()), path,
                     timeout_ms: self.program_timeout_ms(program), main: context.main.clone(), channel,
                 };
                 let live = program::LiveProgram { group: job.group, exec: exec.clone(), exit: program.exit.clone(), restart: false, faulted: false };
@@ -877,12 +898,8 @@ impl Run {
         let Group { scope, node: Some(node), ref rows, .. } = self.groups[id] else { return };
         if self.scopes[scope].closed { return }
         let outcome = self.group_outcome(&self.groups[id], &self.graph(scope).nodes[node].outcomes);
-        let mut summaries = rows.iter().filter_map(|&row| self.nodes[row].summary.as_deref());
-        let mut summary = summaries.next().unwrap_or_default().to_owned();
-        for value in summaries {
-            summary.push('\n');
-            summary.push_str(value);
-        }
+        let mut summary = String::new();
+        append_lines(&mut summary, rows.iter().filter_map(|&row| self.nodes[row].summary.as_ref()));
         let items = rows.iter().flat_map(|&row| self.nodes[row].items.iter().cloned()).collect();
         self.groups[id].summary = summary;
         self.groups[id].items = items;
@@ -908,29 +925,24 @@ impl Run {
                     }
                 } else {
                     self.terminal = Some(outcome);
-                    self.terminal_failure = self.groups[id].rows.iter().rev().find_map(|&row| {
-                        let node = &self.nodes[row];
-                        (node.state == NodeState::Failed && node.outcome == self.terminal)
-                            .then(|| {
-                                let reason = node.summary.as_deref().and_then(|text| text.lines().rev().find(|line| !line.trim().is_empty()));
-                                reason.map_or_else(|| format!("{} failed", node.path), |reason| {
-                                    let end = reason.floor_char_boundary(reason.len().min(240));
-                                    format!("{}: {}", node.path, &reason[..end])
-                                })
-                            })
-                    });
+                    self.terminal_failure = self.groups[id].rows.iter().rev().map(|&row| &self.nodes[row])
+                        .find(|node| node.state == NodeState::Failed && node.outcome == self.terminal)
+                        .map(|node| {
+                            let reason = node.summary.as_deref().and_then(|text| text.lines().rev().find(|line| !line.trim().is_empty()));
+                            match reason {
+                                Some(text) => format!("{}: {}", node.path, &text[..text.floor_char_boundary(text.len().min(240))]),
+                                None => format!("{} failed", node.path),
+                            }
+                        });
                 }
             }
         }
-        self.activate(scope);
+        self.activate(scope, true);
     }
 
     fn retire(&mut self, scope: usize, actions: &mut Vec<Action>) {
         let descendant = |run: &Self, id| run.lineage(id).any(|ancestor| ancestor == scope);
-        let live = self.live_rows().filter_map(|(row, group)| descendant(self, self.groups[group].scope).then_some(row)).collect::<Vec<_>>();
-        for row in live {
-            self.stop(row, actions);
-        }
+        self.stop_matching(actions, |run, group| descendant(run, group.scope));
         for id in scope..self.scopes.len() {
             if self.scopes[id].closed || !descendant(self, id) { continue }
             self.scopes[id].closed = true;
@@ -943,9 +955,14 @@ impl Run {
         self.queue.retain(|job| !self.scopes[self.groups[job.group].scope].closed);
     }
 
-    fn live_rows(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.agents.iter().map(|(&row, agent)| (row, agent.group))
-            .chain(self.programs.iter().map(|(&row, program)| (row, program.group)))
+    fn workers(&self) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
+        self.agents.iter().map(|(&row, agent)| (row, agent.group, agent.faulted))
+            .chain(self.programs.iter().map(|(&row, program)| (row, program.group, program.faulted)))
+    }
+
+    fn stop_matching(&mut self, actions: &mut Vec<Action>, discard: impl Fn(&Self, &Group) -> bool) {
+        let rows: Vec<_> = self.workers().filter_map(|(row, group, _)| discard(self, &self.groups[group]).then_some(row)).collect();
+        for row in rows { self.stop(row, actions); }
     }
 
     fn remove_worker(&mut self, row: usize) -> (usize, bool, Option<String>) {
@@ -1081,6 +1098,7 @@ impl NodeRun {
     }
 
     fn record_launch_settings(&mut self, model: Option<String>, effort: Option<String>) {
+        self.waiting = None;
         self.model = model;
         self.effort = effort;
         self.launch_settings_recorded = true;
@@ -1088,9 +1106,16 @@ impl NodeRun {
 
     fn current_visit(&mut self) -> &mut Visit {
         if self.visits.is_empty() {
-            self.visits.push(Visit { n: self.visit, started: 0, ended: None, outcome: None, exit: None, output: None });
+            self.visits.push(Visit { n: self.visit, ..Visit::default() });
         }
         self.visits.last_mut().unwrap()
+    }
+}
+
+fn append_lines<'a>(target: &mut String, lines: impl Iterator<Item = &'a String>) {
+    for (index, line) in lines.enumerate() {
+        if index != 0 { target.push('\n'); }
+        target.push_str(line);
     }
 }
 
@@ -1098,45 +1123,6 @@ fn item_source(reference: &str) -> Option<&str> { reference.strip_suffix(".items
 
 pub(crate) fn qualify(prefix: &str, name: &str) -> String {
     if prefix.is_empty() { name.to_owned() } else { format!("{prefix}/{name}") }
-}
-
-type OutputLookup<'a> = dyn Fn(&str) -> Option<(String, Vec<String>)> + 'a;
-
-pub fn render(template: &str, args: &BTreeMap<String, String>, item: Option<&str>, outputs: &OutputLookup<'_>) -> String {
-    render_with(template, args, item, outputs)
-}
-
-fn render_with<S: AsRef<str>, I: AsRef<[String]>>(
-    mut template: &str, args: &BTreeMap<String, String>, item: Option<&str>,
-    outputs: &dyn Fn(&str) -> Option<(S, I)>,
-) -> String {
-    let mut result = String::with_capacity(template.len());
-    while let Some((before, rest)) = template.split_once("{{") {
-        let Some((token, after)) = rest.split_once("}}") else { break };
-        result.push_str(before);
-        let key = token.trim();
-        if key == "item" {
-            result.push_str(item.unwrap_or_default());
-        } else if let Some(arg) = key.strip_prefix("args.") {
-            if let Some(value) = args.get(arg) { result.push_str(value); }
-        } else if let Some(node) = key.strip_suffix(".summary") {
-            if let Some((summary, _)) = outputs(node) { result.push_str(summary.as_ref()); }
-        } else if let Some(node) = item_source(key) {
-            if let Some((_, items)) = outputs(node) {
-                for (index, item) in items.as_ref().iter().enumerate() {
-                    if index != 0 { result.push('\n'); }
-                    result.push_str(item);
-                }
-            }
-        } else {
-            result.push_str("{{");
-            result.push_str(token);
-            result.push_str("}}");
-        }
-        template = after;
-    }
-    result.push_str(template);
-    result
 }
 
 #[cfg(test)]

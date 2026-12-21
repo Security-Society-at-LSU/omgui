@@ -2,8 +2,11 @@ use super::{Action, FaultKind, Incident, NodeState, Resolution, Resolve, Run, Vi
 
 impl Run {
     pub fn fault(&mut self, path: &str, kind: FaultKind, detail: &str) -> Vec<Action> {
-        let agent = self.agent_row(path);
-        let Some(row) = agent.or_else(|| self.program_row(path)) else { return Vec::new() };
+        let Some(row) = self.agent_row(path).or_else(|| self.program_row(path)) else { return Vec::new() };
+        self.fault_row(row, path, kind, detail)
+    }
+
+    pub(super) fn fault_row(&mut self, row: usize, path: &str, kind: FaultKind, detail: &str) -> Vec<Action> {
         let group = self.row_group(row);
         let scope = self.groups[group].scope;
         let node = &self.nodes[row];
@@ -14,14 +17,13 @@ impl Run {
             at: self.clock, resolution: routed.then_some(Resolution::Graph), card: None,
         });
 
-        if agent.is_none() { self.nodes[row].current_visit().output = Some(detail.into()); }
-        if routed { return self.fail_worker(row, detail.into()); }
-
         if let Some(agent) = self.agents.get_mut(&row) {
-            agent.faulted = true;
+            agent.faulted = !routed;
         } else {
-            self.programs.get_mut(&row).unwrap().faulted = true;
+            self.nodes[row].current_visit().output = Some(detail.into());
+            self.programs.get_mut(&row).unwrap().faulted = !routed;
         }
+        if routed { return self.fail_worker(row, detail.into()); }
         let node = &mut self.nodes[row];
         node.state = NodeState::Faulted;
         node.waiting = None;
@@ -50,8 +52,7 @@ impl Run {
                 node.waiting = None;
                 node.pending = None;
                 node.current_visit().ended.get_or_insert(self.incidents[index].at);
-                node.visits.push(Visit { n: node.visits.len() as u32 + 1, started: at, ended: None,
-                    outcome: None, exit: None, output: None });
+                node.visits.push(Visit { n: node.visits.len() as u32 + 1, started: at, ..Visit::default() });
                 if let Some(agent) = self.agents.get_mut(&row) {
                     agent.faulted = false;
                     agent.restart = true;
@@ -98,17 +99,12 @@ impl Run {
         group.outcomes.as_deref().unwrap_or_else(|| &self.graph(group.scope).nodes[group.node.unwrap()].outcomes)
     }
 
-    fn faulted_rows(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.agents.iter().filter_map(|(&row, agent)| agent.faulted.then_some((row, agent.group)))
-            .chain(self.programs.iter().filter_map(|(&row, program)| program.faulted.then_some((row, program.group))))
-    }
-
     fn faulted_row(&self, path: &str) -> Option<usize> {
-        self.faulted_rows().filter_map(|(row, _)| (self.nodes[row].path == path).then_some(row)).max()
+        self.workers().filter_map(|(row, _, faulted)| (faulted && self.nodes[row].path == path).then_some(row)).max()
     }
 
     pub(super) fn has_faulted(&self, scope: usize) -> bool {
-        self.faulted_rows().any(|(_, group)| self.lineage(self.groups[group].scope).any(|id| id == scope))
+        self.workers().any(|(_, group, faulted)| faulted && self.lineage(self.groups[group].scope).any(|id| id == scope))
     }
 
     pub(super) fn cancel_incident(&mut self, row: usize) {

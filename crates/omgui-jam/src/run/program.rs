@@ -58,19 +58,14 @@ impl ResolvedInvocation {
             let (name, args) = argv.split_first().expect("program argv is nonempty");
             let name = Path::new(name);
             let script = jam_dir.as_deref().filter(|_| name.is_relative()).map(|dir| dir.join(name)).filter(|script| script.is_file());
-            let (name, args) = if let Some(script) = script {
-                if let [program, flags @ ..] = interpreter(&script) {
-                    let args = flags.iter().map(OsString::from).chain([script.as_os_str().to_owned()])
-                        .chain(args.iter().map(OsString::from)).collect();
-                    bundled_script = script.canonicalize().ok();
-                    (PathBuf::from(program), args)
-                } else {
-                    (script, args.iter().map(OsString::from).collect())
-                }
+            if let Some(script) = script.as_deref() && let [program, flags @ ..] = interpreter(script) {
+                let args = flags.iter().map(OsString::from).chain([script.as_os_str().to_owned()])
+                    .chain(args.iter().map(OsString::from)).collect();
+                bundled_script = script.canonicalize().ok();
+                (PathBuf::from(program), args, None)
             } else {
-                (name.to_owned(), args.iter().map(OsString::from).collect())
-            };
-            (name, args, None)
+                (script.unwrap_or_else(|| name.to_owned()), args.iter().map(OsString::from).collect(), None)
+            }
         } else {
             let script = shell.expect("program specifies argv or shell");
             crate::platform::shell_command(script)
@@ -252,13 +247,13 @@ impl Run {
         let Some(row) = self.program_row(path) else { return };
         let node = &mut self.nodes[row];
         node.waiting = None;
-        let previous = node.pending.take().or(node.invocation.take());
-        if previous.as_ref().is_some_and(|pending| pending.reviewed_key() != Some(invocation.approval_key())) {
+        if let Some(pending) = node.pending.take() { node.invocation = Some(pending); }
+        if let Some(previous) = &node.invocation {
+            if previous.reviewed_key() == Some(invocation.approval_key()) { return }
             node.approval = None;
             node.approval_at = None;
         }
-        node.invocation = Some(previous.filter(|pending| pending.reviewed_key() == Some(invocation.approval_key()))
-            .unwrap_or_else(|| self.programs[&row].invocation(invocation)));
+        node.invocation = Some(self.programs[&row].invocation(invocation));
     }
 
     pub fn release(&mut self, path: &str) -> Vec<Action> {
