@@ -2,7 +2,7 @@ import {Activity, useId, useState, type ReactNode} from 'react';
 import {Text, VStack} from '@astryxdesign/core';
 import {TileTabs} from '../../ui/TileTabs';
 
-export function TerminalTile({shown, detached, local, remote}: {shown: boolean; detached: boolean; local: ReactNode; remote: ReactNode}) {
+export function TerminalTile({shown, detached, local, remote}: {shown: boolean; detached: boolean; local: (isVisible: boolean) => ReactNode; remote: ReactNode}) {
   const [mode, setMode] = useState('local');
   const id = useId();
 
@@ -16,7 +16,7 @@ export function TerminalTile({shown, detached, local, remote}: {shown: boolean; 
       style={{flex: 1, display: mode === 'local' ? undefined : 'none'}}>
       {shown && (detached
         ? <Text role="status" color="secondary">Reattach Terminal to use a local project shell.</Text>
-        : local)}
+        : local(mode === 'local'))}
     </VStack>
     <Activity mode={shown && mode === 'remote' ? 'visible' : 'hidden'}>
       <VStack role="tabpanel" aria-label="Remote" id={id + '-remote'} minHeight={0} style={{flex: 1}}>

@@ -252,6 +252,9 @@
       "path": "./tsconfig.project.feature.terminal.json"
     },
     {
+      "path": "./tsconfig.project.feature.terminal.contracts.json"
+    },
+    {
       "path": "./tsconfig.project.feature.theme.json"
     },
     {

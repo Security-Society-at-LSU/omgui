@@ -11,7 +11,7 @@ function errorMessage(cause: unknown) {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
-export function TerminalOutput({text, label}: TerminalViewProps) {
+export function TerminalOutput({text, label, isVisible = true}: TerminalViewProps & {isVisible?: boolean}) {
   const output = useMemo(() => {
     const runs = ansiRuns(text);
     return typeof runs === 'string' ? runs : runs.map(({text: chunk, fg, bg}, index) => fg || bg
@@ -22,10 +22,11 @@ export function TerminalOutput({text, label}: TerminalViewProps) {
   const followsOutput = useRef(true);
   useLayoutEffect(() => {
     const element = transcript.current;
-    if (element && followsOutput.current) element.scrollTop = element.scrollHeight;
-  }, [text]);
+    if (isVisible && element && followsOutput.current) element.scrollTop = element.scrollHeight;
+  }, [isVisible, text]);
   return <pre ref={transcript} tabIndex={0} className="terminal-output reserves-keyboard" aria-label={label} role="region"
     onScroll={event => {
+      if (!isVisible) return;
       const {scrollTop, scrollHeight, clientHeight} = event.currentTarget;
       followsOutput.current = scrollHeight - scrollTop - clientHeight <= 1;
     }} style={{flex: '1 1 auto', minHeight: 'var(--spacing-8)', overflow: 'auto', margin: 0, padding: 'var(--spacing-2)',
@@ -38,16 +39,46 @@ type Phase = 'idle' | 'starting' | 'running' | 'stopping';
 type Request = {handle: string; timer?: number; running?: boolean; stopping?: boolean; writing?: boolean};
 const emptyOutput = {text: '', truncated: false};
 
-export function TerminalPanel({session, project}: {session: string; project: string}) {
+export function createTerminalBuffer() {
+  let output = emptyOutput;
+  let publish: ((value: typeof output) => void) | undefined;
+  return {
+    listen(listener: (value: typeof output) => void) {
+      publish = listener;
+      listener(output);
+      return () => { publish = undefined; };
+    },
+    reset() {
+      output = emptyOutput;
+      publish?.(output);
+    },
+    append(snapshot: TerminalSnapshot) {
+      if (!snapshot.output && !snapshot.truncated) return;
+      const room = terminalOutputLimit - snapshot.output.length;
+      output = {
+        text: (!snapshot.truncated && room > 0 ? output.text.slice(-room) : '') + snapshot.output.slice(-terminalOutputLimit),
+        truncated: output.truncated || snapshot.truncated || output.text.length > room,
+      };
+      publish?.(output);
+    },
+  };
+}
+
+export function TerminalPanel({session, project, isVisible}: {session: string; project: string; isVisible: boolean}) {
   const [phase, setPhase] = useState<Phase>('idle');
   const [notice, setNotice] = useState('Start a local shell for this project.');
   const [error, setError] = useState('');
   const [command, setCommand] = useState('');
   const [writing, setWriting] = useState(false);
+  const [buffer] = useState(createTerminalBuffer);
   const [output, setOutput] = useState(emptyOutput);
   const active = useRef<Request | null>(null);
   const commandInput = useRef<HTMLTextAreaElement>(null);
   const api = client();
+
+  useLayoutEffect(() => {
+    if (isVisible) return buffer.listen(setOutput);
+  }, [buffer, isVisible]);
 
   useLayoutEffect(() => () => {
     const request = active.current;
@@ -75,15 +106,7 @@ export function TerminalPanel({session, project}: {session: string; project: str
 
   function receive(request: Request, snapshot: TerminalSnapshot) {
     if (!isActive(request)) return;
-    if (snapshot.output || snapshot.truncated) {
-      setOutput(previous => {
-        const room = terminalOutputLimit - snapshot.output.length;
-        return {
-          text: (!snapshot.truncated && room > 0 ? previous.text.slice(-room) : '') + snapshot.output,
-          truncated: previous.truncated || snapshot.truncated || previous.text.length > room,
-        };
-      });
-    }
+    buffer.append(snapshot);
     if (snapshot.state === 'running') {
       if (!request.running) {
         request.running = true;
@@ -103,7 +126,7 @@ export function TerminalPanel({session, project}: {session: string; project: str
     if (active.current) return;
     const request: Request = {handle: crypto.randomUUID()};
     active.current = request;
-    setOutput(emptyOutput);
+    buffer.reset();
     setCommand('');
     setError('');
     setPhase('starting');
@@ -159,7 +182,7 @@ export function TerminalPanel({session, project}: {session: string; project: str
     </HStack>
     {error && <Text role="alert" type="supporting" wordBreak="break-word" style={{color: 'var(--color-error)'}}>{error}</Text>}
     {output.truncated && <Text type="supporting">Older terminal output was omitted.</Text>}
-    {(phase === 'running' || output.text) && <TerminalOutput text={output.text} label="Terminal output" />}
+    {(phase === 'running' || output.text) && <TerminalOutput isVisible={isVisible} text={output.text} label="Terminal output" />}
     {phase === 'running' && <form onSubmit={event => { event.preventDefault(); void submit(); }} onKeyDown={event => {
       if (event.target !== commandInput.current || event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
       event.preventDefault();

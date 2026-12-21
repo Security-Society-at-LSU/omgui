@@ -809,14 +809,14 @@ function WorkspaceContent() {
     ),
   };
 
-  const projectTool = useCallback((tile: keyof typeof projectPanels, {detached}: TileView) => {
+  const projectTool = useCallback((tile: keyof typeof projectPanels, {detached}: TileView, isVisible = true) => {
     if (!active?.project || active.id.startsWith('peer:')) {
       const action = tile === 'files' ? 'browse files' : tile === 'diff' ? 'view changes' : 'start a shell';
       return <Text role="status" color="secondary">Open a local chat in a registered project to {action}.</Text>;
     }
     const Panel = projectPanels[tile];
     const revision = tile === 'terminal' ? '' : projectsRevision;
-    return <Panel key={`${active.id}:${active.project}:${detached}:${revision}`} session={active.id} project={active.project} />;
+    return <Panel key={`${active.id}:${active.project}:${detached}:${revision}`} session={active.id} project={active.project} isVisible={isVisible} />;
   }, [active, projectsRevision]);
   const tiles: TileRenderers = {
     ...sharedTiles,
@@ -824,7 +824,7 @@ function WorkspaceContent() {
     files: useCallback(view => <FilesTile mode={fileViews.get(view.instance) ?? 'files'} onChange={mode => setFileView(view.instance, mode)}
       files={projectTool('files', view)} diff={projectTool('diff', view)} />, [fileViews, setFileView, projectTool]),
     terminal: useCallback(view => <TerminalTile shown={view.shown} detached={view.detached}
-      local={projectTool('terminal', view)} remote={<RemoteShellPanel />} />, [projectTool]),
+      local={isVisible => projectTool('terminal', view, isVisible)} remote={<RemoteShellPanel />} />, [projectTool]),
     surfaces,
     'screen.models': useCallback(({instance}) => (
       <ModelsScreen session={id} project={newProject} harness={localHarness} sessionProject={active?.project}
