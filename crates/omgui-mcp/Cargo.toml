@@ -18,7 +18,7 @@ omgui-task.workspace = true
 omgui-tls.workspace = true
 omgui-util-api.workspace = true
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
-base64 = "0.22"
+base64 = "0.23"
 bytes.workspace = true
 futures.workspace = true
 http = "1"
