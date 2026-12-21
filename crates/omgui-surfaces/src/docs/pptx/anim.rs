@@ -59,15 +59,14 @@ impl Effect<'_> {
 
 fn target_keys(target: &Target, counts: &ParagraphCounts) -> impl Iterator<Item = Key> {
     let id = target.shape;
-    let range = if let TargetSub::Paragraphs(start, end) = target.sub {
+    let (range, paragraph) = if let TargetSub::Paragraphs(start, end) = target.sub {
+        let start = start as usize;
         let count = counts.get(&id).copied().unwrap_or(0);
-        let last = (end as usize).min(count.saturating_sub(1).max(start as usize));
-        Some(start as usize..=last)
+        (start..=(end as usize).min(count.saturating_sub(1).max(start)), true)
     } else {
-        None
+        (0..=0, false)
     };
-    let whole = range.is_none().then_some((id, None));
-    whole.into_iter().chain(range.into_iter().flatten().map(move |i| (id, Some(i))))
+    range.map(move |index| (id, paragraph.then_some(index)))
 }
 
 struct Plan {
@@ -95,7 +94,7 @@ impl Frame {
     }
 
     pub fn shape(&self, id: u32) -> ShapeState {
-        self.0.get(&(id, None)).map(Acc::state).unwrap_or_default()
+        self.0.get(&(id, None)).map_or_else(ShapeState::default, Acc::state)
     }
 
     pub fn paragraph(&self, id: u32, index: usize) -> Option<ShapeState> {
@@ -117,14 +116,15 @@ impl ShapeState {
     }
 }
 
-fn delay(c: &CommonTime) -> Option<f32> {
-    if c.start.is_empty() {
-        return Some(0.0);
-    }
-    c.start.iter().find_map(|c| match c.delay {
+fn milliseconds(time: Time) -> Option<f32> {
+    match time {
         Time::Ms(d) => Some(d as f32),
         Time::Indefinite => None,
-    })
+    }
+}
+
+fn delay(c: &CommonTime) -> Option<f32> {
+    if c.start.is_empty() { Some(0.0) } else { c.start.iter().find_map(|c| milliseconds(c.delay)) }
 }
 
 fn sequences<'a>(node: &'a TimeNode, main: &mut Option<&'a Sequence>, interactive: &mut Vec<&'a Sequence>, nested: bool) {
@@ -177,14 +177,8 @@ impl<'a> SlideAnimation<'a> {
         match node {
             TimeNode::Par(Container { common, children }) | TimeNode::Excl(Container { common, children }) => {
                 let b = begin + delay(common).unwrap_or(0.0);
-                let effect = match effect {
-                    None if common.preset_class.is_some() => Some(self.new_effect(common, b)),
-                    e => e,
-                };
-                let own = match common.duration {
-                    Some(Time::Ms(d)) => Some(d as f32),
-                    _ => None,
-                };
+                let effect = effect.or_else(|| common.preset_class.map(|_| self.new_effect(common, b)));
+                let own = common.duration.and_then(milliseconds);
                 let end = children.iter().fold(b, |end, child| end.max(self.walk(child, b, own.or(inherited), effect)));
                 let end = own.map_or(end, |d| b + d);
                 if let Some(e) = effect.filter(|&e| self.effects[e].begin == b && common.preset_class.is_some()) {
@@ -200,11 +194,7 @@ impl<'a> SlideAnimation<'a> {
                 let c = &bhv.common;
                 let b = begin + delay(c).unwrap_or(0.0);
                 let effect = effect.unwrap_or_else(|| self.new_effect(c, b));
-                let dur = match c.duration {
-                    Some(Time::Ms(d)) => d as f32,
-                    Some(Time::Indefinite) => 0.0,
-                    None => inherited.unwrap_or(0.0),
-                };
+                let dur = c.duration.map_or(inherited, milliseconds).unwrap_or(0.0);
                 let item = Item { begin: b, dur, bhv };
                 let end = b + item.total();
                 let e = &mut self.effects[effect];
@@ -291,7 +281,7 @@ impl<'a> SlideAnimation<'a> {
 
     fn describe(&self, e: &Effect<'_>) -> String {
         let mut keys = e.keys(&self.paragraphs).peekable();
-        let name = keys.peek().map(|(id, _)| self.name(*id)).unwrap_or_else(|| "slide".to_owned());
+        let name = keys.peek().map_or_else(|| "slide".to_owned(), |(id, _)| self.name(*id));
         let mut seen = HashSet::new();
         let mut paragraphs = keys.filter(|k| k.1.is_some() && seen.insert(*k)).filter_map(|k| k.1);
         let target = match (paragraphs.next(), paragraphs.last()) {
@@ -312,25 +302,19 @@ impl<'a> SlideAnimation<'a> {
         let mut acc = HashMap::<Key, Acc>::new();
         let mut seen = HashSet::new();
         for e in &self.effects {
-            for key in e.keys(&self.paragraphs) {
-                if seen.insert(key) && e.common.preset_class == Some(PresetClass::Entrance) {
-                    acc.entry(key).or_default().base.visible = false;
-                }
-            }
             let t = if e.step < step { f32::INFINITY } else { elapsed_ms as f32 };
-            if e.step > step || t <= e.begin {
-                continue;
-            }
-            if e.common.preset_class == Some(PresetClass::Entrance) {
-                for key in e.keys(&self.paragraphs) {
-                    acc.entry(key).or_default().base.visible = true;
+            let pending = e.step > step || t <= e.begin;
+            for key in e.keys(&self.paragraphs) {
+                if (seen.insert(key) || !pending) && e.common.preset_class == Some(PresetClass::Entrance) {
+                    acc.entry(key).or_default().base.visible = !pending;
                 }
             }
+            if pending { continue; }
             let remove = e.common.fill.as_deref() == Some("remove");
             for item in &e.items {
                 let Some(target) = item.bhv.target.as_ref() else { continue };
                 let Some(p) = item.progress(t, remove) else { continue };
-                let xf = self.elements.get(&target.shape).map(|e| e.xfrm).unwrap_or_default();
+                let xf = self.elements.get(&target.shape).map_or_else(Xfrm::default, |e| e.xfrm);
                 let (sw, sh) = self.size;
                 let vars = Vars { x: (xf.x + xf.width / 2.0) / sw, y: (xf.y + xf.height / 2.0) / sh, w: xf.width / sw, h: xf.height / sh };
                 for key in target_keys(target, &self.paragraphs) {
@@ -490,18 +474,14 @@ fn keyframe_value<'v>(keys: &'v [Keyframe], p: f32, discrete: bool, vars: &Vars)
     let value = if discrete || i + 1 >= n {
         a
     } else {
-        let b = value_of(&keys[i + 1].value, vars).0;
-        let span = time(i + 1) - time(i);
-        let f = if span > 0.0 { ((p - time(i)) / span).clamp(0.0, 1.0) } else { 1.0 };
-        match (a, b) {
-            (Some(a), Some(b)) => Some(a + (b - a) * f),
-            (a, _) => a,
-        }
+        a.map(|a| {
+            let Some(b) = value_of(&keys[i + 1].value, vars).0 else { return a };
+            let span = time(i + 1) - time(i);
+            let f = if span > 0.0 { ((p - time(i)) / span).clamp(0.0, 1.0) } else { 1.0 };
+            a + (b - a) * f
+        })
     };
-    let value = match (&keys[i].formula, value) {
-        (Some(fmla), Some(v)) => eval(fmla, vars, Some(v)),
-        _ => value,
-    };
+    let value = value.and_then(|v| keys[i].formula.as_deref().map_or(Some(v), |fmla| eval(fmla, vars, Some(v))));
     (value, text.filter(|_| a.is_none()))
 }
 
@@ -723,14 +703,13 @@ pub(crate) fn transition(t: &SlideTransition) -> (Transition, Option<String>) {
     let effect = t.effect.as_deref();
     let (kind, exact) = match effect {
         None | Some("cut") => (TransitionKind::Cut, true),
-        Some("fade") => (TransitionKind::Fade, true),
+        Some("fade" | "morph") => (TransitionKind::Fade, true),
         Some("push") => (TransitionKind::Push, true),
         Some("wipe") => (TransitionKind::Wipe, true),
         Some("cover") => (TransitionKind::Cover, true),
         Some("pull") => (TransitionKind::Uncover, true),
         Some("split") => (TransitionKind::Split, true),
         Some("zoom") => (TransitionKind::Zoom, true),
-        Some("morph") => (TransitionKind::Fade, true),
         Some("pan" | "conveyor") => (TransitionKind::Push, false),
         Some("reveal") => (TransitionKind::Uncover, false),
         Some("warp" | "flythrough" | "newsflash") => (TransitionKind::Zoom, false),

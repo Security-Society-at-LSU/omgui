@@ -114,10 +114,7 @@ pub(crate) fn raw_xfrm(xfrm: &Node) -> RawXfrm {
     let pair = |name: &str, a: &str, b: &str| xfrm.child(name).map(|n| (n.num(a).unwrap_or(0.0), n.num(b).unwrap_or(0.0)));
     let (x, y) = pair("off", "x", "y").unwrap_or_default();
     let (cx, cy) = pair("ext", "cx", "cy").unwrap_or_default();
-    let child = match (pair("chOff", "x", "y"), pair("chExt", "cx", "cy")) {
-        (Some((a, b)), Some((c, d))) => Some((a, b, c, d)),
-        _ => None,
-    };
+    let child = pair("chOff", "x", "y").zip(pair("chExt", "cx", "cy")).map(|((a, b), (c, d))| (a, b, c, d));
     RawXfrm {
         x,
         y,
@@ -131,7 +128,7 @@ pub(crate) fn raw_xfrm(xfrm: &Node) -> RawXfrm {
 }
 
 impl Map {
-    pub const ROOT: Map = Map { sx: 1.0 / EMU_PER_POINT, sy: 1.0 / EMU_PER_POINT, tx: 0.0, ty: 0.0 };
+    pub const ROOT: Self = Self { sx: 1.0 / EMU_PER_POINT, sy: 1.0 / EMU_PER_POINT, tx: 0.0, ty: 0.0 };
 
     pub fn xfrm(&self, r: &RawXfrm) -> Xfrm {
         Xfrm {
@@ -145,11 +142,11 @@ impl Map {
         }
     }
 
-    pub fn group(&self, r: &RawXfrm) -> Map {
+    pub fn group(&self, r: &RawXfrm) -> Self {
         let (chx, chy, chcx, chcy) = r.child.unwrap_or((r.x, r.y, r.cx, r.cy));
         let kx = if chcx > 0.0 { r.cx / chcx } else { 1.0 };
         let ky = if chcy > 0.0 { r.cy / chcy } else { 1.0 };
-        Map {
+        Self {
             sx: self.sx * kx,
             sy: self.sy * ky,
             tx: self.tx + self.sx * (r.x - chx * kx),
@@ -157,8 +154,8 @@ impl Map {
         }
     }
 
-    fn offset(&self, r: &RawXfrm) -> Map {
-        Map { tx: self.tx + self.sx * r.x, ty: self.ty + self.sy * r.y, ..*self }
+    fn offset(&self, r: &RawXfrm) -> Self {
+        Self { tx: self.tx + self.sx * r.x, ty: self.ty + self.sy * r.y, ..*self }
     }
 }
 
@@ -444,11 +441,8 @@ impl Loader<'_, '_> {
         let child_scope = Scope { depth: s.depth + 1, ..*s };
         let mut out = Vec::new();
         for child in &tree.children {
-            if s.origin != Origin::Slide && placeholder_of(child).is_some() {
-                continue;
-            }
-            if let Some(element) = self.element(&child_scope, child, map, group_fill)? {
-                out.push(element);
+            if s.origin == Origin::Slide || placeholder_of(child).is_none() {
+                out.extend(self.element(&child_scope, child, map, group_fill)?);
             }
         }
         Ok(out)
@@ -631,19 +625,16 @@ impl Loader<'_, '_> {
                     .filter_map(|g| Some((g.percent("pos", 0.0), colors.color_in(g)?)))
                     .collect();
                 stops.sort_by(|a, b| a.0.total_cmp(&b.0));
-                let kind = match node.child("path") {
-                    Some(p) => GradientKind::Path {
-                        shape: p.attr("path").unwrap_or("circle").to_owned(),
-                        focus: rect_percent(p.child("fillToRect")),
-                    },
-                    None => {
-                        let lin = node.child("lin");
-                        GradientKind::Linear {
-                            angle: lin.and_then(|l| l.num("ang")).unwrap_or(0.0) as f32 / 60_000.0,
-                            scaled: lin.and_then(|l| l.flag("scaled")).unwrap_or(false),
-                        }
+                let kind = node.child("path").map_or_else(|| {
+                    let lin = node.child("lin");
+                    GradientKind::Linear {
+                        angle: lin.and_then(|l| l.num("ang")).unwrap_or(0.0) as f32 / 60_000.0,
+                        scaled: lin.and_then(|l| l.flag("scaled")).unwrap_or(false),
                     }
-                };
+                }, |path| GradientKind::Path {
+                    shape: path.attr("path").unwrap_or("circle").to_owned(),
+                    focus: rect_percent(path.child("fillToRect")),
+                });
                 Fill::Gradient(Gradient { stops, kind, rotate_with_shape: node.flag("rotWithShape").unwrap_or(true) })
             }
             "pattFill" => {
@@ -713,18 +704,12 @@ impl Loader<'_, '_> {
     }
 
     fn smart_art(&mut self, s: &Scope<'_>, ids: &Node, map: &Map, raw: &RawXfrm, name: &str) -> Result<Option<ElementKind>> {
-        let mut drawing = None;
-        if let Some(data_part) = ids.rel_attr("dm").and_then(|id| s.rels.part(id))
-            && let Some(data) = self.xml(data_part)?
-        {
-            drawing = data.find("dataModelExt").and_then(|e| e.attr("relId")).and_then(|id| s.rels.part(id));
-        }
+        let data = ids.rel_attr("dm").and_then(|id| s.rels.part(id)).map(|part| self.xml(part)).transpose()?.flatten();
+        let drawing = data.and_then(|d| s.rels.part(d.find("dataModelExt")?.attr("relId")?));
         let drawing = drawing.or_else(|| {
             let mut all = s.rels.entries.iter().filter(|r| r.kind.ends_with("/diagramDrawing"));
-            match (all.next(), all.next()) {
-                (Some(only), None) => Some(only.target.as_str()),
-                _ => None,
-            }
+            let only = all.next()?;
+            all.next().is_none().then_some(only.target.as_str())
         });
         let Some(part) = drawing else {
             return self.skip(format!("SmartArt {name} has no drawing part and is not drawn"));

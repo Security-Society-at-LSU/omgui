@@ -141,7 +141,7 @@ pub(crate) fn draw(px: &mut PixmapMut, chart: &Chart, w: f32, h: f32, fonts: &Fo
                 .map(move |(i, c)| (Cow::Borrowed(c.as_str()), point_color(s, i)))).collect()
         } else {
             chart.plots.iter().flat_map(|p| &p.series).enumerate().map(|(i, s)| {
-                let name = s.name.as_deref().map(Cow::Borrowed).unwrap_or_else(|| format!("Series {}", i + 1).into());
+                let name = s.name.as_deref().map_or_else(|| format!("Series {}", i + 1).into(), Cow::Borrowed);
                 (name, s.color)
             }).collect()
         };
@@ -217,13 +217,19 @@ fn draw_pie(pen: &mut Pen, plot: &ChartPlot, doughnut: bool, (l, t, r, b): (f32,
 }
 
 fn axis_deleted(chart: &Chart, kinds: &[&str]) -> bool {
-    chart.axes.iter().filter(|a| kinds.contains(&a.kind.as_str())).all(|a| a.deleted) && chart.axes.iter().any(|a| kinds.contains(&a.kind.as_str()))
+    let mut axes = chart.axes.iter().filter(|a| kinds.contains(&a.kind.as_str()));
+    axes.next().is_some_and(|first| first.deleted && axes.all(|axis| axis.deleted))
 }
 
 fn draw_category(pen: &mut Pen, chart: &Chart, (l, t, r, b): (f32, f32, f32, f32)) {
-    let categories = chart.plots.iter().flat_map(|p| &p.series)
-        .map(|s| s.categories.as_slice()).max_by_key(|c| c.len()).unwrap_or_default();
-    let ncat = chart.plots.iter().flat_map(|p| &p.series).map(|s| s.values.len()).max().unwrap_or(0).max(categories.len());
+    let mut categories: &[String] = &[];
+    let mut ncat = 0usize;
+    for series in chart.plots.iter().flat_map(|p| &p.series) {
+        if series.categories.len() >= categories.len() {
+            categories = &series.categories;
+        }
+        ncat = ncat.max(series.values.len()).max(categories.len());
+    }
     if ncat == 0 {
         return;
     }
@@ -271,15 +277,16 @@ fn draw_category(pen: &mut Pen, chart: &Chart, (l, t, r, b): (f32, f32, f32, f32
         let f = ((v - vmin) / (vmax - vmin)) as f32;
         if horizontal { pl + f * span } else { pb - f * span }
     };
-    let cat = |i: usize| if horizontal { pb - band * (i + 1) as f32 } else { pl + band * i as f32 };
     let edge = |i: usize| if horizontal { pb - band * i as f32 } else { pl + band * i as f32 };
-    let grid = |pen: &mut Pen, at: f32| {
+    let cat = |i: usize| edge(i + usize::from(horizontal));
+    let rect = |pen: &mut Pen, along, across, length, width, color| {
         if horizontal {
-            pen.rect(at - 0.375, pt, 0.75, pb - pt, GRID);
+            pen.rect(across, along, width, length, color);
         } else {
-            pen.rect(pl, at - 0.375, pr - pl, 0.75, GRID);
+            pen.rect(along, across, length, width, color);
         }
     };
+    let grid = |pen: &mut Pen, at: f32| rect(pen, if horizontal { pt } else { pl }, at - 0.375, len, 0.75, GRID);
     let label = |pen: &mut Pen, text: &str, at: f32, below: bool| {
         let (point, anchor) = if below { ((at, pb + 4.0), (0.5, 0.0)) } else { ((pl - 4.0, at), (1.0, 0.5)) };
         pen.text(text, point, anchor, LABEL, TEXT);
@@ -290,13 +297,9 @@ fn draw_category(pen: &mut Pen, chart: &Chart, (l, t, r, b): (f32, f32, f32, f32
     }
     let zero = val(0.0f64.clamp(vmin, vmax));
     grid(pen, zero);
+    let tick = if horizontal { zero - 4.0 } else { zero };
     for i in 0..=ncat {
-        let p = edge(i);
-        if horizontal {
-            pen.rect(zero - 4.0, p - 0.375, 4.0, 0.75, GRID);
-        } else {
-            pen.rect(p - 0.375, zero, 0.75, 4.0, GRID);
-        }
+        rect(pen, edge(i) - 0.375, tick, 0.75, 4.0, GRID);
     }
     if show_cat {
         let span = if horizontal { lh } else { widest + 4.0 };
@@ -321,13 +324,12 @@ fn draw_category(pen: &mut Pen, chart: &Chart, (l, t, r, b): (f32, f32, f32, f32
                 let n = if stacked { 1 } else { p.series.len().max(1) };
                 let group = band / 2.5;
                 let bar = group / n as f32;
-                let mut pos_base = vec![0.0f64; ncat];
-                let mut neg_base = vec![0.0f64; ncat];
+                let mut bases = vec![[0.0f64; 2]; if stacked { ncat } else { 0 }];
                 for (si, s) in p.series.iter().enumerate() {
                     for (c, v) in s.values.iter().enumerate().take(ncat) {
                         let Some(v) = v.map(|v| norm(c, v)) else { continue };
                         let (from, to) = if stacked {
-                            let base = if v >= 0.0 { &mut pos_base[c] } else { &mut neg_base[c] };
+                            let base = &mut bases[c][usize::from(v >= 0.0)];
                             let from = *base;
                             *base += v;
                             (from, *base)
@@ -335,25 +337,21 @@ fn draw_category(pen: &mut Pen, chart: &Chart, (l, t, r, b): (f32, f32, f32, f32
                             (0.0f64.clamp(vmin, vmax), v)
                         };
                         let start = cat(c) + (band - group) / 2.0 + if stacked { 0.0 } else { bar * si as f32 };
-                        let color = point_color(s, c);
-                        if horizontal {
-                            pen.rect(val(from), start, val(to) - val(from), bar, color);
-                        } else {
-                            pen.rect(start, val(to), bar, val(from) - val(to), color);
-                        }
+                        let (low, high) = if horizontal { (val(from), val(to)) } else { (val(to), val(from)) };
+                        rect(pen, start, low, bar, high - low, point_color(s, c));
                     }
                 }
             }
             ChartKind::Area => {
                 let mut base = vec![0.0f64; ncat];
+                let mut tops = Vec::new();
                 for s in &p.series {
-                    let tops: Vec<f64> = (0..ncat).map(|c| norm(c, s.values.get(c).copied().flatten().unwrap_or(0.0)) + if stacked { base[c] } else { 0.0 }).collect();
+                    tops.clear();
+                    tops.extend(base.iter().enumerate().map(|(c, &v)| norm(c, s.values.get(c).copied().flatten().unwrap_or(0.0)) + v));
                     let top = tops.iter().enumerate().map(|(c, v)| point(c, *v));
                     let bottom = base.iter().enumerate().rev().map(|(c, v)| point(c, *v));
                     pen.path(top.chain(bottom), true, Some(s.color), None);
-                    if stacked {
-                        base = tops;
-                    }
+                    if stacked { std::mem::swap(&mut base, &mut tops); }
                 }
             }
             _ => {

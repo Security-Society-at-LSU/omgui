@@ -283,15 +283,9 @@ fn preset_color(name: &str) -> Option<[u8; 3]> {
         return None;
     }
     let lower = name.to_ascii_lowercase();
-    let full = if let Some(rest) = lower.strip_prefix("dk") {
-        format!("dark{rest}")
-    } else if let Some(rest) = lower.strip_prefix("lt") {
-        format!("light{rest}")
-    } else if let Some(rest) = lower.strip_prefix("med") {
-        if rest.starts_with("ium") { lower.clone() } else { format!("medium{rest}") }
-    } else {
-        lower
-    };
+    let full = [("dk", "dark"), ("lt", "light"), ("med", "medium")].into_iter()
+        .find_map(|(abbr, full)| lower.strip_prefix(abbr).filter(|_| !lower.starts_with(full)).map(|rest| format!("{full}{rest}")))
+        .unwrap_or(lower);
     let full = full.replace("grey", "gray");
     let color = full.parse::<svgtypes::Color>().ok()?;
     (color.alpha == 255).then_some([color.red, color.green, color.blue])

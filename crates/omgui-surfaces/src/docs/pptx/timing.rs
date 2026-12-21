@@ -16,24 +16,31 @@ pub(crate) fn parse_timing(node: &Node, colors: Colors<'_>) -> Timing {
     Timing { root, builds }
 }
 
-fn children(node: &Node, colors: Colors<'_>) -> Vec<TimeNode> {
-    node.path(&["cTn", "childTnLst"]).map(|l| l.children.iter().filter_map(|c| time_node(c, colors)).collect()).unwrap_or_default()
-}
-
 fn time_node(node: &Node, colors: Colors<'_>) -> Option<TimeNode> {
-    let common = || common_time(node.child("cTn"));
     Some(match node.name.as_str() {
-        "par" => TimeNode::Par(Container { common: common(), children: children(node, colors) }),
-        "excl" => TimeNode::Excl(Container { common: common(), children: children(node, colors) }),
-        "seq" => TimeNode::Seq(Sequence {
-            common: common(),
-            children: children(node, colors),
-            concurrent: node.flag("concurrent").unwrap_or(false),
-            next_action: node.attr("nextAc").map(str::to_owned),
-            prev_action: node.attr("prevAc").map(str::to_owned),
-            next_conditions: conditions(node.child("nextCondLst")),
-            prev_conditions: conditions(node.child("prevCondLst")),
-        }),
+        tag @ ("par" | "excl" | "seq") => {
+            let ctn = node.child("cTn");
+            let common = common_time(ctn);
+            let mut children = Vec::new();
+            if let Some(list) = ctn.and_then(|c| c.child("childTnLst")) {
+                for child in &list.children {
+                    children.extend(time_node(child, colors));
+                }
+            }
+            match tag {
+                "par" => TimeNode::Par(Container { common, children }),
+                "excl" => TimeNode::Excl(Container { common, children }),
+                _ => TimeNode::Seq(Sequence {
+                    common,
+                    children,
+                    concurrent: node.flag("concurrent").unwrap_or(false),
+                    next_action: node.attr("nextAc").map(str::to_owned),
+                    prev_action: node.attr("prevAc").map(str::to_owned),
+                    next_conditions: conditions(node.child("nextCondLst")),
+                    prev_conditions: conditions(node.child("prevCondLst")),
+                }),
+            }
+        }
         "audio" | "video" | "cmd" => {
             let base = node.child("cMediaNode").unwrap_or(node);
             let behavior = node.child("cBhvr").or_else(|| base.child("cBhvr"));
@@ -83,7 +90,7 @@ fn behavior(node: &Node, colors: Colors<'_>) -> Option<Behavior> {
         },
         "animRot" => BehaviorKind::Rotate { from: angle("from"), to: angle("to"), by: angle("by") },
         "animMotion" => BehaviorKind::Motion {
-            path: node.attr("path").map(motion_path).unwrap_or_default(),
+            path: node.attr("path").map_or_else(Vec::new, motion_path),
             origin: str_attr("origin"),
             path_edit_mode: str_attr("pathEditMode"),
             rotate: angle("rAng").unwrap_or(0.0),
@@ -132,33 +139,29 @@ fn common_time(ctn: Option<&Node>) -> CommonTime {
     let Some(ctn) = ctn else { return CommonTime::default() };
     CommonTime {
         id: ctn.uint("id").unwrap_or(0),
-        preset_class: ctn.attr("presetClass").and_then(|c| {
-            Some(match c {
-                "entr" => PresetClass::Entrance,
-                "exit" => PresetClass::Exit,
-                "emph" => PresetClass::Emphasis,
-                "path" => PresetClass::Path,
-                "verb" => PresetClass::Verb,
-                "mediacall" => PresetClass::MediaCall,
-                _ => return None,
-            })
-        }),
+        preset_class: match ctn.attr("presetClass") {
+            Some("entr") => Some(PresetClass::Entrance),
+            Some("exit") => Some(PresetClass::Exit),
+            Some("emph") => Some(PresetClass::Emphasis),
+            Some("path") => Some(PresetClass::Path),
+            Some("verb") => Some(PresetClass::Verb),
+            Some("mediacall") => Some(PresetClass::MediaCall),
+            _ => None,
+        },
         preset_id: ctn.uint("presetID"),
         preset_subtype: ctn.uint("presetSubtype"),
-        node_type: ctn.attr("nodeType").and_then(|t| {
-            Some(match t {
-                "clickEffect" => NodeType::ClickEffect,
-                "withEffect" => NodeType::WithEffect,
-                "afterEffect" => NodeType::AfterEffect,
-                "mainSeq" => NodeType::MainSequence,
-                "interactiveSeq" => NodeType::InteractiveSequence,
-                "clickPar" => NodeType::ClickPar,
-                "withGroup" => NodeType::WithGroup,
-                "afterGroup" => NodeType::AfterGroup,
-                "tmRoot" => NodeType::TimingRoot,
-                _ => return None,
-            })
-        }),
+        node_type: match ctn.attr("nodeType") {
+            Some("clickEffect") => Some(NodeType::ClickEffect),
+            Some("withEffect") => Some(NodeType::WithEffect),
+            Some("afterEffect") => Some(NodeType::AfterEffect),
+            Some("mainSeq") => Some(NodeType::MainSequence),
+            Some("interactiveSeq") => Some(NodeType::InteractiveSequence),
+            Some("clickPar") => Some(NodeType::ClickPar),
+            Some("withGroup") => Some(NodeType::WithGroup),
+            Some("afterGroup") => Some(NodeType::AfterGroup),
+            Some("tmRoot") => Some(NodeType::TimingRoot),
+            _ => None,
+        },
         duration: time(ctn.attr("dur")),
         repeat_count: ctn.attr("repeatCount").and_then(|r| match r {
             "indefinite" => Some(f32::INFINITY),
@@ -176,8 +179,7 @@ fn common_time(ctn: Option<&Node>) -> CommonTime {
 }
 
 fn conditions(list: Option<&Node>) -> Vec<Condition> {
-    let Some(list) = list else { return Vec::new() };
-    list.all("cond")
+    list.into_iter().flat_map(|list| list.all("cond"))
         .map(|c| Condition {
             delay: time(c.attr("delay")).unwrap_or(Time::Ms(0)),
             event: c.attr("evt").map(str::to_owned),
@@ -283,9 +285,8 @@ pub(crate) fn parse_transition(node: &Node) -> SlideTransition {
             .unwrap_or(speed_ms),
         speed,
         direction: effect.and_then(|e| e.attr("dir")).map(str::to_owned),
-        options: effect
-            .map(|e| e.attrs.iter().filter(|(k, _)| k != "dir" && !k.starts_with("xmlns")).cloned().collect())
-            .unwrap_or_default(),
+        options: effect.into_iter().flat_map(|e| &e.attrs)
+            .filter(|(k, _)| k != "dir" && !k.starts_with("xmlns")).cloned().collect(),
         advance_on_click: node.flag("advClick").unwrap_or(true),
         advance_after_ms: node.uint("advTm"),
     }

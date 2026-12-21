@@ -14,10 +14,8 @@ pub(crate) fn parse_chart(root: &Node, colors: Colors<'_>) -> Chart {
             return Some(rich);
         }
         let mut series = plots.iter().flat_map(|p| &p.series);
-        match (series.next(), series.next(), deleted) {
-            (Some(only), None, false) => only.name.clone(),
-            _ => None,
-        }
+        let only = series.next()?;
+        only.name.as_ref().filter(|_| !deleted && series.next().is_none()).cloned()
     });
     let legend = chart.child("legend").map(|l| match val(l, "legendPos") {
         Some("l") => LegendPosition::Left,
@@ -68,7 +66,7 @@ fn plot(p: &Node, colors: Colors<'_>) -> ChartPlot {
     };
     let bar = matches!(kind, ChartKind::Bar { .. });
     let pie = matches!(kind, ChartKind::Pie { .. });
-    let vary_colors = p.child("varyColors").map(|v| v.flag("val").unwrap_or(true)).unwrap_or(false);
+    let vary_colors = p.child("varyColors").is_some_and(|v| v.flag("val").unwrap_or(true));
     let vary = vary_colors && (pie || p.all("ser").nth(1).is_none());
     let series = p.all("ser").enumerate().map(|(i, s)| series(s, i, vary, colors)).collect();
     ChartPlot {
@@ -123,10 +121,8 @@ fn fill_color(sp_pr: Option<&Node>, colors: Colors<'_>) -> Option<Color> {
 
 fn series(s: &Node, position: usize, vary: bool, colors: Colors<'_>) -> Series {
     let index = s.child("idx").and_then(|i| i.int("val")).map_or(position, |i| i.max(0) as usize);
-    let name = s.child("tx").and_then(|tx| match tx.child("v") {
-        Some(v) => Some(v.text.trim().to_owned()),
-        None => cache(Some(tx), Some).into_iter().flatten().next().map(str::to_owned),
-    });
+    let name = s.child("tx").and_then(|tx| tx.child("v").map(|v| v.text.trim())
+        .or_else(|| cache(Some(tx), Some).into_iter().flatten().next())).map(str::to_owned);
     let scatter = s.child("xVal").is_some() || s.child("yVal").is_some();
     let (categories, values, x_values) = if scatter {
         (Vec::new(), numbers(s.child("yVal")), numbers(s.child("xVal")))

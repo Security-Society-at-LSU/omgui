@@ -95,16 +95,12 @@ impl FontRef {
 
 const WIDTH_SAMPLE: &str = "The quick brown fox jumps over the lazy dog 0123456789 Head Table with merged cells and style";
 
-fn office_metrics(family: &str) -> Option<((f32, f32), f32, f32)> {
-    Some(match family {
-        "calibri" | "calibri light" => ((39.497, 40.266), 0.952, 0.269),
-        "cambria" => ((39.304, 40.6), 0.9, 0.25),
-        _ => return None,
-    })
-}
-
 fn emulate(mut font: FontRef, family: &str, bold: bool) -> FontRef {
-    let Some(((regular, heavy), ascent, descent)) = office_metrics(family) else { return font };
+    let (regular, heavy, ascent, descent) = match family {
+        "calibri" | "calibri light" => (39.497, 40.266, 0.952, 0.269),
+        "cambria" => (39.304, 40.6, 0.9, 0.25),
+        _ => return font,
+    };
     let target = if bold { heavy } else { regular };
     let own: f32 = WIDTH_SAMPLE.chars().map(|c| font.face.advance(font.glyph(c))).sum();
     if own > 0.0 {
@@ -284,32 +280,24 @@ const ESCAPEMENT_SCALE: f32 = 0.58;
 const SMALL_CAPS_SCALE: f32 = 0.8;
 
 fn metrics(font: &Option<FontRef>, size: f32) -> (f32, f32) {
-    match font {
-        Some(f) => (f.ascent * size, f.descent * size),
-        None => (0.8 * size, 0.2 * size),
-    }
+    let (ascent, descent) = font.as_ref().map_or((0.8, 0.2), |font| (font.ascent, font.descent));
+    (ascent * size, descent * size)
 }
 
 fn symbol_char(wingdings: bool, c: char) -> char {
-    if wingdings {
-        match c {
-            '§' => '▪',
-            'Ø' => '➢',
-            'ü' => '✓',
-            'q' => '❑',
-            'v' => '❖',
-            'n' => '■',
-            'l' => '●',
-            'o' => '□',
-            'Ü' => '➤',
-            'à' => '➔',
-            'è' => '➔',
-            _ => '•',
-        }
-    } else if c == '·' {
-        '•'
-    } else {
-        c
+    match c {
+        _ if !wingdings => if c == '·' { '•' } else { c },
+        '§' => '▪',
+        'Ø' => '➢',
+        'ü' => '✓',
+        'q' => '❑',
+        'v' => '❖',
+        'n' => '■',
+        'l' => '●',
+        'o' => '□',
+        'Ü' => '➤',
+        'à' | 'è' => '➔',
+        _ => '•',
     }
 }
 
@@ -632,41 +620,35 @@ pub(crate) fn draw_line(pixmap: &mut PixmapMut, line: &Line, ts: Transform, alph
         }
         let baseline = line.baseline - seg.rise;
         let size = seg.size;
-        match &seg.font {
-            Some(font) => {
-                let skew = if font.fake_italic { 0.2 } else { 0.0 };
-                let mut pb = PathBuilder::new();
-                for g in &seg.glyphs {
-                    if g.ch.is_whitespace() {
-                        continue;
-                    }
-                    let Some(path) = font.face.outline(g.id) else { continue };
-                    let ox = seg.x + g.x;
-                    let sx = size * font.stretch;
-                    super::geometry::append_mapped(&mut pb, &path, |p, _| {
-                        Point::from_xy(ox + (p.x - skew * p.y) * sx, baseline + p.y * size)
-                    });
-                }
-                if let Some(path) = pb.finish() {
-                    let p = paint(seg.color, alpha);
-                    pixmap.fill_path(&path, &p, FillRule::Winding, ts, None);
-                    if font.fake_bold {
-                        let stroke = Stroke { width: size * 0.04, ..Stroke::default() };
-                        pixmap.stroke_path(&path, &p, &stroke, ts, None);
-                    }
+        let mut pb = PathBuilder::new();
+        let glyphs = seg.glyphs.iter().filter(|glyph| !glyph.ch.is_whitespace());
+        let stroke_width = if let Some(font) = &seg.font {
+            let skew = if font.fake_italic { 0.2 } else { 0.0 };
+            let sx = size * font.stretch;
+            for g in glyphs {
+                let Some(path) = font.face.outline(g.id) else { continue };
+                let ox = seg.x + g.x;
+                super::geometry::append_mapped(&mut pb, &path, |p, _| {
+                    Point::from_xy(ox + (p.x - skew * p.y) * sx, baseline + p.y * size)
+                });
+            }
+            font.fake_bold.then_some(size * 0.04)
+        } else {
+            for g in glyphs {
+                if let Some(r) = Rect::from_xywh(seg.x + g.x + size * 0.05, baseline - size * 0.7, (g.advance - size * 0.1).max(0.1), size * 0.7) {
+                    pb.push_rect(r);
                 }
             }
-            None => {
-                let mut pb = PathBuilder::new();
-                for g in seg.glyphs.iter().filter(|g| !g.ch.is_whitespace()) {
-                    if let Some(r) = Rect::from_xywh(seg.x + g.x + size * 0.05, baseline - size * 0.7, (g.advance - size * 0.1).max(0.1), size * 0.7) {
-                        pb.push_rect(r);
-                    }
-                }
-                if let Some(path) = pb.finish() {
-                    let stroke = Stroke { width: (size * 0.08).max(0.5), ..Stroke::default() };
-                    pixmap.stroke_path(&path, &paint(seg.color, alpha), &stroke, ts, None);
-                }
+            Some((size * 0.08).max(0.5))
+        };
+        if let Some(path) = pb.finish() {
+            let paint = paint(seg.color, alpha);
+            if seg.font.is_some() {
+                pixmap.fill_path(&path, &paint, FillRule::Winding, ts, None);
+            }
+            if let Some(width) = stroke_width {
+                let stroke = Stroke { width, ..Stroke::default() };
+                pixmap.stroke_path(&path, &paint, &stroke, ts, None);
             }
         }
         let thick = (size * 0.06).max(0.5);

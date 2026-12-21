@@ -113,13 +113,13 @@ fn into_rgba(pixmap: Pixmap) -> Rgba {
 
 fn element_box(e: &Element, page: crate::docs::PageSize) -> Xfrm {
     let x = e.xfrm;
-    if x.width > 0.0 || x.height > 0.0 || e.placeholder.is_none() {
+    let Some(ph) = &e.placeholder else { return x };
+    if x.width > 0.0 || x.height > 0.0 {
         return x;
     }
     let (w, h) = (page.width, page.height);
-    let kind = e.placeholder.as_ref().map(|p| p.kind.as_str()).unwrap_or_default();
     let (bx, by, bw, bh) =
-        if matches!(kind, "title" | "ctrTitle") { (w * 0.05, h * 0.04, w * 0.9, h * 0.16) } else { (w * 0.05, h * 0.24, w * 0.9, h * 0.7) };
+        if matches!(ph.kind.as_str(), "title" | "ctrTitle") { (w * 0.05, h * 0.04, w * 0.9, h * 0.16) } else { (w * 0.05, h * 0.24, w * 0.9, h * 0.7) };
     Xfrm { x: bx, y: by, width: bw, height: bh, ..x }
 }
 
@@ -254,7 +254,7 @@ fn text_bounds(lines: &[TextLine]) -> Option<(TextRect, TextRect)> {
     Some(((l, t, w, h), (l - pad, t - pad, w + 2.0 * pad, h + 2.0 * pad)))
 }
 
-fn text_bounds_on_slide(layout: TextLayout, text_ts: Transform) -> Option<Rect> {
+fn text_bounds_on_slide(layout: &TextLayout, text_ts: Transform) -> Option<Rect> {
     let (_, ink) = text_bounds(&layout.lines)?;
     device_rect(&text_ts.pre_concat(layout.to_local), ink, 2.0)
 }
@@ -299,7 +299,7 @@ fn element_bounds(ctx: &Ctx, e: &Element, xf: &Xfrm, slide_ts: Transform) -> Opt
             if let Some(text) = &shape.text {
                 let (text_ts, mirrored) = text_space(ts, w);
                 let layout = text_layout::layout(text, text_rect(text, xf, mirrored, || rect), ctx.fonts);
-                bounds = union(bounds, text_bounds_on_slide(layout, text_ts));
+                bounds = union(bounds, text_bounds_on_slide(&layout, text_ts));
             }
         }
         ElementKind::Picture(pic) => {
@@ -311,7 +311,7 @@ fn element_bounds(ctx: &Ctx, e: &Element, xf: &Xfrm, slide_ts: Transform) -> Opt
                 let pad = cell.borders.iter().flatten().map(|l| line_pad(Some(l))).fold(0.0, f32::max) + 2.0;
                 bounds = union(bounds, device_rect(&ts, rect, pad));
                 let layout = text_layout::layout(&cell.text, cell_text_rect(rect, mirrored.then_some(w)), ctx.fonts);
-                bounds = union(bounds, text_bounds_on_slide(layout, text_ts));
+                bounds = union(bounds, text_bounds_on_slide(&layout, text_ts));
             }
         }
         ElementKind::Chart(_) => {}
@@ -707,14 +707,10 @@ fn dash_pattern(line: &Line) -> Option<StrokeDash> {
         },
     };
     let unit = line.width.max(0.75);
+    let flat = line.cap == LineCap::Flat;
     for [dash, gap] in pattern.as_chunks_mut::<2>().0 {
-        if line.cap == LineCap::Flat {
-            *dash = (*dash).max(0.01) * unit;
-            *gap = (*gap).max(0.01) * unit;
-        } else {
-            *dash = (*dash - 1.0).max(0.01) * unit;
-            *gap = (*gap + 1.0) * unit;
-        }
+        *dash = (if flat { *dash } else { *dash - 1.0 }).max(0.01) * unit;
+        *gap = (if flat { (*gap).max(0.01) } else { *gap + 1.0 }) * unit;
     }
     StrokeDash::new(pattern, 0.0)
 }
@@ -873,11 +869,8 @@ fn draw_shadow(ctx: &Ctx, px: &mut PixmapMut, outline: &Outline, style: &Outline
     let dev = device_scale(&ts);
     let blur = shadow.blur * dev;
     let pad = blur.ceil() + 2.0;
-    let mut bounds: Option<Rect> = None;
-    for sp in &outline.paths {
-        let Some(b) = sp.path.clone().transform(ts).map(|p| p.bounds()) else { continue };
-        bounds = union(bounds, Some(b)).or(bounds);
-    }
+    let bounds = outline.paths.iter().filter_map(|sp| sp.path.clone().transform(ts))
+        .fold(None, |bounds, path| union(bounds, Some(path.bounds())).or(bounds));
     let Some(bounds) = bounds else { return };
     let line_pad = line.map_or(0.0, |l| l.width * dev);
     let (bx, by) = ((bounds.left() - pad - line_pad).floor(), (bounds.top() - pad - line_pad).floor());
@@ -1023,22 +1016,24 @@ fn line_box(line: &TextLine, ts: &Transform) -> Option<TextBox> {
 fn collect_boxes(pres: &Presentation, fonts: &Fonts, elements: &[Element], parent: Transform, out: &mut Vec<TextBox>) {
     for e in elements.iter().filter(|e| !e.hidden) {
         let xf = element_box(e, pres.size);
+        let collect = |out: &mut Vec<TextBox>, text: &TextBody, rect: TextRect, text_ts: Transform| {
+            let layout = text_layout::layout(text, rect, fonts);
+            let ts = text_ts.pre_concat(layout.to_local);
+            out.extend(layout.lines.iter().filter_map(|l| line_box(l, &ts)));
+        };
+        let space = || text_space(parent.pre_concat(element_transform(&xf, false)), xf.width);
         match &e.kind {
             ElementKind::Group(children) => collect_boxes(pres, fonts, children, parent.pre_concat(element_transform(&xf, true)), out),
             ElementKind::Shape(shape) => {
                 let Some(text) = &shape.text else { continue };
-                let (text_ts, mirrored) = text_space(parent.pre_concat(element_transform(&xf, false)), xf.width);
+                let (ts, mirrored) = space();
                 let rect = text_rect(text, &xf, mirrored, || outline(&shape.geometry, xf.width, xf.height).text);
-                let layout = text_layout::layout(text, rect, fonts);
-                let ts = text_ts.pre_concat(layout.to_local);
-                out.extend(layout.lines.iter().filter_map(|l| line_box(l, &ts)));
+                collect(out, text, rect, ts);
             }
             ElementKind::Table(table) => {
-                let (text_ts, mirrored) = text_space(parent.pre_concat(element_transform(&xf, false)), xf.width);
+                let (ts, mirrored) = space();
                 for (cell, rect) in table_cells(table, fonts) {
-                    let layout = text_layout::layout(&cell.text, cell_text_rect(rect, mirrored.then_some(xf.width)), fonts);
-                    let ts = text_ts.pre_concat(layout.to_local);
-                    out.extend(layout.lines.iter().filter_map(|l| line_box(l, &ts)));
+                    collect(out, &cell.text, cell_text_rect(rect, mirrored.then_some(xf.width)), ts);
                 }
             }
             _ => {}
