@@ -446,11 +446,14 @@ fn omp_serves_session_mcp_servers_from_a_plugin_dir() {
     assert!(!options.args.iter().any(|arg| arg == "--append-system-prompt"));
 }
 
+fn event(raw: Json) -> Event {
+    serde_json::from_value(raw).unwrap()
+}
+
 #[test]
 fn rpc_commands_and_picker_mapping() {
-    let ev: Event = serde_json::from_value(json!({"type": "advisor_cost_changed"})).unwrap();
-    assert_eq!(ev, Event::AdvisorCostChanged);
-    let gev: Event = serde_json::from_value(json!({"type": "goal_updated", "goal": {"id": "g1", "objective": "test", "status": "active", "tokensUsed": 42, "tokenBudget": 100}})).unwrap();
+    assert_eq!(event(json!({"type": "advisor_cost_changed"})), Event::AdvisorCostChanged);
+    let gev = event(json!({"type": "goal_updated", "goal": {"id": "g1", "objective": "test", "status": "active", "tokensUsed": 42, "tokenBudget": 100}}));
     assert!(matches!(gev, Event::GoalUpdated { goal: Some(g) } if g.objective == "test" && g.tokens_used == 42 && g.token_budget == Some(100)));
     let row = RpcModelPickerRow { provider: "anthropic".into(), id: "claude".into(), name: "Claude".into(), thinking: vec!["low".into(), "high".into()] };
     let m = picker_model(row);
@@ -493,14 +496,6 @@ fn omp_commands_serialize_and_results_deserialize() {
         (Command::SetSessionName { name: "Demo".into() }, json!({"type":"set_session_name","name":"Demo"})),
         (Command::ClearContext, json!({"type":"clear_context"})),
         (Command::CancelSubagent { subagent_id: "sa-1".into() }, json!({"type":"cancel_subagent","subagentId":"sa-1"})),
-        (Command::SetFastMode { enabled: true }, json!({"type":"set_fast_mode","enabled":true})),
-        (Command::SetSlowMode { enabled: false }, json!({"type":"set_slow_mode","enabled":false})),
-        (Command::SetAutoCompaction { enabled: true }, json!({"type":"set_auto_compaction","enabled":true})),
-        (Command::SetAutoRetry { enabled: false }, json!({"type":"set_auto_retry","enabled":false})),
-        (Command::SetCacheWarming { mode: CacheWarming::Streaming }, json!({"type":"set_cache_warming","mode":"streaming"})),
-        (Command::SetSteeringMode { mode: QueueMode::OneAtATime }, json!({"type":"set_steering_mode","mode":"one-at-a-time"})),
-        (Command::SetFollowUpMode { mode: QueueMode::All }, json!({"type":"set_follow_up_mode","mode":"all"})),
-        (Command::SetInterruptMode { mode: InterruptMode::Immediate }, json!({"type":"set_interrupt_mode","mode":"immediate"})),
         (Command::Bash { command: "ls".into(), exclude_from_context: None }, json!({"type":"bash","command":"ls"})),
         (Command::Bash { command: "pwd".into(), exclude_from_context: Some(true) }, json!({"type":"bash","command":"pwd","excludeFromContext":true})),
         (Command::AbortBash, json!({"type":"abort_bash"})),
@@ -520,20 +515,13 @@ fn omp_commands_serialize_and_results_deserialize() {
     for (cmd, expected) in cases {
         assert_eq!(serde_json::to_value(cmd).unwrap(), *expected);
     }
-    let queue: Event = serde_json::from_value(json!({"type": "queue_update", "steering": ["a"], "followUp": ["b", "c"]})).unwrap();
-    assert_eq!(queue, Event::QueueUpdate { steering: vec!["a".into()], follow_up: vec!["b".into(), "c".into()] });
-    let state: Event = serde_json::from_value(json!({"type": "dictation_state", "captureId": "cap-1", "state": "recording"})).unwrap();
-    assert_eq!(state, Event::DictationState { capture_id: "cap-1".into(), state: "recording".into() });
-    let transcript: Event = serde_json::from_value(json!({"type": "dictation_transcript", "captureId": "cap-1", "text": "hello there"})).unwrap();
-    assert_eq!(transcript, Event::DictationTranscript { capture_id: "cap-1".into(), text: "hello there".into() });
-    let end: Event = serde_json::from_value(json!({"type": "dictation_end", "captureId": "cap-1", "text": "hello there"})).unwrap();
-    assert_eq!(end, Event::DictationEnd { capture_id: "cap-1".into(), text: "hello there".into(), error: None });
-    let failed: Event = serde_json::from_value(json!({"type": "dictation_end", "captureId": "cap-1", "text": "", "error": "stt.enabled is false"})).unwrap();
-    assert_eq!(failed, Event::DictationEnd { capture_id: "cap-1".into(), text: String::new(), error: Some("stt.enabled is false".into()) });
-    let btw: Event = serde_json::from_value(json!({"type": "btw_record", "record": {"id": "r1", "question": "why", "answer": "", "status": "running", "leafId": null}})).unwrap();
-    assert_eq!(btw, Event::BtwRecord { record: BtwRecord { id: "r1".into(), question: "why".into(), answer: String::new(), status: "running".into(), ..BtwRecord::default() } });
-    let delta: Event = serde_json::from_value(json!({"type": "btw_delta", "recordId": "r1", "delta": "Two "})).unwrap();
-    assert_eq!(delta, Event::BtwDelta { record_id: "r1".into(), delta: "Two ".into() });
+    assert_eq!(event(json!({"type": "queue_update", "steering": ["a"], "followUp": ["b", "c"]})), Event::QueueUpdate { steering: vec!["a".into()], follow_up: vec!["b".into(), "c".into()] });
+    assert_eq!(event(json!({"type": "dictation_state", "captureId": "cap-1", "state": "recording"})), Event::DictationState { capture_id: "cap-1".into(), state: "recording".into() });
+    assert_eq!(event(json!({"type": "dictation_transcript", "captureId": "cap-1", "text": "hello there"})), Event::DictationTranscript { capture_id: "cap-1".into(), text: "hello there".into() });
+    assert_eq!(event(json!({"type": "dictation_end", "captureId": "cap-1", "text": "hello there"})), Event::DictationEnd { capture_id: "cap-1".into(), text: "hello there".into(), error: None });
+    assert_eq!(event(json!({"type": "dictation_end", "captureId": "cap-1", "text": "", "error": "stt.enabled is false"})), Event::DictationEnd { capture_id: "cap-1".into(), text: String::new(), error: Some("stt.enabled is false".into()) });
+    assert_eq!(event(json!({"type": "btw_record", "record": {"id": "r1", "question": "why", "answer": "", "status": "running", "leafId": null}})), Event::BtwRecord { record: BtwRecord { id: "r1".into(), question: "why".into(), answer: String::new(), status: "running".into(), ..BtwRecord::default() } });
+    assert_eq!(event(json!({"type": "btw_delta", "recordId": "r1", "delta": "Two "})), Event::BtwDelta { record_id: "r1".into(), delta: "Two ".into() });
     let bash: BashResult = serde_json::from_value(json!({"output": "ok\n", "exitCode": 0, "cancelled": false})).unwrap();
     assert_eq!((bash.output.as_str(), bash.exit_code, bash.cancelled), ("ok\n", Some(0), false));
     let restored: RestoredQueue = serde_json::from_value(json!({"steering": [{"text": "a", "images": []}], "followUp": [{"text": "b"}]})).unwrap();
@@ -542,18 +530,22 @@ fn omp_commands_serialize_and_results_deserialize() {
 
 #[test]
 fn option_commands_serialize() {
-    let options = [
-        SessionOption::Fast(true), SessionOption::Fast(false),
-        SessionOption::Slow(true), SessionOption::Slow(false),
-        SessionOption::AutoCompaction(true), SessionOption::AutoCompaction(false),
-        SessionOption::AutoRetry(true), SessionOption::AutoRetry(false),
-        SessionOption::CacheWarming(CacheWarming::Off), SessionOption::CacheWarming(CacheWarming::Streaming), SessionOption::CacheWarming(CacheWarming::Idle),
-        SessionOption::Steering(QueueMode::All), SessionOption::Steering(QueueMode::OneAtATime),
-        SessionOption::FollowUp(QueueMode::All), SessionOption::FollowUp(QueueMode::OneAtATime),
-        SessionOption::Interrupt(InterruptMode::Immediate), SessionOption::Interrupt(InterruptMode::Wait),
-    ];
-    for opt in options {
-        assert!(serde_json::to_value(option_command(opt)).unwrap()["type"].is_string());
+    let wire = |option| serde_json::to_value(option_command(option)).unwrap();
+    for enabled in [true, false] {
+        assert_eq!(wire(SessionOption::Fast(enabled)), json!({"type":"set_fast_mode","enabled":enabled}));
+        assert_eq!(wire(SessionOption::Slow(enabled)), json!({"type":"set_slow_mode","enabled":enabled}));
+        assert_eq!(wire(SessionOption::AutoCompaction(enabled)), json!({"type":"set_auto_compaction","enabled":enabled}));
+        assert_eq!(wire(SessionOption::AutoRetry(enabled)), json!({"type":"set_auto_retry","enabled":enabled}));
+    }
+    for (mode, label) in [(CacheWarming::Off, "off"), (CacheWarming::Streaming, "streaming"), (CacheWarming::Idle, "idle")] {
+        assert_eq!(wire(SessionOption::CacheWarming(mode)), json!({"type":"set_cache_warming","mode":label}));
+    }
+    for (mode, label) in [(QueueMode::All, "all"), (QueueMode::OneAtATime, "one-at-a-time")] {
+        assert_eq!(wire(SessionOption::Steering(mode)), json!({"type":"set_steering_mode","mode":label}));
+        assert_eq!(wire(SessionOption::FollowUp(mode)), json!({"type":"set_follow_up_mode","mode":label}));
+    }
+    for (mode, label) in [(InterruptMode::Immediate, "immediate"), (InterruptMode::Wait, "wait")] {
+        assert_eq!(wire(SessionOption::Interrupt(mode)), json!({"type":"set_interrupt_mode","mode":label}));
     }
 }
 

@@ -1,9 +1,9 @@
 use super::*;
-use super::super::{Mapper, tests::mapper_fixture};
+use super::super::Mapper;
 use omgui_harness_api::Prompt;
 use omgui_harness_runtime::SessionConfig;
 use omgui_core::MemorySink;
-use omgui_core_api::CallStatus;
+use omgui_core_api::{CallStatus, Node};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -26,6 +26,10 @@ fn list(mapper: &mut Mapper, id: &str, message: &str, rows: &[(&str, &str, &str)
     tool(mapper, id, "TaskList", json!({}), message, json!({"tasks":tasks}));
 }
 
+fn task(row: &Node) -> (&str, &str) {
+    (row.text.as_str(), row.str_attr(attr::STATE).unwrap())
+}
+
 fn check_call(dom: &Dom, id: &str, status: CallStatus, text: &str) {
     let call = dom.iter().find(|node| node.str_attr(attr::CALL_ID) == Some(id)).unwrap();
     assert_eq!(call.str_attr(attr::STATUS), Some(status.as_str()), "{id}");
@@ -35,7 +39,7 @@ fn check_call(dom: &Dom, id: &str, status: CallStatus, text: &str) {
 }
 
 fn listed_fixture(session: &str) -> (Arc<MemorySink>, Mapper, NodeId, NodeId) {
-    let (sink, mut mapper) = mapper_fixture(session);
+    let (sink, mut mapper) = Mapper::fixture(session);
     mapper.work("turn");
     list(&mut mapper, "list", "Listed", &[("1", "First", "pending"), ("2", "Second", "pending")]);
     let [first, second] = ["1", "2"].map(|id| mapper.latest_task(id).node);
@@ -65,8 +69,7 @@ fn claude_task_update_journals_text_only_and_batched_results_per_call() {
     ]},"tool_use_result":{"success":true,"taskId":"1"}})).unwrap();
 
     let dom = sink.dom();
-    assert_eq!(dom.get(first).unwrap().str_attr(attr::STATE), Some("pending"));
-    assert_eq!(dom.get(first).unwrap().text, "First");
+    assert_eq!(task(dom.get(first).unwrap()), ("First", "pending"));
     assert_eq!(dom.get(second).unwrap().str_attr(attr::STATE), Some("done"));
     for (id, status, text) in [
         ("single", CallStatus::Error, "Task not found"),
@@ -96,27 +99,24 @@ fn claude_task_plan_waits_for_a_recognized_result_before_reconciling() {
     for (call, fields, expected) in [("nothing", json!([]), "First"), ("subject-only", json!(["subject"]), "Partial")] {
         tool(&mut mapper, call, "TaskUpdate", json!({"taskId":"1","status":"completed","subject":"Partial"}), "Updated",
             json!({"success":true,"taskId":"1","updatedFields":fields}));
-        assert_eq!(sink.dom().get(first).unwrap().text, expected);
-        assert_eq!(sink.dom().get(first).unwrap().str_attr(attr::STATE), Some("pending"));
+        assert_eq!(task(sink.dom().get(first).unwrap()), (expected, "pending"));
     }
     tool(&mut mapper, "partial-text", "TaskList", json!({}),
         "#1 [completed] Changed\n#2 [waiting] Second", Value::Null);
     tool(&mut mapper, "partial-data", "TaskList", json!({}), "No tasks found", json!({"tasks":[
         {"id":"1","subject":"Changed","status":"completed"}, {"id":"2","subject":"Second"}
     ]}));
-    assert_eq!(sink.dom().get(first).unwrap().str_attr(attr::STATE), Some("pending"));
-    assert_eq!(sink.dom().get(first).unwrap().text, "Partial");
+    assert_eq!(task(sink.dom().get(first).unwrap()), ("Partial", "pending"));
     assert_eq!(sink.dom().get(second).unwrap().str_attr(attr::STATE), Some("pending"));
 
     list(&mut mapper, "refresh", "État des tâches", &[("1", "Renamed", "completed")]);
-    assert_eq!(sink.dom().get(first).unwrap().str_attr(attr::STATE), Some("done"));
-    assert_eq!(sink.dom().get(first).unwrap().text, "Renamed");
+    assert_eq!(task(sink.dom().get(first).unwrap()), ("Renamed", "done"));
     assert_eq!(sink.dom().get(second).unwrap().str_attr(attr::STATE), Some("cancelled"));
 }
 
 #[test]
 fn claude_todo_write_requires_a_recognized_reply_before_replacing_rows() {
-    let (sink, mut mapper) = mapper_fixture("todo-write-fallback");
+    let (sink, mut mapper) = Mapper::fixture("todo-write-fallback");
     let root = sink.dom().root().unwrap().id;
     let foreign = mapper.w().insert(root, E::Todo, [(attr::ORIGIN, "user"), (attr::STATE, "pending")], "User item").unwrap();
     let first_turn = mapper.work("first-turn");
@@ -156,7 +156,7 @@ fn claude_todo_write_requires_a_recognized_reply_before_replacing_rows() {
 
 #[test]
 fn claude_task_list_reconciles_existing_rows_across_turns_and_reattach() {
-    let (sink, mut mapper) = mapper_fixture("native-tasks");
+    let (sink, mut mapper) = Mapper::fixture("native-tasks");
     mapper.work("turn-a");
     tool(&mut mapper, "create", "TaskCreate", json!({"subject":"First"}), "Created",
         json!({"task":{"id":"1","subject":"First","description":"One"}}));
@@ -201,7 +201,7 @@ fn claude_task_list_reconciles_existing_rows_across_turns_and_reattach() {
 
 #[test]
 fn claude_links_legacy_rows_when_they_are_first_revised() {
-    let (sink, mut mapper) = mapper_fixture("legacy");
+    let (sink, mut mapper) = Mapper::fixture("legacy");
     let a = mapper.work("A");
     let old = mapper.w().insert(a, E::Todo, [(attr::ID, "1"), (attr::STATE, "pending")], "Old").unwrap();
     mapper.complete_turn();
@@ -228,12 +228,11 @@ fn claude_task_history_survives_confirmed_rewind_reopen_and_fork() {
     let prompt = |text: &str| Prompt { text: text.into(), by: "me".into(), ..Default::default() };
 
     fn assert_task(dom: &Dom, turn: NodeId, subject: &str, state: &str) {
-        let mut tasks = dom.children_of_kind(turn, E::Todo);
-        let task = tasks.next().expect("one task");
-        assert!(tasks.next().is_none());
-        assert_eq!(task.str_attr(attr::ID), Some("1"));
-        assert_eq!(task.text, subject);
-        assert_eq!(task.str_attr(attr::STATE), Some(state));
+        let mut rows = dom.children_of_kind(turn, E::Todo);
+        let row = rows.next().expect("one task");
+        assert!(rows.next().is_none());
+        assert_eq!(row.str_attr(attr::ID), Some("1"));
+        assert_eq!(task(row), (subject, state));
     }
 
     let temp = tempfile::tempdir().unwrap();

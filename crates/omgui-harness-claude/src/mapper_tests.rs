@@ -38,12 +38,8 @@ fn removal_warnings_respect_native_reason_metadata() {
     }
 }
 
-pub(super) fn mapper_fixture(session: &str) -> (Arc<MemorySink>, Mapper) {
-    Mapper::for_test(&SessionConfig { session_id: session.into(), ..Default::default() })
-}
-
 fn started(session: &str, text: &str) -> (Arc<MemorySink>, Mapper) {
-    let (sink, mut mapper) = mapper_fixture(session);
+    let (sink, mut mapper) = Mapper::fixture(session);
     mapper.open_turn(&owner_prompt(text), "turn").unwrap();
     (sink, mapper)
 }
@@ -105,7 +101,7 @@ fn live_shell_journals_deltas_between_bounded_compactions() {
 #[test]
 fn rewinding_a_resumed_agent_restores_the_surviving_execution() {
     for reopen in [false, true] {
-        let (sink, mut mapper) = mapper_fixture("agent-rewind");
+        let (sink, mut mapper) = Mapper::fixture("agent-rewind");
         let start = |mapper: &mut Mapper, tool: &str, run: &str| {
             mapper.handle(json!({"type":"system","subtype":"task_started","task_type":"local_agent",
                 "task_id":"agent","tool_use_id":tool,"run_id":run})).unwrap();
@@ -162,7 +158,7 @@ fn rewinding_a_resumed_agent_restores_the_surviving_execution() {
 
 #[test]
 fn fork_and_rewind_resumption_treat_the_source_identity_differently() {
-    let (sink, _) = mapper_fixture("fork-lineage");
+    let (sink, _) = Mapper::fixture("fork-lineage");
     let root = sink.dom().root().unwrap().id;
     DomWriter::new(&*sink).set(root, attr::NATIVE_ID, "source").unwrap();
     let source = sink.dom();
@@ -190,7 +186,7 @@ fn fork_and_rewind_resumption_treat_the_source_identity_differently() {
 
 #[test]
 fn scoped_controls_require_the_confirmed_fork_destination_across_reopen() {
-    let (sink, mapper) = mapper_fixture("branch");
+    let (sink, mapper) = Mapper::fixture("branch");
     let initialize = |mut mapper: Mapper| {
         for confirmed in [false, true] {
             if confirmed { mapper.handle(json!({"type":"system","subtype":"init","session_id":"destination"})).unwrap(); }
@@ -248,7 +244,7 @@ fn claude_rate_failure_distinguishes_proxy_cooldown_and_overload() {
 #[test]
 fn shell_summary_is_written_once_on_either_side_of_the_final_read() {
     for drain_first in [false, true] {
-        let (sink, mut mapper) = mapper_fixture("shell-summary");
+        let (sink, mut mapper) = Mapper::fixture("shell-summary");
         mapper.handle(json!({"type":"system","subtype":"task_started","task_id":"shell","task_type":"local_bash"})).unwrap();
         mapper.handle(json!({"type":"system","subtype":"task_updated","task_id":"shell","patch":{"status":"completed"}})).unwrap();
         let poll = mapper.shell_tasks(false).pop().unwrap();
@@ -268,6 +264,14 @@ fn shell_summary_is_written_once_on_either_side_of_the_final_read() {
 }
 
 impl Mapper {
+    pub(crate) fn fixture(session: &str) -> (Arc<MemorySink>, Self) {
+        Self::for_test(&SessionConfig { session_id: session.into(), ..Default::default() })
+    }
+
+    pub(crate) fn result_for(&mut self, id: &str) {
+        self.handle(json!({"type":"result","subtype":"success","user_message_uuid":id})).unwrap();
+    }
+
     pub(crate) fn for_test(config: &SessionConfig) -> (Arc<MemorySink>, Self) {
         let sink = Arc::new(MemorySink::new());
         let mapper = Self::create(sink.clone(), config).unwrap();
@@ -320,7 +324,7 @@ impl Mapper {
 
 #[test]
 fn finalized_tool_keeps_the_streamed_input_and_records_the_assistant_cursor() {
-    let (sink, mut mapper) = mapper_fixture("streamed-call");
+    let (sink, mut mapper) = Mapper::fixture("streamed-call");
     let turn = mapper.open_turn(&owner_prompt("work"), "turn").unwrap();
     mapper.message_start(json!({"id":"m"}));
     let block = json!({"type":"tool_use","id":"c","name":"Read","input":{"path":"file"}});
@@ -335,8 +339,12 @@ fn finalized_tool_keeps_the_streamed_input_and_records_the_assistant_cursor() {
     assert_eq!(mapper.native.assistant_cursors["a"].node, call.id);
 }
 
+fn notices<'a>(dom: &'a Dom, kind: &'a str) -> impl Iterator<Item = &'a Node> {
+    dom.iter().filter(move |node| node.str_attr(attr::TYPE) == Some(kind))
+}
+
 fn context_rows(dom: &Dom) -> Vec<&str> {
-    dom.iter().filter(|node| node.str_attr(attr::TYPE) == Some("Context usage")).map(|node| node.text.as_str()).collect()
+    notices(dom, "Context usage").map(|node| node.text.as_str()).collect()
 }
 
 #[test]
@@ -355,9 +363,9 @@ fn claude_task_plan_updates_only_when_its_tool_succeeds() {
         "result":"429 rate limit","modelUsage":{"model":{"contextWindow":200_000}}})).unwrap();
     assert_eq!(state(), TodoState::Done.as_str());
     let dom = sink.dom();
-    let usage = dom.iter().find(|node| node.str_attr(attr::TYPE) == Some("Context usage")).unwrap();
+    let usage = notices(&dom, "Context usage").next().unwrap();
     assert_eq!(usage.text, "17 / 200000 context tokens");
-    let notice = dom.iter().find(|node| node.str_attr(attr::TYPE) == Some("rate_limit")).unwrap();
+    let notice = notices(&dom, "rate_limit").next().unwrap();
     assert_eq!(notice.str_attr("failure"), Some("rate_limited"));
     assert_eq!(usage.parent, notice.parent);
 }
@@ -371,15 +379,15 @@ fn claude_rate_notices_use_effective_overage_and_preserve_explicit_errors() {
         mapper.handle(json!({"type":"rate_limit_event","rate_limit_info":info})).unwrap();
     }
     mapper.handle(json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}})).unwrap();
-    let notices = || sink.dom().iter().filter(|n| n.str_attr(attr::TYPE) == Some("rate_limit")).map(|n| n.text.clone()).collect::<Vec<_>>();
-    assert!(notices().is_empty());
+    let limits = || sink.with_dom(|dom| notices(dom, "rate_limit").map(|n| n.text.clone()).collect::<Vec<_>>());
+    assert!(limits().is_empty());
     mapper.handle(json!({"type":"rate_limit_event","rate_limit_info":{
         "status":"rejected","rateLimitType":"seven_day","overageStatus":"rejected"
     }})).unwrap();
     mapper.handle(json!({"type":"result","subtype":"error","result":"529 overloaded","rate_limit_info":{
         "status":"rejected","isUsingOverage":true
     }})).unwrap();
-    assert_eq!(notices(), ["Claude 7-day limit: rejected", "Claude API is overloaded (529) — 529 overloaded"]);
+    assert_eq!(limits(), ["Claude 7-day limit: rejected", "Claude API is overloaded (529) — 529 overloaded"]);
 }
 
 #[test]
@@ -474,7 +482,7 @@ fn claude_reporting_uses_the_current_stream_and_ignores_an_old_terminal_result()
 
     let dom = sink.dom();
     assert_eq!(context_rows(&dom), ["1000 / 200000 context tokens", "7 context tokens"]);
-    assert!(!dom.iter().any(|node| node.str_attr(attr::TYPE) == Some("rate_limit")));
+    assert!(notices(&dom, "rate_limit").next().is_none());
     assert_eq!(mapper.state(), SessionState::Running);
 
     mapper.handle(json!({"type":"result","subtype":"error","user_message_uuid":"turn-two",
@@ -483,9 +491,8 @@ fn claude_reporting_uses_the_current_stream_and_ignores_an_old_terminal_result()
         }})).unwrap();
     let dom = sink.dom();
     assert_eq!(context_rows(&dom), ["1000 / 200000 context tokens", "7 / 1000000 context tokens"]);
-    let notices: Vec<_> = dom.iter().filter(|node| node.str_attr(attr::TYPE) == Some("rate_limit")).collect();
-    assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0].str_attr("failure"), Some("rate_limited"));
+    let failures: Vec<_> = notices(&dom, "rate_limit").map(|n| n.str_attr("failure")).collect();
+    assert_eq!(failures, [Some("rate_limited")]);
 }
 
 #[test]
@@ -494,7 +501,7 @@ fn an_independent_native_abort_keeps_the_next_steer_until_its_own_result() {
     let first = mapper.open_turn(&owner_prompt("opening prompt"), "opening").unwrap();
     mapper.steer(owner_prompt("next turn"), "next").unwrap();
     mapper.handle(json!({"type":"result","terminal_reason":"aborted_streaming","user_message_uuid":"opening"})).unwrap();
-    mapper.handle(json!({"type":"result","subtype":"success","user_message_uuid":"next"})).unwrap();
+    mapper.result_for("next");
     let dom = sink.dom();
     assert_eq!(dom.get(first).unwrap().str_attr(attr::STATUS), Some("cancelled"));
     let user = dom.iter().find(|node| node.is_user_message() && node.str_attr(attr::ID) == Some("next")).unwrap();
@@ -506,7 +513,7 @@ fn an_independent_native_abort_keeps_the_next_steer_until_its_own_result() {
 
 #[test]
 fn claude_steer_echoes_are_acknowledged_and_shutdown_cancels_unconsumed_steers() {
-    let (sink, mut mapper) = mapper_fixture("steer-fixture");
+    let (sink, mut mapper) = Mapper::fixture("steer-fixture");
     mapper.open_turn(&owner_prompt("initial prompt"), "initial").unwrap();
     mapper.steer(owner_prompt("accepted steer"), "steer-one").unwrap();
     mapper.steer(owner_prompt("unconsumed steer"), "steer-two").unwrap();
@@ -553,7 +560,7 @@ fn approval_without_linked_call_preserves_input_and_session_scope() {
 
 #[test]
 fn allow_session_rewrites_suggestion_destinations_to_session() {
-    let (sink, mut mapper) = mapper_fixture("allow-session");
+    let (sink, mut mapper) = Mapper::fixture("allow-session");
     mapper.handle(json!({"type": "control_request", "request_id": "req-1", "request": {
         "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"},
         "permission_suggestions": [

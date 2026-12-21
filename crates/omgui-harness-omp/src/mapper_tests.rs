@@ -1,6 +1,7 @@
 use super::*;
 use omgui_core::MemorySink;
 use omgui_core_api::{Draft, PatchSink};
+use omgui_harness::testing::vote;
 
 impl Mapper {
     fn test_frame(&mut self, w: &DomWriter, frame: Json) {
@@ -13,6 +14,14 @@ fn setup() -> (MemorySink, Mapper) {
     let attrs: Vec<(&str, Value)> = vec![(attr::ID, "s1".into()), (attr::HARNESS, "omp".into()), (attr::NODE, "n1".into()), (attr::CREATED, 1_i64.into())];
     let session = sink.commit(Draft::insert(omgui_core_api::DOCUMENT, K::Session, attrs, "")).unwrap().node;
     (sink, Mapper::new(session))
+}
+
+fn check_message(dom: &omgui_core_api::Dom, text: &str, id: &str, output: i64) {
+    let node = dom.iter().find(|node| node.kind == K::Message && node.text == text).unwrap();
+    assert_eq!(node.str_attr(attr::ID), Some(id));
+    assert_eq!(node.str_attr(attr::STATUS), Some("done"));
+    let usage = dom.children_of_kind(node.id, K::Usage).next().unwrap();
+    assert_eq!(usage.int_attr(attr::OUTPUT_TOKENS), Some(output));
 }
 
 #[test]
@@ -44,11 +53,7 @@ fn late_text_and_usage_follow_the_message_not_the_content_index() {
     mapper.settle(&w).unwrap();
     let dom = sink.dom();
     for (text, id, output) in [("corrected", "m", 3), ("second", "m:2", 5), ("again", "m", 7)] {
-        let node = dom.iter().find(|node| node.kind == K::Message && node.text == text).unwrap();
-        assert_eq!(node.str_attr(attr::ID), Some(id));
-        assert_eq!(node.str_attr(attr::STATUS), Some("done"));
-        let usage = dom.children_of_kind(node.id, K::Usage).next().unwrap();
-        assert_eq!(usage.int_attr(attr::OUTPUT_TOKENS), Some(output));
+        check_message(&dom, text, id, output);
     }
 }
 
@@ -63,10 +68,7 @@ fn anonymous_start_binds_to_the_first_tagged_continuation() {
     assert!(sink.dom().iter().any(|node| node.kind == K::Message && node.text == "abc"));
     mapper.assistant(&w, &AssistantEvent::TextEnd { content_index: 0, content: "corrected".into() }, Some("m")).unwrap();
     mapper.message_end(&w, &json!({"role":"assistant","usage":{"output":3}}), Some("m")).unwrap();
-    let dom = sink.dom();
-    let node = dom.iter().find(|node| node.kind == K::Message && node.text == "corrected").unwrap();
-    assert_eq!(node.str_attr(attr::ID), Some("m"));
-    assert_eq!(dom.children_of_kind(node.id, K::Usage).next().unwrap().int_attr(attr::OUTPUT_TOKENS), Some(3));
+    check_message(&sink.dom(), "corrected", "m", 3);
 }
 
 #[test]
@@ -272,8 +274,7 @@ fn check_approval(state: &mut (MemorySink, Mapper), id: &str, title: &str, label
     if let Some((_, label)) = grant {
         choices.push((answer::ALLOW_SESSION, label));
     } else {
-        let session = Answer { values: vec![answer::ALLOW_SESSION.into()], ..Answer::default() };
-        assert_eq!(mapper.reply(node, &session).unwrap_err().code, Errc::InvalidArgument, "{id}");
+        assert_eq!(mapper.reply(node, &vote("", answer::ALLOW_SESSION)).unwrap_err().code, Errc::InvalidArgument, "{id}");
     }
     choices.push((answer::DENY, "Deny"));
     sink.with_dom(|dom| {
@@ -283,8 +284,7 @@ fn check_approval(state: &mut (MemorySink, Mapper), id: &str, title: &str, label
         assert_eq!(card.str_attr(attr::SESSION_SCOPE), grant.map(|(scope, _)| scope), "{id}");
     });
     for (key, label) in choices {
-        let answer = Answer { values: vec![key.into()], ..Answer::default() };
-        let (reply, _) = mapper.reply(node, &answer).unwrap();
+        let (reply, _) = mapper.reply(node, &vote("", key)).unwrap();
         assert_eq!(reply.response, UiResponse::Value { id: id.into(), value: label.into() }, "{id}: {key}");
     }
 }
@@ -369,13 +369,14 @@ fn form_and_status_requests() {
     let html = r#"<form><legend>Setup</legend><p>Pick a database.</p><label><input type="radio" name="db" value="pg" checked> PG</label><label><input type="radio" name="db" value="sqlite"> SQLite</label><label><input type="checkbox" name="agree" value="yes"> Agree</label></form>"#;
     mapper.test_frame(&w, json!({"type": "extension_ui_request", "id": "f1", "method": "form", "html": html}));
     let node = sink.dom().iter().find(|n| n.kind == K::Decision).unwrap().id;
-    let ok = Answer { values: vec![json!({"db__other": "mysql", "agree": true}).to_string()], by: "user".into(), reason: None };
+    let ok = vote("user", &json!({"db__other": "mysql", "agree": true}).to_string());
     match mapper.reply(node, &ok).unwrap().0.response {
         UiResponse::Data { id, data } => assert_eq!((id.as_str(), data["db"].as_str(), data["agree"].as_str()), ("f1", Some("mysql"), Some("yes"))),
         other => panic!("expected Data, got {other:?}"),
     }
-    assert_eq!(mapper.reply(node, &Answer { values: vec![], by: "user".into(), reason: None }).unwrap().0.response, UiResponse::Cancelled { id: "f1".into() });
-    assert_eq!(mapper.reply(node, &Answer { values: vec![], by: "timeout".into(), reason: None }).unwrap().0.response, UiResponse::TimedOut { id: "f1".into() });
+    let cancel = |by: &str| mapper.reply(node, &Answer { by: by.into(), ..Answer::default() }).unwrap().0.response;
+    assert_eq!(cancel("user"), UiResponse::Cancelled { id: "f1".into() });
+    assert_eq!(cancel("timeout"), UiResponse::TimedOut { id: "f1".into() });
 
     for f in [
         json!({"type": "extension_ui_request", "id": "p1", "method": "setStatus", "statusKey": "k1", "statusText": "Indexing"}),

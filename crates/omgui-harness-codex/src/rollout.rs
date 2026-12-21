@@ -676,7 +676,6 @@ mod tests {
     use super::*;
     use crate::mapper::Mapper;
     use omgui_session_view::activity_timeline::{RowKind, snapshot};
-    use omgui_harness_runtime::SessionConfig;
     use omgui_core::MemorySink;
 
     #[test]
@@ -687,44 +686,29 @@ mod tests {
 {"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"total_tokens":13,"cached_input_tokens":0},"total_token_usage":{"total_tokens":900},"model_context_window":1000}}}
 {"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":2,"total_tokens":3},"total_token_usage":{"total_tokens":903}}}}
 "#;
-        let imported = MemorySink::new();
-        import(native.as_bytes(), &imported, "fixture").unwrap();
-        let read = |dom: &Dom| {
-            let update = snapshot(dom);
-            let turn = update.rows.into_iter().find(|row| row.kind == RowKind::Turn).unwrap();
+        let check_usage = |dom: &Dom, mode| {
+            let turn = snapshot(dom).rows.into_iter().find(|row| row.kind == RowKind::Turn).unwrap();
             assert_eq!(turn.context, None);
-            turn.usage.unwrap()
+            let usage = turn.usage.unwrap();
+            assert_eq!(usage.mode, mode);
+            assert_eq!(usage.input, Some(12));
+            assert_eq!(usage.total, Some(16));
+            assert_eq!(usage.cache_read, None);
         };
-        let imported_usage = read(&imported.dom());
-        assert_eq!(imported_usage.mode, UsageMode::Step);
-        assert_eq!(imported_usage.input, Some(12));
-        assert_eq!(imported_usage.total, Some(16));
-        assert_eq!(imported_usage.cache_read, None);
+        check_usage(&imported(native), UsageMode::Step);
 
         let live = MemorySink::new();
-        let w = DomWriter::new(&live).at(2);
-        let mut mapper = Mapper::start(&SessionConfig { session_id: "live".into(), ..SessionConfig::default() }, "thread", None, &w).unwrap();
+        let (w, mut mapper) = Mapper::fixture(DomWriter::new(&live).at(2), "live");
         for (method, params) in [
             ("turn/started", json!({"turn":{"id":"t"}})),
             ("thread/tokenUsage/updated", json!({"turnId":"t","tokenUsage":{"last":{"inputTokens":10,"totalTokens":13,"cachedInputTokens":0}}})),
             ("thread/tokenUsage/updated", json!({"turnId":"t","tokenUsage":{"last":{"inputTokens":2,"totalTokens":3}}})),
             ("turn/completed", json!({"turn":{"id":"t","status":"completed"}})),
         ] {
-            mapper.handle(None, method, params, &w).unwrap();
+            mapper.notify(&w, method, params);
         }
-        let live_usage = read(&live.dom());
-        assert_eq!(live_usage.mode, UsageMode::Cumulative);
-        assert_eq!(live_usage.input, imported_usage.input);
-        assert_eq!(live_usage.total, imported_usage.total);
-        assert_eq!(live_usage.cache_read, None);
+        live.with_dom(|dom| check_usage(dom, UsageMode::Cumulative));
     }
-}
-
-#[cfg(test)]
-mod item_outcome_tests {
-    use super::*;
-    use omgui_session_view::activity_timeline::{RowKind, snapshot};
-    use omgui_core::MemorySink;
 
     const OBSERVED: &str = r#"{"timestamp":"2026-12-12T09:08:34.900Z","type":"session_meta","payload":{"id":"thread-1","timestamp":"2026-12-12T09:08:34.900Z","cwd":"/work","cli_version":"0.177.3"}}
 {"timestamp":"2026-12-12T09:08:34.941Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1","turn_attribution":{"turn_id":"turn-1","turn_trigger":"exec","parent_turn_id":null,"root_turn_id":"turn-1"}}}
@@ -747,6 +731,12 @@ mod item_outcome_tests {
         sink.dom()
     }
 
+    fn exported(dom: &Dom) -> String {
+        let mut bytes = Vec::new();
+        export(dom, &mut bytes).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
     #[test]
     fn non_command_completion_preserves_result_status_and_timing_in_either_order() {
         let start = r#"{"timestamp":"2026-12-12T09:08:34.900Z","type":"session_meta","payload":{"id":"thread-1","cwd":"/work"}}
@@ -758,9 +748,7 @@ mod item_outcome_tests {
             let call = snapshot(&dom).rows.into_iter().find(|row| row.kind == RowKind::Call).unwrap();
             assert_eq!(call.status.as_deref(), Some("done"));
             assert_eq!(call.ended, Some(1_797_066_514_920));
-            let mut exported = Vec::new();
-            export(&dom, &mut exported).unwrap();
-            assert!(String::from_utf8(exported).unwrap().lines().any(|line| line == item));
+            assert!(exported(&dom).lines().any(|line| line == item));
         }
     }
 
@@ -774,9 +762,7 @@ mod item_outcome_tests {
             (None, Some(1_797_066_514_995), Some(1_797_066_514_996)),
         ]);
 
-        let mut exported = Vec::new();
-        export(&dom, &mut exported).unwrap();
-        let exported = String::from_utf8(exported).unwrap();
+        let exported = exported(&dom);
         for kept in OBSERVED.lines().filter(|line| ["world_state", "token_usage_record", "item_completed", "thread_settings_applied"].iter().any(|ty| line.contains(ty))) {
             assert!(exported.lines().any(|line| line == kept), "native line not preserved: {kept}");
         }
