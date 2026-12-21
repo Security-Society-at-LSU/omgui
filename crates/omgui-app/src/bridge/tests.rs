@@ -13,7 +13,7 @@ async fn real_omp_rpc_smoke() {
 
     let executor = tokio::time::timeout(Duration::from_secs(90), OmpExecutor::start(&config))
         .await.expect("timed out starting OMP or fetching its tools").unwrap();
-    let session = executor._bridge.session.lock().await;
+    let session = executor._session.lock().await;
     let status = session.rpc.shutdown(Duration::from_secs(10)).await.expect("missing OMP exit status");
     assert!(status.success(), "OMP did not shut down cleanly: {status}");
     assert!(session.rpc.ready().offered_versions().contains(&2), "expected RPC v2: {:?}", session.rpc.ready());

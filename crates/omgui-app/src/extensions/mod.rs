@@ -33,7 +33,8 @@ pub(crate) struct Installed {
 
 #[derive(Default)]
 struct Activation {
-    subscriptions: HashSet<Option<String>>,
+    all_sessions: bool,
+    subscriptions: HashSet<String>,
     waiting: HashSet<String>,
     digests: HashMap<String, String>,
     reviews: HashMap<String, (String, Value)>,
@@ -66,14 +67,9 @@ impl Installed {
     }
 
     fn dispatch(&self, runtime: &mut Runtime, call: ExtensionCall) -> RpcResult {
-        let gesture = match &call {
-            ExtensionCall::Action { gesture: true, payload, .. } => Some(payload.clone()),
-            _ => None,
-        };
-        let activating = matches!(&call, ExtensionCall::Activate {});
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let frame = serde_json::to_value(Request { jsonrpc: JsonRpc::V2, id, call }).map_err(|e| e.to_string())?;
-        let response = self.endpoint.locked().request(frame, &mut services::Broker { runtime, entry: self, gesture, activating, nested: true })?;
+        let frame = serde_json::to_value(Request { jsonrpc: JsonRpc::V2, id, call: &call }).map_err(|e| e.to_string())?;
+        let response = self.endpoint.locked().request(frame, &mut services::Broker { runtime, entry: self, invocation: Some(&call) })?;
         serde_json::from_value::<Response>(response).map_err(|e| e.to_string())?.result(id)
     }
 
@@ -117,7 +113,7 @@ impl Installed {
 
 impl Activation {
     fn subscribed(&self, session: &str) -> bool {
-        self.subscriptions.iter().any(|id| id.as_deref().is_none_or(|id| id == session))
+        self.all_sessions || self.subscriptions.contains(session)
     }
 }
 
@@ -177,7 +173,7 @@ impl Application {
         let result = self.with_orchestration(|runtime| {
             let entry = runtime.state.interop.extensions.lookup(id)?;
             if !entry.enabled() { return Err("extension disabled".into()); }
-            services::Broker { runtime, entry: &entry, gesture: None, activating: false, nested: false }.call(request.call)
+            services::Broker { runtime, entry: &entry, invocation: None }.call(request.call)
         });
         serde_json::to_value(Response::new(request.id, result)).map_err(|e| e.to_string())
     }
@@ -240,12 +236,12 @@ pub(crate) fn prepare_send(runtime: &mut Runtime, id: &str, prompt: &mut Prompt)
     for index in 0..registry.entries.len() {
         let entry = &runtime.state.interop.extensions.entries[index];
         if !entry.enabled() { continue; }
-        if let Some(context) = entry.activation.locked().digests.remove(id) { append_context(prompt, &context); }
-        if entry.activation.locked().subscriptions.contains(&None) && entry.manifest.trust == Trust::Bundled && entry.manifest.id != prompt.by
-            && !command.as_ref().is_some_and(|(owner, ..)| Arc::ptr_eq(entry, owner)) {
-            let entry = entry.clone();
-            if let Ok(Value::String(text)) = entry.hook(runtime, id, "prompt", Value::Null) { append_context(prompt, &text); }
-        }
+        let mut active = entry.activation.locked();
+        if let Some(context) = active.digests.remove(id) { append_context(prompt, context); }
+        if !active.all_sessions || entry.manifest.trust != Trust::Bundled || entry.manifest.id == prompt.by
+            || command.as_ref().is_some_and(|(owner, ..)| Arc::ptr_eq(entry, owner)) { continue; }
+        drop(active);
+        if let Ok(Value::String(text)) = entry.clone().hook(runtime, id, "prompt", Value::Null) { append_context(prompt, text); }
     }
     let Some((entry, name, args)) = command else { return; };
     let call = ExtensionCall::Command { name, args, text: prompt.text.clone(), session: id.into(), origin: prompt.by.clone() };
@@ -253,17 +249,20 @@ pub(crate) fn prepare_send(runtime: &mut Runtime, id: &str, prompt: &mut Prompt)
     match result {
         Ok(result) if result.handled => {
             if let Some(text) = result.prompt { prompt.text = text; }
-            if let Some(context) = result.context { append_context(prompt, &context); }
+            if let Some(context) = result.context { append_context(prompt, context); }
         }
         Ok(_) => {}
         Err(error) => runtime.notify(error),
     }
 }
 
-fn append_context(prompt: &mut Prompt, text: &str) {
-    let context = prompt.context.get_or_insert_with(String::new);
-    if !context.is_empty() { context.push_str("\n\n"); }
-    context.push_str(text);
+fn append_context(prompt: &mut Prompt, text: String) {
+    if let Some(context) = prompt.context.as_mut().filter(|context| !context.is_empty()) {
+        context.push_str("\n\n");
+        context.push_str(&text);
+    } else {
+        prompt.context = Some(text);
+    }
 }
 
 pub(crate) fn owner_event(runtime: &mut Runtime, owner: &str, session: &str, kind: EventKind) {
@@ -276,7 +275,7 @@ pub(crate) fn ready(runtime: &mut Runtime, id: &str) {
         let entry = &runtime.state.interop.extensions.entries[index];
         let mut active = entry.activation.locked();
         let waiting = active.waiting.remove(id);
-        let bundled = entry.manifest.trust == Trust::Bundled && active.subscriptions.contains(&None);
+        let bundled = entry.manifest.trust == Trust::Bundled && active.all_sessions;
         let ready = bundled || waiting && active.subscribed(id);
         drop(active);
         if ready && entry.enabled() { entry.clone().event(runtime, id, EventKind::Ready); }
@@ -360,10 +359,9 @@ pub(crate) fn card_owner(request: &str) -> Option<&str> {
 
 pub(crate) fn answer_card(runtime: &mut Runtime, session: &str, decision: omgui_core_api::NodeId, answer: &omgui_harness_api::Answer, request: &str) -> Option<Result<(), String>> {
     let owner = card_owner(request)?;
-    Some((|| {
-        let entry = runtime.state.interop.extensions.lookup(owner)?;
+    Some(runtime.state.interop.extensions.lookup(owner).and_then(|entry| {
         if !entry.enabled() { return Err("extension disabled".into()); }
         let data = serde_json::json!({"decision":decision.0,"request":request,"values":answer.values,"by":answer.by,"reason":answer.reason});
         entry.hook(runtime, session, "answer", data).map(drop)
-    })())
+    }))
 }

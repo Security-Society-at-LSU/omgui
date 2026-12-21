@@ -121,6 +121,10 @@ fn an_exec_grant_and_a_claimed_review_are_not_a_gesture() {
         "params":{"session":"mine","invocation":["echo","test"],"review":"claimed"}
     })).unwrap();
     assert_eq!(reply["error"]["message"], "gesture required");
+    let approval = app.extension_rpc("sample", json!({
+        "jsonrpc":"2.0","id":4,"method":"approval.request","params":{"session":"mine","action":{"cmd":"echo"}}
+    })).unwrap();
+    assert_eq!(approval["error"]["message"], "approval requires an active invocation");
 }
 
 #[test]

@@ -30,12 +30,7 @@ fn rpc_failed(e: impl std::fmt::Display) -> Error {
 
 pub struct OmpExecutor {
     tools: Vec<ToolSpec>,
-    _bridge: Arc<Bridge>,
-}
-
-struct Bridge {
-    session: Arc<Mutex<Session>>,
-    _provider: ScriptedProvider,
+    _session: Arc<Mutex<Session>>,
 }
 
 struct Session {
@@ -43,30 +38,31 @@ struct Session {
     events: Events,
     calls: u64,
     history_bytes: usize,
+    _provider: ScriptedProvider,
 }
 
 impl OmpExecutor {
     pub async fn start(config: &OmpBridgeConfig) -> Result<Arc<Self>> {
-        let (bridge, dumped) = launch(config, Some(&config.tools)).await?;
+        let (session, dumped) = launch(config, Some(&config.tools)).await?;
         let tools = select_tools(&dumped, config.tools.iter().map(String::as_str), |name, description, schema| {
-            let (bridge, tool) = (bridge.clone(), name.to_owned());
+            let (session, tool) = (session.clone(), Arc::<str>::from(name));
             ToolSpec {
                 name: name.to_owned(),
                 description: description.to_owned(),
                 input_schema: schema.clone(),
                 read_only: false,
                 destructive: MUTATING_TOOLS.contains(&name),
-                run: Arc::new(move |_, args| Self::call(bridge.clone(), tool.clone(), args).boxed()),
+                run: Arc::new(move |_, args| Self::call(session.clone(), tool.clone(), args).boxed()),
             }
         })?;
-        Ok(Arc::new(Self { tools, _bridge: bridge }))
+        Ok(Arc::new(Self { tools, _session: session }))
     }
 
     pub fn tools(self: &Arc<Self>) -> Vec<ToolSpec> { self.tools.clone() }
 
-    async fn call(bridge: Arc<Bridge>, name: String, args: Value) -> Result<ToolOutput> {
+    async fn call(session: Arc<Mutex<Session>>, name: Arc<str>, args: Value) -> Result<ToolOutput> {
         let Value::Object(arguments) = args else { return fail(Errc::InvalidArgument, "arguments must be a JSON object") };
-        let mut session = bridge.session.clone().lock_owned().await;
+        let mut session = session.lock_owned().await;
         detached(move |cancel| async move { session.run(&name, arguments, cancel).await }).await
     }
 }
@@ -92,7 +88,7 @@ pub async fn run_cli(args: impl Iterator<Item = String>) -> ExitCode {
     served.map_or_else(|error| { eprintln!("omgui-bridge omp-bridge: {error}"); ExitCode::FAILURE }, |()| ExitCode::SUCCESS)
 }
 
-async fn launch(config: &OmpBridgeConfig, tools: Option<&[String]>) -> Result<(Arc<Bridge>, Vec<Value>)> {
+async fn launch(config: &OmpBridgeConfig, tools: Option<&[String]>) -> Result<(Arc<Mutex<Session>>, Vec<Value>)> {
     let token = omgui_id::random_hex(16);
     let provider = ScriptedProvider::start(&token).await?;
     let agent_dir = config.state_dir.join("agent");
@@ -122,8 +118,8 @@ async fn launch(config: &OmpBridgeConfig, tools: Option<&[String]>) -> Result<(A
     let (rpc, events) = RpcClient::spawn(options).await.map_err(rpc_failed)?;
     let mut state: SessionState = rpc.request(Command::GetState).await.map_err(rpc_failed)?;
     let Some(Value::Array(dumped)) = state.extra.remove("dumpTools") else { return fail(Errc::Protocol, "omp: get_state has no dumpTools") };
-    let session = Arc::new(Mutex::new(Session { rpc, events, calls: 0, history_bytes: 0 }));
-    Ok((Arc::new(Bridge { session, _provider: provider }), dumped))
+    let session = Arc::new(Mutex::new(Session { rpc, events, calls: 0, history_bytes: 0, _provider: provider }));
+    Ok((session, dumped))
 }
 
 impl Session {
@@ -135,8 +131,8 @@ impl Session {
         self.calls += 1;
         let (call_id, id) = (format!("omgui-omp-bridge-call-{}", self.calls), self.rpc.reserve_id());
         let (rpc, message, prompt_id) = (self.rpc.clone(), call_prompt(&call_id, name, arguments), id.clone());
-        let mut ack = tokio::spawn(async move { rpc.request_as::<PromptAck>(prompt_id, Command::Prompt { message, images: Vec::new(), streaming_behavior: None }).await });
-        let (mut acked, mut aborted, mut output, mut rejection) = (false, false, None, None);
+        let mut ack = tokio::spawn(async move { rpc.request_as::<PromptAck>(prompt_id, Command::Prompt { message, images: Vec::new(), streaming_behavior: None }).await }).fuse();
+        let (mut aborted, mut output, mut rejection) = (false, None, None);
         let not_run = |reason: String| omgui_util_api::error::err(Errc::Rejected, format!("omp ended the turn without running `{name}`: {reason}"));
         loop {
             tokio::select! {
@@ -145,8 +141,7 @@ impl Session {
                     aborted = true;
                     self.rpc.request::<Value>(Command::Abort).await.map_err(rpc_failed)?;
                 }
-                joined = &mut ack, if !acked => {
-                    acked = true;
+                joined = &mut ack => {
                     match joined.map_err(omgui_task::join_error)? {
                         Err(e) => rejection = Some(rpc_failed(e)),
                         Ok(PromptAck { agent_invoked: Some(false) }) => {

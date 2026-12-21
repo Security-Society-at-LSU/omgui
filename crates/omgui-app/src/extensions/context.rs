@@ -1,6 +1,6 @@
 use super::*;
 use omgui_core_api::{DecisionKind, DecisionStatus, Dom, Draft, ElementKind, Node, NodeId, PatchSink, attr, writer::DomWriter};
-use omgui_model_config::{agents::{self, AgentDefinition, AgentSource, ModelSpec}, config::OmpConfig};
+use omgui_model_config::{agents::{self, AgentDefinition, AgentSource}, config::OmpConfig};
 use omgui_settings_api::{OmpFiles, selector::BUILTIN_ROLES};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,11 +31,8 @@ pub(super) fn read(app: &Runtime, owner: &str, session: &str) -> RpcResult {
 }
 
 fn agent(definition: &AgentDefinition) -> Value {
-    let model = match definition.model() {
-        Some(ModelSpec::One(model)) => Some(model),
-        Some(ModelSpec::Chain(models)) => models.into_iter().next(),
-        None => None,
-    };
+    let model = definition.model();
+    let model = model.as_ref().and_then(|spec| spec.entries().first());
     json!({"body":definition.body(),"model":model,"effort":definition.thinking_level().filter(|s| *s != "inherit")})
 }
 
