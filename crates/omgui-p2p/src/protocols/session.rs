@@ -232,8 +232,6 @@ pub enum DriveOutcome {
     Conflict { current: u64 },
 }
 
-// The send lock is held until the answer arrives. Closing and registering
-// the single outstanding call must be atomic with respect to each other.
 #[derive(Default)]
 struct Replies {
     pending: Option<oneshot::Sender<Result<Body>>>,

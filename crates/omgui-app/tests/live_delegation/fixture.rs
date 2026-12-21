@@ -673,7 +673,6 @@ impl Run<'_> {
         let mut result = None;
         loop {
             if let Some(updates) = updates {
-                // A terminal notification takes precedence over the deadline.
                 {
                     let current = updates.borrow();
                     if terminal(&current) {

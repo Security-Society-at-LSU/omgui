@@ -161,7 +161,6 @@ fn weight(w: Weight) -> u16 {
     }
 }
 
-// Stretch follows the OpenType width class order (1 through 9).
 pub(super) const CSS_STRETCHES: [&str; 9] = [
     "ultra-condensed", "extra-condensed", "condensed", "semi-condensed", "normal",
     "semi-expanded", "expanded", "extra-expanded", "ultra-expanded",

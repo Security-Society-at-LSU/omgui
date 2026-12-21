@@ -230,8 +230,6 @@ impl ThemeCatalog {
             }
         }
 
-        // Report missing parents before depth errors. A deep chain is still
-        // present when checking descendants for missing parents.
         let mut too_deep = Vec::new();
         let mut bases = Vec::new();
         'themes: for (i, theme) in themes.iter().enumerate() {

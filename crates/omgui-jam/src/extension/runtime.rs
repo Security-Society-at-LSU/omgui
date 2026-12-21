@@ -34,7 +34,6 @@ pub(super) struct Runtime<'a> {
     pub host: RefCell<&'a mut dyn Host>,
     pub services: &'a mut Services,
     pub state: &'a mut State,
-    // Interrupt only after applying all run actions for the current request.
     pub closing: Vec<String>,
 }
 

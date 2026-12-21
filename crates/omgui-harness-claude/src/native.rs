@@ -38,7 +38,6 @@ fn sorted_text(mut value: J) -> String {
 }
 
 fn leftover(block: &J, fields: &[&str]) -> Map<String, J> {
-    // Import sorts every object up front, so selecting fields preserves canonical order.
     block.as_object().into_iter().flatten().filter(|(key, _)| !fields.contains(&key.as_str()))
         .map(|(key, value)| (key.clone(), value.clone())).collect()
 }
@@ -330,7 +329,6 @@ impl<'a> Importer<'a> {
             return self.compaction(&origin, content);
         }
         let uuid = object.get("uuid").and_then(J::as_str);
-        // Result lines continue the current turn, even if they also contain text.
         let results = blocks.iter().filter(|b| b["type"] == "tool_result").take(2).count();
         let role = if results > 0 {
             Role::User

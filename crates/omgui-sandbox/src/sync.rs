@@ -289,7 +289,6 @@ fn apply(workspace: &Path, staging: &Path, base: &Manifest) -> Result<()> {
 
     let mut dropped: Vec<_> = base.dirs.difference(&returned.dirs).collect();
     dropped.sort_by_key(|rel| std::cmp::Reverse(rel.matches('/').count()));
-    // Preflight removals deepest first, then creations in parent-first order.
     let dirs = dropped.into_iter().map(|rel| (rel, false)).chain(returned.dirs.iter().map(|rel| (rel, true)));
     for (rel, keep) in dirs {
         if !checked(rel, &removed_files, &mut problems) { continue; }

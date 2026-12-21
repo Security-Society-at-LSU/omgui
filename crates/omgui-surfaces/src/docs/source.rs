@@ -50,7 +50,6 @@ pub(super) fn listed(format: Format, bytes: &[u8]) -> Result<Vec<Listed>> {
                     entries.push(Listed { part: Part { name: name.into_owned(), language: "xml" }, page: None });
                 }
             }
-            // The first reference wins when multiple pages point at one part.
             let pages: HashMap<_, _> = page_parts(format, bytes)?.into_iter().enumerate().rev().map(|(i, name)| (name, i)).collect();
             for entry in &mut entries {
                 entry.page = pages.get(&entry.part.name).copied();

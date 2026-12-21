@@ -91,7 +91,6 @@ impl OwnedServer {
                 self.0.teardown();
             }
         }
-        // Also stop on cancellation while revoking registrations or waiting for exit.
         let _stop = Stop(self);
         for name in &self.mcp {
             let _ = tokio::time::timeout(Duration::from_secs(2), client.endpoint(Method::DELETE, &format!("/mcp/{name}"), None)).await;
@@ -117,7 +116,6 @@ fn sanitize(name: &str) -> String {
 
 fn permission_config(config: &SessionConfig) -> Json {
     let mut policy = Map::new();
-    // Keep the wildcard first and named MCP rules last.
     let mut set = |rule: &str, keys: &[&str]| {
         for &key in keys {
             policy.insert(key.into(), json!(rule));

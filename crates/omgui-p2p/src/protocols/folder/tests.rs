@@ -186,7 +186,6 @@ impl FolderHarness {
 
 #[cfg(any(target_os = "linux", windows))]
 impl FolderHarness {
-    // Stop the server at the exact release/commit boundary, leaving the next reply unread.
     async fn pause(&self, stage: Stage, path: &str, upload: &[u8], cancel: CancelToken, mut hooks: Hooks)
         -> (Transfer, tokio::sync::oneshot::Sender<()>)
     {

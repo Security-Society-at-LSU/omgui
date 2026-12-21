@@ -507,7 +507,6 @@ fn run_entry<'a>(board: &'a Board, id: &str) -> Result<&'a RunEntry, String> {
 
 pub(super) fn ended(app: &mut Runtime, id: &str, closed: bool) {
     let awaiting_ask = has_queued_ask(app, id);
-    // Settle native workers first, but dispatch any resulting closes after the session's.
     if closed { native::owner_closed(app, id); }
     let native_closes = app.closing.len();
     node_event(app, id, closed, |run, path| {

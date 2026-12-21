@@ -444,7 +444,6 @@ pub(crate) async fn accounts_sign_out(
     let workspace = workspace_accounts(lease.data_dir());
     drop(lease);
 
-    // Any attempt consumes all choices for this provider, including an expired ticket.
     let expired = || Error::from_reason("The stored sign in confirmation expired. Check the account again.");
     let SignOutChoices { backend, entry, issued } = workspace.tickets.locked().remove(&key).ok_or_else(expired)?;
     let choice = issued.into_iter().rev().find(|choice| choice.ticket == ticket).ok_or_else(expired)?;

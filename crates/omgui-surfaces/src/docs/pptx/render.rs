@@ -370,7 +370,6 @@ fn draw_animated_paragraphs(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfr
         });
         let slide_ts = if is_identity(&st) { parent } else { parent.pre_concat(state_transform(&st, xf)) };
         let layout_ts = text_space(slide_ts, xf).0.pre_concat(layout.to_local);
-        // The layout emits each paragraph's lines together, in document order.
         let start = layout.lines.partition_point(|l| l.para < para);
         let lines = &layout.lines[start..];
         let lines = &lines[..lines.partition_point(|l| l.para == para)];

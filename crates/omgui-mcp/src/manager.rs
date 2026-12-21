@@ -116,7 +116,6 @@ struct Entry {
 
 impl Entry {
     fn cancel(&mut self) -> Option<JoinHandle<()>> {
-        // Dropping the guard signals the supervisor before callers wait for it.
         self.run.take().map(|(_, task)| task)
     }
 }

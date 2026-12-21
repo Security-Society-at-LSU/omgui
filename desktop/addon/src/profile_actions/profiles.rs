@@ -107,7 +107,6 @@ struct LayoutDto {
 #[serde(transparent)]
 struct DesktopButton(#[serde(with = "ButtonDto")] Button);
 
-// The renderer requires camelCase and explicit nulls, unlike the profile file.
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Button", rename_all = "camelCase", deny_unknown_fields)]
 struct ButtonDto {

@@ -154,7 +154,6 @@ impl OpenCodeAdapter {
 
     async fn attach(&self, config: SessionConfig, sink: Arc<dyn PatchSink>, mapper: impl AsyncFnOnce(&Client, &DomWriter, &SessionConfig) -> Result<Mapper>) -> Result<Box<dyn HarnessSession>> {
         refuse_sandbox_launch(HARNESS, &config)?;
-        // The owned server guard reaps the child on any setup error or cancellation.
         let (client, mut owned) = if config.delegated_access.is_some() || (self.executable.is_some() && !config.mcp_servers.is_empty()) {
             let (client, server) = self.owned(&config).await?;
             client.endpoint(Method::GET, "/global/health", None).await?;

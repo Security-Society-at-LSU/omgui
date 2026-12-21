@@ -1,4 +1,3 @@
-//! Shared TOML fixtures for tests that run through the graph parser.
 fn node(id: &str, field: &str, outcomes: &[&str]) -> String {
     let mut block = format!("[[node]]\nid = '{id}'\n{field}\n");
     if !outcomes.is_empty() {

@@ -1269,7 +1269,6 @@ fn prompt_message<'a>(text: impl Into<Cow<'a, str>>, files: &[String]) -> Cow<'a
 }
 
 impl OmpSession {
-    // Multi-step operations check once at admission and use the client directly for follow-up requests.
     async fn request<T: DeserializeOwned>(&self, command: Command) -> Result<T> {
         self.open()?;
         Ok(self.client.request(command).await?)

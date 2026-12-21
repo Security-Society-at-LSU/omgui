@@ -115,7 +115,6 @@ fn model_set(root: &mut Yaml, path: &[&str], value: Yaml, what: &str) -> Result<
     Ok(())
 }
 
-// The path is present. Prune only the mappings emptied by removing it.
 fn model_remove(node: &mut Yaml, path: &[&str]) -> usize {
     let map = node.as_mut_hash().expect("existing key path");
     let key = ystr(path[0]);
@@ -140,8 +139,6 @@ struct Line<'a> {
     text: &'a str,
 }
 
-// A missing key is an empty range at its insertion point. Keep slices into the
-// original text so unrelated values, comments and key spelling stay untouched.
 struct Entry<'a> {
     lines: Range<usize>,
     indent: usize,

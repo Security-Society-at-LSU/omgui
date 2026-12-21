@@ -871,7 +871,6 @@ async fn folder_request<F: FnOnce(&mut Folder)>(
         let folder = inner.folder(&screen)?;
         (folder.share.clone(), folder.path.clone())
     };
-    // Each open owns a fresh share, even when the same peer and folder are reopened during I/O.
     let apply = run(&node, &share, shown).await?;
     if let Screen::Folder(folder) = &mut request.slot.inner.lock().await.screen
         && Arc::ptr_eq(&folder.share, &share)

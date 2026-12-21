@@ -354,7 +354,6 @@ impl Snapshot {
         let file = fs::read(&self.path).with_context(|| self.path.display())?;
         let mut body = self.body(&file)?;
         let decode_error = |error: prost::DecodeError| corrupt(&self.path, SNAP_HEADER as u64, error);
-        // Only the first node (the root) is needed for catalog lookups.
         let mut seq = 0;
         let mut root = None;
         while !body.is_empty() {
@@ -1041,8 +1040,6 @@ impl Store {
     fn sample<T>(&self, dir: &Path, read: impl FnOnce((Header, u32, u64, u64)) -> Result<T>) -> Result<T> {
         let path = dir.join(JOURNAL_FILE);
         let sample = read_header(&path)?;
-        // A first batch may create the gate concurrently. Only use an unlocked
-        // header sampled before checking that the gate does not exist.
         let gate = LockMode::Shared.gate(dir.join(BATCH_LOCK), false)?;
         let sample = if gate.is_some() { read_header(&path)? } else { sample };
         read(sample)

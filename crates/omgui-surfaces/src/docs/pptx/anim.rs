@@ -442,7 +442,6 @@ impl<'a> SlideAnimation<'a> {
     }
 }
 
-// Attribute setters replace base values while effects accumulate independently.
 struct Acc {
     base: ShapeState,
     effects: ShapeState,

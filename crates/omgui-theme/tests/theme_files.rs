@@ -673,7 +673,6 @@ fn asset_theme(dir: &Path, id: &str, body: &str) -> std::path::PathBuf {
 }
 
 fn assert_equivalent_tokens(a: &TokenSet, b: &TokenSet) {
-    // Exports materialize inherited colours and relocate assets.
     let normalized = |set: &TokenSet| {
         let mut tokens = set.clone();
         for &role in ColorRole::ALL { tokens.colors[role as usize] = set.color(role); }

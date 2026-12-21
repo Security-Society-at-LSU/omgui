@@ -83,8 +83,6 @@ fn should_merge_btw(current: &BtwRecord, incoming: &BtwRecord) -> bool {
     }
 }
 
-// Stream events are authoritative. A history load or ask reply can race ahead
-// of or behind the stream, so return the winning record to the caller.
 fn store_btw(list: &mut Vec<BtwRecord>, record: BtwRecord, source: BtwSource) -> &BtwRecord {
     let Some(index) = list.iter().position(|r| r.id == record.id) else {
         list.insert(0, record);
@@ -118,7 +116,6 @@ fn interrupt_btw(list: &mut [BtwRecord]) {
 }
 
 impl Application {
-    // Only read the DOM here. Take other application locks after releasing the writer.
     fn read_activity<T>(&self, id: &str, read: impl FnOnce(&Dom) -> T) -> Result<T> {
         match self.library().live_for_read(id) {
             Some(live) => Ok(live.writer.with_dom(read)),

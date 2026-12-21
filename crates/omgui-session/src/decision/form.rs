@@ -31,7 +31,6 @@ impl Form {
         Ok(Self { fields })
     }
 
-    // A policy uses the whole set of defaults only when it forms a valid submission.
     pub(super) fn defaults(self) -> Option<Map<String, Json>> {
         let mut object = Map::new();
         for Field { name, ty, required, default } in self.fields {

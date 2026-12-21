@@ -19,7 +19,6 @@ pub enum Auth {
 #[serde(rename_all = "camelCase")]
 pub enum Removal {
     Listed,
-    // Only the command capability is public. The method revalidates sign-out.
     Command(#[serde(skip)] omgui_account_api::SignInMethod),
     Unsupported,
 }

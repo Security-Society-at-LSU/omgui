@@ -734,7 +734,6 @@ pub(crate) async fn tools_import_submit(data_dir: String, scan: u32, indices: Ve
         let disabled = wanted.into_iter().map(|index| {
             let mut entry = found[index].clone();
             if let Ok(spec) = &mut entry.spec { spec.enabled = false; }
-            // A file can declare the same name globally and in a project. Keep the first selected index.
             picked.entry((entry.app, entry.file.clone(), entry.name.clone())).or_insert(index);
             entry
         }).collect();

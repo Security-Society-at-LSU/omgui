@@ -41,8 +41,6 @@ impl Host {
     }
 }
 
-// The allocation identifies a continuous publication of an unchanged host.
-// A pending approval holds that allocation alive even across removal and re-addition.
 #[derive(Debug, Default)]
 pub struct HostRegistry(RwLock<BTreeMap<String, Arc<Host>>>);
 

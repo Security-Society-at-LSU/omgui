@@ -126,8 +126,6 @@ impl Connection {
     ) -> Self {
         let (streams, inbound) = mpsc::channel(INBOUND_QUEUE);
         let (done, _) = watch::channel(None);
-        // A close event can race the response to dial. Register the link and
-        // consume any early close under the same lock.
         let mut state = state.locked();
         if let Some(reason) = state.closed_ids.remove(&conn_id) {
             done.send_replace(Some(reason));

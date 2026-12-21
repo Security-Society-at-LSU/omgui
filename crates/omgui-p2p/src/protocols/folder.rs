@@ -168,7 +168,6 @@ struct ResolvedTarget {
     root: String,
 }
 
-// A detached job keeps the same authorization, cancellation and quota state as its stream.
 struct FolderOperation {
     peer: NodeId,
     cancel: GuardedCancel,
@@ -273,8 +272,6 @@ impl FolderOperation {
         Ok(true)
     }
 
-    // None means we already sent a terminal refusal. Cancellation and I/O failures
-    // must propagate without attempting another write.
     async fn blocking<T: Send + 'static>(
         self: &Arc<Self>,
         tx: &mut SendHalf,

@@ -128,7 +128,6 @@ impl Catalog {
 
 fn notice(notices: &mut Vec<String>, message: std::fmt::Arguments<'_>) {
     if notices.len() < MAX_DEFS {
-        // The bounded writer may stop in the middle of a UTF-8 character.
         let mut bytes = [0; 1_024];
         let mut writer = &mut bytes[..];
         let _ = writer.write_fmt(message);
@@ -384,8 +383,6 @@ fn validate_script_path(relative: &Path) -> io::Result<()> {
     Ok(())
 }
 
-// Item indexing preserves the original positions of inline and [[array]] entries,
-// including non-table neighbors that must survive edits.
 fn entries<'a>(doc: &'a DocumentMut, key: &str) -> io::Result<impl ExactSizeIterator<Item = &'a Item> + Clone> {
     let items = doc.get(key).unwrap_or(&Item::None);
     let len = match items {
@@ -543,7 +540,6 @@ fn scan_catalog(data_dir: &Path, watch: &mut Watch, catalog: &mut Snapshot) -> i
     let Some(manifest) = profile.manifest()? else { return Ok(()) };
     let tiles = entries(&manifest.doc, "tiles")?;
     let notices = &mut catalog.notices;
-    // Later rows can invalidate an earlier ID but need no catalog entry of their own.
     let mut unique = HashMap::new();
     let mut malformed_entries = false;
     for (index, entry) in tiles.clone().enumerate() {

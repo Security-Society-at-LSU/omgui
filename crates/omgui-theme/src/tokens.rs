@@ -605,7 +605,6 @@ impl TokenSet {
             if n <= 0.0 { return Err(bad("must be greater than 0")); }
             Ok(n)
         };
-        // Assignment evaluates the fallible value before inserting any ground defaults.
         match part {
             "image" => {
                 let rel = v.as_str().ok_or_else(|| bad("expected a path string"))?;
