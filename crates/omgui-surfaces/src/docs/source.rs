@@ -20,53 +20,56 @@ pub struct Part {
 }
 
 pub fn has_source(format: Format) -> bool {
-    matches!(format, Format::Pdf | Format::Docx | Format::Xlsx | Format::Pptx)
+    !format.is_image()
 }
 
 pub fn parts(format: Format, bytes: &[u8]) -> Result<Vec<Part>> {
-    let entries = read(format, bytes, |source| source.list())?;
+    let entries = Source::open(format, bytes)?.list()?;
     Ok(entries.into_iter().map(|entry| entry.part).collect())
 }
 
 #[derive(serde::Serialize)]
-struct Listed {
+pub(super) struct Listed {
     #[serde(flatten)]
     part: Part,
     page: Option<usize>,
 }
 
 pub fn part_text(format: Format, bytes: &[u8], part: &str) -> Result<String> {
-    if matches!(format, Format::Docx | Format::Xlsx | Format::Pptx) && !is_xml(part) {
+    if matches!(format.spec().sniff, super::Sniff::ZipPart(_)) && !is_xml(part) {
         return Err(binary(part));
     }
-    read(format, bytes, |mut source| source.text(part))
+    Source::open(format, bytes)?.text(part)
 }
 
 pub fn part_for_page(format: Format, bytes: &[u8], page: usize) -> Option<String> {
-    read(format, bytes, |mut source| Ok(source.location(page).map(|(part, _)| part))).ok()?
+    Source::open(format, bytes).ok()?.location(page).map(|(part, _)| part)
 }
 
 pub fn page_for_part(format: Format, bytes: &[u8], part: &str) -> Option<usize> {
-    read(format, bytes, |mut source| Ok(source.index(part))).ok()?
+    Source::open(format, bytes).ok()?.index(part)
 }
 
 pub(super) enum Source<'a> {
-    Pdf(&'a Pdf),
-    Office(Format, Package<'a>),
+    Pdf(Pdf),
+    Office(Package<'a>),
 }
 
-pub(super) fn read<T>(format: Format, bytes: &[u8], f: impl FnOnce(Source<'_>) -> Result<T>) -> Result<T> {
-    match format {
-        Format::Pdf => {
-            let pdf = Pdf::new(bytes.to_vec()).map_err(|_| invalid(format, "not a readable PDF document"))?;
-            f(Source::Pdf(&pdf))
+pub(super) fn pdf_parts(count: usize) -> Vec<Listed> {
+    let entry = |name, page| Listed { part: Part { name, language: "pdf" }, page };
+    let pages = (0..count).map(|i| entry(format!("page {}", i + 1), Some(i)));
+    pages.chain([entry(OBJECTS.into(), None)]).collect()
+}
+
+impl<'a> Source<'a> {
+    pub(super) fn open(format: Format, bytes: &'a [u8]) -> Result<Self> {
+        match format {
+            Format::Pdf => Pdf::new(bytes.to_vec()).map(Self::Pdf).map_err(|_| invalid(format, "not a readable PDF document")),
+            Format::Docx | Format::Xlsx | Format::Pptx => Package::open(bytes, format).map(Self::Office),
+            _ => Err(request(format!("{format} files have no source"))),
         }
-        Format::Docx | Format::Xlsx | Format::Pptx => f(Source::Office(format, Package::open(bytes, format)?)),
-        _ => Err(request(format!("{format} files have no source"))),
     }
-}
 
-impl Source<'_> {
     pub(super) fn answer(mut self, part: Option<&str>, page: Option<usize>) -> Result<Value> {
         let (part, page) = match (part, page) {
             (Some(part), _) => (part.to_owned(), None),
@@ -83,12 +86,8 @@ impl Source<'_> {
 
     fn list(self) -> Result<Vec<Listed>> {
         match self {
-            Self::Pdf(pdf) => {
-                let entry = |name, page| Listed { part: Part { name, language: "pdf" }, page };
-                let pages = (0..pdf.pages().len()).map(|i| entry(format!("page {}", i + 1), Some(i)));
-                Ok(pages.chain([entry(OBJECTS.into(), None)]).collect())
-            }
-            Self::Office(format, mut package) => {
+            Self::Pdf(pdf) => Ok(pdf_parts(pdf.pages().len())),
+            Self::Office(mut package) => {
                 let mut entries = Vec::new();
                 for name in package.names() {
                     let name = name?;
@@ -96,7 +95,7 @@ impl Source<'_> {
                         entries.push(Listed { part: Part { name: name.into_owned(), language: "xml" }, page: None });
                     }
                 }
-                let pages: HashMap<_, _> = page_parts(format, &mut package)?.into_iter().enumerate().rev().map(|(i, name)| (name, i)).collect();
+                let pages: HashMap<_, _> = page_parts(&mut package)?.into_iter().enumerate().rev().map(|(i, name)| (name, i)).collect();
                 for entry in &mut entries {
                     entry.page = pages.get(entry.part.name.as_str()).copied();
                 }
@@ -109,11 +108,11 @@ impl Source<'_> {
     fn text(&mut self, part: &str) -> Result<String> {
         let text = match self {
             Self::Pdf(pdf) => pdf_text(pdf, part)?,
-            Self::Office(format, package) => {
+            Self::Office(package) => {
                 if !is_xml(part) {
                     return Err(binary(part));
                 }
-                let data = package.read(part)?.ok_or_else(|| missing(*format, part))?;
+                let data = package.read(part)?.ok_or_else(|| missing(package.format, part))?;
                 if data.len() > MAX_TEXT {
                     return Err(too_big(part, data.len()));
                 }
@@ -128,9 +127,9 @@ impl Source<'_> {
     fn location(&mut self, page: usize) -> Option<(String, usize)> {
         match self {
             Self::Pdf(pdf) => (page < pdf.pages().len()).then(|| (format!("page {}", page + 1), page)),
-            Self::Office(format, package) => {
-                let pages = page_parts(*format, package).ok()?;
-                let part = pages.get(if *format == Format::Docx { 0 } else { page })?;
+            Self::Office(package) => {
+                let pages = page_parts(package).ok()?;
+                let part = pages.get(if package.format == Format::Docx { 0 } else { page })?;
                 Some((part.to_string(), pages.iter().position(|p| p == part)?))
             }
         }
@@ -139,7 +138,7 @@ impl Source<'_> {
     fn index(&mut self, part: &str) -> Option<usize> {
         match self {
             Self::Pdf(pdf) => pdf_index(part).filter(|&i| i < pdf.pages().len()),
-            Self::Office(format, package) => page_parts(*format, package).ok()?.iter().position(|p| p.as_ref() == part),
+            Self::Office(package) => page_parts(package).ok()?.iter().position(|p| p.as_ref() == part),
         }
     }
 }
@@ -162,11 +161,11 @@ fn is_xml(name: &str) -> bool {
     ["xml", "rels", "vml"].iter().any(|x| ext.eq_ignore_ascii_case(x))
 }
 
-fn page_parts(format: Format, package: &mut Package<'_>) -> Result<Vec<Rc<str>>> {
+fn page_parts(package: &mut Package<'_>) -> Result<Vec<Rc<str>>> {
     let mut main = None;
     package.targets("", "/officeDocument", |_, target| { main.get_or_insert(target); })?;
     let Some(main) = main else { return Ok(Vec::new()) };
-    let (list, kind) = match format {
+    let (list, kind) = match package.format {
         Format::Docx => return Ok(vec![main.into()]),
         Format::Pptx => ("sldId", "/slide"),
         _ => ("sheet", "/worksheet"),
@@ -290,6 +289,11 @@ fn pdf_text(pdf: &Pdf, part: &str) -> Result<String> {
     }
     let index = pdf_index(part).filter(|&i| i < pdf.pages().len()).ok_or_else(|| missing(Format::Pdf, part))?;
     let stream = pdf.pages()[index].page_stream().unwrap_or_default();
+    if stream.len() > MAX_TEXT {
+        let lengths = stream.utf8_chunks().map(|chunk| chunk.valid().len() + if chunk.invalid().is_empty() { 0 } else { 3 });
+        let len = lengths.fold(0, usize::saturating_add);
+        return Err(too_big(part, len));
+    }
     Ok(String::from_utf8_lossy(stream).into_owned())
 }
 

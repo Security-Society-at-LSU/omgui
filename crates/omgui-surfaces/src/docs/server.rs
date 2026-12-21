@@ -6,7 +6,7 @@ use crate::stream::{Document, Frame, Surface};
 use omgui_base_api::surface::{InputEvent, SurfaceInfo, SurfaceUri};
 use omgui_core_api::SurfaceMode;
 use omgui_util_api::LockExt;
-use omgui_util_api::error::{Context, Errc, Error, Result};
+use omgui_util_api::error::{Context, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -70,21 +70,21 @@ struct Loaded {
     parsed: Arc<dyn Paged>,
 }
 
-fn load(path: &Path) -> Result<Loaded> {
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    parse(path, bytes)
-}
-
-fn parse(name: &Path, bytes: Vec<u8>) -> Result<Loaded> {
-    let format = Format::detect(name, &bytes)
-        .ok_or_else(|| omgui_util_api::error::err(Errc::Unsupported, format!("unsupported file type `{}`", name.display())))?;
-    let bytes = Bytes::from(bytes);
-    let parsed: Arc<dyn Paged> = if format == Format::Pdf {
-        Arc::new(super::pdf::PdfDoc::from_data(Arc::new(bytes.clone()))?)
-    } else {
-        open_pages(format, &bytes)?.into()
-    };
-    Ok(Loaded { version: 0, parsed, format, bytes })
+async fn load(path: PathBuf, bytes: Option<Vec<u8>>) -> Result<Loaded> {
+    tokio::task::spawn_blocking(move || {
+        let bytes = match bytes {
+            Some(bytes) => bytes,
+            None => std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
+        };
+        let format = Format::require(&path, &bytes)?;
+        let bytes = Bytes::from(bytes);
+        let parsed: Arc<dyn Paged> = if format == Format::Pdf {
+            Arc::new(super::pdf::PdfDoc::from_data(Arc::new(bytes.clone()))?)
+        } else {
+            open_pages(format, &bytes)?.into()
+        };
+        Ok(Loaded { version: 0, parsed, format, bytes })
+    }).await.map_err(omgui_task::join_error)?
 }
 
 #[derive(Clone)]
@@ -98,7 +98,7 @@ impl DocSurface {
 
     pub async fn reload(&self) -> Result<()> {
         let Some(path) = self.0.path.clone() else { return Ok(()) };
-        let mut loaded = tokio::task::spawn_blocking(move || load(&path)).await.map_err(omgui_task::join_error)??;
+        let mut loaded = load(path, None).await?;
         let mut current = self.0.loaded.locked();
         loaded.version = current.version.wrapping_add(1);
         *current = loaded;
@@ -125,7 +125,7 @@ impl DocSurface {
                 let pages = (0..parsed.page_count()).map(|i| parsed.page_size(i)).collect::<Result<_>>()?;
                 return json(&DocInfo { uri, name, path: path.as_deref(), format, mime: format.mime(), pages });
             }
-            DataQuery::Source { part, page } => return source::read(format, &bytes, |s| s.answer(part.as_deref(), page)),
+            DataQuery::Source { part, page } => return source::Source::open(format, &bytes)?.answer(part.as_deref(), page),
             DataQuery::Text { .. } => "page text",
             DataQuery::Sheets => "sheets",
             DataQuery::Cells { .. } => "cells",
@@ -190,8 +190,7 @@ impl DocsServer {
 
     pub async fn open_file(&self, path: impl Into<PathBuf>) -> Result<DocSurface> {
         let path = path.into();
-        let read = path.clone();
-        let loaded = tokio::task::spawn_blocking(move || load(&read)).await.map_err(omgui_task::join_error)??;
+        let loaded = load(path.clone(), None).await?;
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
         self.register(name, Some(path), loaded)
     }
@@ -199,8 +198,7 @@ impl DocsServer {
     pub async fn open_bytes(&self, name: &str, bytes: Vec<u8>) -> Result<DocSurface> {
         let name = Path::new(name).file_name().ok_or_else(|| request(format!("`{name}` has no file name")))?;
         let name = name.to_string_lossy().into_owned();
-        let hint = PathBuf::from(&name);
-        let loaded = tokio::task::spawn_blocking(move || parse(&hint, bytes)).await.map_err(omgui_task::join_error)??;
+        let loaded = load(PathBuf::from(&name), Some(bytes)).await?;
         self.register(name, None, loaded)
     }
 

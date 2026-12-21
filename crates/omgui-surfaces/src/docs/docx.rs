@@ -77,7 +77,6 @@ pub struct DocxDoc {
 #[derive(Copy, Clone, Debug)]
 enum Op {
     Text { x: f32, y: f32, size: f32, block: usize, cell: Option<(usize, usize)>, start: usize, end: usize },
-    Marker { x: f32, y: f32, size: f32, block: usize },
     Border { x: f32, y: f32, w: f32, h: f32 },
 }
 
@@ -93,7 +92,7 @@ impl DocxDoc {
         let mut reader = Reader { styles, numberings: &docx.numberings, counters: HashMap::new(), no_underline: docx_rs::Underline::new("none") };
         let outline = Outline { blocks: reader.blocks(&docx.document.children) };
         let (page, margins) = section_geometry(&docx.document.section_property);
-        let pages = layout(&outline, page, margins, &Fonts::none(), DocTypography::default().body);
+        let pages = layout(&outline, page, margins, DocTypography::default().body);
         Ok(Self { outline, page, margins, pages })
     }
 
@@ -111,15 +110,13 @@ impl DocxDoc {
         let s = |v: f32| v * scale;
         match *op {
             Op::Border { x, y, w, h } => canvas.stroke_rect(s(x), s(y), s(w), s(h), scale, opts.palette.rule),
-            Op::Marker { x, y, size, block } => {
-                if let Some(Block::Paragraph(Paragraph { list: Some(item), .. })) = self.outline.blocks.get(block) {
-                    draw_segment(canvas, fonts, opts.text(s(size)), s(x), s(y), &item.marker, false);
-                }
-            }
             Op::Text { x, y, size, block, cell, start, end } => {
                 let (style, y) = (opts.text(s(size)), s(y));
                 match (self.outline.blocks.get(block), cell) {
                     (Some(Block::Paragraph(p)), None) => {
+                        if start == 0 && let Some(item) = &p.list {
+                            draw_segment(canvas, fonts, style, s(x - LIST_INDENT), y, &item.marker, false);
+                        }
                         let (mut caret, mut run_start) = (s(x), 0);
                         for run in &p.runs {
                             if run_start > end { break; }
@@ -161,14 +158,9 @@ impl Paged for DocxDoc {
     }
 
     fn render(&self, index: usize, scale: f32, fonts: &Fonts, opts: &RenderOpts) -> Result<Rgba> {
-        let custom_pages;
-        let pages = if opts.typography.body == DocTypography::default().body {
-            &self.pages
-        } else {
-            custom_pages = layout(&self.outline, self.page, self.margins, &Fonts::none(), opts.typography.body);
-            &custom_pages
-        };
-        let ops = page_at(pages, index)?;
+        let custom = (opts.typography.body != DocTypography::default().body)
+            .then(|| layout(&self.outline, self.page, self.margins, opts.typography.body));
+        let ops = page_at(custom.as_deref().unwrap_or(&self.pages), index)?;
         let (width, height) = self.page.pixels(scale);
         let mut canvas = Canvas::new(width, height, opts.palette.page);
         for op in ops {
@@ -439,13 +431,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn span(source: &str, line: &str) -> (usize, usize) {
-    let start = (line.as_ptr() as usize).saturating_sub(source.as_ptr() as usize);
-    (start, start + line.len())
-}
-
-struct Layout<'f> {
-    fonts: &'f Fonts,
+struct Layout {
+    fonts: Fonts,
+    ops: Vec<Op>,
     body_size: f32,
     pages: Vec<Vec<Op>>,
     margins: Margins,
@@ -454,9 +442,9 @@ struct Layout<'f> {
     y: f32,
 }
 
-impl Layout<'_> {
+impl Layout {
     fn new_page(&mut self) {
-        self.pages.push(Vec::new());
+        self.pages.push(std::mem::take(&mut self.ops));
         self.y = self.margins.top;
     }
 
@@ -468,18 +456,8 @@ impl Layout<'_> {
         self.y - height
     }
 
-    fn push(&mut self, op: Op) {
-        if let Some(page) = self.pages.last_mut() {
-            page.push(op);
-        }
-    }
-
-    fn page_is_empty(&self) -> bool {
-        self.pages.last().is_none_or(Vec::is_empty)
-    }
-
     fn paragraph(&mut self, block: usize, p: &Paragraph) {
-        if p.page_break_before && !self.page_is_empty() {
+        if p.page_break_before && !self.ops.is_empty() {
             self.new_page();
         }
         let heading = p.heading_level.is_some();
@@ -492,14 +470,10 @@ impl Layout<'_> {
         let width = (self.width - indent).max(size);
         let line_height = self.fonts.line_height(size);
         let x = self.margins.left + indent;
-        for (i, line) in self.fonts.wrap(&p.text, size, heading, width).into_iter().enumerate() {
+        for (start, end) in self.fonts.line_spans(&p.text, size, heading, width) {
             let y = self.advance(line_height);
-            if i == 0 && p.list.is_some() {
-                self.push(Op::Marker { x: x - LIST_INDENT, y, size, block });
-            }
-            if !line.is_empty() {
-                let (start, end) = span(&p.text, line);
-                self.push(Op::Text { x, y, size, block, cell: None, start, end });
+            if start < end || (start == 0 && p.list.is_some()) {
+                self.ops.push(Op::Text { x, y, size, block, cell: None, start, end });
             }
         }
         self.y += size * 0.5;
@@ -518,17 +492,16 @@ impl Layout<'_> {
         let size = self.body_size;
         let line_height = self.fonts.line_height(size);
         for (r, row) in t.rows.iter().enumerate() {
-            let lines: Vec<Vec<&str>> = row.iter().map(|cell| self.fonts.wrap(cell, size, false, text_width)).collect();
+            let lines: Vec<_> = row.iter().map(|cell| self.fonts.line_spans(cell, size, false, text_width)).collect();
             let row_height = lines.iter().map(Vec::len).max().unwrap_or(1).max(1) as f32 * line_height + 2.0 * CELL_PADDING;
             let y = self.advance(row_height);
             for c in 0..cols {
                 let x = self.margins.left + c as f32 * col_width;
-                self.push(Op::Border { x, y, w: col_width, h: row_height });
-                let (Some(cell), Some(cell_lines)) = (row.get(c), lines.get(c)) else { continue };
-                for (i, line) in cell_lines.iter().enumerate().filter(|(_, line)| !line.is_empty()) {
-                    let (start, end) = span(cell, line);
+                self.ops.push(Op::Border { x, y, w: col_width, h: row_height });
+                let Some(cell_lines) = lines.get(c) else { continue };
+                for (i, &(start, end)) in cell_lines.iter().enumerate().filter(|(_, (a, b))| a < b) {
                     let (x, y) = (x + CELL_PADDING, y + CELL_PADDING + i as f32 * line_height);
-                    self.push(Op::Text { x, y, size, block, cell: Some((r, c)), start, end });
+                    self.ops.push(Op::Text { x, y, size, block, cell: Some((r, c)), start, end });
                 }
             }
         }
@@ -536,18 +509,18 @@ impl Layout<'_> {
     }
 }
 
-fn layout(outline: &Outline, page: PageSize, margins: Margins, fonts: &Fonts, body_size: f32) -> Vec<Vec<Op>> {
+fn layout(outline: &Outline, page: PageSize, margins: Margins, body_size: f32) -> Vec<Vec<Op>> {
     let width = (page.width - margins.left - margins.right).max(1.0);
     let bottom = page.height - margins.bottom;
-    let mut layout = Layout { fonts, body_size, pages: vec![Vec::new()], margins, width, bottom, y: margins.top };
+    let mut layout = Layout { fonts: Fonts::none(), body_size, ops: Vec::new(), pages: Vec::new(), margins, width, bottom, y: margins.top };
     for (block, content) in outline.blocks.iter().enumerate() {
         match content {
             Block::Paragraph(p) => layout.paragraph(block, p),
             Block::Table(t) => layout.table(block, t),
         }
     }
-    if layout.pages.len() > 1 && layout.page_is_empty() {
-        layout.pages.pop();
+    if layout.pages.is_empty() || !layout.ops.is_empty() {
+        layout.pages.push(layout.ops);
     }
     layout.pages
 }

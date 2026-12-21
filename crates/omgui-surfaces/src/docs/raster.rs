@@ -113,19 +113,27 @@ impl Fonts {
     }
 
     pub fn wrap<'t>(&self, text: &'t str, size: f32, bold: bool, max_width: f32) -> Vec<&'t str> {
+        self.line_spans(text, size, bold, max_width).into_iter().map(|(a, b)| &text[a..b]).collect()
+    }
+
+    pub(super) fn line_spans(&self, text: &str, size: f32, bold: bool, max_width: f32) -> Vec<(usize, usize)> {
         let mut lines = Vec::new();
+        let mut offset = 0;
         for paragraph in text.split('\n') {
-            let mut start = 0;
-            let mut end = 0;
-            for (index, word) in word_starts(paragraph) {
-                let candidate = &paragraph[start..index + word.len()];
-                if end > start && self.text_width(candidate.trim_end(), size, bold) > max_width {
-                    lines.push(paragraph[start..end].trim_end());
-                    start = index + word.len() - word.trim_start_matches(' ').len();
+            let span = |a: usize, b: usize| (offset + a, offset + a + paragraph[a..b].trim_end().len());
+            let (mut start, mut end) = (0, 0);
+            while end < paragraph.len() {
+                let word = paragraph[end..].trim_start_matches(' ');
+                let index = paragraph.len() - word.len();
+                let next = index + word.find(' ').unwrap_or(word.len());
+                if end > start && self.text_width(paragraph[start..next].trim_end(), size, bold) > max_width {
+                    lines.push(span(start, end));
+                    start = index;
                 }
-                end = index + word.len();
+                end = next;
             }
-            lines.push(paragraph[start..].trim_end());
+            lines.push(span(start, end));
+            offset += paragraph.len() + 1;
         }
         lines
     }
@@ -144,16 +152,6 @@ fn glyphs(scaled: &PxScaleFont<&FontArc>, text: &str, mut f: impl FnMut(char, Gl
         last = Some(id);
     }
     caret
-}
-
-fn word_starts(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    let mut offset = 0;
-    std::iter::from_fn(move || {
-        let (start, rest) = (offset, &text[offset..]);
-        let lead = rest.len() - rest.trim_start_matches(' ').len();
-        offset += lead + rest[lead..].find(' ').unwrap_or(rest.len() - lead);
-        (offset > start).then(|| (start, &rest[..offset - start]))
-    })
 }
 
 const BOX_ADVANCE: f32 = 0.6;

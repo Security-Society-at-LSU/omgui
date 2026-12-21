@@ -12,7 +12,7 @@ pub(crate) type XmlResult<T> = std::result::Result<T, String>;
 
 pub(crate) struct Package<'b> {
     zip: zip::ZipArchive<Cursor<&'b [u8]>>,
-    format: Format,
+    pub(super) format: Format,
 }
 
 impl<'b> Package<'b> {

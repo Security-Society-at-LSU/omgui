@@ -24,6 +24,7 @@ fn pack(doc: Docx) -> Vec<u8> {
 
 #[test]
 fn body_typography_changes_layout_without_changing_headings() {
+    assert_eq!(Fonts::none().wrap("é  表\n\n a  ", 10.0, false, 15.0), ["é", "表", "", " a"]);
     let cell = TableCell::new().add_paragraph(para("table text"));
     let mut source = document()
         .add_paragraph(para("Heading").style("Heading1"))
@@ -34,7 +35,7 @@ fn body_typography_changes_layout_without_changing_headings() {
     let doc = DocxDoc::parse(&pack(source)).unwrap();
     let mut opts = RenderOpts::default();
     opts.typography.body = 24.0;
-    let pages = layout(&doc.outline, doc.page, doc.margins, &Fonts::none(), opts.typography.body);
+    let pages = layout(&doc.outline, doc.page, doc.margins, opts.typography.body);
     assert!(pages.len() > doc.page_count());
     assert!(pages.iter().flatten().any(|op| matches!(op, Op::Text { block: 0, size, .. } if *size == HEADING_SIZES[1])));
     assert!(pages.iter().flatten().any(|op| matches!(op, Op::Text { cell: Some(_), size, .. } if *size == 24.0)));

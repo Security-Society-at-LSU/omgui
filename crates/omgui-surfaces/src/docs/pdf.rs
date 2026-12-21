@@ -1,5 +1,5 @@
 use crate::docs::raster::Fonts;
-use crate::docs::{DataQuery, Format, PageSize, Paged, RenderOpts, Result, Rgba, invalid, json, page_at, request};
+use crate::docs::{DataQuery, Format, PageSize, Paged, RenderOpts, Result, Rgba, invalid, json, page_at, request, source};
 use hayro::hayro_interpret::font::{Glyph, GlyphRun};
 use hayro::hayro_interpret::hayro_cmap::BfString;
 use hayro::hayro_interpret::util::TransformExt;
@@ -54,7 +54,9 @@ impl Paged for PdfDoc {
                 page_at(self.pdf.pages(), *i).and_then(|page| json(&extract_text(page, &InterpreterCache::new())))
             }
             DataQuery::Text { page: None } => json(&self.text()),
-            DataQuery::Source { part, page } => super::source::Source::Pdf(&self.pdf).answer(part.as_deref(), *page),
+            DataQuery::Source { part: None, page: None } => json(&source::pdf_parts(self.page_count())),
+            DataQuery::Source { part, page } => Self::from_data(self.pdf.data().clone())
+                .and_then(|doc| source::Source::Pdf(doc.pdf).answer(part.as_deref(), *page)),
             _ => return None,
         })
     }

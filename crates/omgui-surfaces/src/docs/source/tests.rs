@@ -32,9 +32,10 @@ fn ooxml_parts_are_ordered_paged_and_pretty_printed() {
         "[Content_Types].xml", "ppt/presentation.xml",
     ]);
     assert!(listed.iter().all(|p| p.language == "xml"));
-    let pages = read(Format::Pptx, &pptx, |source| source.list()).unwrap();
-    let by_page = read(Format::Pptx, &pptx, |source| source.answer(None, Some(1))).unwrap();
-    let by_part = read(Format::Pptx, &pptx, |source| source.answer(Some("ppt/slides/slide2.xml"), Some(0))).unwrap();
+    let source = || Source::open(Format::Pptx, &pptx).unwrap();
+    let pages = source().list().unwrap();
+    let by_page = source().answer(None, Some(1)).unwrap();
+    let by_part = source().answer(Some("ppt/slides/slide2.xml"), Some(0)).unwrap();
     assert_eq!(by_part, by_page);
     assert_eq!(by_part["page"], 1);
     for entry in &pages {

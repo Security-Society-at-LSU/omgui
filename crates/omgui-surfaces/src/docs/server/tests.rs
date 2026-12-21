@@ -1,4 +1,5 @@
 use super::*;
+use omgui_util_api::error::Errc;
 use serde_json::json;
 
 #[tokio::test]

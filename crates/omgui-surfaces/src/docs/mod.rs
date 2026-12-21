@@ -106,6 +106,11 @@ impl Format {
         Self::from_path(path).or_else(|| Self::sniff(bytes))
     }
 
+    fn require(name: &Path, bytes: &[u8]) -> Result<Self> {
+        Self::detect(name, bytes)
+            .ok_or_else(|| omgui_util_api::error::err(Errc::Unsupported, format!("unsupported file type `{}`", name.display())))
+    }
+
     pub fn sniff(bytes: &[u8]) -> Option<Self> {
         let image = ::image::guess_format(bytes).ok();
         let zip = bytes.starts_with(b"PK\x03\x04");
