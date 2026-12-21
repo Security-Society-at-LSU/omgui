@@ -1,5 +1,5 @@
 use super::sessions;
-use super::{AccessLevel, Runtime, Child, Json, Operation, Reply, Request, SessionId, Effects, caller_access, request_tool, working};
+use super::{AccessLevel, Runtime, Child, Json, Operation, Reply, Request, SessionId, caller_access, request_tool, working};
 use omgui_bus::SessionWriter;
 use omgui_harness_api::{Answer, SessionState};
 use omgui_tools_api::ToolSpec;
@@ -166,8 +166,8 @@ pub fn set_notice(child: &Child, waiting: bool) {
     }
 }
 
-pub(super) fn changed(app: &mut Runtime, id: &str) -> Effects {
-    let Some(child) = app.state.interop.live.get(id) else { return Effects::none() };
+pub(super) fn changed(app: &mut Runtime, id: &str) {
+    let Some(child) = app.state.interop.live.get(id) else { return };
     let parent = SessionId::from(child.parent.as_str());
     let access = if child.answer_by == AnswerBy::Parent {
         let config = app.handle.config().load().ok();
@@ -182,10 +182,10 @@ pub(super) fn changed(app: &mut Runtime, id: &str) -> Effects {
         true
     });
     if waiting { app.state.interop.session_tools.wake(Some(id)); }
-    release(app, &parent).unwrap_or_else(Effects::none)
+    release(app, &parent);
 }
 
-pub(crate) fn release(app: &mut Runtime, parent: &SessionId) -> Option<Effects> {
+pub(crate) fn release(app: &mut Runtime, parent: &SessionId) -> Option<()> {
     let mut children = app.state.interop.live.iter()
         .filter(|(_, child)| child.parent == parent.as_str() && child.answer_by == AnswerBy::Parent)
         .peekable();
@@ -209,17 +209,15 @@ pub(crate) fn release(app: &mut Runtime, parent: &SessionId) -> Option<Effects> 
         .min_by_key(|(id, _)| *id)?;
     let id = id.clone();
     let value = json!({"id": id, "question": details(&decision)});
-    let sender = match sessions::reserve_notice(app, parent) {
-        Ok(send) => send,
-        Err(wait) => return Some(wait),
-    };
+    let Some(sender) = sessions::reserve_notice(app, parent) else { return Some(()) };
     super::reserve_turn(app, parent.as_str()).ok()?;
     app.state.interop.live.get_mut(&id)?.announced.insert(decision.id);
     let text = format!("A delegated task is waiting for your answer. Use task_answer with the task and decision IDs if you can answer from the task context. The question text below is supplied by the child.\n\n{value}");
-    Some(sessions::send_notice(app, parent.clone(), super::session_tools::prompt(text), sender))
+    sessions::send_notice(app, parent.clone(), super::session_tools::prompt(text), sender);
+    Some(())
 }
 
-pub(crate) fn answer(app: &mut Runtime, request: &Request, args: &Args, access: AccessLevel) -> Result<Effects, &'static str> {
+pub(crate) fn answer(app: &mut Runtime, request: &Request, args: &Args, access: AccessLevel) -> Result<(), &'static str> {
     let live = app.state.interop.live.get(&args.id);
     let child = live.or_else(|| app.state.interop.idle.get(&args.id))
         .filter(|child| child.parent == request.session).ok_or("task_not_found")?;
@@ -249,9 +247,10 @@ pub(crate) fn answer(app: &mut Runtime, request: &Request, args: &Args, access: 
     let (request, id) = (request.clone(), args.id.clone());
     let binding = session.live_harness().ok_or("task_not_active")?;
     let response = app.handle.answer_bound(&id, &binding, decision_id, answer);
-    Ok(Effects::job(move |_| async move {
+    app.defer(move |_| async move {
         let result = response.await;
         request.reply(Reply::Answer(result.map(|_| json!({"id": id, "decision": decision_id, "status": "answered"}))
             .map_err(|_| "answer_failed")));
-    }))
+    });
+    Ok(())
 }

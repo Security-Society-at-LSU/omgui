@@ -15,7 +15,7 @@ use omgui_tools_api::{ToolOutput, ToolSpec};
 use omgui_util_api::LockExt;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
-use crate::{Application, delegation::{self, Effects, Operation, Reply, Runtime, sessions::Change}};
+use crate::{Application, delegation::{self, Operation, Reply, Runtime, sessions::Change}};
 use storage::Storage;
 pub use registry::Approval;
 pub use services::Services;
@@ -221,16 +221,15 @@ fn tool_spec(entry: &Installed, tool: &Tool, requests: &mpsc::Sender<delegation:
     }
 }
 
-pub(crate) fn tool(runtime: &mut Runtime, id: &str, session: &str, call: ToolCall) -> (ToolOutput, Effects) {
-    let Ok(entry) = runtime.state.interop.extensions.lookup(id) else { return (ToolOutput::error("unknown extension"), Effects::none()); };
+pub(crate) fn tool(runtime: &mut Runtime, id: &str, session: &str, call: ToolCall) -> ToolOutput {
+    let Ok(entry) = runtime.state.interop.extensions.lookup(id) else { return ToolOutput::error("unknown extension"); };
     if !entry.enabled() || session != call.ctx.session || !entry.grants.contains(&Capability::ToolsRegister)
         || !entry.manifest.contributes.tools.iter().any(|tool| tool.name == call.name) {
-        return (ToolOutput::error("extension tool unavailable"), Effects::none());
+        return ToolOutput::error("extension tool unavailable");
     }
-            let output = entry.dispatch(runtime, ExtensionCall::Tool(call)).and_then(|value| {
-                serde_json::from_value(value).map(omgui_mcp::to_output).map_err(|error| error.to_string())
-            });
-    (output.unwrap_or_else(ToolOutput::error), Effects::none())
+    entry.dispatch(runtime, ExtensionCall::Tool(call)).and_then(|value| {
+        serde_json::from_value(value).map(omgui_mcp::to_output).map_err(|error| error.to_string())
+    }).unwrap_or_else(ToolOutput::error)
 }
 
 pub(crate) fn prepare_send(runtime: &mut Runtime, session: &SessionId, prompt: &mut Prompt) {
@@ -347,15 +346,15 @@ pub(crate) fn hooks(runtime: &mut Runtime, session: &str, event: &str, data: Val
 
 pub(crate) fn admit(runtime: &mut Runtime, owner: &str, session: &str, request: &str, program: bool) -> delegation::admission::Attempt {
     use delegation::admission::{Attempt, PROGRAM_TASKS, SESSION_TASKS};
-    let Ok(entry) = runtime.state.interop.extensions.lookup(owner) else { return Attempt::Done(Effects::none()); };
-    if !entry.enabled() { return Attempt::Done(Effects::none()); }
+    let Ok(entry) = runtime.state.interop.extensions.lookup(owner) else { return Attempt::Done; };
+    if !entry.enabled() { return Attempt::Done; }
     let room = runtime.state.admission.has_task_room(if program { PROGRAM_TASKS } else { SESSION_TASKS });
     let data = serde_json::json!({"request":request,"room":room,"program":program});
     match entry.hook(runtime, session, "admit", data) {
-        Ok(Value::String(result)) if result == "retry" => Attempt::Retry(Effects::none()),
-        Ok(Value::String(result)) if result == "launched" => Attempt::Launched(Effects::none()),
-        Err(error) => { runtime.notify(error); Attempt::Done(Effects::none()) }
-        _ => Attempt::Done(Effects::none()),
+        Ok(Value::String(result)) if result == "retry" => Attempt::Retry,
+        Ok(Value::String(result)) if result == "launched" => Attempt::Launched,
+        Err(error) => { runtime.notify(error); Attempt::Done }
+        _ => Attempt::Done,
     }
 }
 

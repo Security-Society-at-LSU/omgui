@@ -8,7 +8,7 @@ use omgui_core_api::NodeId;
 use omgui_util_api::error::Errc;
 
 use crate::Application;
-use super::{DelegatedSend, Effects, Runtime, Spawn, Starting, finish};
+use super::{DelegatedSend, Runtime, Spawn, Starting, finish};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Change {
@@ -65,11 +65,11 @@ pub fn dom_busy(dom: &Dom) -> bool {
 
 pub fn new_session_id() -> String { omgui_id::unique("omgui") }
 
-pub(super) fn spawn(app: &mut Runtime, mut spawn: Spawn, prompt: Prompt) -> Effects {
+pub(super) fn spawn(app: &mut Runtime, mut spawn: Spawn, prompt: Prompt) {
     let id = spawn.config.session_id.clone();
     let capabilities = spawn.adapter.capabilities();
     app.state.interop.starting = Some(Starting { id: id.clone(), cancelled: false });
-    Effects::job(move |app| async move {
+    app.defer(move |app| async move {
         let launch = if capabilities.mcp_servers { app.ensure_interop_host().await } else { Ok(()) };
         app.prepare_interop_config(&spawn.harness, &capabilities, &mut spawn.config, Some(spawn.parent.clone()));
         let running = match launch {
@@ -87,8 +87,7 @@ pub(super) fn spawn(app: &mut Runtime, mut spawn: Spawn, prompt: Prompt) -> Effe
                 crate::extensions::hooks(runtime, &id, "joined", serde_json::Value::Null);
             }
             if !cancelled && let Err(error) = &running {
-                let effects = finish(runtime, &id, JobStatus::Error, error.to_string());
-                runtime.launch(effects);
+                runtime.batch(|runtime| finish(runtime, &id, JobStatus::Error, error.to_string()));
             }
             if cancelled || running.is_err() { runtime.state.interop.forget(&id); }
             cancelled
@@ -105,15 +104,15 @@ pub(super) fn spawn(app: &mut Runtime, mut spawn: Spawn, prompt: Prompt) -> Effe
     })
 }
 
-pub fn interrupt(app: &mut Runtime, id: &SessionId, harness: Arc<dyn HarnessSession>) -> Effects {
+pub fn interrupt(app: &mut Runtime, id: &SessionId, harness: Arc<dyn HarnessSession>) {
     let id = id.to_string();
     app.state.sent.remove(&id);
-    Effects::job(move |app| async move {
+    app.defer(move |app| async move {
         if let Err(error) = app.interrupt_bound(&id, &harness).await { app.orchestration_notice(error.to_string()); }
     })
 }
 
-pub fn interrupt_and_close(app: &mut Runtime, id: &str) -> Effects {
+pub fn interrupt_and_close(app: &mut Runtime, id: &str) {
     if let Some(start) = app.state.interop.starting.as_mut().filter(|start| start.id == id) {
         start.cancelled = true;
         return finish(app, id, JobStatus::Cancelled, String::new());
@@ -122,7 +121,7 @@ pub fn interrupt_and_close(app: &mut Runtime, id: &str) -> Effects {
         return finish(app, id, JobStatus::Cancelled, String::new());
     }
     let id = id.to_owned();
-    Effects::job(move |app| async move {
+    app.defer(move |app| async move {
         let result = match app.request_close(&id) {
             Ok(close) => close.finish(false, true).await,
             Err(error) => Err(error),
@@ -142,19 +141,20 @@ pub fn notice_blocked(app: &Runtime, id: &SessionId) -> bool {
             || session.with_journal(|dom| dom.waiting_decisions().any(|node| omgui_session::plan::is_app_plan(dom, node.id))))
 }
 
-pub fn reserve_notice(app: &mut Runtime, id: &SessionId) -> Result<NoticeSender, Effects> {
-    if notice_blocked(app, id) { return Err(Effects::none()); }
-    let harness = app.handle.binding(id.as_str()).filter(|harness| harness.state() != SessionState::Closed).ok_or_else(Effects::none)?;
+pub fn reserve_notice(app: &mut Runtime, id: &SessionId) -> Option<NoticeSender> {
+    if notice_blocked(app, id) { return None; }
+    let harness = app.handle.binding(id.as_str()).filter(|harness| harness.state() != SessionState::Closed)?;
     match harness.reserve_notice() {
-        NoticeAdmission::Ready(send) => Ok(send),
+        NoticeAdmission::Ready(send) => Some(send),
         NoticeAdmission::Wait(ready) => {
             let id = id.to_string();
             app.state.waiting_notice.insert(id.clone());
-            Err(Effects::job(move |app| async move {
+            app.defer(move |app| async move {
                 ready.await;
                 app.with_orchestration(|ctx| { ctx.state.waiting_notice.remove(&id); });
                 app.release_orchestration(&id);
-            }))
+            });
+            None
         }
     }
 }
@@ -165,19 +165,19 @@ pub fn mark_sent(app: &mut Runtime, id: &str) {
     app.state.sent.insert(id.to_owned(), turn);
 }
 
-pub fn send_notice(app: &mut Runtime, id: SessionId, mut prompt: Prompt, sender: NoticeSender) -> Effects {
+pub fn send_notice(app: &mut Runtime, id: SessionId, mut prompt: Prompt, sender: NoticeSender) {
     mark_sent(app, id.as_str());
     if !app.state.interop.extensions.enabled(&prompt.by) {
         crate::extensions::prepare_send(app, &id, &mut prompt);
     }
     let delegated = super::begin_send(app, id.as_str());
-    Effects::job(move |app| async move { dispatch(&app, id.to_string(), prompt, Dispatch::Notice(sender), delegated).await })
+    app.defer(move |app| async move { dispatch(&app, id.to_string(), prompt, Dispatch::Notice(sender), delegated).await })
 }
 
-pub fn send(app: &mut Runtime, id: SessionId, prompt: Prompt, harness: Arc<dyn HarnessSession>) -> Effects {
+pub fn send(app: &mut Runtime, id: SessionId, prompt: Prompt, harness: Arc<dyn HarnessSession>) {
     mark_sent(app, id.as_str());
     let delegated = super::begin_send(app, id.as_str());
-    Effects::job(move |app| async move { dispatch(&app, id.to_string(), prompt, Dispatch::Bound(harness), delegated).await })
+    app.defer(move |app| async move { dispatch(&app, id.to_string(), prompt, Dispatch::Bound(harness), delegated).await })
 }
 
 enum Dispatch {

@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicU64, Ordering}};
 
 use futures::FutureExt;
@@ -93,6 +92,7 @@ impl State {
 pub(crate) struct Runtime<'a> {
     pub handle: &'a Application,
     pub state: &'a mut State,
+    jobs: Vec<Job>,
 }
 
 impl Runtime<'_> {
@@ -157,7 +157,24 @@ impl Runtime<'_> {
     pub(super) fn configured_access(&self, id: &str) -> Option<String> {
         self.handle.config().load().ok()?.harness.approval_modes.get(id).map(|preference| preference.mode.clone())
     }
-    pub fn launch(&self, effects: Effects) { effects.launch(self.handle); }
+    pub(crate) fn spawn<F: Future<Output = ()> + Send + 'static>(&self, run: impl FnOnce(Application) -> F) {
+        if let Some(executor) = self.executor() { executor.spawn(run(self.handle.clone()).boxed()); }
+    }
+
+    pub(super) fn defer<F: Future<Output = ()> + Send + 'static>(&mut self, run: impl FnOnce(Application) -> F + Send + 'static) {
+        self.jobs.push(Box::new(move |app| run(app).boxed()));
+    }
+
+    pub(crate) fn batch<R>(&mut self, run: impl FnOnce(&mut Runtime<'_>) -> R) -> R {
+        self.handle.orchestrate(self.state, run)
+    }
+
+    fn executor(&self) -> Option<Handle> {
+        let executor = Handle::try_current().ok().or_else(|| self.handle.0.orchestration.executor.get().cloned());
+        if executor.is_none() { self.notify("Orchestration requires a Tokio runtime"); }
+        executor
+    }
+
     pub fn notify(&self, text: impl Into<String>) { self.handle.orchestration_notice(text); }
 }
 
@@ -204,39 +221,20 @@ fn scope_interop_tool(tool: &mut ToolSpec, app: &Application, session: &str, pro
     });
 }
 
-type Job = Box<dyn FnOnce(Application) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
-
-#[must_use]
-#[derive(Default)]
-pub(crate) struct Effects(Vec<Job>);
-
-impl Effects {
-    pub fn none() -> Self { Self::default() }
-    pub fn job<F: Future<Output = ()> + Send + 'static>(run: impl FnOnce(Application) -> F + Send + 'static) -> Self {
-        Self(vec![Box::new(move |app| Box::pin(run(app)))])
-    }
-    pub fn batch(effects: impl IntoIterator<Item = Self>) -> Self {
-        effects.into_iter().fold(Self::none(), |mut batch, next| {
-            if batch.0.is_empty() { return next; }
-            batch.0.extend(next.0);
-            batch
-        })
-    }
-    pub fn launch(self, app: &Application) {
-        if self.0.is_empty() { return; }
-        let executor = Handle::try_current().ok().or_else(|| app.0.orchestration.executor.get().cloned());
-        let Some(executor) = executor else {
-            app.orchestration_notice("Orchestration requires a Tokio runtime");
-            return;
-        };
-        for run in self.0 { executor.spawn(run(app.clone())); }
-    }
-}
+type Job = Box<dyn FnOnce(Application) -> futures::future::BoxFuture<'static, ()> + Send>;
 
 impl Application {
     pub(crate) fn with_orchestration<R>(&self, run: impl FnOnce(&mut Runtime<'_>) -> R) -> R {
-        let mut state = self.0.orchestration.state.locked();
-        run(&mut Runtime { state: &mut state, handle: self })
+        self.orchestrate(&mut self.0.orchestration.state.locked(), run)
+    }
+
+    fn orchestrate<R>(&self, state: &mut State, run: impl FnOnce(&mut Runtime<'_>) -> R) -> R {
+        let mut runtime = Runtime { state, handle: self, jobs: Vec::new() };
+        let result = run(&mut runtime);
+        if !runtime.jobs.is_empty() && let Some(executor) = runtime.executor() {
+            for job in runtime.jobs { executor.spawn(job(self.clone())); }
+        }
+        result
     }
 
     pub fn launch_admission_status(&self) -> omgui_harness_api::workspace::LaunchAdmissionStatus {
@@ -458,10 +456,7 @@ impl Application {
 
     pub fn handle_interop(&self, request: Request) {
         self.start_orchestration();
-        self.with_orchestration(|runtime| {
-            let effects = super::handle(runtime, request, true);
-            runtime.launch(effects);
-        });
+        self.with_orchestration(|runtime| super::handle(runtime, request, true));
     }
 
     pub async fn interop(&self, session: impl Into<String>, operation: Operation) -> Option<Reply> {
@@ -494,23 +489,21 @@ impl Application {
     pub fn opens_delegated_turn(&self, send: &DelegatedSend, id: &str) -> bool { self.with_orchestration(|runtime| super::opens_current_turn(send, runtime, id)) }
     pub fn starting_delegation(&self, id: &str) -> bool { self.0.orchestration.state.locked().interop.live.contains_key(id) }
     pub fn is_active_child(&self, parent: &str, child: &str) -> bool { self.with_orchestration(|runtime| super::is_active_child(runtime, parent, child)) }
-    pub fn detach_delegation(&self, parent: &str, child: &str) { self.with_orchestration(|runtime| { let effects = super::detach(runtime, parent, child); runtime.launch(effects); }); }
-    pub fn cancel_delegation(&self, parent: &str, child: &str) { self.with_orchestration(|runtime| { let effects = super::cancel(runtime, parent, child); runtime.launch(effects); }); }
+    pub fn detach_delegation(&self, parent: &str, child: &str) { self.with_orchestration(|runtime| super::detach(runtime, parent, child)); }
+    pub fn cancel_delegation(&self, parent: &str, child: &str) { self.with_orchestration(|runtime| super::cancel(runtime, parent, child)); }
     pub(crate) fn close_delegations(&self, id: &str, writer: Option<&SessionWriter>) {
         self.with_orchestration(|runtime| {
             runtime.state.sent.remove(id);
             runtime.state.observed.remove(id);
             runtime.state.waiting_notice.remove(id);
             runtime.state.interop.forget(id);
-            let effects = super::closing(runtime, id, writer);
-            runtime.launch(effects);
+            super::closing(runtime, id, writer);
         });
     }
     pub fn finish_delegation(&self, id: &str, status: JobStatus, text: String) {
         self.with_orchestration(|runtime| {
-            let result = super::finish(runtime, id, status, text);
+            super::finish(runtime, id, status, text);
             if status == JobStatus::Error { crate::extensions::hooks(runtime, id, "sendFailed", serde_json::Value::Null); }
-            runtime.launch(result);
         });
     }
     pub fn release_orchestration(&self, id: &str) { self.with_orchestration(|runtime| release(runtime, &SessionId::from(id))); }
@@ -579,11 +572,8 @@ impl Application {
                 runtime.state.sent.remove(session);
             }
             let id = SessionId::from(session);
-            for change in changes { changed(runtime, &id, change); }
-            if !first {
-                let decisions = child_decisions::changed(runtime, session);
-                runtime.launch(decisions);
-            }
+            for change in changes { runtime.batch(|runtime| changed(runtime, &id, change)); }
+            if !first { runtime.batch(|runtime| child_decisions::changed(runtime, session)); }
             release(runtime, &id);
         });
     }
@@ -596,22 +586,19 @@ impl Application {
 
 fn changed(runtime: &mut Runtime<'_>, id: &SessionId, change: Change) {
     crate::extensions::changed(runtime, id, change);
-    let decisions = if matches!(change, Change::Loaded) { child_decisions::changed(runtime, id.as_str()) } else { Effects::none() };
+    if matches!(change, Change::Loaded) { child_decisions::changed(runtime, id.as_str()); }
     runtime.state.interop.session_tools.notify();
-    let effects = match change {
+    match change {
         Change::Loaded => super::finish_turn(runtime, id.as_str(), None),
         Change::TurnEnded { turn, .. } => super::finish_turn(runtime, id.as_str(), Some(turn)),
         Change::Closed => super::release_ready(runtime),
-        Change::DecisionAnswered => return,
-        _ => Effects::none(),
-    };
-    runtime.launch(Effects::batch([decisions, effects]));
+        _ => {}
+    }
 }
 
 fn release(runtime: &mut Runtime<'_>, id: &SessionId) {
     crate::extensions::ready(runtime, id);
-    let result = super::release_ready(runtime);
-    runtime.launch(result);
+    super::release_ready(runtime);
 }
 
 impl Application {
@@ -690,6 +677,29 @@ mod tests {
     use omgui_core_api::{DecisionStatus, Draft, ElementKind, PatchSink, Role, Value};
     use omgui_core_api::DecisionKind;
     use omgui_harness::testing::ScriptedAdapter;
+
+    #[tokio::test]
+    async fn nested_batches_dispatch_only_their_own_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Application::open_local(dir.path().into(), NodeKey([1; 32]), "local".into()).unwrap();
+        let (sender, events) = std::sync::mpsc::channel();
+        let record = |name: &'static str| {
+            let sender = sender.clone();
+            move |_: Application| {
+                sender.send(name).unwrap();
+                std::future::ready(())
+            }
+        };
+        app.with_orchestration(|runtime| {
+            runtime.defer(record("first"));
+            runtime.batch(|nested| nested.defer(record("nested")));
+            assert_eq!(events.try_recv().unwrap(), "nested");
+            runtime.defer(record("last"));
+            assert!(events.try_recv().is_err());
+        });
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), ["first", "last"]);
+        app.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn delayed_text_event_observes_intervening_decisions_and_turn_end() {

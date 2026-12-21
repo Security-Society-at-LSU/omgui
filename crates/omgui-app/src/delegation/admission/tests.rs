@@ -53,10 +53,7 @@ fn task_sample(app: &Application, reading: Option<TaskBudget>, wake: bool) {
 fn update(app: &Application, wake: bool, set: impl FnOnce(&mut Queue)) {
     app.with_orchestration(|runtime| {
         set(&mut runtime.state.admission);
-        if wake {
-            let effects = drive(runtime);
-            runtime.launch(effects);
-        }
+        if wake { drive(runtime); }
     });
 }
 

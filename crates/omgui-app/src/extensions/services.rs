@@ -53,12 +53,9 @@ impl Host for Broker<'_, '_> {
             }
             Admit { session, request, program } if bundled => {
                 app.state.admission.push(delegation::admission::Entry::Extension { owner: owner.clone(), session, request, program });
-                app.launch(Effects::job(|app| async move {
-                    app.with_orchestration(|runtime| {
-                        let effects = delegation::admission::drive(runtime);
-                        runtime.launch(effects);
-                    });
-                }));
+                app.spawn(|app| async move {
+                    app.with_orchestration(delegation::admission::drive);
+                });
             }
             Withdraw { request } if bundled => app.state.admission.withdraw(owner, Some(&request)),
             Log { message } => tracing::info!(extension = owner, %message),
@@ -77,7 +74,7 @@ impl Host for Broker<'_, '_> {
                 let config = app.handle.config().load().map_err(|error| error.to_string())?;
                 let access = delegation::caller_access(app, &session, Some(&config))?;
                 if let Some(harness) = probe.filter(|name| config.interop.target(name) && app.needs_target_probe(name)) {
-                    app.launch(Effects::job(move |app| async move { app.probe_delegation_targets(Some(&harness)).await; }));
+                    app.spawn(move |app| async move { app.probe_delegation_targets(Some(&harness)).await; });
                 }
                 return Ok(delegation::targets(app, &config.interop, access));
             }
@@ -92,7 +89,7 @@ impl Host for Broker<'_, '_> {
                 if self.entry.manifest.trust != Trust::Bundled || spawn.by != *owner { return Err("native worker denied".into()); }
                 return native::call(app, self.entry, &spawn.session, "start", spawn.args);
             }
-            Spawn(spawn) => return delegation::spawn_extension(app, owner, spawn).map(|session| json!({"session":session})),
+            Spawn(spawn) => return app.batch(|app| delegation::spawn_extension(app, owner, spawn)).map(|session| json!({"session":session})),
             Recover { session } => {
                 if self.entry.manifest.trust != Trust::Bundled { return Err("recovery requires bundled trust".into()); }
                 delegation::recover_graph_jobs(app, &session);
@@ -101,11 +98,12 @@ impl Host for Broker<'_, '_> {
             Notice(message) => return deliver(app, self.entry, message, true),
             Digest { session, context } => { self.entry.digests.locked().insert(session, context); }
             Interrupt { session, close } => {
-                let effects = if close { sessions::interrupt_and_close(app, &session) } else {
+                if close {
+                    app.batch(|app| sessions::interrupt_and_close(app, &session));
+                } else {
                     let harness = app.sessions().get(&session).and_then(|s| s.live_harness()).ok_or("session_not_active")?;
-                    sessions::interrupt(app, &SessionId::from(session.as_str()), harness)
-                };
-                app.launch(effects);
+                    app.batch(|app| sessions::interrupt(app, &SessionId::from(session.as_str()), harness));
+                }
             }
             PushState { tile, state } => {
                 if !self.entry.manifest.contributes.tiles.iter().any(|item| item.id == tile) { return Err("unowned tile".into()); }
@@ -138,14 +136,14 @@ impl Host for Broker<'_, '_> {
                 let result = storage.call(call).map_err(|e| e.to_string())?;
                 if let Some(path) = storage.take_change() {
                     let owner = owner.clone();
-                    app.launch(Effects::job(move |app| async move {
+                    app.spawn(move |app| async move {
                         app.with_orchestration(|runtime| {
                             let Ok(entry) = runtime.state.interop.extensions.lookup(&owner) else { return; };
                             if entry.enabled() && let Err(error) = entry.dispatch(runtime, ExtensionCall::Storage { path }) {
                                 runtime.notify(error);
                             }
                         });
-                    }));
+                    });
                 }
                 return Ok(result);
             }
@@ -169,10 +167,7 @@ fn deliver(app: &mut Runtime, entry: &Installed, message: Message, notice: bool)
     if busy && !(message.steer && sessions::steerable(app, Some(&id))) { return blocked(); }
     let prompt = Prompt { text: message.text, by: message.by, context: message.context, ..Default::default() };
     if notice && !busy {
-        let sender = match sessions::reserve_notice(app, &id) {
-            Ok(sender) => sender,
-            Err(wait) => { app.launch(wait); return blocked(); }
-        };
+        let Some(sender) = app.batch(|app| sessions::reserve_notice(app, &id)) else { return blocked() };
         if delegation::reserve_turn(app, id.as_str()).is_err() { return blocked(); }
         let sender: omgui_harness_api::NoticeSender = if let Some(request) = message.request {
             let handle = app.handle.clone();
@@ -186,11 +181,10 @@ fn deliver(app: &mut Runtime, entry: &Installed, message: Message, notice: bool)
                 result
             }))
         } else { sender };
-        let effects = sessions::send_notice(app, id, prompt, sender);
-        app.launch(effects);
+        app.batch(|app| sessions::send_notice(app, id, prompt, sender));
     } else {
         let owner = owner.to_owned();
-        app.launch(Effects::job(move |app| async move {
+        app.spawn(move |app| async move {
             let outcome = match app.send_with_delivery(id.as_str(), prompt).await {
                 Ok(()) => Delivery::Sent,
                 Err(DeliveryError::Rejected(_)) => Delivery::Rejected,
@@ -201,7 +195,7 @@ fn deliver(app: &mut Runtime, entry: &Installed, message: Message, notice: bool)
                     owner_event(runtime, &owner, id.as_str(), EventKind::Delivered { request, outcome });
                 });
             }
-        }));
+        });
     }
     Ok(json!(Delivery::Queued))
 }

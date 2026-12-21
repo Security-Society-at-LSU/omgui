@@ -23,7 +23,7 @@ fn tools(app: &Application, entry: &Installed, session: &str, member: &str, atte
                         let live = runtime.sessions().get(&session).and_then(|s| s.live_harness()).ok_or("worker owner closed")?;
                         if !harness.ptr_eq(&Arc::downgrade(&live)) || !entry.workers.locked().contains_key(&attempt) { return Err("stale worker".to_owned()); }
                         let call = ToolCall { name: name.clone(), args, ctx: ToolContext { session: member.clone(), caller: None, parent: Some(session.clone()) } };
-                        Ok(super::tool(runtime, &id, &member, call).0)
+                        Ok(super::tool(runtime, &id, &member, call))
                     })
                 })();
                 Box::pin(std::future::ready(Ok(result.unwrap_or_else(ToolOutput::error))))
@@ -62,11 +62,11 @@ pub(super) fn call(app: &Runtime, entry: &Installed, session: &str, op: &str, mu
     entry.workers.locked().insert(attempt.clone(), lease);
     let session = session.to_owned();
     let worker = args["worker"].as_str().map(str::to_owned);
-    app.launch(Effects::job(move |app| async move {
+    app.spawn(move |app| async move {
         if !matches!(closed.try_recv(), Err(oneshot::error::TryRecvError::Empty)) { return; }
         let initial = if let Some((config, tools)) = launch { owner.start_native_worker(config, tools).await.ok() } else { None };
         observe(app, (id, session, attempt), owner, closed, initial, worker).await;
-    }));
+    });
     Ok(Value::Null)
 }
 

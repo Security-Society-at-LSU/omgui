@@ -21,7 +21,7 @@ pub(super) fn start(app: &Runtime, entry: &Installed, session: String, value: Va
     entry.jobs.locked().insert(request.clone(), cancel);
     let response = json!({"request":request});
     let owner = entry.manifest.id.clone();
-    app.launch(Effects::job(move |app| async move {
+    app.spawn(move |app| async move {
         let (sender, mut status) = watch::channel(None);
         let process = process(&invocation, &sender);
         tokio::pin!(process, stopped);
@@ -42,7 +42,7 @@ pub(super) fn start(app: &Runtime, entry: &Installed, session: String, value: Va
             });
             if done { return; }
         }
-    }));
+    });
     Ok(response)
 }
 

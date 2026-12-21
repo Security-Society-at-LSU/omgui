@@ -276,26 +276,25 @@ pub(crate) fn descendants(app: &Runtime, caller: &str) -> Vec<Descendant> {
     children
 }
 
-pub(crate) fn handle(app: &mut Runtime, caller: &str, operation: &Operation, access: AccessLevel) -> Result<(Answer, Effects), &'static str> {
+pub(crate) fn handle(app: &mut Runtime, caller: &str, operation: &Operation, access: AccessLevel) -> Result<Answer, &'static str> {
     let children = descendants(app, caller);
     let find = |id: &str| children.binary_search_by(|child| child.id.as_str().cmp(id))
         .map(|index| &children[index]).map_err(|_| "session_not_found");
-    let no_task = |output| Ok((Answer::Output(output), Effects::none()));
     match operation {
-        Operation::List => no_task(response(json!({"sessions":children.iter().map(|child| child.info(app)).collect::<Vec<_>>()}))),
+        Operation::List => Ok(Answer::Output(response(json!({"sessions":children.iter().map(|child| child.info(app)).collect::<Vec<_>>()})))),
         Operation::Read(args) => {
             let child = find(&args.id)?;
             let output = child.with_transcript(app, |dom| dom.root().map(|root|
                 omgui_projects::transcript_page(dom, root.id, &args.id, READ, args.offset, args.max_bytes)
             )).flatten().ok_or("session_not_found")?;
-            no_task(output)
+            Ok(Answer::Output(output))
         }
         Operation::Send(args) => send_prompt(app, caller, find(&args.id)?, args, access),
         Operation::Wait(ids) => {
             let states = ids.iter().map(|id| find(id).map(|child| child.info(app))).collect::<Result<Vec<_>, _>>()?;
             let events = states.iter().all(|state| state["status"] == "working")
                 .then(|| app.state.interop.session_tools.subscribe(ids));
-            Ok((Answer::Wait(states, events), Effects::none()))
+            Ok(Answer::Wait(states, events))
         }
         Operation::Interrupt(id) => {
             let child = find(id)?;
@@ -304,8 +303,8 @@ pub(crate) fn handle(app: &mut Runtime, caller: &str, operation: &Operation, acc
                 target.check_access(app, access)?;
             }
             app.state.interop.session_tools.queues.remove(id);
-            let task = sessions::interrupt(app, &SessionId::from(id.as_str()), harness);
-            Ok((Answer::Output(response(json!({"id":id,"status":"interrupt_requested"}))), task))
+            sessions::interrupt(app, &SessionId::from(id.as_str()), harness);
+            Ok(Answer::Output(response(json!({"id":id,"status":"interrupt_requested"}))))
         }
     }
 }
@@ -314,34 +313,35 @@ pub(crate) fn busy(app: &Runtime, id: &str) -> bool {
     app.sessions().get(id).is_some_and(|session| session.sent || session.with_journal(sessions::dom_busy))
 }
 
-pub(crate) fn send_prompt(app: &mut Runtime, caller: &str, child: &Descendant, args: &SendArgs, access: AccessLevel) -> Result<(Answer, Effects), &'static str> {
+pub(crate) fn send_prompt(app: &mut Runtime, caller: &str, child: &Descendant, args: &SendArgs, access: AccessLevel) -> Result<Answer, &'static str> {
     child.check_access(app, access)?;
     let harness = child.binding(app).ok_or("session_not_active")?;
     if args.text.trim().is_empty() || args.text.len() > 128 * 1024 { return Err("invalid_text"); }
     let id = SessionId::from(child.id.as_str());
-    let (status, task) = match args.mode {
+    let status = match args.mode {
         SendMode::Queue if busy(app, id.as_str()) => {
             let queue = app.state.interop.session_tools.queues.entry(child.id.clone()).or_default();
             if queue.len() >= MAX_QUEUE { return Err("session_queue_full"); }
             queue.push_back(QueuedPrompt { caller: caller.to_owned(), text: args.text.clone() });
-            ("queued", Effects::none())
+            "queued"
         }
         SendMode::Steer if busy(app, id.as_str()) && !sessions::steerable(app, Some(&id)) => {
             return Err("session_steering_unsupported");
         }
         _ => {
             super::reserve_turn(app, id.as_str())?;
-            ("sent", sessions::send(app, id, prompt(args.text.clone()), harness))
+            sessions::send(app, id, prompt(args.text.clone()), harness);
+            "sent"
         }
     };
-    Ok((Answer::Output(response(json!({"id":child.id,"status":status}))), task))
+    Ok(Answer::Output(response(json!({"id":child.id,"status":status}))))
 }
 
 pub fn prompt(text: String) -> Prompt { Prompt { text, by: "delegate".into(), ..Default::default() } }
 
-pub(crate) fn release(app: &mut Runtime, id: &SessionId) -> Effects {
-    if busy(app, id.as_str()) { return Effects::none(); }
-    let Some(mut queue) = app.state.interop.session_tools.queues.remove(id.as_str()) else { return Effects::none() };
+pub(crate) fn release(app: &mut Runtime, id: &SessionId) {
+    if busy(app, id.as_str()) { return; }
+    let Some(mut queue) = app.state.interop.session_tools.queues.remove(id.as_str()) else { return };
     while let Some(QueuedPrompt { caller, text }) = queue.pop_front() {
         let config = app.handle.config().load().ok();
         let Ok(access) = super::caller_access(app, &caller, config.as_ref()) else { continue };
@@ -351,12 +351,11 @@ pub(crate) fn release(app: &mut Runtime, id: &SessionId) -> Effects {
         if super::reserve_turn(app, id.as_str()).is_err() {
             queue.push_front(QueuedPrompt { caller, text });
             app.state.interop.session_tools.queues.insert(id.as_str().to_owned(), queue);
-            return Effects::none();
+            return;
         }
         if !queue.is_empty() { app.state.interop.session_tools.queues.insert(id.as_str().to_owned(), queue); }
         return sessions::send(app, id.clone(), prompt(text), harness);
     }
-    Effects::none()
 }
 
 #[cfg(test)]

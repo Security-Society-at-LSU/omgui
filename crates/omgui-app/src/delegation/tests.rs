@@ -83,13 +83,13 @@ async fn explicit_reads_leave_only_unclaimed_results_for_automatic_delivery() {
                 id, parent: "parent", graph: false, args: &args, access: AccessLevel::ReadOnly, caveat: None,
                 title: id, role: "", call: None, container: root, wait: None,
             }).unwrap();
-            let _ = finish(runtime, id, JobStatus::Done, id.to_owned());
+            finish(runtime, id, JobStatus::Done, id.to_owned());
             delivery
         };
         let first = launch("first");
         let middle = launch("middle");
         let last = launch("last");
-        let _ = wake_result(runtime, "parent", "first", &first);
+        wake_result(runtime, "parent", "first", &first);
         let wrong = runtime.state.interop.idle["first"].job;
         runtime.state.interop.idle.get_mut("middle").unwrap().job = wrong;
         assert_eq!(task_status(runtime, "parent", "middle", AccessLevel::ReadOnly).unwrap()["text"], "middle");
@@ -109,9 +109,9 @@ async fn explicit_reads_leave_only_unclaimed_results_for_automatic_delivery() {
                 id: "late", parent: "parent", graph: false, args: &args, access: AccessLevel::ReadOnly, caveat: None,
                 title: "late", role: "", call: None, container: root, wait: None,
             }).unwrap();
-        let _ = finish(runtime, "late", JobStatus::Done, "late".into());
+        finish(runtime, "late", JobStatus::Done, "late".into());
         let (status, observed) = observe(runtime, "parent", "late").unwrap();
-        let _ = wake_result(runtime, "parent", "late", &receipt);
+        wake_result(runtime, "parent", "late", &receipt);
         let snapshot = status.borrow().clone();
         acknowledge_result(runtime, "parent", "late", &snapshot, &status, &observed);
         assert_eq!(*receipt.locked(), Delivery::Acknowledged);

@@ -116,9 +116,9 @@ pub(super) fn allow(app: &Runtime, entry: &Installed, session: &str, decision: u
         let answer = app.handle.answer_bound(session, &binding, decision, omgui_harness_api::Answer {
             values: vec![omgui_core_api::answer::ALLOW_ONCE.into()], by: entry.manifest.id.clone(), ..Default::default()
         });
-        app.launch(Effects::job(move |app| async move {
+        app.spawn(move |app| async move {
             if let Err(error) = answer.await { app.orchestration_notice(error.to_string()); }
-        }));
+        });
     }
     Ok(Value::Null)
 }

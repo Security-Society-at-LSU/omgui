@@ -6,7 +6,7 @@ use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_util_api::time::now_ms;
 
-use super::{Effects, HOST_CAPACITY, Operation, ParentJournal, Request, Runtime, Spawn, caller_access, check_capacity, finish, launch_wait_reason, run_native_mode, run_source_access, sessions, show_queued, working};
+use super::{HOST_CAPACITY, Operation, ParentJournal, Request, Runtime, Spawn, caller_access, check_capacity, finish, launch_wait_reason, run_native_mode, run_source_access, sessions, show_queued, working};
 use super::admission::{self, Attempt, Entry, SESSION_TASKS};
 
 pub(super) const REQUEST: &str = "loa-launch-review";
@@ -78,8 +78,8 @@ pub(crate) fn answer_card(app: &mut Runtime, id: &SessionId, decision: NodeId, r
     Some(result.map_err(str::to_owned))
 }
 
-pub(crate) fn settle(app: &mut Runtime, id: &str) -> Effects {
-    let Some(pending) = app.state.interop.launches.get(id) else { return Effects::none() };
+pub(crate) fn settle(app: &mut Runtime, id: &str) {
+    let Some(pending) = app.state.interop.launches.get(id) else { return };
     if pending.approved != Some(true) { return fail_launch(app, id, "launch_review_declined"); }
     if let Some(reason) = launch_wait_reason(app) { show_queued(app, id, reason); }
     app.state.admission.push(Entry::Review(id.to_owned()));
@@ -87,22 +87,26 @@ pub(crate) fn settle(app: &mut Runtime, id: &str) -> Effects {
 }
 
 pub(super) fn resume(app: &mut Runtime, id: &str) -> Attempt {
-    let Some(pending) = app.state.interop.launches.get(id) else { return Attempt::Done(Effects::none()) };
+    let Some(pending) = app.state.interop.launches.get(id) else { return Attempt::Done };
     if app.state.interop.starting.is_some() || pending.graph && app.state.interop.extensions.paused(id) {
-        return Attempt::Retry(Effects::none());
+        return Attempt::Retry;
     }
     if !app.state.admission.has_task_room(SESSION_TASKS) {
         show_queued(app, id, HOST_CAPACITY);
-        return Attempt::Retry(Effects::none());
+        return Attempt::Retry;
     }
     match validate(app, &pending.spawn, pending.graph) {
         Ok(()) => {}
-        Err("too_many_children") => return Attempt::Retry(Effects::none()),
-        Err(code) => return Attempt::Done(fail_launch(app, id, code)),
+        Err("too_many_children") => return Attempt::Retry,
+        Err(code) => {
+            fail_launch(app, id, code);
+            return Attempt::Done;
+        }
     }
     let pending = app.state.interop.launches.remove(id).unwrap();
     app.state.interop.live[id].status.send_replace(working(id));
-    Attempt::Launched(sessions::spawn(app, pending.spawn, pending.prompt))
+    sessions::spawn(app, pending.spawn, pending.prompt);
+    Attempt::Launched
 }
 
 fn validate(app: &Runtime, pending: &Spawn, graph: bool) -> Result<(), &'static str> {
@@ -141,10 +145,9 @@ fn validate(app: &Runtime, pending: &Spawn, graph: bool) -> Result<(), &'static 
     Ok(())
 }
 
-fn fail_launch(app: &mut Runtime, id: &str, code: &str) -> Effects {
-    let child = finish(app, id, JobStatus::Error, code.into());
+fn fail_launch(app: &mut Runtime, id: &str, code: &str) {
+    finish(app, id, JobStatus::Error, code.into());
     crate::extensions::hooks(app, id, "sendFailed", serde_json::Value::Null);
-    child
 }
 
 pub(super) fn cancel(app: &mut Runtime, parent: &str, id: &str, writer: Option<&SessionWriter>) -> bool {

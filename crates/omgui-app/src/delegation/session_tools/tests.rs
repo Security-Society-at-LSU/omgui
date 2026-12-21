@@ -75,7 +75,7 @@ async fn ready_and_mixed_waits_do_not_register_and_a_change_before_first_poll_is
     app.observe_orchestration("busy");
     let read = |ids: &[&str]| app.with_orchestration(|runtime| {
         let op = Operation::Wait(ids.iter().map(|id| id.to_string()).collect());
-        handle(runtime, "parent", &op, AccessLevel::ReadOnly).unwrap().0
+        handle(runtime, "parent", &op, AccessLevel::ReadOnly).unwrap()
     });
     let held: Vec<_> = (0..32).map(|_| {
         let Answer::Wait(states, Some(events)) = read(&["busy"]) else { panic!("expected a pending wait") };
