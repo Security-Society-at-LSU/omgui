@@ -106,14 +106,7 @@ pub async fn contribute(lease: &Lease, app: &AppHandle, harness: &str, capabilit
         }
     };
 
-    let service = blocking({
-        let runtime = Arc::clone(&runtime);
-        let app = lease.application()?.clone();
-        let data_dir = data_dir.clone();
-        let netd = lease.netd().clone();
-        move || runtime.remote_service(&data_dir, &netd, &app).map_err(napi::Error::from_reason)
-    }).await;
-    let service = match service {
+    let service = match runtime.remote_service(lease, lease.application()?).await {
         Ok(service) => Some(service),
         Err(error) => {
             eprintln!("Remote tools are unavailable: {}", error.reason);

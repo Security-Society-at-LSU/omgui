@@ -12,4 +12,4 @@ pub use hosts::{AgentSocket, Endpoint, Host, HostRegistry, OpenSshCli, import_al
 pub use http::RemoteHttp;
 pub use netd::{KnownKey, Shell, ShellRead, ShellReader, ShellWriter, host_name};
 pub use prompts::{Approval, ApprovalRequest, HostKeyChange, HostKeyPrompt, Prompt, PromptQueue, PromptView};
-pub use service::{REMOTE_BASH, REMOTE_FILE, RemoteService, RemoteServiceConfig, SERVER_NAME, TERMINAL_SESSION, tools};
+pub use service::{REMOTE_BASH, REMOTE_FILE, RemoteService, RemoteServiceConfig, SERVER_NAME, TERMINAL_SESSION, TOOL_DESCRIPTIONS, tools};

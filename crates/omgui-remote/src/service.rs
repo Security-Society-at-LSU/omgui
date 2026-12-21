@@ -23,6 +23,9 @@ use crate::prompts::{Approval, ApprovalRequest, PromptQueue};
 pub const SERVER_NAME: &str = "remote";
 pub const REMOTE_BASH: &str = "remote_bash";
 pub const REMOTE_FILE: &str = "remote_file";
+const BASH_TEXT: &str = "Run a shell command on a configured SSH host. Returns stdout, stderr and the exit status. Subject to the host's limits and the user's approval.";
+const FILE_TEXT: &str = "Read, list, write or edit a file on a configured SSH host. `edit` replaces one exact, unique occurrence of `old` with `new`. Writes are atomic where the server allows.";
+pub const TOOL_DESCRIPTIONS: [(&str, &str); 2] = [(REMOTE_BASH, BASH_TEXT), (REMOTE_FILE, FILE_TEXT)];
 pub const TERMINAL_SESSION: &str = "terminal";
 
 pub(crate) const MAX_FILE: u64 = 8 * 1024 * 1024;
@@ -470,9 +473,7 @@ pub fn tools(service: Arc<RemoteService>) -> Vec<ToolSpec> {
             output(result, |_| false)
         }
     };
-    let bash_text = "Run a shell command on a configured SSH host. Returns stdout, stderr and the exit status. Subject to the host's limits and the user's approval.";
-    let file_text = "Read, list, write or edit a file on a configured SSH host. `edit` replaces one exact, unique occurrence of `old` with `new`. Writes are atomic where the server allows.";
-    vec![omgui_tools::typed(REMOTE_BASH, bash_text, bash).destructive(), omgui_tools::typed(REMOTE_FILE, file_text, file).destructive()]
+    vec![omgui_tools::typed(REMOTE_BASH, BASH_TEXT, bash).destructive(), omgui_tools::typed(REMOTE_FILE, FILE_TEXT, file).destructive()]
 }
 
 #[cfg(test)]
@@ -510,6 +511,12 @@ mod tests {
         ));
         service.hosts().replace_all([host(entry())]);
         service
+    }
+
+    #[test]
+    fn advertised_tools_match_the_registered_commands() {
+        let registered = tools(service());
+        assert!(registered.iter().map(|t| (t.name.as_str(), t.description.as_str())).eq(TOOL_DESCRIPTIONS));
     }
 
     async fn approval_id(prompts: &PromptQueue) -> u64 {

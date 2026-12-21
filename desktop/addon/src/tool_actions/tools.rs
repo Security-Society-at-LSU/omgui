@@ -97,7 +97,6 @@ pub struct Runtime {
     remote: std::sync::OnceLock<std::result::Result<Arc<omgui_remote::RemoteService>, String>>,
     session_tools: Mutex<HashMap<String, SessionEndpoint>>,
     host_publication: Mutex<HostPublication>,
-    remote_tools: std::sync::OnceLock<Vec<(String, String)>>,
     omp_tools: Mutex<OmpTools>,
     sandbox: Mutex<Option<(omgui_settings_api::SandboxSettings, Vec<ProviderStatus>)>>,
     imports: Mutex<Option<(u64, Vec<Found>)>>,
@@ -120,20 +119,24 @@ impl Runtime {
         self.mcp_registry(data_dir).await.map(|registry| registry.manager().clone())
     }
 
-    pub fn remote_service(&self, data_dir: &Path, netd: &omgui_p2p::NetdSlot, app: &omgui_app::Application) -> std::result::Result<Arc<omgui_remote::RemoteService>, String> {
-        self.remote.get_or_init(|| {
+    pub async fn remote_service(self: &Arc<Self>, lease: &Lease, app: &crate::runtime::AppHandle) -> Result<Arc<omgui_remote::RemoteService>> {
+        let runtime = self.clone();
+        let netd = lease.netd().clone();
+        let data_dir = lease.data_dir().to_owned();
+        let app = app.clone();
+        blocking(move || runtime.remote.get_or_init(|| {
             let path = data_dir.join("remote-audit.db");
             let audit = omgui_remote::Audit::open(&path).unwrap_or_else(|error| {
                 eprintln!("Can't open the remote audit log {} ({error}); this run logs in memory", path.display());
                 omgui_remote::Audit::memory()
             });
-            let identity = match load_app_identity(data_dir) {
+            let identity = match load_app_identity(&data_dir) {
                 Ok((identity, _)) => identity,
                 Err(_) => NodeIdentity::generate().map_err(|error| format!("Can't create a node key: {error}"))?,
             };
             let home = omgui_exec::paths::home().ok_or_else(|| "Can't find the home folder".to_owned())?;
-            Ok(app.configure_ssh(audit, omgui_remote::RemoteServiceConfig::from_home(&home), Some((netd.clone(), Arc::new(identity)))))
-        }).clone()
+            Ok(app.configure_ssh(audit, omgui_remote::RemoteServiceConfig::from_home(&home), Some((netd, Arc::new(identity)))))
+        }).clone().map_err(Error::from_reason)).await
     }
 
     pub fn refresh_hosts(&self, data_dir: &Path, entries: &BTreeMap<String, RemoteHost>, force: bool) -> Vec<String> {
@@ -422,13 +425,6 @@ fn tool_row(settings: &ProjectTools, server: &str, name: String, description: St
     ToolRow { name, description, enabled, details: Vec::new() }
 }
 
-fn remote_tools() -> Vec<(String, String)> {
-    let home = omgui_exec::paths::home().unwrap_or_default();
-    let service = omgui_remote::RemoteService::new(omgui_remote::Audit::memory(), Arc::new(omgui_remote::PromptQueue::new()),
-        omgui_remote::RemoteServiceConfig::from_home(&home), || NodeIdentity::generate().map(|id| Arc::new(id) as _));
-    omgui_remote::tools(Arc::new(service)).into_iter().map(|spec| (spec.name, first_line(&spec.description, ROW_CHARS))).collect()
-}
-
 fn peers(issued: &[IssuedRecord], servers: &[ServerRow], hosts: &BTreeMap<String, RemoteHost>, now_ms: i64) -> Vec<PeerRow> {
     let mut scopes: BTreeMap<String, (String, Vec<&omgui_trust::Scope>)> = BTreeMap::new();
     for record in issued {
@@ -509,8 +505,8 @@ fn harness_group(runtime: &Runtime, settings: &ProjectTools, harness: Option<&st
 
 fn hosted_servers(runtime: &Runtime, settings: &ProjectTools) -> Vec<ServerRow> {
     const BRIDGE_NOTE: Option<&str> = Some("Desktop sessions don't use this bridge.");
-    let remote = runtime.remote_tools.get_or_init(remote_tools).iter()
-        .map(|(name, about)| tool_row(settings, omgui_remote::SERVER_NAME, name.clone(), about.clone())).collect();
+    let remote = omgui_remote::TOOL_DESCRIPTIONS.into_iter()
+        .map(|(name, about)| tool_row(settings, omgui_remote::SERVER_NAME, name.to_owned(), first_line(about, ROW_CHARS))).collect();
     let (status, error) = match runtime.remote.get() {
         Some(Ok(_)) => ("running", None),
         Some(Err(error)) => ("error", Some(error.clone())),

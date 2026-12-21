@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use napi::{Error, Result, Status};
 use napi_derive::napi;
-use omgui_remote::{HostKeyChange, Prompt, RemoteService, ShellRead, ShellWriter};
+use omgui_remote::{HostKeyChange, Prompt, ShellRead, ShellWriter};
 use omgui_settings::app::ConfigStore;
 use omgui_settings_api::RemoteHost;
 use omgui_util_api::LockExt;
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
-use crate::runtime::{AppHandle, Lease};
+use crate::runtime::Lease;
 use omgui_napi::{blocking, operation_error};
 
 const SCROLLBACK: usize = 64 * 1024;
@@ -145,14 +145,6 @@ fn parse_id(id: &str) -> Result<u64> {
     id.parse().ok().filter(|id| *id > 0).ok_or_else(|| invalid("Invalid remote shell id"))
 }
 
-async fn service(lease: &Lease, app: &AppHandle) -> Result<Arc<RemoteService>> {
-    let runtime = lease.tools();
-    let netd = lease.netd().clone();
-    let data = lease.data_dir().to_path_buf();
-    let app = app.clone();
-    blocking(move || runtime.remote_service(&data, &netd, &app).map_err(Error::from_reason)).await
-}
-
 fn configured_hosts(data: &std::path::Path) -> Result<BTreeMap<String, RemoteHost>> {
     ConfigStore::in_dir(data).load().map(|config| config.remote_hosts)
         .map_err(|error| operation_error("Read remote hosts", error))
@@ -227,7 +219,7 @@ async fn remote_shell_state(data_dir: String) -> Result<String> {
 async fn remote_shell_open(data_dir: String, host: String) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
     let app = lease.load().await?;
-    let service = service(&lease, app).await?;
+    let service = lease.tools().remote_service(&lease, app).await?;
     refresh_hosts(&lease, false).await?;
     if service.hosts().get(&host).is_none() {
         refresh_hosts(&lease, true).await?;
