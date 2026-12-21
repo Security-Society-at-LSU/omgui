@@ -20,7 +20,7 @@ import {MobileHost} from './MobileNav';
 import type {ProjectAction} from '../../projects/renderer/api';
 import type {UsageSelection} from '../../usage/renderer/api';
 import {formatShortcut, KEYMAP} from '../../../ui/keymap';
-import {FolderIcon, NotebookPen, Pencil, Pin, PlusIcon, Settings2, SlidersHorizontal} from 'lucide-react';
+import {CircleCheck, FolderIcon, NotebookPen, Pencil, Pin, PlusIcon, Settings2, SlidersHorizontal} from 'lucide-react';
 
 interface SidebarProps {
   history: HistoryState;
@@ -67,7 +67,7 @@ function StatusIndicator({status}: {status: RowStatus}) {
   return <HStack className="sidebar-row-status" vAlign="center">
     {status === 'Needs you' ? <Icon icon="warning" color="warning" size="xsm" label={status} />
       : status === 'Running' ? <Spinner size="sm" aria-label={status} />
-      : status === 'Done' ? <Icon icon="success" color="success" size="xsm" label={status} />
+      : status === 'Done' ? <Icon icon={CircleCheck} color="success" size="xsm" label={status} />
       : <Icon icon={Pin} color="secondary" size="xsm" label={status} />}
   </HStack>;
 }
