@@ -518,28 +518,25 @@ server.serve_forever()
     #[tokio::test]
     async fn edits_allows_workspace_file_creation_and_writing_while_bash_still_asks() {
         let dir = tempfile::tempdir().unwrap();
-        let permission = |session: &str, access: AccessLevel| -> Value {
+        for (session, access, edit, bash) in [
+            ("edits-perm", AccessLevel::Edits, "allow", "ask"),
+            ("ask-perm", AccessLevel::Ask, "ask", "ask"),
+            ("ro-perm", AccessLevel::ReadOnly, "deny", "deny"),
+            ("full-perm", AccessLevel::Full, "allow", "allow"),
+        ] {
             let config = private_config(dir.path(), session, access);
             let mut cmd = tokio::process::Command::new(dir.path().join("opencode"));
             omgui_harness_opencode::configure_isolated(&mut cmd, &config).unwrap();
-            let raw = cmd.as_std().get_envs().find(|(key, _)| *key == "OPENCODE_CONFIG_CONTENT").and_then(|(_, value)| value).unwrap().to_string_lossy().into_owned();
-            serde_json::from_str::<Value>(&raw).unwrap()["permission"].clone()
-        };
-        let edits = permission("edits-perm", AccessLevel::Edits);
-        assert_eq!(edits["edit"], json!("allow"), "Edits auto-approves edits");
-        assert_eq!(edits["write"], json!("allow"), "Edits auto-approves the file-creation tool");
-        assert_eq!(edits["read"], json!("allow"));
-        assert_eq!(edits["bash"], json!("ask"), "Edits still asks before running commands");
-        let ask = permission("ask-perm", AccessLevel::Ask);
-        assert_eq!(ask["edit"], json!("ask"));
-        assert_eq!(ask["write"], json!("ask"), "Ask asks before creating files");
-        assert_eq!(ask["bash"], json!("ask"));
-        let read_only = permission("ro-perm", AccessLevel::ReadOnly);
-        assert_eq!(read_only["write"], json!("deny"), "ReadOnly denies file creation");
-        assert_eq!(read_only["edit"], json!("deny"));
-        let full = permission("full-perm", AccessLevel::Full);
-        assert_eq!(full["write"], json!("allow"));
-        assert_eq!(full["bash"], json!("allow"));
+            let raw = cmd.as_std().get_envs().find(|(key, _)| *key == "OPENCODE_CONFIG_CONTENT").and_then(|(_, value)| value).unwrap();
+            let policy = &serde_json::from_str::<Value>(&raw.to_string_lossy()).unwrap()["permission"];
+            for key in ["edit", "write"] {
+                assert_eq!(policy[key], edit, "{access:?} {key}");
+            }
+            assert_eq!(policy["bash"], bash, "{access:?}");
+            if access != AccessLevel::Full {
+                assert_eq!(policy["read"], "allow", "{access:?}");
+            }
+        }
     }
 
     #[tokio::test]

@@ -71,6 +71,10 @@ fn retry_notice_updates_until_codex_resumes_output_or_finishes() {
         .map(|n| n.text.clone()).collect::<Vec<_>>();
 
     handle(&mut mapper, "turn/started", json!({"turn":{"id":"turn"}}));
+    assert_eq!(mapper.turn_id(), Some("turn"));
+    handle(&mut mapper, "turn/completed", json!({"turn":{"id":"old","status":"completed"}}));
+    handle(&mut mapper, "thread/tokenUsage/updated", json!({"turnId":"old","tokenUsage":{"last":{"inputTokens":10}}}));
+    assert_eq!(mapper.state(), SessionState::Running);
     handle(&mut mapper, "item/started", json!({"turnId":"turn","item":{"id":"reply","type":"agentMessage"}}));
     report_retry(&mut mapper, "turn", "Reconnecting… 1/3");
     report_retry(&mut mapper, "turn", "Reconnecting… 2/3");
@@ -85,6 +89,12 @@ fn retry_notice_updates_until_codex_resumes_output_or_finishes() {
     handle(&mut mapper, "turn/completed", json!({"turn":{"id":"turn","status":"failed","error":{"message":"Retries exhausted"}}}));
     assert!(retries().is_empty());
     assert!(sink.dom().iter().any(|n| n.str_attr(attr::TYPE) == Some("error") && n.text == "Retries exhausted"));
+    assert!(!sink.dom().iter().any(|n| n.kind == E::Usage));
+
+    mapper.begin_turn(&Prompt::default(), &w).unwrap();
+    let pending = mapper.ledger.turn().unwrap().node;
+    handle(&mut mapper, "turn/started", json!({"turn":{"id":"next"}}));
+    assert_eq!(mapper.steer_turn(pending).unwrap(), "next");
 }
 
 #[test]

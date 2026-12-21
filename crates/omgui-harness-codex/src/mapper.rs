@@ -16,15 +16,16 @@ use omgui_util_api::error::{Errc, Result, fail};
 use serde_json::{Map, Value as Json, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 type Attrs = Vec<(&'static str, Value)>;
 
-const TOKEN_COUNTERS: [(&str, &str); 5] = [
-    ("inputTokens", attr::INPUT_TOKENS),
-    ("outputTokens", attr::OUTPUT_TOKENS),
-    ("cachedInputTokens", attr::CACHE_READ_TOKENS),
-    ("cacheWriteInputTokens", attr::CACHE_WRITE_TOKENS),
-    ("totalTokens", attr::TOTAL_TOKENS),
+pub(super) const TOKEN_COUNTERS: [(&str, &str, &str); 5] = [
+    ("inputTokens", "input_tokens", attr::INPUT_TOKENS),
+    ("outputTokens", "output_tokens", attr::OUTPUT_TOKENS),
+    ("cachedInputTokens", "cached_input_tokens", attr::CACHE_READ_TOKENS),
+    ("cacheWriteInputTokens", "cache_write_input_tokens", attr::CACHE_WRITE_TOKENS),
+    ("totalTokens", "total_tokens", attr::TOTAL_TOKENS),
 ];
 
 pub enum Reply {
@@ -49,16 +50,8 @@ struct Item {
     diff: String,
 }
 
-struct DecisionSpec {
-    kind: DecisionKind,
-    attrs: Attrs,
-    text: String,
-    pending: Pending,
-}
-
 enum Pending {
-    Command { session_option: bool },
-    FileChange,
+    Approval { session_option: bool },
     Question { group: String, question: String },
     Form,
     Url,
@@ -100,7 +93,7 @@ const REQUESTS: &[(&str, Request)] = &[
     ("item/commandExecution/requestApproval", Mapper::command_approval),
     ("item/fileChange/requestApproval", |m, id, p, w| {
         let diff = str_at(p, "itemId").and_then(|i| m.items.get(i)).map(|i| i.diff.clone()).unwrap_or_default();
-        m.approval(id, p, ("Apply patch".into(), diff), Pending::FileChange, w)
+        m.approval(id, p, ("Apply patch".into(), diff), Pending::Approval { session_option: true }, w)
     }),
     ("item/permissions/requestApproval", |m, id, p, w| {
         let requested = p.get("permissions").cloned().unwrap_or(Json::Null);
@@ -117,7 +110,7 @@ const REQUESTS: &[(&str, Request)] = &[
 ];
 
 pub struct Mapper {
-    ledger: TurnLedger<String>,
+    ledger: TurnLedger<Arc<str>>,
     model: Option<String>,
     turns: Vec<NodeId>,
     covered: usize,
@@ -125,7 +118,7 @@ pub struct Mapper {
     prompted: bool,
     once_approvals_only: bool,
     retry: Option<NodeId>,
-    items: HashMap<String, Item>,
+    items: HashMap<Arc<str>, Item>,
     usage: Option<[Option<i64>; TOKEN_COUNTERS.len()]>,
     todos: Vec<NodeId>,
     jobs: HashMap<String, NodeId>,
@@ -248,17 +241,11 @@ impl Mapper {
     }
 
     pub fn turn_rejected(&mut self, message: &str, w: &DomWriter) -> Result<()> {
-        if let Some(turn) = self.ledger.turn() {
-            w.ext(turn.node, HARNESS, "error", message)?;
-        }
-        self.end_turn(TurnStatus::Error, w)
+        self.end_turn(TurnStatus::Error, Some(("error", message)), w)
     }
 
     pub fn process_exited(&mut self, detail: &str, w: &DomWriter) -> Result<()> {
-        if let Some(turn) = self.ledger.turn() {
-            w.ext(turn.node, HARNESS, "exit", detail)?;
-            self.end_turn(TurnStatus::Error, w)?;
-        }
+        self.end_turn(TurnStatus::Error, Some(("exit", detail)), w)?;
         self.ledger.close();
         Ok(())
     }
@@ -289,29 +276,27 @@ impl Mapper {
         }
     }
 
+    // An event may arrive before the turn/start response supplies the native id.
+    fn matching_turn(&self, id: Option<&str>) -> Option<NodeId> {
+        let turn = self.ledger.turn()?;
+        self.turn_id().zip(id).is_none_or(|(current, incoming)| current == incoming).then_some(turn.node)
+    }
+
     fn ensure_turn(&mut self, turn_id: Option<&str>, w: &DomWriter) -> Result<NodeId> {
-        let open = match (self.ledger.turn(), turn_id) {
-            (None, _) => true,
-            (Some(_), Some(id)) => self.turn_id.as_deref().is_some_and(|current| current != id),
-            (Some(_), None) => false,
-        };
-        if open {
-            self.end_turn(TurnStatus::Done, w)?;
-            let node = self.ledger.begin(w, None)?;
-            self.opened(node, turn_id, false, w)?;
-        } else if let Some(id) = turn_id {
-            self.turn_accepted(id, w)?;
+        if let Some(node) = self.matching_turn(turn_id) {
+            if let Some(id) = turn_id {
+                self.turn_accepted(id, w)?;
+            }
+            return Ok(node);
         }
-        self.ledger.turn().map(|t| t.node).ok_or_else(|| omgui_util_api::error::err(Errc::Protocol, "no turn"))
+        self.end_turn(TurnStatus::Done, None, w)?;
+        let node = self.ledger.begin(w, None)?;
+        self.opened(node, turn_id, false, w)?;
+        Ok(node)
     }
 
     fn error(&mut self, params: &Json, w: &DomWriter) -> Result<()> {
-        let Some(node) = self.ledger.turn().map(|turn| turn.node) else { return Ok(()) };
-        if let (Some(id), Some(current)) = (str_at(params, "turnId"), self.turn_id.as_deref())
-            && current != id
-        {
-            return Ok(());
-        }
+        let Some(node) = self.matching_turn(str_at(params, "turnId")) else { return Ok(()) };
         let message = params.get("error").and_then(|e| str_at(e, "message")).unwrap_or_default();
         if params.get("willRetry").and_then(Json::as_bool) == Some(true) {
             if let Some(node) = self.retry {
@@ -350,10 +335,11 @@ impl Mapper {
     }
 
     fn track(&mut self, id: &str, node: NodeId, kind: Kind) {
+        let id = Arc::<str>::from(id);
         if kind != Kind::User {
-            self.ledger.open(id.to_owned(), node);
+            self.ledger.open(id.clone(), node);
         }
-        self.items.insert(id.to_owned(), Item { node, kind, has_text: false, result: None, diff: String::new() });
+        self.items.insert(id, Item { node, kind, has_text: false, result: None, diff: String::new() });
     }
 
     fn text_delta(&mut self, params: &Json, kind: Kind, item_type: &str, w: &DomWriter) -> Result<()> {
@@ -468,8 +454,7 @@ impl Mapper {
             w.reconcile_text(node, TextUpdate::Final(text))?;
         }
         w.set(node, attr::STATUS, MessageStatus::Done)?;
-        self.items.remove(id);
-        self.ledger.take(&id.to_owned());
+        self.take_item(id);
         Ok(())
     }
 
@@ -491,9 +476,14 @@ impl Mapper {
         Ok(())
     }
 
+    fn take_item(&mut self, id: &str) -> Option<Item> {
+        let (key, item) = self.items.remove_entry(id)?;
+        self.ledger.take(&key);
+        Some(item)
+    }
+
     fn finish_call(&mut self, id: &str, item: &Json, w: &DomWriter) -> Result<()> {
-        let Some(entry) = self.items.remove(id) else { return Ok(()) };
-        self.ledger.take(&id.to_owned());
+        let Some(entry) = self.take_item(id) else { return Ok(()) };
         let exit_code = item.get("exitCode").and_then(Json::as_i64).filter(|_| str_at(item, "type") == Some("commandExecution"));
         let (output, status) = match str_at(item, "type").unwrap_or_default() {
             "commandExecution" => (str_at(item, "aggregatedOutput").map(Cow::Borrowed), CallStatus::Done),
@@ -586,13 +576,9 @@ impl Mapper {
     }
 
     fn token_usage(&mut self, params: &Json) {
-        let (Some(last), Some(_)) = (params.pointer("/tokenUsage/last").and_then(Json::as_object), self.ledger.turn()) else { return };
-        if let (Some(id), Some(current)) = (str_at(params, "turnId"), &self.turn_id)
-            && id != current
-        {
-            return;
-        }
-        let sample = TOKEN_COUNTERS.map(|(key, _)| last.get(key).and_then(Json::as_i64).filter(|&n| n >= 0));
+        let Some(last) = params.pointer("/tokenUsage/last").and_then(Json::as_object) else { return };
+        if self.matching_turn(str_at(params, "turnId")).is_none() { return; }
+        let sample = TOKEN_COUNTERS.map(|(key, _, _)| last.get(key).and_then(Json::as_i64).filter(|&n| n >= 0));
         if sample.iter().all(Option::is_none) { return; }
         self.usage = Some(self.usage.map_or(sample, |previous| {
             std::array::from_fn(|i| previous[i].zip(sample[i]).and_then(|(a, b)| a.checked_add(b)))
@@ -606,24 +592,20 @@ impl Mapper {
             Some("failed") => TurnStatus::Error,
             _ => return Ok(()),
         };
-        if let (Some(id), Some(current)) = (str_at(turn, "id"), &self.turn_id)
-            && self.ledger.turn().is_some()
-            && current != id
-        {
-            return Ok(());
-        }
-        if let (Some(open), Some(message)) = (self.ledger.turn(), turn.get("error").and_then(|e| str_at(e, "message"))) {
-            w.ext(open.node, HARNESS, "error", message)?;
-        }
-        self.end_turn(status, w)
+        if self.matching_turn(str_at(turn, "id")).is_none() { return Ok(()) }
+        let error = turn.get("error").and_then(|e| str_at(e, "message"));
+        self.end_turn(status, error.map(|message| ("error", message)), w)
     }
 
-    fn end_turn(&mut self, status: TurnStatus, w: &DomWriter) -> Result<()> {
+    fn end_turn(&mut self, status: TurnStatus, detail: Option<(&str, &str)>, w: &DomWriter) -> Result<()> {
         let Some(turn) = self.ledger.turn().map(|t| t.node) else { return Ok(()) };
+        if let Some((kind, message)) = detail {
+            w.ext(turn, HARNESS, kind, message)?;
+        }
         self.clear_retry(w)?;
         if let Some(usage) = self.usage.take() {
             let tokens = TOKEN_COUNTERS.into_iter().zip(usage)
-                .filter_map(|((_, name), value)| Some((name, Value::Int(value?))))
+                .filter_map(|((_, _, name), value)| Some((name, Value::Int(value?))))
                 .chain([(USAGE_MODE, UsageMode::Cumulative.as_str().into())]);
             w.insert(turn, E::Usage, tokens, "")?;
         }
@@ -667,8 +649,12 @@ impl Mapper {
         }
     }
 
-    fn decide(&mut self, (parent, call): (NodeId, Option<NodeId>), rpc_id: &Json, spec: DecisionSpec, w: &DomWriter) -> Result<()> {
-        let DecisionSpec { kind, mut attrs, text, pending } = spec;
+    fn decide(&mut self, (parent, call): (NodeId, Option<NodeId>), rpc_id: &Json, pending: Pending, mut attrs: Attrs, text: String, w: &DomWriter) -> Result<()> {
+        let kind = match pending {
+            Pending::Question { .. } => DecisionKind::Question,
+            Pending::Form => DecisionKind::Form,
+            _ => DecisionKind::Approval,
+        };
         attrs.extend([(attr::KIND, kind.into()), (attr::STATUS, DecisionStatus::Waiting.into()), (attr::REQUEST_ID, id_key(rpc_id).into()), (attr::CREATED, now_ms().into())]);
         attrs.extend(call.map(|c| (attr::CALL, c.into())));
         let decision = w.insert(parent, E::Decision, attrs, text)?;
@@ -701,7 +687,7 @@ impl Mapper {
 
     fn approval(&mut self, id: Json, params: &Json, (title, mut body): (String, String), pending: Pending, w: &DomWriter) -> Result<Option<Reply>> {
         let target = self.decision_target(params, w)?;
-        let session = !self.once_approvals_only && !matches!(pending, Pending::Command { session_option: false });
+        let session = !self.once_approvals_only && !matches!(pending, Pending::Approval { session_option: false });
         if let Some(reason) = str_at(params, "reason") {
             if !body.is_empty() {
                 body.push_str("\n\n");
@@ -709,7 +695,7 @@ impl Mapper {
             body.push_str(reason);
         }
         let attrs = vec![(attr::TITLE, title.into()), (attr::OPTIONS, Self::options(session))];
-        self.decide(target, &id, DecisionSpec { kind: DecisionKind::Approval, attrs, text: body, pending }, w).map(|()| None)
+        self.decide(target, &id, pending, attrs, body, w).map(|()| None)
     }
 
     fn command_approval(&mut self, id: Json, params: &Json, w: &DomWriter) -> Result<Option<Reply>> {
@@ -721,7 +707,7 @@ impl Mapper {
             }
             None => ("Run command".to_owned(), str_at(params, "command").unwrap_or_default().to_owned()),
         };
-        self.approval(id, params, body, Pending::Command { session_option }, w)
+        self.approval(id, params, body, Pending::Approval { session_option }, w)
     }
 
     fn user_input(&mut self, id: Json, params: &Json, w: &DomWriter) -> Result<Option<Reply>> {
@@ -738,7 +724,7 @@ impl Mapper {
             attrs.extend(str_at(question, "header").map(|h| (attr::TITLE, h.into())));
             let text = str_at(question, "question").unwrap_or_default().to_owned();
             let pending = Pending::Question { group: group.clone(), question: str_at(question, "id").unwrap_or_default().to_owned() };
-            self.decide(target, &id, DecisionSpec { kind: DecisionKind::Question, attrs, text, pending }, w)?;
+            self.decide(target, &id, pending, attrs, text, w)?;
         }
         Ok(None)
     }
@@ -749,12 +735,11 @@ impl Mapper {
         if matches!(str_at(params, "mode"), Some("form" | "openai/form")) {
             let schema = params.get("requestedSchema").map(|v| canonical(v.clone())).unwrap_or_default();
             let attrs = vec![(attr::TITLE, server.into()), (attr::FIELDS, schema.into())];
-            let spec = DecisionSpec { kind: DecisionKind::Form, attrs, text: message.to_owned(), pending: Pending::Form };
-            return self.decide(target, &id, spec, w).map(|()| None);
+            return self.decide(target, &id, Pending::Form, attrs, message.to_owned(), w).map(|()| None);
         }
         let body = format!("{message}\n\n{}", str_at(params, "url").unwrap_or_default());
         let attrs = vec![(attr::TITLE, server.into()), (attr::OPTIONS, Self::options(false))];
-        self.decide(target, &id, DecisionSpec { kind: DecisionKind::Approval, attrs, text: body, pending: Pending::Url }, w).map(|()| None)
+        self.decide(target, &id, Pending::Url, attrs, body, w).map(|()| None)
     }
 
     pub fn answer(&mut self, decision: NodeId, answer: &Answer, w: &DomWriter) -> Result<Option<Reply>> {
@@ -769,8 +754,7 @@ impl Mapper {
             _ => Err(unknown()),
         };
         let result = match pending {
-            Pending::Command { session_option } => json!({ "decision": approval(*session_option)? }),
-            Pending::FileChange => json!({ "decision": approval(true)? }),
+            Pending::Approval { session_option } => json!({ "decision": approval(*session_option)? }),
             Pending::Permissions(requested) => match approval(true)? {
                 "accept" => json!({ "permissions": requested, "scope": "turn" }),
                 "acceptForSession" => json!({ "permissions": requested, "scope": "session" }),

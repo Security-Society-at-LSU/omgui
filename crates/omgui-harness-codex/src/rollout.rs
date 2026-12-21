@@ -392,8 +392,8 @@ impl<'a> Importer<'a> {
 
     fn task_end(&mut self, mut l: Line, status: TurnStatus) -> Result<bool> {
         let Some(turn) = &self.turn else { return Ok(false) };
-        let (node, id) = (turn.node, turn.id.clone());
-        match (id.as_deref(), l.payload.get("turn_id").and_then(Json::as_str)) {
+        let node = turn.node;
+        match (turn.id.as_deref(), l.payload.get("turn_id").and_then(Json::as_str)) {
             (Some(expected), Some(actual)) if expected != actual => return Ok(false),
             (Some(_), Some(_)) => drop(l.payload.remove("turn_id")),
             _ => {}
@@ -408,18 +408,11 @@ impl<'a> Importer<'a> {
     fn token_count(&mut self, l: Line) -> Result<bool> {
         let last = l.payload.get("info").and_then(|info| info.get("last_token_usage"));
         let (Some(usage), Some(turn)) = (last.and_then(Json::as_object), &self.turn) else { return Ok(false) };
-        let names = [
-            ("input_tokens", attr::INPUT_TOKENS),
-            ("output_tokens", attr::OUTPUT_TOKENS),
-            ("cached_input_tokens", attr::CACHE_READ_TOKENS),
-            ("cache_write_input_tokens", attr::CACHE_WRITE_TOKENS),
-            ("total_tokens", attr::TOTAL_TOKENS),
-        ];
         let mode = match l.rest.get(OMGUI_KEY).and_then(|value| str_at(value, "usage_mode")) {
             Some("cumulative") => UsageMode::Cumulative,
             _ => UsageMode::Step,
         };
-        let attrs = names.iter().filter_map(|(key, name)| Some((*name, usage.get(*key)?.as_i64()?.into())))
+        let attrs = super::mapper::TOKEN_COUNTERS.into_iter().filter_map(|(_, key, name)| Some((name, usage.get(key)?.as_i64()?.into())))
             .chain([(USAGE_MODE, mode.as_str().into())]).collect();
         self.put(turn.node, E::Usage, attrs, String::new(), l).map(|_| true)
     }
@@ -469,11 +462,7 @@ fn call_id(call: &Node) -> String {
 
 impl Exporter<'_> {
     fn line_of(&self, kind: &str, payload: Json) -> Obj {
-        let mut line = Obj::new();
-        insert(&mut line, "timestamp", format_iso_ms(self.ts));
-        insert(&mut line, "type", kind);
-        insert(&mut line, "payload", payload);
-        line
+        [("timestamp".into(), format_iso_ms(self.ts).into()), ("type".into(), kind.into()), ("payload".into(), payload)].into_iter().collect()
     }
 
     fn line_or(&self, node: &Node, kind: &str, payload: impl FnOnce() -> Json) -> Result<Obj> {
@@ -553,30 +542,28 @@ impl Exporter<'_> {
         self.dom.children(node.id).try_for_each(|child| self.node(child))?;
         self.stamp(node, attr::ENDED);
         let status = node.str_attr(attr::STATUS).and_then(TurnStatus::parse);
-        let end = match residual(node, X_CODEX_END)? {
+        let mut end = match residual(node, X_CODEX_END)? {
             Some(mut line) => {
                 let payload = payload_mut(&mut line);
                 if let (false, Some(id)) = (payload.contains_key("turn_id"), id) {
                     insert(payload, "turn_id", id);
                 }
-                Some(line)
+                line
             }
-            None if implicit => None,
+            None if implicit => return Ok(()),
             None => {
                 let payload = match status {
                     Some(TurnStatus::Done | TurnStatus::Error) => json!({ "type": "task_complete", "turn_id": turn_id, "last_agent_message": null }),
                     Some(TurnStatus::Cancelled) => json!({ "type": "turn_aborted", "turn_id": turn_id, "reason": "interrupted" }),
                     _ => return Ok(()),
                 };
-                Some(self.line_of("event_msg", payload))
+                self.line_of("event_msg", payload)
             }
         };
-        if let Some(mut line) = end {
-            if status == Some(TurnStatus::Error) {
-                insert(&mut line, OMGUI_KEY, json!({ "status": "error" }));
-            }
-            self.push_line(node.int_attr(X_LINE_END), line);
+        if status == Some(TurnStatus::Error) {
+            insert(&mut end, OMGUI_KEY, json!({ "status": "error" }));
         }
+        self.push_line(node.int_attr(X_LINE_END), end);
         Ok(())
     }
 

@@ -133,16 +133,27 @@ async fn open_thread(method: &str, adapter: &CodexAdapter, cfg: &SessionConfig, 
     }
 }
 
+const PRESET_CASES: [(&str, &str, &str, &str); 4] = [
+    ("read-only", "on-request", "read-only", "readOnly"),
+    ("ask", "untrusted", "workspace-write", "workspaceWrite"),
+    ("auto", "on-request", "workspace-write", "workspaceWrite"),
+    ("full", "never", "danger-full-access", "dangerFullAccess"),
+];
+
+fn assert_open_policy(fake: &FakeProcess, method: &str, policy: &str, sandbox: &str) -> Json {
+    let mut frame = fake.received().into_iter().find(|frame| frame["method"] == method).unwrap();
+    let params = frame["params"].take();
+    assert_eq!(params["approvalPolicy"], policy, "{method}");
+    assert_eq!(params["sandbox"], sandbox, "{method}");
+    assert_eq!(params["approvalsReviewer"], "user", "{method}");
+    params
+}
+
 #[tokio::test]
 async fn presets_are_applied_and_confirmed_on_each_thread_open() {
-    let cases = [
-        (None, "on-request", "workspace-write", "workspaceWrite"),
-        (Some("read-only"), "on-request", "read-only", "readOnly"),
-        (Some("ask"), "untrusted", "workspace-write", "workspaceWrite"),
-        (Some("auto"), "on-request", "workspace-write", "workspaceWrite"),
-        (Some("full"), "never", "danger-full-access", "dangerFullAccess"),
-    ];
-    for (selection, policy, sandbox, kind) in cases {
+    let default = (None, "on-request", "workspace-write", "workspaceWrite");
+    let explicit = PRESET_CASES.map(|(name, policy, sandbox, kind)| (Some(name), policy, sandbox, kind));
+    for (selection, policy, sandbox, kind) in std::iter::once(default).chain(explicit) {
         let dir = tempfile::tempdir().unwrap();
         let cfg = SessionConfig {
             session_id: "selected".into(), cwd: dir.path().into(), approval_mode: selection.map(str::to_owned), ..Default::default()
@@ -152,11 +163,7 @@ async fn presets_are_applied_and_confirmed_on_each_thread_open() {
             let report = json!({"approvalPolicy": policy, "sandbox": {"type":kind}, "approvalsReviewer":"user"});
             let (fake, adapter) = scripted_adapter(dir.path(), method, report);
             let session = open_thread(method, &adapter, &cfg, &sink).await.unwrap();
-            let sent = fake.received();
-            let params = &sent.iter().find(|frame| frame["method"] == method).unwrap()["params"];
-            assert_eq!(params["approvalPolicy"], policy, "{method}");
-            assert_eq!(params["sandbox"], sandbox, "{method}");
-            assert_eq!(params["approvalsReviewer"], "user", "{method}");
+            let params = assert_open_policy(&fake, method, policy, sandbox);
             if method != "thread/start" { assert_eq!(params["threadId"], "source"); }
             assert_eq!(session.effective_approval_mode().as_deref(), Some(selection.unwrap_or("auto")), "{method}");
             assert_eq!(session.delegation_approval_mode().as_deref(), selection, "{method}");
@@ -393,11 +400,7 @@ async fn delegated_codex_reapplies_the_grant_on_all_opens() {
             adapter.availability().await;
             assert_eq!(adapter.delegation_access(), omgui_harness_runtime::qualification::CODEX_TARGET);
             let session = open_thread(method, &adapter, &cfg, &sink).await.unwrap();
-            let frames = fake.received();
-            let params = &frames.iter().find(|frame| frame["method"] == method).unwrap()["params"];
-            assert_eq!(params["approvalPolicy"], policy);
-            assert_eq!(params["sandbox"], mode);
-            assert_eq!(params["approvalsReviewer"], "user");
+            let params = assert_open_policy(&fake, method, policy, mode);
             assert_eq!(params["runtimeWorkspaceRoots"], json!([cwd]));
             let env = fake.env();
             assert!(!env.contains_key("OPENAI_API_KEY"));
@@ -440,11 +443,7 @@ async fn delegated_codex_edits_requires_opt_in_and_confirms_workspace_write() {
         allow_unverified: true, delegated_caveat: Some("Workspace shell commands can run without approval".into()), ..cfg.clone()
     };
     let session = adapter.start(opt_in.clone(), Arc::new(MemorySink::new())).await.unwrap();
-    let frames = fake.received();
-    let params = &frames.iter().find(|frame| frame["method"] == "thread/start").unwrap()["params"];
-    assert_eq!(params["approvalPolicy"], "on-request");
-    assert_eq!(params["sandbox"], "workspace-write");
-    assert_eq!(params["approvalsReviewer"], "user");
+    assert_open_policy(&fake, "thread/start", "on-request", "workspace-write");
     session.shutdown().await.unwrap();
     let wrong = SessionConfig { delegated_caveat: Some("different".into()), ..opt_in.clone() };
     let (_, adapter) = qualified_fake(&dir, &scripted_open("thread/start", report, ""));
@@ -592,12 +591,7 @@ async fn delegated_codex_selects_windows_sandbox_only_for_restricted_windows_ses
 
 #[tokio::test]
 async fn workspace_write_caller_selects_windows_sandbox_on_windows() {
-    for (selection, policy, sandbox, kind) in [
-        ("read-only", "on-request", "read-only", "readOnly"),
-        ("ask", "untrusted", "workspace-write", "workspaceWrite"),
-        ("auto", "on-request", "workspace-write", "workspaceWrite"),
-        ("full", "never", "danger-full-access", "dangerFullAccess"),
-    ] {
+    for (selection, policy, sandbox, kind) in PRESET_CASES {
         let dir = tempfile::tempdir().unwrap();
         let report = json!({"approvalPolicy": policy, "sandbox": {"type":kind}, "approvalsReviewer":"user"});
         let (fake, adapter) = scripted_adapter(dir.path(), "thread/start", report);
