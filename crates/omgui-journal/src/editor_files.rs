@@ -14,7 +14,7 @@ impl JournalPrompt for Prompt {
             attrs.insert(attr::EDITOR_FILES.into(), serde_json::to_string(&self.editor_files)?.into());
         }
         attrs.extend((!self.sent_images.is_empty()).then(|| (native_attr::SENT_IMAGES.to_owned(), self.sent_images.clone().into())));
-        Ok(Draft::insert(turn, ElementKind::Message, attrs, &self.text))
+        Ok(Draft::Insert { parent: turn, index: None, kind: ElementKind::Message, attrs, text: self.text.clone() })
     }
 }
 

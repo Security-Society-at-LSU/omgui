@@ -16,8 +16,8 @@ fn seeded() -> Dom {
     dom
 }
 
-fn insert_at(parent: NodeId, index: u32, kind: ElementKind, attrs: Attrs) -> Draft {
-    Draft::Insert { parent, index: Some(index), kind, attrs, text: String::new() }
+fn insert_at(parent: NodeId, index: u32, kind: ElementKind, attrs: impl IntoAttrs, text: &str) -> Draft {
+    Draft::Insert { parent, index: Some(index), kind, attrs: attrs.into_attrs(), text: text.into() }
 }
 
 #[test]
@@ -32,12 +32,12 @@ fn waiting_decisions_keep_document_order_on_reopen_replay_and_subtree_removal() 
         assert_eq!(&restored, dom);
         patch.node
     };
-    let attrs = || [(attr::KIND.to_owned(), Value::from("question")), (attr::STATUS.to_owned(), Value::from("waiting"))].into_iter().collect::<Attrs>();
+    let attrs = [(attr::KIND, "question"), (attr::STATUS, "waiting")];
     let root = NodeId(1);
-    let last = apply(&mut dom, Draft::insert(root, ElementKind::Decision, attrs(), ""));
+    let last = apply(&mut dom, Draft::insert(root, ElementKind::Decision, attrs, ""));
     let call = apply(&mut dom, Draft::insert(TURN, ElementKind::Call, [(attr::TOOL, "ask")], ""));
-    let nested = apply(&mut dom, Draft::insert(call, ElementKind::Decision, attrs(), ""));
-    let first = apply(&mut dom, insert_at(root, 0, ElementKind::Decision, attrs()));
+    let nested = apply(&mut dom, Draft::insert(call, ElementKind::Decision, attrs, ""));
+    let first = apply(&mut dom, insert_at(root, 0, ElementKind::Decision, attrs, ""));
     let ids = |dom: &Dom| dom.waiting_decisions().map(|node| node.id).collect::<Vec<_>>();
     assert_eq!(ids(&dom), [first, nested, last]);
     apply(&mut dom, Draft::clear(nested, attr::STATUS));
@@ -89,13 +89,8 @@ fn current_todos_preserve_dom_order_and_leave_other_root_rows_inline() {
     dom.commit(Draft::insert(root, ElementKind::Todo, [(attr::ID, "0")], "Legacy OMP"), 0).unwrap();
     dom.commit(Draft::insert(root, ElementKind::Todo, [(attr::ID, "1"), (attr::TODO_SERIES, "historical")], "Not a legacy OMP row"), 0).unwrap();
     dom.commit(Draft::insert(TURN, ElementKind::Todo, [(attr::ID, "1")], "Turn history"), 0).unwrap();
-    dom.commit(Draft::Insert {
-        parent: root,
-        index: Some(0),
-        kind: ElementKind::Todo,
-        attrs: [(attr::ORIGIN, "harness"), (attr::STATE, TodoState::Blocked.as_str())].into_attrs(),
-        text: "Blocked".into(),
-    }, 0).unwrap();
+    let blocked = [(attr::ORIGIN, "harness"), (attr::STATE, TodoState::Blocked.as_str())];
+    dom.commit(insert_at(root, 0, ElementKind::Todo, blocked, "Blocked"), 0).unwrap();
     assert_eq!(current_todo_texts(&dom), ["Blocked", "Legacy OMP"]);
     dom.commit(Draft::set(root, attr::HARNESS, "codex"), 0).unwrap();
     assert_eq!(current_todo_texts(&dom), ["Blocked"]);
@@ -137,46 +132,42 @@ fn current_todos_recognize_legacy_adapter_markers_only_on_the_matching_harness()
 
 #[test]
 fn apply_cases() {
-    type Prepare = fn(&Dom) -> Patch;
+    let before = seeded();
+    let prepare = |draft| before.prepare(draft, 0);
     #[rustfmt::skip]
-    let cases: &[(&str, Prepare, Option<Errc>)] = &[
-        ("append", |d| d.prepare(Draft::append(MSG, " there"), 0), None),
-        ("set text", |d| d.prepare(Draft::set_text(MSG, "new"), 0), None),
-        ("clear text", |d| d.prepare(Draft::clear(MSG, TEXT), 0), None),
-        ("insert at 0", |d| d.prepare(insert_at(TURN, 0, ElementKind::Message, [(attr::ROLE, Value::from(Role::System))].into_attrs()), 0), None),
-        ("x- attribute", |d| d.prepare(Draft::set(MSG, "x-uuid", "abc"), 0), None),
-        ("ext keeps any attr", |d| d.prepare(Draft::insert(MSG, ElementKind::Ext, [(attr::HARNESS, Value::from("c")), ("any", Value::from(vec![1u8]))], "{}"), 0), None),
-        ("remove subtree", |d| d.prepare(Draft::remove(TURN), 0), None),
-        ("index past end", |d| d.prepare(insert_at(TURN, 9, ElementKind::Message, [(attr::ROLE, Value::from(Role::User))].into_attrs()), 0), Some(Errc::InvalidArgument)),
-        ("seq gap", |d| Patch { seq: d.seq() + 2, node: TURN, ts: 0, op: Op::Remove }, Some(Errc::Conflict)),
-        ("missing node", |d| d.prepare(Draft::append(NodeId(99), "x"), 0), Some(Errc::NotFound)),
-        ("second root", |d| d.prepare(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, Attrs::new(), ""), 0), Some(Errc::AlreadyExists)),
-        ("id reused", |d| Patch { node: MSG, ..d.prepare(Draft::insert(TURN, ElementKind::Todo, Attrs::new(), ""), 0) }, Some(Errc::Conflict)),
-        ("bad parent", |d| d.prepare(Draft::insert(NodeId(1), ElementKind::Input, Attrs::new(), ""), 0), Some(Errc::InvalidArgument)),
-        ("missing required", |d| d.prepare(Draft::insert(TURN, ElementKind::Message, Attrs::new(), ""), 0), Some(Errc::InvalidArgument)),
-        ("bad enum", |d| d.prepare(Draft::set(MSG, attr::ROLE, "robot"), 0), Some(Errc::InvalidArgument)),
-        ("bad type", |d| d.prepare(Draft::set(TURN, attr::STARTED, "yesterday"), 0), Some(Errc::InvalidArgument)),
-        ("unknown attr", |d| d.prepare(Draft::set(TURN, "colour", "red"), 0), Some(Errc::InvalidArgument)),
-        ("clear required", |d| d.prepare(Draft::clear(MSG, attr::ROLE), 0), Some(Errc::InvalidArgument)),
-        ("text takes a string", |d| d.prepare(Draft::set(MSG, TEXT, 1i64), 0), Some(Errc::InvalidArgument)),
+    let cases = [
+        ("append", prepare(Draft::append(MSG, " there")), None),
+        ("set text", prepare(Draft::set_text(MSG, "new")), None),
+        ("clear text", prepare(Draft::clear(MSG, TEXT)), None),
+        ("insert at 0", prepare(insert_at(TURN, 0, ElementKind::Message, [(attr::ROLE, Role::System)], "")), None),
+        ("x- attribute", prepare(Draft::set(MSG, "x-uuid", "abc")), None),
+        ("ext keeps any attr", prepare(Draft::insert(MSG, ElementKind::Ext, [(attr::HARNESS, Value::from("c")), ("any", Value::from(vec![1u8]))], "{}")), None),
+        ("remove subtree", prepare(Draft::remove(TURN)), None),
+        ("index past end", prepare(insert_at(TURN, 9, ElementKind::Message, [(attr::ROLE, Role::User)], "")), Some(Errc::InvalidArgument)),
+        ("seq gap", Patch { seq: before.seq() + 2, node: TURN, ts: 0, op: Op::Remove }, Some(Errc::Conflict)),
+        ("missing node", prepare(Draft::append(NodeId(99), "x")), Some(Errc::NotFound)),
+        ("second root", prepare(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, Attrs::new(), "")), Some(Errc::AlreadyExists)),
+        ("id reused", Patch { node: MSG, ..prepare(Draft::insert(TURN, ElementKind::Todo, Attrs::new(), "")) }, Some(Errc::Conflict)),
+        ("bad parent", prepare(Draft::insert(NodeId(1), ElementKind::Input, Attrs::new(), "")), Some(Errc::InvalidArgument)),
+        ("missing required", prepare(Draft::insert(TURN, ElementKind::Message, Attrs::new(), "")), Some(Errc::InvalidArgument)),
+        ("bad enum", prepare(Draft::set(MSG, attr::ROLE, "robot")), Some(Errc::InvalidArgument)),
+        ("bad type", prepare(Draft::set(TURN, attr::STARTED, "yesterday")), Some(Errc::InvalidArgument)),
+        ("unknown attr", prepare(Draft::set(TURN, "colour", "red")), Some(Errc::InvalidArgument)),
+        ("clear required", prepare(Draft::clear(MSG, attr::ROLE)), Some(Errc::InvalidArgument)),
+        ("text takes a string", prepare(Draft::set(MSG, TEXT, 1i64)), Some(Errc::InvalidArgument)),
     ];
     for (name, patch, expected) in cases {
-        let mut dom = seeded();
-        let before = dom.clone();
-        let patch = patch(&dom);
+        let mut dom = before.clone();
         let checked = dom.check(&patch);
-        let applied = dom.apply(&patch);
-        assert_eq!(checked, applied, "{name}");
-        match (expected, applied) {
-            (None, Ok(())) => assert_eq!(dom.seq(), before.seq() + 1, "{name}"),
-            (Some(want), Err(e)) => {
-                assert_eq!(e.code, *want, "{name}: {e}");
-                assert_eq!(dom, before, "{name}: a rejected patch changed the DOM");
-            }
-            (want, got) => panic!("{name}: expected {want:?}, got {got:?}"),
+        assert_eq!(checked, dom.apply(&patch), "{name}");
+        assert_eq!(checked.as_ref().err().map(|e| e.code), expected, "{name}: {checked:?}");
+        if checked.is_err() {
+            assert_eq!(dom, before, "{name}: a rejected patch changed the DOM");
+        } else {
+            assert_eq!(dom.seq(), before.seq() + 1, "{name}");
         }
     }
-    let mut dom = seeded();
+    let mut dom = before;
     dom.commit(Draft::remove(TURN), 0).unwrap();
     assert_eq!((dom.len(), dom.contains(MSG)), (1, false));
     assert!(dom.prepare(Draft::insert(NodeId(1), ElementKind::Turn, Attrs::new(), ""), 0).node > MSG);

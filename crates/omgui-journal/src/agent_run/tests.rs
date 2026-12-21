@@ -13,10 +13,7 @@ fn encode_is_sparse_compact_and_zero_preserving() {
     assert_eq!(RunDetails::default().encode(), "{}");
     let details = RunDetails { index: Some(0), completion_percent: Some(0), pending: Some(false), ..Default::default() };
     let encoded = details.encode();
-    assert!(encoded.contains("\"index\":0"));
-    assert!(encoded.contains("\"completionPercent\":0"));
-    assert!(encoded.contains("\"pending\":false"));
-    assert_eq!(encoded.matches(':').count(), 3);
+    assert_eq!(encoded, r#"{"index":0,"completionPercent":0,"pending":false}"#);
     assert_eq!(serde_json::from_str::<RunDetails>(&encoded).unwrap(), details);
 }
 
@@ -70,13 +67,13 @@ fn merge_replaces_nested_retries_whole_and_merges_result_fieldwise() {
         result: Some(RunResult { output: Some("partial".into()), truncated: Some(true), ..Default::default() }),
         ..Default::default()
     };
-    let incoming = RunDetails {
-        retry: Some(RunRetry { attempt: Some(2), max_attempts: Some(3), delay_ms: Some(200), reason: Some("again".into()) }),
+    let retry = RunRetry { attempt: Some(2), max_attempts: Some(3), delay_ms: Some(200), reason: Some("again".into()) };
+    base.merge(RunDetails {
+        retry: Some(retry.clone()),
         result: Some(RunResult { error: Some("boom".into()), aborted: Some(true), ..Default::default() }),
         ..Default::default()
-    };
-    base.merge(incoming);
-    assert_eq!(base.retry, Some(RunRetry { attempt: Some(2), max_attempts: Some(3), delay_ms: Some(200), reason: Some("again".into()) }));
+    });
+    assert_eq!(base.retry, Some(retry));
     let result = base.result.unwrap();
     assert_eq!(result.output.as_deref(), Some("partial"));
     assert_eq!(result.truncated, Some(true));

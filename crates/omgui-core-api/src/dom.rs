@@ -80,11 +80,10 @@ impl Dom {
     }
 
     pub fn descendants(&self, id: NodeId) -> impl Iterator<Item = &Node> {
-        let mut stack: Vec<NodeId> = self.get(id).map(|n| n.id).into_iter().collect();
-        std::iter::from_fn(move || {
-            let node = self.get(stack.pop()?)?;
+        let mut stack = Vec::<NodeId>::new();
+        std::iter::successors(self.get(id), move |node| {
             stack.extend(node.children.iter().rev());
-            Some(node)
+            self.get(stack.pop()?)
         })
     }
 

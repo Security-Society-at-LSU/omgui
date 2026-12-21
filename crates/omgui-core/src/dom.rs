@@ -134,7 +134,7 @@ impl DomEdit for Dom {
                     }
                     Some(p.kind)
                 };
-                schema::validate_insert(parent_kind, *kind, attrs.iter().map(|(k, v)| (k.as_str(), v)))
+                schema::validate_insert(parent_kind, *kind, attrs)
             }
             Op::Set { name, value } => schema::validate_set(require_node(self, id)?.kind, name, value.as_ref()),
             Op::Append { .. } | Op::Remove => require_node(self, id).map(drop),
