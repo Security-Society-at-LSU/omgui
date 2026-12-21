@@ -18,6 +18,15 @@ pub struct Frame {
     pub data: Bytes,
 }
 
+impl Frame {
+    pub(crate) fn still(size: (u32, u32), region: Option<Rect>, captured_us: u64, input_seq: u64, encoding: Encoding, data: Bytes) -> Self {
+        let (width, height) = size;
+        let full = Rect { width, height, ..Rect::default() };
+        let region = region.unwrap_or(full);
+        Self { seq: 0, captured_us, input_seq, width, height, region, encoding, keyframe: region == full, data }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Document {
     pub name: String,
@@ -37,7 +46,10 @@ pub trait Surface: Send + Sync {
 
     fn wheel_pipeline_depth(&self) -> usize { 1 }
 
-    async fn document(&self) -> Result<Document>;
+    async fn document(&self) -> Result<Document> {
+        let info = self.info();
+        Err(crate::mode_error(&info.uri, info.mode))
+    }
 
     async fn screenshot(&self) -> Result<Bytes>;
 

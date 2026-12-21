@@ -5,7 +5,7 @@ use crate::pixels::png_size;
 use async_trait::async_trait;
 use bytes::Bytes;
 use crate::stream::{Document, Frame, Surface};
-use omgui_base_api::surface::{Encoding, Input, InputEvent, MouseButton, Rect, SurfaceInfo};
+use omgui_base_api::surface::{Encoding, Input, InputEvent, MouseButton, SurfaceInfo};
 use omgui_core_api::SurfaceMode;
 use omgui_tools_api::{OutputBlock, ToolOutput};
 use omgui_tools_api::mcp::McpClient;
@@ -29,7 +29,6 @@ struct Shared {
     feed: FrameFeed,
     input_done: AtomicU64,
     wake: Notify,
-    press: Mutex<Option<MouseButton>>,
 }
 
 impl Shared {
@@ -44,49 +43,22 @@ impl Shared {
     async fn screenshot(&self) -> Result<Bytes> {
         let output = self.call(SCREENSHOT, json!({ "uri": self.info.uri.as_str() })).await?;
         let image = output.blocks.into_iter().find_map(|b| if let OutputBlock::Image { data, .. } = b { Some(data) } else { None });
-        image.ok_or_else(|| omgui_util_api::error::err(Errc::Protocol, format!("{SCREENSHOT} returned no image")))
+        image.ok_or_else(|| crate::protocol(format!("{SCREENSHOT} returned no image")))
     }
 
     async fn publish(&self) -> Result<()> {
         let input_seq = self.input_done.load(Ordering::Acquire);
         let png = self.screenshot().await?;
-        let (width, height) = png_size(&png).ok_or_else(|| omgui_util_api::error::err(Errc::Protocol, format!("{SCREENSHOT} isn't a PNG")))?;
-        *self.size.locked() = (width, height);
-        let region = Rect { x: 0, y: 0, width, height };
-        let frame = Frame { seq: 0, captured_us: now_us(), input_seq, width, height, region, encoding: Encoding::Png, keyframe: true, data: png };
-        self.feed.publish_live(frame);
-        Ok(())
-    }
-
-    async fn input(&self, event: InputEvent) -> Result<()> {
-        let uri = || self.info.uri.as_str().to_owned();
-        let (tool, args) = match event.input {
-            Input::MouseButton { button, pressed: true, .. } => {
-                *self.press.locked() = Some(button);
-                return Ok(());
-            }
-            Input::MouseButton { x, y, button, pressed: false, modifiers } => {
-                if self.press.locked().take() != Some(button) { return Ok(()); }
-                let button = ClickButton::from_mouse(button)?;
-                let args = ClickArgs { uri: uri(), x, y, button, count: 1, modifiers: modifier_keys(modifiers) };
-                (CLICK, serde_json::to_value(args)?)
-            }
-            Input::Scroll { x, y, dx, dy, .. } => (SCROLL, serde_json::to_value(ScrollArgs { uri: uri(), x, y, dx, dy })?),
-            Input::Text { text } => (TYPE, serde_json::to_value(TypeArgs { uri: uri(), text, submit: false })?),
-            Input::Key { key, pressed: true, .. } if key == "Enter" => {
-                (TYPE, serde_json::to_value(TypeArgs { uri: uri(), text: String::new(), submit: true })?)
-            }
-            Input::Key { .. } | Input::MouseMove { .. } | Input::Resize { .. } => return Ok(()),
-        };
-        self.call(tool, args).await?;
-        self.input_done.fetch_max(event.seq, Ordering::AcqRel);
-        self.wake.notify_one();
+        let size = png_size(&png).ok_or_else(|| crate::protocol(format!("{SCREENSHOT} isn't a PNG")))?;
+        *self.size.locked() = size;
+        self.feed.publish_live(Frame::still(size, None, now_us(), input_seq, Encoding::Png, png));
         Ok(())
     }
 }
 
 pub(crate) struct McpSurface {
     _poll: Option<OwnedTask>,
+    press: Mutex<Option<MouseButton>>,
     shared: Arc<Shared>,
 }
 
@@ -101,10 +73,9 @@ impl McpSurface {
             feed: FrameFeed::new(4),
             input_done: AtomicU64::new(0),
             wake: Notify::new(),
-            press: Mutex::new(None),
         });
         let poll = pixel.then(|| OwnedTask::new(tokio::spawn(poll(shared.clone()))));
-        Self { _poll: poll, shared }
+        Self { _poll: poll, press: Mutex::default(), shared }
     }
 
     fn in_mode(&self, mode: SurfaceMode) -> Result<&SurfaceInfo> {
@@ -147,8 +118,30 @@ impl Surface for McpSurface {
     }
 
     async fn input(&self, event: InputEvent) -> Result<()> {
-        self.in_mode(SurfaceMode::Pixel)?;
-        self.shared.input(event).await
+        let info = self.in_mode(SurfaceMode::Pixel)?;
+        let uri = || info.uri.as_str().to_owned();
+        let (tool, args) = match event.input {
+            Input::MouseButton { button, pressed: true, .. } => {
+                *self.press.locked() = Some(button);
+                return Ok(());
+            }
+            Input::MouseButton { x, y, button, pressed: false, modifiers } => {
+                if self.press.locked().take() != Some(button) { return Ok(()); }
+                let button = ClickButton::from_mouse(button)?;
+                let args = ClickArgs { uri: uri(), x, y, button, count: 1, modifiers: modifier_keys(modifiers) };
+                (CLICK, serde_json::to_value(args)?)
+            }
+            Input::Scroll { x, y, dx, dy, .. } => (SCROLL, serde_json::to_value(ScrollArgs { uri: uri(), x, y, dx, dy })?),
+            Input::Text { text } => (TYPE, serde_json::to_value(TypeArgs { uri: uri(), text, submit: false })?),
+            Input::Key { key, pressed: true, .. } if key == "Enter" => {
+                (TYPE, serde_json::to_value(TypeArgs { uri: uri(), text: String::new(), submit: true })?)
+            }
+            Input::Key { .. } | Input::MouseMove { .. } | Input::Resize { .. } => return Ok(()),
+        };
+        self.shared.call(tool, args).await?;
+        self.shared.input_done.fetch_max(event.seq, Ordering::AcqRel);
+        self.shared.wake.notify_one();
+        Ok(())
     }
 
     async fn document(&self) -> Result<Document> {

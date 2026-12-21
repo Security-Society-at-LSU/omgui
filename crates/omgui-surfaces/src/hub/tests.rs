@@ -2,31 +2,33 @@ use super::*;
 use crate::docs::Fonts;
 use std::time::Duration;
 
-fn hub(dir: &Path) -> Arc<SurfaceHub> {
-    let mut config = HubConfig::discover(dir);
+fn hub() -> (tempfile::TempDir, Arc<SurfaceHub>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = HubConfig::discover(dir.path());
     (config.fonts, config.browser) = (Fonts::none(), None);
-    SurfaceHub::new(config)
+    (dir, SurfaceHub::new(config))
+}
+
+async fn drain(hub: Arc<SurfaceHub>, owner: Option<&'static str>, count: usize) {
+    let admitted: Vec<_> = (0..count).map(|_| hub.admit(owner).unwrap()).collect();
+    let mut task = tokio::spawn(async move {
+        match owner {
+            Some(owner) => hub.retire_owner(owner).await,
+            None => hub.close_admission().await,
+        }
+    });
+    for permit in admitted.into_iter().rev() {
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut task).await.is_err(), "still admitted for {owner:?}");
+        drop(permit);
+    }
+    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drain finishes").unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn retirement_waits_for_admitted_opens_and_refuses_later_ones() {
-    let dir = tempfile::tempdir().unwrap();
-    let hub = hub(dir.path());
-    let admitted = hub.admit(Some("gone")).unwrap();
-    let first = hub.admit(Some("gone")).unwrap();
+    let (_dir, hub) = hub();
     let _unrelated = hub.admit(Some("other")).unwrap();
-    let mut retiring = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move { hub.retire_owner("gone").await }
-    });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut retiring).await.is_err(),
-        "retirement waits for the open it admitted",
-    );
-    drop(first);
-    assert!(tokio::time::timeout(Duration::from_millis(100), &mut retiring).await.is_err(), "both opens must finish");
-    drop(admitted);
-    tokio::time::timeout(Duration::from_secs(5), &mut retiring).await.expect("retirement finishes").unwrap();
+    drain(hub.clone(), Some("gone"), 2).await;
     assert!(hub.admit(Some("gone")).is_err(), "a deleted session opens nothing more");
     assert!(hub.admit(Some("other")).is_ok(), "other sessions keep opening");
     assert!(hub.admit(None).is_ok(), "shared opens stay admitted");
@@ -34,27 +36,15 @@ async fn retirement_waits_for_admitted_opens_and_refuses_later_ones() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_admission_waits_then_refuses_every_open() {
-    let dir = tempfile::tempdir().unwrap();
-    let hub = hub(dir.path());
-    let admitted = hub.admit(None).unwrap();
-    let mut closing = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move { hub.close_admission().await }
-    });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut closing).await.is_err(),
-        "closing waits for the open it admitted",
-    );
-    drop(admitted);
-    tokio::time::timeout(Duration::from_secs(5), &mut closing).await.expect("closing finishes").unwrap();
+    let (_dir, hub) = hub();
+    drain(hub.clone(), None, 1).await;
     assert!(hub.admit(None).is_err(), "nothing opens after shutdown");
     assert!(hub.admit(Some("a")).is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_vnc_endpoint_is_reserved_while_its_handshake_pends() {
-    let dir = tempfile::tempdir().unwrap();
-    let hub = hub(dir.path());
+    let (_dir, hub) = hub();
     let slot = hub.vm_slot("localhost:5900");
     let held = Arc::clone(&slot).lock_owned().await;
     let same = hub.vm_slot("localhost:5900");
@@ -68,10 +58,9 @@ async fn a_vnc_endpoint_is_reserved_while_its_handshake_pends() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_retired_owner_cannot_open_a_document() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, hub) = hub();
     let image = dir.path().join("picture.png");
     std::fs::write(&image, crate::pixels::RgbaImage::filled(2, 2, [1, 2, 3, 255]).to_png().unwrap()).unwrap();
-    let hub = hub(dir.path());
     hub.retire_owner("gone").await;
     assert!(hub.open_document(&image, Some("gone".into())).await.is_err(), "a late open never resurrects a deleted owner");
     assert!(hub.open_document(&image, Some("kept".into())).await.is_ok());
@@ -79,8 +68,7 @@ async fn a_retired_owner_cannot_open_a_document() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn byte_backed_documents_are_distinct_pathless_and_never_reloaded_from_disk() {
-    let dir = tempfile::tempdir().unwrap();
-    let hub = hub(dir.path());
+    let (dir, hub) = hub();
     let picture = crate::pixels::RgbaImage::filled(3, 2, [9, 8, 7, 255]).to_png().unwrap();
     let (a, b) = (
         hub.open_document_bytes("sub/../shot.png", picture.clone(), Some("s1".into())).await.unwrap(),
@@ -102,8 +90,7 @@ async fn byte_backed_documents_are_distinct_pathless_and_never_reloaded_from_dis
 
 #[tokio::test(flavor = "multi_thread")]
 async fn byte_backed_documents_refuse_unknown_bytes_names_and_retired_owners() {
-    let dir = tempfile::tempdir().unwrap();
-    let hub = hub(dir.path());
+    let (_dir, hub) = hub();
     let err = hub.open_document_bytes("notes.txt", b"plain".to_vec(), None).await.unwrap_err();
     assert_eq!(err.code, Errc::Unsupported);
     assert_eq!(hub.open_document_bytes("..", Vec::new(), None).await.unwrap_err().code, Errc::InvalidArgument);

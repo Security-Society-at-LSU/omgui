@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::page::{CaptureScreenshotFormat, CaptureScreenshotParams};
-use crate::stream::{Document, Frame, Surface};
+use crate::stream::{Frame, Surface};
 use omgui_base_api::surface::{Input, InputEvent, SurfaceInfo, SurfaceUri};
 use omgui_core_api::SurfaceMode;
 use omgui_util_api::LockExt;
@@ -108,10 +108,6 @@ impl Surface for Tab {
     }
 
     fn wheel_pipeline_depth(&self) -> usize { WHEEL_WINDOW as usize }
-
-    async fn document(&self) -> Result<Document> {
-        Err(crate::mode_error(&self.uri, SurfaceMode::Pixel))
-    }
 
     async fn screenshot(&self) -> Result<Bytes> {
         let params = CaptureScreenshotParams { format: Some(CaptureScreenshotFormat::Png), ..Default::default() };

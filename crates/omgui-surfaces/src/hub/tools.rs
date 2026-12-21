@@ -49,24 +49,20 @@ impl Ctx {
         Ok(opened)
     }
 
-    async fn pixel(&self, uri: &str) -> Result<Opened> {
-        let opened = self.opened(uri).await?;
-        if opened.info.mode == SurfaceMode::Document {
-            return fail(Errc::Unsupported, format!("{} is a document; read it with {DOCUMENT_DATA} or {SCREENSHOT}", opened.info.uri));
-        }
-        Ok(opened)
-    }
-
     async fn tab(&self, uri: &str) -> Result<Arc<Tab>> {
         self.hub.tab(&self.uri(uri)?).await
     }
 
-    async fn input(&self, opened: &Opened, inputs: impl IntoIterator<Item = Input>) -> Result<()> {
+    async fn input(&self, uri: &str, inputs: impl IntoIterator<Item = Input>) -> Result<SurfaceUri> {
+        let opened = self.opened(uri).await?;
+        if opened.info.mode == SurfaceMode::Document {
+            return fail(Errc::Unsupported, format!("{} is a document; read it with {DOCUMENT_DATA} or {SCREENSHOT}", opened.info.uri));
+        }
         for input in inputs {
             let seq = self.hub.tool_input_seq.fetch_add(1, Ordering::Relaxed) + 1;
             opened.surface.input(InputEvent { seq, sent_us: now_us(), input }).await?;
         }
-        Ok(())
+        Ok(opened.info.uri)
     }
 
     async fn screenshot(&self, uri: &str) -> Result<ToolOutput> {
@@ -218,16 +214,13 @@ pub(crate) fn scoped(hub: &Arc<SurfaceHub>, scope: Option<&'static str>) -> Vec<
     let within = |server: &str| scope.is_none_or(|s| s == server);
     let mut tools = vec![
         c.tool("surface_list", "List the surfaces open in the app (browser tabs, documents, VMs) with their uri, size and mode.", |c, _: NoArgs| async move {
-            let listed = c.hub.list().await;
-            let rows: Vec<Value> = listed
-                .iter()
-                .filter(|l| c.scope.is_none_or(|s| l.info.uri.server() == s) && super::visible_to(l.owner.as_deref(), c.owner.as_deref()))
-                .map(|l| {
-                    let i = &l.info;
-                    json!({ "uri": i.uri.as_str(), "name": i.name, "width": i.width, "height": i.height,
-                            "mode": <&str>::from(i.mode), "mime": i.mime, "server": l.origin.server(), "open": l.open })
-                })
-                .collect();
+            let listed = c.hub.visible(c.scope, c.owner.as_deref()).await;
+            let rows: Vec<_> = listed.map(|l| {
+                let mut row = json!(l.info);
+                row["server"] = Value::from(l.origin.server());
+                row["open"] = Value::Bool(l.open);
+                row
+            }).collect();
             pretty(&rows)
         }),
         c.tool(SCREENSHOT, "Capture the surface as a PNG image.", |c, a: UriArgs| async move { c.screenshot(&a.uri).await }),
@@ -237,26 +230,23 @@ pub(crate) fn scoped(hub: &Arc<SurfaceHub>, scope: Option<&'static str>) -> Vec<
             if !(1..=3).contains(&a.count) {
                 return fail(Errc::InvalidArgument, format!("bad arguments for {CLICK}: count must be 1, 2 or 3"));
             }
-            let opened = c.pixel(&a.uri).await?;
             let modifiers = modifiers(&a.modifiers);
             let button = a.button.mouse();
             let presses = (0..a.count).flat_map(|_| [true, false]);
             let clicks = presses.map(|pressed| Input::MouseButton { x: a.x, y: a.y, button, pressed, modifiers });
-            c.input(&opened, std::iter::once(Input::MouseMove { x: a.x, y: a.y }).chain(clicks)).await?;
-            Ok(ToolOutput::text(format!("Clicked ({}, {}) on {}", a.x, a.y, opened.info.uri)))
+            let uri = c.input(&a.uri, std::iter::once(Input::MouseMove { x: a.x, y: a.y }).chain(clicks)).await?;
+            Ok(ToolOutput::text(format!("Clicked ({}, {}) on {uri}", a.x, a.y)))
         }));
         tools.push(c.tool(TYPE, "Type text into the focused element of the surface.", |c, a: TypeArgs| async move {
-            let opened = c.pixel(&a.uri).await?;
             let enter = |pressed| Input::Key { key: "Enter".into(), code: "Enter".into(), pressed, modifiers: Modifiers::default() };
             let count = a.text.chars().count();
             let submit = [true, false].into_iter().take(if a.submit { 2 } else { 0 }).map(enter);
-            c.input(&opened, std::iter::once(Input::Text { text: a.text }).chain(submit)).await?;
-            Ok(ToolOutput::text(format!("Typed {count} characters on {}", opened.info.uri)))
+            let uri = c.input(&a.uri, std::iter::once(Input::Text { text: a.text }).chain(submit)).await?;
+            Ok(ToolOutput::text(format!("Typed {count} characters on {uri}")))
         }));
         tools.push(c.tool(SCROLL, "Scroll at a point of the surface. Positive dy scrolls the content down.", |c, a: ScrollArgs| async move {
-            let opened = c.pixel(&a.uri).await?;
-            c.input(&opened, [Input::Scroll { x: a.x, y: a.y, dx: a.dx, dy: a.dy, modifiers: Modifiers::default() }]).await?;
-            Ok(ToolOutput::text(format!("Scrolled ({}, {}) at ({}, {}) on {}", a.dx, a.dy, a.x, a.y, opened.info.uri)))
+            let uri = c.input(&a.uri, [Input::Scroll { x: a.x, y: a.y, dx: a.dx, dy: a.dy, modifiers: Modifiers::default() }]).await?;
+            Ok(ToolOutput::text(format!("Scrolled ({}, {}) at ({}, {}) on {uri}", a.dx, a.dy, a.x, a.y)))
         }));
     }
     if within(crate::browser::SERVER_NAME) {

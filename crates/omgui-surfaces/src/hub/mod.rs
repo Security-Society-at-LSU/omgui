@@ -379,6 +379,12 @@ impl SurfaceHub {
         listed
     }
 
+    async fn visible<'a>(&self, scope: Option<&'a str>, session: Option<&'a str>) -> impl Iterator<Item = Listed> + 'a {
+        self.list().await.into_iter().filter(move |l| {
+            scope.is_none_or(|s| s == l.info.uri.server()) && visible_to(l.owner.as_deref(), session)
+        })
+    }
+
     pub async fn refresh_declared(&self, manager: &(impl McpClient + Clone + 'static)) -> Vec<(String, String)> {
         let manager: Arc<dyn McpClient> = Arc::new(manager.clone());
         *self.mcp.locked() = Some(manager.clone());

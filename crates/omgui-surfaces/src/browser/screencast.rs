@@ -2,14 +2,13 @@ use crate::browser::{cdp, chrome::JPEG_QUALITY};
 use crate::feed::{FrameFeed, InputLog};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use bytes::Bytes;
 use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::page::{
     EventScreencastFrame, ScreencastFrameAckParams, StartScreencastFormat, StartScreencastParams, StopScreencastParams,
 };
 use chromiumoxide::listeners::EventStream;
 use futures::StreamExt;
-use omgui_base_api::surface::{Encoding, Rect};
+use omgui_base_api::surface::Encoding;
 use crate::stream::Frame;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::Result;
@@ -42,10 +41,8 @@ pub(crate) async fn pump(page: Page, mut events: EventStream<EventScreencastFram
                 let mut header = jpeg_decoder::Decoder::new(jpeg.as_slice());
                 match header.read_info().ok().and_then(|()| header.info()) {
                     Some(info) => {
-                        let (width, height) = (u32::from(info.width), u32::from(info.height));
-                        let region = Rect { x: 0, y: 0, width, height };
-                        let (encoding, data) = (Encoding::Jpeg, Bytes::from(jpeg));
-                        feed.publish(Frame { seq: 0, captured_us, input_seq, width, height, region, encoding, keyframe: true, data });
+                        let size = (u32::from(info.width), u32::from(info.height));
+                        feed.publish(Frame::still(size, None, captured_us, input_seq, Encoding::Jpeg, jpeg.into()));
                     }
                     None => tracing::warn!("screencast frame is not a JPEG"),
                 }

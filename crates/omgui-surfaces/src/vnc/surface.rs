@@ -1,5 +1,4 @@
 use crate::feed::FrameFeed;
-use crate::mode_error;
 use crate::pixels::{RgbaImage, region_fits};
 use crate::vnc::decode::{COPY_RECT, DESKTOP_SIZE, Decoders};
 use crate::vnc::input::InputState;
@@ -8,7 +7,7 @@ use crate::protocol;
 use crate::vnc::server::Endpoint;
 use async_trait::async_trait;
 use bytes::Bytes;
-use crate::stream::{Document, Frame, Surface};
+use crate::stream::{Frame, Surface};
 use omgui_base_api::surface::{Encoding, InputEvent, Rect, SurfaceInfo};
 use omgui_core_api::SurfaceMode;
 use omgui_util_api::LockExt;
@@ -93,10 +92,6 @@ impl Surface for RfbSurface {
 
     async fn input(&self, event: InputEvent) -> Result<()> {
         self.shared.write(Some(&event)).await
-    }
-
-    async fn document(&self) -> Result<Document> {
-        Err(mode_error(&self.shared.endpoint.uri, SurfaceMode::Pixel))
     }
 
     async fn screenshot(&self) -> Result<Bytes> {
@@ -212,21 +207,11 @@ impl Shared {
     }
 
     fn send(&self, pic: &Picture, region: Rect) {
-        let full = pic.fb.full();
-        if full.width == 0 || full.height == 0 {
-            return;
+        let size = (pic.fb.width, pic.fb.height);
+        if size.0 > 0 && size.1 > 0 {
+            let frame = Frame::still(size, Some(region), now_us(), pic.input_seq, Encoding::Rgba, pic.fb.crop(region));
+            self.feed.publish_live(frame);
         }
-        self.feed.publish_live(Frame {
-            seq: 0,
-            captured_us: now_us(),
-            input_seq: pic.input_seq,
-            width: full.width,
-            height: full.height,
-            region,
-            encoding: Encoding::Rgba,
-            keyframe: region == full,
-            data: pic.fb.crop(region),
-        });
     }
 
     async fn write(&self, event: Option<&InputEvent>) -> Result<()> {

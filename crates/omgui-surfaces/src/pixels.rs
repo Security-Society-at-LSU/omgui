@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use std::ops::Range;
 use omgui_base_api::surface::{Encoding, Rect};
 use crate::stream::Frame;
 use omgui_util_api::error::{Errc, Error, Result, fail};
@@ -18,6 +19,13 @@ pub fn region_fits(region: Rect, width: u32, height: u32) -> bool {
         && u64::from(region.y) + u64::from(region.height) <= u64::from(height)
 }
 
+fn rows(width: u32, region: Rect) -> impl DoubleEndedIterator<Item = Range<usize>> + ExactSizeIterator {
+    (0..region.height as usize).map(move |i| {
+        let start = ((region.y as usize + i) * width as usize + region.x as usize) * 4;
+        start..start + region.width as usize * 4
+    })
+}
+
 pub fn blit(dst: &mut [u8], width: u32, height: u32, src: &[u8], region: Rect) -> Result<()> {
     let expected = rgba_len(width, height).unwrap_or(usize::MAX);
     if dst.len() != expected {
@@ -30,13 +38,8 @@ pub fn blit(dst: &mut [u8], width: u32, height: u32, src: &[u8], region: Rect) -
     if src.len() != row * region.height as usize {
         return fail(Errc::InvalidArgument, format!("region needs {} bytes of RGBA, got {}", row * region.height as usize, src.len()));
     }
-    if row == 0 {
-        return Ok(());
-    }
-    let stride = width as usize * 4;
-    for (i, line) in src.chunks_exact(row).enumerate() {
-        let start = (region.y as usize + i) * stride + region.x as usize * 4;
-        dst[start..start + row].copy_from_slice(line);
+    for (line, target) in src.chunks_exact(row.max(1)).zip(rows(width, region)) {
+        dst[target].copy_from_slice(line);
     }
     Ok(())
 }
@@ -85,26 +88,21 @@ impl RgbaImage {
         if region == self.full() {
             return Bytes::copy_from_slice(&self.data);
         }
-        let (row, stride) = (region.width as usize * 4, self.width as usize * 4);
-        let mut out = Vec::with_capacity(row * region.height as usize);
-        for y in region.y as usize..(region.y + region.height) as usize {
-            let start = y * stride + region.x as usize * 4;
-            out.extend_from_slice(&self.data[start..start + row]);
+        let mut out = Vec::with_capacity(region.width as usize * 4 * region.height as usize);
+        for row in rows(self.width, region) {
+            out.extend_from_slice(&self.data[row]);
         }
         out.into()
     }
 
     pub fn copy_rect(&mut self, src_x: u32, src_y: u32, region: Rect) {
-        let (row, stride) = (region.width as usize * 4, self.width as usize * 4);
-        let mut copy = |i: usize| {
-            let from = (src_y as usize + i) * stride + src_x as usize * 4;
-            let to = (region.y as usize + i) * stride + region.x as usize * 4;
-            self.data.copy_within(from..from + row, to);
-        };
+        let source = Rect { x: src_x, y: src_y, ..region };
+        let lines = rows(self.width, source).zip(rows(self.width, region));
+        let copy = |(from, to): (Range<usize>, Range<usize>)| self.data.copy_within(from, to.start);
         if region.y > src_y {
-            (0..region.height as usize).rev().for_each(&mut copy);
+            lines.rev().for_each(copy);
         } else {
-            (0..region.height as usize).for_each(copy);
+            lines.for_each(copy);
         }
     }
 
