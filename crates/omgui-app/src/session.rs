@@ -329,7 +329,7 @@ impl Application {
         if matches!(harness, "claude-code" | "codex" | "opencode") && !adapter.launch_review(cwd)?.is_empty() {
             return fail(Errc::PermissionDenied, "launch_review_required: start a new delegation to review repository startup files");
         }
-        if adapter.delegation_support().allowed(true).is_empty() { adapter.availability().await; }
+        if !adapter.delegation_support().supports_any(true) { adapter.availability().await; }
         let support = adapter.delegation_support();
         let setting = config.interop.allow_unverified_levels(harness);
         crate::delegation::select_level(&support, harness, setting, Some(access), AccessLevel::Full).map(|(_, caveat)| caveat).map_err(|code| {

@@ -179,8 +179,8 @@ impl Runtime<'_> {
 }
 
 pub(super) fn probe_eligible(adapter: &dyn Adapter) -> bool {
-    adapter.delegation_support().allowed(true).is_empty() && adapter.harness() == "opencode" && adapter.delegation_reason().is_none()
-        || adapter.interop_restriction().is_none() && (adapter.can_be_delegation_target() || !adapter.delegation_support().allowed(true).is_empty())
+    !adapter.delegation_support().supports_any(true) && adapter.harness() == "opencode" && adapter.delegation_reason().is_none()
+        || adapter.interop_restriction().is_none() && (adapter.can_be_delegation_target() || adapter.delegation_support().supports_any(true))
 }
 
 fn canonical_tool(name: &str) -> &str {
@@ -653,7 +653,7 @@ impl Application {
             if state.targets.get(id).is_some_and(|target| target.is_current(&adapter)) { continue; }
             let configured = self.config().load().ok().and_then(|mut config| config.harness.executables.remove(id));
             let cli_probed = adapter.harness() == "opencode" && adapter.delegation_reason().is_none()
-                && adapter.interop_restriction().is_none() && (adapter.can_be_delegation_target() || !adapter.delegation_support().allowed(true).is_empty());
+                && adapter.interop_restriction().is_none() && (adapter.can_be_delegation_target() || adapter.delegation_support().supports_any(true));
             if availability.status == AvailabilityStatus::Unknown && !cli_probed {
                 complete = false;
                 continue;

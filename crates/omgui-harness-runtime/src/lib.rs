@@ -95,12 +95,7 @@ impl DelegationSupport {
     }
 
     pub fn status(&self, level: AccessLevel) -> &LevelStatus {
-        let index = match level {
-            AccessLevel::ReadOnly => 0,
-            AccessLevel::Ask => 1,
-            AccessLevel::Edits => 2,
-            AccessLevel::Full => 3,
-        };
+        let index = AccessLevel::ALL.iter().position(|&candidate| candidate == level).expect("AccessLevel::ALL includes every grant");
         &self.0[index]
     }
 
@@ -108,12 +103,18 @@ impl DelegationSupport {
         AccessLevel::ALL.into_iter().zip(self.0)
     }
 
+    fn allowed_levels(&self, opt_in: bool) -> impl Iterator<Item = AccessLevel> {
+        AccessLevel::ALL.into_iter().zip(&self.0).filter_map(move |(level, status)| {
+            (matches!(status, LevelStatus::Verified) || opt_in && matches!(status, LevelStatus::Unverified { .. })).then_some(level)
+        })
+    }
+
+    pub fn supports_any(&self, opt_in: bool) -> bool {
+        self.allowed_levels(opt_in).next().is_some()
+    }
+
     pub fn allowed(&self, opt_in: bool) -> Vec<AccessLevel> {
-        AccessLevel::ALL.into_iter().filter(|&level| match self.status(level) {
-            LevelStatus::Verified => true,
-            LevelStatus::Unverified { .. } => opt_in,
-            LevelStatus::Unsupported { .. } => false,
-        }).collect()
+        self.allowed_levels(opt_in).collect()
     }
 
     pub fn effective(&self, level: AccessLevel) -> AccessLevel {
@@ -133,10 +134,8 @@ impl DelegationSupport {
     }
 
     pub fn reason(&self) -> Option<String> {
-        match self.0.first()? {
-            LevelStatus::Unsupported { reason } if self.0[1..].iter().all(|status| matches!(status, LevelStatus::Unsupported { .. })) => Some(reason.clone()),
-            _ => None,
-        }
+        let LevelStatus::Unsupported { reason } = &self.0[0] else { return None };
+        (!self.supports_any(true)).then(|| reason.clone())
     }
 }
 
@@ -220,7 +219,7 @@ pub trait Adapter: Send + Sync {
 
     fn can_be_delegation_target(&self) -> bool {
         self.interop_restriction().is_none()
-            && (!self.delegation_access().is_empty() || !self.delegation_support().allowed(true).is_empty())
+            && (!self.delegation_access().is_empty() || self.delegation_support().supports_any(true))
     }
 
     fn launch_review(&self, _cwd: &Path) -> Result<Vec<LaunchReviewFile>> { Ok(Vec::new()) }

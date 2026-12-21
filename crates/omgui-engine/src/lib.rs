@@ -464,7 +464,7 @@ impl<M: Send + 'static> Adapter for EngineAdapter<M> {
 
     fn can_be_delegation_target(&self) -> bool {
         match self.delegation.locked().as_ref() {
-            Some((_, Some(support))) => self.interop_restriction().is_none() && !support.allowed(true).is_empty(),
+            Some((_, Some(support))) => self.interop_restriction().is_none() && support.supports_any(true),
             _ if self.probes_support() => true,
             None => self.dialect.qualify.is_some(),
             probe => self.interop_restriction().is_none() && !target_levels(probe).is_empty(),
