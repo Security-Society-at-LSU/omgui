@@ -93,19 +93,11 @@ impl Programs {
 #[test]
 fn desktop_reviews_are_scoped_to_one_held_invocation_and_recheck_the_directory() {
     let jam = Programs::new("ask");
-    let cwd = jam.cwd().join("current");
-    let first = jam.cwd().join("first");
-    let second = jam.cwd().join("second");
-    for dir in [&first, &second] { std::fs::create_dir(dir).unwrap(); }
-    std::os::unix::fs::symlink(&first, &cwd).unwrap();
-    jam.app.host.borrow_mut().cwd = cwd.clone();
+    let [cwd, first, second] = linked_workdirs(&jam.app, jam.cwd());
     let source = single("['/bin/sh', '-c', 'echo once >> receipt; echo proof']");
     jam.app.graph(&source);
     let snapshot = || jam.app.reviews();
-    let review = |read: &serde_json::Value, allow| jam.app.action(ROOT, "jamReview", json!({"action":actions::JamAction::Review {
-        run: read["run"].as_str().unwrap().into(), path: "gate".into(), allow,
-        token: read["programs"][0]["token"].as_str().unwrap().into(),
-    }}), true);
+    let review = |read: &Value, allow| jam.app.review(read, allow, true);
     let held = snapshot();
     assert_eq!(held["programs"][0]["cwd"], cwd.to_str().unwrap());
     assert_eq!(held["programs"][0]["command"], r#""/bin/sh" "-c" "echo once >> receipt; echo proof""#);
@@ -350,8 +342,7 @@ fn running_program_is_relaunched_from_the_saved_record() {
 
 fn install_bundle(cwd: &Path, name: &str, source: &str) -> PathBuf {
     let folder = cwd.join(".omp/jams").join(name);
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join(format!("{name}.jam")), source).unwrap();
+    file(folder.join(format!("{name}.jam")), source);
     omgui_exec::paths::canonicalize(folder).unwrap()
 }
 
@@ -447,10 +438,9 @@ fn graph_apply_does_not_approve_a_bundle_invocation_that_changed_after_review() 
 fn folder_jam_programs_run_their_scripts_and_sibling_graphs() {
     let jam = Programs::new("full");
     let cwd = jam.cwd();
-    let folder = cwd.join(".omp/jams/ci");
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("ci.jam"), "[[node]]\nid = 'check'\nrun = ['check.sh', 'first arg']\noutcomes = ['pass', 'fail']\n\
-        [[node]]\nid = 'step'\ngraph = 'step'\n[[edge]]\nfrom = 'check'\non = 'pass'\nto = 'step'\n").unwrap();
+    let source = source::program("check", "['check.sh', 'first arg']", &["pass", "fail"])
+        + &instance("step", "step") + &source::edge("check", "pass", "step");
+    let folder = install_bundle(cwd, "ci", &source);
     std::fs::write(folder.join("step.jam"), "[interface]\noutcomes = ['done']\n[[node]]\nid = 'inner'\nrun = ['inner.sh']\noutcomes = ['done']\n").unwrap();
     std::fs::write(folder.join("check.sh"), "printf '{\"outcome\":\"pass\",\"summary\":\"%s|%s|%s\"}\\n' \"$JAM_DIR\" \"$1\" \"$PWD\"\n").unwrap();
     std::fs::write(folder.join("inner.sh"), "#!/bin/sh\necho '{\"outcome\":\"done\",\"summary\":\"inner ran\"}'\n").unwrap();
@@ -459,7 +449,6 @@ fn folder_jam_programs_run_their_scripts_and_sibling_graphs() {
     jam.settle_programs();
     let run = jam.record();
     let summary = |path: &str| run.nodes.iter().find(|node| node.path == path).and_then(|node| node.summary.as_deref());
-    let folder = omgui_exec::paths::canonicalize(folder).unwrap();
     let cwd = omgui_exec::paths::canonicalize(cwd).unwrap();
     assert_eq!(summary("check").unwrap(), format!("{}|first arg|{}", folder.display(), cwd.display()));
     assert_eq!(summary("step/inner"), Some("inner ran"));
@@ -559,20 +548,12 @@ fn pressure_jam_programs_revalidate_permissions_and_share_the_recovery_budget() 
 fn task_budget_defers_programs_until_their_smaller_reservation_fits() {
     let jam = Programs::new("full");
     let app = &jam.app;
-    let source = r#"
-[[node]]
-id = 'seed'
-run = 'cat input'
-outcomes = ['pass']
-[[node]]
-id = 'gate'
-after = ['seed']
-run = 'echo "$JAM_NODE:$JAM_OUT_SEED_SUMMARY" >> ran'
-outcomes = ['pass', 'fail']
-"#;
+    let command = r#"echo "$JAM_NODE:$JAM_OUT_SEED_SUMMARY" >> ran"#;
+    let source = source::program("seed", "'cat input'", &["pass"])
+        + &single(&format!("'{command}'")) + "after = ['seed']\n";
     let summary = "a".repeat(2048);
     std::fs::write(jam.cwd().join("input"), &summary).unwrap();
-    jam.apply_graph(None, source, Some(&[]));
+    jam.apply_graph(None, &source, Some(&[]));
     jam.execute();
     let output = jam.cwd().join("ran");
     assert_eq!(app.admit(false), "retry");
@@ -580,7 +561,7 @@ outcomes = ['pass', 'fail']
     let deferred = jam.record();
     assert_eq!(deferred.nodes[1].waiting.as_deref(), Some("host capacity"));
     assert!(!output.exists());
-    let edited = source.replace(r#"echo "$JAM_NODE:$JAM_OUT_SEED_SUMMARY" >> ran"#, "touch replacement");
+    let edited = source.replace(command, "touch replacement");
     jam.apply_graph(Some(&deferred.id), &edited, Some(&[]));
     assert_eq!(queued_programs(app), 1);
     jam.execute();

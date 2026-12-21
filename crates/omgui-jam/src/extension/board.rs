@@ -48,12 +48,12 @@ pub(super) fn handle(app: &Runtime, root: &str, caller: &str, op: Op) -> Result<
     let err = |error: omgui_util_api::error::Error| error.to_string();
     Ok(match op {
         Op::Titles(args) => {
-            let board = boards.load(root).map_err(err)?;
-            let mapped = args.channel.as_deref().and_then(|channel| mapped_main(app, caller, channel));
-            titles(&board, &boards.presence(root), caller, mapped.or(args.channel.as_deref()), args.since)
+            let board = app.board(root)?;
+            let channel = args.channel.as_deref().map(|channel| mapped_main(app, caller, channel));
+            titles(&board, &boards.presence(root), caller, channel, args.since)
         }
         Op::Read(args) => {
-            let board = boards.load(root).map_err(err)?;
+            let board = app.board(root)?;
             let threads = board.read(caller, &args.ids);
             if threads.is_empty() { return Ok("No visible threads found.".into()); }
             let mut text = String::new();
@@ -71,8 +71,7 @@ pub(super) fn handle(app: &Runtime, root: &str, caller: &str, op: Op) -> Result<
             text
         }
         Op::Post(args) => {
-            let mapped = mapped_main(app, caller, args.channel.as_deref().unwrap_or(MAIN));
-            let channel = mapped.or(args.channel.as_deref()).unwrap_or(MAIN);
+            let channel = mapped_main(app, caller, args.channel.as_deref().unwrap_or(MAIN));
             let id = boards.post(root, caller, Some(channel), &args.title, &args.content).map_err(err)?;
             format!("Posted {id} in {channel}.")
         }
@@ -89,7 +88,7 @@ pub(super) fn handle(app: &Runtime, root: &str, caller: &str, op: Op) -> Result<
             "Updated your status.".into()
         }
         Op::Channel(args) => {
-            let board = boards.load(root).map_err(err)?;
+            let board = app.board(root)?;
             let members = args.members.iter().map(|name| {
                 name.strip_prefix('@').and_then(|label| board.by_label(label)).map(|member| member.id.clone())
                     .ok_or_else(|| format!("Unknown member label {name:?}. Use @labels from board_titles."))
@@ -98,7 +97,7 @@ pub(super) fn handle(app: &Runtime, root: &str, caller: &str, op: Op) -> Result<
             format!("Channel {} is ready.", args.name)
         }
         Op::Graph(args) => {
-            let board = boards.load(root).map_err(err)?;
+            let board = app.board(root)?;
             graph_text(app, root, &board, args.run.as_deref())?
         }
         Op::Done(_) | Op::GraphWrite(_) | Op::Incident(_) => unreachable!("the runner handles jam_done, jam_graph_write, and jam_incident"),
@@ -156,8 +155,8 @@ fn graph_text(app: &Runtime, root: &str, board: &Board, id: Option<&str>) -> Res
     Ok(text)
 }
 
-fn mapped_main<'a>(app: &'a Runtime<'_>, caller: &str, channel: &str) -> Option<&'a str> {
-    (channel == MAIN).then(|| runner::main_of(app, caller)).flatten()
+fn mapped_main<'a>(app: &'a Runtime<'_>, caller: &str, channel: &'a str) -> &'a str {
+    if channel == MAIN { runner::main_of(app, caller).unwrap_or(channel) } else { channel }
 }
 
 fn titles(board: &Board, presence: &HashMap<String, AutoState>, caller: &str, channel: Option<&str>, since: Option<i64>) -> String {
@@ -182,7 +181,7 @@ fn titles(board: &Board, presence: &HashMap<String, AutoState>, caller: &str, ch
 }
 
 pub(super) fn join(app: &mut Runtime, root: &str, caller: &str) -> Result<(), String> {
-    let board = app.services.boards.load(root).map_err(|error| error.to_string())?;
+    let board = app.board(root)?;
     if board.member(caller).is_some() {
         super::remember(app, root, caller);
         return Ok(());

@@ -24,10 +24,9 @@ struct ResultData {
     source: Option<String>,
 }
 
-pub(super) fn handle(app: &mut Runtime, session: &str, request: serde_json::Value) -> omgui_ext_api::RpcResult {
+pub(super) fn handle(app: &mut Runtime, root: &str, request: serde_json::Value) -> omgui_ext_api::RpcResult {
     let request = serde_json::from_value(request).map_err(|e| e.to_string())?;
-    let root = app.ancestors(session)?.pop().ok_or("No session.")?;
-    let effective = runner::settings_for_root(app, &root)?;
+    let effective = runner::settings_for_root(app, root)?;
     let cwd = effective.cwd.as_deref().ok_or("The jam's root session has no working directory.")?;
     let dir = project_dir(cwd, &effective.jam.project_dir)?;
     let mut names = list(&dir).map_err(|error| at(&dir, error))?;
@@ -49,9 +48,9 @@ pub(super) fn handle(app: &mut Runtime, session: &str, request: serde_json::Valu
             let entry = find(&dir, &name)?;
             if read(&entry)? != source { return Err(changed()); }
             {
-                super::open(app, &root)?;
-                let effective = runner::settings_for_root(app, &root)?;
-                runner::start_library_config(app, &root, &name, &entry, &source, effective, |effective| {
+                super::open(app, root)?;
+                let effective = runner::settings_for_root(app, root)?;
+                runner::start_library_config(app, root, &name, &entry, &source, effective, |effective| {
                     let cwd = effective.cwd.as_deref().ok_or_else(changed)?;
                     let current = find(&project_dir(cwd, &effective.jam.project_dir)?, &name)?;
                     if current != entry || read(&current)? != source { return Err(changed()); }

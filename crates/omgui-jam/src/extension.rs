@@ -120,7 +120,7 @@ fn handle(app: &mut Runtime, caller: &str, op: Op) -> Result<String, String> {
         }),
         op => board::handle(app, &root, caller, op),
     };
-    let snapshot = app.services.boards.load(&root).map_err(|error| error.to_string())?;
+    let snapshot = app.board(&root)?;
     let text = match &mut result { Ok(text) | Err(text) => text };
     let _ = write!(text, "\n\n{} unread", unread_count(&snapshot, caller));
     result
@@ -418,7 +418,7 @@ fn process(app: &mut Runtime, call: ExtensionCall) -> RpcResult {
             "delegate" => return Ok(json!(first_prompt(app, &session))),
             "admit" => return runtime::admit(app, data),
             "answer" => return incidents::answer_card(app, &session, data),
-            "sendFailed" => runner::send_failed(app, &session),
+            "sendFailed" => runner::launch_settled(app, &session, false),
             "worker" => return runner::worker_started(app, data),
             "process" => exec::event(app, data),
             _ => return Err("unknown host event".into()),

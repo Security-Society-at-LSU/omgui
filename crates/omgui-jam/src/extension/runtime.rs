@@ -41,6 +41,9 @@ impl Runtime<'_> {
     pub fn ancestors(&self, session: &str) -> Result<Vec<String>, String> {
         serde_json::from_value(self.call(HostCall::Ancestors { session: session.into() })?).map_err(|e| e.to_string())
     }
+    pub fn board(&self, root: &str) -> Result<std::sync::Arc<crate::board::Board>, String> {
+        self.services.boards.load(root).map_err(|error| error.to_string())
+    }
     pub fn context(&self, session: &str) -> RpcResult { self.call(HostCall::Context { session: session.into() }) }
     pub fn unique(&self) -> Result<String, String> {
         serde_json::from_value(self.call(HostCall::Unique {})?).map_err(|e| e.to_string())
@@ -75,7 +78,7 @@ impl Runtime<'_> {
         }
     }
     pub fn queue(&mut self, key: &Key, path: String, program: bool) {
-        let request = json!([key,path]).to_string();
+        let request = serde_json::to_string(&(key, &path)).expect("jam launch identifiers are strings");
         if self.report("Queue Jam launch", self.call(HostCall::Admit { session: key.0.clone(), request: request.clone(), program })).is_some() {
             self.state.admission.0.insert(request, (key.clone(), path));
         }

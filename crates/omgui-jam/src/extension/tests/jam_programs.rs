@@ -1,22 +1,17 @@
 use super::*;
 use crate::run::{FaultKind, NodeState, RunStatus};
 
-fn review(app: &Fixture, read: &Value, allow: bool, gesture: bool) -> RpcResult {
-    let action = json!({"kind":"review", "run":read["run"], "path":"gate", "allow":allow, "token":read["programs"][0]["token"]});
-    app.action("lead", "jamReview", json!({"action":action}), gesture)
-}
-
 #[test]
 fn deny_does_not_run_and_approval_is_bound_to_one_invocation() {
     let (_dir, app) = Fixture::opened();
     app.graph(&single("['missing-test-executable']"));
     assert_eq!(app.latest().nodes[0].state, NodeState::Held);
     let read = app.reviews();
-    assert!(review(&app, &read, true, false).is_err());
-    review(&app, &read, false, true).unwrap();
+    assert!(app.review(&read, true, false).is_err());
+    app.review(&read, false, true).unwrap();
     assert_eq!(app.latest().nodes[0].outcome.as_deref(),Some("denied"));
     app.graph(&single("['changed-test-executable']"));
-    assert!(review(&app, &read, true, true).is_err());
+    assert!(app.review(&read, true, true).is_err());
     assert!(app.host.borrow().invocations.is_empty());
 }
 
@@ -24,23 +19,18 @@ fn deny_does_not_run_and_approval_is_bound_to_one_invocation() {
 #[test]
 fn approval_rechecks_cwd_and_exact_argument_boundaries_before_host_execution() {
     let (dir, app) = Fixture::temporary();
-    let cwd = dir.path().join("current");
-    let first = dir.path().join("first");
-    let second = dir.path().join("second");
-    for path in [&first, &second] { std::fs::create_dir(path).unwrap(); }
-    std::os::unix::fs::symlink(&first,&cwd).unwrap();
-    app.host.borrow_mut().cwd = cwd.clone();
+    let [cwd, _, second] = linked_workdirs(&app, dir.path());
     app.open();
     app.graph(&single("['/bin/sh','-c','true','; touch escaped']"));
     let old = app.reviews();
     std::fs::remove_file(&cwd).unwrap();
     std::os::unix::fs::symlink(&second,&cwd).unwrap();
-    assert!(review(&app,&old,true,true).is_err());
+    assert!(app.review(&old,true,true).is_err());
     let current = app.reviews();
     assert_ne!(old["programs"][0]["token"],current["programs"][0]["token"]);
-    assert!(review(&app,&old,false,true).is_err());
-    review(&app,&current,true,true).unwrap();
-    assert!(review(&app,&current,true,true).is_err());
+    assert!(app.review(&old,false,true).is_err());
+    app.review(&current,true,true).unwrap();
+    assert!(app.review(&current,true,true).is_err());
     assert_eq!(app.admit(false),"retry");
     assert!(app.host.borrow().invocations.is_empty());
     assert_eq!(app.admit(true),"launched");
@@ -49,7 +39,7 @@ fn approval_rechecks_cwd_and_exact_argument_boundaries_before_host_execution() {
     assert_eq!(app.reviews()["programs"][0]["outcome"],"pass");
     app.graph(&single("['/bin/sh','-c','true ; touch escaped']"));
     assert_eq!(app.latest().nodes[0].state,NodeState::Held);
-    assert!(review(&app,&current,true,true).is_err());
+    assert!(app.review(&current,true,true).is_err());
 }
 
 #[test]
@@ -62,7 +52,7 @@ fn pressure_revalidates_permissions_and_deferred_faults_raise_incidents() {
     assert_eq!(app.latest().nodes[0].waiting.as_deref(), Some("host capacity"));
     app.admit(true);
     assert_eq!(app.latest().nodes[0].state,NodeState::Held);
-    review(&app,&app.reviews(),true,true).unwrap();
+    app.review(&app.reviews(),true,true).unwrap();
     app.admit(true);
     let run = app.latest();
     assert_eq!(run.incidents[0].kind,FaultKind::ProgramDidNotStart);

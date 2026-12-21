@@ -196,35 +196,32 @@ struct DeclaredNode {
 
 impl Serialize for DeclaredNode {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let mut fields = serializer.serialize_map(None)?;
-        match &self.kind {
-            KindRecord::Agent { agent, harness, prompt } => {
-                fields.serialize_entry("kind", "agent")?;
-                fields.serialize_entry("agent", agent)?;
-                fields.serialize_entry("harness", harness)?;
-                fields.serialize_entry("prompt", prompt)?;
-            }
-            KindRecord::Program { argv, shell } => {
-                fields.serialize_entry("kind", "program")?;
-                fields.serialize_entry("argv", argv)?;
-                fields.serialize_entry("shell", shell)?;
-            }
-            KindRecord::Graph { graph } => {
-                fields.serialize_entry("kind", "graph")?;
-                fields.serialize_entry("graph", graph)?;
-            }
+        #[derive(Serialize)]
+        struct Definition<'a, T> {
+            kind: &'static str,
+            #[serde(flatten)]
+            fields: &'a T,
+            description: &'a Option<String>,
         }
-        fields.serialize_entry("description", &self.description)?;
-        fields.end()
+        let description = &self.description;
+        match &self.kind {
+            KindRecord::Agent(fields) => Definition { kind: "agent", fields, description }.serialize(serializer),
+            KindRecord::Program(fields) => Definition { kind: "program", fields, description }.serialize(serializer),
+            KindRecord::Graph(fields) => Definition { kind: "graph", fields, description }.serialize(serializer),
+        }
     }
 }
 
 #[derive(Deserialize)]
 enum KindRecord {
-    Agent { agent: Option<String>, harness: Option<String>, prompt: String },
-    Program { argv: Option<Vec<String>>, shell: Option<String> },
-    Graph { graph: String },
+    Agent(AgentStartRecord<Option<String>>),
+    Program(ProgramExecRecord),
+    Graph(GraphTarget),
+}
+
+#[derive(Deserialize, Serialize)]
+struct GraphTarget {
+    graph: String,
 }
 
 #[derive(Deserialize)]
@@ -264,9 +261,9 @@ struct AgentRecord {
 }
 
 #[derive(Deserialize, Serialize)]
-struct AgentStartRecord {
+struct AgentStartRecord<H = String> {
     agent: Option<String>,
-    harness: String,
+    harness: H,
     prompt: String,
 }
 
@@ -628,7 +625,7 @@ impl GraphProjection<'_> {
             self.edges.extend(after.chain(each).map(|(from, label)| EdgeSnapshot {
                 from: qualify(scope, from), to: id.clone(), label: label.into(), max_visits: None,
             }));
-            if let KindRecord::Graph { graph } = &node.kind {
+            if let KindRecord::Graph(GraphTarget { graph }) = &node.kind {
                 let mut opened = false;
                 for row in &rows {
                     if let Some(actual) = self.opened.remove(row.path.as_str()) {
@@ -671,7 +668,7 @@ impl GraphProjection<'_> {
                     if let Some(text) = row.session.as_deref().and_then(|id| self.board.member(id)?.status.as_deref()) {
                         return text.to_owned();
                     }
-                    if matches!(definition, Some(KindRecord::Graph { .. }))
+                    if matches!(definition, Some(KindRecord::Graph(_)))
                         && let Some(children) = self.rows.get(row.path.as_str())
                     {
                         let (done, total) = children.values().flatten().fold((0, 0), |(done, total), row|

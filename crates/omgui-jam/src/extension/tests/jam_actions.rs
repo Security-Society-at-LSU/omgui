@@ -66,19 +66,11 @@ fn human_board_actions_follow_archived_lineage_and_check_visibility() {
 #[test]
 fn human_run_actions_restore_and_scope_controls_and_rerun_through_current_safety() {
     let dir = tempfile::tempdir().unwrap();
-    let folder = dir.path().join("checks");
-    fs::create_dir(&folder).unwrap();
-    let path = folder.join("checks.jam");
-    let source = r#"
-args = { target = 'required' }
-[[node]]
-id = 'saved'
-run = ['unreviewed-jam-command', '{{args.target}}']
-outcomes = ['pass']
-"#;
-    fs::write(&path, source).unwrap();
+    let source = format!("args = {{ target = 'required' }}\n{}",
+        source::program("saved", "['unreviewed-jam-command', '{{args.target}}']", &["pass"]));
+    let path = file(dir.path().join("checks/checks.jam"), &source);
     let args = BTreeMap::from([("target".into(), "saved argument".into())]);
-    let loaded = load_source_at(source, &path, &Roots::default(), args.clone()).unwrap();
+    let loaded = load_source_at(&source, &path, &Roots::default(), args.clone()).unwrap();
     let mut original = Run::new("original", loaded, 1);
     original.control(Control::Pause, USER);
     original.start();

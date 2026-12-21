@@ -86,7 +86,7 @@ pub fn done(app: &mut Runtime, caller: &str, args: DoneArgs) -> Result<String, S
 }
 
 pub fn start_config(app: &mut Runtime, root: &str, name: &str, args: BTreeMap<String, String>, replace: bool) -> Result<(), String> {
-    let board = app.services.boards.load(root).map_err(|e| e.to_string())?;
+    let board = app.board(root)?;
     let previous = board.live_run();
     if let Some(entry) = previous.filter(|_| !replace) { return Err(live_error(entry)); }
     let effective = effective_settings(app, root, &board)?;
@@ -101,7 +101,7 @@ pub(super) fn start_library_config(
     app: &mut Runtime, root: &str, name: &str, path: &Path, reviewed: &str,
     effective: Effective, verify_current: impl FnOnce(&Effective) -> Result<(), String>,
 ) -> Result<(), String> {
-    let board = app.services.boards.load(root).map_err(|e| e.to_string())?;
+    let board = app.board(root)?;
     if let Some(entry) = board.live_run() { return Err(live_error(entry)); }
     let (roots, agents) = graph_roots(app, &effective)?;
     let loaded = graph::load_source_at(reviewed, path, &roots, BTreeMap::new()).map_err(load_errors)?;
@@ -124,14 +124,13 @@ fn install_config(
 
 pub(super) fn settings_for_root(app: &Runtime, root: &str) -> Result<Effective, String> {
     if !app.services.boards.exists(root) { return effective(app, root, &Default::default()); }
-    let board = app.services.boards.load(root).map_err(|e| e.to_string())?;
+    let board = app.board(root)?;
     effective_settings(app, root, &board)
 }
 
 pub(super) fn preview(app: &Runtime, root: &str, name: &str) -> Result<(Loaded, PathBuf), String> {
-    let board = app.services.boards.load(root).map_err(|e| e.to_string())?;
-    let effective = effective_settings(app, root, &board)?;
-    let (roots, _) = graph_roots(app, &effective)?;
+    let board = app.board(root)?;
+    let roots = library_graph_roots(app, &effective_settings(app, root, &board)?)?;
     let file = graph::find(name, &roots).ok_or_else(|| format!("No saved jam named {name:?}."))?;
     let source = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let args = graph::parse(&file, &source).map(|graph| graph.args.into_keys().map(|arg| (arg, String::new())).collect()).unwrap_or_default();
@@ -146,15 +145,15 @@ pub(super) fn save_config(app: &Runtime, root: &str, name: &str, graph: &Graph, 
 }
 
 pub(super) fn import_config(app: &Runtime, root: &str, zip: &Path) -> Result<String, String> {
-    let board = app.services.boards.load(root).map_err(|e| e.to_string())?;
+    let board = app.board(root)?;
     let dir = effective_settings(app, root, &board)?.project_graph_dir()?.ok_or("The jam's root session has no working directory.")?;
     crate::folder::import_zip(zip, &dir)
 }
 
 pub(super) fn validate_graph(app: &Runtime, root: &str, run: &Run, source: &str) -> Vec<LoadError> {
-    let roots = app.services.boards.load(root).map_err(|e| e.to_string())
+    let roots = app.board(root)
         .and_then(|board| effective_settings(app, root, &board))
-        .and_then(|effective| graph_roots(app, &effective).map(|(roots, _)| roots));
+        .and_then(|effective| library_graph_roots(app, &effective));
     let roots = match roots {
         Ok(roots) => roots,
         Err(message) => return vec![LoadError { file: PathBuf::from("session graph"), line: 0, message, node: None, edge: None }],
@@ -225,7 +224,7 @@ pub(super) fn write_graph(app: &mut Runtime, root: &str, run: Option<&str>, sour
 }
 
 fn apply_graph_inner(app: &mut Runtime, root: &str, id: Option<&str>, source: &str, paused: bool, author: &str, reviewed: Option<&[String]>) -> Result<(String, String), String> {
-    let board = app.services.boards.load(root).map_err(|e| e.to_string())?;
+    let board = app.board(root)?;
     let by = board.label(author);
     let live_entry = board.live_run();
     if id.is_none() && let Some(entry) = live_entry { return Err(live_error(entry)); }
@@ -236,26 +235,26 @@ fn apply_graph_inner(app: &mut Runtime, root: &str, id: Option<&str>, source: &s
     let mut key = (root.to_owned(), id.unwrap_or_default().to_owned());
     let current = id.map(|_| current_run(app, &key)).transpose()?;
     let (roots, agents) = graph_roots(app, &effective)?;
-    let (mut run, actions, mut changes, approvals) = if let Some(current) = current {
-        let loaded = graph::load_source_at(source, &current.loaded.top().path, &roots, current.loaded.args.clone())
-            .map_err(load_errors)?;
-        let changes = node_changes(Some(current.loaded.top()), loaded.top());
-        let approvals = graph_approval_keys(app, root, author, Some(current.loaded.top()), loaded.top(), reviewed)?;
+    let old = current.as_ref().map(|run| run.loaded.top());
+    let loaded = match &current {
+        Some(run) => graph::load_source_at(source, &run.loaded.top().path, &roots, run.loaded.args.clone()),
+        None => graph::load_source(source, &roots, BTreeMap::new()),
+    }.map_err(load_errors)?;
+    let approvals = graph_approval_keys(app, root, author, old, loaded.top(), reviewed)?;
+    let mut changes = node_changes(old, loaded.top());
+    let (mut run, actions) = if let Some(current) = current {
         let mut run = current.into_owned();
         run.set_clock(now_ms());
         let actions = run.reconfigure_by(loaded, by)?;
         if run.active() && let Some(entry) = live_entry.filter(|entry| entry.id != run.id) {
             return Err(live_error(entry));
         }
-        (run, actions, changes, approvals)
+        (run, actions)
     } else {
-        let loaded = graph::load_source(source, &roots, BTreeMap::new()).map_err(load_errors)?;
-        let approvals = graph_approval_keys(app, root, author, None, loaded.top(), reviewed)?;
         let mut run = prepare_run(app, loaded, effective)?;
         let actions = start_prepared(&mut run, paused, by);
-        let changes = node_changes(None, run.loaded.top());
         key.1.clone_from(&run.id);
-        (run, actions, changes, approvals)
+        (run, actions)
     };
     let agents = agents.resolve(app, &mut run);
     for command in approvals {
@@ -437,7 +436,7 @@ pub(super) fn edit(app: &mut Runtime, key: &Key, edit: Edit, by: &str, after_sav
     let (root, id) = key;
     let control = matches!(edit, Edit::Control(_));
     if control {
-        let board = app.services.boards.load(root).map_err(|error| error.to_string())?;
+        let board = app.board(root)?;
         run_entry(&board, id)?;
     }
     let active = app.state.runs.active.get_mut(key).ok_or_else(|| format!("Jam run {id:?} is no longer live."))?;
@@ -471,7 +470,7 @@ pub(super) fn edit(app: &mut Runtime, key: &Key, edit: Edit, by: &str, after_sav
 }
 
 pub(super) fn user_rerun(app: &mut Runtime, root: &str, id: &str) -> Result<(), String> {
-    let board = app.services.boards.load(root).map_err(|error| error.to_string())?;
+    let board = app.board(root)?;
     let entry = run_entry(&board, id)?;
     let run = app.services.run_store.load(root, &entry.id).map_err(|error| error.to_string())?;
     if run.active() || self::run(app, &(root.into(), id.into())).is_some_and(Run::active) {
@@ -479,7 +478,7 @@ pub(super) fn user_rerun(app: &mut Runtime, root: &str, id: &str) -> Result<(), 
     }
     let graph = run.loaded.graphs.get(&run.loaded.root).ok_or("The saved run has no root graph.")?;
     let source = graph::to_toml(graph);
-    let board = app.services.boards.load(root).map_err(|e| e.to_string())?;
+    let board = app.board(root)?;
     if let Some(entry) = board.live_run() { return Err(live_error(entry)); }
     let effective = effective_settings(app, root, &board)?;
     let (roots, agents) = graph_roots(app, &effective)?;
@@ -509,11 +508,7 @@ pub(super) fn ended(app: &mut Runtime, id: &str, closed: bool) {
 }
 
 pub(super) fn launch_settled(app: &mut Runtime, id: &str, started: bool) {
-    if started { drive(app) } else { send_failed(app, id) }
-}
-
-pub fn send_failed(app: &mut Runtime, id: &str) {
-    if !has_queued_ask(app, id) {
+    if !started && !has_queued_ask(app, id) {
         node_event(app, id, false, |run, path| run.fault(path, FaultKind::LaunchFailed, "Could not launch the worker session or send its prompt"));
     }
     drive(app);
@@ -823,7 +818,7 @@ fn refuse(app: &mut Runtime, key: &Key, path: &str, reason: &str) -> Attempt {
 }
 
 pub(super) fn policy(app: &Runtime, root: &str) -> Result<(), String> {
-    let board = app.services.boards.load(root).map_err(|e| e.to_string())?;
+    let board = app.board(root)?;
     let access = match board.permissions.as_deref() {
         None | Some("ask") => "ask", Some("tools") => "edits", Some("full") => "full",
         _ => return Err("unknown_board_permissions".into()),

@@ -41,15 +41,12 @@ struct Live {
 impl Live {
     fn snapshot(&self, root: &str) -> Result<(u64, Arc<Board>)> {
         let mut view = self.view.locked();
-        self.writer.with_dom(|dom| {
-            let revision = dom.seq();
-            if let Some((_, board)) = view.as_ref().filter(|(seq, _)| *seq == revision) {
-                return Ok((revision, Arc::clone(board)));
-            }
-            let board = Arc::new(Board::project(dom, board_root(dom, root)?)?);
-            *view = Some((revision, Arc::clone(&board)));
-            Ok((revision, board))
-        })
+        if let Some(snapshot) = view.as_ref().filter(|(seq, _)| self.writer.seq() == *seq) { return Ok(snapshot.clone()); }
+        let snapshot = self.writer.with_dom(|dom| {
+            Board::project(dom, board_root(dom, root)?).map(|board| (dom.seq(), Arc::new(board)))
+        })?;
+        *view = Some(snapshot.clone());
+        Ok(snapshot)
     }
 }
 
@@ -225,7 +222,7 @@ impl Boards {
             if let Some(title) = title {
                 if node.kind == K::Reply { return fail(Errc::InvalidArgument, "Edit the reply content without supplying a title."); }
                 check_title(title)?;
-                set_changed(&mut drafts, node, attr::TITLE, title);
+                drafts.extend(changed(node, attr::TITLE, Some(title)));
             }
             if let Some(content) = content {
                 check_content(content)?;
@@ -305,10 +302,8 @@ impl Boards {
     pub fn set_member_node(&self, root: &str, member: &str, run: &str, path: &str) -> Result<()> {
         self.change(root, |dom, board| {
             let node = require_member(dom, board, member)?;
-            let mut drafts = Vec::new();
-            set_changed(&mut drafts, node, attr::RUN, run);
-            set_changed(&mut drafts, node, attr::NODE, path);
-            Ok(Change::batch(drafts, || Event::Status { root: root.into(), member: member.into() }))
+            Ok(Change::fields(node, [(attr::RUN, Some(run)), (attr::NODE, Some(path))],
+                || Event::Status { root: root.into(), member: member.into() }))
         })
     }
 
@@ -325,13 +320,8 @@ impl Boards {
         self.change(root, |dom, board| {
             let node = require_member(dom, board, member)?;
             if multiline(text) { return fail(Errc::InvalidArgument, "Keep your status on one line."); }
-            let draft = if text.is_empty() {
-                if node.attr(attr::STATUS).is_none() { return Ok(Change::unchanged(())); }
-                Draft::clear(node.id, attr::STATUS)
-            } else {
-                if node.str_attr(attr::STATUS) == Some(text) { return Ok(Change::unchanged(())); }
-                Draft::set(node.id, attr::STATUS, text)
-            };
+            let status = (!text.is_empty()).then_some(text);
+            let Some(draft) = changed(node, attr::STATUS, status) else { return Ok(Change::unchanged(())) };
             Ok(Change::batch(vec![draft, Draft::set(node.id, attr::CREATED, now_ms())],
                 || Event::Status { root: root.into(), member: member.into() }))
         })
@@ -362,13 +352,13 @@ impl Boards {
             let node = require_member(dom, board, member)?;
             let read = strings(node, attr::READ);
             let mut seen: HashSet<&str> = read.clone().collect();
-            let mut new = Vec::new();
-            for id in ids {
-                if !seen.contains(id.as_str()) && item(dom, id).is_some_and(|(_, post)| visible(post_channel(dom, post), member)) {
-                    seen.insert(id);
-                    new.push(Value::from(id.as_str()));
-                }
-            }
+            let new: Vec<_> = ids.iter().filter_map(|id| {
+                if seen.contains(id.as_str()) { return None; }
+                let (_, post) = item(dom, id)?;
+                if !visible(post_channel(dom, post), member) { return None; }
+                seen.insert(id.as_str());
+                Some(Value::from(id.as_str()))
+            }).collect();
             if new.is_empty() { return Ok(Change::unchanged(())); }
             let read = Value::List(read.filter(|id| item(dom, id).is_some()).map(Value::from).chain(new).collect());
             Ok(Change::one((), Draft::set(node.id, attr::READ, read), Event::Status { root: root.into(), member: member.into() }))
@@ -379,10 +369,7 @@ impl Boards {
         self.change(root, |dom, board| {
             let event = || Event::Run { root: root.into(), run: run.into() };
             if let Some(node) = find(dom, board, K::Run, attr::ID, run) {
-                let mut drafts = Vec::new();
-                set_changed(&mut drafts, node, attr::NAME, graph);
-                set_changed(&mut drafts, node, attr::STATUS, status);
-                Ok(Change::batch(drafts, event))
+                Ok(Change::fields(node, [(attr::NAME, Some(graph)), (attr::STATUS, Some(status))], event))
             } else {
                 let draft = Draft::insert(board, K::Run, [(attr::ID, Value::from(run)), (attr::NAME, graph.into()),
                     (attr::STATUS, status.into()), (attr::CREATED, now_ms().into())], "");
@@ -415,12 +402,8 @@ impl Boards {
         self.change(root, |dom, board| {
             let node = find(dom, board, K::Run, attr::ID, run)
                 .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("Jam run {run} wasn't found.")))?;
-            let mut drafts = Vec::new();
-            for name in [attr::RECORD, attr::LAYOUT] {
-                if node.attr(name).is_some() { drafts.push(Draft::clear(node.id, name)); }
-            }
-            set_changed(&mut drafts, node, attr::STATUS, status);
-            Ok(Change::batch(drafts, || Event::Run { root: root.into(), run: run.into() }))
+            Ok(Change::fields(node, [(attr::RECORD, None), (attr::LAYOUT, None), (attr::STATUS, Some(status))],
+                || Event::Run { root: root.into(), run: run.into() }))
         })
     }
 
@@ -445,10 +428,8 @@ impl Boards {
         crate::settings::validate_jam_overrides(settings)?;
         let json = if crate::settings::jam_overrides_empty(settings) { None } else { Some(serde_json::to_string(settings)?) };
         self.change(root, |dom, board| {
-            if dom.get(board).expect("board root").str_attr(attr::JAM_SETTINGS) == json.as_deref() { return Ok(Change::unchanged(())); }
-            let draft = match json.as_deref() {
-                Some(json) => Draft::set(board, attr::JAM_SETTINGS, json),
-                None => Draft::clear(board, attr::JAM_SETTINGS),
+            let Some(draft) = changed(dom.get(board).expect("board root"), attr::JAM_SETTINGS, json.as_deref()) else {
+                return Ok(Change::unchanged(()));
             };
             Ok(Change::one((), draft, Event::Settings { root: root.into() }))
         })
@@ -461,28 +442,21 @@ impl Boards {
         Arc::new(Live { writer, order: Mutex::default(), view: Mutex::default() })
     }
 
-    fn change<T>(&self, root: &str, prepare: impl Fn(&Dom, NodeId) -> Result<Change<T>>) -> Result<T> {
+    fn change<T>(&self, root: &str, prepare: impl FnOnce(&Dom, NodeId) -> Result<Change<T>>) -> Result<T> {
         let live = self.attach(root, None)?.0;
-        loop {
-            let (seq, Change { value, write }) = live.writer.with_dom(|dom| -> Result<_> {
-                Ok((dom.seq(), prepare(dom, board_root(dom, root)?.id)?))
-            })?;
-            let Some((drafts, event)) = write else { return Ok(value) };
-            let _order = live.order.locked();
-            let result = match drafts {
-                Drafts::One(draft) => live.writer.commit_if_revision(seq, draft).map(drop),
-                Drafts::Batch(drafts) => live.writer.commit_batch_if_revision(seq, drafts),
-            };
-            match result {
-                Ok(()) => {
-                    *live.view.locked() = None;
-                    self.publish(event);
-                    return Ok(value);
-                }
-                Err(error) if error.code == Errc::Conflict && live.writer.seq() != seq => continue,
-                Err(error) => return Err(error),
+        let _order = live.order.locked();
+        let (seq, Change { value, write }) = live.writer.with_dom(|dom| -> Result<_> {
+            Ok((dom.seq(), prepare(dom, board_root(dom, root)?.id)?))
+        })?;
+        if let Some((drafts, event)) = write {
+            match drafts {
+                Drafts::One(draft) => live.writer.commit_if_revision(seq, draft).map(drop)?,
+                Drafts::Batch(drafts) => live.writer.commit_batch_if_revision(seq, drafts)?,
             }
+            *live.view.locked() = None;
+            self.publish(event);
         }
+        Ok(value)
     }
 
     fn publish(&self, event: Event) {
@@ -500,6 +474,10 @@ impl<T> Change<T> {
 }
 
 impl Change<()> {
+    fn fields<const N: usize>(node: &Node, fields: [(&str, Option<&str>); N], event: impl FnOnce() -> Event) -> Self {
+        Self::batch(fields.into_iter().filter_map(|(name, value)| changed(node, name, value)).collect(), event)
+    }
+
     fn batch(mut drafts: Vec<Draft>, event: impl FnOnce() -> Event) -> Self {
         match drafts.len() {
             0 => Self::unchanged(()),
@@ -556,8 +534,12 @@ fn new_member(board: NodeId, member: &str, label: &str, now: i64) -> Draft {
     Draft::insert(board, K::Member, [(attr::SESSION, Value::from(member)), (attr::NAME, label.into()), (attr::CREATED, now.into())], "")
 }
 
-fn set_changed(drafts: &mut Vec<Draft>, node: &Node, name: &str, value: &str) {
-    if node.str_attr(name) != Some(value) { drafts.push(Draft::set(node.id, name, value)); }
+fn changed(node: &Node, name: &str, value: Option<&str>) -> Option<Draft> {
+    match value {
+        Some(text) if node.str_attr(name) != Some(text) => Some(Draft::set(node.id, name, text)),
+        None if node.attr(name).is_some() => Some(Draft::clear(node.id, name)),
+        _ => None,
+    }
 }
 
 fn list(names: &[String]) -> Value { Value::List(names.iter().map(|name| Value::from(name.as_str())).collect()) }

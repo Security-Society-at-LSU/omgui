@@ -100,29 +100,31 @@ fn jam_snapshot_projects_the_local_human_board_and_archived_graphs() {
     assert_eq!(worker["state"], "working");
     assert!(worker["updated"].as_i64().unwrap() > 0);
 
-    let posts = expected["posts"].as_array().unwrap();
-    let [latest, first] = posts.as_slice() else { panic!("expected both board channels' posts") };
-    assert_eq!(first["id"], private);
-    assert_eq!(first["channel"], "#private");
-    assert_eq!(first["author"], "worker");
-    assert_eq!(first["body"], "Private body @user");
-    assert_eq!(first["unread"], false);
-    assert_eq!(first["mentioned"], true);
-    assert_eq!(first["mentionCount"], 0);
-    assert_eq!(first["replies"][0]["id"], private_reply);
-    assert_eq!(first["replies"][0]["body"], "Private reply");
-    assert_eq!(latest["id"], public);
-    assert_eq!(latest["title"], "Public post");
-    assert!(latest["created"].as_i64().unwrap() > 0);
-    assert_eq!(latest["unread"], true);
-    assert_eq!(latest["unreadCount"], 2);
-    assert_eq!(latest["mentionCount"], 1);
-    assert_eq!(latest["replies"][0]["id"], own_reply);
-    assert_eq!(latest["replies"][0]["author"], USER);
-    assert_eq!(latest["replies"][1]["id"], public_reply);
-    assert_eq!(latest["replies"][1]["author"], "worker");
-    assert!(latest["replies"][1]["created"].as_i64().unwrap() > 0);
-    assert_eq!(latest["replies"][2]["id"], followup);
+    let mut posts = expected["posts"].clone();
+    let check_created = |row: &mut Value| {
+        let created = row.as_object_mut().unwrap().remove("created").unwrap();
+        assert!(created.as_i64().unwrap() > 0);
+    };
+    for post in posts.as_array_mut().unwrap() {
+        check_created(post);
+        post["replies"].as_array_mut().unwrap().iter_mut().for_each(check_created);
+    }
+    assert_eq!(posts, json!([
+        {
+            "id": public, "channel": "#main", "title": "Public post", "author": "lead", "body": "Public body",
+            "unread": true, "mentioned": true, "unreadCount": 2, "mentionCount": 1,
+            "replies": [
+                {"id": own_reply, "author": USER, "body": "My reply"},
+                {"id": public_reply, "author": "worker", "body": "Public reply @user"},
+                {"id": followup, "author": "lead", "body": "Follow-up"}
+            ]
+        },
+        {
+            "id": private, "channel": "#private", "title": "Private post", "author": "worker", "body": "Private body @user",
+            "unread": false, "mentioned": true, "unreadCount": 0, "mentionCount": 0,
+            "replies": [{"id": private_reply, "author": "lead", "body": "Private reply"}]
+        }
+    ]));
 
     let [finished_summary, run] = expected["runs"].as_array().unwrap().as_slice() else { panic!("expected both saved runs") };
     assert_eq!(finished_summary, &json!({

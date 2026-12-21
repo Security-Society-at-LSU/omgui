@@ -34,17 +34,18 @@ pub(super) fn handle(app: &mut Runtime, action: &str, mut payload: Value, gestur
             let request = payload["request"].take();
             let root = app.ancestors(&session)?.pop().ok_or("No session.")?;
             let required = |name: &str| request[name].as_str().ok_or_else(|| format!("Missing {name}"));
+            let saved_run = || app.services.run_store.load(&root, required("run")?).map_err(|e| e.to_string());
             match request["kind"].as_str() {
                 Some("catalog") => runner::catalog(app, &root),
                 Some("preview") => Ok(json!(runner::preview(app, &root, required("name")?)?)),
                 Some("import") => Ok(json!(runner::import_config(app, &root, std::path::Path::new(required("zip")?))?)),
                 Some("saveRun") => {
-                    let run = app.services.run_store.load(&root, required("run")?).map_err(|e| e.to_string())?;
+                    let run = saved_run()?;
                     runner::save_config(app, &root, required("name")?, run.loaded.top(), request["global"] == true)?;
                     Ok(Value::Null)
                 }
                 Some("validate") => {
-                    let run = app.services.run_store.load(&root, required("run")?).map_err(|e| e.to_string())?;
+                    let run = saved_run()?;
                     let errors = runner::validate_graph(app, &root, &run, required("source")?);
                     Ok(Value::Array(errors.into_iter().map(|e| json!({"file":e.file,"line":e.line,"message":e.message,"node":e.node,"edge":e.edge})).collect()))
                 }
@@ -61,7 +62,7 @@ pub(super) fn handle(app: &mut Runtime, action: &str, mut payload: Value, gestur
                     app.close_sessions();
                     Ok(Value::Null)
                 }
-                _ => super::library::handle(app, &session, request),
+                _ => super::library::handle(app, &root, request),
             }
         }
         "open" => Ok(json!(super::open(app, &session)?)),
@@ -88,7 +89,7 @@ fn apply(runtime: &mut Runtime, session: &str, action: JamAction) -> Result<(), 
             return boards.reply(&root, USER, &post, &body).map(drop).map_err(error);
         }
         JamAction::Read { ids } => {
-            let board = boards.load(&root).map_err(error)?;
+            let board = runtime.board(&root)?;
             for id in &ids {
                 if !board.post(id).is_some_and(|post| board.can_see(USER, &post.channel)) {
                     return Err(format!("No visible jam post or reply with ID {id:?}."));
@@ -97,7 +98,7 @@ fn apply(runtime: &mut Runtime, session: &str, action: JamAction) -> Result<(), 
             return boards.mark_read(&root, USER, &ids).map_err(error);
         }
         JamAction::Channel { name, members } => {
-            let board = boards.load(&root).map_err(error)?;
+            let board = runtime.board(&root)?;
             if board.channels.iter().any(|channel| channel.name == name) {
                 return Err(format!("Channel name {name:?} is already in use."));
             }
@@ -107,7 +108,7 @@ fn apply(runtime: &mut Runtime, session: &str, action: JamAction) -> Result<(), 
             if node.is_empty() || node.len() > 16384 || !position.iter().all(|axis| axis.is_finite()) {
                 return Err("Invalid Jam node position.".into());
             }
-            if !boards.load(&root).map_err(error)?.runs.iter().any(|entry| entry.id == run) {
+            if !runtime.board(&root)?.runs.iter().any(|entry| entry.id == run) {
                 return Err("Jam run not found.".into());
             }
             let layout = run_store.layout(&root, &run).map_err(error)?;
@@ -118,7 +119,7 @@ fn apply(runtime: &mut Runtime, session: &str, action: JamAction) -> Result<(), 
             return run_store.save_layout(&root, &run, &layout).map_err(error);
         }
         JamAction::ResetLayout { run } => {
-            if !boards.load(&root).map_err(error)?.runs.iter().any(|entry| entry.id == run) {
+            if !runtime.board(&root)?.runs.iter().any(|entry| entry.id == run) {
                 return Err("Jam run not found.".into());
             }
             return run_store.save_layout(&root, &run, "{}").map_err(error);

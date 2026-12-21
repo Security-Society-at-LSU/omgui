@@ -1,5 +1,5 @@
 use super::*;
-use super::super::tests::Fixture;
+use super::super::tests::{Fixture, file};
 use crate::run::NodeState;
 use serde_json::{Value, json};
 
@@ -24,10 +24,7 @@ impl Project {
     fn cwd(&self) -> PathBuf { self.dir.path().join("project") }
 
     fn put(&self, relative: &str, source: &str) -> PathBuf {
-        let path = self.cwd().join("workflows").join(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, source).unwrap();
-        path
+        file(self.cwd().join("workflows").join(relative), source)
     }
 
     fn call(&self, request: Value) -> Result<Value, String> {
@@ -40,9 +37,7 @@ fn jam_library_opens_and_saves_an_exact_project_copy_without_a_board() {
     let project = Project::new();
     let source = GRAPH.replace('\n', "\r\n");
     let original = project.put("routes.toml", &source);
-    let global = project.dir.path().join("jams");
-    fs::create_dir_all(&global).unwrap();
-    fs::write(global.join("global.toml"), GRAPH).unwrap();
+    file(project.dir.path().join("jams/global.toml"), GRAPH);
 
     assert_eq!(project.call(json!({"kind": "list"})).unwrap(), json!({"names": ["routes"]}));
     assert!(project.call(json!({"kind": "open", "name": "global"})).is_err());
@@ -102,9 +97,7 @@ fn jam_library_copies_bundle_assets_and_validates_at_the_new_location() {
     assert!(!jams.join("copy/routes.jam").exists());
     assert_eq!(fs::read_to_string(&original).unwrap(), main);
 
-    let global = project.dir.path().join("jams");
-    fs::create_dir_all(&global).unwrap();
-    fs::write(global.join("fallback.toml"), child).unwrap();
+    file(project.dir.path().join("jams/fallback.toml"), child);
     let recursive = edited.replace("graph = 'child'", "graph = 'fallback'");
     let error = project.call(json!({"kind": "save", "from": "routes", "name": "fallback", "source": recursive})).unwrap_err();
     assert!(error.contains("recursive inclusion"), "{error}");

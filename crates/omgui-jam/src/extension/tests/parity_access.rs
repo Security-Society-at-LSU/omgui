@@ -14,9 +14,7 @@ impl Access {
     }
 
     fn project_file(&self, name: &str, text: &str) {
-        let file = name.split('/').fold(self.dir.path().join(".omp"), |path, part| path.join(part));
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(file, text).unwrap();
+        file(self.dir.path().join(".omp").join(name), text);
     }
 
     fn start(&self, name: &str) {
@@ -69,25 +67,11 @@ fn folder_jam_agents_come_from_its_agents_folder() {
     }));
 }
 
-const CHILD: &str = r#"
-[interface]
-outcomes = ['ok']
-[[node]]
-id = 'review'
-agent = 'test-folder-scope-reviewer'
-prompt = 'Review the nested graph.'
-outcomes = ['ok']
-"#;
-
-const PARENT: &str = r#"
-[[node]]
-id = 'nested'
-graph = 'component'
-"#;
-
 fn save_jams(test: &Access, parent: &str) {
     test.project_file("jams/pipeline/pipeline.jam", parent);
-    test.project_file("jams/component/component.jam", CHILD);
+    let child = format!("[interface]\noutcomes = ['ok']\n{}agent = 'test-folder-scope-reviewer'\n",
+        source::agent("review", "Review the nested graph.", &["ok"]));
+    test.project_file("jams/component/component.jam", &child);
 }
 
 fn bundle_agent(test: &Access, dir: &str, model: &str, effort: &str, body: &str) {
@@ -99,7 +83,8 @@ fn bundle_agent(test: &Access, dir: &str, model: &str, effort: &str, body: &str)
 #[test]
 fn nested_jam_launches_an_agent_defined_only_by_the_child() {
     let test = Access::new("ask");
-    save_jams(&test, PARENT);
+    let parent = instance("nested", "component");
+    save_jams(&test, &parent);
     bundle_agent(&test, "jams/component", "test/component", "high", "Component-only instructions.");
     test.start("pipeline");
     test.child("nested/review", None);
@@ -108,7 +93,7 @@ fn nested_jam_launches_an_agent_defined_only_by_the_child() {
     }));
 
     let run = test.app.latest();
-    let edited = format!("description = 'Revised pipeline'\n{PARENT}");
+    let edited = format!("description = 'Revised pipeline'\n{parent}");
     assert!(test.library("validate", &run.id, &edited).as_array().unwrap().is_empty());
     test.library("apply", &run.id, &edited);
     assert_eq!(test.app.latest().loaded.top().description, "Revised pipeline");
@@ -117,7 +102,8 @@ fn nested_jam_launches_an_agent_defined_only_by_the_child() {
 #[test]
 fn nested_jam_collision_uses_each_owning_folder_before_and_after_restore() {
     let test = Access::new("ask");
-    let parent = format!("{PARENT}\n[[node]]\nid = 'review'\nagent = 'test-folder-scope-reviewer'\nprompt = 'Review the top graph.'\noutcomes = ['ok']\n");
+    let parent = instance("nested", "component") + &source::agent("review", "Review the top graph.", &["ok"])
+        + "agent = 'test-folder-scope-reviewer'\n";
     save_jams(&test, &parent);
     bundle_agent(&test, ".", "test/project", "low", "Project instructions.");
     bundle_agent(&test, "jams/pipeline", "test/pipeline", "medium", "Pipeline instructions.");
@@ -150,7 +136,7 @@ fn nested_jam_collision_uses_each_owning_folder_before_and_after_restore() {
 #[test]
 fn retained_worker_restart_keeps_original_bundle_role() {
     let test = Access::new("ask");
-    let parent = |bundle| PARENT.replace("component", bundle);
+    let parent = |bundle| instance("nested", bundle);
     test.project_file("jams/pipeline/pipeline.jam", &parent("a"));
     for (bundle, model, effort, body, prompt) in [
         ("a", "test/a", "high", "Bundle A instructions.", "Review bundle A."),

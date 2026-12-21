@@ -2,12 +2,6 @@ use super::*;
 use crate::{USER, graph, run::{NodeState, RunStatus}, settings::JamOverrides};
 use std::fs;
 
-fn file(path: PathBuf, text: &str) -> PathBuf {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, text).unwrap();
-    path
-}
-
 fn dispatch(app: &Fixture, call: ExtensionCall) -> Vec<String> {
     app.host.borrow_mut().runner = Some(RunnerTrace { limit: 4, messages: Vec::new() });
     app.request(call).unwrap();

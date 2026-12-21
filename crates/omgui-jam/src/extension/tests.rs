@@ -29,6 +29,21 @@ mod parity_programs;
 mod parity_runner;
 mod snapshots;
 
+pub(super) fn file(path: PathBuf, text: &str) -> PathBuf {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+#[cfg(unix)]
+fn linked_workdirs(app: &Fixture, root: &Path) -> [PathBuf; 3] {
+    let [cwd, first, second] = ["current", "first", "second"].map(|name| root.join(name));
+    for path in [&first, &second] { std::fs::create_dir(path).unwrap(); }
+    std::os::unix::fs::symlink(&first, &cwd).unwrap();
+    app.host.borrow_mut().cwd = cwd.clone();
+    [cwd, first, second]
+}
+
 struct RunnerTrace {
     limit: usize,
     messages: Vec<String>,
@@ -230,6 +245,15 @@ impl Fixture {
         let text = read.as_str().unwrap();
         assert!(!text.contains("jam-exec-v2"));
         serde_json::from_str(text).unwrap()
+    }
+    fn review(&self, snapshot: &Value, allow: bool, gesture: bool) -> RpcResult {
+        let action = actions::JamAction::Review {
+            run: snapshot["run"].as_str().unwrap().into(), path: "gate".into(), allow,
+            token: snapshot["programs"][0]["token"].as_str().unwrap().into(),
+        };
+        let wire = json!({"kind":"review", "run":snapshot["run"], "path":"gate", "allow":allow, "token":snapshot["programs"][0]["token"]});
+        assert_eq!(json!(action), wire);
+        self.action(ROOT, "jamReview", json!({"action":wire}), gesture)
     }
     fn tool(&self, session: &str, name: &str, args: Value) -> Result<String,String> {
         let ctx = ToolContext { session: session.into(), caller: None, parent: None };
