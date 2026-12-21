@@ -19,7 +19,8 @@ export const verificationInputs = [
 const isLinux = process.platform === 'linux';
 const isWindows = process.platform === 'win32';
 const isMac = process.platform === 'darwin';
-const helper = fileURLToPath(new URL('../../../native/omgui-files', import.meta.url));
+const helper = process.env.OMGUI_TEST_FILES_HELPER
+  ?? fileURLToPath(new URL('../../../native/omgui-files', import.meta.url));
 if (isMac) process.env.OMGUI_FILES_HELPER = helper;
 
 const {readProjectDiff: loadDiff} = await tsImport('../host/projectDiff.ts', import.meta.url);
