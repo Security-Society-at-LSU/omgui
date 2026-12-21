@@ -23,7 +23,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use omgui_napi::Lease;
 use crate::host;
-use omgui_napi::{Operation, blocking, invalid};
+use omgui_napi::{Operation, blocking, invalid, invalid_if, fail_if};
 
 const MAX_HOURS: u64 = 24 * 365 * 10;
 const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
@@ -106,14 +106,10 @@ impl Inner {
     }
 
     fn require_screen(&mut self, screen: &str) -> Result<&mut Screen> {
-        if screen.is_empty() || screen.len() > 20 || screen.bytes().any(|byte| !byte.is_ascii_digit()) {
-            return Err(invalid("Invalid Peers screen"));
-        }
-        if matches!(self.screen, Screen::Panel) || (screen.len() > 1 && screen.starts_with('0'))
-            || screen.parse::<u64>() != Ok(self.screen_id)
-        {
-            return Err(Error::from_reason("This Peers screen is no longer open"));
-        }
+        invalid_if(screen.is_empty() || screen.len() > 20 || screen.bytes().any(|byte| !byte.is_ascii_digit()),
+            "Invalid Peers screen")?;
+        fail_if(matches!(self.screen, Screen::Panel) || (screen.len() > 1 && screen.starts_with('0'))
+            || screen.parse::<u64>() != Ok(self.screen_id), "This Peers screen is no longer open")?;
         Ok(&mut self.screen)
     }
 
@@ -228,29 +224,26 @@ fn parse_peer(key: &str) -> Result<NodeId> {
 }
 
 fn parse_grant_id(text: String) -> Result<GrantId> {
-    if text.is_empty() || text.len() > 128 || text.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(invalid("Invalid grant id"));
-    }
+    invalid_if(text.is_empty() || text.len() > 128 || text.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "Invalid grant id")?;
     Ok(GrantId(text))
 }
 
 fn parse_session(session: &str) -> Result<&str> {
-    if session.is_empty() || session.len() > 256 || session.chars().any(char::is_control) {
-        return Err(invalid("Invalid remote session id"));
-    }
+    invalid_if(session.is_empty() || session.len() > 256 || session.chars().any(char::is_control), "Invalid remote session id")?;
     Ok(session)
 }
 
 fn relative_path(raw: &str, file: bool) -> Result<String> {
     let outside = "The path must stay inside the shared folder";
-    omgui_napi::invalid_if(raw.len() > 1024 || raw.contains(['\0', '\\']) || raw.starts_with('/'), outside)?;
+    invalid_if(raw.len() > 1024 || raw.contains(['\0', '\\']) || raw.starts_with('/'), outside)?;
     let mut path = String::with_capacity(raw.len());
     for component in Path::new(raw).components() {
         let Component::Normal(part) = component else { return Err(invalid(outside)) };
         if !path.is_empty() { path.push('/'); }
         path.push_str(part.to_str().ok_or_else(|| invalid("The path must be UTF-8"))?);
     }
-    omgui_napi::invalid_if(file && path.is_empty(), "Choose a file in the shared folder")?;
+    invalid_if(file && path.is_empty(), "Choose a file in the shared folder")?;
     Ok(path)
 }
 
@@ -589,6 +582,12 @@ async fn with_node(data_dir: String) -> Result<(Request, Node)> {
     Ok((request, node))
 }
 
+async fn edit_node(data_dir: String, operation: &str, change: impl AsyncFnOnce(&Node) -> UtilResult<()>) -> Result<String> {
+    let (request, node) = with_node(data_dir).await?;
+    change(&node).await.operation(operation)?;
+    request.reply().await
+}
+
 #[napi]
 async fn peers_snapshot(data_dir: String) -> Result<String> {
     Request::load(data_dir, false).await?.reply().await
@@ -609,11 +608,11 @@ async fn peers_restart_node(data_dir: String) -> Result<String> {
 #[napi]
 async fn peers_add_peer(data_dir: String, key: String, address: String) -> Result<String> {
     let address = address.trim();
-    omgui_napi::invalid_if(address.len() > 512 || address.chars().any(char::is_control),
+    invalid_if(address.len() > 512 || address.chars().any(char::is_control),
         "Invalid address")?;
     let (request, node) = with_node(data_dir).await?;
     let key = key.trim();
-    omgui_napi::invalid_if(key.is_empty(), "Enter a peer's public key")?;
+    invalid_if(key.is_empty(), "Enter a peer's public key")?;
     if let Some(problem) = key_problem(key, node.key()) {
         return Err(invalid(problem));
     }
@@ -624,40 +623,33 @@ async fn peers_add_peer(data_dir: String, key: String, address: String) -> Resul
 #[napi]
 async fn peers_add_nearby(data_dir: String, key: String) -> Result<String> {
     let key = parse_peer(&key)?.to_string();
-    let (request, node) = with_node(data_dir).await?;
-    node.add_nearby(&key).await.operation("Add peer")?;
-    request.reply().await
+    edit_node(data_dir, "Add peer", async |node| node.add_nearby(&key).await).await
 }
 
 #[napi]
 async fn peers_rename_peer(data_dir: String, key: String, name: String) -> Result<String> {
     let key = parse_peer(&key)?.to_string();
     let name = name.trim();
-    if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
-        return Err(invalid("Enter a peer name of at most 128 characters"));
-    }
-    let (request, node) = with_node(data_dir).await?;
-    node.rename_peer(&key, name).operation("Rename peer")?;
-    request.reply().await
+    invalid_if(name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control),
+        "Enter a peer name of at most 128 characters")?;
+    edit_node(data_dir, "Rename peer", async |node| node.rename_peer(&key, name)).await
 }
 
 #[napi]
 async fn peers_remove_peer(data_dir: String, key: String) -> Result<String> {
     let peer = parse_peer(&key)?;
-    let (request, node) = with_node(data_dir).await?;
-    node.remove_peer(&peer.to_string()).operation("Remove peer")?;
-    request.reply().await
+    edit_node(data_dir, "Remove peer", async |node| node.remove_peer(&peer.to_string())).await
 }
 
 #[napi]
 async fn peers_issue_grant(data_dir: String, input: String, chosen_folder: Option<String>) -> Result<String> {
-    omgui_napi::invalid_if(input.len() > 16 * 1024, "The grant is too large")?;
+    invalid_if(input.len() > 16 * 1024, "The grant is too large")?;
     let input: GrantInput = serde_json::from_str(&input).map_err(|error| invalid(format!("Invalid grant: {error}")))?;
-    omgui_napi::invalid_if(input.ttl_hours == 0 || input.ttl_hours > MAX_HOURS,
+    invalid_if(input.ttl_hours == 0 || input.ttl_hours > MAX_HOURS,
         "A grant lasts between 1 and 87600 hours")?;
     let peer = parse_peer(&input.peer)?;
     let (request, node) = with_node(data_dir).await?;
-    omgui_napi::fail_if(!node.peers().iter().any(|known| known.key == peer), "Add this peer before granting it access")?;
+    fail_if(!node.peers().iter().any(|known| known.key == peer), "Add this peer before granting it access")?;
     let resource = if input.resource == CHOSEN_FOLDER {
         Resource::Folder { path: chosen_folder.ok_or_else(|| invalid("Choose a folder to share first"))? }
     } else {
@@ -665,9 +657,7 @@ async fn peers_issue_grant(data_dir: String, input: String, chosen_folder: Optio
         resources(&node, hosts).into_iter().map(|(resource, _)| resource).find(|resource| resource_key(resource) == input.resource)
             .ok_or_else(|| Error::from_reason("This resource is no longer available"))?
     };
-    if matches!(resource, Resource::Ssh { .. }) && !input.ssh_confirmed {
-        return Err(invalid("Confirm SSH access before granting it"));
-    }
+    invalid_if(matches!(resource, Resource::Ssh { .. }) && !input.ssh_confirmed, "Confirm SSH access before granting it")?;
     let now = now_ms();
     let ttl = i64::try_from(input.ttl_hours * 3_600_000).unwrap_or(i64::MAX);
     let scopes = blocking(move || scopes(resource, input.permission, input.future_sessions, now).operation("Create grant")).await?;
@@ -689,9 +679,7 @@ async fn peers_renew_grant(data_dir: String, grant: String) -> Result<String> {
 #[napi]
 async fn peers_revoke_grant(data_dir: String, grant: String) -> Result<String> {
     let id = parse_grant_id(grant)?;
-    let (request, node) = with_node(data_dir).await?;
-    node.revoke_grant(&id).await.operation("Revoke grant")?;
-    request.reply().await
+    edit_node(data_dir, "Revoke grant", async |node| node.revoke_grant(&id).await).await
 }
 
 #[napi]
@@ -705,8 +693,8 @@ async fn apply_tailscale(data_dir: String, change: impl FnOnce(&mut TailscaleSet
     let (request, node) = with_node(data_dir).await?;
     let settings = {
         let mut inner = request.slot.inner.lock().await;
-        omgui_napi::fail_if(inner.tailscale_applying, "A Tailscale change is still being applied")?;
-        omgui_napi::fail_if((auth_key.is_some() || logout) && inner.tailscale.mode != TailscaleMode::Builtin,
+        fail_if(inner.tailscale_applying, "A Tailscale change is still being applied")?;
+        fail_if((auth_key.is_some() || logout) && inner.tailscale.mode != TailscaleMode::Builtin,
             "Built-in Tailscale is not selected")?;
         inner.tailscale_applying = true;
         inner.tailscale_notice = None;
@@ -740,7 +728,7 @@ async fn peers_set_tailscale_mode(data_dir: String, mode: String) -> Result<Stri
 #[napi]
 async fn peers_save_tailscale_settings(data_dir: String, hostname: String, ssh_routing: bool) -> Result<String> {
     let hostname = hostname.trim().to_owned();
-    omgui_napi::invalid_if(hostname.len() > 63 || hostname.chars().any(char::is_control),
+    invalid_if(hostname.len() > 63 || hostname.chars().any(char::is_control),
         "The Tailscale hostname must be at most 63 characters")?;
     apply_tailscale(data_dir, move |settings| {
         settings.hostname = hostname;
@@ -751,9 +739,8 @@ async fn peers_save_tailscale_settings(data_dir: String, hostname: String, ssh_r
 #[napi]
 async fn peers_submit_tailscale_auth_key(data_dir: String, auth_key: String) -> Result<String> {
     let auth_key = auth_key.trim().to_owned();
-    if auth_key.is_empty() || auth_key.len() > 512 || auth_key.chars().any(char::is_control) {
-        return Err(invalid("Enter a Tailscale auth key"));
-    }
+    invalid_if(auth_key.is_empty() || auth_key.len() > 512 || auth_key.chars().any(char::is_control),
+        "Enter a Tailscale auth key")?;
     apply_tailscale(data_dir, |_| {}, Some(auth_key), false).await
 }
 
@@ -775,7 +762,7 @@ async fn peers_tailscale_auth_url(data_dir: String) -> Result<Option<String>> {
 #[napi]
 async fn web_start(data_dir: String, port: u32, token: String) -> Result<String> {
     let port = u16::try_from(port).ok().filter(|port| *port != 0).ok_or_else(|| invalid("Invalid web app port"))?;
-    omgui_napi::invalid_if(!omgui_napi::valid_hex_token(&token, 64), "Invalid web app token")?;
+    invalid_if(!omgui_napi::valid_hex_token(&token, 64), "Invalid web app token")?;
     let (_request, node) = with_node(data_dir).await?;
     node.start_web(port, &token).await.operation("Start the web app")
 }
@@ -923,27 +910,26 @@ async fn peers_remote_transcript(data_dir: String, screen: String) -> Result<Str
     to_string(&(host().project)(&dom))
 }
 
-fn require_drive(binding: &RemoteBinding) -> Result<()> {
+async fn drive(data_dir: String, screen: &str) -> Result<(Lease, RemoteBinding)> {
+    let (lease, binding) = remote_binding(data_dir, screen).await?;
     match binding.ended() {
         Some(reason) => Err(Error::from_reason(format!("No longer following this session: {reason}"))),
         None if !binding.can(Action::Drive) => Err(Error::from_reason("View only: the peer's grant doesn't let this node prompt or answer")),
-        None => Ok(()),
+        None => Ok((lease, binding)),
     }
 }
 
 #[napi]
 async fn peers_send_remote_prompt(data_dir: String, screen: String, text: String) -> Result<()> {
     let text = text.trim().to_owned();
-    omgui_napi::invalid_if(text.is_empty() || text.len() > 256 * 1024, "Enter a message to send")?;
-    let (_lease, binding) = remote_binding(data_dir, &screen).await?;
-    require_drive(&binding)?;
+    invalid_if(text.is_empty() || text.len() > 256 * 1024, "Enter a message to send")?;
+    let (_lease, binding) = drive(data_dir, &screen).await?;
     binding.send(Prompt { text, ..Default::default() }).await.operation("Send to the remote session")
 }
 
 #[napi]
 async fn peers_answer_remote_decision(data_dir: String, screen: String, decision: String, values: Vec<String>, reason: String) -> Result<()> {
-    let (_lease, binding) = remote_binding(data_dir, &screen).await?;
-    require_drive(&binding)?;
+    let (_lease, binding) = drive(data_dir, &screen).await?;
     let (id, reply) = binding.journal().operation("Read the remote session")?
         .with_dom(|dom| (host().decision)(dom, &decision, values, reason))?;
     binding.answer(id, Answer { by: String::new(), ..reply }).await.operation("Answer the remote session")
@@ -963,24 +949,23 @@ mod tests {
     use super::*;
     use omgui_napi::test_host::{expect_message, expect_reason as rejects, response, with_workspace};
 
-    async fn with_offline_node(run: impl AsyncFnOnce(&str, &Slot)) {
+    async fn with_offline_node(run: impl AsyncFnOnce(&str, &Slot, String)) {
         with_workspace(async |dir| {
             let app = omgui_app_node::offline_peers(dir).await;
             let slot = Lease::acquire(dir.into()).await.unwrap().state().resource::<Slot>();
             slot.inner.lock().await.peers = Some(app);
-            run(dir, &slot).await;
+            run(dir, &slot, omgui_app_node::test_peer_id().to_string()).await;
         }).await;
     }
 
     #[tokio::test]
     async fn offline_peer_edits_round_trip_without_adding_this_node() {
-        with_offline_node(async |dir, _| {
+        with_offline_node(async |dir, _, key| {
             let initial = response(peers_snapshot(dir.into()).await);
             assert_eq!(initial["node"]["listening"], false);
             let own = initial["node"]["key"].as_str().unwrap();
             rejects(peers_add_peer(dir.into(), own.into(), String::new()).await, OWN_KEY);
 
-            let key = omgui_app_node::test_peer_id().to_string();
             let added = response(peers_add_peer(dir.into(), key.clone(), String::new()).await);
             assert_eq!(added["peers"].as_array().unwrap().len(), 1);
             assert_eq!(added["peers"][0]["key"], key);
@@ -995,8 +980,7 @@ mod tests {
 
     #[tokio::test]
     async fn offline_grants_require_a_saved_peer_and_revocation_survives_refresh() {
-        with_offline_node(async |dir, _| {
-            let key = omgui_app_node::test_peer_id().to_string();
+        with_offline_node(async |dir, _, key| {
             let input = json!({
                 "peer":key, "resource":"folder", "permission":"view", "ttlHours":1,
                 "reshare":false, "futureSessions":false, "sshConfirmed":false
@@ -1022,7 +1006,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_tailscale_keeps_settings_without_discovery_or_login() {
-        with_offline_node(async |dir, _| {
+        with_offline_node(async |dir, _, _| {
             let disabled = response(peers_set_tailscale_mode(dir.into(), "off".into()).await);
             assert_eq!(disabled["tailscale"]["mode"], "off");
             rejects(peers_set_tailscale_mode(dir.into(), "Off".into()).await, "Invalid Tailscale mode");
@@ -1041,8 +1025,7 @@ mod tests {
 
     #[tokio::test]
     async fn folder_preview_is_private_to_the_current_screen_and_read_only() {
-        with_offline_node(async |dir, slot| {
-            let peer = omgui_app_node::test_peer_id().to_string();
+        with_offline_node(async |dir, slot, peer| {
             rejects(peers_open_folder(dir.into(), peer.clone(), "/srv".into()).await, "This folder is no longer shared with this node");
             let share = || Arc::new(Share { peer: peer.clone(), name: "Studio".into(), path: "/srv".into(), can_write: false });
             slot.inner.lock().await.open_screen(Screen::Folder(Folder {
@@ -1075,8 +1058,7 @@ mod tests {
 
     #[tokio::test]
     async fn remote_session_actions_reject_invalid_ids_and_stale_screens() {
-        with_offline_node(async |dir, _| {
-            let peer = omgui_app_node::test_peer_id().to_string();
+        with_offline_node(async |dir, _, peer| {
             rejects(peers_open_remote_session(dir.into(), peer.clone(), String::new()).await, "Invalid remote session id");
             rejects(peers_fork_remote_session(dir.into(), peer, "s".repeat(257)).await, "Invalid remote session id");
             let stale = "This Peers screen is no longer open";

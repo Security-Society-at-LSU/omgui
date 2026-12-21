@@ -341,10 +341,9 @@ pub(crate) async fn accounts_login_input(
 #[napi]
 pub(crate) async fn accounts_login_cancel(data_dir: String, session_id: String) -> Result<()> {
     validate_session_id("login session id", &session_id)?;
-    let Some(session) = login_session(data_dir, &session_id).await? else {
-        return Ok(());
-    };
-    if session.tx.send_if_modified(|state| state.apply(LoginUpdate::Cancelled)) {
+    if let Some(session) = login_session(data_dir, &session_id).await?
+        && session.tx.send_if_modified(|state| state.apply(LoginUpdate::Cancelled))
+    {
         session.backend.cancel(&session.key);
     }
     Ok(())

@@ -153,11 +153,7 @@ fn missing(message: impl Into<String>) -> io::Error {
 }
 
 fn validate_id(id: &str) -> io::Result<()> {
-    if id.len() <= MAX_ID && valid_slug(id) {
-        Ok(())
-    } else {
-        Err(invalid("Invalid user tile definition ID"))
-    }
+    (id.len() <= MAX_ID && valid_slug(id)).then_some(()).ok_or_else(|| invalid("Invalid user tile definition ID"))
 }
 
 pub fn parse_instance(key: &str) -> io::Result<Instance<'_>> {
@@ -230,10 +226,13 @@ fn stage(mut temporary: NamedTempFile, bytes: &[u8]) -> io::Result<NamedTempFile
     Ok(temporary)
 }
 
+fn stage_sibling(path: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
+    stage(NamedTempFile::new_in(path.parent().expect("tile file has a parent"))?, bytes)
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     checked_entry(path, false)?;
-    let temporary = NamedTempFile::new_in(path.parent().expect("tile file has a parent"))?;
-    stage(temporary, bytes)?.persist(path).map(drop).map_err(|error| error.error)
+    stage_sibling(path, bytes)?.persist(path).map(drop).map_err(|error| error.error)
 }
 
 fn active_profile(data_dir: &Path, create_default: bool, mut watch: impl FnMut(&Path)) -> io::Result<Option<ActiveProfile>> {
@@ -250,7 +249,7 @@ fn active_profile(data_dir: &Path, create_default: bool, mut watch: impl FnMut(&
     if checked_entry(config_store.path(), false)?.is_some_and(|meta| meta.len() > MAX_MANIFEST as u64) {
         return Err(malformed("Tile profile config is too large"));
     }
-    let config = config_store.load_shared().map_err(|error| malformed(error.message))?;
+    let config = config_store.into_config().map_err(|error| malformed(error.message))?;
     if config.profile.len() > 255 || !valid_slug(&config.profile) {
         return Err(invalid("Invalid active profile slug"));
     }
@@ -258,27 +257,20 @@ fn active_profile(data_dir: &Path, create_default: bool, mut watch: impl FnMut(&
     let profiles = data_dir.join("profiles");
     watch(&profiles);
     let fresh = checked_entry(&profiles, true)?.is_none();
-    if !checked_dir(&profiles, create)? {
+    let Some(mut path) = checked_path(profiles, [config.profile.as_str(), PROFILE_FILE], create, watch)? else {
         return Ok(None);
-    }
-    let dir = profiles.join(&config.profile);
-    watch(&dir);
-    if !checked_dir(&dir, create)? {
-        return Ok(None);
-    }
-    let profile = ActiveProfile { dir };
-    let path = profile.dir.join(PROFILE_FILE);
+    };
     if create && checked_entry(&path, false)?.is_none() {
-        let default = Profile::new(config.legacy_theme.clone().unwrap_or_default(), fresh);
+        let default = Profile::new(config.legacy_theme.unwrap_or_default(), fresh);
         let encoded = toml_edit::ser::to_string(&default).map_err(malformed)?;
-        let temporary = stage(NamedTempFile::new_in(&profile.dir)?, encoded.as_bytes())?;
-        match temporary.persist_noclobber(&path) {
+        match stage_sibling(&path, encoded.as_bytes())?.persist_noclobber(&path) {
             Ok(_) => {},
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => { checked_entry(&path, false)?; },
             Err(error) => return Err(error.error),
         }
     }
-    Ok(Some(profile))
+    path.pop();
+    Ok(Some(ActiveProfile { dir: path }))
 }
 
 impl ActiveProfile {
@@ -504,7 +496,6 @@ fn read_definition(profile: &ActiveProfile, imported: bool, entry: &Item, mut wa
 
 fn scan_catalog(data_dir: &Path, watch: &mut Watch, catalog: &mut Snapshot) -> io::Result<()> {
     let Some(profile) = active_profile(data_dir, false, |path| watch.add(path))? else { return Ok(()) };
-    watch.add(&profile.dir.join(PROFILE_FILE));
     let Some(manifest) = profile.manifest()? else { return Ok(()) };
     let tiles = entries(&manifest.doc, "tiles")?;
     let notices = &mut catalog.notices;
@@ -1054,6 +1045,7 @@ tiles = [
     fn grants_require_current_review_and_do_not_follow_edits_or_profile_switches() {
         let scratch = tempdir().unwrap();
         let data = scratch.path();
+        let granted = || load(data, "counter").unwrap().definition.granted;
         save_tile(data, "counter", "Counter", SOURCE, true).unwrap();
         let profiles = ProfileStore::new(data.join("profiles"));
         let original = profiles.load("default").unwrap();
@@ -1066,32 +1058,32 @@ tiles = [
         assert!(set_grant(data, "counter", true, None).is_err());
         select(data, &second);
         assert!(set_grant(data, "counter", true, Some(&reviewed)).is_err());
-        assert!(!load(data, "counter").unwrap().definition.granted);
+        assert!(!granted());
 
         select(data, "default");
         set_grant(data, "counter", true, Some(&reviewed)).unwrap();
-        assert!(load(data, "counter").unwrap().definition.granted);
+        assert!(granted());
         let reviewed_granted = grant_review(data, "counter").unwrap();
         let path = profiles.dir("default").join("scripts").join(&original.tiles[0].file);
         fs::write(&path, EDITED).unwrap();
         assert!(set_grant(data, "counter", true, Some(&reviewed_granted)).is_err());
-        assert!(!load(data, "counter").unwrap().definition.granted);
+        assert!(!granted());
         assert!(!list(data).unwrap()[0].granted);
 
         grant(data, "counter");
         save_tile(data, "counter", "Counter", SOURCE, true).unwrap();
         save_tile(data, "counter", "Counter", EDITED, true).unwrap();
-        assert!(!load(data, "counter").unwrap().definition.granted);
+        assert!(!granted());
         grant(data, "counter");
         save_tile(data, "counter", "Counter", EDITED, true).unwrap();
-        assert!(load(data, "counter").unwrap().definition.granted, "identical save should not revoke");
+        assert!(granted(), "identical save should not revoke");
 
         fs::remove_file(path).unwrap();
         set_grant(data, "counter", false, None).unwrap();
         save_tile(data, "counter", "Counter", EDITED, true).unwrap();
-        assert!(!load(data, "counter").unwrap().definition.granted);
+        assert!(!granted());
         select(data, &second);
-        assert!(!load(data, "counter").unwrap().definition.granted);
+        assert!(!granted());
     }
 
     #[cfg(unix)]

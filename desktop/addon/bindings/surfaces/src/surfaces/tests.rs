@@ -22,9 +22,10 @@ fn jpeg(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
     out
 }
 
-fn decoded(encoded: &Encoded) -> RgbaImage {
-    let image = image::load_from_memory(&encoded.data).unwrap().into_rgba8();
-    RgbaImage { width: image.width(), height: image.height(), data: image.into_raw() }
+fn picture(dir: &Path, width: u32, pixel: [u8; 4]) -> PathBuf {
+    let image = dir.join("picture.png");
+    std::fs::write(&image, RgbaImage::filled(width, 2, pixel).to_png().unwrap()).unwrap();
+    image
 }
 
 #[test]
@@ -38,8 +39,7 @@ fn a_vnc_uri_is_checked_before_credentials_are_stored() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deleted_session_takes_its_surfaces_with_it() {
     let dir = tempfile::tempdir().unwrap();
-    let image = dir.path().join("picture.png");
-    std::fs::write(&image, RgbaImage::filled(2, 2, [1, 2, 3, 255]).to_png().unwrap()).unwrap();
+    let image = picture(dir.path(), 2, [1, 2, 3, 255]);
     let lease = Lease::acquire(dir.path().to_str().unwrap().into()).await.unwrap();
     let surfaces = workspace_with(&lease).await.unwrap();
     let opened = surfaces.hub.open_document(&image, Some("gone".into())).await.unwrap();
@@ -56,8 +56,7 @@ async fn a_deleted_session_takes_its_surfaces_with_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_show_opens_the_document_for_its_session() {
     let dir = tempfile::tempdir().unwrap();
-    let image = dir.path().join("picture.png");
-    std::fs::write(&image, RgbaImage::filled(2, 2, [9, 9, 9, 255]).to_png().unwrap()).unwrap();
+    let image = picture(dir.path(), 2, [9, 9, 9, 255]);
     let surfaces = Surfaces::new(test_hub(dir.path()), dir.path().to_owned());
 
     surfaces.show_agent_file(image.clone(), Some("a".into())).await;
@@ -97,7 +96,7 @@ fn pictures_compose_regions_and_pass_whole_jpegs_through() {
     viewer.show(&frame(4, 2, Rect { x: 3, y: 0, width: 1, height: 2 }, Encoding::Rgba, blue));
     let shown = viewer.encoded().unwrap().unwrap();
     assert_eq!(shown.mime, "image/png");
-    let picture = decoded(&shown);
+    let picture = pixels::decode_png(&shown.data).unwrap();
     assert_eq!(picture.pixel(3, 1), Some([0, 0, 255, 255]));
     let left = picture.pixel(0, 0).unwrap();
     assert!(left[0] > 200 && left[1] < 40 && left[2] < 40, "the JPEG under the region stays: {left:?}");
@@ -112,7 +111,7 @@ fn pictures_follow_a_resize_and_report_frames_they_cannot_show() {
     viewer.show(&frame(2, 2, full(2, 2), Encoding::Rgba, [8; 16].to_vec()));
     assert_eq!(reading.pixel(0, 0), Some([9; 4]), "an in-flight encoder keeps its own frame");
     viewer.show(&frame(3, 1, full(3, 1), Encoding::Rgba, [7; 12].to_vec()));
-    let picture = decoded(&viewer.encoded().unwrap().unwrap());
+    let picture = pixels::decode_png(&viewer.encoded().unwrap().unwrap().data).unwrap();
     assert_eq!((picture.width, picture.height), (3, 1));
     assert_eq!(picture.pixel(2, 0), Some([7; 4]));
 
@@ -120,7 +119,7 @@ fn pictures_follow_a_resize_and_report_frames_they_cannot_show() {
     viewer.show(&frame(3, 1, full(3, 1), Encoding::H264, vec![0; 8]));
     assert!(viewer.generation.borrow().0 > generation, "a problem wakes the renderer");
     assert!(viewer.generation.borrow().1.as_deref().is_some_and(|problem| problem.contains("video")));
-    assert_eq!(decoded(&viewer.encoded().unwrap().unwrap()).pixel(0, 0), Some([7; 4]), "the last picture stays up");
+    assert_eq!(pixels::decode_png(&viewer.encoded().unwrap().unwrap().data).unwrap().pixel(0, 0), Some([7; 4]), "the last picture stays up");
 
     viewer.show(&frame(3, 1, Rect { x: 2, y: 0, width: 2, height: 1 }, Encoding::Rgba, [1; 8].to_vec()));
     assert!(viewer.generation.borrow().1.is_some(), "a region outside the picture is refused");
@@ -144,23 +143,23 @@ fn input_is_parsed_strictly() {
     assert_eq!(parse_input(r#"{"kind":"resize","width":800,"height":600}"#).unwrap(), Input::Resize { width: 800, height: 600 });
 
     for bad in [
-        r#"{"kind":"mouseMove","x":-1,"y":0}"#.to_owned(),
-        r#"{"kind":"mouseMove","x":1e9,"y":0}"#.to_owned(),
-        r#"{"kind":"mouseMove","x":1,"y":2,"extra":true}"#.to_owned(),
-        r#"{"kind":"mouseMove","kind":"mouseMove","x":1,"y":2}"#.to_owned(),
-        r#"{"MouseMove":{"x":1,"y":2}}"#.to_owned(),
-        r#"{"kind":"text","text":""}"#.to_owned(),
-        r#"{"kind":"text","text":"a\u0007"}"#.to_owned(),
-        r#"{"kind":"resize","width":0,"height":600}"#.to_owned(),
-        r#"{"kind":"resize","width":9000,"height":600}"#.to_owned(),
-        format!(r#"{{"kind":"key","key":"","code":"KeyA","pressed":true,"modifiers":{modifiers}}}"#),
-        format!(r#"{{"kind":"scroll","x":0,"y":0,"dx":0,"dy":1e12,"modifiers":{modifiers}}}"#),
-        r#"{"kind":"key","key":"x","code":"","pressed":true,"modifiers":{"ctrl":true,"shift":false,"alt":false,"meta":false,"extra":0}}"#.to_owned(),
-        format!(r#"{{"kind":"mouseButton","x":0,"y":0,"button":"Left","pressed":true,"modifiers":{modifiers}}}"#),
-        r#"{"kind":"mouseMove","x":1,"y":1} null"#.to_owned(),
-        r#"{"kind":"launch","command":"calc"}"#.to_owned(),
+        r#"{"kind":"mouseMove","x":-1,"y":0}"#,
+        r#"{"kind":"mouseMove","x":1e9,"y":0}"#,
+        r#"{"kind":"mouseMove","x":1,"y":2,"extra":true}"#,
+        r#"{"kind":"mouseMove","kind":"mouseMove","x":1,"y":2}"#,
+        r#"{"MouseMove":{"x":1,"y":2}}"#,
+        r#"{"kind":"text","text":""}"#,
+        r#"{"kind":"text","text":"a\u0007"}"#,
+        r#"{"kind":"resize","width":0,"height":600}"#,
+        r#"{"kind":"resize","width":9000,"height":600}"#,
+        &format!(r#"{{"kind":"key","key":"","code":"KeyA","pressed":true,"modifiers":{modifiers}}}"#),
+        &format!(r#"{{"kind":"scroll","x":0,"y":0,"dx":0,"dy":1e12,"modifiers":{modifiers}}}"#),
+        r#"{"kind":"key","key":"x","code":"","pressed":true,"modifiers":{"ctrl":true,"shift":false,"alt":false,"meta":false,"extra":0}}"#,
+        &format!(r#"{{"kind":"mouseButton","x":0,"y":0,"button":"Left","pressed":true,"modifiers":{modifiers}}}"#),
+        r#"{"kind":"mouseMove","x":1,"y":1} null"#,
+        r#"{"kind":"launch","command":"calc"}"#,
     ] {
-        assert!(parse_input(&bad).is_err(), "{bad} should be refused");
+        assert!(parse_input(bad).is_err(), "{bad} should be refused");
     }
 }
 
@@ -241,8 +240,7 @@ async fn unavailable_browser_and_invalid_desktop_requests_leave_the_tile_unchang
 async fn documents_are_scoped_to_their_session_and_reload_from_disk() {
     with_workspace(async |dir| {
         let surfaces = tile_workspace(dir).await;
-        let image = Path::new(dir).join("picture.png");
-        std::fs::write(&image, RgbaImage::filled(3, 2, [10, 20, 30, 255]).to_png().unwrap()).unwrap();
+        let image = picture(Path::new(dir), 3, [10, 20, 30, 255]);
         let owner = Some("a".to_owned());
         let other = Some("b".to_owned());
         let entry = response(surfaces_open_file(dir.into(), owner.clone(), image.to_str().unwrap().into()).await);
@@ -268,8 +266,7 @@ async fn documents_are_scoped_to_their_session_and_reload_from_disk() {
         assert!(surfaces.opened_entry(&opened, other.as_deref()).is_err());
         assert!(surfaces.opened_entry(&opened, None).is_err());
 
-        let frame = surfaces_frame(dir.into(), owner.clone(), uri.into(), None, None).await;
-        assert!(matches!(frame, Err(error) if error.reason.contains("no live picture")));
+        expect_message(surfaces_frame(dir.into(), owner.clone(), uri.into(), None, None).await.map(drop), "no live picture");
         let input = r#"{"kind":"text","text":"edit"}"#;
         expect_message(surfaces_input(dir.into(), owner.clone(), uri.into(), input.into()).await, "no live picture");
         let doc = response(surfaces_document(dir.into(), owner.clone(), uri.into()).await);
@@ -282,8 +279,7 @@ async fn documents_are_scoped_to_their_session_and_reload_from_disk() {
         let replacement = Opened { surface: Arc::new(local.clone()), ..opened.clone() };
         assert!(cached(&cache, &replacement).is_none(), "a reused URI must not expose the previous surface");
         assert_eq!(surfaces_link_url(dir.into(), owner.clone(), uri.into(), 0, 0, 0).await.unwrap(), None);
-        let missing = surfaces_page(dir.into(), owner.clone(), uri.into(), 0, 1, 1.0).await;
-        assert!(matches!(missing, Err(error) if error.status == napi::Status::InvalidArg));
+        expect_invalid(surfaces_page(dir.into(), owner.clone(), uri.into(), 0, 1, 1.0).await.map(drop));
         let page = surfaces_page(dir.into(), owner.clone(), uri.into(), 0, 0, 1.0).await.unwrap();
         let pixels = image::load_from_memory(&page).unwrap().into_rgba8();
         assert_eq!(pixels.get_pixel(0, 0).0, [10, 20, 30, 255]);
@@ -296,13 +292,12 @@ async fn documents_are_scoped_to_their_session_and_reload_from_disk() {
         assert_eq!(response(surfaces_document(dir.into(), owner.clone(), uri.into()).await), doc);
         assert!(Arc::ptr_eq(&initial, &local.pages().1));
 
-        std::fs::write(&image, RgbaImage::filled(5, 2, [200, 0, 0, 255]).to_png().unwrap()).unwrap();
+        picture(Path::new(dir), 5, [200, 0, 0, 255]);
         surfaces.check_files().await;
         let changed = response(surfaces_snapshot(dir.into(), owner.clone(), revision, None).await.map(Option::unwrap));
         assert_eq!(changed["open"][0]["version"], 1);
         assert!(changed["open"][0]["problem"].is_null());
-        let stale = surfaces_page(dir.into(), owner.clone(), uri.into(), 0, 0, 1.0).await;
-        assert!(matches!(stale, Err(error) if error.reason.contains("changed on disk")));
+        expect_message(surfaces_page(dir.into(), owner.clone(), uri.into(), 0, 0, 1.0).await.map(drop), "changed on disk");
         let doc = response(surfaces_document(dir.into(), owner.clone(), uri.into()).await);
         assert_eq!(doc["version"], 1);
         assert_eq!(doc["pages"][0]["width"], 5.0);

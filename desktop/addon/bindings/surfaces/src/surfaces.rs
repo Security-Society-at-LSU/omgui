@@ -26,7 +26,7 @@ use tokio::sync::{OnceCell, watch};
 use tokio::task::AbortHandle;
 
 use omgui_napi::Lease;
-use omgui_napi::{Operation, blocking, invalid, validate_session_id};
+use omgui_napi::{Operation, blocking, invalid, invalid_if, validate_session_id};
 
 #[cfg(not(test))]
 mod preview;
@@ -160,12 +160,12 @@ fn plain_text(text: &str) -> bool {
 }
 
 fn uri_arg(uri: &str) -> Result<SurfaceUri> {
-    omgui_napi::invalid_if(uri.len() > MAX_URI || !plain_text(uri), "Invalid surface")?;
+    invalid_if(uri.len() > MAX_URI || !plain_text(uri), "Invalid surface")?;
     uri.parse().map_err(|_| invalid("Invalid surface"))
 }
 
 fn web_url(url: &str) -> Result<String> {
-    omgui_napi::invalid_if(url.len() > MAX_URL || !plain_text(url), "Invalid page address")?;
+    invalid_if(url.len() > MAX_URL || !plain_text(url), "Invalid page address")?;
     let url = normalize_url(url);
     if let Some((scheme, address)) = url.split_once("://")
         && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
@@ -301,7 +301,7 @@ impl Surfaces {
             hub,
             data_dir,
             endpoint: OnceCell::new(),
-            revision: watch::channel(0).0,
+            revision: watch::Sender::default(),
             viewers: Mutex::default(),
             files: Mutex::default(),
             remote_pages: Mutex::default(),
@@ -336,8 +336,7 @@ impl Surfaces {
     }
 
     fn ensure_running(&self) -> Result<()> {
-        omgui_napi::fail_if(self.closed.load(Ordering::Acquire), "The desktop workspace has shut down")?;
-        Ok(())
+        omgui_napi::fail_if(self.closed.load(Ordering::Acquire), "The desktop workspace has shut down")
     }
 
     fn prune(&self) {
@@ -480,6 +479,12 @@ async fn resolve(data_dir: String, session: Option<String>, uri: &SurfaceUri, mo
     }
 }
 
+async fn pixel_viewer(data_dir: String, session: Option<String>, uri: &SurfaceUri) -> Result<(Opened, Arc<Viewer>)> {
+    let (surfaces, opened) = resolve(data_dir, session, uri, SurfaceMode::Pixel).await?;
+    let viewer = surfaces.viewer(&opened)?;
+    Ok((opened, viewer))
+}
+
 async fn pump(surfaces: Weak<Surfaces>, mut events: broadcast::Receiver<HubEvent>) {
     let mut files = tokio::time::interval(FILE_CHECK);
     files.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -576,7 +581,7 @@ impl Viewer {
         Self {
             started: Instant::now(),
             picture: Mutex::default(),
-            generation: watch::channel((next_generation(), None)).0,
+            generation: watch::Sender::new((next_generation(), None)),
             polled: Mutex::new(Instant::now()),
             next_input: tokio::sync::Mutex::new(1),
             task: OnceLock::new(),
@@ -648,7 +653,7 @@ fn parse_input(json: &str) -> Result<Input> {
 }
 
 fn page_scale(width: f32, height: f32, scale: f64) -> Result<f32> {
-    omgui_napi::invalid_if(!scale.is_finite() || !(SCALE_RANGE.0..=SCALE_RANGE.1).contains(&scale),
+    invalid_if(!scale.is_finite() || !(SCALE_RANGE.0..=SCALE_RANGE.1).contains(&scale),
         "Invalid page scale")?;
     let (width, height) = (f64::from(width.max(1.0)), f64::from(height.max(1.0)));
     let edge = f64::from(MAX_EDGE);
@@ -683,7 +688,7 @@ pub(crate) async fn surfaces_open_url(data_dir: String, session: Option<String>,
 pub(crate) async fn surfaces_open_file(data_dir: String, session: Option<String>, path: String) -> Result<String> {
     session_arg(session.as_deref())?;
     let path = PathBuf::from(path);
-    omgui_napi::invalid_if(!path.is_absolute(), "Choose the file to open")?;
+    invalid_if(!path.is_absolute(), "Choose the file to open")?;
     let surfaces = surfaces(data_dir).await?;
     open_file_surface(&surfaces, session.as_deref(), &path).await
 }
@@ -724,12 +729,10 @@ pub(crate) async fn surfaces_connect(
 ) -> Result<String> {
     session_arg(session.as_deref())?;
     let address = address.trim().to_owned();
-    if address.is_empty() || address.len() > MAX_ADDRESS || address.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(invalid("Enter the VNC server as host:port"));
-    }
-    if password.as_ref().is_some_and(|password| password.len() > MAX_PASSWORD || password.contains('\0')) {
-        return Err(invalid("Invalid VNC password"));
-    }
+    invalid_if(address.is_empty() || address.len() > MAX_ADDRESS || address.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "Enter the VNC server as host:port")?;
+    invalid_if(password.as_ref().is_some_and(|password| password.len() > MAX_PASSWORD || password.contains('\0')),
+        "Invalid VNC password")?;
     let password = password.filter(|password| !password.is_empty());
     let surfaces = surfaces(data_dir).await?;
     let opened = surfaces.hub.open_vm(&address, password, session.clone()).await
@@ -791,9 +794,7 @@ pub(crate) async fn surfaces_frame(
     wait_ms: Option<u32>,
 ) -> Result<Option<SurfaceFrame>> {
     let uri = session_uri(session.as_deref(), &uri)?;
-    let (surfaces, opened) = resolve(data_dir, session, &uri, SurfaceMode::Pixel).await?;
-    let viewer = surfaces.viewer(&opened)?;
-    drop(surfaces);
+    let (_opened, viewer) = pixel_viewer(data_dir, session, &uri).await?;
     let generation = |n| i64::try_from(n).unwrap_or(i64::MAX);
     let Some((current, problem)) = poll(&viewer.generation, wait_ms, |(n, _)| known.is_none_or(|k| generation(*n) > k)).await else {
         return Ok(None);
@@ -821,9 +822,7 @@ pub(crate) async fn surfaces_release(data_dir: String, session: Option<String>, 
 pub(crate) async fn surfaces_input(data_dir: String, session: Option<String>, uri: String, input: String) -> Result<()> {
     let uri = session_uri(session.as_deref(), &uri)?;
     let input = parse_input(&input)?;
-    let (surfaces, opened) = resolve(data_dir, session, &uri, SurfaceMode::Pixel).await?;
-    let viewer = surfaces.viewer(&opened)?;
-    drop(surfaces);
+    let (opened, viewer) = pixel_viewer(data_dir, session, &uri).await?;
     let mut next = viewer.next_input.lock().await;
     let sent_us = u64::try_from(viewer.started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let event = InputEvent { seq: *next, sent_us, input };
@@ -866,14 +865,14 @@ pub(crate) async fn surfaces_page(
     scale: f64,
 ) -> Result<Buffer> {
     let uri = session_uri(session.as_deref(), &uri)?;
-    omgui_napi::invalid_if(page >= MAX_PAGES, "Invalid page")?;
+    invalid_if(page >= MAX_PAGES, "Invalid page")?;
     let (surfaces, opened) = resolve(data_dir, session, &uri, SurfaceMode::Document).await?;
     let (_, document) = surfaces.paper(&opened, Some(version)).await?;
     let fonts = surfaces.hub.config().fonts.clone();
     drop(surfaces);
     let png = blocking(move || {
         let index = page as usize;
-        omgui_napi::invalid_if(index >= document.page_count(), "Invalid page")?;
+        invalid_if(index >= document.page_count(), "Invalid page")?;
         let size = document.page_size(index).operation("Read the page size")?;
         let scale = page_scale(size.width, size.height, scale)?;
         let picture = document.render_page(index, scale, &fonts).operation("Render the page")?;
@@ -896,7 +895,7 @@ pub(crate) async fn surfaces_link_url(
     let (_, document) = surfaces.paper(&opened, Some(version)).await?;
     blocking(move || {
         let index = page as usize;
-        omgui_napi::invalid_if(index >= document.page_count(), "Invalid page")?;
+        invalid_if(index >= document.page_count(), "Invalid page")?;
         Ok(document.links(index).into_iter().nth(link as usize).and_then(|link| match link.target {
             LinkTarget::Url(url) => Some(url),
             LinkTarget::Page(_) => None,
