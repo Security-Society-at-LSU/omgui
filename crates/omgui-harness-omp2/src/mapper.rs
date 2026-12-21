@@ -1,6 +1,6 @@
 use super::HARNESS;
 use super::wire::{BODY, DomEvent, Frame, Handle, Input, NodeSpec, Op, Prop, ROOT, Reply, Snapshot, SnapshotNode, StreamOp};
-use omgui_codec::ledger::TurnLedger;
+use omgui_codec::ledger::{TurnLedger, approval_options};
 use omgui_rpc::rpc::id_key;
 use omgui_harness_api::{Answer, Prompt};
 use omgui_util_api::error::{Errc, Error, Result, err};
@@ -143,15 +143,14 @@ impl Omp2Mapper {
 
     pub fn from_dom(dom: &Dom) -> Self {
         let mut mapper = Self::with_ledger(TurnLedger::from_dom(dom));
-        let root = dom.get(mapper.ledger.session);
+        let root = dom.root();
+        mapper.turn = dom.turns().next_back().map(|node| node.id);
         for node in dom.iter() {
             if let Some(h) = node.int_attr(HANDLE_ATTR).and_then(|h| u64::try_from(h).ok())
                 && root.is_none_or(|root| node.kind != K::Todo || node.parent != root.id || is_harness_root_todo(root, node)) {
                 mapper.back.insert(node.id, (Handle(h), node.parent));
             }
-            if node.kind == K::Turn && node.parent == mapper.ledger.session {
-                mapper.turn = Some(node.id);
-            } else if node.kind == K::Call && let Some(call_id) = node.str_attr(attr::CALL_ID) {
+            if node.kind == K::Call && let Some(call_id) = node.str_attr(attr::CALL_ID) {
                 mapper.calls.insert(call_id.to_owned(), node.id);
             }
         }
@@ -180,7 +179,7 @@ impl Omp2Mapper {
     }
 
     fn running_turn(&mut self) -> Option<NodeId> {
-        if self.ledger.turn().is_none() { self.ledger.adopt(self.turn?); }
+        if self.ledger.active().is_none() { self.ledger.adopt(self.turn?); }
         self.turn
     }
 
@@ -199,9 +198,8 @@ impl Omp2Mapper {
             Frame::ToolApprovalRequest { prompt_id, tool_call_id, title, body, scopes, timeout_ms } => {
                 let call = tool_call_id.and_then(|c| self.calls.get(&c).copied());
                 let allow_session = scopes.as_deref().is_none_or(|scopes| scopes.iter().any(|s| s == "session"));
-                let choices = [Some(answer::ALLOW_ONCE), allow_session.then_some(answer::ALLOW_SESSION), Some(answer::DENY)];
-                let options = Value::List(choices.into_iter().flatten().map(Value::from).collect());
-                let mut attrs = vec![(attr::KIND, DecisionKind::Approval.into()), (attr::OPTIONS, options), (attr::REQUEST_ID, prompt_id.as_str().into())];
+                let mut attrs = vec![(attr::KIND, DecisionKind::Approval.into()), (attr::OPTIONS, approval_options(allow_session)),
+                    (attr::REQUEST_ID, prompt_id.as_str().into())];
                 attrs.extend(title.map(|t| (attr::TITLE, t.into())));
                 attrs.extend(timeout_ms.map(|t| (attr::TIMEOUT_MS, t.into())));
                 (call, attrs, body, Pending::Approval { prompt_id, allow_session })
@@ -390,7 +388,7 @@ impl Omp2Mapper {
         if let Target::Node(id, map) = target {
             if map.kind == K::Turn {
                 self.turn = Some(id);
-                if self.ledger.turn().is_some_and(|t| t.node != id) { self.ledger.adopt(id); }
+                if self.ledger.active().is_some_and(|turn| turn != id) { self.ledger.adopt(id); }
             } else if map.kind == K::Call && let Some(call) = self.tree[&h].spec.prop("id").and_then(Json::as_str) {
                 self.calls.insert(call.to_owned(), id);
             }

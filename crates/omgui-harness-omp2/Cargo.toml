@@ -22,4 +22,3 @@ omgui-core-api.workspace = true
 
 [dev-dependencies]
 omgui-harness = { workspace = true, features = ["testing"] }
-tempfile.workspace = true

@@ -42,8 +42,7 @@ async fn availability_needs_the_dom_subscription() {
 > {"type":"response","id":{{s}},"success":false,"error":"unknown command"}
 "#;
     for (script, status) in [(HANDSHAKE, AvailabilityStatus::Ready), (refused, AvailabilityStatus::Incompatible)] {
-        let dir = tempfile::tempdir().unwrap();
-        let fake = FakeProcess::install(dir.path(), script).unwrap();
+        let fake = FakeProcess::scripted(script);
         let adapter = EngineAdapter::new(&DIALECT, fake.executable());
         assert_eq!(adapter.availability().await.status, status, "{script}");
     }

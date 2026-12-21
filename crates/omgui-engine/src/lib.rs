@@ -242,12 +242,16 @@ impl<M: Send + 'static> Engine<M> {
         self.shared.send_frames(self.with(f)?)
     }
 
-    fn run(&self, cmd: Cmd) -> Fut<'_, Json> {
-        (self.shared.dialect.command)(self, cmd)
-    }
-
-    async fn apply_setting(&self, name: &str, requested: String, cmd: Cmd) -> Result<()> {
-        let value = if let Json::String(applied) = self.run(cmd).await? { applied } else { requested };
+    async fn run(&self, cmd: Cmd) -> Result<()> {
+        let setting = match &cmd {
+            Cmd::Interrupt if !matches!(self.state(), SessionState::Running | SessionState::Waiting) => return Ok(()),
+            Cmd::SetModel(selection) => Some((attr::MODEL, selection.model.clone())),
+            Cmd::SetEffort(effort) => Some((attr::EFFORT, effort.clone())),
+            _ => None,
+        };
+        let result = (self.shared.dialect.command)(self, cmd).await?;
+        let Some((name, requested)) = setting else { return Ok(()) };
+        let value = if let Json::String(applied) = result { applied } else { requested };
         self.with(|m, w| w.set((self.shared.dialect.ledger)(m).session, name, value))
     }
 }
@@ -267,22 +271,19 @@ impl<M: Send + 'static> HarnessSession for Engine<M> {
     }
 
     async fn interrupt(&self) -> Result<()> {
-        if matches!(self.state(), SessionState::Running | SessionState::Waiting) {
-            self.run(Cmd::Interrupt).await?;
-        }
-        Ok(())
+        self.run(Cmd::Interrupt).await
     }
 
     async fn answer(&self, decision: NodeId, answer: Answer) -> Result<()> {
-        self.run(Cmd::Answer(decision, answer)).await.map(drop)
+        self.run(Cmd::Answer(decision, answer)).await
     }
 
     async fn set_model(&self, selection: ModelSelection) -> Result<()> {
-        self.apply_setting(attr::MODEL, selection.model.clone(), Cmd::SetModel(selection)).await
+        self.run(Cmd::SetModel(selection)).await
     }
 
     async fn set_mode(&self, mode: SessionMode) -> Result<()> {
-        self.run(Cmd::SetMode(mode)).await.map(drop)
+        self.run(Cmd::SetMode(mode)).await
     }
 
     async fn models(&self) -> Result<Vec<HarnessModel>> {
@@ -290,11 +291,11 @@ impl<M: Send + 'static> HarnessSession for Engine<M> {
     }
 
     async fn set_effort(&self, effort: String) -> Result<()> {
-        self.apply_setting(attr::EFFORT, effort.clone(), Cmd::SetEffort(effort)).await
+        self.run(Cmd::SetEffort(effort)).await
     }
 
     async fn compact(&self, instructions: Option<String>) -> Result<()> {
-        self.run(Cmd::Compact(instructions)).await.map(drop)
+        self.run(Cmd::Compact(instructions)).await
     }
 
     fn harness(&self) -> &'static str {

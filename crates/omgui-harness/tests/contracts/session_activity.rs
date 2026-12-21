@@ -13,13 +13,10 @@ fn titles(jobs: Vec<&Node>) -> Vec<&str> {
     jobs.into_iter().map(|n| n.str_attr(attr::TITLE).unwrap()).collect()
 }
 
-fn subagent(id: &str, title: &str, started: i64) -> [(&'static str, Value); 4] {
-    [
-        (attr::KIND, Value::from("subagent")),
-        (attr::ID, id.into()),
-        (attr::TITLE, title.into()),
-        (attr::STARTED, Value::Int(started)),
-    ]
+fn subagent(id: &str, title: Option<&str>, started: Option<i64>) -> impl Iterator<Item = (&'static str, Value)> + use<> {
+    [(attr::KIND, Value::from(JobKind::Subagent)), (attr::ID, id.into())].into_iter()
+        .chain(title.map(|name| (attr::TITLE, name.into())))
+        .chain(started.map(|at| (attr::STARTED, Value::Int(at))))
 }
 
 #[test]
@@ -48,7 +45,7 @@ fn latest_subagent_jobs_deduplicates_resumed_runs_and_preserves_newest_first() {
         ("elm", "Elm", 200),
         ("oak", "Oak resumed", 300),
     ] {
-        insert(&mut dom, call, ElementKind::Job, subagent(id, title, started), "");
+        insert(&mut dom, call, ElementKind::Job, subagent(id, Some(title), Some(started)), "");
     }
     assert_eq!(titles(latest_subagent_jobs(&dom)), ["Oak resumed", "Elm"]);
 }
@@ -62,7 +59,7 @@ fn presence_and_waiting_order_keep_running_before_waiting_for_input() {
         ("running", "Running", "read-only", "running", false, 100),
         ("idle", "Idle", "read-only", "done", false, 50),
     ] {
-        let attrs = subagent(id, title, started).into_iter().chain([
+        let attrs = subagent(id, Some(title), Some(started)).chain([
             (attr::DELEGATED_ACCESS, access.into()),
             (attr::SESSION, format!("child-{id}").into()),
             (attr::STATUS, status.into()),
@@ -103,20 +100,15 @@ fn finished_agent_details_keep_reported_zeros_omit_live_activity_and_hide_native
         ..Default::default()
     };
     let call = insert(&mut dom, turn, ElementKind::Call, [(attr::TOOL, "task")], "");
-    insert(&mut dom, call, ElementKind::Job, [
-        (attr::KIND, "subagent"),
-        (attr::ID, "Oak"),
-        (attr::TITLE, "Review"),
-        (attr::STATUS, "done"),
-    ], "");
-    let child_node = insert(&mut dom, call, ElementKind::Job, [
-        (attr::KIND, Value::from("subagent")),
-        (attr::ID, "Oak.Elm".into()),
+    let parent = subagent("Oak", Some("Review"), None).chain([(attr::STATUS, "done".into())]);
+    insert(&mut dom, call, ElementKind::Job, parent, "");
+    let child = subagent("Oak.Elm", None, None).chain([
         (attr::STATUS, "cancelled".into()),
         (attr::CALL, call.into()),
         (native_attr::OMP_SESSION_FILE, path.into()),
         (attr::RUN_DETAILS, snapshot.encode().into()),
-    ], "");
+    ]);
+    let child_node = insert(&mut dom, call, ElementKind::Job, child, "");
     insert(&mut dom, child_node, ElementKind::Usage, [
         (attr::INPUT_TOKENS, Value::Int(0)),
         (attr::TOTAL_TOKENS, 0_i64.into()),
