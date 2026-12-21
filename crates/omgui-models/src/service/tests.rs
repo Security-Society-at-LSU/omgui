@@ -56,10 +56,6 @@ impl HarnessAccount<Login> for InventoryHarness {
     fn write_model(&self, _: &omgui_account_api::ModelSettings) -> Result<()> { unreachable!() }
 }
 
-impl OmpProviderAccount<Login> for InventoryHarness {
-    fn login_provider(&self, _: LoginProvider) -> Result<Box<Login>> { unreachable!() }
-}
-
 struct InventoryValidator;
 
 impl SettingsValidator<serde_json::Value> for InventoryValidator {
@@ -70,7 +66,7 @@ impl SettingsValidator<serde_json::Value> for InventoryValidator {
 fn test_inventory(discovery_fails: bool, harnesses: Vec<Arc<Account>>) -> Backend {
     Backend::new(Parts {
         rpc: Arc::new(InventoryRpc { discovery_fails }),
-        omp_account: Arc::new(InventoryHarness(OMP, OMP, SignInState::SignedOut)),
+        login_provider: Box::new(|_| unreachable!()),
         validator: Arc::new(InventoryValidator),
         files: FilesSource::Fixed(OmpFiles::new("")),
         harnesses,

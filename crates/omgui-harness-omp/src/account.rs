@@ -2,15 +2,13 @@ use super::OmpProgram;
 use super::rpc::{self as wire, Command, RpcClient, SpawnOptions};
 use omgui_backend::account_support::process;
 use omgui_rpc::rpc::RpcError;
-use omgui_account_api::{CommandSpec, LoginControl, LoginKind, LoginUpdate, ModelSettings, SignInMethod, SignInState, UrlOpener};
-use omgui_account_api::ports::{AccountFuture, HarnessAccount, LoginStrategy, OmpModelConfig, OmpProviderAccount};
+use omgui_account_api::{CommandSpec, LoginControl, LoginUpdate, UrlOpener};
+use omgui_account_api::ports::{AccountFuture, LoginStrategy};
 use omgui_harness_runtime::registry::Login;
-use omgui_harness_api::unsupported;
 use omgui_settings_api::OmpFiles;
 use omgui_settings_api::validation::{OmpFilesResolver, SettingsValidator, ValidationFuture};
 use omgui_account_api::rpc::{LoginProvider, LogoutAccount, OmpRpc};
 use crate::rpc::ModelInfo;
-use omgui_settings_api::selector::THINKING_LEVELS;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Context, Errc, Error, Result, fail};
 use omgui_workload::process::NoWindow;
@@ -37,12 +35,12 @@ impl Default for OmpLaunch {
 }
 
 impl OmpLaunch {
-    fn agent_dir(&self) -> Result<PathBuf> {
+    fn files(self) -> Result<OmpFiles> {
         let executable = self.executable.path();
         let mut command = std::process::Command::new(omgui_exec::program::resolve(&executable));
         command.no_window();
-        command.args(["config", "path"]).envs(self.env.iter().cloned()).stdin(std::process::Stdio::null());
-        if let Some(cwd) = &self.cwd {
+        command.args(["config", "path"]).envs(self.env).stdin(std::process::Stdio::null());
+        if let Some(cwd) = self.cwd {
             command.current_dir(cwd);
         }
         let command = track(&mut command, Owner::Job("OMP config path".into())).context("enrolling OMP config path")?;
@@ -51,11 +49,7 @@ impl OmpLaunch {
         if !out.status.success() || dir.is_empty() {
             return fail(Errc::Io, format!("`omp config path` failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
-        Ok(PathBuf::from(dir))
-    }
-
-    fn files(&self) -> Result<OmpFiles> {
-        Ok(OmpFiles::new(self.agent_dir()?))
+        Ok(OmpFiles::new(dir))
     }
 }
 
@@ -118,7 +112,7 @@ impl Client {
         self.rpc.request(command).await.map_err(rpc_error)
     }
 
-    async fn login(&self, provider_id: &str, ui: UnboundedSender<wire::UiRequest>) -> Result<String> {
+    async fn login(&self, provider_id: &str, ui: UnboundedSender<wire::UiRequest>) -> Result<()> {
         {
             let mut slot = self.login.locked();
             if slot.as_ref().is_some_and(|running| !running.is_closed()) {
@@ -128,7 +122,7 @@ impl Client {
         }
         let result = self.request::<Json>(Command::Login { provider_id: provider_id.to_owned() }).await;
         self.login.locked().take();
-        result.map(|_| provider_id.to_owned())
+        result.map(drop)
     }
 }
 
@@ -140,6 +134,10 @@ pub struct OmpService {
 impl OmpService {
     pub fn new(launch: OmpLaunch) -> Self {
         Self { launch, client: tokio::sync::Mutex::new(None) }
+    }
+
+    pub fn login_provider(self: &Arc<Self>, provider: LoginProvider, opener: Arc<dyn UrlOpener>) -> Box<Login> {
+        Box::new(OmpOAuthLogin { rpc: self.clone(), opener, provider })
     }
 
     pub async fn session_model(&self) -> Result<(Option<String>, Option<String>)> {
@@ -217,63 +215,6 @@ impl OmpRpc<serde_json::Map<String, Json>> for OmpService {
     }
 }
 
-pub struct OmpAccount {
-    pub rpc: Arc<OmpService>,
-    pub opener: Arc<dyn UrlOpener>,
-    pub launch: OmpLaunch,
-    pub config: &'static dyn OmpModelConfig,
-}
-
-impl HarnessAccount<Login> for OmpAccount {
-    fn id(&self) -> &'static str {
-        super::HARNESS
-    }
-
-    fn name(&self) -> &'static str {
-        crate::BACKEND.label
-    }
-
-    fn sign_in_state(&self) -> AccountFuture<'_, SignInState> {
-        Box::pin(async move {
-            match self.rpc.get_login_providers().await {
-                Ok(providers) if providers.iter().any(|provider| provider.authenticated) => SignInState::SignedIn { method: SignInMethod::OAuthToken, account: None },
-                Ok(_) => SignInState::SignedOut,
-                Err(error) => SignInState::Unknown { reason: error.to_string() },
-            }
-        })
-    }
-
-    fn login(&self, _: LoginKind) -> Result<Box<Login>> {
-        Err(unsupported("omp", "login without a provider"))
-    }
-
-    fn logout_command(&self) -> Option<CommandSpec> {
-        None
-    }
-
-    fn efforts(&self) -> &'static [&'static str] {
-        &THINKING_LEVELS
-    }
-
-    fn config_path(&self) -> Option<PathBuf> {
-        self.launch.files().ok().map(|files| files.config())
-    }
-
-    fn read_model(&self) -> Result<ModelSettings> {
-        self.config.read(&self.launch.files()?.config())
-    }
-
-    fn write_model(&self, settings: &ModelSettings) -> Result<()> {
-        self.config.write(&self.launch.files()?.config(), settings)
-    }
-}
-
-impl OmpProviderAccount<Login> for OmpAccount {
-    fn login_provider(&self, provider: LoginProvider) -> Result<Box<Login>> {
-        Ok(Box::new(OmpOAuthLogin { rpc: self.rpc.clone(), opener: self.opener.clone(), provider }))
-    }
-}
-
 struct OmpOAuthLogin {
     rpc: Arc<OmpService>,
     opener: Arc<dyn UrlOpener>,
@@ -332,7 +273,7 @@ impl OmpOAuthLogin {
                         if !self.handle_ui(request, &updates, &mut pending).await { return; }
                     }
                     let update = match result {
-                        Ok(_) => LoginUpdate::Succeeded { account: None },
+                        Ok(()) => LoginUpdate::Succeeded { account: None },
                         Err(err) => LoginUpdate::Failed(err.to_string()),
                     };
                     let _ = updates.send(update).await;
@@ -341,9 +282,7 @@ impl OmpOAuthLogin {
             }
         }
     }
-}
 
-impl OmpOAuthLogin {
     async fn handle_ui(&self, request: wire::UiRequest, updates: &mpsc::Sender<LoginUpdate>, pending: &mut Option<String>) -> bool {
         let update = match request {
             wire::UiRequest::OpenUrl { url, launch_url, instructions, .. } => {
@@ -373,20 +312,11 @@ impl OmpOAuthLogin {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct OmpSettingsValidator {
-    program: OmpProgram,
-}
-
-impl OmpSettingsValidator {
-    pub fn new(program: OmpProgram) -> Self {
-        Self { program }
-    }
-
-    async fn command(&self, text: &str, file: &str, args: &[&str]) -> Result<String> {
+impl OmpProgram {
+    async fn validate_file(&self, text: &str, file: &str, args: &[&str]) -> Result<String> {
         let dir = tempfile::tempdir().context("creating a temporary omp agent directory")?;
         std::fs::write(dir.path().join(file), text).with_context(|| format!("writing a temporary {file}"))?;
-        let mut spec = CommandSpec::new(self.program.path().as_ref(), args.iter().copied());
+        let mut spec = CommandSpec::new(self.path().as_ref(), args.iter().copied());
         let agent_dir = dir.path().to_string_lossy().into_owned();
         spec.env.extend([("PI_CODING_AGENT_DIR".into(), agent_dir), ("OMP_PROFILE".into(), "default".into()), ("PI_CONFIG_FILES".into(), String::new())]);
         spec.current_dir = Some(dir.path().to_path_buf());
@@ -406,10 +336,10 @@ impl OmpSettingsValidator {
     }
 }
 
-impl SettingsValidator<Json> for OmpSettingsValidator {
+impl SettingsValidator<Json> for OmpProgram {
     fn check_config<'a>(&'a self, text: &'a str, expected: &'a [(String, Json)]) -> ValidationFuture<'a, ()> {
         Box::pin(async move {
-            let stdout = self.command(text, "config.yml", &["config", "list", "--scope", "global", "--json"]).await?;
+            let stdout = self.validate_file(text, "config.yml", &["config", "list", "--scope", "global", "--json"]).await?;
             let values: Json = serde_json::from_str(&stdout).context("omp config list --json")?;
             match expected.iter().find(|(key, value)| values[key.as_str()]["value"] != *value) {
                 Some((key, _)) => fail(Errc::Rejected, format!("omp rejected config.yml: omp did not accept setting {key}")),
@@ -420,7 +350,7 @@ impl SettingsValidator<Json> for OmpSettingsValidator {
 
     fn check_models<'a>(&'a self, text: &'a str) -> ValidationFuture<'a, ()> {
         Box::pin(async move {
-            self.command(text, "models.yml", &["models", "ls", "--json", "--no-extensions"]).await.map(drop)
+            self.validate_file(text, "models.yml", &["models", "ls", "--json", "--no-extensions"]).await.map(drop)
         })
     }
 }

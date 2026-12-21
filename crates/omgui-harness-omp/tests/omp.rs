@@ -2769,7 +2769,7 @@ async fn the_validator_runs_omp_in_a_temporary_agent_dir_and_reports_refusals() 
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeProcess::install(dir.path(), "").unwrap();
     std::fs::write(dir.path().join("config-response"), r#"{"modelRoles":{"value":{"smol":"openai/gpt"}}}"#).unwrap();
-    let validator = omgui_harness_omp::account::OmpSettingsValidator::new(fake.executable().to_owned().into());
+    let validator = omgui_harness_omp::OmpProgram::from(fake.executable().to_owned());
     let roles = |smol: &str| [("modelRoles".to_owned(), json!({"smol": smol}))];
     validator.check_config("modelRoles:\n  smol: openai/gpt\n", &roles("openai/gpt")).await.unwrap();
     assert_eq!(validator.check_config("", &roles("x/y")).await.unwrap_err().code, Errc::Rejected);

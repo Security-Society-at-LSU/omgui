@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::Path, sync::{Arc, Mutex}, time::{Duration,
 use futures::{TryFutureExt, future::join_all};
 use crate::login::{Auth, Credential, ProviderEntry, ProviderKey, Removal};
 use omgui_account_api::{CommandSpec, LoginControl, LoginKind, LoginUpdate, SignInMethod, SignInState};
-use omgui_account_api::ports::{HarnessAccount, LoginStrategy, OmpProviderAccount};
+use omgui_account_api::ports::{HarnessAccount, LoginStrategy};
 use omgui_account_api::rpc::{self, LoginProvider, OmpRpc};
 use omgui_exec::exec;
 use omgui_model_config::{config::OmpConfig, keys::{self, KeySource}, models_yml::ModelsYml};
@@ -30,7 +30,7 @@ pub enum FilesSource {
 
 pub struct Parts {
     pub rpc: Arc<dyn OmpRpc<Extra>>,
-    pub omp_account: Arc<dyn OmpProviderAccount<Login>>,
+    pub login_provider: Box<dyn Fn(LoginProvider) -> Box<Login> + Send + Sync>,
     pub files: FilesSource,
     pub validator: Arc<dyn SettingsValidator<serde_json::Value>>,
     pub harnesses: Vec<Arc<Account>>,
@@ -227,7 +227,7 @@ impl Backend {
         let (strategy, harness) = if key.harness == OMP {
             let known = self.0.login_providers.locked().iter().find(|p| p.id == key.provider).cloned();
             let provider = known.unwrap_or_else(|| LoginProvider { id: key.provider.clone(), name: key.provider, available: true, authenticated: false });
-            (self.0.parts.omp_account.login_provider(provider)?, None)
+            ((self.0.parts.login_provider)(provider), None)
         } else {
             let harness = self.harness(&key.harness)?;
             (harness.login(LoginKind::Browser)?, Some(harness))
