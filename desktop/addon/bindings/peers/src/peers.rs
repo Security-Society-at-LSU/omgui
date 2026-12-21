@@ -376,23 +376,17 @@ async fn load_config(lease: &Lease) -> Result<(Vec<String>, bool)> {
 fn screen_json(inner: &Inner) -> Value {
     match &inner.screen {
         Screen::Panel => json!({ "kind": "panel" }),
-        Screen::Folder(folder) => {
-            let mut screen = json!({
-                "kind": "folder",
-                "id": inner.screen_id.to_string(),
-                "peer": folder.share.peer,
-                "peerName": folder.share.name,
-                "folder": folder.share.path,
-                "canWrite": folder.share.can_write,
-                "path": folder.path,
-                "entries": [],
-                "file": folder.file.as_ref().map(|file| json!({ "path": file.path, "size": file.size, "binary": file.text.is_none() })),
-            });
-            screen["entries"] = folder.entries.iter().map(|entry| json!({
-                "name": entry.name, "dir": entry.dir, "size": entry.size,
-            })).collect();
-            screen
-        }
+        Screen::Folder(folder) => json!({
+            "kind": "folder",
+            "id": inner.screen_id.to_string(),
+            "peer": folder.share.peer,
+            "peerName": folder.share.name,
+            "folder": folder.share.path,
+            "canWrite": folder.share.can_write,
+            "path": folder.path,
+            "entries": folder.entries,
+            "file": folder.file.as_ref().map(|file| json!({ "path": file.path, "size": file.size, "binary": file.text.is_none() })),
+        }),
         Screen::Remote { binding, peer_name } => {
             let title = binding.journal().ok().and_then(|writer| writer.with_dom(omgui_core_api::session::title)).filter(|title| !title.is_empty());
             let ended = binding.ended();
@@ -452,10 +446,12 @@ async fn snapshot(Request { lease, app, slot }: &Request) -> Result<Value> {
 
     let remote = app.cached_remote_sessions();
     let peers = node.peers();
+    let nearby = node.nearby();
+    let names: HashMap<_, _> = nearby.iter().filter_map(|peer| Some((peer.key, peer.name.as_ref()?))).collect();
     let known: HashMap<_, _> = peers.iter().map(|peer| (peer.key, peer)).collect();
     let online = |key: NodeId| known.get(&key).is_some_and(|peer| peer.online);
     let name = |key: &NodeId| known.get(key).and_then(|peer| peer.name.as_ref()).filter(|name| !name.is_empty())
-        .cloned().unwrap_or_else(|| node.peer_name(key));
+        .or_else(|| names.get(key).copied()).cloned().unwrap_or_else(|| key.fmt_short());
     let resources = resources(&node, hosts);
     let key_source = match &status.key_source {
         KeySource::Keychain => "OS keychain".to_owned(),
@@ -479,9 +475,9 @@ async fn snapshot(Request { lease, app, slot }: &Request) -> Result<Value> {
         "protocol": match peer.shared_protocol { Some(true) => "Shared protocol available", Some(false) => "No shared protocol", None => "Not contacted yet" },
         "hasAddress": !peer.addresses.is_empty(),
     })).collect();
-    view["nearby"] = node.nearby().iter().filter(|nearby| !known.contains_key(&nearby.key)).map(|nearby| json!({
+    view["nearby"] = nearby.iter().filter(|nearby| !known.contains_key(&nearby.key)).map(|nearby| json!({
         "key": nearby.key.to_string(),
-        "name": node.peer_name(&nearby.key),
+        "name": name(&nearby.key),
         "source": match nearby.source {
             NearbySource::Mdns => "LAN (mDNS)",
             NearbySource::Tailscale => "Tailscale",
@@ -957,8 +953,8 @@ async fn peers_answer_remote_decision(data_dir: String, screen: String, decision
     let lease = Lease::acquire(data_dir).await?;
     let binding = remote_binding(&lease, &screen).await?;
     require_drive(&binding)?;
-    let dom = binding.snapshot().operation("Read the remote session")?;
-    let (id, reply) = (host().decision)(&dom, &decision, values, reason)?;
+    let (id, reply) = binding.journal().operation("Read the remote session")?
+        .with_dom(|dom| (host().decision)(dom, &decision, values, reason))?;
     binding.answer(id, Answer { by: String::new(), ..reply }).await.operation("Answer the remote session")
 }
 
@@ -1066,10 +1062,12 @@ mod tests {
             let share = || Arc::new(Share { peer: peer.clone(), name: "Studio".into(), path: "/srv".into(), can_write: false });
             slot.inner.lock().await.open_screen(Screen::Folder(Folder {
                 share: share(),
+                entries: vec![FolderEntry { name: "a".into(), dir: false, size: 6 }],
                 file: Some(OpenFile { path: "a".into(), size: 6, text: Some("secret".into()) }),
                 ..Default::default()
             }));
             let view = response(peers_snapshot(dir.into()).await);
+            assert_eq!(view["screen"]["entries"], json!([{"name":"a","dir":false,"size":6}]));
             assert_eq!(view["screen"]["file"], json!({"path":"a","size":6,"binary":false}));
             assert_eq!(peers_folder_file_text(dir.into(), "1".into(), "b".into()).await.unwrap(), None);
             rejects(peers_save_folder_file(dir.into(), "1".into(), "a".into(), "edit".into()).await, "Studio shared this folder read only");

@@ -55,35 +55,32 @@ impl LocalSession {
 
 pub(crate) struct Sessions {
     pub library: Arc<Library>,
-    cache: Mutex<HashMap<String, LocalSession>>,
+    cache: Mutex<HashMap<String, Arc<LocalSession>>>,
 }
 
 impl Sessions {
     pub fn new(library: Arc<Library>) -> Self { Self { library, cache: Mutex::default() } }
 
-    pub fn list(&self) -> Vec<LocalSession> {
+    pub fn list(&self) -> Vec<Arc<LocalSession>> {
         let Ok(listings) = self.library.store().list() else { return Vec::new() };
-        let mut out: Vec<LocalSession> = listings
-            .into_iter()
-            .filter_map(|listing| match listing {
-                Listing::Session(info) => Some(info),
-                Listing::Unreadable { .. } => None,
-            })
-            .filter_map(|info| match self.library.live_writer(&info.id) {
-                Some(writer) => writer.is_writer().then(|| writer.with_dom(LocalSession::from_dom)).flatten(),
+        let mut out: Vec<_> = listings.into_iter().filter_map(|listing| {
+            let Listing::Session(info) = listing else { return None };
+            match self.library.live_writer(&info.id) {
+                Some(writer) if writer.is_writer() => writer.with_dom(LocalSession::from_dom).map(Arc::new),
+                Some(_) => None,
                 None => self.closed(&info.id, info.last_seq),
-            })
-            .collect();
+            }
+        }).collect();
         out.sort_by(|a, b| b.facts.created_ms.cmp(&a.facts.created_ms).then_with(|| a.facts.id.cmp(&b.facts.id)));
         out
     }
 
-    fn closed(&self, id: &str, seq: u64) -> Option<LocalSession> {
+    fn closed(&self, id: &str, seq: u64) -> Option<Arc<LocalSession>> {
         let mut cache = self.cache.locked();
         if let Some(session) = cache.get(id).filter(|s| s.last_seq == seq) {
             return Some(session.clone());
         }
-        let session = LocalSession::from_dom(&*self.library.load(id)?)?;
+        let session = Arc::new(LocalSession::from_dom(&*self.library.load(id)?)?);
         cache.insert(id.to_owned(), session.clone());
         Some(session)
     }

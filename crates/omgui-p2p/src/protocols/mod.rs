@@ -201,12 +201,12 @@ impl Router {
         }
     }
 
-    pub fn dispatch(&self, conn: Connection) {
-        match self.routes.get(conn.alpn()) {
+    pub fn dispatch(&self, conn: Arc<Connection>) {
+        match self.routes.get(conn.alpn.as_slice()) {
             Some(protocol) => {
                 tokio::spawn(protocol.clone().accept(self.node.clone(), conn));
             }
-            None => conn.close(0x404, b"no handler"),
+            None => conn.close(0x404, "no handler"),
         }
     }
 }
@@ -219,8 +219,8 @@ impl Protocol {
         }
     }
 
-    async fn accept(self, node: Weak<Inner>, conn: Connection) {
-        let peer = conn.remote();
+    async fn accept(self, node: Weak<Inner>, conn: Arc<Connection>) {
+        let peer = conn.peer;
         while let Ok(mut stream) = conn.accept_stream().await {
             let Some(inner) = node.upgrade() else { return };
             let permit = match inner.protocols.streams.try_reserve(peer, 1) {
@@ -235,7 +235,7 @@ impl Protocol {
             tokio::spawn(async move {
                 let _permit = permit;
                 let node = Node(inner);
-                if conn.alpn() != wire::CONTROL {
+                if conn.alpn.as_slice() != wire::CONTROL {
                     node.peer_connected(peer);
                 }
                 let serve = async {
@@ -263,7 +263,7 @@ impl Protocol {
     }
 }
 
-pub(crate) async fn open(node: &Node, peer: NodeId, label: &[u8], opening: &impl prost::Message) -> Result<(Connection, Stream)> {
+pub(crate) async fn open(node: &Node, peer: NodeId, label: &[u8], opening: &impl prost::Message) -> Result<(Arc<Connection>, Stream)> {
     let timeout = node.0.config.limits.handshake_idle_timeout;
     let conn = node.dial(peer, label).await?;
     node.peer_connected(peer);
@@ -278,7 +278,7 @@ pub(crate) async fn open(node: &Node, peer: NodeId, label: &[u8], opening: &impl
         Ok::<(), Error>(())
     };
     if let Err(error) = handshake.await {
-        conn.close(0, b"handshake failed");
+        conn.close(0, "handshake failed");
         return Err(error);
     }
     Ok((conn, stream))

@@ -19,12 +19,7 @@ const LIST_ENTRY_OVERHEAD: usize = 64;
 
 mod fs;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FolderEntry {
-    pub name: String,
-    pub dir: bool,
-    pub size: u64,
-}
+pub use crate::wire::FolderEntry;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SharedFolder {
@@ -36,12 +31,6 @@ pub struct SharedFolder {
 omgui_util_api::str_enum! { Op { List => "list", Read => "read", Write => "write" } }
 
 type Closed = watch::Receiver<bool>;
-
-struct CancelOnDrop<'a>(&'a AtomicBool);
-
-impl Drop for CancelOnDrop<'_> {
-    fn drop(&mut self) { self.0.store(true, Ordering::Release); }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
@@ -143,7 +132,7 @@ async fn run_cancellable<T>(closed: &Closed, fut: impl Future<Output = Result<T>
 }
 
 pub(crate) async fn serve(node: &Node, conn: &Connection, stream: &mut Stream) -> Result<()> {
-    serve_inner(&node.0.grants, conn.remote(), stream, conn.closed_watch(), node.0.protocols.folder.clone()).await
+    serve_inner(&node.0.grants, conn.peer, stream, conn.closed_watch(), node.0.protocols.folder.clone()).await
 }
 
 async fn serve_inner(grants: &GrantService, peer: NodeId, stream: &mut Stream, closed: Closed, state: Arc<State>) -> Result<()> {
@@ -167,7 +156,7 @@ async fn serve_inner(grants: &GrantService, peer: NodeId, stream: &mut Stream, c
         folder: request.folder,
         path: request.path,
     });
-    let _cancel = CancelOnDrop(&operation.dropped);
+    let _cancel = scopeguard::guard(&operation.dropped, |flag| flag.store(true, Ordering::Release));
     operation.serve(stream, request.size).await
 }
 
@@ -458,7 +447,7 @@ async fn request(node: &Node, peer: NodeId, op: Op, folder: &str, path: &str, up
         Ok(())
     }
     .await;
-    conn.close(0, b"done");
+    conn.close(0, "done");
     result
 }
 
@@ -470,12 +459,16 @@ pub(crate) async fn list_remote(node: &Node, peer: NodeId, folder: &str, path: &
         if out.len().saturating_add(reply.entries.len()) > limits.max_folder_list_entries {
             return Err(protocol("folder listing exceeds entry limit"));
         }
-        for entry in reply.entries {
+        for entry in &reply.entries {
             total_bytes = total_bytes.saturating_add(entry.name.len().saturating_add(LIST_ENTRY_OVERHEAD));
             if total_bytes > limits.max_folder_list_bytes {
                 return Err(protocol("folder listing exceeds size limit"));
             }
-            out.push(FolderEntry { name: entry.name, dir: entry.dir, size: entry.size });
+        }
+        if out.is_empty() {
+            out = reply.entries;
+        } else {
+            out.extend(reply.entries);
         }
         Ok(reply.done)
     })

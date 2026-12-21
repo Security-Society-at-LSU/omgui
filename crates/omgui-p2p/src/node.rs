@@ -335,7 +335,7 @@ impl Node {
             return self.changed();
         }
         if self.0.grants.holds_from(&peer) {
-            if let Err(error) = self.list_remote(&peer.to_string()).await { tracing::debug!(%peer, %error, "listing shared sessions failed"); }
+            if let Err(error) = self.refresh_sessions(peer, |_| ()).await { tracing::debug!(%peer, %error, "listing shared sessions failed"); }
         } else if self.0.remote.locked().remove(&peer).is_some() {
             self.changed();
         }
@@ -360,7 +360,7 @@ impl Node {
         Hello { app_version: self.0.config.app_version.clone(), protocols: protocols.collect(), name: self.0.config.name.clone(), port }
     }
 
-    pub(crate) async fn dial(&self, peer: NodeId, label: &[u8]) -> Result<Connection> {
+    pub(crate) async fn dial(&self, peer: NodeId, label: &[u8]) -> Result<Arc<Connection>> {
         let (net, hints) = (self.network()?, self.0.peers.hints(&peer));
         tokio::time::timeout(CALL_TIMEOUT, net.dial(peer, &hints, label)).await.map_err(|_| timed_out("dialing the peer"))?
     }
@@ -375,7 +375,7 @@ impl Node {
         if answer.is_ok() {
             self.deliver_waiting(&conn).await;
         }
-        conn.close(0, b"done");
+        conn.close(0, "done");
         answer
     }
 
@@ -388,7 +388,7 @@ impl Node {
             match node.dial(peer, wire::CONTROL).await {
                 Ok(conn) => {
                     node.deliver_waiting(&conn).await;
-                    conn.close(0, b"done");
+                    conn.close(0, "done");
                 }
                 Err(error) => tracing::debug!(%peer, %error, "waiting grants could not reach the holder"),
             }
@@ -515,7 +515,7 @@ impl Node {
 
     async fn deliver_waiting(&self, conn: &Connection) {
         let grants = &self.0.grants;
-        let peer = conn.remote();
+        let peer = conn.peer;
         let waiting: Vec<_> = grants.undelivered.locked().extract_if(|_, holder| *holder == peer).collect();
         for (id, holder) in waiting {
             let fresh = match grants.store.renew(&id, &holder, self.now_ms()) {
@@ -582,9 +582,7 @@ impl Node {
     }
 
     pub fn add_protocol(&self, protocol: AddedProtocol) {
-        let added = &mut self.0.state.locked().added;
-        added.retain(|known| known.label() != protocol.label());
-        added.push(protocol);
+        protocol.register(&mut self.0.state.locked().added);
     }
 
     pub async fn open_stream(&self, peer: NodeId, name: &'static str, version: u32) -> Result<Stream> { extra::open(self, peer, name, version).await }
@@ -627,11 +625,15 @@ impl Node {
     }
 
     pub async fn list_remote(&self, peer: &str) -> Result<Vec<RemoteSession>> {
-        let peer = Self::parse_key(peer)?;
+        self.refresh_sessions(Self::parse_key(peer)?, <[RemoteSession]>::to_vec).await
+    }
+
+    async fn refresh_sessions<T>(&self, peer: NodeId, read: impl FnOnce(&[RemoteSession]) -> T) -> Result<T> {
         let sessions = session::list(self, peer).await?;
-        self.0.remote.locked().insert(peer, sessions.clone());
+        let result = read(&sessions);
+        self.0.remote.locked().insert(peer, sessions);
         self.changed();
-        Ok(sessions)
+        Ok(result)
     }
 
     pub fn remote_sessions(&self) -> Vec<RemoteSession> {
@@ -645,7 +647,7 @@ impl Node {
     pub async fn fork_remote(&self, peer: &str, session: &str) -> Result<String> {
         let peer = Self::parse_key(peer)?;
         let (conn, _, seed) = session::subscribe(self, peer, session).await?;
-        conn.close(0, b"closed");
+        conn.close(0, "closed");
         let new_id = omgui_id::unique(&format!("{session}-fork"));
         seed.fork(self.0.sessions.library.store(), &new_id, peer, self.key())?;
         Ok(new_id)

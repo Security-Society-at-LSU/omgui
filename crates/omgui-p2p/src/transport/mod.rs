@@ -9,7 +9,6 @@ use omgui_net::NetdClient;
 use omgui_util_api::error::{Errc, OrCode, Result};
 use omgui_util_api::LockExt;
 use serde_json::{Value, json};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -70,23 +69,18 @@ pub(crate) struct Bound {
     pub mdns: Availability,
 }
 
-#[derive(Clone)]
-pub(crate) struct Connection {
-    inner: Arc<ConnectionInner>,
-}
-
 struct QueuedStream {
     stream: Stream,
     _pending: QuotaReservation,
 }
 
-struct ConnectionInner {
+pub(crate) struct Connection {
     netd: Arc<NetdClient>,
     conn_id: u64,
-    peer: NodeId,
-    alpn: Vec<u8>,
-    kind: TransportKind,
-    remote_addr: Option<SocketAddr>,
+    pub peer: NodeId,
+    pub alpn: Vec<u8>,
+    pub kind: TransportKind,
+    pub remote_addr: Option<SocketAddr>,
     inbound: tokio::sync::Mutex<mpsc::Receiver<QueuedStream>>,
     done: watch::Sender<bool>,
     _permit: Option<QuotaReservation>,
@@ -124,7 +118,7 @@ impl Connection {
         (kind, remote_addr): (TransportKind, Option<SocketAddr>),
         state: &Mutex<ConnState>,
         permit: Option<QuotaReservation>,
-    ) -> Self {
+    ) -> Arc<Self> {
         let (streams, inbound) = mpsc::channel(INBOUND_QUEUE);
         let mut state = state.locked();
         let closed = state.stopped || state.closed_ids.remove(&conn_id);
@@ -133,59 +127,50 @@ impl Connection {
             state.conns.insert(conn_id, Link { peer, streams, done: done.clone() });
         }
         drop(state);
-        Self {
-            inner: Arc::new(ConnectionInner {
-                netd,
-                conn_id,
-                peer,
-                alpn,
-                kind,
-                remote_addr,
-                inbound: tokio::sync::Mutex::new(inbound),
-                done,
-                _permit: permit,
-            }),
-        }
+        Arc::new(Self {
+            netd,
+            conn_id,
+            peer,
+            alpn,
+            kind,
+            remote_addr,
+            inbound: tokio::sync::Mutex::new(inbound),
+            done,
+            _permit: permit,
+        })
     }
 
-    pub fn remote(&self) -> NodeId { self.inner.peer }
-
-    pub fn alpn(&self) -> &[u8] { &self.inner.alpn }
-
-    pub fn kind(&self) -> TransportKind { self.inner.kind }
-    pub fn remote_addr(&self) -> Option<SocketAddr> { self.inner.remote_addr }
-    pub(crate) fn closed_watch(&self) -> watch::Receiver<bool> { self.inner.done.subscribe() }
+    pub(crate) fn closed_watch(&self) -> watch::Receiver<bool> { self.done.subscribe() }
 
     pub async fn open_stream(&self) -> Result<Stream> {
-        let resp: Value = self.inner.netd.call("p2p.open_stream", &json!({ "conn_id": self.inner.conn_id }))
-            .await.map_err(|e| omgui_util_api::error::err(e.code, format!("opening a stream on {}: {}", self.inner.peer, e.message)))?;
+        let resp: Value = self.netd.call("p2p.open_stream", &json!({ "conn_id": self.conn_id }))
+            .await.map_err(|e| omgui_util_api::error::err(e.code, format!("opening a stream on {}: {}", self.peer, e.message)))?;
         let token = hex16(resp.get("stream_token").and_then(Value::as_str).ok_or_else(|| protocol("p2p.open_stream returned no stream_token"))?)?;
-        let (recv, send) = self.inner.netd.open_data_stream(token).await.map_err(|e| omgui_util_api::error::err(e.code, format!("connecting the stream pipe: {}", e.message)))?;
+        let (recv, send) = self.netd.open_data_stream(token).await.map_err(|e| omgui_util_api::error::err(e.code, format!("connecting the stream pipe: {}", e.message)))?;
         Ok(Stream { send, recv })
     }
 
     pub async fn accept_stream(&self) -> Result<Stream> {
-        let mut inbound = self.inner.inbound.lock().await;
+        let mut inbound = self.inbound.lock().await;
         next_stream(&mut inbound, self.closed_watch()).await
     }
 
-    pub fn close(&self, code: u32, reason: &[u8]) {
-        let reason = String::from_utf8_lossy(reason);
-        self.inner.done.send_replace(true);
-        spawn_best_effort(close_conn(self.inner.netd.clone(), self.inner.conn_id, code, Cow::Owned(reason.into_owned())));
+    pub fn close(&self, code: u32, reason: &'static str) {
+        self.done.send_replace(true);
+        spawn_best_effort(close_conn(self.netd.clone(), self.conn_id, code, reason));
     }
 
 }
 
-impl Drop for ConnectionInner {
+impl Drop for Connection {
     fn drop(&mut self) {
         if !self.done.send_replace(true) {
-            spawn_best_effort(close_conn(self.netd.clone(), self.conn_id, 0, Cow::Borrowed("connection handles dropped")));
+            spawn_best_effort(close_conn(self.netd.clone(), self.conn_id, 0, "connection handles dropped"));
         }
     }
 }
 
-async fn close_conn(netd: Arc<NetdClient>, conn_id: u64, code: u32, reason: Cow<'static, str>) {
+async fn close_conn(netd: Arc<NetdClient>, conn_id: u64, code: u32, reason: &'static str) {
     if let Err(error) = netd.call::<_, Value>("p2p.close_conn", &json!({ "conn_id": conn_id, "code": code, "reason": reason })).await {
         tracing::debug!(%error, "closing connection {} failed", conn_id);
     }
@@ -315,7 +300,7 @@ async fn run_events(
                             let timeout = inbound.attach_timeout;
                             spawn_best_effort(async move {
                                 let _permit = permit;
-                                let _ = tokio::time::timeout(timeout, close_conn(netd, conn_id, CLOSE_BUSY, Cow::Borrowed("busy"))).await;
+                                let _ = tokio::time::timeout(timeout, close_conn(netd, conn_id, CLOSE_BUSY, "busy")).await;
                             });
                         }
                         continue;
@@ -419,12 +404,11 @@ impl Net {
         Ok((Self { netd, state, events }, Bound { udp, tcp, mdns }))
     }
 
-    pub async fn dial(&self, peer: NodeId, hints: &[SocketAddr], alpn: &[u8]) -> Result<Connection> {
-        let hint_strs: Vec<String> = hints.iter().map(|addr| addr.to_string()).collect();
+    pub async fn dial(&self, peer: NodeId, hints: &[SocketAddr], alpn: &[u8]) -> Result<Arc<Connection>> {
         let label = alpn_text(alpn)?;
         let resp: Value = self.netd.call("p2p.dial", &json!({
             "peer_hex": HEXLOWER.encode(peer.as_bytes()),
-            "hints": hint_strs,
+            "hints": hints,
             "alpn": label,
         })).await.map_err(|e| omgui_util_api::error::err(e.code, format!("connecting to {peer}: {}", e.message)))?;
         let conn_id = resp.get("conn_id").and_then(Value::as_u64).ok_or_else(|| protocol("p2p.dial returned no conn_id"))?;

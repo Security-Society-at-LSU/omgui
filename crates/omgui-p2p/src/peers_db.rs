@@ -86,14 +86,16 @@ impl PeerDirectory {
     pub fn list(&self) -> Vec<PeerInfo> {
         let db = self.db.locked();
         let Ok(mut stmt) = db.prepare(&format!("{COLUMNS} ORDER BY key")) else { return Vec::new() };
-        let peers: Vec<PeerInfo> = stmt.query_map([], row).map(|rows| rows.flatten().collect()).unwrap_or_default();
+        let mut peers: Vec<PeerInfo> = stmt.query_map([], row).map(|rows| rows.flatten().collect()).unwrap_or_default();
         let seen = self.seen.locked();
-        peers.into_iter().map(|mut peer| {
+        for peer in &mut peers {
             peer.transport = seen.transports.get(&peer.key).copied().filter(|_| peer.online);
-            peer.protocols = seen.protocols.get(&peer.key).cloned().unwrap_or_default();
-            peer.shared_protocol = seen.protocols.contains_key(&peer.key).then(|| peer.protocols.iter().any(|p| p.as_bytes() == wire::SESSION));
-            peer
-        }).collect()
+            if let Some(protocols) = seen.protocols.get(&peer.key) {
+                peer.shared_protocol = Some(protocols.iter().any(|p| p.as_bytes() == wire::SESSION));
+                peer.protocols.clone_from(protocols);
+            }
+        }
+        peers
     }
 
     pub fn keys(&self) -> Vec<NodeId> { self.list().into_iter().map(|p| p.key).collect() }

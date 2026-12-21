@@ -43,7 +43,7 @@ async fn send_idle(tx: &mut SendHalf, body: Body, limit: Duration) -> Result<()>
     wire::send_idle(tx, &Frame::from(body), limit).await
 }
 
-fn refusal(error: impl ToString) -> Body { Body::Ack(Ack { error: error.to_string() }) }
+fn refusal(error: impl Into<String>) -> Body { Body::Ack(Ack { error: error.into() }) }
 
 fn ack(result: Result<()>) -> Body { refusal(result.err().map(|e| e.to_string()).unwrap_or_default()) }
 
@@ -71,8 +71,8 @@ fn visible(node: &Node, peer: NodeId) -> Vec<SessionEntry> {
         let partial = actions.is_empty() && session.turns.iter().any(|t| access.turn_visible(&peer, &session.facts, t.id));
         (!actions.is_empty() || partial).then(|| SessionEntry {
             title: if actions.contains(&Action::View) { session.label() } else { String::new() },
-            id: session.facts.id,
-            harness: session.harness,
+            id: session.facts.id.clone(),
+            harness: session.harness.clone(),
             created_ms: session.facts.created_ms,
             actions: actions.iter().map(|a| a.as_str().to_owned()).collect(),
             partial,
@@ -193,12 +193,12 @@ fn driven(writer: &SessionWriter, projection: &Projection, access: &GrantAccess,
     }
 }
 
-async fn request(node: &Node, peer: NodeId, request: Body) -> Result<(Connection, Stream)> { super::open(node, peer, wire::SESSION, &Frame::from(request)).await }
+async fn request(node: &Node, peer: NodeId, request: Body) -> Result<(Arc<Connection>, Stream)> { super::open(node, peer, wire::SESSION, &Frame::from(request)).await }
 
 pub(crate) async fn list(node: &Node, peer: NodeId) -> Result<Vec<RemoteSession>> {
     let (conn, mut stream) = request(node, peer, Body::ListSessions(ListSessions {})).await?;
     let answer = wire::expect_idle::<Frame>(&mut stream.recv, node.0.config.limits.io_idle_timeout).await;
-    conn.close(0, b"done");
+    conn.close(0, "done");
     let Some(Body::SessionList(list)) = answer?.body else { return Err(protocol("expected the session list")) };
     Ok(list.sessions.into_iter().map(|entry| RemoteSession {
         peer,
@@ -242,37 +242,36 @@ impl Replies {
 
 pub struct RemoteView {
     peer: NodeId,
-    session: String,
     actions: Vec<Action>,
     writer: Arc<SessionWriter>,
     source_seq: Arc<AtomicU64>,
     send: tokio::sync::Mutex<SendHalf>,
     replies: Arc<Mutex<Replies>>,
     pump: tokio::task::JoinHandle<()>,
-    conn: Connection,
+    conn: Arc<Connection>,
     io_limit: Duration,
 }
 
 impl Drop for RemoteView {
     fn drop(&mut self) {
         self.pump.abort();
-        self.conn.close(0, b"closed");
+        self.conn.close(0, "closed");
     }
 }
 
 impl std::fmt::Debug for RemoteView {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RemoteView").field("peer", &self.peer).field("session", &self.session).field("actions", &self.actions).finish_non_exhaustive()
+        f.debug_struct("RemoteView").field("peer", &self.peer).field("session", &self.session()).field("actions", &self.actions).finish_non_exhaustive()
     }
 }
 
-pub(crate) async fn subscribe(node: &Node, peer: NodeId, session: &str) -> Result<(Connection, Stream, Seed)> {
+pub(crate) async fn subscribe(node: &Node, peer: NodeId, session: &str) -> Result<(Arc<Connection>, Stream, Seed)> {
     let (conn, mut stream) = request(node, peer, Body::Subscribe(Subscribe { session: session.to_owned(), after_source_seq: 0, supports_continuations: true })).await?;
     let answer = wire::expect_idle::<Frame>(&mut stream.recv, node.0.config.limits.io_idle_timeout).await;
     let seed = answer.and_then(|frame| match frame.body {
         Some(Body::Seed(seed)) => Ok(seed),
         _ => Err(protocol("expected the session seed")),
-    }).inspect_err(|_| conn.close(0, b"subscribe failed"))?;
+    }).inspect_err(|_| conn.close(0, "subscribe failed"))?;
     Ok((conn, stream, seed))
 }
 
@@ -318,7 +317,7 @@ pub(crate) async fn open(node: &Node, peer: NodeId, session: &str) -> Result<Rem
     let actions = wire::actions(&seed.actions);
     let writer = Arc::new(seed.replica(session, peer, node.key(), ReplicaLog(None))?);
     let pump = tokio::spawn(pump(rx, writer.clone(), source_seq.clone(), replies.clone(), io_limit));
-    Ok(RemoteView { peer, session: session.to_owned(), actions, writer, source_seq, send: tokio::sync::Mutex::new(tx), replies, pump, conn, io_limit })
+    Ok(RemoteView { peer, actions, writer, source_seq, send: tokio::sync::Mutex::new(tx), replies, pump, conn, io_limit })
 }
 
 fn replicate(writer: &SessionWriter, patch: omgui_bus::proto::Patch) -> Result<()> {
@@ -328,12 +327,12 @@ fn replicate(writer: &SessionWriter, patch: omgui_bus::proto::Patch) -> Result<(
 
 async fn pump(mut rx: RecvHalf, writer: Arc<SessionWriter>, source: Arc<AtomicU64>, replies: Arc<Mutex<Replies>>, frame_limit: Duration) {
     let reason = loop {
-        let body = match wire::recv_framed_idle::<Frame>(&mut rx, frame_limit).await {
-            Ok(Some(Frame { body: Some(body) })) => body,
+        let frame = match wire::recv_framed_idle::<Frame>(&mut rx, frame_limit).await {
+            Ok(Some(frame @ Frame { body: Some(_) })) => frame,
             Ok(_) => break "the owner closed the session".to_owned(),
             Err(error) => break error.to_string(),
         };
-        if let Body::Update(update) = body {
+        if let Some(Body::Update(update)) = frame.body {
             let last = source.load(Ordering::Acquire);
             if update.source_seq != last + 1 {
                 break format!("patch {} is not next after {last}", update.source_seq);
@@ -344,7 +343,7 @@ async fn pump(mut rx: RecvHalf, writer: Arc<SessionWriter>, source: Arc<AtomicU6
             if !update.more { source.store(update.source_seq, Ordering::Release); }
             continue;
         }
-        let answer = Frame::from(body).into_ack().map(|frame| frame.body.expect("an ack has a body"));
+        let answer = frame.into_ack().map(|frame| frame.body.expect("an ack has a body"));
         match (replies.locked().pending.take(), answer) {
             (Some(waiter), answer) => drop(waiter.send(answer)),
             (None, Err(error)) => break error.to_string(),
@@ -357,7 +356,7 @@ async fn pump(mut rx: RecvHalf, writer: Arc<SessionWriter>, source: Arc<AtomicU6
 
 impl RemoteView {
     pub fn peer(&self) -> NodeId { self.peer }
-    pub fn session(&self) -> &str { &self.session }
+    pub fn session(&self) -> &str { self.writer.session().as_str() }
     pub fn writer(&self) -> &Arc<SessionWriter> { &self.writer }
     pub fn actions(&self) -> &[Action] { &self.actions }
     pub fn can(&self, action: Action) -> bool { self.actions.contains(&action) }
@@ -365,16 +364,6 @@ impl RemoteView {
     pub fn ended(&self) -> Option<String> { self.replies.locked().ended.clone() }
 
     async fn call(&self, body: Body) -> Result<Body> {
-        struct InFlight<'a>(Option<&'a RemoteView>);
-        impl Drop for InFlight<'_> {
-            fn drop(&mut self) {
-                if let Some(view) = self.0 {
-                    view.replies.locked().end("the remote call ended without a reply".into());
-                    view.conn.close(0, b"call cancelled");
-                }
-            }
-        }
-
         let mut send_half = self.send.lock().await;
         let (tx, rx) = oneshot::channel();
         {
@@ -382,12 +371,15 @@ impl RemoteView {
             if let Some(reason) = &replies.ended { return Err(refused(reason.clone())); }
             replies.pending = Some(tx);
         }
-        let mut in_flight = InFlight(Some(self));
+        let in_flight = scopeguard::guard(self, |view| {
+            view.replies.locked().end("the remote call ended without a reply".into());
+            view.conn.close(0, "call cancelled");
+        });
         send_idle(&mut send_half, body, self.io_limit).await?;
         let reply = tokio::time::timeout(self.io_limit, rx).await
             .map_err(|_| omgui_util_api::error::err(Errc::Timeout, "remote call reply timed out"))?
             .map_err(|_| refused(self.ended().unwrap_or_else(|| "the view closed".into())))?;
-        in_flight.0 = None;
+        let _ = scopeguard::ScopeGuard::into_inner(in_flight);
         reply
     }
 
@@ -395,7 +387,7 @@ impl RemoteView {
 
     pub async fn drive_at(&self, base_seq: u64, draft: Draft) -> Result<DriveOutcome> {
         let draft = serde_json::to_vec(&draft)?;
-        match self.call(Body::Drive(Drive { session: self.session.clone(), base_seq, draft, ts: now_ms() })).await? {
+        match self.call(Body::Drive(Drive { session: self.session().to_owned(), base_seq, draft, ts: now_ms() })).await? {
             Body::DriveResult(DriveResult { conflict_current: Some(current), .. }) => Ok(DriveOutcome::Conflict { current }),
             Body::DriveResult(DriveResult { patch: Some(patch), .. }) => Ok(DriveOutcome::Applied { source_seq: patch.seq }),
             Body::DriveResult(result) => Err(refused(result.error)),
@@ -404,11 +396,11 @@ impl RemoteView {
     }
 
     pub async fn prompt(&self, text: &str) -> Result<()> {
-        self.call(Body::Prompt(Prompt { session: self.session.clone(), text: text.to_owned() })).await.map(drop)
+        self.call(Body::Prompt(Prompt { session: self.session().to_owned(), text: text.to_owned() })).await.map(drop)
     }
 
     pub async fn answer(&self, decision: DomNodeId, values: Vec<String>, reason: Option<String>) -> Result<()> {
-        self.call(Body::Answer(Answer { session: self.session.clone(), decision: decision.0, values, reason })).await.map(drop)
+        self.call(Body::Answer(Answer { session: self.session().to_owned(), decision: decision.0, values, reason })).await.map(drop)
     }
 }
 

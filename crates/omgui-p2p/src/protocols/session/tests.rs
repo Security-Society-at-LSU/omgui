@@ -192,7 +192,7 @@ async fn partial_frame_stall_on_subscription_reader_times_out_and_reclaims_strea
 
     let ended = tokio::time::timeout(Duration::from_secs(2), wire::recv::<Frame>(&mut stream.recv)).await.unwrap();
     assert!(!matches!(ended, Ok(Some(_))));
-    conn.close(0, b"done");
+    conn.close(0, "done");
 
     owner.node.0.protocols.streams.wait_empty(100, Duration::from_millis(10)).await;
 }

@@ -30,14 +30,12 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 data-encoding = "2"
+scopeguard = "1"
 
 [dev-dependencies]
 omgui-session = { path = "../omgui-session" }
 omgui-trust = { path = "../omgui-trust" }
 tempfile.workspace = true
-
-[target.'cfg(any(target_os = "linux", windows))'.dependencies]
-scopeguard = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
