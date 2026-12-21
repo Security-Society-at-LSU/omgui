@@ -209,14 +209,6 @@ impl InteropSettings {
         if *policy == InteropHarness::default() { self.harness.remove(harness); }
     }
 
-    fn set_hook(&mut self, harness: &str, hook: SessionHook, enabled: bool) {
-        let flag = (enabled != (harness != "antigravity")).then_some(enabled);
-        self.update(harness, |policy| match hook {
-            SessionHook::Rules => policy.app_rules = flag,
-            SessionHook::Advisor => policy.advisor = flag,
-        });
-    }
-
     pub fn follows_caller_mode(&self, harness: &str) -> bool {
         self.harness.get(harness).and_then(|policy| policy.caller_access) == Some(CallerAccess::Mode)
     }
@@ -408,7 +400,11 @@ impl Config {
     pub fn project_tools(&self, id: &str) -> ProjectTools { self.projects.get(id).cloned().unwrap_or_default() }
 
     pub fn set_session_hook(&mut self, harness: &str, hook: SessionHook, enabled: bool) {
-        self.interop.set_hook(harness, hook, enabled);
+        let flag = (enabled != (harness != "antigravity")).then_some(enabled);
+        self.interop.update(harness, |policy| match hook {
+            SessionHook::Rules => policy.app_rules = flag,
+            SessionHook::Advisor => policy.advisor = flag,
+        });
         if !self.interop.harness.contains_key(harness) && self.unknown.iter().any(|key|
             matches!(key.path.as_slice(), [section, rows, id, ..] if section == "interop" && rows == "harness" && id == harness))
         {

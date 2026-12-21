@@ -468,10 +468,15 @@ fn set_key(doc: &mut DocumentMut, keys: &[&str], new: Option<Item>) -> Result<()
     Ok(())
 }
 
-fn set_scalar<T: PartialEq>(snapshot: Snapshot, keys: &[&str], field: &mut T, next: T, encode: impl FnOnce(&T) -> Option<Item>) -> Result<()> {
-    if *field == next { return Ok(()); }
+type Change = (&'static [&'static str], Option<Item>);
+
+fn change<T: PartialEq + Serialize>(keys: &'static [&'static str], field: &mut T, next: T, reset: Option<T>) -> Result<Option<Change>> {
+    if *field == next { return Ok(None); }
+    let item = if reset.as_ref() == Some(&next) { None } else {
+        Some(Item::Value(next.serialize(toml_edit::ser::ValueSerializer::new()).operation("Encode app setting")?))
+    };
     *field = next;
-    write_setting(snapshot, keys, encode(field))
+    Ok(Some((keys, item)))
 }
 
 fn edit_setting(store: &ConfigStore, lease: Option<&Lease>, setting: Setting) -> Result<Config> {
@@ -479,49 +484,41 @@ fn edit_setting(store: &ConfigStore, lease: Option<&Lease>, setting: Setting) ->
     let known = |id: &str| omgui_app::HARNESSES.find(id).ok_or_else(|| Error::from_reason("Unknown harness"));
     let support = |id: &str| known(id).map(|entry| support_for(lease, entry));
     let save_policy = |snapshot, harness: &str, field: &str, item| write_setting(snapshot, &["interop", "harness", harness, field], item);
+    let mut save = |edit: Result<Option<Change>>| write_settings(&mut snapshot, edit?);
     match setting {
-        Setting::DefaultHarness { value: id } => {
-            known(&id)?;
-            set_scalar(snapshot, &["harness", "default"], &mut config.harness.default, id, |id| Some(value(id.as_str())))?;
+        Setting::DefaultHarness { value } => {
+            known(&value)?;
+            save(change(&["harness", "default"], &mut config.harness.default, value, None))?;
         }
-        Setting::ColorScheme { value: scheme } => set_scalar(snapshot, &["color_scheme"], &mut config.color_scheme, scheme,
-            |v| v.map(|s| value(match s { ColorScheme::Light => "light", ColorScheme::Dark => "dark" })))?,
-        Setting::ReduceMotion { value: choice } => set_scalar(snapshot, &["reduce_motion"], &mut config.reduce_motion, choice, |v| v.map(value))?,
-        Setting::ChatLineLength { value: length } => {
-            Config::check_chat_line_length(length).map_err(|e| Error::from_reason(format!("Chat line length {e}")))?;
-            set_scalar(snapshot, &["chat_line_length"], &mut config.chat_line_length, length, |v| v.map(|n| value(i64::from(n))))?;
+        Setting::ColorScheme { value } => save(change(&["color_scheme"], &mut config.color_scheme, value, Some(None)))?,
+        Setting::ReduceMotion { value } => save(change(&["reduce_motion"], &mut config.reduce_motion, value, Some(None)))?,
+        Setting::ChatLineLength { value } => {
+            Config::check_chat_line_length(value).map_err(|e| Error::from_reason(format!("Chat line length {e}")))?;
+            save(change(&["chat_line_length"], &mut config.chat_line_length, value, Some(None)))?;
         }
-        Setting::ChatTextSize { value: size } => {
-            Config::check_chat_text_size(size).map_err(|e| Error::from_reason(format!("Chat text size {e}")))?;
-            set_scalar(snapshot, &["chat_text_size"], &mut config.chat_text_size, size,
-                |&n| (n != CHAT_TEXT_SIZE_DEFAULT).then(|| value(i64::from(n))))?;
+        Setting::ChatTextSize { value } => {
+            Config::check_chat_text_size(value).map_err(|e| Error::from_reason(format!("Chat text size {e}")))?;
+            save(change(&["chat_text_size"], &mut config.chat_text_size, value, Some(CHAT_TEXT_SIZE_DEFAULT)))?;
         }
         Setting::ComposerGlow { value: glow } => {
             if !glow.valid_colors() {
                 return Err(Error::from_reason("Composer glow requires three #RRGGBB colors"));
             }
-            let old = &config.composer_glow;
-            if *old != glow {
-                let mut fields = toml_edit::ser::to_document(&glow).operation("Encode composer glow")?;
-                let default = ComposerGlowSettings::default();
-                let changes: [(&[&str], bool, bool); 7] = [
-                    (&["composer_glow", "enabled"], old.enabled != glow.enabled, glow.enabled == default.enabled),
-                    (&["composer_glow", "working"], old.working != glow.working, glow.working == default.working),
-                    (&["composer_glow", "voice"], old.voice != glow.voice, glow.voice == default.voice),
-                    (&["composer_glow", "waiting"], old.waiting != glow.waiting, glow.waiting == default.waiting),
-                    (&["composer_glow", "palette"], old.palette != glow.palette, glow.palette == default.palette),
-                    (&["composer_glow", "colors"], old.colors != glow.colors, glow.colors == default.colors),
-                    (&["composer_glow", "source"], old.source != glow.source, glow.source == default.source),
-                ];
-                write_settings(&mut snapshot, changes.into_iter().filter(|(_, changed, _)| *changed)
-                    .map(|(path, _, reset)| (path, if reset { None } else { fields.remove(path[1]) })))?;
-                config.composer_glow = glow;
-            }
+            let current = &mut config.composer_glow;
+            if *current == glow { return Ok(config); }
+            let default = ComposerGlowSettings::default();
+            write_settings(&mut snapshot, [
+                change(&["composer_glow", "enabled"], &mut current.enabled, glow.enabled, Some(default.enabled))?,
+                change(&["composer_glow", "working"], &mut current.working, glow.working, Some(default.working))?,
+                change(&["composer_glow", "voice"], &mut current.voice, glow.voice, Some(default.voice))?,
+                change(&["composer_glow", "waiting"], &mut current.waiting, glow.waiting, Some(default.waiting))?,
+                change(&["composer_glow", "palette"], &mut current.palette, glow.palette, Some(default.palette))?,
+                change(&["composer_glow", "colors"], &mut current.colors, glow.colors, Some(default.colors))?,
+                change(&["composer_glow", "source"], &mut current.source, glow.source, Some(default.source))?,
+            ].into_iter().flatten())?;
         }
-        Setting::BusyMessageMode { value: mode } => set_scalar(snapshot, &["busy_message_mode"], &mut config.busy_message_mode, mode,
-            |&m| (m == BusySendMode::Steer).then(|| value("steer")))?,
-        Setting::InteropEnabled { value: enabled } => set_scalar(snapshot, &["interop", "enabled"], &mut config.interop.enabled,
-            enabled, |&on| (!on).then(|| value(false)))?,
+        Setting::BusyMessageMode { value } => save(change(&["busy_message_mode"], &mut config.busy_message_mode, value, Some(BusySendMode::Queue)))?,
+        Setting::InteropEnabled { value } => save(change(&["interop", "enabled"], &mut config.interop.enabled, value, Some(true)))?,
         Setting::InteropHarness { harness, injection, value: enabled } => {
             let field = if injection { "inject" } else { "target" };
             let support = support(&harness)?;
@@ -564,17 +561,12 @@ fn edit_setting(store: &ConfigStore, lease: Option<&Lease>, setting: Setting) ->
                 input.trim().parse::<i64>().ok().and_then(|number| usize::try_from(number).ok())
                     .ok_or_else(|| Error::from_reason("Each delegation limit must be a non-negative whole number."))
             };
-            let limits: [(&[&str], &mut usize, usize); 3] = [
-                (&["interop", "max_depth"], &mut config.interop.max_depth, parse(&limits.depth)?),
-                (&["interop", "max_children"], &mut config.interop.max_children, parse(&limits.children)?),
-                (&["interop", "max_live"], &mut config.interop.max_live, parse(&limits.live)?),
-            ];
-            let mut changes = limits.into_iter().filter_map(|(path, field, n)| {
-                if *field == n { return None; }
-                *field = n;
-                Some((path, Some(value(n as i64))))
-            }).peekable();
-            if changes.peek().is_some() { write_settings(&mut snapshot, changes)?; }
+            let interop = &mut config.interop;
+            write_settings(&mut snapshot, [
+                change(&["interop", "max_depth"], &mut interop.max_depth, parse(&limits.depth)?, None)?,
+                change(&["interop", "max_children"], &mut interop.max_children, parse(&limits.children)?, None)?,
+                change(&["interop", "max_live"], &mut interop.max_live, parse(&limits.live)?, None)?,
+            ].into_iter().flatten())?;
         }
         Setting::AppRules { harness, value: enabled } => {
             let support = support(&harness)?;
@@ -596,6 +588,8 @@ fn write_setting(mut snapshot: Snapshot, keys: &[&str], item: Option<Item>) -> R
 }
 
 pub fn write_settings<'a>(snapshot: &mut Snapshot, changes: impl IntoIterator<Item = (&'a [&'a str], Option<Item>)>) -> Result<()> {
+    let mut changes = changes.into_iter().peekable();
+    if changes.peek().is_none() { return Ok(()); }
     let mut doc = snapshot.text().operation("Read app config")?
         .parse::<DocumentMut>().operation("Read app config")?;
     if snapshot.contents().is_none() { doc["version"] = value(i64::from(CURRENT_VERSION)); }
