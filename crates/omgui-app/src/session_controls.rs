@@ -115,8 +115,9 @@ fn root(dom: &Dom) -> Result<&Node> {
 
 fn permission_is_locked(root: &Node) -> bool { root.attr(attr::DELEGATED_ACCESS).is_some() }
 
-fn permission_ceiling(root: &Node) -> Option<&'static str> {
-    permission_is_locked(root).then(|| root.str_attr(attr::DELEGATED_ACCESS).and_then(|mode| AccessLevel::parse(mode).ok()).unwrap_or(AccessLevel::ReadOnly).as_str())
+pub(super) fn permission_ceiling(root: &Node) -> Option<AccessLevel> {
+    let value = root.attr(attr::DELEGATED_ACCESS)?;
+    Some(value.as_str().and_then(|mode| AccessLevel::parse(mode).ok()).unwrap_or(AccessLevel::ReadOnly))
 }
 
 fn omp_probe(launch: &OmpLaunch) -> OmpService {
@@ -210,17 +211,14 @@ impl Application {
             };
             let launch = omp_launch(Some(config.cwd.clone()), executable);
             let omp = omp_probe(&launch);
-            let model = if let Some(role) = &config.model_role {
-                let (roles, _) = omp_roles(&launch, true, None).await?;
-                Some(role_pick(&roles, role.clone())?.model)
-            } else if config.model.is_some() {
+            let model = if config.model.is_some() && config.model_role.is_none() {
                 config.model.clone()
             } else {
                 let (roles, project_default) = omp_roles(&launch, true, None).await?;
-                if project_default {
-                    Some(role_pick(&roles, "default".into())?.model)
-                } else {
-                    omp.session_model().await?.0
+                match &config.model_role {
+                    Some(role) => Some(role_pick(&roles, role.clone())?.model),
+                    None if project_default => Some(role_pick(&roles, "default".into())?.model),
+                    None => omp.session_model().await?.0,
                 }
             };
             check_model_effort(&draft_catalog(&omp).await?, model.as_deref(), &effort)?;
@@ -262,7 +260,7 @@ impl Application {
             let harness = match root { Some(root) => root.str_attr(attr::HARNESS), None => harness }
                 .ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "Choose a harness"))?;
             let reg = self.require_adapter(harness)?;
-            let delegated_access = root.and_then(permission_ceiling);
+            let delegated_access = root.and_then(permission_ceiling).map(AccessLevel::as_str);
             let override_pref = dom.and_then(journal_approval);
             let pref = override_pref.as_ref().or_else(|| settings.harness.approval_modes.get(harness));
             let permission = (delegated_access.is_none() && !reg.approval_modes.is_empty()).then(|| {
@@ -348,12 +346,9 @@ impl Application {
         let model_pending = pending.is_some();
         let (model, role, effort) = match pending {
             Some(pick) => (Some(pick.model), pick.role, pick.effort),
-            None if draft && project_default => {
-                let default = role_models.get("default");
-                (default.map(|choice| choice.model.clone()), None, default.and_then(|choice| choice.effort.clone()))
-            }
             None if draft => {
                 let default = role_models.get("default");
+                let observed = if project_default { (None, None) } else { observed };
                 let model = observed.0.or_else(|| default.map(|choice| choice.model.clone()));
                 let effort = observed.1.or_else(|| default.filter(|choice| Some(choice.model.as_str()) == model.as_deref())
                     .and_then(|choice| choice.effort.clone()));
@@ -515,6 +510,10 @@ pub(super) fn record_launch_approval(sink: &omgui_bus::SessionWriter, pref: Opti
 
 pub(super) fn launch_approval(config: &SessionConfig) -> Option<ApprovalPreference> {
     if config.delegated_access.is_some() { return None; }
+    approval_preference(config)
+}
+
+pub(super) fn approval_preference(config: &SessionConfig) -> Option<ApprovalPreference> {
     Some(ApprovalPreference { mode: config.approval_mode.clone()?, selection: config.approval_selection.clone().unwrap_or_default() })
 }
 

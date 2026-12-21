@@ -23,12 +23,6 @@ pub fn target_user(dom: &Dom, node: NodeId) -> Option<&Node> {
     dom.get(node).filter(|n| n.is_user_message()).or_else(|| dom.descendants(turn()?).find(|n| n.is_user_message()))
 }
 
-pub fn user_msg_pos(dom: &Dom, node: NodeId) -> Option<(usize, String)> {
-    let target = target_user(dom, node)?.id;
-    dom.descendants(dom.root()?.id).filter(|n| n.is_user_message()).enumerate()
-        .find(|(_, n)| n.id == target).map(|(i, n)| (i, n.text.clone()))
-}
-
 impl Application {
     pub async fn rewind(&self, id: &str, node: NodeId, config: SessionConfig) -> Result<Option<Recovery>> {
         let report = self.rewind_native(id, node, Some(config), None).await?;
@@ -54,11 +48,12 @@ impl Application {
         let harness = dom.root().and_then(|root| root.str_attr(attr::HARNESS)).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "session has no recorded harness"))?;
         let reg = self.require_adapter(harness)?;
         if !reg.adapter.capabilities().has(Feature::RewindInPlace) { return fail(Errc::Unsupported, "This harness cannot rewind the session in place"); }
-        let target = target_user(&dom, node).filter(|target| reg.adapter.can_rewind_message(&dom, target.id)).map(|target| target.id)
+        let target = target_user(&dom, node).filter(|target| reg.adapter.can_rewind_message(&dom, target.id))
             .ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "The selected message cannot be rewound"))?;
-        let (index, text) = user_msg_pos(&dom, target).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "No user message at the selected turn"))?;
-        let operation = rewind::begin(&live, dom.seq(), target, &text)?;
-        let binding = RewindBinding { session_id: id.to_owned(), operation_id: operation.to_string(), target };
+        let index = dom.root().and_then(|root| dom.descendants(root.id).filter(|n| n.is_user_message()).position(|n| n.id == target.id))
+            .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "No user message at the selected turn"))?;
+        let operation = rewind::begin(&live, dom.seq(), target.id, &target.text)?;
+        let binding = RewindBinding { session_id: id.to_owned(), operation_id: operation.to_string(), target: target.id };
         let recording = live.clone();
         let record = move |receipt: &RewindReceipt| rewind::confirm(&recording, operation, receipt);
         let temporary = running.is_none();
@@ -78,7 +73,7 @@ impl Application {
             }
         };
         let outcome = match &running {
-            Ok(running) => running.rewind_in_place(&binding, &dom, index, &text, &record).await,
+            Ok(running) => running.rewind_in_place(&binding, &dom, index, &target.text, &record).await,
             Err(error) => RewindOutcome::Unchanged(error.clone()),
         };
         let retire = matches!(outcome, RewindOutcome::Unknown(_));
@@ -103,19 +98,10 @@ impl Application {
         })
     }
 
-    pub async fn deliver_recovered(&self, id: &str, operation: NodeId, delivery: NodeId, input: RecoveredInput) -> Result<()> {
-        self.deliver_inner(id, None, operation, delivery, input).await
-    }
-
-    pub async fn deliver_recovered_bound(&self, id: &str, binding: &Arc<dyn omgui_harness_runtime::HarnessSession>, operation: NodeId, delivery: NodeId, input: RecoveredInput) -> Result<()> {
-        self.deliver_inner(id, Some(binding), operation, delivery, input).await
-    }
-
-    async fn deliver_inner(&self, id: &str, expected: Option<&Arc<dyn omgui_harness_runtime::HarnessSession>>, operation: NodeId, delivery: NodeId, mut input: RecoveredInput) -> Result<()> {
+    pub async fn deliver_recovered(&self, id: &str, operation: NodeId, delivery: NodeId, mut input: RecoveredInput) -> Result<()> {
         let slot = self.existing_slot(id).ok_or_else(|| omgui_util_api::error::err(Errc::Closed, "recovered delivery requires an open journal"))?;
         let _lane = slot.lane.read().await;
         let (running, live) = self.running_journal(id, &slot)?;
-        crate::session::check_binding(&running, expected)?;
         let plan = self.check_send_plan(running.as_ref(), &live, matches!(input, RecoveredInput::Shell { .. }))?;
         if plan && let RecoveredInput::Prompt(prompt) = &mut input { prompt.text = plan::wrap_prompt(&prompt.text); }
         let policy = self.turn_policy(id, &running);

@@ -26,21 +26,12 @@ impl Application {
         let launch_from = (harness == "codex").then(|| current.as_deref().unwrap_or(source));
         let mut config = self.session_config(harness, config, launch_from);
         self.ensure_native_interop(harness, &mut config).await?;
-        self.launch_fork(source, config, false).await
-    }
-
-    pub async fn fork_prepared(&self, source: &Dom, config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
-        self.launch_fork(source, config, true).await
-    }
-
-    async fn launch_fork(&self, source: &Dom, mut config: SessionConfig, prepared: bool) -> Result<Arc<dyn HarnessSession>> {
         branch_allowed(source, "fork")?;
-        let harness = source.root().and_then(|root| root.str_attr(attr::HARNESS)).ok_or_else(no_harness)?;
         let adapter = self.require_adapter(harness)?.adapter;
         let id = config.session_id.clone();
         let saved = (harness == "codex").then(|| crate::session_controls::launch_approval(&config)).flatten();
         self.launch_with(&id, async {
-            self.stage_branch(harness, &mut config, prepared).await;
+            self.stage_branch(harness, &mut config, false).await;
             self.stage_btw_events(harness, &mut config);
             let running = omgui_session::fork(adapter.as_ref(), self.library(), source, config).await?;
             if let Some(pref) = saved

@@ -341,21 +341,6 @@ impl Application {
         })
     }
 
-    pub async fn start(&self, harness: &str, mut config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
-        let saved_approval = session_controls::launch_approval(&config);
-        if config.model.is_none() && config.model_role.is_some() && config.executable.is_none() {
-            config.executable = self.config().load()?.harness.executables.remove(harness);
-        }
-        self.resolve_launch_role(harness, &mut config).await?;
-        let config = self.session_config(harness, config, None);
-        let saved_approval = if harness == "codex" {
-            session_controls::launch_approval(&config)
-        } else {
-            saved_approval
-        };
-        self.start_inner(harness, config, None, saved_approval).await
-    }
-
     pub(super) async fn ensure_native_interop(&self, harness: &str, config: &mut SessionConfig) -> Result<()> {
         let adapter = self.require_adapter(harness)?.adapter;
         let caps = adapter.capabilities();
@@ -393,13 +378,14 @@ impl Application {
         Ok(ordinary)
     }
 
-    pub async fn start_prepared(&self, harness: &str, config: SessionConfig, writer: Arc<SessionWriter>) -> Result<Arc<dyn HarnessSession>> {
-        self.start_inner(harness, config, Some(writer), None).await
-    }
-
-    async fn start_inner(&self, harness: &str, mut config: SessionConfig, writer: Option<Arc<SessionWriter>>,
-        saved_approval: Option<omgui_settings::app::ApprovalPreference>) -> Result<Arc<dyn HarnessSession>>
-    {
+    pub async fn start(&self, harness: &str, mut config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
+        let mut saved_approval = session_controls::launch_approval(&config);
+        if config.model.is_none() && config.model_role.is_some() && config.executable.is_none() {
+            config.executable = self.config().load()?.harness.executables.remove(harness);
+        }
+        self.resolve_launch_role(harness, &mut config).await?;
+        let mut config = self.session_config(harness, config, None);
+        if harness == "codex" { saved_approval = session_controls::launch_approval(&config); }
         let reg = self.require_adapter(harness)?;
         let id = config.session_id.clone();
         if let Some(access) = config.delegated_access {
@@ -410,50 +396,33 @@ impl Application {
         }
         let app_plan = configure_plan(&reg, &mut config, None)?;
         self.launch_inner(&id, None, false, Some(app_plan), async {
-            let (creation, writer) = match writer {
-                Some(writer) => {
-                    if !self.library().live(&id).is_some_and(|live| Arc::ptr_eq(&live.writer, &writer)) {
-                        return fail(Errc::Closed, "the starting journal is no longer open");
-                    }
-                    (None, writer)
-                }
-                None => {
-                    self.prepare_native_interop(harness, &mut config).await?;
-                    let creation = self.library().stage(&id)?;
-                    let writer = creation.writer.clone();
-                    (Some(creation), writer)
-                }
-            };
+            self.prepare_native_interop(harness, &mut config).await?;
+            let creation = self.library().stage(&id)?;
+            let writer = &creation.writer;
             self.add_project_context(&mut config).await;
             let ordinary = self.stage_binding(harness, &mut config, app_plan).await?;
-            let ceiling = config.delegated_access;
-            let caveat = config.delegated_caveat.clone();
-            let sink = BindingSink::new(&writer);
+            let sink = BindingSink::new(writer);
             let running = reg.adapter.start(config, sink.clone()).await?;
-            let admission = persist_ceiling(self, &id, &writer, ceiling, &caveat, creation.as_ref())
-                .and_then(|()| session_controls::record_launch_approval(&writer, saved_approval.as_ref()))
+            let admission = persist_ceiling(self, &id, writer, &ordinary, Some(&creation))
+                .and_then(|()| session_controls::record_launch_approval(writer, saved_approval.as_ref()))
                 .and_then(|()| if app_plan { plan::begin(&writer.with_dom(Dom::clone), writer.as_ref()).map(drop) } else { Ok(()) });
             if let Err(error) = admission {
                 let _ = running.shutdown().await;
                 return Err(error);
             }
-            Ok((Arc::from(running), creation, Some(ManagedLaunch { ordinary, sink })))
+            Ok((Arc::from(running), Some(creation), Some(ManagedLaunch { ordinary, sink })))
         }).await
     }
 
     pub async fn resume(&self, id: &str, config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
-        self.resume_inner(id, None, config, true).await
-    }
-
-    pub async fn resume_prepared(&self, id: &str, config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
-        self.resume_inner(id, None, config, false).await
+        self.resume_inner(id, None, config).await
     }
 
     pub(super) async fn resume_in(&self, id: &str, expected: &Arc<SessionWriter>, config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
-        self.resume_inner(id, Some(expected), config, true).await
+        self.resume_inner(id, Some(expected), config).await
     }
 
-    async fn resume_inner(&self, id: &str, expected: Option<&Arc<SessionWriter>>, mut config: SessionConfig, interop: bool) -> Result<Arc<dyn HarnessSession>> {
+    async fn resume_inner(&self, id: &str, expected: Option<&Arc<SessionWriter>>, mut config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
         self.launch_inner(id, expected, true, None, async {
             let (live, mut dom) = if let Some(live) = self.library().live(id) {
                 let dom = live.writer.with_dom(Dom::clone);
@@ -464,23 +433,21 @@ impl Application {
                 if let Some(reason) = recovery_block(recovery?.as_ref()) { return fail(Errc::Busy, reason); }
                 (live, dom)
             };
-            let harness = dom.root().and_then(|root| root.str_attr(attr::HARNESS)).map(str::to_owned)
-                .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "session has no recorded harness"))?;
+            let missing_harness = || omgui_util_api::error::err(Errc::NotFound, "session has no recorded harness");
+            let root = dom.root().ok_or_else(missing_harness)?;
+            let harness = root.str_attr(attr::HARNESS).ok_or_else(missing_harness)?.to_owned();
             let reg = self.require_adapter(&harness)?;
             config.session_id = id.to_owned();
-            let requested_ceiling = config.delegated_access;
-            let root = dom.root();
-            let saved = root.and_then(|root| root.attr(attr::DELEGATED_ACCESS))
-                .map(|value| value.as_str().and_then(|text| AccessLevel::parse(text).ok()).unwrap_or(AccessLevel::ReadOnly));
-            let saved_caveat = root.and_then(|root| root.str_attr(attr::DELEGATED_ACCESS_CAVEAT)).map(str::to_owned);
-            if let Some(grant) = requested_ceiling.or(saved) {
+            let saved = session_controls::permission_ceiling(root);
+            if let Some(grant) = config.delegated_access.or(saved) {
                 if saved.is_some_and(|ceiling| grant > ceiling) {
                     return fail(Errc::InvalidArgument, "access_escalation_denied");
                 }
-                let cwd = root.and_then(|root| root.str_attr(attr::CWD)).filter(|path| !path.is_empty())
+                let cwd = root.str_attr(attr::CWD).filter(|path| !path.is_empty())
                     .map(std::path::Path::new).unwrap_or(&config.cwd);
                 let caveat = self.admit_delegated(&reg.adapter, grant, cwd).await?;
-                if caveat != saved_caveat && !crate::delegation::legacy_agy_ask_caveat(&harness, grant, saved_caveat.as_deref(), caveat.as_deref()) {
+                let saved_caveat = root.str_attr(attr::DELEGATED_ACCESS_CAVEAT);
+                if caveat.as_deref() != saved_caveat && !crate::delegation::legacy_agy_ask_caveat(&harness, grant, saved_caveat, caveat.as_deref()) {
                     return fail(Errc::Unsupported, "target_access_unsupported: the delegated access status changed since this session was recorded");
                 }
                 config.delegated_access = Some(grant);
@@ -490,23 +457,20 @@ impl Application {
             if config.delegated_access.is_some() && let Some(reason) = reg.adapter.interop_restriction() {
                 return fail(Errc::Unsupported, reason);
             }
-            let ceiling = config.delegated_access;
-            let caveat = config.delegated_caveat.clone();
-            persist_ceiling(self, id, &live.writer, ceiling, &caveat, None)?;
+            persist_ceiling(self, id, &live.writer, &config, None)?;
             if live.writer.seq() != dom.seq() { dom = live.writer.with_dom(Dom::clone); }
             let pending_model = session_controls::apply_pending_model(&mut config, &dom);
             let mut config = self.session_config(&harness, config, Some(&dom));
             if let Some(reason) = missing_resume_folder(&config.cwd) { return fail(Errc::NotFound, reason); }
             let app_plan = configure_plan(&reg, &mut config, Some(&dom))?;
-            if interop { self.prepare_native_interop(&harness, &mut config).await?; }
+            self.prepare_native_interop(&harness, &mut config).await?;
             let ordinary = self.stage_binding(&harness, &mut config, app_plan).await?;
-            let selected_role = pending_model.then(|| config.model_role.clone()).flatten();
             let sink = BindingSink::new(&live.writer);
             let running = reg.adapter.resume(config, &dom, sink.clone()).await?;
             let admission = if app_plan && !running.plan_only() {
                 fail(Errc::Unsupported, "the harness didn't apply the requested Plan restriction")
             } else {
-                let model = if pending_model { session_controls::finish_pending_model(&live.writer, selected_role.as_deref()) } else { Ok(()) };
+                let model = if pending_model { session_controls::finish_pending_model(&live.writer, ordinary.model_role.as_deref()) } else { Ok(()) };
                 model.and_then(|()| if app_plan { plan::rearm(&live.writer) } else { Ok(()) })
             };
             if let Err(error) = admission {
@@ -820,7 +784,7 @@ impl Application {
 
     fn check_live_plan(&self, reg: &RegisteredAdapter, harness: &str, running: &dyn HarnessSession, dom: &Dom) -> Result<()> {
         let pref = session_controls::journal_approval(dom).or_else(|| self.config().load().ok()?.harness.approval_modes.remove(harness));
-        check_plan(reg, Some(running), Some(dom), pref.as_ref().map(|p| p.mode.as_str()), pref.as_ref().map(|p| p.selection.as_str()))
+        check_plan(reg, Some(running), Some(dom), pref.as_ref())
     }
 
     async fn dispatch_prompt(&self, id: &str, running: &Arc<dyn HarnessSession>, live: &Live,
@@ -985,8 +949,8 @@ impl Application {
         let live = self.library().live(id).ok_or_else(|| missing_binding(id))?;
         let dom = live.writer.with_dom(Dom::clone);
         let root = dom.root().ok_or_else(|| missing_binding(id))?;
-        let harness = root.str_attr(attr::HARNESS).ok_or_else(|| missing_binding(id))?.to_owned();
-        let reg = self.require_adapter(&harness)?;
+        let harness = root.str_attr(attr::HARNESS).ok_or_else(|| missing_binding(id))?;
+        let reg = self.require_adapter(harness)?;
         let running = slot.binding();
         if reg.adapter.capabilities().has(Feature::PlanMode) {
             return running.ok_or_else(|| missing_binding(id))?.set_mode(mode).await;
@@ -1000,7 +964,7 @@ impl Application {
                 if running.state() != SessionState::Idle || running.has_pending_input() || slot.has_queued(&running) || crate::delegation::sessions::dom_busy(&dom) {
                     return fail(Errc::Busy, "Wait until the current turn ends");
                 }
-                self.check_live_plan(&reg, &harness, running.as_ref(), &dom)?;
+                self.check_live_plan(&reg, harness, running.as_ref(), &dom)?;
                 self.swap_restriction(&slot, id, &running, &reg, true).await?;
                 plan::begin(&live.writer.with_dom(Dom::clone), live.writer.as_ref())?;
                 Ok(())
@@ -1053,7 +1017,7 @@ impl Application {
             config.app_plan = plan;
             config.mode = reg.adapter.launch_session_mode(None);
             if plan {
-                check_plan(reg, None, Some(&dom), config.approval_mode.as_deref(), config.approval_selection.as_deref())?;
+                check_plan(reg, None, Some(&dom), session_controls::approval_preference(&config).as_ref())?;
                 config.host_tools.clear();
                 config.mcp_servers.clear();
             }
@@ -1122,7 +1086,7 @@ impl Application {
     }
 }
 
-pub(super) fn check_binding(running: &Arc<dyn HarnessSession>, expected: Option<&Arc<dyn HarnessSession>>) -> Result<()> {
+fn check_binding(running: &Arc<dyn HarnessSession>, expected: Option<&Arc<dyn HarnessSession>>) -> Result<()> {
     if expected.is_some_and(|expected| !Arc::ptr_eq(running, expected)) { return fail(Errc::Conflict, "the selected binding was replaced"); }
     Ok(())
 }
@@ -1183,16 +1147,15 @@ fn configure_plan(reg: &RegisteredAdapter, config: &mut SessionConfig, dom: Opti
     let plan = !reg.adapter.capabilities().has(Feature::PlanMode) && (config.app_plan || config.mode == Some(SessionMode::Plan)
         || dom.and_then(Dom::root).is_some_and(|root| root.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str())));
     if plan {
-        check_plan(reg, None, dom, config.approval_mode.as_deref(), config.approval_selection.as_deref())?;
+        check_plan(reg, None, dom, session_controls::approval_preference(config).as_ref())?;
         config.app_plan = true;
         config.mode = reg.adapter.launch_session_mode(None);
     }
     Ok(plan)
 }
 
-fn check_plan(adapter: &RegisteredAdapter, running: Option<&dyn HarnessSession>, dom: Option<&Dom>, mode: Option<&str>, selection: Option<&str>) -> Result<()> {
-    let pref = mode.map(|mode| omgui_settings::app::ApprovalPreference { mode: mode.to_owned(), selection: selection.unwrap_or_default().to_owned() });
-    let effective = effective_access(adapter.adapter.as_ref(), adapter.approval_modes, running, dom, pref.as_ref());
+fn check_plan(adapter: &RegisteredAdapter, running: Option<&dyn HarnessSession>, dom: Option<&Dom>, pref: Option<&omgui_settings::app::ApprovalPreference>) -> Result<()> {
+    let effective = effective_access(adapter.adapter.as_ref(), adapter.approval_modes, running, dom, pref);
     if let Some(reason) = plan_access_block(false, adapter.approval_modes, &effective) { return fail(Errc::PermissionDenied, reason); }
     Ok(())
 }
@@ -1206,15 +1169,16 @@ fn verify_writer(app: &Application, id: &str, expected: Option<&Arc<SessionWrite
     Ok(())
 }
 
-fn persist_ceiling(app: &Application, id: &str, writer: &Arc<SessionWriter>, ceiling: Option<AccessLevel>, caveat: &Option<String>, creation: Option<&Creating>) -> Result<()> {
-    let Some(ceiling) = ceiling else { return Ok(()); };
+fn persist_ceiling(app: &Application, id: &str, writer: &Arc<SessionWriter>, config: &SessionConfig, creation: Option<&Creating>) -> Result<()> {
+    let Some(ceiling) = config.delegated_access else { return Ok(()); };
+    let caveat = config.delegated_caveat.as_deref();
     let change = writer.with_dom(|dom| dom.root().map(|root| (root.id, root.str_attr(attr::DELEGATED_ACCESS) != Some(ceiling.as_str()),
-        root.str_attr(attr::DELEGATED_ACCESS_CAVEAT).map(str::to_owned) != *caveat)))
+        root.str_attr(attr::DELEGATED_ACCESS_CAVEAT) != caveat)))
         .ok_or_else(|| omgui_util_api::error::err(Errc::Corrupt, "delegated session has no journal root"))?;
     if change.1 { writer.commit(Draft::set(change.0, attr::DELEGATED_ACCESS, ceiling.as_str()))?; }
     if change.2 {
         let name = attr::DELEGATED_ACCESS_CAVEAT;
-        let draft = match caveat { Some(caveat) => Draft::set(change.0, name, caveat.as_str()), None => Draft::clear(change.0, name) };
+        let draft = match caveat { Some(caveat) => Draft::set(change.0, name, caveat), None => Draft::clear(change.0, name) };
         writer.commit(draft)?;
     }
     if let Some(creation) = creation { return creation.sync(); }
