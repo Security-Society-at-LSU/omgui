@@ -171,7 +171,6 @@ pub struct Reply {
 
 struct Msg {
     turn: NodeId,
-    // User messages are represented by their turn, assistant metadata by an ext node.
     ext: Option<NodeId>,
     oc: String,
     model: Option<String>,

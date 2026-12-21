@@ -116,7 +116,6 @@ pub(crate) fn attr<'e>(e: &'e BytesStart<'_>, local: &str) -> XmlResult<Option<C
     find_attr(e, |key| key.local_name().as_ref() == local)
 }
 
-// Office list numbering repeats a letter after Z, unlike spreadsheet columns.
 pub(super) fn letters(n: u32, upper: bool) -> String {
     let i = n.max(1) - 1;
     let first = if upper { b'A' } else { b'a' };

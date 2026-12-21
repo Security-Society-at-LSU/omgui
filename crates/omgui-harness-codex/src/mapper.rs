@@ -276,7 +276,6 @@ impl Mapper {
         }
     }
 
-    // An event may arrive before the turn/start response supplies the native id.
     fn matching_turn(&self, id: Option<&str>) -> Option<NodeId> {
         let turn = self.ledger.turn()?;
         self.turn_id().zip(id).is_none_or(|(current, incoming)| current == incoming).then_some(turn.node)

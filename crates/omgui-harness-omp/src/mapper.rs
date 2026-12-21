@@ -1515,7 +1515,6 @@ impl<'a> Approval<'a> {
         let once = labels.clone().find(|&s| s == "Approve Once");
         let bare = labels.clone().find(|&s| s == "Approve");
         let single_use = once.or(bare)?;
-        // A bare Approve grants the target only if a separate one-shot option exists.
         let session = labels.clone().find(|&s| s == "Approve File")
             .or(once.and(bare))
             .or_else(|| labels.clone().find(|s| s.starts_with("Approve Directory: ")))

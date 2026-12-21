@@ -138,7 +138,6 @@ impl Loader<'_> {
                 direct_fill().unwrap_or(Fill::Solid(*color))
             }
             Some(Style::Xml { whole, rows, cols }) => {
-                // Whole table, bands, columns, then rows in increasing precedence.
                 let applies = [
                     (*whole, false, false),
                     (row.band.and_then(|i| rows[i]), true, false),

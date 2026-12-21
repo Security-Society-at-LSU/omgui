@@ -150,7 +150,6 @@ impl Streaming {
         for (slot, key) in self.cache.iter_mut().zip(["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"]) {
             if let Some(count) = usage["cache_creation"][key].as_i64() { *slot = count; }
         }
-        // Once per-message iterations arrive, aggregate counts include advisor work.
         let latest = usage["iterations"].as_array().and_then(|rows| rows.iter().enumerate().rfind(|(_, row)| row["type"] == "message"));
         let sample = match latest {
             Some((index, sample)) => {

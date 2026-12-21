@@ -304,7 +304,6 @@ pub(crate) fn transform(base: Color, transforms: &[Node]) -> Color {
 }
 
 fn preset_color(name: &str) -> Option<[u8; 3]> {
-    // Preset names do not include other CSS syntax such as hex or rgb().
     if !name.bytes().all(|b| b.is_ascii_alphabetic()) {
         return None;
     }
