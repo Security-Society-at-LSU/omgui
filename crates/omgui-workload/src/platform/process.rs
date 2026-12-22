@@ -8,9 +8,35 @@ pub fn job_tree(cmd: &mut process_wrap::tokio::CommandWrap) { tree(cmd.wrap(proc
 
 pub fn tree(cmd: &mut process_wrap::tokio::CommandWrap) {
     #[cfg(windows)]
-    cmd.wrap(process_wrap::tokio::JobObject).wrap(process_wrap::tokio::CreationFlags(windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(CREATE_NO_WINDOW)));
+    cmd.wrap(process_wrap::tokio::JobObject).wrap(process_wrap::tokio::CreationFlags(CREATE_NO_WINDOW));
     #[cfg(unix)]
     cmd.wrap(process_wrap::tokio::ProcessGroup::leader());
+}
+
+pub async fn wait_leader(child: &mut dyn process_wrap::tokio::ChildWrapper) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(windows)]
+    let child = child.inner_mut();
+    child.wait().await
+}
+
+pub async fn wait_leader_and_kill_job(child: &mut dyn process_wrap::tokio::ChildWrapper) -> std::io::Result<std::process::ExitStatus> {
+    let status = wait_leader(child).await;
+    #[cfg(windows)]
+    let _ = child.start_kill();
+    status
+}
+
+pub fn try_wait_leader(child: &mut dyn process_wrap::tokio::ChildWrapper) -> std::io::Result<Option<std::process::ExitStatus>> {
+    #[cfg(windows)]
+    {
+        let status = child.inner_mut().try_wait();
+        if matches!(status, Ok(Some(_))) {
+            let _ = child.start_kill();
+        }
+        status
+    }
+    #[cfg(not(windows))]
+    child.try_wait()
 }
 
 pub trait NoWindow {

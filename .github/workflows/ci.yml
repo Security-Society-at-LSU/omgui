@@ -1,6 +1,6 @@
 name: ci
 run-name: >-
-  ${{ github.event.action == 'edited' && !github.event.changes.base && format('Metadata only #{0}', github.event.pull_request.number) || github.event_name == 'pull_request' && format('CI #{0} {1} {2}', github.event.pull_request.number, github.sha, github.event.pull_request.base.ref) || format('CI {0} {1}', github.event_name, github.ref_name) }}
+  ${{ github.event_name == 'pull_request' && format('CI #{0} {1} {2}', github.event.pull_request.number, github.sha, github.event.pull_request.base.ref) || format('CI {0} {1}', github.event_name, github.ref_name) }}
 on:
   push:
     branches: [tai-dev]
@@ -17,13 +17,12 @@ env:
   CI_RUNNERS: '{"linux":"ubuntu-24.04","windows":"windows-latest"}'
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.sha) || github.ref }}${{ github.event.action == 'edited' && !github.event.changes.base && '-metadata' || '' }}
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.sha) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base != null) }}
 
 jobs:
   setup:
     name: Plan CI
-    if: github.event.action != 'edited' || github.event.changes.base != null
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -90,7 +89,7 @@ jobs:
         timeout-minutes: 10
         with:
           tool: go
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         timeout-minutes: 10
         id: lean
         with:
@@ -119,7 +118,7 @@ jobs:
           path: ${{ runner.temp }}/coverage.json
           if-no-files-found: error
           overwrite: true
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' && steps.lean.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/lean.tar.zst
@@ -156,7 +155,7 @@ jobs:
           tool: go
       - uses: ./.github/actions/rust
         timeout-minutes: 10
-      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
         timeout-minutes: 10
         with:
           tool: cargo-mutants@${{ steps.pins.outputs.mutants }},cargo-nextest@${{ steps.pins.outputs.nextest }}
@@ -168,7 +167,7 @@ jobs:
         run: python3 .github/ci/evidence.py unittest
       - name: Check release attempt isolation
         run: python3 .github/ci/evidence.py command .github/ci/test-release-attempt.sh bash .github/ci/test-release-attempt.sh
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         timeout-minutes: 10
         with:
           path: ${{ runner.temp }}/lean.tar.zst
@@ -350,7 +349,7 @@ jobs:
         env:
           SMOKE: ${{ matrix.smoke || matrix.packaged }}
         run: node --experimental-strip-types ../tooling/doctor/linux.ts
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         timeout-minutes: 10
         id: timings
         if: matrix.units || matrix.smoke || matrix.native != 'none'
@@ -418,7 +417,7 @@ jobs:
         run: python .github/ci/evidence.py command packaged-security "$BASH" .github/ci/stage-release.sh
       - name: Save the exact addon within this PR's merge ref
         if: github.event_name == 'pull_request' && matrix.addon && steps.addon.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           key: ${{ steps.addon-key.outputs.key }}
           path: desktop/native
@@ -465,14 +464,14 @@ jobs:
             ${{ job.status == 'success' && format('{0}/passed.jsonl', runner.temp) || '' }}
           if-no-files-found: error
           overwrite: true
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' && steps.timings.outcome == 'success' && steps.timings.outputs.cache-hit != 'true'
         with:
           key: ${{ steps.telemetry.outputs.key }}
           path: ${{ runner.temp }}/omgui-timings.json
       - name: Save tested native addon
         if: env.NATIVE_TESTS != 'none' && (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' && steps.addon.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           key: ${{ steps.addon-key.outputs.key }}
           path: desktop/native
@@ -578,7 +577,7 @@ jobs:
         timeout-minutes: 10
         if: env.MACOS_RUST == 'true' && steps.rust-plan.outputs.stub == 'true'
         id: stub
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.rust-plan.outputs.stub_path }}
           key: ${{ steps.rust-plan.outputs.stub_key }}
@@ -591,7 +590,7 @@ jobs:
         run: cargo build --locked --profile ci -p omgui-sandbox-stub
       - name: Cache the sandbox stub
         if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' && steps.stub.outcome == 'success' && steps.stub.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.rust-plan.outputs.stub_path }}
           key: ${{ steps.rust-plan.outputs.stub_key }}
@@ -599,7 +598,7 @@ jobs:
         timeout-minutes: 10
         if: env.MACOS_RUST == 'true' && steps.rust-plan.outputs.netd == 'true'
         id: netd
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.rust-plan.outputs.netd_path }}
           key: netd-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('netd/**', 'go.work', 'go.work.sum', '.gitattributes', '.github/workflows/ci.yml', 'tooling/toolchains.json') }}
@@ -616,11 +615,11 @@ jobs:
           NETD: ${{ steps.rust-plan.outputs.netd_path }}
       - name: Cache the test-tagged omgui-netd
         if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' && steps.netd.outcome == 'success' && steps.netd.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.rust-plan.outputs.netd_path }}
           key: ${{ steps.netd.outputs.cache-primary-key }}
-      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
         timeout-minutes: 10
         if: env.MACOS_RUST == 'true'
         with:
@@ -680,7 +679,7 @@ jobs:
           echo "OMGUI_TIMINGS=$RUNNER_TEMP/omgui-timings.json" >> "$GITHUB_ENV"
           echo "OMGUI_RESULT_DIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
           echo "key=desktop-timings-v1-$RUNNER_OS-$(date -u +%F)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         timeout-minutes: 10
         id: timings
         if: env.MACOS_DESKTOP == 'true' && (fromJSON(needs.setup.outputs.macos).desktop.units || env.NATIVE_TESTS != 'none')
@@ -735,7 +734,7 @@ jobs:
         run: node addon/build.mjs --profile "${{ env.ADDON_PROFILE }}"
       - name: Save the exact addon within this PR's merge ref
         if: github.event_name == 'pull_request' && env.MACOS_DESKTOP == 'true' && fromJSON(needs.setup.outputs.macos).desktop.addon && steps.addon.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           key: ${{ steps.addon-key.outputs.key }}
           path: desktop/native
@@ -803,14 +802,14 @@ jobs:
             ${{ job.status == 'success' && format('{0}/evidence/desktop/passed.jsonl', runner.temp) || '' }}
           if-no-files-found: ignore
           overwrite: true
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' && steps.timings.outcome == 'success' && steps.timings.outputs.cache-hit != 'true'
         with:
           key: ${{ steps.telemetry.outputs.key }}
           path: ${{ runner.temp }}/omgui-timings.json
       - name: Save tested native addon
         if: env.NATIVE_TESTS != 'none' && (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' && steps.addon.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           key: ${{ steps.addon-key.outputs.key }}
           path: desktop/native
@@ -820,7 +819,7 @@ jobs:
 
   coverage:
     needs: [setup, lint, theme, formal, backend, desktop, macos]
-    if: always() && (github.event.action != 'edited' || github.event.changes.base != null)
+    if: always()
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -834,7 +833,7 @@ jobs:
         with:
           pattern: coverage-*
           path: ${{ runner.temp }}/coverage
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         timeout-minutes: 10
         with:
           path: ${{ runner.temp }}/lean.tar.zst
@@ -902,9 +901,9 @@ jobs:
         run: echo 'Verification history unavailable. Check results are unchanged.' >> "$GITHUB_STEP_SUMMARY"
 
   required:
-    name: ${{ github.event.action == 'edited' && !github.event.changes.base && 'Metadata only' || 'setup' }}
+    name: setup
     needs: coverage
-    if: always() && (github.event.action != 'edited' || github.event.changes.base != null)
+    if: always()
     runs-on: ubuntu-24.04
     steps:
       - run: test "${{ needs.coverage.result }}" = success

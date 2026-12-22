@@ -7,7 +7,8 @@ interface ProjectSlots {
   useProjectNotesGuard: () => (project: string, renamedTo: string | undefined, change: () => Promise<void>) => Promise<void>;
 }
 
-export const {useSlots, provide: provideProjects} = createSlots<ProjectSlots>();
+const {useSlots, provide} = createSlots<ProjectSlots>();
+export const provideProjects = provide;
 
 export function ProjectActionDialog({action: {kind, project}, onClose, onChanged}: ProjectActionDialogProps) {
   const {useProjectNotesGuard} = useSlots();

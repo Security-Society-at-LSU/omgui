@@ -12,7 +12,7 @@ import {observeResize} from '../../../ui/sharedResizeObserver';
 import {isMobileBrowser} from '../../../ui/responsive';
 import {formatShortcut, KEYMAP, paneShortcut, matchShortcut, zoomDirection, type LayoutShortcutId, type WorkspaceShortcutId} from '../../../ui/keymap';
 import {CommandPicker, MenuContents, PickerItem, TileGroups, type PickerAction} from './CommandPicker';
-import {builtinTiles, builtinKind, nextBuiltinInstance, isBuiltinInstance, type BuiltinInstance, isCoreTile, type BuiltinTile, type CoreTile, type LayoutState, type TileMinimum, type Pane, type Split, type Tile, type Tree} from '../shared/api';
+import {builtinTiles, builtinKind, nextBuiltinInstance, isBuiltinInstance, type BuiltinInstance, isCoreTile, type BuiltinTile, type CoreTile, type LayoutRecovery, type LayoutState, type TileMinimum, type Pane, type Split, type Tile, type Tree} from '../shared/api';
 import {MAX_RATIO, MIN_RATIO, validMinimum} from '../shared/layout';
 import {tileCategory, tileMetadata, describeTile, tileScope, type TileIcon} from './catalog';
 import {adjacentPaneInDirection, minimumExtent, reducer, revealTileAction, tileChoices, tileLifecycle, type LayoutAction, type LayoutSnapshot} from './model';
@@ -381,6 +381,7 @@ type WorkbenchProps = {
   openTemplates: (host?: HTMLElement | null) => void;
   workspaceActions?: readonly PickerAction[];
   commandsRef?: RefObject<TileWorkbenchCommands | null>;
+  onLayoutRecovery?: (recovery: LayoutRecovery) => void;
 };
 
 function sameVisibleOrder(previous: ReadonlySet<Tile>, next: ReadonlySet<Tile>) {
@@ -423,10 +424,13 @@ function createTileMount() {
 
 export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, unavailable, author, compact, initialSessionReady,
   revealSidebarRequest, dialogOpen, workspaceDialogOpen, sessionsPicker, runWorkspaceCommand, workspaceActions,
-  openTemplates, commandsRef}: WorkbenchProps) {
+  openTemplates, commandsRef, onLayoutRecovery}: WorkbenchProps) {
   const {UnavailableTile} = useSlots();
   const revision = useSyncExternalStore(extensionRegistry.subscribe, extensionRegistry.snapshot);
-  const {snapshot, dispatch, replaceLayout, markSaved} = useLayout(profileSlug);
+  const {snapshot, recovery, dispatch, replaceLayout, markSaved} = useLayout(profileSlug);
+  useEffect(() => {
+    if (recovery) onLayoutRecovery?.(recovery);
+  }, [recovery, onLayoutRecovery]);
   const layout = snapshot?.layout;
   const workbench = useRef<HTMLElement>(null);
   const startupFocus = useRef<LayoutState | 'settled'>(undefined);
