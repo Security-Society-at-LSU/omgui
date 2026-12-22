@@ -2,6 +2,7 @@
 
 use std::fs;
 
+use omgui_project_files::diff::DiffSession;
 use omgui_project_files::{HELPER_MISSING, inspect, search};
 
 #[test]
@@ -18,8 +19,11 @@ fn a_packaged_app_without_its_files_helper_says_so_instead_of_using_an_override(
 
     assert_eq!(inspect(&project, &[], false).as_deref(), Some(HELPER_MISSING), "a valid override is not used");
     assert_eq!(search(&project, "notes").as_deref(), Some(HELPER_MISSING));
+    let diff = DiffSession::open(&project).err().expect("diff needs the helper too");
+    assert!(diff.to_string().contains("Reinstall the app"), "{diff}");
 
     fs::copy(env!("CARGO_BIN_EXE_omgui-files"), bundle.join("omgui-files")).unwrap();
     let listing: serde_json::Value = serde_json::from_str(&inspect(&project, &[], false).unwrap()).unwrap();
     assert_eq!(listing["status"], "directory", "the bundled helper answers once it is present");
+    assert!(DiffSession::open(&project).is_ok(), "diff uses the bundled helper too");
 }

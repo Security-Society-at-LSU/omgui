@@ -45,14 +45,18 @@ pub fn search(root: &Path, query: &str) -> Option<String> {
     Some(run(&Request::Search { root: root.to_owned(), query: query.to_owned() }))
 }
 
+pub(super) fn bundled_helper_missing() -> bool {
+    omgui_exec::program::packaged_companion(HELPER).is_some_and(|path| !path.is_file())
+}
+
 fn run(request: &Request) -> String {
-    if omgui_exec::program::packaged_companion(HELPER).is_some_and(|path| !path.is_file()) {
+    if bundled_helper_missing() {
         return HELPER_MISSING.to_owned();
     }
     ask(request).unwrap_or_else(|_| UNAVAILABLE.to_owned())
 }
 
-fn helper_path() -> io::Result<PathBuf> {
+pub(super) fn helper_path() -> io::Result<PathBuf> {
     if let Some(path) = omgui_exec::program::packaged_companion(HELPER) {
         return Ok(path);
     }
