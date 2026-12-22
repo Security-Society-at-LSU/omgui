@@ -20,6 +20,12 @@ getrandom = "0.4"
 zeroize = "1"
 keyring = "4.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "3", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tempfile.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 tempfile.workspace = true
 windows-sys = { version = "0.101", features = [

@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use crate::{Challenge, KeySource, Proof, PublicKey};
 
 use biscuit_auth::{Algorithm, PrivateKey};
@@ -8,6 +10,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use omgui_util_api::error::{Context, Errc, Error, Result, fail};
 use zeroize::Zeroizing;
 
+use omgui_util_api::LockExt;
 use omgui_util_api::error::OrCode;
 
 const SEED_LEN: usize = 32;
@@ -55,13 +58,29 @@ fn seed_of(secret: &[u8]) -> Result<[u8; SEED_LEN]> {
 
 const NODE_KEY_STORE_ENV: &str = "OMGUI_NODE_KEY_STORE";
 
+type Loaded = Mutex<HashMap<PathBuf, (NodeIdentity, KeySource)>>;
+
+static LOADED: LazyLock<Loaded> = LazyLock::new(Loaded::default);
+
 pub fn load_app_identity(data_dir: &Path) -> Result<(NodeIdentity, KeySource)> {
-    let file = data_dir.join("node.key");
-    match std::env::var_os(NODE_KEY_STORE_ENV) {
-        None => load_identity(&Slot::Keychain, &file),
-        Some(store) if store == "file" => load_file_identity(&file, format!("turned off by {NODE_KEY_STORE_ENV}=file")),
-        Some(store) => fail(Errc::InvalidArgument, format!("{NODE_KEY_STORE_ENV} must be \"file\", not {store:?}")),
+    remembered(&LOADED, data_dir, || {
+        let file = data_dir.join("node.key");
+        match std::env::var_os(NODE_KEY_STORE_ENV) {
+            None => load_identity(&Slot::Keychain, &file),
+            Some(store) if store == "file" => load_file_identity(&file, format!("turned off by {NODE_KEY_STORE_ENV}=file")),
+            Some(store) => fail(Errc::InvalidArgument, format!("{NODE_KEY_STORE_ENV} must be \"file\", not {store:?}")),
+        }
+    })
+}
+
+pub(crate) fn remembered(loaded: &Loaded, data_dir: &Path, load: impl FnOnce() -> Result<(NodeIdentity, KeySource)>) -> Result<(NodeIdentity, KeySource)> {
+    let mut loaded = loaded.locked();
+    if let Some(pair) = loaded.get(data_dir) {
+        return Ok(pair.clone());
     }
+    let pair = load()?;
+    loaded.insert(data_dir.to_owned(), pair.clone());
+    Ok(pair)
 }
 
 pub(crate) fn load_identity(primary: &Slot, file: &Path) -> Result<(NodeIdentity, KeySource)> {
@@ -148,15 +167,28 @@ fn migrate_legacy_keychain() -> Result<Option<Zeroizing<Vec<u8>>>> {
     }
 }
 
-fn keychain_error(e: keyring::Error) -> Error {
-    match e {
-        keyring::Error::NoDefaultStore => omgui_util_api::error::err(Errc::Unsupported, "no platform credential store"),
-        keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_) => omgui_util_api::error::err(Errc::Unsupported, e.to_string()),
-        e => omgui_util_api::error::err(Errc::Io, format!("os keychain: {e}")),
+pub(crate) fn keychain_error(e: keyring::Error) -> Error {
+    match &e {
+        keyring::Error::NoDefaultStore => omgui_util_api::error::err(UNRECOGNISED_KEYCHAIN_FAILURE, "no platform credential store"),
+        keyring::Error::NoStorageAccess(inner) | keyring::Error::PlatformFailure(inner) => match crate::platform::os_status(inner.as_ref()) {
+            Some(status) => keychain_status(status, &e),
+            None => omgui_util_api::error::err(UNRECOGNISED_KEYCHAIN_FAILURE, e.to_string()),
+        },
+        _ => omgui_util_api::error::err(Errc::Io, format!("os keychain: {e}")),
     }
 }
 
-use crate::platform::store_private;
+pub(crate) fn keychain_status(status: i32, detail: &dyn fmt::Display) -> Error {
+    let (code, message) = match status {
+        -25307 | -25294 => (Errc::Unsupported, detail.to_string()),
+        -128 => (Errc::Auth, "Keychain access to Oh My GUI's identity key was denied or cancelled. Choose Always Allow when macOS asks, then try again".to_owned()),
+        -25293 | -25308 => (Errc::Auth, "macOS could not ask for access to Oh My GUI's identity key; the login keychain may be locked. Unlock it, then try again".to_owned()),
+        _ => (Errc::Io, format!("os keychain: {detail}")),
+    };
+    omgui_util_api::error::err(code, format!("{message} (OSStatus {status})"))
+}
+
+use crate::platform::{UNRECOGNISED_KEYCHAIN_FAILURE, store_private};
 
 pub(crate) fn biscuit_key(key: PublicKey) -> Result<biscuit_auth::PublicKey> {
     biscuit_auth::PublicKey::from_bytes(&key.0, Algorithm::Ed25519).or_code(Errc::InvalidArgument)
