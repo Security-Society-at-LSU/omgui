@@ -438,10 +438,10 @@ if (isMac) test('a case-sensitive scratch folder still applies an ignore file th
   const images = await realpath(await mkdtemp(join(tmpdir(), 'omgui-diff-scratch-')));
   const image = join(images, 'scratch.dmg');
   const volume = join(images, 'volume');
-  execFileSync('hdiutil', ['create', '-quiet', '-size', '32m', '-fs', 'Case-sensitive APFS', '-volname', 'omgui-diff-scratch', image]);
-  execFileSync('hdiutil', ['attach', '-quiet', '-nobrowse', '-mountpoint', volume, image]);
+  execFileSync('/usr/bin/hdiutil', ['create', '-quiet', '-size', '32m', '-fs', 'Case-sensitive APFS', '-volname', 'omgui-diff-scratch', image]);
+  execFileSync('/usr/bin/hdiutil', ['attach', '-quiet', '-nobrowse', '-mountpoint', volume, image]);
   t.after(async () => {
-    execFileSync('hdiutil', ['detach', '-quiet', '-force', volume]);
+    execFileSync('/usr/bin/hdiutil', ['detach', '-quiet', '-force', volume]);
     await rm(images, {force: true, recursive: true});
   });
   const temporary = process.env.TMPDIR;
