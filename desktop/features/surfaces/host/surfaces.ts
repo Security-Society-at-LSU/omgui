@@ -1,4 +1,6 @@
 import type {BrowserWindow} from 'electron';
+import {extname} from 'node:path';
+import {SURFACE_HTML_EXTENSIONS} from '../shared/api';
 import {parseSurfaceDocument, parseSurfaceEntry, parseSurfaceFrame, parseSurfacePreview, parseSurfacesSnapshot} from '../shared/surfaces';
 import {surfacesRequests} from '../shared/wiring';
 import type {DesktopHandle} from '../../../app/host/api';
@@ -43,6 +45,12 @@ export interface SurfacesNative {
 interface SurfacesHost {
   chooseFile(window: BrowserWindow): Promise<string | null>;
   openExternal(url: string): Promise<void>;
+  openPath(path: string): Promise<string>;
+}
+
+function isHtml(path: string): boolean {
+  const extension = extname(path).slice(1).toLowerCase();
+  return SURFACE_HTML_EXTENSIONS.some(known => known === extension);
 }
 
 export function externalLink(url: string): string | null {
@@ -59,6 +67,12 @@ export function registerSurfaces(handle: DesktopHandle, native: SurfacesNative, 
     parseSurfacesSnapshot(await native.surfacesSnapshot(dataDir, session, revision, waitMs)));
   handle(surfacesRequests.surfacesOpenUrl, async (_window, session, url) =>
     parseSurfaceEntry(await native.surfacesOpenUrl(dataDir, session, url)));
+  handle(surfacesRequests.surfacesOpenInBrowser, async (_window, url) => {
+    const scheme = url.includes('://') ? '' : /^(?:localhost|127\.)/u.test(url) ? 'http://' : 'https://';
+    const target = externalLink(`${scheme}${url}`);
+    if (!target) throw new Error('Enter a web address');
+    await host.openExternal(target);
+  });
 
   let choosing = false;
   handle(surfacesRequests.surfacesOpenFile, async (window, session) => {
@@ -66,7 +80,13 @@ export function registerSurfaces(handle: DesktopHandle, native: SurfacesNative, 
     choosing = true;
     try {
       const path = await host.chooseFile(window);
-      return path === null ? null : parseSurfaceEntry(await native.surfacesOpenFile(dataDir, session, path));
+      if (path === null) return null;
+      if (isHtml(path) && !parseSurfacesSnapshot(await native.surfacesSnapshot(dataDir, session, null, 0))?.browser) {
+        const failure = await host.openPath(path);
+        if (failure) throw new Error(failure);
+        return null;
+      }
+      return parseSurfaceEntry(await native.surfacesOpenFile(dataDir, session, path));
     } finally {
       choosing = false;
     }

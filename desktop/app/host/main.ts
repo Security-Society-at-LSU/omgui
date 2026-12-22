@@ -583,6 +583,7 @@ async function start(): Promise<void> {
     chooseFile: window => chooseSurfaceFile(window, dialog, () => quitState !== 'running',
       senderFrame => requireMainWindow({sender: window.webContents, senderFrame})),
     openExternal: url => shell.openExternal(url),
+    openPath: path => shell.openPath(path),
   });
   const clientHandle: ClientHandle = (request, run) => {
     actions.register(request, run);

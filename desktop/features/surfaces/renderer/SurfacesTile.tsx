@@ -143,9 +143,15 @@ function Launcher({api, sessionId, snapshot, pending, error, run}: {
   const offers = snapshot.available.filter(offer =>
     source === 'vnc' ? offer.server === 'vm' : offer.server !== 'vm');
   const busy = pending !== null;
+  const desktop = client().host === 'desktop';
+  const openInBrowser = () => {
+    const page = url.trim();
+    if (page && desktop && !busy) void run(`Opening ${page} in your browser`, () => api.surfacesOpenInBrowser(page));
+  };
   const openUrl = () => {
     const page = url.trim();
-    if (page && snapshot.browser && !busy) void run(`Opening ${page}`, () => api.surfacesOpenUrl(sessionId, page));
+    if (!snapshot.browser) openInBrowser();
+    else if (page && !busy) void run(`Opening ${page}`, () => api.surfacesOpenUrl(sessionId, page));
   };
   const connect = () => {
     const target = address.trim();
@@ -168,7 +174,7 @@ function Launcher({api, sessionId, snapshot, pending, error, run}: {
   return (
     <VStack className="surfaces-body surfaces-launcher" gap={2} padding={2} minHeight={0} isScrollable>
       <TileTabs label="Surface source" value={source} onChange={setSource} options={[
-        {value: 'browser', label: 'Browser'}, ...(client().host === 'desktop' ? [{value: 'file', label: 'File'}] : []),
+        {value: 'browser', label: 'Browser'}, ...(desktop ? [{value: 'file', label: 'File'}] : []),
         {value: 'vnc', label: 'VNC'}, {value: 'mcp', label: 'MCP'},
       ]} />
       {error && <Banner status="error" container="section" role="alert" collapsible={false} title="The surface didn’t open" description={error} />}
@@ -177,9 +183,10 @@ function Launcher({api, sessionId, snapshot, pending, error, run}: {
       {source === 'browser' && <VStack as="section" aria-label="Browser" gap={2}>
         <HStack gap={2} align="end" wrap="wrap">
           <TextInput label="Page address" isLabelHidden placeholder="Search or enter a URL" controlClassName="surfaces-input" type="url" size="sm" width="100%"
-            value={url} onChange={setUrl} onEnter={openUrl} isDisabled={!snapshot.browser}
+            value={url} onChange={setUrl} onEnter={openUrl} isDisabled={!snapshot.browser && !desktop}
             containerClassName="surfaces-field" />
           <Button label="Open" size="sm" variant="primary" isDisabled={!snapshot.browser || !url.trim() || busy} onClick={openUrl} />
+          {desktop && <Button label="Open in your browser" size="sm" isDisabled={!url.trim() || busy} onClick={openInBrowser} />}
         </HStack>
         <SegmentedControl label="Capture" size="sm" value={snapshot.capture} onChange={value => {
           if ((value === 'screencast' || value === 'virtualDisplay') && value !== snapshot.capture) {
@@ -203,7 +210,7 @@ function Launcher({api, sessionId, snapshot, pending, error, run}: {
         </HStack>
         <Text type="supporting">
           PDF, XLSX, DOCX, PPTX, PNG, JPEG, GIF, WebP and BMP. Pages render here, so scrolling and zoom stay local.
-          HTML files open in the browser. A file that changes on disk reloads.
+          {snapshot.browser ? 'HTML files open in the browser here.' : 'HTML files open in your own browser.'} A file that changes on disk reloads.
         </Text>
       </VStack>}
 
