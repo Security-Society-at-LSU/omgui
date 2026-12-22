@@ -3,7 +3,7 @@ import {access, mkdir, readFile, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 
 export async function exerciseJam(window, {
-  click, clickButton, clickTab, focusButtonByKeyboard, press, screenshot, type,
+  click, clickButton, clickTab, evaluate, expectPage, focusButtonByKeyboard, press, screenshot, type,
 }) {
   const contents = window.webContents;
   const cwd = join(process.env.OMGUI_SMOKE_ROOT, 'orchard');
@@ -46,7 +46,10 @@ to = 'receipt'
     await assert.rejects(access(marker), {code: 'ENOENT'});
   }
   await clickButton(contents, 'Add tile', {pane: 'chat'});
-  await clickButton(contents, 'Jam Graph', 'menu');
+  await clickButton(contents, 'View', 'menu');
+  await clickButton(contents, 'Jam', 'menu');
+  await click(contents, 'Graph tab inside Jam', () =>
+    document.querySelector('.jam-workspace [role="tab"][data-value="graph"]'));
   await open('route', original);
   await buttonClick('Edit TOML');
   const editor = ({visible}) => [...document.querySelectorAll('textarea:not([readonly])')].find(visible);
@@ -75,23 +78,29 @@ to = 'receipt'
       button('Deny', transcript) && transcript.innerText.includes(cwd) && transcript.innerText.includes('echo once >> receipt'),
     untilArgs: [cwd],
   });
-  await clickButton(contents, 'Add tile', {pane: 'chat'});
-  await clickButton(contents, 'Decisions', 'menu', {
-    until: ({button}, cwd) => {
-      const pane = document.querySelector('.standalone-decisions');
-      return button('Deny', pane) && pane.innerText.includes('check_route') && pane.innerText.includes(cwd) &&
-        !pane.innerText.includes('No pending decisions');
-    },
-    untilArgs: [cwd],
-  });
+  await expectPage(contents, 'the restored workspace', ({tabFor, visible}) => visible(tabFor('chat')));
+  if (await evaluate(contents, ({tabFor}) => Boolean(tabFor('session')))) {
+    await clickTab(contents, 'session');
+    await click(contents, 'Decisions in Session', () =>
+      document.querySelector('.session-tile [role="tab"][data-value="decisions"]'));
+  } else {
+    await clickButton(contents, 'Add tile', {pane: 'chat'});
+    await clickButton(contents, 'View', 'menu');
+    await clickButton(contents, 'Session', 'menu');
+  }
+  await expectPage(contents, 'the correct program in Decisions', ({button}, cwd) => {
+    const pane = document.querySelector('.standalone-decisions');
+    return button('Deny', pane) && pane.innerText.includes('check_route') && pane.innerText.includes(cwd) &&
+      !pane.innerText.includes('No pending decisions');
+  }, cwd);
   await buttonClick('Deny', {
     until: () => document.body.innerText.includes('Denied by the user'),
   });
   await assert.rejects(access(marker), {code: 'ENOENT'});
-  await clickTab(contents, 'jam.graph');
+  await clickTab(contents, 'jam');
   await open('fallback', edited);
   await run();
-  await clickTab(contents, 'decisions');
+  await clickTab(contents, 'session');
   await focusButtonByKeyboard(contents, 'Approve and run');
   await screenshot(contents, 'jam-review');
   await press(contents, 'Enter', {in: ({button}) => button('Approve and run'),

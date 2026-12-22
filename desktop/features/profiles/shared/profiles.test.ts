@@ -114,6 +114,8 @@ test('profile layouts are bounded and ratios are clamped to the Electron limits'
 
 test('profile requests enforce their arity and payload shapes before IPC', () => {
   assert.deepEqual(profilesRequests.profilesSwitch.parse(['work']), ['work']);
+  assert.deepEqual(profilesRequests.profilesSaveLayout.parse(['work', layout]), ['work', layout]);
+  assert.throws(() => profilesRequests.profilesSaveLayout.parse(['WORK', layout]), /Invalid profile slug/);
   assert.throws(() => profilesRequests.profilesSnapshot.parse([1]), /expects 0 arguments/);
   assert.throws(() => profilesRequests.profilesSwitch.parse(['WORK']), /Invalid profile slug/);
   assert.deepEqual(profilesRequests.profilesSaveBar.parse([{kind: 'add', id: 'top', place: 'composer'}]),

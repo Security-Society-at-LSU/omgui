@@ -18,12 +18,20 @@ function hasContextPair(row: ActivityRow): row is ContextReading {
   return row.context?.used !== undefined && row.context.window !== undefined;
 }
 
+type TimeRange = {start: number; span: number};
+
+export function timeWindow(full: TimeRange, view: TimeRange = full, factor = 1, anchor = 0.5): TimeRange {
+  const span = Math.min(full.span, Math.max(1, view.span / factor));
+  const start = view.start + (view.span - span) * Math.min(1, Math.max(0, anchor));
+  return {start: Math.max(full.start, Math.min(start, full.start + full.span - span)), span};
+}
+
 export interface ActivityTree {
   entries: readonly TimelineEntry[];
   byId: ReadonlyMap<string, TimelineEntry>;
   context?: ContextReading;
   hasContext: boolean;
-  range?: {start: number; span: number};
+  range?: TimeRange;
   running: number;
   failed: number;
   pending: number;
@@ -56,18 +64,16 @@ export function buildActivityTree(rows: readonly ActivityRow[]): ActivityTree {
     }
   }
 
-  for (const entry of byId.values()) {
-    const {row} = entry;
-    const turn = row.turn === undefined || row.kind === 'turn' ? undefined : byId.get(row.turn);
-    if (turn?.row.kind === 'turn') entry.turn = turn;
-  }
-
   const roots: TimelineEntry[] = [];
   for (const entry of byId.values()) {
-    const {row, turn} = entry;
-    const parent = row.parent === undefined || row.kind === 'turn' ? undefined : byId.get(row.parent);
-    entry.parent = parent && parent !== entry && (parent === turn
-      || (parent.row.kind !== 'turn' && parent.row.turn === row.turn)) ? parent : turn;
+    const {row} = entry;
+    if (row.kind !== 'turn') {
+      const turn = row.turn === undefined ? undefined : byId.get(row.turn);
+      if (turn?.row.kind === 'turn') entry.turn = turn;
+      const parent = row.parent === undefined ? undefined : byId.get(row.parent);
+      entry.parent = parent && parent !== entry && parent.row.kind !== 'turn' && parent.row.turn === row.turn
+        ? parent : entry.turn;
+    }
     if (entry.parent) (entry.parent.children ??= []).push(entry);
     else roots.push(entry);
   }
@@ -83,16 +89,13 @@ export function buildActivityTree(rows: readonly ActivityRow[]): ActivityTree {
       stack.push(entry);
     }
   }
-  function flatten() {
-    while (stack.length) {
-      const entry = stack.pop()!;
-      entry.index = entries.length;
-      entries.push(entry);
-      if (entry.children) push(entry.children, entry.depth + 1);
-    }
-  }
   push(roots, 1);
-  flatten();
+  while (stack.length) {
+    const entry = stack.pop()!;
+    entry.index = entries.length;
+    entries.push(entry);
+    if (entry.children) push(entry.children, entry.depth + 1);
+  }
   const range = end > start ? {start, span: end - start} : undefined;
   return {entries, byId, context, hasContext, range, running, failed, pending};
 }

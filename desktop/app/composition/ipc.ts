@@ -9,7 +9,7 @@ import {parseSessionId} from '../shared/sessionId';
 import {parseSend} from '../../features/composer/shared/wiring';
 import {type Tile, type LayoutState, isTile} from '../../features/tiling/shared/api';
 import {isDetachedGestureAction} from './detachedGestures';
-import {parseLayout} from '../../features/tiling/shared/wiring';
+import {parseLayout, parseSavedLayout, type RepairedLayout} from '../../features/tiling/shared/wiring';
 import type {SessionLaunchChoices} from '../../features/sessions/shared/api';
 import {parseSessionLaunchChoices} from '../../features/session-controls/shared/wiring';
 import {parseProjectName} from '../shared/projectName';
@@ -53,10 +53,10 @@ function requireLayout(value: unknown): LayoutState {
   return layout;
 }
 
-export function parseStoredLayout(bytes: Uint8Array): LayoutState | null {
+export function parseStoredLayout(bytes: Uint8Array): RepairedLayout | null {
   if (bytes.length > MAX_LAYOUT_BYTES) return null;
   try {
-    return parseLayout(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)));
+    return parseSavedLayout(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)));
   } catch {
     return null;
   }

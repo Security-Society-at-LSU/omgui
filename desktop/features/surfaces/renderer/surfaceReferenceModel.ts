@@ -4,18 +4,6 @@ import type {MessageActivity} from '../../../app/shared/api';
 import {type SurfacePreviewTarget, surfaceTarget} from '../shared/api';
 import {fitsUtf8, isRecord} from '../../../app/shared/validation';
 
-type SurfaceToolName =
-  | 'open_browser'
-  | 'navigate'
-  | 'open_file'
-  | 'screenshot'
-  | 'click'
-  | 'type'
-  | 'scroll'
-  | 'page_text'
-  | 'elements'
-  | 'document_data';
-
 const SURFACE_TOOL_RE = /(?:^|[^A-Za-z0-9])surface_(open_browser|navigate|open_file|screenshot|click|type|scroll|page_text|elements|document_data)(?![A-Za-z0-9_])/;
 const SURFACE_URI_RE = /^surface:\/\/([^/]+)\/(.+)$/u;
 const INPUT_MARKER = '\n\nInput:\n';
@@ -65,7 +53,7 @@ function stringField(record: Record<string, unknown> | undefined, key: string): 
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
-function parseToolRow(text: string): {tool: SurfaceToolName; input: Record<string, unknown>; result?: Record<string, unknown>} | undefined {
+function parseToolRow(text: string) {
   const firstNewline = text.indexOf('\n');
   if (firstNewline === -1) return undefined;
   const match = SURFACE_TOOL_RE.exec(text.slice(0, firstNewline));
@@ -80,7 +68,7 @@ function parseToolRow(text: string): {tool: SurfaceToolName; input: Record<strin
   if (!input) return undefined;
 
   const result = resultIndex === -1 ? undefined : parseJsonSection(text.slice(resultIndex + RESULT_MARKER.length));
-  return {tool: match[1] as SurfaceToolName, input, result};
+  return {tool: match[1], input, result};
 }
 
 function webReference(url: string, title?: string): SurfaceReferenceItem {
@@ -96,21 +84,13 @@ function extractToolReference(text: string, browserUris: Map<string, string>): S
   if (!parsed) return undefined;
   const {tool, input, result} = parsed;
 
-  if (tool === 'open_browser') {
-    const rawUrl = stringField(input, 'url');
+  if (tool === 'open_browser' || tool === 'navigate') {
+    const redirected = tool === 'navigate' ? stringField(result, 'url') : undefined;
+    const rawUrl = redirected ?? stringField(input, 'url');
     const url = rawUrl ? canonicalWebUrl(rawUrl) : undefined;
     if (!url) return undefined;
-    const resultUri = stringField(result, 'uri');
-    if (resultUri && SURFACE_URI_RE.test(resultUri)) browserUris.set(resultUri, url);
-    return webReference(url, stringField(result, 'title'));
-  }
-
-  if (tool === 'navigate') {
-    const rawUrl = stringField(result, 'url') ?? stringField(input, 'url');
-    const url = rawUrl ? canonicalWebUrl(rawUrl) : undefined;
-    if (!url) return undefined;
-    const inputUri = stringField(input, 'uri');
-    if (inputUri && SURFACE_URI_RE.test(inputUri)) browserUris.set(inputUri, url);
+    const uri = stringField(tool === 'open_browser' ? result : input, 'uri');
+    if (uri && SURFACE_URI_RE.test(uri)) browserUris.set(uri, url);
     return webReference(url, stringField(result, 'title'));
   }
 
@@ -167,37 +147,32 @@ function targetKey(target: SurfacePreviewTarget, cwd?: string): string {
   return `surface:${target.value}`;
 }
 
-function collectAstUrls(node: MarkdownAstNode<never>, urls: string[]): void {
-  if (node.type === 'link' || node.type === 'image') urls.push(node.url);
-  if ('children' in node) {
-    for (const child of node.children) collectAstUrls(child, urls);
-  }
-}
+type ReferenceMap = ReadonlyMap<string, readonly SurfaceReferenceItem[]>;
+type ParseMarkdown = (text: string, options: {math: true}) => MarkdownAstNode<never>;
+type MarkdownTargets = Map<string, readonly SurfacePreviewTarget[]>;
 
-function collectMarkdownTargets(texts: readonly string[], cwd?: string): Set<string> {
-  const linked = new Set<string>();
-  for (const text of texts) {
-    if (!text) continue;
-    const root = parseMarkdownAst(text, {math: true});
-    const urls: string[] = [];
-    collectAstUrls(root, urls);
-    for (const href of urls) {
-      const target = surfaceTarget(href);
-      if (target) linked.add(targetKey(target, cwd));
+const targetsByGallery = new WeakMap<ReferenceMap, {parseMarkdown: ParseMarkdown; targets: MarkdownTargets}>();
+
+function collectMarkdownTargets(root: MarkdownAstNode<never>): SurfacePreviewTarget[] {
+  const linked: SurfacePreviewTarget[] = [];
+  function visit(node: MarkdownAstNode<never>) {
+    if (node.type === 'link' || node.type === 'image') {
+      const target = surfaceTarget(node.url);
+      if (target) linked.push(target);
+    }
+    if ('children' in node) {
+      for (const child of node.children) visit(child);
     }
   }
+  visit(root);
   return linked;
 }
 
 function sameReferences(a: readonly SurfaceReferenceItem[], b: readonly SurfaceReferenceItem[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i].label !== b[i].label || a[i].target.kind !== b[i].target.kind || a[i].target.value !== b[i].target.value) {
-      return false;
-    }
-  }
-  return true;
+  return a.length === b.length && a.every(({label, target}, index) => {
+    const other = b[index];
+    return label === other.label && target.kind === other.target.kind && target.value === other.target.value;
+  });
 }
 
 export function turnSurfaceReferences(
@@ -205,59 +180,64 @@ export function turnSurfaceReferences(
   options: {
     working: boolean;
     cwd?: string;
-    previous?: ReadonlyMap<string, readonly SurfaceReferenceItem[]>;
+    previous?: ReferenceMap;
+    parseMarkdown?: ParseMarkdown;
   },
-): ReadonlyMap<string, readonly SurfaceReferenceItem[]> {
+): ReferenceMap {
   const {working, cwd, previous} = options;
+  const parseMarkdown: ParseMarkdown = options.parseMarkdown ?? parseMarkdownAst;
+  const cached = previous && targetsByGallery.get(previous);
+  const priorTargets = cached?.parseMarkdown === parseMarkdown ? cached.targets : undefined;
+  const targets: MarkdownTargets = new Map();
   const browserUris = new Map<string, string>();
-  const turns: {assistantTexts: string[]; lastAssistantId?: string; candidates: SurfaceReferenceItem[]}[] = [];
-  let current = {assistantTexts: [] as string[], lastAssistantId: undefined as string | undefined, candidates: [] as SurfaceReferenceItem[]};
-
-  for (const message of messages) {
-    if (message.role === 'user') {
-      if (current.lastAssistantId !== undefined) turns.push(current);
-      current = {assistantTexts: [], lastAssistantId: undefined, candidates: []};
-      continue;
-    }
-    if (message.role === 'assistant') {
-      current.lastAssistantId = message.id;
-      if (message.text) current.assistantTexts.push(message.text);
-      continue;
-    }
-    if (message.role === 'tool' && message.activity?.status === 'done') {
-      const ref = extractToolReference(message.text, browserUris);
-      if (ref) current.candidates.push(ref);
-    }
-  }
-  if (!working && current.lastAssistantId !== undefined) {
-    turns.push(current);
-  }
-
   const result = new Map<string, readonly SurfaceReferenceItem[]>();
   let unchanged = previous !== undefined;
+  let lastAssistantId: string | undefined;
+  const assistantTexts: string[] = [];
+  const candidates: SurfaceReferenceItem[] = [];
 
-  for (const turn of turns) {
-    if (turn.candidates.length === 0 || turn.lastAssistantId === undefined) continue;
-    const linked = collectMarkdownTargets(turn.assistantTexts, cwd);
+  function finishTurn() {
+    if (lastAssistantId === undefined || !candidates.length) return;
     const seen = new Set<string>();
+    for (const text of assistantTexts) {
+      const linked = targets.get(text) ?? priorTargets?.get(text) ?? collectMarkdownTargets(parseMarkdown(text, {math: true}));
+      targets.set(text, linked);
+      for (const target of linked) seen.add(targetKey(target, cwd));
+    }
     const items: SurfaceReferenceItem[] = [];
-    for (const candidate of turn.candidates) {
+    for (const candidate of candidates) {
       const key = targetKey(candidate.target, cwd);
-      if (linked.has(key) || seen.has(key)) continue;
+      if (seen.has(key)) continue;
       seen.add(key);
       items.push(candidate);
       if (items.length === MAX_TURN_REFERENCES) break;
     }
-    if (items.length === 0) continue;
-    const prevItems = previous?.get(turn.lastAssistantId);
-    if (prevItems && sameReferences(prevItems, items)) {
-      result.set(turn.lastAssistantId, prevItems);
+    if (!items.length) return;
+    const prior = previous?.get(lastAssistantId);
+    if (prior && sameReferences(prior, items)) {
+      result.set(lastAssistantId, prior);
     } else {
-      result.set(turn.lastAssistantId, items);
+      result.set(lastAssistantId, items);
       unchanged = false;
     }
   }
 
-  if (unchanged && previous && result.size === previous.size) return previous;
-  return result;
+  for (const message of messages) {
+    if (message.role === 'user') {
+      finishTurn();
+      lastAssistantId = undefined;
+      assistantTexts.length = 0;
+      candidates.length = 0;
+    } else if (message.role === 'assistant') {
+      lastAssistantId = message.id;
+      if (message.text) assistantTexts.push(message.text);
+    } else if (message.role === 'tool' && message.activity?.status === 'done') {
+      const ref = extractToolReference(message.text, browserUris);
+      if (ref) candidates.push(ref);
+    }
+  }
+  if (!working) finishTurn();
+  const galleries = unchanged && previous && cached && result.size === previous.size ? previous : result;
+  targetsByGallery.set(galleries, {parseMarkdown, targets});
+  return galleries;
 }

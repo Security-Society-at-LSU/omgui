@@ -8,9 +8,7 @@
   "permissions": ["sessions.read", "sessions.spawn", "sessions.send", "sessions.notice", "tools.register", "commands.register", "storage.extension", "exec.gated"],
   "contributes": {
     "tiles": [
-      {"id": "jam", "title": "Jam", "icon": "folder", "lifecycle": "pause", "view": {"kind": "builtin", "entry": "jam"}},
-      {"id": "jam.board", "title": "Jam Board", "icon": "chat", "lifecycle": "pause", "view": {"kind": "builtin", "entry": "jam.board"}},
-      {"id": "jam.graph", "title": "Jam Graph", "icon": "viewColumns", "lifecycle": "pause", "view": {"kind": "builtin", "entry": "jam.graph"}}
+      {"id": "jam", "legacyIds": ["jam.board", "jam.graph"], "title": "Jam", "icon": "folder", "lifecycle": "pause", "view": {"kind": "builtin", "entry": "jam"}}
     ],
     "slots": [{"slot": "chat.reviewBanner", "id": "jam.reviews"}],
     "notices": [{"role": "jam", "label": "Jam notice"}],
@@ -35,8 +33,8 @@
       }
     }, "scopes": ["user", "session"]},
     "gatedActions": [
-      {"action": "jamReview", "tiles": ["jam", "jam.board", "jam.graph"], "surfaces": ["chat", "decisions"]},
-      {"action": "jamLibrary", "tiles": ["jam", "jam.board", "jam.graph"], "surfaces": []}
+      {"action": "jamReview", "tiles": ["jam"], "surfaces": ["chat", "session"]},
+      {"action": "jamLibrary", "tiles": ["jam"], "surfaces": []}
     ]
   },
   "entry": {"runtime": "native", "main": "jam"}

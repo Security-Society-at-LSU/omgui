@@ -1,3 +1,5 @@
+import {builtinKind} from './api';
+
 export type AllowsDetachedGesture = (tile: string, action: string) => boolean;
 
 export const DETACHED_GESTURE_MS = 1_500;
@@ -15,7 +17,7 @@ export function createDetachedGestureGrants(allowsDetachedGesture: AllowsDetache
   const windows = new Map<number, {tile: string; until: number}>();
   return {
     register(windowId, tile) {
-      windows.set(windowId, {tile, until: 0});
+      windows.set(windowId, {tile: builtinKind(tile) ?? tile, until: 0});
     },
     nativeInput(windowId) {
       const record = windows.get(windowId);

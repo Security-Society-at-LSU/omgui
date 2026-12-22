@@ -50,6 +50,9 @@ pub enum Selection {
     Mode(String),
     Permission(String),
     ResetModel,
+    Goal(String),
+    PauseGoal,
+    ResumeGoal,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -72,6 +75,7 @@ pub struct Controls {
     pub effort: Option<String>,
     pub effort_supported: bool,
     pub mode: &'static str,
+    pub goal_status: Option<String>,
     pub plan_requires_ask: bool,
     pub plan_unavailable: Option<&'static str>,
     pub delegated_access: Option<&'static str>,

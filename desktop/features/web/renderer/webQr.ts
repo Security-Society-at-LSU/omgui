@@ -35,27 +35,17 @@ function reedSolomon(data: number[], degree: number): number[] {
 
 function encodeCodewords(bytes: Uint8Array, version: number): number[] {
   const [total, ecLen, blocks] = SPECS[version - 1];
-  const bits: number[] = [];
-  const push = (value: number, count: number) => {
-    for (let i = count - 1; i >= 0; i--) bits.push((value >>> i) & 1);
-  };
-  push(4, 4);
-  push(bytes.length, version >= 10 ? 16 : 8);
-  for (const byte of bytes) push(byte, 8);
-  push(0, Math.min(4, total * 8 - bits.length));
-  push(0, (8 - (bits.length % 8)) % 8);
-  const data: number[] = [];
-  for (let i = 0; i < bits.length; i += 8) data.push(parseInt(bits.slice(i, i + 8).join(''), 2));
+  const payload = [bytes.length & 0xff, ...bytes];
+  if (version >= 10) payload.unshift(bytes.length >>> 8);
+  const data = [0x40];
+  for (const byte of payload) {
+    data[data.length - 1] |= byte >>> 4;
+    data.push((byte & 0xf) << 4);
+  }
   for (let pad = 0xec; data.length < total; pad ^= 0xec ^ 0x11) data.push(pad);
   const base = Math.floor(total / blocks);
   const longFrom = blocks - (total % blocks);
-  const dataBlocks: number[][] = [];
-  let offset = 0;
-  for (let b = 0; b < blocks; b++) {
-    const len = base + (b >= longFrom ? 1 : 0);
-    dataBlocks.push(data.slice(offset, offset + len));
-    offset += len;
-  }
+  const dataBlocks = Array.from({length: blocks}, (_, b) => data.splice(0, b < longFrom ? base : base + 1));
   const ecBlocks = dataBlocks.map(block => reedSolomon(block, ecLen));
   const out: number[] = [];
   for (let i = 0; i <= base; i++) for (const block of dataBlocks) if (i < block.length) out.push(block[i]);
@@ -80,7 +70,10 @@ function penalty(m: boolean[][]): number {
   const n = m.length;
   let score = 0;
   let dark = 0;
-  const lines: string[] = [];
+  function scoreLine(line: string) {
+    for (const run of line.match(/0{5,}|1{5,}/g) ?? []) score += run.length - 2;
+    score += 40 * (line.match(/(?=00001011101|10111010000)/g)?.length ?? 0);
+  }
   for (let a = 0; a < n; a++) {
     let row = '';
     let col = '';
@@ -90,11 +83,8 @@ function penalty(m: boolean[][]): number {
       if (m[a][b]) dark++;
       if (a + 1 < n && b + 1 < n && m[a][b] === m[a][b + 1] && m[a][b] === m[a + 1][b] && m[a][b] === m[a + 1][b + 1]) score += 3;
     }
-    lines.push(row, col);
-  }
-  for (const line of lines) {
-    for (const run of line.match(/0{5,}|1{5,}/g) ?? []) score += run.length - 2;
-    score += 40 * (line.match(/(?=00001011101|10111010000)/g)?.length ?? 0);
+    scoreLine(row);
+    scoreLine(col);
   }
   return score + 10 * (Math.ceil(Math.abs(dark * 20 - n * n * 10) / (n * n)) - 1);
 }
@@ -111,23 +101,22 @@ function buildMatrix(codewords: number[], version: number): boolean[][] {
     set(6, i, i % 2 === 0);
     set(i, 6, i % 2 === 0);
   }
-  for (const [cx, cy] of [[3, 3], [size - 4, 3], [3, size - 4]]) {
-    for (let dy = -4; dy <= 4; dy++) {
-      for (let dx = -4; dx <= 4; dx++) {
-        const x = cx + dx;
-        const y = cy + dy;
-        const dist = Math.max(Math.abs(dx), Math.abs(dy));
-        if (x >= 0 && x < size && y >= 0 && y < size) set(x, y, dist !== 2 && dist !== 4);
+  function pattern(cx: number, cy: number, radius: 2 | 4) {
+    for (let y = Math.max(0, cy - radius); y <= cy + radius && y < size; y++) {
+      for (let x = Math.max(0, cx - radius); x <= cx + radius && x < size; x++) {
+        const dist = Math.max(Math.abs(x - cx), Math.abs(y - cy));
+        set(x, y, radius === 4 ? dist !== 2 && dist !== 4 : dist !== 1);
       }
     }
   }
+  pattern(3, 3, 4);
+  pattern(size - 4, 3, 4);
+  pattern(3, size - 4, 4);
   const pos = ALIGN[version - 1];
-  for (let i = 0; i < pos.length; i++) {
-    for (let j = 0; j < pos.length; j++) {
-      if ((i === 0 && j === 0) || (i === 0 && j === pos.length - 1) || (i === pos.length - 1 && j === 0)) continue;
-      for (let dy = -2; dy <= 2; dy++) {
-        for (let dx = -2; dx <= 2; dx++) set(pos[i] + dx, pos[j] + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
-      }
+  for (const x of pos) {
+    for (const y of pos) {
+      if ((x === 6 && (y === 6 || y === size - 7)) || (y === 6 && x === size - 7)) continue;
+      pattern(x, y, 2);
     }
   }
   const drawFormat = (mask: number) => {
@@ -172,20 +161,19 @@ function buildMatrix(codewords: number[], version: number): boolean[][] {
       }
     }
   }
-  let best: boolean[][] = base;
+  const applyMask = (mask: number) => base.map((row, y) =>
+    row.map((dark, x) => fn[y][x] ? dark : dark !== masked(mask, x, y)));
   let bestScore = Infinity;
   let bestMask = 0;
   for (let mask = 0; mask < 8; mask++) {
-    const candidate = base.map((row, y) => row.map((v, x) => (fn[y][x] ? v : v !== masked(mask, x, y))));
-    const score = penalty(candidate);
+    const score = penalty(applyMask(mask));
     if (score < bestScore) {
-      best = candidate;
       bestScore = score;
       bestMask = mask;
     }
   }
   drawFormat(bestMask);
-  return best.map((row, y) => row.map((v, x) => (fn[y][x] ? base[y][x] : v)));
+  return applyMask(bestMask);
 }
 
 export function qrPath(url: string): {path: string; size: number} {

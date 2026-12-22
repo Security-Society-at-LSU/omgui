@@ -1,4 +1,5 @@
-.session-controls {
+.session-controls,
+.session-settings-slot {
   min-inline-size: 0;
   color: var(--color-text-secondary);
   max-inline-size: 100%;
@@ -13,7 +14,7 @@
   block-size: fit-content;
 }
 
-.session-controls-fields > :is(.session-control-picker, .session-control-trigger, .session-control-delegated) {
+.session-controls-fields > :is(.session-control-picker, .session-control-trigger) {
   min-inline-size: min(100%, calc(2 * var(--spacing-6)));
   max-inline-size: min(100%, 16rem);
 }
@@ -35,23 +36,67 @@
   opacity: 0.7;
 }
 
-.session-control-value {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+:is(.model-menu-choices, .composer-permission-options) .astryx-dropdown-menu-radio {
+  display: none;
 }
 
-.session-control-delegated {
-  padding-inline: var(--spacing-2);
+.model-menu-choices:is([aria-label="Model presets"], [aria-label="Model"]) {
+  --model-row: var(--spacing-8);
+  max-block-size: min(calc(5 * var(--model-row)), 40dvh);
+  gap: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-snap-type: y proximity;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border-emphasized) transparent;
 }
 
-.conversation-composer {
-  container: composer-footer / inline-size;
+.model-menu-choices .astryx-dropdown-menu-item {
+  flex: 0 0 var(--model-row, auto);
+  scroll-snap-align: start;
+  min-block-size: var(--spacing-8);
+  padding-block: var(--spacing-1);
 }
 
-@container composer-footer (width >= 22rem) {
-  .conversation-composer :has(> .session-controls),
+.astryx-dropdown-menu:has(.model-menu-choices) {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border-emphasized) transparent;
+}
+
+.model-menu-summary {
+  max-inline-size: min(20rem, 75vw);
+  overflow-wrap: anywhere;
+}
+
+.model-menu-summary .astryx-token {
+  max-inline-size: 70%;
+}
+
+.composer-context {
+  min-inline-size: 0;
+}
+
+.composer-context .composer-project {
+  flex: 0 1 auto;
+  min-inline-size: min(30%, 6rem);
+  max-inline-size: 45%;
+  color: var(--color-text-secondary);
+}
+
+.composer-context .composer-peers {
+  color: var(--color-text-secondary);
+  flex: none;
+}
+
+.composer-context .session-controls {
+  margin-inline-start: auto;
+}
+
+.composer-context .session-controls-fields {
+  justify-content: flex-end;
+}
+
+@container composer-footer (width >= 19rem) {
   .session-controls > .session-controls-fields {
     flex-wrap: nowrap;
   }
@@ -61,9 +106,13 @@
   }
 }
 
-@container composer-footer (width < 32rem) {
-  .session-controls > .session-controls-fields {
-    gap: var(--spacing-1);
+@container composer-footer (width < 19rem) {
+  .composer-context {
+    flex-wrap: wrap;
+  }
+
+  .composer-context .composer-project {
+    max-inline-size: 100%;
   }
 }
 
@@ -95,31 +144,53 @@
 .session-controls-message [data-error='true'] { color: var(--color-text-error); }
 
 .composer-toolbar {
-  position: relative;
-  padding-inline: min(10%, calc(2 * var(--spacing-6)));
+  padding-inline: clamp(0rem, 50% - 10rem, var(--spacing-4));
 }
 
-.composer-toolbar:has(> .composer-activity) {
-  padding-inline-start: min(3%, var(--spacing-4));
+.composer-progress {
+  flex: 1 1 0;
+  min-inline-size: 0;
+  overflow: hidden;
+}
+
+.composer-progress .composer-interrupt-hint {
+  white-space: nowrap;
+}
+
+@container composer-footer (width < 40rem) {
+  .composer-progress .composer-interrupt-hint {
+    display: none;
+  }
+}
+
+@container composer-footer (width < 32rem) {
+  .composer-context .composer-peers {
+    font-size: 0;
+    gap: 0;
+    padding-inline: var(--spacing-1);
+  }
+
+  .session-controls > .session-controls-fields {
+    gap: var(--spacing-1);
+  }
+
+  .composer-progress .composer-activity,
+  .composer-progress .composer-elapsed {
+    display: none;
+  }
 }
 
 .composer-activity {
   flex: none;
 }
 
-.composer-activity svg :is(circle, path) {
+.composer-activity svg circle {
   stroke-width: 1.5;
 }
 
 .composer-tools {
   flex: none;
   margin-inline-start: auto;
-}
-
-.session-settings-slot {
-  min-inline-size: 0;
-  max-inline-size: 100%;
-  color: var(--color-text-secondary);
 }
 
 .session-settings-slot:has(> :empty) {

@@ -5,17 +5,19 @@ import {renderToStaticMarkup} from 'react-dom/server';
 import {SlotContext, type ComposerSlots} from './slots';
 import {ComposerContext} from './composerContext';
 import {PendingMessage} from './PendingMessage';
+import {outgoingMessage} from './outgoing';
 import {emptyDraft, pasteImages} from './promptDraft';
 
 test('queued previews show only the image attached to the matching draft', () => {
   const file = new File(['photo'], 'photo.png', {type: 'image/png'});
   const draft = pasteImages(emptyDraft, [file], 0, 0).draft!;
-  const queued = new Map([['first', {draft, receipt: 'receipt'}]]);
+  const outgoing = [{...outgoingMessage(draft), queueId: 'first', submission: {draft, receipt: 'receipt'}}];
   type Composer = NonNullable<ContextType<typeof ComposerContext>>;
-  const composer: Pick<Composer, 'id' | 'operation'> = {id: 'session', operation: {queued}};
+  const operations: Pick<Composer['operations'], 'get'> = {get: () => ({outgoing, lifetime: Symbol()})};
+  const composer = {id: 'session', operations} as Composer;
   const slots = {ChatImage: ({name, file}: {name: string; file: File}) => `${name}: ${file.name}`} as ComposerSlots;
   const render = (id: string) => renderToStaticMarkup(<SlotContext value={slots}>
-    <ComposerContext value={composer as Composer}><PendingMessage id={id} role="queued" text="" /></ComposerContext>
+    <ComposerContext value={composer}><PendingMessage id={id} role="queued" text="" /></ComposerContext>
   </SlotContext>);
   assert.match(render('first'), /Image #1: photo.png/);
   assert.doesNotMatch(render('second'), /photo.png/);

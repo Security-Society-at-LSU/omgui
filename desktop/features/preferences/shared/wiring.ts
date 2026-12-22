@@ -26,7 +26,7 @@ function token(value: unknown): string | null {
   return value;
 }
 
-function tab(value: unknown): DocumentTab {
+function tab(value: unknown): Exclude<DocumentTab, 'projectInstructions'> {
   if (value !== 'rules' && value !== 'agents' && value !== 'skills') throw new TypeError('Invalid configuration tab');
   return value;
 }
@@ -163,7 +163,7 @@ function settingEdit(raw: unknown): SettingEdit {
 
 export const preferencesRequests = {
   preferencesChooseProject: request('preferencesChooseProject', 0, (): [] => []),
-  preferencesDocuments: request('preferencesDocuments', 2, ([project, kind]): [string | null, DocumentTab] => [token(project), tab(kind)]),
+  preferencesDocuments: request('preferencesDocuments', 2, ([project, kind]): [string | null, DocumentTab] => [token(project), kind === 'projectInstructions' ? kind : tab(kind)]),
   preferencesReadDocument: request('preferencesReadDocument', 2, ([project, key]): [string | null, DocumentKey] => [token(project), documentKey(key)]),
   preferencesEditRule: request('preferencesEditRule', 2, ([project, edit]): [string | null, RuleEdit] => [token(project), parseRuleEdit(edit)]),
   preferencesModelRoles: request('preferencesModelRoles', 1, ([revision]): [string | null] => [revisionOf(revision, 'model role')]),

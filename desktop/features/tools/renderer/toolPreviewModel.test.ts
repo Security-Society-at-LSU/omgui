@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {filePreviewLineCounts, previewFollowPosition, type PreviewReveal, updatePreviewReveal} from './toolPreviewModel';
+import {filePreviewLineCounts, previewFollowPosition, type PreviewReveal, scanPreview, updatePreviewReveal} from './toolPreviewModel';
 
 test('a delayed scroll event after another streamed row keeps following until the reader scrolls up', () => {
   const viewport = {scrollTop: 200, scrollHeight: 320, clientHeight: 100};
@@ -108,4 +108,31 @@ test('replacement text and status messages are not counts, but standalone diff s
   assert.deepEqual(filePreviewLineCounts({...edit, output: '--- a/notes.txt\n+++ b/notes.txt'}, 'running'), undefined);
   assert.deepEqual(filePreviewLineCounts({...edit, output: ' 3 context\n+4 new'}, 'streaming'), {added: 1, removed: 0, source: 'diff'});
   assert.deepEqual(filePreviewLineCounts({...edit, output: '- old\n+ new'}, 'done'), {added: 1, removed: 1, source: 'diff'});
+});
+
+test('file headers switch languages only between hunks and preserve CRLF offsets', () => {
+  const text = [
+    '--- a/app.mts', '+++ b/app.mts', '@@ -1 +1 @@', '--- old.rs', '+++ new.rs',
+    '--- a/lib.rs', '+++ b/lib.rs', '@@ -0,0 +1 @@', '+fn main() {}',
+  ].join('\r\n');
+  for (const mode of ['patch', 'diff'] as const) {
+    const {rows, counts, language} = scanPreview(text, mode);
+    assert.equal(language, undefined);
+    assert.deepEqual(counts, {removed: 1, added: 2});
+    assert.deepEqual(rows.filter(row => row.tone).map(row => [row.tone, row.language, row.start]), [
+      ['removed', 'ts', text.indexOf('--- old')],
+      ['added', 'ts', text.indexOf('+++ new')],
+      ['added', 'rust', text.indexOf('+fn')],
+    ]);
+    assert.equal(rows.map(row => row.line).join('\n'), text);
+  }
+});
+
+test('anchor languages can agree or diverge while a patch streams', () => {
+  const partial = '[app.ts#abcd]\r\nPUT >2:\r\n+one\r\n[lib.cts#1234]\r\n+two';
+  assert.equal(scanPreview(partial, 'patch').language, 'ts');
+  const mixed = scanPreview(partial + '\r\n[lib.rs#DEAD]\r\nREM\r\n+three', 'patch');
+  assert.equal(mixed.language, undefined);
+  assert.equal(mixed.rows.at(-1)?.language, 'rust');
+  assert.deepEqual(mixed.counts, {added: 3, removed: undefined});
 });

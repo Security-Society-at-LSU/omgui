@@ -216,8 +216,9 @@ fn list_documents(roots: &Roots, kind: Kind) -> Io<Vec<DocRow>> {
         rows.push(DocRow { key, path: path.display().to_string(), exists });
         Ok(())
     };
-    if kind == Kind::Rules {
+    if matches!(kind, Kind::Rules | Kind::Instructions) {
         for (scope, names) in [(Scope::Global, &["RULES.md"][..]), (Scope::Project, PROJECT_INSTRUCTIONS)] {
+            if kind == Kind::Instructions && scope == Scope::Global { continue; }
             if let Some(base) = roots.base(Kind::Instructions, scope, false)? {
                 for name in names {
                     let path = base.join(name);
@@ -230,6 +231,7 @@ fn list_documents(roots: &Roots, kind: Kind) -> Io<Vec<DocRow>> {
             }
         }
     }
+    if kind == Kind::Instructions { return Ok(rows); }
     let scopes = if kind == Kind::Rules { [Scope::Global, Scope::Project] } else { [Scope::Project, Scope::Global] };
     for scope in scopes {
         let Some(base) = roots.base(kind, scope, false)? else { continue; };
@@ -330,6 +332,7 @@ pub(crate) async fn preferences_documents(data_dir: String, project: Option<Stri
     blocking(move || {
         let kind = match kind.as_str() {
             "rules" => Kind::Rules,
+            "projectInstructions" => Kind::Instructions,
             "agents" => Kind::Agents,
             "skills" => Kind::Skills,
             _ => return Err(Error::from_reason("Invalid configuration document tab")),
@@ -929,6 +932,28 @@ mod tests {
     use super::*;
     use crate::runtime::test_host::{response, with_workspace};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn project_instructions_skip_omp_files_and_write_only_the_chosen_project() {
+        with_workspace(async |dir| {
+            let project = canonicalize(dir).unwrap().join("selected");
+            fs::create_dir(&project).unwrap();
+            let folder = || Some(project.to_str().unwrap().to_owned());
+            fs::write(project.join(".omp"), "untouched").unwrap();
+            let list = |folder| preferences_documents(dir.into(), folder, "projectInstructions".into());
+            assert_eq!(response(list(None).await), json!([]));
+            let rows = response(list(folder()).await);
+            let keys: Vec<_> = rows.as_array().unwrap().iter().map(|row| row["key"].clone()).collect();
+            assert_eq!(keys, PROJECT_INSTRUCTIONS.iter().map(|name| {
+                json!({"kind": "instructions", "scope": "project", "name": name})
+            }).collect::<Vec<_>>());
+            let key = keys.iter().find(|key| key["name"] == "AGENTS.md").unwrap();
+            let edit = json!({"key": key, "text": "Review edits"});
+            response(preferences_edit_rule(dir.into(), folder(), edit.to_string()).await);
+            assert_eq!(fs::read_to_string(project.join("AGENTS.md")).unwrap(), "Review edits");
+            assert_eq!(fs::read_to_string(project.join(".omp")).unwrap(), "untouched");
+        }).await;
+    }
 
     #[tokio::test]
     async fn project_rules_keep_line_endings_and_reject_stale_deletion() {

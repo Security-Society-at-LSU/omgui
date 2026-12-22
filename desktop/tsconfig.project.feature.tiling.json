@@ -2,6 +2,7 @@
   "extends": "./tsconfig.composite.json",
   "files": [
     "features/tiling/host/detachedGesture.ts",
+    "features/tiling/host/layoutFile.ts",
     "features/tiling/host/wiring.ts",
     "features/tiling/renderer/CommandPicker.tsx",
     "features/tiling/renderer/LayoutTemplates.tsx",
@@ -10,6 +11,7 @@
     "features/tiling/renderer/client.ts",
     "features/tiling/renderer/detach.tsx",
     "features/tiling/renderer/model.ts",
+    "features/tiling/renderer/ompEditorDestination.ts",
     "features/tiling/renderer/profileLayout.ts",
     "features/tiling/renderer/shortcut.ts",
     "features/tiling/renderer/slots.ts",

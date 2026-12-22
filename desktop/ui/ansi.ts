@@ -3,7 +3,7 @@ export interface AnsiOutput {
   spans?: readonly AnsiSpan[];
 }
 
-export type AnsiSpan = {start: number; end: number; fg?: string; bg?: string; emphasis: number};
+type AnsiSpan = {start: number; end: number; fg?: string; bg?: string; emphasis: number};
 
 export const ansiEmphasis = {bold: 1, italic: 2, underline: 4, strike: 8} as const;
 
@@ -45,7 +45,7 @@ export function parseAnsiOutput(text: string): AnsiOutput {
     const start = plain.length;
     plain += text.slice(from, to);
     if (!fg && !bg && !emphasis) return;
-    const last = spans?.[spans.length - 1];
+    const last = spans?.at(-1);
     if (last?.end === start && last.fg === fg && last.bg === bg && last.emphasis === emphasis) last.end = plain.length;
     else (spans ??= []).push({start, end: plain.length, fg, bg, emphasis});
   }
@@ -92,26 +92,23 @@ export function parseAnsiOutput(text: string): AnsiOutput {
     let end = next + 1;
     const esc = text.charCodeAt(next) === 0x1b;
     const kind = esc ? text.charCodeAt(end) + 0x40 : text.charCodeAt(next);
-    if (kind === 0x9b) {
-      if (esc) end++;
+    const csi = kind === 0x9b;
+    if (kind === 0x9d || kind === 0x90 || kind === 0x98 || kind === 0x9e || kind === 0x9f) {
+      end = stringEnd(text, end + Number(esc), kind === 0x9d);
+    } else if (csi || esc) {
+      if (csi && esc) end++;
       const parameters = end;
-      while (text.charCodeAt(end) >= 0x30 && text.charCodeAt(end) <= 0x3f) end++;
+      if (csi) while (text.charCodeAt(end) >= 0x30 && text.charCodeAt(end) <= 0x3f) end++;
       const parametersEnd = end;
       while (text.charCodeAt(end) >= 0x20 && text.charCodeAt(end) <= 0x2f) end++;
       const final = text.charCodeAt(end);
-      if (final >= 0x40 && final <= 0x7e) {
-        if (final === 0x6d && end === parametersEnd && end - parameters <= 128) {
+      if (final >= (csi ? 0x40 : 0x30) && final <= 0x7e) {
+        if (csi && final === 0x6d && end === parametersEnd && end - parameters <= 128) {
           const sgr = text.slice(parameters, end);
           if (/^[\d;]*$/.test(sgr)) applySgr(sgr);
         }
         end++;
       }
-    } else if (kind === 0x9d || kind === 0x90 || kind === 0x98 || kind === 0x9e || kind === 0x9f) {
-      end = stringEnd(text, end + Number(esc), kind === 0x9d);
-    } else if (esc) {
-      while (text.charCodeAt(end) >= 0x20 && text.charCodeAt(end) <= 0x2f) end++;
-      const final = text.charCodeAt(end);
-      if (final >= 0x30 && final <= 0x7e) end++;
     }
     start = end;
     controls.lastIndex = end;

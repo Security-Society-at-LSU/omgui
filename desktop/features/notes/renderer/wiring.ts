@@ -1,2 +1,2 @@
-export {NotesPanel} from './NotesPanel';
+export {NotesPanel, NotesProvider, useProjectNotesGuard} from './NotesPanel';
 export {createNotesUnloadGuard} from './notesUnload';

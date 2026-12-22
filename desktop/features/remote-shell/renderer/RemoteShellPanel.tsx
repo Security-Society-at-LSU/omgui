@@ -1,12 +1,7 @@
 import {client} from './client';
 import {useSlots} from './slots';
 import {useEffect, useRef, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Card} from '@astryxdesign/core/Card';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Selector} from '@astryxdesign/core/Selector';
-import {Text} from '@astryxdesign/core/Text';
-import {TextArea} from '@astryxdesign/core/TextArea';
+import {Button, HStack, Selector, Text, TextArea, VStack} from '@astryxdesign/core';
 import {assertTerminalCommand} from '../../terminal/shared/api';
 import {parseNativeId, REMOTE_SHELL_POLL_MS, REMOTE_SHELL_STATE_MS} from '../shared/remoteShell';
 import type {RemoteHostKey, RemoteShellOverview, RemoteShellRead} from '../shared/api';
@@ -14,11 +9,6 @@ import {remoteFeed} from '../../../ui/remoteFeed';
 import {errorMessage} from '../../../app/shared/errorMessage';
 
 const SCROLLBACK = 256 * 1024;
-
-function append(previous: string, next: string): string {
-  const value = previous + next;
-  return value.length > SCROLLBACK ? value.slice(value.length - SCROLLBACK) : value;
-}
 
 export function RemoteShellPanel() {
   const {TerminalView} = useSlots();
@@ -54,7 +44,8 @@ export function RemoteShellPanel() {
         setRead(previous => {
           if (previous?.id !== shellId || next.truncated) return {...next, id: shellId};
           if (!next.output && next.state === previous.state && next.message === previous.message) return previous;
-          return {...next, id: shellId, output: append(previous.output, next.output), truncated: previous.truncated};
+          const output = (previous.output + next.output).slice(-SCROLLBACK);
+          return {...next, id: shellId, output, truncated: previous.truncated};
         });
       }, setOutputError);
   }, [shellId]);
@@ -63,7 +54,9 @@ export function RemoteShellPanel() {
   const state = read?.id === shellId ? read : undefined;
   const status = state?.state ?? selected?.state;
   const statusMessage = state?.message ?? selected?.message;
-  const running = status === 'running';
+  const shellHost = selected?.host ?? host;
+  const disabled = status !== 'running' || busy;
+  const canSubmit = !disabled && !!command?.text.trim();
 
   const run = async (work: () => Promise<void>, success?: string) => {
     setBusy(true);
@@ -85,20 +78,24 @@ export function RemoteShellPanel() {
     void shells.refresh();
   });
 
+  function clearCommand(id: string, submitted?: {text: string}) {
+    setCommands(current => {
+      if (submitted && current[id] !== submitted) return current;
+      const next = {...current};
+      delete next[id];
+      return next;
+    });
+  }
+
   const submit = async () => {
-    if (!shellId || !running || busy || !command?.text.trim()) return;
+    if (!shellId || !command || !canSubmit) return;
     setError(undefined);
     try {
       assertTerminalCommand(command.text);
       await client().remoteShellSubmit(shellId, command.text);
-      setCommands(current => {
-        if (current[shellId] !== command) return current;
-        const next = {...current};
-        delete next[shellId];
-        return next;
-      });
+      clearCommand(shellId, command);
     } catch (cause) {
-      setError(`${selected?.host ?? host}: ${errorMessage(cause)}`);
+      setError(`${shellHost}: ${errorMessage(cause)}`);
     }
   };
 
@@ -107,42 +104,37 @@ export function RemoteShellPanel() {
     void shells.refresh();
   }, trust ? 'Host key trusted' : 'Host key rejected');
 
-  return <VStack as="section" aria-label="Remote shell" width="100%" height="100%" minHeight={0} padding={3} gap={2}
+  return <VStack as="section" aria-label="Remote shell" width="100%" height="100%" minHeight={0} gap={2}
     isScrollable style={{minWidth: 0}}>
-    <Text as="h2">Remote shell</Text>
-    <Text type="supporting" color="secondary">Shells run on configured remote hosts. Nothing here runs on this machine.</Text>
+    <Text type="supporting">Shells run on configured remote hosts. Nothing here runs on this machine.</Text>
     {error && <Text role="alert" type="supporting" wordBreak="break-word" style={{color: 'var(--color-error)'}}>{error}</Text>}
     {notice && <Text role="status" type="supporting" style={{color: 'var(--color-success)'}}>{notice}</Text>}
     {!overview
       ? <Text color="secondary">Loading remote hosts…</Text>
       : <>
-        {overview.problems.length > 0 && <Card>
-          <VStack gap={1}>
-            <Text weight="semibold">Host configuration problems</Text>
-            {overview.problems.map(problem => <Text key={problem} type="supporting" color="secondary">{problem}</Text>)}
-          </VStack>
-        </Card>}
+        {overview.problems.length > 0 && <VStack gap={1} padding={2} className="terminal-notice">
+          <Text weight="semibold">Host configuration problems</Text>
+          {overview.problems.map(problem => <Text key={problem} type="supporting">{problem}</Text>)}
+        </VStack>}
 
-        {overview.hostKeys.map(key => <Card key={key.id}>
-          <VStack gap={2}>
-            <Text weight="semibold">{key.changed ? 'Remote host key changed' : 'New remote host key'}</Text>
-            <Text type="supporting">{key.hostname}:{key.port} · {key.keyType} · {key.fingerprint}</Text>
-            <Text type="supporting" color="secondary">
-              {key.changed
-                ? 'Trust it only if you know why the host key changed.'
-                : 'Trust this host to let the shell connect.'}
-            </Text>
-            <HStack gap={2}>
-              <Button label="Trust host key" size="sm" variant="primary" isDisabled={busy} onClick={() => answer(key, true)} />
-              <Button label="Reject" size="sm" variant="destructive" isDisabled={busy} onClick={() => answer(key, false)} />
-            </HStack>
-          </VStack>
-        </Card>)}
+        {overview.hostKeys.map(key => <VStack key={key.id} gap={2} padding={2} className="terminal-notice">
+          <Text weight="semibold">{key.changed ? 'Remote host key changed' : 'New remote host key'}</Text>
+          <Text type="supporting">{key.hostname}:{key.port} · {key.keyType} · {key.fingerprint}</Text>
+          <Text type="supporting">
+            {key.changed
+              ? 'Trust it only if you know why the host key changed.'
+              : 'Trust this host to let the shell connect.'}
+          </Text>
+          <HStack gap={2} wrap="wrap">
+            <Button label="Trust host key" size="sm" variant="primary" isDisabled={busy} onClick={() => answer(key, true)} />
+            <Button label="Reject" size="sm" variant="destructive" isDisabled={busy} onClick={() => answer(key, false)} />
+          </HStack>
+        </VStack>)}
 
         {overview.hosts.length === 0
           ? <Text color="secondary">No remote hosts are configured. Add them to the omp config's remote hosts, listed under Configs › Tools &amp; MCP.</Text>
-          : <HStack gap={2} wrap="wrap" vAlign="end">
-            <Selector label="Remote host" value={host || undefined} width="100%"
+          : <HStack className="terminal-action" gap={2} wrap="wrap" vAlign="end">
+            <Selector label="Remote host" size="sm" value={host || undefined} width="100%"
               options={overview.hosts.map(name => ({label: name, value: name}))}
               onChange={value => setHost(value ?? '')} hasSearch={overview.hosts.length > 8} />
             <Button label={busy ? 'Opening…' : 'Open shell'} size="sm" variant="primary" isDisabled={busy || !host} onClick={() => void open()} />
@@ -153,44 +145,38 @@ export function RemoteShellPanel() {
             variant={row.id === shellId ? 'secondary' : 'ghost'}
             label={`${row.host} · ${row.state === 'running' ? 'shell' : row.state}`}
             onClick={() => setShellId(row.id)} />)}
-          {shellId && <Button label="Close shell" size="sm" variant="ghost" isDisabled={busy} onClick={() => {
-            const id = shellId;
-            void run(async () => {
-              await client().remoteShellClose(id);
-              setShellId(current => current === id ? undefined : current);
-              setCommands(current => {
-                const next = {...current};
-                delete next[id];
-                return next;
-              });
+          {shellId && <Button label="Close shell" size="sm" variant="ghost" isDisabled={busy}
+            onClick={() => void run(async () => {
+              await client().remoteShellClose(shellId);
+              setShellId(current => current === shellId ? undefined : current);
+              clearCommand(shellId);
               void shells.refresh();
-            }, 'Shell closed');
-          }} />}
+            }, 'Shell closed')} />}
         </HStack>}
 
         {shellId && <VStack gap={2} width="100%" minHeight={0} style={{flex: '1 1 auto'}}>
           <HStack gap={2} wrap="wrap" vAlign="center">
             <Text weight="semibold">Remote shell</Text>
-            <Text type="supporting" color="secondary">{selected?.host ?? host} · {status ?? 'connecting'}</Text>
-            <Button label="Interrupt (Ctrl+C)" size="sm" variant="ghost" isDisabled={!running || busy}
+            <Text type="supporting">{shellHost} · {status ?? 'connecting'}</Text>
+            <Button label="Interrupt (Ctrl+C)" size="sm" variant="ghost" isDisabled={disabled}
               onClick={() => void run(() => client().remoteShellKey(shellId, 'interrupt'))} />
-            <Button label="End input (Ctrl+D)" size="sm" variant="ghost" isDisabled={!running || busy}
+            <Button label="End input (Ctrl+D)" size="sm" variant="ghost" isDisabled={disabled}
               onClick={() => void run(() => client().remoteShellKey(shellId, 'eof'))} />
           </HStack>
-          {statusMessage && <Text type="supporting" color="secondary">{statusMessage}</Text>}
-          {state?.truncated && <Text type="supporting" color="secondary">Older remote output was omitted.</Text>}
+          {statusMessage && <Text type="supporting">{statusMessage}</Text>}
+          {state?.truncated && <Text type="supporting">Older remote output was omitted.</Text>}
           <TerminalView text={state?.output ?? ''} label="Remote shell output" />
           <form onSubmit={event => { event.preventDefault(); void submit(); }}>
-            <VStack gap={2} align="start">
-              <TextArea label="Command" controlClassName="terminal-command reserves-keyboard" width="100%" rows={1} value={command?.text ?? ''}
+            <HStack className="terminal-action" gap={2} vAlign="end" wrap="wrap">
+              <TextArea label="Command" size="sm" isLabelHidden placeholder="Command" controlClassName="terminal-command reserves-keyboard" width="100%" rows={1} value={command?.text ?? ''}
                 enterKeyHint="go" hasAutoCorrect={false} hasSpellCheck={false} autoCapitalize="none"
-                isDisabled={!running || busy} onChange={text => {
+                isDisabled={disabled} onChange={text => {
                   setCommands(current => ({...current, [shellId]: {text}}));
                   setError(undefined);
                 }} />
-              <Button type="submit" label="Run command" size="sm" isDisabled={!running || busy || !command?.text.trim()}
+              <Button type="submit" label="Run command" size="sm" isDisabled={!canSubmit}
                 isLoading={busy} />
-            </VStack>
+            </HStack>
           </form>
         </VStack>}
       </>}

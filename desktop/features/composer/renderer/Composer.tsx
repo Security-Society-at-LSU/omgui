@@ -1,26 +1,19 @@
 import type {ComposerProps} from './api';
 import {useSlots} from './slots';
 import {memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {ChatComposer} from '@astryxdesign/core/Chat';
-import {useMediaQuery} from '@astryxdesign/core/hooks';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
-import {Token} from '@astryxdesign/core/Token';
-import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
+import {Button, ChatComposer, HStack, Icon, Text, VStack, VisuallyHidden, useMediaQuery} from '@astryxdesign/core';
 import type {Transcript} from '../../transcript/shared/api';
-import type {BusySendMode} from '../../preferences/shared/api';
 import {describePromptFileType} from '../shared/promptFiles';
-import {formatFileSize} from '../shared/api';
 import type {ComposerControlAccess} from '../../session-controls/shared/api';
+import {FolderIcon} from 'lucide-react';
 import {InputIcon} from '../../../ui/InputIcons';
-import {useComposer, useConversationStatus} from './composerContext';
+import {useComposer, useComposerStatus} from './composerContext';
 import {AttachFiles} from './AttachImages';
 import {
   commandSuggestions, completionInsertion, draftModelCommand, draftModelCommands, draftModelSelection,
   modelArgumentSuggestions, modelRoleCommand, sameCompletion, slashCompletion, type CompletionToken,
 } from './composerCompletion';
+import {HarnessPicker} from './NewSessionControls';
 import {ComposerGlow} from './ComposerGlow';
 import {mentionCompletion, mentionTrigger, projectMention, useProjectSuggestions} from './composerMentions';
 import {ComposerStatus, Elapsed, WorkingIndicator} from './ComposerStatus';
@@ -30,8 +23,18 @@ import {type DraftScope, harnessIsReady} from './draftLaunch';
 import {AttachedImagePreview, PastedImage} from './PastedImage';
 import {changeDraftText, hasDraftContent, type Draft, activeImages, addFiles, isPngFile, pasteImages, removeFile, removeImage, unavailableOmpSessionCommand} from './promptDraft';
 import {usePaneSlot} from '../../../ui/usePaneSlot';
-import {FileChipIcon} from '../../../ui/FileChipIcon';
+import {FileChip} from '../../../ui/FileChip';
 import {harnessNames} from '../../../ui/harnessNames';
+
+type ActiveCompletion = CompletionToken & {kind: 'commands' | 'files'};
+
+function needsModelChoices(token: ActiveCompletion | null) {
+  return token?.kind === 'commands' && !token.query && (token.argument === 'model' || token.argument === 'switch');
+}
+
+function modelChoices({state, efforts}: ComposerControlAccess) {
+  return {models: state.models, roles: state.roles, efforts};
+}
 
 type Todo = NonNullable<Transcript['todos']>[number];
 
@@ -51,13 +54,13 @@ const SessionTodos = memo(function SessionTodos({todos}: {todos: Transcript['tod
     <details className="session-todos" open>
       <summary>
         <Text type="supporting" weight="semibold">Session todos</Text>
-        <Text type="supporting" color="secondary"> · {done} of {todos.length} done</Text>
+        <Text type="supporting"> · {done} of {todos.length} done</Text>
       </summary>
       <ul className="todo-list" aria-label="Session todos" role="list">
         {todos.map(({id, text, state, phase}) => (
           <li key={id}>
             <Text as="p" type="supporting">{text}</Text>
-            <Text as="p" type="supporting" color="secondary">
+            <Text as="p" type="supporting">
               <Text type="inherit" className="todo-status" data-state={state}>{todoStatus[state]}</Text>
               {phase && <> · Phase: {phase}</>}
             </Text>
@@ -68,16 +71,18 @@ const SessionTodos = memo(function SessionTodos({todos}: {todos: Transcript['tod
   );
 });
 
-export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, signal, editor, rotateWords}: ComposerProps) {
+export function Composer({read, shown, voice, voiceTrigger, voiceLabel, outputRate, signal, editor, rotateWords}: ComposerProps) {
   const {MobileChanges, SessionControls} = useSlots();
   const options = useComposer();
-  const {id, project, harness, drafts, updateDraft, newSession, operations, operation} = options;
+  const {id, project, harness, updateDraft, newSession, operations} = options;
+  const {drafts} = operations;
   const {data, error: readFailed, revalidating} = read;
-  const {needsDecision, needsInput} = useConversationStatus(read);
+  const {needsDecision, needsInput, operation} = useComposerStatus(read);
   const {readiness, onModelReady} = newSession;
-  const canStart = readiness.ready;
+  const newChat = !id && !options.mobile;
   const working = data?.working ?? false;
-  const sending = operation?.send ?? false;
+  const [startingGoal, setStartingGoal] = useState(false);
+  const sending = startingGoal || Boolean(operation?.send);
   const reconnecting = operation?.reconnect ?? false;
   const feedback = operation?.deliveryFailure ?? operation?.sendFeedback;
   const sendBlock = id
@@ -97,14 +102,13 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   const commands = transcript?.commands;
   const {todos, branch, stream, activeTurn} = data ?? {};
   const sendBlocked = (reason?: string) => operations.blocked(id, reason);
-  const send = (mode?: BusySendMode, turn?: string) => { if (id) void operations.send(id, drafts.getSnapshot(id).draft, mode, turn); };
   const reconnect = useCallback(async () => Boolean(id && await operations.control(id, 'reconnect') === true), [id, operations]);
   const interrupt = useCallback(() => { if (id) void operations.control(id, 'interrupt'); }, [id, operations]);
   const recovery = data?.disconnect && <HStack gap={2} vAlign="center">
     <Text role="alert" type="supporting" className="action-error">
       Session disconnected: {data.disconnect} Check the transcript before resending.
     </Text>
-    <Button label={reconnecting ? 'Reconnecting…' : 'Reconnect'} variant="secondary" size="sm"
+    <Button label={reconnecting ? 'Reconnecting…' : 'Reconnect'} size="sm"
       isDisabled={reconnecting || sending} onClick={reconnect} />
   </HStack>;
   const simpleWorking = !rotateWords && phase === 'working' && !transcript?.composerActivity && startedAt !== undefined;
@@ -115,12 +119,12 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
       </HStack>
     : <ComposerStatus phase={phase} rotateWords={rotateWords} canInterrupt={canEscapeInterrupt} transcript={transcript} />;
   const isNonlocal = Boolean(id?.startsWith('peer:'));
+  const projectLabel = project?.trim() || (isNonlocal ? 'Remote workspace' : 'No project');
   const draftSession = useRef(id);
   draftSession.current = id;
   const subscribe = useCallback((notify: () => void) => drafts.subscribe(id, notify), [drafts, id]);
   const getSnapshot = useCallback(() => drafts.getSnapshot(id), [drafts, id]);
   const {draft, error} = useSyncExternalStore(subscribe, getSnapshot);
-  type ActiveCompletion = CompletionToken & {kind: 'commands' | 'files'};
   const [completion, setCompletion] = useState<{session: string | null; token: ActiveCompletion} | null>(null);
   const composingCompletion = useRef(false);
   const canMention = !!id && !!project && !isNonlocal;
@@ -129,8 +133,22 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   const ompSession = effectiveHarness === 'omp';
   const draftHarnessReady = !id && Boolean(newSession.harnesses?.some(row => row.id === newSession.harness && harnessIsReady(row)));
   const [controlAccess, setControlAccess] = useState<ComposerControlAccess>();
-  const [draftBlock, setDraftBlock] = useState<{scope: DraftScope; message: string} | null>(null);
-  useEffect(() => { setDraftBlock(null); }, [canStart, newSession.scope]);
+
+  const scope = id ?? newSession.scope;
+  const [goalScope, setGoalScope] = useState<DraftScope | string>();
+  const onComposeGoal = useCallback((enabled: boolean) => {
+    setGoalScope(enabled ? scope : undefined);
+    if (enabled) requestAnimationFrame(() => editor.current?.focus());
+  }, [scope, editor]);
+  const composingGoal = goalScope === scope && ompSession && controlAccess?.state.goalStatus !== 'active';
+  const [draftBlock, setDraftBlock] = useState<{scope: DraftScope | string; reason: string}>();
+  useEffect(() => { setDraftBlock(undefined); }, [scope, sendBlock]);
+  function reviewDecision() {
+    const card = editor.current?.ownerDocument.querySelector<HTMLElement>('[data-pending-decision]');
+    if (!card?.checkVisibility({visibilityProperty: true})) return options.openDecisions();
+    card.focus({preventScroll: true});
+    card.scrollIntoView({block: 'start'});
+  }
   const chatSettings = usePaneSlot();
   const controlFeedback = usePaneSlot();
   const {onControlAccess} = options;
@@ -140,8 +158,12 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   }, [onControlAccess]);
   const applicableControls = controlAccess?.session === id && controlAccess.state.harness === effectiveHarness &&
     (id || controlAccess.project === (project ?? null)) ? controlAccess : undefined;
-  const localRole = Boolean(applicableControls?.state.bound &&
-    !commands?.some(command => command.name === 'role' || command.aliases?.includes('role')));
+  useEffect(() => {
+    if (applicableControls?.state.goalStatus === 'active' && goalScope === scope) setGoalScope(undefined);
+  }, [applicableControls?.state.goalStatus, goalScope, scope]);
+  const localRole = useMemo(() => Boolean(applicableControls?.state.bound &&
+    !commands?.some(command => command.name === 'role' || command.aliases?.includes('role'))),
+    [applicableControls?.state.bound, commands]);
   const availableCommands = useMemo(() => !ompSession ? (id ? commands : undefined)
     : !id ? draftModelCommands
     : localRole ? [...(commands ?? []), modelRoleCommand] : commands, [ompSession, id, localRole, commands]);
@@ -149,11 +171,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   const commandRows = useMemo(() => {
     if (active?.kind !== 'commands' || !availableCommands) return [];
     if (!active.argument) return commandSuggestions(availableCommands, active.query, ompSession);
-    if (!ompSession) return [];
-    if (!applicableControls) return [];
-    return modelArgumentSuggestions(active, {
-      models: applicableControls.state.models, roles: applicableControls.state.roles, efforts: applicableControls.efforts,
-    });
+    return ompSession && applicableControls ? modelArgumentSuggestions(active, modelChoices(applicableControls)) : [];
   }, [active, availableCommands, applicableControls, ompSession]);
   const fileSuggestions = useProjectSuggestions(id, project, mentionQuery);
   function completionAt(input: HTMLTextAreaElement): ActiveCompletion | null {
@@ -164,8 +182,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
     const mention = canMention ? mentionCompletion(value, start, end) : null;
     return mention && {...mention, kind: 'files'};
   }
-  function readCompletion(input: HTMLTextAreaElement) {
-    const token = completionAt(input);
+  function readCompletion(input: HTMLTextAreaElement, token = completionAt(input)) {
     setCompletion(current => token
       ? current?.session === id && current.token.kind === token.kind && sameCompletion(current.token, token) ? current : {session: id, token}
       : null);
@@ -195,6 +212,30 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
     if (token.kind === 'commands' && !token.argument) readCompletion(input);
     else setCompletion(null);
   }
+  async function addFolder() {
+    const input = editor.current;
+    if (!input || !options.chooseFolder) return;
+    try {
+      const path = await options.chooseFolder();
+      if (!path || draftSession.current !== id || editor.current !== input) return;
+      input.focus({preventScroll: true});
+      const caret = input.selectionEnd;
+      const prefix = caret && !/\s/.test(input.value[caret - 1]) ? ' ' : '';
+      replaceDraftText(input, caret, caret, prefix + JSON.stringify(path) + ' ');
+    } catch {
+      drafts.setError(id, 'Could not choose a folder.');
+    }
+  }
+
+  function startCommand() {
+    const input = editor.current;
+    if (!input) return;
+    input.focus({preventScroll: true});
+    if (!input.value.startsWith('/')) replaceDraftText(input, 0, 0, input.value ? '/ ' : '/');
+    input.setSelectionRange(1, 1);
+    readCompletion(input);
+  }
+
   function startMention() {
     const input = editor.current;
     if (!input) return;
@@ -210,21 +251,23 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
       readCompletion(input);
     });
   }
-  const mentioning = mentionQuery !== undefined;
-  const emptyModelArgument = active?.kind === 'commands' && (active.argument === 'model' || active.argument === 'switch') && !active.query;
-  const argumentStatus = emptyModelArgument && !commandRows.length
+  const argumentStatus = needsModelChoices(active) && !commandRows.length
     ? applicableControls?.state.modelUnavailable ?? 'No model choices are available yet. Use the Model picker or try again.'
     : undefined;
-  const suggestions = useComposerSuggestions({rows: mentioning ? fileSuggestions.rows : commandRows,
-    popup: mentioning ? 'files' : commandRows.length || argumentStatus ? 'commands' : null,
-    status: mentioning ? fileSuggestions.status : argumentStatus, accept: acceptCompletion, dismiss: () => setCompletion(null)});
+  const mentioning = mentionQuery !== undefined;
+  const suggestions = useComposerSuggestions({
+    popup: mentioning ? 'files' : 'commands',
+    rows: mentioning ? fileSuggestions.rows : commandRows,
+    status: mentioning ? fileSuggestions.status : argumentStatus,
+    accept: acceptCompletion, dismiss: () => setCompletion(null),
+  });
   const acknowledgement = sending ? 'Sending message…' : !feedback?.failed ? feedback?.message : undefined;
   const shortcuts = useId();
   const promptHarness = harness && (id ? harness : harnessNames[harness] ?? harness);
-  const hasSubmittableDraft = hasDraftContent(draft) && !sending && (id !== null || !newSession.starting);
-  const localModelCommand = effectiveHarness === 'omp' && !id && !isNonlocal && Boolean(applicableControls) &&
-    draftModelCommand(draft.text) !== undefined;
-  const canSubmit = hasSubmittableDraft && (id !== null || canStart || localModelCommand);
+  const hasContent = hasDraftContent(draft);
+  const hasSubmittableDraft = hasContent && !sending && (id !== null || !newSession.starting);
+  const canSubmit = hasSubmittableDraft && (id !== null || readiness.ready ||
+    (ompSession && !!applicableControls && draftModelCommand(draft.text) !== undefined));
   const images = useMemo(() => activeImages(draft), [draft]);
   const attachedFiles = draft.files;
 
@@ -232,60 +275,66 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   const alternate = mode === 'queue' ? 'steer' : 'queue';
   const touchEditor = useMediaQuery('(pointer: coarse)') && options.mobile;
   const busyHelp = `${touchEditor ? 'Tap' : 'Enter to'} ${mode}; Ctrl+Enter to ${alternate}. Steer adds to this turn when supported; Queue sends after it ends.`;
-  const sendLabel = !working ? 'Send' : mode === 'queue' ? 'Queue' : 'Steer';
-  const placeholder = voiceLabel ?? (working ? `${sendLabel} a message…` : promptHarness ? `Ask ${promptHarness} anything…` : 'Ask anything…');
+  const sendLabel = composingGoal ? 'Start goal' : !working ? 'Send' : mode === 'queue' ? 'Queue' : 'Steer';
+  const placeholder = voiceLabel ?? (composingGoal ? 'Describe your goal' : working ? `${sendLabel} a message…` : newChat ? 'Describe a task or ask a question' : promptHarness ? `Ask ${promptHarness} anything…` : 'Ask anything…');
   const stop = working && (
-    <Button label="Interrupt" tooltip={canEscapeInterrupt ? 'Interrupt (Esc)' : 'Interrupt'} variant="secondary" size="sm"
-      className="composer-stop" isIconOnly isDisabled={!canInterrupt} icon={<InputIcon name="stop" />} onClick={() => {
+    <Button label="Interrupt" tooltip={canEscapeInterrupt ? 'Interrupt (Esc)' : 'Interrupt'} variant="primary" size="sm"
+      data-omgui-recipe="button.accent" className="composer-stop" isIconOnly isDisabled={!canInterrupt} icon={<InputIcon name="stop" />} onClick={() => {
         editor.current?.focus({preventScroll: true});
         interrupt();
       }} />
   );
+  async function startGoal(snapshot: Draft) {
+    if (sendBlock || working || !applicableControls || applicableControls.disabled) {
+      return sendBlocked(sendBlock ?? 'Wait for the session to be ready.');
+    }
+    if (!snapshot.text.trim() || activeImages(snapshot).length || snapshot.files.length) {
+      return sendBlocked('Enter a text goal without attachments.');
+    }
+    setStartingGoal(true);
+    let target = id;
+    try {
+      target = id ?? await newSession.start(false) ?? null;
+      if (!target) return;
+      await applicableControls.startGoal(target, snapshot.text);
+      drafts.take(target, snapshot);
+      drafts.setError(target, undefined);
+    } catch (cause) {
+      drafts.setError(target, cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (target) setGoalScope(current => current === scope ? target ?? undefined : current);
+      setStartingGoal(false);
+    }
+  }
   function sendDraft(override = false) {
     if (!hasSubmittableDraft) return;
     editor.current?.focus({preventScroll: true});
-    const command = harness === 'omp' && !isNonlocal && unavailableOmpSessionCommand(getSnapshot().draft.text);
-    if (command) {
-      sendBlocked(`${command} is not available in the desktop composer.`);
-      return;
-    }
     const snapshot = getSnapshot().draft;
-    const modelCommand = effectiveHarness === 'omp' && draftModelCommand(snapshot.text);
+    if (composingGoal) return void startGoal(snapshot);
+    const command = harness === 'omp' && !isNonlocal && unavailableOmpSessionCommand(snapshot.text);
+    if (command) return sendBlocked(`${command} is not available in the desktop composer.`);
+
+    const modelCommand = ompSession && draftModelCommand(snapshot.text);
     if (modelCommand && (!id || (modelCommand === 'role' && localRole))) {
-      const pick = applicableControls && draftModelSelection(snapshot.text, {
-        models: applicableControls.state.models, roles: applicableControls.state.roles, efforts: applicableControls.efforts,
-      });
+      const pick = applicableControls && draftModelSelection(snapshot.text, modelChoices(applicableControls));
       if (!applicableControls || !pick || images.length || attachedFiles.length) {
-        sendBlocked('Choose a listed model, model role or effort, and run this command without attachments.');
-      } else {
-        void applicableControls.select(pick.kind, pick.value, pick.modelEffort).then(applied => {
-          if (!applied) {
-            sendBlocked('The model selection is not available yet.');
-          } else if (draftSession.current === id && getSnapshot().draft === snapshot) {
-            sendBlocked();
-            updateDraft(id, changeDraftText(snapshot, ''));
-            setCompletion(null);
-          }
-        });
+        return sendBlocked('Choose a listed model, model role or effort, and run this command without attachments.');
       }
-      return;
+      return void applicableControls.select(pick.kind, pick.value, pick.modelEffort).then(applied => {
+        if (!applied) return sendBlocked('The model selection is not available yet.');
+        if (draftSession.current !== id || getSnapshot().draft !== snapshot) return;
+        sendBlocked();
+        updateDraft(id, changeDraftText(snapshot, ''));
+        setCompletion(null);
+      });
     }
-    const blocked = sendBlock ?? (!id && !canStart ? 'Choose a model for the new session first.' : undefined);
-    if (blocked) {
-      if (!id) setDraftBlock({scope: newSession.scope, message: `Message not sent. ${blocked} Your draft is unchanged.`});
-      else sendBlocked(blocked);
-      return;
-    }
-    if (!id) {
-      newSession.start(true);
-      return;
-    }
+    if (sendBlock) return setDraftBlock({scope, reason: sendBlock});
+    if (!id) return void newSession.start(true);
     const delivery = working ? (override ? alternate : mode) : undefined;
     if (delivery === 'steer' && !activeTurn) {
-      sendBlocked('Steer is unavailable for this turn. Use Queue to send after it ends.');
-      return;
+      return sendBlocked('Steer is unavailable for this turn. Use Queue to send after it ends.');
     }
-    send(delivery, delivery === 'steer' ? activeTurn : undefined);
+    void operations.send(id, snapshot, delivery, delivery === 'steer' ? activeTurn : undefined);
   }
 
   function onEditorKey(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -294,11 +343,9 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
       || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
     if (event.key === 'Tab' && !event.ctrlKey) {
       const token = completionAt(event.currentTarget);
-      if (token?.kind === 'commands' && !token.query && (token.argument === 'model' || token.argument === 'switch')) {
-        event.preventDefault();
-        readCompletion(event.currentTarget);
-        return;
-      }
+      if (!needsModelChoices(token)) return;
+      event.preventDefault();
+      return readCompletion(event.currentTarget, token);
     }
     if (event.key === 'Escape' && !event.ctrlKey && canEscapeInterrupt) {
       event.preventDefault();
@@ -329,77 +376,79 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
     drafts.setError(id, undefined);
   }
 
-  async function attachFiles(selected: File[]): Promise<string | undefined> {
-    if (!selected.length) return undefined;
-    if (isNonlocal) {
-      const message = 'File attachments are only supported in local sessions.';
-      drafts.setError(id, message);
-      return message;
-    }
+  async function attachFiles(selected: File[]) {
+    if (!selected.length) return;
+    if (isNonlocal) return drafts.setError(id, 'File attachments are only supported in local sessions.');
     const input = editor.current;
-    if (!input) return undefined;
+    if (!input) return;
     const {value, selectionStart: start, selectionEnd: end} = input;
-    const classified = await Promise.all(selected.map(async file => ({file, isPng: await isPngFile(file)})));
-    if (draftSession.current !== id || editor.current !== input) return 'The conversation changed. Attach the files again.';
-    const pngs = classified.filter(entry => entry.isPng).map(entry => entry.file);
-    const others = classified.filter(entry => !entry.isPng).map(entry => entry.file);
-    const currentDraft = getSnapshot().draft;
+    const isPng = await Promise.all(selected.map(isPngFile));
+    if (draftSession.current !== id || editor.current !== input) return;
+    const pngs = selected.filter((_, i) => isPng[i]);
     if (pngs.length && (value !== input.value || start !== input.selectionStart || end !== input.selectionEnd)) {
-      const message = 'The draft or selection changed. Attach the images again.';
-      drafts.setError(id, message);
-      return message;
+      return drafts.setError(id, 'The draft or selection changed. Attach the images again.');
     }
-    const imageResult = pngs.length ? pasteImages(currentDraft, pngs, start, end) : {draft: currentDraft, inserted: ''};
-    if (imageResult.warning || !imageResult.draft) {
-      drafts.setError(id, imageResult.warning);
-      return imageResult.warning;
-    }
-    const fileResult = others.length ? addFiles(imageResult.draft, others) : {draft: imageResult.draft};
-    if (fileResult.warning || !fileResult.draft) {
-      drafts.setError(id, fileResult.warning);
-      return fileResult.warning;
-    }
-    drafts.setError(id, undefined);
+    const current = getSnapshot().draft;
+    const images = pngs.length ? pasteImages(current, pngs, start, end) : {draft: current, inserted: ''};
+    if (!images.draft) return drafts.setError(id, images.warning);
+    const files = addFiles(images.draft, selected.filter((_, i) => !isPng[i]));
+    drafts.setError(id, files.warning);
+    if (!files.draft) return;
+
     input.focus({preventScroll: true});
-    if (imageResult.inserted && !input.ownerDocument.execCommand('insertText', false, imageResult.inserted)) {
-      setEditorValue(input, fileResult.draft.text, start + imageResult.inserted.length);
+    if (images.inserted && !input.ownerDocument.execCommand('insertText', false, images.inserted)) {
+      setEditorValue(input, files.draft.text, start + images.inserted.length);
     }
-    updateDraft(id, fileResult.draft);
-    return undefined;
+    updateDraft(id, files.draft);
   }
 
+  const toolbar = (
+    <HStack gap={1} vAlign="center" wrap="wrap" role="group" aria-label="Chat controls" className="composer-toolbar">
+      <HStack ref={chatSettings.attach} gap={0} className="session-settings-slot" />
+      {!options.mobile && !isNonlocal && <HarnessPicker />}
+      {shown && <HStack gap={2} vAlign="center" hAlign="center" className="composer-progress">
+        {startedAt !== undefined && <WorkingIndicator outputRate={outputRate} stream={simpleWorking || transcript?.composerActivity?.kind === 'thinking' ? stream : undefined} />}
+        {acknowledgement ? <Text type="supporting" maxLines={1} aria-hidden="true">{acknowledgement}</Text> : status}
+        {!simpleWorking && startedAt !== undefined && <Elapsed key={startedAt} startedAt={startedAt} />}
+      </HStack>}
+      <HStack gap={1} vAlign="center" className="composer-tools">
+        {voiceLabel && stop}
+        {options.mobile && id && project && !isNonlocal
+          ? <MobileChanges key={id} session={id} project={project} branch={branch} />
+          : options.commandSearch}
+      </HStack>
+    </HStack>
+  );
+
   return (
-    <VStack gap={2} className="composer-area">
+    <VStack gap={2} className="composer-area" data-new-chat={newChat || undefined}>
       {id && <SessionTodos key={id} todos={todos} />}
       {error && <Text role="alert" type="supporting" className="action-error">{error}</Text>}
       {recovery}
       {voice}
       {!sending && feedback?.failed && <Text role="alert" type="supporting" className="action-error">{feedback.message}</Text>}
-      {!sending && draftBlock?.scope === newSession.scope && draftBlock.message === `Message not sent. ${sendBlock} Your draft is unchanged.`
-        && <Text role="alert" type="supporting" className="action-error">{draftBlock.message}</Text>}
-      <HStack gap={1} vAlign="center" wrap="wrap" role="group" aria-label="Chat controls" className="composer-toolbar">
-        {startedAt !== undefined && <WorkingIndicator outputRate={outputRate} stream={simpleWorking || transcript?.composerActivity?.kind === 'thinking' ? stream : undefined} />}
-        <HStack ref={chatSettings.attach} gap={0} className="session-settings-slot" />
-        <HStack gap={1} vAlign="center" className="composer-tools">
-          {voiceLabel && stop}
-          {!options.mobile && <Button label="Rules" tooltip="Inspect instruction sources and rule settings" size="sm" variant="ghost" onClick={options.openRules} />}
-          {options.mobile && id && project && !isNonlocal
-            ? <MobileChanges key={id} session={id} project={project} branch={branch} />
-            : options.commandSearch}
+      {!sending && draftBlock?.scope === scope && draftBlock.reason === sendBlock && (
+        <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap" role="alert" className="action-error">
+          <Text type="supporting" color="inherit">Message not sent. {sendBlock} Your draft is unchanged.</Text>
+          {needsDecision && <Button label="Review decision" size="sm" onClick={reviewDecision} />}
         </HStack>
-      </HStack>
+      )}
+      <VStack ref={controlFeedback.attach} gap={0} className="session-feedback-slot" />
+      {!newChat && toolbar}
       <ChatComposer
         onSubmit={() => sendDraft()}
         value={draft.text}
         density="compact"
         elevation="none"
         className="conversation-composer"
+        data-inline={!newChat && !voiceLabel && !images.length && !attachedFiles.length || undefined}
         input={
           <VStack gap={2}>
+            {newChat && <svg aria-hidden="true" className="new-chat-companion" viewBox="0 0 18 12" fill="currentColor" shapeRendering="crispEdges">
+              <path fillRule="evenodd" d="M1 12V0h2v1h1v1h6V1h1V0h2v6h2V4h2v5h-2v3h-4v-1H5v1zm3-7v2h1V5zm5 0v2h1V5z" />
+            </svg>}
             <ComposerGlow state={phase === 'working' || phase === 'waiting' ? phase : undefined} voice={signal} />
-            {!simpleWorking && status}
             <VisuallyHidden role="status">{acknowledgement}</VisuallyHidden>
-            {acknowledgement && <Text type="supporting" aria-hidden="true">{acknowledgement}</Text>}
             {images.length > 0 && <HStack gap={2} wrap="wrap" className="composer-images" role="group" aria-label="Pasted images">
               {images.map(({file, number}) => <PastedImage key={number} file={file} number={number} remove={() => remove(number)} />)}
             </HStack>}
@@ -407,21 +456,16 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
               <HStack gap={2} wrap="wrap" role="group" aria-label="Attached files">
                 {attachedFiles.map(({id: fileId, file}) => (
                   <AttachedImagePreview key={fileId} file={file}>
-                    <Token
-                      size="sm"
-                      label={file.name}
-                      icon={<Icon icon={FileChipIcon} size="sm" />}
-                      endContent={<Text type="supporting" color="secondary">{describePromptFileType(file.name)} · {formatFileSize(file.size)}</Text>}
-                      onRemove={() => removeAttachedFile(fileId)}
-                    />
+                    <FileChip name={file.name} kind={describePromptFileType(file.name)} bytes={file.size}
+                      onRemove={() => removeAttachedFile(fileId)} />
                   </AttachedImagePreview>
                 ))}
               </HStack>
-              <Text type="supporting" color="secondary">
+              <Text type="supporting">
                 Documents and binary files are shared as local file references; the harness reads them using its tools and permissions.
               </Text>
             </VStack>}
-            <div className="composer-suggestion-anchor">
+            <section className="composer-suggestion-anchor">
               {suggestions.listbox}
               <ComposerTextarea
                 ref={editor}
@@ -442,17 +486,10 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
                 }}
                 onFocus={event => readCompletion(event.currentTarget)}
                 onSelect={event => readCompletion(event.currentTarget)}
-                onBlur={() => {
-                  composingCompletion.current = false;
-                  setCompletion(null);
-                }}
-                onCompositionStart={() => {
-                  composingCompletion.current = true;
-                  setCompletion(null);
-                }}
-                onCompositionEnd={event => {
-                  composingCompletion.current = false;
-                  readCompletion(event.currentTarget);
+                onCompositionChange={(composing, completed) => {
+                  composingCompletion.current = composing;
+                  if (completed) readCompletion(completed);
+                  else setCompletion(null);
                 }}
                 onPaste={event => {
                   const files = Array.from(event.clipboardData.files);
@@ -462,37 +499,45 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
                 }}
                 onKeyDown={onEditorKey}
               />
-            </div>
-            <VStack ref={controlFeedback.attach} gap={0} className="session-feedback-slot" />
+            </section>
           </VStack>
         }
         footerActions={(
           <>
-            <AttachFiles isNonlocal={isNonlocal} insert={attachFiles} mention={canMention ? startMention : undefined} />
-            <SessionControls
-              session={id} harness={id ? harness ?? null : draftHarnessReady ? newSession.harness || null : null}
-              project={project ?? null} onControlAccess={publishControls}
-              workspaceRevision={id ? undefined : newSession.scope.workspaceRevision}
-              resume={id ? reconnect : undefined} resuming={reconnecting} sending={sending}
-              onModelReady={onModelReady}
-              settingsHost={chatSettings.host} feedbackHost={controlFeedback.host} />
+            <AttachFiles key={id} isNonlocal={isNonlocal} insert={attachFiles}
+              mention={canMention ? startMention : undefined} folder={options.chooseFolder ? addFolder : undefined}
+              slash={availableCommands?.length ? startCommand : undefined}
+              controls={applicableControls} />
+            {newChat && toolbar}
             {options.composerControls}
             <VisuallyHidden id={shortcuts}>{touchEditor ? 'Enter' : 'Shift+Enter'} for a new line. While working, {busyHelp}</VisuallyHidden>
           </>
         )}
         sendButton={<HStack gap={3} vAlign="center" wrap="wrap" className="composer-send-actions">
           {voiceTrigger}
-          {!voiceLabel && <>
-            {simpleWorking && status}
-            {!simpleWorking && startedAt !== undefined && <Elapsed key={startedAt} startedAt={startedAt} />}
-            {stop}
-          </>}
-          {((!working && !voiceLabel) || hasDraftContent(draft)) &&
-            <Button label={sendLabel} tooltip={working ? busyHelp : 'Send'} variant="primary" type="button"
+          {!voiceLabel && stop}
+          {hasContent &&
+            <Button label={sendLabel} tooltip={working ? busyHelp : 'Send'} variant="primary"
               data-omgui-recipe="button.accent" size="sm" isIconOnly={!working}
               isDisabled={!canSubmit} icon={<Icon icon="arrowUp" size="sm" />} onClick={() => sendDraft()} />}
         </HStack>}
       />
+      <HStack gap={1} vAlign="center" hAlign="between" className="composer-context">
+        {options.projectMenu ?? <Button label="Projects" aria-label="Projects" aria-description={projectLabel} aria-haspopup="dialog"
+          size="sm" variant="ghost" className="composer-project" icon={<Icon icon={FolderIcon} size="sm" />}
+          tooltip={project ? projectLabel : 'Choose a project'} isDisabled={newSession.starting} onClick={options.openProjects}>
+          <Text type="inherit" maxLines={1} className="session-context-project">{projectLabel}</Text>
+        </Button>}
+        {options.peerMenu}
+        <SessionControls
+          session={id} harness={id ? harness ?? null : draftHarnessReady ? newSession.harness || null : null}
+          project={project ?? null} onControlAccess={publishControls}
+          workspaceRevision={id ? undefined : newSession.scope.workspaceRevision}
+          resume={id ? reconnect : undefined} resuming={reconnecting} sending={sending}
+          composingGoal={composingGoal} onComposeGoal={onComposeGoal}
+          onModelReady={onModelReady}
+          settingsHost={chatSettings.host} feedbackHost={controlFeedback.host} />
+      </HStack>
     </VStack>
   );
 }

@@ -33,11 +33,8 @@ export function formatSessionMeta(row: SessionRow, nowMs: number, isPinned: bool
 }
 
 export function resolveExportTarget(
-  rows: readonly SessionRow[],
-  activeSessionId: string | null,
-  selectedSessionId: string | null,
+  rows: readonly SessionRow[], activeSessionId: string | null, selectedSessionId: string | null,
 ): SessionRow | undefined {
   const targetId = selectedSessionId ?? activeSessionId;
-  if (!targetId) return undefined;
-  return rows.find(row => row.id === targetId);
+  return targetId ? rows.find(row => row.id === targetId) : undefined;
 }

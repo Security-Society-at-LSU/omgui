@@ -3,10 +3,7 @@ import type {MermaidPreviewProps} from './api';
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 import {useId, useRef, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {CodeBlock} from '@astryxdesign/core/CodeBlock';
-import {VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {Button, CodeBlock, Text, VStack} from '@astryxdesign/core';
 import {isMermaidPreviewSource} from '../shared/wiring';
 import type {MermaidPreview as MermaidPreviewResult} from '../shared/api';
 
@@ -30,14 +27,8 @@ export function MermaidPreview({source}: MermaidPreviewProps) {
 
   async function togglePreview() {
     const attempt = ++revision.current;
-    if (expanded) {
-      setPreview(undefined);
-      return;
-    }
-    if (!isMermaidPreviewSource(source)) {
-      setPreview({status: 'too-large'});
-      return;
-    }
+    if (expanded) return setPreview(undefined);
+    if (!isMermaidPreviewSource(source)) return setPreview({status: 'too-large'});
     setPreview({status: 'loading'});
     try {
       const result = await client().renderMermaidPreview(source);
@@ -54,7 +45,7 @@ export function MermaidPreview({source}: MermaidPreviewProps) {
     <VStack gap={2} maxWidth="100%" style={{minWidth: 0}}>
       <CodeBlock code={source} language="mermaid" hasLineNumbers isWrapped isCollapsible endContent={
         <Button size="sm" variant="ghost" label={expanded ? 'Hide diagram' : 'Preview diagram'}
-          aria-expanded={expanded} aria-controls={id} onClick={() => { void togglePreview(); }} />
+          aria-expanded={expanded} aria-controls={id} onClick={togglePreview} />
       } />
       <VStack id={id} role="group" aria-label="Mermaid diagram preview" hidden={!expanded} gap={2} hAlign="start"
         isScrollable={ready} tabIndex={ready ? 0 : undefined}

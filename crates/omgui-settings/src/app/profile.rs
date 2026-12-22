@@ -169,7 +169,7 @@ fn slug_from_name(name: &str) -> String {
         } else {
             None
         }
-    }).collect();
+    }).take(ProfileStore::MAX_SLUG_LEN).collect();
     if valid_slug(&slug) { slug } else { "profile".to_owned() }
 }
 
@@ -193,34 +193,52 @@ pub struct ProfileStore {
 }
 
 impl ProfileStore {
+    pub const MAX_SLUG_LEN: usize = 128;
+
     pub fn new(root: PathBuf) -> Self { Self { root } }
 
     pub fn dir(&self, slug: &str) -> PathBuf { self.root.join(slug) }
 
     pub fn path(&self, slug: &str) -> PathBuf { self.dir(slug).join(PROFILE_FILE) }
 
+    pub fn valid_profile_slug(slug: &str) -> bool {
+        slug.len() <= Self::MAX_SLUG_LEN && valid_slug(slug)
+    }
+
     fn check_slug(slug: &str) -> Result<()> {
-        if valid_slug(slug) {
+        if Self::valid_profile_slug(slug) {
             Ok(())
         } else {
-            Err(invalid("slug", format!("{slug:?} is not a valid profile slug ([a-z0-9-]+, not a reserved Windows name)")))
+            Err(invalid("slug", format!("{slug:?} is not a valid profile slug ([a-z0-9-]+, at most {} characters, not a reserved Windows name)", Self::MAX_SLUG_LEN)))
         }
     }
 
     pub fn list(&self) -> Vec<(String, String)> {
+        self.list_with_warnings().0
+    }
+
+    pub fn list_with_warnings(&self) -> (Vec<(String, String)>, Vec<String>) {
         let mut out = Vec::new();
-        let Ok(entries) = std::fs::read_dir(&self.root) else { return out };
+        let mut warnings = Vec::new();
+        let Ok(entries) = std::fs::read_dir(&self.root) else { return (out, warnings) };
         for entry in entries.flatten() {
             let file_name = entry.file_name();
             let Some(slug) = file_name.to_str() else { continue };
             if !valid_slug(slug) || !entry.path().is_dir() {
                 continue;
             }
+            if slug.len() > Self::MAX_SLUG_LEN {
+                warnings.push(format!(
+                    "Profile folder name exceeds {} characters. Rename {} to an unused short name like work-1 and refresh profiles",
+                    Self::MAX_SLUG_LEN, entry.path().display()
+                ));
+                continue;
+            }
             let name = self.load(slug).map_or_else(|_| slug.to_owned(), |p| p.name);
             out.push((slug.to_owned(), name));
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
-        out
+        (out, warnings)
     }
 
     pub fn load(&self, slug: &str) -> Result<Profile> {
@@ -358,7 +376,7 @@ impl ProfileStore {
 
     pub fn stamps(&self, slug: &str) -> ProfileStamps {
         let mut stamps = ProfileStamps::default();
-        if valid_slug(slug) {
+        if Self::valid_profile_slug(slug) {
             stamps.profile = self.profile_stamp(slug);
             scan_dir(&self.dir(slug).join("scripts"), &mut stamps.scripts, true);
             scan_dir(&self.dir(slug).join("fonts"), &mut stamps.fonts, false);
@@ -367,7 +385,7 @@ impl ProfileStore {
     }
 
     pub fn profile_stamp(&self, slug: &str) -> Option<ProfileStamp> {
-        if !valid_slug(slug) {
+        if !Self::valid_profile_slug(slug) {
             return None;
         }
         let path = self.path(slug);
@@ -411,12 +429,14 @@ impl ProfileStore {
             Ok(entries) => entries.flatten().filter_map(|e| e.file_name().to_str().map(|n| n.to_ascii_lowercase())).collect(),
             Err(_) => HashSet::new(),
         };
-        let free = |slug: &str| valid_slug(slug) && !taken.contains(slug);
+        let free = |slug: &str| Self::valid_profile_slug(slug) && !taken.contains(slug);
         if !matches!(base, "new" | "import" | "export" | "preview-chat-first") && free(base) {
             return base.to_owned();
         }
         (2u32..).find_map(|n| {
-            let candidate = format!("{base}-{n}");
+            let suffix = format!("-{n}");
+            let prefix = &base[..base.len().min(Self::MAX_SLUG_LEN - suffix.len())];
+            let candidate = format!("{prefix}{suffix}");
             free(&candidate).then_some(candidate)
         }).unwrap()
     }

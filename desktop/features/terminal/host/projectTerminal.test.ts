@@ -32,7 +32,7 @@ async function waitForOutput(host: ProjectTerminalHost, session: string, handle:
   const until = Date.now() + 2500;
   let all = '';
   do {
-    const next = host.read(owner, session, handle);
+    const next = await host.read(owner, session, handle);
     all += next.output;
     if (expected.test(all)) return all;
     if (next.state !== 'running') break;
@@ -269,4 +269,21 @@ if (!supportsProjectTerminals) test('a platform without pinned cwd support canno
   const host = new ProjectTerminalHost();
   await assert.rejects(host.start({owner, session: harbor, handle: 'first', resolveRoot: () => assert.fail('unexpected root lookup'), confirm: allow}),
     /unavailable on this platform/);
+});
+
+if (linux) test('an idle read waits for output and releases on shutdown without leaking into the next shell', async t => {
+  const {host, roots} = await fixture(t);
+  const start = (handle: string) => host.start({owner, session: harbor, handle, resolveRoot: () => roots.harbor, confirm: allow});
+  await start('one');
+  const output = host.read(owner, harbor, 'one');
+  assert.throws(() => host.read(owner, harbor, 'one'), /already pending/);
+  await host.submit(owner, harbor, 'one', 'cd docs');
+  assert.equal((await output).output, '> cd docs\n');
+  const pending = host.read(owner, harbor, 'one');
+  host.stop(owner, harbor, 'one');
+  await start('two');
+  assert.equal((await pending).state, 'cancelled');
+  const closing = host.read(owner, harbor, 'two');
+  host.closeWindow(owner);
+  assert.equal((await closing).state, 'cancelled');
 });

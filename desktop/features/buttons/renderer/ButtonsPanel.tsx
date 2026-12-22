@@ -1,45 +1,30 @@
 import {useMemo, useState} from 'react';
-import {Badge} from '@astryxdesign/core/Badge';
-import {Banner} from '@astryxdesign/core/Banner';
-import {Button} from '@astryxdesign/core/Button';
-import {Card} from '@astryxdesign/core/Card';
-import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {List, ListItem} from '@astryxdesign/core/List';
-import {Selector} from '@astryxdesign/core/Selector';
-import {Spinner} from '@astryxdesign/core/Spinner';
-import {Switch} from '@astryxdesign/core/Switch';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextArea} from '@astryxdesign/core/TextArea';
-import {TextInput} from '@astryxdesign/core/TextInput';
-import {buttonActionKinds, buttonConditions, isValidControlId, type GuardedAction, type ProfileBar, type ProfileButton, type ProfilePlace} from '../../profiles/shared/api';
-import {buttonEligibility, buttonShortcuts, mapButtonStep} from './buttonActions';
-import {parseShortcut} from '../../../ui/keymap';
-import {ProfileButtonBar} from './ProfileButtons';
 import {
-  BAR_PLACE_LABELS, buttonBarIds, deriveControlId, PINNED_COMPOSER_BAR, unassignedButtons,
+  Badge, Banner, Button, CheckboxInput, HStack, Heading, List, ListItem, Selector, Spinner, Switch, Text,
+  TextArea, TextInput, VStack,
+} from '@astryxdesign/core';
+import {
+  BAR_PLACE_LABELS, buttonActionKinds, buttonBarIds, buttonConditions, deriveControlId, isValidControlId, PINNED_COMPOSER_BAR,
+  type BarEditInput, type GuardedAction, type ProfileButton, type ProfilePlace,
 } from '../../profiles/shared/api';
+import {buttonEligibility, buttonShortcuts, editAction, mapButtonStep} from './buttonActions';
+import {parseShortcut} from '../../../ui/keymap';
+import {client} from './client';
 import {useSlots} from './slots';
 
-const actionOptions = buttonActionKinds.map(value => ({value, label: value}));
-const conditionOptions = [{value: '', label: 'Always'}, ...buttonConditions.map(value => ({value, label: value}))];
+const banner = {container: 'section', collapsible: false} as const;
+const actionOptions = [...buttonActionKinds];
+const conditionOptions = [{value: '', label: 'Always'}, ...buttonConditions];
 
-interface ButtonDraft {
+interface ButtonDraft extends ProfileButton {
   previousId: string | null;
   autoId: boolean;
-  id: string;
-  label: string;
-  tooltip: string;
-  keys: string;
-  iconOnly: boolean;
-  icon: string | null;
-  actions: GuardedAction[];
-  legacy: string | null;
   recreating: boolean;
-  bars: string[];
+  bars: Set<string>;
 }
 
-const PROFILE_ICON_NAMES = [
+const iconOptions = [
+  {value: '', label: 'No icon'},
   'arrow-up', 'bot', 'brain', 'check', 'chevron-down', 'chevron-left', 'chevron-right', 'chevron-up', 'circle-dot', 'cpu',
   'external-link', 'file-text', 'files', 'folder', 'gauge', 'git-compare', 'git-fork', 'globe', 'image', 'loader-circle',
   'mic', 'mic-off', 'monitor', 'paperclip', 'panel-right', 'panel-right-close', 'pin', 'plus', 'search', 'shield',
@@ -48,182 +33,214 @@ const PROFILE_ICON_NAMES = [
   'git-pull-request', 'git-commit-horizontal', 'circle', 'house', 'arrow-left', 'ellipsis', 'file-code', 'pencil', 'chat',
   'panels', 'layout',
 ];
-const NO_ICON = '';
-const iconOptions = [{value: NO_ICON, label: 'No icon'}, ...PROFILE_ICON_NAMES.map(name => ({value: name, label: name}))];
-const placeOptions = (['topbar', 'composer', 'tile'] as const).map(value => ({value, label: BAR_PLACE_LABELS[value]}));
+const placeOptions = Object.entries(BAR_PLACE_LABELS).map(([value, label]) => ({value, label}));
 
 function isPlace(value: string): value is ProfilePlace {
-  return value === 'topbar' || value === 'composer' || value === 'tile';
+  return Object.hasOwn(BAR_PLACE_LABELS, value);
 }
 
-function createDraft(button: ProfileButton | null, bars: readonly ProfileBar[]): ButtonDraft {
-  return {
-    previousId: button?.id ?? null,
-    autoId: !button,
-    id: button?.id ?? '',
-    label: button?.label ?? '',
-    tooltip: button?.tooltip ?? '',
-    keys: button?.keys ?? '',
-    iconOnly: button?.iconOnly ?? false,
-    icon: button?.icon ?? null,
-    actions: button?.actions ?? [],
-    legacy: button?.legacy ?? null,
-    recreating: false,
-    bars: button ? buttonBarIds(bars, button.id) : [],
-  };
-}
-
-function draftError(draft: ButtonDraft): string | undefined {
-  if (!draft.label.trim()) return 'Enter a label.';
-  if (!isValidControlId(draft.id.trim())) return 'Use only lowercase letters, digits and hyphens in the ID.';
-  if (draft.keys.trim() && !parseShortcut(draft.keys.trim())) return 'Invalid shortcut. Try ctrl+shift+r or alt+f5.';
-  if (!draft.actions.length) return 'Add at least one action.';
-}
-
-interface ButtonsPanelProps {
-  run: (button: ProfileButton) => void;
-}
-
-export function ButtonsPanel({run}: ButtonsPanelProps) {
+export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
   const {useProfileEditor} = useSlots();
-  const {snapshot, error, loading, busy, notice, setError, saveButton, deleteButton: removeButton, editBar, refresh} = useProfileEditor();
+  const {snapshot, error, loading, busy, notice, setError, update: updateProfile} = useProfileEditor();
   const [drafts, setDrafts] = useState(() => new Map<string, ButtonDraft>());
   const [barId, setBarId] = useState('');
   const [barPlace, setBarPlace] = useState<ProfilePlace>('topbar');
 
-  const active = snapshot?.active ?? null;
+  const control = {size: 'sm', isDisabled: busy} as const;
+  const active = snapshot?.active;
   const draft = active && drafts.get(active.slug);
-  const unassigned = useMemo(() => active ? unassignedButtons(active.bars, active.buttons) : [], [active]);
-  const shortcutNotices = useMemo(
-    () => active ? buttonShortcuts(active.buttons, navigator.platform, active.origin).notices : [],
-    [active],
-  );
+  const shortcutWarning = useMemo(() => active &&
+    buttonShortcuts(active.buttons, navigator.platform, active.origin).notices.join('; '), [active]);
 
-  function setDraft(next: ButtonDraft | undefined | ((current: ButtonDraft) => ButtonDraft)) {
+  function setDraft(change: (current?: ButtonDraft) => ButtonDraft | undefined) {
     if (!active) return;
     setDrafts(previous => {
-      const current = previous.get(active.slug);
-      const value = typeof next === 'function' ? current && next(current) : next;
-      if (current === value) return previous;
       const updated = new Map(previous);
-      if (value) updated.set(active.slug, value);
+      const next = change(previous.get(active.slug));
+      if (next) updated.set(active.slug, next);
       else updated.delete(active.slug);
       return updated;
     });
   }
 
+  const close = () => setDraft(() => undefined);
+  const edit = (change: Partial<ButtonDraft>) => setDraft(current => current && {...current, ...change});
+  const editCollections = (change: (lists: Pick<ButtonDraft, 'actions' | 'bars'>) => void) => setDraft(current => {
+    if (!current) return;
+    const lists = {bars: new Set(current.bars), actions: current.actions.slice()};
+    change(lists);
+    return {...current, ...lists};
+  });
+  const membership = (id: string, checked: boolean) => editCollections(({bars}) => checked ? bars.add(id) : bars.delete(id));
+
+  function startEditing(button: ProfileButton | null, bars = active?.bars ?? []) {
+    setDraft(() => ({
+      ...(button ?? {id: '', label: '', icon: null, iconOnly: false, tooltip: null, keys: null, actions: [], legacy: null}),
+      previousId: button?.id ?? null,
+      autoId: !button,
+      recreating: false,
+      bars: new Set(button ? buttonBarIds(bars, button.id) : []),
+    }));
+  }
+
   const saveDraft = () => {
     if (!draft) return;
-    const invalid = draftError(draft);
-    if (invalid) {
-      setError(invalid);
-      return;
-    }
-    const button: ProfileButton = {
-      id: draft.id.trim(),
-      label: draft.label.trim(),
-      icon: draft.icon,
-      tooltip: draft.tooltip.trim() || null,
-      keys: draft.keys.trim() || null,
-      iconOnly: draft.iconOnly,
-      actions: draft.actions,
-      legacy: null,
-    };
-    void saveButton({previousId: draft.previousId, button, bars: draft.bars}, (saved, bars) => setDraft(createDraft(saved, bars)));
-  };
-
-  const deleteButton = (id: string) => void removeButton(id, () => setDraft(undefined));
-
-  const addBar = (id: string, place: ProfilePlace) => {
-    if (!isValidControlId(id)) {
-      setError('Use only lowercase letters, digits and hyphens in the bar ID.');
-      return;
-    }
-    if (active?.bars.some(bar => bar.id === id)) {
-      setError('A bar already has that ID.');
-      return;
-    }
-    void editBar({kind: 'add', id, place}, () => {
-      if (id === barId.trim()) setBarId('');
+    const {previousId, bars, icon, iconOnly, actions} = draft;
+    const label = draft.label.trim();
+    const id = draft.id.trim();
+    const keys = draft.keys?.trim() || null;
+    if (!label) return setError('Enter a label.');
+    if (!isValidControlId(id)) return setError('Use only lowercase letters, digits and hyphens in the ID.');
+    if (keys && !parseShortcut(keys)) return setError('Invalid shortcut. Try ctrl+shift+r or alt+f5.');
+    if (!actions.length) return setError('Add at least one action.');
+    const button = {id, label, icon, iconOnly, keys, actions, tooltip: draft.tooltip?.trim() || null, legacy: null};
+    void updateProfile(() => client().profilesSaveButton({previousId, button, bars: [...bars]}), `Saved button “${label}”.`, current => {
+      const saved = current?.buttons.find(candidate => candidate.id === id);
+      if (saved && current) startEditing(saved, current.bars);
     });
   };
 
-  const moveBar = (id: string, place: ProfilePlace) => void editBar({kind: 'move', id, place});
+  const deleteButton = (id: string) => void updateProfile(
+    () => client().profilesDeleteButton(id), `Deleted button “${id}”.`, close,
+  );
 
-  const removeBar = (id: string) => void editBar({kind: 'remove', id}, () => {
-    setDraft(current => ({...current, bars: current.bars.filter(bar => bar !== id)}));
-  });
+  function saveBar(change: BarEditInput) {
+    const {id, kind} = change;
+    if (kind === 'add') {
+      if (!isValidControlId(id)) return setError('Use only lowercase letters, digits and hyphens in the bar ID.');
+      if (active?.bars.some(bar => bar.id === id)) return setError('A bar already has that ID.');
+    }
+    const message = kind === 'move' ? `Moved bar “${id}” to ${BAR_PLACE_LABELS[change.place]}.`
+      : `${kind === 'add' ? 'Added' : 'Removed'} bar “${id}”.`;
+    void updateProfile(() => client().profilesSaveBar(change), message, () => {
+      if (kind === 'remove') membership(id, false);
+      if (kind === 'add' && id === barId.trim()) setBarId('');
+    });
+  }
 
-  const edit = (change: Partial<ButtonDraft>) => setDraft(current => ({...current, ...change}));
-  const moveAction = (from: number, to: number) => {
-    if (!draft) return;
-    const actions = draft.actions.slice();
-    actions.splice(to, 0, ...actions.splice(from, 1));
-    edit({actions});
-  };
+  const addCustomBar = () => saveBar({kind: 'add', id: barId.trim(), place: barPlace});
+  const placement = (place: ProfilePlace, id?: string) => (
+    <Selector {...control} label={id ? `Placement for ${id}` : 'Placement'} isLabelHidden={!!id}
+      value={place} options={placeOptions}
+      onChange={value => {
+        if (!isPlace(value) || value === place) return;
+        if (!id) return setBarPlace(value);
+        saveBar({kind: 'move', id, place: value});
+      }} />
+  );
+
+  const ghostButton = (label: string, onClick: () => void, disabled = false) => (
+    <Button label={label} size="sm" variant="ghost" isDisabled={busy || disabled} onClick={onClick} />
+  );
 
   return (
-    <VStack as="section" aria-label="Buttons" className="buttons-tile" width="100%" height="100%" minHeight={0} gap={3}>
+    <VStack as="section" aria-label="Buttons" width="100%" gap={3}>
       <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap">
         <HStack gap={2} vAlign="center">
-          <Heading level={2}>Buttons</Heading>
+          <Heading level={3}>Buttons</Heading>
           {active && <Badge label={active.buttons.length} />}
         </HStack>
-        <HStack gap={2} vAlign="center" wrap="wrap">
-          {active && <Button label="New button" size="sm" variant="primary" isDisabled={busy}
-            onClick={() => setDraft(createDraft(null, active.bars))} />}
-          <Button label="Refresh" size="sm" variant="ghost" isLoading={loading} isDisabled={busy}
-            onClick={() => void refresh()} />
-        </HStack>
+        {active && !draft && <Button label="New button" {...control} variant="primary" onClick={() => startEditing(null)} />}
       </HStack>
 
-      {error && <Banner status="error" container="section" role="alert" collapsible={false}
+      {error && <Banner status="error" {...banner} role="alert"
         title="Button error" description={error} />}
-      {notice && <Banner status="info" container="section" role="status" collapsible={false} title={notice} />}
-      {shortcutNotices.length > 0 && <Banner status="warning" container="section" role="status" collapsible={false}
-        title="Some button shortcuts are inactive" description={shortcutNotices.join('; ')} />}
+      {notice && <Banner status="info" {...banner} role="status" title={notice} />}
+      {shortcutWarning && <Banner status="warning" {...banner} role="status"
+        title="Some button shortcuts are inactive" description={shortcutWarning} />}
 
-      {!snapshot ? (loading && <Spinner label="Loading profile buttons…" />) : !active ? (
-        <Banner status="warning" container="section" role="alert" collapsible={false} title="Active profile unavailable"
-          description={snapshot.activeError ?? 'Open the Profiles tile to select or repair a profile.'} />
-      ) : (
+      {!snapshot && loading && <Spinner label="Loading profile buttons…" />}
+      {active && (
         <>
-          <Text type="supporting" color="secondary">
-            Profile {active.name}. Topbar bars show in the chat header and composer bars beside the composer controls; tile bars show here.
-          </Text>
-          <Card className="buttons-card">
-            <VStack gap={2}>
-              <Heading level={3}>Button bars</Heading>
-              {!active.bars.length && !unassigned.length && <Text type="supporting" color="secondary">No bars or buttons yet.</Text>}
-              {active.bars.map(bar => (
-                <VStack key={bar.id} gap={1}>
-                  <HStack gap={2} vAlign="center">
-                    <Text weight="semibold">{bar.id === PINNED_COMPOSER_BAR && bar.place === 'composer' ? 'Pinned composer' : bar.id}</Text>
-                    <Text type="supporting" color="secondary">{BAR_PLACE_LABELS[bar.place]}</Text>
-                  </HStack>
-                  {bar.buttons.length
-                    ? <ProfileButtonBar label={`${bar.id} buttons`} run={run}
-                      buttons={bar.buttons.flatMap(id => active.buttons.filter(button => button.id === id))} />
-                    : <Text type="supporting" color="secondary">No buttons on this bar.</Text>}
-                </VStack>
-              ))}
-              {unassigned.length > 0 && (
-                <VStack gap={1}>
-                  <Text weight="semibold">Not on a bar</Text>
-                  <ProfileButtonBar label="Buttons not on a bar" buttons={unassigned} run={run} />
+          {draft && (
+            <VStack gap={3}>
+              <Heading level={3}>{draft.previousId ? 'Edit button' : 'New button'}</Heading>
+              <HStack gap={2} wrap="wrap">
+                <TextInput {...control} label="Label" placeholder="Button label" value={draft.label}
+                  onChange={label => edit({label, ...(draft.autoId ? {id: deriveControlId(label)} : {})})} />
+                <TextInput {...control} label="ID" placeholder="button-id" value={draft.id}
+                  onChange={id => edit({id, autoId: false})} />
+              </HStack>
+              <HStack gap={2} wrap="wrap" vAlign="end">
+                <Selector {...control} label="Icon" value={draft.icon ?? ''} options={iconOptions}
+                  onChange={icon => edit({icon: icon || null})} />
+                <Switch {...control} label="Icon only" value={draft.iconOnly} onChange={iconOnly => edit({iconOnly})} />
+              </HStack>
+              <HStack gap={2} wrap="wrap">
+                <TextInput {...control} label="Tooltip" placeholder="Optional tooltip" value={draft.tooltip ?? ''}
+                  onChange={tooltip => edit({tooltip})} />
+                <TextInput {...control} label="Keys" placeholder="ctrl+shift+r" value={draft.keys ?? ''}
+                  onChange={keys => edit({keys})} />
+              </HStack>
+              {draft.legacy !== null && (
+                <VStack gap={2}>
+                  <TextArea label="Legacy source" description="Disabled. Use this source as a reference; saving actions replaces it."
+                    rows={6} value={draft.legacy} isReadOnly hasSpellCheck={false} />
+                  {!draft.recreating && <Button label="Recreate as actions" {...control}
+                    onClick={() => edit({recreating: true})} />}
                 </VStack>
               )}
+              {(draft.legacy === null || draft.recreating) && (
+                <VStack gap={2}>
+                  <Heading level={4}>Actions</Heading>
+                  <Text type="supporting">Actions run in order. Shell commands require confirmation.</Text>
+                  {draft.actions.map((action, index) => {
+                    const update = (next: GuardedAction) => editCollections(({actions}) => actions.splice(index, 1, next));
+                    const move = (to: number) => editCollections(({actions}) => {
+                      actions.splice(to, 0, ...actions.splice(index, 1));
+                    });
+                    const result = mapButtonStep(action, index, active.origin);
+                    return (
+                      <VStack key={index} gap={1}>
+                        <HStack gap={2} wrap="wrap">
+                          <Selector {...control} label="Action" options={actionOptions} value={action.kind}
+                            onChange={kind => update(editAction(action, kind))} />
+                          <Selector {...control} label="When" options={conditionOptions} value={action.when ?? ''}
+                            onChange={when => update(editAction(action, action.kind, when))} />
+                        </HStack>
+                        {action.kind === 'set' && <TextInput {...control} label="Key" placeholder="color.accent" value={action.key}
+                          onChange={key => update({...action, key})} />}
+                        <TextArea label="Value" rows={2} value={action.value} isDisabled={busy} hasSpellCheck={false}
+                          onChange={value => update({...action, value})} />
+                        {'reason' in result && <Text type="supporting">{result.reason}</Text>}
+                        <HStack gap={1}>
+                          {ghostButton('Up', () => move(index - 1), index === 0)}
+                          {ghostButton('Down', () => move(index + 1), index + 1 >= draft.actions.length)}
+                          {ghostButton('Remove', () => editCollections(({actions}) => actions.splice(index, 1)))}
+                        </HStack>
+                      </VStack>
+                    );
+                  })}
+                  <Button label="Add action" size="sm" isDisabled={busy || draft.actions.length >= 64}
+                    onClick={() => editCollections(({actions}) => actions.push({kind: 'notify', value: ''}))} />
+                </VStack>
+              )}
+              <VStack gap={1}>
+                <Heading level={4}>Bar membership</Heading>
+                {active.bars.length === 0
+                  ? <Text type="supporting">Add a bar below to place this button.</Text>
+                  : active.bars.map(bar => (
+                    <CheckboxInput key={bar.id} {...control} label={`${bar.id} (${BAR_PLACE_LABELS[bar.place]})`}
+                      value={draft.bars.has(bar.id)}
+                      onChange={checked => membership(bar.id, checked)} />
+                  ))}
+              </VStack>
+              <HStack gap={2} wrap="wrap">
+                <Button label="Save button" size="sm" variant="primary" isDisabled={busy || !draft.actions.length} onClick={saveDraft} />
+                {draft.previousId && <Button label="Delete button" {...control} variant="destructive"
+                  onClick={() => deleteButton(draft.previousId!)} />}
+                {ghostButton('Close editor', close)}
+              </HStack>
             </VStack>
-          </Card>
+          )}
 
           <VStack gap={2}>
-            <Heading level={3}>Buttons</Heading>
-            {active.buttons.length === 0 ? <Text type="supporting" color="secondary">No buttons in this profile.</Text> : (
-              <List aria-label="Profile buttons" edge="flush" density="compact" hasDividers>
+            {!draft && !active.buttons.length && <Text type="supporting">No buttons in this profile.</Text>}
+            {active.buttons.length > 0 && (
+              <List aria-label="Profile buttons" edge="flush" density="compact">
                 {active.buttons.map(button => {
                   const eligibility = buttonEligibility(button, active.origin);
                   const bars = buttonBarIds(active.bars, button.id);
-                  const kind = eligibility.summary;
                   return (
                     <ListItem key={button.id} isSelected={draft?.previousId === button.id}
                       label={<HStack gap={2} vAlign="center" wrap="wrap">
@@ -231,11 +248,10 @@ export function ButtonsPanel({run}: ButtonsPanelProps) {
                         <Text type="code" color="secondary">{button.id}</Text>
                         {button.keys && <Text type="code" color="secondary">{button.keys}</Text>}
                       </HStack>}
-                      description={`${kind}${bars.length ? ` · Bars: ${bars.join(', ')}` : ''}`}
+                      description={`${eligibility.summary}${bars.length ? ` · ${bars.join(', ')}` : ''}`}
                       endContent={<HStack gap={1} vAlign="center">
-                        <Button label="Run" size="sm" variant="secondary" isDisabled={busy || !eligibility.runnable} onClick={() => run(button)} />
-                        <Button label="Edit" size="sm" variant="ghost" isDisabled={busy}
-                          onClick={() => setDraft(createDraft(button, active.bars))} />
+                        <Button label="Run" size="sm" isDisabled={busy || !eligibility.runnable} onClick={() => run(button)} />
+                        {ghostButton('Edit', () => startEditing(button))}
                       </HStack>} />
                   );
                 })}
@@ -243,139 +259,34 @@ export function ButtonsPanel({run}: ButtonsPanelProps) {
             )}
           </VStack>
 
-          {draft && (
-            <Card className="buttons-card">
-              <VStack gap={3}>
-                <Heading level={3}>{draft.previousId ? 'Edit button' : 'New button draft'}</Heading>
-                <HStack gap={2} wrap="wrap">
-                  <TextInput label="Label" placeholder="Button label" size="sm" value={draft.label} isDisabled={busy}
-                    onChange={label => edit({label, ...(draft.autoId ? {id: deriveControlId(label)} : {})})} />
-                  <TextInput label="ID" placeholder="button-id" size="sm" value={draft.id} isDisabled={busy}
-                    onChange={id => edit({id, autoId: false})} />
-                </HStack>
-                <HStack gap={2} wrap="wrap" vAlign="end">
-                  <Selector label="Icon" size="sm" value={draft.icon ?? NO_ICON} options={iconOptions} isDisabled={busy}
-                    onChange={icon => edit({icon: icon || null})} />
-                  <Switch label="Icon only" size="sm" value={draft.iconOnly} isDisabled={busy} onChange={iconOnly => edit({iconOnly})} />
-                </HStack>
-                <HStack gap={2} wrap="wrap">
-                  <TextInput label="Tooltip" placeholder="Optional tooltip" size="sm" value={draft.tooltip} isDisabled={busy}
-                    onChange={tooltip => edit({tooltip})} />
-                  <TextInput label="Keys" placeholder="ctrl+shift+r" size="sm" value={draft.keys} isDisabled={busy}
-                    onChange={keys => edit({keys})} />
-                </HStack>
-                {draft.legacy !== null && (
-                  <VStack gap={2}>
-                    <TextArea label="Legacy source" description="Disabled. Use this source as a reference; saving actions replaces it."
-                      rows={6} value={draft.legacy} isReadOnly hasSpellCheck={false} />
-                    {!draft.recreating && <Button label="Recreate as actions" size="sm" variant="secondary" isDisabled={busy}
-                      onClick={() => edit({recreating: true})} />}
-                  </VStack>
-                )}
-                {(draft.legacy === null || draft.recreating) && (
-                  <VStack gap={2}>
-                    <Heading level={4}>Actions</Heading>
-                    <Text type="supporting" color="secondary">
-                      Actions run in order. Conditions are checked when the button starts. Shell commands require confirmation.
-                    </Text>
-                    {draft.actions.map((action, index) => {
-                      const update = (next: GuardedAction) => edit({actions: draft.actions.map((item, i) => i === index ? next : item)});
-                      const result = mapButtonStep(action, index, active.origin);
-                      return (
-                        <VStack key={index} gap={1}>
-                          <HStack gap={2} wrap="wrap">
-                            <Selector label="Action" size="sm" options={actionOptions} value={action.kind} isDisabled={busy}
-                              onChange={value => {
-                                const kind = value as GuardedAction['kind'];
-                                const fields = action.when ? {value: action.value, when: action.when} : {value: action.value};
-                                update(kind === 'set' ? {...fields, kind, key: ''} : {...fields, kind});
-                              }} />
-                            <Selector label="When" size="sm" options={conditionOptions} value={action.when ?? ''} isDisabled={busy}
-                              onChange={value => {
-                                const next = {...action};
-                                if (value) next.when = value as GuardedAction['when'];
-                                else delete next.when;
-                                update(next);
-                              }} />
-                          </HStack>
-                          {action.kind === 'set' && <TextInput label="Key" placeholder="color.accent" size="sm" value={action.key}
-                            isDisabled={busy} onChange={key => update({...action, key})} />}
-                          <TextArea label="Value" rows={2} value={action.value} isDisabled={busy} hasSpellCheck={false}
-                            onChange={value => update({...action, value})} />
-                          {'reason' in result && <Text type="supporting" color="secondary">{result.reason}</Text>}
-                          <HStack gap={1}>
-                            <Button label="Up" size="sm" variant="ghost" isDisabled={busy || index === 0}
-                              onClick={() => moveAction(index, index - 1)} />
-                            <Button label="Down" size="sm" variant="ghost" isDisabled={busy || index + 1 >= draft.actions.length}
-                              onClick={() => moveAction(index, index + 1)} />
-                            <Button label="Remove" size="sm" variant="ghost" isDisabled={busy}
-                              onClick={() => edit({actions: draft.actions.filter((_, i) => i !== index)})} />
-                          </HStack>
-                        </VStack>
-                      );
-                    })}
-                    <Button label="Add action" size="sm" variant="secondary" isDisabled={busy || draft.actions.length >= 64}
-                      onClick={() => edit({actions: [...draft.actions, {kind: 'notify', value: ''}]})} />
-                  </VStack>
-                )}
-                <VStack gap={1}>
-                  <Heading level={4}>Bar membership</Heading>
-                  {active.bars.length === 0
-                    ? <Text type="supporting" color="secondary">Add a bar below to place this button.</Text>
-                    : active.bars.map(bar => (
-                      <CheckboxInput key={bar.id} label={`${bar.id} (${BAR_PLACE_LABELS[bar.place]})`} size="sm"
-                        value={draft.bars.includes(bar.id)} isDisabled={busy}
-                        onChange={checked => edit({bars: [...draft.bars.filter(id => id !== bar.id), ...(checked ? [bar.id] : [])]})} />
-                    ))}
-                </VStack>
-                <HStack gap={2} wrap="wrap">
-                  <Button label="Save button" size="sm" variant="primary" isDisabled={busy || !draft.actions.length} onClick={saveDraft} />
-                  {draft.previousId && draft.legacy === null && (
-                    <Button label="Test run" size="sm" variant="secondary" isDisabled={busy} onClick={() => {
-                      const saved = active.buttons.find(button => button.id === draft.previousId);
-                      if (saved) run(saved);
-                    }} />
-                  )}
-                  {draft.previousId && <Button label="Delete button" size="sm" variant="destructive" isDisabled={busy}
-                    onClick={() => deleteButton(draft.previousId!)} />}
-                  <Button label="Close editor" size="sm" variant="ghost" isDisabled={busy} onClick={() => setDraft(undefined)} />
-                </HStack>
-              </VStack>
-            </Card>
-          )}
-
-          <Card className="buttons-card">
-            <VStack gap={3}>
-              <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap">
-                <Heading level={3}>Bars</Heading>
-                {!active.bars.some(bar => bar.id === PINNED_COMPOSER_BAR) && (
-                  <Button label="Add pinned composer bar" size="sm" variant="secondary" isDisabled={busy}
-                    onClick={() => addBar(PINNED_COMPOSER_BAR, 'composer')} />
-                )}
-              </HStack>
-              {active.bars.length > 0 && (
-                <List aria-label="Profile bars" edge="flush" density="compact" hasDividers>
-                  {active.bars.map(bar => (
-                    <ListItem key={bar.id} label={bar.id}
-                      description={`${bar.buttons.length} button${bar.buttons.length === 1 ? '' : 's'}`}
-                      endContent={<HStack gap={2} vAlign="center">
-                        <Selector label={`Placement for ${bar.id}`} isLabelHidden size="sm" value={bar.place} options={placeOptions}
-                          isDisabled={busy} onChange={value => { if (isPlace(value) && value !== bar.place) moveBar(bar.id, value); }} />
-                        <Button label="Remove" size="sm" variant="ghost" isDisabled={busy} onClick={() => removeBar(bar.id)} />
-                      </HStack>} />
-                  ))}
-                </List>
+          <VStack gap={3}>
+            <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap">
+              <Heading level={3}>Bars</Heading>
+              {!active.bars.some(bar => bar.id === PINNED_COMPOSER_BAR) && (
+                <Button label="Add pinned composer bar" {...control}
+                  onClick={() => saveBar({kind: 'add', id: PINNED_COMPOSER_BAR, place: 'composer'})} />
               )}
-              <HStack gap={2} vAlign="end" wrap="wrap">
-                <TextInput label="Bar ID" placeholder="review-tools" size="sm" value={barId} isDisabled={busy}
-                  onChange={setBarId} onEnter={() => addBar(barId.trim(), barPlace)} />
-                <Selector label="Placement" size="sm" value={barPlace} options={placeOptions} isDisabled={busy}
-                  onChange={value => { if (isPlace(value)) setBarPlace(value); }} />
-                <Button label="Add bar" size="sm" variant="secondary" isDisabled={busy || !barId.trim()}
-                  onClick={() => addBar(barId.trim(), barPlace)} />
-              </HStack>
-            </VStack>
-          </Card>
+            </HStack>
+            {active.bars.length > 0 && (
+              <List aria-label="Profile bars" edge="flush" density="compact">
+                {active.bars.map(bar => (
+                  <ListItem key={bar.id} label={bar.id}
+                    description={`${bar.buttons.length} button${bar.buttons.length === 1 ? '' : 's'}`}
+                    endContent={<HStack gap={2} vAlign="center">
+                      {placement(bar.place, bar.id)}
+                      {ghostButton('Remove', () => saveBar({kind: 'remove', id: bar.id}))}
+                    </HStack>} />
+                ))}
+              </List>
+            )}
+            <HStack gap={2} vAlign="end" wrap="wrap">
+              <TextInput {...control} label="Bar ID" placeholder="review-tools" value={barId}
+                onChange={setBarId} onEnter={addCustomBar} />
+              {placement(barPlace)}
+              <Button label="Add bar" size="sm" isDisabled={busy || !barId.trim()}
+                onClick={addCustomBar} />
+            </HStack>
+          </VStack>
         </>
       )}
     </VStack>

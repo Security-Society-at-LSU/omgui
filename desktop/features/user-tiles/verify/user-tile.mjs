@@ -126,7 +126,7 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
   const contents = window.webContents;
   const authorClick = (label, options) => clickButton(contents, label, 'author', options);
   async function openAuthor(label) {
-    await clickButton(contents, 'Add tile', {pane: 'chat'});
+    await clickButton(contents, 'Arrange layout', {pane: 'chat'});
     await clickButton(contents, label, 'menu', {until: ({author, visible}) => visible(author)});
   }
   async function closeAuthor() {
@@ -179,6 +179,7 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
   };
   async function addUserTile(pane, title) {
     await clickButton(contents, 'Add tile', {pane});
+    await clickButton(contents, 'View', 'menu');
     return clickButton(contents, title, 'menu', {until: selectedUserTile, untilArgs: [pane, title]});
   }
 
@@ -189,7 +190,7 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
   await createTile('Counter', counterTitle, source => replaceStarter(
     replaceStarter(source, 'state.count += 1;', 'state.count += 3;'), 'Count: ${state.count}', 'Tally score: ${state.count}'));
   const first = await addUserTile('chat', counterTitle);
-  const second = await addUserTile('composer', counterTitle);
+  const second = await addUserTile('files', counterTitle);
   const counterDefinition = instancePattern.exec(first)?.[1];
   assert.ok(counterDefinition, 'The first counter needs a namespaced definition and a generated instance ID');
   assert.equal(instancePattern.exec(second)?.[1], counterDefinition);
@@ -263,7 +264,7 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
   await expectCount(contents, expectPage, first, 6);
   await expectCount(contents, expectPage, second, 3);
   await clickTab(contents, 'chat');
-  await clickTab(contents, 'composer');
+  await clickTab(contents, 'files');
   await selectSession(contents, orchard, station);
 
   await createTile('Read-only transcript', transcriptTitle, source => {
@@ -273,6 +274,7 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
   });
   await clickButton(contents, 'Arrange layout', {pane: 'chat'});
   await clickButton(contents, 'Split horizontally', 'menu');
+  await clickButton(contents, 'View', 'menu');
   const transcript = await clickButton(contents, transcriptTitle, 'menu', {
     until: ({name, paneFor, visible}, title) => {
       const tab = [...document.querySelectorAll('[role="tab"][data-tile^="user:"][aria-selected="true"]')]
@@ -368,19 +370,19 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
     hide: [station.prompt, station.reply, seedInterruptTurn.prompt, seedInterruptTurn.reply],
   });
 
-  await click(contents, 'the Message composer', ({composer}) => composer);
+  await click(contents, 'the Message editor in Chat', ({composer, paneFor}) => paneFor('chat')?.contains(composer) && composer);
   await typeMessage(contents, seedInterruptTurn.prompt);
-  await clickButton(contents, 'Send', {pane: 'composer'}, {until: ({userTileFor}, key, reply) =>
+  await clickButton(contents, 'Send', {pane: 'chat'}, {until: ({userTileFor}, key, reply) =>
     userTileFor(key)?.textContent.includes(reply), untilArgs: [transcript, seedInterruptTurn.reply]});
   await expectNotes(contents, expectPage, transcript, {
     show: [orchard.reply, seedInterruptTurn.prompt, seedInterruptTurn.reply], hide: [station.prompt, station.reply],
   });
-  await clickButton(contents, 'Interrupt', {pane: 'composer'}, {until: ({button, composer, hasMessage, paneFor, ready}, reply) =>
-    hasMessage(reply) && ready(composer) && !button('Interrupt', paneFor('composer') ?? null), untilArgs: [seedInterruptTurn.reply]});
+  await clickButton(contents, 'Interrupt', {pane: 'chat'}, {until: ({button, composer, hasMessage, paneFor, ready}, reply) =>
+    hasMessage(reply) && ready(composer) && !button('Interrupt', paneFor('chat') ?? null), untilArgs: [seedInterruptTurn.reply]});
 
   await selectSession(contents, station, orchard);
   await expectNotes(contents, expectPage, transcript, {show: [station.prompt, station.reply], hide: [orchard.prompt, orchard.reply]});
-  await clickButton(contents, 'New session', 'nav', {until: ({headingIs}) => headingIs('New session')});
+  await clickButton(contents, 'New session', 'nav', {until: ({composer, ready, main}) => ready(composer) && !main.querySelector('.chat-header')});
   await expectNotes(contents, expectPage, transcript, {empty: true});
   await selectSession(contents, orchard, station);
   await expectNotes(contents, expectPage, transcript, {show: [orchard.reply], hide: [station.prompt, station.reply]});
@@ -402,8 +404,8 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
     'The saved local checklist should have no session permission controls');
   await closeAuthor();
 
-  const pane = await expectPage(contents, 'the composer pane ID', ({paneFor}) => paneFor('composer')?.dataset.pane);
-  const instance = await addUserTile('composer', checklistTitle);
+  const pane = await expectPage(contents, 'the Files pane ID', ({paneFor}) => paneFor('files')?.dataset.pane);
+  const instance = await addUserTile('files', checklistTitle);
   const checklist = {instance, pane};
   const checklistDefinition = instancePattern.exec(instance)?.[1];
   assert.ok(checklistDefinition && checklistDefinition !== counterDefinition && checklistDefinition !== transcriptDefinition,
@@ -438,10 +440,10 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
   await clickButton(contents, 'Add', {userTile: instance}, checklistState(checklist, [...afterEnter, [pointerItem, 'normal']]));
   await clickButton(contents, pointerItem, {userTile: instance}, checklistState(checklist, completedChecklist));
 
-  await clickTab(contents, 'composer', {
+  await clickTab(contents, 'files', {
     until: ({paneFor, userTileFor, visible}, {instance, pane}) => {
-      const composerPane = paneFor('composer');
-      return composerPane?.dataset.pane === pane && composerPane.dataset.activeTile === 'composer' && !visible(userTileFor(instance));
+      const filesPane = paneFor('files');
+      return filesPane?.dataset.pane === pane && filesPane.dataset.activeTile === 'files' && !visible(userTileFor(instance));
     }, untilArgs: [checklist]});
   await clickTab(contents, instance, checklistState(checklist, completedChecklist));
   assert.equal(consent.prompts.length, promptsBeforeChecklist, 'Authoring and using a local checklist must not prompt for access');

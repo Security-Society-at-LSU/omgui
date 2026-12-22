@@ -141,7 +141,7 @@ export interface ProfilesApi {
   profilesCreate(input: CreateProfileInput): Promise<ProfileCreateResult>;
   profilesRename(slug: string, name: string): Promise<ProfilesSnapshot>;
   profilesDelete(slug: string): Promise<ProfilesSnapshot>;
-  profilesSaveLayout(layout: ProfileLayout): Promise<ProfilesSnapshot>;
+  profilesSaveLayout(slug: string, layout: ProfileLayout): Promise<ProfilesSnapshot>;
   profilesExport(slug: string): Promise<ProfileExportResult | null>;
   profilesImport(): Promise<ProfileImportResult | null>;
   profilesOpenFolder(): Promise<void>;
@@ -176,7 +176,7 @@ export const PINNED_COMPOSER_BAR = 'pinned';
 export const BAR_PLACE_LABELS: Record<ProfilePlace, string> = {
   topbar: 'Topbar',
   composer: 'Composer',
-  tile: 'Tile',
+  tile: 'Workspace manager',
 };
 
 export function deriveControlId(label: string): string {
@@ -201,7 +201,7 @@ export function unassignedButtons(bars: readonly ProfileBar[], buttons: readonly
 
 export const profileGestures = {
   profiles: [
-    'profilesExport', 'profilesImport', 'profilesOpenFolder', 'profilesDelete',
+    'profilesExport', 'profilesImport', 'profilesOpenFolder', 'profilesDelete', 'profilesPrepareButton',
   ],
-  chat: ['profilesPrepareButton'], composer: ['profilesPrepareButton'], buttons: ['profilesPrepareButton'],
+  chat: ['profilesPrepareButton'],
 } as const;

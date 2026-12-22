@@ -6,13 +6,13 @@
 }
 
 .process-manager-summary {
-  padding: var(--spacing-3);
-  border: thin solid var(--color-border);
   border-radius: var(--radius-element);
   background: var(--color-background-card);
 }
 
-.process-manager-toolbar {
+.process-manager-tile > * {
+  scroll-margin-block: var(--spacing-2);
+  flex-shrink: 0;
   min-inline-size: 0;
 }
 

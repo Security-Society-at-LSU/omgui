@@ -195,7 +195,9 @@ export async function exerciseApprovalKeys(window, {
 
   const rulesFocus = () => document.activeElement.closest('dialog[open][aria-label="Configs"]') && document.activeElement;
   const inRules = () => document.activeElement.closest('dialog[open][aria-label="Configs"]') !== null;
-  await clickButton(contents, 'Rules', 'main', {until: inRules});
+  await click(contents, 'the Add menu', ({addMenu}) => addMenu);
+  await click(contents, 'Rules', ({visible}) => [...document.querySelectorAll('[role="menuitem"]')]
+    .find(row => visible(row) && row.innerText.trim() === 'Rules'), {until: inRules});
   await typeDigit('3', rulesFocus, inRules);
   await expectUnsubmitted('Typing 3 in Rules', draft);
   await press(contents, 'Escape', {in: rulesFocus, until: ({button, ready, transcript}) =>
@@ -228,7 +230,7 @@ export async function exerciseApprovalKeys(window, {
   await focusMessageAtLatest();
   await tabTo({name: 'question-submit', description: 'Send written answer', backward: true}, onButton, 'Send written answer');
   await confirm('Send written answer', ({composer, hasMessage}, value) =>
-    hasMessage('The sample question was answered.') && composer.value === value, draft);
+    hasMessage('The sample question was answered.') && composer.value === value && !document.querySelector('.composer-area .action-error'), draft);
   await expectReply(approvalQuestion.id, {answers: {bed: {answers: ['2']}}});
 
   await clearDraft();

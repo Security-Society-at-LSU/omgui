@@ -578,11 +578,11 @@ fn gradient_shader(g: &Gradient, w: f32, h: f32, ts: Transform, alpha: f32) -> O
             if shape == "circle" {
                 let (cx, cy) = (fx * w, fy * h);
                 let radius = corners.iter().map(|(x, y)| ((x * w - cx).powi(2) + (y * h - cy).powi(2)).sqrt()).fold(0.0, f32::max);
-                RadialGradient::new(Point::from_xy(cx, cy), Point::from_xy(cx, cy), radius.max(1e-3), stops, SpreadMode::Pad, unrotate)
+                RadialGradient::new(Point::from_xy(cx, cy), 0.0, Point::from_xy(cx, cy), radius.max(1e-3), stops, SpreadMode::Pad, unrotate)
             } else {
                 let radius = corners.iter().map(|(x, y)| ((x - fx).powi(2) + (y - fy).powi(2)).sqrt()).fold(0.0, f32::max);
                 let shader_ts = Transform::from_scale(w.max(1e-3), h.max(1e-3));
-                RadialGradient::new(Point::from_xy(fx, fy), Point::from_xy(fx, fy), radius.max(1e-3), stops, SpreadMode::Pad, unrotate.pre_concat(shader_ts))
+                RadialGradient::new(Point::from_xy(fx, fy), 0.0, Point::from_xy(fx, fy), radius.max(1e-3), stops, SpreadMode::Pad, unrotate.pre_concat(shader_ts))
             }
         }
     }
@@ -663,6 +663,7 @@ type ImageKey = (usize, usize, u64, u32, u32);
 static IMAGES: LazyLock<Mutex<HashMap<ImageKey, Option<Arc<Pixmap>>>>> = LazyLock::new(Mutex::default);
 type Fingerprint = (usize, usize, u64);
 static SVGS: LazyLock<Mutex<HashMap<Fingerprint, Option<Arc<usvg::Tree>>>>> = LazyLock::new(Mutex::default);
+static SVG_FONTS: LazyLock<usvg::FontdbResolver> = LazyLock::new(|| usvg::FontdbResolver::new(text_layout::font_db));
 const CACHE_ENTRIES: usize = 96;
 
 fn fingerprint(data: &[u8]) -> Fingerprint {
@@ -738,8 +739,8 @@ fn svg_tree(data: &[u8]) -> Option<Arc<usvg::Tree>> {
     if let Some(hit) = SVGS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return hit.clone();
     }
-    let options = usvg::Options { fontdb: text_layout::font_db(), ..usvg::Options::default() };
-    let tree = usvg::Tree::from_data(data, &options).ok().map(Arc::new);
+    let resolvers = usvg::Resolvers { font: &*SVG_FONTS, ..usvg::Resolvers::default() };
+    let tree = usvg::Tree::from_data(data, &usvg::Options::default(), &resolvers).ok().map(Arc::new);
     let mut cache = SVGS.lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() >= CACHE_ENTRIES {
         cache.clear();

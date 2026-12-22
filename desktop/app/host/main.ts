@@ -10,18 +10,18 @@ import {registerDiff, type DiffProjectFs} from '../../features/diff/host/wiring'
 import {registerTerminal, registerBrowserTerminals} from '../../features/terminal/host/wiring';
 import {workspaceBranch, projectRoot, registerProjects, type ProjectsNative} from '../../features/projects/host/wiring';
 import {allowsDetachedGesture} from '../composition/detachedGestures';
-import {createDetachedGestureGate} from '../../features/tiling/host/wiring';
+import {createDetachedGestureGate, loadLayout, saveLayout} from '../../features/tiling/host/wiring';
 import {applyAppIdentity, handoffArguments, stableLauncher, windowAppDetails} from './appIdentity';
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, protocol, screen, session, shell, Tray, utilityProcess, type IpcMainInvokeEvent } from "electron";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { constants, existsSync } from "node:fs";
-import { mkdir, open, rename, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, open, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {allowRendererRequest, createRendererContentRegistry} from './rendererRequests';
-import type {Tile, LayoutState} from '../../features/tiling/shared/api';
+import type {Tile} from '../../features/tiling/shared/api';
 import {DETACHED_DOCUMENT_URL, isDetachedDocumentResourceType} from '../../features/tiling/shared/wiring';
 import type {DeliveryOutcome, HarnessChoice, SendOutcome} from '../shared/api';
 import type {MermaidPreview} from '../../features/mermaid/shared/api';
@@ -103,49 +103,6 @@ interface NativeBinding extends ExtensionSettingsNative, UserTilesNative, WebNat
   initWorkload(): string | null;
   shutdownWorkload(): void;
   shutdown?(dataDir: string): Promise<void>;
-}
-
-async function loadLayout(path: string): Promise<LayoutState | null> {
-  try {
-    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
-    try {
-      const stat = await file.stat();
-      if (!stat.isFile() || stat.size === 0 || stat.size > MAX_LAYOUT_BYTES) return null;
-      const bytes = Buffer.allocUnsafe(stat.size + 1);
-      let length = 0;
-      while (length < bytes.length) {
-        const { bytesRead } = await file.read(bytes, length, bytes.length - length);
-        if (!bytesRead) break;
-        length += bytesRead;
-      }
-      return length === bytes.length ? null : parseStoredLayout(bytes.subarray(0, length));
-    } finally {
-      await file.close();
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      console.warn("Unable to read the Electron layout:", error);
-    }
-    return null;
-  }
-}
-
-async function saveLayout(dataDir: string, path: string, layout: LayoutState): Promise<void> {
-  await mkdir(dataDir, { recursive: true, mode: 0o700 });
-  const temp = `${path}.${randomUUID()}.tmp`;
-  const file = await open(temp, "wx", 0o600);
-  try {
-    try {
-      await file.writeFile(JSON.stringify(layout));
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    await rename(temp, path);
-  } catch (error) {
-    await rm(temp, { force: true });
-    throw error;
-  }
 }
 
 const STARTUP_DIAGNOSTIC_TIMEOUT_MS = 1500;
@@ -794,12 +751,17 @@ async function start(): Promise<void> {
     return write;
   });
   handle(requests.quitApp, async () => app.quit());
-  handle(requests.loadLayout, async () => {
-    await saved;
-    return loadLayout(layoutPath);
+  let layoutHeld = false;
+  handle(requests.loadLayout, () => {
+    const load = saved.then(() => loadLayout({dataDir, path: layoutPath, maxBytes: MAX_LAYOUT_BYTES, parse: parseStoredLayout}));
+    saved = load.then(loaded => { if (loaded.recovery && !loaded.recovery.backup) layoutHeld = true; }, () => {});
+    return load;
   });
   handle(requests.saveLayout, (_window, layout) => {
-    const write = saved.then(() => saveLayout(dataDir, layoutPath, layout));
+    const write = saved.then(() => {
+      if (layoutHeld) throw new Error("The saved layout could not be backed up, so it is kept unchanged.");
+      return saveLayout(dataDir, layoutPath, layout);
+    });
     saved = write.catch(() => {});
     return write;
   });

@@ -40,7 +40,7 @@ export interface RemoteSessionRow {
   canDrive: boolean; canFork: boolean; online: boolean;
 }
 export interface SharedFolderRow { peer: string; peerName: string; path: string; canWrite: boolean; online: boolean }
-export interface GrantRow {
+interface GrantRow {
   id: string; peer: string; peerName: string; direction: 'given' | 'received'; summary: string; reshare: boolean; ended: boolean;
 }
 export interface ResourceRow {
@@ -122,4 +122,4 @@ const peerActions = [
   'peersCopyTailscaleLogin', 'peersSaveFolderFile', 'peersSendRemotePrompt', 'peersAnswerRemoteDecision',
 ] as const;
 
-export const peerGestures = {peers: peerActions, 'screen.peers': peerActions} as const;
+export const peerGestures = {peers: peerActions} as const;

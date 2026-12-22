@@ -1000,7 +1000,7 @@ async fn execute_native(program: &Path, args: &[String], cwd: &Path, timeout: Du
     let (mut stdout, mut stderr) = take_output(&mut child);
     let collected = tokio::time::timeout(timeout, async {
         let (stdout, stderr) = tokio::join!(drain(stdout.take()), drain(stderr.take()));
-        (stdout, stderr, child.wait().await)
+        (stdout, stderr, crate::platform::wait_child(&mut child).await)
     })
     .await;
     match collected {

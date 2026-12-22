@@ -65,7 +65,7 @@ func (b *tsnetBackend) Watch(ctx context.Context, update func(Status, []Peer)) e
 		return err
 	}
 	b.client.Store(lc)
-	watch, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState|ipn.NotifyInitialNetMap|ipn.NotifyNoPrivateKeys)
+	watch, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState|ipn.NotifyInitialStatus|ipn.NotifyPeerChanges)
 	if err != nil {
 		return err
 	}
@@ -81,7 +81,8 @@ func (b *tsnetBackend) Watch(ctx context.Context, update func(Status, []Peer)) e
 		if event.ErrMessage != nil {
 			return errors.New(*event.ErrMessage)
 		}
-		if event.State == nil && event.NetMap == nil && event.BrowseToURL == nil {
+		if event.State == nil && event.InitialStatus == nil && event.SelfChange == nil &&
+			len(event.PeersChanged) == 0 && len(event.PeersRemoved) == 0 && event.BrowseToURL == nil {
 			continue
 		}
 		current, err := lc.Status(ctx)

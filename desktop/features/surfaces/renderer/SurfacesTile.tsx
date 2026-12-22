@@ -1,15 +1,15 @@
 import {client} from './client';
+import {drawPicture} from './drawPicture';
+import {errorMessage} from '../../../app/shared/errorMessage';
+import {observeResizeAfterLayout} from '../../../ui/sharedResizeObserver';
 import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {Banner} from '@astryxdesign/core/Banner';
-import {Button} from '@astryxdesign/core/Button';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {List, ListItem} from '@astryxdesign/core/List';
-import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
-import {Tab, TabList} from '@astryxdesign/core/TabList';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
+import {
+  Banner, Button, HStack, Heading, Icon, List, ListItem, SegmentedControl, SegmentedControlItem, Text, TextInput,
+  VStack,
+} from '@astryxdesign/core';
+import {TileTabs} from '../../../ui/TileTabs';
 import {SURFACE_FRAME_WAIT_MS, SURFACES_WAIT_MS} from '../shared/surfaces';
-import type {SurfaceDocument, SurfaceEntry, SurfaceOffer, SurfacePage, SurfacesApi, SurfacesSnapshot} from '../shared/api';
+import type {SurfaceDocument, SurfaceEntry, SurfaceFrame, SurfacePage, SurfacesApi, SurfacesSnapshot} from '../shared/api';
 import {
   activeSurface, browserNote, captureNote, followSurfaces, InputQueue, kindLabel, LAUNCHER, linkAt, modifiers,
   mouseButton, nextZoom, placement, tabLabel, toSurface, wheelDelta, ZOOM,
@@ -18,28 +18,7 @@ import {useCompact} from '../../../ui/responsive';
 import {bindTileZoom, stepTileScale} from '../../../ui/tileZoom';
 import './surfaces.css';
 
-const RETRY_MS = 2_000;
 const RERENDER_MS = 150;
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error && error.message ? error.message : String(error);
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise(resolve => window.setTimeout(resolve, ms));
-}
-
-async function drawPicture(canvas: HTMLCanvasElement, bytes: Uint8Array, mime: string): Promise<void> {
-  const blob = new Blob([new Uint8Array(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength)], {type: mime});
-  const bitmap = await createImageBitmap(blob);
-  try {
-    if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
-    if (canvas.height !== bitmap.height) canvas.height = bitmap.height;
-    canvas.getContext('2d')?.drawImage(bitmap, 0, 0);
-  } finally {
-    bitmap.close();
-  }
-}
 
 interface SurfacesTileProps {
   sessionId: string | null;
@@ -47,14 +26,15 @@ interface SurfacesTileProps {
   isDetached: boolean;
   api?: SurfacesApi;
   request?: {uri: string};
-  onActive?: (uri: string | null) => void;
+  instance?: string;
+  onActive?: (instance: string, uri: string | null) => void;
 }
 
 export function SurfacesTile(props: SurfacesTileProps) {
   return <SurfacesPane key={props.sessionId ?? ''} {...props} />;
 }
 
-function SurfacesPane({sessionId, isVisible, isDetached, api, request, onActive}: SurfacesTileProps) {
+function SurfacesPane({sessionId, isVisible, isDetached, api, request, instance, onActive}: SurfacesTileProps) {
   const backend = api ?? client();
   const compactOverlay = useCompact() && !isDetached;
   const root = useRef<HTMLElement>(null);
@@ -69,30 +49,28 @@ function SurfacesPane({sessionId, isVisible, isDetached, api, request, onActive}
   const selecting = request && handled !== request;
   useEffect(() => {
     if (!isVisible) return;
-    let disposed = false;
-    let pendingRequest = request && request !== handled ? request : undefined;
-    void followSurfaces(
+    let pendingRequest = selecting ? request : undefined;
+    return followSurfaces<SurfacesSnapshot, string>(
       revision => backend.surfacesSnapshot(sessionId, revision, revision === null ? 0 : SURFACES_WAIT_MS),
       next => {
+        setLoadError(null);
+        if (!next) return;
         setSnapshot(next);
         if (pendingRequest) {
-          const request = pendingRequest;
-          pendingRequest = undefined;
-          const found = next.open.some(entry => entry.uri === request.uri);
-          setChoice(found ? request.uri : LAUNCHER);
+          const {uri} = pendingRequest;
+          const found = next.open.some(entry => entry.uri === uri);
+          setChoice(found ? uri : LAUNCHER);
           setActionError(found ? null : 'That surface is no longer open.');
-          setHandled(request);
+          setHandled(pendingRequest);
+          pendingRequest = undefined;
         }
+        return next.revision;
       },
-      () => setLoadError(null),
       error => setLoadError(errorMessage(error)),
-      () => delay(RETRY_MS),
-      () => !disposed,
     );
-    return () => { disposed = true; };
   }, [backend, isVisible, isDetached, sessionId, refresh, request]);
 
-  const open = useMemo(() => snapshot?.open ?? [], [snapshot]);
+  const open = snapshot?.open ?? [];
   const active = selecting ? null : activeSurface(open, choice);
   const documentMode = active?.mode === 'document';
   useLayoutEffect(() => {
@@ -102,10 +80,10 @@ function SurfacesPane({sessionId, isVisible, isDetached, api, request, onActive}
     }
   }, [documentMode, isVisible]);
   useEffect(() => {
-    if (!isVisible || !onActive) return;
-    onActive(active?.uri ?? null);
-    return () => onActive(null);
-  }, [active?.uri, isVisible, onActive]);
+    if (!isVisible || !instance || !onActive) return;
+    onActive(instance, active?.uri ?? null);
+    return () => onActive(instance, null);
+  }, [active?.uri, instance, isVisible, onActive]);
 
   const run = useCallback(async (label: string, action: () => Promise<SurfaceEntry | null | void>) => {
     setPending(label);
@@ -122,33 +100,26 @@ function SurfacesPane({sessionId, isVisible, isDetached, api, request, onActive}
     }
   }, []);
 
-  const close = useCallback((entry: SurfaceEntry) => {
-    void run('Closing', async () => {
-      await backend.surfacesClose(sessionId, entry.uri);
-      setChoice(null);
-    });
-  }, [backend, run, sessionId]);
-
+  const closeLabel = active ? `Close ${tabLabel(active.name)}` : '';
+  const Surface = active?.mode === 'pixel' ? PixelSurface : DocumentSurface;
   return (
     <VStack as="section" ref={root} className="surfaces-tile" aria-label="Surfaces" width="100%" height="100%" minHeight={0}
       tabIndex={-1} data-document={documentMode || undefined}>
-      <HStack className="surfaces-strip" gap={2} align="center" paddingInline={2} paddingBlock={1}>
-        <TabList aria-label="Open surfaces" size="sm" overflow="scroll" value={active?.uri ?? LAUNCHER}
-          onChange={value => setChoice(value)}>
-          {open.map(entry => (
-            <Tab key={entry.uri} value={entry.uri} label={tabLabel(entry.name)} />
-          ))}
-          <Tab value={LAUNCHER} label="Open…" />
-        </TabList>
-        {active && <Button label={`Close ${tabLabel(active.name)}`} size="sm" variant="ghost" onClick={() => close(active)} />}
-      </HStack>
+      {open.length > 0 && <HStack className="surfaces-strip" gap={2} align="center" paddingInline={2} paddingBlock={1}>
+        <TileTabs label="Open surfaces" scroll value={active?.uri ?? LAUNCHER} onChange={setChoice}
+          options={[...open.map(entry => ({value: entry.uri, label: tabLabel(entry.name)})), {value: LAUNCHER, label: 'Open…'}]} />
+        {active && <Button label={closeLabel} size="sm" variant="ghost" isIconOnly
+          icon={<Icon icon="close" size="sm" />} tooltip={closeLabel}
+          onClick={() => void run('Closing', async () => {
+            await backend.surfacesClose(sessionId, active.uri);
+            setChoice(null);
+          })} />}
+      </HStack>}
       {loadError && <Banner status="error" container="section" role="alert" collapsible={false}
         title="Could not read the surfaces" description={loadError} />}
       {selecting ? <Text role="status">Opening surface…</Text> : active
-        ? (active.mode === 'pixel'
-          ? <PixelSurface key={active.uri} api={backend} sessionId={sessionId} entry={active} isVisible={isVisible}
-              skipResize={compactOverlay} />
-          : <DocumentSurface key={active.uri} api={backend} sessionId={sessionId} entry={active} isVisible={isVisible} />)
+        ? <Surface key={active.uri} api={backend} sessionId={sessionId} entry={active} isVisible={isVisible}
+            skipResize={compactOverlay} />
         : <Launcher api={backend} sessionId={sessionId} snapshot={snapshot} pending={pending} error={actionError} run={run} />}
     </VStack>
   );
@@ -162,16 +133,15 @@ function Launcher({api, sessionId, snapshot, pending, error, run}: {
   error: string | null;
   run: (label: string, action: () => Promise<SurfaceEntry | null | void>) => Promise<void>;
 }) {
+  const [source, setSource] = useState('browser');
   const [url, setUrl] = useState('');
   const [address, setAddress] = useState('');
   const [password, setPassword] = useState('');
   if (!snapshot) {
     return <Text as="p" role="status" color="secondary">Starting surfaces…</Text>;
   }
-  const browser = browserNote(snapshot);
-  const capture = captureNote(snapshot);
-  const vms = snapshot.available.filter(offer => offer.server === 'vm');
-  const declared = snapshot.available.filter(offer => offer.server !== 'vm');
+  const offers = snapshot.available.filter(offer =>
+    source === 'vnc' ? offer.server === 'vm' : offer.server !== 'vm');
   const busy = pending !== null;
   const openUrl = () => {
     const page = url.trim();
@@ -180,101 +150,96 @@ function Launcher({api, sessionId, snapshot, pending, error, run}: {
   const connect = () => {
     const target = address.trim();
     if (!target || busy) return;
-    const secret = password;
     setPassword('');
-    void run(`Connecting to ${target}`, () => api.surfacesConnect(sessionId, target, secret));
+    void run(`Connecting to ${target}`, () => api.surfacesConnect(sessionId, target, password));
   };
-  const openOffer = (offer: SurfaceOffer) => {
-    if (!busy) void run(`Opening ${offer.name}`, () => api.surfacesOpenAvailable(sessionId, offer.uri));
-  };
+  const offerList = () => offers.length > 0 && (
+    <List edge="flush" hasDividers>
+      {offers.map(offer => (
+        <ListItem key={offer.uri} label={offer.name} isDisabled={busy}
+          description={`${offer.server} · ${offer.width > 0 ? `${offer.width}×${offer.height}` : offer.mode}`}
+          onClick={() => {
+            if (!busy) void run(`Opening ${offer.name}`, () => api.surfacesOpenAvailable(sessionId, offer.uri));
+          }} />
+      ))}
+    </List>
+  );
 
   return (
-    <VStack className="surfaces-body" gap={4} padding={3} minHeight={0} isScrollable>
+    <VStack className="surfaces-body surfaces-launcher" gap={2} padding={2} minHeight={0} isScrollable>
+      <TileTabs label="Surface source" value={source} onChange={setSource} options={[
+        {value: 'browser', label: 'Browser'}, ...(client().host === 'desktop' ? [{value: 'file', label: 'File'}] : []),
+        {value: 'vnc', label: 'VNC'}, {value: 'mcp', label: 'MCP'},
+      ]} />
       {error && <Banner status="error" container="section" role="alert" collapsible={false} title="The surface didn’t open" description={error} />}
       {pending && <Text as="p" role="status" color="secondary">{pending}…</Text>}
 
-      <VStack as="section" aria-label="Browser" gap={2}>
-        <Heading level={3}>Browser</Heading>
+      {source === 'browser' && <VStack as="section" aria-label="Browser" gap={2}>
         <HStack gap={2} align="end" wrap="wrap">
-          <TextInput label="Page address" isLabelHidden placeholder="Search or enter a URL" type="url" size="sm" width="100%"
+          <TextInput label="Page address" isLabelHidden placeholder="Search or enter a URL" controlClassName="surfaces-input" type="url" size="sm" width="100%"
             value={url} onChange={setUrl} onEnter={openUrl} isDisabled={!snapshot.browser}
             containerClassName="surfaces-field" />
           <Button label="Open" size="sm" variant="primary" isDisabled={!snapshot.browser || !url.trim() || busy} onClick={openUrl} />
         </HStack>
-        <Text type="supporting" className={browser.warning ? 'surfaces-warning' : undefined} color={browser.warning ? undefined : 'secondary'}>
-          {browser.text}
-        </Text>
         <SegmentedControl label="Capture" size="sm" value={snapshot.capture} onChange={value => {
           if ((value === 'screencast' || value === 'virtualDisplay') && value !== snapshot.capture) {
             void run('Changing the browser capture', () => api.surfacesSetCapture(value));
           }
         }}>
-          <SegmentedControlItem value="screencast" label="Headless screencast" />
-          <SegmentedControlItem value="virtualDisplay" label="Headed on a virtual display"
+          <SegmentedControlItem value="screencast" label="Headless" />
+          <SegmentedControlItem value="virtualDisplay" label="Virtual display"
             isDisabled={snapshot.virtualDisplayUnavailable !== null} />
         </SegmentedControl>
-        {capture && <Text type="supporting" className={capture.warning ? 'surfaces-warning' : undefined}
-          color={capture.warning ? undefined : 'secondary'}>{capture.text}</Text>}
-      </VStack>
+        {[browserNote(snapshot), captureNote(snapshot)].map(note => note &&
+          <Text key={note.text} type="supporting" className={note.warning ? 'surfaces-warning' : undefined}
+            color={note.warning ? undefined : 'secondary'}>{note.text}</Text>)}
+      </VStack>}
 
-      {client().host === 'desktop' && <VStack as="section" aria-label="Document" gap={2}>
+      {source === 'file' && <VStack as="section" aria-label="Document" gap={2}>
         <Heading level={3}>Document</Heading>
         <HStack gap={2} align="center" wrap="wrap">
-          <Button label="Open a file…" size="sm" variant="secondary" isDisabled={busy}
+          <Button label="Open a file…" size="sm" isDisabled={busy}
             onClick={() => void run('Opening the file', () => api.surfacesOpenFile(sessionId))} />
         </HStack>
-        <Text type="supporting" color="secondary">
+        <Text type="supporting">
           PDF, XLSX, DOCX, PPTX, PNG, JPEG, GIF, WebP and BMP. Pages render here, so scrolling and zoom stay local.
           HTML files open in the browser. A file that changes on disk reloads.
         </Text>
       </VStack>}
 
-      <VStack as="section" aria-label="VM or desktop (VNC)" gap={2}>
+      {source === 'vnc' && <VStack as="section" aria-label="VM or desktop (VNC)" gap={2}>
         <Heading level={3}>VM or desktop (VNC)</Heading>
-        <TextInput label="VNC server" isLabelHidden placeholder="host:port, e.g. localhost:5900" size="sm" width="100%"
+        <TextInput label="VNC server" isLabelHidden placeholder="Host:port, e.g. localhost:5900" controlClassName="surfaces-input" size="sm" width="100%"
           value={address} onChange={setAddress} onEnter={connect} autoComplete="off" />
         <HStack gap={2} align="end" wrap="wrap">
-          <TextInput label="VNC password" isLabelHidden placeholder="Password (if the server asks)" type="password" size="sm"
+          <TextInput label="VNC password" isLabelHidden placeholder="Password (optional)" controlClassName="surfaces-input" type="password" size="sm"
             value={password} onChange={setPassword} onEnter={connect} autoComplete="off" containerClassName="surfaces-field" />
           <Button label="Connect" size="sm" variant="primary" isDisabled={!address.trim() || busy} onClick={connect} />
         </HStack>
-        {vms.length > 0 && <OfferList offers={vms} busy={busy} onOpen={openOffer} />}
-      </VStack>
+        {offerList()}
+      </VStack>}
 
-      <VStack as="section" aria-label="From MCP servers" gap={2}>
+      {source === 'mcp' && <VStack as="section" aria-label="From MCP servers" gap={2}>
         <Heading level={3}>From MCP servers</Heading>
-        {declared.length > 0
-          ? <OfferList offers={declared} busy={busy} onOpen={openOffer} />
-          : <Text type="supporting" color="secondary">No MCP server declares a surface.</Text>}
-      </VStack>
+        {offerList()}
+        {!offers.length && <Text type="supporting">No MCP server declares a surface.</Text>}
+      </VStack>}
     </VStack>
   );
 }
 
-function OfferList({offers, busy, onOpen}: {offers: SurfaceOffer[]; busy: boolean; onOpen: (offer: SurfaceOffer) => void}) {
-  return (
-    <List edge="flush" hasDividers>
-      {offers.map(offer => (
-        <ListItem key={offer.uri} label={offer.name} isDisabled={busy}
-          description={`${offer.server} · ${offer.width > 0 ? `${offer.width}×${offer.height}` : offer.mode}`}
-          onClick={() => onOpen(offer)} />
-      ))}
-    </List>
-  );
-}
-
-function PixelSurface({api, sessionId, entry, isVisible, skipResize}: {
+type SurfaceProps = {
   api: SurfacesApi;
   sessionId: string | null;
   entry: SurfaceEntry;
   isVisible: boolean;
   skipResize: boolean;
-}) {
+};
+
+function PixelSurface({api, sessionId, entry, isVisible, skipResize}: SurfaceProps) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [size, setSize] = useState<{width: number; height: number} | null>(null);
-  const sizeRef = useRef(size);
-  sizeRef.current = size;
   const uri = entry.uri;
 
   const queue = useMemo(() => new InputQueue(
@@ -286,31 +251,23 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: {
 
   useEffect(() => {
     if (!isVisible) return;
-    let disposed = false;
-    void (async () => {
-      let generation: number | null = null;
-      while (!disposed) {
-        try {
-          const frame = await api.surfacesFrame(sessionId, uri, generation, SURFACE_FRAME_WAIT_MS);
-          if (disposed) return;
-          if (!frame) continue;
-          generation = frame.generation;
-          setProblem(frame.problem);
-          if (frame.data && canvas.current) {
-            await drawPicture(canvas.current, frame.data, frame.mime);
-            setSize(current => current?.width === frame.width && current.height === frame.height
-              ? current : {width: frame.width, height: frame.height});
-          }
-        } catch (error) {
-          if (disposed) return;
-          setProblem(errorMessage(error));
-          generation = null;
-          await delay(RETRY_MS);
+    const stop = followSurfaces<SurfaceFrame, number>(
+      generation => api.surfacesFrame(sessionId, uri, generation, SURFACE_FRAME_WAIT_MS),
+      async (frame, signal) => {
+        if (!frame) return;
+        const {data, mime, width, height} = frame;
+        setProblem(frame.problem);
+        if (data && canvas.current) {
+          const drawn = await drawPicture(canvas.current, data, mime, {signal});
+          if (!drawn || signal.aborted) return frame.generation;
+          setSize(current => current?.width === width && current.height === height ? current : {width, height});
         }
-      }
-    })();
+        return frame.generation;
+      },
+      error => setProblem(errorMessage(error)),
+    );
     return () => {
-      disposed = true;
+      stop();
       void api.surfacesRelease(sessionId, uri).catch(() => {});
     };
   }, [api, isVisible, sessionId, uri]);
@@ -321,7 +278,7 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: {
     if (!element || !view || !isVisible || skipResize) return;
     let timer: number | undefined;
     let last = '';
-    const observer = new view.ResizeObserver(() => {
+    const stop = observeResizeAfterLayout(element, () => {
       view.clearTimeout(timer);
       timer = view.setTimeout(() => {
         const width = Math.round(element.clientWidth);
@@ -331,23 +288,21 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: {
         queue.push({kind: 'resize', width: Math.min(width, 8_192), height: Math.min(height, 8_192)});
       }, RERENDER_MS);
     });
-    observer.observe(element);
     return () => {
-      observer.disconnect();
+      stop?.();
       view.clearTimeout(timer);
     };
   }, [isVisible, queue, skipResize]);
 
   const surfacePoint = useCallback((event: {clientX: number; clientY: number}, clamp: boolean) => {
     const element = canvas.current;
-    const picture = sizeRef.current;
-    if (!element || !picture) return null;
+    if (!element || !size) return null;
     const box = element.getBoundingClientRect();
-    const place = placement({width: box.width, height: box.height}, picture);
+    const place = placement(box, size);
     if (!place) return null;
-    const point = toSurface({x: event.clientX - box.left, y: event.clientY - box.top}, place, picture, clamp);
+    const point = toSurface({x: event.clientX - box.left, y: event.clientY - box.top}, place, size, clamp);
     return point && {point, place};
-  }, []);
+  }, [size]);
 
   useEffect(() => {
     const element = canvas.current;
@@ -357,28 +312,27 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: {
       if (!at) return;
       event.preventDefault();
       const {dx, dy} = wheelDelta(event, at.place.scale, element.clientHeight);
-      queue.push({kind: 'scroll', x: at.point.x, y: at.point.y, dx, dy, modifiers: modifiers(event)});
+      queue.push({kind: 'scroll', ...at.point, dx, dy, modifiers: modifiers(event)});
     };
     element.addEventListener('wheel', wheel, {passive: false});
     return () => element.removeEventListener('wheel', wheel);
   }, [queue, surfacePoint]);
 
   const onPointer = (event: React.PointerEvent<HTMLCanvasElement>, pressed: boolean | null) => {
-    const button = mouseButton(event.button);
+    const at = surfacePoint(event, pressed === null ? queue.dragging : !pressed);
+    if (!at) return;
     if (pressed === null) {
-      const at = surfacePoint(event, queue.dragging);
-      if (at) queue.push({kind: 'mouseMove', x: at.point.x, y: at.point.y});
+      queue.push({kind: 'mouseMove', ...at.point});
       return;
     }
+    const button = mouseButton(event.button);
     if (!button) return;
-    const at = surfacePoint(event, !pressed);
-    if (!at) return;
     event.preventDefault();
     if (pressed) {
       event.currentTarget.focus();
       event.currentTarget.setPointerCapture(event.pointerId);
     }
-    queue.push({kind: 'mouseButton', x: at.point.x, y: at.point.y, button, pressed, modifiers: modifiers(event)});
+    queue.push({kind: 'mouseButton', ...at.point, button, pressed, modifiers: modifiers(event)});
   };
 
   const onKey = (event: React.KeyboardEvent<HTMLCanvasElement>, pressed: boolean) => {
@@ -400,7 +354,7 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: {
         onKeyDown={event => onKey(event, true)}
         onKeyUp={event => onKey(event, false)}
         onBlur={() => queue.releaseHeld()} />
-      <Text type="supporting" color="secondary" hasTabularNumbers>
+      <Text type="supporting" hasTabularNumbers>
         {kindLabel(entry.server, entry.mode)}{size ? ` · ${size.width}×${size.height}` : ' · Waiting for the first frame…'}
         {entry.shared ? ' · Shared with every session' : ''}
       </Text>
@@ -408,12 +362,7 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: {
   );
 }
 
-function DocumentSurface({api, sessionId, entry, isVisible}: {
-  api: SurfacesApi;
-  sessionId: string | null;
-  entry: SurfaceEntry;
-  isVisible: boolean;
-}) {
+function DocumentSurface({api, sessionId, entry, isVisible}: SurfaceProps) {
   const [doc, setDoc] = useState<SurfaceDocument | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [manualZoom, setZoom] = useState<number>();
@@ -434,11 +383,7 @@ function DocumentSurface({api, sessionId, entry, isVisible}: {
   }, [adjustZoom, isVisible]);
   useEffect(() => {
     const node = viewport.current;
-    const view = node?.ownerDocument.defaultView;
-    if (!node || !view) return;
-    const observer = new view.ResizeObserver(() => setSpace(node.clientWidth));
-    observer.observe(node);
-    return () => observer.disconnect();
+    if (node) return observeResizeAfterLayout(node, () => setSpace(node.clientWidth)) ?? undefined;
   }, []);
   const pages = useRef(new Map<number, HTMLCanvasElement>());
 
@@ -457,13 +402,13 @@ function DocumentSurface({api, sessionId, entry, isVisible}: {
 
   return (
     <VStack className="surfaces-body" gap={2} padding={2} minHeight={0}>
-      <HStack gap={2} align="center" wrap="wrap">
-        <Button label="Zoom out" size="sm" variant="ghost" isDisabled={zoom <= ZOOM.min} onClick={() => adjustZoom(false)} />
+      <HStack className="surfaces-zoom" gap={1} align="center">
+        <Button label="Zoom out" tooltip="Zoom out" size="sm" variant="ghost" isDisabled={zoom <= ZOOM.min} onClick={() => adjustZoom(false)}>−</Button>
         <Text type="supporting" hasTabularNumbers>{Math.round(zoom * 100)}%</Text>
-        <Button label="Zoom in" size="sm" variant="ghost" isDisabled={zoom >= ZOOM.max} onClick={() => adjustZoom(true)} />
+        <Button label="Zoom in" tooltip="Zoom in" size="sm" variant="ghost" isDisabled={zoom >= ZOOM.max} onClick={() => adjustZoom(true)}>+</Button>
         <Button label="Actual size" size="sm" variant="ghost" isDisabled={zoom === 1} onClick={() => setZoom(1)} />
         {width > space && <Button label="Fit width" size="sm" variant="ghost" isDisabled={manualZoom === undefined} onClick={() => setZoom(undefined)} />}
-        {doc && <Text type="supporting" color="secondary">
+        {doc && <Text type="supporting">
           {doc.format.toUpperCase()} · {doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}
         </Text>}
       </HStack>
@@ -511,15 +456,15 @@ function DocumentPage({api, sessionId, uri, version, index, page, zoom, name, re
     const element = canvas.current;
     const view = element?.ownerDocument.defaultView;
     if (!shown || !element || !view) return;
-    let disposed = false;
+    const controller = new AbortController();
     const scale = Math.min(8, Math.max(0.05, zoom * view.devicePixelRatio));
     const timer = view.setTimeout(() => {
       api.surfacesPage(sessionId, uri, version, index, scale)
-        .then(png => disposed ? undefined : drawPicture(element, png, 'image/png'))
-        .catch(error => { if (!disposed) onError(errorMessage(error)); });
+        .then(png => controller.signal.aborted ? undefined : drawPicture(element, png, 'image/png', {signal: controller.signal}))
+        .catch(error => { if (!controller.signal.aborted) onError(errorMessage(error)); });
     }, RERENDER_MS);
     return () => {
-      disposed = true;
+      controller.abort();
       view.clearTimeout(timer);
     };
   }, [api, index, onError, sessionId, shown, uri, version, zoom]);
