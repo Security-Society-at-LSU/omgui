@@ -4,6 +4,7 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 bundle="$1"
 manifest="$2"
 
+minimum="$(node -p 'require(process.argv[1]).minimumSystemVersion' "$root/crates/omgui-updater/src/darwin-layout.json")"
 read -r short build < <(node "$root/desktop/build/macos-version.mjs" "$(node -p 'require(process.argv[1]).version' "$manifest")")
 
 iconset="$(mktemp -d)/omgui.iconset"
@@ -25,7 +26,7 @@ iconutil -c icns "$iconset" -o "$bundle/Contents/Resources/omgui.icns"
   -c "Set :CFBundleIconFile omgui.icns" \
   -c "Set :CFBundleShortVersionString $short" \
   -c "Set :CFBundleVersion $build" \
-  -c "Set :LSMinimumSystemVersion 27.2" \
+  -c "Set :LSMinimumSystemVersion $minimum" \
   -c "Set :NSMicrophoneUsageDescription Oh My GUI uses the microphone only while you dictate with voice input." \
   -c "Delete :ElectronAsarIntegrity" \
   "$bundle/Contents/Info.plist"

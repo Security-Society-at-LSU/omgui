@@ -57,6 +57,10 @@ if [[ $macos ]]; then
   cp "$(dirname "$runtime")/LICENSE" "$(dirname "$runtime")/LICENSES.chromium.html" "$bundle/Contents/Resources/"
   app="$bundle/Contents/Resources/app"
   helpers=(omgui-sandbox-stub omgui-bridge omgui-files)
+  MACOSX_DEPLOYMENT_TARGET="$(node -p 'require(process.argv[1]).minimumSystemVersion' "$root/crates/omgui-updater/src/darwin-layout.json")"
+  CGO_CFLAGS="-O2 -g -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+  CGO_LDFLAGS="$CGO_CFLAGS"
+  export MACOSX_DEPLOYMENT_TARGET CGO_CFLAGS CGO_LDFLAGS
 else
   bin="$payload"
   cp -R "$runtime/." "$payload/"

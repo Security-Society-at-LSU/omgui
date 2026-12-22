@@ -1,5 +1,6 @@
 {
   "bundle": "Oh My GUI.app",
+  "minimumSystemVersion": "26.0",
   "executables": [
     "Contents/MacOS/omgui",
     "Contents/MacOS/omgui-bridge",
