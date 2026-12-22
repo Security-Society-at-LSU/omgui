@@ -3,23 +3,19 @@
 import {client} from './client';
 import {useSlots} from './slots';
 
-import {createContext, isValidElement, memo, type ReactNode, type SVGProps, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Collapsible} from '@astryxdesign/core/Collapsible';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Link} from '@astryxdesign/core/Link';
-import {createIncrementalState, Markdown, parseMarkdownIncremental, type MarkdownComponents} from '@astryxdesign/core/Markdown';
+import {createContext, isValidElement, memo, type ReactNode, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {
+  Button, Collapsible, HStack, Icon, Link, Markdown, Text, VStack, createIncrementalState,
+  parseMarkdownIncremental, type MarkdownComponents,
+} from '@astryxdesign/core';
 import {createMarkdownPlugin, type MarkdownExtensionNode} from '@astryxdesign/core/Markdown/plugins';
-import {Text} from '@astryxdesign/core/Text';
-import Temml from 'temml';
-import type {TranscriptActivity} from '../shared/api';
+import {FileText, SquareTerminal} from 'lucide-react';
+import {noticeLabel, type TranscriptActivity} from '../shared/api';
 import {isRasterLink, imagePreviewPath, type LocalImageStatus, referenceName} from '../../images/shared/api';
 import {parseTranscriptFileLink} from '../../files/shared/api';
 import {groupPreviews, isSettledPreview, mayGroupPreviews, type PreviewItem} from './previewGalleryModel';
 import {imageSurfaceTarget, surfaceTarget} from '../../surfaces/shared/api';
 import {createTranscriptFootnotes} from './transcriptFootnoteModel';
-import {noticeLabel} from '../shared/api';
 
 const SessionContext = createContext<string | undefined>(undefined);
 const FootnoteScopeContext = createContext('');
@@ -45,25 +41,23 @@ function ImageReference({session, target, description}: {session: string; target
   const label = description && description !== name ? `${name} — ${description}` : name;
   const path = imagePreviewPath(target);
   const blocked = path === 'unsupported' || path === 'disallowed';
-  const [attempt, setAttempt] = useState(0);
-  const [result, setResult] = useState<{attempt: number; status: LocalImageStatus}>();
+  const [status, setStatus] = useState<LocalImageStatus | 'checking' | 'retrying'>(blocked ? path : 'checking');
+  const checking = status === 'checking' || status === 'retrying';
   const retry = useRef<HTMLButtonElement>(null);
   const control = useRef<HTMLSpanElement>(null);
   const moveFocus = useRef(false);
-  const status = blocked ? path : result?.status;
-  const checking = !blocked && result?.attempt !== attempt;
 
   useEffect(() => {
-    if (blocked) return;
+    if (!checking) return;
     let cancelled = false;
     function finish(status: LocalImageStatus) {
       if (cancelled) return;
       if (status === 'ready') moveFocus.current = retry.current === document.activeElement;
-      setResult({attempt, status});
+      setStatus(status);
     }
     void probeImage(session, target, path).then(finish, () => finish('disallowed'));
     return () => { cancelled = true; };
-  }, [attempt, blocked, path, session, target]);
+  }, [checking, path, session, target]);
 
   useLayoutEffect(() => {
     if (!moveFocus.current) return;
@@ -72,19 +66,19 @@ function ImageReference({session, target, description}: {session: string; target
   }, [status]);
 
   if (status === 'ready') {
-    return <Text as="span" type="inherit" ref={control}>
+    return <Text type="inherit" ref={control}>
       <SurfaceReference session={session} target={{kind: 'file', value: path}} description={description}
         fallback={<ImageInspector label={`Open ${label}`} alt={description || name}
           load={() => client().readSessionImage(session, target)} />} />
     </Text>;
   }
   return <>
-    <Text as="span" type="inherit" role="status">{checking
+    <Text type="inherit" role="status">{checking
       ? `Checking image: ${label}…`
-      : `Image unavailable: ${label}. ${status ? unavailable[status] : ''}`}
+      : `Image unavailable: ${label}. ${unavailable[status]}`}
     </Text>
-    {!blocked && status && <> <Button ref={retry} size="sm" variant="ghost" label={`Retry ${name}`}
-      aria-disabled={checking || undefined} onClick={() => { if (!checking) setAttempt(attempt + 1); }} /></>}
+    {!blocked && status !== 'checking' && <> <Button ref={retry} size="sm" variant="ghost" label={`Retry ${name}`}
+      aria-disabled={checking || undefined} onClick={() => { if (!checking) setStatus('retrying'); }} /></>}
   </>;
 }
 
@@ -98,13 +92,24 @@ function textLabel(node: ReactNode): string {
 function containsImage(node: ReactNode): boolean {
   if (Array.isArray(node)) return node.some(containsImage);
   return isValidElement<{children?: ReactNode}>(node)
-    && (node.type === markdownComponents.image || containsImage(node.props.children));
+    && (node.type === TranscriptImage || containsImage(node.props.children));
 }
 
 const maxMathLength = 4_096;
+let cachedTemml: typeof import('temml').default | undefined;
 
 function TranscriptMath({value, display}: {value: string; display: 'inline' | 'block'}) {
   const ref = useRef<HTMLElement>(null);
+  const [Temml, setTemml] = useState(cachedTemml);
+  const withinLimit = value.length <= maxMathLength;
+
+  useEffect(() => {
+    if (!withinLimit || Temml) return;
+    void import('temml').then(module => {
+      cachedTemml = module.default;
+      setTemml(cachedTemml);
+    }, () => {});
+  }, [Temml, withinLimit]);
 
   useLayoutEffect(() => {
     const node = ref.current;
@@ -112,7 +117,7 @@ function TranscriptMath({value, display}: {value: string; display: 'inline' | 'b
     const delimiter = display === 'block' ? '$$' : '$';
     const source = `${delimiter}${value}${delimiter}`;
     let rendered = false;
-    if (value.length <= maxMathLength) {
+    if (withinLimit && Temml) {
       try {
         Temml.render(value, node, {
           displayMode: display === 'block',
@@ -139,48 +144,39 @@ function TranscriptMath({value, display}: {value: string; display: 'inline' | 'b
       node.style.whiteSpace = 'pre-wrap';
       node.textContent = source;
     }
-  }, [display, value]);
+  }, [Temml, display, value, withinLimit]);
 
-  return <Text as="span" type="inherit" color="inherit" display={display} ref={ref}>{null}</Text>;
+  return <Text type="inherit" display={display} ref={ref}>{null}</Text>;
 }
 
-const markdownComponents: MarkdownComponents = {
-  math: TranscriptMath,
-  link: function Link({href, children}) {
-    const {SurfaceReference, ProjectFileLink} = useSlots();
-    const session = useContext(SessionContext);
-    if (session && !containsImage(children)) {
-      const target = surfaceTarget(href);
-      if (target) {
-        const path = target.kind === 'file' && parseTranscriptFileLink(href);
-        return <SurfaceReference key={`${session}\0${href}`} session={session} target={target} description={textLabel(children).trim()}
-          fallback={path ? <ProjectFileLink session={session} path={path}>{children}</ProjectFileLink> : children} />;
-      }
-    }
-    if (session && isRasterLink(href)) {
-      return <ImageReference key={`${session}\0${href}`} session={session} target={href} description={textLabel(children).trim()} />;
-    }
-    if (session) {
-      const path = parseTranscriptFileLink(href);
-      if (path && !containsImage(children)) {
-        return <ProjectFileLink key={`${session}\0${href}`} session={session} path={path}>{children}</ProjectFileLink>;
-      }
-    }
-    return <>{children}</>;
-  },
-  image: function Image({src, alt}) {
-    const {SurfaceReference} = useSlots();
-    const session = useContext(SessionContext);
-    const target = imageSurfaceTarget(src);
-    if (session && target) {
-      return <SurfaceReference key={`${session}\0${src}`} session={session} target={target} description={alt}
-        fallback={<ImageReference session={session} target={src} description={alt} />} />;
-    }
-    return session
-      ? <ImageReference key={`${session}\0${src}`} session={session} target={src} description={alt} />
-      : <Text type="inherit">{alt ? `[Image: ${alt}]` : '[Image]'}</Text>;
-  },
-};
+function TranscriptLink({href, children}: {href: string; children: ReactNode}) {
+  const {SurfaceReference, ProjectFileLink} = useSlots();
+  const session = useContext(SessionContext);
+  if (!session) return children;
+
+  const key = `${session}\0${href}`;
+  const nestedImage = containsImage(children);
+  const target = nestedImage ? undefined : surfaceTarget(href);
+  if (!target && isRasterLink(href)) {
+    return <ImageReference key={key} session={session} target={href} description={textLabel(children).trim()} />;
+  }
+  const path = !nestedImage && (!target || target.kind === 'file') && parseTranscriptFileLink(href);
+  const fallback = path ? <ProjectFileLink key={key} session={session} path={path}>{children}</ProjectFileLink> : children;
+  return target ? <SurfaceReference key={key} session={session} target={target}
+    description={textLabel(children).trim()} fallback={fallback} /> : fallback;
+}
+
+function TranscriptImage({src, alt}: {src: string; alt: string}) {
+  const {SurfaceReference} = useSlots();
+  const session = useContext(SessionContext);
+  if (!session) return <Text type="inherit">{alt ? `[Image: ${alt}]` : '[Image]'}</Text>;
+  const key = `${session}\0${src}`;
+  const target = imageSurfaceTarget(src);
+  const fallback = <ImageReference key={key} session={session} target={src} description={alt} />;
+  return target ? <SurfaceReference key={key} session={session} target={target} description={alt} fallback={fallback} /> : fallback;
+}
+
+const markdownComponents: MarkdownComponents = {math: TranscriptMath, link: TranscriptLink, image: TranscriptImage};
 
 type Gallery = MarkdownExtensionNode<'previews', 'gallery', PreviewItem[], 'block'>;
 
@@ -192,15 +188,11 @@ const galleries = [createMarkdownPlugin<'previews', Gallery>({
     return children ? {...document, children} : document;
   },
   renderers: {gallery: {
-    render: ({node}) => {
-      const Image = markdownComponents.image!;
-      const Link = markdownComponents.link!;
-      return <Text as="span" type="inherit" className="surface-preview-gallery">
-        {node.data.map(({url, label, image}, index) => <Text as="span" type="inherit" className="surface-preview-item" key={`${index}:${url}`}>
-          {image ? <Image src={url} alt={label} /> : <Link href={url}>{label}</Link>}
-        </Text>)}
-      </Text>;
-    },
+    render: ({node}) => <Text type="inherit" className="surface-preview-gallery">
+      {node.data.map(({url, label, image}, index) => <Text type="inherit" className="surface-preview-item" key={`${index}:${url}`}>
+        {image ? <TranscriptImage src={url} alt={label} /> : <TranscriptLink href={url}>{label}</TranscriptLink>}
+      </Text>)}
+    </Text>,
     toText: node => node.data.map(item => item.label).join('\n'),
   }},
 })];
@@ -226,12 +218,10 @@ function FootnoteReference({number}: {number: number}) {
 
 function FootnoteNote({number, content}: {number: number; content: string}) {
   const id = useFootnoteTargetId(number);
-  const {codeFences} = useSlots();
   return <HStack as="aside" role="doc-footnote" id={id} aria-label={`Footnote ${number}`} tabIndex={-1}
     gap={2} align="start" paddingInlineStart={2} style={footnoteStyle}>
     <Text color="secondary" weight="semibold" aria-hidden="true">{number}.</Text>
-    <Markdown density="compact" headingLevelStart={4} components={markdownComponents}
-      plugins={codeFences?.pattern.test(content) ? codeFences.plugins : undefined}>{content}</Markdown>
+    <MarkdownSection text={content} mode="footnote" />
   </HStack>;
 }
 
@@ -249,57 +239,49 @@ const footnotePlugins = [createTranscriptFootnotes({
   },
 })] as const;
 const galleryNotes = [...galleries, ...footnotePlugins];
-function useMessagePlugins(text: string, session: boolean, notes = false) {
+const MarkdownSection = memo(function MarkdownSection({text, mode}: {text: string; mode?: 'message' | 'footnote'}) {
   const {codeFences} = useSlots();
+  const session = useContext(SessionContext);
+  const scope = useId();
+  const notes = mode === 'message' && text.includes('[^');
   const extensions = codeFences?.pattern.test(text) ? codeFences.plugins : undefined;
-  const builtins = session && mayGroupPreviews(text)
+  const builtins = session && mode !== 'footnote' && mayGroupPreviews(text)
     ? (notes ? galleryNotes : galleries)
     : (notes ? footnotePlugins : undefined);
-  return useMemo(() => extensions && builtins ? [...builtins, ...extensions] : extensions ?? builtins, [extensions, builtins]);
-}
-
-const MarkdownSection = memo(function MarkdownSection({text}: {text: string}) {
-  const session = Boolean(useContext(SessionContext));
-  return <Markdown headingLevelStart={4} components={markdownComponents}
-    plugins={useMessagePlugins(text, session)}>{text}</Markdown>;
+  const plugins = useMemo(() => extensions && builtins ? [...builtins, ...extensions] : extensions ?? builtins, [extensions, builtins]);
+  const content = <Markdown headingLevelStart={4} components={markdownComponents} plugins={plugins}
+    density={mode === 'footnote' ? 'compact' : undefined} data-transcript-message={mode === 'message' ? '' : undefined}>
+    {text}
+  </Markdown>;
+  return mode === 'message' ? <FootnoteScopeContext value={scope}>{content}</FootnoteScopeContext> : content;
 });
 
-function StreamingMarkdown({text, sessionId}: {text: string; sessionId?: string}) {
-  const [parser] = useState(() => createIncrementalState<true>());
-  const completeLines = text.slice(0, text.lastIndexOf('\n') + 1);
+const minSectionLength = 1024;
+
+function StreamingMarkdown({text}: {text: string}) {
+  const completeEnd = text.length > minSectionLength ? text.lastIndexOf('\n') + 1 : 0;
+  const canSplit = completeEnd > minSectionLength;
+  const parser = useMemo(() => canSplit ? createIncrementalState<true>() : undefined, [canSplit]);
+  const completeLines = canSplit ? text.slice(0, completeEnd) : '';
   const sections = useMemo(() => {
+    if (!parser) return {parts: [], start: 0};
     parseMarkdownIncremental(completeLines, parser, {math: true, sourceRanges: true});
     const settled = parser.settledBlocks;
     const parts: ReactNode[] = [];
     let start = 0;
     for (let i = 1; i < settled.length; i++) {
       const end = settled[i].range?.start;
-      if (end === undefined || end - start < 1024) continue;
+      if (end === undefined || end - start < minSectionLength) continue;
       if (isSettledPreview(settled[i - 1]) && isSettledPreview(settled[i])) continue;
       parts.push(<MarkdownSection key={start} text={completeLines.slice(start, end)} />);
       start = end;
     }
     return {parts, start};
   }, [completeLines, parser]);
-  return <SessionContext.Provider value={sessionId}>
-    <VStack gap={3} data-transcript-message="">
-      {sections.parts}
-      <MarkdownSection key={sections.start} text={text.slice(sections.start)} />
-    </VStack>
-  </SessionContext.Provider>;
-}
-
-function AssistantMarkdown({text, sessionId}: {text: string; sessionId?: string}) {
-  const scope = useId();
-  const footnotes = text.includes('[^');
-  const plugins = useMessagePlugins(text, Boolean(sessionId), footnotes);
-  return <SessionContext.Provider value={sessionId}>
-    <FootnoteScopeContext.Provider value={scope}>
-      <Markdown headingLevelStart={4} components={markdownComponents} data-transcript-message="" plugins={plugins}>
-        {text}
-      </Markdown>
-    </FootnoteScopeContext.Provider>
-  </SessionContext.Provider>;
+  return <VStack gap={3} data-transcript-message="">
+    {sections.parts}
+    <MarkdownSection key={sections.start} text={text.slice(sections.start)} />
+  </VStack>;
 }
 
 const outputStyle = {...plainStyle, maxHeight: '18rem', overflow: 'auto'} as const;
@@ -340,21 +322,8 @@ function Reasoning({text, full}: {text: string; full: boolean}) {
   );
 }
 
-function FileIcon(props: SVGProps<SVGSVGElement>) {
-  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" {...props}>
-    <path d="M6 3h8l4 4v14H6z M14 3v5h4 M9 12h6 M9 16h6" />
-  </svg>;
-}
-
-function TerminalIcon(props: SVGProps<SVGSVGElement>) {
-  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" {...props}>
-    <rect x="3" y="5" width="18" height="14" rx="2" />
-    <path d="m7 9 3 3-3 3 M13 15h4" />
-  </svg>;
-}
-
 const activityIcons = {
-  file: FileIcon, search: 'search', command: TerminalIcon, agent: 'info', tool: 'wrench', thought: 'moreHorizontal',
+  file: FileText, search: 'search', command: SquareTerminal, agent: 'info', tool: 'wrench', thought: 'moreHorizontal',
 } as const;
 
 const countTitles = {
@@ -407,10 +376,9 @@ function ActivityRow({activity, text, sessionId, autoExpandPreview, fullActivity
   const live = active || (working && status === 'pending');
   const statusText = status === 'awaiting-approval' ? 'Awaiting approval'
     : status === 'denied' ? 'Denied — not run'
-    : status === 'running' || (status === 'streaming' && kind !== 'thought') ? status
     : status === 'error' ? 'failed'
-    : status === 'pending' || status === 'cancelled' || status === 'done' && (kind === 'command' || kind === 'agent')
-    ? status : null;
+    : status === 'streaming' && kind === 'thought' ? null
+    : status === 'done' && kind !== 'command' && kind !== 'agent' ? null : status;
   const commandFooter = expanded && preview?.kind === 'command';
   const duration = useActivityDuration(activity, active, commandFooter);
   const headerDuration = !commandFooter && duration;
@@ -424,18 +392,18 @@ function ActivityRow({activity, text, sessionId, autoExpandPreview, fullActivity
       aria-expanded={expanded} aria-controls={id} onClick={() => setManualExpansion(!expanded)}
       icon={<Icon icon={activityIcons[kind]} color={status === 'error' ? 'error' : 'secondary'} size="sm" />}
       endContent={<HStack as="span" gap={2} vAlign="center">
-        {statusText && <Text type="supporting" color="secondary" className="transcript-activity-status"
+        {statusText && <Text type="supporting" className="transcript-activity-status"
           data-active={active || undefined}>{statusText}</Text>}
-        {headerDuration && <Text type="supporting" color="secondary" className="transcript-activity-duration"
+        {headerDuration && <Text type="supporting" className="transcript-activity-duration"
           hasTabularNumbers>{headerDuration}</Text>}
         <Icon icon={expanded ? 'chevronDown' : 'chevronRight'} size="xsm" color="secondary" />
       </HStack>}>
-      <Text type="supporting" color="secondary">{label}</Text>
+      <Text type="supporting">{label}</Text>
     </Button>
     <section id={id} hidden={!expanded} className="transcript-activity-detail" aria-label={`${label} details`}
       data-transcript-message={expanded && kind !== 'thought' ? '' : undefined}>
-      {filePreview && <header className="transcript-file-header">
-        <Icon icon={FileIcon} size="xsm" />
+      {filePreview && <HStack as="header" className="transcript-file-header" vAlign="center" gap={1} paddingInline={2}>
+        <Icon icon={FileText} size="xsm" />
         <strong>{filePreview.kind === 'edit' ? 'Edit:' : 'Write:'}</strong>
         <samp title={filePreview.path}><bdi>{filePreview.path}</bdi></samp>
         {counts && (counts.added || counts.removed) ? <span className="transcript-file-counts" title={countTitles[counts.source]}>
@@ -443,14 +411,15 @@ function ActivityRow({activity, text, sessionId, autoExpandPreview, fullActivity
           {counts.added && counts.removed ? ' ' : null}
           {counts.removed ? <span data-count="removed">-{counts.removed}</span> : null}
         </span> : null}
-      </header>}
+      </HStack>}
       {expanded && (kind === 'thought' ? <Reasoning text={text} full={fullActivity} />
         : preview ? <ToolPreview {...preview} live={live} animateInitially={manualExpansion === undefined} />
         : <ToolPreview kind="text" output={text} live={live} animateInitially={false} />)}
       {expanded && activity.fullOutput && <FullOutputAction sessionId={sessionId} output={activity.fullOutput} />}
-      {commandFooter && duration && <footer className="transcript-command-clock" aria-label="Command execution time">
+      {commandFooter && duration && <HStack as="footer" className="transcript-command-clock" aria-label="Command execution time"
+        vAlign="center" gap={1} paddingInline={1}>
         execute · <Icon icon="clock" size="xsm" /><time className="transcript-activity-duration">{duration}</time>
-      </footer>}
+      </HStack>}
     </section>
   </VStack>;
 }
@@ -464,9 +433,11 @@ export const MessageContent = memo(function MessageContent({role, text, sessionI
   role: string; text: string; sessionId?: string; activity?: TranscriptActivity; autoExpandPreview?: boolean; fullActivity?: boolean; working?: boolean; streaming?: boolean;
 }) {
   if (role === 'assistant') {
-    return streaming && !text.includes('[^') && !text.includes(']:')
-      ? <StreamingMarkdown text={text} sessionId={sessionId} />
-      : <AssistantMarkdown text={text} sessionId={sessionId} />;
+    return <SessionContext value={sessionId}>
+      {streaming && !text.includes('[^') && !text.includes(']:')
+        ? <StreamingMarkdown text={text} />
+        : <MarkdownSection text={text} mode="message" />}
+    </SessionContext>;
   }
   const label = noticeLabel(role, text);
   if (label) {

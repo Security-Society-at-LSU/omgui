@@ -3,6 +3,7 @@ export type Capability = 'ui' | 'sessions.read' | 'sessions.spawn' | 'sessions.s
   'tools.register' | 'commands.register' | 'storage.extension' | 'exec.gated';
 export type SlotPoint = 'chat.reviewBanner' | 'transcript.notice' | 'composer.accessory' | 'decisions.accessory';
 export interface ExtensionTile {
+  legacyIds?: readonly string[];
   id: string;
   title: string;
   icon?: string;
@@ -69,6 +70,10 @@ export class ExtensionRegistry {
     }
     for (const tile of tiles) {
       checkName(tile.id);
+      for (const alias of tile.legacyIds ?? []) {
+        checkName(alias);
+        if (trust !== 'bundled' || reservedTiles.includes(alias)) throw new Error(`Invalid legacy tile: ${alias}`);
+      }
       if (reservedTiles.includes(tile.id) || this.tiles.has(tile.id)) throw new Error(`Reserved tile: ${tile.id}`);
       if (tile.view.kind === 'builtin' && trust !== 'bundled') throw new Error('Builtin views must be bundled');
       if (tile.view.kind === 'frame' && trust !== 'bundled' && trust !== 'trusted') throw new Error('Frames require trust');
@@ -107,6 +112,9 @@ export class ExtensionRegistry {
   isEnabled(id: string) { return this.enabled.has(id); }
   get(id: string) { return this.manifests.get(id); }
   all() { return this.manifests.values(); }
+  legacyTile(id: string) {
+    for (const {tile} of this.tiles.values()) if (tile.legacyIds?.includes(id)) return tile.id;
+  }
   tileIds() { return this.tiles.keys() as IterableIterator<ExtensionTileId>; }
   tile(id: string) { return this.tiles.get(id); }
   registerNoticeLabel(owner: string, role: string, label: NoticeLabel) {

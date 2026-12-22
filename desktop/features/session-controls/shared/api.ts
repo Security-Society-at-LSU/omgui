@@ -3,6 +3,8 @@ import type {SessionChatMode} from '../../sessions/shared/api';
 export type SessionControlSelection =
   | {kind: 'model' | 'role' | 'effort' | 'permission'; value: string}
   | {kind: 'mode'; value: SessionChatMode}
+  | {kind: 'goal'; value: string}
+  | {kind: 'pauseGoal' | 'resumeGoal'}
   | {kind: 'resetModel'};
 
 export interface SessionControlState {
@@ -12,6 +14,7 @@ export interface SessionControlState {
   effort: string | null;
   effortSupported: boolean;
   mode: SessionChatMode;
+  goalStatus?: string | null;
   planRequiresAsk: boolean;
   planUnavailable: string | null;
   permission: string | null;
@@ -45,10 +48,17 @@ export interface ComposerControlAccess {
   effort: string | null;
   efforts: readonly string[];
   disabled: boolean;
+  permissions?: {
+    value: string;
+    label: string;
+    options: {value: string; label: string; description?: string}[];
+    locked?: string;
+  };
+  startGoal: (session: string, objective: string) => Promise<void>;
   select: (kind: ControlKind, value: string, modelEffort?: string) => Promise<boolean>;
 }
 
-export type ControlKind = Exclude<SessionControlSelection['kind'], 'resetModel'>;
+export type ControlKind = Exclude<SessionControlSelection['kind'], 'resetModel' | 'goal' | 'pauseGoal' | 'resumeGoal'>;
 
 export interface SessionControlsProps {
   session: string | null;
@@ -56,6 +66,8 @@ export interface SessionControlsProps {
   project?: string | null;
   workspaceRevision?: number;
   onControlAccess?: (access: ComposerControlAccess | undefined) => void;
+  composingGoal?: boolean;
+  onComposeGoal?: (enabled: boolean) => void;
   onModelReady: (ready: boolean) => void;
   resume?: () => Promise<boolean>;
   resuming: boolean;

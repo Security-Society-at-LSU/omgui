@@ -92,7 +92,7 @@ pub(super) fn spawn(cmd: sys::Command) -> io::Result<Spawned> {
 #[cfg(windows)]
 pub(super) fn wait(proc: &mut Proc, killer: &Killer) -> io::Result<sys::ExitStatus> {
     let status = loop {
-        if let Some(status) = proc.0.locked().try_wait()? {
+        if let Some(status) = proc.0.locked().inner_mut().try_wait()? {
             break status;
         }
         thread::sleep(Duration::from_millis(5));

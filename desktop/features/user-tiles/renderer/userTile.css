@@ -1,10 +1,14 @@
-.user-tile-body {
-  flex: 1;
+.user-tile-body,
+.user-tile-scroll {
   min-inline-size: 0;
   min-block-size: 0;
-  overflow: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
+}
+
+.user-tile-body {
+  flex: 1;
+  overflow: auto;
   overflow-wrap: anywhere;
 }
 
@@ -32,12 +36,8 @@
 .user-tile-card[data-selected='true'] { box-shadow: var(--shadow-inset-selected); }
 
 .user-tile-scroll {
-  min-block-size: 0;
-  min-inline-size: 0;
   max-block-size: 100%;
   overflow: hidden auto;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
 }
 
 .user-tile-scroll[data-direction='horizontal'] { overflow: auto hidden; }
@@ -96,9 +96,7 @@
 
 .user-tile-author-list {
   display: grid;
-  list-style: none;
   gap: var(--spacing-2);
-  padding: 0;
 }
 
 .user-tile-author-list > li {
@@ -129,17 +127,12 @@
   border-radius: var(--radius-element);
   background: var(--color-background-body);
   color: var(--color-text-primary);
-  font-size: inherit;
 }
-
-.user-tile-field > input { font-family: inherit; }
 
 .user-tile-source {
   min-block-size: min(12rem, 30dvh);
   block-size: min(22rem, 43dvh);
-  resize: vertical;
   line-height: 1.45;
-  tab-size: 4;
 }
 
 .user-tile-check {

@@ -14,6 +14,17 @@ test('a saved-session change cannot supply a harness or spoof a delegation ceili
   assert.throws(() => target.parse(['worker-1', null, 'true']), TypeError);
 });
 
+test('goal actions only accept explicit objectives or a pause or resume action', () => {
+  for (const kind of ['pauseGoal', 'resumeGoal']) {
+    assert.deepEqual(set.parse(['worker-1', {kind}]), ['worker-1', {kind}]);
+    assert.throws(() => set.parse(['worker-1', {kind, value: 'extra'}]), TypeError);
+  }
+  assert.deepEqual(set.parse(['worker-1', {kind: 'goal', value: ' Work '}]), ['worker-1', {kind: 'goal', value: 'Work'}]);
+  for (const value of ['', '  ', 'x\0', 5, 'a'.repeat(65536)]) {
+    assert.throws(() => set.parse(['worker-1', {kind: 'goal', value}]), TypeError);
+  }
+});
+
 test('launch choices distinguish model roles, effort and chat mode', () => {
   const choices = {role: 'review', effort: 'high', mode: 'plan', permission: 'always-ask'};
   assert.deepEqual(parseSessionLaunchChoices(choices), choices);

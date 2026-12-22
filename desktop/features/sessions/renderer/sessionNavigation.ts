@@ -9,18 +9,13 @@ function* visibleSessions({pinned, projects, recent}: SessionSections) {
 export function sessionDestination(
   sections: SessionSections, selection: string | null, command: NavigationCommand, project?: string | null,
 ): string | null | undefined {
-  switch (command) {
-    case 'session.new': return null;
-    case 'project.next':
-    case 'project.previous':
-      return stepProjectSession(sections, selection, command === 'project.next', project);
-    case 'session.first':
-    case 'session.next':
-    case 'session.previous':
-      break;
-    default:
-      command satisfies never;
-      return undefined;
+  if (command === 'session.new') return null;
+  if (command === 'project.next' || command === 'project.previous') {
+    return stepProjectSession(sections, selection, command === 'project.next', project);
+  }
+  if (command !== 'session.first' && command !== 'session.next' && command !== 'session.previous') {
+    command satisfies never;
+    return undefined;
   }
   let first: string | undefined;
   let last: string | undefined;
@@ -36,18 +31,14 @@ export function sessionDestination(
 }
 
 export function stepProjectSession(
-  {projects}: SessionSections,
-  selection: string | null,
-  forward: boolean,
-  project?: string | null,
+  {projects}: SessionSections, selection: string | null, forward: boolean, project?: string | null,
 ): string | undefined {
   const count = projects.length;
-  if (!count) return undefined;
   const current = projects.findIndex(entry => project === undefined ? entry.active : entry.project === project);
   const step = forward ? 1 : -1;
-  const start = current >= 0 ? current : forward ? -1 : 0;
-  for (let offset = 1; offset <= count; offset++) {
-    const index = ((start + offset * step) % count + count) % count;
+  let index = current >= 0 ? current : forward ? -1 : 0;
+  for (let remaining = count; remaining > 0; remaining--) {
+    index = (index + step + count) % count;
     const first = projects[index].rows[0]?.id;
     if (first !== undefined) return first !== selection ? first : undefined;
   }

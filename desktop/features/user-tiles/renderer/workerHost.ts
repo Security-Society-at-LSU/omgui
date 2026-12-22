@@ -54,7 +54,7 @@ export class WorkerHost {
       }
       if (!port.active()) throw new Error('Tile released during RPC');
       gesture = false;
-      result = await this.enqueue({...input, event: null, events: undefined,
+      result = await this.enqueue({...input, source: '', saved: null, event: null, events: undefined,
         reply: {kind: 'effect_result', id: call.key, value}}, deadline);
       if (result.persist !== undefined) persist = result.persist;
       if (result.calls) {

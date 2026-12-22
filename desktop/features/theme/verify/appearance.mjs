@@ -37,8 +37,8 @@ export async function exerciseAppearance(contents, chat, relaunch, ui) {
   const fieldValue = (label, value) => ({until: fieldMatches, untilArgs: [label, value]});
   const expectField = (label, value) => expectPage(contents, `${label} is ${JSON.stringify(value)}`, fieldMatches, label, value);
   const focusField = async label => {
-    const tabStops = await expectPage(contents, `the ${label} field`, ({ready, settings, settingsField}, label) =>
-      ready(settingsField(label)) && settings.querySelectorAll('input, select, button, a[href], [tabindex]').length, label);
+    const tabStops = await expectPage(contents, `the ${label} field`, ({ready, settingsField}, label) =>
+      ready(settingsField(label)) && document.querySelectorAll('input, textarea, select, button, a[href], [tabindex]').length, label);
     for (let index = 0; index <= tabStops; index++) {
       if (await evaluate(contents, ({settingsField}, label) => document.activeElement === settingsField(label), label)) return;
       await press(contents, 'Tab', {in: () => document.activeElement});
@@ -77,7 +77,7 @@ export async function exerciseAppearance(contents, chat, relaunch, ui) {
   });
   const prompt = (canApply, keyboard = false) => ({
     until: ({button, ready, visible}, canApply, keyboard) => {
-      const dialog = document.querySelector('dialog:modal[aria-label="Apply chat line length?"]');
+      const dialog = document.querySelector('dialog[open][aria-label="Apply chat line length?"]');
       if (!visible(dialog) || !/line length/i.test(dialog.innerText)) return false;
       const apply = button('Apply', dialog);
       return visible(apply) && ready(apply) === canApply &&
@@ -162,7 +162,11 @@ export async function exerciseAppearance(contents, chat, relaunch, ui) {
   await unapplied();
 
   await click(contents, 'a point outside the Settings dialog', ({settings, point}) =>
-    point(settings, rect => rect.left > 8 ? {x: Math.floor(rect.left / 2), y: Math.floor(innerHeight / 2)} : null), prompt(true));
+    point(settings.closest('.tile-dialog-layer') ?? settings, rect => {
+      const box = settings.getBoundingClientRect();
+      return settings.matches(':modal') ? {x: rect.left / 2, y: innerHeight / 2}
+        : {x: (rect.left + box.left) / 2, y: (rect.top + box.top) / 2};
+    }), prompt(true));
   await clickButton(contents, 'Continue editing', undefined, noPrompt);
 
   await expectPage(contents, 'Continue editing restores focus to Chat line length', ({settingsField}) =>
@@ -177,7 +181,7 @@ export async function exerciseAppearance(contents, chat, relaunch, ui) {
   await expectField('Reduce motion', 'true');
   await editLength('19');
   await clickButton(contents, 'General', 'settings', prompt(false, true));
-  await press(contents, 'Escape', {in: () => document.querySelector('dialog:modal[aria-label="Apply chat line length?"]')
+  await press(contents, 'Escape', {in: () => document.querySelector('dialog[open][aria-label="Apply chat line length?"]')
     ?.contains(document.activeElement) && document.activeElement, ...noPrompt});
   await expectField('Chat line length', '19');
   await editLength('32');
@@ -192,6 +196,12 @@ export async function exerciseAppearance(contents, chat, relaunch, ui) {
   await expectField('Chat line length', '32');
   await expectField('Reduce motion', 'true');
   await expectTheme('Dark');
-  await close();
+  await expectPage(contents, 'quick appearance controls with glow and no theme inspector', ({settings}) =>
+    settings?.innerText.includes('Enable composer glow') && !settings.innerText.includes('Theme inspector and overrides'));
+  await clickButton(contents, 'Glow options', 'settings', {until: ({settingsField, visible}) => visible(settingsField('Glow palette'))});
+  await clickButton(contents, 'Advanced appearance', 'settings', {until: ({settings, paneFor}) =>
+    !settings && paneFor('profiles')?.innerText.includes('Theme inspector and overrides')});
+  await screenshot(contents, 'advanced-appearance');
+  await ui.clickTab(contents, 'chat');
   await expectDraft();
 }

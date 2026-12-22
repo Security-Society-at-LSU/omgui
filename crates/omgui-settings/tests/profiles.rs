@@ -102,6 +102,26 @@ fn creating_profiles_round_trip_collide_and_reserve_command_slugs() {
 }
 
 #[test]
+fn profile_slug_limit_includes_collision_suffixes_and_preserves_names_on_import() {
+    let (dir, store) = store();
+    let base = "a".repeat(128);
+    assert_eq!(store.create(&base, &Profile::default()).unwrap(), base);
+    let name = format!("✨{}Z", base.to_ascii_uppercase());
+    for n in 2..=9 {
+        let slug = store.create_from(&name, &Profile::default(), &base).unwrap();
+        assert_eq!(slug, format!("{}-{n}", "a".repeat(126)));
+        assert_eq!(store.load(&slug).unwrap().name, name);
+    }
+    let archive = dir.path().join("test.omgui-profile");
+    let second = format!("{}-2", "a".repeat(126));
+    store.export(&second, &archive).unwrap();
+    let (imported, _) = store.import(&archive).unwrap();
+    assert_eq!(imported, format!("{}-10", "a".repeat(125)));
+    assert_eq!(store.load(&imported).unwrap().name, name);
+    assert_eq!(store.load(&base).unwrap().name, base);
+}
+
+#[test]
 fn profile_without_layout_or_workspace_style_keeps_the_legacy_dock() {
     let (_dir, store) = store();
     fs::create_dir_all(store.dir("legacy")).unwrap();

@@ -1,50 +1,84 @@
 import {client} from './client';
 import type {TerminalViewProps} from './api';
-import {Fragment, useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
-import {TextArea} from '@astryxdesign/core/TextArea';
+import {useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {Button, HStack, Text, TextArea, VStack} from '@astryxdesign/core';
 import {assertTerminalCommand, terminalOutputLimit, type TerminalSnapshot} from '../shared/api';
 import {ansiRuns} from '../../../ui/ansi';
 
 const pollMs = 200;
 
-export function TerminalOutput({text, label}: TerminalViewProps) {
-  const runs = useMemo(() => ansiRuns(text), [text]);
+function errorMessage(cause: unknown) {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+export function TerminalOutput({text, label, isVisible = true}: TerminalViewProps & {isVisible?: boolean}) {
+  const output = useMemo(() => {
+    const runs = ansiRuns(text);
+    return typeof runs === 'string' ? runs : runs.map(({text: chunk, fg, bg}, index) => fg || bg
+      ? <Text key={index} type="inherit" style={{color: fg, backgroundColor: bg}}>{chunk}</Text>
+      : chunk);
+  }, [text]);
   const transcript = useRef<HTMLPreElement>(null);
   const followsOutput = useRef(true);
   useLayoutEffect(() => {
     const element = transcript.current;
-    if (element && followsOutput.current) element.scrollTop = element.scrollHeight;
-  }, [text]);
+    if (isVisible && element && followsOutput.current) element.scrollTop = element.scrollHeight;
+  }, [isVisible, text]);
   return <pre ref={transcript} tabIndex={0} className="terminal-output reserves-keyboard" aria-label={label} role="region"
     onScroll={event => {
+      if (!isVisible) return;
       const {scrollTop, scrollHeight, clientHeight} = event.currentTarget;
       followsOutput.current = scrollHeight - scrollTop - clientHeight <= 1;
     }} style={{flex: '1 1 auto', minHeight: 'var(--spacing-8)', overflow: 'auto', margin: 0, padding: 'var(--spacing-2)',
-      whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', background: 'var(--color-background-surface)'}}>
-    {typeof runs === 'string' ? runs : runs.map(({text: chunk, fg, bg}, index) => fg || bg
-      ? <Text key={index} type="inherit" color="inherit" style={{color: fg, backgroundColor: bg}}>{chunk}</Text>
-      : <Fragment key={index}>{chunk}</Fragment>)}
+      whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', background: 'var(--color-background-body)', borderRadius: 'var(--radius-element)'}}>
+    {output}
   </pre>;
 }
 
 type Phase = 'idle' | 'starting' | 'running' | 'stopping';
 type Request = {handle: string; timer?: number; running?: boolean; stopping?: boolean; writing?: boolean};
-type Output = {text: string; truncated: boolean};
-const emptyOutput: Output = {text: '', truncated: false};
+const emptyOutput = {text: '', truncated: false};
 
-export function TerminalPanel({session, project}: {session: string; project: string}) {
+export function createTerminalBuffer() {
+  let output = emptyOutput;
+  let publish: ((value: typeof output) => void) | undefined;
+  return {
+    listen(listener: (value: typeof output) => void) {
+      publish = listener;
+      listener(output);
+      return () => { publish = undefined; };
+    },
+    reset() {
+      output = emptyOutput;
+      publish?.(output);
+    },
+    append(snapshot: TerminalSnapshot) {
+      if (!snapshot.output && !snapshot.truncated) return;
+      const room = terminalOutputLimit - snapshot.output.length;
+      output = {
+        text: (!snapshot.truncated && room > 0 ? output.text.slice(-room) : '') + snapshot.output.slice(-terminalOutputLimit),
+        truncated: output.truncated || snapshot.truncated || output.text.length > room,
+      };
+      publish?.(output);
+    },
+  };
+}
+
+export function TerminalPanel({session, project, isVisible}: {session: string; project: string; isVisible: boolean}) {
   const [phase, setPhase] = useState<Phase>('idle');
   const [notice, setNotice] = useState('Start a local shell for this project.');
   const [error, setError] = useState('');
   const [command, setCommand] = useState('');
   const [writing, setWriting] = useState(false);
+  const [buffer] = useState(createTerminalBuffer);
   const [output, setOutput] = useState(emptyOutput);
   const active = useRef<Request | null>(null);
   const commandInput = useRef<HTMLTextAreaElement>(null);
   const api = client();
+
+  useLayoutEffect(() => {
+    if (isVisible) return buffer.listen(setOutput);
+  }, [buffer, isVisible]);
 
   useLayoutEffect(() => () => {
     const request = active.current;
@@ -59,17 +93,20 @@ export function TerminalPanel({session, project}: {session: string; project: str
     if (phase === 'running') commandInput.current?.focus();
   }, [phase]);
 
+  function isActive(request: Request) {
+    return active.current === request && !request.stopping;
+  }
+
+  function finish(message: string) {
+    active.current = null;
+    setPhase('idle');
+    setWriting(false);
+    setNotice(message);
+  }
+
   function receive(request: Request, snapshot: TerminalSnapshot) {
-    if (active.current !== request || request.stopping) return;
-    if (snapshot.output || snapshot.truncated) {
-      setOutput(previous => {
-        const room = terminalOutputLimit - snapshot.output.length;
-        return {
-          text: (!snapshot.truncated && room > 0 ? previous.text.slice(-room) : '') + snapshot.output,
-          truncated: previous.truncated || snapshot.truncated || previous.text.length > room,
-        };
-      });
-    }
+    if (!isActive(request)) return;
+    buffer.append(snapshot);
     if (snapshot.state === 'running') {
       if (!request.running) {
         request.running = true;
@@ -81,10 +118,7 @@ export function TerminalPanel({session, project}: {session: string; project: str
         catch (cause) { void stop(request, cause); }
       }, pollMs);
     } else {
-      active.current = null;
-      setPhase('idle');
-      setWriting(false);
-      setNotice(snapshot.message ?? (snapshot.state === 'cancelled' ? 'Terminal was not started.' : 'Terminal exited.'));
+      finish(snapshot.message ?? (snapshot.state === 'cancelled' ? 'Terminal was not started.' : 'Terminal exited.'));
     }
   }
 
@@ -92,61 +126,53 @@ export function TerminalPanel({session, project}: {session: string; project: str
     if (active.current) return;
     const request: Request = {handle: crypto.randomUUID()};
     active.current = request;
-    setOutput(emptyOutput);
+    buffer.reset();
     setCommand('');
     setError('');
     setPhase('starting');
     setNotice('Waiting for permission to start the shell…');
     try { receive(request, await api.terminalStart(session, request.handle, project)); }
     catch (cause) {
-      if (active.current !== request || request.stopping) return;
-      active.current = null;
-      setPhase('idle');
-      setNotice('Could not start the terminal.');
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (!isActive(request)) return;
+      finish('Could not start the terminal.');
+      setError(errorMessage(cause));
     }
   }
 
   async function stop(request: Request, reason?: unknown) {
-    if (active.current !== request || request.stopping) return;
+    if (!isActive(request)) return;
     request.stopping = true;
     window.clearTimeout(request.timer);
     setPhase('stopping');
     try { await api.terminalStop(session, request.handle); }
     catch (cause) { reason ??= cause; }
     if (active.current !== request) return;
-    active.current = null;
-    setPhase('idle');
-    setWriting(false);
-    setNotice('Terminal stopped.');
-    setError(reason == null ? '' : reason instanceof Error ? reason.message : String(reason));
+    finish('Terminal stopped.');
+    setError(reason == null ? '' : errorMessage(reason));
   }
 
+  const canSubmit = phase === 'running' && !writing && !!command.trim();
   async function submit() {
     const request = active.current;
-    if (!request || phase !== 'running' || request.stopping || request.writing || !command.trim()) return;
-    try { assertTerminalCommand(command); }
-    catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-      return;
-    }
-    request.writing = true;
-    setWriting(true);
-    setError('');
+    if (!canSubmit || !request || !isActive(request) || request.writing) return;
     try {
+      assertTerminalCommand(command);
+      request.writing = true;
+      setWriting(true);
+      setError('');
       await api.terminalSubmit(session, request.handle, command);
-      if (active.current === request && !request.stopping) setCommand(current => current === command ? '' : current);
+      if (isActive(request)) setCommand(current => current === command ? '' : current);
     } catch (cause) {
-      if (active.current === request && !request.stopping) setError(cause instanceof Error ? cause.message : String(cause));
+      if (isActive(request)) setError(errorMessage(cause));
     } finally {
       request.writing = false;
-      if (active.current === request && !request.stopping) setWriting(false);
+      if (isActive(request)) setWriting(false);
     }
   }
 
   return <VStack as="section" aria-label={`Terminal for ${project}`} width="100%" height="100%" minHeight={0}
-    padding={3} gap={2} isScrollable style={{minWidth: 0}}>
-    <Text as="h3" wordBreak="break-all">Terminal · {project}</Text>
+    gap={2} isScrollable style={{minWidth: 0}}>
+    <Text as="h3" type="supporting" weight="semibold" wordBreak="break-word">{project}</Text>
     <HStack gap={2} wrap="wrap">
       {phase === 'idle'
         ? <Button label="Start terminal" size="sm" variant="primary" onClick={() => void start()} />
@@ -154,22 +180,20 @@ export function TerminalPanel({session, project}: {session: string; project: str
           isDisabled={phase === 'stopping'} onClick={() => { if (active.current) void stop(active.current); }} />}
       <Text role="status" type="supporting">{notice}</Text>
     </HStack>
-    {error && <VStack role="alert" style={{color: 'var(--color-error)'}}>
-      <Text type="supporting" color="inherit" wordBreak="break-word">{error}</Text>
-    </VStack>}
+    {error && <Text role="alert" type="supporting" wordBreak="break-word" style={{color: 'var(--color-error)'}}>{error}</Text>}
     {output.truncated && <Text type="supporting">Older terminal output was omitted.</Text>}
-    {(phase === 'running' || output.text) && <TerminalOutput text={output.text} label="Terminal output" />}
+    {(phase === 'running' || output.text) && <TerminalOutput isVisible={isVisible} text={output.text} label="Terminal output" />}
     {phase === 'running' && <form onSubmit={event => { event.preventDefault(); void submit(); }} onKeyDown={event => {
       if (event.target !== commandInput.current || event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
       event.preventDefault();
       if (!event.repeat) void submit();
     }}>
-      <VStack gap={2} align="start">
-        <TextArea ref={commandInput} label="Command" controlClassName="terminal-command reserves-keyboard" width="100%" rows={1} value={command}
+      <HStack className="terminal-action" gap={2} vAlign="end" wrap="wrap">
+        <TextArea ref={commandInput} label="Command" size="sm" isLabelHidden placeholder="Command" controlClassName="terminal-command reserves-keyboard" width="100%" rows={1} value={command}
           enterKeyHint="go" hasAutoCorrect={false} hasSpellCheck={false} autoCapitalize="none"
           onChange={value => { setCommand(value); setError(''); }} />
-        <Button type="submit" label="Run command" size="sm" isLoading={writing} isDisabled={writing || !command.trim()} />
-      </VStack>
+        <Button type="submit" label="Run command" size="sm" isLoading={writing} isDisabled={!canSubmit} />
+      </HStack>
     </form>}
   </VStack>;
 }

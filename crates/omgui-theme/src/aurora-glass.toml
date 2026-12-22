@@ -20,9 +20,7 @@ raised = "#303236"
 hover = "#ffffff12"
 pressed = "#ffffff23"
 selected = "#ffffff19"
-line = "#ffffff1a"
 "line.strong" = "#ffffff33"
-"line.control" = "#ffffff42"
 
 text = "#f3f4f5"
 "text.2" = "#bfc1c6"
@@ -89,30 +87,22 @@ chip = 7
 card = 12
 composer = 20
 
-[style.container.raised.base]
-border = "line"
-
 [style.container.popup.base]
 bg = "#1c1d20"
-border = "line.strong"
 shadow_y = 12
 shadow_blur = 36
 
 [style.container.well.base]
 bg = "#0a0b0d"
-border = "line"
 
 [style.container.composer.base]
 bg = "#282a2e"
-border = "line.strong"
 shadow = "shadow"
 shadow_y = 6
 shadow_blur = 22
 
 [style.button.new_session.base]
 bg = "text@0.08"
-border = "line.strong"
-border_width = 1
 fg = "text"
 
 [style.button.new_session.hover]
@@ -120,9 +110,6 @@ bg = "text@0.14"
 
 [style.button.new_session.pressed]
 bg = "text@0.18"
-
-[style.button.secondary.hover]
-border = "text@0.45"
 
 [style.button.row.selected_hover]
 bg = "text@0.15"

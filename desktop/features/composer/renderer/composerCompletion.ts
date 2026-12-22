@@ -11,31 +11,22 @@ export interface CompletionToken {
 }
 
 const commandName = /^\S+$/u;
-export const modelRoleCommand = {name: 'role', description: 'Choose a model role'} satisfies ComposerCommand;
-export const draftModelCommands: readonly ComposerCommand[] = [
+export const modelRoleCommand = {name: 'role', description: 'Choose a model role'} as const satisfies ComposerCommand;
+export const draftModelCommands = [
   {name: 'model', aliases: ['models'], description: 'Choose the model for the next session'},
   {name: 'switch', description: 'Choose the model for the next session'},
   modelRoleCommand,
   {name: 'effort', description: 'Choose the model’s reasoning effort for the next session'},
-];
-type ModelCommand = 'model' | 'switch' | 'role' | 'effort';
+] as const satisfies readonly ComposerCommand[];
+type ModelCommand = typeof draftModelCommands[number]['name'];
 const modelArgumentPrefix = /^([ \t]*\/([a-z]+)[ \t]+)(\S*)$/iu;
 const modelCommandPrefix = /^[ \t]*\/([a-z]+)(?=[ \t\r\n]|$)/iu;
 
-function modelCommand(name: string): ModelCommand | undefined {
-  switch (name.toLowerCase()) {
-    case 'models': return 'model';
-    case 'model': return 'model';
-    case 'switch': return 'switch';
-    case 'role': return 'role';
-    case 'effort': return 'effort';
-  }
+function findCommand<T extends ComposerCommand>(commands: readonly T[], command: string) {
+  const name = command.toLowerCase();
+  return commands.find(row => row.name.toLowerCase() === name || row.aliases?.some(alias => alias.toLowerCase() === name));
 }
 
-function supportsArgument(command: string, commands: readonly ComposerCommand[]): boolean {
-  const name = command.toLowerCase();
-  return commands.some(row => row.name.toLowerCase() === name || row.aliases?.some(alias => alias.toLowerCase() === name));
-}
 const slashPrefix = /^(\s*)\/(\S*)$/u;
 const slashSuffix = /^\S*/u;
 const maxCommandToken = 768;
@@ -45,8 +36,8 @@ export function slashCompletion(text: string, start: number, end: number, comman
   const prefix = text.slice(0, start);
   const match = slashPrefix.exec(prefix);
   const argument = !match && modelArgumentPrefix.exec(prefix);
-  const name = argument ? modelCommand(argument[2]) : undefined;
-  if (!match && !(argument && name && supportsArgument(argument[2], commands))) return null;
+  const name = argument ? findCommand(draftModelCommands, argument[2])?.name : undefined;
+  if (!match && !(argument && name && findCommand(commands, argument[2]))) return null;
   const tail = slashSuffix.exec(text.slice(start, start + maxCommandToken))![0];
   end += tail.length;
   if (text[end] && !/\s/u.test(text[end])) return null;
@@ -102,13 +93,13 @@ export function modelArgumentSuggestions(token: CompletionToken, {models, roles,
 
 export function draftModelCommand(text: string): ModelCommand | undefined {
   const name = modelCommandPrefix.exec(text)?.[1];
-  return name ? modelCommand(name) : undefined;
+  return name ? findCommand(draftModelCommands, name)?.name : undefined;
 }
 
 export function draftModelSelection(text: string, choices: ArgumentChoices):
     {kind: 'model' | 'role' | 'effort'; value: string; modelEffort?: string} | null {
   const match = /^[ \t]*\/([a-z]+)[ \t]+(\S+)[ \t]*$/iu.exec(text);
-  const kind = match && modelCommand(match[1]);
+  const kind = match && findCommand(draftModelCommands, match[1])?.name;
   if (!match || !kind) return null;
   const value = match[2];
   if (kind === 'role' || kind === 'effort') {

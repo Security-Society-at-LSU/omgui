@@ -8,6 +8,7 @@
     "features/preferences/renderer/chooseProjectFolder.ts",
     "features/preferences/renderer/client.ts",
     "features/preferences/renderer/composerGlowSettings.ts",
+    "features/preferences/renderer/configScope.ts",
     "features/preferences/renderer/slots.ts",
     "features/preferences/renderer/wiring.ts",
     "features/preferences/shared/preferences.ts",

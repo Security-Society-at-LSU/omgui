@@ -1,5 +1,5 @@
-import {adjacentPane, decodeLayout, findNode, MAX_RATIO, MIN_RATIO} from '../shared/layout';
-import {LEGACY_TILE_IDS, resolveTileId, type LayoutState, type Pane, type Tile, type Tree} from '../shared/api';
+import {adjacentPane, decodeLayout, findNode, isLegacyComposer, MAX_RATIO, MIN_RATIO, type StoredLayout} from '../shared/layout';
+import {resolveTileId, type LayoutState, type Pane, type Tile, type Tree} from '../shared/api';
 import {userTileFromProfile, userTileProfileWriter} from '../../user-tiles/shared/api';
 import type {ProfileHiddenStack, ProfileLayout, ProfileLayoutTile} from '../../profiles/shared/api';
 import type {LayoutSnapshot} from './model';
@@ -7,15 +7,10 @@ import type {LayoutSnapshot} from './model';
 type RecordValue = Record<string, unknown>;
 
 const PROFILE_BAR_TAB = /^bar\.[a-z0-9-]+$/;
-const PROFILE_TAB_IDS: ReadonlyMap<Tile, string> = new Map(
-  Object.entries(LEGACY_TILE_IDS).map(([legacy, tile]) => [tile, legacy] as const),
-);
 
 export function profileTabToTile(tab: string, newInstanceId: () => string = () => crypto.randomUUID()): Tile | null {
-  const user = userTileFromProfile(tab, newInstanceId);
-  if (user) return resolveTileId(user);
-  if (PROFILE_BAR_TAB.test(tab)) return 'buttons';
-  return resolveTileId(tab);
+  if (PROFILE_BAR_TAB.test(tab)) return 'profiles';
+  return resolveTileId(userTileFromProfile(tab, newInstanceId) ?? tab);
 }
 
 function profileRatio(ratio: number): number {
@@ -29,22 +24,17 @@ export function profileLayoutToElectronLayout(
   let panes = 0;
   let splits = 0;
   const paneByTab = new Map<string, string>();
-  const paneRecords = new Map<string, {tabs: string[]}>();
-  let firstPane: string | undefined;
-  let chatPane: string | undefined;
+  const mainPanes: ReturnType<typeof stack>[] = [];
 
-  function stack(rawTabs: readonly string[], active: number): {id: string; tabs: string[]; active: string} {
-    const id = `pane-${++panes}`;
-    const tabs: string[] = [];
-    let selected: string | undefined;
-    rawTabs.forEach((raw, index) => {
-      const tile = profileTabToTile(raw, newInstanceId);
-      if (!tile) return;
-      tabs.push(tile);
-      if (index === active) selected = tile;
-    });
+  function resolveTab(raw: string) {
+    return isLegacyComposer(raw) ? raw : profileTabToTile(raw, newInstanceId);
+  }
+
+  function stack(rawTabs: readonly string[], active: number) {
+    const mapped = rawTabs.map(resolveTab);
+    const tabs = mapped.filter(tile => tile !== null);
     if (!tabs.length) tabs.push('unknown');
-    return {id, tabs, active: selected ?? tabs[0]};
+    return {type: 'pane', id: `pane-${++panes}`, tabs, active: mapped[active] ?? tabs[0]};
   }
 
   function convert(node: ProfileLayoutTile): RecordValue {
@@ -55,31 +45,26 @@ export function profileLayoutToElectronLayout(
       };
     }
     const pane = stack(node.tabs, node.active);
-    firstPane ??= pane.id;
-    if (pane.tabs.includes('chat')) chatPane ??= pane.id;
+    mainPanes.push(pane);
     for (const raw of node.tabs) if (!paneByTab.has(raw)) paneByTab.set(raw, pane.id);
-    const record = {type: 'pane', ...pane};
-    paneRecords.set(pane.id, record);
-    return record;
+    return pane;
   }
 
   const root = convert(layout.main);
-  const focus = chatPane ?? firstPane!;
-  const hidden: RecordValue[] = layout.hidden.map(entry => {
+  const focused = mainPanes.find(pane => pane.tabs.includes('chat')) ?? mainPanes[0];
+  const hidden = layout.hidden.map(entry => {
     const pane = stack(entry.tabs, entry.active);
     const beside = paneByTab.get(entry.beside);
-    return beside
-      ? {type: 'pane', ...pane, placement: {
-        split: `split-${++splits}`, beside, axis: entry.axis, ratio: profileRatio(entry.ratio), after: entry.after,
-      }}
-      : {type: 'pane', ...pane};
+    if (!beside) return pane;
+    return {...pane, placement: {
+      split: `split-${++splits}`, beside, axis: entry.axis, ratio: profileRatio(entry.ratio), after: entry.after,
+    }};
   });
-  const focused = paneRecords.get(focus)!;
-  for (const window of layout.windows) {
-    const tile = profileTabToTile(window.tab, newInstanceId);
+  for (const {tab} of layout.windows) {
+    const tile = resolveTab(tab);
     if (tile) focused.tabs.push(tile);
   }
-  return decodeLayout({root, focus, locked: false, maximized: null, hidden});
+  return decodeLayout({root, focus: focused.id, locked: false, maximized: null, hidden});
 }
 
 export function electronLayoutToProfileLayout(state: LayoutState): ProfileLayout {
@@ -88,7 +73,7 @@ export function electronLayoutToProfileLayout(state: LayoutState): ProfileLayout
   function tab(tile: Tile): string {
     let mapped = tabs.get(tile);
     if (mapped) return mapped;
-    mapped = userTab(tile) ?? PROFILE_TAB_IDS.get(tile) ?? tile;
+    mapped = userTab(tile) ?? tile;
     tabs.set(tile, mapped);
     return mapped;
   }
@@ -118,6 +103,19 @@ export function electronLayoutToProfileLayout(state: LayoutState): ProfileLayout
   return {main, hidden, windows: []};
 }
 
-export function profileLayoutForSave(snapshot: LayoutSnapshot | undefined): ProfileLayout | undefined {
-  return snapshot?.dirty ? electronLayoutToProfileLayout(snapshot.layout) : undefined;
+export function restoreLayoutSnapshot(raw: unknown): LayoutSnapshot {
+  const {profile, ...layout} = decodeLayout(raw);
+  return {layout, profileSlug: profile?.slug, dirty: profile?.dirty ?? false};
+}
+
+export function storedLayout({layout, profileSlug, dirty}: LayoutSnapshot): StoredLayout {
+  return profileSlug ? {...layout, profile: {slug: profileSlug, dirty}} : layout;
+}
+
+export function profileLayoutForSave(snapshot: LayoutSnapshot | undefined, activeSlug: string): ProfileLayout | undefined {
+  if (!snapshot?.dirty) return;
+  if (snapshot.profileSlug !== activeSlug) {
+    throw new Error('The layout belongs to another profile. Use Save profile as to keep it, or Apply saved layout to discard it.');
+  }
+  return electronLayoutToProfileLayout(snapshot.layout);
 }

@@ -3,7 +3,7 @@ import {EventEmitter} from 'node:events';
 import {test, mock} from 'node:test';
 import type {BrowserWindow} from 'electron';
 import {accountsRequests} from '../shared/wiring';
-import type {AccountLoginState} from '../shared/api';
+import type {AccountLoginState, NativeAccountLoginState} from '../shared/api';
 import {createOmguiBridge} from '../../../app/composition/bridge';
 import type {DesktopHandle} from '../../../app/host/api';
 import {registerAccounts, type AccountsNative} from './accounts';
@@ -33,23 +33,28 @@ function setup(native: AccountsNative) {
   return {invoke, opened, copied};
 }
 
+function loginState(overrides: Partial<NativeAccountLoginState> = {}) {
+  return JSON.stringify({
+    sessionId,
+    seq: 2,
+    phase: 'browser',
+    url: 'https://auth.example/authorize',
+    copyUrl: 'http://localhost:8123/launch-secret',
+    urlSeq: 2,
+    autoOpen: true,
+    instructions: null,
+    progress: null,
+    prompt: null,
+    account: null,
+    error: null,
+    ...overrides,
+  });
+}
+
 function baseNative(overrides: Partial<AccountsNative> = {}): AccountsNative {
   return {
     accountsList: async () => '[]',
-    accountsLogin: async () => JSON.stringify({
-      sessionId,
-      seq: 2,
-      phase: 'browser',
-      url: 'https://auth.example/authorize',
-      copyUrl: 'http://localhost:8123/launch-secret',
-      urlSeq: 2,
-      autoOpen: true,
-      instructions: null,
-      progress: null,
-      prompt: null,
-      account: null,
-      error: null,
-    }),
+    accountsLogin: async () => loginState(),
     accountsLoginUpdates: async () => null,
     accountsLoginInput: async () => {},
     accountsLoginCancel: async () => {},
@@ -68,19 +73,12 @@ test('auto-opens login URL once via shell.openExternal, hides copyUrl from rende
   const {invoke, opened, copied} = setup(baseNative({
     accountsLoginUpdates: async () => {
       pollCount++;
-      return JSON.stringify({
-        sessionId,
+      return loginState({
         seq: pollCount === 1 ? 3 : 4,
         phase: pollCount === 1 ? 'browser' : 'succeeded',
-        url: 'https://auth.example/authorize',
-        copyUrl: 'http://localhost:8123/launch-secret',
-        urlSeq: 2,
-        autoOpen: true,
-        instructions: null,
+        urlSeq: pollCount === 1 ? 2 : 4,
         progress: 'Checking browser…',
-        prompt: null,
         account: pollCount === 1 ? null : 'Personal',
-        error: null,
       });
     },
   }));
@@ -105,7 +103,85 @@ test('auto-opens login URL once via shell.openExternal, hides copyUrl from rende
 
   const done = await invoke(win1, accountsRequests.accountsLoginUpdates.channel, sessionId, 3, 0) as AccountLoginState;
   assert.equal(done.phase, 'succeeded');
+  assert.equal(opened.length, 2);
   await assert.rejects(invoke(win1, accountsRequests.accountsLoginOpenUrl.channel, sessionId), /already ended/);
+});
+
+function deferredLogin() {
+  let resolve!: (value: string) => void;
+  const promise = new Promise<string>(done => { resolve = done; });
+  return {promise, resolve};
+}
+
+for (const action of ['cancel', 'replace', 'continue']) {
+  test(`a delayed login poll only opens a URL for a current session (${action})`, async () => {
+    const window = fakeWindow(1);
+    const key = {harness: 'omp', provider: 'anthropic'};
+    const poll = deferredLogin();
+    const updates = mock.fn(() => poll.promise);
+    const {invoke, opened} = setup(baseNative({
+      accountsLogin: async () => loginState({phase: 'starting', url: null, urlSeq: null}),
+      accountsLoginUpdates: updates,
+    }));
+    await invoke(window, accountsRequests.accountsLogin.channel, key);
+    const pending = invoke(window, accountsRequests.accountsLoginUpdates.channel, sessionId, 2, 1000);
+    assert.equal(updates.mock.callCount(), 1);
+    if (action === 'cancel') await invoke(window, accountsRequests.accountsLoginCancel.channel, sessionId);
+    if (action === 'replace') await invoke(window, accountsRequests.accountsLogin.channel, key);
+    poll.resolve(loginState({seq: 3, urlSeq: 3}));
+    const result = await pending;
+    if (action === 'continue') {
+      assert.ok(result);
+      assert.deepEqual(opened, ['https://auth.example/authorize']);
+    } else {
+      assert.equal(result, null);
+      assert.deepEqual(opened, []);
+    }
+    if (action === 'cancel') {
+      assert.equal(await invoke(window, accountsRequests.accountsLoginUpdates.channel, sessionId, 2, 0), null);
+      assert.equal(updates.mock.callCount(), 1);
+    }
+  });
+}
+
+test('a pending login cannot open a URL after navigation', async () => {
+  const window = fakeWindow(1);
+  const cancelled: string[] = [];
+  const start = deferredLogin();
+  const {invoke, opened} = setup(baseNative({
+    accountsLogin: async () => start.promise,
+    accountsLoginCancel: async (_, id) => { cancelled.push(id); },
+  }));
+  const pending = invoke(window, accountsRequests.accountsLogin.channel, {harness: 'omp', provider: 'anthropic'});
+  (window.webContents as EventEmitter).emit('did-start-navigation', {isMainFrame: true});
+  start.resolve(loginState());
+  await assert.rejects(pending, /no longer available/);
+  assert.deepEqual(cancelled, [sessionId]);
+  assert.deepEqual(opened, []);
+});
+
+test('a duplicate start leaves the first pending login intact', async () => {
+  const window = fakeWindow(1);
+  const key = {harness: 'omp', provider: 'anthropic'};
+  const start = deferredLogin();
+  const accountsLogin = mock.fn(() => start.promise);
+  const {invoke, opened} = setup(baseNative({accountsLogin}));
+  const pending = invoke(window, accountsRequests.accountsLogin.channel, key);
+  await assert.rejects(invoke(window, accountsRequests.accountsLogin.channel, key), /already starting/);
+  start.resolve(loginState());
+  await pending;
+  assert.equal(accountsLogin.mock.callCount(), 1);
+  assert.deepEqual(opened, ['https://auth.example/authorize']);
+});
+
+test('terminal login states may retain a URL but never launch it', async () => {
+  const window = fakeWindow(1);
+  const key = {harness: 'omp', provider: 'anthropic'};
+  const {invoke, opened} = setup(baseNative({
+    accountsLogin: async () => loginState({phase: 'cancelled'}),
+  }));
+  await invoke(window, accountsRequests.accountsLogin.channel, key);
+  assert.deepEqual(opened, []);
 });
 
 test('sign-out tickets are window-scoped and single-use', async () => {

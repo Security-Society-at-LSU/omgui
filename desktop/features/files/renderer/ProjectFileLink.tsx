@@ -1,9 +1,8 @@
 import type {ProjectFileLinkProps} from './api';
 import {useState} from 'react';
 import {createPortal} from 'react-dom';
-import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
-import {VStack} from '@astryxdesign/core/Layout';
-import {Link} from '@astryxdesign/core/Link';
+import {Dialog, DialogHeader} from '../../../ui/TileDialog';
+import {Link, VStack} from '@astryxdesign/core';
 import {ProjectFilePreview} from './FilesPanel';
 
 export function ProjectFileLink({session, path, children}: ProjectFileLinkProps) {

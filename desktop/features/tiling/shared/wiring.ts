@@ -1,5 +1,7 @@
 import {DETACHED_DOCUMENT_RESOURCE_TYPES, type LayoutState} from './api';
-import {readLayout} from './layout';
+import {readLayout, repairLayout, type RepairedLayout} from './layout';
+
+export type {RepairedLayout};
 
 export const DETACHED_DOCUMENT_URL = 'about:blank';
 
@@ -9,4 +11,8 @@ export function isDetachedDocumentResourceType(resourceType: string): resourceTy
 
 export function parseLayout(raw: unknown): LayoutState | null {
   return readLayout(raw, false);
+}
+
+export function parseSavedLayout(raw: unknown): RepairedLayout | null {
+  return repairLayout(raw);
 }

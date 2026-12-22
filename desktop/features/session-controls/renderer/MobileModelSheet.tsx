@@ -1,192 +1,112 @@
-import {useSlots} from './slots';
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-import {useId, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {BottomSheet} from '@astryxdesign/core/BottomSheet';
-import {Icon} from '@astryxdesign/core/Icon';
-import {VStack} from '@astryxdesign/core/Layout';
-import {List, ListItem} from '@astryxdesign/core/List';
-import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
-import {Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
+import {useId, useState, type KeyboardEventHandler, type ReactNode} from 'react';
+import {
+  BottomSheet, Button, Icon, List, ListItem, SegmentedControl, SegmentedControlItem, Text, TextInput, VStack,
+} from '@astryxdesign/core';
 import {InputIcon} from '../../../ui/InputIcons';
 import {modelMark} from './ModelMarks';
-import type {ModelPickerOptionPlan} from './modelIdentity';
+import {filterModels, type ModelPickerOptionPlan} from './modelIdentity';
+import {useSlots} from './slots';
 
-interface MobileModelSheetProps {
+type EffortOption = {value: string; label: string};
+
+export interface ModelPickerProps {
   isDefaultOpen: boolean;
   modelLabel: string | null;
-  effortLabel: string | null;
   models: readonly ModelPickerOptionPlan[];
   hasSearch: boolean;
   feedback?: {text: string; error: boolean};
   model: string;
   onModel: (value: string) => void;
-  efforts: readonly {value: string; label: string}[];
-  effort: string;
-  onEffort: (value: string) => void;
-  effortNote?: string;
   isDisabled: boolean;
-  isEffortDisabled: boolean;
+  effort: {
+    options: readonly EffortOption[];
+    value: string;
+    onChange: (value: string) => void;
+    disabledMessage?: string;
+    isDisabled: boolean;
+  };
 }
 
-export function MobileModelSheet({
-  isDefaultOpen,
-  modelLabel,
-  effortLabel,
-  models,
-  hasSearch,
-  feedback,
-  model,
-  onModel,
-  efforts,
-  effort,
-  onEffort,
-  effortNote,
-  isDisabled,
-  isEffortDisabled,
-}: MobileModelSheetProps) {
-  const {SheetTitle} = useSlots();
-  const [open, setOpen] = useState(isDefaultOpen);
+export function useModelPicker({models, hasSearch, effort}: ModelPickerProps, initialOpen = false) {
+  const [open, setOpen] = useState(initialOpen);
   const [query, setQuery] = useState('');
-  const modelHeadingId = useId();
-  const effortHeadingId = useId();
+  const effortLabel = effort.options.length ? effort.options.find(item => item.value === effort.value)?.label ?? 'Default' : null;
 
-  const close = () => {
-    setOpen(false);
-    setQuery('');
-  };
+  function resetSearch(next: boolean) {
+    if (!next) setQuery('');
+  }
+  function onOpenChange(next: boolean) {
+    setOpen(next);
+    resetSearch(next);
+  }
+  function search(size: 'sm' | 'md', onKeyDown?: KeyboardEventHandler<HTMLInputElement>) {
+    return hasSearch && <TextInput label="Search models" isLabelHidden placeholder="Search models"
+      value={query} onChange={setQuery} size={size} onKeyDown={onKeyDown} autoComplete="off" hasSpellCheck={false} />;
+  }
+  return {open, setOpen, onOpenChange, search, resetSearch, effortLabel, ...filterModels(models, hasSearch ? query : '')};
+}
 
-  const trimmedQuery = hasSearch ? query.trim().toLowerCase() : '';
-  const isFiltering = trimmedQuery.length > 0;
-  const filteredModels = isFiltering
-    ? models.filter(
-        item =>
-          item.isAction ||
-          item.searchLabel.toLowerCase().includes(trimmedQuery),
-      )
-    : models;
-  const hasMatchingModel = isFiltering && filteredModels.some(item => !item.isAction);
+function ChoiceSection({title, children}: {title: string; children: ReactNode}) {
+  const heading = useId();
+  return <VStack as="section" gap={2} aria-labelledby={heading}>
+    <Text type="supporting" as="h3" id={heading}>{title}</Text>
+    {children}
+  </VStack>;
+}
 
-  return (
-    <>
-      {modelLabel !== null && (
-        <Button
-          label={`Model: ${modelLabel}`}
-          variant="ghost"
-          size="sm"
-          className="session-control-trigger mobile-model-trigger"
-          aria-haspopup="dialog"
-          aria-expanded={open}
-          icon={<InputIcon name="model" />}
-          endContent={<InputIcon name="down" />}
-          onClick={() => setOpen(true)}
-        >
-          {modelLabel}
-        </Button>
-      )}
-      {effortLabel !== null && (
-        <Button
-          label={`Reasoning effort: ${effortLabel}`}
-          variant="ghost"
-          size="sm"
-          className="session-control-trigger mobile-model-trigger"
-          aria-haspopup="dialog"
-          aria-expanded={open}
-          icon={<InputIcon name="effort" />}
-          endContent={<InputIcon name="down" />}
-          onClick={() => setOpen(true)}
-        >
-          {effortLabel}
-        </Button>
-      )}
-      <BottomSheet label="Model & reasoning" isOpen={open} height={hasSearch ? 'tall' : 'hug'} onOpenChange={next => { if (!next) close(); }}>
-        <VStack gap={3} className="mobile-model-sheet-body">
-          <SheetTitle title="Model & reasoning" close={close} />
-          {feedback && <Text role={feedback.error ? 'alert' : 'status'} type="supporting">{feedback.text}</Text>}
-          {models.length > 0 && (
-            <VStack as="section" gap={2} aria-labelledby={modelHeadingId}>
-              <Text type="supporting" color="secondary" as="h3" id={modelHeadingId}>
-                Model
-              </Text>
-              {hasSearch && (
-                <TextInput
-                  label="Search models"
-                  isLabelHidden
-                  placeholder="Search models"
-                  size="md"
-                  value={query}
-                  onChange={setQuery}
-                  autoComplete="off"
-                  hasSpellCheck={false}
-                />
-              )}
-              {isFiltering && !hasMatchingModel && (
-                <Text role="status" color="secondary">
-                  No matching models
-                </Text>
-              )}
-              {filteredModels.length > 0 && (
-                <List aria-label="Model" edge="flush" density="compact" className="mobile-model-list">
-                  {filteredModels.map(item => {
-                    const selected = !item.isAction && item.value === model;
-                    return (
-                      <ListItem
-                        key={item.value}
-                        label={item.displayLabel}
-                        description={item.description}
-                        startContent={item.isAction ? undefined : modelMark(item.brand)}
-                        endContent={selected ? <Icon icon="check" size="sm" /> : undefined}
-                        isSelected={selected}
-                        isDisabled={isDisabled}
-                        onClick={() => onModel(item.value)}
-                      />
-                    );
-                  })}
-                </List>
-              )}
-            </VStack>
-          )}
-          {efforts.length > 0 && (
-            <VStack as="section" gap={2} aria-labelledby={effortHeadingId}>
-              <Text type="supporting" color="secondary" as="h3" id={effortHeadingId}>
-                Reasoning effort
-              </Text>
-              {efforts.length > 4 || efforts.some(item => item.label.length > 7) ? (
-                <List aria-label="Reasoning effort" edge="flush" density="compact">
-                  {efforts.map(item => <ListItem key={item.value} label={item.label} isSelected={item.value === effort}
-                    endContent={item.value === effort ? <Icon icon="check" size="sm" /> : undefined}
-                    isDisabled={isEffortDisabled} onClick={() => onEffort(item.value)} />)}
-                </List>
-              ) : <SegmentedControl
-                label="Reasoning effort"
-                size="md"
-                layout="fill"
-                value={effort}
-                isDisabled={isEffortDisabled}
-                onChange={onEffort}
-              >
-                {efforts.map(item => (
-                  <SegmentedControlItem key={item.value} value={item.value} label={item.label} />
-                ))}
-              </SegmentedControl>}
-              {effortNote ? (
-                <Text type="supporting" color="secondary">
-                  {effortNote}
-                </Text>
-              ) : null}
-            </VStack>
-          )}
-          <Button
-            label="Done"
-            variant="primary"
-            size="lg"
-            width="100%"
-            onClick={close}
-          />
-        </VStack>
-      </BottomSheet>
-    </>
-  );
+function choiceList(label: string, items: readonly (ModelPickerOptionPlan | EffortOption)[], value: string,
+  disabled: boolean, select: (value: string) => void, className?: string) {
+  return <List aria-label={label} edge="flush" density="compact" className={className}>
+    {items.map(item => {
+      const model = 'displayLabel' in item ? item : undefined;
+      const selected = !model?.isAction && item.value === value;
+      return <ListItem key={item.value} label={'displayLabel' in item ? item.displayLabel : item.label}
+        description={model?.description} startContent={model && !model.isAction ? modelMark(model.brand) : undefined}
+        endContent={selected ? <Icon icon="check" size="sm" /> : undefined} isSelected={selected}
+        isDisabled={disabled} onClick={() => select(item.value)} />;
+    })}
+  </List>;
+}
+
+export function MobileModelSheet(props: ModelPickerProps) {
+  const {modelLabel, models, hasSearch, feedback, model, onModel, isDisabled, effort} = props;
+  const {SheetTitle} = useSlots();
+  const {open, onOpenChange, search, filteredModels, noMatches, effortLabel} = useModelPicker(props, props.isDefaultOpen);
+  const {options, disabledMessage, ...selection} = effort;
+  const longEffortList = options.length > 4 || options.some(item => item.label.length > 7);
+  const close = () => onOpenChange(false);
+
+  function trigger(icon: 'model' | 'effort', label: string, value: string | null) {
+    return value !== null && <Button label={`${label}: ${value}`} variant="ghost" size="sm"
+      className="session-control-trigger mobile-model-trigger" aria-haspopup="dialog" aria-expanded={open}
+      icon={<InputIcon name={icon} />} endContent={<InputIcon name="down" />} onClick={() => onOpenChange(true)}>
+      {value}
+    </Button>;
+  }
+
+  return <>
+    {trigger('model', 'Model', modelLabel)}
+    {trigger('effort', 'Reasoning effort', effortLabel)}
+    <BottomSheet label="Model & reasoning" isOpen={open} height={hasSearch ? 'tall' : 'hug'} onOpenChange={next => { if (!next) close(); }}>
+      <VStack gap={3} className="mobile-model-sheet-body">
+        <SheetTitle title="Model & reasoning" close={close} />
+        {feedback && <Text role={feedback.error ? 'alert' : 'status'} type="supporting">{feedback.text}</Text>}
+        {models.length > 0 && <ChoiceSection title="Model">
+          {search('md')}
+          {noMatches && <Text role="status" color="secondary">No matching models</Text>}
+          {filteredModels.length > 0 && choiceList('Model', filteredModels, model, isDisabled, onModel, 'mobile-model-list')}
+        </ChoiceSection>}
+        {options.length > 0 && <ChoiceSection title="Reasoning effort">
+          {longEffortList ? choiceList('Reasoning effort', options, effort.value, effort.isDisabled, effort.onChange) :
+            <SegmentedControl label="Reasoning effort" size="md" layout="fill" {...selection}>
+              {options.map(item => <SegmentedControlItem key={item.value} {...item} />)}
+            </SegmentedControl>}
+          {disabledMessage && <Text type="supporting">{disabledMessage}</Text>}
+        </ChoiceSection>}
+        <Button label="Done" variant="primary" size="lg" width="100%" onClick={close} />
+      </VStack>
+    </BottomSheet>
+  </>;
 }

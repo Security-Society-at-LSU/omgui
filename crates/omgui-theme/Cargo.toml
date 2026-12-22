@@ -7,13 +7,13 @@ publish.workspace = true
 
 [dependencies]
 omgui-exec = { workspace = true, features = ["paths"] }
-base64 = "0.22"
-fontdb = "0.23"
+base64 = "0.23"
+fontdb = "0.24"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 omgui-settings-api = { path = "../omgui-settings-api" }
 omgui-fs.workspace = true
 omgui-util-api.workspace = true
-resvg = { version = "0.45", default-features = false }
+resvg = { version = "0.51", default-features = false }
 roxmltree = "0.20"
 serde.workspace = true
 serde_json.workspace = true

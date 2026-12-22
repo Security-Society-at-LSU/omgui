@@ -46,5 +46,5 @@ test('placed buttons put the pinned composer bar first and show a button once', 
   assert.deepEqual(placedButtons(bars, buttons, 'composer').map(item => item.id), ['c', 'a']);
   assert.deepEqual(placedButtons(bars, buttons, 'topbar').map(item => item.id), ['b']);
   assert.deepEqual(placedButtons(bars, buttons, 'tile'), []);
-  assert.equal(BAR_PLACE_LABELS.tile, 'Tile');
+  assert.equal(BAR_PLACE_LABELS.tile, 'Workspace manager');
 });

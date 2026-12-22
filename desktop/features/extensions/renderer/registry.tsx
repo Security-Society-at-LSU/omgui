@@ -13,6 +13,7 @@ interface RendererExtension {
 }
 
 export function extensionRenderers(extensions: readonly RendererExtension[], registry: ExtensionRegistry = extensionRegistry) {
+  const useRevision = () => useSyncExternalStore(registry.subscribe, registry.snapshot, registry.snapshot);
   const slots = new Map<string, SlotComponent>();
   for (const extension of extensions) {
     const manifest = registry.get(extension.id);
@@ -26,7 +27,7 @@ export function extensionRenderers(extensions: readonly RendererExtension[], reg
   }
 
   function ExtensionSlot({slot, sessionId, notice, empty}: ExtensionSlotProps) {
-    useSyncExternalStore(registry.subscribe, registry.snapshot, registry.snapshot);
+    useRevision();
     const items = Array.from(registry.slots(slot));
     if (!items.length) return empty ?? null;
     return items.map(({id}, index) => {
@@ -40,14 +41,10 @@ export function extensionRenderers(extensions: readonly RendererExtension[], reg
     for (const extension of extensions) {
       if (!registry.isEnabled(extension.id)) continue;
       const views = extension.tiles?.(sessionId);
-      for (const tile of registry.get(extension.id)!.contributes.tiles ?? []) {
-        if (tile.view.kind === 'frame') {
-          renderers.set(tile.id, () => <ExtensionFrame tile={tile.id} registry={registry} />);
-          continue;
-        }
-        const render = views?.[tile.view.entry];
-        if (!render) throw new Error('Missing tile renderer: ' + tile.id);
-        renderers.set(tile.id, render);
+      for (const {id, view} of registry.get(extension.id)!.contributes.tiles ?? []) {
+        const render = view.kind === 'frame' ? () => <ExtensionFrame tile={id} registry={registry} /> : views?.[view.entry];
+        if (!render) throw new Error('Missing tile renderer: ' + id);
+        renderers.set(id, render);
       }
     }
     return (tile: string) => {
@@ -56,7 +53,7 @@ export function extensionRenderers(extensions: readonly RendererExtension[], reg
     };
   }
   function useExtensionTiles(sessionId: string | null) {
-    const revision = useSyncExternalStore(registry.subscribe, registry.snapshot, registry.snapshot);
+    const revision = useRevision();
     return useMemo(() => tileRenderers(sessionId), [sessionId, revision]);
   }
   return {ExtensionSlot, useExtensionTiles};

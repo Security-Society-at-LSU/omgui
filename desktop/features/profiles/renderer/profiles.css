@@ -1,27 +1,58 @@
-.profiles-tile,
-.buttons-tile {
-  inline-size: 100%;
-  block-size: 100%;
+.workspace-manager {
   min-inline-size: 0;
-  min-block-size: 0;
+  container: workspace / size;
   overflow: auto;
-  padding: var(--spacing-3);
   scrollbar-width: thin;
   overscroll-behavior: contain;
 }
 
-.profiles-tile .preferences-error,
-.buttons-tile .preferences-error {
-  color: var(--color-text-error);
-  overflow-wrap: anywhere;
+.workspace-manager > header {
+  flex: none;
+  max-block-size: 45%;
+  overflow: auto;
+  scrollbar-width: thin;
 }
 
-.profiles-tile .profiles-card,
-.buttons-tile .buttons-card {
-  padding: var(--spacing-3);
+.workspace-manager .workspace-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  align-content: start;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
 }
 
-.buttons-tile .buttons-step-code {
-  font-family: var(--font-family-code);
-  overflow-wrap: anywhere;
+@container workspace (block-size < 15rem) {
+  .workspace-manager > header,
+  .workspace-manager .workspace-editor {
+    flex: none;
+    max-block-size: none;
+    overflow: visible;
+  }
+}
+
+@container workspace (inline-size >= 52rem) {
+  .workspace-manager .workspace-editor {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
+  }
+}
+
+.workspace-manager [data-workspace-field] {
+  min-inline-size: 0;
+}
+
+.workspace-manager .workspace-profile-picker {
+  flex: 1 1 6rem;
+  min-inline-size: min(6rem, 100%);
+  max-inline-size: min(18rem, 100%);
+}
+
+@container workspace (inline-size < 19rem) {
+  .workspace-manager .workspace-profile-picker {
+    flex-basis: 100%;
+  }
+
+  .workspace-manager .workspace-save-layout {
+    flex-grow: 1;
+  }
 }

@@ -8,14 +8,13 @@
     "features/domain-screens/renderer/WorkflowsScreen.tsx",
     "features/domain-screens/renderer/client.ts",
     "features/domain-screens/renderer/domainScreenControls.tsx",
+    "features/domain-screens/renderer/groupModels.ts",
+    "features/domain-screens/renderer/modelDrafts.ts",
     "features/domain-screens/renderer/slots.ts",
     "features/domain-screens/renderer/wiring.ts",
     "features/domain-screens/shared/wiring.ts"
   ],
   "references": [
-    {
-      "path": "./tsconfig.project.feature.accounts.contracts.json"
-    },
     {
       "path": "./tsconfig.project.feature.domain-screens.contracts.json"
     },

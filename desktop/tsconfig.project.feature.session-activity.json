@@ -12,6 +12,7 @@
     "features/session-activity/renderer/client.ts",
     "features/session-activity/renderer/sessionActivityModel.ts",
     "features/session-activity/renderer/sessionActivityTree.ts",
+    "features/session-activity/renderer/sessionReaders.ts",
     "features/session-activity/renderer/sessionTimelineMetrics.ts",
     "features/session-activity/renderer/slots.ts",
     "features/session-activity/renderer/useSessionTimeline.ts",

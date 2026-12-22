@@ -1,9 +1,8 @@
 import {useEffect, useState} from 'react';
-import {VStack} from '@astryxdesign/core/Layout';
-import {Switch} from '@astryxdesign/core/Switch';
-import {Heading, Text} from '@astryxdesign/core/Text';
+import {Heading, Switch, Text, VStack} from '@astryxdesign/core';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {hostClient, rendererClient} from '../../../ui/client';
+import {useFormSubmission, type SaveFeedback} from '../../../ui/useFormAction';
 import {remoteFeed} from '../../../ui/remoteFeed';
 import {applyExtensionStates, EXTENSIONS_CHANGED, type ExtensionChange, type ExtensionSettingsApi, type ExtensionState} from '../shared/api';
 import {GrantPrompt} from './GrantPrompt';
@@ -25,23 +24,10 @@ export function useExtensionSettings() {
 
 export function ExtensionSettings() {
   const [states, setStates] = useState<ExtensionState[]>();
-  const [error, setError] = useState<string>();
-  const [busy, setBusy] = useState<string>();
+  const [{field, error}, setFeedback] = useState<SaveFeedback>({});
+  const {busy, run} = useFormSubmission(setFeedback, errorMessage);
   const desktop = hostClient().host === 'desktop';
-  useEffect(() => feed.subscribe(setStates, setError), []);
-  async function change({manifest, revision}: ExtensionState, action: ExtensionChange) {
-    setBusy(manifest.id);
-    setError(undefined);
-    try {
-      const updated = await client().extensionChange(manifest.id, revision, action);
-      applyExtensionStates([updated]);
-      setStates(current => current?.map(state => state.manifest.id === manifest.id ? updated : state));
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setBusy(undefined);
-    }
-  }
+  useEffect(() => feed.subscribe(setStates, error => setFeedback(current => ({...current, error}))), []);
   return <VStack gap={4}>
     <Heading level={2}>Extensions</Heading>
     {!desktop && <Text>Use the desktop app to change extensions and permissions.</Text>}
@@ -49,14 +35,19 @@ export function ExtensionSettings() {
     {!states && !error && <Text role="status">Loading extensions…</Text>}
     {states?.length === 0 && <Text>No extensions installed.</Text>}
     {states?.map(state => {
-      const {manifest, enabled} = state;
-      return <VStack key={manifest.id} as="section" gap={2}>
-        <Switch label={manifest.title} labelPosition="start" labelSpacing="spread" width="100%" value={enabled}
-          description={`${manifest.id} · ${manifest.version} · ${manifest.trust}`}
-          isLoading={busy === manifest.id} isDisabled={!desktop || !!busy}
-          onChange={value => void change(state, value ? 'enable' : 'disable')} />
-        <GrantPrompt state={state} busy={!desktop || !!busy} onGrant={() => void change(state, 'approve')}
-          onRevoke={() => void change(state, 'revoke')} />
+      const {manifest: {id, title, version, trust}, enabled, revision} = state;
+      const change = (action: ExtensionChange) => void run(async () => {
+        const updated = await client().extensionChange(id, revision, action);
+        applyExtensionStates([updated]);
+        setStates(current => current?.map(item => item.manifest.id === id ? updated : item));
+      }, id);
+      return <VStack key={id} as="section" gap={2}>
+        <Switch label={title} labelPosition="start" labelSpacing="spread" width="100%" value={enabled}
+          description={`${id} · ${version} · ${trust}`}
+          isLoading={busy && field === id} isDisabled={!desktop || busy}
+          onChange={value => change(value ? 'enable' : 'disable')} />
+        <GrantPrompt state={state} busy={!desktop || busy} onGrant={() => change('approve')}
+          onRevoke={() => change('revoke')} />
       </VStack>;
     })}
   </VStack>;

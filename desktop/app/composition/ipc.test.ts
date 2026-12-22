@@ -62,7 +62,7 @@ test('rejects unexpected IPC arguments, including a renderer-supplied project or
 });
 
 const layout = {
-  root: { type: 'pane', id: 'session', tabs: ['chat', 'composer'], active: 'chat' },
+  root: { type: 'pane', id: 'session', tabs: ['chat', 'session'], active: 'chat' },
   focus: 'session',
   locked: false,
   maximized: null,
@@ -74,7 +74,8 @@ test('saves a valid layout but rejects malformed or unbounded layout IPC payload
     null,
     JSON.stringify(layout),
     { ...layout, focus: 'missing' },
-    { ...layout, root: { ...layout.root, active: 'decisions' } },
+    { ...layout, root: { ...layout.root, active: 'files' } },
+    { ...layout, root: { ...layout.root, tabs: ['chat', 'composer'] } },
     { ...layout, root: { ...layout.root, tabs: ['chat', 'chat'] } },
     { ...layout, root: { ...layout.root, id: 'x'.repeat(MAX_LAYOUT_BYTES) } },
     { ...layout, path: '/tmp/other-config' },
@@ -91,15 +92,15 @@ test('preserves the original placement of a hidden pane in storage and IPC', () 
     }],
   };
   assert.deepEqual(requests.saveLayout.parse([withHidden]), [withHidden]);
-  assert.deepEqual(parseStoredLayout(Buffer.from(JSON.stringify(withHidden))), withHidden);
+  assert.deepEqual(parseStoredLayout(Buffer.from(JSON.stringify(withHidden))), {layout: withHidden, repaired: false});
 });
 
-test('corrupt and oversized stored layouts fall back without accepting a partial layout', () => {
+test('corrupt and oversized stored layouts are rejected and a dangling reference is repaired', () => {
   const json = JSON.stringify(layout);
-  assert.deepEqual(parseStoredLayout(Buffer.from(json)), layout);
+  assert.deepEqual(parseStoredLayout(Buffer.from(json)), {layout, repaired: false});
   assert.equal(parseStoredLayout(Buffer.alloc(0)), null);
   assert.equal(parseStoredLayout(Buffer.from(json.slice(0, -1))), null);
-  assert.equal(parseStoredLayout(Buffer.from(JSON.stringify({ ...layout, maximized: 'missing' }))), null);
+  assert.deepEqual(parseStoredLayout(Buffer.from(JSON.stringify({ ...layout, maximized: 'missing' }))), {layout, repaired: true});
   assert.equal(parseStoredLayout(Buffer.from(json.padEnd(MAX_LAYOUT_BYTES + 1))), null);
 });
 
@@ -113,6 +114,7 @@ test('opens only a granted tile window and consumes that grant once', () => {
   assert.equal(policy.take({ ...blankPopup, frameName }, 2), null);
   const expired = policy.authorize('chat', 'too-old', 3);
   assert.equal(policy.take({ ...blankPopup, frameName: expired }, 10_000), null);
+  assert.throws(() => bridgeRequests.authorizeTileWindow.parse(['composer']), /Invalid desktop tile/);
   assert.throws(() => bridgeRequests.authorizeTileWindow.parse(['../sidebar']), /Invalid desktop tile/);
 });
 
@@ -235,7 +237,7 @@ test('a user tile instance survives storage and can use the existing one-time po
     root: { ...layout.root, tabs: ['chat', instance], active: instance },
   };
   assert.deepEqual(requests.saveLayout.parse([withTile]), [withTile]);
-  assert.deepEqual(parseStoredLayout(Buffer.from(JSON.stringify(withTile))), withTile);
+  assert.deepEqual(parseStoredLayout(Buffer.from(JSON.stringify(withTile))), {layout: withTile, repaired: false});
   const [tile] = bridgeRequests.authorizeTileWindow.parse([instance]);
   const policy = tileWindowPolicy();
   const frameName = policy.authorize(tile, 'nonce', 0);

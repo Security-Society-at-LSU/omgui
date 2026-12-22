@@ -1,11 +1,25 @@
-import {hostPathError} from '../shared/tools';
+import {pollVisible} from '../../../ui/subscriptions';
+import {hostPathError, TOOLS_REFRESH_MS} from '../shared/tools';
 import type {
-  Availability, Capability, PeerRow, PluginAction, PluginActionKind, PluginDetails, PluginHarness, PluginRow,
+  Availability, Capability, HostPrompt, ToolsApi, ToolsSnapshot, PeerRow, PluginAction, PluginActionKind, PluginDetails, PluginHarness, PluginRow,
   ProviderStatus, RemoteHostRow, SandboxRun, ServerRow, ToolGroup, ToolRow,
 } from '../shared/api';
 
 export type ToolsSection = 'builtin' | 'plugins' | 'servers' | 'hosts' | 'peers';
 export type Tone = 'ok' | 'muted' | 'warn' | 'danger';
+
+export interface ToolHarness {id: string; label?: string; unavailableReason?: string | null}
+
+export function toolHarness(harnesses: readonly ToolHarness[], active: string | null, override = '') {
+  const target = override || active;
+  return harnesses.find(row => row.id === target);
+}
+
+export function toolGroups(snapshot: ToolGroup[], current: boolean, target?: ToolHarness) {
+  if (current && target && !target.unavailableReason) return snapshot;
+  const note = target?.unavailableReason ?? (target ? 'Loading tools…' : 'Choose a registered harness to inspect its built-in tools.');
+  return snapshot.map(group => group.key === 'harness' ? {...group, title: 'Harness tools', tools: [], note} : group);
+}
 
 export const COLLAPSE_AT = 8;
 export const PREVIEW = 6;
@@ -19,10 +33,10 @@ export function hit(query: string, ...texts: (string | null | undefined)[]): boo
 }
 
 export function shownGroups(groups: ToolGroup[], query: string): ToolGroup[] {
-  const filtering = Boolean(query.trim());
+  if (!query.trim()) return groups;
   return groups
     .map(group => ({...group, tools: group.tools.filter(tool => hit(query, tool.name, tool.description))}))
-    .filter(group => !filtering || group.tools.length > 0);
+    .filter(group => group.tools.length > 0);
 }
 
 export function shownServers(servers: ServerRow[], query: string): {server: ServerRow; tools: ToolRow[]}[] {
@@ -39,12 +53,8 @@ export function serverToolState(server: ServerRow): 'on' | 'off' | 'mixed' {
 }
 
 export function serverStatus(server: ServerRow): {label: string; tone: Tone} {
-  switch (server.status) {
-    case 'running': return {label: 'running', tone: 'ok'};
-    case 'starting': return {label: 'starting', tone: 'muted'};
-    case 'stopped': return {label: 'stopped', tone: 'muted'};
-    case 'error': return {label: `error: ${server.error ?? 'unknown'}`, tone: 'danger'};
-  }
+  if (server.status === 'error') return {label: `error: ${server.error ?? 'unknown'}`, tone: 'danger'};
+  return {label: server.status, tone: server.status === 'running' ? 'ok' : 'muted'};
 }
 
 export function availabilityTone(availability: Availability): Tone {
@@ -97,7 +107,7 @@ export function utc(atMs: number): string {
   return `${new Date(atMs).toISOString().slice(0, 19).replace('T', ' ')} UTC`;
 }
 
-export type StateFilter = 'any' | 'installed' | 'configured' | 'missing';
+type StateFilter = 'any' | 'installed' | 'configured' | 'missing';
 export interface PluginFilters {harness: PluginHarness | null; state: StateFilter; catalog: string | null; component: string | null}
 export const NO_FILTERS: PluginFilters = {harness: null, state: 'any', catalog: null, component: null};
 export const COMPONENT_KINDS: [string, string][] = [
@@ -123,23 +133,20 @@ export function hasComponent(details: PluginDetails | null | undefined, kind: st
   return details?.components?.some(component => component.kind === kind);
 }
 
-function pluginMatch(row: PluginRow, filters: PluginFilters, query: string, details?: PluginDetails): boolean | undefined {
-  if (filters.state === 'installed' && (row.installed === 'no' || row.installed === 'configured')) return false;
-  if (filters.state === 'configured' && row.installed !== 'configured') return false;
-  if (filters.state === 'missing' && row.installed !== 'no') return false;
-  if (filters.catalog !== null && row.catalog !== filters.catalog) return false;
-  if (!hit(query, row.name, row.id, row.publisher, row.description, row.catalog)) return false;
-  return filters.component === null || hasComponent(row.details ?? details, filters.component);
-}
-
 export function shownPlugins(
   harness: PluginHarness, installed: PluginRow[], available: PluginRow[], filters: PluginFilters, query: string,
   details: Record<string, {value?: PluginDetails}>,
 ) {
   let uninspected = 0;
   function matches(row: PluginRow) {
-    const inspected = filters.component && !row.details ? details[detailKey(harness, row)]?.value : undefined;
-    const match = pluginMatch(row, filters, query, inspected);
+    if (filters.state === 'installed' && (row.installed === 'no' || row.installed === 'configured')) return false;
+    if (filters.state === 'configured' && row.installed !== 'configured') return false;
+    if (filters.state === 'missing' && row.installed !== 'no') return false;
+    if (filters.catalog !== null && row.catalog !== filters.catalog) return false;
+    if (!hit(query, row.name, row.id, row.publisher, row.description, row.catalog)) return false;
+    if (filters.component === null) return true;
+    const inspected = row.details ?? (filters.component ? details[detailKey(harness, row)]?.value : undefined);
+    const match = hasComponent(inspected, filters.component);
     if (match === undefined) uninspected++;
     return match;
   }
@@ -174,12 +181,8 @@ export function pluginFacts(row: PluginRow): string {
   return metadata.join(' · ');
 }
 
-function scoped(harness: PluginHarness): boolean {
-  return harness !== 'codex' && harness !== 'antigravity';
-}
-
 export function actionFor(harness: PluginHarness, row: PluginRow, kind: PluginActionKind): PluginAction {
-  const scope = !scoped(harness) ? 'user' : kind === 'install' ? null : row.scope;
+  const scope = harness === 'codex' || harness === 'antigravity' ? 'user' : kind === 'install' ? null : row.scope;
   return {harness, kind, target: row.id, scope};
 }
 
@@ -210,4 +213,61 @@ export function sandboxRunSummary(run: SandboxRun): string {
 
 export function parseSshHosts(text: string): string[] {
   return text.split(/[,\s]+/u).filter(Boolean);
+}
+
+export function createToolsFeed(client: () => Pick<ToolsApi, 'toolsSnapshot' | 'toolsHostPrompts'>) {
+  type View = {
+    accept(value: ToolsSnapshot, waiting: HostPrompt[]): void;
+    report(error: string): void;
+  };
+  const groups = new Map<string, ReturnType<typeof group>>();
+  let prompts: Promise<HostPrompt[]> | undefined;
+  function readPrompts() {
+    if (prompts) return prompts;
+    const request = client().toolsHostPrompts();
+    queueMicrotask(() => { if (prompts === request) prompts = undefined; });
+    return prompts = request;
+  }
+
+  function group(project: string, harness: string | null) {
+    const views = new Set<View>();
+    let generation = 0;
+    let latest: ((view: View) => void) | undefined;
+    async function load(quiet: boolean) {
+      const current = ++generation;
+      try {
+        const [value, waiting] = await Promise.all([client().toolsSnapshot(project, harness), readPrompts()]);
+        if (current !== generation) return;
+        latest = view => view.accept(value, waiting);
+      } catch (cause) {
+        if (current !== generation || (quiet && latest)) return;
+        const error = String(cause);
+        latest = view => view.report(error);
+      }
+      for (const view of views) latest(view);
+    }
+    const stop = pollVisible(document, TOOLS_REFRESH_MS, load);
+    return {views, load, stop, join(view: View) {
+      views.add(view);
+      latest?.(view);
+    }};
+  }
+
+  function subscribe(project: string, harness: string | null, accept: View['accept'], report: View['report']) {
+    const key = JSON.stringify([project, harness]);
+    const entry = groups.get(key) ?? group(project, harness);
+    groups.set(key, entry);
+    const view = {accept, report};
+    entry.join(view);
+    return () => {
+      if (!entry.views.delete(view) || entry.views.size) return;
+      entry.stop();
+      groups.delete(key);
+    };
+  }
+  async function refresh(quiet = false) {
+    prompts = undefined;
+    await Promise.all(Array.from(groups.values(), entry => entry.load(quiet)));
+  }
+  return {subscribe, refresh};
 }
