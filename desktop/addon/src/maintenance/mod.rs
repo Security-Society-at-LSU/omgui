@@ -1,4 +1,6 @@
 pub mod updates;
+#[cfg(test)]
+mod tests;
 
 use napi::{Error, Result, Status};
 use napi_derive::napi;
