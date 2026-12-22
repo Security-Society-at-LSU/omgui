@@ -271,7 +271,7 @@ if (!supportsProjectTerminals) test('a platform without pinned cwd support canno
     /unavailable on this platform/);
 });
 
-if (linux) test('an idle read waits for output and releases on shutdown without leaking into the next shell', async t => {
+if (supportsProjectTerminals) test('an idle read waits for output and releases on shutdown without leaking into the next shell', async t => {
   const {host, roots} = await fixture(t);
   const start = (handle: string) => host.start({owner, session: harbor, handle, resolveRoot: () => roots.harbor, confirm: allow});
   await start('one');
