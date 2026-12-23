@@ -3,6 +3,8 @@ import {painter, type GlowState, type GlowUpdate} from './glowPainter';
 import type {VoiceSignal} from '../shared/api';
 import {useSlots as useSettings} from './slots';
 
+declare const process: {readonly env: {readonly NODE_ENV?: string}};
+
 type Props = {state: Exclude<GlowState, 'voice'> | undefined; voice: VoiceSignal | null};
 
 export function ComposerGlow({state, voice}: Props) {

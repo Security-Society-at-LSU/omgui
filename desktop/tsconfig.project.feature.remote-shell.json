@@ -1,5 +1,10 @@
 {
   "extends": "./tsconfig.composite.json",
+  "compilerOptions": {
+    "types": [
+      "node"
+    ]
+  },
   "files": [
     "features/remote-shell/host/remoteShell.ts",
     "features/remote-shell/host/wiring.ts",

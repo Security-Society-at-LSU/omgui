@@ -7,6 +7,8 @@ import {detachedDocumentCSP} from '../shared/detachedView';
 import type {Tile} from '../shared/api';
 import {appendMount} from '../../../ui/resizeOwners';
 
+declare const process: {readonly env: {readonly NODE_ENV?: string}};
+
 interface DetachedWindow {
   readonly popup: Window;
   readonly root: HTMLElement;

@@ -10,6 +10,7 @@ const root = fileURLToPath(new URL('../../desktop/', import.meta.url));
 const write = process.argv.includes('--write');
 const paths = globSync('{app,features,ui}/**/*.{ts,tsx,mts,cts}', {cwd: root}).map(path => path.replaceAll('\\', '/')).sort();
 const imports = new Map(paths.map(path => [path, new Set<string>()]));
+const styled = new Set<string>();
 const options = {moduleResolution: ts.ModuleResolutionKind.Bundler, resolveJsonModule: true};
 const cache = ts.createModuleResolutionCache(root, path => path, options);
 for (const [path, dependencies] of imports) {
@@ -17,6 +18,7 @@ for (const [path, dependencies] of imports) {
   const file = join(root, path);
   const source = ts.createSourceFile(path, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest);
   references(source, (_, specifier, __, url) => {
+    if (!url && specifier.endsWith('.css')) styled.add(path);
     if (url || !specifier.startsWith('.')) return;
     const {resolvedModule} = ts.resolveModuleName(specifier, file, options, ts.sys, cache);
     if (!resolvedModule) return;
@@ -38,12 +40,14 @@ function project(path: string) {
   return `feature.${feature}${contract ? '.contracts' : ''}`;
 }
 
-const projects = new Map<string, {files: string[]; dependencies: Set<string>}>();
+const projects = new Map<string, {files: string[]; dependencies: Set<string>; types: Set<string>}>();
 for (const [path, dependencies] of imports) {
   const name = project(path);
   let group = projects.get(name);
-  if (!group) projects.set(name, group = {files: [], dependencies: new Set()});
+  if (!group) projects.set(name, group = {files: [], dependencies: new Set(), types: new Set(name === 'tests' ? ['node'] : [])});
   group.files.push(path);
+  if (styled.has(path)) group.types.add('vite/client');
+  if (name !== 'shared' && !name.endsWith('.contracts') && path.includes('/host/')) group.types.add('node');
   for (const target of dependencies) {
     const other = project(target);
     if (other === name) continue;
@@ -57,17 +61,19 @@ function config(name: string) {
   return `tsconfig.project.${name}.json`;
 }
 
-function update(name: string, base: string, files: string[], dependencies: Iterable<string>) {
+function update(name: string, base: string, files: string[], dependencies: Iterable<string>, types: Iterable<string> = []) {
   const path = join(root, name);
   const references = [...dependencies].sort().map(dependency => ({path: `./${config(dependency)}`}));
-  const text = JSON.stringify({extends: `./tsconfig.${base}.json`, files, references}, null, 2) + '\n';
+  const ambient = [...types].sort();
+  const compilerOptions = ambient.length ? {types: ambient} : undefined;
+  const text = JSON.stringify({extends: `./tsconfig.${base}.json`, compilerOptions, files, references}, null, 2) + '\n';
   const present = existing.delete(name) || name === 'tsconfig.json';
   if (present && readFileSync(path, 'utf8').replaceAll('\r\n', '\n') === text) return;
   if (!write) throw new Error(`${name} is stale; run npm run typecheck:projects in desktop`);
   writeFileSync(path, text);
 }
 
-for (const [name, group] of projects) update(config(name), 'composite', group.files, group.dependencies);
+for (const [name, group] of projects) update(config(name), 'composite', group.files, group.dependencies, group.types);
 update('tsconfig.json', 'base', [], projects.keys());
 for (const name of existing) {
   if (!write) throw new Error(`${name} is obsolete; run npm run typecheck:projects in desktop`);
