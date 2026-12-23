@@ -10,7 +10,7 @@
   "scripts": {
     "postinstall": "node build/install-electron.mjs",
     "build:native": "node addon/build.mjs",
-    "typecheck": "tsc -b",
+    "typecheck": "node node_modules/typescript/bin/tsc -b",
     "typecheck:projects": "tsx --tsconfig ../tooling/tsconfig.json ../tooling/lint/projects.ts --write",
     "test": "npm run test:unit && npm run test:native",
     "test:unit": "tsx --tsconfig tsconfig.base.json --test \"{app,features,ui}/**/*.test.{ts,tsx}\" \"build/**/*.test.mjs\"",
@@ -20,7 +20,7 @@
     "start": "electron .",
     "theme:generate": "node ../crates/omgui-theme/tools/astryx-tokens.mjs",
     "theme:check": "node ../crates/omgui-theme/tools/astryx-tokens.mjs --check",
-    "test:tooling": "tsc -p ../tooling && node --experimental-strip-types ../tooling/verification/result-tests.ts tooling quiet",
+    "test:tooling": "node node_modules/typescript/bin/tsc -p ../tooling && node --experimental-strip-types ../tooling/verification/result-tests.ts tooling quiet",
     "lint": "tsx --tsconfig ../tooling/tsconfig.json ../tooling/lint/index.ts && tsx --tsconfig ../tooling/tsconfig.json ../tooling/lint/projects.ts && cargo run --quiet --locked --profile ci -p omgui-api-lint && knip",
     "lint:comments": "tsx --tsconfig ../tooling/tsconfig.json ../tooling/lint/index.ts --comments",
     "lint:imports": "tsx --tsconfig ../tooling/tsconfig.json ../tooling/lint/index.ts --imports"
@@ -31,6 +31,7 @@
     "@fontsource/jetbrains-mono": "5.3.1",
     "@fontsource/noto-color-emoji": "5.3.4",
     "@stylexjs/stylex": "0.19.2",
+    "@typescript/typescript6": "6.0.2",
     "lucide-react": "1.94.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",

@@ -1,4 +1,4 @@
-import ts from 'typescript';
+import ts from '@typescript/typescript6';
 import {fitsUtf8} from '../../../app/shared/validation';
 import {MAX_USER_TILE_SOURCE_BYTES} from '../shared/api';
 

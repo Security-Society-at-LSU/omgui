@@ -1,7 +1,7 @@
 import {posix} from 'node:path';
 import {parser as python} from '@lezer/python';
 import {Parser} from 'htmlparser2';
-import ts from 'typescript';
+import ts from '@typescript/typescript6';
 import exemptions from './exempt-paths.json';
 import type {Problem} from './scan.ts';
 import {shell, yaml} from './shell.ts';
