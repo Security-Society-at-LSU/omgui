@@ -212,12 +212,11 @@ export async function exerciseInterop(window, {click, clickButton, expectPage, p
   const childStoppedMs = performance.now() - stopStarted;
   await screenshot(contents, 'interop-stopped');
   await selectTab('Parent session', ({hasMessage}) => hasMessage('Delegate the orchard review'));
-  await click(contents, 'unfiled child hidden and visibility toggle available', ({point}) => {
+  await click(contents, 'completed child collapsed under its parent', ({point}) => {
     const sidebar = document.querySelector('[aria-label="Session history"]');
-    const toggle = [...sidebar?.querySelectorAll('label, [role="checkbox"]') ?? []]
-      .find(control => control.textContent.includes('Show delegated sessions') || control.getAttribute('aria-label') === 'Show delegated sessions');
-    return !sidebar?.innerText.includes('Orchard reviewer') && point(toggle);
-  }, {until: () => document.querySelector('[aria-label="Recents"]')?.innerText.includes('Orchard reviewer')});
+    const disclosure = sidebar?.querySelector('button.delegated-disclosure[aria-expanded="false"]');
+    return !sidebar?.innerText.includes('Orchard reviewer') && point(disclosure);
+  }, {until: () => [...document.querySelectorAll('.delegated-children')].some(group => group.textContent.includes('Orchard reviewer'))});
   await expectPage(contents, 'the tree retains Claude → omp lineage', async () => {
     const sessions = await window.omgui.listSessions();
     const parent = sessions.find(session => session.harness === 'claude-code' && !session.delegated);

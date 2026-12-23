@@ -405,7 +405,7 @@ function WorkspaceContent() {
   }, [compact, mobileWeb, tabletSidebar]);
 
   const [search, setSearch] = useState('');
-  const [showDelegated, setShowDelegated] = useState(false);
+  const [showDelegated, setShowDelegated] = useState(true);
   const visibleRows = useMemo(() => showDelegated || !hasDelegated ? rows : rows.filter(row => showSession(row, pins, false)),
     [rows, pins, showDelegated, hasDelegated]);
   const [expanded, setExpanded] = useState(new Map<string, boolean>());
@@ -543,7 +543,12 @@ function WorkspaceContent() {
     }
     const project = current === id || !command.startsWith('project.') ? undefined
       : catalog.getRow(current)?.project?.trim() ?? null;
-    const destination = sessionDestination(sections, current, command, project);
+    const doc = host?.ownerDocument ?? document;
+    const sidebar = [...doc.querySelectorAll<HTMLElement>('.session-sidebar:not([data-mobile])')]
+      .find(element => element.checkVisibility({visibilityProperty: true}));
+    const displayed = sidebar && Array.from(sidebar.querySelectorAll<HTMLElement>('[data-sidebar-session]'),
+      row => row.dataset.sidebarSession!);
+    const destination = sessionDestination(sections, current, command, project, displayed);
     if (command === 'session.new') selectChat(null);
     else if (destination !== undefined) select(destination);
     return destination;

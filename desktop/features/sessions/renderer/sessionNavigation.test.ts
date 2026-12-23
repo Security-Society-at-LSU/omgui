@@ -41,6 +41,16 @@ test('next session steps forward across pinned, open projects, and recents and w
   assert.equal(sessionDestination(empty, null, 'session.next'), undefined);
 });
 
+test('shortcuts skip collapsed children and follow the expanded sidebar order', () => {
+  const parent = {...baseRow, id: 'parent'};
+  const child = {...baseRow, id: 'child', delegated: true, parent: parent.id};
+  const tail = {...baseRow, id: 'tail'};
+  const sections = sessionSections(groupSessions([child, parent, tail], [], null, true), false, new Map(), null);
+  assert.equal(sessionDestination(sections, null, 'session.first', undefined, [parent.id, tail.id]), parent.id);
+  assert.equal(sessionDestination(sections, parent.id, 'session.next', undefined, [parent.id, tail.id]), tail.id);
+  assert.equal(sessionDestination(sections, parent.id, 'session.next', undefined, [parent.id, child.id, tail.id]), child.id);
+});
+
 test('first session follows sidebar order and skips reselecting the first row', () => {
   const pin = {...baseRow, id: 'pin', title: 'Pinned'};
   const collapsed = {...baseRow, id: 'collapsed', title: 'Collapsed', project: 'A'};

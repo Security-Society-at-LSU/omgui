@@ -3,7 +3,7 @@ import {hostClient} from '../../../ui/client';
 import type {SidebarPage} from './api';
 import {useSlots} from './slots';
 import {formatRelativeTime} from '../../../ui/history';
-import {createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode} from 'react';
+import {createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode} from 'react';
 import {
   Badge, Button, CheckboxInput, Divider, HStack, Icon, Spinner, StackItem, Text, VStack,
 } from '@astryxdesign/core';
@@ -12,6 +12,21 @@ import type {SessionRow} from '../../../app/shared/api';
 import {sessionTitle} from '../../sessions/shared/api';
 import {type SessionHistoryProps, type SessionAction, type SessionSections} from '../../sessions/renderer/api';
 import {MobileHost} from './MobileNav';
+import {
+  MAX_DELEGATED_DEPTH,
+  buildSectionNodes,
+  collectRenderedIds,
+  formatDelegatedSummary,
+  indexDelegatedSessions,
+  isDelegatedExpanded,
+  loadDelegatedExpanded,
+  mostUrgent,
+  rowUrgency,
+  saveDelegatedExpanded,
+  type DelegatedCounts,
+  type SessionTreeNode,
+  type SessionUrgency,
+} from './delegatedSessions';
 import type {ProjectAction} from '../../projects/renderer/api';
 import type {UsageSelection} from '../../usage/renderer/api';
 import {formatShortcut, KEYMAP} from '../../../ui/keymap';
@@ -102,9 +117,10 @@ function SessionAge({updated}: {updated: number}) {
 
 function SidebarRow({
   label, kind, status, active, expanded, isDisabled, onClick, children, actions, observe, trailing, dragSession,
-  target = label, pinned, onPin, onAction,
+  target = label, pinned, onPin, onAction, sessionId,
 }: {
   target?: string;
+  sessionId?: string;
   pinned: boolean | undefined;
   onPin: () => Promise<void>;
   onAction: (kind: 'rename' | 'delete') => void;
@@ -137,7 +153,7 @@ function SidebarRow({
       <Button label={label} tooltip={status ? `${label} · ${status}` : undefined} aria-description={status}
         aria-current={kind === 'Session' && active ? 'true' : undefined} aria-expanded={expanded}
         draggable={false} onPointerDown={dragSession}
-        className="session-row" variant="ghost" size="sm" isDisabled={isDisabled} onClick={onClick}>
+        className="session-row" data-sidebar-session={sessionId} variant="ghost" size="sm" isDisabled={isDisabled} onClick={onClick}>
         {children}
       </Button>
       {(nearby || focused || showActions) && <>
@@ -157,7 +173,12 @@ function SidebarRow({
   );
 }
 
-const SessionEntry = memo(function SessionEntry({row, active, pinned, onSelect, onPin, onAction, observe, mobile, startDrag}: {
+const emptyRows: readonly SessionRow[] = [];
+
+const SessionEntry = memo(function SessionEntry({
+  row, active, pinned, onSelect, onPin, onAction, observe, mobile, startDrag,
+  showDelegatedCaption, summaryCaption, childUrgency, disclosureOpen,
+}: {
   startDrag: (row: SessionRow, event: PointerEvent<HTMLElement>) => void;
   row: SessionRow;
   active: boolean;
@@ -167,13 +188,19 @@ const SessionEntry = memo(function SessionEntry({row, active, pinned, onSelect, 
   onAction: (action: SessionAction) => void;
   observe: ObserveRow;
   mobile: boolean;
+  showDelegatedCaption: boolean;
+  summaryCaption?: string;
+  childUrgency?: SessionUrgency;
+  disclosureOpen?: boolean;
 }) {
   const title = sessionTitle(row);
   const project = pinned ? row.project?.trim() : null;
   const label = project ? `${title} · ${project}` : title;
-  const status = row.waiting ? 'Needs you' : row.working ? 'Running' : row.done ? 'Done' : pinned ? 'Pinned' : undefined;
+  const selfUrgency = rowUrgency(row);
+  const urgency = !disclosureOpen && childUrgency ? mostUrgent(selfUrgency, childUrgency) : selfUrgency;
+  const status = urgency ?? (pinned ? 'Pinned' : undefined);
   return (
-    <SidebarRow label={label} kind="Session" status={status} active={active} observe={observe}
+    <SidebarRow label={label} kind="Session" sessionId={row.id} status={status} active={active} observe={observe}
       trailing={mobile && row.updated > 0 && <SessionAge updated={row.updated} />}
       dragSession={mobile ? undefined : event => startDrag(row, event)}
       onClick={() => onSelect(row.id)} target={title} pinned={pinned} onPin={() => onPin(row.id, !pinned)}
@@ -182,7 +209,8 @@ const SessionEntry = memo(function SessionEntry({row, active, pinned, onSelect, 
         () => onAction({kind: 'move', row}))}>
       <VStack gap={0} className="row-label">
         <Text maxLines={1} hasTruncateTooltip={!status} weight={active ? 'semibold' : undefined}>{title}</Text>
-        {row.delegated && <Text type="supporting">Delegated</Text>}
+        {showDelegatedCaption && <Text type="supporting">Delegated</Text>}
+        {summaryCaption && <Text type="supporting">{summaryCaption}</Text>}
         {project && <Text type="supporting" maxLines={1} hasTruncateTooltip={!status}>{project}</Text>}
       </VStack>
     </SidebarRow>
@@ -280,6 +308,7 @@ export const Sidebar = memo(function Sidebar({
   const [action, setAction] = useState<SessionAction | ProjectAction>();
   const closeAction = useCallback(() => setAction(undefined), []);
   const [projectsCollapsed, setProjectsCollapsed] = useState(false);
+  const [delegatedExpanded, setDelegatedExpanded] = useState<Map<string, boolean>>(loadDelegatedExpanded);
   const [projectNotes, setProjectNotes] = useState<string>();
   const searchInput = useRef<HTMLInputElement>(null);
   const [observe] = useState(createRowObserver);
@@ -290,6 +319,21 @@ export const Sidebar = memo(function Sidebar({
   const [target, setTarget] = useState<string | null>();
   const [moveError, setMoveError] = useState<string>();
   const desktop = hostClient().host === 'desktop';
+  const allRows = history.status === 'loading' ? emptyRows : (history.rows ?? emptyRows);
+  const delegatedIndex = useMemo(() => indexDelegatedSessions(allRows, pins), [allRows, pins]);
+  const renderedIds = useMemo(() => collectRenderedIds(pinned, projects, recent), [pinned, projects, recent]);
+  const toggleDelegated = useCallback((parentId: string, open: boolean) => {
+    saveDelegatedExpanded(parentId, open);
+    setDelegatedExpanded(current => new Map(current).set(parentId, open));
+  }, []);
+  const pinnedNodes = useMemo(
+    () => mobile ? undefined : buildSectionNodes(pinned, delegatedIndex, renderedIds, pins, showDelegated),
+    [mobile, pinned, delegatedIndex, renderedIds, pins, showDelegated],
+  );
+  const recentNodes = useMemo(
+    () => mobile ? undefined : buildSectionNodes(recent, delegatedIndex, renderedIds, pins, showDelegated),
+    [mobile, recent, delegatedIndex, renderedIds, pins, showDelegated],
+  );
 
   function onOpenPage(page: SidebarPage, selection?: UsageSelection) {
     openPage(page, selection, host ?? null);
@@ -368,18 +412,62 @@ export const Sidebar = memo(function Sidebar({
     </VStack>;
   }
 
-  function sessionGroup(label: 'Pinned' | 'Recents', rows: SessionRow[]) {
-    const acceptsDrop = label === 'Recents';
-    if (!rows.length && !(acceptsDrop && drag?.row.project)) return null;
-    return <section aria-label={label} className="rail-group" {...(acceptsDrop && dropTarget(null))}>
-      <Text as="h2" type="supporting" className="rail-caption">{label}</Text>
-      <VStack gap={0.5}>{rows.map(sessionRow)}</VStack>
-    </section>;
+  function flatSessionRow(row: SessionRow) {
+    const counts: DelegatedCounts | undefined = delegatedIndex.countsByParent.get(row.id);
+    const hasHiddenCount = !showDelegated && counts !== undefined && counts.total > 0;
+    return <SessionEntry key={row.id} row={row} active={row.id === selection} pinned={pins?.has(row.id)}
+      onSelect={onSelect} onPin={onPin} onAction={setAction} startDrag={startDrag} observe={observe} mobile
+      showDelegatedCaption={row.delegated === true}
+      summaryCaption={hasHiddenCount ? formatDelegatedSummary(counts) : undefined}
+      childUrgency={hasHiddenCount ? delegatedIndex.urgencyByParent.get(row.id) : undefined}
+      disclosureOpen={false} />;
   }
 
-  function sessionRow(row: SessionRow) {
-    return <SessionEntry key={row.id} row={row} active={row.id === selection} pinned={pins?.has(row.id)}
-      onSelect={onSelect} onPin={onPin} onAction={setAction} startDrag={startDrag} observe={observe} mobile={!!mobile} />;
+  function sessionTreeNode(node: SessionTreeNode): ReactNode {
+    const {row, depth, children, counts, childUrgency, isOrphan, isPinned} = node;
+    const hasChildren = children.length > 0;
+    const summary = counts.total > 0 ? formatDelegatedSummary(counts) : undefined;
+    const open = hasChildren && isDelegatedExpanded(row.id, counts, delegatedExpanded, searching);
+    const showDelegatedCaption = row.delegated === true && (isOrphan || isPinned);
+    if (!hasChildren || !summary) {
+      return <SessionEntry key={row.id} row={row} active={row.id === selection} pinned={pins?.has(row.id)}
+        onSelect={onSelect} onPin={onPin} onAction={setAction} startDrag={startDrag} observe={observe} mobile={false}
+        showDelegatedCaption={showDelegatedCaption}
+        summaryCaption={summary}
+        childUrgency={childUrgency}
+        disclosureOpen={false} />;
+    }
+    const entry = <SessionEntry row={row} active={row.id === selection} pinned={pins?.has(row.id)}
+      onSelect={onSelect} onPin={onPin} onAction={setAction} startDrag={startDrag} observe={observe} mobile={false}
+      showDelegatedCaption={showDelegatedCaption}
+      childUrgency={childUrgency}
+      disclosureOpen={open} />;
+    return (
+      <VStack key={row.id} gap={0.5} className="delegated-group">
+        {entry}
+        <Button label={`${summary} for ${sessionTitle(row)}`} variant="ghost" size="sm"
+          className="delegated-disclosure" aria-expanded={open} isDisabled={searching}
+          icon={<Icon icon={open ? 'chevronDown' : 'chevronRight'} size="xsm" color="secondary" aria-hidden />}
+          onClick={() => toggleDelegated(row.id, !open)}>
+          <Text type="supporting">{summary}</Text>
+        </Button>
+        {open && (
+          <VStack gap={0.5} className="delegated-children" data-indented={depth < MAX_DELEGATED_DEPTH ? '' : undefined}>
+            {children.map(sessionTreeNode)}
+          </VStack>
+        )}
+      </VStack>
+    );
+  }
+
+  function sessionGroup(label: 'Pinned' | 'Recents', rows: SessionRow[], nodes?: SessionTreeNode[]) {
+    const acceptsDrop = label === 'Recents';
+    const count = nodes ? nodes.length : rows.length;
+    if (!count && !(acceptsDrop && drag?.row.project)) return null;
+    return <section aria-label={label} className="rail-group" {...(acceptsDrop && dropTarget(null))}>
+      <Text as="h2" type="supporting" className="rail-caption">{label}</Text>
+      <VStack gap={0.5}>{nodes ? nodes.map(sessionTreeNode) : rows.map(flatSessionRow)}</VStack>
+    </section>;
   }
 
   return (
@@ -440,7 +528,7 @@ export const Sidebar = memo(function Sidebar({
         {hasDelegated && <VStack className="rail-caption">
           <CheckboxInput size="sm" label="Show delegated sessions" value={showDelegated} onChange={onShowDelegated} />
         </VStack>}
-        {sessionGroup('Pinned', pinned)}
+        {sessionGroup('Pinned', pinned, pinnedNodes)}
         <section aria-label="Project sessions" className="rail-group">
           <HStack gap={0} vAlign="center" className="sidebar-project-actions">
             <StackItem size="fill">
@@ -477,12 +565,15 @@ export const Sidebar = memo(function Sidebar({
                     <StackItem size="fill"><Text weight={active ? 'semibold' : undefined} maxLines={1} hasTruncateTooltip={!status}>{project}</Text></StackItem>
                   </HStack>
                 </SidebarRow>
-                {open && <VStack gap={0.5} className="project-sessions">{rows.map(sessionRow)}</VStack>}
+                {open && <VStack gap={0.5} className="project-sessions">{mobile
+                  ? rows.map(flatSessionRow)
+                  : buildSectionNodes(rows, delegatedIndex, renderedIds, pins, showDelegated).map(sessionTreeNode)
+                }</VStack>}
               </section>
             );
           })}
         </section>
-        {sessionGroup('Recents', recent)}
+        {sessionGroup('Recents', recent, recentNodes)}
         {history.status === 'ready' && pinned.length === 0 && projects.length === 0 && recent.length === 0 && (
           <Text type="supporting" className="rail-caption">{searching ? 'No matching sessions' : 'No sessions yet'}</Text>
         )}

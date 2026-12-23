@@ -473,6 +473,18 @@ body,
   padding-inline-start: var(--spacing-3);
 }
 
+.delegated-children[data-indented] {
+  padding-inline-start: var(--spacing-3);
+}
+
+.session-sidebar .sidebar-list .delegated-disclosure {
+  justify-content: flex-start;
+  gap: var(--spacing-1);
+  padding-inline: var(--spacing-2);
+  min-block-size: var(--spacing-6);
+  block-size: auto;
+}
+
 .chat-header-row,
 .conversation-find {
   padding-inline: var(--spacing-6);
