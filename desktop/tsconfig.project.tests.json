@@ -106,6 +106,7 @@
     "features/theme/renderer/themeAppearanceModel.test.ts",
     "features/theme/renderer/themeStore.test.ts",
     "features/theme/renderer/thoughtStream.test.ts",
+    "features/tiling/host/layoutFile.test.ts",
     "features/tiling/renderer/model.test.ts",
     "features/tiling/renderer/ompEditorDestination.test.ts",
     "features/tiling/renderer/shortcut.test.ts",

@@ -70,7 +70,7 @@ async fn process(invocation: &Invocation, status: &watch::Sender<Option<String>>
     let (mut out, mut err) = (Tail::default(), Tail::default());
     let mut lines = StatusLines { line: Vec::new(), overflow: false, sender: status };
     let result = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
-        tokio::try_join!(child.0.wait(), out.drain(stdout, Some(&mut lines)), err.drain(stderr, None))
+        tokio::try_join!(omgui_workload::process::wait_leader(&mut *child.0), out.drain(stdout, Some(&mut lines)), err.drain(stderr, None))
     }).await;
     let stdout = out.into_text();
     let mut stderr = err.into_text();

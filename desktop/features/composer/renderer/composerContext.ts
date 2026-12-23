@@ -6,7 +6,7 @@ import type {SessionKey} from './draftStore';
 import type {Draft} from './promptDraft';
 import type {createSessionOperations, Operation} from './sessionOperations';
 import type {useDraftLaunch} from './useDraftLaunch';
-import {reconcileOutgoing} from './outgoing';
+import {reconcileOutgoing, type Submission} from './outgoing';
 
 type Operations = ReturnType<typeof createSessionOperations>;
 
@@ -54,7 +54,7 @@ export function useSessionRevision(id: SessionKey, operations: Operations) {
 }
 
 export function useQueuedSubmission(id: SessionKey, operations: Operations, rowId: string) {
-  return useSelection(id, operations, state => state?.outgoing?.find(row => row.queueId === rowId && row.submission)?.submission);
+  return useSelection(id, operations, (state): Submission | undefined => state?.outgoing?.find(row => row.queueId === rowId && row.submission)?.submission);
 }
 
 export function useOutgoing(messages: Transcript['messages'] | undefined) {

@@ -199,7 +199,7 @@ impl NetdClient {
         if let Err(e) = stdin.write_all(&line).await {
             return Err(omgui_util_api::error::err(Errc::Io, daemon_detail(&stderr_tail, &format!("writing bootstrap to daemon: {e}"))));
         }
-        let abort = || match child.try_wait() {
+        let abort = || match omgui_workload::process::try_wait_leader(&mut *child) {
             Ok(None) => None,
             Ok(Some(_)) => Some(daemon_detail(&stderr_tail, "daemon exited")),
             Err(e) => Some(format!("waiting on daemon: {e}")),
@@ -275,13 +275,13 @@ impl NetdClient {
         Ok(pipe::split_stream(connect_auth(&self.inner.endpoint, || None, 2, &token, "data stream").await?))
     }
 
-    pub fn is_running(&self) -> bool { self.inner.child.locked().as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) }
+    pub fn is_running(&self) -> bool { self.inner.child.locked().as_mut().is_some_and(|c| matches!(omgui_workload::process::try_wait_leader(&mut **c), Ok(None))) }
 
     pub async fn shutdown(&self) {
         self.inner.stdin.locked().take();
         let child = self.inner.child.locked().take();
         if let Some(mut child) = child
-            && tokio::time::timeout(Duration::from_secs(1), child.wait()).await.is_err() {
+            && tokio::time::timeout(Duration::from_secs(1), omgui_workload::process::wait_leader_and_kill_job(&mut *child)).await.is_err() {
                 let _ = child.start_kill();
                 let _ = child.wait().await;
             }

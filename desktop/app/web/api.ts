@@ -49,7 +49,7 @@ export function webActions<NotesCloseAnswer>({rpc}: WebClient, {requests, bridge
     switch (channel) {
       case requests.loadLayout.channel: {
         const saved = localStorage.getItem(LAYOUT_KEY);
-        return saved === null ? null : JSON.parse(saved);
+        return {layout: saved === null ? null : JSON.parse(saved), recovery: null};
       }
       case requests.saveLayout.channel:
         localStorage.setItem(LAYOUT_KEY, JSON.stringify(args[0]));
