@@ -9,7 +9,7 @@ interface State {
 export function createUpdatesStore(getApi: () => UpdatesApi) {
   let state: State = {overview: null, pending: null, error: null};
   const listeners = new Set<() => void>();
-  let timer: number | NodeJS.Timeout | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let nextCheck = 0;
 
   function publish(changes: Partial<State>) {

@@ -1,5 +1,10 @@
 {
   "extends": "./tsconfig.composite.json",
+  "compilerOptions": {
+    "types": [
+      "node"
+    ]
+  },
   "files": [
     "app/composition/bridge.test.ts",
     "app/composition/ipc.test.ts",

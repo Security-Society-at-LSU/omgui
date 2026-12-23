@@ -1,5 +1,10 @@
 {
   "extends": "./tsconfig.composite.json",
+  "compilerOptions": {
+    "types": [
+      "node"
+    ]
+  },
   "files": [
     "features/sessions/host/sessionChanges.ts",
     "features/sessions/host/sessionStart.ts",
