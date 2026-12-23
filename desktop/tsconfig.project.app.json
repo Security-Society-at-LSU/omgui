@@ -1,5 +1,11 @@
 {
   "extends": "./tsconfig.composite.json",
+  "compilerOptions": {
+    "types": [
+      "node",
+      "vite/client"
+    ]
+  },
   "files": [
     "app/composition/api.ts",
     "app/composition/bridge.ts",
