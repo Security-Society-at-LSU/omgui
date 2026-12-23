@@ -1,6 +1,6 @@
 import {existsSync, readdirSync} from 'node:fs';
 import {join, posix} from 'node:path';
-import ts from 'typescript';
+import ts from '@typescript/typescript6';
 import {isolationPlatforms} from '../driver/isolation.mjs';
 import {consumersOf, featureOf, importGraph, parseSource, product} from './graph.ts';
 import type {Graph} from './graph.ts';

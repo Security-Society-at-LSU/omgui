@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import ts from 'typescript';
+import ts from '@typescript/typescript6';
 import {git} from '../verification/discovery-git.ts';
 import {scriptFile, testFilename} from '../verification/discovery-tests.ts';
 import {product} from '../verification/graph.ts';

@@ -1,5 +1,5 @@
 import {posix} from 'node:path';
-import ts from 'typescript';
+import ts from '@typescript/typescript6';
 
 const inputName = 'verificationInputs';
 const readers = /^(?:(?:access|copyFile|cp|lstat|open|opendir|readFile|readdir|readlink|realpath|stat)(?:Sync)?|existsSync|createReadStream)$/;

@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto';
 import {existsSync, mkdtempSync, readFileSync, rmSync, statSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
-import ts from 'typescript';
+import ts from '@typescript/typescript6';
 import {discover} from './catalog.ts';
 import type {Catalog} from './catalog.ts';
 import {cargoWorkspace} from './discovery-cargo.ts';
