@@ -171,9 +171,19 @@ pub(crate) struct Provider {
 
 pub(crate) fn now<T: Send + 'static>(value: T) -> Fut<T> { Box::pin(std::future::ready(value)) }
 
+const STUB: &str = "omgui-sandbox-stub";
 const NO_STUB: &str = "omgui-sandbox-stub was not found next to the app or on PATH (set OMGUI_SANDBOX_STUB)";
+const NO_BUNDLED_STUB: &str = "Oh My GUI's bundled omgui-sandbox-stub is missing or not executable; reinstall the app";
 const NO_SH: &str = "Git for Windows (sh.exe) was not found; sandbox file sync and file tools need it";
 const REMOTE_STUB_UNSUPPORTED: &str = "the sandbox stub on Windows runs only on the local provider";
+
+fn packaged_stub() -> Option<PathBuf> {
+    omgui_exec::program::packaged_companion(&format!("{STUB}{}", std::env::consts::EXE_SUFFIX))
+}
+
+fn missing_stub() -> String {
+    if packaged_stub().is_some() { NO_BUNDLED_STUB } else { NO_STUB }.into()
+}
 
 static PROVIDERS: &[Provider] = &[
     Provider {
@@ -183,7 +193,7 @@ static PROVIDERS: &[Provider] = &[
         probe: |m| now(match m.stub {
             Some(_) if !platform::shell_available() => (Unavailable, NO_SH.into()),
             Some(stub) if omgui_exec::program::is_executable(&stub) => (Ready, format!("Runs on this machine without OS isolation; checkout preference: {}", crate::isolation::backend_name())),
-            _ => (Unavailable, NO_STUB.into()),
+            _ => (Unavailable, missing_stub()),
         }),
         start: |m, spec| Box::pin(local_start(m, spec)),
     },
@@ -212,7 +222,7 @@ static PROVIDERS: &[Provider] = &[
         probe: |m| now(match (platform::SSH_SUPPORTED, which("ssh"), &m.stub, &ssh_hosts(&m.config)[..]) {
             (false, ..) => (Unavailable, REMOTE_STUB_UNSUPPORTED.into()),
             (_, None, ..) => (Unavailable, "No ssh client is installed".into()),
-            (_, _, None, _) => (Unavailable, NO_STUB.into()),
+            (_, _, None, _) => (Unavailable, missing_stub()),
             (.., []) => (NotConfigured, "Add a host to ~/.ssh/config or the sandbox settings".into()),
             (.., hosts) => (Ready, format!("{}; hosts must run {} on {}", hosts.join(", "), std::env::consts::OS, std::env::consts::ARCH)),
         }),
@@ -268,11 +278,13 @@ pub(crate) fn program(name: &str) -> Result<PathBuf> {
 }
 
 fn stub(machine: &Machine) -> Result<PathBuf> {
-    machine.stub.clone().ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, NO_STUB))
+    machine.stub.clone().ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, missing_stub()))
 }
 
 pub(crate) fn find_stub() -> Option<PathBuf> {
-    const STUB: &str = "omgui-sandbox-stub";
+    if let Some(path) = packaged_stub() {
+        return path.is_file().then_some(path);
+    }
     let explicit = std::env::var_os("OMGUI_SANDBOX_STUB").map(PathBuf::from);
     let exe = std::env::current_exe().ok();
     let near = exe.iter().flat_map(|exe| exe.ancestors().skip(1).take(5).map(|dir| dir.join(STUB)));
@@ -343,7 +355,7 @@ fn valid_image(image: &str) -> bool {
 async fn docker_probe(m: Machine) -> (Availability, String) {
     if !platform::DOCKER_SUPPORTED { return (Unavailable, "Docker sandboxes currently need a Linux host and a native Linux stub".into()); }
     let Some(program) = which("docker") else { return (Unavailable, "Docker is not installed".into()) };
-    if m.stub.as_ref().is_none_or(|stub| !omgui_exec::program::is_executable(stub)) { return (Unavailable, NO_STUB.into()); }
+    if m.stub.as_ref().is_none_or(|stub| !omgui_exec::program::is_executable(stub)) { return (Unavailable, missing_stub()); }
     if !valid_image(&m.config.docker_image) { return (NotConfigured, "Set a valid Docker image name".into()); }
     let check = async {
         let endpoint = docker_endpoint(&program).await?;

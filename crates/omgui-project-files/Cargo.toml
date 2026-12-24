@@ -13,7 +13,12 @@ path = "src/bin/omgui-files.rs"
 name = "sandbox"
 path = "tests/sandbox.rs"
 
+[[test]]
+name = "packaged"
+path = "tests/packaged.rs"
+
 [dependencies]
+omgui-exec.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

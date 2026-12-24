@@ -159,6 +159,14 @@ pub fn init_workload() -> Option<String> {
 }
 
 #[napi]
+pub fn use_packaged_companions() -> Result<()> {
+    let exe = std::env::current_exe().map_err(|error| operation_error("Find the packaged app", error))?;
+    let dir = exe.parent().ok_or_else(|| Error::from_reason("The packaged app has no folder"))?;
+    omgui_exec::program::use_packaged_companions(dir.to_path_buf());
+    Ok(())
+}
+
+#[napi]
 pub fn shutdown_workload() {
     omgui_workload::shutdown();
 }

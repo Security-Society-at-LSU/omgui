@@ -9,7 +9,7 @@ interface ProjectFileEntry {
   kind: 'directory' | 'file';
 }
 
-type ProjectPathError = {status: 'unavailable' | 'inaccessible'};
+type ProjectPathError = {status: 'unavailable' | 'inaccessible' | 'helperMissing'};
 
 export type ProjectDirectoryResult =
   | {status: 'directory'; entries: ProjectFileEntry[]; truncated: boolean}
@@ -23,7 +23,8 @@ export type ProjectFileResult =
 export type ProjectFileSearchResult =
   | {status: 'complete'; paths: string[]}
   | {status: 'partial'; paths: string[]; limit: 'traversal' | 'results'}
-  | {status: 'unavailable'};
+  | {status: 'unavailable'}
+  | {status: 'helperMissing'};
 
 const encoder = new TextEncoder();
 

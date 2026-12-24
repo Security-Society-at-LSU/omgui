@@ -10,6 +10,7 @@ napi.workspace = true
 napi-derive.workspace = true
 omgui-bus = { path = "../../../../crates/omgui-bus" }
 omgui-core-api.workspace = true
+omgui-exec.workspace = true
 omgui-fs.workspace = true
 omgui-harness-api.workspace = true
 omgui-id.workspace = true

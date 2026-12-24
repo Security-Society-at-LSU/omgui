@@ -14,11 +14,13 @@ const MAX_PATH_BYTES: usize = 4096;
 const MAX_SEARCH_QUERY_BYTES: usize = 1024;
 
 pub const UNAVAILABLE: &str = r#"{"status":"unavailable"}"#;
+pub const HELPER_MISSING: &str = r#"{"status":"helperMissing"}"#;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 enum ProjectFiles {
     Unavailable,
+    HelperMissing,
     Inaccessible,
     Directory { entries: Vec<Entry>, truncated: bool },
     Text { text: String },
@@ -30,6 +32,7 @@ enum ProjectFiles {
 #[serde(tag = "status", rename_all = "camelCase")]
 enum SearchResult {
     Unavailable,
+    HelperMissing,
     Complete { paths: Vec<String> },
     Partial { paths: Vec<String>, limit: SearchLimit },
 }

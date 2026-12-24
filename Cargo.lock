@@ -3878,6 +3878,7 @@ dependencies = [
  "omgui-bus",
  "omgui-core",
  "omgui-core-api",
+ "omgui-exec",
  "omgui-fs",
  "omgui-harness",
  "omgui-harness-api",
@@ -3993,6 +3994,7 @@ name = "omgui-project-files"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "omgui-exec",
  "rustix",
  "serde",
  "serde_json",

@@ -52,13 +52,14 @@ export function useProjectSuggestions(session: string | null, project: string | 
   }, [session, project, query, searchable]);
   const result = searchable && finished?.session === session && finished.project === project && finished.query === query
     ? finished.result : undefined;
-  const rows = useMemo(() => !result || result.status === 'unavailable' ? []
+  const rows = useMemo(() => !result || result.status === 'unavailable' || result.status === 'helperMissing' ? []
     : result.paths.filter(path => !path.includes('"')).map(path => ({key: path, label: path})), [result]);
   const status = query === undefined ? undefined
     : query === '' ? 'Type to find project files.'
     : !searchable ? 'Enter a path relative to this project.'
     : !result ? 'Searching project files…'
     : result.status === 'unavailable' ? 'This project’s files are unavailable.'
+    : result.status === 'helperMissing' ? 'Oh My GUI is missing its Files helper. Reinstall the app.'
     : result.status === 'partial' ? result.limit === 'traversal'
       ? 'Search stopped early. Try a project-relative folder path.'
       : 'More matches are available. Refine your search.'

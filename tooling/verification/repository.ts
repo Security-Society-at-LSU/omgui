@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import type {TestContext} from 'node:test';
@@ -16,7 +16,7 @@ export function check(root: string, cert: unknown, failure?: RegExp, final = fal
 }
 
 export function repository(t: TestContext, initial: Record<string, string>) {
-  const root = mkdtempSync(join(tmpdir(), 'omgui-plan-test-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'omgui-plan-test-')));
   t.after(() => rmSync(root, {recursive: true, force: true}));
   function git(...args: string[]) {
     return execFileSync('git', ['-c', 'user.name=Planner test', '-c', 'user.email=plan@example.test', '-c', 'commit.gpgsign=false', ...args], {

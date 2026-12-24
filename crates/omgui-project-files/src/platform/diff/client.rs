@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use rustix::fs::{FileType, fcntl_getfl, fstat};
 use rustix::net::sockopt::set_socket_nosigpipe;
 
-use super::super::helper::helper_path;
+use super::super::helper::{bundled_helper_missing, helper_path};
 use super::wire::{Channel, DiffKind, MAX_REPLY, MAX_REQUEST, Reply, Request, protocol};
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -135,6 +135,9 @@ pub struct DiffSession {
 
 impl DiffSession {
     pub fn open(root: &Path) -> Result<Self, DiffError> {
+        if bundled_helper_missing() {
+            return Err(DiffError::Other("Oh My GUI is missing its Files helper. Reinstall the app.".into()));
+        }
         Self::open_with_helper(&helper_path().map_err(|error| DiffError::Failed(error.to_string()))?, root)
     }
 

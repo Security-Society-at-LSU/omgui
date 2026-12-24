@@ -8,6 +8,8 @@ use std::os::unix::fs::PermissionsExt;
 
 pub const ELECTRON_RELEASE_SUPPORTED: bool = cfg!(all(target_arch = "x86_64", any(target_os = "linux", windows)));
 
+pub(super) const DARWIN_BUNDLE: bool = cfg!(target_os = "macos");
+
 #[cfg(target_os = "linux")]
 pub(super) const ELECTRON_HELPERS: &[&str] = &["chrome-sandbox", "chrome_crashpad_handler"];
 #[cfg(not(target_os = "linux"))]

@@ -3,7 +3,7 @@ import {spawnSync} from 'node:child_process';
 const platformInputs = [
   [/\.(?:[cm]?[jt]s|[jt]sx)$/, String.raw`process\.platform|win32|os\.platform[[:space:]]*\(`],
   [/\.go$/, '^[[:space:]]*//go:build'],
-  [/(?:^|\/)Cargo\.toml$/, String.raw`^[[:space:]]*\[[[:space:]]*target[[:space:]]*\.[[:space:]]*['"]cfg\(.*\)['"][[:space:]]*\.[[:space:]]*((build|dev)-)?dependencies\b`],
+  [/(?:^|\/)Cargo\.toml$/, String.raw`^[[:space:]]*\[[[:space:]]*target[[:space:]]*\.[[:space:]]*['"]cfg\(.*\)['"][[:space:]]*\.[[:space:]]*((build|dev)-)?dependencies([^[:alnum:]_]|$)`],
 ] as const;
 
 export function rustPlatformPath(path: string) {
