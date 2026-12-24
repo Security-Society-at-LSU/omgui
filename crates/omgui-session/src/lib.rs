@@ -52,6 +52,14 @@ fn translated_history(dom: &Dom) -> Result<String> {
     Ok(history)
 }
 
+fn push_denial(node: &Node, out: &mut String) {
+    let answered = node.str_attr(attr::STATUS) == Some(omgui_core_api::DecisionStatus::Answered.as_str());
+    let denied = node.attr(attr::ANSWER).is_some_and(|value| value.str_items().any(|answer| answer == omgui_core_api::answer::DENY));
+    if !answered || !denied || node.str_attr(attr::BY) == Some(decision::TIMEOUT_BY) { return; }
+    let title = node.str_attr(attr::TITLE).map(str::trim).filter(|title| !title.is_empty()).unwrap_or("action");
+    let _ = writeln!(out, "user denied: {title}");
+}
+
 fn push_turn(dom: &Dom, turn: &Node, out: &mut String) {
     for item in dom.children(turn.id) {
         match item.kind {
@@ -59,9 +67,16 @@ fn push_turn(dom: &Dom, turn: &Node, out: &mut String) {
                 let who = item.str_attr(attr::BY).filter(|by| *by == hooks::ADVISOR).or(item.str_attr(attr::ROLE)).unwrap_or("message");
                 let _ = writeln!(out, "{who}: {}", item.text);
             }
+            ElementKind::Decision => {
+                push_denial(item, out);
+            }
             ElementKind::Call => {
                 let _ = writeln!(out, "tool {}:", item.str_attr(attr::TOOL).unwrap_or("unknown"));
                 for part in dom.children(item.id) {
+                    if part.kind == ElementKind::Decision {
+                        push_denial(part, out);
+                        continue;
+                    }
                     let _ = writeln!(out, "{}: {}", part.kind.as_str(), part.text);
                 }
             }

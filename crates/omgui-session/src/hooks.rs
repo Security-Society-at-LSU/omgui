@@ -130,7 +130,8 @@ impl Advisor {
             "You are the advisor of a coding agent. Check the agent's last turn against the project rules and \
              the user's request: broken rules, bugs, missed parts of the request, risky actions, wrong \
              assumptions. If you find a problem, write a short note to the agent (at most five sentences) that \
-             names it and says what to do. Only if there is no problem at all, answer with the single word OK.\n",
+             names it and says what to do. If the user denied an action, limited the task or told the agent to stop, \
+             that choice is final: never suggest retrying it or finding another way to do it. Only if there is no problem at all, answer with the single word OK.\n",
         );
         if let Some(root) = dom.root() {
             let (harness, model) = (root.str_attr(attr::HARNESS).unwrap_or("unknown"), root.str_attr(attr::MODEL).unwrap_or("unknown"));

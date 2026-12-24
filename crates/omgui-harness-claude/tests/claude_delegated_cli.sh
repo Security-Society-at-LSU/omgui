@@ -1,11 +1,17 @@
 #!/bin/sh
 if [ "$1" = --version ]; then
-    printf '%s\n' '2.1.346 (Claude Code)'
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*) printf '%s\n' '2.1.353 (Claude Code)' ;;
+        *) printf '%s\n' '2.1.346 (Claude Code)' ;;
+    esac
     exit 0
 fi
-printf '%s\n' "$@" >args
-printf '%s\n' "$TMPDIR" "${ANTHROPIC_API_KEY-unset}" >env
-: >stdin
+dir=$(cd "$(dirname "$0")" && pwd)
+printf '%s\n' "$@" >"$dir/args"
+tmpdir=$TMPDIR
+if command -v cygpath >/dev/null 2>&1; then tmpdir=$(cygpath -w "$TMPDIR"); fi
+printf '%s\n' "$tmpdir" "${ANTHROPIC_API_KEY-unset}" >"$dir/env"
+: >"$dir/stdin"
 mode=default
 settings='{}'
 native_id=12345678-0000-4000-8000-000000000001
@@ -28,7 +34,7 @@ finish() {
     printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}\n' "$native_id"
 }
 while IFS= read -r frame; do
-    printf '%s\n' "$frame" >>stdin
+    printf '%s\n' "$frame" >>"$dir/stdin"
     id=${frame#*\"request_id\":\"}
     id=${id%%\"*}
     case "$frame" in

@@ -109,6 +109,12 @@ pub async fn prepare(config: &mut SessionConfig, default: &Path, harness: &str, 
 }
 
 
+pub fn unlinked(path: &Path, code: Errc, message: &'static str) -> Result<Option<fs::Metadata>> {
+    let meta = omgui_fs::optional(fs::symlink_metadata(path))?;
+    code.reject_if(meta.as_ref().is_some_and(omgui_fs::is_link), message)?;
+    Ok(meta)
+}
+
 pub fn reject_existing(path: impl AsRef<Path>, code: Errc, message: &str) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => fail(code, message),
@@ -154,24 +160,61 @@ mod tests {
         assert!(qualification::qualify_on(qualification::Os::Windows, "codex", None, "codex-cli 0.177.3").unavailable().is_some());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     #[tokio::test]
     async fn a_replaced_cli_loses_its_grant_even_after_a_successful_probe() {
         let (dir, exe) = omgui_fs::testing::temporary_path("codex");
         let private = dir.path().join("child");
         let mut config = SessionConfig { delegated_access: Some(AccessLevel::Full), private_dir: Some(private.clone()), ..Default::default() };
         let probe = Probe::default();
-        exec::write_executable(&exe, "#!/bin/sh\necho 'codex-cli 0.177.3'\n").unwrap();
+        let shipped = if cfg!(windows) { "codex-cli 0.179.0" } else { "codex-cli 0.177.3" };
+        let unlisted = if cfg!(windows) { "codex-cli 0.181.0" } else { "codex-cli 0.178.0" };
+        let install = |version: &str| {
+            #[cfg(windows)]
+            {
+                let mut name = exe.as_os_str().to_owned();
+                name.push(".cmd");
+                fs::write(std::path::PathBuf::from(name), format!(
+                    "@echo off\r\nif \"%~1\"==\"--version\" echo {version}\r\n")).unwrap();
+            }
+            #[cfg(not(windows))]
+            exec::write_executable(&exe, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
+        };
+        install(shipped);
         assert!(probe.availability(&exe, "codex").await.is_ready());
         assert_eq!(probe.levels(), qualification::CODEX_TARGET);
         prepare(&mut config, &exe, "codex", |_, _| None).await.unwrap();
-        let mut cmd = Command::new("/bin/sh");
-        cmd.env("ANTHROPIC_API_KEY", "fixture").env("OPENAI_API_KEY", "fixture").env("BASH_ENV", "fixture");
-        isolate(&mut cmd, &config);
-        let output = cmd.args(["-c", "test -z \"${ANTHROPIC_API_KEY+x}${OPENAI_API_KEY+x}${BASH_ENV+x}\" && printf %s \"$TMPDIR\""]).output().await.unwrap();
+        #[cfg(windows)]
+        let output = {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.env("ANTHROPIC_API_KEY", "fixture").env("OPENAI_API_KEY", "fixture");
+            isolate(&mut cmd, &config);
+            cmd.args(["/d", "/c", "set"]).output().await.unwrap()
+        };
+        #[cfg(not(windows))]
+        let output = {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.env("ANTHROPIC_API_KEY", "fixture").env("OPENAI_API_KEY", "fixture").env("BASH_ENV", "fixture");
+            isolate(&mut cmd, &config);
+            cmd.args(["-c", "test -z \"${ANTHROPIC_API_KEY+x}${OPENAI_API_KEY+x}${BASH_ENV+x}\" && printf %s \"$TEMP:$TMP:$TMPDIR\""]).output().await.unwrap()
+        };
         assert!(output.status.success());
-        assert_eq!(output.stdout, private.as_os_str().as_encoded_bytes());
-        exec::write_executable(&exe, "#!/bin/sh\necho 'codex-cli 0.178.0'\n").unwrap();
+        #[cfg(windows)]
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let env: std::collections::BTreeMap<String, String> = text.lines()
+                .filter_map(|line| line.split_once('=').map(|(key, value)| (key.to_ascii_uppercase(), value.trim_end_matches('\r').to_owned())))
+                .collect();
+            for key in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"] {
+                assert!(!env.contains_key(key), "{key} is dropped");
+            }
+            for key in ["TEMP", "TMP", "TMPDIR"] {
+                assert_eq!(env.get(key).map(String::as_str), private.to_str(), "{key} points at the private directory");
+            }
+        }
+        #[cfg(not(windows))]
+        assert_eq!(String::from_utf8_lossy(&output.stdout), format!("{0}:{0}:{0}", private.display()));
+        install(unlisted);
         assert_eq!(prepare(&mut config, &exe, "codex", |_, _| None).await.unwrap_err().code, Errc::Unsupported);
         assert!(probe.availability(&exe, "codex").await.is_ready(), "ordinary sessions still work");
         assert!(probe.levels().is_empty());

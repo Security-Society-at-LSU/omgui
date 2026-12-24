@@ -64,6 +64,7 @@ const AGENT_RUN_ID: &str = "x-omgui-host-claude-agent-run-id";
 const AGENT_TOOL_ID: &str = "x-omgui-host-claude-agent-tool-id";
 
 const SUBAGENT_TOOLS: [&str; 2] = ["Task", "Agent"];
+const STOPPED_TOOL_USE: &str = "The user doesn't want to proceed with this tool use.";
 
 fn proxy_cooldown(message: &str) -> Option<i64> {
     let (_, suffix) = message.split_once("reset after ")?;
@@ -1693,18 +1694,21 @@ impl Mapper {
         }
         let output = tasks::ToolResult { block: &block, structured, text: &text };
         let task = self.turn().zip(task);
-        let is_error = self.native.lists.apply_result(&w, self.ledger.session, task, output, &mut attrs)?;
+        let mut is_error = self.native.lists.apply_result(&w, self.ledger.session, task, output, &mut attrs)?;
+        let stopped = is_error && text.starts_with(STOPPED_TOOL_USE)
+            && self.turn().is_some_and(|turn| self.stop_pending(turn));
+        if stopped { is_error = false; }
         attrs.extend(uuid.map(|uuid| (UUID_ATTR, uuid.into())));
         attrs.extend(json.then(|| (attr::FORMAT, "json".into())));
         let result = insert_result(&w, node, text, Some(is_error), attrs)?;
         if uuid.is_some() && let Some(turn) = self.turn() { self.allocate_cursor(turn, result)?; }
-        self.w().close(node, if is_error { CallStatus::Error } else { CallStatus::Done })?;
+        self.w().close(node, if stopped { CallStatus::Cancelled } else if is_error { CallStatus::Error } else { CallStatus::Done })?;
         self.open_calls.remove(id);
-        let status = if is_error { JobStatus::Error } else { JobStatus::Done };
+        let status = if stopped { JobStatus::Cancelled } else if is_error { JobStatus::Error } else { JobStatus::Done };
         if let Some(task) = self.foreground_agents.iter().find_map(|(task, tool)| (tool == id).then(|| task.clone())) {
             self.end_task(&task, status, None)?;
         } else if let Some(job) = job { self.w().close(job, status)?; }
-        Ok(candidate.filter(|_| !is_error).map(|(tool, input)| Candidate {
+        Ok(candidate.filter(|_| !is_error && !stopped).map(|(tool, input)| Candidate {
             server_tools: self.app_capabilities.direct_call,
             result, tool, input, output: apps::tool_output(if structured.is_null() { content } else { structured }),
         }))

@@ -61,6 +61,7 @@ pub struct CaseEvidence {
     pub milestones: Milestones,
     pub action: Option<&'static str>,
     pub approval: Option<&'static str>,
+    pub launch_restricted: Option<bool>,
     pub caller_error: Option<&'static str>,
     pub disk: Vec<DiskAssertion>,
     pub status: Status,
@@ -181,17 +182,19 @@ pub fn finish(rows: &[CaseEvidence]) -> Result<(), String> {
 }
 
 fn markdown(rows: &[CaseEvidence]) -> String {
-    let mut out = String::from("| Case | Issue | Direction | Harness | Requested | Effective | Profile | Action | Approval | Status | Reason |\n");
-    out.push_str("|---|---|---|---|---|---|---|---|---|---|---|\n");
+    let mut out = String::from("| Case | Issue | Direction | Harness | Requested | Effective | Profile | Action | Approval | Restricted | Status | Reason |\n");
+    out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|\n");
     for row in rows {
         let status = match row.status {
             Status::Pass => "pass", Status::Fail => "fail", Status::Blocked => "blocked", Status::Inconclusive => "inconclusive",
         };
         writeln!(out,
-            "| {} | #{} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | #{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             row.case, row.issue, row.direction, row.harness, row.requested,
             row.effective.as_deref().unwrap_or("-"), row.profile, row.action.unwrap_or("-"),
-            row.approval.unwrap_or("-"), status, row.reason.unwrap_or("-"),
+            row.approval.unwrap_or("-"),
+            row.launch_restricted.map(|value| if value { "yes" } else { "no" }).unwrap_or("-"),
+            status, row.reason.unwrap_or("-"),
         ).unwrap();
     }
     out

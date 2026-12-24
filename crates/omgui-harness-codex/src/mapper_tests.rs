@@ -127,6 +127,67 @@ fn completed_messages_and_commands_reconcile_content_not_byte_counts() {
 }
 
 #[test]
+fn interrupt_signal_stays_bound_to_the_prompted_turn() {
+    let sink = MemorySink::new();
+    let (w, mut mapper) = Mapper::fixture(DomWriter::new(&sink), "session");
+    mapper.begin_turn(&Prompt::default(), &w).unwrap();
+    let (turn, turn_id) = mapper.request_interrupt().unwrap();
+    assert_eq!(turn_id, None);
+    assert_eq!(mapper.interrupt_signal(), InterruptSignal::Pending(turn));
+    mapper.notify(&w, "turn/started", json!({"turn":{"id":"t1"}}));
+    assert_eq!(mapper.interrupt_signal(), InterruptSignal::Ready { turn, turn_id: "t1".into() });
+    mapper.notify(&w, "turn/completed", json!({"turn":{"id":"t1","status":"completed"}}));
+    mapper.notify(&w, "turn/started", json!({"turn":{"id":"t2"}}));
+    assert_eq!(mapper.interrupt_signal(), InterruptSignal::None, "a later turn must not inherit the earlier interrupt");
+}
+
+#[test]
+fn failed_command_is_cancelled_only_when_codex_confirms_the_interrupt() {
+    for (name, interrupt, exit_code, turn_status, expected_status, expected_error) in [
+        ("without_interrupt", false, None, "interrupted", "error", true),
+        ("confirmed_without_exit_code", true, None, "interrupted", "cancelled", false),
+        ("confirmed_with_exit_code", true, Some(1), "interrupted", "error", true),
+        ("unconfirmed_turn_completed", true, None, "completed", "error", true),
+        ("unconfirmed_turn_failed", true, None, "failed", "error", true),
+    ] {
+        let sink = MemorySink::new();
+        let (w, mut mapper) = Mapper::fixture(DomWriter::new(&sink), "session");
+        mapper.notify(&w, "turn/started", json!({"turn":{"id":"t1"}}));
+        if interrupt {
+            assert_eq!(mapper.request_interrupt().and_then(|(_, id)| id).as_deref(), Some("t1"), "{name}");
+        }
+        let item = json!({"id":"cmd1","type":"commandExecution","command":"sleep 60"});
+        mapper.notify(&w, "item/started", json!({"turnId":"t1","item":item}));
+        let completed = json!({
+            "id":"cmd1","type":"commandExecution","command":"sleep 60",
+            "status":"failed","exitCode":exit_code,"aggregatedOutput":null
+        });
+        mapper.notify(&w, "item/completed", json!({"turnId":"t1","item":completed}));
+        mapper.notify(&w, "turn/completed", json!({"turn":{"id":"t1","status":turn_status}}));
+        let dom = sink.dom();
+        let call = dom.iter().find(|n| n.kind == E::Call && n.str_attr(attr::CALL_ID) == Some("cmd1")).unwrap();
+        let result = dom.children_of_kind(call.id, E::Result).next().unwrap();
+        assert_eq!(call.str_attr(attr::STATUS), Some(expected_status), "{name}");
+        assert_eq!(result.bool_attr(attr::IS_ERROR), Some(expected_error), "{name}");
+        if interrupt {
+            mapper.notify(&w, "turn/started", json!({"turn":{"id":"t2"}}));
+            let next = json!({"id":"cmd2","type":"commandExecution","command":"false"});
+            mapper.notify(&w, "item/started", json!({"turnId":"t2","item":next}));
+            let next_done = json!({
+                "id":"cmd2","type":"commandExecution","command":"false",
+                "status":"failed","exitCode":null,"aggregatedOutput":null
+            });
+            mapper.notify(&w, "item/completed", json!({"turnId":"t2","item":next_done}));
+            let dom = sink.dom();
+            let call = dom.iter().find(|n| n.kind == E::Call && n.str_attr(attr::CALL_ID) == Some("cmd2")).unwrap();
+            let result = dom.children_of_kind(call.id, E::Result).next().unwrap();
+            assert_eq!(call.str_attr(attr::STATUS), Some("error"), "{name} next turn");
+            assert_eq!(result.bool_attr(attr::IS_ERROR), Some(true), "{name} next turn");
+        }
+    }
+}
+
+#[test]
 fn duplicate_tool_starts_keep_one_call_and_mixed_results_retain_metadata() {
     let sink = MemorySink::new();
     let (w, mut mapper) = Mapper::fixture(DomWriter::new(&sink), "session");

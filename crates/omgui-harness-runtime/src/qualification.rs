@@ -54,11 +54,10 @@ static SHIPPED: &[Profile] = &[
     Profile { harness: "antigravity", agent: None, os: Os::Linux, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (Linux)" },
     Profile { harness: "antigravity", agent: None, os: Os::Windows, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (Windows)" },
     Profile { harness: "antigravity", agent: None, os: Os::Macos, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (MacOS)" },
-    Profile { harness: "claude-code", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("2.1.353 (Claude Code)")), target: WINDOWS_ASK_FULL, caller: true, auto_approval: false, usage: false, evidence: "#1292 (Windows)" },
-    Profile { harness: "codex", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("codex-cli 0.179.0")), target: &[AccessLevel::Full], caller: true, auto_approval: false, usage: false, evidence: "#1292 (Windows)" },
+    Profile { harness: "claude-code", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("2.1.353 (Claude Code)")), target: ALL, caller: true, auto_approval: false, usage: false, evidence: "#1292 (Windows)" },
+    Profile { harness: "codex", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("codex-cli 0.179.0")), target: CODEX_TARGET, caller: true, auto_approval: false, usage: false, evidence: "#1292 (Windows)" },
     Profile { harness: "antigravity", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.6.1")), target: &[AccessLevel::Edits, AccessLevel::Full], caller: true, auto_approval: true, usage: true, evidence: "#893/#1136 (Windows)" },
 ];
-const WINDOWS_ASK_FULL: &[AccessLevel] = &[AccessLevel::Ask, AccessLevel::Full];
 
 fn display_harness(harness: &str) -> &str {
     match harness {
@@ -221,8 +220,8 @@ mod tests {
     fn native_cli_profiles_match_their_exact_platform_and_version() {
         let windows = |harness, version| qualify_on(Os::Windows, harness, None, version).available().map(|profile| profile.target);
         for (harness, linux, linux_target, win, win_target) in [
-            ("claude-code", "2.1.346 (Claude Code)", ALL, "2.1.353 (Claude Code)", WINDOWS_ASK_FULL),
-            ("codex", "codex-cli 0.177.3", CODEX_TARGET, "codex-cli 0.179.0", &[AccessLevel::Full][..]),
+            ("claude-code", "2.1.346 (Claude Code)", ALL, "2.1.353 (Claude Code)", ALL),
+            ("codex", "codex-cli 0.177.3", CODEX_TARGET, "codex-cli 0.179.0", CODEX_TARGET),
         ] {
             assert!(shipped(Os::Macos, harness, None).next().is_none());
             assert_eq!(shipped(Os::Linux, harness, None).next().unwrap().target, linux_target);

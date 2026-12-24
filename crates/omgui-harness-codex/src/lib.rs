@@ -23,7 +23,7 @@ use omgui_core_api::DecisionKind;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Result, fail};
 use omgui_workload::{Owner, track_tokio};
-use mapper::{Mapper, Reply};
+use mapper::{InterruptSignal, Mapper, Reply};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -36,6 +36,7 @@ pub const HARNESS: &str = "codex";
 pub const EXECUTABLE: &str = "codex";
 pub use permission::APPROVAL_MODES;
 const FRAMES: JsonRpc2 = JsonRpc2 { header: false };
+const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn str_at<'a>(value: &'a Json, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str()
@@ -142,6 +143,7 @@ struct Shared {
     sink: Arc<dyn PatchSink>,
     writer: Writer,
     state: watch::Sender<SessionState>,
+    interrupt: watch::Sender<InterruptSignal>,
     session_id: String,
     host_tools: Arc<[ToolSpec]>,
 }
@@ -152,6 +154,7 @@ impl Shared {
         let Some(mapper) = mapper.as_mut() else { return fail(Errc::Closed, "the Codex thread isn't open") };
         let out = f(mapper, &DomWriter::new(&*self.sink));
         omgui_harness_runtime::publish_state(&self.state, mapper.ledger.state());
+        self.interrupt.send_replace(mapper.interrupt_signal());
         out
     }
 
@@ -391,7 +394,8 @@ impl CodexSession {
             let (rpc, shared) = StdioRpc::spawn_bound(command, FRAMES, |writer| Arc::new(Shared {
                 mapper: Mutex::new(None), approval: Mutex::new(permission::Approval::new(selected)),
                 delegated: policy, rpc: OnceLock::new(),
-                sink, writer, state: watch::Sender::new(SessionState::Idle), session_id: config.session_id.clone(), host_tools,
+                sink, writer, state: watch::Sender::new(SessionState::Idle), interrupt: watch::Sender::new(InterruptSignal::None),
+                session_id: config.session_id.clone(), host_tools,
             })).map_err(|error| startup_error("Codex", "spawn", error))?;
             let rpc = Arc::new(rpc);
             let _ = shared.rpc.set(Arc::downgrade(&rpc));
@@ -410,6 +414,10 @@ impl CodexSession {
             {
                 rpc.kill();
                 return fail(Errc::Protocol, "Codex did not confirm the delegated approval and sandbox policy");
+            }
+            if let Some(Err(error)) = shared.delegated.as_ref().map(delegated::Policy::recheck_rules) {
+                rpc.kill();
+                return Err(error);
             }
             let Some(thread_id) = approval.thread_id.clone() else { return fail(Errc::Protocol, format!("{method} returned no thread id")) };
             let w = &DomWriter::new(&*shared.sink);
@@ -528,8 +536,15 @@ impl HarnessSession for CodexSession {
     }
 
     async fn interrupt(&self) -> Result<()> {
-        let Some(turn_id) = self.shared.mapped(|m, _| Ok(m.turn_id.clone()))? else { return Ok(()) };
-        self.request("turn/interrupt", json!({ "threadId": self.thread_id.as_ref(), "turnId": turn_id })).await.map(drop)
+        let Some((turn, turn_id)) = self.shared.mapped(|m, _| Ok(m.request_interrupt()))? else { return Ok(()) };
+        let interrupt = async {
+            match turn_id {
+                Some(turn_id) => self.send_interrupt(&turn_id).await,
+                None => self.wait_and_interrupt(turn).await,
+            }
+        };
+        tokio::time::timeout(INTERRUPT_TIMEOUT, interrupt).await
+            .unwrap_or_else(|_| fail(Errc::Timeout, "Codex did not confirm Stop within 5 seconds, so the turn may still be running"))
     }
 
     async fn answer(&self, decision: NodeId, answer: Answer) -> Result<()> {
@@ -604,6 +619,31 @@ impl HarnessSession for CodexSession {
         self.rpc.shutdown(Duration::from_secs(5)).await;
         self.shared.state.send_replace(SessionState::Closed);
         Ok(())
+    }
+}
+
+impl CodexSession {
+    async fn send_interrupt(&self, turn_id: &str) -> Result<()> {
+        self.request("turn/interrupt", json!({ "threadId": self.thread_id.as_ref(), "turnId": turn_id })).await.map(drop)
+    }
+
+    async fn wait_and_interrupt(&self, turn: NodeId) -> Result<()> {
+        let mut signal = self.shared.interrupt.subscribe();
+        let mut state = self.shared.state.subscribe();
+        loop {
+            if *state.borrow() == SessionState::Closed { return Ok(()); }
+            let next = signal.borrow_and_update().clone();
+            match next {
+                InterruptSignal::Ready { turn: ready, turn_id } if ready == turn => return self.send_interrupt(&turn_id).await,
+                InterruptSignal::Pending(ready) if ready == turn => {
+                    tokio::select! {
+                        changed = signal.changed() => if changed.is_err() { return Ok(()); },
+                        _ = state.wait_for(|s| *s == SessionState::Closed) => return Ok(()),
+                    }
+                }
+                _ => return Ok(()),
+            }
+        }
     }
 }
 

@@ -1,4 +1,5 @@
-use omgui_util_api::error::{Errc, Result};
+use omgui_backend::target::unlinked;
+use omgui_util_api::error::{Errc, Result, fail};
 use std::path::Path;
 use tokio::process::Command;
 
@@ -16,14 +17,35 @@ pub(super) fn reject_rules(rules: &Path, found: &'static str, unsafe_dir: &'stat
         Ok(meta) if meta.is_dir() => {
             for entry in std::fs::read_dir(rules)? {
                 if entry?.path().extension().is_some_and(|ext| ext == "rules") {
-                    return omgui_util_api::error::fail(Errc::Rejected, found);
+                    return fail(Errc::Rejected, found);
                 }
             }
             Ok(())
         }
-        Ok(_) => omgui_util_api::error::fail(Errc::Rejected, unsafe_dir),
+        Ok(_) => fail(Errc::Rejected, unsafe_dir),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn reject_project_rules(cwd: &Path, native_home: Option<&Path>) -> Result<()> {
+    const FOUND: &str = "Restricted Codex delegation cannot load project exec-policy rules";
+    const UNSAFE: &str = "Restricted Codex delegation cannot use an unsafe project rules directory";
+    for ancestor in cwd.ancestors() {
+        let codex = ancestor.join(".codex");
+        if native_home.is_some_and(|home| same_path(&codex, home)) { continue; }
+        if !unlinked(&codex, Errc::Rejected, UNSAFE)?.is_some_and(|meta| meta.is_dir()) { continue; }
+        let rules = codex.join("rules");
+        unlinked(&rules, Errc::Rejected, UNSAFE)?;
+        reject_rules(&rules, FOUND, UNSAFE)?;
+    }
+    Ok(())
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || match (omgui_exec::paths::canonicalize(a), omgui_exec::paths::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 
@@ -35,7 +57,6 @@ pub(super) fn check_system_config() -> Result<()> {
     #[cfg(windows)]
     {
         use omgui_harness_runtime::platform::windows::{Hive, program_data, registry_value_exists};
-        use omgui_util_api::error::fail;
         let Some(system_dir) = program_data().map(|base| base.join("OpenAI").join("Codex")) else {
             return fail(Errc::Rejected, "Cannot locate the system Codex configuration directory");
         };

@@ -60,6 +60,175 @@ async fn fake_codex_process_drives_turn_and_receives_session_overrides() {
 }
 
 #[tokio::test]
+async fn interrupt_while_command_approval_is_waiting_cancels_call_and_clears_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"< initialize init
+> {"id":{{init}},"result":{}}
+< initialized
+< thread/start thread
+> {"id":{{thread}},"result":{"thread":{"id":"thread-fake"},"model":"gpt-invented"}}
+< turn/start turn
+> {"id":{{turn}},"result":{"turn":{"id":"turn-fake","status":"inProgress"}}}
+> {"method":"item/started","params":{"threadId":"thread-fake","turnId":"turn-fake","item":{"id":"cmd-fake","type":"commandExecution","command":"sleep 60","cwd":"/tmp"}}}
+> {"id":"approval-fake","method":"item/commandExecution/requestApproval","params":{"threadId":"thread-fake","turnId":"turn-fake","itemId":"cmd-fake","command":"sleep 60"}}
+< turn/interrupt interrupt
+> {"method":"item/completed","params":{"threadId":"thread-fake","turnId":"turn-fake","item":{"id":"cmd-fake","type":"commandExecution","command":"sleep 60","cwd":"/tmp","status":"failed","exitCode":null,"aggregatedOutput":null}}}
+> {"id":{{interrupt}},"result":{}}
+> {"method":"turn/completed","params":{"threadId":"thread-fake","turn":{"id":"turn-fake","status":"interrupted"}}}
+exit 0
+"#;
+    let fake = FakeProcess::install(dir.path(), script).unwrap();
+    let cfg = SessionConfig { session_id: "interrupt-approval".into(), cwd: dir.path().into(), ..SessionConfig::default() };
+    let sink = Arc::<WatchSink>::default();
+    let session = CodexAdapter::new("local-node").with_executable(fake.executable()).start(cfg, sink.clone()).await.unwrap();
+    session.send(Prompt { text: "Run command".into(), by: "person".into(), ..Prompt::default() }).await.unwrap();
+    sink.until("command approval", |dom| dom.iter().any(|n| n.kind == ElementKind::Decision && n.str_attr(attr::STATUS) == Some("waiting"))).await;
+    session.interrupt().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_closed()).await.unwrap();
+    let sent = fake.received();
+    let interrupt = sent.iter().find(|line| line["method"] == "turn/interrupt").unwrap();
+    assert_eq!(interrupt["params"]["threadId"], "thread-fake");
+    assert_eq!(interrupt["params"]["turnId"], "turn-fake");
+    let dom = sink.inner.dom();
+    let call = dom.iter().find(|n| n.kind == ElementKind::Call && n.str_attr(attr::CALL_ID) == Some("cmd-fake")).unwrap();
+    let result = dom.children_of_kind(call.id, ElementKind::Result).next().unwrap();
+    let turn = dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap();
+    let decision = dom.iter().find(|n| n.kind == ElementKind::Decision).unwrap();
+    assert_eq!(call.str_attr(attr::STATUS), Some("cancelled"));
+    assert_eq!(result.bool_attr(attr::IS_ERROR), Some(false));
+    assert_eq!(turn.str_attr(attr::STATUS), Some("cancelled"));
+    assert_eq!(decision.str_attr(attr::STATUS), Some("cancelled"));
+}
+
+#[tokio::test]
+async fn interrupt_while_approved_command_is_running_cancels_call_and_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"< initialize init
+> {"id":{{init}},"result":{}}
+< initialized
+< thread/start thread
+> {"id":{{thread}},"result":{"thread":{"id":"thread-fake"},"model":"gpt-invented"}}
+< turn/start turn
+> {"id":{{turn}},"result":{"turn":{"id":"turn-fake","status":"inProgress"}}}
+> {"method":"item/started","params":{"threadId":"thread-fake","turnId":"turn-fake","item":{"id":"cmd-fake","type":"commandExecution","command":"sleep 60","cwd":"/tmp"}}}
+> {"id":"approval-fake","method":"item/commandExecution/requestApproval","params":{"threadId":"thread-fake","turnId":"turn-fake","itemId":"cmd-fake","command":"sleep 60"}}
+< approval-fake
+> {"method":"item/commandExecution/outputDelta","params":{"threadId":"thread-fake","turnId":"turn-fake","itemId":"cmd-fake","delta":"starting\n"}}
+< turn/interrupt interrupt
+> {"method":"item/completed","params":{"threadId":"thread-fake","turnId":"turn-fake","item":{"id":"cmd-fake","type":"commandExecution","command":"sleep 60","cwd":"/tmp","status":"failed","exitCode":null,"aggregatedOutput":null}}}
+> {"id":{{interrupt}},"result":{}}
+> {"method":"turn/completed","params":{"threadId":"thread-fake","turn":{"id":"turn-fake","status":"interrupted"}}}
+exit 0
+"#;
+    let fake = FakeProcess::install(dir.path(), script).unwrap();
+    let cfg = SessionConfig { session_id: "interrupt-running".into(), cwd: dir.path().into(), ..SessionConfig::default() };
+    let sink = Arc::<WatchSink>::default();
+    let session = CodexAdapter::new("local-node").with_executable(fake.executable()).start(cfg, sink.clone()).await.unwrap();
+    session.send(Prompt { text: "Run command".into(), by: "person".into(), ..Prompt::default() }).await.unwrap();
+    sink.until("command approval", |dom| dom.iter().any(|n| n.kind == ElementKind::Decision && n.str_attr(attr::STATUS) == Some("waiting"))).await;
+    let decision = sink.inner.dom().iter().find(|n| n.kind == ElementKind::Decision).unwrap().id;
+    session.answer(decision, vote("person", answer::ALLOW_ONCE)).await.unwrap();
+    sink.until("command running", |dom| {
+        dom.get(decision).and_then(|n| n.str_attr(attr::STATUS)) == Some("answered")
+            && dom.iter().any(|n| n.kind == ElementKind::Turn && n.str_attr(attr::STATUS) == Some("running"))
+            && dom.iter().any(|n| n.kind == ElementKind::Result && n.text == "starting\n")
+    }).await;
+    session.interrupt().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_closed()).await.unwrap();
+    let sent = fake.received();
+    let interrupt = sent.iter().find(|line| line["method"] == "turn/interrupt").unwrap();
+    assert_eq!(interrupt["params"]["threadId"], "thread-fake");
+    assert_eq!(interrupt["params"]["turnId"], "turn-fake");
+    let dom = sink.inner.dom();
+    let call = dom.iter().find(|n| n.kind == ElementKind::Call && n.str_attr(attr::CALL_ID) == Some("cmd-fake")).unwrap();
+    let result = dom.children_of_kind(call.id, ElementKind::Result).next().unwrap();
+    let turn = dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap();
+    assert_eq!(call.str_attr(attr::STATUS), Some("cancelled"));
+    assert_eq!(result.bool_attr(attr::IS_ERROR), Some(false));
+    assert_eq!(turn.str_attr(attr::STATUS), Some("cancelled"));
+    assert_eq!(dom.get(decision).and_then(|n| n.str_attr(attr::STATUS)), Some("answered"));
+}
+
+#[tokio::test]
+async fn interrupt_before_turn_id_waits_for_a_delayed_turn_start_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"< initialize init
+> {"id":{{init}},"result":{}}
+< initialized
+< thread/start thread
+> {"id":{{thread}},"result":{"thread":{"id":"thread-fake"},"model":"gpt-invented"}}
+< turn/start turn
+await-file release-turn
+> {"id":{{turn}},"result":{"turn":{"id":"turn-fake","status":"inProgress"}}}
+< turn/interrupt interrupt
+> {"id":{{interrupt}},"result":{}}
+> {"method":"turn/completed","params":{"threadId":"thread-fake","turn":{"id":"turn-fake","status":"interrupted"}}}
+exit 0
+"#;
+    let fake = FakeProcess::install(dir.path(), script).unwrap();
+    let cfg = SessionConfig { session_id: "interrupt-early".into(), cwd: dir.path().into(), ..SessionConfig::default() };
+    let sink = Arc::<WatchSink>::default();
+    let session: Arc<dyn omgui_harness_runtime::HarnessSession> =
+        CodexAdapter::new("local-node").with_executable(fake.executable()).start(cfg, sink.clone()).await.unwrap().into();
+    let sender = session.clone();
+    let sending = tokio::spawn(async move { sender.send(Prompt { text: "Run".into(), by: "person".into(), ..Prompt::default() }).await });
+    sink.until("turn opened", |dom| dom.iter().any(|n| n.kind == ElementKind::Turn)).await;
+    let interrupted = session.interrupt();
+    tokio::pin!(interrupted);
+    tokio::select! {
+        biased;
+        result = &mut interrupted => panic!("interrupt returned before the turn id arrived: {result:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    std::fs::write(dir.path().join("release-turn"), "").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), &mut interrupted).await.unwrap().unwrap();
+    sending.await.unwrap().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_closed()).await.unwrap();
+    let sent = fake.received();
+    let interrupt = sent.iter().find(|line| line["method"] == "turn/interrupt").unwrap();
+    assert_eq!(interrupt["params"]["threadId"], "thread-fake");
+    assert_eq!(interrupt["params"]["turnId"], "turn-fake");
+    let dom = sink.inner.dom();
+    let turn = dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap();
+    assert_eq!(turn.str_attr(attr::STATUS), Some("cancelled"));
+}
+
+#[tokio::test]
+async fn interrupt_before_turn_id_returns_when_turn_start_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"< initialize init
+> {"id":{{init}},"result":{}}
+< initialized
+< thread/start thread
+> {"id":{{thread}},"result":{"thread":{"id":"thread-fake"},"model":"gpt-invented"}}
+< turn/start turn
+await-file release-turn
+> {"id":{{turn}},"error":{"code":-32000,"message":"turn refused"}}
+exit 0
+"#;
+    let fake = FakeProcess::install(dir.path(), script).unwrap();
+    let cfg = SessionConfig { session_id: "interrupt-rejected".into(), cwd: dir.path().into(), ..SessionConfig::default() };
+    let sink = Arc::<WatchSink>::default();
+    let session: Arc<dyn omgui_harness_runtime::HarnessSession> =
+        CodexAdapter::new("local-node").with_executable(fake.executable()).start(cfg, sink.clone()).await.unwrap().into();
+    let sender = session.clone();
+    let sending = tokio::spawn(async move { sender.send(Prompt { text: "Run".into(), by: "person".into(), ..Prompt::default() }).await });
+    sink.until("turn opened", |dom| dom.iter().any(|n| n.kind == ElementKind::Turn)).await;
+    let interrupted = session.interrupt();
+    tokio::pin!(interrupted);
+    tokio::select! {
+        biased;
+        result = &mut interrupted => panic!("interrupt returned before the turn id arrived: {result:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    std::fs::write(dir.path().join("release-turn"), "").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), &mut interrupted).await.unwrap().unwrap();
+    assert!(sending.await.unwrap().is_err());
+    let sent = fake.received();
+    assert!(!sent.iter().any(|line| line["method"] == "turn/interrupt"), "{sent:?}");
+}
+
+#[tokio::test]
 async fn startup_errors_name_the_stage_and_hide_codex_output() {
     let rejected = r#"< initialize init
 > {"id":{{init}},"result":{}}
@@ -307,6 +476,20 @@ fn review_includes_parent_codex_servers_and_local_hooks_but_not_instructions() {
         std::os::unix::fs::symlink(cwd.join("AGENTS.md"), &config).unwrap();
         assert_eq!(adapter.launch_review(&cwd).unwrap_err().code, Errc::InvalidArgument);
     }
+    #[cfg(windows)]
+    {
+        std::fs::remove_file(&config).unwrap();
+        let real = dir.path().join("real-config");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("config.toml"), "[mcp_servers.example]").unwrap();
+        let link = config.to_string_lossy().replace('/', "\\");
+        let target = real.to_string_lossy().replace('/', "\\");
+        let status = std::process::Command::new("cmd").args(["/C", "mklink", "/J", &link, &target]).status().unwrap();
+        assert!(status.success());
+        assert_eq!(adapter.launch_review(&cwd).unwrap_err().code, Errc::InvalidArgument);
+        std::fs::remove_dir(&config).unwrap();
+        std::fs::remove_dir_all(&real).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -517,6 +700,81 @@ async fn delegated_codex_refuses_unsafe_native_startup_settings() {
 
 #[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
+async fn delegated_codex_refuses_project_exec_policy_rules() {
+    let Some((dir, _candidate)) = isolated_codex_home("delegated_codex_refuses_project_exec_policy_rules") else { return };
+    let cwd = fixture_tree(dir.join("project/work"));
+    let mut index = 0;
+    let mut next = |script: &str| {
+        index += 1;
+        fake_adapter(&fixture_dir(dir.join(format!("fake-{index}"))), script, Some(QUALIFIED))
+    };
+    let config = |grant| SessionConfig { cwd: cwd.clone(), ..delegated("", &dir, grant) };
+    for owner in [cwd.clone(), dir.join("project")] {
+        let rules = fixture_tree(owner.join(".codex/rules"));
+        let rule = fixture_file(rules.join("defaults.rules"), "prefix_rule(pattern=['touch'],decision='allow')");
+        for grant in [AccessLevel::ReadOnly, AccessLevel::Ask] {
+            let (fake, adapter) = next("exit 1\n");
+            let error = adapter.start(config(grant), Arc::new(MemorySink::new())).await.err().unwrap();
+            assert_eq!(error.code, Errc::Rejected, "{owner:?} {grant:?}");
+            assert!(error.message.contains("project exec-policy rules"), "{owner:?} {grant:?}: {error}");
+            assert!(fake.args().is_empty(), "{owner:?} {grant:?}: refused rules still spawned the app-server");
+        }
+        let (_, adapter) = next(&scripted_open("thread/start", delegated_report(&cwd, "source", AccessLevel::Full), ""));
+        adapter.start(config(AccessLevel::Full), Arc::new(MemorySink::new())).await.unwrap().shutdown().await.unwrap();
+        std::fs::remove_file(rule).unwrap();
+    }
+    let (_, adapter) = next(&scripted_open("thread/start", delegated_report(&cwd, "source", AccessLevel::ReadOnly), ""));
+    adapter.start(config(AccessLevel::ReadOnly), Arc::new(MemorySink::new())).await.unwrap().shutdown().await.unwrap();
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn delegated_codex_refuses_project_rules_that_appear_during_startup() {
+    let Some((dir, _candidate)) = isolated_codex_home("delegated_codex_refuses_project_rules_that_appear_during_startup") else { return };
+    let cwd = fixture_dir(dir.join("project"));
+    let script = scripted_open("thread/start", delegated_report(&cwd, "source", AccessLevel::ReadOnly), "")
+        .replace("< thread/start thread\n", "< thread/start thread\nawait-file release-open\n");
+    assert!(script.contains("await-file release-open"), "the fake must hold thread/start open");
+    let (fake, adapter) = fake_adapter(&dir, &script, Some(QUALIFIED));
+    let cfg = SessionConfig { cwd: cwd.clone(), ..delegated("", &dir, AccessLevel::ReadOnly) };
+    let opening = async {
+        while !fake.received().iter().any(|frame| frame["method"] == "thread/start") {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        std::fs::write(fixture_tree(cwd.join(".codex/rules")).join("late.rules"), "prefix_rule(pattern=['touch'],decision='allow')").unwrap();
+        std::fs::write(dir.join("release-open"), "").unwrap();
+    };
+    let (started, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(adapter.start(cfg, Arc::new(MemorySink::new())), opening)
+    }).await.unwrap();
+    let error = started.err().unwrap();
+    assert_eq!(error.code, Errc::Rejected);
+    assert!(error.message.contains("project exec-policy rules"), "{error}");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn delegated_codex_refuses_junctioned_project_rules_folder() {
+    let Some((dir, _candidate)) = isolated_codex_home("delegated_codex_refuses_junctioned_project_rules_folder") else { return };
+    let cwd = fixture_tree(dir.join("project").join("work"));
+    std::fs::create_dir(cwd.join(".codex")).unwrap();
+    let real = fixture_dir(dir.join("real-rules"));
+    std::fs::write(real.join("defaults.rules"), "prefix_rule(pattern=['touch'],decision='allow')").unwrap();
+    let link = cwd.join(".codex").join("rules");
+    let status = std::process::Command::new("cmd").args(["/C", "mklink", "/J"])
+        .arg(&link).arg(&real).status().unwrap();
+    assert!(status.success());
+    let (fake, adapter) = fake_adapter(&dir, "exit 1\n", Some(QUALIFIED));
+    let cfg = SessionConfig { cwd: cwd.clone(), ..delegated("", &dir, AccessLevel::ReadOnly) };
+    let error = adapter.start(cfg, Arc::new(MemorySink::new())).await.err().unwrap();
+    assert_eq!(error.code, Errc::Rejected);
+    assert!(fake.args().is_empty());
+    std::fs::remove_dir(&link).unwrap();
+    std::fs::remove_dir_all(&real).unwrap();
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
 async fn delegated_codex_read_only_refuses_escalated_commands() {
     let Some((dir, _candidate)) = isolated_codex_home("delegated_codex_read_only_refuses_escalated_commands") else { return };
     let report = delegated_report(&dir, "source", AccessLevel::ReadOnly);
@@ -551,6 +809,44 @@ async fn delegated_codex_selects_windows_sandbox_only_for_restricted_windows_ses
         assert!(!args.iter().any(|arg| arg == "approval_policy=\"untrusted\""), "{grant:?}: {args:?}");
         session.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn interrupt_waits_bound_to_the_turn_and_times_out_without_a_turn_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"< initialize init
+> {"id":{{init}},"result":{}}
+< initialized
+< thread/start thread
+> {"id":{{thread}},"result":{"thread":{"id":"thread-fake"},"model":"gpt-invented"}}
+< turn/start turn
+await-file release-turn
+exit 0
+"#;
+    let fake = FakeProcess::install(dir.path(), script).unwrap();
+    let cfg = SessionConfig { session_id: "interrupt-missing-id".into(), cwd: dir.path().into(), ..SessionConfig::default() };
+    let sink = Arc::<WatchSink>::default();
+    let session: Arc<dyn omgui_harness_runtime::HarnessSession> =
+        CodexAdapter::new("local-node").with_executable(fake.executable()).start(cfg, sink.clone()).await.unwrap().into();
+    let sender = session.clone();
+    let sending = tokio::spawn(async move { sender.send(Prompt { text: "Run".into(), by: "person".into(), ..Prompt::default() }).await });
+    sink.until("turn opened", |dom| dom.iter().any(|n| n.kind == ElementKind::Turn)).await;
+    let interrupted = session.interrupt();
+    tokio::pin!(interrupted);
+    tokio::select! {
+        biased;
+        result = &mut interrupted => panic!("interrupt returned before the turn id arrived: {result:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(6)).await;
+    let error = (&mut interrupted).await.unwrap_err();
+    assert_eq!(error.code, Errc::Timeout);
+    assert!(error.message.contains("did not confirm Stop"), "{error}");
+    tokio::time::resume();
+    std::fs::write(dir.path().join("release-turn"), "").unwrap();
+    let _ = sending.await;
+    session.shutdown().await.unwrap();
 }
 
 #[tokio::test]

@@ -28,6 +28,7 @@ omgui-util-api.workspace = true
 omgui-core-api.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 omgui-fs = { workspace = true, features = ["testing"] }
 omgui-session-view.workspace = true
 omgui-core.workspace = true

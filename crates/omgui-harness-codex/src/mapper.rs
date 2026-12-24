@@ -32,6 +32,14 @@ pub enum Reply {
     HostTool { id: Json, tool: String, arguments: Json },
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum InterruptSignal {
+    #[default]
+    None,
+    Pending(NodeId),
+    Ready { turn: NodeId, turn_id: String },
+}
+
 struct Item {
     node: NodeId,
     open: Option<E>,
@@ -105,6 +113,9 @@ pub struct Mapper {
     turns: Vec<NodeId>,
     pub(super) turn_id: Option<String>,
     prompted: bool,
+    interrupt_requested: bool,
+    interrupt_turn: Option<NodeId>,
+    unconfirmed_cancels: Vec<(Item, Json)>,
     once_approvals_only: bool,
     retry: Option<NodeId>,
     items: HashMap<String, Item>,
@@ -158,7 +169,7 @@ impl Mapper {
 
     fn new(session: NodeId, model: Option<String>) -> Self {
         let (turns, items, jobs, decisions, groups) = (Vec::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        Self { ledger: TurnLedger::new(session), model, turns, turn_id: None, prompted: false, once_approvals_only: false, retry: None, items, usage: None, jobs, decisions, groups }
+        Self { ledger: TurnLedger::new(session), model, turns, turn_id: None, prompted: false, interrupt_requested: false, interrupt_turn: None, unconfirmed_cancels: Vec::new(), once_approvals_only: false, retry: None, items, usage: None, jobs, decisions, groups }
     }
 
     pub(super) fn require_once_approvals(&mut self) {
@@ -189,6 +200,21 @@ impl Mapper {
         Ok(mapper)
     }
 
+    pub fn request_interrupt(&mut self) -> Option<(NodeId, Option<String>)> {
+        let turn = self.ledger.turn()?.node;
+        self.interrupt_requested = true;
+        self.interrupt_turn = Some(turn);
+        Some((turn, self.turn_id.clone()))
+    }
+
+    pub fn interrupt_signal(&self) -> InterruptSignal {
+        let Some(turn) = self.interrupt_turn.filter(|_| self.interrupt_requested) else { return InterruptSignal::None };
+        if self.ledger.turn().map(|open| open.node) != Some(turn) {
+            return InterruptSignal::None;
+        }
+        self.turn_id.as_ref().map_or(InterruptSignal::Pending(turn), |id| InterruptSignal::Ready { turn, turn_id: id.clone() })
+    }
+
     pub fn steer_turn(&self, turn: NodeId) -> Result<&str> {
         Errc::Busy.reject_if(self.ledger.state() == SessionState::Waiting,
             "Answer the pending decision before steering the current turn.")?;
@@ -206,7 +232,7 @@ impl Mapper {
         let node = self.ledger.begin(w, prompt)?;
         w.set(node, attr::STARTED, now_ms())?;
         self.turns.push(node);
-        (self.turn_id, self.prompted, self.usage) = (None, prompt.is_some(), None);
+        (self.turn_id, self.prompted, self.interrupt_requested, self.interrupt_turn, self.usage) = (None, prompt.is_some(), false, None, None);
         self.items.clear();
         Ok(node)
     }
@@ -402,6 +428,12 @@ impl Mapper {
                 }
                 if started { return Ok(()) }
                 if let Some(entry) = self.items.remove(id) {
+                    if self.interrupt_requested && ty == "commandExecution" && str_at(&item, "status") == Some("failed")
+                        && item.get("exitCode").and_then(Json::as_i64).is_none()
+                    {
+                        self.unconfirmed_cancels.push((entry, item));
+                        return Ok(());
+                    }
                     return self.finish_call(entry, item, w);
                 }
                 let parent = self.ensure_turn(turn_id, w)?;
@@ -550,6 +582,10 @@ impl Mapper {
         if let Some((kind, message)) = detail {
             w.ext(turn, HARNESS, kind, message)?;
         }
+        for (entry, mut item) in std::mem::take(&mut self.unconfirmed_cancels) {
+            if status == TurnStatus::Cancelled { item["status"] = "interrupted".into(); }
+            self.finish_call(entry, item, w)?;
+        }
         self.clear_retry(w)?;
         if let Some(usage) = self.usage.take() {
             let tokens = TOKEN_COUNTERS.into_iter().zip(usage)
@@ -568,7 +604,7 @@ impl Mapper {
             }
         }
         closed.waiting.into_iter().for_each(|d| self.forget(d));
-        (self.turn_id, self.prompted) = (None, false);
+        (self.turn_id, self.prompted, self.interrupt_requested, self.interrupt_turn) = (None, false, false, None);
         self.items.clear();
         Ok(())
     }
