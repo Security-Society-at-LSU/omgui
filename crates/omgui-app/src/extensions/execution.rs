@@ -67,7 +67,7 @@ async fn process(invocation: &Invocation, status: &watch::Sender<Option<String>>
     let stderr = child.0.stderr().take().expect("piped stderr");
     let (mut out, mut err) = (Tail::default(), Tail::default());
     let result = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
-        tokio::try_join!(child.0.wait(), out.drain(stdout, Some(status)), err.drain(stderr, None))
+        tokio::try_join!(omgui_workload::process::wait_leader(&mut *child.0), out.drain(stdout, Some(status)), err.drain(stderr, None))
     }).await;
     let stdout = out.into_text();
     let mut stderr = err.into_text();

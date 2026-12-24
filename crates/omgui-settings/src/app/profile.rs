@@ -147,7 +147,7 @@ fn slug_from_name(name: &str) -> String {
         '-' | '_' | ' ' => Some('-'),
         c if c.is_ascii_alphanumeric() => Some(c.to_ascii_lowercase()),
         _ => None,
-    }).collect();
+    }).take(ProfileStore::MAX_SLUG_LEN).collect();
     if valid_slug(&slug) { slug } else { "profile".to_owned() }
 }
 
@@ -171,6 +171,8 @@ pub struct ProfileStore {
 }
 
 impl ProfileStore {
+    pub const MAX_SLUG_LEN: usize = 128;
+
     pub fn new(root: PathBuf) -> Self { Self { root } }
 
     pub fn seed(&self, config: &super::Config) -> Profile {
@@ -181,9 +183,13 @@ impl ProfileStore {
 
     pub fn path(&self, slug: &str) -> PathBuf { self.dir(slug).join(PROFILE_FILE) }
 
+    pub fn valid_profile_slug(slug: &str) -> bool {
+        slug.len() <= Self::MAX_SLUG_LEN && valid_slug(slug)
+    }
+
     fn check_slug(slug: &str) -> Result<()> {
-        valid_slug(slug).then_some(()).ok_or_else(|| invalid("slug",
-            format!("{slug:?} is not a valid profile slug ([a-z0-9-]+, not a reserved Windows name)")))
+        Self::valid_profile_slug(slug).then_some(()).ok_or_else(|| invalid("slug", format!(
+            "{slug:?} is not a valid profile slug ([a-z0-9-]+, at most {} characters, not a reserved Windows name)", Self::MAX_SLUG_LEN)))
     }
 
     fn entries(&self) -> impl Iterator<Item = (String, std::fs::DirEntry)> {
@@ -192,19 +198,31 @@ impl ProfileStore {
     }
 
     fn slugs(&self) -> impl Iterator<Item = String> {
-        self.entries().filter_map(|(slug, entry)| (valid_slug(&slug) && entry.path().is_dir()).then_some(slug))
+        self.entries().filter_map(|(slug, entry)| (Self::valid_profile_slug(&slug) && entry.path().is_dir()).then_some(slug))
     }
 
     pub fn list_with(&self, known: Option<(&str, &str)>) -> Vec<(String, String)> {
-        let mut rows: Vec<_> = self.slugs().map(|slug| {
+        self.list_with_warnings(known).0
+    }
+
+    pub fn list_with_warnings(&self, known: Option<(&str, &str)>) -> (Vec<(String, String)>, Vec<String>) {
+        let (mut rows, mut warnings) = (Vec::new(), Vec::new());
+        for (slug, entry) in self.entries().filter(|(slug, entry)| valid_slug(slug) && entry.path().is_dir()) {
+            if slug.len() > Self::MAX_SLUG_LEN {
+                warnings.push(format!(
+                    "Profile folder name exceeds {} characters. Rename {} to an unused short name like work-1 and refresh profiles",
+                    Self::MAX_SLUG_LEN, entry.path().display()
+                ));
+                continue;
+            }
             let name = match known {
                 Some((id, name)) if id == slug => name.to_owned(),
                 _ => self.load(&slug).map_or_else(|_| slug.clone(), |profile| profile.name),
             };
-            (slug, name)
-        }).collect();
+            rows.push((slug, name));
+        }
         rows.sort_by(|a, b| a.0.cmp(&b.0));
-        rows
+        (rows, warnings)
     }
 
     pub fn load(&self, slug: &str) -> Result<Profile> {
@@ -315,7 +333,7 @@ impl ProfileStore {
 
     pub fn stamps(&self, slug: &str) -> ProfileStamps {
         let mut stamps = ProfileStamps::default();
-        if valid_slug(slug) {
+        if Self::valid_profile_slug(slug) {
             stamps.profile = self.profile_stamp(slug);
             scan_dir(&self.dir(slug).join("scripts"), &mut stamps.scripts, true);
             scan_dir(&self.dir(slug).join("fonts"), &mut stamps.fonts, false);
@@ -324,7 +342,7 @@ impl ProfileStore {
     }
 
     pub fn profile_stamp(&self, slug: &str) -> Option<ProfileStamp> {
-        if !valid_slug(slug) {
+        if !Self::valid_profile_slug(slug) {
             return None;
         }
         let path = self.path(slug);
@@ -368,15 +386,18 @@ impl ProfileStore {
 
     fn free_slug(&self, base: String) -> String {
         let taken: HashSet<_> = self.entries().map(|(slug, _)| slug.to_ascii_lowercase()).collect();
-        available_name(base, |slug| {
-            !matches!(slug, "new" | "import" | "export" | "preview-chat-first") && valid_slug(slug) && !taken.contains(slug)
+        available_name(base, Self::MAX_SLUG_LEN, |slug| {
+            !matches!(slug, "new" | "import" | "export" | "preview-chat-first") && Self::valid_profile_slug(slug) && !taken.contains(slug)
         })
     }
 }
 
-fn available_name(base: String, free: impl Fn(&str) -> bool) -> String {
+fn available_name(base: String, max_len: usize, free: impl Fn(&str) -> bool) -> String {
     if free(&base) { return base; }
-    (2u32..).map(|n| format!("{base}-{n}")).find(|candidate| free(candidate)).expect("free name")
+    (2u32..).map(|n| {
+        let suffix = format!("-{n}");
+        format!("{}{suffix}", &base[..base.len().min(max_len - suffix.len())])
+    }).find(|candidate| free(candidate)).expect("free name")
 }
 
 fn decode_controls<T: serde::de::DeserializeOwned>(

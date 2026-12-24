@@ -1,18 +1,13 @@
 import {Activity, useState} from 'react';
-import {Banner} from '@astryxdesign/core/Banner';
-import {Button} from '@astryxdesign/core/Button';
+import {Banner, Button, HStack, Heading, ProgressBar, Selector, Text, VStack} from '@astryxdesign/core';
 import {Dialog} from '../../../ui/TileDialog';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {ProgressBar} from '@astryxdesign/core/ProgressBar';
 import {TileTabs} from '../../../ui/TileTabs';
-import {Selector} from '@astryxdesign/core/Selector';
-import {Heading, Text} from '@astryxdesign/core/Text';
 import type {JamAction, JamIncident, JamRun} from '../shared/api';
 import {JamBoard} from './JamBoard';
 import {JamGraph} from './JamGraph';
 import {JamLibrary} from './JamLibrary';
 import {JamProgramReviews} from './JamProgramReviews';
-import {useJamSession} from './jamSession';
+import {useJamActions, useJamSession} from './jamSession';
 import './jamPanel.css';
 
 type RunCommand = 'pause' | 'resume' | 'cancel' | 'rerun';
@@ -21,17 +16,14 @@ const live = (run: JamRun) => run.state === 'running' || run.state === 'paused';
 
 function RunControls({run, hasLiveRun, act}: {run: JamRun; hasLiveRun: boolean; act: (action: JamAction) => Promise<void>}) {
   const [confirm, setConfirm] = useState<RunCommand>();
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState('');
-  async function apply(kind: RunCommand) {
-    setConfirm(undefined); setPending(true); setError('');
-    try { await act({kind, run: run.id}); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
-    finally { setPending(false); }
+  const {run: submit, pending, error} = useJamActions(act);
+  function apply(kind: RunCommand) {
+    setConfirm(undefined);
+    void submit({kind, run: run.id}, 'control');
   }
   function button(kind: RunCommand, ask = false) {
-    return <Button size="sm" variant="secondary" label={commands[kind]} isDisabled={pending}
-      onClick={() => ask ? setConfirm(kind) : void apply(kind)} />;
+    return <Button size="sm" label={commands[kind]} isDisabled={pending.size > 0}
+      onClick={() => ask ? setConfirm(kind) : apply(kind)} />;
   }
   return <>
     {error && <Text role="alert">{error}</Text>}
@@ -43,7 +35,7 @@ function RunControls({run, hasLiveRun, act}: {run: JamRun; hasLiveRun: boolean; 
         <Text>{confirm === 'cancel' ? 'This stops the active run.' : 'This starts a new run of this graph with the Jam’s current permissions.'}</Text>
         <HStack justify="end" gap={2} wrap="wrap">
           <Button label="Back" variant="ghost" onClick={() => setConfirm(undefined)} />
-          <Button label={commands[confirm]} onClick={() => void apply(confirm)} />
+          <Button label={commands[confirm]} onClick={() => apply(confirm)} />
         </HStack>
       </VStack>
     </Dialog>}
@@ -51,32 +43,18 @@ function RunControls({run, hasLiveRun, act}: {run: JamRun; hasLiveRun: boolean; 
 }
 
 function IncidentCallout({run, incident, act}: {run: string; incident: JamIncident; act: (action: JamAction) => Promise<void>}) {
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState('');
-
-  async function apply(option: string) {
-    setPending(true);
-    setError('');
-    try {
-      if (option === 'Cancel run') {
-        await act({kind: 'cancel', run});
-      } else {
-        const action = option === 'Retry' ? 'retry' : option === 'Fail node' ? 'fail' : 'skip';
-        await act(action === 'skip'
-          ? {kind: 'resolve', run, incident: incident.id, action, outcome: option.slice('Skip as '.length)}
-          : {kind: 'resolve', run, incident: incident.id, action});
-      }
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      setPending(false);
-    }
+  const {run: submit, pending, error} = useJamActions(act);
+  function apply(option: string) {
+    if (option === 'Cancel run') return void submit({kind: 'cancel', run}, 'incident');
+    const action = option === 'Retry' ? 'retry' : option === 'Fail node' ? 'fail' : 'skip';
+    const resolution = {kind: 'resolve', run, incident: incident.id, action} as const;
+    void submit(action === 'skip' ? {...resolution, outcome: option.slice('Skip as '.length)} : resolution, 'incident');
   }
 
   return <Banner status="error" container="section" role="alert" title={`Jam node ${incident.path} is on hold`}
     description={<>{incident.detail}{error && <Text role="alert">{error}</Text>}</>}
-    endContent={incident.options.map(option => <Button key={option} size="sm" variant="secondary"
-      label={option} isDisabled={pending} onClick={() => void apply(option)} />)} />;
+    endContent={incident.options.map(option => <Button key={option} size="sm"
+      label={option} isDisabled={pending.size > 0} onClick={() => apply(option)} />)} />;
 }
 
 function JamEmpty({title, children}: {title: string; children: string}) {
@@ -105,8 +83,7 @@ function SessionJam({sessionId, page, setPage}: {sessionId: string; page: string
   function showStartedRun() {
     setPage('graph');
     setVisitedBoth(true);
-    if (detail === null) void refresh();
-    else void setDetail(null);
+    void setDetail(null, {refresh: true});
   }
 
   return <>
@@ -138,12 +115,12 @@ function SessionJam({sessionId, page, setPage}: {sessionId: string; page: string
       : !snapshot.root ? <JamEmpty title="No Jam in this conversation">Send a message containing “jammin” to start one.</JamEmpty>
       : <>
         {(page === 'board' || visitedBoth) && <Activity mode={page === 'board' ? 'visible' : 'hidden'}>
-          <JamBoard snapshot={snapshot} act={act} />
+          <JamBoard key={snapshot.root} snapshot={snapshot} act={act} />
         </Activity>}
         {(page === 'graph' || visitedBoth) && <Activity mode={page === 'graph' ? 'visible' : 'hidden'}>
           {graphRun ? <>
             <Text className="jam-run-banner" data-state={graphRun.state}>{graphRun.title} · {graphRun.state}{graphRun.outcome ? ` with outcome ${graphRun.outcome}` : ''}</Text>
-            {graphRun.detailed ? <JamGraph run={graphRun} act={act} />
+            {graphRun.detailed ? <JamGraph key={graphRun.id} run={graphRun} act={act} />
               : <Text className="jam-notice" role="status">Loading run…</Text>}
           </> : <JamEmpty title="No graph runs yet">Open a saved jam or ask the lead to create a graph in this conversation.</JamEmpty>}
         </Activity>}
@@ -152,9 +129,7 @@ function SessionJam({sessionId, page, setPage}: {sessionId: string; page: string
 }
 
 export function jamRenderers(sessionId: string | null) {
-  return {
-    jam: () => <JamPanel sessionId={sessionId} />,
-  };
+  return {jam: () => <JamPanel sessionId={sessionId} />};
 }
 
 function JamPanel({sessionId}: {sessionId: string | null}) {

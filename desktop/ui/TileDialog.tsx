@@ -1,9 +1,10 @@
 import {createContext, useContext, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode} from 'react';
 import {createPortal} from 'react-dom';
-import {Dialog as WorkspaceDialog, type DialogProps} from '@astryxdesign/core/Dialog';
-import {VStack} from '@astryxdesign/core/Layout';
+import {Dialog as WorkspaceDialog, DialogHeader, type DialogProps} from '@astryxdesign/core/Dialog';
+import {Button, type ButtonProps} from '@astryxdesign/core/Button';
+import {HStack, VStack} from '@astryxdesign/core/Layout';
 
-export {DialogHeader} from '@astryxdesign/core/Dialog';
+export {DialogHeader};
 
 export const TileDialogHost = createContext<HTMLElement | null>(null);
 
@@ -37,18 +38,47 @@ export function Dialog(props: PlacementProps) {
   return props.isOpen ? <OpenedDialog {...props} /> : null;
 }
 
+type ActionDialogProps = Pick<Props, 'width' | 'purpose' | 'children' | 'aria-label'> & {
+  title: string;
+  onCancel: () => void;
+  cancel?: Partial<Pick<ButtonProps, 'label' | 'variant' | 'ref'>>;
+  confirm: ButtonProps;
+  showClose?: boolean;
+  busy?: boolean;
+  extraAction?: ReactNode;
+};
+
+export function ActionDialog({title, onCancel, cancel, confirm, showClose, busy = confirm.isLoading,
+  extraAction, children, ...dialog}: ActionDialogProps) {
+  function onOpenChange(open: boolean) {
+    if (!open && !busy) onCancel();
+  }
+
+  return <Dialog aria-label={title} isOpen onOpenChange={onOpenChange} {...dialog}>
+    <VStack gap={3}>
+      <DialogHeader title={title} onOpenChange={showClose ? onOpenChange : undefined} />
+      {children}
+      <HStack gap={2} hAlign="end" wrap="wrap">
+        <Button label="Cancel" variant="ghost" size={confirm.size} {...cancel} isDisabled={busy} onClick={onCancel} />
+        {extraAction}
+        <Button {...confirm} />
+      </HStack>
+    </VStack>
+  </Dialog>;
+}
+
 function OpenedDialog({host, ...props}: PlacementProps) {
   const inherited = useContext(TileDialogHost);
   const preference = useContext(PopupSettings);
   const [local] = useState(preference.local ?? false);
   const mount = host === undefined ? tileDialogHost(inherited) : host;
   if (!mount) return <WorkspaceDialog {...props} />;
-  if (!local) return createPortal(<TileDialogHost.Provider value={null}>
-    <WorkspaceDialog {...props} />
-  </TileDialogHost.Provider>, mount.ownerDocument.body);
-  return createPortal(<TileDialogHost.Provider value={mount}>
-    <LocalDialog {...props} />
-  </TileDialogHost.Provider>, mount);
+  return createPortal(
+    <TileDialogHost.Provider value={local ? mount : null}>
+      {local ? <LocalDialog {...props} /> : <WorkspaceDialog {...props} />}
+    </TileDialogHost.Provider>,
+    local ? mount : mount.ownerDocument.body,
+  );
 }
 
 function LocalDialog({children, ref, width = '25rem', maxHeight, padding = 4, purpose = 'info',

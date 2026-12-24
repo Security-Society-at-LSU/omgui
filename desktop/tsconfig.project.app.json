@@ -1,5 +1,11 @@
 {
   "extends": "./tsconfig.composite.json",
+  "compilerOptions": {
+    "types": [
+      "node",
+      "vite/client"
+    ]
+  },
   "files": [
     "app/composition/api.ts",
     "app/composition/bridge.ts",
@@ -11,6 +17,7 @@
     "app/composition/web.ts",
     "app/host/appIdentity.ts",
     "app/host/data-dir.ts",
+    "app/host/login-path.ts",
     "app/host/main.ts",
     "app/host/notifications.ts",
     "app/host/platform.ts",
@@ -24,6 +31,7 @@
     "app/renderer/WorkspaceManager.tsx",
     "app/renderer/bootstrap.tsx",
     "app/renderer/index.tsx",
+    "app/renderer/pins.ts",
     "app/web/WebApp.tsx",
     "app/web/api.ts",
     "app/web/connection.ts",

@@ -97,7 +97,7 @@ impl OmpLspMux {
         let child = retry_busy(|| cmd.spawn()).context("starting OMP LSP mux")?;
         let mut worker = Worker { child, _runtime: dir, _memory: memory, _verified: file };
         let socket = loop {
-            Errc::Closed.reject_if(worker.child.try_wait()?.is_some(),
+            Errc::Closed.reject_if(omgui_workload::process::try_wait_leader(&mut *worker.child)?.is_some(),
                 "OMP daemon exited before accepting an LSP connection")?;
             match connect(&endpoint).await {
                 Ok(socket) => break socket,

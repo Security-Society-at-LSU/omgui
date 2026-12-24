@@ -277,7 +277,7 @@ fn theme_extends(bytes: &[u8]) -> Option<toml::Spanned<String>> {
 }
 
 fn free_theme_id(dir: &Path, id: &str, slug: &str) -> String {
-    super::available_name(format!("{id}-{slug}"), |candidate| {
+    super::available_name(format!("{id}-{slug}"), usize::MAX, |candidate| {
         std::fs::symlink_metadata(dir.join(format!("{candidate}.toml"))).is_err()
             && std::fs::symlink_metadata(dir.join(candidate)).is_err()
     })

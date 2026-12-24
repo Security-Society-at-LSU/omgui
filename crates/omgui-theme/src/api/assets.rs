@@ -130,8 +130,9 @@ fn rasterize_icon(bytes: &[u8], stroke: Option<f32>) -> Result<Vec<u8>, String> 
         !matches!(n.tag_name().name(), "svg" | "g" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "title" | "desc")
             || n.ancestors().take(34).count() > 32
     }) { return Err("expected simple SVG geometry".into()); }
-    let options = usvg::Options {
-        image_href_resolver: usvg::ImageHrefResolver { resolve_data: Box::new(|_, _, _| None), resolve_string: Box::new(|_, _| None) },
+    let options = usvg::Options::default();
+    let resolvers = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver { resolve_data: Box::new(|_, _, _, _| None), resolve_string: Box::new(|_, _, _| None) },
         ..Default::default()
     };
     let rewritten;
@@ -139,7 +140,7 @@ fn rasterize_icon(bytes: &[u8], stroke: Option<f32>) -> Result<Vec<u8>, String> 
         rewritten = svg.replace("stroke-width=\"2\"", &format!("stroke-width=\"{stroke}\""));
         &rewritten
     } else { svg };
-    let tree = usvg::Tree::from_str(svg, &options).map_err(|e| e.to_string())?;
+    let tree = usvg::Tree::from_str(svg, &options, &resolvers).map_err(|e| e.to_string())?;
     let mut pixmap = tiny_skia::Pixmap::new(128, 128).expect("fixed icon dimensions");
     let (w, h) = (tree.size().width(), tree.size().height());
     let scale = 128.0 / w.max(h);

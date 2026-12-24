@@ -27,11 +27,20 @@ pub struct ThemeService<'a, C> {
     codec: &'a C,
 }
 
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThemeTarget {
+    pub profile_slug: String,
+    pub revision: String,
+    pub system_dark: bool,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThemeSnapshot {
     pub schema_version: u32,
     pub revision: String,
+    pub target: Option<ThemeTarget>,
     pub active: String,
     pub profile_name: Option<String>,
     pub variant: &'static str,
@@ -162,7 +171,7 @@ fn preferred(config: &Config, dark: bool) -> Variant {
     if dark { Variant::Dark } else { Variant::Light }
 }
 
-fn revision<C: ThemeCodec<toml::Table>>(data: &Path, dark: bool, cfg: &io::Result<Option<Vec<u8>>>, profile: &io::Result<ProfileSource<'_, C>>, themes: &Path) -> String {
+fn revision<C: ThemeCodec<toml::Table>>(data: &Path, dark: bool, cfg: &io::Result<Option<Vec<u8>>>, profile: &io::Result<ProfileSource<'_, C>>, files: u64) -> String {
     let mut hash = DefaultHasher::new();
     SCHEMA_VERSION.hash(&mut hash);
     data.hash(&mut hash);
@@ -172,10 +181,27 @@ fn revision<C: ThemeCodec<toml::Table>>(data: &Path, dark: bool, cfg: &io::Resul
         Ok(source) => {
             source.path.hash(&mut hash);
             source.bytes.hash(&mut hash);
-            stamp_tree(&source.path.with_file_name("fonts"), 1, &mut 128, &mut hash);
         }
         Err(e) => e.to_string().hash(&mut hash),
     }
+    files.hash(&mut hash);
+    format!("{:016x}", hash.finish())
+}
+
+fn theme_target(config: &Config, system_dark: bool, appearance: &Appearance, files: u64) -> ThemeTarget {
+    let mut hash = DefaultHasher::new();
+    files.hash(&mut hash);
+    system_dark.hash(&mut hash);
+    config.color_scheme.map(|scheme| scheme == ColorScheme::Dark).hash(&mut hash);
+    appearance.theme.as_str().hash(&mut hash);
+    appearance.overrides.to_string().hash(&mut hash);
+    ThemeTarget { profile_slug: config.profile.clone(), revision: format!("{:016x}", hash.finish()), system_dark }
+}
+
+fn theme_files(themes: &Path, profile: Option<&Path>) -> u64 {
+    let mut hash = DefaultHasher::new();
+    themes.hash(&mut hash);
+    if let Some(path) = profile { stamp_tree(&path.with_file_name("fonts"), 1, &mut 128, &mut hash); }
     stamp(themes, &mut hash);
     for entry in crate::local_paths(themes, crate::MAX_THEMES).unwrap_or_default() {
         if stamp(&entry, &mut hash).is_some_and(|meta| meta.is_dir()) {
@@ -185,7 +211,7 @@ fn revision<C: ThemeCodec<toml::Table>>(data: &Path, dark: bool, cfg: &io::Resul
             }
         }
     }
-    format!("{:016x}", hash.finish())
+    hash.finish()
 }
 
 fn stamp(path: &Path, hash: &mut DefaultHasher) -> Option<fs::Metadata> {
@@ -250,12 +276,14 @@ impl<'a, C: ThemeCodec<toml::Table>> ThemeService<'a, C> {
         let config = settings.unwrap_or_default();
         let source = ProfileSource::read(self.data, self.codec, &config);
         let themes = self.data.join("themes");
-        let revision = revision(self.data, dark, &raw, &source, &themes);
+        let files = theme_files(&themes, source.as_ref().ok().map(|s| s.path.as_path()));
+        let revision = revision(self.data, dark, &raw, &source, files);
         if known == Some(revision.as_str()) { return None; }
         let preferred = preferred(&config, dark);
         let mut notices = Vec::new();
         if !valid { notices.push("Appearance preferences could not be read; using defaults".into()); }
         let profile = source.as_ref().map_err(|e| omgui_util_api::error::err(Errc::Io, format!("Read active profile: {e}"))).and_then(ProfileSource::profile);
+        let editable = valid && profile.is_ok();
         let (appearance, profile_name) = match profile {
             Ok((profile, warnings)) => {
                 notices.extend(warnings);
@@ -264,6 +292,7 @@ impl<'a, C: ThemeCodec<toml::Table>> ThemeService<'a, C> {
             }
             Err(e) => { notices.push(e.to_string()); (Appearance::default(), None) }
         };
+        let target = editable.then(|| theme_target(&config, dark, &appearance, files));
         let (catalog, warnings) = ThemeCatalog::scan(&themes);
         notices.extend(warnings);
         let (set, mut wire, errors) = wire::resolve(&catalog, &appearance, preferred);
@@ -280,20 +309,25 @@ impl<'a, C: ThemeCodec<toml::Table>> ThemeService<'a, C> {
         }
         Some(ThemeSnapshot {
             schema_version: SCHEMA_VERSION,
-            revision, active, profile_name, variant: set.variant.as_str(), choices, values: wire.values,
+            revision, target, active, profile_name, variant: set.variant.as_str(), choices, values: wire.values,
             overrides: wire.overrides, sources: wire.sources, recipes: wire.recipes, notices, assets,
         })
     }
 
-    pub fn edit(&self, dark: bool, command: ThemeCommand) -> Result<()> {
+    pub fn edit(&self, target: &ThemeTarget, command: ThemeCommand) -> Result<()> {
         let path = self.codec.config_path(self.data);
         let raw = optional_document(&path).context("Read appearance preferences")?;
         let config = self.codec.config(raw.as_deref()).context("Read appearance preferences")?;
-        let preferred = preferred(&config, dark);
+        Errc::Conflict.reject_if(target.profile_slug != config.profile,
+            "The active profile changed. Review the profile before editing its theme.")?;
+        let preferred = preferred(&config, target.system_dark);
         let source = ProfileSource::read(self.data, self.codec, &config).context("Read active profile")?;
         let (_, before) = self.codec.appearance(source.profile()?.0);
-        let mut appearance = before.clone();
         let dir = self.data.join("themes");
+        let files = theme_files(&dir, Some(&source.path));
+        Errc::Conflict.reject_if(theme_target(&config, target.system_dark, &before, files) != *target,
+            "The theme changed. Review the current theme before trying again.")?;
+        let mut appearance = before.clone();
         match command {
             ThemeCommand::Select { id } => {
                 Errc::InvalidArgument.reject_if(!builtin(&id) && ThemeCatalog::scan(&dir).0.user_theme(&id).is_none(), "Unknown theme")?;

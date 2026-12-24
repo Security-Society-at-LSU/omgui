@@ -11,6 +11,22 @@ fn until(mut condition: impl FnMut() -> bool) {
 }
 
 #[tokio::test]
+async fn wait_leader_does_not_wait_for_or_kill_background_child() {
+    let mut command = tokio::process::Command::new("cmd.exe");
+    command.args(["/d", "/c", "start /b ping.exe -n 60 127.0.0.1 & exit /b 0"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut command = process_wrap::tokio::CommandWrap::from(command);
+    crate::process::job_tree(&mut command);
+    let mut child = command.spawn().unwrap();
+    let timeout = Duration::from_secs(5);
+    let status = tokio::time::timeout(timeout, crate::process::wait_leader(&mut *child)).await.unwrap().unwrap();
+    assert!(status.success());
+    assert!(child.try_wait().unwrap().is_none(), "the background child should still be running");
+    child.start_kill().unwrap();
+    tokio::time::timeout(timeout, child.wait()).await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn nested_windows_workloads() {
     if std::env::var_os("OMGUI_TEST_COMMIT_LIMIT").is_some() {
         let allocation = unsafe { VirtualAlloc(None, 128 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };

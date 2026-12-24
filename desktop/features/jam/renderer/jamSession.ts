@@ -1,5 +1,5 @@
 import {client} from './client';
-import {useMemo, useSyncExternalStore} from 'react';
+import {useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import type {JamAction, JamApi, JamReviews, JamSnapshot} from '../shared/api';
 
 type State<T> = {detail: string | null; snapshot?: T; error?: string};
@@ -9,115 +9,150 @@ type Feed<T> = {
   jamAction: JamApi['jamAction'];
 };
 
-const sessions = new Map<string, JamSession<JamSnapshot>>();
-const reviews = new Map<string, JamSession<JamReviews>>();
-export class JamSession<T extends {revision: string} = JamSnapshot> {
-  constructor(readonly id: string, private api: Feed<T>, private onIdle?: () => void) {}
-  private listeners = new Set<() => void>();
-  private state: State<T> = empty;
+class JamPoll<T extends {revision: string}> {
+  constructor(readonly id: string, private api: Feed<T>, detail: string | null, private onIdle: (poll: JamPoll<T>) => void) {
+    this.state = {detail};
+  }
+  private listeners = new Set<(state: State<T>) => void>();
+  private state: State<T>;
   private generation = 0;
   private revision: string | null = null;
   private polling = false;
   private immediate?: Promise<void>;
-  read = () => this.state;
-  subscribe = (notify: () => void) => {
+  get active() { return this.listeners.size > 0; }
+  get detail() { return this.state.detail; }
+  subscribe(notify: (state: State<T>) => void, detail: string | null, force: boolean) {
+    const refresh = force || detail !== this.detail;
+    if (refresh && !this.active) this.state = {detail};
+    const request = refresh ? this.refresh() : this.immediate;
     this.listeners.add(notify);
-    if (!this.polling) {
-      this.polling = true;
-      void this.poll();
-    }
-    return () => { this.listeners.delete(notify); };
-  };
-  private async poll() {
-    while (this.listeners.size) {
-      if (this.immediate) {
-        await this.immediate;
-      } else if (await this.load(this.revision, 25_000, this.generation)) {
-        await new Promise<void>(resolve => setTimeout(resolve, 2_000));
-      }
-    }
-    this.polling = false;
-    this.onIdle?.();
+    if (!this.polling) void this.poll();
+    notify(this.state);
+    return request;
   }
-  private async load(revision: string | null, waitMs: number, generation: number) {
+  unsubscribe(notify: (state: State<T>) => void) {
+    this.listeners.delete(notify);
+  }
+  private async poll() {
+    this.polling = true;
+    while (this.listeners.size) await (this.immediate ?? this.load(25_000));
+    this.polling = false;
+    this.onIdle(this);
+  }
+  private async load(waitMs: number) {
+    const {generation, revision} = this;
+    const {detail} = this.state;
     let snapshot: T | null;
     try {
-      snapshot = await this.api.jamSnapshot(this.id, revision, this.state.detail, waitMs);
+      snapshot = await this.api.jamSnapshot(this.id, revision, detail, waitMs);
     } catch (cause) {
-      if (generation !== this.generation) return false;
+      if (generation !== this.generation) return;
       const error = cause instanceof Error ? cause.message : String(cause);
       if (error !== this.state.error) this.publish({...this.state, error});
-      return true;
+      if (waitMs) await new Promise<void>(resolve => setTimeout(resolve, 2_000));
+      return;
     }
-    if (generation !== this.generation) return false;
-    if (snapshot !== null) {
-      this.revision = snapshot.revision;
-      this.publish({detail: this.state.detail, snapshot});
-    } else if (this.state.error !== undefined) {
-      this.publish({detail: this.state.detail, snapshot: this.state.snapshot});
-    }
-    return false;
+    if (generation !== this.generation) return;
+    if (snapshot) this.revision = snapshot.revision;
+    if (snapshot || this.state.error !== undefined) this.publish({detail, snapshot: snapshot ?? this.state.snapshot});
   }
   private publish(state: State<T>) {
     this.state = state;
-    this.notify();
-  }
-  private notify() {
-    for (const notify of this.listeners) notify();
+    for (const notify of this.listeners) notify(state);
   }
   refresh = () => {
     const generation = ++this.generation;
     this.revision = null;
-    const request = this.load(null, 0, generation).then(() => {
+    const request = this.load(0).then(() => {
       if (generation === this.generation) this.immediate = undefined;
     });
     this.immediate = request;
     return request;
   };
-  setDetail = async (detail: string | null) => {
-    if (detail === this.state.detail) return;
-    this.state = {...this.state, detail};
-    const request = this.refresh();
-    this.notify();
-    await request;
+}
+
+export function createJamSessions<T extends {revision: string}>(api: Feed<T>) {
+  const polls = new Set<JamPoll<T>>();
+  return (id: string) => {
+    const listeners = new Set<() => void>();
+    let state: State<T> = empty;
+    let target: JamPoll<T> | undefined;
+
+    function receive(next: State<T>) {
+      state = next.snapshot ? next : {...next, snapshot: state.snapshot};
+      for (const notify of listeners) notify();
+    }
+
+    function connect(detail: string | null, force = false) {
+      target?.unsubscribe(receive);
+      const available = [...polls].filter(poll => poll.id === id);
+      target = available.find(poll => poll.detail === detail)
+        ?? (target?.detail === detail ? target : undefined)
+        ?? available.find(poll => !poll.active)
+        ?? new JamPoll(id, api, detail, poll => polls.delete(poll));
+      polls.add(target);
+      return target.subscribe(receive, detail, force || (detail !== state.detail && !target.active));
+    }
+
+    return {
+      read: () => state,
+      subscribe(notify: () => void) {
+        if (!listeners.size) connect(state.detail);
+        listeners.add(notify);
+        return () => {
+          listeners.delete(notify);
+          if (!listeners.size) target?.unsubscribe(receive);
+        };
+      },
+      async setDetail(detail: string | null, {refresh = false} = {}) {
+        if (listeners.size && (refresh || detail !== state.detail)) await connect(detail, refresh);
+      },
+      async refresh() { if (listeners.size) await target?.refresh(); },
+      async act(action: JamAction) {
+        await api.jamAction(id, action);
+        const active = [...polls].filter(poll => poll.id === id && poll.active);
+        await Promise.all(active.map(poll => poll.refresh()));
+      },
+    };
   };
-  act = async (action: JamAction) => {
-    await this.api.jamAction(this.id, action);
-    await this.refresh();
+}
+
+function createJamFeed<T extends {revision: string}>(jamSnapshot: Feed<T>['jamSnapshot']) {
+  const sessionFor = createJamSessions<T>({jamSnapshot, jamAction: (id, action) => client().jamAction(id, action)});
+  return function useFeed(id: string) {
+    const session = useMemo(() => sessionFor(id), [id]);
+    const state = useSyncExternalStore(session.subscribe, session.read);
+    return {state, act: session.act, refresh: session.refresh, setDetail: session.setDetail};
   };
 }
 
-function useFeed<T extends {revision: string}>(id: string, feeds: Map<string, JamSession<T>>, api: Feed<T>) {
-  const session = useMemo(() => ({
-    read: (): State<T> => feeds.get(id)?.read() ?? empty,
-    subscribe(notify: () => void) {
-      const entry = feeds.get(id) ?? new JamSession(id, api, () => feeds.delete(id));
-      feeds.set(id, entry);
-      return entry.subscribe(notify);
-    },
-    async act(action: JamAction) { await feeds.get(id)?.act(action); },
-    async refresh() { await feeds.get(id)?.refresh(); },
-    async setDetail(detail: string | null) { await feeds.get(id)?.setDetail(detail); },
-  }), [id, feeds, api]);
-  const state = useSyncExternalStore(session.subscribe, session.read);
-  return {state, act: session.act, refresh: session.refresh, setDetail: session.setDetail};
-}
+export const useJamSession = createJamFeed<JamSnapshot>((...args) => client().jamSnapshot(...args));
+export const useJamReviews = createJamFeed<JamReviews>((id, revision, _detail, waitMs) => client().jamReviews(id, revision, waitMs));
+export type JamReviewFeed = ReturnType<typeof useJamReviews>;
 
-export function useJamSession(id: string) {
-  return useFeed(id, sessions, client());
-}
+export function useJamActions<T extends JamAction>(act: (action: T) => Promise<void>, onError?: () => Promise<void>) {
+  type Pending = Map<string | T, T>;
+  const inFlight = useRef<Pending>(null);
+  const [pending, setPending] = useState<Pending>(() => new Map());
+  const [error, setError] = useState<string>();
 
-const reviewFeed: Feed<JamReviews> = {
-  jamSnapshot: (id, revision, _detail, waitMs) => client().jamReviews(id, revision, waitMs),
-  jamAction: (id, action) => client().jamAction(id, action),
-};
+  async function run(action: T, key: string | T = action, after?: () => void) {
+    const active = inFlight.current ??= new Map<string | T, T>();
+    if (active.has(key)) return;
+    active.set(key, action);
+    setPending(new Map(active));
+    setError(undefined);
+    try {
+      await act(action);
+      after?.();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+      if (onError) await onError();
+    } finally {
+      active.delete(key);
+      setPending(new Map(active));
+    }
+  }
 
-export interface JamReviewFeed {
-  state: State<JamReviews>;
-  act(action: JamAction): Promise<void>;
-  refresh(): Promise<void>;
-}
-
-export function useJamReviews(id: string): JamReviewFeed {
-  return useFeed(id, reviews, reviewFeed);
+  return {run, pending, error, dismiss: () => setError(undefined)};
 }

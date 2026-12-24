@@ -544,7 +544,7 @@ fn gradient_shader(g: &Gradient, w: f32, h: f32, ts: Transform, alpha: f32) -> O
             let center = Point::from_xy(x, y);
             let corners = [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
             let radius = corners.iter().map(|(cx, cy)| ((cx * w - x).powi(2) + (cy * h - y).powi(2)).sqrt()).fold(0.0, f32::max);
-            RadialGradient::new(center, center, radius.max(1e-3), stops, SpreadMode::Pad, shader_ts)
+            RadialGradient::new(center, 0.0, center, radius.max(1e-3), stops, SpreadMode::Pad, shader_ts)
         }
     }
 }
@@ -619,6 +619,7 @@ fn pattern_tile(preset: &str, fg: Color, bg: Color) -> Pixmap {
 type MediaCache<K, V> = Mutex<HashMap<K, (Weak<Presentation>, Option<Arc<V>>)>>;
 static IMAGES: LazyLock<MediaCache<(usize, u32, u32), Pixmap>> = LazyLock::new(Mutex::default);
 static SVGS: LazyLock<MediaCache<usize, usvg::Tree>> = LazyLock::new(Mutex::default);
+static SVG_FONTS: LazyLock<usvg::FontdbResolver> = LazyLock::new(|| usvg::FontdbResolver::new(text_layout::font_db));
 const CACHE_ENTRIES: usize = 96;
 
 fn decode_raster(data: &[u8]) -> Option<Pixmap> {
@@ -656,8 +657,8 @@ fn image_pixmap(pres: &Arc<Presentation>, fill: &ImageFill, want_w: u32, want_h:
     if let Some(svg) = fill.svg.as_ref().and_then(|k| pres.media.get(k)) {
         let id = svg.as_ptr() as usize;
         let tree = cached(pres, &SVGS, id, true, || {
-            let options = usvg::Options { fontdb: text_layout::font_db(), ..usvg::Options::default() };
-            usvg::Tree::from_data(svg, &options).ok()
+            let resolvers = usvg::Resolvers { font: &*SVG_FONTS, ..usvg::Resolvers::default() };
+            usvg::Tree::from_data(svg, &usvg::Options::default(), &resolvers).ok()
         });
         if let Some(tree) = tree {
             let (w, h) = (want_w.clamp(1, 4096), want_h.clamp(1, 4096));

@@ -1,4 +1,4 @@
-import ts from 'typescript';
+import ts from '@typescript/typescript6';
 import type {Problem} from './scan.ts';
 import {member, unwrap} from './syntax.ts';
 

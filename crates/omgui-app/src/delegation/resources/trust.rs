@@ -174,9 +174,10 @@ impl Resources {
     }
 
     pub(super) fn new(omp: PathBuf, executable: PathBuf, scope: Scope) -> Self {
-        let bridge = std::env::var_os("OMGUI_LSP_BRIDGE").map(PathBuf::from).or_else(|| {
-            std::env::current_exe().ok().map(|exe| exe.with_file_name(platform::BRIDGE))
-        }).unwrap_or_default();
+        let bridge = omgui_exec::program::packaged_companion(platform::BRIDGE)
+            .or_else(|| std::env::var_os("OMGUI_LSP_BRIDGE").map(PathBuf::from))
+            .or_else(|| std::env::current_exe().ok().map(|exe| exe.with_file_name(platform::BRIDGE)))
+            .unwrap_or_default();
         let sha256 = match &scope { Scope::Desktop(grant) => Some(grant.sha256.clone()), _ => None };
         let mux = OmpLspMux::new(omp.clone(), executable.clone());
         let service = Arc::new(LanguageServers { mux, sha256, pool: Pool::new(CAPACITY, IDLE), starting: Default::default(), failure: Default::default() });

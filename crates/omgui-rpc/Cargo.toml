@@ -12,7 +12,7 @@ omgui-exec = { workspace = true, features = ["process"] }
 omgui-util-api.workspace = true
 async-trait.workspace = true
 futures.workspace = true
-process-wrap = { version = "10", default-features = false, features = ["tokio1"] }
+process-wrap = { version = "11", default-features = false, features = ["tokio1"] }
 scopeguard = "1"
 serde.workspace = true
 serde_json.workspace = true

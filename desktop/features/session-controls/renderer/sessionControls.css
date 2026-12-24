@@ -1,4 +1,5 @@
-.session-controls {
+.session-controls,
+.session-settings-slot {
   min-inline-size: 0;
   color: var(--color-text-secondary);
   max-inline-size: 100%;
@@ -13,7 +14,7 @@
   block-size: fit-content;
 }
 
-.session-controls-fields > :is(.session-control-picker, .session-control-trigger, .session-control-delegated) {
+.session-controls-fields > :is(.session-control-picker, .session-control-trigger) {
   min-inline-size: min(100%, calc(2 * var(--spacing-6)));
   max-inline-size: min(100%, 16rem);
 }
@@ -33,13 +34,6 @@
   stroke-width: 1.65;
   color: inherit;
   opacity: 0.7;
-}
-
-.session-control-value {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 :is(.model-menu-choices, .composer-permission-options) .astryx-dropdown-menu-radio {
@@ -78,14 +72,6 @@
   max-inline-size: 70%;
 }
 
-.session-control-delegated {
-  padding-inline: var(--spacing-2);
-}
-
-.composer-area {
-  container: composer-footer / inline-size;
-}
-
 .composer-context {
   min-inline-size: 0;
 }
@@ -100,14 +86,6 @@
 .composer-context .composer-peers {
   color: var(--color-text-secondary);
   flex: none;
-}
-
-@container composer-footer (width < 32rem) {
-  .composer-context .composer-peers {
-    font-size: 0;
-    gap: 0;
-    padding-inline: var(--spacing-1);
-  }
 }
 
 .composer-context .session-controls {
@@ -125,12 +103,6 @@
   .session-controls > .session-controls-fields > :is(.session-control-picker, .session-control-trigger):first-child {
     flex: 1 1 6rem;
     max-inline-size: fit-content;
-  }
-}
-
-@container composer-footer (width < 32rem) {
-  .session-controls > .session-controls-fields {
-    gap: var(--spacing-1);
   }
 }
 
@@ -192,6 +164,16 @@
 }
 
 @container composer-footer (width < 32rem) {
+  .composer-context .composer-peers {
+    font-size: 0;
+    gap: 0;
+    padding-inline: var(--spacing-1);
+  }
+
+  .session-controls > .session-controls-fields {
+    gap: var(--spacing-1);
+  }
+
   .composer-progress .composer-activity,
   .composer-progress .composer-elapsed {
     display: none;
@@ -202,19 +184,13 @@
   flex: none;
 }
 
-.composer-activity svg :is(circle, path) {
+.composer-activity svg circle {
   stroke-width: 1.5;
 }
 
 .composer-tools {
   flex: none;
   margin-inline-start: auto;
-}
-
-.session-settings-slot {
-  min-inline-size: 0;
-  max-inline-size: 100%;
-  color: var(--color-text-secondary);
 }
 
 .session-settings-slot:has(> :empty) {

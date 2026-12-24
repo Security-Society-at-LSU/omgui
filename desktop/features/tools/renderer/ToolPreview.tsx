@@ -2,14 +2,12 @@ import type {ToolPreviewProps} from './api';
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 import {Fragment, memo, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {tokenize} from '@astryxdesign/core/CodeBlock';
-import {VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {Text, VStack, tokenize} from '@astryxdesign/core';
 import type {ActivityPreview} from '../../../app/shared/api';
 import {useReducedMotion} from '../../../ui/motion';
 import {paintAnsiRange} from '../../../ui/ansiText';
 import {parseAnsiOutput, type AnsiOutput} from '../../../ui/ansi';
-import {previewFollowPosition, type PreviewReveal, updatePreviewReveal} from './toolPreviewModel';
+import {fileLanguage, previewFollowPosition, type PreviewRow, scanPreview, type PreviewReveal, updatePreviewReveal} from './toolPreviewModel';
 
 const revealIntervalMs = 42;
 
@@ -43,106 +41,6 @@ function usePreviewText(text: string, animate: boolean, animateInitially: boolea
   }, [steps]);
 
   return end;
-}
-
-type PreviewMode = 'plain' | 'source' | 'patch' | 'diff';
-type TextRange = {start: number; end: number};
-interface PreviewRow {
-  line: string;
-  start: number;
-  tone?: 'added' | 'removed';
-  sourceStart?: number;
-  language?: string;
-  changed?: TextRange;
-}
-
-function fileLanguage(path: string | undefined) {
-  const extension = path && /\.([\w+]+)$/.exec(path)?.[1].toLowerCase();
-  switch (extension) {
-    case 'cts': case 'mts': return 'ts';
-    case 'cjs': case 'mjs': return 'js';
-    case 'h': return 'c';
-    case 'rs': return 'rust';
-    default: return extension || undefined;
-  }
-}
-
-function patchPath(line: string) {
-  return /^\[(.+)#[\da-f]{4}\]\r?$/i.exec(line)?.[1]
-    ?? /^\*\*\* (?:Add|Update|Delete) File: ([^\r]+)/.exec(line)?.[1];
-}
-
-function patchLanguage(input: string) {
-  let language: string | undefined;
-  let foundFile = false;
-  for (const line of input.split('\n')) {
-    const path = patchPath(line);
-    if (!path) continue;
-    const next = fileLanguage(path);
-    if (foundFile && language !== next) return undefined;
-    language = next;
-    foundFile = true;
-  }
-  return language;
-}
-
-function markReplacement(before: PreviewRow, after: PreviewRow) {
-  if (before.sourceStart === undefined || after.sourceStart === undefined) return;
-  const oldText = before.line.slice(before.sourceStart);
-  const newText = after.line.slice(after.sourceStart);
-  if (oldText === newText) return;
-  const limit = Math.min(oldText.length, newText.length);
-  let prefix = 0;
-  while (prefix < limit && oldText[prefix] === newText[prefix]) prefix++;
-  if (prefix > 0 && oldText.codePointAt(prefix - 1)! > 0xffff) prefix--;
-  let suffix = 0;
-  while (prefix + suffix < limit && oldText.at(-1 - suffix) === newText.at(-1 - suffix)) suffix++;
-  if (suffix > 0 && oldText.codePointAt(oldText.length - suffix - 1)! > 0xffff) suffix--;
-  if (prefix === 0 && suffix === 0) return;
-  before.changed = {start: before.sourceStart + prefix, end: before.line.length - suffix};
-  after.changed = {start: after.sourceStart + prefix, end: after.line.length - suffix};
-}
-
-function previewRows(text: string, mode: PreviewMode, language: string | undefined) {
-  const lines = text.split('\n');
-  const isDiff = mode === 'patch' || mode === 'diff';
-  const unified = isDiff && /^(?:diff --git |@@(?: |$)|--- .*\n\+\+\+ )/m.test(text);
-  let start = 0;
-  const rows = lines.map((line, index): PreviewRow => {
-    const row: PreviewRow = {line, start};
-    start += line.length + 1;
-    if (mode === 'source') {
-      row.sourceStart = 0;
-    } else if (isDiff) {
-      const oldHeader = line.startsWith('--- ') && lines[index + 1]?.startsWith('+++ ');
-      const newHeader = line.startsWith('+++ ') && lines[index - 1]?.startsWith('--- ');
-      const path = oldHeader || newHeader ? /^(?:---|\+\+\+) (?:[ab]\/)?([^\t\r]+)/.exec(line)?.[1]
-        : mode === 'patch' ? patchPath(line) : undefined;
-      if (path && path !== '/dev/null') language = fileLanguage(path);
-      const patchDeletion = mode === 'patch' && (/^CUT \d/.test(line) || line.trimEnd() === 'REM' ||
-        line.startsWith('*** Delete File: '));
-      if (patchDeletion) {
-        row.tone = 'removed';
-      } else if (!oldHeader && !newHeader) {
-        const numbered = mode === 'diff' && !unified ? /^[ +\-] *\d+ /.exec(line) : null;
-        if (line.startsWith('+')) row.tone = 'added';
-        else if (line.startsWith('-')) row.tone = 'removed';
-        if (row.tone || numbered || unified && line.startsWith(' ')) row.sourceStart = numbered?.[0].length ?? 1;
-      }
-    }
-    if (row.sourceStart !== undefined) row.language = language;
-    return row;
-  });
-
-  if (mode === 'diff') {
-    for (let i = 1; i < rows.length; i++) {
-      if (rows[i - 1].tone === 'removed' && rows[i].tone === 'added' &&
-          rows[i - 2]?.tone !== 'removed') {
-        markReplacement(rows[i - 1], rows[i]);
-      }
-    }
-  }
-  return rows;
 }
 
 const PreviewLine = memo(function PreviewLine({row, length, terminal, past}: {
@@ -190,11 +88,10 @@ function latestLineStart(text: string, end: number) {
   return end ? text.lastIndexOf('\n', end - 1) + 1 : -1;
 }
 
-const PreviewText = memo(function PreviewText({text, end, label, part, mode, language, terminal, latest}: {
-  text: string; end: number; label: string; part: 'input' | 'output'; mode: PreviewMode; language?: string;
+const PreviewText = memo(function PreviewText({rows, text, end, label, part, terminal, latest}: {
+  text: string; end: number; label: string; part: 'input' | 'output'; rows: PreviewRow[];
   terminal?: AnsiOutput; latest: number;
 }) {
-  const rows = useMemo(() => previewRows(text, mode, language), [text, mode, language]);
   const lastBreak = end > 0 ? text.lastIndexOf('\n', end - 1) : -1;
   const completed = useMemo(() => {
     const lines = [];
@@ -224,18 +121,19 @@ function StructuredPreview({kind, input, output, path, live, animateInitially, l
   const visibleOutput = terminal?.text ?? output;
   const outputEnd = usePreviewText(visibleOutput, animate, animateInitially);
   const language = fileLanguage(path);
-  const editPatch = useMemo(() => kind === 'edit' && (!path || /^(?:\*{1,3}(?: |$)|\[[^\n]*#|diff --git |@@|[+-])/m.test(input)),
-    [kind, path, input]);
-  const showEditOutput = kind === 'edit' && output.length > 0;
-  const outputLanguage = useMemo(() => showEditOutput ? language ?? patchLanguage(input) : undefined,
-    [showEditOutput, language, input]);
+  const request = useMemo(() => {
+    const patch = kind === 'edit' && (!path || /^(?:\*{1,3}(?: |$)|\[[^\n]*#|diff --git |@@|[+-])/m.test(input));
+    return scanPreview(input, kind === 'command' ? 'plain' : patch ? 'patch' : 'source', language);
+  }, [kind, path, input, language]);
+  const outputLanguage = language ?? request.language;
+  const result = useMemo(() => scanPreview(visibleOutput, kind === 'edit' ? 'diff' : 'plain', outputLanguage),
+    [visibleOutput, kind, outputLanguage]);
   const latestOutput = latestLineStart(visibleOutput, outputEnd);
   return <>
-    <PreviewText text={input} end={inputEnd} label={label} part="input" language={language}
-      latest={latestOutput < 0 ? latestLineStart(input, inputEnd) : input.length}
-      mode={kind === 'command' ? 'plain' : editPatch ? 'patch' : 'source'} />
-    <PreviewText text={visibleOutput} end={outputEnd} label="Tool output" part="output" language={outputLanguage}
-      latest={latestOutput} mode={kind === 'edit' ? 'diff' : 'plain'} terminal={terminal?.spans ? terminal : undefined} />
+    <PreviewText text={input} end={inputEnd} label={label} part="input" rows={request.rows}
+      latest={latestOutput < 0 ? latestLineStart(input, inputEnd) : input.length} />
+    <PreviewText text={visibleOutput} end={outputEnd} label="Tool output" part="output" rows={result.rows}
+      latest={latestOutput} terminal={terminal?.spans ? terminal : undefined} />
   </>;
 }
 
@@ -243,7 +141,7 @@ const PlainOutput = memo(function PlainOutput({output}: {output: string}) {
   const terminal = parseAnsiOutput(output);
   const latest = Math.max(0, latestLineStart(terminal.text, terminal.text.length));
   return <pre className="transcript-activity-preview-output tool-wrapped-output">
-    {latest > 0 && <Text type="inherit" color="inherit" className="tool-past-lines">{paintAnsiRange(terminal, 0, latest)}</Text>}
+    {latest > 0 && <Text type="inherit" className="tool-past-lines">{paintAnsiRange(terminal, 0, latest)}</Text>}
     {paintAnsiRange(terminal, latest)}
   </pre>;
 });

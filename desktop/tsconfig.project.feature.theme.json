@@ -1,5 +1,11 @@
 {
   "extends": "./tsconfig.composite.json",
+  "compilerOptions": {
+    "types": [
+      "node",
+      "vite/client"
+    ]
+  },
   "files": [
     "features/theme/host/platform.ts",
     "features/theme/host/theme.ts",
@@ -8,6 +14,7 @@
     "features/theme/renderer/ThemeAppearance.tsx",
     "features/theme/renderer/applyTheme.ts",
     "features/theme/renderer/client.ts",
+    "features/theme/renderer/groupStates.ts",
     "features/theme/renderer/liveTheme.ts",
     "features/theme/renderer/themeAppearanceModel.ts",
     "features/theme/renderer/themeRecipes.ts",

@@ -2,6 +2,7 @@ import {join, posix, win32} from 'node:path';
 
 export const bridgeExecutable = process.platform === 'win32' ? 'omgui-bridge.exe' : 'omgui-bridge';
 export const usesFilesHelper = process.platform === 'darwin';
+export const adoptsLoginShellPath = process.platform === 'darwin';
 export const quitOnLastWindowClosed = process.platform !== 'darwin';
 export const titleBarOptions = process.platform === 'linux' ? {titleBarStyle: 'hidden', titleBarOverlay: true} as const : {};
 

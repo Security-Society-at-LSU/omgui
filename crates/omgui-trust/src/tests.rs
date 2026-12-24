@@ -1,6 +1,6 @@
 use super::*;
 use omgui_fs::testing::temporary_path;
-use crate::key::{Slot, load_file_identity, load_identity};
+use crate::key::{Slot, keychain_status, load_file_identity, load_identity, remembered};
 use crate::scope::KINDS;
 use omgui_bus_api::trust::folder_ancestors;
 use proptest::prelude::*;
@@ -182,6 +182,97 @@ fn key_file_migrates_into_the_primary_store_and_bad_values_never_switch() {
     std::fs::write(&primary, [1, 2, 3]).unwrap();
     assert!(fails(load_identity(&Slot::File(primary), &file), Errc::Corrupt, "3 bytes"));
     assert!(!file.exists());
+}
+
+#[test]
+fn only_a_missing_keychain_falls_back_to_the_key_file_and_refusals_are_passed_on() {
+    for (status, code) in [
+        (-25307, Errc::Unsupported),
+        (-25294, Errc::Unsupported),
+        (-128, Errc::Auth),
+        (-25293, Errc::Auth),
+        (-25308, Errc::Auth),
+        (-25299, Errc::Io),
+    ] {
+        let error = keychain_status(status, &"platform detail");
+        assert_eq!(error.code, code, "OSStatus {status}: {}", error.message);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_unrecognised_keychain_failure_never_falls_back_to_the_key_file() {
+    let unknown = Box::new(std::io::Error::other("a new error type"));
+    for error in [keyring::Error::PlatformFailure(unknown), keyring::Error::NoDefaultStore] {
+        assert_eq!(crate::key::keychain_error(error).code, Errc::Io);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_real_keychain_keeps_its_identity_while_locked_and_only_a_missing_one_uses_the_key_file() {
+    const TEST: &str = "tests::a_real_keychain_keeps_its_identity_while_locked_and_only_a_missing_one_uses_the_key_file";
+    const HOME: &str = "OMGUI_TRUST_KEYCHAIN_TEST_HOME";
+    if let Some(home) = std::env::var_os(HOME) {
+        let _silent = security_framework::os::macos::keychain::SecKeychain::disable_user_interaction().unwrap();
+        match load_app_identity(&std::path::Path::new(&home).join("data")) {
+            Ok((identity, source)) => println!("read: {} {source:?}", identity.public_key()),
+            Err(error) => println!("read: {:?} {}", error.code, error.message),
+        }
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let key_file = home.join("data/node.key");
+    let keychain = home.join("Library/Keychains/omgui-test.keychain-db");
+    std::fs::create_dir_all(home.join("Library/Preferences")).unwrap();
+    std::fs::create_dir_all(keychain.parent().unwrap()).unwrap();
+    let read = || {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env("HOME", home).env(HOME, home).env_remove("OMGUI_NODE_KEY_STORE")
+            .output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8(output.stdout).unwrap();
+        text.split_once("read: ").and_then(|(_, rest)| rest.lines().next()).unwrap_or_else(|| panic!("{text}")).to_owned()
+    };
+    let security = |args: &[&str]| {
+        let status = std::process::Command::new("/usr/bin/security").args(args).arg(&keychain).env("HOME", home).status().unwrap();
+        assert!(status.success(), "security {args:?}");
+    };
+    let default = std::process::Command::new("/usr/bin/security").arg("default-keychain").env("HOME", home).output().unwrap();
+    assert!(!default.status.success(), "the test home must not see a real keychain");
+
+    let missing = read();
+    assert!(missing.contains("File {") && missing.contains("OSStatus -25307"), "{missing}");
+    std::fs::remove_file(&key_file).unwrap();
+
+    security(&["create-keychain", "-p", "test"]);
+    security(&["list-keychains", "-d", "user", "-s"]);
+    security(&["default-keychain", "-d", "user", "-s"]);
+    let stored = read();
+    assert!(stored.ends_with(" Keychain"), "{stored}");
+
+    security(&["lock-keychain"]);
+    let locked = read();
+    assert!(locked.starts_with("Auth ") && !key_file.exists(), "{locked}");
+
+    security(&["unlock-keychain", "-p", "test"]);
+    assert_eq!(read(), stored);
+}
+
+#[test]
+fn the_identity_is_read_once_per_data_folder_and_a_refusal_is_asked_again() {
+    let loaded = Default::default();
+    let reads = &std::cell::Cell::new(0);
+    let read = |result: Result<(NodeIdentity, KeySource)>| move || { reads.set(reads.get() + 1); result };
+    let one = std::path::Path::new("/data/one");
+    assert!(fails(remembered(&loaded, one, read(Err(omgui_util_api::error::err(Errc::Auth, "denied")))), Errc::Auth, "denied"));
+    let (first, _) = remembered(&loaded, one, read(Ok((key(5), KeySource::Keychain)))).unwrap();
+    let (again, source) = remembered(&loaded, one, read(Ok((key(6), KeySource::Keychain)))).unwrap();
+    assert_eq!((again.public_key(), source, reads.get()), (first.public_key(), KeySource::Keychain, 2));
+    let (other, _) = remembered(&loaded, std::path::Path::new("/data/two"), read(Ok((key(6), KeySource::Keychain)))).unwrap();
+    assert_eq!((other.public_key(), reads.get()), (key(6).public_key(), 3));
 }
 
 #[test]

@@ -1,7 +1,7 @@
 import {posix} from 'node:path';
 import {parser as python} from '@lezer/python';
 import {Parser} from 'htmlparser2';
-import ts from 'typescript';
+import ts from '@typescript/typescript6';
 import exemptions from './exempt-paths.json';
 import type {Problem} from './scan.ts';
 import {shell, yaml} from './shell.ts';
@@ -10,7 +10,7 @@ import {LexError, lineOf, tokens} from './tokens.ts';
 
 const languages = {
   '.rs': 'rust', '.go': 'go', '.py': 'python', '.toml': 'toml', '.yml': 'yaml', '.yaml': 'yaml',
-  '.sh': 'shell', '.bash': 'shell', '.css': 'css', '.html': 'html', '.json': 'json',
+  '.sh': 'shell', '.bash': 'shell', '.css': 'css', '.html': 'html', '.plist': 'html', '.json': 'json',
   '.webmanifest': 'json', '.txt': 'hash', '.ts': 'js', '.tsx': 'js', '.mts': 'js', '.cts': 'js',
   '.js': 'js', '.jsx': 'js', '.mjs': 'js', '.cjs': 'js', '.lean': 'lean', '.tla': 'tla',
 } as const;

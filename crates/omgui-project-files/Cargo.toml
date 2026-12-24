@@ -13,15 +13,24 @@ path = "src/bin/omgui-files.rs"
 name = "sandbox"
 path = "tests/sandbox.rs"
 
+[[test]]
+name = "packaged"
+path = "tests/packaged.rs"
+
 [dependencies]
+omgui-exec.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+rustix = { version = "1", features = ["event", "fs", "net"] }
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",

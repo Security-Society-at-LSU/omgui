@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -21,8 +21,8 @@ export const DEFAULT_PACKAGED_TIMEOUT_MS = 35_000;
 export const MAX_CAPTURE_BYTES = 65_536;
 
 export function validateExecutablePath(raw, platform = process.platform) {
-  if (platform !== 'win32' && platform !== 'linux') {
-    throw new Error(`Packaged security checks support Windows and Linux, not ${platform}`);
+  if (platform !== 'win32' && platform !== 'linux' && platform !== 'darwin') {
+    throw new Error(`Packaged security checks support Windows, Linux and macOS, not ${platform}`);
   }
   if (typeof raw !== 'string' || raw.length === 0) {
     throw new Error('Usage: node desktop/build/packaged-security.mjs <absolute path to extracted omgui[.exe]>');
@@ -32,7 +32,19 @@ export function validateExecutablePath(raw, platform = process.platform) {
   const actual = basename(raw);
   const matches = platform === 'win32' ? actual.toLowerCase() === expected : actual === expected;
   if (!matches) throw new Error(`Expected the extracted ${expected} executable, got ${actual}`);
+  if (platform === 'darwin' && !/\.app[\\/]Contents[\\/]MacOS$/.test(dirname(resolve(raw)))) {
+    throw new Error('Expected the omgui executable inside an extracted .app bundle');
+  }
   return resolve(raw);
+}
+
+function packagedRoot(executable, platform) {
+  if (platform !== 'darwin') {
+    const root = dirname(executable);
+    return { root, appDir: join(root, 'resources', 'app') };
+  }
+  const root = dirname(dirname(dirname(executable)));
+  return { root, appDir: join(root, 'Contents', 'Resources', 'app') };
 }
 
 export async function inspectPackagedApp(executable, platform = process.platform) {
@@ -42,19 +54,21 @@ export async function inspectPackagedApp(executable, platform = process.platform
   });
   if (!info.isFile()) throw new Error('The packaged executable is not a file');
   if (platform !== 'win32' && (info.mode & 0o111) === 0) throw new Error('The packaged executable is not executable');
-  const root = dirname(executable);
-  const appDir = join(root, 'resources', 'app');
+  const { root, appDir } = packagedRoot(executable, platform);
   const required = [
     'package.json',
     'dist/main.cjs',
     'dist/preload.cjs',
     'dist/renderer/index.html',
     'dist/renderer/index.js',
+    'dist/renderer/workspace.js',
+    'dist/renderer/workspace.css',
+    'dist/renderer/temml.js',
     'native/omgui_app.node',
   ];
-  for (const relative of required) {
-    const file = await stat(join(appDir, relative)).catch(() => null);
-    if (!file?.isFile()) throw new Error(`Missing packaged file: resources/app/${relative}`);
+  for (const entry of required) {
+    const file = await stat(join(appDir, entry)).catch(() => null);
+    if (!file?.isFile()) throw new Error(`Missing packaged file: ${relative(root, appDir).replaceAll('\\', '/')}/${entry}`);
   }
   let manifest;
   try {
@@ -69,6 +83,7 @@ export async function inspectPackagedApp(executable, platform = process.platform
     executable,
     root,
     appDir,
+    launcher: relative(root, executable),
     manifest,
     main: join(appDir, 'dist', 'main.cjs'),
     preload: join(appDir, 'dist', 'preload.cjs'),
@@ -387,10 +402,26 @@ export function listWindowsDescendants(rootPid, imageName) {
   }
 }
 
+export function parsePsRows(stdout) {
+  return stdout.split('\n').map(line => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line)).filter(Boolean)
+    .map(([, pid, ppid, cmdline]) => ({ pid: Number(pid), ppid: Number(ppid), cmdline: cmdline.trim() }));
+}
+
+function listDarwinDescendants(rootPid) {
+  const result = spawnSync('/bin/ps', ['-axww', '-o', 'pid=,ppid=,command='], {
+    encoding: 'utf8',
+    timeout: 8_000,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  if (result.error || result.status !== 0) return null;
+  return descendantRows(parsePsRows(result.stdout), rootPid);
+}
+
 export function listDescendantProcesses(rootPid, options = {}) {
   const { platform = process.platform, imageName } = options;
   if (platform === 'linux') return listLinuxDescendants(rootPid);
   if (platform === 'win32') return listWindowsDescendants(rootPid, imageName);
+  if (platform === 'darwin') return listDarwinDescendants(rootPid);
   return null;
 }
 

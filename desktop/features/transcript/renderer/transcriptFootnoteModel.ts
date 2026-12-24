@@ -8,6 +8,10 @@ const plugin = 'transcript-footnotes';
 type Reference = MarkdownExtensionNode<typeof plugin, 'reference', {label: string; number?: number}, 'inline'>;
 type Note = MarkdownExtensionNode<typeof plugin, 'note', {label: string; content: string; number?: number}, 'block'>;
 export type FootnoteNode = Reference | Note;
+type Root = MarkdownAstRoot<MarkdownExtensionNode>;
+
+const reference = (data: Reference['data']): Reference => ({type: 'extension', plugin, name: 'reference', display: 'inline', data});
+const note = (data: Note['data']): Note => ({type: 'extension', plugin, name: 'note', display: 'block', data});
 
 const labelSpan = 1002;
 const definitionSpan = 64 * 1024;
@@ -29,9 +33,7 @@ function tokenizeReference(input: MarkdownTokenizerInput): MarkdownTokenizeResul
   const {source, offset, lineStart} = input;
   const end = offset + match[0].length;
   if (source[end] === ':' && /^ *$/.test(source.slice(lineStart, offset))) return noMatch;
-  return {status: 'match', end, node: {
-    type: 'extension', plugin, name: 'reference', display: 'inline', data: {label: match[1]},
-  }};
+  return {status: 'match', end, node: reference({label: match[1]})};
 }
 
 function lineEnd(source: string, start: number): number {
@@ -89,27 +91,18 @@ function tokenizeDefinition(input: MarkdownTokenizerInput): MarkdownTokenizeResu
   }
   if (contentLines === 0 || insideProtectedInline(input, colon + 1)) return noMatch;
   lines.length = contentLines;
-  return {status: 'match', end: last, node: {
-    type: 'extension', plugin, name: 'note', display: 'block', data: {label: match[1], content: lines.join('\n')},
-  }};
+  return {status: 'match', end: last, node: note({label: match[1], content: lines.join('\n')})};
 }
 
-type Definition = {node: Note; number?: number};
-
-function numberReferences(node: MarkdownAstRoot<MarkdownExtensionNode>, definitions: Map<string, Definition>, used: Definition[]): MarkdownAstRoot<MarkdownExtensionNode>;
-function numberReferences(node: MarkdownAstNode, definitions: Map<string, Definition>, used: Definition[]): MarkdownAstNode;
-function numberReferences(node: MarkdownAstNode, definitions: Map<string, Definition>, used: Definition[]): MarkdownAstNode {
+function numberReferences(node: Root, definitions: Map<string, Note>, used: Map<Note, number>): Root;
+function numberReferences(node: MarkdownAstNode, definitions: Map<string, Note>, used: Map<Note, number>): MarkdownAstNode;
+function numberReferences(node: MarkdownAstNode, definitions: Map<string, Note>, used: Map<Note, number>): MarkdownAstNode {
   if (node.type === 'link') return node;
   if (isMarkdownExtensionNode<Reference>(node, plugin, 'reference')) {
     const definition = definitions.get(labelKey(node.data.label));
     if (!definition) return node;
-    if (definition.number === undefined) {
-      used.push(definition);
-      definition.number = used.length;
-    }
-    const reference: Reference = {type: 'extension', plugin, name: 'reference', display: 'inline',
-      data: {label: node.data.label, number: definition.number}};
-    return reference;
+    if (!used.has(definition)) used.set(definition, used.size + 1);
+    return reference({label: node.data.label, number: used.get(definition)});
   }
   if (!('children' in node)) return node;
   let children: MarkdownAstNode[] | undefined;
@@ -122,7 +115,7 @@ function numberReferences(node: MarkdownAstNode, definitions: Map<string, Defini
   return children ? {...node, children} as MarkdownAstNode : node;
 }
 
-function inheritedLinkDefinitions(document: MarkdownAstRoot<MarkdownExtensionNode>, source: string): string {
+function inheritedLinkDefinitions(document: Root, source: string): string {
   let previousEnd = 0;
   const definitions: string[] = [];
   const takeGap = (end: number) => {
@@ -148,7 +141,7 @@ export function createTranscriptFootnotes(renderers: MarkdownExtensionRenderers<
     },
     transform(document, {source, display}) {
       if (display !== 'block') return document;
-      let definitions: Map<string, Definition> | undefined;
+      const definitions = new Map<string, Note>();
       for (const node of document.children) {
         if (!isMarkdownExtensionNode<Note>(node, plugin, 'note')) continue;
         const {start, end} = node.position ?? {};
@@ -158,23 +151,20 @@ export function createTranscriptFootnotes(renderers: MarkdownExtensionRenderers<
           if (marker + node.source.length !== end.offset || !source.startsWith(node.source, marker)) continue;
         }
         const key = labelKey(node.data.label);
-        definitions ??= new Map();
-        if (!definitions.has(key)) definitions.set(key, {node});
+        if (!definitions.has(key)) definitions.set(key, node);
       }
-      if (!definitions) return document;
-      const used: Definition[] = [];
+      if (!definitions.size) return document;
+      const used = new Map<Note, number>();
       const numbered = numberReferences(document, definitions, used);
-      if (used.length === 0) return document;
-      const inherited = used.some(({node}) => node.data.content.includes('[')) ? inheritedLinkDefinitions(document, source) : '';
-      const promoted = new Set(used.map(({node}) => node));
-      const notes = used.map(({node, number}): Note => ({
-        type: 'extension', plugin, name: 'note', display: 'block',
-        data: {label: node.data.label, content: node.data.content.includes('[') ? inherited + node.data.content : node.data.content, number},
-      }));
-      return {...numbered, children: [
-        ...numbered.children.filter(node => !isMarkdownExtensionNode<Note>(node, plugin, 'note') || !promoted.has(node)),
-        ...notes,
-      ]};
+      if (!used.size) return document;
+      const children = numbered.children.filter(node => !isMarkdownExtensionNode<Note>(node, plugin, 'note') || !used.has(node));
+      let inherited: string | undefined;
+      for (const [definition, number] of used) {
+        const {label, content} = definition.data;
+        const prefix = content.includes('[') ? (inherited ??= inheritedLinkDefinitions(document, source)) : '';
+        children.push(note({label, content: prefix + content, number}));
+      }
+      return {...numbered, children};
     },
   });
 }

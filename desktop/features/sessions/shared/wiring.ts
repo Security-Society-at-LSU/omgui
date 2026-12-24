@@ -29,12 +29,15 @@ export function parseSessionRows(json: string): SessionRow[] {
       throw new TypeError(`Invalid session row at index ${index}`);
     }
 
-    const { id, title, project, delegated, harness, node, waiting, working, bound, updated, seq } = row as Record<string, unknown>;
+    const { id, title, project, delegated, parent, created, completed, harness, node, waiting, working, bound, updated, seq } = row as Record<string, unknown>;
     if (
       typeof id !== 'string' ||
       typeof title !== 'string' ||
       (project !== null && typeof project !== 'string') ||
       typeof delegated !== 'boolean' ||
+      (parent !== undefined && parent !== null && typeof parent !== 'string') ||
+      (created !== undefined && created !== null && (typeof created !== 'number' || !Number.isInteger(created))) ||
+      (completed !== undefined && typeof completed !== 'boolean') ||
       (harness !== null && typeof harness !== 'string') ||
       typeof node !== 'string' ||
       typeof waiting !== 'boolean' ||
@@ -46,7 +49,13 @@ export function parseSessionRows(json: string): SessionRow[] {
       throw new TypeError(`Invalid session row at index ${index}`);
     }
 
-    return { id, title, project, delegated, harness, node, waiting, working, bound, updated };
+    return {
+      id, title, project, delegated,
+      ...(parent !== undefined && {parent}),
+      ...(created !== undefined && {created}),
+      ...(completed !== undefined && {completed}),
+      harness, node, waiting, working, bound, updated,
+    };
   });
 }
 

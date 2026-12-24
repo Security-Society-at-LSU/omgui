@@ -35,7 +35,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use omgui_bus::SessionWriter;
-    use omgui_core_api::{Draft, ElementKind, NodeId, PatchSink};
+    use omgui_core_api::{Draft, ElementKind, NodeId, PatchSink, Value};
 
     fn live_catalog() -> (tempfile::TempDir, Application, Arc<SessionWriter>, NodeId, NodeId) {
         let (temp, app) = Application::test_local("local");
@@ -167,6 +167,43 @@ mod tests {
         live.writer.commit(Draft::set(root, attr::TITLE, "After reopen")).unwrap();
         assert_eq!(app.list().unwrap()[0].title, "After reopen");
         assert_eq!(tree_title(), "After reopen");
+    }
+
+    #[test]
+    fn catalog_sets_parent_only_for_delegated_sessions() {
+        let (_temp, app, _writer, _root, _) = live_catalog();
+        let insert = |id: &str, extra: &[(&'static str, Value)]| {
+            let writer = app.library().create(id).unwrap().writer;
+            let mut attrs = vec![
+                (attr::ID, Value::from(id)),
+                (attr::HARNESS, "omp".into()),
+                (attr::NODE, "local".into()),
+                (attr::CREATED, 200_i64.into()),
+            ];
+            attrs.extend(extra.iter().cloned());
+            writer.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, "")).unwrap();
+        };
+
+        insert("fork", &[(attr::PARENT_SESSION, "s".into()), (attr::FORKED_AT, 1_i64.into())]);
+        insert("child", &[(attr::PARENT_SESSION, "s".into()), (attr::DELEGATED_ACCESS, "read-only".into())]);
+        insert("orphan", &[(attr::DELEGATED_ACCESS, "ask".into())]);
+        insert("empty-parent", &[(attr::PARENT_SESSION, "".into()), (attr::DELEGATED_ACCESS, "ask".into())]);
+
+        let check = |rows: &[SessionRow]| {
+            let by_id = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
+            assert_eq!((by_id("s").delegated, by_id("s").parent.as_deref()), (false, None));
+            assert_eq!((by_id("fork").delegated, by_id("fork").parent.as_deref()), (false, None));
+            assert_eq!((by_id("child").delegated, by_id("child").parent.as_deref(), by_id("child").created), (true, Some("s"), Some(200)));
+            assert_eq!(by_id("fork").created, None);
+            assert_eq!((by_id("orphan").delegated, by_id("orphan").parent.as_deref()), (true, None));
+            assert_eq!((by_id("empty-parent").delegated, by_id("empty-parent").parent.as_deref()), (true, None));
+        };
+
+        check(&app.list().unwrap());
+        for id in ["s", "fork", "child", "orphan", "empty-parent"] {
+            app.library().close(id).unwrap();
+        }
+        check(&app.list().unwrap());
     }
 
     #[test]

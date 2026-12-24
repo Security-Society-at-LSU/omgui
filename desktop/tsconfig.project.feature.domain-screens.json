@@ -1,5 +1,10 @@
 {
   "extends": "./tsconfig.composite.json",
+  "compilerOptions": {
+    "types": [
+      "node"
+    ]
+  },
   "files": [
     "features/domain-screens/host/domainScreens.ts",
     "features/domain-screens/host/wiring.ts",
@@ -9,6 +14,7 @@
     "features/domain-screens/renderer/client.ts",
     "features/domain-screens/renderer/domainScreenControls.tsx",
     "features/domain-screens/renderer/groupModels.ts",
+    "features/domain-screens/renderer/modelDrafts.ts",
     "features/domain-screens/renderer/slots.ts",
     "features/domain-screens/renderer/wiring.ts",
     "features/domain-screens/shared/wiring.ts"

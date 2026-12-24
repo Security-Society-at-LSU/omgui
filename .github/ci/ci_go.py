@@ -17,7 +17,7 @@ def inventory(root, platforms):
         for tags, scope in suites(root):
             packages = subprocess.check_output([
                 'go', 'list', '-race', '-test', '-tags', tags, '-json=Dir,ImportPath,TestGoFiles,XTestGoFiles', scope,
-            ], cwd=root, encoding='utf-8', env={**os.environ, 'GOOS': platform, 'CGO_ENABLED': '1'})
+            ], cwd=root, encoding='utf-8', env={**os.environ, 'GOOS': platform, 'GOARCH': 'amd64', 'CGO_ENABLED': '1'})
             decoder = json.JSONDecoder()
             offset = 0
             while offset < len(packages):

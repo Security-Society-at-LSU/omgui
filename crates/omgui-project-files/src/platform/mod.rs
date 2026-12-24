@@ -17,6 +17,8 @@ mod macos;
 use macos::Root;
 
 #[cfg(target_os = "macos")]
+pub mod diff;
+#[cfg(target_os = "macos")]
 pub mod helper;
 #[cfg(target_os = "macos")]
 pub mod sandbox;

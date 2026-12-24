@@ -653,7 +653,7 @@ async fn execute_native(program: &Path, args: &[String], cwd: &Path, timeout: Du
     let (stdout, stderr) = take_output(&mut child);
     let Ok((mut stdout, mut stderr, status)) = tokio::time::timeout(timeout, async {
         let (stdout, stderr) = tokio::join!(drain(stdout), drain(stderr));
-        (stdout, stderr, child.wait().await)
+        (stdout, stderr, crate::platform::wait_child(&mut child).await)
     }).await else {
         kill_tree(&mut child).await;
         return Executed { timed_out: true, ..Executed::default() };

@@ -11,9 +11,9 @@ use omgui_core_api::schema::native_attr;
 use omgui_core_api::{ElementKind, Op, Value, attr};
 use omgui_projects::FileSettingsStore;
 use omgui_settings::app::{
-    ActionKind, Axis, Bar, Button, ButtonAction, ButtonCondition, Config, HiddenStack, Layout, Origin, Place, Profile, ProfileStore, Tile, WindowTab,
+    ActionKind, Axis, Bar, Button, ButtonAction, ButtonCondition, Config, ConfigStore, HiddenStack, Layout, Origin, Place, Profile, ProfileStore, Tile, WindowTab,
 };
-use omgui_settings_api::theme::{valid_control_id, valid_slug};
+use omgui_settings_api::theme::valid_control_id;
 use omgui_util_api::error::Errc;
 use serde::{Deserialize, Serialize};
 
@@ -173,7 +173,7 @@ struct PreparedButton {
 }
 
 fn check_slug(slug: &str) -> Result<()> {
-    invalid_if(slug.len() > MAX_CONTROL_ID || !valid_slug(slug), "Invalid profile slug")
+    invalid_if(!ProfileStore::valid_profile_slug(slug), "Invalid profile slug")
 }
 
 fn check_control_id(id: &str, kind: &str) -> Result<()> {
@@ -218,59 +218,67 @@ impl From<Layout> for LayoutDto {
     }
 }
 
-fn validate_tabs(tabs: &[String], active: usize, count: &mut usize, hidden: bool) -> Result<()> {
-    invalid_if(tabs.is_empty() || active >= tabs.len(),
-        if hidden { "Invalid hidden layout stack" } else { "Invalid layout pane" })?;
+fn check_tab(value: &str) -> Result<()> {
+    invalid_if(value.chars().all(|c| c.is_whitespace() || c == '\u{feff}'), "Invalid layout tab ID")?;
+    check_text(value, MAX_NAME_BYTES, "Layout tab ID").map(drop)
+}
+
+fn validate_tabs(tabs: &[String], active: usize, count: &mut usize) -> Result<()> {
+    invalid_if(active >= tabs.len(), "Invalid layout pane")?;
     *count += tabs.len();
     invalid_if(*count > MAX_LAYOUT_TILES, "Layout has too many tiles")?;
-    for tab in tabs {
-        invalid_if(!hidden && tab.trim().is_empty(), "Invalid layout tab ID")?;
-        check_text(tab, MAX_NAME_BYTES, "Layout tab ID")?;
+    tabs.iter().try_for_each(|tab| check_tab(tab))
+}
+
+fn validate_layout(layout: &Layout, valid_ratio: fn(f32) -> bool) -> Result<()> {
+    let mut count = layout.windows.len();
+    let mut pending = vec![(&layout.main, 0)];
+    while let Some((tile, depth)) = pending.pop() {
+        invalid_if(depth >= MAX_LAYOUT_DEPTH, "Layout is too deeply nested")?;
+        match tile {
+            Tile::Split { ratio, a, b, .. } => {
+                invalid_if(!valid_ratio(*ratio), "Invalid layout split ratio")?;
+                pending.push((b, depth + 1));
+                pending.push((a, depth + 1));
+            }
+            Tile::Stack { tabs, active } => validate_tabs(tabs, *active, &mut count)?,
+        }
+    }
+    invalid_if(layout.hidden.len() > MAX_LAYOUT_TILES || layout.windows.len() > MAX_LAYOUT_TILES,
+        "Layout has too many hidden or detached tiles")?;
+    for stack in &layout.hidden {
+        validate_tabs(&stack.tabs, stack.active, &mut count)?;
+        check_tab(&stack.beside)?;
+        if let Some(end) = &stack.beside_end {
+            check_text(end, MAX_NAME_BYTES, "Hidden anchor end tab ID")?;
+        }
+        invalid_if(!valid_ratio(stack.ratio), "Invalid hidden layout ratio")?;
+    }
+    for win in &layout.windows {
+        check_tab(&win.tab)?;
+        invalid_if(!win.width.is_finite() || !win.height.is_finite() || win.width <= 0.0 || win.height <= 0.0,
+            "Invalid window dimensions")?;
     }
     Ok(())
 }
 
-fn validate_tile(tile: &Tile, depth: usize, count: &mut usize) -> Result<()> {
-    invalid_if(depth >= MAX_LAYOUT_DEPTH, "Layout is too deeply nested")?;
-    match tile {
-        Tile::Split { ratio, a, b, .. } => {
-            invalid_if(!ratio.is_finite() || !(0.05..=0.95).contains(ratio), "Invalid layout split ratio")?;
-            validate_tile(a, depth + 1, count)?;
-            validate_tile(b, depth + 1, count)
-        }
-        Tile::Stack { tabs, active } => validate_tabs(tabs, *active, count, false),
-    }
-}
-
 fn convert_layout(dto: LayoutDto) -> Result<Layout> {
-    let mut count = 0usize;
-    validate_tile(&dto.main, 0, &mut count)?;
-    invalid_if(dto.hidden.len() > MAX_LAYOUT_TILES || dto.windows.len() > MAX_LAYOUT_TILES,
-        "Layout has too many hidden or detached tiles")?;
-    for DesktopStack(stack) in &dto.hidden {
-        validate_tabs(&stack.tabs, stack.active, &mut count, true)?;
-        check_text(&stack.beside, MAX_NAME_BYTES, "Hidden anchor tab ID")?;
-        if let Some(end) = &stack.beside_end {
-            check_text(end, MAX_NAME_BYTES, "Hidden anchor end tab ID")?;
-        }
-        invalid_if(!stack.ratio.is_finite() || !(0.05..=0.95).contains(&stack.ratio), "Invalid hidden layout ratio")?;
-    }
-    for DesktopWindow(win) in &dto.windows {
-        check_text(&win.tab, MAX_NAME_BYTES, "Window tab ID")?;
-        invalid_if(!win.width.is_finite() || !win.height.is_finite() || win.width <= 0.0 || win.height <= 0.0,
-            "Invalid window dimensions")?;
-    }
-    Ok(Layout {
+    let layout = Layout {
         main: dto.main,
         hidden: dto.hidden.into_iter().map(|stack| stack.0).collect(),
         windows: dto.windows.into_iter().map(|window| window.0).collect(),
-    })
+    };
+    validate_layout(&layout, |ratio| (0.05..=0.95).contains(&ratio))?;
+    Ok(layout)
 }
 
 fn load_profile_or_seed(store: &ProfileStore, config: &Config, slug: &str) -> Result<(Profile, Vec<String>, bool)> {
     check_slug(slug)?;
     match store.load_with_warnings(slug) {
-        Ok((profile, warnings)) => Ok((profile, warnings, true)),
+        Ok((profile, warnings)) => {
+            validate_layout(&profile.layout, |ratio| ratio > 0.0 && ratio < 1.0)?;
+            Ok((profile, warnings, true))
+        }
         Err(err) if err.code == Errc::NotFound && slug == "default" => Ok((store.seed(config), Vec::new(), false)),
         Err(err) => Err(operation_error("Load profile", err)),
     }
@@ -286,18 +294,25 @@ fn ensure_profile_for_edit(store: &ProfileStore, config: &Config, slug: &str) ->
 
 fn snapshot_locked(data_dir: &Path, store: &ProfileStore) -> Result<ProfilesSnapshot> {
     let config = load_config(data_dir)?;
+    if config.profile.len() > ProfileStore::MAX_SLUG_LEN {
+        return Err(invalid_arg(format!(
+            "Active profile ID exceeds {} characters. Set profile = \"default\" in {} and refresh profiles to see recovery instructions.",
+            ProfileStore::MAX_SLUG_LEN, ConfigStore::in_dir(data_dir).path().display()
+        )));
+    }
     check_slug(&config.profile)?;
     let loaded = load_profile_or_seed(store, &config, &config.profile);
     let active_slug = config.profile;
     let known = loaded.as_ref().ok().and_then(|(profile, _, exists)| exists.then_some((active_slug.as_str(), profile.name.as_str())));
-    let mut rows = store.list_with(known);
+    let (mut rows, mut notices) = store.list_with_warnings(known);
     if known.is_none() && let Err(index) = rows.binary_search_by(|(slug, _)| slug.cmp(&active_slug)) {
         let name = loaded.as_ref().map_or(&active_slug, |(profile, ..)| &profile.name);
         rows.insert(index, (active_slug.clone(), name.clone()));
     }
-    let (active, active_error, notices) = match loaded {
-        Ok((mut profile, mut warnings, _)) => {
-            warnings.extend(profile.validate_controls());
+    let (active, active_error) = match loaded {
+        Ok((mut profile, warnings, _)) => {
+            notices.extend(warnings);
+            notices.extend(profile.validate_controls());
             let view = ActiveProfileView {
                 slug: active_slug.clone(),
                 name: profile.name,
@@ -306,9 +321,9 @@ fn snapshot_locked(data_dir: &Path, store: &ProfileStore) -> Result<ProfilesSnap
                 bars: profile.bars,
                 buttons: profile.buttons.into_iter().map(DesktopButton).collect(),
             };
-            (Some(view), None, warnings)
+            (Some(view), None)
         }
-        Err(err) => (None, Some(err.reason), Vec::new()),
+        Err(err) => (None, Some(err.reason)),
     };
     let profiles = rows.into_iter().map(|(slug, name)| ProfileRow {
         is_active: slug == active_slug,
@@ -409,11 +424,14 @@ pub(crate) async fn profiles_delete(data_dir: String, slug: String) -> Result<St
 }
 
 #[napi]
-pub(crate) async fn profiles_save_layout(data_dir: String, layout: String) -> Result<String> {
+pub(crate) async fn profiles_save_layout(data_dir: String, slug: String, layout: String) -> Result<String> {
+    check_slug(&slug)?;
     let layout = convert_layout(decode_json(&layout, "profile layout")?)?;
-    edit_active(data_dir, "Save profile layout", move |profile| {
+    change_profiles(data_dir, move |_, store, config| {
+        invalid_if(slug != config.profile, "The active profile changed. Review it before saving the layout.")?;
+        let mut profile = ensure_profile_for_edit(store, config, &slug)?;
         profile.layout = layout;
-        Ok(())
+        store.save(&slug, &profile).operation("Save profile layout")
     }).await
 }
 
@@ -893,6 +911,7 @@ pub(crate) async fn profiles_finish_button(data_dir: String, plan_id: String) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use omgui_fs::testing::fixture_dir;
 
     use serde_json::json;
@@ -1107,8 +1126,76 @@ mod tests {
         let split = Tile::Split { split: Axis::Row, ratio: 0.99, a: Box::new(stack(&["a"])), b: Box::new(stack(&["b"])) };
         assert!(convert_layout(layout(split)).is_err(), "ratio past the Electron limit");
         let many: Vec<String> = (0..=MAX_LAYOUT_TILES).map(|n| format!("t{n}")).collect();
+        assert!(convert_layout(layout(stack(&["\u{feff}"]))).is_err());
+        let mut full = layout(Tile::Stack { tabs: many[1..].to_vec(), active: 0 });
+        full.windows.push(DesktopWindow(WindowTab { tab: "files".into(), width: 800.0, height: 600.0 }));
+        assert!(convert_layout(full).is_err(), "detached tabs also use the tile budget");
         let crowded = Tile::Stack { tabs: many, active: 0 };
         assert!(convert_layout(layout(crowded)).is_err(), "too many tabs");
+    }
+
+    #[tokio::test]
+    async fn invalid_saved_layouts_allow_recovery_but_cannot_be_activated() {
+        with_workspace(async |dir| {
+            let store = ProfileStore::new(Path::new(dir).join("profiles"));
+            let mut profile = Profile::default();
+            profile.layout.main = Tile::Stack { tabs: vec!["chat".into()], active: 5 };
+            store.save("broken", &profile).unwrap();
+            assert!(profiles_switch(dir.into(), "broken".into()).await.is_err());
+            assert_eq!(response(profiles_snapshot(dir.into()).await)["activeSlug"], "default");
+
+            store.save("default", &profile).unwrap();
+            let snapshot = response(profiles_snapshot(dir.into()).await);
+            assert!(snapshot["active"].is_null());
+            assert!(snapshot["activeError"].as_str().unwrap().contains("Invalid layout pane"));
+            store.save("working", &Profile::default()).unwrap();
+            let switched = response(profiles_switch(dir.into(), "working".into()).await);
+            assert_eq!(switched["active"]["slug"], "working");
+            assert_eq!(store.load("default").unwrap().layout, profile.layout);
+        }).await;
+    }
+
+    #[test]
+    fn overlong_active_profile_reports_how_to_recover_without_changing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::in_dir(dir.path());
+        let legacy = "a".repeat(129);
+        store.edit(|config| config.profile = legacy.clone()).unwrap();
+        let error = snapshot_locked(dir.path(), &ProfileStore::new(dir.path().join("profiles"))).err().unwrap();
+        assert!(error.reason.contains("config.toml") && error.reason.contains("default"));
+        assert_eq!(ConfigStore::in_dir(dir.path()).load().unwrap().profile, legacy);
+    }
+
+    #[tokio::test]
+    async fn long_profile_names_round_trip_and_legacy_folders_can_be_recovered() {
+        with_workspace(async |dir| {
+            let store = ProfileStore::new(Path::new(dir).join("profiles"));
+            let name = "A".repeat(129);
+            let legacy = name.to_ascii_lowercase();
+            fs::create_dir_all(store.dir(&legacy)).unwrap();
+            let original = "name = 'Legacy'\n";
+            fs::write(store.path(&legacy), original).unwrap();
+
+            let request = json!({"name": name, "sourceSlug": "default", "chatFirstPreview": false});
+            let created = response(profiles_create(dir.into(), request.to_string()).await);
+            let slug = created["createdSlug"].as_str().unwrap();
+            assert_eq!(slug, "a".repeat(128));
+            let snapshot = response(profiles_snapshot(dir.into()).await);
+            assert_eq!(snapshot, created["snapshot"]);
+            assert_eq!(snapshot["activeSlug"], "default");
+            assert_eq!(snapshot["profiles"].as_array().unwrap().len(), 2);
+            assert_eq!(snapshot["profiles"][0]["slug"], slug);
+            assert_eq!(snapshot["profiles"][0]["name"], name);
+            let notice = snapshot["notices"][0].as_str().unwrap();
+            assert!(notice.contains("Rename") && notice.contains(&legacy));
+            assert_eq!(fs::read_to_string(store.path(&legacy)).unwrap(), original);
+
+            fs::rename(store.dir(&legacy), store.dir("work-1")).unwrap();
+            let switched = response(profiles_switch(dir.into(), "work-1".into()).await);
+            assert_eq!(switched["active"]["name"], "Legacy");
+            assert_eq!(switched["notices"], json!([]));
+            assert_eq!(store.load(slug).unwrap().name, name);
+        }).await;
     }
 
     #[tokio::test]
@@ -1134,13 +1221,18 @@ mod tests {
                 "hidden": [{"tabs": ["diff"], "beside": "chat", "besideEnd": "files", "axis": "column", "after": true, "ratio": 0.25}],
                 "windows": [{"tab": "terminal", "width": 800, "height": 600}]
             });
-            let saved = response(profiles_save_layout(dir.into(), layout.to_string()).await);
+            let file = folder.join("profile.toml");
+            let before = fs::read(&file).unwrap();
+            let stale = profiles_save_layout(dir.into(), "default".into(), layout.to_string()).await.unwrap_err();
+            assert!(stale.reason.contains("active profile changed"));
+            assert_eq!(fs::read(file).unwrap(), before);
+            let saved = response(profiles_save_layout(dir.into(), "desk".into(), layout.to_string()).await);
             assert_eq!(saved["active"]["layout"]["hidden"][0]["besideEnd"], "files");
             assert_eq!(saved["active"]["layout"]["windows"][0]["tab"], "terminal");
             for (field, value) in [("unknown", json!(true)), ("width", json!(0))] {
                 let mut invalid = layout.clone();
                 invalid["windows"][0][field] = value;
-                expect_invalid(profiles_save_layout(dir.into(), invalid.to_string()).await);
+                expect_invalid(profiles_save_layout(dir.into(), "desk".into(), invalid.to_string()).await);
             }
 
             let path = Path::new(dir).join("desk.omgui-profile");

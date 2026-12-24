@@ -159,6 +159,7 @@ omgui-models -> omgui-fs
 omgui-models -> omgui-model-config
 omgui-net -> omgui-exec
 omgui-net -> omgui-id
+omgui-net -> omgui-workload
 omgui-node-accounts -> omgui-id
 omgui-node-accounts -> omgui-models
 omgui-node-accounts -> omgui-napi
@@ -169,6 +170,7 @@ omgui-node-peers -> omgui-exec
 omgui-node-peers -> omgui-napi
 omgui-node-peers -> omgui-p2p
 omgui-node-sessions -> omgui-bus
+omgui-node-sessions -> omgui-exec
 omgui-node-sessions -> omgui-fs
 omgui-node-sessions -> omgui-id
 omgui-node-sessions -> omgui-journal
@@ -191,6 +193,7 @@ omgui-plugins -> omgui-exec
 omgui-plugins -> omgui-fs
 omgui-plugins -> omgui-rpc
 omgui-plugins -> omgui-workload
+omgui-project-files -> omgui-exec
 omgui-projects -> omgui-exec
 omgui-projects -> omgui-fs
 omgui-projects -> omgui-journal

@@ -3,7 +3,7 @@ use omgui_bus::{JournalFingerprint, SessionId, SessionLineage, SessionWriter, St
 use omgui_session_view::session::{SessionSummary, TitleSource};
 use omgui_session_view::session_tree::TreeTurn;
 use serde::{Deserialize, Serialize};
-use omgui_core_api::{Dom, attr, projects::ProjectMember};
+use omgui_core_api::{Dom, ElementKind, TurnStatus, attr, projects::ProjectMember};
 use omgui_util_api::LockExt;
 use omgui_util_api::error::Result;
 use std::collections::{BTreeMap, HashMap};
@@ -38,6 +38,12 @@ pub struct SessionRow {
     pub project: Option<String>,
     #[serde(default)]
     pub delegated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed: Option<bool>,
     pub harness: Option<String>,
     pub node: String,
     pub waiting: bool,
@@ -69,7 +75,15 @@ impl CatalogEntry {
             let root = dom.root().expect("a session summary has a root");
             let harness = root.str_attr(attr::HARNESS).map(str::to_owned);
             let delegated = root.attr(attr::DELEGATED_ACCESS).is_some();
-            SessionRow { id, title, project, delegated, harness, node, waiting, working: false, bound: false, updated, seq: dom.seq() }
+            let parent = delegated
+                .then(|| root.str_attr(attr::PARENT_SESSION))
+                .flatten()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            let created = delegated.then(|| root.int_attr(attr::CREATED)).flatten();
+            let completed = delegated.then(|| dom.children_of_kind(root.id, ElementKind::Turn).last().is_some_and(|turn|
+                matches!(turn.str_attr(attr::STATUS).and_then(TurnStatus::parse), Some(TurnStatus::Done | TurnStatus::Cancelled | TurnStatus::Error))));
+            SessionRow { id, title, project, delegated, parent, created, completed, harness, node, waiting, working: false, bound: false, updated, seq: dom.seq() }
         }));
     }
 

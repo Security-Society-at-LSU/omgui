@@ -4,7 +4,7 @@ import type {PeerRow, PluginDetails, PluginRow, ProviderStatus, RemoteHostRow, S
 import {
   addAllowedPath, actionFor, availabilityLabel, choosesScope, groupCatalogs, hasComponent, hostSummary, installedLabel,
   detailKey, parseSshHosts, peerMatrix, shownPlugins, sandboxEmptyText, serverStatus, serverToolState, shownServers, NO_FILTERS,
-  toolGroups, toolHarness,
+  toolGroups, toolHarness, createToolsFeed,
 } from './toolsModel';
 
 test('built-in tools follow the registered harness unless explicitly targeted, without falling back to omp', () => {
@@ -177,4 +177,61 @@ test('remote host summaries state the limits a grant follows', () => {
   };
   assert.equal(hostSummary(host), 'read only · no commands · asks first · /srv');
   assert.deepEqual(parseSshHosts(' build, ci\nweb '), ['build', 'ci', 'web']);
+});
+
+test('Tools tiles share reads per target and poll independently while another target stalls', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const owner = Object.assign(new EventTarget(), {setTimeout, clearTimeout});
+  const doc = Object.assign(new EventTarget(), {defaultView: owner, hidden: false});
+  Object.defineProperty(globalThis, 'document', {value: doc, configurable: true});
+  t.after(() => { Reflect.deleteProperty(globalThis, 'document'); });
+  const reads: string[] = [];
+  let prompts = 0;
+  let stallPrompts = false;
+  const api = {
+    async toolsHostPrompts() {
+      prompts++;
+      if (stallPrompts) await new Promise(() => {});
+      return [];
+    },
+    async toolsSnapshot(project: string) {
+      reads.push(project);
+      if (project === 'slow') await new Promise(() => {});
+      return {project, projects: [], servers: [], groups: [], hosts: [], peers: [], serversError: null, peersError: null};
+    },
+  };
+  const feed = createToolsFeed(() => api);
+  const updates: string[] = [];
+  const join = (project: string) => feed.subscribe(project, 'omp', value => updates.push(value.project), error => assert.fail(error));
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  const slow = join('slow'), first = join('main'), second = join('main');
+  await flush();
+  assert.deepEqual(reads, ['slow', 'main']);
+  assert.equal(prompts, 1);
+  assert.deepEqual(updates, ['main', 'main']);
+  first();
+  t.mock.timers.tick(3000);
+  await flush();
+  assert.deepEqual(reads, ['slow', 'main', 'main']);
+  assert.equal(updates.length, 3);
+  slow();
+  doc.hidden = true;
+  doc.dispatchEvent(new Event('visibilitychange'));
+  t.mock.timers.tick(6000);
+  assert.equal(reads.length, 3);
+  doc.hidden = false;
+  doc.dispatchEvent(new Event('visibilitychange'));
+  await flush();
+  assert.equal(updates.length, 4);
+  stallPrompts = true;
+  owner.dispatchEvent(new Event('focus'));
+  await flush();
+  stallPrompts = false;
+  owner.dispatchEvent(new Event('focus'));
+  await flush();
+  assert.equal(updates.length, 5);
+  second();
+  owner.dispatchEvent(new Event('focus'));
+  t.mock.timers.tick(6000);
+  assert.equal(reads.length, 6);
 });

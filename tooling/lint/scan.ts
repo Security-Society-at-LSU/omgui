@@ -1,4 +1,4 @@
-import ts from 'typescript';
+import ts from '@typescript/typescript6';
 import {comments, rule} from './comments.ts';
 import type {Policy} from './imports.ts';
 import {importRules} from './imports.ts';

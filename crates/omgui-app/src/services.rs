@@ -20,6 +20,9 @@ impl Application {
         let key = identity.public_key();
         let application = Self::open_local(data, key.into(), key.to_string())?;
         application.refresh_harnesses()?;
+        let delegated = application.data_dir().join("delegated-harness");
+        let _ = std::thread::Builder::new().name("omgui-antigravity-usage-sweep".into())
+            .spawn(move || omgui_harness_antigravity::usage::sweep_delegated(&delegated));
         Ok(application)
     }
 
