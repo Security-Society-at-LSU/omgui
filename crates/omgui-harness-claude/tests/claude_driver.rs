@@ -1956,12 +1956,30 @@ async fn claude_unverified_levels_require_opt_in_and_malformed_versions_are_unsu
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+fn delegated_shell() -> std::path::PathBuf {
+    let git = omgui_exec::program::which("git").expect("Git is required for the delegated fixture");
+    git.ancestors().skip(1).take(3)
+        .flat_map(|root| [root.join("bin").join("bash.exe"), root.join("bin").join("sh.exe"), root.join("usr").join("bin").join("sh.exe")])
+        .find(|shell| shell.is_file())
+        .expect("Git for Windows shell not found")
+}
+
+#[cfg(any(target_os = "linux", windows))]
 fn delegated_fixture(files: &Files, level: AccessLevel) -> (ClaudeAdapter, SessionConfig) {
     let exe = files.dir.path().join("claude");
     omgui_exec::exec::write_executable(&exe, include_str!("claude_delegated_cli.sh")).unwrap();
+    #[cfg(windows)]
+    {
+        let shell = delegated_shell().to_string_lossy().replace('\\', "/");
+        let script = exe.with_extension("sh").to_string_lossy().replace('\\', "/");
+        let launcher = format!("@echo off\r\n\"{shell}\" --noprofile --norc \"{script}\" %*\r\n");
+        std::fs::write(files.dir.path().join("claude.cmd"), launcher).unwrap();
+    }
+    let cwd = files.dir.path().join("project with spaces");
+    std::fs::create_dir_all(&cwd).unwrap();
     let mut config = SessionConfig {
-        executable: None, private_dir: Some(files.dir.path().join("private")),
+        executable: None, private_dir: Some(files.dir.path().join("private")), cwd,
         approval_mode: Some("bypassPermissions".into()), allowed_tools: vec!["Bash".into(), "Write".into()],
         delegated_access: Some(level), ..files.config(None)
     };
@@ -1969,7 +1987,7 @@ fn delegated_fixture(files: &Files, level: AccessLevel) -> (ClaudeAdapter, Sessi
     (ClaudeAdapter::with_executable(exe), config)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn delegated_claude_reapplies_the_grant_on_start_resume_and_fork() {
     for (level, flag) in [
@@ -1990,6 +2008,13 @@ async fn delegated_claude_reapplies_the_grant_on_start_resume_and_fork() {
             assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
             assert!(!args.iter().any(|arg| arg == "--allowedTools" || arg == "--allow-dangerously-skip-permissions"));
             assert_eq!(args.iter().any(|arg| arg == "--restricted"), level != AccessLevel::Full);
+            if level == AccessLevel::ReadOnly {
+                let tools: Vec<&str> = args.windows(2).filter(|pair| pair[0] == "--tools").map(|pair| pair[1].as_str()).collect();
+                assert_eq!(tools, ["Read,Glob,Grep,AskUserQuestion"]);
+                assert!(args.windows(2).any(|pair| pair[0] == "--setting-sources" && pair[1].is_empty()));
+                assert!(args.iter().any(|arg| arg == "--restricted"));
+                assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
+            }
             args
         };
         assert_policy();
@@ -2018,7 +2043,7 @@ async fn delegated_claude_reapplies_the_grant_on_start_resume_and_fork() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn delegated_claude_approvals_are_one_shot_and_self_escalation_is_refused() {
     let files = Files::new();
@@ -2090,5 +2115,22 @@ fn claude_refuses_linked_settings_directories() {
     let files = Files::new();
     let cwd = files.dir.path();
     std::os::unix::fs::symlink(cwd, cwd.join(".claude")).unwrap();
+    assert_eq!(claude().launch_review(cwd).unwrap_err().code, Errc::InvalidArgument);
+}
+
+#[cfg(windows)]
+#[test]
+fn claude_refuses_junctioned_settings_directories() {
+    let files = Files::new();
+    let cwd = files.dir.path();
+    let real = cwd.join("real-settings");
+    std::fs::create_dir(&real).unwrap();
+    let link = cwd.join(".claude");
+    let status = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link.to_string_lossy().replace('/', "\\"))
+        .arg(real.to_string_lossy().replace('/', "\\"))
+        .status().unwrap();
+    assert!(status.success());
     assert_eq!(claude().launch_review(cwd).unwrap_err().code, Errc::InvalidArgument);
 }
