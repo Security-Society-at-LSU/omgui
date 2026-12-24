@@ -54,7 +54,7 @@ impl BrowserBackend {
             }
             *slot = None;
         }
-        let no_browser = "no Chrome or Chromium is installed (looked on PATH, in the usual install locations and in ~/.cache/ms-playwright)";
+        let no_browser = "no Chrome or Chromium is installed (looked on PATH, in the usual install locations and among Playwright's browsers)";
         let mut browser = config.browser.clone().ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, no_browser))?;
         if mode == CaptureMode::VirtualDisplay {
             let setup = display(config)?;

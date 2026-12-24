@@ -1,5 +1,10 @@
 {
   "extends": "./tsconfig.composite.json",
+  "compilerOptions": {
+    "types": [
+      "node"
+    ]
+  },
   "files": [
     "features/diff/host/platform.ts",
     "features/diff/host/projectDiff.ts",

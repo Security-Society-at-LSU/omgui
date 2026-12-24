@@ -30,7 +30,6 @@
 }
 
 .updates-facts dt { color: var(--color-text-secondary); }
-.updates-facts dd { margin: 0; }
 .updates-restore {
   display: grid;
   gap: var(--spacing-1);
@@ -46,5 +45,4 @@
 .updates-report pre {
   margin-block: var(--spacing-1);
   white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }

@@ -1,8 +1,16 @@
 pub mod updates;
+#[cfg(test)]
+mod tests;
 
 use napi::{Error, Result, Status};
 use napi_derive::napi;
 use omgui_napi::{blocking, operation_error};
+
+#[napi]
+async fn node_identity_problem(data_dir: String) -> Result<Option<String>> {
+    let data = crate::runtime::Lease::acquire(data_dir).await?.data_dir().to_path_buf();
+    blocking(move || Ok(omgui_trust::load_app_identity(&data).err().map(|error| error.message))).await
+}
 
 #[napi]
 async fn migrate_legacy_data(data_dir: String) -> Result<()> {

@@ -3,6 +3,7 @@
   "files": [
     "features/navigation/renderer/MobileNav.tsx",
     "features/navigation/renderer/Sidebar.tsx",
+    "features/navigation/renderer/delegatedSessions.ts",
     "features/navigation/renderer/slots.ts",
     "features/navigation/renderer/wiring.ts"
   ],

@@ -1,8 +1,14 @@
 {
   "extends": "./tsconfig.composite.json",
+  "compilerOptions": {
+    "types": [
+      "vite/client"
+    ]
+  },
   "files": [
     "features/chat/renderer/Conversation.tsx",
     "features/chat/renderer/ConversationFind.tsx",
+    "features/chat/renderer/MessageRows.tsx",
     "features/chat/renderer/slots.ts",
     "features/chat/renderer/transcriptFind.ts",
     "features/chat/renderer/wiring.ts"

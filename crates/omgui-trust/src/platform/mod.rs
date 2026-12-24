@@ -1,7 +1,11 @@
 use std::{io, path::Path};
 
+use omgui_util_api::error::Errc;
+
 #[cfg(windows)]
 mod windows;
+
+pub(crate) const UNRECOGNISED_KEYCHAIN_FAILURE: Errc = if cfg!(target_os = "macos") { Errc::Io } else { Errc::Unsupported };
 
 #[cfg(windows)]
 pub(crate) fn store_private(path: &Path, secret: &[u8]) -> io::Result<()> {
@@ -16,3 +20,11 @@ pub(crate) fn store_private(path: &Path, secret: &[u8]) -> io::Result<()> {
 
 #[cfg(not(windows))]
 pub(crate) fn store_private(path: &Path, secret: &[u8]) -> io::Result<()> { omgui_fs::write_atomic(path, secret, Some(0o600)) }
+
+#[cfg(target_os = "macos")]
+pub(crate) fn os_status(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Option<i32> {
+    error.downcast_ref::<security_framework::base::Error>().map(|error| error.code())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn os_status(_: &(dyn std::error::Error + Send + Sync + 'static)) -> Option<i32> { None }

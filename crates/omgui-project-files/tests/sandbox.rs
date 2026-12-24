@@ -2,19 +2,23 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{PipeReader, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use omgui_project_files::diff::{DiffError, DiffKind, DiffSession, read_limited};
 use omgui_project_files::sandbox;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags, getpath, open, openat, rename};
 use rustix::io::Errno;
 use serde_json::{Value, json};
 
 const CHILD_ENV: &str = "OMGUI_FILES_CONFINED_CHILD";
+const INHERITING_ENV: &str = "OMGUI_FILES_INHERITING_CHILD";
 
 fn helper(request: &Value) -> (bool, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_omgui-files"))
@@ -158,4 +162,156 @@ fn confined_child() {
         };
         println!("confined {name}={outcome}");
     }
+}
+
+fn diff_session(root: &Path) -> DiffSession {
+    DiffSession::open_with_helper(Path::new(env!("CARGO_BIN_EXE_omgui-files")), root).unwrap()
+}
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+fn names(entries: Vec<omgui_project_files::diff::DiffEntry>) -> BTreeMap<String, DiffKind> {
+    entries.into_iter().map(|entry| (entry.name, entry.kind)).collect()
+}
+
+#[test]
+fn a_diff_session_opens_regular_files_only_and_never_a_fifo() {
+    let (_temp, base) = fixture();
+    let writer = BlockedWriter::start(&base.join("project/pipe"));
+    let session = diff_session(&base.join("project"));
+    assert_eq!(names(session.list(vec![], 10, soon()).unwrap()), BTreeMap::from([
+        ("docs".to_owned(), DiffKind::Directory),
+        ("inside.txt".to_owned(), DiffKind::File),
+        ("out.txt".to_owned(), DiffKind::Link),
+        ("pipe".to_owned(), DiffKind::Special),
+    ]));
+    let file = session.open_file(vec!["docs".into(), "f.txt".into()], soon()).unwrap().unwrap();
+    assert_eq!(read_limited(&file, 100).unwrap(), b"Project doc");
+    assert!(session.open_file(vec!["missing".into()], soon()).unwrap().is_none());
+    assert!(session.directory(vec!["docs".into()], soon()).unwrap());
+    assert!(!session.directory(vec!["absent".into()], soon()).unwrap());
+    for refused in [vec!["pipe"], vec!["out.txt"], vec!["..", "outside", "secret.txt"]] {
+        let segments = refused.iter().map(|&name| name.to_owned()).collect();
+        assert!(matches!(session.open_file(segments, soon()), Err(DiffError::Refused(_))), "{refused:?}");
+    }
+    assert!(matches!(session.directory(vec!["out.txt".into()], soon()), Err(DiffError::Refused(_))));
+    assert!(session.directory(vec![], soon()).unwrap(), "refusals leave the session usable");
+    drop(session);
+    assert!(writer.still_blocked(), "the diff helper released the FIFO's writer");
+}
+
+#[test]
+fn diff_listings_count_special_entries_against_the_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("a")).unwrap();
+    fs::write(root.join("a/file"), "").unwrap();
+    for fifo in ["a/one", "a/two"] {
+        assert!(Command::new("mkfifo").arg(root.join(fifo)).status().unwrap().success());
+    }
+    let session = diff_session(&root);
+    let listed = names(session.list(vec!["a".into()], 3, soon()).unwrap());
+    assert_eq!(listed.values().filter(|&&kind| kind == DiffKind::Special).count(), 2);
+    let error = session.list(vec!["a".into()], 2, soon()).unwrap_err();
+    assert!(matches!(&error, DiffError::Refused(message) if message.contains("traversal limit")), "{error:?}");
+    assert_eq!(session.list(vec!["missing".into()], 2, soon()).unwrap(), vec![]);
+}
+
+#[test]
+fn both_helper_modes_close_every_descriptor_they_inherit_beyond_stdio() {
+    let (_temp, base) = fixture();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "inheriting_child", "--nocapture", "--ignored"])
+        .env(INHERITING_ENV, &base)
+        .output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+    let results: BTreeMap<&str, &str> = stdout.lines()
+        .filter_map(|line| line.strip_prefix("inherited "))
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    assert_eq!(results, BTreeMap::from([
+        ("control", "kept"),
+        ("diff helper", "closed"),
+        ("search helper", "closed"),
+    ]));
+}
+
+#[test]
+#[ignore = "runs only as the inheriting child of both_helper_modes_close_every_descriptor_they_inherit_beyond_stdio"]
+fn inheriting_child() {
+    let Some(base) = std::env::var_os(INHERITING_ENV) else { return };
+    let root = Path::new(&base).join("project");
+    let [control, search, diff] = std::array::from_fn(|_| Sentinel::new());
+    lower_descriptor_limit_below_the_sentinels();
+
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    println!("inherited control={}", control.after_spawn(300));
+    sleeper.kill().unwrap();
+    sleeper.wait().unwrap();
+
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_omgui-files"))
+        .env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    println!("inherited search helper={}", search.after_spawn(5000));
+    let request = json!({"op": "search", "root": root, "query": "f.txt"});
+    helper.stdin.take().unwrap().write_all(request.to_string().as_bytes()).unwrap();
+    let output = helper.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap()["paths"], json!(["docs/f.txt"]));
+
+    let session = diff_session(&root);
+    println!("inherited diff helper={}", diff.after_spawn(5000));
+    assert_eq!(names(session.list(vec!["docs".into()], 10, soon()).unwrap()),
+        BTreeMap::from([("f.txt".to_owned(), DiffKind::File)]));
+}
+
+const SENTINEL_COPIES: usize = 100;
+const SENTINEL_LOWEST: libc::c_int = 100;
+const LOWERED_LIMIT: libc::rlim_t = 64;
+
+struct Sentinel {
+    reader: PipeReader,
+    writers: Vec<OwnedFd>,
+}
+
+impl Sentinel {
+    fn new() -> Self {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let writers = (0..SENTINEL_COPIES).map(|_| {
+            let copy = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_DUPFD, SENTINEL_LOWEST) };
+            assert!(copy >= SENTINEL_LOWEST, "{}", std::io::Error::last_os_error());
+            unsafe { OwnedFd::from_raw_fd(copy) }
+        }).collect();
+        Self { reader, writers }
+    }
+
+    fn after_spawn(self, millis: i64) -> &'static str {
+        drop(self.writers);
+        let timeout = Timespec { tv_sec: millis / 1000, tv_nsec: millis % 1000 * 1_000_000 };
+        if poll(&mut [PollFd::new(&self.reader, PollFlags::IN)], Some(&timeout)).unwrap() == 0 {
+            return "kept";
+        }
+        match (&self.reader).read(&mut [0]).unwrap() {
+            0 => "closed",
+            _ => "written",
+        }
+    }
+}
+
+fn lower_descriptor_limit_below_the_sentinels() {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+    limit.rlim_cur = LOWERED_LIMIT;
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+}
+
+#[test]
+fn a_redirected_root_is_refused_as_a_root_not_reported_as_a_helper_failure() {
+    let (_temp, base) = fixture();
+    symlink(base.join("project"), base.join("linked")).unwrap();
+    let session = diff_session(&base.join("linked"));
+    assert!(matches!(session.directory(vec![], soon()), Err(DiffError::RootRefused(_))));
+    assert!(matches!(session.list(vec![], 10, soon()), Err(DiffError::RootRefused(_))), "the refusal is kept");
 }

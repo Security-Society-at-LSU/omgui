@@ -10,13 +10,21 @@ use {
     rustix::fs::{AtFlags, CWD, OFlags, linkat},
     std::os::fd::IntoRawFd,
 };
+#[cfg(target_os = "macos")]
+use {
+    omgui_project_files::diff::{DiffError, DiffSession, REQUEST_TIMEOUT, read_limited, snapshot},
+    std::{path::Path, sync::Arc, time::{Duration, Instant}},
+};
 
 #[napi]
 pub struct DiffProjectRoot {
     #[cfg(any(target_os = "linux", windows))]
     root: Option<Root>,
+    #[cfg(target_os = "macos")]
+    session: Arc<DiffSession>,
 }
 
+#[cfg(not(target_os = "macos"))]
 #[napi]
 impl DiffProjectRoot {
     #[napi]
@@ -48,6 +56,67 @@ impl DiffProjectRoot {
         } else {
             root.file(&segments).map(IntoRawFd::into_raw_fd)
         })
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[napi(object)]
+pub struct DiffProjectEntry {
+    pub name: String,
+    pub kind: String,
+}
+
+#[cfg(target_os = "macos")]
+async fn in_session<T: Send + 'static>(
+    session: &Arc<DiffSession>,
+    work: impl FnOnce(&DiffSession) -> std::result::Result<T, DiffError> + Send + 'static,
+) -> Result<T> {
+    let session = session.clone();
+    tokio::task::spawn_blocking(move || work(&session)).await
+        .map_err(|_| Error::from_reason("Could not read the project for the diff viewer"))?
+        .map_err(|error| Error::from_reason(error.to_string()))
+}
+
+#[cfg(target_os = "macos")]
+#[napi]
+impl DiffProjectRoot {
+    #[napi]
+    pub async fn directory(&self, segments: Vec<String>) -> Result<bool> {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        in_session(&self.session, move |session| session.directory(segments, deadline)).await
+    }
+
+    #[napi]
+    pub async fn list(&self, segments: Vec<String>, limit: u32, remaining_ms: f64) -> Result<Vec<DiffProjectEntry>> {
+        if remaining_ms.is_nan() || remaining_ms <= 0.0 {
+            return Err(Error::from_reason("This project exceeds the diff viewer’s traversal limit."));
+        }
+        let deadline = Instant::now() + Duration::from_secs_f64((remaining_ms / 1000.0).min(3600.0));
+        let entries = in_session(&self.session, move |session| session.list(segments, limit as usize, deadline)).await?;
+        Ok(entries.into_iter().map(|entry| DiffProjectEntry { name: entry.name, kind: entry.kind.as_str().to_owned() }).collect())
+    }
+
+    #[napi]
+    pub async fn read(&self, segments: Vec<String>, limit: u32) -> Result<Option<napi::bindgen_prelude::Buffer>> {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let bytes = in_session(&self.session, move |session| {
+            session.open_file(segments, deadline)?.map(|file| read_limited(&file, limit as usize)).transpose()
+        }).await?;
+        Ok(bytes.map(Into::into))
+    }
+
+    #[napi]
+    pub async fn snapshot(&self, segments: Vec<String>, target: String, remaining: u32) -> Result<Option<u32>> {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        in_session(&self.session, move |session| {
+            let Some(file) = session.open_file(segments, deadline)? else { return Ok(None) };
+            snapshot(&file, Path::new(&target), u64::from(remaining)).map(|copied| Some(copied as u32))
+        }).await
+    }
+
+    #[napi]
+    pub fn close(&self) {
+        self.session.close();
     }
 }
 
@@ -85,15 +154,15 @@ impl DiffProjectRoot {
     }
 
     #[napi]
-    pub async fn snapshot(&self, segments: Vec<String>, target: String, remaining: u32) -> Result<u32> {
-        let Some(file) = self.confined(|root| root.open_relative(&segments, false))? else { return Ok(0) };
+    pub async fn snapshot(&self, segments: Vec<String>, target: String, remaining: u32) -> Result<Option<u32>> {
+        let Some(file) = self.confined(|root| root.open_relative(&segments, false))? else { return Ok(None) };
         omgui_napi::blocking(move || {
             let limit = u64::from(remaining);
             let checked_size = |size: u64| (size <= limit).then_some(size as u32)
                 .ok_or_else(|| Error::from_reason("This repository exceeds the diff snapshot copy limit."));
             checked_size(file.metadata()?.len())?;
             let mut output = std::fs::File::create_new(target)?;
-            checked_size(io::copy(&mut file.take(limit + 1), &mut output)?)
+            checked_size(io::copy(&mut file.take(limit + 1), &mut output)?).map(Some)
         }).await
     }
 }
@@ -104,9 +173,12 @@ pub fn open_diff_project_root(root: String) -> Result<DiffProjectRoot> {
         any(target_os = "linux", windows) => Root::open(root.as_ref())
             .map(|root| DiffProjectRoot { root: Some(root) })
             .map_err(|error| Error::from_reason(format!("Could not open the project without redirects: {error}"))),
+        target_os = "macos" => DiffSession::open(root.as_ref())
+            .map(|session| DiffProjectRoot { session: Arc::new(session) })
+            .map_err(|error| Error::from_reason(error.to_string())),
         _ => {
             let _ = root;
-            Err(Error::from_reason("Project diff is only supported on Linux and Windows."))
+            Err(Error::from_reason("Project diff is only supported on Linux, macOS and Windows."))
         }
     }
 }

@@ -24,6 +24,9 @@ pub type BoxWriter = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
 pub type Handler = Arc<dyn Fn(Value) -> BoxFuture<'static, Result<Value>> + Send + Sync>;
 
 pub fn find_netd() -> Option<PathBuf> {
+    if let Some(path) = omgui_exec::program::packaged_companion(platform::NETD) {
+        return path.is_file().then_some(path);
+    }
     let beside_exe = || Some(std::env::current_exe().ok()?.parent()?.join(platform::NETD));
     std::env::var("OMGUI_NETD").ok().map(PathBuf::from).filter(|p| p.is_file())
         .or_else(|| beside_exe().filter(|p| p.is_file()))
@@ -144,7 +147,7 @@ impl NetdClient {
         line.push(b'\n');
         stdin.write_all(&line).await
             .map_err(|e| err(Errc::Io, daemon_detail(&format!("writing bootstrap to daemon: {e}"))))?;
-        let abort = || match child.try_wait() {
+        let abort = || match omgui_workload::process::try_wait_leader(&mut *child) {
             Ok(None) => None,
             Ok(Some(_)) => Some(daemon_detail("daemon exited")),
             Err(e) => Some(format!("waiting on daemon: {e}")),
@@ -208,12 +211,12 @@ impl NetdClient {
         Ok(pipe::split_stream(connect_auth(self.endpoint(), || None, 2, &token, "data stream").await?))
     }
 
-    pub fn is_running(&self) -> bool { self.0.child.locked().as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) }
+    pub fn is_running(&self) -> bool { self.0.child.locked().as_mut().is_some_and(|c| matches!(omgui_workload::process::try_wait_leader(&mut **c), Ok(None))) }
 
     pub async fn shutdown(&self) {
         let Some(mut child) = self.0.child.locked().take() else { return };
         child.stdin().take();
-        if timeout(Duration::from_secs(1), child.wait()).await.is_err() {
+        if timeout(Duration::from_secs(1), omgui_workload::process::wait_leader_and_kill_job(&mut *child)).await.is_err() {
             let _ = child.start_kill();
             let _ = child.wait().await;
         }

@@ -1,5 +1,11 @@
 {
   "extends": "./tsconfig.composite.json",
+  "compilerOptions": {
+    "types": [
+      "node",
+      "vite/client"
+    ]
+  },
   "files": [
     "features/surfaces/host/surfaces.ts",
     "features/surfaces/host/wiring.ts",
@@ -7,6 +13,7 @@
     "features/surfaces/renderer/SurfacePreviews.tsx",
     "features/surfaces/renderer/SurfacesTile.tsx",
     "features/surfaces/renderer/client.ts",
+    "features/surfaces/renderer/drawPicture.ts",
     "features/surfaces/renderer/surfaceReferenceModel.ts",
     "features/surfaces/renderer/surfacesModel.ts",
     "features/surfaces/renderer/useSurfaceWorkspace.tsx",

@@ -1,14 +1,14 @@
-import {spawn, type ChildProcessWithoutNullStreams} from 'node:child_process';
-import {supportsProjectTerminals} from './platform';
+import type {ChildProcessWithoutNullStreams} from 'node:child_process';
+import {openProjectRoot, startProjectShell, supportsProjectTerminals, terminateTree} from './platform';
 import {once} from 'node:events';
-import {constants} from 'node:fs';
-import {open, type FileHandle} from 'node:fs/promises';
+import type {FileHandle} from 'node:fs/promises';
 import {isAbsolute, resolve} from 'node:path';
 import {assertTerminalCommand, terminalOutputLimit, type TerminalSnapshot} from '../shared/api';
 
 const unavailable = () => new Error('The local project directory is unavailable.');
 const notOpen = () => new Error('Terminal is not open.');
 const cancelled = (): TerminalSnapshot => ({state: 'cancelled', output: '', truncated: false});
+const unavailableDirectoryCodes: Record<string, true> = {ENOENT: true, ENOTDIR: true, ELOOP: true, EACCES: true, ENAMETOOLONG: true};
 
 type Confirm = (root: string, signal: AbortSignal) => Promise<boolean>;
 
@@ -22,33 +22,26 @@ async function confirmStart(root: string, signal: AbortSignal, confirm: Confirm)
   } finally { listening.abort(); }
 }
 
-async function openLinuxRoot(root: string): Promise<FileHandle> {
-  const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
-  let current: FileHandle | undefined;
-  try {
-    current = await open('/', flags);
-    for (const component of root.slice(1).split('/')) {
-      if (!component) continue;
-      const parent = current;
-      current = await open(`/proc/self/fd/${parent.fd}/${component}`, flags);
-      await parent.close();
-    }
-    return current;
-  } catch {
-    await current?.close();
-    throw unavailable();
-  }
+async function openRoot(root: string) {
+  try { return await openProjectRoot(root); }
+  catch { throw unavailable(); }
+}
+
+function launchFailed(error: unknown): never {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (code && Object.hasOwn(unavailableDirectoryCodes, code)) throw unavailable();
+  throw new Error('Could not start the project shell.');
 }
 
 async function checkRoot(root: string, directory: FileHandle) {
-  const current = await openLinuxRoot(root);
+  const current = await openRoot(root);
   try {
     const [pinned, named] = await Promise.all([directory.stat({bigint: true}), current.stat({bigint: true})]);
     if (pinned.dev !== named.dev || pinned.ino !== named.ino) throw unavailable();
   } finally { await current.close(); }
 }
 
-function launchShell(directory: FileHandle) {
+function shellEnvironment() {
   const env: NodeJS.ProcessEnv = {TERM: 'dumb'};
   for (const name of ['HOME', 'USER', 'LOGNAME', 'PATH', 'LANG', 'LANGUAGE', 'TMPDIR',
     'LC_ALL', 'LC_CTYPE', 'LC_NUMERIC', 'LC_TIME', 'LC_COLLATE', 'LC_MONETARY', 'LC_MESSAGES',
@@ -56,14 +49,7 @@ function launchShell(directory: FileHandle) {
     const value = process.env[name];
     if (value !== undefined) env[name] = value;
   }
-  if (directory.fd < 3) throw unavailable();
-  return spawn('/bin/sh', ['-s'], {cwd: `/proc/self/fd/${directory.fd}`, detached: true, env, stdio: 'pipe'});
-}
-
-function terminateTree(child: ChildProcessWithoutNullStreams) {
-  if (child.pid === undefined) return;
-  try { process.kill(-child.pid, 'SIGKILL'); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') child.kill('SIGKILL'); }
+  return env;
 }
 
 type Terminal = {
@@ -76,6 +62,7 @@ type Terminal = {
   output: string;
   truncated: boolean;
   exited?: string;
+  wake?: () => void;
 };
 
 function append(terminal: Terminal, text: string) {
@@ -86,6 +73,7 @@ function append(terminal: Terminal, text: string) {
     terminal.output = text.length >= terminalOutputLimit ? text.slice(-terminalOutputLimit)
       : terminal.output.slice(text.length - terminalOutputLimit) + text;
   }
+  terminal.wake?.();
 }
 
 export class ProjectTerminalHost {
@@ -107,22 +95,24 @@ export class ProjectTerminalHost {
       const root = await resolveRoot();
       if (signal.aborted) return cancelled();
       if (!isAbsolute(root) || root !== resolve(root)) throw unavailable();
-      const directory = await openLinuxRoot(root);
+      const directory = await openRoot(root);
       try {
         if (signal.aborted || !await confirmStart(root, signal, confirm) || signal.aborted) return cancelled();
         await checkRoot(root, directory);
         if (signal.aborted) return cancelled();
-        const child = launchShell(directory);
+        const child = await startProjectShell(root, directory, shellEnvironment(), signal).catch(launchFailed);
+        if (!child) throw unavailable();
         terminal.child = child;
         child.stdout.setEncoding('utf8').on('data', (chunk: string) => append(terminal, chunk));
         child.stderr.setEncoding('utf8').on('data', (chunk: string) => append(terminal, chunk));
         child.stdin.on('error', () => {});
-        child.once('exit', () => { if (!signal.aborted) terminateTree(child); });
+        if (child.exitCode !== null || child.signalCode !== null) terminateTree(child);
+        else child.once('exit', () => { if (!signal.aborted) terminateTree(child); });
         child.once('close', (code, killedBy) => {
           terminal.exited = killedBy ? `Terminal exited (${killedBy}).`
             : code ? `Terminal exited with code ${code}.` : 'Terminal exited.';
+          terminal.wake?.();
         });
-        await once(child, 'spawn').catch(() => { throw new Error('Could not start the project shell.'); });
       } finally { await directory.close(); }
       if (signal.aborted) return cancelled();
       terminal.ready = true;
@@ -135,8 +125,18 @@ export class ProjectTerminalHost {
     }
   }
 
-  read(owner: object, session: string, handle: string): TerminalSnapshot {
-    return this.drain(owner, this.require(owner, session, handle));
+  read(owner: object, session: string, handle: string): Promise<TerminalSnapshot> {
+    const terminal = this.require(owner, session, handle);
+    if (terminal.output || terminal.exited) return Promise.resolve(this.drain(owner, terminal));
+    if (terminal.wake) throw new Error('A terminal read is already pending.');
+    return new Promise(resolve => {
+      terminal.wake = () => {
+        clearTimeout(timeout);
+        terminal.wake = undefined;
+        resolve(terminal.abort.signal.aborted ? cancelled() : this.drain(owner, terminal));
+      };
+      const timeout = setTimeout(terminal.wake, 5_000);
+    });
   }
 
   async submit(owner: object, session: string, handle: string, command: string): Promise<void> {
@@ -186,6 +186,7 @@ export class ProjectTerminalHost {
     if (this.terminals.get(owner) !== terminal) return;
     this.terminals.delete(owner);
     terminal.abort.abort();
+    terminal.wake?.();
     const child = terminal.child;
     if (child) {
       if (!terminal.exited) terminateTree(child);

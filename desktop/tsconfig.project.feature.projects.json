@@ -1,5 +1,10 @@
 {
   "extends": "./tsconfig.composite.json",
+  "compilerOptions": {
+    "types": [
+      "node"
+    ]
+  },
   "files": [
     "features/projects/host/projects.ts",
     "features/projects/host/wiring.ts",

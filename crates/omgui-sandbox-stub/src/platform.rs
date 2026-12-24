@@ -46,7 +46,7 @@ pub(super) fn spawn(cmd: sys::Command) -> io::Result<Spawned<impl FnOnce() -> Wa
     let killer = Arc::new(move || { let _ = cancel.locked().start_kill(); });
     let wait = move || loop {
         let mut child = job.locked();
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = child.inner_mut().try_wait()? {
             let _ = child.start_kill();
             return Ok(status);
         }

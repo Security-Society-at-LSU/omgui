@@ -10,18 +10,18 @@ import {registerDiff, type DiffProjectFs} from '../../features/diff/host/wiring'
 import {registerTerminal, registerBrowserTerminals} from '../../features/terminal/host/wiring';
 import {workspaceBranch, projectRoot, registerProjects, type ProjectsNative} from '../../features/projects/host/wiring';
 import {allowsDetachedGesture} from '../composition/detachedGestures';
-import {createDetachedGestureGate} from '../../features/tiling/host/wiring';
+import {createDetachedGestureGate, loadLayout, saveLayout} from '../../features/tiling/host/wiring';
 import {applyAppIdentity, handoffArguments, stableLauncher, windowAppDetails} from './appIdentity';
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, protocol, screen, session, shell, Tray, utilityProcess, type IpcMainInvokeEvent } from "electron";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { constants, existsSync } from "node:fs";
-import { mkdir, open, rename, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, open, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {allowRendererRequest, createRendererContentRegistry} from './rendererRequests';
-import type {Tile, LayoutState} from '../../features/tiling/shared/api';
+import type {Tile} from '../../features/tiling/shared/api';
 import {DETACHED_DOCUMENT_URL, isDetachedDocumentResourceType} from '../../features/tiling/shared/wiring';
 import type {DeliveryOutcome, HarnessChoice, SendOutcome} from '../shared/api';
 import type {MermaidPreview} from '../../features/mermaid/shared/api';
@@ -36,7 +36,8 @@ import {parseTranscript} from '../../features/transcript/shared/api';
 import type {Request} from '../shared/request';
 import { resolveDataDir } from "./data-dir";
 import {buildStartupDiagnostic, writeStartupDiagnostic, type StartupStage} from './startup-diagnostic';
-import {bridgeExecutable, quitOnLastWindowClosed, startupBuild, titleBarOptions, usesFilesHelper, windowIconPath} from './platform';
+import {adoptsLoginShellPath, bridgeExecutable, quitOnLastWindowClosed, startupBuild, titleBarOptions, usesFilesHelper, windowIconPath} from './platform';
+import {loginShellPath} from './login-path';
 import {registerAccounts, type AccountsNative} from '../../features/accounts/host/wiring';
 import {registerSessionControls, type SessionControlsNative} from '../../features/session-controls/host/wiring';
 import {registerSessionActivity, type SessionActivityNative} from '../../features/session-activity/host/wiring';
@@ -99,56 +100,16 @@ interface NativeBinding extends ExtensionSettingsNative, UserTilesNative, WebNat
   probeSessionImage(dataDir: string, id: string, path: string): Promise<LocalImageStatus>;
   readSessionImage(dataDir: string, id: string, path: string): Promise<InspectedImage | null | undefined>;
   updatesAppHandoff(dataDir: string): Promise<string | null | undefined>;
+  usePackagedCompanions(): void;
   migrateLegacyData(dataDir: string): Promise<void>;
+  nodeIdentityProblem(dataDir: string): Promise<string | null | undefined>;
   initWorkload(): string | null;
   shutdownWorkload(): void;
   shutdown?(dataDir: string): Promise<void>;
 }
 
-async function loadLayout(path: string): Promise<LayoutState | null> {
-  try {
-    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
-    try {
-      const stat = await file.stat();
-      if (!stat.isFile() || stat.size === 0 || stat.size > MAX_LAYOUT_BYTES) return null;
-      const bytes = Buffer.allocUnsafe(stat.size + 1);
-      let length = 0;
-      while (length < bytes.length) {
-        const { bytesRead } = await file.read(bytes, length, bytes.length - length);
-        if (!bytesRead) break;
-        length += bytesRead;
-      }
-      return length === bytes.length ? null : parseStoredLayout(bytes.subarray(0, length));
-    } finally {
-      await file.close();
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      console.warn("Unable to read the Electron layout:", error);
-    }
-    return null;
-  }
-}
-
-async function saveLayout(dataDir: string, path: string, layout: LayoutState): Promise<void> {
-  await mkdir(dataDir, { recursive: true, mode: 0o700 });
-  const temp = `${path}.${randomUUID()}.tmp`;
-  const file = await open(temp, "wx", 0o600);
-  try {
-    try {
-      await file.writeFile(JSON.stringify(layout));
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    await rename(temp, path);
-  } catch (error) {
-    await rm(temp, { force: true });
-    throw error;
-  }
-}
-
 const STARTUP_DIAGNOSTIC_TIMEOUT_MS = 1500;
+const COMPANION_OVERRIDES = ['OMGUI_LSP_BRIDGE', 'OMGUI_FILES_HELPER', 'OMGUI_NETD', 'OMGUI_SANDBOX_STUB'] as const;
 let startupStage: StartupStage = 'app-ready';
 let startupDataDir: string | undefined;
 let startupFailureHandled = false;
@@ -192,6 +153,7 @@ async function start(): Promise<void> {
     app.quit();
     return;
   }
+  const loginPath = adoptsLoginShellPath ? loginShellPath() : undefined;
   Menu.setApplicationMenu(null);
   const rendererDir = join(__dirname, "renderer");
   const entryURL = pathToFileURL(join(rendererDir, "index.html"));
@@ -249,12 +211,18 @@ async function start(): Promise<void> {
   let trayHintShown = false;
   let saved = Promise.resolve();
   startupStage = 'native-bindings';
+  const path = await loginPath;
+  if (path) process.env.PATH = path;
   const requireNative = createRequire(__filename);
-  const bridgePath = join(__dirname, '..', 'native', bridgeExecutable);
-  if (!process.env.OMGUI_LSP_BRIDGE && existsSync(bridgePath)) process.env.OMGUI_LSP_BRIDGE = bridgePath;
-  const filesHelperPath = join(__dirname, '..', 'native', 'omgui-files');
-  if (usesFilesHelper && !process.env.OMGUI_FILES_HELPER && existsSync(filesHelperPath)) {
-    process.env.OMGUI_FILES_HELPER = filesHelperPath;
+  if (app.isPackaged) {
+    for (const name of COMPANION_OVERRIDES) delete process.env[name];
+  } else {
+    const bridgePath = join(__dirname, '..', 'native', bridgeExecutable);
+    if (!process.env.OMGUI_LSP_BRIDGE && existsSync(bridgePath)) process.env.OMGUI_LSP_BRIDGE = bridgePath;
+    const filesHelperPath = join(__dirname, '..', 'native', 'omgui-files');
+    if (usesFilesHelper && !process.env.OMGUI_FILES_HELPER && existsSync(filesHelperPath)) {
+      process.env.OMGUI_FILES_HELPER = filesHelperPath;
+    }
   }
   const native = requireNative(join(__dirname, "..", "native", "omgui_app.node")) as NativeBinding;
   for (const method of [
@@ -269,9 +237,10 @@ async function start(): Promise<void> {
     "profilesSnapshot", "profilesSwitch", "profilesCreate", "profilesRename", "profilesDelete", "profilesSaveLayout",
     "profilesExport", "profilesImport", "profilesActiveFolder", "profilesSaveButton", "profilesDeleteButton", "profilesSaveBar",
     "profilesPrepareButton", "profilesRunButtonShell", "profilesFinishButton",
+    "nodeIdentityProblem",
     "interrupt", "answer",
     "pendingDecisionNotices",
-    "probeSessionImage", "readSessionImage", "updatesAppHandoff", "migrateLegacyData", "initWorkload", "shutdownWorkload",
+    "probeSessionImage", "readSessionImage", "updatesAppHandoff", "usePackagedCompanions", "migrateLegacyData", "initWorkload", "shutdownWorkload",
     "extensionList", "extensionSetEnabled", "extensionGrant", "extensionFrameAction", "extensionFrameSource",
     ...SURFACES_NATIVE_EXPORTS,
     ...PEERS_NATIVE_EXPORTS, ...REMOTE_SHELL_NATIVE_EXPORTS,
@@ -279,6 +248,7 @@ async function start(): Promise<void> {
   ] as const) {
     if (typeof native[method] !== "function") throw new Error(`Native binding does not export ${method}`);
   }
+  if (app.isPackaged) native.usePackagedCompanions();
   await native.migrateLegacyData(dataDir);
   function relaunch(executable: string) {
     app.relaunch({execPath: executable, args: handoffArguments(process.argv.slice(1), launcher)});
@@ -296,6 +266,21 @@ async function start(): Promise<void> {
     }
   }
   startupStage = 'host-setup';
+  for (let problem = await native.nodeIdentityProblem(dataDir); problem; problem = await native.nodeIdentityProblem(dataDir)) {
+    const {response} = await dialog.showMessageBox({
+      type: 'warning',
+      message: 'Oh My GUI needs its identity key',
+      detail: `${problem}\n\nOh My GUI won't replace it with a new identity: your paired devices, grants and sessions belong to this one.`,
+      buttons: ['Quit', 'Try Again'],
+      defaultId: 1,
+      cancelId: 0,
+      noLink: true,
+    });
+    if (response === 0) {
+      app.quit();
+      return;
+    }
+  }
   const workloadWarning = native.initWorkload();
   if (workloadWarning) console.warn(workloadWarning);
 
@@ -626,6 +611,7 @@ async function start(): Promise<void> {
     chooseFile: window => chooseSurfaceFile(window, dialog, () => quitState !== 'running',
       senderFrame => requireMainWindow({sender: window.webContents, senderFrame})),
     openExternal: url => shell.openExternal(url),
+    openPath: path => shell.openPath(path),
   });
   const clientHandle: ClientHandle = (request, run) => {
     actions.register(request, run);
@@ -794,12 +780,17 @@ async function start(): Promise<void> {
     return write;
   });
   handle(requests.quitApp, async () => app.quit());
-  handle(requests.loadLayout, async () => {
-    await saved;
-    return loadLayout(layoutPath);
+  let layoutHeld = false;
+  handle(requests.loadLayout, () => {
+    const load = saved.then(() => loadLayout({dataDir, path: layoutPath, maxBytes: MAX_LAYOUT_BYTES, parse: parseStoredLayout}));
+    saved = load.then(loaded => { if (loaded.recovery && !loaded.recovery.backup) layoutHeld = true; }, () => {});
+    return load;
   });
   handle(requests.saveLayout, (_window, layout) => {
-    const write = saved.then(() => saveLayout(dataDir, layoutPath, layout));
+    const write = saved.then(() => {
+      if (layoutHeld) throw new Error("The saved layout could not be backed up, so it is kept unchanged.");
+      return saveLayout(dataDir, layoutPath, layout);
+    });
     saved = write.catch(() => {});
     return write;
   });

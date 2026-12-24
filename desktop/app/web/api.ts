@@ -9,12 +9,9 @@ export interface ProjectChoice {
 export const projectChoice = createStore<ProjectChoice | null>(null);
 
 const LAYOUT_KEY = 'omgui:web:layout';
-interface WebChannels {
+interface WebActions<NotesCloseAnswer> {
   requests: Record<'listNoteProjects' | 'copyFullOutput' | 'loadLayout' | 'saveLayout' | 'answerNotesClose' | 'startSession', {channel: string}>;
   bridgeRequests: {authorizeTileWindow: {channel: string}};
-}
-
-interface WebActions<NotesCloseAnswer> extends WebChannels {
   allowsDetachedGesture(tile: string, action: string): boolean;
   answerNotesClose(id: number, answer: NotesCloseAnswer): void;
 }
@@ -52,7 +49,7 @@ export function webActions<NotesCloseAnswer>({rpc}: WebClient, {requests, bridge
     switch (channel) {
       case requests.loadLayout.channel: {
         const saved = localStorage.getItem(LAYOUT_KEY);
-        return saved === null ? null : JSON.parse(saved);
+        return {layout: saved === null ? null : JSON.parse(saved), recovery: null};
       }
       case requests.saveLayout.channel:
         localStorage.setItem(LAYOUT_KEY, JSON.stringify(args[0]));

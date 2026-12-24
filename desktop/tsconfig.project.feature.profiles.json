@@ -1,5 +1,11 @@
 {
   "extends": "./tsconfig.composite.json",
+  "compilerOptions": {
+    "types": [
+      "node",
+      "vite/client"
+    ]
+  },
   "files": [
     "features/profiles/host/profiles.ts",
     "features/profiles/host/wiring.ts",

@@ -2,9 +2,9 @@ use std::fs::File;
 use std::io::{self, ErrorKind::{CrossesDevices, InvalidData, InvalidInput, PermissionDenied, Unsupported}};
 use std::{os::fd::OwnedFd, path::Path};
 
-use rustix::fs::{AtFlags, Dev, FileType, Mode, OFlags, fstat, fstatfs, getpath, open, openat, statat};
+use rustix::fs::{AtFlags, Dev, Dir, FileType, Mode, OFlags, fstat, fstatfs, getpath, open, openat, statat};
 
-use super::{require, unix::relative_path};
+use super::{diff::DiffKind, require, unix::relative_path};
 use crate::valid_path;
 
 const NO_LINKS: OFlags = OFlags::NOFOLLOW_ANY.union(OFlags::CLOEXEC);
@@ -66,6 +66,44 @@ impl Root {
         require((opened.st_dev, opened.st_ino) == (expected.st_dev, expected.st_ino), InvalidData)?;
         self.check_inside(&parent, parents.len())?;
         Ok(File::from(file))
+    }
+
+    pub(crate) fn diff_entries(&self, segments: &[String], limit: usize) -> io::Result<Vec<(String, DiffKind)>> {
+        let mut dir = Dir::new(self.directory(segments)?)?;
+        let mut entries = Vec::new();
+        let mut visited = 0;
+        while let Some(entry) = dir.read() {
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            visited += 1;
+            if visited > limit {
+                return Err(io::Error::other("This project exceeds the diff viewer’s traversal limit."));
+            }
+            let text = name.to_str().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "A file name is not valid UTF-8."))?;
+            let file_type = match entry.file_type() {
+                FileType::Unknown => match statat(dir.fd()?, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+                    Err(rustix::io::Errno::NOENT) => FileType::Unknown,
+                    Err(error) => return Err(error.into()),
+                },
+                file_type => file_type,
+            };
+            let kind = match file_type {
+                FileType::Directory => DiffKind::Directory,
+                FileType::RegularFile => DiffKind::File,
+                FileType::Symlink => DiffKind::Link,
+                _ => DiffKind::Special,
+            };
+            entries.push((text.to_owned(), kind));
+        }
+        Ok(entries)
+    }
+
+    pub(crate) fn diff_directory(&self, segments: &[String]) -> io::Result<()> {
+        self.directory(segments).map(drop)
     }
 }
 

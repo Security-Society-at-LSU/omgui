@@ -1,4 +1,4 @@
-import {copyFile, mkdir} from 'node:fs/promises';
+import {copyFile, mkdir, rm, writeFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {build} from 'esbuild';
 
@@ -25,6 +25,12 @@ const resizeObserver = {
     });
   },
 };
+const mathModule = {
+  name: 'temml-module',
+  setup(build) {
+    build.onResolve({filter: /^temml$/}, () => ({path: './temml.js', external: true}));
+  },
+};
 const browser = {
   ...common,
   platform: 'browser',
@@ -35,7 +41,29 @@ const browser = {
   minify: true,
 };
 
+const web = new URL('dist/web/', desktop);
+const renderer = new URL('dist/renderer/', desktop);
+await rm(web, {recursive: true, force: true});
+await mkdir(web, {recursive: true});
+await mkdir(renderer, {recursive: true});
+const launch = (folder, entry) => writeFile(new URL('index.js', folder),
+  `import {${entry}} from './workspace.js'; ${entry}();\n`);
 await Promise.all([
+  build({
+    ...browser,
+    format: 'esm',
+    plugins: [resizeObserver, mathModule],
+    define: {...common.define, 'process.platform': '"win32"'},
+    stdin: {
+      resolveDir: common.absWorkingDir,
+      contents: `export const desktop = () => import('./app/renderer/bootstrap.tsx');
+                 export const web = () => import('./app/web/main.tsx');`,
+    },
+    outfile: 'dist/renderer/workspace.js',
+  }),
+  launch(renderer, 'desktop'),
+  launch(web, 'web'),
+  build({...browser, entryPoints: ['app/web/web.css'], outfile: 'dist/web/index.css'}),
   build({
     ...common,
     entryPoints: {main: 'app/host/main.ts', preload: 'app/host/preload.ts'},
@@ -47,15 +75,11 @@ await Promise.all([
   }),
   build({...browser, banner: {js: '"use strict";'}, entryPoints: ['features/user-tiles/worker/tile-host.worker.ts'],
     outfile: 'dist/renderer/tile-host.worker.js'}),
-  build({...browser, plugins: [resizeObserver], entryPoints: {index: 'app/renderer/bootstrap.tsx', ...workers}, outdir: 'dist/renderer'}),
-  build({
-    ...browser,
-    define: {...common.define, 'process.platform': '"win32"'},
-    entryPoints: {index: 'app/web/main.tsx', ...workers},
-    outdir: 'dist/web',
-  }),
+  build({...browser, format: 'esm', entryPoints: [fileURLToPath(import.meta.resolve('temml'))],
+    outfile: 'dist/renderer/temml.js'}),
+  build({...browser, entryPoints: workers, outdir: 'dist/renderer'}),
 ]);
-await copyFile(new URL('dist/renderer/tile-host.worker.js', desktop), new URL('dist/web/tile-host.worker.js', desktop));
+await rm(new URL('index.css', renderer), {force: true});
 
 const licenses = [
   [import.meta.resolve('@fontsource/jetbrains-mono/LICENSE'), 'JetBrains-Mono-LICENSE.txt'],
@@ -63,9 +87,7 @@ const licenses = [
   ['features/session-controls/renderer/LICENSE-LobeHub', 'LobeHub-LICENSE.txt'],
   ['node_modules/temml/LICENSE', 'Temml-LICENSE.txt'],
 ];
-for (const out of ['dist/renderer', 'dist/web']) {
-  for (const [from, to] of licenses) await copyFile(new URL(from, desktop), new URL(`${out}/assets/${to}`, desktop));
-}
+for (const [from, to] of licenses) await copyFile(new URL(from, desktop), new URL(`dist/renderer/assets/${to}`, desktop));
 await copyFile(new URL('app/renderer/index.html', desktop), new URL('dist/renderer/index.html', desktop));
 await copyFile(new URL('app/web/index.html', desktop), new URL('dist/web/index.html', desktop));
 await copyFile(new URL('app/web/manifest.webmanifest', desktop), new URL('dist/web/manifest.webmanifest', desktop));

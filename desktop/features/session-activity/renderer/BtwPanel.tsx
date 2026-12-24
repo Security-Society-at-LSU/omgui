@@ -1,22 +1,19 @@
 import {client} from './client';
 import {useRef, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
-import {Markdown} from '@astryxdesign/core/Markdown';
-import {Spinner} from '@astryxdesign/core/Spinner';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
-import type {BtwRecord, BtwSnapshot} from '../shared/api';
+import {
+  Button, HStack, Heading, Icon, Markdown, Spinner, StackItem, Text, TextInput, VStack,
+} from '@astryxdesign/core';
+import type {BtwRecord, BtwSnapshot, BtwTurn} from '../shared/api';
 import {
   btwUnavailableMessage,
   canAskBtw,
   isBtwBusy,
   isBtwRecordRunning,
   upsertBtwRecord,
+  usePanelActions,
+  useActivitySessions,
   useSessionSnapshot,
 } from './sessionActivityModel';
-import {errorMessage} from '../../../app/shared/errorMessage';
 import './sessionActivity.css';
 
 const loadBtw = (id: string) => client().sessionBtw(id);
@@ -35,58 +32,63 @@ export function SideQuestionsPanel(props: SideQuestionsProps) {
   return <SideQuestionsContent key={props.sessionId ?? ''} {...props} />;
 }
 
+function BtwResponse({turn}: {turn: BtwTurn}) {
+  return (
+    <>
+      {turn.answer ? (
+        <section className="btw-answer">
+          <Markdown headingLevelStart={4}>{turn.answer}</Markdown>
+        </section>
+      ) : turn.status === 'running' ? (
+        <Spinner label="Thinking…" />
+      ) : null}
+      {turn.status === 'cancelled' && !turn.error && <Text type="supporting">Cancelled</Text>}
+      {turn.error && <Text type="supporting" role="alert" className="activity-error">
+        {turn.error}
+      </Text>}
+    </>
+  );
+}
+
 function SideQuestionsContent({sessionId, shown, onFindSession}: SideQuestionsProps) {
-  const {current, refresh, updateSnapshot} =
-    useSessionSnapshot(sessionId, shown, loadBtw, 'selected', pollBtw);
-  const [question, setQuestion] = useState('');
-  const [followUps, setFollowUps] = useState<Readonly<Record<string, string>>>({});
-  const [askingTarget, setAskingTarget] = useState<string>();
-  const [cancellingId, setCancellingId] = useState<string>();
-  const [actionError, setActionError] = useState<string>();
+  const {questions} = useActivitySessions();
+  const {current: {snapshot, error}, refresh, updateSnapshot} =
+    useSessionSnapshot(questions, sessionId, shown, loadBtw, 'selected', pollBtw);
+  const [drafts, setDrafts] = useState(() => new Map<string | null, string>());
+  const {pending, error: actionError, run} = usePanelActions<{ask: string | null; cancel: string}>();
   const asking = useRef(false);
 
-  const askQuestion = async (prompt: string, recordId: string | null) => {
-    if (!sessionId || asking.current || isBtwBusy(current.snapshot) || !canAskBtw(current.snapshot, prompt)) return;
-    asking.current = true;
-    const targetKey = recordId ?? '__root__';
-    setActionError(undefined);
-    setAskingTarget(targetKey);
-    try {
-      const record = await client().sessionBtwAsk(sessionId, prompt.trim(), recordId);
-      if (recordId === null) {
-        setQuestion('');
-      } else {
-        setFollowUps(prev => {
-          const next = {...prev};
-          delete next[recordId];
-          return next;
-        });
-      }
-      updateSnapshot(snapshot => {
-        const records = upsertBtwRecord(snapshot.records, record);
-        return {...snapshot, records, running: records.some(isBtwRecordRunning)};
-      });
-    } catch (cause) {
-      setActionError(errorMessage(cause));
-    } finally {
-      asking.current = false;
-      setAskingTarget(undefined);
-    }
-  };
+  function setDraft(id: string | null, value: string) {
+    setDrafts(prev => {
+      const next = new Map(prev);
+      if (value) next.set(id, value);
+      else next.delete(id);
+      return next;
+    });
+  }
 
-  const cancelRecord = async (record: BtwRecord) => {
+  async function askQuestion(prompt: string, recordId: string | null) {
+    if (!sessionId || asking.current || isBtwBusy(snapshot) || !canAskBtw(snapshot, prompt)) return;
+    asking.current = true;
+    await run('ask', recordId, async () => {
+      const record = await client().sessionBtwAsk(sessionId, prompt.trim(), recordId);
+      setDraft(recordId, '');
+      updateSnapshot(previous => {
+        const records = upsertBtwRecord(previous.records, record);
+        return {...previous, records, running: records.some(isBtwRecordRunning)};
+      });
+    }).finally(() => {
+      asking.current = false;
+    });
+  }
+
+  function cancelRecord(record: BtwRecord) {
     if (!sessionId) return;
-    setActionError(undefined);
-    setCancellingId(record.id);
-    try {
+    return run('cancel', record.id, async () => {
       await client().sessionBtwCancel(sessionId, record.id);
       refresh();
-    } catch (cause) {
-      setActionError(errorMessage(cause));
-    } finally {
-      setCancellingId(undefined);
-    }
-  };
+    });
+  }
 
   if (!sessionId) {
     return (
@@ -102,11 +104,34 @@ function SideQuestionsContent({sessionId, shown, onFindSession}: SideQuestionsPr
     );
   }
 
-  const snapshot = current.snapshot;
-  const ready = Boolean(snapshot?.available && snapshot?.bound);
-  const busy = askingTarget !== undefined || isBtwBusy(snapshot);
-  const unavailableNote = btwUnavailableMessage(snapshot);
+  const ready = snapshot?.available && snapshot.bound;
+  const busy = pending.ask !== undefined || isBtwBusy(snapshot);
   const records = snapshot?.records ?? [];
+
+  function renderComposer(record?: BtwRecord) {
+    const id = record?.id ?? null;
+    const prompt = drafts.get(id) ?? '';
+    const sending = pending.ask === id;
+    const submit = () => void askQuestion(prompt, id);
+    return (
+      <HStack gap={2} vAlign="center" className="btw-compose">
+        <StackItem size="fill">
+          <TextInput
+            label={record ? `Follow-up for ${record.question}` : 'Ask a side question'}
+            isLabelHidden
+            placeholder={record ? 'Ask a follow-up…' : 'Ask a side question…'}
+            width="100%"
+            value={prompt}
+            isDisabled={sending}
+            onChange={value => setDraft(id, value)}
+            onEnter={submit}
+          />
+        </StackItem>
+        <Button size="sm" variant={record ? 'secondary' : 'primary'} label={sending ? 'Asking…' : 'Ask'}
+          isDisabled={busy || !canAskBtw(snapshot, prompt)} onClick={submit} />
+      </HStack>
+    );
+  }
 
   return (
     <section className="activity-tile btw-panel" aria-label="Side questions">
@@ -114,43 +139,12 @@ function SideQuestionsContent({sessionId, shown, onFindSession}: SideQuestionsPr
         <Heading level={2}>Side questions</Heading>
         <Button size="sm" variant="ghost" label="Refresh" onClick={refresh} />
       </HStack>
-
-      {(current.error || actionError) && (
-        <Text type="supporting" role="alert" className="activity-error">
-          {actionError ?? current.error}
-        </Text>
+      {(error || actionError) && (
+        <Text type="supporting" role="alert" className="activity-error">{actionError ?? error}</Text>
       )}
-
-      {!snapshot && !current.error ? (
-        <Spinner label="Loading side questions…" />
-      ) : snapshot && !ready ? (
-        <Text color="secondary" role="status">
-          {unavailableNote}
-        </Text>
-      ) : ready ? (
-        <HStack gap={2} vAlign="center" className="btw-compose">
-          <StackItem size="fill">
-            <TextInput
-              label="Ask a side question"
-              isLabelHidden
-              placeholder="Ask a side question…"
-              width="100%"
-              value={question}
-              isDisabled={askingTarget === '__root__'}
-              onChange={setQuestion}
-              onEnter={() => void askQuestion(question, null)}
-            />
-          </StackItem>
-          <Button
-            size="sm"
-            variant="primary"
-            label={askingTarget === '__root__' ? 'Asking…' : 'Ask'}
-            isDisabled={busy || !canAskBtw(snapshot, question)}
-            onClick={() => void askQuestion(question, null)}
-          />
-        </HStack>
-      ) : null}
-
+      {!snapshot && !error && <Spinner label="Loading side questions…" />}
+      {snapshot && !ready && <Text color="secondary" role="status">{btwUnavailableMessage(snapshot)}</Text>}
+      {ready && renderComposer()}
       {ready && records.length === 0 && (
         <Text color="secondary">Side questions won’t interrupt the main conversation.</Text>
       )}
@@ -158,98 +152,32 @@ function SideQuestionsContent({sessionId, shown, onFindSession}: SideQuestionsPr
       {records.length > 0 && (
         <VStack gap={2} className="activity-list btw-history">
           {records.map(record => {
-            const recordRunning = isBtwRecordRunning(record);
-            const followUpDraft = followUps[record.id] ?? '';
-            const sendingFollowUp = askingTarget === record.id;
-
+            const running = isBtwRecordRunning(record);
+            const cancelling = pending.cancel === record.id;
             return (
-              <article key={record.id} className="btw-thread">
+              <VStack as="article" key={record.id} className="btw-thread" gap={2} paddingBlock={2}>
                 <HStack gap={2} vAlign="center" hAlign="between">
                   <StackItem size="fill">
                     <Text className="btw-question">{record.question}</Text>
                   </StackItem>
-                  {recordRunning && (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      label={cancellingId === record.id ? 'Cancelling…' : 'Cancel'}
-                      isDisabled={cancellingId === record.id}
-                      onClick={() => void cancelRecord(record)}
-                    />
+                  {running && (
+                    <Button size="sm" label={cancelling ? 'Cancelling…' : 'Cancel'}
+                      isDisabled={cancelling} onClick={() => void cancelRecord(record)} />
                   )}
                 </HStack>
-
-                {record.answer ? (
-                  <section className="btw-answer">
-                    <Markdown headingLevelStart={4}>{record.answer}</Markdown>
-                  </section>
-                ) : record.status === 'running' ? (
-                  <Spinner label="Thinking…" />
-                ) : null}
-
-                {record.status === 'cancelled' && !record.error && (
-                  <Text type="supporting" color="secondary">
-                    Cancelled
-                  </Text>
-                )}
-
-                {record.error && (
-                  <Text type="supporting" role="alert" className="activity-error">
-                    {record.error}
-                  </Text>
-                )}
-
+                <BtwResponse turn={record} />
                 {record.followUps.length > 0 && (
-                  <VStack gap={2} className="btw-followups">
+                  <VStack gap={2} paddingInlineStart={3} className="btw-followups">
                     {record.followUps.map((turn, index) => (
                       <VStack key={`${record.id}:turn:${index}`} gap={1}>
                         <Text className="btw-question">{turn.question}</Text>
-                        {turn.answer ? (
-                          <section className="btw-answer">
-                            <Markdown headingLevelStart={4}>{turn.answer}</Markdown>
-                          </section>
-                        ) : turn.status === 'running' ? (
-                          <Spinner label="Thinking…" />
-                        ) : null}
-                        {turn.status === 'cancelled' && !turn.error && (
-                          <Text type="supporting" color="secondary">
-                            Cancelled
-                          </Text>
-                        )}
-                        {turn.error && (
-                          <Text type="supporting" role="alert" className="activity-error">
-                            {turn.error}
-                          </Text>
-                        )}
+                        <BtwResponse turn={turn} />
                       </VStack>
                     ))}
                   </VStack>
                 )}
-
-                {ready && !recordRunning && (
-                  <HStack gap={2} vAlign="center" className="btw-compose">
-                    <StackItem size="fill">
-                      <TextInput
-                        label={`Follow-up for ${record.question}`}
-                        isLabelHidden
-                        placeholder="Ask a follow-up…"
-                        width="100%"
-                        value={followUpDraft}
-                        isDisabled={sendingFollowUp}
-                        onChange={value => setFollowUps(prev => ({...prev, [record.id]: value}))}
-                        onEnter={() => void askQuestion(followUpDraft, record.id)}
-                      />
-                    </StackItem>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      label={sendingFollowUp ? 'Asking…' : 'Ask'}
-                      isDisabled={busy || !canAskBtw(snapshot, followUpDraft)}
-                      onClick={() => void askQuestion(followUpDraft, record.id)}
-                    />
-                  </HStack>
-                )}
-              </article>
+                {ready && !running && renderComposer(record)}
+              </VStack>
             );
           })}
         </VStack>

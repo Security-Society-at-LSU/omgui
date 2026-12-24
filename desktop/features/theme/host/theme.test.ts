@@ -13,6 +13,7 @@ function snapshotWithSizes(values: Record<string, string>, sources: Record<strin
     revision: '1',
     active: 'custom',
     profileName: 'Default',
+    target: {profileSlug: 'default', revision: '0123456789abcdef', systemDark: false},
     variant: 'dark',
     choices: [],
     values: {'color.ground': '#111111', 'color.side': '#111111', 'color.text': '#eeeeee', ...values},

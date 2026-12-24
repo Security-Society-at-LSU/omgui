@@ -5,6 +5,33 @@ const TAB_LABEL_CHARS = 18;
 const LINE_PX = 40;
 export const ZOOM = {min: 0.25, max: 4, step: 1.25} as const;
 
+export interface SurfaceWorkbench<T extends string> {
+  readonly visible: ReadonlySet<T>;
+  instanceFor(kind: 'surfaces' | 'chat'): T;
+  revealTile(tile: T, beside: T): boolean;
+}
+
+export class SurfaceSelections {
+  private visible = new Map<string, string>();
+
+  update(instance: string, uri: string | null) {
+    if (uri) this.visible.set(instance, uri);
+    else this.visible.delete(instance);
+    return new Set(this.visible.values());
+  }
+
+  reveal<T extends string>(bench: SurfaceWorkbench<T> | null, session: string, uri: string) {
+    const target = bench && ([...bench.visible].find(instance => this.visible.get(instance) === uri)
+      ?? bench.instanceFor('surfaces'));
+    const overlay = !bench || !target || !bench.revealTile(target, bench.instanceFor('chat'));
+    const request = {uri};
+    return {
+      session, uri, overlay,
+      forTile: (instance: string, shown: boolean) => !overlay && shown && instance === target ? request : undefined,
+    };
+  }
+}
+
 export function activeSurface(open: readonly SurfaceEntry[], choice: string | null): SurfaceEntry | null {
   if (choice === LAUNCHER) return null;
   return open.find(entry => entry.uri === choice) ?? open[0] ?? null;
@@ -25,7 +52,7 @@ export function kindLabel(server: string, mode: SurfaceMode): string {
 export function browserNote(snapshot: SurfacesSnapshot): {text: string; warning: boolean} {
   const {browser} = snapshot;
   if (!browser) {
-    return {text: 'No Chrome or Chromium installed. Install one, or run `npx playwright install chromium`.', warning: true};
+    return {text: 'Pages open in this tile only with a Chromium-based browser such as Chrome or Edge, and none was found. Install one, or run `npx playwright install chromium`.', warning: true};
   }
   const kind = snapshot.capture === 'virtualDisplay' ? 'Headed' : 'Headless';
   const sandbox = browser.sandbox ? '' : ', without Chrome’s sandbox (this kernel restricts user namespaces)';
@@ -45,16 +72,9 @@ export function captureNote(snapshot: SurfacesSnapshot): {text: string; warning:
   return null;
 }
 
-interface Size {
-  width: number;
-  height: number;
-}
-
-interface Placement {
-  scale: number;
-  x: number;
-  y: number;
-}
+type Size = Pick<SurfaceEntry, 'width' | 'height'>;
+type Point = {x: number; y: number};
+type Placement = Point & {scale: number};
 
 export function placement(box: Size, size: Size): Placement | null {
   if (box.width <= 0 || box.height <= 0 || size.width <= 0 || size.height <= 0) return null;
@@ -62,8 +82,7 @@ export function placement(box: Size, size: Size): Placement | null {
   return {scale, x: (box.width - size.width * scale) / 2, y: (box.height - size.height * scale) / 2};
 }
 
-export function toSurface(point: {x: number; y: number}, place: Placement, size: Size, clamp: boolean):
-  {x: number; y: number} | null {
+export function toSurface(point: Point, place: Placement, size: Size, clamp: boolean): Point | null {
   const x = (point.x - place.x) / place.scale;
   const y = (point.y - place.y) / place.scale;
   if (x >= 0 && y >= 0 && x < size.width && y < size.height) return {x, y};
@@ -132,10 +151,9 @@ export class InputQueue {
     }
     if ('x' in input) this.point = input;
     if ('modifiers' in input) this.modifiers = input.modifiers;
-    const last = this.pending.at(-1);
-    if (input.kind === 'mouseMove' && last?.kind === 'mouseMove') this.pending[this.pending.length - 1] = input;
-    else if (input.kind === 'resize' && last?.kind === 'resize') this.pending[this.pending.length - 1] = input;
-    else this.pending.push(input);
+    if ((input.kind === 'mouseMove' || input.kind === 'resize') && this.pending.at(-1)?.kind === input.kind) {
+      this.pending[this.pending.length - 1] = input;
+    } else this.pending.push(input);
     if (!this.sending) void this.drain();
     return true;
   }
@@ -152,8 +170,8 @@ export class InputQueue {
       if (this.closed && !this.started.has(id)) continue;
       const modifiers = this.modifiers;
       this.pending.push(press.kind === 'key'
-        ? {kind: 'key', key: press.key, code: press.code, pressed: false, modifiers}
-        : {kind: 'mouseButton', x: this.point.x, y: this.point.y, button: press.button, pressed: false, modifiers});
+        ? {...press, pressed: false, modifiers}
+        : {...press, x: this.point.x, y: this.point.y, pressed: false, modifiers});
     }
     if (!this.sending && this.pending.length) void this.drain();
   }
@@ -187,31 +205,33 @@ export class InputQueue {
   }
 }
 
-export async function followSurfaces(
-  read: (revision: string | null) => Promise<SurfacesSnapshot | null>,
-  show: (snapshot: SurfacesSnapshot) => void,
-  clear: () => void,
+export function followSurfaces<T, Cursor extends string | number>(
+  read: (cursor: Cursor | null) => Promise<T | null>,
+  show: (next: T | null, signal: AbortSignal) => Cursor | undefined | Promise<Cursor | undefined>,
   fail: (error: unknown) => void,
-  retry: () => Promise<void>,
-  running: () => boolean,
-): Promise<void> {
-  let revision: string | null = null;
-  while (running()) {
+) {
+  const controller = new AbortController();
+  const {signal} = controller;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  async function follow() {
+    let cursor: Cursor | null = null;
     try {
-      const next = await read(revision);
-      if (!running()) return;
-      if (next) {
-        revision = next.revision;
-        show(next);
+      while (!signal.aborted) {
+        const next = await read(cursor);
+        if (signal.aborted) return;
+        cursor = await show(next, signal) ?? cursor;
       }
-      clear();
     } catch (error) {
-      if (!running()) return;
+      if (signal.aborted) return;
       fail(error);
-      revision = null;
-      await retry();
+      retry = setTimeout(follow, 2_000);
     }
   }
+  void follow();
+  return () => {
+    controller.abort();
+    clearTimeout(retry);
+  };
 }
 
 export function nextZoom(zoom: number, larger: boolean): number {

@@ -15,7 +15,9 @@ async function workspace(t) {
 }
 
 const read = async (dir, dark = true, revision) => JSON.parse(await themeRead(dir, dark, revision));
-const edit = (dir, action) => themeEdit(dir, JSON.stringify(action));
+async function edit(dir, command, target) {
+  return themeEdit(dir, JSON.stringify({command, target: target ?? (await read(dir)).target}));
+}
 
 function pixel(red) {
   const chunk = (kind, data) => {
@@ -86,7 +88,7 @@ border_width = 3
   assert.equal(await read(dir, true, state.revision), null);
 
   await Promise.all([
-    edit(dir, {kind: 'override', key: 'color.accent', value: '#ff0028'}),
+    edit(dir, {kind: 'override', key: 'color.accent', value: '#ff0028'}, state.target),
     saveUserTile(dir, JSON.stringify({
       id: 'status', title: 'Status', sessionRead: false,
       source: 'fn init(params, saved) { 0 }\nfn view(state, ctx) { ui.text("Status") }\nfn update(state, event, ctx) { state }',
@@ -137,6 +139,40 @@ border_width = 3
   assert.equal(state.variant, 'dark', 'choosing System clears a legacy fixed preference');
   assert.equal((await read(dir, false, state.revision)).variant, 'light');
   assert.doesNotMatch(await readFile(config, 'utf8'), /color_scheme/);
+});
+
+test('theme edits reject a switched profile and a changed parent before creating files', async t => {
+  const dir = await workspace(t);
+  const config = join(dir, 'config.toml');
+  const themes = join(dir, 'themes');
+  await mkdir(themes);
+  for (const slug of ['one', 'two']) {
+    await writeFile(join(themes, `${slug}.toml`), 'base = "dark"\n');
+    await mkdir(join(dir, 'profiles', slug), {recursive: true});
+    await writeFile(join(dir, 'profiles', slug, 'profile.toml'), 'name = "Same name"\ntheme = "one"\n');
+  }
+  await writeFile(config, 'version = 1\nprofile = "one"\n');
+  const {target} = await read(dir);
+  const save = {kind: 'save', id: 'child', name: 'Child', includeSizing: true, extend: true};
+  await assert.rejects(themeEdit(dir, JSON.stringify(save)), /Read theme edit/);
+  await writeFile(config, 'version = 1\nprofile = "two"\n');
+  await assert.rejects(edit(dir, save, target), /active profile changed/);
+  const second = await read(dir);
+  assert.equal(second.active, 'one');
+  await edit(dir, {kind: 'select', id: 'two'}, second.target);
+  await assert.rejects(edit(dir, save, second.target), /theme changed/);
+  assert.equal((await read(dir)).active, 'two');
+  await assert.rejects(readFile(join(themes, 'child.toml')), {code: 'ENOENT'});
+
+  const current = await read(dir);
+  const results = await Promise.allSettled(['left', 'right'].map(id => edit(dir, {...save, id}, current.target)));
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+  const failed = results.findIndex(result => result.status === 'rejected');
+  assert.match(results[failed].reason.message, /theme changed/);
+  const winner = failed === 0 ? 'right' : 'left';
+  assert.equal((await read(dir)).active, winner);
+  assert.match(await readFile(join(themes, `${winner}.toml`), 'utf8'), /extends = "two"/);
+  await assert.rejects(readFile(join(themes, failed === 0 ? 'left.toml' : 'right.toml')), {code: 'ENOENT'});
 });
 
 test('Aurora Glass is an opt-in built-in that can be saved or exported', async t => {
@@ -248,8 +284,15 @@ test('active profile status tracks the selected workspace, not fallback theme pr
   await writeFile(config, 'version = 1\nprofile = "research"\n');
   const missing = await read(dir, true, initial.revision);
   assert.equal(missing.profileName, null, 'a missing profile is not Default');
+  assert.equal(missing.target, null);
   const profile = join(dir, 'profiles', 'research');
   await mkdir(profile, {recursive: true});
+  await writeFile(join(profile, 'profile.toml'), 'name = "  "\n');
+  const unnamed = await read(dir);
+  assert.equal(unnamed.profileName, null);
+  assert.equal(unnamed.target.profileSlug, 'research');
+  await edit(dir, {kind: 'select', id: 'dark'}, unnamed.target);
+  assert.equal((await read(dir)).active, 'dark');
   await writeFile(join(profile, 'profile.toml'), 'name = "Research & Notes"\n');
   const restored = await read(dir, true, missing.revision);
   assert.equal(restored.profileName, 'Research & Notes');

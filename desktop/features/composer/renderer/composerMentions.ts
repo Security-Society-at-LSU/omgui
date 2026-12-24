@@ -1,7 +1,6 @@
 import {client} from './client';
 import {useEffect, useMemo, useState} from 'react';
 import {isProjectFileSearchQuery, type ProjectFileSearchResult} from '../../files/shared/api';
-import type {ComposerSuggestion} from './ComposerSuggestions';
 
 const maxMentionQuery = 256;
 const mentionPrefix = /(?:^|\s)@(?:"([^"\r\n]*)|([^\s"@]*))$/u;
@@ -33,8 +32,6 @@ export function mentionTrigger(text: string, start: number, end: number) {
   return {value: `${before}@${after}`, caret: start + before.length + 1};
 }
 
-const noRows: readonly ComposerSuggestion[] = [];
-
 export function useProjectSuggestions(session: string | null, project: string | null | undefined, query: string | undefined) {
   const [finished, setFinished] = useState<{session: string; project: string; query: string; result: ProjectFileSearchResult}>();
   const searchable = !!session && !!project && !!query && isProjectFileSearchQuery(query);
@@ -55,19 +52,14 @@ export function useProjectSuggestions(session: string | null, project: string | 
   }, [session, project, query, searchable]);
   const result = searchable && finished?.session === session && finished.project === project && finished.query === query
     ? finished.result : undefined;
-  const rows = useMemo(() => {
-    if (!result || result.status === 'unavailable') return noRows;
-    const matches: ComposerSuggestion[] = [];
-    for (const path of result.paths) {
-      if (!path.includes('"')) matches.push({key: path, label: path});
-    }
-    return matches;
-  }, [result]);
+  const rows = useMemo(() => !result || result.status === 'unavailable' || result.status === 'helperMissing' ? []
+    : result.paths.filter(path => !path.includes('"')).map(path => ({key: path, label: path})), [result]);
   const status = query === undefined ? undefined
     : query === '' ? 'Type to find project files.'
     : !searchable ? 'Enter a path relative to this project.'
     : !result ? 'Searching project files…'
     : result.status === 'unavailable' ? 'This project’s files are unavailable.'
+    : result.status === 'helperMissing' ? 'Oh My GUI is missing its Files helper. Reinstall the app.'
     : result.status === 'partial' ? result.limit === 'traversal'
       ? 'Search stopped early. Try a project-relative folder path.'
       : 'More matches are available. Refine your search.'

@@ -132,10 +132,7 @@ impl Runtime {
                 eprintln!("Can't open the remote audit log {} ({error}); this run logs in memory", path.display());
                 omgui_remote::Audit::memory()
             });
-            let identity = match load_app_identity(data_dir) {
-                Ok((identity, _)) => identity,
-                Err(_) => NodeIdentity::generate().map_err(|error| format!("Can't create a node key: {error}"))?,
-            };
+            let (identity, _) = load_app_identity(data_dir).map_err(|error| format!("Can't read this node's key: {}", error.message))?;
             let home = omgui_exec::paths::home().ok_or_else(|| "Can't find the home folder".to_owned())?;
             Ok(app.configure_ssh(audit, omgui_remote::RemoteServiceConfig::from_home(&home), Some((netd.clone(), Arc::new(identity)))))
         }).clone()

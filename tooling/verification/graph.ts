@@ -1,6 +1,6 @@
 import {readFileSync, statSync} from 'node:fs';
 import {join, posix} from 'node:path';
-import ts from 'typescript';
+import ts from '@typescript/typescript6';
 import {references} from '../lint/imports.ts';
 import {declaredInputs, literalInputs} from './discovery-inputs.ts';
 import {fixtureFile, scriptFile, testFilename} from './discovery-tests.ts';

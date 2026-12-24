@@ -1,6 +1,7 @@
-import { constants, existsSync, readFileSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { copyFile, cp, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
@@ -203,11 +204,19 @@ try {
   report('harness.isolation', 'passed');
 
   currentCheck = 'driver.run';
-  const driverRoot = join(driverIsolation.root, 'package');
-  await cp(app.root, driverRoot, { recursive: true, mode: constants.COPYFILE_FICLONE });
-  const driverApp = join(driverRoot, 'resources', 'app');
+  const driverRoot = process.platform === 'darwin'
+    ? join(driverIsolation.root, 'package', basename(app.root))
+    : join(driverIsolation.root, 'package');
+  await cp(app.root, driverRoot, { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE });
+  const driverApp = realpathSync(join(driverRoot, relative(app.root, app.appDir)));
   await copyFile(join(supportDir, 'driver.mjs'), join(driverApp, 'driver.mjs'));
   await writeFile(join(driverApp, 'package.json'), JSON.stringify({ ...app.manifest, main: 'driver.mjs' }));
+  if (process.platform === 'darwin') {
+    execFileSync('codesign', [
+      '--force', '--sign', '-', '--timestamp=none', '--options', 'runtime',
+      '--entitlements', join(scriptDir, 'entitlements', 'app.plist'), driverRoot,
+    ], { stdio: ['ignore', 'ignore', 'pipe'] });
+  }
   const resultFile = join(driverIsolation.root, 'result.json');
   const driverEnv = {
     ...driverIsolation.env,
@@ -218,7 +227,7 @@ try {
     OMGUI_SECURITY_PROBE_PRELOAD: join(supportDir, 'probe-preload.cjs'),
   };
   const driverRun = await runProcess(
-    join(driverRoot, basename(app.executable)),
+    join(driverRoot, app.launcher),
     ['--disable-background-networking', '--disable-breakpad'],
     { cwd: driverRoot, env: driverEnv, timeoutMs: DEFAULT_DRIVER_TIMEOUT_MS, name: 'Electron security driver' },
   );

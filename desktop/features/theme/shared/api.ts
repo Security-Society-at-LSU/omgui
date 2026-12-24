@@ -4,7 +4,14 @@ interface ThemeRecipe {
   solidBg?: string;
 }
 
+export interface ThemeTarget {
+  profileSlug: string;
+  revision: string;
+  systemDark: boolean;
+}
+
 export interface ThemeSnapshot {
+  target: ThemeTarget | null;
   schemaVersion: 1;
   revision: string;
   active: string;
@@ -24,7 +31,8 @@ export type ThemeEdit =
   | {kind: 'plain'; value: boolean}
   | {kind: 'save'; id: string; name: string; includeSizing: boolean; extend: boolean}
   | {kind: 'export'; id: string; name: string};
+export interface ThemeEditRequest {target: ThemeTarget; command: ThemeEdit}
 export interface ThemeApi {
   themeRead(dark: boolean, revision?: string): Promise<ThemeSnapshot | null>;
-  themeEdit(edit: ThemeEdit): Promise<void>;
+  themeEdit(edit: ThemeEditRequest): Promise<void>;
 }

@@ -6,7 +6,7 @@ use omgui_bus::{SessionId, SessionWriter};
 use omgui_harness_api::{Answer, Prompt};
 use omgui_harness_runtime::SessionConfig;
 use omgui_p2p::{Node, NodeConfig, NodeEvent, NodeId as PeerId, NodeSlot, RemoteView};
-use omgui_trust::{Action, GrantStore, KeySource, NodeIdentity};
+use omgui_trust::{Action, GrantStore};
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result};
 use tokio::sync::{broadcast, watch};
@@ -135,10 +135,7 @@ impl Application {
                     }
                 }
             };
-            let (identity, source) = match omgui_trust::load_app_identity(data) {
-                Ok(pair) => pair,
-                Err(error) => (NodeIdentity::generate()?, KeySource::Memory { reason: error.to_string() }),
-            };
+            let (identity, source) = omgui_trust::load_app_identity(data)?;
             Node::open(config, source, app.library().clone(), grants.authority(&identity))
         }).await.map_err(omgui_task::join_error)??;
         let generation = {

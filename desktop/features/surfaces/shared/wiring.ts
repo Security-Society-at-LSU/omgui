@@ -44,6 +44,7 @@ const surface = 'Opening or closing a surface requires a user gesture.';
 const surfaceRequest = requestsFor<SurfacesApi>({
   gesture: {
     surfacesOpenUrl: surface,
+    surfacesOpenInBrowser: surface,
     surfacesOpenFile: surface,
     surfacesOpenSessionFile: surface,
     surfacesConnect: surface,
@@ -63,6 +64,7 @@ export const surfacesRequests = {
     [parseSurfaceSession(session), parseRevision(revision), parseWait(wait)]),
   surfacesOpenUrl: surfaceRequest('surfacesOpenUrl', 2, ([session, url]): [string | null, string] =>
     [parseSurfaceSession(session), parseSurfaceUrl(url)]),
+  surfacesOpenInBrowser: surfaceRequest('surfacesOpenInBrowser', 1, ([url]): [string] => [parseSurfaceUrl(url)]),
   surfacesOpenFile: surfaceRequest('surfacesOpenFile', 1, ([session]): [string | null] => [parseSurfaceSession(session)]),
   surfacesPreview: surfaceRequest('surfacesPreview', 2, ([session, target]): [string, SurfacePreviewTarget] =>
     [parseSessionId(session), parseSurfacePreviewTarget(target)]),

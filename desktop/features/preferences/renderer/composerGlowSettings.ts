@@ -1,7 +1,8 @@
+import {createSubscriptions} from '../../../ui/subscriptions';
 import {useSyncExternalStore} from 'react';
 import type {ComposerGlowSettings} from '../shared/api';
 
-const listeners = new Set<() => void>();
+const {subscribe, notify} = createSubscriptions();
 let current: {glow: ComposerGlowSettings; reduceMotion: boolean | null} | undefined;
 
 export function publishGlowSettings(glow: ComposerGlowSettings, reduceMotion: boolean | null) {
@@ -11,12 +12,7 @@ export function publishGlowSettings(glow: ComposerGlowSettings, reduceMotion: bo
       previous.source === glow.source && previous.palette === glow.palette &&
       previous.colors.every((color, i) => color === glow.colors[i])) return;
   current = {glow, reduceMotion};
-  for (const notify of listeners) notify();
-}
-
-function subscribe(notify: () => void) {
-  listeners.add(notify);
-  return () => { listeners.delete(notify); };
+  notify();
 }
 
 const snapshot = () => current;

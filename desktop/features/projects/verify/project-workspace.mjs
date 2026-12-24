@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
+import {existsSync} from 'node:fs';
 import {mkdir, readFile, rename, symlink, writeFile} from 'node:fs/promises';
-import {dirname, join} from 'node:path';
+import {delimiter, dirname, join} from 'node:path';
 import {orchard, station, standaloneProjectSmoke, repairedProjectSmoke} from '../../../../tooling/driver/fixtures/codex.mjs';
 
 const alpha = 'Orchard';
@@ -11,7 +12,9 @@ export const projectReplacement = root => join(root, 'orchard-replacement');
 
 export async function seedProjectWorktrees(root, env) {
   const windows = process.platform === 'win32';
-  const git = windows ? execFileSync('where.exe', ['git.exe'], {encoding: 'utf8'}).split(/\r?\n/)[0] : '/usr/bin/git';
+  const git = windows ? process.env.PATH.split(delimiter).map(dir => dir.replaceAll('"', '')).filter(Boolean)
+    .map(dir => join(dir, 'git.exe')).find(existsSync) : '/usr/bin/git';
+  assert.ok(git, 'git.exe not found on PATH');
   if (windows) env.PATH += `;${dirname(git)}`;
   else await symlink(git, join(root, 'bin', 'git'));
   await Promise.all([
@@ -200,6 +203,17 @@ export async function exerciseProjectWorkspace(window, dialog, consent, ui, root
     git('-c', 'user.name=Smoke', '-c', 'user.email=smoke@example.invalid', 'commit', '--quiet', '-m', 'Clean fixture');
     await clickButton(contents, 'Refresh diff', null, {until: ({paneFor}) =>
       paneFor('files')?.innerText.includes('Working tree is clean.')});
+
+    await fileView('Browse', {until: toolsShow, untilArgs: [changed.station, changed.orchard]});
+    await fileView('Diff', {until: ({paneFor}) => paneFor('files')?.innerText.includes('Working tree is clean.')});
+    const renamed = join(stationFolder, 'after-switch.txt');
+    const originalFile = join(stationFolder, changed.station);
+    await rename(originalFile, renamed);
+    await fileView('Browse', {until: toolsShow, untilArgs: ['after-switch.txt', changed.station]});
+    await fileView('Diff', {until: ({paneFor}) => paneFor('files')?.innerText.includes('after-switch.txt')});
+    await rename(renamed, originalFile);
+    await fileView('Browse', {until: toolsShow, untilArgs: [changed.station, 'after-switch.txt']});
+    await fileView('Diff', {until: ({paneFor}) => paneFor('files')?.innerText.includes('Working tree is clean.')});
 
     await selectChat(standaloneProjectSmoke, 'Recents');
     await expectContext(standalone);

@@ -58,7 +58,7 @@ test('rejects malformed native session lists and rows', () => {
   }
   for (const wrongField of [
     { id: 1 }, { title: null }, { project: false }, { harness: {} }, { node: null },
-    { delegated: 'false' },
+    { delegated: 'false' }, { parent: 42 }, { parent: false }, { created: '1' }, { created: 1.5 },
     { waiting: 'false' }, { working: 'true' }, { bound: 1 }, { updated: '1' }, { updated: 1.5 },
   ]) {
     const json = JSON.stringify([{ ...row, seq: 0, ...wrongField }]);
@@ -70,8 +70,9 @@ test('rejects malformed native session lists and rows', () => {
 });
 
 test('projects only renderer fields while accepting the maximum native sequence', () => {
-  const named = { ...row, id: 'second', project: 'work', delegated: true, harness: 'example', working: true };
-  const json = `[${withWireSeq('18446744073709551615')},${JSON.stringify({ ...named, seq: 0 })}]`;
-  assert.deepEqual(parseSessionRows(json), [row, named]);
+  const named = { ...row, id: 'second', project: 'work', delegated: true, parent: 'session-id', created: 120, harness: 'example', working: true };
+  const nullableParent = { ...row, id: 'third', parent: null };
+  const json = `[${withWireSeq('18446744073709551615')},${JSON.stringify({ ...named, seq: 0 })},${JSON.stringify({ ...nullableParent, seq: 1 })}]`;
+  assert.deepEqual(parseSessionRows(json), [row, named, nullableParent]);
   assert.deepEqual(parseSessionRows('[]'), []);
 });
