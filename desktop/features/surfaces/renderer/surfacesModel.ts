@@ -52,7 +52,7 @@ export function kindLabel(server: string, mode: SurfaceMode): string {
 export function browserNote(snapshot: SurfacesSnapshot): {text: string; warning: boolean} {
   const {browser} = snapshot;
   if (!browser) {
-    return {text: 'No Chrome or Chromium installed. Install one, or run `npx playwright install chromium`.', warning: true};
+    return {text: 'Pages open in this tile only with a Chromium-based browser such as Chrome or Edge, and none was found. Install one, or run `npx playwright install chromium`.', warning: true};
   }
   const kind = snapshot.capture === 'virtualDisplay' ? 'Headed' : 'Headless';
   const sandbox = browser.sandbox ? '' : ', without Chrome’s sandbox (this kernel restricts user namespaces)';

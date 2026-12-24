@@ -97,6 +97,7 @@ export type SurfaceInput =
 export interface SurfacesApi {
   surfacesSnapshot(sessionId: string | null, revision: string | null, waitMs: number): Promise<SurfacesSnapshot | null>;
   surfacesOpenUrl(sessionId: string | null, url: string): Promise<SurfaceEntry>;
+  surfacesOpenInBrowser(url: string): Promise<void>;
   surfacesOpenFile(sessionId: string | null): Promise<SurfaceEntry | null>;
   surfacesPreview(sessionId: string, target: SurfacePreviewTarget): Promise<SurfacePreview | null>;
   surfacesOpenSessionFile(sessionId: string, path: string): Promise<SurfaceEntry>;
@@ -140,7 +141,7 @@ export const surfaceTiles = {
 
 export const surfaceGestures = {
   surfaces: [
-    'surfacesOpenUrl', 'surfacesOpenFile', 'surfacesOpenSessionFile', 'surfacesConnect', 'surfacesOpenAvailable',
+    'surfacesOpenUrl', 'surfacesOpenInBrowser', 'surfacesOpenFile', 'surfacesOpenSessionFile', 'surfacesConnect', 'surfacesOpenAvailable',
     'surfacesClose', 'surfacesSetCapture', 'surfacesOpenLink',
   ],
   chat: ['surfacesOpenSessionFile'],
