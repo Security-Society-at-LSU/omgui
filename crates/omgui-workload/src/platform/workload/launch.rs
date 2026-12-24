@@ -1,92 +1,90 @@
 use super::{Owner, io};
+#[cfg(any(windows, target_os = "linux"))]
+use super::backend;
 use std::process;
 #[cfg(windows)]
 use std::process::Stdio;
 use tokio::process::{Child, Command};
 use process_wrap::tokio::CommandWrap;
 
-#[derive(Default)]
-pub(super) struct Launch {
+#[must_use]
+pub struct Launch<C> {
+    command: C,
     #[cfg(windows)]
     group: Option<super::Enrollment>,
 }
 
-pub(super) fn prepare(command: &mut process::Command, owner: Owner, analyzer: bool) -> io::Result<Launch> {
-    #[cfg(windows)]
-    {
-        let _ = command;
-        Ok(Launch { group: super::backend::reserve(owner, analyzer)? })
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = analyzer;
-        if let Some(group) = super::enroll(owner)? { group.attach(command)?; }
-        Ok(Launch::default())
-    }
-}
-
-#[must_use]
-pub struct Tracked {
-    pub(super) command: Command,
-    pub(super) launch: Launch,
-}
+pub type Tracked = Launch<Command>;
 
 impl From<Command> for Tracked {
-    fn from(command: Command) -> Self { Self { command, launch: Launch::default() } }
+    fn from(command: Command) -> Self { Self { command, #[cfg(windows)] group: None } }
+}
+
+pub fn track(command: &mut process::Command, owner: Owner) -> io::Result<Launch<&mut process::Command>> {
+    #[cfg(not(windows))]
+    if let Some(group) = super::enroll(owner)? { group.attach(command)?; }
+    Ok(Launch { command, #[cfg(windows)] group: super::enroll(owner)? })
 }
 
 pub fn track_tokio(mut command: Command, owner: Owner) -> io::Result<Tracked> {
-    let launch = prepare(command.as_std_mut(), owner, false)?;
-    Ok(Tracked { command, launch })
+    let Launch { #[cfg(windows)] group, .. } = track(command.as_std_mut(), owner)?;
+    Ok(Tracked { command, #[cfg(windows)] group })
+}
+
+pub struct AnalyzerReservation {
+    #[cfg(target_os = "linux")]
+    _reservation: backend::Reservation,
+}
+
+pub fn track_analyzer(command: Command) -> io::Result<(Tracked, AnalyzerReservation)> {
+    let owner = Owner::Job("OMP LSP mux".into());
+    #[cfg(target_os = "linux")]
+    {
+        let mut command = command;
+        let reservation = backend::reserve_analyzer(command.as_std_mut(), owner)?;
+        Ok((command.into(), AnalyzerReservation { _reservation: reservation }))
+    }
+    #[cfg(windows)]
+    {
+        let group = backend::reserve(owner, true)?;
+        Ok((Tracked { command, group }, AnalyzerReservation {}))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    Ok((track_tokio(command, owner)?, AnalyzerReservation {}))
 }
 
 impl Tracked {
     pub fn command_mut(&mut self) -> &mut Command { &mut self.command }
 
     pub fn wrapped(self) -> CommandWrap {
-        let mut command = CommandWrap::from(self.command);
+        let command = CommandWrap::from(self.command);
         #[cfg(windows)]
-        if let Some(group) = self.launch.group { command.wrap(group); }
-        #[cfg(not(windows))]
-        let _ = (&mut command, self.launch);
+        if let Some(group) = self.group {
+            let mut command = command;
+            command.wrap(group);
+            return command;
+        }
         command
     }
 
     pub fn spawn(&mut self) -> io::Result<Child> {
         #[cfg(windows)]
-        if let Some(group) = &self.launch.group {
-            self.command.creation_flags(super::backend::SUSPENDED);
+        if let Some(group) = &self.group {
+            self.command.creation_flags(backend::SUSPENDED);
             let mut child = self.command.spawn()?;
-            if let Err(error) = group.start(&child, true) {
-                let _ = child.start_kill();
-                return Err(error);
-            }
+            group.start(&mut child, true)?;
             return Ok(child);
         }
         self.command.spawn()
     }
 }
 
-#[must_use]
-pub struct SyncLaunch<'a> {
-    command: &'a mut process::Command,
-    #[cfg(windows)]
-    launch: Launch,
-}
-
-pub fn track(command: &mut process::Command, owner: Owner) -> io::Result<SyncLaunch<'_>> {
-    let launch = prepare(command, owner, false)?;
-    #[cfg(not(windows))]
-    let _ = launch;
-    Ok(SyncLaunch { command, #[cfg(windows)] launch })
-}
-
-impl SyncLaunch<'_> {
+impl Launch<&mut process::Command> {
     pub fn spawn(self) -> io::Result<process::Child> {
         #[cfg(windows)]
-        if let Some(group) = self.launch.group {
+        if let Some(group) = self.group {
             use std::os::windows::{io::AsRawHandle, process::CommandExt};
-            let mut child = self.command.creation_flags(super::backend::SUSPENDED).spawn()?;
+            let mut child = self.command.creation_flags(backend::SUSPENDED).spawn()?;
             if let Err(error) = group.assign(child.as_raw_handle(), true) {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -99,7 +97,7 @@ impl SyncLaunch<'_> {
 
     pub fn output(self) -> io::Result<process::Output> {
         #[cfg(windows)]
-        if self.launch.group.is_some() {
+        if self.group.is_some() {
             self.command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             return self.spawn()?.wait_with_output();
         }

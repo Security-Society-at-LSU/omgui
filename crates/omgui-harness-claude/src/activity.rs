@@ -1,4 +1,3 @@
-use omgui_harness_api::SessionState;
 use omgui_core_api::NodeId;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -30,26 +29,20 @@ pub(super) struct Deadline {
 
 #[derive(Default)]
 pub(super) struct Activity {
-    turn: Option<NodeId>,
-    stall: Option<Instant>,
+    stall: Option<(NodeId, Instant)>,
     retry: Option<(NodeId, Instant)>,
 }
 
 impl Activity {
-    pub fn observe(&mut self, turn: Option<NodeId>, retry: Option<NodeId>, state: SessionState, paused: bool, progress: bool) -> Option<Deadline> {
-        let Some(turn) = turn.filter(|_| state == SessionState::Running && !paused) else {
+    pub fn observe(&mut self, turn: Option<NodeId>, retry: Option<NodeId>, progress: bool) -> Option<Deadline> {
+        if self.stall.map(|(id, _)| id) != turn {
             *self = Self::default();
-            return None;
-        };
-        if self.turn != Some(turn) {
-            *self = Self { turn: Some(turn), ..Self::default() };
         }
+        let turn = turn?;
         let now = Instant::now();
-        if progress || self.stall.is_none() {
-            self.stall = Some(now + STALL_LIMIT);
-        }
+        if progress { self.stall = None; }
+        let (_, stall) = *self.stall.get_or_insert_with(|| (turn, now + STALL_LIMIT));
         self.retry = retry.map(|id| self.retry.filter(|(old, _)| *old == id).unwrap_or((id, now + RETRY_LIMIT)));
-        let stall = self.stall.expect("a running turn has a watchdog deadline");
         let (at, failure) = match self.retry {
             Some((_, retry)) if retry <= stall => (retry, Failure::RetryExpired),
             _ => (stall, Failure::Stalled),

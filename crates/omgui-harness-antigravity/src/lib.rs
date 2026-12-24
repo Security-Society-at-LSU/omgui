@@ -97,7 +97,7 @@ pub(crate) fn check_version(version: Option<&str>, delegated: bool) -> Result<()
         return Ok(());
     }
     let unverified = || omgui_util_api::error::err(Errc::Unsupported, format!("Couldn't verify the agy version; delegating tasks to Antigravity needs agy {} or newer", version_text(DELEGATED_MIN)));
-    let Some(found) = version.and_then(parse_version) else { return Err(unverified()) };
+    let Some(found) = version.and_then(qualification::parse_version) else { return Err(unverified()) };
     if found < DELEGATED_MIN {
         return fail(Errc::Unsupported, format!("Update agy to {} or newer to delegate tasks to Antigravity", version_text(DELEGATED_MIN)));
     }
@@ -108,7 +108,7 @@ const DELEGATED_MIN: (u64, u64, u64) = (1, 5, 25);
 
 pub fn support(os: qualification::Os, version: &str) -> DelegationSupport {
     let version = version.trim();
-    let delegable = parse_version(version).is_some_and(|found| found >= DELEGATED_MIN);
+    let delegable = qualification::parse_version(version).is_some_and(|found| found >= DELEGATED_MIN);
     let os_name = qualification::display_os(os);
     qualification::support(os, HARNESS, None, Some(version), |level| {
         if !delegable { return None; }
@@ -137,33 +137,6 @@ fn version_text((major, minor, patch): (u64, u64, u64)) -> String {
 
 fn qualify(_: &Path, info: &Json) -> qualification::Qualification {
     qualification::qualify(HARNESS, None, info["version"].as_str().unwrap_or_default())
-}
-
-pub(crate) fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
-    let text = version.trim();
-    let start = text.find(|c: char| c.is_ascii_digit())?;
-    if !matches!(&text[..start], "" | "v" | "agy-" | "agy_" | "agy_acp_server_") {
-        return None;
-    }
-    let (major, rest) = number(&text[start..])?;
-    let (minor, rest) = number(rest.strip_prefix('.')?)?;
-    let (patch, rest) = number(rest.strip_prefix('.')?)?;
-    if let Some(build) = rest.strip_prefix('+') {
-        if build.split('.').any(|part| part.is_empty() || !part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')) {
-            return None;
-        }
-    } else if !rest.is_empty() {
-        return None;
-    }
-    Some((major, minor, patch))
-}
-
-fn number(text: &str) -> Option<(u64, &str)> {
-    let end = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
-    if end > 1 && text.starts_with('0') {
-        return None;
-    }
-    Some((text[..end].parse().ok()?, &text[end..]))
 }
 
 #[cfg(test)]
@@ -264,9 +237,8 @@ impl HarnessAccount<Login> for Antigravity {
     }
 
     fn login(&self, kind: LoginKind) -> Result<Box<Login>> {
-        if kind != LoginKind::Browser {
-            return fail(Errc::Unsupported, "Antigravity supports browser login only");
-        }
+        Errc::Unsupported.reject_if(kind != LoginKind::Browser,
+            "Antigravity supports browser login only")?;
         Ok(Box::new(CliLogin { command: CommandSpec::new(&self.program, ["acp", "--login"]) }))
     }
 

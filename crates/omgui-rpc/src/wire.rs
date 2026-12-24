@@ -3,9 +3,10 @@ use serde_json::json;
 
 type CallGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
-struct WireCall {
+#[derive(Default)]
+pub(super) struct WireCall {
     gate: Mutex<Option<CallGate>>,
-    _settled: oneshot::Sender<()>,
+    _settled: Option<oneshot::Sender<()>>,
 }
 
 #[async_trait]
@@ -28,7 +29,7 @@ impl Inbound for WireCall {
 }
 
 pub struct Wire {
-    core: Arc<Core>,
+    pub(super) core: Arc<Core>,
     pub peer: mpsc::UnboundedReceiver<Vec<u8>>,
 }
 
@@ -43,8 +44,8 @@ impl Wire {
     }
 
     async fn dispatch_with_gate(&self, line: &[u8], gate: Option<CallGate>) -> oneshot::Receiver<()> {
-        let (_settled, done) = oneshot::channel();
-        let inbound = Arc::new(WireCall { gate: Mutex::new(gate), _settled });
+        let (settled, done) = oneshot::channel();
+        let inbound = Arc::new(WireCall { gate: Mutex::new(gate), _settled: Some(settled) });
         self.core.dispatch(line, &inbound).await;
         done
     }

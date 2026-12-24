@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use omgui_session::library::Library;
-use omgui_core_api::{Dom, ElementKind, Role, attr};
+use omgui_core_api::attr;
 use omgui_fs::sync_dir;
 use omgui_util_api::text::clip;
 use serde::Serialize;
@@ -49,7 +49,7 @@ pub fn validate_file_name(name: &str) -> Result<(), &'static str> {
     if name.trim() != name {
         return Err("Attached file name must not have leading or trailing whitespace");
     }
-    if matches!(name, "." | "..") || name.ends_with('.') {
+    if name.ends_with('.') {
         return Err("Attached file name is invalid");
     }
     if name.chars().any(|ch| matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
@@ -59,74 +59,24 @@ pub fn validate_file_name(name: &str) -> Result<(), &'static str> {
         return Err("Attached file name contains disallowed control or formatting characters");
     }
     let stem = name.split('.').next().unwrap_or(name);
-    let is_reserved = matches!(
-        stem.to_ascii_lowercase().as_str(),
-        "aux" | "con" | "nul" | "prn"
-            | "com1" | "com2" | "com3" | "com4" | "com5" | "com6" | "com7" | "com8" | "com9"
-            | "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5" | "lpt6" | "lpt7" | "lpt8" | "lpt9"
-    );
-    if is_reserved {
-        return Err("Attached file name uses a reserved system device name");
-    }
+    let reserved = ["aux", "con", "nul", "prn"].iter().any(|s| stem.eq_ignore_ascii_case(s))
+        || stem.strip_suffix(|c| ('1'..='9').contains(&c)).is_some_and(|prefix| prefix.eq_ignore_ascii_case("com") || prefix.eq_ignore_ascii_case("lpt"));
+    if reserved { return Err("Attached file name uses a reserved system device name"); }
     Ok(())
 }
 
-fn normalized_extension(name: &str) -> Option<String> {
-    let dot = name.rfind('.')?;
-    if dot == 0 || dot + 1 >= name.len() {
-        return None;
-    }
-    let ext = name[dot..].to_ascii_lowercase();
-    Some(if ext == ".xslx" { ".xlsx".to_owned() } else { ext })
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Route {
-    InlineAndReference,
-    FileReference,
-}
-
-impl Route {
-    fn label(self) -> &'static str {
-        match self {
-            Self::InlineAndReference => "inline + file reference",
-            Self::FileReference => "file reference",
-        }
-    }
-}
-
-struct Classified<'a> {
-    kind: &'static str,
-    route: Route,
-    inline_text: Option<&'a str>,
-}
-
 fn has_binary_magic(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || bytes.starts_with(b"\xff\xd8\xff")
-        || bytes.starts_with(b"GIF87a")
-        || bytes.starts_with(b"GIF89a")
-        || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
-    {
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
         return Some("Image file");
     }
-    if bytes.starts_with(b"%PDF-") {
-        return Some("PDF document");
-    }
-    if bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
-        return Some("OLE2 document");
-    }
-    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") || bytes.starts_with(b"PK\x07\x08") {
-        return Some("ZIP/OOXML archive");
-    }
-    if bytes.starts_with(b"\x7fELF")
-        || bytes.starts_with(b"\x1f\x8b")
-        || bytes.starts_with(b"SQLite format 3\0")
-        || bytes.starts_with(b"MZ")
-    {
-        return Some("Binary file");
-    }
-    None
+    const SIGNATURES: &[(&str, &[&[u8]])] = &[
+        ("Image file", &[crate::sent_images::PNG_SIGNATURE, b"\xff\xd8\xff", b"GIF87a", b"GIF89a"]),
+        ("PDF document", &[b"%PDF-"]),
+        ("OLE2 document", &[b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"]),
+        ("ZIP/OOXML archive", &[b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"]),
+        ("Binary file", &[b"\x7fELF", b"\x1f\x8b", b"SQLite format 3\0", b"MZ"]),
+    ];
+    SIGNATURES.iter().find_map(|&(kind, prefixes)| prefixes.iter().any(|prefix| bytes.starts_with(prefix)).then_some(kind))
 }
 
 fn decode_utf8_text(bytes: &[u8]) -> Option<&str> {
@@ -141,28 +91,22 @@ fn decode_utf8_text(bytes: &[u8]) -> Option<&str> {
     Some(text)
 }
 
-fn classify<'a>(name: &str, bytes: &'a [u8]) -> Classified<'a> {
-    let ext = normalized_extension(name);
-    let magic = has_binary_magic(bytes);
-    match ext.as_deref() {
-        Some(".ppt") => return Classified { kind: "Legacy PowerPoint (.ppt)", route: Route::FileReference, inline_text: None },
-        Some(".pptx") => return Classified { kind: "PowerPoint (.pptx)", route: Route::FileReference, inline_text: None },
-        Some(".docx") => return Classified { kind: "Word document (.docx)", route: Route::FileReference, inline_text: None },
-        Some(".xlsx") => return Classified { kind: "Excel spreadsheet (.xlsx)", route: Route::FileReference, inline_text: None },
-        Some(".pdf") => return Classified { kind: "PDF document", route: Route::FileReference, inline_text: None },
-        _ => {}
+fn classify<'a>(name: &str, bytes: &'a [u8]) -> (&'static str, Option<&'a str>) {
+    let extension = Path::new(name).extension().and_then(|s| s.to_str()).map(str::to_ascii_lowercase);
+    let reference = match extension.as_deref() {
+        Some("ppt") => Some("Legacy PowerPoint (.ppt)"),
+        Some("pptx") => Some("PowerPoint (.pptx)"),
+        Some("docx") => Some("Word document (.docx)"),
+        Some("xlsx" | "xslx") => Some("Excel spreadsheet (.xlsx)"),
+        Some("pdf") => Some("PDF document"),
+        _ => has_binary_magic(bytes),
+    };
+    if let Some(kind) = reference { return (kind, None); }
+    match decode_utf8_text(bytes) {
+        Some(text) if extension.as_deref() == Some("txt") => ("Text file", Some(text)),
+        Some(text) => ("Code / text", Some(text)),
+        None => ("Binary file", None),
     }
-    if let Some(kind) = magic {
-        return Classified { kind, route: Route::FileReference, inline_text: None };
-    }
-    if let Some(inline_text) = decode_utf8_text(bytes) {
-        let kind = match ext.as_deref() {
-            Some(".txt") => "Text file",
-            _ => "Code / text",
-        };
-        return Classified { kind, route: Route::InlineAndReference, inline_text: Some(inline_text) };
-    }
-    Classified { kind: "Binary file", route: Route::FileReference, inline_text: None }
 }
 
 fn sanitize_inline_snippet(text: &str) -> String {
@@ -179,7 +123,7 @@ pub fn persist(session: &Path, files: Vec<RawPromptFile>) -> io::Result<(tempfil
     }
     let batch = crate::platform::private_batch(session, BATCH_PREFIX, BATCH_LEN)?;
     let mut manifest = String::from(MANIFEST_HEADER);
-    let mut inline_sections = Vec::new();
+    let mut sections = String::new();
     let mut inline_remaining = MAX_INLINE_TOTAL_BYTES;
 
     for (index, file) in files.into_iter().enumerate() {
@@ -192,51 +136,40 @@ pub fn persist(session: &Path, files: Vec<RawPromptFile>) -> io::Result<(tempfil
         out.sync_all()?;
         sync_dir(&slot_dir)?;
 
-        let info = classify(&file.name, &file.bytes);
+        let (kind, inline) = classify(&file.name, &file.bytes);
         let staged_path = path.display().to_string();
         manifest.push('\n');
         let entry = serde_json::json!({
             "name": file.name,
-            "kind": info.kind,
+            "kind": kind,
             "bytes": file.bytes.len(),
-            "delivery": info.route.label(),
+            "delivery": if inline.is_some() { "inline + file reference" } else { "file reference" },
             "path": staged_path,
         });
         manifest.push_str(&sanitize_inline_snippet(&entry.to_string()));
 
-        if let Some(text) = info.inline_text && inline_remaining > 0 {
+        if let Some(text) = inline && inline_remaining > 0 {
             let budget = MAX_INLINE_PER_FILE_BYTES.min(inline_remaining);
             let excerpt = clip(text, budget);
-            let truncated = excerpt.len() < text.len();
             inline_remaining = inline_remaining.saturating_sub(excerpt.len());
-            let mut section = format!("=== [{ordinal}] {} ===\n", file.name);
-            if text.is_empty() {
-                section.push_str("[empty file]");
-            } else {
-                section.push_str(&sanitize_inline_snippet(excerpt));
-                if truncated {
-                    section.push_str(&format!(
-                        "\n[truncated: showed {} of {} bytes; full file at {staged_path}]",
-                        excerpt.len(),
-                        text.len()
-                    ));
-                }
+            if sections.is_empty() {
+                sections.push_str("\n\n");
+                sections.push_str(INLINE_HEADER);
             }
-            inline_sections.push(section);
+            sections.push_str(&format!("\n=== [{ordinal}] {} ===\n", file.name));
+            if text.is_empty() {
+                sections.push_str("[empty file]");
+            } else {
+                sections.push_str(&sanitize_inline_snippet(excerpt));
+            }
+            if excerpt.len() < text.len() {
+                sections.push_str(&format!("\n[truncated: showed {} of {} bytes; full file at {staged_path}]", excerpt.len(), text.len()));
+            }
         }
     }
-
     sync_dir(batch.path())?;
     sync_dir(session)?;
-
-    if !inline_sections.is_empty() {
-        manifest.push_str("\n\n");
-        manifest.push_str(INLINE_HEADER);
-        for section in inline_sections {
-            manifest.push('\n');
-            manifest.push_str(&section);
-        }
-    }
+    manifest.push_str(&sections);
     Ok((batch, manifest))
 }
 
@@ -252,20 +185,9 @@ pub(crate) fn parse_manifest_files(context: &str) -> Vec<SentFileSummary> {
 }
 
 pub fn recorded(library: &Library, session: &str, batch_dir_name: &str) -> Option<bool> {
-    if let Some(live) = library.live(session) {
-        return Some(live.writer.with_dom(|dom| recorded_in_dom(dom, session, batch_dir_name)));
-    }
-    library.load(session).ok().map(|dom| recorded_in_dom(&dom, session, batch_dir_name))
-}
-
-fn recorded_in_dom(dom: &Dom, session: &str, batch_dir_name: &str) -> bool {
-    dom.root().and_then(|root| root.str_attr(attr::ID)) == Some(session)
-        && dom.iter().any(|node| {
-            node.kind == ElementKind::Message
-                && node.str_attr(attr::ROLE) == Some(Role::User.as_str())
-                && node.str_attr(attr::APP_CONTEXT)
-                    .is_some_and(|context| context.contains(batch_dir_name))
-        })
+    crate::recorded_attachment(library, session, |node| {
+        node.str_attr(attr::APP_CONTEXT).is_some_and(|context| context.contains(batch_dir_name))
+    })
 }
 
 #[cfg(test)]
@@ -273,15 +195,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reference_extensions_and_binary_signatures_override_inline_text() {
+        assert_eq!(classify("file.txt", b"RIFF1234WEBP"), ("Image file", None));
+        assert_eq!(classify("db.txt", b"SQLite format 3\0"), ("Binary file", None));
+        assert_eq!(classify("file.PDF", b"plain"), ("PDF document", None));
+        assert_eq!(classify(".pdf", b"plain"), ("Code / text", Some("plain")));
+        assert_eq!(classify("report.TXT", b"%PDF-1.7"), ("PDF document", None));
+    }
+
+    #[test]
     fn rejects_unsafe_unix_and_windows_basenames() {
-        for valid in ["notes.txt", "Makefile", ".gitignore", ".env", "deck.ppt", "report (final) [2026].xlsx"] {
+        for valid in ["notes.txt", "Makefile", ".gitignore", ".env", "com0", "LPT10.txt", "deck.ppt", "report (final) [2026].xlsx"] {
             assert!(validate_file_name(valid).is_ok(), "expected valid name: {valid}");
         }
         for invalid in [
             "", ".", "..", "foo.", " leading.txt", "trailing.txt ",
             "a/b", "a\\b", "C:foo.txt", "notes.txt:stream", "bad<name>.txt", "bad|name",
             "bad\"name", "bad?name", "bad*name", "CON", "con.txt", "NUL.docx", "lpt1.ppt",
-            "COM9", "aux", "line\nbreak.txt", "nul\0byte.txt", "\u{202E}txt.exe",
+            "COM9", "lPt9.txt", "CoM1.zip", "aux", "line\nbreak.txt", "nul\0byte.txt", "\u{202E}txt.exe",
         ] {
             assert!(validate_file_name(invalid).is_err(), "expected invalid name: {invalid:?}");
         }

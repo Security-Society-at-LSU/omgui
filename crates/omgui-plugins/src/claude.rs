@@ -1,7 +1,7 @@
-use super::{Installed, Inventory, Listing, Plugin, catalog, read_json};
+use super::{Installed, InstalledRegistry, Inventory, Listing, Plugin, catalog_reader, read_json};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 pub(super) fn list(home: &Path, cwd: &Path) -> Inventory {
@@ -11,11 +11,9 @@ pub(super) fn list(home: &Path, cwd: &Path) -> Inventory {
 }
 
 fn list_at(config: &Path, plugins: &Path, cwd: &Path) -> Inventory {
-    let mut inventory = Inventory::default();
-    read_installed(&plugins.join("installed_plugins.json"), config, cwd, &mut inventory.installed);
-    if !inventory.installed.notices.is_empty() {
-        inventory.available.notices.push("Install state is incomplete; catalog results may include installed plugins.".into());
-    }
+    let mut installed = Listing::default();
+    read_installed(&plugins.join("installed_plugins.json"), config, cwd, &mut installed);
+    let mut inventory = Inventory::from_installed(installed);
     if config.join("plugins/synced").read_dir().is_ok_and(|mut entries| entries.next().is_some()) {
         inventory
             .installed
@@ -27,81 +25,61 @@ fn list_at(config: &Path, plugins: &Path, cwd: &Path) -> Inventory {
 }
 
 fn read_installed(path: &Path, config: &Path, cwd: &Path, out: &mut Listing) {
-    let value = match read_json::<Value>(path) {
-        Ok(Some(value)) => value,
-        Ok(None) => return,
-        Err(err) => return out.notices.push(format!("Could not read Claude's installed plugin registry: {err}", err = err.message)),
-    };
-    let cwd = omgui_exec::paths::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
+    let Some(value) = out.metadata::<Value>(path, "Claude's installed plugin registry") else { return };
+    let cwd = super::canonical(cwd);
     let git = git_root(&cwd);
-    match value.get("version").and_then(Value::as_u64) {
-        Some(2) => match serde_json::from_value::<Registry>(value) {
-            Ok(registry) => {
-                for (id, installs) in registry.plugins {
-                    if id.ends_with("@builtin") {
-                        continue;
-                    }
-                    for install in installs {
-                        if visible(&install, &cwd, git) {
-                            let enabled = enabled(&settings_path(config, &install), &id);
-                            let mut plugin = Plugin::qualified(id.clone(), install.version, install.scope);
-                            plugin.installed_at(install.install_path.and_then(|path| super::proven_dir(&path)));
-                            plugin.installed = Installed::Yes { enabled };
-                            out.rows.push(plugin);
-                        }
-                    }
+    let mut by_settings = HashMap::<PathBuf, Vec<usize>>::new();
+    let mut add = |id: String, install: Install| {
+        let scope = install.scope.as_deref().unwrap_or("user");
+        let path = settings_path(scope, install.project_path.as_deref().unwrap_or(&cwd), Some(config)).expect("configured Claude home");
+        by_settings.entry(path).or_default().push(out.rows.len());
+        let local = install.install_path.as_deref().and_then(super::proven_dir);
+        out.rows.push(Plugin::installed(id, install.version, install.scope, None, local));
+    };
+    let result = match value.get("version").and_then(Value::as_u64) {
+        Some(2) => serde_json::from_value::<InstalledRegistry<Vec<Install>>>(value).map(|registry| {
+            for (id, installs) in registry.plugins.into_iter().filter(|(id, _)| !id.ends_with("@builtin")) {
+                for install in installs.into_iter().filter(|install| visible(install, &cwd, git)) {
+                    add(id.clone(), install);
                 }
             }
-            Err(err) => out.notices.push(format!("Invalid Claude plugin registry: {err}")),
-        },
-        Some(1) => match serde_json::from_value::<LegacyRegistry>(value) {
-            Ok(registry) => {
-                out.rows.extend(registry.plugins.into_iter().filter(|(id, _)| !id.ends_with("@builtin")).map(|(id, install)| {
-                    let enabled = enabled(&config.join("settings.json"), &id);
-                    let mut plugin = Plugin::qualified(id, install.version, Some("user".into()));
-                    plugin.installed_at(install.install_path.and_then(|path| super::proven_dir(&path)));
-                    plugin.installed = Installed::Yes { enabled };
-                    plugin
-                }));
+        }),
+        Some(1) => serde_json::from_value::<InstalledRegistry<LegacyInstall>>(value).map(|registry| {
+            for (id, install) in registry.plugins.into_iter().filter(|(id, _)| !id.ends_with("@builtin")) {
+                add(id, Install { scope: Some("user".into()), project_path: None, version: install.version, install_path: install.install_path });
             }
-            Err(err) => out.notices.push(format!("Invalid Claude plugin registry: {err}")),
-        },
-        Some(version) => out.notices.push(format!("Claude's installed plugin registry uses unsupported version {version}.")),
-        None => out.notices.push("Claude's installed plugin registry has no supported version.".into()),
+        }),
+        Some(version) => return out.notices.push(format!("Claude's installed plugin registry uses unsupported version {version}.")),
+        None => return out.notices.push("Claude's installed plugin registry has no supported version.".into()),
+    };
+    if let Err(err) = result { out.notices.push(format!("Invalid Claude plugin registry: {err}")); }
+    for (path, indices) in by_settings {
+        let enabled = read_enabled(&path);
+        for index in indices {
+            let row = &mut out.rows[index];
+            row.installed = Installed::Yes { enabled: enabled(&row.id) };
+        }
     }
 }
 
-fn settings_path(config: &Path, install: &Install) -> PathBuf {
-    match (install.scope.as_deref(), &install.project_path) {
-        (Some("project"), Some(project)) => project.join(".claude").join("settings.json"),
-        (Some("local"), Some(project)) => project.join(".claude").join("settings.local.json"),
-        _ => config.join("settings.json"),
-    }
+fn settings_path(scope: &str, cwd: &Path, config: Option<&Path>) -> Option<PathBuf> {
+    Some(match scope {
+        "project" => cwd.join(".claude").join("settings.json"),
+        "local" => cwd.join(".claude").join("settings.local.json"),
+        _ => config?.join("settings.json"),
+    })
 }
 
-fn enabled(settings: &Path, id: &str) -> Option<bool> {
-    match read_json::<Value>(settings) {
-        Ok(None) => Some(true),
-        Ok(Some(value)) => match value.get("enabledPlugins") {
-            None => Some(true),
-            Some(Value::Object(plugins)) => match plugins.get(id) {
-                None => Some(true),
-                Some(Value::Bool(enabled)) => Some(*enabled),
-                Some(_) => None,
-            },
-            Some(_) => None,
-        },
-        Err(_) => None,
+fn read_enabled(path: &Path) -> impl Fn(&str) -> Option<bool> {
+    let settings = read_json::<Value>(path).ok().map(Option::unwrap_or_default);
+    move |id| match settings.as_ref()?.get("enabledPlugins") {
+        Some(plugins) => plugins.as_object()?.get(id).map_or(Some(true), Value::as_bool),
+        None => Some(true),
     }
 }
 
 pub(super) fn scope_enabled(scope: &str, cwd: &Path, config: Option<&Path>, id: &str) -> Option<bool> {
-    let path = match scope {
-        "project" => cwd.join(".claude").join("settings.json"),
-        "local" => cwd.join(".claude").join("settings.local.json"),
-        _ => config?.join("settings.json"),
-    };
-    enabled(&path, id)
+    read_enabled(&settings_path(scope, cwd, config)?)(id)
 }
 
 fn read_catalogs(path: &Path, installed: &mut [Plugin], out: &mut Listing) {
@@ -110,6 +88,7 @@ fn read_catalogs(path: &Path, installed: &mut [Plugin], out: &mut Listing) {
         Ok(_) => return out.notices.push("No Claude plugin marketplaces are cached.".into()),
         Err(err) => return out.notices.push(format!("Could not read Claude's plugin marketplaces: {err}", err = err.message)),
     };
+    let mut catalog = catalog_reader(installed);
     for (name, marketplace) in marketplaces {
         let Some(location) = marketplace.get("installLocation").and_then(Value::as_str).map(Path::new).filter(|p| p.is_absolute()) else {
             out.notices.push(format!("No local catalog for marketplace {name}."));
@@ -126,16 +105,16 @@ fn read_catalogs(path: &Path, installed: &mut [Plugin], out: &mut Listing) {
             }
             location.join(manifest)
         };
-        let root = if location.is_dir() { location.to_owned() } else { path.parent().map_or_else(|| location.to_owned(), Path::to_owned) };
-        catalog(out, &path, &name, installed, Some(&root));
-        out.rows.retain(|plugin| !plugin.id.ends_with("@builtin"));
+        let root = if location.is_dir() { location } else { path.parent().unwrap_or(location) };
+        catalog(out, &path, &name, Some(root));
     }
+    out.rows.retain(|plugin| !plugin.id.ends_with("@builtin"));
 }
 
 fn visible(install: &Install, cwd: &Path, git: Option<&Path>) -> bool {
     match (install.scope.as_deref(), &install.project_path) {
         (Some("project" | "local"), Some(project)) => {
-            let project = omgui_exec::paths::canonicalize(project).unwrap_or_else(|_| project.clone());
+            let project = super::canonical(project);
             cwd.starts_with(&project) || git.is_some_and(|git| git_root(&project) == Some(git))
         }
         (Some("project" | "local"), None) => false,
@@ -151,23 +130,12 @@ fn git_root(path: &Path) -> Option<&Path> {
 }
 
 #[derive(Deserialize)]
-struct Registry {
-    plugins: BTreeMap<String, Vec<Install>>,
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Install {
     scope: Option<String>,
     project_path: Option<PathBuf>,
     version: Option<String>,
-    #[serde(rename = "installPath", default)]
     install_path: Option<PathBuf>,
-}
-
-#[derive(Deserialize)]
-struct LegacyRegistry {
-    plugins: BTreeMap<String, LegacyInstall>,
 }
 
 #[derive(Deserialize)]

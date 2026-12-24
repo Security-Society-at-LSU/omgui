@@ -1,4 +1,4 @@
-use crate::{DecisionStatus, Draft, ElementKind, IntoAttrs, NodeId, PatchSink, TextUpdate, Value, attr, schema::TEXT};
+use crate::{DecisionStatus, Dom, Draft, ElementKind, IntoAttrs, NodeId, PatchSink, TextUpdate, Value, attr, schema::TEXT};
 use omgui_util_api::{error::Result, time::now_ms};
 
 #[derive(Clone, Copy)]
@@ -51,12 +51,18 @@ impl<'a> DomWriter<'a> {
         self.ts.unwrap_or_else(now_ms)
     }
 
+    pub fn read(&self, f: &mut dyn FnMut(&Dom)) { self.sink.read(f); }
+
     pub fn commit(&self, draft: Draft) -> Result<NodeId> {
         Ok(self.sink.commit_at(draft, self.now())?.node)
     }
 
     pub fn reconcile_text(&self, node: NodeId, update: TextUpdate<'_>) -> Result<()> {
         self.sink.reconcile_text_at(node, update, self.now()).map(drop)
+    }
+
+    pub fn set_if_some(&self, node: NodeId, name: &str, value: Option<impl Into<Value>>) -> Result<()> {
+        value.map_or(Ok(()), |value| self.set(node, name, value))
     }
 
     pub fn close(&self, node: NodeId, status: impl Into<Value>) -> Result<()> {
@@ -69,9 +75,7 @@ impl<'a> DomWriter<'a> {
         if !by.is_empty() {
             self.set(decision, attr::BY, by)?;
         }
-        if let Some(reason) = reason {
-            self.set(decision, attr::REASON, reason)?;
-        }
+        self.set_if_some(decision, attr::REASON, reason)?;
         self.close(decision, DecisionStatus::Answered)
     }
 

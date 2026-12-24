@@ -1,4 +1,4 @@
-use super::{HARNESS, canonical, str_at};
+use super::{HARNESS, canonical, mapper, str_at};
 use omgui_codec::residual::{join_parts, split_parts};
 use omgui_codec::native::{NativeCodec, NativeSession};
 use omgui_codec::native;
@@ -33,13 +33,10 @@ fn format_error(line: usize, detail: impl std::fmt::Display) -> Error {
 }
 
 fn take_str(obj: &mut Obj, key: &str) -> Option<String> {
-    match obj.remove(key)? {
-        Json::String(s) => Some(s),
-        other => {
-            obj.insert(key.to_owned(), other);
-            None
-        }
-    }
+    let (key, value) = obj.remove_entry(key)?;
+    if let Json::String(text) = value { return Some(text) }
+    obj.insert(key, value);
+    None
 }
 
 fn is_text_part(part: &Obj) -> bool {
@@ -88,8 +85,8 @@ impl NativeCodec for CodexNative {
 
 pub(super) fn import(reader: impl BufRead, sink: &dyn PatchSink, node: &str) -> Result<()> {
     let mut importer = Importer {
-        sink, node, ts: 0, session: None, turn: None, calls: HashMap::new(), evidence: HashMap::new(),
-        turns: Vec::new(), covered: 0, model: None, effort: None, mode: None,
+        writer: DomWriter::new(sink).at(0), node, session: None, turn: None, calls: HashMap::new(),
+        turns: Vec::new(), model: None, effort: None, mode: None,
     };
     for (index, line) in reader.lines().enumerate() {
         let line = line?;
@@ -97,9 +94,7 @@ pub(super) fn import(reader: impl BufRead, sink: &dyn PatchSink, node: &str) -> 
             importer.line(index, &line)?;
         }
     }
-    if importer.session.is_none() {
-        return fail(Errc::Parse, "the rollout has no session_meta line");
-    }
+    Errc::Parse.reject_if(importer.session.is_none(), "the rollout has no session_meta line")?;
     importer.close_turn(TurnStatus::Cancelled)
 }
 
@@ -118,6 +113,10 @@ struct Line {
 }
 
 impl Line {
+    fn metadata(&self) -> Option<&Json> {
+        self.rest.get(OMGUI_KEY).or_else(|| self.rest.get(LEGACY_KEY))
+    }
+
     fn residual(mut self) -> String {
         self.rest.insert("payload".to_owned(), Json::Object(self.payload));
         canonical(Json::Object(self.rest))
@@ -131,41 +130,34 @@ enum CallLine {
     LocalShell,
 }
 
-#[derive(Default)]
-struct Evidence {
+struct Call {
+    node: NodeId,
     item: bool,
     flagged: bool,
 }
 
 struct Importer<'a> {
-    sink: &'a dyn PatchSink,
+    writer: DomWriter<'a>,
     node: &'a str,
-    ts: i64,
     session: Option<NodeId>,
     turn: Option<Turn>,
-    calls: HashMap<String, NodeId>,
-    evidence: HashMap<NodeId, Evidence>,
+    calls: HashMap<String, Call>,
     turns: Vec<NodeId>,
-    covered: usize,
     model: Option<String>,
     effort: Option<String>,
     mode: Option<SessionMode>,
 }
 
-impl<'a> Importer<'a> {
-    fn w(&self) -> DomWriter<'a> {
-        DomWriter::new(self.sink).at(self.ts)
-    }
-
+impl Importer<'_> {
     fn put(&self, parent: NodeId, kind: E, mut attrs: Attrs, text: String, l: Line) -> Result<NodeId> {
         attrs.extend([(X_LINE, l.at.into()), (X_CODEX, l.residual().into())]);
-        self.w().insert(parent, kind, attrs, text)
+        self.writer.insert(parent, kind, attrs, text)
     }
 
     fn line(&mut self, index: usize, raw: &str) -> Result<()> {
         let Json::Object(mut rest) = serde_json::from_str(raw).map_err(|e| format_error(index, e))? else { return Err(format_error(index, "not a JSON object")) };
         if let Some(ts) = rest.get("timestamp").and_then(Json::as_str).and_then(parse_iso_ms) {
-            self.ts = ts;
+            self.writer = self.writer.at(ts);
         }
         let kind = rest.get("type").and_then(Json::as_str).unwrap_or_default().to_owned();
         let sub = rest.get("payload").and_then(|p| str_at(p, "type")).map(str::to_owned);
@@ -175,7 +167,7 @@ impl<'a> Importer<'a> {
                 return Err(format_error(index, "the rollout doesn't start with session_meta"));
             }
             let Some(Json::Object(mut payload)) = rest.remove("payload") else { return Err(format_error(index, "session_meta without payload")) };
-            let created = payload.get("timestamp").and_then(Json::as_str).and_then(parse_iso_ms).unwrap_or(self.ts);
+            let created = payload.get("timestamp").and_then(Json::as_str).and_then(parse_iso_ms).unwrap_or(self.writer.now());
             let native = take_str(&mut payload, "id").ok_or_else(|| format_error(index, "session_meta without id"))?;
             let mut attrs: Attrs = vec![(attr::ID, native.as_str().into()), (attr::HARNESS, HARNESS.into()), (attr::NODE, self.node.into())];
             attrs.extend([(attr::CREATED, created.into()), (attr::SCHEMA, i64::from(SCHEMA_VERSION).into())]);
@@ -196,9 +188,9 @@ impl<'a> Importer<'a> {
                 ("response_item", "local_shell_call") => self.call(l, CallLine::LocalShell)?,
                 ("response_item", "function_call_output" | "custom_tool_call_output") => self.output(l)?,
                 ("compacted", _) => self.compacted(session, l)?,
-                ("event_msg", "task_started" | "turn_started") => self.task_started(session, l)?,
+                ("event_msg", "task_started" | "turn_started") => self.start_turn(session, Some(l))?,
                 ("event_msg", "task_complete" | "turn_complete") => {
-                    let failed = l.rest.get(OMGUI_KEY).or_else(|| l.rest.get(LEGACY_KEY)).and_then(|x| str_at(x, "status")) == Some("error");
+                    let failed = l.metadata().and_then(|x| str_at(x, "status")) == Some("error");
                     self.task_end(l, if failed { TurnStatus::Error } else { TurnStatus::Done })?
                 }
                 ("event_msg", "turn_aborted") => self.task_end(l, TurnStatus::Cancelled)?,
@@ -216,17 +208,13 @@ impl<'a> Importer<'a> {
         let parent = self.turn.as_ref().map_or(session, |t| t.node);
         let ty = sub.map_or_else(|| kind.clone(), |sub| format!("{kind}:{sub}"));
         let attrs: Attrs = vec![(attr::HARNESS, HARNESS.into()), (attr::TYPE, ty.into()), (X_LINE, at.into())];
-        self.w().insert(parent, E::Ext, attrs, raw).map(drop)
+        self.writer.insert(parent, E::Ext, attrs, raw).map(drop)
     }
 
     fn turn_for(&mut self, prompt: bool, replied: bool) -> Result<NodeId> {
         if self.turn.as_ref().is_none_or(|t| prompt && t.implicit && t.replied) {
-            self.close_turn(TurnStatus::Done)?;
             let Some(session) = self.session else { return fail(Errc::Parse, "no session") };
-            let attrs: Attrs = vec![(attr::STATUS, TurnStatus::Running.into()), (attr::STARTED, self.ts.into()), (X_IMPLICIT, true.into())];
-            let node = self.w().insert(session, E::Turn, attrs, "")?;
-            self.turns.push(node);
-            self.turn = Some(Turn { node, id: None, implicit: true, replied: false, open_calls: Vec::new() });
+            self.start_turn(session, None)?;
         }
         let Some(turn) = self.turn.as_mut() else { return fail(Errc::Parse, "no turn") };
         turn.replied |= replied;
@@ -236,25 +224,25 @@ impl<'a> Importer<'a> {
     fn close_turn(&mut self, status: TurnStatus) -> Result<()> {
         let Some(turn) = self.turn.take() else { return Ok(()) };
         for call in &turn.open_calls {
-            self.w().set(*call, attr::STATUS, CallStatus::Cancelled)?;
+            self.writer.set(*call, attr::STATUS, CallStatus::Cancelled)?;
         }
-        self.w().set(turn.node, attr::STATUS, if turn.implicit { TurnStatus::Done } else { status })
+        self.writer.set(turn.node, attr::STATUS, if turn.implicit { TurnStatus::Done } else { status })
     }
 
     fn message(&mut self, mut l: Line, thinking: bool) -> Result<bool> {
-        let injected = l.payload.get("content").and_then(Json::as_array).is_some_and(|parts| {
+        let injected = || l.payload.get("content").and_then(Json::as_array).is_some_and(|parts| {
             let mut texts = parts.iter().filter_map(|p| str_at(p, "text")).peekable();
             texts.peek().is_some() && texts.all(|t| INJECTED.iter().any(|prefix| t.starts_with(prefix)))
         });
-        let (text, lengths) = match thinking {
-            true => take_parts(&mut l.payload, &["summary", "content"], REASONING),
-            false => take_parts(&mut l.payload, &["content"], ""),
-        };
         let role = match l.payload.get("role").and_then(Json::as_str) {
             _ if thinking => Role::Assistant,
             Some("assistant") => Role::Assistant,
-            Some("user") if !injected => Role::User,
+            Some("user") if !injected() => Role::User,
             _ => Role::System,
+        };
+        let (text, lengths) = match thinking {
+            true => take_parts(&mut l.payload, &["summary", "content"], REASONING),
+            false => take_parts(&mut l.payload, &["content"], ""),
         };
         let id = take_str(&mut l.payload, "id");
         let parent = self.turn_for(role == Role::User, role == Role::Assistant)?;
@@ -286,38 +274,40 @@ impl<'a> Importer<'a> {
         let call = self.put(parent, E::Call, attrs, String::new(), l)?;
         if let Some(input) = input {
             let format: Attrs = (kind == CallLine::Custom).then(|| (attr::FORMAT, "text".into())).into_iter().collect();
-            self.w().insert(call, E::Input, format, input)?;
+            self.writer.insert(call, E::Input, format, input)?;
         }
         if let Some(key) = key {
-            self.calls.insert(key, call);
+            self.calls.insert(key, Call { node: call, item: false, flagged: false });
         }
         self.turn.iter_mut().for_each(|t| t.open_calls.push(call));
         Ok(true)
     }
 
     fn output(&mut self, mut l: Line) -> Result<bool> {
-        let Some(call) = l.payload.get("call_id").and_then(Json::as_str).and_then(|id| self.calls.get(id)).copied() else { return Ok(false) };
-        l.payload.remove("call_id");
+        let Some(call) = take_str(&mut l.payload, "call_id").and_then(|id| self.calls.get_mut(&id)) else { return Ok(false) };
         let mut attrs = Attrs::new();
-        let text = match l.payload.get("output") {
+        let text = match l.payload.get_mut("output") {
             Some(Json::String(_)) => take_str(&mut l.payload, "output").unwrap_or_default(),
             Some(Json::Array(_)) => {
                 let (text, lengths) = take_parts(&mut l.payload, &["output"], "");
                 attrs.push((X_PARTS, Value::List(lengths)));
                 text
             }
-            Some(other) => canonical(other.clone()),
+            Some(other) => {
+                other.sort_all_objects();
+                other.to_string()
+            }
             None => String::new(),
         };
-        let is_error = l.rest.get(OMGUI_KEY).or_else(|| l.rest.get(LEGACY_KEY)).and_then(|x| x.get("is_error")).and_then(Json::as_bool) == Some(true);
+        let is_error = l.metadata().and_then(|x| x.get("is_error")).and_then(Json::as_bool) == Some(true);
         attrs.extend(is_error.then(|| (attr::IS_ERROR, true.into())));
+        call.flagged |= is_error;
+        let (call, item) = (call.node, call.item);
         self.put(call, E::Result, attrs, text, l)?;
-        let evidence = self.evidence.entry(call).or_default();
-        evidence.flagged |= is_error;
-        match (evidence.item, is_error) {
+        match (item, is_error) {
             (true, false) => {}
-            (true, true) => self.w().set(call, attr::STATUS, CallStatus::Error)?,
-            (false, _) => self.w().close(call, if is_error { CallStatus::Error } else { CallStatus::Done })?,
+            (true, true) => self.writer.set(call, attr::STATUS, CallStatus::Error)?,
+            (false, _) => self.writer.close(call, if is_error { CallStatus::Error } else { CallStatus::Done })?,
         }
         self.turn.iter_mut().for_each(|t| t.open_calls.retain(|c| *c != call));
         Ok(true)
@@ -326,42 +316,33 @@ impl<'a> Importer<'a> {
     fn item_completed(&mut self, l: &Line) -> Result<()> {
         let Some(item) = l.payload.get("item") else { return Ok(()) };
         if str_at(item, "type") != Some("CommandExecution") { return Ok(()); }
-        let Some(call) = str_at(item, "id").and_then(|id| self.calls.get(id)).copied() else { return Ok(()) };
+        let Some(call) = str_at(item, "id").and_then(|id| self.calls.get_mut(id)) else { return Ok(()) };
+        call.item = true;
         let exit_code = item.get("exit_code").and_then(Json::as_i64);
-        let status = match str_at(item, "status") {
-            Some("failed") => Some(CallStatus::Error),
-            Some("declined" | "interrupted") => Some(CallStatus::Cancelled),
-            _ if exit_code.is_some_and(|code| code != 0) => Some(CallStatus::Error),
-            Some("completed") => Some(CallStatus::Done),
-            _ => None,
+        let status = if call.flagged { Some(CallStatus::Error) } else {
+            mapper::call_status(item, exit_code).or_else(|| (item["status"] == "completed").then_some(CallStatus::Done))
         };
-        let evidence = self.evidence.entry(call).or_default();
-        evidence.item = true;
-        let status = if evidence.flagged { Some(CallStatus::Error) } else { status };
-        let w = self.w();
-        if let Some(started) = l.payload.get("started_at_ms").and_then(Json::as_i64) {
-            w.set(call, attr::STARTED, started)?;
-        }
+        let call = call.node;
+        let w = self.writer;
+        w.set_if_some(call, attr::STARTED, l.payload.get("started_at_ms").and_then(Json::as_i64))?;
         match status {
             Some(status) => w.set(call, attr::STATUS, status)?,
             None => w.clear(call, attr::STATUS)?,
         }
-        w.set(call, attr::ENDED, l.payload.get("completed_at_ms").and_then(Json::as_i64).unwrap_or(self.ts))?;
+        w.set(call, attr::ENDED, l.payload.get("completed_at_ms").and_then(Json::as_i64).unwrap_or(self.writer.now()))?;
         self.turn.iter_mut().for_each(|t| t.open_calls.retain(|c| *c != call));
         Ok(())
     }
 
     fn compacted(&mut self, session: NodeId, mut l: Line) -> Result<bool> {
         let summary = take_str(&mut l.payload, "message").unwrap_or_default();
-        let covers = self.turns[self.covered..].iter().map(|t| Value::from(*t)).collect();
-        self.covered = self.turns.len();
-        let attrs: Attrs = vec![(attr::COVERS, Value::List(covers)), (attr::CREATED, self.ts.into())];
+        let attrs = mapper::compaction(&mut self.turns, self.writer.now());
         self.put(session, E::Compaction, attrs, summary, l).map(|_| true)
     }
 
     fn turn_context(&mut self, session: NodeId, payload: Option<&Json>) -> Result<()> {
         let Some(payload) = payload else { return Ok(()) };
-        let w = self.w();
+        let w = self.writer;
         for (field, name, key) in [(&mut self.model, attr::MODEL, "model"), (&mut self.effort, attr::EFFORT, "effort")] {
             if let Some(value) = str_at(payload, key)
                 && field.as_deref() != Some(value)
@@ -379,47 +360,45 @@ impl<'a> Importer<'a> {
         Ok(())
     }
 
-    fn task_started(&mut self, session: NodeId, mut l: Line) -> Result<bool> {
-        let id = take_str(&mut l.payload, "turn_id");
-        self.close_turn(TurnStatus::Cancelled)?;
-        let mut attrs: Attrs = vec![(attr::STATUS, TurnStatus::Running.into()), (attr::STARTED, self.ts.into())];
+    fn start_turn(&mut self, session: NodeId, mut line: Option<Line>) -> Result<bool> {
+        let implicit = line.is_none();
+        let id = line.as_mut().and_then(|l| take_str(&mut l.payload, "turn_id"));
+        self.close_turn(if implicit { TurnStatus::Done } else { TurnStatus::Cancelled })?;
+        let mut attrs: Attrs = vec![(attr::STATUS, TurnStatus::Running.into()), (attr::STARTED, self.writer.now().into())];
         attrs.extend(id.as_deref().map(|id| (attr::ID, id.into())));
-        let node = self.put(session, E::Turn, attrs, String::new(), l)?;
+        attrs.extend(implicit.then(|| (X_IMPLICIT, true.into())));
+        let node = match line {
+            Some(l) => self.put(session, E::Turn, attrs, String::new(), l)?,
+            None => self.writer.insert(session, E::Turn, attrs, "")?,
+        };
         self.turns.push(node);
-        self.turn = Some(Turn { node, id, implicit: false, replied: false, open_calls: Vec::new() });
+        self.turn = Some(Turn { node, id, implicit, replied: false, open_calls: Vec::new() });
         Ok(true)
     }
 
     fn task_end(&mut self, mut l: Line, status: TurnStatus) -> Result<bool> {
         let Some(turn) = &self.turn else { return Ok(false) };
-        let (node, id) = (turn.node, turn.id.clone());
-        match (id.as_deref(), l.payload.get("turn_id").and_then(Json::as_str)) {
+        let node = turn.node;
+        match (turn.id.as_deref(), l.payload.get("turn_id").and_then(Json::as_str)) {
             (Some(expected), Some(actual)) if expected != actual => return Ok(false),
             (Some(_), Some(_)) => drop(l.payload.remove("turn_id")),
             _ => {}
         }
-        let (at, w) = (l.at, self.w());
+        let (at, w) = (l.at, self.writer);
         w.set(node, X_CODEX_END, l.residual())?;
         w.set(node, X_LINE_END, at)?;
-        w.set(node, attr::ENDED, self.ts)?;
+        w.set(node, attr::ENDED, self.writer.now())?;
         self.close_turn(status).map(|()| true)
     }
 
     fn token_count(&mut self, l: Line) -> Result<bool> {
         let last = l.payload.get("info").and_then(|info| info.get("last_token_usage"));
         let (Some(usage), Some(turn)) = (last.and_then(Json::as_object), &self.turn) else { return Ok(false) };
-        let names = [
-            ("input_tokens", attr::INPUT_TOKENS),
-            ("output_tokens", attr::OUTPUT_TOKENS),
-            ("cached_input_tokens", attr::CACHE_READ_TOKENS),
-            ("cache_write_input_tokens", attr::CACHE_WRITE_TOKENS),
-            ("total_tokens", attr::TOTAL_TOKENS),
-        ];
         let mode = match l.rest.get(OMGUI_KEY).and_then(|value| str_at(value, "usage_mode")) {
             Some("cumulative") => UsageMode::Cumulative,
             _ => UsageMode::Step,
         };
-        let attrs = names.iter().filter_map(|(key, name)| Some((*name, usage.get(*key)?.as_i64()?.into())))
+        let attrs = mapper::TOKEN_COUNTERS.into_iter().filter_map(|(_, key, name)| Some((name, usage.get(key)?.as_i64()?.into())))
             .chain([(USAGE_MODE, mode.as_str().into())]).collect();
         self.put(turn.node, E::Usage, attrs, String::new(), l).map(|_| true)
     }
@@ -469,11 +448,7 @@ fn call_id(call: &Node) -> String {
 
 impl Exporter<'_> {
     fn line_of(&self, kind: &str, payload: Json) -> Obj {
-        let mut line = Obj::new();
-        insert(&mut line, "timestamp", format_iso_ms(self.ts));
-        insert(&mut line, "type", kind);
-        insert(&mut line, "payload", payload);
-        line
+        [("timestamp".into(), format_iso_ms(self.ts).into()), ("type".into(), kind.into()), ("payload".into(), payload)].into_iter().collect()
     }
 
     fn line_or(&self, node: &Node, kind: &str, payload: impl FnOnce() -> Json) -> Result<Obj> {
@@ -497,31 +472,36 @@ impl Exporter<'_> {
 
     fn node(&mut self, node: &Node) -> Result<()> {
         let at = node.int_attr(X_LINE);
-        match node.kind {
-            E::Session => {
-                self.session(node, at)?;
-                self.dom.children(node.id).try_for_each(|child| self.node(child))
-            }
-            E::Turn => self.turn(node, at),
-            E::Message => self.message(node, at),
-            E::Call => self.call(node, at),
+        let line = match node.kind {
+            E::Session => self.session(node)?,
+            E::Turn => return self.turn(node, at),
+            E::Message => self.message(node)?,
+            E::Call => return self.call(node, at),
             E::Compaction => {
                 self.stamp(node, attr::CREATED);
                 let mut line = self.line_or(node, "compacted", || json!({}))?;
                 insert(payload_mut(&mut line), "message", node.text.as_str());
-                self.push_line(at, line);
-                Ok(())
+                line
             }
-            E::Usage => self.usage(node, at),
+            E::Usage => match residual(node, X_CODEX)? {
+                Some(line) => line,
+                None if self.dom.get(node.parent).is_some_and(|p| p.kind == E::Turn) => self.usage(node),
+                None => return Ok(()),
+            },
             E::Ext if at.is_some() && node.str_attr(attr::HARNESS) == Some(HARNESS) => {
                 self.push(at, node.text.clone());
-                Ok(())
+                return Ok(());
             }
-            _ => Ok(()),
+            _ => return Ok(()),
+        };
+        self.push_line(at, line);
+        if node.kind == E::Session {
+            self.dom.children(node.id).try_for_each(|child| self.node(child))?;
         }
+        Ok(())
     }
 
-    fn session(&mut self, node: &Node, at: Option<i64>) -> Result<()> {
+    fn session(&self, node: &Node) -> Result<Obj> {
         let id = node.str_attr(attr::NATIVE_ID).or(node.str_attr(attr::ID)).unwrap_or_default();
         let mut line = self.line_or(node, "session_meta", || {
             json!({
@@ -534,8 +514,7 @@ impl Exporter<'_> {
         if let Some(cwd) = node.str_attr(attr::CWD) {
             insert(payload, "cwd", cwd);
         }
-        self.push_line(at, line);
-        Ok(())
+        Ok(line)
     }
 
     fn turn(&mut self, node: &Node, at: Option<i64>) -> Result<()> {
@@ -553,34 +532,32 @@ impl Exporter<'_> {
         self.dom.children(node.id).try_for_each(|child| self.node(child))?;
         self.stamp(node, attr::ENDED);
         let status = node.str_attr(attr::STATUS).and_then(TurnStatus::parse);
-        let end = match residual(node, X_CODEX_END)? {
+        let mut end = match residual(node, X_CODEX_END)? {
             Some(mut line) => {
                 let payload = payload_mut(&mut line);
                 if let (false, Some(id)) = (payload.contains_key("turn_id"), id) {
                     insert(payload, "turn_id", id);
                 }
-                Some(line)
+                line
             }
-            None if implicit => None,
+            None if implicit => return Ok(()),
             None => {
                 let payload = match status {
                     Some(TurnStatus::Done | TurnStatus::Error) => json!({ "type": "task_complete", "turn_id": turn_id, "last_agent_message": null }),
                     Some(TurnStatus::Cancelled) => json!({ "type": "turn_aborted", "turn_id": turn_id, "reason": "interrupted" }),
                     _ => return Ok(()),
                 };
-                Some(self.line_of("event_msg", payload))
+                self.line_of("event_msg", payload)
             }
         };
-        if let Some(mut line) = end {
-            if status == Some(TurnStatus::Error) {
-                insert(&mut line, OMGUI_KEY, json!({ "status": "error" }));
-            }
-            self.push_line(node.int_attr(X_LINE_END), line);
+        if status == Some(TurnStatus::Error) {
+            insert(&mut end, OMGUI_KEY, json!({ "status": "error" }));
         }
+        self.push_line(node.int_attr(X_LINE_END), end);
         Ok(())
     }
 
-    fn message(&mut self, node: &Node, at: Option<i64>) -> Result<()> {
+    fn message(&self, node: &Node) -> Result<Obj> {
         let thinking = node.is_thinking();
         let mut line = match residual(node, X_CODEX)? {
             Some(mut line) => {
@@ -604,8 +581,7 @@ impl Exporter<'_> {
         if let Some(id) = node.str_attr(attr::ID) {
             insert(payload_mut(&mut line), "id", id);
         }
-        self.push_line(at, line);
-        Ok(())
+        Ok(line)
     }
 
     fn call(&mut self, node: &Node, at: Option<i64>) -> Result<()> {
@@ -670,30 +646,23 @@ impl Exporter<'_> {
         Ok(())
     }
 
-    fn usage(&mut self, node: &Node, at: Option<i64>) -> Result<()> {
-        if let Some(line) = residual(node, X_CODEX)? {
-            self.push_line(at, line);
-            return Ok(());
+    fn usage(&self, node: &Node) -> Obj {
+        let mut usage = json!({ "reasoning_output_tokens": 0 });
+        for (_, key, name) in mapper::TOKEN_COUNTERS {
+            usage[key] = match (name, node.int_attr(name)) {
+                (attr::TOTAL_TOKENS, None) => node.int_attr(attr::INPUT_TOKENS).unwrap_or(0).saturating_add(node.int_attr(attr::OUTPUT_TOKENS).unwrap_or(0)),
+                (attr::CACHE_WRITE_TOKENS, None) => continue,
+                (_, value) => value.unwrap_or(0),
+            }.into();
         }
-        if !self.dom.get(node.parent).is_some_and(|p| p.kind == E::Turn) {
-            return Ok(());
-        }
-        let count = |name| node.int_attr(name).unwrap_or(0);
-        let (input, output) = (count(attr::INPUT_TOKENS), count(attr::OUTPUT_TOKENS));
-        let mut usage = json!({
-            "input_tokens": input, "cached_input_tokens": count(attr::CACHE_READ_TOKENS), "output_tokens": output,
-            "reasoning_output_tokens": 0, "total_tokens": node.int_attr(attr::TOTAL_TOKENS).unwrap_or_else(|| input.saturating_add(output)),
-        });
-        if let (Some(write), Some(obj)) = (node.int_attr(attr::CACHE_WRITE_TOKENS), usage.as_object_mut()) {
-            insert(obj, "cache_write_input_tokens", write);
-        }
-        let info = json!({ "total_token_usage": usage.clone(), "last_token_usage": usage, "model_context_window": null });
-        let mut line = self.line_of("event_msg", json!({ "type": "token_count", "info": info, "rate_limits": null }));
+        let mut event = json!({ "type": "token_count", "info": { "model_context_window": null }, "rate_limits": null });
+        event["info"]["total_token_usage"] = usage.clone();
+        event["info"]["last_token_usage"] = usage;
+        let mut line = self.line_of("event_msg", event);
         if node.str_attr(USAGE_MODE) == Some(UsageMode::Cumulative.as_str()) {
             insert(&mut line, OMGUI_KEY, json!({ "usage_mode": UsageMode::Cumulative.as_str() }));
         }
-        self.push_line(at, line);
-        Ok(())
+        line
     }
 }
 
@@ -702,7 +671,6 @@ mod tests {
     use super::*;
     use crate::mapper::Mapper;
     use omgui_session_view::activity_timeline::{RowKind, snapshot};
-    use omgui_harness_runtime::SessionConfig;
     use omgui_core::MemorySink;
 
     #[test]
@@ -713,44 +681,29 @@ mod tests {
 {"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"total_tokens":13,"cached_input_tokens":0},"total_token_usage":{"total_tokens":900},"model_context_window":1000}}}
 {"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":2,"total_tokens":3},"total_token_usage":{"total_tokens":903}}}}
 "#;
-        let imported = MemorySink::new();
-        import(native.as_bytes(), &imported, "fixture").unwrap();
-        let read = |dom: &Dom| {
-            let update = snapshot(dom);
-            let turn = update.rows.into_iter().find(|row| row.kind == RowKind::Turn).unwrap();
+        let check_usage = |dom: &Dom, mode| {
+            let turn = snapshot(dom).rows.into_iter().find(|row| row.kind == RowKind::Turn).unwrap();
             assert_eq!(turn.context, None);
-            turn.usage.unwrap()
+            let usage = turn.usage.unwrap();
+            assert_eq!(usage.mode, mode);
+            assert_eq!(usage.input, Some(12));
+            assert_eq!(usage.total, Some(16));
+            assert_eq!(usage.cache_read, None);
         };
-        let imported_usage = read(&imported.dom());
-        assert_eq!(imported_usage.mode, UsageMode::Step);
-        assert_eq!(imported_usage.input, Some(12));
-        assert_eq!(imported_usage.total, Some(16));
-        assert_eq!(imported_usage.cache_read, None);
+        check_usage(&imported(native), UsageMode::Step);
 
         let live = MemorySink::new();
-        let w = DomWriter::new(&live).at(2);
-        let mut mapper = Mapper::start(&SessionConfig { session_id: "live".into(), ..SessionConfig::default() }, "thread", None, &w).unwrap();
+        let (w, mut mapper) = Mapper::fixture(DomWriter::new(&live).at(2), "live");
         for (method, params) in [
             ("turn/started", json!({"turn":{"id":"t"}})),
             ("thread/tokenUsage/updated", json!({"turnId":"t","tokenUsage":{"last":{"inputTokens":10,"totalTokens":13,"cachedInputTokens":0}}})),
             ("thread/tokenUsage/updated", json!({"turnId":"t","tokenUsage":{"last":{"inputTokens":2,"totalTokens":3}}})),
             ("turn/completed", json!({"turn":{"id":"t","status":"completed"}})),
         ] {
-            mapper.handle(None, method, &params, &w).unwrap();
+            mapper.notify(&w, method, params);
         }
-        let live_usage = read(&live.dom());
-        assert_eq!(live_usage.mode, UsageMode::Cumulative);
-        assert_eq!(live_usage.input, imported_usage.input);
-        assert_eq!(live_usage.total, imported_usage.total);
-        assert_eq!(live_usage.cache_read, None);
+        live.with_dom(|dom| check_usage(dom, UsageMode::Cumulative));
     }
-}
-
-#[cfg(test)]
-mod item_outcome_tests {
-    use super::*;
-    use omgui_session_view::activity_timeline::{RowKind, snapshot};
-    use omgui_core::MemorySink;
 
     const OBSERVED: &str = r#"{"timestamp":"2026-12-12T09:08:34.900Z","type":"session_meta","payload":{"id":"thread-1","timestamp":"2026-12-12T09:08:34.900Z","cwd":"/work","cli_version":"0.177.3"}}
 {"timestamp":"2026-12-12T09:08:34.941Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1","turn_attribution":{"turn_id":"turn-1","turn_trigger":"exec","parent_turn_id":null,"root_turn_id":"turn-1"}}}
@@ -773,6 +726,12 @@ mod item_outcome_tests {
         sink.dom()
     }
 
+    fn exported(dom: &Dom) -> String {
+        let mut bytes = Vec::new();
+        export(dom, &mut bytes).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
     #[test]
     fn non_command_completion_preserves_result_status_and_timing_in_either_order() {
         let start = r#"{"timestamp":"2026-12-12T09:08:34.900Z","type":"session_meta","payload":{"id":"thread-1","cwd":"/work"}}
@@ -784,9 +743,7 @@ mod item_outcome_tests {
             let call = snapshot(&dom).rows.into_iter().find(|row| row.kind == RowKind::Call).unwrap();
             assert_eq!(call.status.as_deref(), Some("done"));
             assert_eq!(call.ended, Some(1_797_066_514_920));
-            let mut exported = Vec::new();
-            export(&dom, &mut exported).unwrap();
-            assert!(String::from_utf8(exported).unwrap().lines().any(|line| line == item));
+            assert!(exported(&dom).lines().any(|line| line == item));
         }
     }
 
@@ -800,9 +757,7 @@ mod item_outcome_tests {
             (None, Some(1_797_066_514_995), Some(1_797_066_514_996)),
         ]);
 
-        let mut exported = Vec::new();
-        export(&dom, &mut exported).unwrap();
-        let exported = String::from_utf8(exported).unwrap();
+        let exported = exported(&dom);
         for kept in OBSERVED.lines().filter(|line| ["world_state", "token_usage_record", "item_completed", "thread_settings_applied"].iter().any(|ty| line.contains(ty))) {
             assert!(exported.lines().any(|line| line == kept), "native line not preserved: {kept}");
         }

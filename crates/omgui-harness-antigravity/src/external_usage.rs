@@ -5,17 +5,12 @@ use std::path::{Path, PathBuf};
 
 const ATTEMPTS: usize = 3;
 
-pub(crate) struct Call {
-    pub source: &'static str,
+pub(crate) struct Call<'a> {
     pub id: String,
-    pub provider: &'static str,
-    pub model: String,
+    pub model: &'a str,
     pub ts: i64,
-    pub input: u64,
-    pub output: u64,
-    pub cache_read: u64,
-    pub session_id: Option<String>,
-    pub session_file: Option<PathBuf>,
+    pub tokens: crate::usage::Tokens,
+    pub parent: Option<&'a omgui_harness_api::UsageParent>,
 }
 
 pub(crate) fn agent_dir() -> Option<PathBuf> {
@@ -25,12 +20,12 @@ pub(crate) fn agent_dir() -> Option<PathBuf> {
         .or_else(|| omgui_exec::paths::home().map(|home| home.join(".omp").join("agent")))
 }
 
-pub(crate) fn append(agent_dir: &Path, call: &Call) -> std::io::Result<()> {
+pub(crate) fn append(agent_dir: &Path, call: &Call<'_>) -> std::io::Result<()> {
     append_with(agent_dir, call, || {})
 }
 
-pub(crate) fn append_with(agent_dir: &Path, call: &Call, mut before_write: impl FnMut()) -> std::io::Result<()> {
-    if call.input == 0 && call.output == 0 && call.cache_read == 0 {
+pub(crate) fn append_with(agent_dir: &Path, call: &Call<'_>, mut before_write: impl FnMut()) -> std::io::Result<()> {
+    if call.tokens.empty() {
         return Ok(());
     }
     let dir = agent_dir.join("tokenmunchers");
@@ -39,20 +34,20 @@ pub(crate) fn append_with(agent_dir: &Path, call: &Call, mut before_write: impl 
     }
     let mut line = json!({
         "v": 1,
-        "source": call.source,
+        "source": "agy",
         "id": call.id,
-        "provider": call.provider,
+        "provider": "google-antigravity",
         "model": call.model,
         "ts": call.ts,
-        "input_tokens": call.input,
-        "output_tokens": call.output,
-        "cache_read_tokens": call.cache_read,
+        "input_tokens": call.tokens.input,
+        "output_tokens": call.tokens.output,
+        "cache_read_tokens": call.tokens.cache_read,
     });
-    if let Some(session_id) = &call.session_id {
-        line["session_id"] = Value::from(session_id.as_str());
-    }
-    if let Some(session_file) = &call.session_file {
-        line["session_file"] = Value::from(session_file.to_string_lossy().into_owned());
+    if let Some(parent) = call.parent {
+        line["session_id"] = Value::from(parent.session_id.as_str());
+        if let Some(file) = &parent.session_file {
+            line["session_file"] = Value::from(file.to_string_lossy().into_owned());
+        }
     }
     let mut bytes = serde_json::to_vec(&line).map_err(std::io::Error::other)?;
     bytes.push(b'\n');

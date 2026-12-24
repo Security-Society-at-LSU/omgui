@@ -38,6 +38,7 @@ quick-xml = "0.42"
 ab_glyph = "0.2.32"
 tiny-skia = "0.12"
 resvg = "0.51"
+svgtypes = "0.15.3"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 des = "0.9"
 
@@ -48,6 +49,7 @@ x11rb = { version = "0.13", features = ["randr"] }
 image = { version = "0.25.10", default-features = false, features = ["ico"] }
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 omgui-mcp = { path = "../omgui-mcp" }
 omgui-exec = { workspace = true, features = ["paths", "process"] }
 proptest.workspace = true

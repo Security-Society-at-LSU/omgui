@@ -1,8 +1,7 @@
 use super::*;
 
 fn make(dir: &Path, name: &str, mode: u32) -> PathBuf {
-    let path = dir.join(name);
-    std::fs::write(&path, "x").unwrap();
+    let path = omgui_fs::testing::fixture_file(dir.join(name), "x");
     #[cfg(unix)]
     std::fs::set_permissions(&path, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(mode)).unwrap();
     #[cfg(not(unix))]

@@ -3,12 +3,12 @@ use std::{collections::HashMap, path::Path, sync::{Arc, Mutex}, time::{Duration,
 use futures::{TryFutureExt, future::join_all};
 use crate::login::{Auth, Credential, ProviderEntry, ProviderKey, Removal};
 use omgui_account_api::{CommandSpec, LoginControl, LoginKind, LoginUpdate, SignInMethod, SignInState};
-use omgui_account_api::ports::{HarnessAccount, LoginStrategy, OmpProviderAccount};
+use omgui_account_api::ports::{HarnessAccount, LoginStrategy};
 use omgui_account_api::rpc::{self, LoginProvider, OmpRpc};
 use omgui_exec::exec;
-use omgui_model_config::{config::OmpConfig, keys::{self, KeySource}, models_yml::ModelsYml};
+use omgui_model_config::{config::OmpConfig, keys, models_yml::ModelsYml};
 use omgui_model_config::settings::{self, HarnessModel, ModelSettings, Section, ValidationError};
-use omgui_model_config::workflows::{Workflow, WorkflowFiles, WorkflowSnapshot};
+use omgui_model_config::workflows::WorkflowFiles;
 use omgui_settings_api::{OmpFiles, validation::{OmpFilesResolver, SettingsValidator}};
 use omgui_settings_api::selector::{Catalog, ModelInfo, RoleAssignment, Selector};
 use omgui_util_api::{LockExt, ensure, error::{Errc, Error, Result, err, fail}};
@@ -30,7 +30,7 @@ pub enum FilesSource {
 
 pub struct Parts {
     pub rpc: Arc<dyn OmpRpc<Extra>>,
-    pub omp_account: Arc<dyn OmpProviderAccount<Login>>,
+    pub login_provider: Box<dyn Fn(LoginProvider) -> Box<Login> + Send + Sync>,
     pub files: FilesSource,
     pub validator: Arc<dyn SettingsValidator<serde_json::Value>>,
     pub harnesses: Vec<Arc<Account>>,
@@ -121,16 +121,8 @@ impl Backend {
         }
     }
 
-    pub async fn load_workflows(&self) -> Result<(Vec<Workflow>, WorkflowSnapshot)> {
-        WorkflowFiles::new(&self.files().await?).load()
-    }
-
-    pub async fn save_workflow(&self, workflow: &Workflow, previous_role: Option<&str>, snapshot: &WorkflowSnapshot) -> Result<()> {
-        WorkflowFiles::new(&self.files().await?).save(workflow, previous_role, snapshot, self.0.parts.validator.as_ref()).await
-    }
-
-    pub async fn delete_workflow(&self, role: &str, snapshot: &WorkflowSnapshot) -> Result<()> {
-        WorkflowFiles::new(&self.files().await?).delete(role, snapshot, self.0.parts.validator.as_ref()).await
+    pub async fn workflows(&self) -> Result<(WorkflowFiles, &dyn SettingsValidator<serde_json::Value>)> {
+        Ok((WorkflowFiles::new(&self.files().await?), self.0.parts.validator.as_ref()))
     }
 
     fn harness(&self, id: &str) -> Result<&Account> {
@@ -195,15 +187,11 @@ impl Backend {
     async fn add_api_keys(&self, entries: &mut Vec<ProviderEntry>) {
         let Ok(models) = self.files().await.and_then(|files| ModelsYml::load(&files.models())) else { return };
         let oauth = self.0.login_providers.locked();
-        let custom = models.providers().into_iter().filter(|e| e.api_key.is_some() || e.base_url.is_some()).map(|e| (e.id, false));
-        let builtin = keys::listed_builtins().filter(|p| models.provider(p).is_none()).map(|p| (p.to_owned(), true));
-        for (provider, builtin) in custom.chain(builtin) {
+        for (provider, builtin) in keys::candidates(&models) {
             if oauth.iter().any(|p| p.id == provider) { continue; }
-            let names = keys::builtin_environment_names(&provider);
-            let source = keys::credential_source(&models, &provider, names, &keys::env_present);
-            if builtin && !matches!(source, KeySource::Environment(_)) { continue; }
-            let auth = Auth::ApiKey { configured_via: source.configured_via(), instructions: keys::key_instructions(&provider, &source, names) };
-            entries.push(ProviderEntry { removal: Removal::Unsupported, key: ProviderKey::new(OMP, &provider), name: provider, harness_name: "omp API keys".into(), auth });
+            let Some((configured_via, instructions)) = keys::credential_hint(&models, provider, builtin, keys::env_present) else { continue };
+            let auth = Auth::ApiKey { configured_via, instructions };
+            entries.push(ProviderEntry { removal: Removal::Unsupported, key: ProviderKey::new(OMP, provider), name: provider.into(), harness_name: "omp API keys".into(), auth });
         }
     }
 
@@ -227,7 +215,7 @@ impl Backend {
         let (strategy, harness) = if key.harness == OMP {
             let known = self.0.login_providers.locked().iter().find(|p| p.id == key.provider).cloned();
             let provider = known.unwrap_or_else(|| LoginProvider { id: key.provider.clone(), name: key.provider, available: true, authenticated: false });
-            (self.0.parts.omp_account.login_provider(provider)?, None)
+            ((self.0.parts.login_provider)(provider), None)
         } else {
             let harness = self.harness(&key.harness)?;
             (harness.login(LoginKind::Browser)?, Some(harness))
@@ -349,7 +337,7 @@ impl Backend {
                 let settings = h.read_model().ok()?;
                 Some(HarnessModel {
                     harness: h.id().into(), name: h.name().into(), efforts: h.efforts().iter().copied().map(String::from).collect(),
-                    config_path: h.config_path().map(|path| path.display().to_string()).unwrap_or_default(),
+                    config_path: h.config_path().map_or_else(String::new, |path| path.display().to_string()),
                     model: settings.model.unwrap_or_default(), effort: settings.effort.unwrap_or_default(),
                 })
             }).collect();

@@ -2,11 +2,9 @@ use crate::platform::profile_actions::is_unc;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use napi::{Error, Result, Status};
+use napi::{Error, Result};
 use napi_derive::napi;
-use omgui_session::services::History;
-#[cfg(test)]
-use omgui_node_sessions::SessionHandle;
+use omgui_app::Application;
 use omgui_harness_api::SessionState;
 use sha2::{Digest, Sha256};
 use omgui_core_api::schema::native_attr;
@@ -20,12 +18,12 @@ use omgui_util_api::error::Errc;
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::Lease;
+use crate::configuration::load_config;
 use crate::configuration::preferences;
-use omgui_napi::operation_error;
+use omgui_napi::{Operation, invalid as invalid_arg, invalid_if, operation_error};
 
 mod plans;
-use plans::ButtonPlans;
-use plans::{Plan, PlanSpec, Workspace};
+use plans::{ButtonPlans, Plan, PlanSpec, Workspace};
 
 #[async_trait::async_trait]
 impl omgui_napi::Resource for ButtonPlans {
@@ -44,6 +42,14 @@ const MAX_NAME_BYTES: usize = 256;
 const MAX_TOOLTIP_BYTES: usize = 512;
 const MAX_LAYOUT_DEPTH: usize = 64;
 const MAX_LAYOUT_TILES: usize = 64;
+
+#[derive(Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+enum ProfileResult {
+    Created { created_slug: String, snapshot: ProfilesSnapshot },
+    Exported { path: String, warnings: Vec<String> },
+    Imported { slug: String, warnings: Vec<String>, snapshot: ProfilesSnapshot },
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,11 +77,15 @@ struct ActiveProfileView {
     origin: Origin,
     layout: LayoutDto,
     bars: Vec<Bar>,
-    buttons: Vec<ButtonDto>,
+    buttons: Vec<DesktopButton>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+struct DesktopStack(#[serde(with = "HiddenStackDto")] HiddenStack);
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "HiddenStack", rename_all = "camelCase", deny_unknown_fields)]
 struct HiddenStackDto {
     tabs: Vec<String>,
     #[serde(default)]
@@ -88,26 +98,34 @@ struct HiddenStackDto {
     ratio: f32,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+struct DesktopWindow(#[serde(with = "WindowTabDto")] WindowTab);
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "WindowTab", deny_unknown_fields)]
 struct WindowTabDto {
     tab: String,
     width: f32,
     height: f32,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LayoutDto {
     main: Tile,
     #[serde(default)]
-    hidden: Vec<HiddenStackDto>,
+    hidden: Vec<DesktopStack>,
     #[serde(default)]
-    windows: Vec<WindowTabDto>,
+    windows: Vec<DesktopWindow>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+struct DesktopButton(#[serde(with = "ButtonDto")] Button);
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Button", rename_all = "camelCase", deny_unknown_fields)]
 struct ButtonDto {
     id: String,
     label: String,
@@ -133,7 +151,7 @@ struct CreateProfileInput {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SaveButtonInput {
     previous_id: Option<String>,
-    button: ButtonDto,
+    button: DesktopButton,
     bars: Vec<String>,
 }
 
@@ -154,16 +172,8 @@ struct PreparedButton {
     shell_cwd: Option<String>,
 }
 
-fn invalid_arg(message: impl Into<String>) -> Error {
-    Error::new(Status::InvalidArg, message.into())
-}
-
 fn check_slug(slug: &str) -> Result<()> {
-    if ProfileStore::valid_profile_slug(slug) {
-        Ok(())
-    } else {
-        Err(invalid_arg("Invalid profile slug"))
-    }
+    invalid_if(!ProfileStore::valid_profile_slug(slug), "Invalid profile slug")
 }
 
 fn check_control_id(id: &str, kind: &str) -> Result<()> {
@@ -174,11 +184,8 @@ fn check_control_id(id: &str, kind: &str) -> Result<()> {
     }
 }
 
-fn check_text<'a>(value: &'a str, max_bytes: usize, label: &str, allow_newlines: bool) -> Result<&'a str> {
-    if value.len() > max_bytes
-        || value.contains('\0')
-        || value.chars().any(|ch| ch.is_control() && (!allow_newlines || !matches!(ch, '\n' | '\r' | '\t')))
-    {
+fn check_text<'a>(value: &'a str, max_bytes: usize, label: &str) -> Result<&'a str> {
+    if value.len() > max_bytes || value.chars().any(char::is_control) {
         return Err(invalid_arg(format!("{label} is invalid or exceeds {max_bytes} bytes")));
     }
     Ok(value)
@@ -186,10 +193,8 @@ fn check_text<'a>(value: &'a str, max_bytes: usize, label: &str, allow_newlines:
 
 fn check_name(name: &str) -> Result<&str> {
     let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err(invalid_arg("Enter a non-empty name"));
-    }
-    check_text(trimmed, MAX_NAME_BYTES, "Name", false)
+    invalid_if(trimmed.is_empty(), "Enter a non-empty name")?;
+    check_text(trimmed, MAX_NAME_BYTES, "Name")
 }
 
 fn decode_json<T: serde::de::DeserializeOwned>(json: &str, what: &str) -> Result<T> {
@@ -200,109 +205,59 @@ fn decode_json<T: serde::de::DeserializeOwned>(json: &str, what: &str) -> Result
 }
 
 fn encode_json<T: Serialize>(value: &T, what: &str) -> Result<String> {
-    serde_json::to_string(value).map_err(|e| operation_error(what, e))
+    serde_json::to_string(value).operation(what)
 }
 
-impl From<&Button> for ButtonDto {
-    fn from(button: &Button) -> Self {
+impl From<Layout> for LayoutDto {
+    fn from(layout: Layout) -> Self {
         Self {
-            id: button.id.clone(),
-            label: button.label.clone(),
-            icon: button.icon.clone(),
-            tooltip: button.tooltip.clone(),
-            keys: button.keys.clone(),
-            icon_only: button.icon_only,
-            actions: button.actions.clone(),
-            legacy: button.legacy.clone(),
+            main: layout.main,
+            hidden: layout.hidden.into_iter().map(DesktopStack).collect(),
+            windows: layout.windows.into_iter().map(DesktopWindow).collect(),
         }
     }
 }
 
-impl From<&Layout> for LayoutDto {
-    fn from(layout: &Layout) -> Self {
-        Self {
-            main: layout.main.clone(),
-            hidden: layout
-                .hidden
-                .iter()
-                .map(|stack| HiddenStackDto {
-                    tabs: stack.tabs.clone(),
-                    active: stack.active,
-                    beside: stack.beside.clone(),
-                    beside_end: stack.beside_end.clone(),
-                    axis: stack.axis,
-                    after: stack.after,
-                    ratio: stack.ratio,
-                })
-                .collect(),
-            windows: layout
-                .windows
-                .iter()
-                .map(|win| WindowTabDto {
-                    tab: win.tab.clone(),
-                    width: win.width,
-                    height: win.height,
-                })
-                .collect(),
-        }
-    }
+fn check_tab(value: &str) -> Result<()> {
+    invalid_if(value.chars().all(|c| c.is_whitespace() || c == '\u{feff}'), "Invalid layout tab ID")?;
+    check_text(value, MAX_NAME_BYTES, "Layout tab ID").map(drop)
+}
+
+fn validate_tabs(tabs: &[String], active: usize, count: &mut usize) -> Result<()> {
+    invalid_if(active >= tabs.len(), "Invalid layout pane")?;
+    *count += tabs.len();
+    invalid_if(*count > MAX_LAYOUT_TILES, "Layout has too many tiles")?;
+    tabs.iter().try_for_each(|tab| check_tab(tab))
 }
 
 fn validate_layout(layout: &Layout, valid_ratio: fn(f32) -> bool) -> Result<()> {
-    fn tab_id(value: &str) -> Result<()> {
-        if value.chars().all(|c| c.is_whitespace() || c == '\u{feff}') {
-            return Err(invalid_arg("Invalid layout tab ID"));
-        }
-        check_text(value, MAX_NAME_BYTES, "Layout tab ID", false)?;
-        Ok(())
-    }
-
-    fn stack(tabs: &[String], active: usize, count: &mut usize) -> Result<()> {
-        if active >= tabs.len() {
-            return Err(invalid_arg("Invalid layout pane"));
-        }
-        *count += tabs.len();
-        if *count > MAX_LAYOUT_TILES {
-            return Err(invalid_arg("Layout has too many tiles"));
-        }
-        tabs.iter().try_for_each(|tab| tab_id(tab))
-    }
-
     let mut count = layout.windows.len();
     let mut pending = vec![(&layout.main, 0)];
     while let Some((tile, depth)) = pending.pop() {
-        if depth >= MAX_LAYOUT_DEPTH {
-            return Err(invalid_arg("Layout is too deeply nested"));
-        }
+        invalid_if(depth >= MAX_LAYOUT_DEPTH, "Layout is too deeply nested")?;
         match tile {
             Tile::Split { ratio, a, b, .. } => {
-                if !valid_ratio(*ratio) {
-                    return Err(invalid_arg("Invalid layout split ratio"));
-                }
+                invalid_if(!valid_ratio(*ratio), "Invalid layout split ratio")?;
                 pending.push((b, depth + 1));
                 pending.push((a, depth + 1));
             }
-            Tile::Stack { tabs, active } => stack(tabs, *active, &mut count)?,
+            Tile::Stack { tabs, active } => validate_tabs(tabs, *active, &mut count)?,
         }
     }
-    if layout.hidden.len() > MAX_LAYOUT_TILES || layout.windows.len() > MAX_LAYOUT_TILES {
-        return Err(invalid_arg("Layout has too many hidden or detached tiles"));
-    }
-    for hidden in &layout.hidden {
-        stack(&hidden.tabs, hidden.active, &mut count)?;
-        tab_id(&hidden.beside)?;
-        if let Some(end) = &hidden.beside_end {
-            check_text(end, MAX_NAME_BYTES, "Hidden anchor end tab ID", false)?;
+    invalid_if(layout.hidden.len() > MAX_LAYOUT_TILES || layout.windows.len() > MAX_LAYOUT_TILES,
+        "Layout has too many hidden or detached tiles")?;
+    for stack in &layout.hidden {
+        validate_tabs(&stack.tabs, stack.active, &mut count)?;
+        check_tab(&stack.beside)?;
+        if let Some(end) = &stack.beside_end {
+            check_text(end, MAX_NAME_BYTES, "Hidden anchor end tab ID")?;
         }
-        if !valid_ratio(hidden.ratio) {
-            return Err(invalid_arg("Invalid hidden layout ratio"));
-        }
+        invalid_if(!valid_ratio(stack.ratio), "Invalid hidden layout ratio")?;
     }
     for win in &layout.windows {
-        tab_id(&win.tab)?;
-        if !win.width.is_finite() || !win.height.is_finite() || win.width <= 0.0 || win.height <= 0.0 {
-            return Err(invalid_arg("Invalid window dimensions"));
-        }
+        check_tab(&win.tab)?;
+        invalid_if(!win.width.is_finite() || !win.height.is_finite() || win.width <= 0.0 || win.height <= 0.0,
+            "Invalid window dimensions")?;
     }
     Ok(())
 }
@@ -310,117 +265,118 @@ fn validate_layout(layout: &Layout, valid_ratio: fn(f32) -> bool) -> Result<()> 
 fn convert_layout(dto: LayoutDto) -> Result<Layout> {
     let layout = Layout {
         main: dto.main,
-        hidden: dto.hidden.into_iter().map(|s| HiddenStack {
-            tabs: s.tabs, active: s.active, beside: s.beside, beside_end: s.beside_end,
-            axis: s.axis, after: s.after, ratio: s.ratio,
-        }).collect(),
-        windows: dto.windows.into_iter().map(|win| WindowTab {
-            tab: win.tab, width: win.width, height: win.height,
-        }).collect(),
+        hidden: dto.hidden.into_iter().map(|stack| stack.0).collect(),
+        windows: dto.windows.into_iter().map(|window| window.0).collect(),
     };
     validate_layout(&layout, |ratio| (0.05..=0.95).contains(&ratio))?;
     Ok(layout)
 }
 
-fn load_config(data_dir: &Path) -> Result<Config> {
-    ConfigStore::in_dir(data_dir).load().map_err(|e| operation_error("Read app config", e))
-}
-
-fn default_seed(data_dir: &Path, config: &Config) -> Profile {
-    let fresh = !data_dir.join("profiles").exists();
-    Profile::new(config.legacy_theme.clone().unwrap_or_default(), fresh)
-}
-
-fn load_profile_or_seed(store: &ProfileStore, data_dir: &Path, config: &Config, slug: &str) -> Result<(Profile, Vec<String>, bool)> {
+fn load_profile_or_seed(store: &ProfileStore, config: &Config, slug: &str) -> Result<(Profile, Vec<String>, bool)> {
     check_slug(slug)?;
     match store.load_with_warnings(slug) {
         Ok((profile, warnings)) => {
             validate_layout(&profile.layout, |ratio| ratio > 0.0 && ratio < 1.0)?;
             Ok((profile, warnings, true))
-        },
-        Err(err) if err.code == Errc::NotFound && slug == "default" => Ok((default_seed(data_dir, config), Vec::new(), false)),
+        }
+        Err(err) if err.code == Errc::NotFound && slug == "default" => Ok((store.seed(config), Vec::new(), false)),
         Err(err) => Err(operation_error("Load profile", err)),
     }
 }
 
-fn ensure_profile_for_edit(store: &ProfileStore, data_dir: &Path, config: &Config, slug: &str) -> Result<(Profile, Vec<String>)> {
-    let (profile, warnings, exists) = load_profile_or_seed(store, data_dir, config, slug)?;
+fn ensure_profile_for_edit(store: &ProfileStore, config: &Config, slug: &str) -> Result<Profile> {
+    let (profile, _, exists) = load_profile_or_seed(store, config, slug)?;
     if !exists {
-        store.save(slug, &profile).map_err(|e| operation_error("Seed default profile", e))?;
+        store.save(slug, &profile).operation("Seed default profile")?;
     }
-    Ok((profile, warnings))
+    Ok(profile)
 }
 
-fn snapshot_locked(data_dir: &Path) -> Result<ProfilesSnapshot> {
+fn snapshot_locked(data_dir: &Path, store: &ProfileStore) -> Result<ProfilesSnapshot> {
     let config = load_config(data_dir)?;
-    let active_slug = config.profile.clone();
-    if active_slug.len() > ProfileStore::MAX_SLUG_LEN {
+    if config.profile.len() > ProfileStore::MAX_SLUG_LEN {
         return Err(invalid_arg(format!(
             "Active profile ID exceeds {} characters. Set profile = \"default\" in {} and refresh profiles to see recovery instructions.",
             ProfileStore::MAX_SLUG_LEN, ConfigStore::in_dir(data_dir).path().display()
         )));
     }
-    check_slug(&active_slug)?;
-    let store = ProfileStore::new(data_dir.join("profiles"));
-    let (mut rows, mut notices) = store.list_with_warnings();
-
-    let (active, active_error) = match load_profile_or_seed(&store, data_dir, &config, &active_slug) {
-        Ok((profile, warnings, exists)) => {
-            if !exists && !rows.iter().any(|(slug, _)| slug == &active_slug) {
-                rows.push((active_slug.clone(), profile.name.clone()));
-                rows.sort_by(|a, b| a.0.cmp(&b.0));
-            }
+    check_slug(&config.profile)?;
+    let loaded = load_profile_or_seed(store, &config, &config.profile);
+    let active_slug = config.profile;
+    let known = loaded.as_ref().ok().and_then(|(profile, _, exists)| exists.then_some((active_slug.as_str(), profile.name.as_str())));
+    let (mut rows, mut notices) = store.list_with_warnings(known);
+    if known.is_none() && let Err(index) = rows.binary_search_by(|(slug, _)| slug.cmp(&active_slug)) {
+        let name = loaded.as_ref().map_or(&active_slug, |(profile, ..)| &profile.name);
+        rows.insert(index, (active_slug.clone(), name.clone()));
+    }
+    let (active, active_error) = match loaded {
+        Ok((mut profile, warnings, _)) => {
             notices.extend(warnings);
-            let mut validated = profile.clone();
-            notices.extend(validated.validate_controls());
+            notices.extend(profile.validate_controls());
             let view = ActiveProfileView {
                 slug: active_slug.clone(),
-                name: validated.name,
-                origin: validated.origin,
-                layout: LayoutDto::from(&validated.layout),
-                bars: validated.bars,
-                buttons: validated.buttons.iter().map(ButtonDto::from).collect(),
+                name: profile.name,
+                origin: profile.origin,
+                layout: profile.layout.into(),
+                bars: profile.bars,
+                buttons: profile.buttons.into_iter().map(DesktopButton).collect(),
             };
             (Some(view), None)
         }
-        Err(err) => {
-            if !rows.iter().any(|(slug, _)| slug == &active_slug) {
-                rows.push((active_slug.clone(), active_slug.clone()));
-                rows.sort_by(|a, b| a.0.cmp(&b.0));
-            }
-            (None, Some(err.reason))
-        }
+        Err(err) => (None, Some(err.reason)),
     };
-
-    let profiles = rows
-        .into_iter()
-        .map(|(slug, name)| ProfileRow {
-            is_active: slug == active_slug,
-            slug,
-            name,
-        })
-        .collect();
-
+    let profiles = rows.into_iter().map(|(slug, name)| ProfileRow {
+        is_active: slug == active_slug,
+        slug,
+        name,
+    }).collect();
     Ok(ProfilesSnapshot { active_slug, profiles, active, active_error, notices })
+}
+
+async fn with_profiles(
+    data_dir: String,
+    run: impl FnOnce(&Path, &ProfileStore) -> Result<String> + Send + 'static,
+) -> Result<String> {
+    Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
+        let dir = lease.data_dir();
+        run(dir, &ProfileStore::new(dir.join("profiles")))
+    }).await
+}
+
+async fn change_profiles(
+    data_dir: String,
+    change: impl FnOnce(&Path, &ProfileStore, &Config) -> Result<()> + Send + 'static,
+) -> Result<String> {
+    with_profiles(data_dir, move |dir, store| {
+        change(dir, store, &load_config(dir)?)?;
+        encode_json(&snapshot_locked(dir, store)?, "Serialize profiles")
+    }).await
+}
+
+async fn edit_active(
+    data_dir: String, what: &'static str,
+    change: impl FnOnce(&mut Profile) -> Result<()> + Send + 'static,
+) -> Result<String> {
+    change_profiles(data_dir, move |_, store, config| {
+        let mut profile = ensure_profile_for_edit(store, config, &config.profile)?;
+        change(&mut profile)?;
+        store.save(&config.profile, &profile).operation(what)
+    }).await
 }
 
 #[napi]
 pub(crate) async fn profiles_snapshot(data_dir: String) -> Result<String> {
-    Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
-        encode_json(&snapshot_locked(lease.data_dir())?, "Serialize profiles")
+    with_profiles(data_dir, |dir, store| {
+        encode_json(&snapshot_locked(dir, store)?, "Serialize profiles")
     }).await
 }
 
 #[napi]
 pub(crate) async fn profiles_switch(data_dir: String, slug: String) -> Result<String> {
     check_slug(&slug)?;
-    Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
-        let data_dir = lease.data_dir();
-        let config = load_config(data_dir)?;
-        let store = ProfileStore::new(data_dir.join("profiles"));
-        load_profile_or_seed(&store, data_dir, &config, &slug)?;
-        preferences::set_active_profile(data_dir, &slug)?;
-        encode_json(&snapshot_locked(data_dir)?, "Serialize profiles")
+    change_profiles(data_dir, move |data_dir, store, config| {
+        load_profile_or_seed(store, config, &slug)?;
+        preferences::set_active_profile(data_dir, &slug)
     }).await
 }
 
@@ -430,11 +386,8 @@ pub(crate) async fn profiles_create(data_dir: String, input: String) -> Result<S
     let name = check_name(&input.name)?.to_owned();
     check_slug(&input.source_slug)?;
     let requested_layout = input.layout.map(convert_layout).transpose()?;
-    Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
-        let data_dir = lease.data_dir();
-        let config = load_config(data_dir)?;
-        let store = ProfileStore::new(data_dir.join("profiles"));
-        let (mut source, _) = ensure_profile_for_edit(&store, data_dir, &config, &input.source_slug)?;
+    with_profiles(data_dir, move |data_dir, store| {
+        let mut source = ensure_profile_for_edit(store, &load_config(data_dir)?, &input.source_slug)?;
         if input.chat_first_preview {
             source.chat_first = true;
             source.layout = Layout {
@@ -445,16 +398,9 @@ pub(crate) async fn profiles_create(data_dir: String, input: String) -> Result<S
             source.layout = layout;
         }
         let created_slug = store
-            .create_from(&name, &source, &input.source_slug)
-            .map_err(|e| operation_error("Create profile", e))?;
-        let snapshot = snapshot_locked(data_dir)?;
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct CreatedResponse {
-            created_slug: String,
-            snapshot: ProfilesSnapshot,
-        }
-        encode_json(&CreatedResponse { created_slug, snapshot }, "Serialize created profile")
+            .create_from(&name, &source, &input.source_slug).operation("Create profile")?;
+        let snapshot = snapshot_locked(data_dir, store)?;
+        encode_json(&ProfileResult::Created { created_slug, snapshot }, "Serialize created profile")
     }).await
 }
 
@@ -462,25 +408,18 @@ pub(crate) async fn profiles_create(data_dir: String, input: String) -> Result<S
 pub(crate) async fn profiles_rename(data_dir: String, slug: String, name: String) -> Result<String> {
     check_slug(&slug)?;
     let name = check_name(&name)?.to_owned();
-    Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
-        let data_dir = lease.data_dir();
-        let config = load_config(data_dir)?;
-        let store = ProfileStore::new(data_dir.join("profiles"));
-        ensure_profile_for_edit(&store, data_dir, &config, &slug)?;
-        store.rename(&slug, &name).map_err(|e| operation_error("Rename profile", e))?;
-        encode_json(&snapshot_locked(data_dir)?, "Serialize profiles")
+    change_profiles(data_dir, move |_, store, config| {
+        let mut profile = ensure_profile_for_edit(store, config, &slug)?;
+        profile.name = name;
+        store.save(&slug, &profile).operation("Rename profile")
     }).await
 }
 
 #[napi]
 pub(crate) async fn profiles_delete(data_dir: String, slug: String) -> Result<String> {
     check_slug(&slug)?;
-    Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
-        let data_dir = lease.data_dir();
-        let config = load_config(data_dir)?;
-        let store = ProfileStore::new(data_dir.join("profiles"));
-        store.delete(&slug, &config.profile).map_err(|e| operation_error("Delete profile", e))?;
-        encode_json(&snapshot_locked(data_dir)?, "Serialize profiles")
+    change_profiles(data_dir, move |_, store, config| {
+        store.delete(&slug, &config.profile).operation("Delete profile")
     }).await
 }
 
@@ -488,126 +427,64 @@ pub(crate) async fn profiles_delete(data_dir: String, slug: String) -> Result<St
 pub(crate) async fn profiles_save_layout(data_dir: String, slug: String, layout: String) -> Result<String> {
     check_slug(&slug)?;
     let layout = convert_layout(decode_json(&layout, "profile layout")?)?;
-    Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
-        let data_dir = lease.data_dir();
-        let config = load_config(data_dir)?;
-        if slug != config.profile {
-            return Err(invalid_arg("The active profile changed. Review it before saving the layout."));
-        }
-        let store = ProfileStore::new(data_dir.join("profiles"));
-        let (mut profile, _) = ensure_profile_for_edit(&store, data_dir, &config, &config.profile)?;
+    change_profiles(data_dir, move |_, store, config| {
+        invalid_if(slug != config.profile, "The active profile changed. Review it before saving the layout.")?;
+        let mut profile = ensure_profile_for_edit(store, config, &slug)?;
         profile.layout = layout;
-        store.save(&config.profile, &profile).map_err(|e| operation_error("Save profile layout", e))?;
-        encode_json(&snapshot_locked(data_dir)?, "Serialize profiles")
+        store.save(&slug, &profile).operation("Save profile layout")
     }).await
 }
 
 #[napi]
 pub(crate) async fn profiles_export(data_dir: String, slug: String, dest_path: String) -> Result<String> {
     check_slug(&slug)?;
-    let dest = PathBuf::from(&dest_path);
-    if dest_path.is_empty() || !dest.is_absolute() {
-        return Err(invalid_arg("Choose an absolute destination path"));
-    }
-    Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
-        let data_dir = lease.data_dir();
-        let config = load_config(data_dir)?;
-        let store = ProfileStore::new(data_dir.join("profiles"));
-        ensure_profile_for_edit(&store, data_dir, &config, &slug)?;
-        let warnings = store.export(&slug, &dest).map_err(|e| operation_error("Export profile", e))?;
-        #[derive(Serialize)]
-        struct ExportResult {
-            path: String,
-            warnings: Vec<String>,
-        }
-        encode_json(&ExportResult { path: dest_path, warnings }, "Serialize profile export")
+    invalid_if(!Path::new(&dest_path).is_absolute(), "Choose an absolute destination path")?;
+    with_profiles(data_dir, move |data_dir, store| {
+        let profile = ensure_profile_for_edit(store, &load_config(data_dir)?, &slug)?;
+        let warnings = store.export_snapshot(&slug, &profile, Path::new(&dest_path)).operation("Export profile")?;
+        encode_json(&ProfileResult::Exported { path: dest_path, warnings }, "Serialize profile export")
     }).await
 }
 
 #[napi]
 pub(crate) async fn profiles_import(data_dir: String, src_path: String) -> Result<String> {
-    let src = PathBuf::from(&src_path);
-    if src_path.is_empty() || !src.is_absolute() {
-        return Err(invalid_arg("Choose an absolute profile archive path"));
-    }
-    Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
-        let data_dir = lease.data_dir();
-        let store = ProfileStore::new(data_dir.join("profiles"));
-        let (slug, warnings) = store.import(&src).map_err(|e| operation_error("Import profile", e))?;
-        let snapshot = snapshot_locked(data_dir)?;
-        #[derive(Serialize)]
-        struct ImportResult {
-            slug: String,
-            warnings: Vec<String>,
-            snapshot: ProfilesSnapshot,
-        }
-        encode_json(&ImportResult { slug, warnings, snapshot }, "Serialize profile import")
+    invalid_if(!Path::new(&src_path).is_absolute(), "Choose an absolute profile archive path")?;
+    with_profiles(data_dir, move |data_dir, store| {
+        let (slug, warnings) = store.import(Path::new(&src_path)).operation("Import profile")?;
+        let snapshot = snapshot_locked(data_dir, store)?;
+        encode_json(&ProfileResult::Imported { slug, warnings, snapshot }, "Serialize profile import")
     }).await
 }
 
 #[napi]
 pub(crate) async fn profiles_active_folder(data_dir: String) -> Result<String> {
-    Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
-        let data_dir = lease.data_dir();
+    with_profiles(data_dir, move |data_dir, store| {
         let config = load_config(data_dir)?;
-        let store = ProfileStore::new(data_dir.join("profiles"));
-        ensure_profile_for_edit(&store, data_dir, &config, &config.profile)?;
+        ensure_profile_for_edit(store, &config, &config.profile)?;
         let dir = store.dir(&config.profile);
-        let meta = std::fs::symlink_metadata(&dir).map_err(|e| operation_error("Locate profile folder", e))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(Error::from_reason("Active profile folder is unsafe or missing"));
-        }
+        let meta = std::fs::symlink_metadata(&dir).operation("Locate profile folder")?;
+        omgui_napi::fail_if(meta.file_type().is_symlink() || !meta.is_dir(), "Active profile folder is unsafe or missing")?;
         dir.into_os_string()
             .into_string()
             .map_err(|_| Error::from_reason("Profile folder path is not valid UTF-8"))
     }).await
 }
 
-fn validate_button_input(dto: ButtonDto) -> Result<Button> {
-    check_control_id(&dto.id, "button")?;
-    let label = check_name(&dto.label)?.to_owned();
-    let icon = dto
-        .icon
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .map(|s| check_text(&s, MAX_CONTROL_ID, "Icon", false).map(str::to_owned))
-        .transpose()?;
-    let tooltip = dto
-        .tooltip
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .map(|s| check_text(&s, MAX_TOOLTIP_BYTES, "Tooltip", false).map(str::to_owned))
-        .transpose()?;
-    let keys = dto
-        .keys
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .map(|s| check_text(&s, MAX_CONTROL_ID, "Shortcut keys", false).map(str::to_owned))
-        .transpose()?;
-    if dto.legacy.is_some() {
+fn validate_button_input(mut button: Button) -> Result<Button> {
+    check_control_id(&button.id, "button")?;
+    button.label = check_name(&button.label)?.to_owned();
+    let optional = |value: Option<String>, limit, name| {
+        value.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            .map(|s| check_text(s, limit, name).map(str::to_owned)).transpose()
+    };
+    button.icon = optional(button.icon, MAX_CONTROL_ID, "Icon")?;
+    button.tooltip = optional(button.tooltip, MAX_TOOLTIP_BYTES, "Tooltip")?;
+    button.keys = optional(button.keys, MAX_CONTROL_ID, "Shortcut keys")?;
+    if button.legacy.is_some() {
         return Err(invalid_arg("Legacy buttons must be recreated as actions"));
     }
-    let button = Button {
-        id: dto.id,
-        label,
-        icon,
-        tooltip,
-        keys,
-        icon_only: dto.icon_only,
-        actions: dto.actions,
-        legacy: None,
-    };
     omgui_settings::app::validate_button(&button).map_err(invalid_arg)?;
     Ok(button)
-}
-
-fn edit_active(data_dir: &Path, what: &str, change: impl FnOnce(&mut Profile) -> Result<()>) -> Result<ProfilesSnapshot> {
-    let config = load_config(data_dir)?;
-    let store = ProfileStore::new(data_dir.join("profiles"));
-    let (mut profile, _) = ensure_profile_for_edit(&store, data_dir, &config, &config.profile)?;
-    change(&mut profile)?;
-    store.save(&config.profile, &profile).map_err(|e| operation_error(what, e))?;
-    snapshot_locked(data_dir)
 }
 
 fn apply_button(profile: &mut Profile, previous: Option<&str>, button: Button, bars: &[String]) -> Result<()> {
@@ -623,20 +500,15 @@ fn apply_button(profile: &mut Profile, previous: Option<&str>, button: Button, b
         return Err(invalid_arg(format!("Unknown button bar `{missing}`")));
     }
     for bar in &mut profile.bars {
-        if let Some(prev) = previous {
-            for slot in bar.buttons.iter_mut().filter(|slot| *slot == prev) {
-                slot.clone_from(&button.id);
-            }
-        }
-        let mut seen = false;
-        bar.buttons.retain(|id| id != &button.id || !std::mem::replace(&mut seen, true));
-        if bars.contains(&bar.id) {
-            if !seen {
-                bar.buttons.push(button.id.clone());
-            }
-        } else {
-            bar.buttons.retain(|id| id != &button.id);
-        }
+        let mut required = bars.contains(&bar.id);
+        bar.buttons.retain_mut(|slot| {
+            if *slot != button.id && Some(slot.as_str()) != previous { return true; }
+            if !required { return false; }
+            if *slot != button.id { slot.clone_from(&button.id); }
+            required = false;
+            true
+        });
+        if required { bar.buttons.push(button.id.clone()); }
     }
     if index == profile.buttons.len() {
         profile.buttons.push(button);
@@ -681,27 +553,21 @@ pub(crate) async fn profiles_save_button(data_dir: String, input: String) -> Res
     if let Some(prev) = &input.previous_id {
         check_control_id(prev, "button")?;
     }
-    let button = validate_button_input(input.button)?;
+    let button = validate_button_input(input.button.0)?;
     for bar in &input.bars {
         check_control_id(bar, "bar")?;
     }
-    Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
-        let snapshot = edit_active(lease.data_dir(), "Save profile button", |profile| {
-            apply_button(profile, input.previous_id.as_deref(), button, &input.bars)
-        })?;
-        encode_json(&snapshot, "Serialize profiles")
+    edit_active(data_dir, "Save profile button", move |profile| {
+        apply_button(profile, input.previous_id.as_deref(), button, &input.bars)
     }).await
 }
 
 #[napi]
 pub(crate) async fn profiles_delete_button(data_dir: String, id: String) -> Result<String> {
     check_control_id(&id, "button")?;
-    Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
-        let snapshot = edit_active(lease.data_dir(), "Delete profile button", |profile| {
-            remove_button(profile, &id);
-            Ok(())
-        })?;
-        encode_json(&snapshot, "Serialize profiles")
+    edit_active(data_dir, "Delete profile button", move |profile| {
+        remove_button(profile, &id);
+        Ok(())
     }).await
 }
 
@@ -711,18 +577,11 @@ pub(crate) async fn profiles_save_bar(data_dir: String, input: String) -> Result
     match &input {
         BarEditInput::Add { id, .. } | BarEditInput::Move { id, .. } | BarEditInput::Remove { id } => check_control_id(id, "bar")?,
     }
-    Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
-        let snapshot = edit_active(lease.data_dir(), "Save profile button bar", |profile| apply_bar_edit(profile, input))?;
-        encode_json(&snapshot, "Serialize profiles")
-    }).await
+    edit_active(data_dir, "Save profile button bar", move |profile| apply_bar_edit(profile, input)).await
 }
 
 fn check_plan_id(plan: &str) -> Result<()> {
-    if plan.len() == MAX_PLAN_ID && plan.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        Ok(())
-    } else {
-        Err(invalid_arg("Invalid button run"))
-    }
+    invalid_if(plan.len() != MAX_PLAN_ID || !plan.bytes().all(|byte| byte.is_ascii_hexdigit()), "Invalid button run")
 }
 
 #[derive(Deserialize)]
@@ -771,7 +630,7 @@ struct TrustedContext {
     project: Option<String>,
 }
 
-fn local_node(app: &dyn History, data_dir: &Path) -> Option<String> {
+fn local_node(app: &Application, data_dir: &Path) -> Option<String> {
     if !app.node().is_empty() {
         return Some(app.node().to_owned());
     }
@@ -779,7 +638,7 @@ fn local_node(app: &dyn History, data_dir: &Path) -> Option<String> {
     Some(identity.public_key().to_string())
 }
 
-fn locally_created(app: &dyn History, session: &str, local_node: &str) -> bool {
+fn locally_created(app: &Application, session: &str, local_node: &str) -> bool {
     let journal = match app.library().live(session) {
         Some(live) => live.journal,
         None => match app.library().store().open(session) {
@@ -803,7 +662,7 @@ fn locally_created(app: &dyn History, session: &str, local_node: &str) -> bool {
     field(attr::ID) == Some(session) && field(attr::NODE) == Some(local_node)
 }
 
-fn session_workspace(data_dir: &Path, app: Option<&dyn History>, session: &str) -> Option<TrustedWorkspace> {
+fn session_workspace(data_dir: &Path, app: Option<&Application>, session: &str) -> Option<TrustedWorkspace> {
     let app = app?;
     let local_node = local_node(app, data_dir)?;
     let dom = app.library().load(session).ok()?;
@@ -828,7 +687,7 @@ fn session_workspace(data_dir: &Path, app: Option<&dyn History>, session: &str) 
 
 fn trusted_context(
     data_dir: &Path,
-    app: Option<&dyn History>,
+    app: Option<&Application>,
     context: &ButtonContext,
 ) -> Result<TrustedContext> {
     if let Some(session) = context.session.as_deref() {
@@ -840,10 +699,10 @@ fn trusted_context(
         return Ok(TrustedContext::default());
     };
     let store = FileSettingsStore::in_data_dir(data_dir);
-    if !store.has_project(project).map_err(|error| operation_error("Find project", error))? {
+    if !store.has_project(project).operation("Find project")? {
         return Ok(TrustedContext::default());
     }
-    let settings = store.load(project).map_err(|error| operation_error("Read project", error))?;
+    let settings = store.load(project).operation("Read project")?;
     let workspace = settings.folder
         .and_then(|folder| canonical_workspace(&folder))
         .map(|cwd| TrustedWorkspace {
@@ -860,7 +719,7 @@ fn profile_for_plan(data_dir: &Path, slug: &str) -> Result<Profile> {
         return Err(Error::from_reason(format!("Profile `{slug}` is not active")));
     }
     let store = ProfileStore::new(data_dir.join("profiles"));
-    let (profile, _, _) = load_profile_or_seed(&store, data_dir, &config, slug)?;
+    let (profile, _, _) = load_profile_or_seed(&store, &config, slug)?;
     Ok(profile)
 }
 
@@ -890,7 +749,7 @@ impl Conditions {
 
 fn prepare_button(
     data_dir: &Path,
-    app: Option<&dyn History>,
+    app: Option<&Application>,
     plans: &ButtonPlans,
     slug: &str,
     id: &str,
@@ -941,14 +800,14 @@ fn prepare_button(
     Ok(PreparedButton { id: plan_id, origin, actions, shell_cwd })
 }
 
-fn validate_plan(data_dir: &Path, app: Option<&dyn History>, plan: &Plan) -> Result<PathBuf> {
+fn validate_plan(data_dir: &Path, app: Option<&Application>, plan: &Plan) -> Result<PathBuf> {
     let revoked = || Error::from_reason("This button run is no longer current; run the button again");
     let config = load_config(data_dir)?;
     if config.profile != plan.profile {
         return Err(revoked());
     }
     let store = ProfileStore::new(data_dir.join("profiles"));
-    let (profile, _, _) = load_profile_or_seed(&store, data_dir, &config, &plan.profile)
+    let (profile, _, _) = load_profile_or_seed(&store, &config, &plan.profile)
         .map_err(|_| revoked())?;
     if profile.origin != plan.origin {
         return Err(revoked());
@@ -993,7 +852,7 @@ pub(crate) async fn profiles_prepare_button(
     let plans = lease.state().resource::<ButtonPlans>();
     let dir = lease.data_dir().to_owned();
     lease.history(move |app| {
-        let prepared = prepare_button(&dir, app.map(|handle| handle.as_ref() as &dyn History), &plans, &slug, &id, &context)?;
+        let prepared = prepare_button(&dir, app.map(AsRef::as_ref), &plans, &slug, &id, &context)?;
         encode_json(&prepared, "Serialize button run")
     }).await
 }
@@ -1015,7 +874,7 @@ pub(crate) async fn profiles_run_button_shell(
     let command = plan.claim(index as usize).map_err(Error::from_reason)?;
     let dir = lease.data_dir().to_owned();
     let checked = Arc::clone(&plan);
-    let cwd = match lease.history(move |app| validate_plan(&dir, app.map(|handle| handle.as_ref() as &dyn History), &checked)).await {
+    let cwd = match lease.history(move |app| validate_plan(&dir, app.map(AsRef::as_ref), &checked)).await {
         Ok(cwd) => cwd,
         Err(error) => {
             plan.fail();
@@ -1053,82 +912,44 @@ pub(crate) async fn profiles_finish_button(data_dir: String, plan_id: String) ->
 mod tests {
     use super::*;
     use std::fs;
+    use omgui_fs::testing::fixture_dir;
 
-    use omgui_core_api::IntoAttrs;
     use serde_json::json;
 
-    use crate::runtime::test_host::{install_local, response, with_workspace};
+    use crate::runtime::test_host::{expect_invalid, expect_message, response, session_root, with_local, with_workspace};
 
-    struct Allow;
-    impl omgui_bus::Authorize for Allow {
-        fn authorize(
-            &self,
-            _: &omgui_bus::SessionId,
-            _: &omgui_bus_api::NodeKey,
-            _: &omgui_core_api::Draft,
-            _: &omgui_core_api::Dom,
-        ) -> omgui_util_api::error::Result<()> {
-            Ok(())
-        }
-    }
-
-    fn workspace() -> (tempfile::TempDir, SessionHandle) {
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().to_owned();
-        let store = omgui_bus::Store::new(data.join("sessions"), omgui_bus::JournalOptions::default()).unwrap();
-        let library = Arc::new(omgui_session::library::Library::new(store, omgui_bus_api::NodeKey([1; 32]), Arc::new(Allow)));
-        (dir, crate::runtime::test_host::sessions(library, data, "local-node".to_owned()))
-    }
-
-    fn root_attrs(id: &str, node: &str, cwd: &Path) -> omgui_core_api::Attrs {
-        let attrs: [(&str, Value); 5] = [
-            (attr::ID, id.into()),
-            (attr::HARNESS, "omp".into()),
-            (attr::NODE, node.into()),
-            (attr::CREATED, 1i64.into()),
-            (attr::CWD, cwd.to_string_lossy().into_owned().into()),
-        ];
-        attrs.into_attrs()
-    }
-
-    fn insert_session(app: &dyn History, id: &str, attrs: omgui_core_api::Attrs) {
+    fn insert_session(
+        app: &Application, cwd: &Path, id: &str, recorded_id: &str, node: &str, access: Option<&str>,
+    ) -> Arc<omgui_bus::SessionWriter> {
         let writer = app.library().create(id).unwrap().writer;
+        let cwd = (attr::CWD, cwd.to_string_lossy().into_owned().into());
+        let delegated = access.map(|mode| (attr::DELEGATED_ACCESS, Value::from(mode)));
+        let root = session_root(recorded_id, "omp", node, 1, [cwd].into_iter().chain(delegated));
+        writer.commit_if_revision(0, root).unwrap();
         writer
-            .commit_if_revision(0, omgui_core_api::Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, ""))
-            .unwrap();
     }
 
     #[test]
     fn only_locally_created_sessions_authorize_a_shell() {
-        let (dir, app) = workspace();
-        let cwd = dir.path().join("work");
-        fs::create_dir(&cwd).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let app = Application::open_local(dir.path().into(), omgui_bus_api::NodeKey([1; 32]), "local-node".into()).unwrap();
+        let cwd = fixture_dir(dir.path().join("work"));
         let canonical = canonical_workspace(&cwd).unwrap();
 
-        insert_session(app.as_ref(), "local", root_attrs("local", "local-node", &cwd));
-        let trusted = session_workspace(dir.path(), Some(app.as_ref()), "local").expect("a local session is trusted");
+        insert_session(&app, &cwd, "local", "local", "local-node", None);
+        let trusted = session_workspace(dir.path(), Some(&app), "local").expect("a local session is trusted");
         assert_eq!(trusted.cwd, canonical);
 
-        let writer = app.library().create("imported").unwrap().writer;
-        writer
-            .commit_if_revision(0, omgui_core_api::Draft::insert(
-                omgui_core_api::DOCUMENT,
-                ElementKind::Session,
-                root_attrs("native-id", "", &cwd),
-                "",
-            ))
-            .unwrap();
+        let writer = insert_session(&app, &cwd, "imported", "native-id", "", None);
         let root = writer.with_dom(|dom| dom.root().unwrap().id);
         writer.commit_if_revision(1, omgui_core_api::Draft::set(root, attr::ID, "imported")).unwrap();
         writer.commit_if_revision(2, omgui_core_api::Draft::set(root, attr::NODE, "local-node")).unwrap();
-        assert!(session_workspace(dir.path(), Some(app.as_ref()), "imported").is_none());
+        assert!(session_workspace(dir.path(), Some(&app), "imported").is_none());
 
-        let mut delegated = root_attrs("delegated", "local-node", &cwd);
-        delegated.insert(attr::DELEGATED_ACCESS.into(), "read".into());
-        insert_session(app.as_ref(), "delegated", delegated);
-        assert!(session_workspace(dir.path(), Some(app.as_ref()), "delegated").is_none());
+        insert_session(&app, &cwd, "delegated", "delegated", "local-node", Some("read"));
+        assert!(session_workspace(dir.path(), Some(&app), "delegated").is_none());
 
-        assert!(session_workspace(dir.path(), Some(app.as_ref()), "missing").is_none());
+        assert!(session_workspace(dir.path(), Some(&app), "missing").is_none());
     }
 
     #[cfg(windows)]
@@ -1150,13 +971,13 @@ mod tests {
         Bar { id: id.to_owned(), place: Place::Topbar, buttons: buttons.iter().map(|s| (*s).to_owned()).collect() }
     }
 
+    fn profile_with(bars: Vec<Bar>) -> Profile {
+        Profile { buttons: vec![open_button("a"), open_button("b")], bars, ..Default::default() }
+    }
+
     #[test]
     fn renaming_a_button_keeps_its_bar_slots_and_sets_membership() {
-        let mut profile = Profile {
-            buttons: vec![open_button("a"), open_button("b")],
-            bars: vec![bar("top", &["a", "b"]), bar("side", &["a"]), bar("empty", &[])],
-            ..Default::default()
-        };
+        let mut profile = profile_with(vec![bar("top", &["a", "b"]), bar("side", &["a"]), bar("empty", &[])]);
 
         apply_button(&mut profile, Some("a"), open_button("c"), &["top".to_owned(), "empty".to_owned()]).unwrap();
 
@@ -1165,15 +986,15 @@ mod tests {
         assert_eq!(profile.bars[0].buttons, ["c", "b"], "the slot keeps its position");
         assert!(profile.bars[1].buttons.is_empty(), "unchecked bars drop the button");
         assert_eq!(profile.bars[2].buttons, ["c"]);
+
+        profile.bars[0].buttons.push("c".into());
+        apply_button(&mut profile, Some("c"), open_button("x"), &["top".into()]).unwrap();
+        assert_eq!(profile.bars[0].buttons, ["x", "b"], "renaming coalesces duplicate slots");
     }
 
     #[test]
     fn button_edits_reject_duplicates_and_unknown_bars_without_changes() {
-        let mut profile = Profile {
-            buttons: vec![open_button("a"), open_button("b")],
-            bars: vec![bar("top", &["a"])],
-            ..Default::default()
-        };
+        let mut profile = profile_with(vec![bar("top", &["a"])]);
         let before = profile.clone();
 
         assert!(apply_button(&mut profile, None, open_button("a"), &[]).is_err());
@@ -1185,11 +1006,7 @@ mod tests {
 
     #[test]
     fn removing_a_button_clears_it_from_every_bar() {
-        let mut profile = Profile {
-            buttons: vec![open_button("a"), open_button("b")],
-            bars: vec![bar("top", &["a", "b", "a"]), bar("side", &["a"])],
-            ..Default::default()
-        };
+        let mut profile = profile_with(vec![bar("top", &["a", "b", "a"]), bar("side", &["a"])]);
         remove_button(&mut profile, "a");
         assert_eq!(profile.buttons, [open_button("b")]);
         assert_eq!(profile.bars[0].buttons, ["b"]);
@@ -1201,15 +1018,19 @@ mod tests {
         with_workspace(async |dir| {
             let add = json!({"kind": "add", "id": "pinned", "place": "composer"});
             profiles_save_bar(dir.into(), add.to_string()).await.unwrap();
-            let duplicate = profiles_save_bar(dir.into(), add.to_string()).await.unwrap_err();
-            assert!(duplicate.reason.contains("already exists"));
+            expect_message(profiles_save_bar(dir.into(), add.to_string()).await, "already exists");
 
             let mut edit = json!({
                 "button": {"id": "browse", "label": " Files ", "iconOnly": false, "actions": [{"kind": "open", "value": "files"}]},
                 "bars": ["pinned"]
             });
             let saved = response(profiles_save_button(dir.into(), edit.to_string()).await);
-            assert_eq!(saved["active"]["buttons"][0]["label"], "Files");
+            let button = &saved["active"]["buttons"][0];
+            assert_eq!(button["label"], "Files");
+            assert_eq!(button["iconOnly"], false);
+            for key in ["icon", "tooltip", "keys", "legacy"] {
+                assert_eq!(button.get(key), Some(&serde_json::Value::Null));
+            }
             assert_eq!(saved["active"]["bars"][0]["buttons"], json!(["browse"]));
             edit["previousId"] = json!("browse");
             edit["button"]["id"] = json!("explore");
@@ -1224,13 +1045,19 @@ mod tests {
             let remove = json!({"kind": "remove", "id": "pinned"});
             let removed = response(profiles_save_bar(dir.into(), remove.to_string()).await);
             assert_eq!(removed["active"]["bars"], json!([]));
-            assert!(profiles_save_bar(dir.into(), remove.to_string()).await.unwrap_err().reason.contains("does not exist"));
+            expect_message(profiles_save_bar(dir.into(), remove.to_string()).await, "does not exist");
         }).await;
     }
 
     #[test]
     fn button_input_accepts_only_actions() {
-        let mut dto = ButtonDto::from(&open_button("run"));
+        let mut dto = open_button("run");
+        for invalid in [
+            json!({"id":"run","label":"Run","actions":[]}),
+            json!({"id":"run","label":"Run","actions":[],"iconOnly":false,"legacyKey":"bad"}),
+        ] {
+            assert!(serde_json::from_value::<DesktopButton>(invalid).is_err());
+        }
         dto.label = " Run ".into();
         dto.icon = Some(" ".into());
         let button = validate_button_input(dto.clone()).unwrap();
@@ -1286,7 +1113,7 @@ mod tests {
             let prepared = response(prepare("run").await);
             assert_eq!(prepared["origin"], "imported");
             assert_eq!(prepared["actions"], json!([{"kind":"notify","value":"offline"},{"kind":"copy","value":"ok"}]));
-            assert!(prepare("old").await.unwrap_err().reason.contains("Legacy"));
+            expect_message(prepare("old").await, "Legacy");
         }).await;
     }
 
@@ -1301,7 +1128,7 @@ mod tests {
         let many: Vec<String> = (0..=MAX_LAYOUT_TILES).map(|n| format!("t{n}")).collect();
         assert!(convert_layout(layout(stack(&["\u{feff}"]))).is_err());
         let mut full = layout(Tile::Stack { tabs: many[1..].to_vec(), active: 0 });
-        full.windows.push(WindowTabDto { tab: "files".into(), width: 800.0, height: 600.0 });
+        full.windows.push(DesktopWindow(WindowTab { tab: "files".into(), width: 800.0, height: 600.0 }));
         assert!(convert_layout(full).is_err(), "detached tabs also use the tile budget");
         let crowded = Tile::Stack { tabs: many, active: 0 };
         assert!(convert_layout(layout(crowded)).is_err(), "too many tabs");
@@ -1334,7 +1161,7 @@ mod tests {
         let store = ConfigStore::in_dir(dir.path());
         let legacy = "a".repeat(129);
         store.edit(|config| config.profile = legacy.clone()).unwrap();
-        let error = snapshot_locked(dir.path()).err().unwrap();
+        let error = snapshot_locked(dir.path(), &ProfileStore::new(dir.path().join("profiles"))).err().unwrap();
         assert!(error.reason.contains("config.toml") && error.reason.contains("default"));
         assert_eq!(ConfigStore::in_dir(dir.path()).load().unwrap().profile, legacy);
     }
@@ -1387,7 +1214,7 @@ mod tests {
             let folder = PathBuf::from(profiles_active_folder(dir.into()).await.unwrap());
             assert_eq!(folder, Path::new(dir).join("profiles").join("desk"));
             assert!(folder.join("profile.toml").is_file());
-            assert!(profiles_delete(dir.into(), "desk".into()).await.unwrap_err().reason.contains("is active"));
+            expect_message(profiles_delete(dir.into(), "desk".into()).await, "is active");
 
             let layout = json!({
                 "main": {"split": "row", "ratio": 0.5, "a": {"tabs": ["chat"]}, "b": {"tabs": ["files"]}},
@@ -1402,9 +1229,11 @@ mod tests {
             let saved = response(profiles_save_layout(dir.into(), "desk".into(), layout.to_string()).await);
             assert_eq!(saved["active"]["layout"]["hidden"][0]["besideEnd"], "files");
             assert_eq!(saved["active"]["layout"]["windows"][0]["tab"], "terminal");
-            let mut invalid = layout;
-            invalid["windows"][0]["width"] = json!(0);
-            assert_eq!(profiles_save_layout(dir.into(), "desk".into(), invalid.to_string()).await.unwrap_err().status, Status::InvalidArg);
+            for (field, value) in [("unknown", json!(true)), ("width", json!(0))] {
+                let mut invalid = layout.clone();
+                invalid["windows"][0][field] = value;
+                expect_invalid(profiles_save_layout(dir.into(), "desk".into(), invalid.to_string()).await);
+            }
 
             let path = Path::new(dir).join("desk.omgui-profile");
             let exported = response(profiles_export(dir.into(), "desk".into(), native_display(&path)).await);
@@ -1426,11 +1255,9 @@ mod tests {
 
     #[tokio::test]
     async fn button_approval_uses_native_context_and_expires_on_edit_or_finish() {
-        with_workspace(async |dir| {
-            let app = install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
-            let cwd = omgui_exec::paths::canonicalize(dir).unwrap().join("work");
-            fs::create_dir(&cwd).unwrap();
-            insert_session(app.as_ref(), "local", root_attrs("local", app.node(), &cwd));
+        with_local(async |dir, app| {
+            let cwd = fixture_dir(omgui_exec::paths::canonicalize(dir).unwrap().join("work"));
+            insert_session(&app, &cwd, "local", "local", app.node(), None);
             let mut edit = json!({
                 "button": {"id": "inspect", "label": "Inspect", "iconOnly": false, "actions": [
                     {"kind":"notify", "value":"local", "when":"session"},
@@ -1454,19 +1281,17 @@ mod tests {
                 {"kind": "shell", "value": "echo approved"}
             ]));
             let id = prepared["id"].as_str().unwrap();
-            assert!(prepare("local").await.unwrap_err().reason.contains("already running"));
-            let wrong_kind = profiles_run_button_shell(dir.into(), id.into(), 0).await.unwrap_err();
-            assert!(wrong_kind.reason.contains("not a prepared shell command"));
+            expect_message(prepare("local").await, "already running");
+            expect_message(profiles_run_button_shell(dir.into(), id.into(), 0).await, "not a prepared shell command");
             profiles_finish_button(dir.into(), id.into()).await.unwrap();
-            assert!(profiles_run_button_shell(dir.into(), id.into(), 2).await.unwrap_err().reason.contains("no longer waiting"));
+            expect_message(profiles_run_button_shell(dir.into(), id.into(), 2).await, "no longer waiting");
 
             let pending = response(prepare("local").await);
             let pending_id = pending["id"].as_str().unwrap();
             edit["previousId"] = json!("inspect");
             edit["button"]["actions"] = json!([{"kind":"notify", "value":"changed"}]);
             profiles_save_button(dir.into(), edit.to_string()).await.unwrap();
-            let revoked = profiles_run_button_shell(dir.into(), pending_id.into(), 2).await.unwrap_err();
-            assert!(revoked.reason.contains("no longer current"));
+            expect_message(profiles_run_button_shell(dir.into(), pending_id.into(), 2).await, "no longer current");
             let updated = response(prepare("local").await);
             assert_eq!(updated["actions"], json!([{"kind": "notify", "value": "changed"}]));
         }).await;

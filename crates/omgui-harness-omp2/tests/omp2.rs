@@ -1,12 +1,12 @@
-use omgui_harness_runtime::{Adapter, SessionConfig};
-use omgui_harness_api::{Answer, AvailabilityStatus, Prompt};
+use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
+use std::sync::Arc;
+use omgui_harness_api::{AvailabilityStatus, Prompt};
 use omgui_core_api::{ElementKind as K, attr};
 use omgui_core_api::answer;
 use omgui_engine::EngineAdapter;
 use omgui_harness_omp2::DIALECT;
-use omgui_harness::testing::{FakeProcess, WatchSink};
+use omgui_harness::testing::{FakeProcess, WatchSink, turn_done, vote, waiting_decision};
 use serde_json::json;
-use std::sync::Arc;
 
 const HANDSHAKE: &str = r#"< set_dom_subscription sub
 > {"type":"response","id":{{sub}},"success":true}
@@ -28,10 +28,12 @@ const TURN: &str = r#"< get_available_models m
 > {"type":"agent_end"}
 "#;
 
-fn adapter(dir: &std::path::Path, script: &str) -> (FakeProcess, EngineAdapter<omgui_harness_omp2::Omp2Mapper>) {
-    let fake = FakeProcess::install(dir, script).unwrap();
+async fn start(turn: &str) -> (FakeProcess, Arc<WatchSink>, Box<dyn HarnessSession>) {
+    let fake = FakeProcess::scripted(&format!("{HANDSHAKE}{turn}"));
     let adapter = EngineAdapter::new(&DIALECT, fake.executable());
-    (fake, adapter)
+    let config = SessionConfig { node: "owner".into(), ..fake.config("s") };
+    let (sink, session) = WatchSink::start(&adapter, config).await;
+    (fake, sink, session)
 }
 
 #[tokio::test]
@@ -40,27 +42,22 @@ async fn availability_needs_the_dom_subscription() {
 > {"type":"response","id":{{s}},"success":false,"error":"unknown command"}
 "#;
     for (script, status) in [(HANDSHAKE, AvailabilityStatus::Ready), (refused, AvailabilityStatus::Incompatible)] {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(adapter(dir.path(), script).1.availability().await.status, status, "{script}");
+        let fake = FakeProcess::scripted(script);
+        let adapter = EngineAdapter::new(&DIALECT, fake.executable());
+        assert_eq!(adapter.availability().await.status, status, "{script}");
     }
 }
 
 #[tokio::test]
 async fn a_turn_streams_waits_on_an_approval_and_ends() {
-    let dir = tempfile::tempdir().unwrap();
-    let (fake, adapter) = adapter(dir.path(), &format!("{HANDSHAKE}{TURN}"));
-    let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig { session_id: "s".into(), node: "owner".into(), cwd: dir.path().into(), ..SessionConfig::default() };
-    let session = adapter.start(config, sink.clone()).await.unwrap();
+    let (fake, sink, session) = start(TURN).await;
     let models: Vec<_> = session.models().await.unwrap().into_iter().map(|m| (m.id, m.efforts.len())).collect();
     assert_eq!(models, [("p/big".to_owned(), 6), ("p/small".to_owned(), 0)]);
     session.set_effort("high".into()).await.unwrap();
     session.send(Prompt { text: "hi".into(), by: "owner".into(), ..Prompt::default() }).await.unwrap();
-    let waiting = |dom: &omgui_core_api::Dom| dom.iter().find(|n| n.kind == K::Decision && n.str_attr(attr::STATUS) == Some("waiting")).map(|n| n.id);
-    sink.until("the approval", |dom| waiting(dom).is_some()).await;
-    let decision = sink.inner.with_dom(waiting).unwrap();
-    session.answer(decision, Answer { values: vec![answer::ALLOW_SESSION.into()], reason: None, by: "owner".into() }).await.unwrap();
-    sink.until("the turn's end", |dom| dom.iter().any(|n| n.kind == K::Turn && n.str_attr(attr::STATUS) == Some("done"))).await;
+    let decision = sink.wait_map("the approval", waiting_decision).await;
+    session.answer(decision, vote("owner", answer::ALLOW_SESSION)).await.unwrap();
+    sink.until("the turn's end", turn_done).await;
     session.shutdown().await.unwrap();
 
     let dom = sink.inner.dom();
@@ -96,11 +93,7 @@ async fn live_jobs_are_timed_and_a_replayed_snapshot_invents_no_times() {
         {"handle": 9, "parent": 8, "node": {"tag": "tool:bash", "props": [["id", "c1"], ["status", "ok"]]}},
         {"handle": 10, "parent": 5, "node": {"tag": "job", "props": [["id", "j2"], ["status", "completed"]]}},
     ]}});
-    let dir = tempfile::tempdir().unwrap();
-    let (_fake, adapter) = adapter(dir.path(), &format!("{HANDSHAKE}{live}> {snapshot}\n"));
-    let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig { session_id: "s".into(), node: "owner".into(), cwd: dir.path().into(), ..SessionConfig::default() };
-    let session = adapter.start(config, sink.clone()).await.unwrap();
+    let (_fake, sink, session) = start(&format!("{live}> {snapshot}\n")).await;
     let times = |dom: &omgui_core_api::Dom, kind: K, id: &str| dom.iter().find(|n| n.kind == kind && n.str_attr(if kind == K::Call { attr::CALL_ID } else { attr::ID }) == Some(id)).map(|n| (n.int_attr(attr::STARTED).is_some(), n.int_attr(attr::ENDED).is_some()));
     sink.until("the replayed job", |dom| times(dom, K::Job, "j2").is_some()).await;
     session.shutdown().await.unwrap();

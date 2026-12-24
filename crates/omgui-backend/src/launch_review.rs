@@ -61,13 +61,13 @@ fn content(path: &Path, meta: &fs::Metadata) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use omgui_fs::testing::{fixture_dir, temporary_path};
 
     const FILES: &[&str] = &[".claude/settings.json", ".claude/settings.local.json", ".mcp.json", ".codex/config.toml", ".codex/hooks.json"];
 
     #[test]
     fn startup_files_include_ancestors_and_exclude_context_files() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("project");
+        let (root, cwd) = temporary_path("project");
         fs::create_dir_all(cwd.join(".claude")).unwrap();
         fs::create_dir(root.path().join(".codex")).unwrap();
         for path in FILES.iter().copied().chain(["CLAUDE.md", "AGENTS.md"]) {
@@ -84,8 +84,7 @@ mod tests {
     #[test]
     fn refuses_special_and_oversized_files_without_truncating() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join(".mcp.json");
-        fs::create_dir(&path).unwrap();
+        let path = fixture_dir(root.path().join(".mcp.json"));
         assert_eq!(review(root.path(), FILES).unwrap_err().code, Errc::InvalidArgument);
         fs::remove_dir(&path).unwrap();
         let bytes = vec![b' '; REVIEW_LIMIT as usize + 1];
@@ -98,10 +97,8 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn refuses_linked_settings_files_and_directories() {
-        let root = tempfile::tempdir().unwrap();
-        let real = root.path().join("real");
-        let link = root.path().join(".claude");
-        fs::create_dir(&real).unwrap();
+        let (root, link) = temporary_path(".claude");
+        let real = fixture_dir(root.path().join("real"));
         fs::write(real.join("settings.json"), "{}").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&real, &link).unwrap();

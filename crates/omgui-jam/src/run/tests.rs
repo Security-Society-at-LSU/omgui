@@ -1,65 +1,95 @@
 use super::*;
+use crate::tests as source;
 use crate::graph::{AgentNode, Edge, Interface, Node};
 use std::path::Path;
 
 fn agent(id: &str, prompt: &str, outcomes: &[&str]) -> Node {
     Node {
         id: id.into(), outcomes: strings(outcomes), for_each: None, after: Vec::new(), channel: None, description: None,
-        kind: NodeKind::Agent(AgentNode {
-            agent: None, prompt: prompt.into(), harness: None, model: None, effort: None, access: None, isolation: None, cwd: None,
-            execution: Execution::Auto, independent: false,
-        }),
+        kind: NodeKind::Agent(AgentNode { prompt: prompt.into(), ..AgentNode::default() }),
     }
 }
 
 fn strings(values: &[&str]) -> Vec<String> { values.iter().map(|value| (*value).into()).collect() }
 
-fn graph(name: &str, nodes: Vec<Node>, edges: Vec<Edge>) -> Graph {
-    Graph {
-        name: name.into(), description: String::new(), path: Default::default(), args: BTreeMap::new(),
-        concurrency: None, interface: None, nodes, edges,
-    }
+fn fanout(prompt: &str, outcomes: &[&str]) -> Node {
+    Node { for_each: Some("plan.items".into()), ..agent("impl", prompt, outcomes) }
+}
+
+fn review(prompt: &str, outcome: &str) -> Node {
+    Node { after: strings(&["impl"]), ..agent("review", prompt, &[outcome]) }
+}
+
+fn retry(from: &str, on: &str, to: &str) -> Edge {
+    Edge { max_visits: Some(1), ..edge(from, on, to) }
+}
+
+fn graph(nodes: Vec<Node>, edges: Vec<Edge>) -> Graph {
+    Graph { name: "top".into(), nodes, edges, ..Graph::default() }
 }
 
 fn edge(from: &str, on: &str, to: &str) -> Edge {
     Edge { from: from.into(), on: on.into(), to: to.into(), max_visits: None }
 }
 
+fn workflow(nodes: Vec<Node>, edges: Vec<Edge>, limit: u32) -> Run {
+    run(graph(nodes, edges), vec![], limit)
+}
+
 fn run(top: Graph, children: Vec<Graph>, limit: u32) -> Run {
     let root = top.name.as_str().into();
     let graphs = std::iter::once(top).chain(children).map(|graph| (graph.name.as_str().into(), graph)).collect();
-    Run::new("run", Loaded { root, graphs, targets: BTreeMap::new(), args: BTreeMap::new() }, limit)
+    Run::new("run", Loaded { root, graphs, ..Loaded::default() }, limit)
+}
+
+fn agents(ids: &[&str], limit: u32, concurrency: Option<u32>) -> Run {
+    let nodes = ids.iter().map(|id| agent(id, "", &["ok"])).collect();
+    let mut top = graph(nodes, vec![]);
+    top.concurrency = concurrency;
+    run(top, vec![], limit)
+}
+
+fn review_run(prompt: &str) -> Run {
+    workflow(vec![agent("review", prompt, &["ok"])], vec![], 1)
+}
+
+fn run_store() -> (tempfile::TempDir, RunStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RunStore::open(dir.path()).unwrap();
+    (dir, store)
+}
+
+fn saved_review(prompt: &str) -> (tempfile::TempDir, RunStore, Run) {
+    let (dir, store) = run_store();
+    let run = review_run(prompt);
+    store.save("lead", &run).unwrap();
+    (dir, store, run)
 }
 
 fn round_trip(run: &Run) -> Run {
-    Run::from_parts(&run.to_state(), run.loaded.clone()).unwrap()
+    Run { loaded: run.loaded.clone(), ..serde_json::from_str(&run.to_state()).unwrap() }
 }
 
-fn legacy_record(run: &Run) -> serde_json::Value {
-    let mut record = serde_json::to_value(run).unwrap();
-    record.as_object_mut().unwrap().remove("graph_revision");
-    record["loaded"] = serde_json::to_value(&run.loaded).unwrap();
-    record
+fn omit(value: &mut serde_json::Value, fields: &[&str]) {
+    let object = value.as_object_mut().unwrap();
+    for field in fields { object.remove(*field); }
 }
 
 #[test]
 fn run_state_excludes_the_graph_and_round_trips() {
-    let top = graph("top", vec![agent("a", "first prompt", &["ok"]), agent("b", "unlaunched prompt", &["ok"])], vec![]);
-    let mut run = run(top, vec![], 1);
-    assert_eq!(paths(&run.start()), ["a"]);
+    let nodes = vec![agent("a", "first prompt", &["ok"]), agent("b", "unlaunched prompt", &["ok"])];
+    let run = workflow(nodes, vec![], 1).start_agents(&["a"]);
     let state = run.to_state();
     assert!(!state.contains("\"loaded\""));
     assert!(!state.contains("unlaunched prompt"));
-    assert_eq!(Run::from_parts(&state, run.loaded.clone()).unwrap(), run);
+    assert_eq!(round_trip(&run), run);
 }
 
 #[test]
 fn legacy_record_splits() {
-    let top = graph("top", vec![agent("review", "Review this.", &["ok"])], vec![]);
-    let mut run = run(top, vec![], 1);
-    run.start();
+    let mut run = review_run("Review this.").start_agents(&["review"]);
     run.started("review", "old-worker", None, None);
-    let record = legacy_record(&run);
+    let record = run.legacy_record();
     let restored = Run::from_legacy_record(&record.to_string()).unwrap();
     assert_eq!(restored, run);
     assert!(Run::from_legacy_record(&restored.to_state()).is_err());
@@ -67,12 +97,10 @@ fn legacy_record_splits() {
 
 #[test]
 fn run_store_keeps_graph_revisions_separate_from_state_and_layout() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = RunStore::open(dir.path()).unwrap();
+    let (dir, store) = run_store();
     let other = RunStore::open(dir.path().join(".")).unwrap();
     let mut changes = other.changes();
-    let top = graph("top", vec![agent("review", "old prompt", &["ok"])], vec![]);
-    let mut run = run(top, vec![], 1);
+    let mut run = review_run("old prompt");
     let run_dir = dir.path().join("lead/run");
     let old_graph_path = run_dir.join("graph-0.json");
 
@@ -82,30 +110,24 @@ fn run_store_keeps_graph_revisions_separate_from_state_and_layout() {
     assert!(!other.save("lead", &run).unwrap());
     assert!(!changes.has_changed().unwrap());
     assert_eq!(store.revision("lead"), 1);
-    let old_graph = other.read_graph("lead", "run", 0).unwrap();
+    let old_graph = std::fs::read_to_string(&old_graph_path).unwrap();
     assert!(old_graph.contains("old prompt"));
 
     run.start();
     assert!(store.save("lead", &run).unwrap());
     assert!(!run_dir.join("graph-1.json").exists());
-    let new_graph = revised(&run, |top| {
-        let NodeKind::Agent(agent) = &mut top.nodes[0].kind else { unreachable!() };
-        agent.prompt = "new prompt".into();
-    });
-    run.reconfigure(new_graph).unwrap();
+    run.edit(|top| top.nodes[0] = agent("review", "new prompt", &["ok"]));
     assert!(store.save("lead", &run).unwrap());
     assert_eq!(std::fs::read_to_string(old_graph_path).unwrap(), old_graph);
-    let state = other.read_state("lead", "run").unwrap().unwrap();
-    let graph = other.read_graph("lead", "run", run.graph_revision).unwrap();
-    assert!(graph.contains("new prompt"));
-    assert!(run_dir.join("graph-1.json").is_file());
+    let state = std::fs::read_to_string(run_dir.join("state.json")).unwrap();
+    assert!(std::fs::read_to_string(run_dir.join("graph-1.json")).unwrap().contains("new prompt"));
     assert_eq!(other.load("lead", "run").unwrap(), run);
     assert_eq!(other.revision("lead"), 3);
 
     let layout = r#"{"review":[42,1]}"#;
     store.save_layout("lead", "run", layout).unwrap();
     assert_eq!(other.layout("lead", "run").unwrap().as_deref(), Some(layout));
-    assert_eq!(other.read_state("lead", "run").unwrap().unwrap(), state);
+    assert_eq!(std::fs::read_to_string(run_dir.join("state.json")).unwrap(), state);
     drop((store, other, changes));
     let reopened = RunStore::open(dir.path()).unwrap();
     assert_eq!(reopened.revision("lead"), 4);
@@ -114,10 +136,7 @@ fn run_store_keeps_graph_revisions_separate_from_state_and_layout() {
 
 #[test]
 fn run_store_invalidates_live_readers_if_only_the_revision_write_fails() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = RunStore::open(dir.path()).unwrap();
-    let mut run = run(graph("top", vec![agent("review", "Review", &["ok"])], vec![]), vec![], 1);
-    store.save("lead", &run).unwrap();
+    let (dir, store, mut run) = saved_review("Review");
     let previous = store.revision("lead");
     let revision = dir.path().join("lead/revision");
     std::fs::remove_file(&revision).unwrap();
@@ -143,10 +162,7 @@ fn run_store_invalidates_live_readers_if_only_the_revision_write_fails() {
 fn run_store_invalidates_visible_writes_even_when_directory_sync_fails() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = tempfile::tempdir().unwrap();
-    let store = RunStore::open(dir.path()).unwrap();
-    let mut run = run(graph("top", vec![agent("review", "Review", &["ok"])], vec![]), vec![], 1);
-    store.save("lead", &run).unwrap();
+    let (dir, store, mut run) = saved_review("Review");
     let run_dir = dir.path().join("lead/run");
     std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
     let can_sync = std::fs::File::open(&run_dir).is_ok();
@@ -168,8 +184,7 @@ fn run_store_invalidates_visible_writes_even_when_directory_sync_fails() {
 
 #[test]
 fn run_store_does_not_publish_a_failed_layout_rename() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = RunStore::open(dir.path()).unwrap();
+    let (dir, store) = run_store();
     std::fs::create_dir_all(dir.path().join("lead/run/layout.json")).unwrap();
     let changes = store.changes();
     assert!(store.save_layout("lead", "run", "{}").is_err());
@@ -179,16 +194,10 @@ fn run_store_does_not_publish_a_failed_layout_rename() {
 
 #[test]
 fn run_store_leaves_state_unchanged_if_the_new_graph_cannot_be_written() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = RunStore::open(dir.path()).unwrap();
-    let top = graph("top", vec![agent("review", "Review this.", &["ok"])], vec![]);
-    let mut run = run(top, vec![], 1);
-    store.save("lead", &run).unwrap();
+    let (dir, store, mut run) = saved_review("Review this.");
     let previous = store.load("lead", "run").unwrap();
-    let graph = revised(&run, |top| top.description = "Edited".into());
-    run.reconfigure(graph).unwrap();
-    let graph_path = dir.path().join("lead/run/graph-1.json");
-    std::fs::create_dir(&graph_path).unwrap();
+    run.edit(|top| top.description = "Edited".into());
+    let graph_path = omgui_fs::testing::fixture_dir(dir.path().join("lead/run/graph-1.json"));
     assert!(store.save("lead", &run).is_err());
     assert_eq!(store.revision("lead"), 1);
     assert_eq!(store.load("lead", "run").unwrap(), previous);
@@ -201,41 +210,72 @@ fn run_store_leaves_state_unchanged_if_the_new_graph_cannot_be_written() {
 fn run_store_rejects_invalid_path_components() {
     use omgui_util_api::error::Errc;
 
-    let dir = tempfile::tempdir().unwrap();
-    let store = RunStore::open(dir.path()).unwrap();
+    let (_dir, store) = run_store();
     let too_long = "a".repeat(129);
     for invalid in ["", ".", "..", "../outside", r"root\run", "é", too_long.as_str()] {
-        assert_eq!(store.read_state(invalid, "run").unwrap_err().code, Errc::InvalidArgument);
-        assert_eq!(store.read_graph("lead", invalid, 0).unwrap_err().code, Errc::InvalidArgument);
+        assert_eq!(store.load(invalid, "run").unwrap_err().code, Errc::InvalidArgument);
+        assert_eq!(store.load("lead", invalid).unwrap_err().code, Errc::InvalidArgument);
         assert_eq!(store.save_layout("lead", invalid, "{}").unwrap_err().code, Errc::InvalidArgument);
         assert!(!store.exists("lead", invalid));
     }
-    assert_eq!(store.read_state("lead", "missing").unwrap(), None);
+    assert!(!store.exists("lead", "missing"));
+}
+
+fn starts(actions: &[Action]) -> impl Iterator<Item = &Start> {
+    actions.iter().map(|action| match action {
+        Action::Start(start) => start.as_ref(),
+        other => panic!("unexpected action: {other:?}"),
+    })
 }
 
 fn paths(actions: &[Action]) -> Vec<&str> {
-    actions.iter().map(|action| match action {
-        Action::Start(start) => start.path.as_str(),
-        other => panic!("unexpected action: {other:?}"),
-    }).collect()
+    starts(actions).map(|start| start.path.as_str()).collect()
 }
 
 #[test]
 fn default_concurrency_limits_graphs_without_an_explicit_limit() {
     for (explicit, expected) in [(None, &["a"][..]), (Some(2), &["a", "b"][..])] {
-        let mut top = graph("top", vec![agent("a", "", &["ok"]), agent("b", "", &["ok"]), agent("c", "", &["ok"])], Vec::new());
-        top.concurrency = explicit;
-        let mut run = run(top, Vec::new(), 2);
+        let mut run = agents(&["a", "b", "c"], 2, explicit);
         run.defaults.concurrency = Some(1);
-        let mut run = round_trip(&run);
-        assert_eq!(paths(&run.start()), expected);
-        assert_eq!(paths(&finish(&mut run, "a", "ok", "", &[])), if explicit.is_some() { ["c"] } else { ["b"] });
+        let mut run = round_trip(&run).start_agents(expected);
+        assert_eq!(paths(&run.finish_as("a", "ok")), if explicit.is_some() { ["c"] } else { ["b"] });
     }
 }
 
-fn finish(run: &mut Run, path: &str, outcome: &str, summary: &str, items: &[&str]) -> Vec<Action> {
-    run.done(path, outcome, summary, strings(items)).unwrap();
-    run.ended(path)
+impl Run {
+    pub(crate) fn legacy_record(&self) -> serde_json::Value {
+        let mut record = serde_json::to_value(self).unwrap();
+        omit(&mut record, &["graph_revision"]);
+        record["loaded"] = serde_json::to_value(&self.loaded).unwrap();
+        record
+    }
+
+    #[track_caller]
+    pub(crate) fn node_at(&self, path: &str) -> &NodeRun {
+        self.nodes.iter().find(|row| row.path == path).unwrap_or_else(|| panic!("missing visit {path}"))
+    }
+
+    #[track_caller]
+    fn edit(&mut self, change: impl FnOnce(&mut Graph)) -> Vec<Action> {
+        self.reconfigure(revised(self, change)).unwrap()
+    }
+
+    #[track_caller]
+    fn start_agents(mut self, expected: &[&str]) -> Self {
+        assert_eq!(paths(&self.start()), expected);
+        self
+    }
+
+    #[track_caller]
+    pub(crate) fn finish_with(&mut self, path: &str, outcome: &str, summary: &str, items: &[&str]) -> Vec<Action> {
+        self.done(path, outcome, summary, strings(items)).unwrap();
+        self.ended(path)
+    }
+
+    #[track_caller]
+    fn finish_as(&mut self, path: &str, outcome: &str) -> Vec<Action> {
+        self.finish_with(path, outcome, "", &[])
+    }
 }
 
 fn finished(outcome: &str) -> Vec<Action> {
@@ -244,8 +284,7 @@ fn finished(outcome: &str) -> Vec<Action> {
 
 #[test]
 fn native_intent_and_ack_round_trip_for_reconciliation_even_while_paused() {
-    let mut run = run(graph("top", vec![agent("a", "", &["ok"]), agent("b", "", &["ok"])], vec![]), vec![], 2);
-    assert_eq!(paths(&run.start()), ["a", "b"]);
+    let mut run = agents(&["a", "b"], 2, None).start_agents(&["a", "b"]);
     assert!(run.native_intent("a", "lead", "attempt-a"));
     assert!(!run.native_intent("b", "lead", "attempt-a"));
     assert!(run.native_intent("b", "lead", "attempt-b"));
@@ -282,14 +321,12 @@ fn native_intent_and_ack_round_trip_for_reconciliation_even_while_paused() {
 
 #[test]
 fn removing_and_readding_a_path_cannot_reauthorize_a_retired_attempt() {
-    let mut run = run(graph("top", vec![agent("step", "", &["ok"])], vec![]), vec![], 1);
+    let run = agents(&["step"], 1, None);
     let original = run.loaded.clone();
-    assert_eq!(paths(&run.start()), ["step"]);
+    let mut run = run.start_agents(&["step"]);
     assert!(run.native_intent("step", "lead", "old-attempt"));
     let old_member = run.member_id("step");
-    let mut empty = original.clone();
-    empty.graphs.get_mut(&empty.root).unwrap().nodes.clear();
-    assert!(matches!(run.reconfigure(empty).unwrap().first(), Some(Action::StopNative { attempt_id, .. }) if attempt_id == "old-attempt"));
+    assert!(matches!(run.edit(|graph| graph.nodes.clear()).first(), Some(Action::StopNative { attempt_id, .. }) if attempt_id == "old-attempt"));
     assert_eq!(paths(&run.reconfigure(original).unwrap()), ["step@2"]);
     assert!(run.native_intent("step@2", "lead", "new-attempt"));
     assert!(!run.native_attempt_live("step@2", "old-attempt"));
@@ -301,11 +338,8 @@ fn removing_and_readding_a_path_cannot_reauthorize_a_retired_attempt() {
 
 #[test]
 fn a_deferred_visit_keeps_its_prompt_and_outcomes_across_a_graph_edit() {
-    let mut run = run(graph("top", vec![agent("step", "original", &["ok"])], vec![]), vec![], 1);
-    assert_eq!(paths(&run.start()), ["step"]);
-    let mut edited = run.loaded.clone();
-    edited.graphs.get_mut(&edited.root).unwrap().nodes[0] = agent("step", "replacement", &["other"]);
-    assert!(run.reconfigure(edited).unwrap().is_empty());
+    let mut run = workflow(vec![agent("step", "original", &["ok"])], vec![], 1).start_agents(&["step"]);
+    assert!(run.edit(|graph| graph.nodes[0] = agent("step", "replacement", &["other"])).is_empty());
     let (start, execution) = run.pending_agent("step").unwrap();
     assert_eq!(start.prompt, "original");
     assert_eq!(execution, Execution::Auto);
@@ -314,12 +348,10 @@ fn a_deferred_visit_keeps_its_prompt_and_outcomes_across_a_graph_edit() {
 
 #[test]
 fn fallback_binding_survives_restart_without_affecting_later_visits() {
-    let mut retry = edge("step", "retry", "step");
-    retry.max_visits = Some(1);
-    let mut run = run(graph("top", vec![agent("begin", "", &["go"]), agent("step", "", &["retry", "ok"])],
-        vec![edge("begin", "go", "step"), retry]), vec![], 1);
-    assert_eq!(paths(&run.start()), ["begin"]);
-    assert_eq!(paths(&finish(&mut run, "begin", "go", "", &[])), ["step"]);
+    let retry = retry("step", "retry", "step");
+    let mut run = workflow(vec![agent("begin", "", &["go"]), agent("step", "", &["retry", "ok"])],
+        vec![edge("begin", "go", "step"), retry], 1).start_agents(&["begin"]);
+    assert_eq!(paths(&run.finish_as("begin", "go")), ["step"]);
     let first_member = run.member_id("step");
     assert!(run.native_intent("step", "lead", "first"));
     assert!(run.session_fallback("step", "native execution unsupported"));
@@ -333,13 +365,13 @@ fn fallback_binding_survives_restart_without_affecting_later_visits() {
     assert_eq!(recovered.path_of("standalone"), Some("step"));
     assert!(recovered.pending_agent("step").is_none());
 
-    let actions = finish(&mut recovered, "step", "retry", "", &[]);
+    let actions = recovered.finish_as("step", "retry");
     assert!(matches!(&actions[..], [Action::Start(start)] if start.path == "step@2" && start.execution == Execution::Auto));
     assert_ne!(recovered.member_id("step@2"), first_member);
     assert!(recovered.native_intent("step@2", "lead", "second"));
     assert!(recovered.native_started("step@2", "second", "worker", None, None));
     assert_eq!(recovered.ended("step@2"), [Action::Incident { id: 1 }]);
-    let [incident] = recovered.incidents.as_slice() else { panic!("expected one incident") };
+    let incident = only_incident(&recovered);
     assert_eq!(incident.path, "step@2");
     assert_eq!(incident.visit, 2);
     assert_eq!(incident.kind, FaultKind::NoOutcome);
@@ -347,18 +379,15 @@ fn fallback_binding_survives_restart_without_affecting_later_visits() {
 
 #[test]
 fn independent_strict_native_is_refused_without_starting_a_session() {
-    let mut step = agent("step", "", &["ok"]);
-    let NodeKind::Agent(options) = &mut step.kind else { unreachable!() };
-    options.execution = Execution::Native;
-    options.independent = true;
-    let mut run = run(graph("top", vec![step], vec![]), vec![], 1);
+    let step = source::agent("step", "", &["ok"]) + "execution = 'native'\nindependent = true\n";
+    let mut run = source_run(&step, &[], 1);
     assert!(matches!(&run.start()[..], [Action::Start(start)] if start.execution == Execution::Native && start.independent));
     assert!(!run.native_intent("step", "lead", "attempt"));
     assert!(!run.session_fallback("step", "independent lifetime required"));
     assert_eq!(run.launch_refused("step", "independent lifetime required"), [Action::Incident { id: 1 }]);
     let recovered = round_trip(&run);
     assert_eq!(recovered.nodes[0].execution, Some(ExecutionBinding::Refused { reason: "independent lifetime required".into() }));
-    let [incident] = recovered.incidents.as_slice() else { panic!("expected one incident") };
+    let incident = only_incident(&recovered);
     assert_eq!(incident.kind, FaultKind::LaunchRefused);
     assert_eq!(incident.detail, "independent lifetime required");
     assert_eq!(incident.resolution, None);
@@ -366,32 +395,27 @@ fn independent_strict_native_is_refused_without_starting_a_session() {
 
 #[test]
 fn legacy_agent_run_restarts_and_launches_queued_visits_as_sessions() {
-    let mut run = run(graph("top", vec![agent("a", "", &["ok"]), agent("b", "", &["ok"])], vec![]), vec![], 1);
-    assert_eq!(paths(&run.start()), ["a"]);
+    let mut run = agents(&["a", "b"], 1, None).start_agents(&["a"]);
     run.started("a", "old-session", None, None);
-    let mut json = legacy_record(&run);
+    let mut json = run.legacy_record();
+    let execution = &["execution", "independent"];
     for node in json["loaded"]["graphs"]["top"]["nodes"].as_array_mut().unwrap() {
-        let agent = node["kind"]["Agent"].as_object_mut().unwrap();
-        agent.remove("execution");
-        agent.remove("independent");
+        omit(&mut node["kind"]["Agent"], execution);
     }
-    let start = json["agents"]["0"]["start"].as_object_mut().unwrap();
-    start.remove("execution");
-    start.remove("independent");
-    json["nodes"][0].as_object_mut().unwrap().remove("execution");
+    omit(&mut json["agents"]["0"]["start"], execution);
+    omit(&mut json["nodes"][0], &["execution"]);
 
     let mut recovered = Run::from_legacy_record(&json.to_string()).unwrap();
     assert_eq!(recovered.path_of("old-session"), Some("a"));
     assert!(matches!(&recovered.restarted()[..], [Action::Start(start)] if start.path == "a" && start.execution == Execution::Session));
     recovered.started("a", "new-session", None, None);
-    let actions = finish(&mut recovered, "a", "ok", "", &[]);
+    let actions = recovered.finish_as("a", "ok");
     assert!(matches!(&actions[..], [Action::Start(start)] if start.path == "b" && start.execution == Execution::Session));
 }
 
 #[test]
 fn a_refused_session_fallback_faults_the_visit() {
-    let mut run = run(graph("top", vec![agent("step", "", &["ok"])], vec![]), vec![], 1);
-    assert_eq!(paths(&run.start()), ["step"]);
+    let mut run = agents(&["step"], 1, None).start_agents(&["step"]);
     assert!(run.session_fallback("step", "native worker unavailable"));
     assert_eq!(run.launch_refused("step", "session launch denied"), [Action::Incident { id: 1 }]);
     assert_eq!(run.nodes[0].state, NodeState::Faulted);
@@ -406,131 +430,120 @@ fn a_refused_session_fallback_faults_the_visit() {
 
 #[test]
 fn outcome_selects_only_the_matching_branch() {
-    let mut run = run(graph("top", vec![
+    let mut run = workflow(vec![
         agent("plan", "", &["ready", "blocked"]), agent("build", "", &["done"]), agent("ask", "", &["answered"]),
-    ], vec![edge("plan", "ready", "build"), edge("plan", "blocked", "ask")]), vec![], 3);
-    assert_eq!(paths(&run.start()), ["plan"]);
+    ], vec![edge("plan", "ready", "build"), edge("plan", "blocked", "ask")], 3).start_agents(&["plan"]);
     run.done("plan", "ready", "", vec![]).unwrap();
     assert!(run.done("plan", "typo", "", vec![]).is_err());
-    assert_eq!(paths(&finish(&mut run, "plan", "blocked", "", &[])), ["ask"]);
-    assert_eq!(finish(&mut run, "ask", "answered", "", &[]), finished("answered"));
+    assert_eq!(paths(&run.finish_as("plan", "blocked")), ["ask"]);
+    assert_eq!(run.finish_as("ask", "answered"), finished("answered"));
 }
 
 #[test]
 fn fan_out_joins_all_workers_and_takes_worst_outcome_in_item_order() {
-    let mut imp = agent("impl", "build {{item}}", &["ok", "blocked"]);
-    imp.for_each = Some("plan.items".into());
-    let mut review = agent("review", "{{impl.summary}} | {{impl.items}}", &["reviewed"]);
-    review.after = strings(&["impl"]);
-    let mut run = run(graph("top", vec![agent("plan", "", &["ready"]), imp, review], vec![
+    let imp = fanout("build {{item}}", &["ok", "blocked"]);
+    let review = review("{{impl.summary}} | {{impl.items}}", "reviewed");
+    let mut run = workflow(vec![agent("plan", "", &["ready"]), imp, review], vec![
         edge("plan", "ready", "impl"), edge("plan", "ready", "review"), edge("impl", "ok", "review"),
-    ]), vec![], 4);
-    assert_eq!(paths(&run.start()), ["plan"]);
-    let actions = finish(&mut run, "plan", "ready", "", &["rx", "tx"]);
+    ], 4).start_agents(&["plan"]);
+    let actions = run.finish_with("plan", "ready", "", &["rx", "tx"]);
     assert_eq!(paths(&actions), ["impl[0]", "impl[1]"]);
     assert!(matches!(&actions[..], [Action::Start(a), Action::Start(b)] if a.prompt == "build rx" && b.prompt == "build tx"));
-    assert!(finish(&mut run, "impl[1]", "blocked", "second", &["b"]).is_empty());
-    let actions = finish(&mut run, "impl[0]", "ok", "first", &["a"]);
+    assert!(run.finish_with("impl[1]", "blocked", "second", &["b"]).is_empty());
+    let actions = run.finish_with("impl[0]", "ok", "first", &["a"]);
     assert_eq!(paths(&actions), ["review"]);
     assert!(matches!(&actions[..], [Action::Start(start)] if start.prompt == "first\nsecond | a\nb"));
-    assert_eq!(finish(&mut run, "review", "reviewed", "", &[]), finished("reviewed"));
+    assert_eq!(run.finish_as("review", "reviewed"), finished("reviewed"));
 }
 
 #[test]
 fn fan_out_workers_start_in_their_items_checkout() {
-    let mut imp = agent("impl", "fix {{item}}", &["ok"]);
-    imp.for_each = Some("plan.items".into());
+    let mut imp = fanout("fix {{item}}", &["ok"]);
     let NodeKind::Agent(agent_node) = &mut imp.kind else { unreachable!() };
     agent_node.cwd = Some(".claude/worktrees/issue-{{item}}".into());
-    let mut run = run(graph("top", vec![agent("plan", "", &["ready"]), imp], vec![edge("plan", "ready", "impl")]), vec![], 4);
+    let mut run = workflow(vec![agent("plan", "", &["ready"]), imp], vec![edge("plan", "ready", "impl")], 4);
     assert!(matches!(&run.start()[..], [Action::Start(start)] if start.cwd.is_none()));
-    let actions = finish(&mut run, "plan", "ready", "", &["12", "34"]);
-    let cwds: Vec<_> = actions.iter().map(|action| match action {
-        Action::Start(start) => start.cwd.as_deref(),
-        other => panic!("unexpected action: {other:?}"),
-    }).collect();
+    let actions = run.finish_with("plan", "ready", "", &["12", "34"]);
+    let cwds: Vec<_> = starts(&actions).map(|start| start.cwd.as_deref()).collect();
     assert_eq!(cwds, [Some(".claude/worktrees/issue-12"), Some(".claude/worktrees/issue-34")]);
 }
 
 #[test]
 fn bounded_loop_revisits_fanout_and_automatic_join() {
-    let mut imp = agent("impl", "{{item}}", &["ok"]);
-    imp.for_each = Some("plan.items".into());
-    let mut review = agent("review", "", &["again"]);
-    review.after = strings(&["impl"]);
-    let mut retry = edge("review", "again", "impl");
-    retry.max_visits = Some(1);
-    let mut run = run(graph("top", vec![agent("plan", "", &["ready"]), imp, review], vec![edge("plan", "ready", "impl"), retry]), vec![], 3);
-    assert_eq!(paths(&run.start()), ["plan"]);
-    assert_eq!(paths(&finish(&mut run, "plan", "ready", "", &["solo"])), ["impl[0]"]);
-    assert_eq!(paths(&finish(&mut run, "impl[0]", "ok", "", &[])), ["review"]);
-    assert_eq!(paths(&finish(&mut run, "review", "again", "", &[])), ["impl[0]@2"]);
-    assert_eq!(paths(&finish(&mut run, "impl[0]@2", "ok", "", &[])), ["review@2"]);
-    assert_eq!(finish(&mut run, "review@2", "again", "", &[]), finished("again"));
+    let imp = fanout("{{item}}", &["ok"]);
+    let review = review("", "again");
+    let retry = retry("review", "again", "impl");
+    let mut run = workflow(vec![agent("plan", "", &["ready"]), imp, review], vec![edge("plan", "ready", "impl"), retry], 3).start_agents(&["plan"]);
+    assert_eq!(paths(&run.finish_with("plan", "ready", "", &["solo"])), ["impl[0]"]);
+    assert_eq!(paths(&run.finish_as("impl[0]", "ok")), ["review"]);
+    assert_eq!(paths(&run.finish_as("review", "again")), ["impl[0]@2"]);
+    assert_eq!(paths(&run.finish_as("impl[0]@2", "ok")), ["review@2"]);
+    assert_eq!(run.finish_as("review@2", "again"), finished("again"));
 }
 
 #[test]
 fn capacity_uses_the_lower_limit_and_refills_in_fifo_order() {
     for (concurrency, max_live) in [(2, 3), (3, 2)] {
-        let nodes = ["a", "b", "c", "d"].into_iter().map(|id| agent(id, "", &["ok"])).collect();
-        let mut top = graph("top", nodes, vec![]);
-        top.concurrency = Some(concurrency);
-        let mut run = run(top, vec![], max_live);
-        assert_eq!(paths(&run.start()), ["a", "b"]);
-        assert_eq!(paths(&finish(&mut run, "b", "ok", "", &[])), ["c"]);
-        assert_eq!(paths(&finish(&mut run, "a", "ok", "", &[])), ["d"]);
-        assert!(finish(&mut run, "c", "ok", "", &[]).is_empty());
-        assert_eq!(finish(&mut run, "d", "ok", "", &[]), finished("ok"));
+        let mut run = agents(&["a", "b", "c", "d"], max_live, Some(concurrency)).start_agents(&["a", "b"]);
+        assert_eq!(paths(&run.finish_as("b", "ok")), ["c"]);
+        assert_eq!(paths(&run.finish_as("a", "ok")), ["d"]);
+        assert!(run.finish_as("c", "ok").is_empty());
+        assert_eq!(run.finish_as("d", "ok"), finished("ok"));
     }
+}
+
+fn recover_worker(outcome: &str) -> Run {
+    let nodes = vec![agent("worker", "", &[outcome]), agent("recovery", "", &["saved"])];
+    workflow(nodes, vec![edge("worker", "failed", "recovery")], 1)
+}
+
+fn only_incident(run: &Run) -> &Incident {
+    let [incident] = run.incidents.as_slice() else { panic!("expected one incident") };
+    incident
+}
+
+fn routed_failure(run: &Run, kind: FaultKind) {
+    let incident = only_incident(run);
+    assert_eq!(incident.kind, kind);
+    assert_eq!(incident.resolution, Some(Resolution::Graph));
+    assert_eq!(run.nodes[0].state, NodeState::Failed);
+    assert_eq!(run.nodes[0].outcome.as_deref(), Some("failed"));
 }
 
 #[test]
 fn asks_once_then_follows_the_failed_edge() {
     let mut fallback = agent("fallback", "", &["recovered"]);
     fallback.after = strings(&["worker"]);
-    let mut run = run(graph("top", vec![agent("worker", "", &["ok"]), fallback], vec![edge("worker", "failed", "fallback")]), vec![], 1);
-    assert_eq!(paths(&run.start()), ["worker"]);
+    let mut run = workflow(vec![agent("worker", "", &["ok"]), fallback], vec![edge("worker", "failed", "fallback")], 1).start_agents(&["worker"]);
     run.started("worker", "s", None, None);
     assert_eq!(run.ended("worker"), [Action::Ask { path: "worker".into(), session: "s".into() }]);
     assert_eq!(paths(&run.ended("worker")), ["fallback"]);
-    assert_eq!(run.nodes[0].state, NodeState::Failed);
-    assert_eq!(run.nodes[0].outcome.as_deref(), Some("failed"));
-    let [incident] = run.incidents.as_slice() else { panic!("expected one incident") };
-    assert_eq!(incident.kind, FaultKind::NoOutcome);
-    assert_eq!(incident.resolution, Some(Resolution::Graph));
-    assert_eq!(finish(&mut run, "fallback", "recovered", "", &[]), finished("recovered"));
+    routed_failure(&run, FaultKind::NoOutcome);
+    assert_eq!(run.finish_as("fallback", "recovered"), finished("recovered"));
 }
 
 #[test]
 fn launch_fault_releases_capacity_and_follows_failed_branch_without_asking() {
-    let top = graph("top", vec![agent("worker", "", &["ok"]), agent("recovery", "", &["saved"])],
-        vec![edge("worker", "failed", "recovery")]);
-    let mut run = run(top, vec![], 1);
-    assert_eq!(paths(&run.start()), ["worker"]);
+    let mut run = recover_worker("ok").start_agents(&["worker"]);
     assert_eq!(run.outcomes("worker"), Some(strings(&["ok"]).as_slice()));
     assert_eq!(paths(&run.fault("worker", FaultKind::LaunchFailed, "launch failed")), ["recovery"]);
-    assert_eq!(run.nodes[0].state, NodeState::Failed);
     assert_eq!(run.outcomes("worker"), None);
-    let [incident] = run.incidents.as_slice() else { panic!("expected one incident") };
-    assert_eq!(incident.kind, FaultKind::LaunchFailed);
-    assert_eq!(incident.resolution, Some(Resolution::Graph));
-    assert_eq!(finish(&mut run, "recovery", "saved", "", &[]), finished("saved"));
+    routed_failure(&run, FaultKind::LaunchFailed);
+    assert_eq!(run.finish_as("recovery", "saved"), finished("saved"));
 }
 
 #[test]
 fn unhandled_fault_frees_a_slot_without_finishing_its_run_or_child_scope() {
-    let mut child = graph("slice", vec![
+    let child = slice(vec![
         agent("worker", "", &["pass"]), agent("sibling", "", &["done"]), agent("downstream", "", &["approved"]),
     ], vec![edge("worker", "pass", "downstream")]);
-    child.interface = Some(Interface { args: BTreeMap::new(), outcomes: strings(&["approved"]), items: None });
-    let mut run = run(graph("top", vec![instance("uart")], vec![]), vec![child], 1);
-    assert_eq!(paths(&run.start()), ["uart/worker"]);
+    let mut run = run(graph(vec![instance("uart")], vec![]), vec![child], 1).start_agents(&["uart/worker"]);
     run.started("uart/worker", "old-session", None, None);
     run.set_clock(10);
 
     assert!(matches!(&run.fault("uart/worker", FaultKind::Exited, "worker closed")[..],
         [Action::Start(start), Action::Incident { id: 1 }] if start.path == "uart/sibling"));
-    assert!(finish(&mut run, "uart/sibling", "done", "", &[]).is_empty());
+    assert!(run.finish_as("uart/sibling", "done").is_empty());
     assert_eq!(run.status, RunStatus::Running);
     assert_eq!(run.nodes[0].state, NodeState::Running);
     assert_eq!(run.nodes[1].state, NodeState::Faulted);
@@ -542,14 +555,8 @@ fn unhandled_fault_frees_a_slot_without_finishing_its_run_or_child_scope() {
 
 #[test]
 fn cancelling_faulted_rows_resolves_incidents_without_stopping_old_workers() {
-    let mut run = program_run(r#"
-[[node]]
-id = "worker"
-prompt = ""
-[[node]]
-id = "check"
-run = ["check"]
-"#, &[], 2);
+    let source = source::agent("worker", "", &[]) + &source::program("check", "['check']", &[]);
+    let mut run = source_run(&source, &[], 2);
     run.start();
     run.started("worker", "old-session", None, None);
     assert_eq!(run.fault("worker", FaultKind::Exited, "worker closed"), [Action::Incident { id: 1 }]);
@@ -565,10 +572,7 @@ run = ["check"]
 
 #[test]
 fn retry_relaunches_the_same_row_with_a_new_visit_even_when_the_slot_is_taken() {
-    let mut top = graph("top", vec![agent("worker", "", &["ok"]), agent("sibling", "", &["ok"]),
-        agent("queued", "", &["ok"])], vec![]);
-    top.concurrency = Some(1);
-    let mut run = run(top, vec![], 1);
+    let mut run = agents(&["worker", "sibling", "queued"], 1, Some(1));
     run.set_clock(5);
     assert_eq!(paths(&run.start()), ["worker"]);
     run.started("worker", "old-session", None, None);
@@ -583,14 +587,13 @@ fn retry_relaunches_the_same_row_with_a_new_visit_even_when_the_slot_is_taken() 
     assert!(matches!(node.visits.as_slice(), [Visit { n: 1, started: 5, .. }, Visit { n: 2, started: 20, .. }]));
     assert_eq!(run.incidents[0].resolution, Some(Resolution::Retried { by: "operator".into(), at: 20 }));
     assert!(run.resolve(1, Resolve::Retry, "operator").is_err());
-    assert!(finish(&mut run, "sibling", "ok", "", &[]).is_empty());
-    assert_eq!(paths(&finish(&mut run, "worker", "ok", "", &[])), ["queued"]);
+    assert!(run.finish_as("sibling", "ok").is_empty());
+    assert_eq!(paths(&run.finish_as("worker", "ok")), ["queued"]);
 }
 
 #[test]
 fn explicitly_failing_an_incident_finishes_the_run_as_failed() {
-    let mut run = run(graph("top", vec![agent("worker", "", &["ok"])], vec![]), vec![], 1);
-    run.start();
+    let mut run = agents(&["worker"], 1, None).start_agents(&["worker"]);
     run.fault("worker", FaultKind::LaunchFailed, "launcher unavailable");
     run.set_clock(18);
 
@@ -602,8 +605,7 @@ fn explicitly_failing_an_incident_finishes_the_run_as_failed() {
 
 #[test]
 fn a_faulted_worker_cannot_complete_through_a_late_report() {
-    let mut run = run(graph("top", vec![agent("worker", "", &["ok"])], vec![]), vec![], 1);
-    run.start();
+    let mut run = agents(&["worker"], 1, None).start_agents(&["worker"]);
     run.started("worker", "old-session", None, None);
     assert_eq!(run.fault("worker", FaultKind::Exited, "worker closed"), [Action::Incident { id: 1 }]);
 
@@ -618,20 +620,17 @@ fn a_faulted_worker_cannot_complete_through_a_late_report() {
 
 #[test]
 fn a_reported_failed_outcome_does_not_raise_an_incident() {
-    let mut run = run(graph("top", vec![agent("worker", "", &["failed"]), agent("recovery", "", &["saved"])],
-        vec![edge("worker", "failed", "recovery")]), vec![], 1);
-    assert_eq!(paths(&run.start()), ["worker"]);
-    assert_eq!(paths(&finish(&mut run, "worker", "failed", "", &[])), ["recovery"]);
+    let mut run = recover_worker("failed").start_agents(&["worker"]);
+    assert_eq!(paths(&run.finish_as("worker", "failed")), ["recovery"]);
     assert!(run.incidents.is_empty());
 }
 
 #[test]
 fn pause_holds_queue_resume_refills_and_cancel_stops_asked_agents() {
-    let mut run = run(graph("top", vec![agent("a", "", &["ok"]), agent("b", "", &["ok"]), agent("c", "", &["ok"])], vec![]), vec![], 1);
-    assert_eq!(paths(&run.start()), ["a"]);
+    let mut run = agents(&["a", "b", "c"], 1, None).start_agents(&["a"]);
     assert!(run.control(Control::Pause, "lead").is_empty());
     assert_eq!(run.status, RunStatus::Paused);
-    assert!(finish(&mut run, "a", "ok", "", &[]).is_empty());
+    assert!(run.finish_as("a", "ok").is_empty());
     assert_eq!(paths(&run.control(Control::Resume, "user")), ["b"]);
     run.started("b", "sb", None, None);
     assert!(matches!(&run.ended("b")[..], [Action::Ask { .. }]));
@@ -640,6 +639,11 @@ fn pause_holds_queue_resume_refills_and_cancel_stops_asked_agents() {
     ]);
     assert!(run.ended("b").is_empty());
     assert!(run.control(Control::Resume, "user").is_empty());
+}
+
+fn slice(nodes: Vec<Node>, edges: Vec<Edge>) -> Graph {
+    let interface = Interface { args: BTreeMap::new(), outcomes: strings(&["approved"]), items: None };
+    Graph { name: "slice".into(), interface: Some(interface), ..graph(nodes, edges) }
 }
 
 fn instance(id: &str) -> Node {
@@ -651,30 +655,27 @@ fn instance(id: &str) -> Node {
 
 #[test]
 fn instances_share_no_state_scope_channels_and_transport_interface_outputs() {
-    let mut imp = agent("impl", "{{args.area}} {{item}}", &["approved"]);
+    let mut imp = fanout("{{args.area}} {{item}}", &["approved"]);
     imp.channel = Some("#impl".into());
-    imp.for_each = Some("plan.items".into());
-    let mut child = graph("slice", vec![agent("plan", "plan {{args.area}}", &["ready"]), imp], vec![edge("plan", "ready", "impl")]);
-    child.interface = Some(Interface { args: BTreeMap::new(), outcomes: strings(&["approved"]), items: None });
+    let mut child = slice(vec![agent("plan", "plan {{args.area}}", &["ready"]), imp], vec![edge("plan", "ready", "impl")]);
     child.concurrency = Some(1);
     let mut collect = agent("collect", "{{uart.summary}} / {{dma.items}} / {{item}}", &["done"]);
     collect.after = strings(&["dma"]);
     collect.for_each = Some("uart.items".into());
-    let top = graph("top", vec![instance("uart"), instance("dma"), collect], vec![edge("uart", "approved", "collect")]);
+    let top = graph(vec![instance("uart"), instance("dma"), collect], vec![edge("uart", "approved", "collect")]);
     let run = run(top, vec![child], 3);
-    let mut run = round_trip(&run);
-    assert_eq!(paths(&run.start()), ["uart/plan", "dma/plan"]);
+    let mut run = round_trip(&run).start_agents(&["uart/plan", "dma/plan"]);
     assert_eq!(run.channel_origin("uart/plan", "#uart-main"), Some("uart"));
-    let actions = finish(&mut run, "uart/plan", "ready", "", &["rx", "tx"]);
+    let actions = run.finish_with("uart/plan", "ready", "", &["rx", "tx"]);
     assert_eq!(paths(&actions), ["uart/impl[0]"]);
     assert!(matches!(&actions[..], [Action::Start(start)] if start.prompt == "uart rx" && start.label == start.path && start.main == "#uart-main" && start.channel.as_deref() == Some("#uart/impl")));
     assert_eq!(run.channel_origin("uart/impl[0]", "#uart/impl"), Some("uart/impl[0]"));
-    let actions = finish(&mut run, "dma/plan", "ready", "", &["bus"]);
+    let actions = run.finish_with("dma/plan", "ready", "", &["bus"]);
     assert_eq!(paths(&actions), ["dma/impl[0]"]);
     assert!(matches!(&actions[..], [Action::Start(start)] if start.prompt == "dma bus" && start.channel.as_deref() == Some("#dma/impl")));
-    assert_eq!(paths(&finish(&mut run, "uart/impl[0]", "approved", "first", &["rtl"])), ["uart/impl[1]"]);
-    assert!(finish(&mut run, "uart/impl[1]", "approved", "second", &["test"]).is_empty());
-    let actions = finish(&mut run, "dma/impl[0]", "approved", "", &["dma.rtl"]);
+    assert_eq!(paths(&run.finish_with("uart/impl[0]", "approved", "first", &["rtl"])), ["uart/impl[1]"]);
+    assert!(run.finish_with("uart/impl[1]", "approved", "second", &["test"]).is_empty());
+    let actions = run.finish_with("dma/impl[0]", "approved", "", &["dma.rtl"]);
     assert_eq!(paths(&actions), ["collect[0]", "collect[1]"]);
     assert!(matches!(&actions[..], [Action::Start(a), Action::Start(b)] if a.prompt == "first\nsecond / dma.rtl / rtl" && b.prompt == "first\nsecond / dma.rtl / test"));
 }
@@ -683,47 +684,27 @@ fn instances_share_no_state_scope_channels_and_transport_interface_outputs() {
 fn sibling_instances_keep_each_bundle_target_after_record_round_trip_and_edit() {
     let dir = tempfile::tempdir().unwrap();
     let roots = crate::graph::Roots { global: dir.path().to_owned(), ..Default::default() };
+    let interface = "[interface]\noutcomes = ['ok']\n";
+    let instance = |id: &str| source::instance(id, id);
     for bundle in ["a", "b"] {
-        let folder = dir.path().join(bundle);
-        std::fs::create_dir(&folder).unwrap();
-        std::fs::write(folder.join(format!("{bundle}.jam")), r#"
-[interface]
-outcomes = ["ok"]
-
-[[node]]
-id = "step"
-graph = "step"
-"#).unwrap();
-        std::fs::write(folder.join("step.jam"), format!(r#"
-[interface]
-outcomes = ["ok"]
-
-[[node]]
-id = "first"
-prompt = "{bundle}: first"
-outcomes = ["next"]
-
-[[node]]
-id = "last"
-prompt = "{bundle}: last"
-outcomes = ["ok"]
-
-[[edge]]
-from = "first"
-on = "next"
-to = "last"
-"#)).unwrap();
+        let folder = source::bundle(dir.path(), bundle, &format!("{interface}{}", instance("step")));
+        std::fs::write(folder.join("step.jam"), [
+            interface.into(),
+            source::agent("first", &format!("{bundle}: first"), &["next"]),
+            source::agent("last", &format!("{bundle}: last"), &["ok"]),
+            source::edge("first", "next", "last"),
+        ].concat()).unwrap();
     }
     let load = |order: [&str; 2]| {
-        let source = order.map(|bundle| format!("[[node]]\nid = '{bundle}'\ngraph = '{bundle}'\n")).concat();
+        let source = order.map(instance).concat();
         crate::graph::load_source(&source, &roots, BTreeMap::new()).unwrap()
     };
     for order in [["a", "b"], ["b", "a"]] {
         let mut run = round_trip(&Run::new("run", load(order), 2));
         let actions = run.start();
-        for (action, bundle) in actions.iter().zip(order) {
-            assert!(matches!(action, Action::Start(start)
-                if start.path == format!("{bundle}/step/first") && start.prompt == format!("{bundle}: first")));
+        for (start, bundle) in starts(&actions).zip(order) {
+            assert_eq!(start.path, format!("{bundle}/step/first"));
+            assert_eq!(start.prompt, format!("{bundle}: first"));
         }
         assert_eq!(actions.len(), order.len());
 
@@ -731,25 +712,23 @@ to = "last"
         assert_eq!(recovered.restarted(), actions);
         assert!(recovered.reconfigure(load([order[1], order[0]])).unwrap().is_empty());
         for bundle in order {
-            let actions = finish(&mut recovered, &format!("{bundle}/step/first"), "next", "", &[]);
+            let actions = recovered.finish_as(&format!("{bundle}/step/first"), "next");
             assert!(matches!(actions.as_slice(), [Action::Start(start)]
                 if start.path == format!("{bundle}/step/last") && start.prompt == format!("{bundle}: last")));
-            let completion = finish(&mut recovered, &format!("{bundle}/step/last"), "ok", bundle, &[]);
+            let completion = recovered.finish_with(&format!("{bundle}/step/last"), "ok", bundle, &[]);
             if bundle == order[0] { assert!(completion.is_empty()); }
             else { assert_eq!(completion, finished("ok")); }
-            let result = recovered.nodes.iter().find(|row| row.path == bundle).unwrap();
-            assert_eq!(result.summary.as_deref(), Some(bundle));
+            assert_eq!(recovered.node_at(bundle).summary.as_deref(), Some(bundle));
         }
     }
 }
 
 #[test]
 fn restart_round_trip_restarts_only_unfinished_agents_and_preserves_queue() {
-    let mut run = run(graph("top", ["a", "b", "c", "d"].into_iter().map(|id| agent(id, id, &["ok"])).collect(), vec![]), vec![], 2);
-    assert_eq!(paths(&run.start()), ["a", "b"]);
+    let mut run = workflow(["a", "b", "c", "d"].into_iter().map(|id| agent(id, id, &["ok"])).collect(), vec![], 2).start_agents(&["a", "b"]);
     run.started("a", "old-a", None, None);
     run.started("b", "old-b", None, None);
-    assert_eq!(paths(&finish(&mut run, "a", "ok", "kept", &[])), ["c"]);
+    assert_eq!(paths(&run.finish_with("a", "ok", "kept", &[])), ["c"]);
     assert!(matches!(&run.ended("b")[..], [Action::Ask { .. }]));
     let mut recovered = round_trip(&run);
     assert_eq!(recovered, run);
@@ -768,23 +747,18 @@ fn restart_round_trip_restarts_only_unfinished_agents_and_preserves_queue() {
 
 #[test]
 fn standalone_role_stays_unbundled_but_legacy_records_use_the_current_scope() {
-    let mut worker = agent("review", "Review this.", &["ok"]);
-    let NodeKind::Agent(role) = &mut worker.kind else { panic!("expected an agent node") };
-    role.agent = Some("reviewer".into());
-    let mut top = graph("top", vec![worker], vec![]);
-    top.path = "top.toml".into();
-    let mut run = run(top, vec![], 1);
-    run.start();
+    let source = source::agent("review", "Review this.", &["ok"]) + "agent = 'reviewer'\n";
+    let top = crate::graph::parse(Path::new("top.toml"), &source).unwrap();
+    let mut run = run(top, vec![], 1).start_agents(&["review"]);
 
     let folder = PathBuf::from("bundle");
-    let loaded = revised(&run, |graph| graph.path = folder.join("bundle.jam"));
-    assert!(run.reconfigure(loaded).unwrap().is_empty());
+    assert!(run.edit(|graph| graph.path = folder.join("bundle.jam")).is_empty());
     run.agent_models.insert("reviewer".into(), "test/project".into());
     run.folder_agent_settings.insert(folder.clone(), BTreeMap::from([
         ("reviewer".into(), AgentSettings { model: Some("test/bundle".into()), effort: Some("high".into()) }),
     ]));
-    let mut legacy = legacy_record(&run);
-    legacy["agents"]["0"].as_object_mut().unwrap().remove("role_origin");
+    let mut legacy = run.legacy_record();
+    omit(&mut legacy["agents"]["0"], &["role_origin"]);
 
     for (mut restored, expected_folder, model, effort) in [
         (round_trip(&run), None, "test/project", None),
@@ -801,44 +775,38 @@ fn standalone_role_stays_unbundled_but_legacy_records_use_the_current_scope() {
 
 #[test]
 fn empty_fanout_releases_join_without_creating_a_worker() {
-    let mut imp = agent("impl", "", &["ok"]);
-    imp.for_each = Some("plan.items".into());
-    let mut review = agent("review", "{{impl.summary}}", &["done"]);
-    review.after = strings(&["impl"]);
-    let mut run = run(graph("top", vec![agent("plan", "", &["ready"]), imp, review], vec![edge("plan", "ready", "impl")]), vec![], 1);
-    assert_eq!(paths(&run.start()), ["plan"]);
-    assert_eq!(paths(&finish(&mut run, "plan", "ready", "", &[])), ["review"]);
-    assert_eq!(finish(&mut run, "review", "done", "", &[]), finished("done"));
+    let imp = fanout("", &["ok"]);
+    let review = review("{{impl.summary}}", "done");
+    let mut run = workflow(vec![agent("plan", "", &["ready"]), imp, review], vec![edge("plan", "ready", "impl")], 1).start_agents(&["plan"]);
+    assert_eq!(paths(&run.finish_as("plan", "ready")), ["review"]);
+    assert_eq!(run.finish_as("review", "done"), finished("done"));
 }
 
 #[test]
 fn interface_exit_stops_live_siblings_and_discards_queued_child_work() {
-    let mut child = graph("slice", vec![
+    let child = slice(vec![
         agent("exit", "", &["approved"]), agent("live", "", &["done"]), agent("queued", "", &["done"]),
     ], vec![]);
-    child.interface = Some(Interface { args: BTreeMap::new(), outcomes: strings(&["approved"]), items: None });
-    let top = graph("top", vec![instance("uart"), agent("outside", "", &["done"])], vec![]);
-    let mut run = run(top, vec![child], 3);
-    assert_eq!(paths(&run.start()), ["outside", "uart/exit", "uart/live"]);
+    let top = graph(vec![instance("uart"), agent("outside", "", &["done"])], vec![]);
+    let mut run = run(top, vec![child], 3).start_agents(&["outside", "uart/exit", "uart/live"]);
     run.started("uart/live", "child-session", None, None);
-    assert_eq!(finish(&mut run, "uart/exit", "approved", "", &[]), [
+    assert_eq!(run.finish_as("uart/exit", "approved"), [
         Action::Stop { path: "uart/live".into(), session: "child-session".into() },
     ]);
     assert!(run.ended("uart/live").is_empty());
-    assert_eq!(finish(&mut run, "outside", "done", "", &[]), finished("done"));
+    assert_eq!(run.finish_as("outside", "done"), finished("done"));
 }
 
 #[test]
 fn restart_of_paused_run_waits_for_resume() {
-    let mut run = run(graph("top", vec![agent("a", "", &["ok"]), agent("b", "", &["ok"])], vec![]), vec![], 1);
-    assert_eq!(paths(&run.start()), ["a"]);
+    let mut run = agents(&["a", "b"], 1, None).start_agents(&["a"]);
     run.started("a", "old", None, None);
     run.control(Control::Pause, "lead");
     let mut recovered = round_trip(&run);
     assert!(recovered.restarted().is_empty());
     assert_eq!(recovered.path_of("old"), None);
     assert_eq!(paths(&recovered.control(Control::Resume, "user")), ["a"]);
-    assert_eq!(paths(&finish(&mut recovered, "a", "ok", "", &[])), ["b"]);
+    assert_eq!(paths(&recovered.finish_as("a", "ok")), ["b"]);
 }
 
 fn revised(run: &Run, edit: impl FnOnce(&mut Graph)) -> Loaded {
@@ -849,19 +817,15 @@ fn revised(run: &Run, edit: impl FnOnce(&mut Graph)) -> Loaded {
 
 #[test]
 fn edits_reopen_finished_run_and_use_completed_edge_and_join() {
-    let mut run = run(graph("top", vec![agent("plan", "", &["ready"])], vec![]), vec![], 3);
-    run.start();
-    assert_eq!(finish(&mut run, "plan", "ready", "design", &["one"]), finished("ready"));
-    let loaded = revised(&run, |g| {
-        let mut join = agent("join", "Use {{plan.summary}}", &["ok"]);
-        join.after = strings(&["plan"]);
-        let mut both = agent("both", "{{item}}", &["ok"]);
-        both.after = strings(&["plan"]);
-        both.for_each = Some("plan.items".into());
+    let mut run = workflow(vec![agent("plan", "", &["ready"])], vec![], 3).start_agents(&["plan"]);
+    assert_eq!(run.finish_with("plan", "ready", "design", &["one"]), finished("ready"));
+    let actions = run.edit(|g| {
+        let after_plan = |id, prompt| Node { after: strings(&["plan"]), ..agent(id, prompt, &["ok"]) };
+        let join = after_plan("join", "Use {{plan.summary}}");
+        let both = Node { for_each: Some("plan.items".into()), ..after_plan("both", "{{item}}") };
         g.nodes.extend([join, both, agent("root", "", &["ok"])]);
         g.edges.push(edge("plan", "ready", "both"));
     });
-    let actions = run.reconfigure(loaded).unwrap();
     assert_eq!(paths(&actions), ["both[0]", "join", "root"]);
     assert!(matches!(&actions[1], Action::Start(start) if start.prompt == "Use design"));
     assert_eq!(run.status, RunStatus::Running);
@@ -869,17 +833,28 @@ fn edits_reopen_finished_run_and_use_completed_edge_and_join() {
 }
 
 #[test]
+fn edits_keep_waiting_triggers_ahead_of_new_edges() {
+    let blocked = |id| Node { after: strings(&["gate"]), ..agent(id, "", &["ok"]) };
+    let nodes = vec![agent("plan", "", &["ready"]), agent("gate", "", &["ok"]), blocked("old")];
+    let mut run = workflow(nodes, vec![edge("plan", "ready", "old")], 2).start_agents(&["plan", "gate"]);
+    assert!(run.finish_as("plan", "ready").is_empty());
+    let actions = run.edit(|graph| {
+        graph.nodes.push(blocked("new"));
+        graph.edges.insert(0, edge("plan", "ready", "new"));
+    });
+    assert!(actions.is_empty());
+    assert_eq!(paths(&run.finish_as("gate", "ok")), ["old", "new"]);
+}
+
+#[test]
 fn edits_remap_live_rows_and_preserve_bounded_edge_visits() {
-    let mut retry = edge("review", "retry", "impl");
-    retry.max_visits = Some(1);
-    let mut review = agent("review", "", &["retry"]);
-    review.after = strings(&["impl"]);
-    let mut run = run(graph("top", vec![
+    let retry = retry("review", "retry", "impl");
+    let review = review("", "retry");
+    let mut run = workflow(vec![
         agent("plan", "", &["ready"]), agent("impl", "original", &["ok"]), review, agent("extra", "", &["ok"]),
-    ], vec![edge("plan", "ready", "impl"), retry]), vec![], 3);
-    run.start();
+    ], vec![edge("plan", "ready", "impl"), retry], 3).start_agents(&["plan", "extra"]);
     run.started("extra", "stop-me", None, None);
-    assert_eq!(paths(&finish(&mut run, "plan", "ready", "", &[])), ["impl"]);
+    assert_eq!(paths(&run.finish_as("plan", "ready")), ["impl"]);
     run.started("impl", "keep-me", None, None);
     let loaded = revised(&run, |g| {
         g.nodes.reverse();
@@ -891,17 +866,17 @@ fn edits_remap_live_rows_and_preserve_bounded_edge_visits() {
     assert_eq!(run.reconfigure(loaded.clone()).unwrap(), [Action::Stop { path: "extra".into(), session: "stop-me".into() }]);
     assert_eq!(run.path_of("keep-me"), Some("impl"));
     assert_eq!(run.nodes[1].state, NodeState::Cancelled);
-    assert_eq!(paths(&finish(&mut run, "impl", "ok", "", &[])), ["review"]);
-    let actions = finish(&mut run, "review", "retry", "", &[]);
+    assert_eq!(paths(&run.finish_as("impl", "ok")), ["review"]);
+    let actions = run.finish_as("review", "retry");
     assert!(matches!(&actions[..], [Action::Start(start)] if start.path == "impl@2" && start.prompt == "revised"));
-    assert_eq!(paths(&finish(&mut run, "impl@2", "ok", "", &[])), ["review@2"]);
+    assert_eq!(paths(&run.finish_as("impl@2", "ok")), ["review@2"]);
     assert!(run.reconfigure(loaded).unwrap().is_empty());
-    assert_eq!(finish(&mut run, "review@2", "retry", "", &[]), finished("retry"));
+    assert_eq!(run.finish_as("review@2", "retry"), finished("retry"));
 }
 
 #[test]
 fn paused_edits_queue_and_cancelled_edits_are_refused() {
-    let mut run = run(graph("top", vec![], vec![]), vec![], 1);
+    let mut run = agents(&[], 1, None);
     run.control(Control::Pause, "user");
     assert!(run.start().is_empty());
     run.set_clock(20);
@@ -918,7 +893,7 @@ fn paused_edits_queue_and_cancelled_edits_are_refused() {
     assert_eq!(run.status, RunStatus::Cancelled);
 }
 
-fn program_run(source: &str, args: &[(&str, &str)], limit: u32) -> Run {
+fn source_run(source: &str, args: &[(&str, &str)], limit: u32) -> Run {
     let loaded = crate::graph::load_source(source, &crate::graph::Roots::default(),
         args.iter().map(|&(key, value)| (key.into(), value.into())).collect()).unwrap();
     Run::new("test-run", loaded, limit)
@@ -929,33 +904,35 @@ fn only_exec(actions: &[Action]) -> &Exec {
     exec
 }
 
-const CHECK: &str = r#"
-[[node]]
-id = "check"
-run = ["check-tool"]
-outcomes = ["pass", "fail", "failed"]
-exit = { "7" = "pass", "*" = "fail" }
-[[node]]
-id = "ok"
-prompt = "Continue"
-outcomes = ["done"]
-[[node]]
-id = "fix"
-prompt = "Repair"
-[[edge]]
-from = "check"
-on = "pass"
-to = "ok"
-[[edge]]
-from = "check"
-on = "fail"
-to = "fix"
-"#;
+fn check_run() -> Run {
+    source_run(&check_graph(), &[], 1)
+}
+
+fn started_check(mut run: Run) -> (Run, Exec) {
+    let initial = only_exec(&run.start()).clone();
+    assert_eq!(initial.path, "check");
+    (run, initial)
+}
+
+fn held_check() -> (Run, Exec) {
+    let (mut run, initial) = started_check(check_run());
+    run.hold("check", &initial.resolve(Path::new("/project")));
+    (run, initial)
+}
+
+fn check_graph() -> String {
+    [
+        source::program("check", "['check-tool']", &["pass", "fail", "failed"]) + "exit = { '7' = 'pass', '*' = 'fail' }\n",
+        source::agent("ok", "Continue", &["done"]),
+        source::agent("fix", "Repair", &[]),
+        source::edge("check", "pass", "ok"),
+        source::edge("check", "fail", "fix"),
+    ].concat()
+}
 
 #[test]
 fn skipping_a_faulted_program_routes_the_chosen_outcome() {
-    let mut run = program_run(CHECK, &[], 1);
-    assert_eq!(only_exec(&run.start()).path, "check");
+    let (mut run, _) = started_check(check_run());
     assert_eq!(run.fault("check", FaultKind::ProgramDidNotStart, "missing executable"), [Action::Incident { id: 1 }]);
     for invalid in ["unknown", "failed"] {
         assert!(run.resolve(1, Resolve::Skip { outcome: invalid.into() }, "operator").is_err());
@@ -967,43 +944,31 @@ fn skipping_a_faulted_program_routes_the_chosen_outcome() {
     assert_eq!(run.nodes[0].summary.as_deref(), Some("Skipped by @operator"));
     assert_eq!(run.incidents[0].resolution,
         Some(Resolution::Skipped { by: "operator".into(), at: 12, outcome: "pass".into() }));
-    assert_eq!(finish(&mut run, "ok", "done", "", &[]), finished("done"));
+    assert_eq!(run.finish_as("ok", "done"), finished("done"));
 }
 
 #[test]
 fn skipping_a_faulted_program_keeps_the_siblings_slot_occupied() {
-    let source = format!("{CHECK}\n[[node]]\nid = 'sibling'\nprompt = ''\noutcomes = ['done']\n");
-    let mut run = program_run(&source, &[], 1);
-    assert_eq!(only_exec(&run.start()).path, "check");
+    let source = check_graph() + &source::agent("sibling", "", &["done"]);
+    let (mut run, _) = started_check(source_run(&source, &[], 1));
     assert!(matches!(&run.fault("check", FaultKind::ProgramDidNotStart, "missing")[..],
         [Action::Start(start), Action::Incident { id: 1 }] if start.path == "sibling"));
 
     let mut run = round_trip(&run);
     assert!(run.resolve(1, Resolve::Skip { outcome: "pass".into() }, "operator").unwrap().is_empty());
-    assert_eq!(paths(&finish(&mut run, "sibling", "done", "", &[])), ["ok"]);
-    assert_eq!(finish(&mut run, "ok", "done", "", &[]), finished("done"));
+    assert_eq!(paths(&run.finish_as("sibling", "done")), ["ok"]);
+    assert_eq!(run.finish_as("ok", "done"), finished("done"));
 }
 
 #[test]
 fn restart_does_not_relaunch_or_recover_faulted_rows() {
-    let mut run = program_run(r#"
-[[node]]
-id = "worker"
-prompt = ""
-execution = "session"
-[[node]]
-id = "native"
-prompt = ""
-execution = "native"
-[[node]]
-id = "check"
-run = ["check"]
-[[node]]
-id = "healthy"
-prompt = ""
-outcomes = ["done"]
-execution = "session"
-"#, &[], 4);
+    let source = [
+        source::agent("worker", "", &[]) + "execution = 'session'\n",
+        source::agent("native", "", &[]) + "execution = 'native'\n",
+        source::program("check", "['check']", &[]),
+        source::agent("healthy", "", &["done"]) + "execution = 'session'\n",
+    ].concat();
+    let mut run = source_run(&source, &[], 4);
     run.start();
     run.started("worker", "old-session", None, None);
     assert!(run.native_intent("native", "lead", "attempt"));
@@ -1018,7 +983,7 @@ execution = "session"
     assert_eq!(paths(&recovered.restarted()), ["healthy"]);
     assert_eq!(recovered.incidents, run.incidents);
     assert_eq!(recovered.nodes[..3], run.nodes[..3]);
-    assert!(finish(&mut recovered, "healthy", "done", "", &[]).is_empty());
+    assert!(recovered.finish_as("healthy", "done").is_empty());
     assert_eq!(recovered.status, RunStatus::Running);
 }
 
@@ -1027,49 +992,42 @@ fn program_output_branches_on_exact_exit_wildcard_or_stdout_json() {
     for (code, stdout, stderr, follow, outcome, summary) in [
         (7, "exact", "", "ok", "pass", "exact"),
         (0, "wildcard", "", "fix", "fail", "wildcard"),
+        (7, r#"{"outcome":"unknown","summary":"ignore"}"#, "", "ok", "pass", r#"{"outcome":"unknown","summary":"ignore"}"#),
+        (1, r#"{"outcome":"pass","summary":false,"items":4}"#, "", "ok", "pass", r#"{"outcome":"pass","summary":false,"items":4}"#),
         (1, "log\n{\"outcome\":\"pass\",\"summary\":\"checked\",\"items\":[\"artifact\"]}\n\n",
             "stderr", "ok", "pass", "checked"),
         (1, "ordinary", "{\"outcome\":\"pass\"}", "fix", "fail", "ordinary\n{\"outcome\":\"pass\"}"),
     ] {
-        let mut run = program_run(CHECK, &[], 1);
-        assert_eq!(only_exec(&run.start()).timeout_ms, 600_000);
+        let (mut run, initial) = started_check(check_run());
+        assert_eq!(initial.timeout_ms, 600_000);
         assert_eq!(paths(&run.exited_with_stderr("check", Some(code), stdout, stderr)), [follow]);
         assert_eq!(run.nodes[0].outcome.as_deref(), Some(outcome));
         assert_eq!(run.nodes[0].summary.as_deref(), Some(summary));
         if summary == "checked" { assert_eq!(run.nodes[0].items, ["artifact"]); }
+        else { assert!(run.nodes[0].items.is_empty()); }
     }
 }
 
-const CHECK_WITH_RECOVERY: &str = r#"
-[[node]]
-id = "check"
-run = "check"
-outcomes = ["pass"]
-[[node]]
-id = "recover"
-prompt = ""
-[[edge]]
-from = "check"
-on = "failed"
-to = "recover"
-"#;
+fn recovery_run() -> Run {
+    let source = [
+        source::program("check", "'check'", &["pass"]),
+        source::agent("recover", "", &[]),
+        source::edge("check", "failed", "recover"),
+    ].concat();
+    started_check(source_run(&source, &[], 1)).0
+}
 
 #[test]
 fn a_program_fault_routes_a_failed_edge_and_keeps_the_diagnostic() {
-    let mut run = program_run(CHECK_WITH_RECOVERY, &[], 1);
-    assert_eq!(only_exec(&run.start()).path, "check");
+    let mut run = recovery_run();
     assert_eq!(paths(&run.fault("check", FaultKind::ProgramDidNotStart, "missing executable")), ["recover"]);
-    let node = &run.nodes[0];
-    assert_eq!(node.state, NodeState::Failed);
-    assert_eq!(node.outcome.as_deref(), Some("failed"));
-    assert_eq!(node.visits[0].output.as_deref(), Some("missing executable"));
-    assert_eq!(run.incidents[0].resolution, Some(Resolution::Graph));
+    routed_failure(&run, FaultKind::ProgramDidNotStart);
+    assert_eq!(run.nodes[0].visits[0].output.as_deref(), Some("missing executable"));
 }
 
 #[test]
 fn program_timeout_uses_failed_even_if_stdout_looks_successful() {
-    let mut run = program_run(CHECK_WITH_RECOVERY, &[], 1);
-    run.start();
+    let mut run = recovery_run();
     let stderr = format!("{}\n{}", "x\n".repeat(30), "é".repeat(2500));
     assert_eq!(paths(&run.exited_with_stderr("check", None, r#"{"outcome":"pass"}"#, &stderr)), ["recover"]);
     assert_eq!(run.nodes[0].state, NodeState::Failed);
@@ -1079,17 +1037,30 @@ fn program_timeout_uses_failed_even_if_stdout_looks_successful() {
 }
 
 #[test]
+fn releasing_held_programs_preserves_launch_order_and_skips_running_workers() {
+    let source = ["z", "active", "a"].map(|id| source::program(id, "['check-tool']", &["pass"])).concat();
+    let mut run = source_run(&source, &[], 3);
+    let started = run.start();
+    for path in ["a", "z"] {
+        let invocation = run.running_exec(path).unwrap().resolve(Path::new("/project"));
+        run.hold(path, &invocation);
+    }
+    run.set_clock(42);
+    assert_eq!(run.release_held_programs(), [started[0].clone(), started[2].clone()]);
+    assert_eq!(run.nodes.iter().map(|node| node.visits[0].started).collect::<Vec<_>>(), [42, 0, 42]);
+    assert!(run.release_held_programs().is_empty());
+}
+
+#[test]
 fn held_program_survives_restart_and_keeps_exact_command_on_release() {
-    let mut run = program_run(CHECK, &[], 1);
-    let initial = only_exec(&run.start()).clone();
-    run.hold("check", &initial.resolve(Path::new("/project")));
+    let (run, initial) = held_check();
     assert_eq!(run.nodes[0].state, NodeState::Held);
     let mut recovered = round_trip(&run);
     assert!(recovered.restarted().is_empty());
     assert_eq!(recovered.held_exec("check"), Some(&initial));
     assert!(recovered.running_exec("check").is_none());
     assert_eq!(only_exec(&recovered.release("check")), &initial);
-    assert_eq!(recovered.running_exec("check"), Some(&initial));
+    assert_eq!(recovered.running_exec("check").map(Arc::as_ref), Some(&initial));
     assert_eq!(only_exec(&recovered.restarted()), &initial);
     assert_eq!(recovered.control(Control::Cancel, "user"), [
         Action::Kill { path: "check".into() }, Action::Finished(RunStatus::Cancelled),
@@ -1098,25 +1069,15 @@ fn held_program_survives_restart_and_keeps_exact_command_on_release() {
 
 #[test]
 fn program_fanout_templates_argv_and_env_without_splitting_args() {
-    let mut run = program_run(r#"
-args = { "suite-id" = "required" }
-[[node]]
-id = "make-items"
-prompt = ""
-outcomes = ["ready"]
-[[node]]
-id = "check"
-run = ["test-tool", "{{args.suite-id}}", "{{item}}", "{{make-items.summary}}"]
-outcomes = ["pass", "fail"]
-timeout_ms = 42
-for_each = "make-items.items"
-[[node]]
-id = "follow"
-prompt = ""
-after = ["check"]
-"#, &[("suite-id", "one suite")], 1);
-    assert_eq!(paths(&run.start()), ["make-items"]);
-    let actions = finish(&mut run, "make-items", "ready", "check each", &["first row", "second row"]);
+    let source = [
+        "args = { 'suite-id' = 'required' }\n".into(),
+        source::agent("make-items", "", &["ready"]),
+        source::program("check", "['test-tool', '{{args.suite-id}}', '{{item}}', '{{make-items.summary}}']", &["pass", "fail"])
+            + "timeout_ms = 42\nfor_each = 'make-items.items'\n",
+        source::agent("follow", "", &[]) + "after = ['check']\n",
+    ].concat();
+    let mut run = source_run(&source, &[("suite-id", "one suite")], 1).start_agents(&["make-items"]);
+    let actions = run.finish_with("make-items", "ready", "check each", &["first row", "second row"]);
     let first = only_exec(&actions);
     assert_eq!(first.argv, Some(strings(&["test-tool", "one suite", "first row", "check each"])));
     assert_eq!(first.timeout_ms, 42);
@@ -1136,34 +1097,29 @@ after = ["check"]
 
 #[test]
 fn reconfigure_stops_removed_instance_and_refills_under_new_limit() {
-    let mut child = graph("slice", vec![agent("worker", "", &["approved"])], vec![]);
-    child.interface = Some(Interface { args: BTreeMap::new(), outcomes: strings(&["approved"]), items: None });
-    let top = graph("top", vec![instance("first"), instance("second")], vec![]);
-    let mut run = run(top, vec![child], 3);
-    assert_eq!(paths(&run.start()), ["first/worker", "second/worker"]);
+    let child = slice(vec![agent("worker", "", &["approved"])], vec![]);
+    let top = graph(vec![instance("first"), instance("second")], vec![]);
+    let mut run = run(top, vec![child], 3).start_agents(&["first/worker", "second/worker"]);
     run.started("first/worker", "first-session", None, None);
     run.started("second/worker", "second-session", None, None);
-    let loaded = revised(&run, |g| {
+    let actions = run.edit(|g| {
         g.nodes.remove(0);
         g.nodes.push(agent("fresh", "", &["ok"]));
         g.concurrency = Some(1);
     });
-    assert_eq!(run.reconfigure(loaded).unwrap(), [Action::Stop { path: "first/worker".into(), session: "first-session".into() }]);
+    assert_eq!(actions, [Action::Stop { path: "first/worker".into(), session: "first-session".into() }]);
     assert_eq!(run.path_of("second-session"), Some("second/worker"));
     assert_eq!(run.nodes[0].state, NodeState::Cancelled);
-    assert_eq!(paths(&finish(&mut run, "second/worker", "approved", "", &[])), ["fresh"]);
+    assert_eq!(paths(&run.finish_as("second/worker", "approved")), ["fresh"]);
 }
 
 #[test]
 fn removing_a_held_program_cancels_approval_without_reexecuting_it() {
-    let mut run = program_run(CHECK, &[], 1);
-    let actions = run.start();
-    run.hold("check", &only_exec(&actions).resolve(Path::new("/project")));
-    let loaded = revised(&run, |g| {
+    let (mut run, _) = held_check();
+    let actions = run.edit(|g| {
         g.nodes.remove(0);
         g.edges.clear();
     });
-    let actions = run.reconfigure(loaded).unwrap();
     assert!(matches!(&actions[..], [Action::Kill { path }, Action::Start(start)] if path == "check" && start.path == "ok"));
     assert!(run.held_exec("check").is_none());
     assert!(run.release("check").is_empty());
@@ -1172,28 +1128,16 @@ fn removing_a_held_program_cancels_approval_without_reexecuting_it() {
 
 #[test]
 fn program_visits_keep_exit_and_output_across_a_loop() {
-    let mut run = program_run(r#"
-[[node]]
-id = "seed"
-prompt = ""
-outcomes = ["ok"]
-[[node]]
-id = "check"
-run = ["check"]
-outcomes = ["pass", "retry"]
-[[edge]]
-from = "seed"
-on = "ok"
-to = "check"
-[[edge]]
-from = "check"
-on = "retry"
-to = "check"
-max_visits = 1
-"#, &[], 1);
+    let source = [
+        source::agent("seed", "", &["ok"]),
+        source::program("check", "['check']", &["pass", "retry"]),
+        source::edge("seed", "ok", "check"),
+        source::edge("check", "retry", "check") + "max_visits = 1\n",
+    ].concat();
+    let mut run = source_run(&source, &[], 1);
     run.set_clock(100);
     assert_eq!(paths(&run.start()), ["seed"]);
-    assert_eq!(only_exec(&finish(&mut run, "seed", "ok", "", &[])).path, "check");
+    assert_eq!(only_exec(&run.finish_as("seed", "ok")).path, "check");
     run.set_clock(120);
     let stdout = "first line\n{\"outcome\":\"retry\",\"summary\":\"Try again\"}";
     assert_eq!(only_exec(&run.exited("check", Some(42), stdout)).path, "check@2");
@@ -1210,10 +1154,9 @@ max_visits = 1
 
 #[test]
 fn activity_tracks_holds_edits_and_controls_with_the_injected_clock() {
-    let mut run = program_run(CHECK, &[], 1);
+    let mut run = check_run();
     run.set_clock(10);
-    let loaded = run.loaded.clone();
-    let actions = run.reconfigure_by(loaded, "lead").unwrap();
+    let actions = run.reconfigure_by(run.loaded.clone(), "lead").unwrap();
     let exec = only_exec(&actions);
     assert_eq!(exec.path, "check");
     assert_eq!(run.nodes[0].added_by.as_deref(), Some("lead"));
@@ -1251,8 +1194,7 @@ fn activity_tracks_holds_edits_and_controls_with_the_injected_clock() {
 
 #[test]
 fn activity_keeps_only_the_newest_two_hundred_entries() {
-    let mut run = program_run(CHECK, &[], 1);
-    run.start();
+    let (mut run, _) = started_check(check_run());
     for at in 1..=120 {
         run.set_clock(at);
         run.control(Control::Pause, "user");
@@ -1265,26 +1207,15 @@ fn activity_keeps_only_the_newest_two_hundred_entries() {
 
 #[test]
 fn denied_program_starts_its_branch_and_releases_a_join() {
-    let mut run = program_run(r#"
-[[node]]
-id = "check"
-run = ["check"]
-outcomes = ["pass"]
-[[node]]
-id = "recover"
-prompt = ""
-[[node]]
-id = "join"
-prompt = ""
-after = ["check"]
-[[edge]]
-from = "check"
-on = "denied"
-to = "recover"
-"#, &[], 2);
-    let actions = run.start();
+    let source = [
+        source::program("check", "['check']", &["pass"]),
+        source::agent("recover", "", &[]),
+        source::agent("join", "", &[]) + "after = ['check']\n",
+        source::edge("check", "denied", "recover"),
+    ].concat();
+    let (mut run, initial) = started_check(source_run(&source, &[], 2));
     run.set_clock(10);
-    run.hold("check", &only_exec(&actions).resolve(Path::new("/work")));
+    run.hold("check", &initial.resolve(Path::new("/work")));
     run.set_clock(11);
     assert_eq!(paths(&run.denied("check")), ["recover", "join"]);
     let check = &run.nodes[0];
@@ -1299,8 +1230,7 @@ to = "recover"
 
 #[test]
 fn approval_key_tracks_argument_boundaries_and_distinguishes_environment_from_jam_outputs() {
-    let mut run = program_run(CHECK, &[], 1);
-    let mut exec = only_exec(&run.start()).clone();
+    let (_, mut exec) = started_check(check_run());
     exec.argv = Some(strings(&["check", "two words"]));
     let approval_key = |exec: &Exec, cwd: &str| exec.resolve(Path::new(cwd)).approval_key().to_owned();
     let key = approval_key(&exec, "/project");
@@ -1308,10 +1238,10 @@ fn approval_key_tracks_argument_boundaries_and_distinguishes_environment_from_ja
     let mut with_env = exec.clone();
     with_env.env = [("MODE".into(), "strict".into())].into();
     assert_ne!(key, approval_key(&with_env, "/project"));
-    with_env.env = [("JAM_OUT_SEED_SUMMARY".into(), "first summary".into())].into();
-    assert_eq!(key, approval_key(&with_env, "/project"));
-    std::sync::Arc::make_mut(&mut with_env.env)[0].1 = "different summary".into();
-    assert_eq!(key, approval_key(&with_env, "/project"));
+    for summary in ["first summary", "different summary"] {
+        with_env.env = [("JAM_OUT_SEED_SUMMARY".into(), summary.into())].into();
+        assert_eq!(key, approval_key(&with_env, "/project"));
+    }
     exec.argv = Some(strings(&["check", "two", "words"]));
     assert_ne!(key, approval_key(&exec, "/project"));
     exec.argv = None;
@@ -1321,22 +1251,14 @@ fn approval_key_tracks_argument_boundaries_and_distinguishes_environment_from_ja
 
 #[test]
 fn legacy_record_without_metadata_can_finish_a_live_visit() {
-    let mut run = program_run(CHECK, &[], 1);
-    run.start();
-    let mut json = legacy_record(&run);
-    let object = json.as_object_mut().unwrap();
-    for field in ["config", "started", "ended", "paused", "cancelled_by", "failure", "activity",
-        "clock", "initial_author", "terminal_failure"] {
-        object.remove(field);
+    let (run, _) = started_check(check_run());
+    let mut json = run.legacy_record();
+    omit(&mut json, &["config", "started", "ended", "paused", "cancelled_by", "failure", "activity",
+        "clock", "initial_author", "terminal_failure"]);
+    for progress in json["scopes"][0]["progress"].as_array_mut().unwrap() {
+        omit(progress, &["added_by", "added_at"]);
     }
-    for progress in object["scopes"][0]["progress"].as_array_mut().unwrap() {
-        let entry = progress.as_object_mut().unwrap();
-        entry.remove("added_by");
-        entry.remove("added_at");
-    }
-    for field in ["visits", "pending", "invocation", "added_by", "added_at", "approval", "approval_at"] {
-        object["nodes"][0].as_object_mut().unwrap().remove(field);
-    }
+    omit(&mut json["nodes"][0], &["visits", "pending", "invocation", "added_by", "added_at", "approval", "approval_at"]);
     let mut recovered = Run::from_legacy_record(&json.to_string()).unwrap();
     recovered.set_clock(110);
     assert_eq!(paths(&recovered.exited("check", Some(7), "ok")), ["ok"]);
@@ -1345,9 +1267,9 @@ fn legacy_record_without_metadata_can_finish_a_live_visit() {
 
 #[test]
 fn unhandled_program_failure_records_reason_and_end_time() {
-    let mut run = program_run("[[node]]\nid = 'check'\nrun = ['check']\noutcomes = ['pass']\n", &[], 1);
+    let mut run = source_run(&source::program("check", "['check']", &["pass"]), &[], 1);
     run.set_clock(7);
-    run.start();
+    let (mut run, _) = started_check(run);
     run.set_clock(11);
     assert_eq!(run.exited("check", None, "timed out"), [Action::Finished(RunStatus::Failed)]);
     assert_eq!(run.failure.as_deref(), Some("check: timed out"));

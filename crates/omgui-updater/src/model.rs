@@ -102,14 +102,10 @@ pub struct ProductStatus {
     pub changelog: String,
     pub last_check_unix: Option<u64>,
     pub staged: Vec<Version>,
-    pub active: Option<Active>,
     pub report: Option<GateReport>,
     pub held: Option<HeldUpdate>,
     pub pending_swap: Option<Version>,
-    pub pin: Option<Version>,
-    pub waiting_past: Option<Version>,
     pub signature: Option<SignatureStatus>,
-    pub restart_required: bool,
     pub error: Option<String>,
 }
 
@@ -194,29 +190,6 @@ impl GateReport {
     pub fn harmful(&self) -> impl Iterator<Item = &CheckResult> {
         self.checks.iter().filter(|c| c.verdict == Verdict::Harmful)
     }
-
-    pub fn unrun(&self) -> impl Iterator<Item = &CheckResult> {
-        self.checks.iter().filter(|c| c.verdict == Verdict::Unrun)
-    }
-
-    pub fn summary(&self) -> String {
-        let plural = |n: usize| if n == 1 { "" } else { "s" };
-        let (harmful, unrun) = (self.harmful().count(), self.unrun().count());
-        let parts = [(harmful > 0).then(|| format!("{harmful} harmful check{}", plural(harmful))), (unrun > 0).then(|| format!("{unrun} check{} that could not run", plural(unrun)))];
-        parts.into_iter().flatten().collect::<Vec<_>>().join(" and ")
-    }
-}
-
-impl fmt::Display for GateReport {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "{} {} -> {}", self.product, self.from, self.to)?;
-        for check in &self.checks {
-            let verdict = match check.verdict { Verdict::Pass => "pass", Verdict::Harmful => "HARMFUL", Verdict::Unrun => "COULD NOT RUN" };
-            writeln!(f, "  {}: {verdict}", check.check.label())?;
-            check.details.iter().try_for_each(|line| writeln!(f, "    {line}"))?;
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,36 +200,10 @@ pub enum HoldChoice {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerInfo {
-    pub node: String,
-    pub name: Option<String>,
-    pub app_version: Option<Version>,
-    pub alpns: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Standing {
     Current,
     Behind { majors: u64, minors: u64, patches: u64 },
     Ahead,
     Unknown,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProtocolStatus {
-    pub family: String,
-    pub shared: Option<u32>,
-    pub local: Option<u32>,
-    pub peer: Option<u32>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerStanding {
-    pub node: String,
-    pub name: Option<String>,
-    pub app_version: Option<Version>,
-    pub standing: Standing,
-    pub protocols: Vec<ProtocolStatus>,
-    pub can_talk: bool,
 }

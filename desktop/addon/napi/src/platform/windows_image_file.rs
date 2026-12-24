@@ -70,8 +70,7 @@ mod tests {
 
     #[test]
     fn reads_the_scoped_file_but_not_parent_paths_streams_or_hardlinks() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("session");
+        let (temp, root) = omgui_fs::testing::temporary_path("session");
         fs::create_dir(&root).unwrap();
         fs::write(root.join("diagram.png"), b"inside").unwrap();
         let file = open(&root, Path::new("diagram.png")).unwrap();
@@ -88,8 +87,7 @@ mod tests {
     fn history_reader_allows_a_rename_but_keeps_reading_the_open_file() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let journal = root.join("session.jsonl");
-        fs::write(&journal, b"original").unwrap();
+        let journal = omgui_fs::testing::fixture_file(root.join("session.jsonl"), b"original");
         let file = open_for_history(root, Path::new("session.jsonl")).unwrap();
         fs::rename(&journal, root.join("previous.jsonl")).unwrap();
         fs::write(&journal, b"replacement").unwrap();

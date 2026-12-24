@@ -19,19 +19,11 @@ fn x11(msg: impl std::fmt::Display) -> Error {
     omgui_util_api::error::err(Errc::Io, format!("x11: {msg}"))
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct PixelLayout {
-    red: usize,
-    green: usize,
-    blue: usize,
-}
-
 pub(crate) struct X11Capture {
     conn: RustConnection,
     root: u32,
-    screen_width: u32,
-    screen_height: u32,
-    layout: PixelLayout,
+    pub(super) screen: (u32, u32),
+    layout: [usize; 3],
     previous: Option<(u32, u32, Bytes)>,
 }
 
@@ -49,14 +41,14 @@ impl X11Capture {
             return Err(x11(format!("{bits} bits per pixel, only 32 is supported")));
         }
         let msb = setup.image_byte_order == ImageOrder::MSB_FIRST;
-        let layout = PixelLayout {
-            red: channel_byte(visual.red_mask, msb)?,
-            green: channel_byte(visual.green_mask, msb)?,
-            blue: channel_byte(visual.blue_mask, msb)?,
-        };
-        let (root, screen_width, screen_height) =
-            (screen.root, u32::from(screen.width_in_pixels), u32::from(screen.height_in_pixels));
-        Ok(Self { conn, root, screen_width, screen_height, layout, previous: None })
+        let layout = [
+            channel_byte(visual.red_mask, msb)?,
+            channel_byte(visual.green_mask, msb)?,
+            channel_byte(visual.blue_mask, msb)?,
+        ];
+        let root = screen.root;
+        let screen = (u32::from(screen.width_in_pixels), u32::from(screen.height_in_pixels));
+        Ok(Self { conn, root, screen, layout, previous: None })
     }
 
     pub(super) fn set_refresh_rate(&self, hz: u32) -> Result<()> {
@@ -65,11 +57,11 @@ impl X11Capture {
         let resources = randr::get_screen_resources_current(conn, self.root).map_err(x11)?.reply().map_err(x11)?;
         let &[output] = resources.outputs.as_slice() else { return Err(x11("expected one virtual output")) };
         let &[crtc] = resources.crtcs.as_slice() else { return Err(x11("expected one virtual CRTC")) };
-        let (width, height) = (self.screen_width as u16, self.screen_height as u16);
+        let (width, height) = (self.screen.0 as u16, self.screen.1 as u16);
         const NAME: &[u8] = b"omgui-input";
         let info = ModeInfo { width, height, hsync_start: width, hsync_end: width, htotal: width,
             vsync_start: height, vsync_end: height, vtotal: height,
-            dot_clock: self.screen_width * self.screen_height * hz, name_len: NAME.len() as u16, ..Default::default() };
+            dot_clock: self.screen.0 * self.screen.1 * hz, name_len: NAME.len() as u16, ..Default::default() };
         let mode = randr::create_mode(conn, self.root, info, NAME).map_err(x11)?.reply().map_err(x11)?.mode;
         randr::add_output_mode(conn, output, mode).map_err(x11)?.check().map_err(x11)?;
         let status = randr::set_crtc_config(conn, crtc, x11rb::CURRENT_TIME, x11rb::CURRENT_TIME,
@@ -78,12 +70,8 @@ impl X11Capture {
         Ok(())
     }
 
-    pub fn screen_size(&self) -> (u32, u32) {
-        (self.screen_width, self.screen_height)
-    }
-
     pub fn grab(&mut self, width: u32, height: u32, keyframe: bool) -> Result<Option<Frame>> {
-        let (width, height) = (width.min(self.screen_width), height.min(self.screen_height));
+        let (width, height) = (width.min(self.screen.0), height.min(self.screen.1));
         if width == 0 || height == 0 {
             return Ok(None);
         }
@@ -95,24 +83,17 @@ impl X11Capture {
         }
         to_rgba(&mut data, self.layout);
 
-        let band = match &self.previous {
-            Some((w, h, previous)) if !keyframe && (*w, *h) == (width, height) => {
-                let Some(band) = changed_rows(previous, &data, width) else { return Ok(None) };
-                Some(band)
-            }
-            _ => None,
-        };
         let full = Bytes::from(data);
-        let (region, keyframe, data) = match band {
-            Some((first, last)) if first > 0 || last + 1 < height => {
-                let rows = first as usize * row..(last as usize + 1) * row;
-                (Rect { x: 0, y: first, width, height: last + 1 - first }, false, full.slice(rows))
+        let (region, data) = match &self.previous {
+            Some((w, h, previous)) if !keyframe && (*w, *h) == (width, height) => {
+                let Some((first, last)) = changed_rows(previous, &full, width) else { return Ok(None) };
+                let region = Rect { x: 0, y: first, width, height: last + 1 - first };
+                (Some(region), full.slice(first as usize * row..(last as usize + 1) * row))
             }
-            _ => (Rect { x: 0, y: 0, width, height }, true, full.clone()),
+            _ => (None, full.clone()),
         };
         self.previous = Some((width, height, full));
-        let (seq, captured_us, input_seq, encoding) = (0, 0, 0, Encoding::Rgba);
-        Ok(Some(Frame { seq, captured_us, input_seq, width, height, region, encoding, keyframe, data }))
+        Ok(Some(Frame::still((width, height), region, 0, 0, Encoding::Rgba, data)))
     }
 }
 
@@ -125,14 +106,15 @@ fn channel_byte(mask: u32, msb_first: bool) -> Result<usize> {
     Ok(if msb_first { 3 - index } else { index })
 }
 
-fn to_rgba(data: &mut [u8], layout: PixelLayout) {
+fn to_rgba(data: &mut [u8], [red, green, blue]: [usize; 3]) {
     for pixel in data.as_chunks_mut::<4>().0 {
-        *pixel = [pixel[layout.red], pixel[layout.green], pixel[layout.blue], 255];
+        *pixel = [pixel[red], pixel[green], pixel[blue], 255];
     }
 }
 
 #[derive(Default)]
 struct Demand {
+    size: (u32, u32),
     feed: Option<FrameFeed>,
     baseline: bool,
     requested: bool,
@@ -145,18 +127,17 @@ impl Demand {
 }
 
 pub(crate) struct CaptureTarget {
-    size: Arc<Mutex<(u32, u32)>>,
     demand: Mutex<Demand>,
     wake: Condvar,
 }
 
 impl CaptureTarget {
-    pub(super) fn new(feed: FrameFeed, size: Arc<Mutex<(u32, u32)>>) -> Self {
-        let demand = Mutex::new(Demand { feed: Some(feed), ..Default::default() });
-        Self { size, demand, wake: Condvar::new() }
+    pub(super) fn new(feed: FrameFeed, size: (u32, u32)) -> Self {
+        let demand = Mutex::new(Demand { size, feed: Some(feed), ..Default::default() });
+        Self { demand, wake: Condvar::new() }
     }
 
-    pub(super) fn subscribe(&self) -> Result<tokio::sync::broadcast::Receiver<Arc<Frame>>> {
+    pub(in crate::browser) fn subscribe(&self) -> Result<tokio::sync::broadcast::Receiver<Arc<Frame>>> {
         let mut demand = self.demand.locked();
         let receiver = demand.feed()?.subscribe();
         demand.baseline = true;
@@ -164,7 +145,7 @@ impl CaptureTarget {
         Ok(receiver)
     }
 
-    pub(super) fn request_keyframe(&self) -> Result<()> {
+    pub(in crate::browser) fn request_keyframe(&self) -> Result<()> {
         let mut demand = self.demand.locked();
         demand.feed()?;
         demand.requested = true;
@@ -172,9 +153,11 @@ impl CaptureTarget {
         Ok(())
     }
 
+    pub(super) fn size(&self) -> (u32, u32) { self.demand.locked().size }
+
     pub(super) fn resize(&self, width: u32, height: u32) {
         let mut demand = self.demand.locked();
-        *self.size.locked() = (width, height);
+        demand.size = (width, height);
         demand.baseline = true;
     }
 
@@ -194,7 +177,7 @@ impl CaptureTarget {
             let keyframe = demand.baseline || demand.requested;
             demand.baseline = false;
             demand.requested = false;
-            let (width, height) = *self.size.locked();
+            let (width, height) = demand.size;
             drop(demand);
 
             let started = Instant::now();

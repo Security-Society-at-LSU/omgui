@@ -1,10 +1,4 @@
 use omgui_core_api::Value;
-use serde_json::{Map, Value as Json};
-
-pub fn take(obj: &mut Map<String, Json>, keep: &[&str]) -> Map<String, Json> {
-    let gone: Vec<String> = obj.keys().filter(|k| !keep.contains(&k.as_str())).cloned().collect();
-    gone.into_iter().filter_map(|k| obj.remove_entry(&k)).collect()
-}
 
 pub fn join_parts<'p>(parts: impl IntoIterator<Item = &'p str>, separator: &str) -> (String, Vec<Value>) {
     let parts: Vec<&str> = parts.into_iter().collect();

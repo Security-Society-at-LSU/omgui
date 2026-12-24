@@ -34,5 +34,5 @@ fn rejected_pings_go_before_newer_pings_without_renewing_urgency() {
     queue.requeue_rejected("lead", first);
     let pending = &queue.pending["lead"];
     assert!(pending.urgent);
-    assert_eq!(pending.prompt().text, "Jam board pings:\n- first mention\n- newer mention");
+    assert_eq!(pending.prompt(), "Jam board pings:\n- first mention\n- newer mention");
 }

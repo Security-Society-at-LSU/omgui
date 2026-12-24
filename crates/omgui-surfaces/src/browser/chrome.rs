@@ -46,22 +46,14 @@ pub fn find_xvfb(path_var: Option<&OsStr>) -> Option<PathBuf> {
     which_in(Path::new("Xvfb"), path_var, None)
 }
 
-const CHROMIUM: usize = 0;
-const HEADLESS_SHELL: usize = 1;
-
-fn playwright_kind(kind: &str) -> Option<usize> {
-    match kind {
-        "chromium" => Some(CHROMIUM),
-        "chromium_headless_shell" => Some(HEADLESS_SHELL),
-        _ => None,
-    }
-}
+const CHROMIUM: &str = "chromium";
+const HEADLESS_SHELL: &str = "chromium_headless_shell";
 
 pub fn browser_label(executable: &Path) -> String {
     let mut parent_is_cache = false;
     for component in executable.components() {
         let name = component.as_os_str().to_str().unwrap_or_default();
-        let kind = name.rsplit_once('-').and_then(|(kind, _)| playwright_kind(kind));
+        let kind = name.rsplit_once('-').map(|(kind, _)| kind);
         match kind {
             Some(HEADLESS_SHELL) => return "Chromium headless shell (Playwright)".to_owned(),
             Some(CHROMIUM) if parent_is_cache => return "Chromium (Playwright)".to_owned(),
@@ -79,10 +71,10 @@ pub(super) fn playwright_browsers(cache: &Path, headed: bool) -> Vec<PathBuf> {
         let name = entry.file_name();
         let Some((kind, revision)) = name.to_str().and_then(|n| n.rsplit_once('-')) else { continue };
         let Ok(revision) = revision.parse::<u64>() else { continue };
-        let rank = match playwright_kind(kind) {
-            Some(HEADLESS_SHELL) if headed => continue,
-            Some(rank) => rank,
-            None => continue,
+        let rank = match kind {
+            CHROMIUM => 0,
+            HEADLESS_SHELL if !headed => 1,
+            _ => continue,
         };
         if let Some(exe) = PLAYWRIGHT[rank].iter().map(|relative| entry.path().join(relative)).find(|exe| is_executable(exe)) {
             found.push((rank as u8, revision, exe));

@@ -1,11 +1,12 @@
-use super::{CGROUP, Groups, MANAGER, Manager, Owner, field, number};
+use super::{CGROUP, Groups, Manager, Owner, field, manager, number};
 use crate::{PressureState, PressureStatus, pressure_status};
 use omgui_util_api::LockExt;
 use std::{fs, io, os::unix::{fs::FileExt, io::AsRawFd}, path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex, LazyLock}, time::Duration};
 
-const MIB: u64 = 1024 * 1024;
-const SESSION: u64 = 256 * MIB;
-const JOB: u64 = 32 * MIB;
+use super::policy::{MIB, SESSION, analyzer, estimate};
+#[cfg(test)]
+use super::policy::JOB;
+
 const QUANTUM: u64 = 64 * MIB;
 
 #[derive(Clone, Copy)]
@@ -42,8 +43,6 @@ impl Room {
             }
         }
     }
-
-    fn analyzer(&self) -> u64 { (self.total / 5).clamp(512 * MIB, 6144 * MIB) }
 
     fn require(self, need: u64) -> io::Result<()> {
         if self.free < need {
@@ -89,7 +88,7 @@ impl Manager {
             *previous = (high, max);
         }
         let limit = target.min(high).min(max);
-        let used = if limit.saturating_sub(current) < room.analyzer() { working_set(&self.root, current) } else { current };
+        let used = if limit.saturating_sub(current) < analyzer(room.total) { working_set(&self.root, current) } else { current };
         room.free = room.free.min(limit.saturating_sub(used));
         Ok(())
     }
@@ -103,7 +102,7 @@ impl Manager {
         for leaf in groups.rows.values() {
             if !leaf.analyzer && leaf.created.elapsed() > Duration::from_secs(15) { continue; }
             if Arc::strong_count(leaf) == 1 && number(&leaf.path, "pids.current").unwrap_or_default() == 0 { continue; }
-            let reserved = if leaf.analyzer { room.analyzer() } else { estimate(&leaf.owner) };
+            let reserved = estimate(&leaf.owner, leaf.analyzer, room.total);
             let charged = number(&leaf.path, "memory.current").unwrap_or_default();
             room.free = room.free.saturating_sub(reserved.saturating_sub(charged));
         }
@@ -114,20 +113,12 @@ impl Manager {
         if !status.enforce { return Ok(()); }
         if status.state == PressureState::Hold { return Err(held()); }
         let room = self.room(groups, true)?;
-        room.require(if analyzer { room.analyzer() } else { estimate(owner) })
+        room.require(estimate(owner, analyzer, room.total))
     }
 }
 
 fn held() -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, "memory_pressure: launches on hold; retry after memory recovers")
-}
-
-fn estimate(owner: &Owner) -> u64 {
-    match owner {
-        Owner::Session(_) => SESSION,
-        Owner::Job(name) if name.starts_with("Jam: ") => SESSION,
-        Owner::Terminal { .. } | Owner::Job(_) => JOB,
-    }
 }
 
 static UNTRACKED: Mutex<u64> = Mutex::new(0);
@@ -149,15 +140,15 @@ fn untracked(reserve: bool) -> io::Result<Reservation> {
     let mut reserved = UNTRACKED.locked();
     let current = super::super::pressure::sampler::current_cgroup();
     let room = unmanaged(current.as_deref(), *reserved)?;
-    let need = room.analyzer();
+    let need = analyzer(room.total);
     if status.enforce { room.require(need)?; }
     if !reserve { return Ok(Reservation(0)); }
     *reserved += need;
     Ok(Reservation(need))
 }
 
-pub(crate) fn analyzer_admission() -> io::Result<()> {
-    if let Some(Ok(manager)) = MANAGER.get() {
+pub fn analyzer_admission() -> io::Result<()> {
+    if let Some(manager) = manager() {
         let status = pressure_status();
         manager.admit(&mut manager.groups.locked(), &Owner::Job(String::new()), true, status)
     } else {
@@ -166,7 +157,7 @@ pub(crate) fn analyzer_admission() -> io::Result<()> {
 }
 
 pub(crate) fn reserve_analyzer(command: &mut Command, owner: Owner) -> io::Result<Reservation> {
-    if let Some(Ok(manager)) = MANAGER.get() {
+    if let Some(manager) = manager() {
         manager.enroll_as(owner, true)?.attach(command)?;
         Ok(Reservation(0))
     } else {
@@ -176,14 +167,14 @@ pub(crate) fn reserve_analyzer(command: &mut Command, owner: Owner) -> io::Resul
 
 static MARKER: LazyLock<Option<fs::File>> = LazyLock::new(|| tempfile::tempfile().ok());
 
-pub(crate) fn marker() -> Option<PathBuf> {
-    MANAGER.get()?.as_ref().ok()?;
+pub fn marker() -> Option<PathBuf> {
+    manager()?;
     let file = MARKER.as_ref()?;
     Some(PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd())))
 }
 
 pub(crate) fn publish(status: PressureStatus, index_short: bool) {
-    if MANAGER.get().is_some_and(Result::is_ok) && let Some(file) = MARKER.as_ref() {
+    if manager().is_some() && let Some(file) = MARKER.as_ref() {
         let decision = if !status.enforce { b'Y' } else if status.state == PressureState::Hold { b'H' }
             else if index_short { b'L' } else { b'Y' };
         let _ = file.write_at(&[decision], 0);
@@ -191,7 +182,7 @@ pub(crate) fn publish(status: PressureStatus, index_short: bool) {
 }
 
 pub(crate) fn sample(enforce: bool, current: Option<&Path>) -> (bool, bool) {
-    let available = if let Some(Ok(manager)) = MANAGER.get() {
+    let available = if let Some(manager) = manager() {
         if manager.stopped.load(std::sync::atomic::Ordering::Relaxed) { return (false, false); }
         let mut groups = manager.groups.locked();
         groups.reap();
@@ -199,7 +190,7 @@ pub(crate) fn sample(enforce: bool, current: Option<&Path>) -> (bool, bool) {
     } else {
         unmanaged(current, *UNTRACKED.locked())
     };
-    available.map_or((false, false), |room| (room.free < SESSION, room.free < room.analyzer()))
+    available.map_or((false, false), |room| (room.free < SESSION, room.free < analyzer(room.total)))
 }
 
 #[cfg(test)]
@@ -215,7 +206,7 @@ mod tests {
         assert_eq!(healthy.targets(current, total).0, 21 * 1024 * MIB);
         assert_eq!(low.targets(current, total).0, current);
         assert_eq!(low.require(JOB).unwrap_err().kind(), io::ErrorKind::WouldBlock);
-        assert!(healthy.require(healthy.analyzer()).is_ok());
+        assert!(healthy.require(analyzer(healthy.total)).is_ok());
     }
 
     #[test]
@@ -225,10 +216,9 @@ mod tests {
         let gb = 1024 * MIB;
         fs::write(root.join("memory.max"), (12 * gb).to_string()).unwrap();
         fs::write(root.join("memory.high"), (10 * gb).to_string()).unwrap();
-        let manager = Manager {
-            root: root.to_owned(), limits: super::super::Limits { tasks: 64, memory_max: 28 * gb, ..Default::default() },
-            keeper: Mutex::default(), stopped: Arc::default(), groups: Mutex::default(), workload_pids: 16,
-        };
+        let mut manager = Manager::fixture(root, 64);
+        manager.limits.memory_max = 28 * gb;
+        manager.workload_pids = 16;
         let mut groups = Groups::default();
         let mut low = Room::new(32 * gb, 3 * gb);
         manager.adapt(&mut groups, &mut low, 8 * gb, true).unwrap();
@@ -239,11 +229,11 @@ mod tests {
         let mut ample = Room::new(32 * gb, 16 * gb);
         manager.adapt(&mut groups, &mut ample, 8 * gb, true).unwrap();
         assert!(manager.live_limits().memory_max > 12 * gb);
-        ample.require(ample.analyzer()).unwrap();
+        ample.require(analyzer(ample.total)).unwrap();
         fs::write(root.join("memory.max"), (9 * gb).to_string()).unwrap();
         manager.adapt(&mut groups, &mut ample, 8 * gb, true).unwrap();
         assert_eq!(manager.live_limits().memory_max, 9 * gb);
-        assert!(ample.require(ample.analyzer()).is_err());
+        assert!(ample.require(analyzer(ample.total)).is_err());
         fs::write(root.join("memory.stat"), format!("inactive_file {}\n", 3 * gb)).unwrap();
         let mut cached = Room::new(32 * gb, 16 * gb);
         manager.adapt(&mut groups, &mut cached, 9 * gb, true).unwrap();
@@ -257,7 +247,7 @@ mod tests {
     fn a_busy_ancestor_and_cold_starts_share_the_same_capacity() {
         let mut room = Room::new(32 * 1024 * MIB, 20 * 1024 * MIB);
         room.constrain(10 * 1024 * MIB, 6 * 1024 * MIB);
-        let need = room.analyzer();
+        let need = analyzer(room.total);
         room.require(need).unwrap();
         room.free -= need;
         assert!(room.require(need).unwrap_err().to_string().contains("memory_headroom"));

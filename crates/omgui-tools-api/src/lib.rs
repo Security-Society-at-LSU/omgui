@@ -41,7 +41,8 @@ pub struct CallCtx {
     pub mcp: bool,
 }
 
-pub type ToolRun = Arc<dyn Fn(CallCtx, Json) -> mcp::Reply<'static, Result<ToolOutput>> + Send + Sync>;
+pub type ToolReply = mcp::Reply<'static, Result<ToolOutput>>;
+pub type ToolRun = Arc<dyn Fn(CallCtx, Json) -> ToolReply + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ToolSpec {

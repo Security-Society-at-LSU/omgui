@@ -1,4 +1,5 @@
 use super::*;
+use omgui_fs::testing::temporary_path;
 use crate::key::{Slot, keychain_status, load_file_identity, load_identity, remembered};
 use crate::scope::KINDS;
 use omgui_bus_api::trust::folder_ancestors;
@@ -170,7 +171,7 @@ fn renewal_refreshes_honours_the_end_and_stops_after_refusal() {
 
 #[test]
 fn key_file_migrates_into_the_primary_store_and_bad_values_never_switch() {
-    let dir = std::env::temp_dir().join(format!("omgui-trust-keys-{}", std::process::id()));
+    let (_root, dir) = temporary_path("keys");
     let (primary, file) = (dir.join("primary.key"), dir.join("node.key"));
     Slot::File(file.clone()).store(&[5; 32]).unwrap();
     #[cfg(unix)]
@@ -181,7 +182,6 @@ fn key_file_migrates_into_the_primary_store_and_bad_values_never_switch() {
     std::fs::write(&primary, [1, 2, 3]).unwrap();
     assert!(fails(load_identity(&Slot::File(primary), &file), Errc::Corrupt, "3 bytes"));
     assert!(!file.exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -277,21 +277,19 @@ fn the_identity_is_read_once_per_data_folder_and_a_refusal_is_asked_again() {
 
 #[test]
 fn a_file_only_identity_is_created_once_and_reloaded() {
-    let dir = std::env::temp_dir().join(format!("omgui-trust-file-key-{}", std::process::id()));
+    let (_root, dir) = temporary_path("keys");
     let file = dir.join("node.key");
     let (created, source) = load_file_identity(&file, "off".into()).unwrap();
     assert_eq!(source, KeySource::File { path: file.clone(), keychain_error: "off".into() });
     assert_eq!(load_file_identity(&file, "off".into()).unwrap().0.public_key(), created.public_key());
     std::fs::write(&file, [1, 2, 3]).unwrap();
     assert!(fails(load_file_identity(&file, "off".into()), Errc::Corrupt, "3 bytes"));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(windows)]
 #[test]
 fn persisted_key_does_not_inherit_access() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("node.key");
+    let (_dir, path) = temporary_path("node.key");
     Slot::File(path.clone()).store(&[7; 32]).unwrap();
     Slot::File(path.clone()).store(&[8; 32]).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), [8; 32]);
@@ -379,98 +377,39 @@ fn sign_tls13_verify_accepts_only_tls13_transcripts() {
     reject(&no_spaces);
 }
 
-fn next_tlv<'a>(bytes: &'a [u8], pos: &mut usize) -> (u8, &'a [u8], &'a [u8]) {
-    let start = *pos;
-    let tag = bytes[start];
-    *pos += 1;
-    let mut len = bytes[*pos] as usize;
-    *pos += 1;
-    if len & 0x80 != 0 {
-        let n = len & 0x7f;
-        len = 0;
-        for _ in 0..n { len = len << 8 | bytes[*pos] as usize; *pos += 1; }
-    }
-    let end = *pos + len;
-    let out = (tag, &bytes[*pos..end], &bytes[start..end]);
-    *pos = end;
-    out
-}
-
-fn items(bytes: &[u8]) -> Vec<(u8, &[u8])> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while pos < bytes.len() {
-        let (tag, content, _) = next_tlv(bytes, &mut pos);
-        out.push((tag, content));
-    }
-    out
-}
-
-fn assert_cn_localhost(name: &[u8]) {
-    let rdns = items(name);
-    assert_eq!(rdns.len(), 1, "one RDN");
-    let attrs = items(rdns[0].1);
-    assert_eq!(attrs.len(), 1, "one attribute");
-    let pairs = items(attrs[0].1);
-    assert_eq!(pairs.len(), 2);
-    assert_eq!(pairs[0].1, [0x55u8, 0x04, 0x03], "CN OID");
-    assert_eq!(pairs[1], (0x0c, b"localhost".as_slice()), "UTF8String localhost");
-}
-
-fn assert_extensions(content: &[u8]) {
-    let exts = items(content);
-    assert_eq!(exts.len(), 2, "basicConstraints + subjectAltName");
-    let (mut bc, mut san) = (false, false);
-    for ext in exts {
-        let fields = items(ext.1);
-        if fields[0].1 == [0x55u8, 0x1d, 0x13] {
-            bc = true;
-            assert_eq!(fields[1], (0x01, &[0xff][..]), "basicConstraints is critical");
-            assert_eq!(fields[2], (0x04, &[0x30, 0x00][..]), "cA FALSE");
-        } else if fields[0].1 == [0x55u8, 0x1d, 0x11] {
-            san = true;
-            assert_eq!(fields[1].0, 0x04, "SAN wraps GeneralNames in an OCTET STRING");
-            let gns = items(fields[1].1);
-            assert_eq!(items(gns[0].1), [(0x82, b"localhost".as_slice())], "dNSName localhost");
-        } else {
-            panic!("unexpected extension {:?}", fields[0].1);
-        }
-    }
-    assert!(bc && san, "both basicConstraints and SAN present");
-}
-
 #[test]
 fn self_signed_tls_cert_der_is_a_valid_v3_ed25519_leaf() {
+    use x509_cert::{Certificate, Version, name::Name, der::{Decode, Encode, asn1::Ia5String}};
+    use x509_cert::ext::{AsExtension, pkix::{BasicConstraints, SubjectAltName, name::GeneralName}};
+
     let id = key(9);
     let public = id.public_key();
     let der = id.self_signed_tls_cert_der();
+    let cert = Certificate::from_der(&der).unwrap();
+    assert_eq!(cert.to_der().unwrap(), der, "canonical certificate encoding");
+    let tbs = &cert.tbs_certificate;
+    let signature = cert.signature.as_bytes().expect("no unused bits");
+    assert!(public.verify(&tbs.to_der().unwrap(), signature.try_into().unwrap()), "self-signature over the full tbsCertificate TLV");
 
-    let mut pos = 0;
-    let (tag, cert, _) = next_tlv(&der, &mut pos);
-    assert_eq!((tag, pos), (0x30, der.len()), "certificate SEQUENCE spanning all of der");
-    let mut pos = 0;
-    let (tag, tbs, tbs_tlv) = next_tlv(cert, &mut pos);
-    assert_eq!(tag, 0x30);
-    let (tag, sigalg, _) = next_tlv(cert, &mut pos);
-    assert_eq!((tag, items(sigalg)), (0x30, vec![(0x06, &[0x2b, 0x65, 0x70][..])]), "signatureAlgorithm id-Ed25519");
-    let (tag, signature, _) = next_tlv(cert, &mut pos);
-    assert_eq!((tag, pos, signature[0], signature.len()), (0x03, cert.len(), 0, 65), "signature BIT STRING, zero unused bits, 64-byte sig, walk ends at content end");
-    assert!(public.verify(tbs_tlv, signature[1..].try_into().unwrap()), "self-signature must verify over the full tbsCertificate TLV");
+    assert_eq!(tbs.version, Version::V3);
+    assert_eq!(tbs.serial_number.as_bytes(), [1]);
+    assert!(tbs.issuer_unique_id.is_none() && tbs.subject_unique_id.is_none());
+    assert_eq!(tbs.issuer, "CN=localhost".parse::<Name>().unwrap());
+    assert_eq!(tbs.subject, tbs.issuer);
+    assert_eq!(tbs.validity.not_before.to_der().unwrap().as_slice(), b"\x17\x0d200101000000Z");
+    assert_eq!(tbs.validity.not_after.to_der().unwrap().as_slice(), b"\x18\x0f20991231235959Z");
 
-    let fields = items(tbs);
-    assert_eq!(fields.len(), 8, "v3 TBSCertificate has 8 fields");
-    assert_eq!(fields[0], (0xa0, &[0x02, 0x01, 0x02][..]), "EXPLICIT [0] version v3");
-    assert_eq!(fields[1], (0x02, &[0x01][..]), "serial number 1");
-    assert_eq!(items(fields[2].1), [(0x06, &[0x2b, 0x65, 0x70][..])], "id-Ed25519");
-    assert_cn_localhost(fields[3].1);
-    assert_eq!(items(fields[4].1), [(0x17, b"200101000000Z".as_slice()), (0x18, b"20991231235959Z".as_slice())], "validity notBefore/notAfter");
-    assert_cn_localhost(fields[5].1);
-    let spki = items(fields[6].1);
-    assert_eq!((spki.len(), spki[1].0), (2, 0x03));
-    assert_eq!(items(spki[0].1), [(0x06, &[0x2b, 0x65, 0x70][..])], "id-Ed25519");
-    assert_eq!(spki[1].1, [&[0u8][..], &public.as_bytes()[..]].concat(), "exact 32-byte ed25519 SPKI");
-    assert_eq!(fields[7].0, 0xa3, "extensions are [3] EXPLICIT");
-    let exts = items(fields[7].1);
-    assert_eq!((exts.len(), exts[0].0), (1, 0x30), "one Extensions SEQUENCE");
-    assert_extensions(exts[0].1);
+    let spki = &tbs.subject_public_key_info;
+    assert_eq!(cert.signature_algorithm.oid.to_string(), "1.3.101.112", "id-Ed25519");
+    assert!(cert.signature_algorithm.parameters.is_none());
+    assert_eq!(tbs.signature, cert.signature_algorithm);
+    assert_eq!(spki.algorithm, cert.signature_algorithm);
+    assert_eq!(spki.subject_public_key.as_bytes().unwrap(), public.as_bytes());
+
+    let constraints = BasicConstraints { ca: false, path_len_constraint: None };
+    let san = SubjectAltName(vec![GeneralName::DnsName(Ia5String::new("localhost").unwrap())]);
+    let extensions = tbs.extensions.as_ref().unwrap();
+    assert_eq!(extensions.len(), 2);
+    assert!(extensions.contains(&constraints.to_extension(&tbs.subject, &[]).unwrap()));
+    assert!(extensions.contains(&san.to_extension(&tbs.subject, &[]).unwrap()));
 }

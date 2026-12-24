@@ -202,6 +202,7 @@ pub fn link_diff_project_file(fd: i32, target: String) -> Result<bool> {
 mod tests {
     use super::*;
     use std::{fs, os::fd::AsRawFd, os::unix::fs::symlink};
+    use omgui_napi::test_host::expect_message;
 
     #[test]
     fn diff_root_distinguishes_missing_paths_from_redirects_and_closed_handles() {
@@ -210,15 +211,14 @@ mod tests {
         symlink("..", checkout.join(".git")).unwrap();
         let mut root = open_diff_project_root(checkout.to_str().unwrap().into()).unwrap();
         assert_eq!(root.open(vec!["missing".into()], false).unwrap(), None);
-        assert!(root.open(vec![".git".into()], true).unwrap_err().reason.contains("without redirects"));
+        expect_message(root.open(vec![".git".into()], true), "without redirects");
         root.close();
-        assert!(root.open(vec!["missing".into()], false).unwrap_err().reason.contains("closed"));
+        expect_message(root.open(vec!["missing".into()], false), "closed");
     }
 
     #[test]
     fn snapshot_links_the_open_file_even_after_a_worktree_replacement() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("index");
+        let (temp, path) = omgui_fs::testing::temporary_path("index");
         let snapshot = temp.path().join("snapshot");
         fs::write(&path, "original").unwrap();
         let file = fs::File::open(&path).unwrap();

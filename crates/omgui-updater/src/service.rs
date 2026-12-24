@@ -51,44 +51,37 @@ impl UpdaterConfig {
 
 pub fn default_products(app_version: Version) -> Vec<Product> {
     use ProductKind::{App, Harness, Omp};
-    let catalog = [
-        (crate::APP, "Oh My GUI", App, "gh:Security-Society-at-LSU/omgui", Some("omgui-{platform}.tar.gz"), Some("omgui{exe}")),
-        ("omp", "omp", Omp, "gh:can1357/oh-my-pi", Some("omp-{platform}{exe}"), None),
-        ("claude", "Claude Code", Harness("claude-code".into()), "npm:@anthropic-ai/claude-code", None, None),
-        ("codex", "Codex", Harness("codex".into()), "npm:@openai/codex", None, None),
-        ("agy", "Antigravity", Harness("antigravity".into()), "manifest:https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{platform}.json", None, crate::platform::ANTIGRAVITY_EXECUTABLE),
-        ("opencode", "OpenCode", Harness("opencode".into()), "npm:opencode-ai", None, None),
-    ];
     let os = if std::env::consts::OS == "macos" { "darwin" } else { std::env::consts::OS };
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
         other => other,
     };
-    let platform = format!("{os}-{arch}");
+    let exe = std::env::consts::EXE_SUFFIX;
+    let manifest_arch = if arch == "x64" { "amd64" } else { arch };
+    let manifest = Feed::Manifest {
+        url: format!("https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{os}_{manifest_arch}.json"),
+    };
+    let github = |owner: &str, repo: &str| Feed::GitHub { owner: owner.into(), repo: repo.into() };
+    let npm = |package: &str| Feed::Npm { package: package.into() };
+    let catalog = [
+        (crate::APP, "Oh My GUI", App, github("Security-Society-at-LSU", "omgui"), Some(format!("omgui-{os}-{arch}.tar.gz")), Some(format!("omgui{exe}"))),
+        ("omp", "omp", Omp, github("can1357", "oh-my-pi"), Some(format!("omp-{os}-{arch}{exe}")), None),
+        ("claude", "Claude Code", Harness("claude-code".into()), npm("@anthropic-ai/claude-code"), None, None),
+        ("codex", "Codex", Harness("codex".into()), npm("@openai/codex"), None, None),
+        ("agy", "Antigravity", Harness("antigravity".into()), manifest, None, crate::platform::ANTIGRAVITY_EXECUTABLE.map(String::from)),
+        ("opencode", "OpenCode", Harness("opencode".into()), npm("opencode-ai"), None, None),
+    ];
     catalog.into_iter().map(|(id, label, kind, feed, asset, executable)| {
-        let feed = match feed.split_once(':') {
-            Some(("gh", repo)) => {
-                let (owner, repo) = repo.split_once('/').unwrap_or_default();
-                Feed::GitHub { owner: owner.into(), repo: repo.into() }
-            }
-            Some(("manifest", url)) => {
-                let arch = if arch == "x64" { "amd64" } else { arch };
-                Feed::Manifest { url: url.replace("{platform}", &format!("{os}_{arch}")) }
-            }
-            _ => Feed::Npm { package: feed.trim_start_matches("npm:").into() },
-        };
         let (installed, gates) = match kind {
             App => (Installed::Running(app_version.clone()), Gates::None),
             Omp => (Installed::Executable(id.into()), Gates::Omp),
             Harness(_) => (Installed::Executable(id.into()), Gates::Changelog),
         };
-        let platformed = |s: &str| s.replace("{platform}", &platform).replace("{exe}", std::env::consts::EXE_SUFFIX);
         let attesters = match kind {
             App => vec![Attester::github_repository(crate::attest::OMGUI_REPOSITORY_ID, "nightly.yml", "refs/heads/main")],
             _ => Vec::new(),
         };
-        let (asset, executable) = (asset.map(platformed), executable.map(platformed));
         Product { id: id.into(), label: label.into(), kind, feed, prereleases: false, asset, installed, executable, gates, attesters }
     }).collect()
 }
@@ -232,13 +225,17 @@ impl Updater {
         stage::product_dir(&self.0.config.root, id).join("active.json")
     }
 
+    fn managed(&self, p: &Product, active: Active) -> Result<Current> {
+        let executable = staged_executable(p, &self.staged(&p.id, &active.current)?).ok();
+        Ok(Current { version: active.current, executable })
+    }
+
     fn current(&self, p: &Product) -> Result<Option<Current>> {
         if let Installed::Running(version) = &p.installed {
             return Ok(Some(Current { version: version.clone(), executable: None }));
         }
         if let Some(active) = self.active(&p.id)? {
-            let executable = staged_executable(p, &self.staged(&p.id, &active.current)?).ok();
-            return Ok(Some(Current { version: active.current, executable }));
+            return self.managed(p, active).map(Some);
         }
         let installed = self.0.installed.locked();
         Ok(installed.get(&p.id).and_then(|found| found.as_ref().ok()).map(|(v, path)| Current { version: v.clone(), executable: Some(path.clone()) }))
@@ -278,8 +275,12 @@ impl Updater {
     fn offer(&self, p: &Product, current: &Version) -> Option<Release> {
         let cache = self.0.cache.locked();
         let state = self.0.state.locked();
-        let allowed: Vec<Release> = cache.get(&feeds::cache_key(p))?.releases.iter().filter(|r| state.offer_allowed(&p.id, &r.version)).cloned().collect();
-        feeds::newest(&allowed, current, p.prereleases, state.pins.get(&p.id)).cloned()
+        let mut allowed = cache.get(&feeds::cache_key(p))?.releases.iter().filter(|r| state.offer_allowed(&p.id, &r.version));
+        if let Some(pin) = state.pins.get(&p.id) {
+            return allowed.find(|r| &r.version == pin && pin != current).cloned();
+        }
+        allowed.filter(|r| &r.version > current && (p.prereleases || r.version.pre.is_empty()))
+            .max_by(|a, b| a.version.cmp(&b.version)).cloned()
     }
 
     async fn offered(&self, p: &Product) -> Result<Option<Release>> {
@@ -345,7 +346,7 @@ impl Updater {
             };
             let staged = stage::stage(&self.0.client, &self.0.config.root, &release, trust).await?;
             if p.kind == ProductKind::App && electron.is_none() {
-                self.verify_staged(id, staged).await;
+                self.verify_staged(p, staged).await;
             }
             Ok(release.version)
         }
@@ -354,17 +355,14 @@ impl Updater {
     }
 
     pub async fn verify(&self, id: &str) -> Result<SignatureStatus> {
-        let release = self.offered(self.product(id)?).await?.ok_or_else(|| nothing_offered(id))?;
-        Ok(self.verify_staged(id, self.staged(id, &release.version)?).await)
+        let product = self.product(id)?;
+        let release = self.offered(product).await?.ok_or_else(|| nothing_offered(id))?;
+        Ok(self.verify_staged(product, self.staged(id, &release.version)?).await)
     }
 
-    async fn verify_staged(&self, id: &str, staged: Staged) -> SignatureStatus {
+    async fn verify_staged(&self, product: &Product, staged: Staged) -> SignatureStatus {
         let version = staged.manifest.version.clone();
         let keys = self.0.config.trusted_keys.clone();
-        let product = match self.product(id) {
-            Ok(product) => product,
-            Err(error) => return SignatureStatus::Rejected(error.to_string()),
-        };
         let attesters = product.attesters.clone();
         let status = if keys.is_empty() && attesters.is_empty() {
             SignatureStatus::NothingTrusted
@@ -376,7 +374,7 @@ impl Updater {
                 Err(e) => SignatureStatus::Rejected(e.to_string()),
             }
         };
-        self.0.signatures.locked().insert((id.to_owned(), version), status.clone());
+        self.0.signatures.locked().insert((product.id.clone(), version), status.clone());
         status
     }
 
@@ -391,10 +389,7 @@ impl Updater {
                 _ => self.run_checks(p, &current, &staged_executable(p, &staged)?, &release.version).await,
             };
             let report = GateReport { product: id.to_owned(), from: current.version, to: release.version, checks, gated_by: self.app_version().cloned() };
-            self.edit(|state| {
-                state.record(&report, now_secs());
-                state.reports.insert(id.to_owned(), report.clone());
-            })?;
+            self.edit(|state| state.record(&report, now_secs()))?;
             Ok(report)
         }
         .await;
@@ -434,9 +429,8 @@ impl Updater {
     fn changelog(&self, p: &Product, from: &Version, to: &Version) -> String {
         let cache = self.0.cache.locked();
         let Some(feed) = cache.get(&feeds::cache_key(p)) else { return String::new() };
-        let notes: Vec<(Version, &str)> =
-            feeds::between(&feed.releases, from, to).into_iter().filter(|r| !r.notes.trim().is_empty()).map(|r| (r.version.clone(), r.notes.as_str())).collect();
-        if notes.is_empty() { String::new() } else { gates::changelog_text(&notes) }
+        let notes = feed.releases.iter().filter(|r| &r.version > from && &r.version <= to && !r.notes.trim().is_empty());
+        gates::changelog_text(notes.map(|r| (&r.version, r.notes.as_str())).collect())
     }
 
     pub fn choose(&self, id: &str, choice: HoldChoice) -> Result<Option<Version>> {
@@ -552,13 +546,8 @@ impl Updater {
     pub fn electron_handoff(&self) -> Result<Option<PathBuf>> {
         let Some(running) = self.app_version() else { return Ok(None) };
         let Some(active) = self.active(crate::APP)? else { return Ok(None) };
-        if active.current > *running {
-            return self.verified_electron(&active.current).map(Some);
-        }
-        if active.current < *running && active.restored_from.as_ref() == Some(running) {
-            return self.verified_electron(&active.current).map(Some);
-        }
-        Ok(None)
+        let restoring = active.current < *running && active.restored_from.as_ref() == Some(running);
+        (active.current > *running || restoring).then(|| self.verified_electron(&active.current)).transpose()
     }
 
     fn verified_electron(&self, version: &Version) -> Result<PathBuf> {
@@ -649,34 +638,36 @@ impl Updater {
         Overview { products, github_rate_limit: *self.0.rate_limit.locked() }
     }
 
+    pub fn product_status(&self, id: &str) -> Option<ProductStatus> {
+        self.product(id).ok().map(|p| self.status(p))
+    }
+
     fn status(&self, p: &Product) -> ProductStatus {
         let id = p.id.clone();
         let mut error = self.0.errors.locked().get(&id).cloned();
-        let active = self.active(&id).unwrap_or_else(|e| {
+        let active = self.active(&id).inspect_err(|e| {
             error.get_or_insert_with(|| e.to_string());
-            None
         });
-        let current = self.current(p).ok().flatten();
-        let installed = match (&p.installed, &active) {
-            (Installed::Running(_), _) => InstalledStatus::Running,
-            (_, Some(_)) => current
-                .as_ref()
-                .and_then(|c| c.executable.clone())
-                .map_or_else(|| InstalledStatus::Missing("the active version has no executable".into()), InstalledStatus::Managed),
-            (Installed::Executable(_), None) => match self.0.installed.locked().get(&id) {
-                None => InstalledStatus::Unknown,
-                Some(Ok((_, path))) => InstalledStatus::System(path.clone()),
-                Some(Err(reason)) => InstalledStatus::Missing(reason.clone()),
+        let (current, installed) = match (&p.installed, active) {
+            (Installed::Running(version), _) => (Some(version.clone()), InstalledStatus::Running),
+            (_, Ok(Some(active))) => match self.managed(p, active) {
+                Ok(Current { version, executable: Some(path) }) => (Some(version), InstalledStatus::Managed(path)),
+                other => (other.ok().map(|c| c.version), InstalledStatus::Missing("the active version has no executable".into())),
+            },
+            (_, active) => match self.0.installed.locked().get(&id) {
+                None => (None, InstalledStatus::Unknown),
+                Some(Ok((version, path))) => (active.is_ok().then(|| version.clone()), InstalledStatus::System(path.clone())),
+                Some(Err(reason)) => (None, InstalledStatus::Missing(reason.clone())),
             },
         };
-        let version = current.as_ref().map_or_else(|| Version::new(0, 0, 0), |c| c.version.clone());
-        let offer = self.offer(p, &version);
+        let unknown = Version::new(0, 0, 0);
+        let version = current.as_ref().unwrap_or(&unknown);
+        let offer = self.offer(p, version);
         let newest = self.0.cache.locked().get(&feeds::cache_key(p)).and_then(|feed| {
-            feed.releases.iter().filter(|r| p.prereleases || r.version.pre.is_empty()).map(|r| r.version.clone()).max()
+            feed.releases.iter().filter(|r| p.prereleases || r.version.pre.is_empty()).map(|r| &r.version).max().cloned()
         });
-        let changelog = offer.as_ref().map(|o| self.changelog(p, &version, &o.version)).unwrap_or_default();
+        let changelog = offer.as_ref().map(|o| self.changelog(p, version, &o.version)).unwrap_or_default();
         let signature = offer.as_ref().and_then(|o| self.0.signatures.locked().get(&(id.clone(), o.version.clone())).cloned());
-        let restart_required = matches!(&p.installed, Installed::Running(running) if active.as_ref().is_some_and(|a| a.current > *running));
         let source = match &p.feed {
             Feed::GitHub { owner, repo } => format!("GitHub {owner}/{repo}"),
             Feed::Npm { package } => format!("npm {package}"),
@@ -687,21 +678,17 @@ impl Updater {
             label: p.label.clone(),
             kind: p.kind.clone(),
             source,
-            current: current.map(|c| c.version),
+            current,
             installed,
             offer,
             newest,
             changelog,
             last_check_unix: state.last_check_unix.get(&id).copied(),
             staged: staged_versions(&self.0.config.root, &id),
-            active,
             report: state.reports.get(&id).cloned(),
             held: state.held.get(&id).cloned(),
             pending_swap: state.pending_swap.get(&id).cloned(),
-            pin: state.pins.get(&id).cloned(),
-            waiting_past: state.waits.get(&id).cloned(),
             signature,
-            restart_required,
             error,
             id,
         }

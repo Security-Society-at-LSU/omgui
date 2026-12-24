@@ -12,12 +12,13 @@ async fn live_delegation_qualification() {
     if std::env::var("OMGUI_LIVE_DELEGATION").as_deref() != Ok("1") {
         return;
     }
-    let selected = cases::selected();
-    let mut report = evidence::Report::default();
-    for case in &selected {
-        report.push(fixture::run(case).await);
+    let mut rows = Vec::new();
+    for case in &cases::configured() {
+        let row = fixture::run(case).await;
+        println!("{} {:?} {}", row.case, row.status, row.reason.unwrap_or(""));
+        rows.push(row);
     }
-    if let Err(error) = report.finish(selected.len()) {
+    if let Err(error) = evidence::finish(&rows) {
         panic!("live delegation qualification failed: {error}");
     }
 }

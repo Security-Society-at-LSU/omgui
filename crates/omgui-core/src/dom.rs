@@ -1,6 +1,6 @@
 use omgui_util_api::ensure;
 use crate::schema;
-use omgui_core_api::{DOCUMENT, Dom, Draft, ElementKind, Node, NodeId, Op, Patch, Value, JobKind, JobStatus, attr, schema::TEXT};
+use omgui_core_api::{DOCUMENT, Dom, Draft, ElementKind, Node, NodeId, Op, Patch, Value, JobKind, attr, schema::TEXT};
 use omgui_util_api::error::{Errc, Result, err, fail};
 use std::collections::HashSet;
 
@@ -70,51 +70,7 @@ impl DomEdit for Dom {
     }
 
     fn apply(&mut self, patch: &Patch) -> Result<()> {
-        self.check(patch)?;
-        let id = patch.node;
-        match &patch.op {
-            Op::Insert { parent, index, kind, attrs, text } => {
-                match self.nodes.get_mut(parent) {
-                    Some(node) => node.children.insert(index.map_or(node.children.len(), |i| i as usize), id),
-                    None => self.root = Some(id),
-                }
-                let node = Node {
-                    id, kind: *kind, parent: *parent, children: Vec::new(),
-                    attrs: attrs.clone(), text: text.clone(), created: patch.ts,
-                };
-                self.nodes.insert(id, node);
-                update_activity(self, id, Change::Add);
-                self.last_id = id.0;
-            }
-            Op::Set { name, value } => {
-                let reindex = (name == attr::STATUS || (name == attr::KIND && self.nodes[&id].kind == ElementKind::Job))
-                    && self.nodes[&id].attr(name) != value.as_ref();
-                if reindex { update_activity(self, id, Change::Remove); }
-                let node = self.nodes.get_mut(&id).expect("checked");
-                match (name.as_str(), value) {
-                    (TEXT, Some(Value::Str(text))) => node.text.clone_from(text),
-                    (TEXT, _) => node.text.clear(),
-                    (_, Some(value)) => drop(node.attrs.insert(name.clone(), value.clone())),
-                    (_, None) => drop(node.attrs.remove(name)),
-                }
-                if reindex { update_activity(self, id, Change::Add); }
-            }
-            Op::Append { text } => self.nodes.get_mut(&id).expect("checked").text.push_str(text),
-            Op::Remove => {
-                let parent = self.nodes[&id].parent;
-                let mut stack = vec![id];
-                while let Some(gone) = stack.pop() {
-                    update_activity(self, gone, Change::Remove);
-                    stack.extend(self.nodes.remove(&gone).expect("descendant").children);
-                }
-                match self.nodes.get_mut(&parent) {
-                    Some(node) => node.children.retain(|c| *c != id),
-                    None => self.root = None,
-                }
-            }
-        }
-        self.seq = patch.seq;
-        Ok(())
+        apply_after(self, patch, || Ok(()))
     }
 
     fn check(&self, patch: &Patch) -> Result<()> {
@@ -134,12 +90,61 @@ impl DomEdit for Dom {
                     }
                     Some(p.kind)
                 };
-                schema::validate_insert(parent_kind, *kind, attrs.iter().map(|(k, v)| (k.as_str(), v)))
+                schema::validate_insert(parent_kind, *kind, attrs)
             }
             Op::Set { name, value } => schema::validate_set(require_node(self, id)?.kind, name, value.as_ref()),
             Op::Append { .. } | Op::Remove => require_node(self, id).map(drop),
         }
     }
+}
+
+pub fn apply_after(dom: &mut Dom, patch: &Patch, persist: impl FnOnce() -> Result<()>) -> Result<()> {
+    dom.check(patch)?;
+    persist()?;
+    let id = patch.node;
+    match &patch.op {
+        Op::Insert { parent, index, kind, attrs, text } => {
+            match dom.nodes.get_mut(parent) {
+                Some(node) => node.children.insert(index.map_or(node.children.len(), |i| i as usize), id),
+                None => dom.root = Some(id),
+            }
+            let node = Node {
+                id, kind: *kind, parent: *parent, children: Vec::new(),
+                attrs: attrs.clone(), text: text.clone(), created: patch.ts,
+            };
+            dom.nodes.insert(id, node);
+            update_activity(dom, id, Change::Add);
+            dom.last_id = id.0;
+        }
+        Op::Set { name, value } => {
+            let reindex = (name == attr::STATUS || (name == attr::KIND && dom.nodes[&id].kind == ElementKind::Job))
+                && dom.nodes[&id].attr(name) != value.as_ref();
+            if reindex { update_activity(dom, id, Change::Remove); }
+            let node = dom.nodes.get_mut(&id).expect("checked");
+            match (name.as_str(), value) {
+                (TEXT, Some(Value::Str(text))) => node.text.clone_from(text),
+                (TEXT, _) => node.text.clear(),
+                (_, Some(value)) => drop(node.attrs.insert(name.clone(), value.clone())),
+                (_, None) => drop(node.attrs.remove(name)),
+            }
+            if reindex { update_activity(dom, id, Change::Add); }
+        }
+        Op::Append { text } => dom.nodes.get_mut(&id).expect("checked").text.push_str(text),
+        Op::Remove => {
+            let parent = dom.nodes[&id].parent;
+            let mut stack = vec![id];
+            while let Some(gone) = stack.pop() {
+                update_activity(dom, gone, Change::Remove);
+                stack.extend(dom.nodes.remove(&gone).expect("descendant").children);
+            }
+            match dom.nodes.get_mut(&parent) {
+                Some(node) => node.children.retain(|c| *c != id),
+                None => dom.root = None,
+            }
+        }
+    }
+    dom.seq = patch.seq;
+    Ok(())
 }
 
 enum Change { Restore, Add, Remove }
@@ -152,10 +157,7 @@ fn update_activity(dom: &mut Dom, id: NodeId, change: Change) {
     };
     if node.is_open_turn() {
         count(&mut dom.activity.open_turns);
-    } else if node.kind == ElementKind::Job && Some(node.parent) == dom.root
-        && node.str_attr(attr::KIND) == Some(JobKind::Shell.as_str())
-        && node.str_attr(attr::STATUS) == Some(JobStatus::Running.as_str())
-    {
+    } else if Some(node.parent) == dom.root && node.is_running_job() && node.str_attr(attr::KIND) == Some(JobKind::Shell.as_str()) {
         count(&mut dom.activity.running_shells);
     } else if node.is_waiting_decision() {
         match change {

@@ -15,6 +15,7 @@ omgui-fs.workspace = true
 omgui-task.workspace = true
 omgui-util-api.workspace = true
 omgui-core-api.workspace = true
+percent-encoding = "2.3"
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
@@ -23,6 +24,7 @@ tokio = { workspace = true, features = ["time", "sync", "rt", "macros"] }
 tracing.workspace = true
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 omgui-session = { path = "../omgui-session" }
 omgui-bus = { path = "../omgui-bus" }
 omgui-bus-api = { path = "../omgui-bus-api" }

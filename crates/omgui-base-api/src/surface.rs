@@ -64,6 +64,7 @@ impl Encoding {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum MouseButton {
     Left,
     Middle,
@@ -73,6 +74,7 @@ pub enum MouseButton {
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Modifiers {
     pub shift: bool,
     pub ctrl: bool,
@@ -81,6 +83,7 @@ pub struct Modifiers {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Input {
     MouseMove { x: f32, y: f32 },
     MouseButton { x: f32, y: f32, button: MouseButton, pressed: bool, modifiers: Modifiers },
@@ -95,11 +98,4 @@ pub struct InputEvent {
     pub seq: u64,
     pub sent_us: u64,
     pub input: Input,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StreamInfo {
-    pub encoding: Encoding,
-    pub encoder: String,
-    pub hardware: bool,
 }

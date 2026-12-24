@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_codec::ledger::TurnLedger;
 use omgui_core::MemorySink;
-use omgui_core_api::{Dom, ElementKind, NodeId, PatchSink, SessionMode, attr, writer::DomWriter};
+use omgui_core_api::{Dom, ElementKind, NodeId, PatchSink, SessionMode, Value, attr, writer::DomWriter};
 use omgui_harness_api::{Answer, Availability, AvailabilityStatus::*, Capabilities, DeliveryError, HarnessModel, LaunchReviewFile, ModelSelection, Prompt, SessionState};
 use omgui_harness_runtime::qualification::{self, Qualification};
 use omgui_harness_runtime::{Adapter, DelegationSupport, HarnessSession, SessionConfig, insert_root, publish_state, refuse_sandbox_launch};
@@ -26,7 +26,6 @@ pub enum Cmd {
     SetEffort(String),
     SetMode(SessionMode),
     Compact(Option<String>),
-    Models,
 }
 
 pub enum Start<'a> {
@@ -51,7 +50,7 @@ pub enum Frame<'a> {
 }
 
 pub enum Out {
-    Frame(Json),
+    Frames(Vec<Json>),
     Answer(Reply),
 }
 
@@ -84,12 +83,12 @@ pub struct Dialect<M: 'static> {
     pub caps: fn(Option<&M>) -> Capabilities,
     pub launch: fn(&mut Command, &SessionConfig, &Start<'_>) -> Result<()>,
     pub setup: for<'a> fn(&'a Engine<M>, &'a SessionConfig, &'a Start<'a>) -> Fut<'a, Option<String>>,
-    pub decode: fn(&mut M, &DomWriter<'_>, Frame<'_>) -> Result<Vec<Out>>,
+    pub decode: fn(&mut M, &DomWriter<'_>, Frame<'_>) -> Result<Out>,
     pub prompt: fn(&Engine<M>, Prompt) -> Fut<'_, (), DeliveryError>,
     pub command: fn(&Engine<M>, Cmd) -> Fut<'_, Json>,
     pub approval_mode: fn(&M, bool) -> Option<String>,
-    pub models: fn(Json) -> Result<Vec<HarnessModel>>,
-    pub ledger: fn(&mut M) -> &mut TurnLedger<String>,
+    pub models: fn(&Engine<M>) -> Fut<'_, Vec<HarnessModel>>,
+    pub ledger: fn(&mut M) -> &mut TurnLedger,
     pub quit: Option<fn() -> Json>,
     pub new_mapper: fn(NodeId, &SessionConfig) -> Result<M>,
     pub resume_mapper: fn(&Dom, &SessionConfig) -> Result<M>,
@@ -132,14 +131,18 @@ impl<M: Send + 'static> Shared<M> {
         result
     }
 
+    fn send_frames(&self, frames: Vec<Json>) -> Result<()> {
+        frames.into_iter().try_for_each(|frame| self.writer.send(&frame).map_err(Error::from))
+    }
+
     fn inbound(&self, frame: Frame<'_>, raw: &Json) {
         let request = if let Frame::Request(id, method, _) = frame { Some((id, method)) } else { None };
         let result = self.with(|m, w| (self.dialect.decode)(m, w, frame))
-            .and_then(|outs| outs.into_iter().try_for_each(|out| match out {
-                Out::Frame(frame) => self.writer.send(&frame).map_err(Error::from),
+            .and_then(|out| match out {
+                Out::Frames(frames) => self.send_frames(frames),
                 Out::Answer(reply) => request.ok_or_else(|| err(Errc::Internal, "an answer outside a request"))
                     .map(|(id, method)| self.answer(id.clone(), method.to_owned(), reply)),
-            }));
+            });
         let (kind, message) = match result {
             Err(Error { code: Errc::Parse, message }) => ("unparsed", message),
             Err(Error { code: Errc::Protocol, message }) => ("untranslated", message),
@@ -149,7 +152,7 @@ impl<M: Send + 'static> Shared<M> {
             let refusal = self.dialect.framing.response(id.clone(), method, Err(RpcError::Protocol(message.clone())));
             self.writer.send(&refusal).map_err(Error::from)
         });
-        let attrs = [(attr::HARNESS, self.dialect.harness), (attr::TYPE, kind), ("x-error", message.as_str())];
+        let attrs = [(attr::HARNESS, Value::from(self.dialect.harness)), (attr::TYPE, kind.into()), ("x-error", message.into())];
         let kept = self.with(|m, w| w.insert((self.dialect.ledger)(m).session, ElementKind::Ext, attrs, raw.to_string()).map(drop));
         self.report(answered.and(kept));
     }
@@ -236,15 +239,19 @@ impl<M: Send + 'static> Engine<M> {
     }
 
     pub fn feed(&self, f: impl FnOnce(&mut M, &DomWriter) -> Result<Vec<Json>>) -> Result<()> {
-        self.with(f)?.iter().try_for_each(|frame| self.send(frame))
+        self.shared.send_frames(self.with(f)?)
     }
 
-    fn run(&self, cmd: Cmd) -> Fut<'_, Json> {
-        (self.shared.dialect.command)(self, cmd)
-    }
-
-    async fn apply_setting(&self, name: &str, requested: String, cmd: Cmd) -> Result<()> {
-        let value = if let Json::String(applied) = self.run(cmd).await? { applied } else { requested };
+    async fn run(&self, cmd: Cmd) -> Result<()> {
+        let setting = match &cmd {
+            Cmd::Interrupt if !matches!(self.state(), SessionState::Running | SessionState::Waiting) => return Ok(()),
+            Cmd::SetModel(selection) => Some((attr::MODEL, selection.model.clone())),
+            Cmd::SetEffort(effort) => Some((attr::EFFORT, effort.clone())),
+            _ => None,
+        };
+        let result = (self.shared.dialect.command)(self, cmd).await?;
+        let Some((name, requested)) = setting else { return Ok(()) };
+        let value = if let Json::String(applied) = result { applied } else { requested };
         self.with(|m, w| w.set((self.shared.dialect.ledger)(m).session, name, value))
     }
 }
@@ -264,34 +271,31 @@ impl<M: Send + 'static> HarnessSession for Engine<M> {
     }
 
     async fn interrupt(&self) -> Result<()> {
-        if matches!(self.state(), SessionState::Running | SessionState::Waiting) {
-            self.run(Cmd::Interrupt).await?;
-        }
-        Ok(())
+        self.run(Cmd::Interrupt).await
     }
 
     async fn answer(&self, decision: NodeId, answer: Answer) -> Result<()> {
-        self.run(Cmd::Answer(decision, answer)).await.map(drop)
+        self.run(Cmd::Answer(decision, answer)).await
     }
 
     async fn set_model(&self, selection: ModelSelection) -> Result<()> {
-        self.apply_setting(attr::MODEL, selection.model.clone(), Cmd::SetModel(selection)).await
+        self.run(Cmd::SetModel(selection)).await
     }
 
     async fn set_mode(&self, mode: SessionMode) -> Result<()> {
-        self.run(Cmd::SetMode(mode)).await.map(drop)
+        self.run(Cmd::SetMode(mode)).await
     }
 
     async fn models(&self) -> Result<Vec<HarnessModel>> {
-        (self.shared.dialect.models)(self.run(Cmd::Models).await?)
+        (self.shared.dialect.models)(self).await
     }
 
     async fn set_effort(&self, effort: String) -> Result<()> {
-        self.apply_setting(attr::EFFORT, effort.clone(), Cmd::SetEffort(effort)).await
+        self.run(Cmd::SetEffort(effort)).await
     }
 
     async fn compact(&self, instructions: Option<String>) -> Result<()> {
-        self.run(Cmd::Compact(instructions)).await.map(drop)
+        self.run(Cmd::Compact(instructions)).await
     }
 
     fn harness(&self) -> &'static str {
@@ -314,13 +318,8 @@ impl<M: Send + 'static> HarnessSession for Engine<M> {
         if self.shared.closing.load(Ordering::Relaxed) { None } else { self.link.disconnect_reason() }
     }
 
-    async fn wait_closed(&self) {
-        let _ = self.shared.state.subscribe().wait_for(|state| *state == SessionState::Closed).await;
-    }
-
-    async fn wait_idle(&self) -> Result<()> {
-        self.shared.state.subscribe().wait_for(|s| matches!(s, SessionState::Idle | SessionState::Closed))
-            .await.map(drop).map_err(|_| err(Errc::Closed, "the session is closed"))
+    fn state_changes(&self) -> Option<watch::Receiver<SessionState>> {
+        Some(self.shared.state.subscribe())
     }
 
     async fn shutdown(&self) -> Result<()> {
@@ -350,14 +349,12 @@ impl<M: Send + 'static> EngineAdapter<M> {
         Self { dialect, program: program.into(), args: Vec::new(), missing: None, learned: Mutex::default(), guard: None, delegation: Arc::default(), hooks: None }
     }
 
-    pub fn with_guard(mut self, guard: Arc<dyn LaunchGuard>) -> Self {
-        self.guard = Some(guard);
-        self
+    pub fn with_guard(self, guard: Arc<dyn LaunchGuard>) -> Self {
+        Self { guard: Some(guard), ..self }
     }
 
-    pub fn with_hooks(mut self, hooks: &'static dyn DelegationHooks) -> Self {
-        self.hooks = Some(hooks);
-        self
+    pub fn with_hooks(self, hooks: &'static dyn DelegationHooks) -> Self {
+        Self { hooks: Some(hooks), ..self }
     }
 
     fn probes_support(&self) -> bool {
@@ -471,7 +468,7 @@ impl<M: Send + 'static> Adapter for EngineAdapter<M> {
 
     fn can_be_delegation_target(&self) -> bool {
         match self.delegation.locked().as_ref() {
-            Some((_, Some(support))) => self.interop_restriction().is_none() && !support.allowed(true).is_empty(),
+            Some((_, Some(support))) => self.interop_restriction().is_none() && support.supports_any(true),
             _ if self.probes_support() => true,
             None => self.dialect.qualify.is_some(),
             probe => self.interop_restriction().is_none() && !target_levels(probe).is_empty(),

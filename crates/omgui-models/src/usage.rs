@@ -21,24 +21,29 @@ impl ResetTarget {
         self.0.rsplit_once('/').is_some_and(|(source, id)| source == provider && id.parse::<i64>() == Ok(credential_id))
     }
 
-    pub fn parse(value: &str) -> Option<Self> {
-        let (provider, id) = value.split_once('/')?;
-        ((1..=128).contains(&provider.len())
+    fn valid(value: &str) -> bool {
+        let Some((provider, id)) = value.split_once('/') else { return false };
+        (1..=128).contains(&provider.len())
             && provider.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-            && id.bytes().all(|c| c.is_ascii_digit()) && id.parse::<i64>().is_ok_and(|id| id > 0))
-            .then(|| Self(value.to_owned()))
+            && id.bytes().all(|c| c.is_ascii_digit()) && id.parse::<i64>().is_ok_and(|id| id > 0)
     }
 
-    pub fn as_str(&self) -> &str { &self.0 }
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::valid(value).then(|| Self(value.to_owned()))
+    }
+
+    fn validated(self) -> Option<String> { Self::valid(&self.0).then_some(self.0) }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Limit {
     pub label: String,
     pub window: String,
     pub fraction: Option<f32>,
     pub resets_at: Option<i64>,
     pub reported_at: Option<i64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
 }
 
@@ -47,7 +52,8 @@ fn limit(label: Option<&str>, window: &str, fraction: Option<f64>, reset: &Value
     Limit { label: label.unwrap_or("Limit").into(), window: window.into(), fraction, resets_at: reset.as_i64(), reported_at, stale: false }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum AccountSource { Report, UnlinkedReport, SignedIn, UnlinkedSignIn }
 
 #[derive(Clone, PartialEq)]
@@ -57,15 +63,25 @@ impl fmt::Debug for Email {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("Email(..)") }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Account {
     pub label: String,
-    email: Option<Email>,
+    #[serde(rename = "status")]
     pub source: AccountSource,
-    pub reset_target: Option<ResetTarget>,
-    pub reset_reported_at: Option<i64>,
     pub limits: Vec<Limit>,
-    pub resets: (u64, u64),
+    pub saved_resets: u64,
+    pub usable_resets: u64,
+    #[serde(skip)]
+    email: Option<Email>,
+    #[serde(skip)]
+    reset_target: Option<ResetTarget>,
+    #[serde(skip)]
+    pub reset_reported_at: Option<i64>,
+    #[serde(rename = "resetTarget")]
+    authorized_target: Option<String>,
+    reset_unavailable: Option<&'static str>,
+    reset_expires_at: Option<i64>,
 }
 
 impl Account {
@@ -74,8 +90,12 @@ impl Account {
     }
 
     fn identified<'a>(source: AccountSource, limits: Vec<Limit>, email: Option<&str>, names: impl IntoIterator<Item = &'a str>) -> Self {
-        let label = email.map(mask_email).unwrap_or_else(|| names.into_iter().find_map(safe_account_name).unwrap_or("Email unavailable").into());
-        Self { label, email: email.map(|s| Email(s.into())), source, reset_target: None, reset_reported_at: None, limits, resets: (0, 0) }
+        let label = email.map_or_else(|| names.into_iter().find_map(safe_account_name).unwrap_or("Email unavailable").into(), mask_email);
+        Self {
+            label, source, limits, email: email.map(|s| Email(s.into())),
+            saved_resets: 0, usable_resets: 0, reset_target: None, reset_reported_at: None,
+            authorized_target: None, reset_unavailable: None, reset_expires_at: None,
+        }
     }
 
     fn from_metadata(id: &str, meta: &Value, source: AccountSource, limits: Vec<Limit>) -> Self {
@@ -92,7 +112,7 @@ impl Account {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct Provider {
     pub id: String,
     pub name: String,
@@ -108,7 +128,43 @@ pub struct Usage {
 }
 
 impl Usage {
-    fn add(&mut self, id: &str, service: Option<String>, account: Account) {
+    pub fn report(mut self, show_summary: bool) -> impl serde::Serialize {
+        const RESET_TTL: i64 = 300_000;
+        let now = omgui_util_api::time::now_ms();
+
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Report {
+            generated_at: Option<i64>,
+            show_summary: bool,
+            providers: Vec<Provider>,
+            report_error: Option<String>,
+        }
+
+        for account in self.providers.iter_mut().flat_map(|provider| &mut provider.accounts) {
+            account.email = None;
+            let credential = account.reset_target.take();
+            if account.usable_resets == 0 { continue; }
+            let expires = account.reset_reported_at.and_then(|at| at.checked_add(RESET_TTL))
+                .filter(|&at| self.report_error.is_none() && at > now && at <= now + RESET_TTL + 60_000);
+            if expires.is_none() {
+                account.reset_unavailable = Some("refresh-required");
+            } else if let Some(target) = credential.and_then(ResetTarget::validated) {
+                account.authorized_target = Some(target);
+                account.reset_expires_at = expires;
+            } else {
+                account.reset_unavailable = Some("invalid-credential");
+            }
+        }
+        Report {
+            generated_at: Some(self.generated_at).filter(|&at| at > 0),
+            show_summary,
+            providers: self.providers,
+            report_error: self.report_error,
+        }
+    }
+
+    pub fn add(&mut self, id: &str, service: Option<String>, account: Account) {
         if let Some(p) = self.providers.iter_mut().find(|p| p.id == id) {
             return p.accounts.push(account);
         }
@@ -132,7 +188,8 @@ pub fn parse(json: &str) -> Result<Usage, String> {
         }).collect();
         let mut account = Account::from_metadata(id, &report["metadata"], AccountSource::Report, limits);
         account.reset_reported_at = timestamp(report.get("fetchedAt").unwrap_or(&root["generatedAt"]));
-        account.resets = ["availableCount", "redeemableCount"].map(|key| report["resetCredits"][key].as_u64().unwrap_or(0)).into();
+        let credits = &report["resetCredits"];
+        [account.saved_resets, account.usable_resets] = ["availableCount", "redeemableCount"].map(|key| credits[key].as_u64().unwrap_or(0));
         usage.add(id, None, account);
     }
     for meta in rows(&root["accountsWithoutUsage"]) {
@@ -142,7 +199,7 @@ pub fn parse(json: &str) -> Result<Usage, String> {
     for p in &mut usage.providers {
         p.capacity = rows(&root["capacity"][&p.id]).filter_map(|w| {
             let used = w["usedAccounts"].as_f64()? / w["accounts"].as_f64().filter(|n| *n > 0.0)?;
-            let meter = text(&w["meter"]).map(|m| format!(" {m}")).unwrap_or_default();
+            let meter = text(&w["meter"]).map_or_else(String::new, |m| format!(" {m}"));
             let window = text(&w["window"]).unwrap_or("");
             Some(format!("{window}{meter} {:.0}% used", used * 100.0))
         }).reduce(|summary, part| summary + " · " + &part);

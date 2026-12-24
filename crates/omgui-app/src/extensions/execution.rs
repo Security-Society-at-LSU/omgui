@@ -1,7 +1,7 @@
 use super::*;
 use crate::platform::{self, Job};
 use omgui_ext_api::{Invocation, ProcessResult};
-use omgui_workload::{Owner, track_tokio, process::NoWindow as _};
+use omgui_workload::process::NoWindow as _;
 use serde_json::json;
 use std::{collections::VecDeque, process::Stdio, time::Duration};
 use tokio::{io::{AsyncRead, AsyncReadExt}, sync::{oneshot, watch}};
@@ -18,10 +18,10 @@ pub(super) fn start(app: &Runtime, entry: &Installed, session: String, value: Va
         Invocation { executable: executable.into(), args, raw_arg: None, cwd, env: Vec::new(), timeout_ms: 600_000, label: entry.manifest.title.clone() }
     };
     let (cancel, stopped) = oneshot::channel();
-    entry.jobs.locked().insert(request.clone(), cancel);
+    entry.activation.locked().jobs.insert(request.clone(), cancel);
     let response = json!({"request":request});
     let owner = entry.manifest.id.clone();
-    app.launch(Effects::job(move |app| async move {
+    app.spawn(move |app| async move {
         let (sender, mut status) = watch::channel(None);
         let process = process(&invocation, &sender);
         tokio::pin!(process, stopped);
@@ -35,14 +35,14 @@ pub(super) fn start(app: &Runtime, entry: &Installed, session: String, value: Va
             let done = result.is_some();
             let data = json!({"request":request,"result":result,"line":status.borrow_and_update().as_ref()});
             app.with_orchestration(|runtime| {
-                let Ok(entry) = runtime.state.interop.extensions.lookup(&owner) else { return; };
-                if !entry.enabled() || !entry.jobs.locked().contains_key(&request) { return; }
-                if done { entry.jobs.locked().remove(&request); }
+                let Ok(entry) = runtime.state.interop.extensions.active(&owner) else { return; };
+                if !entry.activation.locked().jobs.contains_key(&request) { return; }
+                if done { entry.activation.locked().jobs.remove(&request); }
                 if let Err(error) = entry.hook(runtime, &session, "process", data) { runtime.notify(error); }
             });
             if done { return; }
         }
-    }));
+    });
     Ok(response)
 }
 
@@ -54,23 +54,20 @@ async fn process(invocation: &Invocation, status: &watch::Sender<Option<String>>
     let label = &invocation.label;
     let timeout_ms = invocation.timeout_ms;
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    let mut command = match track_tokio(command, Owner::Job(format!("Extension: {label}"))) {
-        Ok(tracked) => tracked.wrapped(),
-        Err(error) => {
-        return ProcessResult::fault(format!("Could not start program {}: {error}", invocation.executable.display()));
-        }
-    };
-    platform::job_tree(&mut command);
-    let mut child = match command.spawn() {
+    let spawned = omgui_exec::exec::track_job(command, format!("Extension: {label}")).and_then(|tracked| {
+        let mut command = tracked.wrapped();
+        platform::job_tree(&mut command);
+        command.spawn()
+    });
+    let mut child = match spawned {
         Ok(child) => Job(child),
         Err(err) => return ProcessResult::fault(format!("Could not start program {}: {err}", invocation.executable.display())),
     };
     let stdout = child.0.stdout().take().expect("piped stdout");
     let stderr = child.0.stderr().take().expect("piped stderr");
     let (mut out, mut err) = (Tail::default(), Tail::default());
-    let mut lines = StatusLines { line: Vec::new(), overflow: false, sender: status };
     let result = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
-        tokio::try_join!(omgui_workload::process::wait_leader(&mut *child.0), out.drain(stdout, Some(&mut lines)), err.drain(stderr, None))
+        tokio::try_join!(omgui_workload::process::wait_leader(&mut *child.0), out.drain(stdout, Some(status)), err.drain(stderr, None))
     }).await;
     let stdout = out.into_text();
     let mut stderr = err.into_text();
@@ -89,6 +86,7 @@ async fn process(invocation: &Invocation, status: &watch::Sender<Option<String>>
 }
 
 const TAIL_BYTES: usize = 16 * 1024;
+const STATUS_LINE_MAX: usize = 4096;
 
 #[derive(Default)]
 struct Tail {
@@ -98,13 +96,26 @@ struct Tail {
 }
 
 impl Tail {
-    async fn drain(&mut self, mut pipe: impl AsyncRead + Unpin, mut lines: Option<&mut StatusLines<'_>>) -> std::io::Result<()> {
+    async fn drain(&mut self, mut pipe: impl AsyncRead + Unpin, status: Option<&watch::Sender<Option<String>>>) -> std::io::Result<()> {
         let mut buf = [0; 4096];
+        let mut line = Vec::new();
+        let mut overflow = false;
         loop {
             let n = pipe.read(&mut buf).await?;
             if n == 0 { return Ok(()); }
             let bytes = &buf[..n];
-            if let Some(lines) = lines.as_deref_mut() { lines.feed(bytes); }
+            if let Some(status) = status {
+                for chunk in bytes.split_inclusive(|&byte| byte == b'\n') {
+                    overflow |= line.len() + chunk.len() > STATUS_LINE_MAX;
+                    if !overflow { line.extend_from_slice(chunk); }
+                    if !chunk.ends_with(b"\n") { continue; }
+                    if !overflow && line.starts_with(b"{") && let Ok(text) = std::str::from_utf8(&line) {
+                        status.send_replace(Some(text.to_owned()));
+                    }
+                    line.clear();
+                    overflow = false;
+                }
+            }
             if let Some(end) = bytes.iter().rposition(|b| !b.is_ascii_whitespace()) {
                 let (first, second) = self.blanks.as_slices();
                 append_tail(&mut self.bytes, first, &mut self.cropped);
@@ -132,32 +143,4 @@ fn append_tail(tail: &mut VecDeque<u8>, bytes: &[u8], cropped: &mut bool) {
         tail.drain(..dropped);
     }
     tail.extend(bytes);
-}
-
-const STATUS_LINE_MAX: usize = 4096;
-
-struct StatusLines<'a> {
-    line: Vec<u8>,
-    overflow: bool,
-    sender: &'a watch::Sender<Option<String>>,
-}
-
-impl StatusLines<'_> {
-    fn feed(&mut self, bytes: &[u8]) {
-        for chunk in bytes.split_inclusive(|&byte| byte == b'\n') {
-            if !self.overflow {
-                if self.line.len() + chunk.len() > STATUS_LINE_MAX {
-                    self.overflow = true;
-                    self.line.clear();
-                } else { self.line.extend_from_slice(chunk); }
-            }
-            if chunk.ends_with(b"\n") {
-                if !self.overflow && self.line.starts_with(b"{") && let Ok(line) = std::str::from_utf8(&self.line) {
-                    self.sender.send_replace(Some(line.to_owned()));
-                }
-                self.line.clear();
-                self.overflow = false;
-            }
-        }
-    }
 }

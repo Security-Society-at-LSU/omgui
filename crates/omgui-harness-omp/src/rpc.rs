@@ -1,5 +1,5 @@
 use omgui_rpc::rpc::{self, Framing, Inbound, Result, RpcError, STARTUP_TIMEOUT, StdioRpc};
-use omgui_harness_api::{AudioEvent, BtwRecord, CacheWarming, InterruptMode, QueueMode};
+use omgui_harness_api::{AudioEvent, BtwRecord, CacheWarming, InterruptMode, QueueKind, QueueMode};
 use omgui_harness_api::{NativeWorkerConfig, NativeWorkerStatus, unsupported};
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -14,12 +14,26 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 mod subagents;
 pub(super) use subagents::{AgentRunUpdate, task_run_results};
+
+pub(super) fn token_usage(usage: &Value, total: Option<i64>, cost: Option<f64>) -> Vec<(&'static str, omgui_core_api::Value)> {
+    use omgui_core_api::attr;
+    let counts = [
+        (attr::TOTAL_TOKENS, total),
+        (attr::INPUT_TOKENS, usage["input"].as_i64()),
+        (attr::OUTPUT_TOKENS, usage["output"].as_i64()),
+        (attr::CACHE_READ_TOKENS, usage["cacheRead"].as_i64()),
+        (attr::CACHE_WRITE_TOKENS, usage["cacheWrite"].as_i64()),
+    ];
+    let mut attrs: Vec<_> = counts.into_iter().filter_map(|(name, count)| Some((name, count?.into()))).collect();
+    attrs.extend(cost.or_else(|| usage["cost"]["total"].as_f64()).map(|cost| (attr::COST, cost.into())));
+    attrs
+}
 
 const MIN_PROTOCOL: u32 = 1;
 const MAX_PROTOCOL: u32 = 2;
@@ -46,7 +60,7 @@ pub enum Command {
         streaming_behavior: Option<&'static str>,
     },
     Steer { message: String },
-    RemoveQueuedMessage { message: String, queue: QueuedQueue },
+    RemoveQueuedMessage { message: String, queue: QueueKind },
     PromoteQueuedMessage { message: String },
     Abort,
     NewSession,
@@ -144,19 +158,15 @@ pub enum Command {
     PredictWordFeedback { text: String, cursor: u32, suggestion: String, accepted: bool },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum QueuedQueue {
-    Steering,
-    FollowUp,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct QueuedMessages {
-    pub steering: Vec<String>,
-    pub follow_up: Vec<String>,
+pub struct MessageQueues<T> {
+    pub steering: Vec<T>,
+    pub follow_up: Vec<T>,
 }
+
+pub type QueuedMessages = MessageQueues<String>;
+pub type RestoredQueue = MessageQueues<RestoredMessage>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub struct RemoveQueuedResult {
@@ -173,10 +183,7 @@ pub struct BtwResult {
     pub record: BtwRecord,
 }
 
-#[derive(Deserialize)]
-pub struct BtwCancelResult {
-    pub cancelled: bool,
-}
+pub use CancellationResult as BtwCancelResult;
 
 #[derive(Deserialize)]
 pub struct BtwHistory {
@@ -213,13 +220,6 @@ pub(super) fn prompt_response(frame: &Value) -> Option<(&str, Result<PromptAck>)
 }
 
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct RestoredQueue {
-    pub steering: Vec<RestoredMessage>,
-    pub follow_up: Vec<RestoredMessage>,
-}
-
-#[derive(Deserialize)]
 pub struct RestoredMessage {
     pub text: String,
 }
@@ -249,7 +249,6 @@ pub struct SessionState {
     pub session_file: Option<String>,
     #[serde(default)]
     pub session_id: String,
-    #[serde(default)]
     pub queued_messages: Option<QueuedMessages>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -269,28 +268,12 @@ pub struct CancellationResult {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NavigateTreeResult {
-    #[serde(default)]
-    pub cancelled: bool,
-    #[serde(default)]
-    pub aborted: bool,
-    pub editor_text: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct RpcModelPickerRow {
     pub provider: String,
     pub id: String,
     pub name: String,
     #[serde(default)]
     pub thinking: Vec<String>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ClearContextResult {
-    pub dropped_count: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -549,7 +532,7 @@ impl Incoming {
             return UiRequest::deserialize(&frame).map_or_else(|_| Incoming::Event(Event::Unknown(frame)), Incoming::Ui);
         }
         if frame["type"].as_str().is_some_and(|kind| kind.starts_with("live_")) {
-            return Incoming::Audio(AudioEvent::deserialize(&frame).ok());
+            return Incoming::Audio(AudioEvent::deserialize(frame).ok());
         }
         Incoming::Event(Event::deserialize(&frame).unwrap_or(Event::Unknown(frame)))
     }
@@ -558,6 +541,48 @@ impl Incoming {
 pub type Events = mpsc::Receiver<Incoming>;
 
 pub use crate::platform::SpawnOptions;
+use crate::platform::Launcher;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostTool<'a> {
+    name: &'a str,
+    description: &'a str,
+    parameters: &'a Value,
+    load_mode: &'static str,
+}
+
+impl<'a> From<&'a ToolSpec> for HostTool<'a> {
+    fn from(tool: &'a ToolSpec) -> Self {
+        Self { name: &tool.name, description: &tool.description, parameters: &tool.input_schema, load_mode: "essential" }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkerRequest {
+    #[serde(rename = "type")]
+    pub command: &'static str,
+    pub attempt_id: String,
+    #[serde(flatten)]
+    pub start: Option<StartWorker>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct StartWorker {
+    prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
+    access: &'static str,
+    #[serde(serialize_with = "serialize_tools")]
+    pub tools: Vec<ToolSpec>,
+}
+
+fn serialize_tools<S: serde::Serializer>(tools: &[ToolSpec], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(tools.iter().map(HostTool::from))
+}
 
 fn resume_stderr(events: &mpsc::Sender<Incoming>) -> impl FnMut(&[u8]) -> bool + Send + 'static {
     let mut notify = Some(events.downgrade());
@@ -617,7 +642,7 @@ impl Inbound for OmpInbound {
         let incoming = match method {
             "ready" => {
                 if let Some(tx) = self.ready.locked().take() {
-                    let _ = tx.send(Ready::deserialize(&params).unwrap_or_default());
+                    let _ = tx.send(Ready::deserialize(params).unwrap_or_default());
                 }
                 return;
             }
@@ -643,35 +668,22 @@ impl Inbound for OmpInbound {
 pub(crate) fn host_tool_result(id: &Value, output: ToolOutput) -> Value {
     let content: Vec<Value> = output.blocks.into_iter().map(|block| match block {
         OutputBlock::Text(text) => json!({"type": "text", "text": text}),
-        OutputBlock::Image { mime, data } => json!({"type": "image", "data": STANDARD.encode(data), "mimeType": mime}),
+        OutputBlock::Image { mime, data } => json!(ImageContent { data: STANDARD.encode(data), mime_type: mime }),
     }).collect();
-    let mut frame = json!({"type": "host_tool_result", "id": id, "result": {"content": content}});
+    let mut frame = json!({"type": "host_tool_result", "id": id, "result": {}});
+    frame["result"]["content"] = Value::Array(content);
     if output.is_error {
         frame["isError"] = Value::Bool(true);
     }
     frame
 }
 
-struct Inner {
+pub struct RpcClient {
     rpc: StdioRpc,
     ready: Ready,
     audio: broadcast::Sender<AudioEvent>,
     resume_hold: Option<Arc<AtomicBool>>,
-    launcher: crate::platform::Launcher,
-}
-
-#[derive(Clone)]
-pub struct WeakRpcClient(Weak<Inner>);
-
-impl WeakRpcClient {
-    pub fn upgrade(&self) -> Option<RpcClient> {
-        self.0.upgrade().map(|inner| RpcClient { inner })
-    }
-}
-
-#[derive(Clone)]
-pub struct RpcClient {
-    inner: Arc<Inner>,
+    launcher: Option<Launcher>,
 }
 
 pub struct StartFailure {
@@ -680,11 +692,11 @@ pub struct StartFailure {
 }
 
 impl RpcClient {
-    pub async fn spawn(opts: SpawnOptions) -> Result<(RpcClient, Events)> {
+    pub async fn spawn(opts: SpawnOptions) -> Result<(Arc<Self>, Events)> {
         Self::start(opts).await.map_err(|failure| failure.error)
     }
 
-    pub async fn start(opts: SpawnOptions) -> Result<(RpcClient, Events), StartFailure> {
+    pub async fn start(opts: SpawnOptions) -> Result<(Arc<Self>, Events), StartFailure> {
         let fail = |stage, error| StartFailure { stage, error };
         let (events, rx) = mpsc::channel(EVENT_CAPACITY);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -693,25 +705,20 @@ impl RpcClient {
         let resume_hold = (!opts.host_tools.is_empty() && opts.args.iter().any(|arg| arg == "--resume"))
             .then(|| Arc::new(AtomicBool::new(true)));
         let keep_stderr = resume_stderr(&events);
+        let owner = if opts.ctx.session_id.is_empty() { Owner::Job("OMP RPC".into()) } else { Owner::Session(opts.ctx.session_id.clone()) };
         let inbound = OmpInbound {
-            audio: audio.clone(), events, ready: Mutex::new(Some(ready_tx)), tools: opts.host_tools, ctx: opts.ctx.clone(),
+            audio: audio.clone(), events, ready: Mutex::new(Some(ready_tx)), tools: opts.host_tools, ctx: opts.ctx,
             resume_hold: resume_hold.clone(),
             launcher_exited: Mutex::new(launcher_exited),
         };
-        let owner = if opts.ctx.session_id.is_empty() { Owner::Job("OMP RPC".into()) } else { Owner::Session(opts.ctx.session_id.clone()) };
         let command = track_tokio(command, owner).map_err(|error| fail("spawn", RpcError::Io(error)))?;
         let (rpc, _) = StdioRpc::spawn_filtered(command, OmpFrames::default(), |_| Arc::new(inbound), keep_stderr)
             .map_err(|error| fail("spawn", error))?;
-        let ready = match tokio::time::timeout(opts.ready_timeout, async {
-            tokio::select! {
-                biased;
-                Ok(ready) = ready_rx => Ok(ready),
-                error = rpc.closed() => Err(error),
-            }
-        }).await {
-            Ok(Ok(ready)) => ready,
-            Ok(Err(error)) => return Err(fail("ready", error)),
-            Err(_) => {
+        let ready = tokio::select! {
+            biased;
+            Ok(ready) = ready_rx => ready,
+            error = rpc.closed() => return Err(fail("ready", error)),
+            () = tokio::time::sleep(opts.ready_timeout) => {
                 rpc.kill();
                 return Err(fail("ready", RpcError::StartTimeout(opts.ready_timeout)));
             }
@@ -721,81 +728,82 @@ impl RpcClient {
             rpc.kill();
             return Err(fail("negotiate", RpcError::Version { offered, min: MIN_PROTOCOL, max: MAX_PROTOCOL }));
         };
-        let launcher = private.connect().await;
-        let client = RpcClient { inner: Arc::new(Inner {
-            rpc, ready, audio, resume_hold,
-            launcher,
-        }) };
+        let launcher = private.await;
+        let client = Arc::new(Self { rpc, ready, audio, resume_hold, launcher });
         if chosen >= 2 && opts.negotiate {
-            let request = client.request::<Value>(Command::NegotiateProtocol { protocol_version: chosen });
-            match tokio::time::timeout(STARTUP_TIMEOUT, request).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => return Err(fail("negotiate", error)),
-                Err(_) => return Err(fail("negotiate", RpcError::StartTimeout(STARTUP_TIMEOUT))),
-            }
+            let request = client.request_value(Command::NegotiateProtocol { protocol_version: chosen });
+            tokio::time::timeout(STARTUP_TIMEOUT, request).await
+                .unwrap_or(Err(RpcError::StartTimeout(STARTUP_TIMEOUT)))
+                .map_err(|error| fail("negotiate", error))?;
         }
         Ok((client, rx))
     }
 
     pub fn audio_events(&self) -> broadcast::Receiver<AudioEvent> {
-        self.inner.audio.subscribe()
+        self.audio.subscribe()
     }
 
     pub fn ready(&self) -> &Ready {
-        &self.inner.ready
+        &self.ready
     }
 
     pub(super) fn native_worker_access(&self) -> &'static [AccessLevel] {
-        if !self.has_exited() && self.inner.launcher.is_open() {
+        if !self.has_exited() && self.launcher.as_ref().is_some_and(Launcher::is_open) {
             return &[AccessLevel::ReadOnly];
         }
         &[]
     }
 
+    fn launcher(&self) -> omgui_util_api::error::Result<&Launcher> {
+        self.launcher.as_ref().filter(|launcher| launcher.is_open()).ok_or_else(|| unsupported(super::HARNESS, "native jam workers"))
+    }
+
     pub(super) async fn start_native_worker(&self, config: NativeWorkerConfig, tools: Vec<ToolSpec>) -> omgui_util_api::error::Result<NativeWorkerStatus> {
-        if self.native_worker_access().contains(&config.access) {
-            return self.inner.launcher.start(config, tools).await;
+        if !self.native_worker_access().contains(&config.access) {
+            return Err(unsupported(super::HARNESS, "native jam workers at this access level"));
         }
-        Err(unsupported(super::HARNESS, "native jam workers at this access level"))
+        let NativeWorkerConfig { attempt_id, prompt, model, effort, .. } = config;
+        let start = StartWorker { prompt, model, effort, access: "read-only", tools };
+        self.launcher()?.request(WorkerRequest { command: "start_jam_worker", attempt_id, start: Some(start) }).await
     }
 
     pub(super) async fn native_worker_status(&self, attempt_id: &str) -> omgui_util_api::error::Result<NativeWorkerStatus> {
-        self.inner.launcher.status(attempt_id).await
+        self.launcher()?.request(WorkerRequest { command: "get_jam_worker", attempt_id: attempt_id.into(), start: None }).await
     }
 
     pub(super) async fn cancel_native_worker(&self, attempt_id: &str) -> omgui_util_api::error::Result<NativeWorkerStatus> {
-        self.inner.launcher.cancel(attempt_id).await
+        self.launcher()?.request(WorkerRequest { command: "cancel_jam_worker", attempt_id: attempt_id.into(), start: None }).await
     }
 
     pub fn has_exited(&self) -> bool {
-        self.inner.rpc.has_exited()
+        self.rpc.has_exited()
     }
 
-    pub(super) fn disconnect_reason(&self) -> Option<String> { self.inner.rpc.disconnect_reason() }
+    pub(super) fn disconnect_reason(&self) -> Option<String> { self.rpc.disconnect_reason() }
 
     pub fn reserve_id(&self) -> String {
-        format!("c{}", self.inner.rpc.next_id())
+        format!("c{}", self.rpc.next_id())
     }
 
     pub(super) fn reserve_prompt_id(&self) -> String {
-        format!("{PROMPT_ID_PREFIX}{}", self.inner.rpc.next_id())
+        format!("{PROMPT_ID_PREFIX}{}", self.rpc.next_id())
     }
 
-    fn begin_work(&self) {
-        if let Some(hold) = &self.inner.resume_hold { hold.store(false, Ordering::Release); }
-    }
-
-    fn allow_turn(&self, command: &Command) {
-        if matches!(command, Command::Prompt { .. } | Command::Steer { .. } | Command::LiveStart { .. }
-            | Command::LiveConnect { .. } | Command::Goal { op: GoalOp::Create { .. } | GoalOp::Resume }) {
-            self.begin_work();
+    fn frame(&self, command: Command) -> Result<Value> {
+        let frame = serde_json::to_value(&command)?;
+        if let Some(hold) = &self.resume_hold
+            && matches!(command, Command::Prompt { .. } | Command::Steer { .. } | Command::LiveStart { .. }
+                | Command::LiveConnect { .. } | Command::Goal { op: GoalOp::Create { .. } | GoalOp::Resume })
+        {
+            hold.store(false, Ordering::Release);
         }
+        Ok(frame)
     }
 
     pub(super) fn send_prompt_as(&self, id: &str, message: String, images: Vec<ImageContent>, streaming_behavior: Option<&'static str>) -> Result<()> {
-        let frame = serde_json::to_value(Command::Prompt { message, images, streaming_behavior })?;
-        self.begin_work();
-        self.inner.rpc.send(&rpc::v1_command(&json!(id), "prompt", frame))
+        let mut frame = self.frame(Command::Prompt { message, images, streaming_behavior })?;
+        frame["id"] = id.into();
+        self.rpc.send(&frame)
     }
 
     pub async fn request_as<T: DeserializeOwned>(&self, id: String, command: Command) -> Result<T> {
@@ -803,10 +811,13 @@ impl RpcClient {
     }
 
     pub(super) fn begin_request_as(&self, id: String, command: Command) -> Result<impl Future<Output = Result<Value>> + use<>> {
-        let frame = serde_json::to_value(&command)?;
+        let frame = self.frame(command)?;
         let method = frame["type"].as_str().unwrap_or_default().to_owned();
-        self.allow_turn(&command);
-        self.inner.rpc.begin_request_as(Value::String(id), &method, frame)
+        self.rpc.begin_request_as(Value::String(id), &method, frame)
+    }
+
+    pub(super) async fn request_value(&self, command: Command) -> Result<Value> {
+        self.begin_request_as(self.reserve_id(), command)?.await
     }
 
     pub async fn request<T: DeserializeOwned>(&self, command: Command) -> Result<T> {
@@ -814,9 +825,7 @@ impl RpcClient {
     }
 
     pub fn send(&self, command: Command) -> Result<()> {
-        let frame = serde_json::to_value(&command)?;
-        self.allow_turn(&command);
-        self.inner.rpc.send(&frame)
+        self.rpc.send(&self.frame(command)?)
     }
 
     pub fn respond_ui(&self, response: &UiResponse) -> Result<()> {
@@ -827,23 +836,20 @@ impl RpcClient {
             UiResponse::Answers { id, answers } => (id, "answers", json!(answers)),
             UiResponse::Data { id, data } => (id, "data", json!(data)),
         };
-        let mut frame = json!({"type": "extension_ui_response", "id": id, key: value});
+        let mut frame = json!({"type": "extension_ui_response", "id": id});
+        frame[key] = value;
         if matches!(response, UiResponse::TimedOut { .. }) { frame["timedOut"] = json!(true); }
-        self.inner.rpc.send(&frame)
-    }
-
-    pub fn downgrade(&self) -> WeakRpcClient {
-        WeakRpcClient(Arc::downgrade(&self.inner))
+        self.rpc.send(&frame)
     }
 
     pub fn kill(&self) {
-        self.inner.launcher.close();
-        self.inner.rpc.kill();
+        if let Some(launcher) = &self.launcher { launcher.close(); }
+        self.rpc.kill();
     }
 
     pub async fn shutdown(&self, grace: Duration) -> Option<ExitStatus> {
-        self.inner.launcher.close();
-        self.inner.rpc.shutdown(grace).await
+        if let Some(launcher) = &self.launcher { launcher.close(); }
+        self.rpc.shutdown(grace).await
     }
 }
 
@@ -871,19 +877,18 @@ impl Default for OmpFrames {
 }
 
 impl Chunks {
-    fn push(&mut self, msg: &Value) -> Result<Option<Vec<u8>>, String> {
+    fn push(&mut self, msg: Value) -> Result<Option<Value>, String> {
         let open = self.open.take();
         let mut chunk = Chunk::deserialize(msg).map_err(|e| e.to_string())?;
-        let fits = match &open {
-            None => chunk.index == 0 && chunk.count > 0,
-            Some((last, _)) => last.chunk_id == chunk.chunk_id && last.index + 1 == chunk.index && last.count == chunk.count && last.byte_length == chunk.byte_length,
-        };
-        if !fits {
-            return Err(format!("chunk {} of `{}` arrived out of order", chunk.index, chunk.chunk_id));
-        }
         let mut bytes = match open {
-            Some((_, bytes)) => bytes,
-            None => Vec::with_capacity(usize::try_from(chunk.byte_length).ok().filter(|_| chunk.byte_length <= self.max_bytes).ok_or_else(|| format!("chunk sequence declares {} bytes, over the limit", chunk.byte_length))?),
+            Some((last, bytes)) if last.chunk_id == chunk.chunk_id && last.index + 1 == chunk.index
+                && last.count == chunk.count && last.byte_length == chunk.byte_length => bytes,
+            None if chunk.index == 0 && chunk.count > 0 => {
+                let capacity = usize::try_from(chunk.byte_length).ok().filter(|_| chunk.byte_length <= self.max_bytes)
+                    .ok_or_else(|| format!("chunk sequence declares {} bytes, over the limit", chunk.byte_length))?;
+                Vec::with_capacity(capacity)
+            }
+            _ => return Err(format!("chunk {} of `{}` arrived out of order", chunk.index, chunk.chunk_id)),
         };
         STANDARD.decode_vec(std::mem::take(&mut chunk.data).as_bytes(), &mut bytes).map_err(|_| "chunk data isn't valid base64".to_owned())?;
         let (got, last) = (bytes.len() as u64, chunk.index + 1 == chunk.count);
@@ -891,7 +896,7 @@ impl Chunks {
             return Err(format!("chunk sequence `{}` decoded to {got} bytes, declared {}", chunk.chunk_id, chunk.byte_length));
         }
         if last {
-            return Ok(Some(bytes));
+            return serde_json::from_slice(&bytes).map(Some).map_err(|e| e.to_string());
         }
         self.open = Some((chunk, bytes));
         Ok(None)
@@ -899,53 +904,38 @@ impl Chunks {
 }
 
 impl Framing for OmpFrames {
-    fn request(&self, id: &Value, method: &str, params: Value) -> Value {
-        rpc::v1_command(id, method, params)
-    }
-
     fn response(&self, id: Value, method: &str, result: Result<Value>) -> Value {
         result.unwrap_or_else(|err| match method {
             "host_uri_request" => json!({"type": "host_uri_result", "id": id, "isError": true, "error": err.to_string()}),
-            _ => json!({"type": "host_tool_result", "id": id, "isError": true, "result": {"content": [{"type": "text", "text": err.to_string()}]}}),
+            _ => host_tool_result(&id, ToolOutput::error(err.to_string())),
         })
     }
 
-    fn classify(&self, msg: Value, is_pending: &dyn Fn(&str) -> bool) -> Option<rpc::Incoming> {
-        let kind = msg["type"].as_str().unwrap_or_default().to_owned();
-        if kind == "rpc_chunk" {
-            let pushed = self.0.locked().push(&msg).and_then(|bytes| bytes.map(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string())).transpose());
-            return match pushed {
-                Ok(Some(frame)) if frame["type"] != "rpc_chunk" => self.classify(frame, is_pending),
-                Ok(Some(_)) => {
-                    tracing::warn!("a reassembled frame was itself a chunk");
-                    None
-                }
-                Ok(None) => None,
-                Err(err) => {
-                    tracing::warn!(%err, "dropped an invalid chunk sequence");
-                    None
-                }
-            };
-        }
-        if let Some((chunk, _)) = self.0.locked().open.take() {
+    fn classify(&self, mut msg: Value, is_pending: &dyn Fn(&str) -> bool) -> Option<rpc::Incoming> {
+        let mut chunks = self.0.locked();
+        if msg["type"] == "rpc_chunk" {
+            msg = chunks.push(msg).inspect_err(|err| tracing::warn!(%err, "dropped an invalid chunk sequence")).ok()??;
+            if msg["type"] == "rpc_chunk" {
+                tracing::warn!("a reassembled frame was itself a chunk");
+                return None;
+            }
+        } else if let Some((chunk, _)) = chunks.open.take() {
             tracing::warn!(chunk_id = %chunk.chunk_id, "dropped a chunk sequence another frame interrupted");
         }
-        Some(match kind.as_str() {
-            "ready" => {
-                if let Some(limit) = msg["maxReassembledFrameBytes"].as_u64() {
-                    self.0.locked().max_bytes = limit;
-                }
-                rpc::Incoming::Notification { method: kind, params: msg }
-            }
-            "response" => match msg["id"].as_str() {
-                Some(id) if !id.starts_with(PROMPT_ID_PREFIX) || is_pending(id) => {
-                    rpc::Incoming::Response { id: id.to_owned(), result: rpc::v1_result(&msg) }
-                }
-                _ => rpc::Incoming::Notification { method: kind, params: msg },
-            },
-            "host_tool_call" | "host_uri_request" => rpc::Incoming::Request { id: msg["id"].clone(), method: kind, params: msg },
+        let kind = msg["type"].as_str().unwrap_or_default();
+        if kind == "ready" && let Some(limit) = msg["maxReassembledFrameBytes"].as_u64() {
+            chunks.max_bytes = limit;
+        }
+        drop(chunks);
+        if kind == "response" && let Some(id) = msg["id"].as_str()
+            && (!id.starts_with(PROMPT_ID_PREFIX) || is_pending(id))
+        {
+            return Some(rpc::v1_response(msg));
+        }
+        Some(match kind {
+            "host_tool_call" | "host_uri_request" => rpc::Incoming::Request { id: msg["id"].clone(), method: kind.to_owned(), params: msg },
             "host_tool_cancel" | "host_uri_cancel" => rpc::Incoming::Cancel { id: msg["targetId"].clone() },
-            _ => rpc::Incoming::Notification { method: kind, params: msg },
+            _ => rpc::Incoming::Notification { method: kind.to_owned(), params: msg },
         })
     }
 }

@@ -23,4 +23,5 @@ omgui-util-api.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 omgui-backend = { workspace = true, features = ["testing"] }

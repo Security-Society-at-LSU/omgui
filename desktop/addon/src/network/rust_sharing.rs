@@ -1,5 +1,5 @@
 use crate::runtime::Lease;
-use omgui_napi::{blocking, operation_error};
+use omgui_napi::{blocking, Operation};
 use napi::Result;
 use napi_derive::napi;
 use std::path::Path;
@@ -9,24 +9,20 @@ pub(crate) async fn process_manager_rust_status(data_dir: String) -> Result<Stri
     let lease = Lease::acquire(data_dir).await?;
     blocking(move || {
         let status = lease.application().map_or_else(|| omgui_app::Application::saved_rust_sharing_status(lease.data_dir()), |peers| peers.rust_sharing_status());
-        serde_json::to_string(&status).map_err(|error| operation_error("Read Rust sharing status", error))
+        serde_json::to_string(&status).operation("Read Rust sharing status")
     }).await
 }
 
 #[napi]
 pub(crate) async fn process_manager_rust_trust(data_dir: String, workspace: String, executable: String, sha256: String) -> Result<()> {
-    let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load_application().await?.clone();
-    blocking(move || app.trust_rust_analyzer(Path::new(&workspace), Path::new(&executable), &sha256)
-        .map_err(|error| operation_error("Trust Rust workspace", error.message))).await
+    Lease::acquire(data_dir).await?.run_loaded(move |app| app.trust_rust_analyzer(Path::new(&workspace), Path::new(&executable), &sha256)
+        .operation("Trust Rust workspace")).await
 }
 
 #[napi]
 pub(crate) async fn process_manager_rust_revoke(data_dir: String, workspace: String) -> Result<()> {
-    let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load_application().await?.clone();
-    blocking(move || app.revoke_rust_analyzer(Path::new(&workspace))
-        .map_err(|error| operation_error("Revoke Rust workspace", error.message))).await
+    Lease::acquire(data_dir).await?.run_loaded(move |app| app.revoke_rust_analyzer(Path::new(&workspace))
+        .operation("Revoke Rust workspace")).await
 }
 
 #[cfg(test)]
@@ -35,7 +31,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_trust_review_and_revocation_round_trip_without_an_open_session() {
-        use crate::runtime::test_host::{install_local, response, with_workspace};
+        use crate::runtime::test_host::{local_app, response, with_workspace};
         use sha2::{Digest, Sha256};
         with_workspace(async |dir| {
             let status = async || response(process_manager_rust_status(dir.into()).await);
@@ -52,7 +48,7 @@ mod tests {
             }
             let digest = Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect();
             let initial = status().await;
-            install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+            local_app(dir).await;
             let result = process_manager_rust_trust(dir.into(), workspace.into(), exe.display().to_string(), digest).await;
             if std::env::var_os("OMGUI_BROKER_RUST_ANALYZER").is_some() {
                 assert!(result.is_err());

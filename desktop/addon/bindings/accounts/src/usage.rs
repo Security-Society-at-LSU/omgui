@@ -8,52 +8,9 @@ use napi_derive::napi;
 use omgui_harness_api::quota::{LiveUsageError, QuotaLimit};
 use omgui_models::usage as quota;
 use crate::Executables;
-use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 
 use omgui_napi::{Lease, blocking};
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct UsageReport {
-    generated_at: Option<i64>,
-    show_summary: bool,
-    providers: Vec<Provider>,
-    report_error: Option<String>,
-}
-
-#[derive(Serialize)]
-struct Provider {
-    id: String,
-    name: String,
-    accounts: Vec<Account>,
-    capacity: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Account {
-    label: String,
-    status: &'static str,
-    limits: Vec<Limit>,
-    saved_resets: u64,
-    usable_resets: u64,
-    reset_target: Option<String>,
-    reset_unavailable: Option<&'static str>,
-    reset_expires_at: Option<i64>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Limit {
-    label: String,
-    window: String,
-    fraction: Option<f32>,
-    resets_at: Option<i64>,
-    reported_at: Option<i64>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    stale: bool,
-}
 
 fn program(config: &Executables) -> PathBuf {
     config.get("omp").cloned().unwrap_or_else(|| PathBuf::from("omp"))
@@ -134,108 +91,40 @@ async fn antigravity_quota(data_dir: PathBuf, program: PathBuf) -> Option<AgySna
 
 const ANTIGRAVITY_PROVIDERS: &[&str] = &["google-antigravity", "antigravity", "native:antigravity"];
 
-fn merge_limits(existing: &mut Vec<quota::Limit>, incoming: Vec<quota::Limit>) {
-    for limit in incoming {
-        if let Some(slot) = existing.iter_mut().find(|item| item.window == limit.window && item.label == limit.label) {
-            if !limit.stale || slot.fraction.is_none() {
-                *slot = limit;
-            }
-        } else {
-            existing.push(limit);
-        }
+fn merge_antigravity(usage: &mut quota::Usage, snapshot: Option<&AgySnapshot>) {
+    let Some(agy) = snapshot.filter(|sample| !sample.limits.is_empty()) else { return };
+    if !agy.stale && usage.report_error.is_none() && usage.generated_at <= 0 {
+        usage.generated_at = agy.reported_at;
     }
-}
-
-fn merge_antigravity(usage: &mut quota::Usage, agy: Option<&AgySnapshot>) {
-    let Some(AgySnapshot { limits, reported_at, stale }) = agy.filter(|agy| !agy.limits.is_empty()) else {
-        return;
-    };
-    let (reported_at, stale) = (*reported_at, *stale);
-    let limits: Vec<quota::Limit> = limits.iter().map(|limit| quota::Limit {
+    let limits = agy.limits.iter().map(|limit| quota::Limit {
         label: limit.label.clone(),
         window: limit.window.to_owned(),
         fraction: Some(limit.fraction),
         resets_at: limit.resets_at,
-        reported_at: Some(reported_at),
-        stale,
-    }).collect();
-    if !stale && usage.report_error.is_none() && usage.generated_at <= 0 {
-        usage.generated_at = reported_at;
-    }
-    let provider_index = ANTIGRAVITY_PROVIDERS.iter()
+        reported_at: Some(agy.reported_at),
+        stale: agy.stale,
+    });
+    let existing = ANTIGRAVITY_PROVIDERS.iter()
         .find_map(|id| usage.providers.iter().position(|provider| provider.id == *id));
-    let Some(provider_index) = provider_index else {
-        let name = "Antigravity".to_owned();
-        usage.providers.push(quota::Provider {
-            id: "antigravity".to_owned(),
-            name,
-            accounts: vec![quota::Account::new(quota::AccountSource::SignedIn, limits)],
-            capacity: None,
-        });
-        return;
-    };
-    let accounts = &mut usage.providers[provider_index].accounts;
-    if accounts.len() == 1 {
-        merge_limits(&mut accounts[0].limits, limits);
+    if let Some(index) = existing && let [single] = usage.providers[index].accounts.as_mut_slice() {
+        for limit in limits {
+            match single.limits.iter_mut().find(|item| item.window == limit.window && item.label == limit.label) {
+                Some(slot) if !agy.stale || slot.fraction.is_none() => *slot = limit,
+                Some(_) => {}
+                None => single.limits.push(limit),
+            }
+        }
     } else {
-        accounts.push(quota::Account::new(quota::AccountSource::SignedIn, limits));
+        let account = quota::Account::new(quota::AccountSource::SignedIn, limits.collect());
+        match existing {
+            Some(index) => usage.providers[index].accounts.push(account),
+            None => usage.add("antigravity", None, account),
+        }
     }
 }
 
-const RESET_REPORT_TTL_MS: i64 = 300_000;
-
 fn export(usage: quota::Usage, show_summary: bool) -> Result<String> {
-    use quota::AccountSource::*;
-    let now = omgui_util_api::time::now_ms();
-    let report_failed = usage.report_error.is_some();
-    let providers = usage.providers.into_iter().map(|provider| Provider {
-        id: provider.id,
-        name: provider.name,
-        capacity: provider.capacity,
-        accounts: provider.accounts.into_iter().map(|account| {
-            let expires = account.reset_reported_at.and_then(|at| at.checked_add(RESET_REPORT_TTL_MS))
-                .filter(|&at| !report_failed && at > now && at <= now + RESET_REPORT_TTL_MS + 60_000);
-            let target = account.reset_target.filter(|t| quota::ResetTarget::parse(t.as_str()).is_some());
-            let reset_unavailable = if account.resets.1 == 0 {
-                None
-            } else if expires.is_none() {
-                Some("refresh-required")
-            } else if target.is_none() {
-                Some("invalid-credential")
-            } else {
-                None
-            };
-            let available = account.resets.1 > 0 && expires.is_some() && target.is_some();
-            Account {
-                label: account.label,
-                status: match account.source {
-                    Report => "report",
-                    SignedIn => "signed-in",
-                    UnlinkedReport => "unlinked-report",
-                    UnlinkedSignIn => "unlinked-sign-in",
-                },
-                saved_resets: account.resets.0,
-                usable_resets: account.resets.1,
-                reset_target: target.filter(|_| available).map(|target| target.as_str().to_owned()),
-                reset_unavailable,
-                reset_expires_at: expires.filter(|_| available),
-                limits: account.limits.into_iter().map(|limit| Limit {
-                    label: limit.label,
-                    window: limit.window,
-                    fraction: limit.fraction,
-                    resets_at: limit.resets_at,
-                    reported_at: limit.reported_at,
-                    stale: limit.stale,
-                }).collect(),
-            }
-        }).collect(),
-    }).collect();
-    serde_json::to_string(&UsageReport {
-        generated_at: Some(usage.generated_at).filter(|&at| at > 0),
-        show_summary,
-        providers,
-        report_error: usage.report_error,
-    }).map_err(|_| Error::from_reason("Could not encode the usage report."))
+    serde_json::to_string(&usage.report(show_summary)).map_err(|_| Error::from_reason("Could not encode the usage report."))
 }
 
 #[napi]
@@ -280,21 +169,20 @@ pub(crate) async fn usage_redeem_reset(data_dir: String, target: String) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use omgui_napi::test_host::{expect_invalid, expect_reason, response, with_workspace};
 
     #[tokio::test]
     async fn usage_requests_validate_before_consulting_the_configured_program() {
-        omgui_napi::test_host::with_workspace(async |dir| {
+        with_workspace(async |dir| {
             std::fs::write(Path::new(dir).join("config.toml"), "[").unwrap();
-            let invalid = usage_report(dir.into(), "cached".into()).await.unwrap_err();
-            assert_eq!(invalid.status, Status::InvalidArg);
-            let invalid = usage_redeem_reset(dir.into(), "example/0".into()).await.unwrap_err();
-            assert_eq!(invalid.status, Status::InvalidArg);
+            expect_invalid(usage_report(dir.into(), "cached".into()).await);
+            expect_invalid(usage_redeem_reset(dir.into(), "example/0".into()).await);
 
             let message = "Could not read the workspace configuration.";
             for mode in ["live", "history"] {
-                assert_eq!(usage_report(dir.into(), mode.into()).await.unwrap_err().reason, message);
+                expect_reason(usage_report(dir.into(), mode.into()).await, message);
             }
-            assert_eq!(usage_redeem_reset(dir.into(), "example/1".into()).await.unwrap_err().reason, message);
+            expect_reason(usage_redeem_reset(dir.into(), "example/1".into()).await, message);
         }).await;
     }
 
@@ -313,15 +201,19 @@ mod tests {
         AgySnapshot { limits: agy_limits().into(), reported_at: REPORTED_AT, stale: false }
     }
 
+    fn merged(cache: &AgyQuota) -> quota::Usage {
+        let mut usage = quota::Usage::default();
+        merge_antigravity(&mut usage, cache.snapshot.as_ref());
+        usage
+    }
+
     #[tokio::test]
     async fn agy_timeout_keeps_last_sample_and_its_original_age_until_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let mut cache = AgyQuota { source: (dir.path().into(), "agy".into()), ..AgyQuota::default() };
         cache.record(Ok(agy_limits()), REPORTED_AT).await;
         cache.record(Err(LiveUsageError::Timeout), REPORTED_AT + 30_000).await;
-        let mut usage = quota::Usage::default();
-        merge_antigravity(&mut usage, cache.snapshot.as_ref());
-        let report: serde_json::Value = serde_json::from_str(&export(usage, true).unwrap()).unwrap();
+        let report = response(export(merged(&cache), true));
         let limit = &report["providers"][0]["accounts"][0]["limits"][0];
         assert_eq!(report["providers"][0]["id"], "antigravity");
         assert_eq!(limit["window"], "5h");
@@ -329,11 +221,15 @@ mod tests {
         assert_eq!(limit["stale"], true);
 
         cache.record(Ok(agy_limits()), REPORTED_AT + 60_000).await;
-        let mut usage = quota::Usage::default();
-        merge_antigravity(&mut usage, cache.snapshot.as_ref());
+        let usage = merged(&cache);
         let limit = &usage.providers[0].accounts[0].limits[0];
         assert!(!limit.stale);
         assert_eq!(limit.reported_at, Some(REPORTED_AT + 60_000));
+        let report = response(export(usage, true));
+        let account = &report["providers"][0]["accounts"][0];
+        assert_eq!(account["status"], "signed-in");
+        assert!(account["limits"][0].get("stale").is_none());
+        assert_eq!(account["limits"][0]["resetsAt"], 1_800_000_000_000_i64);
     }
 
     #[tokio::test]
@@ -345,14 +241,28 @@ mod tests {
             cache.record(Err(LiveUsageError::Timeout), REPORTED_AT).await;
             cache.record(Err(LiveUsageError::Read(detail.into())), REPORTED_AT).await;
         }
-        let mut usage = quota::Usage::default();
-        merge_antigravity(&mut usage, cache.snapshot.as_ref());
-        assert!(usage.providers.is_empty());
+        assert!(merged(&cache).providers.is_empty());
 
         let log = std::fs::read_to_string(dir.path().join("logs/omgui.log")).unwrap();
         assert_eq!(log.lines().count(), 2);
         assert!(log.contains("Reading usage from agy timed out."));
         assert!(log.contains("Could not read usage from agy: invalid response"));
+    }
+
+    #[test]
+    fn reset_reports_never_expose_invalid_credential_ids_or_grant_stale_targets() {
+        let mut usage = quota::parse(r#"{"reports":[{"provider":"omp","metadata":{"credentialId":"private"},
+            "resetCredits":{"redeemableCount":1}}]}"#).unwrap();
+        let now = omgui_util_api::time::now_ms();
+        for (at, reason) in [(None, "refresh-required"), (Some(now - 300_000), "refresh-required"), (Some(now), "invalid-credential")] {
+            usage.providers[0].accounts[0].reset_reported_at = at;
+            let json = export(usage.clone(), true).unwrap();
+            assert!(!json.contains("private"));
+            let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let account = &report["providers"][0]["accounts"][0];
+            assert_eq!(account["resetUnavailable"], reason);
+            assert!(account["resetTarget"].is_null() && account["resetExpiresAt"].is_null());
+        }
     }
 
     #[test]
@@ -400,24 +310,22 @@ mod tests {
 
     #[test]
     fn merge_updates_single_existing_antigravity_account_or_adds_when_ambiguous() {
-        let mut single = quota::parse(r#"{"accountsWithoutUsage":[{"provider":"google-antigravity","email":"alice@example.org"}]}"#).unwrap();
-        merge_antigravity(&mut single, Some(&agy_sample()));
-        assert_eq!(single.providers.len(), 1);
-        assert_eq!(single.providers[0].accounts.len(), 1);
-        assert_eq!(single.providers[0].accounts[0].label, "a•••@e•••.org");
-        assert_eq!(single.providers[0].accounts[0].limits.len(), 1);
-        assert_eq!(single.providers[0].accounts[0].limits[0].fraction, Some(0.4));
-
-        let mut multi = quota::parse(r#"{"accountsWithoutUsage":[
+        let single = r#"{"accountsWithoutUsage":[{"provider":"google-antigravity","email":"alice@example.org"}]}"#;
+        let multi = r#"{"accountsWithoutUsage":[
             {"provider":"google-antigravity","email":"alice@example.org"},
             {"provider":"google-antigravity","email":"bob@example.org"}
-        ]}"#).unwrap();
-        merge_antigravity(&mut multi, Some(&agy_sample()));
-        assert_eq!(multi.providers.len(), 1);
-        assert_eq!(multi.providers[0].accounts.len(), 3);
-        assert!(multi.providers[0].accounts[0].limits.is_empty());
-        assert!(multi.providers[0].accounts[1].limits.is_empty());
-        assert_eq!(multi.providers[0].accounts[2].label, "Email unavailable");
-        assert_eq!(multi.providers[0].accounts[2].limits.len(), 1);
+        ]}"#;
+        for (report, count, label) in [(single, 1, "a•••@e•••.org"), (multi, 3, "Email unavailable")] {
+            let mut usage = quota::parse(report).unwrap();
+            merge_antigravity(&mut usage, Some(&agy_sample()));
+            assert_eq!(usage.providers.len(), 1);
+            let actual = &usage.providers[0].accounts;
+            assert_eq!(actual.len(), count);
+            let (updated, untouched) = actual.split_last().unwrap();
+            assert!(untouched.iter().all(|account| account.limits.is_empty()));
+            assert_eq!(updated.label, label);
+            assert_eq!(updated.limits.len(), 1);
+            assert_eq!(updated.limits[0].fraction, Some(0.4));
+        }
     }
 }

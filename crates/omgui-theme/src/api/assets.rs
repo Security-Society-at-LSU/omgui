@@ -84,28 +84,26 @@ fn ground_assets(set: &TokenSet, spec: &crate::GroundSpec, wire: &mut WireTokens
         pattern: spec.pattern.as_ref().map(|p| set.paint(p.color)), tint: spec.tint.map(|t| set.paint(t)),
         text: set.color(ColorRole::Text), min: spec.min_contrast,
     });
-    match verdict {
-        ground::Verdict::Fine(_) => {}
+    let (key, value) = match verdict {
+        ground::Verdict::Fine(_) => return,
         ground::Verdict::Tinted { tint, before, after } => {
-            wire.values.insert("window.ground.tint".into(), hex_string(tint));
-            wire.sources.insert("window.ground.tint".into(), "Automatic contrast".into());
             notices.push(format!("Ground tint adjusted for text contrast ({before:.2}:1 to {after:.2}:1)"));
+            ("window.ground.tint", hex_string(tint))
         }
         ground::Verdict::Plain { before } => {
-            wire.values.insert("window.plain".into(), "true".into());
-            wire.sources.insert("window.plain".into(), "Automatic contrast".into());
             assets.items.clear();
             assets.bytes = 0;
             notices.push(format!("Plain background used: ground contrast is {before:.2}:1 and cannot reach {:.2}:1", spec.min_contrast));
+            ("window.plain", "true".into())
         }
-    }
+    };
+    wire.values.insert(key.into(), value);
+    wire.sources.insert(key.into(), "Automatic contrast".into());
 }
 
 fn icons(dir: &Path, stroke: Option<f32>, assets: &mut Assets, notices: &mut Vec<String>) {
-    let paths = match asset_paths(dir, &["svg"]) {
-        Ok(paths) => paths,
-        Err(e) => { notices.push(format!("Can't scan the custom icon folder: {e}")); return; }
-    };
+    let Ok(paths) = asset_paths(dir, &["svg"])
+        .inspect_err(|e| notices.push(format!("Can't scan the custom icon folder: {e}"))) else { return };
     let lookup: BTreeMap<_, _> = paths.iter().filter_map(|path| Some((path.file_stem()?.to_str()?, path))).collect();
     let unknown: Vec<_> = lookup.keys().filter(|name| !ICONS.iter().any(|(known, _)| *known == **name)).copied().collect();
     if !unknown.is_empty() { notices.push(format!("Unknown custom icons ignored: {}", unknown.join(", "))); }
@@ -113,11 +111,9 @@ fn icons(dir: &Path, stroke: Option<f32>, assets: &mut Assets, notices: &mut Vec
     for &(name, fallback) in ICONS {
         let Some(path) = lookup.get(name).or_else(|| fallback.and_then(|name| lookup.get(name))) else { continue };
         let png = rendered.entry(*path).or_insert_with(|| {
-            let result = read_local(path, MAX_ICON_BYTES).map_err(|e| e.to_string()).and_then(|bytes| rasterize_icon(&bytes, stroke));
-            match result {
-                Ok(bytes) => Some(bytes),
-                Err(e) => { notices.push(format!("Can't use custom icon `{name}`: {e}")); None }
-            }
+            read_local(path, MAX_ICON_BYTES).map_err(|e| e.to_string())
+                .and_then(|bytes| rasterize_icon(&bytes, stroke))
+                .inspect_err(|e| notices.push(format!("Can't use custom icon `{name}`: {e}"))).ok()
         });
         if let Some(png) = png && !assets.image("icon", name.into(), "image/png", png) {
             notices.push("Custom icons exceed the theme asset limit".into());
@@ -160,50 +156,42 @@ static SYSTEM_FAMILIES: LazyLock<HashSet<String>> = LazyLock::new(|| {
 });
 
 fn fonts(set: &TokenSet, profile_fonts: Option<&Path>, wire: &mut WireTokens, assets: &mut Assets, notices: &mut Vec<String>) {
-    let profile = match profile_fonts.map(|p| asset_paths(p, &["ttf", "otf", "ttc"])).transpose() {
-        Ok(paths) => paths.unwrap_or_default(),
-        Err(e) => { notices.push(format!("Can't scan active profile fonts: {e}")); Vec::new() }
-    };
+    let profile = profile_fonts.and_then(|path| asset_paths(path, crate::user::FONT_EXTENSIONS)
+        .inspect_err(|e| notices.push(format!("Can't scan active profile fonts: {e}"))).ok()).unwrap_or_default();
     let wanted: HashSet<_> = TextRole::ALL.iter().filter_map(|&r| crate::font_name(set.font(r))).map(str::to_lowercase).collect();
     let mut loaded = HashSet::new();
     let mut font_bytes = 0u64;
     'files: for path in profile.iter().chain(&set.fonts) {
         let file = path.file_name().unwrap_or_default().to_string_lossy();
-        let bytes = match read_local(path, MAX_FONT_BYTES) {
-            Ok(bytes) => bytes,
-            Err(e) => { notices.push(format!("Can't use font `{file}`: {e}")); continue; }
-        };
+        let failure = |e: &dyn std::fmt::Display| format!("Can't use font `{file}`: {e}");
+        let Ok(bytes) = read_local(path, MAX_FONT_BYTES).inspect_err(|e| notices.push(failure(e))) else { continue };
         font_bytes += bytes.len() as u64;
         if font_bytes > 32 * 1024 * 1024 { notices.push("Bundled font files exceed 32 MiB".into()); break; }
         let count = ttf_parser::fonts_in_collection(&bytes).unwrap_or(1);
-        if !(1..=MAX_FACES).contains(&count) { notices.push(format!("Can't use font `{file}`: too many faces")); continue; }
+        if !(1..=MAX_FACES).contains(&count) { notices.push(failure(&"too many faces")); continue; }
         for i in 0..count {
-            let face = match Face::parse(&bytes, i) {
-                Ok(face) => face,
-                Err(e) => { notices.push(format!("Can't use font `{file}`: {e}")); continue; }
-            };
-            let Some(name) = family(&face, &wanted) else { notices.push(format!("Can't use font `{file}`: missing family name")); continue; };
+            let Ok(face) = Face::parse(&bytes, i).inspect_err(|e| notices.push(failure(e))) else { continue };
+            let Some(name) = family(&face, &wanted) else { notices.push(failure(&"missing family name")); continue; };
             let sfnt;
             let data = if bytes.starts_with(b"ttcf") {
-                let Some(data) = standalone_face(&bytes, i) else { notices.push(format!("Can't use font collection `{file}`")); continue; };
+                let Some(data) = standalone_face(face.raw_face(), i) else { notices.push(format!("Can't use font collection `{file}`")); continue; };
                 sfnt = data;
                 sfnt.as_slice()
             } else if bytes.starts_with(b"OTTO") || bytes.starts_with(b"\0\x01\0\0") || bytes.starts_with(b"true") {
                 bytes.as_slice()
-            } else { notices.push(format!("Can't use font `{file}`: unsupported font format")); continue; };
+            } else { notices.push(failure(&"unsupported font format")); continue; };
             let mime = if data.starts_with(b"OTTO") { "font/otf" } else { "font/ttf" };
             let Some(url) = assets.data_url(mime, data) else { notices.push("Fonts exceed the theme asset limit".into()); break 'files; };
             let variable = face.variation_axes().into_iter().find(|axis| axis.tag == Tag::from_bytes(b"wght"));
             let weight = variable.map_or_else(|| face.weight().to_number().to_string(), |axis| format!("{} {}", axis.min_value.clamp(1.0, 1000.0), axis.max_value.clamp(1.0, 1000.0)));
             let style = if face.is_oblique() { "oblique" } else if face.is_italic() { "italic" } else { "normal" };
-            let stretch = ["ultra-condensed", "extra-condensed", "condensed", "semi-condensed", "normal", "semi-expanded", "expanded", "extra-expanded", "ultra-expanded"]
-                [usize::from(face.width().to_number().clamp(1, 9) - 1)];
+            let stretch = crate::wire::css_stretch(face.width());
             loaded.insert(name.to_lowercase());
             assets.items.push(Asset { kind: "font", name, url, weight: Some(weight), style: Some(style), stretch: Some(stretch) });
         }
     }
     let mut missing = HashSet::new();
-    for (role, actual) in TextRole::ALL.iter().map(|&r| (r.as_str(), r)).chain([("ui", TextRole::Body)]) {
+    for (role, actual) in crate::wire::font_roles() {
         let Some(name) = crate::font_name(set.font(actual)) else { continue };
         if name.eq_ignore_ascii_case("Figtree") { continue; }
         let normalized = name.to_lowercase();
@@ -228,21 +216,16 @@ fn family(face: &Face<'_>, wanted: &HashSet<String>) -> Option<String> {
     first
 }
 
-fn standalone_face(bytes: &[u8], index: u32) -> Option<Vec<u8>> {
-    let read = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize);
-    let at = read(12 + index as usize * 4)?;
-    let header = bytes.get(at..at.checked_add(12)?)?;
-    let count = usize::from(u16::from_be_bytes(header[4..6].try_into().ok()?));
-    if count == 0 || count > 128 { return None; }
-    let directory = at + 12;
-    let directory_size = count * 16;
-    let mut out = bytes.get(at..directory.checked_add(directory_size)?)?.to_vec();
+fn standalone_face(face: &ttf_parser::RawFace<'_>, index: u32) -> Option<Vec<u8>> {
+    let count = usize::from(face.table_records.len());
+    if !(1..=128).contains(&count) { return None; }
+    let offsets = face.data.get(12..)?.as_chunks::<4>().0;
+    let at = u32::from_be_bytes(*offsets.get(index as usize)?) as usize;
+    let mut out = face.data.get(at..at.checked_add(12 + count * 16)?)?.to_vec();
     let mut head = None;
-    for i in 0..count {
-        let record = directory + i * 16;
-        let offset = read(record + 8)?;
-        let length = read(record + 12)?;
-        let table = bytes.get(offset..offset.checked_add(length)?)?;
+    for (i, record) in face.table_records.into_iter().enumerate() {
+        let (offset, length) = (record.offset as usize, record.length as usize);
+        let table = face.data.get(offset..offset.checked_add(length)?)?;
         let start = out.len();
         let end = start.checked_add(length)?.checked_add(3)? & !3;
         if end as u64 > MAX_FONT_BYTES { return None; }
@@ -250,7 +233,7 @@ fn standalone_face(bytes: &[u8], index: u32) -> Option<Vec<u8>> {
         out[new_offset..new_offset + 4].copy_from_slice(&(start as u32).to_be_bytes());
         out.extend_from_slice(table);
         out.resize(end, 0);
-        if bytes.get(record..record + 4)? == b"head" && table.len() >= 12 { head = Some(start + 8); }
+        if record.tag == Tag::from_bytes(b"head") && table.len() >= 12 { head = Some(start + 8); }
     }
     let head = head?;
     out[head..head + 4].fill(0);

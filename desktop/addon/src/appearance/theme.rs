@@ -3,7 +3,7 @@ use napi_derive::napi;
 use omgui_theme::api::{ThemeCommand, ThemeService, ThemeTarget};
 
 use crate::runtime::Lease;
-use omgui_napi::{blocking, config_edit, operation_error};
+use omgui_napi::{blocking, config_edit, Operation};
 
 const EDIT_BYTES: usize = 8192;
 
@@ -12,7 +12,7 @@ pub(crate) async fn theme_read(data_dir: String, dark: bool, revision: Option<St
     let lease = Lease::acquire(data_dir).await?;
     blocking(move || {
         let snapshot = ThemeService::new(lease.data_dir(), &omgui_settings::app::ThemePreferences).read(dark, revision.as_deref());
-        serde_json::to_string(&snapshot).map_err(|e| operation_error("Serialize theme", e))
+        serde_json::to_string(&snapshot).operation("Serialize theme")
     }).await
 }
 
@@ -22,11 +22,8 @@ pub(crate) async fn theme_edit(data_dir: String, json: String) -> Result<()> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Edit { target: ThemeTarget, command: ThemeCommand }
-    let Edit { target, command } = serde_json::from_str(&json).map_err(|e| operation_error("Read theme edit", e))?;
-    let lease = Lease::acquire(data_dir).await?;
-    let tiles = lease.lock_tiles().await;
-    blocking(move || {
-        let _tiles = tiles;
+    let Edit { target, command } = serde_json::from_str(&json).operation("Read theme edit")?;
+    Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
         let _edit = config_edit();
         ThemeService::new(lease.data_dir(), &omgui_settings::app::ThemePreferences).edit(&target, command)
             .map_err(|e| Error::from_reason(e.message))
@@ -36,7 +33,7 @@ pub(crate) async fn theme_edit(data_dir: String, json: String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omgui_napi::test_host::{response, with_workspace};
+    use crate::runtime::test_host::{expect_message, response, with_workspace};
 
     fn request(snapshot: &serde_json::Value, command: &str) -> String {
         format!(r#"{{"target":{},"command":{command}}}"#, snapshot["target"])
@@ -54,10 +51,9 @@ mod tests {
             assert_eq!(saved["active"], "test-paper");
             assert!(saved["choices"].as_array().unwrap().iter().any(|c| c["id"] == "test-paper" && c["name"] == "Paper"));
             let revision = saved["revision"].as_str().unwrap();
-            let error = theme_edit(dir.into(), request(&saved, r#"{"kind":"delete","id":"../test-paper"}"#)).await.unwrap_err();
-            assert!(error.reason.contains("Invalid user theme ID"));
-            let error = theme_edit(dir.into(), "é".repeat(EDIT_BYTES / 2 + 1)).await.unwrap_err();
-            assert!(error.reason.contains("too large"));
+            expect_message(theme_edit(dir.into(), request(&saved, r#"{"kind":"delete","id":"../test-paper"}"#)).await,
+                "Invalid user theme ID");
+            expect_message(theme_edit(dir.into(), "é".repeat(EDIT_BYTES / 2 + 1)).await, "too large");
             assert!(response(theme_read(dir.into(), false, Some(revision.into())).await).is_null());
 
             theme_edit(dir.into(), request(&saved, r#"{"kind":"delete","id":"test-paper"}"#)).await.unwrap();

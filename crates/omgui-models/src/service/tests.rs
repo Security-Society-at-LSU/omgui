@@ -9,9 +9,7 @@ impl OmpRpc<Extra> for InventoryRpc {
 
     fn get_login_providers(&self) -> AccountFuture<'_, Result<Vec<LoginProvider>>> {
         Box::pin(async move {
-            if self.discovery_fails {
-                return fail(Errc::Io, "synthetic discovery failure");
-            }
+            Errc::Io.reject_if(self.discovery_fails, "synthetic discovery failure")?;
             let provider = |id: &str, name: &str, authenticated| LoginProvider { id: id.into(), name: name.into(), available: false, authenticated };
             Ok(vec![provider("failing", "Failing", true), provider("anthropic", "Anthropic", true), provider("signed-out", "Signed out", false)])
         })
@@ -56,10 +54,6 @@ impl HarnessAccount<Login> for InventoryHarness {
     fn write_model(&self, _: &omgui_account_api::ModelSettings) -> Result<()> { unreachable!() }
 }
 
-impl OmpProviderAccount<Login> for InventoryHarness {
-    fn login_provider(&self, _: LoginProvider) -> Result<Box<Login>> { unreachable!() }
-}
-
 struct InventoryValidator;
 
 impl SettingsValidator<serde_json::Value> for InventoryValidator {
@@ -70,7 +64,7 @@ impl SettingsValidator<serde_json::Value> for InventoryValidator {
 fn test_inventory(discovery_fails: bool, harnesses: Vec<Arc<Account>>) -> Backend {
     Backend::new(Parts {
         rpc: Arc::new(InventoryRpc { discovery_fails }),
-        omp_account: Arc::new(InventoryHarness(OMP, OMP, SignInState::SignedOut)),
+        login_provider: Box::new(|_| unreachable!()),
         validator: Arc::new(InventoryValidator),
         files: FilesSource::Fixed(OmpFiles::new("")),
         harnesses,
@@ -141,8 +135,7 @@ fn roles_resolve_through_aliases_and_fallbacks_to_available_models() {
         ("modelRoles:\n  slow: absent/model,openai-codex/gpt-y\n", vec![("slow", gpt)]),
         ("modelRoles:\n  a: '@b'\n  b: '@a'\n", vec![]),
     ];
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.yml");
+    let (_dir, path) = omgui_fs::testing::temporary_path("config.yml");
     let names = HashMap::from([("anthropic".to_owned(), "Anthropic".to_owned())]);
     for (yaml, expected) in cases {
         std::fs::write(&path, yaml).unwrap();
@@ -157,8 +150,7 @@ fn roles_resolve_through_aliases_and_fallbacks_to_available_models() {
 fn catalog_wire_rows_preserve_names_and_prefer_qualified_matches_then_first_bare_id() {
     use serde_json::json;
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.yml");
+    let (_dir, path) = omgui_fs::testing::temporary_path("config.yml");
     std::fs::write(&path, "modelRoles:\n  bare: x\n  qualified: first/x\n").unwrap();
     let available: Vec<RpcModel> = serde_json::from_value(json!([
         {"provider": "nested", "id": "first/x"},

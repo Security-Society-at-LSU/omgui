@@ -8,7 +8,7 @@ use toml::Table;
 
 impl McpStore for ConfigStore {
     fn load_servers(&self) -> Result<BTreeMap<String, McpServer>> {
-        Ok(self.load()?.mcp_servers)
+        Ok(self.load_shared()?.mcp_servers.clone())
     }
 
     fn save_servers(&self, servers: BTreeMap<String, McpServer>) -> Result<()> {

@@ -15,7 +15,6 @@ pub static HARNESSES: omgui_harness_runtime::registry::Registry = omgui_harness_
 ]);
 
 mod api;
-mod capabilities;
 mod configuration;
 pub mod decision;
 pub mod delegation;
@@ -33,11 +32,10 @@ mod services;
 mod session_activity;
 mod turn_policy;
 use omgui_harness_api::workspace::AppEvent;
-pub use api::{Command, SessionRow, keeps_history};
+pub use api::{SessionRow, keeps_history};
 pub use policy::{ACCESS_DEFAULT, effective_access, plan_access_block};
 pub use omgui_session::decision::TIMEOUT_BY;
 pub use session::{CloseSession, OpenSession};
-pub use services::small_model_summarizers;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -49,6 +47,17 @@ use omgui_session::library::Library;
 use omgui_settings::app::ConfigStore;
 use omgui_util_api::LockExt;
 use tokio::sync::broadcast;
+
+fn delegated(dom: &omgui_core_api::Dom) -> bool {
+    dom.root().is_some_and(|root| root.attr(omgui_core_api::attr::DELEGATED_ACCESS).is_some())
+}
+
+fn read_journal<T>(library: &Library, id: &str, read: impl FnOnce(&omgui_core_api::Dom) -> T) -> omgui_util_api::error::Result<T> {
+    match library.live(id) {
+        Some(live) => Ok(live.writer.with_dom(read)),
+        None => Ok(read(library.load(id)?.as_ref())),
+    }
+}
 
 #[derive(Clone)]
 pub struct Application(pub(crate) Arc<Inner>);
@@ -135,8 +144,7 @@ impl Application {
     }
 
     pub fn adapter(&self, id: &str) -> Option<Arc<dyn Adapter>> {
-        self.0.adapters.read().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(id).map(|adapter| Arc::clone(&adapter.adapter))
+        self.registered(id).map(|reg| reg.adapter)
     }
 
     fn registered(&self, id: &str) -> Option<RegisteredAdapter> {
@@ -157,12 +165,13 @@ impl Application {
         CloseRegistration { app: self.clone(), id: id.to_owned(), key }
     }
 
-    fn take_close_hooks(&self, id: &str) -> Vec<CloseHook> {
-        self.0.closers.locked().remove(id).map(|hooks| hooks.into_values().collect()).unwrap_or_default()
-    }
-
-    pub(crate) async fn run_close_hooks(&self, id: &str) {
-        futures::future::join_all(self.take_close_hooks(id).into_iter().map(|hook| hook())).await;
+    fn take_close_hooks(&self, id: &str) -> impl Future<Output = ()> + use<> {
+        let hooks = self.0.closers.locked().remove(id);
+        async move {
+            if let Some(hooks) = hooks {
+                futures::future::join_all(hooks.into_values().map(|hook| hook())).await;
+            }
+        }
     }
 }
 
@@ -180,3 +189,6 @@ pub fn omp_transcript(root: omgui_core_api::NodeId) -> impl omgui_harness::testi
     }
     Fixture(Mapper::new(root))
 }
+
+#[cfg(test)]
+mod tests;

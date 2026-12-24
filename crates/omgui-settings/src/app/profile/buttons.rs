@@ -38,37 +38,24 @@ impl OldButton {
 }
 
 fn parse_step(step: &str) -> Result<ButtonAction, String> {
-    use ActionKind::*;
+    use serde::de::value::{Error, StrDeserializer};
     let step = step.trim();
-    let mut action = ButtonAction { kind: Command, key: None, value: String::new(), when: None };
-    if let Some((prefix, rest)) = step.split_once(':') {
-        action.kind = match prefix.trim() {
-            "prompt" => Prompt, "insert" => Insert, "shell" => Shell, "open" => Open, "close" => Close,
-            "focus" => Focus, "theme" => Theme, "profile" => Profile, "notify" => Notify, "copy" => Copy,
-            "set" => {
-                let (key, value) = rest.split_once('=').ok_or("expected set: key=value")?;
-                return Ok(ButtonAction { kind: Set, key: Some(key.trim().into()), value: value.trim().into(), when: None });
-            }
-            _ => Command,
-        };
-        if action.kind != Command {
-            action.value = rest.trim().into();
-            return Ok(action);
-        }
-    }
-    action.value = step.into();
-    Ok(action)
+    let (kind, value) = step.split_once(':').and_then(|(prefix, value)| {
+        let kind = ActionKind::deserialize(StrDeserializer::<Error>::new(prefix.trim())).ok()?;
+        (kind != ActionKind::Command).then_some((kind, value.trim()))
+    }).unwrap_or((ActionKind::Command, step));
+    let (key, value) = if kind == ActionKind::Set {
+        let (key, value) = value.split_once('=').ok_or("expected set: key=value")?;
+        (Some(key.trim().into()), value.trim())
+    } else {
+        (None, value)
+    };
+    Ok(ButtonAction { kind, key, value: value.into(), when: None })
 }
 
 pub(super) fn local_source(dir: &Path, file: &Path) -> Option<String> {
     let scripts = dir.canonicalize().ok()?.join("scripts");
-    if !scripts.symlink_metadata().ok()?.is_dir() { return None; }
-    let mut path = scripts.clone();
-    for component in file.components() {
-        path.push(component);
-        if path.symlink_metadata().ok()?.is_symlink() { return None; }
-    }
-    let path = path.canonicalize().ok()?;
+    let path = omgui_fs::confined(&scripts, file).ok()?.canonicalize().ok()?;
     if !path.starts_with(scripts) || !path.is_file() { return None; }
     let mut source = String::new();
     std::fs::File::open(path).ok()?.take(65537).read_to_string(&mut source).ok()?;

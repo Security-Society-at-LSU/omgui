@@ -94,9 +94,8 @@ impl CheckoutIdentity {
     pub fn root(&self) -> &Path { &self.root }
 
     pub fn recheck(&self) -> Result<()> {
-        if Self::capture(&self.workspace)? != *self {
-            return fail(Errc::Conflict, "the sandbox workspace was replaced since the run, so its patch was not applied");
-        }
+        Errc::Conflict.reject_if(Self::capture(&self.workspace)? != *self,
+            "the sandbox workspace was replaced since the run, so its patch was not applied")?;
         Ok(())
     }
 }
@@ -222,7 +221,7 @@ pub fn apply_patch_verified(identity: &CheckoutIdentity, patch: &[u8]) -> Result
     apply_to(identity.root(), patch, || identity.recheck())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PatchFile {
     pub path: String,
     pub added: usize,

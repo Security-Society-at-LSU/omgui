@@ -1,5 +1,5 @@
 use omgui_util_api::error::Result;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AudioCommand {
@@ -19,8 +19,8 @@ pub enum AudioResponse {
     LiveStopped,
 }
 
-harness_enum!(LivePhase + Deserialize as "snake_case" { Connecting, Listening, Working, Speaking, Muted, Error });
-harness_enum!(LiveRole + Deserialize as "snake_case" { User, Assistant });
+harness_enum!(LivePhase + Deserialize + Serialize as "snake_case" { Connecting, Listening, Working, Speaking, Muted, Error });
+harness_enum!(LiveRole + Deserialize + Serialize + PartialOrd + Ord as "snake_case" { User, Assistant });
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]

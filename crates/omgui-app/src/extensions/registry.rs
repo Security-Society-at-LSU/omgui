@@ -1,9 +1,9 @@
 use std::{collections::HashSet, path::Path, sync::Arc};
-use omgui_ext_api::{Capability, CommandMatch, Manifest, Trust, ViewKind};
+use omgui_ext_api::{Capability, CommandMatch, Manifest, Transport, Trust, ViewKind};
 use omgui_tools_api::ToolSpec;
 use tokio::sync::mpsc;
 use crate::delegation::Request;
-use super::{Extension, Installed};
+use super::{Installed, Operation, Reply, ToolCall, ToolContext, bind_tools, delegation};
 
 #[derive(Clone, Debug)]
 pub struct Approval {
@@ -20,19 +20,25 @@ pub(super) fn grants(manifest: &Manifest, origin: Trust, revision: &str, approva
     if manifest.entry.runtime == omgui_ext_api::Runtime::Native && origin != Trust::Bundled {
         return Err("only bundled extensions may use native entry points".into());
     }
+    let grants = available_grants(manifest, revision, approval);
+    if origin == Trust::Local && let Some(cap) = manifest.permissions.iter().find(|cap| !grants.contains(cap)) {
+        return Err(format!("approval required for {cap:?}"));
+    }
+    Ok(grants)
+}
+
+pub fn available_grants(manifest: &Manifest, revision: &str, approval: Option<&Approval>) -> Vec<Capability> {
     let approved = approval.filter(|grant| grant.id == manifest.id && grant.version == manifest.version
         && !revision.is_empty() && grant.revision == revision);
     let mut grants = vec![Capability::Ui];
     for &cap in &manifest.permissions {
         if grants.contains(&cap) { continue; }
-        if origin == Trust::Bundled || (origin == Trust::Imported && cap == Capability::StorageExtension)
+        if manifest.trust == Trust::Bundled || (manifest.trust == Trust::Imported && cap == Capability::StorageExtension)
             || approved.is_some_and(|approval| approval.grants.contains(&cap)) {
             grants.push(cap);
-        } else if origin == Trust::Local {
-            return Err(format!("approval required for {cap:?}"));
         }
     }
-    Ok(grants)
+    grants
 }
 
 fn validate(manifest: &Manifest, grants: &[Capability]) -> Result<(), String> {
@@ -69,7 +75,7 @@ fn validate(manifest: &Manifest, grants: &[Capability]) -> Result<(), String> {
 
 #[derive(Default)]
 pub(crate) struct Registry {
-    pub(super) entries: Vec<Arc<Installed>>,
+    pub(super) entries: Arc<Vec<Arc<Installed>>>,
     pub(super) services: Option<Arc<dyn super::Services>>,
 }
 
@@ -86,9 +92,13 @@ impl Registry {
         self.entries.iter().find(|entry| entry.manifest.id == id).cloned().ok_or_else(|| format!("unknown extension: {id}"))
     }
 
-    pub(crate) fn register(&mut self, data: &Path, extension: Extension, reserved: &[ToolSpec]) -> Result<Arc<Installed>, String> {
-        let manifest = &extension.manifest;
-        validate(manifest, &extension.grants)?;
+    pub(super) fn active(&self, id: &str) -> Result<Arc<Installed>, String> {
+        let entry = self.lookup(id)?;
+        if entry.enabled() { Ok(entry) } else { Err("extension disabled".into()) }
+    }
+
+    pub(super) fn register(&mut self, data: &Path, manifest: Manifest, grants: Vec<Capability>, transport: Box<dyn Transport>, reserved: &[ToolSpec]) -> Result<Arc<Installed>, String> {
+        validate(&manifest, &grants)?;
         if self.entries.iter().any(|entry| entry.manifest.id == manifest.id) {
             return Err(format!("duplicate extension: {}", manifest.id));
         }
@@ -96,7 +106,7 @@ impl Registry {
         tools.insert("task_question");
         let mut actions = HashSet::new();
         let mut commands = HashSet::new();
-        for other in self.entries.iter().map(|entry| &entry.manifest).chain([manifest]) {
+        for other in self.entries.iter().map(|entry| &entry.manifest).chain([&manifest]) {
             for gate in &other.contributes.gated_actions {
                 if gate.action.is_empty() || !actions.insert(&gate.action)
                     || gate.tiles.iter().any(|id| !other.contributes.tiles.iter().any(|tile| tile.id == *id)) {
@@ -115,16 +125,23 @@ impl Registry {
                 }
             }
         }
-        let installed = Arc::new(Installed::new(data, extension)?);
-        self.entries.push(installed.clone());
+        let installed = Arc::new(Installed::new(data, manifest, grants, transport)?);
+        Arc::make_mut(&mut self.entries).push(installed.clone());
         Ok(installed)
     }
 
     pub(crate) fn tools(&self, send: &mpsc::Sender<Request>, tools: &mut Vec<ToolSpec>) {
-        for entry in &self.entries {
-            if entry.enabled() {
-                tools.extend(entry.manifest.contributes.tools.iter().map(|tool| super::tool_spec(entry, tool, send)));
-            }
+        for entry in self.entries.iter().filter(|entry| entry.enabled() && !entry.manifest.contributes.tools.is_empty()) {
+            let send = send.clone();
+            let id = entry.manifest.id.clone();
+            tools.extend(bind_tools(entry.manifest.contributes.tools.iter(), move |name, ctx, args| {
+                let call = ToolCall { name, args, ctx: ToolContext { session: ctx.session_id.clone(), caller: ctx.harness, parent: ctx.parent } };
+                let request = delegation::submit(send.clone(), ctx.session_id, Operation::Extension { id: id.clone(), call });
+                Box::pin(async move { Ok(match request.await {
+                    Some(Reply::Extension(output)) => output,
+                    _ => delegation::problem("interop_busy"),
+                }) })
+            }));
         }
     }
 
@@ -132,14 +149,12 @@ impl Registry {
         let text = text.trim_start();
         let slash = text.starts_with('/');
         let text = text.strip_prefix('/').unwrap_or(text);
-        let end = text.find(char::is_whitespace).unwrap_or(text.len());
-        let token = &text[..end];
-        for entry in &self.entries {
-            if !entry.enabled() { continue; }
+        let (token, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        for entry in self.entries.iter().filter(|entry| entry.enabled()) {
             for command in &entry.manifest.contributes.commands {
                 if !slash && command.r#match != CommandMatch::LeadingKeyword { continue; }
                 if std::iter::once(&command.name).chain(&command.aliases).any(|name| token.eq_ignore_ascii_case(name)) {
-                    return Some((entry.clone(), command.name.clone(), text[end..].trim_start().into()));
+                    return Some((entry.clone(), command.name.clone(), args.trim_start().into()));
                 }
             }
         }

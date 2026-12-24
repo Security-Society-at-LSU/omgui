@@ -66,6 +66,12 @@ pub const DEFAULT_TAILSCALE: TailscaleSettings = TailscaleSettings {
     ssh_routing: true,
 };
 
+impl Default for TailscaleSettings {
+    fn default() -> Self {
+        DEFAULT_TAILSCALE
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteHost {
     pub host: String,

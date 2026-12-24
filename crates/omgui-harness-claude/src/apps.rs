@@ -83,15 +83,15 @@ async fn servers(writer: &Writer) -> Result<Vec<Value>> {
     }
 }
 
-fn name_part(name: &str) -> String {
+fn name_part(name: &str) -> impl Iterator<Item = char> {
     name.encode_utf16().map(|unit| match u8::try_from(unit) {
         Ok(c) if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_') => char::from(c),
         _ => '_',
-    }).collect()
+    })
 }
 
 fn prefix(server: &str) -> String {
-    let normalized = name_part(server);
+    let normalized: String = name_part(server).collect();
     let normalized = if server.starts_with("claude.ai ") {
         normalized.split('_').filter(|part| !part.is_empty()).collect::<Vec<_>>().join("_")
     } else {
@@ -108,20 +108,14 @@ fn unambiguous(servers: &[Value], server: &str) -> bool {
     })
 }
 
-fn connected(servers: &[Value]) -> impl Iterator<Item = (&str, &[Value])> {
-    servers.iter().filter(|row| row["status"] == "connected").filter_map(|row| {
-        let server = row["name"].as_str()?;
-        (server != HOST_SERVER).then_some((server, row["tools"].as_array()?.as_slice()))
-    })
-}
-
 fn find_tool<'a>(servers: &'a [Value], full_name: &str) -> Option<(&'a str, &'a Value)> {
-    let mut matches = connected(servers).flat_map(|(server, tools)| {
-        let prefix = prefix(server);
-        tools.iter().filter_map(move |tool| {
-            (format!("{prefix}{}", name_part(tool["name"].as_str()?)) == full_name).then_some((server, tool))
-        })
-    });
+    let mut matches = servers.iter().filter(|row| row["status"] == "connected").filter_map(|row| {
+        let server = row["name"].as_str().filter(|name| *name != HOST_SERVER)?;
+        let wanted = full_name.strip_prefix(&prefix(server))?;
+        Some(row["tools"].as_array()?.iter().filter_map(move |tool| {
+            name_part(tool["name"].as_str()?).eq(wanted.chars()).then_some((server, tool))
+        }))
+    }).flatten();
     let (server, tool) = matches.next()?;
     (matches.next().is_none() && unambiguous(servers, server)).then_some((server, tool))
 }
@@ -192,12 +186,12 @@ pub(super) async fn call<F: Future<Output = Result<Value>>>(
     if !arguments.is_object() || serde_json::to_vec(&arguments).is_ok_and(|bytes| bytes.len() > MAX_DATA) {
         return fail(Errc::InvalidArgument, "MCP app tool arguments must be a JSON object of at most 1 MiB");
     }
-    if disabled.iter().any(|rule| mcp_rule(rule.trim_start())) {
-        return fail(Errc::Rejected, "A disabled tool rule may cover this MCP tool");
-    }
+    Errc::Rejected.reject_if(disabled.iter().any(|rule| mcp_rule(rule.trim_start())),
+        "A disabled tool rule may cover this MCP tool")?;
     let work = async {
         let servers = servers(writer).await?;
-        let full_name = format!("{}{}", prefix(&app.server), name_part(tool));
+        let mut full_name = prefix(&app.server);
+        full_name.extend(name_part(tool));
         if !find_tool(&servers, &full_name).is_some_and(|(server, row)| server == app.server && row["name"] == tool && app_callable(row)) {
             return fail(Errc::Rejected, "The tool is unavailable to this MCP app");
         }
@@ -207,15 +201,13 @@ pub(super) async fn call<F: Future<Output = Result<Value>>>(
             Some(permissions.begin(view, app, full_name, writer)?)
         } else {
             let rules = request(writer, "list_permission_rules", json!({}), "Claude could not read its permission rules").await?;
-            if !no_deny_rule(&rules["state"]) {
-                return fail(Errc::Rejected, "A Claude deny rule may cover this MCP tool or the rules could not be read");
-            }
+            Errc::Rejected.reject_if(!no_deny_rule(&rules["state"]),
+                "A Claude deny rule may cover this MCP tool or the rules could not be read")?;
             None
         };
         let result = dispatch(params)?.await?;
-        if !result["content"].is_array() {
-            return fail(Errc::Protocol, "Claude returned an invalid MCP app tool result");
-        }
+        Errc::Protocol.reject_if(!result["content"].is_array(),
+            "Claude returned an invalid MCP app tool result")?;
         let result = tool_output(&result);
         if serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() > MAX_DATA) {
             return fail(Errc::Protocol, "The MCP app tool result exceeds 1 MiB");
@@ -251,9 +243,7 @@ struct Active<'a> {
 impl Permissions {
     fn begin<'a>(&'a self, view: u64, app: &McpApp, tool: String, writer: &'a Writer) -> Result<Active<'a>> {
         let mut active = self.active.locked();
-        if active.is_some() {
-            return fail(Errc::Busy, "An MCP app tool is already running");
-        }
+        Errc::Busy.reject_if(active.is_some(), "An MCP app tool is already running")?;
         *active = Some(CheckedCall { view, result: app.result, server: app.server.clone(), tool, pending: None });
         Ok(Active { state: self, writer })
     }

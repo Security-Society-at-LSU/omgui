@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, fs, io, path::{Path, PathBuf}};
 
-use crate::{folder, graph::{self, JAM_EXT}};
+use crate::{folder::{self, at, check_name}, graph::{self, JAM_EXT}};
 use serde::{Deserialize, Serialize};
 
 use super::Runtime;
@@ -24,10 +24,9 @@ struct ResultData {
     source: Option<String>,
 }
 
-pub(super) fn handle(app: &mut Runtime, session: &str, request: serde_json::Value) -> omgui_ext_api::RpcResult {
+pub(super) fn handle(app: &mut Runtime, root: &str, request: serde_json::Value) -> omgui_ext_api::RpcResult {
     let request = serde_json::from_value(request).map_err(|e| e.to_string())?;
-    let root = app.ancestors(session)?.pop().ok_or("No session.")?;
-    let effective = runner::settings_for_root(app, &root)?;
+    let effective = runner::settings_for_root(app, root)?;
     let cwd = effective.cwd.as_deref().ok_or("The jam's root session has no working directory.")?;
     let dir = project_dir(cwd, &effective.jam.project_dir)?;
     let mut names = list(&dir).map_err(|error| at(&dir, error))?;
@@ -49,15 +48,16 @@ pub(super) fn handle(app: &mut Runtime, session: &str, request: serde_json::Valu
             let entry = find(&dir, &name)?;
             if read(&entry)? != source { return Err(changed()); }
             {
-                super::open(app, &root)?;
-                let effective = runner::settings_for_root(app, &root)?;
-                let effects = runner::start_library_config(app, &root, &name, &entry, &source, effective, |effective| {
+                super::create(app, root)?;
+                let effective = runner::settings_for_root(app, root)?;
+                runner::start_from(app, root, false, Some(effective), |effective, roots| {
+                    let loaded = graph::load_source_at(&source, &entry, roots, Default::default()).map_err(runner::load_errors)?;
                     let cwd = effective.cwd.as_deref().ok_or_else(changed)?;
                     let current = find(&project_dir(cwd, &effective.jam.project_dir)?, &name)?;
                     if current != entry || read(&current)? != source { return Err(changed()); }
-                    Ok(())
+                    Ok((loaded, Some((name, entry))))
                 })?;
-                app.launch(effects);
+                app.close_sessions();
             }
             None
         }
@@ -66,11 +66,6 @@ pub(super) fn handle(app: &mut Runtime, session: &str, request: serde_json::Valu
 }
 
 fn changed() -> String { "The saved jam changed on disk. Reopen it before running.".into() }
-
-fn check_name(name: &str) -> Result<(), String> {
-    if graph::valid_name(name) && !name.trim().is_empty() { return Ok(()); }
-    Err("Enter a valid jam config name without a path.".into())
-}
 
 fn project_dir(cwd: &Path, relative: &Path) -> Result<PathBuf, String> {
     let root = omgui_exec::paths::canonicalize(cwd).map_err(|error| at(cwd, error))?;
@@ -83,11 +78,7 @@ fn project_dir(cwd: &Path, relative: &Path) -> Result<PathBuf, String> {
 
 fn list(dir: &Path) -> io::Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(names),
-        Err(error) => return Err(error),
-    };
+    let Some(entries) = omgui_fs::optional(fs::read_dir(dir))? else { return Ok(names) };
     for entry in entries {
         let path = entry?.path();
         let Some(meta) = metadata(&path)? else { continue };
@@ -120,19 +111,12 @@ fn read(path: &Path) -> Result<String, String> {
 }
 
 fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => Ok(Some(meta)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    omgui_fs::optional(fs::symlink_metadata(path))
 }
 
 fn regular_file(path: &Path) -> io::Result<bool> {
     Ok(metadata(path)?.is_some_and(|meta| meta.is_file() && !is_link(&meta)))
 }
-
-
-fn at(path: &Path, error: io::Error) -> String { format!("{}: {error}", path.display()) }
 
 #[cfg(test)]
 mod tests;

@@ -45,18 +45,18 @@ pub(super) fn search_root(root: &Root, query: &str) -> String {
     let mut directories_left = MAX_SEARCH_DIRECTORIES - 1;
     let mut remaining = MAX_SEARCH_SCANNED;
     let mut matches = BinaryHeap::new();
-    let mut traversal_limited = false;
-    let mut results_limited = false;
+    let mut limit = None;
 
     while remaining > 0 && let Some(segments) = pending.pop_front() {
-        let Ok(listing) = root.list(&segments, &mut remaining) else {
-            if segments.is_empty() {
-                return to_json(&SearchResult::Unavailable);
+        let listing = match root.list(&segments, &mut remaining) {
+            Ok(listing) => listing,
+            Err(_) if segments.is_empty() => return to_json(&SearchResult::Unavailable),
+            Err(_) => {
+                limit = Some(SearchLimit::Traversal);
+                continue;
             }
-            traversal_limited = true;
-            continue;
         };
-        traversal_limited |= listing.truncated;
+        if listing.truncated { limit = Some(SearchLimit::Traversal); }
         let folder = scope.and_then(|path| path.split('/').nth(segments.len()));
         let mut path = segments.join("/");
         if !path.is_empty() { path.push('/'); }
@@ -68,7 +68,7 @@ pub(super) fn search_root(root: &Root, query: &str) -> String {
             path.push_str(&name);
             let at_directory_limit = directories_left == 0 || segments.len() == MAX_SEARCH_DEPTH;
             if path.len() >= MAX_PATH_BYTES || (directory && at_directory_limit) {
-                traversal_limited = true;
+                limit = Some(SearchLimit::Traversal);
             } else if directory {
                 directories_left -= 1;
                 let mut child = segments.clone();
@@ -79,7 +79,7 @@ pub(super) fn search_root(root: &Root, query: &str) -> String {
                     matches.push((rank, path.clone()));
                     continue;
                 }
-                results_limited = true;
+                limit.get_or_insert(SearchLimit::Results);
                 let mut worst = matches.peek_mut().expect("full search heap");
                 if (rank, &path) < (worst.0, &worst.1) {
                     worst.0 = rank;
@@ -90,11 +90,9 @@ pub(super) fn search_root(root: &Root, query: &str) -> String {
     }
 
     let paths = matches.into_sorted_vec().into_iter().map(|(_, path)| path).collect();
-    to_json(&if traversal_limited || !pending.is_empty() {
-        SearchResult::Partial { paths, limit: SearchLimit::Traversal }
-    } else if results_limited {
-        SearchResult::Partial { paths, limit: SearchLimit::Results }
-    } else {
-        SearchResult::Complete { paths }
+    if !pending.is_empty() { limit = Some(SearchLimit::Traversal); }
+    to_json(&match limit {
+        Some(limit) => SearchResult::Partial { paths, limit },
+        None => SearchResult::Complete { paths },
     })
 }

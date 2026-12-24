@@ -34,6 +34,8 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 data-encoding = "2"
 proptest.workspace = true
 futures.workspace = true
+x509-cert = { version = "0.2.5", default-features = false }

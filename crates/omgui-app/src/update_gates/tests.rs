@@ -26,7 +26,7 @@ fn diff_allows_added_fields_and_reports_changes() {
 
 #[test]
 fn bookkeeping_entries_do_not_move_the_content_leaf() {
-    let entries = vec![
+    let mut entries = vec![
         json!({"id": "a", "type": "message", "parentId": null}),
         json!({"id": "b", "type": "custom", "customType": "session_activation", "parentId": "a"}),
         json!({"id": "c", "type": "custom", "customType": "session_exit", "parentId": "b"}),
@@ -36,4 +36,7 @@ fn bookkeeping_entries_do_not_move_the_content_leaf() {
     assert_eq!(content_leaf(&entries, Some("d")), Some("d"));
     assert_eq!(content_leaf(&entries, Some("zz")), Some("zz"));
     assert!(!is_bookkeeping(&entries[3]));
+    assert!(diff_entries([&entries[0], &entries[3]], &entries).is_empty());
+    entries[1]["parentId"] = json!("c");
+    assert_eq!(content_leaf(&entries, Some("c")), None);
 }

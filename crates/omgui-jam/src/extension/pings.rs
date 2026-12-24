@@ -2,37 +2,35 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use omgui_bus::SessionId;
-use omgui_harness_api::Prompt;
 use crate::{USER, board::{Event, Unread}};
 
-use super::{ root_of, runner, Runtime, Effects};
+use super::{ root_of, runner, Runtime};
 
 #[derive(Default)]
 pub(super) struct Queue {
     pending: BTreeMap<String, Pending>,
-    steering: std::collections::HashMap<SessionId, Pending>,
+    steering: std::collections::HashMap<String, Pending>,
 }
 
 struct Pending { root: String, pings: Vec<Arc<String>>, urgent: bool, capacity_blocked: bool }
 
-pub(crate) fn event(app: &mut Runtime, event: Event) -> Effects {
+pub(crate) fn event(app: &mut Runtime, event: Event) {
     let (root, author, channel, mentions, post, reply, direct) = match event {
         Event::Posted { root, post, channel, author, mentions } if !mentions.is_empty() => (root, author, channel, mentions, Some(post), None, Vec::new()),
         Event::Replied { root, post, reply, channel, author, post_author, mentions } => (root, author, channel, mentions, Some(post), Some(reply), vec![post_author]),
         Event::Channel { root, name, by, added } => (root, by, name, Vec::new(), None, None, added),
-        _ => return Effects::none(),
+        _ => return,
     };
-    let Ok(board) = app.services.boards.load(&root) else { return Effects::none() };
+    let Ok(board) = app.services.boards.load(&root) else { return };
     let mut seen = HashSet::new();
     let channel_add = post.is_none().then_some(channel.as_str());
     let targets: Vec<_> = direct.iter().map(String::as_str).chain(mentions.iter().filter_map(|label| board.by_label(label).map(|member| member.id.as_str())))
         .filter(|&id| id != USER && id != author && board.can_see(id, &channel) && seen.insert(id)
             && !runner::suppress_ping(app, id, channel_add)).collect();
-    if targets.is_empty() { return Effects::none(); }
+    if targets.is_empty() { return; }
     let label = board.label(&author);
     let notice = if let Some(post) = post {
-        let Some(thread) = board.post(&post) else { return Effects::none() };
+        let Some(thread) = board.post(&post) else { return };
         if let Some(reply) = reply {
             format!("{channel} {post}/{reply} @{} replied: {}", label, thread.title)
         } else {
@@ -52,52 +50,40 @@ pub(crate) fn event(app: &mut Runtime, event: Event) -> Effects {
         pending.pings.push(Arc::clone(&notice));
         pending.urgent |= channel_add.is_none();
     }
-    Effects::batch(targets.into_iter().map(|id| release(app, &SessionId::from(id))))
+    for id in targets { release(app, id); }
 }
 
 pub(super) fn discard(app: &mut Runtime, member: &str) { app.state.pings.pending.remove(member); }
 
-pub(super) fn release(app: &mut Runtime, id: &SessionId) -> Effects {
-    let member = id.as_str();
+pub(super) fn release(app: &mut Runtime, member: &str) {
     let queue = &app.state.pings;
-    let Some(pending) = queue.pending.get(member) else { return Effects::none() };
-    if queue.steering.contains_key(id) { return Effects::none(); }
-    if runner::suppress_ping(app, member, None) {
-        discard(app, member);
-        return Effects::none();
-    }
-    if root_of(app, member).as_deref() != Some(pending.root.as_str()) {
-        discard(app, member);
-        return Effects::none();
-    }
-    let steer = member == pending.root && pending.urgent;
-    let mut prompt = pending.prompt();
-    pings_context(app, member, &mut prompt);
-    if !app.notice(member, prompt, Some("ping"), steer) {
+    let Some(pending) = queue.pending.get(member) else { return };
+    if queue.steering.contains_key(member) { return; }
+    let root = if runner::suppress_ping(app, member, None) { None } else { root_of(app, member) };
+    let Some(root) = root.filter(|root| *root == pending.root) else { return discard(app, member) };
+    let steer = member == root && pending.urgent;
+    let text = pending.prompt();
+    let context = if member == root { None } else { context(app, &root, member) };
+    if !app.notice(member, text, context, Some("ping"), steer) {
         app.state.pings.pending.get_mut(member).unwrap().capacity_blocked = true;
-        return Effects::none();
+        return;
     }
     let queue = &mut app.state.pings;
-    let pending = queue.pending.remove(member).unwrap();
-    queue.steering.insert(id.clone(), pending);
-    Effects::none()
+    let (key, pending) = queue.pending.remove_entry(member).unwrap();
+    queue.steering.insert(key, pending);
 }
 
-fn pings_context(app: &mut Runtime, member: &str, prompt: &mut Prompt) {
-    if root_of(app, member).as_deref() != Some(member) { attach_context(app, member, prompt); }
-}
-
-pub(super) fn delivered(app: &mut Runtime, id: &SessionId, rejected: bool) -> Effects {
+pub(super) fn delivered(app: &mut Runtime, id: &str, rejected: bool) {
     let queue = &mut app.state.pings;
-    if let Some(pending) = queue.steering.remove(id) && rejected { queue.requeue_rejected(id.as_str(), pending); }
+    if let Some(pending) = queue.steering.remove(id) && rejected { queue.requeue_rejected(id, pending); }
     release(app, id)
 }
 
 impl Pending {
-    fn prompt(&self) -> Prompt {
+    fn prompt(&self) -> String {
         let mut text = String::from("Jam board pings:");
         for ping in &self.pings { let _ = write!(text, "\n- {ping}"); }
-        Prompt { text, by: "jam".into(), ..Default::default() }
+        text
     }
 }
 
@@ -116,24 +102,20 @@ impl Queue {
     }
 }
 
-pub(crate) fn release_blocked(app: &mut Runtime, skip: &SessionId) -> Effects {
-    let blocked: Vec<_> = app.state.pings.pending.iter().filter(|(member, pending)| pending.capacity_blocked && member.as_str() != skip.as_str())
-        .map(|(member, _)| SessionId::from(member.as_str())).collect();
-    Effects::batch(blocked.into_iter().map(|id| release(app, &id)))
+pub(crate) fn release_blocked(app: &mut Runtime, skip: &str) {
+    let blocked: Vec<_> = app.state.pings.pending.iter().filter(|(member, pending)| pending.capacity_blocked && member.as_str() != skip)
+        .map(|(member, _)| member.clone()).collect();
+    for id in blocked { release(app, &id); }
 }
 
-pub fn attach_context(app: &mut Runtime, member: &str, prompt: &mut Prompt) {
-    let Some(root) = root_of(app, member) else { return };
-    if super::board::join(app, &root, member).is_err() { return; }
-    if let Ok(board) = app.services.boards.load(&root)
-        && let Ok(effective) = runner::effective_settings(app, &root, &board)
-    {
-        let unread = board.unread(member);
-        if unread.is_empty() { return; }
-        let context = prompt.context.get_or_insert_with(String::new);
-        if !context.is_empty() { context.push_str("\n\n"); }
-        digest(context, &unread, effective.jam.digest_items);
-    }
+pub(super) fn context(app: &mut Runtime, root: &str, member: &str) -> Option<String> {
+    super::board::join(app, root, member).ok()?;
+    let board = app.services.boards.load(root).ok()?;
+    let effective = runner::effective_settings(app, root, &board.settings).ok()?;
+    let unread = board.unread(member);
+    let mut text = String::new();
+    digest(&mut text, &unread, effective.jam.digest_items);
+    (!text.is_empty()).then_some(text)
 }
 
 pub(super) fn digest(text: &mut String, unread: &[Unread], max_items: usize) {

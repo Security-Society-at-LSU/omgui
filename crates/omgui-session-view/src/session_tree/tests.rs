@@ -19,36 +19,19 @@ fn info(id: &str, parent: Option<(&str, u64)>, turns: &[(u64, u64, &str)]) -> Tr
     }
 }
 
-fn outline(tree: &TreeLayout) -> Vec<String> {
-    tree.layout
-        .iter()
-        .map(|&(depth, slot)| {
-            let body = match slot {
-                TreeSlot::Session(x) => format!(
-                    "S {}{}",
-                    tree.family[x].id,
-                    if tree.current == Some(x) {
-                        "*"
-                    } else if tree.on_path[x] {
-                        "+"
-                    } else {
-                        ""
-                    }
-                ),
-                TreeSlot::ForkPoint { session, seq, turn } => format!(
-                    "F {}",
-                    turn.map_or_else(
-                        || format!("at #{seq}"),
-                        |t| tree.family[session].turns[t].prompt.clone()
-                    )
-                ),
-                TreeSlot::Turn { session, turn } => {
-                    format!("T {}", tree.family[session].turns[turn].prompt)
-                }
-            };
-            format!("{}{body}", "  ".repeat(usize::from(depth)))
-        })
-        .collect()
+fn outline(family: Vec<TreeSessionInfo>, current: &str) -> Vec<String> {
+    let tree = project_session_tree(family, current, str::to_owned);
+    tree.rows.into_iter().map(|row| {
+        let body = match row.kind {
+            SessionTreeRowKind::Session => {
+                let mark = if row.is_current { "*" } else if row.on_path { "+" } else { "" };
+                format!("S {}{mark}", row.session_id)
+            }
+            SessionTreeRowKind::ForkPoint => format!("F {}", row.label),
+            SessionTreeRowKind::Turn => format!("T {}", row.label),
+        };
+        format!("{}{body}", "  ".repeat(usize::from(row.depth)))
+    }).collect()
 }
 
 #[test]
@@ -57,9 +40,8 @@ fn delegated_children_appear_directly_under_the_parent_session() {
     let mut child = info("child", Some(("parent", 0)), &[]);
     child.delegated = true;
     let fork = info("fork", Some(("parent", 1)), &[]);
-    let tree = build_tree_layout(vec![parent, child, fork], "parent");
     assert_eq!(
-        outline(&tree),
+        outline(vec![parent, child, fork], "parent"),
         ["S parent*", "  S child", "  T first", "  F first", "    S fork"]
     );
 }
@@ -80,68 +62,65 @@ fn forks_hang_under_their_turns_and_cycles_become_roots() {
         ),
         (
             vec![
+                info("child", Some(("a", 1)), &[]),
                 info("a", Some(("b", 1)), &[]),
                 info("b", Some(("a", 1)), &[]),
                 info("d", Some(("d", 1)), &[]),
             ],
             "x",
-            &["S a", "S b", "S d"],
+            &["S child", "S a", "S b", "S d"],
         ),
     ];
     for (family, current, want) in cases {
-        let tree = build_tree_layout(family, current);
-        assert_eq!(outline(&tree), want);
+        assert_eq!(outline(family, current), want);
     }
 }
 
 #[test]
 fn collect_family_ids_breaks_cycles_and_marks_parents() {
-    let links = HashMap::from([
-        ("root", (None, None)),
-        ("child", (Some("root"), Some(5))),
-        ("grandchild", (Some("child"), Some(8))),
-        ("other", (None, None)),
-    ]);
-    let (mut family, parents) = collect_family_ids(&links, "grandchild");
-    family.sort();
-    assert_eq!(family, ["child", "grandchild", "root"]);
-    assert!(parents.contains("root"));
-    assert!(parents.contains("child"));
-    assert!(!parents.contains("grandchild"));
-    assert!(!family.contains(&"other".to_owned()));
+    let links = [("root", None), ("child", Some("root")), ("grandchild", Some("child")), ("other", None)];
+    let family = collect_family_ids(links, "grandchild");
+    assert_eq!(family, [("root".to_owned(), true), ("child".to_owned(), true), ("grandchild".to_owned(), false)]);
 
-    let cycle = HashMap::from([("a", (Some("b"), None)), ("b", (Some("a"), None))]);
-    let (mut cyc_family, _) = collect_family_ids(&cycle, "a");
-    cyc_family.sort();
-    assert_eq!(cyc_family, ["a", "b"]);
+    let broken = [("solo", Some("missing")), ("other", Some("missing"))];
+    assert_eq!(collect_family_ids(broken, "solo"), [("solo".to_owned(), false)]);
+
+    let mut cycle = collect_family_ids([("a", Some("b")), ("b", Some("a"))], "a");
+    cycle.sort();
+    assert_eq!(cycle, [("a".to_owned(), true), ("b".to_owned(), true)]);
 }
 
 #[test]
 fn project_session_tree_marks_current_path_and_turn_ids() {
-    let parent = TreeSessionInfo {
-        id: "root".into(),
-        parent: None,
-        forked_at: None,
-        title: "Main chat".into(),
-        harness: Some("omp".into()),
-        delegated: false,
-        turns: vec![TreeTurn { node_id: 10, seq: 1, prompt: "hello".into() }],
-    };
-    let child = TreeSessionInfo {
-        id: "fork".into(),
-        parent: Some("root".into()),
-        forked_at: Some(1),
-        title: "Forked".into(),
-        harness: Some("omp".into()),
-        delegated: false,
-        turns: vec![TreeTurn { node_id: 20, seq: 2, prompt: "branch".into() }],
-    };
+    let mut parent = info("root", None, &[(10, 1, "hello")]);
+    parent.title = "Main chat".into();
+    parent.harness = Some("omp".into());
+    let mut child = info("fork", Some(("root", 1)), &[(20, 2, "branch")]);
+    child.title = "Forked".into();
+    child.harness = Some("omp".into());
     let snap = project_session_tree(vec![parent, child], "fork", |id| id.to_owned());
     assert_eq!(snap.current_id, "fork");
     assert_eq!(snap.rows.len(), 4);
     assert!(snap.rows[0].on_path && !snap.rows[0].is_current && snap.rows[0].has_children);
+    assert_eq!(snap.rows[0].harness.as_deref(), Some("omp"));
+    assert_eq!(snap.rows[0].label, "Main chat");
     assert_eq!(snap.rows[1].kind, SessionTreeRowKind::ForkPoint);
+    assert_eq!(snap.rows[1].row_id, "fork:root:1");
+    assert!(snap.rows[1].has_children && snap.rows[1].harness.is_none());
+    assert_eq!(snap.rows[1].turn_node_id, Some(10));
     assert!(snap.rows[2].is_current && snap.rows[2].on_path);
     assert_eq!(snap.rows[3].kind, SessionTreeRowKind::Turn);
     assert_eq!(snap.rows[3].turn_node_id, Some(20));
+    assert!(!snap.rows[3].has_children);
+    assert!(snap.rows[2].has_children);
+}
+
+#[test]
+fn forks_at_different_revisions_of_one_turn_share_a_single_marker() {
+    let family = vec![
+        info("root", None, &[(10, 1, "one"), (20, 5, "two")]),
+        info("later", Some(("root", 4)), &[]),
+        info("earlier", Some(("root", 2)), &[]),
+    ];
+    assert_eq!(outline(family, "root"), ["S root*", "  T one", "  F one", "    S earlier", "    S later", "  T two"]);
 }

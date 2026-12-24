@@ -39,6 +39,7 @@ omgui-core-api.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 omgui-rpc = { workspace = true, features = ["testing"] }
 omgui-harness = { workspace = true, features = ["testing"] }
 omgui-harness-runtime = { workspace = true, features = ["testing"] }

@@ -1,6 +1,8 @@
 use std::{path::PathBuf, time::Duration};
 
-harness_enum!(AvailabilityStatus { Ready, NotInstalled, Unreachable, Incompatible, Failed, Unknown });
+use serde::Serialize;
+
+harness_enum!(AvailabilityStatus + Serialize as "camelCase" { Ready, NotInstalled, Unreachable, Incompatible, Failed, Unknown });
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Availability {

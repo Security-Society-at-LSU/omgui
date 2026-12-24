@@ -13,13 +13,39 @@ pub fn operation_error(operation: &str, error: impl Display) -> Error {
     Error::from_reason(format!("{operation}: {error}"))
 }
 
-pub fn validate_session_id(id: &str) -> Result<()> {
-    ((1..=128).contains(&id.len())
-        && !id.starts_with('.')
+pub trait Operation<T> {
+    fn operation(self, name: &str) -> Result<T>;
+}
+
+impl<T, E: Display> Operation<T> for std::result::Result<T, E> {
+    fn operation(self, name: &str) -> Result<T> {
+        self.map_err(|error| operation_error(name, error))
+    }
+}
+
+pub fn invalid(message: impl Into<String>) -> Error {
+    Error::new(Status::InvalidArg, message.into())
+}
+
+pub fn invalid_if(condition: bool, message: &'static str) -> Result<()> {
+    if condition { Err(invalid(message)) } else { Ok(()) }
+}
+
+pub fn fail_if(condition: bool, reason: &'static str) -> Result<()> {
+    if condition { Err(Error::from_reason(reason)) } else { Ok(()) }
+}
+
+pub fn valid_identifier(id: &str) -> bool {
+    (1..=128).contains(&id.len()) && !id.starts_with('.')
         && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        && (platform::ALLOW_TRAILING_DOT || !id.ends_with('.')))
-        .then_some(())
-        .ok_or_else(|| Error::new(Status::InvalidArg, "Invalid local session id"))
+}
+
+pub fn validate_session_id(id: &str) -> Result<()> {
+    invalid_if(!valid_identifier(id) || (!platform::ALLOW_TRAILING_DOT && id.ends_with('.')), "Invalid local session id")
+}
+
+pub fn valid_hex_token(token: &str, len: usize) -> bool {
+    token.len() == len && token.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 static EDITS: Mutex<()> = Mutex::new(());
@@ -43,7 +69,7 @@ pub enum Shutdown {
 #[async_trait::async_trait]
 pub trait Resource: Any + Send + Sync {
     fn order() -> Shutdown where Self: Sized;
-    async fn shutdown(&self) -> Result<()>;
+    async fn shutdown(&self) -> Result<()> { Ok(()) }
 }
 
 type Resources = BTreeMap<(Shutdown, TypeId), Arc<dyn Resource>>;
@@ -116,16 +142,14 @@ pub async fn shutdown(data_dir: String) -> Result<()> {
 }
 
 pub async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(work).await.map_err(|error| operation_error("Run workspace task", error))?
+    tokio::task::spawn_blocking(work).await.operation("Run workspace task")?
 }
 
 async fn workspace(data_dir: String, create: bool) -> Result<Option<(PathBuf, Slot)>> {
     blocking(move || {
         let path = Path::new(&data_dir);
-        if !path.is_absolute() {
-            return Err(Error::new(Status::InvalidArg, "The workspace data directory must be absolute"));
-        }
-        let path = canonical_dir(path).map_err(|error| operation_error("Resolve workspace data directory", error))?;
+        invalid_if(!path.is_absolute(), "The workspace data directory must be absolute")?;
+        let path = canonical_dir(path).operation("Resolve workspace data directory")?;
         let mut workspaces = WORKSPACES.lock().unwrap_or_else(PoisonError::into_inner);
         if !create {
             return Ok(workspaces.get(&path).map(|slot| (path, slot.clone())));

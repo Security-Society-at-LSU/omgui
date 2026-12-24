@@ -1,15 +1,14 @@
 use crate::auth::{Clock, GrantInfo, GrantService};
 use crate::discovery::{Availability, NearbyPeer};
-use crate::peers_db::{DiscoverySource, PeerDirectory, PeerInfo};
+use crate::peers_db::{PeerDirectory, PeerInfo};
 use crate::protocols::extra::AddedProtocol;
-use crate::protocols::folder::{FolderEntry, SharedFolder};
+use crate::protocols::folder::SharedFolder;
 use crate::protocols::session::{RemoteSession, RemoteView};
-use crate::protocols::{OverloadReply, PROTOCOLS, ProtocolState, ResourceLimits, control, extra, folder, handler, session};
+use crate::protocols::{PROTOCOLS, ProtocolState, ResourceLimits, Router, control, extra, session};
 use crate::sessions::{Library, Sessions};
-use crate::transport::{BindOptions, Connection, Discovery, Net, OnDiscovery, Router, Stream, TransportKind};
+use crate::transport::{Connection, Net, Stream, TransportKind, availability, parse_peer};
 use crate::wire::{self, Control, GrantDelivery, GrantRevocation, Hello, ProtocolVersion};
 use crate::{NetdSlot, NodeId};
-use futures::FutureExt;
 use omgui_bus::SessionWriter;
 use omgui_id::PublicKey;
 use omgui_settings_api::{DEFAULT_PORT, TailscaleMode, TailscaleSettings};
@@ -17,8 +16,8 @@ use omgui_bus_api::trust::{Action, Authority, GrantId, GrantSpec, IssuedRecord, 
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Context, Errc, Error, Result, fail};
 use omgui_exec::program::which;
-use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, Weak};
@@ -41,7 +40,7 @@ pub fn resource_label(resource: &Resource) -> String {
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub fn local_protocols() -> Vec<String> { PROTOCOLS.iter().map(|p| String::from_utf8_lossy(p.label).into_owned()).collect() }
+pub fn local_protocols() -> Vec<String> { PROTOCOLS.iter().map(|(label, _)| String::from_utf8_lossy(label).into_owned()).collect() }
 
 pub fn data_dir(app_data: &Path) -> PathBuf { app_data.join("node") }
 
@@ -124,9 +123,9 @@ pub struct Node(pub(crate) Arc<Inner>);
 pub(crate) struct Inner {
     pub(crate) config: NodeConfig,
     key: NodeId,
-    pub(crate) peers: PeerDirectory,
+    pub(crate) peers: Mutex<PeerDirectory>,
     pub(crate) grants: GrantService,
-    pub(crate) protocols: ProtocolState,
+    pub(crate) protocols: Arc<ProtocolState>,
     pub(crate) sessions: Sessions,
     remote: Mutex<HashMap<NodeId, Vec<RemoteSession>>>,
     net: Mutex<Option<Arc<Net>>>,
@@ -138,16 +137,12 @@ pub(crate) struct Inner {
 struct State {
     status: NodeStatus,
     added: Vec<AddedProtocol>,
-    tasks: Vec<JoinHandle<()>>,
+    presence: Option<JoinHandle<()>>,
 }
 
 fn timed_out(what: &str) -> Error { omgui_util_api::error::err(Errc::Timeout, format!("{what} timed out")) }
 
 fn not_running() -> Error { omgui_util_api::error::err(Errc::Closed, "the peer endpoint is not running") }
-
-fn unmapped(ip: IpAddr) -> IpAddr {
-    match ip { IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4), ip => ip }
-}
 
 fn system_tailscale(mode: TailscaleMode) -> Availability {
     match (mode, which("tailscale")) {
@@ -170,32 +165,26 @@ fn web_mode(mode: TailscaleMode, builtin: &BuiltinTailscaleState, system_install
 
 impl Node {
     pub fn open(config: NodeConfig, key_source: KeySource, library: Arc<Library>, grants: Arc<dyn Authority<PublicKey>>) -> Result<Self> {
-        Self::open_with_clock_inner(config, key_source, library, grants, Clock::system())
+        Self::open_with_clock(config, key_source, library, grants, Clock::system())
     }
 
-    #[cfg(test)]
     pub(crate) fn open_with_clock(config: NodeConfig, key_source: KeySource, library: Arc<Library>, grants: Arc<dyn Authority<PublicKey>>, clock: Clock) -> Result<Self> {
-        Self::open_with_clock_inner(config, key_source, library, grants, clock)
-    }
-
-    fn open_with_clock_inner(config: NodeConfig, key_source: KeySource, library: Arc<Library>, grants: Arc<dyn Authority<PublicKey>>, clock: Clock) -> Result<Self> {
         std::fs::create_dir_all(&config.data_dir).with_context(|| config.data_dir.display())?;
         let key = PublicKey::from(grants.public_key());
         let tailscale = system_tailscale(config.tailscale.mode);
         let mdns = Availability::Off(if config.mdns { "starts with the endpoint" } else { "turned off" }.into());
         let status = NodeStatus { key, name: config.name.clone(), app_version: config.app_version.clone(), key_source, endpoint: Endpoint::Stopped, mdns, tailscale, builtin_tailscale: BuiltinTailscaleState::Stopped };
-        let protocols = ProtocolState::new(&config.limits);
         Ok(Self(Arc::new(Inner {
-            peers: PeerDirectory::open(&config.data_dir.join("peers.sqlite"))?,
+            peers: Mutex::new(PeerDirectory::open(&config.data_dir.join("peers.sqlite"))?),
             grants: GrantService::with_limits(grants, config.renew_margin_ms, clock, config.limits.max_inactive_grant_peers),
-            protocols,
+            protocols: Arc::new(ProtocolState::new(config.limits.clone())),
             sessions: Sessions::new(library),
             remote: Mutex::default(),
             tailscale: tokio::sync::Mutex::new(config.tailscale.clone()),
             config,
             key,
             net: Mutex::new(None),
-            state: Mutex::new(State { status, added: Vec::new(), tasks: Vec::new() }),
+            state: Mutex::new(State { status, added: Vec::new(), presence: None }),
             events: broadcast::channel(256).0,
         })))
     }
@@ -216,9 +205,27 @@ impl Node {
         change(&mut self.0.state.locked().status);
         self.changed();
     }
-    fn fail_start(&self, error: Error) -> Result<()> {
-        self.status_with(|s| s.endpoint = Endpoint::Failed(error.to_string()));
-        Err(error)
+
+    pub(crate) fn discovered(&self, event: omgui_net::Event) {
+        match event.name.as_str() {
+            "p2p.nearby_peer" => {
+                let Some(peer) = parse_peer(&event.data) else {
+                    tracing::debug!(data = %event.data, "unparsable nearby peer");
+                    return;
+                };
+                self.0.peers.locked().found(peer);
+                self.changed();
+            }
+            "tsnet.state_changed" => {
+                if let Ok(status) = serde_json::from_value(event.data) {
+                    self.0.state.locked().status.builtin_tailscale = status;
+                    self.emit(NodeEvent::TailscaleChanged);
+                }
+            }
+            "tsnet.peers_changed" => self.emit(NodeEvent::TailscaleChanged),
+            "p2p.mdns_status" => self.0.state.locked().status.mdns = availability(&event.data),
+            _ => {}
+        }
     }
 
     pub async fn start(&self) -> Result<()> {
@@ -227,56 +234,14 @@ impl Node {
         }
         self.status_with(|s| s.endpoint = Endpoint::Starting);
         let weak = Arc::downgrade(&self.0);
-        let mut router = Router::default();
-        for protocol in PROTOCOLS {
-            router.0.insert(protocol.label.to_vec(), handler(weak.clone(), protocol.overload, protocol.serve));
-        }
-        let added = self.0.state.locked().added.clone();
-        for protocol in added {
-            let serve = handler(weak.clone(), OverloadReply::Frame, {
-                let protocol = protocol.clone();
-                move |node, conn, stream| extra::serve(node, conn, stream, protocol.clone()).boxed()
-            });
-            router.0.insert(protocol.label(), serve);
-        }
+        let router = Router::new(weak.clone(), self.0.state.locked().added.clone());
         let config = &self.0.config;
         let identity = &self.0.grants.store;
-        let netd = match self.0.config.netd.get_or_spawn(identity.clone()).await {
-            Ok(client) => client,
-            Err(error) => return self.fail_start(error),
-        };
-        let on_discovery: OnDiscovery = Arc::new({
-            let weak = weak.clone();
-            move |event| {
-                let Some(node) = weak.upgrade().map(Node) else { return };
-                match event {
-                    Discovery::Nearby(found) => {
-                        node.0.peers.found(found);
-                        node.changed();
-                    }
-                    Discovery::Tailscale(status) => {
-                        node.0.state.locked().status.builtin_tailscale = status;
-                        node.emit(NodeEvent::TailscaleChanged);
-                    }
-                    Discovery::TailscalePeers => node.emit(NodeEvent::TailscaleChanged),
-                    Discovery::Mdns(status) => {
-                        node.0.state.locked().status.mdns = status;
-                    }
-                }
-            }
-        });
-        let options = BindOptions {
-            bind: config.bind,
-            mdns: config.mdns,
-            name: &config.name,
-            limits: &config.limits,
-        };
-        let (net, bound) = match Net::bind(netd, identity.as_ref(), options, router, on_discovery).await {
-            Ok(bound) => bound,
-            Err(error) => return self.fail_start(error),
-        };
+        let failed = |error: &Error| self.status_with(|status| status.endpoint = Endpoint::Failed(error.to_string()));
+        let netd = config.netd.get_or_spawn(identity.clone()).await.inspect_err(failed)?;
+        let (net, bound) = Net::bind(netd, identity.as_ref(), config, router).await.inspect_err(failed)?;
         *self.0.net.locked() = Some(Arc::new(net));
-        self.0.state.locked().tasks = vec![tokio::spawn(background(weak, config.presence_interval))];
+        self.0.state.locked().presence = Some(tokio::spawn(background(weak, config.presence_interval)));
         self.status_with(|s| (s.endpoint, s.mdns) = (Endpoint::Listening { udp: bound.udp, tcp: bound.tcp }, bound.mdns));
         let settings = self.0.tailscale.lock().await;
         if let Err(error) = self.apply_tailscale(&settings, None).await {
@@ -286,12 +251,14 @@ impl Node {
     }
 
     pub async fn stop(&self) {
-        std::mem::take(&mut self.0.state.locked().tasks).iter().for_each(JoinHandle::abort);
+        if let Some(presence) = self.0.state.locked().presence.take() {
+            presence.abort();
+        }
         let net = self.0.net.locked().take();
         if let Some(net) = net {
             net.close().await;
         }
-        self.0.peers.clear_transports();
+        self.0.peers.locked().clear_transports();
         self.status_with(|s| {
             s.endpoint = Endpoint::Stopped;
             if matches!(s.mdns, Availability::Active(_)) {
@@ -307,34 +274,31 @@ impl Node {
 
     pub async fn add_peer(&self, key: &str, address: Option<&str>) -> Result<()> {
         let key = Self::parse_key(key)?;
-        if key == self.0.key {
-            return fail(Errc::InvalidArgument, "this is this node's own key");
-        }
+        Errc::InvalidArgument.reject_if(key == self.0.key, "this is this node's own key")?;
         let addresses = match address.map(str::trim).filter(|a| !a.is_empty()) {
             Some(address) => resolve(address).await?,
-            None => self.0.peers.hints(&key),
+            None => Vec::new(),
         };
-        let name = self.0.peers.nearby().into_iter().find(|n| n.key == key).and_then(|n| n.name);
-        self.0.peers.save(&key, name.as_deref(), &addresses, DiscoverySource::Manual)?;
-        self.changed();
-        self.probe(key).await;
-        Ok(())
+        self.save_peer(key, Some(addresses)).await
     }
 
     pub async fn add_nearby(&self, key: &str) -> Result<()> {
-        let key = Self::parse_key(key)?;
-        self.0.peers.save_nearby(&key)?;
+        self.save_peer(Self::parse_key(key)?, None).await
+    }
+
+    async fn save_peer(&self, key: NodeId, addresses: Option<Vec<SocketAddr>>) -> Result<()> {
+        self.0.peers.locked().save(&key, addresses)?;
         self.changed();
         self.probe(key).await;
         Ok(())
     }
 
-    pub fn rename_peer(&self, key: &str, name: &str) -> Result<()> { self.known(key, |node, key| node.0.peers.rename(key, name.trim())) }
+    pub fn rename_peer(&self, key: &str, name: &str) -> Result<()> { self.known(key, |node, key| node.0.peers.locked().rename(key, name.trim())) }
 
     pub fn remove_peer(&self, key: &str) -> Result<()> {
         self.known(key, |node, key| {
             node.0.remote.locked().remove(key);
-            node.0.peers.remove(key)
+            node.0.peers.locked().remove(key)
         })
     }
 
@@ -347,13 +311,18 @@ impl Node {
         Ok(())
     }
 
-    pub fn peers(&self) -> Vec<PeerInfo> { self.0.peers.list() }
-    pub fn nearby(&self) -> Vec<NearbyPeer> { self.0.peers.nearby() }
-    pub fn peer_name(&self, key: &NodeId) -> String { self.0.peers.name(key) }
+    pub fn peers(&self) -> Vec<PeerInfo> { self.0.peers.locked().list() }
+    pub fn nearby(&self) -> Vec<NearbyPeer> {
+        let mut nearby = self.0.peers.locked().nearby();
+        nearby.sort_unstable_by(|a, b| b.seen_ms.cmp(&a.seen_ms).then_with(|| a.key.cmp(&b.key)));
+        nearby
+    }
+    pub fn peer_name(&self, key: &NodeId) -> String { self.0.peers.locked().name(key) }
 
     pub async fn refresh_presence(&self) {
         let mut probes = tokio::task::JoinSet::new();
-        for peer in self.0.peers.keys() {
+        let peers = self.0.peers.locked().saved(|peer| Some(peer.key));
+        for peer in peers {
             let node = self.clone();
             probes.spawn(async move { node.probe(peer).await });
         }
@@ -363,36 +332,36 @@ impl Node {
     async fn probe(&self, peer: NodeId) {
         if let Err(error) = self.control_call(peer, control::presence()).await {
             tracing::debug!(%peer, %error, "peer unreachable");
-            self.0.peers.offline(&peer);
+            self.0.peers.locked().offline(&peer);
             return self.changed();
         }
         if self.0.grants.holds_from(&peer) {
-            if let Err(error) = self.list_remote(&peer.to_string()).await { tracing::debug!(%peer, %error, "listing shared sessions failed"); }
+            if let Err(error) = self.refresh_sessions(peer, |_| ()).await { tracing::debug!(%peer, %error, "listing shared sessions failed"); }
         } else if self.0.remote.locked().remove(&peer).is_some() {
             self.changed();
         }
     }
 
     pub(crate) fn observe(&self, peer: NodeId, hello: &Hello, kind: TransportKind, from: Option<SocketAddr>) {
-        let dial_back = from.zip(u16::try_from(hello.port).ok().filter(|port| *port != 0)).map(|(addr, port)| SocketAddr::new(unmapped(addr.ip()), port));
-        self.0.peers.observe(peer, hello, kind, dial_back);
+        let dial_back = from.zip(u16::try_from(hello.port).ok().filter(|port| *port != 0)).map(|(addr, port)| SocketAddr::new(addr.ip().to_canonical(), port));
+        let labels: Vec<String> = hello.protocols.iter().map(|p| format!("{}/{}", p.name, p.version)).collect();
+        let shared = labels.iter().any(|label| label.as_bytes() == wire::SESSION);
+        self.0.peers.locked().observe(peer, hello, kind, dial_back, (shared, labels));
         self.changed();
     }
 
     pub(crate) fn hello(&self) -> Hello {
-        let protocols = local_protocols().into_iter().filter_map(|label| {
+        let protocols = PROTOCOLS.iter().filter_map(|(bytes, _)| {
+            let label = std::str::from_utf8(bytes).ok()?;
             let (name, version) = label.rsplit_once('/')?;
             Some(ProtocolVersion { name: name.to_owned(), version: version.parse().ok()? })
         });
-        let port = match self.status().endpoint {
-            Endpoint::Listening { tcp, .. } => u32::from(tcp.port()),
-            _ => 0,
-        };
+        let port = u32::from(self.listening_port().unwrap_or_default());
         Hello { app_version: self.0.config.app_version.clone(), protocols: protocols.collect(), name: self.0.config.name.clone(), port }
     }
 
-    pub(crate) async fn dial(&self, peer: NodeId, label: &[u8]) -> Result<Connection> {
-        let (net, hints) = (self.network()?, self.0.peers.hints(&peer));
+    pub(crate) async fn dial(&self, peer: NodeId, label: &[u8]) -> Result<Arc<Connection>> {
+        let (net, hints) = (self.network()?, self.0.peers.locked().hints(&peer));
         tokio::time::timeout(CALL_TIMEOUT, net.dial(peer, &hints, label)).await.map_err(|_| timed_out("dialing the peer"))?
     }
 
@@ -406,7 +375,7 @@ impl Node {
         if answer.is_ok() {
             self.deliver_waiting(&conn).await;
         }
-        conn.close(0, b"done");
+        conn.close(0, "done");
         answer
     }
 
@@ -419,22 +388,22 @@ impl Node {
             match node.dial(peer, wire::CONTROL).await {
                 Ok(conn) => {
                     node.deliver_waiting(&conn).await;
-                    conn.close(0, b"done");
+                    conn.close(0, "done");
                 }
                 Err(error) => tracing::debug!(%peer, %error, "waiting grants could not reach the holder"),
             }
         });
     }
 
-    fn tailscale_port(&self) -> Result<u16> {
-        match self.status().endpoint {
-            Endpoint::Listening { tcp, .. } => Ok(tcp.port()),
-            _ => Err(not_running()),
+    fn listening_port(&self) -> Option<u16> {
+        match &self.0.state.locked().status.endpoint {
+            Endpoint::Listening { tcp, .. } => Some(tcp.port()),
+            _ => None,
         }
     }
 
     async fn apply_tailscale(&self, settings: &TailscaleSettings, auth_key: Option<String>) -> Result<()> {
-        let port = self.tailscale_port()?;
+        let port = self.listening_port().ok_or_else(not_running)?;
         let net = self.network()?;
         if settings.mode == TailscaleMode::Builtin {
             net.tsnet_start(&self.0.config.tsnet_dir, settings, auth_key, port).await?;
@@ -451,7 +420,7 @@ impl Node {
         if current.mode != settings.mode && let Some(net) = net {
             net.web_stop().await?;
         }
-        if auth_key.is_some() || !matches!(self.status().endpoint, Endpoint::Stopped | Endpoint::Starting) {
+        if auth_key.is_some() || !matches!(self.0.state.locked().status.endpoint, Endpoint::Stopped | Endpoint::Starting) {
             self.apply_tailscale(&settings, auth_key).await?;
         }
         *current = settings;
@@ -466,7 +435,7 @@ impl Node {
     pub async fn start_web(&self, port: u16, token: &str) -> Result<String> {
         let settings = self.0.tailscale.lock().await;
         let system_installed = settings.mode == TailscaleMode::System && which("tailscale").is_some();
-        let mode = web_mode(settings.mode, &self.status().builtin_tailscale, system_installed)?;
+        let mode = web_mode(settings.mode, &self.0.state.locked().status.builtin_tailscale, system_installed)?;
         self.network()?.web_start(mode, port, token).await
     }
 
@@ -487,12 +456,12 @@ impl Node {
             TailscaleMode::Off => return fail(Errc::Unsupported, "Tailscale discovery is off"),
             _ => return fail(Errc::Unsupported, "Unsupported Tailscale mode"),
         };
-        let port = self.tailscale_port()?;
+        let port = self.listening_port().ok_or_else(not_running)?;
         let found = self.network()?.scan_tailscale(executable.as_deref(), port).await.map(|found| {
-            let others: Vec<NearbyPeer> = found.into_iter().filter(|peer| peer.key != self.0.key).collect();
-            let count = others.len();
-            others.into_iter().for_each(|peer| self.0.peers.found(peer));
-            count
+            found.filter(|peer| peer.key != self.0.key).fold(0, |count, peer| {
+                self.0.peers.locked().found(peer);
+                count + 1
+            })
         });
         self.status_with(|s| {
             s.tailscale = match &found {
@@ -546,7 +515,7 @@ impl Node {
 
     async fn deliver_waiting(&self, conn: &Connection) {
         let grants = &self.0.grants;
-        let peer = conn.remote();
+        let peer = conn.peer;
         let waiting: Vec<_> = grants.undelivered.locked().extract_if(|_, holder| *holder == peer).collect();
         for (id, holder) in waiting {
             let fresh = match grants.store.renew(&id, &holder, self.now_ms()) {
@@ -613,9 +582,7 @@ impl Node {
     }
 
     pub fn add_protocol(&self, protocol: AddedProtocol) {
-        let added = &mut self.0.state.locked().added;
-        added.retain(|known| known.label() != protocol.label());
-        added.push(protocol);
+        protocol.register(&mut self.0.state.locked().added);
     }
 
     pub async fn open_stream(&self, peer: NodeId, name: &'static str, version: u32) -> Result<Stream> { extra::open(self, peer, name, version).await }
@@ -632,37 +599,28 @@ impl Node {
             .filter(|(_, scopes)| scopes.iter().any(|scope| scope.resource == *resource && scope.actions.contains(action)))
             .map(|(root, _)| root)
             .collect();
-        self.peers().into_iter().filter(|peer| peer.online && granting.contains(&peer.key)).map(|peer| peer.key).collect()
+        self.0.peers.locked().saved(|peer| (peer.online && granting.contains(&peer.key)).then_some(peer.key))
     }
 
     pub fn shared_folders(&self) -> Vec<SharedFolder> {
-        let mut out: Vec<SharedFolder> = Vec::new();
+        let mut folders = BTreeMap::new();
         for (peer, scope) in self.live_received().flat_map(|(root, scopes)| scopes.into_iter().map(move |scope| (root, scope))) {
             let Resource::Folder { path } = scope.resource else { continue };
-            let can_write = scope.actions.contains(&Action::Write);
-            match out.iter_mut().find(|folder| folder.peer == peer && folder.path == path) {
-                Some(folder) => folder.can_write |= can_write,
-                None => out.push(SharedFolder { peer, path, can_write }),
-            }
+            *folders.entry((peer, path)).or_default() |= scope.actions.contains(&Action::Write);
         }
-        out.sort_by(|a, b| a.peer.to_string().cmp(&b.peer.to_string()).then_with(|| a.path.cmp(&b.path)));
-        out
-    }
-
-    pub async fn list_folder(&self, peer: &str, folder: &str, path: &str) -> Result<Vec<FolderEntry>> { folder::list_remote(self, Self::parse_key(peer)?, folder, path).await }
-
-    pub async fn read_folder_file(&self, peer: &str, folder: &str, path: &str) -> Result<Vec<u8>> { folder::read_remote(self, Self::parse_key(peer)?, folder, path).await }
-
-    pub async fn write_folder_file(&self, peer: &str, folder: &str, path: &str, bytes: &[u8]) -> Result<()> {
-        folder::write_remote(self, Self::parse_key(peer)?, folder, path, bytes).await
+        folders.into_iter().map(|((peer, path), can_write)| SharedFolder { peer, path, can_write }).collect()
     }
 
     pub async fn list_remote(&self, peer: &str) -> Result<Vec<RemoteSession>> {
-        let peer = Self::parse_key(peer)?;
+        self.refresh_sessions(Self::parse_key(peer)?, <[RemoteSession]>::to_vec).await
+    }
+
+    async fn refresh_sessions<T>(&self, peer: NodeId, read: impl FnOnce(&[RemoteSession]) -> T) -> Result<T> {
         let sessions = session::list(self, peer).await?;
-        self.0.remote.locked().insert(peer, sessions.clone());
+        let result = read(&sessions);
+        self.0.remote.locked().insert(peer, sessions);
         self.changed();
-        Ok(sessions)
+        Ok(result)
     }
 
     pub fn remote_sessions(&self) -> Vec<RemoteSession> {
@@ -676,7 +634,7 @@ impl Node {
     pub async fn fork_remote(&self, peer: &str, session: &str) -> Result<String> {
         let peer = Self::parse_key(peer)?;
         let (conn, _, seed) = session::subscribe(self, peer, session).await?;
-        conn.close(0, b"closed");
+        conn.close(0, "closed");
         let new_id = omgui_id::unique(&format!("{session}-fork"));
         seed.fork(self.0.sessions.library.store(), &new_id, peer, self.key())?;
         Ok(new_id)

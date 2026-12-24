@@ -1,7 +1,9 @@
 #[cfg(unix)]
 use tokio::process::Command;
 use super::*;
+use crate::park;
 use serde_json::json;
+use tokio::io::AsyncReadExt;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt as _;
 #[cfg(windows)]
@@ -9,57 +11,55 @@ use std::os::windows::process::ExitStatusExt as _;
 use std::sync::atomic::AtomicBool;
 use std::task::{Context, Poll, Wake, Waker};
 
-struct TestFraming;
+const FRAMING: crate::jsonrpc::JsonRpc2 = crate::jsonrpc::JsonRpc2 { header: false };
 
-impl Framing for TestFraming {
-    fn request(&self, id: &Json, method: &str, params: Json) -> Json { json!({ "id": id, "method": method, "params": params }) }
-    fn response(&self, id: Json, _: &str, result: Result<Json>) -> Json {
-        json!({ "id": id, "result": result.unwrap() })
-    }
-    fn classify(&self, msg: Json, _: &dyn Fn(&str) -> bool) -> Option<Incoming> {
-        if msg.is_number() {
-            return Some(Incoming::Notification { method: "test".to_owned(), params: msg });
-        }
-        Some(Incoming::Response { id: id_key(&msg["id"]), result: Ok(msg["result"].clone()) })
+fn failed_process(code: u8, stderr: &str) -> Exit {
+    #[cfg(unix)]
+    let status = ExitStatus::from_raw(i32::from(code) << 8);
+    #[cfg(windows)]
+    let status = ExitStatus::from_raw(u32::from(code));
+    Exit { status: Some(status), stderr: stderr.into(), stream_failure: None, cause: ExitCause::Other }
+}
+
+fn assert_exit(expected: &Exit, error: RpcError) {
+    let RpcError::Exited { status, stderr, stream_failure, cause } = error else {
+        panic!("expected an exit error, got {error:?}");
+    };
+    assert_eq!(status, expected.status);
+    assert_eq!(stderr, expected.stderr);
+    assert_eq!(stream_failure, expected.stream_failure);
+    assert_eq!(cause, expected.cause);
+}
+
+struct WakeFlag(AtomicBool, std::sync::Weak<Core>);
+
+impl Wake for WakeFlag {
+    fn wake(self: Arc<Self>) {
+        assert!(self.1.upgrade().unwrap().state.try_lock().is_ok(), "RPC must release state before waking a caller");
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
-struct TestInbound;
-
-#[async_trait]
-impl Inbound for TestInbound {
-    async fn on_notification(&self, _: &str, _: Json) {}
-    async fn on_closed(&self, _: Option<ExitStatus>, _: &str) {}
+#[tokio::test]
+async fn replies_wake_callers_outside_the_state_lock() {
+    let (core, _frames) = Core::channel(FRAMING);
+    let mut pending = std::pin::pin!(core.begin_request_as(json!("current"), "test", Json::Null).unwrap());
+    let wake = Arc::new(WakeFlag(AtomicBool::new(false), Arc::downgrade(&core)));
+    let waker = Waker::from(wake.clone());
+    assert!(pending.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+    let inbound = Arc::new(wire::WireCall::default());
+    core.dispatch(br#"{"id":"current","result":"ready"}"#, &inbound).await;
+    assert!(wake.0.load(Ordering::Relaxed));
+    assert_eq!(pending.await.unwrap(), "ready");
 }
 
 #[test]
 fn failed_writes_release_output_before_reporting_exit() {
-    #[derive(Default)]
-    struct WakeFlag(AtomicBool);
-
-    impl Wake for WakeFlag {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-
-    #[cfg(unix)]
-    let status = ExitStatus::from_raw(1 << 8);
-    #[cfg(windows)]
-    let status = ExitStatus::from_raw(1);
-    let exit = Arc::new(Exit { status: Some(status), stderr: "test process failed".to_owned(), stream_failure: None, cause: ExitCause::Other });
-    let assert_exit = |error| match error {
-        RpcError::Exited { status, stderr, .. } => {
-            assert_eq!(status, exit.status);
-            assert_eq!(stderr, exit.stderr);
-        }
-        other => panic!("expected an exit error, got {other:?}"),
-    };
-
+    let exit = Arc::new(failed_process(1, "test process failed"));
     for sender_present in [false, true] {
-        let (core, frames) = Core::channel(TestFraming);
+        let (core, frames) = Core::channel(FRAMING);
         let mut pending = std::pin::pin!(core.begin_request_as(json!("pending"), "test", Json::Null).unwrap());
-        let wake = Arc::new(WakeFlag::default());
+        let wake = Arc::new(WakeFlag(AtomicBool::new(false), Arc::downgrade(&core)));
         let waker = Waker::from(wake.clone());
         let mut cx = Context::from_waker(&waker);
         assert!(pending.as_mut().poll(&mut cx).is_pending());
@@ -75,48 +75,39 @@ fn failed_writes_release_output_before_reporting_exit() {
             std::thread::scope(|scope| scope.spawn(|| core.exited(&exit)).join().unwrap());
             Err(core.gone())
         });
-        assert_exit(failed_write.unwrap_err());
+        assert_exit(&exit, failed_write.unwrap_err());
+        assert_exit(&exit, core.send(&Json::Null, true).unwrap_err());
         assert!(wake.0.load(Ordering::Relaxed), "exit did not wake the pending request");
+        drop(core);
         let Poll::Ready(result) = pending.as_mut().poll(&mut cx) else {
             panic!("request was still pending after exit");
         };
-        assert_exit(result.unwrap_err());
-        assert_exit(core.send(&Json::Null, true).unwrap_err());
+        assert_exit(&exit, result.unwrap_err());
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn timed_out_and_aborted_requests_release_their_slots() {
-    let (core, mut frames) = Core::channel(TestFraming);
-    let rpc = Arc::new(StdioRpc {
-        core,
-        next: AtomicU64::new(0), kill: watch::channel(()).0,
-    });
-    let inbound: Arc<dyn Inbound> = Arc::new(TestInbound);
-    let request = {
-        let rpc = rpc.clone();
-        tokio::spawn(async move {
-            tokio::time::timeout(Duration::from_secs(1), rpc.request_as(json!("old"), "test", Json::Null)).await
-        })
-    };
+    let (core, mut frames) = Core::channel(FRAMING);
+    let rpc = Arc::new(StdioRpc { core, next: AtomicU64::new(0), kill: watch::channel(()).0 });
+    let inbound = Arc::new(wire::WireCall::default());
+    let timed = park(tokio::time::timeout(Duration::from_secs(1), rpc.request_as(json!("old"), "test", Json::Null)));
     assert!(frames.recv().await.is_some());
     assert!(rpc.core.state.locked().pending.contains_key("old"));
-    assert!(request.await.unwrap().is_err());
+    assert!(timed.await.is_err());
     assert!(rpc.core.state.locked().pending.is_empty());
 
-    let request = {
+    let start = |id: &'static str| {
         let rpc = rpc.clone();
-        tokio::spawn(async move { rpc.request_as(json!("cancelled"), "test", Json::Null).await })
+        tokio::spawn(async move { rpc.request_as(json!(id), "test", Json::Null).await })
     };
+    let request = start("cancelled");
     assert!(frames.recv().await.is_some());
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
     assert!(rpc.core.state.locked().pending.is_empty());
 
-    let request = {
-        let rpc = rpc.clone();
-        tokio::spawn(async move { rpc.request_as(json!("current"), "test", Json::Null).await })
-    };
+    let request = start("current");
     assert!(frames.recv().await.is_some());
     rpc.core.dispatch(br#"{"id":"old","result":null}"#, &inbound).await;
     rpc.core.dispatch(br#"{"id":"cancelled","result":null}"#, &inbound).await;
@@ -127,10 +118,14 @@ async fn timed_out_and_aborted_requests_release_their_slots() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn forced_shutdown_reaps_child_while_notification_delivery_is_blocked() {
-    use std::os::unix::process::ExitStatusExt;
+fn shell(script: &str, inbound: impl Inbound) -> StdioRpc {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", script]);
+    StdioRpc::spawn(cmd, FRAMING, Arc::new(inbound)).unwrap()
+}
 
+#[cfg(unix)]
+fn blocked_notifications(script: &str) -> (StdioRpc, mpsc::Receiver<Json>, watch::Receiver<u64>) {
     struct Notifications {
         events: mpsc::Sender<Json>,
         dispatching: watch::Sender<u64>,
@@ -148,12 +143,17 @@ async fn forced_shutdown_reaps_child_while_notification_delivery_is_blocked() {
         }
     }
 
-    let (events, mut received) = mpsc::channel(1);
-    let (dispatching, mut observed) = watch::channel(0);
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", "printf '%s\\n' 1 2 3 4; exec sleep 10"]);
-    let rpc = StdioRpc::spawn(cmd, TestFraming, Arc::new(Notifications { events, dispatching })).unwrap();
+    let (events, received) = mpsc::channel(1);
+    let (dispatching, observed) = watch::channel(0);
+    (shell(script, Notifications { events, dispatching }), received, observed)
+}
 
+#[cfg(unix)]
+#[tokio::test]
+async fn forced_shutdown_reaps_child_while_notification_delivery_is_blocked() {
+    let (rpc, mut received, mut observed) = blocked_notifications(
+        r#"printf '{"method":"test","params":%s}\n' 1 2 3 4; exec sleep 10"#,
+    );
     tokio::time::timeout(Duration::from_secs(3), async {
         drop(observed.wait_for(|&last| last == 2).await.unwrap());
         assert_eq!(received.recv().await, Some(json!(1)));
@@ -172,69 +172,36 @@ async fn forced_shutdown_reaps_child_while_notification_delivery_is_blocked() {
 #[cfg(unix)]
 #[tokio::test]
 async fn natural_child_exit_resolves_pending_requests_even_when_stdout_dispatch_is_blocked() {
-    struct Notifications(mpsc::Sender<Json>, Arc<tokio::sync::Notify>);
-
-    #[async_trait]
-    impl Inbound for Notifications {
-        async fn on_notification(&self, _: &str, params: Json) {
-            if params == 2 { self.1.notify_one(); }
-            let _ = self.0.send(params).await;
-        }
-        async fn on_closed(&self, _: Option<ExitStatus>, _: &str) {}
-    }
-
-    let (events, _received) = mpsc::channel(1);
-    let dispatching = Arc::new(tokio::sync::Notify::new());
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", "read -r frame; printf '%s\\n' 1 2; read -r finish; exit 7"]);
-    let rpc = StdioRpc::spawn(cmd, TestFraming, Arc::new(Notifications(events, dispatching.clone()))).unwrap();
+    let (rpc, received, mut observed) = blocked_notifications(
+        r#"read -r frame; printf '{"method":"test","params":%s}\n' 1 2; read -r finish; exit 7"#,
+    );
     let error = tokio::time::timeout(Duration::from_secs(3), async {
         let pending = rpc.begin_request_as(json!(1), "test", Json::Null).unwrap();
-        dispatching.notified().await;
+        drop(observed.wait_for(|&last| last == 2).await.unwrap());
         rpc.send(&json!(2)).unwrap();
         pending.await
     }).await.expect("a full event queue must not hide the child's exit").unwrap_err();
+    drop(received);
     assert!(matches!(error, RpcError::Exited { status: Some(status), cause: ExitCause::Other, .. } if status.code() == Some(7)));
 }
 
 #[tokio::test]
 async fn duplicate_live_host_calls_keep_the_original_owner() {
-    struct Calls(mpsc::UnboundedSender<(&'static str, oneshot::Receiver<()>)>);
+    use oneshot::error::TryRecvError;
+    let mut wire = Wire::new(FRAMING);
+    let (release, mut original) = wire.hold(br#"{"id":"same","method":"host_tool_call","params":"original"}"#).await;
+    let mut duplicate = wire.dispatch(br#"{"id":"same","method":"host_tool_call","params":"duplicate"}"#).await;
+    assert_eq!(duplicate.try_recv(), Err(TryRecvError::Closed), "duplicate should be dropped without spawning a handler");
+    let _ = wire.dispatch(br#"{"id":"unique","method":"host_tool_call","params":{"id":"unique","label":"control"}}"#).await.await;
+    let response: Json = serde_json::from_slice(&wire.peer.try_recv().unwrap()).unwrap();
+    assert_eq!(response, json!({"id":"unique","result":{"type":"host_tool_result","id":"unique","result":"control"}}));
+    assert_eq!(original.try_recv(), Err(TryRecvError::Empty));
 
-    #[async_trait]
-    impl Inbound for Calls {
-        async fn on_request(&self, _: &str, params: Json) -> Result<Json> {
-            if params == "control" {
-                return Ok(params);
-            }
-            let (alive, receiver) = oneshot::channel();
-            let name = if params == "original" { "original" } else { "duplicate" };
-            self.0.send((name, receiver)).unwrap();
-            std::future::pending::<()>().await;
-            drop(alive);
-            Ok(params)
-        }
-
-        async fn on_notification(&self, _: &str, _: Json) {}
-        async fn on_closed(&self, _: Option<ExitStatus>, _: &str) {}
-    }
-
-    let (core, mut frames) = Core::channel(TestFraming);
-    let (started, mut active) = mpsc::unbounded_channel();
-    let inbound: Arc<dyn Inbound> = Arc::new(Calls(started));
-    core.serve(json!("same"), "host_tool_call".into(), json!("original"), inbound.clone());
-    let (name, mut original) = active.recv().await.unwrap();
-    assert_eq!(name, "original");
-    core.serve(json!("same"), "host_tool_call".into(), json!("duplicate"), inbound.clone());
-    core.serve(json!("unique"), "host_tool_call".into(), json!("control"), inbound);
-    let response: Json = serde_json::from_slice(&frames.recv().await.unwrap()).unwrap();
-    assert_eq!(response, json!({"id":"unique","result":"control"}));
-
-    core.exited(&Arc::new(Exit { status: None, stderr: String::new(), stream_failure: None, cause: ExitCause::Other }));
-    tokio::task::yield_now().await;
-    let duplicates: Vec<_> = std::iter::from_fn(|| active.try_recv().ok()).map(|(name, _)| name).collect();
-    let original_stopped = matches!(original.try_recv(), Err(oneshot::error::TryRecvError::Closed));
-    assert_eq!((duplicates, original_stopped), (vec![], true), "shutdown must stop the original without starting the duplicate");
+    wire.core.exited(&Arc::new(Exit { status: None, stderr: String::new(), stream_failure: None, cause: ExitCause::Other }));
+    let stopped = tokio::time::timeout(Duration::from_secs(3), original).await.expect("shutdown must stop the original");
+    assert!(stopped.is_err());
+    assert!(release.is_closed());
+    assert!(matches!(wire.peer.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
 }
 
 #[tokio::test]
@@ -258,11 +225,9 @@ async fn numeric_and_string_host_call_ids_can_reply_independently() {
 
 #[tokio::test]
 async fn transport_exit_releases_a_pending_stdin_write() {
-    use tokio::io::AsyncReadExt;
-
     let (mut input, mut peer) = tokio::io::duplex(1);
     let writer = async move { let _ = input.write_all(b"ok").await; };
-    let core = Core { framing: TestFraming, out: Mutex::default(), state: Mutex::default() };
+    let core = Core { framing: FRAMING, out: Mutex::default(), state: Mutex::default() };
     let status = async {
         let mut first = [0u8];
         peer.read_exact(&mut first).await.unwrap();
@@ -288,14 +253,14 @@ impl Framing for PausedReply {
             self.started.send(()).unwrap();
             self.resume.locked().recv_timeout(Duration::from_secs(3)).expect("release reply construction");
         }
-        TestFraming.response(id, method, result)
+        FRAMING.response(id, method, result)
     }
 
-    fn classify(&self, mut msg: Json, _: &dyn Fn(&str) -> bool) -> Option<Incoming> {
-        if let Some(method) = msg["method"].as_str().map(str::to_owned) {
-            return Some(Incoming::Request { id: msg["id"].take(), method, params: msg["params"].take() });
+    fn classify(&self, mut msg: Json, is_pending: &dyn Fn(&str) -> bool) -> Option<Incoming> {
+        if let Some(id) = msg.get_mut("cancel") {
+            return Some(Incoming::Cancel { id: id.take() });
         }
-        Some(Incoming::Cancel { id: msg["cancel"].take() })
+        FRAMING.classify(msg, is_pending)
     }
 }
 
@@ -339,22 +304,9 @@ async fn check_paused_reply(cancel: Option<&[u8]>) {
 
 #[tokio::test]
 async fn requests_during_stderr_drain_receive_final_exit_diagnostics() {
-    use tokio::io::AsyncReadExt;
-
-    #[cfg(unix)]
-    let status = ExitStatus::from_raw(7 << 8);
-    #[cfg(windows)]
-    let status = ExitStatus::from_raw(7);
-    let assert_diagnostic = |err| match err {
-        RpcError::Exited { status: received, stderr, .. } => {
-            assert_eq!(received, Some(status));
-            assert_eq!(stderr, "final stderr");
-        }
-        other => panic!("expected exit diagnostics, got {other:?}"),
-    };
-
+    let exit = failed_process(7, "final stderr");
     tokio::time::timeout(Duration::from_secs(3), async {
-        let (core, mut lines) = Core::channel(TestFraming);
+        let (core, mut lines) = Core::channel(FRAMING);
         let (mut stdin, mut peer) = tokio::io::duplex(1);
         let (exiting, exited) = oneshot::channel();
         let (draining, drain_started) = oneshot::channel();
@@ -378,43 +330,40 @@ async fn requests_during_stderr_drain_receive_final_exit_diagnostics() {
         let mut first = [0u8];
         peer.read_exact(&mut first).await.unwrap();
         assert_eq!(first, *b"0");
-        exiting.send(status).unwrap();
+        exiting.send(exit.status.unwrap()).unwrap();
         drain_started.await.unwrap();
         assert_eq!(peer.read(&mut first).await.unwrap(), 0, "stdin must already be closed during stderr drain");
 
-        let mut overlap = std::pin::pin!(core.begin_request_as(json!(1), "test", Json::Null)
+        let overlap = park(core.begin_request_as(json!(1), "test", Json::Null)
             .expect("a request during stderr drain should wait for the diagnostic"));
-        assert!(overlap.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
         release.send(()).unwrap();
-        assert_diagnostic(overlap.await.unwrap_err());
+        assert_exit(&exit, overlap.await.unwrap_err());
         transport.await.unwrap();
-        assert_diagnostic(core.begin_request_as(json!(2), "test", Json::Null).err().expect("request after exit"));
+        assert_exit(&exit, core.begin_request_as(json!(2), "test", Json::Null).err().expect("request after exit"));
     }).await.expect("transport should close stdin and finish diagnostics");
+}
+
+#[cfg(unix)]
+async fn failed_request(script: &str) -> (RpcError, String) {
+    let rpc = shell(script, wire::WireCall::default());
+    let error = tokio::time::timeout(Duration::from_secs(3), rpc.request_as(json!(1), "test", Json::Null))
+        .await.expect("a pending command must receive the exit diagnostic").unwrap_err();
+    (error, rpc.disconnect_reason().unwrap())
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn losing_stdout_rejects_pending_commands_even_when_the_process_keeps_running() {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", "read -r frame; exec 1>&-; read -r another"]);
-    let rpc = StdioRpc::spawn(cmd, TestFraming, Arc::new(TestInbound)).unwrap();
-    let error = tokio::time::timeout(Duration::from_secs(3), rpc.request_as(json!(1), "test", Json::Null))
-        .await.expect("a pending command must not hang after stdout closes").unwrap_err();
+    let (error, reason) = failed_request("read -r frame; exec 1>&-; read -r another").await;
     assert!(matches!(&error, RpcError::Exited { stream_failure: Some(cause), cause: ExitCause::StreamCleanup, .. } if cause == "the harness output stream closed"));
-    let reason = rpc.disconnect_reason().unwrap();
     assert!(reason.contains("OMGUI stopped") && !reason.contains("oomd"), "{reason}");
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn sigkill_without_a_managed_group_stays_unknown_even_with_suggestive_stderr() {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", "read -r frame; echo 'systemd-oomd: private detail' >&2; kill -KILL $$"]);
-    let rpc = StdioRpc::spawn(cmd, TestFraming, Arc::new(TestInbound)).unwrap();
-    let error = tokio::time::timeout(Duration::from_secs(3), rpc.request_as(json!(1), "test", Json::Null))
-        .await.expect("a pending command must receive the SIGKILL diagnostic").unwrap_err();
+    let (error, reason) = failed_request("read -r frame; echo 'systemd-oomd: private detail' >&2; kill -KILL $$").await;
     assert!(matches!(error, RpcError::Exited { cause: ExitCause::UnknownKill, .. }));
-    let reason = rpc.disconnect_reason().unwrap();
     assert!(reason.contains("SIGKILL") && reason.contains("unknown source") && !reason.contains("oomd"), "{reason}");
     let startup = startup_error("omp", "ready", error);
     assert!(startup.message.contains("unknown source") && !startup.message.contains("private detail"));

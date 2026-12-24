@@ -1,26 +1,17 @@
+use super::{NO_ATTRS, insert};
 use omgui_session_view::activity_timeline::*;
 use omgui_journal::usage::{USAGE_MODE, UsageMode};
 use omgui_core::DomEdit;
 use omgui_core_api::{Dom, ElementKind as E, NodeId, attr};
-use omgui_core_api::{Draft, IntoAttrs, Value};
-
-const NO_ATTRS: [(&str, Value); 0] = [];
-
-fn insert(dom: &mut Dom, parent: NodeId, kind: E, attrs: impl IntoAttrs, text: &str) -> NodeId {
-    dom.commit(Draft::insert(parent, kind, attrs, text), 0).unwrap().node
-}
+use omgui_core_api::{Draft, Value};
 
 fn session(harness: &str) -> (Dom, NodeId) {
-    let mut dom = Dom::new();
-    let root = insert(&mut dom, omgui_core_api::DOCUMENT, E::Session, [
-        (attr::ID, Value::from("local")), (attr::HARNESS, harness.into()), (attr::NODE, "fixture".into()),
-        (attr::CREATED, 1_i64.into()),
-    ], "");
-    (dom, root)
+    super::session_root("local", harness, "fixture", 1, 0)
 }
 
 fn row(update: &TimelineUpdate, id: NodeId) -> &ActivityRow {
-    update.rows.iter().find(|row| row.id == id.to_string()).unwrap()
+    let id = id.to_string();
+    update.rows.iter().find(|row| row.id == id).unwrap()
 }
 
 #[test]
@@ -53,24 +44,23 @@ fn canonical_nesting_preserves_parallel_intervals_and_missing_relationships() {
     let update = snapshot(&dom);
     assert_eq!(row(&update, turn).chat, Some(user.to_string()));
     assert_eq!(row(&update, turn).status.as_deref(), Some("cancelled"));
-    assert_eq!(row(&update, failed).status.as_deref(), Some("error"));
-    assert_eq!(row(&update, second).status.as_deref(), Some("cancelled"));
-    assert_eq!((row(&update, failed).started, row(&update, failed).duration_ms), (Some(10), Some(14)));
-    assert_eq!((row(&update, second).started, row(&update, second).duration_ms), (Some(10), Some(20)));
-    assert_eq!(row(&update, waiting).status.as_deref(), Some("waiting"));
-    assert_eq!(row(&update, waiting).chat, Some(failed.to_string()));
-    assert_eq!(row(&update, waiting).started, None);
-    assert_eq!(row(&update, waiting).ended, None);
+    for (id, status, duration) in [(failed, "error", 14), (second, "cancelled", 20)] {
+        let call = row(&update, id);
+        assert_eq!((call.status.as_deref(), call.started, call.duration_ms), (Some(status), Some(10), Some(duration)));
+    }
+    let decision = row(&update, waiting);
+    assert_eq!((decision.status.as_deref(), decision.started, decision.ended), (Some("waiting"), None, None));
+    assert_eq!(decision.chat, Some(failed.to_string()));
     assert_eq!(row(&update, wrong_turn).parent, Some(other_turn.to_string()));
-    assert_eq!(row(&update, wrong_turn).chat, None);
-    assert_eq!(row(&update, nested).ancestors, [failed.to_string(), turn.to_string()]);
-    assert_eq!(row(&update, nested).chat, None);
-    assert_eq!(row(&update, linked).ancestors, [failed.to_string(), turn.to_string()]);
-    assert_eq!(row(&update, linked).chat, Some(linked.to_string()));
-    assert_eq!(row(&update, mirrored).chat, None);
-    assert_eq!(row(&update, unattached).turn, None);
-    assert_eq!(row(&update, unattached).parent, None);
-    assert_eq!(row(&update, unattached).chat, Some(unattached.to_string()));
+    for (id, chat) in [(nested, None), (linked, Some(linked.to_string()))] {
+        let child = row(&update, id);
+        assert_eq!(child.ancestors, [failed.to_string(), turn.to_string()]);
+        assert_eq!(child.chat, chat);
+    }
+    for id in [wrong_turn, mirrored] { assert_eq!(row(&update, id).chat, None); }
+    let standalone = row(&update, unattached);
+    assert!(standalone.turn.is_none() && standalone.parent.is_none());
+    assert_eq!(standalone.chat, Some(unattached.to_string()));
     assert_eq!(row(&update, notice).ancestors, [nested.to_string(), failed.to_string(), turn.to_string()]);
     assert_eq!(row(&update, notice).detail.as_deref(), Some("Quota exceeded"));
     assert!(!update.rows.iter().any(|row| row.id == hidden.to_string()));
@@ -150,9 +140,9 @@ fn token_scopes_and_native_model_blocks_remain_separate() {
     let usage = row(&before, turn).usage.unwrap();
     assert_eq!((usage.mode, usage.input, usage.cache_read, usage.total), (UsageMode::Step, Some(14), None, None));
     assert_eq!(row(&before, reply).usage.unwrap().input, Some(50));
-    assert_eq!(row(&before, reply).usage_group, Some(thinking.to_string()));
-    assert_eq!(row(&before, thinking).usage_group, Some(thinking.to_string()));
-    assert_eq!(row(&before, independent).usage_group, Some(independent.to_string()));
+    for (id, group) in [(reply, thinking), (thinking, thinking), (independent, independent)] {
+        assert_eq!(row(&before, id).usage_group, Some(group.to_string()));
+    }
     assert_eq!(row(&before, job).usage.unwrap().total, Some(90));
     assert!(!serde_json::to_string(&before).unwrap().contains("native-model-secret"));
 

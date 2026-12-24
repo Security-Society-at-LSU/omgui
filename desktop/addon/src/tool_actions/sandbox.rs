@@ -1,15 +1,16 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use napi::{Error, Result, Status};
+use napi::Result;
 use napi_derive::napi;
 use crate::runtime::AppHandle;
 use omgui_harness_api::workspace::CloseHook;
 use omgui_bus::SessionWriter;
 use omgui_harness_runtime::{HarnessSession, SessionConfig};
 use omgui_core_api::{Dom, Node, SessionMode, attr};
-use omgui_sandbox::isolation::apply_patch_verified;
+use omgui_sandbox::isolation::{PatchFile, apply_patch_verified};
+use omgui_util_api::text::{clip, first_line};
 use omgui_sandbox::{Admission, Approvals, Availability, Cancel, CancelTrigger, Observer, OpenJournal, ProviderStatus, RunEntry, RunLog, RunState, SandboxEvent, SandboxKind, SandboxService, TOOL};
 use omgui_tools_api::CallCtx;
 use omgui_settings::app::ConfigStore;
@@ -20,9 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::runtime::Lease;
 use crate::configuration::preferences;
-use omgui_napi::{blocking, operation_error};
-use crate::tool_actions::Tools;
-use crate::tool_actions::tools::{ProviderRow, provider_row};
+use omgui_napi::{blocking, invalid, invalid_if, Operation};
+use crate::tool_actions::tools::word;
 
 const MAX_SSH_HOSTS: usize = 64;
 const MAX_RUNS: usize = 64;
@@ -30,45 +30,27 @@ const MAX_FILES: usize = 256;
 const MAX_MESSAGE: usize = 32 * 1024;
 const MAX_PATCH: usize = 1024 * 1024;
 
-const DESKTOP_KINDS: [SandboxKind; 4] = [SandboxKind::Local, SandboxKind::Docker, SandboxKind::Firecracker, SandboxKind::Vm];
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SettingsView<'a> {
-    docker_image: &'a str,
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Edit<Image = String, File = String, Hosts = Vec<String>> {
+    docker_image: Image,
     docker_network: bool,
-    firecracker_kernel: &'a Path,
-    firecracker_rootfs: &'a Path,
-    vm_disk: &'a Path,
-    vm_kernel: &'a Path,
-    ssh_hosts: &'a [String],
+    firecracker_kernel: File,
+    firecracker_rootfs: File,
+    vm_disk: File,
+    vm_kernel: File,
+    ssh_hosts: Hosts,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot<'a> {
-    settings: SettingsView<'a>,
+    settings: Edit<&'a str, &'a Path, &'a [String]>,
     revision: String,
     default_image: String,
     isolation_backend: &'static str,
-    statuses: Vec<ProviderRow>,
-    runs: &'a [RunRow],
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Edit {
-    docker_image: String,
-    docker_network: bool,
-    firecracker_kernel: String,
-    firecracker_rootfs: String,
-    vm_disk: String,
-    vm_kernel: String,
-    ssh_hosts: Vec<String>,
-}
-
-fn plain(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 255 && !value.starts_with('-') && !value.chars().any(|c| c.is_control() || c.is_whitespace())
+    statuses: &'a [ProviderRow],
+    runs: &'a [RunView<Summary>],
 }
 
 fn guest_path(value: String) -> std::result::Result<Option<PathBuf>, &'static str> {
@@ -81,8 +63,8 @@ fn guest_path(value: String) -> std::result::Result<Option<PathBuf>, &'static st
 
 fn apply(edit: Edit) -> std::result::Result<SandboxSettings, &'static str> {
     let image = edit.docker_image.trim();
-    if !image.is_empty() && !plain(image) { return Err("The image must be one name without spaces"); }
-    if edit.ssh_hosts.len() > MAX_SSH_HOSTS || !edit.ssh_hosts.iter().all(|host| plain(host)) { return Err("Each SSH host must be one alias without spaces"); }
+    if !image.is_empty() && !word(image, 255) { return Err("The image must be one name without spaces"); }
+    if edit.ssh_hosts.len() > MAX_SSH_HOSTS || !edit.ssh_hosts.iter().all(|host| word(host, 255)) { return Err("Each SSH host must be one alias without spaces"); }
     Ok(SandboxSettings {
         docker_image: if image.is_empty() { omgui_settings::app::default_sandbox().docker_image } else { image.to_owned() },
         docker_network: edit.docker_network,
@@ -94,37 +76,45 @@ fn apply(edit: Edit) -> std::result::Result<SandboxSettings, &'static str> {
     })
 }
 
-async fn probe(config: SandboxSettings) -> Vec<omgui_sandbox::ProviderStatus> {
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ProviderRow { kind: SandboxKind, label: &'static str, availability: Availability, detail: String }
+
+fn provider(kind: SandboxKind) -> (&'static str, Option<&'static str>) {
+    match kind {
+        SandboxKind::Local => ("Local", None),
+        SandboxKind::Docker => ("Docker", None),
+        SandboxKind::Firecracker => ("Firecracker", None),
+        SandboxKind::Vm => ("QEMU", None),
+        SandboxKind::Ssh => ("SSH host", Some("Desktop sessions don't run sandbox workers over SSH: their commands can't be reviewed or audited here.")),
+        SandboxKind::Peer => ("Peer", Some("Peer sandbox runs need a peer grant and the peer service, which desktop sessions don't start.")),
+    }
+}
+
+async fn probe(config: SandboxSettings) -> Arc<[ProviderRow]> {
     let journal: OpenJournal = Arc::new(|_: &str| Err(omgui_util_api::error::err(Errc::Unsupported, "sandbox runs aren't available here")));
-    SandboxService::new(config, journal).probe().await
+    SandboxService::new(config, journal).probe().await.into_iter().map(desktop_status).collect()
 }
 
 fn load(lease: &Lease) -> Result<SandboxSettings> {
-    ConfigStore::in_dir(lease.data_dir()).load().map(|config| config.sandbox).map_err(|e| operation_error("Read sandbox settings", e))
+    ConfigStore::in_dir(lease.data_dir()).into_config().map(|config| config.sandbox).operation("Read sandbox settings")
 }
 
-fn desktop_status(mut status: ProviderStatus) -> ProviderStatus {
-    let reason = match status.kind {
-        SandboxKind::Local | SandboxKind::Docker | SandboxKind::Firecracker | SandboxKind::Vm => None,
-        SandboxKind::Ssh => Some("Desktop sessions don't run sandbox workers over SSH: their commands can't be reviewed or audited here."),
-        SandboxKind::Peer => Some("Peer sandbox runs need a peer grant and the peer service, which desktop sessions don't start."),
-    };
-    if let Some(reason) = reason {
-        status.availability = Availability::Unavailable;
-        status.detail = reason.to_owned();
+fn desktop_status(ProviderStatus { kind, availability, detail }: ProviderStatus) -> ProviderRow {
+    let (label, blocked) = provider(kind);
+    match blocked {
+        Some(reason) => ProviderRow { kind, label, availability: Availability::Unavailable, detail: reason.into() },
+        None => ProviderRow { kind, label, availability, detail },
     }
-    status
 }
-
-fn visible(statuses: Vec<ProviderStatus>) -> Vec<ProviderStatus> { statuses.into_iter().map(desktop_status).collect() }
 
 #[derive(Default)]
 struct Board {
     runs: Mutex<RunLog>,
     writers: Mutex<HashMap<String, Arc<SessionWriter>>>,
-    applying: Mutex<Option<u64>>,
+    applying: Mutex<()>,
     settled: tokio::sync::Notify,
-    closers: Mutex<HashMap<String, Box<dyn Send + Sync>>>,
+    closers: Mutex<HashMap<String, omgui_app::CloseRegistration>>,
 }
 
 static BOARDS: LazyLock<Mutex<HashMap<PathBuf, Arc<Board>>>> = LazyLock::new(Mutex::default);
@@ -146,7 +136,6 @@ impl Board {
     fn follow(self: &Arc<Self>, app: &AppHandle, session: &str, cancel: CancelTrigger) {
         let board = Arc::downgrade(self);
         let parent = session.to_owned();
-        let key = parent.clone();
         let hook: CloseHook = Arc::new(move || {
             let board = board.clone();
             let parent = parent.clone();
@@ -156,7 +145,7 @@ impl Board {
                 if let Some(board) = board.upgrade() { board.idle(&parent).await; }
             })
         });
-        self.closers.locked().insert(key, Box::new(app.on_close(session, hook)));
+        self.closers.locked().insert(session.to_owned(), app.on_close(session, hook));
     }
 
     async fn idle(&self, parent: &str) {
@@ -169,189 +158,119 @@ impl Board {
         }
     }
 
-    fn rows(&self) -> Vec<RunRow> { self.runs.locked().entries().iter().rev().map(RunRow::of).collect() }
+    fn rows(&self) -> Vec<RunView<Summary>> {
+        self.runs.locked().entries().iter().rev().map(|entry| {
+            run_view(entry, first_line(&entry.run.task, 200), 2048, |files, _, _| {
+                let mut summary = Summary { files: files.len(), ..Default::default() };
+                for file in files {
+                    summary.added += file.added;
+                    summary.removed += file.removed;
+                }
+                summary
+            })
+        }).collect()
+    }
 
     fn parent(&self, run: u64) -> Option<String> { self.runs.locked().get(run).map(|entry| entry.run.parent.clone()) }
 
-    fn detail(&self, run: u64) -> AppResult<RunDetail> {
+    fn detail(&self, run: u64) -> AppResult<RunView<Detail>> {
         let runs = self.runs.locked();
         let entry = runs.get(run).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "That sandbox run is no longer here"))?;
-        Ok(RunDetail::of(entry))
+        let task = clip(&entry.run.task, MAX_MESSAGE).to_owned();
+        Ok(run_view(entry, task, MAX_MESSAGE, |files, message, patch| Detail {
+            final_message: message.map(|message| clip(message, MAX_MESSAGE).to_owned()),
+            files: files[..files.len().min(MAX_FILES)].to_vec(),
+            files_total: files.len(),
+            patch: patch.map(|patch| clip(patch, MAX_PATCH).to_owned()),
+            patch_truncated: patch.is_some_and(|patch| patch.len() > MAX_PATCH),
+        }))
     }
 
-    fn claim(&self, run: u64) -> AppResult<Applying<'_>> {
-        let mut applying = self.applying.locked();
-        if applying.is_some() { return fail(Errc::Busy, "another sandbox patch is being applied") }
+    fn claim(&self, run: u64) -> AppResult<std::sync::MutexGuard<'_, ()>> {
+        let claim = match self.applying.try_lock() {
+            Ok(claim) => claim,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return fail(Errc::Busy, "another sandbox patch is being applied"),
+        };
         if self.runs.locked().get(run).is_none_or(|entry| entry.pending_patch().is_none()) {
             return fail(Errc::Conflict, "this run has no patch left to apply");
         }
-        *applying = Some(run);
-        Ok(Applying { board: self })
+        Ok(claim)
     }
-}
-
-struct Applying<'a> { board: &'a Board }
-
-impl Drop for Applying<'_> {
-    fn drop(&mut self) { *self.board.applying.locked() = None; }
-}
-
-fn kind_id(kind: SandboxKind) -> &'static str {
-    match kind {
-        SandboxKind::Local => "local",
-        SandboxKind::Docker => "docker",
-        SandboxKind::Firecracker => "firecracker",
-        SandboxKind::Vm => "vm",
-        SandboxKind::Ssh => "ssh",
-        SandboxKind::Peer => "peer",
-    }
-}
-
-fn kind_label(kind: SandboxKind) -> &'static str {
-    match kind {
-        SandboxKind::Local => "Local",
-        SandboxKind::Docker => "Docker",
-        SandboxKind::Firecracker => "Firecracker",
-        SandboxKind::Vm => "QEMU",
-        SandboxKind::Ssh => "SSH host",
-        SandboxKind::Peer => "Peer",
-    }
-}
-
-fn state_id(state: &RunState) -> &'static str {
-    match state {
-        RunState::Running => "running",
-        RunState::Finished { .. } => "finished",
-        RunState::Failed(_) => "failed",
-    }
-}
-
-fn clip(text: &str, max: usize) -> (String, bool) {
-    if text.len() <= max { return (text.to_owned(), false) }
-    let mut end = max;
-    while end > 0 && !text.is_char_boundary(end) { end -= 1 }
-    (text[..end].to_owned(), true)
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RunRow {
+struct RunView<T> {
     run: u64,
     parent: String,
     worker: String,
-    kind: &'static str,
+    kind: SandboxKind,
     label: &'static str,
     task: String,
     isolated: bool,
     workspace: String,
     state: &'static str,
     error: Option<String>,
-    files: usize,
-    added: usize,
-    removed: usize,
+    #[serde(flatten)]
+    result: T,
     pending: bool,
     applied: bool,
 }
 
-impl RunRow {
-    fn of(entry: &RunEntry) -> Self {
-        let run = &entry.run;
-        let (files, added, removed, applied, error) = match &entry.state {
-            RunState::Running => (0, 0, 0, false, None),
-            RunState::Failed(error) => (0, 0, 0, false, Some(clip(error, 2048).0)),
-            RunState::Finished { files, applied, .. } => {
-                (files.len(), files.iter().map(|file| file.added).sum(), files.iter().map(|file| file.removed).sum(), *applied, None)
-            }
-        };
-        Self {
-            run: run.run, parent: run.parent.clone(), worker: run.worker.clone(), kind: kind_id(run.kind), label: kind_label(run.kind),
-            task: omgui_util_api::text::first_line(&run.task, 200), isolated: run.isolated, workspace: run.workspace.display().to_string(),
-            state: state_id(&entry.state), error, files, added, removed, pending: entry.pending_patch().is_some(), applied,
-        }
-    }
-}
+#[derive(Serialize, Default)]
+struct Summary { files: usize, added: usize, removed: usize }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
-struct FileRow { path: String, added: usize, removed: usize, binary: bool }
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RunDetail {
-    run: u64,
-    parent: String,
-    worker: String,
-    kind: &'static str,
-    label: &'static str,
-    task: String,
-    isolated: bool,
-    workspace: String,
-    state: &'static str,
-    error: Option<String>,
+struct Detail {
     final_message: Option<String>,
-    files: Vec<FileRow>,
+    files: Vec<PatchFile>,
     files_total: usize,
     patch: Option<String>,
     patch_truncated: bool,
-    pending: bool,
-    applied: bool,
 }
 
-impl RunDetail {
-    fn of(entry: &RunEntry) -> Self {
-        let run = &entry.run;
-        let mut detail = Self {
-            run: run.run, parent: run.parent.clone(), worker: run.worker.clone(), kind: kind_id(run.kind), label: kind_label(run.kind),
-            task: clip(&run.task, MAX_MESSAGE).0, isolated: run.isolated, workspace: run.workspace.display().to_string(),
-            state: state_id(&entry.state), error: None, final_message: None, files: Vec::new(), files_total: 0,
-            patch: None, patch_truncated: false, pending: entry.pending_patch().is_some(), applied: false,
-        };
-        match &entry.state {
-            RunState::Running => {}
-            RunState::Failed(error) => detail.error = Some(clip(error, MAX_MESSAGE).0),
-            RunState::Finished { final_message, patch, files, applied } => {
-                detail.applied = *applied;
-                detail.final_message = final_message.as_deref().map(|message| clip(message, MAX_MESSAGE).0);
-                detail.files_total = files.len();
-                detail.files = files.iter().take(MAX_FILES).map(|file| FileRow {
-                    path: file.path.clone(), added: file.added, removed: file.removed, binary: file.binary,
-                }).collect();
-                if let Some(patch) = patch {
-                    let (shown, truncated) = clip(patch, MAX_PATCH);
-                    detail.patch = Some(shown);
-                    detail.patch_truncated = truncated;
-                }
-            }
+fn run_view<T: Default>(
+    entry: &RunEntry, task: String, error_limit: usize,
+    finished: impl FnOnce(&[PatchFile], Option<&str>, Option<&str>) -> T,
+) -> RunView<T> {
+    let run = &entry.run;
+    let (state, error, result, applied) = match &entry.state {
+        RunState::Running => ("running", None, T::default(), false),
+        RunState::Failed(error) => ("failed", Some(clip(error, error_limit).to_owned()), T::default(), false),
+        RunState::Finished { files, final_message, patch, applied } => {
+            ("finished", None, finished(files, final_message.as_deref(), patch.as_deref()), *applied)
         }
-        detail
+    };
+    RunView {
+        run: run.run, parent: run.parent.clone(), worker: run.worker.clone(), kind: run.kind, label: provider(run.kind).0,
+        task, isolated: run.isolated, workspace: run.workspace.display().to_string(), state, error, result,
+        pending: entry.pending_patch().is_some(), applied,
     }
 }
 
 fn service(app: &AppHandle, board: Arc<Board>, settings: SandboxSettings) -> SandboxService {
-    let library = Arc::clone(app.library());
     let journal: OpenJournal = {
-        let (library, board) = (Arc::clone(&library), Arc::clone(&board));
+        let (library, board) = (Arc::clone(app.library()), Arc::clone(&board));
         Arc::new(move |id: &str| {
             let live = library.create(id)?;
             board.writers.locked().insert(id.to_owned(), Arc::clone(&live.writer));
             Ok(live.writer)
         })
     };
-    let observer: Observer = {
-        let (library, board) = (Arc::clone(&library), Arc::clone(&board));
-        Arc::new(move |event: SandboxEvent| {
-            let terminal = match &event {
-                SandboxEvent::Started(_) => None,
-                SandboxEvent::Finished { run, .. } | SandboxEvent::Failed { run, .. } => Some(*run),
-            };
-            board.record(event);
-            let Some(worker) = terminal.and_then(|run| board.runs.locked().get(run).map(|entry| entry.run.worker.clone())) else { return };
-            let writer = board.writers.locked().remove(&worker);
-            if let Some(writer) = writer && library.live(&worker).is_some_and(|live| Arc::ptr_eq(&live.writer, &writer)) {
-                let _ = library.close(&worker);
-            }
-        })
-    };
+    let library = Arc::clone(app.library());
+    let observer: Observer = Arc::new(move |event: SandboxEvent| {
+        let terminal = match &event {
+            SandboxEvent::Started(_) => None,
+            SandboxEvent::Finished { run, .. } | SandboxEvent::Failed { run, .. } => Some(*run),
+        };
+        board.record(event);
+        let Some(worker) = terminal.and_then(|run| board.runs.locked().get(run).map(|entry| entry.run.worker.clone())) else { return };
+        let writer = board.writers.locked().remove(&worker);
+        if let Some(writer) = writer && library.live(&worker).is_some_and(|live| Arc::ptr_eq(&live.writer, &writer)) {
+            let _ = library.close(&worker);
+        }
+    });
     SandboxService::new(settings, journal).with_observer(observer)
 }
 
@@ -366,7 +285,7 @@ fn blocked_root(root: &Node) -> bool {
         || root.str_attr(attr::MODE).is_some_and(|mode| mode != "normal")
 }
 
-fn deny<T>(message: impl Into<String>) -> AppResult<T> { Err(omgui_util_api::error::err(Errc::PermissionDenied, message)) }
+fn deny<T>(message: impl Into<String>) -> AppResult<T> { fail(Errc::PermissionDenied, message) }
 
 struct Guard {
     app: AppHandle,
@@ -376,77 +295,43 @@ struct Guard {
     cwd: PathBuf,
     project: Option<String>,
     settings: SandboxSettings,
-    binding: Mutex<Option<Arc<dyn HarnessSession>>>,
+    binding: OnceLock<Arc<dyn HarnessSession>>,
     cancel: CancelTrigger,
-    registered: Mutex<bool>,
+    registered: OnceLock<()>,
 }
 
 impl Guard {
     fn check(&self, ctx: &CallCtx) -> AppResult<()> {
-        if ctx.session_id != self.session || ctx.parent.is_some() {
-            return deny("sandbox_task belongs to the session that was admitted");
-        }
-        let Some(running) = self.app.binding(&self.session) else {
-            return deny("this session is no longer running, so it can't start a sandbox");
-        };
-        {
-            let mut binding = self.binding.locked();
-            match &*binding {
-                Some(expected) if !Arc::ptr_eq(expected, &running) => {
-                    return deny("the session rebound, so the sandbox admission is stale");
-                }
-                Some(_) => {}
-                None => *binding = Some(Arc::clone(&running)),
-            }
-        }
+        let denied = Errc::PermissionDenied;
+        denied.reject_if(ctx.session_id != self.session || ctx.parent.is_some(), "sandbox_task belongs to the session that was admitted")?;
+        let running = self.app.binding(&self.session)
+            .ok_or_else(|| omgui_util_api::error::err(denied, "this session is no longer running, so it can't start a sandbox"))?;
+        let expected = self.binding.get_or_init(|| Arc::clone(&running));
+        denied.reject_if(!Arc::ptr_eq(expected, &running), "the session rebound, so the sandbox admission is stale")?;
         let dom = self.app.snapshot(&self.session)?;
         let root = dom.root().ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "the session has no journal"))?;
-        if root.str_attr(attr::ID) != Some(self.session.as_str()) || root.str_attr(attr::NODE) != Some(self.app.node()) {
-            return deny("only a session on this device can start a sandbox");
-        }
-        if root.str_attr(attr::HARNESS) != Some(self.harness.as_str()) || running.harness() != self.harness.as_str() {
-            return deny("the session's harness changed, so the sandbox admission is stale");
-        }
-        if blocked_root(root) {
-            return deny("delegated, child and plan sessions can't start a sandbox worker");
-        }
-        let recorded = root.str_attr(attr::CWD).map(PathBuf::from)
+        denied.reject_if(root.str_attr(attr::ID) != Some(self.session.as_str()) || root.str_attr(attr::NODE) != Some(self.app.node()),
+            "only a session on this device can start a sandbox")?;
+        denied.reject_if(root.str_attr(attr::HARNESS) != Some(self.harness.as_str()) || running.harness() != self.harness.as_str(),
+            "the session's harness changed, so the sandbox admission is stale")?;
+        denied.reject_if(blocked_root(root), "delegated, child and plan sessions can't start a sandbox worker")?;
+        let recorded = root.str_attr(attr::CWD).map(Path::new)
             .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "the session has no workspace"))?;
-        if omgui_exec::paths::canonicalize(&recorded).ok().as_deref() != Some(self.cwd.as_path()) {
-            return deny("the session's workspace changed, so the sandbox admission is stale");
-        }
-        if root.str_attr(attr::PROJECT) != self.project.as_deref() {
-            return deny("the session's project changed, so the sandbox admission is stale");
-        }
+        denied.reject_if(omgui_exec::paths::canonicalize(recorded).ok().as_deref() != Some(self.cwd.as_path()),
+            "the session's workspace changed, so the sandbox admission is stale")?;
+        denied.reject_if(root.str_attr(attr::PROJECT) != self.project.as_deref(), "the session's project changed, so the sandbox admission is stale")?;
         let mode = running.effective_approval_mode();
         if !full_access(&self.harness, mode.as_deref()) {
-            let current = mode.unwrap_or_else(|| "its default mode".to_owned());
-            return deny(format!(
-                "sandbox workers need omp Full access; this session is in {current}"
-            ));
+            let current = mode.as_deref().unwrap_or("its default mode");
+            return deny(format!("sandbox workers need omp Full access; this session is in {current}"));
         }
-        let (tools, sandbox) = self.app.tool_settings(self.project.as_deref().unwrap_or_default())?;
-        if sandbox != self.settings {
-            return deny("sandbox settings changed; reconnect the session to use them");
-        }
-        if tools.disabled_tools.contains(TOOL) {
-            return deny("sandbox_task is disabled for this project");
-        }
-        self.follow(&running)?;
-        Ok(())
-    }
-
-    fn follow(&self, running: &Arc<dyn HarnessSession>) -> AppResult<()> {
-        let mut registered = self.registered.locked();
-        if !*registered {
-            self.board.follow(&self.app, &self.session, self.cancel.clone());
-            *registered = true;
-        }
-        drop(registered);
-        if self.app.binding(&self.session).is_none_or(|current| !Arc::ptr_eq(&current, running)) {
-            return deny("the session closed or rebound before its sandbox started");
-        }
-        Ok(())
+        let saved = self.app.config().load_shared()?;
+        denied.reject_if(saved.sandbox != self.settings, "sandbox settings changed; reconnect the session to use them")?;
+        let tools = saved.projects.get(self.project.as_deref().unwrap_or_default());
+        denied.reject_if(tools.is_some_and(|tools| tools.disabled_tools.contains(TOOL)), "sandbox_task is disabled for this project")?;
+        self.registered.get_or_init(|| self.board.follow(&self.app, &self.session, self.cancel.clone()));
+        denied.reject_if(self.app.binding(&self.session).is_none_or(|current| !Arc::ptr_eq(&current, &running)),
+            "the session closed or rebound before its sandbox started")
     }
 }
 
@@ -462,19 +347,18 @@ pub async fn contribute(app: &AppHandle, harness: &str, session: Option<&str>, c
     if !capabilities.host_tools || !capabilities.sandbox_only { return }
     let dom = app.snapshot(&session_id).ok();
     if dom.as_deref().and_then(Dom::root).is_some_and(blocked_root) { return }
-    let resolved = app.session_config(harness, config.clone(), dom.as_deref());
+    let mut resolved = app.session_config(harness, config.clone(), dom.as_deref());
     if resolved.delegated_access.is_some() || resolved.mode == Some(SessionMode::Plan) { return }
     if !full_access(harness, resolved.approval_mode.as_deref()) { return }
     if resolved.model.is_none() && resolved.model_role.is_some() { return }
     let Ok(cwd) = omgui_exec::paths::canonicalize(&resolved.cwd) else { return };
     if !cwd.is_dir() { return }
-    let mut resolved = resolved;
     resolved.cwd = cwd.clone();
-    let Ok((_, sandbox)) = app.tool_settings(resolved.project.as_deref().unwrap_or_default()) else { return };
+    let Ok(sandbox) = app.config().load_shared().map(|config| config.sandbox.clone()) else { return };
     let board = board(app.data_dir());
     let service = service(app, Arc::clone(&board), sandbox.clone());
     let ready: Vec<_> = service.probe().await.into_iter()
-        .filter(|status| DESKTOP_KINDS.contains(&status.kind) && status.availability == Availability::Ready)
+        .filter(|status| provider(status.kind).1.is_none() && status.availability == Availability::Ready)
         .map(|status| status.kind)
         .collect();
     if ready.is_empty() { return }
@@ -482,7 +366,7 @@ pub async fn contribute(app: &AppHandle, harness: &str, session: Option<&str>, c
     let guard = Guard {
         app: app.clone(), board, session: session_id, harness: harness.to_owned(), cwd, project: resolved.project.clone(),
         settings: sandbox,
-        binding: Mutex::default(), cancel: trigger, registered: Mutex::default(),
+        binding: OnceLock::new(), cancel: trigger, registered: OnceLock::new(),
     };
     let admission = Admission {
         kinds: Some(ready),
@@ -519,13 +403,13 @@ fn apply_run(board: &Board, run: u64, parent_cwd: Option<&Path>) -> AppResult<()
 }
 
 fn revision(settings: &SandboxSettings) -> Result<String> {
-    let json = serde_json::to_string(settings).map_err(|e| operation_error("Serialize sandbox settings", e))?;
+    let json = serde_json::to_string(settings).operation("Serialize sandbox settings")?;
     Ok(preferences::digest(&json))
 }
 
-fn snapshot(settings: &SandboxSettings, statuses: &[ProviderStatus], runs: &[RunRow]) -> Result<String> {
+fn snapshot(settings: &SandboxSettings, statuses: &[ProviderRow], runs: &[RunView<Summary>]) -> Result<String> {
     let view = Snapshot {
-        settings: SettingsView {
+        settings: Edit {
             docker_image: &settings.docker_image,
             docker_network: settings.docker_network,
             firecracker_kernel: settings.firecracker_kernel.as_deref().unwrap_or_else(|| Path::new("")),
@@ -537,10 +421,10 @@ fn snapshot(settings: &SandboxSettings, statuses: &[ProviderStatus], runs: &[Run
         revision: revision(settings)?,
         default_image: omgui_settings::app::default_sandbox().docker_image,
         isolation_backend: omgui_sandbox::isolation::backend_name(),
-        statuses: statuses.iter().map(provider_row).collect(),
+        statuses,
         runs,
     };
-    serde_json::to_string(&view).map_err(|e| operation_error("Serialize sandbox", e))
+    serde_json::to_string(&view).operation("Serialize sandbox")
 }
 
 #[napi]
@@ -548,12 +432,11 @@ pub(crate) async fn sandbox_snapshot(data_dir: String, recheck: bool) -> Result<
     let lease = Lease::acquire(data_dir).await?;
     let runtime = lease.tools();
     let data = lease.data_dir().to_path_buf();
-    let (lease, settings) = blocking(move || { let settings = load(&lease)?; Ok((lease, settings)) }).await?;
-    drop(lease);
+    let settings = blocking(move || load(&lease)).await?;
     let statuses = match (!recheck).then(|| runtime.sandbox_statuses(&settings)).flatten() {
         Some(statuses) => statuses,
         None => {
-            let statuses = visible(probe(settings.clone()).await);
+            let statuses = probe(settings.clone()).await;
             runtime.set_sandbox_statuses(settings.clone(), statuses.clone());
             statuses
         }
@@ -563,25 +446,20 @@ pub(crate) async fn sandbox_snapshot(data_dir: String, recheck: bool) -> Result<
 
 #[napi]
 pub(crate) async fn sandbox_save(data_dir: String, edit: String, expected: String) -> Result<()> {
-    if edit.len() > 64 * 1024 { return Err(Error::new(Status::InvalidArg, "Sandbox settings are too large")); }
-    let edit: Edit = serde_json::from_str(&edit).map_err(|e| Error::new(Status::InvalidArg, format!("Invalid sandbox settings: {e}")))?;
+    invalid_if(edit.len() > 64 * 1024, "Sandbox settings are too large")?;
+    let edit: Edit = serde_json::from_str(&edit).map_err(|e| invalid(format!("Invalid sandbox settings: {e}")))?;
     let lease = Lease::acquire(data_dir).await?;
-    blocking(move || preferences::with_config_edit(|| {
-        let store = preferences::store(lease.data_dir())?;
-        let mut snapshot = omgui_fs::Snapshot::load(store.path()).map_err(|e| operation_error("Read app config", e))?;
-        let mut config = match snapshot.contents() {
-            Some(bytes) => ConfigStore::decode(bytes).map_err(|e| operation_error("Read app config", e))?,
-            None => Default::default(),
-        };
-        if revision(&config.sandbox)? != expected {
-            return Err(Error::from_reason("Sandbox settings changed. Discard changes and review the latest settings before saving."));
-        }
-        let proposed = apply(edit).map_err(|message| Error::new(Status::InvalidArg, message))?;
+    blocking(move || {
+        let _edit = omgui_napi::config_edit();
+        let (mut snapshot, mut config) = preferences::config_snapshot(&preferences::store(lease.data_dir())?)?;
+        omgui_napi::fail_if(revision(&config.sandbox)? != expected,
+            "Sandbox settings changed. Discard changes and review the latest settings before saving.")?;
+        let proposed = apply(edit).map_err(invalid)?;
         let old = std::mem::replace(&mut config.sandbox, proposed);
-        config.validate().map_err(|e| operation_error("Save app config", e))?;
+        config.validate().operation("Save app config")?;
         let new = &config.sandbox;
         if old == *new { return Ok(()); }
-        let mut fields = toml_edit::ser::to_document(new).map_err(|e| operation_error("Encode sandbox settings", e))?;
+        let mut fields = toml_edit::ser::to_document(new).operation("Encode sandbox settings")?;
         let changes: [(&[&str], bool); 7] = [
             (&["sandbox", "docker_image"], old.docker_image != new.docker_image),
             (&["sandbox", "docker_network"], old.docker_network != new.docker_network),
@@ -593,44 +471,40 @@ pub(crate) async fn sandbox_save(data_dir: String, edit: String, expected: Strin
         ];
         preferences::write_settings(&mut snapshot, changes.into_iter().filter(|(_, changed)| *changed)
             .map(|(path, _)| (path, fields.remove(path[1]))))
-    })).await
+    }).await
 }
 
 #[napi]
 pub(crate) async fn sandbox_run_detail(data_dir: String, run: u32) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
-    let data = lease.data_dir().to_path_buf();
+    let runs = board(lease.data_dir());
     drop(lease);
-    let detail = board(&data).detail(u64::from(run)).map_err(|e| operation_error("Read sandbox run", e))?;
-    serde_json::to_string(&detail).map_err(|e| operation_error("Serialize sandbox run", e))
+    let detail = runs.detail(u64::from(run)).operation("Read sandbox run")?;
+    serde_json::to_string(&detail).operation("Serialize sandbox run")
 }
 
 #[napi]
 pub(crate) async fn sandbox_run_apply(data_dir: String, run: u32) -> Result<()> {
     let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load_application().await?.clone();
-    let data = lease.data_dir().to_path_buf();
+    let app = lease.load().await?.clone();
+    let board = board(lease.data_dir());
     drop(lease);
-    let board = board(&data);
     let parent = board.parent(u64::from(run));
     let parent_cwd = parent.and_then(|parent| {
         app.snapshot(&parent).ok().and_then(|dom| dom.root()?.str_attr(attr::CWD).map(PathBuf::from))
     });
-    blocking(move || apply_run(&board, u64::from(run), parent_cwd.as_deref()).map_err(|e| operation_error("Apply the sandbox patch", e))).await?;
-    Ok(())
+    blocking(move || apply_run(&board, u64::from(run), parent_cwd.as_deref()).operation("Apply the sandbox patch")).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::test_host::{install_local, response, with_workspace};
-    use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
+    use crate::runtime::test_host::{expect_message, response, session_root, with_local, with_workspace};
     use omgui_bus_api::NodeKey;
     use omgui_harness_api::{Answer, Prompt, SessionState};
-    use omgui_core_api::{Dom, Draft, ElementKind, PatchSink, Value};
-    use omgui_core_api::NodeId;
+    use omgui_core_api::{Draft, PatchSink, Value};
+    use omgui_core_api::{NodeId, writer::DomWriter};
     use omgui_sandbox::isolation::CheckoutIdentity;
-    use omgui_session::library::Library;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -643,14 +517,13 @@ mod tests {
 
     #[test]
     fn guest_paths_round_trip_and_can_be_cleared() {
-        let dir = tempfile::tempdir().unwrap();
-        let disk = dir.path().join("guest disk.raw");
+        let (_dir, disk) = omgui_fs::testing::temporary_path("guest disk.raw");
         let mut changes = edit("  ", &["build"]);
         changes.vm_disk = disk.to_str().unwrap().to_owned();
         let saved = apply(changes).unwrap();
         assert_eq!(saved.docker_image, omgui_settings::app::default_sandbox().docker_image);
         assert_eq!(saved.vm_disk.as_deref(), Some(disk.as_path()));
-        let view: serde_json::Value = serde_json::from_str(&snapshot(&saved, &[], &[]).unwrap()).unwrap();
+        let view = response(snapshot(&saved, &[], &[]));
         assert_eq!(view["settings"]["vmDisk"].as_str(), disk.to_str());
         assert_eq!(view["settings"]["vmKernel"], "");
         assert!(apply(edit("", &[])).unwrap().vm_disk.is_none());
@@ -685,17 +558,16 @@ mod tests {
     #[test]
     fn providers_the_desktop_cannot_enforce_say_why() {
         let ready = |kind| ProviderStatus { kind, availability: Availability::Ready, detail: "ready".into() };
-        assert_eq!(desktop_status(ready(SandboxKind::Local)).availability, Availability::Ready);
-        assert_eq!(desktop_status(ready(SandboxKind::Docker)).availability, Availability::Ready);
-        assert_eq!(desktop_status(ready(SandboxKind::Firecracker)).availability, Availability::Ready);
-        assert_eq!(desktop_status(ready(SandboxKind::Vm)).availability, Availability::Ready);
+        for kind in [SandboxKind::Local, SandboxKind::Docker, SandboxKind::Firecracker, SandboxKind::Vm] {
+            assert_eq!(desktop_status(ready(kind)).availability, Availability::Ready, "{kind}");
+        }
         for (kind, needle) in [
             (SandboxKind::Ssh, "SSH"), (SandboxKind::Peer, "peer grant"),
         ] {
             let status = desktop_status(ready(kind));
             assert_eq!(status.availability, Availability::Unavailable, "{kind}");
             assert!(status.detail.contains(needle), "{kind}: {}", status.detail);
-            assert!(!DESKTOP_KINDS.contains(&kind));
+            assert!(provider(kind).1.is_some());
         }
     }
 
@@ -726,19 +598,38 @@ mod tests {
         assert_eq!(rows.first().map(|row| row.run), Some(MAX_RUNS as u64 + 10));
     }
 
+    #[test]
+    fn run_errors_stop_before_a_split_utf8_character() {
+        let board = Board::default();
+        board.record(started(1, PathBuf::from("/work")));
+        let error = format!("{}é{}é", "a".repeat(2047), "b".repeat(MAX_MESSAGE - 2050));
+        board.record(SandboxEvent::Failed { run: 1, error });
+        let row = &board.rows()[0];
+        assert_eq!(row.error.as_ref().unwrap().len(), 2047);
+        assert_eq!(row.result.files, 0);
+        let detail = board.detail(1).unwrap();
+        assert_eq!(detail.error.unwrap().len(), MAX_MESSAGE - 1);
+        assert!(detail.result.patch.is_none() && !detail.pending && !detail.applied);
+    }
+
     #[tokio::test]
     async fn the_tile_reviews_a_patch_on_demand_and_keeps_it_after_a_refused_apply() {
-        with_workspace(async |dir| {
-            install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+        with_local(async |dir, _| {
             let lease = Lease::acquire(dir.into()).await.unwrap();
-            lease.tools().set_sandbox_statuses(load(&lease).unwrap(), Vec::new());
+            let local = desktop_status(ProviderStatus { kind: SandboxKind::Local, availability: Availability::Ready, detail: "ready".into() });
+            lease.tools().set_sandbox_statuses(load(&lease).unwrap(), Arc::from([local]));
             let runs = board(lease.data_dir());
             runs.record(started(7, lease.data_dir().join("removed-checkout")));
             runs.record(finished(7, Some("diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n")));
 
             let view = response(sandbox_snapshot(dir.into(), false).await);
+            let tools = response(crate::tool_actions::tools::tools_snapshot(dir.into(), String::new(), None).await);
+            assert_eq!(view["statuses"][0]["label"], "Local");
+            assert_eq!(tools["groups"][1]["tools"][0]["details"], view["statuses"]);
             let row = &view["runs"][0];
             assert_eq!(row["run"], 7);
+            assert_eq!(row["kind"], "local");
+            assert_eq!(row["label"], "Local");
             assert_eq!(row["state"], "finished");
             assert_eq!(row["pending"], true);
             assert_eq!(row["files"], 1);
@@ -746,8 +637,7 @@ mod tests {
             assert_eq!(row["removed"], 1);
             assert!(row.get("patch").is_none() && row.get("finalMessage").is_none());
 
-            let error = sandbox_run_apply(dir.into(), 7).await.unwrap_err();
-            assert!(error.reason.contains("workspace is gone"));
+            expect_message(sandbox_run_apply(dir.into(), 7).await, "workspace is gone");
             let detail = response(sandbox_run_detail(dir.into(), 7).await);
             assert_eq!(detail["pending"], true);
             assert_eq!(detail["applied"], false);
@@ -759,7 +649,7 @@ mod tests {
             edit["dockerImage"] = "new-image".into();
             edit["vmDisk"] = "relative/disk".into();
             let error = sandbox_save(dir.into(), edit.to_string(), view["revision"].as_str().unwrap().into()).await.unwrap_err();
-            assert_eq!(error.status, Status::InvalidArg);
+            assert_eq!(error.status, napi::Status::InvalidArg);
             assert!(error.reason.contains("absolute"));
             assert_eq!(view["settings"]["dockerImage"], load(&lease).unwrap().docker_image);
             BOARDS.locked().remove(lease.data_dir());
@@ -773,8 +663,8 @@ mod tests {
             let original = format!("version = {}\n[sandbox]\n# keep this\ndocker_image = 'local'\ndocker_network = false # permission\nfuture = 1\n",
                 omgui_settings::app::CURRENT_VERSION);
             std::fs::write(&file, &original).unwrap();
-            let settings = ConfigStore::in_dir(Path::new(dir)).load().unwrap().sandbox;
-            let view: serde_json::Value = serde_json::from_str(&snapshot(&settings, &[], &[]).unwrap()).unwrap();
+            let current = || ConfigStore::in_dir(Path::new(dir)).load().unwrap().sandbox;
+            let view = response(snapshot(&current(), &[], &[]));
             let base = || view["revision"].as_str().unwrap().to_owned();
             let mut image = view["settings"].clone();
             image["dockerImage"] = "alternative".into();
@@ -786,11 +676,9 @@ mod tests {
             sandbox_save(dir.into(), access.to_string(), base()).await.unwrap();
             let saved = external.replace("false", "true");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
-            let stale = sandbox_save(dir.into(), image.to_string(), base()).await.unwrap_err();
-            assert!(stale.reason.contains("Sandbox settings changed"));
+            expect_message(sandbox_save(dir.into(), image.to_string(), base()).await, "Sandbox settings changed");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
 
-            let current = || ConfigStore::in_dir(Path::new(dir)).load().unwrap().sandbox;
             let mut guest = access.clone();
             guest["vmDisk"] = Path::new(dir).join("guest.raw").to_str().unwrap().into();
             guest["sshHosts"] = serde_json::json!(["build"]);
@@ -820,68 +708,46 @@ mod tests {
         let board = Board::default();
         board.record(started(3, PathBuf::from("/work")));
         board.record(finished(3, Some("diff --git a/a b/a\n")));
-        let _claim = board.claim(3).unwrap();
+        let claim = board.claim(3).unwrap();
         assert!(matches!(board.claim(3), Err(error) if error.code == Errc::Busy), "a second apply is refused while one is in flight");
-        assert!(board.claim(4).is_err(), "a run without a patch is not claimed");
-    }
-
-    struct DenyAll;
-
-    impl Authorize for DenyAll {
-        fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> AppResult<()> {
-            fail(Errc::PermissionDenied, "local only")
-        }
-    }
-
-    struct AllowAll;
-
-    impl Authorize for AllowAll {
-        fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> AppResult<()> { Ok(()) }
+        assert!(board.claim(4).is_err(), "other runs cannot apply concurrently either");
+        drop(claim);
+        assert!(matches!(board.claim(4), Err(error) if error.code == Errc::Conflict), "a run without a patch is not claimed");
     }
 
     fn application(dir: &Path) -> AppHandle {
-        let store = Store::new(dir.join("sessions"), JournalOptions::default()).unwrap();
-        let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(DenyAll)));
-        crate::runtime::test_host::sessions(library, dir.to_owned(), "test-node".into())
+        Arc::new(omgui_app::Application::open_local(dir.to_owned(), NodeKey([1; 32]), "test-node".into()).unwrap())
     }
 
-    struct BoundSession {
-        mode: Option<String>,
-        shutdowns: Arc<AtomicUsize>,
-    }
+    #[derive(Default)]
+    struct BoundSession(AtomicUsize);
 
     #[async_trait::async_trait]
     impl HarnessSession for BoundSession {
         async fn send(&self, _: Prompt) -> AppResult<()> { Ok(()) }
         async fn interrupt(&self) -> AppResult<()> { Ok(()) }
         async fn answer(&self, _: NodeId, _: Answer) -> AppResult<()> { Ok(()) }
-        fn effective_approval_mode(&self) -> Option<String> { self.mode.clone() }
+        fn effective_approval_mode(&self) -> Option<String> { Some("yolo".into()) }
         fn harness(&self) -> &'static str { "omp" }
         fn state(&self) -> SessionState { SessionState::Idle }
         async fn wait_idle(&self) -> AppResult<()> { Ok(()) }
         async fn shutdown(&self) -> AppResult<()> {
-            self.shutdowns.fetch_add(1, Ordering::Relaxed);
+            self.0.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
     }
 
-    fn bound(dir: &Path, cwd: &Path, project: Option<&str>) -> (AppHandle, Arc<AtomicUsize>) {
-        let store = Store::new(dir.join("sessions"), JournalOptions::default()).unwrap();
-        let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(AllowAll)));
-        let app = crate::runtime::test_host::sessions(library, dir.to_owned(), "test-node".into());
+    fn bound(dir: &Path, cwd: &Path, project: Option<&str>) -> (AppHandle, Arc<BoundSession>) {
+        let app = application(dir);
         let writer = app.library().create("parent").unwrap().writer;
-        let mut attrs = vec![
-            (attr::ID, Value::Str("parent".into())),
-            (attr::HARNESS, Value::Str("omp".into())),
-            (attr::NODE, Value::Str("test-node".into())),
-            (attr::CREATED, Value::Int(1)),
-            (attr::CWD, Value::Str(cwd.to_string_lossy().into_owned())),
-        ];
-        if let Some(project) = project { attrs.push((attr::PROJECT, Value::Str(project.into()))); }
-        writer.commit_if_revision(0, Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, "")).unwrap();
-        let shutdowns = Arc::new(AtomicUsize::new(0));
-        app.bind("parent", Arc::new(BoundSession { mode: Some("yolo".into()), shutdowns: Arc::clone(&shutdowns) })).unwrap();
-        (app, shutdowns)
+        let config = SessionConfig {
+            session_id: "parent".into(), node: app.node().into(), cwd: cwd.into(),
+            project: project.map(str::to_owned), ..Default::default()
+        };
+        omgui_harness_runtime::insert_root(&DomWriter::new(&*writer), "omp", &config).unwrap();
+        let session = Arc::new(BoundSession::default());
+        app.bind("parent", session.clone()).unwrap();
+        (app, session)
     }
 
     fn guard_for(app: &AppHandle, cwd: &Path, project: Option<&str>) -> Guard {
@@ -889,18 +755,9 @@ mod tests {
         Guard {
             app: app.clone(), board: Arc::new(Board::default()), session: "parent".into(), harness: "omp".into(),
             cwd: omgui_exec::paths::canonicalize(cwd).unwrap(), project: project.map(str::to_owned),
-            settings: ConfigStore::in_dir(app.data_dir()).load().unwrap().sandbox,
-            binding: Mutex::default(), cancel: trigger, registered: Mutex::default(),
+            settings: app.config().load().unwrap().sandbox,
+            binding: OnceLock::new(), cancel: trigger, registered: OnceLock::new(),
         }
-    }
-
-    fn set_attr(app: &AppHandle, name: &str, value: Option<&str>) {
-        let writer = app.library().live("parent").unwrap().writer;
-        let root = writer.with_dom(|dom| dom.root().unwrap().id);
-        writer.commit(match value {
-            Some(value) => Draft::set(root, name, value),
-            None => Draft::clear(root, name),
-        }).unwrap();
     }
 
     #[test]
@@ -917,21 +774,17 @@ mod tests {
     #[tokio::test]
     async fn gaining_or_losing_a_project_invalidates_the_admission() {
         let ctx = CallCtx { session_id: "parent".into(), ..Default::default() };
-        let (dir, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (app, _) = bound(dir.path(), cwd.path(), None);
-        let guard = guard_for(&app, cwd.path(), None);
-        guard.check(&ctx).unwrap();
-        set_attr(&app, attr::PROJECT, Some("alpha"));
-        let error = guard.check(&ctx).unwrap_err();
-        assert!(error.message.contains("project changed"), "{}", error.message);
-
-        let (dir, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (app, _) = bound(dir.path(), cwd.path(), Some("alpha"));
-        let guard = guard_for(&app, cwd.path(), Some("alpha"));
-        guard.check(&ctx).unwrap();
-        set_attr(&app, attr::PROJECT, None);
-        let error = guard.check(&ctx).unwrap_err();
-        assert!(error.message.contains("project changed"), "{}", error.message);
+        for (before, after) in [(None, Some("alpha")), (Some("alpha"), None)] {
+            let (dir, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (app, _) = bound(dir.path(), cwd.path(), before);
+            let guard = guard_for(&app, cwd.path(), before);
+            guard.check(&ctx).unwrap();
+            let writer = app.library().live("parent").unwrap().writer;
+            let node = writer.with_dom(|dom| dom.root().unwrap().id);
+            writer.commit(Draft::Set { node, name: attr::PROJECT.into(), value: after.map(Value::from) }).unwrap();
+            let error = guard.check(&ctx).unwrap_err();
+            assert!(error.message.contains("project changed"), "{}", error.message);
+        }
     }
 
     #[tokio::test]
@@ -939,79 +792,52 @@ mod tests {
         let (dir, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (app, _) = bound(dir.path(), cwd.path(), None);
         let ctx = CallCtx { session_id: "parent".into(), ..Default::default() };
-        let mut saved = ConfigStore::in_dir(app.data_dir()).load().unwrap();
+        let external = ConfigStore::in_dir(app.data_dir());
+        let mut saved = external.load().unwrap();
         saved.sandbox.docker_network = true;
-        ConfigStore::in_dir(app.data_dir()).save(&saved).unwrap();
+        external.save(&saved).unwrap();
         let guard = guard_for(&app, cwd.path(), None);
         guard.check(&ctx).unwrap();
         saved.sandbox.docker_network = false;
-        ConfigStore::in_dir(app.data_dir()).save(&saved).unwrap();
+        external.save(&saved).unwrap();
         let error = guard.check(&ctx).unwrap_err();
         assert_eq!(error.code, Errc::PermissionDenied);
         assert!(error.message.contains("reconnect"), "{error}");
     }
 
-    struct SettlingRun {
-        cancelled: tokio::sync::oneshot::Receiver<()>,
-        worker: tokio::task::JoinHandle<()>,
-    }
-
-    fn settling_run(board: &Arc<Board>, cancel: &Cancel) -> SettlingRun {
+    async fn stop_with_worker(retire: bool) {
+        let (dir, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (app, session) = bound(dir.path(), cwd.path(), None);
+        let board = Arc::new(Board::default());
+        let (mut cancel, trigger) = Cancel::pair();
+        board.follow(&app, "parent", trigger);
         board.record(started(1, PathBuf::from("/work")));
-        let board = Arc::clone(board);
-        let mut cancel = cancel.clone();
-        let (seen, cancelled) = tokio::sync::oneshot::channel();
-        let worker = tokio::spawn(async move {
-            cancel.cancelled().await;
-            let _ = seen.send(());
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            board.record(SandboxEvent::Failed { run: 1, error: "cancelled".into() });
-        });
-        SettlingRun { cancelled, worker }
+        let stopping = if retire {
+            let binding = app.binding("parent").unwrap();
+            tokio::spawn(app.retire("parent", &binding).unwrap())
+        } else {
+            let app = app.clone();
+            tokio::spawn(async move { app.close("parent", false).await })
+        };
+        cancel.cancelled().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!stopping.is_finished(), "session stopped before its sandbox run settled");
+        assert_eq!(board.rows()[0].state, "running");
+        assert_eq!(session.0.load(Ordering::Relaxed), 0);
+        board.record(SandboxEvent::Failed { run: 1, error: "cancelled".into() });
+        stopping.await.unwrap().unwrap();
+        assert_eq!(board.rows()[0].state, "failed");
+        assert_eq!(session.0.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn closing_a_session_cancels_its_sandbox_runs_and_waits_for_them() {
-        let (dir, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (app, shutdowns) = bound(dir.path(), cwd.path(), None);
-        let board = Arc::new(Board::default());
-        let (cancel, trigger) = Cancel::pair();
-        board.follow(&app, "parent", trigger);
-        let run = settling_run(&board, &cancel);
-
-        let closing = tokio::spawn({
-            let app = app.clone();
-            async move { app.close("parent", false).await }
-        });
-        run.cancelled.await.unwrap();
-        assert!(!closing.is_finished(), "close returned before its sandbox run stopped");
-        closing.await.unwrap().unwrap();
-
-        assert_eq!(board.rows()[0].state, "failed");
-        assert_eq!(shutdowns.load(Ordering::Relaxed), 1, "the close ran the run hook before shutting the binding down");
-        run.worker.await.unwrap();
+        stop_with_worker(false).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn rebinding_a_session_cancels_its_sandbox_runs_and_waits_for_them() {
-        let (dir, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (app, _) = bound(dir.path(), cwd.path(), None);
-        let board = Arc::new(Board::default());
-        let (cancel, trigger) = Cancel::pair();
-        board.follow(&app, "parent", trigger);
-        let run = settling_run(&board, &cancel);
-
-        let binding = app.binding("parent").unwrap();
-        let retirement = app.retire("parent", &binding).unwrap();
-        let retiring = tokio::spawn(retirement);
-        run.cancelled.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(!retiring.is_finished(), "the retirement finished before its sandbox run stopped");
-        assert_eq!(board.rows()[0].state, "running", "the retired binding's run is still being awaited");
-        retiring.await.unwrap().unwrap();
-
-        assert_eq!(board.rows()[0].state, "failed");
-        run.worker.await.unwrap();
+        stop_with_worker(true).await;
     }
 
     fn git(dir: &Path, args: &[&str]) {
@@ -1019,14 +845,22 @@ mod tests {
         assert!(status.success(), "git {args:?}");
     }
 
-    fn repository(parent: &Path) -> PathBuf {
-        let repo = parent.join("repo");
-        std::fs::create_dir(&repo).unwrap();
+    fn repository(parent: &Path, content: &str) -> PathBuf {
+        let repo = omgui_fs::testing::fixture_dir(parent.join("repo"));
         git(&repo, &["init", "-q"]);
-        std::fs::write(repo.join("tracked.txt"), "original\n").unwrap();
+        std::fs::write(repo.join("tracked.txt"), format!("{content}\n")).unwrap();
         git(&repo, &["add", "."]);
-        git(&repo, &["-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-qm", "baseline"]);
+        git(&repo, &["-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-qm", content]);
         omgui_exec::paths::canonicalize(&repo).unwrap()
+    }
+
+    fn pending_patch(parent: &Path, run: u64) -> (Board, PathBuf) {
+        let repo = repository(parent, "original");
+        let identity = CheckoutIdentity::capture(&repo).unwrap();
+        let board = Board::default();
+        board.record(started_at(run, repo.clone(), Some(identity)));
+        board.record(finished(run, Some(PATCH)));
+        (board, repo)
     }
 
     const PATCH: &str = "diff --git a/tracked.txt b/tracked.txt\n--- a/tracked.txt\n+++ b/tracked.txt\n@@ -1 +1 @@\n-original\n+changed\n";
@@ -1034,11 +868,7 @@ mod tests {
     #[test]
     fn a_patch_applies_to_the_checkout_that_produced_it() {
         let outer = tempfile::tempdir().unwrap();
-        let repo = repository(outer.path());
-        let identity = CheckoutIdentity::capture(&repo).unwrap();
-        let board = Board::default();
-        board.record(started_at(10, repo.clone(), Some(identity)));
-        board.record(finished(10, Some(PATCH)));
+        let (board, repo) = pending_patch(outer.path(), 10);
         apply_run(&board, 10, None).unwrap();
         assert_eq!(std::fs::read_to_string(repo.join("tracked.txt")).unwrap().replace("\r\n", "\n"), "changed\n");
         assert!(!board.detail(10).unwrap().pending, "an applied patch is no longer pending");
@@ -1047,17 +877,9 @@ mod tests {
     #[test]
     fn a_replacement_checkout_at_the_same_path_is_refused() {
         let outer = tempfile::tempdir().unwrap();
-        let repo = repository(outer.path());
-        let identity = CheckoutIdentity::capture(&repo).unwrap();
-        let board = Board::default();
-        board.record(started_at(11, repo.clone(), Some(identity)));
-        board.record(finished(11, Some(PATCH)));
+        let (board, repo) = pending_patch(outer.path(), 11);
         std::fs::rename(&repo, outer.path().join("original")).unwrap();
-        std::fs::create_dir(&repo).unwrap();
-        git(&repo, &["init", "-q"]);
-        std::fs::write(repo.join("tracked.txt"), "replacement\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-qm", "replacement"]);
+        assert_eq!(repository(outer.path(), "replacement"), repo);
 
         let error = apply_run(&board, 11, None).unwrap_err();
         assert_eq!(error.code, Errc::Conflict, "{}", error.message);
@@ -1068,20 +890,17 @@ mod tests {
 
     #[test]
     fn delegated_child_and_plan_roots_are_blocked() {
-        let session = |attrs: Vec<(&'static str, Value)>| -> Dom {
+        let blocked = |attrs: Vec<(&'static str, Value)>| {
             let sink = omgui_core::MemorySink::new();
-            let mut all = vec![(attr::ID, Value::Str("parent".into())), (attr::HARNESS, Value::Str("omp".into())), (attr::NODE, Value::Str("host".into())), (attr::CREATED, Value::Int(0))];
-            all.extend(attrs);
-            sink.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, all, "")).unwrap();
-            sink.dom()
+            sink.commit(session_root("parent", "omp", "host", 0, attrs)).unwrap();
+            sink.with_dom(|dom| blocked_root(dom.root().unwrap()))
         };
-        let blocked = |dom: &Dom| blocked_root(dom.root().unwrap());
-        assert!(!blocked(&session(Vec::new())));
-        assert!(blocked(&session(vec![(attr::DELEGATED_ACCESS, Value::Str("edits".into()))])));
-        assert!(blocked(&session(vec![(attr::PARENT_CALL, Value::Int(1))])));
-        assert!(blocked(&session(vec![(attr::PARENT_SESSION, Value::Str("parent".into()))])));
-        assert!(!blocked(&session(vec![(attr::PARENT_SESSION, Value::Str("parent".into())), (attr::FORKED_AT, Value::Int(1))])));
-        assert!(blocked(&session(vec![(attr::MODE, Value::Str("plan".into()))])));
+        assert!(!blocked(Vec::new()));
+        assert!(blocked(vec![(attr::DELEGATED_ACCESS, Value::Str("edits".into()))]));
+        assert!(blocked(vec![(attr::PARENT_CALL, Value::Int(1))]));
+        assert!(blocked(vec![(attr::PARENT_SESSION, Value::Str("parent".into()))]));
+        assert!(!blocked(vec![(attr::PARENT_SESSION, Value::Str("parent".into())), (attr::FORKED_AT, Value::Int(1))]));
+        assert!(blocked(vec![(attr::MODE, Value::Str("plan".into()))]));
     }
 
     #[tokio::test]

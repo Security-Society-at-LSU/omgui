@@ -3,8 +3,7 @@ use super::*;
 #[tokio::test]
 async fn claude_attachments_sniff_atomically_and_leave_pdf_validation_to_the_provider() {
     let dir = tempfile::tempdir().unwrap();
-    let png = dir.path().join("picture.jpg");
-    std::fs::write(&png, b"\x89PNG\r\n\x1a\nimage").unwrap();
+    let png = omgui_fs::testing::fixture_file(dir.path().join("picture.jpg"), b"\x89PNG\r\n\x1a\nimage");
     let mut total = 0;
     let mut image_bytes = IMAGE_PROMPT_LIMIT;
     let image = block(&Attachment { path: png, mime: Some("image/jpeg".into()) }, &mut total, &mut image_bytes).await.unwrap();
@@ -32,8 +31,7 @@ async fn claude_attachments_sniff_atomically_and_leave_pdf_validation_to_the_pro
 #[tokio::test]
 async fn claude_attachments_reject_over_budget_images_without_charging_them() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("picture.png");
-    std::fs::write(&path, b"\x89PNG\r\n\x1a\nimage").unwrap();
+    let path = omgui_fs::testing::fixture_file(dir.path().join("picture.png"), b"\x89PNG\r\n\x1a\nimage");
     let attachment = Attachment { path: path.clone(), mime: None };
     let mut total = 0;
     let mut image_bytes = 12;

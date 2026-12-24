@@ -25,8 +25,7 @@ fn signatures_distinguish_webp_from_other_riff_files() {
 #[tokio::test]
 async fn inline_images_charge_one_prompt_budget_and_keep_declared_types() {
     use omgui_harness_api::Attachment;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("picture.bmp");
+    let (_dir, path) = omgui_fs::testing::temporary_path("picture.bmp");
     std::fs::write(&path, b"BMdata").unwrap();
     let attachment = Attachment { path, mime: Some("image/bmp".into()) };
     let mut remaining = 10;

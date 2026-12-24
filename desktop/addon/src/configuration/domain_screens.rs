@@ -1,18 +1,18 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::{fs, io};
+use std::fs;
 use std::path::Path;
 
 use napi::{Error, Result, Status};
 use napi_derive::napi;
 use omgui_mcp::bridge::{self, OmpBridgeConfig};
-use omgui_models::service::{Backend, SettingsDocuments, SettingsLoad};
+use omgui_models::service::{SettingsDocuments, SettingsLoad};
 use omgui_settings_api::selector::{Selector, THINKING_LEVELS};
 use omgui_model_config::{
-    agents::{self, AgentDefinition, AgentFile, AgentSource, ModelSpec, Overwrite},
+    agents::{self, AgentDefinition, AgentFile, AgentSource, Overwrite},
     models_yml::{APIS, ApiKeySetting, AuthMode},
-    settings::{CustomProvider, FieldKind, FieldValue, ModelOverride, ModelSettings, OverrideField, OVERRIDE_FIELDS, Section},
-    workflows::{self, ManagedFields, RuleBlock, RoutingNote, Rules, Workflow},
+    settings::{CustomProvider, FieldValue, ModelOverride, ModelSettings, OverrideField, OVERRIDE_FIELDS, Section},
+    workflows::{self, Rules, Workflow},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -21,71 +21,45 @@ use sha2::{Digest, Sha256};
 use crate::configuration::sidebar_projects::resolve_project_session_folder;
 use omgui_node_accounts::accounts::models_backend;
 use crate::runtime::Lease;
-use omgui_napi::{blocking, operation_error};
-use crate::configuration::preferences::omp_executable;
+use omgui_napi::{blocking, Operation, operation_error};
+use super::preferences::{digest, omp_executable, path_id};
 
 static SETTINGS_EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static AGENT_EDIT: Mutex<()> = Mutex::new(());
 
 fn decode<T: DeserializeOwned>(input: &str) -> Result<T> {
     if input.len() > 768 * 1024 { return Err(Error::from_reason("Configuration edit is too large")); }
-    serde_json::from_str(input).map_err(|err| operation_error("Read configuration edit", err))
+    serde_json::from_str(input).operation("Read configuration edit")
 }
 fn encode(value: impl Serialize) -> Result<String> {
-    serde_json::to_string(&value).map_err(|err| operation_error("Encode configuration", err))
+    serde_json::to_string(&value).operation("Encode configuration")
 }
-fn hex_digest(bytes: impl IntoIterator<Item = u8>) -> String {
-    use std::fmt::Write as _;
-    let mut hex = String::with_capacity(64);
-    for byte in bytes {
-        write!(hex, "{byte:02x}").expect("writing to a string cannot fail");
-    }
-    hex
-}
-fn digest(value: impl AsRef<[u8]>) -> String { hex_digest(Sha256::digest(value)) }
 fn stale() -> Error { Error::from_reason("Changed on disk. Reload the saved configuration before editing again.") }
 fn require_entry(path: &Path, directory: bool) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if if directory { meta.is_dir() } else { meta.is_file() } => Ok(()),
-        Ok(_) => Err(Error::from_reason(format!("{} is not a regular {}", path.display(), if directory { "directory" } else { "file" }))),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(operation_error("Inspect configuration path", err)),
-    }
+    let Some(meta) = omgui_fs::optional(path.symlink_metadata()).operation("Inspect configuration path")? else { return Ok(()) };
+    let (valid, kind) = if directory { (meta.is_dir(), "directory") } else { (meta.is_file(), "file") };
+    if valid { Ok(()) } else { Err(Error::from_reason(format!("{} is not a regular {kind}", path.display()))) }
 }
 
 #[napi]
 pub(crate) async fn models_catalog(data_dir: String) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
-    let catalog = models_backend(&lease).await?.catalog().await.map_err(|err| operation_error("Read model catalog", err.message))?;
+    let catalog = models_backend(&lease).await?.catalog().await.operation("Read model catalog")?;
     encode(catalog)
 }
 
 #[napi]
 pub(crate) async fn models_refresh(data_dir: String) -> Result<()> {
     let lease = Lease::acquire(data_dir).await?;
-    models_backend(&lease).await?.prepare_catalog(true).await.map_err(|err| operation_error("Refresh model catalog", err.message))
-}
-
-fn model_fields(field: &FieldValue) -> Value {
-    match field {
-        FieldValue::Text(value) => json!(value), FieldValue::Int(value) => json!(value),
-        FieldValue::Float(value) => json!(value), FieldValue::Bool(value) => json!(value),
-    }
-}
-
-async fn settings_stamp(backend: &Backend) -> Result<String> {
-    let stamp = backend.settings_stamp().await.ok_or_else(|| Error::from_reason("Cannot locate omp model settings"))?;
-    Ok(digest(format!("{stamp:?}")))
+    models_backend(&lease).await?.prepare_catalog(true).await.operation("Refresh model catalog")
 }
 
 fn settings_json(load: SettingsLoad) -> Result<String> {
     let revision = file_revision(load.documents.files());
     let stamp = digest(format!("{:?}", load.documents.stamp));
     let settings = load.settings;
-    let models = settings.models.iter().map(|model| json!({"selector": model.selector, "enabled": model.enabled})).collect::<Vec<_>>();
-    let providers = settings.providers.iter().map(|provider| json!({"id": provider.id, "name": provider.name, "enabled": provider.enabled})).collect::<Vec<_>>();
     let overrides = settings.overrides.iter().map(|item| json!({"selector": item.selector,
-        "fields": item.fields.iter().map(|field| (field.key.as_str(), model_fields(&field.value))).collect::<BTreeMap<_, _>>() })).collect::<Vec<_>>();
+        "fields": item.fields.iter().map(|field| (field.key.as_str(), &field.value)).collect::<BTreeMap<_, _>>() })).collect::<Vec<_>>();
     let custom = settings.custom_providers.iter().map(|item| {
         let key = match &item.api_key {
             Some(ApiKeySetting::EnvVar(name)) => Some(name.as_str()),
@@ -95,13 +69,10 @@ fn settings_json(load: SettingsLoad) -> Result<String> {
         json!({"id": item.id, "baseUrl": item.base_url, "api": item.api, "models": item.models,
             "auth": item.auth, "apiKeyEnv": key})
     }).collect::<Vec<_>>();
-    let harnesses = settings.harnesses.iter().map(|item| json!({"harness": item.harness, "name": item.name,
-        "configPath": item.config_path, "model": item.model, "effort": item.effort, "efforts": item.efforts})).collect::<Vec<_>>();
-    let fields = OVERRIDE_FIELDS.iter().map(|(key, kind)| json!({"key": key, "kind": match kind {
-        FieldKind::Text => "text", FieldKind::Count => "count", FieldKind::Flag => "flag",
-    }})).collect::<Vec<_>>();
-    encode(json!({"revision": revision, "stamp": stamp, "catalogError": load.catalog_error, "models": models, "providers": providers, "overrides": overrides,
-        "customProviders": custom, "harnesses": harnesses, "apis": APIS, "overrideFields": fields}))
+    let fields = OVERRIDE_FIELDS.iter().map(|(key, kind)| json!({"key": key, "kind": kind})).collect::<Vec<_>>();
+    encode(json!({"revision": revision, "stamp": stamp, "catalogError": load.catalog_error,
+        "models": settings.models, "providers": settings.providers, "overrides": overrides,
+        "customProviders": custom, "harnesses": settings.harnesses, "apis": APIS, "overrideFields": fields}))
 }
 
 #[derive(Deserialize)]
@@ -131,10 +102,9 @@ fn apply_model_change(settings: &mut ModelSettings, change: ModelChange) -> Resu
         ModelChange::Model { id, enabled } => settings.models.iter_mut().find(|model| model.selector == id).ok_or_else(stale)?.enabled = enabled,
         ModelChange::Provider { id, enabled } => settings.providers.iter_mut().find(|provider| provider.id == id).ok_or_else(stale)?.enabled = enabled,
         ModelChange::Override { value } => {
-            if value.fields.keys().any(|key| !OVERRIDE_FIELDS.iter().any(|(field, _)| field == key)) {
-                return Err(Error::from_reason("Unknown model override field"));
-            }
-            let mut fields = Vec::new();
+            omgui_napi::fail_if(value.fields.keys().any(|key| !OVERRIDE_FIELDS.iter().any(|(field, _)| field == key)),
+                "Unknown model override field")?;
+            let mut fields = Vec::with_capacity(value.fields.len());
             for (key, value) in value.fields {
                 let value = match value {
                     Value::String(value) => FieldValue::Text(value), Value::Bool(value) => FieldValue::Bool(value),
@@ -150,18 +120,15 @@ fn apply_model_change(settings: &mut ModelSettings, change: ModelChange) -> Resu
         ModelChange::RemoveOverride { id } => settings.overrides.retain(|item| item.selector != id),
         ModelChange::CustomProvider { value } => {
             let current = settings.custom_providers.iter_mut().find(|item| item.id == value.id);
-            if value.auth != "apiKey" && !value.api_key_env.is_empty() {
-                return Err(Error::from_reason("API key variable requires API key authentication"));
-            }
-            let mut item = CustomProvider { id: value.id, base_url: value.base_url, api: value.api, models: value.models, ..Default::default() };
+            omgui_napi::fail_if(value.auth != "apiKey" && !value.api_key_env.is_empty(),
+                "API key variable requires API key authentication")?;
             if value.auth == "keep" {
                 let current = current.ok_or_else(stale)?;
-                (current.base_url, current.api, current.models) = (item.base_url, item.api, item.models);
+                (current.base_url, current.api, current.models) = (value.base_url, value.api, value.models);
             } else {
-                item.auth = AuthMode::parse(&value.auth).ok_or_else(|| Error::from_reason("Choose None, API key or OAuth for authentication"))?;
-                if item.auth == AuthMode::ApiKey {
-                    item.api_key = Some(ApiKeySetting::EnvVar(value.api_key_env));
-                }
+                let auth = AuthMode::parse(&value.auth).ok_or_else(|| Error::from_reason("Choose None, API key or OAuth for authentication"))?;
+                let api_key = (auth == AuthMode::ApiKey).then_some(ApiKeySetting::EnvVar(value.api_key_env));
+                let item = CustomProvider { id: value.id, base_url: value.base_url, api: value.api, models: value.models, auth, api_key };
                 if let Some(current) = current { *current = item; } else { settings.custom_providers.push(item); }
             }
         }
@@ -175,12 +142,6 @@ fn apply_model_change(settings: &mut ModelSettings, change: ModelChange) -> Resu
     Ok(())
 }
 
-fn project_stamp(project: &str, root: Option<&Path>) -> String {
-    let config = root.and_then(|root| fs::metadata(root.join(".omp").join("config.yml")).ok())
-        .and_then(|meta| meta.modified().ok().map(|modified| (modified, meta.len())));
-    format!("{project}\0{root:?}\0{config:?}")
-}
-
 #[napi]
 pub(crate) async fn models_settings_stamp(data_dir: String, project: Option<String>) -> Result<String> {
     if let Some(project) = &project
@@ -189,35 +150,39 @@ pub(crate) async fn models_settings_stamp(data_dir: String, project: Option<Stri
         return Err(Error::new(Status::InvalidArg, "Invalid project name"));
     }
     let lease = Lease::acquire(data_dir).await?;
-    let global = settings_stamp(&models_backend(&lease).await?).await?;
+    let stamp = models_backend(&lease).await?.settings_stamp().await.ok_or_else(|| Error::from_reason("Cannot locate omp model settings"))?;
+    let global = digest(format!("{stamp:?}"));
     let Some(project) = project else { return Ok(global); };
     lease.projects(move |lease| {
-        let root = resolve_project_session_folder(lease, &project)?;
-        let stamp = project_stamp(&project, root.as_deref());
-        Ok(digest(format!("{global}\0{stamp}")))
+        let root = resolve_project_session_folder(&lease, &project)?;
+        let config = root.as_ref().and_then(|root| fs::metadata(root.join(".omp").join("config.yml")).ok())
+            .and_then(|meta| meta.modified().ok().map(|modified| (modified, meta.len())));
+        Ok(digest(format!("{global}\0{project}\0{root:?}\0{config:?}")))
     }).await
 }
 
 #[napi]
 pub(crate) async fn models_settings(data_dir: String) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let backend = models_backend(&lease).await?;
-    let _edit = SETTINGS_EDIT.lock().await;
-    let files = backend.files().await.map_err(|err| operation_error("Read model settings", err.message))?;
-    let documents = SettingsDocuments::read(&files).map_err(|err| operation_error("Read model settings", err.message))?;
-    settings_json(backend.load_settings(documents, Section::All).await)
+    load_or_edit_models(data_dir, None).await
 }
 
 #[napi]
 pub(crate) async fn models_edit(data_dir: String, revision: String, input: String) -> Result<String> {
+    load_or_edit_models(data_dir, Some((revision, input))).await
+}
+
+async fn load_or_edit_models(data_dir: String, edit: Option<(String, String)>) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
     let backend = models_backend(&lease).await?;
-    let change: ModelChange = decode(&input)?;
+    let edit = edit.map(|(revision, input)| decode::<ModelChange>(&input).map(|change| (revision, change))).transpose()?;
     let _edit = SETTINGS_EDIT.lock().await;
-    let files = backend.files().await.map_err(|err| operation_error("Locate omp settings", err.message))?;
-    require_entry(&files.config(), false)?;
-    require_entry(&files.models(), false)?;
-    let documents = SettingsDocuments::read(&files).map_err(|err| operation_error("Read model settings", err.message))?;
+    let files = backend.files().await.operation(if edit.is_some() { "Locate omp settings" } else { "Read model settings" })?;
+    if edit.is_some() {
+        require_entry(&files.config(), false)?;
+        require_entry(&files.models(), false)?;
+    }
+    let documents = SettingsDocuments::read(&files).map_err(|error| error.message).operation("Read model settings")?;
+    let Some((revision, change)) = edit else { return settings_json(backend.load_settings(documents, Section::All).await); };
     if revision != file_revision(documents.files()) { return Err(stale()); }
     let section = match change {
         ModelChange::Model { .. } => Section::Models,
@@ -232,6 +197,10 @@ pub(crate) async fn models_edit(data_dir: String, revision: String, input: Strin
     let saved = backend.save_settings(load, settings).await.map_err(|errors| Error::from_reason(errors.into_iter()
         .map(|err| format!("{}: {}", err.location, err.message)).collect::<Vec<_>>().join("\n")))?;
     settings_json(saved)
+}
+
+async fn agent_dir(lease: &Lease) -> Result<std::path::PathBuf> {
+    Ok(models_backend(lease).await?.files().await.operation("Locate omp agents")?.agent_dir)
 }
 
 fn agent_dir_check(agent_dir: &Path, project: Option<&Path>) -> Result<()> {
@@ -249,7 +218,7 @@ fn agent_dir_check(agent_dir: &Path, project: Option<&Path>) -> Result<()> {
 struct AgentRef { id: String, revision: String }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct AgentDraft { name: String, description: String, model: Vec<String>, thinking: String, tools: Vec<String>, spawns: Vec<String>, body: String }
+struct AgentDraft<Text = String> { name: Text, description: Text, model: Vec<String>, thinking: Text, tools: Vec<String>, spawns: Vec<String>, body: Text }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 enum AgentChange {
@@ -258,25 +227,24 @@ enum AgentChange {
     Delete { base: AgentRef },
 }
 
-fn agent_id(path: &Path) -> String { digest(path.as_os_str().as_encoded_bytes()) }
 fn agent_revision(def: &AgentDefinition) -> String { digest(def.to_text()) }
-fn agent_draft(def: &AgentDefinition) -> Value {
-    json!({"name": def.name(), "description": def.description(), "model": def.model().as_ref().map_or(&[][..], ModelSpec::entries),
-        "thinking": def.thinking_level().unwrap_or_default(), "tools": def.tools().unwrap_or_default(),
-        "spawns": def.spawns().unwrap_or_default(), "body": def.body()})
+fn agent_draft(def: &AgentDefinition) -> AgentDraft<&str> {
+    AgentDraft {
+        name: def.name(), description: def.description(), model: def.model().unwrap_or_default(), thinking: def.thinking_level().unwrap_or_default(),
+        tools: def.tools().unwrap_or_default(), spawns: def.spawns().unwrap_or_default(), body: def.body(),
+    }
 }
 
-fn agents_json(dir: &Path, project: Option<&Path>, selected: Option<&Path>) -> Result<(Value, Option<Value>)> {
-    agent_dir_check(dir, project)?;
+fn agents_json(dir: &Path, project: Option<&Path>, selected: Option<&Path>) -> (Value, Option<Value>) {
     let (files, broken) = agents::list(dir, project);
     let mut draft = None;
     let listed = files.iter().map(|file| {
-        if Some(file.path.as_path()) == selected { draft = Some(agent_draft(&file.definition)); }
-        json!({ "id": agent_id(&file.path), "revision": agent_revision(&file.definition), "name": file.definition.name(),
+        if Some(file.path.as_path()) == selected { draft = Some(json!(agent_draft(&file.definition))); }
+        json!({ "id": path_id(&file.path), "revision": agent_revision(&file.definition), "name": file.definition.name(),
             "scope": if file.source == AgentSource::User { "user" } else { "project" }, "enabled": file.enabled })
     }).collect::<Vec<_>>();
     let problems = broken.iter().map(|(path, error)| format!("{}: {error}", path.display(), error = error.message)).collect::<Vec<_>>();
-    Ok((json!({"agents": listed, "problems": problems}), draft))
+    (json!({"agents": listed, "problems": problems}), draft)
 }
 
 async fn agent_tools(lease: &Lease, project: Option<&Path>) -> Result<(Vec<String>, Option<String>)> {
@@ -285,7 +253,7 @@ async fn agent_tools(lease: &Lease, project: Option<&Path>) -> Result<(Vec<Strin
         Some(project) => project.to_owned(),
         None => omgui_exec::paths::home().ok_or_else(|| Error::from_reason("Cannot locate home folder"))?,
     };
-    let state = tempfile::tempdir().map_err(|err| operation_error("Prepare omp tool discovery", err))?;
+    let state = tempfile::tempdir().operation("Prepare omp tool discovery")?;
     let mut config = OmpBridgeConfig::new(workspace, state.path());
     config.program = executable;
     let error = match omgui_app::bridge::list_omp_tools(&config).await {
@@ -296,27 +264,32 @@ async fn agent_tools(lease: &Lease, project: Option<&Path>) -> Result<(Vec<Strin
     Ok((bridge::DEFAULT_TOOLS.iter().map(|tool| (*tool).to_owned()).collect(), Some(format!("Showing omp’s default tools: {error}"))))
 }
 
+async fn read_agents(
+    data_dir: String, project: Option<String>, read: impl FnOnce(&Path, Option<&Path>) -> Result<String> + Send + 'static,
+) -> Result<String> {
+    let lease = Lease::acquire(data_dir).await?;
+    let dir = agent_dir(&lease).await?;
+    blocking(move || {
+        let project = project.as_deref().map(Path::new);
+        agent_dir_check(&dir, project)?;
+        read(&dir, project)
+    }).await
+}
+
 #[napi]
 pub(crate) async fn agent_definitions(data_dir: String, project: Option<String>) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let dir = models_backend(&lease).await?.files().await.map_err(|err| operation_error("Locate omp agents", err.message))?.agent_dir;
-    blocking(move || encode(agents_json(&dir, project.as_deref().map(Path::new), None)?.0)).await
+    read_agents(data_dir, project, |dir, project| encode(agents_json(dir, project, None).0)).await
 }
 
 #[cfg(not(test))]
 #[napi]
 pub(crate) async fn agent_definition_draft(data_dir: String, project: Option<String>, input: String) -> Result<String> {
     let reference: AgentRef = decode(&input)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let dir = models_backend(&lease).await?.files().await.map_err(|err| operation_error("Locate omp agents", err.message))?.agent_dir;
-    blocking(move || {
-        let project = project.as_deref().map(Path::new);
-        agent_dir_check(&dir, project)?;
-        let (path, complete) = agents::find_path(&dir, project, |path| agent_id(path) == reference.id).ok_or_else(stale)?;
+    read_agents(data_dir, project, move |dir, project| {
+        let (path, complete) = agents::find_path(dir, project, |path| path_id(path) == reference.id).ok_or_else(stale)?;
         require_entry(&path, false)?;
-        let definition = fs::read_to_string(&path)
-            .map_err(|err| operation_error("Read agent definition", err))
-            .and_then(|text| agents::parse(&text).map_err(|err| operation_error("Parse agent definition", err.message)))
+        let definition = fs::read_to_string(&path).operation("Read agent definition")
+            .and_then(|text| agents::parse(&text).operation("Parse agent definition"))
             .map_err(|err| {
                 if complete() { err } else { stale() }
             })?;
@@ -325,27 +298,27 @@ pub(crate) async fn agent_definition_draft(data_dir: String, project: Option<Str
     }).await
 }
 
+fn hash_path(hash: &mut Sha256, path: &Path) {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    hash.update(bytes.len().to_le_bytes());
+    hash.update(bytes);
+}
+
 #[cfg(not(test))]
 fn routing_stamp(discovery: &agents::Discovery) -> Option<String> {
     let mut hash = Sha256::new();
     for (path, meta) in discovery.metadata()? {
-        let path = path.as_os_str().as_encoded_bytes();
-        hash.update(path.len().to_le_bytes());
-        hash.update(path);
+        hash_path(&mut hash, path);
         crate::platform::configuration::hash_routing_metadata(&mut hash, meta)?;
     }
-    Some(hex_digest(hash.finalize()))
+    Some(data_encoding::HEXLOWER.encode(&hash.finalize()))
 }
 
 #[cfg(not(test))]
 #[napi]
 pub(crate) async fn workflow_agents(data_dir: String, project: Option<String>, previous: Option<String>) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let dir = models_backend(&lease).await?.files().await.map_err(|err| operation_error("Locate omp agents", err.message))?.agent_dir;
-    blocking(move || {
-        let project = project.as_deref().map(Path::new);
-        agent_dir_check(&dir, project)?;
-        let discovery = agents::discover(&dir, project);
+    read_agents(data_dir, project, move |dir, project| {
+        let discovery = agents::discover(dir, project);
         let stamp = routing_stamp(&discovery);
         if stamp.is_some() && stamp == previous { return encode(Value::Null); }
         let (files, broken) = discovery.load();
@@ -370,7 +343,7 @@ fn edit_agent(dir: &Path, project: Option<&Path>, change: AgentChange, tools: &[
     agent_dir_check(dir, project)?;
     let (files, _) = agents::list(dir, project);
     let find = |reference: &AgentRef| -> Result<&AgentFile> {
-        let file = files.iter().find(|file| agent_id(&file.path) == reference.id).ok_or_else(stale)?;
+        let file = files.iter().find(|file| path_id(&file.path) == reference.id).ok_or_else(stale)?;
         require_entry(&file.path, false)?;
         if agent_revision(&file.definition) != reference.revision { return Err(stale()); }
         Ok(file)
@@ -384,8 +357,7 @@ fn edit_agent(dir: &Path, project: Option<&Path>, change: AgentChange, tools: &[
             let base = base.as_ref().map(find).transpose()?;
             let template = template.as_ref().map(find).transpose()?;
             let replace = replace.as_ref().map(find).transpose()?;
-            let original = base.or(template);
-            let mut def = match original {
+            let mut def = match base.or(template) {
                 Some(file) => file.definition.clone(),
                 None => AgentDefinition::new("", "").map_err(err)?,
             };
@@ -394,11 +366,7 @@ fn edit_agent(dir: &Path, project: Option<&Path>, change: AgentChange, tools: &[
             let thinking = (!draft.thinking.is_empty()).then_some(draft.thinking.as_str());
             if name != def.name() { def.set_name(name).map_err(err)?; }
             if description != def.description() { def.set_description(description).map_err(err)?; }
-            let old_model = def.model();
-            if old_model.as_ref().map_or(&[][..], ModelSpec::entries) != draft.model.as_slice() {
-                let model = match draft.model.len() { 0 => None, 1 => draft.model.into_iter().next().map(ModelSpec::One), _ => Some(ModelSpec::Chain(draft.model)) };
-                def.set_model(model).map_err(err)?;
-            }
+            def.set_model(draft.model).map_err(err)?;
             if thinking != def.thinking_level() { def.set_thinking_level(thinking).map_err(err)?; }
             if draft.tools != def.tools().unwrap_or_default() { def.set_tools((!draft.tools.is_empty()).then_some(draft.tools)).map_err(err)?; }
             if draft.spawns != def.spawns().unwrap_or_default() { def.set_spawns((!draft.spawns.is_empty()).then_some(draft.spawns)).map_err(err)?; }
@@ -407,9 +375,8 @@ fn edit_agent(dir: &Path, project: Option<&Path>, change: AgentChange, tools: &[
             let validation = agents::validate(&def, tools, &known);
             if !validation.is_empty() { return Err(Error::from_reason(validation.into_iter().map(|err| format!("{}: {}", err.field, err.message)).collect::<Vec<_>>().join("\n"))); }
             let clash = files.iter().find(|file| file.definition.name() == name && base.is_none_or(|base| base.path != file.path));
-            if clash.map(|file| &file.path) != replace.map(|file| &file.path) {
-                return Err(Error::from_reason("An agent with this name is already present. Reload the list before replacing it."));
-            }
+            omgui_napi::fail_if(clash.map(|file| &file.path) != replace.map(|file| &file.path),
+                "An agent with this name is already present. Reload the list before replacing it.")?;
             let target = replace.or(base);
             let folder = target.and_then(|file| file.path.parent().map(Path::to_path_buf)).unwrap_or_else(|| dir.join("agents"));
             let enabled_path = folder.join(format!("{name}.md"));
@@ -421,7 +388,7 @@ fn edit_agent(dir: &Path, project: Option<&Path>, change: AgentChange, tools: &[
             }
             let disabled = target.is_some_and(|target| !target.enabled);
             let path = if disabled && target.is_some_and(|target| target.path == disabled_path) {
-                omgui_fs::write_atomic(&disabled_path, def.to_text().as_bytes(), None).map_err(|err| operation_error("Write disabled agent", err))?;
+                omgui_fs::write_atomic(&disabled_path, def.to_text().as_bytes(), None).operation("Write disabled agent")?;
                 disabled_path
             } else {
                 let written = agents::write(&folder, &def, if target.is_some_and(|target| target.path == enabled_path) { Overwrite::Yes } else { Overwrite::No }).map_err(err)?;
@@ -433,14 +400,15 @@ fn edit_agent(dir: &Path, project: Option<&Path>, change: AgentChange, tools: &[
             Some(path)
         }
     };
-    let (listing, draft) = agents_json(dir, project, selected.as_deref())?;
-    encode(json!({"listing": listing, "selected": selected.as_deref().map(agent_id), "draft": draft}))
+    agent_dir_check(dir, project)?;
+    let (listing, draft) = agents_json(dir, project, selected.as_deref());
+    encode(json!({"listing": listing, "selected": selected.as_deref().map(path_id), "draft": draft}))
 }
 
 #[napi]
 pub(crate) async fn agent_definition_edit(data_dir: String, project: Option<String>, input: String) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
-    let dir = models_backend(&lease).await?.files().await.map_err(|err| operation_error("Locate omp agents", err.message))?.agent_dir;
+    let dir = agent_dir(&lease).await?;
     let change = decode(&input)?;
     let tools = if matches!(change, AgentChange::Save { .. }) {
         agent_tools(&lease, project.as_deref().map(Path::new)).await?.0
@@ -450,22 +418,7 @@ pub(crate) async fn agent_definition_edit(data_dir: String, project: Option<Stri
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Route { agent: String, note: String }
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Block { heading: String, text: String }
-#[derive(Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-enum WorkflowRules {
-    Managed { name: String, description: String, allowed: Vec<String>, disallowed: Vec<String>, notes: String,
-        routing: Vec<Route>, steps: Vec<String>, blocks: Vec<Block> },
-    External { text: String },
-    HandWritten { text: String },
-    None,
-}
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct WorkflowInput { role: String, models: Vec<String>, rules: WorkflowRules }
+struct WorkflowInput { role: String, models: Vec<String>, rules: Rules }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 enum WorkflowChange { Save { previous_role: Option<String>, workflow: Box<WorkflowInput> }, Delete { role: String } }
@@ -473,67 +426,46 @@ enum WorkflowChange { Save { previous_role: Option<String>, workflow: Box<Workfl
 pub(crate) fn file_revision<const N: usize>(files: [&omgui_fs::Snapshot; N]) -> String {
     let mut hash = Sha256::new();
     for file in files {
-        let path = file.path().as_os_str().as_encoded_bytes();
-        hash.update(path.len().to_le_bytes());
-        hash.update(path);
+        hash_path(&mut hash, file.path());
         let content = file.contents();
         hash.update([u8::from(content.is_some())]);
         let content = content.unwrap_or_default();
         hash.update(content.len().to_le_bytes());
         hash.update(content);
     }
-    hex_digest(hash.finalize())
+    data_encoding::HEXLOWER.encode(&hash.finalize())
 }
 
 fn workflow_json(items: Vec<Workflow>, revision: String) -> Result<String> {
     let workflows = items.into_iter().map(|workflow| WorkflowInput {
         role: workflow.role,
         models: workflow.models.iter().map(ToString::to_string).collect(),
-        rules: match workflow.rules {
-            Rules::Managed { name, allowed, disallowed, notes, fields } => WorkflowRules::Managed {
-                name, allowed, disallowed, notes, description: fields.description, steps: fields.steps,
-                routing: fields.routing.into_iter().map(|note| Route { agent: note.agent, note: note.note }).collect(),
-                blocks: fields.blocks.into_iter().map(|block| Block { heading: block.heading, text: block.text }).collect(),
-            },
-            Rules::External { text } => WorkflowRules::External { text },
-            Rules::HandWritten { text } => WorkflowRules::HandWritten { text },
-            Rules::None => WorkflowRules::None,
-        },
+        rules: workflow.rules,
     }).collect::<Vec<_>>();
     encode(json!({"workflows": workflows, "revision": revision}))
 }
 
 fn workflow_input(input: WorkflowInput, previous: Option<&str>) -> Result<Workflow> {
     let mut role = input.role.trim().to_owned();
-    let models = input.models.iter().map(|model| Selector::parse(model).map_err(|err| operation_error("Validate workflow model", err.message))).collect::<Result<_>>()?;
-    let rules = match input.rules {
-        WorkflowRules::Managed { name, description, allowed, disallowed, notes, routing, steps, blocks } => {
-            if previous.is_none() && role.is_empty() { role = workflows::role_for(&name).map_err(|err| operation_error("Name workflow role", err.message))?; }
-            Rules::Managed { name, allowed, disallowed, notes, fields: ManagedFields { description, steps,
-                routing: routing.into_iter().map(|note| RoutingNote { agent: note.agent, note: note.note }).collect(),
-                blocks: blocks.into_iter().map(|block| RuleBlock { heading: block.heading, text: block.text }).collect(),
-            } }
-        }
-        WorkflowRules::External { text } => Rules::External { text },
-        WorkflowRules::HandWritten { text } => Rules::HandWritten { text },
-        WorkflowRules::None => Rules::None,
-    };
-    Ok(Workflow { role, models, rules })
+    let models = input.models.iter().map(|model| Selector::parse(model).operation("Validate workflow model")).collect::<Result<_>>()?;
+    if previous.is_none() && role.is_empty() && let Rules::Managed { name, .. } = &input.rules {
+        role = workflows::role_for(name).operation("Name workflow role")?;
+    }
+    Ok(Workflow { role, models, rules: input.rules })
 }
 
 #[napi]
 pub(crate) async fn workflow_definitions(data_dir: String, known: Option<String>) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
     let backend = models_backend(&lease).await?;
-    let files = backend.files().await.map_err(|err| operation_error("Read workflows", err.message))?;
-    let mut probed_revision = None;
-    let listing = workflows::WorkflowFiles::new(&files).load_if(|snapshot| {
-        if known.is_none() { return true; }
-        probed_revision = Some(file_revision(snapshot.files()));
-        probed_revision != known
-    }).map_err(|err| operation_error("Read workflows", err.message))?;
+    let (files, _) = backend.workflows().await.operation("Read workflows")?;
+    let mut probed_revision = String::new();
+    let listing = files.load_if(|snapshot| {
+        probed_revision = file_revision(snapshot.files());
+        known.as_ref() != Some(&probed_revision)
+    }).operation("Read workflows")?;
     match listing {
-        Some((items, snapshot)) => workflow_json(items, probed_revision.unwrap_or_else(|| file_revision(snapshot.files()))),
+        Some((items, _)) => workflow_json(items, probed_revision),
         None => encode(Value::Null),
     }
 }
@@ -544,27 +476,28 @@ pub(crate) async fn workflow_edit(data_dir: String, revision: String, input: Str
     let backend = models_backend(&lease).await?;
     let change = decode(&input)?;
     let _edit = SETTINGS_EDIT.lock().await;
-    let files = workflows::WorkflowFiles::new(&backend.files().await.map_err(|err| operation_error("Locate workflows", err.message))?);
+    let (files, validator) = backend.workflows().await.operation("Locate workflows")?;
     require_entry(&files.config, false)?;
     require_entry(&files.rules, false)?;
-    let (_, snapshot) = backend.load_workflows().await.map_err(|err| operation_error("Read workflows", err.message))?;
+    let (_, snapshot) = files.load().operation("Read workflows")?;
     if revision != file_revision(snapshot.files()) { return Err(stale()); }
     match change {
         WorkflowChange::Save { previous_role, workflow } => {
             let workflow = workflow_input(*workflow, previous_role.as_deref())?;
-            backend.save_workflow(&workflow, previous_role.as_deref(), &snapshot).await
+            files.save(&workflow, previous_role.as_deref(), &snapshot, validator).await
         }
-        WorkflowChange::Delete { role } => backend.delete_workflow(&role, &snapshot).await,
-    }.map_err(|err| operation_error("Save workflows", err.message))?;
-    let (items, snapshot) = backend.load_workflows().await.map_err(|err| operation_error("Read saved workflows", err.message))?;
+        WorkflowChange::Delete { role } => files.delete(&role, &snapshot, validator).await,
+    }.operation("Save workflows")?;
+    let (items, snapshot) = files.load().operation("Read saved workflows")?;
     workflow_json(items, file_revision(snapshot.files()))
 }
 
 #[cfg(test)]
 mod tests {
+    use omgui_fs::testing::{fixture_dir, fixture_file};
     use super::*;
     use omgui_node_accounts::accounts::with_model_files;
-    use omgui_napi::test_host::response;
+    use crate::runtime::test_host::{expect_message, response};
     use omgui_projects::FileSettingsStore;
     use omgui_projects::model::ProjectSettings;
 
@@ -572,8 +505,7 @@ mod tests {
     async fn model_settings_detect_external_changes_and_preserve_unreadable_files() {
         with_model_files(async |dir| {
             let before = models_settings_stamp(dir.into(), None).await.unwrap();
-            let config = Path::new(dir).join("config.yml");
-            fs::write(&config, [0xff]).unwrap();
+            let config = fixture_file(Path::new(dir).join("config.yml"), [0xff]);
             let revision = models_settings_stamp(dir.into(), None).await.unwrap();
             assert_ne!(before, revision);
             assert!(models_catalog(dir.into()).await.unwrap_err().reason.starts_with("Read model catalog:"));
@@ -582,9 +514,8 @@ mod tests {
             let error = models_edit(dir.into(), revision, edit.to_string()).await.unwrap_err();
             assert!(error.reason.starts_with("Read model settings:"));
             assert_eq!(fs::read(config).unwrap(), [0xff]);
-            let models = Path::new(dir).join("models.yml");
-            fs::write(&models, "providers: [").unwrap();
-            assert!(models_refresh(dir.into()).await.unwrap_err().reason.contains("models.yml"));
+            let models = fixture_file(Path::new(dir).join("models.yml"), "providers: [");
+            expect_message(models_refresh(dir.into()).await, "models.yml");
             assert_eq!(fs::read_to_string(models).unwrap(), "providers: [");
         }).await;
     }
@@ -592,8 +523,7 @@ mod tests {
     #[tokio::test]
     async fn disabling_an_agent_invalidates_the_previous_selection() {
         with_model_files(async |dir| {
-            let agents = Path::new(dir).join("agents");
-            fs::create_dir(&agents).unwrap();
+            let agents = fixture_dir(Path::new(dir).join("agents"));
             let text = "---\nname: reviewer\ndescription: Review patches\n---\nCheck the diff.\n";
             fs::write(agents.join("reviewer.md"), text).unwrap();
             let listing = response(agent_definitions(dir.into(), None).await);
@@ -607,8 +537,7 @@ mod tests {
             assert_eq!(updated["selected"], disabled["id"]);
             assert_ne!(updated["selected"], base["id"]);
             let delete = json!({"kind": "delete", "base": base});
-            let error = agent_definition_edit(dir.into(), None, delete.to_string()).await.unwrap_err();
-            assert!(error.reason.contains("Changed on disk"));
+            expect_message(agent_definition_edit(dir.into(), None, delete.to_string()).await, "Changed on disk");
             assert_eq!(fs::read_to_string(agents.join("reviewer.md.disabled")).unwrap(), text);
 
             fs::write(Path::new(dir).join("config.toml"), "[").unwrap();
@@ -617,12 +546,25 @@ mod tests {
         }).await;
     }
 
+    #[test]
+    fn managed_workflows_keep_flat_wire_fields_and_reject_unknown_route_keys() {
+        let mut input = json!({"role": "", "models": [], "rules": {
+            "kind": "managed", "name": "Draft", "description": "Write", "notes": "",
+            "allowed": ["reviewer"], "disallowed": [], "steps": [], "blocks": [],
+            "routing": [{"agent": "reviewer", "note": "Check drafts"}]
+        }});
+        let workflow = workflow_input(decode(&input.to_string()).unwrap(), None).unwrap();
+        assert_eq!(workflow.role, "DRAFT");
+        assert_eq!(response(workflow_json(vec![workflow], String::new()))["workflows"][0]["rules"], input["rules"]);
+        input["rules"]["routing"][0]["unexpected"] = json!(true);
+        assert!(decode::<WorkflowInput>(&input.to_string()).is_err());
+    }
+
     #[tokio::test]
     async fn workflow_rules_save_preserves_model_assignments_and_rejects_stale_deletion() {
         with_model_files(async |dir| {
-            let config = Path::new(dir).join("config.yml");
             let contents = "modelRoles:\n  DEEP: vendor/model:high\n";
-            fs::write(&config, contents).unwrap();
+            let config = fixture_file(Path::new(dir).join("config.yml"), contents);
             let initial = response(workflow_definitions(dir.into(), None).await);
             let revision = initial["revision"].as_str().unwrap();
             let mut workflow = initial["workflows"][0].clone();
@@ -633,8 +575,7 @@ mod tests {
             let saved = response(workflow_edit(dir.into(), revision.into(), save.to_string()).await);
             assert_ne!(saved["revision"], revision);
             let delete = json!({"kind": "delete", "role": "DEEP"});
-            let error = workflow_edit(dir.into(), revision.into(), delete.to_string()).await.unwrap_err();
-            assert!(error.reason.contains("Changed on disk"));
+            expect_message(workflow_edit(dir.into(), revision.into(), delete.to_string()).await, "Changed on disk");
             assert_eq!(fs::read_to_string(config).unwrap(), contents);
             assert_eq!(fs::read_to_string(Path::new(dir).join("RULES.md")).unwrap(), text);
         }).await;
@@ -644,28 +585,29 @@ mod tests {
     async fn project_model_stamp_tracks_project_config_and_folder_remaps() {
         with_model_files(async |dir| {
             let root = Path::new(dir);
-            let checkout = root.join("checkout");
-            let moved = root.join("moved");
-            fs::create_dir(&checkout).unwrap();
-            fs::create_dir(&moved).unwrap();
+            let checkout = fixture_dir(root.join("checkout"));
+            let moved = fixture_dir(root.join("moved"));
             let store = FileSettingsStore::in_data_dir(root);
             let project = store.register_folder(&checkout, &Default::default()).unwrap();
             assert_eq!(project, "checkout");
             let global = models_settings_stamp(dir.into(), None).await.unwrap();
             assert_eq!(global, response(models_settings(dir.into()).await)["stamp"].as_str().unwrap());
-            let initial = models_settings_stamp(dir.into(), Some(project.clone())).await.unwrap();
-            assert_ne!(initial, global);
-            assert_eq!(models_settings_stamp(dir.into(), Some(project.clone())).await.unwrap(), initial);
+            let stamp = async || models_settings_stamp(dir.into(), Some(project.clone())).await.unwrap();
+            let mut previous = stamp().await;
+            assert_ne!(previous, global);
+            assert_eq!(stamp().await, previous);
+            let mut changed = async || {
+                let next = stamp().await;
+                assert_ne!(next, previous);
+                previous = next;
+            };
 
             let config = checkout.join(".omp/config.yml");
             fs::create_dir_all(config.parent().unwrap()).unwrap();
-            fs::write(&config, "modelRoles:\n  default: test/small\n").unwrap();
-            let configured = models_settings_stamp(dir.into(), Some(project.clone())).await.unwrap();
-            assert_ne!(configured, initial);
-
-            fs::write(&config, "modelRoles:\n  default: test/larger\n").unwrap();
-            let edited = models_settings_stamp(dir.into(), Some(project.clone())).await.unwrap();
-            assert_ne!(edited, configured);
+            for model in ["small", "larger"] {
+                fs::write(&config, format!("modelRoles:\n  default: test/{model}\n")).unwrap();
+                changed().await;
+            }
             assert_eq!(models_settings_stamp(dir.into(), None).await.unwrap(), global);
 
             fs::create_dir_all(moved.join(".omp")).unwrap();
@@ -673,23 +615,20 @@ mod tests {
             let moved = omgui_exec::paths::canonicalize(&moved).unwrap();
             let settings = ProjectSettings { folder: Some(moved.clone()), ..ProjectSettings::default() };
             fs::write(root.join("projects/checkout.json"), serde_json::to_vec(&settings).unwrap()).unwrap();
-            let remapped = models_settings_stamp(dir.into(), Some(project.clone())).await.unwrap();
-            assert_ne!(remapped, edited);
+            changed().await;
 
             fs::remove_file(moved.join(".omp/config.yml")).unwrap();
-            let without_config = models_settings_stamp(dir.into(), Some(project.clone())).await.unwrap();
-            assert_ne!(without_config, remapped);
+            changed().await;
             fs::remove_dir_all(&moved).unwrap();
-            let unavailable = models_settings_stamp(dir.into(), Some(project.clone())).await.unwrap();
-            assert_ne!(unavailable, without_config);
+            changed().await;
 
             fs::write(root.join("config.yml"), "modelRoles:\n  default: test/other-model\n").unwrap();
-            let global_edited = models_settings_stamp(dir.into(), Some(project.clone())).await.unwrap();
-            assert_ne!(global_edited, unavailable);
+            changed().await;
 
             assert_eq!(models_settings_stamp(dir.into(), Some(String::new())).await.unwrap_err().reason, "Invalid project name");
-            assert_eq!(models_settings_stamp(dir.into(), Some("../outside".into())).await.unwrap_err().reason, "Project not found");
-            assert_eq!(models_settings_stamp(dir.into(), Some(checkout.to_string_lossy().into_owned())).await.unwrap_err().reason, "Project not found");
+            for unknown in ["../outside".into(), checkout.to_string_lossy().into_owned()] {
+                assert_eq!(models_settings_stamp(dir.into(), Some(unknown)).await.unwrap_err().reason, "Project not found");
+            }
         }).await;
     }
 }

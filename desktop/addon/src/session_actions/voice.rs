@@ -1,14 +1,13 @@
 use std::collections::BTreeSet;
-use std::future::pending;
+use futures::future::OptionFuture;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use napi::{Error, Result, Status};
+use napi::{Error, Result};
 use napi_derive::napi;
-use omgui_node_sessions::SessionHandle;
-use omgui_harness_api::{AudioCommand, AudioEvent, AudioRequest, AudioResponse, Feature, LivePhase, LiveRole, SessionState};
-use omgui_harness_runtime::{HarnessSession, SessionConfig};
+use omgui_harness_api::{AudioCommand, AudioEvent, AudioResponse, Feature, LivePhase, LiveRole, SessionState};
+use omgui_harness_runtime::HarnessSession;
 use omgui_core_api::{ElementKind, attr};
 use omgui_harness_runtime::registry::HarnessEnv;
 use omgui_util_api::LockExt;
@@ -16,8 +15,8 @@ use omgui_util_api::error::Errc;
 use serde::Serialize;
 use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::runtime::Lease;
-use omgui_napi::{blocking, operation_error, validate_session_id};
+use crate::runtime::{AppHandle, Lease};
+use omgui_napi::{blocking, Operation, operation_error, validate_session_id};
 
 static CAPTURE: Mutex<Option<Arc<Capture>>> = Mutex::new(None);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -49,17 +48,26 @@ struct VoiceStatus {
     turns: Vec<Turn>,
     error: Option<String>,
     #[serde(skip)]
-    finalized: BTreeSet<(u64, Role)>,
+    finalized: BTreeSet<(u64, LiveRole)>,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Phase { #[default] Connecting, Listening, Working, Speaking, Muted, Error, Stopping, Ended }
+enum Phase {
+    Stopping,
+    Ended,
+    #[serde(untagged)]
+    Live(LivePhase),
+}
+
+impl Default for Phase {
+    fn default() -> Self { Self::Live(LivePhase::Connecting) }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Turn {
-    role: Role,
+    role: LiveRole,
     #[serde(serialize_with = "serialize_turn")]
     turn: u64,
     text: String,
@@ -70,22 +78,22 @@ fn serialize_turn<S: serde::Serializer>(turn: &u64, serializer: S) -> std::resul
     serializer.collect_str(turn)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Role { User, Assistant }
-
 impl VoiceStatus {
+    fn connected(&mut self, voice: String, sdp_answer: Option<String>) {
+        self.started = true;
+        self.voice = Some(voice);
+        self.sdp_answer = sdp_answer;
+    }
+
+    fn mute_failed(&mut self, error: omgui_util_api::error::Error) {
+        self.error = Some(operation_error("Mute live voice", error).reason);
+        self.mute_pending = false;
+    }
+
     fn update(&mut self, event: AudioEvent) {
         match event {
             AudioEvent::LivePhase { phase } => {
-                self.phase = match phase {
-                    LivePhase::Connecting => Phase::Connecting,
-                    LivePhase::Listening => Phase::Listening,
-                    LivePhase::Working => Phase::Working,
-                    LivePhase::Speaking => Phase::Speaking,
-                    LivePhase::Muted => Phase::Muted,
-                    LivePhase::Error => Phase::Error,
-                };
+                self.phase = Phase::Live(phase);
                 match phase {
                     LivePhase::Listening => self.muted = false,
                     LivePhase::Muted => self.muted = true,
@@ -102,7 +110,6 @@ impl VoiceStatus {
     }
 
     fn transcript(&mut self, role: LiveRole, turn: u64, mut text: String, is_final: bool) {
-        let role = match role { LiveRole::User => Role::User, LiveRole::Assistant => Role::Assistant };
         self.started = true;
         if self.finalized.contains(&(turn, role)) { return }
         text.truncate(text.floor_char_boundary(8_192));
@@ -125,14 +132,14 @@ impl VoiceStatus {
     }
 
     fn drain(&mut self) -> Result<String> {
-        let json = serde_json::to_string(&*self).map_err(|error| operation_error("Serialize live voice status", error))?;
+        let json = serde_json::to_string(&*self).operation("Serialize live voice status")?;
         self.turns.clear();
         self.sdp_answer = None;
         Ok(json)
     }
 }
 
-fn available(app: Option<&SessionHandle>, id: &str) -> Result<bool> {
+fn available(app: Option<&AppHandle>, id: &str) -> Result<bool> {
     let Some(app) = app else { return Ok(false) };
     if let Some(binding) = app.binding(id) {
         return Ok(binding.supports_live_voice());
@@ -150,12 +157,10 @@ fn available(app: Option<&SessionHandle>, id: &str) -> Result<bool> {
     Ok(adapter.is_some_and(|adapter| adapter.capabilities().has(Feature::LiveVoice)))
 }
 
-fn validate_token(token: &str) -> Result<()> {
-    if token.len() == 32 && token.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
-        Ok(())
-    } else {
-        Err(Error::new(Status::InvalidArg, "Invalid live voice token"))
-    }
+async fn voice_lease(data_dir: String, session: &str, token: &str) -> Result<Lease> {
+    validate_session_id(session)?;
+    omgui_napi::invalid_if(!omgui_napi::valid_hex_token(token, 32), "Invalid live voice token")?;
+    Lease::acquire(data_dir).await
 }
 
 fn capture_for(data_dir: &Path, session: &str, token: &str) -> Option<Arc<Capture>> {
@@ -170,9 +175,7 @@ pub(crate) async fn voice_available(data_dir: String, session: String) -> Result
 
 #[napi]
 pub(crate) async fn voice_start(data_dir: String, session: String, token: String, sdp_offer: Option<String>) -> Result<()> {
-    validate_session_id(&session)?;
-    validate_token(&token)?;
-    let lease = Lease::acquire(data_dir).await?;
+    let lease = voice_lease(data_dir, &session, &token).await?;
     let (control, stop) = watch::channel(Control::Running);
     let (mute, mutes) = mpsc::channel(1);
     let capture = Arc::new(Capture {
@@ -180,9 +183,8 @@ pub(crate) async fn voice_start(data_dir: String, session: String, token: String
     });
     {
         let mut current = CAPTURE.locked();
-        if current.as_ref().is_some_and(|c| *c.control.borrow() != Control::Finished) {
-            return Err(Error::from_reason("The microphone is in use by another session"));
-        }
+        omgui_napi::fail_if(current.as_ref().is_some_and(|c| *c.control.borrow() != Control::Finished),
+            "The microphone is in use by another session")?;
         *current = Some(capture.clone());
     }
     tokio::spawn(async move {
@@ -197,22 +199,17 @@ pub(crate) async fn voice_start(data_dir: String, session: String, token: String
 
 #[napi]
 pub(crate) async fn voice_status(data_dir: String, session: String, token: String) -> Result<Option<String>> {
-    validate_session_id(&session)?;
-    validate_token(&token)?;
-    let lease = Lease::acquire(data_dir).await?;
+    let lease = voice_lease(data_dir, &session, &token).await?;
     capture_for(lease.data_dir(), &session, &token).map(|capture| capture.status.locked().drain()).transpose()
 }
 
 #[napi]
 pub(crate) async fn voice_mute(data_dir: String, session: String, token: String, muted: bool) -> Result<()> {
-    validate_session_id(&session)?;
-    validate_token(&token)?;
-    let lease = Lease::acquire(data_dir).await?;
+    let lease = voice_lease(data_dir, &session, &token).await?;
     let capture = capture_for(lease.data_dir(), &session, &token).ok_or_else(|| Error::from_reason("Live voice has ended"))?;
     let mut status = capture.status.locked();
-    if status.voice.is_none() || *capture.control.borrow() != Control::Running {
-        return Err(Error::from_reason("Live voice is not connected"));
-    }
+    omgui_napi::fail_if(status.voice.is_none() || *capture.control.borrow() != Control::Running,
+        "Live voice is not connected")?;
     if !status.mute_pending && status.muted != muted {
         capture.mute.try_send(muted).map_err(|_| Error::from_reason("Live voice has ended"))?;
         status.mute_pending = true;
@@ -222,9 +219,7 @@ pub(crate) async fn voice_mute(data_dir: String, session: String, token: String,
 
 #[napi]
 pub(crate) async fn voice_stop(data_dir: String, session: String, token: String) -> Result<Option<String>> {
-    validate_session_id(&session)?;
-    validate_token(&token)?;
-    let lease = Lease::acquire(data_dir).await?;
+    let lease = voice_lease(data_dir, &session, &token).await?;
     let Some(capture) = capture_for(lease.data_dir(), &session, &token) else { return Ok(None) };
     drop(lease);
     let mut control = capture.control.subscribe();
@@ -237,7 +232,7 @@ pub(crate) async fn voice_stop(data_dir: String, session: String, token: String)
     capture.status.locked().drain().map(Some)
 }
 
-async fn bind(lease: &Lease, capture: &Capture) -> Result<Option<(SessionHandle, Arc<dyn HarnessSession>)>> {
+async fn bind(lease: &Lease, capture: &Capture) -> Result<Option<(AppHandle, Arc<dyn HarnessSession>)>> {
     let id = &capture.session;
     let app = lease.load().await?;
     let binding = match app.binding(id) {
@@ -248,7 +243,7 @@ async fn bind(lease: &Lease, capture: &Capture) -> Result<Option<(SessionHandle,
                 return Err(Error::from_reason("Live voice is unavailable for this local session"));
             }
             if *capture.control.borrow() != Control::Running { return Ok(None) }
-            crate::session_actions::launch::resume(lease, id, SessionConfig::default()).await?;
+            super::launch::open(lease, app, id, None).await?;
             app.binding(id).ok_or_else(|| Error::from_reason("The session has closed"))?
         }
     };
@@ -276,35 +271,22 @@ async fn run(capture: &Capture, lease: Lease, mut control: watch::Receiver<Contr
         Ok(request) => Some(request),
         Err(error) => return Some(operation_error("Start live voice", error).reason),
     };
-    let mut starting = true;
     let error = loop {
         tokio::select! {
             biased;
             _ = control.wait_for(|state| *state == Control::Stop) => break None,
-            response = audio_reply(&mut reply) => {
+            Some(response) = OptionFuture::from(reply.as_mut()) => {
                 reply = None;
                 let mut status = capture.status.locked();
                 match response {
-                    Ok(AudioResponse::LiveStarted { voice }) if starting => {
-                        starting = false;
-                        status.started = true;
-                        status.voice = Some(voice);
-                    }
-                    Ok(AudioResponse::LiveConnected { voice, sdp_answer }) if starting => {
-                        starting = false;
-                        status.started = true;
-                        status.voice = Some(voice);
-                        status.sdp_answer = Some(sdp_answer);
-                    }
-                    Ok(AudioResponse::LiveMuted { muted }) if !starting => {
+                    Ok(AudioResponse::LiveStarted { voice }) if status.voice.is_none() => status.connected(voice, None),
+                    Ok(AudioResponse::LiveConnected { voice, sdp_answer }) if status.voice.is_none() => status.connected(voice, Some(sdp_answer)),
+                    Ok(AudioResponse::LiveMuted { muted }) if status.voice.is_some() => {
                         status.muted = muted;
                         status.mute_pending = false;
                     }
-                    Err(error) if starting => break Some(operation_error("Start live voice", error).reason),
-                    Err(error) => {
-                        status.error = Some(operation_error("Mute live voice", error).reason);
-                        status.mute_pending = false;
-                    }
+                    Err(error) if status.voice.is_none() => break Some(operation_error("Start live voice", error).reason),
+                    Err(error) => status.mute_failed(error),
                     Ok(_) => break Some("Unexpected live voice response from the harness".to_owned()),
                 }
             }
@@ -321,10 +303,7 @@ async fn run(capture: &Capture, lease: Lease, mut control: watch::Receiver<Contr
                 status.error = None;
                 match running.audio_request(AudioCommand::MuteLive(muted)) {
                     Ok(request) => reply = Some(request),
-                    Err(error) => {
-                        status.error = Some(operation_error("Mute live voice", error).reason);
-                        status.mute_pending = false;
-                    }
+                    Err(error) => status.mute_failed(error),
                 }
             }
         }
@@ -335,15 +314,8 @@ async fn run(capture: &Capture, lease: Lease, mut control: watch::Receiver<Contr
     error.or(stop_error)
 }
 
-async fn audio_reply(request: &mut Option<AudioRequest>) -> omgui_util_api::error::Result<AudioResponse> {
-    match request {
-        Some(request) => request.await,
-        None => pending().await,
-    }
-}
-
 async fn stop(
-    app: &SessionHandle, id: &str, running: &Arc<dyn HarnessSession>, events: &mut broadcast::Receiver<AudioEvent>, status: &Mutex<VoiceStatus>,
+    app: &AppHandle, id: &str, running: &Arc<dyn HarnessSession>, events: &mut broadcast::Receiver<AudioEvent>, status: &Mutex<VoiceStatus>,
 ) -> Option<String> {
     let error = match running.audio_request(AudioCommand::StopLive) {
         Ok(request) => match tokio::time::timeout(STOP_TIMEOUT, async {
@@ -400,18 +372,16 @@ fn collect(events: &mut broadcast::Receiver<AudioEvent>, status: &Mutex<VoiceSta
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::test_host::{install_local, with_workspace};
+    use crate::runtime::test_host::{expect_invalid, expect_message, with_local};
     use serde_json::{Value, json};
 
     #[tokio::test]
     async fn an_unavailable_session_ends_without_audio_and_only_its_token_can_read_the_failure() {
-        with_workspace(async |dir| {
-            install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+        with_local(async |dir, _| {
             let session = "missing";
             let token = "0123456789abcdef0123456789abcdef";
             assert!(!voice_available(dir.into(), session.into()).await.unwrap());
-            let invalid = voice_start(dir.into(), session.into(), token[..31].into(), None).await.unwrap_err();
-            assert_eq!(invalid.status, Status::InvalidArg);
+            expect_invalid(voice_start(dir.into(), session.into(), token[..31].into(), None).await);
             voice_start(dir.into(), session.into(), token.into(), None).await.unwrap();
             let capture = capture_for(Path::new(dir), session, token).unwrap();
             let mut control = capture.control.subscribe();
@@ -425,8 +395,7 @@ mod tests {
             assert_eq!(status["phase"], "ended");
             assert_eq!(status["started"], false);
             assert!(status["error"].as_str().unwrap().contains("unavailable"));
-            let error = voice_mute(dir.into(), session.into(), token.into(), true).await.unwrap_err();
-            assert!(error.reason.contains("not connected"));
+            expect_message(voice_mute(dir.into(), session.into(), token.into(), true).await, "not connected");
             let raw = voice_stop(dir.into(), session.into(), token.into()).await.unwrap().unwrap();
             assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["error"], status["error"]);
             CAPTURE.locked().take();
@@ -457,6 +426,7 @@ mod tests {
             r#"{"type":"live_transcript","role":"user","turn":10,"text":"rewritten","final":true}"#,
         ]);
         let projection = drained(&mut status);
+        assert_eq!(projection["phase"], "muted");
         assert_eq!(projection["muted"], true);
         assert_eq!(projection["input"], 1.0);
         assert_eq!(projection["output"], 0.25);
@@ -470,6 +440,7 @@ mod tests {
     #[test]
     fn drained_turns_are_not_resent_and_finals_stay_final_across_polls() {
         let mut status = VoiceStatus::default();
+        assert_eq!(drained(&mut status)["phase"], "connecting");
         let frame = |turn: u64, text: &str, is_final: bool| {
             format!(r#"{{"type":"live_transcript","role":"user","turn":{turn},"text":"{text}","final":{is_final}}}"#)
         };

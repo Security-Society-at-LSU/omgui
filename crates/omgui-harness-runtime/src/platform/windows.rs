@@ -563,8 +563,7 @@ mod tests {
     #[test]
     fn existing_inherited_acl_directory_is_migrated() {
         let root = temp_root();
-        let dir = root.path().join("mcp");
-        std::fs::create_dir(&dir).unwrap();
+        let dir = omgui_fs::testing::fixture_dir(root.path().join("mcp"));
         assert!(verify_private_dir(&dir, false).is_err(), "an inherited ACL must not pass reuse validation");
         let mut builder = PrivateDir::new();
         builder.recursive(true).migrate(true).create(&dir).unwrap();
@@ -593,8 +592,7 @@ mod tests {
     }
 
     fn shared_parent(root: &tempfile::TempDir, everyone_rights: u32) -> PathBuf {
-        let parent = root.path().join("shared");
-        std::fs::create_dir(&parent).unwrap();
+        let parent = omgui_fs::testing::fixture_dir(root.path().join("shared"));
         let sid = UserSid::current().unwrap();
         let mut everyone: PSID = null_mut();
         assert!(
@@ -649,8 +647,7 @@ mod tests {
     #[test]
     fn junction_is_rejected() {
         let root = temp_root();
-        let real = root.path().join("real");
-        std::fs::create_dir(&real).unwrap();
+        let real = omgui_fs::testing::fixture_dir(root.path().join("real"));
         let link = root.path().join("link");
         let status = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&real).status().unwrap();
         assert!(status.success());

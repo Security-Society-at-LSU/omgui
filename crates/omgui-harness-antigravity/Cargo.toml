@@ -24,12 +24,14 @@ omgui-fs.workspace = true
 omgui-time.workspace = true
 omgui-util-api.workspace = true
 omgui-acp.workspace = true
+prost.workspace = true
 rusqlite.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 omgui-backend = { workspace = true, features = ["testing"] }
 omgui-harness = { workspace = true, features = ["testing"] }
 omgui-harness-runtime = { workspace = true, features = ["testing"] }

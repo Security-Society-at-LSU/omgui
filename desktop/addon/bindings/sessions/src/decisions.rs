@@ -1,9 +1,9 @@
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use napi::bindgen_prelude::{Either, Null};
-use napi::{Error, Result, Status};
+use napi::{Error, Result};
 use napi_derive::napi;
+use omgui_napi::{Operation, invalid};
 use crate::SessionHandle;
 use omgui_core_api::session::title;
 use omgui_harness_api::Answer;
@@ -13,7 +13,7 @@ use omgui_core_api::{DecisionKind, answer as value};
 use omgui_session::decision::form::{FieldType, Form};
 use omgui_session::decision::{APPROVALS, Choice, Decision, PLANS};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 struct Pending<'a> {
     node: &'a Node,
@@ -22,19 +22,6 @@ struct Pending<'a> {
 
 impl<'a> Pending<'a> {
     fn read(dom: &Dom, node: &'a Node) -> Option<Self> {
-        if !node.is_waiting_decision() {
-            return None;
-        }
-        Some(Self { node, decision: Decision::from_node(dom, node)? })
-    }
-
-    fn settled(dom: &Dom, node: &'a Node) -> Option<Self> {
-        if node.kind != ElementKind::Decision
-            || node.str_attr(attr::STATUS).and_then(DecisionStatus::parse) != Some(DecisionStatus::Cancelled)
-            || node.str_attr(attr::REASON).is_none_or(|reason| reason.trim().is_empty())
-        {
-            return None;
-        }
         Some(Self { node, decision: Decision::from_node(dom, node)? })
     }
 
@@ -65,91 +52,70 @@ impl<'a> Pending<'a> {
         })
     }
 
-    fn approval_body(&self, dom: &Dom) -> Cow<'_, str> {
-        let mut body = Cow::Borrowed(self.decision.body.as_str());
-        let mut append = |label: &str, detail: &str| {
-            if !detail.trim().is_empty() && !body.contains(detail) {
-                let text = body.to_mut();
-                if !text.is_empty() {
-                    text.push_str("\n\n");
-                }
-                text.push_str(label);
-                text.push_str(detail);
+    fn add_approval_details(&mut self, dom: &Dom) {
+        let body = &mut self.decision.body;
+        let mut append = |label: &str, detail: Option<&str>| {
+            if let Some(detail) = detail.filter(|s| !s.trim().is_empty() && !body.contains(*s)) {
+                if !body.is_empty() { body.push_str("\n\n"); }
+                body.push_str(label);
+                body.push_str(detail);
             }
         };
-        if let Some(tool) = self.decision.tool.as_deref() {
-            append("Tool: ", tool);
-        }
-        if let Some(reason) = self.node.str_attr("x-claude-decision-reason") {
-            append("Reason: ", reason);
-        }
-        if let Some(path) = self.node.str_attr("x-claude-blocked-path") {
-            append("Blocked path: ", path);
-        }
+        append("Tool: ", self.decision.tool.as_deref());
+        append("Reason: ", self.node.str_attr("x-claude-decision-reason"));
+        append("Blocked path: ", self.node.str_attr("x-claude-blocked-path"));
         if let Some(input) = self.node.str_attr("x-claude-decision-input") {
-            append("Tool arguments:\n", input);
+            append("Tool arguments:\n", Some(input));
         } else {
-            let call = self.node.int_attr(attr::CALL)
-                .and_then(|id| dom.get(NodeId(id.try_into().ok()?)))
-                .filter(|node| node.kind == ElementKind::Call)
+            let call = omgui_session_view::session_activity::linked_call(dom, self.node)
                 .or_else(|| dom.ancestors(self.node.id).find(|node| node.kind == ElementKind::Call));
             if let Some(call) = call {
                 for input in dom.children_of_kind(call.id, ElementKind::Input) {
-                    append("Tool arguments:\n", &input.text);
+                    append("Tool arguments:\n", Some(&input.text));
                 }
             }
         }
-        if let Some(rules) = self.node.str_attr("x-claude-session-permissions") {
-            append("Allow for this session would grant:\n", rules);
-        }
-        body
+        append("Allow for this session would grant:\n", self.node.str_attr("x-claude-session-permissions"));
     }
 
-    fn project(self, dom: &Dom) -> Value {
+    fn project(mut self, dom: &Dom) -> Value {
+        if self.decision.kind == DecisionKind::Approval { self.add_approval_details(dom); }
         let d = &self.decision;
-        let (kind, title) = match d.kind {
-            DecisionKind::Approval => ("approval", d.tool.as_deref().unwrap_or("Approval required")),
-            DecisionKind::Question => ("question", "Question"),
-            DecisionKind::Plan if self.is_editor() => ("editor", "Edit text"),
-            DecisionKind::Plan => ("plan", "Review plan"),
-            DecisionKind::Form => ("form", "Form"),
-            kind => (kind.into(), "Decision"),
-        };
         let option = |value: &str, label: &str| json!({ "value": value, "label": label });
         let options: Vec<_> = if d.kind == DecisionKind::Question {
             d.options.iter().map(|o| option(o, o)).collect()
         } else {
             self.choices().map(|(v, label, _)| option(v, label)).collect()
         };
-        let body = if d.kind == DecisionKind::Approval {
-            self.approval_body(dom)
-        } else {
-            Cow::Borrowed(d.body.as_str())
+        let editor = self.is_editor();
+        let d = self.decision;
+        let (kind, title) = match d.kind {
+            DecisionKind::Approval => ("approval", d.tool.as_deref().unwrap_or("Approval required")),
+            DecisionKind::Question => ("question", "Question"),
+            DecisionKind::Plan if editor => ("editor", "Edit text"),
+            DecisionKind::Plan => ("plan", "Review plan"),
+            DecisionKind::Form => ("form", "Form"),
+            kind => (kind.into(), "Decision"),
         };
-        json!({
-            "id": d.id.to_string(),
-            "kind": kind,
-            "title": d.title.as_deref().unwrap_or(title),
-            "body": body,
-            "options": options,
-            "multi": d.kind == DecisionKind::Question && d.multi,
-            "fields": d.fields,
-            "target": d.target,
-            "sessionScope": d.session_scope,
-            "status": if d.status == DecisionStatus::Waiting { "waiting" } else { "cancelled" },
-            "reason": d.reason,
-        })
+        Value::Object(Map::from_iter([
+            ("id".into(), d.id.to_string().into()),
+            ("kind".into(), kind.into()),
+            ("title".into(), d.title.unwrap_or_else(|| title.to_owned()).into()),
+            ("body".into(), d.body.into()),
+            ("options".into(), Value::Array(options)),
+            ("multi".into(), (d.kind == DecisionKind::Question && d.multi).into()),
+            ("fields".into(), d.fields.into()),
+            ("target".into(), d.target.into()),
+            ("sessionScope".into(), d.session_scope.into()),
+            ("status".into(), d.status.as_str().into()),
+            ("reason".into(), d.reason.into()),
+        ]))
     }
 
     fn validate(&self, mut values: Vec<String>, reason: String) -> Result<Answer> {
         let d = &self.decision;
         let reason = (!reason.trim().is_empty()).then_some(reason);
         match d.kind {
-            DecisionKind::Approval => {
-                if !matches!(values.as_slice(), [v] if self.choices().any(|c| c.0 == v.as_str())) {
-                    return Err(invalid("Select one of the available approval options"));
-                }
-            }
             DecisionKind::Question => match values.as_slice() {
                 [] => (),
                 [v] if !v.trim().is_empty() || d.options.contains(v) => (),
@@ -157,24 +123,20 @@ impl<'a> Pending<'a> {
                 _ => return Err(invalid("Enter a single answer or select available question options")),
             },
             DecisionKind::Plan if self.is_editor() => {
-                if values.len() > 1 {
-                    return Err(invalid("Submit a single text value or cancel the editor"));
-                }
+                omgui_napi::invalid_if(values.len() > 1,
+                    "Submit a single text value or cancel the editor")?;
             }
-            DecisionKind::Plan => {
+            DecisionKind::Approval | DecisionKind::Plan => {
                 if !matches!(values.as_slice(), [v] if self.choices().any(|c| c.0 == v.as_str())) {
-                    return Err(invalid("Select one of the available plan options"));
+                    return Err(invalid(format!("Select one of the available {} options", d.kind.as_str())));
                 }
-                if values[0] == value::EDIT && reason.is_none() {
+                if d.kind == DecisionKind::Plan && values[0] == value::EDIT && reason.is_none() {
                     return Err(invalid("Enter the edited plan before submitting it"));
                 }
             }
             DecisionKind::Form => match values.as_mut_slice() {
-                [] => {
-                    if d.harness.as_deref() == Some("codex") {
-                        values.push(value::DENY.into());
-                    }
-                }
+                [] if d.harness.as_deref() == Some("codex") => values.push(value::DENY.into()),
+                [] => {}
                 [submission] => *submission = validate_form(d.fields.as_deref(), submission)?,
                 _ => return Err(invalid("Submit one JSON object for the form")),
             },
@@ -184,13 +146,12 @@ impl<'a> Pending<'a> {
     }
 }
 
-pub(super) fn pending(dom: &Dom) -> Vec<Value> {
-    let latest_turn = dom.root().and_then(|root| dom.children_of_kind(root.id, ElementKind::Turn).last().map(|turn| turn.id));
-    dom.iter().filter_map(|node| {
-        let card = Pending::read(dom, node)
-            .or_else(|| latest_turn.filter(|turn| node.parent == *turn).and_then(|_| Pending::settled(dom, node)))?;
-        Some(card.project(dom))
-    }).collect()
+pub(super) fn project_card(dom: &Dom, node: &Node, latest_turn: Option<NodeId>, live: bool) -> Option<Value> {
+    let settled = Some(node.parent) == latest_turn
+        && node.str_attr(attr::STATUS) == Some(DecisionStatus::Cancelled.as_str())
+        && node.str_attr(attr::REASON).is_some_and(|reason| !reason.trim().is_empty());
+    if !(settled || live && node.is_waiting_decision()) { return None; }
+    Some(Pending::read(dom, node)?.project(dom))
 }
 
 #[derive(Serialize)]
@@ -203,7 +164,11 @@ struct DecisionNotice {
 
 #[napi]
 pub(crate) async fn pending_decision_notices(data_dir: String, ids: Either<Vec<String>, Null>) -> Result<String> {
-    crate::with_loaded_app(data_dir, move |app| {
+    let Some(workspace) = omgui_napi::existing(data_dir).await? else { return Ok("[]".into()) };
+    let resources = workspace.state().resource::<crate::SessionResources>();
+    let Some(app) = resources.app.get().cloned() else { return Ok("[]".into()) };
+    omgui_napi::blocking(move || {
+        let _lease = workspace;
         let mut ids = match ids {
             Either::A(ids) => ids,
             Either::B(Null) => app.bindings(),
@@ -219,16 +184,16 @@ pub(crate) async fn pending_decision_notices(data_dir: String, ids: Either<Vec<S
                 notices.truncate(start);
             }
         }
-        serde_json::to_string(&notices).map_err(|error| crate::operation_error("Serialize decision notices", error))
-    }).await.map(|notices| notices.unwrap_or_else(|| "[]".into()))
+        serde_json::to_string(&notices).operation("Serialize decision notices")
+    }).await
 }
 
 fn project_notices(session: &str, dom: &Dom, notices: &mut Vec<DecisionNotice>) {
-    let mut waiting = dom.iter().filter_map(|node| Pending::read(dom, node)).peekable();
+    let mut waiting = dom.waiting_decisions().filter_map(|node| Decision::from_node(dom, node)).peekable();
     if waiting.peek().is_none() { return; }
     let name = title(dom);
     let name = name.as_deref().unwrap_or("A session");
-    for Pending { decision, .. } in waiting {
+    for decision in waiting {
         let action = match decision.kind {
             DecisionKind::Approval => "needs approval",
             DecisionKind::Question => "has a question",
@@ -247,7 +212,7 @@ fn project_notices(session: &str, dom: &Dom, notices: &mut Vec<DecisionNotice>) 
 
 pub fn validate_in(dom: &Dom, decision: &str, values: Vec<String>, reason: String) -> Result<(NodeId, Answer)> {
     let id = decision_id(decision)?;
-    let reply = dom.get(id).and_then(|node| Pending::read(dom, node))
+    let reply = dom.get(id).filter(|node| node.is_waiting_decision()).and_then(|node| Pending::read(dom, node))
         .ok_or_else(|| Error::from_reason("The decision is no longer waiting"))?
         .validate(values, reason)?;
     Ok((id, reply))
@@ -259,17 +224,8 @@ pub async fn answer(app: &SessionHandle, session: &str, decision: &str, values: 
     app.answer(session, id, reply).await.map_err(|err| Error::from_reason(format!("Answer decision: {err}")))
 }
 
-fn invalid(message: impl Into<String>) -> Error {
-    let message: String = message.into();
-    Error::new(Status::InvalidArg, message)
-}
-
 fn decision_id(text: &str) -> Result<NodeId> {
-    if text.len() <= 20 && text.bytes().all(|b| b.is_ascii_digit()) && !(text.len() > 1 && text.starts_with('0'))
-        && let Ok(id) = text.parse() {
-            return Ok(NodeId(id));
-        }
-    Err(invalid("Decision ID must be an unsigned decimal 64-bit integer"))
+    crate::decimal_id(text).map(NodeId).ok_or_else(|| invalid("Decision ID must be an unsigned decimal 64-bit integer"))
 }
 
 fn distinct<T: PartialEq>(items: &[T]) -> bool {
@@ -305,41 +261,31 @@ fn validate_form(schema: Option<&str>, submission: &str) -> Result<String> {
             return Err(invalid(format!("Invalid value for form field '{}'", field.name)));
         }
     }
-    if known != object.len() {
-        return Err(invalid("The form answer contains an undeclared field"));
-    }
+    omgui_napi::invalid_if(known != object.len(), "The form answer contains an undeclared field")?;
     Ok(Value::Object(object).to_string())
 }
 
 #[cfg(test)]
 mod tests {
-    use omgui_core::DomEdit;
+    use crate::fixtures::{journal, node};
     use super::*;
     use omgui_core_api::Value as Attr;
 
     fn card(id: NodeId, kind: DecisionKind, attrs: &[(&str, Attr)]) -> Node {
-        let mut node = Node {
-            id, kind: ElementKind::Decision, parent: NodeId(1), children: Vec::new(),
-            attrs: [(attr::STATUS.into(), "waiting".into()), (attr::KIND.into(), kind.into())].into(),
-            text: "Prompt body".into(), created: 1,
-        };
-        node.attrs.extend(attrs.iter().map(|(name, v)| ((*name).into(), v.clone())));
-        node
-    }
-
-    fn journal(harness: &str, nodes: Vec<Node>) -> Dom {
-        let root = Node {
-            id: NodeId(1), kind: ElementKind::Session, parent: omgui_core_api::DOCUMENT,
-            children: nodes.iter().filter(|node| node.parent == NodeId(1)).map(|node| node.id).collect(),
-            attrs: [(attr::HARNESS.into(), harness.into())].into(), text: String::new(), created: 0,
-        };
-        let next = NodeId(nodes.iter().map(|node| node.id.0).max().unwrap_or(1) + 1);
-        Dom::from_parts(std::iter::once(root).chain(nodes), next, 1).unwrap()
+        let mut card = node(id.0, 1, ElementKind::Decision, &[], &[
+            (attr::STATUS, "waiting".into()), (attr::KIND, kind.into()),
+        ]);
+        card.attrs.extend(attrs.iter().map(|(name, v)| ((*name).into(), v.clone())));
+        Node { text: "Prompt body".into(), created: 1, ..card }
     }
 
     fn reply(dom: &Dom, id: u64, values: &[&str], reason: &str) -> Result<Answer> {
-        let pending = Pending::read(dom, dom.get(NodeId(id)).unwrap()).unwrap();
-        pending.validate(values.iter().map(|v| (*v).into()).collect(), reason.into())
+        let values = values.iter().map(|v| (*v).into()).collect();
+        validate_in(dom, &id.to_string(), values, reason.into()).map(|(_, answer)| answer)
+    }
+
+    fn pending(dom: &Dom) -> Value {
+        crate::transcript::project(dom)["decisions"].take()
     }
 
     #[test]
@@ -371,7 +317,8 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(run_in_workspace(temp.path(), async |dir| {
             let app = omgui_app_node::local_test_sessions(dir);
-            crate::attach(crate::Lease::acquire(dir.into()).await.unwrap().state(), app.clone());
+            let sessions: SessionHandle = app.clone();
+            crate::attach(crate::Lease::acquire(dir.into()).await.unwrap().state(), sessions.clone());
             let adapter = Arc::new(ScriptedAdapter::new("codex").with_question());
             app.register_adapter(adapter.clone(), &[]);
             let config = |id: &str| SessionConfig {
@@ -387,20 +334,14 @@ mod tests {
             source.send(prompt("An abandoned request")).await.unwrap();
             drop(source);
 
-            let waiting_id = |id| {
-                app.library().live(id).unwrap().writer.with_dom(|dom| {
+            let notice = |id: &str, title: &str| {
+                let waiting = app.library().live(id).unwrap().writer.with_dom(|dom| {
                     dom.iter().find(|node| node.is_waiting_decision()).unwrap().id.to_string()
-                })
+                });
+                json!({"session":id, "id":waiting, "title":title, "body":"Color: Which color should I use?"})
             };
-            let first_id = waiting_id("first");
-            let first = json!({
-                "session": "first", "id": first_id, "title": "general has a question",
-                "body": "Color: Which color should I use?",
-            });
-            let other = json!({
-                "session": "other", "id": waiting_id("other"), "title": "Other work has a question",
-                "body": "Color: Which color should I use?",
-            });
+            let first = notice("first", "general has a question");
+            let other = notice("other", "Other work has a question");
             let query = async |ids| response(pending_decision_notices(dir.into(), ids).await);
             assert_eq!(query(Either::B(Null)).await, json!([first, other]));
             assert_eq!(query(Either::A(Vec::new())).await, json!([]));
@@ -410,7 +351,7 @@ mod tests {
             ])).await, json!([first]));
             assert!(app.library().live("history").is_none());
 
-            answer(&app, "first", &first_id, vec!["Blue".into()], String::new()).await.unwrap();
+            answer(&sessions, "first", first["id"].as_str().unwrap(), vec!["Blue".into()], String::new()).await.unwrap();
             assert_eq!(query(Either::B(Null)).await, json!([other]));
             app.shutdown().await.unwrap();
         }));
@@ -434,11 +375,11 @@ mod tests {
             card(big, DecisionKind::Approval, &[(attr::OPTIONS, Attr::List(vec![value::DENY.into()]))]),
             card(NodeId(2), DecisionKind::Approval, &[(attr::STATUS, "answered".into())]),
         ]);
-        assert_eq!(pending(&dom), vec![json!({
+        assert_eq!(pending(&dom), json!([{
             "id": "9007199254740993", "kind": "approval", "title": "Approval required", "body": "Prompt body",
             "options": [{ "value": "deny", "label": "Deny" }], "multi": false, "fields": null,
             "target": null, "sessionScope": null, "status": "waiting", "reason": null,
-        })]);
+        }]));
         assert_eq!(decision_id("9007199254740993").unwrap(), big);
         assert_eq!(decision_id("18446744073709551615").unwrap(), NodeId(u64::MAX));
         for invalid in ["", "+2", "-1", "02", "2 ", "2.0", "2e0", "18446744073709551616"] {
@@ -446,27 +387,26 @@ mod tests {
         }
     }
 
+    fn linked_approval(id: u64, created: i64, tool: &str, arguments: &str, text: &str, attrs: &[(&str, Attr)]) -> Vec<Node> {
+        let (turn, call, input) = (id + 1, id + 2, id + 3);
+        let mut approval = card(NodeId(id), DecisionKind::Approval, attrs);
+        approval.parent = NodeId(turn);
+        approval.text = text.into();
+        approval.attrs.insert(attr::CALL.into(), NodeId(call).into());
+        vec![
+            approval,
+            Node { created, ..node(turn, 1, ElementKind::Turn, &[id, call], &[(attr::STATUS, "waiting".into())]) },
+            Node { created, ..node(call, turn, ElementKind::Call, &[input], &[(attr::TOOL, tool.into())]) },
+            Node { created, text: arguments.into(), ..node(input, call, ElementKind::Input, &[], &[]) },
+        ]
+    }
+
     #[test]
     fn approval_description_preserves_arguments_from_the_linked_call() {
-        let mut approval = card(NodeId(2), DecisionKind::Approval, &[
-            (attr::CALL, NodeId(4).into()),
-            ("x-claude-blocked-path", "/workspace/output".into()),
-        ]);
-        approval.parent = NodeId(3);
-        approval.text = "Show the current branch".into();
-        let turn = Node {
-            id: NodeId(3), kind: ElementKind::Turn, parent: NodeId(1), children: vec![NodeId(2), NodeId(4)],
-            attrs: [(attr::STATUS.into(), "waiting".into())].into(), text: String::new(), created: 1,
-        };
-        let call = Node {
-            id: NodeId(4), kind: ElementKind::Call, parent: NodeId(3), children: vec![NodeId(5)],
-            attrs: [(attr::TOOL.into(), "Bash".into())].into(), text: String::new(), created: 1,
-        };
-        let input = Node {
-            id: NodeId(5), kind: ElementKind::Input, parent: NodeId(4), children: Vec::new(),
-            attrs: Default::default(), text: r#"{"command":"git branch --show-current"}"#.into(), created: 1,
-        };
-        let dom = journal("claude-code", vec![approval, turn, call, input]);
+        let dom = journal("claude-code", linked_approval(
+            2, 1, "Bash", r#"{"command":"git branch --show-current"}"#, "Show the current branch",
+            &[("x-claude-blocked-path", "/workspace/output".into())],
+        ));
         assert_eq!(pending(&dom)[0]["body"], concat!(
             "Show the current branch\n\nTool: Bash\n\nBlocked path: /workspace/output",
             "\n\nTool arguments:\n{\"command\":\"git branch --show-current\"}"
@@ -475,25 +415,11 @@ mod tests {
 
     #[test]
     fn a_linked_file_call_names_the_target_and_an_exited_card_keeps_its_reason() {
-        let mut approval = card(NodeId(2), DecisionKind::Approval, &[
-            (attr::CALL, NodeId(4).into()),
-            (attr::SESSION_SCOPE, "directory: /workspace/proj".into()),
-        ]);
-        approval.parent = NodeId(3);
-        approval.text = "Allow tool: read\nPath: /workspace/proj".into();
-        let turn = Node {
-            id: NodeId(3), kind: ElementKind::Turn, parent: NodeId(1), children: vec![NodeId(2), NodeId(4)],
-            attrs: [(attr::STATUS.into(), "waiting".into())].into(), text: String::new(), created: 1,
-        };
-        let call = Node {
-            id: NodeId(4), kind: ElementKind::Call, parent: NodeId(3), children: vec![NodeId(5)],
-            attrs: [(attr::TOOL.into(), "read".into())].into(), text: String::new(), created: 1,
-        };
-        let input = Node {
-            id: NodeId(5), kind: ElementKind::Input, parent: NodeId(4), children: Vec::new(),
-            attrs: Default::default(), text: r#"{"path":"/workspace/proj/src/main.rs:1"}"#.into(), created: 1,
-        };
-        let dom = journal("omp", vec![approval, turn, call, input]);
+        let text = "Allow tool: read\nPath: /workspace/proj";
+        let dom = journal("omp", linked_approval(
+            2, 1, "read", r#"{"path":"/workspace/proj/src/main.rs:1"}"#, text,
+            &[(attr::SESSION_SCOPE, "directory: /workspace/proj".into())],
+        ));
         let cards = pending(&dom);
         assert_eq!(cards[0]["target"], "/workspace/proj/src/main.rs:1", "the exact argument is shown verbatim");
         assert_eq!(cards[0]["body"], concat!(
@@ -503,41 +429,41 @@ mod tests {
         assert_eq!(cards[0]["sessionScope"], "directory: /workspace/proj");
         assert_eq!((cards[0]["status"].clone(), cards[0]["reason"].clone()), (json!("waiting"), Value::Null));
 
-        let mut cancelled = card(NodeId(12), DecisionKind::Approval, &[
-            (attr::CALL, NodeId(14).into()),
+        let cancelled = [
             (attr::STATUS, "cancelled".into()),
             (attr::REASON, "omp stopped before this was answered".into()),
-        ]);
-        cancelled.parent = NodeId(13);
-        cancelled.text = "Allow tool: read\nPath: /workspace/proj".into();
-        let mut earlier = card(NodeId(8), DecisionKind::Approval, &[
-            (attr::STATUS, "cancelled".into()),
-            (attr::REASON, "omp stopped before this was answered".into()),
-        ]);
+        ];
+        let mut earlier = card(NodeId(8), DecisionKind::Approval, &cancelled);
         earlier.parent = NodeId(3);
-        let old_turn = Node {
-            id: NodeId(3), kind: ElementKind::Turn, parent: NodeId(1), children: vec![NodeId(8)],
-            attrs: [(attr::STATUS.into(), "cancelled".into())].into(), text: String::new(), created: 1,
-        };
-        let turn = Node {
-            id: NodeId(13), kind: ElementKind::Turn, parent: NodeId(1), children: vec![NodeId(12), NodeId(14)],
-            attrs: [(attr::STATUS.into(), "waiting".into())].into(), text: String::new(), created: 2,
-        };
-        let call = Node {
-            id: NodeId(14), kind: ElementKind::Call, parent: NodeId(13), children: vec![NodeId(15)],
-            attrs: [(attr::TOOL.into(), "read".into())].into(), text: String::new(), created: 2,
-        };
-        let input = Node {
-            id: NodeId(15), kind: ElementKind::Input, parent: NodeId(14), children: Vec::new(),
-            attrs: Default::default(), text: r#"{"path":"/workspace/proj/README.md"}"#.into(), created: 2,
-        };
-        let dom = journal("omp", vec![earlier, cancelled, old_turn, turn, call, input]);
+        let old_turn = Node { created: 1, ..node(3, 1, ElementKind::Turn, &[8], &[(attr::STATUS, "cancelled".into())]) };
+        let mut nodes = vec![earlier, old_turn];
+        nodes.extend(linked_approval(12, 2, "read", r#"{"path":"/workspace/proj/README.md"}"#, text, &cancelled));
+        let dom = journal("omp", nodes);
         let cards = pending(&dom);
-        assert_eq!(cards.len(), 1, "an earlier turn's cancellation is history");
+        assert_eq!(cards.as_array().unwrap().len(), 1, "an earlier turn's cancellation is history");
         assert_eq!(cards[0]["status"], "cancelled");
         assert_eq!(cards[0]["reason"], "omp stopped before this was answered");
         assert_eq!(cards[0]["target"], "/workspace/proj/README.md");
         assert!(validate_in(&dom, "12", vec![value::ALLOW_ONCE.into()], String::new()).is_err(), "a settled card cannot be answered");
+    }
+
+    #[test]
+    fn transcript_interleaves_cancelled_and_waiting_cards_but_notices_only_include_waiting_cards() {
+        let mut nodes = vec![card(NodeId(8), DecisionKind::Question, &[])];
+        nodes.extend(linked_approval(2, 1, "read", "{}", "Read file", &[
+            (attr::STATUS, "cancelled".into()), (attr::REASON, "Interrupted".into()),
+        ]));
+        nodes.push(card(NodeId(6), DecisionKind::Plan, &[]));
+        let dom = journal("omp", nodes);
+        let cards = pending(&dom);
+        assert!(cards.as_array().unwrap().iter().map(|card| card["id"].as_str().unwrap()).eq(["8", "2", "6"]));
+        let history = crate::transcript::project_local_chat(&dom, false);
+        assert_eq!(history["decisions"], json!([cards[1]]));
+        assert_eq!(history["working"], false);
+        assert!(history.get("composerActivity").is_none());
+        let mut notices = Vec::new();
+        project_notices("omp", &dom, &mut notices);
+        assert!(notices.iter().map(|notice| notice.id.as_str()).eq(["8", "6"]));
     }
 
     #[test]

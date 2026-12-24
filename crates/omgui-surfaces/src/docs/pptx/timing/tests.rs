@@ -1,5 +1,4 @@
 use super::*;
-use crate::docs::pptx::theme::{ClrMap, Theme};
 use crate::docs::pptx::xml::parse;
 
 fn effect(id: u32, node_type: &str, delay: &str, preset: &str, spid: u32, behaviours: &str) -> String {
@@ -8,6 +7,11 @@ fn effect(id: u32, node_type: &str, delay: &str, preset: &str, spid: u32, behavi
         id + 1,
         behaviours.replace("SPID", &spid.to_string())
     )
+}
+
+fn parallel(node: &TimeNode) -> &Container {
+    let TimeNode::Par(par) = node else { panic!("expected parallel timing group") };
+    par
 }
 
 #[test]
@@ -25,62 +29,54 @@ fn click_with_and_after_effects_form_a_tree_with_targets_and_behaviours() {
         effect(6, "withEffect", "0", r#"presetID="2" presetClass="entr" presetSubtype="4""#, 5, fly),
         effect(21, "afterEffect", "500", r#"presetID="8" presetClass="emph" presetSubtype="0""#, 6, spin),
     );
-    let (theme, map) = (Theme::default(), ClrMap::default());
-    let t = parse_timing(&parse(&timing).unwrap(), Colors { theme: &theme, map: &map, placeholder: None });
-    assert_eq!(t.builds, [BuildParagraph { shape: 4, group_id: 0, build: "p".into(), animate_background: false, reverse: false }]);
-    let Some(TimeNode::Par(root)) = &t.root else { panic!("root par") };
-    assert_eq!((root.common.node_type, root.common.duration), (Some(NodeType::TimingRoot), Some(Time::Indefinite)));
+    let t = parse_timing(&parse(&timing).unwrap()).unwrap();
+    let root = parallel(&t);
+    assert_eq!((root.common.node_type, root.common.duration), (None, Some(Time::Indefinite)));
     let TimeNode::Seq(main) = &root.children[0] else { panic!("main seq") };
-    assert_eq!((main.common.node_type, main.concurrent, main.next_action.as_deref()), (Some(NodeType::MainSequence), true, Some("seek")));
-    assert_eq!(main.next_conditions[0].event.as_deref(), Some("onNext"));
-    let clicks: Vec<_> = main.children.iter().map(|c| match c { TimeNode::Par(p) => p, _ => panic!("click par") }).collect();
+    assert_eq!(main.common.node_type, Some(NodeType::MainSequence));
+    let clicks: Vec<_> = main.children.iter().map(parallel).collect();
     assert_eq!(clicks.iter().map(|c| c.common.start[0].delay).collect::<Vec<_>>(), [Time::Indefinite, Time::Indefinite]);
 
-    let effects: Vec<(&CommonTime, &[TimeNode])> = clicks
-        .iter()
-        .flat_map(|c| &c.children)
-        .map(|g| match g {
-            TimeNode::Par(g) => match &g.children[0] {
-                TimeNode::Par(e) => (&e.common, e.children.as_slice()),
-                _ => panic!("effect par"),
-            },
-            _ => panic!("group par"),
-        })
-        .collect();
-    let kinds: Vec<_> = effects.iter().map(|(c, _)| (c.node_type, c.preset_class, c.preset_id)).collect();
+    let effects: Vec<_> = clicks.iter().flat_map(|c| &c.children).map(|group| parallel(&parallel(group).children[0])).collect();
+    let kinds: Vec<_> = effects.iter().map(|e| &e.common).map(|c| (c.preset_class, c.preset_id)).collect();
     assert_eq!(
         kinds,
         [
-            (Some(NodeType::ClickEffect), Some(PresetClass::Entrance), Some(10)),
-            (Some(NodeType::WithEffect), Some(PresetClass::Entrance), Some(2)),
-            (Some(NodeType::AfterEffect), Some(PresetClass::Emphasis), Some(8)),
+            (Some(PresetClass::Entrance), Some(10)),
+            (Some(PresetClass::Entrance), Some(2)),
+            (Some(PresetClass::Emphasis), Some(8)),
         ]
     );
-    let TimeNode::Behavior(set) = &effects[0].1[0] else { panic!() };
+    let TimeNode::Behavior(set) = &effects[0].children[0] else { panic!() };
     assert_eq!(set.target, Some(Target { shape: 4, sub: TargetSub::Paragraphs(1, 2) }));
     assert_eq!((set.attributes.as_slice(), &set.kind), (&["style.visibility".to_owned()][..], &BehaviorKind::Set(AnimValue::Str("visible".into()))));
-    let TimeNode::Behavior(fade) = &effects[0].1[1] else { panic!() };
-    assert_eq!(fade.kind, BehaviorKind::Effect { transition: Some("in".into()), filter: Some("fade".into()), progress: None });
+    let TimeNode::Behavior(fade) = &effects[0].children[1] else { panic!() };
+    assert_eq!(fade.kind, BehaviorKind::Effect { transition: Some("in".into()), filter: Some("fade".into()) });
     assert_eq!(fade.common.duration, Some(Time::Ms(500)));
-    let TimeNode::Behavior(fly) = &effects[1].1[0] else { panic!() };
+    let TimeNode::Behavior(fly) = &effects[1].children[0] else { panic!() };
     let BehaviorKind::Anim { keyframes, .. } = &fly.kind else { panic!() };
     assert_eq!(keyframes.iter().map(|k| k.time).collect::<Vec<_>>(), [Some(0.0), Some(1.0)]);
     assert_eq!(keyframes[0].value, AnimValue::Str("1+#ppt_h/2".into()));
-    let behaviours: Vec<_> = effects[2].1.iter().map(|b| match b { TimeNode::Behavior(b) => b, _ => panic!() }).collect();
+    let behaviours: Vec<_> = effects[2].children.iter().map(|b| match b { TimeNode::Behavior(b) => b, _ => panic!() }).collect();
     assert_eq!(behaviours[0].kind, BehaviorKind::Rotate { from: None, to: None, by: Some(360.0) });
     assert_eq!(behaviours[0].common.repeat_count, Some(2.0));
-    assert_eq!(behaviours[1].kind, BehaviorKind::Scale { from: None, to: None, by: Some((1.5, 1.5)), zoom_contents: false });
+    assert_eq!(behaviours[1].kind, BehaviorKind::Scale { from: None, to: None, by: Some((1.5, 1.5)) });
     let BehaviorKind::Motion { path, .. } = &behaviours[2].kind else { panic!() };
     assert_eq!(path, &[MotionSegment::Move(0.0, 0.0), MotionSegment::Line(0.25, -0.1), MotionSegment::Cubic((0.3, 0.0), (0.4, 0.0), (0.5, 0.5))]);
-    assert_eq!(effects[2].0.start[0].delay, Time::Ms(0));
-    let after = match &clicks[1].children[0] { TimeNode::Par(p) => p.common.start[0].delay, _ => panic!() };
-    assert_eq!(after, Time::Ms(500));
+    assert_eq!(effects[2].common.start[0].delay, Time::Ms(0));
+    assert_eq!(parallel(&clicks[1].children[0]).common.start[0].delay, Time::Ms(500));
 
     let transition = parse_transition(&parse(r#"<p:transition xmlns:p="p" xmlns:p14="p14" spd="slow" p14:dur="1200" advTm="3000"><p14:vortex dir="r"/></p:transition>"#).unwrap());
     assert_eq!(
-        (transition.effect.as_deref(), transition.duration_ms, transition.direction.as_deref(), transition.advance_after_ms),
-        (Some("vortex"), 1200, Some("r"), Some(3000))
+        (transition.effect.as_deref(), transition.duration_ms, transition.direction.as_deref()),
+        (Some("vortex"), 1200, Some("r"))
     );
     let plain = parse_transition(&parse(r#"<p:transition spd="med"><p:push dir="u"/></p:transition>"#).unwrap());
-    assert_eq!((plain.effect.as_deref(), plain.duration_ms, plain.advance_on_click), (Some("push"), 750, true));
+    assert_eq!((plain.effect.as_deref(), plain.duration_ms), (Some("push"), 750));
+}
+
+#[test]
+fn motion_handles_relative_segments_exponents_and_partial_curves() {
+    use MotionSegment::*;
+    assert_eq!(motion_path("m10,2 3-1z l1e-1,2 C3 4 5 L6 7"), [Move(10.0, 2.0), Line(13.0, 1.0), Close, Line(10.1, 4.0)]);
 }

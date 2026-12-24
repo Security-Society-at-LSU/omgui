@@ -1,27 +1,27 @@
+use super::{Launcher, Reply, WorkerRequest};
 use crate::rpc::host_tool_result;
 use omgui_rpc::rpc;
 use omgui_tools_api::{CallCtx, ToolOutput, ToolSpec};
-use omgui_harness_api::{NativeWorkerConfig, NativeWorkerState, NativeWorkerStatus};
+use omgui_harness_api::{NativeWorkerState, NativeWorkerStatus};
 use omgui_util_api::error::{Errc, Error, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinSet;
 
 const CHILD_FD: libc::c_int = 3;
 const MAX_FRAME: usize = 1024 * 1024;
 const MAX_IN_FLIGHT: usize = 32;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const UNKNOWN_ATTEMPT: &str = "unknown_jam_worker";
 
 pub(super) fn inherit(command: &mut Command, extension: &Path) -> io::Result<UnixStream> {
@@ -54,49 +54,6 @@ struct Ready {
     jam_worker_access: Vec<String>,
 }
 
-#[derive(Serialize)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
-enum Request<'a> {
-    #[serde(rename = "start_jam_worker")]
-    Start {
-        id: &'a str,
-        attempt_id: &'a str,
-        prompt: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        model: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        effort: Option<&'a str>,
-        access: &'static str,
-        tools: Vec<Tool<'a>>,
-    },
-    #[serde(rename = "get_jam_worker")]
-    Get { id: &'a str, attempt_id: &'a str },
-    #[serde(rename = "cancel_jam_worker")]
-    Cancel { id: &'a str, attempt_id: &'a str },
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Tool<'a> {
-    name: &'a str,
-    description: &'a str,
-    parameters: &'a Value,
-    load_mode: &'static str,
-}
-
-enum Operation {
-    Start(NativeWorkerConfig, Vec<ToolSpec>),
-    Status(String),
-    Cancel(String),
-}
-
-type Reply = oneshot::Sender<Result<NativeWorkerStatus>>;
-
-pub(crate) struct Launcher {
-    requests: mpsc::Sender<(Operation, Reply)>,
-    task: JoinHandle<()>,
-}
-
 impl Launcher {
     pub(super) async fn connect(socket: UnixStream, mut exited: oneshot::Receiver<()>) -> Option<Self> {
         let (read, write) = socket.into_split();
@@ -119,36 +76,8 @@ impl Launcher {
                 _ = exited => {},
             }
         });
-        Some(Self { requests, task })
+        Some(Self { requests, task: omgui_task::OwnedTask::new(task) })
     }
-
-    pub(super) fn is_open(&self) -> bool { !self.requests.is_closed() }
-    pub(super) fn close(&self) { self.task.abort(); }
-
-    pub(super) async fn start(&self, config: NativeWorkerConfig, tools: Vec<ToolSpec>) -> Result<NativeWorkerStatus> {
-        self.request(Operation::Start(config, tools)).await
-    }
-
-    pub(super) async fn status(&self, attempt_id: &str) -> Result<NativeWorkerStatus> {
-        self.request(Operation::Status(attempt_id.into())).await
-    }
-
-    pub(super) async fn cancel(&self, attempt_id: &str) -> Result<NativeWorkerStatus> {
-        self.request(Operation::Cancel(attempt_id.into())).await
-    }
-
-    async fn request(&self, op: Operation) -> Result<NativeWorkerStatus> {
-        let (reply, response) = oneshot::channel();
-        let closed = || omgui_util_api::error::err(Errc::Closed, "OMP jam launcher connection closed");
-        tokio::time::timeout(REQUEST_TIMEOUT, async {
-            self.requests.send((op, reply)).await.map_err(|_| closed())?;
-            response.await.map_err(|_| closed())?
-        }).await.map_err(|_| omgui_util_api::error::err(Errc::Timeout, "OMP did not answer the jam worker request"))?
-    }
-}
-
-impl Drop for Launcher {
-    fn drop(&mut self) { self.close(); }
 }
 
 type Bindings = HashMap<String, Option<Vec<ToolSpec>>>;
@@ -159,36 +88,25 @@ struct Pending {
     command: &'static str,
 }
 
-fn enqueue(id: &str, op: Operation, bindings: &mut Bindings) -> Result<(Frame, String, &'static str)> {
-    let encode = |request: &Request<'_>| Frame::encode(request).map_err(|err| omgui_util_api::error::err(Errc::InvalidArgument, err.to_string()));
-    Ok(match op {
-        Operation::Start(config, tools) => {
-            let Entry::Vacant(slot) = bindings.entry(config.attempt_id) else {
-                return Err(omgui_util_api::error::err(Errc::Conflict, "jam attempt already has a native worker binding"));
-            };
-            let frame = encode(&Request::Start {
-                id, attempt_id: slot.key(), prompt: &config.prompt, model: config.model.as_deref(), effort: config.effort.as_deref(),
-                access: "read-only",
-                tools: tools.iter().map(|tool| Tool {
-                    name: &tool.name, description: &tool.description, parameters: &tool.input_schema, load_mode: "essential",
-                }).collect(),
-            })?;
-            let attempt_id = slot.key().clone();
-            slot.insert(Some(tools));
-            (frame, attempt_id, "start_jam_worker")
-        }
-        Operation::Status(attempt_id) => {
-            let frame = encode(&Request::Get { id, attempt_id: &attempt_id })?;
-            (frame, attempt_id, "get_jam_worker")
-        }
-        Operation::Cancel(attempt_id) => {
-            let frame = encode(&Request::Cancel { id, attempt_id: &attempt_id })?;
-            (frame, attempt_id, "cancel_jam_worker")
-        }
-    })
+fn enqueue(id: &str, request: WorkerRequest, bindings: &mut Bindings) -> Result<(Frame, String, &'static str)> {
+    #[derive(Serialize)]
+    struct Envelope<'a> {
+        id: &'a str,
+        #[serde(flatten)]
+        request: &'a WorkerRequest,
+    }
+
+    Errc::Conflict.reject_if(request.start.is_some() && bindings.contains_key(&request.attempt_id),
+        "jam attempt already has a native worker binding")?;
+    let frame = Frame::encode(&Envelope { id, request: &request })
+        .map_err(|err| omgui_util_api::error::err(Errc::InvalidArgument, err.to_string()))?;
+    if let Some(start) = request.start {
+        bindings.insert(request.attempt_id.clone(), Some(start.tools));
+    }
+    Ok((frame, request.attempt_id, request.command))
 }
 
-async fn serve(mut read: BufReader<OwnedReadHalf>, mut write: OwnedWriteHalf, mut line: Vec<u8>, mut requests: mpsc::Receiver<(Operation, Reply)>) -> io::Result<()> {
+async fn serve(mut read: BufReader<OwnedReadHalf>, mut write: OwnedWriteHalf, mut line: Vec<u8>, mut requests: mpsc::Receiver<(WorkerRequest, Reply)>) -> io::Result<()> {
     let mut bindings = Bindings::new();
     let mut pending = HashMap::<String, Pending>::new();
     let mut outgoing = VecDeque::<Frame>::new();
@@ -289,8 +207,7 @@ fn tool_call(mut frame: Value, bindings: &Bindings) -> std::result::Result<impl 
 
 fn tool_frame(id: &Value, output: ToolOutput) -> serde_json::Result<Frame> {
     Frame::encode(&host_tool_result(id, output)).or_else(|_| {
-        Frame::encode(&json!({"type":"host_tool_result", "id":id, "isError":true,
-            "result":{"content":[{"type":"text", "text":"jam worker tool output exceeded the frame limit"}]}}))
+        Frame::encode(&host_tool_result(id, ToolOutput::error("jam worker tool output exceeded the frame limit")))
     })
 }
 
@@ -317,20 +234,16 @@ impl io::Write for Frame {
 }
 
 async fn read_frame(read: &mut BufReader<OwnedReadHalf>, line: &mut Vec<u8>) -> io::Result<Value> {
-    loop {
-        let available = read.fill_buf().await?;
-        if available.is_empty() { return Err(io::ErrorKind::UnexpectedEof.into()); }
-        let newline = available.iter().position(|&b| b == b'\n');
-        let len = newline.unwrap_or(available.len());
-        if len > MAX_FRAME - line.len() { return invalid("jam launcher frame exceeds the size limit"); }
-        line.extend_from_slice(&available[..len]);
-        read.consume(len + usize::from(newline.is_some()));
-        if newline.is_some() {
-            let frame = serde_json::from_slice(line).map_err(io::Error::other)?;
-            line.clear();
-            return Ok(frame);
-        }
+    let mut bounded = read.take((MAX_FRAME + 1 - line.len()) as u64);
+    bounded.read_until(b'\n', line).await?;
+    if line.last() != Some(&b'\n') {
+        if line.len() > MAX_FRAME { return invalid("jam launcher frame exceeds the size limit"); }
+        return Err(io::ErrorKind::UnexpectedEof.into());
     }
+    line.pop();
+    let frame = serde_json::from_slice(line).map_err(io::Error::other)?;
+    line.clear();
+    Ok(frame)
 }
 
 fn invalid<T>(message: &'static str) -> io::Result<T> { Err(io::Error::new(io::ErrorKind::InvalidData, message)) }

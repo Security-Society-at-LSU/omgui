@@ -53,33 +53,22 @@ struct Token {
 }
 
 #[derive(Clone, Debug)]
-enum Part {
-    Literal(String),
-    Any,
-}
-
-#[derive(Clone, Debug)]
 struct Rule {
     program: String,
-    rest: Vec<Part>,
+    rest: Vec<String>,
 }
 
 impl Rule {
     fn new(pattern: &str) -> Option<Self> {
-        let tokens = tokens(pattern)?;
-        let (first, rest) = tokens.split_first()?;
-        Some(Self {
-            program: program(&first.text)?,
-            rest: rest.iter().map(|token| if token.text == "*" { Part::Any } else { Part::Literal(token.text.clone()) }).collect(),
-        })
+        let mut words = tokens(pattern)?.into_iter();
+        let program = program(&words.next()?.text)?;
+        let rest = words.map(|word| word.text).collect::<Vec<_>>();
+        (!rest.is_empty()).then_some(Self { program, rest })
     }
 
     fn matches(&self, program: &str, tail: &[Token]) -> bool {
-        self.program == program && !self.rest.is_empty() && self.rest.len() <= tail.len()
-            && self.rest.iter().zip(tail).all(|(part, token)| match part {
-                Part::Any => true,
-                Part::Literal(literal) => literal == &token.text,
-            })
+        self.program == program && self.rest.len() <= tail.len()
+            && self.rest.iter().zip(tail).all(|(part, token)| part == "*" || *part == token.text)
     }
 }
 
@@ -133,17 +122,15 @@ impl Policy {
                 };
                 self.file(root, request).map_or(Decision::AskUser, |()| Decision::Approve { rule, reason: reason.to_owned() })
             }
-            "run_command" if access == AccessLevel::Full => self.command(request),
+            "run_command" if access == AccessLevel::Full && self.allowed_command(request).is_some() => {
+                Decision::Approve { rule: "allow-list", reason: "command matches the delegated allow list".to_owned() }
+            }
             _ => Decision::AskUser,
         }
     }
 
     fn file(&self, root: &Path, request: &PolicyRequest<'_>) -> Option<()> {
-        let path = request.args?.get("Path")?.as_str()?;
-        let raw = Path::new(path);
-        if remote(raw) {
-            return None;
-        }
+        let raw = Path::new(request.args?.get("Path")?.as_str()?);
         let target = resolve_inside(root, raw)?;
         if protected(&target, root) || aliased(raw) || aliased(&target) || short_names(&target) || hard_linked(&target) {
             return None;
@@ -151,7 +138,7 @@ impl Policy {
         if let Some(locations) = request.locations.filter(|locations| !locations.is_null()) {
             for location in locations.as_array()? {
                 let path = location.get("path")?.as_str()?;
-                if remote(Path::new(path)) || resolve_inside(root, Path::new(path)) != Some(target.clone()) {
+                if resolve_inside(root, Path::new(path))? != target {
                     return None;
                 }
             }
@@ -159,35 +146,24 @@ impl Policy {
         Some(())
     }
 
-    fn command(&self, request: &PolicyRequest<'_>) -> Decision {
-        let Some(args) = request.args else { return Decision::AskUser };
+    fn allowed_command(&self, request: &PolicyRequest<'_>) -> Option<()> {
+        let args = request.args?;
         if args.get("IsDaemon") == Some(&Json::Bool(true)) || args.get("BypassSandbox") == Some(&Json::Bool(true)) {
-            return Decision::AskUser;
+            return None;
         }
-        let Some(line) = args.get("CommandLine").and_then(Json::as_str) else { return Decision::AskUser };
-        if line.trim().is_empty() {
-            return Decision::AskUser;
+        let tokens = tokens(args.get("CommandLine")?.as_str()?)?;
+        let (first, tail) = tokens.split_first()?;
+        let executable = program(&first.text)?;
+        let exempt = grep_pattern(&tokens, &executable).ok()?;
+        for (index, token) in tokens.iter().enumerate() {
+            if token.single_quoted && token.text.starts_with('-') {
+                return None;
+            }
+            if Some(index) != exempt && suspicious(&token.text) {
+                return None;
+            }
         }
-        let Some(tokens) = tokens(line) else { return Decision::AskUser };
-        let Some(first) = tokens.first() else { return Decision::AskUser };
-        let Some(executable) = program(&first.text) else { return Decision::AskUser };
-        if tokens.iter().any(|token| token.single_quoted && token.text.starts_with('-')) {
-            return Decision::AskUser;
-        }
-        let exempt = match grep_pattern(&tokens, &executable) {
-            Ok(exempt) => exempt,
-            Err(()) => return Decision::AskUser,
-        };
-        if tokens.iter().enumerate().any(|(index, token)| Some(index) != exempt && token.text.chars().any(breakout)) {
-            return Decision::AskUser;
-        }
-        if suspicious(&tokens, exempt) || dangerous(&tokens, &executable) {
-            return Decision::AskUser;
-        }
-        if !self.rules.iter().any(|rule| rule.matches(&executable, &tokens[1..])) {
-            return Decision::AskUser;
-        }
-        Decision::Approve { rule: "allow-list", reason: "command matches the delegated allow list".to_owned() }
+        (!dangerous(&tokens, &executable) && self.rules.iter().any(|rule| rule.matches(&executable, tail))).then_some(())
     }
 }
 
@@ -200,7 +176,7 @@ fn program(token: &str) -> Option<String> {
     }
     let mut name = program_name(token);
     for suffix in [".exe", ".cmd", ".bat", ".ps1"] {
-        if name.len() > suffix.len() && name.to_ascii_lowercase().ends_with(suffix) {
+        if name.len() > suffix.len() && name.as_bytes()[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes()) {
             name.truncate(name.len() - suffix.len());
             break;
         }
@@ -250,22 +226,12 @@ fn grep_literal(token: &Token) -> bool {
         && !token.text.chars().any(|c| matches!(c, '"' | '\\' | '`' | '&' | '|' | '<' | '>' | '^' | '%' | '!') || c < '\u{20}')
 }
 
-fn suspicious(tokens: &[Token], exempt: Option<usize>) -> bool {
-    tokens.iter().enumerate().any(|(index, token)| {
-        if Some(index) == exempt {
-            return false;
-        }
-        let token = token.text.as_str();
-        let lower = token.to_ascii_lowercase();
-        (token.starts_with('-') && token.contains(':'))
-            || lower == "-enc"
-            || lower.starts_with("-enc:")
-            || lower == "-encodedcommand"
-            || lower.starts_with("-encodedcommand:")
-            || token.chars().any(|c| SUSPICIOUS_CHARS.contains(&c))
-            || token.starts_with('~')
-            || token.chars().any(lookalike)
-    })
+fn suspicious(token: &str) -> bool {
+    (token.starts_with('-') && token.contains(':'))
+        || token.eq_ignore_ascii_case("-enc")
+        || token.eq_ignore_ascii_case("-encodedcommand")
+        || token.starts_with('~')
+        || token.chars().any(|c| breakout(c) || SUSPICIOUS_CHARS.contains(&c) || lookalike(c))
 }
 
 fn lookalike(c: char) -> bool {
@@ -289,7 +255,7 @@ pub fn append_delegated_tool_rules(prompt: &mut String, access: AccessLevel, com
 
     prompt.push_str("\n- Full access command allow list (normal path and argument checks still apply):");
     let mut any = false;
-    for (command, _) in command_rules(commands).filter(|(_, rule)| !rule.rest.is_empty()) {
+    for (command, _) in command_rules(commands) {
         use std::fmt::Write as _;
         let _ = write!(prompt, "\n  - {command:?}");
         any = true;
@@ -300,69 +266,40 @@ pub fn append_delegated_tool_rules(prompt: &mut String, access: AccessLevel, com
 
 fn tokens(line: &str) -> Option<Vec<Token>> {
     let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut started = false;
-    let mut single_quoted = true;
-    let mut quote: Option<char> = None;
+    let mut current: Option<Token> = None;
+    let mut quote = None;
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         if matches!(c, '\n' | '\r') || lookalike(c) {
             return None;
         }
+        if quote.is_none() && c.is_whitespace() {
+            tokens.extend(current.take());
+            continue;
+        }
+        let word = current.get_or_insert_with(|| Token { text: String::new(), single_quoted: true });
         match quote {
-            Some('\'') if c == '\'' => {
-                if chars.peek() == Some(&'\'') {
-                    chars.next();
-                    current.push('\'');
-                } else {
-                    quote = None;
-                }
-            }
-            Some('\'') => current.push(c),
+            Some('\'') if c == '\'' && chars.next_if_eq(&'\'').is_some() => word.text.push(c),
             Some(open) if c == open => quote = None,
-            Some(_) => {
-                if breakout(c) {
-                    return None;
-                }
-                current.push(c);
-            }
-            None if c == '\'' => {
-                quote = Some('\'');
-                started = true;
-            }
+            Some('\'') => word.text.push(c),
+            None if c == '\'' => quote = Some(c),
             None if c == '"' => {
-                quote = Some('"');
-                started = true;
-                single_quoted = false;
+                quote = Some(c);
+                word.single_quoted = false;
             }
-            None if c.is_whitespace() => {
-                if started {
-                    tokens.push(Token { text: std::mem::take(&mut current), single_quoted });
-                    started = false;
-                    single_quoted = true;
-                }
-            }
-            None => {
-                if breakout(c) {
-                    return None;
-                }
-                current.push(c);
-                started = true;
-                single_quoted = false;
+            _ if breakout(c) => return None,
+            _ => {
+                word.text.push(c);
+                word.single_quoted = false;
             }
         }
     }
-    if quote.is_some() {
-        return None;
-    }
-    if started {
-        tokens.push(Token { text: current, single_quoted });
-    }
-    Some(tokens)
+    tokens.extend(current);
+    quote.is_none().then_some(tokens)
 }
 
-fn flag(token: &str, name: &str) -> bool {
-    token == name || token.strip_prefix(name).is_some_and(|rest| rest.starts_with('='))
+fn flag_name(token: &str) -> &str {
+    token.split_once('=').map_or(token, |(name, _)| name)
 }
 
 fn dangerous(tokens: &[Token], program: &str) -> bool {
@@ -371,8 +308,8 @@ fn dangerous(tokens: &[Token], program: &str) -> bool {
         "cargo" => {
             tokens.get(1).is_some_and(|toolchain| toolchain.text.starts_with('+'))
                 || any(&|token| {
-                    token == "-Z" || token.starts_with("-Z")
-                        || ["--config", "--manifest-path", "--target-dir", "--artifact-dir", "--out-dir"].iter().any(|name| flag(token, name))
+                    token.starts_with("-Z")
+                        || matches!(flag_name(token), "--config" | "--manifest-path" | "--target-dir" | "--artifact-dir" | "--out-dir")
                 })
         }
         "git" => {
@@ -387,14 +324,14 @@ fn dangerous(tokens: &[Token], program: &str) -> bool {
                 })
         }
         "npm" => any(&|token| {
-            matches!(token, "-g" | "--global") || ["--prefix", "--userconfig", "--globalconfig"].iter().any(|name| flag(token, name))
+            matches!(token, "-g" | "--global") || matches!(flag_name(token), "--prefix" | "--userconfig" | "--globalconfig")
         }),
         _ => false,
     }
 }
 
 fn denied_long(token: &str) -> bool {
-    let name = token.split_once('=').map_or(token, |(name, _)| name);
+    let name = flag_name(token);
     name.starts_with("--") && name.len() >= 4 && GIT_DENIED.iter().any(|denied| denied.starts_with(name))
 }
 
@@ -416,7 +353,7 @@ fn operand_unsafe(token: &str) -> bool {
 }
 
 fn resolve_inside(root: &Path, path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+    if remote(path) || !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
         return None;
     }
     let mut missing: Vec<&OsStr> = Vec::new();
@@ -431,8 +368,9 @@ fn resolve_inside(root: &Path, path: &Path) -> Option<PathBuf> {
             Err(_) => return None,
         }
     };
-    let target = missing.into_iter().rev().fold(real, |path, name| path.join(name));
-    target.strip_prefix(root).is_ok().then_some(target)
+    let mut target = real;
+    target.extend(missing.into_iter().rev());
+    target.starts_with(root).then_some(target)
 }
 
 fn protected(target: &Path, root: &Path) -> bool {

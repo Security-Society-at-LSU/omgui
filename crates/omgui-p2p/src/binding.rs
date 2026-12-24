@@ -21,7 +21,6 @@ pub trait Peers: Send + Sync {
 
 const PREFIX: &str = "peer:";
 
-pub fn is_remote(id: &str) -> bool { id.starts_with(PREFIX) }
 pub fn key(peer: &str, session: &str) -> SessionId { SessionId::from(format!("{PREFIX}{peer}:{session}")) }
 pub fn split(id: &str) -> Option<(&str, &str)> { id.strip_prefix(PREFIX)?.split_once(':') }
 
@@ -57,8 +56,6 @@ impl RemoteBinding {
         self.closed.has_changed().map_err(|_| closed())?;
         self.view.upgrade().ok_or_else(closed)
     }
-
-    pub fn is_bound(&self) -> bool { self.closed.has_changed().is_ok() }
 
     pub fn snapshot(&self) -> Result<Dom> { Ok(self.view()?.writer().with_dom(Dom::clone)) }
 

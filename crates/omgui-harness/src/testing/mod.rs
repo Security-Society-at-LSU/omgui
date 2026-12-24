@@ -1,13 +1,17 @@
+pub mod acp;
 mod scripted;
 
 pub use scripted::{ScriptedAdapter, Seen};
 
+use omgui_base_api::delegation::AccessLevel;
 use omgui_codec::native::NativeCodec;
 use omgui_core::MemorySink;
-use omgui_core_api::{Dom, Draft, NodeId, Patch, PatchSink, TextUpdate};
-use omgui_util_api::error::Result;
+use omgui_core_api::{Dom, Draft, ElementKind, NodeId, Patch, PatchSink, TextUpdate, attr};
+use omgui_harness_api::Answer;
+use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
+use omgui_util_api::error::{Errc, Error, Result};
 use serde_json::Value;
-use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}, time::Duration};
+use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 #[derive(Default)]
@@ -17,6 +21,8 @@ pub struct WatchSink {
 }
 
 impl PatchSink for WatchSink {
+    fn read(&self, f: &mut dyn FnMut(&Dom)) { self.inner.read(f); }
+
     fn commit_at(&self, draft: Draft, ts: i64) -> Result<Patch> {
         self.inner.commit_at(draft, ts).inspect(|patch| { self.seq.send_replace(patch.seq); })
     }
@@ -27,12 +33,88 @@ impl PatchSink for WatchSink {
 }
 
 impl WatchSink {
+    pub async fn start(adapter: &dyn Adapter, config: SessionConfig) -> (Arc<Self>, Box<dyn HarnessSession>) {
+        let sink = Arc::<Self>::default();
+        let session = adapter.start(config, sink.clone()).await.unwrap();
+        (sink, session)
+    }
+
     pub async fn until(&self, what: &str, done: impl Fn(&Dom) -> bool) {
+        self.wait_map(what, |dom| done(dom).then_some(())).await
+    }
+
+    pub async fn wait_map<T>(&self, what: &str, read: impl Fn(&Dom) -> Option<T>) -> T {
         let mut seq = self.seq.subscribe();
-        let wait = seq.wait_for(|_| self.inner.with_dom(&done));
+        let mut found = None;
+        let wait = seq.wait_for(|_| {
+            found = self.inner.with_dom(&read);
+            found.is_some()
+        });
         if tokio::time::timeout(Duration::from_secs(20), wait).await.is_err() {
             panic!("timed out waiting for {what}:\n{}", self.inner.with_dom(omgui_core::xml::to_string));
         }
+        found.unwrap()
+    }
+}
+
+pub async fn poll_until(interval_ms: u64, mut done: impl FnMut() -> bool) {
+    while !done() {
+        tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+    }
+}
+
+pub async fn pending<T: std::fmt::Debug, U>(call: impl Future<Output = T>, why: &str, observed: impl Future<Output = U>) -> U {
+    tokio::select! {
+        result = call => panic!("{why}: {result:?}"),
+        ready = observed => ready,
+    }
+}
+
+pub fn delegated(id: &str, dir: &Path, access: AccessLevel) -> SessionConfig {
+    SessionConfig { session_id: id.into(), cwd: dir.to_owned(), delegated_access: Some(access), private_dir: Some(dir.join("private")), ..Default::default() }
+}
+
+pub fn waiting_decision(dom: &Dom) -> Option<NodeId> {
+    dom.iter().find(|node| node.is_waiting_decision()).map(|node| node.id)
+}
+
+pub fn turn_done(dom: &Dom) -> bool {
+    dom.iter().any(|node| node.kind == ElementKind::Turn && node.str_attr(attr::STATUS) == Some("done"))
+}
+
+pub fn vote(by: &str, value: &str) -> Answer {
+    Answer { values: vec![value.into()], by: by.into(), reason: None }
+}
+
+pub fn allow_once(by: &str) -> Answer {
+    vote(by, omgui_core_api::answer::ALLOW_ONCE)
+}
+
+pub async fn refused(adapter: &dyn Adapter, config: SessionConfig, code: Errc, expected: &[&str]) -> Arc<WatchSink> {
+    let sink = Arc::<WatchSink>::default();
+    let error = adapter.start(config, sink.clone()).await.err().expect("startup should be refused");
+    assert_eq!(error.code, code, "{error}");
+    for text in expected {
+        assert!(error.message.contains(text), "expected {text:?} in {error}");
+    }
+    sink
+}
+
+pub fn assert_startup_error(error: &Error, code: Errc, stage: &str) {
+    assert_eq!(error.code, code, "{stage}: {error}");
+    assert!(error.message.contains(stage), "{stage}: {error}");
+    assert!(!error.message.contains("private-startup-value"), "{stage}: {error}");
+}
+
+pub async fn startup_failures<S: PatchSink + Default + 'static, A: Adapter>(
+    id: &str, cases: &[(&str, &str, Errc)], build: impl Fn(&mut SessionConfig, &FakeProcess, &str) -> A,
+) {
+    for &(stage, script, code) in cases {
+        let fake = FakeProcess::scripted(script);
+        let mut config = fake.config(id);
+        let adapter = build(&mut config, &fake, stage);
+        let error = adapter.start(config, Arc::<S>::default()).await.err().unwrap();
+        assert_startup_error(&error, code, stage);
     }
 }
 
@@ -50,12 +132,39 @@ pub fn round_trip<C: NativeCodec>(native: &Path) {
 }
 
 #[derive(Debug, Clone)]
-pub struct FakeProcess(PathBuf);
+pub struct FakeProcess {
+    executable: PathBuf,
+    root: Option<Arc<tempfile::TempDir>>,
+}
 
 impl FakeProcess {
+    pub fn scripted(script: &str) -> Self {
+        let (dir, fake) = Self::temporary(script).unwrap();
+        Self { root: Some(Arc::new(dir)), ..fake }
+    }
+
+    pub fn dir(&self) -> &Path {
+        self.root.as_ref().map_or_else(|| self.executable.parent().unwrap(), |dir| dir.path())
+    }
+
+    pub fn config(&self, id: &str) -> SessionConfig {
+        SessionConfig { session_id: id.into(), cwd: self.dir().to_owned(), ..Default::default() }
+    }
+
+    pub fn temporary(script: &str) -> io::Result<(tempfile::TempDir, Self)> {
+        let dir = tempfile::tempdir()?;
+        let process = Self::install(dir.path(), script)?;
+        Ok((dir, process))
+    }
+
     pub fn install(dir: &Path, script: &str) -> io::Result<Self> {
+        Self::named(dir, "harness", script)
+    }
+
+    pub fn named(dir: &Path, name: &str, script: &str) -> io::Result<Self> {
+        assert!(Path::new(name).file_name().is_some_and(|file| file == name));
         let dir = std::path::absolute(dir)?;
-        let executable = dir.join(format!("harness{}", std::env::consts::EXE_SUFFIX));
+        let executable = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         fs::write(dir.join("script"), script)?;
         fs::write(dir.join("version"), "19.0.0\n")?;
         let fixture = env!("OMGUI_FAKE_HARNESS");
@@ -65,13 +174,13 @@ impl FakeProcess {
         {
             fs::copy(fixture, &executable)?;
         }
-        Ok(Self(executable))
+        Ok(Self { executable, root: None })
     }
 
-    pub fn executable(&self) -> &Path { &self.0 }
+    pub fn executable(&self) -> &Path { &self.executable }
 
     fn read(&self, log: &str) -> String {
-        fs::read_to_string(self.0.with_file_name(log)).unwrap_or_default()
+        fs::read_to_string(self.executable.with_file_name(log)).unwrap_or_default()
     }
 
     pub fn args(&self) -> Vec<String> {
@@ -130,5 +239,5 @@ pub fn arbitrary_json() -> impl proptest::strategy::Strategy<Value = Value> {
 
 pub trait Transcript {
     fn frame(&mut self, frame: Value, writer: &omgui_core_api::writer::DomWriter);
-    fn answer(&mut self, id: NodeId, reply: &omgui_harness_api::Answer, writer: &omgui_core_api::writer::DomWriter);
+    fn answer(&mut self, id: NodeId, reply: &Answer, writer: &omgui_core_api::writer::DomWriter);
 }

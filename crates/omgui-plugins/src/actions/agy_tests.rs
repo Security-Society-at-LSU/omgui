@@ -33,6 +33,17 @@ fn agy_inventory_uses_reported_state_and_components_without_claiming_acp() {
     assert!(parse(&serde_json::json!([row.clone(), row]).to_string()).is_err());
 }
 
+fn manager(dir: &Path, verb: &str, id: &str, before: &str, after: &str) -> PathBuf {
+    omgui_backend::account_support::fake_program(dir, "fake-agy", &format!(r#"
+        [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = true ] || exit 5
+        case "$2" in
+          list) [ "$3" = --json ] || exit 6; if [ -f ran ]; then printf '%s\n' '{after}'; else printf '%s\n' '{before}'; fi ;;
+          {verb}) [ "$3" = '{id}' ] && touch ran ;;
+          *) exit 7 ;;
+        esac
+    "#))
+}
+
 #[tokio::test]
 async fn agy_install_needs_native_readback_and_accepts_disabled_installation() {
     for (reported, ok) in [(PARTNERS, true), (GOOGLE, false), ("antigravity", true), ("", false)] {
@@ -40,15 +51,8 @@ async fn agy_install_needs_native_readback_and_accepts_disabled_installation() {
         let id = format!("review@{PARTNERS}");
         let row = serde_json::json!([{"name":"review", "enabled":false, "source":reported, "version":"1.0.0", "path":dir.path()}]);
         let result = if reported.is_empty() { "[]".into() } else { row.to_string() };
-        let program = omgui_backend::account_support::fake_program(dir.path(), "fake-agy", &format!(r#"
-                [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = true ] || exit 5
-                case "$2" in
-                  list) [ "$3" = --json ] || exit 6; if [ -f ran ]; then printf '%s\n' '{result}'; else printf '[]\n'; fi ;;
-                  install) [ "$3" = '{id}' ] && touch ran ;;
-                  *) exit 7 ;;
-                esac
-            "#));
-        let outcome = run(preview(action(ActionKind::Install, &id), &program, dir.path()).unwrap()).await;
+        let program = manager(dir.path(), "install", &id, "[]", &result);
+        let outcome = crate::run(preview(action(ActionKind::Install, &id), &program, dir.path()).unwrap()).await;
         assert_eq!(outcome.ok, ok, "{}", outcome.summary);
     }
 }
@@ -63,16 +67,12 @@ async fn agy_lifecycle_acts_only_on_the_selected_installation() {
         let selected = parse(&row(enabled, &[])).unwrap().pop();
         let before = row(enabled, if stale { &["replacement-hook"] } else { &[] });
         let after = if kind == ActionKind::Remove { "[]".into() } else { row(!enabled, &[]) };
-        let program = omgui_backend::account_support::fake_program(dir.path(), "fake-agy", &format!(r#"
-                case "$2" in
-                  list) if [ -f ran ]; then printf '%s\n' '{after}'; else printf '%s\n' '{before}'; fi ;;
-                  {verb}) [ "$3" = review ] && touch ran ;;
-                  *) exit 7 ;;
-                esac
-            "#));
+        let program = manager(dir.path(), verb, "review", &before, &after);
         let plan = super::super::preview_with_row(action(kind, "review"), &program, dir.path(), selected).unwrap();
-        let outcome = run(plan).await;
+        let outcome = crate::run(plan).await;
         assert_eq!(outcome.ok, !stale, "{}", outcome.summary);
+        assert_eq!(outcome.code, (!stale).then_some(0));
+        assert_eq!(outcome.reload.as_deref(), Some(ACP));
         assert_eq!(dir.path().join("ran").exists(), !stale);
     }
 }

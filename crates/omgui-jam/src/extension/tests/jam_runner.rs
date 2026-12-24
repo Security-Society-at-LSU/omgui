@@ -1,33 +1,23 @@
 use super::*;
 use crate::run::{FaultKind, NodeState, RunStatus};
 
-const CHAIN: &str = r#"
-[[node]]
-id = 'first'
-prompt = 'First step.'
-outcomes = ['ok']
-[[node]]
-id = 'next'
-prompt = 'Next step.'
-outcomes = ['ok']
-[[edge]]
-from = 'first'
-on = 'ok'
-to = 'next'
-"#;
-
+fn running_chain() -> (tempfile::TempDir, Fixture) {
+    let (dir, app) = Fixture::opened();
+    app.graph(&chain());
+    app.admit(true);
+    (dir, app)
+}
 
 #[test]
 fn pause_prevents_starts_resume_continues_and_cancel_interrupts_live_nodes() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
-    app.open();
-    app.graph(CHAIN);
-    app.admit(true);
+    let (_dir, app) = running_chain();
     let id = app.latest().id;
     app.update("lead",actions::JamAction::Pause { run:id.clone() }).unwrap();
     assert!(app.host.borrow().closed.is_empty());
     app.done("worker-1","ok");
+    assert_eq!(app.host.borrow().closed, ["worker-1"]);
+    app.event("worker-1", EventKind::Closed);
+    assert_eq!(app.host.borrow().closed, ["worker-1"]);
     assert_eq!(app.latest().status,RunStatus::Paused);
     assert!(app.host.borrow().queue.is_empty());
     app.update("lead",actions::JamAction::Resume { run:id.clone() }).unwrap();
@@ -39,9 +29,7 @@ fn pause_prevents_starts_resume_continues_and_cancel_interrupts_live_nodes() {
 
 #[test]
 fn pressure_revision_cannot_launch_a_removed_node() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
-    app.open();
+    let (_dir, app) = Fixture::opened();
     let graph = |name| format!("[[node]]\nid='{name}'\nprompt='{name}'\noutcomes=['ok']");
     app.graph(&graph("obsolete"));
     assert_eq!(app.host.borrow().queue.len(), 1);
@@ -59,11 +47,7 @@ fn pressure_revision_cannot_launch_a_removed_node() {
 
 #[test]
 fn missing_done_is_prompted_once_then_raises_a_reviewable_incident() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
-    app.open();
-    app.graph(CHAIN);
-    app.admit(true);
+    let (_dir, app) = running_chain();
     for turn in [1,2] { app.event("worker-1",EventKind::TurnEnded { turn, status:"done".into() }); }
     let record = app.latest();
     assert_eq!(record.nodes[0].state,NodeState::Faulted);
@@ -86,16 +70,11 @@ fn missing_done_is_prompted_once_then_raises_a_reviewable_incident() {
 
 #[test]
 fn restart_relaunches_only_the_unfinished_node() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
-    app.open();
-    app.graph(CHAIN);
-    app.admit(true);
+    let (_dir, app) = running_chain();
     app.done("worker-1","ok");
     app.admit(true);
     let first = app.latest().nodes[0].clone();
-    app.request(ExtensionCall::Deactivate {}).unwrap();
-    app.request(ExtensionCall::Activate {}).unwrap();
+    app.reopen();
     app.admit(true);
     let run = app.latest();
     assert_eq!(run.nodes[0],first);

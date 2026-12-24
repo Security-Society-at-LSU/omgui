@@ -15,10 +15,24 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use tokio::sync::watch;
 
 pub fn refuse_sandbox_launch(harness: &str, config: &SessionConfig) -> Result<()> {
     if config.sandbox_only { return Err(unsupported(harness, "sandbox-only launches")) }
     Ok(())
+}
+
+pub fn rewind_prompt<'a>(binding: &RewindBinding, source: &'a Dom, text: &str) -> Result<&'a omgui_core_api::Node> {
+    let selected = source.get(binding.target).filter(|node| node.is_user_message())
+        .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "The selected prompt is absent from the source session"))?;
+    Errc::InvalidArgument.reject_if(selected.text != text, "The selected prompt no longer matches the rewind draft")?;
+    Ok(selected)
+}
+
+pub fn record_rewind(binding: &RewindBinding, text: &str, root_attrs: Vec<(String, Option<String>)>, record: &RewindRecorder) -> Result<RewindReceipt> {
+    let receipt = RewindReceipt { binding: binding.clone(), editor_text: text.to_owned(), root_attrs };
+    record(&receipt)?;
+    Ok(receipt)
 }
 
 pub type CheckpointFork = Pin<Box<dyn Future<Output = Result<Box<dyn HarnessSession>>> + Send>>;
@@ -94,25 +108,26 @@ impl DelegationSupport {
     }
 
     pub fn status(&self, level: AccessLevel) -> &LevelStatus {
-        let index = match level {
-            AccessLevel::ReadOnly => 0,
-            AccessLevel::Ask => 1,
-            AccessLevel::Edits => 2,
-            AccessLevel::Full => 3,
-        };
+        let index = AccessLevel::ALL.iter().position(|&candidate| candidate == level).expect("AccessLevel::ALL includes every grant");
         &self.0[index]
     }
 
-    pub fn levels(&self) -> impl Iterator<Item = (AccessLevel, &LevelStatus)> {
-        AccessLevel::ALL.into_iter().zip(&self.0)
+    pub fn into_levels(self) -> impl Iterator<Item = (AccessLevel, LevelStatus)> {
+        AccessLevel::ALL.into_iter().zip(self.0)
+    }
+
+    fn allowed_levels(&self, opt_in: bool) -> impl Iterator<Item = AccessLevel> {
+        AccessLevel::ALL.into_iter().zip(&self.0).filter_map(move |(level, status)| {
+            (matches!(status, LevelStatus::Verified) || opt_in && matches!(status, LevelStatus::Unverified { .. })).then_some(level)
+        })
+    }
+
+    pub fn supports_any(&self, opt_in: bool) -> bool {
+        self.allowed_levels(opt_in).next().is_some()
     }
 
     pub fn allowed(&self, opt_in: bool) -> Vec<AccessLevel> {
-        AccessLevel::ALL.into_iter().filter(|&level| match self.status(level) {
-            LevelStatus::Verified => true,
-            LevelStatus::Unverified { .. } => opt_in,
-            LevelStatus::Unsupported { .. } => false,
-        }).collect()
+        self.allowed_levels(opt_in).collect()
     }
 
     pub fn effective(&self, level: AccessLevel) -> AccessLevel {
@@ -132,10 +147,8 @@ impl DelegationSupport {
     }
 
     pub fn reason(&self) -> Option<String> {
-        match self.0.first()? {
-            LevelStatus::Unsupported { reason } if self.0[1..].iter().all(|status| matches!(status, LevelStatus::Unsupported { .. })) => Some(reason.clone()),
-            _ => None,
-        }
+        let LevelStatus::Unsupported { reason } = &self.0[0] else { return None };
+        (!self.supports_any(true)).then(|| reason.clone())
     }
 }
 
@@ -219,7 +232,7 @@ pub trait Adapter: Send + Sync {
 
     fn can_be_delegation_target(&self) -> bool {
         self.interop_restriction().is_none()
-            && (!self.delegation_access().is_empty() || !self.delegation_support().allowed(true).is_empty())
+            && (!self.delegation_access().is_empty() || self.delegation_support().supports_any(true))
     }
 
     fn launch_review(&self, _cwd: &Path) -> Result<Vec<LaunchReviewFile>> { Ok(Vec::new()) }
@@ -293,13 +306,13 @@ pub trait HarnessSession: Send + Sync {
 
     async fn reconnect_mcp(&self, _server: &str) -> Result<()> { Err(unsupported(self.harness(), "MCP reconnect")) }
 
-    fn mcp_apps(&self) -> Option<tokio::sync::watch::Receiver<Vec<Arc<McpApp>>>> { None }
+    fn mcp_apps(&self) -> Option<watch::Receiver<Vec<Arc<McpApp>>>> { None }
 
     async fn call_mcp_app_tool(&self, _view: u64, _app: NodeId, _tool: &str, _arguments: serde_json::Value) -> Result<serde_json::Value> {
         Err(unsupported(self.harness(), "MCP Apps"))
     }
 
-    fn mcp_app_permission(&self) -> Option<tokio::sync::watch::Receiver<Option<Arc<McpAppPermission>>>> { None }
+    fn mcp_app_permission(&self) -> Option<watch::Receiver<Option<Arc<McpAppPermission>>>> { None }
 
     fn answer_mcp_app_permission(&self, _view: u64, _result: NodeId, _request_id: &str, _allow: bool) -> Result<()> {
         Err(unsupported(self.harness(), "MCP app permissions"))
@@ -369,8 +382,6 @@ pub trait HarnessSession: Send + Sync {
         RewindOutcome::Unchanged(unsupported(self.harness(), "rewind in place"))
     }
 
-    fn rewind_applied(&self, _dom: &Dom) {}
-
     async fn stats(&self) -> Result<SessionStats> {
         Err(unsupported(self.harness(), "session stats"))
     }
@@ -427,16 +438,32 @@ pub trait HarnessSession: Send + Sync {
     fn state(&self) -> SessionState;
     fn disconnect_reason(&self) -> Option<String> { None }
 
-    async fn wait_closed(&self) { std::future::pending().await }
+    fn state_changes(&self) -> Option<watch::Receiver<SessionState>> { None }
+
+    async fn wait_closed(&self) {
+        let Some(mut state) = self.state_changes() else { return std::future::pending().await };
+        let _ = state.wait_for(|state| *state == SessionState::Closed).await;
+    }
 
     fn has_pending_input(&self) -> bool { false }
 
-    async fn wait_idle(&self) -> Result<()>;
+    async fn wait_idle(&self) -> Result<()> {
+        let Some(mut state) = self.state_changes() else { return Err(unsupported(self.harness(), "waiting for idle")) };
+        let settled = state.wait_for(|s| matches!(s, SessionState::Idle | SessionState::Closed)).await.map(|s| *s);
+        match settled {
+            Ok(SessionState::Idle) => Ok(()),
+            _ => self.idle_after_close(settled.is_err()),
+        }
+    }
+
+    fn idle_after_close(&self, sender_dropped: bool) -> Result<()> {
+        Errc::Closed.reject_if(sender_dropped, "the session is closed")
+    }
 
     async fn shutdown(&self) -> Result<()>;
 }
 
-pub fn publish_state(state: &tokio::sync::watch::Sender<SessionState>, next: SessionState) {
+pub fn publish_state(state: &watch::Sender<SessionState>, next: SessionState) {
     state.send_if_modified(|current| {
         if *current == SessionState::Closed || *current == next { return false; }
         *current = next;
@@ -451,4 +478,23 @@ pub fn insert_root(w: &DomWriter, harness: &str, config: &SessionConfig) -> Resu
     attrs.extend(optional.into_iter().filter_map(|(name, value)| Some((name, value.as_deref()?.into()))));
     attrs.extend(config.mode.map(|mode| (attr::MODE, mode.into())));
     w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, "")
+}
+
+#[cfg(feature = "testing")]
+pub fn check_legacy_todos(
+    w: &DomWriter, root: NodeId, priority: &str, legacy_attr: (&str, &str), state: Option<&str>, expected_state: &str, sync: impl Fn(bool) -> Dom,
+) {
+    let plan = w.insert(root, ElementKind::Todo, [(attr::ORIGIN, "plan"), (priority, "high")], "Plan note").unwrap();
+    let ambiguous = w.insert(root, ElementKind::Todo, [(attr::STATE, "pending")], "Anonymous note").unwrap();
+    let attrs = std::iter::once(legacy_attr).chain(state.map(|value| (attr::STATE, value)));
+    let legacy = w.insert(root, ElementKind::Todo, attrs, "Compile").unwrap();
+    let dom = sync(false);
+    let owned: Vec<_> = dom.children_of_kind(root, ElementKind::Todo).filter(|todo| todo.str_attr(attr::ORIGIN) == Some("harness")).collect();
+    let [first, second] = owned.as_slice() else { panic!("expected two harness todos, got {}", owned.len()) };
+    assert_eq!((first.id, first.str_attr(attr::STATE), first.attr(legacy_attr.0)), (legacy, Some(expected_state), None));
+    assert_eq!(second.text, "Review");
+
+    let dom = sync(true);
+    let remaining: Vec<_> = dom.children_of_kind(root, ElementKind::Todo).map(|todo| (todo.id, todo.text.as_str())).collect();
+    assert_eq!(remaining, [(plan, "Plan note"), (ambiguous, "Anonymous note")]);
 }

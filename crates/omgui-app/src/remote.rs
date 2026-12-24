@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::{Arc, Mutex, Weak};
 
 use futures::StreamExt;
 use omgui_bus::{SessionId, SessionWriter};
+use omgui_bus_api::NodeKey;
 use omgui_harness_api::{Answer, Prompt};
 use omgui_harness_runtime::SessionConfig;
 use omgui_p2p::{Node, NodeConfig, NodeEvent, NodeId as PeerId, NodeSlot, RemoteView};
@@ -10,63 +11,36 @@ use omgui_trust::{Action, GrantStore};
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result};
 use tokio::sync::{broadcast, watch};
-use tokio::task::JoinHandle;
+use omgui_task::OwnedTask;
 
 use crate::{AppEvent, Application, Inner};
 
 use omgui_p2p::RemoteSession;
 
-use omgui_p2p::binding::{RemoteBinding, closed, key};
+use omgui_p2p::binding::{Peers, RemoteBinding, closed, key};
 
 #[derive(Default)]
 pub(crate) struct RemoteSessions {
     peer: NodeSlot,
     grants: Mutex<Option<Arc<GrantStore>>>,
     bindings: Mutex<Bindings>,
-    drivers: Mutex<HashMap<String, Driver>>,
-}
-
-struct Driver {
-    writer: Weak<SessionWriter>,
-    peers: Vec<PeerId>,
 }
 
 impl RemoteSessions {
     pub(crate) fn new(peer: NodeSlot) -> Self { Self { peer, ..Self::default() } }
-
-    fn record_driver(&self, session: &str, peer: PeerId, writer: &Arc<SessionWriter>) {
-        let mut drivers = self.drivers.locked();
-        let entry = drivers.entry(session.to_owned()).or_insert_with(|| Driver { writer: Arc::downgrade(writer), peers: Vec::new() });
-        if entry.writer.upgrade().is_some_and(|current| Arc::ptr_eq(&current, writer)) {
-            if !entry.peers.contains(&peer) { entry.peers.push(peer); }
-        } else {
-            *entry = Driver { writer: Arc::downgrade(writer), peers: vec![peer] };
-        }
-    }
-
-    fn drivers(&self, session: &str, live: Option<&Arc<SessionWriter>>) -> Vec<PeerId> {
-        let mut drivers = self.drivers.locked();
-        let matches = drivers.get(session).and_then(|entry| entry.writer.upgrade())
-            .is_some_and(|writer| live.is_some_and(|live| Arc::ptr_eq(&writer, live)));
-        if !matches {
-            drivers.remove(session);
-            return Vec::new();
-        }
-        drivers.get(session).map(|entry| entry.peers.clone()).unwrap_or_default()
-    }
 }
 
 #[derive(Default)]
 struct Bindings {
     generation: u64,
     open: HashMap<SessionId, OpenRemote>,
-    events: Option<PeerEvents>,
+    events: Option<OwnedTask>,
 }
 
-struct PeerEvents(JoinHandle<()>);
-
-impl Drop for PeerEvents {
-    fn drop(&mut self) { self.0.abort(); }
+impl Bindings {
+    fn active(&self, id: &SessionId) -> Option<RemoteBinding> {
+        self.open.get(id).filter(|open| open.view.ended().is_none()).map(|open| open.binding.clone())
+    }
 }
 
 struct OpenRemote {
@@ -90,49 +64,19 @@ impl Drop for OpenRemote {
 
 fn no_peer() -> Error { omgui_util_api::error::err(Errc::Closed, "the peer node isn't running") }
 
-impl Application {
-    pub fn peer_slot(&self) -> &NodeSlot { &self.0.remote.peer }
+#[async_trait::async_trait]
+impl Peers for Application {
+    fn peer_slot(&self) -> &NodeSlot { &self.0.remote.peer }
 
-    pub fn peer_drivers(&self, session: &str) -> Vec<PeerId> {
-        let live = self.library().live(session);
-        self.0.remote.drivers(session, live.as_ref().map(|live| &live.writer))
-    }
-
-    pub fn peer_remote_guard(&self) -> impl Fn(&str, &str, Action) -> bool + Send + Sync + 'static {
-        let weak = Arc::downgrade(&self.0);
-        let peers = self.peer_slot().clone();
-        move |session, host, action| {
-            let Some(inner) = weak.upgrade() else { return false };
-            let app = Application(inner);
-            let lineage = app.delegation_launchers(session).unwrap_or_else(|_| vec![session.to_owned()]);
-            let mut drivers = Vec::new();
-            for launcher in &lineage {
-                for peer in app.peer_drivers(launcher) {
-                    if !drivers.contains(&peer) { drivers.push(peer); }
-                }
-            }
-            if drivers.is_empty() { return true; }
-            peers.get().is_some_and(|node| drivers.iter().all(|peer| node.allows_ssh(peer, host, action)))
-        }
-    }
-
-    fn record_peer_driver(&self, session: &str, peer: PeerId, writer: &Arc<SessionWriter>) {
-        self.0.remote.record_driver(session, peer, writer);
-    }
-
-    pub async fn start_peer_node(&self, config: NodeConfig) -> Result<()> {
+    async fn start_peer_node(&self, config: NodeConfig) -> Result<()> {
         let app = self.clone();
         let node = tokio::task::spawn_blocking(move || {
             let data = app.data_dir();
             let grants = {
                 let mut slot = app.0.remote.grants.locked();
-                match slot.as_ref() {
+                match &*slot {
                     Some(store) => Arc::clone(store),
-                    None => {
-                        let store = Arc::new(GrantStore::open(&data.join("grants.db"))?);
-                        *slot = Some(Arc::clone(&store));
-                        store
-                    }
+                    None => slot.insert(Arc::new(GrantStore::open(&data.join("grants.db"))?)).clone(),
                 }
             };
             let (identity, source) = omgui_trust::load_app_identity(data)?;
@@ -140,11 +84,10 @@ impl Application {
         }).await.map_err(omgui_task::join_error)??;
         let generation = {
             let mut bindings = self.0.remote.bindings.locked();
-            if bindings.events.is_some() {
-                return Err(omgui_util_api::error::err(Errc::AlreadyExists, "a peer node is already attached"));
-            }
+            Errc::AlreadyExists.reject_if(bindings.events.is_some(),
+                "a peer node is already attached")?;
             let events = node.events();
-            bindings.events = Some(PeerEvents(tokio::spawn(accept_peer_requests(Arc::downgrade(&self.0), events))));
+            bindings.events = Some(OwnedTask::new(tokio::spawn(accept_peer_requests(Arc::downgrade(&self.0), events))));
             self.peer_slot().set(Some(node.clone()));
             bindings.generation += 1;
             bindings.generation
@@ -156,6 +99,70 @@ impl Application {
             return Err(no_peer());
         }
         started
+    }
+
+    async fn stop_peer_node(&self) {
+        if let Some(node) = self.detach_peer_node() { node.stop().await; }
+    }
+
+    fn cached_remote_sessions(&self) -> Vec<RemoteSession> {
+        self.peer_slot().get().map_or_else(Vec::new, |node| node.remote_sessions())
+    }
+
+    async fn open_remote_session(&self, peer: &str, session: &str) -> Result<RemoteBinding> {
+        let peer = Node::parse_key(peer)?.to_string();
+        let id = key(&peer, session);
+        let (node, generation) = {
+            let bindings = self.0.remote.bindings.locked();
+            if let Some(binding) = bindings.active(&id) { return Ok(binding); }
+            (self.peer_slot().get().ok_or_else(no_peer)?, bindings.generation)
+        };
+        let view = node.open_remote(&peer, session).await?;
+        let (binding, retired) = {
+            let mut bindings = self.0.remote.bindings.locked();
+            if bindings.generation != generation { return Err(closed()); }
+            if let Some(binding) = bindings.active(&id) { return Ok(binding); }
+            let open = OpenRemote::new(id.clone(), view);
+            (open.binding.clone(), bindings.open.insert(id, open))
+        };
+        drop(retired);
+        Ok(binding)
+    }
+
+    fn close_remote_session(&self, binding: &RemoteBinding) -> bool {
+        let retired = match self.0.remote.bindings.locked().open.entry(binding.id().clone()) {
+            Entry::Occupied(open) if open.get().binding.same_binding(binding) => open.remove(),
+            _ => return false,
+        };
+        drop(retired);
+        true
+    }
+
+    async fn fork_remote_session(&self, peer: &str, session: &str) -> Result<String> {
+        self.peer_slot().get().ok_or_else(no_peer)?.fork_remote(peer, session).await
+    }
+}
+
+impl Application {
+    pub fn peer_drivers(&self, session: &str) -> Vec<PeerId> {
+        self.library().peer_drivers(session).into_iter().map(|key| omgui_trust::PublicKey(key.0)).collect()
+    }
+
+    pub fn peer_remote_guard(&self) -> impl Fn(&str, &str, Action) -> bool + Send + Sync + 'static {
+        let weak = Arc::downgrade(&self.0);
+        move |session, host, action| {
+            let Some(inner) = weak.upgrade() else { return false };
+            let app = Application(inner);
+            let lineage = app.delegation_launchers(session).unwrap_or_else(|_| vec![session.to_owned()]);
+            let mut drivers = Vec::new();
+            for launcher in &lineage {
+                for peer in app.peer_drivers(launcher) {
+                    if !drivers.contains(&peer) { drivers.push(peer); }
+                }
+            }
+            if drivers.is_empty() { return true; }
+            app.peer_slot().get().is_some_and(|node| drivers.iter().all(|peer| node.allows_ssh(peer, host, action)))
+        }
     }
 
     pub fn detach_peer_node(&self) -> Option<Node> {
@@ -171,78 +178,19 @@ impl Application {
         node
     }
 
-    pub async fn stop_peer_node(&self) {
-        if let Some(node) = self.detach_peer_node() { node.stop().await; }
-    }
-
-    pub async fn list_remote_sessions(&self, peer: &str) -> Result<Vec<RemoteSession>> {
-        self.peer_slot().get().ok_or_else(no_peer)?.list_remote(peer).await
-    }
-
-    pub fn cached_remote_sessions(&self) -> Vec<RemoteSession> {
-        self.peer_slot().get().map_or_else(Vec::new, |node| node.remote_sessions())
-    }
-
-    pub async fn open_remote_session(&self, peer: &str, session: &str) -> Result<RemoteBinding> {
-        let peer = Node::parse_key(peer)?.to_string();
-        let id = key(&peer, session);
-        let (node, generation) = {
-            let bindings = self.0.remote.bindings.locked();
-            if let Some(open) = bindings.open.get(&id).filter(|open| open.view.ended().is_none()) {
-                return Ok(open.binding.clone());
-            }
-            (self.peer_slot().get().ok_or_else(no_peer)?, bindings.generation)
-        };
-        let view = node.open_remote(&peer, session).await?;
-        let (binding, retired) = {
-            let mut bindings = self.0.remote.bindings.locked();
-            if bindings.generation != generation { return Err(closed()); }
-            if let Some(open) = bindings.open.get(&id).filter(|open| open.view.ended().is_none()) {
-                return Ok(open.binding.clone());
-            }
-            let open = OpenRemote::new(id.clone(), view);
-            (open.binding.clone(), bindings.open.insert(id, open))
-        };
-        drop(retired);
-        Ok(binding)
-    }
-
-    pub fn close_remote_session(&self, binding: &RemoteBinding) -> bool {
-        let retired = {
-            let mut bindings = self.0.remote.bindings.locked();
-            if !bindings.open.get(binding.id()).is_some_and(|open| open.binding.same_binding(binding)) {
-                return false;
-            }
-            bindings.open.remove(binding.id())
-        };
-        drop(retired);
-        true
-    }
-
-    pub async fn fork_remote_session(&self, peer: &str, session: &str) -> Result<String> {
-        self.peer_slot().get().ok_or_else(no_peer)?.fork_remote(peer, session).await
-    }
-
     async fn apply_peer_request(&self, event: NodeEvent) {
         let (peer, session, action, result) = match event {
             NodeEvent::PromptRequested { peer, session, origin, text } => {
-                let prompt = Prompt { text, by: peer.to_string(), ..Default::default() };
-                let result = match origin.upgrade() {
-                    Some(writer) => {
-                        self.record_peer_driver(&session, peer, &writer);
-                        self.send_peer_prompt(&session, &writer, prompt).await
-                    }
-                    None => Err(expired_origin()),
+                let result = match self.library().peer_writer(&session, NodeKey(peer.0), &origin) {
+                    Ok(writer) => self.send_peer_prompt(&session, &writer, Prompt { text, by: peer.to_string(), ..Default::default() }).await,
+                    Err(error) => Err(error),
                 };
                 (peer, session, "prompt", result)
             }
             NodeEvent::AnswerRequested { peer, session, origin, decision, values, reason } => {
-                let result = match origin.upgrade() {
-                    Some(writer) => {
-                        self.record_peer_driver(&session, peer, &writer);
-                        self.answer_in(&session, &writer, decision, Answer { values, reason, by: peer.to_string() }).await
-                    }
-                    None => Err(expired_origin()),
+                let result = match self.library().peer_writer(&session, NodeKey(peer.0), &origin) {
+                    Ok(writer) => self.answer_in(&session, &writer, decision, Answer { values, reason, by: peer.to_string() }).await,
+                    Err(error) => Err(error),
                 };
                 (peer, session, "answer", result)
             }
@@ -262,8 +210,6 @@ impl Application {
         self.send_in(session, writer, prompt).await
     }
 }
-
-fn expired_origin() -> Error { omgui_util_api::error::err(Errc::Conflict, "the peer's target journal was replaced or closed") }
 
 async fn accept_peer_requests(app: Weak<Inner>, events: broadcast::Receiver<NodeEvent>) {
     let app = &app;
@@ -286,20 +232,19 @@ async fn accept_peer_requests(app: Weak<Inner>, events: broadcast::Receiver<Node
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omgui_bus_api::NodeKey;
     use omgui_core_api::{DecisionStatus, Draft, ElementKind, PatchSink, Value, attr};
     use omgui_harness::testing::ScriptedAdapter;
 
-    fn owner(directory: &std::path::Path) -> Application {
-        let app = Application::open_local(directory.to_owned(), NodeKey([1; 32]), "owner".to_owned()).unwrap();
+    async fn owner(session: &str) -> (tempfile::TempDir, Application, Arc<SessionWriter>) {
+        let (dir, app) = Application::test_local("owner");
         app.register_adapter(Arc::new(ScriptedAdapter::new("omp").with_question()), &[]);
-        app
+        let writer = start(&app, session).await;
+        (dir, app, writer)
     }
 
-    async fn start(app: &Application, session: &str) {
-        app.start("omp", SessionConfig {
-            session_id: session.to_owned(), cwd: app.data_dir().to_owned(), ..Default::default()
-        }).await.unwrap();
+    async fn start(app: &Application, session: &str) -> Arc<SessionWriter> {
+        app.start("omp", app.test_config(session)).await.unwrap();
+        app.library().live(session).unwrap().writer
     }
 
     async fn deliver(app: &Application, event: NodeEvent) {
@@ -311,10 +256,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_owner_without_a_frontend_resumes_and_records_the_peers_identity() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = owner(dir.path());
         let session = "shared";
-        start(&app, session).await;
+        let (_dir, app, _) = owner(session).await;
         app.close(session, false).await.unwrap();
         let writer = app.library().open(session).unwrap().writer;
         let origin = Arc::downgrade(&writer);
@@ -335,18 +278,16 @@ mod tests {
         assert_eq!(answer.str_attr(attr::STATUS), Some(DecisionStatus::Answered.as_str()));
         assert_eq!(answer.str_attr(attr::BY), Some(author.as_str()));
         assert_eq!(answer.str_attr(attr::REASON), Some("Peer preference"));
+        assert_eq!(app.peer_drivers(session), vec![peer], "a prompt and an answer share one authenticated driver");
         app.shutdown().await.unwrap();
     }
 
     #[tokio::test]
     async fn queued_peer_requests_cannot_target_a_replacement_journal() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = owner(dir.path());
         let session = "shared";
+        let (_dir, app, old_writer) = owner(session).await;
         let prompt = || Prompt { text: "Choose a color".to_owned(), ..Default::default() };
-        start(&app, session).await;
         app.send(session, prompt()).await.unwrap();
-        let old_writer = app.library().live(session).unwrap().writer;
         let decision = old_writer.with_dom(|dom| dom.iter().find(|node| node.is_waiting_decision()).unwrap().id);
         app.close(session, true).await.unwrap();
         start(&app, session).await;
@@ -362,6 +303,13 @@ mod tests {
             peer, session: session.to_owned(), origin, decision, values: vec!["Blue".to_owned()], reason: None
         }).await;
 
+        assert!(app.peer_drivers(session).is_empty(), "stale requests cannot claim the new journal");
+        let current = app.library().live(session).unwrap().writer;
+        let active = omgui_trust::PublicKey([3; 32]);
+        app.library().peer_writer(session, NodeKey(active.0), &Arc::downgrade(&current)).unwrap();
+        assert!(app.library().peer_writer(session, NodeKey(peer.0), &Arc::downgrade(&old_writer)).is_err());
+        assert_eq!(app.peer_drivers(session), [active]);
+        assert!(!app.peer_remote_guard()(session, "build", Action::Exec));
         let dom = app.snapshot(session).unwrap();
         assert_eq!(dom.iter().filter(|node| node.is_user_message()).count(), 1);
         assert!(dom.get(decision).unwrap().is_waiting_decision());
@@ -370,11 +318,8 @@ mod tests {
 
     #[tokio::test]
     async fn peer_drivers_follow_authenticated_requests_not_journal_fields() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = owner(dir.path());
         let session = "shared";
-        start(&app, session).await;
-        let writer = app.library().live(session).unwrap().writer;
+        let (_dir, app, writer) = owner(session).await;
         let peer = omgui_trust::PublicKey([2; 32]);
         let root = writer.with_dom(|dom| dom.root().unwrap().id);
         let spoof = Draft::insert(root, ElementKind::Message, [
@@ -399,18 +344,14 @@ mod tests {
 
     #[tokio::test]
     async fn sessions_launched_by_a_peer_driven_session_inherit_its_peer_check() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = owner(dir.path());
-        start(&app, "lead").await;
-        start(&app, "child").await;
-        let child = app.library().live("child").unwrap().writer;
+        let (_dir, app, lead) = owner("lead").await;
+        let child = start(&app, "child").await;
         let root = child.with_dom(|dom| dom.root().unwrap().id);
         child.commit(Draft::set(root, attr::PARENT_SESSION, "lead")).unwrap();
         child.commit(Draft::set(root, attr::PARENT_CALL, 1i64)).unwrap();
         child.commit(Draft::set(root, attr::DELEGATION_DETACHED, true)).unwrap();
         assert!(app.peer_remote_guard()("child", "build", Action::Exec), "a locally driven lineage keeps operating");
 
-        let lead = app.library().live("lead").unwrap().writer;
         let peer = omgui_trust::PublicKey([3; 32]);
         deliver(&app, NodeEvent::PromptRequested { peer, session: "lead".to_owned(), origin: Arc::downgrade(&lead), text: "Delegate it".to_owned() }).await;
         assert!(!app.peer_remote_guard()("child", "build", Action::Exec), "a delegated child carries its launcher's peer");

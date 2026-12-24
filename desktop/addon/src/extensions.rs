@@ -1,7 +1,7 @@
 use std::{fs, io, path::{Path, PathBuf}};
 use napi::{Error, Result};
 use napi_derive::napi;
-use omgui_app::extensions::Approval;
+use omgui_app::extensions::{Approval, available_grants};
 use omgui_ext_api::{Capability, Manifest, Runtime, Trust, ViewKind, valid_id};
 use omgui_fs::{confined, write_atomic_checked};
 use omgui_napi::{blocking, config_edit};
@@ -11,46 +11,40 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use crate::runtime::Lease;
 
-type StoreResult<T> = std::result::Result<T, String>;
-
-fn record(data: &Path, id: &str) -> StoreResult<PathBuf> {
-    if !valid_id(id) { return Err("Invalid extension id".into()); }
-    confined(data, &Path::new("extension-grants").join(id)).map_err(|e| e.to_string())
+fn reason(error: impl std::fmt::Display) -> Error {
+    Error::from_reason(error.to_string())
 }
 
-fn fingerprint(manifest: &Manifest, revision: &str) -> StoreResult<Vec<u8>> {
+fn record(data: &Path, id: &str) -> io::Result<PathBuf> {
+    if !valid_id(id) { return Err(io::Error::other("Invalid extension id")); }
+    confined(data, &Path::new("extension-grants").join(id))
+}
+
+fn fingerprint(manifest: &Manifest, revision: &str) -> io::Result<[u8; 32]> {
     if revision.is_empty() || manifest.version.is_empty() || manifest.manifest != 1 {
-        return Err("Missing extension identity".into());
+        return Err(io::Error::other("Missing extension identity"));
     }
-    let bytes = serde_json::to_vec(&(manifest, revision)).map_err(|e| e.to_string())?;
-    Ok(Sha256::digest(bytes).to_vec())
+    let bytes = serde_json::to_vec(&(manifest, revision))?;
+    Ok(Sha256::digest(bytes).into())
 }
 
-pub(crate) fn approval(data: &Path, manifest: &Manifest, revision: &str) -> StoreResult<Option<Approval>> {
+pub(crate) fn approval(data: &Path, manifest: &Manifest, revision: &str) -> io::Result<Option<Approval>> {
     let path = record(data, &manifest.id)?;
     let expected = fingerprint(manifest, revision)?;
-    match fs::read(path) {
-        Ok(bytes) if bytes == expected => Ok(Some(Approval {
-            id: manifest.id.clone(), version: manifest.version.clone(), revision: revision.into(),
-            grants: manifest.permissions.clone(),
-        })),
-        Ok(_) => Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.to_string()),
-    }
+    Ok(omgui_fs::read_optional(&path)?.is_some_and(|bytes| bytes == expected).then(|| Approval {
+        id: manifest.id.clone(), version: manifest.version.clone(), revision: revision.into(),
+        grants: manifest.permissions.clone(),
+    }))
 }
 
-fn save_approval(data: &Path, manifest: &Manifest, revision: &str, approve: bool) -> StoreResult<()> {
+fn save_approval(data: &Path, manifest: &Manifest, revision: &str, approve: bool) -> io::Result<()> {
     let path = record(data, &manifest.id)?;
     if !approve {
-        return match fs::remove_file(path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.to_string()),
-            _ => Ok(()),
-        };
+        return omgui_fs::optional(fs::remove_file(path)).map(drop);
     }
     write_atomic_checked(&path, &fingerprint(manifest, revision)?, Some(0o600), || {
-        record(data, &manifest.id).map(drop).map_err(io::Error::other)
-    }).map_err(|e| e.to_string())
+        record(data, &manifest.id).map(drop)
+    })
 }
 
 #[derive(Serialize)]
@@ -62,38 +56,35 @@ struct State<'a> {
     granted: Vec<Capability>,
 }
 
-fn state<'a>(data: &Path, manifest: &'a Manifest, revision: &'a str, configured: Option<bool>) -> StoreResult<State<'a>> {
-    let approved = manifest.trust == Trust::Bundled || approval(data, manifest, revision)?.is_some();
-    let mut granted = vec![Capability::Ui];
-    for &cap in &manifest.permissions {
-        if (approved || (manifest.trust == Trust::Imported && cap == Capability::StorageExtension)) && !granted.contains(&cap) {
-            granted.push(cap);
-        }
-    }
-    let enabled = configured.unwrap_or(manifest.enabled_by_default)
-        && (manifest.trust != Trust::Local || manifest.permissions.iter().all(|cap| granted.contains(cap)));
-    Ok(State { manifest, revision, enabled, approved, granted })
+fn can_enable(manifest: &Manifest, granted: &[Capability]) -> bool {
+    manifest.trust != Trust::Local || manifest.permissions.iter().all(|cap| granted.contains(cap))
 }
 
-pub(crate) fn enabled(data: &Path, manifest: &Manifest, revision: &str) -> StoreResult<bool> {
-    let config = ConfigStore::in_dir(data).load().map_err(|e| e.to_string())?;
+fn state<'a>(data: &Path, manifest: &'a Manifest, revision: &'a str, configured: Option<bool>) -> io::Result<State<'a>> {
+    let bundled = manifest.trust == Trust::Bundled;
+    let consent = if bundled { None } else { approval(data, manifest, revision)? };
+    let granted = available_grants(manifest, revision, consent.as_ref());
+    let enabled = configured.unwrap_or(manifest.enabled_by_default) && can_enable(manifest, &granted);
+    Ok(State { manifest, revision, enabled, approved: bundled || consent.is_some(), granted })
+}
+
+pub(crate) fn enabled(data: &Path, manifest: &Manifest, revision: &str) -> Result<bool> {
+    let config = ConfigStore::in_dir(data).load_shared().map_err(reason)?;
     Ok(state(data, manifest, revision, config.extensions.get(&manifest.id).and_then(|item| item.enabled))?.enabled)
 }
 
 fn encode(value: impl Serialize) -> Result<String> {
-    serde_json::to_string(&value).map_err(|e| Error::from_reason(e.to_string()))
+    serde_json::to_string(&value).map_err(reason)
 }
 
 #[napi]
 pub(crate) async fn extension_list(data_dir: String, ids: Vec<String>) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load_application().await?.clone();
-    blocking(move || {
+    crate::with_application(data_dir, move |app| {
         let manifests = ids.iter().map(|id| app.extension_manifest(id).map_err(Error::from_reason)).collect::<Result<Vec<_>>>()?;
-        let config = app.config().load().map_err(|e| Error::from_reason(e.to_string()))?;
+        let config = app.config().load_shared().map_err(reason)?;
         let states = manifests.iter().map(|m| {
             if !matches!(m.trust, Trust::Bundled | Trust::Trusted) { return Err(Error::from_reason("Expected installed extension")); }
-            state(lease.data_dir(), m, &m.version, config.extensions.get(&m.id).and_then(|item| item.enabled)).map_err(Error::from_reason)
+            Ok(state(app.data_dir(), m, &m.version, config.extensions.get(&m.id).and_then(|item| item.enabled))?)
         }).collect::<Result<Vec<_>>>()?;
         encode(states)
     }).await
@@ -101,12 +92,10 @@ pub(crate) async fn extension_list(data_dir: String, ids: Vec<String>) -> Result
 
 #[napi]
 pub(crate) async fn extension_set_enabled(data_dir: String, id: String, enabled: bool) -> Result<()> {
-    let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load_application().await?.clone();
-    blocking(move || {
+    Lease::acquire(data_dir).await?.run_loaded(move |app| {
         let _edit = config_edit();
-        let mut config = app.config().load().map_err(|e| Error::from_reason(e.to_string()))?;
-        let settings = config.extensions.remove(&id).unwrap_or_default().settings;
+        let config = app.config().load_shared().map_err(reason)?;
+        let settings = config.extensions.get(&id).map(|item| item.settings.clone()).unwrap_or_default();
         app.configure_extension(&id, enabled, Value::Object(settings)).map_err(Error::from_reason)
     }).await
 }
@@ -118,41 +107,32 @@ enum Change { Get, Enable, Disable, Approve, Revoke }
 #[napi]
 pub(crate) async fn extension_grant(data_dir: String, descriptor: String, revision: String, change: String) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
-    let m: Manifest = serde_json::from_str(&descriptor).map_err(|e| Error::from_reason(e.to_string()))?;
-    if m.trust == Trust::Bundled || m.entry.runtime != Runtime::Js || !valid_id(&m.id) {
-        return Err(Error::from_reason("Invalid dynamic extension"));
-    }
-    let change = Change::deserialize(Value::String(change)).map_err(|e| Error::from_reason(e.to_string()))?;
+    let m: Manifest = serde_json::from_str(&descriptor).map_err(reason)?;
+    omgui_napi::fail_if(m.trust == Trust::Bundled || m.entry.runtime != Runtime::Js || !valid_id(&m.id),
+        "Invalid dynamic extension")?;
+    let change = Change::deserialize(Value::String(change)).map_err(reason)?;
     blocking(move || {
         let data = lease.data_dir();
         let _edit = config_edit();
         let store = ConfigStore::in_dir(data);
-        let before = store.load().map_err(|e| Error::from_reason(e.to_string()))?;
+        let before = store.load_shared().map_err(reason)?;
         let configured = before.extensions.get(&m.id).and_then(|item| item.enabled);
-        let current = state(data, &m, &revision, configured).map_err(Error::from_reason)?;
+        let current = state(data, &m, &revision, configured)?;
         let next = match change {
             Change::Get => return encode(current),
-            Change::Approve => {
-                save_approval(data, &m, &revision, true).map_err(Error::from_reason)?;
-                Some(true)
+            Change::Approve | Change::Revoke => {
+                let approve = matches!(change, Change::Approve);
+                save_approval(data, &m, &revision, approve)?;
+                if approve || m.trust == Trust::Local { Some(approve) } else { configured }
             }
-            Change::Revoke => {
-                save_approval(data, &m, &revision, false).map_err(Error::from_reason)?;
-                if m.trust == Trust::Local { Some(false) } else { configured }
-            }
-            Change::Enable => {
-                if m.trust == Trust::Local && !m.permissions.iter().all(|cap| current.granted.contains(cap)) {
-                    return Err(Error::from_reason("Approval required"));
-                }
-                Some(true)
-            }
-            Change::Disable => Some(false),
+            Change::Enable if !can_enable(&m, &current.granted) => return Err(Error::from_reason("Approval required")),
+            Change::Enable | Change::Disable => Some(matches!(change, Change::Enable)),
         };
         if next != configured {
             store.edit(|config| config.extensions.entry(m.id.clone()).or_default().enabled = next)
-                .map_err(|e| Error::from_reason(e.to_string()))?;
+                .map_err(reason)?;
         }
-        encode(state(data, &m, &revision, next).map_err(Error::from_reason)?)
+        encode(state(data, &m, &revision, next)?)
     }).await
 }
 
@@ -160,23 +140,21 @@ pub(crate) async fn extension_grant(data_dir: String, descriptor: String, revisi
 pub(crate) async fn extension_frame_source(root: String, id: String, entry: String) -> Result<String> {
     blocking(move || {
         if !valid_id(&id) { return Err(Error::from_reason("Invalid extension id")); }
-        let path = confined(Path::new(&root), &Path::new(&id).join(entry)).map_err(|e| Error::from_reason(e.to_string()))?;
-        fs::read_to_string(path).map_err(|e| Error::from_reason(e.to_string()))
+        let path = confined(Path::new(&root), &Path::new(&id).join(entry))?;
+        Ok(fs::read_to_string(path)?)
     }).await
 }
 
 #[napi]
 pub(crate) async fn extension_frame_action(data_dir: String, id: String, tile: String, action: String, payload: String) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load_application().await?.clone();
-    blocking(move || {
+    Lease::acquire(data_dir).await?.run_loaded(move |app| {
         let m = app.extension_manifest(&id).map_err(Error::from_reason)?;
         if !matches!(m.trust, Trust::Bundled | Trust::Trusted)
             || !m.contributes.tiles.iter().any(|t| t.id == tile && t.view.kind == ViewKind::Frame)
             || !m.contributes.gated_actions.iter().any(|gate| gate.action == action && gate.tiles.contains(&tile)) {
             return Err(Error::from_reason("Undeclared frame action"));
         }
-        let value = serde_json::from_str(&payload).map_err(|e| Error::from_reason(e.to_string()))?;
+        let value = serde_json::from_str(&payload).map_err(reason)?;
         encode(app.extension_action(&id, tile, action, value, true).map_err(Error::from_reason)?)
     }).await
 }
@@ -185,20 +163,18 @@ pub(crate) async fn extension_frame_action(data_dir: String, id: String, tile: S
 mod tests {
     use super::*;
     use serde_json::json;
-    use omgui_napi::test_host::{response, with_workspace};
+    use crate::runtime::test_host::{expect_message, response, with_local, with_workspace};
 
     #[tokio::test]
     async fn bundled_enablement_is_persisted_and_builtin_tiles_cannot_receive_frame_actions() {
-        with_workspace(async |dir| {
-            crate::runtime::test_host::install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+        with_local(async |dir, _| {
             let list = async || response(extension_list(dir.into(), vec!["jam".into()]).await);
             assert_eq!(list().await[0]["enabled"], true);
-            let denied = extension_frame_action(dir.into(), "jam".into(), "jam".into(), "jamLibrary".into(), "{}".into()).await.unwrap_err();
-            assert!(denied.reason.contains("Undeclared frame action"));
-            extension_set_enabled(dir.into(), "jam".into(), false).await.unwrap();
-            assert_eq!(list().await[0]["enabled"], false);
-            extension_set_enabled(dir.into(), "jam".into(), true).await.unwrap();
-            assert_eq!(list().await[0]["enabled"], true);
+            expect_message(extension_frame_action(dir.into(), "jam".into(), "jam".into(), "jamLibrary".into(), "{}".into()).await, "Undeclared frame action");
+            for enabled in [false, true] {
+                extension_set_enabled(dir.into(), "jam".into(), enabled).await.unwrap();
+                assert_eq!(list().await[0]["enabled"], enabled);
+            }
         }).await;
     }
 
@@ -225,8 +201,7 @@ mod tests {
 
     #[tokio::test]
     async fn frame_entry_cannot_escape_its_extension() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("sketch");
+        let (tmp, dir) = omgui_fs::testing::temporary_path("sketch");
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("sketch.js"), "draw()").unwrap();
         let read = |entry: &str| extension_frame_source(tmp.path().to_str().unwrap().into(), "sketch".into(), entry.into());

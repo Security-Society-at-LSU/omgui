@@ -1,17 +1,12 @@
-use omgui_backend::account_support::cli::CliLogin;
-use omgui_backend::account_support::configdoc::{ConfigDoc, JsonDoc, edit_file, load};
-use omgui_backend::account_support::{process, validate_effort, validate_model_name};
+use omgui_backend::account_support::{cli::CliLogin, configdoc::{JsonDoc, ModelFields}, process};
 use omgui_account_api::{CommandSpec, LoginKind, ModelSettings, SignInMethod, SignInState};
 use omgui_account_api::ports::{AccountFuture, HarnessAccount};
 use omgui_harness_runtime::registry::Login;
 use omgui_util_api::error::{Errc, Result, fail};
-use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-const MODEL_KEY: &str = "model";
-const EFFORT_KEY: &str = "effortLevel";
-const DEFAULT_MODEL: &str = "default";
 pub(super) const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
+const MODEL: ModelFields = ModelFields { effort_key: "effortLevel", efforts: EFFORTS, default_model: Some("default") };
 
 #[derive(Clone, Debug)]
 pub struct ClaudeCode {
@@ -22,18 +17,6 @@ pub struct ClaudeCode {
 impl ClaudeCode {
     pub fn new(program: impl Into<PathBuf>, settings_path: impl Into<PathBuf>) -> Self {
         Self { program: program.into(), settings_path: settings_path.into() }
-    }
-
-    fn command(&self, args: &[&str]) -> CommandSpec {
-        CommandSpec::new(&self.program, args.iter().copied())
-    }
-}
-
-fn model_settings(root: &Map<String, Value>) -> ModelSettings {
-    let text = |key| root.get(key).and_then(Value::as_str);
-    ModelSettings {
-        model: text(MODEL_KEY).filter(|m| *m != DEFAULT_MODEL).map(str::to_owned),
-        effort: text(EFFORT_KEY).filter(|e| EFFORTS.contains(e)).map(str::to_owned),
     }
 }
 
@@ -83,7 +66,7 @@ impl HarnessAccount<Login> for ClaudeCode {
 
     fn sign_in_state(&self) -> AccountFuture<'_, SignInState> {
         Box::pin(async move {
-            let spec = self.command(&["auth", "status"]);
+            let spec = CommandSpec::new(&self.program, ["auth", "status"]);
             match process::output(&spec).await {
                 Ok(out) => parse_auth_status(out.code, &out.stdout),
                 Err(err) => SignInState::Unknown { reason: format!("cannot run {}: {err}", spec.program_name()) },
@@ -98,12 +81,12 @@ impl HarnessAccount<Login> for ClaudeCode {
             LoginKind::Sso => Some("--sso"),
             LoginKind::DeviceCode => return fail(Errc::Unsupported, "Claude Code has no device code login"),
         };
-        let args: Vec<&str> = ["auth", "login"].into_iter().chain(flag).collect();
-        Ok(Box::new(CliLogin { command: self.command(&args) }))
+        let args = ["auth", "login"].into_iter().chain(flag);
+        Ok(Box::new(CliLogin { command: CommandSpec::new(&self.program, args) }))
     }
 
     fn logout_command(&self) -> Option<CommandSpec> {
-        Some(self.command(&["auth", "logout"]))
+        Some(CommandSpec::new(&self.program, ["auth", "logout"]))
     }
 
     fn efforts(&self) -> &'static [&'static str] {
@@ -115,28 +98,11 @@ impl HarnessAccount<Login> for ClaudeCode {
     }
 
     fn read_model(&self) -> Result<ModelSettings> {
-        let (_, text) = load(&self.settings_path)?;
-        Ok(model_settings(&JsonDoc::parse(&text, &self.settings_path.display().to_string())?.root))
+        MODEL.read::<JsonDoc>(&self.settings_path)
     }
 
     fn write_model(&self, settings: &ModelSettings) -> Result<()> {
-        validate_effort(EFFORT_KEY, settings.effort.as_deref(), EFFORTS)?;
-        let model = settings.model.as_deref().filter(|m| *m != DEFAULT_MODEL);
-        if let Some(model) = model {
-            validate_model_name(MODEL_KEY, model)?;
-        }
-        let (mut snapshot, text) = load(&self.settings_path)?;
-        edit_file(&mut snapshot, &text, |doc: &mut JsonDoc| {
-            let before = model_settings(&doc.root);
-            if before.model != settings.model {
-                doc.set(&[MODEL_KEY], model)?;
-            }
-            if before.effort != settings.effort {
-                doc.set(&[EFFORT_KEY], settings.effort.as_deref())?;
-            }
-            Ok(())
-        })?;
-        Ok(())
+        MODEL.write::<JsonDoc>(&self.settings_path, settings)
     }
 }
 

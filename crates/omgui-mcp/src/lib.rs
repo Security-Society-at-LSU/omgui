@@ -10,7 +10,7 @@ mod serve;
 mod spec;
 mod surfaces;
 
-pub use manager::{Backoff, Event, Manager, Options, ServerView, Status, ToolView, surface_uri};
+pub use manager::{Backoff, Event, Manager, Options, Status};
 pub use registry::{Registry, session_disabled_tools};
 pub use serve::{image, HttpHost, HttpServer, ToolServer, host_tools, to_output};
 pub use spec::{ServerSpec, http, parse_command, parse_header, validate_name};
@@ -22,15 +22,14 @@ pub fn run_bridge_command<I: Iterator<Item = String>, F: Future<Output = std::pr
 ) -> std::process::ExitCode {
     use std::process::ExitCode;
 
-    if command == "lsp-bridge" {
-        return match lsp::bridge() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("lsp-bridge: {error}", error = error.message);
-                ExitCode::FAILURE
-            }
-        };
-    }
+    let finish = |result: omgui_util_api::error::Result<()>| match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{command}: {}", error.message);
+            ExitCode::FAILURE
+        }
+    };
+    if command == "lsp-bridge" { return finish(lsp::bridge()) }
     if !matches!(command, "omp-bridge" | "mcp-bridge") {
         eprintln!("usage: omgui-bridge <omp-bridge|mcp-bridge|lsp-bridge> [args...]");
         return ExitCode::FAILURE;
@@ -45,13 +44,7 @@ pub fn run_bridge_command<I: Iterator<Item = String>, F: Future<Output = std::pr
     if command == "omp-bridge" {
         return runtime.block_on(run_omp(args));
     }
-    match runtime.block_on(run_loa_bridge()) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("mcp-bridge: {error}", error = error.message);
-            ExitCode::FAILURE
-        }
-    }
+    finish(runtime.block_on(run_loa_bridge()))
 }
 
 pub type Filter = dyn Fn(&str, &str) -> bool + Send + Sync;

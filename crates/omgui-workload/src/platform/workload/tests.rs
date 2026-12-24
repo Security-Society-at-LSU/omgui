@@ -2,33 +2,23 @@ use super::*;
 use std::time::Instant;
 
 impl Manager {
+    pub(super) fn fixture(root: &Path, tasks: u64) -> Self {
+        fs::write(root.join("pids.current"), "0").unwrap();
+        Self {
+            root: root.into(), limits: Limits { tasks, ..Limits::default() }, workload_pids: 1,
+            keeper: Mutex::default(), stopped: Arc::default(), groups: Mutex::default(),
+        }
+    }
+
     fn enroll(&self, owner: Owner) -> io::Result<Enrollment> {
         self.create(&mut self.groups.locked(), owner, false)
-    }
-}
-
-#[track_caller]
-fn eventually(mut check: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        if check() { return; }
-        assert!(Instant::now() < deadline, "workload state did not settle");
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
 #[test]
 fn confirmed_terminal_does_not_count_as_a_pending_task() {
     let temp = tempfile::tempdir().unwrap();
-    fs::write(temp.path().join("pids.current"), "0").unwrap();
-    let manager = Manager {
-        root: temp.path().into(),
-        limits: Limits { tasks: 2, ..Limits::default() },
-        workload_pids: 1,
-        keeper: Mutex::new(None),
-        stopped: Arc::default(),
-        groups: Mutex::default(),
-    };
+    let manager = Manager::fixture(temp.path(), 2);
     let terminal = manager.enroll(Owner::Terminal { id: 1, label: "shell".into() }).unwrap();
     fs::write(temp.path().join("pids.current"), "1").unwrap();
     let pending = manager.enroll(Owner::Job("pending".into()));
@@ -47,11 +37,7 @@ fn confirmed_terminal_does_not_count_as_a_pending_task() {
 fn child_membership_requires_the_exact_registered_leaf() {
     let mut groups = Groups::default();
     let path = Path::new(CGROUP).join("user.slice/omgui-work-123-0123456789abcdef.scope/work/29");
-    groups.rows.insert(29, Arc::new(Leaf {
-        owner: Owner::Session("chat".into()), procs: path.join("cgroup.procs"), path,
-        stopped: Arc::default(), entered: AtomicBool::new(false), closing: Mutex::default(), kill_requested: Mutex::default(),
-        analyzer: false, created: Instant::now(),
-    }));
+    groups.rows.insert(29, Arc::new(Leaf::new(path, Owner::Session("chat".into()), false, Arc::default())));
     let membership = "0::/user.slice/omgui-work-123-0123456789abcdef.scope/work/29\n";
     let group = groups.member(membership).unwrap();
     assert_eq!(group.cgroup_name(), Some("/user.slice/omgui-work-123-0123456789abcdef.scope/work/29"));
@@ -64,19 +50,14 @@ fn child_membership_requires_the_exact_registered_leaf() {
 #[test]
 fn child_observes_only_its_local_oom_events_and_successful_app_stops() {
     let temp = tempfile::tempdir().unwrap();
-    fs::write(temp.path().join("pids.current"), "0").unwrap();
     fs::write(temp.path().join("memory.events"), "oom_kill 8\n").unwrap();
-    let manager = Manager {
-        root: temp.path().into(), limits: Limits { tasks: 4, ..Limits::default() }, workload_pids: 1,
-        keeper: Mutex::new(None), stopped: Arc::default(), groups: Mutex::default(),
-    };
+    let manager = Manager::fixture(temp.path(), 4);
     let first = manager.enroll(Owner::Session("chat".into())).unwrap();
     let second = manager.enroll(Owner::Session("other".into())).unwrap();
     assert_eq!(first.kernel_oom_kills(), None);
     fs::write(first.0.path.join("memory.events.local"), "high 500\noom 2\noom_kill 0\n").unwrap();
     assert_eq!(first.kernel_oom_kills(), Some(0));
-    let kill = first.0.path.join("cgroup.kill");
-    fs::create_dir(&kill).unwrap();
+    let kill = omgui_fs::testing::fixture_dir(first.0.path.join("cgroup.kill"));
     assert!(manager.control(1, Control::Kill).is_err());
     assert!(!first.kill_requested());
     fs::remove_dir(&kill).unwrap();
@@ -90,15 +71,7 @@ fn child_observes_only_its_local_oom_events_and_successful_app_stops() {
 #[test]
 fn closing_terminal_is_thawed_and_cannot_be_paused_again() {
     let temp = tempfile::tempdir().unwrap();
-    fs::write(temp.path().join("pids.current"), "0").unwrap();
-    let manager = Manager {
-        root: temp.path().into(),
-        limits: Limits { tasks: 2, ..Limits::default() },
-        workload_pids: 1,
-        keeper: Mutex::new(None),
-        stopped: Arc::default(),
-        groups: Mutex::default(),
-    };
+    let manager = Manager::fixture(temp.path(), 2);
     let terminal = manager.enroll(Owner::Terminal { id: 1, label: "shell".into() }).unwrap();
     terminal.entered();
     let id = manager.groups.locked().last_id;
@@ -112,8 +85,7 @@ fn closing_terminal_is_thawed_and_cannot_be_paused_again() {
 
 #[test]
 fn terminal_bootstrap_rejects_an_unrelated_file() {
-    let temp = tempfile::tempdir().unwrap();
-    let candidate = temp.path().join("cgroup.procs");
+    let (_temp, candidate) = omgui_fs::testing::temporary_path("cgroup.procs");
     fs::write(&candidate, "original content").unwrap();
     assert_eq!(join_terminal(&candidate).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     assert_eq!(fs::read_to_string(candidate).unwrap(), "original content");
@@ -121,20 +93,11 @@ fn terminal_bootstrap_rejects_an_unrelated_file() {
 
 #[test]
 fn enrollment_can_reuse_a_command_without_advancing_the_file_offset() {
-    let temp = tempfile::tempdir().unwrap();
-    let procs = temp.path().join("cgroup.procs");
+    let (temp, procs) = omgui_fs::testing::temporary_path("cgroup.procs");
     fs::write(&procs, "original").unwrap();
     let stopped = Arc::new(AtomicBool::new(false));
-    let enrollment = Enrollment(Arc::new(Leaf {
-        owner: Owner::Job("reusable command".into()),
-        path: temp.path().into(),
-        procs: procs.clone(),
-        stopped: Arc::clone(&stopped),
-        entered: AtomicBool::new(false),
-        closing: Mutex::new(false),
-        kill_requested: Mutex::default(),
-        analyzer: false, created: Instant::now(),
-    }));
+    let leaf = Leaf::new(temp.path().into(), Owner::Job("reusable command".into()), false, stopped.clone());
+    let enrollment = Enrollment(Arc::new(leaf));
     let mut command = Command::new("/bin/true");
     enrollment.attach(&mut command).unwrap();
     for _ in 0..2 { assert!(command.status().unwrap().success()); }
@@ -143,11 +106,17 @@ fn enrollment_can_reuse_a_command_without_advancing_the_file_offset() {
     assert!(command.spawn().is_err());
 }
 
-#[test]
-fn keeper_timeout_kills_and_reaps_an_incomplete_handshake() {
-    let child = Command::new("/bin/sh").args(["-c", "printf incomplete; exec sleep 20"])
+fn keeper(script: &str, work: Option<&Path>) -> (PathBuf, Child) {
+    let child = Command::new("/bin/sh")
+        .args(["-c", script, "keeper"]).args(work)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let process = PathBuf::from(format!("/proc/{}", child.id()));
+    (process, child)
+}
+
+#[test]
+fn keeper_timeout_kills_and_reaps_an_incomplete_handshake() {
+    let (process, child) = keeper("printf incomplete; exec sleep 20", None);
     let started = Instant::now();
     let error = start_keeper(child, "omgui-work-test.scope".into(), Duration::from_millis(50)).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
@@ -157,9 +126,7 @@ fn keeper_timeout_kills_and_reaps_an_incomplete_handshake() {
 
 #[test]
 fn keeper_rejects_and_reaps_an_invalid_handshake() {
-    let child = Command::new("/bin/sh").args(["-c", "printf '/invalid\\n'; exec sleep 20"])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    let process = PathBuf::from(format!("/proc/{}", child.id()));
+    let (process, child) = keeper("printf '/invalid\\n'; exec sleep 20", None);
     assert!(start_keeper(child, "omgui-work-test.scope".into(), Duration::from_secs(2)).is_err());
     assert!(!process.exists());
 }
@@ -168,12 +135,13 @@ fn keeper_rejects_and_reaps_an_invalid_handshake() {
 fn keeper_reaps_after_its_input_closes() {
     let scope = "omgui-work-123-0123456789abcdef.scope";
     let expected = Path::new(CGROUP).join(scope).join("work");
-    let child = Command::new("/bin/sh")
-        .args(["-c", "printf '%s\\n' \"$1\"; read -r shutdown || :", "keeper"])
-        .arg(&expected).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    let process = PathBuf::from(format!("/proc/{}", child.id()));
+    let (process, child) = keeper("printf '%s\\n' \"$1\"; read -r shutdown || :", Some(&expected));
     let (root, stdin) = start_keeper(child, scope.into(), Duration::from_secs(2)).unwrap();
     assert_eq!(root, expected);
     drop(stdin);
-    eventually(|| !process.exists());
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while process.exists() {
+        assert!(Instant::now() < deadline, "keeper was not reaped");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

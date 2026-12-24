@@ -28,6 +28,7 @@ omgui-util-api.workspace = true
 omgui-core-api.workspace = true
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 omgui-session-view.workspace = true
 omgui-core.workspace = true
 omgui-backend = { workspace = true, features = ["testing"] }

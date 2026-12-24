@@ -4,8 +4,8 @@ pub mod wire;
 
 pub use mapper::Omp2Mapper;
 
-use omgui_engine::{Cmd, Dialect, Engine, Frame, Probe, Start};
-use omgui_rpc::rpc::{Framing, Incoming, RpcError, id_key, v1_command, v1_result};
+use omgui_engine::{Cmd, Dialect, Engine, Frame, Out, Probe, Start};
+use omgui_rpc::rpc::{Framing, Incoming, RpcError, v1_response};
 use omgui_harness_api::{Capabilities, DeliveryError, Feature, HarnessModel, Prompt, unsupported};
 use omgui_harness_runtime::SessionConfig;
 use omgui_core_api::{SessionMode, TurnStatus};
@@ -21,10 +21,6 @@ pub const EXECUTABLE: &str = "omp";
 struct Frames;
 
 impl Framing for Frames {
-    fn request(&self, id: &Json, method: &str, params: Json) -> Json {
-        v1_command(id, method, params)
-    }
-
     fn response(&self, _: Json, _: &str, result: Result<Json, RpcError>) -> Json {
         result.unwrap_or_default()
     }
@@ -33,7 +29,7 @@ impl Framing for Frames {
         if msg["type"] != "response" {
             return Some(Incoming::Notification { method: String::new(), params: msg });
         }
-        Some(Incoming::Response { id: id_key(&msg["id"]), result: v1_result(&msg) })
+        Some(v1_response(msg))
     }
 }
 
@@ -52,9 +48,11 @@ pub static DIALECT: Dialect<Omp2Mapper> = Dialect {
         })?;
         Ok(e.request("get_state", json!({})).await?["sessionId"].as_str().map(str::to_owned))
     }),
-    decode: |m, w, frame| match frame {
-        Frame::Note(_, frame) => m.input(w, Input::deserialize(frame)?).map(|()| Vec::new()),
-        Frame::Request(..) | Frame::Response(..) | Frame::Closed(_) => Ok(Vec::new()),
+    decode: |m, w, frame| {
+        if let Frame::Note(_, frame) = frame {
+            m.input(w, Input::deserialize(frame)?)?;
+        }
+        Ok(Out::Frames(Vec::new()))
     },
     prompt: |e, prompt| Box::pin(async move {
         let params = prompt_params(&prompt).await.map_err(DeliveryError::Rejected)?;
@@ -67,7 +65,7 @@ pub static DIALECT: Dialect<Omp2Mapper> = Dialect {
     }),
     command: |e, cmd| Box::pin(command(e, cmd)),
     approval_mode: |_, _| None,
-    models,
+    models: |e| Box::pin(models(e)),
     ledger: |m| &mut m.ledger,
     quit: Some(|| json!({ "type": "quit", "id": "omgui-quit" })),
     new_mapper: |root, _| Ok(Omp2Mapper::new(root)),
@@ -116,7 +114,6 @@ async fn command(e: &Engine<Omp2Mapper>, cmd: Cmd) -> Result<Json> {
         Cmd::SetEffort(level) => ("set_thinking_level", json!({ "level": level })),
         Cmd::Compact(Some(text)) => ("compact", json!({ "customInstructions": text })),
         Cmd::Compact(None) => ("compact", json!({})),
-        Cmd::Models => ("get_available_models", json!({})),
         Cmd::SetMode(_) => return Err(unsupported(HARNESS, "set_mode")),
     };
     e.request(method, params).await
@@ -127,16 +124,19 @@ async fn prompt_params(prompt: &Prompt) -> Result<Json> {
     let mut remaining_image_bytes = 20 * 1024 * 1024;
     for attachment in &prompt.attachments {
         let (mime, data) = omgui_codec::attachment::image_base64(attachment, &mut remaining_image_bytes).await?.ok_or_else(|| unsupported(HARNESS, "attachments other than images"))?;
-        images.push(json!({ "data": data, "mimeType": mime }));
+        let mut image = json!({ "data": null, "mimeType": mime });
+        image["data"] = data.into();
+        images.push(image);
     }
     if !images.is_empty() {
-        params["images"] = images.into();
+        params["images"] = Json::Array(images);
     }
     Ok(params)
 }
 
-fn models(data: Json) -> Result<Vec<HarnessModel>> {
-    let models = Vec::<ModelEntry>::deserialize(&data["models"]).map_err(|e| err(Errc::Protocol, format!("get_available_models: {e}")))?;
+async fn models(e: &Engine<Omp2Mapper>) -> Result<Vec<HarnessModel>> {
+    let mut data = e.request("get_available_models", json!({})).await?;
+    let models = Vec::<ModelEntry>::deserialize(data.get_mut("models").map_or(Json::Null, Json::take)).map_err(|e| err(Errc::Protocol, format!("get_available_models: {e}")))?;
     let efforts = |reasoning: bool| if reasoning { omgui_settings_api::selector::EFFORTS.map(str::to_owned).into() } else { Vec::new() };
     Ok(models.into_iter().map(|m| HarnessModel { id: format!("{}/{}", m.provider, m.id), name: if m.name.is_empty() { m.id } else { m.name }, efforts: efforts(m.reasoning), provider: m.provider }).collect())
 }

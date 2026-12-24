@@ -116,7 +116,7 @@ pub enum Incoming {
 }
 
 pub trait Framing: Send + Sync + 'static {
-    fn request(&self, id: &Json, method: &str, params: Json) -> Json;
+    fn request(&self, id: &Json, method: &str, params: Json) -> Json { v1_command(id, method, params) }
     fn response(&self, id: Json, method: &str, result: Result<Json>) -> Json;
     fn classify(&self, msg: Json, is_pending: &dyn Fn(&str) -> bool) -> Option<Incoming>;
     fn trace_frame(&self, _frame: &Json) -> bool { true }
@@ -158,12 +158,21 @@ pub fn v1_command(id: &Json, method: &str, params: Json) -> Json {
     Json::Object(frame)
 }
 
-pub fn v1_result(msg: &Json) -> Result<Json> {
+fn v1_status(msg: &Json) -> Result<()> {
     let text = |key: &str| msg[key].as_str().unwrap_or_default().to_owned();
     match &msg["success"] {
-        Json::Bool(true) => Ok(msg["data"].clone()),
+        Json::Bool(true) => Ok(()),
         _ => Err(RpcError::Command { command: text("command"), message: text("error"), code: msg["code"].as_str().map(str::to_owned), data: None }),
     }
+}
+
+pub fn v1_result(msg: &Json) -> Result<Json> {
+    v1_status(msg).map(|()| msg["data"].clone())
+}
+
+pub fn v1_response(mut msg: Json) -> Incoming {
+    let result = v1_status(&msg).map(|()| msg.get_mut("data").map_or(Json::Null, Json::take));
+    Incoming::Response { id: id_key(&msg["id"]), result }
 }
 
 pub fn decode<T: DeserializeOwned>(data: Json) -> Result<T> {
@@ -185,9 +194,11 @@ impl Exit {
     }
 }
 
+type Reply = Result<Result<Json>, Arc<Exit>>;
+
 #[derive(Default)]
 struct State {
-    pending: HashMap<String, Option<oneshot::Sender<Result<Json>>>>,
+    pending: HashMap<String, Option<oneshot::Sender<Reply>>>,
     tasks: HashMap<Json, AbortHandle>,
     exit: Option<Arc<Exit>>,
     draining: bool,
@@ -239,10 +250,9 @@ impl Core {
         slot.insert(Some(tx));
         let draining = state.draining;
         drop(state);
-        let pending = scopeguard::guard(Arc::downgrade(self), move |core| {
-            if let Some(core) = core.upgrade() {
-                core.state.locked().pending.remove(&key);
-            }
+        let core = Arc::downgrade(self);
+        let mut pending = scopeguard::guard(rx, move |_| {
+            drop(core.upgrade().and_then(|core| core.state.locked().pending.remove(&key)));
         });
         if !draining {
             let line = self.encode(&self.framing.request(&id, method, params), true)?;
@@ -253,7 +263,8 @@ impl Core {
             })?;
         }
         Ok(async move {
-            rx.await.unwrap_or_else(|_| Err(pending.upgrade().map_or(RpcError::Closed, |core| core.gone())))
+            let reply = (&mut *pending).await.map_err(|_| RpcError::Closed)?;
+            reply.unwrap_or_else(|exit| Err(exit.error()))
         })
     }
 
@@ -277,8 +288,9 @@ impl Core {
         match incoming {
             Incoming::Response { id, result } => {
                 inbound.on_response(&id, &result).await;
-                match self.state.locked().pending.get_mut(&id).and_then(Option::take) {
-                    Some(tx) => drop(tx.send(result)),
+                let sender = self.state.locked().pending.get_mut(&id).and_then(Option::take);
+                match sender {
+                    Some(tx) => drop(tx.send(Ok(result))),
                     None => tracing::debug!(id, "a response nobody waits for"),
                 }
             }
@@ -323,15 +335,12 @@ impl Core {
     }
 
     fn exited(&self, exit: &Arc<Exit>) {
-        {
-            let mut state = self.state.locked();
-            state.exit = Some(exit.clone());
-            for tx in state.pending.drain().filter_map(|(_, tx)| tx) {
-                let _ = tx.send(Err(exit.error()));
-            }
-            state.tasks.drain().for_each(|(_, task)| task.abort());
-        }
+        let state = std::mem::replace(&mut *self.state.locked(), State { exit: Some(exit.clone()), ..State::default() });
         self.out.locked().take();
+        for tx in state.pending.into_values().flatten() {
+            let _ = tx.send(Err(exit.clone()));
+        }
+        state.tasks.into_values().for_each(|task| task.abort());
     }
 }
 

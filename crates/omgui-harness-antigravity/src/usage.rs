@@ -4,10 +4,9 @@ use omgui_harness_runtime::SessionConfig;
 use omgui_harness_api::UsageParent;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use omgui_util_api::LockExt;
+use std::sync::{Mutex, OnceLock, mpsc::{self, RecvTimeoutError, Sender}};
 use std::time::{Duration, Instant, SystemTime};
+use omgui_util_api::LockExt;
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 const RETRY_DELAYS: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(8), Duration::from_secs(49)];
@@ -29,7 +28,7 @@ pub(crate) struct Tokens {
 }
 
 impl Tokens {
-    fn empty(self) -> bool {
+    pub(super) fn empty(self) -> bool {
         self.input == 0 && self.output == 0 && self.cache_read == 0
     }
 }
@@ -42,8 +41,7 @@ pub(crate) struct Recorder {
     agent_dir: Option<PathBuf>,
     parent: Option<UsageParent>,
     version: Option<String>,
-    worker: Option<Worker>,
-    worker_failed: bool,
+    worker: OnceLock<Option<Sender<Job>>>,
     delays: [Duration; 3],
     warned: HashSet<String>,
 }
@@ -53,8 +51,9 @@ impl Recorder {
         let (app_data, cursor, parent) = match config.delegated_access {
             Some(_) => {
                 let private = config.private_dir.as_ref()?;
-                let recorder = Self::at(private.join("gemini").join(super::SETTINGS_FOLDER).join("conversations"), private.join(CURSOR_FILE), usage::agent_dir(), config.usage_parent.clone());
-                return Some(recorder.with_pending(private.join(PENDING_FILE)));
+                let conversations = private.join("gemini").join(super::SETTINGS_FOLDER).join("conversations");
+                return Some(Self::at(conversations, private.join(CURSOR_FILE), usage::agent_dir(), config.usage_parent.clone())
+                    .with_pending(private.join(PENDING_FILE)));
             }
             None => (
                 omgui_exec::paths::home()?.join(".gemini").join("antigravity-cli"),
@@ -66,12 +65,14 @@ impl Recorder {
     }
 
     pub(crate) fn at(conversations: PathBuf, cursor: PathBuf, agent_dir: Option<PathBuf>, parent: Option<UsageParent>) -> Self {
-        let seen = Pending::default();
-        Self { conversations, cursor, pending: None, seen, agent_dir, parent, version: None, worker: None, worker_failed: false, delays: RETRY_DELAYS, warned: HashSet::new() }
+        Self {
+            conversations, cursor, pending: None, seen: Pending::default(), agent_dir, parent, version: None,
+            worker: OnceLock::new(), delays: RETRY_DELAYS, warned: HashSet::new(),
+        }
     }
 
     pub(crate) fn with_pending(mut self, path: PathBuf) -> Self {
-        self.seen = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        self.seen = omgui_fs::read_json(&path).ok().flatten().unwrap_or_default();
         self.pending = Some(path);
         self
     }
@@ -99,40 +100,26 @@ impl Recorder {
         self.remember(None);
     }
 
-    fn verified(&self) -> bool {
-        self.version.as_deref().is_some_and(super::usage_verified)
-    }
-
-    fn worker(&mut self) -> Option<&Worker> {
-        if self.worker.is_none() && !self.worker_failed {
-            match Worker::start(self.cursor.clone(), self.delays) {
-                Some(worker) => self.worker = Some(worker),
-                None => {
-                    self.worker_failed = true;
-                    tracing::warn!("Antigravity usage: couldn't start the usage worker, so its usage isn't reported");
-                }
-            }
-        }
-        self.worker.as_ref()
-    }
+    fn verified(&self) -> bool { self.version.as_deref().is_some_and(super::usage_verified) }
 
     pub(crate) fn turn_end(&mut self, conversation: Option<&str>, model: Option<&str>) {
         let Some(conversation) = conversation.filter(|id| valid_conversation(id)) else { return };
         self.remember(model);
         if !self.verified() {
-            self.warn(conversation, "the running agy version's token counters aren't verified, so its usage isn't reported");
+            if self.warned.insert(conversation.to_owned()) {
+                tracing::warn!(conversation, "Antigravity usage: the running agy version's token counters aren't verified, so its usage isn't reported");
+            }
             return;
         }
-        let Some(agent_dir) = self.agent_dir.clone() else { return };
-        if !agent_dir.join("tokenmunchers").is_dir() {
-            return;
-        }
+        let Some(agent_dir) = self.agent_dir.as_ref().filter(|dir| dir.join("tokenmunchers").is_dir()) else { return };
         let db = self.conversations.join(format!("{conversation}.db"));
-        let parent = self.parent.clone();
         let model = model.unwrap_or("antigravity").to_owned();
-        let job = Job::Turn(Turn { conversation: conversation.to_owned(), db, agent_dir, model, ts: omgui_util_api::time::now_ms(), parent, earliest: None });
-        if self.worker().is_some_and(|worker| worker.tx.send(job).is_err()) {
-            self.worker = None;
+        let job = Job::Turn(Turn { conversation: conversation.to_owned(), db, model, ts: omgui_util_api::time::now_ms() });
+        let worker = self.worker.get_or_init(|| {
+            start_worker(State::new(self.cursor.clone(), agent_dir.clone(), self.parent.clone(), None), self.delays)
+        });
+        if worker.as_ref().is_some_and(|tx| tx.send(job).is_err()) {
+            self.worker.take();
         }
     }
 
@@ -144,27 +131,17 @@ impl Recorder {
 
     #[cfg(test)]
     pub(crate) fn flush(&self) {
-        let Some(worker) = self.worker.as_ref() else { return };
+        let Some(Some(tx)) = self.worker.get() else { return };
         let (done, waited) = mpsc::channel();
-        if worker.tx.send(Job::Flush(done)).is_ok() {
+        if tx.send(Job::Flush(done)).is_ok() {
             let _ = waited.recv();
         }
     }
-
-    fn warn(&mut self, conversation: &str, reason: &str) {
-        if self.warned.insert(conversation.to_owned()) {
-            tracing::warn!(conversation, "Antigravity usage: {reason}");
-        }
-    }
-}
-
-struct Worker {
-    tx: Sender<Job>,
 }
 
 impl Drop for Recorder {
     fn drop(&mut self) {
-        if self.worker.is_none() && self.verified()
+        if self.worker.get().is_none_or(Option::is_none) && self.verified()
             && let Some(dir) = self.pending.as_deref().and_then(Path::parent)
             && let Some(agent_dir) = self.agent_dir.as_ref().filter(|path| path.join("tokenmunchers").is_dir())
         {
@@ -185,11 +162,8 @@ enum Job {
 struct Turn {
     conversation: String,
     db: PathBuf,
-    agent_dir: PathBuf,
     model: String,
     ts: i64,
-    parent: Option<UsageParent>,
-    earliest: Option<i64>,
 }
 
 struct Retry {
@@ -199,50 +173,43 @@ struct Retry {
     cursor: i64,
 }
 
-impl Worker {
-    fn start(cursor: PathBuf, delays: [Duration; 3]) -> Option<Self> {
-        let (tx, jobs) = mpsc::channel();
-        let spawned = std::thread::Builder::new().name("omgui-antigravity-usage".into()).spawn(move || {
-            let mut state = State::new(cursor);
-            let mut retries: HashMap<String, Retry> = HashMap::new();
-            let mut latest = HashMap::new();
-            loop {
-                let next = retries.values().map(|retry| retry.due).min();
-                let job = match next {
-                    Some(due) => jobs.recv_timeout(due.saturating_duration_since(Instant::now())),
-                    None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                };
-                match job {
-                    Ok(Job::Turn(turn)) => {
-                        retries.remove(&turn.conversation);
-                        latest.insert(turn.conversation.clone(), turn.clone());
-                        let outcome = state.report(&turn);
-                        schedule(&mut retries, turn, outcome, 0, -1, &delays);
-                    }
-                    #[cfg(test)]
-                    Ok(Job::Flush(done)) => {
-                        let _ = done.send(());
-                    }
-                    Err(RecvTimeoutError::Timeout) => {
-                        let now = Instant::now();
-                        let due: Vec<String> = retries.iter().filter(|(_, retry)| retry.due <= now).map(|(id, _)| id.clone()).collect();
-                        for id in due {
-                            let Some(retry) = retries.remove(&id) else { continue };
-                            let outcome = state.report(&retry.turn);
-                            schedule(&mut retries, retry.turn, outcome, retry.attempt + 1, retry.cursor, &delays);
-                        }
-                    }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        for turn in latest.values() {
-                            state.report(turn);
-                        }
-                        break;
+fn start_worker(mut state: State, delays: [Duration; 3]) -> Option<Sender<Job>> {
+    let (tx, jobs) = mpsc::channel();
+    std::thread::Builder::new().name("omgui-antigravity-usage".into()).spawn(move || {
+        let mut retries: HashMap<String, Retry> = HashMap::new();
+        let mut latest = HashMap::new();
+        loop {
+            let job = match retries.values().map(|retry| retry.due).min() {
+                Some(due) => jobs.recv_timeout(due.saturating_duration_since(Instant::now())),
+                None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match job {
+                Ok(Job::Turn(turn)) => {
+                    retries.remove(&turn.conversation);
+                    latest.insert(turn.conversation.clone(), turn.clone());
+                    let outcome = state.report(&turn);
+                    schedule(&mut retries, turn, outcome, 0, -1, &delays);
+                }
+                #[cfg(test)]
+                Ok(Job::Flush(done)) => {
+                    let _ = done.send(());
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    let now = Instant::now();
+                    let due: Vec<_> = retries.extract_if(|_, retry| retry.due <= now).collect();
+                    for (_, retry) in due {
+                        let outcome = state.report(&retry.turn);
+                        schedule(&mut retries, retry.turn, outcome, retry.attempt + 1, retry.cursor, &delays);
                     }
                 }
+                Err(RecvTimeoutError::Disconnected) => {
+                    for turn in latest.values() { state.report(turn); }
+                    break;
+                }
             }
-        });
-        spawned.ok().map(|_| Self { tx })
-    }
+        }
+    }).inspect_err(|_| tracing::warn!("Antigravity usage: couldn't start the usage worker, so its usage isn't reported")).ok()?;
+    Some(tx)
 }
 
 fn schedule(retries: &mut HashMap<String, Retry>, turn: Turn, outcome: Outcome, attempt: usize, previous: i64, delays: &[Duration; 3]) {
@@ -258,21 +225,17 @@ fn schedule(retries: &mut HashMap<String, Retry>, turn: Turn, outcome: Outcome, 
     retries.insert(turn.conversation.clone(), Retry { turn, attempt, due: Instant::now() + delay, cursor });
 }
 
-#[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Done,
     Waiting(i64),
 }
 
 #[derive(Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct Pending {
-    #[serde(default)]
     version: Option<String>,
-    #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
     session_id: Option<String>,
-    #[serde(default)]
     session_file: Option<PathBuf>,
 }
 
@@ -289,8 +252,7 @@ fn sweep_delegated_into(root: &Path, agent_dir: &Path) {
     if !agent_dir.join("tokenmunchers").is_dir() {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(root) else { return };
-    for entry in entries.flatten() {
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             sweep_directory(&entry.path(), agent_dir);
         }
@@ -298,134 +260,107 @@ fn sweep_delegated_into(root: &Path, agent_dir: &Path) {
 }
 
 fn sweep_directory(dir: &Path, agent_dir: &Path) {
-    let marker = std::fs::read(dir.join(PENDING_FILE));
-    let (pending, legacy) = match marker {
-        Ok(bytes) => {
-            let Ok(pending) = serde_json::from_slice::<Pending>(&bytes) else { return };
-            if !pending.version.as_deref().is_some_and(super::usage_verified) {
-                return;
-            }
-            (pending, false)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Pending::default(), true),
-        Err(_) => return,
-    };
+    let Ok(pending) = omgui_fs::read_json::<Pending>(&dir.join(PENDING_FILE)) else { return };
+    let legacy = pending.is_none();
+    let pending = pending.unwrap_or_default();
+    if !legacy && !pending.version.as_deref().is_some_and(super::usage_verified) {
+        return;
+    }
     let conversations = dir.join("gemini").join(super::SETTINGS_FOLDER).join("conversations");
     let Ok(databases) = std::fs::read_dir(conversations) else { return };
     let parent = pending.session_id.map(|session_id| UsageParent { session_id, session_file: pending.session_file });
-    let mut state = State::new(dir.join(CURSOR_FILE));
+    let earliest = omgui_util_api::time::now_ms() - SWEEP_MAX_AGE.as_millis() as i64;
+    let mut state = State::new(dir.join(CURSOR_FILE), agent_dir.to_owned(), parent, Some(earliest));
     if legacy {
         state.load();
     }
-    let earliest = omgui_util_api::time::now_ms() - SWEEP_MAX_AGE.as_millis() as i64;
+    let model = pending.model.unwrap_or_else(|| "antigravity".to_owned());
     for database in databases.flatten() {
         let db = database.path();
         let Some(conversation) = db.file_stem().and_then(|name| name.to_str()).filter(|id| valid_conversation(id)) else { continue };
-        if db.extension().is_none_or(|ext| ext != "db") || !database.file_type().is_ok_and(|kind| kind.is_file()) ||
-            (legacy && !state.next.contains_key(conversation)) {
+        if db.extension().is_none_or(|ext| ext != "db") || !database.file_type().is_ok_and(|kind| kind.is_file())
+            || (legacy && !state.next.contains_key(conversation)) {
             continue;
         }
-        let modified = database.metadata().and_then(|meta| meta.modified()).ok()
+        let ts = database.metadata().and_then(|meta| meta.modified()).ok()
             .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
-            .and_then(|time| i64::try_from(time.as_millis()).ok());
-        let ts = modified.unwrap_or(0);
-        if ts < earliest {
-            continue;
+            .and_then(|time| i64::try_from(time.as_millis()).ok())
+            .unwrap_or(0);
+        if ts >= earliest {
+            state.report(&Turn { conversation: conversation.to_owned(), db, model: model.clone(), ts });
         }
-        let model = pending.model.clone().unwrap_or_else(|| "antigravity".to_owned());
-        let turn = Turn { conversation: conversation.to_owned(), db, agent_dir: agent_dir.to_owned(), model, ts, parent: parent.clone(), earliest: Some(earliest) };
-        state.report(&turn);
     }
 }
 
 struct State {
     cursor_path: PathBuf,
+    agent_dir: PathBuf,
+    parent: Option<UsageParent>,
+    earliest: Option<i64>,
     next: HashMap<String, i64>,
     warned: HashSet<String>,
 }
 
 impl State {
-    fn new(cursor_path: PathBuf) -> Self {
-        Self { cursor_path, next: HashMap::new(), warned: HashSet::new() }
+    fn new(cursor_path: PathBuf, agent_dir: PathBuf, parent: Option<UsageParent>, earliest: Option<i64>) -> Self {
+        Self { cursor_path, agent_dir, parent, earliest, next: HashMap::new(), warned: HashSet::new() }
+    }
+
+    fn load(&mut self) {
+        let Ok(Some(saved)) = omgui_fs::read_json::<HashMap<String, i64>>(&self.cursor_path) else { return };
+        for (id, idx) in saved {
+            self.next.entry(id).and_modify(|old| *old = (*old).max(idx)).or_insert(idx);
+        }
     }
 
     fn report(&mut self, turn: &Turn) -> Outcome {
         let _report = REPORT_LOCK.locked();
         self.load();
-        let after = self.next.get(&turn.conversation).copied().unwrap_or(-1);
+        let conversation = turn.conversation.as_str();
+        let after = self.next.get(conversation).copied().unwrap_or(-1);
         if !turn.db.is_file() {
             return Outcome::Waiting(after);
         }
-        let steps = match steps(&turn.db, after) {
-            Ok(steps) => steps,
-            Err(()) => {
-                self.warn(&turn.conversation, "its conversation database isn't in the expected agy format, so its usage isn't reported");
-                return Outcome::Done;
-            }
+        let bad_format = "its conversation database isn't in the expected agy format, so its usage isn't reported";
+        let Ok(steps) = steps(&turn.db, after) else {
+            self.warn(conversation, bad_format);
+            return Outcome::Done;
         };
         let mut cursor = after;
+        let mut outcome = Outcome::Done;
         for step in steps {
             if step.status != TERMINAL_STATUS {
-                self.persist(&turn.conversation, after, cursor);
-                return Outcome::Waiting(cursor);
+                outcome = Outcome::Waiting(cursor);
+                break;
             }
-            match step.usage {
-                None | Some(Ok(None)) => cursor = step.idx,
-                Some(Ok(Some(tokens))) if tokens.empty() => cursor = step.idx,
-                Some(Ok(Some(tokens))) => {
-                    let ts = step.completed.unwrap_or(turn.ts);
-                    if turn.earliest.is_some_and(|earliest| ts < earliest) {
-                        cursor = step.idx;
-                        continue;
-                    }
-                    let call = Call {
-                        source: "agy",
-                        id: format!("{}:{}", turn.conversation, step.idx),
-                        provider: "google-antigravity",
-                        model: turn.model.clone(),
-                        ts,
-                        input: tokens.input,
-                        output: tokens.output,
-                        cache_read: tokens.cache_read,
-                        session_id: turn.parent.as_ref().map(|parent| parent.session_id.clone()),
-                        session_file: turn.parent.as_ref().and_then(|parent| parent.session_file.clone()),
-                    };
-                    if usage::append(&turn.agent_dir, &call).is_err() {
-                        self.warn(&turn.conversation, "its usage couldn't be written to TokenMunchers' external usage file");
-                        self.persist(&turn.conversation, after, cursor);
-                        return Outcome::Done;
-                    }
-                    cursor = step.idx;
-                }
-                Some(Err(())) => {
-                    self.warn(&turn.conversation, "its conversation database isn't in the expected agy format, so its usage isn't reported");
-                    self.persist(&turn.conversation, after, cursor);
-                    return Outcome::Done;
+            let Ok(counters) = step.usage else {
+                self.warn(conversation, bad_format);
+                break;
+            };
+            let ts = step.completed.unwrap_or(turn.ts);
+            if let Some(tokens) = counters.filter(|tokens| !tokens.empty())
+                && self.earliest.is_none_or(|earliest| ts >= earliest) {
+                let call = Call {
+                    id: format!("{conversation}:{}", step.idx),
+                    model: &turn.model,
+                    ts,
+                    tokens,
+                    parent: self.parent.as_ref(),
+                };
+                if usage::append(&self.agent_dir, &call).is_err() {
+                    self.warn(conversation, "its usage couldn't be written to TokenMunchers' external usage file");
+                    break;
                 }
             }
+            cursor = step.idx;
         }
-        self.persist(&turn.conversation, after, cursor);
-        Outcome::Done
-    }
-
-    fn load(&mut self) {
-        let Ok(bytes) = std::fs::read(&self.cursor_path) else { return };
-        if let Ok(cursor) = serde_json::from_slice::<HashMap<String, i64>>(&bytes) {
-            for (id, idx) in cursor {
-                self.next.entry(id).and_modify(|old| *old = (*old).max(idx)).or_insert(idx);
+        if cursor > after {
+            self.next.insert(conversation.to_owned(), cursor);
+            if serde_json::to_vec(&self.next).is_ok_and(|bytes| omgui_fs::write_atomic(&self.cursor_path, &bytes, None).is_err()) {
+                self.warn(conversation, "its usage cursor couldn't be saved, so calls may be reported again");
             }
         }
-    }
-
-    fn persist(&mut self, conversation: &str, after: i64, cursor: i64) {
-        if cursor <= after {
-            return;
-        }
-        self.next.insert(conversation.to_owned(), cursor);
-        let Ok(bytes) = serde_json::to_vec(&self.next) else { return };
-        if omgui_fs::write_atomic(&self.cursor_path, &bytes, None).is_err() {
-            self.warn(conversation, "its usage cursor couldn't be saved, so calls may be reported again");
-        }
+        outcome
     }
 
     fn warn(&mut self, conversation: &str, reason: &str) {
@@ -438,88 +373,65 @@ impl State {
 struct Step {
     idx: i64,
     status: i64,
-    usage: Option<Result<Option<Tokens>, ()>>,
+    usage: Result<Option<Tokens>, ()>,
     completed: Option<i64>,
 }
 
-fn steps(path: &Path, after: i64) -> Result<Vec<Step>, ()> {
-    let connection = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| ())?;
-    connection.busy_timeout(BUSY_TIMEOUT).map_err(|_| ())?;
-    let mut statement = connection.prepare("SELECT idx, status, metadata FROM steps WHERE idx > ?1 ORDER BY idx").map_err(|_| ())?;
-    let rows = statement
-        .query_map([after], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<Vec<u8>>>(2)?)))
-        .map_err(|_| ())?;
-    let mut found = Vec::new();
-    for row in rows {
-        let (idx, status, metadata) = row.map_err(|_| ())?;
-        found.push(Step { idx, status, usage: metadata.as_deref().map(parse_usage), completed: metadata.as_deref().and_then(completed_ms) });
-    }
-    Ok(found)
+fn steps(path: &Path, after: i64) -> rusqlite::Result<Vec<Step>> {
+    let connection = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
+    let mut statement = connection.prepare("SELECT idx, status, metadata FROM steps WHERE idx > ?1 ORDER BY idx")?;
+    statement.query_map([after], |row| {
+        let metadata: Option<&[u8]> = row.get_ref(2)?.as_blob_or_null()?;
+        Ok(Step { idx: row.get(0)?, status: row.get(1)?, usage: metadata.map_or(Ok(None), parse_usage), completed: metadata.and_then(completed_ms) })
+    })?.collect()
 }
 
-fn parse_usage(metadata: &[u8]) -> Result<Option<Tokens>, ()> {
+fn parse_usage(mut metadata: &[u8]) -> Result<Option<Tokens>, ()> {
     let mut usage = None;
-    let mut fields = Fields::new(metadata);
-    while let Some((number, value)) = fields.next() {
-        if number != 9 {
-            continue;
+    while !metadata.is_empty() {
+        match field(&mut metadata)? {
+            (9, Value::Bytes(message)) => usage = Some(tokens(message)?),
+            (9, _) => return Err(()),
+            _ => {}
         }
-        let Value::Bytes(message) = value else { return Err(()) };
-        usage = Some(tokens(message)?);
-    }
-    if fields.bad {
-        return Err(());
     }
     Ok(usage)
 }
 
-fn completed_ms(metadata: &[u8]) -> Option<i64> {
-    let mut fields = Fields::new(metadata);
+fn completed_ms(mut metadata: &[u8]) -> Option<i64> {
     let mut completed = None;
-    while let Some((number, value)) = fields.next() {
-        if let (8, Value::Bytes(message)) = (number, value) {
-            completed = timestamp_ms(message);
-        }
+    while !metadata.is_empty() {
+        if let (8, Value::Bytes(message)) = field(&mut metadata).ok()? { completed = timestamp_ms(message); }
     }
-    completed.filter(|_| !fields.bad)
+    completed
 }
 
-fn timestamp_ms(message: &[u8]) -> Option<i64> {
-    let mut fields = Fields::new(message);
-    let (mut seconds, mut nanos) = (None, 0u64);
-    while let Some((number, value)) = fields.next() {
-        match (number, value) {
+fn timestamp_ms(mut message: &[u8]) -> Option<i64> {
+    let (mut seconds, mut nanos) = (None, 0);
+    while !message.is_empty() {
+        match field(&mut message).ok()? {
             (1, Value::Varint(value)) => seconds = Some(value),
             (2, Value::Varint(value)) => nanos = value,
             _ => {}
         }
     }
-    let seconds = i64::try_from(seconds.filter(|_| !fields.bad && nanos < 1_000_000_000)?).ok()?;
+    let seconds = i64::try_from(seconds.filter(|_| nanos < 1_000_000_000)?).ok()?;
     seconds.checked_mul(1000)?.checked_add(i64::try_from(nanos / 1_000_000).ok()?)
 }
 
-fn tokens(message: &[u8]) -> Result<Tokens, ()> {
+fn tokens(mut message: &[u8]) -> Result<Tokens, ()> {
     let mut tokens = Tokens::default();
-    let mut fields = Fields::new(message);
-    while let Some((number, value)) = fields.next() {
-        let known = matches!(number, 2 | 3 | 5 | 9);
-        let Value::Varint(value) = value else {
-            if known {
-                return Err(());
-            }
-            continue;
-        };
-        match number {
-            2 => tokens.input = value,
-            3 => tokens.output = value,
-            5 => tokens.cache_read = value,
+    while !message.is_empty() {
+        match field(&mut message)? {
+            (2, Value::Varint(value)) => tokens.input = value,
+            (3, Value::Varint(value)) => tokens.output = value,
+            (5, Value::Varint(value)) => tokens.cache_read = value,
             #[cfg(test)]
-            9 => tokens.thinking = value,
+            (9, Value::Varint(value)) => tokens.thinking = value,
+            (2 | 3 | 5 | 9, Value::Bytes(_)) => return Err(()),
             _ => {}
         }
-    }
-    if fields.bad {
-        return Err(());
     }
     Ok(tokens)
 }
@@ -527,31 +439,6 @@ fn tokens(message: &[u8]) -> Result<Tokens, ()> {
 enum Value<'a> {
     Varint(u64),
     Bytes(&'a [u8]),
-}
-
-struct Fields<'a> {
-    rest: &'a [u8],
-    bad: bool,
-}
-
-impl<'a> Fields<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { rest: bytes, bad: false }
-    }
-
-    fn next(&mut self) -> Option<(u64, Value<'a>)> {
-        if self.rest.is_empty() {
-            return None;
-        }
-        match field(&mut self.rest) {
-            Ok(field) => Some(field),
-            Err(()) => {
-                self.bad = true;
-                self.rest = &[];
-                None
-            }
-        }
-    }
 }
 
 fn field<'a>(bytes: &mut &'a [u8]) -> Result<(u64, Value<'a>), ()> {
@@ -564,60 +451,40 @@ fn field<'a>(bytes: &mut &'a [u8]) -> Result<(u64, Value<'a>), ()> {
         0 => Ok((number, Value::Varint(varint(bytes)?))),
         2 => {
             let length = usize::try_from(varint(bytes)?).map_err(|_| ())?;
-            if length > bytes.len() {
-                return Err(());
-            }
-            let (value, rest) = bytes.split_at(length);
-            *bytes = rest;
-            Ok((number, Value::Bytes(value)))
+            Ok((number, Value::Bytes(bytes.split_off(..length).ok_or(())?)))
         }
         _ => Err(()),
     }
 }
 
 fn varint(bytes: &mut &[u8]) -> Result<u64, ()> {
-    let mut value = 0u64;
-    for shift in (0..64).step_by(7) {
-        let (&byte, rest) = bytes.split_first().ok_or(())?;
-        *bytes = rest;
-        if shift == 63 && byte > 1 {
-            return Err(());
-        }
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Ok(value);
-        }
-    }
-    Err(())
+    let input = *bytes;
+    prost::encoding::decode_varint(bytes).map_err(|_| *bytes = &input[input.len().min(10)..])
 }
 
 const LIVE_USAGE_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn parse_live(json: &str) -> Option<Vec<QuotaLimit>> {
     let root = serde_json::from_str::<serde_json::Value>(json).ok()?;
-    if root.get("status").is_some_and(|status| status.as_str() != Some("SUCCESS")) {
-        return None;
-    }
-    let command = root.get("command")?.as_object()?;
-    if command.get("name").is_some_and(|name| name.as_str() != Some("usage")) {
+    let command = root.get("command")?;
+    if root.get("status").is_some_and(|status| status != "SUCCESS") || command.get("name").is_some_and(|name| name != "usage") {
         return None;
     }
     let groups = command.get("data")?.get("groups")?.as_array()?;
     let mut limits = Vec::new();
     for group in groups {
-        let group = group.as_object()?;
         let buckets = group.get("buckets")?.as_array()?;
         let group_name = group.get("name").and_then(serde_json::Value::as_str).and_then(clean_label);
         for bucket in buckets {
-            let bucket = bucket.as_object()?;
-            let Some(window) = map_window(bucket.get("window")?.as_str()?) else { continue };
+            let window = match bucket.get("window")?.as_str()?.trim() {
+                "5h" => "5h",
+                "weekly" => "7d",
+                _ => continue,
+            };
             let remaining = bucket.get("remaining_fraction")?.as_f64().filter(|v| v.is_finite())?;
             let fraction = (1.0 - remaining).clamp(0.0, 1.0) as f32;
             let resets_at = bucket.get("reset_time").and_then(serde_json::Value::as_str).and_then(|s| omgui_time::parse_iso_ms(s.trim()));
-            let label = match group_name {
-                Some(name) => format!("{name} · {window}"),
-                None => window.to_owned(),
-            };
+            let label = group_name.map_or_else(|| window.to_owned(), |name| format!("{name} · {window}"));
             limits.push(QuotaLimit { label, window, fraction, resets_at });
         }
     }
@@ -627,14 +494,6 @@ fn parse_live(json: &str) -> Option<Vec<QuotaLimit>> {
 fn clean_label(text: &str) -> Option<&str> {
     let trimmed = text.trim();
     (!trimmed.is_empty() && !trimmed.contains('@') && !trimmed.chars().any(char::is_control)).then_some(trimmed)
-}
-
-fn map_window(raw: &str) -> Option<&'static str> {
-    match raw.trim() {
-        "5h" => Some("5h"),
-        "weekly" => Some("7d"),
-        _ => None,
-    }
 }
 
 pub async fn fetch_live(program: &Path) -> Result<Vec<QuotaLimit>, LiveUsageError> {
@@ -660,4 +519,4 @@ async fn fetch_live_with_timeout(program: &Path, timeout: Duration) -> Result<Ve
 
 #[cfg(test)]
 #[path = "usage_tests.rs"]
-mod tests;
+pub(super) mod tests;

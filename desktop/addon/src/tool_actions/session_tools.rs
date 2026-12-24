@@ -11,8 +11,7 @@ use omgui_settings_api::ProjectTools;
 use omgui_util_api::error::{Errc, Result};
 
 use crate::runtime::Lease;
-use omgui_napi::blocking;
-use crate::tool_actions::Tools;
+use omgui_napi::{Operation, blocking};
 use crate::tool_actions::tools::SessionToolsLaunch;
 
 async fn await_ready(manager: &omgui_mcp::Manager) {
@@ -23,11 +22,6 @@ async fn await_ready(manager: &omgui_mcp::Manager) {
             })).await;
         });
     futures::future::join_all(waits).await;
-}
-
-fn filter(settings: &ProjectTools) -> Arc<omgui_mcp::Filter> {
-    let settings = settings.clone();
-    Arc::new(move |server: &str, tool: &str| settings.mcp_tool_enabled(server, tool))
 }
 
 fn retain_allowed(tools: &mut Vec<ToolSpec>, disabled: &[String]) {
@@ -44,11 +38,11 @@ struct ToolScope {
 
 impl ToolScope {
     async fn check(self: Arc<Self>, ctx: &CallCtx) -> Result<()> {
-        if ctx.session_id != self.session {
-            return Err(omgui_util_api::error::err(Errc::PermissionDenied, "These tools belong to a different session."));
-        }
+        Errc::PermissionDenied.reject_if(ctx.session_id != self.session,
+            "These tools belong to a different session.")?;
         tokio::task::spawn_blocking(move || {
-            let (current, _) = self.app.tool_settings(self.project.as_deref().unwrap_or_default())?;
+            let config = self.app.config().load_shared()?;
+            let current = config.projects.get(self.project.as_deref().unwrap_or_default());
             let binding = self.app.binding(&self.session);
             let session_matches = self.app.library().live(&self.session).is_some_and(|live| live.writer.with_dom(|dom| {
                 dom.root().is_some_and(|root| {
@@ -57,13 +51,11 @@ impl ToolScope {
                         && root.attr(attr::DELEGATED_ACCESS).is_none()
                 })
             }));
-            if !session_matches || current != self.policy || !binding.is_some_and(|binding| {
-                binding.harness() == self.harness && binding.state() != SessionState::Closed
-            }) {
-                return Err(omgui_util_api::error::err(Errc::PermissionDenied,
-                    "Workspace tools no longer match the session or project settings. Reconnect this session to refresh them."));
-            }
-            Ok(())
+            let stale = !session_matches || current.unwrap_or(&ProjectTools::default()) != &self.policy || binding.is_none_or(|binding| {
+                binding.harness() != self.harness || binding.state() == SessionState::Closed
+            });
+            Errc::PermissionDenied.reject_if(stale,
+                "Workspace tools no longer match the session or project settings. Reconnect this session to refresh them.")
         }).await.map_err(omgui_task::join_error)?
     }
 }
@@ -87,17 +79,9 @@ pub async fn contribute(lease: &Lease, app: &AppHandle, harness: &str, capabilit
     if config.delegated_access.is_some() || harness == "opencode" || app.binding(&config.session_id).is_some() { return None; }
     if !capabilities.mcp_servers && !capabilities.host_tools { return None; }
 
-    let project = config.project.clone().unwrap_or_default();
     let runtime = lease.tools();
-    let data_dir = lease.data_dir().to_path_buf();
-
-    let saved = blocking({
-        let data_dir = data_dir.clone();
-        move || ConfigStore::in_dir(&data_dir).load()
-            .map(|saved| (saved.project_tools(&project), saved.remote_hosts))
-            .map_err(|error| omgui_napi::operation_error("Read project tool settings", error))
-    }).await;
-    let (settings, hosts) = match saved {
+    let store = ConfigStore::in_dir(lease.data_dir());
+    let mut saved = match blocking(move || store.into_config().operation("Read project tool settings")).await {
         Ok(saved) => saved,
         Err(error) => {
             runtime.clear_hosts();
@@ -106,31 +90,14 @@ pub async fn contribute(lease: &Lease, app: &AppHandle, harness: &str, capabilit
         }
     };
 
-    let netd = lease.netd().clone();
-    let service = blocking({
-        let runtime = Arc::clone(&runtime);
-        let app = lease.hosts()?;
-        let data_dir = data_dir.clone();
-        let netd = netd.clone();
-        move || runtime.remote_service(&data_dir, &netd, &app).map_err(napi::Error::from_reason)
-    }).await;
-    let service = match service {
-        Ok(service) => Some(service),
-        Err(error) => {
-            eprintln!("Remote tools are unavailable: {}", error.reason);
-            None
-        }
-    };
+    let settings = saved.projects.remove(config.project.as_deref().unwrap_or_default()).unwrap_or_default();
+    let service = runtime.remote_service(lease, lease.application()?).await
+        .inspect_err(|error| eprintln!("Remote tools are unavailable: {}", error.reason)).ok();
     if service.is_some() {
-        let refresh = blocking({
-            let runtime = Arc::clone(&runtime);
-            let data_dir = data_dir.clone();
-            move || Ok::<_, napi::Error>(runtime.refresh_hosts(&data_dir, &hosts, false))
-        }).await;
-        match refresh {
-            Ok(refresh) => {
-                for warning in refresh.problems { eprintln!("A Remote host is unavailable: {warning}") }
-            }
+        let runtime = runtime.clone();
+        let data_dir = lease.data_dir().to_owned();
+        match blocking(move || Ok(runtime.refresh_hosts(&data_dir, &saved.remote_hosts, false))).await {
+            Ok(warnings) => for warning in warnings { eprintln!("A Remote host is unavailable: {warning}") },
             Err(error) => eprintln!("Could not refresh Remote hosts: {}", error.reason),
         }
     }
@@ -143,43 +110,37 @@ pub async fn contribute(lease: &Lease, app: &AppHandle, harness: &str, capabilit
         }
     }
 
-    let allowed = filter(&settings);
-    let mut tools = match runtime.mcp_manager(&data_dir).await {
+    let scope = Arc::new(ToolScope {
+        app: app.clone(), session: config.session_id.clone(), harness: harness.to_owned(), project: config.project.clone(), policy: settings,
+    });
+    let mut tools = match runtime.mcp_manager(lease.data_dir()).await {
         Ok(manager) => {
             await_ready(&manager).await;
-            omgui_mcp::host_tools(&manager, Arc::clone(&allowed))
+            let scope = scope.clone();
+            omgui_mcp::host_tools(&manager, Arc::new(move |server, tool| scope.policy.mcp_tool_enabled(server, tool)))
         }
         Err(error) => {
             eprintln!("MCP tools are unavailable: {error}");
             Vec::new()
         }
     };
-    if let Some(service) = &service {
-        tools.extend(omgui_remote::tools(Arc::clone(service)).into_iter()
-            .filter(|spec| allowed(omgui_remote::SERVER_NAME, &spec.name)));
+    if let Some(service) = service {
+        tools.extend(omgui_remote::tools(service).into_iter()
+            .filter(|spec| scope.policy.mcp_tool_enabled(omgui_remote::SERVER_NAME, &spec.name)));
     }
-    retain_allowed(&mut tools, &config.disabled_tools);
-    tools.retain(|spec| !settings.disabled_tools.contains(&spec.name));
-    scope_tools(&mut tools, Arc::new(ToolScope {
-        app: app.clone(), session: config.session_id.clone(), harness: harness.to_owned(), project: config.project.clone(), policy: settings,
-    }));
+    tools.retain(|spec| !scope.policy.disabled_tools.contains(&spec.name) && !config.disabled_tools.contains(&spec.name));
+    scope_tools(&mut tools, scope);
     if capabilities.host_tools {
-        config.host_tools.extend(tools);
         retain_allowed(&mut config.host_tools, &config.disabled_tools);
+        config.host_tools.extend(tools);
         return None;
     }
 
     if tools.is_empty() { return None; }
-    match runtime.session_tools_spec(app.subscribe(), &config.session_id, tools).await {
-        Ok((spec, pending)) => {
-            config.mcp_servers.push(spec);
-            Some(pending)
-        }
-        Err(error) => {
-            eprintln!("Session MCP tools are unavailable: {error}");
-            None
-        }
-    }
+    let (spec, pending) = runtime.session_tools_spec(app.subscribe(), &config.session_id, tools).await
+        .inspect_err(|error| eprintln!("Session MCP tools are unavailable: {error}")).ok()?;
+    config.mcp_servers.push(spec);
+    Some(pending)
 }
 
 #[cfg(test)]
@@ -188,8 +149,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
-    use omgui_tools_api::{CallCtx, ToolOutput};
-    use omgui_util_api::error::{Errc, Error};
+    use omgui_tools_api::ToolOutput;
 
     fn spec(name: &str) -> omgui_tools_api::ToolSpec {
         omgui_tools_api::ToolSpec {
@@ -198,9 +158,7 @@ mod tests {
             input_schema: serde_json::json!({}),
             read_only: false,
             destructive: false,
-            run: Arc::new(|_: CallCtx, _: serde_json::Value| Box::pin(async {
-                Err::<ToolOutput, Error>(omgui_util_api::error::err(Errc::Unsupported, "test tool"))
-            })),
+            run: Arc::new(|_, _| Box::pin(std::future::ready(omgui_util_api::error::fail(Errc::Unsupported, "test tool")))),
         }
     }
 
@@ -220,21 +178,10 @@ mod tests {
     #[tokio::test]
     async fn contributed_tools_cannot_run_until_the_session_is_bound() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
         use omgui_bus_api::NodeKey;
-        use omgui_session::library::Library;
-
-        struct OnlyLocal;
-        impl Authorize for OnlyLocal {
-            fn authorize(&self, _: &SessionId, _: &NodeKey, _: &omgui_core_api::Draft, _: &omgui_core_api::Dom) -> Result<()> {
-                Err(omgui_util_api::error::err(Errc::PermissionDenied, "local only"))
-            }
-        }
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path().join("sessions"), JournalOptions::default()).unwrap();
-        let library = Arc::new(Library::new(store, NodeKey([4; 32]), Arc::new(OnlyLocal)));
-        let app = crate::runtime::test_host::sessions(library, dir.path().to_owned(), "node".into());
+        let app = Arc::new(omgui_app::Application::open_local(dir.path().into(), NodeKey([4; 32]), "node".into()).unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
         let mut tool = spec("workspace_tool");
         let count = Arc::clone(&calls);

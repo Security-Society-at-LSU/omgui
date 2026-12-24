@@ -5,7 +5,7 @@ use omgui_fs::write_atomic;
 use serde::{Deserialize, de::{DeserializeOwned, IgnoredAny}};
 use std::collections::{HashMap, hash_map::DefaultHasher};
 use std::fs;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -52,21 +52,15 @@ impl RootState {
 
 impl RunStore {
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
-        let dir = crate::store_path(dir.into())?;
-        let mut open = OPEN.locked();
-        if let Some(inner) = open.get(&dir).and_then(Weak::upgrade) { return Ok(Self(inner)); }
-        open.retain(|_, inner| inner.strong_count() != 0);
-        let inner = Arc::new(Inner { dir: dir.clone(), roots: Mutex::default(), changes: watch::channel(0).0 });
-        open.insert(dir, Arc::downgrade(&inner));
-        Ok(Self(inner))
+        crate::open_store(&OPEN, dir.into(), |dir| Inner {
+            dir, roots: Mutex::default(), changes: watch::channel(0).0,
+        }).map(Self)
     }
 
     pub fn save(&self, root: &str, run: &Run) -> Result<bool> {
         let dir = self.run_dir(root, &run.id)?;
         let state = run.to_state();
-        let mut hasher = DefaultHasher::new();
-        state.hash(&mut hasher);
-        let hash = hasher.finish();
+        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(&state);
         let cache = self.root_state(root);
         let mut cache = cache.locked();
         if cache.runs.get(&run.id).and_then(|cached| cached.hash) == Some(hash) { return Ok(false); }
@@ -133,15 +127,6 @@ impl RunStore {
         Ok(Some(summary))
     }
 
-    pub fn read_state(&self, root: &str, run_id: &str) -> Result<Option<String>> {
-        optional_text(&self.run_dir(root, run_id)?.join("state.json"))
-    }
-
-    pub fn read_graph(&self, root: &str, run_id: &str, revision: u32) -> Result<String> {
-        let path = graph_path(&self.run_dir(root, run_id)?, revision);
-        fs::read_to_string(&path).with_context(|| path.display())
-    }
-
     pub fn layout(&self, root: &str, run_id: &str) -> Result<Option<String>> {
         optional_text(&self.run_dir(root, run_id)?.join("layout.json"))
     }
@@ -206,11 +191,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 fn optional_text(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| path.display()),
-    }
+    omgui_fs::optional(fs::read_to_string(path)).with_context(|| path.display())
 }
 
 fn graph_path(dir: &Path, revision: u32) -> PathBuf {

@@ -5,10 +5,10 @@ const MODELS: &str = "providers:\n  gw:\n    baseUrl: https://gw.example.com/v1\
 
 fn load() -> (tempfile::TempDir, OmpConfig, ModelsYml, ModelSettings) {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("config.yml"), CONFIG).unwrap();
-    std::fs::write(dir.path().join("models.yml"), MODELS).unwrap();
-    let config = OmpConfig::load(&dir.path().join("config.yml")).unwrap();
-    let models = ModelsYml::load(&dir.path().join("models.yml")).unwrap();
+    let config = omgui_fs::testing::fixture_file(dir.path().join("config.yml"), CONFIG);
+    let models = omgui_fs::testing::fixture_file(dir.path().join("models.yml"), MODELS);
+    let config = OmpConfig::load(&config).unwrap();
+    let models = ModelsYml::load(&models).unwrap();
     let s = read(&config, &models);
     (dir, config, models, s)
 }
@@ -21,6 +21,17 @@ fn read(config: &OmpConfig, models: &ModelsYml) -> ModelSettings {
 
 fn field(key: &str, value: FieldValue) -> OverrideField {
     OverrideField { key: key.into(), value }
+}
+
+#[test]
+fn global_model_edits_keep_scoped_aliases_in_canonical_order() {
+    let (_dir, path) = omgui_fs::testing::temporary_path("config.yml");
+    std::fs::write(&path, "enabledModels:\n  - pathPrefixes: [~/shared]\n    pathPrefix: ~/project\n    patterns: [b/*]\n    items: a/*\n").unwrap();
+    let mut config = OmpConfig::load(&path).unwrap();
+    apply_enabled_models(&mut config, &[ModelToggle { selector: "a/x".into(), enabled: true }]).unwrap();
+    let entry = &config.doc.get(&[ENABLED]).unwrap()[0];
+    assert_eq!(entry["paths"], crate::yaml::ystrs(["~/project", "~/shared"]));
+    assert_eq!(entry["models"], crate::yaml::ystrs(["a/*", "b/*"]));
 }
 
 #[test]
@@ -134,6 +145,6 @@ fn custom_model_auth_transitions_preserve_model_metadata_and_refuse_missing_keys
 #[test]
 fn globs_match_selectors_and_bare_ids() {
     for (pattern, matches) in [("anthropic/*", true), ("claude-?", true), ("claude-x", true), ("openai/*", false), ("anthropic/claude", false)] {
-        assert_eq!(pattern_matches(pattern, "anthropic", "claude-x"), matches, "{pattern}");
+        assert_eq!(pattern_matches(pattern, "anthropic/claude-x", "claude-x"), matches, "{pattern}");
     }
 }

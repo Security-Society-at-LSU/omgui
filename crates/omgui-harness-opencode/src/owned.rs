@@ -13,8 +13,6 @@ use reqwest::Method;
 use serde_json::{Map, Value as Json, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -26,35 +24,10 @@ pub(crate) const STARTUP_FILES: &[&str] = &["opencode.json", "opencode.jsonc", "
 pub const MIN_ISOLATION_VERSION: (u64, u64, u64) = (1, 19, 6);
 
 pub(super) struct OwnedServer {
-    pub(super) client: Client,
-    guard: Guard,
-    mcp: Mutex<Vec<String>>,
-}
-
-struct Guard {
-    child: Mutex<Option<RpcChild>>,
+    pub(super) mcp: Vec<String>,
+    child: Option<RpcChild>,
     root: PathBuf,
-    persistent: AtomicBool,
-    cleaned: AtomicBool,
-}
-
-struct ReapOnDrop(Option<RpcChild>);
-
-impl Drop for ReapOnDrop {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            child.stop();
-            reap(child);
-        }
-    }
-}
-
-fn reap(mut child: RpcChild) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-        });
-    }
+    persistent: bool,
 }
 
 fn remove_path(path: &Path) {
@@ -66,47 +39,36 @@ fn remove_path(path: &Path) {
     }
 }
 
-impl Guard {
-    fn clean(&self) {
-        if self.cleaned.swap(true, Ordering::SeqCst) {
-            return;
+impl OwnedServer {
+    pub(super) async fn shutdown(mut self, client: &Client) {
+        for name in &self.mcp {
+            let _ = tokio::time::timeout(Duration::from_secs(2), client.endpoint(Method::DELETE, &format!("/mcp/{name}"), None)).await;
         }
-        if self.persistent.load(Ordering::SeqCst) {
+        if let Some(child) = &mut self.child {
+            child.stop();
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            self.child = None;
+        }
+    }
+}
+
+impl Drop for OwnedServer {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            child.stop();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+                });
+            }
+        }
+        if self.persistent {
             for sub in TRANSIENT {
                 remove_path(&self.root.join(sub));
             }
         } else {
             remove_path(&self.root);
         }
-    }
-
-    fn teardown(&self) {
-        if let Some(mut child) = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-            child.stop();
-            reap(child);
-        }
-        self.clean();
-    }
-
-    async fn finish(&self) {
-        let mut guard = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().map(|mut child| {
-            child.stop();
-            ReapOnDrop(Some(child))
-        });
-        if let Some(guard) = &mut guard
-            && let Some(child) = guard.0.as_mut()
-        {
-            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-            guard.0 = None;
-        }
-        drop(guard);
-        self.clean();
-    }
-}
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        self.teardown();
     }
 }
 
@@ -116,44 +78,32 @@ fn sanitize(name: &str) -> String {
 
 fn permission_config(config: &SessionConfig) -> Json {
     let mut policy = Map::new();
-    let grant = config.delegated_access;
-    match grant {
-        Some(AccessLevel::ReadOnly) => {
-            policy.insert("*".into(), json!("deny"));
-            for key in ["read", "glob", "grep", "list", "todowrite"] {
-                policy.insert(key.into(), json!("allow"));
-            }
-            for key in ["edit", "write", "bash", "webfetch", "websearch", "external_directory", "task", "doom_loop", "mcp_*"] {
-                policy.insert(key.into(), json!("deny"));
-            }
+    let mut set = |rule: &str, keys: &[&str]| {
+        for &key in keys {
+            policy.insert(key.into(), json!(rule));
         }
-        Some(AccessLevel::Ask) | Some(AccessLevel::Edits) | None => {
-            let edits = grant == Some(AccessLevel::Edits);
-            policy.insert("*".into(), json!("deny"));
-            for key in ["read", "glob", "grep", "list", "todowrite"] {
-                policy.insert(key.into(), json!("allow"));
-            }
-            for key in ["edit", "write"] {
-                policy.insert(key.into(), json!(if edits { "allow" } else { "ask" }));
-            }
-            for key in ["bash", "webfetch", "websearch", "mcp_*"] {
-                policy.insert(key.into(), json!("ask"));
-            }
-            policy.insert("external_directory".into(), json!("deny"));
-            policy.insert("task".into(), json!("deny"));
-        }
+    };
+    let mcp = match config.delegated_access {
         Some(AccessLevel::Full) => {
-            policy.insert("*".into(), json!("allow"));
-            policy.insert("external_directory".into(), json!("ask"));
-            for key in ["edit", "write", "bash", "webfetch", "websearch", "mcp_*", "task"] {
-                policy.insert(key.into(), json!("allow"));
-            }
+            set("allow", &["*"]);
+            set("ask", &["external_directory"]);
+            set("allow", &["edit", "write", "bash", "webfetch", "websearch", "mcp_*", "task"]);
+            "allow"
         }
-    }
-    let mcp = match grant {
-        Some(AccessLevel::ReadOnly) => "deny",
-        Some(AccessLevel::Full) => "allow",
-        Some(AccessLevel::Ask) | Some(AccessLevel::Edits) | None => "ask",
+        Some(AccessLevel::ReadOnly) => {
+            set("deny", &["*"]);
+            set("allow", &["read", "glob", "grep", "list", "todowrite"]);
+            set("deny", &["edit", "write", "bash", "webfetch", "websearch", "external_directory", "task", "doom_loop", "mcp_*"]);
+            "deny"
+        }
+        Some(AccessLevel::Ask | AccessLevel::Edits) | None => {
+            set("deny", &["*"]);
+            set("allow", &["read", "glob", "grep", "list", "todowrite"]);
+            set(if config.delegated_access == Some(AccessLevel::Edits) { "allow" } else { "ask" }, &["edit", "write"]);
+            set("ask", &["bash", "webfetch", "websearch", "mcp_*"]);
+            set("deny", &["external_directory", "task"]);
+            "ask"
+        }
     };
     for server in &config.mcp_servers {
         policy.insert(format!("{}_*", sanitize(&server.name)), json!(mcp));
@@ -173,26 +123,17 @@ fn root_path(config: &SessionConfig) -> Result<PathBuf> {
     Ok(base.join("opencode"))
 }
 
-fn private_root(config: &SessionConfig) -> Result<PathBuf> {
-    let root = root_path(config)?;
-    let base = root.parent().expect("root path has a parent").to_path_buf();
+fn configure(cmd: &mut tokio::process::Command, config: &SessionConfig, root: &Path) -> Result<()> {
+    let base = root.parent().expect("root path has a parent");
     let mut builder = private_dir();
-    builder.recursive(true).create(&base)?;
-    verify_private_dir(&base, "Unsafe private directory")?;
-    builder.recursive(true).create(&root)?;
-    for sub in SUBDIRS {
-        builder.recursive(true).create(root.join(sub))?;
+    builder.recursive(true).create(base)?;
+    verify_private_dir(base, "Unsafe private directory")?;
+    builder.create(root)?;
+    let dirs = SUBDIRS.map(|sub| root.join(sub));
+    for dir in &dirs {
+        builder.create(dir)?;
     }
-    Ok(root)
-}
-
-fn valid_url(url: &str) -> bool {
-    url.strip_prefix("http://127.0.0.1:").is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
-}
-
-pub fn configure_isolated(cmd: &mut tokio::process::Command, config: &SessionConfig) -> Result<PathBuf> {
-    let root = private_root(config)?;
-    let (config_dir, data, state, cache, tmp) = (root.join("config"), root.join("data"), root.join("state"), root.join("cache"), root.join("tmp"));
+    let [config_dir, data, state, cache, tmp] = dirs;
     base_environment(cmd);
     cmd.env("OPENCODE_CONFIG_DIR", &config_dir)
         .env("XDG_CONFIG_HOME", &config_dir)
@@ -204,10 +145,20 @@ pub fn configure_isolated(cmd: &mut tokio::process::Command, config: &SessionCon
         .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
         .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
         .env("OPENCODE_CONFIG_CONTENT", permission_config(config).to_string());
+    Ok(())
+}
+
+pub fn configure_isolated(cmd: &mut tokio::process::Command, config: &SessionConfig) -> Result<PathBuf> {
+    let root = root_path(config)?;
+    configure(cmd, config, &root)?;
     Ok(root)
 }
 
-fn leaks(line: &[u8], secret: &str) -> bool {
+fn valid_url(url: &str) -> bool {
+    url.strip_prefix("http://127.0.0.1:").is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub(super) fn leaks(line: &[u8], secret: &str) -> bool {
     let text = String::from_utf8_lossy(line).to_ascii_lowercase();
     ["password", "authorization", "basic ", "bearer ", "opencode:"].iter().any(|needle| text.contains(needle))
         || (!secret.is_empty() && text.contains(&secret.to_ascii_lowercase()))
@@ -220,16 +171,17 @@ pub fn refuse_startup_files(cwd: &Path) -> Result<()> {
     ))
 }
 
-pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<OwnedServer> {
+pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<(Client, OwnedServer)> {
     refuse_startup_files(&config.cwd)?;
     let password = random_hex(32);
     let mut cmd = tokio::process::Command::new(resolve(executable));
     cmd.no_window();
     cmd.current_dir(&config.cwd);
     let root = root_path(config)?;
-    let existed = root.exists();
-    let guard = Guard { child: Mutex::new(None), root, persistent: AtomicBool::new(existed), cleaned: AtomicBool::new(false) };
-    configure_isolated(&mut cmd, config)?;
+    let mut server = OwnedServer {
+        persistent: root.exists(), root, child: None, mcp: Vec::new(),
+    };
+    configure(&mut cmd, config, &server.root)?;
     cmd.env("OPENCODE_SERVER_USERNAME", "opencode")
         .env("OPENCODE_SERVER_PASSWORD", &password)
         .args(["serve", "--port", "0", "--hostname", "127.0.0.1"])
@@ -240,8 +192,8 @@ pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<
     let Piped { child, stdin, mut stdout, stderr: _ } = spawn_piped_filtered(tracked, move |line| !leaks(line, &secret))
         .map_err(|_| err(Errc::Io, "could not start OpenCode"))?;
     drop(stdin);
-    *guard.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child);
-    let base = match tokio::time::timeout(START_TIMEOUT, async {
+    server.child = Some(child);
+    let base = tokio::time::timeout(START_TIMEOUT, async {
         let mut lines = BufReader::new(&mut stdout).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(url) = line.strip_prefix(LISTENING) {
@@ -249,59 +201,18 @@ pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<
             }
         }
         None
-    }).await {
-        Ok(Some(url)) if valid_url(&url) => url,
-        other => {
-            let reason = match other {
-                Ok(Some(_)) => "OpenCode printed an unexpected server address",
-                Ok(None) => "OpenCode exited before it was listening",
-                Err(_) => "OpenCode did not start listening in time",
-            };
-            return fail(Errc::Io, reason);
-        }
-    };
+    }).await.map_err(|_| err(Errc::Io, "OpenCode did not start listening in time"))?
+        .ok_or_else(|| err(Errc::Io, "OpenCode exited before it was listening"))?;
+    Errc::Io.reject_if(!valid_url(&base), "OpenCode printed an unexpected server address")?;
     let unauthenticated = reqwest::Client::new()
         .get(format!("{base}/global/health"))
         .timeout(Duration::from_secs(5))
         .send()
         .await
         .map(|response| response.status());
-    if !matches!(unauthenticated, Ok(reqwest::StatusCode::UNAUTHORIZED)) {
-        return fail(Errc::Protocol, "the owned OpenCode server did not require authentication");
-    }
-    guard.persistent.store(true, Ordering::SeqCst);
-    let client = Client::with_password(&base, &config.cwd.to_string_lossy(), &password);
-    Ok(OwnedServer { client, guard, mcp: Mutex::new(Vec::new()) })
-}
-
-impl OwnedServer {
-    pub(super) fn set_mcp(&self, names: Vec<String>) {
-        *self.mcp.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = names;
-    }
-
-    async fn revoke(&self) {
-        let names = self.mcp.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        for name in names {
-            let _ = tokio::time::timeout(Duration::from_secs(2), self.client.endpoint(Method::DELETE, &format!("/mcp/{name}"), None)).await;
-        }
-    }
-
-    pub(super) async fn shutdown(&self) {
-        struct Cancel<'a>(&'a Guard, bool);
-        impl Drop for Cancel<'_> {
-            fn drop(&mut self) {
-                if self.1 {
-                    self.0.teardown();
-                }
-            }
-        }
-        let mut cancel = Cancel(&self.guard, true);
-        self.revoke().await;
-        self.guard.finish().await;
-        cancel.1 = false;
-    }
-
-    pub(super) fn kill_now(&self) {
-        self.guard.teardown();
-    }
+    Errc::Protocol.reject_if(!matches!(unauthenticated, Ok(reqwest::StatusCode::UNAUTHORIZED)),
+        "the owned OpenCode server did not require authentication")?;
+    server.persistent = true;
+    let client = Client { password: Some(password), ..Client::new(&base, &config.cwd.to_string_lossy()) };
+    Ok((client, server))
 }

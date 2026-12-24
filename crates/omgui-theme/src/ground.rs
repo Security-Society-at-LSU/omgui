@@ -91,19 +91,18 @@ pub fn evaluate(input: &Input) -> Verdict {
         for color in input.gradient { composite(over(rgba(*color), base)); }
     }
     let text = luminance([input.text.r, input.text.g, input.text.b]);
-    let through = |tint: Option<[f32; 4]>| {
-        let f = |c: Rgb| tint.map_or(c, |t| over(t, c));
+    let through = |tint: Option<Color>| {
+        let f = |c: Rgb| tint.map_or(c, |t| over(rgba(t), c));
         let (a, b) = (luminance(f(lo)), luminance(f(hi)));
         worst(text, a.min(b), a.max(b))
     };
-    let before = through(input.tint.map(rgba));
+    let before = through(input.tint);
     if input.min <= 0.0 || before >= input.min { return Verdict::Fine(before) }
-    let best = [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]].into_iter()
-        .map(|c: Rgb| (c, through(Some([c[0], c[1], c[2], 1.0]))))
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .expect("two candidates");
-    if best.1 < input.min { return Verdict::Plain { before } }
-    let alpha = (1..=100).map(|i| i as f32 / 100.0).find(|a| through(Some([best.0[0], best.0[1], best.0[2], *a])) >= input.min).unwrap_or(1.0);
-    let tint = Color::from_rgba(best.0[0], best.0[1], best.0[2], alpha);
-    Verdict::Tinted { tint, before, after: through(Some([best.0[0], best.0[1], best.0[2], alpha])) }
+    let score = |color| (color, through(Some(color)));
+    let (best, contrast) = [Color::BLACK, Color::WHITE].map(score).into_iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1)).expect("two candidates");
+    if contrast < input.min { return Verdict::Plain { before } }
+    let (tint, after) = (1..100).map(|i| score(best.scale_alpha(i as f32 / 100.0)))
+        .find(|&(_, ratio)| ratio >= input.min).unwrap_or((best, contrast));
+    Verdict::Tinted { tint, before, after }
 }

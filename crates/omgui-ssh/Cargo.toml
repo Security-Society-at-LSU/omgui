@@ -10,4 +10,5 @@ omgui-exec = { workspace = true, features = ["paths"] }
 omgui-util-api.workspace = true
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

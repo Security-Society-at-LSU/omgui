@@ -4,7 +4,7 @@ use omgui_core_api::NodeId;
 use omgui_workload::{PressureState, PressureStatus, TaskBudget, pressure_status, task_budget};
 use omgui_harness_api::workspace::{LaunchAdmissionStatus, LaunchQueueCounts};
 
-use super::{Delegate, Effects, Runtime, launch_review};
+use super::{Delegate, HOST_CAPACITY, Runtime, launch_review};
 use crate::Application;
 
 pub(crate) const SESSION_TASKS: u64 = 128;
@@ -18,9 +18,9 @@ pub(crate) enum Entry {
 }
 
 pub(crate) enum Attempt {
-    Done(Effects),
-    Launched(Effects),
-    Retry(Effects),
+    Done,
+    Launched,
+    Retry,
 }
 
 #[derive(Default)]
@@ -57,6 +57,10 @@ impl Queue {
             return true;
         };
         budget.current <= remaining
+    }
+
+    pub(super) fn session_room(&self) -> Result<(), &'static str> {
+        self.has_task_room(SESSION_TASKS).then_some(()).ok_or(HOST_CAPACITY)
     }
 
     fn blocked(&mut self, reading: PressureStatus) -> bool {
@@ -123,52 +127,63 @@ impl Queue {
     }
 }
 
-pub(crate) fn drive(app: &mut Runtime) -> Effects {
-    if app.state.admission.driving || app.state.admission.entries.is_empty() { return Effects::none(); }
+impl Entry {
+    fn attempt(&self, app: &mut Runtime) -> Attempt {
+        let (id, result) = match self {
+            Self::Delegate { id, parent, call, args } => (id, super::resume_delegate(app, id, parent, *call, args)),
+            Self::Review(id) => (id, launch_review::resume(app, id)),
+            Self::Extension { owner, session, request, program } => return crate::extensions::admit(app, owner, session, request, *program),
+        };
+        match result {
+            Ok(attempt) => attempt,
+            Err("session_starting" | "too_many_children") => Attempt::Retry,
+            Err(HOST_CAPACITY) => {
+                super::show_queued(app, id, HOST_CAPACITY);
+                Attempt::Retry
+            }
+            Err(code) => {
+                if matches!(self, Self::Review(_)) { launch_review::fail_launch(app, id, code); }
+                else { super::finish(app, id, omgui_core_api::JobStatus::Error, code.into()); }
+                Attempt::Done
+            }
+        }
+    }
+}
+
+pub(crate) fn drive(app: &mut Runtime) {
+    if app.state.admission.driving || app.state.admission.entries.is_empty() { return; }
     app.state.admission.driving = true;
-    let mut effects = Vec::new();
     let mut index = 0;
     loop {
         let reading = app.state.admission.read();
         let queue = &mut app.state.admission;
         if index >= queue.entries.len() || queue.blocked(reading) { break; }
-        let mut entry = queue.entries.remove(index).unwrap();
-        let attempt = match &mut entry {
-            Entry::Delegate { id, parent, call, args } => super::resume_delegate(app, id, parent, *call, args),
-            Entry::Review(id) => launch_review::resume(app, id),
-            Entry::Extension { owner, session, request, program } => crate::extensions::admit(app, owner, session, request, *program),
-        };
-        match attempt {
-            Attempt::Launched(effect) => {
-                app.state.admission.launched(reading);
-                effects.push(effect);
-            }
-            Attempt::Done(effect) => effects.push(effect),
-            Attempt::Retry(effect) => {
+        let entry = queue.entries.remove(index).unwrap();
+        match entry.attempt(app) {
+            Attempt::Launched => app.state.admission.launched(reading),
+            Attempt::Done => {}
+            Attempt::Retry => {
                 app.state.admission.entries.insert(index, entry);
                 index += 1;
-                effects.push(effect);
             }
         }
         index = index.min(app.state.admission.entries.len());
     }
     app.state.admission.driving = false;
-    effects.push(wake(app));
-    Effects::batch(effects)
+    wake(app);
 }
 
-pub(super) fn wake(app: &mut Runtime) -> Effects {
+pub(super) fn wake(app: &mut Runtime) {
     let queue = &mut app.state.admission;
-    if queue.stopped || queue.entries.is_empty() || std::mem::replace(&mut queue.timer, true) { return Effects::none(); }
-    Effects::job(|app| {
+    if queue.stopped || queue.entries.is_empty() || std::mem::replace(&mut queue.timer, true) { return; }
+    app.defer(|app| {
         let weak = Arc::downgrade(&app.0);
         async move {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let Some(app) = weak.upgrade().map(Application) else { return; };
             app.with_orchestration(|runtime| {
                 runtime.state.admission.timer = false;
-                let effects = drive(runtime);
-                runtime.launch(effects);
+                drive(runtime);
             });
         }
     })

@@ -64,6 +64,12 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Errc {
+    pub fn reject_if(self, rejected: bool, message: &'static str) -> Result<()> {
+        if rejected { fail(self, message) } else { Ok(()) }
+    }
+}
+
 pub fn err(code: Errc, message: impl Into<String>) -> Error {
     Error { code, message: message.into() }
 }

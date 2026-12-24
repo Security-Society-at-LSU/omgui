@@ -18,16 +18,19 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
 
 use crate::transcript_stream::{Delta, Stream};
-use crate::{Lease, operation_error};
+use crate::Lease;
+use omgui_napi::Operation;
 
 const REPLAY_LIMIT: usize = 512;
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_WAIT_MS: u32 = 25_000;
 
 #[derive(Default)]
-pub struct Changes {
+pub struct SessionResources {
     observer: Mutex<Option<Observer>>,
-    pub(super) sessions: std::sync::OnceLock<SessionHandle>,
+    pub(super) next_stop: std::sync::atomic::AtomicU64,
+    pub(super) stop_tickets: Mutex<HashMap<u64, crate::workloads::StopTicket>>,
+    pub(super) app: std::sync::OnceLock<SessionHandle>,
 }
 
 struct Observer {
@@ -52,10 +55,11 @@ impl Observer {
 }
 
 #[async_trait::async_trait]
-impl omgui_napi::Resource for Changes {
+impl omgui_napi::Resource for SessionResources {
     fn order() -> omgui_napi::Shutdown { omgui_napi::Shutdown::Sessions }
 
     async fn shutdown(&self) -> Result<()> {
+        self.stop_tickets.locked().clear();
         if let Some(observer) = self.observer.locked().take() {
             observer.feed.close();
             observer.task.abort();
@@ -64,13 +68,15 @@ impl omgui_napi::Resource for Changes {
     }
 }
 
-impl Changes {
-    pub(crate) fn attach(&self, app: &SessionHandle) {
-        if let Some(observer) = self.observer.locked().as_mut() {
-            observer.attach(app);
-        }
+pub fn attach(state: &omgui_napi::State, app: SessionHandle) {
+    let resources = state.resource::<SessionResources>();
+    let app = resources.app.get_or_init(|| app);
+    if let Some(observer) = resources.observer.locked().as_mut() {
+        observer.attach(app);
     }
+}
 
+impl SessionResources {
     pub fn snapshot(&self, app: &SessionHandle, id: &str, bound: bool) -> Result<(Arc<Dom>, Option<String>)> {
         let feed = self.observer.locked().as_ref().map(|observer| Arc::clone(&observer.feed));
         if let Some(feed) = feed
@@ -78,7 +84,7 @@ impl Changes {
         {
             return Ok((Arc::new(dom), Some(token)));
         }
-        app.snapshot(id).map(|dom| (dom, None)).map_err(|error| operation_error("Read transcript", error))
+        app.snapshot(id).map(|dom| (dom, None)).operation("Read transcript")
     }
 }
 
@@ -86,8 +92,7 @@ impl Changes {
 async fn watch_session_changes(data_dir: String, cursor: Option<String>, wait_ms: u32) -> Result<String> {
     let feed = {
         let lease = Lease::acquire(data_dir).await?;
-        let changes = lease.state().resource::<Changes>();
-        let mut current = changes.observer.locked();
+        let mut current = lease.resources.observer.locked();
         let observer = current.get_or_insert_with(|| Observer::new(lease.data_dir()));
         if let Some(app) = lease.app() { observer.attach(app); }
         Arc::clone(&observer.feed)
@@ -95,7 +100,7 @@ async fn watch_session_changes(data_dir: String, cursor: Option<String>, wait_ms
     feed.watch(cursor.as_deref(), Duration::from_millis(wait_ms.min(MAX_WAIT_MS).into())).await
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct Batch<'a> {
     cursor: String,
     resync: bool,
@@ -112,6 +117,7 @@ enum Change {
     Resync,
 }
 
+#[derive(Default)]
 struct Replay {
     seq: u64,
     changes: VecDeque<Change>,
@@ -120,27 +126,30 @@ struct Replay {
 }
 
 impl Replay {
-    fn push(&mut self, change: Change) {
-        if self.changes.len() == REPLAY_LIMIT { self.changes.pop_front(); }
-        self.changes.push_back(change);
-        self.seq += 1;
+    fn publish(&mut self, changes: impl IntoIterator<Item = Change>) -> bool {
+        let previous = self.seq;
+        for change in changes {
+            if matches!(change, Change::Resync) { self.changes.clear(); }
+            if self.changes.len() == REPLAY_LIMIT { self.changes.pop_front(); }
+            self.changes.push_back(change);
+            self.seq += 1;
+        }
+        self.seq != previous
     }
 }
 
 struct Feed {
     epoch: String,
-    replay: Mutex<Replay>,
+    replay: watch::Sender<Replay>,
     streams: Mutex<VecDeque<Stream>>,
-    wake: watch::Sender<()>,
 }
 
 impl Feed {
     fn new() -> Self {
         Self {
             epoch: omgui_id::random_hex(12),
-            replay: Mutex::new(Replay { seq: 0, changes: VecDeque::new(), error: None, closed: false }),
+            replay: watch::channel(Replay::default()).0,
             streams: Mutex::new(VecDeque::new()),
-            wake: watch::channel(()).0,
         }
     }
 
@@ -174,73 +183,22 @@ impl Feed {
     }
 
     fn publish(&self, changes: impl IntoIterator<Item = Change>) {
-        let mut replay = self.replay.locked();
-        let previous = replay.seq;
-        for change in changes { replay.push(change); }
-        if replay.seq != previous { self.wake.send_replace(()); }
+        self.replay.send_if_modified(|replay| replay.publish(changes));
     }
 
     fn fail(&self, error: String) {
-        self.replay.locked().error = Some(error);
-        self.wake.send_replace(());
+        self.replay.send_modify(|replay| replay.error = Some(error));
     }
 
     fn close(&self) {
-        self.replay.locked().closed = true;
-        self.wake.send_replace(());
+        self.replay.send_modify(|replay| replay.closed = true);
     }
 
     fn reconcile(&self, changes: impl IntoIterator<Item = Change>) {
-        let mut replay = self.replay.locked();
-        if replay.closed { return; }
-        let previous = replay.seq;
-        if replay.error.take().is_some() {
-            replay.push(Change::Resync);
-        } else {
-            for change in changes { replay.push(change); }
-        }
-        if replay.seq != previous { self.wake.send_replace(()); }
-    }
-
-    fn reply(&self, after: Option<u64>, timed_out: bool) -> Result<Option<String>> {
-        let replay = self.replay.locked();
-        if replay.closed { return Err(Error::from_reason("The desktop workspace has shut down")); }
-        if let Some(error) = &replay.error { return Err(Error::from_reason(error.clone())); }
-        if after == Some(replay.seq) && !timed_out { return Ok(None); }
-        let oldest = replay.seq - replay.changes.len() as u64;
-        let mut batch = Batch {
-            cursor: format!("{}:{}", self.epoch, replay.seq),
-            resync: true,
-            changed: Vec::new(),
-            deltas: Vec::new(),
-            removed: Vec::new(),
-        };
-        if let Some(after) = after.filter(|&after| (oldest..=replay.seq).contains(&after)) {
-            enum Update { Text, Refresh, Removed }
-            let mut ids = BTreeMap::new();
-            batch.resync = false;
-            for change in replay.changes.iter().skip((after - oldest) as usize) {
-                match change {
-                    Change::Delta(delta) => {
-                        ids.entry(delta.session.as_str()).or_insert(Update::Text);
-                        batch.deltas.push(delta);
-                    }
-                    Change::Touched(id) => {
-                        let update = ids.entry(id.as_str()).or_insert(Update::Refresh);
-                        if matches!(update, Update::Text) { *update = Update::Refresh; }
-                    }
-                    Change::Removed(id) => { ids.insert(id.as_str(), Update::Removed); }
-                    Change::Resync => { batch.resync = true; batch.deltas.clear(); break; }
-                }
-            }
-            if !batch.resync {
-                batch.deltas.retain(|delta| matches!(ids.get(delta.session.as_str()), Some(Update::Text)));
-                for (id, update) in ids {
-                    if matches!(update, Update::Removed) { batch.removed.push(id); } else { batch.changed.push(id); }
-                }
-            }
-        }
-        serde_json::to_string(&batch).map(Some).map_err(|error| operation_error("Serialize session changes", error))
+        self.replay.send_if_modified(|replay| {
+            if replay.closed { return false; }
+            if replay.error.take().is_some() { replay.publish([Change::Resync]) } else { replay.publish(changes) }
+        });
     }
 
     async fn watch(&self, cursor: Option<&str>, wait: Duration) -> Result<String> {
@@ -249,24 +207,46 @@ impl Feed {
             if epoch != self.epoch { return None; }
             seq.parse().ok()
         });
-        let mut wake = self.wake.subscribe();
-        let receive = async {
-            loop {
-                if let Some(batch) = self.reply(after, false)? { return Ok(batch); }
-                wake.changed().await.expect("feed owns the sender");
-            }
+        let mut reader = self.replay.subscribe();
+        let ready = reader.wait_for(|r| r.closed || r.error.is_some() || after != Some(r.seq));
+        let replay = match timeout(wait, ready).await {
+            Ok(Ok(replay)) => replay,
+            _ => self.replay.borrow(),
         };
-        match timeout(wait, receive).await {
-            Ok(reply) => reply,
-            Err(_) => Ok(self.reply(after, true)?.expect("timeout always returns a batch")),
+        if replay.closed { return Err(Error::from_reason("The desktop workspace has shut down")); }
+        if let Some(error) = &replay.error { return Err(Error::from_reason(error.clone())); }
+        let oldest = replay.seq - replay.changes.len() as u64;
+        let mut batch = Batch {
+            cursor: format!("{}:{}", self.epoch, replay.seq),
+            resync: true,
+            ..Batch::default()
+        };
+        if let Some(after) = after.filter(|&after| (oldest..=replay.seq).contains(&after)) {
+            #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+            enum Update { Text, Refresh, Removed }
+            let mut ids = BTreeMap::new();
+            batch.resync = false;
+            for change in replay.changes.iter().skip((after - oldest) as usize) {
+                let (id, update) = match change {
+                    Change::Delta(delta) => {
+                        batch.deltas.push(delta);
+                        (&delta.session, Update::Text)
+                    }
+                    Change::Touched(id) => (id, Update::Refresh),
+                    Change::Removed(id) => (id, Update::Removed),
+                    Change::Resync => { batch.resync = true; batch.deltas.clear(); break; }
+                };
+                let current = ids.entry(id.as_str()).or_insert(update);
+                *current = update.max(*current);
+            }
+            if !batch.resync {
+                batch.deltas.retain(|delta| ids.get(delta.session.as_str()) == Some(&Update::Text));
+                for (id, update) in ids {
+                    if update == Update::Removed { batch.removed.push(id); } else { batch.changed.push(id); }
+                }
+            }
         }
-    }
-}
-
-async fn next_event(app: &mut Option<broadcast::Receiver<AppEvent>>) -> std::result::Result<AppEvent, broadcast::error::RecvError> {
-    match app {
-        Some(receiver) => receiver.recv().await,
-        None => pending().await,
+        serde_json::to_string(&batch).operation("Serialize session changes")
     }
 }
 
@@ -277,66 +257,60 @@ fn diff<'a, F: PartialEq>(before: &'a HashMap<String, F>, after: &'a HashMap<Str
     touched.chain(removed)
 }
 
-async fn observe(root: PathBuf, feed: Arc<Feed>, mut attach: oneshot::Receiver<broadcast::Receiver<AppEvent>>) {
-    let root: Arc<Path> = root.into();
-    let scan = || {
-        let root = Arc::clone(&root);
-        tokio::task::spawn_blocking(move || Store::fingerprints(&root))
-    };
-    let mut timer = interval_at(Instant::now() + SCAN_INTERVAL, SCAN_INTERVAL);
-    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut scan_task = scan();
-    let mut scanning = true;
-    let mut fingerprints = None;
-    let mut app = None;
-    let mut observed = HashMap::new();
-    let mut attaching = true;
-    loop {
-        tokio::select! {
-            receiver = &mut attach, if attaching => {
-                attaching = false;
-                app = receiver.ok();
-            }
-            event = next_event(&mut app) => match event {
-                Ok(AppEvent::Journal { session, seq }) => {
-                    feed.journal(&session, observed.get(&session).copied(), seq);
-                    observed.insert(session, seq);
-                }
-                Ok(AppEvent::Bound { session } | AppEvent::Unbound { session } | AppEvent::Closed { session }) => {
-                    observed.remove(&session);
-                    feed.binding_changed(session);
-                }
-                Ok(AppEvent::Problem { .. }) => {}
-                Err(error) => {
-                    if error == broadcast::error::RecvError::Closed { app = None; }
-                    observed.clear();
-                    feed.streams.locked().clear();
-                    feed.publish([Change::Resync]);
-                }
-            },
-            _ = timer.tick(), if !scanning => {
-                scan_task = scan();
-                scanning = true;
-            }
-            result = &mut scan_task, if scanning => {
-                scanning = false;
-                match result {
-                    Ok(Ok(current)) => {
-                        if let Some(before) = &fingerprints {
-                            let selected = feed.streams.locked();
-                            feed.reconcile(diff(before, &current).filter(|change| {
-                                !matches!(change, Change::Touched(id) if selected.iter().any(|s| s.session == *id))
-                            }));
-                        } else {
-                            feed.reconcile([Change::Resync]);
-                        }
-                        fingerprints = Some(current);
+async fn observe(root: PathBuf, feed: Arc<Feed>, attach: oneshot::Receiver<broadcast::Receiver<AppEvent>>) {
+    let events = async {
+        if let Ok(mut app) = attach.await {
+            let mut observed = HashMap::new();
+            loop {
+                match app.recv().await {
+                    Ok(AppEvent::Journal { session, seq }) => {
+                        feed.journal(&session, observed.get(&session).copied(), seq);
+                        observed.insert(session, seq);
                     }
-                    Ok(Err(error)) => feed.fail(format!("Scan session changes: {error}")),
-                    Err(error) => feed.fail(format!("Run session change scan: {error}")),
+                    Ok(AppEvent::Bound { session } | AppEvent::Unbound { session } | AppEvent::Closed { session }) => {
+                        observed.remove(&session);
+                        feed.binding_changed(session);
+                    }
+                    Ok(AppEvent::Problem { .. }) => {}
+                    Err(error) => {
+                        observed.clear();
+                        feed.streams.locked().clear();
+                        feed.publish([Change::Resync]);
+                        if error == broadcast::error::RecvError::Closed { break; }
+                    }
                 }
             }
         }
+        pending::<()>().await
+    };
+    let scans = async {
+        let root: Arc<Path> = root.into();
+        let mut timer = interval_at(Instant::now() + SCAN_INTERVAL, SCAN_INTERVAL);
+        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut fingerprints = None;
+        loop {
+            let dir = Arc::clone(&root);
+            match tokio::task::spawn_blocking(move || Store::fingerprints(&dir)).await {
+                Ok(Ok(current)) => {
+                    if let Some(before) = &fingerprints {
+                        let selected = feed.streams.locked();
+                        feed.reconcile(diff(before, &current).filter(|change| {
+                            !matches!(change, Change::Touched(id) if selected.iter().any(|s| s.session == *id))
+                        }));
+                    } else {
+                        feed.reconcile([Change::Resync]);
+                    }
+                    fingerprints = Some(current);
+                }
+                Ok(Err(error)) => feed.fail(format!("Scan session changes: {error}")),
+                Err(error) => feed.fail(format!("Run session change scan: {error}")),
+            }
+            timer.tick().await;
+        }
+    };
+    tokio::select! {
+        _ = events => {}
+        _ = scans => {}
     }
 }
 
@@ -344,6 +318,7 @@ async fn observe(root: PathBuf, feed: Arc<Feed>, mut attach: oneshot::Receiver<b
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    use omgui_core_api::{ElementKind, TurnStatus, attr, writer::DomWriter};
 
     fn library(dir: &Path) -> Arc<Library> {
         omgui_app_node::local_test_sessions(dir.to_str().unwrap()).library().clone()
@@ -355,23 +330,19 @@ mod tests {
 
     #[tokio::test]
     async fn streams_only_visible_assistant_text_until_a_correction_or_gap() {
-        use omgui_core_api::writer::DomWriter;
-        use omgui_core_api::{ElementKind, TurnStatus, Value as Attr, attr};
-
         let dir = tempfile::tempdir().unwrap();
         let library = library(dir.path());
         let writer = library.create("s").unwrap().writer;
         let w = DomWriter::new(&*writer).at(1);
-        let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-            (attr::ID, Attr::from("s")), (attr::HARNESS, "omp".into()), (attr::NODE, "fixture".into()), (attr::CREATED, 1i64.into()),
-        ], "").unwrap();
-        let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "").unwrap();
+        let (_, turn) = crate::fixtures::turn(&w, "s", "omp", "fixture", TurnStatus::Running);
         let feed = Feed::new();
-        let start = || {
-            let (_, stream) = Stream::start(&writer);
-            let token = stream.token();
-            *feed.streams.locked() = VecDeque::from([stream]);
-            token
+        let start = || feed.subscribe(&library, "s", true).unwrap().1;
+        let refresh = async |before, previous: &Value| {
+            feed.journal("s", Some(before), writer.seq());
+            let batch = read(&feed, previous["cursor"].as_str()).await;
+            assert_eq!(batch["changed"], json!(["s"]));
+            assert!(batch.get("deltas").is_none());
+            batch
         };
         let token = start();
         let first = read(&feed, None).await;
@@ -395,10 +366,7 @@ mod tests {
         ]));
         let before = writer.seq();
         w.set_text(message, "corrected").unwrap();
-        feed.journal("s", Some(before), writer.seq());
-        let corrected = read(&feed, cursor).await;
-        assert_eq!(corrected["changed"], json!(["s"]));
-        assert!(corrected.get("deltas").is_none(), "a correction supersedes earlier appends");
+        let corrected = refresh(before, &first).await;
 
         let thought = w.insert(turn, ElementKind::Message,
             [(attr::ROLE, "assistant"), (attr::KIND, "thinking"), (attr::STATUS, "streaming")], "existing").unwrap();
@@ -414,52 +382,34 @@ mod tests {
         start();
         let before = writer.seq();
         w.append(private, " hidden").unwrap();
-        feed.journal("s", Some(before), writer.seq());
-        let hidden = read(&feed, batch["cursor"].as_str()).await;
-        assert_eq!(hidden["changed"], json!(["s"]));
-        assert!(hidden.get("deltas").is_none());
+        let hidden = refresh(before, &batch).await;
 
         start();
         let before = writer.seq();
         for _ in 0..300 { w.append(thought, "x").unwrap(); }
-        feed.journal("s", Some(before), writer.seq());
-        let lagged = read(&feed, hidden["cursor"].as_str()).await;
-        assert_eq!(lagged["changed"], json!(["s"]));
-        assert!(lagged.get("deltas").is_none(), "never emit partial text from an overrun subscription");
+        let lagged = refresh(before, &hidden).await;
 
         let before = writer.seq();
         w.set_text(thought, "revised").unwrap();
         start();
         w.append(thought, " again").unwrap();
-        feed.journal("s", Some(before), writer.seq());
-        let revised = read(&feed, lagged["cursor"].as_str()).await;
-        assert_eq!(revised["changed"], json!(["s"]));
-        assert!(revised.get("deltas").is_none());
+        let revised = refresh(before, &lagged).await;
 
         let before = writer.seq();
         w.set(turn, attr::STATUS, TurnStatus::Done).unwrap();
         start();
-        feed.journal("s", Some(before), writer.seq());
-        let finished = read(&feed, revised["cursor"].as_str()).await;
-        assert_eq!(finished["changed"], json!(["s"]));
-        assert!(finished.get("deltas").is_none());
+        refresh(before, &revised).await;
     }
 
     #[tokio::test]
     async fn a_delegated_tab_and_parent_stream_independently() {
-        use omgui_core_api::writer::DomWriter;
-        use omgui_core_api::{ElementKind, TurnStatus, Value as Attr, attr};
-
         let dir = tempfile::tempdir().unwrap();
         let library = library(dir.path());
         let feed = Feed::new();
         let start = |id: &str| {
             let writer = library.create(id).unwrap().writer;
             let w = DomWriter::new(&*writer).at(1);
-            let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-                (attr::ID, Attr::from(id)), (attr::HARNESS, "omp".into()), (attr::NODE, "fixture".into()), (attr::CREATED, 1i64.into()),
-            ], "").unwrap();
-            let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "").unwrap();
+            let (_, turn) = crate::fixtures::turn(&w, id, "omp", "fixture", TurnStatus::Running);
             let (snapshot, token) = feed.subscribe(&library, id, true).unwrap();
             let message = w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant"), (attr::STATUS, "streaming")], id).unwrap();
             (writer, message, token, snapshot.seq())

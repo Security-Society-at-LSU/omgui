@@ -1,7 +1,8 @@
+use omgui_codec::ledger::sync_todos;
 use omgui_harness_api::OmpRewindTodo;
 use omgui_journal::todo::omp_root_todos;
 use omgui_core_api::writer::DomWriter;
-use omgui_core_api::{Dom, ElementKind, TodoState, Value, attr};
+use omgui_core_api::{Dom, TodoState, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_util_api::error::Result;
 use serde_json::{Map, Value as Json};
@@ -56,63 +57,8 @@ pub(super) fn matches_projection(dom: &Dom, rows: &[OmpRewindTodo]) -> bool {
     }) && nodes.next().is_none()
 }
 
-#[derive(Debug)]
-struct CurrentTodo {
-    node: NodeId,
-    canonical: bool,
-    text: String,
-    state: Option<TodoState>,
-    phase: Option<String>,
-}
-
-#[derive(Debug, Default)]
-pub(super) struct CurrentTodos(Vec<CurrentTodo>);
-
-impl CurrentTodos {
-    pub(super) fn adopt(dom: &Dom) -> Self {
-        Self(omp_root_todos(dom).enumerate().map(|(i, node)| CurrentTodo {
-            node: node.id,
-            canonical: node.str_attr(attr::ORIGIN) == Some("harness") && node.str_attr(attr::ID) == Some(i.to_string().as_str()),
-            text: node.text.clone(),
-            state: node.str_attr(attr::STATE).and_then(TodoState::parse),
-            phase: node.str_attr(attr::PHASE).map(str::to_owned),
-        }).collect())
-    }
-
-    pub(super) fn replace(&mut self, w: &DomWriter, root: NodeId, rows: Vec<OmpRewindTodo>) -> Result<()> {
-        while self.0.len() > rows.len() {
-            w.remove(self.0.last().expect("surplus todo").node)?;
-            self.0.pop();
-        }
-        for (i, OmpRewindTodo(text, state, phase)) in rows.into_iter().enumerate() {
-            if let Some(row) = self.0.get_mut(i) {
-                if !row.canonical {
-                    w.set(row.node, attr::ID, i.to_string())?;
-                    w.set(row.node, attr::ORIGIN, "harness")?;
-                    row.canonical = true;
-                }
-                if row.text != text {
-                    w.set_text(row.node, text.as_str())?;
-                    row.text = text;
-                }
-                if row.state != Some(state) {
-                    w.set(row.node, attr::STATE, state)?;
-                    row.state = Some(state);
-                }
-                if row.phase != phase {
-                    match phase.as_deref() {
-                        Some(phase) => w.set(row.node, attr::PHASE, phase)?,
-                        None => w.clear(row.node, attr::PHASE)?,
-                    }
-                    row.phase = phase;
-                }
-            } else {
-                let mut attrs: Vec<(&str, Value)> = vec![(attr::ID, i.to_string().into()), (attr::ORIGIN, "harness".into()), (attr::STATE, state.into())];
-                attrs.extend(phase.as_deref().map(|name| (attr::PHASE, name.into())));
-                let node = w.insert(root, ElementKind::Todo, attrs, text.as_str())?;
-                self.0.push(CurrentTodo { node, canonical: true, text, state: Some(state), phase });
-            }
-        }
-        Ok(())
-    }
+pub(super) fn replace(w: &DomWriter, root: NodeId, rows: Vec<OmpRewindTodo>) -> Result<()> {
+    sync_todos(w, root, rows.into_iter().enumerate().map(|(i, OmpRewindTodo(text, state, phase))| {
+        (text, [(attr::ID, Some(i.to_string().into())), (attr::STATE, Some(state.into())), (attr::PHASE, phase.map(Value::from))])
+    }))
 }

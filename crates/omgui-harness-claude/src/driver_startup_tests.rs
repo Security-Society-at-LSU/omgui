@@ -3,7 +3,39 @@
 use super::*;
 use omgui_account_api::McpServerSpec;
 use omgui_core_api::writer::DomWriter;
-use omgui_core::MemorySink;
+use omgui_harness::testing::assert_startup_error;
+
+const CURSOR: &str = "11111111-2222-4333-8444-555555555555";
+
+fn startup(dir: &Path, kind: &str, session_id: &str, native: &str, attribute: &'static str, value: &str)
+    -> (ClaudeAdapter, SessionConfig, Arc<MemorySink>)
+{
+    let adapter = ClaudeAdapter {
+        boot_limit: Duration::from_millis(500),
+        mcp_limit: Duration::from_millis(300),
+        ..ClaudeAdapter::with_executable(omgui_harness::testing::FAKE_CLAUDE)
+    };
+    let mut config = SessionConfig {
+        session_id: session_id.into(),
+        node: "fixture-node".into(),
+        cwd: dir.into(),
+        mcp_servers: vec![McpServerSpec {
+            name: "fixture-mcp".into(),
+            transport: McpTransport::Http { url: "http://127.0.0.1:9/mcp".into(), headers: Default::default() },
+        }],
+        ..SessionConfig::default()
+    };
+    for (key, name) in [("ARGS_FILE", "argv"), ("LOG_FILE", "requests"), ("STARTUP_ATTEMPTS", "attempts")] {
+        config.env.insert(key.into(), dir.join(name).display().to_string());
+    }
+    config.env.insert("STARTUP_KIND".into(), kind.into());
+    let (sink, _) = Mapper::for_test(&config);
+    let root = sink.dom().root().unwrap().id;
+    let writer = DomWriter::new(&*sink);
+    writer.set(root, attr::NATIVE_ID, native).unwrap();
+    writer.set(root, attribute, value).unwrap();
+    (adapter, config, sink)
+}
 
 #[tokio::test]
 async fn boot_and_mcp_timeouts_distinguish_stages_and_retry_only_registration() {
@@ -14,47 +46,17 @@ async fn boot_and_mcp_timeouts_distinguish_stages_and_retry_only_registration() 
         ("mcp-legacy", 2, None),
     ] {
         let directory = tempfile::tempdir().unwrap();
-        let adapter = ClaudeAdapter {
-            boot_limit: Duration::from_millis(500),
-            mcp_limit: Duration::from_millis(300),
-            ..ClaudeAdapter::with_executable(omgui_harness::testing::FAKE_CLAUDE)
-        };
-        let path = |name| directory.path().join(name);
-        let env = [
-            ("ARGS_FILE", path("argv").display().to_string()),
-            ("LOG_FILE", path("requests").display().to_string()),
-            ("STARTUP_ATTEMPTS", path("attempts").display().to_string()),
-            ("STARTUP_KIND", kind.to_owned()),
-        ].into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
-        let config = SessionConfig {
-            session_id: "startup-fixture".into(),
-            node: "fixture-node".into(),
-            cwd: directory.path().into(),
-            env,
-            mcp_servers: vec![McpServerSpec {
-                name: "fixture-mcp".into(),
-                transport: McpTransport::Http { url: "http://127.0.0.1:9/mcp".into(), headers: Default::default() },
-            }],
-            ..SessionConfig::default()
-        };
-        const CURSOR: &str = "11111111-2222-4333-8444-555555555555";
-        let sink = Arc::new(MemorySink::new());
-        Mapper::create(sink.clone(), &config).unwrap();
-        let root = sink.dom().root().unwrap().id;
-        let writer = DomWriter::new(&*sink);
-        writer.set(root, attr::NATIVE_ID, "native-fixture").unwrap();
-        writer.set(root, RESUME_AT_ATTR, CURSOR).unwrap();
+        let (adapter, config, sink) = startup(directory.path(), kind, "startup-fixture", "native-fixture", RESUME_AT_ATTR, CURSOR);
         let dom = sink.dom();
         let mapper = Mapper::attach(sink.clone(), &dom).unwrap();
         let result = adapter.launch(config, mapper, &resume_args(&dom, false, None).unwrap()).await;
         if let Some(message) = message {
             let error = result.err().expect("startup should time out");
-            assert_eq!(error.code, Errc::Timeout);
-            assert!(error.message.contains(message), "{error}", error = error.message);
+            assert_startup_error(&error, Errc::Timeout, message);
         } else {
             result.expect("MCP retry should succeed").shutdown().await.unwrap();
         }
-        let launches = std::fs::read_to_string(path("attempts")).unwrap();
+        let launches = std::fs::read_to_string(directory.path().join("attempts")).unwrap();
         let launches: Vec<_> = launches.lines().collect();
         assert_eq!(launches.len(), attempts, "{kind}");
         assert!(launches[0].contains("--resume=native-fixture"));
@@ -80,42 +82,12 @@ async fn boot_and_mcp_timeouts_distinguish_stages_and_retry_only_registration() 
 #[tokio::test]
 async fn reopening_a_confirmed_rewind_keeps_its_native_lineage_on_mcp_timeout() {
     const NATIVE_ID: &str = "99999999-2222-4333-8444-555555555555";
-    const CURSOR: &str = "11111111-2222-4333-8444-555555555555";
     for (attribute, value) in [(RESUME_AT_ATTR, CURSOR), (REWIND_RESET_ATTR, "true")] {
         let directory = tempfile::tempdir().unwrap();
-        let path = |name| directory.path().join(name);
-        let adapter = ClaudeAdapter {
-            boot_limit: Duration::from_millis(500),
-            mcp_limit: Duration::from_millis(300),
-            ..ClaudeAdapter::with_executable(omgui_harness::testing::FAKE_CLAUDE)
-        };
-        let config = SessionConfig {
-            session_id: "rewind-reopen-fixture".into(),
-            node: "fixture-node".into(),
-            cwd: directory.path().into(),
-            env: [
-                ("ARGS_FILE", path("argv").display().to_string()),
-                ("LOG_FILE", path("requests").display().to_string()),
-                ("STARTUP_ATTEMPTS", path("attempts").display().to_string()),
-                ("STARTUP_KIND", "mcp-timeout".to_owned()),
-            ].into_iter().map(|(key, value)| (key.to_owned(), value)).collect(),
-            mcp_servers: vec![McpServerSpec {
-                name: "fixture-mcp".into(),
-                transport: McpTransport::Http { url: "http://127.0.0.1:9/mcp".into(), headers: Default::default() },
-            }],
-            ..SessionConfig::default()
-        };
-        let sink = Arc::new(MemorySink::new());
-        Mapper::create(sink.clone(), &config).unwrap();
-        let root = sink.dom().root().unwrap().id;
-        let writer = DomWriter::new(&*sink);
-        writer.set(root, attr::NATIVE_ID, NATIVE_ID).unwrap();
-        writer.set(root, attribute, value).unwrap();
-
+        let (adapter, config, sink) = startup(directory.path(), "mcp-timeout", "rewind-reopen-fixture", NATIVE_ID, attribute, value);
         let error = adapter.resume(config, &sink.dom(), sink.clone()).await.err().expect("a rewind must not launch a fresh conversation");
-        assert_eq!(error.code, Errc::Timeout);
-        assert!(error.message.contains("MCP registration"), "{error}", error = error.message);
-        let launches = std::fs::read_to_string(path("attempts")).unwrap();
+        assert_startup_error(&error, Errc::Timeout, "MCP registration");
+        let launches = std::fs::read_to_string(directory.path().join("attempts")).unwrap();
         assert_eq!(launches.lines().count(), 1);
         assert!(launches.contains(&format!("--resume={NATIVE_ID}")));
         assert_eq!(launches.contains(&format!("--resume-session-at={CURSOR}")), attribute == RESUME_AT_ATTR);

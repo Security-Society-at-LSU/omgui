@@ -18,9 +18,9 @@ fn alternate_content_picks_understood_branches_and_marks_skipped_ones() {
 fn nesting_is_capped_at_max_depth() {
     let nested = |n: usize| format!("{}{}", "<a>".repeat(n), "</a>".repeat(n));
     let root = parse(&nested(MAX_DEPTH)).unwrap();
-    let mut all = Vec::new();
-    root.descendants("a", &mut all);
-    assert_eq!(all.len(), MAX_DEPTH - 1);
+    let mut count = 0;
+    root.descendants("a", &mut |_| count += 1);
+    assert_eq!(count, MAX_DEPTH - 1);
     assert!(root.find("missing").is_none());
     drop(root);
     let error = parse(&nested(MAX_DEPTH + 1)).unwrap_err();

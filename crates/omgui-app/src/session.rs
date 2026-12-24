@@ -6,18 +6,19 @@ use std::time::Duration;
 
 use futures::FutureExt as _;
 use omgui_bus::{Changes, SessionWriter};
+use omgui_p2p::binding::Peers;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::{BtwRecord, DeliveryError, Feature, Prompt, SessionEvent, SessionState};
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
 use omgui_core_api::writer::DomWriter;
 use omgui_core_api::{Dom, Draft, ElementKind, Op, Patch, PatchSink, SessionMode, TextUpdate, TurnStatus, attr};
-use omgui_core_api::NodeId;
+use omgui_core_api::{Node, NodeId};
 use omgui_core_api::answer;
 use omgui_session::{library::{Closing, Creating, Live}, plan, rewind};
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result, fail};
 use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock};
-use tokio::task::AbortHandle;
+use omgui_task::OwnedTask;
 
 use crate::policy::{effective_access, missing_resume_folder, plan_access_block};
 use crate::decision::DecisionWatch;
@@ -27,6 +28,7 @@ use crate::turn_policy::TurnPolicy;
 use crate::{AppEvent, Application, RegisteredAdapter};
 
 mod prompt_queue;
+mod services;
 use omgui_session::workspace::PromptDelivery;
 use omgui_harness_api::workspace::{PromptMode, QueuedDelivery};
 use prompt_queue::PromptQueue;
@@ -44,16 +46,8 @@ struct BindingSink {
     retired: Mutex<bool>,
 }
 
-impl BindingSink {
-    fn new(writer: &Arc<SessionWriter>) -> Arc<Self> {
-        Arc::new(Self { writer: writer.clone(), retired: Mutex::new(false) })
-    }
-}
-
 impl PatchSink for BindingSink {
-    fn commit(&self, draft: Draft) -> Result<Patch> {
-        self.commit_at(draft, omgui_util_api::time::now_ms())
-    }
+    fn read(&self, f: &mut dyn FnMut(&Dom)) { self.writer.read(f); }
 
     fn commit_at(&self, draft: Draft, ts: i64) -> Result<Patch> {
         let _admission = if matches!(draft, Draft::Insert { kind: ElementKind::Turn | ElementKind::Decision, .. }) {
@@ -67,6 +61,19 @@ impl PatchSink for BindingSink {
     fn reconcile_text_at(&self, node: NodeId, update: TextUpdate<'_>, ts: i64) -> Result<Option<u64>> {
         self.writer.reconcile_text_at(node, update, ts)
     }
+}
+
+type Launch = (Arc<dyn HarnessSession>, Option<Creating>, Option<ManagedLaunch>);
+
+enum LaunchMode<'a> {
+    ExpectPlanOnly(bool),
+    Resume(Option<&'a Arc<SessionWriter>>),
+    External,
+}
+
+pub(super) async fn check_admission(running: &dyn HarnessSession, admission: Result<()>) -> Result<()> {
+    if admission.is_err() { let _ = running.shutdown().await; }
+    admission
 }
 
 struct ManagedLaunch {
@@ -85,7 +92,7 @@ pub(super) struct Sessions {
 pub(super) struct Slot {
     pub(super) lane: RwLock<()>,
     send: AsyncMutex<()>,
-    state: Mutex<SlotState>,
+    state: Arc<Mutex<SlotState>>,
 }
 
 #[derive(Default)]
@@ -108,6 +115,7 @@ struct Staged {
 type BtwHistory = Arc<Mutex<Vec<BtwRecord>>>;
 
 struct Bound {
+    _observers: (Option<OwnedTask>, OwnedTask, OwnedTask),
     running: Arc<dyn HarnessSession>,
     writer: Arc<SessionWriter>,
     managed: Option<ManagedLaunch>,
@@ -118,9 +126,6 @@ struct Bound {
     answer: Arc<AsyncMutex<()>>,
     prompts: PromptQueue,
     btw: BtwHistory,
-    btw_observer: Option<AbortHandle>,
-    observer: AbortHandle,
-    exit_observer: AbortHandle,
 }
 
 impl Bound {
@@ -131,10 +136,10 @@ impl Bound {
         Some(launch.ordinary)
     }
 
-    async fn settle(&mut self, id: &str, delete: bool) {
+    async fn settle(&mut self, delete: bool) {
         drop(self.stop_requests());
         if !delete { self.prompts.reject_undelivered(&self.writer); }
-        self.decisions.settle(id, &self.writer, &self.answer).await;
+        self.decisions.settle(&self.writer, &self.answer).await;
     }
 
     fn closed_reason(&self) -> Option<String> {
@@ -144,51 +149,46 @@ impl Bound {
     }
 }
 
-impl Drop for Bound {
-    fn drop(&mut self) {
-        if let Some(observer) = &self.btw_observer { observer.abort(); }
-        self.observer.abort();
-        self.exit_observer.abort();
-    }
-}
-
 enum PromptTarget<'a> {
-    Send,
+    Send(Option<&'a Arc<SessionWriter>>),
     Queue(&'a Slot),
     Steer(Arc<dyn HarnessSession>, NodeId),
-    Prepared(Option<(String, bool)>),
+    Prepared(Option<&'a Arc<dyn HarnessSession>>, Option<(String, bool)>),
 }
 
 impl SlotState {
+    fn ensure_open(&self) -> Result<()> {
+        Errc::Closed.reject_if(self.closing, "the session is closing")
+    }
+
     fn unused(&self) -> bool {
         !self.closing && self.bound.is_none() && self.retiring.is_none() && self.disconnect.is_none()
     }
 
-    fn live(&self) -> Option<&Bound> {
+    fn selected_mut(&mut self, running: &Arc<dyn HarnessSession>) -> Option<&mut Bound> {
+        self.bound.as_mut().filter(|bound| Arc::ptr_eq(&bound.running, running))
+    }
+
+    fn live(&mut self) -> Option<&mut Bound> {
         if self.closing { return None; }
-        self.bound.as_ref().filter(|bound| bound.running.state() != SessionState::Closed)
+        self.bound.as_mut().filter(|bound| bound.running.state() != SessionState::Closed)
+    }
+
+    fn current(&mut self, running: &Arc<dyn HarnessSession>) -> bool {
+        self.live().is_some_and(|bound| Arc::ptr_eq(&bound.running, running))
+    }
+
+    fn disconnect_reason(&self) -> Option<String> {
+        if self.closing { return None; }
+        self.bound.as_ref().map_or_else(|| self.disconnect.clone(), Bound::closed_reason)
     }
 }
 
 impl Slot {
     pub(super) fn binding(&self) -> Option<Arc<dyn HarnessSession>> { Some(self.state.locked().live()?.running.clone()) }
 
-    fn disconnect_reason(&self) -> Option<String> {
-        let state = self.state.locked();
-        if state.closing { return None; }
-        match &state.bound {
-            Some(bound) => bound.closed_reason(),
-            None => state.disconnect.clone(),
-        }
-    }
-
-    fn current(&self, binding: &Arc<dyn HarnessSession>) -> bool {
-        self.state.locked().live().is_some_and(|current| Arc::ptr_eq(&current.running, binding))
-    }
-
     pub(super) fn has_queued(&self, running: &Arc<dyn HarnessSession>) -> bool {
-        let state = self.state.locked();
-        state.bound.as_ref().filter(|bound| Arc::ptr_eq(&bound.running, running)).is_some_and(|bound| bound.prompts.pending())
+        self.state.locked().selected_mut(running).is_some_and(|bound| bound.prompts.pending())
     }
 }
 
@@ -228,13 +228,13 @@ impl CloseSession {
             let mut state = self.slot.state.locked();
             (state.bound.take(), state.retiring.take())
         };
-        self.app.run_close_hooks(&self.id).await;
+        self.app.take_close_hooks(&self.id).await;
         let retired = match retiring {
             Some(previous) => previous.shutdown.await,
             None => Ok(()),
         };
         let shutdown = if let Some(mut bound) = bound {
-            bound.settle(&self.id, delete).await;
+            bound.settle(delete).await;
             self.app.forget_decisions(&self.id, &bound.decisions);
             if interrupt { let _ = tokio::time::timeout(Duration::from_secs(5), bound.running.interrupt()).await; }
             bound.running.shutdown().await
@@ -246,10 +246,8 @@ impl CloseSession {
             None if delete => self.app.library().delete(&self.id).map(|()| true),
             None => Ok(false),
         };
-        if result.as_ref().is_ok_and(|closed| *closed) {
-            self.app.publish(AppEvent::Closed { session: self.id.clone() });
-        }
-        result.and(retired).and(shutdown)
+        if result? { self.app.publish(AppEvent::Closed { session: self.id.clone() }); }
+        retired.and(shutdown)
     }
 }
 
@@ -264,16 +262,15 @@ impl Application {
         self.0.sessions.locked().slots.get(id).cloned()
     }
 
+    fn require_slot(&self, id: &str) -> Result<Arc<Slot>> {
+        self.existing_slot(id).ok_or_else(|| missing_binding(id))
+    }
+
     pub fn binding(&self, id: &str) -> Option<Arc<dyn HarnessSession>> { self.existing_slot(id)?.binding() }
 
     pub(crate) fn orchestration_revision(&self, id: &str) -> Option<(Arc<SessionWriter>, Arc<AtomicU64>)> {
-        let slot = self.existing_slot(id)?;
-        let state = slot.state.locked();
-        let bound = state.live()?;
-        Some((bound.writer.clone(), bound.orchestration_revision.clone()))
+        self.with_live(id, |bound| (bound.writer.clone(), bound.orchestration_revision.clone()))
     }
-
-    pub fn session_disconnect(&self, id: &str) -> Option<String> { self.existing_slot(id)?.disconnect_reason() }
 
     pub fn snapshot(&self, id: &str) -> Result<Arc<Dom>> { self.library().load(id) }
 
@@ -289,12 +286,9 @@ impl Application {
             let fresh = self.library().live(id).is_none();
             (fresh, self.library().open(id))
         };
-        let live = match live {
-            Ok(live) => live,
-            Err(error) => { self.prune_slot(id, &slot); return Err(error); }
-        };
+        let live = live.inspect_err(|_| self.prune_slot(id, &slot))?;
         let recovery = rewind::recover(&live);
-        let repair = (|| -> Result<Dom> {
+        let dom = (|| -> Result<Dom> {
             let harness = live.writer.with_dom(|dom| dom.root()?.str_attr(attr::HARNESS).map(str::to_owned));
             let mut dom = match harness.as_deref().and_then(|name| self.adapter(name)) {
                 Some(adapter) => live.restore_fork_lineage(adapter.as_ref())?,
@@ -306,54 +300,44 @@ impl Application {
                 if dom.seq() != live.writer.seq() { dom = live.writer.with_dom(Dom::clone); }
             }
             Ok(dom)
-        })();
-        let dom = match repair {
-            Ok(dom) => dom,
-            Err(error) => {
-                if fresh { let _ = self.library().close(id); }
-                self.prune_slot(id, &slot);
-                return Err(error);
-            }
-        };
+        })().inspect_err(|_| {
+            if fresh { let _ = self.library().close(id); }
+            self.prune_slot(id, &slot);
+        })?;
         Ok(OpenSession { live, dom, recovery })
     }
 
-    async fn ensure_probed(&self, adapter: &dyn Adapter) {
-        let support = adapter.delegation_support();
-        if support.allowed(true).is_empty() { adapter.availability().await; }
-    }
-
-    async fn admit_delegated(&self, adapter: &Arc<dyn Adapter>, access: AccessLevel, cwd: &std::path::Path) -> Result<Option<String>> {
+    async fn admit_delegated(&self, adapter: &dyn Adapter, config: &mut SessionConfig, recorded: Option<&Node>) -> Result<()> {
+        let saved = recorded.and_then(session_controls::permission_ceiling);
+        let Some(access) = config.delegated_access.or(saved) else { return Ok(()) };
+        Errc::InvalidArgument.reject_if(saved.is_some_and(|ceiling| access > ceiling), "access_escalation_denied")?;
+        if recorded.is_none() && let Some(reason) = adapter.interop_restriction() { return fail(Errc::Unsupported, reason); }
+        let cwd = recorded.and_then(|root| root.str_attr(attr::CWD)).filter(|path| !path.is_empty())
+            .map(std::path::Path::new).unwrap_or(&config.cwd);
         let harness = adapter.harness();
-        let config = self.config().load()?;
-        if !config.interop.target(harness) { return fail(Errc::PermissionDenied, "target_disabled"); }
-        if matches!(harness, "claude-code" | "codex" | "opencode") && !adapter.launch_review(cwd)?.is_empty() {
-            return fail(Errc::PermissionDenied, "launch_review_required: start a new delegation to review repository startup files");
-        }
-        self.ensure_probed(adapter.as_ref()).await;
+        let settings = self.config().load_shared()?;
+        if !settings.interop.target(harness) { return fail(Errc::PermissionDenied, "target_disabled"); }
+        Errc::PermissionDenied.reject_if(matches!(harness, "claude-code" | "codex" | "opencode") && !adapter.launch_review(cwd)?.is_empty(),
+            "launch_review_required: start a new delegation to review repository startup files")?;
+        if !adapter.delegation_support().supports_any(true) { adapter.availability().await; }
         let support = adapter.delegation_support();
-        let setting = config.interop.allow_unverified_levels(harness);
-        crate::delegation::select_level(&support, harness, setting, Some(access), AccessLevel::Full).map(|(_, caveat)| caveat).map_err(|code| {
+        let setting = settings.interop.allow_unverified_levels(harness);
+        let (_, caveat) = crate::delegation::select_level(&support, harness, setting, Some(access), AccessLevel::Full).map_err(|code| {
             match adapter.delegation_reason() {
                 Some(reason) if code == "target_access_unsupported" => omgui_util_api::error::err(Errc::Unsupported, format!("target_access_unsupported: {reason}")),
                 _ => omgui_util_api::error::err(if code == "access_escalation_denied" { Errc::InvalidArgument } else { Errc::Unsupported }, code),
             }
-        })
-    }
-
-    pub async fn start(&self, harness: &str, mut config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
-        let saved_approval = session_controls::launch_approval(&config);
-        if config.model.is_none() && config.model_role.is_some() && config.executable.is_none() {
-            config.executable = self.config().load()?.harness.executables.remove(harness);
+        })?;
+        if let Some(root) = recorded {
+            let old = root.str_attr(attr::DELEGATED_ACCESS_CAVEAT);
+            Errc::Unsupported.reject_if(caveat.as_deref() != old && !crate::delegation::legacy_agy_ask_caveat(harness, access, old, caveat.as_deref()),
+                "target_access_unsupported: the delegated access status changed since this session was recorded")?;
+            if let Some(reason) = adapter.interop_restriction() { return fail(Errc::Unsupported, reason); }
         }
-        self.resolve_launch_role(harness, &mut config).await?;
-        let config = self.session_config(harness, config, None);
-        let saved_approval = if harness == "codex" {
-            session_controls::launch_approval(&config)
-        } else {
-            saved_approval
-        };
-        self.start_inner(harness, config, None, saved_approval).await
+        config.delegated_access = Some(access);
+        config.allow_unverified = caveat.is_some();
+        config.delegated_caveat = caveat;
+        Ok(())
     }
 
     pub(super) async fn ensure_native_interop(&self, harness: &str, config: &mut SessionConfig) -> Result<()> {
@@ -363,7 +347,7 @@ impl Application {
             config.app_plan = true;
             return Ok(());
         }
-        let inject = self.config().load()?.interop.inject(harness);
+        let inject = self.config().load_shared()?.interop.inject(harness);
         if config.delegated_access.is_none() && inject { adapter.ensure_capabilities().await; }
         let caps = adapter.capabilities();
         if inject && adapter.caller_restriction().is_none()
@@ -380,173 +364,123 @@ impl Application {
         Ok(())
     }
 
-    async fn stage_binding(&self, harness: &str, config: &mut SessionConfig, app_plan: bool) -> Result<SessionConfig> {
+    async fn stage_binding(&self, harness: &str, config: &mut SessionConfig, app_plan: bool, writer: &Arc<SessionWriter>) -> Result<ManagedLaunch> {
         let mut ordinary = config.clone();
         if app_plan {
             ordinary.app_plan = false;
             self.prepare_native_interop(harness, &mut ordinary).await?;
+        }
+        Ok(self.stage_services(harness, config, app_plan, writer, ordinary))
+    }
+
+    fn stage_services(&self, harness: &str, config: &mut SessionConfig, plan: bool, writer: &Arc<SessionWriter>, ordinary: SessionConfig) -> ManagedLaunch {
+        if plan {
             config.host_tools.clear();
             config.mcp_servers.clear();
         }
-        self.stage_turn_hooks(harness, config);
-        self.stage_btw_events(harness, config);
-        Ok(ordinary)
+        self.stage_hooks(harness, config, true);
+        let sink = Arc::new(BindingSink { writer: writer.clone(), retired: Mutex::new(false) });
+        ManagedLaunch { ordinary, sink }
     }
 
-    pub async fn start_prepared(&self, harness: &str, config: SessionConfig, writer: Arc<SessionWriter>) -> Result<Arc<dyn HarnessSession>> {
-        self.start_inner(harness, config, Some(writer), None).await
-    }
-
-    async fn start_inner(&self, harness: &str, mut config: SessionConfig, writer: Option<Arc<SessionWriter>>,
-        saved_approval: Option<omgui_settings::app::ApprovalPreference>) -> Result<Arc<dyn HarnessSession>>
-    {
+    pub async fn start(&self, harness: &str, mut config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
+        let mut saved_approval = session_controls::launch_approval(&config);
+        self.resolve_launch_role(harness, &mut config).await?;
+        let mut config = self.session_config(harness, config, None);
+        if harness == "codex" { saved_approval = session_controls::launch_approval(&config); }
         let reg = self.require_adapter(harness)?;
         let id = config.session_id.clone();
-        if let Some(access) = config.delegated_access {
-            if let Some(reason) = reg.adapter.interop_restriction() { return fail(Errc::Unsupported, reason); }
-            let caveat = self.admit_delegated(&reg.adapter, access, &config.cwd).await?;
-            config.allow_unverified = caveat.is_some();
-            config.delegated_caveat = caveat;
-        }
+        self.admit_delegated(reg.adapter.as_ref(), &mut config, None).await?;
         let app_plan = configure_plan(&reg, &mut config, None)?;
-        self.launch_inner(&id, None, false, Some(app_plan), async {
-            let (creation, writer) = match writer {
-                Some(writer) => {
-                    if !self.library().live(&id).is_some_and(|live| Arc::ptr_eq(&live.writer, &writer)) {
-                        return fail(Errc::Closed, "the starting journal is no longer open");
-                    }
-                    (None, writer)
-                }
-                None => {
-                    self.prepare_native_interop(harness, &mut config).await?;
-                    let creation = self.library().stage(&id)?;
-                    let writer = creation.writer.clone();
-                    (Some(creation), writer)
-                }
-            };
+        self.launch_inner(&id, LaunchMode::ExpectPlanOnly(app_plan), async {
+            self.prepare_native_interop(harness, &mut config).await?;
+            let creation = self.library().stage(&id)?;
+            let writer = &creation.writer;
             self.add_project_context(&mut config).await;
-            let ordinary = self.stage_binding(harness, &mut config, app_plan).await?;
-            let ceiling = config.delegated_access;
-            let caveat = config.delegated_caveat.clone();
-            let sink = BindingSink::new(&writer);
-            let running = reg.adapter.start(config, sink.clone()).await?;
-            let admission = persist_ceiling(self, &id, &writer, ceiling, &caveat, creation.as_ref())
-                .and_then(|()| session_controls::record_launch_approval(&writer, saved_approval.as_ref()))
+            let launch = self.stage_binding(harness, &mut config, app_plan, writer).await?;
+            let running = reg.adapter.start(config, launch.sink.clone()).await?;
+            let admission = persist_ceiling(self, &id, writer, &launch.ordinary, Some(&creation))
+                .and_then(|()| session_controls::record_launch_approval(writer, saved_approval.as_ref()))
                 .and_then(|()| if app_plan { plan::begin(&writer.with_dom(Dom::clone), writer.as_ref()).map(drop) } else { Ok(()) });
-            if let Err(error) = admission {
-                let _ = running.shutdown().await;
-                return Err(error);
-            }
-            Ok((Arc::from(running), creation, Some(ManagedLaunch { ordinary, sink })))
+            check_admission(running.as_ref(), admission).await?;
+            Ok((Arc::from(running), Some(creation), Some(launch)))
         }).await
     }
 
     pub async fn resume(&self, id: &str, config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
-        self.resume_inner(id, None, config, true).await
-    }
-
-    pub async fn resume_prepared(&self, id: &str, config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
-        self.resume_inner(id, None, config, false).await
+        self.resume_inner(id, None, config).await
     }
 
     pub(super) async fn resume_in(&self, id: &str, expected: &Arc<SessionWriter>, config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
-        self.resume_inner(id, Some(expected), config, true).await
+        self.resume_inner(id, Some(expected), config).await
     }
 
-    async fn resume_inner(&self, id: &str, expected: Option<&Arc<SessionWriter>>, mut config: SessionConfig, interop: bool) -> Result<Arc<dyn HarnessSession>> {
-        self.launch_inner(id, expected, true, None, async {
+    async fn resume_inner(&self, id: &str, expected: Option<&Arc<SessionWriter>>, mut config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
+        self.launch_inner(id, LaunchMode::Resume(expected), async {
             let (live, mut dom) = if let Some(live) = self.library().live(id) {
                 let dom = live.writer.with_dom(Dom::clone);
                 if let Some(reason) = rewind::recovery_block(&dom)? { return fail(Errc::Busy, reason); }
                 (live, dom)
             } else {
-                let OpenSession { live, dom, recovery } = self.open_session(id)?;
-                if let Some(reason) = recovery_block(recovery?.as_ref()) { return fail(Errc::Busy, reason); }
-                (live, dom)
+                self.open_session(id)?.ready()?
             };
-            let harness = dom.root().and_then(|root| root.str_attr(attr::HARNESS)).map(str::to_owned)
-                .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "session has no recorded harness"))?;
+            let missing_harness = || omgui_util_api::error::err(Errc::NotFound, "session has no recorded harness");
+            let root = dom.root().ok_or_else(missing_harness)?;
+            let harness = root.str_attr(attr::HARNESS).ok_or_else(missing_harness)?.to_owned();
             let reg = self.require_adapter(&harness)?;
             config.session_id = id.to_owned();
-            let requested_ceiling = config.delegated_access;
-            let root = dom.root();
-            let saved = root.and_then(|root| root.attr(attr::DELEGATED_ACCESS))
-                .map(|value| value.as_str().and_then(|text| AccessLevel::parse(text).ok()).unwrap_or(AccessLevel::ReadOnly));
-            let saved_caveat = root.and_then(|root| root.str_attr(attr::DELEGATED_ACCESS_CAVEAT)).map(str::to_owned);
-            if let Some(grant) = requested_ceiling.or(saved) {
-                if saved.is_some_and(|ceiling| grant > ceiling) {
-                    return fail(Errc::InvalidArgument, "access_escalation_denied");
-                }
-                let cwd = root.and_then(|root| root.str_attr(attr::CWD)).filter(|path| !path.is_empty())
-                    .map(std::path::Path::new).unwrap_or(&config.cwd);
-                let caveat = self.admit_delegated(&reg.adapter, grant, cwd).await?;
-                if caveat != saved_caveat && !crate::delegation::legacy_agy_ask_caveat(&harness, grant, saved_caveat.as_deref(), caveat.as_deref()) {
-                    return fail(Errc::Unsupported, "target_access_unsupported: the delegated access status changed since this session was recorded");
-                }
-                config.delegated_access = Some(grant);
-                config.allow_unverified = caveat.is_some();
-                config.delegated_caveat = caveat;
-            }
-            if config.delegated_access.is_some() && let Some(reason) = reg.adapter.interop_restriction() {
-                return fail(Errc::Unsupported, reason);
-            }
-            let ceiling = config.delegated_access;
-            let caveat = config.delegated_caveat.clone();
-            persist_ceiling(self, id, &live.writer, ceiling, &caveat, None)?;
+            self.admit_delegated(reg.adapter.as_ref(), &mut config, Some(root)).await?;
+            persist_ceiling(self, id, &live.writer, &config, None)?;
             if live.writer.seq() != dom.seq() { dom = live.writer.with_dom(Dom::clone); }
             let pending_model = session_controls::apply_pending_model(&mut config, &dom);
             let mut config = self.session_config(&harness, config, Some(&dom));
             if let Some(reason) = missing_resume_folder(&config.cwd) { return fail(Errc::NotFound, reason); }
             let app_plan = configure_plan(&reg, &mut config, Some(&dom))?;
-            if interop { self.prepare_native_interop(&harness, &mut config).await?; }
-            let ordinary = self.stage_binding(&harness, &mut config, app_plan).await?;
-            let selected_role = pending_model.then(|| config.model_role.clone()).flatten();
-            let sink = BindingSink::new(&live.writer);
-            let running = reg.adapter.resume(config, &dom, sink.clone()).await?;
+            self.prepare_native_interop(&harness, &mut config).await?;
+            let launch = self.stage_binding(&harness, &mut config, app_plan, &live.writer).await?;
+            let running = reg.adapter.resume(config, &dom, launch.sink.clone()).await?;
             let admission = if app_plan && !running.plan_only() {
                 fail(Errc::Unsupported, "the harness didn't apply the requested Plan restriction")
             } else {
-                let model = if pending_model { session_controls::finish_pending_model(&live.writer, selected_role.as_deref()) } else { Ok(()) };
+                let model = if pending_model { session_controls::finish_pending_model(&live.writer, launch.ordinary.model_role.as_deref()) } else { Ok(()) };
                 model.and_then(|()| if app_plan { plan::rearm(&live.writer) } else { Ok(()) })
             };
-            if let Err(error) = admission {
-                let _ = running.shutdown().await;
-                return Err(error);
-            }
-            Ok((Arc::from(running), None, Some(ManagedLaunch { ordinary, sink })))
+            check_admission(running.as_ref(), admission).await?;
+            Ok((Arc::from(running), None, Some(launch)))
         }).await
     }
 
     pub async fn launch_with(&self, id: &str, start: impl Future<Output = Result<Arc<dyn HarnessSession>>>) -> Result<Arc<dyn HarnessSession>> {
-        self.launch_inner(id, None, false, None, async move { Ok((start.await?, None, None)) }).await
+        self.launch_inner(id, LaunchMode::External, async move { Ok((start.await?, None, None)) }).await
     }
 
-    async fn launch_inner(&self, id: &str, expected: Option<&Arc<SessionWriter>>, reuse: bool, expect_plan: Option<bool>,
-        start: impl Future<Output = Result<(Arc<dyn HarnessSession>, Option<Creating>, Option<ManagedLaunch>)>>
+    async fn launch_inner(&self, id: &str, mode: LaunchMode<'_>,
+        start: impl Future<Output = Result<Launch>>
     ) -> Result<Arc<dyn HarnessSession>> {
         let slot = self.slot(id)?;
         let _lane = slot.lane.write().await;
-        self.launch_locked(&slot, id, expected, reuse, expect_plan, start).await
+        self.launch_locked(&slot, id, mode, start).await
     }
 
-    async fn launch_locked(&self, slot: &Arc<Slot>, id: &str, expected: Option<&Arc<SessionWriter>>, reuse: bool, expect_plan: Option<bool>,
-        start: impl Future<Output = Result<(Arc<dyn HarnessSession>, Option<Creating>, Option<ManagedLaunch>)>>
+    async fn launch_locked(&self, slot: &Arc<Slot>, id: &str, mode: LaunchMode<'_>,
+        start: impl Future<Output = Result<Launch>>
     ) -> Result<Arc<dyn HarnessSession>> {
-        verify_writer(self, id, expected)?;
+        if let LaunchMode::Resume(Some(writer)) = mode { verify_writer(self, id, writer)?; }
         let (retiring, closed) = {
             let mut state = slot.state.locked();
-            if state.closing { return fail(Errc::Closed, "the session is closing"); }
-            if let Some(bound) = state.bound.as_ref().filter(|bound| bound.running.state() != SessionState::Closed) {
-                return if reuse { Ok(bound.running.clone()) } else { fail(Errc::AlreadyExists, "the session is already running") };
-            }
+            state.ensure_open()?;
             if let Some(bound) = &state.bound {
-                state.disconnect = bound.closed_reason();
+                state.disconnect = match bound.closed_reason() {
+                    None if matches!(mode, LaunchMode::Resume(_)) => return Ok(bound.running.clone()),
+                    None => return fail(Errc::AlreadyExists, "the session is already running"),
+                    reason => reason,
+                };
             }
             (state.retiring.as_ref().map(|old| old.shutdown.clone()), state.bound.take())
         };
-        self.run_close_hooks(id).await;
+        self.take_close_hooks(id).await;
         if let Some(mut closed) = closed {
-            closed.settle(id, false).await;
+            closed.settle(false).await;
             self.forget_decisions(id, &closed.decisions);
             self.forget_host_prompts(id);
             let _ = closed.running.shutdown().await;
@@ -559,32 +493,28 @@ impl Application {
         impl Drop for ClearStagedLaunch<'_> {
             fn drop(&mut self) { self.0.state.locked().staged = Staged::default(); }
         }
-        let clear_staged = ClearStagedLaunch(slot);
-        let result = start.await.map(|(running, creation, managed)| {
-            let admission = if expect_plan.is_some_and(|plan| plan != running.plan_only()) {
+        let result = async {
+            let clear_staged = ClearStagedLaunch(slot);
+            let (running, creation, managed) = start.await?;
+            let admission = if let LaunchMode::ExpectPlanOnly(plan) = mode && plan != running.plan_only() {
                 fail(Errc::Unsupported, "the harness didn't apply the requested Plan restriction")
             } else {
                 self.bind_slot(id, slot, running.clone(), creation, managed)
             };
-            (running, admission)
-        });
-        drop(clear_staged);
-        let error = match result {
-            Ok((running, Ok(()))) => return Ok(running),
-            Ok((running, Err(error))) => { let _ = running.shutdown().await; error }
-            Err(error) => error,
-        };
-        if self.library().live(id).is_none() { self.prune_slot(id, slot); }
-        Err(error)
+            drop(clear_staged);
+            check_admission(running.as_ref(), admission).await?;
+            Ok(running)
+        }.await;
+        if result.is_err() && self.library().live(id).is_none() { self.prune_slot(id, slot); }
+        result
     }
 
     fn prune_slot(&self, id: &str, slot: &Arc<Slot>) {
         let mut sessions = self.0.sessions.locked();
-        if Arc::strong_count(slot) == 2 && sessions.slots.get(id).is_some_and(|current| Arc::ptr_eq(current, slot)) {
-            let state = slot.state.locked();
-            if state.unused() {
-                sessions.slots.remove(id);
-            }
+        if Arc::strong_count(slot) == 2 && sessions.slots.get(id).is_some_and(|current| Arc::ptr_eq(current, slot))
+            && slot.state.locked().unused()
+        {
+            sessions.slots.remove(id);
         }
     }
 
@@ -598,14 +528,9 @@ impl Application {
         self.start_orchestration();
         self.start_host_prompts();
         let mut state = slot.state.locked();
-        if state.closing {
-            return fail(Errc::Closed, "the session is closing");
-        }
+        state.ensure_open()?;
         if let Some(bound) = &state.bound {
-            if Arc::ptr_eq(&bound.running, &running) {
-                return Ok(());
-            }
-            return fail(Errc::AlreadyExists, "the session already has a binding");
+            return Errc::AlreadyExists.reject_if(!Arc::ptr_eq(&bound.running, &running), "the session already has a binding");
         }
         let (writer, order) = match creation {
             Some(creation) => {
@@ -620,10 +545,8 @@ impl Application {
         let first_request = state.retiring.as_ref().filter(|old| old.writer.as_ptr() == Arc::as_ptr(&writer))
             .map_or(omgui_core_api::DOCUMENT, |old| old.next_request);
         let ((seq, delegated, orchestration_revision), revisions) = writer.watch(|dom| {
-            let root = dom.root();
-            let delegated = root.is_some_and(|node| node.attr(attr::DELEGATED_ACCESS).is_some());
             let revision = Arc::new(AtomicU64::new(dom.seq()));
-            ((dom.seq(), delegated, revision.clone()), (order.clone(), revision))
+            ((dom.seq(), crate::delegated(dom), revision.clone()), (order.clone(), revision))
         }, Change::project, |batch: &mut Revision, (order, revision), dom, patches, changes| {
             if patches.iter().any(|p| !matches!(p.op, Op::Append { .. })) {
                 revision.store(dom.seq(), Ordering::Relaxed);
@@ -634,13 +557,13 @@ impl Application {
         let decisions = self.install_decision_watch(id, &running, &writer, delegated, first_request);
         let prompts = PromptQueue::default();
         let observer = BindingObserver {
-            id: id.to_owned(), running: running.clone(), writer: writer.clone(),
+            state: Arc::downgrade(&slot.state), running: running.clone(), writer: writer.clone(),
             decisions: decisions.clone(), changed: prompts.changed.clone(), order,
         };
-        let task = tokio::spawn(observer.run(Arc::downgrade(&self.0), seq, revisions, ready));
+        let task = OwnedTask::new(tokio::spawn(observer.run(Arc::downgrade(&self.0), seq, revisions, ready)));
         let exit_observer = {
-            let (app, id, binding) = (Arc::downgrade(&self.0), id.to_owned(), Arc::clone(&running));
-            tokio::spawn(async move {
+            let (app, id, binding) = (Arc::downgrade(&self.0), decisions.id.clone(), Arc::clone(&running));
+            OwnedTask::new(tokio::spawn(async move {
                 binding.wait_closed().await;
                 let Some(app) = app.upgrade().map(Application) else { return; };
                 let Some(slot) = app.existing_slot(&id) else { return; };
@@ -649,17 +572,15 @@ impl Application {
                         if let Err(error) = close.finish(false, false).await { tracing::warn!(%id, %error, "closing exited harness"); }
                     });
                 }
-            }).abort_handle()
+            }))
         };
         let Staged { policy, lsp, btw: events } = std::mem::take(&mut state.staged);
         let btw = Arc::new(Mutex::new(Vec::new()));
-        let btw_observer = events.map(|rx| {
-            spawn_btw_observer(Arc::clone(&running), Arc::clone(&btw), rx)
-        });
+        let btw_observer = events.map(|rx| spawn_btw_observer(running.clone(), btw.clone(), rx));
         state.disconnect = None;
         state.bound = Some(Bound {
-            running: running.clone(), writer, managed, lsp, decisions, orchestration_revision, turn_policy: Arc::new(Mutex::new(policy)),
-            observer: task.abort_handle(), exit_observer, answer: Arc::default(), prompts, btw, btw_observer,
+            running, writer, managed, lsp, decisions, orchestration_revision, turn_policy: Arc::new(Mutex::new(policy)),
+            _observers: (btw_observer, task, exit_observer), answer: Arc::default(), prompts, btw,
         });
         drop(state);
         self.publish(AppEvent::Bound { session: id.to_owned() });
@@ -669,12 +590,11 @@ impl Application {
 
     pub fn retire(&self, id: &str, running: &Arc<dyn HarnessSession>) -> Option<Retirement> {
         let slot = self.existing_slot(id)?;
-        let mut state = slot.state.locked();
-        let bound = state.bound.take_if(|bound| Arc::ptr_eq(&bound.running, running))?;
-        Some(self.retire_locked(id, state, bound).0)
+        self.retire_locked(id, slot.state.locked(), running).map(|(shutdown, _)| shutdown)
     }
 
-    fn retire_locked(&self, id: &str, mut state: std::sync::MutexGuard<'_, SlotState>, mut bound: Bound) -> (Retirement, Option<SessionConfig>) {
+    fn retire_locked(&self, id: &str, mut state: std::sync::MutexGuard<'_, SlotState>, running: &Arc<dyn HarnessSession>) -> Option<(Retirement, Option<SessionConfig>)> {
+        let mut bound = state.bound.take_if(|bound| Arc::ptr_eq(&bound.running, running))?;
         state.disconnect = bound.closed_reason();
         let decisions = Arc::clone(&bound.decisions);
         let ordinary = bound.stop_requests();
@@ -682,76 +602,71 @@ impl Application {
         let next_request = bound.writer.with_dom(Dom::next_id);
         decisions.retire(next_request);
         let previous = state.retiring.take();
-        let session = id.to_owned();
         let hooks = self.take_close_hooks(id);
         let retire = async move {
             if let Some(previous) = previous { let _ = previous.shutdown.await; }
-            futures::future::join_all(hooks.into_iter().map(|hook| hook())).await;
-            bound.settle(&session, false).await;
+            hooks.await;
+            bound.settle(false).await;
             bound.running.shutdown().await
         }.boxed().shared();
         state.retiring = Some(Retiring { shutdown: retire.clone(), writer, next_request });
         drop(state);
-        self.forget_decisions(id, &decisions);
-        self.forget_host_prompts(id);
-        self.publish(AppEvent::Unbound { session: id.to_owned() });
-        (retire, ordinary)
+        self.publish_unbound(id, &decisions);
+        Some((retire, ordinary))
     }
 
     pub(super) async fn unbind_closed(&self, id: &str) {
-        self.run_close_hooks(id).await;
+        self.take_close_hooks(id).await;
         let closed = self.existing_slot(id).and_then(|slot| slot.state.locked().bound.take());
         if let Some(mut bound) = closed {
-            bound.settle(id, false).await;
-            self.forget_decisions(id, &bound.decisions);
-            self.forget_host_prompts(id);
-            self.publish(AppEvent::Unbound { session: id.to_owned() });
+            bound.settle(false).await;
+            self.publish_unbound(id, &bound.decisions);
         }
+    }
+
+    fn publish_unbound(&self, id: &str, decisions: &Arc<DecisionWatch>) {
+        self.forget_decisions(id, decisions);
+        self.forget_host_prompts(id);
+        self.publish(AppEvent::Unbound { session: id.to_owned() });
     }
 
     pub(super) fn stage_turn_hooks(&self, harness: &str, config: &mut SessionConfig) {
-        if let Some(slot) = self.existing_slot(&config.session_id) {
-            let hooks = self.create_turn_hooks(harness, config);
-            let lsp = self.stage_lsp(harness, config);
-            let mut state = slot.state.locked();
-            state.staged.policy.hooks = hooks;
-            state.staged.lsp = lsp;
-        }
+        self.stage_hooks(harness, config, false);
     }
 
-    pub(super) fn stage_btw_events(&self, harness: &str, config: &mut SessionConfig) {
-        if config.session_events.is_some()
-            || config.delegated_access.is_some()
-            || !self.registered(harness).is_some_and(|reg| reg.adapter.capabilities().has(Feature::SessionExtras))
-        {
-            return;
-        }
-        if let Some(slot) = self.existing_slot(&config.session_id) {
+    pub(super) fn supports_btw(&self, harness: &str) -> bool {
+        self.adapter(harness).is_some_and(|adapter| adapter.capabilities().has(Feature::SessionExtras))
+    }
+
+    pub(super) fn stage_hooks(&self, harness: &str, config: &mut SessionConfig, with_btw: bool) {
+        let Some(slot) = self.existing_slot(&config.session_id) else { return };
+        let hooks = self.create_turn_hooks(harness, config);
+        let lsp = self.stage_lsp(harness, config);
+        let btw = with_btw && config.session_events.is_none() && config.delegated_access.is_none() && self.supports_btw(harness);
+        let mut state = slot.state.locked();
+        state.staged.policy.hooks = hooks;
+        state.staged.lsp = lsp;
+        if btw {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             config.session_events = Some(tx);
-            slot.state.locked().staged.btw = Some(rx);
+            state.staged.btw = Some(rx);
         }
     }
 
     pub(crate) fn bound_btw_handle(&self, id: &str) -> Option<(Arc<dyn HarnessSession>, BtwHistory)> {
-        let slot = self.existing_slot(id)?;
-        let state = slot.state.locked();
-        let bound = state.live()?;
-        Some((Arc::clone(&bound.running), Arc::clone(&bound.btw)))
+        self.with_live(id, |bound| (bound.running.clone(), bound.btw.clone()))
     }
 
     pub(super) fn turn_policy(&self, id: &str, expected: &Arc<dyn HarnessSession>) -> Option<Arc<Mutex<TurnPolicy>>> {
         let slot = self.existing_slot(id)?;
-        let state = slot.state.locked();
+        let mut state = slot.state.locked();
         if state.closing { return None; }
-        state.bound.as_ref().filter(|bound| Arc::ptr_eq(&bound.running, expected)).map(|bound| bound.turn_policy.clone())
+        Some(state.selected_mut(expected)?.turn_policy.clone())
     }
 
-    pub fn binding_and_writer(&self, id: &str) -> Option<(Arc<dyn HarnessSession>, Arc<SessionWriter>)> {
+    fn with_live<T>(&self, id: &str, visit: impl FnOnce(&mut Bound) -> T) -> Option<T> {
         let slot = self.existing_slot(id)?;
-        let state = slot.state.locked();
-        let bound = state.live()?;
-        Some((bound.running.clone(), bound.writer.clone()))
+        slot.state.locked().live().map(visit)
     }
 
     pub async fn send(&self, id: &str, prompt: Prompt) -> Result<()> {
@@ -763,26 +678,8 @@ impl Application {
     }
 
     pub async fn send_with_mode(&self, id: &str, prompt: Prompt, mode: Option<PromptMode>) -> Result<PromptDelivery, DeliveryError> {
-        self.send_inner(id, (None, None), true, prompt, None, mode).await
-    }
-
-    pub(super) async fn send_in(&self, id: &str, expected: &Arc<SessionWriter>, prompt: Prompt) -> Result<()> {
-        self.send_inner(id, (None, Some(expected)), true, prompt, None, None).await.map(drop).map_err(DeliveryError::into_error)
-    }
-
-    pub async fn send_bound(&self, id: &str, binding: &Arc<dyn HarnessSession>, prompt: Prompt, shell: Option<(String, bool)>) -> Result<()> {
-        self.send_inner(id, (Some(binding), None), false, prompt, shell, None).await.map(drop).map_err(DeliveryError::into_error)
-    }
-
-    pub async fn send_prepared(&self, id: &str, prompt: Prompt, shell: Option<(String, bool)>) -> Result<()> {
-        self.send_inner(id, (None, None), false, prompt, shell, None).await.map(drop).map_err(DeliveryError::into_error)
-    }
-
-    async fn send_inner(&self, id: &str, (expected, writer): (Option<&Arc<dyn HarnessSession>>, Option<&Arc<SessionWriter>>),
-        orchestrate: bool, prompt: Prompt, shell: Option<(String, bool)>, mode: Option<PromptMode>) -> Result<PromptDelivery, DeliveryError>
-    {
         use DeliveryError::Rejected;
-        let slot = self.existing_slot(id).ok_or_else(|| Rejected(missing_binding(id)))?;
+        let slot = self.require_slot(id).map_err(Rejected)?;
         let target = match mode {
             Some(PromptMode::Steer { turn }) => {
                 let (binding, live) = self.running_journal(id, &slot).map_err(Rejected)?;
@@ -790,16 +687,32 @@ impl Application {
                 PromptTarget::Steer(binding, active)
             }
             Some(PromptMode::Queue) => PromptTarget::Queue(&slot),
-            None if orchestrate => PromptTarget::Send,
-            None => PromptTarget::Prepared(shell),
+            None => PromptTarget::Send(None),
         };
+        self.send_inner(id, &slot, prompt, target).await
+    }
+
+    pub(super) async fn send_in(&self, id: &str, expected: &Arc<SessionWriter>, prompt: Prompt) -> Result<()> {
+        self.send_to(id, prompt, PromptTarget::Send(Some(expected))).await
+    }
+
+    pub async fn send_bound(&self, id: &str, binding: &Arc<dyn HarnessSession>, prompt: Prompt, shell: Option<(String, bool)>) -> Result<()> {
+        self.send_to(id, prompt, PromptTarget::Prepared(Some(binding), shell)).await
+    }
+
+    pub async fn send_prepared(&self, id: &str, prompt: Prompt, shell: Option<(String, bool)>) -> Result<()> {
+        self.send_to(id, prompt, PromptTarget::Prepared(None, shell)).await
+    }
+
+    async fn send_to(&self, id: &str, prompt: Prompt, target: PromptTarget<'_>) -> Result<()> {
+        let slot = self.require_slot(id)?;
+        self.send_inner(id, &slot, prompt, target).await.map(drop).map_err(DeliveryError::into_error)
+    }
+
+    async fn send_inner(&self, id: &str, slot: &Slot, prompt: Prompt, target: PromptTarget<'_>) -> Result<PromptDelivery, DeliveryError> {
         let _serial = slot.send.lock().await;
         let _lane = slot.lane.read().await;
-        let (running, live) = self.running_journal(id, &slot).map_err(Rejected)?;
-        check_binding(&running, expected).map_err(Rejected)?;
-        if writer.is_some_and(|expected| !Arc::ptr_eq(expected, &live.writer)) {
-            return Err(Rejected(omgui_util_api::error::err(Errc::Conflict, "the selected journal was replaced")));
-        }
+        let (running, live) = self.running_journal(id, slot).map_err(DeliveryError::Rejected)?;
         self.dispatch_prompt(id, &running, &live, prompt, target).await
     }
 
@@ -811,28 +724,32 @@ impl Application {
             if dom.waiting_decisions().any(|node| plan::is_app_plan(dom, node.id)) { return fail(Errc::Busy, "Answer the plan review before sending another prompt"); }
             Ok(true)
         })?;
-        if running.plan_only() != plan {
-            return fail(Errc::Conflict, "Plan mode isn't enforced by the running process. Leave and re-enter Plan mode, then send again.");
-        }
+        Errc::Conflict.reject_if(running.plan_only() != plan,
+            "Plan mode isn't enforced by the running process. Leave and re-enter Plan mode, then send again.")?;
         if plan && shell { return fail(Errc::PermissionDenied, "Shell commands are blocked in Plan mode"); }
         Ok(plan)
     }
 
     fn check_live_plan(&self, reg: &RegisteredAdapter, harness: &str, running: &dyn HarnessSession, dom: &Dom) -> Result<()> {
-        let pref = session_controls::journal_approval(dom).or_else(|| self.config().load().ok()?.harness.approval_modes.remove(harness));
-        check_plan(reg, Some(running), Some(dom), pref.as_ref().map(|p| p.mode.as_str()), pref.as_ref().map(|p| p.selection.as_str()))
+        let pref = session_controls::journal_approval(dom).or_else(|| self.config().load_shared().ok()?.harness.approval_modes.get(harness).cloned());
+        check_plan(reg, Some(running), Some(dom), pref.as_ref())
     }
 
     async fn dispatch_prompt(&self, id: &str, running: &Arc<dyn HarnessSession>, live: &Live,
         mut prompt: Prompt, target: PromptTarget<'_>) -> Result<PromptDelivery, DeliveryError>
     {
         use DeliveryError::{Rejected, Uncertain};
-        use std::ops::ControlFlow;
-        let shell = matches!(target, PromptTarget::Prepared(Some(_)));
+        match target {
+            PromptTarget::Prepared(expected, _) => check_binding(running, expected).map_err(Rejected)?,
+            PromptTarget::Send(Some(writer)) if !Arc::ptr_eq(writer, &live.writer) =>
+                return Err(Rejected(omgui_util_api::error::err(Errc::Conflict, "the selected journal was replaced"))),
+            _ => {}
+        }
+        let shell = matches!(target, PromptTarget::Prepared(_, Some(_)));
         let plan = self.check_send_plan(running.as_ref(), live, shell).map_err(Rejected)?;
         let reserve = || self.reserve_delegated_turn(id).map_err(|reason| Rejected(omgui_util_api::error::err(Errc::Busy, reason)));
         let shell = match target {
-            PromptTarget::Prepared(shell) => shell,
+            PromptTarget::Prepared(_, shell) => shell,
             PromptTarget::Steer(binding, turn) => {
                 check_binding(running, Some(&binding)).map_err(Rejected)?;
                 steering_turn(running.as_ref(), &live.writer, Some(turn)).map_err(Rejected)?;
@@ -841,12 +758,11 @@ impl Application {
                 if plan { prompt.text = plan::wrap_prompt(&prompt.text); }
                 return running.steer_with_delivery(turn, prompt).await.map(|()| PromptDelivery::Sent);
             }
-            PromptTarget::Send | PromptTarget::Queue(_) => {
-                if let PromptTarget::Queue(slot) = target {
-                    match self.admit_prompt(id, slot, running, &live.writer, prompt)? {
-                        ControlFlow::Break(queued) => return Ok(queued),
-                        ControlFlow::Continue(ready) => prompt = ready,
-                    }
+            PromptTarget::Send(_) | PromptTarget::Queue(_) => {
+                if let PromptTarget::Queue(slot) = target
+                    && let Some(queued) = self.admit_prompt(id, slot, running, &live.writer, &mut prompt)?
+                {
+                    return Ok(queued);
                 }
                 reserve()?;
                 self.prepare_orchestrated_prompt(id, &mut prompt);
@@ -868,8 +784,7 @@ impl Application {
         if result.is_err() {
             self.clear_orchestration_send(id);
             if let Some(policy) = turn_policy { policy.locked().hooks.clear_rules(); }
-        }
-        if result.is_ok() && let Some(root) = role_note && let Err(error) = session_controls::finish_role_note(&live.writer, root) {
+        } else if let Some(root) = role_note && let Err(error) = session_controls::finish_role_note(&live.writer, root) {
             tracing::warn!(%error, "could not clear delivered role note");
         }
         result.map(|()| PromptDelivery::Sent)
@@ -879,12 +794,8 @@ impl Application {
         self.interrupt_inner(id, None).await
     }
 
-    pub async fn interrupt_bound(&self, id: &str, binding: &Arc<dyn HarnessSession>) -> Result<()> {
-        self.interrupt_inner(id, Some(binding)).await
-    }
-
     async fn interrupt_inner(&self, id: &str, expected: Option<&Arc<dyn HarnessSession>>) -> Result<()> {
-        let slot = self.existing_slot(id).ok_or_else(|| missing_binding(id))?;
+        let slot = self.require_slot(id)?;
         let _lane = slot.lane.read().await;
         let (running, _) = self.running_journal(id, &slot)?;
         check_binding(&running, expected)?;
@@ -892,46 +803,36 @@ impl Application {
     }
 
     pub(crate) async fn dispatch_answer(&self, id: &str, claim: &mut crate::decision::DispatchClaim) -> Result<()> {
-        let slot = self.existing_slot(id).ok_or_else(|| missing_binding(id))?;
+        let slot = &self.require_slot(id)?;
         let decision = claim.decision();
-        let app_plan = slot.binding().is_some_and(|running| {
-            self.registered(running.harness()).is_some_and(|reg| {
-                self.library().live(id).is_some_and(|live| live.writer.with_dom(|dom| app_plan_active(&reg, dom) && plan::is_app_plan(dom, decision)))
-            })
+        let exclusive = slot.binding().and_then(|running| self.registered(running.harness())).is_some_and(|reg| {
+            self.library().live(id).is_some_and(|live| live.writer.with_dom(|dom| app_plan_active(&reg, dom) && plan::is_app_plan(dom, decision)))
         });
-        if app_plan {
-            let _lane = slot.lane.write().await;
-            return self.answer_decision(id, &slot, claim, true).await;
-        }
-        let _lane = slot.lane.read().await;
-        self.answer_decision(id, &slot, claim, false).await
-    }
-
-    async fn answer_decision(&self, id: &str, slot: &Arc<Slot>, claim: &mut crate::decision::DispatchClaim, exclusive: bool) -> Result<()> {
+        let _lane = if exclusive {
+            futures::future::Either::Left(slot.lane.write().await)
+        } else {
+            futures::future::Either::Right(slot.lane.read().await)
+        };
         let (running, live) = self.running_journal(id, slot)?;
         if !claim.matches_binding(&running, &live.writer) { return fail(Errc::Conflict, "the selected binding was replaced"); }
         let serial = answer_lock(slot, &running)?;
         let answer_guard = serial.lock().await;
         {
-            let state = slot.state.locked();
-            if !state.live().is_some_and(|current| Arc::ptr_eq(&current.running, &running)) {
-                return fail(Errc::Closed, "the selected binding was retired");
-            }
-            verify_writer(self, id, Some(&live.writer))?;
+            let mut state = slot.state.locked();
+            Errc::Closed.reject_if(!state.current(&running), "the selected binding was retired")?;
+            verify_writer(self, id, &live.writer)?;
         }
-        let decision = claim.decision();
         let executes = exclusive && claim.manual_answer().is_some_and(|answer|
             answer.values.first().is_some_and(|value| value == answer::APPROVE || value == answer::EDIT));
         let busy = executes && binding_busy(slot, &running);
         let restricted = running.plan_only();
         let (app_plan, answer) = live.writer.with_dom(|dom| -> Result<_> {
-            let node = dom.get(decision).filter(|n| waiting(n)).ok_or_else(|| omgui_util_api::error::err(Errc::Conflict, "the decision is no longer waiting"))?;
+            let node = crate::decision::waiting(dom, decision)?;
             let planning = self.registered(running.harness()).is_some_and(|reg| app_plan_active(&reg, dom));
             let review = plan::is_app_plan(dom, decision);
             if planning && review {
-                if !restricted {
-                    return fail(Errc::Conflict, "Plan mode isn't enforced by the running process. Leave and re-enter Plan mode, then answer the review.");
-                }
+                Errc::Conflict.reject_if(!restricted,
+                    "Plan mode isn't enforced by the running process. Leave and re-enter Plan mode, then answer the review.")?;
                 if executes { plan_transition_ready(dom, Some(decision), busy)?; }
             }
             let denial = planning.then(|| plan::verdict(node)).flatten();
@@ -962,9 +863,8 @@ impl Application {
         decision: NodeId, by: &str, verdict: plan::Verdict) -> Result<()> {
         let dom = live.writer.with_dom(Dom::clone);
         let reg = self.require_adapter(running.harness())?;
-        if !app_plan_active(&reg, &dom) || !dom.get(decision).is_some_and(waiting) {
-            return fail(Errc::Conflict, "the plan review is no longer waiting");
-        }
+        Errc::Conflict.reject_if(!app_plan_active(&reg, &dom) || !dom.get(decision).is_some_and(Node::is_waiting_decision),
+            "the plan review is no longer waiting")?;
         let executes = matches!(&verdict, plan::Verdict::Approve | plan::Verdict::Edit(_));
         if executes { plan_transition_ready(&dom, Some(decision), binding_busy(slot, running))?; }
         let by = if by.is_empty() { self.node() } else { by };
@@ -980,13 +880,12 @@ impl Application {
     }
 
     pub async fn set_mode(&self, id: &str, mode: SessionMode) -> Result<()> {
-        let slot = self.existing_slot(id).ok_or_else(|| missing_binding(id))?;
+        let slot = self.require_slot(id)?;
         let _lane = slot.lane.write().await;
         let live = self.library().live(id).ok_or_else(|| missing_binding(id))?;
         let dom = live.writer.with_dom(Dom::clone);
-        let root = dom.root().ok_or_else(|| missing_binding(id))?;
-        let harness = root.str_attr(attr::HARNESS).ok_or_else(|| missing_binding(id))?.to_owned();
-        let reg = self.require_adapter(&harness)?;
+        let harness = dom.root().and_then(|root| root.str_attr(attr::HARNESS)).ok_or_else(|| missing_binding(id))?;
+        let reg = self.require_adapter(harness)?;
         let running = slot.binding();
         if reg.adapter.capabilities().has(Feature::PlanMode) {
             return running.ok_or_else(|| missing_binding(id))?.set_mode(mode).await;
@@ -994,13 +893,11 @@ impl Application {
         let active = app_plan_active(&reg, &dom);
         let restricted = running.as_ref().is_some_and(|running| running.plan_only());
         match mode {
-            SessionMode::Plan if restricted => Ok(()),
-            SessionMode::Plan => {
+            SessionMode::Plan if !restricted => {
                 let running = running.ok_or_else(|| missing_binding(id))?;
-                if running.state() != SessionState::Idle || running.has_pending_input() || slot.has_queued(&running) || crate::delegation::sessions::dom_busy(&dom) {
-                    return fail(Errc::Busy, "Wait until the current turn ends");
-                }
-                self.check_live_plan(&reg, &harness, running.as_ref(), &dom)?;
+                session_controls::idle(running.as_ref())?;
+                Errc::Busy.reject_if(slot.has_queued(&running) || crate::delegation::sessions::dom_busy(&dom), session_controls::WAIT_FOR_TURN)?;
+                self.check_live_plan(&reg, harness, running.as_ref(), &dom)?;
                 self.swap_restriction(&slot, id, &running, &reg, true).await?;
                 plan::begin(&live.writer.with_dom(Dom::clone), live.writer.as_ref())?;
                 Ok(())
@@ -1018,11 +915,9 @@ impl Application {
 
     async fn swap_restriction(&self, slot: &Arc<Slot>, id: &str, running: &Arc<dyn HarnessSession>, reg: &RegisteredAdapter, plan: bool) -> Result<()> {
         let base = {
-            let mut state = slot.state.locked();
-            if state.closing { return fail(Errc::Closed, "the session is closing"); }
-            let bound = state.bound.take_if(|bound| Arc::ptr_eq(&bound.running, running))
-                .ok_or_else(|| missing_binding(id))?;
-            self.retire_locked(id, state, bound).1
+            let state = slot.state.locked();
+            state.ensure_open()?;
+            self.retire_locked(id, state, running).ok_or_else(|| missing_binding(id))?.1
         };
         let harness = reg.adapter.harness();
         let start = async {
@@ -1053,17 +948,13 @@ impl Application {
             config.app_plan = plan;
             config.mode = reg.adapter.launch_session_mode(None);
             if plan {
-                check_plan(reg, None, Some(&dom), config.approval_mode.as_deref(), config.approval_selection.as_deref())?;
-                config.host_tools.clear();
-                config.mcp_servers.clear();
+                check_plan(reg, None, Some(&dom), session_controls::approval_preference(&config).as_ref())?;
             }
-            self.stage_turn_hooks(harness, &mut config);
-            self.stage_btw_events(harness, &mut config);
-            let sink = BindingSink::new(&live.writer);
-            let running = reg.adapter.resume(config, &dom, sink.clone()).await?;
-            Ok((Arc::from(running), None, Some(ManagedLaunch { ordinary, sink })))
+            let launch = self.stage_services(harness, &mut config, plan, &live.writer, ordinary);
+            let running = reg.adapter.resume(config, &dom, launch.sink.clone()).await?;
+            Ok((Arc::from(running), None, Some(launch)))
         };
-        self.launch_locked(slot, id, None, false, Some(plan), start).await.map(drop)
+        self.launch_locked(slot, id, LaunchMode::ExpectPlanOnly(plan), start).await.map(drop)
     }
 
     fn begin_close(&self, id: &str, slot: Arc<Slot>, expected: Option<&Arc<dyn HarnessSession>>) -> Result<CloseSession> {
@@ -1071,7 +962,7 @@ impl Application {
             let mut state = slot.state.locked();
             if state.closing { return fail(Errc::Busy, "the session is already closing"); }
             if let Some(binding) = expected {
-                let Some(bound) = state.bound.as_mut().filter(|bound| Arc::ptr_eq(&bound.running, binding)) else {
+                let Some(bound) = state.selected_mut(binding) else {
                     return fail(Errc::Conflict, "the selected binding was retired");
                 };
                 bound.prompts.reject_undelivered(&bound.writer);
@@ -1109,53 +1000,51 @@ impl Application {
                 }
             }
         })).await;
-        results.into_iter().find(|result| result.is_err()).unwrap_or(Ok(()))
+        results.into_iter().collect()
     }
 
     pub(super) fn running_journal(&self, id: &str, slot: &Slot) -> Result<(Arc<dyn HarnessSession>, Live)> {
-        let running = slot.binding().ok_or_else(|| {
-            slot.disconnect_reason().map_or_else(|| missing_binding(id), |reason| omgui_util_api::error::err(Errc::Closed, reason))
-        })?;
+        let running = {
+            let mut state = slot.state.locked();
+            let Some(bound) = state.live() else {
+                if let Some(reason) = state.disconnect_reason() { return fail(Errc::Closed, reason); }
+                return Err(missing_binding(id));
+            };
+            bound.running.clone()
+        };
         let live = self.library().live(id).ok_or_else(|| missing_binding(id))?;
         if let Some(reason) = live.writer.with_dom(rewind::recovery_block)? { return fail(Errc::Busy, reason); }
         Ok((running, live))
     }
 }
 
-pub(super) fn check_binding(running: &Arc<dyn HarnessSession>, expected: Option<&Arc<dyn HarnessSession>>) -> Result<()> {
-    if expected.is_some_and(|expected| !Arc::ptr_eq(running, expected)) { return fail(Errc::Conflict, "the selected binding was replaced"); }
-    Ok(())
+fn check_binding(running: &Arc<dyn HarnessSession>, expected: Option<&Arc<dyn HarnessSession>>) -> Result<()> {
+    Errc::Conflict.reject_if(expected.is_some_and(|expected| !Arc::ptr_eq(running, expected)), "the selected binding was replaced")
 }
 
-fn missing_binding(id: &str) -> Error { omgui_util_api::error::err(Errc::Closed, format!("Session {id} isn't running")) }
+pub(super) fn missing_binding(id: &str) -> Error { omgui_util_api::error::err(Errc::Closed, format!("Session {id} isn't running")) }
 
 fn steering_turn(running: &dyn HarnessSession, writer: &SessionWriter, expected: Option<NodeId>) -> Result<NodeId> {
     let state = running.state();
     writer.with_dom(|dom| {
-        if state == SessionState::Waiting || dom.waiting_decisions().len() != 0 {
-            return fail(Errc::Busy, "Answer the pending decision before steering the current turn.");
-        }
+        Errc::Busy.reject_if(state == SessionState::Waiting || dom.waiting_decisions().len() != 0,
+            "Answer the pending decision before steering the current turn.")?;
         if state == SessionState::Running
-            && let Some(turn) = crate::delegation::sessions::turns(dom).next_back()
+            && let Some(turn) = dom.turns().next_back()
                 .filter(|turn| turn.str_attr(attr::STATUS) == Some(TurnStatus::Running.as_str()))
         {
-            if expected.is_some_and(|expected| expected != turn.id) {
-                return fail(Errc::Conflict, "The selected turn has already ended. Use Send or Queue instead.");
-            }
+            Errc::Conflict.reject_if(expected.is_some_and(|expected| expected != turn.id),
+                "The selected turn has already ended. Use Send or Queue instead.")?;
             return Ok(turn.id);
         }
         fail(Errc::Busy, "There is no active turn to steer. Use Send or Queue instead.")
     })
 }
 
-fn waiting(node: &omgui_core_api::Node) -> bool { node.is_waiting_decision() }
-
 fn plan_transition_ready(dom: &Dom, exclude: Option<NodeId>, busy: bool) -> Result<()> {
     let other_waiting = dom.waiting_decisions().any(|node| Some(node.id) != exclude && !plan::is_app_plan(dom, node.id));
-    if other_waiting || busy || crate::delegation::sessions::dom_busy(dom) {
-        return fail(Errc::Busy, "Wait until the current turn ends and answer the pending decision before changing Plan mode");
-    }
-    Ok(())
+    Errc::Busy.reject_if(other_waiting || busy || crate::delegation::sessions::dom_busy(dom),
+        "Wait until the current turn ends and answer the pending decision before changing Plan mode")
 }
 
 fn binding_busy(slot: &Slot, running: &Arc<dyn HarnessSession>) -> bool {
@@ -1163,58 +1052,59 @@ fn binding_busy(slot: &Slot, running: &Arc<dyn HarnessSession>) -> bool {
 }
 
 fn answer_lock(slot: &Slot, running: &Arc<dyn HarnessSession>) -> Result<Arc<AsyncMutex<()>>> {
-    slot.state.locked().bound.as_ref().filter(|b| Arc::ptr_eq(&b.running, running)).map(|b| b.answer.clone())
+    slot.state.locked().selected_mut(running).map(|bound| bound.answer.clone())
         .ok_or_else(|| omgui_util_api::error::err(Errc::Closed, "the selected binding was retired"))
 }
 
-pub(super) fn recovery_block(recovery: Option<&rewind::Recovery>) -> Option<&'static str> {
-    match recovery {
-        Some(rewind::Recovery::Unconfirmed { .. }) => Some("Resolve the previous rewind before using this session"),
-        Some(rewind::Recovery::DeliveryUncertain { .. }) => Some("Resolve the recovered draft delivery before using this session"),
-        _ => None,
+impl OpenSession {
+    pub(super) fn ready(self) -> Result<(Live, Dom)> {
+        match self.recovery? {
+            Some(rewind::Recovery::Unconfirmed { .. }) => fail(Errc::Busy, "Resolve the previous rewind before using this session"),
+            Some(rewind::Recovery::DeliveryUncertain { .. }) => fail(Errc::Busy, "Resolve the recovered draft delivery before using this session"),
+            _ => Ok((self.live, self.dom)),
+        }
     }
 }
 
+fn plan_requested(dom: &Dom) -> bool {
+    dom.root().is_some_and(|node| node.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str()))
+}
+
 fn app_plan_active(adapter: &RegisteredAdapter, dom: &Dom) -> bool {
-    !adapter.adapter.capabilities().has(Feature::PlanMode) && dom.root().is_some_and(|node| node.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str()))
+    !adapter.adapter.capabilities().has(Feature::PlanMode) && plan_requested(dom)
 }
 
 fn configure_plan(reg: &RegisteredAdapter, config: &mut SessionConfig, dom: Option<&Dom>) -> Result<bool> {
-    let plan = !reg.adapter.capabilities().has(Feature::PlanMode) && (config.app_plan || config.mode == Some(SessionMode::Plan)
-        || dom.and_then(Dom::root).is_some_and(|root| root.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str())));
+    let plan = !reg.adapter.capabilities().has(Feature::PlanMode)
+        && (config.app_plan || config.mode == Some(SessionMode::Plan) || dom.is_some_and(plan_requested));
     if plan {
-        check_plan(reg, None, dom, config.approval_mode.as_deref(), config.approval_selection.as_deref())?;
+        check_plan(reg, None, dom, session_controls::approval_preference(config).as_ref())?;
         config.app_plan = true;
         config.mode = reg.adapter.launch_session_mode(None);
     }
     Ok(plan)
 }
 
-fn check_plan(adapter: &RegisteredAdapter, running: Option<&dyn HarnessSession>, dom: Option<&Dom>, mode: Option<&str>, selection: Option<&str>) -> Result<()> {
-    let pref = mode.map(|mode| omgui_settings::app::ApprovalPreference { mode: mode.to_owned(), selection: selection.unwrap_or_default().to_owned() });
-    let effective = effective_access(adapter.adapter.as_ref(), adapter.approval_modes, running, dom, pref.as_ref());
+fn check_plan(adapter: &RegisteredAdapter, running: Option<&dyn HarnessSession>, dom: Option<&Dom>, pref: Option<&omgui_settings::app::ApprovalPreference>) -> Result<()> {
+    let effective = effective_access(adapter.adapter.as_ref(), adapter.approval_modes, running, dom, pref);
     if let Some(reason) = plan_access_block(false, adapter.approval_modes, &effective) { return fail(Errc::PermissionDenied, reason); }
     Ok(())
 }
 
-fn verify_writer(app: &Application, id: &str, expected: Option<&Arc<SessionWriter>>) -> Result<()> {
-    if let Some(expected) = expected
-        && !app.library().live(id).is_some_and(|live| Arc::ptr_eq(&live.writer, expected))
-    {
-        return fail(Errc::Conflict, "the selected journal was replaced");
-    }
-    Ok(())
+fn verify_writer(app: &Application, id: &str, expected: &Arc<SessionWriter>) -> Result<()> {
+    Errc::Conflict.reject_if(app.library().live(id).is_none_or(|live| !Arc::ptr_eq(&live.writer, expected)), "the selected journal was replaced")
 }
 
-fn persist_ceiling(app: &Application, id: &str, writer: &Arc<SessionWriter>, ceiling: Option<AccessLevel>, caveat: &Option<String>, creation: Option<&Creating>) -> Result<()> {
-    let Some(ceiling) = ceiling else { return Ok(()); };
+fn persist_ceiling(app: &Application, id: &str, writer: &Arc<SessionWriter>, config: &SessionConfig, creation: Option<&Creating>) -> Result<()> {
+    let Some(ceiling) = config.delegated_access else { return Ok(()); };
+    let caveat = config.delegated_caveat.as_deref();
     let change = writer.with_dom(|dom| dom.root().map(|root| (root.id, root.str_attr(attr::DELEGATED_ACCESS) != Some(ceiling.as_str()),
-        root.str_attr(attr::DELEGATED_ACCESS_CAVEAT).map(str::to_owned) != *caveat)))
+        root.str_attr(attr::DELEGATED_ACCESS_CAVEAT) != caveat)))
         .ok_or_else(|| omgui_util_api::error::err(Errc::Corrupt, "delegated session has no journal root"))?;
     if change.1 { writer.commit(Draft::set(change.0, attr::DELEGATED_ACCESS, ceiling.as_str()))?; }
     if change.2 {
         let name = attr::DELEGATED_ACCESS_CAVEAT;
-        let draft = match caveat { Some(caveat) => Draft::set(change.0, name, caveat.as_str()), None => Draft::clear(change.0, name) };
+        let draft = match caveat { Some(caveat) => Draft::set(change.0, name, caveat), None => Draft::clear(change.0, name) };
         writer.commit(draft)?;
     }
     if let Some(creation) = creation { return creation.sync(); }
@@ -1256,7 +1146,7 @@ impl Change {
                     ElementKind::Decision => Some(Self::Rescan),
                     ElementKind::Session if name == attr::DELEGATED_ACCESS => Some(Self::Rescan),
                     ElementKind::Turn if name == attr::STATUS =>
-                        (node.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str())).then(|| Self::Done {
+                        node.is_done_turn().then(|| Self::Done {
                             turn: node.id, ready: plan::ready_patch(dom, patch).is_some(),
                         }),
                     _ => plan::ready_patch(dom, patch).map(Self::Plan),
@@ -1286,7 +1176,7 @@ impl Revision {
                 Change::Rescan => { self.decisions = true; continue; }
                 Change::Decision(node) => {
                     self.decisions = true;
-                    if !dom.get(node).is_some_and(|node| node.is_waiting_approval()) { continue; }
+                    if !dom.get(node).is_some_and(Node::is_waiting_approval) { continue; }
                     self.last_advisor = None;
                     Review::Decision(node)
                 }
@@ -1298,14 +1188,14 @@ impl Revision {
             };
             self.reviews.push(effect);
         }
-        if dom.root().is_some_and(|root| root.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str())) && order.reconsider() {
+        if plan_requested(dom) && order.reconsider() {
             self.plan(self.seq);
         }
     }
 }
 
 struct BindingObserver {
-    id: String,
+    state: Weak<Mutex<SlotState>>,
     running: Arc<dyn HarnessSession>,
     writer: Arc<SessionWriter>,
     decisions: Arc<DecisionWatch>,
@@ -1319,8 +1209,9 @@ impl BindingObserver {
     {
         if ready.await.is_err() { return; }
         let Some(app) = inner.upgrade().map(Application) else { return; };
-        if !self.current(&app).await { return; }
-        app.rescan_decisions(&self.id, &self.decisions);
+        if !self.current().await { return; }
+        let id = self.decisions.id.as_ref();
+        app.rescan_decisions(id, &self.decisions);
         self.publish(&app, seq);
         self.reconcile_plan(&app, seq).await;
         drop(app);
@@ -1329,34 +1220,32 @@ impl BindingObserver {
                 biased;
                 _ = self.decisions.released.notified() => {
                     let Some(app) = inner.upgrade().map(Application) else { return; };
-                    for node in app.released_denials(&self.id, &self.decisions) {
-                        if !self.current(&app).await { return; }
-                        if app.library().live_for_read(&self.id).is_some_and(|live| Arc::ptr_eq(&live.writer, &self.writer)) {
+                    for node in app.released_denials(id, &self.decisions) {
+                        if !self.current().await { return; }
+                        if app.library().live_for_read(id).is_some_and(|live| Arc::ptr_eq(&live.writer, &self.writer)) {
                             self.deny(&app, node).await;
                         }
                     }
                     continue;
                 }
-                next = revisions.recv() => match next {
-                    Some(batch) => batch,
-                    None => return,
-                }
+                next = revisions.recv() => next,
             };
+            let Some(batch) = batch else { return; };
             let Some(app) = inner.upgrade().map(Application) else { return; };
-            if batch.decisions || batch.removed && app.has_watched_decisions(&self.id, &self.decisions) {
-                if !self.current(&app).await { return; }
-                app.rescan_decisions(&self.id, &self.decisions);
+            if batch.decisions || batch.removed && app.has_watched_decisions(id, &self.decisions) {
+                if !self.current().await { return; }
+                app.rescan_decisions(id, &self.decisions);
             }
             self.review(&app, batch.reviews.into_iter()).await;
-            if !self.current(&app).await { return; }
+            if !self.current().await { return; }
             self.publish(&app, batch.seq);
         }
     }
 
-    async fn current(&self, app: &Application) -> bool {
+    async fn current(&self) -> bool {
         std::future::poll_fn(|cx| {
-            let Some(slot) = app.existing_slot(&self.id) else { return Poll::Ready(false); };
-            let mut state = slot.state.locked();
+            let Some(state) = self.state.upgrade() else { return Poll::Ready(false); };
+            let mut state = state.locked();
             if !state.bound.as_ref().is_some_and(|bound| Arc::ptr_eq(&bound.decisions, &self.decisions)) {
                 return Poll::Ready(false);
             }
@@ -1367,7 +1256,7 @@ impl BindingObserver {
     }
 
     fn publish(&self, app: &Application, seq: u64) {
-        app.publish(AppEvent::Journal { session: self.id.clone(), seq });
+        app.publish(AppEvent::Journal { session: self.decisions.id.to_string(), seq });
         self.changed.notify_one();
     }
 
@@ -1384,14 +1273,12 @@ impl BindingObserver {
 
     async fn review(&self, app: &Application, reviews: impl Iterator<Item = Review>) {
         for review in reviews {
-            if !self.current(app).await { return; }
+            if !self.current().await { return; }
             match review {
                 Review::Decision(node) => self.deny(app, node).await,
                 Review::Plan(through) => self.submit(app, through).await,
-                Review::Advisor(turn) if self.writer.with_dom(|dom| dom.get(turn).is_some_and(|node|
-                    node.kind == ElementKind::Turn && node.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str()))) =>
-                {
-                    app.observe_advisor(&self.id, &self.running, &self.writer, turn);
+                Review::Advisor(turn) if self.writer.with_dom(|dom| dom.get(turn).is_some_and(Node::is_done_turn)) => {
+                    app.observe_advisor(&self.decisions.id, &self.running, &self.writer, turn);
                 }
                 _ => {}
             }
@@ -1399,10 +1286,11 @@ impl BindingObserver {
     }
 
     async fn deny(&self, app: &Application, event: NodeId) {
-        let Self { id, running, writer, .. } = self;
+        let Self { running, writer, decisions, .. } = self;
+        let id = decisions.id.as_ref();
         let Some(reg) = app.registered(running.harness()) else { return; };
-        if writer.with_dom(|dom| app_plan_active(&reg, dom) && dom.get(event).is_some_and(|node| node.is_waiting_approval()))
-            && let Err(error) = app.deny_for_plan(id, &self.decisions, event).await
+        if writer.with_dom(|dom| app_plan_active(&reg, dom) && dom.get(event).is_some_and(Node::is_waiting_approval))
+            && let Err(error) = app.deny_for_plan(id, decisions, event).await
             && !matches!(error.code, Errc::Busy | Errc::Conflict | Errc::Closed)
         {
             app.publish(AppEvent::Problem { session: id.to_owned(), message: error.message });
@@ -1411,7 +1299,8 @@ impl BindingObserver {
 
     async fn submit(&self, app: &Application, through: u64) {
         let Some(reg) = app.registered(self.running.harness()) else { return; };
-        let Self { id, running, writer, .. } = self;
+        let Self { running, writer, decisions, .. } = self;
+        let id = decisions.id.as_ref();
         while let Some(wait) = writer.with_dom(|dom| {
             if !app_plan_active(&reg, dom) { return None; }
             self.order.opportunity(dom, through)
@@ -1419,9 +1308,9 @@ impl BindingObserver {
             let Some(slot) = app.existing_slot(id) else { return; };
             let Ok(serial) = answer_lock(&slot, running) else { return; };
             let guard = serial.lock().await;
-            if !slot.current(running) {
+            if !slot.state.locked().current(running) {
                 drop(guard);
-                if !self.current(app).await { return; }
+                if !self.current().await { return; }
                 continue;
             }
             let review = writer.with_dom(|dom| {

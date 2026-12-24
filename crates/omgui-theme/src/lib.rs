@@ -22,6 +22,10 @@ pub type Appearance = omgui_settings_api::theme::Appearance<toml::Table>;
 use omgui_util_api::error::{Errc, Error};
 use std::sync::Arc;
 
+fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+}
+
 pub const DEFAULT_FONT: model::Font = model::Font::with_name("Figtree");
 pub const DEFAULT_LINE_HEIGHT: f32 = astryx::LINE_HEIGHT;
 
@@ -80,9 +84,10 @@ omgui_util_api::str_enum! {
 const _: () = assert!(ColorRole::COUNT <= u128::BITS as usize, "explicit colour bits live in a u128");
 
 impl ColorRole {
-    pub fn term(n: usize) -> Self { Self::ALL[Self::Term0 as usize + n.min(15)] }
-
-    pub fn chip(n: u32) -> Self { Self::ALL[Self::Chip1 as usize + (n.saturating_sub(1) as usize % 5)] }
+    fn inherited(self, explicit: impl Fn(Self) -> bool) -> Option<Paint> {
+        if explicit(self) { return None; }
+        self.syntax_source().filter(|&role| explicit(role)).map(Paint::Role).or_else(|| self.fallback())
+    }
 
     fn syntax_source(self) -> Option<Self> {
         Some(match self {
@@ -101,9 +106,8 @@ impl ColorRole {
     pub fn fallback(self) -> Option<Paint> {
         Some(match self {
             Self::ShimmerBase => Paint::Role(Self::Text2),
-            Self::ShimmerPeak => Paint::Role(Self::Accent),
+            Self::ShimmerPeak | Self::Loader => Paint::Role(Self::Accent),
             Self::ShimmerMid => Paint::Alpha(Self::ShimmerPeak, AlphaRole::Muted),
-            Self::Loader => Paint::Role(Self::Accent),
             Self::Done => Paint::Role(Self::Ok),
             _ => return None,
         })
@@ -122,36 +126,40 @@ impl ThemeCatalog {
         self.resolve_traced(a, preferred, |_, _, _| {})
     }
 
-    pub fn resolve_traced(
-        &self,
+    pub fn resolve_traced<'a>(
+        &'a self,
         a: &Appearance,
         preferred: Variant,
-        mut declared: impl FnMut(&TokenSet, Option<&UserTheme>, &str),
+        mut declared: impl FnMut(&TokenSet, Option<&'a UserTheme>, &str),
+    ) -> (TokenSet, Vec<Error>) {
+        let id = a.theme.as_str();
+        let (mut set, mut errors) = Self::resolve_theme(id, &self.theme_chain(id), preferred, &mut declared);
+        errors.extend(set.apply_table_traced(&a.overrides, None, |set, key| declared(set, None, key)));
+        (set, errors)
+    }
+
+    fn resolve_theme<'a>(
+        id: &str,
+        chain: &[&'a UserTheme],
+        preferred: Variant,
+        mut declared: impl FnMut(&TokenSet, Option<&'a UserTheme>, &str),
     ) -> (TokenSet, Vec<Error>) {
         let mut errors = Vec::new();
-        let id = a.theme.as_str();
-        let chain = self.theme_chain(id);
-        let mut set = if let Some(theme) = chain.last() {
-            let mut base = (*builtin::tokens(theme.base)).clone();
-            base.fonts = chain.iter().flat_map(|t| &t.fonts).cloned().collect();
-            base.fonts.sort_unstable();
-            base.fonts.dedup();
-            for t in chain {
-                errors.extend(base.apply_table_traced(&t.table, t.folder.as_deref(), |set, key| declared(set, Some(t), key)));
+        let variant = chain.last().map_or_else(|| match THEMES.iter().find(|(tid, ..)| *tid == id) {
+            Some((_, _, offered)) if !offered.contains(&preferred) => offered[0],
+            Some(_) => preferred,
+            None => {
+                errors.push(omgui_util_api::error::err(Errc::NotFound, format!("unknown theme `{id}`")));
+                preferred
             }
-            base
-        } else {
-            let variant = match THEMES.iter().find(|(tid, ..)| *tid == id) {
-                Some((_, _, offered)) if !offered.contains(&preferred) => offered[0],
-                Some(_) => preferred,
-                None => {
-                    errors.push(omgui_util_api::error::err(Errc::NotFound, format!("unknown theme `{id}`")));
-                    preferred
-                }
-            };
-            (*builtin::tokens(variant)).clone()
-        };
-        errors.extend(set.apply_table_traced(&a.overrides, None, |set, key| declared(set, None, key)));
+        }, |t| t.base);
+        let mut set = (*builtin::tokens(variant)).clone();
+        set.fonts = chain.iter().flat_map(|t| &t.fonts).cloned().collect();
+        set.fonts.sort_unstable();
+        set.fonts.dedup();
+        for &t in chain {
+            errors.extend(set.apply_table_traced(&t.table, t.folder.as_deref(), |set, key| declared(set, Some(t), key)));
+        }
         (set, errors)
     }
 }

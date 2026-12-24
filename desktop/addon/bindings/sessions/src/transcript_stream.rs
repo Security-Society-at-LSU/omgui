@@ -52,11 +52,10 @@ impl Stream {
     pub fn start(writer: &SessionWriter) -> (Dom, Self) {
         let (dom, subscription) = writer.subscribe(Policy::every_patch(256));
         let root = dom.root();
-        let turn = root.and_then(|root| dom.children_of_kind(root.id, ElementKind::Turn).last())
-            .filter(|turn| turn.is_open_turn());
+        let turn = dom.turns().next_back().filter(|turn| turn.is_open_turn());
         let tail_turn = turn.filter(|turn| root.and_then(|r| r.children.last()) == Some(&turn.id)).map(|t| t.id);
         let message = turn.and_then(|turn| {
-            let last = dom.children_of_kind(turn.id, ElementKind::Message).last()?;
+            let last = dom.children_of_kind(turn.id, ElementKind::Message).next_back()?;
             let message = Message::new(last.id, &last.attrs, &last.text)?;
             if message.prefix.is_some() && (tail_turn.is_none() || turn.children.last() != Some(&last.id)) { return None; }
             Some(message)

@@ -1,17 +1,17 @@
 use super::model::*;
 use crate::docs::raster::Fonts;
 use ab_glyph::{Font, FontArc, FontVec, GlyphId, OutlineCurve};
+use omgui_util_api::LockExt;
 use resvg::usvg::fontdb;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
-use tiny_skia::{FillRule, Paint, Path, PathBuilder, PathSegment, PixmapMut, Rect, Stroke, Transform};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use tiny_skia::{FillRule, Paint, Path, PathBuilder, PixmapMut, Point, Rect, Stroke, Transform};
 
 pub(crate) struct Face {
     font: FontArc,
     upem: f32,
-    pub ascent: f32,
-    pub descent: f32,
-    pub gap: f32,
+    ascent: f32,
+    descent: f32,
     outlines: Mutex<HashMap<GlyphId, Option<Arc<Path>>>>,
 }
 
@@ -20,65 +20,44 @@ impl Face {
         let upem = font.units_per_em().unwrap_or(1000.0).max(1.0);
         Arc::new(Self {
             ascent: font.ascent_unscaled() / upem,
-            descent: -font.descent_unscaled() / upem,
-            gap: font.line_gap_unscaled().max(0.0) / upem,
+            descent: -font.descent_unscaled() / upem + font.line_gap_unscaled().max(0.0) / upem,
             upem,
             font,
             outlines: Mutex::default(),
         })
     }
 
-    fn glyph(&self, c: char) -> GlyphId {
-        self.font.glyph_id(c)
-    }
-
     fn advance(&self, id: GlyphId) -> f32 {
         self.font.h_advance_unscaled(id) / self.upem
     }
 
-    fn kern(&self, a: GlyphId, b: GlyphId) -> f32 {
-        self.font.kern_unscaled(a, b) / self.upem
-    }
-
     fn outline(&self, id: GlyphId) -> Option<Arc<Path>> {
-        let mut cache = self.outlines.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.outlines.locked();
         cache
             .entry(id)
             .or_insert_with(|| {
                 let outline = self.font.outline(id)?;
                 let s = 1.0 / self.upem;
                 let mut pb = PathBuilder::new();
-                let mut last: Option<ab_glyph::Point> = None;
-                let start = |pb: &mut PathBuilder, p: ab_glyph::Point, last: &mut Option<ab_glyph::Point>| {
-                    if *last != Some(p) {
-                        if last.is_some() {
-                            pb.close();
-                        }
-                        pb.move_to(p.x * s, -p.y * s);
+                let mut last = None;
+                for curve in outline.curves {
+                    use OutlineCurve::*;
+                    let (a, b) = match curve {
+                        Line(a, b) | Quad(a, _, b) | Cubic(a, _, _, b) => (a, b),
+                    };
+                    if last != Some(a) {
+                        pb.close();
+                        pb.move_to(a.x * s, -a.y * s);
                     }
-                };
-                for curve in &outline.curves {
-                    match *curve {
-                        OutlineCurve::Line(a, b) => {
-                            start(&mut pb, a, &mut last);
-                            pb.line_to(b.x * s, -b.y * s);
-                            last = Some(b);
-                        }
-                        OutlineCurve::Quad(a, c, b) => {
-                            start(&mut pb, a, &mut last);
-                            pb.quad_to(c.x * s, -c.y * s, b.x * s, -b.y * s);
-                            last = Some(b);
-                        }
-                        OutlineCurve::Cubic(a, c1, c2, b) => {
-                            start(&mut pb, a, &mut last);
-                            pb.cubic_to(c1.x * s, -c1.y * s, c2.x * s, -c2.y * s, b.x * s, -b.y * s);
-                            last = Some(b);
-                        }
+                    let (x, y) = (b.x * s, -b.y * s);
+                    match curve {
+                        Line(..) => pb.line_to(x, y),
+                        Quad(_, c, _) => pb.quad_to(c.x * s, -c.y * s, x, y),
+                        Cubic(_, c, d, _) => pb.cubic_to(c.x * s, -c.y * s, d.x * s, -d.y * s, x, y),
                     }
+                    last = Some(b);
                 }
-                if last.is_some() {
-                    pb.close();
-                }
+                pb.close();
                 pb.finish().map(Arc::new)
             })
             .clone()
@@ -95,10 +74,21 @@ pub(crate) struct FontRef {
     pub descent: f32,
 }
 
+impl PartialEq for FontRef {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.face, &other.face)
+            && (self.fake_bold, self.fake_italic, self.stretch) == (other.fake_bold, other.fake_italic, other.stretch)
+    }
+}
+
 impl FontRef {
     fn new(face: Arc<Face>, fake_bold: bool, fake_italic: bool) -> Self {
-        let (ascent, descent) = (face.ascent, face.descent + face.gap);
+        let (ascent, descent) = (face.ascent, face.descent);
         Self { face, fake_bold, fake_italic, stretch: 1.0, ascent, descent }
+    }
+
+    fn glyph(&self, ch: char) -> GlyphId {
+        self.face.font.glyph_id(ch)
     }
 
     pub fn advance(&self, id: GlyphId) -> f32 {
@@ -106,24 +96,20 @@ impl FontRef {
     }
 
     fn kern(&self, a: GlyphId, b: GlyphId) -> f32 {
-        self.face.kern(a, b) * self.stretch
+        self.face.font.kern_unscaled(a, b) / self.face.upem * self.stretch
     }
 }
 
 const WIDTH_SAMPLE: &str = "The quick brown fox jumps over the lazy dog 0123456789 Head Table with merged cells and style";
 
-fn office_metrics(family: &str) -> Option<((f32, f32), f32, f32)> {
-    Some(match family.to_ascii_lowercase().as_str() {
-        "calibri" | "calibri light" => ((39.497, 40.266), 0.952, 0.269),
-        "cambria" => ((39.304, 40.6), 0.9, 0.25),
-        _ => return None,
-    })
-}
-
 fn emulate(mut font: FontRef, family: &str, bold: bool) -> FontRef {
-    let Some(((regular, heavy), ascent, descent)) = office_metrics(family) else { return font };
+    let (regular, heavy, ascent, descent) = match family {
+        "calibri" | "calibri light" => (39.497, 40.266, 0.952, 0.269),
+        "cambria" => (39.304, 40.6, 0.9, 0.25),
+        _ => return font,
+    };
     let target = if bold { heavy } else { regular };
-    let own: f32 = WIDTH_SAMPLE.chars().map(|c| font.face.advance(font.face.glyph(c))).sum();
+    let own: f32 = WIDTH_SAMPLE.chars().map(|c| font.face.advance(font.glyph(c))).sum();
     if own > 0.0 {
         font.stretch = (target / own).clamp(0.7, 1.3);
     }
@@ -140,16 +126,16 @@ static DB: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
     Arc::new(db)
 });
 static FACES_BY_ID: LazyLock<Mutex<HashMap<fontdb::ID, Option<Arc<Face>>>>> = LazyLock::new(Mutex::default);
-type ResolvedFonts = HashMap<(String, bool, bool), Option<FontRef>>;
+type ResolvedFonts = [HashMap<String, FontRef>; 4];
 static RESOLVED: LazyLock<Mutex<ResolvedFonts>> = LazyLock::new(Mutex::default);
-static FALLBACK: LazyLock<Mutex<HashMap<bool, Arc<Face>>>> = LazyLock::new(Mutex::default);
+static FALLBACK: [OnceLock<Arc<Face>>; 2] = [const { OnceLock::new() }; 2];
 
 pub(crate) fn font_db() -> Arc<fontdb::Database> {
     DB.clone()
 }
 
 fn substitute(family: &str) -> Option<&'static str> {
-    Some(match family.to_ascii_lowercase().as_str() {
+    Some(match family {
         "calibri" | "calibri light" => "Carlito",
         "cambria" | "cambria math" => "Caladea",
         "arial" | "helvetica" | "arial unicode ms" => "Liberation Sans",
@@ -160,16 +146,16 @@ fn substitute(family: &str) -> Option<&'static str> {
     })
 }
 
-fn serif(family: &str) -> bool {
-    let f = family.to_ascii_lowercase();
+fn serif(f: &str) -> bool {
     ["times", "georgia", "serif", "cambria", "garamond", "book", "palatino", "baskerville"].iter().any(|s| f.contains(s))
         && !f.contains("sans")
 }
 
-fn lookup(family: &str, bold: bool, italic: bool) -> Option<FontRef> {
+fn lookup(family: &str, bold: bool, italic: bool, fallback: &FontArc) -> FontRef {
+    let lower = family.to_ascii_lowercase();
     let db = font_db();
-    let generic = if serif(family) { "Liberation Serif" } else { "Liberation Sans" };
-    let candidates = [Some(family), substitute(family), Some(generic), Some("DejaVu Sans")];
+    let generic = if serif(&lower) { "Liberation Serif" } else { "Liberation Sans" };
+    let candidates = [Some(family), substitute(&lower), Some(generic), Some("DejaVu Sans")];
     for (rank, name) in candidates.into_iter().enumerate() {
         let Some(name) = name.filter(|n| !n.is_empty()) else { continue };
         let query = fontdb::Query {
@@ -181,7 +167,7 @@ fn lookup(family: &str, bold: bool, italic: bool) -> Option<FontRef> {
         let Some(id) = db.query(&query) else { continue };
         let Some(info) = db.face(id) else { continue };
         let (weight, style) = (info.weight.0, info.style);
-        let mut faces = FACES_BY_ID.lock().unwrap_or_else(|e| e.into_inner());
+        let mut faces = FACES_BY_ID.locked();
         let face = faces
             .entry(id)
             .or_insert_with(|| {
@@ -192,29 +178,26 @@ fn lookup(family: &str, bold: bool, italic: bool) -> Option<FontRef> {
             .clone();
         if let Some(face) = face {
             let font = FontRef::new(face, bold && weight < 600, italic && style == fontdb::Style::Normal);
-            return Some(if rank >= 2 { emulate(font, family, bold) } else { font });
+            return if rank >= 2 { emulate(font, &lower, bold) } else { font };
         }
     }
-    None
+    let face = FALLBACK[usize::from(bold)].get_or_init(|| Face::new(fallback.clone()));
+    emulate(FontRef::new(face.clone(), false, italic), &lower, bold)
+}
+
+fn style_index(bold: bool, italic: bool) -> usize {
+    2 * usize::from(bold) + usize::from(italic)
 }
 
 pub(crate) fn resolve(fonts: &Fonts, family: &str, bold: bool, italic: bool) -> Option<FontRef> {
     let fallback = fonts.face(bold)?;
-    let key = (family.to_owned(), bold, italic);
-    let cached = RESOLVED.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
-    let found = match cached {
-        Some(found) => found,
-        None => {
-            let found = lookup(family, bold, italic);
-            RESOLVED.lock().unwrap_or_else(|e| e.into_inner()).insert(key, found.clone());
-            found
-        }
-    };
-    found.or_else(|| {
-        let mut faces = FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
-        let face = faces.entry(bold).or_insert_with(|| Face::new(fallback.clone())).clone();
-        Some(emulate(FontRef::new(face, false, italic), family, bold))
-    })
+    let style = style_index(bold, italic);
+    if let Some(font) = RESOLVED.locked()[style].get(family) {
+        return Some(font.clone());
+    }
+    let font = lookup(family, bold, italic, fallback);
+    RESOLVED.locked()[style].insert(family.to_owned(), font.clone());
+    Some(font)
 }
 
 const BOX_ADVANCE: f32 = 0.6;
@@ -227,26 +210,50 @@ pub(crate) struct Glyph {
     pub ch: char,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Ink {
+    color: Color,
+    underline: u8,
+    strike: u8,
+    highlight: Option<Color>,
+}
+
+#[derive(Default)]
 pub(crate) struct Seg {
-    pub font: Option<FontRef>,
+    font: Option<FontRef>,
     pub size: f32,
     pub x: f32,
     pub width: f32,
-    pub glyphs: Vec<Glyph>,
-    pub color: Color,
-    pub underline: u8,
-    pub strike: u8,
-    pub rise: f32,
-    pub highlight: Option<Color>,
+    glyphs: Vec<Glyph>,
+    ink: Ink,
+    rise: f32,
     pub bullet: bool,
     pub image: Option<String>,
 }
 
 impl Seg {
-    pub fn text(&self) -> String {
-        self.glyphs.iter().map(|g| g.ch).collect()
+    fn start<'a>(segs: &'a mut Vec<Self>, font: Option<&FontRef>, x: f32, size: f32, rise: f32, ink: Ink) -> &'a mut Self {
+        if segs.last().is_none_or(|s| s.bullet || s.size != size || s.rise != rise || s.ink != ink || s.font.as_ref() != font) {
+            segs.push(Self { font: font.cloned(), x, size, rise, ink, ..Self::default() });
+        }
+        segs.last_mut().expect("segment started")
     }
+
+    pub fn chars(&self) -> impl Iterator<Item = char> + '_ {
+        self.glyphs.iter().map(|g| g.ch)
+    }
+}
+
+fn glyph<'a>(font: Option<&'a FontRef>, ch: char, size: f32, fallback: impl FnOnce() -> Option<&'a FontRef>) -> (Option<&'a FontRef>, GlyphId, f32) {
+    let id = font.map_or(GlyphId(0), |f| f.glyph(ch));
+    if id.0 == 0 && let Some(f) = fallback() {
+        let alternate = f.glyph(ch);
+        if alternate.0 != 0 {
+            let advance = f.advance(alternate) * size;
+            return (Some(f), alternate, advance);
+        }
+    }
+    (font, id, font.map_or(BOX_ADVANCE * size, |f| f.advance(id) * size))
 }
 
 pub(crate) struct Line {
@@ -265,58 +272,38 @@ pub(crate) struct TextLayout {
     pub to_local: Transform,
 }
 
-#[derive(Clone)]
-struct Pg {
+struct Pg<'a> {
     run: usize,
-    font: Option<FontRef>,
+    font: Option<&'a FontRef>,
     id: GlyphId,
     size: f32,
     advance: f32,
     ch: char,
     space: bool,
-    tab: bool,
 }
 
 const ESCAPEMENT_SCALE: f32 = 0.58;
 const SMALL_CAPS_SCALE: f32 = 0.8;
 
-struct Style<'a> {
-    props: &'a RunProps,
-    size: f32,
-    font: Option<FontRef>,
-}
-
 fn metrics(font: &Option<FontRef>, size: f32) -> (f32, f32) {
-    match font {
-        Some(f) => (f.ascent * size, f.descent * size),
-        None => (0.8 * size, 0.2 * size),
-    }
+    let (ascent, descent) = font.as_ref().map_or((0.8, 0.2), |font| (font.ascent, font.descent));
+    (ascent * size, descent * size)
 }
 
-fn symbol_char(font: Option<&str>, c: char) -> char {
-    let Some(font) = font.map(str::to_ascii_lowercase) else { return c };
-    if font.starts_with("wingdings") {
-        match c {
-            '§' => '▪',
-            'Ø' => '➢',
-            'ü' => '✓',
-            'q' => '❑',
-            'v' => '❖',
-            'n' => '■',
-            'l' => '●',
-            'o' => '□',
-            'Ü' => '➤',
-            'à' => '➔',
-            'è' => '➔',
-            _ => '•',
-        }
-    } else if font == "symbol" {
-        match c {
-            '·' => '•',
-            _ => c,
-        }
-    } else {
-        c
+fn symbol_char(wingdings: bool, c: char) -> char {
+    match c {
+        _ if !wingdings => if c == '·' { '•' } else { c },
+        '§' => '▪',
+        'Ø' => '➢',
+        'ü' => '✓',
+        'q' => '❑',
+        'v' => '❖',
+        'n' => '■',
+        'l' => '●',
+        'o' => '□',
+        'Ü' => '➤',
+        'à' | 'è' => '➔',
+        _ => '•',
     }
 }
 
@@ -337,65 +324,37 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
     let columns = if bp.wrap { bp.columns.max(1) } else { 1 };
     let col_w = lw / columns as f32;
     let wrap_w = if bp.wrap && !stacked { col_w } else { f32::INFINITY };
+    let fallbacks = [const { std::cell::OnceCell::new() }; 4];
+    let fallback = |bold, italic| fallbacks[style_index(bold, italic)].get_or_init(|| resolve(fonts, "", bold, italic)).as_ref();
     let mut lines: Vec<Line> = Vec::new();
     let mut y = 0.0f32;
     for (pi, para) in body.paragraphs.iter().enumerate() {
         let pp = &para.props;
-        let styles: Vec<Style> = para
-            .runs
-            .iter()
-            .map(|r| {
-                let size = r.props.size * font_scale;
-                Style { props: &r.props, size, font: resolve(fonts, &r.props.font, r.props.bold, r.props.italic) }
-            })
-            .collect();
-        let end_style = Style {
-            props: &para.end,
-            size: para.end.size * font_scale,
-            font: resolve(fonts, &para.end.font, para.end.bold, para.end.italic),
-        };
-        let fallback = |bold: bool, italic: bool| resolve(fonts, "", bold, italic);
+        let style = |props: &RunProps| (props.size * font_scale, resolve(fonts, &props.font, props.bold, props.italic));
+        let styles: Vec<_> = para.runs.iter().map(|run| {
+            let p = &run.props;
+            let (size, font) = style(p);
+            let ink = Ink { color: p.color, highlight: p.highlight, underline: underline(p), strike: strike(p) };
+            (size, font, p.baseline * size, ink)
+        }).collect();
+        let (end_size, end_font) = style(&para.end);
         let mut glyphs: Vec<Pg> = Vec::new();
         for (ri, run) in para.runs.iter().enumerate() {
-            let st = &styles[ri];
+            let (size, font, ..) = &styles[ri];
             if matches!(run.kind, RunKind::Break) {
-                glyphs.push(Pg { run: ri, font: st.font.clone(), id: GlyphId(0), size: st.size, advance: 0.0, ch: '\n', space: true, tab: false });
+                glyphs.push(Pg { run: ri, font: font.as_ref(), id: GlyphId(0), size: *size, advance: 0.0, ch: '\n', space: true });
                 continue;
             }
-            let base = if st.props.baseline != 0.0 { st.size * ESCAPEMENT_SCALE } else { st.size };
-            let chars: Vec<(char, f32)> = match st.props.caps.as_deref() {
-                Some("all") => run.text.to_uppercase().chars().map(|c| (c, base)).collect(),
-                Some("small") => run
-                    .text
-                    .chars()
-                    .flat_map(|c| {
-                        let size = if c.is_lowercase() { base * SMALL_CAPS_SCALE } else { base };
-                        c.to_uppercase().map(move |u| (u, size))
-                    })
-                    .collect(),
-                _ => run.text.chars().map(|c| (c, base)).collect(),
-            };
-            let mut prev: Option<(GlyphId, *const Face)> = None;
-            for (ch, size) in chars {
-                let ch = if ch == '\u{b}' || ch == '\r' { '\n' } else { ch };
+            let base = if run.props.baseline != 0.0 { *size * ESCAPEMENT_SCALE } else { *size };
+            let mut prev: Option<(GlyphId, &Arc<Face>)> = None;
+            let mut push = |ch: char, size: f32| {
+                let ch = if matches!(ch, '\u{b}' | '\r') { '\n' } else { ch };
                 let space = ch.is_whitespace();
-                let mut font = st.font.clone();
-                let mut id = font.as_ref().map_or(GlyphId(0), |f| f.face.glyph(ch));
-                if id.0 == 0
-                    && !space
-                    && let Some(fb) = fallback(st.props.bold, st.props.italic)
-                {
-                    let fid = fb.face.glyph(ch);
-                    if fid.0 != 0 {
-                        (font, id) = (Some(fb), fid);
-                    }
-                }
-                let mut advance = match &font {
-                    Some(f) => f.advance(id) * size,
-                    None => BOX_ADVANCE * size,
-                };
-                if let (Some(f), Some((p, face))) = (&font, prev)
-                    && std::ptr::eq(face, Arc::as_ptr(&f.face))
+                let (font, id, mut advance) = glyph(font.as_ref(), ch, size, || {
+                    if space { None } else { fallback(run.props.bold, run.props.italic) }
+                });
+                if let (Some(f), Some((p, face))) = (font, prev)
+                    && Arc::ptr_eq(face, &f.face)
                     && let Some(last) = glyphs.last_mut()
                 {
                     last.advance += f.kern(p, id) * size.min(last.size);
@@ -403,58 +362,46 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
                 if ch == '\n' {
                     advance = 0.0;
                 }
-                advance += st.props.spacing;
-                prev = font.as_ref().map(|f| (id, Arc::as_ptr(&f.face)));
-                glyphs.push(Pg { run: ri, font, id, size, advance, ch, space, tab: ch == '\t' });
+                advance += run.props.spacing;
+                prev = font.map(|f| (id, &f.face));
+                glyphs.push(Pg { run: ri, font, id, size, advance, ch, space });
                 if stacked && !space {
-                    glyphs.push(Pg { run: ri, font: None, id: GlyphId(0), size, advance: 0.0, ch: '\n', space: true, tab: false });
+                    glyphs.push(Pg { run: ri, font: None, id: GlyphId(0), size, advance: 0.0, ch: '\n', space: true });
+                }
+            };
+            let caps = run.props.caps.as_deref();
+            for ch in run.text.chars() {
+                if matches!(caps, Some("small" | "all")) {
+                    let size = if caps == Some("small") && ch.is_lowercase() { base * SMALL_CAPS_SCALE } else { base };
+                    ch.to_uppercase().for_each(|c| push(c, size));
+                } else {
+                    push(ch, base);
                 }
             }
         }
-        let has_text = glyphs.iter().any(|g| !g.space);
-        let bullet_seg = para.bullet.as_ref().filter(|_| has_text).map(|b| {
+        let mut bullet_seg = para.bullet.as_ref().filter(|_| glyphs.iter().any(|g| !g.space)).map(|b| {
             let size = b.size * font_scale;
-            let first = styles.first().map_or(&end_style, |s| s);
-            let family = b.font.clone().unwrap_or_else(|| first.props.font.clone());
-            let symbol = b.font.as_deref().is_some_and(|f| f.to_ascii_lowercase().starts_with("wingdings") || f.eq_ignore_ascii_case("symbol"));
-            let font = if symbol { resolve(fonts, "DejaVu Sans", false, false) } else { resolve(fonts, &family, false, false) };
-            let mut x = 0.0;
-            let mut gl = Vec::new();
-            if b.image.is_none() {
+            let family = b.font.as_deref().unwrap_or(&para.runs.first().map_or(&para.end, |r| &r.props).font);
+            let wingdings = b.font.as_deref().and_then(|f| f.get(..9)).is_some_and(|prefix| prefix.eq_ignore_ascii_case("wingdings"));
+            let symbol = wingdings || b.font.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("symbol"));
+            let font = resolve(fonts, if symbol { "DejaVu Sans" } else { family }, false, false);
+            let ink = Ink { color: b.color, ..Ink::default() };
+            let mut seg = Seg { bullet: true, image: b.image.clone(), size, ink, ..Seg::default() };
+            if b.image.is_some() {
+                seg.width = size;
+            } else {
                 for c in b.text.chars() {
-                    let ch = if symbol { symbol_char(b.font.as_deref(), c) } else { c };
-                    let mut f = font.clone();
-                    let mut id = f.as_ref().map_or(GlyphId(0), |f| f.face.glyph(ch));
-                    if id.0 == 0
-                        && let Some(fb) = fallback(false, false)
-                        && fb.face.glyph(ch).0 != 0
-                    {
-                        id = fb.face.glyph(ch);
-                        f = Some(fb);
-                    }
-                    let advance = f.as_ref().map_or(BOX_ADVANCE * size, |f| f.advance(id) * size);
-                    gl.push((f, Glyph { id, x, advance, ch }));
-                    x += advance;
+                    let ch = if symbol { symbol_char(wingdings, c) } else { c };
+                    let (face, id, advance) = glyph(font.as_ref(), ch, size, || fallback(false, false));
+                    if seg.glyphs.is_empty() { seg.font = face.cloned(); }
+                    seg.glyphs.push(Glyph { id, x: seg.width, advance, ch });
+                    seg.width += advance;
                 }
             }
-            let width = if b.image.is_some() { size } else { x };
-            let font = gl.first().and_then(|(f, _)| f.clone()).or(font);
-            Seg {
-                font,
-                size,
-                x: 0.0,
-                width,
-                glyphs: gl.into_iter().map(|(_, g)| g).collect(),
-                color: b.color,
-                underline: 0,
-                strike: 0,
-                rise: 0.0,
-                highlight: None,
-                bullet: true,
-                image: b.image.clone(),
-            }
+            seg.font = seg.font.or(font);
+            seg
         });
-        let first_size = styles.iter().map(|s| s.size).fold(0.0f32, f32::max).max(if styles.is_empty() { end_style.size } else { 0.0 });
+        let first_size = styles.iter().map(|s| s.0).fold(if styles.is_empty() { end_size.max(0.0) } else { 0.0 }, f32::max);
         let spacing = |s: Spacing| match s {
             Spacing::Percent(p) => p * first_size * 1.2 * (1.0 - reduction),
             Spacing::Points(v) => v,
@@ -468,90 +415,59 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
             Some(b) => bullet_x + b.width,
             None => bullet_x,
         };
-        let mut drafts: Vec<(usize, usize, f32)> = Vec::new();
-        let mut start = 0;
+        let mut breaks = vec![0];
         let mut x = 0.0f32;
-        let mut line_start_x = first_start;
-        let mut i = 0;
-        while i < glyphs.len() {
-            if glyphs[i].ch == '\n' {
-                drafts.push((start, i + 1, line_start_x));
-                start = i + 1;
+        let mut start_x = first_start;
+        let mut at = 0;
+        for word in glyphs.chunk_by_mut(|a, b| !a.space && !b.space) {
+            let i = at;
+            at += word.len();
+            if word[0].ch == '\n' {
+                breaks.push(at);
                 x = 0.0;
-                line_start_x = pp.margin_left;
-                i += 1;
-                continue;
-            }
-            if glyphs[i].tab {
-                let abs = line_start_x + x;
-                glyphs[i].advance = ((abs / TAB).floor() + 1.0) * TAB - abs;
-            }
-            let mut end = i;
-            let mut word_w = 0.0;
-            while end < glyphs.len() && !glyphs[end].space {
-                word_w += glyphs[end].advance;
-                end += 1;
-            }
-            if end == i {
-                x += glyphs[i].advance;
-                i += 1;
-                continue;
-            }
-            let avail = wrap_w - line_start_x;
-            if x + word_w > avail + 0.01 && start < i {
-                drafts.push((start, i, line_start_x));
-                start = i;
-                x = 0.0;
-                line_start_x = pp.margin_left;
-                continue;
-            }
-            let avail = wrap_w - line_start_x;
-            if word_w > avail + 0.01 {
-                let mut k = i;
-                while k < end {
-                    if x + glyphs[k].advance > avail + 0.01 && k > start {
-                        drafts.push((start, k, line_start_x));
-                        start = k;
-                        x = 0.0;
-                        line_start_x = pp.margin_left;
-                    }
-                    x += glyphs[k].advance;
-                    k += 1;
+                start_x = pp.margin_left;
+            } else if word[0].space {
+                if word[0].ch == '\t' {
+                    let abs = start_x + x;
+                    word[0].advance = ((abs / TAB).floor() + 1.0) * TAB - abs;
                 }
+                x += word[0].advance;
             } else {
-                x += word_w;
+                let width: f32 = word.iter().map(|g| g.advance).sum();
+                if x + width > wrap_w - start_x + 0.01 && breaks.last() != Some(&i) {
+                    breaks.push(i);
+                    x = 0.0;
+                    start_x = pp.margin_left;
+                }
+                let avail = wrap_w - start_x;
+                if width > avail + 0.01 {
+                    for (k, g) in (i..).zip(word) {
+                        if x + g.advance > avail + 0.01 && breaks.last() != Some(&k) {
+                            breaks.push(k);
+                            x = 0.0;
+                            start_x = pp.margin_left;
+                        }
+                        x += g.advance;
+                    }
+                } else {
+                    x += width;
+                }
             }
-            i = end;
         }
-        if start < glyphs.len() || drafts.is_empty() || glyphs.last().is_some_and(|g| g.ch == '\n') {
-            drafts.push((start, glyphs.len(), line_start_x));
-        }
-        let draft_count = drafts.len();
-        for (li, (a, b, start_x)) in drafts.into_iter().enumerate() {
-            let slice = &glyphs[a..b];
+        breaks.push(glyphs.len());
+        for (li, pair) in breaks.windows(2).enumerate() {
+            let start_x = if li == 0 { first_start } else { pp.margin_left };
+            let slice = &glyphs[pair[0]..pair[1]];
             let content_end = slice.iter().rposition(|g| !g.space).map_or(0, |p| p + 1);
             let forced = slice.last().is_some_and(|g| g.ch == '\n');
-            let last = li + 1 == draft_count;
-            let (mut asc, mut desc) = (0.0f32, 0.0f32);
-            for g in slice {
-                let st = &styles[g.run];
-                let (a, d) = metrics(&st.font, st.size);
-                (asc, desc) = (asc.max(a), desc.max(d));
-            }
-            if slice.is_empty() || content_end == 0 {
-                let (a, d) = metrics(&end_style.font, end_style.size);
-                if slice.is_empty() {
-                    (asc, desc) = (a, d);
-                } else {
-                    (asc, desc) = (asc.max(a), desc.max(d));
-                }
-            }
-            if li == 0
-                && let Some(b) = &bullet_seg
-            {
-                let (a, d) = metrics(&b.font, b.size);
-                (asc, desc) = (asc.max(a), desc.max(d));
-            }
+            let last = li + 2 == breaks.len();
+            let end = (content_end == 0).then(|| metrics(&end_font, end_size));
+            let initial = if slice.is_empty() { end.unwrap_or_default() } else { (0.0, 0.0) };
+            let (asc, desc) = slice.iter().map(|g| {
+                let (size, font, ..) = &styles[g.run];
+                metrics(font, *size)
+            }).chain(end).chain(bullet_seg.as_ref().map(|b| metrics(&b.font, b.size)))
+                .fold(initial, |(a, d), (asc, desc)| (a.max(asc), d.max(desc)));
             let natural = (asc + desc).max(0.01);
             let height = match pp.line_spacing {
                 Spacing::Percent(p) => natural * p * (1.0 - reduction),
@@ -580,49 +496,14 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
             };
             let mut segs: Vec<Seg> = Vec::new();
             let line_x = start_x + offset;
-            if li == 0
-                && let Some(b) = &bullet_seg
-            {
-                let mut b = b.clone();
+            if let Some(mut b) = bullet_seg.take() {
                 b.x = bullet_x + if matches!(align, Align::Center | Align::Right) && pp.indent >= 0.0 { offset } else { 0.0 };
                 segs.push(b);
             }
             let mut cx = line_x;
             for (gi, g) in slice[..content_end].iter().enumerate() {
-                let st = &styles[g.run];
-                let same = segs.last().is_some_and(|s: &Seg| {
-                    !s.bullet
-                        && s.size == g.size
-                        && s.color == st.props.color
-                        && match (&s.font, &g.font) {
-                            (Some(a), Some(b)) => {
-                                Arc::ptr_eq(&a.face, &b.face) && a.fake_bold == b.fake_bold && a.fake_italic == b.fake_italic && a.stretch == b.stretch
-                            }
-                            (None, None) => true,
-                            _ => false,
-                        }
-                        && s.underline == underline(st.props)
-                        && s.strike == strike(st.props)
-                        && s.rise == st.props.baseline * st.size
-                        && s.highlight == st.props.highlight
-                });
-                if !same {
-                    segs.push(Seg {
-                        font: g.font.clone(),
-                        size: g.size,
-                        x: cx,
-                        width: 0.0,
-                        glyphs: Vec::new(),
-                        color: st.props.color,
-                        underline: underline(st.props),
-                        strike: strike(st.props),
-                        rise: st.props.baseline * st.size,
-                        highlight: st.props.highlight,
-                        bullet: false,
-                        image: None,
-                    });
-                }
-                let seg = segs.last_mut().expect("pushed above");
+                let (_, _, rise, ink) = styles[g.run];
+                let seg = Seg::start(&mut segs, g.font, cx, g.size, rise, ink);
                 seg.glyphs.push(Glyph { id: g.id, x: cx - seg.x, advance: g.advance, ch: g.ch });
                 cx += g.advance;
                 if g.ch == ' ' {
@@ -643,14 +524,11 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
     if columns > 1 {
         let mut col = 0;
         let mut col_top = 0.0;
-        let mut in_col = 0;
-        for line in &mut lines {
-            if in_col > 0 && line.top + line.height - col_top > lh && col + 1 < columns {
+        for (index, line) in lines.iter_mut().enumerate() {
+            if index > 0 && line.top + line.height - col_top > lh && col + 1 < columns {
                 col += 1;
                 col_top = line.top;
-                in_col = 0;
             }
-            in_col += 1;
             let (dx, dy) = (col as f32 * col_w, -col_top);
             shift(line, dx, dy);
         }
@@ -709,15 +587,16 @@ fn shift(line: &mut Line, dx: f32, dy: f32) {
     }
 }
 
-fn paint(color: Color, alpha: f32) -> Paint<'static> {
-    let [r, g, b, a] = color.0;
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(r, g, b, (f32::from(a) * alpha.clamp(0.0, 1.0)).round() as u8);
-    paint.anti_alias = true;
-    paint
+pub(super) fn sk_color(c: Color, alpha: f32) -> tiny_skia::Color {
+    let [r, g, b, a] = c.0;
+    tiny_skia::Color::from_rgba8(r, g, b, (f32::from(a) * alpha.clamp(0.0, 1.0)).round() as u8)
 }
 
-fn fill_rect(pixmap: &mut PixmapMut, (x, y, w, h): (f32, f32, f32, f32), color: Color, alpha: f32, ts: Transform) {
+pub(super) fn paint(color: Color, alpha: f32) -> Paint<'static> {
+    Paint { shader: tiny_skia::Shader::SolidColor(sk_color(color, alpha)), anti_alias: true, ..Paint::default() }
+}
+
+pub(super) fn fill_rect(pixmap: &mut PixmapMut, (x, y, w, h): (f32, f32, f32, f32), color: Color, alpha: f32, ts: Transform) {
     if let Some(r) = Rect::from_xywh(x, y, w.max(0.01), h.max(0.01)) {
         pixmap.fill_path(&PathBuilder::from_rect(r), &paint(color, alpha), FillRule::Winding, ts, None);
     }
@@ -728,138 +607,87 @@ pub(crate) fn draw_line(pixmap: &mut PixmapMut, line: &Line, ts: Transform, alph
         if seg.image.is_some() {
             continue;
         }
-        if let Some(h) = seg.highlight {
+        let Ink { color, underline, strike, highlight } = seg.ink;
+        if let Some(h) = highlight {
             fill_rect(pixmap, (seg.x, line.top, seg.width, line.height), h, alpha, ts);
         }
         let baseline = line.baseline - seg.rise;
         let size = seg.size;
-        match &seg.font {
-            Some(font) => {
-                let skew = if font.fake_italic { 0.2 } else { 0.0 };
-                let mut pb = PathBuilder::new();
-                for g in &seg.glyphs {
-                    if g.ch.is_whitespace() {
-                        continue;
-                    }
-                    let Some(path) = font.face.outline(g.id) else { continue };
-                    let (ox, oy) = (seg.x + g.x, baseline);
-                    let sx = size * font.stretch;
-                    let map = |p: tiny_skia::Point| (ox + (p.x - skew * p.y) * sx, oy + p.y * size);
-                    for s in path.segments() {
-                        match s {
-                            PathSegment::MoveTo(p) => {
-                                let (x, y) = map(p);
-                                pb.move_to(x, y);
-                            }
-                            PathSegment::LineTo(p) => {
-                                let (x, y) = map(p);
-                                pb.line_to(x, y);
-                            }
-                            PathSegment::QuadTo(c, p) => {
-                                let ((cx, cy), (x, y)) = (map(c), map(p));
-                                pb.quad_to(cx, cy, x, y);
-                            }
-                            PathSegment::CubicTo(c1, c2, p) => {
-                                let ((ax, ay), (bx, by), (x, y)) = (map(c1), map(c2), map(p));
-                                pb.cubic_to(ax, ay, bx, by, x, y);
-                            }
-                            PathSegment::Close => pb.close(),
-                        }
-                    }
-                }
-                if let Some(path) = pb.finish() {
-                    let p = paint(seg.color, alpha);
-                    pixmap.fill_path(&path, &p, FillRule::Winding, ts, None);
-                    if font.fake_bold {
-                        let stroke = Stroke { width: size * 0.04, ..Stroke::default() };
-                        pixmap.stroke_path(&path, &p, &stroke, ts, None);
-                    }
+        let mut pb = PathBuilder::new();
+        let glyphs = seg.glyphs.iter().filter(|glyph| !glyph.ch.is_whitespace());
+        let stroke_width = if let Some(font) = &seg.font {
+            let skew = if font.fake_italic { 0.2 } else { 0.0 };
+            let sx = size * font.stretch;
+            for g in glyphs {
+                let Some(path) = font.face.outline(g.id) else { continue };
+                let ox = seg.x + g.x;
+                super::geometry::append_mapped(&mut pb, &path, |p, _| {
+                    Point::from_xy(ox + (p.x - skew * p.y) * sx, baseline + p.y * size)
+                });
+            }
+            font.fake_bold.then_some(size * 0.04)
+        } else {
+            for g in glyphs {
+                if let Some(r) = Rect::from_xywh(seg.x + g.x + size * 0.05, baseline - size * 0.7, (g.advance - size * 0.1).max(0.1), size * 0.7) {
+                    pb.push_rect(r);
                 }
             }
-            None => {
-                let mut pb = PathBuilder::new();
-                for g in seg.glyphs.iter().filter(|g| !g.ch.is_whitespace()) {
-                    if let Some(r) = Rect::from_xywh(seg.x + g.x + size * 0.05, baseline - size * 0.7, (g.advance - size * 0.1).max(0.1), size * 0.7) {
-                        pb.push_rect(r);
-                    }
-                }
-                if let Some(path) = pb.finish() {
-                    let stroke = Stroke { width: (size * 0.08).max(0.5), ..Stroke::default() };
-                    pixmap.stroke_path(&path, &paint(seg.color, alpha), &stroke, ts, None);
-                }
+            Some((size * 0.08).max(0.5))
+        };
+        if let Some(path) = pb.finish() {
+            let paint = paint(color, alpha);
+            if seg.font.is_some() {
+                pixmap.fill_path(&path, &paint, FillRule::Winding, ts, None);
+            }
+            if let Some(width) = stroke_width {
+                let stroke = Stroke { width, ..Stroke::default() };
+                pixmap.stroke_path(&path, &paint, &stroke, ts, None);
             }
         }
         let thick = (size * 0.06).max(0.5);
-        for k in 0..seg.underline {
-            fill_rect(pixmap, (seg.x, baseline + size * 0.1 + k as f32 * thick * 2.0, seg.width, thick), seg.color, alpha, ts);
+        for k in 0..underline {
+            fill_rect(pixmap, (seg.x, baseline + size * 0.1 + k as f32 * thick * 2.0, seg.width, thick), color, alpha, ts);
         }
-        for k in 0..seg.strike {
-            let y = baseline - size * 0.3 + k as f32 * thick * 2.0 - if seg.strike == 2 { thick } else { 0.0 };
-            fill_rect(pixmap, (seg.x, y, seg.width, thick), seg.color, alpha, ts);
+        for k in 0..strike {
+            let y = baseline - size * 0.3 + k as f32 * thick * 2.0 - if strike == 2 { thick } else { 0.0 };
+            fill_rect(pixmap, (seg.x, y, seg.width, thick), color, alpha, ts);
         }
     }
 }
 
-pub(crate) fn measure(fonts: &Fonts, family: &str, bold: bool, size: f32, text: &str) -> f32 {
-    let font = resolve(fonts, family, bold, false);
-    text.chars()
-        .map(|c| font.as_ref().map_or(BOX_ADVANCE * size, |f| f.advance(f.face.glyph(c)) * size))
-        .sum()
+pub(super) struct Labels {
+    font: Option<FontRef>,
+    fallback: Option<FontRef>,
 }
 
-pub(super) struct LabelStyle<'a> {
-    pub family: &'a str,
-    pub bold: bool,
-    pub size: f32,
-    pub color: Color,
-}
-
-pub(super) fn label(fonts: &Fonts, text: &str, (x, y): (f32, f32), style: LabelStyle<'_>) -> Line {
-    let LabelStyle { family, bold, size, color } = style;
-    let font = resolve(fonts, family, bold, false);
-    let fallback = resolve(fonts, "", bold, false);
-    let mut segs: Vec<Seg> = Vec::new();
-    let mut cx = x;
-    for ch in text.chars() {
-        let mut f = font.clone();
-        let mut id = f.as_ref().map_or(GlyphId(0), |f| f.face.glyph(ch));
-        if id.0 == 0
-            && !ch.is_whitespace()
-            && let Some(fb) = &fallback
-            && fb.face.glyph(ch).0 != 0
-        {
-            id = fb.face.glyph(ch);
-            f = Some(fb.clone());
-        }
-        let advance = f.as_ref().map_or(BOX_ADVANCE * size, |f| f.advance(id) * size);
-        let same = segs.last().is_some_and(|s| match (&s.font, &f) {
-            (Some(a), Some(b)) => Arc::ptr_eq(&a.face, &b.face),
-            (None, None) => true,
-            _ => false,
-        });
-        if !same {
-            segs.push(Seg {
-                font: f.clone(),
-                size,
-                x: cx,
-                width: 0.0,
-                glyphs: Vec::new(),
-                color,
-                underline: 0,
-                strike: 0,
-                rise: 0.0,
-                highlight: None,
-                bullet: false,
-                image: None,
-            });
-        }
-        let seg = segs.last_mut().expect("pushed above");
-        seg.glyphs.push(Glyph { id, x: cx - seg.x, advance, ch });
-        cx += advance;
-        seg.width = cx - seg.x;
+impl Labels {
+    pub fn new(fonts: &Fonts, family: &str) -> Self {
+        Self { font: resolve(fonts, family, false, false), fallback: resolve(fonts, "", false, false) }
     }
-    let (asc, desc) = metrics(&font, size);
-    Line { para: 0, x, top: y, height: asc + desc, baseline: y + asc, width: cx - x, segs }
+
+    pub fn measure(&self, size: f32, chars: impl Iterator<Item = char>) -> f32 {
+        chars.map(|c| self.font.as_ref().map_or(BOX_ADVANCE * size, |f| f.advance(f.glyph(c)) * size)).sum()
+    }
+
+    pub fn height(&self, size: f32) -> f32 {
+        let (asc, desc) = metrics(&self.font, size);
+        asc + desc
+    }
+
+    pub fn line(&self, text: &str, (x, y): (f32, f32), size: f32, color: Color) -> Line {
+        let mut segs = Vec::new();
+        let mut cx = x;
+        let ink = Ink { color, ..Ink::default() };
+        for ch in text.chars() {
+            let (font, id, advance) = glyph(self.font.as_ref(), ch, size, || if ch.is_whitespace() { None } else { self.fallback.as_ref() });
+            let seg = Seg::start(&mut segs, font, cx, size, 0.0, ink);
+            seg.glyphs.push(Glyph { id, x: cx - seg.x, advance, ch });
+            cx += advance;
+            seg.width = cx - seg.x;
+        }
+        let (asc, desc) = metrics(&self.font, size);
+        Line { para: 0, x, top: y, height: asc + desc, baseline: y + asc, width: cx - x, segs }
+    }
 }
 
 #[cfg(test)]

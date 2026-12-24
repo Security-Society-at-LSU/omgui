@@ -1,15 +1,19 @@
 use super::*;
-use omgui_harness_runtime::insert_root;
-use omgui_harness_runtime::SessionConfig;
+use omgui_harness_runtime::{SessionConfig, insert_root};
 use omgui_core::MemorySink;
 use omgui_journal::todo::current_todos;
 use serde_json::json;
 
+fn session(sink: &MemorySink) -> (DomWriter<'_>, NodeId) {
+    let w = DomWriter::new(sink);
+    let root = insert_root(&w, HARNESS, &SessionConfig { session_id: "session".into(), ..SessionConfig::default() }).unwrap();
+    (w, root)
+}
+
 #[test]
 fn current_todos_keep_wire_identity_and_map_blocked_distinctly() {
     let sink = MemorySink::new();
-    let w = DomWriter::new(&sink);
-    let root = insert_root(&w, HARNESS, &SessionConfig { session_id: "session".into(), ..SessionConfig::default() }).unwrap();
+    let (w, root) = session(&sink);
     let legacy = w.insert(root, K::Todo, [(HANDLE_ATTR, 3_i64)], "Before").unwrap();
     let plan = w.insert(root, K::Todo, [(HANDLE_ATTR, Value::Int(4)), (attr::ORIGIN, "plan".into())], "Plan note").unwrap();
     let mut mapper = Omp2Mapper::from_dom(&sink.dom());
@@ -31,21 +35,22 @@ fn current_todos_keep_wire_identity_and_map_blocked_distinctly() {
 #[test]
 fn nested_todos_move_and_disappear_as_a_group_among_session_children() {
     let sink = MemorySink::new();
-    let w = DomWriter::new(&sink);
-    let root = insert_root(&w, HARNESS, &SessionConfig { session_id: "session".into(), ..SessionConfig::default() }).unwrap();
+    let (w, root) = session(&sink);
     let mut mapper = Omp2Mapper::new(root);
     let mut patch = |ops| {
         mapper.input(&w, serde_json::from_value(json!({"kind": "patch@1", "data": {"ops": ops}})).unwrap()).unwrap();
         sink.dom().children(root).map(|n| n.int_attr(HANDLE_ATTR).unwrap()).collect::<Vec<_>>()
     };
     let order = patch(json!([
-        ["ins", 3, null, {"tag": "turn", "props": [["id", "t1"]]}],
+        ["ins", 3, null, {"tag": "turn", "props": [["id", "t1"], ["custom:order", 1]]}],
+        ["set", 5, "custom:order", 2],
         ["ins", 5, null, {"tag": "user", "props": [["text", "hi"]]}],
         ["ins", 2, null, {"tag": "todo"}],
         ["ins", 7, null, {"tag": "item", "props": [["label", "Review"], ["status", "pending"]]}],
         ["ins", 7, null, {"tag": "item", "props": [["label", "Compile"], ["status", "pending"]]}]
     ]));
     assert_eq!(order, [9, 8, 5, 4]);
+    assert!(sink.dom().children_of_kind(root, K::Turn).next().unwrap().attr("x-order").is_none());
     assert_eq!(patch(json!([["mv", 7, 1, 3]])), [5, 9, 8, 4]);
     assert_eq!(patch(json!([["rm", 7]])), [5, 4]);
     let invalid = json!({"kind": "patch@1", "data": {"ops": [["mv", 1, 3, null]]}});
@@ -56,8 +61,7 @@ fn nested_todos_move_and_disappear_as_a_group_among_session_children() {
 #[test]
 fn replay_reuses_the_turn_and_message_and_resumes_from_snapshot_stream_text() {
     let sink = MemorySink::new();
-    let w = DomWriter::new(&sink);
-    let root = insert_root(&w, HARNESS, &SessionConfig { session_id: "session".into(), ..SessionConfig::default() }).unwrap();
+    let (w, root) = session(&sink);
     let snapshot = |text: &str| json!({"kind": "snapshot@1", "data": {"high_water": 6, "nodes": [
         {"handle": 1, "parent": null, "node": {"tag": "session", "kids": [3]}},
         {"handle": 3, "parent": 1, "node": {"tag": "body", "kids": [4]}},

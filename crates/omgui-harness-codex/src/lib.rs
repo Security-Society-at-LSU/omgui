@@ -41,6 +41,10 @@ fn str_at<'a>(value: &'a Json, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str()
 }
 
+fn array_at<'a>(value: &'a Json, key: &str) -> &'a [Json] {
+    value.get(key).and_then(Json::as_array).map(Vec::as_slice).unwrap_or_default()
+}
+
 fn canonical(mut value: Json) -> String {
     value.sort_all_objects();
     value.to_string()
@@ -147,7 +151,7 @@ impl Shared {
         let mut mapper = self.mapper.locked();
         let Some(mapper) = mapper.as_mut() else { return fail(Errc::Closed, "the Codex thread isn't open") };
         let out = f(mapper, &DomWriter::new(&*self.sink));
-        omgui_harness_runtime::publish_state(&self.state, mapper.state());
+        omgui_harness_runtime::publish_state(&self.state, mapper.ledger.state());
         out
     }
 
@@ -194,7 +198,7 @@ impl Inbound for Shared {
                 return;
             }
         }
-        let reply = match self.mapped(|m, w| m.handle(Some(id.clone()), method, &params, w)) {
+        let reply = match self.mapped(|m, w| m.handle(Some(id.clone()), method, params, w)) {
             Ok(reply) => reply,
             Err(error) if error.code == Errc::Closed => Some(Reply::Error { id, code: omgui_rpc::jsonrpc::METHOD_NOT_FOUND, message: "not ready".to_owned() }),
             Err(error) => Some(Reply::Error { id, code: omgui_rpc::jsonrpc::INVALID_PARAMS, message: error.message }),
@@ -233,14 +237,14 @@ impl Inbound for Shared {
                 (old != approval.effective).then_some(approval.effective)
             };
             if let Some(effective) = effective
-                && let Err(error) = self.mapped(|m, w| w.set(m.root(), "x-omgui-codex-active-preset", effective.unwrap_or_default()))
+                && let Err(error) = self.mapped(|m, w| w.set(m.ledger.session, "x-omgui-codex-active-preset", effective.unwrap_or_default()))
                 && error.code != Errc::Closed
             {
                 tracing::warn!(%error, "codex: couldn't refresh the displayed preset");
             }
             return;
         }
-        match self.mapped(|m, w| m.handle(None, method, &params, w)) {
+        match self.mapped(|m, w| m.handle(None, method, params, w)) {
             Err(error) if error.code != Errc::Closed => tracing::warn!(%error, "codex: couldn't record an event"),
             _ => {}
         }
@@ -318,9 +322,14 @@ fn listed_model(entry: &Json) -> Option<HarnessModel> {
     }
     let id = entry.get("model").or_else(|| entry.get("id")).and_then(Json::as_str)?.to_owned();
     let name = entry.get("displayName").and_then(Json::as_str).unwrap_or(&id).to_owned();
-    let levels = entry.get("supportedReasoningEfforts").and_then(Json::as_array).into_iter().flatten();
-    let efforts = levels.filter_map(|level| level.get("reasoningEffort").unwrap_or(level).as_str().map(str::to_owned)).collect();
+    let efforts = array_at(entry, "supportedReasoningEfforts").iter().filter_map(|level| level.get("reasoningEffort").unwrap_or(level).as_str().map(str::to_owned)).collect();
     Some(HarnessModel { id, name, provider: "openai".to_owned(), efforts })
+}
+
+fn optional_string(params: &mut Json, key: &str, value: Option<&str>) {
+    if let Some(text) = value {
+        params[key] = text.into();
+    }
 }
 
 fn open_request(config: &SessionConfig, open: &Open<'_>, preset: &permission::Preset) -> (&'static str, Json) {
@@ -333,12 +342,8 @@ fn open_request(config: &SessionConfig, open: &Open<'_>, preset: &permission::Pr
     if config.delegated_access.is_some() {
         params["runtimeWorkspaceRoots"] = json!([config.cwd]);
     }
-    if let Some(model) = &config.model {
-        params["model"] = model.as_str().into();
-    }
-    if let Some(context) = &config.context {
-        params["developerInstructions"] = context.as_str().into();
-    }
+    optional_string(&mut params, "model", config.model.as_deref());
+    optional_string(&mut params, "developerInstructions", config.context.as_deref());
     let (method, thread_id, last_turn_id) = match *open {
         Open::Start => {
             if !config.host_tools.is_empty() {
@@ -349,15 +354,13 @@ fn open_request(config: &SessionConfig, open: &Open<'_>, preset: &permission::Pr
         }
         Open::Resume { thread_id, .. } => ("thread/resume", thread_id, None),
         Open::Fork { thread_id, dom, root } => {
-            let last = dom.children_of_kind(root, ElementKind::Turn).filter_map(|t| t.str_attr(attr::ID)).last();
+            let last = dom.children_of_kind(root, ElementKind::Turn).filter_map(|t| t.str_attr(attr::ID)).next_back();
             ("thread/fork", thread_id, last)
         }
     };
     params["threadId"] = thread_id.into();
     params["excludeTurns"] = true.into();
-    if let Some(turn) = last_turn_id {
-        params["lastTurnId"] = turn.into();
-    }
+    optional_string(&mut params, "lastTurnId", last_turn_id);
     (method, params)
 }
 
@@ -426,8 +429,8 @@ impl CodexSession {
                 }
             };
             if shared.delegated.is_some() { mapper.require_once_approvals(); }
-            let settings = Mutex::new(TurnSettings { model: mapper.model().map(str::to_owned), effort: config.effort, mode: config.mode });
-            omgui_harness_runtime::publish_state(&shared.state, mapper.state());
+            let settings = Mutex::new(TurnSettings { model: mapper.model.clone(), effort: config.effort, mode: config.mode });
+            omgui_harness_runtime::publish_state(&shared.state, mapper.ledger.state());
             *shared.mapper.locked() = Some(mapper);
             drop(approval);
             Ok(Self { shared, rpc, thread_id, settings })
@@ -438,15 +441,11 @@ impl CodexSession {
         }
     }
 
-    async fn request_raw(&self, method: &str, params: Json) -> std::result::Result<Json, RpcError> {
-        if self.shared.approval.locked().lock_broken {
-            return Err(RpcError::Closed);
-        }
-        self.rpc.request_as(self.rpc.next_id().into(), method, params).await
-    }
-
     async fn request(&self, method: &str, params: Json) -> Result<Json> {
-        self.request_raw(method, params).await.map_err(|error| match error {
+        if self.shared.approval.locked().lock_broken {
+            return Err(RpcError::Closed.into());
+        }
+        self.rpc.request(method, params).await.map_err(|error| match error {
             RpcError::Command { message, .. } => omgui_util_api::error::err(Errc::Protocol, format!("{method}: {message}")),
             other => other.into(),
         })
@@ -456,12 +455,8 @@ impl CodexSession {
         let mut params = json!({ "threadId": self.thread_id.as_ref() });
         params["input"] = turn_input(prompt);
         let settings = self.settings.locked();
-        if let Some(model) = &settings.model {
-            params["model"] = model.as_str().into();
-        }
-        if let Some(effort) = &settings.effort {
-            params["effort"] = effort.as_str().into();
-        }
+        optional_string(&mut params, "model", settings.model.as_deref());
+        optional_string(&mut params, "effort", settings.effort.as_deref());
         if let (Some(mode), Some(model)) = (settings.mode, &settings.model) {
             params["collaborationMode"] = json!({
                 "mode": if mode == SessionMode::Plan { "plan" } else { "default" },
@@ -533,18 +528,15 @@ impl HarnessSession for CodexSession {
     }
 
     async fn interrupt(&self) -> Result<()> {
-        let Some(turn_id) = self.shared.mapped(|m, _| Ok(m.turn_id().map(str::to_owned)))? else { return Ok(()) };
+        let Some(turn_id) = self.shared.mapped(|m, _| Ok(m.turn_id.clone()))? else { return Ok(()) };
         self.request("turn/interrupt", json!({ "threadId": self.thread_id.as_ref(), "turnId": turn_id })).await.map(drop)
     }
 
     async fn answer(&self, decision: NodeId, answer: Answer) -> Result<()> {
-        if self.shared.approval.locked().lock_broken {
-            return fail(Errc::Closed, "the delegated Codex policy is no longer confirmed");
-        }
-        match self.shared.mapped(|m, w| m.answer(decision, &answer, w))? {
-            Some(reply) => self.shared.reply(reply),
-            None => Ok(()),
-        }
+        Errc::Closed.reject_if(self.shared.approval.locked().lock_broken,
+            "the delegated Codex policy is no longer confirmed")?;
+        let reply = self.shared.mapped(|m, w| m.answer(decision, &answer, w))?;
+        reply.map_or(Ok(()), |reply| self.shared.reply(reply))
     }
 
     async fn set_model(&self, selection: ModelSelection) -> Result<()> {
@@ -557,7 +549,7 @@ impl HarnessSession for CodexSession {
 
     async fn set_mode(&self, mode: SessionMode) -> Result<()> {
         self.settings.locked().mode = Some(mode);
-        self.shared.mapped(|m, w| w.set(m.root(), attr::MODE, mode))
+        self.shared.mapped(|m, w| w.set(m.ledger.session, attr::MODE, mode))
     }
 
     async fn models(&self) -> Result<Vec<HarnessModel>> {
@@ -576,7 +568,7 @@ impl HarnessSession for CodexSession {
 
     async fn set_effort(&self, effort: String) -> Result<()> {
         self.settings.locked().effort = Some(effort.clone());
-        self.shared.mapped(|m, w| w.set(m.root(), attr::EFFORT, effort.as_str()))
+        self.shared.mapped(|m, w| w.set(m.ledger.session, attr::EFFORT, effort.as_str()))
     }
 
     async fn compact(&self, instructions: Option<String>) -> Result<()> {
@@ -604,14 +596,8 @@ impl HarnessSession for CodexSession {
 
     fn disconnect_reason(&self) -> Option<String> { self.rpc.disconnect_reason() }
 
-    async fn wait_closed(&self) {
-        let _ = self.shared.state.subscribe().wait_for(|state| *state == SessionState::Closed).await;
-    }
-
-    async fn wait_idle(&self) -> Result<()> {
-        let mut state = self.shared.state.subscribe();
-        let idle = state.wait_for(|s| matches!(s, SessionState::Idle | SessionState::Closed)).await;
-        idle.map(drop).map_err(|_| omgui_util_api::error::err(Errc::Closed, "the session is closed"))
+    fn state_changes(&self) -> Option<watch::Receiver<SessionState>> {
+        Some(self.shared.state.subscribe())
     }
 
     async fn shutdown(&self) -> Result<()> {

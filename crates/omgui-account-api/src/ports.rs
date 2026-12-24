@@ -1,4 +1,4 @@
-use crate::{CommandSpec, LoginKind, ModelSettings, SignInState, rpc::LoginProvider};
+use crate::{CommandSpec, LoginKind, ModelSettings, SignInState};
 use omgui_util_api::error::Result;
 use std::path::PathBuf;
 
@@ -18,13 +18,4 @@ pub trait HarnessAccount<Login: ?Sized>: Send + Sync {
     fn config_path(&self) -> Option<PathBuf>;
     fn read_model(&self) -> Result<ModelSettings>;
     fn write_model(&self, m: &ModelSettings) -> Result<()>;
-}
-
-pub trait OmpProviderAccount<Login: ?Sized>: HarnessAccount<Login> {
-    fn login_provider(&self, provider: LoginProvider) -> Result<Box<Login>>;
-}
-
-pub trait OmpModelConfig: Send + Sync {
-    fn read(&self, path: &std::path::Path) -> Result<ModelSettings>;
-    fn write(&self, path: &std::path::Path, settings: &ModelSettings) -> Result<()>;
 }

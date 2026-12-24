@@ -1,6 +1,5 @@
 use std::{cell::RefCell, collections::BTreeMap, path::PathBuf};
 use omgui_ext_api::{Delivery, Host, HostCall, Message, RpcResult};
-use omgui_harness_api::Prompt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
@@ -34,19 +33,16 @@ pub(super) struct Runtime<'a> {
     pub host: RefCell<&'a mut dyn Host>,
     pub services: &'a mut Services,
     pub state: &'a mut State,
-}
-
-pub(super) struct Effects(Vec<HostCall>);
-impl Effects {
-    pub fn none() -> Self { Self(Vec::new()) }
-    pub fn batch(tasks: impl IntoIterator<Item = Self>) -> Self { Self(tasks.into_iter().flat_map(|e| e.0).collect()) }
-    pub fn close(session: &str) -> Self { Self(vec![HostCall::Interrupt { session: session.into(), close: true }]) }
+    pub closing: Vec<String>,
 }
 
 impl Runtime<'_> {
     pub fn call(&self, call: HostCall) -> RpcResult { self.host.borrow_mut().call(call) }
     pub fn ancestors(&self, session: &str) -> Result<Vec<String>, String> {
         serde_json::from_value(self.call(HostCall::Ancestors { session: session.into() })?).map_err(|e| e.to_string())
+    }
+    pub fn board(&self, root: &str) -> Result<std::sync::Arc<crate::board::Board>, String> {
+        self.services.boards.load(root).map_err(|error| error.to_string())
     }
     pub fn context(&self, session: &str) -> RpcResult { self.call(HostCall::Context { session: session.into() }) }
     pub fn unique(&self) -> Result<String, String> {
@@ -56,18 +52,20 @@ impl Runtime<'_> {
     pub fn report<T, E: std::fmt::Display>(&self, title: &str, result: Result<T, E>) -> Option<T> {
         match result { Ok(value) => Some(value), Err(error) => { self.notify(format!("{title}: {error}")); None } }
     }
-    pub fn launch(&self, effects: Effects) {
-        for call in effects.0 { self.report("Jam host request", self.call(call)); }
+    pub fn close_sessions(&mut self) {
+        for session in std::mem::take(&mut self.closing) {
+            self.report("Jam host request", self.call(HostCall::Interrupt { session, close: true }));
+        }
     }
-    pub fn notice(&self, session: &str, prompt: Prompt, request: Option<&str>, steer: bool) -> bool {
-        let message = Message { session: session.into(), text: prompt.text, context: prompt.context, by: "jam".into(), request: request.map(str::to_owned), steer };
+    pub fn notice(&self, session: &str, text: String, context: Option<String>, request: Option<&str>, steer: bool) -> bool {
+        let message = Message { session: session.into(), text, context, by: "jam".into(), request: request.map(str::to_owned), steer };
         self.call(HostCall::Notice(message)).ok().and_then(|v| serde_json::from_value(v).ok())
             .is_some_and(|delivery| matches!(delivery, Delivery::Sent | Delivery::Queued | Delivery::Uncertain))
     }
     pub fn flush(&mut self) {
         loop {
             match self.services.events.try_recv() {
-                Ok(event) => { let tasks = pings::event(self, event); self.launch(tasks); }
+                Ok(event) => pings::event(self, event),
                 Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
                 Err(_) => break,
             }
@@ -80,7 +78,7 @@ impl Runtime<'_> {
         }
     }
     pub fn queue(&mut self, key: &Key, path: String, program: bool) {
-        let request = json!([key,path]).to_string();
+        let request = serde_json::to_string(&(key, &path)).expect("jam launch identifiers are strings");
         if self.report("Queue Jam launch", self.call(HostCall::Admit { session: key.0.clone(), request: request.clone(), program })).is_some() {
             self.state.admission.0.insert(request, (key.clone(), path));
         }
@@ -102,18 +100,18 @@ impl Queue {
     }
 }
 
-pub(super) enum Attempt { Launched(Effects), Done(Effects), Retry(Effects) }
+pub(super) enum Attempt { Launched, Done, Retry }
 pub(super) fn admit(app: &mut Runtime, data: Value) -> RpcResult {
     let request = data["request"].as_str().ok_or("missing request")?;
     let Some((key, mut path)) = app.state.admission.0.remove(request) else { return Ok(Value::Null); };
     let room = data["room"] == true;
     let attempt = if data["program"] == true { exec::launch_queued(app, &key, &mut path, room) }
         else { runner::launch_queued(app, &key, &path, room) };
-    let (effects, result) = match attempt {
-        Attempt::Retry(effects) => { app.state.admission.0.insert(request.into(), (key, path)); (effects, "retry") }
-        Attempt::Launched(effects) => (effects, "launched"),
-        Attempt::Done(effects) => (effects, "done"),
+    let result = match attempt {
+        Attempt::Retry => { app.state.admission.0.insert(request.into(), (key, path)); "retry" }
+        Attempt::Launched => "launched",
+        Attempt::Done => "done",
     };
-    app.launch(effects);
+    app.close_sessions();
     Ok(json!(result))
 }

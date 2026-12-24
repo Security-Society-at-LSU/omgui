@@ -3,9 +3,10 @@ use omgui_journal::editor_files::JournalPrompt;
 use tasks::{TaskLists, TaskProjection};
 
 use crate::apps::{self, Candidate};
+use crate::activity::{Activity, Deadline};
 use crate::{HARNESS, USAGE, call_title, task_output, workflow::{self, Workflow}};
 use super::permission::{self, LaunchPermission};
-use omgui_codec::ledger::TurnLedger;
+use omgui_codec::ledger::{TurnLedger, assistant_attrs, insert_result, sync_attr};
 use omgui_harness_runtime::insert_root;
 use omgui_harness_api::{Answer, Prompt, SessionState};
 use omgui_harness_runtime::SessionConfig;
@@ -16,7 +17,8 @@ use omgui_core_api::{DecisionKind, answer};
 use omgui_util_api::time::now_ms;
 use omgui_util_api::error::{Errc, Result, fail};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, PartialEq)]
@@ -66,26 +68,23 @@ const SUBAGENT_TOOLS: [&str; 2] = ["Task", "Agent"];
 fn proxy_cooldown(message: &str) -> Option<i64> {
     let (_, suffix) = message.split_once("reset after ")?;
     let mut text = suffix.trim_start();
-    let mut seconds = None;
+    let mut seconds = 0_i64;
     let mut previous = i64::MAX;
     loop {
         let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 { return None; }
         let amount = text[..digits].parse::<i64>().ok()?;
-        let tail = &text[digits..];
-        let unit = match tail.as_bytes().first() {
-            Some(b'h') => 3600,
-            Some(b'm') => 60,
-            Some(b's') => 1,
+        let unit = match text.as_bytes().get(digits)? {
+            b'h' => 3600,
+            b'm' => 60,
+            b's' => 1,
             _ => return None,
         };
         if unit >= previous { return None; }
-        seconds = Some(seconds.unwrap_or(0_i64).checked_add(amount.checked_mul(unit)?)?);
+        seconds = seconds.checked_add(amount.checked_mul(unit)?)?;
         previous = unit;
-        let rest = &tail[1..];
-        text = rest.trim_start();
+        text = text[digits + 1..].trim_start();
         if text.is_empty() || matches!(text.as_bytes(), [b'.' | b',' | b';' | b')' | b'!'] | [b'.' | b',' | b';' | b')' | b'!', b' ' | b'\n', ..]) {
-            return seconds;
+            return Some(seconds);
         }
     }
 }
@@ -97,8 +96,7 @@ fn rate_failure(message: &str) -> Option<(&'static str, Option<i64>)> {
     });
     let lower = message.to_ascii_lowercase();
     let cooldown = proxy_cooldown(&lower);
-    let status = STATUS.captures(&lower);
-    let failure = match status.as_ref().map(|matched| &matched[1]) {
+    let failure = match STATUS.captures(&lower).as_ref().map(|matched| &matched[1]) {
         Some("429") => "rate_limited",
         Some("529") => "overloaded",
         Some(_) => return None,
@@ -119,12 +117,6 @@ fn token_window(value: &str) -> Option<i64> {
     number.parse::<i64>().ok()?.checked_mul(scale).filter(|window| *window >= 100_000)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum Key {
-    Message(NodeId),
-    Call(String),
-}
-
 #[derive(Clone, Copy)]
 struct StreamBlock {
     kind: &'static str,
@@ -133,16 +125,40 @@ struct StreamBlock {
     streamed: bool,
 }
 
+#[derive(Default)]
 struct Streaming {
     message_id: String,
     model: Option<String>,
     blocks: Vec<Option<StreamBlock>>,
     finalized: usize,
+    iteration: Option<usize>,
+    tokens: [Option<i64>; USAGE.len()],
+    cache: [i64; 2],
+}
+
+impl Streaming {
+    fn merge_usage(&mut self, usage: &Value) {
+        for (slot, key) in self.cache.iter_mut().zip(["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"]) {
+            if let Some(count) = usage["cache_creation"][key].as_i64() { *slot = count; }
+        }
+        let latest = usage["iterations"].as_array().and_then(|rows| rows.iter().enumerate().rfind(|(_, row)| row["type"] == "message"));
+        let sample = match latest {
+            Some((index, sample)) => {
+                if self.iteration.replace(index) != Some(index) { self.tokens.fill(None); }
+                sample
+            }
+            None if self.iteration.is_some() => return,
+            None => usage,
+        };
+        for (slot, (_, key)) in self.tokens.iter_mut().zip(USAGE) {
+            if let Some(count) = sample[key].as_i64().filter(|n| *n >= 0) { *slot = Some(count); }
+        }
+    }
 }
 
 struct Call {
     node: NodeId,
-    tool: String,
+    app_tool: Option<String>,
     input: Value,
     job: Option<NodeId>,
     task: Option<TaskProjection>,
@@ -151,9 +167,8 @@ struct Call {
 struct Pending {
     request_id: String,
     kind: DecisionKind,
-    tool: String,
     input: Value,
-    suggestions: Option<Value>,
+    rules: Value,
     decisions: Vec<(NodeId, Option<Answer>)>,
 }
 
@@ -169,10 +184,9 @@ struct PendingStop {
     phase: StopPhase,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum OpeningEvidence {
     Ordinary,
-    Recovered,
+    Recovered { destination: Option<String>, completion: tokio::sync::oneshot::Sender<()> },
     Uncertain,
 }
 
@@ -234,10 +248,13 @@ struct NativeHistory {
 }
 
 pub struct Mapper {
+    activity: Activity,
     session: SessionProjection,
     native: NativeHistory,
     sink: Arc<dyn PatchSink>,
-    ledger: TurnLedger<Key>,
+    ledger: TurnLedger,
+    open_messages: HashSet<NodeId>,
+    open_calls: HashMap<Arc<str>, NodeId>,
     title_revision: u64,
     permission_revision: u64,
     pub(super) caller: permission::CallerPermission,
@@ -246,14 +263,13 @@ pub struct Mapper {
     confirmed_permission: bool,
     launch_preference: Option<(String, String)>,
     stream: Option<Streaming>,
-    calls: HashMap<String, Call>,
+    calls: HashMap<Arc<str>, Call>,
     jobs: HashMap<String, NodeId>,
     pending: Vec<Pending>,
     steers: HashMap<String, Steer>,
     foreground_agents: HashMap<String, String>,
     open_compaction: Option<NodeId>,
     context: Option<NodeId>,
-    context_usage: Value,
     context_window: Option<(String, i64)>,
     compact_window: Option<i64>,
     compact_percent: Option<i64>,
@@ -334,30 +350,33 @@ fn user_attrs(uuid: &str, by: &str, status: MessageStatus) -> [(&'static str, V)
     [(attr::ROLE, Role::User.into()), (attr::STATUS, status.into()), (attr::ID, uuid.into()), (attr::BY, by.into())]
 }
 
-fn block_kind(block: &Value) -> &'static str {
-    match block["type"].as_str() {
-        Some("text") => "text",
-        Some("thinking") => "thinking",
-        Some("tool_use" | "server_tool_use" | "mcp_tool_use") => "tool_use",
-        _ => "",
-    }
-}
-
-fn content_text(content: &Value) -> Option<String> {
-    match content {
-        Value::String(text) => Some(text.clone()),
-        Value::Array(blocks) => blocks.iter().map(|b| (b["type"] == "text").then(|| b["text"].as_str().unwrap_or_default())).collect::<Option<Vec<_>>>().map(|t| t.join("\n")),
+fn block_kind(block: &Value) -> Option<&'static str> {
+    match block["type"].as_str()? {
+        "text" => Some("text"),
+        "thinking" => Some("thinking"),
+        "tool_use" | "server_tool_use" | "mcp_tool_use" => Some("tool_use"),
         _ => None,
     }
 }
 
-pub(crate) fn control_response(request_id: &str, outcome: std::result::Result<Value, String>) -> Value {
-    let mut response = match outcome {
-        Ok(response) => json!({"subtype": "success", "response": response}),
-        Err(error) => json!({"subtype": "error", "error": error}),
+fn render_content(content: &Value) -> (String, bool) {
+    let text = match content {
+        Value::Null => Some(String::new()),
+        Value::String(text) => Some(text.clone()),
+        Value::Array(blocks) => blocks.iter().map(|b| (b["type"] == "text").then(|| b["text"].as_str().unwrap_or_default()))
+            .collect::<Option<Vec<_>>>().map(|lines| lines.join("\n")),
+        _ => None,
     };
-    response["request_id"] = request_id.into();
-    let mut line = json!({"type": "control_response", "response": response});
+    text.map_or_else(|| (content.to_string(), true), |text| (text, false))
+}
+
+pub(crate) fn control_response(request_id: &str, outcome: std::result::Result<Value, String>) -> Value {
+    let (subtype, key, payload) = match outcome {
+        Ok(response) => ("success", "response", response),
+        Err(error) => ("error", "error", Value::String(error)),
+    };
+    let mut line = json!({"type": "control_response", "response": {"request_id": request_id, "subtype": subtype}});
+    line["response"][key] = payload;
     line.sort_all_objects();
     line
 }
@@ -376,66 +395,64 @@ impl Mapper {
         let writer = DomWriter::new(&*sink);
         let session = insert_root(&writer, HARNESS, config)?;
         writer.set(session, super::FORK_OWNER_ATTR, config.session_id.as_str())?;
-        let mut mapper = Self::new(sink, session, None, config.model.clone(), config.mode);
-        mapper.session.effort = config.effort.clone();
-        Ok(mapper)
+        let projection = SessionProjection { model: config.model.clone(), mode: config.mode, effort: config.effort.clone(), ..Default::default() };
+        Ok(Self::new_attempt(sink, session, projection, NativeHistory::default()))
     }
 
     pub fn attach(sink: Arc<dyn PatchSink>, dom: &Dom) -> Result<Self> {
         let root = dom.root().ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "the session DOM has no root"))?;
         let text = |name| root.str_attr(name).map(str::to_owned);
-        let mut mapper = Self::new(sink, root.id, text(attr::NATIVE_ID), text(attr::MODEL), root.str_attr(attr::MODE).and_then(SessionMode::parse));
-        mapper.session.resume_at = text(RESUME_AT_ATTR).filter(|cursor| uuid::Uuid::parse_str(cursor).is_ok());
-        mapper.session.title = text(attr::TITLE);
-        mapper.session.effort = text(attr::EFFORT);
-        mapper.session.effort_preference = text(EFFORT_PREFERENCE);
-        mapper.session.launch_permission = LaunchPermission::read(dom);
-        mapper.native.lists.todos.extend(tasks::root_todos(dom, root.id));
-        for child in dom.children(root.id) {
-            match child.kind {
-                E::Turn => {
-                    mapper.native.uncompacted.push(child.id);
-                    for node in dom.children(child.id) {
-                        let cursor = Cursor { turn: child.id, node: node.id, order: cursor_order(node) };
-                        if !confirmed_message(node) { continue }
-                        let (map, id) = match node.kind {
-                            E::Message if node.is_user_message() => (&mut mapper.native.cursors, node.str_attr(attr::ID)),
-                            E::Message if node.str_attr(attr::ROLE) == Some(Role::Assistant.as_str()) => (&mut mapper.native.assistant_cursors, node.str_attr(attr::ID)),
-                            E::Call => (&mut mapper.native.assistant_cursors, node.str_attr(UUID_ATTR)),
-                            E::Todo => {
-                                if let (Some(id), Some(state)) = (node.str_attr(attr::ID), node.str_attr(attr::STATE).and_then(TodoState::parse)) {
-                                    mapper.native.lists.tasks.entry(id.to_owned()).or_default().push(tasks::TaskRow {
-                                        turn: child.id, node: node.id, subject: node.text.clone(), state,
-                                        series: node.str_attr(attr::TODO_SERIES).map(str::to_owned),
-                                    });
-                                }
-                                continue;
-                            }
-                            _ => continue,
-                        };
-                        if let Some(id) = id { map.insert(id.to_owned(), cursor); }
-                    }
-                }
-                E::Compaction => mapper.native.uncompacted.clear(),
-                _ => {}
-            }
-        }
+        let session = SessionProjection {
+            model: text(attr::MODEL), mode: root.str_attr(attr::MODE).and_then(SessionMode::parse), title: text(attr::TITLE),
+            effort: text(attr::EFFORT), effort_preference: text(EFFORT_PREFERENCE), launch_permission: LaunchPermission::read(dom),
+            resume_at: text(RESUME_AT_ATTR).filter(|cursor| uuid::Uuid::parse_str(cursor).is_ok()), ..Default::default()
+        };
+        let mut native = NativeHistory { native_id: text(attr::NATIVE_ID), ..Default::default() };
+        let mut turn = None;
         for node in dom.iter() {
-            mapper.native.last_order = mapper.native.last_order.max(cursor_order(node));
+            let order = cursor_order(node);
+            native.last_order = native.last_order.max(order);
+            if node.parent == root.id {
+                turn = (node.kind == E::Turn).then_some(node.id);
+                match node.kind {
+                    E::Turn => native.uncompacted.push(node.id),
+                    E::Compaction => native.uncompacted.clear(),
+                    _ => {}
+                }
+            }
             if node.kind == E::Job && node.str_attr(attr::KIND) == Some(JobKind::Subagent.as_str())
                 && let Some(id) = node.str_attr(attr::ID)
-                && let Some(tool) = node.str_attr(AGENT_TOOL_ID).or_else(|| dom.get(node.parent)
-                    .filter(|call| call.kind == E::Call).and_then(|call| call.str_attr(attr::CALL_ID)))
             {
-                mapper.native.agent_tools.entry(id.to_owned()).or_default().push(AgentExecution {
-                    job: node.id, tool: Some(tool.to_owned()), run: node.str_attr(AGENT_RUN_ID).map(str::to_owned), terminal: None,
-                });
-            }
-            if let Some((id, member)) = workflow::Snapshot::from_job(node) {
-                mapper.native.workflow_members.insert(id.to_owned(), (node.id, member));
+                let tool = node.str_attr(AGENT_TOOL_ID).or_else(|| dom.get(node.parent).filter(|call| call.kind == E::Call)?.str_attr(attr::CALL_ID));
+                if let Some(tool) = tool {
+                    native.agent_tools.entry(id.to_owned()).or_default().push(AgentExecution {
+                        job: node.id, tool: Some(tool.to_owned()), run: node.str_attr(AGENT_RUN_ID).map(str::to_owned), terminal: None,
+                    });
+                }
+                if let Some(member) = workflow::Snapshot::from_subagent(node, id) {
+                    native.workflow_members.insert(id.to_owned(), (node.id, member));
+                }
+            } else if turn == Some(node.parent) && confirmed_message(node) {
+                let cursor = Cursor { turn: node.parent, node: node.id, order };
+                let (map, id) = match node.kind {
+                    E::Message if node.is_user_message() => (&mut native.cursors, node.str_attr(attr::ID)),
+                    E::Message if node.str_attr(attr::ROLE) == Some(Role::Assistant.as_str()) => (&mut native.assistant_cursors, node.str_attr(attr::ID)),
+                    E::Call => (&mut native.assistant_cursors, node.str_attr(UUID_ATTR)),
+                    E::Todo => {
+                        if let (Some(id), Some(state)) = (node.str_attr(attr::ID), node.str_attr(attr::STATE).and_then(TodoState::parse)) {
+                            native.lists.tasks.entry(id.to_owned()).or_default().push(tasks::TaskRow {
+                                turn: node.parent, node: node.id, subject: node.text.clone(), state, series: node.str_attr(attr::TODO_SERIES).map(str::to_owned),
+                            });
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if let Some(id) = id { map.insert(id.to_owned(), cursor); }
             }
         }
-        for runs in mapper.native.agent_tools.values_mut() { runs.sort_by_key(|run| run.job); }
+        for runs in native.agent_tools.values_mut() { runs.sort_by_key(|run| run.job); }
+        let mapper = Self::new_attempt(sink, root.id, session, native);
         omgui_codec::ledger::cancel_stale(dom, &mapper.w())?;
         Ok(mapper)
     }
@@ -446,21 +463,12 @@ impl Mapper {
         self
     }
 
-    pub(super) fn use_fork_todos(&mut self, todos: Vec<NodeId>) {
-        self.native.lists.todos = todos;
-    }
-
-    fn new(sink: Arc<dyn PatchSink>, session: NodeId, native_id: Option<String>, model: Option<String>, mode: Option<SessionMode>) -> Self {
-        let session_state = SessionProjection { model, mode, ..Default::default() };
-        let native = NativeHistory { native_id, ..Default::default() };
-        Self::new_attempt(sink, session, session_state, native)
-    }
-
     fn new_attempt(sink: Arc<dyn PatchSink>, root: NodeId, session: SessionProjection, native: NativeHistory) -> Self {
         let (ledger, calls, jobs) = (TurnLedger::new(root), HashMap::new(), HashMap::new());
-        Self { sink, ledger, session, native, title_revision: 0, permission_revision: 0, confirmed_init: false, confirmed_permission: false, launch_preference: None, stream: None, calls, jobs, pending: Vec::new(), steers: HashMap::new(), foreground_agents: HashMap::new(), shell_tasks: HashMap::new(), subagents: HashMap::new(), discarded_agents: HashMap::new(), terminal_tasks: HashMap::new(), workflows: HashMap::new(), open_compaction: None, pending_opening: None, active_prompts: BTreeSet::new(), queued_opening_order: None, retry: None, stopping: None,
+        Self { activity: Activity::default(), sink, ledger, open_messages: HashSet::new(), open_calls: HashMap::new(),
+            session, native, title_revision: 0, permission_revision: 0, confirmed_init: false, confirmed_permission: false, launch_preference: None, stream: None, calls, jobs, pending: Vec::new(), steers: HashMap::new(), foreground_agents: HashMap::new(), shell_tasks: HashMap::new(), subagents: HashMap::new(), discarded_agents: HashMap::new(), terminal_tasks: HashMap::new(), workflows: HashMap::new(), open_compaction: None, pending_opening: None, active_prompts: BTreeSet::new(), queued_opening_order: None, retry: None, stopping: None,
             caller: Default::default(), delegated_mode: None,
-            mcp_auth_required: BTreeSet::new(), mcp_announced: BTreeSet::new(), app_capabilities: Default::default(), restore_plan: false, endpoint: None, version_warning: false, context: None, context_usage: Value::Null, context_window: None, compact_window: None, compact_percent: None }
+            mcp_auth_required: BTreeSet::new(), mcp_announced: BTreeSet::new(), app_capabilities: Default::default(), restore_plan: false, endpoint: None, version_warning: false, context: None, context_window: None, compact_window: None, compact_percent: None }
     }
 
     pub(super) async fn with_endpoint(mut self, config: &SessionConfig) -> Self {
@@ -508,10 +516,7 @@ impl Mapper {
 
     pub(super) fn for_retry(&self, reason: StartupRetry) -> Self {
         let native = match reason {
-            StartupRetry::FreshSession => NativeHistory {
-                lists: TaskLists { todos: self.native.lists.todos.clone(), ..Default::default() },
-                ..Default::default()
-            },
+            StartupRetry::FreshSession => NativeHistory::default(),
             StartupRetry::LegacyMcp => self.native.clone(),
         };
         Self::new_attempt(self.sink.clone(), self.ledger.session, self.session.clone(), native)
@@ -538,24 +543,26 @@ impl Mapper {
     }
 
     pub(super) fn turn(&self) -> Option<NodeId> {
-        self.ledger.turn().map(|t| t.node)
+        self.ledger.active()
     }
 
     pub(super) fn check_steer_turn(&self, turn: NodeId) -> Result<()> {
-        if self.state() == SessionState::Waiting {
-            return fail(Errc::Busy, "Answer the pending decision before steering the current turn.");
-        }
-        if self.turn() != Some(turn) {
-            return fail(Errc::Conflict, "The selected Claude turn has already ended.");
-        }
-        if self.pending_opening.is_some() {
-            return fail(Errc::Busy, "Claude has not acknowledged the previous prompt.");
-        }
+        Errc::Busy.reject_if(self.state() == SessionState::Waiting,
+            "Answer the pending decision before steering the current turn.")?;
+        Errc::Conflict.reject_if(self.turn() != Some(turn),
+            "The selected Claude turn has already ended.")?;
+        Errc::Busy.reject_if(self.pending_opening.is_some(),
+            "Claude has not acknowledged the previous prompt.")?;
         Ok(())
     }
 
     pub(super) fn activity_node(&self) -> Option<NodeId> {
+        if self.stopping() || self.state() != SessionState::Running { return None }
         self.turn().or_else(|| self.steers.values().map(|steer| steer.node).min())
+    }
+
+    pub(super) fn deadline(&mut self, progress: bool) -> Option<Deadline> {
+        self.activity.observe(self.activity_node(), self.retry, progress && self.turn_open())
     }
 
     fn allocate_cursor(&mut self, turn: NodeId, node: NodeId) -> Result<Cursor> {
@@ -578,12 +585,9 @@ impl Mapper {
     }
 
     pub(super) fn submit_opening_prompt(&mut self, prompt: &Prompt, uuid: &str, evidence: OpeningEvidence, write: impl FnOnce() -> Result<()>) -> Result<NodeId> {
-        if self.state() == SessionState::Closed {
-            return fail(Errc::Closed, "the session is closed");
-        }
-        if self.turn_open() || self.has_pending_steers() || self.stopping() {
-            return fail(Errc::Busy, "a turn is already running");
-        }
+        Errc::Closed.reject_if(self.state() == SessionState::Closed, "the session is closed")?;
+        Errc::Busy.reject_if(self.turn_open() || self.has_pending_steers() || self.stopping(),
+            "a turn is already running")?;
         let turn = self.begin_turn(uuid)?;
         let attrs = user_attrs(uuid, &prompt.by, MessageStatus::Streaming).into_iter().chain([(OPENING_UNCONFIRMED, true.into())]);
         let user = self.w().commit(prompt.journal_message(turn, attrs)?)?;
@@ -600,8 +604,11 @@ impl Mapper {
         self.native.cursors.contains_key(uuid)
     }
 
-    pub(super) fn abandon_receipt(&mut self, id: &str) {
-        if let Some(opening) = self.pending_opening.as_mut().filter(|opening| opening.uuid == id) {
+    pub(super) fn abandon_receipt(&mut self, id: Option<&str>) {
+        if let Some(opening) = self.pending_opening.as_mut()
+            && matches!(opening.evidence, OpeningEvidence::Recovered { .. })
+            && id.is_none_or(|id| opening.uuid == id)
+        {
             opening.evidence = OpeningEvidence::Uncertain;
         }
     }
@@ -610,21 +617,27 @@ impl Mapper {
         let Some(Opening { uuid, cursor, evidence }) = &self.pending_opening else { return Ok(()) };
         match evidence {
             OpeningEvidence::Uncertain => return Ok(()),
-            OpeningEvidence::Recovered if !self.native_id().is_some_and(|id| raw["session_id"] == id) => return Ok(()),
+            OpeningEvidence::Recovered { .. } if !self.native_id().is_some_and(|id| raw["session_id"] == id) => return Ok(()),
             _ => {}
         }
         if acknowledged_prompt(kind, raw, uuid) {
             self.w().set(cursor.node, attr::STATUS, MessageStatus::Done)?;
             self.w().clear(cursor.node, OPENING_UNCONFIRMED)?;
-            self.native.cursors.insert(uuid.clone(), *cursor);
-            self.pending_opening = None;
+            let opening = self.pending_opening.take().expect("acknowledged opening");
+            self.native.cursors.insert(opening.uuid, opening.cursor);
+            if let OpeningEvidence::Recovered { completion, .. } = opening.evidence {
+                let _ = completion.send(());
+            }
         }
         Ok(())
     }
 
+    fn prompt_turn(&self) -> Option<NodeId> {
+        self.turn().or_else(|| self.steers.values().map(|steer| steer.turn).max())
+    }
+
     pub fn steer(&mut self, prompt: Prompt, uuid: &str) -> Result<()> {
-        let active = self.turn();
-        let turn = active.or_else(|| self.steers.values().map(|steer| steer.turn).max())
+        let turn = self.prompt_turn()
             .ok_or_else(|| omgui_util_api::error::err(Errc::Busy, "no turn is running"))?;
         let node = self.w().commit(prompt.journal_message(turn, user_attrs(uuid, &prompt.by, MessageStatus::Streaming))?)?;
         self.steers.insert(uuid.to_owned(), Steer { node, turn, prompt, interrupt_disposition: None });
@@ -638,10 +651,7 @@ impl Mapper {
     pub fn finish_steer(&mut self, uuid: &str, status: MessageStatus) -> Result<()> {
         let Some(steer) = self.steers.remove(uuid) else { return Ok(()) };
         let (turn, user, opening_order) = if status == MessageStatus::Done && self.turn() != Some(steer.turn) {
-            let turn = match self.turn() {
-                Some(turn) => turn,
-                None => self.begin_turn(uuid)?,
-            };
+            let turn = self.turn().map_or_else(|| self.begin_turn(uuid), Ok)?;
             let opening_order = self.queued_opening_order.take();
             let mut message = steer.prompt.journal_message(turn, user_attrs(uuid, &steer.prompt.by, status))?;
             if opening_order.is_some() && let Draft::Insert { index, .. } = &mut message {
@@ -692,6 +702,8 @@ impl Mapper {
 
     fn begin_turn(&mut self, id: &str) -> Result<NodeId> {
         let node = self.ledger.begin(&DomWriter::new(&*self.sink), None)?;
+        self.open_calls.clear();
+        self.open_messages.clear();
         self.w().set(node, attr::STARTED, now_ms())?;
         if !id.is_empty() {
             self.w().set(node, attr::ID, id)?;
@@ -705,7 +717,7 @@ impl Mapper {
         self.native.uncompacted.push(node);
         self.mcp_announced.clear();
         self.version_warning = false;
-        self.clear_turn_reporting();
+        self.context = None;
         Ok(node)
     }
 
@@ -719,20 +731,17 @@ impl Mapper {
 
     fn announce_mcp_auth(&mut self) -> Result<()> {
         let Some(turn) = self.turn() else { return Ok(()) };
-        let pending: Vec<_> = self.mcp_auth_required.difference(&self.mcp_announced).cloned().collect();
-        for server in pending {
+        for server in &self.mcp_auth_required {
+            if self.mcp_announced.contains(server) { continue }
             let attrs = [(attr::ROLE, V::from(Role::System)), (attr::KIND, MessageKind::Warning.into()), (attr::STATUS, MessageStatus::Done.into())];
             self.w().insert(turn, E::Message, attrs, format!("MCP server {server} needs sign-in"))?;
-            self.mcp_announced.insert(server);
+            self.mcp_announced.insert(server.clone());
         }
         Ok(())
     }
 
     fn current_turn(&mut self) -> Result<NodeId> {
-        match self.turn() {
-            Some(turn) => Ok(turn),
-            None => self.begin_turn(""),
-        }
+        self.turn().map_or_else(|| self.begin_turn(""), Ok)
     }
 
     fn end_turn(&mut self, status: TurnStatus, retain_steers: bool) -> Result<()> {
@@ -740,16 +749,16 @@ impl Mapper {
             self.w().set(cursor.node, attr::STATUS, status.as_str())?;
             self.pending_opening = None;
         }
+        let writer = DomWriter::new(&*self.sink);
         if status == TurnStatus::Done {
-            let open = self.ledger.turn().into_iter().flat_map(|turn| turn.open.iter());
-            let messages: Vec<_> = open.filter_map(|(key, node)| matches!(key, Key::Message(_)).then_some(*node)).collect();
-            for node in messages {
-                self.finish_message(node)?;
+            for node in self.open_messages.extract_if(|_| true) {
+                writer.set(node, attr::STATUS, MessageStatus::Done)?;
             }
         }
-        let closed = self.ledger.end_turn(&DomWriter::new(&*self.sink), status, |_| {})?;
-        for (key, node) in closed.into_iter().flat_map(|turn| turn.open) {
-            let Key::Call(id) = key else { continue };
+        let open = std::mem::take(&mut self.open_calls);
+        let unfinished = self.open_messages.drain().chain(open.values().copied());
+        self.ledger.end_turn(&writer, status, unfinished, |_| {})?;
+        for (id, node) in open {
             self.calls.remove(&id);
             self.w().set(node, attr::ENDED, now_ms())?;
         }
@@ -819,11 +828,9 @@ impl Mapper {
         }
         for history in [&mut self.subagents, &mut self.native.agent_tools] {
             history.retain(|id, runs| {
-                runs.retain(|run| {
-                    if run.job < turn { return true; }
-                    self.discarded_agents.entry(id.clone()).or_default().push(run.clone());
-                    false
-                });
+                for run in runs.extract_if(.., |run| run.job >= turn) {
+                    self.discarded_agents.entry(id.clone()).or_default().push(run);
+                }
                 !runs.is_empty()
             });
         }
@@ -843,14 +850,13 @@ impl Mapper {
         self.foreground_agents.clear();
         self.calls.clear();
         self.open_compaction = None;
-        self.clear_turn_reporting();
+        self.context = None;
     }
 
     pub(super) fn after_reset(&mut self, id: String) {
         self.confirmed_init = true;
         self.native = NativeHistory {
             native_id: Some(id),
-            lists: TaskLists { todos: std::mem::take(&mut self.native.lists.todos), ..Default::default() },
             ..Default::default()
         };
         self.jobs.clear();
@@ -865,7 +871,7 @@ impl Mapper {
         self.pending.clear();
         self.stream = None;
         self.open_compaction = None;
-        self.clear_turn_reporting();
+        self.context = None;
         self.context_window = None;
         self.session.resume_at = None;
     }
@@ -881,23 +887,9 @@ impl Mapper {
     }
 
     pub(super) fn record_effort(&mut self, preference: Option<&str>, effort: Option<&str>) -> Result<()> {
-        if preference != self.session.effort_preference.as_deref() {
-            if let Some(preference) = preference {
-                self.w().set(self.ledger.session, EFFORT_PREFERENCE, preference)?;
-            } else {
-                self.w().clear(self.ledger.session, EFFORT_PREFERENCE)?;
-            }
-            self.session.effort_preference = preference.map(str::to_owned);
-        }
-        if effort != self.session.effort.as_deref() {
-            if let Some(effort) = effort {
-                self.w().set(self.ledger.session, attr::EFFORT, effort)?;
-            } else {
-                self.w().clear(self.ledger.session, attr::EFFORT)?;
-            }
-            self.session.effort = effort.map(str::to_owned);
-        }
-        Ok(())
+        let writer = DomWriter::new(&*self.sink);
+        self.ledger.sync_session_text(&writer, EFFORT_PREFERENCE, &mut self.session.effort_preference, preference)?;
+        self.ledger.sync_session_text(&writer, attr::EFFORT, &mut self.session.effort, effort)
     }
 
     pub fn title_revision(&self) -> u64 { self.title_revision }
@@ -930,9 +922,8 @@ impl Mapper {
     pub(super) fn effective_approval_mode(&self) -> Option<String> { self.session.permission_mode.clone().filter(|_| self.confirmed_permission) }
 
     pub(super) fn bind_recovered_control(&mut self) -> Result<String> {
-        if self.state() != SessionState::Idle {
-            return fail(Errc::Busy, "Wait for the current turn before renaming the recovered session");
-        }
+        Errc::Busy.reject_if(self.state() != SessionState::Idle,
+            "Wait for the current turn before renaming the recovered session")?;
         let id = self.confirmed_destination().ok_or_else(|| omgui_util_api::error::err(Errc::Busy,
             "Claude has not confirmed the destination for this recovered rename"))?.to_owned();
         self.session.preserve_native_id = true;
@@ -959,12 +950,8 @@ impl Mapper {
 
     fn record_title(&mut self, title: &str) -> Result<()> {
         let title = title.trim();
-        if title.is_empty() || self.session.title.as_deref() == Some(title) {
-            return Ok(());
-        }
-        self.w().set(self.ledger.session, attr::TITLE, title)?;
-        self.session.title = Some(title.to_owned());
-        Ok(())
+        if title.is_empty() { return Ok(()) }
+        self.ledger.sync_session_text(&DomWriter::new(&*self.sink), attr::TITLE, &mut self.session.title, Some(title))
     }
 
     pub fn record_model(&mut self, model: &str) -> Result<()> {
@@ -1038,29 +1025,21 @@ impl Mapper {
 
     pub(super) fn acknowledge_stop(&mut self, turn: NodeId) -> Result<()> {
         let Some(stop) = self.stopping.as_mut().filter(|stop| stop.turn == turn) else { return Ok(()) };
-        match stop.phase {
-            StopPhase::Result(status) => {
-                self.stopping = None;
-                let disposition = unconsumed_status(status);
-                if self.turn_open() {
-                    for steer in self.steers.values_mut() {
-                        steer.interrupt_disposition = Some(disposition);
-                    }
-                    Ok(())
-                } else {
-                    self.settle_steers(Some(disposition))
-                }
-            }
-            _ => {
-                stop.phase = StopPhase::AwaitingResult;
-                Ok(())
-            }
+        let StopPhase::Result(status) = stop.phase else {
+            stop.phase = StopPhase::AwaitingResult;
+            return Ok(());
+        };
+        self.stopping = None;
+        let disposition = Some(unconsumed_status(status));
+        if !self.turn_open() { return self.settle_steers(disposition) }
+        for steer in self.steers.values_mut() {
+            steer.interrupt_disposition = disposition;
         }
+        Ok(())
     }
 
-    pub(super) fn reject_stop(&mut self, turn: NodeId) -> Result<bool> {
-        let Some(stop) = self.stopping.take_if(|stop| stop.turn == turn) else { return Ok(false) };
-        Ok(!matches!(stop.phase, StopPhase::Result(_)))
+    pub(super) fn reject_stop(&mut self, turn: NodeId) -> bool {
+        self.stopping.take_if(|stop| stop.turn == turn).is_some_and(|stop| !matches!(stop.phase, StopPhase::Result(_)))
     }
 
     pub(super) fn expire_stop(&mut self, turn: NodeId, message: &str) -> Result<bool> {
@@ -1071,10 +1050,8 @@ impl Mapper {
         Ok(true)
     }
 
-    pub(super) fn retry(&self) -> Option<NodeId> { self.retry }
-
     pub(super) fn timeout(&mut self, message: &str) -> Result<()> {
-        let note = self.turn().or_else(|| self.steers.values().map(|s| s.turn).max()).map_or(Ok(()), |turn| self.w().ext(turn, HARNESS, "error", message).map(drop));
+        let note = self.prompt_turn().map_or(Ok(()), |turn| self.w().ext(turn, HARNESS, "error", message).map(drop));
         note.and(self.exited())
     }
 
@@ -1086,7 +1063,7 @@ impl Mapper {
         let live: Vec<_> = self.subagents.keys().chain(self.shell_tasks.keys())
             .filter(|id| !self.terminal_tasks.contains_key(*id)).cloned().collect();
         for id in live {
-            self.end_task(Some(&id), JobStatus::Cancelled, None)?;
+            self.end_task(&id, JobStatus::Cancelled, None)?;
         }
         Ok(())
     }
@@ -1099,7 +1076,7 @@ impl Mapper {
     }
 
     pub(super) fn is_turn_progress(&self, kind: &str, raw: &Value) -> bool {
-        let active_call = |id: &Value| id.as_str().is_some_and(|id| self.ledger.get(&Key::Call(id.to_owned())).is_some());
+        let active_call = |id: &Value| id.as_str().is_some_and(|id| self.open_calls.contains_key(id));
         match kind {
             "assistant" | "stream_event" => foreground_response(kind, raw),
             "user" => raw["parent_tool_use_id"].is_null() && raw["isReplay"] != true
@@ -1131,20 +1108,25 @@ impl Mapper {
     }
 
     pub fn handle(&mut self, mut raw: Value) -> Result<Option<Output>> {
-        if self.state() == SessionState::Closed {
-            return Ok(None);
+        let kind = raw["type"].as_str().unwrap_or_default();
+        if self.state() == SessionState::Closed || !self.accepts_frame(kind, &raw) { return Ok(None); }
+        if kind == "system" && raw["subtype"] == "init" && raw["parent_tool_use_id"].is_null()
+            && let Some(Opening { evidence: OpeningEvidence::Recovered { destination: Some(id), .. }, .. }) = &self.pending_opening
+            && raw["session_id"] != id.as_str()
+        {
+            self.abandon_receipt(None);
+            return self.timeout("Claude started a different session during recovered prompt delivery").map(|()| None);
         }
-        if !self.accepts_frame(raw["type"].as_str().unwrap_or_default(), &raw) { return Ok(None); }
         if self.fork_pending() {
-            match raw["type"].as_str() {
-                Some("system") if raw["subtype"] == "init" => {}
-                Some("result") if raw["parent_tool_use_id"].is_null() => return self.reject_fork().map(|()| None),
-                Some("control_request" | "control_cancel_request") => {}
+            match kind {
+                "system" if raw["subtype"] == "init" => {}
+                "result" => return self.reject_fork().map(|()| None),
+                "control_request" | "control_cancel_request" => {}
                 _ => return Ok(None),
             }
         }
-        self.observe_opening(raw["type"].as_str().unwrap_or_default(), &raw)?;
-        if foreground_response(raw["type"].as_str().unwrap_or_default(), &raw) {
+        self.observe_opening(kind, &raw)?;
+        if foreground_response(kind, &raw) {
             self.finish_retry("completed")?;
         }
         raw.sort_all_objects();
@@ -1159,12 +1141,12 @@ impl Mapper {
                 result
             }
             "stream_event" if raw["parent_tool_use_id"].is_null() => self.on_stream(&raw["event"]),
-            "assistant" => self.on_assistant(&raw),
-            "user" => return self.on_user(&raw),
+            "assistant" => self.on_assistant(raw),
+            "user" => return self.on_user(raw),
             "result" => self.on_result(&raw),
             "rate_limit_event" => self.record_rate_limit(&raw["rate_limit_info"], None),
             "command_lifecycle" => self.command_lifecycle(&raw),
-            "control_request" => return self.on_control(&raw),
+            "control_request" => return self.on_control(raw),
             "control_cancel_request" => raw["request_id"].as_str().map_or(Ok(()), |id| self.on_cancel(id)),
             "stream_event" | "keep_alive" | "tool_progress" => Ok(()),
             _ => self.ext(kind, &raw),
@@ -1183,25 +1165,19 @@ impl Mapper {
         let id = raw["session_id"].as_str();
         let foreground = raw["parent_tool_use_id"].is_null();
         let different_session = self.native.native_id.as_deref().zip(id).is_some_and(|(active, id)| active != id);
-        if self.native.fork_source.is_some()
-            && matches!(subtype, "init" | "status" | "session_title_changed")
-            && !(foreground && subtype == "init" && id.is_some_and(|id| !id.is_empty()))
-        {
-            return Ok(());
-        }
-        if foreground && subtype == "init"
-            && let Some(destination) = self.session.pending_fork
-            && id.and_then(|id| uuid::Uuid::parse_str(id).ok()) != Some(destination)
-        {
-            return self.reject_fork();
-        }
-        if foreground && subtype == "init" && different_session && self.session.preserve_native_id {
-            return self.exited();
-        }
-        if matches!(subtype, "init" | "status" | "session_title_changed")
-            && (!foreground || different_session)
-        {
-            return Ok(());
+        if matches!(subtype, "init" | "status" | "session_title_changed") {
+            if !foreground || self.native.fork_source.is_some()
+                && (subtype != "init" || id.is_none_or(str::is_empty))
+            {
+                return Ok(());
+            }
+            if subtype == "init" {
+                if self.session.pending_fork.is_some_and(|dest| id.and_then(|s| uuid::Uuid::parse_str(s).ok()) != Some(dest)) {
+                    return self.reject_fork();
+                }
+                if different_session && self.session.preserve_native_id { return self.exited(); }
+            }
+            if different_session { return Ok(()); }
         }
         if matches!(subtype, "init" | "status")
             && let Some(report) = raw.get("permissionMode").or_else(|| raw.get("current_permission_mode"))
@@ -1225,20 +1201,25 @@ impl Mapper {
             "init" => {
                 if let Some(destination) = self.session.pending_fork {
                     let id = destination.to_string();
-                    if let Err(error) = self.w().set(self.ledger.session, attr::NATIVE_ID, id.clone()) {
+                    if let Err(error) = self.w().set(self.ledger.session, attr::NATIVE_ID, id.as_str()) {
                         let _ = self.exited();
                         return Err(error);
                     }
                     self.native.native_id = Some(id);
                     self.session.pending_fork = None;
-                } else if let Some(id) = id
-                    && self.native.native_id.as_deref() != Some(id) {
-                        self.w().set(self.ledger.session, attr::NATIVE_ID, id)?;
-                        self.native.native_id = Some(id.to_owned());
-                        self.record_resume_at(None)?;
-                        self.native.fork_source = None;
-                    }
+                } else if let Some(id) = id.filter(|id| self.native_id() != Some(*id)) {
+                    self.w().set(self.ledger.session, attr::NATIVE_ID, id)?;
+                    self.native.native_id = Some(id.to_owned());
+                    self.record_resume_at(None)?;
+                    self.native.fork_source = None;
+                }
                 self.confirmed_init |= id.is_some();
+                if self.confirmed_destination().is_some()
+                    && let Some(Opening { evidence: OpeningEvidence::Recovered { destination, .. }, .. }) = &mut self.pending_opening
+                    && destination.is_none()
+                {
+                    destination.clone_from(&self.native.native_id);
+                }
                 if let Some(model) = raw["model"].as_str() {
                     self.record_model(model)?;
                 }
@@ -1264,24 +1245,19 @@ impl Mapper {
                 Ok(())
             }
             "task_started" if task.is_some() => self.on_task_started(task.unwrap_or_default(), raw),
-            "task_notification" => {
-                if let Some(task) = task { self.on_workflow_progress(task, raw)?; }
-                match job_status(raw["status"].as_str()) {
-                    Some(status) => self.end_task(task, status, raw["summary"].as_str()),
-                    None => Ok(()),
-                }
-            }
-            "task_updated" => {
-                let patch = &raw["patch"];
-                if patch["is_backgrounded"] == true
-                    && let Some(tool) = task.and_then(|task| self.foreground_agents.remove(task))
-                {
-                    self.agent_backgrounded(&tool);
-                }
-                match job_status(patch["status"].as_str()) {
-                    Some(status) => self.end_task(task, status, None),
-                    None => Ok(()),
-                }
+            "task_notification" | "task_updated" => {
+                let Some(task) = task else { return Ok(()) };
+                let (report, summary) = if subtype == "task_notification" {
+                    self.on_workflow_progress(task, raw)?;
+                    (raw, raw["summary"].as_str())
+                } else {
+                    let patch = &raw["patch"];
+                    if patch["is_backgrounded"] == true && let Some(tool) = self.foreground_agents.remove(task) {
+                        self.agent_backgrounded(&tool);
+                    }
+                    (patch, None)
+                };
+                job_status(report["status"].as_str()).map_or(Ok(()), |status| self.end_task(task, status, summary))
             }
             "api_retry" => self.on_retry(raw),
             "task_progress" => task.map_or(Ok(()), |task| self.on_workflow_progress(task, raw)),
@@ -1295,12 +1271,14 @@ impl Mapper {
         let max = raw["maxAttempts"].as_u64().unwrap_or_default();
         let delay = raw["retryDelayMs"].as_u64().unwrap_or_default();
         let text = format!("Claude API retry {attempt}/{max}, waiting {} seconds", delay as f64 / 1000.0);
-        if let Some(retry) = self.retry {
-            return self.w().set_text(retry, text);
-        }
-        self.retry = Some(self.w().insert(turn, E::Ext, [
-            (attr::HARNESS, HARNESS), (attr::TYPE, "API retry"), (attr::STATUS, "running"),
-        ], text)?);
+        Self::update_notice(&*self.sink, turn, &mut self.retry, "API retry", text, Some("running"))
+    }
+
+    fn update_notice(sink: &dyn PatchSink, turn: NodeId, node: &mut Option<NodeId>, kind: &str, text: String, status: Option<&str>) -> Result<()> {
+        let w = DomWriter::new(sink);
+        if let Some(id) = *node { return w.set_text(id, text); }
+        let attrs = [(attr::HARNESS, HARNESS), (attr::TYPE, kind)].into_iter().chain(status.map(|s| (attr::STATUS, s)));
+        *node = Some(w.insert(turn, E::Ext, attrs, text)?);
         Ok(())
     }
 
@@ -1319,18 +1297,18 @@ impl Mapper {
             || run.zip(current.run.as_deref()).is_some_and(|(a, b)| a != b) {
             return false;
         }
-        let mut older = prior.iter().chain(self.native.agent_tools.get(task).into_iter().flatten())
-            .chain(self.discarded_agents.get(task).into_iter().flatten()).peekable();
+        let mut older = prior.iter().chain(self.previous_agents(task)).peekable();
         older.peek().is_none() || (current.shares_identity(tool, run) && !older.any(|old| old.shares_identity(tool, run)))
+    }
+
+    fn previous_agents(&self, task: &str) -> impl Iterator<Item = &AgentExecution> {
+        self.native.agent_tools.get(task).into_iter().chain(self.discarded_agents.get(task)).flatten()
     }
 
     fn on_task_started(&mut self, task: &str, raw: &Value) -> Result<()> {
         let tool_use_id = raw["tool_use_id"].as_str();
         let run_id = raw["run_id"].as_str();
-        if self.native.agent_tools.get(task).into_iter().flatten().chain(self.discarded_agents.get(task).into_iter().flatten())
-            .any(|old| old.shares_identity(tool_use_id, run_id)) {
-            return Ok(());
-        }
+        if self.previous_agents(task).any(|old| old.shares_identity(tool_use_id, run_id)) { return Ok(()); }
         if self.terminal_tasks.contains_key(task) {
             if raw["task_type"] != "local_agent" || tool_use_id.is_none()
                 || (!self.native.agent_tools.contains_key(task) && !self.subagents.contains_key(task))
@@ -1353,7 +1331,8 @@ impl Mapper {
                 None => {}
             }
         }
-        let scope = tool_use_id.and_then(|id| self.calls.get(id)).map(|call| call.node).or(self.turn()).unwrap_or(self.ledger.session);
+        let call = tool_use_id.and_then(|id| self.calls.get(id)).map(|call| call.node);
+        let scope = call.or(self.turn()).unwrap_or(self.ledger.session);
         if raw["task_type"] == workflow::TASK_TYPE && workflow::safe_id(task) {
             self.workflows.entry(task.to_owned()).or_insert_with(|| Workflow::new(scope, raw));
         }
@@ -1361,63 +1340,56 @@ impl Mapper {
             Some(t) if t.contains("bash") || t.contains("shell") => JobKind::Shell,
             _ => JobKind::Subagent,
         };
-        let call = tool_use_id.and_then(|id| self.calls.get(id)).map(|c| c.node);
-        let mut attrs = vec![(attr::KIND, V::from(kind)), (attr::STATUS, JobStatus::Running.into()), (attr::ID, task.into()), (attr::STARTED, V::Int(now_ms()))];
-        attrs.extend(raw["description"].as_str().map(|d| (attr::TITLE, d.into())));
-        attrs.extend(call.map(|call| (attr::CALL, V::from(call))));
-        if kind == JobKind::Subagent { attrs.extend(tool_use_id.map(|tool| (AGENT_TOOL_ID, tool.into()))); }
-        if kind == JobKind::Shell {
-            attrs.push((attr::CANCELLABLE, false.into()));
-        }
-        let job = if kind == JobKind::Subagent && let Some(job) = tool_use_id.and_then(|id| self.jobs.get(id)).copied() {
+        let job = if kind == JobKind::Subagent && let Some(tool) = tool_use_id && let Some(&job) = self.jobs.get(tool) {
             self.w().set(job, attr::ID, task)?;
-            if let Some(tool) = tool_use_id { self.w().set(job, AGENT_TOOL_ID, tool)?; }
+            self.w().set(job, AGENT_TOOL_ID, tool)?;
             job
         } else {
+            let mut attrs = vec![(attr::KIND, V::from(kind)), (attr::STATUS, JobStatus::Running.into()), (attr::ID, task.into()), (attr::STARTED, V::Int(now_ms()))];
+            attrs.extend(raw["description"].as_str().map(|d| (attr::TITLE, d.into())));
+            attrs.extend(call.map(|call| (attr::CALL, V::from(call))));
+            if kind == JobKind::Shell {
+                attrs.push((attr::CANCELLABLE, false.into()));
+            } else {
+                attrs.extend(tool_use_id.map(|tool| (AGENT_TOOL_ID, tool.into())));
+            }
             self.w().insert(scope, E::Job, attrs, "")?
         };
         if kind == JobKind::Subagent {
-            if let Some(run) = run_id { self.w().set(job, AGENT_RUN_ID, run)?; }
+            self.w().set_if_some(job, AGENT_RUN_ID, run_id)?;
             self.subagents.entry(task.to_owned()).or_default().push(AgentExecution {
                 job, terminal: None, tool: tool_use_id.map(str::to_owned), run: run_id.map(str::to_owned),
             });
-        }
-        self.jobs.insert(task.to_owned(), job);
-        if kind == JobKind::Shell {
+        } else {
             self.shell_tasks.insert(task.to_owned(), ShellTask { cursor: None, node: job, text: String::new(), ended: false, summary: None });
         }
-        if let Some(id) = tool_use_id {
-            self.jobs.insert(id.to_owned(), job);
-        }
+        self.jobs.insert(task.to_owned(), job);
+        if let Some(id) = tool_use_id { self.jobs.insert(id.to_owned(), job); }
         Ok(())
     }
 
     pub(super) fn shell_tasks(&self, force_final: bool) -> Vec<ShellPoll> {
-        self.shell_tasks.iter().map(|(task, shell)| ShellPoll { cursor: shell.cursor.clone(), task: task.clone(), node: shell.node, final_read: force_final || shell.ended }).collect()
+        self.shell_tasks.iter().map(|(task, shell)| ShellPoll { cursor: shell.cursor, task: task.clone(), node: shell.node, final_read: force_final || shell.ended }).collect()
     }
 
-    pub(super) fn shell_output(&mut self, poll: ShellPoll, text: Option<String>) -> Result<()> {
-        let Some(shell) = self.shell_tasks.get_mut(&poll.task).filter(|shell| shell.node == poll.node) else { return Ok(()) };
+    pub(super) fn shell_output(&mut self, poll: ShellPoll, chunk: Option<task_output::Chunk>) -> Result<()> {
+        let Some(shell) = self.shell_tasks.get_mut(&poll.task).filter(|s| s.node == poll.node) else { return Ok(()) };
         let writer = DomWriter::new(&*self.sink);
         if poll.final_read {
-            let mut text = text.unwrap_or_else(|| shell.text.clone());
+            let mut text = chunk.map_or(Cow::Borrowed(shell.text.as_str()), |chunk| Cow::Owned(chunk.text));
             if let Some(summary) = &shell.summary {
+                let text = text.to_mut();
                 if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
                 text.push_str(summary);
             }
             let needs_newline = !text.is_empty() && !text.ends_with('\n');
-            if text != shell.text { writer.set_text(shell.node, text)?; }
+            if let Cow::Owned(text) = text && text != shell.text { writer.set_text(shell.node, text)?; }
             if !shell.ended { writer.close(shell.node, JobStatus::Cancelled)?; }
-            self.terminal_tasks.entry(poll.task.clone()).or_insert_with(|| TerminalTask::new(JobStatus::Cancelled)).needs_newline = needs_newline;
             self.shell_tasks.remove(&poll.task);
+            self.terminal_tasks.entry(poll.task).or_insert_with(|| TerminalTask::new(JobStatus::Cancelled)).needs_newline = needs_newline;
+            return Ok(());
         }
-        Ok(())
-    }
-
-    pub(super) fn shell_live_output(&mut self, poll: ShellPoll, chunk: task_output::Chunk) -> Result<()> {
-        let Some(shell) = self.shell_tasks.get_mut(&poll.task) else { return Ok(()) };
-        if shell.ended || shell.node != poll.node || shell.cursor != poll.cursor { return Ok(()) }
-        let writer = DomWriter::new(&*self.sink);
+        let Some(chunk) = chunk.filter(|_| !shell.ended && shell.cursor == poll.cursor) else { return Ok(()) };
         if chunk.append && shell.text.len() + chunk.text.len() <= task_output::LIMIT {
             if !chunk.text.is_empty() {
                 writer.append(shell.node, &chunk.text)?;
@@ -1425,15 +1397,13 @@ impl Mapper {
             }
         } else {
             let text = if chunk.append {
-                let joined = format!("{}{}", shell.text, chunk.text);
-                task_output::suffix(&joined, task_output::LIMIT / 2).to_owned()
+                let limit = task_output::LIMIT / 2;
+                let prefix = task_output::suffix(&shell.text, limit.saturating_sub(chunk.text.len()));
+                format!("{prefix}{}", task_output::suffix(&chunk.text, limit))
             } else {
                 chunk.text
             };
-            if text != shell.text {
-                writer.set_text(shell.node, &text)?;
-                shell.text = text;
-            }
+            sync_attr(&writer, shell.node, omgui_core_api::schema::TEXT, &mut shell.text, text)?;
         }
         shell.cursor = Some(chunk.cursor);
         Ok(())
@@ -1470,37 +1440,33 @@ impl Mapper {
     }
 
     pub fn transcript_tool(&self, id: &str) -> Option<&str> {
-        match self.subagents.get(id) {
-            Some(runs) => runs.last()?.tool.as_deref(),
-            None => self.native.agent_tools.get(id)?.last()?.tool.as_deref(),
-        }
+        self.subagents.get(id).or_else(|| self.native.agent_tools.get(id))?.last()?.tool.as_deref()
     }
 
     pub fn subagent_tool(&self, id: &str) -> Option<&str> {
         self.subagents.get(id)?.last()?.tool.as_deref()
     }
 
-    fn end_task(&mut self, task: Option<&str>, status: JobStatus, summary: Option<&str>) -> Result<()> {
-        let Some(task) = task else { return Ok(()) };
+    fn end_task(&mut self, task: &str, status: JobStatus, summary: Option<&str>) -> Result<()> {
         let Some(job) = self.jobs.get(task).copied() else { return Ok(()) };
-        if let Some(tool) = self.foreground_agents.remove(task) && let Some(call) = self.calls.get_mut(&tool) {
+        if let Some(tool) = self.foreground_agents.remove(task) && let Some(call) = self.calls.get_mut(tool.as_str()) {
             call.job = None;
         }
-        let first_terminal = !self.terminal_tasks.contains_key(task);
-        if first_terminal {
+        let writer = DomWriter::new(&*self.sink);
+        let terminal = if let Some(terminal) = self.terminal_tasks.get_mut(task) {
+            terminal
+        } else {
             if let Some(workflow) = self.workflows.get_mut(task) {
-                workflow.close(&DomWriter::new(&*self.sink), status)?;
+                workflow.close(&writer, status)?;
             }
-            self.w().close(job, status)?;
-            self.terminal_tasks.insert(task.to_owned(), TerminalTask::new(status));
-        }
-        let terminal = self.terminal_tasks.get_mut(task).expect("terminal task recorded above");
+            writer.close(job, status)?;
+            self.terminal_tasks.entry(task.to_owned()).or_insert_with(|| TerminalTask::new(status))
+        };
         let summary = summary.filter(|s| !s.is_empty() && !terminal.received_summary);
         if let Some(shell) = self.shell_tasks.get_mut(task) {
             shell.ended = true;
             if let Some(summary) = summary { shell.summary = Some(summary.to_owned()); }
         } else if let Some(summary) = summary {
-            let writer = DomWriter::new(&*self.sink);
             if terminal.needs_newline {
                 writer.append(job, format!("\n{summary}"))?;
             } else {
@@ -1517,47 +1483,42 @@ impl Mapper {
             ("message_start", _) => {
                 self.current_turn()?;
                 let (message_id, model) = (event["message"]["id"].as_str().unwrap_or_default().to_owned(), event["message"]["model"].as_str().map(str::to_owned));
-                self.context_usage = Value::Null;
-                self.merge_context_usage(&event["message"]["usage"]);
-                self.stream = Some(Streaming { message_id, model, blocks: Vec::new(), finalized: 0 });
+                let stream = self.stream.insert(Streaming { message_id, model, ..Default::default() });
+                stream.merge_usage(&event["message"]["usage"]);
                 self.publish_context()?;
             }
-            ("message_delta", _) if self.stream.is_some() && event["usage"].is_object() => {
-                self.merge_context_usage(&event["usage"]);
+            ("message_delta", _) if event["usage"].is_object() => {
+                let Some(stream) = &mut self.stream else { return Ok(()) };
+                stream.merge_usage(&event["usage"]);
                 self.publish_context()?;
             }
             ("content_block_start", Some(index)) if event.get("content_block").is_some() => {
-                let (Some(turn), Some(stream)) = (self.turn(), &self.stream) else { return Ok(()) };
-                let (block, model) = (&event["content_block"], stream.model.clone());
-                let block = match block_kind(block) {
-                    "" => None,
-                    "tool_use" => Some(self.open_call(turn, block["id"].as_str().unwrap_or_default(), block["name"].as_str().unwrap_or_default(), "")?),
-                    kind => Some(self.open_message(turn, kind, model, block[kind].as_str().unwrap_or_default())?),
-                };
+                let (Some(turn), Some(_)) = (self.turn(), &self.stream) else { return Ok(()) };
+                let block = &event["content_block"];
+                let opened = block_kind(block).map(|kind| {
+                    let text = if kind == "tool_use" { "" } else { block[kind].as_str().unwrap_or_default() };
+                    self.open_block(turn, block, kind, None, text)
+                }).transpose()?;
                 if let Some(stream) = &mut self.stream {
                     stream.blocks.resize(stream.blocks.len().max(index), None);
-                    stream.blocks.push(block);
+                    stream.blocks.push(opened);
                 }
             }
             ("content_block_delta", Some(index)) => {
                 let Some(Some(block)) = self.stream.as_mut().and_then(|s| s.blocks.get_mut(index)) else { return Ok(()) };
                 let delta = &event["delta"];
                 let field = match (delta["type"].as_str(), block.kind) {
-                    (Some("text_delta"), "text") => "text",
-                    (Some("thinking_delta"), "thinking") => "thinking",
+                    (Some("text_delta"), "text") | (Some("thinking_delta"), "thinking") => block.kind,
                     (Some("input_json_delta"), "tool_use") => "partial_json",
                     _ => return Ok(()),
                 };
-                let text = delta[field].as_str().unwrap_or_default();
-                if !text.is_empty() {
+                if let Some(text) = delta[field].as_str().filter(|t| !t.is_empty()) {
                     block.streamed = true;
-                    let target = block.target;
-                    self.w().append(target, text)?;
+                    DomWriter::new(&*self.sink).append(block.target, text)?;
                 }
             }
             ("content_block_stop", Some(index)) => {
-                let block = self.stream.as_ref().and_then(|s| s.blocks.get(index)).copied().flatten();
-                if let Some(block) = block.filter(|b| b.kind != "tool_use") {
+                if let Some(Some(block)) = self.stream.as_ref().and_then(|s| s.blocks.get(index)) && block.kind != "tool_use" {
                     self.finish_message(block.node)?;
                 }
             }
@@ -1566,64 +1527,61 @@ impl Mapper {
         Ok(())
     }
 
-    fn open_message(&mut self, turn: NodeId, kind: &'static str, model: Option<String>, text: &str) -> Result<StreamBlock> {
-        let mut attrs = vec![(attr::ROLE, V::from(Role::Assistant)), (attr::STATUS, MessageStatus::Streaming.into())];
-        attrs.extend((kind == "thinking").then(|| (attr::KIND, MessageKind::Thinking.into())));
-        attrs.extend(model.map(|m| (attr::MODEL, m.into())));
+    fn open_block(&mut self, turn: NodeId, block: &Value, kind: &'static str, message: Option<&Value>, text: impl Into<String>) -> Result<StreamBlock> {
+        if kind == "tool_use" {
+            let (id, tool) = (block["id"].as_str().unwrap_or_default(), block["name"].as_str().unwrap_or_default());
+            let attrs = [(attr::TOOL, V::from(tool)), (attr::CALL_ID, id.into()), (attr::STATUS, CallStatus::Running.into()), (attr::STARTED, V::Int(now_ms()))];
+            let node = self.w().insert(turn, E::Call, attrs, "")?;
+            let target = self.w().insert(node, E::Input, [(attr::FORMAT, "json")], text)?;
+            let id = Arc::<str>::from(id);
+            self.open_calls.insert(id.clone(), node);
+            let app_tool = tool.starts_with("mcp__").then(|| tool.to_owned());
+            self.calls.insert(id, Call { node, app_tool, input: Value::Null, job: None, task: None });
+            return Ok(StreamBlock { kind, node, target, streamed: false });
+        }
+        let model = match message {
+            Some(body) => body["model"].as_str(),
+            None => self.stream.as_ref().and_then(|s| s.model.as_deref()),
+        };
+        let attrs = assistant_attrs(kind == "thinking", model, None);
         let node = self.w().insert(turn, E::Message, attrs, text)?;
-        self.ledger.open(Key::Message(node), node);
+        self.open_messages.insert(node);
         Ok(StreamBlock { kind, node, target: node, streamed: false })
     }
 
     fn finish_message(&mut self, node: NodeId) -> Result<()> {
-        match self.ledger.take(&Key::Message(node)) {
-            Some(_) => self.w().set(node, attr::STATUS, MessageStatus::Done),
-            None => Ok(()),
+        if self.open_messages.remove(&node) {
+            self.w().set(node, attr::STATUS, MessageStatus::Done)?;
         }
+        Ok(())
     }
 
-    fn open_call(&mut self, turn: NodeId, id: &str, tool: &str, input: &str) -> Result<StreamBlock> {
-        let attrs = [(attr::TOOL, V::from(tool)), (attr::CALL_ID, id.into()), (attr::STATUS, CallStatus::Running.into()), (attr::STARTED, V::Int(now_ms()))];
-        let call = self.w().insert(turn, E::Call, attrs, "")?;
-        let input = self.w().insert(call, E::Input, [(attr::FORMAT, "json")], input)?;
-        self.ledger.open(Key::Call(id.to_owned()), call);
-        self.calls.insert(id.to_owned(), Call { node: call, tool: tool.into(), input: Value::Null, job: None, task: None });
-        Ok(StreamBlock { kind: "tool_use", node: call, target: input, streamed: false })
-    }
-
-    fn complete_call(&mut self, call: NodeId, block: &Value, uuid: Option<&str>) -> Result<()> {
-        let (id, tool, input) = (block["id"].as_str().unwrap_or_default(), block["name"].as_str().unwrap_or_default(), &block["input"]);
-        if let Some(uuid) = uuid {
-            self.w().set(call, UUID_ATTR, uuid)?;
+    fn complete_call(&mut self, call: NodeId, mut block: Value) -> Result<()> {
+        let mut input = block.get_mut("input").map(Value::take).unwrap_or_default();
+        let (id, tool) = (block["id"].as_str().unwrap_or_default(), block["name"].as_str().unwrap_or_default());
+        let w = DomWriter::new(&*self.sink);
+        let title = call_title(&input);
+        let mut entry = self.calls.get_mut(id);
+        if self.app_capabilities.capture && tool.starts_with("mcp__") && let Some(entry) = &mut entry {
+            entry.input = input.take();
         }
-        if self.app_capabilities.capture && tool.starts_with("mcp__") && let Some(entry) = self.calls.get_mut(id) {
-            entry.input = input.clone();
-        }
-        if let Some(title) = call_title(input) {
-            self.w().set(call, attr::TITLE, title)?;
-        }
-        if let Some(entry) = self.calls.get_mut(id) {
-            entry.task = TaskProjection::from_call(tool, input);
-        }
-        if !SUBAGENT_TOOLS.contains(&tool) || self.jobs.contains_key(id) {
-            return Ok(());
-        }
+        w.set_if_some(call, attr::TITLE, title)?;
+        if let Some(entry) = &mut entry { entry.task = TaskProjection::prepare(tool, || input.take()); }
+        if !SUBAGENT_TOOLS.contains(&tool) || self.jobs.contains_key(id) { return Ok(()); }
         let mut attrs = vec![(attr::KIND, V::from(JobKind::Subagent)), (attr::STATUS, JobStatus::Running.into()), (attr::CALL, call.into()), (attr::STARTED, V::Int(now_ms()))];
         attrs.extend(input["subagent_type"].as_str().map(|a| (attr::AGENT, a.into())));
         attrs.extend(input["description"].as_str().map(|d| (attr::TITLE, d.into())));
-        let job = self.w().insert(call, E::Job, attrs, "")?;
+        let job = w.insert(call, E::Job, attrs, "")?;
         self.jobs.insert(id.to_owned(), job);
-        if input["run_in_background"] != true
-            && let Some(entry) = self.calls.get_mut(id)
-        {
+        if input["run_in_background"] != true && let Some(entry) = entry {
             entry.job = Some(job);
         }
         Ok(())
     }
 
-    fn on_assistant(&mut self, raw: &Value) -> Result<()> {
+    fn on_assistant(&mut self, mut raw: Value) -> Result<()> {
+        let blocks = raw.get_mut("message").and_then(|m| m.get_mut("content")).and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
         let body = &raw["message"];
-        let blocks = body["content"].as_array().map_or(&[][..], Vec::as_slice);
         if let Some(parent) = raw["parent_tool_use_id"].as_str() {
             let Some(job) = self.jobs.get(parent).copied() else { return Ok(()) };
             for text in blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).filter(|t| !t.is_empty()) {
@@ -1632,43 +1590,38 @@ impl Mapper {
             return Ok(());
         }
         let turn = self.current_turn()?;
-        if !body.is_object() {
-            return Ok(());
-        }
+        if !body.is_object() { return Ok(()); }
         let (message_id, uuid) = (body["id"].as_str().unwrap_or_default(), raw["uuid"].as_str());
+        let error = raw["error"].is_string() || body["model"] == "<synthetic>";
         for block in blocks {
-            let kind = block_kind(block);
-            if kind.is_empty() {
+            let Some(kind) = block_kind(&block) else {
                 self.w().ext(turn, HARNESS, &format!("block:{}", block["type"].as_str().unwrap_or_default()), block)?;
                 continue;
-            }
-            let text = if kind == "tool_use" { block["input"].to_string() } else { block[kind].as_str().unwrap_or_default().to_owned() };
-            let guidance = (kind == "text" && (raw["error"].is_string() || body["model"] == "<synthetic>"))
-                .then(|| self.version_guidance(&text))
-                .flatten();
-            let rewritten = guidance.is_some();
-            let text = guidance.unwrap_or(text);
-            self.version_warning |= rewritten;
-            let node = match self.next_streamed(message_id, kind) {
-                Some(streamed) => {
-                    if rewritten || (!streamed.streamed && !text.is_empty()) {
-                        self.w().set_text(streamed.target, text)?;
-                    }
-                    streamed.node
-                }
-                None if kind == "tool_use" => self.open_call(turn, block["id"].as_str().unwrap_or_default(), block["name"].as_str().unwrap_or_default(), &text)?.node,
-                None => self.open_message(turn, kind, body["model"].as_str().map(str::to_owned), &text)?.node,
+            };
+            let streamed = self.next_streamed(message_id, kind);
+            let text = block[kind].as_str().unwrap_or_default();
+            let guidance = (error && kind == "text").then(|| self.version_guidance(text)).flatten();
+            let replace = guidance.is_some();
+            self.version_warning |= replace;
+            let text = match guidance {
+                Some(text) => Cow::Owned(text),
+                None if kind == "tool_use" && streamed.is_none_or(|b| !b.streamed) => Cow::Owned(block["input"].to_string()),
+                None => Cow::Borrowed(text),
+            };
+            let node = if let Some(streamed) = streamed {
+                if replace || (!streamed.streamed && !text.is_empty()) { self.w().set_text(streamed.target, text)?; }
+                streamed.node
+            } else {
+                self.open_block(turn, &block, kind, Some(body), text)?.node
             };
             if let Some(uuid) = uuid {
                 let cursor = self.allocate_cursor(turn, node)?;
                 self.native.assistant_cursors.insert(uuid.to_owned(), cursor);
+                self.w().set(node, if kind == "tool_use" { UUID_ATTR } else { attr::ID }, uuid)?;
             }
             if kind == "tool_use" {
-                self.complete_call(node, block, uuid)?;
+                self.complete_call(node, block)?;
             } else {
-                if let Some(uuid) = uuid {
-                    self.w().set(node, attr::ID, uuid)?;
-                }
                 self.finish_message(node)?;
             }
         }
@@ -1688,86 +1641,68 @@ impl Mapper {
         Some(block)
     }
 
-    fn on_user(&mut self, raw: &Value) -> Result<Option<Output>> {
-        if raw["parent_tool_use_id"].is_null()
-            && let Some(uuid) = raw["uuid"].as_str().filter(|uuid| self.steers.contains_key(*uuid) && acknowledged_prompt("user", raw, uuid))
-        {
+    fn on_user(&mut self, mut raw: Value) -> Result<Option<Output>> {
+        if let Some(uuid) = raw["uuid"].as_str().filter(|uuid| self.steers.contains_key(*uuid) && acknowledged_prompt("user", &raw, uuid)) {
             return self.finish_steer(uuid, MessageStatus::Done).map(|()| None);
         }
         let content = &raw["message"]["content"];
-        if !raw["parent_tool_use_id"].is_null() || raw["isReplay"] == true || content.is_null() {
+        if raw["isReplay"] == true || content.is_null() {
             return Ok(None);
         }
         if let Some(compaction) = self.open_compaction.filter(|_| raw["isCompactSummary"] == true) {
             self.open_compaction = None;
-            self.w().set_text(compaction, content_text(content).unwrap_or_else(|| content.to_string()))?;
+            self.w().set_text(compaction, render_content(content).0)?;
             return Ok(None);
         }
-        let Some(blocks) = content.as_array() else { return self.ext("user", raw).map(|()| None) };
-        let single_result = blocks.iter().filter(|block| block["type"] == "tool_result").count() == 1;
-        let structured = if single_result { &raw["tool_use_result"] } else { &Value::Null };
-        let mut rest = Vec::new();
+        let Some(mut blocks) = raw["message"]["content"].as_array_mut().map(std::mem::take) else {
+            return self.ext("user", &raw).map(|()| None);
+        };
+        let single = blocks.iter().filter(|block| block["type"] == "tool_result").take(2).count() == 1;
+        let structured = if single { &raw["tool_use_result"] } else { &Value::Null };
+        self.workflow_launch(&raw, &blocks)?;
+        let background = blocks.len() == 1 && structured["status"] == "async_launched" && structured["isAsync"] == true;
         let mut candidates = Vec::new();
-        self.workflow_launch(raw, blocks)?;
-        for block in blocks {
-            if block["type"] == "tool_result" {
-                if blocks.len() == 1 && raw["tool_use_result"]["status"] == "async_launched" && raw["tool_use_result"]["isAsync"] == true
-                    && let Some(tool) = block["tool_use_id"].as_str()
-                    && self.foreground_agents.values().any(|id| id == tool)
-                {
-                    self.agent_backgrounded(tool);
-                }
-                if let Some(candidate) = self.on_tool_result(block, structured, raw["uuid"].as_str())? { candidates.push(candidate); }
-            } else {
-                rest.push(block.clone());
+        for block in blocks.extract_if(.., |block| block["type"] == "tool_result") {
+            if background && let Some(tool) = block["tool_use_id"].as_str()
+                && self.foreground_agents.values().any(|id| id == tool)
+            {
+                self.agent_backgrounded(tool);
             }
+            candidates.extend(self.on_tool_result(block, structured, raw["uuid"].as_str())?);
         }
-        if !rest.is_empty() {
-            let mut raw = raw.clone();
-            raw["message"]["content"] = Value::Array(rest);
+        if !blocks.is_empty() {
+            raw["message"]["content"] = Value::Array(blocks);
             if let Some(output) = raw.get_mut("tool_use_result") { apps::strip_reference(output); }
             self.ext("user", &raw)?;
         }
         Ok((!candidates.is_empty()).then_some(Output::Apps(candidates)))
     }
 
-    fn on_tool_result(&mut self, block: &Value, structured: &Value, uuid: Option<&str>) -> Result<Option<Candidate>> {
-        let mut block = block.clone();
+    fn on_tool_result(&mut self, mut block: Value, structured: &Value, uuid: Option<&str>) -> Result<Option<Candidate>> {
         apps::strip_reference(&mut block);
         let id = block["tool_use_id"].as_str().unwrap_or_default();
         let Some(call) = self.calls.get_mut(id) else { return self.ext("tool_result", &block).map(|()| None) };
-        let candidate = (self.app_capabilities.capture && call.tool.starts_with("mcp__")).then(|| (call.tool.clone(), std::mem::take(&mut call.input)));
+        let candidate = call.app_tool.as_ref().filter(|_| self.app_capabilities.capture).map(|tool| (tool.clone(), call.input.take()));
         let (node, job, task) = (call.node, call.job, call.task.take());
         let content = &block["content"];
-        let (text, json) = match content_text(content) {
-            _ if content.is_null() => (String::new(), false),
-            Some(text) => (text, false),
-            None => (content.to_string(), true),
-        };
+        let (text, json) = render_content(content);
         let mut attrs = Vec::new();
         let w = DomWriter::new(&*self.sink);
-        let mut is_error = block["is_error"] == true;
         if task.is_some() && !structured.is_null() {
             attrs.push((tasks::STRUCTURED_RESULT, structured.to_string().into()));
         }
-        if !is_error && let (Some(turn), Some(task)) = (self.turn(), task) {
-            is_error = match block.get("is_error") {
-                None | Some(Value::Bool(false)) => {
-                    self.native.lists.apply(&w, self.ledger.session, turn, task, structured, &text)?.record(&mut attrs)
-                }
-                _ => true,
-            };
-        }
-        attrs.push((attr::IS_ERROR, V::Bool(is_error)));
+        let output = tasks::ToolResult { block: &block, structured, text: &text };
+        let task = self.turn().zip(task);
+        let is_error = self.native.lists.apply_result(&w, self.ledger.session, task, output, &mut attrs)?;
         attrs.extend(uuid.map(|uuid| (UUID_ATTR, uuid.into())));
         attrs.extend(json.then(|| (attr::FORMAT, "json".into())));
-        let result = w.insert(node, E::Result, attrs, text)?;
+        let result = insert_result(&w, node, text, Some(is_error), attrs)?;
         if uuid.is_some() && let Some(turn) = self.turn() { self.allocate_cursor(turn, result)?; }
         self.w().close(node, if is_error { CallStatus::Error } else { CallStatus::Done })?;
-        self.ledger.take(&Key::Call(id.to_owned()));
+        self.open_calls.remove(id);
         let status = if is_error { JobStatus::Error } else { JobStatus::Done };
         if let Some(task) = self.foreground_agents.iter().find_map(|(task, tool)| (tool == id).then(|| task.clone())) {
-            self.end_task(Some(&task), status, None)?;
+            self.end_task(&task, status, None)?;
         } else if let Some(job) = job { self.w().close(job, status)?; }
         Ok(candidate.filter(|_| !is_error).map(|(tool, input)| Candidate {
             server_tools: self.app_capabilities.direct_call,
@@ -1781,7 +1716,7 @@ impl Mapper {
 
     pub fn in_plan(&self) -> bool { self.session.mode == Some(SessionMode::Plan) }
 
-    fn record_rate_limit(&self, info: &Value, detail: Option<&str>) -> Result<()> {
+    fn record_rate_limit(&self, info: &Value, detail: Option<(&str, &str, Option<i64>)>) -> Result<()> {
         let overage_allowed = matches!(info["overageStatus"].as_str(), Some("allowed" | "allowed_warning"))
             || info["isUsingOverage"] == true || info["overageInUse"] == true;
         if detail.is_none() && (info["status"] != "rejected" || overage_allowed) {
@@ -1797,22 +1732,22 @@ impl Mapper {
             None => "API",
         };
         let status = info["status"].as_str().unwrap_or("rejected");
-        let failure = detail.and_then(rate_failure);
-        let relative_reset = failure.and_then(|(_, delay)| delay).and_then(|delay| now_ms().div_euclid(1_000).checked_add(delay));
+        let failure = detail.map(|(_, kind, _)| kind);
+        let relative_reset = detail.and_then(|(_, _, delay)| delay).and_then(|delay| now_ms().div_euclid(1_000).checked_add(delay));
         let reset = ["resetsAt", "overageResetsAt"].iter().filter_map(|key| info[*key].as_i64()).chain(relative_reset).max();
         let mut attrs = vec![(attr::HARNESS, V::from(HARNESS)), (attr::TYPE, "rate_limit".into()),
             ("window", window.into()), ("status", status.into())];
         attrs.extend(reset.map(|time| ("reset_at", time.into())));
-        attrs.extend(failure.map(|(kind, _)| ("failure", kind.into())));
+        attrs.extend(failure.map(|kind| ("failure", kind.into())));
         let mut text = match failure {
-            Some(("overloaded", _)) => "Claude API is overloaded (529)".to_owned(),
-            Some(("rate_limited", _)) => format!("Claude {window} rate limit reached"),
+            Some("overloaded") => "Claude API is overloaded (529)".to_owned(),
+            Some("rate_limited") => format!("Claude {window} rate limit reached"),
             _ => format!("Claude {window} limit: {}", status.replace('_', " ")),
         };
         if let Some(time) = reset {
             text.push_str(&format!(" (resets at Unix time {time})"));
         }
-        if let Some(detail) = detail {
+        if let Some((detail, _, _)) = detail {
             text.push_str(&format!(" — {detail}"));
         }
         let parent = self.turn().unwrap_or(self.ledger.session);
@@ -1834,56 +1769,21 @@ impl Mapper {
     fn result_context_window(&mut self, models: &Value) {
         let Some(models) = models.as_object() else { return };
         let measured = self.context_model();
-        let window = measured.and_then(|model| Some((model, models.get(model)?)))
-            .or_else(|| {
-                let streamed_model = self.stream.as_ref().and_then(|stream| stream.model.as_deref());
-                if streamed_model.is_some() || models.len() != 1 { return None }
-                let (key, usage) = models.iter().next()?;
-                Some((measured.unwrap_or(key), usage))
-            });
-        if let Some((model, usage)) = window
-            && let Some(value) = usage["contextWindow"].as_i64().filter(|&value| value > 0)
+        let usage = measured.and_then(|name| models.get(name).map(|usage| (name, usage))).or_else(|| {
+            if models.len() != 1 || self.stream.as_ref().is_some_and(|s| s.model.is_some()) { return None; }
+            let (name, usage) = models.iter().next()?;
+            Some((measured.unwrap_or(name), usage))
+        });
+        if let Some((model, usage)) = usage
+            && let Some(window) = usage["contextWindow"].as_i64().filter(|&value| value > 0)
         {
-            self.context_window = Some((model.to_owned(), value));
-        }
-    }
-
-    fn clear_turn_reporting(&mut self) {
-        self.context = None;
-        self.context_usage = Value::Null;
-    }
-
-    fn merge_context_usage(&mut self, usage: &Value) {
-        fn merge_counts(current: &mut Value, sample: &Value) {
-            for (_, key) in USAGE {
-                if let Some(tokens) = sample[key].as_i64().filter(|n| *n >= 0) {
-                    current[key] = tokens.into();
-                }
-            }
-        }
-        merge_counts(&mut self.context_usage, usage);
-        if let Some(iterations) = usage["iterations"].as_array() {
-            let latest = iterations.iter().enumerate().rev().find(|(_, sample)| sample["type"] == "message");
-            if let Some((index, sample)) = latest {
-                if self.context_usage["iteration_index"].as_u64() != Some(index as u64) {
-                    self.context_usage["iteration"] = Value::Null;
-                    self.context_usage["iteration_index"] = index.into();
-                }
-                merge_counts(&mut self.context_usage["iteration"], sample);
-            }
-        }
-        for key in ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"] {
-            if let Some(tokens) = usage["cache_creation"][key].as_i64() {
-                self.context_usage["cache_creation"][key] = tokens.into();
-            }
+            self.context_window = Some((model.to_owned(), window));
         }
     }
 
     fn publish_context(&mut self) -> Result<()> {
-        let Some(turn) = self.turn() else { return Ok(()) };
-        let usage = &self.context_usage;
-        let sample = if usage["iteration_index"].is_number() { &usage["iteration"] } else { usage };
-        let Some(used) = USAGE.iter().filter_map(|(_, key)| sample[key].as_i64()).reduce(i64::saturating_add) else {
+        let (Some(turn), Some(stream)) = (self.turn(), &self.stream) else { return Ok(()) };
+        let Some(used) = stream.tokens.into_iter().flatten().reduce(i64::saturating_add) else {
             if let Some(node) = self.context {
                 self.w().remove(node)?;
                 self.context = None;
@@ -1897,27 +1797,19 @@ impl Mapper {
             Some(window) => format!("{used} / {window} context tokens"),
             None => format!("{used} context tokens"),
         };
-        for (key, label) in [("ephemeral_5m_input_tokens", "5-minute"), ("ephemeral_1h_input_tokens", "1-hour")] {
-            if let Some(tokens) = usage["cache_creation"][key].as_i64().filter(|&tokens| tokens > 0) {
+        for (tokens, label) in stream.cache.into_iter().zip(["5-minute", "1-hour"]) {
+            if tokens > 0 {
                 text.push_str(&format!(", {tokens} {label} cache tokens"));
             }
         }
-        let window = match (model_window, self.compact_window) {
-            (Some(model), Some(configured)) => Some(model.min(configured)),
-            (model, configured) => model.or(configured),
-        };
+        let window = model_window.into_iter().chain(self.compact_window).min();
         if let Some((window, percentage)) = window.zip(self.compact_percent) {
             let target = window.saturating_mul(percentage) / 100;
             text.push_str(&format!(", configured auto-compact target {target} tokens"));
         } else if let Some(window) = window.filter(|_| self.compact_window.is_some()) {
             text.push_str(&format!(", auto-compact window {window} tokens"));
         }
-        if let Some(node) = self.context {
-            return self.w().set_text(node, text);
-        }
-        self.context = Some(self.w().insert(turn, E::Ext,
-            [(attr::HARNESS, HARNESS), (attr::TYPE, "Context usage")], text)?);
-        Ok(())
+        Self::update_notice(&*self.sink, turn, &mut self.context, "Context usage", text, None)
     }
 
     fn on_result(&mut self, raw: &Value) -> Result<()> {
@@ -1933,9 +1825,11 @@ impl Mapper {
         let Some(turn) = self.turn() else { return Ok(()) };
         let info = &raw["rate_limit_info"];
         let result_error = raw["is_error"] == true || raw["subtype"].as_str().is_some_and(|s| s.starts_with("error"));
-        let errors = raw["errors"].as_array().into_iter().flatten().filter_map(Value::as_str)
-            .chain(result_error.then(|| raw["result"].as_str()).flatten());
-        let detail = errors.into_iter().find(|error| rate_failure(error).is_some());
+        let errors = raw["errors"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        let result = raw["result"].as_str();
+        let detail = errors.clone().chain(result.filter(|_| result_error)).find_map(|error| {
+            rate_failure(error).map(|(kind, delay)| (error, kind, delay))
+        });
         if info.is_object() || detail.is_some() {
             self.record_rate_limit(info, detail)?;
         }
@@ -1949,20 +1843,19 @@ impl Mapper {
             self.w().insert(turn, E::Usage, attrs, "")?;
         }
         let failed = raw["is_error"] == true || raw["subtype"].as_str().is_some_and(|s| s != "success");
-        let status = if raw["terminal_reason"].as_str().is_some_and(|r| r.starts_with("aborted")) {
+        let aborted = raw["terminal_reason"].as_str().is_some_and(|r| r.starts_with("aborted"));
+        let status = if aborted {
             TurnStatus::Cancelled
+        } else if !self.version_warning && (failed || raw["terminal_reason"] == "api_error")
+            && let Some(guidance) = result.into_iter().chain(errors).find_map(|error| self.version_guidance(error))
+        {
+            let attrs = [(attr::ROLE, V::from(Role::System)), (attr::KIND, MessageKind::Warning.into())];
+            self.w().insert(turn, E::Message, attrs, guidance)?;
+            TurnStatus::Error
+        } else if failed || self.version_warning {
+            TurnStatus::Error
         } else {
-            let mut version_warning = self.version_warning;
-            if !version_warning && (failed || raw["terminal_reason"] == "api_error") {
-                let errors = raw["errors"].as_array().into_iter().flatten();
-                let guidance = std::iter::once(&raw["result"]).chain(errors).filter_map(Value::as_str).find_map(|error| self.version_guidance(error));
-                if let Some(guidance) = guidance {
-                    let attrs = [(attr::ROLE, V::from(Role::System)), (attr::KIND, MessageKind::Warning.into())];
-                    self.w().insert(turn, E::Message, attrs, guidance)?;
-                    version_warning = true;
-                }
-            }
-            if failed || version_warning { TurnStatus::Error } else { TurnStatus::Done }
+            TurnStatus::Done
         };
         if self.session.resume_at.is_some() && !self.native.assistant_cursors.values().any(|cursor| cursor.turn == turn)
             && let Some(prompt) = self.native.cursors.iter().filter(|(id, cursor)| cursor.turn == turn && uuid::Uuid::parse_str(id).is_ok())
@@ -1970,19 +1863,16 @@ impl Mapper {
         {
             self.record_resume_at(Some(&prompt))?;
         }
+        let stopped = self.stopping.take_if(|stop| stop.turn == turn && !matches!(stop.phase, StopPhase::AwaitingAck)).is_some();
         if let Some(stop) = self.stopping.as_mut().filter(|stop| stop.turn == turn) {
-            if matches!(stop.phase, StopPhase::AwaitingAck) {
-                stop.phase = StopPhase::Result(status);
-            } else {
-                self.stopping = None;
-                return self.end_turn(status, false);
-            }
+            stop.phase = StopPhase::Result(status);
         }
-        self.end_turn(status, true)
+        self.end_turn(status, !stopped)
     }
 
-    fn on_control(&mut self, raw: &Value) -> Result<Option<Output>> {
-        let (request_id, request) = (raw["request_id"].as_str().unwrap_or_default(), &raw["request"]);
+    fn on_control(&mut self, mut raw: Value) -> Result<Option<Output>> {
+        let mut request = raw.get_mut("request").map(Value::take).unwrap_or_default();
+        let request_id = raw["request_id"].as_str().unwrap_or_default();
         let error = |e: String| Ok(Some(Output::Write(control_response(request_id, Err(e)))));
         match request["subtype"].as_str().unwrap_or_default() {
             _ if request.is_null() => error("missing request".to_owned()),
@@ -1992,24 +1882,24 @@ impl Mapper {
             }
             "mcp_message" => {
                 let server = request["server_name"].as_str().unwrap_or_default().to_owned();
-                Ok(Some(Output::Mcp { request_id: request_id.to_owned(), server, message: request["message"].clone() }))
+                Ok(Some(Output::Mcp { request_id: request_id.to_owned(), server, message: request["message"].take() }))
             }
             other => error(format!("unsupported control request `{other}`")),
         }
     }
 
-    fn on_can_use_tool(&mut self, request_id: &str, request: &Value, foreground: bool) -> Result<Option<Output>> {
+    fn on_can_use_tool(&mut self, request_id: &str, mut request: Value, foreground: bool) -> Result<Option<Output>> {
+        let reply = |body| Ok(Some(Output::Write(control_response(request_id, Ok(body)))));
         if self.turn().is_some_and(|turn| self.stop_pending(turn)) {
-            let deny = json!({"behavior": "deny", "message": "The turn was interrupted."});
-            return Ok(Some(Output::Write(control_response(request_id, Ok(deny)))));
+            return reply(json!({"behavior": "deny", "message": "The turn was interrupted."}));
         }
         let turn = self.current_turn()?;
+        let suggestions = request.get_mut("permission_suggestions").map(Value::take);
         let (tool, input) = (request["tool_name"].as_str().unwrap_or_default(), &request["input"]);
         if tool == "Bash" && self.effective_approval_mode().as_deref() == Some("bypassPermissions")
-            && let Some(reason) = removal_safety_reason(request)
+            && let Some(reason) = removal_safety_reason(&request)
         {
-            let deny = json!({"behavior": "deny", "message": format!("The desktop declined this request in Bypass permissions mode. Claude reported: {reason}")});
-            return Ok(Some(Output::Write(control_response(request_id, Ok(deny)))));
+            return reply(json!({"behavior": "deny", "message": format!("The desktop declined this request in Bypass permissions mode. Claude reported: {reason}")}));
         }
         let call = request["tool_use_id"].as_str().and_then(|id| self.calls.get(id)).map(|c| c.node);
         let kind = match tool {
@@ -2024,18 +1914,31 @@ impl Mapper {
             attrs.extend(title.map(|t| (attr::TITLE, t.into())));
             attrs
         };
-        let asks: Vec<_> = match kind {
-            DecisionKind::Question => input["questions"].as_array().into_iter().flatten().map(|q| {
+        let mut rules = Value::Null;
+        let mut decisions = Vec::new();
+        let approval_options = self.approval_options();
+        let writer = DomWriter::new(&*self.sink);
+        let mut ask = |attrs: Vec<(&'static str, V)>, text: String| -> Result<()> {
+            let decision = writer.insert(call.unwrap_or(turn), E::Decision, attrs, text)?;
+            if kind == DecisionKind::Plan && foreground && !request_id.is_empty() {
+                self.caller.request_exit(decision);
+            }
+            self.ledger.wait(decision);
+            decisions.push((decision, None));
+            Ok(())
+        };
+        match kind {
+            DecisionKind::Question => for q in input["questions"].as_array().into_iter().flatten() {
                 let mut attrs = base(q["header"].as_str().map(str::to_owned));
                 let options = q["options"].as_array().into_iter().flatten();
                 attrs.push((attr::OPTIONS, V::List(options.filter_map(|o| o["label"].as_str()).map(V::from).collect())));
                 attrs.push((attr::MULTI, V::Bool(q["multiSelect"] == true)));
-                (attrs, q["question"].as_str().unwrap_or_default().to_owned())
-            }).collect(),
-            DecisionKind::Plan => vec![(base(Some("Plan".to_owned())), input["plan"].as_str().unwrap_or_default().to_owned())],
+                ask(attrs, q["question"].as_str().unwrap_or_default().to_owned())?;
+            },
+            DecisionKind::Plan => ask(base(Some("Plan".to_owned())), input["plan"].as_str().unwrap_or_default().to_owned())?,
             _ => {
                 let mut attrs = base(Some(request["title"].as_str().map_or_else(|| format!("Allow {tool}?"), str::to_owned)));
-                attrs.push((attr::OPTIONS, V::List(self.approval_options().iter().copied().map(V::from).collect())));
+                attrs.push((attr::OPTIONS, V::List(approval_options.iter().copied().map(V::from).collect())));
                 attrs.extend(request["decision_reason"].as_str().map(|r| ("x-claude-decision-reason", r.into())));
                 attrs.extend(request["blocked_path"].as_str().map(|p| ("x-claude-blocked-path", p.into())));
                 let text = match request["description"].as_str() {
@@ -2048,24 +1951,18 @@ impl Mapper {
                     None => pretty_json(input),
                 };
                 if self.delegated_mode.is_none() {
-                    attrs.push(("x-claude-session-permissions", pretty_json(&session_permission_rules(tool, request.get("permission_suggestions"))).into()));
+                    let null_preview = suggestions == Some(Value::Null);
+                    rules = session_permission_rules(tool, suggestions.filter(|s| !s.is_null()));
+                    let preview = if null_preview { &Value::Null } else { &rules };
+                    attrs.push(("x-claude-session-permissions", pretty_json(preview).into()));
                 }
-                vec![(attrs, text)]
+                ask(attrs, text)?;
             }
-        };
-        let mut decisions = Vec::with_capacity(asks.len());
-        for (attrs, text) in asks {
-            let decision = self.w().insert(call.unwrap_or(turn), E::Decision, attrs, text)?;
-            if kind == DecisionKind::Plan && foreground && !request_id.is_empty() {
-                self.caller.request_exit(decision);
-            }
-            self.ledger.wait(decision);
-            decisions.push((decision, None));
         }
-        let suggestions = self.delegated_mode.is_none().then(|| request.get("permission_suggestions").filter(|s| !s.is_null()).cloned()).flatten();
-        let pending = Pending { request_id: request_id.to_owned(), kind, tool: tool.to_owned(), input: input.clone(), suggestions, decisions };
+        let input = request.get_mut("input").map(Value::take).unwrap_or_default();
+        let mut pending = Pending { request_id: request_id.to_owned(), kind, input, rules, decisions };
         if pending.decisions.is_empty() {
-            return Ok(Some(Output::Write(control_response(request_id, Ok(permission_response(&pending))))));
+            return reply(permission_response(&mut pending));
         }
         self.pending.push(pending);
         self.w().set(turn, attr::STATUS, TurnStatus::Waiting)?;
@@ -2078,14 +1975,7 @@ impl Mapper {
             self.w().close(decision, DecisionStatus::Cancelled)?;
             self.ledger.answered(decision);
         }
-        self.resume_turn()
-    }
-
-    fn resume_turn(&mut self) -> Result<()> {
-        match self.turn() {
-            Some(turn) if self.pending.is_empty() => self.w().set(turn, attr::STATUS, TurnStatus::Running),
-            _ => Ok(()),
-        }
+        self.ledger.resume_if(&self.w(), |_| self.pending.is_empty())
     }
 
     fn approval_options(&self) -> &'static [&'static str] {
@@ -2104,15 +1994,14 @@ impl Mapper {
         if !allowed.is_empty() && !answer.values.first().is_some_and(|v| allowed.contains(&v.as_str())) {
             return fail(Errc::Protocol, format!("the answer must be one of {allowed:?}, got {:?}", answer.values));
         }
-        let w = self.w();
-        w.answer(decision, answer.values.clone(), &answer.by, answer.reason.as_deref())?;
+        self.w().answer(decision, answer.values.clone(), &answer.by, answer.reason.as_deref())?;
         self.ledger.answered(decision);
         self.pending[at].decisions[slot].1 = Some(answer);
         if self.pending[at].decisions.iter().any(|(_, a)| a.is_none()) {
             return Ok(None);
         }
-        let pending = self.pending.remove(at);
-        let response = permission_response(&pending);
+        let mut pending = self.pending.remove(at);
+        let response = permission_response(&mut pending);
         if pending.kind == DecisionKind::Plan {
             if response["behavior"] == "allow" {
                 let restored = self.effective_approval_mode();
@@ -2123,7 +2012,7 @@ impl Mapper {
                 self.restore_plan = true;
             }
         }
-        self.resume_turn()?;
+        self.ledger.resume_if(&self.w(), |_| self.pending.is_empty())?;
         Ok(Some(control_response(&pending.request_id, Ok(response))))
     }
 
@@ -2150,25 +2039,21 @@ fn removal_safety_reason(request: &Value) -> Option<&str> {
 
 fn pretty_json(value: &Value) -> String { serde_json::to_string_pretty(value).unwrap_or_default() }
 
-fn session_permission_rules(tool: &str, suggestions: Option<&Value>) -> Value {
-    let mut rules = suggestions.cloned().unwrap_or_else(|| json!([{"type": "addRules", "rules": [{"toolName": tool}], "behavior": "allow"}]));
+fn session_permission_rules(tool: &str, suggestions: Option<Value>) -> Value {
+    let mut rules = suggestions.unwrap_or_else(|| json!([{"type": "addRules", "rules": [{"toolName": tool}], "behavior": "allow"}]));
     for rule in rules.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
         drop(rule.insert("destination".into(), "session".into()));
     }
     rules
 }
 
-fn permission_response(pending: &Pending) -> Value {
+fn permission_response(pending: &mut Pending) -> Value {
     let first = pending.decisions.first().and_then(|(_, a)| a.as_ref());
     let value = first.and_then(|a| a.values.first()).map_or("", String::as_str);
     let reason = first.and_then(|a| a.reason.as_deref());
-    let mut input = pending.input.clone();
+    let mut input = pending.input.take();
     match (pending.kind, value) {
-        (DecisionKind::Approval, answer::ALLOW_SESSION) => {
-            let rules = session_permission_rules(&pending.tool, pending.suggestions.as_ref());
-            return json!({"behavior": "allow", "updatedInput": input, "updatedPermissions": rules});
-        }
-        (DecisionKind::Approval, answer::ALLOW_ONCE) | (DecisionKind::Plan, answer::APPROVE) => {}
+        (DecisionKind::Approval, answer::ALLOW_ONCE | answer::ALLOW_SESSION) | (DecisionKind::Plan, answer::APPROVE) => {}
         (DecisionKind::Approval, _) => return json!({"behavior": "deny", "message": reason.unwrap_or("The user denied this tool call.")}),
         (DecisionKind::Plan, answer::EDIT) => {
             if let (Some(plan), Some(object)) = (reason, input.as_object_mut()) {
@@ -2177,19 +2062,21 @@ fn permission_response(pending: &Pending) -> Value {
         }
         (DecisionKind::Plan, _) => return json!({"behavior": "deny", "message": reason.unwrap_or("The user rejected the plan.")}),
         _ => {
-            let questions = pending.input["questions"].as_array();
-            let mut answers = serde_json::Map::new();
-            for (at, (_, answer)) in pending.decisions.iter().enumerate() {
-                if let (Some(question), Some(answer)) = (questions.and_then(|q| q.get(at)?["question"].as_str()), answer) {
-                    answers.insert(question.to_owned(), answer.values.join(", ").into());
-                }
-            }
+            let questions = input["questions"].as_array().into_iter().flatten();
+            let answers = questions.zip(&pending.decisions).filter_map(|(question, (_, answer))| {
+                Some((question["question"].as_str()?.to_owned(), answer.as_ref()?.values.join(", ").into()))
+            }).collect();
             if let Some(object) = input.as_object_mut() {
                 object.insert("answers".into(), Value::Object(answers));
             }
         }
     }
-    json!({"behavior": "allow", "updatedInput": input})
+    let mut allowed = json!({"behavior": "allow"});
+    allowed["updatedInput"] = input;
+    if pending.kind == DecisionKind::Approval && value == answer::ALLOW_SESSION {
+        allowed["updatedPermissions"] = pending.rules.take();
+    }
+    allowed
 }
 
 #[cfg(test)]

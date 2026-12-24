@@ -10,7 +10,6 @@ use omgui_core_api::{Dom, ElementKind, attr, schema::native_attr::OMP_SESSION_FI
 use omgui_core_api::NodeId;
 use serde_json::Value;
 
-use crate::runtime::Lease;
 use omgui_napi::validate_session_id;
 use crate::platform::viewers::open_scoped_file;
 
@@ -23,13 +22,10 @@ struct Origin<'a> {
 }
 
 fn origin<'a>(dom: &'a Dom, session: &str, owner: &str, result_id: NodeId) -> Option<Origin<'a>> {
-    let root = dom.root()?;
-    if root.str_attr(attr::ID) != Some(session) || root.str_attr(attr::NODE) != Some(owner) {
-        return None;
-    }
+    let root = crate::owned_root(dom, session, owner)?;
     let result = dom.get(result_id)?;
     let call = dom.get(result.parent)?;
-    if dom.children_of_kind(call.id, ElementKind::Result).last()?.id != result_id {
+    if dom.children_of_kind(call.id, ElementKind::Result).next_back()?.id != result_id {
         return None;
     }
     Some(Origin {
@@ -42,20 +38,15 @@ fn origin<'a>(dom: &'a Dom, session: &str, owner: &str, result_id: NodeId) -> Op
 
 fn result_id(session: &str, capability: &str) -> Option<NodeId> {
     let (scope, id) = capability.split_once(':')?;
-    if scope != session || id.is_empty() || id.len() > 20 || id.starts_with('0') || !id.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    id.parse().ok().map(NodeId)
+    if scope != session { return None; }
+    omgui_node_sessions::decimal_id(id).filter(|id| *id > 0).map(NodeId)
 }
 
 #[napi]
 async fn read_full_output(data_dir: String, session: String, capability: String) -> Result<Option<String>> {
     validate_session_id(&session)?;
     let Some(result_id) = result_id(&session, &capability) else { return Ok(None) };
-    let lease = Lease::acquire(data_dir).await?;
-    lease.load().await?;
-    lease.history(move |app| {
-        let Some(app) = app else { return Ok(None) };
+    crate::with_application(data_dir, move |app| {
         let output = (|| {
             let dom = app.snapshot(&session).ok()?;
             let source = origin(&dom, &session, app.node(), result_id)?;
@@ -129,10 +120,21 @@ fn read_spill(source: &Origin<'_>) -> Option<String> {
 mod tests {
     use super::*;
     use std::fs;
+    use crate::runtime::test_host::session_root;
     use omgui_core_api::writer::DomWriter;
     use omgui_core::MemorySink;
     use omgui_core_api::{CallStatus, schema::native_attr::OMP_FULL_OUTPUT};
     use serde_json::json;
+
+    fn bash_call(w: &DomWriter<'_>, session: &str, owner: &str, native_id: &str, native_file: &str) -> (NodeId, NodeId) {
+        let native = [(attr::NATIVE_ID, native_id.into()), (OMP_SESSION_FILE, native_file.into())];
+        let root = w.commit(session_root(session, "omp", owner, 1, native)).unwrap();
+        let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, "done")], "").unwrap();
+        let call = w.insert(turn, ElementKind::Call, [
+            (attr::TOOL, "bash"), (attr::CALL_ID, "call-A"), (attr::STATUS, CallStatus::Done.as_str()),
+        ], "").unwrap();
+        (root, call)
+    }
 
     fn result(tool_call: &str, artifact: &str, bytes: usize) -> Value {
         json!({
@@ -148,25 +150,16 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn reading_a_result_requires_both_the_local_journal_and_its_native_record() {
-        use crate::runtime::test_host::{install_local, with_workspace};
+        use crate::runtime::test_host::with_local;
 
-        with_workspace(async |dir| {
-            let app = install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+        with_local(async |dir, app| {
             let native = app.data_dir().join("first.jsonl");
-            let scoped = app.data_dir().join("first/local");
-            fs::create_dir_all(&scoped).unwrap();
+            let scoped = omgui_fs::testing::fixture_tree(app.data_dir().join("first/local"));
             let output = "more than the preview";
             fs::write(scoped.join("0.log"), output).unwrap();
             let writer = app.library().create("s").unwrap().writer;
             let w = DomWriter::new(&*writer);
-            let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-                (attr::HARNESS, omgui_core_api::Value::from("omp")), (attr::ID, "s".into()), (attr::NODE, app.node().into()),
-                (attr::NATIVE_ID, "first".into()), (OMP_SESSION_FILE, native.to_str().unwrap().into()), (attr::CREATED, 1i64.into()),
-            ], "").unwrap();
-            let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, "done")], "").unwrap();
-            let call = w.insert(turn, ElementKind::Call, [
-                (attr::TOOL, "bash"), (attr::CALL_ID, "call-A"), (attr::STATUS, CallStatus::Done.as_str()),
-            ], "").unwrap();
+            let (_, call) = bash_call(&w, "s", app.node(), "first", native.to_str().unwrap());
             let id = w.insert(call, ElementKind::Result, [(OMP_FULL_OUTPUT, format!("first:0:{}", output.len()))], "preview").unwrap();
             let read = async || read_full_output(dir.into(), "s".into(), format!("s:{}", id.0)).await.unwrap();
             let record = |call: &str| {
@@ -186,8 +179,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let base = fs::canonicalize(temp.path()).unwrap();
         let native_file = base.join("first.jsonl");
-        let scoped = base.join("first/local");
-        fs::create_dir_all(&scoped).unwrap();
+        let scoped = omgui_fs::testing::fixture_tree(base.join("first/local"));
         let output = "first line\nmissing from preview\nlast line\n";
         let spill = format!("0:{}", output.len());
         let source = Origin { native_file: &native_file, native_id: "first", tool_call: "call-A", spill: &spill };
@@ -201,8 +193,7 @@ mod tests {
         fs::write(scoped.join("9.log"), "not this result").unwrap();
         assert_eq!(read_spill(&source).as_deref(), Some(output));
 
-        let sibling = base.join("other/local");
-        fs::create_dir_all(&sibling).unwrap();
+        let sibling = omgui_fs::testing::fixture_tree(base.join("other/local"));
         fs::write(sibling.join("0.log"), output).unwrap();
         append("other", native_record.clone());
         assert_eq!(read_spill(&source), None);
@@ -225,13 +216,7 @@ mod tests {
     fn full_output_capabilities_ignore_tool_text_and_cannot_cross_sessions() {
         let sink = MemorySink::default();
         let w = DomWriter::new(&sink);
-        let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-            (attr::HARNESS, omgui_core_api::Value::from("omp")), (attr::ID, "first".into()), (attr::NODE, "local".into()),
-            (attr::NATIVE_ID, "native-first".into()), (OMP_SESSION_FILE, "/example/first.jsonl".into()), (attr::CREATED, 1i64.into()),
-        ], "").unwrap();
-        let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, "done")], "").unwrap();
-        let call = w.insert(turn, ElementKind::Call, [(attr::TOOL, "bash"), (attr::CALL_ID, "call-A"),
-            (attr::STATUS, CallStatus::Done.as_str())], "").unwrap();
+        let (root, call) = bash_call(&w, "first", "local", "native-first", "/example/first.jsonl");
         let forged = w.insert(call, ElementKind::Result, [(attr::IS_ERROR, false)], "Full output: local://0.log\nfirst:1").unwrap();
         let dom = sink.dom();
         assert!(origin(&dom, "first", "local", forged).is_none());

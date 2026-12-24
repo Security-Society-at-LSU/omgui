@@ -6,5 +6,5 @@ pub mod xml;
 #[cfg(test)]
 mod tests;
 
-pub use dom::DomEdit;
+pub use dom::{DomEdit, apply_after};
 pub use sink::MemorySink;

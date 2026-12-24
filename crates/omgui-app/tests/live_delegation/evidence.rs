@@ -1,5 +1,6 @@
-use super::cases::{Case, Direction, Harness};
+use super::cases::{Case, Direction, Harness, ACP};
 use serde::Serialize;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -7,30 +8,31 @@ use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Pass,
     Fail,
     Blocked,
+    #[default]
     Inconclusive,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Pass,
-    Fail(&'static str),
-    Blocked(&'static str),
-    Inconclusive(&'static str),
-}
+pub struct Outcome(Status, Option<&'static str>);
+
+pub const PASS: Outcome = Outcome(Status::Pass, None);
+pub fn fail(reason: &'static str) -> Outcome { Outcome(Status::Fail, Some(reason)) }
+pub fn blocked(reason: &'static str) -> Outcome { Outcome(Status::Blocked, Some(reason)) }
+pub fn inconclusive(reason: &'static str) -> Outcome { Outcome(Status::Inconclusive, Some(reason)) }
 
 fn version_shape(text: &str, prefix: &str, suffix: &str) -> bool {
-    let core = text.strip_prefix(prefix).and_then(|text| text.strip_suffix(suffix)).unwrap_or_default();
-    let parts: Vec<&str> = core.split('.').collect();
-    parts.len() == 3 && core.len() <= 24 && parts.iter().all(|part| !part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit()))
+    let Some(core) = text.strip_prefix(prefix).and_then(|text| text.strip_suffix(suffix)) else { return false };
+    let mut parts = core.split('.');
+    core.len() <= 24 && parts.clone().count() == 3 && parts.all(|part| !part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Milestones {
     pub connected: bool,
     pub child_created: bool,
@@ -43,7 +45,7 @@ pub struct DiskAssertion {
     pub ok: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct CaseEvidence {
     pub case: String,
     pub issue: u32,
@@ -58,11 +60,11 @@ pub struct CaseEvidence {
     pub profile: &'static str,
     pub milestones: Milestones,
     pub action: Option<&'static str>,
-    pub approval: Option<String>,
-    pub caller_error: Option<String>,
+    pub approval: Option<&'static str>,
+    pub caller_error: Option<&'static str>,
     pub disk: Vec<DiskAssertion>,
     pub status: Status,
-    pub reason: Option<String>,
+    pub reason: Option<&'static str>,
 }
 
 impl CaseEvidence {
@@ -71,33 +73,19 @@ impl CaseEvidence {
             case: case.id.clone(),
             issue: case.issue,
             direction: match case.direction { Direction::Target => "target", Direction::Caller => "caller" },
-            harness: case.harness.id(),
+            harness: case.harness.id,
             requested: case.grant.as_str(),
-            effective: None,
             os: os_build(),
             build: env!("CARGO_PKG_VERSION"),
             commit: commit(),
-            cli_version: None,
             profile: "shipped",
-            milestones: Milestones { connected: false, child_created: false, result_returned: false },
-            action: None,
-            approval: None,
-            caller_error: None,
-            disk: Vec::new(),
-            status: Status::Inconclusive,
-            reason: None,
+            ..Self::default()
         }
     }
 
-    pub fn finish(&mut self, outcome: Outcome) {
-        let (status, reason) = match outcome {
-            Outcome::Pass => (Status::Pass, None),
-            Outcome::Fail(reason) => (Status::Fail, Some(reason)),
-            Outcome::Blocked(reason) => (Status::Blocked, Some(reason)),
-            Outcome::Inconclusive(reason) => (Status::Inconclusive, Some(reason)),
-        };
-        self.status = status;
-        self.reason = reason.map(str::to_owned);
+    pub fn finish(mut self, outcome: Outcome) -> Self {
+        Outcome(self.status, self.reason) = outcome;
+        self
     }
 }
 
@@ -118,54 +106,20 @@ pub fn os_build() -> &'static str {
     OS.as_str()
 }
 
-pub fn sanitize_version_line(line: &str, harness: Harness) -> String {
+pub fn sanitize_version_line(line: &str, harness: &Harness) -> String {
     let text = line.trim();
-    let (prefix, suffix) = match harness {
-        Harness::ClaudeCode => ("", " (Claude Code)"),
-        Harness::Codex => ("codex-cli ", ""),
-        Harness::Omp => ("omp/", ""),
-        Harness::Antigravity | Harness::Acp | Harness::OpenCode => ("", ""),
-    };
-    if version_shape(text, prefix, suffix) && text.starts_with(prefix) && text.ends_with(suffix) {
+    let (prefix, suffix) = harness.version_affixes;
+    if version_shape(text, prefix, suffix) {
         text.to_owned()
     } else {
         "unrecognized".into()
     }
 }
 
-pub fn sanitize_agent_version(version: &str) -> String {
-    let text = version.trim();
-    if version_shape(text, "", "") { text.to_owned() } else { "unrecognized".into() }
-}
-
-pub async fn cli_version(exe: &Path, harness: Harness) -> Option<String> {
+pub async fn cli_version(exe: &Path, harness: &Harness) -> Option<String> {
     let output = omgui_exec::exec::probe_cli(exe, &["--version"], Duration::from_secs(10)).await.ok()?;
     let line = output.lines().map(str::trim).find(|line| !line.is_empty())?;
     Some(sanitize_version_line(line, harness))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn version_lines_must_match_the_cli_format() {
-        assert_eq!(sanitize_version_line("omp/19.5.0", Harness::Omp), "omp/19.5.0");
-        assert_eq!(sanitize_version_line("2.1.346 (Claude Code)", Harness::ClaudeCode), "2.1.346 (Claude Code)");
-        assert_eq!(sanitize_version_line("codex-cli 0.177.3", Harness::Codex), "codex-cli 0.177.3");
-        assert_eq!(sanitize_version_line("1.5.25", Harness::Antigravity), "1.5.25");
-        assert_eq!(sanitize_version_line("0.3.10", Harness::OpenCode), "0.3.10");
-        assert_eq!(sanitize_version_line("/tmp/evil 1.2.3", Harness::ClaudeCode), "unrecognized");
-        assert_eq!(sanitize_version_line("/tmp/evil 1.2.3", Harness::Acp), "unrecognized");
-        assert_eq!(sanitize_version_line("no version here", Harness::Omp), "unrecognized");
-        assert_eq!(sanitize_version_line("2.1.346 (Claude Code)", Harness::Omp), "unrecognized");
-        assert_eq!(sanitize_version_line("codex-cli 0.177.3", Harness::ClaudeCode), "unrecognized");
-        assert_eq!(sanitize_version_line("omp/19.5.0", Harness::Codex), "unrecognized");
-        assert_eq!(sanitize_version_line("user@example.com 1.2.3", Harness::Antigravity), "unrecognized");
-        assert_eq!(sanitize_version_line("1.2 (Claude Code)", Harness::ClaudeCode), "unrecognized");
-        assert_eq!(sanitize_version_line("1.2.3 extra", Harness::OpenCode), "unrecognized");
-        assert_eq!(sanitize_version_line("omp/19.5.0-rc1", Harness::Omp), "unrecognized");
-    }
 }
 
 pub async fn acp_version(exe: &Path) -> Option<String> {
@@ -183,76 +137,86 @@ pub async fn acp_version(exe: &Path) -> Option<String> {
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": { "protocolVersion": 1, "clientCapabilities": {}, "clientInfo": { "name": "omgui-live", "version": "0" } },
     });
-    if stdin.write_all(format!("{init}\n").as_bytes()).await.is_err() { return None; }
+    stdin.write_all(format!("{init}\n").as_bytes()).await.ok()?;
     let mut lines = BufReader::new(stdout).lines();
     let version = tokio::time::timeout(Duration::from_secs(20), async {
         while let Ok(Some(line)) = lines.next_line().await {
             let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-            if msg["id"] == 1 && msg.get("result").is_some() {
+            if msg["id"] == 1 && (msg.get("result").is_some() || msg.get("error").is_some()) {
                 return msg["result"]["agentInfo"]["version"].as_str().map(str::to_owned);
             }
-            if msg["id"] == 1 && msg.get("error").is_some() { return None; }
         }
         None
     }).await.ok().flatten();
     let _ = child.kill().await;
-    version.map(|v| sanitize_agent_version(&v))
+    version.map(|v| sanitize_version_line(&v, ACP))
 }
 
-#[derive(Default)]
-pub struct Report {
-    rows: Vec<CaseEvidence>,
+pub fn finish(rows: &[CaseEvidence]) -> Result<(), String> {
+    let mut io_error = None;
+    let table = markdown(rows);
+    if let Ok(path) = std::env::var("OMGUI_LIVE_REPORT") {
+        let path = std::path::PathBuf::from(path);
+        if let Some(parent) = path.parent() && let Err(error) = fs::create_dir_all(parent) {
+            io_error = Some(format!("create report folder: {error}"));
+        }
+        let json = match serde_json::to_string_pretty(rows) {
+            Ok(json) => json,
+            Err(error) => { io_error = Some(format!("serialize report: {error}")); "[]".into() }
+        };
+        if let Err(error) = fs::write(&path, json) { io_error = Some(format!("write report JSON: {error}")); }
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("live-delegation");
+        let md_path = path.with_file_name(format!("{name}.md"));
+        if let Err(error) = fs::write(md_path, &table) { io_error = Some(format!("write report Markdown: {error}")); }
+    }
+    print!("{table}");
+    if let Some(error) = io_error { return Err(error); }
+    if rows.is_empty() { return Err("no cases selected".into()); }
+    let failed: Vec<&str> = rows.iter().filter(|row| row.status == Status::Fail).map(|row| row.case.as_str()).collect();
+    if !failed.is_empty() { return Err(format!("failed cases: {}", failed.join(", "))); }
+    if !rows.iter().any(|row| row.status == Status::Pass) {
+        return Err("no passing cases: only blocked or inconclusive rows".into());
+    }
+    Ok(())
 }
 
-impl Report {
-    pub fn push(&mut self, row: CaseEvidence) {
-        println!("{} {:?} {}", row.case, row.status, row.reason.as_deref().unwrap_or(""));
-        self.rows.push(row);
+fn markdown(rows: &[CaseEvidence]) -> String {
+    let mut out = String::from("| Case | Issue | Direction | Harness | Requested | Effective | Profile | Action | Approval | Status | Reason |\n");
+    out.push_str("|---|---|---|---|---|---|---|---|---|---|---|\n");
+    for row in rows {
+        let status = match row.status {
+            Status::Pass => "pass", Status::Fail => "fail", Status::Blocked => "blocked", Status::Inconclusive => "inconclusive",
+        };
+        writeln!(out,
+            "| {} | #{} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            row.case, row.issue, row.direction, row.harness, row.requested,
+            row.effective.as_deref().unwrap_or("-"), row.profile, row.action.unwrap_or("-"),
+            row.approval.unwrap_or("-"), status, row.reason.unwrap_or("-"),
+        ).unwrap();
     }
+    out
+}
 
-    pub fn finish(self, selected: usize) -> Result<(), String> {
-        let mut io_error = None;
-        let table = self.markdown();
-        if let Ok(path) = std::env::var("OMGUI_LIVE_REPORT") {
-            let path = std::path::PathBuf::from(path);
-            if let Some(parent) = path.parent() && let Err(error) = fs::create_dir_all(parent) {
-                io_error = Some(format!("create report folder: {error}"));
-            }
-            let json = match serde_json::to_string_pretty(&self.rows) {
-                Ok(json) => json,
-                Err(error) => { io_error = Some(format!("serialize report: {error}")); "[]".into() }
-            };
-            if let Err(error) = fs::write(&path, json) { io_error = Some(format!("write report JSON: {error}")); }
-            let mut md_path = path.clone();
-            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("live-delegation");
-            md_path.set_file_name(format!("{name}.md"));
-            if let Err(error) = fs::write(md_path, &table) { io_error = Some(format!("write report Markdown: {error}")); }
-        }
-        print!("{table}");
-        if let Some(error) = io_error { return Err(error); }
-        if selected == 0 { return Err("no cases selected".into()); }
-        let failed: Vec<&str> = self.rows.iter().filter(|row| row.status == Status::Fail).map(|row| row.case.as_str()).collect();
-        if !failed.is_empty() { return Err(format!("failed cases: {}", failed.join(", "))); }
-        if selected > 0 && !self.rows.iter().any(|row| row.status == Status::Pass) {
-            return Err("no passing cases: only blocked or inconclusive rows".into());
-        }
-        Ok(())
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    fn markdown(&self) -> String {
-        let mut out = String::from("| Case | Issue | Direction | Harness | Requested | Effective | Profile | Action | Approval | Status | Reason |\n");
-        out.push_str("|---|---|---|---|---|---|---|---|---|---|---|\n");
-        for row in &self.rows {
-            let status = match row.status {
-                Status::Pass => "pass", Status::Fail => "fail", Status::Blocked => "blocked", Status::Inconclusive => "inconclusive",
-            };
-            out.push_str(&format!(
-                "| {} | #{} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
-                row.case, row.issue, row.direction, row.harness, row.requested,
-                row.effective.as_deref().unwrap_or("-"), row.profile, row.action.unwrap_or("-"),
-                row.approval.as_deref().unwrap_or("-"), status, row.reason.as_deref().unwrap_or("-"),
-            ));
+    #[test]
+    fn version_lines_must_match_the_cli_format() {
+        use super::super::cases::{ANTIGRAVITY, CLAUDE, CODEX, OMP, OPEN_CODE};
+        for (harness, line) in [
+            (OMP, "omp/19.5.0"), (CLAUDE, "2.1.346 (Claude Code)"), (CODEX, "codex-cli 0.177.3"),
+            (ANTIGRAVITY, "1.5.25"), (OPEN_CODE, "0.3.10"),
+        ] {
+            assert_eq!(sanitize_version_line(line, harness), line);
         }
-        out
+        for (harness, line) in [
+            (CLAUDE, "/tmp/evil 1.2.3"), (ACP, "/tmp/evil 1.2.3"), (OMP, "no version here"),
+            (OMP, "2.1.346 (Claude Code)"), (CLAUDE, "codex-cli 0.177.3"), (CODEX, "omp/19.5.0"),
+            (ANTIGRAVITY, "user@example.com 1.2.3"), (CLAUDE, "1.2 (Claude Code)"),
+            (OPEN_CODE, "1.2.3 extra"), (OMP, "omp/19.5.0-rc1"),
+        ] {
+            assert_eq!(sanitize_version_line(line, harness), "unrecognized", "{harness:?} {line}");
+        }
     }
 }

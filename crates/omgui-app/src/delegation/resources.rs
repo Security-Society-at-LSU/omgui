@@ -11,13 +11,14 @@ use omgui_tools::interop_tool;
 use omgui_harness_api::LspBroker;
 use omgui_harness_runtime::SessionConfig;
 use omgui_core_api::attr;
-use omgui_mcp::lsp::{Launch, LspConnection, LspMuxStrategy, OmpLspMux};
-use omgui_util_api::error::{Errc, Error, Result, fail};
+use omgui_mcp::bridge::SERVER_NAME as OMP;
+use omgui_mcp::lsp::{Launch, LspConnection, OmpLspMux};
+use omgui_util_api::error::{Errc, Error, Result};
 use omgui_workload::{PressureState, broker::{Lease, Pool}, pressure_status};
 use omgui_exec::paths::canonicalize;
 use omgui_util_api::LockExt;
 use serde_json::{Value, json};
-use tokio::task::JoinHandle;
+use omgui_task::OwnedTask;
 
 use super::{Child, Runtime, caller_access};
 use crate::{Application, Inner};
@@ -45,14 +46,13 @@ struct Key {
     launch: Launch,
 }
 
-type Server = Box<dyn LspConnection>;
-type Connection = Lease<Arc<Key>, Server>;
+type Connection = Lease<Arc<Key>, LspConnection>;
 
 struct LanguageServers {
     mux: OmpLspMux,
     sha256: Option<String>,
     failure: Mutex<Option<String>>,
-    pool: Pool<Arc<Key>, Server>,
+    pool: Pool<Arc<Key>, LspConnection>,
     starting: tokio::sync::Mutex<()>,
 }
 
@@ -66,12 +66,8 @@ struct Client {
 }
 
 pub(crate) struct Route {
+    listener: OwnedTask,
     client: Arc<Client>,
-    listener: JoinHandle<()>,
-}
-
-impl Drop for Route {
-    fn drop(&mut self) { self.listener.abort(); }
 }
 
 impl Resources {
@@ -92,29 +88,21 @@ impl Resources {
             }
             return None;
         }
-        let (root, delegated) = match self.eligible(app, config, ctx, child, root) {
-            Ok(scope) => scope,
-            Err(reason) => {
-                self.bypass = Some(reason);
-                disable_lsp(config);
-                return None;
-            }
-        };
-        let mut route = LspBroker {
-            command: self.bridge.clone(), endpoint: (Ipv4Addr::LOCALHOST, 0).into(),
-            token: omgui_id::random_hex(32),
-        };
-        match self.listen(app, config, root, delegated, &mut route) {
-            Ok(listener) => {
-                let listener = Arc::new(listener);
+        let registered = self.eligible(app, config, ctx, child, root).and_then(|(root, delegated)| {
+            self.listen(app, config, root, delegated).map_err(|error| {
+                tracing::warn!(%error, "Shared LSP route unavailable");
+                "LSP disabled: could not open the local broker listener."
+            })
+        });
+        match registered {
+            Ok((route, listener)) => {
                 config.lsp_broker = Some(route);
                 self.clients.retain(|_, route| route.strong_count() != 0);
                 self.clients.insert(config.session_id.clone(), Arc::downgrade(&listener));
                 Some(listener)
             }
-            Err(error) => {
-                tracing::warn!(%error, "Shared LSP route unavailable");
-                self.bypass = Some("LSP disabled: could not open the local broker listener.");
+            Err(reason) => {
+                self.bypass = Some(reason);
                 disable_lsp(config);
                 None
             }
@@ -126,8 +114,7 @@ impl Resources {
         let root = root.filter(|p| p.is_dir()).ok_or("LSP disabled: workspace unavailable.")?;
         if config.app_plan || config.sandbox_only { return Err("Plan and sandbox sessions have no LSP access."); }
         if config.disabled_tools.iter().any(|tool| disabled(tool)) { return Err("The project disables read or LSP."); }
-        let harness = self.service.mux.harness();
-        let ctx = ctx.filter(|ctx| ctx.harness.as_deref() == Some(harness) && ctx.session_id == config.session_id)
+        let ctx = ctx.filter(|ctx| ctx.harness.as_deref() == Some(OMP) && ctx.session_id == config.session_id)
             .ok_or("LSP disabled: OMP interop is not available.")?;
         let access = "LSP disabled: a local Full access OMP session is required.";
         let delegated = if let Some(level) = config.delegated_access {
@@ -136,8 +123,8 @@ impl Resources {
             }
             Some(Delegation::from_job(child.ok_or(access)?, ctx).ok_or(access)?)
         } else {
-            if mode_access(harness, ctx.approval_mode.as_deref()) != AccessLevel::Full
-                || mode_access(harness, config.approval_mode.as_deref()) != AccessLevel::Full { return Err(access); }
+            if mode_access(OMP, ctx.approval_mode.as_deref()) != AccessLevel::Full
+                || mode_access(OMP, config.approval_mode.as_deref()) != AccessLevel::Full { return Err(access); }
             if ctx.parent.is_some() && !app.library().live(&ctx.session_id).is_some_and(|live| live.writer.with_dom(|dom| {
                 dom.root().is_some_and(|root| root.attr(attr::FORKED_AT).is_some()
                     && root.attr(attr::PARENT_CALL).is_none() && root.attr(attr::DELEGATED_ACCESS).is_none())
@@ -148,20 +135,20 @@ impl Resources {
         Ok((root, delegated))
     }
 
-    fn listen(&self, app: &Application, config: &SessionConfig, root: PathBuf, delegated: Option<Delegation>, route: &mut LspBroker) -> Result<Route> {
+    fn listen(&self, app: &Application, config: &SessionConfig, root: PathBuf, delegated: Option<Delegation>) -> Result<(LspBroker, Arc<Route>)> {
         let executor = tokio::runtime::Handle::current();
         let client = Arc::new(Client {
             app: Arc::downgrade(&app.0), id: config.session_id.clone(),
             root, delegated, project: config.project.clone(),
-            env: config.env.iter().filter(|(key, _)| self.service.mux.launch_variable(key))
+            env: config.env.iter().filter(|(key, _)| OmpLspMux::launch_variable(key))
                 .map(|(key, value)| (key.clone(), value.clone())).collect(),
         });
-        let socket = std::net::TcpListener::bind(route.endpoint)?;
+        let socket = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         socket.set_nonblocking(true)?;
         let socket = tokio::net::TcpListener::from_std(socket)?;
-        route.endpoint = socket.local_addr()?;
+        let route = LspBroker { command: self.bridge.clone(), endpoint: socket.local_addr()?, token: omgui_id::random_hex(32) };
         let listener = executor.spawn(transport::listen(socket, route.token.clone(), client.clone(), self.service.clone()));
-        Ok(Route { client, listener })
+        Ok((route, Arc::new(Route { listener: OwnedTask::new(listener), client })))
     }
 
     pub(super) fn forget(&mut self, id: &str) {
@@ -203,32 +190,24 @@ struct Delegation {
 
 impl Delegation {
     fn from_job(child: &Child, ctx: &CallCtx) -> Option<Self> {
-        if ctx.parent.as_ref() != Some(&child.parent) { return None; }
-        child.writer.with_dom(|dom| {
+        if ctx.parent.as_deref() != Some(child.parent.id()) { return None; }
+        child.parent.with_dom(|dom| {
             let job = dom.get(child.job)?;
-            if job.str_attr(attr::SESSION)? != ctx.session_id || job.str_attr(attr::HARNESS)? != "omp"
+            if job.str_attr(attr::SESSION)? != ctx.session_id || job.str_attr(attr::HARNESS)? != OMP
                 || job.str_attr(attr::DELEGATED_ACCESS)? != "full" || job.attr(attr::DELEGATION_DETACHED).is_some() { return None; }
             let graph = super::runner_job(dom, job);
             let call = if graph { i64::try_from(job.id.0).ok()? } else { job.int_attr(attr::CALL)? };
-            Some(Self { parent: child.parent.clone(), call, graph })
+            Some(Self { parent: child.parent.id().to_owned(), call, graph })
         })
     }
 
     fn authorized(&self, runtime: &Runtime, id: &str, config: &omgui_settings::app::Config) -> bool {
         let interop = &runtime.state.interop;
-        let Some(child) = interop.live.get(id).or_else(|| interop.idle.get(id)) else { return false; };
-        if child.parent != self.parent || !config.interop.target("omp") { return false; }
-        let Some(ctx) = interop.callers.get(id) else { return false; };
+        let Some(child) = interop.child(id) else { return false; };
+        if child.parent.id() != self.parent || !config.interop.target(OMP) { return false; }
+        let Some(ctx) = interop.caller(id) else { return false; };
         if ctx.approval_mode.as_deref() != Some("full") || ctx.parent.as_ref() != Some(&self.parent) { return false; }
-        if self.graph {
-            let Some((owner, _)) = &child.extension else { return false; };
-            if interop.extensions.access(owner, &self.parent) != Ok(AccessLevel::Full) { return false; }
-            let mode = super::run_native_mode(runtime, &self.parent, &config.interop);
-            child.writer.with_dom(|dom| dom.root().is_some_and(|root|
-                super::run_source_access(runtime, &self.parent, dom, root, mode.as_deref()) == AccessLevel::Full))
-        } else {
-            caller_access(runtime, &self.parent, Some(config)) == Ok(AccessLevel::Full)
-        }
+        child.parent_access(runtime, config, self.graph, AccessLevel::Full) == Ok(AccessLevel::Full)
     }
 }
 
@@ -239,11 +218,11 @@ fn denied() -> Error { omgui_util_api::error::err(Errc::PermissionDenied, "Share
 impl Client {
     fn authorize(&self) -> Result<()> {
         let app = self.app.upgrade().map(Application).ok_or_else(denied)?;
-        app.try_orchestration(|runtime| {
+        app.with_orchestration(|runtime| {
             let resources = runtime.state.interop.resources.as_ref().ok_or_else(denied)?;
             let route = resources.clients.get(&self.id).and_then(Weak::upgrade).ok_or_else(denied)?;
             if !std::ptr::eq(route.client.as_ref(), self) { return Err(denied()); }
-            let config = runtime.services.config.load().map_err(|_| denied())?;
+            let config = runtime.handle.config().load_shared().map_err(|_| denied())?;
             if caller_access(runtime, &self.id, Some(&config)) != Ok(AccessLevel::Full) { return Err(denied()); }
             let session = app.library().live(&self.id).ok_or_else(denied)?;
             if let Some(delegation) = &self.delegated
@@ -260,13 +239,13 @@ impl Client {
                     }
             })) { return Err(denied()); }
             let live = runtime.handle.binding(&self.id).ok_or_else(denied)?;
-            if live.plan_only() || live.harness() != resources.service.mux.harness() { return Err(denied()); }
+            if live.plan_only() || live.harness() != OMP { return Err(denied()); }
             if let Some(mode) = live.effective_approval_mode()
                 && mode_access(live.harness(), Some(&mode)) != AccessLevel::Full { return Err(denied()); }
-            let project = config.project_tools(self.project.as_deref().unwrap_or_default());
-            if project.disabled_tools.iter().any(|tool| disabled(tool)) { return Err(denied()); }
+            if config.projects.get(self.project.as_deref().unwrap_or_default())
+                .is_some_and(|project| project.disabled_tools.iter().any(|tool| disabled(tool))) { return Err(denied()); }
             Ok(())
-        }).map_err(|_| denied())?
+        })
     }
 }
 
@@ -274,9 +253,8 @@ impl LanguageServers {
     fn key(&self, client: &Client, params: Value) -> Result<Arc<Key>> {
         client.authorize()?;
         let launch = self.mux.launch(&client.root, &client.env, params)?;
-        if self.sha256.is_some() && launch.root != client.root {
-            return fail(Errc::PermissionDenied, "Rust sharing requires the exact reviewed workspace root");
-        }
+        Errc::PermissionDenied.reject_if(self.sha256.is_some() && launch.root != client.root,
+            "Rust sharing requires the exact reviewed workspace root")?;
         Ok(Arc::new(Key { launch, project: client.project.clone() }))
     }
 
@@ -291,13 +269,10 @@ impl LanguageServers {
                 self.pool.evict_idle();
                 return Err(error);
             }
-            let started = match file {
-                Some(file) => self.mux.acquire_verified(&key.launch, file).await,
-                None => self.mux.acquire(&key.launch).await,
-            }?;
+            let started = self.mux.acquire(&key.launch, file).await?;
             *self.failure.locked() = None;
             Ok(started)
-        }, |server| server.healthy()).await;
+        }, LspConnection::healthy).await;
         if let Err(error) = &result {
             *self.failure.locked() = Some(format!("Last Rust server start refused: {}", error.message));
         }
@@ -312,12 +287,9 @@ fn admit() -> Result<()> {
 }
 
 fn check_budget(hold: bool, tasks: Option<omgui_workload::TaskBudget>) -> Result<()> {
-    if hold {
-        return fail(Errc::Busy, "Memory pressure is high; retry after recovery");
-    }
-    if tasks.is_some_and(|b| b.limit.saturating_sub(b.current) < 64) {
-        return fail(Errc::Busy, "Not enough task headroom for a language server");
-    }
+    Errc::Busy.reject_if(hold, "Memory pressure is high; retry after recovery")?;
+    Errc::Busy.reject_if(tasks.is_some_and(|b| b.limit.saturating_sub(b.current) < 64),
+        "Not enough task headroom for a language server")?;
     Ok(())
 }
 

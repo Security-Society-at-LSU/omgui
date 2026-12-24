@@ -28,6 +28,7 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 futures.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

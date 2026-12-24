@@ -28,16 +28,10 @@ pub fn install(host: SurfaceHost) {
     assert!(HOST.set(host).is_ok(), "surface host already installed");
 }
 
+#[cfg(test)]
+use omgui_app_node::surface_host as host;
+
+#[cfg(not(test))]
 fn host() -> &'static SurfaceHost {
-    #[cfg(test)]
-    return HOST.get_or_init(|| {
-        let host = omgui_app_node::surface_host();
-        SurfaceHost {
-            session_path: host.session_path, session_document: host.session_document,
-            capture: host.capture, save_capture: host.save_capture,
-            observe: host.observe, endpoint: host.endpoint,
-        }
-    });
-    #[cfg(not(test))]
     HOST.get().expect("addon must install surface host")
 }

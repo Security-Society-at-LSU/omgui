@@ -8,7 +8,6 @@ pub(super) struct Storage {
     relative: PathBuf,
     watched: Vec<PathBuf>,
     changes: broadcast::Sender<String>,
-    pending: Option<String>,
 }
 
 pub(super) fn history_dir(data: &Path, manifest: &omgui_ext_api::Manifest, name: &str) -> io::Result<PathBuf> {
@@ -31,13 +30,12 @@ impl Storage {
     pub(super) fn new(data: &Path, id: &str) -> Self {
         Self {
             data: data.to_owned(), relative: Path::new("extensions").join(id),
-            watched: Vec::new(), changes: broadcast::channel(64).0, pending: None,
+            watched: Vec::new(), changes: broadcast::channel(64).0,
         }
     }
 
     pub(super) fn subscribe(&self) -> broadcast::Receiver<String> { self.changes.subscribe() }
-    pub(super) fn clear(&mut self) { self.watched.clear(); self.pending = None; }
-    pub(super) fn take_change(&mut self) -> Option<String> { self.pending.take() }
+    pub(super) fn clear(&mut self) { self.watched.clear(); }
 
     pub(super) fn publish(&self, path: String) { let _ = self.changes.send(path); }
 
@@ -62,63 +60,52 @@ impl Storage {
         omgui_fs::confined(&self.data, &self.relative.join(relative))
     }
 
-    fn write(&mut self, relative: &Path, bytes: &[u8]) -> io::Result<()> {
+    fn write(&self, relative: PathBuf, bytes: &[u8]) -> io::Result<PathBuf> {
         if relative.file_name().is_none() { return Err(io::ErrorKind::InvalidInput.into()); }
-        let target = self.path(relative)?;
-        omgui_fs::write_atomic_checked(&target, bytes, Some(0o600), || self.path(relative).map(drop))?;
-        self.changed(relative);
-        Ok(())
+        let target = self.path(&relative)?;
+        omgui_fs::write_atomic_checked(&target, bytes, Some(0o600), || self.path(&relative).map(drop))?;
+        Ok(relative)
     }
 
-    fn changed(&mut self, relative: &Path) {
-        if self.watched.iter().any(|path| relative.starts_with(path)) {
-            let path = relative.to_string_lossy().into_owned();
-            if self.changes.receiver_count() != 0 { let _ = self.changes.send(path.clone()); }
-            self.pending = Some(path);
-        }
-    }
-
-    pub(super) fn call(&mut self, call: HostCall) -> io::Result<Value> {
+    pub(super) fn call(&mut self, call: HostCall) -> io::Result<(Value, Option<String>)> {
         use HostCall::*;
-        match call {
+        let changed = match call {
             Get { key } => {
                 let bytes = omgui_fs::read_optional(&self.path(&key_path(&key)?)?)?;
-                return bytes.map_or(Ok(Value::Null), |bytes| Ok(serde_json::from_slice(&bytes)?));
+                let value = bytes.as_deref().map(serde_json::from_slice).transpose()?.unwrap_or(Value::Null);
+                return Ok((value, None));
             }
-            Set { key, value } => self.write(&key_path(&key)?, &serde_json::to_vec(&value)?)?,
+            Set { key, value } => Some(self.write(key_path(&key)?, &serde_json::to_vec(&value)?)?),
             Delete { key } => {
                 let path = key_path(&key)?;
-                match fs::remove_file(self.path(&path)?) {
-                    Ok(()) => self.changed(&path),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
+                omgui_fs::optional(fs::remove_file(self.path(&path)?))?.map(|()| path)
             }
-            FileRead { path } => return Ok(Value::String(fs::read_to_string(self.path(Path::new(&path))?)?)),
-            FileWrite { path, content } => self.write(Path::new(&path), content.as_bytes())?,
+            FileRead { path } => return Ok((Value::String(fs::read_to_string(self.path(Path::new(&path))?)?), None)),
+            FileWrite { path, content } => Some(self.write(path.into(), content.as_bytes())?),
             FileList { path } => {
                 let mut names = Vec::new();
-                match fs::read_dir(self.path(Path::new(&path))?) {
-                    Ok(entries) => for entry in entries {
-                        let entry = entry?;
-                        if !omgui_fs::is_link(&fs::symlink_metadata(entry.path())?) {
-                            names.push(entry.file_name().to_string_lossy().into_owned());
-                        }
-                    },
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
+                let entries = omgui_fs::optional(fs::read_dir(self.path(Path::new(&path))?))?;
+                for entry in entries.into_iter().flatten() {
+                    let entry = entry?;
+                    if !omgui_fs::is_link(&fs::symlink_metadata(entry.path())?) {
+                        names.push(entry.file_name().to_string_lossy().into_owned());
+                    }
                 }
                 names.sort_unstable();
-                return Ok(json!(names));
+                return Ok((json!(names), None));
             }
             Watch { path } => {
                 let path = if path == "." { PathBuf::new() } else { PathBuf::from(path) };
                 self.path(&path)?;
                 if !self.watched.contains(&path) { self.watched.push(path); }
+                None
             }
             _ => unreachable!("not a storage call"),
-        }
-        Ok(Value::Null)
+        };
+        let path = changed.filter(|relative| self.watched.iter().any(|path| relative.starts_with(path)))
+            .map(|path| path.to_string_lossy().into_owned());
+        if let Some(path) = &path && self.changes.receiver_count() != 0 { self.publish(path.clone()); }
+        Ok((Value::Null, path))
     }
 }
 
@@ -141,17 +128,19 @@ fn confines_files_and_routes_watches_only_to_matching_owners() {
     let mut events = one.subscribe();
     one.call(Watch { path: "runs".into() }).unwrap();
     assert!(one.call(FileWrite { path: "../two/key".into(), content: "bad".into() }).is_err());
-    for store in [&mut two, &mut one] {
-        store.call(FileWrite { path: "other".into(), content: "ignored".into() }).unwrap();
-        store.call(FileWrite { path: "runs/task".into(), content: "ok".into() }).unwrap();
+    for (store, expected) in [(&mut two, None), (&mut one, Some("runs/task"))] {
+        let (_, ignored) = store.call(FileWrite { path: "other".into(), content: "ignored".into() }).unwrap();
+        assert_eq!(ignored, None);
+        let (_, changed) = store.call(FileWrite { path: "runs/task".into(), content: "ok".into() }).unwrap();
+        assert_eq!(changed.as_deref(), expected);
     }
     assert_eq!(events.try_recv().unwrap(), "runs/task");
     assert!(events.try_recv().is_err());
     one.call(Set { key: "../key".into(), value: json!([42]) }).unwrap();
-    assert_eq!(two.call(Get { key: "../key".into() }).unwrap(), Value::Null);
-    assert_eq!(one.call(Get { key: "../key".into() }).unwrap(), json!([42]));
+    assert_eq!(two.call(Get { key: "../key".into() }).unwrap().0, Value::Null);
+    assert_eq!(one.call(Get { key: "../key".into() }).unwrap().0, json!([42]));
     one.call(Delete { key: "../key".into() }).unwrap();
-    assert_eq!(one.call(Get { key: "../key".into() }).unwrap(), Value::Null);
+    assert_eq!(one.call(Get { key: "../key".into() }).unwrap().0, Value::Null);
 }
 
 fn migrate(source: &Path, target: &Path) -> io::Result<()> {
@@ -174,19 +163,17 @@ fn native_journal_migration_is_idempotent_and_never_merges() {
         let schema = json!({"x-migrate":{"boards":"boards","fixture-runs":"runs"}});
         store.mount(&schema).unwrap();
         assert!(!dir.path().join("extensions").exists());
-        for (from, to) in [("boards", "boards"), ("fixture-runs", "runs")] {
-            let old = dir.path().join(from);
-            let new = dir.path().join("extensions/fixture").join(to);
-            fs::create_dir(&old).unwrap();
+        let paths = [("boards", "boards"), ("fixture-runs", "runs")].map(|(from, to)|
+            (dir.path().join(from), dir.path().join("extensions/fixture").join(to)));
+        for (old, new) in &paths {
+            fs::create_dir(old).unwrap();
             fs::write(old.join("saved"), "original").unwrap();
-            if target != "absent" { fs::create_dir_all(&new).unwrap(); }
+            if target != "absent" { fs::create_dir_all(new).unwrap(); }
             if target == "partial" { fs::write(new.join("saved"), "other").unwrap(); }
         }
         store.mount(&schema).unwrap();
         store.mount(&schema).unwrap();
-        for (from, to) in [("boards", "boards"), ("fixture-runs", "runs")] {
-            let old = dir.path().join(from);
-            let new = dir.path().join("extensions/fixture").join(to);
+        for (old, new) in paths {
             if target == "partial" {
                 assert_eq!(fs::read_to_string(old.join("saved")).unwrap(), "original");
                 assert_eq!(fs::read_to_string(new.join("saved")).unwrap(), "other");

@@ -1,6 +1,5 @@
 use super::*;
 use std::sync::LazyLock;
-use omgui_surfaces::Origin;
 use omgui_surfaces::docs::{DocPreview, Fonts, preview_bytes, preview_page};
 use sha2::{Digest, Sha256};
 
@@ -8,8 +7,12 @@ const EDGE: u32 = 640;
 static RENDERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 static FONTS: LazyLock<Fonts> = LazyLock::new(Fonts::system);
 
-async fn render_permit() -> tokio::sync::SemaphorePermit<'static> {
-    RENDERS.acquire().await.expect("preview semaphore stays open")
+async fn render<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    let permit = RENDERS.acquire().await.expect("preview semaphore stays open");
+    blocking(move || {
+        let _permit = permit;
+        work()
+    }).await
 }
 
 fn without_fragment(url: &str) -> &str {
@@ -72,41 +75,32 @@ impl Surfaces {
         let uri = Some(opened.info.uri.to_string());
         let fonts = self.hub.config().fonts.clone();
         let page = if opened.info.mode == SurfaceMode::Document {
-            let paper = self.paper(opened).await?;
-            let permit = render_permit().await;
-            blocking(move || {
-                let _permit = permit;
-                preview_page(paper.pages.as_ref(), &fonts, EDGE).map_err(surface_error("Preview the page"))
+            let (_, pages) = self.paper(opened, None).await?;
+            render(move || {
+                preview_page(pages.as_ref(), &fonts, EDGE).operation("Preview the page")
             }).await?
         } else {
-            let viewer = self.viewers.locked().get(&opened.info.uri).cloned();
+            let viewer = cached(&self.viewers.locked(), opened);
             let shown = match viewer {
-                Some(viewer) => blocking(move || viewer.encoded().map_err(surface_error("Read the picture"))).await?,
+                Some(viewer) => blocking(move || viewer.encoded().operation("Read the picture")).await?,
                 None => None,
             };
-            let picture: Vec<u8> = match shown {
-                Some(encoded) => encoded.data.into(),
+            let picture = match shown {
+                Some(encoded) => encoded.data,
                 None if matches!(opened.origin, Origin::Mcp(_)) => return Err(invalid("This surface has no preview")),
                 None => tokio::time::timeout(Duration::from_secs(5), opened.surface.screenshot()).await
                     .map_err(|_| invalid("Capturing the surface timed out"))?
-                    .map_err(surface_error("Capture the surface"))?
-                    .into(),
+                    .operation("Capture the surface")?,
             };
-            let permit = render_permit().await;
-            blocking(move || {
-                let _permit = permit;
-                let reader = image::ImageReader::new(std::io::Cursor::new(&picture)).with_guessed_format()
-                    .map_err(|_| invalid("Invalid surface picture"))?;
-                let name = match reader.format() {
-                    Some(image::ImageFormat::Png) => "frame.png",
-                    Some(image::ImageFormat::Jpeg) => "frame.jpg",
-                    _ => return Err(invalid("Invalid surface picture")),
-                };
-                let (width, height) = reader.into_dimensions().map_err(|_| invalid("Invalid surface picture"))?;
+            render(move || {
+                if !matches!(image::guess_format(&picture), Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg)) {
+                    return Err(invalid("Invalid surface picture"));
+                }
+                let (width, height) = pixels::image_size(&picture).map_err(|_| invalid("Invalid surface picture"))?;
                 if width > MAX_EDGE || height > MAX_EDGE || u64::from(width) * u64::from(height) > MAX_PAGE_PIXELS as u64 {
                     return Err(invalid("Surface picture is too large"));
                 }
-                preview_bytes(name, &picture, &fonts, EDGE).map_err(surface_error("Preview the surface"))
+                preview_bytes("frame", &picture, &fonts, EDGE).operation("Preview the surface")
             }).await?
         };
         Ok(SurfacePreview::from_page(page, uri))
@@ -138,9 +132,7 @@ pub(crate) async fn surfaces_preview(data_dir: String, session: String, kind: St
             let uri = surfaces.as_ref()
                 .and_then(|s| s.visible_file(&file.path, &session).or_else(|| s.visible_snapshot(&file, &session)))
                 .map(|opened| opened.info.uri.to_string());
-            let permit = render_permit().await;
-            return blocking(move || {
-                let _permit = permit;
+            return render(move || {
                 let Some(name) = file.path.file_name().and_then(|s| s.to_str()) else { return Ok(None) };
                 Ok(preview_bytes(name, &bytes, &FONTS, EDGE).ok().map(|page| SurfacePreview::from_page(page, uri)))
             }).await;
@@ -170,8 +162,8 @@ pub(crate) async fn surfaces_open_session_file(data_dir: String, session: String
         .map(|(uri, _)| uri.clone())
         .collect();
     let name = file.path.file_name().and_then(|s| s.to_str()).ok_or_else(missing)?;
-    let opened = surfaces.hub.open_document_bytes(name, bytes, Some(session.clone())).await.map_err(surface_error("Open the document"))?;
-    let entry = surfaces.opened_entry(opened.clone(), Some(&session))?;
+    let opened = surfaces.hub.open_document_bytes(name, bytes, Some(session.clone())).await.operation("Open the document")?;
+    let entry = surfaces.opened_entry(&opened, Some(&session))?;
     surfaces.snapshots.locked().insert(opened.info.uri, file);
     for uri in stale {
         let _ = surfaces.hub.close(&uri).await;

@@ -5,7 +5,10 @@ fn tab_ids_parse_canonically_and_number_from_the_smallest_gap() {
     assert_eq!(tile_tab("gh"), "tile.gh");
     assert_eq!(parse_tile_tab("tile.gh"), Some(("gh", None)));
     assert_eq!(parse_tile_tab("tile.gh#3"), Some(("gh", Some(3))));
-    for bad in ["gh", "tile.", "tile.GH", "tile.gh#0", "tile.gh#01", "tile.gh#x", "tile.gh#", "tile.a.b"] {
+    for bad in [
+        "gh", "tile.", "tile.GH", "tile.gh#0", "tile.gh#01", "tile.gh#+1",
+        "tile.gh#1#2", "tile.gh#4294967296", "tile.gh#x", "tile.gh#", "tile.a.b",
+    ] {
         assert_eq!(parse_tile_tab(bad), None, "{bad}");
     }
     assert_eq!(next_tile_tab("gh", ["chat", "tile.gh#1", "tile.gh#3", "tile.other#2"]), "tile.gh#2");

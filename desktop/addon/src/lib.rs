@@ -14,12 +14,26 @@ mod session_actions;
 mod tool_actions;
 mod viewers;
 
-use omgui_napi::operation_error;
+use omgui_core_api::{Dom, Node, attr};
+use omgui_napi::Operation;
 use omgui_node_files as _;
 use omgui_settings::app::{ConfigStore, ProfileStore};
 use omgui_util_api::error::Errc;
 pub use network::peer_host;
 pub use viewers::surface_host;
+
+async fn with_application<T: Send + 'static>(
+    data_dir: String,
+    run: impl FnOnce(&omgui_app::Application) -> napi::Result<T> + Send + 'static,
+) -> napi::Result<T> {
+    let lease = runtime::Lease::acquire(data_dir).await?;
+    lease.load().await?;
+    omgui_napi::blocking(move || run(lease.application().expect("the workspace application is loaded"))).await
+}
+
+fn owned_root<'a>(dom: &'a Dom, session: &str, owner: &str) -> Option<&'a Node> {
+    dom.root().filter(|root| root.str_attr(attr::ID) == Some(session) && root.str_attr(attr::NODE) == Some(owner))
+}
 
 #[derive(Default)]
 struct ExtensionServices {
@@ -51,19 +65,19 @@ fn install_extensions(app: &omgui_app::Application) -> napi::Result<()> {
     use omgui_jam::extension::{Jam, manifest};
     app.start_orchestration();
     app.set_extension_services(std::sync::Arc::new(ExtensionServices::default()))
-        .map_err(|error| operation_error("Install extension services", error))?;
-    let transport = InProcess::new(Box::new(Jam::default())).map_err(|error| operation_error("Start Jam", error))?;
+        .operation("Install extension services")?;
+    let transport = InProcess::new(Box::new(Jam::default())).operation("Start Jam")?;
     app.install_extension(manifest(), Trust::Bundled, env!("CARGO_PKG_VERSION"), None, Box::new(transport))
-        .map_err(|error| operation_error("Install Jam", error))
+        .operation("Install Jam")
 }
 
 pub fn account_services() -> omgui_node_accounts::Factory {
     omgui_node_accounts::Factory {
         parts: omgui_app::accounts::parts,
-        executables: |data| ConfigStore::in_dir(data).load().map(|config| config.harness.executables)
-            .map_err(|error| operation_error("Load account settings", error)),
+        executables: |data| ConfigStore::in_dir(data).into_config().map(|config| config.harness.executables)
+            .operation("Load account settings"),
         usage: |data| {
-            let config = ConfigStore::in_dir(data).load()
+            let config = ConfigStore::in_dir(data).into_config()
                 .map_err(|_| napi::Error::from_reason("Could not read the workspace configuration."))?;
             let show = match ProfileStore::new(data.join("profiles")).load(&config.profile) {
                 Ok(profile) => profile.show_usage_summary,
@@ -95,7 +109,7 @@ pub fn test_peer_id() -> omgui_p2p::NodeId {
 }
 
 #[cfg(feature = "testing")]
-pub fn local_test_sessions(dir: &str) -> omgui_node_sessions::SessionHandle {
+pub fn local_test_sessions(dir: &str) -> std::sync::Arc<omgui_app::Application> {
     let key = test_peer_id();
     std::sync::Arc::new(omgui_app::Application::open_local(dir.into(), key.into(), key.to_string()).unwrap())
 }

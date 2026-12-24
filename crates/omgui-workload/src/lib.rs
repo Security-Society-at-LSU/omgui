@@ -16,7 +16,8 @@ pub enum Protection {
     Unavailable(String),
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Limits {
     pub tasks: u64,
     pub memory_high: u64,
