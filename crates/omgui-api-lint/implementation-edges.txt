@@ -110,7 +110,6 @@ omgui-harness-claude -> omgui-workload
 omgui-harness-codex -> omgui-backend
 omgui-harness-codex -> omgui-codec
 omgui-harness-codex -> omgui-exec
-omgui-harness-codex -> omgui-fs
 omgui-harness-codex -> omgui-harness-runtime
 omgui-harness-codex -> omgui-journal
 omgui-harness-codex -> omgui-rpc

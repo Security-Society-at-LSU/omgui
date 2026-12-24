@@ -109,6 +109,12 @@ pub async fn prepare(config: &mut SessionConfig, default: &Path, harness: &str, 
 }
 
 
+pub fn unlinked(path: &Path, code: Errc, message: &'static str) -> Result<Option<fs::Metadata>> {
+    let meta = omgui_fs::optional(fs::symlink_metadata(path))?;
+    code.reject_if(meta.as_ref().is_some_and(omgui_fs::is_link), message)?;
+    Ok(meta)
+}
+
 pub fn reject_existing(path: impl AsRef<Path>, code: Errc, message: &str) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => fail(code, message),

@@ -11,7 +11,6 @@ omgui-backend.workspace = true
 omgui-codec.workspace = true
 omgui-journal.workspace = true
 omgui-exec = { workspace = true, features = ["paths"] }
-omgui-fs.workspace = true
 omgui-rpc.workspace = true
 omgui-tools-api.workspace = true
 omgui-base-api.workspace = true

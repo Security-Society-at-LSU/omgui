@@ -1,3 +1,4 @@
+use omgui_backend::target::unlinked;
 use omgui_util_api::error::{Errc, Result, fail};
 use std::path::Path;
 use tokio::process::Command;
@@ -33,12 +34,9 @@ pub(super) fn reject_project_rules(cwd: &Path, native_home: Option<&Path>) -> Re
     for ancestor in cwd.ancestors() {
         let codex = ancestor.join(".codex");
         if native_home.is_some_and(|home| same_path(&codex, home)) { continue; }
-        let Some(meta) = omgui_fs::optional(codex.symlink_metadata())? else { continue };
-        Errc::Rejected.reject_if(omgui_fs::is_link(&meta), UNSAFE)?;
-        if !meta.is_dir() { continue; }
+        if !unlinked(&codex, Errc::Rejected, UNSAFE)?.is_some_and(|meta| meta.is_dir()) { continue; }
         let rules = codex.join("rules");
-        let Some(meta) = omgui_fs::optional(rules.symlink_metadata())? else { continue };
-        Errc::Rejected.reject_if(omgui_fs::is_link(&meta), UNSAFE)?;
+        unlinked(&rules, Errc::Rejected, UNSAFE)?;
         reject_rules(&rules, FOUND, UNSAFE)?;
     }
     Ok(())
