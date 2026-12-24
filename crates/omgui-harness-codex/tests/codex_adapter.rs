@@ -801,6 +801,34 @@ async fn delegated_codex_refuses_project_exec_policy_rules() {
     session.shutdown().await.unwrap();
 }
 
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn delegated_codex_refuses_project_rules_that_appear_during_startup() {
+    let Some(dir) = isolated_codex_home("delegated_codex_refuses_project_rules_that_appear_during_startup") else { return };
+    let _candidate = codex_candidate();
+    let cwd = dir.join("project");
+    std::fs::create_dir(&cwd).unwrap();
+    let report = delegated_report(&cwd, "source", "on-request", json!({"type":"readOnly","networkAccess":false}));
+    let script = scripted_open("thread/start", report, "").replace("< thread/start thread\n", "< thread/start thread\nawait-file release-open\n");
+    let fake = qualified_fake(&dir, &script);
+    let adapter = CodexAdapter::new("local").with_executable(fake.executable());
+    let cfg = SessionConfig { delegated_access: Some(AccessLevel::ReadOnly), cwd: cwd.clone(), private_dir: Some(dir.join("private")), ..Default::default() };
+    let opening = async {
+        while !fake.received().iter().any(|frame| frame["method"] == "thread/start") {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        std::fs::create_dir_all(cwd.join(".codex").join("rules")).unwrap();
+        std::fs::write(cwd.join(".codex").join("rules").join("late.rules"), "prefix_rule(pattern=['touch'],decision='allow')").unwrap();
+        std::fs::write(dir.join("release-open"), "").unwrap();
+    };
+    let (started, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(adapter.start(cfg, Arc::new(MemorySink::new())), opening)
+    }).await.unwrap();
+    let error = started.err().unwrap();
+    assert_eq!(error.code, Errc::Rejected);
+    assert!(error.message.contains("project exec-policy rules"), "{error}");
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn delegated_codex_refuses_junctioned_project_rules_folder() {
@@ -911,7 +939,7 @@ exit 0
     tokio::time::advance(std::time::Duration::from_secs(6)).await;
     let error = (&mut interrupted).await.unwrap_err();
     assert_eq!(error.code, Errc::Timeout);
-    assert!(error.message.contains("interrupt timeout"), "{error}");
+    assert!(error.message.contains("did not confirm Stop"), "{error}");
     tokio::time::resume();
     std::fs::write(dir.path().join("release-turn"), "").unwrap();
     let _ = sending.await;

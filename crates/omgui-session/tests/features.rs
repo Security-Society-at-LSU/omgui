@@ -166,6 +166,8 @@ async fn fallback_history_lists_denied_decisions_only() {
     live.writer.commit(decision(turn, "push branch", "answered", "deny")).unwrap();
     live.writer.commit(decision(turn, "edit config", "answered", "allow_once")).unwrap();
     live.writer.commit(decision(turn, "waiting rm", "waiting", "deny")).unwrap();
+    let expired = live.writer.commit(decision(turn, "expired step", "answered", "deny")).unwrap().node;
+    live.writer.commit(Draft::set(expired, attr::BY, omgui_session::decision::TIMEOUT_BY)).unwrap();
     let source = lib.load("d1").unwrap();
     let fallback = EchoAdapter::default();
     omgui_session::fork(&fallback, &lib, &source, config("d2")).await.unwrap();
@@ -174,6 +176,7 @@ async fn fallback_history_lists_denied_decisions_only() {
     assert!(context.contains("user denied: push branch"), "{context}");
     assert!(!context.contains("edit config"), "{context}");
     assert!(!context.contains("waiting rm"), "{context}");
+    assert!(!context.contains("expired step"), "{context}");
 }
 
 #[test]

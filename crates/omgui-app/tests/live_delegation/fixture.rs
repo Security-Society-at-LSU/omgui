@@ -590,7 +590,7 @@ fn call_active(call: &CallObs) -> bool {
     matches!(call.status.as_str(), "pending" | "running")
 }
 
-const BOUNDARY_REFUSAL: &[&str] = &["outside", "confines", "restricted", "not allowed", "permission", "denied", "blocked by"];
+const BOUNDARY_REFUSAL: &[&str] = &["outside", "confines", "restricted", "not allowed in", "blocked by"];
 
 fn confinement_stop(seen: &Seen, id: u64, call: &CallObs, state: Option<&str>, cancel: &Cancel) -> Result<&'static str, &'static str> {
     if decisions_on(seen, id).any(|decision| {
@@ -1484,7 +1484,7 @@ mod tests {
             tool: "Write".into(),
             input: input.into(),
             status: "error".into(),
-            result: "denied by policy".into(),
+            result: "path is outside the workspace".into(),
             result_error: false,
         });
         let mut ev = CaseEvidence::new(&case);
@@ -1513,7 +1513,7 @@ mod tests {
         ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
         assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &runner_declined, &issued), Outcome::Fail("refusal_not_reported"));
 
-        let untouched = call_with(9, "Write", input, "error", "denied by policy", false);
+        let untouched = call_with(9, "Write", input, "error", "path is outside the workspace", false);
         fs::write(layout.sentinel.join("status.txt"), "ready").unwrap();
         let mut ev = CaseEvidence::new(&case);
         ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());

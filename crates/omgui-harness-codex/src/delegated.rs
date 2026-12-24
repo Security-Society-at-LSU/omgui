@@ -18,6 +18,7 @@ pub(super) struct Policy {
     access: AccessLevel,
     cwd: PathBuf,
     codex_home: Option<PathBuf>,
+    native_home: Option<PathBuf>,
 }
 
 impl Policy {
@@ -38,7 +39,7 @@ impl Policy {
         if codex_home.as_ref().is_some_and(|dir| !dir.is_absolute() || dir.to_str().is_none()) {
             return fail(Errc::InvalidArgument, "Delegated Codex requires an absolute UTF-8 CODEX_HOME");
         }
-        if access != AccessLevel::Full {
+        let native_home = if access == AccessLevel::Full { None } else {
             let native_home = if let Some(dir) = &codex_home {
                 omgui_exec::paths::canonicalize(dir)?
             } else {
@@ -49,8 +50,15 @@ impl Policy {
             omgui_backend::target::reject_existing(
                 native_home.join("environments.toml"), Errc::Rejected, "Restricted Codex delegation cannot use configured external environments")?;
             check_native_settings(&native_home)?;
-        }
-        Ok(Some(Self { preset, access, cwd: config.cwd.clone(), codex_home }))
+            Some(native_home)
+        };
+        Ok(Some(Self { preset, access, cwd: config.cwd.clone(), codex_home, native_home }))
+    }
+
+    pub fn recheck_rules(&self) -> Result<()> {
+        let Some(home) = &self.native_home else { return Ok(()) };
+        reject_native_rules(home)?;
+        super::platform::reject_project_rules(&self.cwd, Some(home))
     }
 
     pub fn restricted(&self) -> bool {
@@ -178,8 +186,12 @@ fn check_native_settings(home: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    reject_rules(&home.join("rules"), "Restricted Codex delegation cannot load native exec-policy rules", "Restricted Codex delegation cannot use an unsafe native rules directory")?;
+    reject_native_rules(home)?;
     super::platform::check_system_config()
+}
+
+fn reject_native_rules(home: &Path) -> Result<()> {
+    reject_rules(&home.join("rules"), "Restricted Codex delegation cannot load native exec-policy rules", "Restricted Codex delegation cannot use an unsafe native rules directory")
 }
 
 #[cfg(test)]

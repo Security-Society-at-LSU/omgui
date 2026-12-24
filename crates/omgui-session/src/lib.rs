@@ -55,17 +55,14 @@ fn translated_history(dom: &Dom) -> Result<String> {
     Ok(history)
 }
 
-fn push_denial(decision: &Node, out: &mut String) -> bool {
-    let answered = decision.str_attr(attr::STATUS) == Some(omgui_core_api::DecisionStatus::Answered.as_str());
-    let denied = decision.attr(attr::ANSWER).is_some_and(|value| value.str_items().any(|answer| answer == omgui_core_api::answer::DENY));
-    if !answered || !denied {
-        return false;
-    }
-    let title = decision.str_attr(attr::TITLE).map(str::trim).filter(|title| !title.is_empty()).unwrap_or("action");
+fn push_denial(node: &Node, out: &mut String) {
+    let answered = node.str_attr(attr::STATUS) == Some(omgui_core_api::DecisionStatus::Answered.as_str());
+    let denied = node.attr(attr::ANSWER).is_some_and(|value| value.str_items().any(|answer| answer == omgui_core_api::answer::DENY));
+    if !answered || !denied || node.str_attr(attr::BY) == Some(decision::TIMEOUT_BY) { return; }
+    let title = node.str_attr(attr::TITLE).map(str::trim).filter(|title| !title.is_empty()).unwrap_or("action");
     out.push_str("user denied: ");
     out.push_str(title);
     out.push('\n');
-    true
 }
 
 fn push_turn(dom: &Dom, turn: &Node, out: &mut String) {

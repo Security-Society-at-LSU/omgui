@@ -36,7 +36,7 @@ pub const HARNESS: &str = "codex";
 pub const EXECUTABLE: &str = "codex";
 pub use permission::APPROVAL_MODES;
 const FRAMES: JsonRpc2 = JsonRpc2 { header: false };
-const INTERRUPT_TURN_TIMEOUT: Duration = Duration::from_secs(5);
+const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn str_at<'a>(value: &'a Json, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str()
@@ -420,6 +420,10 @@ impl CodexSession {
                 rpc.kill();
                 return fail(Errc::Protocol, "Codex did not confirm the delegated approval and sandbox policy");
             }
+            if let Some(Err(error)) = shared.delegated.as_ref().map(delegated::Policy::recheck_rules) {
+                rpc.kill();
+                return Err(error);
+            }
             let Some(thread_id) = approval.thread_id.clone() else { return fail(Errc::Protocol, format!("{method} returned no thread id")) };
             let w = &DomWriter::new(&*shared.sink);
             let effective = str_at(&opened, "model");
@@ -546,10 +550,14 @@ impl HarnessSession for CodexSession {
 
     async fn interrupt(&self) -> Result<()> {
         let Some((turn, turn_id)) = self.shared.mapped(|m, _| Ok(m.request_interrupt()))? else { return Ok(()) };
-        match turn_id {
-            Some(turn_id) => self.send_interrupt(&turn_id).await,
-            None => self.wait_and_interrupt(turn).await,
-        }
+        let interrupt = async {
+            match turn_id {
+                Some(turn_id) => self.send_interrupt(&turn_id).await,
+                None => self.wait_and_interrupt(turn).await,
+            }
+        };
+        tokio::time::timeout(INTERRUPT_TIMEOUT, interrupt).await
+            .unwrap_or_else(|_| fail(Errc::Timeout, "Codex did not confirm Stop within 5 seconds, so the turn may still be running"))
     }
 
     async fn answer(&self, decision: NodeId, answer: Answer) -> Result<()> {
@@ -642,30 +650,21 @@ impl CodexSession {
     }
 
     async fn wait_and_interrupt(&self, turn: NodeId) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + INTERRUPT_TURN_TIMEOUT;
-        let wait = async {
-            let mut signal = self.shared.interrupt.subscribe();
-            let mut state = self.shared.state.subscribe();
-            loop {
-                if *state.borrow() == SessionState::Closed { return Ok(()); }
-                let next = signal.borrow_and_update().clone();
-                match next {
-                    InterruptSignal::None => return Ok(()),
-                    InterruptSignal::Ready { turn: ready, turn_id } if ready == turn => return self.send_interrupt(&turn_id).await,
-                    InterruptSignal::Ready { .. } => return Ok(()),
-                    InterruptSignal::Pending(ready) if ready != turn => return Ok(()),
-                    InterruptSignal::Pending(_) => {
-                        tokio::select! {
-                            changed = signal.changed() => if changed.is_err() { return Ok(()); },
-                            _ = state.wait_for(|s| *s == SessionState::Closed) => return Ok(()),
-                        }
+        let mut signal = self.shared.interrupt.subscribe();
+        let mut state = self.shared.state.subscribe();
+        loop {
+            if *state.borrow() == SessionState::Closed { return Ok(()); }
+            let next = signal.borrow_and_update().clone();
+            match next {
+                InterruptSignal::Ready { turn: ready, turn_id } if ready == turn => return self.send_interrupt(&turn_id).await,
+                InterruptSignal::Pending(ready) if ready == turn => {
+                    tokio::select! {
+                        changed = signal.changed() => if changed.is_err() { return Ok(()); },
+                        _ = state.wait_for(|s| *s == SessionState::Closed) => return Ok(()),
                     }
                 }
+                _ => return Ok(()),
             }
-        };
-        match tokio::time::timeout_at(deadline, wait).await {
-            Ok(result) => result,
-            Err(_) => fail(Errc::Timeout, "Codex did not acknowledge the turn before the interrupt timeout; Stop could not be sent"),
         }
     }
 }
