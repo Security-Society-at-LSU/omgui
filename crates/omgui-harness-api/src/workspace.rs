@@ -1,10 +1,8 @@
-use crate::BtwRecord;
+use crate::{BoxFuture, BtwRecord};
 use omgui_core_api::NodeId;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
-type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
 pub type CloseHook = Arc<dyn Fn() -> BoxFuture<()> + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,7 +22,6 @@ pub enum QueuedDelivery { Sent, Withdrawn }
 pub enum PromptMode { Steer { turn: Option<NodeId> }, Queue }
 
 #[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct BtwSnapshot {
     pub available: bool,
     pub bound: bool,
@@ -34,7 +31,6 @@ pub struct BtwSnapshot {
 }
 
 #[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct RewindResult {
     pub status: String,
     pub draft: Option<String>,
@@ -56,7 +52,7 @@ pub enum Selection {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct LaunchChoices {
     pub model: Option<String>,
     pub role: Option<String>,

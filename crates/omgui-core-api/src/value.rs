@@ -1,29 +1,14 @@
-use crate::NodeId;
-use crate::patch::Attrs;
+use crate::{NodeId, patch::Attrs};
 use serde::{Deserialize, Serialize};
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
-pub enum ValueType {
-    Bool,
-    Int,
-    Float,
-    Str,
-    Bytes,
-    List,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum Value {
-    Bool(bool),
-    Int(i64),
-    Float(f64),
-    Str(String),
-    Bytes(Vec<u8>),
-    List(Vec<Value>),
-}
 
 macro_rules! variants {
     ($($variant:ident($ty:ty) => $as:ident -> $out:ty, |$v:ident| $get:expr;)*) => {
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        pub enum Value { $($variant($ty)),* }
+
+        #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+        pub enum ValueType { $($variant),* }
+
         impl Value {
             pub fn value_type(&self) -> ValueType {
                 match self { $(Value::$variant(_) => ValueType::$variant),* }
@@ -32,9 +17,7 @@ macro_rules! variants {
                 match self { Value::$variant($v) => Some($get), _ => None }
             })*
         }
-        $(impl From<$ty> for Value {
-            fn from(v: $ty) -> Self { Value::$variant(v) }
-        })*
+        $(impl_from!($ty => Value, |v| Value::$variant(v));)*
     };
 }
 
@@ -53,29 +36,10 @@ impl Value {
     }
 }
 
-impl From<&str> for Value {
-    fn from(v: &str) -> Self {
-        Value::Str(v.to_owned())
-    }
-}
-
-impl From<Vec<String>> for Value {
-    fn from(v: Vec<String>) -> Self {
-        Value::List(v.into_iter().map(Value::Str).collect())
-    }
-}
-
-impl From<u64> for Value {
-    fn from(n: u64) -> Self {
-        Value::Int(i64::try_from(n).unwrap_or(i64::MAX))
-    }
-}
-
-impl From<NodeId> for Value {
-    fn from(id: NodeId) -> Self {
-        Value::from(id.0)
-    }
-}
+impl_from!(&str => Value, |s| Value::Str(s.to_owned()));
+impl_from!(Vec<String> => Value, |items| Value::List(items.into_iter().map(Value::Str).collect()));
+impl_from!(u64 => Value, |n| Value::Int(i64::try_from(n).unwrap_or(i64::MAX)));
+impl_from!(NodeId => Value, |id| Value::from(id.0));
 
 pub trait IntoAttrs {
     fn into_attrs(self) -> Attrs;

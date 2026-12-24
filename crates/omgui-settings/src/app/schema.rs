@@ -28,7 +28,7 @@ macro_rules! serde_default {
         }
     )*};
 }
-serde_default!(SurfaceSettings, HarnessSettings, NetworkSettings, Discovery, UpdaterSettings);
+serde_default!(Config, SurfaceSettings, HarnessSettings, NetworkSettings, Discovery, UpdaterSettings);
 
 pub(super) fn yes() -> bool { true }
 fn omp() -> String { "omp".to_owned() }
@@ -38,77 +38,11 @@ fn six_hours() -> u64 { 6 * 60 * 60 }
 fn chat_text_size() -> u16 { CHAT_TEXT_SIZE_DEFAULT }
 fn is_default_chat_text_size(size: &u16) -> bool { *size == CHAT_TEXT_SIZE_DEFAULT }
 
-pub fn default_sandbox() -> SandboxSettings {
-    SandboxSettings {
-        docker_image: "debian:stable-slim".to_owned(),
-        docker_network: false,
-        firecracker_kernel: None,
-        firecracker_rootfs: None,
-        vm_disk: None,
-        vm_kernel: None,
-        ssh_hosts: Vec::new(),
-    }
-}
-
+pub fn default_sandbox() -> SandboxSettings { Table::new().try_into().expect("serde defaults deserialize") }
 fn is_default_sandbox(value: &SandboxSettings) -> bool { *value == default_sandbox() }
 
-#[derive(Deserialize)]
-#[serde(remote = "SandboxSettings", default = "default_sandbox")]
-struct SandboxConfig {
-    docker_image: String,
-    docker_network: bool,
-    firecracker_kernel: Option<PathBuf>,
-    firecracker_rootfs: Option<PathBuf>,
-    vm_disk: Option<PathBuf>,
-    vm_kernel: Option<PathBuf>,
-    ssh_hosts: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "TailscaleSettings")]
-struct TailscaleConfig {
-    #[serde(default)] mode: TailscaleMode,
-    #[serde(default)] hostname: String,
-    #[serde(default = "yes")] ssh_routing: bool,
-}
-
 fn tailscale<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<TailscaleSettings>, D::Error> {
-    TailscaleConfig::deserialize(d).map(Some)
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "RemoteHost")]
-struct HostConfig {
-    host: String,
-    user: Option<String>,
-    port: Option<u16>,
-    proxy_jump: Option<String>,
-    #[serde(default)] allowed_paths: Vec<String>,
-    #[serde(default = "yes")] read_only: bool,
-    #[serde(default)] commands: bool,
-    #[serde(default)] auto_approve: bool,
-}
-
-fn remote_hosts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, RemoteHost>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(transparent)]
-    struct Host(#[serde(deserialize_with = "HostConfig::deserialize")] RemoteHost);
-
-    struct Hosts;
-    impl<'de> serde::de::Visitor<'de> for Hosts {
-        type Value = BTreeMap<String, RemoteHost>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("a map") }
-
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut hosts = BTreeMap::new();
-            while let Some((alias, Host(host))) = map.next_entry()? {
-                hosts.insert(alias, host);
-            }
-            Ok(hosts)
-        }
-    }
-    d.deserialize_map(Hosts)
+    TailscaleSettings::deserialize(d).map(Some)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,11 +157,11 @@ pub struct Config {
     pub surfaces: SurfaceSettings,
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, McpServer>,
-    #[serde(default, deserialize_with = "remote_hosts")]
+    #[serde(default)]
     pub remote_hosts: BTreeMap<String, RemoteHost>,
     #[serde(default)]
     pub projects: BTreeMap<String, ProjectTools>,
-    #[serde(default = "default_sandbox", deserialize_with = "SandboxConfig::deserialize", skip_serializing_if = "is_default_sandbox")]
+    #[serde(default = "default_sandbox", skip_serializing_if = "is_default_sandbox")]
     pub sandbox: SandboxSettings,
     #[serde(default, skip_serializing_if = "InteropSettings::is_default")]
     pub interop: InteropSettings,
@@ -235,10 +169,6 @@ pub struct Config {
     pub extensions: BTreeMap<String, ExtensionConfig>,
     #[serde(skip)]
     pub(crate) unknown: Vec<UnknownKey>,
-}
-
-impl Default for Config {
-    fn default() -> Self { Table::new().try_into().expect("serde defaults deserialize") }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

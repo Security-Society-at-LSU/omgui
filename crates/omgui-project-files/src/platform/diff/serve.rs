@@ -4,7 +4,7 @@ use std::path::Path;
 
 use rustix::net::sockopt::set_socket_nosigpipe;
 
-use super::super::{Root, sandbox};
+use super::super::Root;
 use super::wire::{Channel, DiffKind, MAX_REPLY, MAX_REQUEST, Reply, Request, Row, protocol};
 
 pub fn serve() -> io::Result<()> {
@@ -18,7 +18,7 @@ pub fn serve() -> io::Result<()> {
         Ok(root) => root,
         Err(error) => return channel.send_frame(&Reply::RootRefused { message: error.to_string() }, MAX_REPLY),
     };
-    if let Err(error) = root.canonical_path().and_then(|path| sandbox::confine(&path)) {
+    if let Err(error) = root.confine() {
         channel.send_frame(&Reply::Failed { message: error.to_string() }, MAX_REPLY)?;
         return Err(error);
     }

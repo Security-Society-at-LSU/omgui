@@ -1,11 +1,9 @@
 use omgui_journal::editor_files::JournalPrompt;
 use omgui_harness_api::{Prompt, SessionState};
 use omgui_core_api::writer::DomWriter;
-use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as E, JobStatus, MessageStatus, Role, TurnStatus, attr};
-use omgui_core_api::NodeId;
+use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as E, MessageStatus, NodeId, Role, TurnStatus, attr};
 use omgui_util_api::error::Result;
-use std::collections::HashMap;
-use std::hash::Hash;
+use std::{collections::HashMap, hash::Hash};
 
 #[derive(Debug)]
 pub struct OpenTurn<K> {
@@ -14,26 +12,15 @@ pub struct OpenTurn<K> {
     pub waiting: Vec<NodeId>,
 }
 
-#[derive(Debug)]
-pub enum EndEvent<'a, K> {
-    Child { key: &'a K, node: NodeId },
-    Decision(NodeId),
-    Turn { node: NodeId, status: TurnStatus },
-}
-
 pub fn cancel_stale(dom: &Dom, w: &DomWriter) -> Result<()> {
-    for node in dom.root().into_iter().flat_map(|root| dom.descendants(root.id)) {
-        let status = node.str_attr(attr::STATUS).unwrap_or_default();
-        match node.kind {
-            E::Message if status == "streaming" => w.set(node.id, attr::STATUS, MessageStatus::Cancelled)?,
-            E::Turn if node.is_open_turn() => w.close(node.id, TurnStatus::Cancelled)?,
-            E::Call if matches!(status, "running" | "pending") => w.close(node.id, CallStatus::Cancelled)?,
-            E::Decision if status == "waiting" => w.close(node.id, DecisionStatus::Cancelled)?,
-            E::Job if status == "running" => w.close(node.id, JobStatus::Cancelled)?,
-            _ => {}
-        }
-    }
-    Ok(())
+    dom.iter().try_for_each(|node| match (node.kind, node.str_attr(attr::STATUS)) {
+        (E::Message, Some("streaming")) => w.set(node.id, attr::STATUS, MessageStatus::Cancelled),
+        (E::Turn, Some("running" | "waiting"))
+        | (E::Call, Some("running" | "pending"))
+        | (E::Decision, Some("waiting"))
+        | (E::Job, Some("running")) => w.close(node.id, "cancelled"),
+        _ => Ok(()),
+    })
 }
 
 #[derive(Debug)]
@@ -49,17 +36,13 @@ impl<K: Hash + Eq> TurnLedger<K> {
     }
 
     pub fn from_dom(dom: &Dom) -> Self {
-        let session = dom.root().map_or(omgui_core_api::DOCUMENT, |root| root.id);
-        let turn = dom.children_of_kind(session, E::Turn).last().filter(|t| t.is_open_turn()).map(|turn| OpenTurn {
-            node: turn.id,
-            open: HashMap::new(),
-            waiting: dom
-                .descendants(turn.id)
-                .filter(|n| n.is_waiting_decision())
-                .map(|n| n.id)
-                .collect(),
-        });
-        Self { session, turn, closed: false }
+        let Some(root) = dom.root() else { return Self::new(omgui_core_api::DOCUMENT) };
+        let latest = root.children.iter().rev().filter_map(|&id| dom.get(id)).find(|n| n.kind == E::Turn);
+        let mut ledger = Self::new(root.id);
+        if let Some(turn) = latest.filter(|n| n.is_open_turn()) {
+            ledger.adopt(turn.id).waiting = dom.descendants(turn.id).filter(|n| n.is_waiting_decision()).map(|n| n.id).collect();
+        }
+        ledger
     }
 
     pub fn state(&self) -> SessionState {
@@ -75,12 +58,8 @@ impl<K: Hash + Eq> TurnLedger<K> {
         self.turn.as_ref()
     }
 
-    pub fn begin(&mut self, w: &DomWriter, p: &Prompt) -> Result<NodeId> {
-        self.begin_with(w, Some(p))
-    }
-
-    pub fn begin_with(&mut self, w: &DomWriter, prompt: Option<&Prompt>) -> Result<NodeId> {
-        let node = w.insert(self.session, E::Turn, [(attr::STATUS, TurnStatus::Running.as_str())], "")?;
+    pub fn begin(&mut self, w: &DomWriter, prompt: Option<&Prompt>) -> Result<NodeId> {
+        let node = w.insert(self.session, E::Turn, [(attr::STATUS, TurnStatus::Running)], "")?;
         if let Some(p) = prompt {
             let by = [(attr::ROLE, Role::User.as_str()), (attr::STATUS, MessageStatus::Done.as_str()), (attr::BY, p.by.as_str())];
             w.commit(p.journal_message(node, by)?)?;
@@ -89,18 +68,16 @@ impl<K: Hash + Eq> TurnLedger<K> {
         Ok(node)
     }
 
-    pub fn adopt(&mut self, node: NodeId) {
-        self.turn = Some(OpenTurn { node, open: HashMap::new(), waiting: Vec::new() });
+    pub fn adopt(&mut self, node: NodeId) -> &mut OpenTurn<K> {
+        self.turn.insert(OpenTurn { node, open: HashMap::new(), waiting: Vec::new() })
     }
 
-    pub fn open(&mut self, key: K, node: NodeId) {
-        if let Some(turn) = &mut self.turn {
-            turn.open.insert(key, node);
-        }
+    pub fn open(&mut self, key: K, node: NodeId) -> Option<NodeId> {
+        self.turn.as_mut()?.open.insert(key, node)
     }
 
     pub fn get(&self, key: &K) -> Option<NodeId> {
-        self.turn.as_ref()?.open.get(key).copied()
+        self.turn()?.open.get(key).copied()
     }
 
     pub fn take(&mut self, key: &K) -> Option<NodeId> {
@@ -119,20 +96,18 @@ impl<K: Hash + Eq> TurnLedger<K> {
         }
     }
 
-    pub fn end_turn(&mut self, w: &DomWriter, status: TurnStatus, mut hook: impl FnMut(EndEvent<'_, K>)) -> Result<()> {
-        let Some(turn) = self.turn.take() else { return Ok(()) };
-        let failed = status == TurnStatus::Error;
-        for (key, node) in &turn.open {
-            w.set(*node, attr::STATUS, if failed { CallStatus::Error } else { CallStatus::Cancelled })?;
-            hook(EndEvent::Child { key, node: *node });
+    pub fn end_turn(&mut self, w: &DomWriter, status: TurnStatus, mut decision_closed: impl FnMut(NodeId)) -> Result<Option<OpenTurn<K>>> {
+        let Some(turn) = self.turn.take() else { return Ok(None) };
+        let child_status = if status == TurnStatus::Error { CallStatus::Error } else { CallStatus::Cancelled };
+        for &node in turn.open.values() {
+            w.set(node, attr::STATUS, child_status)?;
         }
-        for decision in turn.waiting {
+        for &decision in &turn.waiting {
             w.close(decision, DecisionStatus::Cancelled)?;
-            hook(EndEvent::Decision(decision));
+            decision_closed(decision);
         }
         w.close(turn.node, status)?;
-        hook(EndEvent::Turn { node: turn.node, status });
-        Ok(())
+        Ok(Some(turn))
     }
 
     pub fn close(&mut self) {

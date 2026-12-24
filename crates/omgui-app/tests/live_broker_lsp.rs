@@ -275,7 +275,7 @@ async fn exercise(d: &Path) {
     let store = Store::new(d.join("journals"), JournalOptions::default()).unwrap();
     let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(Local)));
     let app = Application::new(library, d.join("app"), "live-lsp".into());
-    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build())
+    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools())
         .with_delegation_access(&AccessLevel::ALL).holding();
     let target: Arc<dyn Adapter> = Arc::new(adapter.clone());
     app.register_adapter(target.clone(), &["yolo"]);

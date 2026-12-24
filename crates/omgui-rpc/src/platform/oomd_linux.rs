@@ -1,11 +1,8 @@
 use super::ExitCause;
 use omgui_workload::{Enrollment, tracked_child};
 use serde::Deserialize;
-use std::borrow::Cow;
-use std::process::Stdio;
-use std::time::Duration;
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use std::{borrow::Cow, process::Stdio, time::Duration};
+use tokio::{io::AsyncReadExt, process::Command};
 
 pub(super) fn now() -> Option<u64> {
     let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -57,10 +54,10 @@ impl Observation {
             && corroborated(&records, group, start, end) {
             return ExitCause::SystemdOomd;
         }
-        if self.kernel_kills.is_some_and(|(before, after)| after > before) {
-            return ExitCause::KernelOomInGroup;
+        match self.kernel_kills {
+            Some((before, after)) if after > before => ExitCause::KernelOomInGroup,
+            _ => ExitCause::UnknownKill,
         }
-        ExitCause::UnknownKill
     }
 }
 
@@ -83,18 +80,16 @@ async fn read_journal(mut command: Command) -> Option<Vec<u8>> {
         let count = journal.stdout.take()?.take(MAX_BYTES + 1).read_to_end(&mut bytes).await.ok()?;
         if count as u64 > MAX_BYTES || !journal.wait().await.ok()?.success() { return None; }
         Some(bytes)
-    }).await.ok().flatten()
+    }).await.ok()?
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 struct Record<'a> {
-    #[serde(rename = "_SYSTEMD_UNIT")]
-    unit: &'a str,
-    #[serde(rename = "_COMM")]
-    comm: &'a str,
-    #[serde(rename = "__MONOTONIC_TIMESTAMP")]
-    timestamp: &'a str,
-    #[serde(rename = "MESSAGE", borrow)]
+    _systemd_unit: &'a str,
+    _comm: &'a str,
+    __monotonic_timestamp: &'a str,
+    #[serde(borrow)]
     message: Cow<'a, str>,
 }
 
@@ -102,8 +97,8 @@ fn corroborated(records: &[u8], group: &str, launched: u64, exited: u64) -> bool
     let window = launched.max(exited.saturating_sub(2_000_000))..=exited.saturating_add(500_000);
     records.split(|&byte| byte == b'\n').any(|line| {
         let Ok(row) = serde_json::from_slice::<Record<'_>>(line) else { return false };
-        row.unit == "systemd-oomd.service" && row.comm == "systemd-oomd"
-            && row.timestamp.parse::<u64>().is_ok_and(|time| window.contains(&time))
+        row._systemd_unit == "systemd-oomd.service" && row._comm == "systemd-oomd"
+            && row.__monotonic_timestamp.parse::<u64>().is_ok_and(|time| window.contains(&time))
             && row.message.strip_prefix("Killed ").and_then(|rest| rest.strip_prefix(group))
                 .is_some_and(|reason| reason.starts_with(" due to memory pressure for /") || reason.starts_with(" due to memory used ("))
     })

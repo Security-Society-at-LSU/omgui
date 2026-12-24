@@ -405,7 +405,7 @@ impl Mapper {
 
     fn open_turn(&mut self, w: &DomWriter, local_output: bool) -> Result<NodeId> {
         self.finish(w, TurnStatus::Done)?;
-        let turn = self.ledger.begin_with(w, None)?;
+        let turn = self.ledger.begin(w, None)?;
         if let Some(QueuedPrompt { id, prompt, .. }) = self.pop_queued_prompt() {
             self.journal_prompt(w, turn, &prompt, None)?;
             self.open.echo = true;

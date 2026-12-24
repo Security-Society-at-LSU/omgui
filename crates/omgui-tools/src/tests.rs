@@ -1,4 +1,5 @@
 use super::*;
+use omgui_util_api::error::Error;
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct Args {

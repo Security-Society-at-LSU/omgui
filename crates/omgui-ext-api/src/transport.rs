@@ -1,6 +1,6 @@
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
 use serde_json::Value;
-use crate::{ExtensionCall, HostCall, JsonRpc, PROTOCOL, Request, Response, RpcResult};
+use crate::{ExtensionCall, HostCall, PROTOCOL, Request, Response, RpcResult};
 
 pub trait Host {
     fn call(&mut self, call: HostCall) -> RpcResult;
@@ -14,52 +14,45 @@ pub trait Transport: Send {
     fn request(&mut self, frame: Value, host: &mut dyn Host) -> RpcResult;
 }
 
-pub struct InProcess {
-    send: Sender<Value>,
-    receive: Receiver<Value>,
+struct Callbacks(Sender<(HostCall, Sender<RpcResult>)>);
+
+impl Host for Callbacks {
+    fn call(&mut self, call: HostCall) -> RpcResult {
+        let (reply, result) = mpsc::channel();
+        self.0.send((call, reply)).map_err(|e| e.to_string())?;
+        result.recv().map_err(|e| e.to_string())?
+    }
 }
+
+pub struct InProcess(Sender<(Value, Callbacks, Sender<Response>)>);
 
 impl InProcess {
     pub fn new(mut extension: Box<dyn ExtensionHandle>) -> std::io::Result<Self> {
         let (send, requests) = mpsc::channel();
-        let (responses, receive) = mpsc::channel();
+        let transport = Self(send);
         std::thread::Builder::new().name("extension".into()).spawn(move || {
-            let mut peer = Self { send: responses, receive: requests };
-            while let Ok(frame) = peer.receive.recv() {
-                let Ok(request) = serde_json::from_value::<Request<ExtensionCall>>(frame) else { break };
-                let result = match request.call {
+            for (frame, mut host, reply) in requests {
+                let Ok(Request { id, call, .. }) = serde_json::from_value(frame) else { break };
+                let result = match call {
                     ExtensionCall::Initialize { protocol, .. } if protocol != PROTOCOL => Err("unsupported Host RPC protocol".into()),
-                    call => extension.dispatch(call, &mut peer),
+                    call => extension.dispatch(call, &mut host),
                 };
-                if peer.reply(request.id, result).is_err() { break; }
+                if reply.send(Response::new(id, result)).is_err() { break; }
             }
         })?;
-        Ok(Self { send, receive })
-    }
-
-    fn reply(&self, id: u64, result: RpcResult) -> Result<(), String> {
-        let response = serde_json::to_value(Response::new(id, result)).map_err(|e| e.to_string())?;
-        self.send.send(response).map_err(|e| e.to_string())
-    }
-}
-
-impl Host for InProcess {
-    fn call(&mut self, call: HostCall) -> RpcResult {
-        let frame = serde_json::to_value(Request { jsonrpc: JsonRpc::V2, id: 1, call }).map_err(|e| e.to_string())?;
-        self.send.send(frame).map_err(|e| e.to_string())?;
-        let frame = self.receive.recv().map_err(|e| e.to_string())?;
-        serde_json::from_value::<Response>(frame).map_err(|e| e.to_string())?.result(1)
+        Ok(transport)
     }
 }
 
 impl Transport for InProcess {
     fn request(&mut self, frame: Value, host: &mut dyn Host) -> RpcResult {
-        self.send.send(frame).map_err(|e| e.to_string())?;
-        loop {
-            let frame = self.receive.recv().map_err(|e| e.to_string())?;
-            if frame.get("method").is_none() { return Ok(frame); }
-            let request: Request<HostCall> = serde_json::from_value(frame).map_err(|e| e.to_string())?;
-            self.reply(request.id, host.call(request.call))?;
+        let (callbacks, calls) = mpsc::channel();
+        let (reply, result) = mpsc::channel();
+        self.0.send((frame, Callbacks(callbacks), reply)).map_err(|e| e.to_string())?;
+        for (call, respond) in calls {
+            respond.send(host.call(call)).map_err(|e| e.to_string())?;
         }
+        let result = result.recv().map_err(|e| e.to_string())?;
+        serde_json::to_value(result).map_err(|e| e.to_string())
     }
 }

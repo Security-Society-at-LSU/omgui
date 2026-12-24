@@ -1,4 +1,4 @@
-use crate::driver::{ClaudeControl, HOST_SERVER, PRIVATE_REQUEST};
+use crate::driver::{HOST_SERVER, PRIVATE_REQUEST};
 use crate::mapper::control_response;
 use omgui_rpc::rpc::Writer;
 use base64::Engine;
@@ -69,12 +69,12 @@ pub(super) fn tool_output(value: &Value) -> Value {
     result
 }
 
-async fn request(writer: &Writer<ClaudeControl>, subtype: &str, request: Value, message: &str) -> Result<Value> {
+async fn request(writer: &Writer, subtype: &str, request: Value, message: &str) -> Result<Value> {
     let id = Value::from(format!("{PRIVATE_REQUEST}app_{}", uuid::Uuid::new_v4()));
     writer.request_as(id, subtype, request).await.map_err(|err| omgui_util_api::error::err(Error::from(err).code, message))
 }
 
-async fn servers(writer: &Writer<ClaudeControl>) -> Result<Vec<Value>> {
+async fn servers(writer: &Writer) -> Result<Vec<Value>> {
     let mut status = request(writer, "mcp_status", json!({"liveReply": true}), "Claude could not list the app's MCP tools").await?;
     if let Value::Array(servers) = status["mcpServers"].take() {
         Ok(servers)
@@ -154,7 +154,7 @@ fn html(contents: &Value, uri: &str) -> Option<String> {
     (!text.is_empty() && text.len() <= MAX_HTML).then_some(text)
 }
 
-pub(super) async fn capture(writer: &Writer<ClaudeControl>, candidate: Candidate) -> Option<McpApp> {
+pub(super) async fn capture(writer: &Writer, candidate: Candidate) -> Option<McpApp> {
     tokio::time::timeout(CAPTURE_TIMEOUT, async {
         let servers = servers(writer).await.ok()?;
         let (server, tool) = find_tool(&servers, &candidate.tool)?;
@@ -186,7 +186,7 @@ fn no_deny_rule(state: &Value) -> bool {
 }
 
 pub(super) async fn call<F: Future<Output = Result<Value>>>(
-    writer: &Writer<ClaudeControl>, app: &McpApp, tool: &str, arguments: Value,
+    writer: &Writer, app: &McpApp, tool: &str, arguments: Value,
     disabled: &[String], permissions: Option<(&Permissions, u64)>, dispatch: impl FnOnce(Value) -> Result<F>,
 ) -> Result<Value> {
     if !arguments.is_object() || serde_json::to_vec(&arguments).is_ok_and(|bytes| bytes.len() > MAX_DATA) {
@@ -245,11 +245,11 @@ struct CheckedCall {
 
 struct Active<'a> {
     state: &'a Permissions,
-    writer: &'a Writer<ClaudeControl>,
+    writer: &'a Writer,
 }
 
 impl Permissions {
-    fn begin<'a>(&'a self, view: u64, app: &McpApp, tool: String, writer: &'a Writer<ClaudeControl>) -> Result<Active<'a>> {
+    fn begin<'a>(&'a self, view: u64, app: &McpApp, tool: String, writer: &'a Writer) -> Result<Active<'a>> {
         let mut active = self.active.locked();
         if active.is_some() {
             return fail(Errc::Busy, "An MCP app tool is already running");
@@ -260,7 +260,7 @@ impl Permissions {
 
     pub fn watch(&self) -> watch::Receiver<Option<Arc<McpAppPermission>>> { self.pending.subscribe() }
 
-    pub fn ask(&self, writer: &Writer<ClaudeControl>, id: &str, request: &Value) -> Result<()> {
+    pub fn ask(&self, writer: &Writer, id: &str, request: &Value) -> Result<()> {
         let mut active = self.active.locked();
         let arguments = &request["input"];
         if let Some(call) = active.as_mut().filter(|call| {
@@ -287,7 +287,7 @@ impl Permissions {
         }
     }
 
-    pub fn answer(&self, writer: &Writer<ClaudeControl>, view: u64, result: NodeId, id: &str, allow: bool) -> Result<()> {
+    pub fn answer(&self, writer: &Writer, view: u64, result: NodeId, id: &str, allow: bool) -> Result<()> {
         let mut active = self.active.locked();
         let call = active.as_mut().filter(|call| call.result == result && call.view == view)
             .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "The MCP app permission request ended"))?;
@@ -310,7 +310,7 @@ impl Drop for Active<'_> {
     }
 }
 
-fn reply(writer: &Writer<ClaudeControl>, id: &str, allowed: Option<&Value>) -> Result<()> {
+fn reply(writer: &Writer, id: &str, allowed: Option<&Value>) -> Result<()> {
     let response = match allowed {
         Some(input) => json!({"behavior": "allow", "updatedInput": input}),
         None => json!({"behavior": "deny", "message": "MCP app tool permission was declined"}),

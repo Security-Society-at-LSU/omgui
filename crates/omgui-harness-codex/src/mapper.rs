@@ -1,6 +1,6 @@
 use super::{HARNESS, canonical, str_at};
 use omgui_rpc::rpc::id_key;
-use omgui_codec::ledger::{EndEvent, TurnLedger};
+use omgui_codec::ledger::TurnLedger;
 use omgui_harness_runtime::insert_root;
 use omgui_journal::usage::{USAGE_MODE, UsageMode};
 use omgui_harness_api::{Answer, Prompt, SessionState};
@@ -226,7 +226,7 @@ impl Mapper {
         if self.ledger.turn().is_some() {
             return fail(Errc::Busy, "a turn is already running");
         }
-        let node = self.ledger.begin(w, prompt)?;
+        let node = self.ledger.begin(w, Some(prompt))?;
         self.opened(node, None, true, w)
     }
 
@@ -297,7 +297,7 @@ impl Mapper {
         };
         if open {
             self.end_turn(TurnStatus::Done, w)?;
-            let node = self.ledger.begin_with(w, None)?;
+            let node = self.ledger.begin(w, None)?;
             self.opened(node, turn_id, false, w)?;
         } else if let Some(id) = turn_id {
             self.turn_accepted(id, w)?;
@@ -627,21 +627,16 @@ impl Mapper {
                 .chain([(USAGE_MODE, UsageMode::Cumulative.as_str().into())]);
             w.insert(turn, E::Usage, tokens, "")?;
         }
-        let (mut children, mut decisions) = (Vec::new(), Vec::new());
-        self.ledger.end_turn(w, status, |event| match event {
-            EndEvent::Child { key, node } => children.push((key.clone(), node)),
-            EndEvent::Decision(decision) => decisions.push(decision),
-            EndEvent::Turn { .. } => {}
-        })?;
+        let Some(closed) = self.ledger.end_turn(w, status, |_| {})? else { return Ok(()) };
         let now = now_ms();
-        for (key, node) in children {
+        for (key, node) in closed.open {
             match self.items.get(&key).map(|i| i.kind) {
                 Some(Kind::Call) => w.set(node, attr::ENDED, now)?,
                 _ if status == TurnStatus::Done => w.set(node, attr::STATUS, MessageStatus::Done)?,
                 _ => {}
             }
         }
-        decisions.into_iter().for_each(|d| self.forget(d));
+        closed.waiting.into_iter().for_each(|d| self.forget(d));
         (self.turn_id, self.prompted) = (None, false);
         self.items.clear();
         Ok(())

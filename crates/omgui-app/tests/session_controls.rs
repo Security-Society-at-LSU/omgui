@@ -18,7 +18,7 @@ fn application(directory: &std::path::Path) -> (Application, ScriptedAdapter) {
     let app = Application::open_local(directory.to_owned(), NodeKey([5; 32]), "local".into()).unwrap();
     let harness = ScriptedAdapter::new("fixture")
         .with_delegation_access(&AccessLevel::ALL)
-        .capabilities(Capabilities::builder().model_switch(ModelSwitch::PerTurn).build())
+        .capabilities(Capabilities { model_switch: ModelSwitch::PerTurn, ..Default::default() })
         .models(&[("example/small", &[]), ("example/large", &[])]);
     app.register_adapter(Arc::new(harness.clone()), MODES);
     (app, harness)
@@ -144,7 +144,7 @@ async fn live_effort_is_validated_against_the_selected_model_and_projects_altern
     let directory = tempfile::tempdir().unwrap();
     let app = Application::open_local(directory.path().to_owned(), NodeKey([6; 32]), "local".into()).unwrap();
     let harness = ScriptedAdapter::new("fixture")
-        .capabilities(Capabilities::builder().model_switch(ModelSwitch::PerTurn).effort().build())
+        .capabilities(Capabilities { effort: true, model_switch: ModelSwitch::PerTurn, ..Default::default() })
         .models(&[("example/reasoner", &["low", "medium", "high"]), ("example/plain", &[])]).effort();
     app.register_adapter(Arc::new(harness.clone()), MODES);
     app.start("fixture", SessionConfig { session_id: "s".into(), cwd: directory.path().to_owned(),
@@ -196,7 +196,7 @@ async fn an_omp_role_uses_native_candidates_and_the_next_prompt_announces_the_ne
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     let app = Application::open_local(data.path().to_owned(), NodeKey([7; 32]), "local".into()).unwrap();
     let harness = ScriptedAdapter::new("omp")
-        .capabilities(Capabilities::builder().model_switch(ModelSwitch::PerCall).build())
+        .capabilities(Capabilities { model_switch: ModelSwitch::PerCall, ..Default::default() })
         .models(&[("example/small", &[]), ("example/large", &["low"])]).effort();
     app.register_adapter(Arc::new(harness.clone()), MODES);
     app.config().edit(|config| { config.harness.executables.insert("omp".into(), executable); }).unwrap();

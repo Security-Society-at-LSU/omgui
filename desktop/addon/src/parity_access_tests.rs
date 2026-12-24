@@ -36,7 +36,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let harness = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build())
+        let harness = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools())
             .with_delegation_access(&AccessLevel::ALL).with_question();
         let app = Self::open(dir.path(), &harness);
         Self { app, harness, dir }
@@ -388,7 +388,7 @@ async fn agent_node_cwd_starts_in_an_existing_checkout_of_the_lead_repository() 
 #[tokio::test]
 async fn non_omp_lead_does_not_supply_native_read_provenance() {
     let test = Fixture::new();
-    let claude = ScriptedAdapter::new("claude").capabilities(Capabilities::builder().host_tools().build());
+    let claude = ScriptedAdapter::new("claude").capabilities(Capabilities::host_tools());
     test.app.register_adapter(Arc::new(claude), &[]);
     test.start_lead("claude", test.dir.path(), None, "ask").await;
     test.apply(&FULL.replace("access = 'full'", "access = 'read-only'"));

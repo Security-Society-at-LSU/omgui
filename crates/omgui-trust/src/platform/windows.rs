@@ -1,14 +1,9 @@
-use std::fs::File;
-use std::io;
-use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
-use std::ptr::{null, null_mut};
+use std::{fs::File, io, mem::size_of, os::windows::ffi::OsStrExt};
+use std::{os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}, path::Path, ptr::{null, null_mut}};
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SET_ACCESS, SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    EXPLICIT_ACCESS_W, SET_ACCESS, SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
     ACL, GetTokenInformation, InitializeSecurityDescriptor, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
@@ -29,31 +24,25 @@ impl Drop for Acl {
 }
 
 pub(super) fn create(path: &Path) -> io::Result<File> {
+    let check = |ok: bool| ok.then_some(()).ok_or_else(io::Error::last_os_error);
     let mut token = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    check(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } != 0)?;
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
     let mut needed = 0;
     unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut needed) };
-    if needed == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    check(needed != 0)?;
     let mut buffer = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
-    if unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, buffer.as_mut_ptr().cast(), needed, &mut needed) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    check(unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, buffer.as_mut_ptr().cast(), needed, &mut needed) } != 0)?;
     let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     let access = EXPLICIT_ACCESS_W {
         grfAccessPermissions: FILE_ALL_ACCESS,
         grfAccessMode: SET_ACCESS,
         grfInheritance: 0,
         Trustee: TRUSTEE_W {
-            pMultipleTrustee: null_mut(),
-            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
             TrusteeForm: TRUSTEE_IS_SID,
             TrusteeType: TRUSTEE_IS_USER,
             ptstrName: sid.cast(),
+            ..Default::default()
         },
     };
     let mut acl = null_mut();
@@ -64,22 +53,16 @@ pub(super) fn create(path: &Path) -> io::Result<File> {
     let acl = Acl(acl);
     let mut descriptor = SECURITY_DESCRIPTOR::default();
     let desc = (&raw mut descriptor).cast();
-    if unsafe {
-        InitializeSecurityDescriptor(desc, SECURITY_DESCRIPTOR_REVISION) == 0
-            || SetSecurityDescriptorDacl(desc, 1, acl.0, 0) == 0
-            || SetSecurityDescriptorControl(desc, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0
-    } {
-        return Err(io::Error::last_os_error());
-    }
+    check(unsafe { InitializeSecurityDescriptor(desc, SECURITY_DESCRIPTOR_REVISION) } != 0)?;
+    check(unsafe { SetSecurityDescriptorDacl(desc, 1, acl.0, 0) } != 0)?;
+    check(unsafe { SetSecurityDescriptorControl(desc, SE_DACL_PROTECTED, SE_DACL_PROTECTED) } != 0)?;
     let attrs = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: desc, bInheritHandle: 0 };
     let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     if wide[..wide.len() - 1].contains(&0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "key path contains NUL"));
     }
     let handle = unsafe { CreateFileW(wide.as_ptr(), GENERIC_WRITE, FILE_SHARE_DELETE, &attrs, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, null_mut()) };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
+    check(handle != INVALID_HANDLE_VALUE)?;
     let file = File::from(unsafe { OwnedHandle::from_raw_handle(handle) });
     let mut flags = 0;
     let queried = unsafe {

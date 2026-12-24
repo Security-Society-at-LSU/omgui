@@ -5,7 +5,7 @@ use tasks::{TaskLists, TaskProjection};
 use crate::apps::{self, Candidate};
 use crate::{HARNESS, USAGE, call_title, task_output, workflow::{self, Workflow}};
 use super::permission::{self, LaunchPermission};
-use omgui_codec::ledger::{EndEvent, TurnLedger};
+use omgui_codec::ledger::TurnLedger;
 use omgui_harness_runtime::insert_root;
 use omgui_harness_api::{Answer, Prompt, SessionState};
 use omgui_harness_runtime::SessionConfig;
@@ -691,7 +691,7 @@ impl Mapper {
     }
 
     fn begin_turn(&mut self, id: &str) -> Result<NodeId> {
-        let node = self.ledger.begin_with(&DomWriter::new(&*self.sink), None)?;
+        let node = self.ledger.begin(&DomWriter::new(&*self.sink), None)?;
         self.w().set(node, attr::STARTED, now_ms())?;
         if !id.is_empty() {
             self.w().set(node, attr::ID, id)?;
@@ -747,13 +747,9 @@ impl Mapper {
                 self.finish_message(node)?;
             }
         }
-        let mut calls = Vec::new();
-        self.ledger.end_turn(&DomWriter::new(&*self.sink), status, |ev| {
-            if let EndEvent::Child { key: Key::Call(id), node } = ev {
-                calls.push((id.clone(), node));
-            }
-        })?;
-        for (id, node) in calls {
+        let closed = self.ledger.end_turn(&DomWriter::new(&*self.sink), status, |_| {})?;
+        for (key, node) in closed.into_iter().flat_map(|turn| turn.open) {
+            let Key::Call(id) = key else { continue };
             self.calls.remove(&id);
             self.w().set(node, attr::ENDED, now_ms())?;
         }

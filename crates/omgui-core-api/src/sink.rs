@@ -12,5 +12,7 @@ pub trait PatchSink: Send + Sync {
 
     fn reconcile_text_at(&self, node: NodeId, update: TextUpdate<'_>, ts: i64) -> Result<Option<u64>>;
 
-    fn commit(&self, draft: Draft) -> Result<Patch>;
+    fn commit(&self, draft: Draft) -> Result<Patch> {
+        self.commit_at(draft, omgui_util_api::time::now_ms())
+    }
 }

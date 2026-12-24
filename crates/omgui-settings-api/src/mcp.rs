@@ -7,24 +7,22 @@ pub trait McpStore: Send + Sync {
     fn save_servers(&self, servers: BTreeMap<String, McpServer>) -> omgui_util_api::error::Result<()>;
 }
 
-fn yes() -> bool { true }
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "McpServerRepr", into = "McpServerRepr")]
+#[serde(try_from = "McpServerRepr")]
 pub struct McpServer {
-    pub transport: McpTransport,
     pub enabled: bool,
+    #[serde(flatten)] pub transport: McpTransport,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default)]
 struct McpServerRepr {
-    #[serde(default = "yes")] enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")] command: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")] args: Vec<String>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")] env: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")] url: Option<String>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")] headers: BTreeMap<String, String>,
+    #[serde(default = "crate::yes")] enabled: bool,
+    command: Option<String>,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    url: Option<String>,
+    headers: BTreeMap<String, String>,
 }
 
 impl TryFrom<McpServerRepr> for McpServer {
@@ -39,15 +37,5 @@ impl TryFrom<McpServerRepr> for McpServer {
             _ => return Err("`args` and `env` only apply to `command` servers, `headers` only to `url` ones"),
         };
         Ok(Self { transport, enabled: r.enabled })
-    }
-}
-
-impl From<McpServer> for McpServerRepr {
-    fn from(s: McpServer) -> Self {
-        let enabled = s.enabled;
-        match s.transport {
-            McpTransport::Stdio { command, args, env } => Self { enabled, command: Some(command), args, env, ..Self::default() },
-            McpTransport::Http { url, headers } => Self { enabled, url: Some(url), headers, ..Self::default() },
-        }
     }
 }

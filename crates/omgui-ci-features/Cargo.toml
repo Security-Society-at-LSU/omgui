@@ -28,7 +28,7 @@ doctest = false
 [dependencies]
 aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-biscuit-parser = { version = "0.2", default-features = false, features = ["datalog-macro"] }
+biscuit-parser = { version = "0.3", default-features = false, features = ["datalog-macro"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd", "derive", "extern_crate_alloc", "min_const_generics"] }
 byteorder = { version = "1" }
 bytes = { version = "1", features = ["serde"] }
@@ -96,7 +96,7 @@ zeroize = { version = "1", features = ["derive"] }
 zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
 
 [build-dependencies]
-biscuit-parser = { version = "0.2", default-features = false, features = ["datalog-macro"] }
+biscuit-parser = { version = "0.3", default-features = false, features = ["datalog-macro"] }
 either = { version = "1", features = ["use_std"] }
 fastrand = { version = "2" }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }

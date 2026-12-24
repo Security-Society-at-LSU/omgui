@@ -1,22 +1,16 @@
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use tokio::net::UnixStream;
-#[cfg(windows)]
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
-#[cfg(windows)]
-use std::pin::Pin;
-#[cfg(windows)]
-use std::task::{Context, Poll};
-#[cfg(windows)]
-use tokio::io::AsyncWrite;
-
 use crate::{BoxReader, BoxWriter};
 
-#[cfg(unix)]
-pub type Stream = UnixStream;
 #[cfg(windows)]
-pub type Stream = NamedPipeClient;
+use std::{pin::Pin, task::{Context, Poll}};
+#[cfg(windows)]
+use tokio::{io::AsyncWrite, net::windows::named_pipe::ClientOptions};
+
+#[cfg(unix)]
+pub type Stream = tokio::net::UnixStream;
+#[cfg(windows)]
+pub type Stream = tokio::net::windows::named_pipe::NamedPipeClient;
 
 pub fn new_endpoint() -> String {
     let suffix = omgui_id::random_hex(16);
@@ -49,19 +43,13 @@ pub async fn connect_retry(
     let start = Instant::now();
     loop {
         #[cfg(unix)]
-        let res = UnixStream::connect(endpoint).await;
+        let res = Stream::connect(endpoint).await;
         #[cfg(windows)]
         let res = ClientOptions::new().open(endpoint);
-        match res {
-            Ok(stream) => return Ok(stream),
-            Err(e) if is_transient(&e) && start.elapsed() < deadline => {
-                if let Some(reason) = abort() {
-                    return Err(std::io::Error::other(reason));
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(e) => return Err(e),
-        }
+        let Err(ref e) = res else { return res };
+        if !is_transient(e) || start.elapsed() >= deadline { return res; }
+        if let Some(reason) = abort() { return Err(std::io::Error::other(reason)); }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 

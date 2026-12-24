@@ -7,7 +7,7 @@ use super::config::{OmpConfig, ScopedEntry, ScopedList};
 use super::models_yml::{APIS, ApiKeySetting, ModelsYml};
 pub use super::models_yml::{AuthMode, is_env_var_name, is_provider_id};
 type RpcModel = omgui_account_api::rpc::ModelInfo<serde_json::Map<String, serde_json::Value>>;
-use omgui_settings_api::selector::ModelRef;
+use omgui_settings_api::selector::split_model;
 use super::yaml::{Yaml, ymap, ystr};
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -194,7 +194,7 @@ fn apply_enabled_models(config: &mut OmpConfig, toggles: &[ModelToggle]) -> Resu
     let entries = config.scoped_list(ScopedList::EnabledModels);
     let mut list: Vec<ScopedEntry> = entries.iter().filter(|e| matches!(e, ScopedEntry::Paths { .. })).cloned().collect();
     if toggles.iter().any(|t| !t.enabled) {
-        let matched = |pattern: &str, t: &ModelToggle| ModelRef::split(&t.selector).is_some_and(|(provider, id)| pattern_matches(pattern, provider, id));
+        let matched = |pattern: &str, t: &ModelToggle| split_model(&t.selector).is_some_and(|(provider, id)| pattern_matches(pattern, provider, id));
         let kept: Vec<&str> = everywhere(&entries)
             .into_iter()
             .filter(|p| !toggles.iter().any(|t| t.selector == *p) && toggles.iter().filter(|t| matched(p, t)).all(|t| t.enabled))
@@ -255,7 +255,7 @@ fn apply_overrides(models: &mut ModelsYml, before: &[ModelOverride], after: &[Mo
             continue;
         }
         let at = format!("Model overrides › {selector}");
-        let Some((provider, model)) = ModelRef::split(selector).filter(|(provider, _)| is_provider_id(provider)) else {
+        let Some((provider, model)) = split_model(selector).filter(|(provider, _)| is_provider_id(provider)) else {
             errors.push(error(&at, "write the model as provider/model"));
             continue;
         };

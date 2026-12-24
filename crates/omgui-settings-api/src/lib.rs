@@ -5,8 +5,7 @@ pub mod theme;
 pub mod validation;
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OmpFiles { pub agent_dir: PathBuf }
@@ -18,9 +17,10 @@ impl OmpFiles {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProjectTools {
-    #[serde(default)] pub disabled_tools: BTreeSet<String>,
-    #[serde(default)] pub disabled_mcp_tools: BTreeMap<String, BTreeSet<String>>,
+    pub disabled_tools: BTreeSet<String>,
+    pub disabled_mcp_tools: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl ProjectTools {
@@ -29,20 +29,18 @@ impl ProjectTools {
 
 pub const DEFAULT_PORT: u16 = 31415;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+fn docker_image() -> String { "debian:stable-slim".to_owned() }
+fn yes() -> bool { true }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxSettings {
-    pub docker_image: String,
-    pub docker_network: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub firecracker_kernel: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub firecracker_rootfs: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub vm_disk: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub vm_kernel: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub ssh_hosts: Vec<String>,
+    #[serde(default = "docker_image")] pub docker_image: String,
+    #[serde(default)] pub docker_network: bool,
+    #[serde(skip_serializing_if = "Option::is_none")] pub firecracker_kernel: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub firecracker_rootfs: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub vm_disk: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub vm_kernel: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub ssh_hosts: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,11 +53,11 @@ pub enum TailscaleMode {
     Builtin,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailscaleSettings {
-    pub mode: TailscaleMode,
-    #[serde(skip_serializing_if = "String::is_empty")] pub hostname: String,
-    pub ssh_routing: bool,
+    #[serde(default)] pub mode: TailscaleMode,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub hostname: String,
+    #[serde(default = "yes")] pub ssh_routing: bool,
 }
 
 pub const DEFAULT_TAILSCALE: TailscaleSettings = TailscaleSettings {
@@ -68,16 +66,16 @@ pub const DEFAULT_TAILSCALE: TailscaleSettings = TailscaleSettings {
     ssh_routing: true,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteHost {
     pub host: String,
     #[serde(skip_serializing_if = "Option::is_none")] pub user: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")] pub port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")] pub proxy_jump: Option<String>,
-    pub allowed_paths: Vec<String>,
-    pub read_only: bool,
-    pub commands: bool,
-    pub auto_approve: bool,
+    #[serde(default)] pub allowed_paths: Vec<String>,
+    #[serde(default = "yes")] pub read_only: bool,
+    #[serde(default)] pub commands: bool,
+    #[serde(default)] pub auto_approve: bool,
 }
 
 pub trait TileDefinition: Serialize + std::fmt::Debug {

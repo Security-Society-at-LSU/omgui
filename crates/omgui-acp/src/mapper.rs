@@ -283,7 +283,7 @@ impl AcpMapper {
     }
 
     pub fn prompt(&mut self, w: &DomWriter, id: String, prompt: &Prompt) -> Result<()> {
-        let turn = self.ledger.begin(w, prompt)?;
+        let turn = self.ledger.begin(w, Some(prompt))?;
         w.set(turn, attr::STARTED, w.now())?;
         self.turn = Turn { prompt: Some(id), ..Turn::default() };
         Ok(())

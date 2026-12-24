@@ -4,8 +4,7 @@ use omgui_account_api::McpServerSpec;
 use omgui_base_api::surface::{SurfaceInfo, SurfaceUri};
 use omgui_util_api::error::Result;
 use serde_json::Value;
-use std::pin::Pin;
-use std::sync::Arc;
+use std::{pin::Pin, sync::Arc};
 
 pub type Reply<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 

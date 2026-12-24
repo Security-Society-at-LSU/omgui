@@ -2,7 +2,6 @@ use omgui_rpc::platform::{ManagedChild, take_output};
 use omgui_workload::{Owner, track_tokio};
 use std::process::ExitStatus;
 use tokio::process::{ChildStderr, ChildStdout, Command};
-use tokio::sync::oneshot;
 
 pub(crate) const BRIDGE: &str = if cfg!(windows) { "omgui-bridge.exe" } else { "omgui-bridge" };
 
@@ -25,22 +24,6 @@ pub(crate) fn spawn_terminal(command: Command, _number: u64) -> std::io::Result<
     let mut child = command.spawn()?;
     let (stdout, stderr) = take_output(&mut child);
     Ok((child, stdout, stderr))
-}
-
-pub(crate) async fn reap_terminal(child: ManagedChild, killed: oneshot::Receiver<()>) -> Option<ExitStatus> {
-    #[cfg(windows)]
-    {
-        let mut child = child;
-        tokio::select! {
-            status = child.inner_mut().wait() => status,
-            _ = killed => {
-                let _ = child.start_kill();
-                child.inner_mut().wait().await
-            }
-        }.ok()
-    }
-    #[cfg(not(windows))]
-    omgui_rpc::proc::reap(child, Some(killed)).await
 }
 
 pub(crate) fn exit_signal(_status: ExitStatus) -> Option<String> {

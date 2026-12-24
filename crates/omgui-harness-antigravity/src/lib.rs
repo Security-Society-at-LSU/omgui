@@ -1,6 +1,6 @@
 use omgui_backend::account_support::cli::CliLogin;
 use omgui_acp::{self as acp, AcpMapper};
-use omgui_engine::{Dialect, Probe, Start};
+use omgui_engine::{Dialect, Start};
 use omgui_rpc::rpc::{Inbound, RpcError, StdioRpc};
 use async_trait::async_trait;
 use omgui_base_api::delegation::AccessLevel;
@@ -35,8 +35,6 @@ pub static DIALECT: Dialect<AcpMapper> = Dialect {
     harness: HARNESS,
     launch,
     approval_mode: |m, ceiling| if ceiling { m.caller_mode().map(str::to_owned) } else { m.mode_id().map(str::to_owned) },
-    probe: Probe::Handshake,
-    delegation_access: &[],
     qualify: Some(qualify),
     support: Some(support_info),
     launch_review,
@@ -137,8 +135,8 @@ fn version_text((major, minor, patch): (u64, u64, u64)) -> String {
     format!("{major}.{minor}.{patch}")
 }
 
-fn qualify(_: &Path, info: &Json) -> Option<qualification::Qualification> {
-    Some(qualification::qualify(HARNESS, None, info["version"].as_str().unwrap_or_default()))
+fn qualify(_: &Path, info: &Json) -> qualification::Qualification {
+    qualification::qualify(HARNESS, None, info["version"].as_str().unwrap_or_default())
 }
 
 pub(crate) fn parse_version(version: &str) -> Option<(u64, u64, u64)> {

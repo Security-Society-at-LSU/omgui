@@ -1,84 +1,70 @@
-use crate::Package;
 use std::collections::{HashMap, HashSet};
-use syn::{Item, Path, UseTree};
+use syn::{Item, UseTree, UseTree::*};
 
 #[derive(Default)]
 pub struct Names {
-    pub local: HashSet<String>,
+    local: HashSet<String>,
     imports: HashMap<String, String>,
-    roots: HashSet<String>,
 }
 
 impl Names {
-    pub fn new(package: &Package, items: &[Item]) -> Self {
+    pub fn new(items: &[Item]) -> Self {
         let mut names = Self::default();
-        for dep in &package.dependencies {
-            if dep.kind.is_none() {
-                names.roots.insert(dep.rename.as_ref().unwrap_or(&dep.name).replace('-', "_"));
-            }
-        }
         for item in items {
-            let ident = match item {
-                Item::Struct(i) => &i.ident,
-                Item::Enum(i) => &i.ident,
-                Item::Mod(i) => &i.ident,
-                Item::Trait(i) => &i.ident,
-                Item::Type(i) => &i.ident,
-                Item::Const(i) => &i.ident,
-                Item::Fn(i) => &i.sig.ident,
-                Item::Use(i) => {
-                    names.collect("", &i.tree);
-                    continue;
-                }
-                _ => continue,
-            };
-            names.local.insert(ident.to_string());
+            let mut declare = |id: &syn::Ident| { names.local.insert(id.to_string()); };
+            match item {
+                Item::Struct(i) => declare(&i.ident),
+                Item::Enum(i) => declare(&i.ident),
+                Item::Mod(i) => declare(&i.ident),
+                Item::Trait(i) => declare(&i.ident),
+                Item::Type(i) => declare(&i.ident),
+                Item::Const(i) => declare(&i.ident),
+                Item::Fn(i) => declare(&i.sig.ident),
+                Item::Use(i) => names.collect("", &i.tree),
+                _ => {}
+            }
         }
         names
     }
 
+    pub fn local_export(scopes: &[Self], tree: &UseTree) -> bool {
+        let Some((scope, parents)) = scopes.split_last() else { return false };
+        match tree {
+            Group(group) => group.items.iter().all(|item| Self::local_export(scopes, item)),
+            Path(path) if path.ident == "crate" => Self::local_export(&scopes[..1], &path.tree),
+            Path(path) if path.ident == "self" => Self::local_export(scopes, &path.tree),
+            Path(path) if path.ident == "super" => Self::local_export(parents, &path.tree),
+            Path(path) => scope.local.contains(&path.ident.to_string()),
+            Name(name) => scope.local.contains(&name.ident.to_string()),
+            Rename(rename) => scope.local.contains(&rename.ident.to_string()),
+            Glob(_) => true,
+        }
+    }
+
     fn collect(&mut self, prefix: &str, tree: &UseTree) {
         let (name, alias) = match tree {
-            UseTree::Group(group) => {
-                for tree in &group.items {
-                    self.collect(prefix, tree);
-                }
-                return;
-            }
-            UseTree::Path(path) => return self.collect(&format!("{prefix}{}::", path.ident), &path.tree),
-            UseTree::Name(name) => (&name.ident, &name.ident),
-            UseTree::Rename(rename) => (&rename.ident, &rename.rename),
-            UseTree::Glob(_) => return,
+            Group(group) => return group.items.iter().for_each(|item| self.collect(prefix, item)),
+            Path(path) => return self.collect(&format!("{prefix}{}::", path.ident), &path.tree),
+            Name(name) => (&name.ident, &name.ident),
+            Rename(rename) => (&rename.ident, &rename.rename),
+            Glob(_) => return,
         };
         let path = if name == "self" { prefix.trim_end_matches("::").to_owned() } else { format!("{prefix}{name}") };
         let local = if alias == "self" { path.rsplit("::").next().unwrap().to_owned() } else { alias.to_string() };
         self.imports.insert(local, path);
     }
 
-    pub fn resolve(&self, path: &Path) -> String {
-        let mut segments = path.segments.iter();
-        let first = segments.next().unwrap().ident.to_string();
-        let mut name = if path.leading_colon.is_some() {
-            first
-        } else if self.local.contains(&first) {
-            format!("self::{first}")
-        } else if let Some(full) = self.imports.get(&first) {
-            match full.split_once("::") {
-                Some((root, _)) if self.local.contains(root) => format!("self::{full}"),
-                _ => full.clone(),
-            }
-        } else {
-            first
-        };
-        for segment in segments {
-            name.push_str("::");
-            name.push_str(&segment.ident.to_string());
+    pub fn unknown_path(&self, path: &syn::Path, roots: &HashSet<String>) -> Option<String> {
+        let mut segments: Vec<_> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        let first = segments.first_mut()?;
+        if path.leading_colon.is_none() && self.local.contains(first) { return None; }
+        if path.leading_colon.is_none() && let Some(import) = self.imports.get(first) {
+            first.clone_from(import);
         }
-        name
-    }
-
-    pub fn known(&self, name: &str) -> bool {
-        let Some((root, _)) = name.split_once("::") else { return true };
-        self.roots.contains(root) || matches!(root, "crate" | "self" | "super" | "Self" | "std" | "core" | "alloc")
+        let name = segments.join("::");
+        let (root, _) = name.split_once("::")?;
+        let local = segments[0].contains("::") && self.local.contains(root);
+        let builtin = matches!(root, "crate" | "self" | "super" | "Self" | "std" | "core" | "alloc");
+        (!local && !builtin && !roots.contains(root)).then_some(name)
     }
 }

@@ -24,7 +24,7 @@ pub fn application(directory: &Path) -> Application {
             config.set_session_hook(harness, SessionHook::Advisor, false);
         }
     }).unwrap();
-    let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build());
+    let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
     app.register_adapter(Arc::new(parent), &["always-ask"]);
     app
 }

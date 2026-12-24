@@ -24,7 +24,7 @@ fn host(dir: &Path) -> (Application, ScriptedAdapter) {
     let store = Store::new(dir.join("sessions"), JournalOptions::default()).unwrap();
     let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(Local)));
     let app = Application::new(library, dir.into(), "test-node".into());
-    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().mcp_servers().build())
+    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::mcp_servers())
         .with_delegation_access(&AccessLevel::ALL).holding();
     let target: Arc<dyn Adapter> = Arc::new(adapter.clone());
     app.register_adapter(target.clone(), &["always-ask", "yolo"]);

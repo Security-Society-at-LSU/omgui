@@ -12,3 +12,21 @@ fn edits_keep_order_and_comments_and_refuse_non_container_parents() {
     toml.set(&["model", "name"], Some("new")).unwrap();
     assert_eq!((toml.get(&["model", "name"]).as_deref(), toml.render().as_str()), (Some("new"), "# header\n[model]\nname = \"new\" # note\n"));
 }
+
+#[test]
+fn removing_an_absent_key_leaves_parent_containers_untouched() {
+    fn check(mut doc: impl ConfigDoc) {
+        let original = doc.render();
+        for parent in ["missing", "scalar"] {
+            doc.set(&[parent, "name"], None).unwrap();
+            doc.set(&[parent, "nested", "name"], None).unwrap();
+            assert_eq!(doc.render(), original);
+        }
+        doc.set(&["nested", "name"], Some("value")).unwrap();
+        assert_eq!(doc.get(&["nested", "name"]).as_deref(), Some("value"));
+        doc.set(&["nested", "name"], None).unwrap();
+        assert_eq!(doc.get(&["nested", "name"]), None);
+    }
+    check(JsonDoc::parse(r#"{"scalar":true}"#, "settings").unwrap());
+    check(TomlDoc::parse("scalar = true\n", "config").unwrap());
+}

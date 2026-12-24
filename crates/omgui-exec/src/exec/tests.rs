@@ -29,3 +29,11 @@ async fn stderr_tail_reads_on_a_thread() {
     tail.closed().await;
     assert_eq!(tail.joined(), "two\nthree");
 }
+
+#[tokio::test]
+async fn tail_filter_sees_line_endings_and_clones_keep_the_final_line() {
+    let tail = StderrTail::spawn_filtered(&b"one\ntwo\nthree"[..], 0, |line| line.ends_with(b"\n"));
+    let other = tail.clone();
+    tokio::join!(tail.closed(), other.closed());
+    assert_eq!(other.joined(), "two");
+}

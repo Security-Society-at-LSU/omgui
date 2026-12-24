@@ -161,8 +161,7 @@ impl Session {
 impl Adapter for Scripted {
     fn harness(&self) -> &'static str { "scripted" }
     fn capabilities(&self) -> Capabilities {
-        let caps = Capabilities::builder();
-        if self.without_sandbox { caps.build() } else { caps.host_tools().sandbox_only().build() }
+        Capabilities { host_tools: !self.without_sandbox, sandbox_only: !self.without_sandbox, ..Default::default() }
     }
     async fn start(&self, config: SessionConfig, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
         assert!(config.sandbox_only, "the worker's harness must launch sandbox-only");

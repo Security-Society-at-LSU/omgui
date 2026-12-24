@@ -1,7 +1,4 @@
-use std::ffi::{CStr, c_char, c_int};
-use std::io;
-use std::mem::size_of;
-use std::ptr::{null, null_mut};
+use std::{ffi::{CStr, c_char, c_int}, io, mem::size_of, ptr::{null, null_mut}};
 
 const PROFILE: &CStr = c"(version 1)
 (deny default)

@@ -27,15 +27,14 @@ impl Inbound for WireCall {
     async fn on_closed(&self, _: Option<ExitStatus>, _: &str) {}
 }
 
-pub struct Wire<F> {
-    core: Arc<Core<F>>,
+pub struct Wire {
+    core: Arc<Core>,
     pub peer: mpsc::UnboundedReceiver<Vec<u8>>,
 }
 
-impl<F: Framing> Wire<F> {
-    pub fn new(framing: F) -> Self {
-        let (out, peer) = mpsc::unbounded_channel();
-        let core = Arc::new(Core { framing, out: Mutex::new(Some(out)), state: Mutex::default() });
+impl Wire {
+    pub fn new(framing: impl Framing) -> Self {
+        let (core, peer) = Core::channel(framing);
         Self { core, peer }
     }
 
@@ -45,7 +44,7 @@ impl<F: Framing> Wire<F> {
 
     async fn dispatch_with_gate(&self, line: &[u8], gate: Option<CallGate>) -> oneshot::Receiver<()> {
         let (_settled, done) = oneshot::channel();
-        let inbound: Arc<dyn Inbound> = Arc::new(WireCall { gate: Mutex::new(gate), _settled });
+        let inbound = Arc::new(WireCall { gate: Mutex::new(gate), _settled });
         self.core.dispatch(line, &inbound).await;
         done
     }

@@ -491,9 +491,7 @@ mod tests {
         }
 
         fn capabilities(&self) -> Capabilities {
-            Capabilities::builder()
-                .features(&[Feature::SessionExtras])
-                .build()
+            Capabilities { features: vec![Feature::SessionExtras], ..Default::default() }
         }
 
         async fn start(

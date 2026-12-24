@@ -81,6 +81,14 @@ pub enum LevelStatus {
 pub struct DelegationSupport(pub [LevelStatus; 4]);
 
 impl DelegationSupport {
+    pub fn from_levels(levels: &[AccessLevel]) -> Self {
+        Self(AccessLevel::ALL.map(|level| if levels.contains(&level) {
+            LevelStatus::Verified
+        } else {
+            LevelStatus::Unsupported { reason: "not supported".into() }
+        }))
+    }
+
     pub fn unsupported(reason: &str) -> Self {
         Self(std::array::from_fn(|_| LevelStatus::Unsupported { reason: reason.to_owned() }))
     }
@@ -200,12 +208,7 @@ pub trait Adapter: Send + Sync {
     fn delegation_access(&self) -> &'static [AccessLevel] { &[] }
 
     fn delegation_support(&self) -> DelegationSupport {
-        let levels = self.delegation_access();
-        DelegationSupport(AccessLevel::ALL.map(|level| if levels.contains(&level) {
-            LevelStatus::Verified
-        } else {
-            LevelStatus::Unsupported { reason: "not supported".into() }
-        }))
+        DelegationSupport::from_levels(self.delegation_access())
     }
 
     fn interop_restriction(&self) -> Option<&'static str> { None }

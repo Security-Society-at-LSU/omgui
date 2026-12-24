@@ -1,5 +1,5 @@
 use omgui_journal::editor_files::JournalPrompt;
-use omgui_codec::ledger::{EndEvent, TurnLedger};
+use omgui_codec::ledger::TurnLedger;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::{Answer, Prompt, SessionState};
 use omgui_harness_runtime::SessionConfig;
@@ -826,10 +826,8 @@ impl Mapper {
             }
         }
         let decisions = &mut self.decisions;
-        self.ledger.end_turn(w, status, |event| {
-            if let EndEvent::Decision(node) = event
-                && let Some(pending) = decisions.get_mut(&node)
-            {
+        self.ledger.end_turn(w, status, |node| {
+            if let Some(pending) = decisions.get_mut(&node) {
                 pending.waiting = false;
             }
         })?;

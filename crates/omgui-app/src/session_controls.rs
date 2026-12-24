@@ -55,7 +55,7 @@ fn check_model(reg: &RegisteredAdapter, model: &str) -> Result<()> {
     if reg.adapter.capabilities().model_switch == ModelSwitch::Never {
         return fail(Errc::Unsupported, "This harness does not offer model switching");
     }
-    if reg.adapter.harness() == OMP && omgui_settings_api::selector::ModelRef::split(model).is_none() {
+    if reg.adapter.harness() == OMP && omgui_settings_api::selector::split_model(model).is_none() {
         return fail(Errc::InvalidArgument, "Choose a provider/model from the OMP catalog");
     }
     Ok(())

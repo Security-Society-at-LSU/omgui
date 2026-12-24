@@ -13,11 +13,10 @@ struct TestFraming;
 
 impl Framing for TestFraming {
     fn request(&self, id: &Json, method: &str, params: Json) -> Json { json!({ "id": id, "method": method, "params": params }) }
-    fn notification(&self, _: &str, _: Json) -> Json { unreachable!() }
     fn response(&self, id: Json, _: &str, result: Result<Json>) -> Json {
         json!({ "id": id, "result": result.unwrap() })
     }
-    fn classify(&self, msg: Json) -> Option<Incoming> {
+    fn classify(&self, msg: Json, _: &dyn Fn(&str) -> bool) -> Option<Incoming> {
         if msg.is_number() {
             return Some(Incoming::Notification { method: "test".to_owned(), params: msg });
         }
@@ -58,8 +57,7 @@ fn failed_writes_release_output_before_reporting_exit() {
     };
 
     for sender_present in [false, true] {
-        let (out, frames) = mpsc::unbounded_channel();
-        let core = Arc::new(Core { framing: TestFraming, out: Mutex::new(Some(out)), state: Mutex::default() });
+        let (core, frames) = Core::channel(TestFraming);
         let mut pending = std::pin::pin!(core.begin_request_as(json!("pending"), "test", Json::Null).unwrap());
         let wake = Arc::new(WakeFlag::default());
         let waker = Waker::from(wake.clone());
@@ -70,7 +68,7 @@ fn failed_writes_release_output_before_reporting_exit() {
         if !sender_present {
             core.out.locked().take();
         }
-        assert!(matches!(core.send(&Json::Null), Err(RpcError::Closed)));
+        assert!(matches!(core.send(&Json::Null, true), Err(RpcError::Closed)));
 
         let failed_write = core.enqueue(b"null\n".to_vec(), || {
             assert!(core.out.try_lock().is_ok(), "output guard retained with sender_present={sender_present}");
@@ -83,15 +81,15 @@ fn failed_writes_release_output_before_reporting_exit() {
             panic!("request was still pending after exit");
         };
         assert_exit(result.unwrap_err());
-        assert_exit(core.send(&Json::Null).unwrap_err());
+        assert_exit(core.send(&Json::Null, true).unwrap_err());
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn timed_out_and_aborted_requests_release_their_slots() {
-    let (out, mut frames) = mpsc::unbounded_channel();
+    let (core, mut frames) = Core::channel(TestFraming);
     let rpc = Arc::new(StdioRpc {
-        core: Arc::new(Core { framing: TestFraming, out: Mutex::new(Some(out)), state: Mutex::default() }),
+        core,
         next: AtomicU64::new(0), kill: watch::channel(()).0,
     });
     let inbound: Arc<dyn Inbound> = Arc::new(TestInbound);
@@ -221,8 +219,7 @@ async fn duplicate_live_host_calls_keep_the_original_owner() {
         async fn on_closed(&self, _: Option<ExitStatus>, _: &str) {}
     }
 
-    let (out, mut frames) = mpsc::unbounded_channel();
-    let core = Arc::new(Core { framing: TestFraming, out: Mutex::new(Some(out)), state: Mutex::default() });
+    let (core, mut frames) = Core::channel(TestFraming);
     let (started, mut active) = mpsc::unbounded_channel();
     let inbound: Arc<dyn Inbound> = Arc::new(Calls(started));
     core.serve(json!("same"), "host_tool_call".into(), json!("original"), inbound.clone());
@@ -265,11 +262,14 @@ async fn transport_exit_releases_a_pending_stdin_write() {
 
     let (mut input, mut peer) = tokio::io::duplex(1);
     let writer = async move { let _ = input.write_all(b"ok").await; };
-    wait_with_writer(writer, async {
+    let core = Core { framing: TestFraming, out: Mutex::default(), state: Mutex::default() };
+    let status = async {
         let mut first = [0u8];
         peer.read_exact(&mut first).await.unwrap();
         assert_eq!(first, *b"o");
-    }).await;
+        (None, None, std::future::ready(ExitCause::Other))
+    };
+    finish_transport(&core, writer, status, async { String::new() }).await;
 
     let mut next = [0u8];
     assert_eq!(peer.read(&mut next).await.unwrap(), 0, "transport exit must close stdin before the pending byte is written");
@@ -282,7 +282,6 @@ struct PausedReply {
 
 impl Framing for PausedReply {
     fn request(&self, _: &Json, _: &str, _: Json) -> Json { unreachable!() }
-    fn notification(&self, _: &str, _: Json) -> Json { unreachable!() }
 
     fn response(&self, id: Json, method: &str, result: Result<Json>) -> Json {
         if result.as_ref().is_ok_and(|value| value == "original") {
@@ -292,7 +291,7 @@ impl Framing for PausedReply {
         TestFraming.response(id, method, result)
     }
 
-    fn classify(&self, mut msg: Json) -> Option<Incoming> {
+    fn classify(&self, mut msg: Json, _: &dyn Fn(&str) -> bool) -> Option<Incoming> {
         if let Some(method) = msg["method"].as_str().map(str::to_owned) {
             return Some(Incoming::Request { id: msg["id"].take(), method, params: msg["params"].take() });
         }
@@ -311,42 +310,22 @@ async fn cancelled_host_call_cannot_reply_after_id_reuse() {
 }
 
 async fn check_paused_reply(cancel: Option<&[u8]>) {
-    struct EchoCall {
-        _done: oneshot::Sender<()>,
-    }
-
-    #[async_trait]
-    impl Inbound for EchoCall {
-        async fn on_request(&self, _: &str, params: Json) -> Result<Json> { Ok(params) }
-        async fn on_notification(&self, _: &str, _: Json) {}
-        async fn on_closed(&self, _: Option<ExitStatus>, _: &str) {}
-    }
-
-    async fn deliver(core: &Arc<Core<PausedReply>>, line: &[u8]) -> oneshot::Receiver<()> {
-        let (_done, done) = oneshot::channel();
-        let inbound: Arc<dyn Inbound> = Arc::new(EchoCall { _done });
-        core.dispatch(line, &inbound).await;
-        done
-    }
-
     tokio::time::timeout(Duration::from_secs(3), async {
         let (started, mut constructing) = mpsc::unbounded_channel();
         let (resume, release) = std::sync::mpsc::channel();
-        let framing = PausedReply { started, resume: Mutex::new(release) };
-        let (out, mut peer) = mpsc::unbounded_channel();
-        let core = Arc::new(Core { framing, out: Mutex::new(Some(out)), state: Mutex::default() });
+        let mut wire = Wire::new(PausedReply { started, resume: Mutex::new(release) });
 
-        let original = deliver(&core, br#"{"id":"same","method":"echo","params":"original"}"#).await;
+        let original = wire.dispatch(br#"{"id":"same","method":"echo","params":"original"}"#).await;
         constructing.recv().await.expect("original reached reply construction");
         if let Some(cancel) = cancel {
-            let _ = deliver(&core, cancel).await.await;
+            let _ = wire.dispatch(cancel).await.await;
         }
-        let _ = deliver(&core, br#"{"id":"same","method":"echo","params":"contender"}"#).await.await;
-        let _ = deliver(&core, br#"{"id":"unique","method":"echo","params":"control"}"#).await.await;
+        let _ = wire.dispatch(br#"{"id":"same","method":"echo","params":"contender"}"#).await.await;
+        let _ = wire.dispatch(br#"{"id":"unique","method":"echo","params":"control"}"#).await.await;
         resume.send(()).unwrap();
         let _ = original.await;
 
-        let replies: Vec<Json> = std::iter::from_fn(|| peer.try_recv().ok())
+        let replies: Vec<Json> = std::iter::from_fn(|| wire.peer.try_recv().ok())
             .map(|line| serde_json::from_slice(&line).unwrap()).collect();
         let unique = json!({"id":"unique","result":"control"});
         let expected = if cancel.is_some() {
@@ -375,8 +354,7 @@ async fn requests_during_stderr_drain_receive_final_exit_diagnostics() {
     };
 
     tokio::time::timeout(Duration::from_secs(3), async {
-        let (out, mut lines) = mpsc::unbounded_channel::<Vec<u8>>();
-        let core = Arc::new(Core { framing: TestFraming, out: Mutex::new(Some(out)), state: Mutex::default() });
+        let (core, mut lines) = Core::channel(TestFraming);
         let (mut stdin, mut peer) = tokio::io::duplex(1);
         let (exiting, exited) = oneshot::channel();
         let (draining, drain_started) = oneshot::channel();
@@ -396,7 +374,7 @@ async fn requests_during_stderr_drain_receive_final_exit_diagnostics() {
                 finish_transport(&core, writer, async { (Some(exited.await.unwrap()), None, std::future::ready(ExitCause::Other)) }, stderr).await
             }
         });
-        core.send(&json!(0)).unwrap();
+        core.send(&json!(0), true).unwrap();
         let mut first = [0u8];
         peer.read_exact(&mut first).await.unwrap();
         assert_eq!(first, *b"0");

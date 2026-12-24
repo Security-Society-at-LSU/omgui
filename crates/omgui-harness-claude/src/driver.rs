@@ -6,13 +6,13 @@ use omgui_rpc::rpc::{Framing, Inbound, Incoming, RpcError, StdioRpc};
 use omgui_codec::native::NativeCodec;
 use async_trait::async_trait;
 use omgui_harness_runtime::{Adapter, HarnessSession, McpApp, McpAppPermission, PreparedRewindFork, SessionConfig, VerifiedRewindCheckpoint, refuse_sandbox_launch};
-use omgui_harness_api::{Answer, Availability, Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, McpAuthChallenge, McpAuthStatus, ModelSelection, ModelSwitch, Prompt, RecoveredInput, RewindBinding, RewindOutcome, RewindReceipt, RewindRecorder, SessionEvent, SessionOption, SessionState, SubagentTranscript};
+use omgui_harness_api::{Answer, Availability, Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, McpAuthChallenge, McpAuthStatus, ModelSelection, Prompt, RecoveredInput, RewindBinding, RewindOutcome, RewindReceipt, RewindRecorder, SessionEvent, SessionOption, SessionState, SubagentTranscript};
 use omgui_account_api::McpTransport;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_tools_api::{CallCtx, ToolSpec};
 use omgui_core_api::writer::DomWriter;
 use omgui_core::MemorySink;
-use omgui_core_api::{Dom, Draft, ElementKind, JobStatus, MessageStatus, PatchSink, SCHEMA_VERSION, SessionMode, Value as V, attr};
+use omgui_core_api::{Dom, Draft, ElementKind, JobStatus, MessageStatus, PatchSink, SessionMode, Value as V, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::DecisionKind;
 use omgui_util_api::LockExt;
@@ -493,10 +493,11 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn capabilities(&self) -> Capabilities {
-        let caps = Capabilities::builder().schema(SCHEMA_VERSION).model_switch(ModelSwitch::PerTurn);
-        let caps = caps.features(&[Feature::Fork, Feature::RewindInPlace, Feature::Compaction, Feature::Subagents, Feature::SubagentTranscripts, Feature::CancelSubagent, Feature::PlanMode, Feature::McpAuth, Feature::FastMode, Feature::NativeTitles]);
-        let caps = caps.decisions(&[DecisionKind::Approval, DecisionKind::Question, DecisionKind::Plan]).context(&[ContextDelivery::SystemPrompt]);
-        caps.host_tools().mcp_servers().queue_mid_turn().effort().import().export().build()
+        let features = vec![Feature::Fork, Feature::RewindInPlace, Feature::Compaction, Feature::Subagents, Feature::SubagentTranscripts, Feature::CancelSubagent, Feature::PlanMode, Feature::McpAuth, Feature::FastMode, Feature::NativeTitles];
+        Capabilities {
+            context_delivery: vec![ContextDelivery::SystemPrompt], host_tools: true, mcp_servers: true, queue_mid_turn: true, effort: true, import: true, export: true,
+            ..Capabilities::interactive(features, &[DecisionKind::Plan])
+        }
     }
 
     async fn start(&self, config: SessionConfig, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
@@ -660,7 +661,7 @@ impl Adapter for ClaudeAdapter {
 }
 
 #[derive(Default)]
-pub(super) struct ClaudeControl {
+struct ClaudeControl {
     auth_started: AtomicBool,
 }
 
@@ -673,11 +674,6 @@ impl Framing for ClaudeControl {
         json!({"type": "control_request", "request_id": id, "request": params})
     }
 
-    fn notification(&self, method: &str, mut params: Value) -> Value {
-        params["type"] = method.into();
-        params
-    }
-
     fn response(&self, id: Value, _method: &str, result: std::result::Result<Value, RpcError>) -> Value {
         let result = result.map_err(|err| match err {
             RpcError::Command { message, .. } => message,
@@ -686,7 +682,7 @@ impl Framing for ClaudeControl {
         control_response(id.as_str().unwrap_or_default(), result)
     }
 
-    fn classify(&self, mut msg: Value) -> Option<Incoming> {
+    fn classify(&self, mut msg: Value, _: &dyn Fn(&str) -> bool) -> Option<Incoming> {
         if msg["type"] != "control_response" {
             let method = msg["type"].as_str().unwrap_or_default().to_owned();
             return Some(Incoming::Notification { method, params: msg });
@@ -780,8 +776,8 @@ struct Shared {
     app_gate: Arc<tokio::sync::Mutex<()>>,
     capture_epoch: Mutex<u64>,
     app_permissions: apps::Permissions,
-    writer: Writer<ClaudeControl>,
-    rpc: OnceLock<Weak<StdioRpc<ClaudeControl>>>,
+    writer: Writer,
+    rpc: OnceLock<Weak<StdioRpc>>,
     reset: Mutex<Option<Reset>>,
     delivery: Mutex<Option<PromptReceipt>>,
     mode_switch: tokio::sync::Mutex<()>,
@@ -805,7 +801,7 @@ struct Reset {
 }
 
 impl Shared {
-    fn new(config: SessionConfig, mapper: Mapper, writer: Writer<ClaudeControl>) -> Arc<Self> {
+    fn new(config: SessionConfig, mapper: Mapper, writer: Writer) -> Arc<Self> {
         let state = watch::Sender::new(mapper.state());
         Arc::new_cyclic(|me| Self {
             me: me.clone(), mapper: Mutex::new(mapper), state, apps: watch::Sender::new(Vec::new()), app_gate: Default::default(), capture_epoch: Default::default(), app_permissions: Default::default(), writer, rpc: OnceLock::new(), config,
@@ -1076,7 +1072,7 @@ enum PromptIntent {
 
 struct ClaudeSession {
     shared: Arc<Shared>,
-    rpc: Arc<StdioRpc<ClaudeControl>>,
+    rpc: Arc<StdioRpc>,
     models: Option<Vec<HarnessModel>>,
     changes: tokio::sync::Mutex<()>,
     rename: tokio::sync::Mutex<()>,
@@ -1086,7 +1082,7 @@ struct ClaudeSession {
 async fn watch_activity(
     mut deadline: watch::Receiver<Option<Deadline>>,
     shared: Weak<Shared>,
-    rpc: Weak<StdioRpc<ClaudeControl>>,
+    rpc: Weak<StdioRpc>,
 ) {
     loop {
         let current = *deadline.borrow_and_update();
@@ -1110,7 +1106,7 @@ async fn watch_activity(
 }
 
 impl ClaudeSession {
-    fn new(shared: Arc<Shared>, rpc: Arc<StdioRpc<ClaudeControl>>) -> Self {
+    fn new(shared: Arc<Shared>, rpc: Arc<StdioRpc>) -> Self {
         Self { shared, rpc, models: None, changes: Default::default(), rename: Default::default(), flags: Default::default() }
     }
 

@@ -1,7 +1,6 @@
+use omgui_util_api::ensure;
 use crate::NodeKey;
-use std::path::PathBuf;
-use std::pin::Pin;
-use std::sync::Arc;
+use std::{path::PathBuf, pin::Pin, sync::Arc};
 use omgui_core_api::NodeId;
 use omgui_util_api::error::{Errc, Result, fail};
 use serde::{Deserialize, Serialize};
@@ -16,17 +15,6 @@ omgui_util_api::str_enum! {
         Read => "read",
         Write => "write",
         Exec => "exec",
-    }
-}
-
-impl Action {
-    const fn implied(self) -> &'static [Action] {
-        match self {
-            Action::Drive => &[Action::Suggest, Action::View],
-            Action::Suggest | Action::Fork => &[Action::View],
-            Action::Write => &[Action::Read],
-            Action::View | Action::Read | Action::Exec => &[],
-        }
     }
 }
 
@@ -68,22 +56,21 @@ pub struct Scope {
 
 impl Scope {
     pub fn new(resource: Resource, actions: impl IntoIterator<Item = Action>) -> Result<Self> {
-        let takes = resource.permissions().1;
-        let mut set = BTreeSet::new();
-        for action in actions {
-            set.insert(action);
-            set.extend(action.implied().iter().filter(|implied| takes.contains(implied)));
-        }
-        let scope = Self { resource, actions: set };
+        use Action::*;
+        let mut scope = Self { resource, actions: actions.into_iter().collect() };
         scope.validate()?;
+        let allowed = scope.resource.permissions().1;
+        for (action, implied) in [(Drive, Suggest), (Drive, View), (Suggest, View), (Fork, View), (Write, Read)] {
+            if scope.actions.contains(&action) && allowed.contains(&implied) {
+                scope.actions.insert(implied);
+            }
+        }
         Ok(scope)
     }
 
     pub fn validate(&self) -> Result<()> {
         let (name, actions) = self.resource.permissions();
-        if self.actions.is_empty() {
-            return fail(Errc::InvalidArgument, "a scope needs at least one action");
-        }
+        ensure!(!self.actions.is_empty(), Errc::InvalidArgument, "a scope needs at least one action");
         if let Some(action) = self.actions.iter().find(|a| !actions.contains(a)) {
             return fail(Errc::InvalidArgument, format!("{name} grants don't support `{action}`"));
         }
@@ -98,24 +85,21 @@ impl Scope {
 }
 
 pub fn folder_ancestors(path: &str) -> Option<Vec<String>> {
-    use std::path::{Component, Path, PathBuf};
-    if path.split(std::path::is_separator).any(|part| part == ".") {
+    use std::path::{Component, Path};
+    let absolute = Path::new(path);
+    if !absolute.is_absolute() || path.split(std::path::is_separator).any(|part| part == ".") {
         return None;
     }
-    let path = Path::new(path);
     let mut out = Vec::new();
     let mut current = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
-            Component::RootDir | Component::Normal(_) => {
-                current.push(component.as_os_str());
-                out.push(current.to_string_lossy().into_owned());
-            }
-            Component::CurDir | Component::ParentDir => return None,
+    for component in absolute.components() {
+        if matches!(component, Component::CurDir | Component::ParentDir) { return None; }
+        current.push(component.as_os_str());
+        if !matches!(component, Component::Prefix(_)) {
+            out.push(current.to_string_lossy().into_owned());
         }
     }
-    path.is_absolute().then_some(out)
+    Some(out)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,7 +162,6 @@ pub struct GrantSpec {
     pub scopes: Vec<Scope>,
     pub ttl_ms: i64,
     pub reshare: bool,
-    #[serde(default)]
     pub until_ms: Option<i64>,
 }
 

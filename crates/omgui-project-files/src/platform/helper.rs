@@ -1,59 +1,23 @@
-use std::env;
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::{env, io::{self, Write}, path::PathBuf, process::{Command, Stdio}};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::{Root, inspect_root, sandbox, search_root};
-use crate::{
-    HELPER_MISSING, ProjectFiles, SearchResult, UNAVAILABLE, valid_path, valid_search_query,
-};
+pub use super::{inspect, search};
+use super::{Root, operations};
+use crate::{HELPER_MISSING, UNAVAILABLE, valid_path, valid_search_query};
 
 const HELPER: &str = "omgui-files";
 const HELPER_ENV: &str = "OMGUI_FILES_HELPER";
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
-enum Request {
-    Inspect { root: String, segments: Vec<String>, read: bool },
-    Search { root: String, query: String },
-}
-
-impl Request {
-    fn is_valid(&self) -> bool {
-        match self {
-            Request::Inspect { segments, read, .. } => valid_path(segments, *read),
-            Request::Search { query, .. } => valid_search_query(query),
-        }
-    }
-}
-
-pub fn inspect(root: &Path, segments: &[String], read: bool) -> Option<String> {
-    if !valid_path(segments, read) {
-        return None;
-    }
-    let Some(root) = root.to_str() else { return Some(UNAVAILABLE.to_owned()) };
-    Some(run(&Request::Inspect { root: root.to_owned(), segments: segments.to_vec(), read }))
-}
-
-pub fn search(root: &Path, query: &str) -> Option<String> {
-    if !valid_search_query(query) {
-        return None;
-    }
-    let Some(root) = root.to_str() else { return Some(UNAVAILABLE.to_owned()) };
-    Some(run(&Request::Search { root: root.to_owned(), query: query.to_owned() }))
+pub(super) enum Request {
+    Inspect { root: PathBuf, segments: Vec<String>, read: bool },
+    Search { root: PathBuf, query: String },
 }
 
 pub(super) fn bundled_helper_missing() -> bool {
     omgui_exec::program::packaged_companion(HELPER).is_some_and(|path| !path.is_file())
-}
-
-fn run(request: &Request) -> String {
-    if bundled_helper_missing() {
-        return HELPER_MISSING.to_owned();
-    }
-    ask(request).unwrap_or_else(|_| UNAVAILABLE.to_owned())
 }
 
 pub(super) fn helper_path() -> io::Result<PathBuf> {
@@ -67,40 +31,35 @@ pub(super) fn helper_path() -> io::Result<PathBuf> {
     }
 }
 
-fn ask(request: &Request) -> io::Result<String> {
-    let mut child = Command::new(helper_path()?).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let written = serde_json::to_writer(&mut stdin, request).map_err(io::Error::from);
-    drop(stdin);
-    let output = child.wait_with_output()?;
-    written?;
-    if !output.status.success() {
-        return Err(io::Error::other(format!("{HELPER} exited with {}", output.status)));
+pub(super) fn ask<T: DeserializeOwned>(request: &Request) -> Option<String> {
+    if bundled_helper_missing() {
+        return Some(HELPER_MISSING.to_owned());
     }
-    let response = String::from_utf8(output.stdout).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-    let complete = match request {
-        Request::Inspect { .. } => serde_json::from_str::<ProjectFiles>(&response).is_ok(),
-        Request::Search { .. } => serde_json::from_str::<SearchResult>(&response).is_ok(),
-    };
-    if complete { Ok(response) } else { Err(io::ErrorKind::InvalidData.into()) }
+    let input = serde_json::to_vec(request).ok()?;
+    let mut child = Command::new(helper_path().ok()?).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?;
+    let written = child.stdin.take()?.write_all(&input);
+    let output = child.wait_with_output().ok()?;
+    written.ok()?;
+    output.status.success().then_some(())?;
+    let response = String::from_utf8(output.stdout).ok()?;
+    serde_json::from_str::<T>(&response).ok()?;
+    Some(response)
 }
 
 pub fn serve() -> io::Result<()> {
-    let mut input = String::new();
-    io::stdin().read_to_string(&mut input)?;
-    let request: Request = serde_json::from_str(&input).map_err(io::Error::from)?;
-    if !request.is_valid() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let (Request::Inspect { root, .. } | Request::Search { root, .. }) = &request;
-    let root = match Root::open(Path::new(root)) {
-        Ok(root) => root,
-        Err(_) => return io::stdout().write_all(UNAVAILABLE.as_bytes()),
+    let request: Request = serde_json::from_reader(io::stdin().lock())?;
+    let path = match &request {
+        Request::Inspect { root, segments, read } if valid_path(segments, *read) => root,
+        Request::Search { root, query } if valid_search_query(query) => root,
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
-    sandbox::confine(&root.canonical_path()?)?;
+    let Ok(root) = Root::open(path) else {
+        return io::stdout().write_all(UNAVAILABLE.as_bytes());
+    };
+    root.confine()?;
     let response = match request {
-        Request::Inspect { segments, read, .. } => inspect_root(&root, &segments, read),
-        Request::Search { query, .. } => search_root(&root, &query),
+        Request::Inspect { segments, read, .. } => operations::inspect_root(&root, &segments, read),
+        Request::Search { query, .. } => operations::search_root(&root, &query),
     };
     io::stdout().write_all(response.as_bytes())
 }

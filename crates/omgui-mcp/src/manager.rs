@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use omgui_base_api::surface::SurfaceUri;
 use omgui_util_api::LockExt;
-use omgui_util_api::error::{Errc, Error, Result, fail};
+use omgui_util_api::error::{Context, Errc, Error, OrCode, Result, fail};
 use omgui_exec::exec::StderrTail;
 use omgui_workload::{Owner, track_tokio};
 use rmcp::model::{
@@ -487,11 +487,10 @@ async fn connect<H: ClientHandler>(spec: &ServerSpec, handler: H, http: &reqwest
 }
 
 fn http_client() -> Result<reqwest::Client> {
-    let failed = |e: &dyn std::fmt::Display| omgui_util_api::error::err(Errc::Internal, format!("building the HTTP client: {e}"));
     let mut tls = omgui_tls::client_config()?;
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     let builder = reqwest::Client::builder().tls_backend_preconfigured(tls).pool_max_idle_per_host(0);
-    builder.redirect(reqwest::redirect::Policy::none()).build().map_err(|e| failed(&e))
+    builder.redirect(reqwest::redirect::Policy::none()).build().or_code(Errc::Internal).context("building the HTTP client")
 }
 
 #[cfg(test)]
