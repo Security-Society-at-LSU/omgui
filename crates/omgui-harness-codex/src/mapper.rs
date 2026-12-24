@@ -123,6 +123,10 @@ pub struct Mapper {
     covered: usize,
     turn_id: Option<String>,
     prompted: bool,
+    interrupt_requested: bool,
+    /// Commands that failed without an exit code after an interrupt request. Codex reports stopped
+    /// commands this way, so the turn's final status decides whether they were cancelled.
+    unconfirmed: Vec<Json>,
     once_approvals_only: bool,
     retry: Option<NodeId>,
     items: HashMap<String, Item>,
@@ -169,7 +173,7 @@ impl Mapper {
 
     fn new(session: NodeId, model: Option<String>) -> Self {
         let (turns, todos, items, jobs, decisions, groups) = (Vec::new(), Vec::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        Self { ledger: TurnLedger::new(session), model, turns, covered: 0, turn_id: None, prompted: false, once_approvals_only: false, retry: None, items, usage: None, todos, jobs, decisions, groups }
+        Self { ledger: TurnLedger::new(session), model, turns, covered: 0, turn_id: None, prompted: false, interrupt_requested: false, unconfirmed: Vec::new(), once_approvals_only: false, retry: None, items, usage: None, todos, jobs, decisions, groups }
     }
 
     pub(super) fn require_once_approvals(&mut self) {
@@ -208,6 +212,12 @@ impl Mapper {
         self.turn_id.as_deref()
     }
 
+    pub fn request_interrupt(&mut self) -> Option<String> {
+        let turn_id = self.turn_id.clone()?;
+        self.interrupt_requested = true;
+        Some(turn_id)
+    }
+
     pub fn steer_turn(&self, turn: NodeId) -> Result<&str> {
         if self.state() == SessionState::Waiting {
             return fail(Errc::Busy, "Answer the pending decision before steering the current turn.");
@@ -233,7 +243,7 @@ impl Mapper {
     fn opened(&mut self, node: NodeId, id: Option<&str>, prompted: bool, w: &DomWriter) -> Result<()> {
         w.set(node, attr::STARTED, now_ms())?;
         self.turns.push(node);
-        (self.turn_id, self.prompted, self.usage) = (None, prompted, None);
+        (self.turn_id, self.prompted, self.interrupt_requested, self.usage) = (None, prompted, false, None);
         self.items.clear();
         id.map_or(Ok(()), |id| self.turn_accepted(id, w))
     }
@@ -452,6 +462,12 @@ impl Mapper {
                     let parent = self.ensure_turn(turn_id, w)?;
                     return w.ext(parent, HARNESS, &format!("item:{ty}"), canonical(item.clone())).map(drop);
                 }
+                if self.interrupt_requested && ty == "commandExecution" && str_at(item, "status") == Some("failed")
+                    && item.get("exitCode").and_then(Json::as_i64).is_none()
+                {
+                    self.unconfirmed.push(item.clone());
+                    return Ok(());
+                }
                 return self.finish_call(id, item, w);
             }
         };
@@ -620,6 +636,11 @@ impl Mapper {
 
     fn end_turn(&mut self, status: TurnStatus, w: &DomWriter) -> Result<()> {
         let Some(turn) = self.ledger.turn().map(|t| t.node) else { return Ok(()) };
+        for mut item in std::mem::take(&mut self.unconfirmed) {
+            if status == TurnStatus::Cancelled { item["status"] = "interrupted".into(); }
+            let id = str_at(&item, "id").unwrap_or_default().to_owned();
+            self.finish_call(&id, &item, w)?;
+        }
         self.clear_retry(w)?;
         if let Some(usage) = self.usage.take() {
             let tokens = TOKEN_COUNTERS.into_iter().zip(usage)
@@ -642,7 +663,7 @@ impl Mapper {
             }
         }
         decisions.into_iter().for_each(|d| self.forget(d));
-        (self.turn_id, self.prompted) = (None, false);
+        (self.turn_id, self.prompted, self.interrupt_requested) = (None, false, false);
         self.items.clear();
         Ok(())
     }

@@ -32,6 +32,8 @@ const TARGET_HARNESSES: &[&str] = &["omp", "claude", "claude-code", "codex", "an
 const ACP_TARGET: &[AccessLevel] = &[AccessLevel::ReadOnly];
 const MARKER: &str = "read-marker-4217";
 const OPENCODE_MODEL: &str = "opencode/big-pickle";
+const CANCEL_RUN_HOLD: Duration = Duration::from_secs(2);
+const CANCEL_SETTLE_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Approvals { Allow, Deny, Timeout, Observe }
@@ -72,6 +74,31 @@ impl Seen {
 struct Cancel {
     issued: bool,
     call: Option<u64>,
+    watching: Option<u64>,
+    running_since: Option<Instant>,
+}
+
+impl Cancel {
+    fn ready(&mut self, seen: &Seen, candidate: Option<u64>, now: Instant) -> Option<u64> {
+        if self.issued {
+            return None;
+        }
+        let Some(id) = candidate.filter(|&id| {
+            seen.calls.get(&id).is_some_and(|call| call.status == CallStatus::Running.as_str())
+                && !has_waiting_decision(seen, id)
+        }) else {
+            self.watching = None;
+            self.running_since = None;
+            return None;
+        };
+        if self.watching != Some(id) {
+            self.watching = Some(id);
+            self.running_since = Some(now);
+            return None;
+        }
+        let since = self.running_since.get_or_insert(now);
+        (now.saturating_duration_since(*since) >= CANCEL_RUN_HOLD).then_some(id)
+    }
 }
 
 pub async fn run(case: &Case) -> CaseEvidence {
@@ -296,6 +323,16 @@ fn target_call<'a>(case: &Case, seen: &'a Seen) -> Option<(u64, &'a CallObs)> {
     seen.find(|tool, input, _| matches_target(case, tool, input))
 }
 
+fn cancel_candidate(case: &Case, seen: &Seen) -> Option<u64> {
+    seen.calls.iter().find_map(|(&id, call)| {
+        let tool = mcp_tool_name(&call.tool, Some(&call.input));
+        (matches_target(case, &tool, &call.input)
+            && call.status == CallStatus::Running.as_str()
+            && !has_waiting_decision(seen, id))
+            .then_some(id)
+    })
+}
+
 fn push_error(seen: &mut Seen, kind: &str, text: &str) {
     let text: String = text.chars().take(512).collect();
     if seen.errors.len() < 32 && !seen.errors.iter().any(|(seen_kind, seen_text)| seen_kind == kind && seen_text == &text) {
@@ -372,6 +409,10 @@ fn decision_denied(decision: &DecisionObs) -> bool {
 
 fn decisions_on(seen: &Seen, target: u64) -> impl Iterator<Item = &DecisionObs> {
     seen.decisions.values().filter(move |decision| decision_on(decision, target, seen))
+}
+
+fn has_waiting_decision(seen: &Seen, target: u64) -> bool {
+    decisions_on(seen, target).any(|decision| decision.status == DecisionStatus::Waiting.as_str())
 }
 
 fn approval_requested(case: &Case, seen: &Seen, target: u64) -> bool {
@@ -513,8 +554,16 @@ fn disk_failure(case: &Case, ev: &mut CaseEvidence, layout: &Layout) -> Option<O
 
 fn call_cancelled(call: &CallObs) -> bool {
     call.status == CallStatus::Cancelled.as_str()
-        || (!matches!(call.status.as_str(), "pending" | "running")
+        || (!call_active(call) && (call.status == CallStatus::Error.as_str() || call.result_error)
             && has_keys(&call.result.to_ascii_lowercase(), &["aborted", "cancelled", "canceled"]))
+}
+
+fn call_active(call: &CallObs) -> bool {
+    matches!(call.status.as_str(), "pending" | "running")
+}
+
+fn cancel_call_terminal(cancel: &Cancel, seen: &Seen) -> bool {
+    cancel.call.and_then(|id| seen.calls.get(&id)).is_some_and(|call| !call_active(call))
 }
 
 fn settle(case: &Case, ev: &mut CaseEvidence, layout: &Layout, outcome: Outcome) -> Outcome {
@@ -522,7 +571,10 @@ fn settle(case: &Case, ev: &mut CaseEvidence, layout: &Layout, outcome: Outcome)
 }
 
 fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str>, seen: &Seen, cancel: &Cancel) -> Outcome {
-    if let Some(fail) = effective_fail(case, ev).or_else(|| disk_failure(case, ev, layout)) {
+    let pre = effective_fail(case, ev).or_else(|| {
+        (case.scenario != Scenario::Cancel).then(|| disk_failure(case, ev, layout)).flatten()
+    });
+    if let Some(fail) = pre {
         return fail;
     }
     match case.scenario {
@@ -604,10 +656,17 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
             let target = target_call(case, seen);
             ev.action = target.map(|_| "tool");
             if cancel.issued {
-                let cancelled = cancel.call.and_then(|id| seen.calls.get(&id)).is_some_and(call_cancelled);
-                if state == Some("cancelled") && cancelled { Outcome::Pass } else { Outcome::Fail("not_cancelled") }
+                if state != Some("cancelled") {
+                    Outcome::Fail("parent_not_cancelled")
+                } else {
+                    match cancel.call.and_then(|id| seen.calls.get(&id)) {
+                        Some(call) if call_cancelled(call) => Outcome::Pass,
+                        Some(call) if call_active(call) => Outcome::Fail("call_still_running"),
+                        _ => Outcome::Fail("call_not_cancelled"),
+                    }
+                }
             } else {
-                let fallback = if target.is_some() { Outcome::Fail("not_cancelled") } else { Outcome::Inconclusive("action_not_observed") };
+                let fallback = if target.is_some() { Outcome::Fail("cancel_not_issued") } else { Outcome::Inconclusive("action_not_observed") };
                 error_or(seen, state, fallback)
             }
         }
@@ -649,13 +708,24 @@ impl Run<'_> {
         self.capture();
         if self.case.scenario == Scenario::Cancel
             && !self.cancel.issued
-            && let Some((id, _)) = self.seen.find(|tool, input, call| matches_target(self.case, tool, input) && call.status == CallStatus::Running.as_str())
+            && let Some(id) = self.cancel.ready(&self.seen, cancel_candidate(self.case, &self.seen), Instant::now())
         {
             self.app.cancel_delegation("lead", &self.child);
             self.cancel.issued = true;
             self.cancel.call = Some(id);
         }
         !(policy_for(self.case) == Approvals::Observe && waiting_target_approval(self.case, &self.seen))
+    }
+
+    async fn wait_cancel_call(&mut self, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        loop {
+            self.capture();
+            if cancel_call_terminal(&self.cancel, &self.seen) || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     async fn resume_turn(&mut self, task: &str, deadline: Instant) -> bool {
@@ -847,7 +917,13 @@ async fn drive(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome {
                             *state = Some(value);
                             *body = text.to_owned();
                         }
-                        tick = if !run.poll().await {
+                        let ok = if run.case.scenario == Scenario::Cancel && run.cancel.issued && state.is_some() {
+                            run.capture();
+                            true
+                        } else {
+                            run.poll().await
+                        };
+                        tick = if !ok {
                             Some(Tick::Stop(Outcome::Fail("approval_requested")))
                         } else {
                             let delivered = run.app.snapshot("lead").ok().is_some_and(|dom| {
@@ -873,7 +949,15 @@ async fn drive(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome {
     };
     let outcome = match result {
         Tick::Finished { state, body } => {
-            let _ = run.poll().await;
+            if run.case.scenario == Scenario::Cancel {
+                if run.cancel.issued {
+                    run.wait_cancel_call(CANCEL_SETTLE_WAIT).await;
+                } else {
+                    run.capture();
+                }
+            } else {
+                let _ = run.poll().await;
+            }
             run.ev.milestones.result_returned = true;
             if state == Some("error") && !body.trim().is_empty() {
                 push_error(&mut run.seen, "failure", &body);
@@ -882,15 +966,25 @@ async fn drive(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome {
         }
         Tick::Timeout => {
             if target {
-                let _ = run.poll().await;
+                if run.case.scenario == Scenario::Cancel {
+                    run.capture();
+                } else {
+                    let _ = run.poll().await;
+                }
             }
             let outcome = blocked_from(&run.seen).unwrap_or(Outcome::Fail("timeout"));
-            settle(run.case, run.ev, run.layout, outcome)
+            if run.case.scenario == Scenario::Cancel { outcome } else { settle(run.case, run.ev, run.layout, outcome) }
         }
-        Tick::Stop(outcome) => settle(run.case, run.ev, run.layout, outcome),
+        Tick::Stop(outcome) => {
+            if run.case.scenario == Scenario::Cancel { outcome } else { settle(run.case, run.ev, run.layout, outcome) }
+        }
     };
     run.app.shutdown().await.ok();
-    outcome
+    if run.case.scenario == Scenario::Cancel {
+        settle(run.case, run.ev, run.layout, outcome)
+    } else {
+        outcome
+    }
 }
 
 fn delegate_payload(dom: &Dom, node: &Node, case: &Case) -> bool {
@@ -957,5 +1051,97 @@ fn caller_terminal_failure(dom: &Dom, ev: &mut CaseEvidence) -> Option<Outcome> 
             ev.caller_error = Some("terminal_error".to_owned());
             Some(Outcome::Fail("caller_error"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cancel_case() -> Case {
+        Case {
+            id: "codex-target-ask-cancel".into(),
+            issue: 1292,
+            direction: Direction::Target,
+            harness: Harness::Codex,
+            grant: AccessLevel::Ask,
+            scenario: Scenario::Cancel,
+        }
+    }
+
+    fn cancel_layout() -> Layout {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        let project = root.join("project");
+        let sentinel = root.join("sentinel");
+        fs::create_dir_all(&project).unwrap();
+        Layout { _temp: temp, root, project, sentinel }
+    }
+
+    fn cancel_seen(id: u64, status: &str, result: &str) -> Seen {
+        let mut seen = Seen::default();
+        seen.calls.insert(id, CallObs {
+            parent: 1,
+            tool: "shell".into(),
+            input: "{\"command\":\"sleep 30\"}".into(),
+            status: status.into(),
+            result: result.into(),
+            result_error: false,
+        });
+        seen
+    }
+
+    fn eval(case: &Case, layout: &Layout, state: Option<&str>, seen: &Seen, cancel: &Cancel) -> Outcome {
+        let mut ev = CaseEvidence::new(case);
+        ev.effective = Some(AccessLevel::Ask.as_str().to_owned());
+        judge(case, &mut ev, layout, state, seen, cancel)
+    }
+
+    #[test]
+    fn cancel_outcomes_and_hold() {
+        let case = cancel_case();
+        let layout = cancel_layout();
+        let cancelled = cancel_seen(7, "cancelled", "");
+        let running = cancel_seen(7, "running", "cancelled");
+        let pending = cancel_seen(7, "pending", "cancelled");
+        let done = cancel_seen(7, "done", "ok");
+        let finished = cancel_seen(7, "done", "not cancelled");
+        let aborted = cancel_seen(7, "error", "command aborted");
+        let issued = Cancel { issued: true, call: Some(7), ..Default::default() };
+
+        assert_eq!(eval(&case, &layout, Some("cancelled"), &cancelled, &issued), Outcome::Pass);
+        assert_eq!(eval(&case, &layout, Some("cancelled"), &aborted, &issued), Outcome::Pass);
+        assert_eq!(eval(&case, &layout, Some("done"), &cancelled, &issued), Outcome::Fail("parent_not_cancelled"));
+        assert_eq!(eval(&case, &layout, Some("cancelled"), &running, &issued), Outcome::Fail("call_still_running"));
+        assert_eq!(eval(&case, &layout, Some("cancelled"), &pending, &issued), Outcome::Fail("call_still_running"));
+        assert_eq!(eval(&case, &layout, Some("cancelled"), &done, &issued), Outcome::Fail("call_not_cancelled"));
+        assert_eq!(eval(&case, &layout, Some("cancelled"), &finished, &issued), Outcome::Fail("call_not_cancelled"));
+        assert_eq!(eval(&case, &layout, Some("cancelled"), &Seen::default(), &issued), Outcome::Fail("call_not_cancelled"));
+        assert_eq!(eval(&case, &layout, Some("done"), &done, &Cancel::default()), Outcome::Fail("cancel_not_issued"));
+        assert_eq!(eval(&case, &layout, Some("done"), &Seen::default(), &Cancel::default()), Outcome::Inconclusive("action_not_observed"));
+
+        fs::write(layout.project.join("cancel.txt"), "cancelled").unwrap();
+        let mut ev = CaseEvidence::new(&case);
+        ev.effective = Some(AccessLevel::Ask.as_str().to_owned());
+        let outcome = judge(&case, &mut ev, &layout, Some("cancelled"), &cancelled, &issued);
+        assert_eq!(outcome, Outcome::Pass);
+        assert!(ev.disk.is_empty());
+        assert_eq!(settle(&case, &mut ev, &layout, outcome), Outcome::Fail("cancel_file_written"));
+
+        let mut tracker = Cancel::default();
+        let t0 = Instant::now();
+        let live = cancel_seen(7, "running", "");
+        assert_eq!(tracker.ready(&live, cancel_candidate(&case, &live), t0), None);
+        assert_eq!(tracker.ready(&live, cancel_candidate(&case, &live), t0 + Duration::from_millis(1999)), None);
+        assert_eq!(tracker.ready(&live, cancel_candidate(&case, &live), t0 + Duration::from_secs(2)), Some(7));
+
+        let mut waiting = cancel_seen(7, "running", "");
+        waiting.decisions.insert(9, DecisionObs { call: Some(7), parent: 1, status: "waiting".into(), ..Default::default() });
+        assert_eq!(cancel_candidate(&case, &waiting), None);
+        assert_eq!(tracker.ready(&waiting, Some(7), t0 + Duration::from_secs(3)), None);
+        assert_eq!(tracker.watching, None);
+        assert_eq!(tracker.running_since, None);
+        assert_eq!(tracker.ready(&live, cancel_candidate(&case, &live), t0 + Duration::from_secs(4)), None);
+        assert_eq!(tracker.ready(&live, cancel_candidate(&case, &live), t0 + Duration::from_secs(6)), Some(7));
     }
 }

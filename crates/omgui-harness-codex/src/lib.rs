@@ -541,7 +541,7 @@ impl HarnessSession for CodexSession {
     }
 
     async fn interrupt(&self) -> Result<()> {
-        let Some(turn_id) = self.shared.mapped(|m, _| Ok(m.turn_id().map(str::to_owned)))? else { return Ok(()) };
+        let Some(turn_id) = self.shared.mapped(|m, _| Ok(m.request_interrupt()))? else { return Ok(()) };
         self.request("turn/interrupt", json!({ "threadId": self.thread_id.as_ref(), "turnId": turn_id })).await.map(drop)
     }
 
