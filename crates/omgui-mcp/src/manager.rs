@@ -1,13 +1,12 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use omgui_base_api::surface::SurfaceUri;
 use omgui_util_api::LockExt;
-use omgui_util_api::error::{Errc, Error, Result, fail};
-use omgui_exec::exec::StderrTail;
-use omgui_workload::{Owner, track_tokio};
+use omgui_util_api::error::{Context, Errc, Error, OrCode, Result, fail};
+use omgui_exec::exec::{self, StderrTail};
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation, JsonObject, ReadResourceRequestParams, Resource,
     ResourceContents, Tool,
@@ -16,10 +15,9 @@ use rmcp::service::{NotificationContext, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{ClientHandler, Peer, RoleClient, ServiceExt};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::Filter;
 use crate::spec::ServerSpec;
@@ -68,28 +66,11 @@ pub enum Event {
     Removed { server: String },
 }
 
-#[derive(Clone, Debug)]
-pub struct ServerView {
-    pub spec: ServerSpec,
-    pub status: Status,
-    pub tools: Vec<ToolView>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ToolView {
-    pub tool: Tool,
-    pub allowed: bool,
-}
-
-pub fn surface_uri(resource: &Resource) -> Option<SurfaceUri> {
-    resource.uri.parse().ok()
-}
-
-fn unknown(name: &str) -> Error {
+pub(crate) fn unknown(name: &str) -> Error {
     omgui_util_api::error::err(Errc::NotFound, format!("no server named `{name}`"))
 }
 
-fn taken(name: &str) -> Error {
+pub(crate) fn taken(name: &str) -> Error {
     omgui_util_api::error::err(Errc::AlreadyExists, format!("a server named `{name}` already exists"))
 }
 
@@ -110,9 +91,23 @@ struct Inner {
 }
 
 struct Entry {
-    spec: ServerSpec,
+    spec: Arc<ServerSpec>,
     shared: Arc<Shared>,
-    run: Option<(CancellationToken, JoinHandle<()>)>,
+    run: Option<(DropGuard, JoinHandle<()>)>,
+}
+
+impl Entry {
+    fn start(&mut self, owner: &Inner) {
+        if !self.spec.enabled { Arc::make_mut(&mut self.spec).enabled = true; }
+        if self.run.as_ref().is_some_and(|(_, task)| !task.is_finished()) { return; }
+        let stop = CancellationToken::new();
+        let run = self.shared.clone().supervise(self.spec.clone(), owner.http.clone(), owner.options.clone(), stop.clone());
+        self.run = Some((stop.drop_guard(), tokio::spawn(run)));
+    }
+
+    fn cancel(&mut self) -> Option<JoinHandle<()>> {
+        self.run.take().map(|(_, task)| task)
+    }
 }
 
 struct Shared {
@@ -134,9 +129,7 @@ impl Shared {
     }
 }
 
-struct Client(Arc<Shared>);
-
-impl ClientHandler for Client {
+impl ClientHandler for Shared {
     fn get_info(&self) -> ClientConfig {
         ClientConfig::new(ClientCapabilities::default(), Implementation::new("omgui", env!("CARGO_PKG_VERSION")))
     }
@@ -144,15 +137,15 @@ impl ClientHandler for Client {
     async fn on_tool_list_changed(&self, context: NotificationContext<RoleClient>) {
         match context.peer.list_all_tools().await {
             Ok(tools) => {
-                *self.0.tools.locked() = tools.into();
-                let _ = self.0.events.send(Event::ToolsChanged { server: self.0.name.clone() });
+                *self.tools.locked() = tools.into();
+                let _ = self.events.send(Event::ToolsChanged { server: self.name.clone() });
             }
-            Err(e) => tracing::warn!(server = self.0.name, "relisting tools: {e}"),
+            Err(e) => tracing::warn!(server = self.name, "relisting tools: {e}"),
         }
     }
 
     async fn on_resource_list_changed(&self, _context: NotificationContext<RoleClient>) {
-        let _ = self.0.events.send(Event::ResourcesChanged { server: self.0.name.clone() });
+        let _ = self.events.send(Event::ResourcesChanged { server: self.name.clone() });
     }
 }
 
@@ -162,20 +155,24 @@ impl Manager {
     }
 
     pub(crate) fn with_http(options: Options, http: reqwest::Client) -> Self {
-        let (events, _) = broadcast::channel(256);
-        Self { inner: Arc::new(Inner { servers: Mutex::default(), events, options, http }) }
+        Self { inner: Arc::new(Inner { servers: Mutex::default(), events: broadcast::Sender::new(256), options, http }) }
     }
 
     pub fn events(&self) -> broadcast::Receiver<Event> {
         self.inner.events.subscribe()
     }
 
-    pub fn add(&self, spec: ServerSpec) -> Result<()> {
+    pub fn add(&self, spec: impl Into<Arc<ServerSpec>>) -> Result<()> {
+        let spec = spec.into();
         spec.validate()?;
+        self.insert(spec)
+    }
+
+    fn insert(&self, spec: Arc<ServerSpec>) -> Result<()> {
         let mut servers = self.inner.servers.locked();
-        if servers.contains_key(&spec.name) {
+        let std::collections::btree_map::Entry::Vacant(slot) = servers.entry(spec.name.clone()) else {
             return Err(taken(&spec.name));
-        }
+        };
         let shared = Arc::new(Shared {
             name: spec.name.clone(),
             status: watch::Sender::new(Status::Stopped),
@@ -184,49 +181,43 @@ impl Manager {
             events: self.inner.events.clone(),
         });
         let mut entry = Entry { spec, shared, run: None };
-        if entry.spec.enabled {
-            entry.run = Some(self.spawn(&entry));
-        }
-        servers.insert(entry.spec.name.clone(), entry);
+        if entry.spec.enabled { entry.start(&self.inner); }
+        slot.insert(entry);
         Ok(())
     }
 
     pub async fn remove(&self, name: &str) -> Result<ServerSpec> {
-        let entry = self.inner.servers.locked().remove(name).ok_or_else(|| unknown(name))?;
-        finish(entry.run).await;
-        let _ = self.inner.events.send(Event::Removed { server: name.to_owned() });
-        Ok(entry.spec)
+        self.remove_if_present(name).await.map(Arc::unwrap_or_clone).ok_or_else(|| unknown(name))
     }
 
-    pub async fn replace(&self, name: &str, spec: ServerSpec) -> Result<()> {
+    pub(crate) async fn remove_if_present(&self, name: &str) -> Option<Arc<ServerSpec>> {
+        let mut entry = self.inner.servers.locked().remove(name)?;
+        if let Some(task) = entry.cancel() { let _ = task.await; }
+        let _ = self.inner.events.send(Event::Removed { server: name.to_owned() });
+        Some(entry.spec)
+    }
+
+    pub async fn replace(&self, name: &str, spec: impl Into<Arc<ServerSpec>>) -> Result<()> {
+        let spec = spec.into();
         spec.validate()?;
         if spec.name != name && self.inner.servers.locked().contains_key(&spec.name) {
             return Err(taken(&spec.name));
         }
-        match self.remove(name).await {
-            Err(e) if e.code != Errc::NotFound => Err(e),
-            _ => self.add(spec),
-        }
+        self.remove_if_present(name).await;
+        self.insert(spec)
     }
 
     pub fn start(&self, name: &str) -> Result<()> {
-        let mut servers = self.inner.servers.locked();
-        let entry = servers.get_mut(name).ok_or_else(|| unknown(name))?;
-        entry.spec.enabled = true;
-        if entry.run.as_ref().is_none_or(|(_, task)| task.is_finished()) {
-            entry.run = Some(self.spawn(entry));
-        }
+        self.inner.servers.locked().get_mut(name).ok_or_else(|| unknown(name))?.start(&self.inner);
         Ok(())
     }
 
     pub async fn stop(&self, name: &str) -> Result<()> {
-        let run = {
-            let mut servers = self.inner.servers.locked();
-            let entry = servers.get_mut(name).ok_or_else(|| unknown(name))?;
-            entry.spec.enabled = false;
-            entry.run.take()
-        };
-        finish(run).await;
+        let run = self.inner.servers.locked().get_mut(name).map(|entry| {
+            if entry.spec.enabled { Arc::make_mut(&mut entry.spec).enabled = false; }
+            entry.cancel()
+        }).ok_or_else(|| unknown(name))?;
+        if let Some(task) = run { let _ = task.await; }
         Ok(())
     }
 
@@ -236,15 +227,14 @@ impl Manager {
     }
 
     pub async fn shutdown(&self) {
-        let runs: Vec<_> = self.inner.servers.locked().values_mut().filter_map(|entry| entry.run.take()).collect();
-        runs.iter().for_each(|(stop, _)| stop.cancel());
-        for (_, task) in runs {
+        let tasks: Vec<_> = self.inner.servers.locked().values_mut().filter_map(Entry::cancel).collect();
+        for task in tasks {
             let _ = task.await;
         }
     }
 
     pub fn specs(&self) -> Vec<ServerSpec> {
-        self.inner.servers.locked().values().map(|entry| entry.spec.clone()).collect()
+        self.inner.servers.locked().values().map(|entry| (*entry.spec).clone()).collect()
     }
 
     pub fn status(&self, name: &str) -> Option<Status> {
@@ -262,14 +252,13 @@ impl Manager {
             .collect()
     }
 
-    pub fn view(&self, filter: &Filter) -> Vec<ServerView> {
-        let servers = self.inner.servers.locked();
-        let view = |entry: &Entry| {
+    pub fn catalog<R>(&self, project: impl Fn(&ServerSpec, Status, Arc<[Tool]>) -> R) -> Vec<R> {
+        let snapshots: Vec<_> = self.inner.servers.locked().values().map(|entry| {
             let tools = entry.shared.tools.locked().clone();
-            let tools = tools.iter().map(|tool| ToolView { allowed: filter(&entry.spec.name, &tool.name), tool: tool.clone() });
-            ServerView { spec: entry.spec.clone(), status: entry.shared.status.borrow().clone(), tools: tools.collect() }
-        };
-        servers.values().map(view).collect()
+            let status = entry.shared.status.borrow().clone();
+            (entry.spec.clone(), status, tools)
+        }).collect();
+        snapshots.into_iter().map(|(spec, status, tools)| project(&spec, status, tools)).collect()
     }
 
     pub fn tools(&self, server: &str, filter: &Filter) -> Result<Vec<Tool>> {
@@ -300,8 +289,12 @@ impl Manager {
     }
 
     pub async fn surfaces(&self, server: &str) -> Result<Vec<(SurfaceUri, Resource)>> {
+        self.map_surfaces(server, |uri, resource| (uri, resource)).await
+    }
+
+    pub(crate) async fn map_surfaces<T>(&self, server: &str, map: impl Fn(SurfaceUri, Resource) -> T) -> Result<Vec<T>> {
         let resources = self.list_resources(server).await?;
-        Ok(resources.into_iter().filter_map(|resource| Some((surface_uri(&resource)?, resource))).collect())
+        Ok(resources.into_iter().filter_map(|resource| Some(map(resource.uri.parse().ok()?, resource))).collect())
     }
 
     pub async fn probe(&self, spec: &ServerSpec) -> Result<Vec<Tool>> {
@@ -315,109 +308,55 @@ impl Manager {
     fn shared(&self, server: &str) -> Result<Arc<Shared>> {
         self.inner.servers.locked().get(server).map(|entry| entry.shared.clone()).ok_or_else(|| unknown(server))
     }
-
-    fn spawn(&self, entry: &Entry) -> (CancellationToken, JoinHandle<()>) {
-        let stop = CancellationToken::new();
-        let supervisor = Supervisor {
-            spec: entry.spec.clone(),
-            shared: entry.shared.clone(),
-            http: self.inner.http.clone(),
-            options: self.inner.options.clone(),
-            stop: stop.clone(),
-        };
-        (stop, tokio::spawn(supervisor.run()))
-    }
 }
 
-async fn finish(run: Option<(CancellationToken, JoinHandle<()>)>) {
-    if let Some((stop, task)) = run {
-        stop.cancel();
-        let _ = task.await;
-    }
-}
-
-impl Drop for Inner {
-    fn drop(&mut self) {
-        self.servers.locked().values().filter_map(|entry| entry.run.as_ref()).for_each(|(stop, _)| stop.cancel());
-    }
-}
-
-struct Supervisor {
-    spec: ServerSpec,
-    shared: Arc<Shared>,
-    http: reqwest::Client,
-    options: Options,
-    stop: CancellationToken,
-}
-
-impl Supervisor {
-    async fn run(self) {
+impl Shared {
+    async fn supervise(self: Arc<Self>, spec: Arc<ServerSpec>, http: reqwest::Client, options: Options, stop: CancellationToken) {
         let mut attempt = 0;
         loop {
-            self.shared.set_status(Status::Starting);
-            let connecting = connect(&self.spec, Client(self.shared.clone()), &self.http, self.options.connect_timeout);
-            let connected = tokio::select! {
-                () = self.stop.cancelled() => break,
-                connected = connecting => connected,
-            };
+            self.set_status(Status::Starting);
+            let connecting = connect(&spec, self.clone(), &http, options.connect_timeout);
+            let Some(connected) = stop.run_until_cancelled(connecting).await else { break };
             let failure = match connected {
                 Ok(connection) => {
                     let started = Instant::now();
-                    let Some(message) = self.serve(connection).await else { break };
-                    if started.elapsed() >= self.options.backoff.max {
+                    let Some(message) = self.run_service(connection, &stop).await else { break };
+                    if started.elapsed() >= options.backoff.max {
                         attempt = 0;
                     }
                     message
                 }
                 Err(e) => e.message,
             };
-            self.shared.set_status(Status::Error(failure));
-            let delay = self.options.backoff.delay(attempt);
+            self.set_status(Status::Error(failure));
+            let delay = options.backoff.delay(attempt);
             attempt = attempt.saturating_add(1);
-            tracing::info!(server = self.spec.name, "restarting in {delay:?}");
-            tokio::select! {
-                () = self.stop.cancelled() => break,
-                () = tokio::time::sleep(delay) => {}
-            }
+            tracing::info!(server = spec.name, "restarting in {delay:?}");
+            if stop.run_until_cancelled(tokio::time::sleep(delay)).await.is_none() { break; }
         }
-        self.shared.set_status(Status::Stopped);
+        self.set_status(Status::Stopped);
     }
 
-    async fn serve(&self, (mut service, stderr): Connection<Client>) -> Option<String> {
-        let listed = tokio::select! {
-            () = self.stop.cancelled() => {
-                let _ = service.close().await;
-                return None;
-            }
-            listed = service.list_all_tools() => listed,
+    async fn run_service(&self, (mut service, stderr): Connection<Arc<Self>>, stop: &CancellationToken) -> Option<String> {
+        let listed = stop.run_until_cancelled(service.list_all_tools()).await;
+        let Some(Ok(tools)) = listed else {
+            let _ = service.close().await;
+            return listed?.err().map(|error| format!("listing tools: {error}"));
         };
-        let tools = match listed {
-            Ok(tools) => tools,
-            Err(e) => {
-                let _ = service.close().await;
-                return Some(format!("listing tools: {e}"));
-            }
-        };
-        *self.shared.tools.locked() = tools.into();
-        *self.shared.peer.locked() = Some(service.peer().clone());
-        self.shared.set_status(Status::Running);
+        *self.tools.locked() = tools.into();
+        *self.peer.locked() = Some(service.peer().clone());
+        self.set_status(Status::Running);
 
         let cancel = service.cancellation_token();
-        let waiting = service.waiting();
-        tokio::pin!(waiting);
-        let stopped = tokio::select! {
-            _ = &mut waiting => false,
-            () = self.stop.cancelled() => {
-                cancel.cancel();
-                let _ = waiting.await;
-                true
-            }
-        };
-        *self.shared.peer.locked() = None;
-        *self.shared.tools.locked() = Arc::new([]);
-        if stopped {
-            return None;
+        let mut waiting = std::pin::pin!(service.waiting());
+        let exited = stop.run_until_cancelled(&mut waiting).await.map(drop);
+        if exited.is_none() {
+            cancel.cancel();
+            let _ = waiting.await;
         }
+        *self.peer.locked() = None;
+        *self.tools.locked() = Arc::new([]);
+        exited?;
         Some(match last_line(stderr).await {
             Some(line) => format!("the server exited: {line}"),
             None => "the server closed the connection".to_owned(),
@@ -430,47 +369,30 @@ type Connection<H> = (RunningService<RoleClient, H>, Option<StderrTail>);
 async fn last_line(stderr: Option<StderrTail>) -> Option<String> {
     let stderr = stderr?;
     let _ = tokio::time::timeout(STDERR_DRAIN, stderr.closed()).await;
-    stderr.joined().lines().rev().find(|line| !line.trim().is_empty()).map(str::to_owned)
-}
-
-fn logged(server: &str, stderr: impl AsyncRead + Unpin + Send + 'static) -> impl AsyncRead + Unpin + Send + 'static {
-    let (mut tx, rx) = tokio::io::duplex(8 << 10);
-    let server = server.to_owned();
-    tokio::spawn(async move {
-        let (mut reader, mut line) = (BufReader::new(stderr), Vec::new());
-        while reader.read_until(b'\n', &mut line).await.is_ok_and(|n| n > 0) {
-            tracing::debug!(server, "stderr: {}", String::from_utf8_lossy(&line).trim_end());
-            if tx.write_all(&line).await.is_err() {
-                break;
-            }
-            line.clear();
-        }
-    });
-    rx
+    stderr.last_nonempty()
 }
 
 async fn connect<H: ClientHandler>(spec: &ServerSpec, handler: H, http: &reqwest::Client, timeout: Duration) -> Result<Connection<H>> {
     let failed = |message: String| omgui_util_api::error::err(Errc::Io, format!("couldn't connect to `{}`: {message}", spec.name));
     let (serving, stderr) = match &spec.transport {
         McpTransport::Stdio { command: program, args, env } => {
-            let mut command = omgui_exec::exec::command_with_env(std::path::Path::new(program), env.iter());
+            let mut command = exec::command_with_env(std::path::Path::new(program), env.iter());
             command.args(args);
-            let command = track_tokio(command, Owner::Job(format!("MCP: {}", spec.name))).map_err(|e| failed(format!("can't run `{program}`: {e}")))?;
-            let mut command = command.wrapped();
+            let spawn_error = |e| failed(format!("can't run `{program}`: {e}"));
+            let mut command = exec::track_job(command, format!("MCP: {}", spec.name)).map_err(spawn_error)?.wrapped();
             crate::platform::tree(&mut command);
-            let (transport, stderr) = TokioChildProcess::builder(command)
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| failed(format!("can't run `{program}`: {e}")))?;
-            let stderr = stderr.map(|s| StderrTail::spawn(logged(&spec.name, s), 20));
+            let (transport, stderr) = TokioChildProcess::builder(command).stderr(Stdio::piped()).spawn().map_err(spawn_error)?;
+            let stderr = stderr.map(|s| {
+                let server = spec.name.clone();
+                StderrTail::spawn_filtered(s, 20, move |line| {
+                    tracing::debug!(server, "stderr: {}", String::from_utf8_lossy(line).trim_end());
+                    true
+                })
+            });
             (tokio::time::timeout(timeout, handler.serve(transport)).await, stderr)
         }
-        McpTransport::Http { url, headers: extra } => {
-            let mut headers = HashMap::with_capacity(extra.len());
-            for (name, value) in extra {
-                let bad = |e: &dyn std::fmt::Display| failed(format!("header `{name}`: {e}"));
-                headers.insert(http::HeaderName::from_bytes(name.as_bytes()).map_err(|e| bad(&e))?, http::HeaderValue::from_str(value).map_err(|e| bad(&e))?);
-            }
+        McpTransport::Http { url, headers } => {
+            let headers = headers.iter().map(|(key, value)| crate::spec::client_header(key, value)).collect::<Result<_>>()?;
             let config = StreamableHttpClientTransportConfig::with_uri(url.as_str()).custom_headers(headers);
             let transport = StreamableHttpClientTransport::with_client(http.clone(), config);
             (tokio::time::timeout(timeout, handler.serve(transport)).await, None)
@@ -487,11 +409,10 @@ async fn connect<H: ClientHandler>(spec: &ServerSpec, handler: H, http: &reqwest
 }
 
 fn http_client() -> Result<reqwest::Client> {
-    let failed = |e: &dyn std::fmt::Display| omgui_util_api::error::err(Errc::Internal, format!("building the HTTP client: {e}"));
     let mut tls = omgui_tls::client_config()?;
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     let builder = reqwest::Client::builder().tls_backend_preconfigured(tls).pool_max_idle_per_host(0);
-    builder.redirect(reqwest::redirect::Policy::none()).build().map_err(|e| failed(&e))
+    builder.redirect(reqwest::redirect::Policy::none()).build().or_code(Errc::Internal).context("building the HTTP client")
 }
 
 #[cfg(test)]

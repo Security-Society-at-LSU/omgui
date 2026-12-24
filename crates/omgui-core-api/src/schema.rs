@@ -1,5 +1,4 @@
 use crate::value::{Value, ValueType};
-use crate::{DecisionKind, SurfaceMode};
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -10,77 +9,51 @@ pub const EXTENSION_PREFIX: &str = "x-";
 
 macro_rules! schema {
     (
-        enums { $($enum_name:ident { $($variant:ident => $text:literal),+ $(,)? })* }
+        enums { $($(#[$meta:meta])* $enum_name:ident { $($variant:ident => $text:literal),+ $(,)? })* }
         attrs { $($attr:ident = $attr_name:literal),* $(,)? }
         $($kind:ident = $tag:literal under $parents:tt $(, open = $open:literal)? {
             $($q:ident $name:ident : $ty:ident $(($enum:ident))?),* $(,)?
         })*
     ) => {
         $(
+            $(#[$meta])*
             #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
             pub enum $enum_name { $(#[serde(rename = $text)] $variant),+ }
 
-            impl $enum_name {
-                pub const ALL: &'static [Self] = &[$(Self::$variant),+];
-                pub const COUNT: usize = Self::ALL.len();
-                pub const VALUES: &'static [&'static str] = &[$($text),+];
-
-                pub const fn as_str(self) -> &'static str { match self { $(Self::$variant => $text),+ } }
-                pub fn parse(text: &str) -> Option<Self> { match text { $($text => Some(Self::$variant),)+ _ => None } }
-            }
-
-            impl std::str::FromStr for $enum_name {
-                type Err = String;
-                fn from_str(text: &str) -> Result<Self, String> { Self::parse(text).ok_or_else(|| format!("unknown {} `{text}`", stringify!($enum_name))) }
-            }
-
-            impl std::fmt::Display for $enum_name {
-                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.as_str()) }
-            }
-
-            impl From<$enum_name> for Value {
-                fn from(v: $enum_name) -> Self { Value::Str(v.as_str().to_owned()) }
-            }
+            omgui_util_api::str_enum!(@traits $enum_name { $($variant => $text),+ });
+            impl_from!($enum_name => &'static str, |v| v.as_str());
+            impl_from!($enum_name => Value, |v| Value::from(v.as_str()));
         )*
 
+        pub(crate) mod enums { pub use super::{$($enum_name),*}; }
         pub mod attr { $(pub const $attr: &str = $attr_name;)* }
 
         #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
         pub enum ElementKind { $($kind),* }
 
+        omgui_util_api::str_enum!(@names ElementKind { $($kind => $tag),* });
+        impl_from!(ElementKind => Value, |v| Value::from(v.as_str()));
         impl ElementKind {
-            pub const ALL: &'static [ElementKind] = &[$(ElementKind::$kind),*];
-
-            pub const fn as_str(self) -> &'static str {
-                match self { $(ElementKind::$kind => $tag),* }
-            }
-
-            pub fn parse(text: &str) -> Option<Self> {
-                match text { $($tag => Some(ElementKind::$kind),)* _ => None }
-            }
-
             pub fn spec(self) -> &'static ElementSpec {
                 match self {$(
-                    ElementKind::$kind => {
-                        static SPEC: ElementSpec = ElementSpec {
-                            kind: ElementKind::$kind,
-                            parents: schema!(@parents $parents),
-                            attrs: &[$(AttrSpec {
-                                name: attr::$name,
-                                ty: ValueType::$ty,
-                                required: schema!(@req $q),
-                                values: { let _v: &[&str] = &[]; $(let _v = schema!(@values $enum);)? _v },
-                            }),*],
-                            open: { let _o = false; $(let _o = $open;)? _o },
-                        };
-                        &SPEC
-                    }
+                    Self::$kind => &ElementSpec {
+                        kind: Self::$kind,
+                        parents: schema!(@parents $parents),
+                        attrs: &[$(AttrSpec {
+                            name: attr::$name,
+                            ty: ValueType::$ty,
+                            required: schema!(@req $q),
+                            values: schema!(@values $($enum)?),
+                        }),*],
+                        open: schema!(@open $($open)?),
+                    },
                 )*}
             }
         }
     };
-    (@values SurfaceMode) => { &["pixel", "document"] };
-    (@values DecisionKind) => { &["approval", "question", "plan", "form"] };
+    (@open) => { false };
+    (@open $open:literal) => { $open };
+    (@values) => { &[] };
     (@values $name:ident) => { $name::VALUES };
     (@parents *) => { ElementKind::ALL };
     (@parents [$($p:ident),*]) => { &[$(ElementKind::$p),*] };
@@ -95,10 +68,13 @@ schema! {
         MessageStatus { Streaming => "streaming", Done => "done", Error => "error", Cancelled => "cancelled" }
         TurnStatus { Running => "running", Waiting => "waiting", Done => "done", Error => "error", Cancelled => "cancelled" }
         CallStatus { Pending => "pending", Running => "running", Done => "done", Error => "error", Cancelled => "cancelled" }
+        #[non_exhaustive]
+        DecisionKind { Approval => "approval", Question => "question", Plan => "plan", Form => "form" }
         DecisionStatus { Waiting => "waiting", Answered => "answered", Expired => "expired", Cancelled => "cancelled" }
         JobKind { Shell => "shell", Subagent => "subagent" }
         JobStatus { Running => "running", Done => "done", Error => "error", Cancelled => "cancelled" }
         TodoState { Pending => "pending", InProgress => "in_progress", Blocked => "blocked", Done => "done", Cancelled => "cancelled" }
+        SurfaceMode { Pixel => "pixel", Document => "document" }
         SurfaceStatus { Open => "open", Closed => "closed" }
         SessionMode { Normal => "normal", Plan => "plan" }
     }
@@ -217,26 +193,6 @@ pub mod native_attr {
         OPENCODE_CHILD_SESSION = "x-native-session",
         OPENCODE_REVERT = "x-revert",
     }
-}
-
-impl From<ElementKind> for Value {
-    fn from(v: ElementKind) -> Self {
-        Value::Str(v.as_str().to_owned())
-    }
-}
-
-impl std::fmt::Display for ElementKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl From<SurfaceMode> for Value {
-    fn from(v: SurfaceMode) -> Self { Value::from(<&str>::from(v)) }
-}
-
-impl From<DecisionKind> for Value {
-    fn from(v: DecisionKind) -> Self { Value::from(<&str>::from(v)) }
 }
 
 #[derive(Debug)]

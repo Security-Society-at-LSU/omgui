@@ -14,10 +14,7 @@ fn latest_commands(dom: &Dom, since: NodeId, protocol: &str) -> Option<Vec<Json>
     if listed.str_attr(attr::HARNESS) != Some(protocol) { return None; }
     let mut raw: Json = serde_json::from_str(&listed.text).ok()?;
     let key = commands_key(&raw);
-    match raw.get_mut(key)?.take() {
-        Json::Array(commands) => Some(commands),
-        _ => None,
-    }
+    raw.get_mut(key)?.as_array_mut().map(std::mem::take)
 }
 
 pub fn latest_omp_commands(dom: &Dom, since: NodeId) -> Option<Vec<Json>> {
@@ -29,13 +26,11 @@ pub fn latest_acp_commands(dom: &Dom) -> Option<Vec<Json>> {
 }
 
 fn command(raw: Json) -> Option<Json> {
-    let raw = raw.as_object()?;
-    let name = raw.get("name")?.as_str()?;
-    let mut command = json!({ "name": name });
-    if let Some(description) = raw.get("description").and_then(Json::as_str) {
+    let mut command = json!({ "name": raw["name"].as_str()? });
+    if let Some(description) = raw["description"].as_str() {
         command["description"] = description.into();
     }
-    if let Some(hint) = raw.get("input").and_then(|input| input.get("hint")).and_then(Json::as_str) {
+    if let Some(hint) = raw["input"]["hint"].as_str() {
         command["input"] = json!({ "hint": hint });
     }
     Some(command)

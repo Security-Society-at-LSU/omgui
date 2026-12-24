@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
@@ -15,6 +15,7 @@ import {
   inspectPackagedApp,
   nativeOutputPaths,
   parseLinuxStat,
+  parsePsRows,
   redactText,
   removeIsolation,
   runProcess,
@@ -29,10 +30,11 @@ function temporary(t) {
 }
 
 function packagedFixture(t, platform = process.platform) {
-  const root = temporary(t);
+  const root = platform === 'darwin' ? join(temporary(t), 'Oh My GUI.app') : temporary(t);
   const name = platform === 'win32' ? 'omgui.exe' : 'omgui';
-  const executable = join(root, name);
-  const app = join(root, 'resources', 'app');
+  const executable = platform === 'darwin' ? join(root, 'Contents', 'MacOS', name) : join(root, name);
+  const app = platform === 'darwin' ? join(root, 'Contents', 'Resources', 'app') : join(root, 'resources', 'app');
+  mkdirSync(dirname(executable), { recursive: true });
   mkdirSync(join(app, 'dist', 'renderer'), { recursive: true });
   mkdirSync(join(app, 'native'), { recursive: true });
   writeFileSync(executable, 'binary', { mode: 0o755 });
@@ -62,7 +64,34 @@ test('executable validation requires an absolute platform executable', t => {
     assert.throws(() => validateExecutablePath(join(root, platform === 'win32' ? 'electron.exe' : 'electron'), platform), /Expected the extracted/);
     assert.throws(() => validateExecutablePath('', platform), /Usage/);
   }
-  assert.throws(() => validateExecutablePath(join(root, 'omgui'), 'darwin'), /Windows and Linux/);
+  const bundled = join(root, 'Oh My GUI.app', 'Contents', 'MacOS', 'omgui');
+  assert.equal(validateExecutablePath(bundled, 'darwin'), resolve(bundled));
+  assert.throws(() => validateExecutablePath(join(root, 'omgui'), 'darwin'), /inside an extracted \.app bundle/);
+  assert.throws(() => validateExecutablePath(join(root, 'omgui'), 'freebsd'), /Windows, Linux and macOS/);
+});
+
+if (process.platform !== 'win32') test('a macOS bundle is inspected from Contents/Resources/app and launched by its inner executable', async t => {
+  const fixture = packagedFixture(t, 'darwin');
+  const info = await inspectPackagedApp(fixture.executable, 'darwin');
+  assert.equal(info.root, fixture.root);
+  assert.equal(info.appDir, fixture.app);
+  assert.equal(info.launcher, join('Contents', 'MacOS', 'omgui'));
+  rmSync(join(fixture.app, 'native', 'omgui_app.node'));
+  await assert.rejects(() => inspectPackagedApp(fixture.executable, 'darwin'), /Contents\/Resources\/app\/native\/omgui_app\.node/);
+});
+
+test('macOS process rows keep command lines with spaces and find renderer descendants', () => {
+  const rows = parsePsRows([
+    '    1     0 /sbin/launchd',
+    '  500     1 /tmp/Oh My GUI.app/Contents/MacOS/omgui --user-data-dir=/tmp/x',
+    '  501   500 /tmp/Oh My GUI.app/Contents/Frameworks/Electron Helper (Renderer).app/Contents/MacOS/Electron Helper (Renderer) --type=renderer --lang=en-US',
+    '  502   501 /bin/sh -c true',
+    '  600     1 /usr/bin/other --type=renderer',
+    '',
+  ].join('\n'));
+  assert.equal(rows.length, 5);
+  assert.equal(rows[2].cmdline, '/tmp/Oh My GUI.app/Contents/Frameworks/Electron Helper (Renderer).app/Contents/MacOS/Electron Helper (Renderer) --type=renderer --lang=en-US');
+  assert.deepEqual(descendantRows(rows, 500).map(row => row.pid), [501, 502]);
 });
 
 test('packaged inspection requires the manifest, main, preload, renderer and native addon', async t => {
@@ -80,12 +109,13 @@ test('packaged inspection requires the manifest, main, preload, renderer and nat
   await assert.rejects(() => inspectPackagedApp(join(fixture.root, 'missing')), /does not exist/);
 });
 
+const appRoot = process.platform === 'darwin' ? 'Contents/Resources/app' : 'resources/app';
 for (const asset of ['workspace.js', 'workspace.css', 'temml.js']) {
   test(`packaged inspection rejects a missing shared ${asset}`, async t => {
     const { app, executable } = packagedFixture(t);
     rmSync(join(app, 'dist', 'renderer', asset));
     await assert.rejects(() => inspectPackagedApp(executable), {
-      message: `Missing packaged file: resources/app/dist/renderer/${asset}`,
+      message: `Missing packaged file: ${appRoot}/dist/renderer/${asset}`,
     });
   });
 }

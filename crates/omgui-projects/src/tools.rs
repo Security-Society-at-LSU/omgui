@@ -1,4 +1,4 @@
-use crate::sessions::{LiveSessions, blocking, is_excluded, not_found, session_project};
+use crate::sessions::{LiveSessions, require_session, blocking, is_excluded, not_found, session_project};
 use omgui_journal::shared::shared_text;
 use omgui_core_api::schema::is_shared_field;
 use omgui_tools_api::{CallCtx, ToolOutput, ToolSpec};
@@ -18,24 +18,18 @@ const BEFORE: usize = 60;
 const AFTER: usize = 120;
 
 pub(crate) fn tools(sessions: LiveSessions) -> Vec<ToolSpec> {
-    let s = sessions.clone();
-    let run_search = move |ctx: CallCtx, args: SearchArgs| {
-        let s = s.clone();
-        blocking(move || search(&s, &ctx.session_id, args))
-    };
-    let run_read = move |ctx: CallCtx, args: ReadArgs| {
-        let s = sessions.clone();
-        blocking(move || read(&s, &ctx.session_id, args))
-    };
+    let reader = sessions.clone();
     vec![
         omgui_tools::typed(PROJECT_SEARCH, "Search the other sessions of this project by text or element type (decisions, calls, messages, todos, ...). \
-             Returns hits with session id, node id, a snippet and where the node sits. Read a hit with project_read.", run_search),
-        omgui_tools::typed(PROJECT_READ, "Read the full record behind a project_search hit or a digest pointer: the element and everything inside it, in pages.", run_read),
+             Returns hits with session id, node id, a snippet and where the node sits. Read a hit with project_read.",
+            move |ctx: CallCtx, args| blocking(sessions.clone(), move |s| search(s, &ctx.session_id, args))),
+        omgui_tools::typed(PROJECT_READ, "Read the full record behind a project_search hit or a digest pointer: the element and everything inside it, in pages.",
+            move |ctx: CallCtx, args| blocking(reader.clone(), move |s| read(s, &ctx.session_id, args))),
     ]
 }
 
 fn project_of(sessions: &LiveSessions, session: &str) -> Result<String> {
-    session_project(&*sessions.get(session)?).ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "this session is not in a project"))
+    session_project(&*require_session(sessions, session)?).map(str::to_owned).ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "this session is not in a project"))
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
@@ -75,7 +69,7 @@ struct ReadArgs {
     max_bytes: Option<usize>,
 }
 
-fn search(sessions: &LiveSessions, caller: &str, args: SearchArgs) -> Result<ToolOutput> {
+fn search(sessions: &LiveSessions, caller: &str, mut args: SearchArgs) -> Result<ToolOutput> {
     let project = project_of(sessions, caller)?;
     let kind = args.element.as_deref().map(|e| ElementKind::parse(e).ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, format!("unknown element `{e}`")))).transpose()?;
     let text = args.query.as_deref().map(str::trim).unwrap_or_default();
@@ -91,26 +85,30 @@ fn search(sessions: &LiveSessions, caller: &str, args: SearchArgs) -> Result<Too
         Some(cursor) => cursor.parse::<usize>().map_err(|_| omgui_util_api::error::err(Errc::InvalidArgument, format!("bad cursor `{cursor}`")))?,
         None => 0,
     };
-    let limit = match args.limit {
-        None | Some(0) => 20,
-        Some(n) => n.min(100),
-    };
+    let limit = args.limit.filter(|&n| n != 0).unwrap_or(20).min(100);
+    for value in args.attributes.values_mut().flatten() {
+        *value = value.to_lowercase();
+    }
     let wanted = |id: &String| args.sessions.as_ref().map_or(id != caller, |only| only.contains(id));
     let (mut hits, mut total) = (Vec::new(), 0);
-    let mut members = sessions.library.project_members(Some(&project))?;
+    let mut pending = Vec::with_capacity(needles.len());
+    let mut members = sessions.project_members(Some(&project))?;
     members.retain(|info| wanted(&info.id));
     members.sort_unstable_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
     for info in members {
-        let Ok(Some(dom)) = sessions.load(&info.id).inspect_err(|error| {
-            tracing::warn!(session = %info.id, %error, "skipping an unreadable session journal");
+        let Ok(dom) = sessions.load(&info.id).inspect_err(|error| {
+            if !matches!(error.code, Errc::NotFound | Errc::InvalidArgument) {
+                tracing::warn!(session = %info.id, %error, "skipping an unreadable session journal");
+            }
         }) else { continue };
         if dom.root().and_then(|r| r.str_attr(attr::ID)) != Some(info.id.as_str())
-            || session_project(&dom).as_ref() != Some(&project) || (!args.include_excluded && is_excluded(&dom)) { continue; }
+            || session_project(&dom) != Some(project.as_str()) || (!args.include_excluded && is_excluded(&dom)) { continue; }
         let mut title = None;
         for node in dom.iter() {
-            let Some(snippet) = matches(&args, kind, &needles, &dom, node) else { continue };
+            let visible = total >= skip && hits.len() < limit;
+            let Some(snippet) = matches(&args, kind, &needles, &mut pending, &dom, node, visible) else { continue };
             total += 1;
-            if total > skip && hits.len() < limit {
+            if visible {
                 let mut path: Vec<String> = dom.ancestors(node.id).map(label).collect();
                 path.reverse();
                 let path = path.join(" > ");
@@ -124,7 +122,7 @@ fn search(sessions: &LiveSessions, caller: &str, args: SearchArgs) -> Result<Too
     Ok(ToolOutput::text(json!({"total": total, "hits": hits, "next_cursor": next_cursor}).to_string()))
 }
 
-fn matches(args: &SearchArgs, kind: Option<ElementKind>, needles: &[String], dom: &Dom, node: &Node) -> Option<String> {
+fn matches<'a>(args: &SearchArgs, kind: Option<ElementKind>, needles: &'a [String], pending: &mut Vec<&'a str>, dom: &Dom, node: &Node, mut visible: bool) -> Option<String> {
     if kind.is_some_and(|k| k != node.kind) {
         return None;
     }
@@ -132,34 +130,35 @@ fn matches(args: &SearchArgs, kind: Option<ElementKind>, needles: &[String], dom
     for (name, want) in &args.attributes {
         if !is_shared_field(node.kind, name, true) { return None }
         let value = node.attr(name)?;
-        if want.as_ref().is_some_and(|want| !strings(value).any(|v| v.to_lowercase().contains(&want.to_lowercase()))) {
+        if let Some(want) = want && !strings(value).any(|v| v.to_lowercase().contains(want)) {
             return None;
         }
-        prefix += &format!("{name}={} ", render_value(value));
+        if visible { let _ = write!(prefix, "{name}={} ", render_value(value)); }
     }
     if needles.is_empty() {
+        if !visible { return Some(prefix); }
         let text = shared_text(node.kind, &node.attrs, &node.text).trim();
         let shown = if text.is_empty() { node.str_attr(attr::TITLE).unwrap_or_default() } else { text };
         return Some(format!("{prefix}{}", one_line(clip(shown, BEFORE + AFTER))).trim_end().to_owned());
     }
     let scope = std::iter::once(node).chain(kind.into_iter().flat_map(|_| dom.descendants(node.id).skip(1)));
-    let mut found = vec![false; needles.len()];
-    let mut snippet = None;
+    pending.clear();
+    pending.extend(needles.iter().map(String::as_str));
+    let mut lower = String::new();
     for field in scope.flat_map(|n| std::iter::once(shared_text(n.kind, &n.attrs, &n.text)).chain(
         n.attrs.iter().filter(|(name, _)| is_shared_field(n.kind, name, true)).flat_map(|(_, value)| strings(value)))) {
-        let lower: String = field.chars().flat_map(char::to_lowercase).collect();
-        for (i, needle) in needles.iter().enumerate() {
-            if let Some(at) = lower.find(needle.as_str()) {
-                found[i] = true;
-                snippet.get_or_insert_with(|| {
-                    let back = |at| if field.is_ascii() { at } else { original_offset(field, at) };
-                    window(field, back(at), back(at + needle.len()))
-                });
+        lower.clear();
+        lower.extend(field.chars().flat_map(char::to_lowercase));
+        pending.retain(|&needle| {
+            let Some(at) = lower.find(needle) else { return true };
+            if visible {
+                let back = |at| if field.is_ascii() { at } else { original_offset(field, at) };
+                prefix.push_str(&window(field, back(at), back(at + needle.len())));
+                visible = false;
             }
-        }
-        if found.iter().all(|f| *f) {
-            return Some(format!("{prefix}{}", snippet.unwrap_or_default()));
-        }
+            false
+        });
+        if pending.is_empty() { return Some(prefix); }
     }
     None
 }
@@ -215,7 +214,9 @@ fn label(node: &Node) -> String {
 }
 
 fn read(sessions: &LiveSessions, caller: &str, args: ReadArgs) -> Result<ToolOutput> {
-    let dom = sessions.in_project(&project_of(sessions, caller)?, &args.session)?;
+    let project = project_of(sessions, caller)?;
+    let dom = require_session(sessions, &args.session)?;
+    if session_project(&dom) != Some(project.as_str()) { return Err(not_found(&args.session)); }
     let node = args.node.map(NodeId).or(dom.root().map(|r| r.id)).ok_or_else(|| not_found(&args.session))?;
     if !dom.contains(node) {
         return fail(Errc::NotFound, format!("node {node} not found in session {}", args.session));
@@ -224,22 +225,8 @@ fn read(sessions: &LiveSessions, caller: &str, args: ReadArgs) -> Result<ToolOut
 }
 
 pub fn transcript_page(dom: &Dom, node: NodeId, session: &str, tool: &str, offset: usize, max_bytes: Option<usize>) -> ToolOutput {
-    let rendered = render_subtree(dom, node);
-    let (range, next) = page(&rendered, offset, max_bytes.unwrap_or(0));
-    let (start, end) = (range.start, range.end);
-    let mut out = format!("session {session} node {node} (bytes {start}..{end} of {})\n{}", rendered.len(), &rendered[range]);
-    if let Some(next) = next {
-        out += &format!("\n[more: call {tool} with offset={next}]\n");
-    }
-    ToolOutput::text(out)
-}
-
-pub(crate) fn page_size(max: usize) -> usize {
-    if max == 0 { 8_000 } else { max.min(32_000) }
-}
-
-fn page(text: &str, offset: usize, max: usize) -> (std::ops::Range<usize>, Option<usize>) {
-    let max = page_size(max);
+    let text = render_subtree(dom, node);
+    let max = page_size(max_bytes.unwrap_or(0));
     let start = text.floor_char_boundary(offset);
     let mut end = text.floor_char_boundary(start.saturating_add(max));
     if end < text.len() {
@@ -250,21 +237,32 @@ fn page(text: &str, offset: usize, max: usize) -> (std::ops::Range<usize>, Optio
             end = text.ceil_char_boundary(start + 1);
         }
     }
-    (start..end, (end < text.len()).then_some(end))
+    let mut out = format!("session {session} node {node} (bytes {start}..{end} of {})\n{}", text.len(), &text[start..end]);
+    if end < text.len() {
+        let _ = writeln!(out, "\n[more: call {tool} with offset={end}]");
+    }
+    ToolOutput::text(out)
+}
+
+pub(crate) fn page_size(max: usize) -> usize {
+    if max == 0 { 8_000 } else { max.min(32_000) }
 }
 
 pub(crate) fn render_subtree(dom: &Dom, node: NodeId) -> String {
     let mut out = String::new();
-    let base = dom.ancestors(node).count();
+    let mut parents = Vec::new();
     for n in dom.descendants(node) {
-        let indent = "  ".repeat(dom.ancestors(n.id).count() - base);
-        let _ = write!(out, "{indent}{} #{}", n.kind, n.id);
+        let depth = parents.iter().rposition(|&id| id == n.parent).map_or(0, |i| i + 1);
+        parents.truncate(depth);
+        if !n.children.is_empty() { parents.push(n.id); }
+        let width = depth * 2;
+        let _ = write!(out, "{:width$}{} #{}", "", n.kind, n.id);
         for (name, value) in n.attrs.iter().filter(|(name, _)| is_shared_field(n.kind, name, true)) {
             let _ = write!(out, " {name}={}", render_value(value));
         }
         out.push('\n');
         for line in shared_text(n.kind, &n.attrs, &n.text).lines() {
-            let _ = writeln!(out, "{indent}  {line}");
+            let _ = writeln!(out, "{:width$}  {line}", "");
         }
     }
     out

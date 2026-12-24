@@ -13,11 +13,10 @@ use crate::Application;
 
 impl Application {
     pub async fn fork(&self, id: &str, turn: Option<NodeId>, config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
-        let source = match turn {
-            Some(turn) => self.library().through_turn(id, turn)?,
-            None => Arc::unwrap_or_clone(self.snapshot(id)?),
-        };
-        self.fork_source(&source, turn.map(|_| id), config).await
+        match turn {
+            Some(turn) => self.fork_source(&self.library().through_turn(id, turn)?, Some(id), config).await,
+            None => self.fork_source(self.snapshot(id)?.as_ref(), None, config).await,
+        }
     }
 
     pub(super) async fn fork_source(&self, source: &Dom, historical: Option<&str>, config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
@@ -26,40 +25,26 @@ impl Application {
         let launch_from = (harness == "codex").then(|| current.as_deref().unwrap_or(source));
         let mut config = self.session_config(harness, config, launch_from);
         self.ensure_native_interop(harness, &mut config).await?;
-        self.launch_fork(source, config, false).await
-    }
-
-    pub async fn fork_prepared(&self, source: &Dom, config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
-        self.launch_fork(source, config, true).await
-    }
-
-    async fn launch_fork(&self, source: &Dom, mut config: SessionConfig, prepared: bool) -> Result<Arc<dyn HarnessSession>> {
         branch_allowed(source, "fork")?;
-        let harness = source.root().and_then(|root| root.str_attr(attr::HARNESS)).ok_or_else(no_harness)?;
         let adapter = self.require_adapter(harness)?.adapter;
         let id = config.session_id.clone();
-        let saved = (harness == "codex").then(|| crate::session_controls::launch_approval(&config)).flatten();
+        let saved = launch_from.and_then(|_| crate::session_controls::launch_approval(&config));
         self.launch_with(&id, async {
-            self.stage_branch(harness, &mut config, prepared).await;
-            self.stage_btw_events(harness, &mut config);
+            self.prepare_branch(harness, &mut config).await;
+            self.stage_hooks(harness, &mut config, true);
             let running = omgui_session::fork(adapter.as_ref(), self.library(), source, config).await?;
-            if let Some(pref) = saved
-                && let Err(error) = self.library().live(&id).ok_or_else(no_harness)
-                    .and_then(|live| crate::session_controls::record_launch_approval(&live.writer, Some(&pref)))
-            {
-                let _ = running.shutdown().await;
-                return Err(error);
+            if let Some(pref) = saved {
+                let admission = self.library().live(&id).ok_or_else(no_harness)
+                    .and_then(|live| crate::session_controls::record_launch_approval(&live.writer, Some(&pref)));
+                crate::session::check_admission(running.as_ref(), admission).await?;
             }
             Ok(Arc::from(running))
         }).await
     }
 
-    async fn stage_branch(&self, harness: &str, config: &mut SessionConfig, prepared: bool) {
-        if !prepared {
-            self.add_project_context(config).await;
-            if !config.app_plan { self.prepare_interop(harness, config); }
-        }
-        self.stage_turn_hooks(harness, config);
+    async fn prepare_branch(&self, harness: &str, config: &mut SessionConfig) {
+        self.add_project_context(config).await;
+        if !config.app_plan { self.prepare_interop(harness, config); }
     }
 
     pub async fn compact(&self, id: &str, mut next: SessionConfig, instructions: Option<&str>) -> Result<Option<Arc<dyn HarnessSession>>> {
@@ -79,9 +64,8 @@ impl Application {
         let (running, live) = self.running_journal(id, &slot)?;
         let source = live.writer.with_dom(Dom::clone);
         branch_allowed(&source, "compact")?;
-        if source.has_open_turn() || running.has_pending_input() {
-            return fail(Errc::Busy, "Wait for the turn to end before compacting");
-        }
+        Errc::Busy.reject_if(source.has_open_turn() || running.has_pending_input(),
+            "Wait for the turn to end before compacting")?;
         let adapter = self.require_adapter(running.harness())?.adapter;
         let prepared = summarize.is_some();
         let summarize = summarize.unwrap_or_else(|| self.small_model());
@@ -95,7 +79,8 @@ impl Application {
             return fail(Errc::AlreadyExists, "The successor session already exists");
         }
         let running = self.launch_with(&next_id, async {
-            self.stage_branch(running.harness(), &mut request.next, prepared).await;
+            if !prepared { self.prepare_branch(running.harness(), &mut request.next).await; }
+            self.stage_turn_hooks(running.harness(), &mut request.next);
             omgui_session::compact(adapter.as_ref(), self.library(), &summarize, request).await?
                 .map(Arc::from).ok_or_else(|| omgui_util_api::error::err(Errc::Conflict, "Compaction didn't create a successor"))
         }).await?;
@@ -113,7 +98,7 @@ impl Application {
 }
 
 fn branch_allowed(dom: &Dom, verb: &str) -> Result<()> {
-    if dom.root().is_some_and(|root| root.attr(attr::DELEGATED_ACCESS).is_some()) {
+    if crate::delegated(dom) {
         return fail(Errc::PermissionDenied, format!("Can't {verb} a delegated session"));
     }
     Ok(())

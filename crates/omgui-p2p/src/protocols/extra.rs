@@ -24,6 +24,11 @@ pub struct AddedProtocol {
 
 impl AddedProtocol {
     pub fn label(&self) -> Vec<u8> { label(self.name, self.version) }
+
+    pub(crate) fn register(self, protocols: &mut Vec<Self>) {
+        protocols.retain(|other| other.name != self.name || other.version != self.version);
+        protocols.push(self);
+    }
 }
 
 fn label(name: &str, version: u32) -> Vec<u8> { format!("{name}/{version}").into_bytes() }
@@ -47,8 +52,7 @@ impl NodeSlot {
         if let Some(node) = &slot.0 {
             node.add_protocol(protocol.clone());
         }
-        slot.1.retain(|added| added.label() != protocol.label());
-        slot.1.push(protocol);
+        protocol.register(&mut slot.1);
     }
 
     pub fn authorizer(&self) -> WeakSlot { WeakSlot(Arc::downgrade(&self.0)) }
@@ -65,37 +69,26 @@ impl Authorize for WeakSlot {
     }
 }
 
-pub(crate) async fn serve(node: Node, conn: Connection, mut stream: Stream, protocol: AddedProtocol) -> Result<()> {
-    let mut closed = conn.closed_watch();
-    let peer = conn.remote();
-    let limits = node.0.config.limits.clone();
-    tokio::select! {
-        biased;
-        _ = closed.wait_for(Option::is_some) => Err(omgui_util_api::error::err(Errc::Cancelled, "protocol stream closed")),
-        result = async {
-            wire::expect_idle::<Frame>(&mut stream.recv, limits.handshake_idle_timeout).await?;
-            let _lease = tokio::time::timeout(
-                limits.handshake_idle_timeout,
-                node.0.grants.challenge_leased(peer, &mut stream),
-            )
-            .await
-            .map_err(|_| omgui_util_api::error::err(Errc::Timeout, "protocol challenge timed out"))??;
-            let (resource, action) = &protocol.required;
-            let error = (!node.0.grants.covers(peer, resource, *action)).then(|| format!("no grant for {} on this node", protocol.name));
-            wire::send_idle(&mut stream.send, &Frame::ack(error.clone()), limits.io_idle_timeout).await?;
-            if let Some(error) = error {
-                return Err(refused(error));
-            }
-            (protocol.handler)(peer, stream).await;
-            Ok(())
-        } => result,
+pub(crate) async fn serve(node: &Node, peer: NodeId, mut stream: Stream, protocol: &AddedProtocol) -> Result<()> {
+    let limits = &node.0.config.limits;
+    wire::expect_idle::<Frame>(&mut stream.recv, limits.handshake_idle_timeout).await?;
+    let _lease = tokio::time::timeout(limits.handshake_idle_timeout, node.0.grants.challenge_leased(peer, &mut stream))
+        .await
+        .map_err(|_| omgui_util_api::error::err(Errc::Timeout, "protocol challenge timed out"))??;
+    let (resource, action) = &protocol.required;
+    let error = (!node.0.grants.covers(peer, resource, *action)).then(|| format!("no grant for {} on this node", protocol.name));
+    wire::send_idle(&mut stream.send, &Frame::ack(error.clone()), limits.io_idle_timeout).await?;
+    if let Some(error) = error {
+        return Err(refused(error));
     }
+    (protocol.handler)(peer, stream).await;
+    Ok(())
 }
 
 pub(crate) async fn open(node: &Node, peer: NodeId, name: &str, version: u32) -> Result<Stream> {
     let (conn, mut stream) = super::open(node, peer, &label(name, version), &Frame::from(Body::Ack(Ack::default()))).await?;
     if let Err(error) = wire::expect_idle::<Frame>(&mut stream.recv, node.0.config.limits.io_idle_timeout).await {
-        conn.close(0, b"handshake failed");
+        conn.close(0, "handshake failed");
         return Err(error);
     }
     Ok(Stream {
@@ -106,7 +99,7 @@ pub(crate) async fn open(node: &Node, peer: NodeId, name: &str, version: u32) ->
 
 struct Held<H> {
     half: H,
-    _connection: Connection,
+    _connection: Arc<Connection>,
 }
 
 impl<H: AsyncRead + Unpin> AsyncRead for Held<H> {

@@ -13,11 +13,7 @@ pub(crate) struct AgentRunUpdate {
     pub details: RunDetails,
     pub clear_tools: bool,
     pub clear_output: bool,
-    pub model: Option<String>,
-    pub context_tokens: Option<i64>,
-    pub context_window: Option<i64>,
-    pub duration_ms: Option<i64>,
-    pub exit_code: Option<i64>,
+    pub attrs: [(&'static str, Option<Value>); 4],
     pub usage: Vec<(&'static str, Value)>,
     pub status: Option<JobStatus>,
 }
@@ -36,7 +32,7 @@ impl SubagentLifecycle {
                 source: agent_source(self.agent_source.as_deref()),
                 index: self.index,
                 background: self.detached,
-                transcript_available: transcript_available(self.session_file.as_deref()),
+                transcript_available: availability(self.session_file.as_deref()),
                 ..RunDetails::default()
             },
             status: Some(status),
@@ -50,48 +46,38 @@ impl SubagentProgress {
         self.progress["id"].as_str().filter(|id| !id.is_empty())
     }
 
-    fn status(&self) -> Option<JobStatus> {
+    pub(crate) fn status(&self) -> (Option<JobStatus>, bool) {
         match self.progress["status"].as_str() {
-            Some("pending" | "running") => Some(JobStatus::Running),
-            Some("completed") => Some(JobStatus::Done),
-            Some("failed") => Some(JobStatus::Error),
-            Some("aborted") => Some(JobStatus::Cancelled),
-            _ => None,
+            Some("pending" | "running") => (Some(JobStatus::Running), true),
+            Some("completed") => (Some(JobStatus::Done), false),
+            Some("failed") => (Some(JobStatus::Error), false),
+            Some("aborted") => (Some(JobStatus::Cancelled), false),
+            Some(_) => (None, false),
+            None => (None, true),
         }
     }
 
-    pub(crate) fn is_live(&self) -> bool {
-        self.progress["status"].as_str().is_none() || self.status() == Some(JobStatus::Running)
-    }
-
-    pub(crate) fn snapshot(&self) -> AgentRunUpdate {
+    pub(crate) fn snapshot(&self, status: Option<JobStatus>) -> AgentRunUpdate {
         let p = &self.progress;
-        let mut update = common(p);
+        let mut update = common(p, Some(self), None);
         let details = &mut update.details;
-        details.index = self.index.or(details.index);
-        details.source = agent_source(self.agent_source.as_deref()).or(details.source.take());
-        details.assignment = self.assignment.as_deref().and_then(|text| safe_run_text(text, ASSIGNMENT)).or(details.assignment.take());
-        details.task = self.task.as_deref().and_then(|text| safe_run_text(text, ASSIGNMENT)).or(details.task.take());
         details.background = self.detached;
-        details.transcript_available = transcript_available(self.session_file.as_deref());
+        details.transcript_available = availability(self.session_file.as_deref());
         details.completion_percent = p["completionPercent"].as_i64().filter(|percent| (0..=100).contains(percent));
         details.stage = text(p, "stage", LABEL);
         details.tool_count = p["toolCount"].as_i64();
-        update.status = self.status();
+        update.status = status;
         details.pending = update.status.map(|_| p["status"] == "pending");
         if update.status.is_none_or(|status| status == JobStatus::Running) {
             live_activity(p, details);
         }
         details.recent_tools = array(p, "recentTools").take(5).filter_map(|entry| {
             Some(RunTool {
-                name: text(entry, "tool", LABEL)?,
-                preview: tool_preview(entry, "args", "argsKey"),
-                intent: text(entry, "intent", PREVIEW),
                 end_ms: entry["endMs"].as_i64(),
                 added: entry["added"].as_i64(),
                 removed: entry["removed"].as_i64(),
                 error: entry["isError"].as_bool(),
-                ..RunTool::default()
+                ..tool(entry)?
             })
         }).collect();
         details.recent_output = array(p, "recentOutput").take(8)
@@ -100,6 +86,15 @@ impl SubagentProgress {
         update.clear_output = p["recentOutput"].is_array() && details.recent_output.is_empty();
         update
     }
+}
+
+fn tool(entry: &Json) -> Option<RunTool> {
+    Some(RunTool {
+        name: text(entry, "tool", LABEL)?,
+        preview: tool_preview(entry, "args", "argsKey"),
+        intent: text(entry, "intent", PREVIEW),
+        ..RunTool::default()
+    })
 }
 
 fn live_activity(p: &Json, details: &mut RunDetails) {
@@ -122,12 +117,7 @@ fn live_activity(p: &Json, details: &mut RunDetails) {
             Some("thinking") => Some(Activity::Thinking),
             Some("text") => Some(Activity::WritingResponse),
             Some("call") => {
-                details.current_tool = text(streaming, "tool", LABEL).map(|name| RunTool {
-                    name,
-                    preview: tool_preview(streaming, "args", "argsKey"),
-                    intent: text(streaming, "intent", PREVIEW),
-                    ..RunTool::default()
-                });
+                details.current_tool = tool(streaming);
                 Some(Activity::WritingCall)
             }
             _ => None,
@@ -139,13 +129,13 @@ pub(crate) fn task_run_results(result: &Json) -> impl Iterator<Item = (&str, Age
     array(&result["details"], "results").filter_map(|r| {
         let id = r["id"].as_str()?.trim();
         if id.is_empty() { return None; }
-        let mut update = common(r);
+        let exit_code = r["exitCode"].as_i64();
+        let mut update = common(r, None, exit_code);
         let aborted = r["aborted"].as_bool();
-        update.exit_code = r["exitCode"].as_i64();
         update.status = if aborted == Some(true) {
             Some(JobStatus::Cancelled)
         } else {
-            update.exit_code.map(|code| if code == 0 { JobStatus::Done } else { JobStatus::Error })
+            exit_code.map(|code| if code == 0 { JobStatus::Done } else { JobStatus::Error })
         };
         update.details.pending = update.status.map(|_| false);
         let result = RunResult {
@@ -160,42 +150,30 @@ pub(crate) fn task_run_results(result: &Json) -> impl Iterator<Item = (&str, Age
             aborted,
             truncated: r["truncated"].as_bool(),
             isolated: r["isolated"].as_bool(),
-            branch_available: availability(r, "branchName"),
+            branch_available: availability(r["branchName"].as_str()),
             patch_available: patch_available(r),
         };
-        if result != RunResult::default() {
-            update.details.result = Some(result);
-        }
+        update.details.result = (result != RunResult::default()).then_some(result);
         Some((id, update))
     })
 }
 
-fn common(p: &Json) -> AgentRunUpdate {
+fn common(p: &Json, progress: Option<&SubagentProgress>, exit_code: Option<i64>) -> AgentRunUpdate {
     let model = p["resolvedModelIdentity"].as_str().and_then(model_selector)
         .or_else(|| p["resolvedModel"].as_str().and_then(model_selector));
     let selector = &p["modelOverride"];
-    let model_override = if let Some(selector) = selector.as_str() {
-        model_selector(selector).into_iter().collect()
-    } else {
-        array(p, "modelOverride").take(8).filter_map(|s| model_selector(s.as_str()?)).collect()
-    };
+    let model_override = selector.as_array().map_or(std::slice::from_ref(selector), Vec::as_slice)
+        .iter().take(8).filter_map(|value| model_selector(value.as_str()?)).collect();
     let usage = &p["usage"];
-    let counts = [
-        (attr::TOTAL_TOKENS, p["tokens"].as_i64()),
-        (attr::INPUT_TOKENS, usage["input"].as_i64()),
-        (attr::OUTPUT_TOKENS, usage["output"].as_i64()),
-        (attr::CACHE_READ_TOKENS, usage["cacheRead"].as_i64()),
-        (attr::CACHE_WRITE_TOKENS, usage["cacheWrite"].as_i64()),
-    ];
-    let mut usage_attrs: Vec<_> = counts.into_iter().filter_map(|(name, count)| Some((name, count?.into()))).collect();
-    usage_attrs.extend(p["cost"].as_f64().or_else(|| usage["cost"]["total"].as_f64()).map(|cost| (attr::COST, cost.into())));
+    let mut usage_attrs = super::token_usage(usage, p["tokens"].as_i64(), p["cost"].as_f64());
+    usage_attrs.extend(p["durationMs"].as_i64().map(|duration| (attr::DURATION_MS, duration.into())));
     AgentRunUpdate {
         details: RunDetails {
             description: text(p, "description", LABEL),
-            task: text(p, "task", ASSIGNMENT),
-            assignment: text(p, "assignment", ASSIGNMENT),
-            source: agent_source(p["agentSource"].as_str()),
-            index: p["index"].as_i64(),
+            task: progress.and_then(|p| safe_run_text(p.task.as_deref()?, ASSIGNMENT)).or_else(|| text(p, "task", ASSIGNMENT)),
+            assignment: progress.and_then(|p| safe_run_text(p.assignment.as_deref()?, ASSIGNMENT)).or_else(|| text(p, "assignment", ASSIGNMENT)),
+            source: progress.and_then(|p| agent_source(p.agent_source.as_deref())).or_else(|| agent_source(p["agentSource"].as_str())),
+            index: progress.and_then(|p| p.index).or_else(|| p["index"].as_i64()),
             model_role: text(p, "modelRole", LABEL),
             model_override,
             thinking_level: text(p, "resolvedThinkingLevel", LABEL),
@@ -207,10 +185,12 @@ fn common(p: &Json) -> AgentRunUpdate {
             retry_failure: retry(&p["retryFailure"]),
             ..RunDetails::default()
         },
-        model,
-        context_tokens: p["contextTokens"].as_i64(),
-        context_window: p["contextWindow"].as_i64(),
-        duration_ms: p["durationMs"].as_i64(),
+        attrs: [
+            (attr::MODEL, model.map(Value::from)),
+            (attr::CONTEXT_TOKENS, p["contextTokens"].as_i64().map(Value::from)),
+            (attr::CONTEXT_WINDOW, p["contextWindow"].as_i64().map(Value::from)),
+            (attr::EXIT_CODE, exit_code.map(Value::from)),
+        ],
         usage: usage_attrs,
         ..AgentRunUpdate::default()
     }
@@ -226,23 +206,16 @@ fn retry(value: &Json) -> Option<RunRetry> {
     (retry != RunRetry::default()).then_some(retry)
 }
 
-fn availability(value: &Json, key: &str) -> Option<bool> {
-    value[key].as_str().map(|s| !s.trim().is_empty())
-}
-
-fn transcript_available(session_file: Option<&str>) -> Option<bool> {
-    session_file.map(|path| !path.trim().is_empty())
+fn availability(value: Option<&str>) -> Option<bool> {
+    value.map(|s| !s.trim().is_empty())
 }
 
 fn patch_available(result: &Json) -> Option<bool> {
-    let root = availability(result, "patchPath")
+    let root = availability(result["patchPath"].as_str())
         .map(|has_path| has_path && result["hasRootChanges"].as_bool() != Some(false));
     let nested = result["nestedPatchPaths"].as_array()
         .map(|paths| paths.iter().any(|path| path.as_str().is_some_and(|path| !path.trim().is_empty())));
-    match (root, nested) {
-        (Some(root), Some(nested)) => Some(root || nested),
-        _ => root.or(nested),
-    }
+    root.into_iter().chain(nested).reduce(|a, b| a || b)
 }
 
 fn agent_source(source: Option<&str>) -> Option<String> {
@@ -263,7 +236,7 @@ fn text(value: &Json, key: &str, limit: usize) -> Option<String> {
 fn tool_preview(value: &Json, key: &str, key_name: &str) -> Option<String> {
     match value[key_name].as_str() {
         Some("path" | "file_path" | "url") => {
-            return availability(value, key).filter(|present| *present).map(|_| "[redacted]".into());
+            return availability(value[key].as_str()).filter(|present| *present).map(|_| "[redacted]".into());
         }
         None | Some("command" | "pattern" | "query" | "task" | "prompt") => {}
         Some(_) => return None,

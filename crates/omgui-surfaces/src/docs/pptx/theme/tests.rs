@@ -3,7 +3,7 @@ use crate::docs::pptx::xml::parse;
 
 #[test]
 fn colours_resolve_through_the_map_and_transforms() {
-    let theme = Theme::parse(&parse(concat!(
+    let theme = Theme::parse(parse(concat!(
         r#"<a:theme xmlns:a="a"><a:themeElements><a:clrScheme name="x"><a:dk1><a:sysClr val="windowText" lastClr="111111"/></a:dk1>"#,
         r#"<a:lt1><a:srgbClr val="FEFEFE"/></a:lt1><a:accent1><a:srgbClr val="4472C4"/></a:accent1></a:clrScheme>"#,
         r#"<a:fontScheme name="f"><a:majorFont><a:latin typeface="Aptos Display"/></a:majorFont><a:minorFont><a:latin typeface="Aptos"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#
@@ -25,6 +25,16 @@ fn colours_resolve_through_the_map_and_transforms() {
     assert_eq!(color(r#"<a:prstClr val="dkSlateGray"/>"#), [0x2F, 0x4F, 0x4F, 255]);
     assert_eq!(color(r#"<a:hslClr hue="14400000" sat="100000" lum="50000"/>"#), [0, 0, 255, 255]);
     assert_eq!(color(r#"<a:sysClr val="window"/>"#), [255, 255, 255, 255]);
+    assert_eq!(color(r#"<a:srgbClr val="FF8000"><a:redOff val="50000"/><a:redMod val="50000"/><a:green val="0"/><a:blueOff val="100000"/><a:alphaOff val="50000"/><a:alphaMod val="50000"/></a:srgbClr>"#), [128, 0, 255, 191]);
     let placeholder = colors.with_placeholder(ph);
     assert_eq!(placeholder.color(&parse(r#"<a:schemeClr val="phClr"><a:alpha val="0"/></a:schemeClr>"#).unwrap()).unwrap().0, [10, 20, 30, 0]);
+}
+
+#[test]
+fn preset_names_exclude_other_css_color_formats() {
+    assert_eq!(preset_color("medBlue"), Some([0, 0, 205]));
+    assert_eq!(preset_color("ltGrey"), Some([211, 211, 211]));
+    for name in ["transparent", " white ", "#fff", "rgb(0,0,0)"] {
+        assert_eq!(preset_color(name), None);
+    }
 }

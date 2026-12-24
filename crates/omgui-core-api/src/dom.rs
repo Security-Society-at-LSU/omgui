@@ -1,4 +1,4 @@
-use crate::{Attrs, ElementKind, NodeId, Value, schema};
+use crate::{Attrs, DecisionKind, DecisionStatus, ElementKind, JobStatus, MessageKind, NodeId, Role, TurnStatus, Value, attr};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -20,25 +20,24 @@ impl Node {
     pub fn int_attr(&self, name: &str) -> Option<i64> { self.attr(name)?.as_int() }
     pub fn bool_attr(&self, name: &str) -> Option<bool> { self.attr(name)?.as_bool() }
 
-    pub fn is_waiting_decision(&self) -> bool {
-        self.kind == ElementKind::Decision && self.str_attr(schema::attr::STATUS) == Some(schema::DecisionStatus::Waiting.as_str())
+    fn has(&self, element: ElementKind, name: &str, value: impl Into<&'static str>) -> bool {
+        self.kind == element && self.str_attr(name) == Some(value.into())
     }
+
+    pub fn is_done_turn(&self) -> bool { self.has(ElementKind::Turn, attr::STATUS, TurnStatus::Done) }
+    pub fn is_running_job(&self) -> bool { self.has(ElementKind::Job, attr::STATUS, JobStatus::Running) }
+    pub fn is_waiting_decision(&self) -> bool { self.has(ElementKind::Decision, attr::STATUS, DecisionStatus::Waiting) }
+    pub fn is_user_message(&self) -> bool { self.has(ElementKind::Message, attr::ROLE, Role::User) }
+    pub fn is_assistant_message(&self) -> bool { self.has(ElementKind::Message, attr::ROLE, Role::Assistant) }
+    pub fn is_thinking(&self) -> bool { self.has(ElementKind::Message, attr::KIND, MessageKind::Thinking) }
 
     pub fn is_waiting_approval(&self) -> bool {
-        self.is_waiting_decision() && self.str_attr(schema::attr::KIND) == Some(crate::DecisionKind::Approval.into())
-    }
-
-    pub fn is_user_message(&self) -> bool {
-        self.kind == ElementKind::Message && self.str_attr(schema::attr::ROLE) == Some(schema::Role::User.as_str())
-    }
-
-    pub fn is_thinking(&self) -> bool {
-        self.kind == ElementKind::Message && self.str_attr(schema::attr::KIND) == Some(schema::MessageKind::Thinking.as_str())
+        self.is_waiting_decision() && self.str_attr(attr::KIND) == Some(DecisionKind::Approval.into())
     }
 
     pub fn is_open_turn(&self) -> bool {
         self.kind == ElementKind::Turn
-            && matches!(self.str_attr(schema::attr::STATUS).and_then(schema::TurnStatus::parse), Some(schema::TurnStatus::Running | schema::TurnStatus::Waiting))
+            && matches!(self.str_attr(attr::STATUS).and_then(TurnStatus::parse), Some(TurnStatus::Running | TurnStatus::Waiting))
     }
 }
 
@@ -75,21 +74,29 @@ impl Dom {
         self.activity.waiting.iter().map(|id| &self.nodes[id])
     }
 
-    pub fn children(&self, id: NodeId) -> impl Iterator<Item = &Node> {
-        let ids = self.get(id).map_or(&[][..], |n| &n.children);
-        ids.iter().filter_map(|c| self.get(*c))
+    pub fn children(&self, id: NodeId) -> impl DoubleEndedIterator<Item = &Node> {
+        self.get(id).into_iter().flat_map(|n| &n.children).filter_map(|&c| self.get(c))
     }
 
-    pub fn children_of_kind(&self, id: NodeId, kind: ElementKind) -> impl Iterator<Item = &Node> {
+    pub fn children_of_kind(&self, id: NodeId, kind: ElementKind) -> impl DoubleEndedIterator<Item = &Node> {
         self.children(id).filter(move |n| n.kind == kind)
     }
 
+    pub fn first_user_message(&self, turn: NodeId) -> Option<&Node> {
+        self.children(turn).find(|node| node.is_user_message())
+    }
+
+    pub fn turns(&self) -> impl DoubleEndedIterator<Item = &Node> {
+        self.root.into_iter().flat_map(|id| self.children_of_kind(id, ElementKind::Turn))
+    }
+
     pub fn descendants(&self, id: NodeId) -> impl Iterator<Item = &Node> {
-        let mut stack: Vec<NodeId> = self.get(id).map(|n| n.id).into_iter().collect();
-        std::iter::from_fn(move || {
-            let node = self.get(stack.pop()?)?;
-            stack.extend(node.children.iter().rev());
-            Some(node)
+        let mut pending = Vec::<&[NodeId]>::new();
+        std::iter::successors(self.get(id), move |&node| {
+            let siblings = if node.children.is_empty() { pending.pop()? } else { node.children.as_slice() };
+            let (&first, rest) = siblings.split_first()?;
+            if !rest.is_empty() { pending.push(rest); }
+            self.get(first)
         })
     }
 
@@ -98,11 +105,6 @@ impl Dom {
     }
 
     pub fn ancestors(&self, id: NodeId) -> impl Iterator<Item = &Node> {
-        let mut next = self.get(id).map(|n| n.parent);
-        std::iter::from_fn(move || {
-            let node = self.get(next?)?;
-            next = Some(node.parent);
-            Some(node)
-        })
+        std::iter::successors(self.get(id), |n| self.get(n.parent)).skip(1)
     }
 }

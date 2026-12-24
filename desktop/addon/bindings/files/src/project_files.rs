@@ -1,19 +1,17 @@
-use std::path::Path;
-
 use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_project_files::{inspect, search};
 
 #[napi]
 async fn project_files(root: String, segments: Vec<String>, read: bool) -> Result<String> {
-    tokio::task::spawn_blocking(move || inspect(Path::new(&root), &segments, read)).await
+    tokio::task::spawn_blocking(move || inspect(root.into(), segments, read)).await
         .map_err(|_| Error::from_reason("Could not inspect project files"))?
         .ok_or_else(|| Error::from_reason("Invalid project file path"))
 }
 
 #[napi]
 async fn search_project_files(root: String, query: String) -> Result<String> {
-    tokio::task::spawn_blocking(move || search(Path::new(&root), &query)).await
+    tokio::task::spawn_blocking(move || search(root.into(), query)).await
         .map_err(|_| Error::from_reason("Could not search project files"))?
         .ok_or_else(|| Error::from_reason("Invalid project file search query"))
 }
@@ -21,22 +19,17 @@ async fn search_project_files(root: String, query: String) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omgui_napi::test_host::response;
+    use omgui_napi::test_host::{expect_reason, response};
     use serde_json::json;
     #[cfg(any(target_os = "linux", windows))]
-    use std::fs;
-    #[cfg(any(target_os = "linux", windows))]
-    use {omgui_project_files::{MAX_FILE_BYTES, MAX_SEARCH_RESULTS}, std::fs::File};
+    use {omgui_project_files::{MAX_FILE_BYTES, MAX_SEARCH_RESULTS}, std::fs};
 
     #[tokio::test]
     async fn invalid_paths_are_rejected_separately_from_a_missing_checkout() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("absent");
+        let (_temp, root) = omgui_fs::testing::temporary_path("absent");
         let root = root.to_str().unwrap();
-        let read = project_files(root.into(), vec!["..".into(), "outside".into()], true);
-        assert_eq!(read.await.unwrap_err().reason, "Invalid project file path");
-        let search = search_project_files(root.into(), "src/../outside".into());
-        assert_eq!(search.await.unwrap_err().reason, "Invalid project file search query");
+        expect_reason(project_files(root.into(), vec!["..".into(), "outside".into()], true).await, "Invalid project file path");
+        expect_reason(search_project_files(root.into(), "src/../outside".into()).await, "Invalid project file search query");
         assert_eq!(response(project_files(root.into(), vec![], false).await), json!({"status":"unavailable"}));
         assert_eq!(response(search_project_files(root.into(), "src".into()).await), json!({"status":"unavailable"}));
     }
@@ -46,11 +39,10 @@ mod tests {
     async fn browsing_sorts_folders_first_and_limits_file_previews() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let src = root.join("src");
-        fs::create_dir(&src).unwrap();
+        let src = omgui_fs::testing::fixture_dir(root.join("src"));
         fs::write(root.join("README"), "Intro").unwrap();
         fs::write(src.join("main.rs"), "fn main() {}\n").unwrap();
-        let data = File::create(src.join("data")).unwrap();
+        let data = fs::File::create(src.join("data")).unwrap();
         data.set_len(MAX_FILE_BYTES as u64).unwrap();
         let root = root.to_str().unwrap();
         assert_eq!(response(project_files(root.into(), vec![], false).await), json!({
@@ -87,7 +79,13 @@ mod tests {
         let limited = response(search("main").await);
         assert_eq!(limited["status"], "partial");
         assert_eq!(limited["limit"], "results");
-        assert_eq!(limited["paths"].as_array().unwrap().len(), MAX_SEARCH_RESULTS);
-        assert_eq!(limited["paths"][0], "src/Main");
+        let mut expected = vec!["src/Main".to_owned()];
+        expected.extend((0..MAX_SEARCH_RESULTS - 1).map(|i| format!("main-{i:02}")));
+        assert_eq!(limited["paths"], json!(expected));
+        let deep = (0..16).fold(root.join("src"), |parent, _| parent.join("x"));
+        fs::create_dir_all(deep).unwrap();
+        let truncated = response(search("main").await);
+        assert_eq!(truncated["limit"], "traversal");
+        assert_eq!(truncated["paths"], limited["paths"]);
     }
 }

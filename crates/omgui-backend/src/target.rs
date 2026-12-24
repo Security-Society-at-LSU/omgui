@@ -1,8 +1,8 @@
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::{Availability, AvailabilityStatus};
-use omgui_harness_runtime::{SessionConfig, platform, qualification};
+use omgui_harness_runtime::{DelegationSupport, SessionConfig, platform, qualification};
 use omgui_exec::exec;
-use omgui_util_api::error::{Errc, Result, fail};
+use omgui_util_api::{LockExt, error::{Context, Errc, OrCode, Result, err, fail}};
 use std::{fs, path::Path, sync::{Arc, Mutex}};
 use tokio::process::Command;
 
@@ -21,35 +21,35 @@ pub fn probeable() -> bool {
     qualification::Os::current() != qualification::Os::Other
 }
 
+fn version_support(harness: &str, version: &str, native: impl Fn(&str, AccessLevel) -> Option<(String, AccessLevel)>) -> DelegationSupport {
+    let version = version.trim_end_matches(['\r', '\n']);
+    qualification::support(qualification::Os::current(), harness, None, Some(version), |level| native(version, level))
+}
+
 impl Probe {
     pub fn state(&self) -> ProbeState {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.0.locked().clone()
     }
 
     pub fn levels(&self) -> &'static [AccessLevel] {
-        match &*self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            ProbeState::Probed { profile: Some(profile), .. } => profile.target,
-            _ => &[],
-        }
+        let ProbeState::Probed { profile: Some(profile), .. } = &*self.0.locked() else { return &[] };
+        profile.target
     }
 
-    pub fn support(&self, harness: &str, native: impl Fn(&str, AccessLevel) -> Option<(String, AccessLevel)>) -> omgui_harness_runtime::DelegationSupport {
+    pub fn support(&self, harness: &str, native: impl Fn(&str, AccessLevel) -> Option<(String, AccessLevel)>) -> DelegationSupport {
         match self.state() {
-            ProbeState::Unprobed => omgui_harness_runtime::DelegationSupport::unsupported("not probed"),
-            ProbeState::Failed(reason) => omgui_harness_runtime::DelegationSupport::unsupported(&reason),
-            ProbeState::Probed { version, .. } => qualification::support(
-                qualification::Os::current(), harness, None, Some(&version), |level| native(&version, level)),
+            ProbeState::Unprobed => DelegationSupport::unsupported("not probed"),
+            ProbeState::Failed(reason) => DelegationSupport::unsupported(&reason),
+            ProbeState::Probed { version, .. } => version_support(harness, &version, native),
         }
     }
 
     pub fn reason(&self, harness: &str, native: impl Fn(&str, AccessLevel) -> Option<(String, AccessLevel)>) -> Option<String> {
         match self.state() {
-            ProbeState::Unprobed if !probeable() =>
-                qualification::qualify(harness, None, "").unavailable().map(str::to_owned),
-            ProbeState::Unprobed => None,
+            ProbeState::Unprobed if probeable() => None,
+            ProbeState::Unprobed => qualification::qualify(harness, None, "").unavailable().map(str::to_owned),
             ProbeState::Failed(reason) => Some(reason),
-            ProbeState::Probed { version, .. } => qualification::support(
-                qualification::Os::current(), harness, None, Some(&version), |level| native(&version, level)).reason(),
+            ProbeState::Probed { version, .. } => version_support(harness, &version, native).reason(),
         }
     }
 
@@ -58,60 +58,46 @@ impl Probe {
     }
 
     pub async fn probe(&self, executable: &Path, harness: &str, failure: impl Fn(&Path, &std::io::Error) -> String) -> Availability {
+        let failed = |status, reason: String, executable| {
+            *self.0.locked() = ProbeState::Failed(reason.clone());
+            Availability { executable, ..Availability::unavailable(status, reason) }
+        };
         let Some(exe) = omgui_exec::program::which(executable) else {
-            let reason = format!("`{}` not found", executable.display());
-            *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ProbeState::Failed(reason.clone());
-            return Availability::unavailable(AvailabilityStatus::NotInstalled, reason);
+            return failed(AvailabilityStatus::NotInstalled, format!("`{}` not found", executable.display()), None);
         };
-        let version = exec::probe_cli(&exe, &["--version"], Availability::PROBE_TIMEOUT).await;
-        let (state, failure_detail) = match &version {
+        match exec::probe_cli(&exe, &["--version"], Availability::PROBE_TIMEOUT).await {
             Ok(line) => {
-                let profile = match qualification::qualify(harness, None, line) {
-                    qualification::Qualification::Available(profile) => Some(profile),
-                    qualification::Qualification::Unavailable(_) => None,
-                };
-                (ProbeState::Probed { version: line.trim_end_matches(['\r', '\n']).to_owned(), profile }, None)
+                let version = line.trim_end_matches(['\r', '\n']).to_owned();
+                let profile = qualification::qualify(harness, None, &version).available().cloned();
+                *self.0.locked() = ProbeState::Probed { version, profile };
+                Availability::ready(Some(exe), exec::parse_version(&line))
             }
-            Err(error) => {
-                let reason = failure(&exe, error);
-                (ProbeState::Failed(reason.clone()), Some(reason))
-            }
-        };
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = state;
-        match version {
-            Ok(line) => Availability::ready(Some(exe), exec::parse_version(&line)),
-            Err(_) => Availability { executable: Some(exe), ..Availability::unavailable(AvailabilityStatus::Failed, failure_detail.unwrap_or_default()) },
+            Err(error) => failed(AvailabilityStatus::Failed, failure(&exe, &error), Some(exe)),
         }
     }
 }
 
 async fn version_line(exe: &Path) -> Result<String> {
     let mut cmd = Command::new(exe);
-    platform::base_environment(&mut cmd);
-    cmd.arg("--version");
-    let mut cmd = omgui_workload::track_tokio(cmd, omgui_workload::Owner::Job("CLI version probe".into()))?;
+    platform::base_environment(cmd.arg("--version"));
+    let mut cmd = exec::track_job(cmd, "CLI version probe".into())?;
     let output = tokio::time::timeout(Availability::PROBE_TIMEOUT, exec::output(&mut cmd)).await
-        .map_err(|_| omgui_util_api::error::err(Errc::Io, format!("`{}` didn't answer --version", exe.display())))??;
+        .map_err(|_| err(Errc::Io, format!("`{}` didn't answer --version", exe.display())))??;
     if !output.status.success() { return fail(Errc::Io, format!("`{} --version` failed ({})", exe.display(), output.status)); }
-    String::from_utf8(output.stdout).map_err(|_| omgui_util_api::error::err(Errc::Parse, "Invalid CLI version output"))
+    String::from_utf8(output.stdout).map_err(|_| err(Errc::Parse, "Invalid CLI version output"))
 }
 
 pub async fn prepare(config: &mut SessionConfig, default: &Path, harness: &str, native: impl Fn(&str, AccessLevel) -> Option<(String, AccessLevel)>) -> Result<()> {
     let Some(grant) = config.delegated_access else { return Ok(()) };
     let exe = omgui_exec::program::which(config.executable.as_deref().unwrap_or(default))
-        .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("{harness} executable not found")))?;
+        .ok_or_else(|| err(Errc::NotFound, format!("{harness} executable not found")))?;
     let exe = std::path::absolute(exe)?;
-    let version = version_line(&exe).await.map_err(|error| omgui_util_api::error::err(
-        Errc::Unsupported, format!("target_access_unsupported: {error}")))?;
-    let version = version.trim_end_matches(['\r', '\n']).to_owned();
-    let support = qualification::support(
-        qualification::Os::current(), harness, None, Some(&version), |level| native(&version, level));
-    qualification::admit(&support, config, grant)?;
+    let version = version_line(&exe).await.or_code(Errc::Unsupported).context("target_access_unsupported")?;
+    qualification::admit(&version_support(harness, &version, native), config, grant)?;
     let dir = config.private_dir.as_deref().filter(|dir| dir.is_absolute())
-        .ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "Delegated launch requires a private directory"))?;
-    let mut builder = platform::private_dir();
-    builder.recursive(true).create(dir)?;
-    crate::platform::verify_private_dir(dir)?;
+        .ok_or_else(|| err(Errc::InvalidArgument, "Delegated launch requires a private directory"))?;
+    platform::private_dir().recursive(true).create(dir)?;
+    platform::verify_private_dir(dir, "Unsafe delegated session directory")?;
     config.executable = Some(exe);
     config.env.clear();
     if grant != AccessLevel::Full {
@@ -171,8 +157,7 @@ mod tests {
     #[cfg(any(windows, target_os = "linux"))]
     #[tokio::test]
     async fn a_replaced_cli_loses_its_grant_even_after_a_successful_probe() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("codex");
+        let (dir, exe) = omgui_fs::testing::temporary_path("codex");
         let private = dir.path().join("child");
         let mut config = SessionConfig { delegated_access: Some(AccessLevel::Full), private_dir: Some(private.clone()), ..Default::default() };
         let probe = Probe::default();
@@ -191,8 +176,7 @@ mod tests {
         };
         install(shipped);
         assert!(probe.availability(&exe, "codex").await.is_ready());
-        let levels = probe.levels();
-        assert_eq!(levels, qualification::CODEX_TARGET);
+        assert_eq!(probe.levels(), qualification::CODEX_TARGET);
         prepare(&mut config, &exe, "codex", |_, _| None).await.unwrap();
         #[cfg(windows)]
         let output = {

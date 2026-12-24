@@ -1,10 +1,8 @@
 #![cfg(windows)]
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::os::windows::prelude::*;
 use std::path::{Component, Path, Prefix};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -26,28 +24,26 @@ pub fn open_for_history(root: &Path, relative: &Path) -> io::Result<File> {
 
 fn open_with_sharing(root: &Path, relative: &Path, sharing: u32) -> io::Result<File> {
     let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+    let require = |valid: bool| valid.then_some(()).ok_or_else(denied);
     let mut parts = root.components();
     let Some(Component::Prefix(prefix)) = parts.next() else { return Err(denied()) };
     let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else { return Err(denied()) };
-    if parts.next() != Some(Component::RootDir) || parts.clone().next().is_none() || relative.as_os_str().is_empty() {
-        return Err(denied());
-    }
+    require(parts.next() == Some(Component::RootDir) && parts.clone().next().is_some())?;
+    require(!relative.as_os_str().is_empty())?;
     let mut wide = Vec::new();
     for part in parts.chain(relative.components()) {
         if part == Component::CurDir { continue; }
         let Component::Normal(name) = part else { return Err(denied()) };
         if !wide.is_empty() { wide.push(b'\\' as u16); }
         for unit in name.encode_wide() {
-            if unit < 32 || matches!(unit, 47 | 58 | 92) { return Err(denied()); }
+            require(!matches!(unit, 0..=31 | 47 | 58 | 92))?;
             wide.push(unit);
         }
     }
     let length = u16::try_from(wide.len() * 2).map_err(|_| denied())?;
     let drive_name = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
-    if !matches!(unsafe { GetDriveTypeW(drive_name.as_ptr()) }, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK) {
-        return Err(denied());
-    }
-    let volume = OpenOptions::new().access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+    require(matches!(unsafe { GetDriveTypeW(drive_name.as_ptr()) }, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK))?;
+    let volume = File::options().access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(format!("{}:\\", char::from(drive)))?;
     let name = UNICODE_STRING {Length: length, MaximumLength: length, Buffer: wide.as_mut_ptr()};
     let attributes = OBJECT_ATTRIBUTES {Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
@@ -61,27 +57,24 @@ fn open_with_sharing(root: &Path, relative: &Path, sharing: u32) -> io::Result<F
     }
     let file = unsafe { File::from_raw_handle(handle) };
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileType(handle) } != FILE_TYPE_DISK || unsafe { GetFileInformationByHandle(handle, &mut info) } == 0
-        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks != 1 {
-        return Err(denied());
-    }
+    require(unsafe { GetFileType(handle) } == FILE_TYPE_DISK)?;
+    require(unsafe { GetFileInformationByHandle(handle, &mut info) } != 0)?;
+    require(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 && info.nNumberOfLinks == 1)?;
     Ok(file)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, io::Read};
+    use std::fs;
 
     #[test]
     fn reads_the_scoped_file_but_not_parent_paths_streams_or_hardlinks() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("session");
+        let (temp, root) = omgui_fs::testing::temporary_path("session");
         fs::create_dir(&root).unwrap();
         fs::write(root.join("diagram.png"), b"inside").unwrap();
-        let mut contents = String::new();
-        open(&root, Path::new("diagram.png")).unwrap().read_to_string(&mut contents).unwrap();
-        assert_eq!(contents, "inside");
+        let file = open(&root, Path::new("diagram.png")).unwrap();
+        assert_eq!(io::read_to_string(file).unwrap(), "inside");
         let outside = temp.path().join("private.png");
         fs::write(&outside, b"outside").unwrap();
         fs::hard_link(&outside, root.join("alias.png")).unwrap();
@@ -94,13 +87,10 @@ mod tests {
     fn history_reader_allows_a_rename_but_keeps_reading_the_open_file() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let journal = root.join("session.jsonl");
-        fs::write(&journal, b"original").unwrap();
-        let mut file = open_for_history(root, Path::new("session.jsonl")).unwrap();
+        let journal = omgui_fs::testing::fixture_file(root.join("session.jsonl"), b"original");
+        let file = open_for_history(root, Path::new("session.jsonl")).unwrap();
         fs::rename(&journal, root.join("previous.jsonl")).unwrap();
         fs::write(&journal, b"replacement").unwrap();
-        let mut contents = String::new();
-        file.read_to_string(&mut contents).unwrap();
-        assert_eq!(contents, "original");
+        assert_eq!(io::read_to_string(file).unwrap(), "original");
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -6,7 +7,6 @@ use omgui_util_api::error::{Context, Error, Result};
 use omgui_fs::Snapshot;
 
 use super::config::OmpConfig;
-use super::files::read_optional;
 use omgui_settings_api::validation::SettingsValidator;
 use omgui_settings_api::OmpFiles;
 use omgui_settings_api::selector::invalid;
@@ -27,18 +27,24 @@ const LEGACY_NOTES_FIELD: &str = "<!-- loa:workflow-notes -->";
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ManagedFields { pub description: String, pub routing: Vec<RoutingNote>, pub steps: Vec<String>, pub blocks: Vec<RuleBlock> }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoutingNote { pub agent: String, pub note: String }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuleBlock { pub heading: String, pub text: String }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Workflow { pub role: String, pub models: Vec<Selector>, pub rules: Rules }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Rules {
-    Managed { name: String, allowed: Vec<String>, disallowed: Vec<String>, notes: String, fields: ManagedFields },
+    Managed {
+        name: String, description: String, allowed: Vec<String>, disallowed: Vec<String>, notes: String,
+        routing: Vec<RoutingNote>, steps: Vec<String>, blocks: Vec<RuleBlock>,
+    },
     External { text: String },
     HandWritten { text: String },
     None,
@@ -62,162 +68,135 @@ struct Parsed { blocks: Vec<Block>, crlf: bool }
 fn malformed(reason: impl Display) -> Error { invalid("RULES.md", reason) }
 
 pub fn role_for(name: &str) -> Result<String> {
-    let mut role = String::new();
-    let mut gap = false;
-    for c in name.trim().chars() {
-        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-            if gap && !role.is_empty() { role.push('_'); }
-            gap = false;
-            role.push(c.to_ascii_uppercase());
-        } else { gap = true; }
+    let separator = |c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-';
+    let mut role = String::with_capacity(name.len());
+    for word in name.split(separator).filter(|s| !s.is_empty()) {
+        if !role.is_empty() { role.push('_'); }
+        role.push_str(word);
     }
-    let role = role.trim_matches('_').to_owned();
+    let role = role.trim_matches('_').to_ascii_uppercase();
     validate_role_name(&role).map_err(|_| invalid("workflow name", "must contain letters or digits"))?;
     Ok(role)
 }
 
 fn heading(line: &str) -> Option<(usize, &str)> {
     let level = line.bytes().take_while(|b| *b == b'#').count();
-    if (1..=6).contains(&level) && line.as_bytes().get(level) == Some(&b' ') {
-        Some((level, line[level + 1..].trim()))
-    } else { None }
+    ((1..=6).contains(&level) && line.as_bytes().get(level) == Some(&b' ')).then(|| (level, line[level + 1..].trim()))
 }
 
 fn backticked(line: &str) -> Vec<String> {
     line.split_once(". ").map_or(line, |(a, _)| a).split('`').skip(1).step_by(2).map(str::to_owned).collect()
 }
 
-fn structured_tail(lines: &[(usize, &str)]) -> Option<(String, ManagedFields)> {
-    let boundary = |line| matches!(line, FIELD | NOTES_FIELD | LEGACY_FIELD | LEGACY_NOTES_FIELD);
-    let first = lines.iter().position(|(_, line)| boundary(*line)).unwrap_or(lines.len());
-    let mut notes = lines[..first].iter().map(|(_, line)| *line).collect::<Vec<_>>().join("\n").trim_matches('\n').to_owned();
+fn marker(line: &str) -> bool { matches!(line, FIELD | NOTES_FIELD | LEGACY_FIELD | LEGACY_NOTES_FIELD) }
+
+fn workflow_marker(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with(START_PREFIX) || line.starts_with(END_PREFIX)
+}
+
+fn has_workflow_marker(s: &str) -> bool { s.lines().any(workflow_marker) }
+
+fn structured_tail(lines: &[&str]) -> Option<(String, ManagedFields)> {
+    let section = |lines: &[&str]| lines.iter().position(|line| marker(line)).unwrap_or(lines.len());
+    let (intro, mut tail) = lines.split_at(section(lines));
+    let mut notes = intro.join("\n").trim_matches('\n').to_owned();
     let mut fields = ManagedFields::default();
-    let mut i = first;
-    while i < lines.len() {
-        if matches!(lines[i].1, NOTES_FIELD | LEGACY_NOTES_FIELD) {
-            if !notes.is_empty() || lines.get(i + 1)?.1 != "### Notes" || !lines.get(i + 2)?.1.is_empty() { return None; }
-            notes = lines[i + 3..].iter().map(|(_, line)| *line).collect::<Vec<_>>().join("\n");
+    while let [field, rest @ ..] = tail {
+        if matches!(*field, NOTES_FIELD | LEGACY_NOTES_FIELD) {
+            let ["### Notes", "", body @ ..] = rest else { return None };
+            if !notes.is_empty() { return None; }
+            notes = body.join("\n");
             break;
         }
-        let end = (i + 1..lines.len()).find(|&j| boundary(lines[j].1)).unwrap_or(lines.len());
-        let section = &lines[i + 1..end];
-        let heading = section.first()?.1.strip_prefix("### ")?;
-        if !section.get(1)?.1.is_empty() { return None; }
-        let content_lines = &section[2..];
-        let content_lines = if end < lines.len() && content_lines.last().is_some_and(|(_, line)| line.is_empty()) {
-            &content_lines[..content_lines.len() - 1]
-        } else { content_lines };
-        let content = content_lines.iter().map(|(_, line)| *line).collect::<Vec<_>>().join("\n");
-        let content = content.as_str();
+        let ([title, "", body @ ..], next) = rest.split_at(section(rest)) else { return None };
+        let heading = title.strip_prefix("### ")?;
+        tail = next;
+        let body = if tail.is_empty() { body } else { body.strip_suffix(&[""]).unwrap_or(body) };
+        let lines = body.strip_suffix(&[""]).unwrap_or(body);
         match heading {
-            "When to use" if fields.description.is_empty() => fields.description = content.to_owned(),
+            "When to use" if fields.description.is_empty() => fields.description = body.join("\n"),
             "Routing" if fields.routing.is_empty() => {
-                for line in content.lines() {
+                for line in lines {
                     let (agent, note) = line.strip_prefix("- `")?.split_once("`: ")?;
                     fields.routing.push(RoutingNote { agent: agent.to_owned(), note: note.to_owned() });
                 }
             }
             "Steps" if fields.steps.is_empty() => {
-                for (index, line) in content.lines().enumerate() {
+                for (index, line) in lines.iter().enumerate() {
                     fields.steps.push(line.strip_prefix(&format!("{}. ", index + 1))?.to_owned());
                 }
             }
             "When to use" | "Routing" | "Steps" => return None,
-            _ => fields.blocks.push(RuleBlock { heading: heading.to_owned(), text: content.to_owned() }),
+            _ => fields.blocks.push(RuleBlock { heading: heading.to_owned(), text: body.join("\n") }),
         }
-        i = end;
     }
     Some((notes, fields))
 }
 
 fn parse(text: &str) -> Result<Parsed> {
     let crlf = text.find('\n').is_some_and(|i| text[..i].ends_with('\r'));
-    let mut lines = Vec::new();
-    let mut offset = 0;
-    for raw in text.split_inclusive('\n') {
-        lines.push((offset, raw.trim_end_matches(['\r', '\n'])));
-        offset += raw.len();
-    }
-    let mut blocks: Vec<Block> = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let (start, line) = lines[i];
+    let mut lines = super::lines_with_offsets(text).map(|(offset, line)| (offset, line.trim_end_matches('\r'))).enumerate().peekable();
+    let mut blocks = Vec::new();
+    let mut body = Vec::new();
+    while let Some((i, (start, line))) = lines.next() {
         let trimmed = line.trim();
         if trimmed.starts_with(END_PREFIX) { return Err(malformed(format!("line {} has an unmatched workflow end marker", i + 1))); }
         if trimmed.starts_with(START_PREFIX) {
             let role = trimmed.strip_prefix(START).and_then(|s| s.strip_suffix("-->"))
                 .map(str::trim).filter(|s| !s.is_empty() && !s.contains(char::is_whitespace))
                 .ok_or_else(|| malformed(format!("line {} has a malformed workflow start marker", i + 1)))?;
-            let mut close = None;
-            for (j, (_, line)) in lines.iter().enumerate().skip(i + 1) {
-                let t = line.trim();
-                if t.starts_with(START_PREFIX) { return Err(malformed("nested workflow start marker")); }
-                if t.starts_with(END_PREFIX) {
-                    if t != END { return Err(malformed("malformed workflow end marker")); }
-                    close = Some(j); break;
-                }
+            let body_start = lines.peek().map_or(text.len(), |(_, (offset, _))| *offset);
+            body.clear();
+            while let Some((_, (_, line))) = lines.next_if(|(_, (_, line))| !workflow_marker(line)) {
+                body.push(line);
             }
-            let close = close.ok_or_else(|| malformed("workflow start marker has no end marker"))?;
-            let body = &lines[i + 1..close];
-            let when = body.iter().position(|(_, line)| line.starts_with(WHEN));
-            if let Some((named, _)) = when.and_then(|i| body[i].1[WHEN.len()..].split_once('`'))
+            let (_, (close, marker)) = lines.next().ok_or_else(|| malformed("workflow start marker has no end marker"))?;
+            if marker.trim_start().starts_with(START_PREFIX) { return Err(malformed("nested workflow start marker")); }
+            if marker.trim() != END { return Err(malformed("malformed workflow end marker")); }
+            let when = body.iter().position(|line| line.starts_with(WHEN));
+            if let Some((named, _)) = when.and_then(|i| body[i][WHEN.len()..].split_once('`'))
                 && named != role
             {
                 return Err(malformed(format!("workflow marker `{role}` does not match its role line")));
             }
-            let span = start..lines[close].0 + lines[close].1.len();
-            let body_start = lines.get(i + 1).map_or(lines[close].0, |(offset, _)| *offset);
-            let external = || Rules::External { text: text[body_start..lines[close].0].to_owned() };
+            let span = start..close + marker.len();
+            let external = || Rules::External { text: text[body_start..close].to_owned() };
             let candidate = when.and_then(|when| {
-                let name = body.iter().find_map(|(_, l)| l.strip_prefix("## "))
+                let name = body.iter().find_map(|l| l.strip_prefix("## "))
                     .and_then(|s| s.trim().strip_suffix(" Mode")).unwrap_or(role).trim().to_owned();
                 let (mut allowed, mut disallowed) = (Vec::new(), Vec::new());
-                let mut n = when + 1;
-                if body.get(n).is_some_and(|(_, line)| line.is_empty()) { n += 1; }
-                loop {
-                    match body.get(n).map(|(_, l)| *l) {
-                        Some(l) if l.starts_with(ALLOWED) => allowed = backticked(l),
-                        Some(l) if l.starts_with(DISALLOWED) => disallowed = backticked(l),
-                        _ => break,
-                    }
-                    n += 1;
+                let mut tail = &body[when + 1..];
+                if let ["", rest @ ..] = tail { tail = rest; }
+                while let [line, rest @ ..] = tail {
+                    if line.starts_with(ALLOWED) { allowed = backticked(line); }
+                    else if line.starts_with(DISALLOWED) { disallowed = backticked(line); }
+                    else { break; }
+                    tail = rest;
                 }
-                let (notes, fields) = structured_tail(&body[n..])?;
-                Some(Rules::Managed { name, allowed, disallowed, notes, fields })
+                let (notes, ManagedFields { description, routing, steps, blocks }) = structured_tail(tail)?;
+                Some(Rules::Managed { name, description, allowed, disallowed, notes, routing, steps, blocks })
             });
             let rules = candidate.filter(|rules| {
-                render(role, rules, false).is_ok_and(|rendered| rendered == text[span.clone()].replace("\r\n", "\n"))
+                render(role, rules, false).is_ok_and(|rendered| rendered.lines().eq(text[span.clone()].lines()))
             }).unwrap_or_else(external);
             blocks.push(Block { role: role.to_owned(), span, rules });
-            i = close + 1;
-            continue;
-        }
-        if let Some((level, title)) = heading(line)
-            && let Some(_name) = title.strip_suffix(" Mode")
-        {
-            let mut end = i + 1;
-            while end < lines.len() {
-                let t = lines[end].1.trim();
-                if t.starts_with(START_PREFIX) || t.starts_with(END_PREFIX) || heading(lines[end].1).is_some_and(|(l, _)| l <= level) { break; }
-                end += 1;
+        } else if let Some((level, title)) = heading(line) && title.ends_with(" Mode") {
+            let mut role = None;
+            while let Some((_, (_, line))) = lines.next_if(|(_, (_, line))| {
+                !workflow_marker(line) && heading(line).is_none_or(|(depth, _)| depth > level)
+            }) {
+                role = role.or_else(|| Some(line.split_once(WHEN)?.1.split_once('`')?.0));
             }
-            let role = lines[i + 1..end].iter().find_map(|(_, l)| {
-                let tail = l.split_once(WHEN)?.1;
-                Some(tail.split_once('`')?.0)
-            });
             if let Some(role) = role {
-                let finish = lines.get(end).map_or(text.len(), |(p, _)| *p);
+                let finish = lines.peek().map_or(text.len(), |(_, (offset, _))| *offset);
                 blocks.push(Block { role: role.to_owned(), span: start..finish, rules: Rules::HandWritten { text: text[start..finish].to_owned() } });
             }
-            i = end;
-            continue;
         }
-        i += 1;
     }
-    for (i, block) in blocks.iter().enumerate() {
-        if blocks[..i].iter().any(|b| b.role.eq_ignore_ascii_case(&block.role)) {
-            return Err(malformed(format!("the role `{}` is defined more than once", block.role)));
-        }
+    let mut seen = HashSet::with_capacity(blocks.len());
+    if let Some(block) = blocks.iter().find(|b| !seen.insert(b.role.to_ascii_lowercase())) {
+        return Err(malformed(format!("the role `{}` is defined more than once", block.role)));
     }
     Ok(Parsed { blocks, crlf })
 }
@@ -231,19 +210,17 @@ fn render(role: &str, rules: &Rules, crlf: bool) -> Result<String> {
             Ok(if crlf { lf.replace('\n', "\r\n") } else { lf })
         }
         Rules::External { .. } => Err(invalid("rules", "external rules must retain their existing markers")),
-        Rules::Managed { name, allowed, disallowed, notes, fields } => {
+        Rules::Managed { name, description, allowed, disallowed, notes, routing, steps, blocks } => {
             if name.trim().is_empty() || name.trim() != name || name.contains(['\n', '\r', '`']) { return Err(invalid("workflow name", "must be one line without backticks")); }
             if allowed.iter().chain(disallowed).any(|a| a.trim().is_empty() || a.contains(['\n', '\r', '`'])) { return Err(invalid("agents", "invalid agent name")); }
-            let has_workflow_marker = |s: &str| s.lines().map(str::trim_start).any(|line| line.starts_with(START_PREFIX) || line.starts_with(END_PREFIX));
-            let valid_text = |s: &str| !has_workflow_marker(s) && !s.lines().any(|line| matches!(line, FIELD | NOTES_FIELD | LEGACY_FIELD | LEGACY_NOTES_FIELD));
-            if has_workflow_marker(notes) || !valid_text(&fields.description)
-                || fields.blocks.iter().any(|b| !valid_text(&b.text))
-                || fields.steps.iter().any(|s| s.is_empty() || s.contains(['\n', '\r']) || !valid_text(s))
-                || fields.routing.iter().enumerate().any(|(index, r)| {
-                    !allowed.contains(&r.agent) || r.note.is_empty() || r.note.contains(['\n', '\r']) || !valid_text(&r.note)
-                        || fields.routing[..index].iter().any(|other| other.agent == r.agent)
-                })
-                || fields.blocks.iter().any(|b| b.heading.is_empty() || b.heading.trim() != b.heading || b.heading.contains(['\n', '\r']) || matches!(b.heading.as_str(), "When to use" | "Routing" | "Steps"))
+            let valid_text = |s: &str| !s.lines().any(|line| workflow_marker(line) || marker(line));
+            let valid_line = |s: &str| !s.is_empty() && !s.contains(['\n', '\r']) && valid_text(s);
+            let mut unrouted: HashSet<_> = allowed.iter().map(String::as_str).collect();
+            if has_workflow_marker(notes) || !valid_text(description)
+                || blocks.iter().any(|b| !valid_text(&b.text))
+                || steps.iter().any(|s| !valid_line(s))
+                || routing.iter().any(|r| !unrouted.remove(r.agent.as_str()) || !valid_line(&r.note))
+                || blocks.iter().any(|b| b.heading.is_empty() || b.heading.trim() != b.heading || b.heading.contains(['\n', '\r']) || matches!(b.heading.as_str(), "When to use" | "Routing" | "Steps"))
             {
                 return Err(invalid("workflow fields", "invalid field text, routing agent, or block heading"));
             }
@@ -251,37 +228,31 @@ fn render(role: &str, rules: &Rules, crlf: bool) -> Result<String> {
             for (label, rule, agents) in [(ALLOWED, "Route work only to these agents.", allowed), (DISALLOWED, "Never route work to these agents.", disallowed)] {
                 if !agents.is_empty() {
                     if out.ends_with("Mode.\n") { out.push('\n'); }
-                    let list = agents.iter().map(|a| format!("`{a}`")).collect::<Vec<_>>().join(", ");
-                    out.push_str(&format!("{label}{list}. {rule}\n"));
+                    let list = agents.join("`, `");
+                    out.push_str(&format!("{label}`{list}`. {rule}\n"));
                 }
             }
             let notes = notes.replace("\r\n", "\n");
             let notes = notes.trim_matches('\n');
-            let marked_notes = notes.lines().any(|line| matches!(line, FIELD | NOTES_FIELD | LEGACY_FIELD | LEGACY_NOTES_FIELD))
+            let marked_notes = notes.lines().any(marker)
                 || [ALLOWED, DISALLOWED].iter().any(|prefix| notes.starts_with(*prefix));
             if !notes.is_empty() && !marked_notes { out.push('\n'); out.push_str(notes); out.push('\n'); }
-            let mut section = |heading: &str, content: &str| {
-                out.push_str(&format!("\n{FIELD}\n### {heading}\n\n"));
+            let mut section = |marker: &str, heading: &str, content: &str| {
+                out.push_str(&format!("\n{marker}\n### {heading}\n\n"));
                 out.push_str(content);
                 out.push('\n');
             };
-            if !fields.description.is_empty() { section("When to use", &fields.description.replace("\r\n", "\n")); }
-            if !fields.routing.is_empty() {
-                let routing = fields.routing.iter().map(|r| format!("- `{}`: {}", r.agent, r.note)).collect::<Vec<_>>().join("\n");
-                section("Routing", &routing);
+            if !description.is_empty() { section(FIELD, "When to use", &description.replace("\r\n", "\n")); }
+            if !routing.is_empty() {
+                let routing = routing.iter().map(|r| format!("- `{}`: {}", r.agent, r.note)).collect::<Vec<_>>().join("\n");
+                section(FIELD, "Routing", &routing);
             }
-            if !fields.steps.is_empty() {
-                let steps = fields.steps.iter().enumerate().map(|(i, step)| format!("{}. {step}", i + 1)).collect::<Vec<_>>().join("\n");
-                section("Steps", &steps);
+            if !steps.is_empty() {
+                let steps = steps.iter().enumerate().map(|(i, step)| format!("{}. {step}", i + 1)).collect::<Vec<_>>().join("\n");
+                section(FIELD, "Steps", &steps);
             }
-            for block in &fields.blocks { section(&block.heading, &block.text.replace("\r\n", "\n")); }
-            if marked_notes {
-                out.push('\n');
-                out.push_str(NOTES_FIELD);
-                out.push_str("\n### Notes\n\n");
-                out.push_str(notes);
-                out.push('\n');
-            }
+            for block in blocks { section(FIELD, &block.heading, &block.text.replace("\r\n", "\n")); }
+            if marked_notes { section(NOTES_FIELD, "Notes", notes); }
             out.push_str(END);
             Ok(if crlf { out.replace('\n', "\r\n") } else { out })
         }
@@ -319,12 +290,15 @@ impl WorkflowFiles {
             snapshot.config.ensure_current()?;
             return Ok(None);
         }
-        let (roles, config) = OmpConfig::roles_from_snapshot(snapshot.config)?;
+        let config = OmpConfig::from_snapshot(snapshot.config)?;
+        config.snapshot().ensure_current()?;
+        let roles = config.model_roles()?;
+        let mut by_role: HashMap<_, _> = parsed.blocks.into_iter().map(|b| (b.role, b.rules)).collect();
         let workflows = roles.into_iter().map(|assignment| {
-            let rules = parsed.blocks.iter().find(|b| b.role == assignment.role).map_or(Rules::None, |b| b.rules.clone());
+            let rules = by_role.remove(&assignment.role).unwrap_or(Rules::None);
             Workflow { role: assignment.role, models: assignment.candidates, rules }
         }).collect();
-        Ok(Some((workflows, WorkflowSnapshot { config, ..snapshot })))
+        Ok(Some((workflows, WorkflowSnapshot { config: config.snapshot, ..snapshot })))
     }
 
     fn check_snapshot(&self, snapshot: &WorkflowSnapshot) -> Result<()> {
@@ -333,56 +307,57 @@ impl WorkflowFiles {
         snapshot.rules.ensure_current()
     }
 
+    fn read_for_edit<'a>(&self, snapshot: &'a WorkflowSnapshot) -> Result<(&'a str, Parsed, OmpConfig)> {
+        let text = snapshot.rules.text()?;
+        let parsed = parse(text)?;
+        let config = OmpConfig::from_snapshot(snapshot.config.clone())?;
+        self.check_snapshot(snapshot)?;
+        Ok((text, parsed, config))
+    }
+
     pub async fn save(&self, workflow: &Workflow, previous_role: Option<&str>, snapshot: &WorkflowSnapshot, validator: &dyn SettingsValidator<serde_json::Value>) -> Result<()> {
         self.check_snapshot(snapshot)?;
         validate_role_name(&workflow.role)?;
         if workflow.role.eq_ignore_ascii_case("default") { return Err(invalid("role", "`default` is reserved")); }
-        let text = std::str::from_utf8(snapshot.rules.contents().unwrap_or_default()).map_err(|e| invalid("RULES.md", e.to_string()))?;
-        let parsed = parse(text)?;
-        let mut config = OmpConfig::from_snapshot(snapshot.config.clone())?;
-        self.check_snapshot(snapshot)?;
-        let old = previous_role.map(|role| config.model_role(role)).transpose()?.flatten();
+        let (text, parsed, mut config) = self.read_for_edit(snapshot)?;
+        let roles = config.model_roles()?;
+        let old = previous_role.and_then(|role| roles.iter().find(|r| r.role == role));
         if previous_role.is_some() && old.is_none() { return Err(invalid("role", "workflow role no longer exists")); }
-        if previous_role != Some(workflow.role.as_str())
-            && (config.model_roles()?.iter().any(|r| Some(r.role.as_str()) != previous_role && r.role.eq_ignore_ascii_case(&workflow.role)) || parsed.blocks.iter().any(|b| Some(b.role.as_str()) != previous_role && b.role.eq_ignore_ascii_case(&workflow.role))) {
-                return Err(invalid("role", "role already exists (case insensitive)"));
-            }
+        let same_role = previous_role == Some(workflow.role.as_str());
+        let rename = previous_role.filter(|_| !same_role);
+        let mut names = roles.iter().map(|r| &r.role).chain(parsed.blocks.iter().map(|b| &b.role));
+        if !same_role
+            && names.any(|name| Some(name.as_str()) != previous_role && name.eq_ignore_ascii_case(&workflow.role)) {
+            return Err(invalid("role", "role already exists (case insensitive)"));
+        }
         let existing = previous_role.and_then(|r| parsed.blocks.iter().find(|b| b.role == r));
         if let Some(block) = existing
             && std::mem::discriminant(&block.rules) != std::mem::discriminant(&workflow.rules) { return Err(invalid("rules", "cannot convert between managed and hand-written sections")); }
         let eol = if parsed.crlf { "\r\n" } else { "\n" };
-        let mut replacement = if let Rules::External { text: body } = &workflow.rules {
+        let mut replacement = if let Some(block) = existing
+            && matches!(workflow.rules, Rules::Managed { .. } | Rules::External { .. })
+            && same_role && block.rules == workflow.rules
+        {
+            text[block.span.clone()].to_owned()
+        } else if let Rules::External { text: body } = &workflow.rules {
             let block = existing.ok_or_else(|| invalid("rules", "external rules must retain their existing marker"))?;
-            if previous_role != Some(workflow.role.as_str()) {
+            if !same_role {
                 return Err(invalid("role", "an externally edited workflow cannot be renamed"));
             }
             let original = &text[block.span.clone()];
-            if block.rules == workflow.rules {
-                original.to_owned()
-            } else {
-                if body.lines().any(|line| {
-                    let line = line.trim_start();
-                    line.starts_with(START_PREFIX) || line.starts_with(END_PREFIX)
-                }) {
-                    return Err(invalid("rules", "the raw text must not contain workflow markers"));
-                }
-                let start = original.find('\n').ok_or_else(|| malformed("workflow marker has no body"))? + 1;
-                let end = original.rfind('\n').ok_or_else(|| malformed("workflow marker has no end"))? + 1;
-                let boundary = if body.is_empty() || body.ends_with('\n') { "" }
-                    else if original[..start].ends_with("\r\n") { "\r\n" } else { "\n" };
-                format!("{}{body}{boundary}{}", &original[..start], &original[end..])
+            if has_workflow_marker(body) {
+                return Err(invalid("rules", "the raw text must not contain workflow markers"));
             }
-        } else if let Some(block) = existing
-            && matches!(workflow.rules, Rules::Managed { .. })
-            && previous_role == Some(workflow.role.as_str())
-            && block.rules == workflow.rules
-        {
-            text[block.span.clone()].to_owned()
+            let (start, _) = original.split_once('\n').ok_or_else(|| malformed("workflow marker has no body"))?;
+            let (_, end) = original.rsplit_once('\n').ok_or_else(|| malformed("workflow marker has no end"))?;
+            let boundary = if body.is_empty() || body.ends_with('\n') { "" }
+                else if start.ends_with('\r') { "\r\n" } else { "\n" };
+            format!("{start}\n{body}{boundary}{end}")
         } else {
             render(&workflow.role, &workflow.rules, parsed.crlf)?
         };
         if matches!(workflow.rules, Rules::HandWritten { .. }) {
-            if let Some(previous) = previous_role && previous != workflow.role {
+            if let Some(previous) = rename {
                 replacement = replacement.replace(&format!("`{previous}`"), &format!("`{}`", workflow.role));
             }
             if !replacement.ends_with('\n') && existing.is_none_or(|block| block.span.end < text.len()) { replacement.push_str(eol); }
@@ -400,13 +375,12 @@ impl WorkflowFiles {
             (start, out)
         };
         check_blocks(text, &parsed, previous_role, &new_rules, workflow, start..start + replacement.len())?;
-        let candidates = match previous_role {
-            None if workflow.models.is_empty() => config.model_role("default")?.ok_or_else(|| invalid("modelRoles", "there is no default role to copy"))?.candidates,
-            _ => workflow.models.clone(),
-        };
-        if previous_role != Some(workflow.role.as_str()) || old.as_ref().is_some_and(|r| r.candidates != candidates) {
-            config.set_model_role(&workflow.role, &candidates)?;
-            if let Some(previous) = previous_role && previous != workflow.role { config.clear_model_role(previous)?; }
+        let candidates = if previous_role.is_none() && workflow.models.is_empty() {
+            &roles.iter().find(|r| r.role == "default").ok_or_else(|| invalid("modelRoles", "there is no default role to copy"))?.candidates
+        } else { &workflow.models };
+        if !same_role || old.is_some_and(|r| &r.candidates != candidates) {
+            config.set_model_role(&workflow.role, candidates)?;
+            if let Some(previous) = rename { config.clear_model_role(previous)?; }
         }
         self.commit(config, snapshot, &new_rules, validator).await
     }
@@ -414,10 +388,7 @@ impl WorkflowFiles {
     pub async fn delete(&self, role: &str, snapshot: &WorkflowSnapshot, validator: &dyn SettingsValidator<serde_json::Value>) -> Result<()> {
         self.check_snapshot(snapshot)?;
         if role.eq_ignore_ascii_case("default") { return Err(invalid("role", "`default` is reserved")); }
-        let text = std::str::from_utf8(snapshot.rules.contents().unwrap_or_default()).map_err(|e| invalid("RULES.md", e.to_string()))?;
-        let parsed = parse(text)?;
-        let mut config = OmpConfig::from_snapshot(snapshot.config.clone())?;
-        self.check_snapshot(snapshot)?;
+        let (text, parsed, mut config) = self.read_for_edit(snapshot)?;
         if config.model_role(role)?.is_none() { return Err(invalid("role", "workflow role does not exist")); }
         config.clear_model_role(role)?;
         let new_rules = if let Some(block) = parsed.blocks.iter().find(|b| b.role == role) {
@@ -441,16 +412,14 @@ impl WorkflowFiles {
         let mut rules_snapshot = snapshot.rules.clone();
         if let Err(err) = rules_snapshot.save_checked(new_rules.as_bytes()) {
             if !edited { return Err(err); }
-            match read_optional(&self.config) {
-                Ok(current) if current.as_deref() == Some(config.text()) => {
-                    let restored = match snapshot.config.contents() {
-                        Some(bytes) => omgui_fs::write_atomic(&self.config, bytes, None),
-                        None => std::fs::remove_file(&self.config),
-                    };
-                    return match restored { Ok(()) => Err(err), Err(e) => Err(invalid("workflow", format!("writing RULES.md failed ({err}); restoring config.yml failed ({e})"))) };
-                }
-                _ => return Err(invalid("workflow", format!("writing RULES.md failed ({err}); config.yml changed afterwards and was not restored"))),
+            if !matches!(config.snapshot().is_current(), Ok(true)) {
+                return Err(invalid("workflow", format!("writing RULES.md failed ({err}); config.yml changed afterwards and was not restored")));
             }
+            match snapshot.config.contents() {
+                Some(bytes) => omgui_fs::write_atomic(&self.config, bytes, None),
+                None => std::fs::remove_file(&self.config),
+            }.map_err(|e| invalid("workflow", format!("writing RULES.md failed ({err}); restoring config.yml failed ({e})")))?;
+            return Err(err);
         }
         Ok(())
     }

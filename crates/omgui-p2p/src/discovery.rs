@@ -41,17 +41,15 @@ impl NearbyPeer {
         if !seen.protocols.is_empty() {
             self.protocols = seen.protocols;
         }
-        self.addresses = merge_addresses(&self.addresses, seen.addresses, seen.source == NearbySource::Mdns);
+        self.addresses = merge_addresses(std::mem::take(&mut self.addresses), seen.addresses, seen.source == NearbySource::Mdns);
     }
 }
 
-pub(crate) fn merge_addresses(old: &[SocketAddr], mut found: Vec<SocketAddr>, replace: bool) -> Vec<SocketAddr> {
-    if found.is_empty() {
-        return old.to_vec();
-    }
+pub(crate) fn merge_addresses(mut old: Vec<SocketAddr>, mut found: Vec<SocketAddr>, replace: bool) -> Vec<SocketAddr> {
+    if found.is_empty() { return old; }
     if !replace {
-        found.extend(old.iter().filter(|a| !found.contains(a)).copied().collect::<Vec<_>>());
+        old.retain(|addr| !found.contains(addr));
+        found.extend(old);
     }
     found
 }
-

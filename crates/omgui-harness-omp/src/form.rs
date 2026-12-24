@@ -16,7 +16,7 @@ pub struct ParsedForm {
     choices: Vec<Choice>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Choice { name: String, label: String, multi: bool, select: bool, required: bool, total: usize, has_other: bool, has_placeholder: bool, opts: Vec<(String, String, bool)> }
 
 impl Choice {
@@ -33,42 +33,11 @@ pub fn parse(html: &str) -> ParsedForm {
     let (mut title, mut body, mut legend, mut caption) = (None::<String>, Vec::<String>::new(), String::new(), String::new());
     let (mut props, mut required, mut choices) = (Map::new(), Vec::<Value>::new(), Vec::<Choice>::new());
     let (mut groups, mut for_labels, mut by_id) = (HashMap::<String, usize>::new(), HashMap::<String, String>::new(), HashMap::<String, Target>::new());
-    let (mut buf, mut text, mut stack) = (Vec::new(), String::new(), Vec::<(String, usize)>::new());
+    let (mut text, mut stack) = (String::new(), Vec::<(String, usize)>::new());
     let (mut label_for, mut label_target, mut in_select, mut in_textarea) = (None::<String>, None::<Target>, None::<usize>, None::<String>);
     let mut opt_meta: Option<(Option<String>, bool, bool)> = None;
 
     let decode = |s: &str, out: &mut String| out.push_str(&unescape_with(s, resolve_html5_entity).unwrap_or(std::borrow::Cow::Borrowed(s)));
-    let add_input = |a: &HashMap<String, String>, props: &mut Map<String, Value>, choices: &mut Vec<Choice>, groups: &mut HashMap<String, usize>, required: &mut Vec<Value>, caption: &mut String, legend: &str, for_labels: &HashMap<String, String>, by_id: &mut HashMap<String, Target>, label_target: &mut Option<Target>| {
-        let ty = a.get("type").map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "text".into());
-        if SKIP_INPUT.contains(&ty.as_str()) { return; }
-        let Some(name) = non_empty(a.get("name")) else { return };
-        let id_label = a.get("id").and_then(|id| for_labels.get(id)).cloned();
-        let target = if ty == "radio" || ty == "checkbox" {
-            let multi = ty == "checkbox";
-            let ci = *groups.entry(name.clone()).or_insert_with(|| {
-                let lbl = if !caption.is_empty() { std::mem::take(caption) } else { legend.to_owned() };
-                props.insert(name.clone(), Value::Null);
-                choices.push(Choice { name: name.clone(), label: lbl, multi, select: false, required: false, total: 0, has_other: false, has_placeholder: false, opts: Vec::new() });
-                choices.len() - 1
-            });
-            caption.clear();
-            let c = &mut choices[ci];
-            c.multi |= multi;
-            c.required |= a.contains_key("required");
-            let val = a.get("value").cloned().unwrap_or_else(|| "on".into());
-            let lbl = id_label.unwrap_or_default();
-            let oi = push_opt(c, val, lbl, a.contains_key("checked"), a.contains_key("disabled"));
-            Target::Opt(ci, oi)
-        } else {
-            let lbl = id_label.or_else(|| (!caption.is_empty()).then(|| std::mem::take(caption))).unwrap_or_else(|| name.clone());
-            caption.clear();
-            if a.contains_key("required") { required.push(Value::String(name.clone())); }
-            props.insert(name.clone(), text_prop(&ty, &lbl, a));
-            Target::Prop(name)
-        };
-        if let Some(id) = a.get("id") { by_id.insert(id.clone(), target.clone()); }
-        *label_target = Some(target);
-    };
     let flush_opt = |in_select: Option<usize>, opt_meta: &mut Option<(Option<String>, bool, bool)>, stack: &mut Vec<(String, usize)>, text: &mut String, choices: &mut [Choice]| {
         if let (Some(ci), Some((val, sel, dis))) = (in_select, opt_meta.take())
             && let Some(p) = stack.iter().rposition(|(t, _)| t == "option")
@@ -80,51 +49,77 @@ pub fn parse(html: &str) -> ParsedForm {
     };
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                let (tag, a) = (e.name().as_ref().to_ascii_lowercase(), attrs(&e));
-                if matches!(tag.as_str(), "option" | "optgroup") { flush_opt(in_select, &mut opt_meta, &mut stack, &mut text, &mut choices); }
-                if TEXT_TAGS.contains(&tag.as_str()) { stack.push((tag.clone(), text.len())); }
-                match tag.as_str() {
-                    "label" => { label_for = a.get("for").cloned(); label_target = None; }
-                    "input" => add_input(&a, &mut props, &mut choices, &mut groups, &mut required, &mut caption, &legend, &for_labels, &mut by_id, &mut label_target),
-                    "textarea" => if let Some(name) = non_empty(a.get("name")) {
-                        let lbl = a.get("id").and_then(|id| for_labels.get(id)).cloned().or_else(|| (!caption.is_empty()).then(|| std::mem::take(&mut caption))).unwrap_or_else(|| name.clone());
-                        caption.clear();
-                        if a.contains_key("required") { required.push(Value::String(name.clone())); }
-                        props.insert(name.clone(), text_prop("textarea", &lbl, &a));
-                        let target = Target::Prop(name.clone());
-                        if let Some(id) = a.get("id") { by_id.insert(id.clone(), target.clone()); }
-                        label_target = Some(target);
-                        in_textarea = Some(name);
-                    },
-                    "select" => if let Some(name) = non_empty(a.get("name")) {
-                        let ci = *groups.entry(name.clone()).or_insert_with(|| {
-                            let lbl = a.get("id").and_then(|id| for_labels.get(id)).cloned().or_else(|| (!caption.is_empty()).then(|| std::mem::take(&mut caption))).or_else(|| (!legend.is_empty()).then(|| legend.clone())).unwrap_or_default();
-                            props.insert(name.clone(), Value::Null);
-                            choices.push(Choice { name, label: lbl, multi: a.contains_key("multiple"), select: true, required: a.contains_key("required"), total: 0, has_other: false, has_placeholder: false, opts: Vec::new() });
-                            choices.len() - 1
-                        });
-                        caption.clear();
-                        choices[ci].multi |= a.contains_key("multiple");
-                        choices[ci].required |= a.contains_key("required");
-                        let target = Target::Select(ci);
-                        if let Some(id) = a.get("id") { by_id.insert(id.clone(), target.clone()); }
-                        label_target = Some(target);
-                        in_select = Some(ci);
-                    },
-                    "option" if in_select.is_some() => opt_meta = Some((a.get("value").cloned(), a.contains_key("selected"), a.contains_key("disabled"))),
-                    _ => {}
-                }
-            }
-            Ok(Event::Empty(e)) => {
-                let (tag, a) = (e.name().as_ref().to_ascii_lowercase(), attrs(&e));
-                if tag == "input" {
-                    add_input(&a, &mut props, &mut choices, &mut groups, &mut required, &mut caption, &legend, &for_labels, &mut by_id, &mut label_target);
-                } else if tag == "option" && let Some(ci) = in_select {
+        let event = reader.read_event();
+        let empty = matches!(event, Ok(Event::Empty(_)));
+        match event {
+            Ok(Event::Start(e) | Event::Empty(e)) => {
+                let tag = e.name().as_ref().to_ascii_lowercase();
+                let tag = tag.as_str();
+                if empty && !matches!(tag, "input" | "option") { continue; }
+                if matches!(tag, "option" | "optgroup") {
                     flush_opt(in_select, &mut opt_meta, &mut stack, &mut text, &mut choices);
-                    let val = a.get("value").cloned().unwrap_or_default();
-                    push_opt(&mut choices[ci], val.clone(), val, a.contains_key("selected"), a.contains_key("disabled"));
+                }
+                if !empty && TEXT_TAGS.contains(&tag) { stack.push((tag.to_owned(), text.len())); }
+                let a = attrs(&e);
+                match tag {
+                    "label" => {
+                        label_for = a.get("for").cloned();
+                        label_target = None;
+                    }
+                    "option" => if let Some(ci) = in_select {
+                        let value = a.get("value").cloned();
+                        let selected = a.contains_key("selected");
+                        let disabled = a.contains_key("disabled");
+                        if empty {
+                            let value = value.unwrap_or_default();
+                            push_opt(&mut choices[ci], value.clone(), value, selected, disabled);
+                        } else {
+                            opt_meta = Some((value, selected, disabled));
+                        }
+                    },
+                    "input" | "select" | "textarea" => {
+                        let ty = if tag == "input" {
+                            a.get("type").map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "text".into())
+                        } else {
+                            tag.to_owned()
+                        };
+                        if SKIP_INPUT.contains(&ty.as_str()) { continue; }
+                        let Some(name) = non_empty(a.get("name")) else { continue };
+                        let id = a.get("id");
+                        let label = id.and_then(|id| for_labels.get(id)).cloned();
+                        let caption = std::mem::take(&mut caption);
+                        let required_field = a.contains_key("required");
+                        let select = tag == "select";
+                        let target = if select || matches!(ty.as_str(), "checkbox" | "radio") {
+                            let ci = *groups.entry(name.clone()).or_insert_with(|| {
+                                let fallback = if caption.is_empty() { legend.clone() } else { caption };
+                                let label = if select { label.clone().unwrap_or(fallback) } else { fallback };
+                                props.insert(name.clone(), Value::Null);
+                                choices.push(Choice { name, label, select, ..Choice::default() });
+                                choices.len() - 1
+                            });
+                            let choice = &mut choices[ci];
+                            choice.required |= required_field;
+                            choice.multi |= if select { a.contains_key("multiple") } else { ty == "checkbox" };
+                            if select {
+                                in_select = Some(ci);
+                                Target::Select(ci)
+                            } else {
+                                let value = a.get("value").cloned().unwrap_or_else(|| "on".into());
+                                let index = push_opt(choice, value, label.unwrap_or_default(), a.contains_key("checked"), a.contains_key("disabled"));
+                                Target::Opt(ci, index)
+                            }
+                        } else {
+                            let label = label.unwrap_or_else(|| if caption.is_empty() { name.clone() } else { caption });
+                            if required_field { required.push(Value::String(name.clone())); }
+                            if tag == "textarea" { in_textarea = Some(name.clone()); }
+                            props.insert(name.clone(), text_prop(&ty, &label, &a));
+                            Target::Prop(name)
+                        };
+                        if let Some(id) = id { by_id.insert(id.clone(), target.clone()); }
+                        label_target = Some(target);
+                    }
+                    _ => {}
                 }
             }
             Ok(Event::Text(e)) if !stack.is_empty() => decode(e.as_ref(), &mut text),
@@ -166,7 +161,6 @@ pub fn parse(html: &str) -> ParsedForm {
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
-        buf.clear();
     }
 
     let mut properties = Map::new();
@@ -179,19 +173,14 @@ pub fn parse(html: &str) -> ParsedForm {
         let label = if !c.label.is_empty() { c.label.clone() } else if c.total == 1 { c.opts.first().filter(|o| !o.1.is_empty()).map_or(c.name.clone(), |o| o.1.clone()) } else { c.name.clone() };
         let entries: Vec<Value> = c.opts.iter().map(|(v, l, _)| json!({"const": v, "title": if l.is_empty() { v } else { l }})).collect();
         let checked: Vec<Value> = c.opts.iter().filter(|o| o.2).map(|o| Value::String(o.0.clone())).collect();
-        let mut prop = Map::new();
+        let ty = if c.is_array() { "array" } else if c.multi { "boolean" } else { "string" };
+        let mut prop = Map::from_iter([("type".into(), Value::from(ty)), ("title".into(), Value::String(label.clone()))]);
         if c.is_array() {
-            prop.insert("type".into(), json!("array"));
-            prop.insert("title".into(), json!(label));
             prop.insert("items".into(), json!({"anyOf": entries}));
             if !checked.is_empty() { prop.insert("default".into(), Value::Array(checked)); }
         } else if c.multi {
-            prop.insert("type".into(), json!("boolean"));
-            prop.insert("title".into(), json!(label));
-            prop.insert("default".into(), json!(!checked.is_empty()));
+            prop.insert("default".into(), Value::Bool(!checked.is_empty()));
         } else {
-            prop.insert("type".into(), json!("string"));
-            prop.insert("title".into(), json!(label));
             prop.insert("oneOf".into(), Value::Array(entries));
             if let Some(first) = checked.into_iter().next() { prop.insert("default".into(), first); }
         }

@@ -13,7 +13,6 @@ const SOCKET_DIR: &str = "/tmp/.X11-unix";
 pub struct VirtualDisplay {
     child: Child,
     number: u32,
-    socket: PathBuf,
 }
 
 impl VirtualDisplay {
@@ -53,15 +52,15 @@ impl VirtualDisplay {
                 tracing::debug!(target: "xvfb", "{line}");
             }
         });
-        Ok(Self { child, number, socket: Path::new(SOCKET_DIR).join(format!("X{number}")) })
+        Ok(Self { child, number })
     }
 
     pub fn display(&self) -> String {
         format!(":{}", self.number)
     }
 
-    pub fn socket(&self) -> &Path {
-        &self.socket
+    pub fn socket(&self) -> PathBuf {
+        Path::new(SOCKET_DIR).join(format!("X{}", self.number))
     }
 
     pub async fn stop(mut self) -> Result<()> {

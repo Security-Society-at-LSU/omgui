@@ -10,8 +10,9 @@ fn old_edit() -> Value {
 
 #[test]
 fn changelog_chunks_split_between_releases() {
-    let v = |s: &str| Version::parse(s).unwrap();
-    let text = changelog_text(&[(v("1.0.0"), "aaaa"), (v("1.1.0"), "bbbb"), (v("1.2.0"), &"c".repeat(40))]);
+    use crate::tests::support::v;
+    let text = changelog_text(vec![(&v("1.2.0"), &"c".repeat(40)), (&v("1.0.0"), " aaaa "), (&v("1.1.0"), "bbbb")]);
+    assert_eq!(text, format!("## 1.0.0\n\naaaa\n\n## 1.1.0\n\nbbbb\n\n## 1.2.0\n\n{}\n", "c".repeat(40)));
     let chunks = changelog_chunks(&text, 35);
     assert_eq!(chunks.concat(), text, "chunks cover the notes exactly once");
     assert_eq!(chunks.iter().map(|c| c.lines().next().unwrap()).collect::<Vec<_>>(), ["## 1.0.0", "## 1.2.0"]);
@@ -45,9 +46,18 @@ fn tool_schema_diff() {
         let result = check_tool_schemas(&tool(old_edit()), &tool(new), USED);
         assert_eq!((result.verdict, result.details.iter().map(String::as_str).collect::<Vec<_>>()), (*verdict, details.to_vec()), "{name}");
     }
-    assert_eq!(check_session_format(1, 3, MIGRATIONS).details, ["~ 1 -> 3: migrated via 1 -> 2 -> 3"]);
     assert!(parse_review("```json\n{\"breaking\": [], \"removed\": [\"b\"]}\n```").is_ok_and(|r| r.removed == ["b"]));
     for junk in ["{\"breaking\": [], \"removed\": [], \"notes\": []}", "Here: {}", "[[], []]"] {
         assert!(parse_review(junk).is_err(), "{junk}");
+    }
+}
+
+#[test]
+fn session_migration_only_follows_known_forward_steps() {
+    assert_eq!(check_session_format(1, 3).details, ["~ 1 -> 3: migrated via 1 -> 2 -> 3"]);
+    assert_eq!(check_session_format(2, 3).details, ["~ 2 -> 3: migrated via 2 -> 3"]);
+    assert_eq!(check_session_format(4, 4).verdict, Verdict::Pass);
+    for (old, new) in [(3, 2), (0, 1), (2, 4)] {
+        assert_eq!(check_session_format(old, new).verdict, Verdict::Harmful);
     }
 }

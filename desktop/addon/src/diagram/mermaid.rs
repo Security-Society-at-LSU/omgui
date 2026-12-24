@@ -40,7 +40,8 @@ enum PreviewError {
     Failed,
 }
 
-pub(crate) async fn preview(source: String) -> MermaidPreview {
+#[napi]
+async fn render_mermaid_preview(source: String) -> MermaidPreview {
     let result = tokio::task::spawn_blocking(move || render(&source))
         .await
         .unwrap_or(Err(PreviewError::Failed));
@@ -130,7 +131,6 @@ fn validate_svg(svg: &str) -> Result<(), PreviewError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diagram::render_mermaid_preview;
 
     #[tokio::test]
     async fn flowchart_preview_renders_labels_and_rejects_oversized_or_empty_graphs() {

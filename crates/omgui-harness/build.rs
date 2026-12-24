@@ -1,4 +1,4 @@
-use std::{env, path::PathBuf, process::Command};
+use std::{env, ffi::OsString, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
@@ -15,9 +15,7 @@ fn main() {
         let mut rustc = Command::new(env::var_os("RUSTC").unwrap());
         rustc.args(["--edition=2024", "--target", &target, source, "-o"]).arg(&exe);
         if let Some(linker) = env::var_os("RUSTC_LINKER") {
-            let mut option = std::ffi::OsString::from("linker=");
-            option.push(linker);
-            rustc.arg("-C").arg(option);
+            rustc.arg(OsString::from_iter(["-Clinker=".into(), linker]));
         }
         assert!(rustc.status().unwrap().success(), "failed to build {source}");
         println!("cargo::rustc-env={name}={}", exe.display());

@@ -15,5 +15,6 @@ serde_json.workspace = true
 yaml-rust2 = "0.13"
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 tokio.workspace = true

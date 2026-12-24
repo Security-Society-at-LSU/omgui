@@ -2,7 +2,7 @@ use crate::docs::Rgba;
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, PxScaleFont, ScaleFont, point};
 use std::path::{Path, PathBuf};
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Color(pub [u8; 4]);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -97,12 +97,8 @@ impl Fonts {
         Self { regular: find(REGULAR_NAMES).or_else(|| files.iter().find_map(load)), bold: find(BOLD_NAMES) }
     }
 
-    fn pick(&self, bold: bool) -> Option<&FontArc> {
-        if bold { self.bold.as_ref().or(self.regular.as_ref()) } else { self.regular.as_ref() }
-    }
-
     pub(crate) fn face(&self, bold: bool) -> Option<&FontArc> {
-        self.pick(bold)
+        if bold { self.bold.as_ref().or(self.regular.as_ref()) } else { self.regular.as_ref() }
     }
 
     pub fn line_height(&self, size: f32) -> f32 {
@@ -110,26 +106,34 @@ impl Fonts {
     }
 
     pub fn text_width(&self, text: &str, size: f32, bold: bool) -> f32 {
-        match self.pick(bold) {
+        match self.face(bold) {
             Some(font) => glyphs(&font.as_scaled(PxScale::from(size)), text, |_, _, _, _| {}),
             None => text.chars().count() as f32 * size * BOX_ADVANCE,
         }
     }
 
     pub fn wrap<'t>(&self, text: &'t str, size: f32, bold: bool, max_width: f32) -> Vec<&'t str> {
+        self.line_spans(text, size, bold, max_width).into_iter().map(|(a, b)| &text[a..b]).collect()
+    }
+
+    pub(super) fn line_spans(&self, text: &str, size: f32, bold: bool, max_width: f32) -> Vec<(usize, usize)> {
         let mut lines = Vec::new();
+        let mut offset = 0;
         for paragraph in text.split('\n') {
-            let mut start = 0;
-            let mut end = 0;
-            for (index, word) in word_starts(paragraph) {
-                let candidate = &paragraph[start..index + word.len()];
-                if end > start && self.text_width(candidate.trim_end(), size, bold) > max_width {
-                    lines.push(paragraph[start..end].trim_end());
-                    start = index + word.len() - word.trim_start_matches(' ').len();
+            let span = |a: usize, b: usize| (offset + a, offset + a + paragraph[a..b].trim_end().len());
+            let (mut start, mut end) = (0, 0);
+            while end < paragraph.len() {
+                let word = paragraph[end..].trim_start_matches(' ');
+                let index = paragraph.len() - word.len();
+                let next = index + word.find(' ').unwrap_or(word.len());
+                if end > start && self.text_width(paragraph[start..next].trim_end(), size, bold) > max_width {
+                    lines.push(span(start, end));
+                    start = index;
                 }
-                end = index + word.len();
+                end = next;
             }
-            lines.push(paragraph[start..].trim_end());
+            lines.push(span(start, end));
+            offset += paragraph.len() + 1;
         }
         lines
     }
@@ -148,16 +152,6 @@ fn glyphs(scaled: &PxScaleFont<&FontArc>, text: &str, mut f: impl FnMut(char, Gl
         last = Some(id);
     }
     caret
-}
-
-fn word_starts(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    let mut offset = 0;
-    std::iter::from_fn(move || {
-        let (start, rest) = (offset, &text[offset..]);
-        let lead = rest.len() - rest.trim_start_matches(' ').len();
-        offset += lead + rest[lead..].find(' ').unwrap_or(rest.len() - lead);
-        (offset > start).then(|| (start, &rest[..offset - start]))
-    })
 }
 
 const BOX_ADVANCE: f32 = 0.6;
@@ -182,10 +176,6 @@ pub struct Canvas(Rgba);
 impl Canvas {
     pub fn new(width: u32, height: u32, background: Color) -> Self {
         Self(Rgba::filled(width, height, background.0))
-    }
-
-    pub fn height(&self) -> u32 {
-        self.0.height
     }
 
     fn blend(&mut self, x: i64, y: i64, color: Color, coverage: f32) {
@@ -228,26 +218,9 @@ impl Canvas {
         self.fill_rect(x + w - t, y, t, h, color);
     }
 
-    pub fn blit(&mut self, image: &Rgba, x: f32, y: f32, w: f32, h: f32) {
-        if image.width == 0 || image.height == 0 || w <= 0.0 || h <= 0.0 {
-            return;
-        }
-        let (x0, x1) = Self::span(x, w, self.0.width);
-        let (y0, y1) = Self::span(y, h, self.0.height);
-        for py in y0..y1 {
-            let sy = (((py as f32 + 0.5 - y) / h * image.height as f32) as u32).min(image.height - 1);
-            for px in x0..x1 {
-                let sx = (((px as f32 + 0.5 - x) / w * image.width as f32) as u32).min(image.width - 1);
-                let i = (sy as usize * image.width as usize + sx as usize) * 4;
-                let s = &image.data[i..i + 4];
-                self.blend(px, py, Color([s[0], s[1], s[2], 255]), f32::from(s[3]) / 255.0);
-            }
-        }
-    }
-
     pub fn draw_text(&mut self, fonts: &Fonts, style: TextStyle, x: f32, y: f32, text: &str) -> f32 {
         let (size, color) = (style.size, style.color);
-        let Some(font) = fonts.pick(style.bold) else {
+        let Some(font) = fonts.face(style.bold) else {
             let (advance, h) = (size * BOX_ADVANCE, size * 0.7);
             for (i, c) in text.chars().enumerate() {
                 if !c.is_whitespace() {

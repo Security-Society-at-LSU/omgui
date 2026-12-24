@@ -2,8 +2,7 @@ mod platform;
 
 pub use platform::*;
 
-use std::fs::File;
-use std::io::{self, Read};
+use std::{fs::File, io::{self, Read}};
 
 use serde::{Deserialize, Serialize};
 
@@ -14,13 +13,15 @@ const MAX_PATH_BYTES: usize = 4096;
 const MAX_SEARCH_QUERY_BYTES: usize = 1024;
 
 pub const UNAVAILABLE: &str = r#"{"status":"unavailable"}"#;
+pub const HELPER_MISSING: &str = r#"{"status":"helperMissing"}"#;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 enum ProjectFiles {
     Unavailable,
+    HelperMissing,
     Inaccessible,
-    Directory { entries: Vec<Entry>, truncated: bool },
+    Directory(Listing),
     Text { text: String },
     Binary,
     TooLarge,
@@ -30,6 +31,7 @@ enum ProjectFiles {
 #[serde(tag = "status", rename_all = "camelCase")]
 enum SearchResult {
     Unavailable,
+    HelperMissing,
     Complete { paths: Vec<String> },
     Partial { paths: Vec<String>, limit: SearchLimit },
 }
@@ -51,9 +53,10 @@ enum EntryKind {
     File,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct Listing {
     entries: Vec<Entry>,
+    #[serde(skip)]
     scanned: usize,
     truncated: bool,
 }
@@ -69,19 +72,15 @@ impl Listing {
         true
     }
 
-    fn add(&mut self, name: &str, kind: EntryKind) {
-        if valid_segment(name) {
-            self.entries.push(Entry { name: name.to_owned(), kind });
+    fn add(&mut self, name: impl AsRef<str> + Into<String>, kind: EntryKind) {
+        if valid_segment(name.as_ref()) {
+            self.entries.push(Entry { name: name.into(), kind });
         }
     }
 
-    fn sort(&mut self) {
+    fn sorted(mut self) -> Self {
         self.entries.sort_unstable_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
-    }
-
-    fn finish(mut self) -> ProjectFiles {
-        self.sort();
-        ProjectFiles::Directory { entries: self.entries, truncated: self.truncated }
+        self
     }
 }
 

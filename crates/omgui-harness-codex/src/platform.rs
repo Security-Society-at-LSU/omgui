@@ -33,20 +33,13 @@ pub(super) fn reject_project_rules(cwd: &Path, native_home: Option<&Path>) -> Re
     for ancestor in cwd.ancestors() {
         let codex = ancestor.join(".codex");
         if native_home.is_some_and(|home| same_path(&codex, home)) { continue; }
-        match std::fs::symlink_metadata(&codex) {
-            Ok(meta) if omgui_backend::platform::is_linked(&meta) => return fail(Errc::Rejected, UNSAFE),
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        }
+        let Some(meta) = omgui_fs::optional(codex.symlink_metadata())? else { continue };
+        Errc::Rejected.reject_if(omgui_fs::is_link(&meta), UNSAFE)?;
+        if !meta.is_dir() { continue; }
         let rules = codex.join("rules");
-        match std::fs::symlink_metadata(&rules) {
-            Ok(meta) if omgui_backend::platform::is_linked(&meta) => return fail(Errc::Rejected, UNSAFE),
-            Ok(_) => reject_rules(&rules, FOUND, UNSAFE)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        let Some(meta) = omgui_fs::optional(rules.symlink_metadata())? else { continue };
+        Errc::Rejected.reject_if(omgui_fs::is_link(&meta), UNSAFE)?;
+        reject_rules(&rules, FOUND, UNSAFE)?;
     }
     Ok(())
 }

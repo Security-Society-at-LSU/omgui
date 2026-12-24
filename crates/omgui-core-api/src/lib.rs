@@ -1,3 +1,11 @@
+macro_rules! impl_from {
+    ($ty:ty => $target:ty, |$input:ident| $value:expr) => {
+        impl From<$ty> for $target {
+            fn from($input: $ty) -> Self { $value }
+        }
+    };
+}
+
 pub mod dom;
 pub mod patch;
 pub mod projects;
@@ -9,10 +17,7 @@ pub mod writer;
 
 pub use dom::{Dom, Node};
 pub use patch::{Attrs, Draft, Op, Patch};
-pub use schema::{
-    CallStatus, DecisionStatus, ElementKind, JobKind, JobStatus, MessageKind, MessageStatus, Role,
-    SCHEMA_VERSION, SessionMode, SurfaceStatus, TodoState, TurnStatus, attr,
-};
+pub use schema::{ElementKind, SCHEMA_VERSION, attr, enums::*};
 pub use sink::{PatchSink, TextUpdate};
 pub use value::{IntoAttrs, Value, ValueType};
 
@@ -25,54 +30,6 @@ pub const DOCUMENT: NodeId = NodeId(0);
 
 impl std::fmt::Display for NodeId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.0) }
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SurfaceMode {
-    Pixel,
-    Document,
-}
-
-impl From<SurfaceMode> for &'static str {
-    fn from(mode: SurfaceMode) -> Self {
-        match mode {
-            SurfaceMode::Pixel => "pixel",
-            SurfaceMode::Document => "document",
-        }
-    }
-}
-
-impl std::str::FromStr for SurfaceMode {
-    type Err = ();
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            "pixel" => Ok(Self::Pixel),
-            "document" => Ok(Self::Document),
-            _ => Err(()),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum DecisionKind {
-    Approval,
-    Question,
-    Plan,
-    Form,
-}
-
-impl From<DecisionKind> for &'static str {
-    fn from(kind: DecisionKind) -> Self {
-        match kind {
-            DecisionKind::Approval => "approval",
-            DecisionKind::Question => "question",
-            DecisionKind::Plan => "plan",
-            DecisionKind::Form => "form",
-        }
-    }
 }
 
 pub mod answer {

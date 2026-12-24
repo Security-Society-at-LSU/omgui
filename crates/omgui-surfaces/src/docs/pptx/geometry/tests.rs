@@ -47,3 +47,15 @@ fn custom_paths_scale_and_arc() {
     let b = bounds(&custom(&[gp], 100.0, 40.0));
     assert!(near(b, (0.0, 0.0, 100.0, 20.0)), "{b:?}");
 }
+
+#[test]
+fn curves_after_close_restart_at_the_subpath_origin() {
+    let mut pb = Pb::new();
+    pb.m(1.0, 2.0).l(3.0, 4.0).z().q((2.0, 5.0), (6.0, 7.0)).z().c((3.0, 3.0), (4.0, 4.0), (5.0, 4.0));
+    let path = pb.finish().unwrap();
+    let starts = path.segments().filter_map(|segment| match segment {
+        PathSegment::MoveTo(p) => Some((p.x, p.y)),
+        _ => None,
+    });
+    assert_eq!(starts.collect::<Vec<_>>(), [(1.0, 2.0); 3]);
+}

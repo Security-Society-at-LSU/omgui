@@ -7,7 +7,7 @@ use rustix::fs::{
 use rustix::io::Errno;
 use std::fs::{File, Permissions};
 use std::io::{self, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 
@@ -32,61 +32,31 @@ fn proc_descriptor_directory_uses_a_path_only_noninheritable_handle() {
     assert!(fcntl_getfd(&proc).unwrap().contains(FdFlags::CLOEXEC));
 }
 
+#[cfg(test)]
+#[test]
+fn rollback_preserves_a_replaced_staging_entry_and_removes_nested_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let (root, _) = Root::open(&base).unwrap();
+    let replaced = std::cell::OnceCell::new();
+    let target = ["one".into(), "two".into(), "out".into()];
+    let error = root.write_atomic_checked(&target, b"staged", || {
+        if replaced.get().is_none() {
+            let path = std::fs::read_dir(&base)?.next().unwrap()?.path();
+            std::fs::rename(&path, base.join("original"))?;
+            std::fs::write(&path, b"replacement")?;
+            replaced.set(path).unwrap();
+        }
+        Ok(())
+    }).unwrap_err();
+    assert!(matches!(error, FsError::Outside));
+    assert_eq!(std::fs::read(replaced.get().unwrap()).unwrap(), b"replacement");
+    assert_eq!(std::fs::read(base.join("original")).unwrap(), b"staged");
+    assert!(!base.join("one").exists());
+}
+
 pub(in crate::protocols::folder::fs) struct Root {
     fd: OwnedFd,
-}
-
-struct DirCleanupGuard {
-    created: Vec<(OwnedFd, String)>,
-}
-
-impl DirCleanupGuard {
-    fn new() -> Self {
-        Self { created: Vec::new() }
-    }
-
-    fn push(&mut self, parent: OwnedFd, name: String) {
-        self.created.push((parent, name));
-    }
-
-    fn disarm(&mut self) {
-        self.created.clear();
-    }
-}
-
-impl Drop for DirCleanupGuard {
-    fn drop(&mut self) {
-        for (parent, name) in self.created.drain(..).rev() {
-            let _ = unlinkat(&parent, &name, AtFlags::REMOVEDIR);
-        }
-    }
-}
-
-struct TempCleanupGuard<'a> {
-    dir: BorrowedFd<'a>,
-    name: Option<String>,
-}
-
-impl<'a> TempCleanupGuard<'a> {
-    fn new(dir: BorrowedFd<'a>, name: String) -> Self {
-        Self { dir, name: Some(name) }
-    }
-
-    fn name(&self) -> &str {
-        self.name.as_deref().unwrap_or("")
-    }
-
-    fn disarm(&mut self) {
-        self.name = None;
-    }
-}
-
-impl Drop for TempCleanupGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(name) = self.name.take() {
-            let _ = unlinkat(self.dir, &name, AtFlags::empty());
-        }
-    }
 }
 
 fn map_errno(err: Errno) -> FsError {
@@ -286,7 +256,11 @@ impl Root {
             (false, None)
         };
 
-        let mut dir_guard = DirCleanupGuard::new();
+        let mut created = scopeguard::guard(Vec::<(OwnedFd, String)>::new(), |dirs| {
+            for (parent, name) in dirs.into_iter().rev() {
+                let _ = unlinkat(&parent, &name, AtFlags::REMOVEDIR);
+            }
+        });
         let (tmp_fd, tmp_name) = loop {
             let candidate = next_temp_name();
             match openat(
@@ -300,7 +274,9 @@ impl Root {
                 Err(err) => return Err(map_errno(err)),
             }
         };
-        let mut tmp_guard = TempCleanupGuard::new(staging_dir.as_fd(), tmp_name);
+        let tmp_guard = scopeguard::guard(tmp_name, |name| {
+            let _ = unlinkat(&staging_dir, &name, AtFlags::empty());
+        });
 
         let mut tmp_file = File::from(tmp_fd);
         tmp_file.write_all(bytes)?;
@@ -321,7 +297,7 @@ impl Root {
                 match mkdirat(&parent, seg, Mode::from_bits_truncate(0o755)) {
                     Ok(()) => {
                         let next = open_dir_one(&parent, seg)?;
-                        dir_guard.push(parent, seg.clone());
+                        created.push((parent, seg.clone()));
                         parent = next;
                     }
                     Err(Errno::EXIST) => {
@@ -336,11 +312,11 @@ impl Root {
         };
 
         before_commit().map_err(FsError::Io)?;
-        let tmp_name = tmp_guard.name();
+        let tmp_name = tmp_guard.as_str();
         let stat = statat(&staging_dir, tmp_name, AtFlags::SYMLINK_NOFOLLOW).map_err(map_errno)?;
         let staged = fstat(&tmp_file).map_err(map_errno)?;
         if (stat.st_dev, stat.st_ino) != (staged.st_dev, staged.st_ino) {
-            tmp_guard.disarm();
+            drop(scopeguard::ScopeGuard::into_inner(tmp_guard));
             return Err(FsError::Outside);
         }
         self.verify_parent(existing_segments, &staging_dir)?;
@@ -351,8 +327,8 @@ impl Root {
             renameat(&staging_dir, tmp_name, &target_parent_dir, file_name).map_err(map_errno)?;
         }
 
-        tmp_guard.disarm();
-        dir_guard.disarm();
+        drop(scopeguard::ScopeGuard::into_inner(tmp_guard));
+        created.clear();
 
         sync_dir_fd(&target_parent_dir)?;
         if !missing_dirs.is_empty() {

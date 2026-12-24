@@ -36,7 +36,8 @@ import {parseTranscript} from '../../features/transcript/shared/api';
 import type {Request} from '../shared/request';
 import { resolveDataDir } from "./data-dir";
 import {buildStartupDiagnostic, writeStartupDiagnostic, type StartupStage} from './startup-diagnostic';
-import {bridgeExecutable, quitOnLastWindowClosed, startupBuild, titleBarOptions, usesFilesHelper, windowIconPath} from './platform';
+import {adoptsLoginShellPath, bridgeExecutable, quitOnLastWindowClosed, startupBuild, titleBarOptions, usesFilesHelper, windowIconPath} from './platform';
+import {loginShellPath} from './login-path';
 import {registerAccounts, type AccountsNative} from '../../features/accounts/host/wiring';
 import {registerSessionControls, type SessionControlsNative} from '../../features/session-controls/host/wiring';
 import {registerSessionActivity, type SessionActivityNative} from '../../features/session-activity/host/wiring';
@@ -99,13 +100,16 @@ interface NativeBinding extends ExtensionSettingsNative, UserTilesNative, WebNat
   probeSessionImage(dataDir: string, id: string, path: string): Promise<LocalImageStatus>;
   readSessionImage(dataDir: string, id: string, path: string): Promise<InspectedImage | null | undefined>;
   updatesAppHandoff(dataDir: string): Promise<string | null | undefined>;
+  usePackagedCompanions(): void;
   migrateLegacyData(dataDir: string): Promise<void>;
+  nodeIdentityProblem(dataDir: string): Promise<string | null | undefined>;
   initWorkload(): string | null;
   shutdownWorkload(): void;
   shutdown?(dataDir: string): Promise<void>;
 }
 
 const STARTUP_DIAGNOSTIC_TIMEOUT_MS = 1500;
+const COMPANION_OVERRIDES = ['OMGUI_LSP_BRIDGE', 'OMGUI_FILES_HELPER', 'OMGUI_NETD', 'OMGUI_SANDBOX_STUB'] as const;
 let startupStage: StartupStage = 'app-ready';
 let startupDataDir: string | undefined;
 let startupFailureHandled = false;
@@ -149,6 +153,7 @@ async function start(): Promise<void> {
     app.quit();
     return;
   }
+  const loginPath = adoptsLoginShellPath ? loginShellPath() : undefined;
   Menu.setApplicationMenu(null);
   const rendererDir = join(__dirname, "renderer");
   const entryURL = pathToFileURL(join(rendererDir, "index.html"));
@@ -206,12 +211,18 @@ async function start(): Promise<void> {
   let trayHintShown = false;
   let saved = Promise.resolve();
   startupStage = 'native-bindings';
+  const path = await loginPath;
+  if (path) process.env.PATH = path;
   const requireNative = createRequire(__filename);
-  const bridgePath = join(__dirname, '..', 'native', bridgeExecutable);
-  if (!process.env.OMGUI_LSP_BRIDGE && existsSync(bridgePath)) process.env.OMGUI_LSP_BRIDGE = bridgePath;
-  const filesHelperPath = join(__dirname, '..', 'native', 'omgui-files');
-  if (usesFilesHelper && !process.env.OMGUI_FILES_HELPER && existsSync(filesHelperPath)) {
-    process.env.OMGUI_FILES_HELPER = filesHelperPath;
+  if (app.isPackaged) {
+    for (const name of COMPANION_OVERRIDES) delete process.env[name];
+  } else {
+    const bridgePath = join(__dirname, '..', 'native', bridgeExecutable);
+    if (!process.env.OMGUI_LSP_BRIDGE && existsSync(bridgePath)) process.env.OMGUI_LSP_BRIDGE = bridgePath;
+    const filesHelperPath = join(__dirname, '..', 'native', 'omgui-files');
+    if (usesFilesHelper && !process.env.OMGUI_FILES_HELPER && existsSync(filesHelperPath)) {
+      process.env.OMGUI_FILES_HELPER = filesHelperPath;
+    }
   }
   const native = requireNative(join(__dirname, "..", "native", "omgui_app.node")) as NativeBinding;
   for (const method of [
@@ -226,9 +237,10 @@ async function start(): Promise<void> {
     "profilesSnapshot", "profilesSwitch", "profilesCreate", "profilesRename", "profilesDelete", "profilesSaveLayout",
     "profilesExport", "profilesImport", "profilesActiveFolder", "profilesSaveButton", "profilesDeleteButton", "profilesSaveBar",
     "profilesPrepareButton", "profilesRunButtonShell", "profilesFinishButton",
+    "nodeIdentityProblem",
     "interrupt", "answer",
     "pendingDecisionNotices",
-    "probeSessionImage", "readSessionImage", "updatesAppHandoff", "migrateLegacyData", "initWorkload", "shutdownWorkload",
+    "probeSessionImage", "readSessionImage", "updatesAppHandoff", "usePackagedCompanions", "migrateLegacyData", "initWorkload", "shutdownWorkload",
     "extensionList", "extensionSetEnabled", "extensionGrant", "extensionFrameAction", "extensionFrameSource",
     ...SURFACES_NATIVE_EXPORTS,
     ...PEERS_NATIVE_EXPORTS, ...REMOTE_SHELL_NATIVE_EXPORTS,
@@ -236,6 +248,7 @@ async function start(): Promise<void> {
   ] as const) {
     if (typeof native[method] !== "function") throw new Error(`Native binding does not export ${method}`);
   }
+  if (app.isPackaged) native.usePackagedCompanions();
   await native.migrateLegacyData(dataDir);
   function relaunch(executable: string) {
     app.relaunch({execPath: executable, args: handoffArguments(process.argv.slice(1), launcher)});
@@ -253,6 +266,21 @@ async function start(): Promise<void> {
     }
   }
   startupStage = 'host-setup';
+  for (let problem = await native.nodeIdentityProblem(dataDir); problem; problem = await native.nodeIdentityProblem(dataDir)) {
+    const {response} = await dialog.showMessageBox({
+      type: 'warning',
+      message: 'Oh My GUI needs its identity key',
+      detail: `${problem}\n\nOh My GUI won't replace it with a new identity: your paired devices, grants and sessions belong to this one.`,
+      buttons: ['Quit', 'Try Again'],
+      defaultId: 1,
+      cancelId: 0,
+      noLink: true,
+    });
+    if (response === 0) {
+      app.quit();
+      return;
+    }
+  }
   const workloadWarning = native.initWorkload();
   if (workloadWarning) console.warn(workloadWarning);
 
@@ -583,6 +611,7 @@ async function start(): Promise<void> {
     chooseFile: window => chooseSurfaceFile(window, dialog, () => quitState !== 'running',
       senderFrame => requireMainWindow({sender: window.webContents, senderFrame})),
     openExternal: url => shell.openExternal(url),
+    openPath: path => shell.openPath(path),
   });
   const clientHandle: ClientHandle = (request, run) => {
     actions.register(request, run);

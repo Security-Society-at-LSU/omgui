@@ -32,15 +32,10 @@ pub fn install(host: PeerHost) {
     assert!(HOST.set(host).is_ok(), "peer host already installed");
 }
 
+#[cfg(test)]
+use omgui_app_node::peer_host as host;
+
+#[cfg(not(test))]
 fn host() -> &'static PeerHost {
-    #[cfg(test)]
-    return HOST.get_or_init(|| {
-        let host = omgui_app_node::peer_host();
-        PeerHost {
-            load: host.load, netd: host.netd, configure: host.configure, sharing: host.sharing,
-            save_tailscale: host.save_tailscale, relation: host.relation, project: host.project, decision: host.decision,
-        }
-    });
-    #[cfg(not(test))]
     HOST.get().expect("addon must install peer host")
 }

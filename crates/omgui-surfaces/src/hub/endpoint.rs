@@ -23,10 +23,7 @@ struct Scoped {
 impl SurfaceResources for Scoped {
     fn list<'a>(&'a self, owner: Option<&'a str>) -> Reply<'a, Vec<SurfaceInfo>> {
         Box::pin(async move {
-            self.hub.list().await.into_iter()
-                .filter(|l| l.info.uri.server() == self.scope && visible_to(l.owner.as_deref(), owner))
-                .map(|l| l.info)
-                .collect()
+            self.hub.visible(Some(self.scope), owner).await.map(|l| l.info).collect()
         })
     }
 

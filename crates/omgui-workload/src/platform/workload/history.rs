@@ -1,5 +1,5 @@
 #[cfg(target_os = "linux")]
-use super::{CGROUP, MANAGER};
+use super::{CGROUP, manager};
 use crate::MemorySample;
 use omgui_util_api::LockExt;
 use std::{collections::BTreeMap, sync::Mutex};
@@ -9,7 +9,7 @@ use std::{fs, path::Path};
 const KEEP: usize = 32;
 static HISTORY: Mutex<BTreeMap<u64, MemorySample>> = Mutex::new(BTreeMap::new());
 
-pub(crate) fn recent_memory() -> Vec<MemorySample> {
+pub fn recent_memory() -> Vec<MemorySample> {
     let mut peaks: Vec<_> = HISTORY.locked().values().cloned().collect();
     peaks.sort_unstable_by_key(|peak| std::cmp::Reverse(peak.sampled_at_unix_ms));
     peaks
@@ -71,7 +71,7 @@ pub(super) fn record(readings: Vec<(u64, Option<MemorySample>)>) {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn sample(now: u64) {
-    let Some(Ok(manager)) = MANAGER.get() else { return; };
+    let Some(manager) = manager() else { return; };
     let ids: Vec<_> = manager.groups.locked().rows.keys().copied().collect();
     let readings = ids.into_iter().filter_map(|id| {
         let dir = manager.root.join(id.to_string());

@@ -10,10 +10,18 @@ pub use details::details;
 
 pub const AGY_MARKETPLACE: &str = "https://antigravity.google/docs/marketplace/#browse-marketplace-plugins";
 
-pub fn agy_executable(program: &Path) -> Result<PathBuf, String> { actions::agy::executable(program) }
+pub use actions::agy::executable as agy_executable;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+#[derive(Deserialize)]
+struct InstalledRegistry<T> {
+    version: serde_json::Value,
+    plugins: BTreeMap<String, T>,
+}
 
 #[derive(Clone, Debug, Default)]
 struct Inventory {
@@ -27,7 +35,7 @@ pub struct Listing {
     pub notices: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Plugin {
     pub id: String,
     pub name: String,
@@ -36,13 +44,18 @@ pub struct Plugin {
     pub scope: Option<String>,
     pub description: Option<String>,
     pub publisher: Option<String>,
+    #[serde(skip)]
     pub category: Option<String>,
     pub homepage: Option<String>,
     pub source: Option<Source>,
     pub installed: Installed,
+    #[serde(skip)]
     pub local: Option<PathBuf>,
+    #[serde(skip)]
     pub install_policy: Option<String>,
+    #[serde(skip)]
     pub auth_policy: Option<String>,
+    #[serde(skip)]
     pub native_details: Option<Details>,
 }
 
@@ -54,6 +67,18 @@ pub enum Installed {
     Yes { enabled: Option<bool> },
 }
 
+impl Serialize for Installed {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::No => "no",
+            Self::Configured => "configured",
+            Self::Yes { enabled: Some(true) } => "enabled",
+            Self::Yes { enabled: Some(false) } => "disabled",
+            Self::Yes { enabled: None } => "installed",
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
     Path(PathBuf),
@@ -62,20 +87,24 @@ pub enum Source {
     Other(String),
 }
 
+impl Serialize for Source {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 impl std::fmt::Display for Source {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Path(path) => write!(formatter, "{}", path.display()),
             Self::Git { url, reference, subdir } => {
                 write!(formatter, "git {url}")?;
-                let details: Vec<String> = [
-                    reference.as_ref().map(|value| format!("ref {value}")),
-                    subdir.as_ref().map(|value| format!("path {value}")),
-                ]
-                .into_iter()
-                .flatten()
-                .collect();
-                if details.is_empty() { Ok(()) } else { write!(formatter, " ({})", details.join(", ")) }
+                match (reference, subdir) {
+                    (Some(reference), Some(path)) => write!(formatter, " (ref {reference}, path {path})"),
+                    (Some(reference), None) => write!(formatter, " (ref {reference})"),
+                    (None, Some(path)) => write!(formatter, " (path {path})"),
+                    (None, None) => Ok(()),
+                }
             }
             Self::Npm(package) => write!(formatter, "npm {package}"),
             Self::Other(text) => formatter.write_str(text),
@@ -83,19 +112,9 @@ impl std::fmt::Display for Source {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum ComponentKind { Skill, Command, Agent, Rule, McpServer, Hook, Lsp, Extension }
-
-pub const COMPONENT_KINDS: [ComponentKind; 8] = [
-    ComponentKind::Skill,
-    ComponentKind::Command,
-    ComponentKind::Agent,
-    ComponentKind::Rule,
-    ComponentKind::McpServer,
-    ComponentKind::Hook,
-    ComponentKind::Lsp,
-    ComponentKind::Extension,
-];
 
 impl ComponentKind {
     pub fn label(self) -> &'static str {
@@ -112,17 +131,33 @@ impl ComponentKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Component {
     pub kind: ComponentKind,
     pub name: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+impl Serialize for Component {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Row<'a> { kind: ComponentKind, label: &'static str, name: &'a str }
+        Row { kind: self.kind, label: self.kind.label(), name: &self.name }.serialize(serializer)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Details {
+    #[serde(flatten, serialize_with = "serialize_components")]
     pub components: Result<Vec<Component>, String>,
     pub facts: Vec<(&'static str, String)>,
     pub warnings: Vec<String>,
+}
+
+fn serialize_components<S: serde::Serializer>(components: &Result<Vec<Component>, String>, serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct State<'a> { components: Option<&'a [Component]>, components_error: Option<&'a String> }
+    State { components: components.as_deref().ok(), components_error: components.as_ref().err() }.serialize(serializer)
 }
 
 impl Default for Details {
@@ -131,7 +166,8 @@ impl Default for Details {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum ActionKind { AddMarketplace, Install, Update, Remove, Enable, Disable }
 
 impl ActionKind {
@@ -154,6 +190,19 @@ pub enum Capability {
     Unavailable(ActionKind, String),
 }
 
+impl Serialize for Capability {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Row<'a> { kind: ActionKind, label: &'static str, mode: &'static str, text: Option<&'a str> }
+        let (kind, mode, text) = match self {
+            Self::Native(kind) => (*kind, "native", None),
+            Self::Handoff(kind, text) => (*kind, "handoff", Some(text.as_str())),
+            Self::Unavailable(kind, text) => (*kind, "unavailable", Some(text.as_str())),
+        };
+        Row { kind, label: kind.label(), mode, text }.serialize(serializer)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Action {
     pub harness: String,
@@ -170,7 +219,7 @@ pub struct Preview {
     cwd: PathBuf,
     effects: Vec<String>,
     warnings: Vec<String>,
-    reload: Option<String>,
+    reload: Option<&'static str>,
     expected: Option<Box<Plugin>>,
     opencode_edit: Option<opencode::Edit>,
 }
@@ -180,62 +229,88 @@ impl Preview {
     pub fn cwd(&self) -> &Path { &self.cwd }
     pub fn effects(&self) -> &[String] { &self.effects }
     pub fn warnings(&self) -> &[String] { &self.warnings }
-    pub fn reload(&self) -> Option<&str> { self.reload.as_deref() }
+    pub fn reload(&self) -> Option<&str> { self.reload }
 
     pub fn command(&self) -> String {
         if self.opencode_edit.is_some() {
             return format!("Edit {}", self.program.display());
         }
-        std::iter::once(self.program.display().to_string()).chain(self.args.iter().cloned())
-            .map(|word| if shell_safe(&word) { word } else { omgui_exec::exec::shell_quote(&word) })
+        let program = self.program.to_string_lossy();
+        std::iter::once(program.as_ref()).chain(self.args.iter().map(String::as_str))
+            .map(|word| if shell_safe(word) { Cow::Borrowed(word) } else { Cow::Owned(omgui_exec::exec::shell_quote(word)) })
             .collect::<Vec<_>>()
             .join(" ")
     }
 
     pub fn program(&self) -> &Path { &self.program }
     fn args(&self) -> &[String] { &self.args }
-    fn reload_value(&self) -> Option<&str> { self.reload.as_deref() }
 }
 
 fn shell_safe(word: &str) -> bool {
     !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"@%_+=:,./-".contains(&byte))
 }
 
-#[derive(Clone, Debug, PartialEq)]
+fn serialize_harness<S: serde::Serializer>(action: &Action, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&action.harness)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Outcome {
+    #[serde(rename = "harness", serialize_with = "serialize_harness")]
     pub action: Action,
     pub ok: bool,
     pub summary: String,
     pub code: Option<i32>,
+    #[serde(skip)]
     pub stdout: String,
     pub stderr: String,
     pub reload: Option<String>,
 }
 
 impl Listing {
+    fn metadata<T: serde::de::DeserializeOwned>(&mut self, path: &Path, label: impl std::fmt::Display) -> Option<T> {
+        read_json(path).unwrap_or_else(|err| {
+            self.notices.push(format!("Could not read {label}: {}", err.message));
+            None
+        })
+    }
+
     fn noticed(message: String) -> Self {
         Self { rows: Vec::new(), notices: vec![message] }
     }
 }
 
 impl Inventory {
+    fn from_installed(installed: Listing) -> Self {
+        let mut available = Listing::default();
+        if !installed.notices.is_empty() {
+            available.notices.push("Install state is incomplete; catalog results may include installed plugins.".into());
+        }
+        Self { installed, available }
+    }
+
     fn unavailable(message: String) -> Self {
         Self { installed: Listing::noticed(message.clone()), available: Listing::noticed(message) }
     }
 }
 
 impl Plugin {
-    fn qualified(id: String, version: Option<String>, scope: Option<String>) -> Self {
+    fn installed(id: String, version: Option<String>, scope: Option<String>, enabled: Option<bool>, local: Option<PathBuf>) -> Self {
         let (name, catalog) = id.rsplit_once('@').filter(|(name, catalog)| !name.is_empty() && !catalog.is_empty())
             .map_or_else(|| (id.clone(), None), |(name, catalog)| (name.to_owned(), Some(catalog.to_owned())));
-        Self { id, name, catalog, version, scope, ..Self::default() }
-    }
-
-    fn installed_at(&mut self, local: Option<PathBuf>) {
-        self.installed = Installed::Yes { enabled: None };
-        self.local = local;
+        Self { id, name, catalog, version, scope, local, installed: Installed::Yes { enabled }, ..Self::default() }
     }
 }
+
+fn valid_part(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+fn valid_repo_part(part: &str) -> bool {
+    part != "." && part != ".." && valid_part(part)
+}
+
+fn canonical(path: &Path) -> PathBuf { omgui_exec::paths::canonicalize(path).unwrap_or_else(|_| path.to_owned()) }
 
 fn proven_dir(path: &Path) -> Option<PathBuf> {
     let path = omgui_exec::paths::canonicalize(path).ok()?;
@@ -251,31 +326,17 @@ fn resolve_local(root: Option<&Path>, source: &Path) -> Option<PathBuf> {
     omgui_exec::paths::confine(root, source).ok().filter(|path| path.is_dir())
 }
 
-pub async fn installed(id: &str, program: &Path, cwd: &Path) -> Listing {
-
-    match id {
-        "opencode" => opencode::installed(program, cwd).await,
-        "antigravity" => actions::agy::installed(program, cwd).await,
-        "codex" => codex_installed(program, cwd).await,
-        "claude" => metadata(cwd, claude::list, false).await,
-        "omp" => metadata(cwd, omp::list, false).await,
-        _ => Listing::noticed(format!("Plugin inventory is unsupported for {id}.")),
-    }
-}
-
-pub async fn available(id: &str, program: &Path, cwd: &Path) -> Listing {
-
-    match id {
-        "opencode" => Listing::noticed("No OpenCode gallery is available here. Enter an exact npm name, name@1.2.3, or an absolute local plugin path. OpenCode resolves it after restart.".into()),
-        "codex" => codex_available(program, cwd).await,
-        "claude" => metadata(cwd, claude::list, true).await,
-        "omp" => metadata(cwd, omp::list, true).await,
-        "antigravity" => Listing::noticed(format!("Browse Antigravity's native catalog at {AGY_MARKETPLACE}.")),
-        _ => Listing::noticed(format!("Plugin inventory is unsupported for {id}.")),
-    }
-}
-
-async fn metadata(cwd: &Path, read: fn(&Path, &Path) -> Inventory, available: bool) -> Listing {
+pub async fn inventory(id: &str, program: &Path, cwd: &Path, available: bool) -> Listing {
+    let read: fn(&Path, &Path) -> Inventory = match id {
+        "opencode" if available => return Listing::noticed("No OpenCode gallery is available here. Enter an exact npm name, name@1.2.3, or an absolute local plugin path. OpenCode resolves it after restart.".into()),
+        "opencode" => return opencode::installed(program, cwd).await,
+        actions::agy::ID if available => return Listing::noticed(format!("Browse Antigravity's native catalog at {AGY_MARKETPLACE}.")),
+        actions::agy::ID => return actions::agy::installed(program, cwd).await,
+        "codex" => return codex(program, cwd, available).await.unwrap_or_else(Listing::noticed),
+        "claude" => claude::list,
+        "omp" => omp::list,
+        _ => return Listing::noticed(format!("Plugin inventory is unsupported for {id}.")),
+    };
     let Some(home) = omgui_exec::paths::home() else { return Listing::noticed("Cannot locate the harness home directory.".into()) };
     let cwd = cwd.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -289,14 +350,10 @@ async fn metadata(cwd: &Path, read: fn(&Path, &Path) -> Inventory, available: bo
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> omgui_util_api::error::Result<Option<T>> {
     use omgui_util_api::error::{Context, fail};
     use omgui_util_api::error::Errc;
-    use std::io::{ErrorKind, Read};
+    use std::io::Read;
 
     const LIMIT: u64 = 8 * 1024 * 1024;
-    let meta = match path.metadata() {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).context(path.display()),
-    };
+    let Some(meta) = omgui_fs::optional(path.metadata()).context(path.display())? else { return Ok(None) };
     if !meta.is_file() { return fail(Errc::Parse, format!("{} is not a regular metadata file", path.display())) }
     let options = crate::platform::metadata_options(true);
     let file = options.open(path).context(path.display())?;
@@ -309,154 +366,97 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> omgui_util_api::err
     serde_json::from_slice(&bytes).map(Some).context(path.display())
 }
 
-struct CatalogPlugin {
-    name: String,
-    version: Option<String>,
-    description: Option<String>,
-    publisher: Option<String>,
-    category: Option<String>,
-    homepage: Option<String>,
-    source: Option<Source>,
-    local: Option<PathBuf>,
-}
-
-fn catalog(out: &mut Listing, path: &Path, catalog_name: &str, installed: &mut [Plugin], root: Option<&Path>) {
-    let entries = match read_json::<serde_json::Value>(path) {
-        Ok(Some(manifest)) => catalog_plugins(&manifest, root),
-        Ok(None) => return out.notices.push(format!("No cached catalog for {catalog_name}. Refresh it in the harness.")),
-        Err(err) => return out.notices.push(format!("Could not read catalog {catalog_name}: {err}")),
-    };
-    let (entries, invalid) = entries;
-    if invalid != 0 { out.notices.push(format!("Skipped {invalid} invalid entries in catalog {catalog_name}.")); }
-    for entry in entries {
-        let mut matched = false;
-        for row in installed.iter_mut().filter(|row| row.name == entry.name && row.catalog.as_deref() == Some(catalog_name)) {
-            matched = true;
-            row.description = row.description.take().or_else(|| entry.description.clone());
-            row.publisher = row.publisher.take().or_else(|| entry.publisher.clone());
-            row.category = row.category.take().or_else(|| entry.category.clone());
-            row.homepage = row.homepage.take().or_else(|| entry.homepage.clone());
-            row.version = row.version.take().or_else(|| entry.version.clone());
-            row.source = row.source.take().or_else(|| entry.source.clone());
-            row.local = row.local.take().or_else(|| entry.local.clone());
+fn catalog_reader(installed: &mut [Plugin]) -> impl FnMut(&mut Listing, &Path, &str, Option<&Path>) {
+    let mut catalogs = HashMap::<String, HashMap<String, Vec<&mut Plugin>>>::new();
+    let mut seen = HashSet::new();
+    for row in installed {
+        if let Some(market) = &row.catalog {
+            let names = catalogs.entry(market.clone()).or_default();
+            names.entry(row.name.clone()).or_default().push(row);
         }
-        if matched { continue }
-        let id = format!("{}@{catalog_name}", entry.name);
-        if out.rows.iter().any(|row| row.id == id) { continue }
-        out.rows.push(Plugin {
-            id,
-            name: entry.name,
-            catalog: Some(catalog_name.into()),
-            version: entry.version,
-            scope: None,
-            description: entry.description,
-            publisher: entry.publisher,
-            category: entry.category,
-            homepage: entry.homepage,
-            source: entry.source,
-            installed: Installed::No,
-            local: entry.local,
-            install_policy: None,
-            auth_policy: None,
-            native_details: None,
-        });
     }
-}
-
-fn catalog_plugins(manifest: &serde_json::Value, root: Option<&Path>) -> (Vec<CatalogPlugin>, usize) {
-    use serde_json::Value;
-    let mut entries = Vec::new();
-    let mut invalid = 0;
-    for entry in manifest.get("plugins").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
-        if !entry.is_object() || entry.get("version").is_some_and(|version| !version.is_string() && !version.is_null()) {
-            invalid += 1;
-            continue;
-        }
-        let Some(name) = string(entry, "name") else { invalid += 1; continue };
-        let (source, local) = match entry.get("source") {
-            Some(value) => match parse_source(value) {
-                Some(source) => {
-                    let local = match &source {
-                        Source::Path(path) => resolve_local(root, path),
-                        _ => None,
-                    };
-                    (Some(source), local)
-                }
-                None => (None, None),
-            },
-            None => (None, None),
+    move |out, path, catalog_name, root| {
+        use serde_json::Value;
+        let manifest = match read_json::<Value>(path) {
+            Ok(Some(manifest)) => manifest,
+            Ok(None) => return out.notices.push(format!("No cached catalog for {catalog_name}. Refresh it in the harness.")),
+            Err(err) => return out.notices.push(format!("Could not read catalog {catalog_name}: {err}")),
         };
-        entries.push(CatalogPlugin {
-            name,
-            version: string(entry, "version"),
-            description: string(entry, "description"),
-            publisher: entry.get("author").and_then(|author| author.as_str().map(str::to_owned).or_else(|| string(author, "name"))),
-            category: string(entry, "category"),
-            homepage: string(entry, "homepage"),
-            source,
-            local,
-        });
+        let Some(entries) = manifest["plugins"].as_array() else { return };
+        let mut scopes = catalogs.get_mut(catalog_name);
+        let mut invalid = 0;
+        for entry in entries {
+            let Some(name) = field(entry, "name").filter(|_| entry["version"].is_null() || entry["version"].is_string()) else {
+                invalid += 1;
+                continue;
+            };
+            let source = entry.get("source").and_then(parse_source);
+            let local = match &source {
+                Some(Source::Path(path)) => resolve_local(root, path),
+                _ => None,
+            };
+            let enrich = |row: &mut Plugin| {
+                if row.version.is_none() { row.version = string(entry, "version"); }
+                if row.description.is_none() { row.description = string(entry, "description"); }
+                if row.publisher.is_none() { row.publisher = string_or_field(&entry["author"], "name"); }
+                if row.category.is_none() { row.category = string(entry, "category"); }
+                if row.homepage.is_none() { row.homepage = string(entry, "homepage"); }
+            };
+            if let Some(rows) = scopes.as_mut().and_then(|scope| scope.get_mut(name)) {
+                for row in rows {
+                    enrich(row);
+                    if row.source.is_none() { row.source.clone_from(&source); }
+                    if row.local.is_none() { row.local.clone_from(&local); }
+                }
+            } else {
+                let id = format!("{name}@{catalog_name}");
+                if !seen.insert(id.clone()) { continue; }
+                let mut row = Plugin {
+                    id, name: name.into(), catalog: Some(catalog_name.into()),
+                    source, local, ..Plugin::default()
+                };
+                enrich(&mut row);
+                out.rows.push(row);
+            }
+        }
+        if invalid != 0 { out.notices.push(format!("Skipped {invalid} invalid entries in catalog {catalog_name}.")); }
     }
-    (entries, invalid)
+}
+
+fn field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value[key].as_str().map(str::trim).filter(|text| !text.is_empty())
 }
 
 fn string(value: &serde_json::Value, key: &str) -> Option<String> {
-    value.get(key).and_then(serde_json::Value::as_str).map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
+    field(value, key).map(str::to_owned)
 }
 
-fn field<'a>(fields: &'a serde_json::Map<String, serde_json::Value>, key: &str) -> Option<&'a str> {
-    fields.get(key).and_then(serde_json::Value::as_str).map(str::trim).filter(|text| !text.is_empty())
+fn string_or_field(value: &serde_json::Value, key: &str) -> Option<String> {
+    value.as_str().map(str::to_owned).or_else(|| string(value, key))
 }
 
 fn parse_source(value: &serde_json::Value) -> Option<Source> {
-    use serde_json::Value;
-    match value {
-        Value::String(text) if !text.trim().is_empty() => Some(Source::Path(PathBuf::from(text.trim()))),
-        Value::Object(fields) => {
-            let kind = fields.get("source").and_then(Value::as_str).unwrap_or_default();
-            match kind {
-                "git-subdir" | "git" | "github" => {
-                    let url = field(fields, "url").map(str::to_owned)
-                        .or_else(|| field(fields, "repo").map(|repo| format!("https://github.com/{repo}")))?;
-                    Some(Source::Git {
-                        url,
-                        reference: field(fields, "ref").or_else(|| field(fields, "sha")).or_else(|| field(fields, "commit")).map(str::to_owned),
-                        subdir: field(fields, "path").map(str::to_owned),
-                    })
-                }
-                "npm" => {
-                    let package = field(fields, "package").or_else(|| field(fields, "name"))?;
-                    Some(Source::Npm(package.to_owned()))
-                }
-                "command" => Some(Source::Other("command".into())),
-                "" => None,
-                other => Some(Source::Other(other.to_owned())),
-            }
-        }
-        _ => None,
+    if let Some(text) = value.as_str().map(str::trim).filter(|text| !text.is_empty()) {
+        return Some(Source::Path(text.into()));
+    }
+    let get = |key| string(value, key);
+    match value["source"].as_str()? {
+        "git-subdir" | "git" | "github" => Some(Source::Git {
+            url: get("url").or_else(|| field(value, "repo").map(|repo| format!("https://github.com/{repo}")))?,
+            reference: get("ref").or_else(|| get("sha")).or_else(|| get("commit")),
+            subdir: get("path"),
+        }),
+        "npm" => get("package").or_else(|| get("name")).map(Source::Npm),
+        "" => None,
+        other => Some(Source::Other(other.into())),
     }
 }
 
-async fn codex_installed(program: &Path, cwd: &Path) -> Listing {
-    let unsupported = "This Codex version does not support JSON plugin discovery.";
-    let mut listing = match codex_output(program, cwd, &["plugin", "list", "--json"], std::time::Duration::from_secs(10), "Codex plugin discovery timed out.", unsupported).await
-        .and_then(|(stdout, _)| parse_codex(&stdout, false)) {
-        Ok(listing) => listing,
-        Err(message) => return Listing::noticed(message),
-    };
-    let Some(home) = omgui_exec::paths::home() else { return listing };
-    let codex = omgui_exec::paths::tool_home("CODEX_HOME", &home, ".codex");
-    tokio::task::spawn_blocking(move || {
-        codex_bundles(&mut listing.rows, &codex);
-        listing
-    })
-    .await
-    .unwrap_or_else(|err| Listing::noticed(err.to_string()))
-}
-
 fn codex_bundles(rows: &mut [Plugin], codex: &Path) {
-    let part = |part: &str| !part.is_empty() && Path::new(part).components().count() == 1
-        && matches!(Path::new(part).components().next(), Some(std::path::Component::Normal(_)));
+    let part = |part: &str| {
+        let mut components = Path::new(part).components();
+        matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none()
+    };
     for row in rows.iter_mut().filter(|row| matches!(row.installed, Installed::Yes { .. })) {
         if row.local.is_none() && let (Some(catalog), Some(version)) = (row.catalog.as_deref(), row.version.as_deref())
             && [catalog, row.name.as_str(), version].into_iter().all(part) {
@@ -466,96 +466,86 @@ fn codex_bundles(rows: &mut [Plugin], codex: &Path) {
         let Some(manifest) = row.local.as_deref()
             .and_then(|root| omgui_exec::paths::confine(root, Path::new(".codex-plugin/plugin.json")).ok())
             .and_then(|path| read_json::<serde_json::Value>(&path).ok().flatten()) else { continue };
-        let text = |value: Option<&serde_json::Value>| value.and_then(serde_json::Value::as_str).map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned);
-        let interface = manifest.get("interface");
-        row.description = row.description.take()
-            .or_else(|| text(manifest.get("description")))
-            .or_else(|| text(interface.and_then(|interface| interface.get("shortDescription"))));
-        row.publisher = row.publisher.take()
-            .or_else(|| text(manifest.get("author").and_then(|author| author.get("name"))))
-            .or_else(|| text(interface.and_then(|interface| interface.get("developerName"))));
-        row.homepage = row.homepage.take().or_else(|| text(manifest.get("homepage")));
-        row.category = row.category.take().or_else(|| text(interface.and_then(|interface| interface.get("category"))));
+        let interface = &manifest["interface"];
+        row.description = row.description.take().or_else(|| string(&manifest, "description")).or_else(|| string(interface, "shortDescription"));
+        row.publisher = row.publisher.take().or_else(|| string(&manifest["author"], "name")).or_else(|| string(interface, "developerName"));
+        row.homepage = row.homepage.take().or_else(|| string(&manifest, "homepage"));
+        row.category = row.category.take().or_else(|| string(interface, "category"));
     }
 }
 
-async fn codex_available(program: &Path, cwd: &Path) -> Listing {
-    let unsupported = "This Codex version cannot list catalog plugins.";
-    codex_output(program, cwd, &["plugin", "list", "--available", "--json"], std::time::Duration::from_secs(30), "Codex catalog download timed out after 30 s.", unsupported).await
-        .and_then(|(stdout, stderr)| {
-            let mut listing = parse_codex(&stdout, true)?;
-            if String::from_utf8_lossy(&stderr).contains("failed to list remote marketplace") {
-                listing.notices.push("Codex could not read its remote catalog; local results are shown.".into());
-            }
-            if listing.rows.is_empty() && listing.notices.is_empty() {
-                listing.notices.push("Codex returned no plugins from its marketplaces.".into());
-            }
-            Ok(listing)
-        })
-        .unwrap_or_else(Listing::noticed)
-}
-
-async fn codex_output(program: &Path, cwd: &Path, args: &[&str], timeout: std::time::Duration, timed_out: &str, unsupported: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
-    use omgui_workload::{Owner, track_tokio};
+async fn codex(program: &Path, cwd: &Path, available: bool) -> Result<Listing, String> {
+    use omgui_exec::exec::{output, track_job};
     use std::io::ErrorKind;
-    use tokio::process::Command;
+    use std::time::Duration;
 
-    let mut cmd = Command::new(omgui_exec::program::resolve(program));
-    cmd.args(args).current_dir(cwd);
-    let mut cmd = track_tokio(cmd, Owner::Job("Codex plugin discovery".into()))
-        .map_err(|error| format!("Could not run Codex plugin discovery: {error}"))?;
-    match tokio::time::timeout(timeout, omgui_exec::exec::output(&mut cmd)).await {
-        Err(_) => Err(timed_out.into()),
-        Ok(Err(err)) if err.kind() == ErrorKind::NotFound => Err("Codex executable not found.".into()),
-        Ok(Err(err)) => Err(format!("Could not run Codex plugin discovery: {err}")),
-        Ok(Ok(output)) if output.status.success() => Ok((output.stdout, output.stderr)),
-        Ok(Ok(output)) => {
-            let message = String::from_utf8_lossy(&output.stderr);
-            if message.contains("unrecognized subcommand") || message.contains("unexpected argument") {
-                Err(unsupported.into())
-            } else if message.contains("failed to load configured marketplace") {
-                Err("Codex could not load a configured marketplace. Check the catalog with the Codex CLI.".into())
-            } else {
-                Err(format!("Codex plugin discovery failed ({}).", output.status))
-            }
-        }
+    let mut cmd = tokio::process::Command::new(omgui_exec::program::resolve(program));
+    cmd.current_dir(cwd).args(["plugin", "list"]);
+    let (seconds, timed_out, unsupported) = if available {
+        cmd.arg("--available");
+        (30, "Codex catalog download timed out after 30 s.", "This Codex version cannot list catalog plugins.")
+    } else {
+        (10, "Codex plugin discovery timed out.", "This Codex version does not support JSON plugin discovery.")
+    };
+    cmd.arg("--json");
+    let failed = |error| format!("Could not run Codex plugin discovery: {error}");
+    let mut cmd = track_job(cmd, "Codex plugin discovery".into()).map_err(failed)?;
+    let output = tokio::time::timeout(Duration::from_secs(seconds), output(&mut cmd)).await
+        .map_err(|_| timed_out)?.map_err(|error| match error.kind() {
+            ErrorKind::NotFound => "Codex executable not found.".into(),
+            _ => failed(error),
+        })?;
+    drop(cmd);
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr);
+        return Err(if message.contains("unrecognized subcommand") || message.contains("unexpected argument") {
+            unsupported.into()
+        } else if message.contains("failed to load configured marketplace") {
+            "Codex could not load a configured marketplace. Check the catalog with the Codex CLI.".into()
+        } else {
+            format!("Codex plugin discovery failed ({}).", output.status)
+        });
     }
+    let mut listing = parse_codex(&output.stdout, available)?;
+    if available {
+        if String::from_utf8_lossy(&output.stderr).contains("failed to list remote marketplace") {
+            listing.notices.push("Codex could not read its remote catalog; local results are shown.".into());
+        }
+        if listing.rows.is_empty() && listing.notices.is_empty() {
+            listing.notices.push("Codex returned no plugins from its marketplaces.".into());
+        }
+        return Ok(listing);
+    }
+    drop(output);
+    let Some(home) = omgui_exec::paths::home() else { return Ok(listing) };
+    let codex = omgui_exec::paths::tool_home("CODEX_HOME", &home, ".codex");
+    tokio::task::spawn_blocking(move || {
+        codex_bundles(&mut listing.rows, &codex);
+        listing
+    }).await.map_err(|err| err.to_string())
 }
 
 fn codex_json(stdout: &[u8]) -> Result<serde_json::Value, String> {
     let text = String::from_utf8_lossy(stdout);
-    let Some(start) = text.lines().position(|line| line.starts_with('{')) else {
-        return Err("no JSON document".into());
-    };
-    let payload = text.lines().skip(start).collect::<Vec<_>>().join("\n");
-    serde_json::from_str(&payload).map_err(|err| err.to_string())
-}
-
-fn codex_installed_rows(list: &serde_json::Value) -> Result<&[serde_json::Value], String> {
-    let Some(rows) = list.get("installed").and_then(serde_json::Value::as_array) else {
-        return Err("Unrecognized Codex plugin list output.".into());
-    };
-    let valid = rows.iter().all(|row| {
-        row.get("pluginId").and_then(serde_json::Value::as_str).is_some_and(|id| !id.trim().is_empty())
-            && row.get("installed").is_some_and(serde_json::Value::is_boolean)
-    });
-    if !valid {
-        return Err("Unrecognized Codex plugin list output.".into());
-    }
-    Ok(rows)
+    let start = if text.starts_with('{') { 0 } else { text.find("\n{").ok_or("no JSON document")? + 1 };
+    let payload = &text[start..];
+    let json = if payload.contains("\r\n") {
+        Cow::Owned(payload.replace("\r\n", "\n"))
+    } else { Cow::Borrowed(payload) };
+    serde_json::from_str(json.strip_suffix('\n').unwrap_or(&json)).map_err(|err| err.to_string())
 }
 
 fn parse_codex(stdout: &[u8], available: bool) -> Result<Listing, String> {
-    let list: CodexList = serde_json::from_value(codex_json(stdout).map_err(|err| format!("Invalid Codex plugin inventory: {err}"))?)
+    let list: CodexList = codex_json(stdout).and_then(|json| serde_json::from_value(json).map_err(|err| err.to_string()))
         .map_err(|err| format!("Invalid Codex plugin inventory: {err}"))?;
     let (field, rows) = if available { ("available", list.available) } else { ("installed", list.installed) };
     let rows = rows.ok_or_else(|| format!("Invalid Codex plugin inventory: missing `{field}`."))?;
     Ok(Listing {
         rows: rows.into_iter().map(|row| {
-            let local_source = row.source.as_ref().filter(|source| source.source.as_deref() == Some("local"));
-            let (source, local) = match local_source.and_then(|source| source.path.as_deref()) {
-                Some(path) => (Source::Path(path.to_owned()), proven_dir(path)),
-                None => (Source::Other(format!("marketplace {}", row.marketplace_name)), None),
+            let local_source = row.source.filter(|source| source.source.as_deref() == Some("local"));
+            let (local, source) = match local_source.and_then(|source| source.path) {
+                Some(path) => (proven_dir(&path), Source::Path(path)),
+                None => (None, Source::Other(format!("marketplace {}", row.marketplace_name))),
             };
             let installed = if row.installed.unwrap_or(!available) { Installed::Yes { enabled: row.enabled } } else { Installed::No };
             Plugin {
@@ -589,23 +579,16 @@ struct CodexRow {
     name: String,
     marketplace_name: String,
     version: Option<String>,
-    #[serde(default)]
     installed: Option<bool>,
-    #[serde(default)]
     enabled: Option<bool>,
-    #[serde(default)]
     source: Option<CodexSource>,
-    #[serde(default)]
     install_policy: Option<String>,
-    #[serde(default)]
     auth_policy: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct CodexSource {
-    #[serde(default)]
     source: Option<String>,
-    #[serde(default)]
     path: Option<PathBuf>,
 }
 

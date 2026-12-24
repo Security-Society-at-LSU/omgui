@@ -1,4 +1,4 @@
-use crate::{Dom, ElementKind, NodeId, attr};
+use crate::{Dom, NodeId, attr};
 
 const DERIVED_TITLE_CHARS: usize = 60;
 const ROLE_NOTE: &str = "The active model role is now `";
@@ -17,12 +17,12 @@ pub fn title(dom: &Dom) -> Option<String> {
 }
 
 pub fn turn_prompt(dom: &Dom, turn: NodeId) -> Option<String> {
-    dom.children_of_kind(turn, ElementKind::Message).find(|m| m.is_user_message()).and_then(|m| prompt_line(&m.text))
+    prompt_line(&dom.first_user_message(turn)?.text)
 }
 
 pub fn prompt_line(text: &str) -> Option<String> {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with(ROLE_NOTE))?;
-    Some(line.char_indices().nth(DERIVED_TITLE_CHARS).map_or_else(|| line.to_owned(), |(cut, _)| format!("{}…", line[..cut].trim_end())))
+    Some(omgui_util_api::text::ellipsize(line, DERIVED_TITLE_CHARS))
 }
 
 #[cfg(test)]

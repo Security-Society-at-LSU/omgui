@@ -132,12 +132,6 @@ test('caller opt-ins persist independently without enabling injection or delegat
   for (const harness of ['claude-code', 'codex']) {
     const target = value => edit({kind: 'interopHarness', harness, injection: false, value});
     const row = rows.find(h => h.id === harness);
-    if (process.platform === 'darwin') {
-      assert.equal(row.interopTarget, null);
-      assert.match(row.interopTargetReason, /has not been qualified for delegated access/);
-      await assert.rejects(target(true), /has not been qualified for delegated access/);
-      continue;
-    }
     assert.equal(row.interopTarget, false);
     await target(true);
     assert.deepEqual((await read()).find(h => h.id === harness), {...row, interopTarget: true});

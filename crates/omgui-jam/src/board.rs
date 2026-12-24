@@ -109,19 +109,24 @@ impl Board {
             .collect()
     }
 
+    pub(crate) fn unread_items<'a>(&'a self, viewer: &'a str) -> impl Iterator<Item = (&'a Post, Option<&'a Reply>)> {
+        self.posts.iter().filter(move |p| self.can_see(viewer, &p.channel)).flat_map(move |post| {
+            let first = self.is_unread(viewer, &post.id, &post.author).then_some((post, None));
+            let replies = post.replies.iter().filter(move |r| self.is_unread(viewer, &r.id, &r.author));
+            first.into_iter().chain(replies.map(move |reply| (post, Some(reply))))
+        })
+    }
+
     pub fn unread(&self, viewer: &str) -> Vec<Unread> {
         let label = self.label(viewer);
-        let mut out = Vec::new();
-        for p in self.posts.iter().filter(|p| self.can_see(viewer, &p.channel)) {
-            if self.is_unread(viewer, &p.id, &p.author) {
-                out.push((number(&p.id), Unread { post: p.id.clone(), reply: None, channel: p.channel.clone(), title: p.title.clone(),
-                    author: self.label(&p.author).to_owned(), mentions_me: names(&p.mentions, label), created: p.created }));
-            }
-            for r in p.replies.iter().filter(|r| self.is_unread(viewer, &r.id, &r.author)) {
-                out.push((number(&r.id), Unread { post: p.id.clone(), reply: Some(r.id.clone()), channel: p.channel.clone(), title: p.title.clone(),
-                    author: self.label(&r.author).to_owned(), mentions_me: names(&r.mentions, label), created: r.created }));
-            }
-        }
+        let mut out: Vec<_> = self.unread_items(viewer).map(|(p, reply)| {
+            let (id, author, mentions, created) = match reply {
+                Some(r) => (&r.id, &r.author, &r.mentions, r.created),
+                None => (&p.id, &p.author, &p.mentions, p.created),
+            };
+            (number(id), Unread { post: p.id.clone(), reply: reply.map(|r| r.id.clone()), channel: p.channel.clone(), title: p.title.clone(),
+                author: self.label(author).to_owned(), mentions_me: names(mentions, label), created })
+        }).collect();
         out.sort_unstable_by_key(|(id, row)| (row.created, *id));
         out.into_iter().map(|(_, row)| row).collect()
     }
@@ -209,16 +214,6 @@ pub enum Event {
     Approved { root: String },
     Permissions { root: String },
     Settings { root: String },
-}
-
-impl Event {
-    pub fn root(&self) -> &str {
-        match self {
-            Self::Created { root } | Self::Joined { root, .. } | Self::Posted { root, .. } | Self::Replied { root, .. }
-            | Self::Edited { root, .. } | Self::Deleted { root, .. } | Self::Channel { root, .. } | Self::Status { root, .. }
-            | Self::Run { root, .. } | Self::Approved { root } | Self::Permissions { root } | Self::Settings { root } => root,
-        }
-    }
 }
 
 pub fn mentions(text: &str) -> Vec<String> {

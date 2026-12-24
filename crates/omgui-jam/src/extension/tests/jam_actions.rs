@@ -5,10 +5,8 @@ use std::fs;
 
 #[test]
 fn human_board_actions_follow_archived_lineage_and_check_visibility() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
+    let (_dir, app) = Fixture::with_board("ask");
     let boards = app.boards();
-    boards.create("lead", "lead", "ask").unwrap();
     boards.create("other", "lead", "ask").unwrap();
     boards.join("lead", "worker", "test-worker").unwrap();
     boards.channel("lead", "worker", "#hidden", &[]).unwrap();
@@ -67,19 +65,11 @@ fn human_board_actions_follow_archived_lineage_and_check_visibility() {
 #[test]
 fn human_run_actions_restore_and_scope_controls_and_rerun_through_current_safety() {
     let dir = tempfile::tempdir().unwrap();
-    let folder = dir.path().join("checks");
-    fs::create_dir(&folder).unwrap();
-    let path = folder.join("checks.jam");
-    let source = r#"
-args = { target = 'required' }
-[[node]]
-id = 'saved'
-run = ['unreviewed-jam-command', '{{args.target}}']
-outcomes = ['pass']
-"#;
-    fs::write(&path, source).unwrap();
+    let source = format!("args = {{ target = 'required' }}\n{}",
+        source::program("saved", "['unreviewed-jam-command', '{{args.target}}']", &["pass"]));
+    let path = file(dir.path().join("checks/checks.jam"), &source);
     let args = BTreeMap::from([("target".into(), "saved argument".into())]);
-    let loaded = load_source_at(source, &path, &Roots::default(), args.clone()).unwrap();
+    let loaded = load_source_at(&source, &path, &Roots::default(), args.clone()).unwrap();
     let mut original = Run::new("original", loaded, 1);
     original.control(Control::Pause, USER);
     original.start();
@@ -89,8 +79,7 @@ outcomes = ['pass']
         boards.create("lead", "lead", "ask").unwrap();
         boards.create("other", "lead", "ask").unwrap();
         let runs = first.runs();
-        runs.save("lead", &original).unwrap();
-        boards.index_run("lead", &original.id, "checks", original.status.as_str()).unwrap();
+        save_indexed(&runs, &boards, "lead", &original, "checks");
     }
     fs::write(&path, "not a graph anymore").unwrap();
     let app = Fixture::new(dir.path());
@@ -129,10 +118,8 @@ outcomes = ['pass']
 
 #[test]
 fn dragging_nodes_persists_only_the_target_runs_layout() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
+    let (dir, app) = Fixture::with_board("ask");
     let boards = app.boards();
-    boards.create("lead", "lead", "ask").unwrap();
     let graph = crate::graph::load_source(
         "[[node]]\nid='prep'\nprompt='Prepare'\noutcomes=['ok']\n[[node]]\nid='check'\nafter=['prep']\nprompt='Verify'\noutcomes=['ok']",
         &Roots::default(), BTreeMap::new(),
@@ -140,11 +127,10 @@ fn dragging_nodes_persists_only_the_target_runs_layout() {
     let run = Run::new("review", graph, 1);
     let data = dir.path().join("extensions/jam/runs");
     let runs = RunStore::open(&data).unwrap();
-    runs.save("lead", &run).unwrap();
-    boards.index_run("lead", &run.id, "Review", run.status.as_str()).unwrap();
+    save_indexed(&runs, &boards, "lead", &run, "Review");
     let state_path = data.join("lead/review/state.json");
     let state = fs::read(&state_path).unwrap();
-    let snapshot = serde_json::to_value(app.snapshot("lead", None, None).unwrap()).unwrap();
+    let snapshot = app.snapshot("lead", None, None).unwrap();
     let revision = snapshot["revision"].as_str();
     let place = |node: &str, position| JamAction::Place { run: "review".into(), node: node.into(), position };
     assert!(app.update("other", place("prep", [1., 1.])).is_err());
@@ -154,7 +140,7 @@ fn dragging_nodes_persists_only_the_target_runs_layout() {
     let layout = || serde_json::from_str::<serde_json::Value>(&runs.layout("lead", "review").unwrap().unwrap()).unwrap();
     let positions = serde_json::json!({"prep":[-0.25,0.0],"check":[2.5,3.0]});
     assert_eq!(layout(), positions);
-    let moved = serde_json::to_value(app.snapshot("lead", revision, None).unwrap()).unwrap();
+    let moved = app.snapshot("lead", revision, None).unwrap();
     assert_eq!(moved["runs"][0]["positions"], positions);
     assert_eq!(fs::read(&state_path).unwrap(), state);
     app.update("lead", JamAction::ResetLayout { run: "review".into() }).unwrap();
@@ -168,9 +154,7 @@ fn dragging_nodes_persists_only_the_target_runs_layout() {
 
 #[test]
 fn rerun_uses_the_saved_graph_and_rejects_a_second_live_instance() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
-    app.open();
+    let (_dir, app) = Fixture::opened();
     app.graph("[[node]]\nid='saved'\nprompt='record me'\noutcomes=['ok']");
     let run = app.latest().id;
     let rerun = || app.update("lead", JamAction::Rerun { run:run.clone() });

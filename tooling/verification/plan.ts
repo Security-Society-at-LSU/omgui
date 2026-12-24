@@ -61,7 +61,7 @@ const themeInput = /^(?:crates\/omgui-theme\/|desktop\/package[^/]*\.json$)/;
 const formalInput = /^(?:formal\/|crates\/omgui-(?:trust\/src\/|p2p\/src\/node\.rs$|bus\/src\/journal\.rs$|app\/src\/session\.rs$))/;
 const tsFile = /\.(?:[cm]?ts|tsx)$/;
 const desktopConfig = /^desktop\/tsconfig[^/]*\.json$/;
-const packagedInput = /^desktop\/build\/(?:packaged-security|production-fuses|windows-version)/;
+const packagedInput = /^desktop\/build\/(?:packaged-security|production-fuses|windows-version|macos-layout|macos-version|entitlements\/)/;
 const rustInput = (path: string) => path.endsWith('.rs') || path.startsWith('crates/');
 const bundleInput = (path: string) => product(path) || (/^desktop\/build\//.test(path) && !path.endsWith('.test.mjs')) || desktopConfig.test(path);
 

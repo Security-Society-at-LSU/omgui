@@ -1,7 +1,7 @@
 use crate::{Feed, Product, UpdaterConfig};
 use base64::Engine as _;
 use crate::model::{ArchiveFormat, Artifact, Checksum, RateLimit, Release};
-use omgui_util_api::error::{Errc, Error, Result};
+use omgui_util_api::error::{Context, Errc, Error, OrCode, Result};
 use omgui_util_api::time::now_secs;
 use reqwest::header::{ACCEPT, ETAG, HeaderMap, IF_NONE_MATCH};
 use reqwest::{RequestBuilder, StatusCode};
@@ -20,32 +20,17 @@ pub(crate) struct CachedFeed {
 pub(crate) type Fetched = Option<(CachedFeed, Option<RateLimit>)>;
 
 pub(crate) fn client() -> Result<reqwest::Client> {
-    let failed = |e: &dyn std::fmt::Display| omgui_util_api::error::err(Errc::Internal, format!("building the HTTP client: {e}"));
-    let tls = omgui_tls::client_config()?;
     reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
+        .tls_backend_preconfigured(omgui_tls::client_config()?)
         .user_agent(concat!("omgui-updater/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(60))
         .build()
-        .map_err(|e| failed(&e))
+        .or_code(Errc::Internal).context("building the HTTP client")
 }
 
 pub(crate) fn http(url: &str) -> impl Fn(reqwest::Error) -> Error + '_ {
     move |e| omgui_util_api::error::err(Errc::Io, format!("request to {url} failed: {e}"))
-}
-
-pub(crate) fn newest<'a>(releases: &'a [Release], current: &Version, prereleases: bool, pin: Option<&Version>) -> Option<&'a Release> {
-    if let Some(pin) = pin {
-        return releases.iter().find(|r| &r.version == pin && pin != current);
-    }
-    releases.iter().filter(|r| &r.version > current && (prereleases || r.version.pre.is_empty())).max_by(|a, b| a.version.cmp(&b.version))
-}
-
-pub(crate) fn between<'a>(releases: &'a [Release], from: &Version, to: &Version) -> Vec<&'a Release> {
-    let mut out: Vec<&Release> = releases.iter().filter(|r| &r.version > from && &r.version <= to).collect();
-    out.sort_by(|a, b| a.version.cmp(&b.version));
-    out
 }
 
 pub(crate) fn cache_key(product: &Product) -> String {

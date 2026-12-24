@@ -1,18 +1,12 @@
-use super::proc;
-use super::proc::ExitCause;
+use super::proc::{self, ExitCause};
 use async_trait::async_trait;
-use omgui_util_api::LockExt;
-use omgui_util_api::error::{Errc, Error};
+use futures::future::{FutureExt, FusedFuture};
+use omgui_util_api::{LockExt, error::{Errc, Error}};
 use serde::de::DeserializeOwned;
 use serde_json::Value as Json;
-use std::collections::HashMap;
-use std::process::ExitStatus;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::AbortHandle;
+use std::{collections::{HashMap, hash_map::Entry}, process::ExitStatus, sync::atomic::{AtomicU64, Ordering}};
+use std::{sync::{Arc, Mutex}, time::Duration};
+use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, sync::{mpsc, oneshot, watch}, task::AbortHandle};
 
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
@@ -22,7 +16,7 @@ pub enum RpcError {
     NotFound(String),
     #[error("harness i/o failed: {0}")]
     Io(#[from] std::io::Error),
-    #[error("{}{}", exit_reason(status.as_ref(), stream_failure.as_deref(), *cause), if stderr.is_empty() { String::new() } else { format!(": {stderr}") })]
+    #[error("{}{}{stderr}", exit_reason(status.as_ref(), stream_failure.as_deref(), *cause), if stderr.is_empty() { "" } else { ": " })]
     Exited { status: Option<ExitStatus>, stderr: String, stream_failure: Option<String>, cause: ExitCause },
     #[error("the harness offers RPC protocol versions {offered:?}, this client supports {min}..={max}")]
     Version { offered: Vec<u32>, min: u32, max: u32 },
@@ -40,10 +34,8 @@ pub enum RpcError {
 
 impl RpcError {
     pub fn code(&self) -> Option<&str> {
-        match self {
-            RpcError::Command { code, .. } => code.as_deref(),
-            _ => None,
-        }
+        let Self::Command { code, .. } = self else { return None };
+        code.as_deref()
     }
 
     pub fn errc(&self) -> Errc {
@@ -53,7 +45,7 @@ impl RpcError {
             RpcError::Exited { .. } | RpcError::Closed => Errc::Closed,
             RpcError::Version { .. } => Errc::Unsupported,
             RpcError::Protocol(_) => Errc::Protocol,
-            RpcError::Command { code, .. } if code.as_deref() == Some("session_busy") => Errc::Busy,
+            RpcError::Command { code: Some(code), .. } if code == "session_busy" => Errc::Busy,
             RpcError::Command { .. } => Errc::Rejected,
             RpcError::StartTimeout(_) => Errc::Timeout,
             RpcError::Json(_) => Errc::Parse,
@@ -63,62 +55,52 @@ impl RpcError {
 
 impl From<RpcError> for Error {
     fn from(err: RpcError) -> Self {
-        let code = err.errc();
         match &err {
             RpcError::Io(io) => Error::from(std::io::Error::new(io.kind(), err.to_string())),
-            _ => omgui_util_api::error::err(code, err.to_string()),
+            _ => omgui_util_api::error::err(err.errc(), err.to_string()),
         }
     }
 }
 
 fn exit_reason(status: Option<&ExitStatus>, stream_failure: Option<&str>, cause: ExitCause) -> String {
     let detail = match cause {
-        ExitCause::Other => "the harness exited",
+        ExitCause::Other => stream_failure.unwrap_or("the harness exited"),
         ExitCause::AppShutdown => "OMGUI requested harness shutdown",
         ExitCause::StreamCleanup => "OMGUI stopped the harness after an RPC stream failure",
         ExitCause::UnknownKill => "the harness received SIGKILL from an unknown source",
         ExitCause::KernelOomInGroup => "the harness received SIGKILL from an unknown source; the kernel recorded an OOM kill in this workload since launch",
         ExitCause::SystemdOomd => "systemd-oomd killed this workload under memory pressure (SIGKILL)",
     };
-    let mut text = match (stream_failure, cause) {
-        (Some(failure), ExitCause::Other) => failure.to_owned(),
-        (Some(failure), _) => format!("{detail}: {failure}"),
-        (None, _) => detail.to_owned(),
+    let text = match stream_failure {
+        Some(failure) if cause != ExitCause::Other => &format!("{detail}: {failure}"),
+        _ => detail,
     };
-    if let Some(status) = status {
-        use std::fmt::Write;
-        let _ = write!(text, " ({status})");
-    } else if stream_failure.is_none() {
-        text.push_str(" (unknown status)");
+    match status {
+        Some(status) => format!("{text} ({status})"),
+        None if stream_failure.is_none() => format!("{text} (unknown status)"),
+        None => text.to_owned(),
     }
-    text
 }
 
 pub fn startup_error(harness: &str, stage: &str, error: RpcError) -> Error {
     let detail = match &error {
         RpcError::NotFound(_) => "the executable was not found".to_owned(),
         RpcError::Io(io) => format!("i/o failed ({:?})", io.kind()),
-        RpcError::Exited { status, stream_failure: None, cause: ExitCause::Other, .. } => match status {
-            Some(status) => format!("it exited ({status})"),
-            None => "it exited".to_owned(),
-        },
+        RpcError::Exited { status, stream_failure: None, cause: ExitCause::Other, .. } =>
+            status.map_or_else(|| "it exited".to_owned(), |s| format!("it exited ({s})")),
         RpcError::Exited { status, stream_failure, cause, .. } => exit_reason(status.as_ref(), stream_failure.as_deref(), *cause),
         RpcError::Version { offered, min, max } => format!("it offers RPC protocol versions {offered:?} but this client supports {min}..={max}"),
         RpcError::StartTimeout(timeout) => format!("it did not answer within {timeout:?}"),
-        RpcError::Command { code, .. } => match code.as_deref().filter(|code| code.chars().all(|c| c.is_ascii_digit() || c == '-')) {
-            Some(code) => format!("it rejected the request (code {code})"),
-            None => "it rejected the request".to_owned(),
-        },
+        RpcError::Command { code: Some(code), .. } if code.chars().all(|c| c.is_ascii_digit() || c == '-') => format!("it rejected the request (code {code})"),
+        RpcError::Command { .. } => "it rejected the request".to_owned(),
         RpcError::Protocol(_) => "it sent an unexpected message".to_owned(),
         RpcError::Json(_) => "it sent malformed JSON".to_owned(),
         RpcError::Closed => "it closed the connection".to_owned(),
     };
-    let hint = if matches!(&error, RpcError::NotFound(_)) {
-        "Install it or check its executable override in config.toml."
-    } else if matches!(&error, RpcError::Exited { cause: ExitCause::SystemdOomd, .. }) {
-        "Check Process Manager and reduce memory use before reconnecting."
-    } else {
-        "Run the CLI in a terminal to see its error."
+    let hint = match &error {
+        RpcError::NotFound(_) => "Install it or check its executable override in config.toml.",
+        RpcError::Exited { cause: ExitCause::SystemdOomd, .. } => "Check Process Manager and reduce memory use before reconnecting.",
+        _ => "Run the CLI in a terminal to see its error.",
     };
     omgui_util_api::error::err(error.errc(), format!("Could not start {harness} ({stage}): {detail}. {hint}"))
 }
@@ -134,19 +116,17 @@ pub enum Incoming {
 }
 
 pub trait Framing: Send + Sync + 'static {
-    fn request(&self, id: &Json, method: &str, params: Json) -> Json;
-    fn notification(&self, method: &str, params: Json) -> Json;
+    fn request(&self, id: &Json, method: &str, params: Json) -> Json { v1_command(id, method, params) }
     fn response(&self, id: Json, method: &str, result: Result<Json>) -> Json;
-    fn classify(&self, msg: Json) -> Option<Incoming>;
+    fn classify(&self, msg: Json, is_pending: &dyn Fn(&str) -> bool) -> Option<Incoming>;
     fn trace_frame(&self, _frame: &Json) -> bool { true }
     fn exit_stderr(&self, stderr: String) -> String { stderr }
 }
 
 impl Framing for &'static dyn Framing {
     fn request(&self, id: &Json, method: &str, params: Json) -> Json { (**self).request(id, method, params) }
-    fn notification(&self, method: &str, params: Json) -> Json { (**self).notification(method, params) }
     fn response(&self, id: Json, method: &str, result: Result<Json>) -> Json { (**self).response(id, method, result) }
-    fn classify(&self, msg: Json) -> Option<Incoming> { (**self).classify(msg) }
+    fn classify(&self, msg: Json, is_pending: &dyn Fn(&str) -> bool) -> Option<Incoming> { (**self).classify(msg, is_pending) }
     fn trace_frame(&self, frame: &Json) -> bool { (**self).trace_frame(frame) }
     fn exit_stderr(&self, stderr: String) -> String { (**self).exit_stderr(stderr) }
 }
@@ -171,22 +151,28 @@ pub fn id_key(id: &Json) -> String {
     id.as_str().map_or_else(|| id.to_string(), str::to_owned)
 }
 
-pub fn v1_command(id: Option<&Json>, method: &str, params: Json) -> Json {
+pub fn v1_command(id: &Json, method: &str, params: Json) -> Json {
     let mut frame = if let Json::Object(map) = params { map } else { serde_json::Map::new() };
     frame.entry("type").or_insert_with(|| method.into());
-    match id {
-        Some(id) => frame.insert("id".to_owned(), id.clone()),
-        None => frame.remove("id"),
-    };
+    frame.insert("id".to_owned(), id.clone());
     Json::Object(frame)
 }
 
-pub fn v1_result(msg: &Json) -> Result<Json> {
+fn v1_status(msg: &Json) -> Result<()> {
     let text = |key: &str| msg[key].as_str().unwrap_or_default().to_owned();
-    match msg["success"].as_bool() {
-        Some(true) => Ok(msg.get("data").cloned().unwrap_or(Json::Null)),
+    match &msg["success"] {
+        Json::Bool(true) => Ok(()),
         _ => Err(RpcError::Command { command: text("command"), message: text("error"), code: msg["code"].as_str().map(str::to_owned), data: None }),
     }
+}
+
+pub fn v1_result(msg: &Json) -> Result<Json> {
+    v1_status(msg).map(|()| msg["data"].clone())
+}
+
+pub fn v1_response(mut msg: Json) -> Incoming {
+    let result = v1_status(&msg).map(|()| msg.get_mut("data").map_or(Json::Null, Json::take));
+    Incoming::Response { id: id_key(&msg["id"]), result }
 }
 
 pub fn decode<T: DeserializeOwned>(data: Json) -> Result<T> {
@@ -208,44 +194,32 @@ impl Exit {
     }
 }
 
-#[derive(Default)]
-enum ExitState {
-    #[default]
-    Running,
-    Draining,
-    Exited(Arc<Exit>),
-}
-
-impl ExitState {
-    fn error(&self) -> RpcError {
-        match self {
-            Self::Exited(exit) => exit.error(),
-            _ => RpcError::Closed,
-        }
-    }
-}
+type Reply = Result<Result<Json>, Arc<Exit>>;
 
 #[derive(Default)]
 struct State {
-    pending: HashMap<String, Option<oneshot::Sender<Result<Json>>>>,
+    pending: HashMap<String, Option<oneshot::Sender<Reply>>>,
     tasks: HashMap<Json, AbortHandle>,
-    exit: ExitState,
+    exit: Option<Arc<Exit>>,
+    draining: bool,
 }
 
-struct Core<F> {
-    framing: F,
+struct Core<F: ?Sized = dyn Framing> {
     out: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
     state: Mutex<State>,
+    framing: F,
 }
 
 const FRAMES: &str = "omgui_harness::frames";
 
-type Classifier<F> = fn(&F, Json, &dyn Fn(&str) -> bool) -> Option<Incoming>;
+impl Core {
+    fn channel(framing: impl Framing) -> (Arc<Self>, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let (out, lines) = mpsc::unbounded_channel();
+        let core = Arc::new(Core { framing, out: Mutex::new(Some(out)), state: Mutex::default() });
+        (core, lines)
+    }
 
-impl<F: Framing> Core<F> {
-    fn send(&self, frame: &Json) -> Result<()> { self.write(frame, true) }
-
-    fn write(&self, frame: &Json, trace: bool) -> Result<()> {
+    fn send(&self, frame: &Json, trace: bool) -> Result<()> {
         self.enqueue(self.encode(frame, trace)?, || Err(self.gone()))
     }
 
@@ -263,47 +237,42 @@ impl<F: Framing> Core<F> {
         if sent { Ok(()) } else { on_closed() }
     }
 
-    fn begin_request_as(self: &Arc<Self>, id: Json, method: &str, params: Json) -> Result<impl Future<Output = Result<Json>> + use<F>> {
+    fn begin_request_as(self: &Arc<Self>, id: Json, method: &str, params: Json) -> Result<impl Future<Output = Result<Json>> + use<>> {
         let key = id_key(&id);
         let (tx, rx) = oneshot::channel();
-        let send = {
-            let mut state = self.state.locked();
-            let send = match &state.exit {
-                ExitState::Running => true,
-                ExitState::Draining => false,
-                ExitState::Exited(exit) => return Err(exit.error()),
-            };
-            match state.pending.entry(key.clone()) {
-                std::collections::hash_map::Entry::Vacant(slot) => { slot.insert(Some(tx)); }
-                std::collections::hash_map::Entry::Occupied(_) => return Err(RpcError::Protocol("duplicate outgoing request ID".to_owned())),
-            }
-            send
+        let mut state = self.state.locked();
+        if let Some(exit) = &state.exit {
+            return Err(exit.error());
+        }
+        let Entry::Vacant(slot) = state.pending.entry(key.clone()) else {
+            return Err(RpcError::Protocol("duplicate outgoing request ID".to_owned()));
         };
-        let pending = PendingRequest { core: Arc::downgrade(self), key };
-        if send {
+        slot.insert(Some(tx));
+        let draining = state.draining;
+        drop(state);
+        let core = Arc::downgrade(self);
+        let mut pending = scopeguard::guard(rx, move |_| {
+            drop(core.upgrade().and_then(|core| core.state.locked().pending.remove(&key)));
+        });
+        if !draining {
             let line = self.encode(&self.framing.request(&id, method, params), true)?;
-            self.enqueue(line, || match &self.state.locked().exit {
-                ExitState::Draining => Ok(()),
-                exit => Err(exit.error()),
+            self.enqueue(line, || match &*self.state.locked() {
+                State { exit: Some(exit), .. } => Err(exit.error()),
+                State { draining: true, .. } => Ok(()),
+                _ => Err(RpcError::Closed),
             })?;
         }
         Ok(async move {
-            let result = rx.await.map_err(|_| pending.core.upgrade().map_or(RpcError::Closed, |core| core.gone()))?;
-            drop(pending);
-            result
+            let reply = (&mut *pending).await.map_err(|_| RpcError::Closed)?;
+            reply.unwrap_or_else(|exit| Err(exit.error()))
         })
     }
 
     fn gone(&self) -> RpcError {
-        self.state.locked().exit.error()
+        self.state.locked().exit.as_deref().map_or(RpcError::Closed, Exit::error)
     }
 
-    #[cfg(any(test, feature = "testing"))]
-    async fn dispatch(self: &Arc<Self>, line: &[u8], inbound: &Arc<dyn Inbound>) {
-        self.dispatch_with_classifier(line, inbound, |framing, msg, _| framing.classify(msg)).await;
-    }
-
-    async fn dispatch_with_classifier(self: &Arc<Self>, line: &[u8], inbound: &Arc<dyn Inbound>, classify: Classifier<F>) {
+    async fn dispatch<I: Inbound + ?Sized>(self: &Arc<Self>, line: &[u8], inbound: &Arc<I>) {
         let line = line.trim_ascii();
         if line.is_empty() {
             return;
@@ -315,22 +284,20 @@ impl<F: Framing> Core<F> {
         if self.framing.trace_frame(&msg) {
             tracing::trace!(target: FRAMES, frame = %String::from_utf8_lossy(line), "from harness");
         }
-        let incoming = classify(&self.framing, msg, &|id| self.state.locked().pending.contains_key(id));
+        let Some(incoming) = self.framing.classify(msg, &|id| self.state.locked().pending.contains_key(id)) else { return };
         match incoming {
-            None => {}
-            Some(Incoming::Response { id, result }) => {
+            Incoming::Response { id, result } => {
                 inbound.on_response(&id, &result).await;
-                match self.state.locked().pending.get_mut(&id).and_then(Option::take) {
-                    Some(tx) => drop(tx.send(result)),
+                let sender = self.state.locked().pending.get_mut(&id).and_then(Option::take);
+                match sender {
+                    Some(tx) => drop(tx.send(Ok(result))),
                     None => tracing::debug!(id, "a response nobody waits for"),
                 }
             }
-            Some(Incoming::Notification { method, params }) => inbound.on_notification(&method, params).await,
-            Some(Incoming::Request { id, method, params }) if inbound.defers_requests() => {
-                inbound.on_deferred(id, &method, params).await
-            }
-            Some(Incoming::Request { id, method, params }) => self.serve(id, method, params, inbound.clone()),
-            Some(Incoming::Cancel { id }) => {
+            Incoming::Notification { method, params } => inbound.on_notification(&method, params).await,
+            Incoming::Request { id, method, params } if inbound.defers_requests() => inbound.on_deferred(id, &method, params).await,
+            Incoming::Request { id, method, params } => self.serve(id, method, params, inbound.clone()),
+            Incoming::Cancel { id } => {
                 if let Some(task) = self.state.locked().tasks.remove(&id) {
                     task.abort();
                 }
@@ -338,33 +305,28 @@ impl<F: Framing> Core<F> {
         }
     }
 
-    fn serve(self: &Arc<Self>, id: Json, method: String, params: Json, inbound: Arc<dyn Inbound>) {
-        use std::collections::hash_map::Entry;
-
+    fn serve<I: Inbound + ?Sized>(self: &Arc<Self>, id: Json, method: String, params: Json, inbound: Arc<I>) {
         let mut state = self.state.locked();
         let Entry::Vacant(slot) = state.tasks.entry(id.clone()) else {
-            tracing::warn!(method, "ignoring a duplicate in-flight harness request");
-            return;
+            return tracing::warn!(method, "ignoring a duplicate in-flight harness request");
         };
         if let Some(error) = inbound.reject_request(&method) {
             drop(state);
-            let _ = self.send(&self.framing.response(id, &method, Err(error)));
+            let _ = self.send(&self.framing.response(id, &method, Err(error)), true);
             return;
         }
         let core = self.clone();
         let task = tokio::spawn(async move {
             let result = inbound.on_request(&method, params).await;
             let line = core.encode(&core.framing.response(id.clone(), &method, result), true);
-            let sent = {
-                let mut state = core.state.locked();
-                let Entry::Occupied(slot) = state.tasks.entry(id) else { return };
-                if slot.get().id() != tokio::task::id() {
-                    return;
-                }
-                let sent = line.and_then(|line| core.enqueue(line, || Err(RpcError::Closed)));
-                slot.remove();
-                sent
-            };
+            let mut state = core.state.locked();
+            let Entry::Occupied(slot) = state.tasks.entry(id) else { return };
+            if slot.get().id() != tokio::task::id() {
+                return;
+            }
+            let sent = line.and_then(|line| core.enqueue(line, || Err(RpcError::Closed)));
+            slot.remove();
+            drop(state);
             if let Err(err) = sent {
                 tracing::warn!(%err, method, "couldn't answer the harness");
             }
@@ -373,57 +335,33 @@ impl<F: Framing> Core<F> {
     }
 
     fn exited(&self, exit: &Arc<Exit>) {
-        {
-            let mut state = self.state.locked();
-            state.exit = ExitState::Exited(exit.clone());
-            for tx in state.pending.drain().filter_map(|(_, tx)| tx) {
-                let _ = tx.send(Err(exit.error()));
-            }
-            state.tasks.drain().for_each(|(_, task)| task.abort());
-        }
+        let state = std::mem::replace(&mut *self.state.locked(), State { exit: Some(exit.clone()), ..State::default() });
         self.out.locked().take();
-    }
-}
-
-struct PendingRequest<F: Framing> {
-    core: std::sync::Weak<Core<F>>,
-    key: String,
-}
-
-impl<F: Framing> Drop for PendingRequest<F> {
-    fn drop(&mut self) {
-        if let Some(core) = self.core.upgrade() {
-            core.state.locked().pending.remove(&self.key);
+        for tx in state.pending.into_values().flatten() {
+            let _ = tx.send(Err(exit.clone()));
         }
+        state.tasks.into_values().for_each(|task| task.abort());
     }
 }
 
-pub struct StdioRpc<F: Framing> {
-    core: Arc<Core<F>>,
+pub struct StdioRpc {
+    core: Arc<Core>,
     next: AtomicU64,
     kill: watch::Sender<()>,
 }
 
-async fn wait_with_writer<T>(writer: impl Future<Output = ()>, status: impl Future<Output = T>) -> T {
-    tokio::pin!(status);
-    tokio::select! {
-        biased;
-        exit = &mut status => exit,
-        () = writer => status.await,
-    }
-}
-
-async fn finish_transport<F: Framing, C: Future<Output = ExitCause>>(
-    core: &Core<F>,
+async fn finish_transport<C: Future<Output = ExitCause>>(
+    core: &Core,
     writer: impl Future<Output = ()>,
     status: impl Future<Output = (Option<ExitStatus>, Option<String>, C)>,
     stderr: impl Future<Output = String>,
 ) -> Arc<Exit> {
-    let (status, stream_failure, cause) = wait_with_writer(writer, async {
-        let outcome = status.await;
-        core.state.locked().exit = ExitState::Draining;
-        outcome
-    }).await;
+    let mut status = std::pin::pin!(status.inspect(|_| core.state.locked().draining = true));
+    let (status, stream_failure, cause) = tokio::select! {
+        biased;
+        exit = &mut status => exit,
+        () = writer => status.await,
+    };
     let (stderr, cause) = tokio::join!(stderr, cause);
     let exit = Arc::new(Exit { status, stderr: core.framing.exit_stderr(stderr), stream_failure, cause });
     core.exited(&exit);
@@ -432,71 +370,81 @@ async fn finish_transport<F: Framing, C: Future<Output = ExitCause>>(
 
 const STREAM_EXIT_GRACE: Duration = Duration::from_millis(150);
 
-async fn reap_broken_stream(
-    child: &mut proc::RpcChild, kill: &mut watch::Receiver<()>, failure: &mut Option<String>,
-) -> (std::io::Result<ExitStatus>, bool) {
-    let cause = tokio::select! {
-        biased;
-        _ = kill.changed() => ExitCause::AppShutdown,
-        status = child.wait() => return (status, true),
-        () = tokio::time::sleep(STREAM_EXIT_GRACE) => ExitCause::StreamCleanup,
+async fn wait_for_exit(
+    child: &mut proc::RpcChild,
+    kill: &mut watch::Receiver<()>,
+    stdin_failure: oneshot::Receiver<String>,
+    read: impl Future<Output = Option<String>>,
+) -> (Option<ExitStatus>, Option<String>) {
+    let mut read = std::pin::pin!(read.fuse());
+    let mut failure = None;
+    let broken_stream = async {
+        failure = tokio::select! {
+            biased;
+            Ok(error) = stdin_failure => Some(error),
+            error = &mut read => error,
+        };
+        tokio::time::sleep(STREAM_EXIT_GRACE).await;
+        failure.get_or_insert_with(|| "the harness output stream closed".into());
     };
-    if cause == ExitCause::StreamCleanup && failure.is_none() {
-        *failure = Some("the harness output stream closed".into());
-    }
-    child.stop_for(cause);
-    (child.wait().await, false)
-}
-
-impl<F: Framing> StdioRpc<F> {
-    pub fn spawn(cmd: impl Into<omgui_workload::Tracked>, framing: F, inbound: Arc<dyn Inbound>) -> Result<Self> {
-        Self::spawn_with_classifier(cmd, framing, inbound, |framing, msg, _| framing.classify(msg), |_| true)
-    }
-
-    pub fn spawn_bound<I: Inbound>(cmd: impl Into<omgui_workload::Tracked>, framing: F, bind: impl FnOnce(Writer<F>) -> Arc<I>) -> Result<(Self, Arc<I>)> {
-        Self::start(cmd, framing, |rpc| {
-            let inbound = bind(rpc.writer());
-            (inbound.clone(), inbound)
-        }, |framing, msg, _| framing.classify(msg), |_| true)
-    }
-
-    pub fn spawn_with_classifier(
-        cmd: impl Into<omgui_workload::Tracked>, framing: F, inbound: Arc<dyn Inbound>, classify: Classifier<F>,
-        keep_stderr: impl FnMut(&[u8]) -> bool + Send + 'static,
-    ) -> Result<Self> {
-        Self::start(cmd, framing, |_| (inbound, ()), classify, keep_stderr).map(|(rpc, ())| rpc)
-    }
-
-    fn start<T>(
-        cmd: impl Into<omgui_workload::Tracked>, framing: F, bind: impl FnOnce(&Self) -> (Arc<dyn Inbound>, T), classify: Classifier<F>,
-        keep_stderr: impl FnMut(&[u8]) -> bool + Send + 'static,
-    ) -> Result<(Self, T)> {
-        let proc::Piped { mut child, mut stdin, stdout, stderr } = proc::spawn_filtered(cmd.into(), keep_stderr)?;
-        let (out, mut lines) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (stdin_failed, stdin_failure) = oneshot::channel();
-        let core = Arc::new(Core { framing, out: Mutex::new(Some(out)), state: Mutex::default() });
-        let writer_core = core.clone();
-        let writer = async move {
-            while let Some(line) = lines.recv().await {
-                if let Err(error) = async { stdin.write_all(&line).await?; stdin.flush().await }.await {
-                    writer_core.state.locked().exit = ExitState::Draining;
-                    let _ = stdin_failed.send(format!("writing to the harness input failed ({:?})", error.kind()));
-                    return;
+    let status = tokio::select! {
+        biased;
+        _ = kill.changed() => {
+            child.stop();
+            child.wait().await
+        }
+        status = child.wait() => {
+            if !read.is_terminated() {
+                tokio::select! {
+                    biased;
+                    _ = kill.changed() => {}
+                    result = tokio::time::timeout(STREAM_EXIT_GRACE, &mut read) => failure = failure.or(result.ok().flatten()),
                 }
             }
-        };
+            status
+        }
+        () = broken_stream => {
+            child.stop_for(ExitCause::StreamCleanup);
+            child.wait().await
+        }
+    }.inspect_err(|error| {
+        failure.get_or_insert_with(|| format!("waiting for the harness process failed ({:?})", error.kind()));
+    }).ok();
+    (status, failure)
+}
+
+impl StdioRpc {
+    pub fn spawn(cmd: impl Into<omgui_workload::Tracked>, framing: impl Framing, inbound: Arc<dyn Inbound>) -> Result<Self> {
+        Self::spawn_bound(cmd, framing, |_| inbound).map(|(rpc, _)| rpc)
+    }
+
+    pub fn spawn_bound<I: Inbound + ?Sized>(cmd: impl Into<omgui_workload::Tracked>, framing: impl Framing, bind: impl FnOnce(Writer) -> Arc<I>) -> Result<(Self, Arc<I>)> {
+        Self::spawn_filtered(cmd, framing, bind, |_| true)
+    }
+
+    pub fn spawn_filtered<I: Inbound + ?Sized>(
+        cmd: impl Into<omgui_workload::Tracked>, framing: impl Framing, bind: impl FnOnce(Writer) -> Arc<I>,
+        keep_stderr: impl FnMut(&[u8]) -> bool + Send + 'static,
+    ) -> Result<(Self, Arc<I>)> {
+        let proc::Piped { mut child, mut stdin, stdout, stderr } = proc::spawn_piped_filtered(cmd.into(), keep_stderr)?;
+        let (core, mut lines) = Core::channel(framing);
+        let (stdin_failed, stdin_failure) = oneshot::channel();
         let (kill, mut kill_rx) = watch::channel(());
-        let reader = core.clone();
-        let rpc = Self { core, next: AtomicU64::new(1), kill };
-        let (inbound, bound) = bind(&rpc);
+        let rpc = Self { core: core.clone(), next: AtomicU64::new(1), kill };
+        let bound = bind(Writer(Arc::downgrade(&core)));
+        let inbound = bound.clone();
         tokio::spawn(async move {
-            let status = async {
-                let stdin_failure = async {
-                    match stdin_failure.await {
-                        Ok(failure) => failure,
-                        Err(_) => std::future::pending().await,
+            let state = &core.state;
+            let writer = async move {
+                while let Some(line) = lines.recv().await {
+                    if let Err(error) = async { stdin.write_all(&line).await?; stdin.flush().await }.await {
+                        state.locked().draining = true;
+                        let _ = stdin_failed.send(format!("writing to the harness input failed ({:?})", error.kind()));
+                        return;
                     }
-                };
+                }
+            };
+            let status = async {
                 let read = async {
                     let mut stdout = BufReader::new(stdout);
                     let mut line = Vec::with_capacity(4096);
@@ -504,50 +452,20 @@ impl<F: Framing> StdioRpc<F> {
                         match stdout.read_until(b'\n', &mut line).await {
                             Ok(0) => return None,
                             Err(error) => return Some(format!("reading the harness output failed ({:?})", error.kind())),
-                            Ok(_) => reader.dispatch_with_classifier(&line, &inbound, classify).await,
+                            Ok(_) => core.dispatch(&line, &inbound).await,
                         }
                         line.clear();
                     }
                 };
-                tokio::pin!(read);
-                let mut failure = None;
-                let (status, drain) = tokio::select! {
-                    biased;
-                    _ = kill_rx.changed() => {
-                        child.stop();
-                        (child.wait().await, false)
-                    }
-                    status = child.wait() => (status, true),
-                    error = stdin_failure => {
-                        failure = Some(error);
-                        reap_broken_stream(&mut child, &mut kill_rx, &mut failure).await
-                    }
-                    error = &mut read => {
-                        failure = error;
-                        (reap_broken_stream(&mut child, &mut kill_rx, &mut failure).await.0, false)
-                    }
-                };
-                if drain {
-                    tokio::select! {
-                        biased;
-                        _ = kill_rx.changed() => {}
-                        result = tokio::time::timeout(STREAM_EXIT_GRACE, &mut read) => {
-                            if let Ok(error) = result { failure = failure.or(error); }
-                        }
-                    }
-                }
-                let (status, failure) = match status {
-                    Ok(status) => (Some(status), failure),
-                    Err(error) => (None, failure.or_else(|| Some(format!("waiting for the harness process failed ({:?})", error.kind())))),
-                };
-                let closing = reader.out.locked().is_none();
+                let (status, failure) = wait_for_exit(&mut child, &mut kill_rx, stdin_failure, read).await;
+                let closing = core.out.locked().is_none();
                 (status, failure, child.cause(status, closing))
             };
             let stderr = async {
                 let _ = tokio::time::timeout(Duration::from_secs(2), stderr.closed()).await;
                 stderr.joined().trim().to_owned()
             };
-            let exit = finish_transport(&reader, writer, status, stderr).await;
+            let exit = finish_transport(&core, writer, status, stderr).await;
             drop(kill_rx);
             inbound.on_closed(exit.status, &exit.stderr).await;
         });
@@ -566,30 +484,20 @@ impl<F: Framing> StdioRpc<F> {
         self.begin_request_as(id, method, params)?.await
     }
 
-    pub fn begin_request_as(&self, id: Json, method: &str, params: Json) -> Result<impl Future<Output = Result<Json>> + use<F>> {
+    pub fn begin_request_as(&self, id: Json, method: &str, params: Json) -> Result<impl Future<Output = Result<Json>> + use<>> {
         self.core.begin_request_as(id, method, params)
     }
 
-    pub fn notify(&self, method: &str, params: Json) -> Result<()> {
-        self.core.send(&self.core.framing.notification(method, params))
-    }
-
     pub fn send(&self, frame: &Json) -> Result<()> {
-        self.core.send(frame)
-    }
-
-    pub fn writer(&self) -> Writer<F> {
-        Writer(Arc::downgrade(&self.core))
+        self.core.send(frame, true)
     }
 
     pub fn has_exited(&self) -> bool {
-        matches!(self.core.state.locked().exit, ExitState::Exited(_))
+        self.core.state.locked().exit.is_some()
     }
 
     pub fn disconnect_reason(&self) -> Option<String> {
-        let state = self.core.state.locked();
-        let ExitState::Exited(exit) = &state.exit else { return None };
-        Some(exit_reason(exit.status.as_ref(), exit.stream_failure.as_deref(), exit.cause))
+        self.core.state.locked().exit.as_ref().map(|exit| exit_reason(exit.status.as_ref(), exit.stream_failure.as_deref(), exit.cause))
     }
 
     pub async fn closed(&self) -> RpcError {
@@ -607,39 +515,37 @@ impl<F: Framing> StdioRpc<F> {
             self.kill();
             self.kill.closed().await;
         }
-        match &self.core.state.locked().exit {
-            ExitState::Exited(exit) => exit.status,
-            _ => None,
-        }
+        self.core.state.locked().exit.as_ref()?.status
     }
 }
 
-impl<F: Framing> Drop for StdioRpc<F> {
+impl Drop for StdioRpc {
     fn drop(&mut self) {
         self.core.out.locked().take();
     }
 }
 
-#[cfg_attr(any(test, feature = "testing"), derive(Default))]
-pub struct Writer<F>(std::sync::Weak<Core<F>>);
+#[derive(Clone)]
+pub struct Writer(std::sync::Weak<Core>);
 
-impl<F> Clone for Writer<F> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
+#[cfg(any(test, feature = "testing"))]
+impl Default for Writer {
+    fn default() -> Self {
+        Self(std::sync::Weak::<Core<&'static dyn Framing>>::new())
     }
 }
 
-impl<F: Framing> Writer<F> {
+impl Writer {
     pub async fn request_as(&self, id: Json, method: &str, params: Json) -> Result<Json> {
         self.0.upgrade().ok_or(RpcError::Closed)?.begin_request_as(id, method, params)?.await
     }
 
     pub fn send_private(&self, frame: &Json) -> Result<()> {
-        self.0.upgrade().ok_or(RpcError::Closed)?.write(frame, false)
+        self.0.upgrade().ok_or(RpcError::Closed)?.send(frame, false)
     }
 
     pub fn send(&self, frame: &Json) -> Result<()> {
-        self.0.upgrade().ok_or(RpcError::Closed)?.send(frame)
+        self.0.upgrade().ok_or(RpcError::Closed)?.send(frame, true)
     }
 }
 

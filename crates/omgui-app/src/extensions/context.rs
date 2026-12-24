@@ -1,6 +1,6 @@
 use super::*;
 use omgui_core_api::{DecisionKind, DecisionStatus, Dom, Draft, ElementKind, Node, NodeId, PatchSink, attr, writer::DomWriter};
-use omgui_model_config::{agents::{self, AgentDefinition, AgentSource, ModelSpec}, config::OmpConfig};
+use omgui_model_config::{agents::{self, AgentDefinition, AgentSource}, config::OmpConfig};
 use omgui_settings_api::{OmpFiles, selector::BUILTIN_ROLES};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +16,7 @@ fn root_info(app: &Runtime, session: &str) -> (Option<String>, Option<std::path:
 
 pub(super) fn read(app: &Runtime, owner: &str, session: &str) -> RpcResult {
     let (project, cwd, parent, title) = root_info(app, session);
-    let config = app.services.config.load().map_err(|e| e.to_string())?;
+    let config = app.handle.config().load_shared().map_err(|e| e.to_string())?;
     let overrides = if let Some(project) = project {
         let settings = omgui_projects::FileSettingsStore::in_data_dir(app.handle.data_dir()).load(&project).map_err(|e| e.to_string())?;
         serde_json::to_value(settings).map_err(|e| e.to_string())?.get_mut(owner).map(Value::take).unwrap_or(json!({}))
@@ -25,17 +25,13 @@ pub(super) fn read(app: &Runtime, owner: &str, session: &str) -> RpcResult {
         delegation::task_job(dom, session)?.str_attr(attr::AGENT).map(str::to_owned)
     }).flatten());
     let runner = parent.is_some_and(|parent| delegation::runner_child(app, &parent, session));
-    let policy = config.interop;
+    let policy = &config.interop;
     Ok(json!({"cwd":cwd,"overrides":overrides,"role":role.or(title),"runner":runner,
         "enabled":policy.inject("omp") && policy.target("omp"),"limit":policy.max_live}))
 }
 
 fn agent(definition: &AgentDefinition) -> Value {
-    let model = match definition.model() {
-        Some(ModelSpec::One(model)) => Some(model),
-        Some(ModelSpec::Chain(models)) => models.into_iter().next(),
-        None => None,
-    };
+    let model = definition.model().and_then(|models| models.into_iter().next());
     json!({"body":definition.body(),"model":model,"effort":definition.thinking_level().filter(|s| *s != "inherit")})
 }
 
@@ -63,7 +59,7 @@ pub(super) fn agents(app: &Runtime, session: &str, source: Option<String>) -> Rp
 
 pub(super) fn card(app: &Runtime, owner: &str, session: &str, request: &str, card: Value) -> RpcResult {
     if card_owner(request) != Some(owner) { return Err("unowned card".into()); }
-    let Some(writer) = app.sessions().writer(session) else { return Ok(Value::Null) };
+    let Some(writer) = app.writer(session) else { return Ok(Value::Null) };
     let (existing, root) = writer.with_dom(|dom| {
         let existing = dom.iter().find(|node| node.is_waiting_decision() && node.str_attr(attr::REQUEST_ID) == Some(request)).map(|n| n.id);
         (existing, dom.root().map(|n| n.id))
@@ -108,7 +104,7 @@ pub(super) fn app_approval(dom: &Dom, decision: &Node, entry: &Installed) -> boo
 }
 
 pub(super) fn allow(app: &Runtime, entry: &Installed, session: &str, decision: u64) -> RpcResult {
-    let Some(open) = app.sessions().get(session) else { return Ok(Value::Null); };
+    let Some(open) = app.session(session) else { return Ok(Value::Null); };
     let Some(binding) = open.live_harness() else { return Ok(Value::Null); };
     let decisions = open.with_journal(|dom| dom.iter().filter(|node| (decision == 0 || decision == node.id.0)
         && app_approval(dom, node, entry)).map(|node| node.id).collect::<Vec<_>>());
@@ -116,9 +112,9 @@ pub(super) fn allow(app: &Runtime, entry: &Installed, session: &str, decision: u
         let answer = app.handle.answer_bound(session, &binding, decision, omgui_harness_api::Answer {
             values: vec![omgui_core_api::answer::ALLOW_ONCE.into()], by: entry.manifest.id.clone(), ..Default::default()
         });
-        app.launch(Effects::job(move |app| async move {
+        app.spawn(move |app| async move {
             if let Err(error) = answer.await { app.orchestration_notice(error.to_string()); }
-        }));
+        });
     }
     Ok(Value::Null)
 }

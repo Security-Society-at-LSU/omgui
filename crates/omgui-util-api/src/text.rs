@@ -11,26 +11,22 @@ pub fn ellipsize(s: &str, max: usize) -> String {
 }
 
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let (p, t) = (pattern.as_bytes(), text.as_bytes());
-    let (mut pi, mut ti, mut star) = (0, 0, None);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
-            (pi, ti) = (pi + 1, ti + 1);
-        } else if pi < p.len() && p[pi] == b'*' {
-            star = Some((pi, ti));
-            pi += 1;
-        } else if let Some((sp, st)) = star {
-            (pi, ti, star) = (sp + 1, st + 1, Some((sp, st + 1)));
-        } else {
-            return false;
+    let (mut p, t) = (pattern.as_bytes(), text.as_bytes());
+    let (mut i, mut retry) = (0, None);
+    while let Some(byte) = t.get(i) {
+        match (p, retry) {
+            ([c, tail @ ..], _) if *c == b'?' || c == byte => (p, i) = (tail, i + 1),
+            ([b'*', tail @ ..], _) => (p, retry) = (tail, Some((tail, i))),
+            (_, Some((tail, end))) => (p, i, retry) = (tail, end + 1, Some((tail, end + 1))),
+            _ => return false,
         }
     }
-    p[pi..].iter().all(|&c| c == b'*')
+    p.iter().all(|&c| c == b'*')
 }
 
 pub fn is_http_url(s: &str) -> bool {
     let rest = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://"));
-    rest.is_some_and(|rest| !rest.is_empty()) && !s.chars().any(char::is_whitespace)
+    rest.is_some_and(|rest| !rest.is_empty() && !rest.contains(char::is_whitespace))
 }
 
 pub fn mime_of(p: &Path) -> Option<&'static str> {

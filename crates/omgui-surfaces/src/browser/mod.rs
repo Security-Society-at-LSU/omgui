@@ -4,7 +4,6 @@ mod input;
 mod screencast;
 mod server;
 mod structured;
-mod tab;
 #[path = "../platform/mod.rs"]
 pub(crate) mod platform;
 
@@ -12,7 +11,6 @@ pub use chrome::{BrowserConfig, browser_label, chrome_candidates, find_chrome, f
 pub use server::BrowserServer;
 pub use platform::*;
 pub use structured::{Bounds, OutlineNode, PageInfo};
-pub use tab::Tab;
 
 use omgui_util_api::error::{Errc, Error};
 

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MSG: NodeId = NodeId(3);
+const OWNER: NodeKey = NodeKey([1; 32]);
 
 fn draft(i: u64) -> Draft {
     match i {
@@ -56,20 +57,24 @@ fn snapshot_path(root: &Path, seq: u64) -> PathBuf {
     root.join("s").join(format!("snap-{seq:020}.loas"))
 }
 
-fn journal_writer(journal: Arc<omgui_bus::Journal>) -> SessionWriter {
-    let owner = NodeKey([1; 32]);
+fn writer_for(journal: Arc<omgui_bus::Journal>, local: NodeKey) -> SessionWriter {
     SessionWriter::new(WriterConfig {
-        session: "s".into(), owner, local: owner, dom: Dom::new(),
+        session: journal.session_id().into(), owner: OWNER, local, dom: Dom::new(),
         persist: Box::new(journal), authorize: Arc::new(TextOnly),
     })
 }
 
+fn journal_writer(every: u64, initial: u64) -> (tempfile::TempDir, Store, Arc<omgui_bus::Journal>, SessionWriter) {
+    let (dir, store, _) = store(every, &[]);
+    let journal = Arc::new(store.open("s").unwrap());
+    let writer = writer_for(journal.clone(), OWNER);
+    for i in 0..initial { writer.commit(draft(i)).unwrap(); }
+    (dir, store, journal, writer)
+}
+
 #[test]
 fn full_text_reconciliation_persists_only_changes_and_preserves_patch_semantics() {
-    let (_dir, store, _) = store(0, &[]);
-    let journal = Arc::new(store.open("s").unwrap());
-    let writer = journal_writer(journal.clone());
-    for i in 0..3 { writer.commit(draft(i)).unwrap(); }
+    let (_dir, _, journal, writer) = journal_writer(0, 3);
     let w = DomWriter::new(&writer).at(42);
     w.append(MSG, "hé").unwrap();
     w.reconcile_text(MSG, TextUpdate::Growing("hé")).unwrap();
@@ -163,7 +168,8 @@ fn forks_copy_their_history_and_link_their_parent() {
     let (_tmp, store, _) = store(16, &patches);
     let s = store.open("s").unwrap();
     let b = s.fork(20, "b").unwrap();
-    let root = b.load().unwrap().root().unwrap().clone();
+    let branch = b.load().unwrap();
+    let root = branch.root().unwrap();
     assert_eq!((b.parent(), b.last_seq()), (Some(&Parent { session_id: "s".into(), forked_at: 20 }), 23));
     assert_eq!([attr::ID, attr::PARENT_SESSION, attr::FORKED_AT].map(|a| root.attr(a).cloned()), [Some("b".into()), Some("s".into()), Some(Value::Int(20))]);
     let c = b.fork(22, "c").unwrap();
@@ -182,11 +188,12 @@ fn forks_copy_their_history_and_link_their_parent() {
     c.close().unwrap();
     assert_eq!(c.append(&patches[0]).map_err(|e| e.code), Err(Errc::Closed));
     drop((s, b));
-    let lineage = store.list().unwrap().into_iter().map(|l| match l {
-        Listing::Session(i) => format!("{} {:?} {}", i.id, i.parent.map(|p| (p.session_id, p.forked_at)), i.last_seq),
+    let sessions = store.list().unwrap();
+    let lineage = sessions.iter().map(|l| match l {
+        Listing::Session(i) => (i.id.as_str(), i.parent.as_ref().map(|p| (p.session_id.as_str(), p.forked_at)), i.last_seq),
         Listing::Unreadable { id, error } => panic!("{id}: {error}"),
     });
-    assert_eq!(lineage.collect::<Vec<_>>(), [r#"b Some(("s", 20)) 23"#, r#"c Some(("b", 22)) 25"#, "s None 50"]);
+    assert_eq!(lineage.collect::<Vec<_>>(), [("b", Some(("s", 20)), 23), ("c", Some(("b", 22)), 25), ("s", None, 50)]);
     store.delete("s").unwrap();
     assert_eq!(store.open("c").unwrap().load_at(20).unwrap(), replay(&patches, 20), "forks outlive their source");
 }
@@ -200,10 +207,8 @@ impl Authorize for TextOnly {
 
 #[test]
 fn writers_order_persist_and_publish_patches() {
-    let (tmp, store, _) = store(5, &[]);
-    let (owner, peer, journal) = (NodeKey([1; 32]), NodeKey([2; 32]), Arc::new(store.open("s").unwrap()));
-    let open = |id: &str, local, persist: Box<dyn Persist>| Arc::new(SessionWriter::new(WriterConfig { session: id.into(), owner, local, dom: Dom::new(), persist, authorize: Arc::new(TextOnly) }));
-    let writer = open("s", owner, Box::new(Arc::clone(&journal)));
+    let (tmp, store, journal, writer) = journal_writer(5, 0);
+    let peer = NodeKey([2; 32]);
     let ((_, mut view), (_, mut lagging)) = (writer.subscribe(Policy::coalescing(8)), writer.subscribe(Policy::every_patch(4)));
     let mut committed: Vec<_> = (0..3).map(|i| writer.commit_at(draft(i), 0).unwrap()).collect();
     committed.extend(["a", "b", "c"].map(|text| writer.request(&peer, None, Draft::append(MSG, text), 0).unwrap()));
@@ -218,8 +223,8 @@ fn writers_order_persist_and_publish_patches() {
     };
     assert_eq!(seqs(&mut view), [(1, 1), (2, 2), (3, 3), (4, 6)]);
     assert_eq!(seqs(&mut lagging), [(1, 1), (2, 2), (3, 3), (4, 4), (5, 0)]);
-    let mirror = open("m", peer, Box::new(Arc::new(store.create("m").unwrap())));
-    committed.iter().for_each(|p| mirror.replicate(p.clone()).unwrap());
+    let mirror = writer_for(Arc::new(store.create("m").unwrap()), peer);
+    for patch in committed { mirror.replicate(patch).unwrap(); }
     assert_eq!(mirror.commit(Draft::append(MSG, "x")).map_err(|e| e.code), Err(Errc::PermissionDenied));
     assert_eq!(mirror.with_dom(Dom::clone), writer.with_dom(Dom::clone));
     writer.close();
@@ -231,9 +236,7 @@ fn writers_order_persist_and_publish_patches() {
 
 #[tokio::test]
 async fn projections_keep_the_subscription_cut_and_never_consume_a_peers_patches() {
-    let (_dir, store, _) = store(0, &[]);
-    let writer = journal_writer(Arc::new(store.open("s").unwrap()));
-    for i in 0..3 { writer.commit(draft(i)).unwrap(); }
+    let (_dir, _, _, writer) = journal_writer(0, 3);
     let (seed, mut changes) = writer.watch(|dom| (dom.seq(), dom.seq()), |dom, _| Some(dom.seq()), |seqs: &mut Vec<u64>, cursor, dom, patches, events| {
         assert_eq!(*cursor + 1, patches[0].seq);
         assert_eq!(dom.seq(), patches.last().unwrap().seq);
@@ -244,10 +247,14 @@ async fn projections_keep_the_subscription_cut_and_never_consume_a_peers_patches
         }
     });
     let (mut replica, mut peer) = writer.subscribe(Policy::every_patch(4));
+    let (_, mut lagged) = writer.subscribe(Policy::every_patch(0));
     assert_eq!(seed, replica.seq());
     writer.commit_batch_if_revision(seed, [draft(3), draft(4)]).unwrap();
     assert_eq!(writer.commit_if_revision(seed, draft(5)).unwrap_err().code, Errc::Conflict);
     assert_eq!(changes.recv().await.unwrap(), [4, 5]);
+    assert!(matches!(lagged.recv().await, Some(Event::Patch(p)) if p.seq == 4));
+    assert_eq!(lagged.recv().await, Some(Event::Lagged { resync_from: 5 }));
+    assert_eq!(lagged.recv().await, None);
     writer.commit(draft(5)).unwrap();
     writer.close();
     assert_eq!(changes.recv().await.unwrap(), [6]);
@@ -257,38 +264,28 @@ async fn projections_keep_the_subscription_cut_and_never_consume_a_peers_patches
         replica.apply(&patch).unwrap();
     }
     assert_eq!(replica, writer.with_dom(Dom::clone));
+    assert!(writer.subscribe(Policy::every_patch(1)).1.recv().await.is_none());
 }
 
 #[test]
 fn dropping_an_unread_projection_releases_its_payload_on_an_idle_writer() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static LIVE: AtomicUsize = AtomicUsize::new(0);
-    struct Item;
-    impl Drop for Item {
-        fn drop(&mut self) { LIVE.fetch_sub(1, Ordering::Relaxed); }
-    }
-
-    let (_dir, store, _) = store(0, &[]);
-    let writer = journal_writer(Arc::new(store.open("s").unwrap()));
-    let (_, changes) = writer.watch(|_| ((), ()), |_, _| Some(()), |items: &mut Vec<Item>, _, _, _, events| {
-        for _ in events {
-            LIVE.fetch_add(1, Ordering::Relaxed);
-            items.push(Item);
-        }
-    });
+    let (_dir, _, _, writer) = journal_writer(0, 0);
+    let item = Arc::new(());
+    let pending = || Arc::strong_count(&item) - 1;
+    let (_, changes) = writer.watch(|_| ((), Arc::downgrade(&item)), |_, _| Some(()),
+        |items: &mut Vec<Arc<()>>, item, _, _, events| {
+            items.extend(events.iter().map(|_| item.upgrade().unwrap()));
+        });
     writer.commit(draft(0)).unwrap();
     writer.commit_batch_if_revision(1, [draft(1), draft(2)]).unwrap();
-    assert_eq!(LIVE.load(Ordering::Relaxed), 3);
+    assert_eq!(pending(), 3);
     drop(changes);
-    assert_eq!(LIVE.load(Ordering::Relaxed), 0);
+    assert_eq!(pending(), 0);
 }
 
 #[tokio::test]
 async fn failed_batches_leave_pending_projections_and_peer_history_untouched() {
-    let (_dir, store, _) = store(0, &[]);
-    let journal = Arc::new(store.open("s").unwrap());
-    let writer = journal_writer(journal.clone());
-    for i in 0..3 { writer.commit(draft(i)).unwrap(); }
+    let (_dir, store, journal, writer) = journal_writer(0, 3);
     let (_, mut peer) = writer.subscribe(Policy::every_patch(8));
     let (_, mut changes) = writer.watch(|dom| ((), dom.seq()), |dom, _| Some(dom.get(MSG)?.text.clone()),
         |texts: &mut Vec<String>, cursor, dom, patches, events| {
@@ -302,6 +299,8 @@ async fn failed_batches_leave_pending_projections_and_peer_history_untouched() {
     assert_eq!(changes.recv().await.unwrap(), ["kept", "kept!"]);
     journal.close().unwrap();
     assert_eq!(writer.commit_batch_if_revision(5, [draft(5), draft(6)]).unwrap_err().code, Errc::Closed);
+    assert_eq!(writer.commit(draft(5)).unwrap_err().code, Errc::Closed);
+    assert_eq!(writer.commit(Draft::remove(NodeId(99))).unwrap_err().code, Errc::NotFound);
     assert_eq!(writer.with_dom_and_projection_revision(|dom, seq| (dom.seq(), seq)), (5, 5));
     assert_eq!(store.read("s").unwrap(), writer.with_dom(Dom::clone));
     for seq in [4, 5] {
@@ -313,13 +312,23 @@ async fn failed_batches_leave_pending_projections_and_peer_history_untouched() {
 }
 
 #[test]
+fn lineage_applies_the_tail_to_the_snapshot_root() {
+    let (dir, store, _, writer) = journal_writer(3, 1);
+    let root = NodeId(1);
+    writer.commit(Draft::set(root, attr::PARENT_SESSION, "parent")).unwrap();
+    writer.commit(Draft::set(root, attr::FORKED_AT, 2i64)).unwrap();
+    writer.commit(Draft::set(root, attr::FORKED_AT, 7i64)).unwrap();
+    let lineage = store.session_lineage("s").unwrap();
+    assert!(snapshot_path(dir.path(), 3).is_file());
+    assert_eq!((lineage.parent.as_deref(), lineage.forked_at), (Some("parent"), Some(7)));
+}
+
+#[test]
 fn failed_checkpoints_back_off_without_losing_patches() {
-    let (tmp, store, _) = store(4, &[]);
+    let (tmp, store, journal, writer) = journal_writer(4, 0);
     let snapshot = |seq| snapshot_path(tmp.path(), seq);
     fs::create_dir(snapshot(4)).unwrap();
     fs::create_dir(snapshot(68)).unwrap();
-    let journal = Arc::new(store.open("s").unwrap());
-    let writer = journal_writer(Arc::clone(&journal));
     let (_, mut feed) = writer.subscribe(Policy::every_patch(160));
     for i in 0..130 {
         assert_eq!(writer.commit_at(draft(i), i as i64).unwrap().seq, i + 1);
@@ -344,32 +353,29 @@ fn writing_a_checkpoint_explicitly_bypasses_the_automatic_backoff() {
     let snapshot = |seq| snapshot_path(tmp.path(), seq);
     fs::create_dir(snapshot(4)).unwrap();
     let journal = store.open("s").unwrap();
-    let patches = history(9);
     let mut dom = Dom::new();
-    for patch in &patches[..3] {
-        dom.apply(patch).unwrap();
-        journal.append_applied(patch, &dom).unwrap();
-    }
-    dom.apply(&patches[3]).unwrap();
-    assert!(journal.append_applied(&patches[3], &dom).unwrap_err().message.contains("snap-"));
-    assert_eq!(journal.load().unwrap(), dom, "the returned error did not roll back the append");
-    dom.apply(&patches[4]).unwrap();
-    journal.append_applied(&patches[4], &dom).unwrap();
-    assert!(!snapshot(5).exists());
-    journal.write_snapshot(&dom).unwrap();
-    assert!(snapshot(5).is_file());
-    for patch in &patches[5..] {
-        dom.apply(patch).unwrap();
-        journal.append_applied(patch, &dom).unwrap();
+    for patch in history(9) {
+        dom.apply(&patch).unwrap();
+        let result = journal.append_applied(&patch, &dom);
+        if patch.seq == 4 {
+            assert!(result.unwrap_err().message.contains("snap-"));
+            assert_eq!(journal.load().unwrap(), dom, "the returned error did not roll back the append");
+            continue;
+        }
+        result.unwrap();
+        if patch.seq == 5 {
+            assert!(!snapshot(5).exists());
+            journal.write_snapshot(&dom).unwrap();
+            assert!(snapshot(5).is_file());
+        }
     }
     assert!(snapshot(9).is_file(), "success restores the ordinary checkpoint schedule");
 }
 
 #[test]
 fn failed_checkpoint_pruning_does_not_delay_later_checkpoints() {
-    let (tmp, store, _) = store(4, &[]);
+    let (tmp, _, _, writer) = journal_writer(4, 0);
     let snapshot = |seq| snapshot_path(tmp.path(), seq);
-    let writer = journal_writer(Arc::new(store.open("s").unwrap()));
     for i in 0..8 { writer.commit_at(draft(i), 0).unwrap(); }
     fs::remove_file(snapshot(4)).unwrap();
     fs::create_dir(snapshot(4)).unwrap();
@@ -384,8 +390,7 @@ fn measure_checkpoint_fault_cost() {
     use std::time::Instant;
 
     for blocked in [false, true] {
-        let (tmp, store, _) = store(4, &[]);
-        let writer = journal_writer(Arc::new(store.open("s").unwrap()));
+        let (tmp, _, _, writer) = journal_writer(4, 0);
         writer.commit_at(draft(0), 0).unwrap();
         writer.commit_at(draft(1), 0).unwrap();
         writer.commit_at(Draft::insert(NodeId(2), ElementKind::Message,
@@ -411,6 +416,7 @@ fn committed_batch_keeps_sequences_available_for_replay_and_fork() {
     assert_eq!(journal.append_batch(&patches[5..]).unwrap_err().code, Errc::Conflict);
     assert_eq!(fs::read(&path).unwrap(), legacy);
     journal.append_batch(&patches[4..]).unwrap();
+    assert_eq!(journal.fork(12, "before-snapshot").unwrap().load_at(12).unwrap(), replay(&patches, 12));
     journal.write_snapshot(&replay(&patches, 12)).unwrap();
     journal.close().unwrap();
     let journal = store.open("s").unwrap();
@@ -419,13 +425,13 @@ fn committed_batch_keeps_sequences_available_for_replay_and_fork() {
     for seq in 4..=12 {
         assert_eq!(journal.load_at(seq).unwrap(), replay(&patches, seq));
         assert_eq!(journal.patches(seq).unwrap().map(Result::unwrap).collect::<Vec<_>>(), patches[(seq - 1) as usize..]);
-    }
-    for seq in [4, 5, 8, 12] {
         let id = format!("fork-{seq}");
         let fork = journal.fork(seq, &id).unwrap();
         assert_eq!(fork.load_at(seq).unwrap(), replay(&patches, seq));
         assert_eq!(fork.load().unwrap().root().unwrap().str_attr(attr::ID), Some(id.as_str()));
     }
+    let (fork, initialized, ()) = journal.fork_initialized_owned(7, "initialized", |_| Ok((vec![draft(7)], ()))).unwrap();
+    assert_eq!(initialized, fork.load().unwrap());
     journal.close().unwrap();
     flip(&path, bytes.len() as u64 - 1);
     let repaired = store.open("s").unwrap();

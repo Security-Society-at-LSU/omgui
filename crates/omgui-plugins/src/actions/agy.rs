@@ -1,9 +1,9 @@
-use super::{Action, ActionKind, Capability, Installed, LIST_TIMEOUT, Outcome, Plugin, Preview, TIMEOUT, TRUSTED, execute_native, outcome_of};
+use super::{Action, ActionKind, Capability, Installed, Executed, Plugin, Preview, TIMEOUT, TRUSTED, execute_native, not_run};
 use crate::{Component, ComponentKind, Details, Listing, Source};
 use serde::Deserialize;
 use std::{collections::BTreeSet, path::{Path, PathBuf}};
 
-pub(super) const ID: &str = "antigravity";
+pub(crate) const ID: &str = "antigravity";
 const GOOGLE: &str = "antigravity-plugins-official";
 const PARTNERS: &str = "antigravity-plugins-partners";
 const HANDOFF: &str = "Open Antigravity's /plugin manager for setup or sign-in, then Refresh.";
@@ -62,18 +62,17 @@ fn parse(stdout: &str) -> Result<Vec<Plugin>, String> {
 }
 
 async fn list(program: &Path, cwd: &Path) -> Result<Vec<Plugin>, String> {
-    let args = ["plugin".into(), "list".into(), "--json".into()];
-    let result = execute_native(program, &args, cwd, LIST_TIMEOUT, true).await;
-    match (result.error, result.timed_out, result.stdout_truncated, result.code) {
+    let result = super::list_native(program, cwd, true).await;
+    match (result.error, result.timed_out, result.stdout.truncated, result.code) {
         (Some(error), _, _, _) => Err(format!("Could not run agy: {error}")),
         (_, true, _, _) => Err("Antigravity plugin inventory timed out.".into()),
         (_, _, true, _) => Err("Antigravity plugin inventory exceeded 1 MiB.".into()),
-        (_, _, _, Some(0)) => parse(&result.stdout),
+        (_, _, _, Some(0)) => parse(&result.stdout.text),
         (_, _, _, code) => Err(format!("agy plugin list --json failed (exit {}). {HANDOFF}", code.map_or_else(|| "unknown".into(), |n| n.to_string()))),
     }
 }
 
-pub(crate) fn executable(program: &Path) -> Result<PathBuf, String> {
+pub fn executable(program: &Path) -> Result<PathBuf, String> {
     omgui_exec::program::which(program).and_then(|path| omgui_exec::paths::canonicalize(path).ok())
         .ok_or_else(|| "Cannot locate the configured agy executable. Install Antigravity or check its executable setting, then Refresh.".into())
 }
@@ -90,7 +89,7 @@ pub(super) fn capabilities(plugin: &Plugin) -> Vec<Capability> {
     let Installed::Yes { enabled } = plugin.installed else { return Vec::new() };
     if !name_ok(&plugin.id) || plugin.local.is_none() { return vec![Capability::Handoff(ActionKind::Remove, HANDOFF.into())] }
     let mut actions = vec![Capability::Native(ActionKind::Remove)];
-    if let Some(enabled) = enabled { actions.push(Capability::Native(if enabled { ActionKind::Disable } else { ActionKind::Enable })); }
+    if enabled.is_some() { actions.push(Capability::Native(super::toggle(enabled))); }
     actions.push(Capability::Unavailable(ActionKind::Update, "agy has no plugin update command. Check the native Marketplace.".into()));
     actions
 }
@@ -98,19 +97,19 @@ pub(super) fn capabilities(plugin: &Plugin) -> Vec<Capability> {
 pub(super) fn preview(action: Action, program: &Path, cwd: &Path) -> Result<Preview, String> {
     if action.scope.as_deref() != Some("user") { return Err("Antigravity plugins apply to your user profile, not one project.".into()) }
     let id = &action.target;
-    let (verb, effect) = match action.kind {
+    let effect = match action.kind {
         ActionKind::Install => {
             let (_, _, catalog) = catalog_id(id).ok_or_else(|| format!("Enter an exact catalog ID: name@{GOOGLE} or name@{PARTNERS}."))?;
-            ("install", format!("Installs {id} from the {catalog} for your Antigravity profile (every project)."))
+            format!("Installs {id} from the {catalog} for your Antigravity profile (every project).")
         }
-        ActionKind::Remove if name_ok(id) => ("uninstall", format!("Uninstalls {id} from your Antigravity profile (every project).")),
-        ActionKind::Enable if name_ok(id) => ("enable", format!("Enables {id} for your Antigravity profile (every project).")),
-        ActionKind::Disable if name_ok(id) => ("disable", format!("Disables {id} for your Antigravity profile without uninstalling it.")),
+        ActionKind::Remove if name_ok(id) => format!("Uninstalls {id} from your Antigravity profile (every project)."),
+        ActionKind::Enable if name_ok(id) => format!("Enables {id} for your Antigravity profile (every project)."),
+        ActionKind::Disable if name_ok(id) => format!("Disables {id} for your Antigravity profile without uninstalling it."),
         _ => return Err(format!("{} cannot be run for this Antigravity plugin. {HANDOFF}", action.kind.label())),
     };
     let warnings = if matches!(action.kind, ActionKind::Install | ActionKind::Enable) { vec![TRUSTED.into(), HANDOFF.into()] } else { Vec::new() };
-    Ok(Preview { args: vec!["plugin".into(), verb.into(), id.clone()], action, program: executable(program)?,
-        cwd: cwd.to_owned(), effects: vec![effect], warnings, reload: Some(ACP.into()), expected: None,
+    Ok(Preview { args: vec!["plugin".into(), super::verb(ID, action.kind).into(), id.clone()], action, program: executable(program)?,
+        cwd: cwd.to_owned(), effects: vec![effect], warnings, reload: Some(ACP), expected: None,
         opencode_edit: None })
 }
 
@@ -119,16 +118,13 @@ fn same_plugin(a: &Plugin, b: &Plugin) -> bool {
         && a.native_details == b.native_details
 }
 
-pub(super) async fn run(preview: Preview) -> Outcome {
-    let mut outcome = outcome_of(&preview);
+pub(super) async fn verify(preview: &Preview, executed: &mut Executed) -> Result<String, String> {
     let action = preview.action();
     let kind = action.kind;
     let requested = catalog_id(&action.target);
     let name = requested.map_or(action.target.as_str(), |(name, _, _)| name);
-    let before = match list(preview.program(), preview.cwd()).await {
-        Ok(rows) => rows.into_iter().find(|row| row.id.eq_ignore_ascii_case(name)),
-        Err(message) => { outcome.summary = format!("Not run: {message}"); return outcome }
-    };
+    let selected = |rows: Vec<Plugin>| rows.into_iter().find(|row| row.id.eq_ignore_ascii_case(name));
+    let before = selected(list(preview.program(), preview.cwd()).await.map_err(not_run)?);
     let toggle = match kind { ActionKind::Enable => Some(true), ActionKind::Disable => Some(false), _ => None };
     let allowed = if kind == ActionKind::Install { before.is_none() } else {
         before.as_ref().zip(preview.expected.as_deref()).is_some_and(|(actual, selected)| {
@@ -137,20 +133,15 @@ pub(super) async fn run(preview: Preview) -> Outcome {
         })
     };
     if !allowed {
-        outcome.summary = "Not run: the plugin name is already installed or the selected installation changed. Refresh and try again.".into();
-        return outcome;
+        return Err("Not run: the plugin name is already installed or the selected installation changed. Refresh and try again.".into());
     }
     let result = execute_native(preview.program(), preview.args(), preview.cwd(), TIMEOUT, true).await;
-    outcome.code = result.code;
-    if result.error.is_some() || result.timed_out || outcome.code != Some(0) {
-        outcome.summary = format!("agy did not complete the plugin action. {HANDOFF}");
-        return outcome;
+    executed.code = result.code;
+    if result.error.is_some() || result.timed_out || executed.code != Some(0) {
+        return Err(format!("agy did not complete the plugin action. {HANDOFF}"));
     }
-    let after = match list(preview.program(), preview.cwd()).await {
-        Ok(rows) => rows.into_iter().find(|row| row.id.eq_ignore_ascii_case(name)),
-        Err(message) => { outcome.summary = format!("Action not verified: {message}"); return outcome }
-    };
-    outcome.ok = match (kind, after.as_ref()) {
+    let after = selected(list(preview.program(), preview.cwd()).await.map_err(|message| format!("Action not verified: {message}"))?);
+    let verified = match (kind, after.as_ref()) {
         (ActionKind::Install, Some(row)) => requested.is_some_and(|(name, catalog, _)| {
             row.id == name && row.catalog.as_deref().is_none_or(|reported| reported == catalog)
         }),
@@ -159,10 +150,13 @@ pub(super) async fn run(preview: Preview) -> Outcome {
             && row.installed == Installed::Yes { enabled: toggle },
         _ => false,
     };
-    outcome.summary = if !outcome.ok { format!("agy reported success, but its inventory does not show the requested change. {HANDOFF}") }
-        else if kind == ActionKind::Install && after.is_some_and(|row| row.catalog.is_none()) { format!("{name} is installed. agy did not report its catalog or ACP status.") }
-        else { format!("{} verified in the Antigravity profile for {name}.", kind.label()) };
-    outcome
+    if !verified {
+        Err(format!("agy reported success, but its inventory does not show the requested change. {HANDOFF}"))
+    } else if kind == ActionKind::Install && after.is_some_and(|row| row.catalog.is_none()) {
+        Ok(format!("{name} is installed. agy did not report its catalog or ACP status."))
+    } else {
+        Ok(format!("{} verified in the Antigravity profile for {name}.", kind.label()))
+    }
 }
 
 #[cfg(test)]

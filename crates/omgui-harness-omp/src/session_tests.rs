@@ -1,35 +1,55 @@
 use omgui_harness_api::{CacheWarming, InterruptMode, QueueMode};
 use super::*;
+#[cfg(unix)]
+#[path = "../tests/support/mod.rs"]
+mod support;
+#[cfg(unix)]
+use omgui_harness::testing::{FakeProcess, assert_startup_error, reply};
+#[cfg(unix)]
+use support::{fake_adapter, session_script};
+
+#[path = "../tests/support/isolation.rs"]
+mod isolation;
+use isolation::{HELP, assert_isolated};
+
+fn omp(memory: MemoryMode) -> (tempfile::TempDir, OmpAdapterConfig) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = OmpAdapterConfig::new("owner", dir.path());
+    assert_eq!(config.memory, MemoryMode::AppDigests);
+    config.memory = memory;
+    (dir, config)
+}
+
+fn tool(name: &str, read_only: bool, destructive: bool) -> ToolSpec {
+    ToolSpec {
+        name: name.into(), description: String::new(), input_schema: json!({}), read_only, destructive,
+        run: Arc::new(|_, _| Box::pin(async { Ok(omgui_tools_api::ToolOutput::text("")) })),
+    }
+}
+
+fn policy_for(mode: &str, session: &SessionConfig) -> Json {
+    let settings = json!({"tools.approvalMode":{"value":mode},"tools.approval":{"value":{}},"bash.patterns":{"value":[]}});
+    writable_policy(&settings, AccessLevel::Edits, session).unwrap().1
+}
 
 fn overlays(args: &[OsString]) -> Vec<String> {
     args.windows(2).filter(|w| w[0] == "--config").map(|w| std::fs::read_to_string(&w[1]).unwrap()).collect()
 }
 
+fn last_overlay(options: &SpawnOptions) -> Json {
+    serde_json::from_str(overlays(&options.args).last().unwrap()).unwrap()
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_access_probe_is_unknown_and_preserves_verified_support() {
-    let dir = tempfile::tempdir().unwrap();
-    let executable = dir.path().join("omp");
-    let failed = dir.path().join("fail");
-    omgui_exec::exec::write_executable(&executable, r#"#!/bin/sh
-case "$1" in
-    --version) printf '%s\n' '19.4.1' ;;
-    --help)
-        if [ -f "${0%/*}/fail" ]; then
-            printf '%2048s%s' '' 'help probe stderr' >&2
-            exit 1
-        fi
-        printf '%s\n' '  --no-tools    load no MCP, extensions or custom tools'
-        ;;
-    *) exit 88 ;;
-esac
-"#).unwrap();
-    let adapter = OmpAdapter::new(OmpAdapterConfig { executable: executable.clone(), ..OmpAdapterConfig::new("test", dir.path().join("state")) });
+    let help = "  --no-tools    load no MCP, extensions or custom tools\n";
+    let (adapter, fake) = fake_adapter("", help, "test", "19.4.1");
     let ready = adapter.availability().await;
     assert!(ready.is_ready());
     assert_eq!(adapter.delegation_access(), &[AccessLevel::ReadOnly]);
 
-    std::fs::write(failed, "").unwrap();
+    std::fs::write(fake.dir().join("help-stderr"), format!("{:2048}help probe stderr", "")).unwrap();
     let unknown = adapter.availability().await;
     assert_eq!(unknown.status, AvailabilityStatus::Unknown);
     assert_eq!(unknown.detail.as_deref(), Some("probe_failed: --help exit 1"));
@@ -38,8 +58,7 @@ esac
     assert_eq!(adapter.delegation_access(), &[AccessLevel::ReadOnly]);
 
     let config = SessionConfig {
-        cwd: dir.path().to_owned(), session_id: "child".into(), delegated_access: Some(AccessLevel::ReadOnly),
-        ..Default::default()
+        delegated_access: Some(AccessLevel::ReadOnly), ..fake.config("child")
     };
     let error = adapter.start(config, Arc::new(MemorySink::new())).await.err().unwrap();
     assert_eq!(error.message, "probe_failed: --help exit 1");
@@ -48,20 +67,12 @@ esac
 #[cfg(unix)]
 #[tokio::test]
 async fn delegated_launch_reports_target_and_source_config_probe_failures() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("source");
-    let checkout = dir.path().join("checkout");
+    let help = "  --approval-mode <value>    always-ask|always-ask-cached|write|yolo\n  --no-extensions\n";
+    let (adapter, fake) = fake_adapter("", help, "test", "19.0.0");
+    let source = fake.dir().join("source");
+    let checkout = fake.dir().join("checkout");
     std::fs::create_dir(&source).unwrap();
     std::fs::create_dir(&checkout).unwrap();
-    let executable = dir.path().join("omp");
-    omgui_exec::exec::write_executable(&executable, r#"#!/bin/sh
-case "$*" in
-    --help) printf '%s\n' '  --approval-mode <value>    always-ask|always-ask-cached|write|yolo' '  --no-extensions' ;;
-    'config list --json') exec cat policy.json ;;
-    *) exit 88 ;;
-esac
-"#).unwrap();
-    let adapter = OmpAdapter::new(OmpAdapterConfig { executable, ..OmpAdapterConfig::new("test", dir.path().join("state")) });
     let config = SessionConfig {
         cwd: checkout.clone(), session_id: "child".into(), delegated_access: Some(AccessLevel::Edits),
         delegation_source_cwd: Some(source.clone()), ..Default::default()
@@ -71,17 +82,16 @@ esac
     };
 
     assert_eq!(launch_error().await, "probe_failed: config exit 1");
-    std::fs::write(checkout.join("policy.json"), "{}").unwrap();
+    std::fs::write(checkout.join("native-policy.json"), "{}").unwrap();
     assert_eq!(launch_error().await, "probe_failed: config exit 1");
-    std::fs::write(source.join("policy.json"), "invalid JSON").unwrap();
+    std::fs::write(source.join("native-policy.json"), "invalid JSON").unwrap();
     assert_eq!(launch_error().await, "probe_failed: config JSON exit 0");
 }
 
 #[test]
 fn omp_memory_skips_context_and_refused_built_ins_are_dropped() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_dir, config) = omp(MemoryMode::OmpMemory);
     let session = SessionConfig { context: Some("Ctx".into()), disabled_tools: vec!["bash".into()], ..Default::default() };
-    let config = OmpAdapterConfig { memory: MemoryMode::OmpMemory, ..OmpAdapterConfig::new("owner", dir.path()) };
     let mut opts = config.spawn_options(&session, Some("f.jsonl")).unwrap();
     assert!(!opts.args.iter().any(|a| a == "--append-system-prompt"));
     assert!(overlays(&opts.args).is_empty());
@@ -94,8 +104,7 @@ fn omp_memory_skips_context_and_refused_built_ins_are_dropped() {
 
 #[test]
 fn delegated_tool_refusals_do_not_restore_default_tools() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = OmpAdapterConfig::new("owner", dir.path());
+    let (dir, config) = omp(MemoryMode::AppDigests);
     let mut session = SessionConfig {
         cwd: dir.path().join("worktree"), delegated_access: Some(AccessLevel::ReadOnly),
         disabled_tools: DEFAULT_TOOLS.iter().filter(|&&tool| tool != "find").map(|&tool| tool.to_owned()).collect(),
@@ -116,8 +125,7 @@ fn delegated_tool_refusals_do_not_restore_default_tools() {
 
 #[test]
 fn both_task_and_subagent_disable_native_task() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = OmpAdapterConfig::new("owner", dir.path());
+    let (_dir, config) = omp(MemoryMode::AppDigests);
     for disabled in ["task", "subagent"] {
         let session = SessionConfig { disabled_tools: vec![disabled.into()], ..Default::default() };
         let opts = config.spawn_options(&session, None).unwrap();
@@ -125,16 +133,14 @@ fn both_task_and_subagent_disable_native_task() {
         assert!(tools.split(',').any(|tool| tool == "read"), "{tools}");
         assert!(!tools.split(',').any(|tool| matches!(tool, "task" | "subagent")), "{tools}");
 
-        let settings = json!({"tools.approvalMode":{"value":"write"},"tools.approval":{"value":{}},"bash.patterns":{"value":[]}});
-        let (_, policy) = writable_policy(&settings, AccessLevel::Edits, &session).unwrap();
+        let policy = policy_for("write", &session);
         assert_eq!(policy["tools"]["approval"]["task"], "deny");
     }
 }
 
 #[test]
 fn disabled_lsp_excludes_automatic_diagnostics_too() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = OmpAdapterConfig::new("owner", dir.path());
+    let (_dir, config) = omp(MemoryMode::AppDigests);
     let session = SessionConfig { disabled_tools: vec!["lsp".into()], ..Default::default() };
     let options = config.spawn_options(&session, None).unwrap();
     let tools = options.args.iter().find_map(|arg| arg.to_str()?.strip_prefix("--tools=")).unwrap();
@@ -144,9 +150,8 @@ fn disabled_lsp_excludes_automatic_diagnostics_too() {
 
 #[test]
 fn omp_launch_discards_approval_modes_from_other_adapters() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_dir, mut config) = omp(MemoryMode::AppDigests);
     let session = SessionConfig { approval_mode: Some("acceptEdits".into()), ..Default::default() };
-    let mut config = OmpAdapterConfig::new("owner", dir.path());
     config.approval_mode = Some("always-ask".into());
     let args = config.spawn_options(&session, None).unwrap().args;
     assert!(args.windows(2).any(|w| w[0] == "--approval-mode" && w[1] == "always-ask"));
@@ -157,37 +162,21 @@ fn omp_launch_discards_approval_modes_from_other_adapters() {
 #[test]
 fn sandbox_only_launch_keeps_the_workers_harness_off_host_tools() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = OmpAdapterConfig { memory: MemoryMode::OmpMemory, ..OmpAdapterConfig::new("owner", dir.path().join("state")) };
-    config.approval_mode = Some("yolo".into());
-    let session = SessionConfig {
-        approval_mode: Some("yolo".into()), sandbox_only: true, disabled_tools: vec!["bash".into()], ..Default::default()
+    let config = OmpAdapterConfig {
+        memory: MemoryMode::OmpMemory, approval_mode: Some("yolo".into()), ..OmpAdapterConfig::new("owner", dir.path().join("state"))
     };
-    let opts = config.spawn_options(&session, None).unwrap();
-    for flag in SANDBOX_FLAGS {
-        assert!(opts.args.iter().any(|arg| arg == flag), "missing {flag}: {:?}", opts.args);
+    for delegated_access in [None, Some(AccessLevel::Full)] {
+        let session = SessionConfig {
+            approval_mode: Some("yolo".into()), sandbox_only: true, delegated_access,
+            disabled_tools: vec!["bash".into()], ..Default::default()
+        };
+        let args = config.spawn_options(&session, None).unwrap().args;
+        assert_isolated(&args, None, &SANDBOX_FLAGS);
     }
-    assert!(!opts.args.iter().any(|arg| arg.to_string_lossy().starts_with("--tools=")), "a worker gets no built-in tools: {:?}", opts.args);
-    assert!(opts.args.windows(2).any(|pair| pair[0] == "--approval-mode" && pair[1] == "always-ask"), "the caller's yolo must not carry over: {:?}", opts.args);
-    let delegated = SessionConfig { delegated_access: Some(AccessLevel::Full), ..session };
-    let opts = config.spawn_options(&delegated, None).unwrap();
-    assert!(opts.args.iter().any(|arg| arg == "--no-tools"));
-    assert!(opts.args.windows(2).any(|pair| pair[0] == "--approval-mode" && pair[1] == "always-ask"), "{:?}", opts.args);
 }
 
 #[test]
 fn sandbox_launch_needs_every_isolation_flag_and_strict_no_tools() {
-    const HELP: &str = r#"
-  --no-tools    Allow only the built-in tools named in --tools; load no MCP,
-                LSP, extensions, custom tools or memory
-  --no-extensions    Disable extension discovery
-  --no-lsp    Disable language servers
-  --no-skills    Disable skills
-  --no-prewalk    Disable prewalk
-  --no-rules    Disable rules
-  --no-context-files    Disable context files
-  --no-title    Disable session titles
-  --approval-mode=<value>    Override tools.approvalMode for this session (always-ask|always-ask-cached|write|yolo)
-"#;
     assert!(sandbox_support(HELP));
     assert!(!sandbox_support(&HELP.replace("load no MCP,", "run tools,")), "no-tools must promise no MCP");
     assert!(!sandbox_support(&HELP.replace("(always-ask|always-ask-cached|write|yolo)", "(write|yolo)")), "always-ask must be available");
@@ -198,35 +187,25 @@ fn sandbox_launch_needs_every_isolation_flag_and_strict_no_tools() {
 
 #[test]
 fn sandbox_policy_allows_only_registered_host_tools() {
-    let tool = |name: &str| ToolSpec {
-        name: name.into(), description: String::new(), input_schema: json!({}), read_only: false, destructive: false,
-        run: Arc::new(|_, _| Box::pin(async { Ok(omgui_tools_api::ToolOutput::text("")) })),
-    };
-    let tools = vec![tool("sandbox_bash"), tool("sandbox_read")];
+    let tools = vec![tool("sandbox_bash", false, false), tool("sandbox_read", false, false)];
     let policy = sandbox_policy(&tools);
     assert_eq!((policy["extensions"].clone(), policy["mcp"]["enableProjectConfig"].clone()), (json!([]), json!(false)));
     assert_eq!(policy["tools"]["approval"], json!({"sandbox_bash": "allow", "sandbox_read": "allow"}));
-    assert_eq!(unexpected_tool(&[json!({"name": "sandbox_read"}), json!({"name": "bash"})], &tools), Some("bash"));
-    assert_eq!(unexpected_tool(&[json!({"name": "sandbox_bash"}), json!({"name": "sandbox_read"})], &tools), None);
+    assert_eq!(unexpected_tool(&[json!({"name": "sandbox_read"}), json!({"name": "bash"})], &[], &tools, true), Some("bash"));
+    assert_eq!(unexpected_tool(&[json!({"name": "sandbox_bash"}), json!({"name": "sandbox_read"})], &[], &tools, true), None);
+    assert_eq!(unexpected_tool(&[json!({})], &[], &tools, true), None);
+    assert_eq!(unexpected_tool(&[json!({})], &[], &tools, false), Some("an unnamed tool"));
 }
 
 #[test]
 fn omp_allows_read_only_host_tools_and_still_asks_for_the_rest() {
-    let dir = tempfile::tempdir().unwrap();
-    let tool = |name: &str, read_only, destructive| ToolSpec {
-        name: name.into(), description: String::new(), input_schema: json!({}), read_only, destructive,
-        run: std::sync::Arc::new(|_, _| Box::pin(async { Ok(omgui_tools_api::ToolOutput::text("")) })),
-    };
+    let (_dir, config) = omp(MemoryMode::OmpMemory);
     let session = SessionConfig {
         session_id: "s1".into(),
         host_tools: vec![tool("board_post", true, false), tool("delegate", false, false), tool("bash", true, false), tool("delete", true, true)],
         ..Default::default()
     };
-    let config = OmpAdapterConfig { memory: MemoryMode::OmpMemory, ..OmpAdapterConfig::new("owner", dir.path()) };
-    let overlay = |session: &SessionConfig| {
-        overlays(&config.spawn_options(session, None).unwrap().args).pop().unwrap()
-    };
-    let policy: Json = serde_json::from_str(&overlay(&session)).unwrap();
+    let policy = last_overlay(&config.spawn_options(&session, None).unwrap());
     assert_eq!(policy["tools"]["approval"], json!({"board_post": "allow"}));
     let session = SessionConfig { host_tools: vec![tool("delegate", false, false)], ..session };
     assert!(overlays(&config.spawn_options(&session, None).unwrap().args).is_empty());
@@ -234,37 +213,27 @@ fn omp_allows_read_only_host_tools_and_still_asks_for_the_rest() {
 
 #[test]
 fn disabled_host_tools_are_removed_from_discovery_and_denied_in_policy() {
-    let dir = tempfile::tempdir().unwrap();
-    let tool = |name: &str, read_only| ToolSpec {
-        name: name.into(), description: String::new(), input_schema: json!({}), read_only, destructive: false,
-        run: std::sync::Arc::new(|_, _| Box::pin(async { Ok(omgui_tools_api::ToolOutput::text("")) })),
-    };
+    let (_dir, config) = omp(MemoryMode::OmpMemory);
     let session = SessionConfig {
         session_id: "s1".into(),
-        host_tools: vec![tool("board_post", true), tool("delegate", false)],
+        host_tools: vec![tool("board_post", true, false), tool("delegate", false, false)],
         disabled_tools: vec!["mcp__loa__board_post".into(), "loa/delegate".into()],
         ..Default::default()
     };
-    let config = OmpAdapterConfig { memory: MemoryMode::OmpMemory, ..OmpAdapterConfig::new("owner", dir.path()) };
     let opts = config.spawn_options(&session, None).unwrap();
     assert!(opts.host_tools.is_empty());
     assert!(overlays(&opts.args).is_empty());
-    let settings = json!({"tools.approvalMode":{"value":"yolo"},"tools.approval":{"value":{}},"bash.patterns":{"value":[]}});
-    let (_, policy) = writable_policy(&settings, AccessLevel::Edits, &session).unwrap();
+    let policy = policy_for("yolo", &session);
     assert_eq!(policy["tools"]["approval"]["board_post"], "deny");
     assert_eq!(policy["tools"]["approval"]["delegate"], "deny");
 }
 
 #[test]
 fn omp_routes_host_delegate_to_native_tasks_by_default_only_outside_capped_access() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = OmpAdapterConfig { memory: MemoryMode::OmpMemory, ..OmpAdapterConfig::new("owner", dir.path()) };
+    let (_dir, config) = omp(MemoryMode::OmpMemory);
     let mut session = SessionConfig {
         instructions: Some("Keep the operator's instructions.".into()),
-        host_tools: vec![ToolSpec {
-            name: "delegate".into(), description: String::new(), input_schema: json!({}), read_only: false, destructive: false,
-            run: Arc::new(|_, _| Box::pin(async { unreachable!() })),
-        }],
+        host_tools: vec![ToolSpec { run: Arc::new(|_, _| Box::pin(async { unreachable!() })), ..tool("delegate", false, false) }],
         ..Default::default()
     };
     let prompt = |session: &SessionConfig| {
@@ -281,13 +250,16 @@ fn omp_routes_host_delegate_to_native_tasks_by_default_only_outside_capped_acces
     }
 }
 
+fn broker(endpoint: &str, token: &str) -> omgui_harness_api::LspBroker {
+    omgui_harness_api::LspBroker {
+        command: std::env::current_exe().unwrap(), endpoint: endpoint.parse().unwrap(), token: token.into(),
+    }
+}
+
 #[test]
 fn broker_routes_native_rust_only_and_keeps_credentials_private() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = OmpAdapterConfig::new("owner", dir.path());
-    let route = omgui_harness_api::LspBroker {
-        command: std::env::current_exe().unwrap(), endpoint: "127.0.0.1:12345".parse().unwrap(), token: "private-lsp-credential".into(),
-    };
+    let (dir, config) = omp(MemoryMode::AppDigests);
+    let route = broker("127.0.0.1:12345", "private-lsp-credential");
     let mut session = SessionConfig {
         cwd: dir.path().to_owned(), lsp_broker: Some(route.clone()), approval_mode: Some("yolo".into()),
         ..Default::default()
@@ -318,7 +290,7 @@ fn broker_routes_native_rust_only_and_keeps_credentials_private() {
         assert_eq!(std::fs::read_link(bridge).unwrap(), route.command);
     }
     assert_eq!(lsp, json!({"servers":{"rust-analyzer":{"command":bridge,"args":["lsp-bridge"]}}}));
-    let policy: Json = serde_json::from_str(overlays(&opts.args).last().unwrap()).unwrap();
+    let policy = last_overlay(&opts);
     assert_eq!(policy["lsp"]["shared"], false);
     assert_eq!(policy["task"]["workerThreads"], 0);
     assert!(policy.get("tools").is_none());
@@ -352,12 +324,9 @@ fn broker_routes_native_rust_only_and_keeps_credentials_private() {
 
 #[test]
 fn broker_never_leaks_into_restricted_sandbox_or_unrouted_omp() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = OmpAdapterConfig::new("owner", dir.path());
-    let mut session = SessionConfig {
-        cwd: dir.path().to_owned(), lsp_broker: Some(omgui_harness_api::LspBroker {
-            command: std::env::current_exe().unwrap(), endpoint: "127.0.0.1:12345".parse().unwrap(), token: "secret".into(),
-        }),
+    let (dir, config) = omp(MemoryMode::AppDigests);
+    let session = SessionConfig {
+        cwd: dir.path().to_owned(), lsp_broker: Some(broker("127.0.0.1:12345", "secret")),
         env: [("OMGUI_LSP_TOKEN_FILE".into(), "inherited".into())].into(), ..Default::default()
     };
     let check = |session: &SessionConfig| {
@@ -368,37 +337,31 @@ fn broker_never_leaks_into_restricted_sandbox_or_unrouted_omp() {
         if session.lsp_broker.is_some() { assert!(options.args.iter().any(|arg| arg == "--no-lsp")); }
     };
     for access in [AccessLevel::Full, AccessLevel::ReadOnly, AccessLevel::Ask, AccessLevel::Edits] {
-        session.delegated_access = Some(access);
-        check(&session);
+        let mut delegated = SessionConfig { delegated_access: Some(access), ..session.clone() };
+        check(&delegated);
+        if access != AccessLevel::Full {
+            delegated.delegation_source_cwd = Some(session.cwd.clone());
+            check(&delegated);
+        }
     }
-    session.delegation_source_cwd = Some(session.cwd.clone());
-    for access in [AccessLevel::ReadOnly, AccessLevel::Ask, AccessLevel::Edits] {
-        session.delegated_access = Some(access);
-        check(&session);
+    let unrestricted = SessionConfig {
+        delegation_source_cwd: Some(session.cwd.clone()), approval_mode: Some("yolo".into()), ..session
+    };
+    for restricted in [
+        SessionConfig { approval_mode: Some("always-ask".into()), ..unrestricted.clone() },
+        SessionConfig { disabled_tools: vec!["read".into()], ..unrestricted.clone() },
+        SessionConfig { sandbox_only: true, ..unrestricted.clone() },
+        SessionConfig { app_plan: true, ..unrestricted.clone() },
+        SessionConfig { lsp_broker: None, ..unrestricted },
+    ] {
+        check(&restricted);
     }
-    session.delegated_access = None;
-    session.approval_mode = Some("always-ask".into());
-    check(&session);
-    session.approval_mode = Some("yolo".into());
-    session.disabled_tools.push("read".into());
-    check(&session);
-    session.disabled_tools.clear();
-    session.sandbox_only = true;
-    check(&session);
-    session.sandbox_only = false;
-    session.app_plan = true;
-    check(&session);
-    session.app_plan = false;
-    session.lsp_broker = None;
-    check(&session);
 }
 
 #[test]
 fn broker_configuration_fails_closed_before_writing_a_credential() {
     let dir = tempfile::tempdir().unwrap();
-    let mut route = omgui_harness_api::LspBroker {
-        command: std::env::current_exe().unwrap(), endpoint: "127.0.0.1:0".parse().unwrap(), token: "secret".into(),
-    };
+    let mut route = broker("127.0.0.1:0", "secret");
     let reject = |route: &omgui_harness_api::LspBroker| {
         let mut opts = SpawnOptions::new("omp");
         let error = crate::configure_lsp_broker(route, dir.path(), dir.path(), &mut opts).unwrap_err();
@@ -417,8 +380,7 @@ fn broker_configuration_fails_closed_before_writing_a_credential() {
 
 #[test]
 fn omp_serves_session_mcp_servers_from_a_plugin_dir() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = OmpAdapterConfig::new("owner", dir.path());
+    let (dir, config) = omp(MemoryMode::AppDigests);
     let session = SessionConfig {
         session_id: "child".into(), cwd: dir.path().to_owned(),
         mcp_servers: vec![McpServerSpec { name: "loa".into(), transport: McpTransport::Http {
@@ -436,7 +398,7 @@ fn omp_serves_session_mcp_servers_from_a_plugin_dir() {
     assert_eq!(mcp["mcpServers"]["loa"]["url"], "http://127.0.0.1:9/loa");
     assert_eq!(mcp["mcpServers"]["loa"]["headers"]["Authorization"], "Bearer token");
     assert_eq!(mcp["mcpServers"]["loa"]["timeout"], 1_560_000);
-    let presentation: Json = serde_json::from_str(overlays(&options.args).last().unwrap()).unwrap();
+    let presentation = last_overlay(&options);
     assert_eq!(presentation, json!({"tools":{"commands":false},"mcp":{"evalNamespaces":false}}));
     let context_path = &options.args.windows(2).find(|pair| pair[0] == "--append-system-prompt").unwrap()[1];
     let context = std::fs::read_to_string(context_path).unwrap();
@@ -459,20 +421,17 @@ fn omp_serves_session_mcp_servers_from_a_plugin_dir() {
     assert!(!options.args.iter().any(|arg| arg == "--append-system-prompt"));
 }
 
+fn event(raw: Json) -> Event {
+    serde_json::from_value(raw).unwrap()
+}
+
 #[test]
 fn rpc_commands_and_picker_mapping() {
-    let nav = serde_json::to_value(Command::NavigateTree { entry_id: "e1".into() }).unwrap();
-    assert_eq!(nav, json!({"type": "navigate_tree", "entryId": "e1"}));
-    let goal = serde_json::to_value(Command::Goal { op: GoalOp::Create { objective: "ship it".into(), token_budget: Some(5000) } }).unwrap();
-    assert_eq!(goal, json!({"type": "goal", "op": "create", "objective": "ship it", "token_budget": 5000}));
-    let picker = serde_json::to_value(Command::GetModelPicker { query: None, limit: Some(10_000) }).unwrap();
-    assert_eq!(picker, json!({"type": "get_model_picker", "limit": 10000}));
-    let ev: Event = serde_json::from_value(json!({"type": "advisor_cost_changed"})).unwrap();
-    assert_eq!(ev, Event::AdvisorCostChanged);
-    let gev: Event = serde_json::from_value(json!({"type": "goal_updated", "goal": {"id": "g1", "objective": "test", "status": "active", "tokensUsed": 42, "tokenBudget": 100}})).unwrap();
+    assert_eq!(event(json!({"type": "advisor_cost_changed"})), Event::AdvisorCostChanged);
+    let gev = event(json!({"type": "goal_updated", "goal": {"id": "g1", "objective": "test", "status": "active", "tokensUsed": 42, "tokenBudget": 100}}));
     assert!(matches!(gev, Event::GoalUpdated { goal: Some(g) } if g.objective == "test" && g.tokens_used == 42 && g.token_budget == Some(100)));
     let row = RpcModelPickerRow { provider: "anthropic".into(), id: "claude".into(), name: "Claude".into(), thinking: vec!["low".into(), "high".into()] };
-    let m = picker_model(&row);
+    let m = picker_model(row);
     assert_eq!(m.id, "anthropic/claude");
     assert_eq!(m.efforts, vec!["low", "high"]);
     let tree = vec![json!({
@@ -482,44 +441,43 @@ fn rpc_commands_and_picker_mapping() {
             {"entry": {"id": "u2-live", "type": "message", "message": {"role": "user", "content": "active"}}, "children": []}
         ]
     })];
-    assert_eq!(branch_user_messages(&tree, "u2-live"), vec![("u1".into(), "first".into()), ("u2-live".into(), "active".into())]);
+    assert_eq!(branch_user_messages(&tree, "u2-live").collect::<Vec<_>>(), [("u1", Cow::Borrowed("first")), ("u2-live", Cow::Borrowed("active"))]);
+    let parts = json!({"entry":{"type":"message","id":"blocks","message":{"role":"user","content":[
+        {"type":"text","text":"one"},{"type":"image","text":"ignore"},{"type":"text","text":"two"}
+    ]}}});
+    assert_eq!(branch_user_messages(&[parts], "blocks").next(), Some(("blocks", Cow::Borrowed("onetwo"))));
 }
 
 #[test]
 fn rpc_session_effort_preserves_auto_over_the_effective_level() {
-    let state: rpc::SessionState = serde_json::from_value(json!({
-        "sessionId": "s", "configuredThinkingLevel": "auto", "thinkingLevel": "high"
-    })).unwrap();
-    assert_eq!(state.configured_effort(), Some("auto"));
-    let legacy: rpc::SessionState = serde_json::from_value(json!({
-        "sessionId": "s", "thinkingLevel": "medium"
-    })).unwrap();
-    assert_eq!(legacy.configured_effort(), Some("medium"));
+    for (raw, expected) in [
+        (json!({"sessionId":"s", "configuredThinkingLevel":"auto", "thinkingLevel":"high"}), "auto"),
+        (json!({"sessionId":"s", "thinkingLevel":"medium"}), "medium"),
+    ] {
+        let state: rpc::SessionState = serde_json::from_value(raw).unwrap();
+        assert_eq!(state.configured_effort(), Some(expected));
+    }
 }
 
 #[test]
 fn omp_commands_serialize_and_results_deserialize() {
     let cases: &[(Command, Json)] = &[
+        (Command::NavigateTree { entry_id: "e1".into() }, json!({"type":"navigate_tree","entryId":"e1"})),
+        (Command::Goal { op: GoalOp::Create { objective: "ship it".into(), token_budget: Some(5000) } },
+            json!({"type":"goal","op":"create","objective":"ship it","token_budget":5000})),
+        (Command::GetModelPicker { query: None, limit: Some(10_000) }, json!({"type":"get_model_picker","limit":10000})),
         (Command::SetModel { provider: "openai".into(), model_id: "gpt-5".into(), role: None }, json!({"type":"set_model","provider":"openai","modelId":"gpt-5"})),
         (Command::SetModel { provider: "openai".into(), model_id: "gpt-5".into(), role: Some("plan".into()) }, json!({"type":"set_model","provider":"openai","modelId":"gpt-5","role":"plan"})),
         (Command::SetSessionName { name: "Demo".into() }, json!({"type":"set_session_name","name":"Demo"})),
         (Command::ClearContext, json!({"type":"clear_context"})),
         (Command::CancelSubagent { subagent_id: "sa-1".into() }, json!({"type":"cancel_subagent","subagentId":"sa-1"})),
-        (Command::SetFastMode { enabled: true }, json!({"type":"set_fast_mode","enabled":true})),
-        (Command::SetSlowMode { enabled: false }, json!({"type":"set_slow_mode","enabled":false})),
-        (Command::SetAutoCompaction { enabled: true }, json!({"type":"set_auto_compaction","enabled":true})),
-        (Command::SetAutoRetry { enabled: false }, json!({"type":"set_auto_retry","enabled":false})),
-        (Command::SetCacheWarming { mode: CacheWarming::Streaming }, json!({"type":"set_cache_warming","mode":"streaming"})),
-        (Command::SetSteeringMode { mode: QueueMode::OneAtATime }, json!({"type":"set_steering_mode","mode":"one-at-a-time"})),
-        (Command::SetFollowUpMode { mode: QueueMode::All }, json!({"type":"set_follow_up_mode","mode":"all"})),
-        (Command::SetInterruptMode { mode: InterruptMode::Immediate }, json!({"type":"set_interrupt_mode","mode":"immediate"})),
         (Command::Bash { command: "ls".into(), exclude_from_context: None }, json!({"type":"bash","command":"ls"})),
         (Command::Bash { command: "pwd".into(), exclude_from_context: Some(true) }, json!({"type":"bash","command":"pwd","excludeFromContext":true})),
         (Command::AbortBash, json!({"type":"abort_bash"})),
         (Command::PredictWord { text: "Hello wor".into(), cursor: 9 }, json!({"type":"predict_word","text":"Hello wor","cursor":9})),
         (Command::PredictWordFeedback { text: "Hello".into(), cursor: 5, suggestion: " world".into(), accepted: false }, json!({"type":"predict_word_feedback","text":"Hello","cursor":5,"suggestion":" world","accepted":false})),
-        (Command::RemoveQueuedMessage { message: "Use the parser".into(), queue: QueuedQueue::Steering }, json!({"type":"remove_queued_message","message":"Use the parser","queue":"steering"})),
-        (Command::RemoveQueuedMessage { message: "Then test".into(), queue: QueuedQueue::FollowUp }, json!({"type":"remove_queued_message","message":"Then test","queue":"followUp"})),
+        (Command::RemoveQueuedMessage { message: "Use the parser".into(), queue: QueueKind::Steering }, json!({"type":"remove_queued_message","message":"Use the parser","queue":"steering"})),
+        (Command::RemoveQueuedMessage { message: "Then test".into(), queue: QueueKind::FollowUp }, json!({"type":"remove_queued_message","message":"Then test","queue":"followUp"})),
         (Command::PromoteQueuedMessage { message: "Then test".into() }, json!({"type":"promote_queued_message","message":"Then test"})),
         (Command::DictationStart { capture_id: "cap-1".into() }, json!({"type":"dictation_start","captureId":"cap-1"})),
         (Command::DictationStop, json!({"type":"dictation_stop"})),
@@ -532,20 +490,13 @@ fn omp_commands_serialize_and_results_deserialize() {
     for (cmd, expected) in cases {
         assert_eq!(serde_json::to_value(cmd).unwrap(), *expected);
     }
-    let queue: Event = serde_json::from_value(json!({"type": "queue_update", "steering": ["a"], "followUp": ["b", "c"]})).unwrap();
-    assert_eq!(queue, Event::QueueUpdate { steering: vec!["a".into()], follow_up: vec!["b".into(), "c".into()] });
-    let state: Event = serde_json::from_value(json!({"type": "dictation_state", "captureId": "cap-1", "state": "recording"})).unwrap();
-    assert_eq!(state, Event::DictationState { capture_id: "cap-1".into(), state: "recording".into() });
-    let transcript: Event = serde_json::from_value(json!({"type": "dictation_transcript", "captureId": "cap-1", "text": "hello there"})).unwrap();
-    assert_eq!(transcript, Event::DictationTranscript { capture_id: "cap-1".into(), text: "hello there".into() });
-    let end: Event = serde_json::from_value(json!({"type": "dictation_end", "captureId": "cap-1", "text": "hello there"})).unwrap();
-    assert_eq!(end, Event::DictationEnd { capture_id: "cap-1".into(), text: "hello there".into(), error: None });
-    let failed: Event = serde_json::from_value(json!({"type": "dictation_end", "captureId": "cap-1", "text": "", "error": "stt.enabled is false"})).unwrap();
-    assert_eq!(failed, Event::DictationEnd { capture_id: "cap-1".into(), text: String::new(), error: Some("stt.enabled is false".into()) });
-    let btw: Event = serde_json::from_value(json!({"type": "btw_record", "record": {"id": "r1", "question": "why", "answer": "", "status": "running", "leafId": null}})).unwrap();
-    assert_eq!(btw, Event::BtwRecord { record: BtwRecord { id: "r1".into(), question: "why".into(), answer: String::new(), status: "running".into(), ..BtwRecord::default() } });
-    let delta: Event = serde_json::from_value(json!({"type": "btw_delta", "recordId": "r1", "delta": "Two "})).unwrap();
-    assert_eq!(delta, Event::BtwDelta { record_id: "r1".into(), delta: "Two ".into() });
+    assert_eq!(event(json!({"type": "queue_update", "steering": ["a"], "followUp": ["b", "c"]})), Event::QueueUpdate { steering: vec!["a".into()], follow_up: vec!["b".into(), "c".into()] });
+    assert_eq!(event(json!({"type": "dictation_state", "captureId": "cap-1", "state": "recording"})), Event::DictationState { capture_id: "cap-1".into(), state: "recording".into() });
+    assert_eq!(event(json!({"type": "dictation_transcript", "captureId": "cap-1", "text": "hello there"})), Event::DictationTranscript { capture_id: "cap-1".into(), text: "hello there".into() });
+    assert_eq!(event(json!({"type": "dictation_end", "captureId": "cap-1", "text": "hello there"})), Event::DictationEnd { capture_id: "cap-1".into(), text: "hello there".into(), error: None });
+    assert_eq!(event(json!({"type": "dictation_end", "captureId": "cap-1", "text": "", "error": "stt.enabled is false"})), Event::DictationEnd { capture_id: "cap-1".into(), text: String::new(), error: Some("stt.enabled is false".into()) });
+    assert_eq!(event(json!({"type": "btw_record", "record": {"id": "r1", "question": "why", "answer": "", "status": "running", "leafId": null}})), Event::BtwRecord { record: BtwRecord { id: "r1".into(), question: "why".into(), answer: String::new(), status: "running".into(), ..BtwRecord::default() } });
+    assert_eq!(event(json!({"type": "btw_delta", "recordId": "r1", "delta": "Two "})), Event::BtwDelta { record_id: "r1".into(), delta: "Two ".into() });
     let bash: BashResult = serde_json::from_value(json!({"output": "ok\n", "exitCode": 0, "cancelled": false})).unwrap();
     assert_eq!((bash.output.as_str(), bash.exit_code, bash.cancelled), ("ok\n", Some(0), false));
     let restored: RestoredQueue = serde_json::from_value(json!({"steering": [{"text": "a", "images": []}], "followUp": [{"text": "b"}]})).unwrap();
@@ -554,18 +505,22 @@ fn omp_commands_serialize_and_results_deserialize() {
 
 #[test]
 fn option_commands_serialize() {
-    let options = [
-        SessionOption::Fast(true), SessionOption::Fast(false),
-        SessionOption::Slow(true), SessionOption::Slow(false),
-        SessionOption::AutoCompaction(true), SessionOption::AutoCompaction(false),
-        SessionOption::AutoRetry(true), SessionOption::AutoRetry(false),
-        SessionOption::CacheWarming(CacheWarming::Off), SessionOption::CacheWarming(CacheWarming::Streaming), SessionOption::CacheWarming(CacheWarming::Idle),
-        SessionOption::Steering(QueueMode::All), SessionOption::Steering(QueueMode::OneAtATime),
-        SessionOption::FollowUp(QueueMode::All), SessionOption::FollowUp(QueueMode::OneAtATime),
-        SessionOption::Interrupt(InterruptMode::Immediate), SessionOption::Interrupt(InterruptMode::Wait),
-    ];
-    for opt in options {
-        assert!(serde_json::to_value(option_command(opt)).unwrap()["type"].is_string());
+    let wire = |option| serde_json::to_value(option_command(option)).unwrap();
+    for enabled in [true, false] {
+        assert_eq!(wire(SessionOption::Fast(enabled)), json!({"type":"set_fast_mode","enabled":enabled}));
+        assert_eq!(wire(SessionOption::Slow(enabled)), json!({"type":"set_slow_mode","enabled":enabled}));
+        assert_eq!(wire(SessionOption::AutoCompaction(enabled)), json!({"type":"set_auto_compaction","enabled":enabled}));
+        assert_eq!(wire(SessionOption::AutoRetry(enabled)), json!({"type":"set_auto_retry","enabled":enabled}));
+    }
+    for (mode, label) in [(CacheWarming::Off, "off"), (CacheWarming::Streaming, "streaming"), (CacheWarming::Idle, "idle")] {
+        assert_eq!(wire(SessionOption::CacheWarming(mode)), json!({"type":"set_cache_warming","mode":label}));
+    }
+    for (mode, label) in [(QueueMode::All, "all"), (QueueMode::OneAtATime, "one-at-a-time")] {
+        assert_eq!(wire(SessionOption::Steering(mode)), json!({"type":"set_steering_mode","mode":label}));
+        assert_eq!(wire(SessionOption::FollowUp(mode)), json!({"type":"set_follow_up_mode","mode":label}));
+    }
+    for (mode, label) in [(InterruptMode::Immediate, "immediate"), (InterruptMode::Wait, "wait")] {
+        assert_eq!(wire(SessionOption::Interrupt(mode)), json!({"type":"set_interrupt_mode","mode":label}));
     }
 }
 
@@ -583,12 +538,10 @@ fn native_worker_config() -> NativeWorkerConfig {
 #[cfg(unix)]
 #[tokio::test]
 async fn native_worker_private_lane_scopes_tools_and_revokes_cancelled_attempts() {
-    use omgui_harness::testing::FakeProcess;
     use omgui_tools_api::ToolOutput;
     use omgui_harness_api::NativeWorkerState;
 
-    let dir = tempfile::tempdir().unwrap();
-    let omp = FakeProcess::install(dir.path(), r#"> {"type":"ready"}
+    let (dir, omp) = FakeProcess::temporary(r#"> {"type":"ready"}
 jam > {"type":"ready","protocolVersion":1,"supportsJamWorkers":true,"jamWorkerAccess":["read-only","full"]}
 jam < start_jam_worker start
 jam > {"type":"host_tool_call","id":"early","jamAttemptId":"attempt-1","toolName":"identity","arguments":{"attemptId":"other-worker","sessionId":"lead"}}
@@ -680,7 +633,6 @@ jam > {"type":"response","id":"{{missing}}","command":"get_jam_worker","success"
 #[cfg(unix)]
 #[tokio::test]
 async fn native_worker_requires_a_valid_private_handshake_without_disabling_stdio() {
-    use omgui_harness::testing::FakeProcess;
 
     let dir = tempfile::tempdir().unwrap();
     let ready = |version, supported, access: &str| json!({
@@ -697,10 +649,7 @@ async fn native_worker_requires_a_valid_private_handshake_without_disabling_stdi
         if let Some(private_ready) = private_ready {
             script.push_str(&format!("jam > {private_ready}\n"));
         }
-        script.push_str(concat!(
-            "< get_state status\n",
-            "> {\"type\":\"response\",\"id\":\"{{status}}\",\"command\":\"get_state\",\"success\":true,\"data\":{\"mode\":\"stdio\"}}\n",
-        ));
+        script.push_str(&reply("get_state", r#"{"mode":"stdio"}"#));
         let omp = FakeProcess::install(dir.path(), &script).unwrap();
         let mut opts = SpawnOptions::new(omp.executable());
         opts.env.push(("OMGUI_JAM_FD".into(), "3".into()));
@@ -718,87 +667,41 @@ async fn native_worker_requires_a_valid_private_handshake_without_disabling_stdi
 #[cfg(unix)]
 #[tokio::test]
 async fn app_plan_rejects_unsafe_or_unverified_roster() {
-    use omgui_harness::testing::FakeProcess;
-
-    const HELP: &str = r#"
-  --no-tools    Allow only the built-in tools named in --tools; load no MCP,
-                LSP, extensions, custom tools or memory
-  --no-extensions    Disable extension discovery
-  --no-lsp    Disable language servers
-  --no-skills    Disable skills
-  --no-prewalk    Disable prewalk
-  --no-rules    Disable rules
-  --no-context-files    Disable context files
-  --no-title    Disable session titles
-  --approval-mode=<value>    Override tools.approvalMode for this session (always-ask|always-ask-cached|write|yolo)
-"#;
-    let script = |state: &str| {
-        let mut script = omgui_harness::testing::handshake_v2();
-        for command in ["set_event_filter", "set_subagent_subscription", "set_ask_dialog"] {
-            script.push_str(&format!("< {command} {command}\n> {{\"type\":\"response\",\"id\":\"{{{{{command}}}}}\",\"command\":\"{command}\",\"success\":true,\"data\":{{}}}}\n"));
-        }
-        script.push_str(&format!("< get_state get_state\n> {{\"type\":\"response\",\"id\":\"{{{{get_state}}}}\",\"command\":\"get_state\",\"success\":true,\"data\":{state}}}\n"));
-        script.push_str("< live_stop live_stop\n> {\"type\":\"response\",\"id\":\"{{live_stop}}\",\"command\":\"live_stop\",\"success\":false,\"error\":\"Unknown command: live_stop\"}\n");
-        script
-    };
-    let launch = |dir: &std::path::Path, help: &str, state: &str| {
-        let fake = FakeProcess::install(dir, &script(state)).unwrap();
-        std::fs::write(dir.join("help"), help).unwrap();
-        std::fs::write(dir.join("version"), "19.5.0\n").unwrap();
-        let adapter = OmpAdapter::new(OmpAdapterConfig {
-            executable: fake.executable().to_owned(), ..OmpAdapterConfig::new("owner", dir.join("state"))
-        });
-        (adapter, fake)
-    };
-    let plan = |dir: &std::path::Path| SessionConfig {
-        session_id: "plan".into(), cwd: dir.to_owned(), app_plan: true,
-        approval_mode: Some("always-ask".into()), ..Default::default()
-    };
-
-    let dir = tempfile::tempdir().unwrap();
-    let (adapter, _) = launch(dir.path(), "  --no-tools    Run the named tools.", r#"{"sessionId":"native-1","isStreaming":false}"#);
-    let error = adapter.start(plan(dir.path()), Arc::new(MemorySink::new())).await.err().unwrap();
-    assert_eq!(error.code, Errc::Unsupported);
-    assert!(error.message.contains("verified read-only plan session"), "{}", error.message);
-
-    for (state, code, needle) in [
-        (r#"{"sessionId":"native-1","isStreaming":false}"#, Errc::Unsupported, "read-only roster"),
-        (r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"bash"}]}"#, Errc::PermissionDenied, "bash"),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let (adapter, fake) = launch(dir.path(), HELP, state);
-        let error = adapter.start(plan(dir.path()), Arc::new(MemorySink::new())).await.err().unwrap();
-        assert_eq!(error.code, code, "{}", error.message);
-        assert!(error.message.contains(needle), "{}", error.message);
-        assert!(!fake.args().is_empty(), "the roster is checked on the running process");
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let state = r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"description":"missing name"}]}"#;
-    let (adapter, _) = launch(dir.path(), HELP, state);
-    let error = adapter.start(plan(dir.path()), Arc::new(MemorySink::new())).await.err().unwrap();
-    assert_eq!(error.code, Errc::PermissionDenied, "{}", error.message);
-    assert!(error.message.contains("unnamed tool"), "{}", error.message);
-
-    let dir = tempfile::tempdir().unwrap();
-    let state = json!({"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"glob"}]}).to_string();
-    let (adapter, fake) = launch(dir.path(), HELP, &state);
-    let mut config = plan(dir.path());
-    config.disabled_tools = vec!["grep".into()];
-    let session = adapter.start(config, Arc::new(MemorySink::new())).await.unwrap();
-    let args = fake.args();
-    for flag in SANDBOX_FLAGS { assert!(args.iter().any(|arg| arg == flag), "missing {flag}: {args:?}"); }
-    assert!(args.iter().any(|arg| arg == "--tools=read,glob"), "{args:?}");
-    assert!(args.windows(2).any(|pair| pair[0] == "--approval-mode" && pair[1] == "always-ask"), "{args:?}");
-    assert!(!args.iter().any(|arg| arg == "--plugin-dir"), "a plan launch never loads MCP plugins: {args:?}");
-    session.shutdown().await.unwrap();
-
-    let dir = tempfile::tempdir().unwrap();
+    let weak = "  --no-tools    Run the named tools.";
     let zero_help = HELP.replace("Allow only the built-in tools named in --tools; load no MCP,", "load no MCP,");
-    let (adapter, fake) = launch(dir.path(), &zero_help, r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[]}"#);
-    let session = adapter.start(plan(dir.path()), Arc::new(MemorySink::new())).await.unwrap();
-    let args = fake.args();
-    assert!(args.iter().any(|arg| arg == "--no-tools"), "{args:?}");
-    assert!(!args.iter().any(|arg| arg.starts_with("--tools=")), "zero tools are the fallback: {args:?}");
-    session.shutdown().await.unwrap();
+    for (help, roster, disabled, expected) in [
+        (weak, None, None, Err((Errc::Unsupported, "verified read-only plan session"))),
+        (HELP, None, None, Err((Errc::Unsupported, "read-only roster"))),
+        (HELP, Some(json!([{"name":"read"},{"name":"bash"}])), None, Err((Errc::PermissionDenied, "bash"))),
+        (HELP, Some(json!([{"name":"read"},{"description":"missing name"}])), None, Err((Errc::PermissionDenied, "unnamed tool"))),
+        (HELP, Some(json!([{"name":"read"},{"name":"glob"}])), Some("grep"), Ok(Some("--tools=read,glob"))),
+        (zero_help.as_str(), Some(json!([])), None, Ok(None)),
+    ] {
+        let mut state = json!({"sessionId":"native-1","isStreaming":false});
+        if let Some(tools) = roster {
+            state["dumpTools"] = tools;
+        }
+        let (adapter, fake) = fake_adapter(&session_script(&state.to_string()), help, "owner", "19.5.0");
+        let config = SessionConfig {
+            app_plan: true,
+            disabled_tools: disabled.into_iter().map(str::to_owned).collect(),
+            approval_mode: Some("always-ask".into()), ..fake.config("plan")
+        };
+        let result = adapter.start(config, Arc::new(MemorySink::new())).await;
+        match expected {
+            Err((code, needle)) => {
+                assert_startup_error(&result.err().unwrap(), code, needle);
+                if help == HELP {
+                    assert!(!fake.args().is_empty(), "the roster is checked on the running process");
+                }
+            }
+            Ok(pinned) => {
+                let session = result.unwrap();
+                let args = fake.args();
+                assert_isolated(&args, pinned, &SANDBOX_FLAGS);
+                assert!(!args.iter().any(|arg| arg == "--plugin-dir"), "a plan launch never loads MCP plugins: {args:?}");
+                session.shutdown().await.unwrap();
+            }
+        }
+    }
 }

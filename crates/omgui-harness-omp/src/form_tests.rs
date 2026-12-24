@@ -25,6 +25,7 @@ fn html_form_edge_cases() {
     let cases: &[(&str, &[&str], &[&str])] = &[
         (r#"<form><input type="radio" name="lang" value="ja" id="a"><label for="a">日本</label><input type="radio" name="lang" value="en" id="b"><label for="b">English</label></form>"#, &["lang", "lang__other"], &["ja", "en"]),
         (r#"<form><select name="s"><option>A<option>B</select></form>"#, &["s"], &["A", "B"]),
+        (r#"<select name="s"><option>A<option value="B"/></select><input type="text" name="plain"/>"#, &["s", "plain"], &["A", "B"]),
         (r#"<form><select name="x"><option>1</select><select name="x"><option>2</select><select name="y"><option>3</select></form>"#, &["x", "y"], &["1", "2"]),
     ];
     for (html, keys, first_opts) in cases {

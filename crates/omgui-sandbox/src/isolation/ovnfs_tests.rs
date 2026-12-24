@@ -13,10 +13,8 @@ fn real_ovnfs_checkout_isolated_patch_and_unmount() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
     git_output(root, &["init", "-q"]);
-    let source = root.join("src");
-    fs::create_dir(&source).unwrap();
-    let original = source.join("main.txt");
-    fs::write(&original, "original\n").unwrap();
+    let source = omgui_fs::testing::fixture_dir(root.join("src"));
+    let original = omgui_fs::testing::fixture_file(source.join("main.txt"), "original\n");
     fs::write(root.join(".gitignore"), ".env\n").unwrap();
     git_output(root, &["add", "."]);
     git_output(root, &["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "baseline"]);

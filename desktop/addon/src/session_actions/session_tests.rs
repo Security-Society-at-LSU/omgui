@@ -1,8 +1,9 @@
 use super::*;
-use omgui_node_sessions::{SessionHandle, transcript};
+use omgui_node_sessions::transcript;
+use crate::runtime::AppHandle;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 use crate::maintenance::updates;
-use crate::runtime::test_host::{install_local, response, with_workspace};
+use crate::runtime::test_host::{expect_invalid, expect_message, local_app, response, with_workspace};
 use crate::session_actions::session_activity::*;
 use crate::session_actions::session_controls::{session_controls, session_controls_set};
 use omgui_harness_api::{Capabilities, ModelSwitch};
@@ -13,8 +14,14 @@ use serde_json::json;
 use std::sync::Arc;
 mod parity_programs_tests;
 
-async fn desktop(dir: &str) -> SessionHandle {
-    let app = install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+#[cfg(unix)]
+pub(super) async fn until<T>(condition: impl FnMut() -> Option<T>) -> T {
+    let poll = crate::runtime::test_host::poll(10, condition);
+    tokio::time::timeout(Duration::from_secs(6), poll).await.unwrap()
+}
+
+async fn desktop(dir: &str) -> AppHandle {
+    let app = local_app(dir).await;
     ConfigStore::in_dir(app.data_dir()).edit(|config| {
         for entry in omgui_app::HARNESSES.entries.iter().filter(|entry| !entry.traits.server_url) {
             config.harness.executables.insert(entry.id.into(), Path::new(dir).join(entry.id));
@@ -31,18 +38,21 @@ async fn launch(dir: &str) -> String {
     start_session(dir.into(), "codex".into(), dir.into(), None, None).await.unwrap()
 }
 
+async fn with_session(run: impl AsyncFnOnce(&str, AppHandle, String)) {
+    with_workspace(async |dir| {
+        let app = desktop(dir).await;
+        run(dir, app, launch(dir).await).await;
+    }).await;
+}
+
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 #[tokio::test]
 async fn updates_restore_refuses_live_bindings_without_ending_the_session() {
-    with_workspace(async |dir| {
-        let app = desktop(dir).await;
-        let id = launch(dir).await;
-        let error = updates::updates_restore_app(dir.into(), "0.0.1".into()).await.unwrap_err();
-        assert!(error.reason.contains("Close active sessions"), "{error}");
+    with_session(async |dir, app, id| {
+        expect_message(updates::updates_restore_app(dir.into(), "0.0.1".into()).await, "Close active sessions");
         assert!(!app.bindings().is_empty());
         app.close(&id, false).await.unwrap();
-        let error = updates::updates_restore_app(dir.into(), "0.0.1".into()).await.unwrap_err();
-        assert!(error.reason.contains("Restore previous desktop version"), "{error}");
+        expect_message(updates::updates_restore_app(dir.into(), "0.0.1".into()).await, "Restore previous desktop version");
     }).await;
 }
 
@@ -51,14 +61,19 @@ async fn selected_harness_and_model_survive_reopening_the_session() {
     with_workspace(async |dir| {
         let app = desktop(dir).await;
         let adapter = ScriptedAdapter::new("codex")
-            .capabilities(Capabilities::builder().model_switch(ModelSwitch::PerTurn).build())
+            .capabilities(Capabilities { model_switch: ModelSwitch::PerTurn, ..Default::default() })
             .models(&[("local/model", &[])]);
         app.register_adapter(Arc::new(adapter.clone()), &[]);
         harnesses_set_default(dir.into(), "codex".into()).await.unwrap();
-        let invalid = harnesses_set_executable(dir.into(), "codex".into(), Some(dir.into())).await.unwrap_err();
-        assert_eq!(invalid.status, Status::InvalidArg);
+        expect_invalid(harnesses_set_executable(dir.into(), "codex".into(), Some(dir.into())).await);
         assert_eq!(response(harnesses_overview(dir.into()).await)["defaultId"], "codex");
-        assert_eq!(response(harnesses(dir.into(), None).await)[0]["id"], "codex");
+        let picker = response(harnesses(dir.into(), None).await);
+        assert_eq!(picker[0]["id"], "codex");
+        assert!(picker.as_array().unwrap().iter().any(|row| row["id"] == "omp2" && row["deferred"] == true));
+        let target = response(harnesses(dir.into(), Some("omp2".into())).await);
+        assert_eq!(target.as_array().unwrap().len(), 1);
+        assert_eq!(target[0]["id"], "omp2");
+        assert!(target[0].get("deferred").is_none());
 
         let id = launch(dir).await;
         app.close(&id, false).await.unwrap();
@@ -88,68 +103,78 @@ async fn withdrawing_a_queued_attachment_does_not_answer_or_replay_the_pending_q
         let first = send_prompt(dir.into(), id.clone(), "choose".into(), vec![], vec![], None).await.unwrap();
         let SendResult::Settled(outcome) = first else { panic!("first message queued") };
         assert_eq!(outcome.state, "accepted", "{:?}", outcome.message);
-        let file = sent_files::RawPromptFile { name: "draft.txt".into(), bytes: b"private draft".to_vec() };
-        let queued = send_prompt(dir.into(), id.clone(), "later".into(), vec![], vec![file], None).await.unwrap();
-        let SendResult::Queued { sequence, task } = queued else { panic!("sent during a pending decision") };
-        let row_id = queued_row_id(sequence);
         let pending = chat().await;
-        let row = pending["messages"].as_array().unwrap().last().unwrap();
-        assert_eq!(row["id"], row_id);
-        assert_eq!(row["files"][0]["name"], "draft.txt");
-        assert!(!row.to_string().contains("private draft"));
-        withdraw_queued_message(dir.into(), id.clone(), row_id.clone()).await.unwrap();
-        assert_eq!(task.await.unwrap().state, "withdrawn");
-        assert!(!chat().await["messages"].as_array().unwrap().iter().any(|row| row["id"] == row_id));
-        assert!(!std::fs::read_dir(app.data_dir().join("sessions").join(&id)).unwrap()
-            .any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("files-")));
-
+        for images in [vec![], vec![photo()]] {
+            let with_image = !images.is_empty();
+            let file = sent_files::RawPromptFile { name: "draft.txt".into(), bytes: b"private draft".to_vec() };
+            let queued = send_prompt(dir.into(), id.clone(), "later".into(), images, vec![file], None).await.unwrap();
+            let SendResult::Queued { sequence, task } = queued else { panic!("sent during a pending decision") };
+            let row_id = queued_row_id(sequence);
+            let pending = chat().await;
+            let row = pending["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(row["id"], row_id);
+            assert_eq!(row["files"][0]["name"], "draft.txt");
+            let session_dir = sent_images::session_dir(app.data_dir(), &id);
+            let has_batch = |prefix: &str| std::fs::read_dir(&session_dir).unwrap()
+                .any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with(prefix));
+            assert!(has_batch("files-"));
+            assert_eq!(has_batch("sent-"), with_image);
+            assert!(!row.to_string().contains("private draft"));
+            withdraw_queued_message(dir.into(), id.clone(), row_id.clone()).await.unwrap();
+            assert_eq!(task.await.unwrap().state, "withdrawn");
+            assert!(!chat().await["messages"].as_array().unwrap().iter().any(|row| row["id"] == row_id));
+            assert!(!has_batch("files-") && !has_batch("sent-"));
+            assert_eq!(pending["decisions"], chat().await["decisions"]);
+        }
         let decision = pending["decisions"][0]["id"].as_str().unwrap();
         let reply = async || answer(dir.into(), id.clone(), decision.into(), vec!["Blue".into()], None).await;
         reply().await.unwrap();
         assert_eq!(chat().await["decisions"], json!([]));
-        assert!(reply().await.unwrap_err().reason.contains("no longer waiting"));
+        expect_message(reply().await, "no longer waiting");
         assert_eq!(adapter.seen().prompts, ["choose"]);
     }).await;
 }
 
+fn photo() -> Vec<u8> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    png.into_inner()
+}
+
 #[tokio::test]
 async fn sent_image_keys_are_scoped_to_the_owning_journal() {
-    with_workspace(async |dir| {
-        let _app = desktop(dir).await;
-        let id = launch(dir).await;
+    with_session(async |dir, _app, id| {
         let other = launch(dir).await;
-        let mut png = std::io::Cursor::new(Vec::new());
-        image::RgbaImage::new(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let sent = send_prompt(dir.into(), id.clone(), "photo".into(), vec![png.get_ref().clone()], vec![], None).await.unwrap();
+        let png = photo();
+        let sent = send_prompt(dir.into(), id.clone(), "photo".into(), vec![png.clone()], vec![], None).await.unwrap();
         let SendResult::Settled(outcome) = sent else { panic!("unexpected queued image") };
         assert_eq!(outcome.state, "accepted", "{:?}", outcome.message);
         let chat = response(transcript(dir.into(), id.clone()).await);
         let key = chat["messages"][0]["images"][0]["key"].as_str().unwrap();
         let bytes = sent_image(dir.into(), id, key.into()).await.unwrap().unwrap();
-        assert_eq!(&bytes[..], png.get_ref());
+        assert_eq!(&bytes[..], &png);
         assert!(sent_image(dir.into(), other, key.into()).await.unwrap().is_none());
     }).await;
 }
 
 #[tokio::test]
 async fn turn_ids_cannot_be_used_as_job_handles_or_malformed_branch_points() {
-    with_workspace(async |dir| {
-        let app = desktop(dir).await;
-        let id = launch(dir).await;
+    with_session(async |dir, app, id| {
         app.send(&id, Prompt { text: "summarize".into(), ..Prompt::default() }).await.unwrap();
         let tree = response(session_tree(dir.into(), id.clone()).await);
         let row = tree["rows"].as_array().unwrap().iter().find(|row| row["kind"] == "turn").unwrap();
         let turn = row["turnNodeId"].as_u64().unwrap();
         let activity = response(session_activity(dir.into(), id.clone()).await);
         assert_eq!(activity["jobs"], json!([]));
-        assert!(session_job_stop(dir.into(), id.clone(), turn.to_string()).await.unwrap_err().reason.contains("Job not found"));
-        assert!(session_agent_transcript(dir.into(), id.clone(), turn.to_string()).await.unwrap_err().reason.contains("Subagent job not found"));
-        assert!(session_agent_transcript_preview(dir.into(), id.clone(), turn.to_string()).await.unwrap_err().reason.contains("Subagent job not found"));
-        assert_eq!(session_agent_transcript_preview(dir.into(), id.clone(), format!("0{turn}")).await.unwrap_err().status, Status::InvalidArg);
-        assert!(session_agent_detach(dir.into(), id.clone(), turn.to_string()).await.unwrap_err().reason.contains("Subagent not found"));
+        expect_message(session_job_stop(dir.into(), id.clone(), turn.to_string()).await, "Job not found");
+        expect_message(session_agent_transcript(dir.into(), id.clone(), turn.to_string()).await, "Subagent job not found");
+        expect_message(session_agent_transcript_preview(dir.into(), id.clone(), turn.to_string()).await,
+            "Subagent job not found");
+        expect_invalid(session_agent_transcript_preview(dir.into(), id.clone(), format!("0{turn}")).await);
+        expect_message(session_agent_detach(dir.into(), id.clone(), turn.to_string()).await, "Subagent not found");
         let bad = format!("0{turn}");
-        assert_eq!(session_tree_fork(dir.into(), id.clone(), bad.clone()).await.unwrap_err().status, Status::InvalidArg);
-        assert_eq!(session_tree_rewind(dir.into(), id.clone(), bad).await.unwrap_err().status, Status::InvalidArg);
+        expect_invalid(session_tree_fork(dir.into(), id.clone(), bad.clone()).await);
+        expect_invalid(session_tree_rewind(dir.into(), id.clone(), bad).await);
         assert_eq!(response(session_tree(dir.into(), id.clone()).await), tree);
 
         let writer = app.library().live(&id).unwrap().writer;
@@ -165,8 +190,8 @@ async fn turn_ids_cannot_be_used_as_job_handles_or_malformed_branch_points() {
 #[tokio::test]
 async fn subagent_transcripts_follow_delegated_sessions_and_recorded_references() {
     with_workspace(async |dir| {
-        let missing = session_agent_transcript_preview(dir.into(), "local".into(), "1".into()).await.unwrap_err();
-        assert!(missing.reason.contains("Session local doesn't exist"), "{}", missing.reason);
+        expect_message(session_agent_transcript_preview(dir.into(), "local".into(), "1".into()).await,
+            "Session local doesn't exist");
         let app = desktop(dir).await;
         let id = launch(dir).await;
         let child = launch(dir).await;
@@ -195,24 +220,19 @@ async fn subagent_transcripts_follow_delegated_sessions_and_recorded_references(
             (unshared, "Delegated subagent session is unavailable"),
             (unknown, "No transcript is available"),
         ] {
-            let error = preview(&node).await.unwrap_err();
-            assert!(error.reason.contains(reason), "{}", error.reason);
+            expect_message(preview(&node).await, reason);
         }
     }).await;
 }
 
 #[tokio::test]
 async fn side_questions_cannot_start_or_cancel_work_in_closed_history() {
-    with_workspace(async |dir| {
-        let app = desktop(dir).await;
-        let id = launch(dir).await;
+    with_session(async |dir, app, id| {
         app.close(&id, false).await.unwrap();
         let before = response(session_btw(dir.into(), id.clone()).await);
         assert_eq!(before["bound"], false);
-        let ask = session_btw_ask(dir.into(), id.clone(), "Still there?".into(), None).await.unwrap_err();
-        assert!(ask.reason.contains("Send a message first"));
-        let cancel = session_btw_cancel(dir.into(), id.clone(), None).await.unwrap_err();
-        assert!(cancel.reason.contains("isn't running"));
+        expect_message(session_btw_ask(dir.into(), id.clone(), "Still there?".into(), None).await, "Send a message first");
+        expect_message(session_btw_cancel(dir.into(), id.clone(), None).await, "isn't running");
         assert_eq!(response(session_btw(dir.into(), id).await), before);
     }).await;
 }
@@ -239,10 +259,8 @@ async fn archived_jam_reads_legacy_boards_without_activating_or_migrating() {
 
 #[tokio::test]
 async fn jam_snapshot_changes_after_a_post_but_not_a_library_read() {
-    with_workspace(async |dir| {
-        desktop(dir).await;
-        let id = launch(dir).await;
-        Lease::acquire(dir.into()).await.unwrap().application().unwrap().extension_action("jam", "jam".into(), "open".into(), json!({"session":id}), false).unwrap();
+    with_session(async |dir, app, id| {
+        app.extension_action("jam", "jam".into(), "open".into(), json!({"session":id}), false).unwrap();
         let snapshot = async |known| response(jam_snapshot(dir.into(), id.clone(), known, None, None, None).await);
         let first = snapshot(None).await;
         let revision = first["revision"].as_str().unwrap();

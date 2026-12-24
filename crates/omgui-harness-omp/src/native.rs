@@ -1,14 +1,15 @@
 use super::HARNESS;
 use super::mapper::{X_API, X_NARRATION, X_THINKING_SIGNATURE, message_model, usage};
-use super::todo::{self, CurrentTodos};
+use super::todo;
 use omgui_codec::native::{NativeCodec, NativeSession};
 use omgui_codec::native;
 use omgui_harness_api::OmpRewindTodo;
 use omgui_core_api::writer::DomWriter;
-use omgui_core_api::{CallStatus, Dom, Draft, ElementKind as K, JobStatus, MessageKind, MessageStatus, Node, PatchSink, Role, SCHEMA_VERSION, SessionMode, TurnStatus, Value, attr};
+use omgui_core_api::{CallStatus, Dom, ElementKind as K, JobStatus, MessageKind, MessageStatus, Node, PatchSink, Role, SCHEMA_VERSION, SessionMode, TurnStatus, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_util_api::error::{Errc, Result};
 use serde_json::{Map, Value as Json, json};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -56,98 +57,85 @@ impl NativeCodec for OmpNative {
     }
 }
 
-struct Line {
+struct Line<'a> {
     line: i64,
-    raw: String,
+    raw: Cow<'a, str>,
     json: Map<String, Json>,
     changed: bool,
+    active: bool,
     ts: i64,
 }
 
-impl Line {
+impl Line<'_> {
     fn str(&self, key: &str) -> Option<&str> {
         self.json.get(key).and_then(Json::as_str)
     }
 }
 
-fn lines(text: &str) -> impl Iterator<Item = Line> + '_ {
-    text.lines().filter(|raw| !raw.trim().is_empty()).filter_map(|raw| match serde_json::from_str::<Json>(raw) {
+fn parse(text: &str) -> Result<(Option<Line<'_>>, Line<'_>, Vec<Line<'_>>)> {
+    let mut lines = text.lines().filter(|raw| !raw.trim().is_empty()).filter_map(|raw| match serde_json::from_str::<Json>(raw) {
         Ok(Json::Object(json)) => Some((raw, json)),
         _ => None,
-    }).enumerate().map(|(index, (raw, json))| Line { line: index as i64, raw: raw.to_owned(), json, changed: false, ts: 0 })
-}
-
-pub(super) fn todo_snapshot(text: &str) -> Option<Vec<OmpRewindTodo>> {
-    let mut lines = lines(text);
-    let mut header = lines.next()?;
-    if header.str("type") == Some("title") {
-        header = lines.next()?;
-    }
-    if header.str("type") != Some("session") || header.str("id").is_none() {
-        return None;
-    }
-    let mut entries: Vec<_> = lines.collect();
-    migrate(&mut header, &mut entries);
-    Some(latest_todos(&entries, &active_path(&entries)))
-}
-
-fn latest_todos(entries: &[Line], path: &[usize]) -> Vec<OmpRewindTodo> {
-    path.iter().rev().find_map(|&index| todo::entry_snapshot(&entries[index].json)).unwrap_or_default()
-}
-
-pub(crate) fn import_str(text: &str, sink: &dyn PatchSink, node: &str) -> Result<()> {
-    let mut lines = lines(text);
-    let no_header = || omgui_util_api::error::err(Errc::Parse, "the file has no session header");
-    let mut first = lines.next().ok_or_else(no_header)?;
-    let mut title_slot = None;
-    if first.str("type") == Some("title") {
-        title_slot = Some(first);
-        first = lines.next().ok_or_else(no_header)?;
-    }
-    let mut header = first;
+    }).enumerate().map(|(index, (raw, json))| Line { line: index as i64, raw: Cow::Borrowed(raw), json, changed: false, active: false, ts: 0 }).peekable();
+    let title = lines.next_if(|line| line.str("type") == Some("title"));
+    let mut header = lines.next().ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "the file has no session header"))?;
     if header.str("type") != Some("session") || header.str("id").is_none() {
         return Err(omgui_util_api::error::err(Errc::Parse, format!("line {} isn't a session header", header.line)));
     }
-    let mut entries: Vec<Line> = lines.collect();
+    let mut entries: Vec<_> = lines.collect();
     migrate(&mut header, &mut entries);
-    for line in std::iter::once(&mut header).chain(entries.iter_mut()).filter(|line| line.changed) {
-        line.raw = serde_json::to_string(&line.json)?;
-    }
-    header.ts = header.str("timestamp").and_then(omgui_time::parse_iso_ms).unwrap_or(0);
-    let mut previous = header.ts;
-    for entry in &mut entries {
-        entry.ts = entry.str("timestamp").and_then(omgui_time::parse_iso_ms).unwrap_or(previous);
-        previous = entry.ts;
+    Ok((title, header, entries))
+}
+
+pub(super) fn todo_snapshot(text: &str) -> Option<Vec<OmpRewindTodo>> {
+    let (_, _, entries) = parse(text).ok()?;
+    Some(latest_todos(&entries, active_leaf_to_root(&entries)))
+}
+
+fn latest_todos(entries: &[Line], mut path: impl Iterator<Item = usize>) -> Vec<OmpRewindTodo> {
+    path.find_map(|index| todo::entry_snapshot(&entries[index].json)).unwrap_or_default()
+}
+
+pub(crate) fn import_str(text: &str, sink: &dyn PatchSink, node: &str) -> Result<()> {
+    let (title_slot, mut header, mut entries) = parse(text)?;
+    let mut previous = 0;
+    for line in std::iter::once(&mut header).chain(&mut entries) {
+        if line.changed {
+            line.raw = Cow::Owned(serde_json::to_string(&line.json)?);
+        }
+        line.ts = line.str("timestamp").and_then(omgui_time::parse_iso_ms).unwrap_or(previous);
+        previous = line.ts;
     }
 
-    let path = active_path(&entries);
+    let path: Vec<_> = active_leaf_to_root(&entries).collect();
     let title = title_slot.as_ref().and_then(|slot| slot.str("title")).or_else(|| header.str("title"));
     let id = header.str("id").unwrap_or_default();
     let mut attrs: Vec<(&str, Value)> = vec![(attr::ID, id.into()), (attr::HARNESS, HARNESS.into()), (attr::NODE, node.into()), (attr::CREATED, header.ts.into())];
     attrs.extend([(attr::SCHEMA, Value::Int(i64::from(SCHEMA_VERSION))), (attr::NATIVE_ID, id.into())]);
     attrs.extend(header.str("cwd").map(|cwd| (attr::CWD, cwd.into())));
     attrs.extend(title.map(|title| (attr::TITLE, title.into())));
-    let changes = path.iter().rev().filter_map(|&index| {
+    let changes = path.iter().filter_map(|&index| {
         let entry = &entries[index];
         model_change(entry.str("type"), entry.str("role"), entry.str("model"))
     });
     attrs.extend(resume_selector(changes).map(|model| (attr::MODEL, model.into())));
-    attrs.extend([(X_ENTRY, header.raw.as_str().into()), (X_LINE, header.line.into())]);
-    let session = sink.commit_at(Draft::insert(omgui_core_api::DOCUMENT, K::Session, attrs, ""), header.ts)?.node;
+    mark(&mut attrs, &header);
+    let writer = DomWriter::new(sink).at(header.ts);
+    let session = writer.insert(omgui_core_api::DOCUMENT, K::Session, attrs, "")?;
 
-    let mut importer = Importer { sink, session, turn: None, turns: Vec::new(), starts: HashMap::new() };
+    let mut importer = Importer { writer, session, turn: None, turns: Vec::new(), starts: HashMap::new() };
     if let Some(slot) = &title_slot {
-        importer.insert(session, K::Ext, ext_attrs("title", slot), slot.raw.as_str(), header.ts)?;
+        writer.insert(session, K::Ext, ext_attrs("title", slot), slot.raw.as_ref())?;
     }
-    for &index in &path {
+    for &index in path.iter().rev() {
+        entries[index].active = true;
         importer.entry(&entries[index])?;
     }
     importer.close_turn()?;
-    let ts = path.last().map_or(header.ts, |&i| entries[i].ts);
-    CurrentTodos::default().replace(&DomWriter::new(sink).at(ts), session, latest_todos(&entries, &path))?;
-    let on_path: HashSet<usize> = path.into_iter().collect();
-    for (_, entry) in entries.iter().enumerate().filter(|(index, _)| !on_path.contains(index)) {
-        importer.insert(session, K::Ext, ext_attrs("branch", entry), entry.raw.as_str(), entry.ts)?;
+    let ts = path.first().map_or(header.ts, |&i| entries[i].ts);
+    todo::replace(&writer.at(ts), session, latest_todos(&entries, path.into_iter()))?;
+    for entry in entries.iter().filter(|entry| !entry.active) {
+        writer.at(entry.ts).insert(session, K::Ext, ext_attrs("branch", entry), entry.raw.as_ref())?;
     }
     Ok(())
 }
@@ -157,23 +145,24 @@ fn migrate(header: &mut Line, entries: &mut [Line]) {
     if version.is_some_and(|v| v >= VERSION as f64) {
         return;
     }
-    if version.is_none_or(|v| v < 2.0) {
-        let ids: Vec<String> = (1..=entries.len()).map(|i| format!("{i:08x}")).collect();
-        let mut parent = Json::Null;
-        for (entry, id) in entries.iter_mut().zip(&ids) {
-            entry.json.insert("id".to_owned(), Json::String(id.clone()));
-            entry.json.insert("parentId".to_owned(), std::mem::replace(&mut parent, Json::String(id.clone())));
+    let needs_ids = version.is_none_or(|v| v < 2.0);
+    let count = entries.len() as u64;
+    let mut parent = Json::Null;
+    for (index, entry) in entries.iter_mut().enumerate() {
+        if needs_ids {
+            let id = Json::String(format!("{:08x}", index + 1));
+            entry.json.insert("id".to_owned(), id.clone());
+            entry.json.insert("parentId".to_owned(), std::mem::replace(&mut parent, id));
             if entry.str("type") == Some("compaction")
                 && let Some(index) = entry.json.remove("firstKeptEntryIndex")
-                && let Some(kept) = index.as_u64().and_then(|i| usize::try_from(i).ok()?.checked_sub(1)).and_then(|i| ids.get(i))
+                && let Some(kept) = index.as_u64().filter(|i| (1..=count).contains(i))
             {
-                entry.json.insert("firstKeptEntryId".to_owned(), Json::String(kept.clone()));
+                entry.json.insert("firstKeptEntryId".to_owned(), Json::String(format!("{kept:08x}")));
             }
             entry.changed = true;
         }
-    }
-    for entry in entries.iter_mut().filter(|entry| entry.str("type") == Some("message")) {
-        if let Some(Json::Object(message)) = entry.json.get_mut("message")
+        if entry.str("type") == Some("message")
+            && let Some(Json::Object(message)) = entry.json.get_mut("message")
             && message.get("role").and_then(Json::as_str) == Some("hookMessage")
         {
             message.insert("role".to_owned(), Json::String("custom".to_owned()));
@@ -184,25 +173,30 @@ fn migrate(header: &mut Line, entries: &mut [Line]) {
     header.changed = true;
 }
 
-fn active_path(entries: &[Line]) -> Vec<usize> {
-    let mut path: Vec<_> = leaf_to_root(entries, |entry| (entry.str("id"), entry.str("parentId"))).collect();
-    path.reverse();
-    path
+fn active_leaf_to_root(entries: &[Line]) -> impl Iterator<Item = usize> {
+    leaf_to_root(entries, |entry| (entry.str("id"), entry.str("parentId")))
 }
 
 fn leaf_to_root<T>(entries: &[T], links: impl Fn(&T) -> (Option<&str>, Option<&str>)) -> impl Iterator<Item = usize> {
-    let by_id: HashMap<_, _> = entries.iter().enumerate().filter_map(|(i, entry)| Some((links(entry).0?, i))).collect();
-    let mut seen = HashSet::new();
-    let mut current = entries.len().checked_sub(1);
-    std::iter::from_fn(move || {
-        let index = current.take()?;
+    let mut by_id: HashMap<_, _> = entries.iter().enumerate().filter_map(|(i, entry)| Some((links(entry).0?, i))).collect();
+    std::iter::successors(entries.len().checked_sub(1), move |&index| {
         let (id, parent) = links(&entries[index]);
-        if id.is_some_and(|id| !seen.insert(id)) {
-            return None;
+        if let Some(id) = id {
+            by_id.remove(id);
         }
-        current = parent.and_then(|parent| by_id.get(parent).copied());
-        Some(index)
+        by_id.get(parent?).copied()
     })
+}
+
+#[test]
+fn migration_preserves_forward_compaction_links_and_walk_stops_at_cycles() {
+    let (_, _, mut entries) = parse(r#"{"type":"session","id":"s"}
+{"type":"compaction","firstKeptEntryIndex":2}
+{"type":"compaction","firstKeptEntryIndex":3}"#).unwrap();
+    assert_eq!(entries[0].str("firstKeptEntryId"), Some("00000002"));
+    assert!(!entries[1].json.contains_key("firstKeptEntryId"));
+    entries[0].json.insert("parentId".into(), Json::from("00000002"));
+    assert_eq!(active_leaf_to_root(&entries).take(3).collect::<Vec<_>>(), [1, 0]);
 }
 
 fn qualified_selector(model: &str) -> bool {
@@ -229,7 +223,7 @@ struct OpenTurn {
 }
 
 struct Importer<'a> {
-    sink: &'a dyn PatchSink,
+    writer: DomWriter<'a>,
     session: NodeId,
     turn: Option<OpenTurn>,
     turns: Vec<NodeId>,
@@ -237,39 +231,37 @@ struct Importer<'a> {
 }
 
 impl Importer<'_> {
-    fn insert(&self, parent: NodeId, kind: K, attrs: Vec<(&str, Value)>, text: impl Into<String>, ts: i64) -> Result<NodeId> {
-        Ok(self.sink.commit_at(Draft::insert(parent, kind, attrs, text), ts)?.node)
-    }
-
-    fn set(&self, node: NodeId, name: &str, value: impl Into<Value>, ts: i64) -> Result<()> {
-        self.sink.commit_at(Draft::set(node, name, value), ts).map(drop)
-    }
-
     fn entry(&mut self, entry: &Line) -> Result<()> {
-        let (session, ts) = (self.session, entry.ts);
+        let session = self.session;
+        self.writer = self.writer.at(entry.ts);
         let kind = entry.str("type").unwrap_or_default();
-        if kind == "custom" && entry.str("customType") == Some("tool_execution_start") {
-            self.tool_start(entry)?;
-        }
         match kind {
-            "message" => return self.message(entry),
+            "message" => self.message(entry)?,
             "compaction" => {
                 let mut attrs: Vec<(&str, Value)> = vec![(attr::COVERS, Value::List(self.turns.iter().map(|t| Value::from(*t)).collect()))];
                 attrs.extend(entry.json.get("tokensBefore").and_then(Json::as_i64).map(|tokens| (attr::TOKENS_BEFORE, tokens.into())));
-                attrs.push((attr::CREATED, ts.into()));
+                attrs.push((attr::CREATED, entry.ts.into()));
                 mark(&mut attrs, entry);
-                return self.insert(session, K::Compaction, attrs, entry.str("summary").unwrap_or_default(), ts).map(drop);
+                return self.writer.insert(session, K::Compaction, attrs, entry.str("summary").unwrap_or_default()).map(drop);
             }
-            "thinking_level_change" => entry.str("thinkingLevel").map(|level| self.set(session, attr::EFFORT, level, ts)),
-            "mode_change" => Some(self.set(session, attr::MODE, if entry.str("mode") == Some("plan") { SessionMode::Plan } else { SessionMode::Normal }, ts)),
-            "title_change" => entry.str("title").map(|title| self.set(session, attr::TITLE, title, ts)),
-            _ => None,
+            _ => {
+                match kind {
+                    "thinking_level_change" => entry.str("thinkingLevel").map(|level| self.writer.set(session, attr::EFFORT, level)),
+                    "mode_change" => Some(self.writer.set(session, attr::MODE, if entry.str("mode") == Some("plan") { SessionMode::Plan } else { SessionMode::Normal })),
+                    "title_change" => entry.str("title").map(|title| self.writer.set(session, attr::TITLE, title)),
+                    "custom" if entry.str("customType") == Some("tool_execution_start") => Some(self.tool_start(entry)),
+                    _ => None,
+                }.transpose()?;
+                match entry.str("customType").filter(|_| kind == "custom") {
+                    Some(custom) => self.ext(entry, &format!("custom:{custom}"))?,
+                    None => self.ext(entry, kind)?,
+                }
+            }
         }
-        .transpose()?;
-        match entry.str("customType").filter(|_| kind == "custom") {
-            Some(custom) => self.ext(entry, &format!("custom:{custom}")),
-            None => self.ext(entry, kind),
+        if let Some(open) = &mut self.turn {
+            open.last_ts = entry.ts;
         }
+        Ok(())
     }
 
     fn message(&mut self, entry: &Line) -> Result<()> {
@@ -286,23 +278,21 @@ impl Importer<'_> {
 
     fn user(&mut self, entry: &Line, message: &Json) -> Result<()> {
         self.close_turn()?;
-        let ts = entry.ts;
         let id = entry.str("id");
-        let mut attrs: Vec<(&str, Value)> = id.map(|id| (attr::ID, id.into())).into_iter().collect();
-        attrs.extend([(attr::STATUS, TurnStatus::Running.into()), (attr::STARTED, ts.into())]);
-        let turn = self.open(attrs, ts)?;
+        let turn = self.open(id)?;
         let mut attrs: Vec<(&str, Value)> = vec![(attr::ROLE, Role::User.into()), (attr::STATUS, MessageStatus::Done.into())];
         attrs.extend(id.map(|id| (attr::ID, id.into())));
         mark(&mut attrs, entry);
-        self.insert(turn, K::Message, attrs, content_text(message.get("content")), ts).map(drop)
+        self.writer.insert(turn, K::Message, attrs, content_text(message.get("content"))).map(drop)
     }
 
     fn assistant(&mut self, entry: &Line, message: &Json) -> Result<()> {
         let ts = entry.ts;
-        let turn = match &self.turn {
-            Some(open) => open.node,
-            None => self.open(vec![(attr::STATUS, TurnStatus::Running.into()), (attr::STARTED, ts.into())], ts)?,
-        };
+        if self.turn.is_none() {
+            self.open(None)?;
+        }
+        let open = self.turn.as_mut().expect("assistant turn");
+        let turn = open.node;
         let model = message_model(message);
         let mut marked = false;
         let mut mark_first = |attrs: &mut Vec<(&str, Value)>| {
@@ -320,7 +310,7 @@ impl Importer<'_> {
                     }
                     attrs.extend(model.as_deref().map(|model| (attr::MODEL, model.into())));
                     mark_first(&mut attrs);
-                    last_message = Some(self.insert(turn, K::Message, attrs, block[kind].as_str().unwrap_or_default(), ts)?);
+                    last_message = Some(self.writer.insert(turn, K::Message, attrs, block[kind].as_str().unwrap_or_default())?);
                 }
                 Some("toolCall") => {
                     let call_id = block["id"].as_str();
@@ -330,29 +320,26 @@ impl Importer<'_> {
                     attrs.extend(call_id.map(|id| (attr::CALL_ID, id.into())));
                     attrs.extend(block["intent"].as_str().map(|intent| (attr::TITLE, intent.into())));
                     mark_first(&mut attrs);
-                    let call = self.insert(turn, K::Call, attrs, "", ts)?;
+                    let call = self.writer.insert(turn, K::Call, attrs, "")?;
                     let input = block.get("arguments").map_or_else(|| Ok("{}".to_owned()), serde_json::to_string)?;
-                    self.insert(call, K::Input, vec![(attr::FORMAT, "json".into())], input, ts)?;
-                    if let (Some(call_id), Some(open)) = (call_id, self.turn.as_mut()) {
+                    self.writer.insert(call, K::Input, [(attr::FORMAT, "json")], input)?;
+                    if let Some(call_id) = call_id {
                         open.calls.insert(call_id.to_owned(), (call, started));
                     }
                 }
                 _ => {}
             }
         }
+        open.status = match message["stopReason"].as_str() {
+            Some("error") => TurnStatus::Error,
+            Some("aborted") => TurnStatus::Cancelled,
+            _ => TurnStatus::Done,
+        };
         if !marked {
             self.ext(entry, "message")?;
         }
-        if let Some(attrs) = usage(message) {
-            self.insert(last_message.unwrap_or(turn), K::Usage, attrs, "", ts)?;
-        }
-        if let Some(open) = self.turn.as_mut() {
-            open.last_ts = ts;
-            open.status = match message["stopReason"].as_str() {
-                Some("error") => TurnStatus::Error,
-                Some("aborted") => TurnStatus::Cancelled,
-                _ => TurnStatus::Done,
-            };
+        if let Some(attrs) = usage(message, || model) {
+            self.writer.insert(last_message.unwrap_or(turn), K::Usage, attrs, "")?;
         }
         Ok(())
     }
@@ -362,17 +349,12 @@ impl Importer<'_> {
         let Some((call, started)) = call else {
             return self.ext(entry, "message");
         };
-        let ts = entry.ts;
         let is_error = message["isError"].as_bool().unwrap_or(false);
         let mut attrs: Vec<(&str, Value)> = vec![(attr::IS_ERROR, is_error.into())];
         mark(&mut attrs, entry);
-        self.insert(call, K::Result, attrs, content_text(message.get("content")), ts)?;
-        self.set(call, attr::STATUS, if is_error { CallStatus::Error } else { CallStatus::Done }, ts)?;
-        self.set(call, attr::ENDED, message["timestamp"].as_i64().unwrap_or(ts).max(started), ts)?;
-        if let Some(open) = self.turn.as_mut() {
-            open.last_ts = ts;
-        }
-        Ok(())
+        self.writer.insert(call, K::Result, attrs, content_text(message.get("content")))?;
+        self.writer.set(call, attr::STATUS, if is_error { CallStatus::Error } else { CallStatus::Done })?;
+        self.writer.set(call, attr::ENDED, message["timestamp"].as_i64().unwrap_or(entry.ts).max(started))
     }
 
     fn tool_start(&mut self, entry: &Line) -> Result<()> {
@@ -382,8 +364,7 @@ impl Importer<'_> {
         match self.turn.as_mut().and_then(|open| open.calls.get_mut(id)) {
             Some((call, at)) => {
                 *at = started;
-                let call = *call;
-                self.set(call, attr::STARTED, started, entry.ts)
+                self.writer.set(*call, attr::STARTED, started)
             }
             None => {
                 self.starts.insert(id.to_owned(), started);
@@ -393,18 +374,15 @@ impl Importer<'_> {
     }
 
     fn ext(&mut self, entry: &Line, kind: &str) -> Result<()> {
-        let parent = match self.turn.as_mut() {
-            Some(open) => {
-                open.last_ts = entry.ts;
-                open.node
-            }
-            None => self.session,
-        };
-        self.insert(parent, K::Ext, ext_attrs(kind, entry), entry.raw.as_str(), entry.ts).map(drop)
+        let parent = self.turn.as_ref().map_or(self.session, |open| open.node);
+        self.writer.insert(parent, K::Ext, ext_attrs(kind, entry), entry.raw.as_ref()).map(drop)
     }
 
-    fn open(&mut self, attrs: Vec<(&str, Value)>, ts: i64) -> Result<NodeId> {
-        let turn = self.insert(self.session, K::Turn, attrs, "", ts)?;
+    fn open(&mut self, id: Option<&str>) -> Result<NodeId> {
+        let ts = self.writer.now();
+        let mut attrs = vec![(attr::STATUS, Value::from(TurnStatus::Running)), (attr::STARTED, ts.into())];
+        attrs.extend(id.map(|id| (attr::ID, id.into())));
+        let turn = self.writer.insert(self.session, K::Turn, attrs, "")?;
         self.turns.push(turn);
         self.turn = Some(OpenTurn { node: turn, last_ts: ts, status: TurnStatus::Done, calls: HashMap::new() });
         Ok(turn)
@@ -412,8 +390,7 @@ impl Importer<'_> {
 
     fn close_turn(&mut self) -> Result<()> {
         if let Some(open) = self.turn.take() {
-            self.set(open.node, attr::STATUS, open.status, open.last_ts)?;
-            self.set(open.node, attr::ENDED, open.last_ts, open.last_ts)?;
+            self.writer.at(open.last_ts).close(open.node, open.status)?;
         }
         Ok(())
     }
@@ -424,7 +401,7 @@ fn ext_attrs(kind: &str, line: &Line) -> Vec<(&'static str, Value)> {
 }
 
 fn mark(attrs: &mut Vec<(&str, Value)>, entry: &Line) {
-    attrs.extend([(X_ENTRY, entry.raw.as_str().into()), (X_LINE, entry.line.into())]);
+    attrs.extend([(X_ENTRY, entry.raw.as_ref().into()), (X_LINE, entry.line.into())]);
 }
 
 pub(crate) fn content_text(content: Option<&Json>) -> String {
@@ -467,7 +444,7 @@ pub(crate) fn export_string(dom: &Dom) -> Result<String> {
     raws.sort_by_key(|(line, _)| *line);
 
     let mut out = String::new();
-    let mut writer = Writer { parent: Json::Null, used: HashSet::new(), first_kept: Vec::new(), entries: Vec::new() };
+    let mut writer = Writer::default();
     let header_line = session.int_attr(X_LINE);
     let mut archive = Vec::new();
     for (line, raw) in &raws {
@@ -516,7 +493,6 @@ pub(crate) fn export_string(dom: &Dom) -> Result<String> {
                     writer.emit(child.id, child.int_attr(attr::CREATED).unwrap_or(0), json!({"type": "reset_boundary"}));
                 } else {
                     writer.emit(child.id, child.int_attr(attr::CREATED).unwrap_or(0), json!({"type": "compaction", "summary": child.text, "tokensBefore": child.int_attr(attr::TOKENS_BEFORE).unwrap_or(0)}));
-                    writer.first_kept.push(writer.entries.len() - 1);
                 }
             }
             _ => {}
@@ -529,10 +505,10 @@ pub(crate) fn export_string(dom: &Dom) -> Result<String> {
     Ok(out)
 }
 
+#[derive(Default)]
 struct Writer {
     parent: Json,
     used: HashSet<String>,
-    first_kept: Vec<usize>,
     entries: Vec<Map<String, Json>>,
 }
 
@@ -546,17 +522,20 @@ impl Writer {
             }
             id = format!("{base}-{suffix}");
         }
-        for index in self.first_kept.drain(..) {
-            self.entries[index].insert("firstKeptEntryId".to_owned(), Json::String(id.clone()));
+        if let Some(previous) = self.entries.last_mut().filter(|entry| entry["type"] == "compaction") {
+            previous.insert("firstKeptEntryId".to_owned(), Json::String(id.clone()));
         }
-        let Json::Object(fields) = fields else { return };
-        let mut entry = Map::new();
-        entry.insert("type".to_owned(), fields["type"].clone());
-        entry.insert("id".to_owned(), Json::String(id.clone()));
-        entry.insert("parentId".to_owned(), std::mem::replace(&mut self.parent, Json::String(id)));
-        entry.insert("timestamp".to_owned(), Json::String(omgui_time::format_iso_ms(ts)));
-        entry.extend(fields.into_iter().filter(|(name, _)| name != "type"));
+        let Json::Object(mut entry) = fields else { return };
+        entry.shift_insert(1, "id".to_owned(), Json::String(id.clone()));
+        entry.shift_insert(2, "parentId".to_owned(), std::mem::replace(&mut self.parent, Json::String(id)));
+        entry.shift_insert(3, "timestamp".to_owned(), Json::String(omgui_time::format_iso_ms(ts)));
         self.entries.push(entry);
+    }
+
+    fn message(&mut self, node: NodeId, ts: i64, message: Json) {
+        let mut entry = json!({"type": "message"});
+        entry["message"] = message;
+        self.emit(node, ts, entry);
     }
 
     fn turn(&mut self, dom: &Dom, turn: &Node) {
@@ -567,7 +546,7 @@ impl Writer {
                 (K::Message, Some(Role::User)) => {
                     self.assistant(dom, turn.id, &mut group, ts);
                     let message = json!({"role": "user", "content": [{"type": "text", "text": item.text}], "timestamp": ts});
-                    self.emit(item.id, ts, json!({"type": "message", "message": message}));
+                    self.message(item.id, ts, message);
                 }
                 (K::Message, Some(Role::Assistant)) => group.push(item),
                 (K::Call, _) if item.int_attr(attr::STARTED).is_some()
@@ -582,20 +561,24 @@ impl Writer {
     fn assistant(&mut self, dom: &Dom, turn: NodeId, group: &mut Vec<&Node>, ts: i64) {
         let Some(first) = group.first().map(|node| node.id) else { return };
         let mut model = None;
-        let has_call = group.iter().any(|item| item.kind == K::Call);
+        let mut has_call = false;
+        let mut usage = None;
         let content: Vec<Json> = group
             .iter()
             .map(|item| {
                 if item.kind == K::Call {
+                    has_call = true;
                     let input = dom.children_of_kind(item.id, K::Input).next();
                     let arguments = input.and_then(|input| serde_json::from_str::<Json>(&input.text).ok()).filter(Json::is_object).unwrap_or_else(|| json!({}));
-                    let mut block = json!({"type": "toolCall", "id": item.str_attr(attr::CALL_ID).unwrap_or_default(), "name": item.str_attr(attr::TOOL).unwrap_or_default(), "arguments": arguments});
+                    let mut block = json!({"type": "toolCall", "id": item.str_attr(attr::CALL_ID).unwrap_or_default(), "name": item.str_attr(attr::TOOL).unwrap_or_default(), "arguments": null});
+                    block["arguments"] = arguments;
                     if let Some(intent) = item.str_attr(attr::TITLE) {
                         block["intent"] = intent.into();
                     }
                     return block;
                 }
-                model = model.or(item.str_attr(attr::MODEL));
+                model = model.or_else(|| item.str_attr(attr::MODEL));
+                usage = usage.or_else(|| dom.children_of_kind(item.id, K::Usage).next());
                 if item.bool_attr(X_NARRATION) == Some(true) {
                     let mut block = json!({"type": "thinking", "thinking": item.text, "narration": true});
                     if let Some(signature) = item.str_attr(X_THINKING_SIGNATURE) {
@@ -609,7 +592,6 @@ impl Writer {
                 }
             })
             .collect();
-        let usage = group.iter().filter(|item| item.kind == K::Message).find_map(|item| dom.children_of_kind(item.id, K::Usage).next());
         let usage = usage.or_else(|| dom.children_of_kind(turn, K::Usage).next());
         let model = model.or_else(|| usage.and_then(|usage| usage.str_attr(attr::MODEL)));
         let (provider, model) = model.and_then(|model| model.split_once('/')).unwrap_or(("unknown", model.unwrap_or("unknown")));
@@ -626,8 +608,10 @@ impl Writer {
         let total = usage.and_then(|usage| usage.int_attr(attr::TOTAL_TOKENS)).unwrap_or_else(|| input.saturating_add(output));
         let usage = json!({"input": input, "output": output, "cacheRead": count(attr::CACHE_READ_TOKENS), "cacheWrite": count(attr::CACHE_WRITE_TOKENS), "totalTokens": total,
             "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": cost}});
-        let message = json!({"role": "assistant", "content": content, "api": api, "provider": provider, "model": model, "usage": usage, "stopReason": stop_reason, "timestamp": ts});
-        self.emit(first, ts, json!({"type": "message", "message": message}));
+        let mut message = json!({"role": "assistant", "content": null, "api": api, "provider": provider, "model": model, "usage": null, "stopReason": stop_reason, "timestamp": ts});
+        message["content"] = Json::Array(content);
+        message["usage"] = usage;
+        self.message(first, ts, message);
         for call in group.drain(..).filter(|item| item.kind == K::Call) {
             let id = call.str_attr(attr::CALL_ID).unwrap_or_default();
             let started = call.int_attr(attr::STARTED).unwrap_or(ts);
@@ -636,7 +620,7 @@ impl Writer {
             let ended = call.int_attr(attr::ENDED).unwrap_or(started).max(started);
             let message = json!({"role": "toolResult", "toolCallId": id, "toolName": call.str_attr(attr::TOOL).unwrap_or_default(),
                 "content": [{"type": "text", "text": result.text}], "isError": result.bool_attr(attr::IS_ERROR).unwrap_or(false), "timestamp": ended});
-            self.emit(result.id, ended, json!({"type": "message", "message": message}));
+            self.message(result.id, ended, message);
         }
     }
 }

@@ -1,4 +1,5 @@
 #![cfg(target_os = "linux")]
+use omgui_fs::testing::{fixture_dir, fixture_tree};
 use omgui_app::Application;
 use omgui_bus_api::NodeKey;
 use omgui_harness_runtime::SessionConfig;
@@ -23,12 +24,21 @@ fn application(d: &Path, executable: &Path) -> Application {
     app
 }
 
+fn lead(cwd: PathBuf, model: Option<String>) -> SessionConfig {
+    SessionConfig {
+        session_id: "lead".into(),
+        cwd,
+        model,
+        approval_mode: Some("yolo".into()),
+        ..Default::default()
+    }
+}
+
 fn graph(app: &Application, source: &str) -> (Boards, RunStore, String) {
     let data = app.data_dir().join("extensions/jam");
     let boards = Boards::open(data.join("boards")).unwrap();
     let runs = RunStore::open(data.join("runs")).unwrap();
-    let dir = app.data_dir().join("jams");
-    fs::create_dir_all(&dir).unwrap();
+    let dir = fixture_tree(app.data_dir().join("jams"));
     fs::write(dir.join("acceptance.toml"),source).unwrap();
     app.prepare_orchestrated_prompt("lead", &mut omgui_harness_api::Prompt { text: "jammin acceptance".into(), by:"user".into(), ..Default::default() });
     let run = boards.load("lead").unwrap().runs.last().unwrap().id.clone();
@@ -52,8 +62,7 @@ async fn siblings_report_under_distinct_members_and_fan_out_once() {
     let model = std::env::var("OMGUI_BENCH_MODEL").unwrap();
     let temp = tempfile::tempdir().unwrap();
     let d = temp.path();
-    let work = d.join("project");
-    fs::create_dir(&work).unwrap();
+    let work = fixture_dir(d.join("project"));
     let marker = omgui_id::unique("audit");
     fs::write(work.join("audit.txt"), &marker).unwrap();
     let wrapper = d.join("omp");
@@ -64,18 +73,7 @@ async fn siblings_report_under_distinct_members_and_fan_out_once() {
     let _stop = Stop;
     let app = application(d, &wrapper);
     app.ensure_interop_host().await.unwrap();
-    app.start(
-        "omp",
-        SessionConfig {
-            session_id: "lead".into(),
-            cwd: work,
-            model: Some(model.clone()),
-            approval_mode: Some("yolo".into()),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    app.start("omp", lead(work, Some(model.clone()))).await.unwrap();
     let root = "lead".to_owned();
     let start = Instant::now();
     let launches = || {
@@ -155,29 +153,15 @@ to = 'consume'
         .filter_map(|n| n.summary.as_deref())
         .collect();
     assert_eq!(summaries, HashSet::from(["alpha", "beta"]));
-    let plan = board
-        .posts
-        .iter()
-        .find(|p| p.channel == "#plan" && p.title == "Plan")
-        .unwrap();
-    let audit = board
-        .posts
-        .iter()
-        .find(|p| p.channel == "#audit" && p.title == "Audit")
-        .unwrap();
+    let find_post = |channel: &str, title: &str| board.posts.iter()
+        .find(|p| p.channel == channel && p.title == title).unwrap();
+    let plan = find_post("#plan", "Plan");
+    let audit = find_post("#audit", "Audit");
     assert_ne!(plan.author, audit.author);
-    assert_ne!(plan.author, root);
-    assert_ne!(audit.author, root);
-    assert!(
-        board
-            .read(&plan.author, std::slice::from_ref(&audit.id))
-            .is_empty()
-    );
-    assert!(
-        board
-            .read(&audit.author, std::slice::from_ref(&plan.id))
-            .is_empty()
-    );
+    for (owner, other) in [(plan, audit), (audit, plan)] {
+        assert_ne!(owner.author, root);
+        assert!(board.read(&owner.author, std::slice::from_ref(&other.id)).is_empty());
+    }
     match mode.as_str() {
         "native" | "auto" => assert_eq!(spawned, 0, "this acceptance run requires a native-capable stock OMP"),
         "session" => assert!(spawned >= 4),
@@ -188,31 +172,17 @@ to = 'consume'
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[tokio::test]
 async fn native_jam_cancellation_revokes_board_mutations_before_the_worker_acknowledges_start() {
-    use omgui_harness::testing::FakeProcess;
-    async fn until<T>(mut check: impl FnMut() -> Option<T>) -> T {
-        tokio::time::timeout(Duration::from_secs(6),async move {
-            loop {
-                if let Some(value) = check() { return value; }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }).await.unwrap()
-    }
+    use omgui_harness::testing::{FakeProcess, reply};
+    use super::session_tests::until;
 
-    let directory = tempfile::tempdir().unwrap();
-    let d = directory.path();
-    let omp = FakeProcess::install(d, r#"> {"type":"ready"}
+    let mut script = String::from(r#"> {"type":"ready"}
 jam > {"type":"ready","protocolVersion":1,"supportsJamWorkers":true,"jamWorkerAccess":["read-only"]}
-< set_event_filter filter
-> {"type":"response","id":"{{filter}}","command":"set_event_filter","success":true,"data":{}}
-< set_subagent_subscription sub
-> {"type":"response","id":"{{sub}}","command":"set_subagent_subscription","success":true,"data":{}}
-< set_ask_dialog ask
-> {"type":"response","id":"{{ask}}","command":"set_ask_dialog","success":true,"data":{}}
-< set_host_tools tools
-> {"type":"response","id":"{{tools}}","command":"set_host_tools","success":true,"data":{}}
-< get_state state
-> {"type":"response","id":"{{state}}","command":"get_state","success":true,"data":{"sessionId":"owner"}}
-< live_stop voice
+"#);
+    for command in ["set_event_filter", "set_subagent_subscription", "set_ask_dialog", "set_host_tools"] {
+        script.push_str(&reply(command, "{}"));
+    }
+    script.push_str(&reply("get_state", r#"{"sessionId":"owner"}"#));
+    script.push_str(r#"< live_stop voice
 > {"type":"response","id":"{{voice}}","command":"live_stop","success":false,"error":"Unknown command"}
 jam < start_jam_worker start
 jam > {"type":"host_tool_call","id":"allowed","jamAttemptId":"{{start_attempt}}","toolName":"board_post","arguments":{"title":"Before cancelling","content":"Active worker"}}
@@ -225,12 +195,12 @@ jam < cancel_jam_worker cancel
 jam > {"type":"response","id":"{{cancel}}","command":"cancel_jam_worker","success":true,"data":{"workerId":"test-worker","state":"cancelled"}}
 await-file exit-owner
 exit 1
-"#).unwrap();
+"#);
+    let (directory, omp) = FakeProcess::temporary(&script).unwrap();
+    let d = directory.path();
     std::fs::write(d.join("version"), "omp/19.4.4\n").unwrap();
     let app = application(d, omp.executable());
-    tokio::time::timeout(Duration::from_secs(6), app.start("omp", SessionConfig {
-        session_id: "lead".into(), cwd: d.to_owned(), approval_mode: Some("yolo".into()), ..Default::default()
-    })).await.unwrap_or_else(|_| {
+    tokio::time::timeout(Duration::from_secs(6), app.start("omp", lead(d.to_owned(), None))).await.unwrap_or_else(|_| {
         let frames = omp.received();
         panic!("fake OMP lead did not start after {:?}", frames.iter().map(|frame| frame["type"].as_str()).collect::<Vec<_>>());
     }).unwrap();

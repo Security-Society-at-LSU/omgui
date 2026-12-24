@@ -1,49 +1,49 @@
 use async_trait::async_trait;
-use futures::future::BoxFuture;
-use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
+use omgui_bus::{JournalOptions, LocalOnly, Store};
 use omgui_bus_api::NodeKey;
 use omgui_base_api::Summarize;
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
 use omgui_harness_api::{Answer, Capabilities, Feature, Prompt, SessionState, unsupported};
 use omgui_core_api::{Dom, Draft, ElementKind as K, PatchSink, SessionMode, Value, attr};
-use omgui_core_api::NodeId;
+use omgui_core_api::{NodeId, writer::DomWriter};
 use omgui_session::hooks::{self, Advisor, TurnHooks};
-use omgui_session::library::Library;
+use omgui_session::library::{Library, Live};
+use omgui_harness_api::{OMP_REWIND_TODOS_ATTR, RewindBinding, RewindReceipt};
+use omgui_session::rewind::{self, Recovery};
 use omgui_session::plan::{self, Outcome, Verdict};
 use omgui_util_api::error::{Errc, Result, fail};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-
-struct Nobody;
-impl Authorize for Nobody {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> { fail(Errc::PermissionDenied, "local only") }
-}
+use std::sync::{Arc, Mutex, mpsc};
 
 fn library(dir: &Path) -> Library {
-    Library::new(Store::new(dir, JournalOptions::default()).unwrap(), NodeKey([1; 32]), Arc::new(Nobody))
+    Library::new(Store::new(dir, JournalOptions::default()).unwrap(), NodeKey([1; 32]), Arc::new(LocalOnly("local only")))
 }
 
-#[derive(Default)]
-struct Seen {
-    modes: Mutex<Vec<SessionMode>>,
-    contexts: Mutex<Vec<Option<String>>>,
-    forked: Mutex<Vec<Dom>>,
+fn session_root(id: impl Into<String>, harness: &str, node: &str, created: i64) -> Draft {
+    let attrs = [(attr::ID, Value::Str(id.into())), (attr::HARNESS, harness.into()), (attr::NODE, node.into()), (attr::CREATED, Value::Int(created))];
+    Draft::insert(omgui_core_api::DOCUMENT, K::Session, attrs, "")
 }
 
-struct Echo(Arc<dyn PatchSink>, NodeId, Arc<Seen>);
+struct Echo(Arc<dyn PatchSink>, NodeId, Arc<Mutex<Vec<SessionMode>>>);
+
+fn user_turn(writer: DomWriter<'_>, root: NodeId, text: &str) -> Result<NodeId> {
+    let turn = writer.insert(root, K::Turn, [(attr::STATUS, "done")], "")?;
+    writer.insert(turn, K::Message, [(attr::ROLE, "user")], text)?;
+    Ok(turn)
+}
 
 #[async_trait]
 impl HarnessSession for Echo {
     async fn send(&self, prompt: Prompt) -> Result<()> {
-        let turn = self.0.commit(Draft::insert(self.1, K::Turn, [(attr::STATUS, Value::from("done"))], ""))?.node;
-        self.0.commit(Draft::insert(turn, K::Message, [(attr::ROLE, Value::from("user"))], prompt.text.as_str()))?;
-        self.0.commit(Draft::insert(turn, K::Message, [(attr::ROLE, Value::from("assistant"))], format!("echo {}", prompt.text)))?;
+        let writer = DomWriter::new(self.0.as_ref());
+        let turn = user_turn(writer, self.1, &prompt.text)?;
+        writer.insert(turn, K::Message, [(attr::ROLE, "assistant")], format!("echo {}", prompt.text))?;
         Ok(())
     }
     async fn interrupt(&self) -> Result<()> { Ok(()) }
     async fn answer(&self, _: NodeId, _: Answer) -> Result<()> { Err(unsupported("echo", "answer")) }
     async fn set_mode(&self, mode: SessionMode) -> Result<()> {
-        self.2.modes.lock().unwrap().push(mode);
+        self.2.lock().unwrap().push(mode);
         Err(unsupported("echo", "set_mode"))
     }
     fn harness(&self) -> &'static str { "echo" }
@@ -55,7 +55,9 @@ impl HarnessSession for Echo {
 #[derive(Default)]
 struct EchoAdapter {
     native_fork: bool,
-    seen: Arc<Seen>,
+    modes: Arc<Mutex<Vec<SessionMode>>>,
+    contexts: Mutex<Vec<Option<String>>>,
+    forked: Mutex<Vec<u64>>,
 }
 
 #[async_trait]
@@ -65,26 +67,22 @@ impl Adapter for EchoAdapter {
         Capabilities { features: if self.native_fork { vec![Feature::Fork] } else { vec![] }, import: true, export: true, ..Default::default() }
     }
     async fn start(&self, config: SessionConfig, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
-        self.seen.contexts.lock().unwrap().push(config.context.clone());
-        let attrs = [(attr::ID, Value::from(config.session_id)), (attr::HARNESS, "echo".into()), (attr::NODE, "me".into()), (attr::CREATED, Value::Int(1))];
-        let root = sink.commit(Draft::insert(omgui_core_api::DOCUMENT, K::Session, attrs, ""))?.node;
-        Ok(Box::new(Echo(sink, root, self.seen.clone())))
+        self.contexts.lock().unwrap().push(config.context);
+        let root = sink.commit(session_root(config.session_id, "echo", "me", 1))?.node;
+        Ok(Box::new(Echo(sink, root, self.modes.clone())))
     }
     async fn resume(&self, _: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
-        Ok(Box::new(Echo(sink, dom.root().unwrap().id, self.seen.clone())))
+        Ok(Box::new(Echo(sink, dom.root().unwrap().id, self.modes.clone())))
     }
     async fn fork(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
-        self.seen.forked.lock().unwrap().push(dom.clone());
+        self.forked.lock().unwrap().push(dom.seq());
         self.resume(config, dom, sink).await
     }
     fn import(&self, native: &Path, sink: &dyn PatchSink) -> Result<()> {
         let text = std::fs::read_to_string(native)?;
-        let attrs = [(attr::ID, Value::from("native-7")), (attr::HARNESS, "echo".into()), (attr::NODE, "".into()), (attr::CREATED, Value::Int(5))];
-        let root = sink.commit_at(Draft::insert(omgui_core_api::DOCUMENT, K::Session, attrs, ""), 5)?.node;
-        for line in text.lines() {
-            let turn = sink.commit_at(Draft::insert(root, K::Turn, [(attr::STATUS, Value::from("done"))], ""), 6)?.node;
-            sink.commit_at(Draft::insert(turn, K::Message, [(attr::ROLE, Value::from("user"))], line), 6)?;
-        }
+        let root = sink.commit_at(session_root("native-7", "echo", "", 5), 5)?.node;
+        let writer = DomWriter::new(sink).at(6);
+        for line in text.lines() { user_turn(writer, root, line)?; }
         Ok(())
     }
     fn export(&self, dom: &Dom, out: &Path) -> Result<()> {
@@ -96,11 +94,13 @@ fn config(id: &str) -> SessionConfig { SessionConfig { session_id: id.to_owned()
 fn prompt(text: &str) -> Prompt { Prompt { text: text.into(), by: "me".into(), ..Default::default() } }
 fn root_of(lib: &Library, id: &str) -> omgui_core_api::Node { lib.load(id).unwrap().root().unwrap().clone() }
 
-async fn two_turns(lib: &Library, adapter: &EchoAdapter) -> Vec<NodeId> {
+async fn two_turns(lib: &Library, adapter: &EchoAdapter) -> [NodeId; 2] {
     let session = adapter.start(config("s1"), lib.create("s1").unwrap().writer).await.unwrap();
     session.send(prompt("first")).await.unwrap();
     session.send(prompt("second")).await.unwrap();
-    lib.turn_seqs("s1").unwrap().into_iter().map(|(node, _)| node).collect()
+    let turns = lib.turn_seqs("s1").unwrap();
+    let [(first, _), (second, _)] = turns[..] else { panic!("expected two turns") };
+    [first, second]
 }
 
 #[tokio::test]
@@ -119,13 +119,13 @@ async fn sessions_persist_fork_import_and_export() {
     let root = root_of(&lib, "b1");
     assert_eq!((root.str_attr(attr::ID), root.str_attr(attr::PARENT_SESSION)), (Some("b1"), Some("s1")));
     assert_eq!(root.int_attr(attr::FORKED_AT), Some(source.seq() as i64));
-    assert_eq!(adapter.seen.forked.lock().unwrap()[0].seq(), source.seq() + 3, "native fork relabels the root only");
+    assert_eq!(adapter.forked.lock().unwrap()[0], source.seq() + 3, "native fork relabels the root only");
 
     let fallback = EchoAdapter::default();
     let target = lib.before_turn("s1", turns[1]).unwrap();
     assert!(target.get(turns[1]).is_none() && target.get(turns[0]).is_some());
     omgui_session::fork(&fallback, &lib, &target, config("r1")).await.unwrap();
-    let context = fallback.seen.contexts.lock().unwrap()[0].clone().unwrap();
+    let context = fallback.contexts.lock().unwrap()[0].take().unwrap();
     assert!(context.contains("user: first") && !context.contains("second"), "{context}");
     assert_eq!(root_of(&lib, "r1").int_attr(attr::FORKED_AT), Some(target.seq() as i64));
     assert_eq!(*lib.load("s1").unwrap(), dom, "the old timeline is untouched");
@@ -171,7 +171,7 @@ async fn fallback_history_lists_denied_decisions_only() {
     let source = lib.load("d1").unwrap();
     let fallback = EchoAdapter::default();
     omgui_session::fork(&fallback, &lib, &source, config("d2")).await.unwrap();
-    let context = fallback.seen.contexts.lock().unwrap()[0].clone().unwrap();
+    let context = fallback.contexts.lock().unwrap()[0].take().unwrap();
     assert!(context.contains("user denied: rm -rf build"), "{context}");
     assert!(context.contains("user denied: push branch"), "{context}");
     assert!(!context.contains("edit config"), "{context}");
@@ -180,12 +180,28 @@ async fn fallback_history_lists_denied_decisions_only() {
 }
 
 #[test]
+fn child_activity_uses_the_parent_run_that_preceded_it() {
+    use omgui_session_view::session_activity::project_session_activity;
+    use omgui_core::DomEdit;
+
+    let mut dom = Dom::new();
+    let root = dom.commit(session_root("s", "omp", "me", 1), 1).unwrap().node;
+    for (id, title) in [("a", "first"), ("a", "middle"), ("a.b", "child"), ("a", "last")] {
+        dom.commit(Draft::insert(root, K::Job, [(attr::KIND, "subagent"), (attr::ID, id), (attr::TITLE, title)], ""), 1).unwrap();
+    }
+    let snapshot = project_session_activity("s", &dom, true, 2, |_| panic!("no delegated access"));
+    let [latest, child] = snapshot.agents.as_slice() else { panic!("expected two runs") };
+    assert_eq!(latest.title, "last");
+    let field = child.details.as_ref().unwrap().sections.iter().flat_map(|s| &s.fields).find(|f| f.label == "Parent agent").unwrap();
+    assert_eq!(field.value, "middle");
+}
+
+#[test]
 fn deferred_close_keeps_the_journal_writable_and_never_closes_a_reopened_writer() {
     let dir = tempfile::tempdir().unwrap();
     let library = Arc::new(library(dir.path()));
     let old = library.create("chat").unwrap();
-    let root = old.writer.commit(Draft::insert(omgui_core_api::DOCUMENT, K::Session,
-        [(attr::ID, "chat".into()), (attr::HARNESS, "echo".into()), (attr::NODE, "me".into()), (attr::CREATED, Value::Int(1))], "")).unwrap().node;
+    let root = old.writer.commit(session_root("chat", "echo", "me", 1)).unwrap().node;
     let turn = old.writer.commit(Draft::insert(root, K::Turn, [(attr::STATUS, "running")], "")).unwrap().node;
     let close = library.defer_close(&old.writer).unwrap();
     assert_eq!(library.open("chat").err().unwrap().code, Errc::Busy);
@@ -230,7 +246,7 @@ async fn plan_mode_denies_tool_approvals_until_the_plan_is_approved() {
     assert!(go.contains("1. tiny cache"));
     assert_eq!(dom().root().unwrap().str_attr(attr::MODE), Some("normal"));
     assert_eq!(dom().get(review).unwrap().attr(attr::ANSWER), Some(&Value::List(vec![Value::from("edit")])));
-    assert_eq!(adapter.seen.modes.lock().unwrap().as_slice(), [SessionMode::Normal]);
+    assert_eq!(adapter.modes.lock().unwrap().as_slice(), [SessionMode::Normal]);
 }
 
 #[test]
@@ -239,8 +255,7 @@ fn plan_step_ignores_harness_todos_and_editor_requests() {
     let lib = library(dir.path());
     let writer = lib.create("p1").unwrap().writer;
     let dom = || writer.with_dom(Dom::clone);
-    let root = writer.commit(Draft::insert(omgui_core_api::DOCUMENT, K::Session,
-        [(attr::ID, "p1".into()), (attr::HARNESS, "omp".into()), (attr::NODE, "me".into()), (attr::CREATED, Value::Int(1))], "")).unwrap().node;
+    let root = writer.commit(session_root("p1", "omp", "me", 1)).unwrap().node;
     writer.commit(Draft::insert(root, K::Todo, [(attr::STATE, Value::from("in_progress"))], "Investigate the parser")).unwrap();
     assert_eq!(plan::open_step(&dom()), None, "harness todos must not raise a plan review");
     let step = plan::ensure_step(&dom(), writer.as_ref()).unwrap();
@@ -274,32 +289,34 @@ async fn compaction_and_the_advisor_use_the_small_model() {
     let live = lib.live("s1").unwrap();
     let source = live.writer.with_dom(Dom::clone);
     let running = adapter.resume(config("s1"), &source, live.writer.clone()).await.unwrap();
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let answers = Mutex::new(vec!["They said first and second.", "You ignored the rule.", "OK."]);
-    let log = asked.clone();
-    let model: Summarize = Arc::new(move |_: String, prompt: String| -> BoxFuture<'static, Result<String>> {
-        log.lock().unwrap().push(prompt);
-        let answer = answers.lock().unwrap().remove(0).to_owned();
-        Box::pin(async move { Ok(answer) })
+    let (record, asked) = mpsc::channel();
+    let answers = Mutex::new(["They said first and second.", "You ignored the rule.", "OK."].into_iter());
+    let model: Summarize = Arc::new(move |_, prompt| {
+        record.send(prompt).unwrap();
+        let answer = answers.lock().unwrap().next().unwrap();
+        Box::pin(async move { Ok(answer.to_owned()) })
     });
     let request = omgui_session::Compaction { running: running.as_ref(), source: &source, source_sink: live.writer.as_ref(), next: config("s1-c"), smol_model: "smol", instructions: Some("keep it short") };
     omgui_session::compact(&adapter, &lib, &model, request).await.unwrap().unwrap();
-    assert!(asked.lock().unwrap()[0].contains("user: first") && asked.lock().unwrap()[0].contains("keep it short"));
-    let context = adapter.seen.contexts.lock().unwrap()[1].clone().unwrap();
+    let summary = asked.try_recv().unwrap();
+    assert!(summary.contains("user: first") && summary.contains("keep it short"));
+    let context = adapter.contexts.lock().unwrap()[1].take().unwrap();
     assert!(context.contains("They said first and second.") && !context.contains("user: first"), "{context}");
     let dom = lib.load("s1").unwrap();
     let compaction = dom.iter().find(|n| n.kind == K::Compaction).unwrap();
     assert_eq!(compaction.attr(attr::COVERS), Some(&Value::List(turns.iter().map(|t| Value::Int(t.0 as i64)).collect())));
     assert_eq!(root_of(&lib, "s1-c").str_attr(attr::PARENT_SESSION), Some("s1"));
+    omgui_session::fork(&adapter, &lib, &dom, config("summarized")).await.unwrap();
+    let history = adapter.contexts.lock().unwrap()[2].take().unwrap();
+    assert!(history.ends_with("Summary of earlier turns:\nThey said first and second.\n\n"));
+    assert!(!history.contains("user: first") && !history.contains("user: second"));
 
     let advisor = live.writer.with_dom(|dom| Advisor::prepare(dom, turns[0], Some("Use tabs."))).unwrap();
     let note = advisor.review(model.clone()).await.unwrap().unwrap();
-    {
-        let asked = asked.lock().unwrap();
-        assert!(asked[1].contains("Use tabs.") && asked[1].contains("user: first"));
-        assert!(!asked[1].contains("user: second"));
-        assert!(asked[1].contains("runs on the echo harness"), "the advisor must know whose turn it judges");
-    }
+    let review = asked.try_recv().unwrap();
+    assert!(review.contains("Use tabs.") && review.contains("user: first"));
+    assert!(!review.contains("user: second"));
+    assert!(review.contains("runs on the echo harness"), "the advisor must know whose turn it judges");
     let message = hooks::record_note(live.writer.as_ref(), turns[0], &note).unwrap();
     assert_eq!(live.writer.with_dom(|d| d.get(message).unwrap().str_attr(attr::BY).map(str::to_owned)).as_deref(), Some(hooks::ADVISOR));
     assert_eq!(Advisor::prepare(&dom, turns[0], None).unwrap().review(model).await.unwrap(), None, "OK means no note");
@@ -341,28 +358,43 @@ fn opening_a_live_session_twice_is_refused() {
     assert_eq!(lib.create("s").err().map(|e| e.code), Some(Errc::AlreadyExists), "one writer per live session");
 }
 
+async fn rewind_session(harness: &str) -> (tempfile::TempDir, Library, Live, [NodeId; 2], NodeId) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = library(dir.path());
+    let turns = two_turns(&lib, &EchoAdapter::default()).await;
+    let live = lib.open("s1").unwrap();
+    let root = live.writer.with_dom(|dom| dom.root().unwrap().id);
+    if harness != "echo" {
+        live.writer.commit(Draft::set(root, attr::HARNESS, harness)).unwrap();
+    }
+    (dir, lib, live, turns, root)
+}
+
+fn reopen(lib: &Library) -> Live {
+    assert!(lib.close("s1").unwrap());
+    lib.open("s1").unwrap()
+}
+
+fn receipt(op: NodeId, target: NodeId, text: &str, attr: Option<(&str, &str)>) -> RewindReceipt {
+    RewindReceipt {
+        binding: RewindBinding { session_id: "s1".into(), operation_id: op.to_string(), target },
+        editor_text: text.into(),
+        root_attrs: attr.into_iter().map(|(key, value)| (key.into(), Some(value.into()))).collect(),
+    }
+}
+
 #[tokio::test]
 async fn rewind_reopens_at_each_journal_boundary_without_resending_or_losing_the_draft() {
-    use omgui_harness_api::{RewindBinding, RewindReceipt};
-    use omgui_session::rewind::{self, Recovery};
-
     for boundary in 0..=4 {
-        let dir = tempfile::tempdir().unwrap();
-        let lib = library(dir.path());
-        let turns = two_turns(&lib, &EchoAdapter::default()).await;
-        let live = lib.open("s1").unwrap();
-        let (root, target) = live.writer.with_dom(|dom| (dom.root().unwrap().id, dom.get(turns[0]).unwrap().children[0]));
+        let (_dir, lib, live, turns, root) = rewind_session("echo").await;
+        let target = live.writer.with_dom(|dom| dom.get(turns[0]).unwrap().children[0]);
         let draft = if boundary % 2 == 0 { "unsent draft" } else { "" };
         let seq = live.writer.seq();
         assert!(rewind::begin(&live, seq - 1, target, draft).is_err());
         assert_eq!(seq, live.writer.seq());
         let op = rewind::begin(&live, seq, target, draft).unwrap();
         assert!(rewind::begin(&live, live.writer.seq(), target, "replacement").is_err());
-        let receipt = RewindReceipt {
-            binding: RewindBinding { session_id: "s1".into(), operation_id: op.to_string(), target },
-            editor_text: "first".into(),
-            root_attrs: vec![("x-test-resume-at".into(), Some("cursor".into()))],
-        };
+        let receipt = receipt(op, target, "first", Some(("x-test-resume-at", "cursor")));
         let mut wrong = receipt.clone();
         wrong.binding.target = turns[1];
         assert!(rewind::confirm(&live, op, &wrong).is_err());
@@ -374,9 +406,7 @@ async fn rewind_reopens_at_each_journal_boundary_without_resending_or_losing_the
         if boundary >= 2 { live.writer.commit(Draft::set(root, "x-test-resume-at", "cursor")).unwrap(); }
         if boundary >= 3 { live.writer.commit(Draft::remove(turns[0])).unwrap(); }
         if boundary >= 4 { live.writer.commit(Draft::remove(turns[1])).unwrap(); }
-        lib.close("s1").unwrap();
-
-        let live = lib.open("s1").unwrap();
+        let live = reopen(&lib);
         let result = rewind::recover(&live).unwrap().unwrap();
         if boundary == 0 {
             let Recovery::Unconfirmed { operation, target: recorded, draft: saved, checkpoint } = &result else { panic!("missing intent") };
@@ -390,8 +420,7 @@ async fn rewind_reopens_at_each_journal_boundary_without_resending_or_losing_the
             assert_eq!(root_of(&lib, "s1").str_attr("x-test-resume-at"), Some("cursor"));
         }
         let seq = live.writer.seq();
-        lib.close("s1").unwrap();
-        let reopened = lib.open("s1").unwrap();
+        let reopened = reopen(&lib);
         assert_eq!(rewind::recover(&reopened).unwrap(), Some(result));
         assert_eq!(seq, reopened.writer.seq());
         if boundary == 0 {
@@ -403,29 +432,20 @@ async fn rewind_reopens_at_each_journal_boundary_without_resending_or_losing_the
             let edited_seq = reopened.writer.seq();
             rewind::update_draft(&reopened, op, "edited after reopening").unwrap();
             assert_eq!(reopened.writer.seq(), edited_seq);
-            lib.close("s1").unwrap();
-            let edited = lib.open("s1").unwrap();
+            let edited = reopen(&lib);
             assert_eq!(rewind::recover(&edited).unwrap(), Some(Recovery::Completed { operation: op, draft: "edited after reopening".into() }));
             rewind::consume(&edited, op).unwrap();
         }
-        lib.close("s1").unwrap();
-        assert_eq!(rewind::recover(&lib.open("s1").unwrap()).unwrap(), None);
+        assert_eq!(rewind::recover(&reopen(&lib)).unwrap(), None);
     }
 }
 
 #[tokio::test]
 async fn rewind_recovers_the_omp_todo_snapshot_without_touching_plan_rows() {
-    use omgui_harness_api::{OMP_REWIND_TODOS_ATTR, RewindBinding, RewindReceipt};
     use omgui_core_api::TodoState;
-    use omgui_session::rewind::{self, Recovery};
 
     for len in [0, 1, 3] {
-        let dir = tempfile::tempdir().unwrap();
-        let lib = library(dir.path());
-        let turns = two_turns(&lib, &EchoAdapter::default()).await;
-        let live = lib.open("s1").unwrap();
-        let root = root_of(&lib, "s1").id;
-        live.writer.commit(Draft::set(root, attr::HARNESS, "omp")).unwrap();
+        let (_dir, lib, live, turns, root) = rewind_session("omp").await;
         let insert = |parent, attrs, text| live.writer.commit(Draft::insert(parent, K::Todo, attrs, text)).unwrap().node;
         let legacy = insert(root, vec![(attr::ID, "1"), (attr::STATE, "pending"), (attr::PHASE, "future phase")], "future legacy");
         let plan = insert(root, vec![(attr::STATE, "in_progress")], "review the plan");
@@ -442,11 +462,7 @@ async fn rewind_recovers_the_omp_todo_snapshot_without_touching_plan_rows() {
         ][..len];
         let target = turns[1];
         let op = rewind::begin(&live, live.writer.seq(), target, "draft").unwrap();
-        let mut receipt = RewindReceipt {
-            binding: RewindBinding { session_id: "s1".into(), operation_id: op.to_string(), target },
-            editor_text: "second".into(),
-            root_attrs: vec![(OMP_REWIND_TODOS_ATTR.into(), Some(r#"[["unrecognized state","unknown",null]]"#.into()))],
-        };
+        let mut receipt = receipt(op, target, "second", Some((OMP_REWIND_TODOS_ATTR, r#"[["unrecognized state","unknown",null]]"#)));
         assert!(rewind::confirm(&live, op, &receipt).is_err());
         receipt.root_attrs[0].1 = Some(serde_json::to_string(todos).unwrap());
         rewind::confirm(&live, op, &receipt).unwrap();
@@ -454,9 +470,7 @@ async fn rewind_recovers_the_omp_todo_snapshot_without_touching_plan_rows() {
         rewind::confirm(&live, op, &receipt).unwrap();
         assert_eq!(live.writer.seq(), confirmed_revision);
         assert!(live.writer.with_dom(|dom| dom.contains(discarded) && dom.get(legacy).unwrap().text == "future legacy"));
-        lib.close("s1").unwrap();
-
-        let live = lib.open("s1").unwrap();
+        let live = reopen(&lib);
         let result = Recovery::Completed { operation: op, draft: "draft".into() };
         assert_eq!(rewind::recover(&live).unwrap(), Some(result));
         let recovered = live.writer.with_dom(Dom::clone);
@@ -477,8 +491,7 @@ async fn rewind_recovers_the_omp_todo_snapshot_without_touching_plan_rows() {
             assert_eq!(node.str_attr(attr::STATE), Some(state.as_str()));
             assert_eq!(node.str_attr(attr::PHASE), phase);
         }
-        lib.close("s1").unwrap();
-        let live = lib.open("s1").unwrap();
+        let live = reopen(&lib);
         assert_eq!(rewind::recover(&live).unwrap(), Some(Recovery::Completed { operation: op, draft: "draft".into() }));
         assert_eq!(live.writer.with_dom(Dom::clone), recovered, "replaying recovery leaves the replacement in place");
     }
@@ -486,29 +499,14 @@ async fn rewind_recovers_the_omp_todo_snapshot_without_touching_plan_rows() {
 
 #[tokio::test]
 async fn rewind_recovers_with_omp_extension_status_changes_during_navigation() {
-    use omgui_harness_api::{RewindBinding, RewindReceipt};
-    use omgui_session::rewind::{self, Recovery};
-
-    let dir = tempfile::tempdir().unwrap();
-    let lib = library(dir.path());
-    let turns = two_turns(&lib, &EchoAdapter::default()).await;
-    let (retained, target) = (turns[0], turns[1]);
-    let live = lib.open("s1").unwrap();
-    let root = root_of(&lib, "s1").id;
-    live.writer.commit(Draft::set(root, attr::HARNESS, "omp")).unwrap();
+    let (_dir, lib, live, [retained, target], root) = rewind_session("omp").await;
     live.writer.commit(Draft::set(root, attr::STATUS, "Old status")).unwrap();
     let op = rewind::begin(&live, live.writer.seq(), target, "second").unwrap();
     live.writer.commit(Draft::clear(root, attr::STATUS)).unwrap();
-    let receipt = RewindReceipt {
-        binding: RewindBinding { session_id: "s1".into(), operation_id: op.to_string(), target },
-        editor_text: "second".into(),
-        root_attrs: vec![("x-rewind-entry".into(), Some("native-target".into()))],
-    };
+    let receipt = receipt(op, target, "second", Some(("x-rewind-entry", "native-target")));
     rewind::confirm(&live, op, &receipt).unwrap();
     live.writer.commit(Draft::set(root, attr::STATUS, "New status")).unwrap();
-    lib.close("s1").unwrap();
-
-    let reopened = lib.open("s1").unwrap();
+    let reopened = reopen(&lib);
     assert_eq!(rewind::recover(&reopened).unwrap(), Some(Recovery::Completed { operation: op, draft: "second".into() }));
     reopened.writer.with_dom(|dom| {
         assert!(dom.contains(retained) && !dom.contains(target));
@@ -520,19 +518,12 @@ async fn rewind_recovers_with_omp_extension_status_changes_during_navigation() {
 
 #[tokio::test]
 async fn rewind_preserves_concurrent_history_and_its_confirmed_receipt() {
-    use omgui_harness_api::{RewindBinding, RewindReceipt};
-    use omgui_session::rewind;
-    let dir = tempfile::tempdir().unwrap();
-    let lib = library(dir.path());
-    let turns = two_turns(&lib, &EchoAdapter::default()).await;
-    let live = lib.open("s1").unwrap();
-    let root = live.writer.with_dom(|dom| dom.root().unwrap().id);
-    live.writer.commit(Draft::set(root, attr::HARNESS, "omp")).unwrap();
+    let (_dir, _lib, live, turns, root) = rewind_session("omp").await;
     let target = turns[1];
     let op = rewind::begin(&live, live.writer.seq(), target, "draft").unwrap();
     live.writer.commit(Draft::clear(root, attr::STATUS)).unwrap();
     let concurrent = live.writer.commit(Draft::insert(root, K::Turn, [(attr::STATUS, Value::from("done"))], "")).unwrap().node;
-    let receipt = RewindReceipt { binding: RewindBinding { session_id: "s1".into(), operation_id: op.to_string(), target }, editor_text: "second".into(), root_attrs: vec![] };
+    let receipt = receipt(op, target, "second", None);
     rewind::confirm(&live, op, &receipt).unwrap();
     let seq = live.writer.seq();
     assert_eq!(rewind::recover(&live).unwrap_err().code, Errc::Conflict);
@@ -546,11 +537,7 @@ async fn rewind_preserves_concurrent_history_and_its_confirmed_receipt() {
 
 #[tokio::test]
 async fn closed_journal_prevents_native_rewind_dispatch() {
-    use omgui_session::rewind;
-    let dir = tempfile::tempdir().unwrap();
-    let lib = library(dir.path());
-    let turns = two_turns(&lib, &EchoAdapter::default()).await;
-    let live = lib.open("s1").unwrap();
+    let (_dir, _lib, live, turns, _) = rewind_session("echo").await;
     let seq = live.writer.seq();
     live.journal.close().unwrap();
     let mut native_calls = 0;
@@ -563,11 +550,7 @@ async fn closed_journal_prevents_native_rewind_dispatch() {
 
 #[tokio::test]
 async fn staged_destination_draft_survives_restart_without_a_native_rewind() {
-    use omgui_session::rewind::{self, Recovery};
-    let dir = tempfile::tempdir().unwrap();
-    let lib = library(dir.path());
-    let turns = two_turns(&lib, &EchoAdapter::default()).await;
-    let live = lib.open("s1").unwrap();
+    let (_dir, lib, live, turns, _) = rewind_session("echo").await;
     rewind::stage_draft(&live, "fresh destination").unwrap();
     assert!(rewind::stage_draft(&live, "overwrite").is_err());
     lib.fork("s1", live.writer.seq(), "fork").unwrap();
@@ -577,8 +560,7 @@ async fn staged_destination_draft_survives_restart_without_a_native_rewind() {
     let fork = lib.open("fork").unwrap();
     assert!(rewind::recover(&fork).unwrap().is_none(), "editor state belongs to the original session");
     rewind::stage_draft(&fork, "fork draft").unwrap();
-    lib.close("s1").unwrap();
-    let reopened = lib.open("s1").unwrap();
+    let reopened = reopen(&lib);
     let Some(Recovery::Completed { operation, draft }) = rewind::recover(&reopened).unwrap() else { panic!("missing staged draft") };
     assert_eq!(draft, "fresh destination");
     assert!(rewind::checkpoint(&reopened).unwrap().is_none());
@@ -590,13 +572,9 @@ async fn staged_destination_draft_survives_restart_without_a_native_rewind() {
 #[tokio::test]
 async fn rewind_fork_publishes_initialized_identity_and_draft_before_launch() {
     use omgui_harness_runtime::{PreparedRewindFork, VerifiedRewindCheckpoint};
-    use omgui_session::rewind::{self, Recovery};
 
-    let dir = tempfile::tempdir().unwrap();
-    let lib = Arc::new(library(dir.path()));
-    two_turns(&lib, &EchoAdapter::default()).await;
-    let source = lib.open("s1").unwrap();
-    let root = source.writer.with_dom(|dom| dom.root().unwrap().id);
+    let (_dir, lib, source, _, root) = rewind_session("echo").await;
+    let lib = Arc::new(lib);
     source.writer.commit(Draft::set(root, attr::NATIVE_ID, "native-source")).unwrap();
     rewind::stage_draft(&source, "source draft").unwrap();
     let seq = source.writer.seq();
@@ -612,21 +590,14 @@ async fn rewind_fork_publishes_initialized_identity_and_draft_before_launch() {
     assert_eq!(error.code, Errc::Io);
     assert_eq!(lib.ids().unwrap(), ["s1"]);
 
-    let invalid_draft = VerifiedRewindCheckpoint::new(move |_, _| {
-        Ok(PreparedRewindFork::new(
-            vec![Draft::clear(NodeId(u64::MAX), attr::NATIVE_ID)],
-            |_, _, _| panic!("failed initialization cannot launch"),
-        ))
+    let checkpoint = |draft: Draft, reason: &'static str| VerifiedRewindCheckpoint::new(move |_, _| {
+        Ok(PreparedRewindFork::new(vec![draft.clone()], move |_, _, _| panic!("{reason}")))
     });
+    let invalid_draft = checkpoint(Draft::clear(NodeId(u64::MAX), attr::NATIVE_ID), "failed initialization cannot launch");
     assert!(lib.fork_rewind("s1", seq, &config, &invalid_draft, "recovered draft").is_err());
     assert_eq!(lib.ids().unwrap(), ["s1"]);
 
-    let initialized = VerifiedRewindCheckpoint::new(move |_, _| {
-        Ok(PreparedRewindFork::new(
-            vec![Draft::set(root, attr::NATIVE_ID, "native-fork")],
-            |_, _, _| panic!("the fork is never launched in this test"),
-        ))
-    });
+    let initialized = checkpoint(Draft::set(root, attr::NATIVE_ID, "native-fork"), "the fork is never launched in this test");
     let (fork, _, launch) = lib.fork_rewind("s1", seq, &config, &initialized, "recovered draft").unwrap();
     drop(launch);
     assert_eq!(fork.journal.parent().unwrap().session_id, "s1");
@@ -641,21 +612,10 @@ async fn rewind_fork_publishes_initialized_identity_and_draft_before_launch() {
 
 #[tokio::test]
 async fn a_torn_rewind_projection_never_exposes_partial_truncation() {
-    use omgui_harness_api::{RewindBinding, RewindReceipt};
-    use omgui_session::rewind::{self, Recovery};
-
     for after_restart_edit in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let lib = library(dir.path());
-        let turns = two_turns(&lib, &EchoAdapter::default()).await;
-        let live = lib.open("s1").unwrap();
-        let root = live.writer.with_dom(|dom| dom.root().unwrap().id);
+        let (dir, lib, live, turns, root) = rewind_session("echo").await;
         let operation = rewind::begin(&live, live.writer.seq(), turns[0], "unsent").unwrap();
-        let receipt = RewindReceipt {
-            binding: RewindBinding { session_id: "s1".into(), operation_id: operation.to_string(), target: turns[0] },
-            editor_text: "first".into(),
-            root_attrs: vec![("x-test-resume-at".into(), Some("cursor".into()))],
-        };
+        let receipt = receipt(operation, turns[0], "first", Some(("x-test-resume-at", "cursor")));
         rewind::confirm(&live, operation, &receipt).unwrap();
         let confirmed = live.writer.with_dom(Dom::clone);
         let path = dir.path().join("s1/journal.loaj");

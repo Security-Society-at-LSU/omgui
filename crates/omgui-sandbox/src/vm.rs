@@ -1,9 +1,9 @@
 #[path = "platform/vm.rs"]
 mod platform;
 
-use platform::{firecracker, kvm_available};
-use crate::provider::{Availability, Availability::*, Machine, Provider, Sandbox, SandboxSpec, WorkspaceMode, now, program};
-use crate::SandboxKind;
+pub(crate) use platform::firecracker;
+use platform::kvm_available;
+use crate::provider::{Availability, Availability::*, Machine, Sandbox, SandboxSpec, WorkspaceMode, program};
 use omgui_util_api::error::{Errc, Result, fail};
 use omgui_workload::process::NoWindow;
 use omgui_exec::program::which;
@@ -23,7 +23,7 @@ fn guest_file(label: &str, path: &Path) -> std::result::Result<(), String> {
     Ok(())
 }
 
-fn firecracker_status(m: &Machine) -> (Availability, String) {
+pub(crate) fn firecracker_status(m: &Machine) -> (Availability, String) {
     if !platform::KVM_HOST {
         return (Unavailable, "Firecracker needs a Linux x86-64 host with KVM".into());
     }
@@ -38,7 +38,7 @@ fn firecracker_status(m: &Machine) -> (Availability, String) {
     }
 }
 
-fn qemu_status(m: &Machine) -> (Availability, String) {
+pub(crate) fn qemu_status(m: &Machine) -> (Availability, String) {
     if which(QEMU_BIN).is_none() { return (Unavailable, format!("{QEMU_BIN} is not installed")); }
     let Some(disk) = &m.config.vm_disk else {
         return (NotConfigured, "Set a raw x86-64 Linux guest disk that starts the sandbox stub on ttyS0".into());
@@ -53,25 +53,10 @@ fn qemu_status(m: &Machine) -> (Availability, String) {
 }
 
 fn qemu_kvm() -> bool { platform::KVM_HOST && kvm_available() }
-pub(crate) const FIRECRACKER: Provider = Provider {
-    kind: SandboxKind::Firecracker,
-    offered: |m| firecracker_status(m).0 == Ready,
-    describe: |_| "a Firecracker microVM without network; the workspace is copied in and out".into(),
-    probe: |m| now(firecracker_status(&m)),
-    start: |m, spec| Box::pin(firecracker(m, spec)),
-};
 
-pub(crate) const QEMU: Provider = Provider {
-    kind: SandboxKind::Vm,
-    offered: |m| qemu_status(m).0 == Ready,
-    describe: |_| "a QEMU virtual machine; the workspace is copied in and out".into(),
-    probe: |m| now(qemu_status(&m)),
-    start: |m, spec| Box::pin(qemu(m, spec)),
-};
-
-async fn qemu(m: Machine, spec: SandboxSpec) -> Result<Sandbox> {
-    let Some(disk) = m.config.vm_disk else { return fail(Errc::InvalidArgument, "vm: set a guest disk image") };
-    guest_file("Guest disk", &disk).map_err(|e| omgui_util_api::error::err(Errc::InvalidArgument, e))?;
+pub(crate) fn qemu(m: &Machine, spec: SandboxSpec) -> Result<Sandbox> {
+    let Some(disk) = &m.config.vm_disk else { return fail(Errc::InvalidArgument, "vm: set a guest disk image") };
+    guest_file("Guest disk", disk).map_err(|e| omgui_util_api::error::err(Errc::InvalidArgument, e))?;
     let disk = disk.to_str().ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "QEMU disk path must be UTF-8"))?.replace(',', ",,");
     let mut cmd = platform::qemu_command(&program(QEMU_BIN)?);
     let scratch = tempfile::Builder::new().prefix("omgui-qemu-").tempdir()?;
@@ -97,8 +82,7 @@ mod tests {
 
     #[test]
     fn vm_guest_paths_refuse_missing_files_and_directories() {
-        let dir = tempfile::tempdir().unwrap();
-        let image = dir.path().join("guest disk.raw");
+        let (dir, image) = omgui_fs::testing::temporary_path("guest disk.raw");
         assert!(guest_file("Guest disk", &image).is_err());
         assert!(guest_file("Guest disk", dir.path()).is_err());
         assert!(guest_file("Guest disk", Path::new("fixtures/guest.raw")).is_err());

@@ -1,6 +1,8 @@
 use omgui_util_api::error::{Errc, Error, Result, err};
 use tokio_util::sync::CancellationToken;
 
+pub type OwnedTask<T = ()> = tokio_util::task::AbortOnDropHandle<T>;
+
 pub async fn detached<T: Send + 'static, F: Future<Output = Result<T>> + Send + 'static>(work: impl FnOnce(CancellationToken) -> F) -> Result<T> {
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();

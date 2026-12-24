@@ -1,232 +1,182 @@
 use super::model::*;
 use super::parse::{Loader, Scope, emu_attr, pt};
-use super::text::TextLayer;
-use super::xml::{self, Node};
+use super::text::{TextDefaults, anchor};
+use super::theme::tinted;
+use super::xml::Node;
 
-const MEDIUM_STYLE_2: [(&str, &str); 7] = [
-    ("{073A0DAA-6AF3-43AB-8588-CEC1D06C72B9}", "dk1"),
-    ("{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}", "accent1"),
-    ("{21E4AEA4-8DFA-4A89-87EB-49C32662AFE8}", "accent2"),
-    ("{F5AB1C69-6EDB-4FF4-983F-18BD219EF322}", "accent3"),
-    ("{00A15C55-8517-42AA-B614-E9B94910E393}", "accent4"),
-    ("{7DF18680-E054-41AD-8BC1-D1AEF772440D}", "accent5"),
-    ("{93296810-A885-4BE3-A3E7-6D5BEEA58F35}", "accent6"),
+const MEDIUM_STYLES: [(&str, &str, &str); 7] = [
+    ("dk1", "{073A0DAA-6AF3-43AB-8588-CEC1D06C72B9}", "{8EC20E35-A176-4012-BC5E-935CFFF8708E}"),
+    ("accent1", "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}", "{6E25E649-3F16-4E02-A733-19D2CDBF48F0}"),
+    ("accent2", "{21E4AEA4-8DFA-4A89-87EB-49C32662AFE8}", "{85BE263C-DBD7-4A20-BB59-AAB30ACAA65A}"),
+    ("accent3", "{F5AB1C69-6EDB-4FF4-983F-18BD219EF322}", "{EB344D84-9AFB-497E-A393-DC336BA19D2E}"),
+    ("accent4", "{00A15C55-8517-42AA-B614-E9B94910E393}", "{EB9631B5-78F2-41C9-869B-9F39066F8104}"),
+    ("accent5", "{7DF18680-E054-41AD-8BC1-D1AEF772440D}", "{74C1A8A3-306A-4EB7-A6B1-4F7E0EB9C5D6}"),
+    ("accent6", "{93296810-A885-4BE3-A3E7-6D5BEEA58F35}", "{2A488322-F2BA-4B5B-9748-0D474271808F}"),
 ];
 
-fn medium_style_2(accent: &str) -> Node {
-    let ln = |w: u32| format!(r#"<a:ln w="{w}" cmpd="sng"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln>"#);
-    let fill = |tint: &str| format!(r#"<a:fill><a:solidFill><a:schemeClr val="ACC">{tint}</a:schemeClr></a:solidFill></a:fill>"#);
-    let inner = ln(12700);
-    let all_borders: String =
-        ["left", "right", "top", "bottom", "insideH", "insideV"].iter().map(|s| format!("<a:{s}>{inner}</a:{s}>")).collect();
-    let strong = r#"<a:tcTxStyle b="on"><a:fontRef idx="minor"><a:prstClr val="black"/></a:fontRef><a:schemeClr val="lt1"/></a:tcTxStyle>"#;
-    let band = format!(r#"<a:tcStyle><a:tcBdr/>{}</a:tcStyle>"#, fill(r#"<a:tint val="40000"/>"#));
-    let xml = format!(
-        concat!(
-            r#"<a:tblStyle xmlns:a="a"><a:wholeTbl><a:tcTxStyle><a:fontRef idx="minor"><a:prstClr val="black"/></a:fontRef><a:schemeClr val="dk1"/></a:tcTxStyle>"#,
-            r#"<a:tcStyle><a:tcBdr>{borders}</a:tcBdr>{whole}</a:tcStyle></a:wholeTbl>"#,
-            r#"<a:band1H>{band}</a:band1H><a:band2H><a:tcStyle><a:tcBdr/></a:tcStyle></a:band2H>"#,
-            r#"<a:band1V>{band}</a:band1V><a:band2V><a:tcStyle><a:tcBdr/></a:tcStyle></a:band2V>"#,
-            r#"<a:lastCol>{strong}<a:tcStyle><a:tcBdr/>{solid}</a:tcStyle></a:lastCol>"#,
-            r#"<a:firstCol>{strong}<a:tcStyle><a:tcBdr/>{solid}</a:tcStyle></a:firstCol>"#,
-            r#"<a:lastRow>{strong}<a:tcStyle><a:tcBdr><a:top>{thick}</a:top></a:tcBdr>{solid}</a:tcStyle></a:lastRow>"#,
-            r#"<a:firstRow>{strong}<a:tcStyle><a:tcBdr><a:bottom>{thick}</a:bottom></a:tcBdr>{solid}</a:tcStyle></a:firstRow></a:tblStyle>"#
-        ),
-        borders = all_borders,
-        whole = fill(r#"<a:tint val="20000"/>"#),
-        band = band,
-        strong = strong,
-        solid = fill(""),
-        thick = ln(38100),
-    )
-    .replace("ACC", accent);
-    xml::parse(&xml).expect("the built-in table style is well-formed")
+#[derive(Clone, Copy)]
+struct Position {
+    start: bool,
+    end: bool,
+    first: bool,
+    last: bool,
+    band: Option<usize>,
 }
 
-const MEDIUM_STYLE_3: [(&str, &str); 7] = [
-    ("{8EC20E35-A176-4012-BC5E-935CFFF8708E}", "dk1"),
-    ("{6E25E649-3F16-4E02-A733-19D2CDBF48F0}", "accent1"),
-    ("{85BE263C-DBD7-4A20-BB59-AAB30ACAA65A}", "accent2"),
-    ("{EB344D84-9AFB-497E-A393-DC336BA19D2E}", "accent3"),
-    ("{EB9631B5-78F2-41C9-869B-9F39066F8104}", "accent4"),
-    ("{74C1A8A3-306A-4EB7-A6B1-4F7E0EB9C5D6}", "accent5"),
-    ("{2A488322-F2BA-4B5B-9748-0D474271808F}", "accent6"),
-];
-
-fn medium_style_3(accent: &str) -> Node {
-    let ln = |w: u32| format!(r#"<a:ln w="{w}" cmpd="sng"><a:solidFill><a:schemeClr val="dk1"/></a:solidFill></a:ln>"#);
-    let fill = |color: &str| format!(r#"<a:fill><a:solidFill>{color}</a:solidFill></a:fill>"#);
-    let strong = r#"<a:tcTxStyle b="on"><a:fontRef idx="minor"><a:prstClr val="black"/></a:fontRef><a:schemeClr val="lt1"/></a:tcTxStyle>"#;
-    let band = format!(r#"<a:tcStyle><a:tcBdr/>{}</a:tcStyle>"#, fill(r#"<a:schemeClr val="dk1"><a:tint val="20000"/></a:schemeClr>"#));
-    let accent_fill = fill(r#"<a:schemeClr val="ACC"/>"#);
-    let xml = format!(
-        concat!(
-            r#"<a:tblStyle xmlns:a="a"><a:wholeTbl><a:tcTxStyle><a:fontRef idx="minor"><a:prstClr val="black"/></a:fontRef><a:schemeClr val="dk1"/></a:tcTxStyle>"#,
-            r#"<a:tcStyle><a:tcBdr><a:top>{rule}</a:top><a:bottom>{rule}</a:bottom></a:tcBdr>{whole}</a:tcStyle></a:wholeTbl>"#,
-            r#"<a:band1H>{band}</a:band1H><a:band2H><a:tcStyle><a:tcBdr/></a:tcStyle></a:band2H>"#,
-            r#"<a:band1V>{band}</a:band1V><a:band2V><a:tcStyle><a:tcBdr/></a:tcStyle></a:band2V>"#,
-            r#"<a:lastCol>{strong}<a:tcStyle><a:tcBdr/>{solid}</a:tcStyle></a:lastCol>"#,
-            r#"<a:firstCol>{strong}<a:tcStyle><a:tcBdr/>{solid}</a:tcStyle></a:firstCol>"#,
-            r#"<a:lastRow><a:tcTxStyle b="on"/><a:tcStyle><a:tcBdr><a:top>{thick}</a:top></a:tcBdr>{whole}</a:tcStyle></a:lastRow>"#,
-            r#"<a:firstRow>{strong}<a:tcStyle><a:tcBdr><a:bottom>{rule}</a:bottom></a:tcBdr>{solid}</a:tcStyle></a:firstRow></a:tblStyle>"#
-        ),
-        rule = ln(25400),
-        thick = ln(50800),
-        whole = fill(r#"<a:schemeClr val="lt1"/>"#),
-        band = band,
-        strong = strong,
-        solid = accent_fill,
-    )
-    .replace("ACC", accent);
-    xml::parse(&xml).expect("the built-in table style is well-formed")
+enum Style<'a> {
+    Xml {
+        whole: Option<&'a Node>,
+        rows: [Option<&'a Node>; 4],
+        cols: [Option<&'a Node>; 4],
+    },
+    Medium { accent: Color, base: Color, band: Color, light: Color, dark: Color, third: bool },
 }
 
-struct Region<'n> {
-    style: &'n Node,
-    rows: (usize, usize),
-    cols: (usize, usize),
-}
-
-impl Loader<'_> {
-    fn table_style(&self, tbl_pr: Option<&Node>) -> Option<Node> {
-        let pr = tbl_pr?;
-        if let Some(inline) = pr.child("tableStyle") {
-            return Some(inline.clone());
+impl Loader<'_, '_> {
+    fn table_style<'a>(table_styles: Option<&'a Node>, s: &Scope<'_>, pr: Option<&'a Node>) -> Option<Style<'a>> {
+        let pr = pr?;
+        let id = pr.child("tableStyleId").map(|n| n.text.trim());
+        let custom = pr.child("tableStyle").or_else(|| {
+            let id = id?;
+            table_styles?.all("tblStyle").find(|style| style.attr("styleId") == Some(id))
+        });
+        if let Some(st) = custom {
+            return Some(Style::Xml {
+                whole: st.child("wholeTbl"),
+                rows: ["band1H", "band2H", "lastRow", "firstRow"].map(|name| st.child(name)),
+                cols: ["band1V", "band2V", "lastCol", "firstCol"].map(|name| st.child(name)),
+            });
         }
-        let id = pr.child("tableStyleId")?.text.trim().to_owned();
-        if let Some(found) = self.table_styles.as_ref().and_then(|t| t.all("tblStyle").find(|s| s.attr("styleId") == Some(&id))) {
-            return Some(found.clone());
-        }
-        MEDIUM_STYLE_2
-            .iter()
-            .find(|(i, _)| i.eq_ignore_ascii_case(&id))
-            .map(|(_, accent)| medium_style_2(accent))
-            .or_else(|| MEDIUM_STYLE_3.iter().find(|(i, _)| i.eq_ignore_ascii_case(&id)).map(|(_, accent)| medium_style_3(accent)))
+        let id = id?;
+        let &(name, _, medium3) = MEDIUM_STYLES.iter().find(|(_, a, b)| a.eq_ignore_ascii_case(id) || b.eq_ignore_ascii_case(id))?;
+        let third = medium3.eq_ignore_ascii_case(id);
+        let accent = s.colors.scheme(name);
+        let light = s.colors.scheme("lt1");
+        let dark = s.colors.scheme("dk1");
+        let base = if third { light } else { tinted(accent, 0.2) };
+        let band = if third { tinted(dark, 0.2) } else { tinted(accent, 0.4) };
+        Some(Style::Medium { accent, base, band, light, dark, third })
     }
 
-    pub(crate) fn table(&self, s: &Scope<'_>, tbl: &Node) -> Table {
-        let columns: Vec<f32> = tbl.child("tblGrid").into_iter().flat_map(|g| g.all("gridCol")).map(|c| emu_attr(c, "w").unwrap_or(0.0)).collect();
+    pub(crate) fn table(&mut self, s: &Scope<'_>, tbl: &Node) -> Table {
+        let columns: Vec<f32> = tbl.items("tblGrid", "gridCol").map(|c| emu_attr(c, "w").unwrap_or(0.0)).collect();
         let pr = tbl.child("tblPr");
         let flag = |name| pr.and_then(|p| p.flag(name)).unwrap_or(false);
-        let style = self.table_style(pr);
-        let rows_xml: Vec<&Node> = tbl.all("tr").collect();
-        let (n, m) = (rows_xml.len(), columns.len().max(rows_xml.iter().map(|r| r.all("tc").count()).max().unwrap_or(0)));
-        let mut regions = Vec::new();
-        if let Some(st) = &style {
-            let all = (0, usize::MAX);
-            let mut add = |name: &str, rows, cols| {
-                if let Some(node) = st.child(name) {
-                    regions.push(Region { style: node, rows, cols });
-                }
-            };
-            add("wholeTbl", all, all);
-            let (first_row, last_row, first_col, last_col) = (flag("firstRow"), flag("lastRow"), flag("firstCol"), flag("lastCol"));
-            if flag("bandRow") {
-                let start = usize::from(first_row);
-                for r in start..n.saturating_sub(usize::from(last_row)) {
-                    add(if (r - start) % 2 == 0 { "band1H" } else { "band2H" }, (r, r), all);
-                }
+        let style = Self::table_style(self.table_styles, s, pr);
+        let rows_xml = tbl.all("tr");
+        let (n, m) = rows_xml.clone().fold((0, columns.len()), |(n, m), row| (n + 1, m.max(row.all("tc").count())));
+        let axis = |count: usize, first, last, banded| {
+            let (header, footer, bands) = (flag(first), flag(last), flag(banded));
+            move |index: usize| {
+                let (start, end) = (index == 0, index + 1 == count);
+                let (first, last) = (start && header, end && footer);
+                let band = (bands && !first && !last).then(|| (index - usize::from(header)) % 2);
+                Position { start, end, first, last, band }
             }
-            if flag("bandCol") {
-                let start = usize::from(first_col);
-                for c in start..m.saturating_sub(usize::from(last_col)) {
-                    add(if (c - start) % 2 == 0 { "band1V" } else { "band2V" }, all, (c, c));
-                }
-            }
-            if last_col && m > 0 {
-                add("lastCol", all, (m - 1, m - 1));
-            }
-            if first_col {
-                add("firstCol", all, (0, 0));
-            }
-            if last_row && n > 0 {
-                add("lastRow", (n - 1, n - 1), all);
-            }
-            if first_row {
-                add("firstRow", (0, 0), all);
-            }
-        }
-        let rows = rows_xml
-            .iter()
-            .enumerate()
-            .map(|(r, tr)| TableRow {
+        };
+        let row = axis(n, "firstRow", "lastRow", "bandRow");
+        let col = axis(m, "firstCol", "lastCol", "bandCol");
+        let rows = rows_xml.enumerate().map(|(r, tr)| {
+            let row = row(r);
+            TableRow {
                 height: emu_attr(tr, "h").unwrap_or(0.0),
-                cells: tr.all("tc").enumerate().map(|(c, tc)| self.cell(s, tc, &regions, r, c, (n, m))).collect(),
-            })
-            .collect();
+                cells: tr.all("tc").enumerate().map(|(c, tc)| self.cell(s, tc, style.as_ref(), row, col(c))).collect(),
+            }
+        }).collect();
         Table { columns, rows }
     }
 
-    fn cell(&self, s: &Scope<'_>, tc: &Node, regions: &[Region<'_>], r: usize, c: usize, (n, m): (usize, usize)) -> TableCell {
-        let applies: Vec<&Region<'_>> = regions
-            .iter()
-            .filter(|g| (g.rows.0..=g.rows.1).contains(&r) && (g.cols.0..=g.cols.1).contains(&c))
-            .collect();
+    fn cell(&mut self, s: &Scope<'_>, tc: &Node, style: Option<&Style<'_>>, row: Position, col: Position) -> TableCell {
         let pr = tc.child("tcPr");
-        let none = Fill::None;
-        let style_fill = applies.iter().rev().find_map(|g| {
-            let st = g.style.child("tcStyle")?;
-            if let Some(f) = st.child("fill") {
-                return self.fill_in(s, s.colors, f, &none);
-            }
-            let r = st.child("fillRef")?;
-            let idx = r.int("idx")?;
-            let entry = s.theme().fills.get((idx - 1).max(0) as usize).filter(|_| idx > 0)?;
-            self.fill_node(s, s.colors.with_placeholder(s.colors.color_in(r)), entry, &none)
-        });
-        let fill = pr.and_then(|p| self.fill_in(s, s.colors, p, &none)).or(style_fill).unwrap_or_default();
-
+        let mut defaults = TextDefaults { list: self.default_text, ..Default::default() };
         let mut borders: [Option<Line>; 4] = Default::default();
-        for g in &applies {
-            let Some(bdr) = g.style.path(&["tcStyle", "tcBdr"]) else { continue };
-            let last_r = g.rows.1.min(n.saturating_sub(1));
-            let last_c = g.cols.1.min(m.saturating_sub(1));
-            let sides = [
-                if c == g.cols.0 { "left" } else { "insideV" },
-                if c == last_c { "right" } else { "insideV" },
-                if r == g.rows.0 { "top" } else { "insideH" },
-                if r == last_r { "bottom" } else { "insideH" },
-            ];
-            for (slot, side) in borders.iter_mut().zip(sides) {
-                if let Some(b) = bdr.child(side) {
-                    *slot = self.border(s, b);
-                }
+        let direct_fill = |loader: &mut Self| pr.and_then(|p| loader.fill_in(s, s.colors, p, &Fill::None));
+        let fill = match style {
+            Some(Style::Medium { accent, base, band, light, dark, third }) => {
+                let strong = row.first || col.first || col.last || (!*third && row.last);
+                let color = if *third && row.last && !row.first {
+                    base
+                } else if strong {
+                    accent
+                } else if row.band == Some(0) || col.band == Some(0) {
+                    band
+                } else {
+                    base
+                };
+                defaults.font = Some(&s.colors.theme.minor);
+                defaults.color = Some(if strong { *light } else { *dark });
+                defaults.bold = (strong || row.last).then_some(true);
+                let widths = if *third {
+                    [0, 0, if row.last { 4 } else if row.start { 2 } else { 0 }, if row.end || row.first { 2 } else { 0 }]
+                } else {
+                    [1, 1, if row.last { 3 } else { 1 }, if row.first { 3 } else { 1 }]
+                };
+                let rule = if *third { *dark } else { *light };
+                borders = widths.map(|w| (w > 0).then(|| Line::new(w as f32, Fill::Solid(rule))));
+                direct_fill(self).unwrap_or(Fill::Solid(*color))
             }
-        }
+            Some(Style::Xml { whole, rows, cols }) => {
+                let applies = [
+                    (*whole, false, false),
+                    (row.band.and_then(|i| rows[i]), true, false),
+                    (col.band.and_then(|i| cols[i]), false, true),
+                    (cols[2].filter(|_| col.last), false, true),
+                    (cols[3].filter(|_| col.first), false, true),
+                    (rows[2].filter(|_| row.last), true, false),
+                    (rows[3].filter(|_| row.first), true, false),
+                ].into_iter().filter_map(|(node, horizontal, vertical)| Some((node?, horizontal, vertical)));
+                let inherited = applies.clone().rev().find_map(|(g, _, _)| {
+                    let st = g.child("tcStyle")?;
+                    if let Some(f) = st.child("fill") {
+                        return self.fill_in(s, s.colors, f, &Fill::None);
+                    }
+                    let (colors, entry) = s.colors.reference(st.child("fillRef")?, &s.colors.theme.fills)?;
+                    self.fill_node(s, colors, entry, &Fill::None)
+                });
+                let fill = direct_fill(self).or(inherited).unwrap_or_default();
+                for (region, horizontal, vertical) in applies {
+                    if let Some(tx) = region.child("tcTxStyle") {
+                        let font_ref = tx.child("fontRef");
+                        let color = s.colors.color_in(tx).or_else(|| font_ref.and_then(|f| s.colors.color_in(f)));
+                        defaults.font = font_ref.and_then(|f| s.colors.theme.font_ref(f)).or(defaults.font);
+                        defaults.color = color.or(defaults.color);
+                        defaults.bold = tx.attr("b").map(|b| b == "on").or(defaults.bold);
+                        defaults.italic = tx.attr("i").map(|i| i == "on").or(defaults.italic);
+                    }
+                    let Some(bdr) = region.path(&["tcStyle", "tcBdr"]) else { continue };
+                    let sides = [
+                        if vertical || col.start { "left" } else { "insideV" },
+                        if vertical || col.end { "right" } else { "insideV" },
+                        if horizontal || row.start { "top" } else { "insideH" },
+                        if horizontal || row.end { "bottom" } else { "insideH" },
+                    ];
+                    for (slot, side) in borders.iter_mut().zip(sides) {
+                        if let Some(b) = bdr.child(side) {
+                            *slot = match b.child("ln") {
+                                Some(ln) => self.line(s, None, [ln]),
+                                None => self.line(s, Some(b), []),
+                            };
+                        }
+                    }
+                }
+                fill
+            }
+            None => direct_fill(self).unwrap_or_default(),
+        };
         if let Some(pr) = pr {
             for (slot, name) in borders.iter_mut().zip(["lnL", "lnR", "lnT", "lnB"]) {
                 if let Some(ln) = pr.child(name) {
-                    *slot = self.line(s, None, &[&wrap_ln(ln)]);
+                    *slot = self.line(s, None, [ln]);
                 }
             }
         }
 
-        let mut layers: Vec<TextLayer<'_>> = self.default_text.iter().map(TextLayer::List).collect();
-        for g in &applies {
-            if let Some(tx) = g.style.child("tcTxStyle") {
-                let font_ref = tx.child("fontRef");
-                layers.push(TextLayer::Font {
-                    font: font_ref.and_then(|f| f.attr("idx")).and_then(|i| match i {
-                        "major" => Some(s.theme().major.clone()),
-                        "minor" => Some(s.theme().minor.clone()),
-                        _ => None,
-                    }),
-                    color: s.colors.color_in(tx).or_else(|| font_ref.and_then(|f| s.colors.color_in(f))),
-                    bold: tx.attr("b").map(|b| b == "on"),
-                    italic: tx.attr("i").map(|i| i == "on"),
-                });
-            }
-        }
         let margin = |name, default: f64| pr.and_then(|p| p.num(name)).map_or(pt(default), pt);
         let margins = (margin("marL", 91_440.0), margin("marR", 91_440.0), margin("marT", 45_720.0), margin("marB", 45_720.0));
         let empty = Node::default();
-        let mut text = self.text_body(s, tc.child("txBody").unwrap_or(&empty), &[], layers);
+        let mut text = self.text_body(s, tc.child("txBody").unwrap_or(&empty), defaults);
         text.body.insets = (margins.0, margins.2, margins.1, margins.3);
-        text.body.anchor = match pr.and_then(|p| p.attr("anchor")) {
-            Some("ctr") => Anchor::Middle,
-            Some("b") => Anchor::Bottom,
-            _ => Anchor::Top,
-        };
+        text.body.anchor = pr.and_then(|p| p.attr("anchor")).map_or(Anchor::Top, anchor);
         if let Some(v) = pr.and_then(|p| p.attr("vert")) {
             text.body.vertical = v.to_owned();
         }
@@ -241,18 +191,6 @@ impl Loader<'_> {
             text,
         }
     }
-
-    fn border(&self, s: &Scope<'_>, side: &Node) -> Option<Line> {
-        if let Some(ln) = side.child("ln") {
-            return self.line(s, None, &[&wrap_ln(ln)]);
-        }
-        let style = Node { name: "style".into(), children: side.all("lnRef").cloned().collect(), ..Node::default() };
-        self.line(s, Some(&style), &[])
-    }
-}
-
-fn wrap_ln(ln: &Node) -> Node {
-    Node { name: "spPr".into(), children: vec![Node { name: "ln".into(), ..ln.clone() }], ..Node::default() }
 }
 
 #[cfg(test)]

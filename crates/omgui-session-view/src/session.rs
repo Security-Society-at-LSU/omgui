@@ -22,21 +22,18 @@ impl SessionSummary {
 
     pub fn project(dom: &Dom) -> Option<(Self, TitleSource)> {
         let root = dom.root().filter(|n| n.kind == ElementKind::Session)?;
-        let mut updated = root.int_attr(attr::CREATED).unwrap_or(0);
+        let id = root.str_attr(attr::ID)?.to_owned();
+        let node = root.str_attr(attr::NODE)?.to_owned();
         let waiting = dom.waiting_decisions().len() != 0;
         let mut first = None;
-        for e in dom.iter() {
-            let activity = match e.kind {
-                ElementKind::Turn => e.int_attr(attr::ENDED),
-                _ if e.is_user_message() => {
-                    first.get_or_insert(e);
-                    Some(e.created)
-                }
-                _ => None,
-            };
-            if let Some(at) = activity { updated = updated.max(at); }
-        }
-        let (id, node) = (root.str_attr(attr::ID)?.to_owned(), root.str_attr(attr::NODE)?.to_owned());
+        let updated = dom.iter().filter_map(|entry| {
+            if entry.is_user_message() {
+                first.get_or_insert(entry);
+                Some(entry.created)
+            } else if entry.kind == ElementKind::Turn {
+                entry.int_attr(attr::ENDED)
+            } else { None }
+        }).fold(root.int_attr(attr::CREATED).unwrap_or(0), i64::max);
         let name = explicit_title(dom);
         let title = name.map_or_else(|| prompt_title(first), str::to_owned);
         let source = TitleSource { prompt: first.map(|e| e.id), named: name.is_some() };

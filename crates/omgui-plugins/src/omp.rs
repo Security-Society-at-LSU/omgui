@@ -1,30 +1,23 @@
-use super::{Installed, Inventory, Listing, Plugin, Source, catalog, proven_dir, read_json};
+use super::{Installed, InstalledRegistry, Inventory, Listing, Plugin, Source, canonical, catalog_reader, proven_dir, read_json};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-
-#[derive(Deserialize)]
-struct InstalledRegistry {
-    version: serde_json::Value,
-    plugins: BTreeMap<String, Vec<InstalledEntry>>,
-}
 
 #[derive(Deserialize)]
 struct InstalledEntry {
     scope: Option<String>,
     version: Option<String>,
-    #[serde(rename = "installPath", default)]
+    #[serde(rename = "installPath")]
     install_path: Option<String>,
-    #[serde(default)]
     enabled: Option<bool>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 struct RuntimeConfig {
     plugins: Option<BTreeMap<String, LockEntry>>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 struct LockEntry {
     enabled: Option<bool>,
 }
@@ -47,7 +40,7 @@ struct Marketplaces {
 struct Marketplace {
     #[serde(default)]
     name: String,
-    #[serde(rename = "catalogPath", default)]
+    #[serde(rename = "catalogPath")]
     catalog_path: Option<String>,
 }
 
@@ -66,8 +59,16 @@ pub(super) struct MarketplacePaths {
     pub root: PathBuf,
 }
 
+pub(super) fn profile() -> String {
+    let name = std::env::var("OMP_PROFILE").or_else(|_| std::env::var("PI_PROFILE")).unwrap_or_default();
+    match name.trim() {
+        "" => "default".into(),
+        trimmed => trimmed.into(),
+    }
+}
+
 pub(super) fn marketplace_paths(home: &Path) -> Result<MarketplacePaths, String> {
-    let profile = std::env::var("OMP_PROFILE").or_else(|_| std::env::var("PI_PROFILE")).unwrap_or_default();
+    let profile = profile();
     let profile = profile_name(&profile).map_err(|()| "Invalid omp profile name.".to_owned())?;
     let base = profiled(home.join(config_dir()), profile);
     let root = xdg_root(&base, profile).unwrap_or_else(|| base.clone());
@@ -75,11 +76,7 @@ pub(super) fn marketplace_paths(home: &Path) -> Result<MarketplacePaths, String>
 }
 
 pub(super) fn marketplace_names(paths: &MarketplacePaths) -> Result<BTreeSet<String>, String> {
-    let mut result = read_json::<Marketplaces>(&paths.root.join("marketplaces.json"));
-    if matches!(result, Ok(None)) && paths.root != paths.base {
-        result = read_json(&paths.base.join("marketplaces.json"));
-    }
-    match result {
+    match registry(&paths.base, &paths.root.join("marketplaces.json")) {
         Ok(None) => Ok(BTreeSet::new()),
         Ok(Some(registry)) if registry.version.as_u64() == Some(1) => {
             Ok(registry.marketplaces.into_iter().map(|marketplace| marketplace.name).filter(|name| !name.is_empty()).collect())
@@ -91,34 +88,24 @@ pub(super) fn marketplace_names(paths: &MarketplacePaths) -> Result<BTreeSet<Str
 
 fn list_at(home: &Path, cwd: &Path, config: &Path, base: &Path, root: &Path) -> Inventory {
     let plugins = root.join("plugins");
-    let mut inventory = Inventory::default();
-    let installs = read_installed(&mut inventory.installed, &plugins, "user");
-    read_runtime(&mut inventory.installed, &plugins, &installs);
+    let mut installed = Listing::default();
+    read_installed(&mut installed, &plugins, "user");
+    read_runtime(&mut installed, &plugins);
     if let Some(project) = project_plugins(cwd, home, &home.join(config), config) {
-        read_installed(&mut inventory.installed, &project, "project");
+        read_installed(&mut installed, &project, "project");
     }
-    if !inventory.installed.notices.is_empty() {
-        inventory.available.notices.push("Install state is incomplete; catalog results may include installed plugins.".into());
-    }
+    let mut inventory = Inventory::from_installed(installed);
     read_marketplaces(&mut inventory, home, base, root);
     inventory
 }
 
-fn read_installed(out: &mut Listing, plugins: &Path, fallback_scope: &str) -> Vec<PathBuf> {
-    let mut installs = Vec::new();
+fn read_installed(out: &mut Listing, plugins: &Path, fallback_scope: &str) {
     let path = plugins.join("installed_plugins.json");
-    let registry = match read_json::<InstalledRegistry>(&path) {
-        Ok(Some(registry)) if registry.version.is_number() => registry,
-        Ok(Some(_)) => {
-            out.notices.push(format!("Ignoring {fallback_scope} omp plugin registry `{}` with an unsupported version.", path.display()));
-            return installs;
-        }
-        Ok(None) => return installs,
-        Err(err) => {
-            out.notices.push(format!("Could not read {fallback_scope} omp plugin registry `{}`: {err}", path.display(), err = err.message));
-            return installs;
-        }
-    };
+    let Some(registry) = out.metadata::<InstalledRegistry<Vec<InstalledEntry>>>(&path, format_args!("{fallback_scope} omp plugin registry `{}`", path.display())) else { return };
+    if !registry.version.is_number() {
+        out.notices.push(format!("Ignoring {fallback_scope} omp plugin registry `{}` with an unsupported version.", path.display()));
+        return;
+    }
     for (id, entries) in registry.plugins {
         if id.is_empty() {
             continue;
@@ -127,84 +114,65 @@ fn read_installed(out: &mut Listing, plugins: &Path, fallback_scope: &str) -> Ve
             let InstalledEntry { scope, version, install_path, enabled } = entry;
             let scope = scope.filter(|scope| scope == "user" || scope == "project").unwrap_or_else(|| fallback_scope.to_owned());
             let local = install_path.and_then(|path| proven_dir(Path::new(&path)));
-            if fallback_scope == "user" && let Some(path) = &local {
-                installs.push(path.clone());
-            }
-            let mut plugin = Plugin::qualified(id.clone(), version, Some(scope));
-            plugin.installed_at(local);
-            plugin.installed = Installed::Yes { enabled: Some(enabled.unwrap_or(true)) };
-            out.rows.push(plugin);
+            out.rows.push(Plugin::installed(id.clone(), version, Some(scope), Some(enabled.unwrap_or(true)), local));
         }
     }
-    installs
 }
 
-fn read_runtime(out: &mut Listing, plugins: &Path, marketplace_installs: &[PathBuf]) {
-    let deps = runtime_file::<Package>(out, &plugins.join("package.json")).dependencies;
-    let lock = runtime_file::<RuntimeConfig>(out, &plugins.join("omp-plugins.lock.json")).plugins.unwrap_or_default();
+fn read_runtime(out: &mut Listing, plugins: &Path) {
+    let label = "omp package metadata";
+    let deps = out.metadata::<Package>(&plugins.join("package.json"), label).unwrap_or_default().dependencies;
+    let lock = out.metadata::<RuntimeConfig>(&plugins.join("omp-plugins.lock.json"), label).and_then(|config| config.plugins).unwrap_or_default();
+    let installs: HashSet<_> = out.rows.iter().filter_map(|row| row.local.clone()).collect();
     let module_dir = plugins.join("node_modules");
     let names: BTreeSet<_> = deps.keys().chain(lock.keys()).collect();
     for name in names.into_iter().filter(|name| package_name(name)) {
         let module = module_dir.join(name);
-        if !deps.contains_key(name) && !marketplace_installs.is_empty()
-            && std::fs::canonicalize(&module).is_ok_and(|path| marketplace_installs.contains(&path)) { continue }
-        match read_json::<Package>(&module.join("package.json")) {
-            Ok(Some(package)) => {
-                let id = package.name.filter(|name| !name.is_empty()).unwrap_or_else(|| name.clone());
-                out.rows.push(Plugin {
-                    name: id.clone(),
-                    id: id.clone(),
-                    version: package.version,
-                    scope: Some("user".into()),
-                    installed: Installed::Yes { enabled: lock.get(name.as_str()).and_then(|entry| entry.enabled) },
-                    source: Some(Source::Npm(id)),
-                    local: proven_dir(&module),
-                    ..Plugin::default()
-                });
-            }
-            Ok(None) => {}
-            Err(err) => out.notices.push(format!("Could not read omp package {name}: {err}", err = err.message)),
+        if !deps.contains_key(name) && !installs.is_empty()
+            && std::fs::canonicalize(&module).is_ok_and(|path| installs.contains(&path)) { continue }
+        if let Some(package) = out.metadata::<Package>(&module.join("package.json"), format_args!("omp package {name}")) {
+            let id = package.name.filter(|name| !name.is_empty()).unwrap_or_else(|| name.clone());
+            out.rows.push(Plugin {
+                name: id.clone(),
+                id: id.clone(),
+                version: package.version,
+                scope: Some("user".into()),
+                installed: Installed::Yes { enabled: lock.get(name.as_str()).and_then(|entry| entry.enabled) },
+                source: Some(Source::Npm(id)),
+                local: proven_dir(&module),
+                ..Plugin::default()
+            });
         }
     }
 }
 
-fn runtime_file<T: serde::de::DeserializeOwned + Default>(out: &mut Listing, path: &Path) -> T {
-    read_json(path).unwrap_or_else(|err| {
-        out.notices.push(format!("Could not read omp package metadata: {err}", err = err.message));
-        None
-    }).unwrap_or_default()
-}
-
 fn package_name(name: &str) -> bool {
-    let valid = |part: &str| !part.is_empty() && part != "." && part != ".." && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte));
+    use super::valid_repo_part as valid;
     match name.strip_prefix('@') {
         Some(scoped) => scoped.split_once('/').is_some_and(|(scope, name)| valid(scope) && valid(name)),
         None => valid(name),
     }
 }
 
+fn registry(base: &Path, path: &Path) -> omgui_util_api::error::Result<Option<Marketplaces>> {
+    match read_json(path) {
+        Ok(None) if path.parent() != Some(base) => read_json(&base.join("marketplaces.json")),
+        result => result,
+    }
+}
+
 fn read_marketplaces(inventory: &mut Inventory, home: &Path, base: &Path, root: &Path) {
     let path = root.join("marketplaces.json");
-    let mut result = read_json::<Marketplaces>(&path);
-    if matches!(result, Ok(None)) && root != base {
-        result = read_json(&base.join("marketplaces.json"));
-    }
-    let registry = match result {
-        Ok(Some(registry)) => registry,
-        Ok(None) => return inventory.available.notices.push("No omp plugin marketplaces are configured.".into()),
-        Err(err) => {
-            inventory.available.notices.push(format!("Could not read omp marketplace registry: {err}", err = err.message));
-            return;
+    let marketplaces = match registry(base, &path) {
+        Ok(Some(registry)) if registry.version.as_u64() != Some(1) => {
+            return inventory.available.notices.push(format!("Ignoring omp marketplace registry `{}` with an unsupported version.", path.display()));
         }
+        Ok(Some(registry)) if !registry.marketplaces.is_empty() => registry.marketplaces,
+        Ok(_) => return inventory.available.notices.push("No omp plugin marketplaces are configured.".into()),
+        Err(err) => return inventory.available.notices.push(format!("Could not read omp marketplace registry: {err}", err = err.message)),
     };
-    if registry.version.as_u64() != Some(1) {
-        inventory.available.notices.push(format!("Ignoring omp marketplace registry `{}` with an unsupported version.", path.display()));
-        return;
-    }
-    if registry.marketplaces.is_empty() {
-        inventory.available.notices.push("No omp plugin marketplaces are configured.".into());
-    }
-    for marketplace in registry.marketplaces {
+    let mut catalog = catalog_reader(&mut inventory.installed.rows);
+    for marketplace in marketplaces {
         if marketplace.name.is_empty() {
             inventory.available.notices.push(format!("Ignoring an unnamed entry in omp marketplace registry `{}`.", path.display()));
             continue;
@@ -218,8 +186,7 @@ fn read_marketplaces(inventory: &mut Inventory, home: &Path, base: &Path, root: 
             inventory.available.notices.push(format!("Invalid catalog path for marketplace {}.", marketplace.name));
             continue;
         }
-        let checkout = catalog_path.parent().map(Path::to_owned);
-        catalog(&mut inventory.available, &catalog_path, &marketplace.name, &mut inventory.installed.rows, checkout.as_deref());
+        catalog(&mut inventory.available, &catalog_path, &marketplace.name, catalog_path.parent());
     }
 }
 
@@ -255,8 +222,6 @@ fn xdg_root(base: &Path, profile: Option<&str>) -> Option<PathBuf> {
     let root = profiled(data.join("omp"), profile);
     root.is_dir().then_some(root)
 }
-
-fn canonical(path: &Path) -> PathBuf { omgui_exec::paths::canonicalize(path).unwrap_or_else(|_| path.to_owned()) }
 
 fn project_plugins(cwd: &Path, home: &Path, user_config: &Path, legacy: &Path) -> Option<PathBuf> {
     let cwd = canonical(cwd);

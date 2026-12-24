@@ -1,143 +1,125 @@
-use omgui_util_api::error::{Context, Errc, Error, Result};
+use omgui_account_api::ModelSettings;
+use omgui_util_api::error::{Context, Errc, Error, OrCode, Result, err, fail};
 use omgui_fs::Snapshot;
 use serde_json::{Map, Value};
-use std::path::Path;
-use std::str::FromStr;
-use toml_edit::{DocumentMut, Item, Table, value};
+use std::{fmt::Display, path::Path};
+use toml_edit::{DocumentMut, Item, Table};
 
 pub trait ConfigDoc: Sized {
-    fn parse(text: &str, what: &str) -> Result<Self>;
-    fn get(&self, path: &[&str]) -> Option<String>;
-    fn set(&mut self, path: &[&str], value: Option<&str>) -> Result<()>;
+    fn parse(text: &str, what: impl Display) -> Result<Self>;
+    fn string(&self, path: &[&str]) -> Option<&str>;
+    fn set(&mut self, what: impl Display, path: &[&str], value: Option<&str>) -> Result<()>;
     fn render(&self) -> String;
 }
 
-pub fn edit_file<D: ConfigDoc>(snapshot: &mut Snapshot, text: &str, edit: impl FnOnce(&mut D) -> Result<()>) -> Result<bool> {
-    let what = snapshot.path().display().to_string();
-    let mut doc = D::parse(text, &what)?;
-    let before = doc.render();
-    edit(&mut doc)?;
-    let after = doc.render();
-    if before == after {
-        return Ok(false);
+pub struct ModelFields {
+    pub effort_key: &'static str,
+    pub efforts: &'static [&'static str],
+    pub default_model: Option<&'static str>,
+}
+
+impl ModelFields {
+    fn load<D: ConfigDoc>(&self, path: &Path) -> Result<(Snapshot, D, ModelSettings)> {
+        let snapshot = Snapshot::load(path).with_context(|| path.display())?;
+        let doc = D::parse(snapshot.text()?, path.display())?;
+        let model = doc.string(&["model"]).filter(|&name| Some(name) != self.default_model).map(str::to_owned);
+        let effort = doc.string(&[self.effort_key]).filter(|e| self.efforts.contains(e)).map(str::to_owned);
+        Ok((snapshot, doc, ModelSettings { model, effort }))
     }
-    D::parse(&after, &what)?;
-    snapshot.save_checked(after.as_bytes())?;
-    Ok(true)
+
+    pub fn read<D: ConfigDoc>(&self, path: &Path) -> Result<ModelSettings> {
+        self.load::<D>(path).map(|(_, _, settings)| settings)
+    }
+
+    pub fn write<D: ConfigDoc>(&self, path: &Path, settings: &ModelSettings) -> Result<()> {
+        if let Some(effort) = settings.effort.as_deref() && !self.efforts.contains(&effort) {
+            return fail(Errc::InvalidArgument, format!("{}: {effort:?} is not one of {}", self.effort_key, self.efforts.join(", ")));
+        }
+        let model = settings.model.as_deref().filter(|&name| Some(name) != self.default_model);
+        if let Some(name) = model { super::validate_model_name("model", name)?; }
+        let (mut snapshot, mut doc, current) = self.load::<D>(path)?;
+        if current == *settings { return Ok(()) }
+        let original = doc.render();
+        if current.model != settings.model { doc.set(path.display(), &["model"], model)?; }
+        if current.effort != settings.effort { doc.set(path.display(), &[self.effort_key], settings.effort.as_deref())?; }
+        let updated = doc.render();
+        if updated == original { return Ok(()) }
+        D::parse(&updated, path.display())?;
+        snapshot.save_checked(updated.as_bytes())
+    }
 }
 
-pub fn load(path: &Path) -> Result<(Snapshot, String)> {
-    let snapshot = Snapshot::load(path).with_context(|| path.display())?;
-    let text = snapshot.text()?.to_owned();
-    Ok((snapshot, text))
+fn not_a(what: impl Display, parent: &str, kind: &str) -> Error {
+    err(Errc::Unsupported, format!("{what}: {parent:?} is not {kind}"))
 }
 
-fn not_a(what: &str, parent: &str, kind: &str) -> Error {
-    omgui_util_api::error::err(Errc::Unsupported, format!("{what}: {parent:?} is not {kind}"))
-}
+const EMPTY_PATH: &str = "empty key path";
 
-fn empty_path() -> Error {
-    omgui_util_api::error::err(Errc::InvalidArgument, "empty key path")
-}
-
-pub struct JsonDoc {
-    pub root: Map<String, Value>,
-    what: String,
-}
+pub type JsonDoc = Map<String, Value>;
+pub type TomlDoc = DocumentMut;
 
 impl ConfigDoc for JsonDoc {
-    fn parse(text: &str, what: &str) -> Result<Self> {
-        let value = if text.trim().is_empty() { Value::Object(Map::new()) } else { serde_json::from_str(text).map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("{what}: {e}")))? };
-        let Value::Object(root) = value else { return Err(not_a(what, "the root", "an object")) };
-        Ok(Self { root, what: what.into() })
+    fn parse(text: &str, what: impl Display) -> Result<Self> {
+        let text = if text.trim().is_empty() { "{}" } else { text };
+        let Value::Object(root) = serde_json::from_str(text).context(&what)? else { return Err(not_a(what, "the root", "an object")) };
+        Ok(root)
     }
 
-    fn get(&self, path: &[&str]) -> Option<String> {
+    fn string(&self, path: &[&str]) -> Option<&str> {
         let (first, rest) = path.split_first()?;
-        let mut item = self.root.get(*first)?;
-        for key in rest {
-            item = item.as_object()?.get(*key)?;
-        }
-        item.as_str().map(str::to_owned)
+        rest.iter().try_fold(self.get(*first)?, |item, key| item.get(*key))?.as_str()
     }
 
-    fn set(&mut self, path: &[&str], value: Option<&str>) -> Result<()> {
-        let (key, parents) = path.split_last().ok_or_else(empty_path)?;
-        let mut map = &mut self.root;
-        for parent in parents {
-            if value.is_none() && !map.contains_key(*parent) {
-                return Ok(());
+    fn set(&mut self, what: impl Display, path: &[&str], value: Option<&str>) -> Result<()> {
+        let [parents @ .., key] = path else { return fail(Errc::InvalidArgument, EMPTY_PATH) };
+        let mut map = self;
+        if let Some(text) = value {
+            for &parent in parents {
+                let item = map.entry(parent).or_insert_with(|| Value::Object(Map::new()));
+                map = item.as_object_mut().ok_or_else(|| not_a(&what, parent, "an object"))?;
             }
-            let item = map.entry((*parent).to_owned()).or_insert_with(|| Value::Object(Map::new()));
-            if value.is_none() && !item.is_object() {
-                return Ok(());
-            }
-            map = item.as_object_mut().ok_or_else(|| not_a(&self.what, parent, "an object"))?;
-        }
-        match value {
-            Some(v) => drop(map.insert((*key).to_owned(), Value::String(v.to_owned()))),
-            None => drop(map.shift_remove(*key)),
+            map.insert((*key).into(), text.into());
+        } else if let Some(parent) = parents.iter().try_fold(map, |map, key| map.get_mut(*key)?.as_object_mut()) {
+            parent.shift_remove(*key);
         }
         Ok(())
     }
 
     fn render(&self) -> String {
-        let mut text = serde_json::to_string_pretty(&self.root).expect("JSON values always serialize");
-        text.push('\n');
-        text
+        serde_json::to_string_pretty(self).expect("JSON values always serialize") + "\n"
     }
-}
-
-pub struct TomlDoc {
-    doc: DocumentMut,
-    what: String,
 }
 
 impl ConfigDoc for TomlDoc {
-    fn parse(text: &str, what: &str) -> Result<Self> {
-        let doc = DocumentMut::from_str(text).map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("{what}: {e}")))?;
-        Ok(Self { doc, what: what.into() })
+    fn parse(text: &str, what: impl Display) -> Result<Self> {
+        text.parse::<DocumentMut>().or_code(Errc::Parse).context(what)
     }
 
-    fn get(&self, path: &[&str]) -> Option<String> {
-        let (first, rest) = path.split_first()?;
-        let mut item = self.doc.get(first)?;
-        for key in rest {
-            item = item.as_table_like()?.get(key)?;
-        }
-        item.as_str().map(str::to_owned)
+    fn string(&self, path: &[&str]) -> Option<&str> {
+        path.iter().try_fold(self.as_item(), |item, key| item.get(*key))?.as_str()
     }
 
-    fn set(&mut self, path: &[&str], setting: Option<&str>) -> Result<()> {
-        let (key, parents) = path.split_last().ok_or_else(empty_path)?;
-        let mut table: &mut dyn toml_edit::TableLike = self.doc.as_table_mut();
+    fn set(&mut self, what: impl Display, path: &[&str], setting: Option<&str>) -> Result<()> {
+        let [parents @ .., key] = path else { return fail(Errc::InvalidArgument, EMPTY_PATH) };
+        let mut table: &mut dyn toml_edit::TableLike = self.as_table_mut();
         for parent in parents {
-            if setting.is_none() && !table.contains_key(parent) {
-                return Ok(());
-            }
-            if !table.contains_key(parent) {
-                table.insert(parent, Item::Table(Table::new()));
-            }
-            let item = table.get_mut(parent).expect("inserted table");
-            if setting.is_none() && !item.is_table_like() {
-                return Ok(());
-            }
-            table = item.as_table_like_mut().ok_or_else(|| not_a(&self.what, parent, "a table"))?;
+            if setting.is_some() && !table.contains_key(parent) { table.insert(parent, Item::Table(Table::new())); }
+            table = match table.get_mut(parent).and_then(Item::as_table_like_mut) {
+                Some(child) => child,
+                None if setting.is_none() => return Ok(()),
+                None => return Err(not_a(what, parent, "a table")),
+            };
         }
-        match (setting, table.get_mut(key).and_then(Item::as_value_mut)) {
-            (Some(text), Some(existing)) => {
-                let decor = existing.decor().clone();
-                *existing = toml_edit::Value::from(text);
-                *existing.decor_mut() = decor;
-            }
-            (Some(text), None) => drop(table.insert(key, value(text))),
-            (None, _) => drop(table.remove(key)),
-        }
+        let Some(text) = setting else { table.remove(key); return Ok(()) };
+        let slot = table.entry(key).or_insert(Item::None);
+        let mut value = toml_edit::Value::from(text);
+        if let Some(old) = slot.as_value_mut() { std::mem::swap(old.decor_mut(), value.decor_mut()); }
+        *slot = Item::Value(value);
         Ok(())
     }
 
     fn render(&self) -> String {
-        self.doc.to_string()
+        self.to_string()
     }
 }
 

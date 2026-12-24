@@ -1,8 +1,8 @@
 use omgui_journal::editor_files::JournalPrompt;
 use super::HARNESS;
-use super::rpc::{AgentRunUpdate, AskAnswer, AskQuestion, AssistantEvent, CompactionResult, Event, Incoming, PromptError, PromptStatus, SubagentLifecycle, SubagentProgress, UiRequest, UiResponse, task_run_results};
-use super::todo::{self, CurrentTodos};
-use omgui_codec::ledger::TurnLedger;
+use super::rpc::{AgentRunUpdate, AskAnswer, AskQuestion, AssistantEvent, CompactionResult, Event, Incoming, PromptError, PromptStatus, SubagentStatus, UiRequest, UiResponse, task_run_results};
+use super::todo;
+use omgui_codec::ledger::{TurnLedger, insert_result, sync_attr};
 use omgui_journal::agent_run::RunDetails;
 use omgui_journal::output::omp_bash_spill;
 use omgui_harness_api::{Answer, Prompt, SessionState};
@@ -52,11 +52,19 @@ struct TextBlock {
 
 fn present_narration(w: &DomWriter, node: NodeId, block: &Json) -> Result<()> {
     if block["type"] != "thinking" || block["narration"] != true { return Ok(()) }
-    if let Some(signature) = block["thinkingSignature"].as_str() {
-        w.set(node, X_THINKING_SIGNATURE, signature)?;
-    }
+    w.set_if_some(node, X_THINKING_SIGNATURE, block["thinkingSignature"].as_str())?;
     w.set(node, X_NARRATION, true)?;
     w.set(node, attr::KIND, MessageKind::Text)
+}
+
+#[derive(Debug)]
+enum Dialog {
+    Select(Vec<String>),
+    Approval { options: Vec<String>, once: usize, session: Option<usize> },
+    Text,
+    Confirm,
+    Ask(Vec<AskQuestion>),
+    Form(super::form::ParsedForm),
 }
 
 #[derive(Debug, Default)]
@@ -69,8 +77,8 @@ struct Open {
     tool_blocks: HashMap<u32, NodeId>,
     last_block: HashMap<Arc<str>, NodeId>,
     last_anonymous: Option<NodeId>,
-    decisions: HashMap<String, NodeId>,
-    requests: HashMap<NodeId, UiRequest>,
+    decisions: HashMap<Arc<str>, NodeId>,
+    requests: HashMap<NodeId, (Arc<str>, Dialog)>,
     blocks: Vec<TextBlock>,
     late_blocks: Vec<TextBlock>,
     typed: Option<String>,
@@ -136,36 +144,38 @@ impl ToolCall {
 
     fn snapshot(&mut self, w: &DomWriter, call: NodeId, args: &Json) -> Result<()> {
         let text = args.to_string();
-        if let Some(input) = &mut self.input {
-            if input.raw {
-                w.set(input.node, attr::FORMAT, "json")?;
-                input.raw = false;
+        let node = match &mut self.input {
+            Some(ToolInput::Snapshot(node)) => return w.reconcile_text(*node, TextUpdate::Final(text.into())),
+            Some(ToolInput::Stream { node, raw }) => {
+                if *raw {
+                    w.set(*node, attr::FORMAT, "json")?;
+                    *raw = false;
+                }
+                w.set_text(*node, text)?;
+                *node
             }
-            if input.snapshot.as_ref() != Some(&text) {
-                w.set_text(input.node, text.as_str())?;
-                input.snapshot = Some(text);
-            }
-        } else {
-            let node = w.insert(call, K::Input, [(attr::FORMAT, "json")], text.as_str())?;
-            self.input = Some(ToolInput { node, snapshot: Some(text), raw: false });
-        }
+            None => w.insert(call, K::Input, [(attr::FORMAT, "json")], text)?,
+        };
+        self.input = Some(ToolInput::Snapshot(node));
         Ok(())
     }
 }
 
 #[derive(Debug)]
-struct ToolInput {
-    node: NodeId,
-    snapshot: Option<String>,
-    raw: bool,
+enum ToolInput {
+    Stream { node: NodeId, raw: bool },
+    Snapshot(NodeId),
 }
 
 #[derive(Clone, Copy)]
 enum RunReport {
-    Lifecycle,
+    Start,
+    Finish,
     Progress { live: bool },
     Task { live: bool },
 }
+
+type UsageAttrs = Vec<(&'static str, Value)>;
 
 #[derive(Debug)]
 struct SubagentJob {
@@ -178,8 +188,7 @@ struct SubagentJob {
     details: RunDetails,
     last_encoded: String,
     shown: Vec<(&'static str, Option<Value>)>,
-    usage: Option<NodeId>,
-    usage_shown: Vec<(&'static str, Value)>,
+    usage: Option<(NodeId, UsageAttrs)>,
     delegates: HashMap<String, NodeId>,
 }
 
@@ -187,40 +196,13 @@ struct SubagentJob {
 struct PendingPrompt {
     id: String,
     prompt: Prompt,
-    first_target: Option<PromptTarget>,
-    later_targets: VecDeque<PromptTarget>,
+    targets: VecDeque<PromptTarget>,
 }
 
 impl PendingPrompt {
-    fn observe_primary(&mut self, target: PromptTarget) {
-        match self.first_target {
-            None => self.first_target = Some(target),
-            Some(PromptTarget::Steer { .. }) => {}
-            Some(_) => self.later_targets.push_back(target),
-        }
+    fn target(&self, agent_invoked: Option<bool>) -> Option<PromptTarget> {
+        self.targets.iter().copied().find(|target| agent_invoked.is_none_or(|agent| target.invokes_agent() == agent))
     }
-
-    fn latest_target_mut(&mut self) -> Option<&mut PromptTarget> {
-        self.later_targets.back_mut().or(self.first_target.as_mut())
-    }
-
-    fn target_for(&self, agent_invoked: bool) -> Option<PromptTarget> {
-        self.first_target.into_iter().chain(self.later_targets.iter().copied())
-            .find(|target| target.invokes_agent() == agent_invoked)
-    }
-
-    fn disprove_primary(&mut self) -> Option<NodeId> {
-        let target = self.first_target.filter(|target| !matches!(target, PromptTarget::Steer { .. }))?;
-        self.first_target = self.later_targets.pop_front();
-        Some(target.delivery().turn())
-    }
-}
-
-#[derive(Debug)]
-struct QueuedPrompt {
-    id: String,
-    prompt: Prompt,
-    local_output: Option<NodeId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -231,47 +213,25 @@ enum PromptTarget {
 }
 
 impl PromptTarget {
-    fn delivery(self) -> DeliveredPrompt {
+    fn position(self) -> (NodeId, u32) {
         match self {
-            Self::Start { turn, .. } | Self::LocalOutput(turn) => DeliveredPrompt::Primary(turn),
-            Self::Steer { turn, .. } => DeliveredPrompt::Steer(turn),
-        }
-    }
-
-    fn index(self) -> u32 {
-        match self {
-            Self::Steer { index, .. } => index,
-            _ => 0,
+            Self::Steer { turn, index } => (turn, index),
+            Self::Start { turn, .. } | Self::LocalOutput(turn) => (turn, 0),
         }
     }
 
     fn invokes_agent(self) -> bool { !matches!(self, Self::LocalOutput(_)) }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum DeliveredPrompt {
-    Primary(NodeId),
-    Steer(NodeId),
-}
-
-impl DeliveredPrompt {
-    fn turn(self) -> NodeId {
-        match self {
-            Self::Primary(turn) | Self::Steer(turn) => turn,
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct Mapper {
-    ledger: TurnLedger<String>,
+    ledger: TurnLedger,
     open: Open,
     subagents: HashMap<String, Vec<SubagentJob>>,
-    queued: VecDeque<QueuedPrompt>,
+    queued: VecDeque<PendingPrompt>,
     pending: Option<PendingPrompt>,
-    delivered: HashMap<String, DeliveredPrompt>,
+    delivered: HashMap<String, PromptTarget>,
     turns: Vec<NodeId>,
-    pub(super) todos: CurrentTodos,
     status_items: BTreeMap<String, String>,
     current_message: Option<String>,
     commands: Option<Json>,
@@ -285,29 +245,25 @@ pub struct Mapper {
 impl Mapper {
     pub fn new(session: NodeId) -> Self {
         let ledger = TurnLedger::new(session);
-        Self { ledger, open: Open::default(), subagents: HashMap::new(), queued: VecDeque::new(), pending: None, delivered: HashMap::new(), turns: Vec::new(), todos: CurrentTodos::default(), status_items: BTreeMap::new(), current_message: None, commands: None, native_output_scope: String::new(), titled: false, rename: Rename::Idle, retrying: None, compaction: None }
+        Self { ledger, open: Open::default(), subagents: HashMap::new(), queued: VecDeque::new(), pending: None, delivered: HashMap::new(), turns: Vec::new(), status_items: BTreeMap::new(), current_message: None, commands: None, native_output_scope: String::new(), titled: false, rename: Rename::Idle, retrying: None, compaction: None }
     }
 
     pub fn apply(&mut self, input: Input, w: &DomWriter) -> Result<Vec<Reply>> {
-        let reply = match input {
+        match input {
             Input::Sent { id, prompt } => {
-                self.pending = Some(PendingPrompt { id, prompt, first_target: None, later_targets: VecDeque::new() });
-                None
+                self.pending = Some(PendingPrompt { id, prompt, targets: VecDeque::new() });
             }
-            Input::Frame(Incoming::Event(event)) => self.event(w, &event).map(|()| None)?,
-            Input::Frame(Incoming::Ui(request)) => match self.auto_reply(&request) {
-                Some(response) => Some(Reply { response, steer: None }),
-                None => self.ui(w, &request).map(|()| None)?,
-            },
-            Input::Frame(Incoming::Audio(_) | Incoming::Exited { .. }) => None,
-        };
-        Ok(reply.into_iter().collect())
-    }
-
-    pub fn answer(&mut self, decision: NodeId, answer: &Answer, w: &DomWriter) -> Result<Option<Reply>> {
-        let reply = self.reply(decision, answer)?;
-        self.answered(w, decision, answer)?;
-        Ok(Some(reply))
+            Input::Frame(Incoming::Event(Event::Unknown(raw))) => self.unknown(w, raw)?,
+            Input::Frame(Incoming::Event(event)) => self.event(w, &event)?,
+            Input::Frame(Incoming::Ui(request)) => {
+                if request.is_dialog() && let Some(value) = self.open.typed.take() && let UiRequest::Input { id, .. } = request {
+                    return Ok(vec![Reply { response: UiResponse::Value { id, value }, steer: None }]);
+                }
+                self.ui(w, request)?;
+            }
+            Input::Frame(Incoming::Audio(_) | Incoming::Exited { .. }) => {}
+        }
+        Ok(Vec::new())
     }
 
     pub fn titled(mut self, titled: bool) -> Self {
@@ -336,7 +292,7 @@ impl Mapper {
 
     fn cancel_subagents(&mut self, w: &DomWriter) -> Result<()> {
         for job in self.subagents.values_mut().flat_map(|v| v.iter_mut()).filter(|job| job.status == JobStatus::Running) {
-            job.apply(w, RunReport::Lifecycle, AgentRunUpdate {
+            job.apply(w, RunReport::Finish, AgentRunUpdate {
                 status: Some(JobStatus::Cancelled),
                 ..AgentRunUpdate::default()
             })?;
@@ -355,7 +311,7 @@ impl Mapper {
     }
 
     pub(super) fn turn(&self) -> Option<NodeId> {
-        self.ledger.turn().map(|t| t.node)
+        self.ledger.active()
     }
 
     pub fn state(&self) -> SessionState {
@@ -366,7 +322,7 @@ impl Mapper {
     }
 
     pub fn withdraw(&mut self, w: &DomWriter, id: &str) -> Result<()> {
-        if let Some(PromptTarget::LocalOutput(turn)) = self.take_pending(id).and_then(|mut pending| pending.latest_target_mut().copied())
+        if let Some(PromptTarget::LocalOutput(turn)) = self.take_pending(id).and_then(|pending| pending.targets.back().copied())
             && self.turn() == Some(turn)
         {
             self.finish(w, TurnStatus::Done)?;
@@ -378,18 +334,14 @@ impl Mapper {
         self.pending.take_if(|pending| pending.id == id)
     }
 
-    fn pop_queued_prompt(&mut self) -> Option<QueuedPrompt> {
-        let index = self.queued.iter().position(|queued| queued.local_output.is_none())?;
+    fn pop_queued_prompt(&mut self) -> Option<PendingPrompt> {
+        let index = self.queued.iter().position(|queued| queued.targets.is_empty())?;
         self.queued.remove(index)
     }
 
     fn expects_command_output(&self) -> bool {
-        let mut queued = self.queued.iter().filter(|queued| queued.local_output.is_none());
-        match (queued.next(), self.pending.as_ref()) {
-            (None, Some(pending)) => pending.prompt.text.starts_with('/'),
-            (Some(prompt), None) => prompt.prompt.text.starts_with('/') && queued.next().is_none(),
-            _ => false,
-        }
+        let mut prompts = self.queued.iter().filter(|p| p.targets.is_empty()).chain(&self.pending);
+        prompts.next().is_some_and(|p| p.prompt.text.starts_with('/')) && prompts.next().is_none()
     }
 
     pub fn reset_after_rewind(&mut self) {
@@ -405,13 +357,13 @@ impl Mapper {
 
     fn open_turn(&mut self, w: &DomWriter, local_output: bool) -> Result<NodeId> {
         self.finish(w, TurnStatus::Done)?;
-        let turn = self.ledger.begin_with(w, None)?;
-        if let Some(QueuedPrompt { id, prompt, .. }) = self.pop_queued_prompt() {
+        let turn = self.ledger.begin(w, None)?;
+        if let Some(PendingPrompt { id, prompt, .. }) = self.pop_queued_prompt() {
             self.journal_prompt(w, turn, &prompt, None)?;
             self.open.echo = true;
             self.open.primary = Some(id);
-        } else if let Some(pending) = &mut self.pending {
-            pending.observe_primary(if local_output {
+        } else if let Some(pending) = &mut self.pending && !matches!(pending.targets.front(), Some(PromptTarget::Steer { .. })) {
+            pending.targets.push_back(if local_output {
                 PromptTarget::LocalOutput(turn)
             } else {
                 PromptTarget::Start { turn, echoed: false }
@@ -423,30 +375,18 @@ impl Mapper {
     }
 
     fn ensure_turn(&mut self, w: &DomWriter) -> Result<NodeId> {
-        if let Some(turn) = self.turn() {
-            if let Some(pending) = &mut self.pending
-                && let Some(target @ PromptTarget::LocalOutput(_)) = pending.latest_target_mut()
-                && matches!(*target, PromptTarget::LocalOutput(node) if node == turn)
-            {
-                *target = PromptTarget::Start { turn, echoed: false };
-            }
-            Ok(turn)
-        } else {
-            self.open_turn(w, false)
+        let Some(turn) = self.turn() else { return self.open_turn(w, false) };
+        if let Some(target) = self.pending.as_mut().and_then(|p| p.targets.back_mut())
+            && matches!(*target, PromptTarget::LocalOutput(node) if node == turn)
+        {
+            *target = PromptTarget::Start { turn, echoed: false };
         }
+        Ok(turn)
     }
 
     fn event(&mut self, w: &DomWriter, event: &Event) -> Result<()> {
-        let command_output = matches!(event, Event::Unknown(raw) if raw["type"] == COMMAND_OUTPUT);
-        if self.rename == Rename::Sent && command_output && matches!(event, Event::Unknown(raw) if raw["text"].as_str().is_some_and(|t| t.starts_with(RENAMED))) {
-            self.rename = Rename::Done;
-            return Ok(());
-        }
-        let needs_turn = matches!(event, Event::MessageStart { .. } | Event::MessageUpdate { .. } | Event::MessageEnd { .. });
-        if needs_turn {
+        if matches!(event, Event::MessageStart { .. } | Event::MessageUpdate { .. } | Event::MessageEnd { .. }) {
             self.ensure_turn(w)?;
-        } else if command_output && self.turn().is_none() && self.expects_command_output() {
-            self.open_turn(w, true)?;
         }
         let session = self.session();
         match event {
@@ -466,9 +406,17 @@ impl Mapper {
             Event::ToolExecutionUpdate { tool_call_id, args, partial_result } => self.tool_update(w, tool_call_id, args.as_ref(), partial_result.as_ref()),
             Event::ToolStreamUpdate { tool_call_id, update } => self.tool_stream_update(w, tool_call_id, update.as_ref()),
             Event::ToolExecutionEnd { tool_call_id, result, is_error } => self.tool_end(w, tool_call_id, result.as_ref(), *is_error),
-            Event::TodoReminder | Event::TodoAutoClear => Ok(()),
-            Event::SubagentLifecycle(l) => self.subagent(w, l),
-            Event::SubagentProgress(progress) => self.subagent_progress(w, progress),
+            Event::SubagentLifecycle(l) => {
+                let report = if l.status == SubagentStatus::Started { RunReport::Start } else { RunReport::Finish };
+                let context = (l.parent_tool_call_id.as_deref(), l.index, l.session_file.as_deref());
+                self.subagent(w, &l.id, Some(&l.agent), context, report, || l.snapshot())
+            }
+            Event::SubagentProgress(p) => {
+                let Some(id) = p.id() else { return Ok(()) };
+                let (status, live) = p.status();
+                let context = (p.parent_tool_call_id.as_deref(), p.index, p.session_file.as_deref());
+                self.subagent(w, id, p.agent.as_deref(), context, RunReport::Progress { live }, || p.snapshot(status))
+            }
             Event::AutoCompactionStart { reason, .. } => self.compaction_start(w, Some(reason.as_str())),
             Event::ManualCompactionStart { mode } => self.compaction_start(w, mode.as_deref()),
             Event::CompactionEnd { result, aborted, skipped, error_message } => self.compaction_end(w, result.as_ref(), *aborted, *skipped, error_message.as_deref()),
@@ -492,7 +440,7 @@ impl Mapper {
                 self.status(w, None, MessageStatus::Done, "ttsr", text).map(drop)
             }
             Event::IrcMessage { message } => {
-                let text = message.get("content").map(|c| super::native::content_text(Some(c))).filter(|s| !s.is_empty()).unwrap_or_else(|| json_text(message));
+                let text = content(message).filter(|s| !s.is_empty()).unwrap_or_else(|| json_text(message));
                 self.status(w, None, MessageStatus::Done, "irc", text).map(drop)
             }
             Event::ExtensionError { extension_path, event, error } => self.status(w, None, MessageStatus::Error, "extension", format!("Extension error ({extension_path} on {event}): {error}")).map(drop),
@@ -529,7 +477,6 @@ impl Mapper {
                 w.set(session, native_attr::OMP_GOAL_TOKENS, tokens)?;
                 w.set(session, native_attr::OMP_GOAL_BUDGET, budget)
             }
-            Event::Unknown(raw) => self.unknown(w, raw),
             _ => Ok(()),
         }
     }
@@ -543,13 +490,14 @@ impl Mapper {
         if self.open.echo {
             self.open.echo = false;
         } else if let Some(turn) = self.turn() {
-            if let Some(QueuedPrompt { id, prompt, .. }) = self.pop_queued_prompt() {
+            if let Some(PendingPrompt { id, prompt, .. }) = self.pop_queued_prompt() {
+                let index = self.open.children;
                 self.journal_prompt(w, turn, &prompt, None)?;
-                self.delivered.insert(id, DeliveredPrompt::Steer(turn));
+                self.delivered.insert(id, PromptTarget::Steer { turn, index });
             } else if let Some(pending) = &mut self.pending {
-                match pending.latest_target_mut() {
+                match pending.targets.back_mut() {
                     Some(PromptTarget::Start { turn: started, echoed }) if *started == turn => *echoed = true,
-                    None => pending.first_target = Some(PromptTarget::Steer { turn, index: self.open.children }),
+                    None => pending.targets.push_back(PromptTarget::Steer { turn, index: self.open.children }),
                     _ => {}
                 }
             }
@@ -578,7 +526,7 @@ impl Mapper {
         }
         if assistant {
             let anonymous = if id.is_none() { self.open.last_anonymous.take() } else { None };
-            if let Some(attrs) = usage(message)
+            if let Some(attrs) = usage(message, || message_model(message))
                 && let Some(target) = id.and_then(|id| self.open.last_block.get(id).copied()).or(anonymous).or(self.turn())
             {
                 self.insert(w, target, K::Usage, attrs, "")?;
@@ -608,7 +556,7 @@ impl Mapper {
                 w.set(call, attr::TOOL, tool)?;
                 tool.clone_into(&mut state.name);
             }
-            if let Some(intent) = intent { w.set(call, attr::TITLE, intent)?; }
+            w.set_if_some(call, attr::TITLE, intent)?;
             w.set(call, attr::STARTED, started)?;
             call
         } else {
@@ -642,12 +590,11 @@ impl Mapper {
         let Some(result) = partial else { return Ok(()) };
         if tool.name == TASK_TOOL { return self.task_results(w, id, result, true); }
         if !tool.live() { return Ok(()) }
-        if let Some(job) = tool.job {
-            if let Some(text) = partial_tool_text(result) { w.set_text(job, text)?; }
-        } else if file_preview_tool(&tool.name)
-            && let Some(text) = edit_diff(&tool.name, result).map(str::to_owned).or_else(|| partial_tool_text(result))
+        let target = tool.job.or_else(|| file_preview_tool(&tool.name).then_some(call));
+        if let Some(node) = target
+            && let Some(text) = edit_diff(&tool.name, result).map(str::to_owned).or_else(|| content(result))
         {
-            w.set_text(call, text)?;
+            w.set_text(node, text)?;
         }
         Ok(())
     }
@@ -674,23 +621,23 @@ impl Mapper {
             w.set(call, attr::ENDED, ended)?;
             if let Some(job) = tool.job { w.set(job, attr::ENDED, ended)?; }
             if let Some(result) = result {
-                let mut attrs = vec![(attr::IS_ERROR, Value::from(is_error))];
-                if !is_error && let Some(diff) = edit_diff(&tool.name, result) {
-                    attrs.push((native_attr::OMP_EDIT_DIFF, diff.into()));
-                }
-                if tool.name == "bash" && let Some(spill) = omp_bash_spill(result) {
-                    let marker = if spill.is_empty() || self.native_output_scope.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{}:{spill}", self.native_output_scope)
-                    };
-                    attrs.push((native_attr::OMP_FULL_OUTPUT, marker.into()));
-                }
-                w.insert(call, K::Result, attrs, tool_text(result))?;
+                let attrs = if tool.name == "bash" {
+                    omp_bash_spill(result).map(|spill| {
+                        let marker = if spill.is_empty() || self.native_output_scope.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}:{spill}", self.native_output_scope)
+                        };
+                        (native_attr::OMP_FULL_OUTPUT, marker.into())
+                    })
+                } else if !is_error {
+                    edit_diff(&tool.name, result).map(|diff| (native_attr::OMP_EDIT_DIFF, diff.into()))
+                } else { None };
+                insert_result(w, call, content(result).unwrap_or_else(|| result.to_string()), Some(is_error), attrs)?;
             }
             tool.status = if is_error { CallStatus::Error } else { CallStatus::Done };
             w.set(call, attr::STATUS, tool.status)?;
-            tool.input.take_if(|input| input.snapshot.is_some());
+            tool.input.take_if(|input| matches!(input, ToolInput::Snapshot(_)));
             if let Some(job) = tool.job {
                 w.set(job, attr::STATUS, if is_error { JobStatus::Error } else { JobStatus::Done })?;
             }
@@ -699,22 +646,28 @@ impl Mapper {
         if tool.name == TASK_TOOL { return self.task_results(w, id, result, false); }
         if tool.name == "todo" && let Some(todos) = todo::tool_snapshot(result, is_error) {
             let root = self.session();
-            self.todos.replace(w, root, todos)?;
+            todo::replace(w, root, todos)?;
         }
         Ok(())
     }
 
-    fn unknown(&mut self, w: &DomWriter, raw: &Json) -> Result<()> {
+    fn unknown(&mut self, w: &DomWriter, mut raw: Json) -> Result<()> {
         if raw["type"] == COMMANDS {
-            let commands = raw.get(commands_key(raw)).unwrap_or(&Json::Null);
-            if self.commands.as_ref() != Some(commands) {
-                let mut raw = raw.clone();
+            let key = commands_key(&raw);
+            if self.commands.as_ref() != Some(&raw[key]) {
                 raw.sort_all_objects();
-                w.ext(self.session(), HARNESS, COMMANDS, raw)?;
-                self.commands = Some(commands.clone());
+                w.ext(self.session(), HARNESS, COMMANDS, &raw)?;
+                self.commands = Some(raw.get_mut(key).map(Json::take).unwrap_or_default());
             }
         } else if raw["type"] == COMMAND_OUTPUT {
             let text = raw["text"].as_str().unwrap_or_default();
+            if self.rename == Rename::Sent && text.starts_with(RENAMED) {
+                self.rename = Rename::Done;
+                return Ok(());
+            }
+            if self.turn().is_none() && self.expects_command_output() {
+                self.open_turn(w, true)?;
+            }
             match self.turn().or_else(|| self.turns.last().copied()) {
                 Some(turn) => {
                     self.insert(w, turn, K::Message, [(attr::ROLE, "assistant"), (attr::KIND, MessageKind::Text.as_str()), (attr::STATUS, MessageStatus::Done.as_str())], text)?;
@@ -798,15 +751,14 @@ impl Mapper {
                 let call = self.insert_call(w, turn, id, tool, block["intent"].as_str(), None)?;
                 let raw = block["customWireName"].is_string();
                 let node = w.insert(call, K::Input, [(attr::FORMAT, if raw { "text" } else { "json" })], "")?;
-                self.open.tools.get_mut(&call).unwrap().input = Some(ToolInput { node, snapshot: None, raw });
+                self.open.tools.get_mut(&call).unwrap().input = Some(ToolInput::Stream { node, raw });
                 self.open.tool_blocks.insert(*content_index, call);
             }
             AssistantEvent::ToolcallDelta { content_index, delta } => {
                 if !delta.is_empty()
-                    && let Some(input) = self.open.tool_blocks.get(content_index).and_then(|call| self.open.tools[call].input.as_ref())
-                    && input.snapshot.is_none()
+                    && let Some(ToolInput::Stream { node, .. }) = self.open.tool_blocks.get(content_index).and_then(|call| self.open.tools[call].input.as_ref())
                 {
-                    w.append(input.node, delta.as_str())?;
+                    w.append(*node, delta.as_str())?;
                 }
             }
             AssistantEvent::ToolcallEnd { content_index, tool_call } => {
@@ -829,88 +781,69 @@ impl Mapper {
         Ok(())
     }
 
-    fn subagent(&mut self, w: &DomWriter, l: &SubagentLifecycle) -> Result<()> {
-        let update = l.snapshot();
-        let status = update.status.expect("lifecycle status");
-        let call_id = l.parent_tool_call_id.as_deref();
-        let session = l.session_file.as_deref();
-        if status == JobStatus::Running {
-            let owner = call_id.unwrap_or(&l.id);
-            if self.subagents.get(&l.id).is_some_and(|jobs| jobs.iter().any(|job| job.status == JobStatus::Running && job.owner == owner)) {
-                return Ok(());
-            }
-            self.ensure_turn(w)?;
-        } else if self.subagents.contains_key(&l.id) {
-            if let Some(job) = self.select_job(w, &l.id, call_id, l.index, session, RunReport::Lifecycle)? {
-                job.apply(w, RunReport::Lifecycle, update)?;
-            }
-            return Ok(());
-        }
-        self.create_subagent_job(w, &l.id, &l.agent, status, (call_id, session), update.details).map(drop)
-    }
-
-    fn subagent_progress(&mut self, w: &DomWriter, progress: &SubagentProgress) -> Result<()> {
-        let Some(id) = progress.id() else { return Ok(()) };
-        let call_id = progress.parent_tool_call_id.as_deref();
-        let session = progress.session_file.as_deref();
-        if !self.subagents.contains_key(id) {
-            let Some(agent) = progress.agent.as_deref() else { return Ok(()) };
-            let mut update = progress.snapshot();
-            let status = update.status.unwrap_or(JobStatus::Running);
-            let pending = update.details.pending.take();
-            let job = self.create_subagent_job(w, id, agent, status, (call_id, session), take(&mut update.details))?;
-            job.details.pending = pending;
-            return job.publish(w, update, pending.is_some(), status != JobStatus::Running);
-        }
-        let report = RunReport::Progress { live: progress.is_live() };
-        if let Some(job) = self.select_job(w, id, call_id, progress.index, session, report)? {
-            job.apply(w, report, progress.snapshot())?;
-        }
-        Ok(())
-    }
-
     fn task_results(&mut self, w: &DomWriter, call_id: &str, result: &Json, partial: bool) -> Result<()> {
         for (id, update) in task_run_results(result) {
             let live = update.status.is_none_or(|s| s == JobStatus::Running);
             if partial && live && update.details.result.is_none() { continue; }
-            let report = RunReport::Task { live };
-            if let Some(job) = self.select_job(w, id, Some(call_id), update.details.index, None, report)? {
-                job.apply(w, report, update)?;
-            }
+            self.subagent(w, id, None, (Some(call_id), update.details.index, None), RunReport::Task { live }, || update)?;
         }
         Ok(())
     }
 
-    fn create_subagent_job(&mut self, w: &DomWriter, id: &str, agent: &str, status: JobStatus, (call_id, session_file): (Option<&str>, Option<&str>), details: RunDetails) -> Result<&mut SubagentJob> {
-        let mut attrs = vec![(attr::KIND, Value::from("subagent")), (attr::STATUS, status.into()), (attr::ID, id.into()), (attr::AGENT, agent.into()), (attr::STARTED, w.now().into())];
-        attrs.extend((status != JobStatus::Running).then(|| (attr::ENDED, w.now().into())));
-        attrs.extend(details.description.as_deref().filter(|t| !t.trim().is_empty()).map(|t| (attr::TITLE, t.into())));
-        let session = session_file.filter(|s| !s.trim().is_empty()).map(str::to_owned);
-        attrs.extend(session.as_deref().map(|s| (native_attr::OMP_SESSION_FILE, s.into())));
-        let call = call_id.and_then(|c| self.open.calls.get(c).copied());
-        attrs.extend(call.map(|c| (attr::CALL, c.into())));
-        let parent = self.turn().unwrap_or_else(|| self.session());
-        let node = self.insert(w, parent, K::Job, attrs, details.description.as_deref().unwrap_or(""))?;
-        let encoded = details.encode();
-        w.set(node, attr::RUN_DETAILS, encoded.as_str())?;
-        let turn = self.turn();
-        let owner = call_id.unwrap_or(id).to_owned();
-        let jobs = self.subagents.entry(id.to_owned()).or_default();
-        jobs.push(SubagentJob { node, status, owner, turn, call, session, details, last_encoded: encoded, shown: Vec::new(), usage: None, usage_shown: Vec::new(), delegates: HashMap::new() });
-        Ok(jobs.last_mut().expect("just inserted"))
-    }
-
-    fn select_job(&mut self, w: &DomWriter, id: &str, call_id: Option<&str>, index: Option<i64>,
-        session_file: Option<&str>, report: RunReport) -> Result<Option<&mut SubagentJob>> {
+    fn subagent(&mut self, w: &DomWriter, id: &str, agent: Option<&str>,
+        (call_id, index, session_file): (Option<&str>, Option<i64>, Option<&str>),
+        report: RunReport, snapshot: impl FnOnce() -> AgentRunUpdate) -> Result<()> {
+        let owner = call_id.unwrap_or(id);
+        let starting = matches!(report, RunReport::Start);
+        if starting {
+            if self.subagents.get(id).is_some_and(|jobs| jobs.iter().any(|job| job.status == JobStatus::Running && job.owner == owner)) {
+                return Ok(());
+            }
+            self.ensure_turn(w)?;
+        }
         let turn = self.turn();
         let call = call_id.and_then(|c| self.open.calls.get(c).copied());
         let session = session_file.filter(|s| !s.trim().is_empty());
-        let Some(jobs) = self.subagents.get_mut(id) else { return Ok(None) };
+        if !starting && let Some(jobs) = self.subagents.get_mut(id) {
+            if let Some(job) = Self::select_job(w, jobs, turn, (call_id, call), index, session, report)? {
+                job.apply(w, report, snapshot())?;
+            }
+            return Ok(());
+        }
+        let Some(agent) = agent else { return Ok(()) };
+        let mut update = snapshot();
+        let status = update.status.unwrap_or(JobStatus::Running);
+        let mut details = take(&mut update.details);
+        let pending = details.pending.take();
+        let mut attrs = vec![(attr::KIND, Value::from("subagent")), (attr::STATUS, status.into()), (attr::ID, id.into()), (attr::AGENT, agent.into()), (attr::STARTED, w.now().into())];
+        attrs.extend((status != JobStatus::Running).then(|| (attr::ENDED, w.now().into())));
+        attrs.extend(details.description.as_deref().filter(|t| !t.trim().is_empty()).map(|t| (attr::TITLE, t.into())));
+        attrs.extend(session.map(|s| (native_attr::OMP_SESSION_FILE, s.into())));
+        attrs.extend(call.map(|c| (attr::CALL, c.into())));
+        let parent = turn.unwrap_or_else(|| self.session());
+        let node = self.insert(w, parent, K::Job, attrs, details.description.as_deref().unwrap_or(""))?;
+        let encoded = details.encode();
+        w.set(node, attr::RUN_DETAILS, encoded.as_str())?;
+        let jobs = self.subagents.entry(id.to_owned()).or_default();
+        let job = jobs.push_mut(SubagentJob {
+            node, status, owner: owner.to_owned(), turn, call, session: session.map(str::to_owned),
+            details, last_encoded: encoded, shown: Vec::new(), usage: None, delegates: HashMap::new(),
+        });
+        if matches!(report, RunReport::Progress { .. }) {
+            job.details.pending = pending;
+            job.publish(w, update, pending.is_some(), status != JobStatus::Running)?;
+        }
+        Ok(())
+    }
+
+    fn select_job<'a>(w: &DomWriter, jobs: &'a mut [SubagentJob], turn: Option<NodeId>,
+        (call_id, call): (Option<&str>, Option<NodeId>), index: Option<i64>, session: Option<&str>,
+        report: RunReport) -> Result<Option<&'a mut SubagentJob>> {
         if call.is_none() && call_id.is_some_and(|c| !jobs.iter().any(|job| job.owner == c)) {
             return Ok(None);
         }
         let evidence = call_id.is_some() || session.is_some() || index.is_some();
-        let closing = matches!(report, RunReport::Lifecycle);
+        let closing = matches!(report, RunReport::Finish);
         let live = matches!(report, RunReport::Progress { live: true } | RunReport::Task { live: true });
         let mut call_seen = call.is_none();
         let mut session_seen = session.is_none();
@@ -955,10 +888,10 @@ impl Mapper {
         Ok(Some(job))
     }
 
-    fn ui(&mut self, w: &DomWriter, request: &UiRequest) -> Result<()> {
+    fn ui(&mut self, w: &DomWriter, request: UiRequest) -> Result<()> {
         if !request.is_dialog() {
-            return match request {
-                UiRequest::Cancel { target_id, .. } => match self.open.decisions.get(target_id).copied() {
+            return match &request {
+                UiRequest::Cancel { target_id, .. } => match self.open.decisions.get(target_id.as_str()).copied() {
                     Some(id) => {
                         self.open.requests.remove(&id);
                         self.ledger.answered(id);
@@ -966,42 +899,43 @@ impl Mapper {
                     }
                     None => Ok(()),
                 },
-                UiRequest::Notify { message, notify_type, .. } => self.ext(w, "notice", &json!({"level":notify_type,"message":message,"source":"extension"})),
+                UiRequest::Notify { message, notify_type, .. } => self.ext(w, "notice", json!({"level":notify_type,"message":message,"source":"extension"})),
                 UiRequest::SetStatus { status_key, status_text, .. } => {
-                    let key = format!("s:{status_key}");
-                    match status_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        Some(text) => { self.status_items.insert(key, text.to_owned()); }
-                        None => { self.status_items.remove(&key); }
-                    }
-                    self.sync_status(w)
+                    self.set_status(w, format!("s:{status_key}"), status_text.as_deref().unwrap_or_default().trim().to_owned())
                 }
                 UiRequest::SetWidget { widget_key, widget_lines, .. } => {
-                    let key = format!("w:{widget_key}");
                     let joined = widget_lines.as_deref().unwrap_or_default().iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-                    if joined.is_empty() { self.status_items.remove(&key); } else { self.status_items.insert(key, joined); }
-                    self.sync_status(w)
+                    self.set_status(w, format!("w:{widget_key}"), joined)
                 }
                 UiRequest::SetTitle { title, .. } => {
                     self.titled = true;
                     w.set(self.session(), attr::TITLE, title.as_str())
                 }
                 UiRequest::SetEditorText { text, .. } => self.insert(w, self.turn().unwrap_or(self.session()), K::Ext, [(attr::HARNESS, HARNESS), (attr::TYPE, "set_editor_text")], text.as_str()).map(drop),
-                UiRequest::OpenUrl { url, launch_url, instructions, .. } => self.ext(w, "open_url", &json!({"url":url,"launchUrl":launch_url,"instructions":instructions})),
+                UiRequest::OpenUrl { url, launch_url, instructions, .. } => self.ext(w, "open_url", json!({"url":url,"launchUrl":launch_url,"instructions":instructions})),
                 _ => Ok(()),
             };
         }
         let turn = self.ensure_turn(w)?;
-        let mut default_values: Vec<String> = Vec::new();
-        let mut fields_schema: Option<String> = None;
+        let id = Arc::<str>::from(request.id());
+        let mut default_value = None;
+        let mut fields_schema = None;
         let mut session_scope: Option<String> = None;
-        let (kind, title, body, options, multi, timeout) = match request {
-            UiRequest::Select { title, options, option_details, initial_index, selection_marker, checked_indices, markable_count, timeout, .. } => match Approval::of(options) {
-                Some(approval) => {
-                    session_scope = approval.scope.as_ref().map(SessionScope::journal);
-                    (DecisionKind::Approval, title.lines().next().unwrap_or_default().to_owned(), title.clone(), approval.answers(), false, *timeout)
+        let (kind, title, body, options, multi, timeout, dialog) = match request {
+            UiRequest::Select { title, options, option_details, initial_index, selection_marker, checked_indices, markable_count, timeout, .. } => match approval_choices(&options) {
+                Some((once, session)) => {
+                    session_scope = session.map(|index| match options[index].as_str() {
+                        "Approve File" => "file".into(),
+                        "Approve" => "target".into(),
+                        label => label.strip_prefix("Approve Directory: ").map_or_else(|| "tool".into(), |path| format!("directory: {path}")),
+                    });
+                    let choices = [Some(answer::ALLOW_ONCE), session.map(|_| answer::ALLOW_SESSION), Some(answer::DENY)]
+                        .into_iter().flatten().map(str::to_owned).collect();
+                    let dialog = Dialog::Approval { options, once, session };
+                    (DecisionKind::Approval, title.lines().next().unwrap_or_default().to_owned(), title, choices, false, timeout, dialog)
                 }
                 None => {
-                    if let Some(opt) = initial_index.and_then(|i| options.get(i)) { default_values.push(opt.clone()); }
+                    default_value = initial_index.and_then(|i| options.get(i)).cloned();
                     let mut extra: Vec<String> = options.iter().enumerate().filter_map(|(i, opt)| {
                         let desc = option_details.get(i)?.description.as_deref()?.trim();
                         (!desc.is_empty()).then(|| format!("{opt} — {desc}"))
@@ -1012,184 +946,165 @@ impl Mapper {
                         if !checked.is_empty() { extra.push(format!("Checked: {}", checked.join(", "))); }
                     }
                     let body = if extra.is_empty() { title.clone() } else { format!("{title}\n\n{}", extra.join("\n")) };
-                    (DecisionKind::Question, title.clone(), body, options.clone(), false, *timeout)
+                    (DecisionKind::Question, title, body, options.clone(), false, timeout, Dialog::Select(options))
                 }
             },
-            UiRequest::Confirm { title, message, timeout, .. } => (DecisionKind::Approval, title.clone(), message.clone(), vec!["yes".into(), "no".into()], false, *timeout),
-            UiRequest::Input { title, timeout, .. } => (DecisionKind::Question, title.clone(), title.clone(), Vec::new(), false, *timeout),
-            UiRequest::Editor { title, prefill, .. } => (DecisionKind::Plan, title.clone(), prefill.clone().unwrap_or_default(), Vec::new(), false, None),
+            UiRequest::Confirm { title, message, timeout, .. } => (DecisionKind::Approval, title, message, vec!["yes".into(), "no".into()], false, timeout, Dialog::Confirm),
+            UiRequest::Input { title, timeout, .. } => (DecisionKind::Question, title.clone(), title, Vec::new(), false, timeout, Dialog::Text),
+            UiRequest::Editor { title, prefill, .. } => (DecisionKind::Plan, title, prefill.unwrap_or_default(), Vec::new(), false, None, Dialog::Text),
             UiRequest::Ask { questions, timeout, .. } => match questions.as_slice() {
-                [q] => (DecisionKind::Question, q.header.clone().unwrap_or_else(|| q.question.clone()), q.question.clone(), labels(q), q.multi, *timeout),
+                [q] => (DecisionKind::Question, q.header.clone().unwrap_or_else(|| q.question.clone()), q.question.clone(), labels(q), q.multi, timeout, Dialog::Ask(questions)),
                 _ => {
-                    fields_schema = Some(form_fields(questions));
-                    (DecisionKind::Form, "Questions".into(), questions.iter().map(|q| q.question.as_str()).collect::<Vec<_>>().join("\n"), Vec::new(), false, *timeout)
+                    fields_schema = Some(form_fields(&questions));
+                    (DecisionKind::Form, "Questions".into(), questions.iter().map(|q| q.question.as_str()).collect::<Vec<_>>().join("\n"), Vec::new(), false, timeout, Dialog::Ask(questions))
                 }
             },
             UiRequest::Form { html, timeout, .. } => {
-                let parsed = super::form::parse(html);
-                fields_schema = Some(parsed.schema);
-                let title = parsed.title.unwrap_or_else(|| "Form".into());
-                (DecisionKind::Form, title, parsed.body, Vec::new(), false, *timeout)
+                let mut form = super::form::parse(&html);
+                fields_schema = Some(take(&mut form.schema));
+                let title = form.title.take().unwrap_or_else(|| "Form".into());
+                (DecisionKind::Form, title, take(&mut form.body), Vec::new(), false, timeout, Dialog::Form(form))
             }
             _ => return Ok(()),
         };
-        let call = if kind == DecisionKind::Approval && matches!(request, UiRequest::Select { .. }) {
+        let call = if matches!(dialog, Dialog::Approval { .. }) {
             self.approval_call(&title)
         } else { None };
-        let mut attrs = vec![(attr::KIND, kind.into()), (attr::STATUS, DecisionStatus::Waiting.into()), (attr::REQUEST_ID, request.id().into()), (attr::TITLE, title.into()), (attr::OPTIONS, options.into()), (attr::MULTI, multi.into())];
+        let mut attrs = vec![(attr::KIND, kind.into()), (attr::STATUS, DecisionStatus::Waiting.into()), (attr::REQUEST_ID, id.as_ref().into()), (attr::TITLE, title.into()), (attr::OPTIONS, options.into()), (attr::MULTI, multi.into())];
         attrs.extend(call.map(|call| (attr::CALL, call.into())));
         attrs.extend(session_scope.map(|scope| (attr::SESSION_SCOPE, Value::from(scope))));
         attrs.extend(timeout.map(|t| (attr::TIMEOUT_MS, Value::Int(t as i64))));
-        if !default_values.is_empty() {
-            attrs.push((attr::DEFAULT, default_values.into()));
-        }
-        if let Some(schema) = fields_schema {
-            attrs.push((attr::FIELDS, schema.into()));
-        }
+        attrs.extend(default_value.map(|v| (attr::DEFAULT, vec![v].into())));
+        attrs.extend(fields_schema.map(|schema| (attr::FIELDS, schema.into())));
         let node = self.insert(w, turn, K::Decision, attrs, body)?;
-        self.open.decisions.insert(request.id().to_owned(), node);
-        self.open.requests.insert(node, request.clone());
+        self.open.decisions.insert(id.clone(), node);
+        self.open.requests.insert(node, (id, dialog));
         self.ledger.wait(node);
         w.set(turn, attr::STATUS, TurnStatus::Waiting)
     }
 
     fn approval_call(&self, title: &str) -> Option<NodeId> {
         let tool = title.strip_prefix("Allow tool: ")?;
-        let mut matching = self.open.tools.iter().filter_map(|(&call, state)| {
-            (state.status == CallStatus::Running && state.name == tool).then_some(call)
-        });
-        let call = matching.next()?;
+        let mut matching = self.open.tools.iter().filter(|(_, state)| state.status == CallStatus::Running && state.name == tool);
+        let (&call, _) = matching.next()?;
         matching.next().is_none().then_some(call)
     }
 
-    fn sync_status(&self, w: &DomWriter) -> Result<()> {
+    fn set_status(&mut self, w: &DomWriter, key: String, value: String) -> Result<()> {
+        if value.is_empty() {
+            self.status_items.remove(&key);
+        } else {
+            self.status_items.insert(key, value);
+        }
         let text = self.status_items.values().map(String::as_str).collect::<Vec<_>>().join(" · ");
         if text.is_empty() { w.clear(self.session(), attr::STATUS) } else { w.set(self.session(), attr::STATUS, text.as_str()) }
     }
 
-    fn reply(&self, decision: NodeId, answer: &Answer) -> Result<Reply> {
+    fn reply(&self, decision: NodeId, answer: &Answer) -> Result<(Reply, Option<String>)> {
         let unknown_decision = || omgui_util_api::error::err(Errc::NotFound, format!("unknown decision {decision}"));
-        let request = self.open.requests.get(&decision).ok_or_else(unknown_decision)?;
-        let id = request.id().to_owned();
-        let cancelled = |id: String| if answer.by == "timeout" { UiResponse::TimedOut { id } } else { UiResponse::Cancelled { id } };
+        let (id, dialog) = self.open.requests.get(&decision).ok_or_else(unknown_decision)?;
+        let cancelled = || if answer.by == "timeout" { UiResponse::TimedOut { id: id.to_string() } } else { UiResponse::Cancelled { id: id.to_string() } };
         let first = answer.values.first().map(String::as_str);
         let unknown = || omgui_util_api::error::err(Errc::InvalidArgument, format!("`{}` isn't an answer to this decision", first.unwrap_or_default()));
-        let value = |id: String, value: &str| UiResponse::Value { id, value: value.to_owned() };
-        let (response, approval) = match request {
-            UiRequest::Select { options, .. } => match (Approval::of(options), first) {
-                (_, None) => (cancelled(id), false),
-                (None, _) if answer.by == "timeout" => (cancelled(id), false),
-                (Some(approval), Some(v)) => (value(id, approval.label(v).ok_or_else(unknown)?), true),
-                (None, Some(v)) if !options.iter().any(|o| o == v) && options.iter().any(|o| o == OTHER) => (value(id, OTHER), false),
-                (None, Some(v)) => (value(id, v), false),
+        let value = |value: &str| UiResponse::Value { id: id.to_string(), value: value.to_owned() };
+        let mut typed = None;
+        let (response, approval) = match dialog {
+            Dialog::Approval { options, once, session } => match first {
+                None => (cancelled(), false),
+                Some(choice) => {
+                    let label: &str = match choice {
+                        answer::ALLOW_ONCE => &options[*once],
+                        answer::ALLOW_SESSION => &options[session.ok_or_else(unknown)?],
+                        answer::DENY => "Deny",
+                        _ if options.iter().any(|label| label == choice) => choice,
+                        _ => return Err(unknown()),
+                    };
+                    (value(label), true)
+                }
             },
-            UiRequest::Input { .. } | UiRequest::Editor { .. } => (first.map_or_else(|| cancelled(id.clone()), |v| value(id.clone(), v)), false),
-            UiRequest::Confirm { .. } => (UiResponse::Confirmed { id, confirmed: matches!(first, Some(answer::ALLOW_ONCE | answer::ALLOW_SESSION | answer::APPROVE | "yes" | "true")) }, true),
-            UiRequest::Ask { questions, .. } => (ask_answers(questions, &answer.values).map_or_else(|| cancelled(id.clone()), |answers| UiResponse::Answers { id: id.clone(), answers }), false),
-            UiRequest::Form { html, .. } => match super::form::parse(html).reply(&answer.values)? {
-                Some(data) => (UiResponse::Data { id, data }, false),
-                None => (cancelled(id), false),
-            },
-            _ => return Err(unknown_decision()),
+            Dialog::Select(options) => {
+                let response = first.map_or_else(cancelled, |v| {
+                    let other = !options.iter().any(|o| o == v) && options.iter().any(|o| o == OTHER);
+                    typed = other.then(|| v.to_owned());
+                    if answer.by == "timeout" { cancelled() } else { value(if other { OTHER } else { v }) }
+                });
+                (response, false)
+            }
+            Dialog::Text => (first.map_or_else(cancelled, value), false),
+            Dialog::Confirm => (UiResponse::Confirmed { id: id.to_string(), confirmed: matches!(first, Some(answer::ALLOW_ONCE | answer::ALLOW_SESSION | answer::APPROVE | "yes" | "true")) }, true),
+            Dialog::Ask(questions) => (ask_answers(questions, &answer.values).map_or_else(cancelled, |answers| UiResponse::Answers { id: id.to_string(), answers }), false),
+            Dialog::Form(form) => (form.reply(&answer.values)?.map_or_else(cancelled, |data| UiResponse::Data { id: id.to_string(), data }), false),
         };
         let reason = answer.reason.as_deref().map(str::trim).filter(|reason| !reason.is_empty());
         let steer = reason.filter(|_| approval && first == Some(answer::DENY)).map(|reason| format!("I denied that tool call: {reason}"));
-        Ok(Reply { response, steer })
-    }
-    fn answered(&mut self, w: &DomWriter, id: NodeId, answer: &Answer) -> Result<()> {
-        w.answer(id, answer.values.clone(), &answer.by, answer.reason.as_deref())?;
-        self.ledger.answered(id);
-        self.turn().iter().try_for_each(|turn| w.set(*turn, attr::STATUS, TurnStatus::Running))?;
-        if let Some(UiRequest::Select { options, .. }) = self.open.requests.remove(&id)
-            && let Some(value) = answer.values.first()
-            && Approval::of(&options).is_none()
-            && !options.contains(value)
-            && options.iter().any(|o| o == OTHER)
-        {
-            self.open.typed = Some(value.clone());
-        }
-        Ok(())
+        Ok((Reply { response, steer }, typed))
     }
 
-    fn auto_reply(&mut self, request: &UiRequest) -> Option<UiResponse> {
-        match (request, request.is_dialog().then(|| self.open.typed.take()).flatten()) {
-            (UiRequest::Input { id, .. }, Some(value)) => Some(UiResponse::Value { id: id.clone(), value }),
-            _ => None,
-        }
+    pub fn answer(&mut self, id: NodeId, answer: &Answer, w: &DomWriter) -> Result<Option<Reply>> {
+        let (reply, typed) = self.reply(id, answer)?;
+        w.answer(id, answer.values.clone(), &answer.by, answer.reason.as_deref())?;
+        self.ledger.answered(id);
+        self.ledger.resume_if(w, |_| true)?;
+        self.open.requests.remove(&id);
+        if typed.is_some() { self.open.typed = typed; }
+        Ok(Some(reply))
     }
 
     pub fn acknowledge_prompt(&mut self, w: &DomWriter, id: &str, agent_invoked: Option<bool>) -> Result<()> {
         if agent_invoked == Some(false) {
             return self.prompt_result(w, Some(id), false, PromptStatus::Completed, None);
         }
-        let Some(pending) = self.take_pending(id) else { return Ok(()) };
-        let target = if agent_invoked == Some(true) { pending.target_for(true) } else { pending.first_target };
-        let PendingPrompt { id, prompt, .. } = pending;
-        if let Some(target @ (PromptTarget::Start { .. } | PromptTarget::Steer { .. })) = target {
-            let delivery = target.delivery();
-            let turn = delivery.turn();
-            self.journal_prompt(w, turn, &prompt, Some(target.index()))?;
+        let Some(mut pending) = self.take_pending(id) else { return Ok(()) };
+        let target = pending.target(agent_invoked);
+        if let Some(target) = target.filter(|target| target.invokes_agent()) {
+            let PendingPrompt { id, prompt, .. } = pending;
+            let (turn, index) = target.position();
+            self.journal_prompt(w, turn, &prompt, Some(index))?;
             if let PromptTarget::Start { echoed, .. } = target && self.turn() == Some(turn) {
                 self.open.primary = Some(id);
                 self.open.echo = !echoed;
             } else {
-                self.delivered.insert(id, delivery);
+                self.delivered.insert(id, target);
             }
         } else {
-            let local_output = match target {
-                Some(PromptTarget::LocalOutput(turn)) => Some(turn),
-                _ => None,
-            };
-            self.queued.push_back(QueuedPrompt { id, prompt, local_output });
+            pending.targets.truncate(usize::from(target.is_some()));
+            self.queued.push_back(pending);
         }
         Ok(())
     }
 
-    fn take_delivered(&mut self, id: &str) -> Option<DeliveredPrompt> {
-        if self.open.primary.as_deref() == Some(id) && let Some(turn) = self.turn() {
-            self.open.primary = None;
-            Some(DeliveredPrompt::Primary(turn))
-        } else {
-            self.delivered.remove(id)
+    fn take_delivered(&mut self, id: Option<&str>) -> Option<PromptTarget> {
+        if let Some(turn) = self.turn()
+            && self.open.primary.take_if(|primary| id.is_none_or(|id| primary.as_str() == id)).is_some()
+        {
+            return Some(PromptTarget::Start { turn, echoed: !self.open.echo });
         }
-    }
-
-    fn take_legacy_primary(&mut self) -> Option<NodeId> {
-        if let Some(turn) = self.turn() {
-            return self.open.primary.take().map(|_| turn);
-        }
-        if self.pending.is_some() || !self.queued.is_empty() {
-            return None;
-        }
-        let mut primaries = self.delivered.values().filter_map(|delivery| match delivery {
-            DeliveredPrompt::Primary(turn) => Some(*turn),
-            DeliveredPrompt::Steer(_) => None,
-        });
-        let turn = primaries.next()?;
-        if primaries.next().is_some() || self.turns.last() != Some(&turn) {
-            return None;
-        }
-        self.delivered.retain(|_, delivery| !matches!(delivery, DeliveredPrompt::Primary(_)));
-        Some(turn)
+        if let Some(id) = id { return self.delivered.remove(id); }
+        if self.turn().is_some() || self.pending.is_some() || !self.queued.is_empty() { return None; }
+        let mut primaries = self.delivered.values().filter(|target| matches!(target, PromptTarget::Start { .. }));
+        let primary = *primaries.next()?;
+        if primaries.next().is_some() || self.turns.last() != Some(&primary.position().0) { return None; }
+        self.delivered.retain(|_, target| !matches!(target, PromptTarget::Start { .. }));
+        Some(primary)
     }
 
     fn take_unjournaled(&mut self, id: &str, agent_invoked: bool) -> Option<(Prompt, Option<PromptTarget>)> {
-        if let Some(pending) = self.take_pending(id) {
-            let target = pending.target_for(agent_invoked);
-            return Some((pending.prompt, target));
-        }
-        let index = self.queued.iter().position(|queued| queued.id == id)?;
-        let queued = self.queued.remove(index)?;
-        let target = if agent_invoked { None } else { queued.local_output.map(PromptTarget::LocalOutput) };
-        Some((queued.prompt, target))
+        let pending = self.take_pending(id).or_else(|| {
+            let index = self.queued.iter().position(|p| p.id == id)?;
+            self.queued.remove(index)
+        })?;
+        let target = pending.target(Some(agent_invoked));
+        Some((pending.prompt, target))
     }
 
     fn unknown_prompt_turn(&mut self, agent_invoked: bool) -> Option<NodeId> {
         if !agent_invoked {
             return None;
         }
-        if let Some(turn) = self.pending.as_mut().and_then(PendingPrompt::disprove_primary) {
-            return Some(turn);
+        if let Some(pending) = &mut self.pending && !matches!(pending.targets.front(), Some(PromptTarget::Steer { .. }))
+            && let Some(target) = pending.targets.pop_front()
+        {
+            return Some(target.position().0);
         }
         if self.open.primary.is_none() { self.turn() } else { None }
     }
@@ -1200,37 +1115,33 @@ impl Mapper {
             PromptStatus::Aborted => TurnStatus::Cancelled,
             PromptStatus::Error => TurnStatus::Error,
         };
-        let delivery = if let Some(id) = id {
-            if let Some(delivery) = self.take_delivered(id) {
-                delivery
-            } else if let Some((prompt, target)) = self.take_unjournaled(id, agent_invoked) {
-                if let Some(target) = target {
-                    let delivery = target.delivery();
-                    self.journal_prompt(w, delivery.turn(), &prompt, Some(target.index()))?;
-                    delivery
-                } else {
-                    let turn = w.insert(self.session(), K::Turn, [(attr::STATUS, status.as_str())], "")?;
-                    w.set(turn, attr::ENDED, w.now())?;
-                    self.turns.push(turn);
-                    self.journal_prompt(w, turn, &prompt, None)?;
-                    return self.prompt_error(w, Some(turn), error);
-                }
-            } else {
+        let target = if let Some(delivered) = self.take_delivered(id) {
+            delivered
+        } else if let Some(id) = id {
+            let Some((prompt, target)) = self.take_unjournaled(id, agent_invoked) else {
                 let turn = self.unknown_prompt_turn(agent_invoked);
                 if turn.is_some() && turn == self.turn() {
                     self.finish(w, status)?;
                 }
                 return self.prompt_error(w, turn, error);
-            }
-        } else if let Some(turn) = self.take_legacy_primary() {
-            DeliveredPrompt::Primary(turn)
+            };
+            let Some(target) = target else {
+                let turn = w.insert(self.session(), K::Turn, [(attr::STATUS, status.as_str())], "")?;
+                w.set(turn, attr::ENDED, w.now())?;
+                self.turns.push(turn);
+                self.journal_prompt(w, turn, &prompt, None)?;
+                return self.prompt_error(w, Some(turn), error);
+            };
+            let (turn, index) = target.position();
+            self.journal_prompt(w, turn, &prompt, Some(index))?;
+            target
         } else {
             let turn = self.turn();
             self.finish(w, status)?;
             return self.prompt_error(w, turn, error);
         };
-        let turn = delivery.turn();
-        if let DeliveredPrompt::Primary(_) = delivery {
+        let turn = target.position().0;
+        if !matches!(target, PromptTarget::Steer { .. }) {
             if self.turn() == Some(turn) {
                 self.finish(w, status)?;
             } else {
@@ -1245,14 +1156,13 @@ impl Mapper {
 
     fn prompt_error(&mut self, w: &DomWriter, turn: Option<NodeId>, error: Option<&PromptError>) -> Result<()> {
         if let Some(e) = error {
-            self.ext_at(w, turn.or(self.turn()).unwrap_or(self.session()), "prompt_error", &json!({"message":e.message,"provider":e.provider,"model":e.model,"code":e.code,"retryable":e.retryable}))?;
+            self.ext_at(w, turn.or(self.turn()).unwrap_or(self.session()), "prompt_error", json!({"message":e.message,"provider":e.provider,"model":e.model,"code":e.code,"retryable":e.retryable}))?;
         }
         Ok(())
     }
 
     pub(super) fn mark(&self) -> (Option<NodeId>, Option<String>) {
-        let id = self.pending.as_ref().map(|pending| &pending.id).or_else(|| self.queued.back().map(|queued| &queued.id));
-        (self.turn(), id.cloned())
+        (self.turn(), self.pending.as_ref().or_else(|| self.queued.back()).map(|p| p.id.clone()))
     }
 
     pub(super) fn cancel_turn(&mut self, w: &DomWriter, mark: &(Option<NodeId>, Option<String>)) -> Result<()> {
@@ -1273,7 +1183,7 @@ impl Mapper {
         };
         let mut open = take(&mut self.open);
         if let Some(id) = open.primary.take() {
-            self.delivered.insert(id, DeliveredPrompt::Primary(turn));
+            self.delivered.insert(id, PromptTarget::Start { turn, echoed: !open.echo });
         }
         open.settle_blocks(w, message)?;
         let (call_status, job_status) = if status == TurnStatus::Error {
@@ -1291,8 +1201,7 @@ impl Mapper {
     }
 
     fn insert(&mut self, w: &DomWriter, parent: NodeId, kind: K, attrs: impl IntoAttrs, text: impl Into<String>) -> Result<NodeId> {
-        let turn = self.turn();
-        self.open.insert(w, turn, Draft::insert(parent, kind, attrs, text))
+        self.open.insert(w, self.turn(), Draft::insert(parent, kind, attrs, text))
     }
 
     fn journal_prompt(&mut self, w: &DomWriter, parent: NodeId, prompt: &Prompt, position: Option<u32>) -> Result<()> {
@@ -1300,16 +1209,14 @@ impl Mapper {
         if let Draft::Insert { index, .. } = &mut draft {
             *index = position;
         }
-        let turn = self.turn();
-        self.open.insert(w, turn, draft).map(drop)
+        self.open.insert(w, self.turn(), draft).map(drop)
     }
 
-    fn ext(&mut self, w: &DomWriter, kind: &str, raw: &Json) -> Result<()> {
+    fn ext(&mut self, w: &DomWriter, kind: &str, raw: Json) -> Result<()> {
         self.ext_at(w, self.turn().unwrap_or(self.session()), kind, raw)
     }
 
-    fn ext_at(&mut self, w: &DomWriter, parent: NodeId, kind: &str, raw: &Json) -> Result<()> {
-        let mut raw = raw.clone();
+    fn ext_at(&mut self, w: &DomWriter, parent: NodeId, kind: &str, mut raw: Json) -> Result<()> {
         raw.sort_all_objects();
         self.insert(w, parent, K::Ext, [(attr::HARNESS, HARNESS), (attr::TYPE, kind)], raw.to_string()).map(drop)
     }
@@ -1348,61 +1255,36 @@ impl Mapper {
         if skipped { w.set(id, attr::REASON, "skipped")?; }
         if let Some(r) = result {
             w.set(id, attr::COVERS, Value::List(self.turns.iter().map(|t| Value::from(*t)).collect()))?;
-            if let Some(t) = r.tokens_before { w.set(id, attr::TOKENS_BEFORE, t)?; }
+            w.set_if_some(id, attr::TOKENS_BEFORE, r.tokens_before)?;
         }
         if let Some(text) = result.map(|r| r.summary.as_str()).or(error_message) { w.set_text(id, text)?; }
         Ok(())
     }
 }
 
-fn set_job_attr(w: &DomWriter, job: &mut SubagentJob, name: &'static str, value: Option<Value>) -> Result<()> {
-    let previous = job.shown.iter_mut().find(|(n, _)| *n == name);
-    if previous.as_ref().is_some_and(|entry| entry.1 == value) { return Ok(()) }
-    match &value {
-        Some(v) => w.set(job.node, name, v.clone())?,
-        None => w.clear(job.node, name)?,
-    }
-    match previous {
-        Some(entry) => entry.1 = value,
-        None => job.shown.push((name, value)),
-    }
-    Ok(())
-}
-
-fn sync_current_tool(w: &DomWriter, job: &mut SubagentJob) -> Result<()> {
-    set_job_attr(w, job, attr::CURRENT_TOOL, job.details.current_tool.as_ref().map(|t| t.name.clone().into()))
-}
-
-fn persist_details(w: &DomWriter, job: &mut SubagentJob) -> Result<()> {
-    if job.status != JobStatus::Running {
-        for (_, call) in job.delegates.drain() { w.close(call, CallStatus::Cancelled)?; }
-    }
-    job.details.last_update_ms = Some(w.now());
-    let encoded = job.details.encode();
-    if job.last_encoded != encoded {
-        w.set(job.node, attr::RUN_DETAILS, encoded.as_str())?;
-        job.last_encoded = encoded;
-    }
-    Ok(())
-}
-
-fn patch_usage(w: &DomWriter, job: &mut SubagentJob, mut usage: Vec<(&'static str, Value)>, force: bool) -> Result<bool> {
-    usage.retain(|entry| !job.usage_shown.contains(entry));
-    if usage.is_empty() || (!force && usage.iter().all(|(n, _)| *n == attr::DURATION_MS)) { return Ok(false); }
-    if let Some(node) = job.usage {
-        for (name, value) in usage {
-            w.set(node, name, value.clone())?;
-            job.usage_shown.retain(|(n, _)| *n != name);
-            job.usage_shown.push((name, value));
-        }
-    } else {
-        job.usage = Some(w.insert(job.node, K::Usage, usage.clone(), "")?);
-        job.usage_shown = usage;
-    }
-    Ok(true)
-}
-
 impl SubagentJob {
+    fn persist(&mut self, w: &DomWriter) -> Result<()> {
+        if self.status != JobStatus::Running {
+            for (_, call) in self.delegates.drain() { w.close(call, CallStatus::Cancelled)?; }
+        }
+        self.details.last_update_ms = Some(w.now());
+        sync_attr(w, self.node, attr::RUN_DETAILS, &mut self.last_encoded, self.details.encode())
+    }
+
+    fn attributes(&mut self, w: &DomWriter, attrs: impl IntoIterator<Item = (&'static str, Option<Value>)>) -> Result<()> {
+        let tool = self.details.current_tool.as_ref().map(|t| t.name.clone().into());
+        for (name, value) in attrs.into_iter().filter(|(_, v)| v.is_some()).chain([(attr::CURRENT_TOOL, tool)]) {
+            let previous = self.shown.iter_mut().find(|(key, _)| *key == name);
+            if previous.as_ref().is_some_and(|entry| entry.1 == value) { continue; }
+            w.commit(Draft::Set { node: self.node, name: name.into(), value: value.clone() })?;
+            match previous {
+                Some(entry) => entry.1 = value,
+                None => self.shown.push((name, value)),
+            }
+        }
+        Ok(())
+    }
+
     fn apply(&mut self, w: &DomWriter, report: RunReport, mut update: AgentRunUpdate) -> Result<()> {
         if self.status == JobStatus::Running {
             if let Some(status) = update.status.filter(|s| *s != JobStatus::Running) {
@@ -1414,7 +1296,7 @@ impl SubagentJob {
         }
         let settled = self.status != JobStatus::Running;
         let task = matches!(report, RunReport::Task { .. });
-        let before = (!matches!(report, RunReport::Lifecycle)).then(|| self.details.clone());
+        let before = (!matches!(report, RunReport::Finish)).then(|| self.details.clone());
         if settled || !task {
             self.details.activity = None;
             self.details.current_tool = None;
@@ -1427,26 +1309,31 @@ impl SubagentJob {
         if let Some(before) = before {
             self.publish(w, update, before != self.details, settled || task)
         } else {
-            persist_details(w, self)?;
-            sync_current_tool(w, self)
+            self.persist(w)?;
+            self.attributes(w, [])
         }
     }
 
-    fn publish(&mut self, w: &DomWriter, mut update: AgentRunUpdate, changed: bool, force_usage: bool) -> Result<()> {
-        for (name, value) in [
-            (attr::MODEL, update.model.map(Value::from)),
-            (attr::CONTEXT_TOKENS, update.context_tokens.map(Value::from)),
-            (attr::CONTEXT_WINDOW, update.context_window.map(Value::from)),
-            (attr::EXIT_CODE, update.exit_code.map(Value::from)),
-        ] {
-            if value.is_some() { set_job_attr(w, self, name, value)?; }
+    fn publish(&mut self, w: &DomWriter, update: AgentRunUpdate, changed: bool, force_usage: bool) -> Result<()> {
+        self.attributes(w, update.attrs)?;
+        let mut usage = update.usage;
+        if let Some((_, shown)) = &self.usage {
+            usage.retain(|entry| !shown.contains(entry));
         }
-        sync_current_tool(w, self)?;
-        if let Some(duration) = update.duration_ms {
-            update.usage.push((attr::DURATION_MS, duration.into()));
+        let report_usage = !usage.is_empty() && (force_usage || usage.iter().any(|(key, _)| *key != attr::DURATION_MS));
+        if report_usage {
+            if let Some((node, shown)) = &mut self.usage {
+                for (name, value) in usage {
+                    w.set(*node, name, value.clone())?;
+                    shown.retain(|(key, _)| *key != name);
+                    shown.push((name, value));
+                }
+            } else {
+                self.usage = Some((w.insert(self.node, K::Usage, usage.iter().cloned(), "")?, usage));
+            }
         }
-        if patch_usage(w, self, update.usage, force_usage)? || changed {
-            persist_details(w, self)?;
+        if changed || report_usage {
+            self.persist(w)?;
         }
         Ok(())
     }
@@ -1464,31 +1351,30 @@ fn labels(question: &AskQuestion) -> Vec<String> {
 }
 
 fn form_fields(questions: &[AskQuestion]) -> String {
-    let properties: serde_json::Map<String, Json> = questions
-        .iter()
-        .map(|q| {
-            let labels = labels(q);
-            let mut field = json!({"title": q.question});
-            if let Some(header) = &q.header {
-                field["description"] = header.as_str().into();
+    let mut properties = serde_json::Map::with_capacity(questions.len());
+    let mut required = Vec::with_capacity(questions.len());
+    for q in questions {
+        let mut field = if q.multi {
+            json!({"type": "array", "items": {"type": "string", "enum": labels(q)}})
+        } else {
+            let mut field = json!({"type": "string"});
+            if let Some(option) = q.recommended.and_then(|index| q.options.get(index as usize)) {
+                field["default"] = option.label.as_str().into();
             }
-            if q.multi {
-                field["type"] = "array".into();
-                field["items"] = json!({"type": "string", "enum": labels});
-            } else {
-                field["type"] = "string".into();
-                if let Some(default) = q.recommended.and_then(|index| labels.get(index as usize)) {
-                    field["default"] = default.as_str().into();
-                }
-                if !labels.is_empty() {
-                    field["enum"] = labels.into();
-                }
+            if !q.options.is_empty() {
+                field["enum"] = labels(q).into();
             }
-            (q.id.clone(), field)
-        })
-        .collect();
-    let required: Vec<&str> = questions.iter().map(|q| q.id.as_str()).collect();
-    let mut schema = json!({"type": "object", "properties": properties, "required": required});
+            field
+        };
+        field["title"] = q.question.as_str().into();
+        if let Some(header) = &q.header {
+            field["description"] = header.as_str().into();
+        }
+        properties.insert(q.id.clone(), field);
+        required.push(q.id.as_str());
+    }
+    let mut schema = json!({"type": "object", "required": required});
+    schema["properties"] = Json::Object(properties);
     schema.sort_all_objects();
     schema.to_string()
 }
@@ -1499,8 +1385,7 @@ fn ask_answers(questions: &[AskQuestion], values: &[String]) -> Option<Vec<AskAn
         if values.is_empty() {
             return None;
         }
-        let labels = labels(q);
-        let picked = values.iter().all(|v| labels.contains(v));
+        let picked = values.iter().all(|v| q.options.iter().any(|option| option.label == *v));
         return Some(vec![if picked { answer(q, values.to_vec(), None) } else { answer(q, Vec::new(), Some(values.join("\n"))) }]);
     }
     let [object] = values else { return None };
@@ -1514,76 +1399,21 @@ fn ask_answers(questions: &[AskQuestion], values: &[String]) -> Option<Vec<AskAn
     Some(questions.iter().map(pick).collect())
 }
 
-struct Approval<'a> {
-    once: &'a str,
-    session: Option<&'a str>,
-    scope: Option<SessionScope<'a>>,
-    deny: &'a str,
-    options: &'a [String],
-}
-
-enum SessionScope<'a> {
-    File,
-    Target,
-    Directory(&'a str),
-    Tool,
-}
-
-impl SessionScope<'_> {
-    fn journal(&self) -> String {
-        match self {
-            SessionScope::File => "file".to_owned(),
-            SessionScope::Target => "target".to_owned(),
-            SessionScope::Directory(label) => format!("directory: {label}"),
-            SessionScope::Tool => "tool".to_owned(),
-        }
-    }
-}
-
-impl<'a> Approval<'a> {
-    fn of(options: &'a [String]) -> Option<Self> {
-        let (deny, rest) = options.split_last()?;
-        if deny != "Deny" {
-            return None;
-        }
-        let approve_once = rest.iter().find(|o| *o == "Approve Once");
-        let bare = rest.iter().find(|o| *o == "Approve");
-        let once = approve_once.or(bare)?;
-        let target = if approve_once.is_some() { bare } else { None };
-        let file = rest.iter().find(|o| o.as_str() == "Approve File");
-        let directory = rest.iter().find_map(|o| o.as_str().strip_prefix("Approve Directory: ").map(|label| (o, label)));
-        let tool = rest.iter().find(|o| o.starts_with("Approve ") && o.ends_with(" for this session"));
-        let (session, scope) = match (file, target, directory, tool) {
-            (Some(file), ..) => (Some(file.as_str()), Some(SessionScope::File)),
-            (None, Some(target), _, _) => (Some(target.as_str()), Some(SessionScope::Target)),
-            (None, None, Some((directory, label)), _) => (Some(directory.as_str()), Some(SessionScope::Directory(label))),
-            (None, None, None, Some(tool)) => (Some(tool.as_str()), Some(SessionScope::Tool)),
-            (None, None, None, None) => (None, None),
-        };
-        Some(Self { once, session, scope, deny, options })
-    }
-
-    fn answers(&self) -> Vec<String> {
-        let session = self.session.map(|_| answer::ALLOW_SESSION);
-        [Some(answer::ALLOW_ONCE), session, Some(answer::DENY)].into_iter().flatten().map(str::to_owned).collect()
-    }
-
-    fn label(&self, answer: &str) -> Option<&'a str> {
-        match answer {
-            answer::ALLOW_ONCE => Some(self.once),
-            answer::ALLOW_SESSION => self.session,
-            answer::DENY => Some(self.deny),
-            other => self.options.iter().find(|o| *o == other).map(String::as_str),
-        }
-    }
+fn approval_choices(options: &[String]) -> Option<(usize, Option<usize>)> {
+    let (deny, rest) = options.split_last()?;
+    if deny != "Deny" { return None; }
+    let once = rest.iter().position(|label| label == "Approve Once");
+    let bare = rest.iter().position(|label| label == "Approve");
+    let single_use = once.or(bare)?;
+    let session = rest.iter().position(|label| label == "Approve File")
+        .or(once.and(bare))
+        .or_else(|| rest.iter().position(|label| label.starts_with("Approve Directory: ")))
+        .or_else(|| rest.iter().position(|label| label.starts_with("Approve ") && label.ends_with(" for this session")));
+    Some((single_use, session))
 }
 
 fn json_text(value: &Json) -> String {
     value.as_str().map_or_else(|| value.to_string(), str::to_owned)
-}
-
-fn tool_text(value: &Json) -> String {
-    value.get("content").map_or_else(|| json_text(value), |content| super::native::content_text(Some(content)))
 }
 
 fn shell_tool(tool: &str) -> bool {
@@ -1594,11 +1424,10 @@ fn file_preview_tool(tool: &str) -> bool {
     matches!(tool, "edit" | "write" | "apply_patch" | "ast_edit")
 }
 
-fn partial_tool_text(result: &Json) -> Option<String> {
-    if let Some(text) = result.as_str() {
-        Some(text.to_owned())
-    } else {
-        result.get("content").map(|content| super::native::content_text(Some(content)))
+fn content(result: &Json) -> Option<String> {
+    match result {
+        Json::String(text) => Some(text.clone()),
+        _ => result.get("content").map(|content| super::native::content_text(Some(content))),
     }
 }
 
@@ -1618,13 +1447,10 @@ pub(crate) fn message_model(message: &Json) -> Option<String> {
     }
 }
 
-pub(crate) fn usage(message: &Json) -> Option<Vec<(&'static str, Value)>> {
-    let usage = message.get("usage")?.as_object()?;
-    let counts = [(attr::INPUT_TOKENS, "input"), (attr::OUTPUT_TOKENS, "output"), (attr::CACHE_READ_TOKENS, "cacheRead"),
-        (attr::CACHE_WRITE_TOKENS, "cacheWrite"), (attr::TOTAL_TOKENS, "totalTokens")];
-    let mut attrs: Vec<(&str, Value)> = counts.into_iter().filter_map(|(name, key)| Some((name, usage.get(key)?.as_i64()?.into()))).collect();
-    attrs.extend(usage.get("cost").and_then(|cost| cost.get("total")).and_then(Json::as_f64).map(|cost| (attr::COST, cost.into())));
-    attrs.extend(message_model(message).map(|model| (attr::MODEL, model.into())));
+pub(crate) fn usage(message: &Json, model: impl FnOnce() -> Option<String>) -> Option<UsageAttrs> {
+    let usage = message.get("usage").filter(|usage| usage.is_object())?;
+    let mut attrs = super::rpc::token_usage(usage, usage["totalTokens"].as_i64(), None);
+    attrs.extend(model().map(|model| (attr::MODEL, model.into())));
     attrs.extend(message["api"].as_str().map(|api| (X_API, api.into())));
     Some(attrs)
 }

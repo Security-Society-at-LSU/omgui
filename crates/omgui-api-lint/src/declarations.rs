@@ -1,172 +1,166 @@
-use crate::{Package, Problems, names::Names};
+use crate::{Package, names::Names};
 use proc_macro2::Span;
-use std::fs;
-use std::path::{Path, PathBuf};
-use syn::spanned::Spanned;
-use syn::visit::{self, Visit};
-use syn::{Expr, Item, Lit, Meta, TraitItem, UseTree, Visibility};
+use std::{collections::HashSet, path::{Path, PathBuf}};
+use syn::{ext::IdentExt, spanned::Spanned, visit::{self, Visit}};
+use syn::{Expr, ExprLit, Item, Lit, TraitItem, Visibility};
 
-pub fn check(package: &Package, path: &Path, problems: &mut Problems) {
-    Checker { package, problems, scopes: Vec::new(), sources: Vec::new(), generics: Vec::new() }
-        .file(path, path.parent().unwrap());
+pub fn check(package: &Package, report: &mut dyn FnMut(&Path, usize, String)) {
+    let roots = package.dependencies.iter().filter(|dep| dep.kind.is_none())
+        .map(|dep| dep.rename.as_ref().unwrap_or(&dep.name).replace('-', "_")).collect();
+    let mut checker = Checker { roots, report, scopes: Vec::new(), sources: Vec::new(), generics: Vec::new() };
+    let manifest = &package.manifest_path;
+    let build = manifest.with_file_name("build.rs");
+    if build.exists() {
+        (checker.report)(&build, 1, "build.rs is forbidden".into());
+    }
+    for target in &package.targets {
+        let path = &target.src_path;
+        if target.kind.iter().any(|k| k == "custom-build") {
+            if *path != build {
+                (checker.report)(path, 1, "custom build scripts are forbidden".into());
+            }
+            continue;
+        }
+        if target.kind.iter().any(|k| k == "proc-macro") {
+            (checker.report)(manifest, 1, "proc-macro crates are forbidden".into());
+        }
+        checker.file(path, None);
+    }
 }
 
 struct Checker<'a> {
-    package: &'a Package,
-    problems: &'a mut Problems,
+    roots: HashSet<String>,
+    report: &'a mut dyn FnMut(&Path, usize, String),
     scopes: Vec<Names>,
     generics: Vec<syn::Ident>,
     sources: Vec<PathBuf>,
 }
 
 impl Checker<'_> {
-    fn file(&mut self, path: &Path, directory: &Path) {
-        let source = match fs::read_to_string(path) {
-            Ok(source) => source,
-            Err(error) => return self.problems.report(path, 1, error.to_string()),
-        };
-        let file = match syn::parse_file(&source) {
-            Ok(file) => file,
-            Err(error) => return self.problems.report(path, error.span().start().line, error.to_string()),
-        };
+    fn file(&mut self, path: &Path, directory: Option<&Path>) {
         self.sources.push(path.to_owned());
-        self.module(&file.items, directory, path.parent().unwrap());
+        let parent = path.parent().unwrap();
+        match std::fs::read_to_string(path).map_err(|e| syn::Error::new(Span::call_site(), e))
+            .and_then(|text| syn::parse_file(&text)) {
+            Ok(mut file) => self.module(&mut file.items, directory.unwrap_or(parent), parent),
+            Err(error) => self.reject(error.span(), error.to_string()),
+        }
         self.sources.pop();
     }
 
-    fn module(&mut self, items: &[Item], directory: &Path, attr_dir: &Path) {
-        self.scopes.push(Names::new(self.package, items));
+    fn module(&mut self, items: &mut Vec<Item>, directory: &Path, attr_dir: &Path) {
+        let mut expanded = Vec::new();
+        for item in items.iter() {
+            if let Item::Macro(m) = item && m.mac.path.is_ident("wire") {
+                match m.mac.parse_body::<syn::File>() {
+                    Ok(file) => expanded.extend(file.items),
+                    Err(error) => self.reject(error.span(), error.to_string()),
+                }
+            }
+        }
+        items.extend(expanded);
+        self.scopes.push(Names::new(items));
         for item in items {
             let Item::Mod(module) = item else {
-                let count = self.generics.len();
                 self.visit_item(item);
-                self.generics.truncate(count);
+                self.generics.clear();
                 continue;
             };
-            if let Some(token) = module.unsafety {
-                self.reject(token.span, "unsafe is forbidden");
-            }
-            let name = module.ident.to_string();
-            let child = directory.join(name.trim_start_matches("r#"));
+            self.reject(module.unsafety.map(|t| t.span), "unsafe is forbidden");
+            let child = directory.join(module.ident.unraw().to_string());
             let custom = module.attrs.iter().find_map(|attr| {
-                if attr.path().is_ident("path")
-                    && let Meta::NameValue(value) = &attr.meta
-                    && let Expr::Lit(expr) = &value.value
-                    && let Lit::Str(path) = &expr.lit
-                {
-                    Some(attr_dir.join(path.value()))
-                } else {
-                    None
-                }
+                let value = attr.meta.require_name_value().ok()?;
+                let Expr::Lit(ExprLit { lit: Lit::Str(path), .. }) = &value.value else { return None };
+                value.path.is_ident("path").then(|| attr_dir.join(path.value()))
             });
-            if let Some((_, items)) = &module.content {
+            if let Some((_, items)) = &mut module.content {
                 let dir = custom.as_ref().unwrap_or(&child);
                 self.module(items, dir, dir);
             } else if let Some(path) = custom {
-                self.file(&path, path.parent().unwrap());
-            } else if child.with_extension("rs").exists() {
-                self.file(&child.with_extension("rs"), &child);
+                self.file(&path, None);
             } else {
-                self.file(&child.join("mod.rs"), &child);
+                let path = child.with_extension("rs");
+                let source = if path.exists() { path } else { child.join("mod.rs") };
+                self.file(&source, Some(&child));
             }
         }
         self.scopes.pop();
     }
 
-    fn reject(&mut self, span: Span, message: &str) {
-        self.problems.report(self.sources.last().unwrap(), span.start().line, message);
+    fn reject(&mut self, location: impl Into<Option<Span>>, message: impl Into<String>) {
+        if let Some(span) = location.into() {
+            (self.report)(self.sources.last().unwrap(), span.start().line, message.into());
+        }
     }
 
     fn check_path(&mut self, path: &syn::Path) {
         let root = &path.segments[0].ident;
-        if self.generics.contains(root) {
-            return;
-        }
-        let names = self.scopes.last().unwrap();
-        let name = names.resolve(path);
-        if !names.known(&name) {
-            self.problems.report(self.sources.last().unwrap(), root.span().start().line,
-                format!("type path {name} is outside this crate and its declared dependencies"));
-        }
-    }
-
-    fn local(&self, tree: &UseTree, scope: usize) -> bool {
-        match tree {
-            UseTree::Group(group) => group.items.iter().all(|item| self.local(item, scope)),
-            UseTree::Path(path) if path.ident == "crate" => self.local(&path.tree, 0),
-            UseTree::Path(path) if path.ident == "self" => self.local(&path.tree, scope),
-            UseTree::Path(path) if path.ident == "super" => scope > 0 && self.local(&path.tree, scope - 1),
-            UseTree::Path(path) => self.scopes[scope].local.contains(&path.ident.to_string()),
-            UseTree::Name(name) => self.scopes[scope].local.contains(&name.ident.to_string()),
-            UseTree::Rename(rename) => self.scopes[scope].local.contains(&rename.ident.to_string()),
-            UseTree::Glob(_) => true,
+        if self.generics.contains(root) { return; }
+        if let Some(name) = self.scopes.last().unwrap().unknown_path(path, &self.roots) {
+            self.reject(root.span(), format!("type path {name} is outside this crate and its declared dependencies"));
         }
     }
 }
 
-impl<'ast> Visit<'ast> for Checker<'_> {
-    fn visit_item(&mut self, item: &'ast Item) {
+impl Visit<'_> for Checker<'_> {
+    fn visit_item(&mut self, item: &Item) {
+        use Item::*;
         let message = match item {
-            Item::Struct(_) | Item::Enum(_) | Item::Type(_) | Item::Const(_) => return visit::visit_item(self, item),
-            Item::Trait(t) if t.unsafety.is_some() => "unsafe traits are forbidden",
-            Item::Trait(_) => return visit::visit_item(self, item),
-            Item::Use(i) if !matches!(i.vis, Visibility::Public(_)) => return,
-            Item::Use(i) if i.leading_colon.is_none() && self.local(&i.tree, self.scopes.len() - 1) => return,
-            Item::Use(_) => "pub use must re-export a declaration from this crate",
-            Item::Impl(block) if block.unsafety.is_some() => "unsafe impls are forbidden",
-            Item::Fn(_) | Item::Impl(_) => return visit::visit_item(self, item),
-            Item::Static(_) => "static items are forbidden",
-            Item::ForeignMod(_) | Item::ExternCrate(_) => "extern items are forbidden",
-            Item::Macro(item) if item.mac.path.is_ident("include") => "include! is forbidden",
-            Item::Macro(_) => return,
+            Trait(t) if t.unsafety.is_some() => "unsafe traits are forbidden",
+            Use(i) if !matches!(i.vis, Visibility::Public(_)) => return,
+            Use(i) if i.leading_colon.is_none() && Names::local_export(&self.scopes, &i.tree) => return,
+            Use(_) => "pub use must re-export a declaration from this crate",
+            Impl(block) if block.unsafety.is_some() => "unsafe impls are forbidden",
+            Struct(_) | Enum(_) | Type(_) | Const(_)
+            | Trait(_) | Fn(_) | Impl(_) => return visit::visit_item(self, item),
+            Static(_) => "static items are forbidden",
+            ForeignMod(_) | ExternCrate(_) => "extern items are forbidden",
+            Macro(item) if item.mac.path.is_ident("include") => "include! is forbidden",
+            Macro(_) => return,
             _ => "only API declarations are allowed",
         };
         self.reject(item.span(), message);
     }
 
-    fn visit_trait_item(&mut self, item: &'ast TraitItem) {
+    fn visit_trait_item(&mut self, item: &TraitItem) {
         match item {
             TraitItem::Fn(_) | TraitItem::Const(_) | TraitItem::Type(_) => visit::visit_trait_item(self, item),
             _ => self.reject(item.span(), "only trait declarations are allowed"),
         }
     }
 
-    fn visit_generics(&mut self, generics: &'ast syn::Generics) {
+    fn visit_generics(&mut self, generics: &syn::Generics) {
         self.generics.extend(generics.type_params().map(|p| p.ident.clone()));
         visit::visit_generics(self, generics);
     }
 
-    fn visit_type_path(&mut self, ty: &'ast syn::TypePath) {
-        if ty.qself.is_none() || ty.qself.as_ref().is_some_and(|q| q.position > 0) {
+    fn visit_type_path(&mut self, ty: &syn::TypePath) {
+        if ty.qself.as_ref().is_none_or(|q| q.position > 0) {
             self.check_path(&ty.path);
         }
         visit::visit_type_path(self, ty);
     }
 
-    fn visit_trait_bound(&mut self, bound: &'ast syn::TraitBound) {
+    fn visit_trait_bound(&mut self, bound: &syn::TraitBound) {
         self.check_path(&bound.path);
         visit::visit_trait_bound(self, bound);
     }
 
-    fn visit_signature(&mut self, sig: &'ast syn::Signature) {
-        if let Some(token) = sig.unsafety {
-            self.reject(token.span, "unsafe functions and methods are forbidden");
-        }
+    fn visit_signature(&mut self, sig: &syn::Signature) {
+        self.reject(sig.unsafety.map(|t| t.span), "unsafe functions and methods are forbidden");
         visit::visit_signature(self, sig);
     }
 
-    fn visit_abi(&mut self, abi: &'ast syn::Abi) {
+    fn visit_abi(&mut self, abi: &syn::Abi) {
         self.reject(abi.span(), "extern ABI is forbidden");
     }
 
-    fn visit_type_bare_fn(&mut self, ty: &'ast syn::TypeBareFn) {
-        if let Some(token) = ty.unsafety {
-            self.reject(token.span, "unsafe function types are forbidden");
-        }
+    fn visit_type_bare_fn(&mut self, ty: &syn::TypeBareFn) {
+        self.reject(ty.unsafety.map(|t| t.span), "unsafe function types are forbidden");
         visit::visit_type_bare_fn(self, ty);
     }
 
-    fn visit_expr_unsafe(&mut self, expr: &'ast syn::ExprUnsafe) {
+    fn visit_expr_unsafe(&mut self, expr: &syn::ExprUnsafe) {
         self.reject(expr.span(), "unsafe blocks are forbidden");
     }
 }

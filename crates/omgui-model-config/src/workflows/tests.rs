@@ -32,7 +32,8 @@ fn find(files: &WorkflowFiles, role: &str) -> (Workflow, WorkflowSnapshot) {
 }
 
 fn managed(role: &str, notes: &str, fields: ManagedFields) -> Workflow {
-    let rules = Rules::Managed { name: "Research".into(), allowed: vec!["scout".into()], disallowed: vec![], notes: notes.into(), fields };
+    let ManagedFields { description, routing, steps, blocks } = fields;
+    let rules = Rules::Managed { name: "Research".into(), allowed: vec!["scout".into()], disallowed: vec![], notes: notes.into(), description, routing, steps, blocks };
     Workflow { role: role.into(), models: vec![], rules }
 }
 
@@ -248,4 +249,16 @@ fn markers_and_reserved_text_are_checked() {
     }
     assert_eq!((role_for("Deep Research").unwrap().as_str(), role_for("  my  weird!!name-1 ").unwrap().as_str()), ("DEEP_RESEARCH", "MY_WEIRD_NAME-1"));
     assert!(role_for("!!!").is_err());
+}
+
+#[test]
+fn managed_rules_wire_fields_are_flat_and_strict() {
+    let fields = ManagedFields { routing: vec![RoutingNote { agent: "scout".into(), note: "Check".into() }], ..Default::default() };
+    let rules = managed("DEEP", "Notes", fields).rules;
+    let mut wire = serde_json::to_value(&rules).unwrap();
+    assert_eq!(wire["kind"], "managed");
+    assert_eq!(wire["routing"][0]["agent"], "scout");
+    assert_eq!(serde_json::from_value::<Rules>(wire.clone()).unwrap(), rules);
+    wire["routing"][0]["extra"] = true.into();
+    assert!(serde_json::from_value::<Rules>(wire).is_err());
 }

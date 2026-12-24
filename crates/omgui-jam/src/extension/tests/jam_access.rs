@@ -3,18 +3,15 @@ use crate::run::{ExecutionBinding, NodeState};
 
 #[test]
 fn access_cwd_and_isolation_reach_host_before_enrollment() {
-    let dir = tempfile::tempdir().unwrap();
     for denied in [true, false] {
-        let path = dir.path().join(denied.to_string());
-        let app = Fixture::new(&path);
-        app.open();
+        let (_dir, app) = Fixture::opened();
         app.host.borrow_mut().denied = denied;
         app.graph("[[node]]\nid='work'\nprompt='Review'\naccess='ask'\nisolation='worktree'\noutcomes=['done']");
         app.admit(true);
         let run = app.latest();
         if denied {
             assert!(run.nodes[0].session.is_none());
-            assert!(app.boards().load("lead").unwrap().member("worker-1").is_none());
+            assert!(app.board().member("worker-1").is_none());
             assert!(run.incidents[0].detail.contains("access_escalation_denied"));
         } else {
             let host = app.host.borrow();
@@ -28,10 +25,8 @@ fn access_cwd_and_isolation_reach_host_before_enrollment() {
 
 #[test]
 fn task_budget_defers_auto_fallback_but_not_a_native_worker_and_cancel_revokes_it() {
-    let dir = tempfile::tempdir().unwrap();
     for native in [false,true] {
-        let app = Fixture::new(&dir.path().join(native.to_string()));
-        app.open();
+        let (_dir, app) = Fixture::opened();
         app.host.borrow_mut().native = native;
         app.graph("[[node]]\nid='worker'\nprompt='Review'\nexecution='auto'\noutcomes=['ok']");
         if !native {
@@ -63,6 +58,6 @@ fn task_budget_defers_auto_fallback_but_not_a_native_worker_and_cancel_revokes_i
         app.update("lead",actions::JamAction::Cancel { run: run.id }).unwrap();
         assert!(post("stale").is_err());
         assert_eq!(app.host.borrow().closed[0], launch["attempt"].as_str().unwrap());
-        assert!(!app.boards().load("lead").unwrap().posts.iter().any(|p| p.title == "stale"));
+        assert!(!app.board().posts.iter().any(|p| p.title == "stale"));
     }
 }

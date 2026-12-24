@@ -6,7 +6,6 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-omgui-workload.workspace = true
 omgui-model-config.workspace = true
 omgui-settings-api = { path = "../omgui-settings-api" }
 omgui-account-api.workspace = true
@@ -14,9 +13,11 @@ futures.workspace = true
 omgui-exec = { workspace = true, features = ["process"] }
 omgui-fs.workspace = true
 omgui-util-api.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 unicode-segmentation = "1"
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

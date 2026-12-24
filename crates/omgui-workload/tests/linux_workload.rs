@@ -9,55 +9,36 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Managed;
-impl Managed {
-    fn start() -> Self {
-        assert!(
-            matches!(omgui_workload::init(), Protection::Active(_)),
-            "systemd user delegation required"
-        );
-        Self
-    }
-}
-impl Drop for Managed {
-    fn drop(&mut self) {
-        omgui_workload::shutdown();
-    }
+fn managed() -> impl Drop {
+    assert!(matches!(omgui_workload::init(), Protection::Active(_)), "systemd user delegation required");
+    scopeguard::guard((), |_| omgui_workload::shutdown())
 }
 
-fn worker(script: &str) -> Child {
+fn worker(script: &str) -> (Child, String) {
     let mut cmd = Command::new("python3");
     cmd.args(["-u", "-c", script])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
-    omgui_workload::track(&mut cmd, Owner::Job("pressure test".into())).unwrap().spawn().unwrap()
+    let mut child = omgui_workload::track(&mut cmd, Owner::Job("pressure test".into())).unwrap().spawn().unwrap();
+    let ready = BufReader::new(child.stdout.take().unwrap()).lines().next().unwrap().unwrap();
+    (child, ready.trim().to_owned())
 }
-fn ready(child: &mut Child) -> String {
-    let mut line = String::new();
-    assert!(
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap()
-            > 0
-    );
-    line.trim().to_owned()
-}
-fn release(child: &mut Child) {
+fn release(child: &mut Child) -> std::process::ExitStatus {
     child.stdin.take().unwrap().write_all(b"go\n").unwrap();
-    assert!(child.wait().unwrap().success());
+    child.wait().unwrap()
 }
 
 #[test]
 #[ignore = "live cgroup: set OMGUI_WORKLOAD_PIDS_MAX=32 and run separately"]
 fn pid_storm_is_contained_while_sibling_can_start() {
-    let _scope = Managed::start();
-    let mut burst = worker(
+    let _scope = managed();
+    let (mut burst, threads) = worker(
         "import threading\ngate=threading.Event()\ntry:\n for _ in range(64): threading.Thread(target=gate.wait,daemon=True).start()\nexcept RuntimeError: pass\nprint(threading.active_count());input()",
     );
-    assert_eq!(ready(&mut burst), "32");
-    let mut sibling =
+    assert_eq!(threads, "32");
+    let (mut sibling, result) =
         worker("import subprocess; subprocess.run(['/bin/true'], check=True); print('ok')");
-    assert_eq!(ready(&mut sibling), "ok");
+    assert_eq!(result, "ok");
     assert!(sibling.wait().unwrap().success());
     let snap = omgui_workload::snapshot();
     let hit = snap
@@ -73,19 +54,19 @@ fn pid_storm_is_contained_while_sibling_can_start() {
     );
     assert_eq!(hit.usage.tasks, 32);
     assert_ne!(omgui_workload::pressure_status().state, PressureState::Hold);
-    release(&mut burst);
+    assert!(release(&mut burst).success());
 }
 
 #[test]
 #[ignore = "live cgroup: 790 sleeping threads, run separately"]
 fn healthy_high_task_workloads_admitted() {
-    let _scope = Managed::start();
+    let _scope = managed();
     let mut workers = Vec::new();
     for _ in 0..10 {
-        let mut child = worker(
+        let (child, threads) = worker(
             "import threading\ne=threading.Event()\nfor _ in range(78): threading.Thread(target=e.wait,daemon=True).start()\nprint(threading.active_count());input()",
         );
-        assert_eq!(ready(&mut child), "79");
+        assert_eq!(threads, "79");
         workers.push(child);
     }
     let mut holds = 0;
@@ -101,7 +82,7 @@ fn healthy_high_task_workloads_admitted() {
     );
     assert_eq!((snap.groups.len(), snap.total.tasks, holds), (10, 790, 0));
     for mut child in workers {
-        release(&mut child);
+        assert!(release(&mut child).success());
     }
 }
 
@@ -109,38 +90,31 @@ fn wait_for(state: PressureState, timeout: Duration) {
     let start = Instant::now();
     loop {
         let reading = omgui_workload::pressure_status();
-        if reading.state == state {
-            println!(
-                "after {:.1}s {}",
-                start.elapsed().as_secs_f64(),
-                serde_json::to_string(&reading).unwrap()
-            );
+        let elapsed = start.elapsed();
+        if reading.state == state || elapsed >= timeout {
+            let report = serde_json::to_string(&reading).unwrap();
+            assert_eq!(reading.state, state, "timed out waiting for {state:?}: {report}");
+            println!("after {:.1}s {report}", elapsed.as_secs_f64());
             return;
         }
-        assert!(
-            start.elapsed() < timeout,
-            "timed out waiting for {state:?}: {}",
-            serde_json::to_string(&reading).unwrap()
-        );
         thread::sleep(Duration::from_millis(200));
     }
 }
 
-fn cap_private_scope() -> PathBuf {
-    let mut probe = worker("print(open('/proc/self/cgroup').read().strip())");
-    let line = ready(&mut probe);
-    assert!(probe.wait().unwrap().success());
+fn private_leaf(line: &str) -> PathBuf {
     let leaf = PathBuf::from("/sys/fs/cgroup").join(line.strip_prefix("0::/").unwrap());
     let root = leaf.parent().unwrap();
     assert_eq!(root.file_name(), Some(Path::new("work").as_os_str()));
-    assert!(
-        root.parent()
-            .unwrap()
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with(&format!("omgui-work-{}-", std::process::id()))
-    );
+    let scope = root.parent().unwrap().file_name().unwrap().to_string_lossy();
+    assert!(scope.starts_with(&format!("omgui-work-{}-", std::process::id())));
+    leaf
+}
+
+fn cap_private_scope() -> PathBuf {
+    let (mut probe, line) = worker("print(open('/proc/self/cgroup').read().strip())");
+    let leaf = private_leaf(&line);
+    assert!(probe.wait().unwrap().success());
+    let root = leaf.parent().unwrap();
     let cap = 128 * 1024 * 1024;
     fs::write(root.join("memory.swap.max"), "0").unwrap();
     fs::write(root.join("memory.max"), cap.to_string()).unwrap();
@@ -150,15 +124,11 @@ fn cap_private_scope() -> PathBuf {
 #[test]
 #[ignore = "live cgroup: lower only this fixture's headroom, run separately"]
 fn hold_refuses_new_work_and_preserves_running_process_and_sample() {
-    let _scope = Managed::start();
-    let mut active = worker("print(open('/proc/self/cgroup').read().strip()); input()");
-    let line = ready(&mut active);
-    let leaf = PathBuf::from("/sys/fs/cgroup").join(line.strip_prefix("0::/").unwrap());
+    let _scope = managed();
+    let (mut active, line) = worker("print(open('/proc/self/cgroup').read().strip()); input()");
+    let leaf = private_leaf(&line);
     let root = leaf.parent().unwrap();
     let id = leaf.file_name().unwrap().to_str().unwrap();
-    assert_eq!(root.file_name().unwrap(), "work");
-    assert!(root.parent().unwrap().file_name().unwrap().to_string_lossy()
-        .starts_with(&format!("omgui-work-{}-", std::process::id())));
     fs::write(root.join("memory.high"), (128 * 1024 * 1024).to_string()).unwrap();
     wait_for(PressureState::Hold, Duration::from_secs(5));
     let refusal = omgui_workload::enroll(Owner::Session("new".into())).err().unwrap();
@@ -167,7 +137,7 @@ fn hold_refuses_new_work_and_preserves_running_process_and_sample() {
     assert_eq!(fs::read(omgui_workload::launch_marker().unwrap()).unwrap(), b"H");
     assert_eq!(omgui_workload::snapshot().total.oom_kills, 0);
     for exited in [false, true] {
-        if exited { release(&mut active); }
+        if exited { assert!(release(&mut active).success()); }
         let start = Instant::now();
         loop {
             if let Some(sample) = omgui_workload::recent_memory().iter().find(|row| row.group_id == id && row.exited == exited) {
@@ -184,16 +154,15 @@ fn hold_refuses_new_work_and_preserves_running_process_and_sample() {
 #[test]
 #[ignore = "live cgroup: bounded 128 MiB OOM and recovery, run separately"]
 fn bounded_memory_contention_and_recovery() {
-    let _scope = Managed::start();
+    let _scope = managed();
     let Protection::Active(limits) = omgui_workload::snapshot().protection else { unreachable!() };
     let root = cap_private_scope();
-    let mut fill = worker(
+    let (mut fill, phase) = worker(
         "from pathlib import Path\nr=Path('/sys/fs/cgroup'+open('/proc/self/cgroup').read().strip()[3:]).parent\nb=[]\nwhile int((r/'memory.current').read_text()) < 120*1024**2:b.append(bytearray(256*1024))\nprint('ready');input()\nb.append(bytearray(64*1024**2))",
     );
-    assert_eq!(ready(&mut fill), "ready");
+    assert_eq!(phase, "ready");
     wait_for(PressureState::Hold, Duration::from_secs(5));
-    fill.stdin.take().unwrap().write_all(b"go\n").unwrap();
-    assert!(!fill.wait().unwrap().success());
+    assert!(!release(&mut fill).success());
     assert!(omgui_workload::snapshot().total.oom_kills > 0);
     wait_for(PressureState::Hold, Duration::from_secs(6));
     fs::write(root.join("memory.max"), limits.memory_max.to_string()).unwrap();
@@ -204,10 +173,10 @@ fn bounded_memory_contention_and_recovery() {
 #[test]
 #[ignore = "live cgroup: bounded reclaim stress, run separately"]
 fn full_stalls_and_low_headroom_hold_before_oom() {
-    let _scope = Managed::start();
+    let _scope = managed();
     let root = cap_private_scope();
     fs::write(root.join("memory.high"), (120 * 1024 * 1024).to_string()).unwrap();
-    let mut load = worker(r#"
+    let (mut load, phase) = worker(r#"
 import mmap, os, tempfile
 from pathlib import Path
 root = Path('/sys/fs/cgroup' + open('/proc/self/cgroup').read().strip()[3:]).parent
@@ -224,7 +193,7 @@ with tempfile.TemporaryFile() as f:
             m.madvise(mmap.MADV_DONTNEED)
             os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 "#);
-    assert_eq!(ready(&mut load), "ready");
+    assert_eq!(phase, "ready");
     wait_for(PressureState::Hold, Duration::from_secs(45));
     assert_eq!(omgui_workload::snapshot().total.oom_kills, 0);
     load.kill().unwrap();

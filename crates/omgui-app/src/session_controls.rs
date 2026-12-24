@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::path::{Path, PathBuf};
 
 use omgui_base_api::delegation::AccessLevel;
 use omgui_core_api::session::role_note;
@@ -15,7 +15,7 @@ use omgui_settings_api::OmpFiles;
 use omgui_util_api::LockExt as _;
 use omgui_util_api::error::{Errc, Result, fail};
 
-use crate::{Application, RegisteredAdapter, policy::project_access};
+use crate::{Application, RegisteredAdapter, accounts::omp_launch, policy::project_access, read_journal};
 
 const APPROVAL: &str = "x-omgui-host-session-approval";
 const NEXT_MODEL: &str = "x-omgui-host-next-model";
@@ -23,24 +23,15 @@ const ROLE_NOTE: &str = "x-omgui-host-next-role-note";
 
 use omgui_harness_api::workspace::{Controls, LaunchChoices, ModelChoice, RoleModel, Selection};
 
-struct ModelPick { model: String, role: Option<String>, effort: Option<String> }
+fn pending_model(root: &Node) -> Option<(RoleModel, Option<String>)> {
+    let [model, role, effort] = root.attr(NEXT_MODEL)?.as_list()? else { return None };
+    let optional = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    Some((RoleModel { model: model.as_str()?.to_owned(), effort: optional(effort) }, optional(role)))
+}
 
-impl ModelPick {
-    fn read(root: &Node) -> Option<Self> {
-        let [model, role, effort] = root.attr(NEXT_MODEL)?.as_list()? else { return None; };
-        let optional = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-        Some(Self { model: model.as_str()?.to_owned(), role: optional(role), effort: optional(effort) })
-    }
-
-    fn record(&self) -> Value {
-        Value::List(vec![self.model.as_str().into(), self.role.as_deref().unwrap_or_default().into(), self.effort.as_deref().unwrap_or_default().into()])
-    }
-
-    fn apply(self, config: &mut SessionConfig) {
-        config.model = Some(self.model);
-        config.model_role = self.role;
-        config.effort = self.effort;
-    }
+fn next_model(root: &Node, pick: RoleModel, role: Option<String>) -> Draft {
+    let record = Value::List(vec![pick.model.into(), role.unwrap_or_default().into(), pick.effort.unwrap_or_default().into()]);
+    Draft::set(root.id, NEXT_MODEL, record)
 }
 
 fn check_choice(name: &str, value: &str, limit: usize) -> Result<()> {
@@ -52,21 +43,16 @@ fn check_choice(name: &str, value: &str, limit: usize) -> Result<()> {
 
 fn check_model(reg: &RegisteredAdapter, model: &str) -> Result<()> {
     check_choice("model", model, 512)?;
-    if reg.adapter.capabilities().model_switch == ModelSwitch::Never {
-        return fail(Errc::Unsupported, "This harness does not offer model switching");
-    }
-    if reg.adapter.harness() == OMP && omgui_settings_api::selector::ModelRef::split(model).is_none() {
-        return fail(Errc::InvalidArgument, "Choose a provider/model from the OMP catalog");
-    }
-    Ok(())
+    Errc::Unsupported.reject_if(reg.adapter.capabilities().model_switch == ModelSwitch::Never,
+        "This harness does not offer model switching")?;
+    Errc::InvalidArgument.reject_if(reg.adapter.harness() == OMP && omgui_settings_api::selector::split_model(model).is_none(),
+        "Choose a provider/model from the OMP catalog")
 }
 
 fn check_effort(reg: &RegisteredAdapter, effort: &str) -> Result<()> {
     check_choice("effort", effort, 64)?;
-    if !reg.adapter.capabilities().effort {
-        return fail(Errc::Unsupported, "This harness does not offer effort selection");
-    }
-    Ok(())
+    Errc::Unsupported.reject_if(!reg.adapter.capabilities().effort,
+        "This harness does not offer effort selection")
 }
 
 fn check_model_effort(models: &[ModelChoice], model: Option<&str>, effort: &str) -> Result<()> {
@@ -77,23 +63,23 @@ fn check_model_effort(models: &[ModelChoice], model: Option<&str>, effort: &str)
     Ok(())
 }
 
-fn parse_mode(mode: &str) -> Result<SessionMode> {
+fn parse_mode(mode: &str, delegated: bool) -> Result<SessionMode> {
+    Errc::PermissionDenied.reject_if(delegated, "Chat mode is fixed for delegated sessions")?;
     SessionMode::parse(mode).ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "Unknown chat mode"))
 }
 
 fn check_role(reg: &RegisteredAdapter, role: &str) -> Result<()> {
     check_choice("role", role, 128)?;
-    if !crate::HARNESSES.find(reg.adapter.harness()).is_some_and(|entry| entry.traits.has_roles) {
-        return fail(Errc::Unsupported, "This harness does not offer model roles");
-    }
-    Ok(())
+    let supported = crate::HARNESSES.find(reg.adapter.harness()).is_some_and(|entry| entry.traits.has_roles);
+    Errc::Unsupported.reject_if(!supported, "This harness does not offer model roles")
 }
 
-fn check_permission(reg: &RegisteredAdapter, mode: &str) -> Result<()> {
-    if !reg.approval_modes.contains(&mode) {
-        return fail(Errc::Unsupported, "This permission mode is not supported by the session's harness");
-    }
-    Ok(())
+const LOCKED_PERMISSION: &str = "Delegated access is fixed by its grant";
+
+fn check_permission(reg: &RegisteredAdapter, mode: &str, delegated: bool) -> Result<()> {
+    Errc::PermissionDenied.reject_if(delegated, LOCKED_PERMISSION)?;
+    Errc::Unsupported.reject_if(!reg.approval_modes.contains(&mode),
+        "This permission mode is not supported by the session's harness")
 }
 
 fn new_preference(mode: String) -> ApprovalPreference {
@@ -115,26 +101,23 @@ fn root(dom: &Dom) -> Result<&Node> {
 
 fn permission_is_locked(root: &Node) -> bool { root.attr(attr::DELEGATED_ACCESS).is_some() }
 
-fn permission_ceiling(root: &Node) -> Option<&'static str> {
-    permission_is_locked(root).then(|| root.str_attr(attr::DELEGATED_ACCESS).and_then(|mode| AccessLevel::parse(mode).ok()).unwrap_or(AccessLevel::ReadOnly).as_str())
+pub(super) fn permission_ceiling(root: &Node) -> Option<AccessLevel> {
+    let value = root.attr(attr::DELEGATED_ACCESS)?;
+    Some(value.as_str().and_then(|mode| AccessLevel::parse(mode).ok()).unwrap_or(AccessLevel::ReadOnly))
 }
 
-fn omp_probe(launch: &OmpLaunch) -> OmpService {
-    OmpService::new(OmpLaunch { cwd: None, ..launch.clone() })
-}
-
-async fn omp_roles(launch: &OmpLaunch, locate: bool, resolved: Option<OmpFiles>) -> Result<(Vec<RoleAssignment>, bool)> {
+async fn omp_roles(launch: &OmpLaunch, cwd: Option<&Path>, locate: bool, resolved: Option<OmpFiles>) -> Result<(Vec<RoleAssignment>, bool)> {
     let files = if let Some(files) = resolved {
         files
     } else if locate {
-        OmpLaunch { cwd: None, ..launch.clone() }.resolve().await?
+        launch.resolve().await?
     } else {
         let path = std::env::var_os("PI_CODING_AGENT_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from)
             .or_else(|| omgui_exec::paths::home().map(|home| home.join(".omp/agent")))
             .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "Can't locate OMP's agent folder"))?;
         OmpFiles::new(path)
     };
-    let project = launch.cwd.as_ref().map(|cwd| cwd.join(".omp/config.yml"));
+    let project = cwd.map(|cwd| cwd.join(".omp/config.yml"));
     tokio::task::spawn_blocking(move || {
         let mut roles = OmpConfig::load(&files.config())?.model_roles()?;
         let mut project_default = false;
@@ -169,36 +152,22 @@ async fn live_catalog(running: &dyn HarnessSession) -> Result<Vec<ModelChoice>> 
         .map(|HarnessModel { id, name, efforts, .. }| ModelChoice { id, name, efforts }).collect())
 }
 
-fn catalog_result(result: Result<Vec<ModelChoice>>) -> (Vec<ModelChoice>, Option<String>) {
-    match result {
-        Ok(mut models) => {
-            models.sort_by(|left, right| left.id.cmp(&right.id));
-            models.dedup_by(|left, right| left.id == right.id);
-            (models, None)
-        }
-        Err(error) => (Vec::new(), Some(error.to_string())),
-    }
+fn normalize_models(models: &mut Vec<ModelChoice>) {
+    models.sort_by(|left, right| left.id.cmp(&right.id));
+    models.dedup_by(|left, right| left.id == right.id);
 }
 
-fn idle(running: &dyn HarnessSession) -> Result<()> {
-    if running.state() != SessionState::Idle || running.has_pending_input() {
-        return fail(Errc::Busy, "Wait until the current turn ends");
-    }
-    Ok(())
-}
+pub(super) const WAIT_FOR_TURN: &str = "Wait until the current turn ends";
 
-fn omp_launch(cwd: Option<PathBuf>, executable: Option<PathBuf>) -> OmpLaunch {
-    let mut launch = OmpLaunch { cwd, ..OmpLaunch::default() };
-    if let Some(executable) = executable { launch.executable = executable.into(); }
-    launch
+pub(super) fn idle(running: &dyn HarnessSession) -> Result<()> {
+    Errc::Busy.reject_if(running.state() != SessionState::Idle || running.has_pending_input(), WAIT_FOR_TURN)
 }
 
 impl Application {
     pub async fn configure_session_launch(&self, harness: &str, config: &mut SessionConfig, choices: LaunchChoices) -> Result<()> {
         let reg = self.require_adapter(harness)?;
-        if choices.model.is_some() && choices.role.is_some() {
-            return fail(Errc::InvalidArgument, "Choose either a model or a role");
-        }
+        Errc::InvalidArgument.reject_if(choices.model.is_some() && choices.role.is_some(),
+            "Choose either a model or a role")?;
         if let Some(model) = choices.model { check_model(&reg, &model)?; config.model = Some(model); }
         if let Some(role) = choices.role { check_role(&reg, &role)?; config.model_role = Some(role); }
         if let Some(effort) = choices.effort {
@@ -206,21 +175,17 @@ impl Application {
             if harness != OMP { return fail(Errc::Unsupported, "Start the session to load its effort choices"); }
             let executable = match &config.executable {
                 Some(executable) => Some(executable.clone()),
-                None => self.config().load()?.harness.executables.remove(harness),
+                None => self.config().load_shared()?.harness.executables.get(harness).cloned(),
             };
-            let launch = omp_launch(Some(config.cwd.clone()), executable);
-            let omp = omp_probe(&launch);
-            let model = if let Some(role) = &config.model_role {
-                let (roles, _) = omp_roles(&launch, true, None).await?;
-                Some(role_pick(&roles, role.clone())?.model)
-            } else if config.model.is_some() {
+            let launch = omp_launch(executable);
+            let omp = OmpService::new(launch.clone());
+            let model = if config.model.is_some() && config.model_role.is_none() {
                 config.model.clone()
             } else {
-                let (roles, project_default) = omp_roles(&launch, true, None).await?;
-                if project_default {
-                    Some(role_pick(&roles, "default".into())?.model)
-                } else {
-                    omp.session_model().await?.0
+                let (roles, project_default) = omp_roles(&launch, Some(&config.cwd), true, None).await?;
+                match config.model_role.as_deref().or(project_default.then_some("default")) {
+                    Some(role) => Some(role_pick(&roles, role)?.model),
+                    None => omp.session_model().await?.0,
                 }
             };
             check_model_effort(&draft_catalog(&omp).await?, model.as_deref(), &effort)?;
@@ -228,12 +193,10 @@ impl Application {
             config.effort = Some(effort);
         }
         if let Some(mode) = choices.mode {
-            if config.delegated_access.is_some() { return fail(Errc::PermissionDenied, "Chat mode is fixed for delegated sessions"); }
-            config.mode = Some(parse_mode(&mode)?);
+            config.mode = Some(parse_mode(&mode, config.delegated_access.is_some())?);
         }
         if let Some(mode) = choices.permission {
-            if config.delegated_access.is_some() { return fail(Errc::PermissionDenied, "Delegated access is fixed by its grant"); }
-            check_permission(&reg, &mode)?;
+            check_permission(&reg, &mode, config.delegated_access.is_some())?;
             let pref = new_preference(mode);
             config.approval_mode = Some(pref.mode);
             config.approval_selection = Some(pref.selection);
@@ -242,12 +205,16 @@ impl Application {
     }
 
     pub(super) async fn resolve_launch_role(&self, harness: &str, config: &mut SessionConfig) -> Result<()> {
-        let Some(role) = config.model_role.clone().filter(|_| config.model.is_none() && harness == OMP) else { return Ok(()); };
-        let launch = omp_launch(Some(config.cwd.clone()), config.executable.clone());
-        let (roles, _) = omp_roles(&launch, true, None).await?;
-        let mut pick = role_pick(&roles, role)?;
-        if config.effort.is_some() { pick.effort = config.effort.take(); }
-        pick.apply(config);
+        let Some(role) = config.model_role.as_ref().filter(|_| config.model.is_none()) else { return Ok(()) };
+        if config.executable.is_none() {
+            config.executable = self.config().load_shared()?.harness.executables.get(harness).cloned();
+        }
+        if harness != OMP { return Ok(()); }
+        let launch = omp_launch(config.executable.clone());
+        let (roles, _) = omp_roles(&launch, Some(&config.cwd), true, None).await?;
+        let pick = role_pick(&roles, role)?;
+        config.model = Some(pick.model);
+        if config.effort.is_none() { config.effort = pick.effort; }
         Ok(())
     }
 
@@ -255,162 +222,146 @@ impl Application {
         draft_cwd: Option<PathBuf>, resolved_files: Option<OmpFiles>) -> Result<Controls>
     {
         let running = session.and_then(|id| self.binding(id));
+        let bound = running.is_some();
+        let draft = session.is_none();
         let live_effective = running.as_deref().and_then(HarnessSession::effective_approval_mode);
-        let settings = self.config().load()?;
+        let settings = self.config().load_shared()?;
         let project = |dom: Option<&Dom>| -> Result<_> {
             let root = dom.map(root).transpose()?;
             let harness = match root { Some(root) => root.str_attr(attr::HARNESS), None => harness }
                 .ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "Choose a harness"))?;
             let reg = self.require_adapter(harness)?;
-            let delegated_access = root.and_then(permission_ceiling);
+            let delegated_access = root.and_then(permission_ceiling).map(AccessLevel::as_str);
             let override_pref = dom.and_then(journal_approval);
             let pref = override_pref.as_ref().or_else(|| settings.harness.approval_modes.get(harness));
-            let permission = (delegated_access.is_none() && !reg.approval_modes.is_empty()).then(|| {
-                if harness == "antigravity" && running.is_none() && pref.is_none() { return String::new(); }
-                project_access(reg.adapter.as_ref(), reg.approval_modes, live_effective, running.is_some(), dom, pref)
+            let permissions = if delegated_access.is_some() { &[] } else { reg.approval_modes };
+            let unconfigured = harness == "antigravity" && !bound && pref.is_none();
+            let permission = (!permissions.is_empty() && !unconfigured).then(|| {
+                project_access(reg.adapter.as_ref(), permissions, live_effective, bound, dom, pref)
             }).filter(|mode| !mode.is_empty());
             let read = |name| root.and_then(|root| root.str_attr(name)).filter(|s| !s.is_empty()).map(str::to_owned);
-            Ok((harness.to_owned(), reg, delegated_access, override_pref.is_some(), permission,
-                root.and_then(ModelPick::read), read(attr::MODEL), read(attr::MODEL_ROLE), read(attr::EFFORT),
-                root.and_then(|root| root.str_attr(attr::MODE)).and_then(SessionMode::parse).unwrap_or(SessionMode::Normal),
-                read(OMP_GOAL_STATUS), with_catalog.then(|| read(attr::CWD)).flatten().map(PathBuf::from)))
+            let pending = root.and_then(pending_model);
+            let model_pending = pending.is_some();
+            let (model, role, effort) = match pending {
+                Some((pick, role)) => (Some(pick.model), role, pick.effort),
+                None => (read(attr::MODEL), read(attr::MODEL_ROLE), read(attr::EFFORT)),
+            };
+            let mode = root.and_then(|root| root.str_attr(attr::MODE)).and_then(SessionMode::parse).unwrap_or(SessionMode::Normal);
+            let cwd = with_catalog.then(|| read(attr::CWD)).flatten().map(PathBuf::from);
+            let controls = Controls {
+                harness: harness.to_owned(), model, role, effort, mode: mode.as_str(), goal_status: read(OMP_GOAL_STATUS),
+                permission, permissions, permission_on_resume: !bound && override_pref.is_some(), delegated_access, bound, model_pending,
+                models: Vec::new(), roles: Vec::new(), role_models: Default::default(), model_unavailable: None, roles_unavailable: None,
+                effort_supported: false, plan_requires_ask: false, plan_unavailable: None,
+            };
+            Ok((controls, reg.adapter, cwd))
         };
-        let (harness, reg, delegated_access, has_permission_override, permission, pending, model, role, effort, mode, goal_status, cwd) = match session {
-            Some(id) => match self.library().live(id) {
-                Some(live) => live.writer.with_dom(|dom| project(Some(dom)))?,
-                None => project(Some(self.snapshot(id)?.as_ref()))?,
-            },
+        let (mut controls, adapter, cwd) = match session {
+            Some(id) => read_journal(self.library(), id, |dom| project(Some(dom)))??,
             None => project(None)?,
         };
-        let caps = reg.adapter.capabilities();
-        let bound = running.is_some();
-        let draft = session.is_none();
-        let effort_supported = caps.effort;
-        let plan_requires_ask = !caps.has(Feature::PlanMode);
-        let plan_unavailable = if delegated_access.is_some() {
+        let caps = adapter.capabilities();
+        controls.effort_supported = caps.effort;
+        controls.plan_requires_ask = !caps.has(Feature::PlanMode);
+        controls.plan_unavailable = if controls.delegated_access.is_some() {
             Some("Chat mode is fixed for delegated sessions")
         } else if !draft && !bound {
             Some("Resume the session to change chat mode")
-        } else if plan_requires_ask && !reg.approval_modes.contains(&crate::policy::ACCESS_DEFAULT) {
-            Some("This harness cannot enforce Plan mode")
-        } else if !draft && plan_requires_ask {
-            crate::plan_access_block(false, reg.approval_modes, permission.as_deref().unwrap_or_default())
         } else {
-            None
+            let effective = if draft { crate::policy::ACCESS_DEFAULT } else { controls.permission.as_deref().unwrap_or_default() };
+            crate::plan_access_block(!controls.plan_requires_ask, controls.permissions, effective)
         };
-        let (role_result, (mut models, model_unavailable), observed) = if with_catalog {
-            let omp = (harness == OMP).then(|| omp_launch(if draft { draft_cwd } else { cwd }, settings.harness.executables.get(&harness).cloned()));
-            let probe = omp.as_ref().filter(|_| draft).map(omp_probe);
-            let role_files = if draft && harness == OMP { resolved_files } else { None };
-            tokio::join!(async {
-                match &omp { Some(launch) => omp_roles(launch, draft || bound, role_files).await, None => Ok((Vec::new(), false)) }
-            }, async {
-                let result = if caps.model_switch == ModelSwitch::Never && !effort_supported {
-                    Ok(Vec::new())
-                } else if let Some(running) = &running {
-                    live_catalog(running.as_ref()).await
-                } else if let Some(omp) = &probe {
-                    draft_catalog(omp).await
-                } else {
-                    let models = self.0.sessions.locked().model_catalogs.get(&harness).cloned();
-                    models.ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "Start or resume a session to load its model choices."))
-                };
-                let (models, error) = catalog_result(result);
-                if bound && !models.is_empty() { self.0.sessions.locked().model_catalogs.insert(harness.clone(), models.clone()); }
-                (models, error)
-            }, async {
-                match &probe { Some(omp) => omp.session_model().await.unwrap_or_default(), None => (None, None) }
-            })
-        } else {
-            (Ok((Vec::new(), false)), (Vec::new(), None), (None, None))
-        };
-        let (roles, role_models, roles_unavailable, project_default) = match role_result {
-            Ok((roles, project_default)) => {
-                let missing_catalog = draft && harness == OMP && model_unavailable.is_none();
-                if models.is_empty() && !bound && !missing_catalog {
-                    models.extend(roles.iter().flat_map(|role| &role.candidates)
-                        .filter_map(|selector| selector.model_name()).map(|id| ModelChoice {
-                            id: id.to_owned(), name: id.to_owned(), efforts: Vec::new(),
-                        }));
-                    models.sort_by(|left, right| left.id.cmp(&right.id));
-                    models.dedup_by(|left, right| left.id == right.id);
+        if !with_catalog { return Ok(controls); }
+
+        let harness = &controls.harness;
+        let cwd = if draft { draft_cwd } else { cwd };
+        let omp = (harness == OMP).then(|| omp_launch(settings.harness.executables.get(harness).cloned()));
+        let probe = omp.as_ref().filter(|_| draft).cloned().map(OmpService::new);
+        let (role_result, (), observed) = tokio::join!(async {
+            match &omp {
+                Some(launch) => omp_roles(launch, cwd.as_deref(), draft || bound, if draft { resolved_files } else { None }).await,
+                None => Ok((Vec::new(), false)),
+            }
+        }, async {
+            let result = if caps.model_switch == ModelSwitch::Never && !caps.effort {
+                Ok(Vec::new())
+            } else if let Some(running) = &running {
+                live_catalog(running.as_ref()).await
+            } else if let Some(omp) = &probe {
+                draft_catalog(omp).await
+            } else {
+                self.0.sessions.locked().model_catalogs.get(harness).cloned()
+                    .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "Start or resume a session to load its model choices."))
+            };
+            match result {
+                Ok(mut models) => {
+                    normalize_models(&mut models);
+                    if bound && !models.is_empty() { self.0.sessions.locked().model_catalogs.insert(harness.clone(), models.clone()); }
+                    controls.models = models;
                 }
-                let role_models = roles.iter().filter_map(|assignment| {
-                    let selector = assignment.candidates.first()?;
-                    let model = selector.model_name()?.to_owned();
-                    let effort = selector.thinking().map(str::to_owned);
-                    Some((assignment.role.clone(), RoleModel { model, effort }))
-                }).collect::<BTreeMap<_, _>>();
-                (roles.into_iter().filter(|r| !r.candidates.is_empty()).map(|r| r.role).collect(), role_models, None, project_default)
+                Err(error) => controls.model_unavailable = Some(error.to_string()),
             }
-            Err(error) => (Vec::new(), BTreeMap::new(), Some(error.to_string()), false),
-        };
-        let model_pending = pending.is_some();
-        let (model, role, effort) = match pending {
-            Some(pick) => (Some(pick.model), pick.role, pick.effort),
-            None if draft && project_default => {
-                let default = role_models.get("default");
-                (default.map(|choice| choice.model.clone()), None, default.and_then(|choice| choice.effort.clone()))
+        }, async {
+            match &probe { Some(omp) => omp.session_model().await.unwrap_or_default(), None => (None, None) }
+        });
+        let (roles, project_default) = role_result.unwrap_or_else(|error| {
+            controls.roles_unavailable = Some(error.to_string());
+            (Vec::new(), false)
+        });
+        let fallback = controls.models.is_empty() && !bound && (probe.is_none() || controls.model_unavailable.is_some());
+        for RoleAssignment { role, candidates } in roles {
+            let Some(first) = candidates.first() else { continue };
+            if let Some(model) = first.model_name() {
+                let selected = RoleModel { model: model.to_owned(), effort: first.thinking().map(str::to_owned) };
+                controls.role_models.insert(role.clone(), selected);
             }
-            None if draft => {
-                let default = role_models.get("default");
-                let model = observed.0.or_else(|| default.map(|choice| choice.model.clone()));
-                let effort = observed.1.or_else(|| default.filter(|choice| Some(choice.model.as_str()) == model.as_deref())
-                    .and_then(|choice| choice.effort.clone()));
-                (model, None, effort)
+            controls.roles.push(role);
+            if fallback {
+                controls.models.extend(candidates.iter().filter_map(|s| s.model_name()).map(|id| ModelChoice {
+                    id: id.to_owned(), name: id.to_owned(), efforts: Vec::new(),
+                }));
             }
-            None => (model, role, effort),
-        };
-        Ok(Controls { harness, model, role, effort, effort_supported, mode: mode.as_str(), goal_status, plan_requires_ask,
-            plan_unavailable, permission, delegated_access, models, roles, role_models,
-            permissions: if delegated_access.is_some() { &[] } else { reg.approval_modes }, bound,
-            model_pending, permission_on_resume: !bound && has_permission_override, model_unavailable, roles_unavailable })
+        }
+        if fallback { normalize_models(&mut controls.models); }
+        if draft {
+            let default = controls.role_models.get("default");
+            let (model, effort) = if project_default { (None, None) } else { observed };
+            controls.model = model.or_else(|| default.map(|choice| choice.model.clone()));
+            controls.effort = effort.or_else(|| default.filter(|choice| Some(&choice.model) == controls.model.as_ref())
+                .and_then(|choice| choice.effort.clone()));
+        }
+        Ok(controls)
     }
 
     pub async fn set_session_control(&self, id: &str, selection: Selection) -> Result<Option<String>> {
+        let locked = || read_journal(self.library(), id, |dom| root(dom).map(permission_is_locked))?;
         if let Selection::Mode(mode) = &selection {
-            let dom = self.snapshot(id)?;
-            if permission_is_locked(root(&dom)?) {
-                return fail(Errc::PermissionDenied, "Chat mode is fixed for delegated sessions");
-            }
-            self.set_mode(id, parse_mode(mode)?).await?;
+            self.set_mode(id, parse_mode(mode, locked()?)?).await?;
             return Ok(None);
         }
         let slot = self.slot(id)?;
         let _lane = slot.lane.write().await;
-        if matches!(selection, Selection::Permission(_)) {
-            let locked = match self.library().live(id) {
-                Some(live) => live.writer.with_dom(|dom| root(dom).map(permission_is_locked))?,
-                None => permission_is_locked(root(self.snapshot(id)?.as_ref())?),
-            };
-            if locked { return fail(Errc::PermissionDenied, "Delegated access is fixed by its grant"); }
-        }
+        Errc::PermissionDenied.reject_if(matches!(selection, Selection::Permission(_)) && locked()?, LOCKED_PERMISSION)?;
         let running = slot.binding();
-        let (writer, dom) = match &running {
-            Some(_) => {
-                let (_, live) = self.running_journal(id, &slot)?;
-                let dom = live.writer.with_dom(Dom::clone);
-                (live.writer, dom)
-            }
-            None => {
-                let open = self.open_session(id)?;
-                if let Some(reason) = crate::session::recovery_block(open.recovery?.as_ref()) { return fail(Errc::Busy, reason); }
-                (open.live.writer, open.dom)
-            }
+        let read = |dom: &Dom| root(dom).map(|root| (root.clone(), dom.waiting_decisions().len()));
+        let (writer, (ref root, waiting)) = if running.is_some() {
+            let (_, live) = self.running_journal(id, &slot)?;
+            let state = live.writer.with_dom(read)?;
+            (live.writer, state)
+        } else {
+            let (live, dom) = self.open_session(id)?.ready()?;
+            (live.writer, read(&dom)?)
         };
-        let root = root(&dom)?;
         let harness = root.str_attr(attr::HARNESS).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "Session has no recorded harness"))?;
         let reg = self.require_adapter(harness)?;
         match selection {
             Selection::Permission(mode) => {
-                if permission_is_locked(root) { return fail(Errc::PermissionDenied, "Delegated access is fixed by its grant"); }
-                check_permission(&reg, &mode)?;
+                check_permission(&reg, &mode, permission_is_locked(root))?;
                 if !reg.adapter.capabilities().has(Feature::PlanMode) && root.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str())
                     && let Some(reason) = crate::plan_access_block(false, reg.approval_modes, &mode)
                 { return fail(Errc::PermissionDenied, reason); }
-                if harness == "codex" && running.is_some() {
-                    return fail(Errc::Unsupported, "Close the session to change the Codex preset, then resume.");
-                }
+                Errc::Unsupported.reject_if(harness == "codex" && running.is_some(),
+                    "Close the session to change the Codex preset, then resume.")?;
                 if let Some(running) = &running { idle(running.as_ref())?; }
                 let pref = new_preference(mode);
                 writer.commit(Draft::set(root.id, APPROVAL, approval_record(&pref)))?;
@@ -425,15 +376,15 @@ impl Application {
                         clear_if_set(writer.as_ref(), root, attr::MODEL_ROLE)?;
                         clear_if_set(writer.as_ref(), root, ROLE_NOTE)?;
                     }
-                    None => writer.commit(Draft::set(root.id, NEXT_MODEL, ModelPick { model, role: None, effort: None }.record())).map(drop)?,
+                    None => writer.commit(next_model(root, RoleModel { model, effort: None }, None)).map(drop)?,
                 }
             }
             Selection::Role(role) => {
                 check_role(&reg, &role)?;
                 if let Some(running) = &running { idle(running.as_ref())?; }
-                let settings = self.config().load()?;
-                let launch = omp_launch(root.str_attr(attr::CWD).map(PathBuf::from), settings.harness.executables.get(harness).cloned());
-                let (roles, _) = omp_roles(&launch, running.is_some(), None).await?;
+                let settings = self.config().load_shared()?;
+                let launch = omp_launch(settings.harness.executables.get(harness).cloned());
+                let (roles, _) = omp_roles(&launch, root.str_attr(attr::CWD).map(Path::new), running.is_some(), None).await?;
                 match running {
                     Some(running) => {
                         let assignment = assignment(&roles, &role)?;
@@ -441,30 +392,25 @@ impl Application {
                         writer.commit(Draft::set(root.id, ROLE_NOTE, role))?;
                         return Ok(picked.effort_error);
                     }
-                    None => writer.commit(Draft::set(root.id, NEXT_MODEL, role_pick(&roles, role)?.record())).map(drop)?,
+                    None => writer.commit(next_model(root, role_pick(&roles, &role)?, Some(role))).map(drop)?,
                 }
             }
             Selection::Goal(_) | Selection::PauseGoal | Selection::ResumeGoal => {
                 if harness != OMP { return fail(Errc::Unsupported, "Goals require OMP"); }
-                if permission_is_locked(root) || root.str_attr(attr::NODE) != Some(self.node()) {
-                    return fail(Errc::PermissionDenied, "Goals require a local, non-delegated session");
-                }
+                Errc::PermissionDenied.reject_if(permission_is_locked(root) || root.str_attr(attr::NODE) != Some(self.node()),
+                    "Goals require a local, non-delegated session")?;
                 let running = running.ok_or_else(|| omgui_util_api::error::err(Errc::Closed, "Resume the session first"))?;
-                if running.plan_only() || root.str_attr(attr::MODE) == Some("plan") {
-                    return fail(Errc::PermissionDenied, "Leave Plan mode before starting a goal");
-                }
-                if dom.waiting_decisions().next().is_some() || slot.has_queued(&running) {
-                    return fail(Errc::Busy, "Finish pending decisions and queued messages first");
-                }
+                Errc::PermissionDenied.reject_if(running.plan_only() || root.str_attr(attr::MODE) == Some("plan"),
+                    "Leave Plan mode before starting a goal")?;
+                Errc::Busy.reject_if(waiting > 0 || slot.has_queued(&running),
+                    "Finish pending decisions and queued messages first")?;
+                if !matches!(selection, Selection::PauseGoal) { idle(running.as_ref())?; }
                 let op = match selection {
                     Selection::Goal(objective) => {
-                        idle(running.as_ref())?;
-                        if objective.trim().is_empty() || objective.contains('\0') {
-                            return fail(Errc::InvalidArgument, "Enter a goal");
-                        }
+                        Errc::InvalidArgument.reject_if(objective.trim().is_empty() || objective.contains('\0'), "Enter a goal")?;
                         GoalOp::Create { objective, token_budget: None }
                     }
-                    Selection::ResumeGoal => { idle(running.as_ref())?; GoalOp::Resume }
+                    Selection::ResumeGoal => GoalOp::Resume,
                     _ => GoalOp::Pause,
                 };
                 running.goal(op).await?;
@@ -488,21 +434,14 @@ fn assignment<'a>(roles: &'a [RoleAssignment], role: &str) -> Result<&'a RoleAss
     roles.iter().find(|assignment| assignment.role == role).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("OMP has no configured model role {role}")))
 }
 
-fn role_pick(roles: &[RoleAssignment], role: String) -> Result<ModelPick> {
-    let candidate = assignment(roles, &role)?.candidates.first().ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("No model is assigned to role {role}")))?;
-    Ok(ModelPick { model: omgui_session::model_of(candidate)?.to_owned(), role: Some(role), effort: candidate.thinking().map(str::to_owned) })
+fn role_pick(roles: &[RoleAssignment], role: &str) -> Result<RoleModel> {
+    let candidate = assignment(roles, role)?.candidates.first().ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("No model is assigned to role {role}")))?;
+    Ok(RoleModel { model: omgui_session::model_of(candidate)?.to_owned(), effort: candidate.thinking().map(str::to_owned) })
 }
 
 fn clear_if_set(sink: &dyn PatchSink, root: &Node, name: &str) -> Result<()> {
     if root.attr(name).is_some() { sink.commit(Draft::clear(root.id, name))?; }
     Ok(())
-}
-
-pub(super) fn saved_launch_approval(config: &mut SessionConfig, dom: &Dom) {
-    if config.approval_mode.is_none() && config.delegated_access.is_none() && let Some(pref) = journal_approval(dom) {
-        config.approval_mode = Some(pref.mode);
-        config.approval_selection = Some(pref.selection);
-    }
 }
 
 pub(super) fn record_launch_approval(sink: &omgui_bus::SessionWriter, pref: Option<&ApprovalPreference>) -> Result<()> {
@@ -515,13 +454,19 @@ pub(super) fn record_launch_approval(sink: &omgui_bus::SessionWriter, pref: Opti
 
 pub(super) fn launch_approval(config: &SessionConfig) -> Option<ApprovalPreference> {
     if config.delegated_access.is_some() { return None; }
+    approval_preference(config)
+}
+
+pub(super) fn approval_preference(config: &SessionConfig) -> Option<ApprovalPreference> {
     Some(ApprovalPreference { mode: config.approval_mode.clone()?, selection: config.approval_selection.clone().unwrap_or_default() })
 }
 
 pub(super) fn apply_pending_model(config: &mut SessionConfig, dom: &Dom) -> bool {
     if config.model.is_some() { return false; }
-    let Some(pick) = dom.root().and_then(ModelPick::read) else { return false; };
-    pick.apply(config);
+    let Some((pick, role)) = dom.root().and_then(pending_model) else { return false };
+    config.model = Some(pick.model);
+    config.model_role = role;
+    config.effort = pick.effort;
     true
 }
 

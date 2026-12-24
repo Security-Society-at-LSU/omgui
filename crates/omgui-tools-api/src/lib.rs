@@ -1,7 +1,6 @@
 pub mod mcp;
 
 use bytes::Bytes;
-use std::pin::Pin;
 use omgui_util_api::error::Result;
 use serde_json::Value as Json;
 use std::sync::Arc;
@@ -42,7 +41,8 @@ pub struct CallCtx {
     pub mcp: bool,
 }
 
-pub type ToolRun = Arc<dyn Fn(CallCtx, Json) -> Pin<Box<dyn Future<Output = Result<ToolOutput>> + Send>> + Send + Sync>;
+pub type ToolReply = mcp::Reply<'static, Result<ToolOutput>>;
+pub type ToolRun = Arc<dyn Fn(CallCtx, Json) -> ToolReply + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ToolSpec {

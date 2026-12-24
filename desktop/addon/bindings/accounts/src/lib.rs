@@ -25,12 +25,10 @@ pub fn install(factory: Factory) {
     assert!(FACTORY.set(factory).is_ok(), "account services already installed");
 }
 
+#[cfg(test)]
+use omgui_app_node::account_services as factory;
+
+#[cfg(not(test))]
 fn factory() -> &'static Factory {
-    #[cfg(test)]
-    return FACTORY.get_or_init(|| {
-        let services = omgui_app_node::account_services();
-        Factory { parts: services.parts, executables: services.executables, usage: services.usage, quota: services.quota }
-    });
-    #[cfg(not(test))]
     FACTORY.get().expect("addon must install account services before use")
 }

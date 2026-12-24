@@ -6,7 +6,7 @@ use omgui_harness_runtime::SessionConfig;
 use omgui_harness_api::UsageParent;
 use omgui_core_api::{Dom, SessionMode, attr, schema::native_attr::OMP_SESSION_FILE};
 use omgui_harness_omp::HARNESS as OMP;
-use omgui_projects::{FileSettingsStore, LiveSessions, project_context};
+use omgui_projects::{FileSettingsStore, project_context};
 
 use crate::{AppEvent, Application};
 
@@ -30,27 +30,30 @@ impl Application {
         }
 
         let delegated = config.delegated_access.is_some();
-        if let Some(dom) = dom { crate::session_controls::saved_launch_approval(&mut config, dom); }
+        if !delegated && config.approval_mode.is_none() && let Some(pref) = dom.and_then(crate::session_controls::journal_approval) {
+            config.approval_mode = Some(pref.mode);
+            config.approval_selection = Some(pref.selection);
+        }
         if (config.executable.is_none() || (!delegated && config.approval_mode.is_none()))
-            && let Ok(saved) = self.config().load()
+            && let Ok(saved) = self.config().load_shared()
         {
-            let mut prefs = saved.harness;
+            let prefs = &saved.harness;
             if !delegated && config.approval_mode.is_none()
-                && let Some(pref) = prefs.approval_modes.remove(harness)
+                && let Some(pref) = prefs.approval_modes.get(harness)
                 && self.registered(harness).is_some_and(|reg| reg.approval_modes.contains(&pref.mode.as_str()))
             {
-                config.approval_mode = Some(pref.mode);
+                config.approval_mode = Some(pref.mode.clone());
                 if config.approval_selection.is_none() && !pref.selection.is_empty() {
-                    config.approval_selection = Some(pref.selection);
+                    config.approval_selection = Some(pref.selection.clone());
                 }
             }
-            if config.executable.is_none() { config.executable = prefs.executables.remove(harness); }
+            if config.executable.is_none() { config.executable = prefs.executables.get(harness).cloned(); }
         }
 
         if delegated {
             config.approval_mode = None;
             config.approval_selection = None;
-            config.allow_unverified = config.delegated_caveat.is_some() || self.config().load().is_ok_and(|saved| saved.interop.allow_unverified_levels(harness));
+            config.allow_unverified = config.delegated_caveat.is_some() || self.config().load_shared().is_ok_and(|saved| saved.interop.allow_unverified_levels(harness));
             if config.private_dir.is_none() { config.private_dir = Some(self.delegated_harness_dir(&config.session_id)); }
         } else {
             if config.mode.is_none() {
@@ -72,10 +75,10 @@ impl Application {
     pub async fn add_project_context(&self, config: &mut SessionConfig) {
         if config.delegated_access.is_some() { return; }
         let Some(project) = &config.project else { return };
-        let sessions = LiveSessions::new(Arc::clone(self.library()));
+        let sessions = Arc::clone(self.library());
         let settings = FileSettingsStore::in_data_dir(self.data_dir());
         let (name, id) = (project.clone(), config.session_id.clone());
-        let result = tokio::task::spawn_blocking(move || project_context(&sessions, &settings, &name, Some(&id), ""))
+        let result = tokio::task::spawn_blocking(move || project_context(sessions.as_ref(), &settings, &name, Some(&id), ""))
             .await.map_err(omgui_task::join_error).and_then(|context| context);
         match result {
             Ok(Some(context)) => match &mut config.context {
@@ -94,17 +97,13 @@ impl Application {
     }
 
     fn usage_parent(&self, id: &str) -> Option<UsageParent> {
-        let read = |dom: &Dom| {
+        crate::read_journal(self.library(), id, |dom| {
             let root = dom.root()?;
             Some(UsageParent {
                 session_id: root.str_attr(attr::NATIVE_ID)?.to_owned(),
                 session_file: root.str_attr(OMP_SESSION_FILE).filter(|file| !file.is_empty()).map(PathBuf::from),
             })
-        };
-        match self.library().live(id) {
-            Some(live) => live.writer.with_dom(read),
-            None => read(self.library().load(id).ok()?.as_ref()),
-        }
+        }).ok()?
     }
 
     pub fn delegated_harness_dir(&self, id: &str) -> PathBuf { self.data_dir().join("delegated-harness").join(id) }
@@ -113,40 +112,26 @@ impl Application {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
-    use omgui_bus_api::NodeKey;
-    use omgui_core_api::{Draft, ElementKind, Value};
+    use omgui_core_api::Value;
     use omgui_harness_omp::{OmpAdapter, OmpAdapterConfig, OMP_APPROVAL_MODES};
-    use omgui_session::library::Library;
     use omgui_settings::app::ApprovalPreference;
-    use omgui_util_api::error::Result;
-
-    struct Authorizer;
-
-    impl Authorize for Authorizer {
-        fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> { Ok(()) }
-    }
 
     fn app() -> (tempfile::TempDir, Application) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path().join("sessions"), JournalOptions::default()).unwrap();
-        let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(Authorizer)));
-        let app = Application::new(library, dir.path().to_owned(), "test-node".to_owned());
+        let (dir, app) = Application::test_local("test-node");
         app.register_adapter(Arc::new(OmpAdapter::new(OmpAdapterConfig::new("test-node", dir.path().join("omp")))), OMP_APPROVAL_MODES);
         (dir, app)
     }
 
-    fn journal(app: &Application, id: &str, mut attrs: Vec<(&str, Value)>) -> Dom {
+    fn journal(app: &Application, id: &str, attrs: impl IntoIterator<Item = (&'static str, Value)>) -> Dom {
         let writer = app.library().create(id).unwrap().writer;
-        attrs.extend([(attr::ID, id.into()), (attr::HARNESS, OMP.into()), (attr::NODE, app.node().into()), (attr::CREATED, 1i64.into())]);
-        writer.commit_if_revision(0, Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, "")).unwrap();
+        writer.commit_if_revision(0, crate::tests::session_root(id, OMP, app.node(), 1, attrs)).unwrap();
         writer.with_dom(Dom::clone)
     }
 
     #[test]
     fn workflow_instructions_follow_the_launch_role_not_a_previous_model_pick() {
         let (_dir, app) = app();
-        let dom = journal(&app, "previous", vec![(attr::MODEL_ROLE, "DEEP".into()), (attr::MODEL, "old/model".into())]);
+        let dom = journal(&app, "previous", [(attr::MODEL_ROLE, "DEEP".into()), (attr::MODEL, "old/model".into())]);
         let resumes = app.session_config(OMP, SessionConfig::default(), Some(&dom));
         assert_eq!(resumes.instructions.as_deref(), Some("The active model role is `DEEP`. Follow the RULES.md section for that role."));
         assert!(resumes.model.is_none(), "leave native model restoration to the adapter");
@@ -176,7 +161,7 @@ mod tests {
         assert_eq!(ordinary.approval_mode.as_deref(), Some("always-ask"));
         assert_eq!(ordinary.approval_selection.as_deref(), Some("caller-picker"));
 
-        let child = journal(&app, "child", vec![(attr::DELEGATED_ACCESS, "ask".into()), (attr::MODEL, "child/model".into()), (attr::EFFORT, "low".into())]);
+        let child = journal(&app, "child", [(attr::DELEGATED_ACCESS, "ask".into()), (attr::MODEL, "child/model".into()), (attr::EFFORT, "low".into())]);
         let opts = SessionConfig { session_id: "child".into(), delegated_access: Some(AccessLevel::Full), effort: Some("high".into()), ..options };
         let delegated = app.session_config(OMP, opts, Some(&child));
         assert_eq!(delegated.delegated_access, Some(AccessLevel::Ask));
@@ -188,10 +173,8 @@ mod tests {
     #[tokio::test]
     async fn project_context_reads_current_settings_without_replacing_caller_context_or_sharing_with_children() {
         let (dir, app) = app();
-        let projects = dir.path().join("projects");
-        std::fs::create_dir(&projects).unwrap();
-        let path = projects.join("docs.json");
-        std::fs::write(&path, r#"{"instructions":"Old project instructions"}"#).unwrap();
+        let projects = omgui_fs::testing::fixture_dir(dir.path().join("projects"));
+        let path = omgui_fs::testing::fixture_file(projects.join("docs.json"), r#"{"instructions":"Old project instructions"}"#);
         let caller = SessionConfig { project: Some("docs".into()), context: Some("Caller context".into()), ..Default::default() };
         let mut first = caller.clone();
         app.add_project_context(&mut first).await;

@@ -20,16 +20,7 @@ pub(crate) struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        let colors = SCHEME_NAMES.iter().zip(OFFICE_COLORS).map(|(n, c)| ((*n).to_owned(), rgb_of(c))).collect();
-        Self {
-            colors,
-            major: "Calibri Light".into(),
-            minor: "Calibri".into(),
-            fills: Vec::new(),
-            lines: Vec::new(),
-            effects: Vec::new(),
-            bg_fills: Vec::new(),
-        }
+        Self::parse(Node::default())
     }
 }
 
@@ -42,39 +33,48 @@ fn hex(v: &str) -> Option<[u8; 3]> {
     Some(rgb_of(v))
 }
 
+fn source_rgb(node: &Node) -> Option<[u8; 3]> {
+    match node.name.as_str() {
+        "srgbClr" => hex(node.attr("val")?),
+        "sysClr" => node.attr("lastClr").and_then(hex).or_else(|| system_color(node.attr("val")?)),
+        _ => None,
+    }
+}
+
 impl Theme {
-    pub fn parse(root: &Node) -> Self {
-        let mut theme = Self::default();
-        let Some(elements) = root.child("themeElements") else { return theme };
+    pub fn parse(root: Node) -> Self {
+        let elements = root.children.into_iter().find(|n| n.name == "themeElements").unwrap_or_default();
+        let mut colors: HashMap<_, _> = SCHEME_NAMES.into_iter().zip(OFFICE_COLORS).map(|(n, c)| (n.to_owned(), rgb_of(c))).collect();
         if let Some(scheme) = elements.child("clrScheme") {
-            for entry in &scheme.children {
-                let rgb = entry.children.iter().find_map(|c| match c.name.as_str() {
-                    "srgbClr" => hex(c.attr("val")?),
-                    "sysClr" => c.attr("lastClr").and_then(hex).or_else(|| system_color(c.attr("val")?)),
-                    _ => None,
-                });
-                if let Some(rgb) = rgb {
-                    theme.colors.insert(entry.name.clone(), rgb);
-                }
-            }
+            colors.extend(scheme.children.iter().filter_map(|entry| {
+                entry.children.iter().find_map(source_rgb).map(|rgb| (entry.name.clone(), rgb))
+            }));
         }
-        if let Some(fonts) = elements.child("fontScheme") {
-            let latin = |name| fonts.path(&[name, "latin"]).and_then(|l| l.attr("typeface")).filter(|t| !t.is_empty());
-            if let Some(major) = latin("majorFont") {
-                theme.major = major.to_owned();
-            }
-            if let Some(minor) = latin("minorFont") {
-                theme.minor = minor.to_owned();
-            }
+        let fonts = elements.child("fontScheme");
+        let latin = |name, default| fonts.and_then(|f| f.path(&[name, "latin"]))
+            .and_then(|l| l.attr("typeface")).filter(|t| !t.is_empty()).unwrap_or(default).to_owned();
+        let major = latin("majorFont", "Calibri Light");
+        let minor = latin("minorFont", "Calibri");
+        let mut fmt = elements.children.into_iter().find(|n| n.name == "fmtScheme").unwrap_or_default();
+        let mut list = |name: &str| fmt.children.iter_mut().find(|n| n.name == name)
+            .map(|n| std::mem::take(&mut n.children)).unwrap_or_default();
+        Self {
+            colors,
+            major,
+            minor,
+            fills: list("fillStyleLst"),
+            lines: list("lnStyleLst"),
+            effects: list("effectStyleLst"),
+            bg_fills: list("bgFillStyleLst"),
         }
-        if let Some(fmt) = elements.child("fmtScheme") {
-            let list = |name| fmt.child(name).map(|l| l.children.clone()).unwrap_or_default();
-            theme.fills = list("fillStyleLst");
-            theme.lines = list("lnStyleLst");
-            theme.effects = list("effectStyleLst");
-            theme.bg_fills = list("bgFillStyleLst");
+    }
+
+    pub fn font_ref(&self, reference: &Node) -> Option<&str> {
+        match reference.attr("idx")? {
+            "major" => Some(&self.major),
+            "minor" => Some(&self.minor),
+            _ => None,
         }
-        theme
     }
 
     pub fn font(&self, typeface: &str) -> String {
@@ -98,32 +98,12 @@ fn system_color(name: &str) -> Option<[u8; 3]> {
     })
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ClrMap(pub HashMap<String, String>);
-
-impl Default for ClrMap {
-    fn default() -> Self {
-        let pairs = [("bg1", "lt1"), ("tx1", "dk1"), ("bg2", "lt2"), ("tx2", "dk2")];
-        Self(pairs.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect())
-    }
-}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ClrMap(HashMap<String, String>);
 
 impl ClrMap {
     pub fn parse(node: &Node) -> Self {
-        let mut map = Self::default();
-        for (k, v) in &node.attrs {
-            if !k.contains(':') {
-                map.0.insert(k.clone(), v.clone());
-            }
-        }
-        map
-    }
-
-    pub fn overridden(&self, ovr: Option<&Node>) -> Self {
-        match ovr.and_then(|o| o.child("overrideClrMapping")) {
-            Some(map) => Self::parse(map),
-            None => self.clone(),
-        }
+        Self(node.attrs.iter().filter(|(key, _)| !key.contains(':')).cloned().collect())
     }
 }
 
@@ -139,8 +119,20 @@ impl<'a> Colors<'a> {
         Self { placeholder, ..self }
     }
 
+    pub fn reference(self, node: &Node, entries: &'a [Node]) -> Option<(Self, &'a Node)> {
+        let index = node.int("idx").filter(|i| *i > 0)?;
+        let entry = entries.get((index - 1) as usize)?;
+        Some((self.with_placeholder(self.color_in(node)), entry))
+    }
+
     pub fn scheme(&self, name: &str) -> Color {
-        let slot = self.map.0.get(name).map_or(name, String::as_str);
+        let slot = self.map.0.get(name).map(String::as_str).unwrap_or_else(|| match name {
+            "bg1" => "lt1",
+            "tx1" => "dk1",
+            "bg2" => "lt2",
+            "tx2" => "dk2",
+            _ => name,
+        });
         let [r, g, b] = self.theme.colors.get(slot).copied().unwrap_or([0, 0, 0]);
         Color([r, g, b, 255])
     }
@@ -151,22 +143,14 @@ impl<'a> Colors<'a> {
 
     pub fn color(&self, node: &Node) -> Option<Color> {
         let base = match node.name.as_str() {
-            "srgbClr" => {
-                let [r, g, b] = hex(node.attr("val")?)?;
+            "srgbClr" | "sysClr" | "prstClr" => {
+                let [r, g, b] = if node.name == "prstClr" { preset_color(node.attr("val")?) } else { source_rgb(node) }?;
                 Color([r, g, b, 255])
             }
             "schemeClr" => match node.attr("val")? {
                 "phClr" => self.placeholder.unwrap_or(Color([0, 0, 0, 255])),
                 name => self.scheme(name),
             },
-            "sysClr" => {
-                let [r, g, b] = node.attr("lastClr").and_then(hex).or_else(|| system_color(node.attr("val")?))?;
-                Color([r, g, b, 255])
-            }
-            "prstClr" => {
-                let [r, g, b] = preset_color(node.attr("val")?)?;
-                Color([r, g, b, 255])
-            }
             "hslClr" => {
                 let pct = |n| node.num(n).unwrap_or(0.0) / 100_000.0;
                 let (r, g, b) = hsl_to_rgb(node.num("hue").unwrap_or(0.0) / 60_000.0, pct("sat"), pct("lum"));
@@ -193,6 +177,16 @@ fn srgb_to_linear(c: f64) -> f64 {
 fn linear_to_srgb(c: f64) -> f64 {
     let c = c.clamp(0.0, 1.0);
     if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+}
+
+fn tint(c: f64, fraction: f64) -> f64 {
+    linear_to_srgb(srgb_to_linear(c) * fraction + (1.0 - fraction))
+}
+
+pub(super) fn tinted(color: Color, fraction: f64) -> Color {
+    let [r, g, b, a] = color.0;
+    let [r, g, b] = [r, g, b].map(|c| to_byte(tint(f64::from(c) / 255.0, fraction)));
+    Color([r, g, b, a])
 }
 
 fn rgb_to_hsl(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
@@ -234,110 +228,52 @@ pub(crate) fn transform(base: Color, transforms: &[Node]) -> Color {
     let [r, g, b, a] = base.0.map(|v| f64::from(v) / 255.0);
     let (mut rgb, mut a) = ([r, g, b], a);
     for t in transforms {
-        let v = t.num("val").unwrap_or(0.0) / 100_000.0;
-        let hsl = |rgb: [f64; 3], f: &dyn Fn(f64, f64, f64) -> (f64, f64, f64)| {
-            let (h, s, l) = rgb_to_hsl(rgb[0], rgb[1], rgb[2]);
-            let (h, s, l) = f(h, s, l);
-            let (r, g, b) = hsl_to_rgb(h, s, l);
-            [r, g, b]
+        let raw = t.num("val").unwrap_or(0.0);
+        let v = raw / 100_000.0;
+        let name = t.name.as_str();
+        let adjust = |channel| {
+            if name.ends_with("Mod") { channel * v } else if name.ends_with("Off") { channel + v } else { v }
         };
-        let degrees = t.num("val").unwrap_or(0.0) / 60_000.0;
-        rgb = match t.name.as_str() {
-            "lumMod" => hsl(rgb, &|h, s, l| (h, s, l * v)),
-            "lumOff" => hsl(rgb, &|h, s, l| (h, s, l + v)),
-            "lum" => hsl(rgb, &|h, s, _| (h, s, v)),
-            "satMod" => hsl(rgb, &|h, s, l| (h, s * v, l)),
-            "satOff" => hsl(rgb, &|h, s, l| (h, s + v, l)),
-            "sat" => hsl(rgb, &|h, _, l| (h, v, l)),
-            "hueMod" => hsl(rgb, &|h, s, l| (h * v, s, l)),
-            "hueOff" => hsl(rgb, &|h, s, l| (h + degrees, s, l)),
-            "hue" => hsl(rgb, &|_, s, l| (degrees, s, l)),
-            "comp" => hsl(rgb, &|h, s, l| (h + 180.0, s, l)),
-            "tint" => rgb.map(|c| linear_to_srgb(srgb_to_linear(c) * v + (1.0 - v))),
-            "shade" => rgb.map(|c| linear_to_srgb(srgb_to_linear(c) * v)),
-            "inv" => rgb.map(|c| 1.0 - c),
-            "gray" => [0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]; 3],
-            "red" => [v, rgb[1], rgb[2]],
-            "green" => [rgb[0], v, rgb[2]],
-            "blue" => [rgb[0], rgb[1], v],
-            "redMod" => [rgb[0] * v, rgb[1], rgb[2]],
-            "greenMod" => [rgb[0], rgb[1] * v, rgb[2]],
-            "blueMod" => [rgb[0], rgb[1], rgb[2] * v],
-            "redOff" => [rgb[0] + v, rgb[1], rgb[2]],
-            "greenOff" => [rgb[0], rgb[1] + v, rgb[2]],
-            "blueOff" => [rgb[0], rgb[1], rgb[2] + v],
-            "alpha" => {
-                a = v;
-                rgb
+        match name {
+            "red" | "redMod" | "redOff" => rgb[0] = adjust(rgb[0]),
+            "green" | "greenMod" | "greenOff" => rgb[1] = adjust(rgb[1]),
+            "blue" | "blueMod" | "blueOff" => rgb[2] = adjust(rgb[2]),
+            "alpha" | "alphaMod" | "alphaOff" => a = adjust(a),
+            "lum" | "lumMod" | "lumOff" | "sat" | "satMod" | "satOff" | "hue" | "hueMod" | "hueOff" | "comp" => {
+                let (mut h, mut s, mut l) = rgb_to_hsl(rgb[0], rgb[1], rgb[2]);
+                match name {
+                    "lum" | "lumMod" | "lumOff" => l = adjust(l),
+                    "sat" | "satMod" | "satOff" => s = adjust(s),
+                    "hue" => h = raw / 60_000.0,
+                    "hueOff" => h += raw / 60_000.0,
+                    "hueMod" => h *= v,
+                    _ => h += 180.0,
+                }
+                rgb = hsl_to_rgb(h, s, l).into();
             }
-            "alphaMod" => {
-                a *= v;
-                rgb
-            }
-            "alphaOff" => {
-                a += v;
-                rgb
-            }
-            _ => rgb,
+            "tint" => rgb = rgb.map(|c| tint(c, v)),
+            "shade" => rgb = rgb.map(|c| linear_to_srgb(srgb_to_linear(c) * v)),
+            "inv" => rgb = rgb.map(|c| 1.0 - c),
+            "gray" => rgb = [0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]; 3],
+            _ => {}
         }
-        .map(|c| c.clamp(0.0, 1.0));
+        rgb = rgb.map(|c| c.clamp(0.0, 1.0));
     }
     Color([to_byte(rgb[0]), to_byte(rgb[1]), to_byte(rgb[2]), to_byte(a)])
 }
 
 fn preset_color(name: &str) -> Option<[u8; 3]> {
+    if !name.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
     let lower = name.to_ascii_lowercase();
-    let full = if let Some(rest) = lower.strip_prefix("dk") {
-        format!("dark{rest}")
-    } else if let Some(rest) = lower.strip_prefix("lt") {
-        format!("light{rest}")
-    } else if let Some(rest) = lower.strip_prefix("med") {
-        if rest.starts_with("ium") { lower.clone() } else { format!("medium{rest}") }
-    } else {
-        lower
-    };
+    let full = [("dk", "dark"), ("lt", "light"), ("med", "medium")].into_iter()
+        .find_map(|(abbr, full)| lower.strip_prefix(abbr).filter(|_| !lower.starts_with(full)).map(|rest| format!("{full}{rest}")))
+        .unwrap_or(lower);
     let full = full.replace("grey", "gray");
-    CSS_COLORS.iter().find(|(n, _)| *n == full).map(|(_, c)| rgb_of(*c))
+    let color = full.parse::<svgtypes::Color>().ok()?;
+    (color.alpha == 255).then_some([color.red, color.green, color.blue])
 }
-
-const CSS_COLORS: &[(&str, u32)] = &[
-    ("aliceblue", 0xF0F8FF), ("antiquewhite", 0xFAEBD7), ("aqua", 0x00FFFF), ("aquamarine", 0x7FFFD4),
-    ("azure", 0xF0FFFF), ("beige", 0xF5F5DC), ("bisque", 0xFFE4C4), ("black", 0x000000),
-    ("blanchedalmond", 0xFFEBCD), ("blue", 0x0000FF), ("blueviolet", 0x8A2BE2), ("brown", 0xA52A2A),
-    ("burlywood", 0xDEB887), ("cadetblue", 0x5F9EA0), ("chartreuse", 0x7FFF00), ("chocolate", 0xD2691E),
-    ("coral", 0xFF7F50), ("cornflowerblue", 0x6495ED), ("cornsilk", 0xFFF8DC), ("crimson", 0xDC143C),
-    ("cyan", 0x00FFFF), ("darkblue", 0x00008B), ("darkcyan", 0x008B8B), ("darkgoldenrod", 0xB8860B),
-    ("darkgray", 0xA9A9A9), ("darkgreen", 0x006400), ("darkkhaki", 0xBDB76B), ("darkmagenta", 0x8B008B),
-    ("darkolivegreen", 0x556B2F), ("darkorange", 0xFF8C00), ("darkorchid", 0x9932CC), ("darkred", 0x8B0000),
-    ("darksalmon", 0xE9967A), ("darkseagreen", 0x8FBC8F), ("darkslateblue", 0x483D8B), ("darkslategray", 0x2F4F4F),
-    ("darkturquoise", 0x00CED1), ("darkviolet", 0x9400D3), ("deeppink", 0xFF1493), ("deepskyblue", 0x00BFFF),
-    ("dimgray", 0x696969), ("dodgerblue", 0x1E90FF), ("firebrick", 0xB22222), ("floralwhite", 0xFFFAF0),
-    ("forestgreen", 0x228B22), ("fuchsia", 0xFF00FF), ("gainsboro", 0xDCDCDC), ("ghostwhite", 0xF8F8FF),
-    ("gold", 0xFFD700), ("goldenrod", 0xDAA520), ("gray", 0x808080), ("green", 0x008000),
-    ("greenyellow", 0xADFF2F), ("honeydew", 0xF0FFF0), ("hotpink", 0xFF69B4), ("indianred", 0xCD5C5C),
-    ("indigo", 0x4B0082), ("ivory", 0xFFFFF0), ("khaki", 0xF0E68C), ("lavender", 0xE6E6FA),
-    ("lavenderblush", 0xFFF0F5), ("lawngreen", 0x7CFC00), ("lemonchiffon", 0xFFFACD), ("lightblue", 0xADD8E6),
-    ("lightcoral", 0xF08080), ("lightcyan", 0xE0FFFF), ("lightgoldenrodyellow", 0xFAFAD2), ("lightgray", 0xD3D3D3),
-    ("lightgreen", 0x90EE90), ("lightpink", 0xFFB6C1), ("lightsalmon", 0xFFA07A), ("lightseagreen", 0x20B2AA),
-    ("lightskyblue", 0x87CEFA), ("lightslategray", 0x778899), ("lightsteelblue", 0xB0C4DE), ("lightyellow", 0xFFFFE0),
-    ("lime", 0x00FF00), ("limegreen", 0x32CD32), ("linen", 0xFAF0E6), ("magenta", 0xFF00FF),
-    ("maroon", 0x800000), ("mediumaquamarine", 0x66CDAA), ("mediumblue", 0x0000CD), ("mediumorchid", 0xBA55D3),
-    ("mediumpurple", 0x9370DB), ("mediumseagreen", 0x3CB371), ("mediumslateblue", 0x7B68EE),
-    ("mediumspringgreen", 0x00FA9A), ("mediumturquoise", 0x48D1CC), ("mediumvioletred", 0xC71585),
-    ("midnightblue", 0x191970), ("mintcream", 0xF5FFFA), ("mistyrose", 0xFFE4E1), ("moccasin", 0xFFE4B5),
-    ("navajowhite", 0xFFDEAD), ("navy", 0x000080), ("oldlace", 0xFDF5E6), ("olive", 0x808000),
-    ("olivedrab", 0x6B8E23), ("orange", 0xFFA500), ("orangered", 0xFF4500), ("orchid", 0xDA70D6),
-    ("palegoldenrod", 0xEEE8AA), ("palegreen", 0x98FB98), ("paleturquoise", 0xAFEEEE), ("palevioletred", 0xDB7093),
-    ("papayawhip", 0xFFEFD5), ("peachpuff", 0xFFDAB9), ("peru", 0xCD853F), ("pink", 0xFFC0CB),
-    ("plum", 0xDDA0DD), ("powderblue", 0xB0E0E6), ("purple", 0x800080), ("red", 0xFF0000),
-    ("rosybrown", 0xBC8F8F), ("royalblue", 0x4169E1), ("saddlebrown", 0x8B4513), ("salmon", 0xFA8072),
-    ("sandybrown", 0xF4A460), ("seagreen", 0x2E8B57), ("seashell", 0xFFF5EE), ("sienna", 0xA0522D),
-    ("silver", 0xC0C0C0), ("skyblue", 0x87CEEB), ("slateblue", 0x6A5ACD), ("slategray", 0x708090),
-    ("snow", 0xFFFAFA), ("springgreen", 0x00FF7F), ("steelblue", 0x4682B4), ("tan", 0xD2B48C),
-    ("teal", 0x008080), ("thistle", 0xD8BFD8), ("tomato", 0xFF6347), ("turquoise", 0x40E0D0),
-    ("violet", 0xEE82EE), ("wheat", 0xF5DEB3), ("white", 0xFFFFFF), ("whitesmoke", 0xF5F5F5),
-    ("yellow", 0xFFFF00), ("yellowgreen", 0x9ACD32),
-];
 
 #[cfg(test)]
 mod tests;

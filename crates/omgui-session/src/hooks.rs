@@ -6,6 +6,7 @@ use omgui_core_api::NodeId;
 use omgui_util_api::error::Result;
 use omgui_settings_api::front_matter::split_front_matter;
 use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 pub const ADVISOR: &str = "advisor";
@@ -64,15 +65,12 @@ pub fn rules_context(rules: &[Rule]) -> Option<String> {
     }
     let mut out = String::from("Rules for this project. Follow them.\n");
     for rule in rules.iter().filter(|r| r.always) {
-        out.push_str(&format!("\n## Rule: {}\n{}\n", rule.name, rule.body));
+        let _ = writeln!(out, "\n## Rule: {}\n{}", rule.name, rule.body);
     }
-    let listed: Vec<_> = rules.iter().filter(|r| !r.always).collect();
-    if !listed.is_empty() {
-        out.push_str("\nRules to read when they apply:\n");
-        for rule in listed {
-            let what = rule.description.as_deref().unwrap_or("no description");
-            out.push_str(&format!("- {}: {what} ({})\n", rule.name, rule.path.display()));
-        }
+    for (index, rule) in rules.iter().filter(|r| !r.always).enumerate() {
+        if index == 0 { out.push_str("\nRules to read when they apply:\n"); }
+        let what = rule.description.as_deref().unwrap_or("no description");
+        let _ = writeln!(out, "- {}: {what} ({})", rule.name, rule.path.display());
     }
     Some(out)
 }
@@ -85,7 +83,7 @@ pub struct TurnHooks {
 
 impl TurnHooks {
     pub fn start(config: &mut SessionConfig, rules: String) -> Self {
-        append_context(config, &rules);
+        append_context(config).push_str(&rules);
         Self { rules: Some(rules), note: None }
     }
 
@@ -94,25 +92,17 @@ impl TurnHooks {
 
     pub fn before_turn(&mut self, rules: Option<Option<String>>, advisor: bool, text: &mut String) {
         let mut prefix = String::new();
-        match rules {
-            Some(rules) if rules != self.rules => {
-                match &rules {
-                    Some(rules) => {
-                        let header = if self.rules.is_some() { "[The project rules changed]" } else { "[Project rules]" };
-                        prefix.push_str(header);
-                        prefix.push('\n');
-                        prefix.push_str(rules);
-                        prefix.push_str("\n\n");
-                    }
-                    None => prefix.push_str("[The project rules were removed]\n\n"),
-                }
-                self.rules = rules;
+        match rules.as_ref() {
+            Some(Some(body)) if self.rules.as_ref() != Some(body) => {
+                let header = if self.rules.is_some() { "The project rules changed" } else { "Project rules" };
+                let _ = write!(prefix, "[{header}]\n{body}\n\n");
             }
-            None => self.rules = None,
+            Some(None) if self.rules.is_some() => prefix.push_str("[The project rules were removed]\n\n"),
             _ => {}
         }
+        self.rules = rules.flatten();
         if let Some(note) = self.note.take().filter(|_| advisor) {
-            prefix.push_str(&format!("[Advisor note on your last turn]\n{note}\n\n"));
+            let _ = write!(prefix, "[Advisor note on your last turn]\n{note}\n\n");
         }
         if !prefix.is_empty() {
             prefix.push_str(text);
@@ -145,13 +135,13 @@ impl Advisor {
         );
         if let Some(root) = dom.root() {
             let (harness, model) = (root.str_attr(attr::HARNESS).unwrap_or("unknown"), root.str_attr(attr::MODEL).unwrap_or("unknown"));
-            prompt.push_str(&format!(
+            let _ = writeln!(prompt,
                 "\nThe agent runs on the {harness} harness with model {model}. You run elsewhere: never judge the agent's \
-                 identity, harness or models by your own.\n"
-            ));
+                 identity, harness or models by your own."
+            );
         }
         if let Some(rules) = rules {
-            prompt.push_str(&format!("\nProject rules:\n{}\n", rules.trim_end()));
+            let _ = writeln!(prompt, "\nProject rules:\n{}", rules.trim_end());
         }
         prompt.push_str("\nThe agent's last turn:\n");
         push_turn(dom, turn, &mut prompt);
@@ -172,25 +162,22 @@ pub fn record_note(sink: &dyn PatchSink, turn: NodeId, note: &str) -> Result<Nod
 }
 
 pub fn predict_prompt(model: Summarize, dom: &Dom, alternatives: bool) -> Option<impl Future<Output = Vec<String>> + Send + 'static> {
-    let root = dom.root()?;
-    let turns: Vec<NodeId> = dom.children_of_kind(root.id, ElementKind::Turn).map(|turn| turn.id).collect();
     let (mut chunks, mut size) = (Vec::new(), 0);
-    for turn in turns.into_iter().rev() {
-        if size >= PREDICTION_CONTEXT { break }
+    for turn in dom.turns().rev() {
         let (mut chunk, mut reply) = (String::new(), None);
-        for item in dom.children(turn).filter(|item| item.kind == ElementKind::Message && !item.is_thinking()) {
+        for item in dom.children_of_kind(turn.id, ElementKind::Message).filter(|item| !item.is_thinking()) {
             match (item.str_attr(attr::ROLE), item.str_attr(attr::BY)) {
-                (Some("user"), by) if !by.is_some_and(|by| by.starts_with("delegate")) => chunk.push_str(&format!("user: {}\n", tail(&item.text))),
+                (Some("user"), by) if !by.is_some_and(|by| by.starts_with("delegate")) => { let _ = writeln!(chunk, "user: {}", tail(&item.text)); }
                 (Some("assistant"), _) => reply = Some(item.text.as_str()),
                 _ => {}
             }
         }
-        if let Some(reply) = reply { chunk.push_str(&format!("assistant: {}\n", tail(reply))) }
+        if let Some(reply) = reply { let _ = writeln!(chunk, "assistant: {}", tail(reply)); }
         size += chunk.len();
         chunks.push(chunk);
+        if size >= PREDICTION_CONTEXT { break }
     }
-    let conversation: String = chunks.into_iter().rev().collect();
-    if conversation.is_empty() { return None }
+    if size == 0 { return None }
     let (ask, shape, reply) = if alternatives {
         (
             format!("Reply with up to {PREDICTION_CHOICES} different messages they might send next, one per line, most likely first, each exactly as the user would type it."),
@@ -208,7 +195,8 @@ pub fn predict_prompt(model: Summarize, dom: &Dom, alternatives: bool) -> Option
          {shape}\n\
          - No confident guess: reply exactly {NO_PREDICTION}\n\n<conversation>\n"
     );
-    let input = format!("{conversation}</conversation>\n\nReply with {reply}, or {NO_PREDICTION}.\n");
+    let mut input: String = chunks.into_iter().rev().collect();
+    let _ = writeln!(input, "</conversation>\n\nReply with {reply}, or {NO_PREDICTION}.");
     Some(async move {
         let Ok(reply) = model(instructions, input).await.inspect_err(|error| tracing::debug!(%error, "prompt prediction failed")) else { return Vec::new() };
         if alternatives { parse_predictions(&reply) } else { parse_prediction(&reply).into_iter().collect() }
@@ -218,7 +206,7 @@ pub fn predict_prompt(model: Summarize, dom: &Dom, alternatives: bool) -> Option
 fn tail(text: &str) -> &str {
     let text = text.trim();
     let cut = text.len().saturating_sub(PREDICTION_MESSAGE);
-    &text[(cut..).find(|&at| text.is_char_boundary(at)).unwrap_or(text.len())..]
+    &text[text.ceil_char_boundary(cut)..]
 }
 
 fn parse_prediction(reply: &str) -> Option<String> {
@@ -230,15 +218,15 @@ fn parse_prediction(reply: &str) -> Option<String> {
 }
 
 fn parse_predictions(reply: &str) -> Vec<String> {
-    let lines: Vec<&str> = reply.lines().map(strip_list_marker).filter(|line| !line.trim().is_empty()).collect();
+    let mut lines = reply.lines().map(strip_list_marker).filter(|line| !line.trim().is_empty()).enumerate().peekable();
     let (mut choices, mut seen) = (Vec::new(), std::collections::HashSet::new());
-    for (at, line) in lines.iter().enumerate() {
-        if choices.len() == PREDICTION_CHOICES { break }
+    while let Some((at, line)) = lines.next() {
         if choices.is_empty() && line.contains(NO_PREDICTION) { return Vec::new() }
         let Some(text) = parse_prediction(line) else { continue };
-        if at == 0 && at + 1 < lines.len() && text.ends_with(':') { continue }
+        if at == 0 && text.ends_with(':') && lines.peek().is_some() { continue }
         let key = text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
         if seen.insert(if key.is_empty() { text.clone() } else { key }) { choices.push(text) }
+        if choices.len() == PREDICTION_CHOICES { break }
     }
     choices
 }

@@ -16,11 +16,7 @@ async fn observe(lease: &Lease, hub: Arc<SurfaceHub>, revision: watch::Sender<u6
     let _ = hub.refresh_declared(&manager).await;
     let hub = Arc::downgrade(&hub);
     let task = tokio::spawn(async move {
-        loop {
-            match events.recv().await {
-                Ok(_) | Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => return,
-            }
+        while let Ok(_) | Err(RecvError::Lagged(_)) = events.recv().await {
             let Some(hub) = hub.upgrade() else { return };
             let _ = hub.refresh_declared(&manager).await;
             revision.send_modify(|revision| *revision += 1);

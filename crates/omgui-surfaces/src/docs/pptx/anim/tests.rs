@@ -1,50 +1,22 @@
 use super::*;
+use super::hardening_tests::{bhvr, click, fixture, main_seq, show, with_seqs};
 use crate::docs::Paged;
-use crate::docs::pptx::PptxDoc;
-use crate::docs::pptx::theme::{ClrMap, Colors, Theme};
-use crate::docs::pptx::{timing, xml};
-
-fn fixture() -> PptxDoc {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pptx/animations.pptx");
-    PptxDoc::parse(&std::fs::read(path).unwrap()).unwrap()
-}
-
-fn node(src: &str) -> xml::Node {
-    let n = xml::parse(src).unwrap();
-    if n.name.is_empty() { n.children.into_iter().next().unwrap() } else { n }
-}
-
-fn with_timing(doc: &PptxDoc, click_pars: &str) -> SlideModel {
-    let src = format!(
-        r#"<p:timing xmlns:p="p"><p:tnLst><p:par><p:cTn id="1" dur="indefinite" nodeType="tmRoot"><p:childTnLst><p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst>{click_pars}</p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"#
-    );
-    let (theme, map) = (Theme::default(), ClrMap::default());
-    let mut slide = doc.model().slides[0].clone();
-    slide.timing = Some(timing::parse_timing(&node(&src), Colors { theme: &theme, map: &map, placeholder: None }));
-    slide
-}
-
-fn click(delay: &str, inner: &str) -> String {
-    format!(r#"<p:par><p:cTn fill="hold"><p:stCondLst><p:cond delay="{delay}"/></p:stCondLst><p:childTnLst>{inner}</p:childTnLst></p:cTn></p:par>"#)
-}
 
 fn effect(class: &str, preset: u32, node_type: &str, delay: u32, behaviors: &str) -> String {
-    format!(
-        r#"<p:par><p:cTn fill="hold"><p:stCondLst><p:cond delay="{delay}"/></p:stCondLst><p:childTnLst><p:par><p:cTn presetID="{preset}" presetClass="{class}" nodeType="{node_type}" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst>{behaviors}</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par>"#
-    )
-}
-
-fn bhvr(spid: u32, dur: u32, delay: u32, attrs: &str) -> String {
-    let attrs = if attrs.is_empty() { String::new() } else { format!("<p:attrNameLst>{}</p:attrNameLst>", attrs.split(',').map(|a| format!("<p:attrName>{a}</p:attrName>")).collect::<String>()) };
-    format!(r#"<p:cBhvr><p:cTn dur="{dur}" fill="hold"><p:stCondLst><p:cond delay="{delay}"/></p:stCondLst></p:cTn><p:tgtEl><p:spTgt spid="{spid}"/></p:tgtEl>{attrs}</p:cBhvr>"#)
-}
-
-fn show(spid: u32, val: &str, delay: u32) -> String {
-    format!(r#"<p:set>{}<p:to><p:strVal val="{val}"/></p:to></p:set>"#, bhvr(spid, 1, delay, "style.visibility"))
+    let inner = format!(r#"<p:par><p:cTn presetID="{preset}" presetClass="{class}" nodeType="{node_type}" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst>{behaviors}</p:childTnLst></p:cTn></p:par>"#);
+    click(delay, &inner)
 }
 
 fn near(a: f32, b: f32) -> bool {
     (a - b).abs() < 0.02 * b.abs().max(1.0)
+}
+
+#[test]
+fn preset_names_preserve_reserved_slots_and_unknown_ids() {
+    let entrance = [32, 34, 58, u32::MAX].map(|id| preset_name(PresetClass::Entrance, Some(id)));
+    assert_eq!(entrance, ["Effect", "Light speed", "Fold", "Effect"]);
+    let emphasis = [17, 21, 22, 36, 37].map(|id| preset_name(PresetClass::Emphasis, Some(id)));
+    assert_eq!(emphasis, ["Emphasis", "Complementary colour", "Complementary colour", "Shimmer", "Emphasis"]);
 }
 
 #[test]
@@ -112,10 +84,11 @@ fn steps_states_and_transitions_follow_the_timing_tree() {
         click("1000", &effect("emph", 1, "afterEffect", 0, &clr)),
     ]
     .concat();
-    let slide = with_timing(&doc, &timing);
+    let slide = with_seqs(&doc, &main_seq(&timing));
     let anim = SlideAnimation::new(pres, &slide);
     let steps = anim.steps();
     assert_eq!(steps.iter().map(|s| (s.auto, s.duration_ms)).collect::<Vec<_>>(), [(true, 800), (false, 1000), (true, 1500)]);
+    assert_eq!(steps[1].summary, ["Wipe in Rounded Rectangle 3", "Disappear out Rounded Rectangle 2"]);
     assert_eq!(steps[2].summary, ["Fill colour Rounded Rectangle 4 (not animated)"]);
     assert!(!anim.frame(0, 200).shape(3).visible && anim.frame(0, 400).shape(3).visible);
     let mid = anim.frame(1, 500).shape(4);
@@ -124,11 +97,20 @@ fn steps_states_and_transitions_follow_the_timing_tree() {
     assert!(anim.frame(1, 100).shape(3).visible && !anim.frame(1, 300).shape(3).visible);
     assert_eq!(anim.frame(2, 0).shape(4).reveal, None);
 
-    let t = SlideTransition { effect: Some("vortex".into()), speed: "med".into(), duration_ms: 1500, direction: Some("l".into()), options: Vec::new(), advance_on_click: true, advance_after_ms: None };
+    let t = SlideTransition { effect: Some("vortex".into()), duration_ms: 1500, direction: Some("l".into()) };
     let (tr, note) = transition(&t);
     assert_eq!((tr.kind, tr.duration_ms, tr.direction), (TransitionKind::Fade, 1500, (0.0, 0.0)));
     assert!(note.unwrap().contains("vortex"));
     let cover = transition(&SlideTransition { effect: Some("cover".into()), direction: Some("rd".into()), ..t }).0;
     let diagonal = std::f32::consts::FRAC_1_SQRT_2;
     assert!(near(cover.direction.0, diagonal) && near(cover.direction.1, diagonal));
+}
+
+#[test]
+fn motion_skips_jumps_and_closes_to_the_current_subpath() {
+    use MotionSegment::{Close, Line, Move};
+    let path = [Move(0.0, 0.0), Line(2.0, 0.0), Move(10.0, 0.0), Line(11.0, 0.0), Close];
+    assert_eq!(path_point(&path, 0.5), (2.0, 0.0));
+    assert_eq!(path_point(&path, 0.875), (10.5, 0.0));
+    assert_eq!(path_point(&[Move(1.0, 0.0), Move(9.0, 1.0)], 0.5), (9.0, 1.0));
 }

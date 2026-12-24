@@ -15,7 +15,7 @@ async fn hello(node: &Node, conn: &Connection, stream: &mut Stream) -> Result<()
     if hello.app_version.is_empty() || hello.protocols.iter().any(|p| p.name.is_empty() || p.version == 0) {
         return Err(protocol("invalid peer hello"));
     }
-    node.observe(conn.remote(), &hello, conn.kind(), conn.remote_addr());
+    node.observe(conn.peer, &hello, conn.kind, conn.remote_addr);
     Ok(())
 }
 
@@ -29,17 +29,8 @@ pub(crate) async fn call(node: &Node, conn: &Connection, request: Control) -> Re
 
 pub(crate) fn presence() -> Control { Control::Presence(Presence { online: true, last_seen_ms: Some(now_ms()) }) }
 
-pub(crate) async fn serve(node: Node, conn: Connection, mut stream: Stream) -> Result<()> {
-    let mut closed = conn.closed_watch();
-    tokio::select! {
-        biased;
-        _ = closed.wait_for(Option::is_some) => Err(omgui_util_api::error::err(Errc::Cancelled, "control stream closed")),
-        result = serve_inner(&node, &conn, &mut stream) => result,
-    }
-}
-
-async fn serve_inner(node: &Node, conn: &Connection, stream: &mut Stream) -> Result<()> {
-    let peer = conn.remote();
+pub(crate) async fn serve(node: &Node, conn: &Connection, stream: &mut Stream) -> Result<()> {
+    let peer = conn.peer;
     let limits = &node.0.config.limits;
     hello(node, conn, stream).await?;
     node.peer_connected(peer);

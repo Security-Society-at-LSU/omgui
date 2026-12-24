@@ -5,7 +5,7 @@ const LIMIT: Duration = Duration::from_secs(3);
 
 #[test]
 fn capture_parks_between_viewers_and_discards_in_flight_frames_on_reattach() {
-    let target = Arc::new(CaptureTarget::new(FrameFeed::new(4), Arc::new(Mutex::new((1, 1)))));
+    let target = Arc::new(CaptureTarget::new(FrameFeed::new(4), (1, 1)));
     let (started, grabs) = mpsc::channel();
     let (finish, resume) = mpsc::channel();
     let worker = target.clone();
@@ -54,7 +54,7 @@ fn capture_parks_between_viewers_and_discards_in_flight_frames_on_reattach() {
 
 #[test]
 fn capture_error_closes_the_feed_and_rejects_new_viewers() {
-    let target = CaptureTarget::new(FrameFeed::new(4), Arc::new(Mutex::new((1, 1))));
+    let target = CaptureTarget::new(FrameFeed::new(4), (1, 1));
     let mut frames = target.subscribe().unwrap();
     target.run(&Mutex::default(), Duration::ZERO, |_, _, _| Err(x11("GetImage failed")));
     assert!(matches!(frames.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Closed)));

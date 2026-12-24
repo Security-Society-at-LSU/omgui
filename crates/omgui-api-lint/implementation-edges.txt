@@ -74,7 +74,6 @@ omgui-backend -> omgui-exec
 omgui-backend -> omgui-fs
 omgui-backend -> omgui-harness-runtime
 omgui-backend -> omgui-rpc
-omgui-backend -> omgui-workload
 omgui-bus -> omgui-core
 omgui-bus -> omgui-fs
 omgui-codec -> omgui-journal
@@ -111,6 +110,7 @@ omgui-harness-claude -> omgui-workload
 omgui-harness-codex -> omgui-backend
 omgui-harness-codex -> omgui-codec
 omgui-harness-codex -> omgui-exec
+omgui-harness-codex -> omgui-fs
 omgui-harness-codex -> omgui-harness-runtime
 omgui-harness-codex -> omgui-journal
 omgui-harness-codex -> omgui-rpc
@@ -158,7 +158,6 @@ omgui-model-config -> omgui-fs
 omgui-models -> omgui-exec
 omgui-models -> omgui-fs
 omgui-models -> omgui-model-config
-omgui-models -> omgui-workload
 omgui-net -> omgui-exec
 omgui-net -> omgui-id
 omgui-net -> omgui-workload
@@ -172,6 +171,7 @@ omgui-node-peers -> omgui-exec
 omgui-node-peers -> omgui-napi
 omgui-node-peers -> omgui-p2p
 omgui-node-sessions -> omgui-bus
+omgui-node-sessions -> omgui-exec
 omgui-node-sessions -> omgui-fs
 omgui-node-sessions -> omgui-id
 omgui-node-sessions -> omgui-journal
@@ -194,6 +194,7 @@ omgui-plugins -> omgui-exec
 omgui-plugins -> omgui-fs
 omgui-plugins -> omgui-rpc
 omgui-plugins -> omgui-workload
+omgui-project-files -> omgui-exec
 omgui-projects -> omgui-exec
 omgui-projects -> omgui-fs
 omgui-projects -> omgui-journal

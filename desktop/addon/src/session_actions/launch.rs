@@ -7,7 +7,7 @@ use omgui_node_surfaces::surfaces;
 use crate::tool_actions::{sandbox, session_tools, tools};
 
 use crate::runtime::Lease;
-use omgui_napi::{blocking, operation_error};
+use omgui_napi::{blocking, Operation};
 
 async fn contribute_tools(lease: &Lease, app: &AppHandle, harness: &str, config: &mut SessionConfig) -> Option<tools::SessionToolsLaunch> {
     if config.delegated_access.is_some() || app.binding(&config.session_id).is_some() { return None; }
@@ -17,49 +17,49 @@ async fn contribute_tools(lease: &Lease, app: &AppHandle, harness: &str, config:
     session_tools::contribute(lease, app, harness, &capabilities, config).await
 }
 
-pub(crate) async fn start(lease: &Lease, harness: &str, config: SessionConfig) -> Result<()> {
-    let app = lease.load_application().await?;
-    launch(installation(lease, harness).await?, config, |mut config| async move {
-        let tools = contribute_tools(lease, app, harness, &mut config).await;
-        sandbox::contribute(app, harness, None, &mut config).await;
-        let result = app.start(harness, config).await;
-        if let (Ok(_), Some(tools)) = (&result, tools) { tools.commit(); }
-        result
-    }).await
-        .map(drop).map_err(|e| operation_error("Start session", e))
+pub(super) async fn refresh(lease: &Lease) -> Result<&AppHandle> {
+    let app = lease.load().await?;
+    let loaded = app.clone();
+    blocking(move || loaded.refresh_harnesses().operation("Load harness settings")).await?;
+    Ok(app)
 }
 
-pub(crate) async fn resume(lease: &Lease, id: &str, config: SessionConfig) -> Result<()> {
-    let app = lease.load_application().await?;
-    let target = blocking({
-        let id = id.to_owned();
-        let app = app.clone();
-        move || Ok(app.snapshot(&id).ok().and_then(|dom| {
-            let root = dom.root()?;
-            Some((
-                root.str_attr(attr::HARNESS).map(str::to_owned)?,
-                root.str_attr(attr::PROJECT).map(str::to_owned),
-                root.attr(attr::DELEGATED_ACCESS).is_some(),
-            ))
-        }))
-    }).await?;
-    let managed = match target.as_ref() {
-        Some((harness, _, _)) => installation(lease, harness).await?,
+pub(super) async fn open(lease: &Lease, app: &AppHandle, id: &str, new: Option<(String, SessionConfig)>) -> Result<()> {
+    let resume = new.is_none().then_some(id);
+    let (config, target) = match new {
+        Some((harness, config)) => (config, Some((harness, false))),
+        None => {
+            let app = app.clone();
+            let session = id.to_owned();
+            blocking(move || {
+                let mut config = SessionConfig::default();
+                let target = super::with_session_dom(app.library(), &session, |dom| {
+                    let root = dom.root()?;
+                    let harness = root.str_attr(attr::HARNESS)?.to_owned();
+                    let delegated = root.attr(attr::DELEGATED_ACCESS).is_some();
+                    if !delegated { config.project = root.str_attr(attr::PROJECT).map(str::to_owned); }
+                    Some((harness, delegated))
+                }).ok().flatten();
+                if matches!(target, Some((_, false))) { config.session_id = session; }
+                Ok((config, target))
+            }).await?
+        }
+    };
+    let managed = match &target {
+        Some((harness, _)) => installation(lease, harness).await?,
         None => None,
     };
     launch(managed, config, |mut config| async move {
-        let tools = if let Some((harness, project, false)) = target {
-            config.session_id = id.to_owned();
-            config.project = project;
-            let tools = contribute_tools(lease, app, &harness, &mut config).await;
-            sandbox::contribute(app, &harness, Some(id), &mut config).await;
+        let tools = if let Some((harness, false)) = &target {
+            let tools = contribute_tools(lease, app, harness, &mut config).await;
+            sandbox::contribute(app, harness, resume, &mut config).await;
             tools
-        } else {
-            None
+        } else { None };
+        let result = match (&target, resume) {
+            (Some((harness, _)), None) => app.start(harness, config).await,
+            _ => app.resume(id, config).await,
         };
-        let result = app.resume(id, config).await;
         if let (Ok(_), Some(tools)) = (&result, tools) { tools.commit(); }
         result
-    }).await
-        .map(drop).map_err(|e| operation_error("Resume session", e))
+    }).await.map(drop).operation(if resume.is_some() { "Resume session" } else { "Start session" })
 }

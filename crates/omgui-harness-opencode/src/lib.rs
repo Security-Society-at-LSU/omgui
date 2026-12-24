@@ -12,13 +12,12 @@ use async_trait::async_trait;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_runtime::qualification::Os;
 use omgui_harness_runtime::{Adapter, DelegationSupport, HarnessSession, SessionConfig, qualification, refuse_sandbox_launch};
-use omgui_harness_api::{Answer, Availability, AvailabilityStatus, Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, LaunchReviewFile, ModelSelection, ModelSwitch, Prompt, SessionState, unsupported};
+use omgui_harness_api::{Answer, Availability, AvailabilityStatus, Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, LaunchReviewFile, ModelSelection, Prompt, SessionState, unsupported};
 use omgui_account_api::{McpServerSpec, McpTransport};
 use omgui_core_api::writer::DomWriter;
-use omgui_core_api::{Dom, Draft, PatchSink, SCHEMA_VERSION, SessionMode, attr};
+use omgui_core_api::{Dom, Draft, PatchSink, SessionMode, attr};
 use omgui_exec::exec;
 use omgui_core_api::NodeId;
-use omgui_core_api::DecisionKind;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result, fail};
 use mapper::{Event, Mapper};
@@ -26,7 +25,7 @@ use reqwest::{Method, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::{Value as Json, json};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -44,54 +43,27 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const RESTRICTION: &str = "OpenCode shares MCP registrations by directory, not by session.";
 pub const CAVEAT: &str = "OpenCode's native permission config is not guaranteed to enforce the requested access.";
 const EXTERNAL_UNSUPPORTED: &str = "requires an OMGUI-owned OpenCode server";
-const AUTHORIZATION: &str = "authorization";
-
-fn base64(text: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(text.len().div_ceil(3) * 4);
-    for chunk in text.chunks(3) {
-        let n = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
-        out.push(TABLE[(n >> 18) as usize & 63] as char);
-        out.push(TABLE[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
-    }
-    out
-}
 
 fn protocol(what: &str, error: impl std::fmt::Display) -> Error {
     omgui_util_api::error::err(Errc::Protocol, format!("{what}: {error}"))
 }
 
-#[derive(Clone)]
 struct Client {
     http: reqwest::Client,
     base: String,
     directory: String,
-    authorization: Option<String>,
-    owned: bool,
+    password: Option<String>,
 }
 
 impl Client {
     fn new(base: &str, directory: &str) -> Self {
-        Client { http: reqwest::Client::new(), base: base.trim_end_matches('/').to_owned(), directory: directory.to_owned(), authorization: None, owned: false }
-    }
-
-    fn with_password(base: &str, directory: &str, password: &str) -> Self {
-        let credentials = base64(format!("opencode:{password}").as_bytes());
-        Client { authorization: Some(format!("Basic {credentials}")), owned: true, ..Client::new(base, directory) }
+        Client { http: reqwest::Client::new(), base: base.trim_end_matches('/').to_owned(), directory: directory.to_owned(), password: None }
     }
 
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
         let request = self.http.request(method, format!("{}{path}", self.base)).header("x-opencode-directory", &self.directory);
-        match &self.authorization {
-            Some(value) => match reqwest::header::HeaderValue::from_str(value) {
-                Ok(mut value) => {
-                    value.set_sensitive(true);
-                    request.header(AUTHORIZATION, value)
-                }
-                Err(_) => request,
-            },
+        match &self.password {
+            Some(password) => request.basic_auth("opencode", Some(password)),
             None => request,
         }
     }
@@ -108,14 +80,11 @@ impl Client {
         if status.is_success() {
             return Ok(resp);
         }
-        if self.owned {
+        if self.password.is_some() {
             return fail(Errc::Protocol, format!("{what}: HTTP {status}"));
         }
         let body = resp.text().await.unwrap_or_default();
-        let body: String = body.lines().filter(|line| {
-            let lower = line.to_ascii_lowercase();
-            !["password", "authorization", "basic ", "bearer ", "opencode:"].iter().any(|needle| lower.contains(needle))
-        }).collect::<Vec<_>>().join("\n");
+        let body = body.lines().filter(|line| !owned::leaks(line.as_bytes(), "")).collect::<Vec<_>>().join("\n");
         fail(Errc::Protocol, format!("{what}: HTTP {status}: {body}"))
     }
 
@@ -150,9 +119,11 @@ impl OpenCodeAdapter {
         self
     }
 
-    fn isolation_support_reason(version: &str) -> String {
+    fn isolation_restriction(&self) -> Option<String> {
+        if self.executable.is_none() { return Some(EXTERNAL_UNSUPPORTED.into()) }
+        let ProbeState::Probed { version, .. } = self.probe.state() else { return None };
         let (major, minor, patch) = owned::MIN_ISOLATION_VERSION;
-        format!("OpenCode {version} startup isolation not available; version {major}.{minor}.{patch} or newer is required")
+        (!isolation_available(&version)).then(|| format!("OpenCode {version} startup isolation not available; version {major}.{minor}.{patch} or newer is required"))
     }
 
     fn owned_caller_qualified(&self) -> bool {
@@ -163,7 +134,7 @@ impl OpenCodeAdapter {
         self.probe.probe(executable, HARNESS, |exe, error| format!("`{} --version` failed: {error}", exe.display())).await
     }
 
-    async fn owned(&self, config: &SessionConfig) -> Result<owned::OwnedServer> {
+    async fn owned(&self, config: &SessionConfig) -> Result<(Client, owned::OwnedServer)> {
         let Some(executable) = &self.executable else {
             return fail(Errc::Unsupported, "this OpenCode adapter is attached to an external server and cannot isolate an interop session");
         };
@@ -185,47 +156,26 @@ impl OpenCodeAdapter {
 
     async fn attach(&self, config: SessionConfig, sink: Arc<dyn PatchSink>, mapper: impl AsyncFnOnce(&Client, &DomWriter, &SessionConfig) -> Result<Mapper>) -> Result<Box<dyn HarnessSession>> {
         refuse_sandbox_launch(HARNESS, &config)?;
-        if config.delegated_access.is_some() && self.executable.is_none() {
-            return fail(Errc::Unsupported, "this OpenCode adapter is attached to an external server and cannot isolate an interop session");
-        }
-        let interop = self.executable.is_some() && (config.delegated_access.is_some() || !config.mcp_servers.is_empty());
-        let owned = if interop { Some(self.owned(&config).await?) } else { None };
-        self.attach_with(&config, sink, owned, mapper).await
-    }
-
-    async fn attach_with(&self, config: &SessionConfig, sink: Arc<dyn PatchSink>, mut server: Option<owned::OwnedServer>, mapper: impl AsyncFnOnce(&Client, &DomWriter, &SessionConfig) -> Result<Mapper>) -> Result<Box<dyn HarnessSession>> {
-        let client = match &server {
-            Some(server) => {
-                client_health(&server.client).await.inspect_err(|_| server.kill_now())?;
-                server.client.clone()
-            }
-            None => Client::new(&self.base, &config.cwd.to_string_lossy()),
+        let (client, mut owned) = if config.delegated_access.is_some() || (self.executable.is_some() && !config.mcp_servers.is_empty()) {
+            let (client, server) = self.owned(&config).await?;
+            client.endpoint(Method::GET, "/global/health", None).await?;
+            (client, Some(server))
+        } else {
+            (Client::new(&self.base, &config.cwd.to_string_lossy()), None)
         };
-        let events = match client.endpoint(Method::GET, "/event", None).await {
-            Ok(events) => events,
-            Err(error) => { if let Some(server) = &server { server.kill_now(); } return Err(error); }
-        };
-        let mapper = match mapper(&client, &DomWriter::new(&*sink), config).await {
-            Ok(mapper) => mapper,
-            Err(error) => { if let Some(server) = &server { server.kill_now(); } return Err(error); }
-        };
-        if let Some(server) = &server {
-            if let Err(error) = DomWriter::new(&*sink).set(mapper.root(), mapper::X_OWNED, "true") {
-                server.kill_now();
-                return Err(error);
-            }
-            if let Err(error) = register_mcp(&server.client, &config.mcp_servers).await {
-                server.kill_now();
-                return Err(error);
-            }
-            server.set_mcp(config.mcp_servers.iter().map(|s| s.name.clone()).collect());
+        let events = client.endpoint(Method::GET, "/event", None).await?;
+        let writer = DomWriter::new(&*sink);
+        let mapper = mapper(&client, &writer, &config).await?;
+        if let Some(server) = &mut owned {
+            writer.set(mapper.root(), mapper::X_OWNED, "true")?;
+            register_mcp(&client, &config.mcp_servers).await?;
+            server.mcp = config.mcp_servers.into_iter().map(|s| s.name).collect();
         }
         let state = watch::Sender::new(mapper.state());
         let mode = Mutex::new(config.mode.unwrap_or(SessionMode::Normal));
-        let owned = server.take().map(Arc::new);
-        let inner = Arc::new(Inner { client, sink, mapper: Mutex::new(mapper), state, context: config.context.clone(), mode, failure: Mutex::default() });
+        let inner = Arc::new(Inner { client, sink, mapper: Mutex::new(mapper), state, context: config.context, mode, failure: OnceLock::new() });
         let worker = tokio::spawn(read_events(inner.clone(), events));
-        Ok(Box::new(OpenCodeSession { inner, worker, owned }))
+        Ok(Box::new(OpenCodeSession { inner, worker, owned: tokio::sync::Mutex::new(owned) }))
     }
 }
 
@@ -242,15 +192,9 @@ async fn register_mcp(client: &Client, servers: &[McpServerSpec]) -> Result<()> 
     Ok(())
 }
 
-async fn client_health(client: &Client) -> Result<()> {
-    client.endpoint(Method::GET, "/global/health", None).await.map(drop)
-}
-
 fn resumed(dom: &Dom) -> Result<Mapper> {
     let mapper = Mapper::from_dom(dom)?;
-    if mapper.native_id().is_empty() {
-        return fail(Errc::Parse, "the session has no OpenCode native_id");
-    }
+    Errc::Parse.reject_if(mapper.native_id().is_empty(), "the session has no OpenCode native_id")?;
     Ok(mapper)
 }
 
@@ -287,16 +231,10 @@ impl Adapter for OpenCodeAdapter {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities::builder()
-            .schema(SCHEMA_VERSION)
-            .features(&[Feature::Fork, Feature::Rewind, Feature::Compaction, Feature::Subagents, Feature::PlanMode])
-            .model_switch(ModelSwitch::PerTurn)
-            .decisions(&[DecisionKind::Approval, DecisionKind::Question])
-            .context(&[ContextDelivery::SystemPrompt])
-            .mcp_servers()
-            .import()
-            .export()
-            .build()
+        Capabilities {
+            context_delivery: vec![ContextDelivery::SystemPrompt], mcp_servers: true, import: true, export: true,
+            ..Capabilities::interactive(vec![Feature::Fork, Feature::Rewind, Feature::Compaction, Feature::Subagents, Feature::PlanMode], &[])
+        }
     }
 
     fn can_be_delegation_target(&self) -> bool {
@@ -306,7 +244,7 @@ impl Adapter for OpenCodeAdapter {
         match self.probe.state() {
             ProbeState::Unprobed => true,
             ProbeState::Failed(_) => false,
-            ProbeState::Probed { .. } => !self.delegation_support().allowed(true).is_empty(),
+            ProbeState::Probed { .. } => self.delegation_support().supports_any(true),
         }
     }
 
@@ -321,23 +259,12 @@ impl Adapter for OpenCodeAdapter {
     }
 
     fn delegation_support(&self) -> DelegationSupport {
-        if self.executable.is_none() {
-            return DelegationSupport::unsupported(EXTERNAL_UNSUPPORTED);
-        }
-        if let ProbeState::Probed { version, .. } = self.probe.state() && !isolation_available(&version) {
-            return DelegationSupport::unsupported(&Self::isolation_support_reason(&version));
-        }
+        if let Some(reason) = self.isolation_restriction() { return DelegationSupport::unsupported(&reason) }
         self.probe.support(HARNESS, |_, level| Some((CAVEAT.to_owned(), level)))
     }
 
     fn delegation_reason(&self) -> Option<String> {
-        if self.executable.is_none() {
-            return Some(EXTERNAL_UNSUPPORTED.to_owned());
-        }
-        if let ProbeState::Probed { version, .. } = self.probe.state() && !isolation_available(&version) {
-            return Some(Self::isolation_support_reason(&version));
-        }
-        self.probe.reason(HARNESS, |_, level| Some((CAVEAT.to_owned(), level)))
+        self.isolation_restriction().or_else(|| self.probe.reason(HARNESS, |_, level| Some((CAVEAT.to_owned(), level))))
     }
 
     fn interop_restriction(&self) -> Option<&'static str> {
@@ -345,10 +272,7 @@ impl Adapter for OpenCodeAdapter {
     }
 
     fn caller_restriction(&self) -> Option<&'static str> {
-        if !self.owned_caller_qualified() {
-            return Some(RESTRICTION);
-        }
-        None
+        (!self.owned_caller_qualified()).then_some(RESTRICTION)
     }
 
     fn launch_review(&self, cwd: &Path) -> Result<Vec<LaunchReviewFile>> {
@@ -395,9 +319,7 @@ impl Adapter for OpenCodeAdapter {
     }
 
     async fn fork(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
-        if dom.root().is_some_and(|root| root.attr(mapper::X_OWNED).is_some()) {
-            return fail(Errc::Unsupported, "forking an owned OpenCode session is not supported");
-        }
+        self.prepare_fork(dom)?;
         let mut mapper = resumed(dom)?;
         self.attach(config, sink, async move |client: &Client, w: &DomWriter, _: &SessionConfig| {
             let native: Json = client.json(Method::POST, &format!("/session/{}/fork", mapper.native_id()), Some(json!({}))).await?;
@@ -425,7 +347,7 @@ struct Inner {
     state: watch::Sender<SessionState>,
     context: Option<String>,
     mode: Mutex<SessionMode>,
-    failure: Mutex<Option<String>>,
+    failure: OnceLock<String>,
 }
 
 impl Inner {
@@ -441,7 +363,7 @@ impl Inner {
     }
 
     fn model(model: &str) -> Result<Json> {
-        let Some((provider, model)) = omgui_settings_api::selector::ModelRef::split(model) else { return fail(Errc::InvalidArgument, "the model must be provider/model") };
+        let Some((provider, model)) = omgui_settings_api::selector::split_model(model) else { return fail(Errc::InvalidArgument, "the model must be provider/model") };
         Ok(json!({ "providerID": provider, "modelID": model }))
     }
 
@@ -458,37 +380,30 @@ impl Inner {
 }
 
 async fn read_events(inner: Arc<Inner>, mut events: Response) {
-    let (mut buf, mut data) = (Vec::new(), None::<String>);
+    let (mut buf, mut data) = (Vec::new(), String::new());
     let reason = loop {
         let chunk = match events.chunk().await {
             Ok(Some(chunk)) => chunk,
             Ok(None) => break "the OpenCode event stream ended".to_owned(),
             Err(error) => break format!("the OpenCode event stream failed: {}", error.without_url()),
         };
+        let prior = buf.len();
         buf.extend_from_slice(&chunk);
-        let mut start = 0;
-        while let Some(end) = buf[start..].iter().position(|b| *b == b'\n') {
-            let line = &buf[start..start + end];
-            start += end + 1;
+        let Some(end) = chunk.iter().rposition(|&b| b == b'\n') else { continue };
+        for line in buf[..prior + end].split(|&b| b == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             if line.is_empty() {
-                if let Some(data) = data.take() {
-                    inner.event(&data);
+                if let Some(event) = std::mem::take(&mut data).strip_suffix('\n') {
+                    inner.event(event);
                 }
             } else if let Some(value) = if line == b"data" { Some(&b""[..]) } else { line.strip_prefix(b"data:") } {
-                let value = String::from_utf8_lossy(value.strip_prefix(b" ").unwrap_or(value));
-                match &mut data {
-                    Some(data) => {
-                        data.push('\n');
-                        data.push_str(&value);
-                    }
-                    None => data = Some(value.into_owned()),
-                }
+                data.push_str(&String::from_utf8_lossy(value.strip_prefix(b" ").unwrap_or(value)));
+                data.push('\n');
             }
         }
-        buf.drain(..start);
+        buf.drain(..=prior + end);
     };
-    *inner.failure.locked() = Some(reason);
+    let _ = inner.failure.set(reason);
     omgui_harness_runtime::publish_state(&inner.state, SessionState::Closed);
     if let Err(error) = inner.write(Mapper::cancel_turn) {
         tracing::warn!(%error, "could not settle the OpenCode journal after losing its event stream");
@@ -496,17 +411,14 @@ async fn read_events(inner: Arc<Inner>, mut events: Response) {
 }
 
 struct OpenCodeSession {
+    owned: tokio::sync::Mutex<Option<owned::OwnedServer>>,
     inner: Arc<Inner>,
     worker: JoinHandle<()>,
-    owned: Option<Arc<owned::OwnedServer>>,
 }
 
 impl Drop for OpenCodeSession {
     fn drop(&mut self) {
         self.worker.abort();
-        if let Some(owned) = &self.owned {
-            owned.kill_now();
-        }
     }
 }
 
@@ -581,9 +493,8 @@ impl HarnessSession for OpenCodeSession {
         if selection.role.is_some() {
             return Err(unsupported(HARNESS, "model roles"));
         }
-        if !selection.model.contains('/') {
-            return fail(Errc::InvalidArgument, "the model must be provider/model");
-        }
+        Errc::InvalidArgument.reject_if(!selection.model.contains('/'),
+            "the model must be provider/model")?;
         self.idle()?;
         self.inner.write(|mapper, w| mapper.set_model(w, &selection.model))
     }
@@ -626,26 +537,23 @@ impl HarnessSession for OpenCodeSession {
         *self.inner.state.borrow()
     }
 
-    fn disconnect_reason(&self) -> Option<String> { self.inner.failure.locked().clone() }
+    fn disconnect_reason(&self) -> Option<String> { self.inner.failure.get().cloned() }
 
-    async fn wait_closed(&self) {
-        let _ = self.inner.state.subscribe().wait_for(|state| *state == SessionState::Closed).await;
+    fn state_changes(&self) -> Option<watch::Receiver<SessionState>> {
+        Some(self.inner.state.subscribe())
     }
 
-    async fn wait_idle(&self) -> Result<()> {
-        let mut state = self.inner.state.subscribe();
-        if state.wait_for(|s| matches!(s, SessionState::Idle | SessionState::Closed)).await.is_ok_and(|s| *s == SessionState::Idle) {
-            Ok(())
-        } else {
-            fail(Errc::Closed, "the session is closed")
-        }
-    }
+    fn idle_after_close(&self, _sender_dropped: bool) -> Result<()> { fail(Errc::Closed, "the session is closed") }
 
     async fn shutdown(&self) -> Result<()> {
         omgui_harness_runtime::publish_state(&self.inner.state, SessionState::Closed);
         self.worker.abort();
-        if let Some(owned) = &self.owned {
-            owned.shutdown().await;
+        let mut server = match self.owned.try_lock() {
+            Ok(server) => server,
+            Err(_) => self.owned.lock().await,
+        };
+        if let Some(owned) = server.take() {
+            owned.shutdown(&self.inner.client).await;
         }
         Ok(())
     }

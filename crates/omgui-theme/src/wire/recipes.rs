@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use super::{Values, fields, numbers, recipe_key};
+use super::Declarations;
+use crate::recipe::{BG, BORDER, BORDER_WIDTH, FIELDS, RecipeField};
 use crate::model::Color;
 use crate::{Interaction, Paint, StyleKey, StyleSpec, StyleState, TokenSet, hex_string};
 
@@ -13,16 +14,15 @@ pub struct Recipes(BTreeMap<String, Recipe>);
 impl Recipes {
     pub fn style(&self, part: &str, state: Interaction) -> Option<&BTreeMap<&'static str, String>> {
         let recipe = self.0.get(part)?;
-        let mask = state.selected as usize | if state.disabled {
-            16
-        } else {
-            (state.hovered as usize) << 1 | (state.pressed as usize) << 2 | (state.focused as usize) << 3
-        };
-        Some(&recipe.faces[recipe.states[mask] as usize])
+        Some(&recipe.faces[recipe.states[mask(state)] as usize])
     }
+}
 
-    pub fn solid_background(&self) -> Option<&str> {
-        self.0.get("container.ground")?.solid_bg.as_deref()
+fn mask(state: Interaction) -> usize {
+    state.selected as usize | if state.disabled {
+        16
+    } else {
+        (state.hovered as usize) << 1 | (state.pressed as usize) << 2 | (state.focused as usize) << 3
     }
 }
 
@@ -45,46 +45,48 @@ fn interaction(mask: usize) -> Interaction {
     }
 }
 
-pub(super) fn origin<'a>(set: &TokenSet, declared: &'a Values, key: StyleKey, state: Interaction, field: &str) -> Option<&'a str> {
-    if declared.is_empty() { return None; }
-    let (slot, state) = set.interaction_slots(key, state).find(|&(slot, state)| {
-        let Some(spec) = set.styles.get(&slot).and_then(|slots| slots.0[state as usize]) else { return false };
-        match field {
-            "bg" => spec.bg.is_some(),
-            "fg" => spec.fg.is_some(),
-            "border" => spec.border.is_some(),
-            "shadow" => spec.shadow.is_some(),
-            "rail.color" => spec.rail_color.is_some(),
-            "radius" => spec.radius.is_some(),
-            _ => numbers(spec).iter().any(|&(name, value)| name == field && value.is_some()),
-        }
-    })?;
-    declared.get(&recipe_key(slot, state, field)).map(String::as_str)
+fn recipe_key(key: StyleKey, state: StyleState, field: &str) -> String {
+    format!("style.{}.{}.{}.{field}", key.component, key.part, state.as_str())
 }
 
-pub(super) fn resolve(set: &TokenSet, declared: &Values) -> Recipes {
+fn fields(set: &TokenSet, spec: StyleSpec) -> impl Iterator<Item = (RecipeField, String)> {
+    FIELDS.into_iter().filter_map(move |field @ (_, get)| Some((field, get(&spec)?.display(set, |n| n.to_string()))))
+}
+
+pub(super) fn resolve(set: &TokenSet, declared: &Declarations<'_>, mut add: impl FnMut(String, String, Option<&str>)) -> Recipes {
+    let has_styles = declared.keys().any(|key| key.starts_with("style."));
+    let mut named = [None; 18];
+    for &state in StyleState::ALL { named[mask(state.into())] = Some(state); }
     Recipes(set.styles.keys().map(|&key| {
-        let base = set.spec_of(key, StyleState::Base);
         let bare = matches!((key.component, key.part), ("editor" | "input", "bare"));
-        let ground = (key.component, key.part) == ("container", "ground") && set.active_ground().is_some();
         let mut solid_bg = None;
         let mut specs: Vec<StyleSpec> = Vec::new();
         let states = std::array::from_fn(|mask| {
-            let state = interaction(mask);
-            let mut spec = if mask == 0 { base } else { set.spec_with(key, state) };
-            spec.padding_x = base.padding_x;
-            spec.padding_y = base.padding_y;
+            let (mut spec, slot) = set.resolve_spec(key, interaction(mask));
+            let origin = |field: RecipeField| {
+                if !has_styles { return None; }
+                let (key, state) = slot(field)?;
+                declared.get(&recipe_key(key, state, field.0)).copied()
+            };
+            if let Some(bg) = spec.bg && set.transparent_ground(key, spec.bg) {
+                if mask == 0 { solid_bg = Some(hex_string(set.paint(bg))); }
+                spec.bg = Some(Paint::Literal(Color::TRANSPARENT));
+            }
+            if let Some(name) = named[mask] {
+                for (field, value) in fields(set, spec.with_defaults()) {
+                    add(recipe_key(key, name, field.0), value, origin(field));
+                }
+            }
+            if let Some(base) = specs.first() {
+                spec.padding_x = base.padding_x;
+                spec.padding_y = base.padding_y;
+            }
             if bare {
-                let authored = |field| origin(set, declared, key, state, field).is_some();
-                if !authored("bg") { spec.bg = Some(Paint::Literal(Color::TRANSPARENT)); }
-                if !authored("border") && !authored("border_width") {
+                if origin(BG).is_none() { spec.bg = Some(Paint::Literal(Color::TRANSPARENT)); }
+                if origin(BORDER).is_none() && origin(BORDER_WIDTH).is_none() {
                     spec.border = Some(Paint::Literal(Color::TRANSPARENT));
                     spec.border_width = Some(0.0);
                 }
-            }
-            if ground && let Some(bg) = spec.bg && set.look_with(key, state).bg.is_none() {
-                if mask == 0 { solid_bg = Some(hex_string(set.paint(bg))); }
-                spec.bg = Some(Paint::Literal(Color::TRANSPARENT));
             }
             specs.iter().position(|s| *s == spec).unwrap_or_else(|| {
                 specs.push(spec);
@@ -92,9 +94,7 @@ pub(super) fn resolve(set: &TokenSet, declared: &Values) -> Recipes {
             }) as u8
         });
         let faces = specs.into_iter().map(|spec| {
-            let mut face = BTreeMap::new();
-            fields(set, spec, |name, value| { face.insert(name, value); });
-            face
+            fields(set, spec).map(|((name, _), value)| (name, value)).collect()
         }).collect();
         (format!("{}.{}", key.component, key.part), Recipe { states, faces, solid_bg })
     }).collect())

@@ -2,16 +2,6 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, Metadata};
 use std::path::Path;
 
-pub(crate) fn linked(meta: &Metadata) -> bool {
-    let linked = meta.file_type().is_symlink();
-    #[cfg(windows)]
-    let linked = linked || {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 != 0
-    };
-    linked
-}
-
 pub(crate) fn hash_grant_metadata(hash: &mut Sha256, meta: &Metadata) {
     #[cfg(unix)]
     {

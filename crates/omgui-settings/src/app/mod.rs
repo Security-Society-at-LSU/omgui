@@ -20,6 +20,7 @@ pub use schema::{
     NetworkSettings, Relay, SessionHook, SurfaceSettings, UnattendedSettings, UpdateChannel, UpdaterSettings, valid_chat_text_size,
 };
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -28,8 +29,12 @@ use omgui_util_api::LockExt;
 use omgui_util_api::error::{Context, Errc, Error, Result, fail};
 use toml::{Table, Value};
 
-pub(crate) fn invalid(key: impl Into<String>, reason: impl Into<String>) -> Error {
-    omgui_util_api::error::err(Errc::InvalidArgument, format!("`{}` {}", key.into(), reason.into()))
+fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(d: D) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+pub(crate) fn invalid(key: impl std::fmt::Display, reason: impl std::fmt::Display) -> Error {
+    omgui_util_api::error::err(Errc::InvalidArgument, format!("`{key}` {reason}"))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -38,7 +43,28 @@ pub(crate) struct UnknownKey {
     value: Value,
 }
 
+pub fn valid_path_component(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 || name.ends_with(['.', ' '])
+        || name.chars().any(|c| c.is_control() || "/\\:<>\"|?*".contains(c)) {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_lowercase();
+    !omgui_settings_api::theme::reserved_device_name(&stem)
+        && !matches!(stem.as_str(), "conin$" | "conout$" | "com¹" | "com²" | "com³" | "lpt¹" | "lpt²" | "lpt³")
+}
+
+pub fn checked_entry(path: &Path, directory: bool, context: &str) -> std::io::Result<Option<std::fs::Metadata>> {
+    use std::io::{Error, ErrorKind};
+    let Some(meta) = omgui_fs::optional(path.symlink_metadata())? else { return Ok(None) };
+    let expected = if directory { meta.is_dir() } else { meta.is_file() };
+    if omgui_fs::is_link(&meta) || !expected {
+        return Err(Error::new(ErrorKind::PermissionDenied, format!("Unsafe {context} path: {}", path.display())));
+    }
+    Ok(Some(meta))
+}
+
 pub type Stamp = (SystemTime, u64);
+type CachedConfig = (Stamp, Arc<Config>);
 
 fn stamp(path: &Path) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
@@ -48,7 +74,7 @@ fn stamp(path: &Path) -> Option<Stamp> {
 #[derive(Clone, Debug)]
 pub struct ConfigStore {
     path: PathBuf,
-    cache: Arc<Mutex<Option<(Stamp, Config)>>>,
+    cache: Arc<Mutex<Option<CachedConfig>>>,
 }
 
 impl ConfigStore {
@@ -58,7 +84,15 @@ impl ConfigStore {
 
     pub fn path(&self) -> &Path { &self.path }
 
-    pub fn load(&self) -> Result<Config> {
+    pub fn load(&self) -> Result<Config> { self.load_shared().map(Arc::unwrap_or_clone) }
+
+    pub fn into_config(self) -> Result<Config> {
+        let config = self.load_shared()?;
+        drop(self);
+        Ok(Arc::unwrap_or_clone(config))
+    }
+
+    pub fn load_shared(&self) -> Result<Arc<Config>> {
         let on_disk = stamp(&self.path);
         if let Some((cached, config)) = self.cache.locked().as_ref()
             && Some(*cached) == on_disk
@@ -67,52 +101,65 @@ impl ConfigStore {
         }
         let Some(text) = omgui_fs::read_optional(&self.path).with_context(|| format!("can't read {}", self.path.display()))? else {
             *self.cache.locked() = None;
-            return Ok(Config::default());
+            return Ok(Arc::default());
         };
-        let config = Self::decode(&text)?;
+        let config = Arc::new(Self::decode(&text)?);
         *self.cache.locked() = on_disk.map(|at| (at, config.clone()));
         Ok(config)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Config> {
-        let text = std::str::from_utf8(bytes).map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("the config isn't UTF-8: {e}")))?;
-        let doc: Table = text.parse().map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("the config isn't valid TOML: {e}")))?;
-        decode(doc)
+        let (doc, version) = document(bytes, "config", CURRENT_VERSION)?;
+        match version {
+            None => fail(Errc::InvalidArgument, "the config has no top level `version` key"),
+            Some(v) if v < CURRENT_VERSION => fail(Errc::Unsupported, format!("there is no migration from config version {v} to {}", v + 1)),
+            _ => decode(doc),
+        }
     }
 
-    pub fn save(&self, config: &Config) -> Result<()> {
+    pub fn save(&self, config: &Config) -> Result<()> { self.persist(Cow::Borrowed(config)) }
+
+    fn persist(&self, config: Cow<'_, Config>) -> Result<()> {
         config.validate()?;
         *self.cache.locked() = None;
-        omgui_fs::write_atomic(&self.path, encode(config)?.as_bytes(), None).with_context(|| format!("can't write {}", self.path.display()))?;
-        let mut cached = config.clone();
-        cached.legacy_theme = None;
-        *self.cache.locked() = stamp(&self.path).map(|at| (at, cached));
+        omgui_fs::write_atomic(&self.path, encode(&config)?.as_bytes(), None).with_context(|| format!("can't write {}", self.path.display()))?;
+        *self.cache.locked() = stamp(&self.path).map(|at| {
+            let mut cached = config.into_owned();
+            cached.legacy_theme = None;
+            (at, Arc::new(cached))
+        });
         Ok(())
     }
 
     pub fn edit<R>(&self, change: impl FnOnce(&mut Config) -> R) -> Result<R> {
-        let mut config = self.load()?;
-        let before = config.clone();
+        let before = self.load_shared()?;
+        let mut config = (*before).clone();
         let out = change(&mut config);
-        if config != before {
-            self.save(&config)?;
-        }
+        if config != *before { self.persist(Cow::Owned(config))?; }
         Ok(out)
     }
 
     pub fn stamp(&self) -> Option<Stamp> { stamp(&self.path) }
 }
 
-fn decode(mut doc: Table) -> Result<Config> {
-    let value = doc.remove("version").ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "the config has no top level `version` key"))?;
-    match value.as_integer().and_then(|v| u32::try_from(v).ok()) {
-        None => return Err(invalid("version", format!("must be a non-negative integer, found {value}"))),
-        Some(found) if found > CURRENT_VERSION => {
-            return fail(Errc::Unsupported, format!("the config is schema version {found} but this app understands up to version {CURRENT_VERSION}; update the app to use it"));
-        }
-        Some(found) if found < CURRENT_VERSION => return fail(Errc::Unsupported, format!("there is no migration from config version {found} to {}", found + 1)),
-        Some(_) => {}
+fn document(bytes: &[u8], label: &str, supported: u32) -> Result<(Table, Option<u32>)> {
+    let text = std::str::from_utf8(bytes).map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("the {label} isn't UTF-8: {e}")))?;
+    let mut doc: Table = text.parse().map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("the {label} isn't valid TOML: {e}")))?;
+    let Some(value) = doc.remove("version") else { return Ok((doc, None)) };
+    let found = value.as_integer().and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| invalid("version", format!("must be a non-negative integer, found {value}")))?;
+    if found > supported {
+        return fail(Errc::Unsupported, format!("the {label} is schema version {found} but this app understands up to version {supported}; update the app to use it"));
     }
+    Ok((doc, Some(found)))
+}
+
+fn field_error(error: serde_path_to_error::Error<toml::de::Error>) -> Error {
+    let key = error.path().to_string();
+    invalid(if key == "." { "(top level)" } else { &key }, error.inner().message())
+}
+
+fn decode(mut doc: Table) -> Result<Config> {
     if let Some(legacy) = doc.remove("jam") {
         let Value::Table(legacy) = legacy else { return Err(invalid("jam", "expected a table")); };
         let mut target = &mut doc;
@@ -122,13 +169,17 @@ fn decode(mut doc: Table) -> Result<Config> {
         }
         for (key, value) in legacy { target.entry(key).or_insert(value); }
     }
-    let source = doc.clone();
-    let mut ignored = Vec::new();
-    let mut on_ignored = |path: serde_ignored::Path<'_>| ignored.extend(segments(&path));
-    let mut config: Config = serde_path_to_error::deserialize(serde_ignored::Deserializer::new(doc, &mut on_ignored)).map_err(|e| {
-        let key = e.path().to_string();
-        invalid(if key == "." { "(top level)".to_owned() } else { key }, e.into_inner().message().to_owned())
-    })?;
+    let mut source = doc.clone();
+    let mut unknown = Vec::new();
+    let mut on_ignored = |path: serde_ignored::Path<'_>| {
+        if let Some(path) = segments(&path)
+            && let Some((last, parents)) = path.split_last()
+            && let Some(value) = nested_table(&mut source, parents).and_then(|table| table.remove(last))
+        {
+            unknown.push(UnknownKey { path, value });
+        }
+    };
+    let mut config: Config = serde_path_to_error::deserialize(serde_ignored::Deserializer::new(doc, &mut on_ignored)).map_err(field_error)?;
     if let Some(mode) = config.harness.approval_mode.take() {
         let adapter = match mode.as_str() {
             "always-ask" | "always-ask-cached" | "write" | "yolo" => Some("omp"),
@@ -139,7 +190,7 @@ fn decode(mut doc: Table) -> Result<Config> {
             config.harness.approval_modes.entry(adapter.to_owned()).or_insert(ApprovalPreference { mode, selection: String::new() });
         }
     }
-    config.unknown = ignored.into_iter().filter_map(|path| Some(UnknownKey { value: lookup(&source, &path)?.clone(), path })).collect();
+    config.unknown = unknown;
     config.validate()?;
     Ok(config)
 }
@@ -153,7 +204,7 @@ fn encode(config: &Config) -> Result<String> {
         if parents.first().is_some_and(|key| key == "composer_glow") {
             doc.entry("composer_glow").or_insert_with(|| Value::Table(Table::new()));
         }
-        if let Some(table) = parents.iter().try_fold(&mut doc, |table, k| table.get_mut(k)?.as_table_mut()) {
+        if let Some(table) = nested_table(&mut doc, parents) {
             table.entry(last.clone()).or_insert_with(|| key.value.clone());
         }
     }
@@ -177,7 +228,6 @@ fn segments(path: &serde_ignored::Path<'_>) -> Option<Vec<String>> {
     }
 }
 
-fn lookup<'a>(doc: &'a Table, path: &[String]) -> Option<&'a Value> {
-    let (last, parents) = path.split_last()?;
-    parents.iter().try_fold(doc, |table, key| table.get(key)?.as_table())?.get(last)
+fn nested_table<'a>(doc: &'a mut Table, path: &[String]) -> Option<&'a mut Table> {
+    path.iter().try_fold(doc, |table, key| table.get_mut(key)?.as_table_mut())
 }

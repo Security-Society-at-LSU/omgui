@@ -436,11 +436,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b98389a2e862dbf5439960e340fe708aee319e6eacaa360b4426afb1cc859f6e"
 dependencies = [
  "base64 0.22.1",
- "biscuit-parser 0.3.0",
+ "biscuit-parser",
  "biscuit-quote",
  "ed25519-dalek",
  "hex",
- "nom 8.0.0",
+ "nom",
  "p256",
  "p384",
  "prost",
@@ -448,23 +448,9 @@ dependencies = [
  "rand_core 0.10.1",
  "regex",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "zeroize",
-]
-
-[[package]]
-name = "biscuit-parser"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d7cafdbc8c30e1f0fb87df7161bec77f6f00da652cc33f102b0f95bd1cbc0fa"
-dependencies = [
- "hex",
- "nom 7.1.3",
- "proc-macro2",
- "quote",
- "thiserror 1.0.69",
- "time",
 ]
 
 [[package]]
@@ -474,10 +460,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9afc2484790060089e7858fc71b3b9c40920f7fb448e87414849abe5a3b9f46e"
 dependencies = [
  "hex",
- "nom 8.0.0",
+ "nom",
  "proc-macro2",
  "quote",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
 ]
 
@@ -487,7 +473,7 @@ version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "56ce98ad951e9772f63f7ab7c9ed736030848129122e499f2fe5e5fe8518bf89"
 dependencies = [
- "biscuit-parser 0.3.0",
+ "biscuit-parser",
  "manyhow",
  "proc-macro2",
  "quote",
@@ -727,7 +713,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tracing",
  "url",
@@ -866,7 +852,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -1223,7 +1209,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror",
  "zip",
 ]
 
@@ -2426,7 +2412,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror 2.0.21",
+ "thiserror",
  "walkdir",
  "windows-link 0.2.1",
 ]
@@ -2769,7 +2755,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror",
  "ttf-parser",
 ]
 
@@ -2784,12 +2770,6 @@ name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
-
-[[package]]
-name = "minimal-lexical"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "miniz_oxide"
@@ -2914,16 +2894,6 @@ name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
-
-[[package]]
-name = "nom"
-version = "7.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
-dependencies = [
- "memchr",
- "minimal-lexical",
-]
 
 [[package]]
 name = "nom"
@@ -3122,7 +3092,9 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "crc32fast",
  "ctor",
+ "data-encoding",
  "futures",
  "image",
  "mermaid-rs-renderer",
@@ -3187,6 +3159,7 @@ dependencies = [
 name = "omgui-backend"
 version = "0.1.0"
 dependencies = [
+ "anstream",
  "omgui-account-api",
  "omgui-base-api",
  "omgui-exec",
@@ -3195,7 +3168,6 @@ dependencies = [
  "omgui-harness-runtime",
  "omgui-rpc",
  "omgui-util-api",
- "omgui-workload",
  "serde_json",
  "tempfile",
  "tokio",
@@ -3242,7 +3214,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
- "biscuit-parser 0.2.0",
+ "biscuit-parser",
  "bitflags",
  "bytemuck",
  "byteorder",
@@ -3307,7 +3279,7 @@ dependencies = [
  "syn 3.0.10",
  "sync_wrapper",
  "tar",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-rustls",
@@ -3335,10 +3307,10 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "omgui-core-api",
+ "omgui-fs",
  "omgui-harness-api",
  "omgui-journal",
  "omgui-util-api",
- "serde_json",
  "tempfile",
  "tokio",
 ]
@@ -3386,6 +3358,7 @@ name = "omgui-exec"
 version = "0.1.0"
 dependencies = [
  "dunce",
+ "omgui-fs",
  "omgui-util-api",
  "omgui-workload",
  "process-wrap",
@@ -3453,6 +3426,7 @@ dependencies = [
  "omgui-time",
  "omgui-util-api",
  "omgui-workload",
+ "prost",
  "rusqlite",
  "serde",
  "serde_json",
@@ -3489,6 +3463,7 @@ dependencies = [
  "omgui-core",
  "omgui-core-api",
  "omgui-exec",
+ "omgui-fs",
  "omgui-harness",
  "omgui-harness-api",
  "omgui-harness-runtime",
@@ -3523,6 +3498,7 @@ dependencies = [
  "omgui-core",
  "omgui-core-api",
  "omgui-exec",
+ "omgui-fs",
  "omgui-harness",
  "omgui-harness-api",
  "omgui-harness-runtime",
@@ -3599,7 +3575,6 @@ dependencies = [
  "omgui-util-api",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
 ]
 
@@ -3617,6 +3592,7 @@ dependencies = [
  "omgui-core",
  "omgui-core-api",
  "omgui-exec",
+ "omgui-fs",
  "omgui-harness-api",
  "omgui-harness-runtime",
  "omgui-id",
@@ -3642,6 +3618,7 @@ dependencies = [
  "omgui-base-api",
  "omgui-core-api",
  "omgui-exec",
+ "omgui-fs",
  "omgui-harness-api",
  "omgui-tools-api",
  "omgui-util-api",
@@ -3673,7 +3650,6 @@ dependencies = [
  "omgui-exec",
  "omgui-ext-api",
  "omgui-fs",
- "omgui-harness-api",
  "omgui-settings-api",
  "omgui-util-api",
  "schemars",
@@ -3707,9 +3683,6 @@ dependencies = [
  "bytes",
  "futures",
  "http",
- "http-body-util",
- "hyper",
- "hyper-util",
  "libtest-mimic",
  "omgui-account-api",
  "omgui-base-api",
@@ -3767,7 +3740,7 @@ dependencies = [
  "omgui-model-config",
  "omgui-settings-api",
  "omgui-util-api",
- "omgui-workload",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -3782,6 +3755,7 @@ dependencies = [
  "futures",
  "napi",
  "napi-derive",
+ "omgui-fs",
  "serde_json",
  "tempfile",
  "tokio",
@@ -3802,9 +3776,11 @@ dependencies = [
  "omgui-util-api",
  "omgui-workload",
  "process-wrap",
+ "scopeguard",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "windows-sys 0.101.0",
 ]
 
@@ -3836,6 +3812,7 @@ version = "0.1.0"
 dependencies = [
  "napi",
  "napi-derive",
+ "omgui-fs",
  "omgui-napi",
  "omgui-project-files",
  "rustix",
@@ -3878,6 +3855,7 @@ dependencies = [
  "omgui-bus",
  "omgui-core",
  "omgui-core-api",
+ "omgui-exec",
  "omgui-fs",
  "omgui-harness",
  "omgui-harness-api",
@@ -3900,7 +3878,9 @@ dependencies = [
 name = "omgui-node-settings"
 version = "0.1.0"
 dependencies = [
+ "data-encoding",
  "omgui-ext-api",
+ "omgui-fs",
  "omgui-settings",
  "omgui-settings-api",
  "serde",
@@ -3924,6 +3904,7 @@ dependencies = [
  "omgui-app-node",
  "omgui-base-api",
  "omgui-core-api",
+ "omgui-fs",
  "omgui-harness-api",
  "omgui-harness-runtime",
  "omgui-napi",
@@ -3934,6 +3915,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -3948,6 +3930,7 @@ dependencies = [
  "omgui-core",
  "omgui-core-api",
  "omgui-exec",
+ "omgui-fs",
  "omgui-harness-api",
  "omgui-id",
  "omgui-journal",
@@ -3960,6 +3943,7 @@ dependencies = [
  "prost",
  "rusqlite",
  "rustix",
+ "scopeguard",
  "serde",
  "serde_json",
  "tempfile",
@@ -3992,7 +3976,10 @@ dependencies = [
 name = "omgui-project-files"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "omgui-exec",
  "rustix",
+ "scopeguard",
  "serde",
  "serde_json",
  "tempfile",
@@ -4015,6 +4002,7 @@ dependencies = [
  "omgui-tools",
  "omgui-tools-api",
  "omgui-util-api",
+ "percent-encoding",
  "schemars",
  "serde",
  "serde_json",
@@ -4027,13 +4015,13 @@ dependencies = [
 name = "omgui-remote"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "base64 0.23.1",
  "bytes",
  "omgui-account-api",
  "omgui-bus-api",
  "omgui-core-api",
  "omgui-exec",
+ "omgui-fs",
  "omgui-id",
  "omgui-mcp",
  "omgui-net",
@@ -4047,6 +4035,7 @@ dependencies = [
  "omgui-workload",
  "rusqlite",
  "schemars",
+ "scopeguard",
  "serde",
  "serde_json",
  "tempfile",
@@ -4062,14 +4051,16 @@ dependencies = [
  "futures",
  "libc",
  "omgui-exec",
+ "omgui-fs",
  "omgui-harness-api",
  "omgui-util-api",
  "omgui-workload",
  "process-wrap",
+ "scopeguard",
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tracing",
 ]
@@ -4083,6 +4074,7 @@ dependencies = [
  "omgui-bus-api",
  "omgui-core-api",
  "omgui-exec",
+ "omgui-fs",
  "omgui-harness-api",
  "omgui-harness-runtime",
  "omgui-id",
@@ -4181,6 +4173,7 @@ name = "omgui-ssh"
 version = "0.1.0"
 dependencies = [
  "omgui-exec",
+ "omgui-fs",
  "omgui-util-api",
  "tempfile",
 ]
@@ -4221,6 +4214,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "svgtypes 0.15.3",
  "tempfile",
  "tiny-skia",
  "tokio",
@@ -4281,7 +4275,6 @@ dependencies = [
 name = "omgui-tools"
 version = "0.1.0"
 dependencies = [
- "futures",
  "omgui-tools-api",
  "omgui-util-api",
  "schemars",
@@ -4318,10 +4311,12 @@ dependencies = [
  "omgui-util-api",
  "proptest",
  "rusqlite",
+ "security-framework",
  "serde",
  "serde_json",
  "tempfile",
  "windows-sys 0.101.0",
+ "x509-cert",
  "zeroize",
 ]
 
@@ -4374,8 +4369,10 @@ name = "omgui-workload"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
+ "omgui-fs",
  "omgui-util-api",
  "process-wrap",
+ "scopeguard",
  "serde",
  "serde_json",
  "tempfile",
@@ -4872,7 +4869,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tracing",
  "web-time",
@@ -4895,7 +4892,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.21",
+ "thiserror",
  "tinyvec",
  "tracing",
  "web-time",
@@ -5231,7 +5228,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sse-stream",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -5263,7 +5260,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -5714,7 +5711,7 @@ checksum = "8f566bcfd6630cfa42b19ad511d8cfe81ce91eed1811c38606219c8c9456ed80"
 dependencies = [
  "jiff",
  "sigstore-types",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -5732,7 +5729,7 @@ dependencies = [
  "rustls-pki-types",
  "sigstore-types",
  "spki 0.7.3",
- "thiserror 2.0.21",
+ "thiserror",
  "x509-cert",
 ]
 
@@ -5744,7 +5741,7 @@ checksum = "013cc52e6b748768944282e8a20c557beffc403511bb76a9ed62d62e0f79e07d"
 dependencies = [
  "sigstore-crypto",
  "sigstore-types",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -5759,7 +5756,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sigstore-types",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -5773,7 +5770,7 @@ dependencies = [
  "serde_json",
  "sigstore-crypto",
  "sigstore-types",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -5791,7 +5788,7 @@ dependencies = [
  "rustls-webpki",
  "sigstore-crypto",
  "sigstore-types",
- "thiserror 2.0.21",
+ "thiserror",
  "tracing",
  "x509-cert",
 ]
@@ -5809,7 +5806,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_json_canonicalizer",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -5835,7 +5832,7 @@ dependencies = [
  "sigstore-trust-root",
  "sigstore-tsa",
  "sigstore-types",
- "thiserror 2.0.21",
+ "thiserror",
  "tls_codec",
  "tracing",
  "url",
@@ -6125,31 +6122,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
-dependencies = [
- "thiserror-impl 1.0.69",
-]
-
-[[package]]
-name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
- "thiserror-impl 2.0.21",
-]
-
-[[package]]
-name = "thiserror-impl"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
+ "thiserror-impl",
 ]
 
 [[package]]
@@ -6339,6 +6316,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
@@ -6502,7 +6480,7 @@ dependencies = [
  "log",
  "rand 0.9.5",
  "sha1",
- "thiserror 2.0.21",
+ "thiserror",
  "utf-8",
 ]
 
@@ -6752,7 +6730,7 @@ dependencies = [
  "peniko",
  "png",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]

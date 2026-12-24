@@ -14,11 +14,17 @@ fn build_pdf(pages: &[(f32, f32, i32, &str)]) -> Vec<u8> {
         ));
         objects.push(format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len() + 1));
     }
+    pdf_objects(&objects)
+}
+
+pub(in crate::docs) fn pdf_objects(objects: &[impl AsRef<[u8]>]) -> Vec<u8> {
     let mut out = b"%PDF-1.4\n".to_vec();
     let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
     for (i, object) in objects.iter().enumerate() {
         xref.push_str(&format!("{:010} 00000 n \n", out.len()));
-        out.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", i + 1).as_bytes());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(object.as_ref());
+        out.extend_from_slice(b"\nendobj\n");
     }
     let start = out.len();
     out.extend_from_slice(format!("{xref}trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n", objects.len() + 1).as_bytes());
@@ -52,4 +58,13 @@ fn a_pdf_round_trips_to_sizes_reading_order_text_and_pixels() {
     assert_eq!(code(doc.render_page(0, 200.0, &Fonts::none())), Errc::InvalidArgument);
     assert_eq!(code(doc.render_page(0, 0.0, &Fonts::none())), Errc::InvalidArgument);
     assert_eq!(PdfDoc::parse(b"not a pdf").err().map(|e| e.code), Some(Errc::Parse));
+}
+
+#[test]
+fn oversized_page_source_is_rejected_and_other_pages_remain_readable() {
+    let big = "x".repeat(source::MAX_TEXT + 1);
+    let doc = PdfDoc::parse(&build_pdf(&[(10.0, 10.0, 0, &big), (10.0, 10.0, 0, "q Q")])).unwrap();
+    let read = |page| doc.query(&DataQuery::Source { part: None, page: Some(page) }).unwrap();
+    assert_eq!(read(0).unwrap_err().code, omgui_util_api::error::Errc::InvalidArgument);
+    assert_eq!(read(1).unwrap()["text"].as_str().unwrap().trim(), "q Q");
 }

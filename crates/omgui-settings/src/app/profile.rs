@@ -1,7 +1,7 @@
 use crate::app::schema::Appearance;
 use omgui_settings_api::theme::{valid_control_id, valid_slug};
 use super::{Button, Stamp, TileDef, invalid};
-use omgui_util_api::error::{Context, Errc, Error, Result, fail};
+use omgui_util_api::error::{Context, Errc, Result, fail};
 use omgui_fs::write_atomic;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -75,8 +75,6 @@ impl TilePresentation {
             Self::Detailed => false,
         }
     }
-
-    fn is_preset(&self) -> bool { *self == Self::Preset }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -88,11 +86,11 @@ pub struct Profile {
     pub origin: Origin,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chat_first: bool,
-    #[serde(default, skip_serializing_if = "TilePresentation::is_preset")]
+    #[serde(default, skip_serializing_if = "super::schema::is_default")]
     pub transcript_style: TilePresentation,
-    #[serde(default, skip_serializing_if = "TilePresentation::is_preset")]
+    #[serde(default, skip_serializing_if = "super::schema::is_default")]
     pub composer_style: TilePresentation,
-    #[serde(default, skip_serializing_if = "TilePresentation::is_preset")]
+    #[serde(default, skip_serializing_if = "super::schema::is_default")]
     pub sidebar_style: TilePresentation,
     #[serde(default = "super::schema::yes")]
     pub show_usage_summary: bool,
@@ -129,46 +127,26 @@ impl Profile {
     }
 
     pub fn new(appearance: Appearance, chat_first: bool) -> Self {
-        Self {
-            version: PROFILE_VERSION,
-            name: "Default".to_owned(),
-            origin: Origin::Local,
-            chat_first,
-            transcript_style: TilePresentation::Preset,
-            composer_style: TilePresentation::Preset,
-            sidebar_style: TilePresentation::Preset,
-            show_usage_summary: true,
-            show_single_tab: true,
-            activity_bar: ActivityBarPlacement::default(),
-            activity_labels: true,
-            compact_sessions: true,
-            activity_pins: Self::default_activity_pins(),
-            appearance,
-            layout: if chat_first { Layout::chat_first() } else { Layout::default() },
-            bars: Vec::new(),
-            buttons: Vec::new(),
-            tiles: Vec::new(),
-        }
+        let mut profile = Self { appearance, chat_first, ..Self::default() };
+        if chat_first { profile.layout = Layout::chat_first(); }
+        profile
     }
 }
 
 impl Default for Profile {
-    fn default() -> Self { Self::new(Appearance::default(), false) }
+    fn default() -> Self {
+        Table::from_iter([("name".to_owned(), Value::String("Default".into()))])
+            .try_into().expect("profile defaults deserialize")
+    }
 }
 
 fn current_version() -> u32 { PROFILE_VERSION }
 
 fn slug_from_name(name: &str) -> String {
-    let slug: String = name.chars().filter_map(|c| {
-        if c.is_ascii_lowercase() || c.is_ascii_digit() {
-            Some(c)
-        } else if c.is_ascii_uppercase() {
-            Some(c.to_ascii_lowercase())
-        } else if c == '-' || c == '_' || c == ' ' {
-            Some('-')
-        } else {
-            None
-        }
+    let slug: String = name.chars().filter_map(|c| match c {
+        '-' | '_' | ' ' => Some('-'),
+        c if c.is_ascii_alphanumeric() => Some(c.to_ascii_lowercase()),
+        _ => None,
     }).take(ProfileStore::MAX_SLUG_LEN).collect();
     if valid_slug(&slug) { slug } else { "profile".to_owned() }
 }
@@ -197,6 +175,10 @@ impl ProfileStore {
 
     pub fn new(root: PathBuf) -> Self { Self { root } }
 
+    pub fn seed(&self, config: &super::Config) -> Profile {
+        Profile::new(config.legacy_theme.clone().unwrap_or_default(), !self.root.exists())
+    }
+
     pub fn dir(&self, slug: &str) -> PathBuf { self.root.join(slug) }
 
     pub fn path(&self, slug: &str) -> PathBuf { self.dir(slug).join(PROFILE_FILE) }
@@ -206,27 +188,26 @@ impl ProfileStore {
     }
 
     fn check_slug(slug: &str) -> Result<()> {
-        if Self::valid_profile_slug(slug) {
-            Ok(())
-        } else {
-            Err(invalid("slug", format!("{slug:?} is not a valid profile slug ([a-z0-9-]+, at most {} characters, not a reserved Windows name)", Self::MAX_SLUG_LEN)))
-        }
+        Self::valid_profile_slug(slug).then_some(()).ok_or_else(|| invalid("slug", format!(
+            "{slug:?} is not a valid profile slug ([a-z0-9-]+, at most {} characters, not a reserved Windows name)", Self::MAX_SLUG_LEN)))
     }
 
-    pub fn list(&self) -> Vec<(String, String)> {
-        self.list_with_warnings().0
+    fn entries(&self) -> impl Iterator<Item = (String, std::fs::DirEntry)> {
+        std::fs::read_dir(&self.root).into_iter().flatten().flatten()
+            .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry)))
     }
 
-    pub fn list_with_warnings(&self) -> (Vec<(String, String)>, Vec<String>) {
-        let mut out = Vec::new();
-        let mut warnings = Vec::new();
-        let Ok(entries) = std::fs::read_dir(&self.root) else { return (out, warnings) };
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(slug) = file_name.to_str() else { continue };
-            if !valid_slug(slug) || !entry.path().is_dir() {
-                continue;
-            }
+    fn slugs(&self) -> impl Iterator<Item = String> {
+        self.entries().filter_map(|(slug, entry)| (Self::valid_profile_slug(&slug) && entry.path().is_dir()).then_some(slug))
+    }
+
+    pub fn list_with(&self, known: Option<(&str, &str)>) -> Vec<(String, String)> {
+        self.list_with_warnings(known).0
+    }
+
+    pub fn list_with_warnings(&self, known: Option<(&str, &str)>) -> (Vec<(String, String)>, Vec<String>) {
+        let (mut rows, mut warnings) = (Vec::new(), Vec::new());
+        for (slug, entry) in self.entries().filter(|(slug, entry)| valid_slug(slug) && entry.path().is_dir()) {
             if slug.len() > Self::MAX_SLUG_LEN {
                 warnings.push(format!(
                     "Profile folder name exceeds {} characters. Rename {} to an unused short name like work-1 and refresh profiles",
@@ -234,11 +215,14 @@ impl ProfileStore {
                 ));
                 continue;
             }
-            let name = self.load(slug).map_or_else(|_| slug.to_owned(), |p| p.name);
-            out.push((slug.to_owned(), name));
+            let name = match known {
+                Some((id, name)) if id == slug => name.to_owned(),
+                _ => self.load(&slug).map_or_else(|_| slug.clone(), |profile| profile.name),
+            };
+            rows.push((slug, name));
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        (out, warnings)
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        (rows, warnings)
     }
 
     pub fn load(&self, slug: &str) -> Result<Profile> {
@@ -259,19 +243,9 @@ impl ProfileStore {
     }
 
     fn decode_with(bytes: &[u8], mut source: impl FnMut(&Path) -> Option<String>) -> Result<(Profile, Vec<String>)> {
-        let text = std::str::from_utf8(bytes).map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("the profile isn't UTF-8: {e}")))?;
-        let mut doc: Table = text.parse().map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("the profile isn't valid TOML: {e}")))?;
-        if let Some(value) = doc.get("version") {
-            match value.as_integer().and_then(|v| u32::try_from(v).ok()) {
-                None => return Err(invalid("version", format!("must be a non-negative integer, found {value}"))),
-                Some(found) if found > PROFILE_VERSION => {
-                    return fail(Errc::Unsupported, format!("the profile is schema version {found} but this app understands up to version {PROFILE_VERSION}; update the app to use it"));
-                }
-                Some(_) => {}
-            }
-        }
+        let (mut doc, version) = super::document(bytes, "profile", PROFILE_VERSION)?;
         let mut warnings = Vec::new();
-        let mut buttons = if doc.get("version").and_then(Value::as_integer) == Some(PROFILE_VERSION.into()) {
+        let mut buttons = if version == Some(PROFILE_VERSION) {
             decode_controls::<Button>(&mut doc, "buttons", "Button", &mut warnings)?
         } else {
             decode_controls::<buttons::OldButton>(&mut doc, "buttons", "Button", &mut warnings)?
@@ -280,34 +254,18 @@ impl ProfileStore {
                     Err(reason) => { warnings.push(format!("Button skipped: {reason}")); None }
                 }).collect()
         };
-        buttons.retain(|button| match super::validate_button(button) {
-            Ok(()) => true,
-            Err(reason) => { warnings.push(format!("Button `{}` skipped: {reason}", button.id)); false }
-        });
+        super::button_validation::retain_buttons(&mut buttons, false, &mut warnings);
         let bars = decode_controls::<Bar>(&mut doc, "bars", "Bar", &mut warnings)?;
         let mut tiles = decode_controls::<TileDef>(&mut doc, "tiles", "Tile", &mut warnings)?;
-        warnings.extend(super::button_validation::retain_valid_tiles(&mut tiles));
-        let mut profile: Profile = serde_path_to_error::deserialize(doc).map_err(|e| {
-            let key = e.path().to_string();
-            invalid(if key == "." { "(top level)".to_owned() } else { key }, e.into_inner().message().to_owned())
-        })?;
-        profile.version = PROFILE_VERSION;
-        profile.buttons = buttons;
-        profile.bars = bars;
-        profile.tiles = tiles;
-        Ok((profile, warnings))
+        super::button_validation::retain_valid_tiles(&mut tiles, &mut warnings);
+        let profile: Profile = serde_path_to_error::deserialize(doc).map_err(super::field_error)?;
+        Ok((Profile { buttons, bars, tiles, ..profile }, warnings))
     }
 
     fn encode(profile: &Profile) -> Result<String> {
-        let mut current;
-        let profile = if profile.version == PROFILE_VERSION {
-            profile
-        } else {
-            current = profile.clone();
-            current.version = PROFILE_VERSION;
-            &current
-        };
-        toml::to_string(profile).map_err(|e| omgui_util_api::error::err(Errc::Internal, format!("can't serialize the profile: {e}")))
+        let mut profile = std::borrow::Cow::Borrowed(profile);
+        if profile.version != PROFILE_VERSION { profile.to_mut().version = PROFILE_VERSION; }
+        toml::to_string(profile.as_ref()).map_err(|e| omgui_util_api::error::err(Errc::Internal, format!("can't serialize the profile: {e}")))
     }
 
     pub fn save(&self, slug: &str, profile: &Profile) -> Result<()> {
@@ -317,9 +275,10 @@ impl ProfileStore {
     }
 
     fn create_with(&self, name: &str, profile: &Profile, fill: impl FnOnce(&Path) -> Result<()>) -> Result<String> {
-        let slug = self.free_slug(&slug_from_name(name));
+        let slug = self.free_slug(slug_from_name(name));
         let mut profile = profile.clone();
         profile.name = name.to_owned();
+        profile.version = PROFILE_VERSION;
         self.stage(&slug, |staging| {
             fill(staging)?;
             write_atomic(&staging.join(PROFILE_FILE), Self::encode(&profile)?.as_bytes(), None)
@@ -367,9 +326,7 @@ impl ProfileStore {
         if slug == active_slug {
             return fail(Errc::Busy, format!("profile `{slug}` is active and can't be deleted"));
         }
-        if self.list().len() <= 1 {
-            return fail(Errc::Rejected, "refusing to delete the last profile");
-        }
+        Errc::Rejected.reject_if(self.slugs().nth(1).is_none(), "refusing to delete the last profile")?;
         let dir = self.dir(slug);
         std::fs::remove_dir_all(&dir).with_context(|| dir.display())
     }
@@ -400,7 +357,8 @@ impl ProfileStore {
         let dir = self.root.join(".recovery");
         std::fs::create_dir_all(&dir).with_context(|| dir.display())?;
         for _ in 0..100 {
-            let path = dir.join(format!("{slug}.{}.toml", unique_suffix()));
+            let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
+            let path = dir.join(format!("{slug}.{stamp}.toml"));
             if path.exists() {
                 continue;
             }
@@ -424,49 +382,45 @@ impl ProfileStore {
         archive::import(self, src)
     }
 
-    fn free_slug(&self, base: &str) -> String {
-        let taken: HashSet<String> = match std::fs::read_dir(&self.root) {
-            Ok(entries) => entries.flatten().filter_map(|e| e.file_name().to_str().map(|n| n.to_ascii_lowercase())).collect(),
-            Err(_) => HashSet::new(),
-        };
-        let free = |slug: &str| Self::valid_profile_slug(slug) && !taken.contains(slug);
-        if !matches!(base, "new" | "import" | "export" | "preview-chat-first") && free(base) {
-            return base.to_owned();
-        }
-        (2u32..).find_map(|n| {
-            let suffix = format!("-{n}");
-            let prefix = &base[..base.len().min(Self::MAX_SLUG_LEN - suffix.len())];
-            let candidate = format!("{prefix}{suffix}");
-            free(&candidate).then_some(candidate)
-        }).unwrap()
-    }
+    fn themes_dir(&self) -> PathBuf { self.root.parent().unwrap_or(Path::new("")).join("themes") }
 
+    fn free_slug(&self, base: String) -> String {
+        let taken: HashSet<_> = self.entries().map(|(slug, _)| slug.to_ascii_lowercase()).collect();
+        available_name(base, Self::MAX_SLUG_LEN, |slug| {
+            !matches!(slug, "new" | "import" | "export" | "preview-chat-first") && Self::valid_profile_slug(slug) && !taken.contains(slug)
+        })
+    }
 }
+
+fn available_name(base: String, max_len: usize, free: impl Fn(&str) -> bool) -> String {
+    if free(&base) { return base; }
+    (2u32..).map(|n| {
+        let suffix = format!("-{n}");
+        format!("{}{suffix}", &base[..base.len().min(max_len - suffix.len())])
+    }).find(|candidate| free(candidate)).expect("free name")
+}
+
 fn decode_controls<T: serde::de::DeserializeOwned>(
     doc: &mut Table,
     key: &str,
     label: &str,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<T>> {
-    let Some(value) = doc.remove(key) else {
-        return Ok(Vec::new());
-    };
-    let entries = match value {
-        Value::Array(entries) => entries,
-        value => return Err(invalid(key, format!("must be an array, found {value}"))),
+    let entries = match doc.remove(key) {
+        None => return Ok(Vec::new()),
+        Some(Value::Array(entries)) => entries,
+        Some(value) => return Err(invalid(key, format!("must be an array, found {value}"))),
     };
     let mut kept = Vec::with_capacity(entries.len());
     for (index, entry) in entries.into_iter().enumerate() {
-        let id = entry.as_table().and_then(|table| table.get("id")).and_then(Value::as_str)
-            .map(str::to_owned);
+        let id = entry.get("id").and_then(Value::as_str).map(str::to_owned);
         match serde_path_to_error::deserialize::<_, T>(entry) {
             Ok(control) => kept.push(control),
             Err(error) => {
                 let path = error.path().to_string();
-                let message = error.into_inner().message().to_owned();
-                let detail = if path == "." { message } else { format!("{path}: {message}") };
-                let id = id.map(|id| format!(" `{id}`")).unwrap_or_default();
-                warnings.push(format!("{label} #{index}{id} skipped: {detail}"));
+                let id = id.map_or_else(String::new, |id| format!(" `{id}`"));
+                let prefix = if path == "." { String::new() } else { format!("{path}: ") };
+                warnings.push(format!("{label} #{index}{id} skipped: {prefix}{}", error.inner().message()));
             }
         }
     }
@@ -498,39 +452,33 @@ fn walk_files(root: &Path, mut visit: impl FnMut(&Path, std::fs::DirEntry)) {
 const MAX_SCRIPT_STAMP_BYTES: u64 = 1024 * 1024;
 
 fn fingerprint(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
+    bytes.iter().fold(0xcbf29ce484222325u64, |hash, &b| (hash ^ u64::from(b)).wrapping_mul(0x100000001b3))
+}
+
+fn read_bounded(path: &Path, bytes: &mut Vec<u8>, size: u64, limit: u64) -> std::io::Result<bool> {
+    if size > limit { return Ok(false); }
+    bytes.clear();
+    bytes.reserve(size as usize);
+    let count = File::open(path)?.take(limit + 1).read_to_end(bytes)?;
+    Ok(count as u64 <= limit)
 }
 
 fn scan_dir(dir: &Path, out: &mut BTreeMap<PathBuf, Stamp>, fingerprint_scripts: bool) {
+    let mut bytes = Vec::new();
     walk_files(dir, |rel, entry| {
-        if let Ok(meta) = entry.metadata()
-            && let Ok(modified) = meta.modified()
-        {
-            let stamp = if fingerprint_scripts && meta.len() <= MAX_SCRIPT_STAMP_BYTES {
-                File::open(entry.path()).and_then(|f| {
-                    let mut b = Vec::new();
-                    f.take(MAX_SCRIPT_STAMP_BYTES + 1).read_to_end(&mut b).map(|_| b)
-                }).ok().filter(|b| b.len() as u64 <= MAX_SCRIPT_STAMP_BYTES)
-                    .map_or((modified, meta.len()), |b| (modified, fingerprint(&b)))
-            } else {
-                (modified, meta.len())
-            };
-            out.insert(rel.to_path_buf(), stamp);
-        }
+        let Ok(meta) = entry.metadata() else { return };
+        let Ok(modified) = meta.modified() else { return };
+        let stamp = if fingerprint_scripts && read_bounded(&entry.path(), &mut bytes, meta.len(), MAX_SCRIPT_STAMP_BYTES).unwrap_or(false) {
+            fingerprint(&bytes)
+        } else {
+            meta.len()
+        };
+        out.insert(rel.to_path_buf(), (modified, stamp));
     });
 }
 
 fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
-    let meta = match std::fs::symlink_metadata(src) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(Error::from(err)).with_context(|| src.display()),
-    };
+    let Some(meta) = omgui_fs::optional(src.symlink_metadata()).with_context(|| src.display())? else { return Ok(()) };
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Ok(());
     }
@@ -552,20 +500,14 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn unique_suffix() -> String {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or_else(|_| "0".to_owned(), |d| d.as_nanos().to_string())
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Tile {
     Split {
         split: Axis,
         ratio: f32,
-        a: Box<Tile>,
-        b: Box<Tile>,
+        a: Box<Self>,
+        b: Box<Self>,
     },
     Stack {
         tabs: Vec<String>,
@@ -614,14 +556,8 @@ impl Layout {
     pub const CHAT_FIRST_INSPECTOR_RATIO: f32 = 736.0 / 1008.0;
 
     pub fn chat_first() -> Self {
-        let stack = |tab: &str| Box::new(Tile::Stack { tabs: vec![tab.to_owned()], active: 0 });
         Self {
-            main: Tile::Split {
-                split: Axis::Row,
-                ratio: Self::CHAT_FIRST_NAV_RATIO,
-                a: stack("sidebar"),
-                b: stack("chat"),
-            },
+            main: Tile::row(Self::CHAT_FIRST_NAV_RATIO, Tile::stack(&["sidebar"]), Tile::stack(&["chat"])),
             hidden: vec![HiddenStack {
                 tabs: vec!["btw".to_owned()],
                 active: 0,
@@ -636,21 +572,21 @@ impl Layout {
     }
 }
 
+impl Tile {
+    fn stack(tabs: &[&str]) -> Self {
+        Self::Stack { tabs: tabs.iter().copied().map(str::to_owned).collect(), active: 0 }
+    }
+
+    fn row(ratio: f32, a: Self, b: Self) -> Self {
+        Self::Split { split: Axis::Row, ratio, a: Box::new(a), b: Box::new(b) }
+    }
+}
+
 impl Default for Layout {
     fn default() -> Self {
-        let stack = |tabs: &[&str]| Tile::Stack { tabs: tabs.iter().map(|s| s.to_string()).collect(), active: 0 };
+        let inspector = Tile::stack(&["diff", "files", "terminal", "tools"]);
         Self {
-            main: Tile::Split {
-                split: Axis::Row,
-                ratio: 0.19,
-                a: Box::new(stack(&["sidebar"])),
-                b: Box::new(Tile::Split {
-                    split: Axis::Row,
-                    ratio: 0.70,
-                    a: Box::new(stack(&["chat"])),
-                    b: Box::new(stack(&["diff", "files", "terminal", "tools"])),
-                }),
-            },
+            main: Tile::row(0.19, Tile::stack(&["sidebar"]), Tile::row(0.70, Tile::stack(&["chat"]), inspector)),
             hidden: Vec::new(),
             windows: Vec::new(),
         }

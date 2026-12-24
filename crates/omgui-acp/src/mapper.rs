@@ -1,21 +1,20 @@
 use super::HARNESS;
 use super::host::Host;
 use crate::agent::{Agent, Decision, PolicyRequest};
-use omgui_codec::ledger::TurnLedger;
+use omgui_codec::ledger::{TurnLedger, assistant_attrs, insert_result, sync_todos, update_attr};
 use omgui_harness_runtime::delegation::mode_access;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::{Answer, Prompt};
 use omgui_harness_runtime::SessionConfig;
 use omgui_core_api::schema::TEXT;
 use omgui_core_api::writer::DomWriter;
-use omgui_journal::todo::is_harness_root_todo;
-use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as E, MessageKind, MessageStatus, Role, SessionMode, TodoState, TurnStatus, Value, attr};
+use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as E, MessageKind, MessageStatus, SessionMode, TodoState, TurnStatus, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_util_api::error::{Errc, Result};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -71,29 +70,15 @@ struct PermissionRequest {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "sessionUpdate", rename_all = "snake_case")]
+#[serde(tag = "sessionUpdate", rename_all = "snake_case", rename_all_fields = "camelCase")]
 enum SessionEvent {
-    AgentMessageChunk {
-        #[serde(default)]
-        content: Json,
-        #[serde(rename = "messageId")]
-        message_id: Option<String>,
-    },
-    AgentThoughtChunk {
-        #[serde(default)]
-        content: Json,
-        #[serde(rename = "messageId")]
-        message_id: Option<String>,
-    },
-    ToolCall(ToolCall),
-    ToolCallUpdate(ToolCall),
+    AgentMessageChunk { message_id: Option<String> },
+    AgentThoughtChunk { message_id: Option<String> },
     Plan {
         #[serde(default)]
         entries: Vec<PlanEntry>,
     },
-    #[serde(rename_all = "camelCase")]
     CurrentModeUpdate { current_mode_id: String },
-    #[serde(rename_all = "camelCase")]
     ConfigOptionUpdate { config_options: Json },
     SessionInfoUpdate { title: Option<String> },
     #[serde(other)]
@@ -106,9 +91,16 @@ enum TurnEnd {
     Closed { shutdown: bool },
 }
 
+type OpenMessage = (NodeId, MessageKind, Option<String>);
+
+fn finish_message(w: &DomWriter, message: Option<OpenMessage>, status: MessageStatus) -> Result<()> {
+    if let Some((node, ..)) = message { w.set(node, attr::STATUS, status)?; }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Turn {
-    message: Option<(NodeId, MessageKind, Option<String>)>,
+    message: Option<OpenMessage>,
     calls: HashMap<String, Call>,
     prompt: Option<String>,
     interrupted: bool,
@@ -120,14 +112,6 @@ struct Call {
     status: CallStatus,
     content: Vec<Json>,
     raw_output: Option<Json>,
-}
-
-struct Todo {
-    node: NodeId,
-    text: String,
-    state: TodoState,
-    priority: Option<String>,
-    legacy: bool,
 }
 
 fn respond(id: Json, result: Json) -> Json {
@@ -147,7 +131,7 @@ impl Drop for Scratch {
 }
 
 pub struct AcpMapper {
-    pub(super) ledger: TurnLedger<String>,
+    pub(super) ledger: TurnLedger,
     turn: Turn,
     pub(super) model: Option<String>,
     pub(super) native: Option<String>,
@@ -158,45 +142,43 @@ pub struct AcpMapper {
     pub(super) initial_mode: Option<String>,
     pub(super) models: Option<Json>,
     pub(super) config_options: Json,
-    todos: Vec<Todo>,
     decisions: HashMap<NodeId, (Json, Vec<PermissionOption>)>,
     replay: bool,
     pub(super) host: Arc<Host>,
     scratch: Option<Scratch>,
     pub(super) agent: Option<Box<dyn Agent>>,
-    pub(super) delegated: bool,
-    pub(super) read_only: bool,
     pub(super) delegated_access: Option<AccessLevel>,
     pub(super) unverified: bool,
-    pub(super) required_mode: Option<String>,
+    pub(super) required_mode: Option<&'static str>,
 }
 
 impl AcpMapper {
-    pub(super) fn new(root: NodeId, model: Option<String>, host: Host) -> Self {
-        let (ledger, turn, decisions, host) = (TurnLedger::new(root), Turn::default(), HashMap::new(), Arc::new(host));
-        Self { ledger, turn, model, native: None, mode_id: None, mode_updates: 0, caller_mode: None, modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, todos: Vec::new(), decisions, replay: false, host, scratch: None, agent: None, delegated: false, read_only: false, delegated_access: None, unverified: false, required_mode: None }
+    pub(super) fn new(root: NodeId, config: &SessionConfig) -> Result<Self> {
+        let host = Arc::new(Host::new(&config.cwd)?);
+        let (ledger, turn, decisions) = (TurnLedger::new(root), Turn::default(), HashMap::new());
+        Ok(Self {
+            ledger, turn, model: config.model.clone(), native: None, mode_id: None, mode_updates: 0, caller_mode: None,
+            modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, decisions,
+            replay: false, host, scratch: None, agent: None, delegated_access: config.delegated_access, unverified: false, required_mode: None,
+        })
+    }
+
+    pub(super) fn read_only(&self) -> bool {
+        self.delegated_access == Some(AccessLevel::ReadOnly)
     }
 
     pub fn with_agent(mut self, config: &SessionConfig, agent: Box<dyn Agent>) -> Self {
-        self.scratch = config.private_dir.as_ref().filter(|_| self.delegated).map(|dir| Scratch(dir.join("tmp")));
+        self.scratch = config.private_dir.as_ref().filter(|_| self.delegated_access.is_some()).map(|dir| Scratch(dir.join("tmp")));
         self.agent = Some(agent);
         self
     }
 
-    pub(crate) fn adopt(&mut self, dom: &Dom) {
-        let root = dom.get(self.root());
-        self.todos = dom
-            .children_of_kind(self.root(), E::Todo)
-            .filter(|todo| root.is_some_and(|root| is_harness_root_todo(root, todo)))
-            .map(|todo| Todo {
-                node: todo.id,
-                text: todo.text.clone(),
-                state: todo.str_attr(attr::STATE).and_then(TodoState::parse).unwrap_or(TodoState::Pending),
-                priority: todo.str_attr(X_PRIORITY).map(str::to_owned),
-                legacy: todo.str_attr(attr::ORIGIN).is_none(),
-            })
-            .collect();
-        self.mode_id = root.and_then(|r| r.str_attr(X_MODE)).map(str::to_owned);
+    pub(super) fn resume(dom: &Dom, config: &SessionConfig) -> Result<Self> {
+        let root = dom.root().ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "the session DOM is empty"))?;
+        let mut mapper = Self::new(root.id, config)?;
+        if mapper.model.is_none() { mapper.model = root.str_attr(attr::MODEL).map(str::to_owned); }
+        mapper.mode_id = root.str_attr(X_MODE).map(str::to_owned);
+        Ok(mapper)
     }
 
     pub(crate) fn root(&self) -> NodeId {
@@ -230,14 +212,7 @@ impl AcpMapper {
             }
             let value = select_option(&options, category).and_then(|o| o["currentValue"].as_str());
             let previous = select_option(&self.config_options, category).and_then(|o| o["currentValue"].as_str());
-            if value == previous {
-                continue;
-            }
-            match value {
-                Some(value) => w.set(self.root(), key, value)?,
-                None => w.clear(self.root(), key)?,
-            }
-            if key == attr::MODEL {
+            if update_attr(w, self.root(), key, previous, value)? && key == attr::MODEL {
                 self.model = value.map(str::to_owned);
             }
         }
@@ -283,7 +258,7 @@ impl AcpMapper {
     }
 
     pub fn prompt(&mut self, w: &DomWriter, id: String, prompt: &Prompt) -> Result<()> {
-        let turn = self.ledger.begin(w, prompt)?;
+        let turn = self.ledger.begin(w, Some(prompt))?;
         w.set(turn, attr::STARTED, w.now())?;
         self.turn = Turn { prompt: Some(id), ..Turn::default() };
         Ok(())
@@ -333,7 +308,7 @@ impl AcpMapper {
         if update["sessionUpdate"] == "current_mode_update" {
             self.clamp_caller_mode(update["currentModeId"].as_str());
             self.mode_updates += 1;
-            if self.read_only {
+            if self.read_only() {
                 return self.mode_changed(w, update["currentModeId"].as_str().unwrap_or_default());
             }
         }
@@ -349,18 +324,12 @@ impl AcpMapper {
         w.answer(decision, vec![canonical.to_owned()], &answer.by, answer.reason.as_deref())?;
         w.set(decision, X_OPTION, option_id.as_str())?;
         self.ledger.answered(decision);
-        if let Some(turn) = self.ledger.turn().filter(|_| self.decisions.is_empty()) {
-            w.set(turn.node, attr::STATUS, TurnStatus::Running)?;
-        }
+        self.ledger.resume_if(w, |_| self.decisions.is_empty())?;
         Ok(respond(rpc_id, json!({ "outcome": { "optionId": option_id, "outcome": "selected" } })))
     }
 
-    fn turn_node(&self) -> Option<NodeId> {
-        self.ledger.turn().map(|t| t.node)
-    }
-
     fn end_turn(&mut self, w: &DomWriter, end: TurnEnd) -> Result<Vec<Json>> {
-        let Some(node) = self.turn_node() else { return Ok(Vec::new()) };
+        let Some(node) = self.ledger.active() else { return Ok(Vec::new()) };
         let turn = std::mem::take(&mut self.turn);
         let cancelled = turn.interrupted || matches!(end, TurnEnd::Stop(StopReason::Cancelled) | TurnEnd::Closed { shutdown: true });
         let (turn_status, message_status) = match &end {
@@ -369,9 +338,7 @@ impl AcpMapper {
             TurnEnd::Stop(_) => (TurnStatus::Error, MessageStatus::Done),
             TurnEnd::Failed(_) | TurnEnd::Closed { .. } => (TurnStatus::Error, MessageStatus::Error),
         };
-        if let Some((message, ..)) = turn.message {
-            w.set(message, attr::STATUS, message_status)?;
-        }
+        finish_message(w, turn.message, message_status)?;
         for call in turn.calls.values().filter(|c| matches!(c.status, CallStatus::Pending | CallStatus::Running)) {
             w.close(call.node, CallStatus::Cancelled)?;
         }
@@ -382,7 +349,7 @@ impl AcpMapper {
             TurnEnd::Failed(message) => w.ext(node, HARNESS, "error", message).map(drop)?,
             TurnEnd::Closed { shutdown: false } => w.ext(node, HARNESS, "error", "the agent exited").map(drop)?,
         }
-        self.ledger.end_turn(w, turn_status, |_| {})?;
+        self.ledger.end_turn(w, turn_status, [], |_| {})?;
         if let Some(agent) = self.agent.as_mut() {
             agent.turn_end(self.native.as_deref(), self.model.as_deref());
         }
@@ -396,23 +363,36 @@ impl AcpMapper {
             self.ledger.answered(node);
             frames.push(cancelled(rpc_id));
         }
-        if let Some(turn) = self.ledger.turn().filter(|_| !frames.is_empty()) {
-            w.set(turn.node, attr::STATUS, TurnStatus::Running)?;
-        }
+        self.ledger.resume_if(w, |_| !frames.is_empty())?;
         Ok(frames)
     }
 
     fn update(&mut self, w: &DomWriter, update: &Json) -> Result<()> {
         let kind = update["sessionUpdate"].as_str().unwrap_or("malformed");
+        if matches!(kind, "tool_call" | "tool_call_update") {
+            return match ToolCall::deserialize(update) {
+                Ok(call) if self.ledger.active().is_some() => self.tool_call(w, call).map(drop),
+                Ok(_) => self.ext_here(w, kind, update),
+                Err(e) => self.ext_here(w, kind, &format!("{e}: {update}")),
+            };
+        }
         let parsed = match SessionEvent::deserialize(update) {
             Ok(parsed) => parsed,
             Err(e) => return self.ext_here(w, kind, &format!("{e}: {update}")),
         };
         match parsed {
-            SessionEvent::AgentMessageChunk { content, message_id } => self.chunk(w, MessageKind::Text, &content, message_id, update),
-            SessionEvent::AgentThoughtChunk { content, message_id } => self.chunk(w, MessageKind::Thinking, &content, message_id, update),
-            SessionEvent::ToolCall(call) | SessionEvent::ToolCallUpdate(call) if self.turn_node().is_some() => self.tool_call(w, call).map(drop),
-            SessionEvent::Plan { entries } => self.plan(w, entries),
+            SessionEvent::AgentMessageChunk { message_id } => self.chunk(w, MessageKind::Text, message_id, update),
+            SessionEvent::AgentThoughtChunk { message_id } => self.chunk(w, MessageKind::Thinking, message_id, update),
+            SessionEvent::Plan { entries } => {
+                sync_todos(w, self.ledger.session, entries.into_iter().map(|entry| {
+                    let state = match entry.status {
+                        PlanStatus::Pending => TodoState::Pending,
+                        PlanStatus::InProgress => TodoState::InProgress,
+                        PlanStatus::Completed => TodoState::Done,
+                    };
+                    (entry.content, [(attr::STATE, Some(state.into())), (X_PRIORITY, entry.priority.map(Value::from))])
+                }))
+            }
             SessionEvent::CurrentModeUpdate { current_mode_id } => self.mode_changed(w, &current_mode_id),
             SessionEvent::ConfigOptionUpdate { config_options } => self.config_changed(w, config_options),
             SessionEvent::SessionInfoUpdate { title: Some(title) } => w.set(self.root(), attr::TITLE, title),
@@ -425,52 +405,43 @@ impl AcpMapper {
         }
     }
 
-    fn chunk(&mut self, w: &DomWriter, kind: MessageKind, content: &Json, message_id: Option<String>, update: &Json) -> Result<()> {
+    fn chunk(&mut self, w: &DomWriter, kind: MessageKind, message_id: Option<String>, update: &Json) -> Result<()> {
+        let content = &update["content"];
         let update_kind = update["sessionUpdate"].as_str().unwrap_or_default();
         let Some(text) = content["text"].as_str().filter(|_| content["type"] == "text") else { return self.ext_here(w, update_kind, update) };
-        let Some(turn) = self.turn_node() else { return w.ext(self.root(), HARNESS, update_kind, text).map(drop) };
+        let Some(turn) = self.ledger.active() else { return w.ext(self.root(), HARNESS, update_kind, text).map(drop) };
         let open = self.turn.message.as_ref().filter(|(_, k, id)| *k == kind && (message_id.is_none() || id.is_none() || *id == message_id));
         if let Some((node, ..)) = open {
             return w.append(*node, text);
         }
-        if let Some((previous, ..)) = self.turn.message.take() {
-            w.set(previous, attr::STATUS, MessageStatus::Done)?;
-        }
-        let mut attrs = vec![(attr::ROLE, Value::from(Role::Assistant)), (attr::STATUS, MessageStatus::Streaming.into())];
-        attrs.extend((kind == MessageKind::Thinking).then(|| (attr::KIND, kind.into())));
-        attrs.extend(self.model.as_deref().map(|m| (attr::MODEL, m.into())));
-        attrs.extend(message_id.as_deref().map(|id| (attr::ID, id.into())));
+        finish_message(w, self.turn.message.take(), MessageStatus::Done)?;
+        let attrs = assistant_attrs(kind == MessageKind::Thinking, self.model.as_deref(), message_id.as_deref());
         let node = w.insert(turn, E::Message, attrs, text)?;
         self.turn.message = Some((node, kind, message_id));
         Ok(())
     }
 
     fn tool_call(&mut self, w: &DomWriter, fields: ToolCall) -> Result<Option<NodeId>> {
-        let Some(turn) = self.turn_node() else { return Ok(None) };
-        let id = fields.tool_call_id;
+        let Some(turn) = self.ledger.active() else { return Ok(None) };
         let tool = fields.name.as_deref().or(fields.kind.as_deref());
-        let node = match self.turn.calls.get(&id) {
-            Some(call) => {
-                if let Some(title) = &fields.title {
-                    w.set(call.node, attr::TITLE, title.as_str())?;
+        let call = match self.turn.calls.entry(fields.tool_call_id) {
+            Entry::Occupied(entry) => {
+                let call = entry.into_mut();
+                for (key, value) in [(attr::TITLE, fields.title.as_deref()), (attr::TOOL, tool)] {
+                    w.set_if_some(call.node, key, value)?;
                 }
-                if let Some(tool) = tool {
-                    w.set(call.node, attr::TOOL, tool)?;
-                }
-                call.node
+                call
             }
-            None => {
-                if let Some((message, ..)) = self.turn.message.take() {
-                    w.set(message, attr::STATUS, MessageStatus::Done)?;
-                }
-                let title = fields.title.as_deref().unwrap_or(&id);
+            Entry::Vacant(entry) => {
+                let id = entry.key();
+                finish_message(w, self.turn.message.take(), MessageStatus::Done)?;
+                let title = fields.title.as_deref().unwrap_or(id);
                 let attrs = [(attr::TOOL, Value::from(tool.unwrap_or("other"))), (attr::CALL_ID, id.as_str().into()), (attr::TITLE, title.into()), (attr::STATUS, CallStatus::Pending.into()), (attr::STARTED, w.now().into())];
                 let node = w.insert(turn, E::Call, attrs, "")?;
-                self.turn.calls.insert(id.clone(), Call { node, input: None, status: CallStatus::Pending, content: Vec::new(), raw_output: None });
-                node
+                entry.insert(Call { node, input: None, status: CallStatus::Pending, content: Vec::new(), raw_output: None })
             }
         };
-        let Some(call) = self.turn.calls.get_mut(&id) else { return Ok(Some(node)) };
+        let node = call.node;
         if let Some(input) = fields.raw_input.filter(|v| !v.is_null()) {
             match call.input {
                 Some(existing) => w.set(existing, TEXT, input.to_string())?,
@@ -501,50 +472,12 @@ impl AcpMapper {
         Ok(Some(node))
     }
 
-    fn plan(&mut self, w: &DomWriter, entries: Vec<PlanEntry>) -> Result<()> {
-        let kept = entries.len();
-        for (index, entry) in entries.into_iter().enumerate() {
-            let state = match entry.status {
-                PlanStatus::Pending => TodoState::Pending,
-                PlanStatus::InProgress => TodoState::InProgress,
-                PlanStatus::Completed => TodoState::Done,
-            };
-            let Some(todo) = self.todos.get_mut(index) else {
-                let mut attrs = vec![(attr::STATE, Value::from(state)), (attr::ORIGIN, "harness".into())];
-                attrs.extend(entry.priority.as_deref().map(|p| (X_PRIORITY, p.into())));
-                let node = w.insert(self.root(), E::Todo, attrs, entry.content.as_str())?;
-                self.todos.push(Todo { node, text: entry.content, state, priority: entry.priority, legacy: false });
-                continue;
-            };
-            if todo.legacy {
-                w.set(todo.node, attr::ORIGIN, "harness")?;
-            }
-            if todo.text != entry.content {
-                w.set(todo.node, TEXT, entry.content.as_str())?;
-            }
-            if todo.state != state {
-                w.set(todo.node, attr::STATE, state)?;
-            }
-            if todo.priority != entry.priority {
-                match &entry.priority {
-                    Some(priority) => w.set(todo.node, X_PRIORITY, priority.as_str())?,
-                    None => w.clear(todo.node, X_PRIORITY)?,
-                }
-            }
-            *todo = Todo { node: todo.node, text: entry.content, state, priority: entry.priority, legacy: false };
-        }
-        for gone in self.todos.split_off(kept.min(self.todos.len())) {
-            w.remove(gone.node)?;
-        }
-        Ok(())
-    }
-
     pub fn permission(&mut self, w: &DomWriter, rpc_id: Json, params: &Json) -> Result<Vec<Json>> {
         let mut request = match PermissionRequest::deserialize(params) {
             Ok(request) => request,
             Err(e) => return Ok(vec![json!({ "jsonrpc": "2.0", "id": rpc_id, "error": { "code": omgui_rpc::jsonrpc::INVALID_PARAMS, "message": e.to_string() } })]),
         };
-        let read_only = self.read_only;
+        let read_only = self.read_only();
         if self.delegated_access.is_some_and(|grant| grant != AccessLevel::Full) {
             request.options.retain(|option| option.kind != OptionKind::AllowAlways);
         }
@@ -574,10 +507,10 @@ impl AcpMapper {
             Some(call) => Some(call.node),
             None => self.tool_call(w, request.tool_call)?,
         };
-        let parent = call.or(self.turn_node()).unwrap_or(self.root());
+        let parent = call.or(self.ledger.active()).unwrap_or(self.root());
         let options = &request.options;
         let list = |f: fn(&PermissionOption) -> String| Value::from(options.iter().map(f).collect::<Vec<_>>());
-        let request_id = rpc_id.as_str().map_or_else(|| rpc_id.to_string(), str::to_owned);
+        let request_id = omgui_rpc::rpc::id_key(&rpc_id);
         let offered = |a: &&str| options.iter().any(|o| canonical(o.kind) == *a);
         let canonical = [answer::ALLOW_ONCE, answer::ALLOW_SESSION, answer::DENY].into_iter().filter(offered).map(Value::from).collect();
         let mut attrs = vec![(attr::KIND, Value::from(DecisionKind::Approval)), (attr::STATUS, if auto.is_some() { DecisionStatus::Answered } else { DecisionStatus::Waiting }.into())];
@@ -594,10 +527,7 @@ impl AcpMapper {
             attrs.extend(option.map(|option| (X_OPTION, option.option_id.as_str().into())));
         }
         let node = w.insert(parent, E::Decision, attrs, input.unwrap_or_default())?;
-        for mut item in content {
-            item.sort_all_objects();
-            w.ext(node, HARNESS, "tool_call_content", item)?;
-        }
+        write_content(w, node, content)?;
         if let Some((_, _, _, option)) = auto {
             let frame = match option {
                 Some(option) => respond(rpc_id, json!({ "outcome": { "optionId": option.option_id, "outcome": "selected" } })),
@@ -605,7 +535,7 @@ impl AcpMapper {
             };
             return Ok(vec![frame]);
         }
-        if let Some(turn) = self.turn_node() {
+        if let Some(turn) = self.ledger.active() {
             w.set(turn, attr::STATUS, TurnStatus::Waiting)?;
         }
         self.ledger.wait(node);
@@ -614,7 +544,7 @@ impl AcpMapper {
     }
 
     fn ext_here(&self, w: &DomWriter, kind: &str, raw: &(impl std::fmt::Display + ?Sized)) -> Result<()> {
-        w.ext(self.turn_node().unwrap_or(self.root()), HARNESS, kind, raw).map(drop)
+        w.ext(self.ledger.active().unwrap_or(self.root()), HARNESS, kind, raw).map(drop)
     }
 }
 
@@ -628,25 +558,31 @@ pub(super) fn select_values(option: &Json) -> impl Iterator<Item = &Json> {
     })
 }
 
-fn finish_call(w: &DomWriter, node: NodeId, status: CallStatus, content: Vec<Json>, raw_output: Option<Json>) -> Result<()> {
-    let is_text = |item: &Json| item["type"] == "content" && item.pointer("/content/text").is_some_and(Json::is_string);
-    let (texts, other): (Vec<Json>, Vec<Json>) = content.into_iter().partition(is_text);
-    let mut text = texts.iter().filter_map(|item| item.pointer("/content/text").and_then(Json::as_str)).collect::<Vec<_>>().join("\n");
-    let mut attrs = vec![(attr::IS_ERROR, Value::Bool(status == CallStatus::Error))];
-    match raw_output.filter(|_| text.is_empty()) {
-        Some(Json::String(output)) => text = output,
-        Some(output) => {
-            attrs.push((attr::FORMAT, "json".into()));
-            text = output.to_string();
-        }
-        None => {}
-    }
-    w.insert(node, E::Result, attrs, text)?;
-    for mut item in other {
+fn finish_call(w: &DomWriter, node: NodeId, status: CallStatus, mut content: Vec<Json>, raw_output: Option<Json>) -> Result<()> {
+    let mut texts = Vec::new();
+    content.retain_mut(|item| {
+        if item["type"] != "content" { return true }
+        let Some(Json::String(text)) = item.pointer_mut("/content/text") else { return true };
+        texts.push(std::mem::take(text));
+        false
+    });
+    let text = texts.join("\n");
+    let (text, format) = match raw_output.filter(|_| text.is_empty()) {
+        Some(Json::String(output)) => (output, None),
+        Some(output) => (output.to_string(), Some((attr::FORMAT, "json".into()))),
+        None => (text, None),
+    };
+    insert_result(w, node, text, Some(status == CallStatus::Error), format)?;
+    write_content(w, node, content)?;
+    w.close(node, status)
+}
+
+fn write_content(w: &DomWriter, node: NodeId, content: Vec<Json>) -> Result<()> {
+    for mut item in content {
         item.sort_all_objects();
         w.ext(node, HARNESS, "tool_call_content", item)?;
     }
-    w.close(node, status)
+    Ok(())
 }
 
 fn canonical(kind: OptionKind) -> &'static str {

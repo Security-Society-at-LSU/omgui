@@ -65,7 +65,8 @@ pub struct Channel {
     pub writer: Box<dyn AsyncWrite + Send + Unpin>,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Availability {
     Ready,
     NotConfigured,
@@ -161,118 +162,129 @@ impl Drop for Sandbox {
     }
 }
 
-pub(crate) struct Provider {
-    pub(crate) kind: SandboxKind,
-    pub(crate) offered: fn(&Machine) -> bool,
-    pub(crate) describe: fn(&Machine) -> String,
-    pub(crate) probe: fn(Machine) -> Fut<(Availability, String)>,
-    pub(crate) start: fn(Machine, SandboxSpec) -> Fut<Result<Sandbox>>,
-}
-
-pub(crate) fn now<T: Send + 'static>(value: T) -> Fut<T> { Box::pin(std::future::ready(value)) }
-
+const STUB: &str = "omgui-sandbox-stub";
 const NO_STUB: &str = "omgui-sandbox-stub was not found next to the app or on PATH (set OMGUI_SANDBOX_STUB)";
+const NO_BUNDLED_STUB: &str = "Oh My GUI's bundled omgui-sandbox-stub is missing or not executable; reinstall the app";
 const NO_SH: &str = "Git for Windows (sh.exe) was not found; sandbox file sync and file tools need it";
 const REMOTE_STUB_UNSUPPORTED: &str = "the sandbox stub on Windows runs only on the local provider";
 
-static PROVIDERS: &[Provider] = &[
-    Provider {
-        kind: SandboxKind::Local,
-        offered: |m| m.stub.is_some() && platform::shell_available(),
-        describe: |_| "this machine; no OS-level containment; changes use an isolated Git checkout unless isolation is false".into(),
-        probe: |m| now(match m.stub {
+fn packaged_stub() -> Option<PathBuf> {
+    omgui_exec::program::packaged_companion(&format!("{STUB}{}", std::env::consts::EXE_SUFFIX))
+}
+
+fn missing_stub() -> String {
+    if packaged_stub().is_some() { NO_BUNDLED_STUB } else { NO_STUB }.into()
+}
+
+pub(crate) fn offered(m: &Machine) -> impl Iterator<Item = (SandboxKind, String)> {
+    use SandboxKind::*;
+    SandboxKind::ALL.iter().copied().filter_map(move |kind| {
+        let description = match kind {
+            Local if m.stub.is_some() && platform::shell_available() =>
+                "this machine; no OS-level containment; changes use an isolated Git checkout unless isolation is false".into(),
+            Docker if platform::DOCKER_SUPPORTED && which("docker").is_some() && m.stub.is_some() => {
+                let network = if m.config.docker_network { "on" } else { "off" };
+                format!("a Docker container (default image {}; network {network})", m.config.docker_image)
+            }
+            #[cfg(feature = "vm")]
+            Firecracker if crate::vm::firecracker_status(m).0 == Ready =>
+                "a Firecracker microVM without network; the workspace is copied in and out".into(),
+            #[cfg(feature = "vm")]
+            Vm if crate::vm::qemu_status(m).0 == Ready =>
+                "a QEMU virtual machine; the workspace is copied in and out".into(),
+            Ssh if platform::SSH_SUPPORTED && which("ssh").is_some() && m.stub.is_some() => match ssh_hosts(&m.config).as_slice() {
+                [] => "an SSH host; set options.host".into(),
+                [only] => format!("the SSH host {only} (options.host may name another)"),
+                hosts => format!("an SSH host; set options.host to one of {}", hosts.join(", ")),
+            },
+            Peer => match peers(m)?.as_slice() {
+                [] => "a peer node that granted sandbox access (none right now); set options.peer".into(),
+                peers => {
+                    let peers: Vec<String> = peers.iter().map(|(key, name)| name.as_ref().map_or_else(|| key.clone(), |name| format!("{key} ({name})"))).collect();
+                    format!("a peer node; set options.peer to one of {}", peers.join(", "))
+                }
+            },
+            _ => return None,
+        };
+        Some((kind, description))
+    })
+}
+
+async fn status(m: &Machine, kind: SandboxKind) -> Option<ProviderStatus> {
+    use SandboxKind::*;
+    let (availability, detail) = match kind {
+        Local => match &m.stub {
             Some(_) if !platform::shell_available() => (Unavailable, NO_SH.into()),
-            Some(stub) if omgui_exec::program::is_executable(&stub) => (Ready, format!("Runs on this machine without OS isolation; checkout preference: {}", crate::isolation::backend_name())),
-            _ => (Unavailable, NO_STUB.into()),
-        }),
-        start: |m, spec| Box::pin(local_start(m, spec)),
-    },
-    Provider {
-        kind: SandboxKind::Docker,
-        offered: |m| platform::DOCKER_SUPPORTED && which("docker").is_some() && m.stub.is_some(),
-        describe: |m| {
-            let network = if m.config.docker_network { "on" } else { "off" };
-            format!("a Docker container (default image {}; network {network})", m.config.docker_image)
+            Some(stub) if omgui_exec::program::is_executable(stub) => (Ready, format!("Runs on this machine without OS isolation; checkout preference: {}", crate::isolation::backend_name())),
+            _ => (Unavailable, missing_stub()),
         },
-        probe: |m| Box::pin(docker_probe(m)),
-        start: |m, spec| Box::pin(docker_start(m, spec)),
-    },
-    #[cfg(feature = "vm")]
-    crate::vm::FIRECRACKER,
-    #[cfg(feature = "vm")]
-    crate::vm::QEMU,
-    Provider {
-        kind: SandboxKind::Ssh,
-        offered: |m| platform::SSH_SUPPORTED && which("ssh").is_some() && m.stub.is_some(),
-        describe: |m| match ssh_hosts(&m.config).as_slice() {
-            [] => "an SSH host; set options.host".into(),
-            [only] => format!("the SSH host {only} (options.host may name another)"),
-            hosts => format!("an SSH host; set options.host to one of {}", hosts.join(", ")),
-        },
-        probe: |m| now(match (platform::SSH_SUPPORTED, which("ssh"), &m.stub, &ssh_hosts(&m.config)[..]) {
+        Docker => docker_probe(m).await,
+        #[cfg(feature = "vm")]
+        Firecracker => crate::vm::firecracker_status(m),
+        #[cfg(feature = "vm")]
+        Vm => crate::vm::qemu_status(m),
+        #[cfg(not(feature = "vm"))]
+        Firecracker | Vm => return None,
+        Ssh => match (platform::SSH_SUPPORTED, which("ssh"), &m.stub, &ssh_hosts(&m.config)[..]) {
             (false, ..) => (Unavailable, REMOTE_STUB_UNSUPPORTED.into()),
             (_, None, ..) => (Unavailable, "No ssh client is installed".into()),
-            (_, _, None, _) => (Unavailable, NO_STUB.into()),
+            (_, _, None, _) => (Unavailable, missing_stub()),
             (.., []) => (NotConfigured, "Add a host to ~/.ssh/config or the sandbox settings".into()),
             (.., hosts) => (Ready, format!("{}; hosts must run {} on {}", hosts.join(", "), std::env::consts::OS, std::env::consts::ARCH)),
-        }),
-        start: |m, spec| Box::pin(ssh_start(m, spec)),
-    },
-    Provider {
-        kind: SandboxKind::Peer,
-        offered: |m| peers(m).is_some(),
-        describe: |m| match peers(m).unwrap_or_default().as_slice() {
-            [] => "a peer node that granted sandbox access (none right now); set options.peer".into(),
-            peers => {
-                let peers: Vec<String> = peers.iter().map(|(key, name)| name.as_ref().map_or_else(|| key.clone(), |name| format!("{key} ({name})"))).collect();
-                format!("a peer node; set options.peer to one of {}", peers.join(", "))
-            }
         },
-        probe: |m| now(match peers(&m) {
+        Peer => match peers(m) {
             None => (Unavailable, "Peer networking is not running".into()),
             Some(peers) if peers.is_empty() => (NotConfigured, "No peer has granted this device sandbox access".into()),
             Some(peers) => (Ready, peers.into_iter().map(|(key, name)| name.unwrap_or(key)).collect::<Vec<_>>().join(", ")),
-        }),
-        start: |m, spec| Box::pin(peer_start(m, spec)),
-    },
-];
-
-pub(crate) fn offered(machine: &Machine) -> Vec<(SandboxKind, String)> {
-    PROVIDERS.iter().filter(|row| (row.offered)(machine)).map(|row| (row.kind, (row.describe)(machine))).collect()
+        },
+    };
+    Some(ProviderStatus { kind, availability, detail })
 }
 
 pub(crate) async fn probe(machine: Machine) -> Vec<ProviderStatus> {
     let mut statuses = Vec::new();
-    for row in PROVIDERS {
-        let (availability, detail) = (row.probe)(machine.clone()).await;
-        statuses.push(ProviderStatus { kind: row.kind, availability, detail });
+    for &kind in SandboxKind::ALL {
+        if let Some(row) = status(&machine, kind).await { statuses.push(row); }
     }
     statuses
 }
 
 pub(crate) async fn ensure_ready(machine: &Machine, kind: SandboxKind) -> Result<()> {
-    let Some(row) = PROVIDERS.iter().find(|row| row.kind == kind) else {
-        return fail(Errc::Unsupported, format!("no provider for sandbox kind `{kind}`"));
-    };
-    let (availability, detail) = (row.probe)(machine.clone()).await;
-    if availability == Ready { Ok(()) } else { fail(Errc::Unsupported, format!("{kind}: {detail}")) }
+    match status(machine, kind).await {
+        Some(row) if row.availability == Ready => Ok(()),
+        Some(row) => fail(Errc::Unsupported, format!("{kind}: {}", row.detail)),
+        None => fail(Errc::Unsupported, format!("no provider for sandbox kind `{kind}`")),
+    }
 }
 
 pub async fn start(machine: &Machine, kind: SandboxKind, spec: SandboxSpec) -> Result<Sandbox> {
-    let Some(row) = PROVIDERS.iter().find(|row| row.kind == kind) else { return fail(Errc::NotFound, format!("no provider for sandbox kind `{kind}`")) };
-    (row.start)(machine.clone(), spec).await
+    use SandboxKind::*;
+    match kind {
+        Local => Sandbox::process("local", stub_command(stub(machine)?, &spec.workspace, spec.env), WorkspaceMode::Shared, None),
+        Docker => docker_start(machine, spec).await,
+        #[cfg(feature = "vm")]
+        Firecracker => crate::vm::firecracker(machine.clone(), spec).await,
+        #[cfg(feature = "vm")]
+        Vm => crate::vm::qemu(machine, spec),
+        #[cfg(not(feature = "vm"))]
+        Firecracker | Vm => fail(Errc::NotFound, format!("no provider for sandbox kind `{kind}`")),
+        Ssh => ssh_start(machine, spec).await,
+        Peer => peer_start(machine, spec).await,
+    }
 }
 
 pub(crate) fn program(name: &str) -> Result<PathBuf> {
     which(name).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("{name} is not installed")))
 }
 
-fn stub(machine: &Machine) -> Result<PathBuf> {
-    machine.stub.clone().ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, NO_STUB))
+fn stub(machine: &Machine) -> Result<&Path> {
+    machine.stub.as_deref().ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, missing_stub()))
 }
 
 pub(crate) fn find_stub() -> Option<PathBuf> {
-    const STUB: &str = "omgui-sandbox-stub";
+    if let Some(path) = packaged_stub() {
+        return path.is_file().then_some(path);
+    }
     let explicit = std::env::var_os("OMGUI_SANDBOX_STUB").map(PathBuf::from);
     let exe = std::env::current_exe().ok();
     let near = exe.iter().flat_map(|exe| exe.ancestors().skip(1).take(5).map(|dir| dir.join(STUB)));
@@ -283,10 +295,6 @@ fn stub_command(stub: &Path, root: &Path, env: Vec<(String, String)>) -> Command
     let mut cmd = Command::new(stub);
     cmd.no_window().arg(root).current_dir(root).env_clear().envs(platform::system_env()).envs(env);
     cmd
-}
-
-async fn local_start(m: Machine, spec: SandboxSpec) -> Result<Sandbox> {
-    Sandbox::process("local", stub_command(&stub(&m)?, &spec.workspace, spec.env), WorkspaceMode::Shared, None)
 }
 
 const MOUNTED_STUB: &str = "/opt/omgui/omgui-sandbox-stub";
@@ -302,8 +310,9 @@ fn docker(program: &Path) -> std::process::Command {
     cmd
 }
 
-async fn bounded_command(command: Command, label: &str) -> Result<String> {
-    let command = track_tokio(command, Owner::Job(label.to_owned()))?;
+async fn docker_output(mut command: std::process::Command, args: &[&str], label: &str) -> Result<String> {
+    command.args(args);
+    let command = track_tokio(command.into(), Owner::Job(label.to_owned()))?;
     command_deadline(command, label).await
 }
 
@@ -312,19 +321,13 @@ async fn command_deadline(command: impl Into<omgui_workload::Tracked>, label: &s
         .map_err(|_| omgui_util_api::error::err(Errc::Io, format!("{label} did not respond within 5 s")))?
 }
 
-async fn docker_cli(program: &Path, args: &[&str]) -> Result<String> {
-    let mut command = Command::from(docker(program));
-    command.args(args);
-    bounded_command(command, "Docker").await
-}
-
 async fn docker_endpoint(program: &Path) -> Result<String> {
     let endpoint = if std::env::var_os("DOCKER_CONTEXT").is_none_or(|value| value.is_empty())
         && let Some(host) = std::env::var_os("DOCKER_HOST").filter(|value| !value.is_empty())
     {
         host.into_string().map_err(|_| omgui_util_api::error::err(Errc::InvalidArgument, "DOCKER_HOST must be UTF-8"))?
     } else {
-        docker_cli(program, &["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).await?.trim().to_owned()
+        docker_output(docker(program), &["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], "Docker").await?.trim().to_owned()
     };
     if endpoint.strip_prefix("unix://").is_some_and(|path| Path::new(path).is_absolute()) { Ok(endpoint) }
     else { fail(Errc::Unsupported, "use a local Docker Unix socket; sandbox bind mounts cannot use a remote context") }
@@ -340,24 +343,22 @@ fn valid_image(image: &str) -> bool {
     !image.is_empty() && !image.starts_with('-') && !image.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-async fn docker_probe(m: Machine) -> (Availability, String) {
+async fn docker_probe(m: &Machine) -> (Availability, String) {
     if !platform::DOCKER_SUPPORTED { return (Unavailable, "Docker sandboxes currently need a Linux host and a native Linux stub".into()); }
     let Some(program) = which("docker") else { return (Unavailable, "Docker is not installed".into()) };
-    if m.stub.as_ref().is_none_or(|stub| !omgui_exec::program::is_executable(stub)) { return (Unavailable, NO_STUB.into()); }
+    if m.stub.as_ref().is_none_or(|stub| !omgui_exec::program::is_executable(stub)) { return (Unavailable, missing_stub()); }
     if !valid_image(&m.config.docker_image) { return (NotConfigured, "Set a valid Docker image name".into()); }
     let check = async {
         let endpoint = docker_endpoint(&program).await?;
-        let mut info = Command::from(docker_cmd(&program, &endpoint));
-        info.args(["info", "--format", "{{.OSType}} {{.Architecture}}"]);
-        let platform = bounded_command(info, "Docker daemon").await?;
+        let command = || docker_cmd(&program, &endpoint);
+        let platform = docker_output(command(), &["info", "--format", "{{.OSType}} {{.Architecture}}"], "Docker daemon").await?;
         let expected = match (std::env::consts::ARCH, platform.trim()) {
             ("aarch64", "linux aarch64" | "linux arm64") => "linux/arm64",
             ("x86_64", "linux x86_64" | "linux amd64") => "linux/amd64",
             _ => return Ok((Unavailable, format!("Docker reports {}; the Linux sandbox stub needs a matching native daemon", platform.trim()))),
         };
-        let mut image = Command::from(docker_cmd(&program, &endpoint));
-        image.args(["image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", "--", &m.config.docker_image]);
-        Ok(match bounded_command(image, "Docker image inspect").await {
+        let image = ["image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", "--", &m.config.docker_image];
+        Ok(match docker_output(command(), &image, "Docker image inspect").await {
             Ok(platform) if platform.trim() == expected => (Ready, format!("Local Linux daemon and image {} available; the stub starts when a run is requested", m.config.docker_image)),
             Ok(platform) => (NotConfigured, format!("Image {} is {}; use an image for {expected}", m.config.docker_image, platform.trim())),
             Err(error) => (NotConfigured, format!("Cannot inspect image {} locally: {error}. Make the image available before starting a sandbox.", m.config.docker_image)),
@@ -391,9 +392,9 @@ async fn docker_remove(program: &Path, endpoint: &str, id: &str) -> Result<()> {
     }).await.unwrap_or_else(|_| fail(Errc::Io, format!("could not confirm Docker container {id} was removed within 5 s")))
 }
 
-async fn docker_start(m: Machine, spec: SandboxSpec) -> Result<Sandbox> {
+async fn docker_start(m: &Machine, spec: SandboxSpec) -> Result<Sandbox> {
     if !platform::DOCKER_SUPPORTED { return fail(Errc::Unsupported, "Docker sandboxes need a Linux host"); }
-    let (program, stub) = (program("docker")?, stub(&m)?);
+    let (program, stub) = (program("docker")?, stub(m)?);
     let endpoint = docker_endpoint(&program).await?;
     let mut cmd = docker_cmd(&program, &endpoint);
     let network = if spec.options.network.unwrap_or(m.config.docker_network) { "bridge" } else { "none" };
@@ -419,7 +420,7 @@ async fn docker_start(m: Machine, spec: SandboxSpec) -> Result<Sandbox> {
     if !valid_image(image) { return fail(Errc::InvalidArgument, "invalid Docker image name"); }
     cmd.args(["--entrypoint", MOUNTED_STUB, "--", image, "/workspace"]);
     tokio::spawn(async move {
-        let created = bounded_command(cmd.into(), "Docker container creation").await?;
+        let created = docker_output(cmd, &[], "Docker container creation").await?;
         let id = created.trim();
         if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             command_deadline(Command::from(docker_rm_request(&program, &endpoint, &spec.name)), "Docker container cleanup").await?;
@@ -445,17 +446,16 @@ fn ssh_hosts(config: &SandboxSettings) -> Vec<String> {
     }
 }
 
-async fn ssh_start(m: Machine, spec: SandboxSpec) -> Result<Sandbox> {
-    let (ssh, local_stub) = (program("ssh")?, stub(&m)?);
+async fn ssh_start(m: &Machine, spec: SandboxSpec) -> Result<Sandbox> {
+    let (ssh, local_stub) = (program("ssh")?, stub(m)?);
     let hosts = ssh_hosts(&m.config);
     let host = match (spec.options.host.as_deref(), hosts.as_slice()) {
         (Some(host), _) => host,
         (None, [only]) => only.as_str(),
         (None, _) => "",
     };
-    if host.is_empty() || host.starts_with('-') {
-        return fail(Errc::InvalidArgument, "ssh: a valid host is required");
-    }
+    Errc::InvalidArgument.reject_if(host.is_empty() || host.starts_with('-'),
+        "ssh: a valid host is required")?;
     let dir = format!("/tmp/omgui-sandbox/{}", spec.name);
     let (q_dir, q_root, q_stub) = (shell_quote(&dir), shell_quote(&format!("{dir}/workspace")), shell_quote(&format!("{dir}/omgui-sandbox-stub")));
     let remote = |script: String| {
@@ -464,7 +464,7 @@ async fn ssh_start(m: Machine, spec: SandboxSpec) -> Result<Sandbox> {
         cmd
     };
     let cleanup = format!("rm -rf -- {q_dir}");
-    let binary = tokio::fs::read(&local_stub).await?;
+    let binary = tokio::fs::read(local_stub).await?;
     let upload = Command::from(remote(format!("umask 077 && mkdir -p -- {q_root} && cat > {q_stub} && chmod 700 -- {q_stub}")));
     let mut upload = track_tokio(upload, Owner::Job("SSH sandbox upload".into()))?;
     upload.command_mut().stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
@@ -484,10 +484,10 @@ fn peers(m: &Machine) -> Option<Peers> {
     m.peers.as_ref().and_then(|link| (link.peers)())
 }
 
-async fn peer_start(m: Machine, spec: SandboxSpec) -> Result<Sandbox> {
+async fn peer_start(m: &Machine, spec: SandboxSpec) -> Result<Sandbox> {
     let Some(peer) = spec.options.peer else { return fail(Errc::InvalidArgument, "peer: peer is required") };
     match &m.peers {
-        Some(link) if peers(&m).unwrap_or_default().iter().any(|(key, _)| *key == peer) => {
+        Some(link) if peers(m).unwrap_or_default().iter().any(|(key, _)| *key == peer) => {
             let channel = (link.open)(peer).await?;
             Ok(Sandbox { channel: Some(channel), mode: WorkspaceMode::Copied, child: None, teardown: None, scratch: None, provider: "peer" })
         }

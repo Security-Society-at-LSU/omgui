@@ -1,27 +1,33 @@
 #[macro_export]
 macro_rules! str_enum {
-    ($(#[$meta:meta])* $vis:vis $name:ident { $($(#[$vmeta:meta])* $variant:ident => $text:literal),+ $(,)? }) => {
-        $(#[$meta])*
-        #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
-        $vis enum $name { $($(#[$vmeta])* $variant),+ }
-
+    (@names $name:ident { $($variant:ident => $text:literal),+ }) => {
         impl $name {
             pub const ALL: &'static [$name] = &[$($name::$variant),+];
-            pub const COUNT: usize = Self::ALL.len();
-            pub const VALUES: &'static [&'static str] = &[$($text),+];
-
             pub const fn as_str(self) -> &'static str { match self { $($name::$variant => $text),+ } }
             pub fn parse(text: &str) -> Option<Self> { match text { $($text => Some($name::$variant),)+ _ => None } }
-        }
-
-        impl ::std::str::FromStr for $name {
-            type Err = String;
-            fn from_str(text: &str) -> Result<Self, String> { Self::parse(text).ok_or_else(|| format!("unknown {} `{text}`", stringify!($name))) }
         }
 
         impl ::std::fmt::Display for $name {
             fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result { f.write_str(self.as_str()) }
         }
+    };
+    (@traits $name:ident { $($variant:ident => $text:literal),+ }) => {
+        $crate::str_enum!(@names $name { $($variant => $text),+ });
+        impl $name {
+            pub const COUNT: usize = Self::ALL.len();
+            pub const VALUES: &'static [&'static str] = &[$($text),+];
+        }
+        impl ::std::str::FromStr for $name {
+            type Err = String;
+            fn from_str(text: &str) -> Result<Self, String> { Self::parse(text).ok_or_else(|| format!("unknown {} `{text}`", stringify!($name))) }
+        }
+    };
+    ($(#[$meta:meta])* $vis:vis $name:ident { $($(#[$vmeta:meta])* $variant:ident => $text:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
+        $vis enum $name { $($(#[$vmeta])* $variant),+ }
+
+        $crate::str_enum!(@traits $name { $($variant => $text),+ });
 
         impl ::serde::Serialize for $name {
             fn serialize<S: ::serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { s.serialize_str(self.as_str()) }

@@ -23,9 +23,8 @@ pub(super) fn launch(executable: &Path, session: &Path, overrides: &BTreeMap<Str
     if let Some(folders) = init.get("workspaceFolders").filter(|v| !v.is_null()) {
         let folders = folders.as_array().ok_or_else(|| omgui_util_api::error::err(Errc::Protocol, "Invalid workspaceFolders"))?;
         for folder in folders {
-            if file_path(&folder["uri"])? != root {
-                return fail(Errc::PermissionDenied, "Shared LSP requires one workspace root");
-            }
+            Errc::PermissionDenied.reject_if(file_path(&folder["uri"])? != root,
+                "Shared LSP requires one workspace root")?;
         }
     }
     let uri = Url::from_file_path(&root).map_err(|_| omgui_util_api::error::err(Errc::InvalidArgument, "Invalid workspace root"))?;
@@ -64,7 +63,7 @@ pub(super) fn launch(executable: &Path, session: &Path, overrides: &BTreeMap<Str
             revision.sort_unstable();
         }
     }
-    Ok(Launch { root, executable: executable.into(), revision, env, args: Vec::new(), init })
+    Ok(Launch { root, executable: executable.into(), revision, env, init })
 }
 
 #[cfg(test)]
@@ -76,8 +75,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let session = canonicalize(dir.path()).unwrap();
         let other = tempfile::tempdir().unwrap();
-        let server = session.join("server");
-        std::fs::write(&server, "v1").unwrap();
+        let server = omgui_fs::testing::fixture_file(session.join("server"), "v1");
         let uri = Url::from_file_path(&session).unwrap();
         let mut init = json!({"processId":1, "rootUri":uri.as_str(), "capabilities":{}, "initializationOptions":{}});
         let key = |params: &Value| launch(&server, &session, &BTreeMap::new(), params.clone()).unwrap();

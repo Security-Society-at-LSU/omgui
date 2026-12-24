@@ -16,7 +16,6 @@ pub use session::{MemoryMode, OmpAdapter, OmpAdapterConfig};
 
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Context, Errc, Result, fail};
-use omgui_workload::process::NoWindow;
 use omgui_workload::{Owner, track_tokio};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -97,7 +96,7 @@ impl OneShot {
     }
 
     pub fn summarize(&self) -> omgui_base_api::Summarize {
-        let this = self.clone();
+        let this = Arc::new(self.clone());
         Arc::new(move |instructions: String, input: String| -> Pin<Box<dyn Future<Output = Result<String>> + Send>> {
             let this = this.clone();
             Box::pin(async move {
@@ -111,14 +110,12 @@ impl OneShot {
         let mut overlay = tempfile::Builder::new().prefix("omgui-oneshot-").suffix(".yml").tempfile().context("creating the memory overlay")?;
         std::io::Write::write_all(&mut overlay, MEMORY_OFF.as_bytes()).context("writing the memory overlay")?;
         let executable = self.program.path();
-        let mut cmd = tokio::process::Command::new(omgui_exec::program::resolve(&executable));
-        cmd.no_window();
+        let mut cmd = omgui_exec::exec::command(&executable, &[], &[], Some(&self.cwd));
         cmd.args(["-p", "--mode", "text", "--no-session", "--no-tools", "--no-title", "--no-context-files", "--no-rules", "--no-skills", "--no-extensions", "--no-lsp"]);
         cmd.arg("--model").arg(model).arg("--config").arg(overlay.path()).arg("--cwd").arg(&self.cwd);
         if let Some(level) = &self.thinking {
             cmd.arg("--thinking").arg(level);
         }
-        cmd.current_dir(&self.cwd);
         let shown = executable.display();
         let mut cmd = track_tokio(cmd, Owner::Job("OMP one-shot".into())).with_context(|| format!("can't run {shown}"))?;
         let mut child = omgui_rpc::proc::spawn(&mut cmd).with_context(|| format!("can't run {shown}"))?;

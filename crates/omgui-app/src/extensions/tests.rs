@@ -1,24 +1,8 @@
 use super::*;
-use omgui_bus::{Authorize, JournalOptions, Store};
-use omgui_bus_api::NodeKey;
 use omgui_core_api::{Dom, Draft};
 use omgui_ext_api::{ExtensionHandle, InProcess};
-use omgui_session::library::Library;
 use omgui_settings::app::ConfigStore;
 use serde_json::json;
-
-struct LocalOnly;
-impl Authorize for LocalOnly {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> omgui_util_api::error::Result<()> {
-        omgui_util_api::error::fail(omgui_util_api::error::Errc::PermissionDenied, "local only")
-    }
-}
-
-fn application(path: &Path) -> Application {
-    let store = Store::new(path.join("sessions"), JournalOptions::default()).unwrap();
-    let library = Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly));
-    Application::new(Arc::new(library), path.to_owned(), "fixture".into())
-}
 
 fn manifest(id: &str) -> Manifest {
     serde_json::from_value(json!({
@@ -33,25 +17,34 @@ fn manifest(id: &str) -> Manifest {
     })).unwrap()
 }
 
-struct Fixture(Arc<Mutex<Vec<String>>>);
+struct Fixture {
+    events: Arc<Mutex<Vec<String>>>,
+    subscribe: bool,
+}
+
 impl ExtensionHandle for Fixture {
     fn dispatch(&mut self, call: ExtensionCall, host: &mut dyn Host) -> RpcResult {
         match call {
             ExtensionCall::Initialize { protocol, .. } => return Ok(json!({"protocol":protocol})),
-            ExtensionCall::Activate {} => { host.call(HostCall::Subscribe { session: Some("mine".into()) })?; }
+            ExtensionCall::Activate {} if self.subscribe => { host.call(HostCall::Subscribe { session: Some("mine".into()) })?; }
+            ExtensionCall::Activate {} => self.events.locked().push("enabled".into()),
+            ExtensionCall::Deactivate {} => self.events.locked().push("disabled".into()),
+            _ if !self.subscribe => return Err("unexpected request".into()),
             ExtensionCall::Command { name, args, .. } => return Ok(json!({"handled":true,"prompt":format!("{name}:{args}")})),
-            ExtensionCall::Session(event) => self.0.locked().push(event.session),
-            ExtensionCall::Settings { settings } => self.0.locked().push(settings.to_string()),
-            ExtensionCall::Deactivate {} => self.0.locked().push("disabled".into()),
+            ExtensionCall::Session(event) => self.events.locked().push(event.session),
+            ExtensionCall::Settings { settings } => self.events.locked().push(settings.to_string()),
             _ => panic!("unexpected extension method"),
         }
         Ok(Value::Null)
     }
 }
 
+pub(super) fn transport(events: Arc<Mutex<Vec<String>>>, subscribe: bool) -> Box<dyn Transport> {
+    Box::new(InProcess::new(Box::new(Fixture { events, subscribe })).unwrap())
+}
+
 fn install(app: &Application, manifest: Manifest, events: Arc<Mutex<Vec<String>>>) -> Result<(), String> {
-    let transport = InProcess::new(Box::new(Fixture(events))).unwrap();
-    app.install_extension(manifest, Trust::Bundled, "rev", None, Box::new(transport))
+    app.install_extension(manifest, Trust::Bundled, "rev", None, transport(events, true))
 }
 
 #[test]
@@ -73,8 +66,7 @@ fn grants_are_declared_bound_to_revision_and_not_self_attested() {
 
 #[test]
 fn aliases_collide_at_registration_and_commands_only_match_at_the_start() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = application(dir.path());
+    let (_dir, app) = Application::test_local("fixture");
     install(&app, manifest("first"), Arc::default()).unwrap();
     let mut other = manifest("second");
     other.contributes.tools.clear();
@@ -82,7 +74,7 @@ fn aliases_collide_at_registration_and_commands_only_match_at_the_start() {
     assert!(install(&app, other, Arc::default()).unwrap_err().contains("paint"));
     for (text, expected) in [("  /paint red", "draw:red"), ("DRAW x", "draw:x"), ("please draw", "please draw"), ("draw_more", "draw_more")] {
         let mut prompt = Prompt { text: text.into(), by: "user".into(), ..Default::default() };
-        app.try_orchestration(|runtime| prepare_send(runtime, &SessionId::from("mine"), &mut prompt)).unwrap();
+        app.with_orchestration(|runtime| prepare_send(runtime, "mine", &mut prompt));
         assert_eq!(prompt.text, expected);
     }
     let tool = app.interop_tools().into_iter().find(|tool| tool.name == "draw_shape").unwrap();
@@ -96,37 +88,29 @@ fn aliases_collide_at_registration_and_commands_only_match_at_the_start() {
 fn wrapped_acp_mcp_calls_are_never_auto_approved() {
     use omgui_core::DomEdit;
     use omgui_core_api::{ElementKind, Value, DecisionKind, DecisionStatus, attr};
-    let dir = tempfile::tempdir().unwrap();
-    let app = application(dir.path());
+    let (_dir, app) = Application::test_local("fixture");
     install(&app, manifest("sample"), Arc::default()).unwrap();
-    let entry = app.try_orchestration(|runtime| runtime.state.interop.extensions.lookup("sample")).unwrap().unwrap();
+    let entry = app.with_orchestration(|runtime| runtime.state.interop.extensions.lookup("sample")).unwrap();
     let mut dom = Dom::new();
-    let root = dom.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-        (attr::ID, Value::from("mine")), (attr::TITLE, "Title".into()), (attr::NODE, "node".into()),
-        (attr::HARNESS, "omp".into()), (attr::CREATED, 1_i64.into()),
-    ], ""), 1).unwrap();
+    let session = crate::tests::session_root("mine", "omp", "node", 1, [(attr::TITLE, "Title".into())]);
+    let root = dom.commit(session, 1).unwrap();
     let turn = dom.commit(Draft::insert(root.node, ElementKind::Turn, [(attr::STATUS, "running")], ""), 1).unwrap();
-    let approval = |dom: &mut Dom, call: omgui_core_api::NodeId, tool: &str| {
-        let wrapper = json!({"ServerName": "loa", "ToolName": tool, "Arguments": {"task": "t", "harness": "claude", "access": "read-only"}});
-        dom.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], wrapper.to_string()), 1).unwrap();
-        dom.commit(Draft::insert(call, ElementKind::Decision, [
+    for (tool, allowed) in [("call_mcp_tool", false), ("delegate", true)] {
+        let call = dom.commit(Draft::insert(turn.node, ElementKind::Call, [(attr::TOOL, tool), (attr::STATUS, "running")], ""), 1).unwrap().node;
+        if tool == "call_mcp_tool" {
+            let wrapper = json!({"ServerName": "loa", "ToolName": "delegate", "Arguments": {"task": "t", "harness": "claude", "access": "read-only"}});
+            dom.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], wrapper.to_string()), 1).unwrap();
+        }
+        let decision = dom.commit(Draft::insert(call, ElementKind::Decision, [
             (attr::KIND, Value::from(DecisionKind::Approval)), (attr::STATUS, Value::from(DecisionStatus::Waiting)),
-        ], ""), 1).unwrap().node
-    };
-    let wrapped = dom.commit(Draft::insert(turn.node, ElementKind::Call, [(attr::TOOL, "call_mcp_tool"), (attr::STATUS, "running")], ""), 1).unwrap().node;
-    let decision = approval(&mut dom, wrapped, "delegate");
-    assert!(!context::app_approval(&dom, dom.get(decision).unwrap(), &entry), "wrapped ACP MCP calls must stay user-only");
-    let direct = dom.commit(Draft::insert(turn.node, ElementKind::Call, [(attr::TOOL, "delegate"), (attr::STATUS, "running")], ""), 1).unwrap().node;
-    let decision = dom.commit(Draft::insert(direct, ElementKind::Decision, [
-        (attr::KIND, Value::from(DecisionKind::Approval)), (attr::STATUS, Value::from(DecisionStatus::Waiting)),
-    ], ""), 1).unwrap().node;
-    assert!(context::app_approval(&dom, dom.get(decision).unwrap(), &entry), "direct delegate approvals remain auto-approvable");
+        ], ""), 1).unwrap().node;
+        assert_eq!(context::app_approval(&dom, dom.get(decision).unwrap(), &entry), allowed, "{tool}");
+    }
 }
 
 #[test]
 fn an_exec_grant_and_a_claimed_review_are_not_a_gesture() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = application(dir.path());
+    let (_dir, app) = Application::test_local("fixture");
     let mut item = manifest("sample");
     item.permissions.push(Capability::ExecGated);
     install(&app, item, Arc::default()).unwrap();
@@ -135,25 +119,36 @@ fn an_exec_grant_and_a_claimed_review_are_not_a_gesture() {
         "params":{"session":"mine","invocation":["echo","test"],"review":"claimed"}
     })).unwrap();
     assert_eq!(reply["error"]["message"], "gesture required");
+    let approval = app.extension_rpc("sample", json!({
+        "jsonrpc":"2.0","id":4,"method":"approval.request","params":{"session":"mine","action":{"cmd":"echo"}}
+    })).unwrap();
+    assert_eq!(approval["error"]["message"], "approval requires an active invocation");
 }
 
 #[test]
 fn settings_are_validated_before_persisting_and_disable_stops_delivery() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = application(dir.path());
+    let (_dir, app) = Application::test_local("fixture");
     let events = Arc::default();
     install(&app, manifest("sample"), Arc::clone(&events)).unwrap();
-    let event = |session: &str| app.try_orchestration(|runtime| changed(runtime, &SessionId::from(session), Change::DecisionAnswered)).unwrap();
+    let event = |session: &str| app.with_orchestration(|runtime| changed(runtime, session, &EventKind::DecisionAnswered));
     event("other");
     event("mine");
     let denied = app.extension_rpc("sample", json!({"jsonrpc":"2.0","id":2,"method":"storage.kv.get","params":{"key":"x"}})).unwrap();
     assert!(denied.get("error").is_some());
     assert!(app.configure_extension("sample", true, json!({"size":0})).is_err());
     app.configure_extension("sample", true, json!({"size":3})).unwrap();
+    let entry = app.with_orchestration(|runtime| runtime.state.interop.extensions.lookup("sample")).unwrap();
+    let (job, mut stopped) = tokio::sync::oneshot::channel();
+    let (worker, mut closed) = tokio::sync::oneshot::channel();
+    entry.activation.locked().jobs.insert("attempt".into(), job);
+    entry.activation.locked().workers.insert("attempt".into(), worker);
     app.configure_extension("sample", false, json!({"size":3})).unwrap();
+    for receiver in [&mut stopped, &mut closed] {
+        assert_eq!(receiver.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed));
+    }
     event("mine");
     assert_eq!(*events.locked(), ["mine", r#"{"size":3}"#, "disabled"]);
-    let loaded = ConfigStore::in_dir(dir.path()).load().unwrap();
+    let loaded = ConfigStore::in_dir(app.data_dir()).load().unwrap();
     assert_eq!(loaded.extensions["sample"].enabled, Some(false));
     assert_eq!(loaded.extensions["sample"].settings["size"], 3);
     assert!(!app.interop_tools().iter().any(|tool| tool.name == "draw_shape"));

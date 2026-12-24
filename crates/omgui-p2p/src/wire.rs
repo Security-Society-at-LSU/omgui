@@ -144,6 +144,8 @@ macro_rules! frame {
     };
 }
 
+pub(crate) use FolderEntry as WireEntry;
+
 messages! {
     Ack { #[prost(string, tag = "1")] error: String }
     ProtocolVersion { #[prost(string, tag = "1")] name: String, #[prost(uint32, tag = "2")] version: u32 }
@@ -206,7 +208,8 @@ messages! {
         #[prost(uint64, tag = "4")] size: u64,
         #[prost(bytes = "vec", tag = "5")] data: Vec<u8>,
     }
-    WireEntry { #[prost(string, tag = "1")] name: String, #[prost(bool, tag = "2")] dir: bool, #[prost(uint64, tag = "3")] size: u64 }
+    #[derive(Eq, serde::Serialize)]
+    FolderEntry { #[prost(string, tag = "1")] name: String, #[prost(bool, tag = "2")] dir: bool, #[prost(uint64, tag = "3")] size: u64 }
     FolderReply {
         #[prost(string, tag = "1")] error: String,
         #[prost(bool, tag = "2")] ready: bool,

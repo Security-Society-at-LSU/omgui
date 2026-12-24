@@ -247,6 +247,7 @@ test('Surfaces open and close only on a user gesture and reject local paths, sch
   await api.surfacesPreview('local-session', {kind: 'file', value: './out/a.png'});
   assert.equal(invoke.mock.callCount(), 5);
   await assert.rejects(api.surfacesOpenUrl(null, 'example.com'), /requires a user gesture/);
+  await assert.rejects(api.surfacesOpenInBrowser('example.com'), /requires a user gesture/);
   await assert.rejects(api.surfacesOpenFile(null), /requires a user gesture/);
   await assert.rejects(api.surfacesOpenSessionFile('local-session', 'out/a.png'), /requires a user gesture/);
   await assert.rejects(api.surfacesConnect(null, 'localhost:5900', ''), /requires a user gesture/);
@@ -259,6 +260,7 @@ test('Surfaces open and close only on a user gesture and reject local paths, sch
   active = true;
   await assert.rejects(api.surfacesOpenUrl(null, 'file:///etc/passwd'), /Only http and https/);
   await assert.rejects(api.surfacesOpenUrl(null, 'chrome://settings'), /Only http and https/);
+  await assert.rejects(api.surfacesOpenInBrowser('file:///etc/passwd'), /Only http and https/);
   await assert.rejects(api.surfacesOpenFile('../escape'), /Invalid session ID/);
   await assert.rejects(api.surfacesClose(null, '/etc/passwd'), /Invalid surface/);
   await assert.rejects(api.surfacesOpenSessionFile('local-session', '../escape'), /Invalid file path/);

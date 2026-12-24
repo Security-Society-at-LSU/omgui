@@ -30,8 +30,10 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 data-encoding = "2"
+scopeguard = "1"
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 omgui-session = { path = "../omgui-session" }
 omgui-trust = { path = "../omgui-trust" }
 tempfile.workspace = true

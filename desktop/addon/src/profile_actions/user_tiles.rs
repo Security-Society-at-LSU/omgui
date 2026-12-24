@@ -1,4 +1,5 @@
 use napi::Result;
+use napi_derive::napi;
 use omgui_harness_api::SessionState;
 use omgui_core_api::{Dom, ElementKind, Role, attr};
 use omgui_util_api::text::clip;
@@ -8,47 +9,51 @@ use serde_json::{Value, json};
 
 use crate::runtime::Lease;
 use omgui_node_settings::user_tile_store as store;
-use omgui_napi::{operation_error, validate_session_id};
+use omgui_napi::{Operation, operation_error, validate_session_id};
 
 const MAX_INSPECTED_NODES: usize = 4096;
 const MAX_MESSAGES: usize = 32;
 const MAX_MESSAGE_BYTES: usize = 2048;
 
-pub(crate) async fn list(data_dir: String, known: Option<String>) -> Result<Option<String>> {
+#[napi]
+async fn user_tiles(data_dir: String, known: Option<String>) -> Result<Option<String>> {
     Lease::acquire(data_dir).await?.user_tiles(move |lease, catalog| {
-        catalog.read(lease.data_dir(), known.as_deref()).map_err(|error| operation_error("List user tiles", error))
+        catalog.read(lease.data_dir(), known.as_deref()).operation("List user tiles")
     }).await
 }
 
-pub(crate) async fn save(data_dir: String, input: String) -> Result<()> {
+#[napi]
+async fn save_user_tile(data_dir: String, input: String) -> Result<()> {
     Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
-        store::save(lease.data_dir(), &input).map_err(|error| operation_error("Save user tile", error))
+        store::save(lease.data_dir(), &input).operation("Save user tile")
     }).await
 }
 
-pub(crate) async fn grant(data_dir: String, id: String, allow: bool, reviewed: Option<String>) -> Result<Option<String>> {
+#[napi]
+async fn grant_user_tile(data_dir: String, id: String, allow: bool, reviewed: Option<String>) -> Result<Option<String>> {
     Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
         if allow && reviewed.is_none() {
-            return store::grant_review(lease.data_dir(), &id).map(Some).map_err(|error| operation_error("Review user tile grant", error));
+            return store::grant_review(lease.data_dir(), &id).map(Some).operation("Review user tile grant");
         }
         store::set_grant(lease.data_dir(), &id, allow, reviewed.as_deref())
-            .map(|()| None).map_err(|error| operation_error("Change user tile grant", error))
+            .map(|()| None).operation("Change user tile grant")
     }).await
 }
 
 fn load<'a>(lease: &Lease, instance: &'a str, revision: &str) -> Result<(store::LoadedTile, store::Instance<'a>)> {
-    let key = store::parse_instance(instance).map_err(|error| operation_error("Open user tile instance", error))?;
+    let key = store::parse_instance(instance).operation("Open user tile instance")?;
     let loaded = crate::extension_rpc::load(lease, key.id, revision)?;
     Ok((loaded, key))
 }
 
-pub(crate) async fn state(data_dir: String, instance: String, revision: String, session: Option<String>) -> Result<String> {
+#[napi]
+async fn user_tile_state(data_dir: String, instance: String, revision: String, session: Option<String>) -> Result<String> {
     if let Some(session) = &session {
         validate_session_id(session)?;
     }
     Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
         let (loaded, key) = load(lease, &instance, &revision)?;
-        let stored = loaded.read_state(&key).map_err(|error| operation_error("Read user tile state", error))?;
+        let stored = loaded.read_state(&key).operation("Read user tile state")?;
         let snapshot = match session {
             Some(id) if loaded.definition.session_read && loaded.definition.granted => snapshot(lease, &id)?,
             _ => None,
@@ -62,11 +67,12 @@ pub(crate) async fn state(data_dir: String, instance: String, revision: String, 
     }).await
 }
 
-pub(crate) async fn persist(data_dir: String, instance: String, revision: String, value: String) -> Result<()> {
+#[napi]
+async fn persist_user_tile(data_dir: String, instance: String, revision: String, value: String) -> Result<()> {
     Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
         let (loaded, key) = load(lease, &instance, &revision)?;
-        let value: Value = serde_json::from_str(&value).map_err(|error| operation_error("Decode user tile state", error))?;
-        loaded.write_state(&key, &json!({"resume": {"value": value}})).map_err(|error| operation_error("Save user tile state", error))
+        let value: Value = serde_json::from_str(&value).operation("Decode user tile state")?;
+        loaded.write_state(&key, &json!({"resume": {"value": value}})).operation("Save user tile state")
     }).await
 }
 
@@ -121,9 +127,9 @@ fn messages(dom: &Dom) -> Vec<Message<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::test_host::{install_local, response, with_workspace};
+    use crate::runtime::test_host::{expect_message, response, session_root, with_local, with_workspace};
     use omgui_core_api::writer::DomWriter;
-    use omgui_core_api::{TurnStatus, Value as Attr};
+    use omgui_core_api::TurnStatus;
 
     const INSTANCE: &str = "user:memo:00000000-0000-4000-8000-000000000001";
     const SOURCE: &str = "function view() { return ui.text('Memo') }";
@@ -135,49 +141,45 @@ mod tests {
     #[tokio::test]
     async fn edits_preserve_persisted_state_and_reject_stale_writes() {
         with_workspace(async |dir| {
-            crate::profile_actions::save_user_tile(dir.into(), definition(SOURCE)).await.unwrap();
-            let catalog: Value = serde_json::from_str(&crate::profile_actions::user_tiles(dir.into(), None).await.unwrap().unwrap()).unwrap();
+            save_user_tile(dir.into(), definition(SOURCE)).await.unwrap();
+            let catalog: Value = serde_json::from_str(&user_tiles(dir.into(), None).await.unwrap().unwrap()).unwrap();
             let revision = catalog["definitions"][0]["revision"].as_str().unwrap();
-            let save = |n: i32| crate::profile_actions::persist_user_tile(dir.into(), INSTANCE.into(), revision.into(), n.to_string());
+            let save = |n: i32| persist_user_tile(dir.into(), INSTANCE.into(), revision.into(), n.to_string());
             save(42).await.unwrap();
             let other = "user:memo:00000000-0000-4000-8000-000000000002";
-            assert_eq!(response(crate::profile_actions::user_tile_state(dir.into(), other.into(), revision.into(), None).await)["saved"], Value::Null);
-            crate::profile_actions::save_user_tile(dir.into(), definition(&SOURCE.replace("Memo", "Revised"))).await.unwrap();
-            assert!(save(7).await.unwrap_err().reason.contains("definition changed"));
-            let refreshed = crate::profile_actions::user_tiles(dir.into(), Some(catalog["revision"].as_str().unwrap().into())).await.unwrap().unwrap();
+            assert_eq!(response(user_tile_state(dir.into(), other.into(), revision.into(), None).await)["saved"], Value::Null);
+            save_user_tile(dir.into(), definition(&SOURCE.replace("Memo", "Revised"))).await.unwrap();
+            expect_message(save(7).await, "definition changed");
+            let refreshed = user_tiles(dir.into(), Some(catalog["revision"].as_str().unwrap().into())).await.unwrap().unwrap();
             let refreshed: Value = serde_json::from_str(&refreshed).unwrap();
             let next = refreshed["definitions"][0]["revision"].as_str().unwrap();
-            assert_eq!(response(crate::profile_actions::user_tile_state(dir.into(), INSTANCE.into(), next.into(), None).await)["saved"], 42);
+            assert_eq!(response(user_tile_state(dir.into(), INSTANCE.into(), next.into(), None).await)["saved"], 42);
         }).await;
     }
 
     #[tokio::test]
     async fn only_a_reviewed_tile_can_read_visible_messages() {
-        with_workspace(async |dir| {
-            let app = install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+        with_local(async |dir, app| {
             let writer = app.library().create("chat").unwrap().writer;
             let w = DomWriter::new(&*writer).at(1);
-            let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-                (attr::ID, Attr::from("chat")), (attr::HARNESS, "omp".into()),
-                (attr::NODE, app.node().into()), (attr::CREATED, 1i64.into()),
-            ], "").unwrap();
+            let root = w.commit(session_root("chat", "omp", app.node(), 1, [])).unwrap();
             let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "").unwrap();
             w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant"), (attr::KIND, "thinking")], "hidden").unwrap();
             w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant")], "answer").unwrap();
 
-            crate::profile_actions::save_user_tile(dir.into(), definition(SOURCE)).await.unwrap();
-            let catalog: Value = serde_json::from_str(&crate::profile_actions::user_tiles(dir.into(), None).await.unwrap().unwrap()).unwrap();
+            save_user_tile(dir.into(), definition(SOURCE)).await.unwrap();
+            let catalog: Value = serde_json::from_str(&user_tiles(dir.into(), None).await.unwrap().unwrap()).unwrap();
             let revision = catalog["definitions"][0]["revision"].as_str().unwrap();
-            let read = || crate::profile_actions::user_tile_state(dir.into(), INSTANCE.into(), revision.into(), Some("chat".into()));
-            let grant = |reviewed| crate::profile_actions::grant_user_tile(dir.into(), "memo".into(), true, reviewed);
+            let read = || user_tile_state(dir.into(), INSTANCE.into(), revision.into(), Some("chat".into()));
+            let grant = |reviewed| grant_user_tile(dir.into(), "memo".into(), true, reviewed);
             let review = grant(None).await.unwrap().unwrap();
             assert_eq!(response(read().await)["snapshot"], Value::Null);
             grant(Some(review.clone())).await.unwrap();
             assert_eq!(response(read().await)["snapshot"]["messages"], json!([{"role":"assistant", "text":"answer"}]));
-            crate::profile_actions::grant_user_tile(dir.into(), "memo".into(), false, None).await.unwrap();
+            grant_user_tile(dir.into(), "memo".into(), false, None).await.unwrap();
             assert_eq!(response(read().await)["snapshot"], Value::Null);
-            crate::profile_actions::save_user_tile(dir.into(), definition(&SOURCE.replace("Memo", "Changed"))).await.unwrap();
-            assert!(grant(Some(review)).await.unwrap_err().reason.contains("changed after review"));
+            save_user_tile(dir.into(), definition(&SOURCE.replace("Memo", "Changed"))).await.unwrap();
+            expect_message(grant(Some(review)).await, "changed after review");
         }).await;
     }
 }

@@ -9,7 +9,8 @@ import {join} from 'node:path';
 import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
 
-if (process.platform === 'darwin') process.env.OMGUI_FILES_HELPER ??= fileURLToPath(new URL('../../../native/omgui-files', import.meta.url));
+const filesHelper = process.env.OMGUI_TEST_FILES_HELPER ?? fileURLToPath(new URL('../../../native/omgui-files', import.meta.url));
+if (process.platform === 'darwin') process.env.OMGUI_FILES_HELPER = filesHelper;
 const {projectFiles, searchProjectFiles} = createRequire(import.meta.url)('../../../native/omgui_app.node');
 const inspect = async (root, path = [], read = false) => JSON.parse(await projectFiles(root, path, read));
 const search = async (root, query) => JSON.parse(await searchProjectFiles(root, query));

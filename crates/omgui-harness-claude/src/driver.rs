@@ -1,19 +1,19 @@
 use crate::mapper::{Mapper, OpeningEvidence, Output, StartupRetry, RESUME_AT_ATTR, UUID_ATTR, confirmed_message, control_response, cursor_order};
 use crate::mapper::tasks::fork_todos;
-use crate::{HARNESS, activity::{Activity, Deadline}, apps, attachments, native::ClaudeNative, resume, target, task_output, workflow};
+use crate::{HARNESS, activity::Deadline, apps, attachments, native::ClaudeNative, resume, target, task_output, workflow};
 use omgui_rpc::rpc::{STARTUP_TIMEOUT, Writer};
 use omgui_rpc::rpc::{Framing, Inbound, Incoming, RpcError, StdioRpc};
 use omgui_codec::native::NativeCodec;
 use async_trait::async_trait;
-use omgui_harness_runtime::{Adapter, HarnessSession, McpApp, McpAppPermission, PreparedRewindFork, SessionConfig, VerifiedRewindCheckpoint, refuse_sandbox_launch};
-use omgui_harness_api::{Answer, Availability, Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, McpAuthChallenge, McpAuthStatus, ModelSelection, ModelSwitch, Prompt, RecoveredInput, RewindBinding, RewindOutcome, RewindReceipt, RewindRecorder, SessionEvent, SessionOption, SessionState, SubagentTranscript};
+use omgui_harness_runtime::{Adapter, HarnessSession, McpApp, McpAppPermission, PreparedRewindFork, SessionConfig, VerifiedRewindCheckpoint, record_rewind, refuse_sandbox_launch, rewind_prompt};
+use omgui_harness_api::{Answer, Availability, Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, McpAuthChallenge, McpAuthStatus, ModelSelection, Prompt, RecoveredInput, RewindBinding, RewindOutcome, RewindRecorder, SessionEvent, SessionOption, SessionState, SubagentTranscript};
 use omgui_account_api::McpTransport;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_tools_api::{CallCtx, ToolSpec};
 use omgui_core_api::writer::DomWriter;
 use omgui_core::MemorySink;
-use omgui_core_api::{Dom, Draft, ElementKind, JobStatus, MessageStatus, PatchSink, SCHEMA_VERSION, SessionMode, Value as V, attr};
-use omgui_core_api::NodeId;
+use omgui_core_api::{Dom, Draft, ElementKind, JobStatus, MessageStatus, PatchSink, SessionMode, Value as V, attr};
+use omgui_core_api::{Node, NodeId};
 use omgui_core_api::DecisionKind;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result, fail};
@@ -94,9 +94,15 @@ enum LaunchRecovery {
     PreserveLineage,
 }
 
+type Retry = Box<(StartupRetry, Mapper, SessionConfig)>;
+
 impl StartupRetry {
-    fn prepare(self, mapper: &Mapper) -> (Self, Mapper) {
-        (self, mapper.for_retry(self))
+    fn prepare(self, shared: &Shared) -> Option<Retry> {
+        let config = &shared.config;
+        (config.delegated_access.is_none() && !config.mcp_servers.is_empty()).then(|| {
+            let mapper = shared.mapper.locked().for_retry(self);
+            Box::new((self, mapper, config.clone()))
+        })
     }
 }
 
@@ -114,17 +120,16 @@ impl ClaudeAdapter {
         omgui_backend::target::prepare(&mut config, &self.executable, HARNESS, target::native).await?;
         if let Some(grant) = config.delegated_access { target::prepare(&mut config, grant)?; }
         mapper.restore_effort(&mut config);
-        let retry_config = (config.delegated_access.is_none() && !config.mcp_servers.is_empty()).then(|| config.clone());
         let (error, retry) = match self.launch_once(config, mapper, resume, false).await {
             Ok(session) => return Ok(session),
             Err(error) => error,
         };
-        let Some(config) = retry_config else { return Err(error) };
-        let (mapper, resume, legacy) = match retry.map(|retry| *retry) {
-            Some((StartupRetry::FreshSession, mapper)) if matches!(recovery, LaunchRecovery::AllowFreshSession) => (mapper, &[][..], false),
-            Some((StartupRetry::FreshSession, _)) => return Err(error),
-            Some((StartupRetry::LegacyMcp, mapper)) => (mapper, resume, true),
-            None => return Err(error),
+        let Some(retry) = retry else { return Err(error) };
+        let (reason, mapper, config) = *retry;
+        let (resume, legacy) = match reason {
+            StartupRetry::FreshSession if matches!(recovery, LaunchRecovery::AllowFreshSession) => (&[][..], false),
+            StartupRetry::FreshSession => return Err(error),
+            StartupRetry::LegacyMcp => (resume, true),
         };
         let confirmed_fork = resume.iter().any(|arg| arg == "--fork-session")
             .then(|| mapper.native_id().map(|id| [format!("--resume={id}")])).flatten();
@@ -133,10 +138,10 @@ impl ClaudeAdapter {
     }
 
     async fn launch_once(&self, config: SessionConfig, mapper: Mapper, resume: &[String], legacy: bool)
-        -> std::result::Result<Box<dyn HarnessSession>, (Error, Option<Box<(StartupRetry, Mapper)>>)>
+        -> std::result::Result<Box<dyn HarnessSession>, (Error, Option<Retry>)>
     {
-        let servers = mcp_servers(&config);
-        let mut launch_servers = if legacy { servers.clone() } else { Map::new() };
+        let mut servers = mcp_servers(&config);
+        let mut launch_servers = if legacy { std::mem::take(&mut servers) } else { Map::new() };
         if !config.host_tools.is_empty() {
             launch_servers.insert(HOST_SERVER.to_owned(), json!({"type": "sdk", "name": HOST_SERVER}));
         }
@@ -163,31 +168,44 @@ impl ClaudeAdapter {
         let rpc = Arc::new(rpc);
         let _ = shared.rpc.set(Arc::downgrade(&rpc));
         let mut session = ClaudeSession::new(shared, rpc);
+        let init = match self.initialize(&session, resume, servers, requested.as_deref()).await {
+            Ok(init) => init,
+            Err((error, reason)) => {
+                let retry = reason.and_then(|reason| reason.prepare(&session.shared));
+                session.rpc.kill();
+                session.rpc.shutdown(EXIT_GRACE).await;
+                return Err((error, retry));
+            }
+        };
+        session.shared.mapped(|m| m.seed_app_capabilities(&init["capabilities"]));
+        session.models = init["models"].as_array().map(|models| models.iter().filter_map(model).collect());
+        tokio::spawn(watch_activity(session.shared.deadline.subscribe(), Arc::downgrade(&session.shared), Arc::downgrade(&session.rpc)));
+        tokio::spawn(tail_shell_tasks(Arc::downgrade(&session.shared)));
+        Ok(Box::new(session))
+    }
+
+    async fn initialize(&self, session: &ClaudeSession, resume: &[String], servers: Map<String, Value>, requested: Option<&str>)
+        -> std::result::Result<Value, (Error, Option<StartupRetry>)>
+    {
         let (init, revision) = match tokio::time::timeout(self.boot_limit, session.request_permission("initialize", json!({"hooks": null}))).await {
             Ok((Ok(init), revision)) => (init, revision),
-            Ok((Err(error), _)) => {
-                let error = session.startup_error(error, !resume.is_empty());
-                session.abort_startup().await;
-                return Err((error, None));
-            }
+            Ok((Err(error), _)) => return Err((session.startup_error(error, !resume.is_empty()), None)),
             Err(_) => {
-                session.abort_startup().await;
                 let error = omgui_util_api::error::err(Errc::Timeout, "Claude did not start within five minutes. Check the executable and run claude doctor.");
                 return Err((error, None));
             }
         };
-        let delegated_settings = if let Some(grant) = grant {
+        let delegated_settings = if let Some(grant) = session.shared.config.delegated_access {
             let settings = session.settings().await;
             if init["current_permission_mode"] != target::mode(grant)
                 || settings["effective"] != target::settings(grant)
                 || session.state() == SessionState::Closed
             {
-                session.abort_startup().await;
                 return Err((omgui_util_api::error::err(Errc::Unsupported, "Claude did not confirm the delegated permission policy"), None));
             }
             Some(settings)
         } else { None };
-        if !legacy && !servers.is_empty() {
+        if !servers.is_empty() {
             match tokio::time::timeout(self.mcp_limit, session.request_control("mcp_set_servers", json!({"servers": servers}))).await {
                 Ok(Ok(reply)) => {
                     if let Some(errors) = reply["errors"].as_object().filter(|errors| !errors.is_empty()) {
@@ -195,26 +213,20 @@ impl ClaudeAdapter {
                     }
                 }
                 Ok(Err(RpcError::Command { message, .. })) if message.trim().eq_ignore_ascii_case("unsupported control request subtype: mcp_set_servers") => {
-                    let retry = StartupRetry::LegacyMcp.prepare(&session.shared.mapper.locked());
-                    session.abort_startup().await;
                     let error = omgui_util_api::error::err(Errc::Unsupported, "Claude Code requires MCP configuration at launch.");
-                    return Err((error, Some(Box::new(retry))));
+                    return Err((error, Some(StartupRetry::LegacyMcp)));
                 }
                 Ok(Err(error)) => {
                     let error = session.startup_error(error, !resume.is_empty());
-                    session.abort_startup().await;
                     return Err((omgui_util_api::error::err(error.code, format!("Could not register Claude MCP servers. {error}")), None));
                 }
                 Err(_) => {
-                    let retry = StartupRetry::FreshSession.prepare(&session.shared.mapper.locked());
-                    session.abort_startup().await;
                     let error = omgui_util_api::error::err(Errc::Timeout, "Claude did not finish MCP registration within 90 seconds. Check the configured MCP server commands and endpoints.");
-                    return Err((error, Some(Box::new(retry))));
+                    return Err((error, Some(StartupRetry::FreshSession)));
                 }
             }
         }
         if session.state() == SessionState::Closed && resume.iter().any(|arg| arg.starts_with("--session-id=")) {
-            session.abort_startup().await;
             return Err((omgui_util_api::error::err(Errc::Protocol, "Claude did not confirm the recovery fork's destination session"), None));
         }
         session.shared.mapper.locked().caller.observe(init["current_permission_mode"].as_str());
@@ -225,25 +237,18 @@ impl ClaudeAdapter {
         let finished = (|| {
             if let Some(effective) = native_mode(&init["current_permission_mode"])
                 && session.shared.mapped(|mapper| mapper.acknowledge_permission(revision.at_reply(), effective))?
-                && let Some(requested) = requested.as_deref().filter(|requested| *requested != effective)
+                && let Some(requested) = requested.filter(|requested| *requested != effective)
             {
                 session.notify_permission_fallback(requested, effective, None, &settings)?;
             }
             session.shared.mapped(|mapper| {
-                mapper.finish_permission_startup(&session.shared.config, requested.as_deref())?;
+                mapper.finish_permission_startup(&session.shared.config, requested)?;
                 mapper.record_launch_model(settings["applied"]["model"].as_str(), session.shared.config.model.as_deref())
             })?;
             session.record_effort(session.shared.config.effort.as_deref(), &settings)
         })();
-        if let Err(error) = finished {
-            session.abort_startup().await;
-            return Err((error, None));
-        }
-        session.shared.mapped(|m| m.seed_app_capabilities(&init["capabilities"]));
-        session.models = init["models"].as_array().map(|models| models.iter().filter_map(model).collect());
-        tokio::spawn(watch_activity(session.shared.deadline.subscribe(), Arc::downgrade(&session.shared), Arc::downgrade(&session.rpc)));
-        tokio::spawn(tail_shell_tasks(Arc::downgrade(&session.shared)));
-        Ok(Box::new(session))
+        finished.map_err(|error| (error, None))?;
+        Ok(init)
     }
 }
 
@@ -378,13 +383,11 @@ struct OrdinaryFork<'a> {
 impl<'a> OrdinaryFork<'a> {
     fn read(dom: &'a Dom) -> Result<Option<Self>> {
         let Some(value) = dom.root().and_then(|root| root.attr(ORDINARY_FORK_ATTR)) else { return Ok(None) };
-        if let Some([source, cursor]) = value.as_list()
-            && let (Some(source), Some(cursor)) = (source.as_str(), cursor.as_str())
-            && !source.is_empty()
-        {
-            return Ok(Some(Self { source, cursor: (!cursor.is_empty()).then_some(cursor) }));
+        match value.as_list() {
+            Some([V::Str(source), V::Str(cursor)]) if !source.is_empty() =>
+                Ok(Some(Self { source, cursor: (!cursor.is_empty()).then_some(cursor) })),
+            _ => fail(Errc::Parse, "Invalid Claude fork lineage"),
         }
-        fail(Errc::Parse, "Invalid Claude fork lineage")
     }
 
     fn pending(&self, dom: &Dom) -> Result<bool> {
@@ -405,18 +408,22 @@ impl<'a> OrdinaryFork<'a> {
         args
     }
 
+    fn drafts(&self, dom: &Dom, root: &Node) -> Result<Vec<Draft>> {
+        let owner = root.str_attr(attr::ID).ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "Missing Claude fork identity"))?;
+        let mut drafts = vec![self.record(root.id), Draft::set(root.id, FORK_OWNER_ATTR, owner)];
+        drafts.extend([attr::NATIVE_ID, RECOVERY_FORK_ATTR, REWIND_RESET_ATTR, RESUME_AT_ATTR].into_iter()
+            .filter(|key| root.attr(key).is_some()).map(|key| Draft::clear(root.id, key)));
+        drafts.extend(fork_todos(dom, root.id));
+        Ok(drafts)
+    }
+
     fn from_prefix(dom: &'a Dom) -> Result<Self> {
         if let Some(fork) = Self::read(dom)? && fork.pending(dom)? { return Ok(fork) }
         let source = dom.root().and_then(|root| root.str_attr(attr::NATIVE_ID))
             .ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "the session has no Claude Code session id"))?;
-        let cursor = dom.iter().filter(|node| confirmed_message(node)).filter_map(|node| {
-            let id = match node.kind {
-                ElementKind::Message => node.str_attr(attr::ID),
-                ElementKind::Call | ElementKind::Result => node.str_attr(UUID_ATTR),
-                _ => None,
-            }?;
-            Some((cursor_order(node), id))
-        }).max_by_key(|(order, _)| *order).map(|(_, id)| id);
+        let cursor = dom.iter().filter(|node| confirmed_message(node))
+            .filter_map(|node| native_cursor(node).map(|id| (cursor_order(node), id)))
+            .max_by_key(|(order, _)| *order).map(|(_, id)| id);
         Ok(Self { source, cursor })
     }
 }
@@ -445,10 +452,18 @@ fn resume_cursor(dom: &Dom) -> Option<&str> {
     dom.root()?.str_attr(RESUME_AT_ATTR).filter(|cursor| uuid::Uuid::parse_str(cursor).is_ok())
 }
 
+fn native_cursor(node: &Node) -> Option<&str> {
+    match node.kind {
+        ElementKind::Message => node.str_attr(attr::ID),
+        ElementKind::Call | ElementKind::Result => node.str_attr(UUID_ATTR),
+        _ => None,
+    }
+}
+
 fn rewind_checkpoint(prefix: &Dom) -> Option<(Uuid, Uuid)> {
     let root = prefix.root()?;
     let source = Uuid::parse_str(root.str_attr(attr::NATIVE_ID)?).ok()?;
-    let turn = prefix.children_of_kind(root.id, ElementKind::Turn).last()?;
+    let turn = prefix.children_of_kind(root.id, ElementKind::Turn).next_back()?;
     if turn.is_open_turn() || prefix.children_of_kind(root.id, ElementKind::Compaction).any(|node| node.id > turn.id) {
         return None;
     }
@@ -457,11 +472,7 @@ fn rewind_checkpoint(prefix: &Dom) -> Option<(Uuid, Uuid)> {
         ElementKind::Call | ElementKind::Result => true,
         _ => false,
     }).max_by_key(|node| cursor_order(node))?;
-    let cursor = match node.kind {
-        ElementKind::Message => node.str_attr(attr::ID)?,
-        _ => node.str_attr(UUID_ATTR)?,
-    };
-    Some((source, Uuid::parse_str(cursor).ok()?))
+    Some((source, Uuid::parse_str(native_cursor(node)?).ok()?))
 }
 
 #[async_trait]
@@ -493,10 +504,11 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn capabilities(&self) -> Capabilities {
-        let caps = Capabilities::builder().schema(SCHEMA_VERSION).model_switch(ModelSwitch::PerTurn);
-        let caps = caps.features(&[Feature::Fork, Feature::RewindInPlace, Feature::Compaction, Feature::Subagents, Feature::SubagentTranscripts, Feature::CancelSubagent, Feature::PlanMode, Feature::McpAuth, Feature::FastMode, Feature::NativeTitles]);
-        let caps = caps.decisions(&[DecisionKind::Approval, DecisionKind::Question, DecisionKind::Plan]).context(&[ContextDelivery::SystemPrompt]);
-        caps.host_tools().mcp_servers().queue_mid_turn().effort().import().export().build()
+        let features = vec![Feature::Fork, Feature::RewindInPlace, Feature::Compaction, Feature::Subagents, Feature::SubagentTranscripts, Feature::CancelSubagent, Feature::PlanMode, Feature::McpAuth, Feature::FastMode, Feature::NativeTitles];
+        Capabilities {
+            context_delivery: vec![ContextDelivery::SystemPrompt], host_tools: true, mcp_servers: true, queue_mid_turn: true, effort: true, import: true, export: true,
+            ..Capabilities::interactive(features, &[DecisionKind::Plan])
+        }
     }
 
     async fn start(&self, config: SessionConfig, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
@@ -588,31 +600,17 @@ impl Adapter for ClaudeAdapter {
 
     fn prepare_fork(&self, dom: &Dom) -> Result<Vec<Draft>> {
         let root = dom.root().ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "Missing Claude fork root"))?;
-        let fork = OrdinaryFork::from_prefix(dom)?;
-        let owner = root.str_attr(attr::ID).ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "Missing Claude fork identity"))?;
-        let mut drafts = vec![fork.record(root.id), Draft::set(root.id, FORK_OWNER_ATTR, owner)];
-        drafts.extend([attr::NATIVE_ID, RECOVERY_FORK_ATTR, REWIND_RESET_ATTR, RESUME_AT_ATTR].into_iter()
-            .filter(|key| root.attr(key).is_some()).map(|key| Draft::clear(root.id, key)));
-        drafts.extend(fork_todos(dom, root.id));
-        Ok(drafts)
+        OrdinaryFork::from_prefix(dom)?.drafts(dom, root)
     }
 
     async fn fork(&self, mut config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
         target::inherit(&mut config, dom)?;
         let fork = OrdinaryFork::from_prefix(dom)?;
-        let mut staged_todos = None;
-        if dom.root().is_some_and(|root| root.attr(attr::NATIVE_ID).is_some()) {
+        if let Some(root) = dom.root().filter(|root| root.attr(attr::NATIVE_ID).is_some()) {
             let writer = DomWriter::new(&*sink);
-            let mut todos = Vec::new();
-            for draft in self.prepare_fork(dom)? {
-                let inserts_todo = matches!(&draft, Draft::Insert { kind: ElementKind::Todo, .. });
-                let node = writer.commit(draft)?;
-                if inserts_todo { todos.push(node); }
-            }
-            staged_todos = Some(todos);
+            for draft in fork.drafts(dom, root)? { writer.commit(draft)?; }
         }
-        let mut mapper = Mapper::attach(sink, dom)?.expect_fork_init(fork.source);
-        if let Some(todos) = staged_todos { mapper.use_fork_todos(todos); }
+        let mapper = Mapper::attach(sink, dom)?.expect_fork_init(fork.source);
         self.launch_with_retry(config, mapper, &fork.launch_args(), LaunchRecovery::PreserveLineage).await
     }
 
@@ -632,9 +630,8 @@ impl Adapter for ClaudeAdapter {
         let adapter = self.clone();
         Some(VerifiedRewindCheckpoint::new(move |_config, dom| {
             let root = dom.root().ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "The Claude recovery fork has no session root"))?;
-            if rewind_checkpoint(dom) != Some((source, checkpoint)) {
-                return fail(Errc::Parse, "The Claude recovery checkpoint does not match the retained session history");
-            }
+            Errc::Parse.reject_if(rewind_checkpoint(dom) != Some((source, checkpoint)),
+                "The Claude recovery checkpoint does not match the retained session history")?;
             let fork = RecoveryFork { source, checkpoint, destination: Uuid::new_v4() };
             let owner = root.str_attr(attr::ID).ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "Missing Claude fork identity"))?;
             let mut initial = vec![fork.record(root.id), Draft::set(root.id, FORK_OWNER_ATTR, owner), Draft::clear(root.id, attr::NATIVE_ID),
@@ -660,7 +657,7 @@ impl Adapter for ClaudeAdapter {
 }
 
 #[derive(Default)]
-pub(super) struct ClaudeControl {
+struct ClaudeControl {
     auth_started: AtomicBool,
 }
 
@@ -673,11 +670,6 @@ impl Framing for ClaudeControl {
         json!({"type": "control_request", "request_id": id, "request": params})
     }
 
-    fn notification(&self, method: &str, mut params: Value) -> Value {
-        params["type"] = method.into();
-        params
-    }
-
     fn response(&self, id: Value, _method: &str, result: std::result::Result<Value, RpcError>) -> Value {
         let result = result.map_err(|err| match err {
             RpcError::Command { message, .. } => message,
@@ -686,7 +678,7 @@ impl Framing for ClaudeControl {
         control_response(id.as_str().unwrap_or_default(), result)
     }
 
-    fn classify(&self, mut msg: Value) -> Option<Incoming> {
+    fn classify(&self, mut msg: Value, _: &dyn Fn(&str) -> bool) -> Option<Incoming> {
         if msg["type"] != "control_response" {
             let method = msg["type"].as_str().unwrap_or_default().to_owned();
             return Some(Incoming::Notification { method, params: msg });
@@ -780,22 +772,12 @@ struct Shared {
     app_gate: Arc<tokio::sync::Mutex<()>>,
     capture_epoch: Mutex<u64>,
     app_permissions: apps::Permissions,
-    writer: Writer<ClaudeControl>,
-    rpc: OnceLock<Weak<StdioRpc<ClaudeControl>>>,
+    writer: Writer,
+    rpc: OnceLock<Weak<StdioRpc>>,
     reset: Mutex<Option<Reset>>,
-    delivery: Mutex<Option<PromptReceipt>>,
-    mode_switch: tokio::sync::Mutex<()>,
     permission_request: Mutex<Option<PermissionRequest>>,
     config: SessionConfig,
-    pdf_bytes: Mutex<usize>,
-    activity: Mutex<Activity>,
     deadline: watch::Sender<Option<Deadline>>,
-}
-
-struct PromptReceipt {
-    uuid: String,
-    destination: Option<String>,
-    completion: oneshot::Sender<()>,
 }
 
 struct Reset {
@@ -805,11 +787,11 @@ struct Reset {
 }
 
 impl Shared {
-    fn new(config: SessionConfig, mapper: Mapper, writer: Writer<ClaudeControl>) -> Arc<Self> {
+    fn new(config: SessionConfig, mapper: Mapper, writer: Writer) -> Arc<Self> {
         let state = watch::Sender::new(mapper.state());
         Arc::new_cyclic(|me| Self {
             me: me.clone(), mapper: Mutex::new(mapper), state, apps: watch::Sender::new(Vec::new()), app_gate: Default::default(), capture_epoch: Default::default(), app_permissions: Default::default(), writer, rpc: OnceLock::new(), config,
-            reset: Mutex::default(), delivery: Mutex::default(), mode_switch: Default::default(), permission_request: Mutex::default(), pdf_bytes: Mutex::default(), activity: Mutex::default(), deadline: watch::Sender::new(None),
+            reset: Mutex::default(), permission_request: Mutex::default(), deadline: watch::Sender::new(None),
         })
     }
 
@@ -836,19 +818,15 @@ impl Shared {
         let mut mapper = self.mapper.locked();
         let (out, progress) = f(&mut mapper);
         let state = mapper.state();
-        let deadline = self.activity.locked().observe(mapper.activity_node(), mapper.retry(), state, mapper.stopping(), progress && mapper.turn_open());
-        self.deadline.send_if_modified(|current| {
-            if *current == deadline { return false }
-            *current = deadline;
-            true
-        });
+        let deadline = mapper.deadline(progress);
+        self.deadline.send_if_modified(|current| std::mem::replace(current, deadline) != deadline);
         self.state.send_replace(state);
         out
     }
 
     fn expire(&self, deadline: Deadline) -> bool {
         self.mapped(|mapper| {
-            if mapper.activity_node() != Some(deadline.turn) || mapper.stopping() || mapper.state() != SessionState::Running
+            if mapper.activity_node() != Some(deadline.turn)
                 || *self.deadline.borrow() != Some(deadline) || Instant::now() < deadline.at
             {
                 return false;
@@ -860,12 +838,11 @@ impl Shared {
         })
     }
 
-    async fn wait_for_stop(&self, turn: NodeId) {
+    async fn wait_for_mapper<T>(&self, check: impl Fn(&Mapper) -> Option<T>) -> Option<T> {
         let mut changes = self.state.subscribe();
-        while self.mapper.locked().stop_pending(turn) {
-            if changes.changed().await.is_err() {
-                return;
-            }
+        loop {
+            if let Some(value) = check(&self.mapper.locked()) { return Some(value) }
+            changes.changed().await.ok()?;
         }
     }
 
@@ -927,15 +904,7 @@ impl Inbound for Shared {
         let auth_changed = kind == "system" && msg["subtype"] == "init" && msg["mcp_servers"].is_array();
         match self.map_progress(|mapper| {
             if !mapper.accepts_frame(kind, &msg) { return (Ok(None), false); }
-            let mut delivery = self.delivery.locked();
             let foreground_init = kind == "system" && msg["subtype"] == "init" && msg["parent_tool_use_id"].is_null();
-            if foreground_init
-                && let Some(expected) = delivery.as_ref().and_then(|receipt| receipt.destination.as_deref())
-                && msg["session_id"] != expected
-            {
-                delivery.take();
-                return (mapper.timeout("Claude started a different session during recovered prompt delivery").map(|()| None), false);
-            }
             let progress = mapper.is_turn_progress(kind, &msg);
             let attaching = foreground_init && mapper.native_id().is_some() && mapper.confirmed_destination().is_none();
             let result = mapper.handle(msg);
@@ -943,17 +912,6 @@ impl Inbound for Shared {
                 && let Some(events) = &self.config.session_events
             {
                 let _ = events.send(SessionEvent::NativeTitleReady);
-            }
-            if foreground_init && let (Some(receipt), Some(id)) = (delivery.as_mut(), mapper.confirmed_destination()) {
-                receipt.destination.get_or_insert_with(|| id.to_owned());
-            }
-            if delivery.as_ref().is_some_and(|receipt| mapper.prompt_confirmed(&receipt.uuid))
-                && let Some(receipt) = delivery.take()
-            {
-                let _ = receipt.completion.send(());
-            }
-            if mapper.state() == SessionState::Closed || (kind == "result" && !mapper.turn_open()) {
-                delivery.take();
             }
             let progress = progress && result.is_ok();
             (result, progress)
@@ -1005,7 +963,7 @@ impl Inbound for Shared {
     }
 
     async fn on_closed(&self, status: Option<ExitStatus>, _stderr: &str) {
-        self.delivery.locked().take();
+        self.mapper.locked().abandon_receipt(None);
         let _ = tokio::time::timeout(Duration::from_secs(2), read_shell_tasks(self, true)).await;
         tracing::debug!(target: "claude", ?status, "Claude Code exited");
         if let Err(err) = self.mapped(Mapper::exited) {
@@ -1017,13 +975,14 @@ impl Inbound for Shared {
 async fn read_shell_tasks(shared: &Shared, final_read: bool) {
     let (session, tasks) = {
         let mapper = shared.mapper.locked();
-        (mapper.native_id().map(str::to_owned), mapper.shell_tasks(final_read))
+        let tasks = mapper.shell_tasks(final_read);
+        if tasks.is_empty() { return }
+        (mapper.native_id().map(str::to_owned), tasks)
     };
-    if tasks.is_empty() { return }
-    let root = task_output::Root::discover(&shared.config);
+    let source = task_output::Root::discover(&shared.config).zip(session);
     let reads = tokio::task::spawn_blocking(move || {
         tasks.into_iter().map(|poll| {
-            let text = root.as_ref().zip(session.as_deref()).and_then(|(root, session)| {
+            let text = source.as_ref().and_then(|(root, session)| {
                 let read = || root.read(session, &poll.task, poll.final_read, poll.cursor.as_ref());
                 match read() {
                     Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && poll.final_read => read().ok(),
@@ -1036,14 +995,7 @@ async fn read_shell_tasks(shared: &Shared, final_read: bool) {
     if let Ok(reads) = reads {
         let mut mapper = shared.mapper.locked();
         for (poll, chunk) in reads {
-            let result = if poll.final_read {
-                mapper.shell_output(poll, chunk.map(|chunk| chunk.text))
-            } else if let Some(chunk) = chunk {
-                mapper.shell_live_output(poll, chunk)
-            } else {
-                continue;
-            };
-            if let Err(err) = result {
+            if let Err(err) = mapper.shell_output(poll, chunk) {
                 tracing::warn!(%err, "could not record Claude background output");
             }
         }
@@ -1076,9 +1028,9 @@ enum PromptIntent {
 
 struct ClaudeSession {
     shared: Arc<Shared>,
-    rpc: Arc<StdioRpc<ClaudeControl>>,
+    rpc: Arc<StdioRpc>,
     models: Option<Vec<HarnessModel>>,
-    changes: tokio::sync::Mutex<()>,
+    changes: tokio::sync::Mutex<usize>,
     rename: tokio::sync::Mutex<()>,
     flags: tokio::sync::Mutex<()>,
 }
@@ -1086,14 +1038,9 @@ struct ClaudeSession {
 async fn watch_activity(
     mut deadline: watch::Receiver<Option<Deadline>>,
     shared: Weak<Shared>,
-    rpc: Weak<StdioRpc<ClaudeControl>>,
+    rpc: Weak<StdioRpc>,
 ) {
-    loop {
-        let current = *deadline.borrow_and_update();
-        let Some(current) = current else {
-            if deadline.changed().await.is_err() { return }
-            continue;
-        };
+    while let Ok(Some(current)) = deadline.wait_for(Option::is_some).await.map(|value| *value) {
         tokio::select! {
             _ = tokio::time::sleep_until(current.at) => {
                 let (Some(shared), Some(rpc)) = (shared.upgrade(), rpc.upgrade()) else { return };
@@ -1110,14 +1057,17 @@ async fn watch_activity(
 }
 
 impl ClaudeSession {
-    fn new(shared: Arc<Shared>, rpc: Arc<StdioRpc<ClaudeControl>>) -> Self {
+    fn new(shared: Arc<Shared>, rpc: Arc<StdioRpc>) -> Self {
         Self { shared, rpc, models: None, changes: Default::default(), rename: Default::default(), flags: Default::default() }
     }
 
+    fn app_permit(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        self.shared.app_gate.try_lock().map_err(|_| omgui_util_api::error::err(Errc::Busy, "An MCP app tool is running"))
+    }
+
     async fn apply_flags(&self, settings: Value) -> Result<()> {
-        if self.shared.config.delegated_access.is_some() {
-            return fail(Errc::Unsupported, "Delegated Claude launch settings cannot be changed in place");
-        }
+        Errc::Unsupported.reject_if(self.shared.config.delegated_access.is_some(),
+            "Delegated Claude launch settings cannot be changed in place")?;
         let result = tokio::time::timeout(Duration::from_secs(10), self.control("apply_flag_settings", json!({"settings": settings})))
             .await.map_err(|_| omgui_util_api::error::err(Errc::Timeout, "Claude Code did not apply the session settings within 10 seconds"))?;
         match result {
@@ -1196,8 +1146,7 @@ impl ClaudeSession {
                 fail(Errc::PermissionDenied, "Delegated Claude permissions are locked; reopen the session to lower access")
             };
         }
-        let _gate = self.shared.app_gate.try_lock().map_err(|_| omgui_util_api::error::err(Errc::Busy, "An MCP app tool is running"))?;
-        let _switch = self.shared.mode_switch.lock().await;
+        let _gate = self.app_permit()?;
         self.shared.mapper.locked().caller.begin_switch(requested);
         let (response, revision) = self.request_permission("set_permission_mode", json!({ "mode": requested })).await;
         let (response, revision, fallback, rejected) = match response {
@@ -1228,11 +1177,6 @@ impl ClaudeSession {
         startup_error(error, resumed, self.shared.mapper.locked().endpoint())
     }
 
-    async fn abort_startup(&self) {
-        self.rpc.kill();
-        self.rpc.shutdown(EXIT_GRACE).await;
-    }
-
     fn prompt_title(prompt: &Prompt) -> Option<&str> {
         if !prompt.attachments.is_empty() { return None; }
         let title = prompt.text.trim().strip_prefix("/rename")?;
@@ -1241,24 +1185,19 @@ impl ClaudeSession {
 
     async fn rename_title(&self, title: &str, source: Rename<'_>) -> Result<(), DeliveryError> {
         use DeliveryError::{Rejected, Uncertain};
-        if title.is_empty() {
-            return Err(Rejected(omgui_util_api::error::err(Errc::Parse, "Enter a Claude session title")));
-        }
+        Errc::Parse.reject_if(title.is_empty(), "Enter a Claude session title").map_err(Rejected)?;
         let until = Instant::now() + EXIT_GRACE;
         let _rename = tokio::time::timeout_at(until, self.rename.lock()).await
             .map_err(|_| Rejected(omgui_util_api::error::err(Errc::Busy, "A previous Claude rename is still pending")))?;
         let (revision, destination, request) = {
             let mut mapper = self.shared.mapper.locked();
-            if mapper.state() == SessionState::Closed {
-                return Err(Rejected(omgui_util_api::error::err(Errc::Closed, "the session is closed")));
-            }
+            Errc::Closed.reject_if(mapper.state() == SessionState::Closed, "the session is closed").map_err(Rejected)?;
             let destination = match source {
                 Rename::Live => None,
                 Rename::Recovered => Some(mapper.bind_recovered_control().map_err(Rejected)?),
                 Rename::Offline(expected) => {
-                    if mapper.confirmed_destination() != Some(expected) {
-                        return Err(Rejected(omgui_util_api::error::err(Errc::Conflict, "Claude has not confirmed the destination for the offline rename")));
-                    }
+                    Errc::Conflict.reject_if(mapper.confirmed_destination() != Some(expected),
+                        "Claude has not confirmed the destination for the offline rename").map_err(Rejected)?;
                     if mapper.title_revision() != 0 { return Ok(()) }
                     Some(expected.to_owned())
                 }
@@ -1271,73 +1210,57 @@ impl ClaudeSession {
         match tokio::time::timeout_at(until, request).await {
             Ok(Ok(_)) => {}
             Ok(Err(RpcError::Command { message, .. })) if message.trim().eq_ignore_ascii_case("unsupported control request subtype: rename_session") => {
-                if matches!(source, Rename::Recovered) {
-                    return Err(Rejected(omgui_util_api::error::err(Errc::Unsupported, "This Claude Code version cannot rename sessions")));
-                }
+                Errc::Unsupported.reject_if(matches!(source, Rename::Recovered),
+                    "This Claude Code version cannot rename sessions").map_err(Rejected)?;
             }
             Ok(Err(error @ RpcError::Command { .. })) => return Err(Rejected(control_error(error))),
             Ok(Err(error)) => return Err(Uncertain(control_error(error))),
             Err(_) => return Err(Uncertain(omgui_util_api::error::err(Errc::Timeout, "Claude did not acknowledge the session rename"))),
         }
         self.shared.mapped(|mapper| {
-            if destination.as_deref().is_some_and(|id| mapper.confirmed_destination() != Some(id)) {
-                return Err(Uncertain(omgui_util_api::error::err(Errc::Protocol, "Claude did not confirm the rename in this session")));
-            }
+            Errc::Protocol.reject_if(destination.as_deref().is_some_and(|id| mapper.confirmed_destination() != Some(id)),
+                "Claude did not confirm the rename in this session").map_err(Uncertain)?;
             mapper.acknowledge_title(revision, title).map_err(Uncertain)
         })
     }
 
     async fn enqueue_prompt(&self, prompt: Prompt, uuid: &str, intent: PromptIntent) -> Result<(), DeliveryError> {
-        let _change = self.changes.lock().await;
-        if self.state() == SessionState::Closed {
-            return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Closed, "the session is closed")));
-        }
-        let mut pdf_bytes = *self.shared.pdf_bytes.locked();
-        let previous_bytes = pdf_bytes;
+        use DeliveryError::{Rejected, Uncertain};
+        const RECOVERY_BUSY: &str = "Wait for the current turn to finish before sending the recovered draft";
+        let mut used_pdf_bytes = self.changes.lock().await;
+        Errc::Closed.reject_if(self.state() == SessionState::Closed, "the session is closed").map_err(Rejected)?;
+        let mut pdf_bytes = *used_pdf_bytes;
         let text = prompt.model_text();
         let content = if prompt.attachments.is_empty() {
             Value::String(text.into_owned())
         } else {
             let mut blocks = vec![json!({"type": "text", "text": text})];
-            blocks.extend(attachments::blocks(&prompt.attachments, &mut pdf_bytes).await.map_err(DeliveryError::Rejected)?);
+            blocks.extend(attachments::blocks(&prompt.attachments, &mut pdf_bytes).await.map_err(Rejected)?);
             Value::Array(blocks)
         };
-        let message = json!({"role": "user", "content": content});
-        if matches!(&intent, PromptIntent::Recovered(_)) && self.shared.mapper.locked().turn_open() {
-            return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Busy, "Wait for the current turn to finish before sending the recovered draft")));
-        }
-        if self.shared.mapper.locked().stopping() {
-            return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Busy, "the current turn is stopping")));
-        }
+        let recovered = matches!(&intent, PromptIntent::Recovered(_));
+        Errc::Busy.reject_if(recovered && self.shared.mapper.locked().turn_open(), RECOVERY_BUSY).map_err(Rejected)?;
+        Errc::Busy.reject_if(self.shared.mapper.locked().stopping(), "the current turn is stopping").map_err(Rejected)?;
         if !matches!(&intent, PromptIntent::Steer(_)) { self.background_agents().await; }
-        let mut sent = self.shared.pdf_bytes.locked();
-        let added = pdf_bytes - previous_bytes;
-        if *sent + added > attachments::PDF_SESSION_LIMIT {
-            return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Parse, "Claude PDF attachments are limited to 28 MB per session")));
-        }
         let mut submitted = false;
         let mut write = |line: &Value| -> Result<()> {
             self.shared.write(line)?;
-            *sent += added;
+            *used_pdf_bytes = pdf_bytes;
             submitted = true;
             Ok(())
         };
         self.shared.mapped(|mapper| -> Result<()> {
-            if mapper.state() == SessionState::Closed {
-                return fail(Errc::Closed, "the session is closed");
-            }
-            if mapper.stopping() {
-                return fail(Errc::Busy, "the current turn is stopping");
-            }
+            Errc::Closed.reject_if(mapper.state() == SessionState::Closed,
+                "the session is closed")?;
+            Errc::Busy.reject_if(mapper.stopping(), "the current turn is stopping")?;
             if let PromptIntent::Steer(turn) = &intent {
                 mapper.check_steer_turn(*turn)?;
             }
             let session_id = mapper.input_session_id();
-            let mut line = json!({"type": "user", "message": message, "parent_tool_use_id": null, "session_id": session_id, "uuid": uuid});
+            let mut line = json!({"type": "user", "message": {"role": "user"}, "parent_tool_use_id": null, "session_id": session_id, "uuid": uuid});
+            line["message"]["content"] = content;
             if mapper.turn_open() || mapper.has_pending_steers() {
-                if matches!(&intent, PromptIntent::Recovered(_)) {
-                    return fail(Errc::Busy, "Wait for the current turn to finish before sending the recovered draft");
-                }
+                Errc::Busy.reject_if(recovered, RECOVERY_BUSY)?;
                 line["priority"] = "next".into();
                 mapper.steer(prompt, uuid)?;
                 if let Err(error) = write(&line) {
@@ -1346,15 +1269,32 @@ impl ClaudeSession {
                 }
                 return Ok(());
             }
-            let evidence = if matches!(&intent, PromptIntent::Recovered(_)) { OpeningEvidence::Recovered } else { OpeningEvidence::Ordinary };
+            let evidence = match intent {
+                PromptIntent::Recovered(completion) => OpeningEvidence::Recovered {
+                    destination: (session_id != "default").then_some(session_id), completion,
+                },
+                _ => OpeningEvidence::Ordinary,
+            };
             mapper.submit_opening_prompt(&prompt, uuid, evidence, || write(&line))?;
-            if let PromptIntent::Recovered(completion) = intent {
-                *self.shared.delivery.locked() = Some(PromptReceipt {
-                    uuid: uuid.to_owned(), destination: (session_id != "default").then_some(session_id), completion,
-                });
-            }
             Ok(())
-        }).map_err(|error| if submitted { DeliveryError::Uncertain(error) } else { DeliveryError::Rejected(error) })
+        }).map_err(|error| if submitted { Uncertain(error) } else { Rejected(error) })
+    }
+
+    fn rewind_target<'a>(&self, binding: &RewindBinding, source: &'a Dom, user_index: usize, text: &str) -> Result<(NodeId, &'a str)> {
+        Errc::InvalidArgument.reject_if(!binding.matches_session(source, &self.shared.config.session_id),
+            "The rewind belongs to a different session or operation")?;
+        let mapper = self.shared.mapper.locked();
+        match mapper.state() {
+            SessionState::Idle if !mapper.has_pending_steers() => {}
+            SessionState::Closed => return fail(Errc::Closed, "The Claude session is closed"),
+            _ => return fail(Errc::Busy, "Wait for the Claude turn to finish before rewinding"),
+        }
+        Errc::Busy.reject_if(mapper.fork_pending(), "The Claude recovery fork has no distinct destination session yet")?;
+        let entry = rewind_prompt(binding, source, text)?.str_attr(attr::ID).filter(|id| Uuid::parse_str(id).is_ok())
+            .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "The rewind point lacks a native Claude message id"))?;
+        let turn = mapper.rewind_target(entry, binding.target, user_index)
+            .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "The native Claude rewind point is unavailable"))?;
+        Ok((turn, entry))
     }
 
     async fn reset_conversation(&self) -> Result<String> {
@@ -1392,10 +1332,7 @@ impl ClaudeSession {
             let _gate = gate;
             tokio::pin!(response);
             let deadline = async {
-                tokio::select! {
-                    _ = detached => {}
-                    _ = tokio::time::sleep(apps::CALL_TIMEOUT) => {}
-                }
+                let _ = tokio::time::timeout(apps::CALL_TIMEOUT, detached).await;
                 tokio::time::sleep(EXIT_GRACE).await;
             };
             tokio::select! {
@@ -1493,15 +1430,14 @@ impl HarnessSession for ClaudeSession {
             let _change = self.changes.lock().await;
             return self.rename(title.to_owned()).await.map_err(DeliveryError::Uncertain);
         }
-        let _gate = self.shared.app_gate.try_lock().map_err(|_| DeliveryError::Rejected(omgui_util_api::error::err(Errc::Busy, "An MCP app tool is running")))?;
+        let _gate = self.app_permit().map_err(DeliveryError::Rejected)?;
         self.enqueue_prompt(prompt, &Uuid::new_v4().to_string(), PromptIntent::Auto).await
     }
 
     async fn steer_with_delivery(&self, turn: NodeId, prompt: Prompt) -> Result<(), DeliveryError> {
-        if Self::prompt_title(&prompt).is_some() {
-            return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Unsupported, "Use Send or Queue for the /rename command.")));
-        }
-        let _gate = self.shared.app_gate.try_lock().map_err(|_| DeliveryError::Rejected(omgui_util_api::error::err(Errc::Busy, "An MCP app tool is running")))?;
+        Errc::Unsupported.reject_if(Self::prompt_title(&prompt).is_some(),
+            "Use Send or Queue for the /rename command.").map_err(DeliveryError::Rejected)?;
+        let _gate = self.app_permit().map_err(DeliveryError::Rejected)?;
         self.enqueue_prompt(prompt, &Uuid::new_v4().to_string(), PromptIntent::Steer(turn)).await
     }
 
@@ -1536,17 +1472,15 @@ impl HarnessSession for ClaudeSession {
         let uuid = Uuid::new_v4().to_string();
         let (completion, response) = oneshot::channel();
         {
-            let _gate = self.shared.app_gate.try_lock().map_err(|_| DeliveryError::Rejected(omgui_util_api::error::err(Errc::Busy, "An MCP app tool is running")))?;
+            let _gate = self.app_permit().map_err(DeliveryError::Rejected)?;
             self.enqueue_prompt(prompt, &uuid, PromptIntent::Recovered(completion)).await?;
         }
         let result = tokio::time::timeout(EXIT_GRACE, response).await;
         self.shared.mapped(|mapper| {
-            let mut pending = self.shared.delivery.locked();
-            if pending.as_ref().is_some_and(|receipt| receipt.uuid == uuid) { pending.take(); }
             if matches!(result, Ok(Ok(()))) || mapper.prompt_confirmed(&uuid) {
                 Ok(())
             } else {
-                mapper.abandon_receipt(&uuid);
+                mapper.abandon_receipt(Some(&uuid));
                 Err(DeliveryError::Uncertain(omgui_util_api::error::err(Errc::Protocol, "Claude did not confirm receiving the recovered prompt in this session")))
             }
         })
@@ -1570,19 +1504,17 @@ impl HarnessSession for ClaudeSession {
             let reason = match tokio::time::timeout_at(until, rpc.request_as(id, "interrupt", json!({}))).await {
                 Ok(Ok(_)) => {
                     shared.mapped(|mapper| mapper.acknowledge_stop(turn))?;
-                    if tokio::time::timeout_at(until, shared.wait_for_stop(turn)).await.is_ok() {
+                    let stopped = shared.wait_for_mapper(|mapper| (!mapper.stop_pending(turn)).then_some(()));
+                    if tokio::time::timeout_at(until, stopped).await.is_ok() {
                         return Ok(());
                     }
                     "Claude acknowledged the interrupt but did not finish the turn"
                 }
                 Ok(Err(error)) => {
-                    if !shared.mapped(|mapper| mapper.reject_stop(turn))? {
+                    if !shared.mapped(|mapper| mapper.reject_stop(turn)) {
                         return Ok(());
                     }
-                    return match error {
-                        RpcError::Command { message, .. } => fail(Errc::Protocol, message),
-                        other => Err(other.into()),
-                    };
+                    return Err(control_error(error));
                 }
                 Err(_) => "Claude did not acknowledge the interrupt",
             };
@@ -1620,9 +1552,8 @@ impl HarnessSession for ClaudeSession {
 
     async fn start_mcp_auth(&self, server: &str) -> Result<Option<McpAuthChallenge>> {
         let status = self.mcp_auth_status().await?;
-        if !status.required.iter().any(|name| name == server) {
-            return fail(Errc::Rejected, "This MCP server is no longer reporting that it needs sign-in");
-        }
+        Errc::Rejected.reject_if(!status.required.iter().any(|name| name == server),
+            "This MCP server is no longer reporting that it needs sign-in")?;
         let result = self.mcp_control("mcp_authenticate", json!({"serverName": server, "liveReply": true}), "Claude could not start MCP sign-in").await?;
         match result["authUrl"].as_str() {
             Some(url) if web_url(url).is_some() => Ok(Some(McpAuthChallenge {
@@ -1636,9 +1567,7 @@ impl HarnessSession for ClaudeSession {
 
     async fn finish_mcp_auth(&self, server: &str, callback: &str) -> Result<()> {
         let has_result = web_url(callback).is_some_and(|url| url.query_pairs().any(|(name, value)| matches!(name.as_ref(), "code" | "error") && !value.is_empty()));
-        if !has_result {
-            return fail(Errc::Parse, "Paste the full redirect URL from the browser");
-        }
+        Errc::Parse.reject_if(!has_result, "Paste the full redirect URL from the browser")?;
         self.mcp_control("mcp_oauth_callback_url", json!({"serverName": server, "callbackUrl": callback}),
             "Claude could not complete MCP sign-in. Paste the redirect URL from this attempt or start again").await?;
         Ok(())
@@ -1661,16 +1590,14 @@ impl HarnessSession for ClaudeSession {
         let gate = self.shared.app_gate.clone().try_lock_owned().map_err(|_| omgui_util_api::error::err(Errc::Busy, "An MCP app tool is running"))?;
         let app = self.shared.apps.borrow().iter().find(|app| app.result == result).cloned()
             .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "This MCP app is no longer available"))?;
-        if self.state() != SessionState::Idle {
-            return fail(Errc::Busy, "Wait for Claude to finish before calling an MCP app tool");
-        }
+        Errc::Busy.reject_if(self.state() != SessionState::Idle,
+            "Wait for Claude to finish before calling an MCP app tool")?;
         let (capabilities, in_plan) = {
             let mapper = self.shared.mapper.locked();
             (mapper.app_capabilities(), mapper.in_plan())
         };
-        if !capabilities.direct_call || in_plan {
-            return fail(Errc::Rejected, "Claude cannot run MCP app tools in this session mode");
-        }
+        Errc::Rejected.reject_if(!capabilities.direct_call || in_plan,
+            "Claude cannot run MCP app tools in this session mode")?;
         let permissions = capabilities.check_permissions.then_some((&self.shared.app_permissions, view));
         let gate = Arc::new(gate);
         apps::call(&self.shared.writer, &app, tool, arguments, &self.shared.config.disabled_tools, permissions,
@@ -1686,9 +1613,8 @@ impl HarnessSession for ClaudeSession {
     }
 
     async fn set_model(&self, selection: ModelSelection) -> Result<()> {
-        if selection.role.is_some() {
-            return fail(Errc::Unsupported, "claude-code doesn't support model roles");
-        }
+        Errc::Unsupported.reject_if(selection.role.is_some(),
+            "claude-code doesn't support model roles")?;
         let _flags = self.flags.lock().await;
         self.control("set_model", json!({"model": selection.model})).await?;
         let preference = self.shared.mapped(|mapper| {
@@ -1710,35 +1636,14 @@ impl HarnessSession for ClaudeSession {
     }
 
     async fn rewind_in_place(&self, binding: &RewindBinding, source: &Dom, user_index: usize, text: &str, record: &RewindRecorder) -> RewindOutcome {
-        let Ok(_gate) = self.shared.app_gate.try_lock() else {
-            return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::Busy, "An MCP app tool is running"));
+        let _gate = match self.app_permit() {
+            Ok(permit) => permit,
+            Err(error) => return RewindOutcome::Unchanged(error),
         };
-        let _change = self.changes.lock().await;
-        if !binding.matches_session(source, &self.shared.config.session_id) {
-            return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::InvalidArgument, "The rewind belongs to a different session or operation"));
-        }
-        {
-            let mapper = self.shared.mapper.locked();
-            match mapper.state() {
-                SessionState::Idle if !mapper.has_pending_steers() => {}
-                SessionState::Closed => return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::Closed, "The Claude session is closed")),
-                _ => return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::Busy, "Wait for the Claude turn to finish before rewinding")),
-            }
-        }
-        if self.shared.mapper.locked().fork_pending() {
-            return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::Busy, "The Claude recovery fork has no distinct destination session yet"));
-        }
-        let Some(selected) = source.get(binding.target).filter(|node| node.is_user_message()) else {
-            return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::NotFound, "The selected prompt is absent from the source session"));
-        };
-        if selected.text != text {
-            return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::InvalidArgument, "The selected prompt no longer matches the rewind draft"));
-        }
-        let Some(entry) = selected.str_attr(attr::ID).filter(|id| uuid::Uuid::parse_str(id).is_ok()) else {
-            return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::NotFound, "The rewind point lacks a native Claude message id"));
-        };
-        let Some(turn) = self.shared.mapper.locked().rewind_target(entry, binding.target, user_index) else {
-            return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::NotFound, "The native Claude rewind point is unavailable"));
+        let mut used_pdf_bytes = self.changes.lock().await;
+        let (turn, entry) = match self.rewind_target(binding, source, user_index, text) {
+            Ok(target) => target,
+            Err(error) => return RewindOutcome::Unchanged(error),
         };
         if user_index == 0 {
             let fork = match RecoveryFork::read(source) {
@@ -1755,21 +1660,19 @@ impl HarnessSession for ClaudeSession {
                 let error = omgui_util_api::error::err(Errc::Protocol, "Claude returned the source session ID when resetting the recovery fork");
                 return self.unknown_rewind(error).await;
             }
-            let receipt = RewindReceipt {
-                binding: binding.clone(), editor_text: text.to_owned(),
-                root_attrs: vec![
-                    (attr::NATIVE_ID.to_owned(), Some(id.clone())),
-                    (RESUME_AT_ATTR.to_owned(), None),
-                    (REWIND_RESET_ATTR.to_owned(), Some("true".to_owned())),
-                ],
+            let attrs = vec![
+                (attr::NATIVE_ID.to_owned(), Some(id.clone())),
+                (RESUME_AT_ATTR.to_owned(), None),
+                (REWIND_RESET_ATTR.to_owned(), Some("true".to_owned())),
+            ];
+            let receipt = match record_rewind(binding, text, attrs, record) {
+                Ok(receipt) => receipt,
+                Err(error) => return self.unknown_rewind(error).await,
             };
-            if let Err(error) = record(&receipt) {
-                return self.unknown_rewind(error).await;
-            }
             self.shared.rewind_apps(None);
             self.shared.mapped(|mapper| mapper.after_reset(id));
             self.shared.reset.locked().take();
-            *self.shared.pdf_bytes.locked() = 0;
+            *used_pdf_bytes = 0;
             return RewindOutcome::Confirmed(receipt);
         }
         let Some(earlier_user) = self.shared.mapper.locked().before_rewind(entry) else {
@@ -1788,13 +1691,11 @@ impl HarnessSession for ClaudeSession {
             return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::Rejected, "Claude declined the requested rewind"));
         }
         let cursor = self.shared.mapper.locked().rewind_cursor(turn, &earlier_user, response["precedingAssistantUuid"].as_str());
-        let receipt = RewindReceipt {
-            binding: binding.clone(), editor_text: text.to_owned(),
-            root_attrs: vec![(RESUME_AT_ATTR.to_owned(), Some(cursor.clone()))],
+        let attrs = vec![(RESUME_AT_ATTR.to_owned(), Some(cursor.clone()))];
+        let receipt = match record_rewind(binding, text, attrs, record) {
+            Ok(receipt) => receipt,
+            Err(error) => return self.unknown_rewind(error).await,
         };
-        if let Err(error) = record(&receipt) {
-            return self.unknown_rewind(error).await;
-        }
         self.shared.rewind_apps(Some(turn));
         self.shared.mapped(|mapper| mapper.after_rewind(turn, cursor));
         RewindOutcome::Confirmed(receipt)
@@ -1805,9 +1706,8 @@ impl HarnessSession for ClaudeSession {
             let mapper = self.shared.mapper.locked();
             (mapper.native_id().and_then(|id| uuid::Uuid::parse_str(id).ok()), mapper.transcript_tool(id).map(str::to_owned), mapper.workflow_member(id))
         };
-        if member.is_none() && !workflow::safe_id(id) {
-            return fail(Errc::InvalidArgument, "Invalid Claude subagent id");
-        }
+        Errc::InvalidArgument.reject_if(member.is_none() && !workflow::safe_id(id),
+            "Invalid Claude subagent id")?;
         let dir = match session {
             Some(session) => super::resume::native_path(&self.shared.config, session, super::resume::Artifact::Subagents).await,
             None => None,
@@ -1831,7 +1731,6 @@ impl HarnessSession for ClaudeSession {
     }
 
     async fn cancel_subagent(&self, id: &str) -> Result<bool> {
-        let mut changes = self.shared.state.subscribe();
         let execution = {
             let mapper = self.shared.mapper.locked();
             if mapper.subagent_status(id) != Some(JobStatus::Running) { return Ok(false) }
@@ -1839,24 +1738,15 @@ impl HarnessSession for ClaudeSession {
         };
         let stop = async {
             self.control("stop_task", json!({"task_id": id})).await?;
-            loop {
-                let (state, status) = {
-                    let mapper = self.shared.mapper.locked();
-                    if mapper.subagent_tool(id) != execution.as_deref() { return Ok(false) }
-                    (mapper.state(), mapper.subagent_status(id))
-                };
-                if state == SessionState::Closed {
-                    return fail(Errc::Closed, "Claude closed before confirming the task stop");
+            let closed = || omgui_util_api::error::err(Errc::Closed, "Claude closed before confirming the task stop");
+            self.shared.wait_for_mapper(|mapper| {
+                if mapper.subagent_tool(id) != execution.as_deref() { return Some(Ok(false)) }
+                if mapper.state() == SessionState::Closed { return Some(Err(closed())) }
+                match mapper.subagent_status(id) {
+                    Some(JobStatus::Running) => None,
+                    status => Some(Ok(status == Some(JobStatus::Cancelled))),
                 }
-                match status {
-                    Some(JobStatus::Cancelled) => return Ok(true),
-                    Some(JobStatus::Running) => {},
-                    _ => return Ok(false),
-                }
-                if changes.changed().await.is_err() {
-                    return fail(Errc::Closed, "Claude closed before confirming the task stop");
-                }
-            }
+            }).await.ok_or_else(closed)?
         };
         tokio::time::timeout(Duration::from_secs(2), stop).await
             .map_err(|_| omgui_util_api::error::err(Errc::Timeout, "Claude did not confirm the task stop within two seconds"))?
@@ -1865,9 +1755,8 @@ impl HarnessSession for ClaudeSession {
     async fn set_effort(&self, effort: String) -> Result<()> {
         let known = super::account::EFFORTS.contains(&effort.as_str())
             || self.models.iter().flatten().any(|model| model.efforts.contains(&effort));
-        if !known {
-            return fail(Errc::InvalidArgument, "Claude Code does not recognize this effort level");
-        }
+        Errc::InvalidArgument.reject_if(!known,
+            "Claude Code does not recognize this effort level")?;
         let _flags = self.flags.lock().await;
         self.apply_flags(json!({"effortLevel": effort})).await?;
         self.record_effort(Some(&effort), &self.settings().await)
@@ -1916,18 +1805,15 @@ impl HarnessSession for ClaudeSession {
 
     fn disconnect_reason(&self) -> Option<String> { self.rpc.disconnect_reason() }
 
-    async fn wait_closed(&self) {
-        let _ = self.shared.state.subscribe().wait_for(|state| *state == SessionState::Closed).await;
+    fn state_changes(&self) -> Option<watch::Receiver<SessionState>> {
+        Some(self.shared.state.subscribe())
     }
 
     fn has_pending_input(&self) -> bool {
         matches!(self.state(), SessionState::Running | SessionState::Waiting)
     }
 
-    async fn wait_idle(&self) -> Result<()> {
-        let _ = self.shared.state.subscribe().wait_for(|s| matches!(s, SessionState::Idle | SessionState::Closed)).await;
-        Ok(())
-    }
+    fn idle_after_close(&self, _sender_dropped: bool) -> Result<()> { Ok(()) }
 
     async fn shutdown(&self) -> Result<()> {
         let settled = self.shared.mapped(Mapper::close_cancelled);

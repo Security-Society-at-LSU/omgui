@@ -17,6 +17,7 @@
     "app/composition/web.ts",
     "app/host/appIdentity.ts",
     "app/host/data-dir.ts",
+    "app/host/login-path.ts",
     "app/host/main.ts",
     "app/host/notifications.ts",
     "app/host/platform.ts",

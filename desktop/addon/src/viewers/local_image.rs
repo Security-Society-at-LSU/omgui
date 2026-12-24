@@ -7,18 +7,15 @@ use napi::Result;
 use napi::bindgen_prelude::Buffer;
 use napi_derive::napi;
 use omgui_core_api::{Dom, attr};
+use omgui_surfaces::docs::Format;
 
-use crate::runtime::Lease;
-use omgui_napi::{operation_error, validate_session_id};
+use omgui_napi::{Operation, validate_session_id};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Unavailable { Missing, Disallowed, Unsupported }
 
 fn local_root<'a>(dom: &'a Dom, id: &str, owner: &str) -> Option<&'a Path> {
-    let root = dom.root()?;
-    if root.str_attr(attr::ID) != Some(id) || root.str_attr(attr::NODE) != Some(owner) {
-        return None;
-    }
+    let root = crate::owned_root(dom, id, owner)?;
     root.str_attr(attr::CWD).map(Path::new).filter(|path| path.is_absolute())
 }
 
@@ -26,11 +23,8 @@ async fn with_local_image<T: Send + 'static>(data_dir: String, id: String, targe
     run: impl FnOnce(Option<&Path>, &Path) -> T + Send + 'static) -> Result<T>
 {
     validate_session_id(&id)?;
-    let lease = Lease::acquire(data_dir).await?;
-    lease.load().await?;
-    lease.history(move |app| {
-        let app = app.expect("workspace loaded before reading local images");
-        let dom = app.snapshot(&id).map_err(|error| operation_error("Find local image session", error.message))?;
+    crate::with_application(data_dir, move |app| {
+        let dom = app.snapshot(&id).operation("Find local image session")?;
         Ok(run(local_root(&dom, &id, app.node()), Path::new(&target)))
     }).await
 }
@@ -60,7 +54,7 @@ pub struct SessionImage {
 pub(crate) async fn read_session_image(data_dir: String, id: String, target: String) -> Result<Option<SessionImage>> {
     with_local_image(data_dir, id, target, |root, target| {
         let (bytes, format, (width, height)) = read(root, target)?;
-        Some(SessionImage {bytes: Buffer::from(bytes), format: format.label().into(), width, height})
+        Some(SessionImage {bytes: Buffer::from(bytes), format: format.spec().name.into(), width, height})
     }).await
 }
 
@@ -73,49 +67,33 @@ const HEADER_BYTES: usize = 33;
 type ImageResult<T> = std::result::Result<T, Unavailable>;
 type Dimensions = (u32, u32);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Format { Png, Jpeg, WebP }
+fn image_format(target: &Path) -> Option<Format> {
+    Format::from_path(target).filter(|f| matches!(f, Format::Png | Format::Jpeg | Format::Webp))
+}
 
-impl Format {
-    fn for_target(target: &Path) -> Option<Self> {
-        let ext = target.extension()?;
-        if ext.eq_ignore_ascii_case("png") { Some(Self::Png) }
-        else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") { Some(Self::Jpeg) }
-        else if ext.eq_ignore_ascii_case("webp") { Some(Self::WebP) }
-        else { None }
+fn valid_header(format: Format, header: &[u8; HEADER_BYTES], len: usize) -> bool {
+    match format {
+        Format::Png => len >= 57 && valid_png_header(header),
+        Format::Jpeg => header.starts_with(b"\xff\xd8\xff"),
+        Format::Webp => header.starts_with(b"RIFF") && &header[8..12] == b"WEBP"
+            && matches!(&header[12..16], b"VP8 " | b"VP8L" | b"VP8X")
+            && !(&header[12..16] == b"VP8X" && header[20] & 0x02 != 0),
+        _ => false,
     }
+}
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::Png => "PNG",
-            Self::Jpeg => "JPEG",
-            Self::WebP => "WebP",
+fn dimensions(format: Format, bytes: &[u8]) -> Option<Dimensions> {
+    let (width, height) = match format {
+        Format::Png if is_still_png(bytes) => (u32_at(bytes, 16), u32_at(bytes, 20)),
+        Format::Jpeg => JpegDecoder::new(Cursor::new(bytes)).ok()?.dimensions(),
+        Format::Webp => {
+            let decoder = WebPDecoder::new(Cursor::new(bytes)).ok()?;
+            if decoder.has_animation() { return None; }
+            decoder.dimensions()
         }
-    }
-
-    fn valid_header(self, header: &[u8; HEADER_BYTES], len: usize) -> bool {
-        match self {
-            Self::Png => len >= 57 && valid_png_header(header),
-            Self::Jpeg => header.starts_with(b"\xff\xd8\xff"),
-            Self::WebP => header.starts_with(b"RIFF") && &header[8..12] == b"WEBP"
-                && matches!(&header[12..16], b"VP8 " | b"VP8L" | b"VP8X")
-                && !(&header[12..16] == b"VP8X" && header[20] & 0x02 != 0),
-        }
-    }
-
-    fn dimensions(self, bytes: &[u8]) -> Option<Dimensions> {
-        let (width, height) = match self {
-            Self::Png if is_still_png(bytes) => (u32_at(bytes, 16), u32_at(bytes, 20)),
-            Self::Png => return None,
-            Self::Jpeg => JpegDecoder::new(Cursor::new(bytes)).ok()?.dimensions(),
-            Self::WebP => {
-                let decoder = WebPDecoder::new(Cursor::new(bytes)).ok()?;
-                if decoder.has_animation() { return None; }
-                decoder.dimensions()
-            }
-        };
-        bounded_dimensions(width, height).then_some((width, height))
-    }
+        _ => return None,
+    };
+    bounded_dimensions(width, height).then_some((width, height))
 }
 
 fn bounded_dimensions(width: u32, height: u32) -> bool {
@@ -145,7 +123,7 @@ fn relative_target<'a>(root: &Path, target: &'a Path) -> ImageResult<&'a Path> {
 fn open_image(root: Option<&Path>, target: &Path) -> ImageResult<(File, [u8; HEADER_BYTES], usize, Format)> {
     let root = root.ok_or(Unavailable::Disallowed)?;
     let relative = relative_target(root, target)?;
-    let format = Format::for_target(target).ok_or(Unavailable::Unsupported)?;
+    let format = image_format(target).ok_or(Unavailable::Unsupported)?;
     let mut file = platform::open(root, relative).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound { Unavailable::Missing } else { Unavailable::Disallowed }
     })?;
@@ -156,23 +134,12 @@ fn open_image(root: Option<&Path>, target: &Path) -> ImageResult<(File, [u8; HEA
     let mut header = [0; HEADER_BYTES];
     let len = meta.len() as usize;
     file.read_exact(&mut header[..len.min(HEADER_BYTES)]).map_err(|_| Unavailable::Unsupported)?;
-    if !format.valid_header(&header, len) { return Err(Unavailable::Unsupported); }
+    if !valid_header(format, &header, len) { return Err(Unavailable::Unsupported); }
     Ok((file, header, len, format))
 }
 
 fn u32_at(bytes: &[u8], start: usize) -> u32 {
     u32::from_be_bytes(bytes[start..start + 4].try_into().expect("four bytes of checked PNG data"))
-}
-
-fn header_crc(bytes: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb88320 } else { 0 };
-        }
-    }
-    !crc
 }
 
 fn valid_png_header(header: &[u8; HEADER_BYTES]) -> bool {
@@ -187,7 +154,7 @@ fn valid_png_header(header: &[u8; HEADER_BYTES]) -> bool {
             _ => false,
         }
         && header[26] == 0 && header[27] == 0 && header[28] <= 1
-        && header_crc(&header[12..29]) == u32_at(header, 29)
+        && crc32fast::hash(&header[12..29]) == u32_at(header, 29)
 }
 
 fn is_still_png(bytes: &[u8]) -> bool {
@@ -213,14 +180,17 @@ fn probe(root: Option<&Path>, target: &Path) -> ImageResult<()> {
 }
 
 fn read(root: Option<&Path>, target: &Path) -> Option<(Vec<u8>, Format, Dimensions)> {
-    let (mut file, header, len, format) = open_image(root, target).ok()?;
-    let mut bytes = vec![0; len];
-    let header_len = len.min(HEADER_BYTES);
-    bytes[..header_len].copy_from_slice(&header[..header_len]);
-    file.read_exact(&mut bytes[header_len..]).ok()?;
-    if file.read(&mut [0]).ok()? != 0 { return None; }
-    let size = format.dimensions(&bytes)?;
+    let (file, header, len, format) = open_image(root, target).ok()?;
+    let bytes = read_bytes(file, len, &header[..len.min(HEADER_BYTES)])?;
+    let size = dimensions(format, &bytes)?;
     Some((bytes, format, size))
+}
+
+fn read_bytes(mut file: File, len: usize, header: &[u8]) -> Option<Vec<u8>> {
+    let mut bytes = vec![0; len];
+    bytes[..header.len()].copy_from_slice(header);
+    file.read_exact(&mut bytes[header.len()..]).ok()?;
+    (file.read(&mut [0]).ok()? == 0).then_some(bytes)
 }
 
 pub(crate) async fn session_document(data_dir: String, id: String, target: String) -> Result<Option<(std::path::PathBuf, Vec<u8>)>> {
@@ -228,18 +198,16 @@ pub(crate) async fn session_document(data_dir: String, id: String, target: Strin
         let root = root?;
         let relative = relative_target(root, target).ok()?;
         let path = root.join(relative);
-        if Format::for_target(target).is_some() {
+        if image_format(target).is_some() {
             return Some((path, read(Some(root), target)?.0));
         }
-        let format = omgui_surfaces::docs::Format::from_path(target)?;
-        let mut file = platform::open_scoped_file(root, relative).ok()?;
+        let format = Format::from_path(target)?;
+        let file = platform::open_scoped_file(root, relative).ok()?;
         let meta = file.metadata().ok()?;
         if !meta.is_file() || !(1..=MAX_BYTES).contains(&meta.len()) { return None; }
-        let mut bytes = vec![0; meta.len() as usize];
-        file.read_exact(&mut bytes).ok()?;
-        if file.read(&mut [0]).ok()? != 0 { return None; }
+        let bytes = read_bytes(file, meta.len() as usize, &[])?;
         if format.is_image() {
-            let (width, height) = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
+            let (width, height) = omgui_surfaces::pixels::image_size(&bytes).ok()?;
             if !bounded_dimensions(width, height) { return None; }
         }
         Some((path, bytes))
@@ -252,16 +220,16 @@ pub(crate) async fn session_path(data_dir: String, id: String, target: String) -
 
 #[cfg(test)]
 mod tests {
+    use omgui_fs::testing::{fixture_dir, fixture_file};
     use omgui_core::DomEdit;
     use super::*;
-    use omgui_core_api::{Draft, ElementKind};
+    use omgui_core_api::Draft;
+    use crate::runtime::test_host::session_root;
 
     #[test]
     fn journal_root_requires_local_identity_and_the_requested_session() {
         let mut dom = Dom::new();
-        let root = dom.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session,
-            [(attr::ID, omgui_core_api::Value::from("session-a")), (attr::NODE, "owner".into()),
-                (attr::HARNESS, "codex".into()), (attr::CREATED, 1i64.into())], ""), 1).unwrap().node;
+        let root = dom.commit(session_root("session-a", "codex", "owner", 1, []), 1).unwrap().node;
         assert_eq!(local_root(&dom, "session-a", "owner"), None);
         let folder = if cfg!(windows) { "C:\\workspace" } else { "/workspace" };
         dom.commit(Draft::set(root, attr::CWD, folder), 2).unwrap();
@@ -279,24 +247,18 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn image_requests_follow_the_recorded_local_session_and_recheck_the_file() {
-        use crate::runtime::test_host::{install_local, with_workspace};
+        use crate::runtime::test_host::with_local;
         use omgui_core_api::PatchSink;
         use std::fs;
 
-        with_workspace(async |dir| {
-            let app = install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
-            let project = Path::new(dir).join("project");
-            fs::create_dir(&project).unwrap();
+        with_local(async |dir, app| {
+            let project = fixture_dir(Path::new(dir).join("project"));
             fs::write(Path::new(dir).join("outside.png"), PNG).unwrap();
-            let image = project.join("orbit.png");
-            fs::write(&image, PNG).unwrap();
+            let image = fixture_file(project.join("orbit.png"), PNG);
             for (id, node) in [("mine", app.node()), ("remote", "other-owner")] {
                 let session = app.library().create(id).unwrap();
-                session.writer.commit_at(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-                    (attr::ID, omgui_core_api::Value::from(id)), (attr::NODE, node.into()),
-                    (attr::HARNESS, "codex".into()), (attr::CREATED, 1i64.into()),
-                    (attr::CWD, project.to_str().unwrap().into()),
-                ], ""), 1).unwrap();
+                let cwd = (attr::CWD, project.to_str().unwrap().into());
+                session.writer.commit_at(session_root(id, "codex", node, 1, [cwd]), 1).unwrap();
                 app.library().close(id).unwrap();
             }
 
@@ -322,17 +284,13 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn drive_absolute_images_use_the_recorded_root_for_probe_and_read() {
-        use std::fs;
         let temp = tempfile::tempdir().unwrap();
         let parent = omgui_exec::paths::canonicalize(temp.path()).unwrap();
         let scope = parent.join("session");
-        let sibling = parent.join("session-other");
-        fs::create_dir_all(scope.join("images")).unwrap();
-        fs::create_dir(&sibling).unwrap();
-        let inside = scope.join("images/orbit.png");
-        let outside = sibling.join("orbit.png");
-        fs::write(&inside, PNG).unwrap();
-        fs::write(&outside, PNG).unwrap();
+        let images = omgui_fs::testing::fixture_tree(scope.join("images"));
+        let sibling = fixture_dir(parent.join("session-other"));
+        let inside = fixture_file(images.join("orbit.png"), PNG);
+        let outside = fixture_file(sibling.join("orbit.png"), PNG);
 
         let backslash = inside.to_str().unwrap().replace('/', "\\");
         let slash = backslash.replace('\\', "/");
@@ -361,19 +319,15 @@ mod tests {
         use std::fs;
         let tmp = tempfile::tempdir().unwrap();
         let parent = tmp.path().canonicalize().unwrap();
-        let scope = parent.join("session");
-        let sibling = parent.join("session-other");
-        fs::create_dir(&scope).unwrap();
-        fs::create_dir(&sibling).unwrap();
+        let scope = fixture_dir(parent.join("session"));
+        let sibling = fixture_dir(parent.join("session-other"));
         let name = Path::new("orbit.png");
-        let outside = sibling.join(name);
-        fs::write(&outside, PNG).unwrap();
+        let outside = fixture_file(sibling.join(name), PNG);
         assert_eq!(probe(Some(&scope), name), Err(Unavailable::Missing));
         assert_eq!(probe(Some(&scope), &outside), Err(Unavailable::Disallowed));
         assert_eq!(probe(Some(&scope), Path::new("../session-other/orbit.png")), Err(Unavailable::Disallowed));
 
-        let absolute = scope.join(name);
-        fs::write(&absolute, PNG).unwrap();
+        let absolute = fixture_file(scope.join(name), PNG);
         assert_eq!(probe(Some(&scope), name), Ok(()));
         for path in [absolute.as_path(), Path::new("./orbit.png")] {
             let (bytes, format, size) = read(Some(&scope), path).unwrap();
@@ -386,7 +340,7 @@ mod tests {
         let mut bigger = PNG.to_vec();
         bigger[16..20].copy_from_slice(&4097u32.to_be_bytes());
         bigger[20..24].copy_from_slice(&4096u32.to_be_bytes());
-        let crc = header_crc(&bigger[12..29]);
+        let crc = crc32fast::hash(&bigger[12..29]);
         bigger[29..33].copy_from_slice(&crc.to_be_bytes());
         fs::write(&absolute, bigger).unwrap();
         assert_eq!(probe(Some(&scope), name), Err(Unavailable::Unsupported));
@@ -405,15 +359,15 @@ mod tests {
         use image::{ExtendedColorType, ImageEncoder, codecs::webp::WebPEncoder, codecs::jpeg::JpegEncoder};
         let scope = tempfile::tempdir().unwrap();
         let root = scope.path().canonicalize().unwrap();
-        for (name, format) in [("diagram.JPEG", Format::Jpeg), ("diagram.webp", Format::WebP)] {
+        for (name, format) in [("diagram.JPEG", Format::Jpeg), ("diagram.webp", Format::Webp)] {
             let target = Path::new(name);
             let absolute = root.join(target);
             let mut encoded = Vec::new();
             let pixels = [127; 18];
             match format {
                 Format::Jpeg => JpegEncoder::new(&mut encoded).write_image(&pixels, 3, 2, ExtendedColorType::Rgb8),
-                Format::WebP => WebPEncoder::new_lossless(&mut encoded).write_image(&pixels, 3, 2, ExtendedColorType::Rgb8),
-                Format::Png => unreachable!(),
+                Format::Webp => WebPEncoder::new_lossless(&mut encoded).write_image(&pixels, 3, 2, ExtendedColorType::Rgb8),
+                _ => unreachable!(),
             }.unwrap();
             assert_eq!(probe(Some(&root), target), Err(Unavailable::Missing));
             fs::write(&absolute, &encoded).unwrap();
@@ -443,10 +397,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let parent = tmp.path().canonicalize().unwrap();
         let scope = parent.join("scope");
-        let outside = parent.join("outside");
-        let sub = scope.join("sub");
-        fs::create_dir_all(&sub).unwrap();
-        fs::create_dir(&outside).unwrap();
+        let sub = omgui_fs::testing::fixture_tree(scope.join("sub"));
+        let outside = fixture_dir(parent.join("outside"));
         let name = Path::new("sub/orbit.png");
         fs::write(scope.join(name), PNG).unwrap();
         fs::write(outside.join("orbit.png"), PNG).unwrap();

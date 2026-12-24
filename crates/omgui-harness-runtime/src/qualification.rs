@@ -2,7 +2,9 @@ use crate::{DelegationSupport, LevelStatus, SessionConfig};
 use omgui_base_api::delegation::AccessLevel;
 use omgui_util_api::error::{Errc, Result};
 #[cfg(any(test, feature = "testing"))]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+#[cfg(any(test, feature = "testing"))]
+use omgui_util_api::LockExt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Os { Linux, Windows, Macos, Other }
@@ -95,9 +97,23 @@ pub fn qualify(harness: &str, agent: Option<&str>, version: &str) -> Qualificati
 }
 
 fn matched_profile(os: Os, harness: &str, agent: Option<&str>, version: &str) -> Option<Profile> {
-    candidate(os, harness, agent)
-        .filter(|profile| matches_version(&profile.versions, version))
-        .or_else(|| shipped(os, harness, agent).find(|profile| matches_version(&profile.versions, version)).cloned())
+    let matches = |profile: &Profile| match &profile.versions {
+        Versions::Exact(line) => line.as_ref() == version,
+        Versions::Range { min, below } => parse_version(version).is_some_and(|found| found >= *min && found < *below),
+    };
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(profile) = CANDIDATES.locked().iter()
+        .rfind(|profile| profile.os == os && profile.harness == harness && profile.agent == agent)
+        .filter(|profile| matches(profile))
+    {
+        return Some(Profile::clone(profile));
+    }
+    shipped(os, harness, agent).find(|profile| matches(profile)).cloned()
+}
+
+fn unqualified(os: Os, harness: &str, version: &str) -> String {
+    let separator = if version.is_empty() { "" } else { " " };
+    format!("{}{separator}{version} on {} has not been qualified for delegated access", display_harness(harness), display_os(os))
 }
 
 pub fn qualify_on(os: Os, harness: &str, agent: Option<&str>, version: &str) -> Qualification {
@@ -105,46 +121,7 @@ pub fn qualify_on(os: Os, harness: &str, agent: Option<&str>, version: &str) -> 
     if let Some(profile) = matched_profile(os, harness, agent, version) {
         return Qualification::Available(profile);
     }
-    let name = display_harness(harness);
-    let os = display_os(os);
-    Qualification::Unavailable(if version.is_empty() {
-        format!("{name} on {os} has not been qualified for delegated access")
-    } else {
-        format!("{name} {version} on {os} has not been qualified for delegated access")
-    })
-}
-
-fn matches_version(versions: &Versions, version: &str) -> bool {
-    match versions {
-        Versions::Exact(line) => line.as_ref() == version,
-        Versions::Range { min, below } => parse_range_version(version).is_some_and(|found| found >= *min && found < *below),
-    }
-}
-
-fn parse_range_version(version: &str) -> Option<(u64, u64, u64)> {
-    parse_version(version)
-}
-
-#[cfg(any(test, feature = "testing"))]
-static CANDIDATES: Mutex<Vec<(u64, Profile)>> = Mutex::new(Vec::new());
-#[cfg(any(test, feature = "testing"))]
-static NEXT_CANDIDATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-#[cfg(any(test, feature = "testing"))]
-fn candidate(os: Os, harness: &str, agent: Option<&str>) -> Option<Profile> {
-    CANDIDATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter()
-        .rev().find(|(_, profile)| profile.os == os && profile.harness == harness && profile.agent == agent)
-        .map(|(_, profile)| profile.clone())
-}
-
-#[cfg(not(any(test, feature = "testing")))]
-fn candidate(_: Os, _: &str, _: Option<&str>) -> Option<Profile> { None }
-
-fn parsed_version(harness: &str, version: &str) -> bool {
-    if harness == "antigravity" {
-        return parse_version(version).is_some();
-    }
-    omgui_exec::exec::parse_version(version).is_some()
+    Qualification::Unavailable(unqualified(os, harness, version))
 }
 
 pub fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
@@ -167,43 +144,48 @@ fn range_number(text: &str) -> Option<(u64, &str)> {
 }
 
 pub fn support(os: Os, harness: &str, agent: Option<&str>, version: Option<&str>, native: impl Fn(AccessLevel) -> Option<(String, AccessLevel)>) -> DelegationSupport {
-    if os == Os::Other {
-        return DelegationSupport::unsupported(&format!("{} on {} has not been qualified for delegated access", display_harness(harness), display_os(os)));
+    let version = version.unwrap_or_default().trim_end_matches(['\r', '\n']);
+    if os == Os::Other || version.is_empty() {
+        return DelegationSupport::unsupported(&unqualified(os, harness, ""));
     }
-    let Some(version) = version.map(|version| version.trim_end_matches(['\r', '\n'])).filter(|version| !version.is_empty()) else {
-        return DelegationSupport::unsupported(&format!("{} on {} has not been qualified for delegated access", display_harness(harness), display_os(os)));
+    let identified = match harness {
+        "antigravity" => parse_version(version).is_some(),
+        _ => omgui_exec::exec::parse_version(version).is_some(),
     };
-    if !parsed_version(harness, version) {
+    if !identified {
         return DelegationSupport::unsupported(&format!("Could not identify the {} version", display_harness(harness)));
     }
     let profile = matched_profile(os, harness, agent, version);
-    let unlisted = format!("{} {} on {} has not been qualified for delegated access", display_harness(harness), version, display_os(os));
+    let unlisted = std::cell::LazyCell::new(|| unqualified(os, harness, version));
     DelegationSupport(AccessLevel::ALL.map(|level| {
         if profile.as_ref().is_some_and(|profile| profile.target.contains(&level)) {
             return LevelStatus::Verified;
         }
         match native(level) {
             Some((caveat, effective)) => LevelStatus::Unverified { caveat, effective },
-            None => LevelStatus::Unsupported { reason: unlisted.clone() },
+            None => LevelStatus::Unsupported { reason: (*unlisted).clone() },
         }
     }))
 }
 
 #[cfg(any(test, feature = "testing"))]
-pub struct CandidateGuard(u64);
+static CANDIDATES: Mutex<Vec<Arc<Profile>>> = Mutex::new(Vec::new());
+
+#[cfg(any(test, feature = "testing"))]
+pub struct CandidateGuard(Arc<Profile>);
 
 #[cfg(any(test, feature = "testing"))]
 impl Drop for CandidateGuard {
     fn drop(&mut self) {
-        CANDIDATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(id, _)| *id != self.0);
+        CANDIDATES.locked().retain(|profile| !Arc::ptr_eq(profile, &self.0));
     }
 }
 
 #[cfg(any(test, feature = "testing"))]
 pub fn install_candidate(profile: Profile) -> CandidateGuard {
-    let id = NEXT_CANDIDATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    CANDIDATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((id, profile));
-    CandidateGuard(id)
+    let guard = CandidateGuard(Arc::new(profile));
+    CANDIDATES.locked().push(guard.0.clone());
+    guard
 }
 
 #[cfg(test)]
@@ -236,27 +218,27 @@ mod tests {
 
     #[test]
     fn native_cli_profiles_match_their_exact_platform_and_version() {
-        assert!(shipped(Os::Macos, "claude-code", None).next().is_none());
-        assert!(shipped(Os::Macos, "codex", None).next().is_none());
-        assert_eq!(shipped(Os::Linux, "claude-code", None).next().unwrap().target, ALL);
-        assert_eq!(shipped(Os::Linux, "codex", None).next().unwrap().target, CODEX_TARGET);
         let windows = |harness, version| qualify_on(Os::Windows, harness, None, version).available().map(|profile| profile.target);
-        assert_eq!(windows("claude-code", "2.1.353 (Claude Code)"), Some(ALL));
-        assert_eq!(windows("codex", "codex-cli 0.179.0"), Some(CODEX_TARGET));
+        for (harness, linux, linux_target, win, win_target) in [
+            ("claude-code", "2.1.346 (Claude Code)", ALL, "2.1.353 (Claude Code)", ALL),
+            ("codex", "codex-cli 0.177.3", CODEX_TARGET, "codex-cli 0.179.0", CODEX_TARGET),
+        ] {
+            assert!(shipped(Os::Macos, harness, None).next().is_none());
+            assert_eq!(shipped(Os::Linux, harness, None).next().unwrap().target, linux_target);
+            assert_eq!(windows(harness, win), Some(win_target));
+            assert!(matches!(qualify_on(Os::Windows, harness, None, linux), Qualification::Unavailable(reason) if reason.contains("Windows")));
+        }
         assert_eq!(windows("antigravity", "1.6.1"), Some(&[AccessLevel::Edits, AccessLevel::Full][..]));
         assert_eq!(windows("antigravity", "1.5.30"), Some(ALL), "the verified 1.5.x window still applies");
         assert!(windows("antigravity", "1.6.0").is_none() && windows("antigravity", "1.6.2").is_none());
-        assert!(matches!(qualify_on(Os::Windows, "claude-code", None, "2.1.346 (Claude Code)"), Qualification::Unavailable(reason) if reason.contains("Windows")));
-        assert!(matches!(qualify_on(Os::Windows, "codex", None, "codex-cli 0.177.3"), Qualification::Unavailable(reason) if reason.contains("Windows")));
     }
 
     #[test]
     fn an_unknown_os_matches_no_profile() {
-        assert!(shipped(Os::Other, "antigravity", None).next().is_none());
-        assert!(shipped(Os::Other, "claude-code", None).next().is_none());
-        assert!(shipped(Os::Other, "codex", None).next().is_none());
-        assert!(matches!(qualify_on(Os::Other, "codex", None, "codex-cli 0.177.3"), Qualification::Unavailable(reason) if !reason.contains("Linux")));
-        assert!(matches!(qualify_on(Os::Other, "antigravity", None, "1.5.25"), Qualification::Unavailable(_)));
+        for (harness, version) in [("antigravity", "1.5.25"), ("claude-code", "2.1.346 (Claude Code)"), ("codex", "codex-cli 0.177.3")] {
+            assert!(shipped(Os::Other, harness, None).next().is_none());
+            assert!(matches!(qualify_on(Os::Other, harness, None, version), Qualification::Unavailable(reason) if !reason.contains("Linux")));
+        }
     }
 
     #[test]
@@ -267,7 +249,9 @@ mod tests {
         };
         assert!(matches!(qualify_on(Os::Windows, "codex", None, "codex-cli 0.172.0"), Qualification::Unavailable(_)));
         {
+            let older = install_candidate(Profile { evidence: "older", ..profile() });
             let _guard = install_candidate(profile());
+            drop(older);
             let Qualification::Available(profile) = qualify_on(Os::Windows, "codex", None, "codex-cli 0.172.0\r\n") else { panic!("candidate must qualify") };
             assert_eq!(profile.evidence, "test");
             assert_eq!(qualify_on(Os::Windows, "codex", None, "codex-cli 0.173.0").unavailable(),

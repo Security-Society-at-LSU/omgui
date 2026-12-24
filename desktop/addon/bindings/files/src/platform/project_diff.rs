@@ -2,36 +2,47 @@ use napi::{Error, Result};
 use napi_derive::napi;
 
 #[cfg(any(target_os = "linux", windows))]
-use omgui_project_files::Root;
-#[cfg(any(target_os = "linux", windows))]
-use std::path::Path;
+use {omgui_project_files::Root, std::io};
+#[cfg(windows)]
+use std::io::Read;
 #[cfg(target_os = "linux")]
 use {
     rustix::fs::{AtFlags, CWD, OFlags, linkat},
     std::os::fd::IntoRawFd,
+};
+#[cfg(target_os = "macos")]
+use {
+    omgui_project_files::diff::{DiffError, DiffSession, REQUEST_TIMEOUT, read_limited, snapshot},
+    std::{path::Path, sync::Arc, time::{Duration, Instant}},
 };
 
 #[napi]
 pub struct DiffProjectRoot {
     #[cfg(any(target_os = "linux", windows))]
     root: Option<Root>,
+    #[cfg(target_os = "macos")]
+    session: Arc<DiffSession>,
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(not(target_os = "macos"))]
+#[napi]
 impl DiffProjectRoot {
-    fn root(&self) -> Result<&Root> {
-        self.root.as_ref().ok_or_else(|| Error::from_reason("The project directory is closed."))
+    #[napi]
+    pub fn close(&mut self) {
+        #[cfg(any(target_os = "linux", windows))]
+        { self.root = None; }
     }
-}
 
-#[cfg(any(target_os = "linux", windows))]
-fn confined<T>(result: std::io::Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(Error::from_reason(format!(
-            "Git metadata and files must be stored inside the project without redirects: {error}"
-        ))),
+    #[cfg(any(target_os = "linux", windows))]
+    fn confined<T>(&self, access: impl FnOnce(&Root) -> io::Result<T>) -> Result<Option<T>> {
+        let root = self.root.as_ref().ok_or_else(|| Error::from_reason("The project directory is closed."))?;
+        match access(root) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::from_reason(format!(
+                "Git metadata and files must be stored inside the project without redirects: {error}"
+            ))),
+        }
     }
 }
 
@@ -40,8 +51,7 @@ fn confined<T>(result: std::io::Result<T>) -> Result<Option<T>> {
 impl DiffProjectRoot {
     #[napi]
     pub fn open(&self, segments: Vec<String>, directory: bool) -> Result<Option<i32>> {
-        let root = self.root()?;
-        confined(if directory {
+        self.confined(|root| if directory {
             root.open_relative(&segments, OFlags::RDONLY | OFlags::DIRECTORY).map(IntoRawFd::into_raw_fd)
         } else {
             root.file(&segments).map(IntoRawFd::into_raw_fd)
@@ -49,12 +59,64 @@ impl DiffProjectRoot {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[napi(object)]
+pub struct DiffProjectEntry {
+    pub name: String,
+    pub kind: String,
+}
+
+#[cfg(target_os = "macos")]
+async fn in_session<T: Send + 'static>(
+    session: &Arc<DiffSession>,
+    work: impl FnOnce(&DiffSession) -> std::result::Result<T, DiffError> + Send + 'static,
+) -> Result<T> {
+    let session = session.clone();
+    tokio::task::spawn_blocking(move || work(&session)).await
+        .map_err(|_| Error::from_reason("Could not read the project for the diff viewer"))?
+        .map_err(|error| Error::from_reason(error.to_string()))
+}
+
+#[cfg(target_os = "macos")]
 #[napi]
 impl DiffProjectRoot {
     #[napi]
-    pub fn close(&mut self) {
-        #[cfg(any(target_os = "linux", windows))]
-        { self.root = None; }
+    pub async fn directory(&self, segments: Vec<String>) -> Result<bool> {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        in_session(&self.session, move |session| session.directory(segments, deadline)).await
+    }
+
+    #[napi]
+    pub async fn list(&self, segments: Vec<String>, limit: u32, remaining_ms: f64) -> Result<Vec<DiffProjectEntry>> {
+        if remaining_ms.is_nan() || remaining_ms <= 0.0 {
+            return Err(Error::from_reason("This project exceeds the diff viewer’s traversal limit."));
+        }
+        let deadline = Instant::now() + Duration::from_secs_f64((remaining_ms / 1000.0).min(3600.0));
+        let entries = in_session(&self.session, move |session| session.list(segments, limit as usize, deadline)).await?;
+        Ok(entries.into_iter().map(|entry| DiffProjectEntry { name: entry.name, kind: entry.kind.as_str().to_owned() }).collect())
+    }
+
+    #[napi]
+    pub async fn read(&self, segments: Vec<String>, limit: u32) -> Result<Option<napi::bindgen_prelude::Buffer>> {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let bytes = in_session(&self.session, move |session| {
+            session.open_file(segments, deadline)?.map(|file| read_limited(&file, limit as usize)).transpose()
+        }).await?;
+        Ok(bytes.map(Into::into))
+    }
+
+    #[napi]
+    pub async fn snapshot(&self, segments: Vec<String>, target: String, remaining: u32) -> Result<Option<u32>> {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        in_session(&self.session, move |session| {
+            let Some(file) = session.open_file(segments, deadline)? else { return Ok(None) };
+            snapshot(&file, Path::new(&target), u64::from(remaining)).map(|copied| Some(copied as u32))
+        }).await
+    }
+
+    #[napi]
+    pub fn close(&self) {
+        self.session.close();
     }
 }
 
@@ -71,76 +133,68 @@ pub struct DiffProjectEntry {
 impl DiffProjectRoot {
     #[napi]
     pub fn directory(&self, segments: Vec<String>) -> Result<bool> {
-        Ok(confined(self.root()?.open_relative(&segments, true))?.is_some())
+        Ok(self.confined(|root| root.open_relative(&segments, true))?.is_some())
     }
 
     #[napi]
     pub fn list(&self, segments: Vec<String>, limit: u32) -> Result<Vec<DiffProjectEntry>> {
-        let entries = confined(self.root()?.diff_entries(&segments, limit as usize))?.unwrap_or_default();
-        Ok(entries.into_iter().map(|(name, directory, link)| DiffProjectEntry { name, directory, link }).collect())
+        let entry = |name, directory, link| DiffProjectEntry { name, directory, link };
+        Ok(self.confined(|root| root.diff_entries(&segments, limit as usize, entry))?.unwrap_or_default())
     }
 
     #[napi]
     pub async fn read(&self, segments: Vec<String>, limit: u32) -> Result<Option<napi::bindgen_prelude::Buffer>> {
-        use std::io::Read;
-        let Some(file) = confined(self.root()?.open_relative(&segments, false))? else { return Ok(None) };
+        let Some(file) = self.confined(|root| root.open_relative(&segments, false))? else { return Ok(None) };
         omgui_napi::blocking(move || {
             let mut bytes = Vec::new();
             file.take(u64::from(limit) + 1).read_to_end(&mut bytes)?;
-            if bytes.len() > limit as usize {
-                return Err(Error::from_reason("Git metadata is too large to inspect."));
-            }
-            Ok(Some(bytes.into()))
+            (bytes.len() <= limit as usize).then(|| Some(bytes.into()))
+                .ok_or_else(|| Error::from_reason("Git metadata is too large to inspect."))
         }).await
     }
 
     #[napi]
-    pub async fn snapshot(&self, segments: Vec<String>, target: String, remaining: u32) -> Result<u32> {
-        use std::io::{Read, copy};
-        let Some(file) = confined(self.root()?.open_relative(&segments, false))? else { return Ok(0) };
+    pub async fn snapshot(&self, segments: Vec<String>, target: String, remaining: u32) -> Result<Option<u32>> {
+        let Some(file) = self.confined(|root| root.open_relative(&segments, false))? else { return Ok(None) };
         omgui_napi::blocking(move || {
             let limit = u64::from(remaining);
-            let too_large = || Error::from_reason("This repository exceeds the diff snapshot copy limit.");
-            if file.metadata()?.len() > limit {
-                return Err(too_large());
-            }
+            let checked_size = |size: u64| (size <= limit).then_some(size as u32)
+                .ok_or_else(|| Error::from_reason("This repository exceeds the diff snapshot copy limit."));
+            checked_size(file.metadata()?.len())?;
             let mut output = std::fs::File::create_new(target)?;
-            let copied = copy(&mut file.take(limit + 1), &mut output)?;
-            if copied > limit { return Err(too_large()); }
-            Ok(copied as u32)
+            checked_size(io::copy(&mut file.take(limit + 1), &mut output)?).map(Some)
         }).await
     }
 }
 
 #[napi]
 pub fn open_diff_project_root(root: String) -> Result<DiffProjectRoot> {
-    #[cfg(any(target_os = "linux", windows))]
-    {
-        let root = Root::open(Path::new(&root))
-            .map_err(|error| Error::from_reason(format!("Could not open the project without redirects: {error}")))?;
-        Ok(DiffProjectRoot { root: Some(root) })
-    }
-    #[cfg(not(any(target_os = "linux", windows)))]
-    {
-        let _ = root;
-        Err(Error::from_reason("Project diff is only supported on Linux and Windows."))
+    cfg_select! {
+        any(target_os = "linux", windows) => Root::open(root.as_ref())
+            .map(|root| DiffProjectRoot { root: Some(root) })
+            .map_err(|error| Error::from_reason(format!("Could not open the project without redirects: {error}"))),
+        target_os = "macos" => DiffSession::open(root.as_ref())
+            .map(|session| DiffProjectRoot { session: Arc::new(session) })
+            .map_err(|error| Error::from_reason(error.to_string())),
+        _ => {
+            let _ = root;
+            Err(Error::from_reason("Project diff is only supported on Linux, macOS and Windows."))
+        }
     }
 }
 
 #[napi]
 pub fn link_diff_project_file(fd: i32, target: String) -> Result<bool> {
-    #[cfg(target_os = "linux")]
-    {
-        match linkat(CWD, format!("/proc/self/fd/{fd}"), CWD, target, AtFlags::SYMLINK_FOLLOW) {
+    cfg_select! {
+        target_os = "linux" => match linkat(CWD, format!("/proc/self/fd/{fd}"), CWD, target, AtFlags::SYMLINK_FOLLOW) {
             Ok(()) => Ok(true),
             Err(rustix::io::Errno::XDEV | rustix::io::Errno::PERM | rustix::io::Errno::OPNOTSUPP) => Ok(false),
             Err(error) => Err(Error::from_reason(format!("Could not create the Git diff snapshot: {error}"))),
+        },
+        _ => {
+            let _ = (fd, target);
+            Err(Error::from_reason("Project diff is only supported on Linux."))
         }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (fd, target);
-        Err(Error::from_reason("Project diff is only supported on Linux."))
     }
 }
 
@@ -148,25 +202,23 @@ pub fn link_diff_project_file(fd: i32, target: String) -> Result<bool> {
 mod tests {
     use super::*;
     use std::{fs, os::fd::AsRawFd, os::unix::fs::symlink};
+    use omgui_napi::test_host::expect_message;
 
     #[test]
     fn diff_root_distinguishes_missing_paths_from_redirects_and_closed_handles() {
         let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().canonicalize().unwrap();
-        let checkout = base.join("checkout");
-        fs::create_dir(&checkout).unwrap();
-        symlink(&base, checkout.join(".git")).unwrap();
+        let checkout = temp.path().canonicalize().unwrap();
+        symlink("..", checkout.join(".git")).unwrap();
         let mut root = open_diff_project_root(checkout.to_str().unwrap().into()).unwrap();
         assert_eq!(root.open(vec!["missing".into()], false).unwrap(), None);
-        assert!(root.open(vec![".git".into()], true).unwrap_err().reason.contains("without redirects"));
+        expect_message(root.open(vec![".git".into()], true), "without redirects");
         root.close();
-        assert!(root.open(vec!["missing".into()], false).unwrap_err().reason.contains("closed"));
+        expect_message(root.open(vec!["missing".into()], false), "closed");
     }
 
     #[test]
     fn snapshot_links_the_open_file_even_after_a_worktree_replacement() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("index");
+        let (temp, path) = omgui_fs::testing::temporary_path("index");
         let snapshot = temp.path().join("snapshot");
         fs::write(&path, "original").unwrap();
         let file = fs::File::open(&path).unwrap();

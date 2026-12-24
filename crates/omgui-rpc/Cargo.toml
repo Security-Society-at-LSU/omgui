@@ -11,6 +11,9 @@ omgui-harness-api.workspace = true
 omgui-exec = { workspace = true, features = ["process"] }
 omgui-util-api.workspace = true
 async-trait.workspace = true
+futures.workspace = true
+process-wrap = { version = "11", default-features = false, features = ["tokio1"] }
+scopeguard = "1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -23,10 +26,7 @@ testing = []
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[target.'cfg(windows)'.dependencies]
-process-wrap = { version = "11", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "creation-flags"] }
-
 [dev-dependencies]
-futures.workspace = true
+omgui-fs = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true

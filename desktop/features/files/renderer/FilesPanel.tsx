@@ -5,6 +5,7 @@ import {useDomainResource} from '../../../ui/useDomainResource';
 
 const rootPath: string[] = [];
 const unavailable = 'Project folder is unavailable.';
+const helperMissing = 'Oh My GUI is missing its Files helper. Reinstall the app.';
 const listStyle: CSSProperties = {margin: 0, listStyle: 'none'};
 const nestedListStyle: CSSProperties = {
   ...listStyle, borderInlineStart: 'thin solid var(--color-border)',
@@ -50,7 +51,7 @@ const Directory = memo(function Directory({session, project, path, onOpen}: Brow
   if (error !== undefined || listing?.status !== 'directory') {
     const missing = error !== undefined ? !path.length : listing?.status === 'unavailable';
     return <>
-      <FileMessage error>{missing ? unavailable : 'Could not list this folder.'}</FileMessage>
+      <FileMessage error>{listing?.status === 'helperMissing' ? helperMissing : missing ? unavailable : 'Could not list this folder.'}</FileMessage>
       <Button label="Retry listing files" size="sm" variant="ghost" onClick={retry} />
     </>;
   }
@@ -75,6 +76,7 @@ export function ProjectFilePreview({session, path, project}: {session: string; p
     {error !== undefined || status === 'inaccessible' ? <FileMessage error>Could not read this file.</FileMessage>
       : result?.status === 'text' ? <pre tabIndex={0} style={previewStyle}>{result.text}</pre>
       : status === 'unavailable' ? <FileMessage error>{unavailable}</FileMessage>
+      : status === 'helperMissing' ? <FileMessage error>{helperMissing}</FileMessage>
       : status === 'binary' ? <FileMessage>This file is not UTF-8 text.</FileMessage>
       : status === 'tooLarge' ? <FileMessage>This file is too large to preview.</FileMessage>
       : <FileMessage>Loading file…</FileMessage>}

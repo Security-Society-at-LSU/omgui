@@ -20,6 +20,13 @@ fn main() -> ExitCode {
     }
 }
 
+fn count_probe(path: &Path) -> io::Result<()> {
+    if let Some(mut count) = optional(OpenOptions::new().append(true).open(path))? {
+        count.write_all(b"x")?;
+    }
+    Ok(())
+}
+
 fn run() -> io::Result<u8> {
     let executable = env::current_exe()?;
     let dir = executable.parent().unwrap();
@@ -27,14 +34,13 @@ fn run() -> io::Result<u8> {
     let mut stdout = io::stdout().lock();
     match args.first().and_then(|arg| arg.to_str()) {
         Some("--version") => {
+            count_probe(&dir.join("version-count"))?;
             io::copy(&mut File::open(dir.join("version"))?, &mut stdout)?;
             return Ok(0);
         }
         Some("--help") => {
             if let Some(mut help) = optional(File::open(dir.join("help")))? {
-                if let Some(mut count) = optional(OpenOptions::new().append(true).open(dir.join("help-count")))? {
-                    count.write_all(b"x")?;
-                }
+                count_probe(&dir.join("help-count"))?;
                 if let Some(mut failure) = optional(File::open(dir.join("help-stderr")))? {
                     io::copy(&mut failure, &mut io::stderr().lock())?;
                     return Ok(1);

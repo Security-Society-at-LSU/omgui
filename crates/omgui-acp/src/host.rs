@@ -1,7 +1,7 @@
 use omgui_rpc::rpc::RpcError;
 use omgui_rpc::proc::TailBuffer;
 use omgui_util_api::LockExt;
-use crate::platform::{exit_signal, reap_terminal, spawn_terminal};
+use crate::platform::{exit_signal, spawn_terminal};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value as Json, json};
@@ -170,11 +170,14 @@ impl Host {
         let (exit_tx, exit) = watch::channel(None);
         let (kill, killed) = oneshot::channel::<()>();
         tokio::spawn(async move {
-            let status = reap_terminal(child, killed).await;
+            let status = omgui_rpc::platform::reap(child, killed).await;
             for reader in readers.into_iter().flatten() {
                 let _ = reader.await;
             }
-            exit_tx.send_replace(Some(status.map_or_else(|| json!({ "exitCode": null, "signal": null }), exit_json)));
+            exit_tx.send_replace(Some(json!({
+                "exitCode": status.and_then(|exit| exit.code()),
+                "signal": status.and_then(exit_signal),
+            })));
         });
         let id = format!("term-{number}");
         self.terminals.locked().insert(id.clone(), Arc::new(Terminal { output, exit, kill: Mutex::new(Some(kill)) }));
@@ -198,11 +201,6 @@ fn pump(mut from: impl AsyncRead + Unpin + Send + 'static, into: &Arc<Mutex<Tail
             into.locked().push(&buf[..n]);
         }
     })
-}
-
-fn exit_json(status: std::process::ExitStatus) -> Json {
-    let signal = exit_signal(status);
-    json!({ "exitCode": status.code(), "signal": signal })
 }
 
 fn unknown(id: &str) -> RpcError {

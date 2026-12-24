@@ -66,14 +66,15 @@ name="Work"
 [[buttons]]
 id="run"
 label="Run"
-steps=["prompt: hi", "insert: x", "shell: ls", "open: t1", "close: t2", "focus: t3", "theme: dark", "profile: dev", "notify: n", "copy: c", "set: x = y=z", "foo: bar", "session.new", "set: k="]"#).unwrap();
+steps=["prompt: hi", "insert: x", "shell: ls", "open: t1", "close: t2", "focus: t3", "theme: dark", "profile: dev", "notify: n", "copy: c", "set: x = y=z", "foo: bar", "session.new", "set: k=", "command: status"]"#).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(serde_json::to_value(&profile.buttons[0].actions).unwrap(), json!([
         {"kind":"prompt","value":"hi"}, {"kind":"insert","value":"x"}, {"kind":"shell","value":"ls"},
         {"kind":"open","value":"t1"}, {"kind":"close","value":"t2"}, {"kind":"focus","value":"t3"},
         {"kind":"theme","value":"dark"}, {"kind":"profile","value":"dev"}, {"kind":"notify","value":"n"},
         {"kind":"copy","value":"c"}, {"kind":"set","key":"x","value":"y=z"}, {"kind":"command","value":"foo: bar"},
-        {"kind":"command","value":"session.new"}, {"kind":"set","key":"k","value":""}
+        {"kind":"command","value":"session.new"}, {"kind":"set","key":"k","value":""},
+        {"kind":"command","value":"command: status"}
     ]));
 }
 

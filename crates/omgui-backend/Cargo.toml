@@ -6,7 +6,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-omgui-workload.workspace = true
+anstream = { version = "1", default-features = false }
 omgui-base-api.workspace = true
 omgui-harness-api.workspace = true
 omgui-account-api.workspace = true
@@ -23,4 +23,5 @@ toml_edit = "0.25"
 testing = []
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

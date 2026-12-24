@@ -10,7 +10,7 @@ import {LexError, lineOf, tokens} from './tokens.ts';
 
 const languages = {
   '.rs': 'rust', '.go': 'go', '.py': 'python', '.toml': 'toml', '.yml': 'yaml', '.yaml': 'yaml',
-  '.sh': 'shell', '.bash': 'shell', '.css': 'css', '.html': 'html', '.json': 'json',
+  '.sh': 'shell', '.bash': 'shell', '.css': 'css', '.html': 'html', '.plist': 'html', '.json': 'json',
   '.webmanifest': 'json', '.txt': 'hash', '.ts': 'js', '.tsx': 'js', '.mts': 'js', '.cts': 'js',
   '.js': 'js', '.jsx': 'js', '.mjs': 'js', '.cjs': 'js', '.lean': 'lean', '.tla': 'tla',
 } as const;

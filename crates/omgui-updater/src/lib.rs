@@ -110,6 +110,7 @@ impl UpdaterState {
 
     fn record(&mut self, report: &GateReport, now_unix: u64) {
         let product = report.product.clone();
+        self.reports.insert(product.clone(), report.clone());
         if report.is_clean() {
             self.held.remove(&product);
             self.pending_swap.insert(product, report.to.clone());

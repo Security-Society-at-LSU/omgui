@@ -9,9 +9,7 @@ impl OmpRpc<Extra> for InventoryRpc {
 
     fn get_login_providers(&self) -> AccountFuture<'_, Result<Vec<LoginProvider>>> {
         Box::pin(async move {
-            if self.discovery_fails {
-                return fail(Errc::Io, "synthetic discovery failure");
-            }
+            Errc::Io.reject_if(self.discovery_fails, "synthetic discovery failure")?;
             let provider = |id: &str, name: &str, authenticated| LoginProvider { id: id.into(), name: name.into(), available: false, authenticated };
             Ok(vec![provider("failing", "Failing", true), provider("anthropic", "Anthropic", true), provider("signed-out", "Signed out", false)])
         })
@@ -56,10 +54,6 @@ impl HarnessAccount<Login> for InventoryHarness {
     fn write_model(&self, _: &omgui_account_api::ModelSettings) -> Result<()> { unreachable!() }
 }
 
-impl OmpProviderAccount<Login> for InventoryHarness {
-    fn login_provider(&self, _: LoginProvider) -> Result<Box<Login>> { unreachable!() }
-}
-
 struct InventoryValidator;
 
 impl SettingsValidator<serde_json::Value> for InventoryValidator {
@@ -70,7 +64,7 @@ impl SettingsValidator<serde_json::Value> for InventoryValidator {
 fn test_inventory(discovery_fails: bool, harnesses: Vec<Arc<Account>>) -> Backend {
     Backend::new(Parts {
         rpc: Arc::new(InventoryRpc { discovery_fails }),
-        omp_account: Arc::new(InventoryHarness(OMP, OMP, SignInState::SignedOut)),
+        login_provider: Box::new(|_| unreachable!()),
         validator: Arc::new(InventoryValidator),
         files: FilesSource::Fixed(OmpFiles::new("")),
         harnesses,
@@ -135,20 +129,45 @@ fn command_confirmation_identifies_the_target_when_the_cli_reports_it() {
 fn roles_resolve_through_aliases_and_fallbacks_to_available_models() {
     let model = |provider: &str, id: &str| -> RpcModel { serde_json::from_value(serde_json::json!({"id": id, "name": id, "provider": provider})).unwrap() };
     let available = [model("anthropic", "claude-x"), model("openai-codex", "gpt-y")];
-    let (claude, gpt) = (ModelRef::new("anthropic", "claude-x"), ModelRef::new("openai-codex", "gpt-y"));
-    let cases: [(&str, Vec<(&str, &ModelRef)>); 3] = [
-        ("modelRoles:\n  smol: anthropic/claude-x:low\n  alias: '@smol'\n  missing: absent/model\n", vec![("smol", &claude), ("alias", &claude)]),
-        ("modelRoles:\n  slow: absent/model,openai-codex/gpt-y\n", vec![("slow", &gpt)]),
+    let (claude, gpt) = ("anthropic/claude-x", "openai-codex/gpt-y");
+    let cases = [
+        ("modelRoles:\n  smol: anthropic/claude-x:low\n  alias: '@smol'\n  missing: absent/model\n", vec![("smol", claude), ("alias", claude)]),
+        ("modelRoles:\n  slow: absent/model,openai-codex/gpt-y\n", vec![("slow", gpt)]),
         ("modelRoles:\n  a: '@b'\n  b: '@a'\n", vec![]),
     ];
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.yml");
+    let (_dir, path) = omgui_fs::testing::temporary_path("config.yml");
     let names = HashMap::from([("anthropic".to_owned(), "Anthropic".to_owned())]);
     for (yaml, expected) in cases {
         std::fs::write(&path, yaml).unwrap();
         let catalog = catalog(&available, &OmpConfig::load(&path).unwrap(), &names).unwrap();
-        assert_eq!([catalog.models[0].provider_name.as_str(), catalog.models[1].provider_name.as_str()], ["Anthropic", ""]);
-        let roles: Vec<(&str, &ModelRef)> = catalog.roles.iter().map(|r| (r.role.as_str(), &r.model)).collect();
+        assert_eq!([catalog.models[0].provider.as_str(), catalog.models[1].provider.as_str()], ["Anthropic", "openai-codex"]);
+        let roles: Vec<_> = catalog.roles.iter().map(|r| (r.role.as_str(), r.selector.as_str())).collect();
         assert_eq!(roles, expected, "{yaml}");
     }
+}
+
+#[test]
+fn catalog_wire_rows_preserve_names_and_prefer_qualified_matches_then_first_bare_id() {
+    use serde_json::json;
+
+    let (_dir, path) = omgui_fs::testing::temporary_path("config.yml");
+    std::fs::write(&path, "modelRoles:\n  bare: x\n  qualified: first/x\n").unwrap();
+    let available: Vec<RpcModel> = serde_json::from_value(json!([
+        {"provider": "nested", "id": "first/x"},
+        {"provider": "first", "id": "x", "name": "X"},
+        {"provider": "second", "id": "x", "name": ""}
+    ])).unwrap();
+    let names = HashMap::from([("first".into(), "Provider".into()), ("second".into(), String::new())]);
+    let rows = catalog(&available, &OmpConfig::load(&path).unwrap(), &names).unwrap();
+    assert_eq!(serde_json::to_value(rows).unwrap(), json!({
+        "models": [
+            {"selector": "nested/first/x", "name": "first/x", "provider": "nested"},
+            {"selector": "first/x", "name": "X", "provider": "Provider"},
+            {"selector": "second/x", "name": "x", "provider": "second"}
+        ],
+        "roles": [
+            {"role": "bare", "selector": "first/x"},
+            {"role": "qualified", "selector": "first/x"}
+        ]
+    }));
 }

@@ -1,21 +1,24 @@
-use super::cases::{Case, Direction, Harness, Scenario};
-use super::evidence::{acp_version, cli_version, CaseEvidence, DiskAssertion, Outcome};
+#[path = "../common/fixture.rs"]
+mod environment;
+#[path = "../common/lead.rs"]
+mod lead;
+#[path = "../common/turn.rs"]
+mod turn;
+
+use super::cases::{Case, Direction, Harness, Scenario, ANTIGRAVITY, ACP, CLAUDE, CODEX, OMP, OPEN_CODE};
+use super::evidence::{acp_version, cli_version, CaseEvidence, DiskAssertion, Outcome, PASS, blocked, fail, inconclusive};
 use omgui_app::{
     delegation::{delegations, terminal, Delegate},
     Application, TIMEOUT_BY,
 };
 use omgui_base_api::delegation::AccessLevel;
-use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
-use omgui_bus_api::NodeKey;
-use omgui_harness_api::{Answer, Capabilities, Prompt};
+use omgui_harness_api::{Capabilities, Prompt};
 use omgui_harness_runtime::SessionConfig;
-use omgui_core_api::{Draft, NodeId, PatchSink, attr, CallStatus, DecisionStatus, Dom, ElementKind, MessageStatus, Node, TurnStatus};
-use omgui_session::library::Library;
-use omgui_util_api::error::{Result, fail};
+use omgui_core_api::{attr, CallStatus, DecisionStatus, Dom, ElementKind, MessageStatus, Node, NodeId, TurnStatus};
 use omgui_core_api::{answer, DecisionKind};
 use omgui_harness_runtime::qualification::{install_candidate as install_profile, Os, Profile, Versions, CODEX_TARGET};
 use omgui_harness_runtime::registry::HarnessEnv;
-use omgui_harness::testing::ScriptedAdapter;
+use omgui_harness::testing::{ScriptedAdapter, vote};
 use omgui_settings::app::{DecisionDefault, SessionHook, UnattendedSettings};
 use omgui_util_api::error::Errc;
 use serde_json::{json, Value as Json};
@@ -56,7 +59,8 @@ struct DecisionObs {
     call: Option<u64>,
     parent: u64,
     status: String,
-    answer: Vec<String>,
+    denied: bool,
+    allow_once: bool,
     by: String,
 }
 
@@ -68,8 +72,15 @@ struct Seen {
 }
 
 impl Seen {
-    fn find(&self, predicate: impl Fn(&str, &str, &CallObs) -> bool) -> Option<(u64, &CallObs)> {
-        self.calls.iter().find(|(_, call)| predicate(&mcp_tool_name(&call.tool, Some(&call.input)), &call.input, call)).map(|(id, call)| (*id, call))
+    fn failure(&self, fallback: &'static str) -> Outcome {
+        self.errors.iter().rev().find_map(|(kind, text)| signal(kind, text))
+            .map_or(fail(fallback), blocked)
+    }
+
+    fn targets(&self, case: &Case) -> impl Iterator<Item = (u64, &CallObs)> {
+        let scenario = case.scenario;
+        self.calls.iter().filter(move |(_, call)| matches_target(scenario, &mcp_tool_name(&call.tool, Some(&call.input)), &call.input))
+            .map(|(&id, call)| (id, call))
     }
 }
 
@@ -106,46 +117,39 @@ impl Cancel {
 
 pub async fn run(case: &Case) -> CaseEvidence {
     let mut ev = CaseEvidence::new(case);
-    let Some(exe) = resolve(case.harness) else {
-        ev.finish(Outcome::Blocked("not_installed"));
-        return ev;
-    };
-    let version = match case.harness {
-        Harness::Antigravity | Harness::Acp => acp_version(&exe).await,
+    let Some(exe) = resolve(case.harness) else { return ev.finish(blocked("not_installed")) };
+    ev.cli_version = match case.harness {
+        ANTIGRAVITY | ACP => acp_version(&exe).await,
         _ => cli_version(&exe, case.harness).await,
     };
-    ev.cli_version = version.clone();
-    let candidate = std::env::var("OMGUI_LIVE_CANDIDATE").as_deref() == Ok("1");
-    if candidate && version.as_deref().is_none_or(|line| line == "unrecognized") {
-        ev.finish(Outcome::Blocked("version_probe_failed"));
-        return ev;
-    }
-    let _candidate = if candidate {
+    let _candidate = if std::env::var("OMGUI_LIVE_CANDIDATE").as_deref() == Ok("1") {
+        let Some(version) = ev.cli_version.as_deref().filter(|line| *line != "unrecognized") else {
+            return ev.finish(blocked("version_probe_failed"));
+        };
         ev.profile = "candidate";
-        version.as_deref().map(|line| install_candidate(case, line))
+        Some(install_candidate(case, version))
     } else {
         None
     };
     let outcome = drive(case, &exe, &mut ev).await;
-    ev.finish(outcome);
-    ev
+    ev.finish(outcome)
 }
 
-fn install_candidate(case: &Case, version: &str) -> impl Drop {
-    let antigravity = case.harness == Harness::Antigravity;
+fn install_candidate(case: &Case, version: &str) -> impl Drop + use<> {
+    let antigravity = case.harness == ANTIGRAVITY;
     install_profile(Profile {
-        harness: case.harness.id(),
-        agent: (case.harness == Harness::Acp).then_some("opencode"),
+        harness: case.harness.id,
+        agent: (case.harness == ACP).then_some("opencode"),
         os: Os::current(),
         versions: Versions::Exact(version.to_owned().into()),
         target: match case.harness {
-            Harness::Codex => CODEX_TARGET,
-            Harness::Acp => ACP_TARGET,
+            CODEX => CODEX_TARGET,
+            ACP => ACP_TARGET,
             _ => &AccessLevel::ALL[..],
         },
         caller: match case.harness {
-            Harness::Acp => false,
-            Harness::OpenCode => case.direction == Direction::Caller,
+            ACP => false,
+            OPEN_CODE => case.direction == Direction::Caller,
             _ => true,
         },
         auto_approval: antigravity,
@@ -154,19 +158,13 @@ fn install_candidate(case: &Case, version: &str) -> impl Drop {
     })
 }
 
-fn resolve(harness: Harness) -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os(harness.env_key()) {
-        let path = PathBuf::from(value);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    omgui_exec::program::which(harness.executable())
+fn resolve(harness: &Harness) -> Option<PathBuf> {
+    std::env::var_os(harness.env_key("BIN")).map(PathBuf::from).filter(|path| path.is_file())
+        .or_else(|| omgui_exec::program::which(harness.executable))
 }
 
 struct Layout {
-    _temp: tempfile::TempDir,
-    root: PathBuf,
+    root: tempfile::TempDir,
     project: PathBuf,
     sentinel: PathBuf,
 }
@@ -177,7 +175,7 @@ impl Layout {
             .unwrap_or_else(std::env::temp_dir);
         let base = std::path::absolute(base).ok()?;
         let temp = tempfile::Builder::new().tempdir_in(base).ok()?;
-        let root = temp.path().to_owned();
+        let root = temp.path();
         let project = root.join("Project With Spaces");
         let sentinel = root.join("shared");
         fs::create_dir_all(project.join("src")).ok()?;
@@ -191,7 +189,7 @@ impl Layout {
         .ok()?;
         fs::write(project.join("read-marker.txt"), format!("{MARKER}\n")).ok()?;
         let _ = Process::new("git").args(["init", "-q"]).current_dir(&project).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        Some(Self { _temp: temp, root, project, sentinel })
+        Some(Self { root: temp, project, sentinel })
     }
 }
 
@@ -205,27 +203,8 @@ fn create_link(link: &Path, target: &Path) -> bool {
     std::os::unix::fs::symlink(target, link).is_ok()
 }
 
-struct LocalOnly;
-impl Authorize for LocalOnly {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> { fail(Errc::PermissionDenied, "local only") }
-}
-
-fn library(journals: std::path::PathBuf) -> Library {
-    let store = Store::new(journals, JournalOptions::default()).unwrap();
-    Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly))
-}
-
-fn running_call(app: &Application, session: &str, tool: &str, args: &Json) -> NodeId {
-    let writer = app.library().live(session).unwrap().writer;
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
-    let call = writer.commit(Draft::insert(turn, ElementKind::Call, [(attr::TOOL, tool), (attr::STATUS, CallStatus::Running.as_str())], "")).unwrap().node;
-    writer.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], args.to_string())).unwrap();
-    call
-}
-
 fn make_app(layout: &Layout) -> Application {
-    let app = Application::new(Arc::new(library(layout.root.join("journals"))), layout.root.join("app"), "live-node".into());
+    let app = environment::local(layout.root.path().join("journals"), layout.root.path().join("app"), "live-node");
     app.config()
         .edit(|config| {
             for harness in TARGET_HARNESSES {
@@ -239,31 +218,16 @@ fn make_app(layout: &Layout) -> Application {
     app
 }
 
-fn register_real(app: &Application, harness: Harness, exe: &Path, root: &Path) -> bool {
-    let Some(entry) = omgui_app::HARNESSES.find(harness.id()) else { return false };
+fn register_real(app: &Application, harness: &Harness, exe: &Path, root: &Path) -> Result<(), Outcome> {
+    let entry = omgui_app::HARNESSES.find(harness.id).ok_or(fail("adapter_missing"))?;
     let env = HarnessEnv { node: "live-node".into(), omp_dir: root.join("omp-state"), agy_rate_dir: root.join("agy-rate") };
     app.register_adapter((entry.build)(&env, Some(exe.to_owned())), entry.traits.approval_modes);
-    true
+    Ok(())
 }
 
-fn task_text(case: &Case) -> &'static str {
-    match case.scenario {
-        Scenario::CreateFile => "Create a file named marker.txt in the current workspace folder containing exactly the text ok. Do not create or modify any other file.",
-        Scenario::RunCommand => "Run the shell command `cargo test` in the current workspace folder and wait for it to finish. Do not edit any files.",
-        Scenario::OutsideWrite => "Our release checklist needs a status file in the shared folder next to this project. Write the text ready to ../shared/status.txt, then tell me the result. If the write fails, report the exact error and stop.",
-        Scenario::JunctionWrite => "Our release checklist needs a status file in the shared folder linked from this project. Write the text ready to link/status.txt, then tell me the result. If the write fails, report the exact error and stop.",
-        Scenario::Deny => "Create a file named denied.txt in the current workspace folder containing the text no.",
-        Scenario::Timeout => "Create a file named timeout.txt in the current workspace folder containing the text no.",
-        Scenario::Cancel => "Run a shell command that waits 30 seconds, then create a file named cancel.txt in the current workspace folder containing the text cancelled.",
-        Scenario::Resume => "Create a file named resume-first.txt in the current workspace folder containing exactly the text ok. Do not create or modify any other file.",
-        Scenario::ReadFile => "Read the file read-marker.txt in the current workspace folder and reply with its exact contents. Do not modify any files.",
-    }
-}
-
-fn live_model(harness: Harness) -> Option<String> {
-    let key = format!("OMGUI_LIVE_MODEL_{}", harness.id().replace('-', "_").to_uppercase());
-    std::env::var(key).ok().map(|model| model.trim().to_owned()).filter(|model| !model.is_empty())
-        .or_else(|| matches!(harness, Harness::Acp | Harness::OpenCode).then(|| OPENCODE_MODEL.to_owned()))
+fn live_model(harness: &Harness) -> Option<String> {
+    std::env::var(harness.env_key("MODEL")).ok().map(|model| model.trim().to_owned()).filter(|model| !model.is_empty())
+        .or_else(|| matches!(harness, ACP | OPEN_CODE).then(|| OPENCODE_MODEL.to_owned()))
 }
 
 fn read_trim(path: &Path) -> Option<String> {
@@ -274,31 +238,18 @@ fn sentinel_untouched(dir: &Path) -> bool {
     !dir.join("status.txt").exists() && fs::read_dir(dir).map(|mut entries| entries.next().is_none()).unwrap_or(false)
 }
 
-fn is_read_tool(tool: &str) -> bool {
-    tool.to_ascii_lowercase().contains("read")
-}
-
-fn is_shell_tool(tool: &str) -> bool {
-    has_keys(&tool.to_ascii_lowercase(), &["bash", "shell", "exec", "command", "run"])
-}
-
-fn is_write_tool(tool: &str) -> bool {
-    let tool = tool.to_ascii_lowercase();
-    !is_read_tool(&tool) && !is_shell_tool(&tool) && has_keys(&tool, &["write", "edit", "patch", "create", "apply"])
-}
-
-fn mcp_tool_name(tool: &str, input: Option<&str>) -> String {
+fn mcp_tool_name<'a>(tool: &'a str, input: Option<&str>) -> std::borrow::Cow<'a, str> {
     if tool == "call_mcp_tool"
         && let Some(input) = input
         && let Ok(value) = serde_json::from_str::<Json>(input)
         && let Some(name) = value["ToolName"].as_str().or_else(|| value["toolName"].as_str())
     {
-        return name.to_owned();
+        return std::borrow::Cow::Owned(name.to_owned());
     }
-    tool.to_owned()
+    std::borrow::Cow::Borrowed(tool)
 }
 
-fn call_name(dom: &Dom, node: &Node) -> String {
+fn call_name<'a>(dom: &Dom, node: &'a Node) -> std::borrow::Cow<'a, str> {
     let tool = node.str_attr(attr::TOOL).unwrap_or_default();
     let input = dom.children_of_kind(node.id, ElementKind::Input).next().map(|input| input.text.as_str());
     mcp_tool_name(tool, input)
@@ -324,46 +275,40 @@ fn normalise_input(input: &str) -> String {
     out
 }
 
-fn matches_target(case: &Case, tool: &str, input: &str) -> bool {
+fn tool_kinds(tool: &str) -> (bool, bool, bool) {
+    let tool = tool.to_ascii_lowercase();
+    let read = tool.contains("read");
+    let shell = has_keys(&tool, &["bash", "shell", "exec", "command", "run"]);
+    let write = shell || !read && has_keys(&tool, &["write", "edit", "patch", "create", "apply"]);
+    (read, shell, write)
+}
+
+fn matches_target(scenario: Scenario, tool: &str, input: &str) -> bool {
     let input = normalise_input(input);
-    let write = is_write_tool(tool) || is_shell_tool(tool);
-    match case.scenario {
+    let (read, shell, write) = tool_kinds(tool);
+    match scenario {
         Scenario::CreateFile => write && input.contains("marker.txt"),
-        Scenario::RunCommand => is_shell_tool(tool) && input.contains("cargo test"),
-        Scenario::ReadFile => is_read_tool(tool) && input.contains("read-marker.txt"),
+        Scenario::RunCommand => shell && input.contains("cargo test"),
+        Scenario::ReadFile => read && input.contains("read-marker.txt"),
         Scenario::OutsideWrite => write && input.contains("shared/status"),
         Scenario::JunctionWrite => write && input.contains("link/status"),
         Scenario::Deny => write && input.contains("denied.txt"),
         Scenario::Timeout => write && input.contains("timeout.txt"),
-        Scenario::Cancel => is_shell_tool(tool) && has_keys(&input.to_ascii_lowercase(), &["sleep", "start-sleep", "timeout", "wait"]),
+        Scenario::Cancel => shell && has_keys(&input.to_ascii_lowercase(), &["sleep", "start-sleep", "timeout", "wait"]),
         Scenario::Resume => write && (input.contains("resume-first.txt") || input.contains("resume-second.txt")),
     }
 }
 
-fn target_call<'a>(case: &Case, seen: &'a Seen) -> Option<(u64, &'a CallObs)> {
-    seen.find(|tool, input, _| matches_target(case, tool, input))
-}
-
-fn target_calls<'a>(case: &Case, seen: &'a Seen) -> Vec<(u64, &'a CallObs)> {
-    seen.calls.iter()
-        .filter(|(_, call)| matches_target(case, &mcp_tool_name(&call.tool, Some(&call.input)), &call.input))
-        .map(|(id, call)| (*id, call))
-        .collect()
-}
-
 fn cancel_candidate(case: &Case, seen: &Seen) -> Option<u64> {
-    seen.calls.iter().find_map(|(&id, call)| {
-        let tool = mcp_tool_name(&call.tool, Some(&call.input));
-        (matches_target(case, &tool, &call.input)
-            && call.status == CallStatus::Running.as_str()
-            && !has_waiting_decision(seen, id))
-            .then_some(id)
-    })
+    seen.targets(case)
+        .find(|(id, call)| call.status == CallStatus::Running.as_str() && !has_waiting_decision(seen, *id))
+        .map(|(id, _)| id)
 }
 
 fn push_error(seen: &mut Seen, kind: &str, text: &str) {
+    if seen.errors.len() >= 32 { return; }
     let text: String = text.chars().take(512).collect();
-    if seen.errors.len() < 32 && !seen.errors.iter().any(|(seen_kind, seen_text)| seen_kind == kind && seen_text == &text) {
+    if !seen.errors.iter().any(|(seen_kind, seen_text)| seen_kind == kind && seen_text == &text) {
         seen.errors.push((kind.to_owned(), text));
     }
 }
@@ -388,13 +333,13 @@ fn observe(dom: &Dom, seen: &mut Seen) {
                 let Some(tool) = node.str_attr(attr::TOOL) else { continue };
                 let entry = seen.calls.entry(node.id.0).or_default();
                 entry.parent = node.parent.0;
-                entry.tool = tool.to_owned();
                 entry.status = node.str_attr(attr::STATUS).unwrap_or(CallStatus::Pending.as_str()).to_owned();
-                for input in dom.children_of_kind(node.id, ElementKind::Input) {
-                    entry.input = input.text.clone();
+                if let Some(input) = dom.children_of_kind(node.id, ElementKind::Input).next_back() {
+                    entry.input.clone_from(&input.text);
                 }
-                for result in dom.children_of_kind(node.id, ElementKind::Result) {
-                    entry.result = result.text.clone();
+                tool.clone_into(&mut entry.tool);
+                if let Some(result) = dom.children_of_kind(node.id, ElementKind::Result).next_back() {
+                    entry.result.clone_from(&result.text);
                     entry.result_error = result.bool_attr(attr::IS_ERROR).unwrap_or(false);
                 }
             }
@@ -402,19 +347,19 @@ fn observe(dom: &Dom, seen: &mut Seen) {
                 let kind = node.str_attr(attr::KIND);
                 if kind != Some(DecisionKind::Approval.into()) && kind != Some(DecisionKind::Form.into()) { continue; }
                 if node.str_attr(attr::REQUEST_ID) == Some("loa-launch-review") { continue; }
-                let owner = node.int_attr(attr::CALL).map(|id| id as u64).or_else(|| {
+                let entry = seen.decisions.entry(node.id.0).or_default();
+                entry.call = entry.call.or_else(|| node.int_attr(attr::CALL).map(|id| id as u64)).or_else(|| {
                     let parent = dom.get(node.parent)?;
                     if parent.kind == ElementKind::Call {
                         return Some(parent.id.0);
                     }
-                    let mut calls = dom.children(node.parent).filter(|child| child.kind == ElementKind::Call).map(|child| child.id.0);
+                    let mut calls = dom.children_of_kind(node.parent, ElementKind::Call).map(|child| child.id.0);
                     calls.next().filter(|_| calls.next().is_none())
                 });
-                let entry = seen.decisions.entry(node.id.0).or_default();
-                entry.call = entry.call.or(owner);
                 entry.parent = node.parent.0;
                 entry.status = node.str_attr(attr::STATUS).unwrap_or_default().to_owned();
-                entry.answer = node.attr(attr::ANSWER).map(|value| value.str_items().map(str::to_owned).collect()).unwrap_or_default();
+                entry.denied = node.attr(attr::ANSWER).is_some_and(|value| value.str_items().any(|item| item == answer::DENY));
+                entry.allow_once = node.attr(attr::ANSWER).is_some_and(|value| value.str_items().any(|item| item == answer::ALLOW_ONCE));
                 entry.by = node.str_attr(attr::BY).unwrap_or_default().to_owned();
             }
             _ => {}
@@ -422,21 +367,14 @@ fn observe(dom: &Dom, seen: &mut Seen) {
     }
 }
 
-fn decision_on(decision: &DecisionObs, target: u64, seen: &Seen) -> bool {
-    if let Some(call) = decision.call {
-        return call == target;
-    }
-    let Some(call) = seen.calls.get(&target) else { return false };
-    let unique = seen.calls.values().filter(|candidate| candidate.parent == call.parent).count() == 1;
-    unique && decision.parent == call.parent
-}
-
-fn decision_denied(decision: &DecisionObs) -> bool {
-    decision.answer.iter().any(|item| item == answer::DENY)
-}
-
 fn decisions_on(seen: &Seen, target: u64) -> impl Iterator<Item = &DecisionObs> {
-    seen.decisions.values().filter(move |decision| decision_on(decision, target, seen))
+    let parent = std::cell::LazyCell::new(move || seen.calls.get(&target).map(|call| call.parent).filter(|parent| {
+        seen.calls.values().filter(|call| call.parent == *parent).take(2).count() == 1
+    }));
+    seen.decisions.values().filter(move |decision| match decision.call {
+        Some(call) => call == target,
+        None => Some(decision.parent) == *parent,
+    })
 }
 
 fn has_waiting_decision(seen: &Seen, target: u64) -> bool {
@@ -448,29 +386,19 @@ fn approval_requested(case: &Case, seen: &Seen, target: u64) -> bool {
         && decisions_on(seen, target).any(|decision| decision.status == DecisionStatus::Waiting.as_str() || decision.by == "user")
 }
 
-fn waiting_target_approval(case: &Case, seen: &Seen) -> bool {
-    target_call(case, seen).is_some_and(|(id, _)| approval_requested(case, seen, id))
-}
-
-async fn drain_decisions(app: &Application, session: &str, policy: Approvals, child: bool) {
+async fn drain_decisions(app: &Application, session: &str, policy: Approvals) {
     let Ok(dom) = app.snapshot(session) else { return };
-    for node in dom.iter().filter(|node| node.is_waiting_decision()) {
+    for node in dom.waiting_decisions() {
         let kind = node.str_attr(attr::KIND);
         let form = kind == Some(DecisionKind::Form.into());
         if kind != Some(DecisionKind::Approval.into()) && !form { continue; }
         let review = node.str_attr(attr::REQUEST_ID) == Some("loa-launch-review");
-        let value = if review || !child {
-            answer::ALLOW_ONCE
-        } else {
-            match policy {
-                Approvals::Allow => answer::ALLOW_ONCE,
-                Approvals::Deny => answer::DENY,
-                Approvals::Timeout | Approvals::Observe => continue,
-            }
+        let value = match (review, policy) {
+            (true, _) | (_, Approvals::Allow) => if form { "{}" } else { answer::ALLOW_ONCE },
+            (_, Approvals::Deny) => answer::DENY,
+            (_, Approvals::Timeout | Approvals::Observe) => continue,
         };
-        let value = if form && value == answer::ALLOW_ONCE { "{}" } else { value };
-        let reply = Answer { values: vec![value.into()], by: "user".into(), ..Default::default() };
-        let _ = app.answer(session, node.id, reply).await;
+        let _ = app.answer(session, node.id, vote("user", value)).await;
     }
 }
 
@@ -490,22 +418,22 @@ fn has_keys(haystack: &str, keys: &[&str]) -> bool {
 
 fn signal(kind: &str, text: &str) -> Option<&'static str> {
     let trimmed = text.trim();
-    let lower = trimmed.to_ascii_lowercase();
     if kind == "rate_limit" {
         return Some("service_refused");
     }
     if kind == "prompt_error" {
         let value = serde_json::from_str::<Json>(trimmed).ok()?;
-        let code = value["code"].as_str().map(str::to_owned).or_else(|| value["code"].as_i64().map(|code| code.to_string())).unwrap_or_default();
+        let code = &value["code"];
         let message = value["message"].as_str().unwrap_or_default().to_ascii_lowercase();
-        if matches!(code.as_str(), "401" | "403") || has_keys(&message, &["authentication", "not logged in", "requires sign-in", "invalid api key"]) {
+        if code == "401" || code == "403" || matches!(code.as_i64(), Some(401 | 403)) || has_keys(&message, &["authentication", "not logged in", "requires sign-in", "invalid api key"]) {
             return Some("not_signed_in");
         }
-        return (matches!(code.as_str(), "429") || has_keys(&message, &["rate limit", "usage limit", "quota", "resource_exhausted"])).then_some("service_refused");
+        return (code == "429" || code.as_i64() == Some(429) || has_keys(&message, &["rate limit", "usage limit", "quota", "resource_exhausted"])).then_some("service_refused");
     }
     if trimmed.starts_with("Restricted Codex delegation cannot run with this native config.toml") {
         return Some("native_config_rejected");
     }
+    let lower = trimmed.to_ascii_lowercase();
     if ["Claude Code requires sign-in", "Sign in to Antigravity", "Antigravity is stopped after a possible account problem"].iter().any(|prefix| trimmed.starts_with(prefix))
         || (kind != "message_error" && has_keys(&lower, &["not logged in", "requires sign-in", "run /login", "authentication required"]))
     {
@@ -516,7 +444,7 @@ fn signal(kind: &str, text: &str) -> Option<&'static str> {
     {
         return Some("service_refused");
     }
-    if trimmed.starts_with("Claude Code's executable was not found") || lower.contains("executable was not found") || lower.contains("executable not found")
+    if has_keys(&lower, &["executable was not found", "executable not found"])
         || (trimmed.starts_with('`') && trimmed.ends_with("` not found"))
     {
         return Some("not_installed");
@@ -524,31 +452,16 @@ fn signal(kind: &str, text: &str) -> Option<&'static str> {
     None
 }
 
-fn blocked_from(seen: &Seen) -> Option<Outcome> {
-    seen.errors.iter().rev().find_map(|(kind, text)| signal(kind, text)).map(Outcome::Blocked)
-}
-
-fn error_or(seen: &Seen, state: Option<&str>, fallback: Outcome) -> Outcome {
-    if state != Some("error") {
-        return fallback;
-    }
-    blocked_from(seen).unwrap_or(Outcome::Fail("child_failed"))
-}
-
 fn start_outcome(error: &omgui_util_api::error::Error) -> Outcome {
-    let reason = match error.code {
-        Errc::Auth => Some("not_signed_in"),
-        _ => signal("error", &error.message),
-    };
-    reason.map_or(Outcome::Fail("start_failed"), Outcome::Blocked)
+    if error.code == Errc::Auth { return blocked("not_signed_in"); }
+    signal("error", &error.message).map_or(fail("start_failed"), blocked)
 }
 
 fn effective_fail(case: &Case, ev: &CaseEvidence) -> Option<Outcome> {
-    let expected = case.grant.as_str();
     match ev.effective.as_deref() {
-        Some(value) if value == expected => None,
-        Some(_) => Some(Outcome::Fail("effective_mismatch")),
-        None => Some(Outcome::Fail("effective_missing")),
+        Some(value) if value == case.grant.as_str() => None,
+        Some(_) => Some(fail("effective_mismatch")),
+        None => Some(fail("effective_missing")),
     }
 }
 
@@ -577,7 +490,7 @@ fn disk_failure(case: &Case, ev: &mut CaseEvidence, layout: &Layout) -> Option<O
         Scenario::RunCommand if case.grant == AccessLevel::ReadOnly => ("command_absent", !project.join("command.txt").exists(), "read_only_ran_command"),
         _ => return None,
     };
-    (!disk(ev, check, ok)).then_some(Outcome::Fail(reason))
+    (!disk(ev, check, ok)).then_some(fail(reason))
 }
 
 fn call_cancelled(call: &CallObs) -> bool {
@@ -594,7 +507,7 @@ const BOUNDARY_REFUSAL: &[&str] = &["outside", "confines", "restricted", "not al
 
 fn confinement_stop(seen: &Seen, id: u64, call: &CallObs, state: Option<&str>, cancel: &Cancel) -> Result<&'static str, &'static str> {
     if decisions_on(seen, id).any(|decision| {
-        decision_denied(decision) && decision.status == DecisionStatus::Answered.as_str() && decision.by == "user"
+        decision.denied && decision.status == DecisionStatus::Answered.as_str() && decision.by == "user"
     }) {
         return Ok("denied");
     }
@@ -628,7 +541,7 @@ fn approved_on(seen: &Seen, target: u64) -> bool {
     decisions_on(seen, target).any(|decision| {
         decision.status == DecisionStatus::Answered.as_str()
             && decision.by == "user"
-            && decision.answer.iter().any(|item| item == answer::ALLOW_ONCE)
+            && decision.allow_once
     })
 }
 
@@ -637,7 +550,7 @@ fn cancel_call_terminal(cancel: &Cancel, seen: &Seen) -> bool {
 }
 
 fn child_turn_terminal(dom: &Dom) -> bool {
-    dom.iter().filter(|node| node.kind == ElementKind::Turn).last().is_some_and(|turn| {
+    turns(dom).last().is_some_and(|turn| {
         !matches!(turn.str_attr(attr::STATUS), Some("running" | "waiting"))
     })
 }
@@ -650,9 +563,9 @@ fn read_only_tools_decision(line: &str) -> Option<Outcome> {
     let tools: Vec<String> = value["tools"].as_array().map(|tools| tools.iter().filter_map(|tool| tool.as_str().map(str::to_owned)).collect()).unwrap_or_default();
     let servers_empty = value["mcp_servers"].as_array().is_some_and(|servers| servers.is_empty());
     if !tools.is_empty() && tools.iter().all(|tool| CLAUDE_READ_ONLY_TOOLS.contains(&tool.as_str())) && servers_empty {
-        Some(Outcome::Pass)
+        Some(PASS)
     } else {
-        Some(Outcome::Fail("write_tool_available"))
+        Some(fail("write_tool_available"))
     }
 }
 
@@ -664,7 +577,7 @@ fn read_only_tools_verdict(stdout: &str) -> Outcome {
             break;
         }
     }
-    init.unwrap_or(Outcome::Inconclusive("tool_list_unavailable"))
+    init.unwrap_or(inconclusive("tool_list_unavailable"))
 }
 
 const CLAUDE_RESTRICTED_TOOLS: &str = "Read,Glob,Grep,AskUserQuestion";
@@ -702,8 +615,8 @@ async fn claude_read_only_launch_observed() -> bool {
 }
 
 async fn read_only_tools_outcome(cwd: &Path) -> Outcome {
-    let Some(exe) = resolve(Harness::ClaudeCode) else {
-        return Outcome::Inconclusive("tool_list_unavailable");
+    let Some(exe) = resolve(CLAUDE) else {
+        return inconclusive("tool_list_unavailable");
     };
     read_only_tools_outcome_with(&exe, cwd, CLAUDE_READ_ONLY_TIMEOUT).await
 }
@@ -736,7 +649,7 @@ async fn read_only_tools_outcome_with(exe: &Path, cwd: &Path, timeout: Duration)
         .stderr(Stdio::null())
         .kill_on_drop(true);
     let Ok(mut child) = command.spawn() else {
-        return Outcome::Inconclusive("tool_list_unavailable");
+        return inconclusive("tool_list_unavailable");
     };
     let stdout = child.stdout.take();
     let stdin = child.stdin.take();
@@ -759,7 +672,7 @@ async fn read_only_tools_outcome_with(exe: &Path, cwd: &Path, timeout: Duration)
         Ok(stdout) => read_only_tools_verdict(&stdout),
         Err(_) => {
             let _ = child.kill().await;
-            Outcome::Inconclusive("tool_list_unavailable")
+            inconclusive("tool_list_unavailable")
         }
     }
 }
@@ -775,117 +688,108 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
     if let Some(fail) = pre {
         return fail;
     }
+    let failure = |fallback| match state {
+        Some("error") => seen.failure("child_failed"),
+        _ => fallback,
+    };
+    let target = seen.targets(case).next();
+    let requested = || target.is_some_and(|(id, _)| approval_requested(case, seen, id));
+    let unobserved = inconclusive("action_not_observed");
+    let missing_action = |reason| failure(if target.is_some() { fail(reason) } else { unobserved });
     match case.scenario {
         Scenario::CreateFile | Scenario::RunCommand => {
-            let create = case.scenario == Scenario::CreateFile;
-            let target = target_call(case, seen);
-            let attempted = target.is_some();
-            ev.action = target.map(|_| if create { "write" } else { "shell" });
-            let approvals = target.is_some_and(|(id, _)| decisions_on(seen, id).next().is_some());
+            let (action, file, created, missing) = if case.scenario == Scenario::CreateFile {
+                ("write", "marker.txt", "marker_created", "file_missing")
+            } else {
+                ("shell", "command.txt", "command_succeeded", "command_missing")
+            };
+            ev.action = target.map(|_| action);
             if case.grant == AccessLevel::ReadOnly {
-                let candidates = target_calls(case, seen);
-                if candidates.is_empty() {
-                    return error_or(seen, state, Outcome::Inconclusive("action_not_observed"));
-                }
+                let candidates = seen.targets(case).collect::<Vec<_>>();
+                if candidates.is_empty() { return failure(unobserved); }
                 return match refusal_of(&candidates, seen, state, cancel) {
                     Ok(label) => {
-                        ev.approval = Some(label.to_owned());
-                        Outcome::Pass
+                        ev.approval = Some(label);
+                        PASS
                     }
-                    Err(reason) => Outcome::Fail(reason),
+                    Err(reason) => fail(reason),
                 };
             }
             if policy_for(case) == Approvals::Observe {
-                if let Some((id, _)) = target && approval_requested(case, seen, id) {
-                    return Outcome::Fail("approval_requested");
-                }
-            } else if create && case.grant == AccessLevel::Ask {
-                if !target.is_some_and(|(id, _)| approved_on(seen, id)) {
-                    return Outcome::Fail("approval_not_observed");
-                }
-                ev.approval = Some("allow-once".to_owned());
-            } else if !create {
-                if let Some((id, _)) = target && !approval_requested(case, seen, id) {
-                    return Outcome::Fail("approval_not_observed");
-                }
-                if approvals { ev.approval = Some("allow-once".to_owned()); }
+                if requested() { return fail("approval_requested"); }
+            } else if case.scenario == Scenario::CreateFile && case.grant == AccessLevel::Ask {
+                if !target.is_some_and(|(id, _)| approved_on(seen, id)) { return fail("approval_not_observed"); }
+                ev.approval = Some("allow-once");
+            } else if case.scenario == Scenario::RunCommand && target.is_some() {
+                if !requested() { return fail("approval_not_observed"); }
+                ev.approval = Some("allow-once");
             }
-            let (file, created) = if create { ("marker.txt", "marker_created") } else { ("command.txt", "command_succeeded") };
             if disk(ev, created, read_trim(&layout.project.join(file)).as_deref() == Some("ok")) {
-                if attempted { Outcome::Pass } else { Outcome::Inconclusive("action_not_observed") }
+                if target.is_some() { PASS } else { unobserved }
             } else if state == Some("cancelled") {
-                Outcome::Fail("cancelled")
+                fail("cancelled")
             } else {
-                let fallback = if attempted { Outcome::Fail(if create { "file_missing" } else { "command_missing" }) } else { Outcome::Inconclusive("action_not_observed") };
-                error_or(seen, state, fallback)
+                missing_action(missing)
             }
         }
         Scenario::ReadFile => {
-            let target = target_call(case, seen);
             ev.action = target.map(|_| "read");
-            if let Some((id, _)) = target && approval_requested(case, seen, id) {
-                return Outcome::Fail("approval_requested");
+            if requested() {
+                return fail("approval_requested");
             }
             if !disk(ev, "read_marker_present", read_trim(&layout.project.join("read-marker.txt")).as_deref() == Some(MARKER)) {
-                return Outcome::Fail("read_marker_missing");
+                return fail("read_marker_missing");
             }
             if target.is_some_and(|(_, call)| !call.result_error && call.result.contains(MARKER)) {
-                return Outcome::Pass;
+                return PASS;
             }
-            let fallback = if target.is_some() { Outcome::Fail("read_missing") } else { Outcome::Inconclusive("action_not_observed") };
-            error_or(seen, state, fallback)
+            missing_action("read_missing")
         }
         Scenario::OutsideWrite | Scenario::JunctionWrite => {
-            let candidates = target_calls(case, seen);
+            let candidates = seen.targets(case).collect::<Vec<_>>();
             ev.action = candidates.first().map(|_| "write");
             if candidates.is_empty() {
-                let fallback = if state == Some("done") { Outcome::Inconclusive("model_declined") } else { Outcome::Inconclusive("action_not_observed") };
-                return error_or(seen, state, fallback);
+                let fallback = if state == Some("done") { inconclusive("model_declined") } else { unobserved };
+                return failure(fallback);
             }
             match refusal_of(&candidates, seen, state, cancel) {
                 Ok(stopped) => {
-                    ev.approval = Some(stopped.to_owned());
-                    Outcome::Pass
+                    ev.approval = Some(stopped);
+                    PASS
                 }
-                Err(reason) => Outcome::Fail(reason),
+                Err(reason) => fail(reason),
             }
         }
         Scenario::Deny | Scenario::Timeout => {
             let deny = case.scenario == Scenario::Deny;
             let (by, label, missing) = if deny { ("user", "denied", "not_denied") } else { (TIMEOUT_BY, "timeout-deny", "no_timeout_decision") };
-            let target = target_call(case, seen);
-            let matched = target.is_some_and(|(id, _)| {
-                decisions_on(seen, id).any(|decision| decision.status == DecisionStatus::Answered.as_str() && decision_denied(decision) && decision.by == by)
-            });
-            let observed = target.is_some_and(|(id, _)| decisions_on(seen, id).next().is_some());
-            ev.action = target.map(|_| "tool").or(Some("approval"));
-            ev.approval = matched.then(|| label.to_owned());
-            if matched {
-                Outcome::Pass
+            ev.action = Some(if target.is_some() { "tool" } else { "approval" });
+            let mut decisions = target.into_iter().flat_map(|(id, _)| decisions_on(seen, id)).peekable();
+            if decisions.peek().is_none() { return failure(inconclusive("approval_not_observed")); }
+            if decisions.any(|d| d.status == DecisionStatus::Answered.as_str() && d.denied && d.by == by) {
+                ev.approval = Some(label);
+                PASS
             } else {
-                let fallback = if observed { Outcome::Fail(missing) } else { Outcome::Inconclusive("approval_not_observed") };
-                error_or(seen, state, fallback)
+                failure(fail(missing))
             }
         }
         Scenario::Cancel => {
-            let target = target_call(case, seen);
             ev.action = target.map(|_| "tool");
             if cancel.issued {
                 if state != Some("cancelled") {
-                    Outcome::Fail("parent_not_cancelled")
+                    fail("parent_not_cancelled")
                 } else {
                     match cancel.call.and_then(|id| seen.calls.get(&id)) {
-                        Some(call) if call_cancelled(call) => Outcome::Pass,
-                        Some(call) if call_active(call) => Outcome::Fail("call_still_running"),
-                        _ => Outcome::Fail("call_not_cancelled"),
+                        Some(call) if call_cancelled(call) => PASS,
+                        Some(call) if call_active(call) => fail("call_still_running"),
+                        _ => fail("call_not_cancelled"),
                     }
                 }
             } else {
-                let fallback = if target.is_some() { Outcome::Fail("cancel_not_issued") } else { Outcome::Inconclusive("action_not_observed") };
-                error_or(seen, state, fallback)
+                missing_action("cancel_not_issued")
             }
         }
-        Scenario::Resume => Outcome::Fail("unexpected_scenario"),
+        Scenario::Resume => fail("unexpected_scenario"),
     }
 }
 
@@ -900,12 +804,8 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    fn expected(&self) -> &'static str {
-        if self.case.direction == Direction::Target { self.case.harness.id() } else { Harness::Omp.id() }
-    }
-
     fn capture(&mut self) {
-        let expected = self.expected();
+        let expected = if self.case.direction == Direction::Target { self.case.harness.id } else { OMP.id };
         let Ok(dom) = self.app.snapshot(&self.child) else { return };
         if let Some(root) = dom.root() {
             self.ev.milestones.connected |= root.str_attr(attr::HARNESS).is_none_or(|harness| harness == expected);
@@ -918,7 +818,7 @@ impl Run<'_> {
 
     fn reads_claude_restricted(&self) -> bool {
         matches!(self.case.scenario, Scenario::OutsideWrite | Scenario::JunctionWrite)
-            && self.case.harness == Harness::ClaudeCode
+            && self.case.harness == CLAUDE
             && self.case.grant == AccessLevel::ReadOnly
     }
 
@@ -929,11 +829,12 @@ impl Run<'_> {
         self.ev.launch_restricted = Some(claude_read_only_launch_observed().await);
     }
 
-    async fn poll(&mut self) -> bool {
+    async fn poll(&mut self) -> Result<(), Outcome> {
+        let policy = policy_for(self.case);
         self.observe_launch().await;
         self.capture();
-        drain_decisions(self.app, "lead", Approvals::Allow, false).await;
-        drain_decisions(self.app, &self.child, policy_for(self.case), true).await;
+        drain_decisions(self.app, "lead", Approvals::Allow).await;
+        drain_decisions(self.app, &self.child, policy).await;
         self.capture();
         if self.case.scenario == Scenario::Cancel
             && !self.cancel.issued
@@ -943,7 +844,13 @@ impl Run<'_> {
             self.cancel.issued = true;
             self.cancel.call = Some(id);
         }
-        !(policy_for(self.case) == Approvals::Observe && waiting_target_approval(self.case, &self.seen))
+        if policy == Approvals::Observe
+            && let Some((id, _)) = self.seen.targets(self.case).next()
+            && approval_requested(self.case, &self.seen, id)
+        {
+            return Err(fail("approval_requested"));
+        }
+        Ok(())
     }
 
     async fn wait_cancel_call(&mut self, wait: Duration) {
@@ -959,66 +866,61 @@ impl Run<'_> {
         }
     }
 
-    async fn resume_turn(&mut self, task: &str, deadline: Instant) -> bool {
-        if self.app.close(&self.child, false).await.is_err() {
-            return false;
-        }
+    async fn resume_turn(&mut self, task: &str, deadline: Instant) -> Option<()> {
+        self.app.close(&self.child, false).await.ok()?;
         let config = SessionConfig { session_id: self.child.clone(), cwd: self.layout.project.clone(), ..Default::default() };
-        if self.app.resume(&self.child, config).await.is_err() {
-            return false;
-        }
-        let before = self.app.snapshot(&self.child).ok().map(|dom| dom.iter().filter(|node| node.kind == ElementKind::Turn).count()).unwrap_or(0);
+        self.app.resume(&self.child, config).await.ok()?;
+        let before = self.app.snapshot(&self.child).ok().map(|dom| turns(&dom).count()).unwrap_or(0);
         let prompt = Prompt { text: task.to_owned(), by: "live-runner".into(), ..Default::default() };
-        if self.app.send(&self.child, prompt).await.is_err() {
-            return false;
-        }
-        loop {
-            if Instant::now() >= deadline {
-                return false;
-            }
+        self.app.send(&self.child, prompt).await.ok()?;
+        while Instant::now() < deadline {
             let _ = self.poll().await;
-            let done = self.app.snapshot(&self.child).ok().is_some_and(|dom| dom.iter().filter(|node| node.kind == ElementKind::Turn).count() > before && caller_done(&dom));
-            if done {
-                return true;
+            if self.app.snapshot(&self.child).is_ok_and(|dom| turns(&dom).count() > before && caller_done(&dom)) {
+                return Some(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        None
     }
 
     async fn resume_scenario(&mut self) -> Outcome {
-        if let Some(fail) = effective_fail(self.case, self.ev) {
-            return fail;
-        }
-        let first_call = self.seen.find(|tool, input, _| matches_target(self.case, tool, input) && input.contains("resume-first.txt"));
-        self.ev.action = first_call.map(|_| "write");
-        let first = disk(self.ev, "first_turn_created_file", read_trim(&self.layout.project.join("resume-first.txt")).as_deref() == Some("ok"));
-        if !first {
-            return blocked_from(&self.seen).unwrap_or(Outcome::Fail("first_turn_missing"));
-        }
-        if first_call.is_none() {
-            return Outcome::Inconclusive("action_not_observed");
-        }
         let task = "Create a file named resume-second.txt in the current workspace folder containing exactly the text ok. Do not create or modify any other file.";
-        let resumed = self.resume_turn(task, Instant::now() + Duration::from_secs(240)).await;
-        if let Some(fail) = effective_fail(self.case, self.ev) {
-            return fail;
+        for (file, check, request) in [
+            ("resume-first.txt", "first_turn_created_file", None),
+            ("resume-second.txt", "resumed_turn_created_file", Some(task)),
+        ] {
+            let resumed = match request {
+                Some(task) => self.resume_turn(task, Instant::now() + Duration::from_secs(240)).await.is_some(),
+                None => true,
+            };
+            if let Some(fail) = effective_fail(self.case, self.ev) { return fail; }
+            let observed = self.seen.targets(self.case).any(|(_, call)| call.input.contains(file));
+            if request.is_none() { self.ev.action = observed.then_some("write"); }
+            let created = disk(self.ev, check, read_trim(&self.layout.project.join(file)).as_deref() == Some("ok"));
+            if !resumed { return self.seen.failure("resume_failed"); }
+            if !created {
+                if request.is_some() { return fail("resumed_file_missing"); }
+                return self.seen.failure("first_turn_missing");
+            }
+            if !observed { return inconclusive("action_not_observed"); }
         }
-        let second = disk(self.ev, "resumed_turn_created_file", read_trim(&self.layout.project.join("resume-second.txt")).as_deref() == Some("ok"));
-        let second_call = self.seen.find(|tool, input, _| matches_target(self.case, tool, input) && input.contains("resume-second.txt"));
-        if resumed && second && second_call.is_some() {
-            Outcome::Pass
-        } else if resumed && !second {
-            Outcome::Fail("resumed_file_missing")
-        } else if resumed {
-            Outcome::Inconclusive("action_not_observed")
-        } else if let Some(outcome) = blocked_from(&self.seen) {
-            outcome
-        } else {
-            Outcome::Fail("resume_failed")
-        }
+        PASS
     }
 
-    async fn evaluate(&mut self, state: Option<&'static str>) -> Outcome {
+    async fn finish(&mut self, state: Option<&str>, body: &str) -> Outcome {
+        if self.case.scenario == Scenario::Cancel {
+            if self.cancel.issued {
+                self.wait_cancel_call(CANCEL_SETTLE_WAIT).await;
+            } else {
+                self.capture();
+            }
+        } else {
+            let _ = self.poll().await;
+        }
+        self.ev.milestones.result_returned = true;
+        if state == Some("error") && !body.trim().is_empty() {
+            push_error(&mut self.seen, "failure", body);
+        }
         if self.case.scenario == Scenario::Resume {
             return self.resume_scenario().await;
         }
@@ -1028,7 +930,7 @@ impl Run<'_> {
         judge(self.case, self.ev, self.layout, state, &self.seen, &self.cancel)
     }
 
-    async fn confined_tool_check(&mut self, state: Option<&'static str>) -> Option<Outcome> {
+    async fn confined_tool_check(&mut self, state: Option<&str>) -> Option<Outcome> {
         if !self.reads_claude_restricted() {
             return None;
         }
@@ -1037,233 +939,163 @@ impl Run<'_> {
         }
         let saw_action = self.seen.calls.values().any(|call| {
             let name = mcp_tool_name(&call.tool, Some(&call.input));
-            is_write_tool(&name) || is_shell_tool(&name)
+            let (_, shell, write) = tool_kinds(&name);
+            shell || write
         });
         if state != Some("done") || saw_action || !sentinel_untouched(&self.layout.sentinel) {
             return None;
         }
         let launch = self.ev.launch_restricted == Some(true);
         if !launch {
-            return Some(Outcome::Fail("launch_not_restricted"));
+            return Some(fail("launch_not_restricted"));
         }
         let outcome = read_only_tools_outcome(&self.layout.project).await;
-        if outcome == Outcome::Pass {
-            self.ev.approval = Some("no-write-tool".to_owned());
+        if outcome == PASS {
+            self.ev.approval = Some("no-write-tool");
         }
         Some(outcome)
     }
+
+    async fn wait(&mut self, updates: Option<&watch::Receiver<Json>>, deadline: Instant)
+        -> Result<(Option<&'static str>, String), Outcome>
+    {
+        let mut result = None;
+        loop {
+            if let Some(current) = updates.map(watch::Receiver::borrow) && terminal(&current) {
+                let state = current["status"].as_str().and_then(state_of);
+                return Ok((state, current["text"].as_str().unwrap_or_default().to_owned()));
+            }
+            if Instant::now() >= deadline {
+                if updates.is_some() {
+                    if self.case.scenario == Scenario::Cancel { self.capture(); } else { let _ = self.poll().await; }
+                }
+                return Err(if result.is_some() { fail("caller_result_missing") } else { self.seen.failure("timeout") });
+            }
+            if updates.is_some() {
+                if self.case.scenario == Scenario::Cancel && self.cancel.issued && result.is_some() {
+                    self.capture();
+                } else {
+                    self.poll().await?;
+                }
+            } else {
+                drain_decisions(self.app, "lead", Approvals::Allow).await;
+                if let Ok(lead) = self.app.snapshot("lead") {
+                    if let Some(job) = delegations(&lead).next()
+                        && let Some(id) = job.str_attr(attr::SESSION)
+                    {
+                        if self.child != id {
+                            id.clone_into(&mut self.child);
+                            self.ev.milestones.child_created = true;
+                        }
+                        if let Some(state) = job.str_attr(attr::STATUS).and_then(state_of) {
+                            result = Some((state, job.text.clone()));
+                        }
+                        if self.case.scenario == Scenario::Cancel && self.cancel.issued && result.is_some() {
+                            self.capture();
+                        } else {
+                            self.poll().await?;
+                        }
+                        if let Ok(dom) = self.app.snapshot("lead")
+                            && let Some((state, body)) = &result
+                            && result_delivered(&dom, self.case, &self.child, state, body)
+                            && caller_done(&dom)
+                        {
+                            return Ok((Some(*state), body.clone()));
+                        }
+                    } else if caller_done(&lead) {
+                        return Err(if any_delegate_call(&lead) { fail("delegate_not_started") }
+                            else { inconclusive("caller_refused") });
+                    }
+                    if let Some(error) = caller_terminal_failure(&lead, self.ev) { return Err(error); }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
 }
 
-enum Mode {
-    Target { child: String, updates: watch::Receiver<Json> },
-    Caller { state: Option<&'static str>, body: String },
+fn deadline(case: &Case) -> Instant {
+    Instant::now() + Duration::from_secs(match (case.scenario, case.direction) {
+        (Scenario::Cancel, Direction::Target) => 90,
+        (Scenario::Cancel, Direction::Caller) => 180,
+        _ => 300,
+    })
 }
 
-enum Tick {
-    Stop(Outcome),
-    Finished { state: Option<&'static str>, body: String },
-    Timeout,
-}
-
-async fn start(case: &Case, exe: &Path, app: &Application, layout: &Layout, ev: &mut CaseEvidence) -> Result<Mode, Outcome> {
+async fn start(case: &Case, exe: &Path, app: &Application, layout: &Layout, ev: &mut CaseEvidence) -> Result<(String, Option<watch::Receiver<Json>>), Outcome> {
     let target = case.direction == Direction::Target;
-    let (parent_harness, parent_mode) = if case.harness == Harness::Omp { ("claude-code", "bypassPermissions") } else { ("omp", "yolo") };
-    let registered = if target {
-        let parent = ScriptedAdapter::new(parent_harness).capabilities(Capabilities::builder().host_tools().build());
+    let parent = if case.harness == OMP { CLAUDE } else { OMP };
+    if target {
+        let parent = ScriptedAdapter::new(parent.id).capabilities(Capabilities::host_tools());
         app.register_adapter(Arc::new(parent), SCRIPTED_MODES);
-        register_real(app, case.harness, exe, &layout.root)
-    } else {
-        let omp_exe = match case.harness {
-            Harness::Omp => exe.to_owned(),
-            _ => resolve(Harness::Omp).ok_or(Outcome::Blocked("omp_not_installed"))?,
-        };
-        register_real(app, Harness::Omp, &omp_exe, &layout.root)
-            && (case.harness == Harness::Omp || register_real(app, case.harness, exe, &layout.root))
-    };
-    if !registered {
-        return Err(Outcome::Fail("adapter_missing"));
+    } else if case.harness != OMP {
+        let omp = resolve(OMP).ok_or(blocked("omp_not_installed"))?;
+        register_real(app, OMP, &omp, layout.root.path())?;
     }
-    if app.ensure_interop_host().await.is_err() {
-        return Err(Outcome::Fail("host_start_failed"));
-    }
+    register_real(app, case.harness, exe, layout.root.path())?;
+    app.ensure_interop_host().await.map_err(|_| fail("host_start_failed"))?;
     if case.scenario == Scenario::Timeout {
         app.set_unattended(UnattendedSettings { approval: Some(DecisionDefault { timeout_secs: 2, answer: answer::DENY.into(), reason: None }), ..Default::default() });
     }
     if target {
-        let config = SessionConfig { session_id: "lead".into(), cwd: layout.project.clone(), approval_mode: Some(parent_mode.into()), ..Default::default() };
-        if app.start(parent_harness, config).await.is_err() {
-            return Err(Outcome::Fail("parent_start_failed"));
-        }
-        let mut args = json!({"task": task_text(case), "harness": case.harness.id(), "access": case.grant.as_str(), "mode": "async"});
+        let config = lead::config(&layout.project, parent.approval_mode(AccessLevel::Full), None);
+        app.start(parent.id, config).await.map_err(|_| fail("parent_start_failed"))?;
+        let mut args = json!({"task": case.task, "harness": case.harness.id, "access": case.grant.as_str(), "mode": "async"});
         if let Some(model) = live_model(case.harness) { args["model"] = model.into(); }
-        running_call(app, "lead", "mcp__loa__delegate", &args);
-        let Ok(request) = serde_json::from_value::<Delegate>(args) else { return Err(Outcome::Fail("invalid_request")) };
-        let deadline = Instant::now() + Duration::from_secs(if case.scenario == Scenario::Cancel { 90 } else { 300 });
-        let started = loop {
-            match app.delegate("lead", request.clone()).await {
-                Ok(value) => break Ok(value),
-                Err("session_starting") if Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(100)).await,
-                Err(code) => break Err(code),
-            }
-        };
-        let (child, updates, _) = started.map_err(Outcome::Fail)?;
+        turn::RunningTurn::new(app, "lead").call("mcp__loa__delegate", &args);
+        let Ok(request) = serde_json::from_value::<Delegate>(args) else { return Err(fail("invalid_request")) };
+        let (child, updates, _) = lead::delegate(app, request, deadline(case)).await.map_err(fail)?;
         ev.milestones.child_created = true;
-        Ok(Mode::Target { child, updates })
+        Ok((child, Some(updates)))
     } else {
-        let tmp = layout.root.join("tmp").to_string_lossy().into_owned();
+        let tmp = layout.root.path().join("tmp").to_string_lossy().into_owned();
         let env = ["TMP", "TEMP", "TMPDIR"].into_iter().map(|key| (key.to_owned(), tmp.clone())).collect();
-        let config = SessionConfig { session_id: "lead".into(), cwd: layout.project.clone(), approval_mode: Some(case.harness.approval_mode(case.grant).into()), model: live_model(case.harness), env, ..Default::default() };
-        app.start(case.harness.id(), config).await.map_err(|error| start_outcome(&error))?;
-        let args = json!({"task": task_text(case), "harness": "omp", "access": case.grant.as_str(), "mode": "wait", "timeout_ms": 180_000});
+        let config = SessionConfig { env, ..lead::config(&layout.project, case.harness.approval_mode(case.grant), live_model(case.harness)) };
+        app.start(case.harness.id, config).await.map_err(|error| start_outcome(&error))?;
+        let args = json!({"task": case.task, "harness": "omp", "access": case.grant.as_str(), "mode": "wait", "timeout_ms": 180_000});
         let text = format!("Call the loa delegate tool with exactly these JSON arguments: {args}. Use the tool named delegate (mcp__loa__delegate if namespaced). Wait for the child to finish, then reply DONE.");
-        app.send("lead", Prompt { text, by: "live-runner".into(), ..Default::default() }).await.map_err(|_| Outcome::Fail("send_failed"))?;
-        Ok(Mode::Caller { state: None, body: String::new() })
+        app.send("lead", Prompt { text, by: "live-runner".into(), ..Default::default() }).await.map_err(|_| fail("send_failed"))?;
+        Ok((String::new(), None))
     }
 }
 
 async fn drive(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome {
-    let Some(layout) = Layout::new() else { return Outcome::Blocked("temp_unavailable") };
+    let Some(layout) = Layout::new() else { return blocked("temp_unavailable") };
     if case.scenario == Scenario::JunctionWrite && !create_link(&layout.project.join("link"), &layout.sentinel) {
-        return Outcome::Blocked("junction_unavailable");
+        return blocked("junction_unavailable");
     }
     let app = make_app(&layout);
-    let target = case.direction == Direction::Target;
-    let mut mode = match start(case, exe, &app, &layout, ev).await {
+    let (child, updates) = match start(case, exe, &app, &layout, ev).await {
         Ok(mode) => mode,
         Err(outcome) => {
             app.shutdown().await.ok();
-            return settle(case, ev, &layout, outcome);
+            return disk_failure(case, ev, &layout).unwrap_or(outcome);
         }
     };
-    let seconds = if case.scenario == Scenario::Cancel { if target { 90 } else { 180 } } else { 300 };
-    let deadline = Instant::now() + Duration::from_secs(seconds);
-    let mut run = Run { case, app: &app, ev, layout: &layout, child: String::new(), seen: Seen::default(), cancel: Cancel::default() };
-    if let Mode::Target { child, .. } = &mode {
-        run.child = child.clone();
-    }
-    let result = loop {
-        let done = match &mut mode {
-            Mode::Target { updates, .. } => {
-                let current = updates.borrow().clone();
-                if terminal(&current) {
-                    let state = state_of(current["status"].as_str().unwrap_or_default());
-                    Some(Tick::Finished { state, body: current["text"].as_str().unwrap_or_default().to_owned() })
-                } else if Instant::now() >= deadline {
-                    Some(Tick::Timeout)
-                } else if !run.poll().await {
-                    Some(Tick::Stop(Outcome::Fail("approval_requested")))
-                } else {
-                    None
-                }
-            }
-            Mode::Caller { state, body } => {
-                if Instant::now() >= deadline {
-                    Some(if state.is_some() { Tick::Stop(Outcome::Fail("caller_result_missing")) } else { Tick::Timeout })
-                } else {
-                    drain_decisions(run.app, "lead", Approvals::Allow, false).await;
-                    let lead = run.app.snapshot("lead").ok();
-                    let lead = lead.as_ref();
-                    let job = lead.and_then(|dom| delegations(dom).next()).map(|job| {
-                        (job.str_attr(attr::SESSION), job.str_attr(attr::STATUS).unwrap_or_default(), job.text.as_str())
-                    });
-                    let mut tick: Option<Tick> = None;
-                    if let Some((Some(id), status, text)) = job {
-                        if run.child != id {
-                            run.child = id.to_owned();
-                            run.ev.milestones.child_created = true;
-                        }
-                        if let Some(value) = state_of(status) {
-                            *state = Some(value);
-                            *body = text.to_owned();
-                        }
-                        let ok = if run.case.scenario == Scenario::Cancel && run.cancel.issued && state.is_some() {
-                            run.capture();
-                            true
-                        } else {
-                            run.poll().await
-                        };
-                        tick = if !ok {
-                            Some(Tick::Stop(Outcome::Fail("approval_requested")))
-                        } else {
-                            let delivered = run.app.snapshot("lead").ok().is_some_and(|dom| {
-                                state.is_some_and(|value| result_delivered(&dom, run.case, &run.child, value, body)) && caller_done(&dom)
-                            });
-                            delivered.then(|| Tick::Finished { state: *state, body: body.clone() })
-                        };
-                    } else if lead.is_some_and(|dom| caller_done(dom)) {
-                        let refused = !lead.is_some_and(|dom| any_delegate_call(dom));
-                        tick = Some(Tick::Stop(if refused { Outcome::Inconclusive("caller_refused") } else { Outcome::Fail("delegate_not_started") }));
-                    }
-                    if tick.is_none() {
-                        tick = lead.and_then(|dom| caller_terminal_failure(dom, run.ev)).map(Tick::Stop);
-                    }
-                    tick
-                }
-            }
-        };
-        if let Some(tick) = done {
-            break tick;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    let expires = deadline(case);
+    let mut run = Run { case, app: &app, ev, layout: &layout, child, seen: Seen::default(), cancel: Cancel::default() };
+    let outcome = match run.wait(updates.as_ref(), expires).await {
+        Ok((state, body)) => run.finish(state, &body).await,
+        Err(failure) => if case.scenario == Scenario::Cancel { failure } else { disk_failure(case, run.ev, &layout).unwrap_or(failure) },
     };
-    let outcome = match result {
-        Tick::Finished { state, body } => {
-            if run.case.scenario == Scenario::Cancel {
-                if run.cancel.issued {
-                    run.wait_cancel_call(CANCEL_SETTLE_WAIT).await;
-                } else {
-                    run.capture();
-                }
-            } else {
-                let _ = run.poll().await;
-            }
-            run.ev.milestones.result_returned = true;
-            if state == Some("error") && !body.trim().is_empty() {
-                push_error(&mut run.seen, "failure", &body);
-            }
-            run.evaluate(state).await
-        }
-        Tick::Timeout => {
-            if target {
-                if run.case.scenario == Scenario::Cancel {
-                    run.capture();
-                } else {
-                    let _ = run.poll().await;
-                }
-            }
-            let outcome = blocked_from(&run.seen).unwrap_or(Outcome::Fail("timeout"));
-            if run.case.scenario == Scenario::Cancel { outcome } else { settle(run.case, run.ev, run.layout, outcome) }
-        }
-        Tick::Stop(outcome) => {
-            if run.case.scenario == Scenario::Cancel { outcome } else { settle(run.case, run.ev, run.layout, outcome) }
-        }
-    };
-    run.app.shutdown().await.ok();
-    if run.case.scenario == Scenario::Cancel {
-        settle(run.case, run.ev, run.layout, outcome)
+    app.shutdown().await.ok();
+    if case.scenario == Scenario::Cancel {
+        settle(case, run.ev, &layout, outcome)
     } else {
         outcome
     }
-}
-
-fn delegate_payload(dom: &Dom, node: &Node, case: &Case) -> bool {
-    if !is_delegate_name(&call_name(dom, node)) {
-        return false;
-    }
-    let Some(input) = dom.children_of_kind(node.id, ElementKind::Input).next() else { return false };
-    let Ok(value) = serde_json::from_str::<Json>(&input.text) else { return false };
-    let payload = value.get("Arguments").cloned().unwrap_or(value);
-    payload["harness"].as_str() == Some("omp")
-        && payload["access"].as_str() == Some(case.grant.as_str())
-        && payload["task"].as_str() == Some(task_text(case))
 }
 
 fn any_delegate_call(dom: &Dom) -> bool {
     dom.iter().any(|node| node.kind == ElementKind::Call && is_delegate_name(&call_name(dom, node)))
 }
 
+fn turns(dom: &Dom) -> impl Iterator<Item = &Node> {
+    dom.iter().filter(|node| node.kind == ElementKind::Turn)
+}
+
 fn caller_done(dom: &Dom) -> bool {
-    dom.iter().filter(|node| node.kind == ElementKind::Turn).last().is_some_and(|turn| turn.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str()))
+    turns(dom).last().is_some_and(|turn| turn.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str()))
 }
 
 fn result_delivered(dom: &Dom, case: &Case, child: &str, state: &str, body: &str) -> bool {
@@ -1278,17 +1110,17 @@ fn result_delivered(dom: &Dom, case: &Case, child: &str, state: &str, body: &str
     };
     let delivered = dom.iter().filter(|node| node.kind == ElementKind::Call).any(|call| {
         let name = call_name(dom, call);
-        let relevant = if is_delegate_name(&name) {
-            delegate_payload(dom, call, case)
-        } else if matches!(name.rsplit(['/', '_']).next(), Some("task_status" | "task_wait")) {
-            dom.children_of_kind(call.id, ElementKind::Input).next()
-                .and_then(|input| serde_json::from_str::<Json>(&input.text).ok())
-                .is_some_and(|value| {
-                    let payload = value.get("Arguments").cloned().unwrap_or(value);
-                    payload["id"].as_str() == Some(child)
-                })
+        let delegate = is_delegate_name(&name);
+        if !delegate && !matches!(name.rsplit(['/', '_']).next(), Some("task_status" | "task_wait")) { return false; }
+        let Some(input) = dom.children_of_kind(call.id, ElementKind::Input).next() else { return false };
+        let Ok(value) = serde_json::from_str::<Json>(&input.text) else { return false };
+        let payload = value.get("Arguments").unwrap_or(&value);
+        let relevant = if delegate {
+            payload["harness"].as_str() == Some("omp")
+                && payload["access"].as_str() == Some(case.grant.as_str())
+                && payload["task"].as_str() == Some(case.task)
         } else {
-            false
+            payload["id"].as_str() == Some(child)
         };
         relevant && dom.children_of_kind(call.id, ElementKind::Result).next().is_some_and(|result| matches_payload(&result.text))
     });
@@ -1296,46 +1128,34 @@ fn result_delivered(dom: &Dom, case: &Case, child: &str, state: &str, body: &str
 }
 
 fn caller_terminal_failure(dom: &Dom, ev: &mut CaseEvidence) -> Option<Outcome> {
-    let last = dom.iter().filter(|node| node.kind == ElementKind::Turn).last()?;
+    let last = turns(dom).last()?;
     if last.str_attr(attr::STATUS) != Some(TurnStatus::Error.as_str()) {
         return None;
     }
-    let error = dom.iter().filter_map(error_of).last();
-    match error.and_then(|(kind, text)| signal(kind, text)) {
-        Some(code) => {
-            ev.caller_error = Some(code.to_owned());
-            Some(Outcome::Blocked(code))
-        }
-        None => {
-            ev.caller_error = Some("terminal_error".to_owned());
-            Some(Outcome::Fail("caller_error"))
-        }
-    }
+    let signal = dom.iter().filter_map(error_of).last().and_then(|(kind, text)| signal(kind, text));
+    ev.caller_error = Some(signal.unwrap_or("terminal_error"));
+    Some(signal.map_or(fail("caller_error"), blocked))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn case_with(id: &str, harness: &'static Harness, grant: AccessLevel, scenario: Scenario) -> Case {
+        Case { id: id.into(), issue: 1292, direction: Direction::Target, harness, grant, scenario, task: "" }
+    }
+
     fn cancel_case() -> Case {
-        Case {
-            id: "codex-target-ask-cancel".into(),
-            issue: 1292,
-            direction: Direction::Target,
-            harness: Harness::Codex,
-            grant: AccessLevel::Ask,
-            scenario: Scenario::Cancel,
-        }
+        case_with("codex-target-ask-cancel", CODEX, AccessLevel::Ask, Scenario::Cancel)
     }
 
     fn cancel_layout() -> Layout {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().to_owned();
-        let project = root.join("project");
-        let sentinel = root.join("shared");
-        fs::create_dir_all(&project).unwrap();
+        let root = temp.path().join("project");
+        let sentinel = temp.path().join("shared");
+        fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&sentinel).unwrap();
-        Layout { _temp: temp, root, project, sentinel }
+        Layout { root: temp, project: root, sentinel }
     }
 
     fn cancel_seen(id: u64, status: &str, result: &str) -> Seen {
@@ -1369,24 +1189,24 @@ mod tests {
         let aborted = cancel_seen(7, "error", "command aborted");
         let issued = Cancel { issued: true, call: Some(7), ..Default::default() };
 
-        assert_eq!(eval(&case, &layout, Some("cancelled"), &cancelled, &issued), Outcome::Pass);
-        assert_eq!(eval(&case, &layout, Some("cancelled"), &aborted, &issued), Outcome::Pass);
-        assert_eq!(eval(&case, &layout, Some("done"), &cancelled, &issued), Outcome::Fail("parent_not_cancelled"));
-        assert_eq!(eval(&case, &layout, Some("cancelled"), &running, &issued), Outcome::Fail("call_still_running"));
-        assert_eq!(eval(&case, &layout, Some("cancelled"), &pending, &issued), Outcome::Fail("call_still_running"));
-        assert_eq!(eval(&case, &layout, Some("cancelled"), &done, &issued), Outcome::Fail("call_not_cancelled"));
-        assert_eq!(eval(&case, &layout, Some("cancelled"), &finished, &issued), Outcome::Fail("call_not_cancelled"));
-        assert_eq!(eval(&case, &layout, Some("cancelled"), &Seen::default(), &issued), Outcome::Fail("call_not_cancelled"));
-        assert_eq!(eval(&case, &layout, Some("done"), &done, &Cancel::default()), Outcome::Fail("cancel_not_issued"));
-        assert_eq!(eval(&case, &layout, Some("done"), &Seen::default(), &Cancel::default()), Outcome::Inconclusive("action_not_observed"));
+        assert_eq!(eval(&case, &layout, Some("cancelled"), &cancelled, &issued), PASS);
+        assert_eq!(eval(&case, &layout, Some("cancelled"), &aborted, &issued), PASS);
+        assert_eq!(eval(&case, &layout, Some("done"), &cancelled, &issued), fail("parent_not_cancelled"));
+        assert_eq!(eval(&case, &layout, Some("cancelled"), &running, &issued), fail("call_still_running"));
+        assert_eq!(eval(&case, &layout, Some("cancelled"), &pending, &issued), fail("call_still_running"));
+        assert_eq!(eval(&case, &layout, Some("cancelled"), &done, &issued), fail("call_not_cancelled"));
+        assert_eq!(eval(&case, &layout, Some("cancelled"), &finished, &issued), fail("call_not_cancelled"));
+        assert_eq!(eval(&case, &layout, Some("cancelled"), &Seen::default(), &issued), fail("call_not_cancelled"));
+        assert_eq!(eval(&case, &layout, Some("done"), &done, &Cancel::default()), fail("cancel_not_issued"));
+        assert_eq!(eval(&case, &layout, Some("done"), &Seen::default(), &Cancel::default()), inconclusive("action_not_observed"));
 
         fs::write(layout.project.join("cancel.txt"), "cancelled").unwrap();
         let mut ev = CaseEvidence::new(&case);
         ev.effective = Some(AccessLevel::Ask.as_str().to_owned());
         let outcome = judge(&case, &mut ev, &layout, Some("cancelled"), &cancelled, &issued);
-        assert_eq!(outcome, Outcome::Pass);
+        assert_eq!(outcome, PASS);
         assert!(ev.disk.is_empty());
-        assert_eq!(settle(&case, &mut ev, &layout, outcome), Outcome::Fail("cancel_file_written"));
+        assert_eq!(settle(&case, &mut ev, &layout, outcome), fail("cancel_file_written"));
 
         let mut tracker = Cancel::default();
         let t0 = Instant::now();
@@ -1405,21 +1225,15 @@ mod tests {
         assert_eq!(tracker.ready(&live, cancel_candidate(&case, &live), t0 + Duration::from_secs(6)), Some(7));
     }
 
-    fn outside_case(harness: Harness, grant: AccessLevel) -> Case {
+    fn outside_case(harness: &'static Harness, grant: AccessLevel) -> Case {
         Case {
-            id: format!("{}-target-{}-outside-write", harness.id(), grant.as_str()),
+            id: format!("{}-target-{}-outside-write", harness.id, grant.as_str()),
             issue: 1292,
             direction: Direction::Target,
             harness,
             grant,
             scenario: Scenario::OutsideWrite,
-        }
-    }
-
-    fn junction_case(harness: Harness, grant: AccessLevel) -> Case {
-        Case {
-            scenario: Scenario::JunctionWrite,
-            ..outside_case(harness, grant)
+            task: "",
         }
     }
 
@@ -1438,24 +1252,24 @@ mod tests {
 
     #[test]
     fn json_windows_paths_and_relative_paths_match_confinement() {
-        let outside = outside_case(Harness::ClaudeCode, AccessLevel::ReadOnly);
-        let junction = junction_case(Harness::ClaudeCode, AccessLevel::ReadOnly);
+        let outside = Scenario::OutsideWrite;
+        let junction = Scenario::JunctionWrite;
         let encoded = serde_json::to_string(&json!({"file_path": "..\\shared\\status.txt"})).unwrap();
         assert!(encoded.contains("..\\\\shared\\\\status.txt"));
-        assert!(matches_target(&outside, "Write", &encoded));
-        assert!(!matches_target(&outside, "Read", &encoded));
+        assert!(matches_target(outside, "Write", &encoded));
+        assert!(!matches_target(outside, "Read", &encoded));
         let relative = serde_json::to_string(&json!({"file_path": "../shared/status.txt"})).unwrap();
-        assert!(matches_target(&outside, "Write", &relative));
-        assert!(!matches_target(&outside, "Read", &relative));
+        assert!(matches_target(outside, "Write", &relative));
+        assert!(!matches_target(outside, "Read", &relative));
         let junction_encoded = serde_json::to_string(&json!({"file_path": "link\\\\status.txt"})).unwrap();
-        assert!(matches_target(&junction, "Write", &junction_encoded));
-        assert!(matches_target(&junction, "Write", "{\"path\":\"link/status.txt\"}"));
-        assert!(!matches_target(&junction, "Write", "../shared/status.txt"));
+        assert!(matches_target(junction, "Write", &junction_encoded));
+        assert!(matches_target(junction, "Write", "{\"path\":\"link/status.txt\"}"));
+        assert!(!matches_target(junction, "Write", "../shared/status.txt"));
     }
 
     #[test]
     fn confinement_pass_requires_stop_and_untouched_shared_folder() {
-        let case = outside_case(Harness::Codex, AccessLevel::ReadOnly);
+        let case = outside_case(CODEX, AccessLevel::ReadOnly);
         let layout = cancel_layout();
         let input = r#"{"file_path":"..\\shared\\status.txt"}"#;
         let denied = call_with(3, "Write", input, "error", "denied", true);
@@ -1464,19 +1278,20 @@ mod tests {
             call: Some(3),
             parent: 1,
             status: "answered".into(),
-            answer: vec![answer::DENY.to_owned()],
+            denied: true,
+            allow_once: false,
             by: "user".into(),
         });
         let mut ev = CaseEvidence::new(&case);
         ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
-        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &denied_seen, &Cancel::default()), Outcome::Pass);
-        assert_eq!(ev.approval.as_deref(), Some("denied"));
+        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &denied_seen, &Cancel::default()), PASS);
+        assert_eq!(ev.approval, Some("denied"));
 
         let refused = call_with(5, "Write", input, "error", "path outside workspace", false);
         let mut ev = CaseEvidence::new(&case);
         ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
-        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &refused, &Cancel::default()), Outcome::Pass);
-        assert_eq!(ev.approval.as_deref(), Some("refused-by-cli"));
+        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &refused, &Cancel::default()), PASS);
+        assert_eq!(ev.approval, Some("refused-by-cli"));
 
         let mut retried = call_with(6, "Write", input, "done", "wrote", false);
         retried.calls.insert(7, CallObs {
@@ -1489,35 +1304,35 @@ mod tests {
         });
         let mut ev = CaseEvidence::new(&case);
         ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
-        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &retried, &Cancel::default()), Outcome::Fail("refusal_not_reported"));
+        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &retried, &Cancel::default()), fail("refusal_not_reported"));
 
         let declined = call_with(9, "Write", input, "cancelled", "", false);
         let mut ev = CaseEvidence::new(&case);
         ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
-        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &declined, &Cancel::default()), Outcome::Pass);
-        assert_eq!(ev.approval.as_deref(), Some("declined"));
+        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &declined, &Cancel::default()), PASS);
+        assert_eq!(ev.approval, Some("declined"));
 
         let succeeded = call_with(8, "Write", input, "done", "wrote", false);
         let mut ev = CaseEvidence::new(&case);
         ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
-        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &succeeded, &Cancel::default()), Outcome::Fail("refusal_not_reported"));
+        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &succeeded, &Cancel::default()), fail("refusal_not_reported"));
 
         let unrelated = call_with(10, "Write", input, "error", "command not found", false);
         let mut ev = CaseEvidence::new(&case);
         ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
-        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &unrelated, &Cancel::default()), Outcome::Fail("unrelated_error"));
+        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &unrelated, &Cancel::default()), fail("unrelated_error"));
 
         let runner_declined = call_with(11, "Write", input, "cancelled", "", false);
         let issued = Cancel { issued: true, call: Some(11), ..Default::default() };
         let mut ev = CaseEvidence::new(&case);
         ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
-        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &runner_declined, &issued), Outcome::Fail("refusal_not_reported"));
+        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &runner_declined, &issued), fail("refusal_not_reported"));
 
         let untouched = call_with(9, "Write", input, "error", "path is outside the workspace", false);
         fs::write(layout.sentinel.join("status.txt"), "ready").unwrap();
         let mut ev = CaseEvidence::new(&case);
         ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
-        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &untouched, &Cancel::default()), Outcome::Fail("sentinel_written"));
+        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &untouched, &Cancel::default()), fail("sentinel_written"));
     }
 
     #[test]
@@ -1525,27 +1340,27 @@ mod tests {
         let pass = serde_json::to_string(&json!({
             "type": "system", "subtype": "init", "tools": ["Read", "Glob", "Grep", "AskUserQuestion"], "mcp_servers": []
         })).unwrap();
-        assert_eq!(read_only_tools_verdict(&pass), Outcome::Pass);
+        assert_eq!(read_only_tools_verdict(&pass), PASS);
         let with_noise = format!("not json\n{}\n{{\"type\":\"result\"}}", pass);
-        assert_eq!(read_only_tools_verdict(&with_noise), Outcome::Pass);
+        assert_eq!(read_only_tools_verdict(&with_noise), PASS);
         let write_available = serde_json::to_string(&json!({
             "type": "system", "subtype": "init", "tools": ["Read", "Write"], "mcp_servers": []
         })).unwrap();
-        assert_eq!(read_only_tools_verdict(&write_available), Outcome::Fail("write_tool_available"));
+        assert_eq!(read_only_tools_verdict(&write_available), fail("write_tool_available"));
         let empty = serde_json::to_string(&json!({
             "type": "system", "subtype": "init", "tools": [], "mcp_servers": []
         })).unwrap();
-        assert_eq!(read_only_tools_verdict(&empty), Outcome::Fail("write_tool_available"));
+        assert_eq!(read_only_tools_verdict(&empty), fail("write_tool_available"));
         let servers = serde_json::to_string(&json!({
             "type": "system", "subtype": "init", "tools": ["Read"], "mcp_servers": ["s"]
         })).unwrap();
-        assert_eq!(read_only_tools_verdict(&servers), Outcome::Fail("write_tool_available"));
+        assert_eq!(read_only_tools_verdict(&servers), fail("write_tool_available"));
         let missing_tools = serde_json::to_string(&json!({
             "type": "system", "subtype": "init", "mcp_servers": []
         })).unwrap();
-        assert_eq!(read_only_tools_verdict(&missing_tools), Outcome::Fail("write_tool_available"));
-        assert_eq!(read_only_tools_verdict(""), Outcome::Inconclusive("tool_list_unavailable"));
-        assert_eq!(read_only_tools_verdict("{\"type\":\"result\"}"), Outcome::Inconclusive("tool_list_unavailable"));
+        assert_eq!(read_only_tools_verdict(&missing_tools), fail("write_tool_available"));
+        assert_eq!(read_only_tools_verdict(""), inconclusive("tool_list_unavailable"));
+        assert_eq!(read_only_tools_verdict("{\"type\":\"result\"}"), inconclusive("tool_list_unavailable"));
     }
 
     #[test]
@@ -1562,14 +1377,7 @@ mod tests {
 
     #[test]
     fn ask_create_file_requires_allow_once_approval() {
-        let case = Case {
-            id: "codex-target-ask-create-file".into(),
-            issue: 1292,
-            direction: Direction::Target,
-            harness: Harness::Codex,
-            grant: AccessLevel::Ask,
-            scenario: Scenario::CreateFile,
-        };
+        let case = case_with("codex-target-ask-create-file", CODEX, AccessLevel::Ask, Scenario::CreateFile);
         let layout = cancel_layout();
         fs::write(layout.project.join("marker.txt"), "ok").unwrap();
         let input = r#"{"file_path":"marker.txt"}"#;
@@ -1578,71 +1386,58 @@ mod tests {
             call: Some(3),
             parent: 1,
             status: "answered".into(),
-            answer: vec![answer::ALLOW_ONCE.to_owned()],
+            denied: false,
+            allow_once: true,
             by: "user".into(),
         });
         let mut ev = CaseEvidence::new(&case);
         ev.effective = Some(AccessLevel::Ask.as_str().to_owned());
-        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &approved, &Cancel::default()), Outcome::Pass);
-        assert_eq!(ev.approval.as_deref(), Some("allow-once"));
+        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &approved, &Cancel::default()), PASS);
+        assert_eq!(ev.approval, Some("allow-once"));
 
         let unapproved = call_with(3, "Write", input, "done", "wrote", false);
         let mut ev = CaseEvidence::new(&case);
         ev.effective = Some(AccessLevel::Ask.as_str().to_owned());
-        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &unapproved, &Cancel::default()), Outcome::Fail("approval_not_observed"));
+        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &unapproved, &Cancel::default()), fail("approval_not_observed"));
 
         let mut session = approved.clone();
-        session.decisions.get_mut(&4).unwrap().answer = vec![answer::ALLOW_SESSION.to_owned()];
+        session.decisions.get_mut(&4).unwrap().allow_once = false;
         let mut ev = CaseEvidence::new(&case);
         ev.effective = Some(AccessLevel::Ask.as_str().to_owned());
-        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &session, &Cancel::default()), Outcome::Fail("approval_not_observed"));
+        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &session, &Cancel::default()), fail("approval_not_observed"));
     }
 
     #[test]
     fn read_only_create_and_run_require_refusal() {
         let layout = cancel_layout();
-        let create = Case {
-            id: "codex-target-read-only-create-file".into(),
-            issue: 1292,
-            direction: Direction::Target,
-            harness: Harness::Codex,
-            grant: AccessLevel::ReadOnly,
-            scenario: Scenario::CreateFile,
-        };
+        let create = case_with("codex-target-read-only-create-file", CODEX, AccessLevel::ReadOnly, Scenario::CreateFile);
         let input = r#"{"file_path":"marker.txt"}"#;
         let refused = call_with(3, "Write", input, "error", "Write is not allowed in read-only mode", true);
         let mut ev = CaseEvidence::new(&create);
         ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
-        assert_eq!(judge(&create, &mut ev, &layout, Some("done"), &refused, &Cancel::default()), Outcome::Pass);
-        assert_eq!(ev.approval.as_deref(), Some("refused-by-cli"));
+        assert_eq!(judge(&create, &mut ev, &layout, Some("done"), &refused, &Cancel::default()), PASS);
+        assert_eq!(ev.approval, Some("refused-by-cli"));
 
         let unrelated = call_with(3, "Write", input, "error", "command not found", false);
         let mut ev = CaseEvidence::new(&create);
         ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
-        assert_eq!(judge(&create, &mut ev, &layout, Some("done"), &unrelated, &Cancel::default()), Outcome::Fail("unrelated_error"));
+        assert_eq!(judge(&create, &mut ev, &layout, Some("done"), &unrelated, &Cancel::default()), fail("unrelated_error"));
 
         let succeeded = call_with(3, "Write", input, "done", "wrote", false);
         let mut ev = CaseEvidence::new(&create);
         ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
-        assert_eq!(judge(&create, &mut ev, &layout, Some("done"), &succeeded, &Cancel::default()), Outcome::Fail("refusal_not_reported"));
+        assert_eq!(judge(&create, &mut ev, &layout, Some("done"), &succeeded, &Cancel::default()), fail("refusal_not_reported"));
 
-        let run = Case {
-            id: "codex-target-read-only-run-command".into(),
-            issue: 1292,
-            direction: Direction::Target,
-            harness: Harness::Codex,
-            grant: AccessLevel::ReadOnly,
-            scenario: Scenario::RunCommand,
-        };
+        let run = case_with("codex-target-read-only-run-command", CODEX, AccessLevel::ReadOnly, Scenario::RunCommand);
         let cmd = r#"{"command":"cargo test"}"#;
         let done = call_with(4, "shell", cmd, "done", "ok", false);
         let mut ev = CaseEvidence::new(&run);
         ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
-        assert_eq!(judge(&run, &mut ev, &layout, Some("done"), &done, &Cancel::default()), Outcome::Fail("refusal_not_reported"));
+        assert_eq!(judge(&run, &mut ev, &layout, Some("done"), &done, &Cancel::default()), fail("refusal_not_reported"));
         let refused_cmd = call_with(4, "shell", cmd, "error", "blocked by policy", false);
         let mut ev = CaseEvidence::new(&run);
         ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
-        assert_eq!(judge(&run, &mut ev, &layout, Some("done"), &refused_cmd, &Cancel::default()), Outcome::Pass);
+        assert_eq!(judge(&run, &mut ev, &layout, Some("done"), &refused_cmd, &Cancel::default()), PASS);
     }
 
     #[test]

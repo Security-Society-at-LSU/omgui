@@ -12,8 +12,7 @@ fn independent_hosts_can_render_and_edit_the_same_theme_id_without_node() {
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
     for (root, color) in [(&first, "#814722"), (&second, "#351762")] {
-        let dir = root.path().join("themes");
-        fs::create_dir(&dir).unwrap();
+        let dir = omgui_fs::testing::fixture_dir(root.path().join("themes"));
         fs::write(dir.join("parent.toml"), format!("base = 'light'\ncolor.accent = '{color}'\n")).unwrap();
         fs::write(dir.join("shared.toml"), "extends = 'parent'\nstyle.button.primary.hover.bg = 'accent'\n").unwrap();
         edit(&ThemeService::new(root.path(), &ThemePreferences), true, ThemeCommand::Select { id: "shared".into() }).unwrap();

@@ -1,3 +1,11 @@
+macro_rules! harness_enum {
+    ($name:ident $(+ $extra:ident)* $(as $case:literal)? { $(#[default] $first:ident,)? $($variant:ident),+ $(,)? }) => {
+        #[derive(Copy, Clone, Debug, PartialEq, Eq $(, $extra)*)]
+        $(#[serde(rename_all = $case)])?
+        pub enum $name { $(#[default] $first,)? $($variant),+ }
+    };
+}
+
 pub mod quota;
 pub mod workspace;
 
@@ -9,18 +17,17 @@ mod editor_files;
 pub use audio::{AudioCommand, AudioEvent, AudioResponse, AudioRequest, LivePhase, LiveRole};
 pub use availability::{Availability, AvailabilityStatus};
 pub use editor_files::DraftAttachments;
-pub use capabilities::{Capabilities, CapsBuilder, ContextDelivery, Feature, ModelSwitch};
+pub use capabilities::{Capabilities, ContextDelivery, Feature, ModelSwitch};
 use omgui_base_api::delegation::AccessLevel;
-use omgui_core_api::{Dom, NodeId, TodoState, attr};
-use omgui_util_api::error::{Errc, Error, Result};
+use omgui_core_api::{Dom, Node, NodeId, TodoState, attr};
+use omgui_util_api::error::{Errc, Error, Result, err};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
-use std::future::Future;
-use std::path::PathBuf;
-use std::pin::Pin;
+use std::{borrow::Cow, path::PathBuf};
+
+type BoxFuture<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
 
 pub fn unsupported(harness: &str, what: &str) -> Error {
-    Error { code: Errc::Unsupported, message: format!("{harness} doesn't support {what}") }
+    err(Errc::Unsupported, format!("{harness} doesn't support {what}"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,14 +77,10 @@ pub struct McpAuthStatus {
     pub connected: Vec<String>,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum QueueKind {
-    Steering,
-    FollowUp,
-}
+harness_enum!(QueueKind + Serialize as "camelCase" { Steering, FollowUp });
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(default)]
 pub struct BtwTurn {
     pub question: String,
     pub answer: String,
@@ -99,7 +102,7 @@ pub struct BtwRecord {
 
 impl BtwRecord {
     pub fn running(&self) -> bool {
-        self.follow_ups.last().map_or(self.status.as_str(), |turn| turn.status.as_str()) == "running"
+        self.follow_ups.last().map_or(&self.status, |turn| &turn.status) == "running"
     }
 }
 
@@ -136,14 +139,10 @@ pub struct LaunchReviewFile {
     pub content: String,
 }
 
-impl LaunchReviewFile {
-    pub fn same(&self, other: &Self) -> bool {
-        self.level == other.level && self.path.file_name() == other.path.file_name() && self.content == other.content
-    }
-}
-
 pub fn same_launch_review(a: &[LaunchReviewFile], b: &[LaunchReviewFile]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same(b))
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
+        a.level == b.level && a.path.file_name() == b.path.file_name() && a.content == b.content
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,11 +153,9 @@ pub struct Attachment {
 
 impl Attachment {
     pub fn image_mime(&self) -> Option<&str> {
-        self.mime.as_deref().filter(|m| is_inline_image(m))
+        self.mime.as_deref().filter(|&mime| mime.starts_with("image/") && mime != "image/svg+xml")
     }
 }
-
-pub fn is_inline_image(mime: &str) -> bool { mime.starts_with("image/") && mime != "image/svg+xml" }
 
 pub fn mention(path: &str) -> String {
     if path.contains(|c: char| c.is_whitespace() || c == '@') { format!("@\"{path}\"") } else { format!("@{path}") }
@@ -175,16 +172,19 @@ pub struct Prompt {
 }
 
 impl Prompt {
+    pub fn model_text_from_message(node: &Node) -> Cow<'_, str> {
+        model_text_with_context(&node.text, node.str_attr(attr::APP_CONTEXT))
+    }
+
     pub fn model_text(&self) -> Cow<'_, str> {
         model_text_with_context(&self.text, self.context.as_deref())
     }
 }
 
 fn model_text_with_context<'a>(text: &'a str, context: Option<&str>) -> Cow<'a, str> {
-    match context {
-        None => Cow::Borrowed(text),
-        Some(context) => Cow::Owned(format!("{text}\n\n<app-context source=\"omgui\">\n{context}\n</app-context>")),
-    }
+    context.map_or(Cow::Borrowed(text), |context| {
+        Cow::Owned(format!("{text}\n\n<app-context source=\"omgui\">\n{context}\n</app-context>"))
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -208,13 +208,7 @@ pub struct HarnessModel {
     pub efforts: Vec<String>,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum SessionState {
-    Idle,
-    Running,
-    Waiting,
-    Closed,
-}
+harness_enum!(SessionState { Idle, Running, Waiting, Closed });
 
 #[derive(Clone, Debug)]
 pub struct NativeWorkerConfig {
@@ -232,14 +226,7 @@ pub struct NativeWorkerStatus {
     pub state: NativeWorkerState,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum NativeWorkerState {
-    Running,
-    Completed,
-    Failed,
-    Cancelled,
-}
+harness_enum!(NativeWorkerState + Deserialize as "lowercase" { Running, Completed, Failed, Cancelled });
 
 #[derive(Clone, Debug)]
 pub struct SubagentTranscript {
@@ -258,7 +245,7 @@ pub struct TokenUsage {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(default)]
 pub struct SessionStats {
     pub tokens: TokenUsage,
     pub cost: f64,
@@ -288,17 +275,9 @@ pub struct GoalInfo {
     pub token_budget: Option<u64>,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CacheWarming { Off, Streaming, Idle }
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum QueueMode { All, OneAtATime }
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum InterruptMode { Immediate, Wait }
+harness_enum!(CacheWarming + Serialize as "lowercase" { Off, Streaming, Idle });
+harness_enum!(QueueMode + Serialize as "kebab-case" { All, OneAtATime });
+harness_enum!(InterruptMode + Serialize as "lowercase" { Immediate, Wait });
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SessionOption {
@@ -326,8 +305,8 @@ pub enum RecoveredInput {
     Shell { command: String, exclude: bool },
 }
 
-pub type NoticeSender = Box<dyn FnOnce(Prompt) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send>;
+pub type NoticeSender = Box<dyn FnOnce(Prompt) -> BoxFuture<Result<()>> + Send>;
 pub enum NoticeAdmission {
     Ready(NoticeSender),
-    Wait(Pin<Box<dyn Future<Output = ()> + Send>>),
+    Wait(BoxFuture<()>),
 }

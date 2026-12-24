@@ -1,9 +1,7 @@
-use super::rpc::RpcError;
 use omgui_exec::exec::{StderrTail, retry_busy};
-use std::io;
-use std::process::Stdio;
+use std::{io, process::Stdio};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::oneshot;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitCause {
     Other,
@@ -22,9 +20,8 @@ pub struct Piped {
 }
 
 pub fn session_command(executable: &std::path::Path, cwd: &std::path::Path, env: &std::collections::BTreeMap<String, String>) -> Command {
-    use omgui_workload::process::NoWindow;
-    let mut cmd = Command::new(omgui_exec::program::resolve(executable));
-    cmd.no_window().current_dir(cwd).envs(env);
+    let mut cmd = omgui_exec::exec::command(executable, &[], &[], Some(cwd));
+    cmd.envs(env);
     cmd
 }
 
@@ -37,27 +34,7 @@ pub fn spawn(cmd: &mut omgui_workload::Tracked) -> io::Result<Child> {
     retry_busy(|| cmd.spawn())
 }
 
-pub fn spawn_piped(cmd: Command) -> Result<Piped, RpcError> {
-    spawn_filtered(cmd.into(), |_| true)
-}
-
-pub fn spawn_piped_filtered(cmd: omgui_workload::Tracked, keep_stderr: impl FnMut(&[u8]) -> bool + Send + 'static) -> Result<Piped, RpcError> {
-    spawn_filtered(cmd, keep_stderr)
-}
-
-pub use crate::platform::process::RpcChild;
-pub(super) use crate::platform::process::spawn_filtered;
-
-pub async fn reap(mut child: Child, kill: Option<oneshot::Receiver<()>>) -> Option<std::process::ExitStatus> {
-    if let Some(kill) = kill {
-        tokio::select! {
-            status = child.wait() => return status.ok(),
-            _ = kill => {}
-        }
-    }
-    let _ = child.kill().await;
-    child.wait().await.ok()
-}
+pub use crate::platform::process::{RpcChild, spawn_filtered as spawn_piped_filtered};
 
 #[derive(Debug, Default)]
 pub struct TailBuffer {
@@ -73,10 +50,12 @@ impl TailBuffer {
 
     pub fn push(&mut self, chunk: &[u8]) {
         self.bytes.extend_from_slice(chunk);
-        let Some(over) = self.limit.and_then(|limit| self.bytes.len().checked_sub(limit)).filter(|over| *over > 0) else { return };
-        let cut = (over..self.bytes.len()).find(|i| self.bytes[*i] & 0b1100_0000 != 0b1000_0000).unwrap_or(self.bytes.len());
-        self.bytes.drain(..cut);
-        self.truncated = true;
+        let len = self.bytes.len();
+        if let Some(limit) = self.limit && len > limit {
+            let cut = (len - limit..len).find(|&i| self.bytes[i] & 0b1100_0000 != 0b1000_0000).unwrap_or(len);
+            self.bytes.drain(..cut);
+            self.truncated = true;
+        }
     }
 
     pub fn text(&self) -> std::borrow::Cow<'_, str> {

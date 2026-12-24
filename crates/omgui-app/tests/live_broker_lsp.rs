@@ -4,23 +4,20 @@ use futures::future::join_all;
 use omgui_app::Application;
 #[path = "common/extension_worker.rs"]
 mod extension_worker;
-use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
-use omgui_bus_api::NodeKey;
+#[path = "common/fixture.rs"]
+mod fixture;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_tools_api::ToolRun;
 use omgui_harness_runtime::{Adapter, SessionConfig};
 use omgui_harness_api::Capabilities;
-use omgui_core_api::{Dom, Draft};
 use omgui_harness_omp::{configure_lsp_broker, rpc::SpawnOptions};
 use omgui_harness::testing::ScriptedAdapter;
 use omgui_mcp::bridge::OmpBridgeConfig;
 use omgui_app::bridge::OmpExecutor;
-use omgui_session::library::Library;
 use omgui_settings::app::ApprovalPreference;
 use sha2::{Digest, Sha256};
 use omgui_exec::exec::{shell_quote, write_executable};
 use omgui_exec::program::which;
-use omgui_util_api::error::{Errc, Result, fail};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -61,13 +58,6 @@ pub fn third() -> u32 {
     crate::value()
 }
 ";
-
-struct Local;
-impl Authorize for Local {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> {
-        fail(Errc::PermissionDenied, "local only")
-    }
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "Linux, git, cargo, rust-analyzer and OMP on PATH; set OMGUI_LSP_BRIDGE to the absolute omgui-bridge executable"]
@@ -183,6 +173,13 @@ exec omp "$@" {args}
         text
     }
 
+    async fn expect(&self, args: Value, expected: &[&str]) {
+        let result = self.call(args).await;
+        for fragment in expected {
+            assert!(result.contains(*fragment), "missing {fragment:?} in {result}");
+        }
+    }
+
     async fn references(&self, offset: bool) {
         let (name, line) = if offset { ("offset", 7) } else { ("value", 3) };
         let result = self.call(json!({"action":"references", "file":"src/lib.rs", "symbol":name, "line":line})).await;
@@ -228,18 +225,12 @@ fn report(pid: u32, daemon: u32) {
 }
 
 async fn edit_and_navigate(root: &Path, writer: &Agent, peer: &Agent) {
-    let symbols = peer.call(json!({"action":"symbols", "file":"src/lib.rs"})).await;
-    assert!(symbols.contains("value") && symbols.contains("offset"), "{symbols}");
-    let hover = peer.call(json!({"action":"hover", "file":"src/calls.rs", "line":2, "symbol":"value"})).await;
-    assert!(hover.contains("u32"), "{hover}");
-    let workspace = peer.call(json!({"action":"symbols","file":"*","query":"Counter"})).await;
-    assert!(workspace.contains("Counter") && workspace.contains("src/lib.rs:12:"), "{workspace}");
-    let implementation = peer.call(json!({"action":"implementation","file":"src/lib.rs","symbol":"Score","line":11})).await;
-    assert!(implementation.contains("src/lib.rs:13:"), "{implementation}");
-    let ty = peer.call(json!({"action":"type_definition","file":"src/lib.rs","symbol":"item","line":14})).await;
-    assert!(ty.contains("src/lib.rs:12:"), "{ty}");
-    let actions = peer.call(json!({"action":"code_actions","file":"src/lib.rs","line":12,"symbol":"Counter"})).await;
-    assert!(actions.contains("code action(s)") && actions.contains("impl"), "{actions}");
+    peer.expect(json!({"action":"symbols", "file":"src/lib.rs"}), &["value", "offset"]).await;
+    peer.expect(json!({"action":"hover", "file":"src/calls.rs", "line":2, "symbol":"value"}), &["u32"]).await;
+    peer.expect(json!({"action":"symbols","file":"*","query":"Counter"}), &["Counter", "src/lib.rs:12:"]).await;
+    peer.expect(json!({"action":"implementation","file":"src/lib.rs","symbol":"Score","line":11}), &["src/lib.rs:13:"]).await;
+    peer.expect(json!({"action":"type_definition","file":"src/lib.rs","symbol":"item","line":14}), &["src/lib.rs:12:"]).await;
+    peer.expect(json!({"action":"code_actions","file":"src/lib.rs","line":12,"symbol":"Counter"}), &["code action(s)", "impl"]).await;
     let preview = peer.call(json!({"action":"rename_file","file":"src/calls.rs","new_name":"src/sites.rs","apply":false})).await;
     assert!(preview.contains("Rename preview:") && preview.contains("src/sites.rs") && !preview.contains("Server notes:"), "{preview}");
     assert!(!root.join("src/sites.rs").exists());
@@ -248,14 +239,11 @@ async fn edit_and_navigate(root: &Path, writer: &Agent, peer: &Agent) {
         let edit = author.call(json!({"action":"rename", "file":"src/lib.rs", "line":3, "symbol":from, "new_name":to, "apply":true})).await;
         assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(), LIB.replace("value", to), "{edit}");
         assert_eq!(fs::read_to_string(root.join("src/calls.rs")).unwrap(), CALLS.replace("value", to), "{edit}");
-        let def = reader.call(json!({"action":"definition", "file":"src/calls.rs", "line":2, "symbol":to})).await;
-        assert!(def.contains("src/lib.rs:3:8"), "{def}");
+        reader.expect(json!({"action":"definition", "file":"src/calls.rs", "line":2, "symbol":to}), &["src/lib.rs:3:8"]).await;
     }
-    let file = root.join("src/calls.rs");
-    fs::write(&file, format!("{CALLS}\npub fn broken() {{ let _x = ; }}\n")).unwrap();
+    let file = omgui_fs::testing::fixture_file(root.join("src/calls.rs"), format!("{CALLS}\npub fn broken() {{ let _x = ; }}\n"));
     let diagnostics = json!({"action":"diagnostics", "file":"src/calls.rs"});
-    let broken = peer.call(diagnostics.clone()).await;
-    assert!(broken.contains("error(s)") && broken.contains("expected"), "{broken}");
+    peer.expect(diagnostics.clone(), &["error(s)", "expected"]).await;
     fs::write(file, CALLS).unwrap();
     let clean = peer.call(diagnostics).await;
     assert!(clean.trim() == "OK" || clean.contains("no issues"), "{clean}");
@@ -272,10 +260,8 @@ async fn exited(pid: u32) {
 
 async fn exercise(d: &Path) {
     let (root, other) = worktrees(d).await;
-    let store = Store::new(d.join("journals"), JournalOptions::default()).unwrap();
-    let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(Local)));
-    let app = Application::new(library, d.join("app"), "live-lsp".into());
-    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build())
+    let app = fixture::local(d.join("journals"), d.join("app"), "live-lsp");
+    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools())
         .with_delegation_access(&AccessLevel::ALL).holding();
     let target: Arc<dyn Adapter> = Arc::new(adapter.clone());
     app.register_adapter(target.clone(), &["yolo"]);
