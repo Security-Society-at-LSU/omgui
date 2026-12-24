@@ -124,9 +124,7 @@ pub struct Mapper {
     turn_id: Option<String>,
     prompted: bool,
     interrupt_requested: bool,
-    /// Commands that failed without an exit code after an interrupt request. Codex reports stopped
-    /// commands this way, so the turn's final status decides whether they were cancelled.
-    unconfirmed: Vec<Json>,
+    unconfirmed_cancels: Vec<Json>,
     once_approvals_only: bool,
     retry: Option<NodeId>,
     items: HashMap<String, Item>,
@@ -173,7 +171,7 @@ impl Mapper {
 
     fn new(session: NodeId, model: Option<String>) -> Self {
         let (turns, todos, items, jobs, decisions, groups) = (Vec::new(), Vec::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        Self { ledger: TurnLedger::new(session), model, turns, covered: 0, turn_id: None, prompted: false, interrupt_requested: false, unconfirmed: Vec::new(), once_approvals_only: false, retry: None, items, usage: None, todos, jobs, decisions, groups }
+        Self { ledger: TurnLedger::new(session), model, turns, covered: 0, turn_id: None, prompted: false, interrupt_requested: false, unconfirmed_cancels: Vec::new(), once_approvals_only: false, retry: None, items, usage: None, todos, jobs, decisions, groups }
     }
 
     pub(super) fn require_once_approvals(&mut self) {
@@ -465,7 +463,7 @@ impl Mapper {
                 if self.interrupt_requested && ty == "commandExecution" && str_at(item, "status") == Some("failed")
                     && item.get("exitCode").and_then(Json::as_i64).is_none()
                 {
-                    self.unconfirmed.push(item.clone());
+                    self.unconfirmed_cancels.push(item.clone());
                     return Ok(());
                 }
                 return self.finish_call(id, item, w);
@@ -636,7 +634,7 @@ impl Mapper {
 
     fn end_turn(&mut self, status: TurnStatus, w: &DomWriter) -> Result<()> {
         let Some(turn) = self.ledger.turn().map(|t| t.node) else { return Ok(()) };
-        for mut item in std::mem::take(&mut self.unconfirmed) {
+        for mut item in std::mem::take(&mut self.unconfirmed_cancels) {
             if status == TurnStatus::Cancelled { item["status"] = "interrupted".into(); }
             let id = str_at(&item, "id").unwrap_or_default().to_owned();
             self.finish_call(&id, &item, w)?;
