@@ -144,6 +144,38 @@ async fn sessions_persist_fork_import_and_export() {
     assert!(lib.export_xml("imp-1", &out).is_ok() && std::fs::read_to_string(&out).unwrap().contains("<session"));
 }
 
+#[tokio::test]
+async fn fallback_history_lists_denied_decisions_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = EchoAdapter::default();
+    let lib = library(dir.path());
+    let live = lib.create("d1").unwrap();
+    let session = adapter.start(config("d1"), live.writer.clone()).await.unwrap();
+    session.send(prompt("run it")).await.unwrap();
+    let turn = lib.turn_seqs("d1").unwrap()[0].0;
+    let call = live.writer.commit(Draft::insert(turn, K::Call, [(attr::TOOL, Value::from("bash"))], "")).unwrap().node;
+    let decision = |parent, title: &str, status: &str, answer: &str| {
+        Draft::insert(parent, K::Decision, [
+            (attr::KIND, Value::from("approval")),
+            (attr::STATUS, Value::from(status)),
+            (attr::ANSWER, Value::List(vec![Value::from(answer)])),
+            (attr::TITLE, Value::from(title)),
+        ], "")
+    };
+    live.writer.commit(decision(call, "rm -rf build", "answered", "deny")).unwrap();
+    live.writer.commit(decision(turn, "push branch", "answered", "deny")).unwrap();
+    live.writer.commit(decision(turn, "edit config", "answered", "allow_once")).unwrap();
+    live.writer.commit(decision(turn, "waiting rm", "waiting", "deny")).unwrap();
+    let source = lib.load("d1").unwrap();
+    let fallback = EchoAdapter::default();
+    omgui_session::fork(&fallback, &lib, &source, config("d2")).await.unwrap();
+    let context = fallback.seen.contexts.lock().unwrap()[0].clone().unwrap();
+    assert!(context.contains("user denied: rm -rf build"), "{context}");
+    assert!(context.contains("user denied: push branch"), "{context}");
+    assert!(!context.contains("edit config"), "{context}");
+    assert!(!context.contains("waiting rm"), "{context}");
+}
+
 #[test]
 fn deferred_close_keeps_the_journal_writable_and_never_closes_a_reopened_writer() {
     let dir = tempfile::tempdir().unwrap();
