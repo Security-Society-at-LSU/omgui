@@ -36,7 +36,8 @@ import {parseTranscript} from '../../features/transcript/shared/api';
 import type {Request} from '../shared/request';
 import { resolveDataDir } from "./data-dir";
 import {buildStartupDiagnostic, writeStartupDiagnostic, type StartupStage} from './startup-diagnostic';
-import {bridgeExecutable, quitOnLastWindowClosed, startupBuild, titleBarOptions, usesFilesHelper, windowIconPath} from './platform';
+import {adoptsLoginShellPath, bridgeExecutable, quitOnLastWindowClosed, startupBuild, titleBarOptions, usesFilesHelper, windowIconPath} from './platform';
+import {loginShellPath} from './login-path';
 import {registerAccounts, type AccountsNative} from '../../features/accounts/host/wiring';
 import {registerSessionControls, type SessionControlsNative} from '../../features/session-controls/host/wiring';
 import {registerSessionActivity, type SessionActivityNative} from '../../features/session-activity/host/wiring';
@@ -149,6 +150,7 @@ async function start(): Promise<void> {
     app.quit();
     return;
   }
+  const loginPath = adoptsLoginShellPath ? loginShellPath() : undefined;
   Menu.setApplicationMenu(null);
   const rendererDir = join(__dirname, "renderer");
   const entryURL = pathToFileURL(join(rendererDir, "index.html"));
@@ -206,6 +208,8 @@ async function start(): Promise<void> {
   let trayHintShown = false;
   let saved = Promise.resolve();
   startupStage = 'native-bindings';
+  const path = await loginPath;
+  if (path) process.env.PATH = path;
   const requireNative = createRequire(__filename);
   const bridgePath = join(__dirname, '..', 'native', bridgeExecutable);
   if (!process.env.OMGUI_LSP_BRIDGE && existsSync(bridgePath)) process.env.OMGUI_LSP_BRIDGE = bridgePath;
