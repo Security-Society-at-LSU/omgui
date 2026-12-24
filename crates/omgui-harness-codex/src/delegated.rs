@@ -45,6 +45,7 @@ impl Policy {
                 let Some(home) = std::env::home_dir() else { return fail(Errc::InvalidArgument, "Cannot locate Codex sign-in directory") };
                 home.join(".codex")
             };
+            super::platform::reject_project_rules(&config.cwd, Some(&native_home))?;
             omgui_backend::target::reject_existing(
                 native_home.join("environments.toml"), Errc::Rejected, "Restricted Codex delegation cannot use configured external environments")?;
             check_native_settings(&native_home)?;

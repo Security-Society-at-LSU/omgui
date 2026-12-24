@@ -120,6 +120,23 @@ fn completed_messages_and_commands_reconcile_content_not_byte_counts() {
 }
 
 #[test]
+fn interrupt_signal_stays_bound_to_the_prompted_turn() {
+    let sink = MemorySink::new();
+    let w = DomWriter::new(&sink);
+    let config = SessionConfig { session_id: "s".into(), ..SessionConfig::default() };
+    let mut mapper = Mapper::start(&config, "thread", None, &w).unwrap();
+    mapper.begin_turn(&Prompt::default(), &w).unwrap();
+    let (turn, turn_id) = mapper.request_interrupt().unwrap();
+    assert_eq!(turn_id, None);
+    assert_eq!(mapper.interrupt_signal(), InterruptSignal::Pending(turn));
+    mapper.handle(None, "turn/started", &json!({"turn":{"id":"t1"}}), &w).unwrap();
+    assert_eq!(mapper.interrupt_signal(), InterruptSignal::Ready { turn, turn_id: "t1".into() });
+    mapper.handle(None, "turn/completed", &json!({"turn":{"id":"t1","status":"completed"}}), &w).unwrap();
+    mapper.handle(None, "turn/started", &json!({"turn":{"id":"t2"}}), &w).unwrap();
+    assert_eq!(mapper.interrupt_signal(), InterruptSignal::None, "a later turn must not inherit the earlier interrupt");
+}
+
+#[test]
 fn failed_command_is_cancelled_only_when_codex_confirms_the_interrupt() {
     for (name, interrupt, exit_code, turn_status, expected_status, expected_error) in [
         ("without_interrupt", false, None, "interrupted", "error", true),
@@ -134,7 +151,7 @@ fn failed_command_is_cancelled_only_when_codex_confirms_the_interrupt() {
         let mut mapper = Mapper::start(&config, "thread", None, &w).unwrap();
         mapper.handle(None, "turn/started", &json!({"turn":{"id":"t1"}}), &w).unwrap();
         if interrupt {
-            assert_eq!(mapper.request_interrupt().as_deref(), Some("t1"), "{name}");
+            assert_eq!(mapper.request_interrupt().and_then(|(_, id)| id).as_deref(), Some("t1"), "{name}");
         }
         let item = json!({"id":"cmd1","type":"commandExecution","command":"sleep 60"});
         mapper.handle(None, "item/started", &json!({"turnId":"t1","item":item}), &w).unwrap();

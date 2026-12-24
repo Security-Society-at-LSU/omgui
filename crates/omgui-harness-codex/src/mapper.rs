@@ -33,6 +33,14 @@ pub enum Reply {
     HostTool { id: Json, tool: String, arguments: Json },
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum InterruptSignal {
+    #[default]
+    None,
+    Pending(NodeId),
+    Ready { turn: NodeId, turn_id: String },
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Kind {
     Message,
@@ -124,6 +132,7 @@ pub struct Mapper {
     turn_id: Option<String>,
     prompted: bool,
     interrupt_requested: bool,
+    interrupt_turn: Option<NodeId>,
     unconfirmed_cancels: Vec<Json>,
     once_approvals_only: bool,
     retry: Option<NodeId>,
@@ -171,7 +180,7 @@ impl Mapper {
 
     fn new(session: NodeId, model: Option<String>) -> Self {
         let (turns, todos, items, jobs, decisions, groups) = (Vec::new(), Vec::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        Self { ledger: TurnLedger::new(session), model, turns, covered: 0, turn_id: None, prompted: false, interrupt_requested: false, unconfirmed_cancels: Vec::new(), once_approvals_only: false, retry: None, items, usage: None, todos, jobs, decisions, groups }
+        Self { ledger: TurnLedger::new(session), model, turns, covered: 0, turn_id: None, prompted: false, interrupt_requested: false, interrupt_turn: None, unconfirmed_cancels: Vec::new(), once_approvals_only: false, retry: None, items, usage: None, todos, jobs, decisions, groups }
     }
 
     pub(super) fn require_once_approvals(&mut self) {
@@ -210,10 +219,19 @@ impl Mapper {
         self.turn_id.as_deref()
     }
 
-    pub fn request_interrupt(&mut self) -> Option<String> {
-        let turn_id = self.turn_id.clone()?;
+    pub fn request_interrupt(&mut self) -> Option<(NodeId, Option<String>)> {
+        let turn = self.ledger.turn()?.node;
         self.interrupt_requested = true;
-        Some(turn_id)
+        self.interrupt_turn = Some(turn);
+        Some((turn, self.turn_id.clone()))
+    }
+
+    pub fn interrupt_signal(&self) -> InterruptSignal {
+        let Some(turn) = self.interrupt_turn.filter(|_| self.interrupt_requested) else { return InterruptSignal::None };
+        if self.ledger.turn().map(|open| open.node) != Some(turn) {
+            return InterruptSignal::None;
+        }
+        self.turn_id.as_ref().map_or(InterruptSignal::Pending(turn), |id| InterruptSignal::Ready { turn, turn_id: id.clone() })
     }
 
     pub fn steer_turn(&self, turn: NodeId) -> Result<&str> {
@@ -241,7 +259,7 @@ impl Mapper {
     fn opened(&mut self, node: NodeId, id: Option<&str>, prompted: bool, w: &DomWriter) -> Result<()> {
         w.set(node, attr::STARTED, now_ms())?;
         self.turns.push(node);
-        (self.turn_id, self.prompted, self.interrupt_requested, self.usage) = (None, prompted, false, None);
+        (self.turn_id, self.prompted, self.interrupt_requested, self.interrupt_turn, self.usage) = (None, prompted, false, None, None);
         self.items.clear();
         id.map_or(Ok(()), |id| self.turn_accepted(id, w))
     }
@@ -661,7 +679,7 @@ impl Mapper {
             }
         }
         decisions.into_iter().for_each(|d| self.forget(d));
-        (self.turn_id, self.prompted, self.interrupt_requested) = (None, false, false);
+        (self.turn_id, self.prompted, self.interrupt_requested, self.interrupt_turn) = (None, false, false, None);
         self.items.clear();
         Ok(())
     }
