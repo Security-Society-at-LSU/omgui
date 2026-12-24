@@ -101,6 +101,7 @@ interface NativeBinding extends ExtensionSettingsNative, UserTilesNative, WebNat
   readSessionImage(dataDir: string, id: string, path: string): Promise<InspectedImage | null | undefined>;
   updatesAppHandoff(dataDir: string): Promise<string | null | undefined>;
   migrateLegacyData(dataDir: string): Promise<void>;
+  nodeIdentityProblem(dataDir: string): Promise<string | null | undefined>;
   initWorkload(): string | null;
   shutdownWorkload(): void;
   shutdown?(dataDir: string): Promise<void>;
@@ -230,6 +231,7 @@ async function start(): Promise<void> {
     "profilesSnapshot", "profilesSwitch", "profilesCreate", "profilesRename", "profilesDelete", "profilesSaveLayout",
     "profilesExport", "profilesImport", "profilesActiveFolder", "profilesSaveButton", "profilesDeleteButton", "profilesSaveBar",
     "profilesPrepareButton", "profilesRunButtonShell", "profilesFinishButton",
+    "nodeIdentityProblem",
     "interrupt", "answer",
     "pendingDecisionNotices",
     "probeSessionImage", "readSessionImage", "updatesAppHandoff", "migrateLegacyData", "initWorkload", "shutdownWorkload",
@@ -257,6 +259,21 @@ async function start(): Promise<void> {
     }
   }
   startupStage = 'host-setup';
+  for (let problem = await native.nodeIdentityProblem(dataDir); problem; problem = await native.nodeIdentityProblem(dataDir)) {
+    const {response} = await dialog.showMessageBox({
+      type: 'warning',
+      message: 'Oh My GUI needs its identity key',
+      detail: `${problem}\n\nOh My GUI won't replace it with a new identity: your paired devices, grants and sessions belong to this one.`,
+      buttons: ['Quit', 'Try Again'],
+      defaultId: 1,
+      cancelId: 0,
+      noLink: true,
+    });
+    if (response === 0) {
+      app.quit();
+      return;
+    }
+  }
   const workloadWarning = native.initWorkload();
   if (workloadWarning) console.warn(workloadWarning);
 

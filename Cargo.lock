@@ -4319,6 +4319,7 @@ dependencies = [
  "omgui-util-api",
  "proptest",
  "rusqlite",
+ "security-framework",
  "serde",
  "serde_json",
  "tempfile",
