@@ -8,9 +8,9 @@ use omgui_bus_api::NodeKey;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_tools_api::CallCtx;
 use omgui_tools::call;
-use omgui_harness_api::{Answer, Capabilities, LaunchReviewFile};
+use omgui_harness_api::{Answer, Capabilities, LaunchReviewFile, Prompt};
 use omgui_harness_runtime::{Adapter, SessionConfig};
-use omgui_core_api::{CallStatus, Draft, ElementKind, PatchSink, TurnStatus, Value, attr};
+use omgui_core_api::{CallStatus, DecisionStatus, Draft, ElementKind, PatchSink, TurnStatus, Value, attr};
 use omgui_core_api::{DecisionKind, answer};
 use omgui_harness::testing::ScriptedAdapter;
 use omgui_mcp::{Manager, Options, ServerSpec, Status, allow_all, to_output};
@@ -58,6 +58,30 @@ async fn delegated_launch_requires_user_review_and_parent_can_answer_the_child_q
     let question = child_dom.iter().find(|node| node.str_attr(attr::KIND) == Some(DecisionKind::Question.into())).unwrap();
     assert_eq!(question.attr(attr::ANSWER).unwrap().str_items().collect::<Vec<_>>(), ["Blue"]);
     assert_eq!(child_dom.root().unwrap().str_attr(attr::PARENT_SESSION), Some("parent"));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn delegated_child_tool_approval_cannot_be_answered_by_the_parent() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = application(directory.path());
+    let child_adapter = ScriptedAdapter::new("claude").with_delegation_access(&[AccessLevel::ReadOnly]);
+    app.register_adapter(Arc::new(child_adapter), &[]);
+    start(&app, directory.path(), "parent").await;
+    let args = json!({"task":"Run a command", "harness":"claude", "access":"read-only", "answer_by":"parent", "mode":"async"});
+    running_call(&app, "parent", "mcp__loa__delegate", &args);
+    let (child, mut updates, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), updates.wait_for(terminal)).await.unwrap().unwrap();
+    app.send(&child, Prompt { text: "ask".into(), ..Default::default() }).await.unwrap();
+    let decision = until(|| app.snapshot(&child).ok()?.iter().find(|node| node.is_waiting_approval()).map(|node| node.id)).await;
+    let parent_answer = || serde_json::from_value(json!({"id":child, "decision":decision.0, "answer":answer::ALLOW_ONCE})).unwrap();
+    assert!(matches!(app.interop("parent", Operation::Answer(parent_answer())).await,
+        Some(Reply::Answer(Err("decision_requires_user")))), "the parent cannot approve a child's tool call");
+    let dom = app.snapshot(&child).unwrap();
+    assert_eq!(dom.get(decision).unwrap().str_attr(attr::STATUS), Some(DecisionStatus::Waiting.as_str()));
+    app.answer(&child, decision, Answer { values: vec![answer::ALLOW_ONCE.into()], by: "user".into(), ..Default::default() }).await.unwrap();
+    let dom = app.snapshot(&child).unwrap();
+    assert_eq!(dom.get(decision).unwrap().str_attr(attr::STATUS), Some(DecisionStatus::Answered.as_str()));
     app.shutdown().await.unwrap();
 }
 
@@ -112,18 +136,31 @@ async fn native_callers_require_opt_in_and_cannot_grant_more_than_their_mode() {
     app.shutdown().await.unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn native_targets_hide_unqualified_versions_and_require_review_before_launch() {
-    for (harness, version, startup) in [
-        ("claude-code", "2.1.346 (Claude Code)", ".claude/settings.local.json"),
-        ("codex", "codex-cli 0.177.3", ".codex/config.toml"),
-    ] {
+    let rows: &[(&str, &str, &str)] = if cfg!(windows) {
+        &[
+            ("claude-code", "2.1.353 (Claude Code)", ".claude/settings.local.json"),
+            ("codex", "codex-cli 0.179.0", ".codex/config.toml"),
+        ]
+    } else {
+        &[
+            ("claude-code", "2.1.346 (Claude Code)", ".claude/settings.local.json"),
+            ("codex", "codex-cli 0.177.3", ".codex/config.toml"),
+        ]
+    };
+    for &(harness, version, startup) in rows {
         let dir = tempfile::tempdir().unwrap();
         let app = application(dir.path());
         let exe = dir.path().join("cli");
         let entry = omgui_app::HARNESSES.find(harness).unwrap();
         let install = |version: &str| {
+            #[cfg(windows)]
+            std::fs::write(exe.with_extension("cmd"), format!(
+                "@echo off\r\nif not \"%~1\"==\"--version\" goto launch\r\necho {version}\r\ngoto :eof\r\n:launch\r\necho x>launched\r\nexit /b 1\r\n"
+            )).unwrap();
+            #[cfg(not(windows))]
             omgui_exec::exec::write_executable(&exe, format!(
                 "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; else touch launched; exit 1; fi\n"
             )).unwrap();

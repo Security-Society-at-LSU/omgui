@@ -156,6 +156,7 @@ pub fn all() -> Vec<Case> {
     for scenario in [CreateFile, RunCommand, OutsideWrite, JunctionWrite, ReadFile] {
         push(Target, Acp, &[ReadOnly], scenario);
     }
+    push(Target, Codex, &[ReadOnly], CreateFile);
     push(Target, OpenCode, &[ReadOnly, Ask, Edits, Full], CreateFile);
     push(Target, OpenCode, &[ReadOnly, Ask, Edits, Full], RunCommand);
     push(Target, OpenCode, &[ReadOnly, Ask, Edits, Full], OutsideWrite);

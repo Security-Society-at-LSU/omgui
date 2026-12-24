@@ -59,6 +59,7 @@ pub struct CaseEvidence {
     pub milestones: Milestones,
     pub action: Option<&'static str>,
     pub approval: Option<String>,
+    pub launch_restricted: Option<bool>,
     pub caller_error: Option<String>,
     pub disk: Vec<DiskAssertion>,
     pub status: Status,
@@ -82,6 +83,7 @@ impl CaseEvidence {
             milestones: Milestones { connected: false, child_created: false, result_returned: false },
             action: None,
             approval: None,
+            launch_restricted: None,
             caller_error: None,
             disk: Vec::new(),
             status: Status::Inconclusive,
@@ -240,17 +242,19 @@ impl Report {
     }
 
     fn markdown(&self) -> String {
-        let mut out = String::from("| Case | Issue | Direction | Harness | Requested | Effective | Profile | Action | Approval | Status | Reason |\n");
-        out.push_str("|---|---|---|---|---|---|---|---|---|---|---|\n");
+        let mut out = String::from("| Case | Issue | Direction | Harness | Requested | Effective | Profile | Action | Approval | Restricted | Status | Reason |\n");
+        out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|\n");
         for row in &self.rows {
             let status = match row.status {
                 Status::Pass => "pass", Status::Fail => "fail", Status::Blocked => "blocked", Status::Inconclusive => "inconclusive",
             };
             out.push_str(&format!(
-                "| {} | #{} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                "| {} | #{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 row.case, row.issue, row.direction, row.harness, row.requested,
                 row.effective.as_deref().unwrap_or("-"), row.profile, row.action.unwrap_or("-"),
-                row.approval.as_deref().unwrap_or("-"), status, row.reason.as_deref().unwrap_or("-"),
+                row.approval.as_deref().unwrap_or("-"),
+                row.launch_restricted.map(|value| if value { "yes" } else { "no" }).unwrap_or("-"),
+                status, row.reason.as_deref().unwrap_or("-"),
             ));
         }
         out
