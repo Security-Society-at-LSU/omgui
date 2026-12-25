@@ -71,6 +71,49 @@ fn tool_call_update_completes_the_original_call() {
 }
 
 #[test]
+fn failed_updates_during_an_interrupted_turn_only_cancel_calls_open_at_stop() {
+    for (prior, created, interrupt, updates, expected) in [
+        (None, true, true, &["failed"][..], CallStatus::Cancelled),
+        (Some("in_progress"), true, true, &["failed"][..], CallStatus::Cancelled),
+        (Some("in_progress"), true, true, &["failed", "failed"][..], CallStatus::Cancelled),
+        (Some("in_progress"), true, true, &["failed", "in_progress"][..], CallStatus::Cancelled),
+        (None, false, true, &["failed"][..], CallStatus::Error),
+        (Some("failed"), true, true, &["failed"][..], CallStatus::Error),
+        (Some("completed"), true, true, &["failed"][..], CallStatus::Done),
+        (None, true, false, &["failed"][..], CallStatus::Error),
+    ] {
+        let (_temp, sink, mut mapper) = session();
+        let w = DomWriter::new(&sink);
+        mapper.prompt(&w, "p".into(), &Prompt::default()).unwrap();
+        if created {
+            mapper.update(&w, &json!({"sessionUpdate": "tool_call", "toolCallId": "t"})).unwrap();
+        }
+        if let Some(status) = prior {
+            mapper.update(&w, &json!({"sessionUpdate": "tool_call_update", "toolCallId": "t", "status": status, "content": [{"type":"content", "content":{"text":"before"}}]})).unwrap();
+        }
+        if interrupt {
+            mapper.interrupt(&w).unwrap();
+        }
+        if !created {
+            mapper.update(&w, &json!({"sessionUpdate": "tool_call", "toolCallId": "t"})).unwrap();
+        }
+        for (index, status) in updates.iter().enumerate() {
+            let text = if index == 0 { "after" } else { "late" };
+            mapper.update(&w, &json!({"sessionUpdate": "tool_call_update", "toolCallId": "t", "status": status, "content": [{"type":"content", "content":{"text":text}}]})).unwrap();
+        }
+        let call = &mapper.turn.calls["t"];
+        let label = format!("{prior:?} {created} {interrupt} {updates:?}");
+        assert_eq!(call.status, expected, "{label}");
+        let dom = sink.dom();
+        let results = dom.children_of_kind(call.node, E::Result).collect::<Vec<_>>();
+        assert_eq!(results.len(), 1, "{label}");
+        let result = results[0];
+        assert_eq!(result.text, if matches!(prior, Some("completed" | "failed")) { "before" } else { "after" }, "{label}");
+        assert_eq!(result.bool_attr(attr::IS_ERROR), Some(expected == CallStatus::Error), "{label}");
+    }
+}
+
+#[test]
 fn advertised_commands_are_read_and_later_updates_remove_them() {
     let (_temp, sink, mut mapper) = session();
     let w = DomWriter::new(&sink);

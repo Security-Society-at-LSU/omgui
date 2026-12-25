@@ -3,6 +3,7 @@ use serde_json::json;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.5.25-cache.db");
 const FIXTURE_161: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.6.1-cache.db");
+const FIXTURE_164: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.6.4-cache.db");
 const CONVERSATION: &str = "54f831b2-c638-4fd8-9257-fcbd71252257";
 
 #[test]
@@ -223,37 +224,44 @@ fn assert_calls(written: &[serde_json::Value], expected: &[(usize, u64, u64, u64
     }
 }
 
-fn candidate_161() -> omgui_harness_runtime::qualification::CandidateGuard {
+fn candidate_161(version: &'static str) -> omgui_harness_runtime::qualification::CandidateGuard {
     use omgui_harness_runtime::qualification;
     qualification::install_candidate(qualification::Profile {
         harness: "antigravity", agent: None, os: qualification::Os::current(),
-        versions: qualification::Versions::Exact("1.6.2".into()),
+        versions: qualification::Versions::Exact(version.into()),
         target: qualification::ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (test)",
     })
 }
 
+const CALLS_161: &[(usize, u64, u64, u64)] = &[
+    (1, 11620, 629, 0),
+    (3, 2998, 331, 9283),
+    (6, 2460, 106, 10232),
+    (8, 2186, 100, 10643),
+    (10, 2172, 58, 10780),
+    (12, 2156, 88, 10903),
+    (14, 2173, 512, 11010),
+];
+const CALLS_164: &[(usize, u64, u64, u64)] = &[(1, 11756, 1040, 0), (8, 3573, 76, 9402), (10, 2184, 379, 10926)];
+
 #[test]
-fn the_1_6_1_fixture_reports_its_model_calls_under_a_candidate_profile() {
+fn the_1_6_fixtures_report_their_model_calls_under_a_candidate_profile() {
     let dir = tempfile::tempdir().unwrap();
-    let run = || recorder(dir.path(), None, "1.6.2");
-    let mut unqualified = run();
+    let run = |version: &str| recorder(dir.path(), None, version);
+    let mut unqualified = run("1.6.2");
     std::fs::copy(FIXTURE_161, unqualified.conversations.join(format!("{CONVERSATION}.db"))).unwrap();
     assert!(report(&mut unqualified, Some("gemini-helium-high")).is_empty(), "an unqualified version reports nothing");
     drop(unqualified);
 
-    let _guard = candidate_161();
-    let mut qualified = run();
-    let written = report(&mut qualified, Some("gemini-helium-high"));
-    assert_calls(&written, &[
-        (1, 11620, 629, 0),
-        (3, 2998, 331, 9283),
-        (6, 2460, 106, 10232),
-        (8, 2186, 100, 10643),
-        (10, 2172, 58, 10780),
-        (12, 2156, 88, 10903),
-        (14, 2173, 512, 11010),
-    ]);
-    assert_eq!(report(&mut qualified, Some("gemini-helium-high")).len(), 7, "a second turn must not report the same steps again");
+    for (version, fixture, expected) in [("1.6.1", FIXTURE_161, CALLS_161), ("1.6.4", FIXTURE_164, CALLS_164)] {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = candidate_161(version);
+        let mut qualified = recorder(dir.path(), None, version);
+        std::fs::copy(fixture, qualified.conversations.join(format!("{CONVERSATION}.db"))).unwrap();
+        let written = report(&mut qualified, Some("gemini-helium-high"));
+        assert_calls(&written, expected);
+        assert_eq!(report(&mut qualified, Some("gemini-helium-high")).len(), expected.len(), "{version}: a second turn must not report the same steps again");
+    }
 }
 
 #[test]

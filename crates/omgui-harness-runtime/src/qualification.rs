@@ -57,6 +57,7 @@ static SHIPPED: &[Profile] = &[
     Profile { harness: "claude-code", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("2.1.353 (Claude Code)")), target: ALL, caller: true, auto_approval: false, usage: false, evidence: "#1292 (Windows)" },
     Profile { harness: "codex", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("codex-cli 0.179.0")), target: CODEX_TARGET, caller: true, auto_approval: false, usage: false, evidence: "#1292 (Windows)" },
     Profile { harness: "antigravity", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.6.1")), target: &[AccessLevel::Edits, AccessLevel::Full], caller: true, auto_approval: true, usage: true, evidence: "#893/#1136 (Windows)" },
+    Profile { harness: "antigravity", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.6.4")), target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893/#1136 (Windows)" },
 ];
 
 fn display_harness(harness: &str) -> &str {
@@ -229,8 +230,17 @@ mod tests {
             assert!(matches!(qualify_on(Os::Windows, harness, None, linux), Qualification::Unavailable(reason) if reason.contains("Windows")));
         }
         assert_eq!(windows("antigravity", "1.6.1"), Some(&[AccessLevel::Edits, AccessLevel::Full][..]));
+        assert_eq!(windows("antigravity", "1.6.4"), Some(ALL));
+        let profile = qualify_on(Os::Windows, "antigravity", None, "1.6.4").available().cloned().expect("1.6.4 qualifies on Windows");
+        assert!(profile.caller && profile.auto_approval && profile.usage);
+        assert_eq!(profile.evidence, "#893/#1136 (Windows)");
         assert_eq!(windows("antigravity", "1.5.30"), Some(ALL), "the verified 1.5.x window still applies");
-        assert!(windows("antigravity", "1.6.0").is_none() && windows("antigravity", "1.6.2").is_none());
+        for unlisted in ["1.6.0", "1.6.2", "1.6.3", "1.6.5", "1.6.4-beta", "1.06.4", "1.6.4.0", " 1.6.4", "1.6.4+build", ""] {
+            assert!(windows("antigravity", unlisted).is_none(), "{unlisted:?}");
+            assert!(matches!(qualify_on(Os::Windows, "antigravity", None, unlisted), Qualification::Unavailable(_)), "{unlisted:?}");
+        }
+        assert!(windows("antigravity", "1.6.1").is_some(), "the 1.6.1 row is unchanged");
+        assert!(shipped(Os::Linux, "antigravity", None).all(|profile| profile.versions != Versions::Exact(std::borrow::Cow::Borrowed("1.6.4"))), "1.6.4 is Windows-only");
     }
 
     #[test]

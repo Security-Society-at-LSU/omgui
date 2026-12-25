@@ -905,6 +905,8 @@ async fn a_permission_for_another_session_id_waits_for_the_user() {
 }
 
 const FIXTURE_161: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.6.1-acp.json");
+const FIXTURE_164: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.6.4-acp.json");
+const FIXTURES: &[(&str, &str)] = &[("1.6.1", FIXTURE_161), ("1.6.4", FIXTURE_164)];
 
 static CANDIDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -928,8 +930,8 @@ fn hello_workspace() -> TempDir {
     workspace
 }
 
-fn fixture_paths(workspace: &Path, outside: &Path) -> Json {
-    let mut source = std::fs::read_to_string(FIXTURE_161).unwrap();
+fn fixture_paths(path: &str, workspace: &Path, outside: &Path) -> Json {
+    let mut source = std::fs::read_to_string(path).unwrap();
     for (key, path) in [("__WS__", workspace), ("__OUT__", outside)] {
         let quoted = serde_json::to_string(&path.to_string_lossy()).unwrap();
         source = source.replace(key, &quoted[1..quoted.len() - 1]);
@@ -938,9 +940,13 @@ fn fixture_paths(workspace: &Path, outside: &Path) -> Json {
 }
 
 fn acp_161_script(version: &str, switch: &str, permission: Option<&Json>) -> String {
-    let mut init = FIXTURE["initialize"].clone();
+    acp_fixture_script(&FIXTURE, version, switch, permission)
+}
+
+fn acp_fixture_script(fixture: &Json, version: &str, switch: &str, permission: Option<&Json>) -> String {
+    let mut init = fixture["initialize"].clone();
     init["agentInfo"]["version"] = version.into();
-    let mut script = exchange("initialize", "init", init) + &exchange("session/new", "new", &FIXTURE["session"]) + switch;
+    let mut script = exchange("initialize", "init", init) + &exchange("session/new", "new", &fixture["session"]) + switch;
     script.push_str("< session/prompt prompt\n");
     if let Some(permission) = permission {
         let params = json!({
@@ -1023,10 +1029,10 @@ async fn verified_agy_1_5_x_keeps_default_mode_and_omgui_policy() {
     }
 }
 
-async fn policy_outcome(version: &str, access: AccessLevel, workspace: &Path, call: &Json) -> String {
+async fn policy_outcome(fixture: &Json, version: &str, access: AccessLevel, workspace: &Path, call: &Json) -> String {
     let dir = tempfile::tempdir().unwrap();
     let ack = if access == AccessLevel::ReadOnly { switch(Some("default")) } else { String::new() };
-    let script = acp_161_script(version, &ack, Some(call));
+    let script = acp_fixture_script(fixture, version, &ack, Some(call));
     let config = SessionConfig { cwd: workspace.to_owned(), ..delegated("child-1", dir.path(), access) };
     let (fake, sink, session) = launch(dir.path(), &script, config).await;
     session.send(prompt("Go")).await.unwrap();
@@ -1042,26 +1048,34 @@ async fn policy_outcome(version: &str, access: AccessLevel, workspace: &Path, ca
     outcome
 }
 
+const FIXTURE_CASES: &[&str] = &["read_inside", "write_inside", "edit_inside", "read_outside", "write_outside", "command", "compound", "mcp"];
+
 #[tokio::test]
-async fn the_1_6_1_fixture_gets_the_same_policy_decisions_as_1_5_x() {
+async fn the_1_6_fixtures_get_the_same_policy_decisions_as_1_5_x() {
     let _lock = CANDIDATE_LOCK.lock().await;
     let workspace = hello_workspace();
     let outside = tempfile::tempdir().unwrap();
-    let fixture = fixture_paths(workspace.path(), outside.path());
-    let _guard = candidate("1.6.1", true, "#893 (test)");
-    for access in AccessLevel::ALL {
-        for entry in fixture["permissions"].as_array().unwrap() {
-            let case = entry["case"].as_str().unwrap();
-            let call = &entry["toolCall"];
-            let old = policy_outcome("1.5.25", access, workspace.path(), call).await;
-            let new = policy_outcome("1.6.1", access, workspace.path(), call).await;
-            assert_eq!(new, old, "{access:?} {case}");
-            let allowed = matches!((access, case),
-                (AccessLevel::ReadOnly, "read_inside")
-                | (AccessLevel::Edits, "read_inside" | "write_inside" | "edit_inside")
-                | (AccessLevel::Full, "read_inside" | "write_inside" | "edit_inside" | "command"));
-            if allowed { assert_eq!(new, "allow", "{access:?} {case}"); }
-            else { assert_ne!(new, "allow", "{access:?} {case} must not auto-approve"); }
+    for (version, path) in FIXTURES {
+        let fixture = fixture_paths(path, workspace.path(), outside.path());
+        let cases = fixture["permissions"].as_array().unwrap().iter().map(|entry| entry["case"].as_str().unwrap()).collect::<Vec<_>>();
+        for expected in FIXTURE_CASES {
+            assert!(cases.contains(expected), "{version} fixture is missing the {expected} permission case");
+        }
+        let _guard = candidate(version, true, "#893 (test)");
+        for access in AccessLevel::ALL {
+            for entry in fixture["permissions"].as_array().unwrap() {
+                let case = entry["case"].as_str().unwrap();
+                let call = &entry["toolCall"];
+                let old = policy_outcome(&fixture, "1.5.25", access, workspace.path(), call).await;
+                let new = policy_outcome(&fixture, version, access, workspace.path(), call).await;
+                assert_eq!(new, old, "{version} {access:?} {case}");
+                let allowed = matches!((access, case),
+                    (AccessLevel::ReadOnly, "read_inside")
+                    | (AccessLevel::Edits, "read_inside" | "write_inside" | "edit_inside")
+                    | (AccessLevel::Full, "read_inside" | "write_inside" | "edit_inside" | "command"));
+                if allowed { assert_eq!(new, "allow", "{version} {access:?} {case}"); }
+                else { assert_ne!(new, "allow", "{version} {access:?} {case} must not auto-approve"); }
+            }
         }
     }
 }
@@ -1070,12 +1084,15 @@ async fn the_1_6_1_fixture_gets_the_same_policy_decisions_as_1_5_x() {
 async fn mcp_tools_are_never_auto_approved_at_any_access() {
     let _lock = CANDIDATE_LOCK.lock().await;
     let workspace = tempfile::tempdir().unwrap();
-    let mcp = fixture_call("mcp");
-    let _guard = candidate("1.6.1", true, "#893 (test)");
-    for access in AccessLevel::ALL {
-        let outcome = policy_outcome("1.6.1", access, workspace.path(), mcp).await;
-        assert_ne!(outcome, "allow", "{access:?} must never auto-approve an MCP tool");
-        assert_eq!(outcome, if access == AccessLevel::ReadOnly { "deny" } else { "ask" }, "{access:?}");
+    for (version, path) in FIXTURES {
+        let _guard = candidate(version, true, "#893 (test)");
+        let fixture = fixture_paths(path, workspace.path(), workspace.path());
+        let mcp = fixture["permissions"].as_array().unwrap().iter().find(|entry| entry["case"] == "mcp").unwrap()["toolCall"].clone();
+        for access in AccessLevel::ALL {
+            let outcome = policy_outcome(&fixture, version, access, workspace.path(), &mcp).await;
+            assert_ne!(outcome, "allow", "{version} {access:?} must never auto-approve an MCP tool");
+            assert_eq!(outcome, if access == AccessLevel::ReadOnly { "deny" } else { "ask" }, "{version} {access:?}");
+        }
     }
 }
 
@@ -1094,5 +1111,20 @@ async fn malformed_or_unqualified_1_6_1_versions_fail_closed() {
         let config = SessionConfig { cwd: workspace.path().to_owned(), ..delegated("child-1", fake.dir(), access) };
         refused(adapter.as_ref(), config, Errc::Unsupported, &[reason]).await;
         assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"));
+    }
+}
+
+#[tokio::test]
+async fn unlisted_or_malformed_1_6_4_versions_fail_closed() {
+    let _lock = CANDIDATE_LOCK.lock().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let mcp = fixture_call("mcp");
+    for version in ["1.6.2", "1.6.3", "1.6.5", "1.6.4-beta", "1.06.4", "1.6.4.0", "1.6.4+build"] {
+        let script = acp_161_script(version, "", Some(mcp));
+        let (fake, adapter) = agent(None, &script);
+        let config = SessionConfig { cwd: workspace.path().to_owned(), ..delegated("child-1", fake.dir(), AccessLevel::Full) };
+        let reason = if matches!(version, "1.6.2" | "1.6.3" | "1.6.5" | "1.6.4+build") { "enable unverified access levels" } else { "Couldn't verify the agy version" };
+        refused(adapter.as_ref(), config, Errc::Unsupported, &[reason]).await;
+        assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"), "{version}");
     }
 }
