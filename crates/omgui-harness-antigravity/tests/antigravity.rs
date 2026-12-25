@@ -111,13 +111,18 @@ const MODE_OK: &str = r#"> {"jsonrpc":"2.0","id":{{mode}},"result":{}}
 "#;
 const DEFAULT_MODES: &str = r#"{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"}]}"#;
 
+fn mode_update(mode: &str) -> String {
+    let params = json!({"sessionId":"native-1","update":{"sessionUpdate":"current_mode_update","currentModeId":mode}});
+    format!("> {{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{params}}}\n")
+}
+
 fn switch(mode: Option<&str>) -> String {
-    let mut script = String::from("< session/set_mode mode\n");
-    if let Some(mode) = mode {
-        let params = json!({"sessionId":"native-1","update":{"sessionUpdate":"current_mode_update","currentModeId":mode}});
-        script.push_str(&format!("> {{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{params}}}\n"));
-    }
-    script + MODE_OK
+    format!("< session/set_mode mode\n{}{MODE_OK}", mode.map(mode_update).unwrap_or_default())
+}
+
+fn late_switch(mode: &str) -> String {
+    let round_trip = "> {\"jsonrpc\":\"2.0\",\"id\":\"late\",\"method\":\"terminal/create\",\"params\":{}}\n< late\n";
+    format!("< session/set_mode mode\n{MODE_OK}{round_trip}{}", mode_update(mode))
 }
 
 fn delegated_config(dir: &Path) -> SessionConfig {
@@ -965,14 +970,15 @@ async fn unverified_agy_1_6_1_levels_use_offered_and_confirmed_native_modes_with
     let workspace = hello_workspace();
     let mcp_call = fixture_call("write_inside");
     let support = antigravity::support(omgui_harness_runtime::qualification::Os::current(), "1.6.2");
-    for (access, wanted_mode) in [
-        (AccessLevel::ReadOnly, "default"),
-        (AccessLevel::Ask, "default"),
-        (AccessLevel::Edits, "accept-edits"),
-        (AccessLevel::Full, "auto"),
+    for (access, wanted_mode, ack) in [
+        (AccessLevel::ReadOnly, "default", String::new()),
+        (AccessLevel::Ask, "default", String::new()),
+        (AccessLevel::Edits, "accept-edits", switch(Some("accept-edits"))),
+        (AccessLevel::Edits, "accept-edits", late_switch("accept-edits")),
+        (AccessLevel::Full, "auto", switch(Some("auto"))),
+        (AccessLevel::Full, "auto", late_switch("auto")),
     ] {
         let caveat = support.admit(access, true).unwrap();
-        let ack = if wanted_mode == "default" { String::new() } else { switch(Some(wanted_mode)) };
         let script = acp_161_script("1.6.2", &ack, Some(mcp_call));
         let dir = tempfile::tempdir().unwrap();
         let config = SessionConfig {
@@ -997,8 +1003,8 @@ async fn unverified_agy_1_6_1_requires_confirmation_of_the_native_mode() {
     let workspace = tempfile::tempdir().unwrap();
     let call = fixture_call("edit_inside");
     let support = antigravity::support(omgui_harness_runtime::qualification::Os::current(), "1.6.2");
-    for (access, wanted_mode) in [(AccessLevel::Edits, "accept-edits"), (AccessLevel::Full, "auto")] {
-        let script = acp_161_script("1.6.2", &switch(None), Some(call));
+    for (access, wanted_mode, ack) in [(AccessLevel::Edits, "accept-edits", switch(None)), (AccessLevel::Full, "auto", late_switch("default"))] {
+        let script = acp_161_script("1.6.2", &ack, Some(call));
         let (fake, adapter) = agent(None, &script);
         let config = SessionConfig {
             cwd: workspace.path().to_owned(), allow_unverified: true,

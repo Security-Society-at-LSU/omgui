@@ -22,12 +22,14 @@ use mapper::{X_AGENT, select_option, select_values};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 use tokio::process::Command;
 
 pub const HARNESS: &str = "acp";
 const ANTIGRAVITY: &str = "antigravity";
 const PROTOCOL_VERSION: u64 = 1;
 const ASK_MODE: &str = "default";
+const MODE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
 const ACP_AGENTS: [&str; 2] = ["opencode", "gemini"];
 
 pub fn acp_agent(program: &Path) -> Option<&'static str> {
@@ -300,18 +302,19 @@ async fn adopt(e: &Engine<AcpMapper>, config: &SessionConfig, offered: &Json, ap
 
 async fn switch_mode(e: &Engine<AcpMapper>, target: &str) -> Result<()> {
     let agy = e.harness() == ANTIGRAVITY;
-    let (updates, unverified) = e.with(|m, _| {
+    let (mut updates, unverified) = e.with(|m, _| {
         if m.read_only() && target != ASK_MODE {
             return fail(Errc::Unsupported, format!("read-only {} cannot run outside default mode", m.label()));
         }
-        Ok((m.mode_updates, agy && m.unverified))
+        Ok((m.mode_updates.subscribe(), agy && m.unverified))
     })?;
     switch(e, "mode", target).await?;
+    let confirmed = !unverified || matches!(tokio::time::timeout(MODE_CONFIRM_TIMEOUT, updates.changed()).await, Ok(Ok(())));
     e.with(|m, w| {
-        if m.read_only() && m.mode_updates != updates && m.mode_id() != Some(target) {
+        if m.read_only() && updates.has_changed().unwrap_or_default() && m.mode_id() != Some(target) {
             return fail(Errc::Unsupported, format!("{} did not stay in default mode for read-only delegation", m.label()));
         }
-        if unverified && (m.mode_updates == updates || m.mode_id() != Some(target)) {
+        if !confirmed || (unverified && m.mode_id() != Some(target)) {
             return fail(Errc::Unsupported, format!("target_access_unsupported: Antigravity did not confirm the `{target}` mode for delegated access"));
         }
         m.clamp_caller_mode(Some(target));
