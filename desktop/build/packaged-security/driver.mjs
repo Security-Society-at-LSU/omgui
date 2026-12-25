@@ -130,7 +130,7 @@ async function assertBlockedLoad(contents, target) {
 
 async function main() {
   require(appMain);
-  await waitFor(() => mainWindow, 20_000, 'The packaged main process did not create a window');
+  await waitFor(() => mainWindow, source ? 60_000 : 20_000, 'The main process did not create a window');
   const contents = mainWindow.webContents;
   if (source) {
     expectedURL = await waitFor(() => {
@@ -648,6 +648,8 @@ async function main() {
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     const outside = `127.0.0.1:${server.address().port}`;
+    const outsideStyle = join(root, 'outside.css');
+    await writeFile(outsideStyle, 'body { color: red }');
     try {
       assert.equal((await fetch(`http://${outside}/ready`)).status, 200);
       const view = await waitFor(async () => {
@@ -684,15 +686,19 @@ async function main() {
           return settle(element, () => { element.src = src; document.body.append(element); })
             .then(result => result === 'loaded' && !element.naturalWidth ? 'empty' : result);
         };
-        const link = document.createElement('link');
-        link.rel = 'stylesheet';
+        const style = href => {
+          const link = document.createElement('link');
+          link.rel = 'stylesheet';
+          return settle(link, () => { link.href = href; document.head.append(link); });
+        };
         const script = document.createElement('script');
         script.textContent = 'window.__omguiScriptRan = true';
         document.body.append(script);
         return {
           image: await image('data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'),
           externalImage: await image('http://${outside}/probe.png'),
-          externalStyle: await settle(link, () => { link.href = 'http://${outside}/probe.css'; document.head.append(link); }),
+          externalStyle: await style('http://${outside}/probe.css'),
+          fileStyle: await style(${JSON.stringify(pathToFileURL(outsideStyle).href)}),
           externalFont: await new FontFace('probe', 'url(http://${outside}/probe.woff2)').load().then(() => 'loaded', () => 'blocked'),
           fetch: await fetch('http://${outside}/fetch').then(() => 'loaded', () => 'blocked'),
           local: await fetch(${JSON.stringify(expectedURL)}).then(() => 'loaded', () => 'blocked'),
@@ -707,7 +713,7 @@ async function main() {
         };
       })()`);
       assert.deepEqual(loads, {
-        image: 'loaded', externalImage: 'blocked', externalStyle: 'blocked', externalFont: 'blocked',
+        image: 'loaded', externalImage: 'blocked', externalStyle: 'blocked', fileStyle: 'blocked', externalFont: 'blocked',
         fetch: 'blocked', local: 'blocked', socket: 'blocked', script: 'blocked',
       });
       assert.equal(await childContents.executeJavaScript(`window.open('about:blank') === null`, true), true, 'The detached tile opened a popup');

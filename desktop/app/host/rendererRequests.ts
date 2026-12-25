@@ -21,9 +21,7 @@ export function applyRestrictedSessionPolicy(target: Session): void {
   target.setPermissionRequestHandler((_contents, _permission, callback) => { callback(false); });
   target.setDevicePermissionHandler(() => false);
   target.on('will-download', event => { event.preventDefault(); });
-  target.webRequest.onBeforeRequest((details, callback) => {
-    callback({cancel: details.webContentsId !== undefined});
-  });
+  target.webRequest.onBeforeRequest((_details, callback) => { callback({cancel: true}); });
 }
 
 interface DetachedDocumentPolicy {
