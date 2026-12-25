@@ -72,7 +72,6 @@ fn tool_call_update_completes_the_original_call() {
 
 #[test]
 fn failed_updates_during_an_interrupted_turn_only_cancel_calls_open_at_stop() {
-    // (update before Stop, created before Stop, interrupt, updates after Stop, expected status)
     for (prior, created, interrupt, updates, expected) in [
         (None, true, true, &["failed"][..], CallStatus::Cancelled),
         (Some("in_progress"), true, true, &["failed"][..], CallStatus::Cancelled),
