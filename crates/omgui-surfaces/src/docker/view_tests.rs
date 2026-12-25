@@ -68,3 +68,46 @@ fn shell_input_obeys_the_attached_terminals_modes() {
     assert_eq!(error.code, Errc::InvalidArgument);
     assert!(!error.message.contains("private text"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_a_shell_always_asks_it_to_exit() {
+    use super::super::engine::tests::{TestListener, socket::{expect, respond_json}, test_engine};
+    use omgui_core_api::SurfaceMode;
+    use serde_json::json;
+    let mut runs = tokio::task::JoinSet::new();
+    for _ in 0..32 {
+        runs.spawn(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut listener, path) = TestListener::bind(dir.path());
+            let id: ContainerId = "a".repeat(64).parse().unwrap();
+            let info = SurfaceInfo {
+                uri: format!("surface://docker/exec/{id}").parse().unwrap(), name: "api".into(),
+                width: 1, height: 1, mode: SurfaceMode::Pixel, mime: None,
+            };
+            let view = View::new(info, ViewKind::Shell(id.clone()), test_engine(path), Fonts::default());
+            let server = async {
+                let exec = "b".repeat(64);
+                let (stream, _, _) = expect(&mut listener, &format!("GET /v1.52/containers/{id}/json")).await;
+                respond_json(stream, "200 OK", json!({"Id": id})).await;
+                let (stream, _, _) = expect(&mut listener, &format!("POST /v1.52/containers/{id}/exec")).await;
+                respond_json(stream, "201 Created", json!({"Id": exec})).await;
+                let (stream, _, _) = expect(&mut listener, &format!("GET /v1.52/exec/{exec}/json")).await;
+                respond_json(stream, "200 OK", json!({"ContainerID": id, "Running": false, "ExitCode": null})).await;
+                let (mut stream, _, _) = expect(&mut listener, &format!("POST /v1.52/exec/{exec}/start")).await;
+                stream.write_all(b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n").await.unwrap();
+                stream.flush().await.unwrap();
+                stream
+            };
+            let attach = view.pending(0, "Open Docker shell", String::new(), Action::Attach { generation: 0 });
+            let (attached, mut stream) = tokio::join!(view.approve(attach), server);
+            attached.unwrap();
+            view.close();
+            let mut sent = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut sent)).await;
+            sent
+        });
+    }
+    while let Some(sent) = runs.join_next().await {
+        assert_eq!(sent.unwrap(), b"\x03\x04");
+    }
+}

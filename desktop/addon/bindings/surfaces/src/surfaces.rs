@@ -361,8 +361,9 @@ impl Surfaces {
         }).await.ok()
     }
 
-    async fn refresh_docker(&self, lease: &Lease) {
-        self.hub.refresh_docker().await;
+    fn refresh_docker(&self, lease: &Lease) {
+        let hub = self.hub.clone();
+        tokio::spawn(async move { hub.refresh_docker().await });
         let next = (host().peer_docker_offers)(lease);
         let mut offers = self.peer_offers.locked();
         if *offers != next {
@@ -730,7 +731,7 @@ pub(crate) async fn surfaces_snapshot(
     let lease = Lease::acquire(data_dir).await?;
     let surfaces = workspace_with(&lease).await?;
     surfaces.ensure_running()?;
-    surfaces.refresh_docker(&lease).await;
+    surfaces.refresh_docker(&lease);
     drop(lease);
     let newer = |n: &u64| known.as_deref() != Some(n.to_string().as_str());
     let Some(current) = poll(&surfaces.revision, wait_ms, newer).await else { return Ok(None) };
@@ -931,6 +932,8 @@ pub(crate) async fn surfaces_finish_input(data_dir: String, ticket: String, allo
     if !allowed { return Ok(()); }
     let pending = pending.ok_or_else(|| invalid("That Docker confirmation is no longer waiting"))?;
     invalid_if(pending.deadline <= Instant::now(), "That Docker confirmation expired")?;
+    let current = surfaces.hub.opened(&pending.opened.info.uri);
+    invalid_if(current.is_none_or(|opened| !Arc::ptr_eq(&opened.surface, &pending.opened.surface)), "That Docker surface was closed")?;
     pending.opened.apply_approved_input(pending.input).await.operation("Apply the Docker operation")
 }
 

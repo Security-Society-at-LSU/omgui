@@ -9,5 +9,7 @@ const offset = Number(elf.readBigUInt64LE(32));
 const width = elf.readUInt16LE(54);
 const count = elf.readUInt16LE(56);
 if (offset < 64 || width !== 56 || !count || offset + width * count > elf.length) fail();
-const types = Array.from({length: count}, (_, index) => elf.readUInt32LE(offset + width * index));
-if (types.includes(3) || !types.includes(1)) fail();
+const headers = Array.from({length: count}, (_, index) => elf.subarray(offset + width * index, offset + width * (index + 1)));
+const loads = headers.filter(header => header.readUInt32LE(0) === 1);
+if (!loads.length || headers.some(header => header.readUInt32LE(0) === 3) ||
+    loads.some(header => header.readBigUInt64LE(8) + header.readBigUInt64LE(32) > BigInt(elf.length))) fail();

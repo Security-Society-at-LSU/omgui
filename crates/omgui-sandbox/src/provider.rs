@@ -531,7 +531,7 @@ async fn docker_probe(m: &Machine) -> (Availability, String) {
 
 fn docker_rm_request(program: &Path, endpoint: &str, id: &str) -> std::process::Command {
     let mut command = docker_cmd(program, endpoint);
-    command.args(["rm", "-f", "--", id]);
+    command.args(["rm", "-f", "-v", "--", id]);
     command
 }
 
@@ -549,6 +549,15 @@ async fn docker_remove_best_effort(program: &Path, endpoint: &str, target: &str)
     }
 }
 
+async fn docker_remove_claimed(program: &Path, endpoint: &str, claim: &str) -> Result<()> {
+    let mut list = Command::from(docker_cmd(program, endpoint));
+    list.args(["ps", "--all", "--quiet", "--no-trunc", "--filter", &format!("label={claim}")]);
+    for id in command_deadline(list, "Docker container lookup").await?.split_whitespace() {
+        docker_remove_best_effort(program, endpoint, id).await?;
+    }
+    Ok(())
+}
+
 async fn docker_remove(program: &Path, endpoint: &str, id: &str) -> Result<()> {
     docker_remove_best_effort(program, endpoint, id).await?;
     let filter = format!("id={id}");
@@ -562,9 +571,9 @@ async fn docker_remove(program: &Path, endpoint: &str, id: &str) -> Result<()> {
     }).await.unwrap_or_else(|_| fail(Errc::Io, format!("could not confirm Docker container {id} was removed within 5 s")))
 }
 
-fn docker_create(cmd: &mut std::process::Command, config: &SandboxSettings, spec: &SandboxSpec, mount: &str) -> Result<()> {
+fn docker_create(cmd: &mut std::process::Command, config: &SandboxSettings, spec: &SandboxSpec, mount: &str, claim: &str) -> Result<()> {
     let network = if config.docker_network && spec.options.network != Some(false) { "bridge" } else { "none" };
-    cmd.args(["create", "--pull=never", "--rm", "-i", "--name", &spec.name, "--network", network, "--workdir", "/workspace", "--mount", mount]);
+    cmd.args(["create", "--pull=never", "--rm", "-i", "--name", &spec.name, "--label", claim, "--network", network, "--workdir", "/workspace", "--mount", mount]);
     if let Some(memory) = spec.options.memory_mib {
         cmd.arg("--memory").arg(format!("{memory}m"));
     }
@@ -590,12 +599,13 @@ async fn docker_start(m: &Machine, spec: SandboxSpec) -> Result<Sandbox> {
     let endpoint = docker_endpoint(&program).await?;
     if platform::WINDOWS { docker_engine(&program, &endpoint).await?; }
     let mut cmd = docker_cmd(&program, &endpoint);
-    docker_create(&mut cmd, &m.config, &spec, &linux_stub_mount(&docker_stub(m)?)?)?;
+    let claim = format!("omgui.create={}", omgui_id::random_hex(16));
+    docker_create(&mut cmd, &m.config, &spec, &linux_stub_mount(&docker_stub(m)?)?, &claim)?;
     tokio::spawn(async move {
         let created = match command_within(cmd, "Docker container creation", CREATE_DEADLINE).await {
             Ok(created) => created,
             Err(error) => {
-                if let Err(cleanup) = docker_remove_best_effort(&program, &endpoint, &spec.name).await {
+                if let Err(cleanup) = docker_remove_claimed(&program, &endpoint, &claim).await {
                     return Err(omgui_util_api::error::err(error.code, format!("{error} (cleanup failed: {cleanup})")));
                 }
                 return Err(error);
@@ -603,7 +613,7 @@ async fn docker_start(m: &Machine, spec: SandboxSpec) -> Result<Sandbox> {
         };
         let id = created.trim();
         if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            if let Err(cleanup) = docker_remove_best_effort(&program, &endpoint, &spec.name).await {
+            if let Err(cleanup) = docker_remove_claimed(&program, &endpoint, &claim).await {
                 return fail(Errc::Protocol, format!("Docker did not return a container id (cleanup failed: {cleanup})"));
             }
             return fail(Errc::Protocol, "Docker did not return a container id");

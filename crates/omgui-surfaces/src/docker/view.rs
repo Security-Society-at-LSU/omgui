@@ -670,11 +670,12 @@ async fn run_shell(shared: Arc<Shared>, id: ContainerId, generation: u64, ready:
         "The Docker shell disconnected."
     };
     let status = tokio::select! {
-        _ = shared.cancel.cancelled() => None,
-        status = read => Some(status),
-        status = write => Some(status),
+        biased;
+        _ = shared.cancel.cancelled() => "The Docker surface closed.",
+        status = read => status,
+        status = write => status,
     };
-    let Some(status) = status else {
+    if shared.cancel.is_cancelled() {
         let _ = tokio::time::timeout(WRITE_TIMEOUT, async {
             writer.write_all(INTERRUPT).await?;
             writer.flush().await?;
@@ -683,7 +684,7 @@ async fn run_shell(shared: Arc<Shared>, id: ContainerId, generation: u64, ready:
             writer.flush().await
         }).await;
         return;
-    };
+    }
     detach(&shared, generation, status);
 }
 

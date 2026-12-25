@@ -259,16 +259,18 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: SurfacePro
 
   useEffect(() => {
     if (!isVisible) return;
+    const clear = () => {
+      if (!viewOnly || !canvas.current) return;
+      canvas.current.width = 0;
+      setSize(null);
+    };
     const stop = followSurfaces<SurfaceFrame, number>(
       generation => api.surfacesFrame(sessionId, uri, generation, SURFACE_FRAME_WAIT_MS),
       async (frame, signal) => {
         if (!frame) return;
         const {data, mime, width, height} = frame;
         setProblem(frame.problem);
-        if (viewOnly && frame.problem && !data && canvas.current) {
-          canvas.current.width = 0;
-          setSize(null);
-        }
+        if (frame.problem && !data) clear();
         if (data && canvas.current) {
           const drawn = await drawPicture(canvas.current, data, mime, {signal});
           if (!drawn || signal.aborted) return frame.generation;
@@ -276,7 +278,10 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: SurfacePro
         }
         return frame.generation;
       },
-      error => setProblem(errorMessage(error)),
+      error => {
+        clear();
+        setProblem(errorMessage(error));
+      },
     );
     return () => {
       stop();

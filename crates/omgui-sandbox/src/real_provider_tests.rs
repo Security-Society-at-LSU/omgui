@@ -143,3 +143,25 @@ async fn real_provider_firecracker() {
     machine.config.firecracker_rootfs = Some(disk.clone());
     check_vm(machine, SandboxKind::Firecracker, &disk).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a real local Docker daemon and a local image"]
+async fn real_provider_docker_failed_create_keeps_a_container_with_the_same_name() {
+    let machine = docker_fixture();
+    let program = program("docker").expect("Docker CLI is required");
+    let endpoint = docker_endpoint(&program).await.unwrap();
+    let name = omgui_id::unique("omgui-test-docker-name");
+    let run = async |args: &[&str]| {
+        let mut command = Command::from(docker_cmd(&program, &endpoint));
+        command.args(args);
+        command_deadline(command, "Docker name check").await.unwrap()
+    };
+    let existing = run(&["create", "--name", &name, &machine.config.docker_image]).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let spec = SandboxSpec { name: name.clone(), workspace: workspace.path().into(), env: Vec::new(), options: SandboxOptions::default() };
+    let started = start(&machine, SandboxKind::Docker, spec).await.map(drop);
+    let left = run(&["ps", "--all", "--quiet", "--no-trunc", "--filter", &format!("name={name}")]).await;
+    run(&["rm", "-f", existing.trim()]).await;
+    assert!(started.unwrap_err().message.contains("already in use"));
+    assert_eq!(left.trim(), existing.trim());
+}

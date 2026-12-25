@@ -1,7 +1,6 @@
 use super::{Path, Result, check_name, invalid};
 use std::collections::HashSet;
 
-pub(super) const CASE_ALIASES: bool = cfg!(windows);
 pub(super) const GUEST_LINKS_SUPPORTED: bool = !cfg!(windows);
 
 pub(super) fn is_git(name: &str) -> bool {

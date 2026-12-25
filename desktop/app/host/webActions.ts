@@ -58,6 +58,7 @@ export function webActions(native: VoiceNative & DecisionNative, dataDir: string
     change.kind === 'delete' || (change.kind === 'save' && change.replace !== null));
   desktopConfirmation(requests.workflowEdit, (_, change) => change.kind === 'delete');
   desktopConfirmation(requests.surfacesInput, (_, uri, _input) => uri.startsWith('surface://docker/'));
+  desktopConfirmation(requests.surfacesClose, (_, uri) => uri.startsWith('surface://docker/exec/'));
 
   const handlers = new Map<string, (client: object, args: unknown[]) => Promise<unknown>>();
   function register<A extends unknown[]>(request: Request<A>, run: (client: object, ...args: A) => Promise<unknown>) {

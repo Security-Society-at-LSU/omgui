@@ -130,12 +130,12 @@ impl TestListener {
     }
 }
 
-mod socket {
+pub(in crate::docker) mod socket {
     use super::*;
     use serde_json::Value;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    async fn expect(listener: &mut TestListener, route: &str) -> (TestStream, BTreeMap<String, String>, Vec<u8>) {
+    pub(in crate::docker) async fn expect(listener: &mut TestListener, route: &str) -> (TestStream, BTreeMap<String, String>, Vec<u8>) {
         let stream = listener.accept().await;
         let mut input = BufReader::new(stream);
         let mut line = String::new();
@@ -155,7 +155,7 @@ mod socket {
         (input.into_inner(), headers, body)
     }
 
-    async fn respond_json(mut stream: TestStream, status: &str, value: Value) {
+    pub(in crate::docker) async fn respond_json(mut stream: TestStream, status: &str, value: Value) {
         let body = value.to_string();
         let headers = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
         stream.write_all(headers.as_bytes()).await.unwrap();

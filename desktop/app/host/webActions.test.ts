@@ -30,3 +30,13 @@ test('browser input to Docker surfaces is refused while other surfaces still rec
   await actions.invoke({}, requests.surfacesInput.channel, ['s1', 'surface://browser/1', input]);
   assert.equal(run.mock.callCount(), 1);
 });
+
+test('a browser cannot close a container shell but can close other surfaces', async () => {
+  const {actions} = setup();
+  const run = mock.fn(async () => {});
+  actions.share(requests.surfacesClose, run as never);
+  await assert.rejects(actions.invoke({}, requests.surfacesClose.channel, ['s1', 'surface://docker/exec/abc']), /desktop computer/);
+  assert.equal(run.mock.callCount(), 0);
+  await actions.invoke({}, requests.surfacesClose.channel, ['s1', 'surface://docker/logs/abc']);
+  assert.equal(run.mock.callCount(), 1);
+});

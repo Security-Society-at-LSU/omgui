@@ -63,7 +63,7 @@ async fn unpack_stages_only_changed_files_and_keeps_unchanged_ones() {
     add("./changed.txt", b"new");
     add("./added/new.txt", b"n");
     let archive = archive.into_inner().unwrap();
-    let unchanged = unchanged_files(&workspace, &archive).unwrap();
+    let unchanged = unchanged_files(&workspace, &archive, &base).unwrap();
     assert_eq!(unchanged.keys().map(String::as_str).collect::<BTreeSet<_>>(), BTreeSet::from(["dir/same.txt", "same.txt"]));
     let staged: Vec<String> = tar::Archive::new(without(&archive, &unchanged).unwrap().as_slice()).entries().unwrap()
         .map(|entry| String::from_utf8(entry.unwrap().path_bytes().into_owned()).unwrap()).collect();
@@ -255,4 +255,61 @@ fn apply_preserves_case_only_guest_renames_and_contents() {
     assert_eq!(error.code, Errc::Conflict);
     assert_eq!(names(&workspace), vec!["keep.txt"]);
     assert_eq!(std::fs::read_to_string(workspace.join("keep.txt")).unwrap(), "host edit");
+}
+
+#[test]
+fn apply_replaces_a_file_with_nested_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tree(root.path(), "ws", &[("out", "file")]);
+    let base = manifest(&workspace, LIMITS).unwrap();
+    let staging = tree(root.path(), "st", &[("out/sub/result", "guest")]);
+    apply(&workspace, &staging, &base, &HashMap::new()).unwrap();
+    assert_eq!(std::fs::read_to_string(workspace.join("out/sub/result")).unwrap(), "guest");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_conflict_leaves_a_case_renamed_folder_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tree(root.path(), "ws", &[("Docs/notes.txt", "before"), ("Docs/other.txt", "other")]);
+    let base = manifest(&workspace, LIMITS).unwrap();
+    std::fs::write(workspace.join("Docs/notes.txt"), "host edit").unwrap();
+    let staging = tree(root.path(), "st", &[("docs/notes.txt", "guest"), ("docs/other.txt", "other")]);
+    let error = apply(&workspace, &staging, &base, &HashMap::new()).unwrap_err();
+    assert!(error.message.contains("no sandbox changes were applied"), "{error}");
+    assert_eq!(disk_name(&workspace, "docs/other.txt").unwrap(), "Docs/other.txt");
+    assert_eq!(std::fs::read_to_string(workspace.join("Docs/notes.txt")).unwrap(), "host edit");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_case_renamed_empty_folder_survives() {
+    let root = tempfile::tempdir().unwrap();
+    let (workspace, staging) = (root.path().join("ws"), root.path().join("st"));
+    std::fs::create_dir_all(workspace.join("Empty")).unwrap();
+    std::fs::create_dir_all(staging.join("empty")).unwrap();
+    let base = manifest(&workspace, LIMITS).unwrap();
+    apply(&workspace, &staging, &base, &HashMap::new()).unwrap();
+    assert_eq!(disk_name(&workspace, "EMPTY").unwrap(), "empty");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_file_renamed_to_its_short_name_is_never_lost() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tree(root.path(), "ws", &[("a long file name.txt", "kept")]);
+    if !workspace.join("ALONGF~1.TXT").exists() { return; }
+    let base = manifest(&workspace, LIMITS).unwrap();
+    let archive = archive_entry(tar::EntryType::Regular, b"./ALONGF~1.TXT", b"kept");
+    unpack_checked(&workspace, &archive, &base, || Ok(())).await.unwrap();
+    assert_eq!(std::fs::read_to_string(workspace.join("ALONGF~1.TXT")).unwrap(), "kept");
+
+    let workspace = tree(root.path(), "both", &[("a long file name.txt", "kept")]);
+    let base = manifest(&workspace, LIMITS).unwrap();
+    let staging = root.path().join("staged");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join("ALONGF~1.TXT"), "other").unwrap();
+    let unchanged = HashMap::from([("a long file name.txt".to_owned(), 4)]);
+    assert_eq!(apply(&workspace, &staging, &base, &unchanged).unwrap_err().code, Errc::Conflict);
+    assert_eq!(std::fs::read_to_string(workspace.join("a long file name.txt")).unwrap(), "kept");
 }

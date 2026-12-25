@@ -143,9 +143,10 @@ fn docker_create_copies_unc_workspace_without_a_project_bind() {
     let spec = spec();
     let mount = docker_mount(Path::new(r"C:\Program Files\omgui-sandbox-stub-linux"), true).unwrap();
     let mut cmd = std::process::Command::new("docker");
-    docker_create(&mut cmd, &omgui_settings::app::default_sandbox(), &spec, &mount).unwrap();
+    docker_create(&mut cmd, &omgui_settings::app::default_sandbox(), &spec, &mount, "omgui.create=test").unwrap();
     assert_eq!(arg_value(&cmd, "--mount"), Some(mount.as_str()));
     assert_eq!(arg_value(&cmd, "--workdir"), Some("/workspace"));
+    assert_eq!(arg_value(&cmd, "--label"), Some("omgui.create=test"));
     assert_eq!(cmd.get_args().filter(|arg| *arg == std::ffi::OsStr::new("--mount")).count(), 1);
     assert!(!cmd.get_args().any(|arg| arg.to_string_lossy().contains("server")), "the host project path must stay outside Docker: {cmd:?}");
 }
@@ -160,7 +161,7 @@ fn docker_create_enforces_saved_network_deny_and_allows_opt_down() {
         let mut spec = spec();
         spec.options.network = option;
         let mut cmd = std::process::Command::new("docker");
-        docker_create(&mut cmd, &config, &spec, "stub-mount").unwrap();
+        docker_create(&mut cmd, &config, &spec, "stub-mount", "omgui.create=test").unwrap();
         assert_eq!(arg_value(&cmd, "--network"), Some(expected), "setting={enabled}, request={option:?}");
     }
 }
@@ -170,7 +171,7 @@ fn docker_create_uses_a_local_image_override_without_pulling() {
     let mut spec = spec();
     spec.options.image = Some("prepared-image:custom".into());
     let mut cmd = std::process::Command::new("docker");
-    docker_create(&mut cmd, &omgui_settings::app::default_sandbox(), &spec, "stub-mount").unwrap();
+    docker_create(&mut cmd, &omgui_settings::app::default_sandbox(), &spec, "stub-mount", "omgui.create=test").unwrap();
     assert_eq!(arg_value(&cmd, "--"), Some("prepared-image:custom"));
     assert!(cmd.get_args().any(|arg| arg == std::ffi::OsStr::new("--pull=never")));
 }
