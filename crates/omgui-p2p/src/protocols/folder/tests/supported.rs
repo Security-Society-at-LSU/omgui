@@ -248,15 +248,89 @@ async fn cancellation_and_abort_prevent_write_commit_without_partial_mutation() 
     assert_eq!(std::fs::read(h.share_dir.join("notes.txt")).unwrap(), b"original");
 }
 
+impl FolderHarness {
+    async fn assert_ordinary_operations_work(&self) {
+        let reply = self.exchange(Op::Read, "docs/nested.txt", &[], State::default()).await;
+        assert_eq!(reply.unwrap().data, b"nested");
+        let reply = self.exchange(Op::Write, "fresh/nested/out.txt", b"written", State::default()).await;
+        assert!(reply.unwrap().done);
+        assert_eq!(std::fs::read(self.share_dir.join("fresh/nested/out.txt")).unwrap(), b"written");
+        let reply = self.exchange(Op::Write, "notes.txt", b"replaced", State::default()).await;
+        assert!(reply.unwrap().done);
+        assert_eq!(std::fs::read(self.share_dir.join("notes.txt")).unwrap(), b"replaced");
+        crate::test_peers::assert_no_temp_files(&self.share_dir);
+    }
+
+    fn prepare_nested(&self) {
+        std::fs::create_dir_all(self.share_dir.join("docs")).unwrap();
+        std::fs::write(self.share_dir.join("docs/nested.txt"), b"nested").unwrap();
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn write_rejects_symlink_introduced_before_commit_without_mutating_target() {
-    let h = FolderHarness::new(Some(Action::Write));
-    let err = h.interrupt(Stage::WriteCommit, "late_link.txt", b"changed", || {
-        std::os::unix::fs::symlink(h.outside_dir.join("secret.txt"), h.share_dir.join("late_link.txt")).unwrap();
-    }).await.unwrap_err();
-    assert_eq!(err.code, Errc::Rejected);
-    assert_eq!(std::fs::read(h.outside_dir.join("secret.txt")).unwrap(), b"outside");
+    use std::os::unix::fs::symlink;
+
+    for (path, setup) in [
+        ("late_link.txt", None),
+        ("late_dir/out.txt", None),
+        ("existing.txt", Some("existing.txt")),
+    ] {
+        let h = FolderHarness::new(Some(Action::Write));
+        h.prepare_nested();
+        if let Some(existing) = setup {
+            std::fs::write(h.share_dir.join(existing), b"inside").unwrap();
+        }
+        let outside = h.outside_dir.clone();
+        let share = h.share_dir.clone();
+        let err = h.interrupt(Stage::WriteCommit, path, b"changed", move || {
+            if let Some(existing) = setup {
+                std::fs::remove_file(share.join(existing)).unwrap();
+                symlink(outside.join("secret.txt"), share.join(existing)).unwrap();
+            } else if path.contains('/') {
+                symlink(&outside, share.join("late_dir")).unwrap();
+            } else {
+                symlink(outside.join("secret.txt"), share.join("late_link.txt")).unwrap();
+            }
+        }).await.unwrap_err();
+        assert_eq!(err.code, Errc::Rejected, "{path}");
+        assert_eq!(std::fs::read(h.outside_dir.join("secret.txt")).unwrap(), b"outside");
+        assert!(!h.outside_dir.join("out.txt").exists());
+        if let Some(existing) = setup {
+            assert_eq!(std::fs::read(h.share_dir.join(existing)).unwrap(), b"outside");
+        }
+        h.assert_ordinary_operations_work().await;
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn write_rejects_junction_introduced_before_commit_without_mutating_target() {
+    for (path, existing) in [("late_junction/out.txt", None), ("existing.txt", Some("existing.txt"))] {
+        let h = FolderHarness::new(Some(Action::Write));
+        h.prepare_nested();
+        if let Some(existing) = existing {
+            std::fs::write(h.share_dir.join(existing), b"inside").unwrap();
+        }
+        let outside = h.outside_dir.clone();
+        let share = h.share_dir.clone();
+        let err = h.interrupt(Stage::WriteCommit, path, b"changed", move || {
+            if let Some(existing) = existing {
+                std::fs::remove_file(share.join(existing)).unwrap();
+                crate::test_peers::junction(&share.join(existing), &outside);
+            } else {
+                crate::test_peers::junction(&share.join("late_junction"), &outside);
+            }
+        }).await.unwrap_err();
+        assert_eq!(err.code, Errc::Rejected, "{path}");
+        assert_eq!(std::fs::read(h.outside_dir.join("secret.txt")).unwrap(), b"outside");
+        assert!(!h.outside_dir.join("out.txt").exists());
+        if let Some(existing) = existing {
+            assert!(std::fs::symlink_metadata(h.share_dir.join(existing)).unwrap().file_type().is_symlink());
+        }
+        h.assert_ordinary_operations_work().await;
+    }
 }
 
 #[tokio::test]
