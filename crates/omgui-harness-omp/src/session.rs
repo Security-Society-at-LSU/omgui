@@ -167,7 +167,7 @@ impl OmpAdapterConfig {
         }
         if session.mcp_servers.iter().any(|server| server.name == "loa") {
             let direct_tools = plugin.path().join("direct-tools.yml");
-            omgui_fs::write_atomic(&direct_tools, br#"{"tools":{"commands":false},"mcp":{"evalNamespaces":false}}"#, Some(0o600))?;
+            omgui_fs::write_atomic(&direct_tools, br#"{"tools":{"commands":false},"mcp":{"evalNamespaces":false,"namespaceThreshold":0}}"#, Some(0o600))?;
             options.args.extend(["--config".into(), direct_tools.into_os_string()]);
         }
         Ok((options, Some(plugin)))
@@ -333,7 +333,7 @@ fn same_effective_policy(source: &Json, target: &Json) -> bool {
         "bash.gitGuard", "bashInterceptor.enabled", "bashInterceptor.patterns", "bash.direnv",
         "shellPath", "shellCommandPrefix",
         "extensions", "disabledExtensions", "extensionHandlers.modeControl",
-        "mcp.enableProjectConfig", "mcp.evalNamespaces", "mcp.builtinTransforms",
+        "mcp.enableProjectConfig", "mcp.evalNamespaces", "mcp.namespaceThreshold", "mcp.builtinTransforms",
         "skills.enabled", "skills.enableSkillCommands", "skills.customDirectories",
         "skills.ignoredSkills", "skills.includeSkills", "skills.manualSkills",
         "skills.enableClaudeProject", "skills.enablePiUser", "skills.enablePiProject",
