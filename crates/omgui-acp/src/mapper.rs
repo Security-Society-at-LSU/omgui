@@ -17,6 +17,7 @@ use serde_json::{Value as Json, json};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::sync::watch;
 
 const X_MODE: &str = "x-acp-mode";
 pub(crate) const X_AGENT: &str = "x-acp-agent";
@@ -137,7 +138,7 @@ pub struct AcpMapper {
     pub(super) model: Option<String>,
     pub(super) native: Option<String>,
     mode_id: Option<String>,
-    pub(super) mode_updates: u64,
+    pub(super) mode_updates: watch::Sender<()>,
     pub(crate) caller_mode: Option<String>,
     pub(super) modes: Vec<String>,
     pub(super) initial_mode: Option<String>,
@@ -158,7 +159,7 @@ impl AcpMapper {
         let host = Arc::new(Host::new(&config.cwd)?);
         let (ledger, turn, decisions) = (TurnLedger::new(root), Turn::default(), HashMap::new());
         Ok(Self {
-            ledger, turn, model: config.model.clone(), native: None, mode_id: None, mode_updates: 0, caller_mode: None,
+            ledger, turn, model: config.model.clone(), native: None, mode_id: None, mode_updates: watch::Sender::new(()), caller_mode: None,
             modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, decisions,
             replay: false, host, scratch: None, agent: None, delegated_access: config.delegated_access, unverified: false, required_mode: None,
         })
@@ -313,7 +314,7 @@ impl AcpMapper {
         let Some(update) = params.get("update").filter(|_| ours) else { return Ok(()) };
         if update["sessionUpdate"] == "current_mode_update" {
             self.clamp_caller_mode(update["currentModeId"].as_str());
-            self.mode_updates += 1;
+            self.mode_updates.send_replace(());
             if self.read_only() {
                 return self.mode_changed(w, update["currentModeId"].as_str().unwrap_or_default());
             }
