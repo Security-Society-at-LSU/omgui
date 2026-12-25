@@ -59,7 +59,21 @@ sha256sum -c omgui-linux-x64.tar.gz.sha256
 gh attestation verify omgui-linux-x64.tar.gz --bundle omgui-linux-x64.tar.gz.sigstore.json --repo Security-Society-at-LSU/omgui --signer-workflow Security-Society-at-LSU/omgui/.github/workflows/nightly.yml --source-ref refs/heads/main
 ```
 
-Use `omgui-windows-x64.tar.gz` and its matching sidecars on Windows. The updater checks the installed files against the authenticated archive before switching builds or handing off startup. Keep the installation private to your account. Both platforms use an unpacked `resources/app` directory for compatibility with older updaters and the native addon. Electron's embedded ASAR integrity check is available on Windows but not Linux and does not protect this directory. A manual launch from a modified installation is not a verified update.
+Use `omgui-windows-x64.tar.gz` and its matching sidecars on Windows.
+
+### Installed file integrity
+
+The updater verifies the archive's build attestation, or a signature from a key you configured, and then compares every installed file with that archive. It does this before it installs, restores or starts a managed build. If a file is changed, missing or extra, or the proof is missing or invalid, the build is refused and the one you are running keeps working.
+
+Attestations are tied to the repository's permanent GitHub ID. Builds signed under `MrGreenGaming14/omgui` are accepted only if they were signed before December 18, 2026 (UTC), so a managed build from before the move can still be restored. Builds signed under the older name `MrGreenGaming14/omp-gui` are no longer accepted.
+
+| | Windows x64 | Linux x64 | macOS arm64 |
+| --- | --- | --- | --- |
+| Run as Node, `NODE_OPTIONS`, `--inspect` | Disabled | Disabled | Disabled |
+| Managed updates verified against the signed archive | Yes | Yes | No in-app updates |
+| Electron ASAR integrity | Available, not used | Not available | Available, not used |
+
+App files stay in an unpacked `resources/app` directory. Installed updaters require that layout, and the native addon has to be a separate file. ASAR integrity would not cover the addon, or stop someone who can also replace the executable. Keep the installation folder writable only by your account: a build you extracted and start yourself is not checked, so verify its archive first.
 
 ## Documentation
 

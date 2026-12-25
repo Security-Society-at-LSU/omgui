@@ -12,6 +12,7 @@ import {
   appendLimited,
   createIsolation,
   createTemporaryRoot,
+  dataDirFor,
   ensureDisplay,
   expectedRendererUrl,
   inspectPackagedApp,
@@ -28,6 +29,19 @@ import {
   validateDriverResult,
   validateExecutablePath,
 } from './packaged-security/core.mjs';
+import {
+  DEFAULT_UPDATE_TIMEOUT_MS,
+  UPDATE_ALTERED_PATH,
+  UPDATE_INCOMPLETE_PATH,
+  UPDATE_PROBE_SOURCE,
+  createSigningKey,
+  isPathContained,
+  listProcessesUnder,
+  prepareUpdateArchive,
+  readMarker,
+  seedUpdateStore,
+  stopProcessesUnder,
+} from './packaged-security/update.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const supportDir = join(scriptDir, 'packaged-security');
@@ -82,7 +96,12 @@ function assertIsolation(info, parentRoot, label) {
   }
 }
 
-async function verifyPackagedLaunch(app, env, platform, onPass, setStage) {
+async function verifyPackagedLaunch(app, env, platform, onPass, setStage, names = {}) {
+  const launchName = names.launch === undefined ? 'packaged.launch' : names.launch;
+  const nativeName = names.native === undefined ? 'packaged.native-addon' : names.native;
+  const windowName = names.window === undefined ? 'packaged.window' : names.window;
+  const emit = (name, status, extra) => { if (name) onPass(name, status, extra); };
+  const stageName = names.stage ?? windowName ?? launchName;
   const profile = join(dirname(env.HOME), 'user-data');
   const child = spawnManaged(app.executable, [`--user-data-dir=${profile}`], { cwd: app.root, env });
   packagedChild = child;
@@ -125,9 +144,9 @@ async function verifyPackagedLaunch(app, env, platform, onPass, setStage) {
       });
       if (!nativePassed && nativeFiles.every(Boolean)) {
         nativePassed = true;
-        onPass('packaged.launch', 'passed');
-        onPass('packaged.native-addon', 'passed', { artifacts: nativeFiles.length });
-        setStage('packaged.window');
+        emit(launchName, 'passed');
+        emit(nativeName, 'passed', { artifacts: nativeFiles.length });
+        setStage(stageName);
       }
       if (!nativePassed) {
         await delay(100);
@@ -156,7 +175,7 @@ async function verifyPackagedLaunch(app, env, platform, onPass, setStage) {
         if (spawnError) throw new Error(`Packaged executable could not start: ${spawnError.message}`);
         if (exited) throw new Error(`Packaged application exited during startup (${describeExit()})`);
         checkDiagnostic();
-        onPass('packaged.window', 'passed', { rendererProcesses: rendererProcesses.length });
+        if (windowName) emit(windowName, 'passed', { rendererProcesses: rendererProcesses.length });
         return { nativeFiles: nativeFiles.length, rendererProcesses: rendererProcesses.length };
       }
       await delay(100);
@@ -168,10 +187,166 @@ async function verifyPackagedLaunch(app, env, platform, onPass, setStage) {
   }
 }
 
+function assertUnchanged(seed, activeBytes, sentinel) {
+  if (!readFileSync(seed.activePath).equals(activeBytes)) throw new Error('The managed update active.json changed during the run');
+  if (readFileSync(seed.sentinelPath, 'utf8') !== sentinel) throw new Error('The isolated user data sentinel changed during the run');
+}
+
+function assertMarker(seed, marker, archive, platform) {
+  if (!isPathContained(seed.casePayload, marker.execPath, platform)) {
+    throw new Error('The managed update launched an executable outside its verified payload');
+  }
+  const realPayload = realpathSync(seed.casePayload);
+  const realMarker = realpathSync(marker.execPath);
+  if (!isPathContained(realPayload, realMarker, platform)) {
+    throw new Error('The managed update executable resolves outside its verified payload');
+  }
+  if (marker.version !== archive.version) {
+    throw new Error(`The managed update launched version ${marker.version} instead of ${archive.version}`);
+  }
+}
+
+async function verifyPackagedUpdateRelaunch(app, platform, archive, seed, env, profile) {
+  const child = spawnManaged(app.executable, [`--user-data-dir=${profile}`], { cwd: app.root, env });
+  packagedChild = child;
+  let output = '';
+  child.stdout?.on('data', chunk => { output = appendLimited(output, chunk); });
+  child.stderr?.on('data', chunk => { output = appendLimited(output, chunk); });
+  let exited = null;
+  let spawnError = null;
+  child.once('exit', (code, signal) => { exited = { code, signal }; });
+  child.once('error', error => { spawnError = error; });
+  const deadline = Date.now() + DEFAULT_UPDATE_TIMEOUT_MS;
+  try {
+    let marker = null;
+    while (Date.now() < deadline) {
+      if (spawnError) throw new Error(`Packaged executable could not start: ${spawnError.message}`);
+      marker = readMarker(seed.markerPath);
+      if (marker) break;
+      await delay(100);
+    }
+    if (!marker) {
+      const detail = tailText(redactText(output, replacements));
+      const reason = exited ? `${exited.signal ?? `exit ${exited.code}`}${detail ? `: ${detail}` : ''}` : `still running${detail ? `: ${detail}` : ''}`;
+      throw new Error(`The managed update did not relaunch into its probe (${reason})`);
+    }
+    assertMarker(seed, marker, archive, platform);
+  } finally {
+    await terminateProcessTree(child, 5_000).catch(() => {});
+    if (packagedChild === child) packagedChild = undefined;
+    await stopProcessesUnder(seed.dataDir, platform, { graceMs: 5_000 }).catch(() => {});
+  }
+}
+
+async function verifyPackagedUpdateRefusal(app, platform, archive, seed, env, profile, checkName) {
+  let ready = false;
+  await verifyPackagedLaunch(
+    app,
+    env,
+    platform,
+    (name, status, extra) => {
+      if (name === checkName && status === 'passed') ready = true;
+      else report(name, status, extra);
+    },
+    stage => { currentCheck = stage; },
+    { launch: null, native: null, window: checkName, stage: checkName },
+  );
+  if (!ready) throw new Error('The packaged application did not reach its ready state');
+  await delay(500);
+  if (existsSync(seed.markerPath)) throw new Error('A refused managed update still executed its payload');
+  const running = listProcessesUnder(seed.dataDir, platform);
+  if (running.length > 0) throw new Error('A refused managed update left a payload process running');
+}
+
+async function verifyPackagedUpdateCase(app, platform, archive, keys, entry) {
+  const isolation = await createIsolation(tempRoot, { name: `update-${entry.tamper}`, platform, display: xvfb.display });
+  assertIsolation(isolation, tempRoot, 'Update');
+  const env = isolation.env;
+  const dataDir = dataDirFor(env);
+  const profile = join(dirname(env.HOME), 'user-data');
+  const trusted = keys.trusted;
+  const untrusted = keys.untrusted;
+  const seed = await seedUpdateStore({
+    dataDir,
+    platform,
+    archive,
+    version: archive.version,
+    previousVersion: archive.previousVersion,
+    signingKey: entry.tamper === 'unproven' ? untrusted : trusted,
+    trustedKeyHex: trusted.publicKeyHex,
+    tamper: entry.tamper === 'unproven' ? 'none' : entry.tamper,
+  });
+  const activeBytes = readFileSync(seed.activePath);
+  const sentinel = readFileSync(seed.sentinelPath, 'utf8');
+  if (entry.tamper === 'altered') {
+    if (!existsSync(seed.tamperedPath)) throw new Error('The altered managed payload file is missing');
+    if (readFileSync(join(seed.casePayload, 'resources', 'app', 'dist', 'main.cjs'), 'utf8') !== `${UPDATE_PROBE_SOURCE}\n`) {
+      throw new Error('The altered managed payload lost its probe and could not prove execution');
+    }
+    if (readFileSync(seed.tamperedPath).equals(readFileSync(join(archive.payloadDir, UPDATE_ALTERED_PATH)))) {
+      throw new Error('The altered managed payload file was not actually altered');
+    }
+  } else if (entry.tamper === 'incomplete') {
+    if (existsSync(join(seed.casePayload, UPDATE_INCOMPLETE_PATH))) {
+      throw new Error('The incomplete managed payload still contains its required file');
+    }
+    if (!existsSync(join(archive.payloadDir, UPDATE_INCOMPLETE_PATH))) {
+      throw new Error('The managed update archive is missing its required file');
+    }
+  } else if (entry.tamper === 'unproven') {
+    const signature = readFileSync(join(seed.versionDir, 'artifact', `${archive.artifactName}.sig`), 'utf8');
+    if (signature !== `${untrusted.sign(archive.digest)}\n`) throw new Error('The unproven managed update is not signed by the untrusted key');
+    if (signature === `${trusted.sign(archive.digest)}\n`) throw new Error('The unproven managed update is signed by the trusted key');
+    if (seed.manifest.sha256 !== archive.sha256 || seed.manifest.size !== archive.size) {
+      throw new Error('The unproven managed update artifact does not match the archive');
+    }
+    if (!readFileSync(join(seed.casePayload, UPDATE_ALTERED_PATH)).equals(readFileSync(join(archive.payloadDir, UPDATE_ALTERED_PATH)))) {
+      throw new Error('The unproven managed update payload does not match the archive');
+    }
+  }
+  try {
+    if (entry.tamper === 'none') {
+      await verifyPackagedUpdateRelaunch(app, platform, archive, seed, env, profile);
+    } else {
+      await verifyPackagedUpdateRefusal(app, platform, archive, seed, env, profile, entry.name);
+    }
+    assertUnchanged(seed, activeBytes, sentinel);
+    if (entry.tamper !== 'none' && existsSync(seed.markerPath)) {
+      throw new Error('A refused managed update still executed its payload');
+    }
+    if (entry.tamper !== 'none') {
+      const leftover = listProcessesUnder(seed.dataDir, platform);
+      if (leftover.length > 0) throw new Error('A refused managed update left a payload process running');
+    }
+  } finally {
+    await stopProcessesUnder(seed.dataDir, platform, { graceMs: 2_000 }).catch(() => {});
+    await removeIsolation(isolation.root).catch(() => {});
+  }
+}
+
+async function verifyPackagedUpdates(app, platform) {
+  const archiveRoot = join(tempRoot, 'update-archive');
+  const archive = await prepareUpdateArchive(app, archiveRoot, platform);
+  const keys = { trusted: createSigningKey(), untrusted: createSigningKey() };
+  for (const entry of [
+    { name: 'packaged.update-relaunch', tamper: 'none' },
+    { name: 'packaged.update-altered', tamper: 'altered' },
+    { name: 'packaged.update-incomplete', tamper: 'incomplete' },
+    { name: 'packaged.update-unproven', tamper: 'unproven' },
+  ]) {
+    currentCheck = entry.name;
+    await verifyPackagedUpdateCase(app, platform, archive, keys, entry);
+    report(entry.name, 'passed');
+  }
+}
+
 async function cleanup() {
   if (packagedChild) {
     await terminateProcessTree(packagedChild, 5_000).catch(() => {});
     packagedChild = undefined;
+  }
+  if (tempRoot && (process.platform === 'win32' || process.platform === 'linux')) {
+    await stopProcessesUnder(tempRoot, process.platform).catch(() => {});
   }
   if (xvfb) {
     await xvfb.stop().catch(() => {});
@@ -302,6 +477,9 @@ async function verifyPackaged() {
     (name, status, extra) => report(name, status, extra),
     stage => { currentCheck = stage; },
   );
+  if (process.platform === 'win32' || process.platform === 'linux') {
+    await verifyPackagedUpdates(app, process.platform);
+  }
 }
 
 try {

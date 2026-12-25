@@ -73,6 +73,12 @@ export async function inspectPackagedApp(executable, platform = process.platform
     const file = await stat(join(appDir, entry)).catch(() => null);
     if (!file?.isFile()) throw new Error(`Missing packaged file: ${relative(root, appDir).replaceAll('\\', '/')}/${entry}`);
   }
+  const resources = dirname(appDir);
+  for (const archive of ['app.asar', 'default_app.asar']) {
+    if (existsSync(join(resources, archive))) {
+      throw new Error(`Packaged resources cannot contain ${archive} beside the unpacked app directory`);
+    }
+  }
   let manifest;
   try {
     manifest = JSON.parse(readFileSync(join(appDir, 'package.json'), 'utf8'));
