@@ -14,7 +14,7 @@ use omgui_core_api::{DecisionKind, answer};
 use omgui_util_api::error::{Errc, Result};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -104,6 +104,7 @@ struct Turn {
     calls: HashMap<String, Call>,
     prompt: Option<String>,
     interrupted: bool,
+    open_at_interrupt: HashSet<String>,
 }
 
 struct Call {
@@ -288,6 +289,11 @@ impl AcpMapper {
             return Ok(Vec::new());
         }
         self.turn.interrupted = true;
+        for (id, call) in &self.turn.calls {
+            if matches!(call.status, CallStatus::Pending | CallStatus::Running) {
+                self.turn.open_at_interrupt.insert(id.clone());
+            }
+        }
         let mut frames = self.cancel_decisions(w)?;
         frames.push(json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": self.native() } }));
         Ok(frames)
@@ -424,6 +430,7 @@ impl AcpMapper {
     fn tool_call(&mut self, w: &DomWriter, fields: ToolCall) -> Result<Option<NodeId>> {
         let Some(turn) = self.ledger.active() else { return Ok(None) };
         let tool = fields.name.as_deref().or(fields.kind.as_deref());
+        let open_at_interrupt = self.turn.open_at_interrupt.contains(&fields.tool_call_id);
         let call = match self.turn.calls.entry(fields.tool_call_id) {
             Entry::Occupied(entry) => {
                 let call = entry.into_mut();
@@ -458,9 +465,10 @@ impl AcpMapper {
             None | Some(ToolCallStatus::Pending) => return Ok(Some(node)),
             Some(ToolCallStatus::InProgress) => CallStatus::Running,
             Some(ToolCallStatus::Completed) => CallStatus::Done,
+            Some(ToolCallStatus::Failed) if open_at_interrupt && matches!(call.status, CallStatus::Pending | CallStatus::Running) => CallStatus::Cancelled,
             Some(ToolCallStatus::Failed) => CallStatus::Error,
         };
-        if call.status == status || matches!(call.status, CallStatus::Done | CallStatus::Error) {
+        if call.status == status || matches!(call.status, CallStatus::Done | CallStatus::Error | CallStatus::Cancelled) {
             return Ok(Some(node));
         }
         call.status = status;
