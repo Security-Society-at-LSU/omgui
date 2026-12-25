@@ -577,7 +577,6 @@ mod tests {
                         if linked {
                             break;
                         }
-                        // The worker creates missing parents, so it may have recreated `sub` as a real folder.
                         if std::fs::symlink_metadata(&sub).is_ok() {
                             remove_inside();
                         }
@@ -594,7 +593,6 @@ mod tests {
                 restore_inside();
             });
             scope.spawn(|| {
-                // Free-running overlap: no handshake with the swapper, just continuous attempts in every stable phase.
                 let mut index = 0usize;
                 while !shared.phase.lock().unwrap().done {
                     if shared.phase.lock().unwrap().mode == Mode::Transition {
@@ -625,7 +623,6 @@ mod tests {
                         break;
                     }
                     if mode == Mode::Transition {
-                        // Let the swapper finish replacing the folder instead of recreating it underneath it.
                         std::thread::yield_now();
                         continue;
                     }
