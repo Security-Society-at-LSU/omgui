@@ -785,12 +785,17 @@ async fn real_omp_keeps_every_loa_tool_directly_callable() {
     let url = fake_mcp_server(Arc::new(names.clone())).await;
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("models.yml"), json!({"providers": {"fixture": {
+        "baseUrl": "http://127.0.0.1:9/v1", "api": "openai-completions", "auth": "none",
+        "models": [{"id": "fixture", "name": "Fixture", "reasoning": false, "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}, "contextWindow": 100_000, "maxTokens": 4096}],
+    }}}).to_string()).unwrap();
     let isolated = |key: &str| (key.to_owned(), home.to_string_lossy().into_owned());
     let env: std::collections::BTreeMap<String, String> = ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
         "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "PI_CODING_AGENT_DIR", "PI_CONFIG_FILES"]
         .into_iter().map(|key| if key == "PI_CONFIG_FILES" { (key.to_owned(), String::new()) } else { isolated(key) }).collect();
     let session = SessionConfig {
-        session_id: "loa-tools".into(), cwd: dir.path().to_owned(), env,
+        session_id: "loa-tools".into(), cwd: dir.path().to_owned(), env, model: Some("fixture/fixture".into()),
         mcp_servers: vec![McpServerSpec { name: "loa".into(), transport: McpTransport::Http {
             url, headers: std::collections::BTreeMap::new(),
         }}],
