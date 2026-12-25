@@ -399,7 +399,7 @@ fn omp_serves_session_mcp_servers_from_a_plugin_dir() {
     assert_eq!(mcp["mcpServers"]["loa"]["headers"]["Authorization"], "Bearer token");
     assert_eq!(mcp["mcpServers"]["loa"]["timeout"], 1_560_000);
     let presentation = last_overlay(&options);
-    assert_eq!(presentation, json!({"tools":{"commands":false},"mcp":{"evalNamespaces":false}}));
+    assert_eq!(presentation, json!({"tools":{"commands":false},"mcp":{"evalNamespaces":false,"namespaceThreshold":0}}));
     let context_path = &options.args.windows(2).find(|pair| pair[0] == "--append-system-prompt").unwrap()[1];
     let context = std::fs::read_to_string(context_path).unwrap();
     assert!(context.contains("built-in `task` tool") && context.contains("not as a fallback"));
@@ -704,4 +704,130 @@ async fn app_plan_rejects_unsafe_or_unverified_roster() {
             }
         }
     }
+}
+
+async fn fake_mcp_server(tools: Arc<Vec<String>>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let tools = tools.clone();
+            tokio::spawn(async move {
+                let mut buffer = Vec::new();
+                loop {
+                    let Some(head_end) = find_bytes(&buffer, b"\r\n\r\n") else {
+                        let mut chunk = [0; 4096];
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                        }
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buffer[..head_end]).to_lowercase();
+                    let length = head.lines().find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok()).unwrap_or(0);
+                    if buffer.len() < head_end + 4 + length {
+                        let mut chunk = [0; 4096];
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                        }
+                        continue;
+                    }
+                    let body = String::from_utf8_lossy(&buffer[head_end + 4..head_end + 4 + length]).into_owned();
+                    buffer.drain(..head_end + 4 + length);
+                    let request: Json = serde_json::from_str(&body).unwrap_or(Json::Null);
+                    if head.starts_with("get ") {
+                        let head = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n";
+                        if stream.write_all(head.as_bytes()).await.is_err() { return; }
+                        continue;
+                    }
+                    let Some(id) = request.get("id").cloned() else {
+                        if stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").await.is_err() { return; }
+                        continue;
+                    };
+                    let result = match request["method"].as_str() {
+                        Some("initialize") => json!({
+                            "protocolVersion": request["params"]["protocolVersion"].as_str().unwrap_or("2025-03-26"),
+                            "capabilities": {"tools": {"listChanged": false}},
+                            "serverInfo": {"name": "loa", "version": "1.0.0"},
+                        }),
+                        Some("tools/list") => json!({"tools": tools.iter().map(|name| json!({
+                            "name": name, "description": format!("LOA tool {name}"),
+                            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+                        })).collect::<Vec<_>>()}),
+                        _ => json!({}),
+                    };
+                    let payload = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap();
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len());
+                    if stream.write_all(head.as_bytes()).await.is_err() || stream.write_all(&payload).await.is_err() { return; }
+                }
+            });
+        }
+    });
+    url
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+#[tokio::test]
+#[ignore = "requires OMGUI_TEST_OMP pointing to a pinned OMP executable"]
+async fn real_omp_keeps_every_loa_tool_directly_callable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_state, mut config) = omp(MemoryMode::AppDigests);
+    config.executable = std::env::var_os("OMGUI_TEST_OMP").expect("set OMGUI_TEST_OMP").into();
+    config.ready_timeout = Duration::from_secs(60);
+    let names: Vec<String> = std::iter::once("delegate".to_owned())
+        .chain((1..24).map(|index| format!("tool_{index}"))).collect();
+    let url = fake_mcp_server(Arc::new(names.clone())).await;
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("models.yml"), json!({"providers": {"fixture": {
+        "baseUrl": "http://127.0.0.1:9/v1", "api": "openai-completions", "auth": "none",
+        "models": [{"id": "fixture", "name": "Fixture", "reasoning": false, "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}, "contextWindow": 100_000, "maxTokens": 4096}],
+    }}}).to_string()).unwrap();
+    let isolated = |key: &str| (key.to_owned(), home.to_string_lossy().into_owned());
+    let env: std::collections::BTreeMap<String, String> = ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "PI_CODING_AGENT_DIR", "PI_CONFIG_FILES"]
+        .into_iter().map(|key| if key == "PI_CONFIG_FILES" { (key.to_owned(), String::new()) } else { isolated(key) }).collect();
+    let session = SessionConfig {
+        session_id: "loa-tools".into(), cwd: dir.path().to_owned(), env, model: Some("fixture/fixture".into()),
+        mcp_servers: vec![McpServerSpec { name: "loa".into(), transport: McpTransport::Http {
+            url, headers: std::collections::BTreeMap::new(),
+        }}],
+        ..Default::default()
+    };
+    let (options, plugin) = config.spawn_options_with_mcp(&session, None).unwrap();
+    let plugin = plugin.expect("a per-launch MCP plugin directory");
+    let namespace = plugin.path().file_name().unwrap().to_string_lossy().replace('-', "_");
+    let expected: Vec<String> = names.iter().map(|name| format!("mcp__{namespace}_loa_{name}")).collect();
+    let (client, _events) = match RpcClient::start(options).await {
+        Ok(started) => started,
+        Err(StartFailure { stage, error }) => panic!("OMP failed at {stage}: {error}"),
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut offered = Vec::new();
+    let result: Result<(), String> = async {
+        loop {
+            let state = client.request::<rpc::SessionState>(Command::GetState).await.map_err(|error| error.to_string())?;
+            offered = state.extra.get("dumpTools").and_then(Json::as_array)
+                .map(|tools| tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect()).unwrap_or_default();
+            if expected.iter().all(|name| offered.contains(name)) { return Ok(()); }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!("expected direct MCP tools {expected:?}; OMP offered {offered:?}"));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }.await;
+    let status = client.shutdown(config.shutdown_grace).await;
+    if let Err(error) = result {
+        client.kill();
+        panic!("{error}");
+    }
+    let status = status.expect("missing OMP exit status");
+    assert!(status.success(), "OMP did not shut down cleanly: {status}");
 }
