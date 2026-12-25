@@ -1,7 +1,7 @@
 use super::*;
 
 fn archive(version: &str) -> Vec<u8> {
-    support::archive(|add| {
+    super::archive(|add| {
         for name in ["omgui", "omgui-bridge", "omgui-netd", "omgui-sandbox-stub"] {
             add(&format!("{name}{}", std::env::consts::EXE_SUFFIX), b"fixture", 0o755);
         }
@@ -51,7 +51,7 @@ async fn electron_update_authenticates_stages_and_hands_off_without_replacing_th
     let turns = TurnGate::default();
     legacy.gate("app").await.unwrap();
     legacy.swap("app", &turns).await.unwrap();
-    let target = omgui_updater::app_handoff(&legacy.config().root, &v("1.0.0")).unwrap();
+    let target = legacy.electron_handoff().unwrap().expect("the swapped-in build hands off");
     assert!(target.parent().unwrap().join("resources/app/package.json").is_file());
 }
 
@@ -105,11 +105,12 @@ async fn check_damaged_install(config: &UpdaterConfig, refused: impl AsyncFn(Err
     let exe = payload.join(format!("omgui{}", std::env::consts::EXE_SUFFIX));
     let archive = staged.join("artifact/app-2.0.0.tar.gz");
     type Rewrite = fn(&[u8]) -> Vec<u8>;
-    let cases: [(PathBuf, Option<Rewrite>, &str); 4] = [
+    let cases: [(PathBuf, Option<Rewrite>, &str); 5] = [
         (payload.join("resources/app/package.json"), None, "a missing manifest file"),
         (payload.join("resources/app/native/omgui_app.node"), Some(|_| b"tampered addon".to_vec()), "a rewritten addon"),
         (exe, Some(|data| vec![b'f'; data.len()]), "a rewritten executable"),
-        (archive, Some(|data| [data, &[0]].concat()), "a changed archive"),
+        (archive.clone(), Some(|data| [data, &[0]].concat()), "a changed archive"),
+        (archive, None, "a missing archive"),
     ];
     for (path, rewrite, what) in cases {
         let saved = std::fs::read(&path).unwrap();
@@ -239,9 +240,18 @@ async fn activation_and_reuse_reject_a_modified_payload_or_proof() {
 
 #[tokio::test]
 async fn startup_handoff_rejects_a_modified_payload_or_proof_and_recovers_the_last_usable_build() {
-    let (site, updater) = fixture("updates", &["2.0.0"]).await;
+    let (site, updater) = fixture("updates", &[]).await;
     let config = updater.config();
-    let updater = running(config, "2.0.0");
+    install_electron(&site, &updater, "2.0.0").await;
+    let updater = running(config, "1.0.0");
+    let exe = updater.electron_handoff().unwrap().expect("the newer build hands off");
+    assert!(exe.ends_with(Path::new(&format!("2.0.0/payload/omgui{}", std::env::consts::EXE_SUFFIX))));
+    check_damaged_install(config, async |expected, what| {
+        let error = updater.electron_handoff().unwrap_err();
+        assert_eq!(error.code, expected, "handoff rejects {what}: {error}");
+        assert_eq!(active_of(config).unwrap().current, v("2.0.0"), "{what} keeps the active build");
+    }).await;
+
     install_electron(&site, &updater, "3.0.0").await;
     let updater = running(config, "2.0.0");
     let exe = updater.electron_handoff().unwrap().expect("the newer build hands off");

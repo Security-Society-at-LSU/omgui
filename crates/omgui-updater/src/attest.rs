@@ -6,6 +6,21 @@ use sigstore_verify::VerificationPolicy;
 
 pub const GITHUB_ACTIONS: &str = "https://token.actions.githubusercontent.com";
 pub const OMGUI_REPOSITORY_ID: &str = "1463545861";
+const REPOSITORY_RENAME_CUTOFF_UNIX: i64 = 1_797_552_000;
+type HistoricalRepositories = [(&'static str, Option<i64>)];
+const HISTORICAL_REPOSITORIES: &HistoricalRepositories = &[
+    ("MrGreenGaming14/omp-gui", None),
+    ("MrGreenGaming14/omgui", Some(REPOSITORY_RENAME_CUTOFF_UNIX)),
+];
+
+fn check_historical_repository(historical: &HistoricalRepositories, repo: &str, issued_unix: i64) -> std::result::Result<(), String> {
+    let Some((_, cutoff)) = historical.iter().find(|(name, _)| name.eq_ignore_ascii_case(repo)) else { return Ok(()) };
+    match cutoff {
+        None => Err(format!("signed by {repo}, which is retired")),
+        Some(cutoff) if issued_unix < *cutoff => Ok(()),
+        Some(_) => Err(format!("signed by {repo} with a certificate issued at or after the repository rename cutoff")),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attester {
@@ -27,14 +42,15 @@ impl Attester {
         }
     }
 
-    fn check(&self, digest: Sha256Hash, bundle: &Bundle, root: &TrustedRoot) -> std::result::Result<(), String> {
+    fn check(&self, digest: Sha256Hash, bundle: &Bundle, root: &TrustedRoot, historical: &HistoricalRepositories) -> std::result::Result<(), String> {
         let Some(id) = &self.repository_id else {
             let policy = VerificationPolicy::new(self.identity.as_str(), self.issuer.as_str());
             return sigstore_verify::verify(digest, bundle, &policy, root).map(drop).map_err(|e| e.to_string());
         };
         let policy = VerificationPolicy::any_identity().require_issuer(self.issuer.as_str());
         let result = sigstore_verify::verify(digest, bundle, &policy, root).map_err(|e| e.to_string())?;
-        let claims = &result.certificate().ok_or("the bundle has no signing certificate")?.ci_claims;
+        let certificate = result.certificate().ok_or("the bundle has no signing certificate")?;
+        let claims = &certificate.ci_claims;
         if claims.source_repository_identifier.as_deref() != Some(id.as_str()) {
             return Err(format!("signed by another repository ({})", claims.source_repository_identifier.as_deref().unwrap_or("none")));
         }
@@ -49,6 +65,7 @@ impl Attester {
         let repo = source.strip_prefix("https://github.com/")
             .filter(|repo| matches!(repo.split('/').collect::<Vec<_>>()[..], [owner, name] if !owner.is_empty() && !name.is_empty()))
             .ok_or_else(|| format!("unexpected source repository {source}"))?;
+        check_historical_repository(historical, repo, certificate.not_before.as_second())?;
         let expected = format!("https://github.com/{repo}{}", self.identity);
         match result.identity() {
             Some(identity) if identity.as_str() == expected => Ok(()),
@@ -64,7 +81,7 @@ pub fn verify(bundle_json: &[u8], sha256_hex: &str, attesters: &[Attester]) -> R
     let root = TrustedRoot::from_json(SIGSTORE_PRODUCTION_TRUSTED_ROOT).map_err(|e| rejected(e.to_string()))?;
     let mut failures = Vec::new();
     for attester in attesters {
-        match attester.check(digest, &bundle, &root) {
+        match attester.check(digest, &bundle, &root, HISTORICAL_REPOSITORIES) {
             Ok(()) => return Ok(()),
             Err(e) => failures.push(format!("{}{}: {e}", attester.repository_id.as_deref().map_or(String::new(), |id| format!("repository {id} ")), attester.identity)),
         }
