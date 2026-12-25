@@ -258,7 +258,7 @@ impl FolderHarness {
         let reply = self.exchange(Op::Write, "notes.txt", b"replaced", State::default()).await;
         assert!(reply.unwrap().done);
         assert_eq!(std::fs::read(self.share_dir.join("notes.txt")).unwrap(), b"replaced");
-        crate::test_peers::assert_no_temp_files(&self.share_dir);
+        crate::protocols::folder::tests::links::assert_no_temp_files(&self.share_dir);
     }
 
     fn prepare_nested(&self) {
@@ -318,9 +318,9 @@ async fn write_rejects_junction_introduced_before_commit_without_mutating_target
         let err = h.interrupt(Stage::WriteCommit, path, b"changed", move || {
             if let Some(existing) = existing {
                 std::fs::remove_file(share.join(existing)).unwrap();
-                crate::test_peers::junction(&share.join(existing), &outside);
+                crate::protocols::folder::tests::links::junction(&share.join(existing), &outside);
             } else {
-                crate::test_peers::junction(&share.join("late_junction"), &outside);
+                crate::protocols::folder::tests::links::junction(&share.join("late_junction"), &outside);
             }
         }).await.unwrap_err();
         assert_eq!(err.code, Errc::Rejected, "{path}");

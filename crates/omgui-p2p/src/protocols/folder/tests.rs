@@ -120,6 +120,8 @@ impl FolderHarness {
 
 #[cfg(any(target_os = "linux", windows))]
 mod supported;
+#[cfg(any(target_os = "linux", windows))]
+pub(super) mod links;
 
 #[tokio::test]
 async fn invalid_openings_are_rejected_before_accepting_an_upload() {

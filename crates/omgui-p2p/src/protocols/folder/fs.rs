@@ -305,13 +305,13 @@ mod tests {
         assert_eq!(std::fs::read(share.join("existing.txt")).unwrap(), b"updated");
         root.write_atomic_checked(&rel("inside_dir/read.txt"), b"replaced", || Ok(())).unwrap();
         assert_eq!(std::fs::read(share.join("inside_dir/read.txt")).unwrap(), b"replaced");
-        crate::test_peers::assert_no_temp_files(share);
+        crate::protocols::folder::tests::links::assert_no_temp_files(share);
     }
 
     #[cfg(windows)]
     mod windows_junctions {
         use super::*;
-        use crate::test_peers::{assert_no_temp_files, convert_to_junction_in_place, junction};
+        use crate::protocols::folder::tests::links::{assert_no_temp_files, convert_to_junction_in_place, junction};
         use std::path::PathBuf;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -571,7 +571,7 @@ mod tests {
                     let deadline = Instant::now() + Duration::from_secs(15);
                     loop {
                         #[cfg(windows)]
-                        let linked = crate::test_peers::try_junction(&sub, &outside);
+                        let linked = crate::protocols::folder::tests::links::try_junction(&sub, &outside);
                         #[cfg(target_os = "linux")]
                         let linked = std::os::unix::fs::symlink(&outside, &sub).is_ok();
                         if linked {
@@ -667,7 +667,7 @@ mod tests {
             });
         });
         assert_outside_untouched(&outside);
-        crate::test_peers::assert_no_temp_files(&share);
+        crate::protocols::folder::tests::links::assert_no_temp_files(&share);
         assert_eq!(std::fs::read(sub.join("data.txt")).unwrap(), inside_content);
         assert_ordinary_operations_work(&root, &share);
     }
@@ -711,7 +711,7 @@ mod tests {
             kept_result.unwrap_or_else(|err| panic!("round {round}: kept writer failed: {err:?}"));
             assert_eq!(std::fs::read(share.join(&folder).join("kept.txt")).unwrap(), b"kept");
             assert!(!share.join(&folder).join("denied.txt").exists());
-            crate::test_peers::assert_no_temp_files(&share);
+            crate::protocols::folder::tests::links::assert_no_temp_files(&share);
         }
         assert_eq!(std::fs::read_dir(&share).unwrap().count(), rounds);
     }

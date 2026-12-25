@@ -101,7 +101,6 @@ fn resolve_parent<'a>(
     }
 }
 
-// Another writer's rollback can briefly hold a freshly created folder delete-pending or remove it mid-walk.
 fn transient_race(err: &io::Error) -> bool {
     matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::WouldBlock) || err.raw_os_error() == Some(32)
 }
@@ -605,7 +604,6 @@ impl Root {
         } else {
             let mut parent_ref = ParentRef::Staging;
             for seg in missing_dirs {
-                // A concurrent rollback can remove or delete-pend the folder between create and open, so bounded-retry that race.
                 let mut attempts = 0u32;
                 parent_ref = loop {
                     let parent = resolve_parent(parent_ref, staging_dir, &dir_guard, &existing_missing_guards);
