@@ -2,6 +2,17 @@
 mod electron;
 mod support;
 
+fn archive(populate: impl FnOnce(&mut dyn FnMut(&str, &[u8], u32))) -> Vec<u8> {
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+    populate(&mut |name, data, mode| {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(mode);
+        header.set_size(data.len() as u64);
+        tar.append_data(&mut header, name, data).unwrap();
+    });
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -211,7 +222,7 @@ async fn manifest_updates_stage_and_activate_the_platform_executable() {
     let manifest_url = format!("{}/manifest.json", site.base);
     let version = v("1.5.25");
     let bytes = b"Antigravity fixture";
-    let archive = support::archive(|add| add("antigravity", bytes, 0o755));
+    let archive = archive(|add| add("antigravity", bytes, 0o755));
 
     for (name, executable, payload) in [("cli_linux_x64.tar.gz", Some("antigravity"), archive.as_slice()), ("cli_windows_x64.exe", None, bytes.as_slice())] {
         let mut agy = omgui_updater::default_products(v("1.0.0")).into_iter().find(|p| p.id == "agy").unwrap();

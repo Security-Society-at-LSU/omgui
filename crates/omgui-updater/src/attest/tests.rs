@@ -37,6 +37,58 @@ fn the_repository_id_trusts_a_nightly_signed_before_the_repository_moved() {
         "an exact name match still names the old owner");
 }
 
+const RENAME_CUTOFF: i64 = 1_797_552_000;
+const NIGHTLY_ISSUED: i64 = 1_797_400_381;
+
+fn historical(repo: &str, issued_unix: i64) -> std::result::Result<(), String> {
+    check_historical_repository(HISTORICAL_REPOSITORIES, repo, issued_unix)
+}
+
+#[test]
+fn a_real_certificate_is_held_to_its_repository_cutoff() {
+    let bundle: Bundle = serde_json::from_slice(NIGHTLY_BUNDLE).unwrap();
+    let digest = Sha256Hash::from_hex(NIGHTLY_TARBALL).unwrap();
+    let root = TrustedRoot::from_json(SIGSTORE_PRODUCTION_TRUSTED_ROOT).unwrap();
+    let check = |cutoff| omgui_nightly().check(digest, &bundle, &root, &[("MrGreenGaming14/omgui", cutoff)]);
+    check(Some(NIGHTLY_ISSUED + 1)).unwrap();
+    assert!(check(Some(NIGHTLY_ISSUED)).unwrap_err().contains("rename cutoff"));
+    assert!(check(None).unwrap_err().contains("retired"));
+}
+
+#[test]
+fn the_repository_id_rejects_the_old_name_at_and_after_the_rename_cutoff() {
+    historical("MrGreenGaming14/omgui", RENAME_CUTOFF - 1).unwrap();
+    for issued in [RENAME_CUTOFF, RENAME_CUTOFF + 1, RENAME_CUTOFF + 86_400] {
+        let error = historical("MrGreenGaming14/omgui", issued).unwrap_err();
+        assert!(error.contains("MrGreenGaming14/omgui") && error.contains("rename cutoff"), "{error}");
+    }
+}
+
+#[test]
+fn the_repository_id_rejects_the_retired_name_at_any_time() {
+    for issued in [0, RENAME_CUTOFF - 1, RENAME_CUTOFF, i64::MAX] {
+        let error = historical("MrGreenGaming14/omp-gui", issued).unwrap_err();
+        assert!(error.contains("MrGreenGaming14/omp-gui") && error.contains("retired"), "{error}");
+    }
+}
+
+#[test]
+fn the_repository_id_accepts_the_current_and_unknown_names_at_any_time() {
+    for repo in ["Security-Society-at-LSU/omgui", "FutureOwner/omgui"] {
+        for issued in [0, RENAME_CUTOFF - 1, RENAME_CUTOFF, RENAME_CUTOFF + 86_400, i64::MAX] {
+            historical(repo, issued).unwrap();
+        }
+    }
+}
+
+#[test]
+fn the_repository_id_historical_name_rules_ignore_case() {
+    assert!(historical("mrgreengaming14/omgui", RENAME_CUTOFF).is_err());
+    assert!(historical("MRGREENGAMING14/OMGUI", RENAME_CUTOFF).is_err());
+    assert!(historical("mrgreengaming14/omp-gui", 0).is_err());
+    assert!(historical("MrGreenGaming14/OMGUI", RENAME_CUTOFF - 1).is_ok());
+}
+
 #[test]
 fn the_repository_id_rejects_other_repositories_workflows_and_refs() {
     let error = verify(NIGHTLY_BUNDLE, NIGHTLY_TARBALL, &[Attester::github_repository("1", "nightly.yml", "refs/heads/main")]).unwrap_err();

@@ -268,6 +268,18 @@ test('captured output stays bounded to the newest bytes', () => {
   assert.ok(captured.endsWith('abcdefghij'));
 });
 
+test('packaged inspection rejects asar archives beside the unpacked app directory', async t => {
+  for (const archive of ['app.asar', 'default_app.asar']) {
+    const fixture = packagedFixture(t);
+    const resources = dirname(fixture.app);
+    writeFileSync(join(resources, archive), 'asar');
+    await assert.rejects(
+      () => inspectPackagedApp(fixture.executable),
+      error => error.message.includes(archive) && !error.message.includes(fixture.root),
+    );
+  }
+});
+
 test('inspection failures identify only the relative packaged file', async t => {
   const fixture = packagedFixture(t);
   rmSync(join(fixture.app, 'dist', 'preload.cjs'));

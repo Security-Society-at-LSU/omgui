@@ -552,8 +552,7 @@ impl Updater {
 
     fn verified_electron(&self, version: &Version) -> Result<PathBuf> {
         let product = self.product(crate::APP)?;
-        self.verified(product, version)?;
-        crate::electron::executable(&self.staged(crate::APP, version)?.payload(), version)
+        crate::electron::executable(&self.verified(product, version)?.payload(), version)
     }
 
     fn swap_locked(&self, id: &str, turns: &TurnGate) -> Result<SwapOutcome> {
@@ -609,14 +608,14 @@ impl Updater {
         self.note(id, result)
     }
 
-    fn verified(&self, p: &Product, version: &Version) -> Result<()> {
+    fn verified(&self, p: &Product, version: &Version) -> Result<Staged> {
         let staged = self.staged(&p.id, version)?;
         let keys = &self.0.config.trusted_keys;
         if !keys.is_empty() || !p.attesters.is_empty() || p.kind == ProductKind::App {
             stage::verify_proof(&staged, keys, &p.attesters)?;
         }
         stage::verify_payload(&staged)?;
-        Ok(())
+        Ok(staged)
     }
 
     fn prune(&self, id: &str, active: &Active) {

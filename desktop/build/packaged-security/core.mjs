@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -72,6 +72,14 @@ export async function inspectPackagedApp(executable, platform = process.platform
   for (const entry of required) {
     const file = await stat(join(appDir, entry)).catch(() => null);
     if (!file?.isFile()) throw new Error(`Missing packaged file: ${relative(root, appDir).replaceAll('\\', '/')}/${entry}`);
+  }
+  const inside = relative(realpathSync(root), realpathSync(appDir));
+  if (inside.startsWith('..') || isAbsolute(inside)) throw new Error('The packaged app directory resolves outside the package');
+  const resources = dirname(appDir);
+  for (const archive of ['app.asar', 'default_app.asar']) {
+    if (existsSync(join(resources, archive))) {
+      throw new Error(`Packaged resources cannot contain ${archive} beside the unpacked app directory`);
+    }
   }
   let manifest;
   try {
@@ -523,7 +531,7 @@ export async function ensureDisplay(options = {}) {
 }
 
 export async function createTemporaryRoot(prefix = 'omgui-packaged-security-') {
-  return mkdtemp(join(tmpdir(), prefix));
+  return realpathSync.native(await mkdtemp(join(tmpdir(), prefix)));
 }
 
 export function parseDriverResult(file) {

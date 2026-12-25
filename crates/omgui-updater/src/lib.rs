@@ -3,15 +3,15 @@ mod electron;
 mod platform;
 mod feeds;
 pub mod gates;
-mod handoff;
 pub mod model;
 pub mod peers;
 mod service;
 mod stage;
 mod unpack;
 
+pub const APP: &str = "app";
+
 pub use platform::ELECTRON_RELEASE_SUPPORTED;
-pub use handoff::{APP, HANDOFF_ENV, app_handoff};
 pub use service::{LaunchLease, TurnGate, Updater, UpdaterConfig, default_products};
 pub use stage::parse_public_key;
 
