@@ -1,10 +1,4 @@
-import type {
-  WorkloadGroup,
-  WorkloadOwner,
-  WorkloadPressure,
-  WorkloadSnapshot,
-  WorkloadUsage,
-} from '../shared/processManager';
+import type {ProcessManagerApi, WorkloadGroup, WorkloadOwner, WorkloadPressure, WorkloadSnapshot, WorkloadStopTicket, WorkloadUsage} from '../shared/api';
 
 export type ProcessSortKey = 'cpu' | 'memory' | 'tasks' | 'group' | 'label';
 export type SortDirection = 'asc' | 'desc';
@@ -16,18 +10,28 @@ export interface WorkloadRow {
   cpuPercent: number | null;
 }
 
+export function readWorkloads(api: Pick<ProcessManagerApi, 'processManagerSnapshot' | 'processManagerRustStatus'>) {
+  return Promise.allSettled([
+    Promise.resolve().then(() => api.processManagerSnapshot()),
+    Promise.resolve().then(() => api.processManagerRustStatus()),
+  ]);
+}
+
+export function activeStop(sample: WorkloadSnapshot, ticket?: WorkloadStopTicket) {
+  return ticket && sample.protection.kind === 'active' &&
+    sample.groups.some(group => group.id === ticket.groupId && group.usage.tasks > 0) ? ticket : undefined;
+}
+
 const BYTE_UNITS = ['B', 'KB', 'MB', 'GB'] as const;
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  let value = bytes;
-  for (const unit of BYTE_UNITS) {
-    if (value < 1024 || unit === 'GB') {
-      return unit === 'B' ? `${Math.round(bytes)} B` : `${value.toFixed(1)} ${unit}`;
-    }
-    value /= 1024;
+  let unit = 0;
+  while (bytes >= 1024 && unit < BYTE_UNITS.length - 1) {
+    bytes /= 1024;
+    unit++;
   }
-  return `${Math.round(bytes)} B`;
+  return `${bytes.toFixed(unit === 0 ? 0 : 1)} ${BYTE_UNITS[unit]}`;
 }
 
 export function computeCpuPercent(
@@ -52,43 +56,33 @@ export function formatCpuPercent(percent: number | null): string {
   return `${percent.toFixed(1)}%`;
 }
 
-export function groupCpuPercent(
-  current: WorkloadSnapshot,
-  previous: WorkloadSnapshot | null,
-  groupId: string | null,
-): number | null {
-  if (
-    !previous ||
-    current.protection.kind !== 'active' ||
-    previous.protection.kind !== 'active'
-  ) {
-    return null;
+export function cpuByGroup(current: WorkloadSnapshot, previous?: WorkloadSnapshot) {
+  const readings = new Map<string | null, number | null>();
+  if (previous?.protection.kind === 'active' && current.protection.kind === 'active') {
+    const elapsed = current.sampledMs - previous.sampledMs;
+    readings.set(null, computeCpuPercent(current.total.cpuUsec, previous.total.cpuUsec, elapsed));
+    const prior = new Map<string, number>();
+    for (const {id, usage} of previous.groups) {
+      if (!prior.has(id)) prior.set(id, usage.cpuUsec);
+    }
+    for (const {id, usage} of current.groups) {
+      const before = prior.get(id);
+      if (before !== undefined && !readings.has(id)) readings.set(id, computeCpuPercent(usage.cpuUsec, before, elapsed));
+    }
   }
-  const elapsedMs = current.sampledMs - previous.sampledMs;
-  if (groupId === null) {
-    return computeCpuPercent(current.total.cpuUsec, previous.total.cpuUsec, elapsedMs);
-  }
-  const prior = previous.groups.find(group => group.id === groupId);
-  const next = current.groups.find(group => group.id === groupId);
-  if (!prior || !next) return null;
-  return computeCpuPercent(next.usage.cpuUsec, prior.usage.cpuUsec, elapsedMs);
+  return (groupId: string | null) => readings.get(groupId) ?? null;
 }
 
 export function formatPressureSummary(pressure: WorkloadPressure, admission: WorkloadSnapshot['admission']): {
   label: string;
   tone: 'normal' | 'warn' | 'danger';
 } {
-  if (!pressure.available) {
-    return {
-      label: admission?.recovering
-        ? 'Memory pressure unavailable · resuming queued background launches gradually'
-        : 'Memory pressure unavailable',
-      tone: 'warn',
-    };
+  const unavailable = 'Memory pressure unavailable';
+  if (admission?.recovering && (!pressure.available || pressure.state !== 'hold')) {
+    const state = pressure.available ? 'Recovering' : unavailable;
+    return {label: `${state} · resuming queued background launches gradually`, tone: 'warn'};
   }
-  if (admission?.recovering && pressure.state !== 'hold') {
-    return {label: 'Recovering · resuming queued background launches gradually', tone: 'warn'};
-  }
+  if (!pressure.available) return {label: unavailable, tone: 'warn'};
   switch (pressure.state) {
     case 'normal':
       return {label: 'Normal · no memory-pressure delay', tone: 'normal'};
@@ -154,10 +148,11 @@ export function formatPressureDetails(pressure: WorkloadPressure, windows = fals
   if (pressure.cgroupHeadroomPct !== null) {
     parts.push(`Cgroup headroom ${pressure.cgroupHeadroomPct.toFixed(1)}%`);
   }
-  const some = pressure.memorySomeAvg10Pct === null ? '—' : `${pressure.memorySomeAvg10Pct.toFixed(2)}%`;
-  const full = pressure.memoryFullAvg10Pct === null ? '—' : `${pressure.memoryFullAvg10Pct.toFixed(2)}%`;
-  const scope = pressure.psiScope === null ? 'Memory' : psiLabels[pressure.psiScope];
-  if (!windows) parts.push(`${scope} PSI avg10 · some ${some} · full ${full}`);
+  if (!windows) {
+    const psi = (value: number | null) => value === null ? '—' : `${value.toFixed(2)}%`;
+    const scope = pressure.psiScope === null ? 'Memory' : psiLabels[pressure.psiScope];
+    parts.push(`${scope} PSI avg10 · some ${psi(pressure.memorySomeAvg10Pct)} · full ${psi(pressure.memoryFullAvg10Pct)}`);
+  }
   if (pressure.lastReason !== null) parts.push(`Last transition: ${pressureReasons[pressure.lastReason]}`);
   return parts.join(' · ');
 }
@@ -169,15 +164,10 @@ export function formatEventsSummary(usage: WorkloadUsage): string {
   return `Task limit hits: ${usage.taskLimitHits} · memory.high events: ${usage.memoryThrottles} · Kernel OOM kills: ${usage.oomKills}`;
 }
 
+const ownerLabels = {session: 'Session', terminal: 'Terminal', job: 'Job'};
+
 export function ownerKindLabel(owner: WorkloadOwner): string {
-  switch (owner.kind) {
-    case 'session':
-      return 'Session';
-    case 'terminal':
-      return 'Terminal';
-    case 'job':
-      return 'Job';
-  }
+  return ownerLabels[owner.kind];
 }
 
 export function groupStateTone(group: WorkloadGroup): WorkloadTone {
@@ -187,25 +177,16 @@ export function groupStateTone(group: WorkloadGroup): WorkloadTone {
   return 'muted';
 }
 
-export function filterWorkloadRows(
-  rows: readonly WorkloadRow[],
-  filter: OwnerFilter,
-): WorkloadRow[] {
-  if (filter === 'all') return [...rows];
-  return rows.filter(row => row.group.owner.kind === filter);
-}
-
 function compareGroupIds(a: string, b: string): number {
   if (a === b) return 0;
   if (a.length !== b.length) return a.length < b.length ? -1 : 1;
   return a < b ? -1 : 1;
 }
 
-function compareNullableNumbers(a: number | null, b: number | null, desc: boolean): number {
-  if (a === null && b === null) return 0;
+function compareCpu(a: number | null, b: number | null, desc: boolean): number {
+  if (a === b) return 0;
   if (a === null) return 1;
   if (b === null) return -1;
-  if (a === b) return 0;
   return desc ? b - a : a - b;
 }
 
@@ -213,42 +194,27 @@ export function sortWorkloadRows(
   rows: readonly WorkloadRow[],
   sortBy: ProcessSortKey,
   direction: SortDirection,
+  filter: OwnerFilter = 'all',
 ): WorkloadRow[] {
   const desc = direction === 'desc';
-  return [...rows].sort((a, b) => {
-    let primary = 0;
+  const order = desc ? -1 : 1;
+  function compare(a: WorkloadRow, b: WorkloadRow): number {
+    const memory = a.group.usage.memory - b.group.usage.memory;
     switch (sortBy) {
       case 'cpu':
-        primary = compareNullableNumbers(a.cpuPercent, b.cpuPercent, desc);
-        if (primary === 0) {
-          primary = compareNullableNumbers(a.group.usage.memory, b.group.usage.memory, true);
-        }
-        break;
+        return compareCpu(a.cpuPercent, b.cpuPercent, desc) || -memory;
       case 'memory':
-        primary = compareNullableNumbers(a.group.usage.memory, b.group.usage.memory, desc);
-        if (primary === 0) {
-          primary = compareNullableNumbers(a.cpuPercent, b.cpuPercent, true);
-        }
-        break;
+        return order * memory || compareCpu(a.cpuPercent, b.cpuPercent, true);
       case 'tasks':
-        primary = compareNullableNumbers(a.group.usage.tasks, b.group.usage.tasks, desc);
-        if (primary === 0) {
-          primary = compareNullableNumbers(a.group.usage.memory, b.group.usage.memory, true);
-        }
-        break;
+        return order * (a.group.usage.tasks - b.group.usage.tasks) || -memory;
       case 'group':
-        primary = desc
-          ? compareGroupIds(b.group.id, a.group.id)
-          : compareGroupIds(a.group.id, b.group.id);
-        break;
-      case 'label': {
-        const cmp = a.group.label.localeCompare(b.group.label, undefined, {sensitivity: 'base'});
-        primary = desc ? -cmp : cmp;
-        break;
-      }
+        return order * compareGroupIds(a.group.id, b.group.id);
+      case 'label':
+        return order * a.group.label.localeCompare(b.group.label, undefined, {sensitivity: 'base'});
     }
-    return primary !== 0 ? primary : compareGroupIds(a.group.id, b.group.id);
-  });
+  }
+  const visible = rows.filter(row => filter === 'all' || row.group.owner.kind === filter);
+  return visible.sort((a, b) => compare(a, b) || compareGroupIds(a.group.id, b.group.id));
 }
 
 export function defaultSortDirection(sortBy: ProcessSortKey): SortDirection {

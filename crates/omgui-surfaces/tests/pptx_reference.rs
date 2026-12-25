@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use omgui_surfaces::docs::{open_pages, Format, Fonts, Paged, RenderOpts, Rgba};
+use omgui_surfaces::docs::{open_pages, Format, Fonts, Paged, Rgba};
 
 const CORRUPT: &str = "corrupt-slide2.pptx";
 const CORRUPT_PAGE: usize = 1;
@@ -12,7 +12,7 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pptx")
 }
 
-fn decks() -> Vec<PathBuf> {
+fn decks() -> impl Iterator<Item = (String, PathBuf)> {
     let mut decks: Vec<_> = std::fs::read_dir(fixtures())
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -20,41 +20,29 @@ fn decks() -> Vec<PathBuf> {
         .collect();
     decks.sort();
     assert!(decks.len() >= 11, "corpus missing; run crates/omgui-surfaces/tools/pptx-corpus.py: {decks:?}");
-    decks
+    decks.into_iter().map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
 }
 
-fn name(path: &Path) -> String {
-    path.file_name().unwrap().to_string_lossy().into_owned()
-}
-
-fn render_all(deck: &dyn Paged, name: &str, fonts: &Fonts) -> Vec<Option<Rgba>> {
-    (0..deck.page_count())
-        .map(|i| {
-            let result = deck.render(i, SCALE, fonts, &RenderOpts::default());
-            if name == CORRUPT && i == CORRUPT_PAGE {
-                return result.ok();
-            }
-            let image = result.unwrap_or_else(|e| panic!("{name} slide {}: {e}", i + 1));
-            assert!(image.width > 0 && image.height > 0 && image.data.len() == (image.width * image.height * 4) as usize);
-            assert!(image.data.chunks(4).any(|px| px != &image.data[..4]), "{name} slide {} rendered blank", i + 1);
-            Some(image)
-        })
-        .collect()
+fn render_slide(deck: &dyn Paged, name: &str, i: usize, fonts: &Fonts) -> Rgba {
+    let image = deck.render_page(i, SCALE, fonts).unwrap_or_else(|e| panic!("{name} slide {}: {e}", i + 1, e = e.message));
+    assert!(image.width > 0 && image.height > 0 && image.data.len() == (image.width * image.height * 4) as usize);
+    assert!(image.data.chunks(4).any(|px| px != &image.data[..4]), "{name} slide {} rendered blank", i + 1);
+    image
 }
 
 #[test]
 fn every_fixture_renders_and_the_corrupt_slide_is_a_notice() {
     let fonts = Fonts::system();
-    for path in decks() {
-        let name = name(&path);
-        let deck = open_pages(Format::Pptx, &std::fs::read(&path).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
+    for (name, path) in decks() {
+        let deck = open_pages(Format::Pptx, &std::fs::read(path).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}", e = e.message));
         assert!(deck.page_count() > 0, "{name} has no pages");
-        render_all(deck.as_ref(), &name, &fonts);
         for i in 0..deck.page_count() {
-            let notices = deck.notices(i);
             if name == CORRUPT && i == CORRUPT_PAGE {
-                assert!(!notices.is_empty(), "{name}: the truncated slide 2 must report a notice");
+                let _ = deck.render_page(i, SCALE, &fonts);
+                assert!(!deck.notices(i).is_empty(), "{name}: the truncated slide 2 must report a notice");
             } else {
+                render_slide(deck.as_ref(), &name, i, &fonts);
+                let notices = deck.notices(i);
                 assert!(notices.is_empty(), "{name} slide {}: unexpected notices {notices:?}", i + 1);
             }
         }
@@ -87,42 +75,41 @@ fn renders_match_libreoffice_within_tolerance() {
     }
     let tolerances: serde_json::Value =
         serde_json::from_slice(&std::fs::read(fixtures().join("tolerances.json")).unwrap()).unwrap();
-    let out = std::env::temp_dir().join(format!("omgui-pptx-reference-{}", std::process::id()));
-    std::fs::create_dir_all(&out).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path();
     let fonts = Fonts::system();
     let mut failures = Vec::new();
-    for path in decks() {
-        let name = name(&path);
+    for (name, path) in decks() {
         if name == CORRUPT {
             continue;
         }
         let tolerance = tolerances[&name].as_f64().unwrap_or_else(|| panic!("tolerances.json has no entry for {name}"));
         let status = Command::new("soffice")
             .args(["--headless", "--convert-to", "pdf", "--outdir"])
-            .arg(&out)
+            .arg(out)
             .arg(&path)
-            .env("HOME", &out)
+            .env("HOME", out)
             .output()
             .unwrap();
         let pdf_path = out.join(name.replace(".pptx", ".pdf"));
         assert!(pdf_path.exists(), "soffice failed on {name}: {}", String::from_utf8_lossy(&status.stderr));
         let pdf = open_pages(Format::Pdf, &std::fs::read(&pdf_path).unwrap()).unwrap();
-        let deck = open_pages(Format::Pptx, &std::fs::read(&path).unwrap()).unwrap();
-        let ours = render_all(deck.as_ref(), &name, &fonts);
-        let shown: Vec<usize> = (0..deck.page_count()).filter(|&i| pdf.page_count() == deck.page_count() || !deck.hidden(i)).collect();
-        assert_eq!(shown.len(), pdf.page_count(), "{name}: slide count differs from LibreOffice's export");
-        for (page, &slide) in shown.iter().enumerate() {
-            let ours = ours[slide].as_ref().unwrap();
+        let deck = open_pages(Format::Pptx, &std::fs::read(path).unwrap()).unwrap();
+        let include_hidden = pdf.page_count() == deck.page_count();
+        let exported = |i| include_hidden || !deck.hidden(i);
+        let shown = (0..deck.page_count()).filter(|&i| exported(i)).count();
+        assert_eq!(shown, pdf.page_count(), "{name}: slide count differs from LibreOffice's export");
+        let rendered = (0..deck.page_count()).map(|i| (i, render_slide(deck.as_ref(), &name, i, &fonts)));
+        for (page, (slide, ours)) in rendered.filter(|(i, _)| exported(*i)).enumerate() {
             let scale = ours.width as f32 / pdf.page_size(page).unwrap().width;
-            let theirs = pdf.render(page, scale, &fonts, &RenderOpts::default()).unwrap();
-            let d = diff(ours, &theirs);
+            let theirs = pdf.render_page(page, scale, &fonts).unwrap();
+            let d = diff(&ours, &theirs);
             println!("{name} slide {}: diff {d:.4} (tolerance {tolerance})", slide + 1);
             if d > tolerance {
                 failures.push(format!("{name} slide {}: {d:.4} > {tolerance}", slide + 1));
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&out);
     assert!(failures.is_empty(), "renders differ from LibreOffice:\n{}", failures.join("\n"));
 }
 
@@ -136,7 +123,7 @@ fn large_deck_first_slide_is_fast() {
     let fonts = Fonts::system();
     let start = Instant::now();
     let deck = open_pages(Format::Pptx, &bytes).unwrap();
-    deck.render(0, SCALE, &fonts, &RenderOpts::default()).unwrap();
+    deck.render_page(0, SCALE, &fonts).unwrap();
     let elapsed = start.elapsed();
     println!("{path}: {} slides, first slide in {elapsed:?}", deck.page_count());
     assert!(elapsed.as_secs_f32() < 2.0, "first slide of {path} took {elapsed:?}, the budget is 2 s");

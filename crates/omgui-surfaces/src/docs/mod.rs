@@ -5,25 +5,25 @@ pub mod pdf;
 mod preview;
 pub mod pptx;
 pub mod raster;
-pub mod source;
+mod source;
 mod server;
 pub mod xlsx;
 
 pub use preview::{DocPreview, MAX_PREVIEW_EDGE, preview_bytes, preview_page};
 pub use raster::{DocPalette, DocTypography, Fonts, RenderOpts};
-pub use server::{DataQuery, DocSurface, DocsServer, SERVER_NAME};
+pub use server::{DataQuery, DocSurface, DocsServer, SERVER_NAME, shared_pages};
 
 use ::image::ImageFormat;
-use omgui_util::error::{Errc, Error, Result};
+use omgui_util_api::error::{Errc, Error, Result};
 use serde_json::Value;
 use std::path::Path;
 
 pub(crate) fn invalid(format: Format, message: impl std::fmt::Display) -> Error {
-    Error::new(Errc::Parse, format!("invalid {format} file: {message}"))
+    omgui_util_api::error::err(Errc::Parse, format!("invalid {format} file: {message}"))
 }
 
 pub(crate) fn request(message: impl Into<String>) -> Error {
-    Error::new(Errc::InvalidArgument, message)
+    omgui_util_api::error::err(Errc::InvalidArgument, message)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -104,6 +104,11 @@ impl Format {
 
     pub fn detect(path: &Path, bytes: &[u8]) -> Option<Self> {
         Self::from_path(path).or_else(|| Self::sniff(bytes))
+    }
+
+    fn require(name: &Path, bytes: &[u8]) -> Result<Self> {
+        Self::detect(name, bytes)
+            .ok_or_else(|| omgui_util_api::error::err(Errc::Unsupported, format!("unsupported file type `{}`", name.display())))
     }
 
     pub fn sniff(bytes: &[u8]) -> Option<Self> {
@@ -231,6 +236,17 @@ pub struct TextBox {
     pub width: f32,
     pub height: f32,
     pub text: String,
+}
+
+fn join_text(lines: impl Iterator<Item = impl AsRef<str>>, separator: &str) -> String {
+    let mut text = String::new();
+    for (i, line) in lines.enumerate() {
+        if i > 0 {
+            text.push_str(separator);
+        }
+        text.push_str(line.as_ref());
+    }
+    text
 }
 
 pub(crate) fn json<T: serde::Serialize + ?Sized>(value: &T) -> Result<Value> {

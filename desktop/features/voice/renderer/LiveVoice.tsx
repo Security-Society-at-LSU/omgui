@@ -1,15 +1,13 @@
-import {useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react';
+import {client} from './client';
+import {createContext, useCallback, useContext, useSyncExternalStore, type ReactNode, useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
-import {Button} from '@astryxdesign/core/Button';
-import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
-import {HStack} from '@astryxdesign/core/Layout';
-import {ComposerIcon} from '../../../ui/ComposerIcons';
-import {Elapsed} from '../../composer/renderer/ComposerStatus';
-import {Text} from '@astryxdesign/core/Text';
-import type {VoicePhase, VoiceStatus} from '../shared/voice';
-import type {VoiceBlock} from './liveVoiceTranscript';
-import {useGlowSettings} from '../../composer/renderer/composerGlowSettings';
-import {VoicePeer, type VoiceSignal} from './voicePeer';
+import {Button, HStack, Text, VisuallyHidden} from '@astryxdesign/core';
+import {InputIcon} from '../../../ui/InputIcons';
+import type {VoiceSignal} from '../../composer/shared/api';
+import {useSlots} from './slots';
+import type {VoicePhase, VoiceStatus} from '../shared/api';
+import {createVoiceTranscriptStore, type VoiceTranscriptStore} from './liveVoiceTranscript';
+import {VoicePeer} from './voicePeer';
 import './liveVoice.css';
 
 const labels: Record<Exclude<VoicePhase, 'ended'>, string> = {
@@ -45,20 +43,33 @@ interface LiveVoiceProps {
   controlsHost: HTMLElement;
   onLabel: (label?: string) => void;
   after: string | undefined;
-  onTranscript: (session: string, update: VoiceBlock) => void;
   transcriptReady: boolean;
   onSignal: (voice: VoiceSignal | null) => void;
+}
+
+const History = createContext<VoiceTranscriptStore | null>(null);
+
+export function VoiceHistory({children}: {children: ReactNode}) {
+  const [history] = useState(createVoiceTranscriptStore);
+  return <History value={history}>{children}</History>;
+}
+export function useVoiceHistory(session: string | null) {
+  const history = useContext(History)!;
+  const snapshot = useCallback(() => history.getSnapshot(session), [history, session]);
+  return useSyncExternalStore(history.subscribe, snapshot);
 }
 
 export function LiveVoice({session, ...props}: LiveVoiceProps) {
   return session === null ? null : <SessionVoice key={session} session={session} {...props} />;
 }
 
-function SessionVoice({session, controlsHost, after, transcriptReady, onTranscript, onSignal, onLabel}: LiveVoiceProps & {session: string}) {
+function SessionVoice({session, controlsHost, after, transcriptReady, onSignal, onLabel}: LiveVoiceProps & {session: string}) {
+  const {Elapsed, useGlowSettings} = useSlots();
+  const onTranscript = useContext(History)!.update;
   const glow = useGlowSettings()?.glow;
   const [available, setAvailable] = useState(false);
-  const [interaction, setInteraction] = useState<'idle' | 'connecting' | 'active' | 'stopping'>('idle');
-  const [status, setStatus] = useState<VoiceStatus | null>(null);
+  const [state, setState] = useState<VoiceStatus | 'ended' | 'connecting' | 'stopping'>('ended');
+  const status = typeof state === 'string' ? null : state;
   const [muteRequest, setMuteRequest] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const active = useRef<Capture | null>(null);
@@ -66,10 +77,9 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onTranscri
 
   const refreshAvailable = useCallback(() => {
     const read = ++availabilityRead.current;
-    void window.omgui.voiceAvailable(session).then(
-      supported => { if (read === availabilityRead.current) setAvailable(supported); },
-      () => { if (read === availabilityRead.current) setAvailable(false); },
-    );
+    void client().voiceAvailable(session).catch(() => false).then(supported => {
+      if (read === availabilityRead.current) setAvailable(supported);
+    });
   }, [session]);
 
   useEffect(() => {
@@ -83,8 +93,7 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onTranscri
 
   const publish = useCallback((capture: Capture, update: VoiceStatus | null | undefined, ended: boolean) => {
     const turns = update?.turns;
-    if (!capture.reported && !update?.started && !turns?.length) return;
-    if (capture.reported && !ended && !turns?.length) return;
+    if (!turns?.length && !(capture.reported ? ended : update?.started)) return;
     capture.reported = true;
     onTranscript(session, {token: capture.token, after: capture.after, turns: turns ?? [], ended});
   }, [session, onTranscript]);
@@ -96,7 +105,7 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onTranscri
     clearTimeout(capture.timer);
     let update: VoiceStatus | null | undefined;
     try {
-      update = await window.omgui.voiceStop(session, capture.token);
+      update = await client().voiceStop(session, capture.token);
     } finally {
       await capture.reading;
       publish(capture, update, true);
@@ -110,24 +119,26 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onTranscri
     if (capture && !capture.stopping) void close(capture).catch(() => {});
   }, [close]);
 
+  function isRunning(capture: Capture) {
+    return active.current === capture && !capture.stopping;
+  }
+
   function finish(capture: Capture, problem: string | null) {
     if (active.current !== capture) return;
     clearTimeout(capture.timer);
     capture.peer?.close();
     onSignal(null);
     active.current = null;
-    setInteraction('idle');
-    setStatus(null);
+    setState('ended');
     setMuteRequest(false);
     setError(problem);
     refreshAvailable();
   }
 
   async function end(capture: Capture, problem: string | null = null) {
-    if (active.current !== capture || capture.stopping) return;
+    if (!isRunning(capture)) return;
     const closing = close(capture);
-    setInteraction('stopping');
-    setStatus(null);
+    setState('stopping');
     setError(null);
     try {
       finish(capture, await closing ?? problem);
@@ -138,10 +149,10 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onTranscri
 
   function read(capture: Capture) {
     const muteRevision = capture.muteRevision;
-    capture.reading = window.omgui.voiceStatus(session, capture.token).then(update => {
+    capture.reading = client().voiceStatus(session, capture.token).then(update => {
       const ended = !update || update.phase === 'ended';
       publish(capture, update, ended && !capture.stopping);
-      if (active.current !== capture || capture.stopping) return;
+      if (!isRunning(capture)) return;
       if (ended) {
         finish(capture, update?.error ?? null);
         return;
@@ -150,7 +161,7 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onTranscri
         const peer = capture.peer;
         if (update.sdpAnswer) {
           void peer.connect(update.sdpAnswer).then(() => {
-            if (active.current === capture && !capture.stopping) onSignal(peer);
+            if (isRunning(capture)) onSignal(peer);
           }, error => void end(capture, message(error, 'Could not connect live audio.')));
         }
         if (muteRevision === capture.muteRevision && !capture.muting && !update.mutePending) {
@@ -161,14 +172,9 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onTranscri
           peer.setMuted(update.muted);
         }
       }
-      setStatus(capture.peer ? {...update, ...capture.peer.levels()} : update);
-      setInteraction('active');
+      setState(capture.peer ? {...update, ...capture.peer.levels()} : update);
       capture.timer = window.setTimeout(() => read(capture), 250);
-    }).catch(error => {
-      if (active.current === capture && !capture.stopping) {
-        void end(capture, message(error, 'Could not read live voice updates.'));
-      }
-    });
+    }).catch(error => void end(capture, message(error, 'Could not read live voice updates.')));
   }
 
   async function start() {
@@ -179,18 +185,18 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onTranscri
       muteRevision: 0,
     };
     active.current = capture;
-    setInteraction('connecting');
+    setState('connecting');
     setError(null);
     try {
       if (location.protocol === 'https:' || (glow?.enabled && glow.voice)) {
         capture.peer = new VoicePeer(problem => void end(capture, problem));
         const offer = await capture.peer.offer();
-        if (active.current !== capture || capture.stopping) return;
-        await window.omgui.voiceStart(session, capture.token, offer);
+        if (!isRunning(capture)) return;
+        await client().voiceStart(session, capture.token, offer);
       } else {
-        await window.omgui.voiceStart(session, capture.token);
+        await client().voiceStart(session, capture.token);
       }
-      if (active.current === capture && !capture.stopping) read(capture);
+      if (isRunning(capture)) read(capture);
     } catch (error) {
       finish(capture, message(error, 'Could not start live voice.'));
     }
@@ -205,18 +211,18 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onTranscri
     try {
       if (!status.muted) capture.peer?.setMuted(true);
       capture.muteRevision++;
-      await window.omgui.voiceMute(session, capture.token, !status.muted);
+      await client().voiceMute(session, capture.token, !status.muted);
     } catch (error) {
       const problem = message(error, 'Could not change live voice mute.');
       if (capture.peer && !status.muted) void end(capture, problem);
-      else if (active.current === capture && !capture.stopping) setError(problem);
+      else if (isRunning(capture)) setError(problem);
     } finally {
       capture.muting = false;
       if (active.current === capture) setMuteRequest(false);
     }
   }
 
-  const phase = interaction === 'idle' ? 'ended' : status?.phase ?? (interaction === 'stopping' ? 'stopping' : 'connecting');
+  const phase = typeof state === 'string' ? state : state.phase;
   const problem = error ?? status?.error;
   const label = phase === 'ended' ? undefined : labels[phase];
   useLayoutEffect(() => {
@@ -226,7 +232,7 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onTranscri
   const muteLabel = status?.muted ? 'Unmute' : 'Mute';
   const controls = phase === 'ended'
     ? available && <Button label="Live voice" tooltip="Live voice" isIconOnly variant="ghost" size="sm"
-        icon={<ComposerIcon name="microphone" />} isDisabled={!transcriptReady} onClick={() => void start()} />
+        icon={<InputIcon name="microphone" />} isDisabled={!transcriptReady} onClick={() => void start()} />
     : <HStack gap={3} vAlign="center" className="live-voice">
         <VisuallyHidden role="status">{label}</VisuallyHidden>
         {status?.voice != null && phase !== 'stopping' && <>
@@ -235,12 +241,12 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onTranscri
             <meter aria-label="Speaker level" min={0} max={1} value={status.output} />
           </VisuallyHidden>
           <Button label={muteLabel} tooltip={muteLabel} variant="ghost" size="sm" isIconOnly
-            className={status.muted ? 'voice-muted' : 'voice-active'} icon={<ComposerIcon name="microphone" />}
+            className={status.muted ? 'voice-muted' : 'voice-active'} icon={<InputIcon name="microphone" />}
             isDisabled={muteRequest || status.mutePending} onClick={() => void toggleMute()} />
         </>}
         {active.current && <Elapsed startedAt={active.current.startedAt} />}
-        <Button label="End live voice" tooltip="End live voice" variant="secondary" size="sm" isIconOnly
-          className="composer-stop" icon={<ComposerIcon name="stop" />} isDisabled={phase === 'stopping'}
+        <Button label="End live voice" tooltip="End live voice" size="sm" isIconOnly
+          className="composer-stop" icon={<InputIcon name="stop" />} isDisabled={phase === 'stopping'}
           onClick={() => { if (active.current) void end(active.current); }} />
       </HStack>;
   return <>

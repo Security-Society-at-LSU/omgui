@@ -4,12 +4,11 @@ use crate::feed::FrameFeed;
 use crate::pixels::encode_png;
 use async_trait::async_trait;
 use bytes::Bytes;
-use omgui_contracts_base::surface::{
-    Document, Encoding, Frame, Input, InputEvent, Modifiers, MouseButton, Rect, StreamInfo, Surface, SurfaceInfo,
-};
-use omgui_util::LockExt;
-use omgui_util::error::{Errc, Error, Result, fail};
-use omgui_util::time::now_us;
+use crate::stream::{Document, Frame, Surface};
+use omgui_base_api::surface::{Encoding, Input, InputEvent, Modifiers, MouseButton, Rect, SurfaceInfo};
+use omgui_util_api::LockExt;
+use omgui_util_api::error::{Errc, Error, Result, err, fail};
+use omgui_util_api::time::now_us;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -261,7 +260,7 @@ impl Shared {
             };
             let png = encode_png(WIDTH, HEIGHT, &data)?;
             Ok::<_, Error>((paint, rev, captured_us, input_seq, hits, Bytes::from(png)))
-        }).await.map_err(|_| Error::new(Errc::Internal, "Could not render the Docker surface"))??;
+        }).await.map_err(|_| err(Errc::Internal, "Could not render the Docker surface"))??;
         let mut state = self.state.locked();
         let feed = state.feed.as_ref().ok_or_else(closed)?;
         feed.publish(Frame {
@@ -313,15 +312,15 @@ impl Shared {
             if generation != shell.generation { return Err(expired()); }
             let (replied, recv) = oneshot::channel();
             sender.try_send(ShellWrite { bytes, seq, replied }).map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => Error::new(Errc::Busy, "The Docker shell input queue is full"),
-                mpsc::error::TrySendError::Closed(_) => Error::new(Errc::Closed, "The Docker shell disconnected"),
+                mpsc::error::TrySendError::Full(_) => err(Errc::Busy, "The Docker shell input queue is full"),
+                mpsc::error::TrySendError::Closed(_) => err(Errc::Closed, "The Docker shell disconnected"),
             })?;
             recv
         };
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(closed()),
-            result = recv => result.map_err(|_| Error::new(Errc::Closed, "The Docker shell disconnected"))?,
+            result = recv => result.map_err(|_| err(Errc::Closed, "The Docker shell disconnected"))?,
         }
     }
 }
@@ -494,19 +493,10 @@ impl Surface for View {
 
     async fn screenshot(&self) -> Result<Bytes> { self.shared.frame(false).await }
 
-    async fn negotiate(&self, accepted: &[Encoding]) -> Result<Option<StreamInfo>> {
-        self.shared.ensure_open()?;
-        if !accepted.contains(&Encoding::Png) { return fail(Errc::Unsupported, "Docker tiles stream PNG frames"); }
-        Ok(self.stream())
-    }
-
-    fn stream(&self) -> Option<StreamInfo> {
-        Some(StreamInfo { encoding: Encoding::Png, encoder: "PNG".into(), hardware: false })
-    }
 }
 
-fn closed() -> Error { Error::new(Errc::Closed, "The Docker surface closed") }
-fn expired() -> Error { Error::new(Errc::Conflict, "The Docker surface changed before this action was approved") }
+fn closed() -> Error { err(Errc::Closed, "The Docker surface closed") }
+fn expired() -> Error { err(Errc::Conflict, "The Docker surface changed before this action was approved") }
 
 fn is_scroll(input: &Input) -> bool {
     matches!(input, Input::Scroll { .. }) || matches!(input, Input::Key { key, pressed: true, modifiers, .. }
@@ -518,7 +508,7 @@ async fn request<T>(cancel: &CancellationToken, failed: &'static str, run: impl 
         biased;
         _ = cancel.cancelled() => Err(closed()),
         result = tokio::time::timeout(REQUEST_TIMEOUT, run) => match result {
-            Ok(result) => result.map_err(|error| Error::new(error.code, failed)),
+            Ok(result) => result.map_err(|error| err(error.code, failed)),
             Err(_) => fail(Errc::Timeout, failed),
         },
     }
@@ -671,8 +661,8 @@ async fn run_shell(shared: Arc<Shared>, id: ContainerId, generation: u64, ready:
                     let _ = replied.send(Ok(()));
                     continue;
                 }
-                Ok(Err(_)) => Error::new(Errc::Io, "Could not send Docker shell input"),
-                Err(_) => Error::new(Errc::Timeout, "Could not send Docker shell input"),
+                Ok(Err(_)) => err(Errc::Io, "Could not send Docker shell input"),
+                Err(_) => err(Errc::Timeout, "Could not send Docker shell input"),
             };
             let _ = replied.send(Err(error));
             break;

@@ -3,6 +3,10 @@ use crate::proto::ExecRequest;
 use crate::{StubClient, copy_in, copy_out};
 use std::time::Instant;
 
+fn machine() -> Machine {
+    Machine { config: omgui_settings::app::default_sandbox(), stub: None, peers: None }
+}
+
 fn fixture(name: &str) -> PathBuf {
     let path = PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("Set {name} to an absolute disposable fixture path")));
     assert!(path.is_absolute() && path.is_file(), "{name}: {} is not an absolute regular file", path.display());
@@ -57,12 +61,8 @@ async fn exercise(machine: &Machine, kind: SandboxKind, name: &str, workspace: O
 }
 
 fn docker_fixture() -> Machine {
-    let mut machine = Machine::default();
-    if cfg!(windows) {
-        fixture("OMGUI_SANDBOX_STUB_LINUX");
-    } else {
-        machine.stub = Some(fixture("OMGUI_SANDBOX_STUB"));
-    }
+    let mut machine = machine();
+    machine.stub = Some(fixture("OMGUI_SANDBOX_STUB"));
     machine.config.docker_image = std::env::var("OMGUI_TEST_DOCKER_IMAGE").expect("Set OMGUI_TEST_DOCKER_IMAGE to a locally available compatible image");
     machine
 }
@@ -77,7 +77,7 @@ async fn real_provider_docker() {
     }
     let program = program("docker").expect("Docker CLI is required");
     let endpoint = docker_endpoint(&program).await.unwrap();
-    let name = omgui_util::text::unique("omgui-test-docker");
+    let name = omgui_id::unique("omgui-test-docker");
     exercise(&machine, SandboxKind::Docker, &name, workspace.as_deref()).await;
     let mut list = Command::from(docker_cmd(&program, &endpoint));
     list.args(["ps", "-a", "--format", "{{.Names}}"]);
@@ -93,7 +93,7 @@ async fn real_provider_docker_network_authority() {
     for (enabled, option, expect_bridge) in [(false, Some(true), false), (true, None, true), (true, Some(false), false)] {
         machine.config.docker_network = enabled;
         let spec = SandboxSpec {
-            name: omgui_util::text::unique("omgui-test-docker-network"),
+            name: omgui_id::unique("omgui-test-docker-network"),
             workspace: workspace.path().into(),
             env: Vec::new(),
             options: SandboxOptions { network: option, ..SandboxOptions::default() },
@@ -115,7 +115,7 @@ async fn real_provider_docker_network_authority() {
 #[cfg(all(feature = "vm", target_os = "linux", target_arch = "x86_64"))]
 async fn check_vm(machine: Machine, kind: SandboxKind, raw_disk: &Path) {
     let before = std::fs::metadata(raw_disk).unwrap();
-    exercise(&machine, kind, &omgui_util::text::unique("omgui-test-guest"), None).await;
+    exercise(&machine, kind, &omgui_id::unique("omgui-test-guest"), None).await;
     let after = std::fs::metadata(raw_disk).unwrap();
     assert_eq!((before.len(), before.modified().unwrap()), (after.len(), after.modified().unwrap()), "guest boot and writes must not modify the input disk");
 }
@@ -125,7 +125,7 @@ async fn check_vm(machine: Machine, kind: SandboxKind, raw_disk: &Path) {
 #[ignore = "requires qemu-system-x86_64 and a disposable raw Linux disk with a serial sandbox stub"]
 async fn real_provider_qemu() {
     let disk = fixture("OMGUI_TEST_VM_DISK");
-    let mut machine = Machine::default();
+    let mut machine = machine();
     machine.config.vm_disk = Some(disk.clone());
     if std::env::var_os("OMGUI_TEST_VM_KERNEL").is_some() {
         machine.config.vm_kernel = Some(fixture("OMGUI_TEST_VM_KERNEL"));
@@ -138,7 +138,7 @@ async fn real_provider_qemu() {
 #[ignore = "requires Firecracker, accessible KVM, an ELF Linux kernel, and a disposable serial-stub rootfs"]
 async fn real_provider_firecracker() {
     let disk = fixture("OMGUI_TEST_FIRECRACKER_ROOTFS");
-    let mut machine = Machine::default();
+    let mut machine = machine();
     machine.config.firecracker_kernel = Some(fixture("OMGUI_TEST_FIRECRACKER_KERNEL"));
     machine.config.firecracker_rootfs = Some(disk.clone());
     check_vm(machine, SandboxKind::Firecracker, &disk).await;

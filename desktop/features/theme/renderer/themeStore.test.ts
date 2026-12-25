@@ -1,10 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createThemeStore} from './themeStore';
-import type {ThemeSnapshot} from '../shared/theme';
+import {watchThemeUpdates} from './liveTheme';
+import type {ThemeSnapshot} from '../shared/api';
+
+test('browser themes refresh from workspace events while desktop themes poll local files', t => {
+  t.mock.timers.enable({apis: ['setInterval']});
+  const events = new EventTarget();
+  const reads: string[] = [];
+  const browser = watchThemeUpdates(events, false, () => reads.push('browser'), () => reads.push('browser poll'));
+  const desktop = watchThemeUpdates(events, true, () => reads.push('desktop event'), () => reads.push('desktop'));
+  events.dispatchEvent(new Event('omgui-workspace-changed'));
+  assert.deepEqual(reads.splice(0), ['browser']);
+  t.mock.timers.tick(500);
+  assert.deepEqual(reads.splice(0), ['desktop']);
+  browser();
+  desktop();
+  events.dispatchEvent(new Event('omgui-workspace-changed'));
+  t.mock.timers.tick(500);
+  assert.deepEqual(reads, []);
+});
 
 function snapshot(revision: string): ThemeSnapshot {
-  return {revision, active: 'harbor', profileName: 'Default', variant: 'light', values: {'color.accent': '#556677'},
+  return {revision, active: 'harbor', profileName: 'Default',
+    target: {profileSlug: 'default', revision, systemDark: false}, variant: 'light', values: {'color.accent': '#556677'},
     schemaVersion: 1, recipes: {}, overrides: {}, sources: {}, choices: [], assets: [], notices: []};
 }
 
@@ -16,7 +35,7 @@ test('editing during a poll never repaints the old selection over a saved choice
   const painted: string[] = [];
   store.subscribe(() => painted.push(store.getSnapshot().snapshot!.revision));
   const initial = store.refresh();
-  const edit = store.edit({kind: 'select', id: 'harbor'});
+  const edit = store.edit({kind: 'select', id: 'harbor'}, snapshot('shown').target);
   await Promise.resolve();
   finish(snapshot('old'));
   await Promise.all([initial, edit]);
@@ -41,4 +60,72 @@ test('unchanged revisions do not repaint; a failed read retains the last usable 
   await store.refresh();
   assert.equal(store.getSnapshot().error, null);
   assert.equal(store.getSnapshot().snapshot, good.snapshot);
+});
+
+test('a profile switch blocks edits until the destination theme is loaded', async () => {
+  const changes: unknown[] = [];
+  const before = snapshot('before');
+  const after = snapshot('after');
+  after.target!.profileSlug = 'other';
+  let complete!: () => void;
+  const pending = new Promise<void>(resolve => { complete = resolve; });
+  let load!: (next: ThemeSnapshot) => void;
+  const reading = new Promise<ThemeSnapshot>(resolve => { load = resolve; });
+  let calls = 0;
+  const store = createThemeStore({
+    themeRead: async () => ++calls === 1 ? before : reading,
+    themeEdit: async edit => { changes.push(edit); },
+  }, () => false);
+  await store.refresh();
+  const switching = store.duringProfileSwitch(() => pending);
+  const command = {kind: 'save', id: 'copy', name: 'Copy', includeSizing: true, extend: true} as const;
+  assert.equal(store.getSnapshot().switching, true);
+  await assert.rejects(store.edit(command, before.target), /profile switch/);
+  complete();
+  await Promise.resolve();
+  assert.equal(calls, 2);
+  await assert.rejects(store.edit(command), /profile switch/);
+  assert.deepEqual(changes, []);
+  load(after);
+  await switching;
+  assert.equal(store.getSnapshot().switching, false);
+  await store.edit(command);
+  assert.deepEqual(changes, [{target: after.target, command}]);
+});
+
+test('a delayed command retains the rendered theme target and refreshes on conflict', async () => {
+  const shown = snapshot('shown');
+  let calls = 0;
+  const store = createThemeStore({
+    themeRead: async () => snapshot(String(++calls)),
+    themeEdit: async edit => {
+      assert.deepEqual(edit.target, shown.target);
+      throw new Error('Theme changed');
+    },
+  }, () => false);
+  await store.refresh();
+  await assert.rejects(store.edit({kind: 'plain', value: true}, shown.target), /Theme changed/);
+  assert.equal(store.getSnapshot().snapshot?.revision, '2');
+});
+
+test('a poll settling in the same turn as a profile switch still reads the destination', async () => {
+  let finishPoll!: (value: ThemeSnapshot) => void;
+  const previous = new Promise<ThemeSnapshot>(resolve => { finishPoll = resolve; });
+  let activate!: () => void;
+  const pending = new Promise<void>(resolve => { activate = resolve; });
+  const destination = snapshot('destination');
+  destination.target!.profileSlug = 'other';
+  let reads = 0;
+  const store = createThemeStore({
+    themeRead: () => ++reads === 1 ? previous : Promise.resolve(destination),
+    themeEdit: async () => {},
+  }, () => false);
+  const poll = store.refresh();
+  const switching = store.duringProfileSwitch(() => pending);
+  finishPoll(snapshot('source'));
+  activate();
+  await Promise.all([poll, switching]);
+  assert.equal(reads, 2);
+  assert.equal(store.getSnapshot().snapshot, destination);
+  assert.equal(store.getSnapshot().switching, false);
 });

@@ -1,0 +1,117 @@
+import {memo, useMemo, useState, type ReactNode} from 'react';
+import {Button, HStack, Icon, Selector, Text, VStack} from '@astryxdesign/core';
+import {Dialog, DialogHeader} from '../../../ui/TileDialog';
+import {harnessNames} from '../../../ui/harnessNames';
+import {FolderIcon} from 'lucide-react';
+import {harnessRecovery} from './harnessRecovery';
+import {harnessConfigLocation} from './platform';
+import {useComposer} from './composerContext';
+
+function RecoveryItem({label, reason, action, executableKey, children}: {
+  label: string; reason: string; action: string; executableKey?: string; children?: ReactNode;
+}) {
+  return <VStack as="li" gap={1}>
+    <Text weight="semibold">{label}</Text>
+    <Text as="p" type="supporting" wordBreak="break-word">{reason}</Text>
+    <Text as="p" type="supporting" wordBreak="break-word">{action}{executableKey &&
+      <> TOML key: <code>{executableKey}</code> under <code>[harness.executables]</code>.</>}</Text>
+    {children}
+  </VStack>;
+}
+
+export const HarnessPicker = memo(function HarnessPicker({mobile}: {mobile?: boolean}) {
+  const {id, harness: activeHarness, newSession, newWithHarness} = useComposer();
+  const {harness, harnesses, harnessCheck, loadFailed, starting, retryHarnesses} = newSession;
+  const current = !mobile && id ? activeHarness : undefined;
+  const chooseHarness = !mobile && id ? newWithHarness : newSession.chooseHarness;
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
+  const recovery = useMemo(() => harnesses && harnessRecovery(harnesses), [harnesses]);
+  const options = useMemo(() => harnesses?.map(({id, unavailableReason, deferred}) => ({
+    value: id,
+    label: harnessNames[id] ?? id,
+    disabled: deferred !== true && unavailableReason !== null,
+  })).sort((a, b) => Number(a.disabled) - Number(b.disabled)), [harnesses]);
+  const checking = harnesses === null && !loadFailed;
+  const status = loadFailed ? 'Could not check harnesses.' : checking ? 'Checking harnesses…' : 'No harnesses available.';
+  const recoveryRows = recoveryOpen && recovery?.size ? [...recovery] : null;
+  const probeFailure = harnessCheck?.status === 'failed' ? harnessCheck : undefined;
+  const probeLabel = probeFailure ? harnessNames[probeFailure.id] ?? probeFailure.id : '';
+  const hasChoices = Boolean(options?.some(option => !option.disabled));
+
+  return (
+    <>
+      {options?.length ? (
+        <Selector label="Harness" isLabelHidden aria-description={current ? 'Selecting another harness opens a new chat' : undefined} size="sm" variant={mobile ? 'secondary' : 'ghost'}
+          placement={mobile ? 'below' : 'above'} controlClassName={mobile ? undefined : 'session-control-trigger'}
+          containerClassName="composer-harness" options={options} value={current ?? harness} isDisabled={starting || !hasChoices}
+          placeholder={current ? harnessNames[current] ?? current : 'No available harness'}
+          onChange={value => { if (value && value !== current) chooseHarness(value); }} />
+      ) : (
+        <Text role="status" type="supporting" className={loadFailed ? 'harness-warning' : undefined}>{status}</Text>
+      )}
+      {!current && (recovery?.size || probeFailure || recoveryOpen) ? (
+        <Button label="Harness recovery" tooltip="Harness recovery" variant="ghost" size="sm" isIconOnly={Boolean(harness)}
+          aria-haspopup="dialog" icon={<Icon icon="warning" size="sm" />} onClick={() => setRecoveryOpen(true)} />
+      ) : !options?.length && !checking && (
+        <Button label="Retry harnesses" variant="ghost" size="sm" isDisabled={starting} onClick={retryHarnesses} />
+      )}
+      {recoveryOpen && (
+        <Dialog isOpen onOpenChange={setRecoveryOpen} width="min(90vw, 32rem)">
+          <DialogHeader title="Harness recovery" onOpenChange={setRecoveryOpen} />
+          <VStack gap={3} paddingBlockStart={3} hAlign="start">
+            <Button label="Retry harnesses" size="sm" isLoading={checking} isDisabled={starting} onClick={retryHarnesses} />
+            {recoveryRows && (
+              <>
+                <VStack as="ul" gap={2}>
+                  {recoveryRows.map(([id, row]) => <RecoveryItem key={id} {...row} />)}
+                </VStack>
+                {recoveryRows.some(([, row]) => row.executableKey) && (
+                  <Text as="p" type="supporting" wordBreak="break-word">
+                    {harnessConfigLocation(navigator.platform)} Under <code>[harness.executables]</code>, set the key
+                    listed for your harness to its quoted absolute path, or remove the key to use PATH.
+                    If creating the file, put <code>version = 1</code> at the top.
+                  </Text>
+                )}
+                <Text as="p" type="supporting">
+                  Relaunch OMGUI if you changed PATH itself. Detection does not check model setup or provider sign-in.
+                </Text>
+              </>
+            )}
+            {probeFailure && (
+              <VStack as="ul" gap={2}>
+                <RecoveryItem label={probeLabel}
+                  reason={`Could not check ${probeLabel} availability.${probeFailure.message ? ` ${probeFailure.message}` : ''}`}
+                  action={`Select ${probeLabel} in the harness picker to try again, or use Retry harnesses.`}>
+                  <HStack hAlign="start">
+                    <Button label={`Check ${probeLabel} again`} size="sm" isDisabled={starting}
+                      onClick={() => { setRecoveryOpen(false); chooseHarness(probeFailure.id); }} />
+                  </HStack>
+                </RecoveryItem>
+              </VStack>
+            )}
+            {!recoveryRows && !probeFailure && (
+              <Text role="status" type="supporting">
+                {options?.length
+                  ? harnesses?.some(row => row.deferred === true)
+                    ? 'Choose a deferred harness in the picker to check its availability.'
+                    : 'All harnesses are available.'
+                  : status}
+              </Text>
+            )}
+          </VStack>
+        </Dialog>
+      )}
+    </>
+  );
+});
+
+export function NewSessionControls({mobile}: {mobile?: boolean}) {
+  const {newSession, project, openProjects} = useComposer();
+  if (!mobile) return <Button label="Start session" tooltip="Start without sending your draft" variant="ghost" size="sm"
+    isDisabled={!newSession.readiness.ready && !newSession.starting} isLoading={newSession.starting} onClick={() => newSession.start(false)} />;
+  return <>
+    <HarnessPicker mobile />
+    <Button label={project || 'Choose project'} icon={<Icon icon={FolderIcon} size="sm" />}
+      isDisabled={newSession.starting} onClick={openProjects} />
+  </>;
+}

@@ -1,0 +1,55 @@
+use napi::Result;
+use napi_derive::napi;
+use omgui_harness_api::workspace::Selection;
+use serde::de::DeserializeOwned;
+
+use crate::runtime::Lease;
+use crate::configuration::sidebar_projects::resolve_project_session_folder;
+use omgui_napi::{Operation, invalid, invalid_if, validate_session_id};
+
+pub(super) fn parse<T: DeserializeOwned>(input: &str) -> Result<T> {
+    invalid_if(input.len() > 65536, "Session selection is too long")?;
+    serde_json::from_str(input).map_err(|error| invalid(format!("Invalid session selection: {error}")))
+}
+
+#[napi]
+pub(crate) async fn session_controls(data_dir: String, session: Option<String>, harness: Option<String>, catalog: bool,
+    project: Option<String>) -> Result<String>
+{
+    if let Some(id) = &session { validate_session_id(id)?; }
+    invalid_if(session.is_some() && project.is_some(), "Only drafts can specify a project")?;
+    let lease = Lease::acquire(data_dir).await?;
+    let (lease, cwd) = if let Some(project) = project {
+        lease.projects(move |lease| {
+            let cwd = resolve_project_session_folder(&lease, &project)?;
+            Ok((lease, cwd))
+        }).await?
+    } else {
+        (lease, None)
+    };
+    let draft = session.is_none();
+    let resolved_files = if catalog && harness.as_deref() == Some("omp") {
+        let backend = omgui_node_accounts::accounts::models_backend(&lease).await?;
+        if draft {
+            let files = backend.files().await.operation("Refresh model choices")?;
+            backend.prepare_draft_catalog().await.operation("Refresh model choices")?;
+            Some(files)
+        } else {
+            backend.prepare_catalog(false).await.operation("Refresh model choices")?;
+            None
+        }
+    } else {
+        None
+    };
+    let state = lease.load().await?.session_controls(session.as_deref(), harness.as_deref(), catalog, cwd, resolved_files).await
+        .operation("Read session controls")?;
+    serde_json::to_string(&state).operation("Serialize session controls")
+}
+
+#[napi]
+pub(crate) async fn session_controls_set(data_dir: String, session: String, selection: String) -> Result<Option<String>> {
+    validate_session_id(&session)?;
+    let selection = parse::<Selection>(&selection)?;
+    let lease = Lease::acquire(data_dir).await?;
+    lease.load().await?.set_session_control(&session, selection).await.operation("Change session settings")
+}

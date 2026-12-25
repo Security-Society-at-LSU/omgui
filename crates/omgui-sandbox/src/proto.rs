@@ -60,9 +60,9 @@ impl Response {
 }
 
 pub fn frame(message: &impl Serialize) -> Vec<u8> {
-    let body = postcard::to_stdvec(message).expect("protocol messages always serialize");
-    let mut out = u32::try_from(body.len()).unwrap_or(u32::MAX).to_le_bytes().to_vec();
-    out.extend(body);
+    let mut out = postcard::to_extend(message, vec![0; 4]).expect("protocol messages always serialize");
+    let len = u32::try_from(out.len() - 4).unwrap_or(u32::MAX);
+    out[..4].copy_from_slice(&len.to_le_bytes());
     out
 }
 

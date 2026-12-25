@@ -1,7 +1,12 @@
-use omgui_settings::app::SandboxSettings;
-use omgui_util::error::{Context, Errc, Error, Result, fail};
-use omgui_util::exec::{NoWindow, run_checked, shell_quote, which};
-use omgui_util::workload::{Owner, track_tokio};
+#[path = "platform/provider.rs"]
+mod platform;
+
+use omgui_settings_api::SandboxSettings;
+use omgui_util_api::error::{Context, Errc, Error, Result, fail};
+use omgui_workload::process::NoWindow;
+use omgui_exec::exec::{run_checked, shell_quote};
+use omgui_exec::program::which;
+use omgui_workload::{Owner, track_tokio};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -14,7 +19,7 @@ use Availability::*;
 
 pub(crate) type Fut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-#[cfg(all(test, any(target_os = "linux", windows)))]
+#[cfg(test)]
 #[path = "real_provider_tests.rs"]
 mod real_provider_tests;
 
@@ -22,7 +27,7 @@ mod real_provider_tests;
 #[path = "docker_tests.rs"]
 mod docker_tests;
 
-omgui_util::str_enum! {
+omgui_util_api::str_enum! {
     pub SandboxKind { Local => "local", Docker => "docker", Firecracker => "firecracker", Vm => "vm", Ssh => "ssh", Peer => "peer" }
 }
 
@@ -64,7 +69,8 @@ pub struct Channel {
     pub writer: Box<dyn AsyncWrite + Send + Unpin>,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Availability {
     Ready,
     NotConfigured,
@@ -85,7 +91,7 @@ pub struct PeerLink {
     pub open: Box<dyn Fn(String) -> Fut<Result<Channel>> + Send + Sync>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Machine {
     pub config: SandboxSettings,
     pub stub: Option<PathBuf>,
@@ -121,13 +127,8 @@ impl Sandbox {
         self
     }
 
-    #[cfg(all(feature = "vm", target_os = "linux", target_arch = "x86_64"))]
-    pub(crate) fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>> {
-        self.child.as_mut().expect("VM provider owns a child").try_wait().map_err(Into::into)
-    }
-
     pub async fn stop(self) -> Result<()> {
-        tokio::spawn(self.stop_owned()).await.map_err(|error| Error::new(Errc::Io, format!("Sandbox cleanup: {error}")))?
+        tokio::spawn(self.stop_owned()).await.map_err(|error| omgui_util_api::error::err(Errc::Io, format!("Sandbox cleanup: {error}")))?
     }
 
     async fn stop_owned(mut self) -> Result<()> {
@@ -165,159 +166,153 @@ impl Drop for Sandbox {
     }
 }
 
-pub(crate) struct Provider {
-    pub(crate) kind: SandboxKind,
-    pub(crate) offered: fn(&Machine) -> bool,
-    pub(crate) describe: fn(&Machine) -> String,
-    pub(crate) probe: fn(Machine) -> Fut<(Availability, String)>,
-    pub(crate) start: fn(Machine, SandboxSpec) -> Fut<Result<Sandbox>>,
-}
-
-pub(crate) fn now<T: Send + 'static>(value: T) -> Fut<T> { Box::pin(std::future::ready(value)) }
-
+const STUB: &str = "omgui-sandbox-stub";
 const NO_STUB: &str = "omgui-sandbox-stub was not found next to the app or on PATH (set OMGUI_SANDBOX_STUB)";
+const NO_BUNDLED_STUB: &str = "Oh My GUI's bundled omgui-sandbox-stub is missing or not executable; reinstall the app";
 const NO_SH: &str = "Git for Windows (sh.exe) was not found; sandbox file sync and file tools need it";
 const REMOTE_STUB_UNSUPPORTED: &str = "the native Windows sandbox stub cannot run on an SSH host";
-const DOCKER_HOST_SUPPORTED: bool = cfg!(any(target_os = "linux", windows));
 const LINUX_STUB: &str = "omgui-sandbox-stub-linux";
 const NO_LINUX_STUB: &str = "Linux sandbox stub missing: install omgui-sandbox-stub-linux beside the app or set OMGUI_SANDBOX_STUB_LINUX";
 
-static PROVIDERS: &[Provider] = &[
-    Provider {
-        kind: SandboxKind::Local,
-        offered: |m| m.stub.is_some() && (!cfg!(windows) || omgui_util::exec::posix_sh().is_some()),
-        describe: |_| "this machine, in the workspace or its isolated checkout; no OS level isolation".into(),
-        probe: |m| now(match m.stub {
-            Some(_) if cfg!(windows) && omgui_util::exec::posix_sh().is_none() => (Unavailable, NO_SH.into()),
-            Some(stub) if omgui_util::exec::is_executable(&stub) => (Ready, format!("Runs on this machine without OS isolation; checkout preference: {}", crate::isolation::backend_name())),
-            _ => (Unavailable, NO_STUB.into()),
-        }),
-        start: |m, spec| Box::pin(local_start(m, spec)),
-    },
-    Provider {
-        kind: SandboxKind::Docker,
-        offered: |m| DOCKER_HOST_SUPPORTED && which("docker").is_some() && docker_stub(m).is_ok(),
-        describe: |m| {
-            let network = if m.config.docker_network { "on" } else { "off" };
-            format!("a Docker container (default image {}; network {network})", m.config.docker_image)
+fn packaged_stub() -> Option<PathBuf> {
+    omgui_exec::program::packaged_companion(&format!("{STUB}{}", std::env::consts::EXE_SUFFIX))
+}
+
+fn missing_stub() -> String {
+    if packaged_stub().is_some() { NO_BUNDLED_STUB } else { NO_STUB }.into()
+}
+
+pub(crate) fn offered(m: &Machine) -> impl Iterator<Item = (SandboxKind, String)> {
+    use SandboxKind::*;
+    SandboxKind::ALL.iter().copied().filter_map(move |kind| {
+        let description = match kind {
+            Local if m.stub.is_some() && platform::shell_available() =>
+                "this machine; no OS-level containment; changes use an isolated Git checkout unless isolation is false".into(),
+            Docker if platform::DOCKER_SUPPORTED && which("docker").is_some() && docker_stub(m).is_ok() => {
+                let network = if m.config.docker_network { "on" } else { "off" };
+                format!("a Docker container (default image {}; network {network})", m.config.docker_image)
+            }
+            #[cfg(feature = "vm")]
+            Firecracker if crate::vm::firecracker_status(m).0 == Ready =>
+                "a Firecracker microVM without network; the workspace is copied in and out".into(),
+            #[cfg(feature = "vm")]
+            Vm if crate::vm::qemu_status(m).0 == Ready =>
+                "a QEMU virtual machine; the workspace is copied in and out".into(),
+            Ssh if platform::SSH_SUPPORTED && which("ssh").is_some() && m.stub.is_some() => match ssh_hosts(&m.config).as_slice() {
+                [] => "an SSH host; set options.host".into(),
+                [only] => format!("the SSH host {only} (options.host may name another)"),
+                hosts => format!("an SSH host; set options.host to one of {}", hosts.join(", ")),
+            },
+            Peer => match peers(m)?.as_slice() {
+                [] => "a peer node that granted sandbox access (none right now); set options.peer".into(),
+                peers => {
+                    let peers: Vec<String> = peers.iter().map(|(key, name)| name.as_ref().map_or_else(|| key.clone(), |name| format!("{key} ({name})"))).collect();
+                    format!("a peer node; set options.peer to one of {}", peers.join(", "))
+                }
+            },
+            _ => return None,
+        };
+        Some((kind, description))
+    })
+}
+
+async fn status(m: &Machine, kind: SandboxKind) -> Option<ProviderStatus> {
+    use SandboxKind::*;
+    let (availability, detail) = match kind {
+        Local => match &m.stub {
+            Some(_) if !platform::shell_available() => (Unavailable, NO_SH.into()),
+            Some(stub) if omgui_exec::program::is_executable(stub) => (Ready, format!("Runs on this machine without OS isolation; checkout preference: {}", crate::isolation::backend_name())),
+            _ => (Unavailable, missing_stub()),
         },
-        probe: |m| Box::pin(docker_probe(m)),
-        start: |m, spec| Box::pin(docker_start(m, spec)),
-    },
-    #[cfg(feature = "vm")]
-    crate::vm::FIRECRACKER,
-    #[cfg(feature = "vm")]
-    crate::vm::QEMU,
-    Provider {
-        kind: SandboxKind::Ssh,
-        offered: |m| !cfg!(windows) && which("ssh").is_some() && m.stub.is_some(),
-        describe: |m| match ssh_hosts(&m.config).as_slice() {
-            [] => "an SSH host; set options.host".into(),
-            [only] => format!("the SSH host {only} (options.host may name another)"),
-            hosts => format!("an SSH host; set options.host to one of {}", hosts.join(", ")),
-        },
-        probe: |m| now(match (cfg!(windows), which("ssh"), &m.stub, &ssh_hosts(&m.config)[..]) {
-            (true, ..) => (Unavailable, REMOTE_STUB_UNSUPPORTED.into()),
+        Docker => docker_probe(m).await,
+        #[cfg(feature = "vm")]
+        Firecracker => crate::vm::firecracker_status(m),
+        #[cfg(feature = "vm")]
+        Vm => crate::vm::qemu_status(m),
+        #[cfg(not(feature = "vm"))]
+        Firecracker | Vm => return None,
+        Ssh => match (platform::SSH_SUPPORTED, which("ssh"), &m.stub, &ssh_hosts(&m.config)[..]) {
+            (false, ..) => (Unavailable, REMOTE_STUB_UNSUPPORTED.into()),
             (_, None, ..) => (Unavailable, "No ssh client is installed".into()),
-            (_, _, None, _) => (Unavailable, NO_STUB.into()),
+            (_, _, None, _) => (Unavailable, missing_stub()),
             (.., []) => (NotConfigured, "Add a host to ~/.ssh/config or the sandbox settings".into()),
             (.., hosts) => (Ready, format!("{}; hosts must run {} on {}", hosts.join(", "), std::env::consts::OS, std::env::consts::ARCH)),
-        }),
-        start: |m, spec| Box::pin(ssh_start(m, spec)),
-    },
-    Provider {
-        kind: SandboxKind::Peer,
-        offered: |m| peers(m).is_some(),
-        describe: |m| match peers(m).unwrap_or_default().as_slice() {
-            [] => "a peer node that granted sandbox access (none right now); set options.peer".into(),
-            peers => {
-                let peers: Vec<String> = peers.iter().map(|(key, name)| name.as_ref().map_or_else(|| key.clone(), |name| format!("{key} ({name})"))).collect();
-                format!("a peer node; set options.peer to one of {}", peers.join(", "))
-            }
         },
-        probe: |m| now(match peers(&m) {
+        Peer => match peers(m) {
             None => (Unavailable, "Peer networking is not running".into()),
             Some(peers) if peers.is_empty() => (NotConfigured, "No peer has granted this device sandbox access".into()),
             Some(peers) => (Ready, peers.into_iter().map(|(key, name)| name.unwrap_or(key)).collect::<Vec<_>>().join(", ")),
-        }),
-        start: |m, spec| Box::pin(peer_start(m, spec)),
-    },
-];
-
-pub(crate) fn offered(machine: &Machine) -> Vec<(SandboxKind, String)> {
-    PROVIDERS.iter().filter(|row| (row.offered)(machine)).map(|row| (row.kind, (row.describe)(machine))).collect()
+        },
+    };
+    Some(ProviderStatus { kind, availability, detail })
 }
 
 pub(crate) async fn probe(machine: Machine) -> Vec<ProviderStatus> {
     let mut statuses = Vec::new();
-    for row in PROVIDERS {
-        let (availability, detail) = (row.probe)(machine.clone()).await;
-        statuses.push(ProviderStatus { kind: row.kind, availability, detail });
+    for &kind in SandboxKind::ALL {
+        if let Some(row) = status(&machine, kind).await { statuses.push(row); }
     }
     statuses
 }
 
 pub(crate) async fn ensure_ready(machine: &Machine, kind: SandboxKind) -> Result<()> {
-    let Some(row) = PROVIDERS.iter().find(|row| row.kind == kind) else {
-        return fail(Errc::Unsupported, format!("no provider for sandbox kind `{kind}`"));
-    };
-    let (availability, detail) = (row.probe)(machine.clone()).await;
-    if availability == Ready { Ok(()) } else { fail(Errc::Unsupported, format!("{kind}: {detail}")) }
+    match status(machine, kind).await {
+        Some(row) if row.availability == Ready => Ok(()),
+        Some(row) => fail(Errc::Unsupported, format!("{kind}: {}", row.detail)),
+        None => fail(Errc::Unsupported, format!("no provider for sandbox kind `{kind}`")),
+    }
 }
 
 pub async fn start(machine: &Machine, kind: SandboxKind, spec: SandboxSpec) -> Result<Sandbox> {
-    let Some(row) = PROVIDERS.iter().find(|row| row.kind == kind) else { return fail(Errc::NotFound, format!("no provider for sandbox kind `{kind}`")) };
-    (row.start)(machine.clone(), spec).await
+    use SandboxKind::*;
+    match kind {
+        Local => Sandbox::process("local", stub_command(stub(machine)?, &spec.workspace, spec.env), WorkspaceMode::Shared, None),
+        Docker => docker_start(machine, spec).await,
+        #[cfg(feature = "vm")]
+        Firecracker => crate::vm::firecracker(machine.clone(), spec).await,
+        #[cfg(feature = "vm")]
+        Vm => crate::vm::qemu(machine, spec),
+        #[cfg(not(feature = "vm"))]
+        Firecracker | Vm => fail(Errc::NotFound, format!("no provider for sandbox kind `{kind}`")),
+        Ssh => ssh_start(machine, spec).await,
+        Peer => peer_start(machine, spec).await,
+    }
 }
 
 pub(crate) fn program(name: &str) -> Result<PathBuf> {
-    which(name).ok_or_else(|| Error::new(Errc::NotFound, format!("{name} is not installed")))
+    which(name).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("{name} is not installed")))
 }
 
-fn stub(machine: &Machine) -> Result<PathBuf> {
-    machine.stub.clone().ok_or_else(|| Error::new(Errc::NotFound, NO_STUB))
+fn stub(machine: &Machine) -> Result<&Path> {
+    machine.stub.as_deref().ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, missing_stub()))
 }
 
 pub(crate) fn find_stub() -> Option<PathBuf> {
-    const STUB: &str = "omgui-sandbox-stub";
+    if let Some(path) = packaged_stub() {
+        return path.is_file().then_some(path);
+    }
     let explicit = std::env::var_os("OMGUI_SANDBOX_STUB").map(PathBuf::from);
     let exe = std::env::current_exe().ok();
     let near = exe.iter().flat_map(|exe| exe.ancestors().skip(1).take(5).map(|dir| dir.join(STUB)));
     explicit.into_iter().chain(near).find_map(which).or_else(|| which(STUB))
 }
 
-fn system_env() -> Vec<(String, String)> {
-    if !cfg!(windows) {
-        return Vec::new();
-    }
-    let mut env: Vec<(String, String)> = ["SystemRoot", "windir", "ComSpec", "PATHEXT"].into_iter().filter_map(|key| Some((key.to_owned(), std::env::var(key).ok()?))).collect();
-    if let Ok(root) = std::env::var("SystemRoot") {
-        let sh = omgui_util::exec::posix_sh().and_then(|sh| sh.parent().map(|dir| format!(";{}", dir.display())));
-        env.push(("PATH".to_owned(), format!(r"{root}\System32;{root}{}", sh.unwrap_or_default())));
-    }
-    env
-}
-
 fn stub_command(stub: &Path, root: &Path, env: Vec<(String, String)>) -> Command {
     let mut cmd = Command::new(stub);
-    cmd.no_window().arg(root).current_dir(root).env_clear().envs(system_env()).envs(env);
+    cmd.no_window().arg(root).current_dir(root).env_clear().envs(platform::system_env()).envs(env);
     cmd
-}
-
-async fn local_start(m: Machine, spec: SandboxSpec) -> Result<Sandbox> {
-    Sandbox::process("local", stub_command(&stub(&m)?, &spec.workspace, spec.env), WorkspaceMode::Shared, None)
 }
 
 const MOUNTED_STUB: &str = "/opt/omgui/omgui-sandbox-stub";
 
 fn docker_stub(machine: &Machine) -> Result<PathBuf> {
-    if !cfg!(windows) { return stub(machine); }
+    if !platform::WINDOWS { return stub(machine).map(Path::to_path_buf); }
     windows_docker_stub(std::env::var_os("OMGUI_SANDBOX_STUB_LINUX").map(PathBuf::from), std::env::current_exe)
 }
 
 fn windows_docker_stub(override_path: Option<PathBuf>, executable: impl FnOnce() -> std::io::Result<PathBuf>) -> Result<PathBuf> {
     let path = override_path.or_else(|| executable().ok().map(|path| path.with_file_name(LINUX_STUB)))
-        .ok_or_else(|| Error::new(Errc::NotFound, NO_LINUX_STUB))?;
+        .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, NO_LINUX_STUB))?;
     if !path.is_absolute() {
         return fail(Errc::InvalidArgument, "OMGUI_SANDBOX_STUB_LINUX must be an absolute path");
     }
@@ -328,7 +323,7 @@ fn windows_docker_stub(override_path: Option<PathBuf>, executable: impl FnOnce()
 }
 
 fn docker_mount(stub: &Path, windows: bool) -> Result<String> {
-    let source = stub.to_str().ok_or_else(|| Error::new(Errc::InvalidArgument, "Docker stub path must be UTF-8"))?;
+    let source = stub.to_str().ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "Docker stub path must be UTF-8"))?;
     let source = if windows {
         let path = source.strip_prefix(r"\\?\").unwrap_or(source);
         if !matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()) {
@@ -341,9 +336,9 @@ fn docker_mount(stub: &Path, windows: bool) -> Result<String> {
 }
 
 fn linux_stub_mount(stub: &Path) -> Result<String> {
-    let path = omgui_util::fs::canonicalize(stub)?;
-    let mount = docker_mount(&path, cfg!(windows))?;
-    if cfg!(windows) { validate_windows_docker_stub(&path)?; }
+    let path = omgui_exec::paths::canonicalize(stub)?;
+    let mount = docker_mount(&path, platform::WINDOWS)?;
+    if platform::WINDOWS { validate_windows_docker_stub(&path)?; }
     Ok(mount)
 }
 
@@ -356,7 +351,7 @@ fn le_u32(bytes: &[u8]) -> u32 {
 }
 
 fn le_u64(bytes: &[u8]) -> u64 {
-    u64::from_le_bytes(bytes[..8].try_into().unwrap())
+    u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])
 }
 
 fn valid_elf_segments(file: &mut std::fs::File, header: &[u8; 64], file_len: u64) -> std::io::Result<bool> {
@@ -435,36 +430,31 @@ fn docker(program: &Path) -> std::process::Command {
 const COMMAND_DEADLINE: Duration = Duration::from_secs(5);
 const CREATE_DEADLINE: Duration = Duration::from_secs(30);
 
-async fn bounded_command(command: Command, label: &str) -> Result<String> {
+async fn docker_output(mut command: std::process::Command, args: &[&str], label: &str) -> Result<String> {
+    command.args(args);
     command_within(command, label, COMMAND_DEADLINE).await
 }
 
-async fn command_within(command: Command, label: &str, deadline: Duration) -> Result<String> {
-    let command = track_tokio(command, Owner::Job(label.to_owned()))?;
+async fn command_within(command: std::process::Command, label: &str, deadline: Duration) -> Result<String> {
+    let command = track_tokio(command.into(), Owner::Job(label.to_owned()))?;
     tokio::time::timeout(deadline, run_checked(command)).await
-        .map_err(|_| Error::new(Errc::Io, format!("{label} did not respond within {} s", deadline.as_secs())))?
+        .map_err(|_| omgui_util_api::error::err(Errc::Io, format!("{label} did not respond within {} s", deadline.as_secs())))?
 }
 
-async fn command_deadline(command: impl Into<omgui_util::workload::Tracked>, label: &str) -> Result<String> {
+async fn command_deadline(command: impl Into<omgui_workload::Tracked>, label: &str) -> Result<String> {
     tokio::time::timeout(COMMAND_DEADLINE, run_checked(command)).await
-        .map_err(|_| Error::new(Errc::Io, format!("{label} did not respond within {} s", COMMAND_DEADLINE.as_secs())))?
-}
-
-async fn docker_cli(program: &Path, args: &[&str]) -> Result<String> {
-    let mut command = Command::from(docker(program));
-    command.args(args);
-    bounded_command(command, "Docker").await
+        .map_err(|_| omgui_util_api::error::err(Errc::Io, format!("{label} did not respond within {} s", COMMAND_DEADLINE.as_secs())))?
 }
 
 async fn docker_endpoint(program: &Path) -> Result<String> {
     let endpoint = if std::env::var_os("DOCKER_CONTEXT").is_none_or(|value| value.is_empty())
         && let Some(host) = std::env::var_os("DOCKER_HOST").filter(|value| !value.is_empty())
     {
-        host.into_string().map_err(|_| Error::new(Errc::InvalidArgument, "DOCKER_HOST must be UTF-8"))?
+        host.into_string().map_err(|_| omgui_util_api::error::err(Errc::InvalidArgument, "DOCKER_HOST must be UTF-8"))?
     } else {
-        docker_cli(program, &["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).await?.trim().to_owned()
+        docker_output(docker(program), &["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], "Docker").await?.trim().to_owned()
     };
-    validate_docker_endpoint(&endpoint, cfg!(windows))?;
+    validate_docker_endpoint(&endpoint, platform::WINDOWS)?;
     Ok(endpoint)
 }
 
@@ -497,7 +487,7 @@ fn valid_image(image: &str) -> bool {
 
 fn docker_platform(info: Result<String>, windows: bool, arch: &str) -> Result<&'static str> {
     let platform = info.map_err(|error| {
-        if windows { Error::new(Errc::Io, format!("Docker engine is not running or unreachable; start Docker Desktop and check its local context: {error}")) } else { error }
+        if windows { omgui_util_api::error::err(Errc::Io, format!("Docker engine is not running or unreachable; start Docker Desktop and check its local context: {error}")) } else { error }
     })?;
     let platform = platform.trim();
     if windows && platform.split_whitespace().next() == Some("windows") {
@@ -512,28 +502,25 @@ fn docker_platform(info: Result<String>, windows: bool, arch: &str) -> Result<&'
 }
 
 async fn docker_engine(program: &Path, endpoint: &str) -> Result<&'static str> {
-    let mut info = Command::from(docker_cmd(program, endpoint));
-    info.args(["info", "--format", "{{.OSType}} {{.Architecture}}"]);
-    docker_platform(bounded_command(info, "Docker daemon").await, cfg!(windows), std::env::consts::ARCH)
+    docker_platform(docker_output(docker_cmd(program, endpoint), &["info", "--format", "{{.OSType}} {{.Architecture}}"], "Docker daemon").await, platform::WINDOWS, std::env::consts::ARCH)
 }
 
-async fn docker_probe(m: Machine) -> (Availability, String) {
-    if !DOCKER_HOST_SUPPORTED { return (Unavailable, "Docker sandboxes need Linux or Docker Desktop on Windows".into()); }
+async fn docker_probe(m: &Machine) -> (Availability, String) {
+    if !platform::DOCKER_SUPPORTED { return (Unavailable, "Docker sandboxes need Linux or Docker Desktop on Windows".into()); }
     let Some(program) = which("docker") else {
-        let message = if cfg!(windows) { "Docker CLI not found; install Docker Desktop and put docker.exe on PATH" } else { "Docker is not installed" };
+        let message = if platform::WINDOWS { "Docker CLI not found; install Docker Desktop and put docker.exe on PATH" } else { "Docker is not installed" };
         return (Unavailable, message.into());
     };
-    if !cfg!(windows) && !m.stub.as_deref().is_some_and(omgui_util::exec::is_executable) {
-        return (Unavailable, NO_STUB.into());
+    if !platform::WINDOWS && !m.stub.as_deref().is_some_and(omgui_exec::program::is_executable) {
+        return (Unavailable, missing_stub());
     }
     if !valid_image(&m.config.docker_image) { return (NotConfigured, "Set a valid Docker image name".into()); }
     let check = async {
         let endpoint = docker_endpoint(&program).await?;
         let expected = docker_engine(&program, &endpoint).await?;
-        if cfg!(windows) { linux_stub_mount(&docker_stub(&m)?)?; }
-        let mut image = Command::from(docker_cmd(&program, &endpoint));
-        image.args(["image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", "--", &m.config.docker_image]);
-        Ok(match bounded_command(image, "Docker image inspect").await {
+        if platform::WINDOWS { linux_stub_mount(&docker_stub(m)?)?; }
+        let image = ["image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", "--", &m.config.docker_image];
+        Ok(match docker_output(docker_cmd(&program, &endpoint), &image, "Docker image inspect").await {
             Ok(platform) if platform.trim() == expected => (Ready, format!("Local Linux daemon and image {} available; the stub starts when a run is requested", m.config.docker_image)),
             Ok(platform) => (NotConfigured, format!("Image {} is {}; use an image for {expected}", m.config.docker_image, platform.trim())),
             Err(error) => (NotConfigured, format!("Cannot inspect image {} locally: {error}. Make the image available before starting a sandbox.", m.config.docker_image)),
@@ -549,7 +536,7 @@ fn docker_rm_request(program: &Path, endpoint: &str, id: &str) -> std::process::
 }
 
 fn is_missing_container(error: &Error) -> bool {
-    let lower = error.msg.to_ascii_lowercase();
+    let lower = error.message.to_ascii_lowercase();
     lower.contains("no such container") || lower.contains("already in progress")
 }
 
@@ -597,19 +584,19 @@ fn docker_create(cmd: &mut std::process::Command, config: &SandboxSettings, spec
     Ok(())
 }
 
-async fn docker_start(m: Machine, spec: SandboxSpec) -> Result<Sandbox> {
-    if !DOCKER_HOST_SUPPORTED { return fail(Errc::Unsupported, "Docker sandboxes need Linux or Docker Desktop on Windows"); }
+async fn docker_start(m: &Machine, spec: SandboxSpec) -> Result<Sandbox> {
+    if !platform::DOCKER_SUPPORTED { return fail(Errc::Unsupported, "Docker sandboxes need Linux or Docker Desktop on Windows"); }
     let program = program("docker")?;
     let endpoint = docker_endpoint(&program).await?;
-    if cfg!(windows) { docker_engine(&program, &endpoint).await?; }
+    if platform::WINDOWS { docker_engine(&program, &endpoint).await?; }
     let mut cmd = docker_cmd(&program, &endpoint);
-    docker_create(&mut cmd, &m.config, &spec, &linux_stub_mount(&docker_stub(&m)?)?)?;
+    docker_create(&mut cmd, &m.config, &spec, &linux_stub_mount(&docker_stub(m)?)?)?;
     tokio::spawn(async move {
-        let created = match command_within(cmd.into(), "Docker container creation", CREATE_DEADLINE).await {
+        let created = match command_within(cmd, "Docker container creation", CREATE_DEADLINE).await {
             Ok(created) => created,
             Err(error) => {
                 if let Err(cleanup) = docker_remove_best_effort(&program, &endpoint, &spec.name).await {
-                    return Err(Error::new(error.code, format!("{error} (cleanup failed: {cleanup})")));
+                    return Err(omgui_util_api::error::err(error.code, format!("{error} (cleanup failed: {cleanup})")));
                 }
                 return Err(error);
             }
@@ -631,27 +618,26 @@ async fn docker_start(m: Machine, spec: SandboxSpec) -> Result<Sandbox> {
                 Err(error)
             }
         }
-    }).await.map_err(|error| Error::new(Errc::Io, format!("Docker startup: {error}")))?
+    }).await.map_err(|error| omgui_util_api::error::err(Errc::Io, format!("Docker startup: {error}")))?
 }
 
 fn ssh_hosts(config: &SandboxSettings) -> Vec<String> {
-    match (&config.ssh_hosts[..], omgui_util::fs::home()) {
-        ([], Some(home)) => omgui_util::ssh::aliases(&home.join(".ssh/config")),
+    match (&config.ssh_hosts[..], omgui_exec::paths::home()) {
+        ([], Some(home)) => omgui_ssh::aliases(&home.join(".ssh/config")),
         (hosts, _) => hosts.to_vec(),
     }
 }
 
-async fn ssh_start(m: Machine, spec: SandboxSpec) -> Result<Sandbox> {
-    let (ssh, local_stub) = (program("ssh")?, stub(&m)?);
+async fn ssh_start(m: &Machine, spec: SandboxSpec) -> Result<Sandbox> {
+    let (ssh, local_stub) = (program("ssh")?, stub(m)?);
     let hosts = ssh_hosts(&m.config);
     let host = match (spec.options.host.as_deref(), hosts.as_slice()) {
         (Some(host), _) => host,
         (None, [only]) => only.as_str(),
         (None, _) => "",
     };
-    if host.is_empty() || host.starts_with('-') {
-        return fail(Errc::InvalidArgument, "ssh: a valid host is required");
-    }
+    Errc::InvalidArgument.reject_if(host.is_empty() || host.starts_with('-'),
+        "ssh: a valid host is required")?;
     let dir = format!("/tmp/omgui-sandbox/{}", spec.name);
     let (q_dir, q_root, q_stub) = (shell_quote(&dir), shell_quote(&format!("{dir}/workspace")), shell_quote(&format!("{dir}/omgui-sandbox-stub")));
     let remote = |script: String| {
@@ -660,7 +646,7 @@ async fn ssh_start(m: Machine, spec: SandboxSpec) -> Result<Sandbox> {
         cmd
     };
     let cleanup = format!("rm -rf -- {q_dir}");
-    let binary = tokio::fs::read(&local_stub).await?;
+    let binary = tokio::fs::read(local_stub).await?;
     let upload = Command::from(remote(format!("umask 077 && mkdir -p -- {q_root} && cat > {q_stub} && chmod 700 -- {q_stub}")));
     let mut upload = track_tokio(upload, Owner::Job("SSH sandbox upload".into()))?;
     upload.command_mut().stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
@@ -680,10 +666,10 @@ fn peers(m: &Machine) -> Option<Peers> {
     m.peers.as_ref().and_then(|link| (link.peers)())
 }
 
-async fn peer_start(m: Machine, spec: SandboxSpec) -> Result<Sandbox> {
+async fn peer_start(m: &Machine, spec: SandboxSpec) -> Result<Sandbox> {
     let Some(peer) = spec.options.peer else { return fail(Errc::InvalidArgument, "peer: peer is required") };
     match &m.peers {
-        Some(link) if peers(&m).unwrap_or_default().iter().any(|(key, _)| *key == peer) => {
+        Some(link) if peers(m).unwrap_or_default().iter().any(|(key, _)| *key == peer) => {
             let channel = (link.open)(peer).await?;
             Ok(Sandbox { channel: Some(channel), mode: WorkspaceMode::Copied, child: None, teardown: None, scratch: None, provider: "peer" })
         }
@@ -694,7 +680,7 @@ async fn peer_start(m: Machine, spec: SandboxSpec) -> Result<Sandbox> {
 pub const PROTOCOL: &str = "omgui-sandbox";
 
 pub async fn serve_stub(channel: Channel, stub: &Path) -> Result<()> {
-    if cfg!(windows) && omgui_util::exec::posix_sh().is_none() { return fail(Errc::NotFound, NO_SH); }
+    if !platform::shell_available() { return fail(Errc::NotFound, NO_SH); }
     let root = tempfile::tempdir()?;
     let mut sandbox = Sandbox::process("peer", stub_command(stub, root.path(), Vec::new()), WorkspaceMode::Copied, None)?;
     let (Channel { mut reader, mut writer }, Channel { reader: mut stdout, writer: mut stdin }) = (channel, sandbox.channel.take().expect("a new sandbox"));

@@ -1,8 +1,11 @@
 pub mod form;
 
-use omgui_core::{DecisionKind as K, DecisionStatus, Dom, ElementKind, Node, NodeId, answer, attr};
+use omgui_core_api::{DecisionStatus, Dom, ElementKind, Node, attr};
+use omgui_core_api::NodeId;
+use omgui_core_api::{DecisionKind as K, answer};
 
 use form::Form;
+use omgui_session_view::session_activity::linked_call;
 
 pub const TIMEOUT_BY: &str = "timeout";
 
@@ -22,9 +25,8 @@ impl Decision {
         }
         let strings = |name: &str| -> Vec<String> { node.attr(name).map(|v| v.str_items().map(str::to_owned).collect()).unwrap_or_default() };
         let attr_text = |name: &str| node.str_attr(name).map(str::to_owned);
-        let named = node.int_attr(attr::CALL).and_then(|id| dom.get(NodeId(u64::try_from(id).ok()?))).filter(|n| n.kind == ElementKind::Call);
-        let call = named.or_else(|| dom.ancestors(node.id).find(|n| n.kind == ElementKind::Call));
-        let kind = node.str_attr(attr::KIND).and_then(K::parse)?;
+        let call = linked_call(dom, node).or_else(|| dom.ancestors(node.id).find(|n| n.kind == ElementKind::Call));
+        let kind = K::parse(node.str_attr(attr::KIND)?)?;
         let tool = call.and_then(|c| c.str_attr(attr::TOOL)).map(str::to_owned);
         let target = call.filter(|_| kind == K::Approval).zip(tool.as_deref()).and_then(|(call, tool)| file_target(dom, call, tool));
         Some(Self {
@@ -51,11 +53,9 @@ impl Decision {
 
     pub fn is_waiting(&self) -> bool { self.status == DecisionStatus::Waiting }
 
-    pub fn approvals(&self) -> Vec<Choice> { APPROVALS.into_iter().filter(|c| c.0 != answer::ALLOW_SESSION || self.options.iter().any(|o| o == answer::ALLOW_SESSION)).collect() }
-
     pub fn approval(&self, value: &str) -> Option<Choice> {
         let c = find(&APPROVALS, value)?;
-        Some(if c.0 == answer::ALLOW_SESSION && self.approvals().len() < 3 { APPROVALS[0] } else { c })
+        Some(if c.0 == answer::ALLOW_SESSION && !self.options.iter().any(|option| option == answer::ALLOW_SESSION) { APPROVALS[0] } else { c })
     }
 
     pub fn default_values(&self) -> Option<Vec<String>> {
@@ -65,6 +65,7 @@ impl Decision {
             K::Question => d.len() == 1 || (d.len() > 1 && self.multi && d.iter().all(|a| self.options.contains(a))),
             K::Plan => matches!(d.as_slice(), [a] if find(&PLANS, a).is_some_and(|c| c.0 != answer::EDIT)),
             K::Form => matches!(d.as_slice(), [json] if serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| v.is_object())),
+            _ => false,
         };
         valid.then(|| d.clone())
     }
@@ -76,17 +77,16 @@ impl Decision {
             K::Plan => find(&PLANS, configured).filter(|c| c.0 != answer::EDIT).map(|c| (c.0.to_owned(), c.0 == answer::REJECT)),
             K::Form => {
                 let Ok(serde_json::Value::Object(overrides)) = serde_json::from_str(configured) else { return None };
-                let defaults = self.fields.as_deref().and_then(|s| Form::parse(s).ok()?.submit()).and_then(|json| serde_json::from_str(&json).ok());
-                let mut values: serde_json::Map<String, serde_json::Value> = defaults.unwrap_or_default();
+                let mut values = self.fields.as_deref().and_then(|s| Form::parse(s).ok()?.defaults()).unwrap_or_default();
                 values.extend(overrides);
                 Some((serde_json::Value::Object(values).to_string(), false))
             }
+            _ => None,
         }
     }
 
     pub fn summary(&self) -> String {
-        let first = self.body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-        let first = self.target.as_deref().unwrap_or(first);
+        let first = self.target.as_deref().unwrap_or_else(|| self.body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(""));
         let lead = if self.kind == K::Approval && self.tool.is_some() { self.tool.as_ref() } else { self.title.as_ref() };
         match lead {
             Some(lead) if first.is_empty() => lead.clone(),
@@ -102,7 +102,7 @@ fn file_target(dom: &Dom, call: &Node, tool: &str) -> Option<String> {
     if !FILE_TOOLS.contains(&tool) {
         return None;
     }
-    let input = dom.children_of_kind(call.id, ElementKind::Input).last()?;
+    let input = dom.children_of_kind(call.id, ElementKind::Input).next_back()?;
     let args: serde_json::Value = serde_json::from_str(&input.text).ok()?;
     ["path", "file_path", "file"].into_iter().find_map(|key| args.get(key)?.as_str().map(str::trim).filter(|path| !path.is_empty())).map(str::to_owned)
 }
@@ -110,15 +110,5 @@ fn file_target(dom: &Dom, call: &Node, tool: &str) -> Option<String> {
 pub type Choice = (&'static str, &'static str, &'static str);
 pub const APPROVALS: [Choice; 3] = [(answer::ALLOW_ONCE, "Allow once", "Allowed"), (answer::ALLOW_SESSION, "Allow for this session", "Allowed for this session"), (answer::DENY, "Deny", "Denied")];
 pub const PLANS: [Choice; 3] = [(answer::APPROVE, "Approve", "Approved"), (answer::EDIT, "Edit", "Approved with edits"), (answer::REJECT, "Reject", "Rejected")];
-pub fn answer_label(value: &str) -> Option<&'static str> { find(&APPROVALS, value).map(|c| c.1) }
 
 pub fn find(choices: &[Choice], value: &str) -> Option<Choice> { choices.iter().copied().find(|c| c.0 == value) }
-
-pub fn presets(kind: K) -> Vec<(&'static str, &'static str)> {
-    match kind {
-        K::Approval => APPROVALS.iter().rev().map(|c| (c.0, c.1)).collect(),
-        K::Question => Vec::new(),
-        K::Plan => vec![(PLANS[2].0, PLANS[2].1), (PLANS[0].0, PLANS[0].1)],
-        K::Form => vec![("{}", "Submit the form's defaults")],
-    }
-}

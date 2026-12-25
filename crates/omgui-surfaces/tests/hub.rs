@@ -1,33 +1,35 @@
-use omgui_contracts_base::surface::{Encoding, Frame, Input, InputEvent, Modifiers, MouseButton, SurfaceMode};
-use omgui_contracts_base::tools::{CallCtx, OutputBlock, ToolOutput, ToolSpec, call};
+use omgui_base_api::surface::{Encoding, Input, InputEvent, Modifiers, MouseButton};
+use omgui_surfaces::stream::Frame;
+use omgui_core_api::SurfaceMode;
+use omgui_tools_api::{CallCtx, OutputBlock, ToolOutput, ToolSpec};
+use omgui_tools::call;
 use omgui_mcp::{Manager, ServerSpec, Status, allow_all};
 use omgui_surfaces::docs::Fonts;
 use omgui_surfaces::pixels::RgbaImage;
 use omgui_surfaces::{HubConfig, HubEvent, McpEndpoint, Origin, SurfaceHub};
-use omgui_util::error::{Errc, Result};
+use omgui_util_api::error::{Errc, Result};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, watch};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
 fn new_hub(dir: &Path, name: &str, width: u32, height: u32, color: [u8; 4]) -> (Arc<SurfaceHub>, PathBuf) {
     let mut config = HubConfig::discover(dir);
     (config.fonts, config.browser) = (Fonts::none(), None);
-    let image = dir.join(name);
     std::fs::create_dir_all(dir).unwrap();
-    std::fs::write(&image, RgbaImage::filled(width, height, color).to_png().unwrap()).unwrap();
+    let image = omgui_fs::testing::fixture_file(dir.join(name), RgbaImage::filled(width, height, color).to_png().unwrap());
     (SurfaceHub::new(config), image)
 }
 
-async fn rfb_server(w: u16, h: u16, rgb: [u8; 3]) -> (String, Arc<Mutex<Vec<u8>>>, oneshot::Sender<()>) {
+async fn rfb_server(w: u16, h: u16, rgb: [u8; 3]) -> (String, watch::Receiver<Vec<u8>>, oneshot::Sender<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
-    let (received, (update, updated)) = (Arc::new(Mutex::new(Vec::new())), oneshot::channel());
-    let sink = received.clone();
+    let (sink, received) = watch::channel(Vec::new());
+    let (update, updated) = oneshot::channel();
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut buf = [0u8; 12];
@@ -43,7 +45,7 @@ async fn rfb_server(w: u16, h: u16, rgb: [u8; 3]) -> (String, Arc<Mutex<Vec<u8>>
         tokio::spawn(async move {
             let mut chunk = [0u8; 256];
             while let Ok(n @ 1..) = rd.read(&mut chunk).await {
-                sink.lock().unwrap().extend_from_slice(&chunk[..n]);
+                sink.send_modify(|bytes| bytes.extend_from_slice(&chunk[..n]));
             }
         });
         if updated.await.is_ok() {
@@ -59,15 +61,6 @@ async fn rfb_server(w: u16, h: u16, rgb: [u8; 3]) -> (String, Arc<Mutex<Vec<u8>>
 
 async fn next_frame(frames: &mut broadcast::Receiver<Arc<Frame>>) -> Arc<Frame> {
     tokio::time::timeout(PATIENCE, frames.recv()).await.expect("a frame in time").unwrap()
-}
-
-async fn wait_until(done: impl Fn() -> bool) {
-    let reached = async {
-        while !done() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    tokio::time::timeout(PATIENCE, reached).await.expect("reached in time");
 }
 
 async fn run(tools: &[ToolSpec], name: &str, args: Value) -> Result<ToolOutput> {
@@ -113,15 +106,19 @@ async fn documents_and_vms_open_list_answer_tools_and_close() {
     assert!(matches!(events.recv().await.unwrap(), HubEvent::Closed { .. }));
 
     assert_eq!(hub.open_vm("no-port", None, None).await.unwrap_err().code, Errc::InvalidArgument);
-    let (address, received, update) = rfb_server(8, 4, [0, 200, 0]).await;
+    let (address, mut received, update) = rfb_server(8, 4, [0, 200, 0]).await;
     let vm = hub.open_vm(&address, None, None).await.unwrap();
     assert_eq!((&vm.origin, vm.info.uri.to_string()), (&Origin::Vm, format!("surface://vm/{address}")));
     let mut frames = vm.surface.frames().unwrap();
     update.send(()).unwrap();
     let frame = next_frame(&mut frames).await;
     assert_eq!((frame.width, frame.height, frame.encoding, &frame.data[..4]), (8, 4, Encoding::Rgba, &[0, 200, 0, 255][..]));
+    vm.surface.request_keyframe().await.unwrap();
+    let key = next_frame(&mut frames).await;
+    assert!(key.keyframe && key.seq > frame.seq && key.data == frame.data);
     run(&tools, "surface_click", json!({ "uri": vm.info.uri.as_str(), "x": 3, "y": 2 })).await.unwrap();
-    wait_until(|| received.lock().unwrap().windows(6).any(|w| w == [5, 1, 0, 3, 0, 2])).await;
+    let click = received.wait_for(|bytes| bytes.windows(6).any(|w| w == [5, 1, 0, 3, 0, 2]));
+    tokio::time::timeout(PATIENCE, click).await.expect("a click in time").unwrap();
     hub.close(&vm.info.uri).await.unwrap();
     let listed = hub.list().await;
     assert_eq!((listed.len(), listed[0].open, &listed[0].origin), (1, false, &Origin::Vm));
@@ -130,6 +127,16 @@ async fn documents_and_vms_open_list_answer_tools_and_close() {
 fn http_spec(name: &str, url: String, token: &str) -> ServerSpec {
     let headers = vec![("Authorization".to_owned(), format!("Bearer {token}"))];
     ServerSpec::new(name, omgui_mcp::http(url, headers).unwrap()).unwrap()
+}
+
+async fn connect(endpoint: &McpEndpoint, routes: &[(&str, &str, &str)]) -> Manager {
+    let manager = Manager::new(omgui_mcp::Options::default()).unwrap();
+    for &(name, server, token) in routes {
+        manager.add(http_spec(name, endpoint.url(server), token)).unwrap();
+        let mut status = manager.watch(name).unwrap();
+        tokio::time::timeout(PATIENCE, status.wait_for(|s| matches!(s, Status::Running))).await.unwrap().unwrap();
+    }
+    manager
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -141,16 +148,11 @@ async fn the_mcp_endpoint_declares_surfaces_and_a_second_hub_opens_them() {
     let vm = hub.open_vm(&address, None, None).await.unwrap();
     update.send(()).unwrap();
 
-    let endpoint = McpEndpoint::start(hub.clone()).await.unwrap();
+    let endpoint = McpEndpoint::start(hub.clone(), omgui_mcp::HttpServer).await.unwrap();
     let names: Vec<_> = endpoint.specs(None).into_iter().map(|s| s.name).collect();
     assert_eq!(names, ["surface-browser", "surface-docs", "surface-vm"]);
-    let manager = Manager::new(omgui_mcp::Options::default()).unwrap();
-    for server in ["docs", "vm"] {
-        let name = format!("surface-{server}");
-        manager.add(http_spec(&name, endpoint.url(server), endpoint.token())).unwrap();
-        let mut status = manager.watch(&name).unwrap();
-        tokio::time::timeout(PATIENCE, status.wait_for(|s| matches!(s, Status::Running))).await.unwrap().unwrap();
-    }
+    let token = endpoint.token();
+    let manager = connect(&endpoint, &[("surface-docs", "docs", token), ("surface-vm", "vm", token)]).await;
     let docs_tools: Vec<String> = manager.tools("surface-docs", &allow_all).unwrap().into_iter().map(|t| t.name.to_string()).collect();
     assert!(docs_tools.contains(&"surface_document_data".to_owned()) && !docs_tools.contains(&"surface_click".to_owned()));
     let declared = manager.surfaces("surface-docs").await.unwrap();
@@ -193,8 +195,7 @@ fn the_virtual_display_says_it_needs_linux_elsewhere() {
 async fn surface_ownership_filters_list_and_rejects_other_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let (hub, img_a) = new_hub(dir.path(), "a.png", 8, 8, [10, 20, 30, 255]);
-    let img_u = dir.path().join("u.png");
-    std::fs::write(&img_u, RgbaImage::filled(8, 8, [40, 50, 60, 255]).to_png().unwrap()).unwrap();
+    let img_u = omgui_fs::testing::fixture_file(dir.path().join("u.png"), RgbaImage::filled(8, 8, [40, 50, 60, 255]).to_png().unwrap());
 
     let mut events = hub.events();
     let doc_a = hub.open_document(&img_a, Some("s1".into())).await.unwrap();
@@ -221,21 +222,19 @@ async fn surface_ownership_filters_list_and_rejects_other_sessions() {
     hub.close(&vm.info.uri).await.unwrap();
     call(&tools, CallCtx { session_id: "s2".into(), ..Default::default() }, "surface_screenshot", json!({ "uri": vm.info.uri.as_str() })).await.unwrap();
     assert_eq!(hub.opened(&vm.info.uri).unwrap().owner.as_deref(), Some("s2"));
+    let denied = hub.open_vm(&address, Some("replacement".into()), Some("s1".into())).await.unwrap_err();
+    assert_eq!(denied.code, Errc::Rejected);
+    assert_eq!(hub.opened(&vm.info.uri).unwrap().owner.as_deref(), Some("s2"));
 
-    let endpoint = McpEndpoint::start(hub.clone()).await.unwrap();
+    let endpoint = McpEndpoint::start(hub.clone(), omgui_mcp::HttpServer).await.unwrap();
     let token_of = |owner| match &endpoint.specs(owner)[0].transport {
-        omgui_contracts_account::McpTransport::Http { headers, .. } => headers["Authorization"].strip_prefix("Bearer ").unwrap().to_owned(),
+        omgui_account_api::McpTransport::Http { headers, .. } => headers["Authorization"].strip_prefix("Bearer ").unwrap().to_owned(),
         _ => panic!("expected http transport"),
     };
     let (tok_s1, tok_s2) = (token_of(Some("s1")), token_of(Some("s2")));
     assert_eq!(tok_s1, token_of(Some("s1")));
     assert_ne!(tok_s1, tok_s2);
-    let manager = Manager::new(omgui_mcp::Options::default()).unwrap();
-    for (name, tok) in [("s1-docs", &tok_s1), ("s2-docs", &tok_s2)] {
-        manager.add(http_spec(name, endpoint.url("docs"), tok)).unwrap();
-        let mut status = manager.watch(name).unwrap();
-        tokio::time::timeout(PATIENCE, status.wait_for(|s| matches!(s, Status::Running))).await.unwrap().unwrap();
-    }
+    let manager = connect(&endpoint, &[("s1-docs", "docs", &tok_s1), ("s2-docs", "docs", &tok_s2)]).await;
     let s1_uris: Vec<_> = manager.surfaces("s1-docs").await.unwrap().into_iter().map(|(u, _)| u).collect();
     let s2_uris: Vec<_> = manager.surfaces("s2-docs").await.unwrap().into_iter().map(|(u, _)| u).collect();
     assert!(s1_uris.contains(&doc_a.info.uri) && s1_uris.contains(&doc_u.info.uri));

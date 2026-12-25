@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import type {WorkloadGroup, WorkloadPressure, WorkloadSnapshot} from '../shared/processManager';
+import type {WorkloadGroup, WorkloadPressure, WorkloadSnapshot} from '../shared/api';
 import {
+  activeStop,
   computeCpuPercent,
+  cpuByGroup,
   defaultSortDirection,
-  filterWorkloadRows,
   formatAdmission,
   formatBytes,
   formatCgroupPressure,
@@ -13,9 +14,9 @@ import {
   formatLargestWorkload,
   formatPressureDetails,
   formatPressureSummary,
-  groupCpuPercent,
   groupStateTone,
   ownerKindLabel,
+  readWorkloads,
   sortWorkloadRows,
   type WorkloadRow,
 } from './processManagerModel';
@@ -175,6 +176,31 @@ test('uses the active cgroup charge leader, not RSS or an exited group, and only
   }
 });
 
+test('keeps workload readings when sharing fails and drops tickets for vanished or exited groups', async () => {
+  const group = makeGroup('8', 'Build');
+  const sample: WorkloadSnapshot = {
+    sampledMs: 1000, sampledAtUnixMs: 1000, pressure: basePressure, admission: null,
+    protection: {kind: 'active', limits: {tasks: 100, memoryHigh: 1800, memoryMax: 2000, cpuPercent: 400}},
+    largestGroupId: null, total: group.usage, groups: [group],
+  };
+  const failure = new Error('sharing unavailable');
+  assert.deepEqual(await readWorkloads({
+    processManagerSnapshot: async () => sample,
+    processManagerRustStatus() { throw failure; },
+  }), [{status: 'fulfilled', value: sample}, {status: 'rejected', reason: failure}]);
+  const rust = {state: 'off' as const, executable: null, workspaces: [], servers: 0, consumers: 0, reason: '', environmentOverride: false};
+  const snapshotError = new Error('snapshot unavailable');
+  assert.deepEqual(await readWorkloads({
+    processManagerSnapshot: () => Promise.reject(snapshotError),
+    processManagerRustStatus: async () => rust,
+  }), [{status: 'rejected', reason: snapshotError}, {status: 'fulfilled', value: rust}]);
+  const ticket = {groupId: group.id, label: group.label, ticket: 'abc'};
+  assert.equal(activeStop(sample, ticket), ticket);
+  assert.equal(activeStop({...sample, groups: []}, ticket), undefined);
+  assert.equal(activeStop({...sample, protection: {kind: 'unavailable', reason: 'offline'}}, ticket), undefined);
+  assert.equal(activeStop({...sample, groups: [{...group, usage: {...group.usage, tasks: 0}}]}, ticket), undefined);
+});
+
 test('computes total and per-group CPU percent across active snapshots', () => {
   const prev: WorkloadSnapshot = {
     sampledMs: 1_000,
@@ -194,10 +220,11 @@ test('computes total and per-group CPU percent across active snapshots', () => {
     groups: [makeGroup('5', 'Job: A', {usage: {...prev.groups[0].usage, cpuUsec: 1_500_000}})],
   };
 
-  assert.equal(groupCpuPercent(next, prev, null), 100);
-  assert.equal(groupCpuPercent(next, prev, '5'), 50);
-  assert.equal(groupCpuPercent(next, prev, '99'), null);
-  assert.equal(groupCpuPercent(next, null, '5'), null);
+  const cpu = cpuByGroup(next, prev);
+  assert.equal(cpu(null), 100);
+  assert.equal(cpu('5'), 50);
+  assert.equal(cpu('99'), null);
+  assert.equal(cpuByGroup(next)('5'), null);
 });
 
 test('filters and deterministically sorts workload rows across keys and directions', () => {
@@ -230,7 +257,7 @@ test('filters and deterministically sorts workload rows across keys and directio
   assert.equal(groupStateTone(session), 'normal');
 
   assert.deepEqual(
-    filterWorkloadRows(rows, 'terminal').map(r => r.group.id),
+    sortWorkloadRows(rows, 'cpu', 'desc', 'terminal').map(r => r.group.id),
     ['2'],
   );
   assert.deepEqual(

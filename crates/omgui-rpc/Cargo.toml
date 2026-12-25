@@ -1,0 +1,32 @@
+[package]
+name = "omgui-rpc"
+description = "Framed stdio transport, subprocess lifecycle and executable probes"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+omgui-workload.workspace = true
+omgui-harness-api.workspace = true
+omgui-exec = { workspace = true, features = ["process"] }
+omgui-util-api.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+process-wrap = { version = "11", default-features = false, features = ["tokio1"] }
+scopeguard = "1"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[features]
+testing = []
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true

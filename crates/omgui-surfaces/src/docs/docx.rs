@@ -76,8 +76,8 @@ pub struct DocxDoc {
 
 #[derive(Copy, Clone, Debug)]
 enum Op {
-    Text { x: f32, y: f32, size: f32, block: usize, cell: Option<(usize, usize)>, start: usize, end: usize },
-    Marker { x: f32, y: f32, size: f32, block: usize },
+    Paragraph { x: f32, y: f32, size: f32, block: usize, first: usize, offset: usize, start: usize, end: usize },
+    Cell { x: f32, y: f32, size: f32, block: usize, row: usize, col: usize, start: usize, end: usize },
     Border { x: f32, y: f32, w: f32, h: f32 },
 }
 
@@ -86,53 +86,50 @@ impl DocxDoc {
         let docx = std::panic::catch_unwind(|| docx_rs::read_docx(bytes))
             .map_err(|_| invalid(Format::Docx, "malformed document part"))?
             .map_err(|e| invalid(Format::Docx, e))?;
-        let (styles, numberings, no_underline) = (&docx.styles, &docx.numberings, docx_rs::Underline::new("none"));
-        let mut reader = Reader { styles, numberings, counters: HashMap::new(), no_underline };
+        let styles = docx.styles.styles.iter().rev().map(|style| {
+            let parent = style.based_on.as_ref().and_then(serialized_str);
+            (style.style_id.as_str(), (style, parent))
+        }).collect();
+        let mut reader = Reader { styles, numberings: &docx.numberings, counters: HashMap::new(), no_underline: docx_rs::Underline::new("none") };
         let outline = Outline { blocks: reader.blocks(&docx.document.children) };
         let (page, margins) = section_geometry(&docx.document.section_property);
-        let pages = layout(&outline, page, margins, &Fonts::none(), DocTypography::default().body);
+        let pages = layout(&outline, page, margins, DocTypography::default().body);
         Ok(Self { outline, page, margins, pages })
     }
 
     pub fn text(&self) -> String {
-        (self.outline.blocks.iter())
-            .map(|block| match block {
-                Block::Paragraph(p) => Cow::Borrowed(p.text.as_str()),
-                Block::Table(t) => Cow::Owned(table_text(t)),
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        let blocks = self.outline.blocks.iter().map(|block| match block {
+            Block::Paragraph(p) => Cow::Borrowed(p.text.as_str()),
+            Block::Table(t) => Cow::Owned(table_text(t)),
+        });
+        super::join_text(blocks, "\n")
     }
 
     fn draw_op(&self, canvas: &mut Canvas, fonts: &Fonts, scale: f32, opts: &RenderOpts, op: &Op) {
         let s = |v: f32| v * scale;
         match *op {
             Op::Border { x, y, w, h } => canvas.stroke_rect(s(x), s(y), s(w), s(h), scale, opts.palette.rule),
-            Op::Marker { x, y, size, block } => {
-                if let Some(Block::Paragraph(Paragraph { list: Some(item), .. })) = self.outline.blocks.get(block) {
-                    draw_segment(canvas, fonts, opts.text(s(size)), s(x), s(y), &item.marker, false);
+            Op::Paragraph { x, y, size, block, first, offset, start, end } => {
+                let Some(Block::Paragraph(p)) = self.outline.blocks.get(block) else { return };
+                let (style, y) = (opts.text(s(size)), s(y));
+                if start == 0 && let Some(item) = &p.list {
+                    draw_segment(canvas, fonts, style, s(x - LIST_INDENT), y, &item.marker, false);
+                }
+                let (mut caret, mut run_start) = (s(x), offset);
+                for run in &p.runs[first..] {
+                    if run_start > end { break; }
+                    let (a, b) = (start.max(run_start), end.min(run_start + run.text.len()));
+                    run_start += run.text.len();
+                    if let Some(segment) = p.text.get(a..b) {
+                        let style = style.bold(p.heading_level.is_some() || run.bold);
+                        caret += draw_segment(canvas, fonts, style, caret, y, segment, run.underline);
+                    }
                 }
             }
-            Op::Text { x, y, size, block, cell, start, end } => {
-                let (style, y) = (opts.text(s(size)), s(y));
-                match (self.outline.blocks.get(block), cell) {
-                    (Some(Block::Paragraph(p)), None) => {
-                        let (mut caret, mut run_start) = (s(x), 0);
-                        for run in &p.runs {
-                            let (a, b) = (start.max(run_start), end.min(run_start + run.text.len()));
-                            run_start += run.text.len();
-                            if let Some(segment) = p.text.get(a..b) {
-                                let style = style.bold(p.heading_level.is_some() || run.bold);
-                                caret += draw_segment(canvas, fonts, style, caret, y, segment, run.underline);
-                            }
-                        }
-                    }
-                    (Some(Block::Table(t)), Some((row, col))) => {
-                        if let Some(line) = t.rows.get(row).and_then(|r| r.get(col)).and_then(|c| c.get(start..end)) {
-                            draw_segment(canvas, fonts, style, s(x), y, line, false);
-                        }
-                    }
-                    _ => {}
+            Op::Cell { x, y, size, block, row, col, start, end } => {
+                let Some(Block::Table(t)) = self.outline.blocks.get(block) else { return };
+                if let Some(line) = t.rows.get(row).and_then(|r| r.get(col)).and_then(|c| c.get(start..end)) {
+                    draw_segment(canvas, fonts, opts.text(s(size)), s(x), s(y), line, false);
                 }
             }
         }
@@ -157,14 +154,9 @@ impl Paged for DocxDoc {
     }
 
     fn render(&self, index: usize, scale: f32, fonts: &Fonts, opts: &RenderOpts) -> Result<Rgba> {
-        let custom_pages;
-        let pages = if opts.typography.body == DocTypography::default().body {
-            &self.pages
-        } else {
-            custom_pages = layout(&self.outline, self.page, self.margins, &Fonts::none(), opts.typography.body);
-            &custom_pages
-        };
-        let ops = page_at(pages, index)?;
+        let custom = (opts.typography.body != DocTypography::default().body)
+            .then(|| layout(&self.outline, self.page, self.margins, opts.typography.body));
+        let ops = page_at(custom.as_deref().unwrap_or(&self.pages), index)?;
         let (width, height) = self.page.pixels(scale);
         let mut canvas = Canvas::new(width, height, opts.palette.page);
         for op in ops {
@@ -191,7 +183,7 @@ fn draw_segment(canvas: &mut Canvas, fonts: &Fonts, style: TextStyle, x: f32, y:
 }
 
 fn table_text(table: &Table) -> String {
-    table.rows.iter().map(|row| row.join("\t")).collect::<Vec<_>>().join("\n")
+    super::join_text(table.rows.iter().map(|row| row.join("\t")), "\n")
 }
 
 fn section_geometry(section: &docx_rs::SectionProperty) -> (PageSize, Margins) {
@@ -215,7 +207,8 @@ fn section_geometry(section: &docx_rs::SectionProperty) -> (PageSize, Margins) {
 }
 
 fn serialized_str<T: serde::Serialize>(value: &T) -> Option<String> {
-    serde_json::to_value(value).ok()?.as_str().map(str::to_owned)
+    let serde_json::Value::String(s) = serde_json::to_value(value).ok()? else { return None };
+    Some(s)
 }
 
 fn heading_level_of(label: &str) -> Option<u8> {
@@ -228,26 +221,9 @@ fn heading_level_of(label: &str) -> Option<u8> {
 }
 
 fn format_number(n: u32, format: &str) -> String {
-    const NUMERALS: [(u32, &str); 13] = [
-        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"),
-        (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
-    ];
     match format {
-        "lowerLetter" | "upperLetter" if n > 0 => {
-            let letter = char::from(b'a' + ((n - 1) % 26) as u8);
-            let letters: String = std::iter::repeat_n(letter, ((n - 1) / 26 + 1) as usize).collect();
-            if format == "upperLetter" { letters.to_ascii_uppercase() } else { letters }
-        }
-        "lowerRoman" | "upperRoman" if n > 0 => {
-            let (mut rest, mut roman) = (n, String::new());
-            for (value, numeral) in NUMERALS {
-                while rest >= value {
-                    roman.push_str(numeral);
-                    rest -= value;
-                }
-            }
-            if format == "upperRoman" { roman } else { roman.to_ascii_lowercase() }
-        }
+        "lowerLetter" | "upperLetter" if n > 0 => super::ooxml::letters(n, format == "upperLetter"),
+        "lowerRoman" | "upperRoman" if n > 0 => super::ooxml::roman(n, format == "upperRoman"),
         "decimalZero" => format!("{n:02}"),
         _ => n.to_string(),
     }
@@ -277,7 +253,7 @@ fn each_run<'d>(children: &'d [docx_rs::ParagraphChild], f: &mut dyn FnMut(&'d d
 }
 
 struct Reader<'a> {
-    styles: &'a docx_rs::Styles,
+    styles: HashMap<&'a str, (&'a docx_rs::Style, Option<String>)>,
     numberings: &'a docx_rs::Numberings,
     counters: HashMap<usize, [Option<u32>; LIST_LEVELS]>,
     no_underline: docx_rs::Underline,
@@ -290,16 +266,16 @@ impl<'a> Reader<'a> {
         for child in children {
             match child {
                 D::Paragraph(p) => out.push(Block::Paragraph(self.paragraph(p))),
-                D::Table(t) => out.push(Block::Table(self.table(t))),
+                D::Table(t) => out.push(Block::Table(Self::table(t))),
                 D::StructuredDataTag(sdt) => sdt_leaves(sdt, &mut |leaf| match leaf {
                     SdtChild::Paragraph(p) => out.push(Block::Paragraph(self.paragraph(p))),
-                    SdtChild::Table(t) => out.push(Block::Table(self.table(t))),
+                    SdtChild::Table(t) => out.push(Block::Table(Self::table(t))),
                     _ => {}
                 }),
                 D::TableOfContents(toc) => {
                     out.extend(toc.before_contents.iter().chain(&toc.after_contents).map(|content| match content {
                         TocContent::Paragraph(p) => Block::Paragraph(self.paragraph(p)),
-                        TocContent::Table(t) => Block::Table(self.table(t)),
+                        TocContent::Table(t) => Block::Table(Self::table(t)),
                     }));
                 }
                 _ => {}
@@ -310,13 +286,14 @@ impl<'a> Reader<'a> {
 
     fn paragraph(&mut self, p: &docx_rs::Paragraph) -> Paragraph {
         let style = p.property.style.as_ref().map(|s| s.val.as_str());
-        let (runs, page_break_after) = self.runs(p);
+        let (mut runs, mut page_break_after) = (Vec::new(), false);
+        each_run(&p.children, &mut |r| runs.extend(self.run(r, style, &mut page_break_after)));
         let numbering = (p.property.numbering_property.as_ref())
             .or_else(|| self.style_chain(style).find_map(|s| s.paragraph_property.numbering_property.as_ref()));
         Paragraph {
             style: style.map(str::to_owned),
             heading_level: style.and_then(|id| {
-                let name = self.styles.find_style_by_id(id).and_then(|style| serialized_str(&style.name));
+                let name = self.styles.get(id).and_then(|(style, _)| serialized_str(&style.name));
                 name.and_then(|name| heading_level_of(&name)).or_else(|| heading_level_of(id))
             }),
             list: numbering.and_then(|np| self.list_item(np)),
@@ -327,16 +304,8 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn runs(&self, p: &docx_rs::Paragraph) -> (Vec<Run>, bool) {
-        let style = p.property.style.as_ref().map(|s| s.val.as_str());
-        let (mut runs, mut page_break) = (Vec::new(), false);
-        each_run(&p.children, &mut |r| runs.extend(self.run(r, style, &mut page_break)));
-        (runs, page_break)
-    }
-
-    fn run(&self, r: &docx_rs::Run, paragraph_style: Option<&str>, page_break: &mut bool) -> Option<Run> {
+    fn append_text(r: &docx_rs::Run, text: &mut String, page_break: &mut bool) {
         use docx_rs::RunChild as R;
-        let mut text = String::new();
         for child in &r.children {
             match child {
                 R::Text(t) => text.push_str(&t.text),
@@ -349,32 +318,36 @@ impl<'a> Reader<'a> {
                 _ => {}
             }
         }
+    }
+
+    fn run(&self, r: &docx_rs::Run, paragraph_style: Option<&str>, page_break: &mut bool) -> Option<Run> {
+        let mut text = String::new();
+        Self::append_text(r, &mut text, page_break);
         if text.is_empty() {
             return None;
         }
         let rp = &r.run_property;
-        let inherited =
-            self.style_chain(rp.style.as_ref().map(|s| s.val.as_str())).chain(self.style_chain(paragraph_style));
-        let flag = |get: &dyn Fn(&docx_rs::RunProperty) -> Option<bool>| {
-            get(rp).or_else(|| inherited.clone().find_map(|s| get(&s.run_property))).unwrap_or(false)
-        };
+        let inherited = self.style_chain(rp.style.as_ref().map(|s| s.val.as_str())).chain(self.style_chain(paragraph_style));
+        let (mut bold, mut italic, mut underline) = (rp.bold.as_ref(), rp.italic.as_ref(), rp.underline.as_ref());
+        for style in inherited {
+            if bold.is_some() && italic.is_some() && underline.is_some() { break; }
+            let property = &style.run_property;
+            bold = bold.or(property.bold.as_ref());
+            italic = italic.or(property.italic.as_ref());
+            underline = underline.or(property.underline.as_ref());
+        }
         Some(Run {
             text,
-            bold: flag(&|p| p.bold.as_ref().map(|b| *b == docx_rs::Bold::new())),
-            italic: flag(&|p| p.italic.as_ref().map(|i| *i == docx_rs::Italic::new())),
-            underline: flag(&|p| p.underline.as_ref().map(|u| *u != self.no_underline)),
+            bold: bold == Some(&docx_rs::Bold::new()),
+            italic: italic == Some(&docx_rs::Italic::new()),
+            underline: underline.is_some_and(|u| *u != self.no_underline),
         })
     }
 
-    fn style_chain(&self, id: Option<&str>) -> impl Iterator<Item = &'a docx_rs::Style> + Clone + use<'a> {
-        let styles = self.styles;
-        let mut next = id.and_then(|id| styles.find_style_by_id(id));
-        std::iter::from_fn(move || {
-            let style = next?;
-            next = style.based_on.as_ref().and_then(serialized_str).and_then(|base| styles.find_style_by_id(&base));
-            Some(style)
-        })
-        .take(MAX_STYLE_DEPTH)
+    fn style_chain(&self, id: Option<&str>) -> impl Iterator<Item = &'a docx_rs::Style> + '_ {
+        let first = id.and_then(|id| self.styles.get(id));
+        std::iter::successors(first, move |(_, parent)| self.styles.get(parent.as_deref()?))
+            .take(MAX_STYLE_DEPTH).map(|(style, _)| *style)
     }
 
     fn list_item(&mut self, np: &docx_rs::NumberingProperty) -> Option<ListItem> {
@@ -421,45 +394,42 @@ impl<'a> Reader<'a> {
         Some(ListItem { num_id, level: level as u8, marker })
     }
 
-    fn table(&self, t: &docx_rs::Table) -> Table {
+    fn table(t: &docx_rs::Table) -> Table {
         let rows = (t.rows.iter())
             .map(|docx_rs::TableChild::TableRow(row)| {
-                row.cells.iter().map(|docx_rs::TableRowChild::TableCell(cell)| self.cell_text(cell)).collect()
+                row.cells.iter().map(|docx_rs::TableRowChild::TableCell(cell)| Self::cell_text(cell)).collect()
             })
             .collect();
         Table { rows }
     }
 
-    fn cell_text(&self, cell: &docx_rs::TableCell) -> String {
+    fn cell_text(cell: &docx_rs::TableCell) -> String {
         use docx_rs::TableCellContent as C;
-        let plain = |p: &docx_rs::Paragraph| self.runs(p).0.into_iter().map(|r| r.text).collect::<String>();
-        (cell.children.iter())
-            .map(|content| match content {
-                C::Paragraph(p) => plain(p),
-                C::Table(t) => table_text(&self.table(t)),
-                C::StructuredDataTag(sdt) => {
-                    let mut out = String::new();
-                    sdt_leaves(sdt, &mut |leaf| match leaf {
-                        SdtChild::Paragraph(p) => out.push_str(&plain(p)),
-                        SdtChild::Table(t) => out.push_str(&table_text(&self.table(t))),
-                        _ => {}
-                    });
-                    out
-                }
-                C::TableOfContents(_) => String::new(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut out = String::new();
+        let plain = |p: &docx_rs::Paragraph, out: &mut String| {
+            let mut page_break = false;
+            each_run(&p.children, &mut |r| Self::append_text(r, out, &mut page_break));
+        };
+        for (i, child) in cell.children.iter().enumerate() {
+            if i > 0 { out.push('\n'); }
+            match child {
+                C::Paragraph(p) => plain(p, &mut out),
+                C::Table(t) => out.push_str(&table_text(&Self::table(t))),
+                C::StructuredDataTag(sdt) => sdt_leaves(sdt, &mut |leaf| match leaf {
+                    SdtChild::Paragraph(p) => plain(p, &mut out),
+                    SdtChild::Table(t) => out.push_str(&table_text(&Self::table(t))),
+                    _ => {}
+                }),
+                C::TableOfContents(_) => {}
+            }
+        }
+        out
     }
 }
 
-fn span(source: &str, line: &str) -> (usize, usize) {
-    let start = (line.as_ptr() as usize).saturating_sub(source.as_ptr() as usize);
-    (start, start + line.len())
-}
-
-struct Layout<'f> {
-    fonts: &'f Fonts,
+struct Layout {
+    fonts: Fonts,
+    ops: Vec<Op>,
     body_size: f32,
     pages: Vec<Vec<Op>>,
     margins: Margins,
@@ -468,9 +438,9 @@ struct Layout<'f> {
     y: f32,
 }
 
-impl Layout<'_> {
+impl Layout {
     fn new_page(&mut self) {
-        self.pages.push(Vec::new());
+        self.pages.push(std::mem::take(&mut self.ops));
         self.y = self.margins.top;
     }
 
@@ -482,18 +452,8 @@ impl Layout<'_> {
         self.y - height
     }
 
-    fn push(&mut self, op: Op) {
-        if let Some(page) = self.pages.last_mut() {
-            page.push(op);
-        }
-    }
-
-    fn page_is_empty(&self) -> bool {
-        self.pages.last().is_none_or(Vec::is_empty)
-    }
-
     fn paragraph(&mut self, block: usize, p: &Paragraph) {
-        if p.page_break_before && !self.page_is_empty() {
+        if p.page_break_before && !self.ops.is_empty() {
             self.new_page();
         }
         let heading = p.heading_level.is_some();
@@ -506,14 +466,15 @@ impl Layout<'_> {
         let width = (self.width - indent).max(size);
         let line_height = self.fonts.line_height(size);
         let x = self.margins.left + indent;
-        for (i, line) in self.fonts.wrap(&p.text, size, heading, width).into_iter().enumerate() {
+        let (mut first, mut offset) = (0, 0);
+        for (start, end) in self.fonts.line_spans(&p.text, size, heading, width) {
             let y = self.advance(line_height);
-            if i == 0 && p.list.is_some() {
-                self.push(Op::Marker { x: x - LIST_INDENT, y, size, block });
-            }
-            if !line.is_empty() {
-                let (start, end) = span(&p.text, line);
-                self.push(Op::Text { x, y, size, block, cell: None, start, end });
+            if start < end || (start == 0 && p.list.is_some()) {
+                while let Some(run) = p.runs.get(first) && offset + run.text.len() < start {
+                    offset += run.text.len();
+                    first += 1;
+                }
+                self.ops.push(Op::Paragraph { x, y, size, block, first, offset, start, end });
             }
         }
         self.y += size * 0.5;
@@ -532,17 +493,16 @@ impl Layout<'_> {
         let size = self.body_size;
         let line_height = self.fonts.line_height(size);
         for (r, row) in t.rows.iter().enumerate() {
-            let lines: Vec<Vec<&str>> = row.iter().map(|cell| self.fonts.wrap(cell, size, false, text_width)).collect();
+            let lines: Vec<_> = row.iter().map(|cell| self.fonts.line_spans(cell, size, false, text_width)).collect();
             let row_height = lines.iter().map(Vec::len).max().unwrap_or(1).max(1) as f32 * line_height + 2.0 * CELL_PADDING;
             let y = self.advance(row_height);
             for c in 0..cols {
                 let x = self.margins.left + c as f32 * col_width;
-                self.push(Op::Border { x, y, w: col_width, h: row_height });
-                let (Some(cell), Some(cell_lines)) = (row.get(c), lines.get(c)) else { continue };
-                for (i, line) in cell_lines.iter().enumerate().filter(|(_, line)| !line.is_empty()) {
-                    let (start, end) = span(cell, line);
+                self.ops.push(Op::Border { x, y, w: col_width, h: row_height });
+                let Some(cell_lines) = lines.get(c) else { continue };
+                for (i, &(start, end)) in cell_lines.iter().enumerate().filter(|(_, (a, b))| a < b) {
                     let (x, y) = (x + CELL_PADDING, y + CELL_PADDING + i as f32 * line_height);
-                    self.push(Op::Text { x, y, size, block, cell: Some((r, c)), start, end });
+                    self.ops.push(Op::Cell { x, y, size, block, row: r, col: c, start, end });
                 }
             }
         }
@@ -550,18 +510,18 @@ impl Layout<'_> {
     }
 }
 
-fn layout(outline: &Outline, page: PageSize, margins: Margins, fonts: &Fonts, body_size: f32) -> Vec<Vec<Op>> {
+fn layout(outline: &Outline, page: PageSize, margins: Margins, body_size: f32) -> Vec<Vec<Op>> {
     let width = (page.width - margins.left - margins.right).max(1.0);
     let bottom = page.height - margins.bottom;
-    let mut layout = Layout { fonts, body_size, pages: vec![Vec::new()], margins, width, bottom, y: margins.top };
+    let mut layout = Layout { fonts: Fonts::none(), body_size, ops: Vec::new(), pages: Vec::new(), margins, width, bottom, y: margins.top };
     for (block, content) in outline.blocks.iter().enumerate() {
         match content {
             Block::Paragraph(p) => layout.paragraph(block, p),
             Block::Table(t) => layout.table(block, t),
         }
     }
-    if layout.pages.len() > 1 && layout.page_is_empty() {
-        layout.pages.pop();
+    if layout.pages.is_empty() || !layout.ops.is_empty() {
+        layout.pages.push(layout.ops);
     }
     layout.pages
 }

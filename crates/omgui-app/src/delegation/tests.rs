@@ -1,6 +1,26 @@
 use super::*;
-use omgui_bus::NodeKey;
+use AccessLevel::*;
+use crate::tests::{delegation::antigravity_ask_support, turn::RunningTurn};
+use omgui_harness_api::Capabilities;
 use omgui_harness::testing::ScriptedAdapter;
+
+pub(super) async fn scripted(ids: &[&str]) -> (tempfile::TempDir, crate::Application, ScriptedAdapter) {
+    let (dir, app) = crate::Application::test_local("local");
+    let harness = ScriptedAdapter::new("scripted");
+    app.register_adapter(Arc::new(harness.clone()), &[]);
+    for &id in ids {
+        app.start("scripted", app.test_config(id)).await.unwrap();
+    }
+    (dir, app, harness)
+}
+
+pub(super) fn job(runtime: &mut Runtime, writer: &Arc<SessionWriter>, id: &str, args: &Delegate, graph: bool) -> NodeId {
+    let root = writer.with_dom(|dom| dom.root().unwrap().id);
+    let draft = args.job(id, root, None, ReadOnly, None, (id, ""));
+    let parent = if graph { ParentJournal::Graph(runtime.handle.library().clone(), "parent".into()) }
+        else { ParentJournal::Open(writer.clone()) };
+    record_job(runtime, parent, id, args, draft, None).unwrap()
+}
 
 #[test]
 fn delegated_tool_rules_are_antigravity_only() {
@@ -14,6 +34,18 @@ fn delegated_tool_rules_are_antigravity_only() {
         assert!(prompt.contains("`git ls-files`") && prompt.contains("`git grep -n`"));
         assert!(!prompt.contains("Full access command allow list"));
     }
+}
+
+#[test]
+fn delegated_tool_rules_name_the_characters_that_force_approval() {
+    let mut prompt = String::new();
+    append_target_tool_rules(&mut prompt, "antigravity", AccessLevel::Full, None);
+    assert!(prompt.contains("`git grep -n -F <word>`"));
+    assert!(prompt.contains("avoid regular expressions"));
+    for c in omgui_harness_antigravity::BREAKOUT_CHARS.iter().chain(omgui_harness_antigravity::SUSPICIOUS_CHARS) {
+        assert!(prompt.contains(&format!("`{}`", c.escape_default())), "{c:?}");
+    }
+    assert!(!prompt.contains("`]`"));
 }
 
 #[test]
@@ -39,31 +71,59 @@ fn delegated_tool_rules_use_the_custom_allow_list_instead_of_defaults() {
 }
 
 #[tokio::test]
-async fn explicit_reads_leave_only_unclaimed_results_for_automatic_delivery() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = crate::Application::open_local(dir.path().into(), NodeKey([1; 32]), "local".into()).unwrap();
-    let harness = ScriptedAdapter::new("scripted");
-    app.register_adapter(Arc::new(harness.clone()), &[]);
-    for id in ["parent", "first", "middle"] {
-        app.start("scripted", SessionConfig { session_id: id.into(), cwd: dir.path().into(), ..Default::default() }).await.unwrap();
+async fn waiting_preserves_queued_input_and_terminal_snapshots_after_sender_closes() {
+    for snapshot in [
+        queued("child", HOST_CAPACITY),
+        json!({"id":"child","status":"waiting_for_input"}),
+        json!({"id":"child","status":"done","text":"ready"}),
+    ] {
+        let mut status = watch::channel(snapshot.clone()).1;
+        assert_eq!(wait_for_status("child", &mut status, Duration::ZERO).await, snapshot);
     }
+}
+
+#[tokio::test]
+async fn dropped_question_can_be_replaced_and_the_next_waiter_is_cancelled_on_close() {
+    let (_dir, app, _) = scripted(&["parent", "child"]).await;
+    let writer = RunningTurn::new(&app, "child").writer;
+    let args = serde_json::from_value(json!({"task":"ask", "harness":"scripted"})).unwrap();
+    app.with_orchestration(|runtime| {
+        let parent = runtime.writer("parent").unwrap();
+        job(runtime, &parent, "child", &args, false);
+        let mut ask = || {
+            let (reply, receive) = oneshot::channel();
+            let question = serde_json::from_value(json!({"question":"Which row?"})).unwrap();
+            child_decisions::raise(runtime, "child", question, &mut Some(reply)).map(|_| receive)
+        };
+        let first = ask().unwrap();
+        assert!(matches!(ask(), Err("question_already_waiting")));
+        drop(first);
+        let mut next = ask().unwrap();
+        assert_eq!(writer.with_dom(|dom| dom.waiting_decisions().len()), 1);
+        closing(runtime, "child", Some(&writer));
+        assert!(matches!(next.try_recv(), Ok(Reply::Question(Err("question_cancelled")))));
+        assert_eq!(writer.with_dom(|dom| dom.waiting_decisions().len()), 0);
+    });
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_reads_leave_only_unclaimed_results_for_automatic_delivery() {
+    let (_dir, app, harness) = scripted(&["parent", "first", "middle"]).await;
     let writer = app.library().live("parent").unwrap().writer;
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
     let args = serde_json::from_value(json!({"task":"read", "harness":"scripted", "mode":"async"})).unwrap();
     app.track_orchestration_send("parent");
     app.with_orchestration(|runtime| {
-        let mut launch = |id: &str| {
-            let (_, delivery) = record_job(runtime, ParentJournal::Open(writer.clone()), JobRecord {
-                id, parent: "parent", graph: false, args: &args, access: AccessLevel::ReadOnly,
-                title: id, role: "", call: None, container: root, wait: None,
-            }).unwrap();
-            let _ = finish(runtime, id, JobStatus::Done, id.to_owned());
+        let launch = |runtime: &mut Runtime, id: &str, args: &Delegate| {
+            job(runtime, &writer, id, args, false);
+            let delivery = runtime.state.interop.live[id].delivery.clone();
+            finish(runtime, id, JobStatus::Done, id.to_owned());
             delivery
         };
-        let first = launch("first");
-        let middle = launch("middle");
-        let last = launch("last");
-        let _ = wake_result(runtime, "parent", "first", &first);
+        let first = launch(runtime, "first", &args);
+        let middle = launch(runtime, "middle", &args);
+        let last = launch(runtime, "last", &args);
+        wake_result(runtime, "parent", "first", &first);
         let wrong = runtime.state.interop.idle["first"].job;
         runtime.state.interop.idle.get_mut("middle").unwrap().job = wrong;
         assert_eq!(task_status(runtime, "parent", "middle", AccessLevel::ReadOnly).unwrap()["text"], "middle");
@@ -79,13 +139,9 @@ async fn explicit_reads_leave_only_unclaimed_results_for_automatic_delivery() {
         assert_eq!(*last.locked(), Delivery::Acknowledged);
         assert_eq!(*first.locked(), Delivery::Wake);
         let args = serde_json::from_value(json!({"task":"read", "harness":"scripted", "mode":"wait"})).unwrap();
-        let (_, receipt) = record_job(runtime, ParentJournal::Open(writer.clone()), JobRecord {
-                id: "late", parent: "parent", graph: false, args: &args, access: AccessLevel::ReadOnly,
-                title: "late", role: "", call: None, container: root, wait: None,
-            }).unwrap();
-        let _ = finish(runtime, "late", JobStatus::Done, "late".into());
+        let receipt = launch(runtime, "late", &args);
         let (status, observed) = observe(runtime, "parent", "late").unwrap();
-        let _ = wake_result(runtime, "parent", "late", &receipt);
+        wake_result(runtime, "parent", "late", &receipt);
         let snapshot = status.borrow().clone();
         acknowledge_result(runtime, "parent", "late", &snapshot, &status, &observed);
         assert_eq!(*receipt.locked(), Delivery::Acknowledged);
@@ -104,4 +160,81 @@ async fn explicit_reads_leave_only_unclaimed_results_for_automatic_delivery() {
     });
     app.with_orchestration(|runtime| assert!(!runtime.state.interop.pending.contains_key("parent")));
     app.shutdown().await.unwrap();
+}
+
+async fn delegate_with_wrapper(server: &str) -> Outcome {
+    let (_dir, app) = crate::Application::test_local("local");
+    let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
+    app.register_adapter(Arc::new(parent), &["always-ask"]);
+    let target = ScriptedAdapter::new("claude").capabilities(Capabilities::host_tools())
+        .with_delegation_access(&[AccessLevel::ReadOnly]);
+    app.register_adapter(Arc::new(target), &[]);
+    app.start("omp", SessionConfig { approval_mode: Some("always-ask".into()), ..app.test_config("parent") }).await.unwrap();
+    let turn = RunningTurn::new(&app, "parent");
+    let args = json!({"task":"Say hello", "harness":"claude", "access":"read-only", "mode":"async"});
+    let wrapper = json!({"ServerName":server, "ToolName":"delegate", "Arguments":args});
+    turn.call("call_mcp_tool", &wrapper);
+    let request: Delegate = serde_json::from_value(args).unwrap();
+    let outcome = app.delegate("parent", request).await;
+    app.shutdown().await.unwrap();
+    outcome
+}
+
+#[tokio::test]
+async fn acp_mcp_wrapper_call_starts_the_delegation() {
+    let (child, _, _) = delegate_with_wrapper("loa").await.unwrap();
+    assert!(!child.is_empty());
+}
+
+#[tokio::test]
+async fn acp_mcp_wrapper_for_another_server_does_not_start_a_delegation() {
+    assert!(matches!(delegate_with_wrapper("other").await, Err("parent_call_pending")));
+}
+
+#[test]
+fn exact_admission_never_rounds_down_explicit_grants() {
+    let support = DelegationSupport([LevelStatus::Verified, LevelStatus::Unverified { caveat: "shell can run".into(), effective: Ask }, LevelStatus::Unsupported { reason: "no edits".into() }, LevelStatus::Verified]);
+    assert_eq!(select_level(&support, "codex", false, Some(Ask), Full).unwrap_err(), "target_access_unsupported");
+    assert_eq!(select_level(&support, "codex", true, Some(Ask), Full).unwrap(), (Ask, Some("shell can run".into())));
+    assert_eq!(select_level(&support, "codex", true, Some(Edits), Full).unwrap_err(), "target_access_unsupported");
+    assert_eq!(select_level(&support, "codex", true, Some(Full), Ask).unwrap_err(), "access_escalation_denied");
+    assert_eq!(select_level(&support, "codex", true, None, Full).unwrap(), (Full, None));
+    assert_eq!(select_level(&support, "codex", true, None, Edits).unwrap(), (ReadOnly, None));
+    let unverified_only = DelegationSupport([LevelStatus::Unverified { caveat: "c".into(), effective: ReadOnly }, LevelStatus::Unsupported { reason: "r".into() }, LevelStatus::Unsupported { reason: "r".into() }, LevelStatus::Unsupported { reason: "r".into() }]);
+    assert_eq!(select_level(&unverified_only, "agy", false, None, Full).unwrap_err(), "target_access_unsupported");
+    assert_eq!(select_level(&unverified_only, "agy", true, None, Full).unwrap_err(), "target_access_unsupported", "opt-in never widens an omitted grant");
+}
+
+#[test]
+fn effective_rights_bound_admission_and_discovery_for_unverified_mappings() {
+    let support = DelegationSupport([LevelStatus::Verified, LevelStatus::Verified,
+        LevelStatus::Unverified { caveat: "shell".into(), effective: Full }, LevelStatus::Verified]);
+    assert_eq!(support.effective(Edits), Full);
+    assert_eq!(support.effective(Ask), Ask);
+    assert_eq!(select_level(&support, "codex", true, Some(Edits), Edits).unwrap_err(), "access_escalation_denied");
+    assert_eq!(select_level(&support, "codex", false, Some(Edits), Edits).unwrap_err(), "access_escalation_denied");
+    assert_eq!(select_level(&support, "codex", true, None, Edits).unwrap(), (Ask, None));
+    assert_eq!(select_level(&support, "codex", true, Some(Edits), Full).unwrap(), (Edits, Some("shell".into())));
+}
+
+#[test]
+fn omitted_access_never_escalates_through_opt_in() {
+    let agy = DelegationSupport(AccessLevel::ALL.map(|effective| LevelStatus::Unverified { caveat: "c".into(), effective }));
+    for setting in [false, true] {
+        assert_eq!(select_level(&agy, "antigravity", setting, None, Full).unwrap(), (Ask, Some("c".into())),
+            "omitted access picks compatibility Ask regardless of opt-in ({setting})");
+    }
+    assert_eq!(select_level(&agy, "antigravity", false, Some(Full), Full).unwrap_err(), "target_access_unsupported");
+    assert_eq!(select_level(&agy, "antigravity", true, Some(Full), Full).unwrap(), (Full, Some("c".into())));
+}
+
+#[test]
+fn agy_compatibility_exception_admits_unverified_ask_without_opt_in() {
+    let agy = antigravity_ask_support();
+    assert_eq!(select_level(&agy, "antigravity", false, Some(Ask), Full).unwrap(), (Ask, Some("auto may execute".into())));
+    assert_eq!(select_level(&agy, "antigravity", false, Some(ReadOnly), Full).unwrap_err(), "target_access_unsupported");
+    assert_eq!(select_level(&agy, "codex", false, Some(Ask), Full).unwrap_err(), "target_access_unsupported");
+    let selectable = |setting| AccessLevel::ALL.into_iter().filter(|&level| select_level(&agy, "antigravity", setting, Some(level), Full).is_ok()).collect::<Vec<_>>();
+    assert_eq!(selectable(false), vec![Ask]);
+    assert_eq!(selectable(true), vec![ReadOnly, Ask]);
 }

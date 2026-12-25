@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
-use omgui_util::error::{Errc, Result, fail};
+use omgui_util_api::error::{Errc, Result, fail};
 use serde_json::{Value, json};
 
 use super::{Id, State, closed, error, success, valid_id};
@@ -8,23 +8,11 @@ use super::{Id, State, closed, error, success, valid_id};
 #[derive(Default)]
 pub(super) struct Replay {
     registrations: BTreeMap<String, Value>,
-    diagnostics: VecDeque<(Option<i64>, Value)>,
     active: Vec<Value>,
-    completed: Option<(Value, Value)>,
+    completed: Option<[Value; 2]>,
 }
 
 impl Replay {
-    pub(super) fn diagnostic(&self, uri: &Value) -> Option<&(Option<i64>, Value)> {
-        self.diagnostics.iter().find(|(_, message)| &message["params"]["uri"] == uri)
-    }
-
-    fn publish(&mut self, generation: Option<i64>, message: Value) {
-        const RECENT: usize = 32;
-        self.diagnostics.retain(|(_, old)| old["params"]["uri"] != message["params"]["uri"]);
-        if self.diagnostics.len() == RECENT { self.diagnostics.pop_front(); }
-        self.diagnostics.push_back((generation, message));
-    }
-
     fn progress(&mut self, message: &Value) {
         let params = &message["params"];
         let index = self.active.iter().position(|old| old["params"]["token"] == params["token"]);
@@ -43,7 +31,7 @@ impl Replay {
             },
             Some("end") => if let Some(index) = index {
                 let begin = self.active.swap_remove(index);
-                if self.active.is_empty() { self.completed = Some((begin, message.clone())); }
+                if self.active.is_empty() { self.completed = Some([begin, message.clone()]); }
             },
             _ => {}
         }
@@ -51,14 +39,12 @@ impl Replay {
 
     fn registration(&mut self, method: &str, params: &Value) {
         if method == "client/registerCapability" {
-            if let Some(items) = params["registrations"].as_array() {
-                for item in items {
-                    if let Some(id) = item["id"].as_str() { self.registrations.insert(id.to_owned(), item.clone()); }
-                }
-            }
+            self.registrations.extend(params["registrations"].as_array().into_iter().flatten().filter_map(|item| {
+                Some((item["id"].as_str()?.to_owned(), item.clone()))
+            }));
         } else if let Some(items) = params["unregisterations"].as_array().or_else(|| params["unregistrations"].as_array()) {
-            for item in items {
-                if let Some(id) = item["id"].as_str() { self.registrations.remove(id); }
+            for id in items.iter().filter_map(|item| item["id"].as_str()) {
+                self.registrations.remove(id);
             }
         }
     }
@@ -74,18 +60,10 @@ impl State {
         let peer = self.peers.iter_mut().find(|peer| peer.id == id).unwrap();
         peer.ready = true;
         if let Some(message) = registration { peer.send(message); }
-        for begin in &self.replay.active { peer.send(begin.clone()); }
-        if let Some((begin, end)) = &self.replay.completed {
-            peer.send(begin.clone());
-            peer.send(end.clone());
+        for message in self.replay.active.iter().chain(self.replay.completed.iter().flatten()) {
+            peer.send(message.clone());
         }
-        for (generation, message) in &self.replay.diagnostics {
-            if *generation == self.documents.version(&message["params"]["uri"])
-                && let Some(mapped) = self.documents.diagnostic(id, message)
-            {
-                peer.send(mapped);
-            }
-        }
+        self.documents.replay(peer, None);
     }
 
     fn broadcast(&mut self, message: &Value) {
@@ -120,20 +98,7 @@ impl State {
                     self.broadcast(&message);
                 }
             }
-            "textDocument/publishDiagnostics" => {
-                let generation = self.documents.version(&message["params"]["uri"]);
-                if let Some(version) = message["params"]["version"].as_i64() && generation != Some(version) {
-                    return Ok(());
-                }
-                if self.documents.scoped(&message["params"]).await {
-                    for peer in &mut self.peers {
-                        if peer.ready && let Some(mapped) = self.documents.diagnostic(peer.id, &message) {
-                            peer.send(mapped);
-                        }
-                    }
-                    if !self.documents.dirty() { self.replay.publish(generation, message); }
-                }
-            }
+            "textDocument/publishDiagnostics" => self.documents.publish(&mut self.peers, message).await,
             _ => self.broadcast(&message),
         }
         Ok(())
@@ -153,11 +118,7 @@ impl State {
                 Value::Array(items.collect())
             }
             "workspace/workspaceFolders" => self.folders.clone(),
-            "workspace/applyEdit" => {
-                message["id"] = id;
-                self.apply_edit(message).await;
-                return;
-            }
+            "workspace/applyEdit" => return self.apply_edit(id, message).await,
             "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create"
             | "workspace/semanticTokens/refresh" | "workspace/inlayHint/refresh" | "workspace/codeLens/refresh"
             | "workspace/codeAction/refresh" | "workspace/inlineValue/refresh" | "workspace/foldingRange/refresh"

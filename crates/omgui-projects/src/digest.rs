@@ -1,10 +1,12 @@
 use crate::Summarizers;
-use crate::sessions::{LiveSessions, blocking, is_excluded, session_project};
+use crate::sessions::{LiveSessions, require_session, blocking, is_excluded, session_project};
 use crate::settings::FileSettingsStore;
-use omgui_core::{CallStatus, Dom, Draft, ElementKind as K, JobStatus, Node, NodeId, Role, TodoState, Value, attr, latest_todos};
+use omgui_journal::todo::latest_todos;
+use omgui_core_api::{CallStatus, Dom, Draft, ElementKind as K, JobStatus, Node, Role, TodoState, Value, attr};
+use omgui_core_api::NodeId;
 use crate::model::{DigestContent, DigestState, FileNote};
-use omgui_util::error::{Errc, Error, Result};
-use omgui_util::text::clip;
+use omgui_util_api::error::{Context, Errc, Error, Result};
+use omgui_util_api::text::clip;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -13,55 +15,43 @@ use tokio::time::Instant;
 
 const OWN_PATCHES: &str = "x-own_patches";
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Digest {
-    pub content: DigestContent,
-    pub stale: bool,
-    pub model: Option<String>,
+pub(crate) fn digest_node(dom: &Dom) -> (Option<&Node>, DigestState) {
+    let latest = dom.root.and_then(|root| dom.children_of_kind(root, K::Digest).next_back());
+    let Some(node) = latest else { return (None, DigestState::Missing) };
+    let uint = |name| node.int_attr(name).unwrap_or(0).max(0) as u64;
+    let stale = node.bool_attr(attr::STALE) == Some(true) || dom.seq() > uint(attr::SOURCE_SEQ).saturating_add(uint(OWN_PATCHES));
+    (Some(node), if stale { DigestState::Stale } else { DigestState::Fresh })
 }
 
-fn digest_node(dom: &Dom) -> Option<&Node> {
-    dom.children_of_kind(dom.root()?.id, K::Digest).last()
-}
-
-fn uint(node: &Node, name: &str) -> u64 {
-    node.int_attr(name).unwrap_or(0).max(0) as u64
-}
-
-pub(crate) fn digest_of(dom: &Dom) -> Option<Digest> {
-    let node = digest_node(dom)?;
-    let list = |name: &str| -> Vec<String> { node.attr(name).map(|v| v.str_items().map(str::to_owned).collect()).unwrap_or_default() };
+pub(crate) fn digest_of(dom: &Dom) -> Option<(DigestContent, DigestState)> {
+    let (node, state) = digest_node(dom);
+    let node = node?;
+    let list = |name: &str| node.attr(name).into_iter().flat_map(Value::str_items);
     let pointers = node.attr(attr::POINTERS).and_then(Value::as_list).unwrap_or_default();
     let content = DigestContent {
         summary: node.text.clone(),
-        decisions: list(attr::DECISIONS),
-        files: list(attr::FILES).iter().map(|f| FileNote::parse(f)).collect(),
-        open_items: list(attr::OPEN_ITEMS),
+        decisions: list(attr::DECISIONS).map(str::to_owned).collect(),
+        files: list(attr::FILES).map(FileNote::parse).collect(),
+        open_items: list(attr::OPEN_ITEMS).map(str::to_owned).collect(),
         pointers: pointers.iter().filter_map(Value::as_int).map(|id| NodeId(id.max(0) as u64)).collect(),
     };
-    let stale = node.bool_attr(attr::STALE) == Some(true) || dom.seq() > uint(node, attr::SOURCE_SEQ).saturating_add(uint(node, OWN_PATCHES));
-    Some(Digest { content, stale, model: node.str_attr(attr::MODEL).map(str::to_owned) })
+    Some((content, state))
 }
 
-pub(crate) fn digest_state(dom: &Dom) -> DigestState {
-    digest_of(dom).map_or(DigestState::Missing, |d| if d.stale { DigestState::Stale } else { DigestState::Fresh })
-}
-
-pub(crate) fn write_drafts(dom: &Dom, content: &DigestContent, source_seq: u64, model: Option<&str>, created: i64) -> Vec<Draft> {
+pub(crate) fn write_drafts(dom: &Dom, content: DigestContent, model: Option<&str>, created: i64) -> Vec<Draft> {
     let Some(root) = dom.root() else { return Vec::new() };
     let mut drafts: Vec<Draft> = dom.children_of_kind(root.id, K::Digest).map(|d| Draft::remove(d.id)).collect();
-    let strings = |items: &mut dyn Iterator<Item = String>| Value::List(items.map(Value::Str).collect());
     let mut attrs = vec![
-        (attr::SOURCE_SEQ, Value::from(source_seq)),
+        (attr::SOURCE_SEQ, Value::from(dom.seq())),
         (OWN_PATCHES, Value::from(drafts.len() as u64 + 1)),
-        (attr::DECISIONS, strings(&mut content.decisions.iter().cloned())),
-        (attr::FILES, strings(&mut content.files.iter().map(FileNote::encode))),
-        (attr::OPEN_ITEMS, strings(&mut content.open_items.iter().cloned())),
-        (attr::POINTERS, Value::List(content.pointers.iter().map(|p| Value::from(*p)).collect())),
+        (attr::DECISIONS, Value::from(content.decisions)),
+        (attr::FILES, Value::List(content.files.iter().map(|file| Value::Str(file.encode())).collect())),
+        (attr::OPEN_ITEMS, Value::from(content.open_items)),
+        (attr::POINTERS, Value::List(content.pointers.into_iter().map(Value::from).collect())),
         (attr::CREATED, Value::Int(created)),
     ];
     attrs.extend(model.map(|m| (attr::MODEL, Value::from(m))));
-    drafts.push(Draft::insert(root.id, K::Digest, attrs, content.summary.clone()));
+    drafts.push(Draft::insert(root.id, K::Digest, attrs, content.summary));
     drafts
 }
 
@@ -81,35 +71,27 @@ Answer with exactly one JSON object and nothing else, in this shape:
 Every key is required; use [] when there is nothing. Pointers must be labels that appear below.
 "#;
 
-pub(crate) struct Prompt {
-    pub text: String,
-    labels: Vec<NodeId>,
-}
-
-pub(crate) fn build_prompt(dom: &Dom) -> Result<Prompt> {
+pub(crate) fn build_prompt(dom: &Dom) -> Result<(String, Vec<NodeId>)> {
     let root = dom.root();
-    let turns: Vec<&Node> = root.map(|r| dom.children_of_kind(r.id, K::Turn).collect()).unwrap_or_default();
-    let (Some(root), false) = (root, turns.is_empty()) else { return Err(Error::new(Errc::InvalidArgument, "the session has no turns to digest")) };
+    let turns: Vec<_> = dom.turns().map(|turn| turn.id).collect();
+    let (Some(root), false) = (root, turns.is_empty()) else { return Err(omgui_util_api::error::err(Errc::InvalidArgument, "the session has no turns to digest")) };
     let mut text = String::from("\n# Session\n");
     if let Some(title) = root.str_attr(attr::TITLE) {
         let _ = writeln!(text, "Title: {}", clip(title, BRIEF_CHARS));
     }
     render_open_items(dom, &mut text);
-    if let Some(compaction) = dom.children_of_kind(root.id, K::Compaction).filter(|c| c.str_attr(attr::STATUS).is_none_or(|s| s == JobStatus::Done.as_str()) && !c.text.is_empty()).last() {
+    if let Some(compaction) = dom.children_of_kind(root.id, K::Compaction).rfind(|c| c.str_attr(attr::STATUS).is_none_or(|s| s == JobStatus::Done.as_str()) && !c.text.is_empty()) {
         let _ = writeln!(text, "\n## Earlier summary\n{}", clip_marked(&compaction.text, MESSAGE_CHARS));
     }
-    let mut sections: Vec<String> = Vec::new();
-    let mut used = 0;
-    for (age, (i, turn)) in turns.iter().enumerate().rev().enumerate() {
-        let section = render_turn(dom, turn, i + 1, age < FULL_TURNS);
-        let room = MAX_CHARS.saturating_sub(used);
-        if section.len() > room {
-            if sections.is_empty() {
-                sections.push(clip_marked(&section, room));
-            }
+    let mut remaining = MAX_CHARS;
+    let mut sections = Vec::new();
+    for (i, &turn) in turns.iter().enumerate().rev() {
+        let section = render_turn(dom, turn, i + 1, turns.len() - i <= FULL_TURNS);
+        let Some(room) = remaining.checked_sub(section.len()) else {
+            if sections.is_empty() { sections.push(clip_marked(&section, remaining)); }
             break;
-        }
-        used += section.len();
+        };
+        remaining = room;
         sections.push(section);
     }
     text.push_str("\n## Turns\n");
@@ -118,7 +100,7 @@ pub(crate) fn build_prompt(dom: &Dom) -> Result<Prompt> {
         let _ = writeln!(text, "[{omitted} earlier turns omitted]");
     }
     sections.iter().rev().for_each(|s| text.push_str(s));
-    Ok(Prompt { text, labels: turns.iter().map(|t| t.id).collect() })
+    Ok((text, turns))
 }
 
 fn clip_marked(s: &str, max: usize) -> String {
@@ -130,21 +112,18 @@ fn render_open_items(dom: &Dom, out: &mut String) {
     let todos = latest_todos(dom).into_iter().filter(|node| {
         !matches!(node.str_attr(attr::STATE).and_then(TodoState::parse), Some(TodoState::Done | TodoState::Cancelled))
     });
-    let mut items = todos.chain(dom.waiting_decisions()).peekable();
-    if items.peek().is_some() {
-        out.push_str("\n## Open\n");
-    }
-    for n in items {
+    for (i, n) in todos.chain(dom.waiting_decisions()).enumerate() {
+        if i == 0 { out.push_str("\n## Open\n"); }
         let (what, text) = if n.kind == K::Todo { ("todo", n.text.as_str()) } else { ("waiting for an answer", n.str_attr(attr::TITLE).unwrap_or(&n.text)) };
         let _ = writeln!(out, "- {what}: {}", clip(text, BRIEF_CHARS));
     }
 }
 
-fn render_turn(dom: &Dom, turn: &Node, label: usize, full: bool) -> String {
+fn render_turn(dom: &Dom, turn: NodeId, label: usize, full: bool) -> String {
     let mut out = format!("\n### T{label}{}\n", if full { "" } else { " (abbreviated)" });
     let message_chars = if full { MESSAGE_CHARS } else { BRIEF_CHARS };
-    let mut tools: Vec<String> = Vec::new();
-    for node in dom.children(turn.id) {
+    let mut tools = String::new();
+    for node in dom.children(turn) {
         match node.kind {
             K::Message if node.is_thinking() => {}
             K::Message => {
@@ -155,26 +134,26 @@ fn render_turn(dom: &Dom, turn: &Node, label: usize, full: bool) -> String {
                 };
                 let _ = writeln!(out, "{who}: {}", clip_marked(node.text.trim(), message_chars));
             }
-            K::Call if full => render_call(dom, node, &mut out),
             K::Call => {
-                let tool = node.str_attr(attr::TOOL).unwrap_or("tool");
-                tools.push(node.str_attr(attr::TITLE).map_or_else(|| tool.to_owned(), |t| format!("{tool} ({})", clip(t, 80))));
+                let target = if full { &mut out } else { &mut tools };
+                target.push_str(if full { "Tool " } else if target.is_empty() { "Tools: " } else { ", " });
+                target.push_str(node.str_attr(attr::TOOL).unwrap_or("tool"));
+                if let Some(title) = node.str_attr(attr::TITLE) {
+                    let _ = write!(target, " ({})", clip(title, if full { 120 } else { 80 }));
+                }
+                if full { render_call_details(dom, node, target); }
             }
             K::Decision => render_decision(node, message_chars, &mut out),
             _ => {}
         }
     }
     if !tools.is_empty() {
-        let _ = writeln!(out, "Tools: {}", tools.join(", "));
+        let _ = writeln!(out, "{tools}");
     }
     out
 }
 
-fn render_call(dom: &Dom, call: &Node, out: &mut String) {
-    let _ = write!(out, "Tool {}", call.str_attr(attr::TOOL).unwrap_or("tool"));
-    if let Some(title) = call.str_attr(attr::TITLE) {
-        let _ = write!(out, " ({})", clip(title, 120));
-    }
+fn render_call_details(dom: &Dom, call: &Node, out: &mut String) {
     if call.str_attr(attr::STATUS).and_then(CallStatus::parse) == Some(CallStatus::Error) {
         out.push_str(" [error]");
     }
@@ -201,46 +180,37 @@ fn render_decision(decision: &Node, max: usize, out: &mut String) {
     let _ = writeln!(out, "Decision ({kind}): {} -> {answer}", clip(what.trim(), max));
 }
 
-#[derive(serde::Deserialize)]
-struct Answer {
-    summary: String,
-    decisions: Vec<String>,
-    files: Vec<FileNote>,
-    open_items: Vec<String>,
-    pointers: Vec<String>,
-}
-
-pub(crate) fn parse_answer(text: &str, prompt: &Prompt) -> Result<DigestContent> {
-    let bad = |why: &str| Error::new(Errc::Parse, format!("invalid digest answer: {why}"));
+pub(crate) fn parse_answer(text: &str, labels: &[NodeId]) -> Result<DigestContent> {
+    let bad = |why: &str| omgui_util_api::error::err(Errc::Parse, format!("invalid digest answer: {why}"));
     let json = match (text.find('{'), text.rfind('}')) {
         (Some(start), Some(end)) if start < end => &text[start..=end],
         _ => return Err(bad("no JSON object in the answer")),
     };
-    let answer: Answer = serde_json::from_str(json).map_err(|e| bad(&e.to_string()))?;
-    let summary = answer.summary.trim();
-    if summary.is_empty() {
-        return Err(bad("empty summary"));
+    let DigestContent { mut summary, mut decisions, mut files, mut open_items, pointers: references }: DigestContent<Vec<String>> =
+        serde_json::from_str(json).map_err(|e| bad(&e.to_string()))?;
+    let trim = |s: &mut String| {
+        let trimmed = s.trim();
+        if trimmed.len() != s.len() { *s = trimmed.to_owned(); }
+        !s.is_empty()
+    };
+    if !trim(&mut summary) { return Err(bad("empty summary")); }
+    decisions.retain_mut(trim);
+    open_items.retain_mut(trim);
+    for file in &mut files {
+        if !trim(&mut file.path) { return Err(bad("a file entry has an empty path")); }
+        trim(&mut file.note);
     }
-    let lines = |items: Vec<String>| items.into_iter().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
-    let mut files = Vec::new();
-    for file in answer.files {
-        let path = file.path.trim();
-        if path.is_empty() {
-            return Err(bad("a file entry has an empty path"));
-        }
-        files.push(FileNote { path: path.to_owned(), note: file.note.trim().to_owned() });
-    }
-    let mut pointers = Vec::new();
-    for label in &answer.pointers {
+    let mut pointers = Vec::with_capacity(references.len());
+    for label in &references {
         let label = label.trim();
         let index = label.strip_prefix(['T', 't']).and_then(|n| n.parse::<usize>().ok());
-        let id = index.and_then(|n| prompt.labels.get(n.checked_sub(1)?)).copied();
+        let id = index.and_then(|n| labels.get(n.checked_sub(1)?)).copied();
         let id = id.ok_or_else(|| bad(&format!("pointer `{label}` names no turn")))?;
         if !pointers.contains(&id) {
             pointers.push(id);
         }
     }
-    Ok(DigestContent { summary: summary.to_owned(), decisions: lines(answer.decisions), files, open_items: lines(answer.open_items), pointers })
+    Ok(DigestContent { summary, decisions, files, open_items, pointers })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -272,9 +242,7 @@ pub(crate) fn spawn_rebuilds(
                 },
                 () = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {
                     let now = Instant::now();
-                    let ready: Vec<String> = due.iter().filter(|(_, at)| !open || **at <= now).map(|(session, _)| session.clone()).collect();
-                    for session in ready {
-                        due.remove(&session);
+                    for (session, _) in due.extract_if(.., |_, at| !open || *at <= now) {
                         let _ = out.send(handle(&sessions, &settings, &summarizers, session).await);
                     }
                 }
@@ -285,22 +253,22 @@ pub(crate) fn spawn_rebuilds(
 }
 
 async fn handle(sessions: &LiveSessions, settings: &FileSettingsStore, summarizers: &Summarizers, session: String) -> RebuildOutcome {
-    let (s, id) = (sessions.clone(), session.clone());
-    let dom = match blocking(move || s.get(&id)).await {
+    let id = session.clone();
+    let dom = match blocking(sessions.clone(), move |s| require_session(s, &id)).await {
         Ok(dom) => dom,
         Err(e) => return RebuildOutcome::Failed { session, error: e.to_string() },
     };
-    let has_turns = dom.root().is_some_and(|root| dom.children_of_kind(root.id, K::Turn).next().is_some());
-    if is_excluded(&dom) || !has_turns || digest_state(&dom) == DigestState::Fresh {
+    let (previous, state) = digest_node(&dom);
+    if is_excluded(&dom) || state == DigestState::Fresh || dom.turns().next().is_none() {
         return RebuildOutcome::Skipped { session };
     }
     let rebuilt = async {
-        let model = session_project(&dom).map(|project| settings.load(&project)).transpose()?.and_then(|s| s.digest_model);
-        let prompt = build_prompt(&dom)?;
+        let model = session_project(&dom).map(|project| settings.load(project)).transpose()?.and_then(|s| s.digest_model);
+        let (prompt, labels) = build_prompt(&dom)?;
         let (summarize, model) = summarizers(model.as_deref());
-        let answer = summarize(INSTRUCTIONS.to_owned(), prompt.text.clone()).await.map_err(|e| Error::new(e.code, format!("summarizer failed: {e}")))?;
-        let content = parse_answer(&answer, &prompt)?;
-        for draft in write_drafts(&dom, &content, dom.seq(), model.as_deref(), omgui_util::time::now_ms()) {
+        let answer = summarize(INSTRUCTIONS.to_owned(), prompt).await.context("summarizer failed")?;
+        let content = parse_answer(&answer, &labels)?;
+        for draft in write_drafts(&dom, content, model.as_deref(), omgui_util_api::time::now_ms()) {
             sessions.commit(&session, draft)?;
         }
         Ok::<_, Error>(dom.seq())
@@ -309,7 +277,7 @@ async fn handle(sessions: &LiveSessions, settings: &FileSettingsStore, summarize
         Ok(source_seq) => RebuildOutcome::Rebuilt { session, source_seq },
         Err(error) => {
             let mut error = error.to_string();
-            let stale = digest_node(&dom).filter(|node| node.bool_attr(attr::STALE) != Some(true)).map(|node| Draft::set(node.id, attr::STALE, true));
+            let stale = previous.filter(|node| node.bool_attr(attr::STALE) != Some(true)).map(|node| Draft::set(node.id, attr::STALE, true));
             if let Some(Err(e)) = stale.map(|draft| sessions.commit(&session, draft)) {
                 error = format!("{error}; flagging the old digest stale failed: {e}");
             }

@@ -1,5 +1,8 @@
 use crate::protocol;
-use omgui_util::error::{Errc, Error, Result};
+use crate::vnc::decode::ENCODINGS;
+use bytes::Buf;
+use omgui_base_api::surface::Rect;
+use omgui_util_api::error::{Errc, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub(crate) const PIXEL_FORMAT: [u8; 16] = [32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0];
@@ -12,21 +15,12 @@ const SEC_VNC_AUTH: u8 = 2;
 
 const MAX_STRING: u32 = 1 << 16;
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ServerInit {
-    pub width: u16,
-    pub height: u16,
-    pub name: String,
-}
-
-pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, endpoint: &str, password: Option<String>) -> Result<ServerInit> {
-    let mut banner = [0u8; 12];
-    stream.read_exact(&mut banner).await?;
-    let version = parse_version(&banner)?;
+pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, endpoint: &str, password: Option<String>) -> Result<(u32, u32, String)> {
+    let version = parse_version(&read(stream).await?)?;
     stream.write_all(format!("RFB 003.{version:03}\n").as_bytes()).await?;
 
-    let refused = |reason: String| Error::new(Errc::Rejected, format!("the server refused the connection: {reason}"));
-    let unsupported = |types: &[u8]| Error::new(Errc::Unsupported, format!("no supported security type among {types:?}"));
+    let refused = |reason: String| omgui_util_api::error::err(Errc::Rejected, format!("the server refused the connection: {reason}"));
+    let unsupported = |types: &[u8]| omgui_util_api::error::err(Errc::Unsupported, format!("no supported security type among {types:?}"));
     let security = if version == 3 {
         match stream.read_u32().await? {
             SEC_INVALID => return Err(refused(read_string(stream).await?)),
@@ -48,9 +42,8 @@ pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S,
         SEC_NONE if version == 8 => security_result(stream, version).await?,
         SEC_NONE => {}
         SEC_VNC_AUTH => {
-            let mut challenge = [0u8; 16];
-            stream.read_exact(&mut challenge).await?;
-            let no_password = || Error::new(Errc::Auth, format!("no password available for endpoint {endpoint}"));
+            let challenge = read(stream).await?;
+            let no_password = || omgui_util_api::error::err(Errc::Auth, format!("no password available for endpoint {endpoint}"));
             let password = password.ok_or_else(no_password)?;
             let response = vnc_response(password.as_bytes(), &challenge);
             drop(password);
@@ -63,16 +56,50 @@ pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S,
     stream.write_all(&[1]).await?;
     let width = stream.read_u16().await?;
     let height = stream.read_u16().await?;
-    let mut server_format = [0u8; 16];
-    stream.read_exact(&mut server_format).await?;
+    read::<16>(stream).await?;
     let name = read_string(stream).await?;
 
     let mut setup = Vec::with_capacity(64);
-    for msg in [Msg::SetPixelFormat, Msg::SetEncodings(&crate::vnc::decode::ENCODINGS), Msg::UpdateRequest { incremental: false, width, height }] {
-        msg.write(&mut setup);
-    }
+    setup.extend([0, 0, 0, 0].iter().chain(&PIXEL_FORMAT));
+    setup.extend([2, 0].into_iter().chain((ENCODINGS.len() as u16).to_be_bytes()));
+    setup.extend(ENCODINGS.into_iter().flat_map(i32::to_be_bytes));
+    update_request(&mut setup, false, width, height);
     stream.write_all(&setup).await?;
-    Ok(ServerInit { width, height, name })
+    Ok((u32::from(width), u32::from(height), name))
+}
+
+async fn read<const N: usize>(stream: &mut (impl AsyncRead + Unpin)) -> Result<[u8; N]> {
+    let mut bytes = [0; N];
+    stream.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
+
+pub(super) async fn next_update(rd: &mut (impl AsyncRead + Unpin)) -> Result<u16> {
+    loop {
+        match rd.read_u8().await? {
+            0 => {
+                let [_, hi, lo] = read::<3>(rd).await?;
+                return Ok(u16::from_be_bytes([hi, lo]));
+            }
+            kind @ (1 | 3) => {
+                read::<3>(rd).await?;
+                let len = if kind == 1 { u64::from(rd.read_u16().await?) * 6 } else { u64::from(rd.read_u32().await?) };
+                if tokio::io::copy(&mut (&mut *rd).take(len), &mut tokio::io::sink()).await? != len {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
+            }
+            2 => {}
+            other => return Err(protocol(format!("unknown server message type {other}"))),
+        }
+    }
+}
+
+pub(super) async fn rectangle(rd: &mut (impl AsyncRead + Unpin)) -> Result<(Rect, i32)> {
+    let header = read::<12>(rd).await?;
+    let mut bytes = header.as_slice();
+    let mut field = || u32::from(bytes.get_u16());
+    let rect = Rect { x: field(), y: field(), width: field(), height: field() };
+    Ok((rect, bytes.get_i32()))
 }
 
 fn parse_version(banner: &[u8; 12]) -> Result<u32> {
@@ -91,8 +118,8 @@ fn parse_version(banner: &[u8; 12]) -> Result<u32> {
 async fn security_result<S: AsyncRead + Unpin>(stream: &mut S, version: u32) -> Result<()> {
     match stream.read_u32().await? {
         0 => Ok(()),
-        _ if version == 8 => Err(Error::new(Errc::Auth, format!("authentication failed: {}", read_string(stream).await?))),
-        _ => Err(Error::new(Errc::Auth, "authentication failed: the server rejected the credentials")),
+        _ if version == 8 => Err(omgui_util_api::error::err(Errc::Auth, format!("authentication failed: {}", read_string(stream).await?))),
+        _ => Err(omgui_util_api::error::err(Errc::Auth, "authentication failed: the server rejected the credentials")),
     }
 }
 
@@ -103,40 +130,11 @@ async fn read_string<S: AsyncRead + Unpin>(stream: &mut S) -> Result<String> {
     }
     let mut bytes = vec![0u8; len as usize];
     stream.read_exact(&mut bytes).await?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8_lossy_owned(bytes))
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Msg<'a> {
-    SetPixelFormat,
-    SetEncodings(&'a [i32]),
-    UpdateRequest { incremental: bool, width: u16, height: u16 },
-    Key { down: bool, keysym: u32 },
-    Pointer { mask: u8, x: u16, y: u16 },
-}
-
-impl Msg<'_> {
-    pub fn write(self, buf: &mut Vec<u8>) {
-        match self {
-            Self::SetPixelFormat => buf.extend([0, 0, 0, 0].iter().chain(&PIXEL_FORMAT)),
-            Self::SetEncodings(list) => {
-                buf.extend([2, 0].into_iter().chain((list.len() as u16).to_be_bytes()));
-                buf.extend(list.iter().flat_map(|e| e.to_be_bytes()));
-            }
-            Self::UpdateRequest { incremental, width, height } => {
-                buf.extend([3, u8::from(incremental), 0, 0, 0, 0].into_iter().chain(width.to_be_bytes()).chain(height.to_be_bytes()));
-            }
-            Self::Key { down, keysym } => buf.extend([4, u8::from(down), 0, 0].into_iter().chain(keysym.to_be_bytes())),
-            Self::Pointer { mask, x, y } => buf.extend([5, mask].into_iter().chain(x.to_be_bytes()).chain(y.to_be_bytes())),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn bytes(self) -> Vec<u8> {
-        let mut buf = Vec::new();
-        self.write(&mut buf);
-        buf
-    }
+pub(super) fn update_request(buf: &mut Vec<u8>, incremental: bool, width: u16, height: u16) {
+    buf.extend([3, u8::from(incremental), 0, 0, 0, 0].into_iter().chain(width.to_be_bytes()).chain(height.to_be_bytes()));
 }
 
 pub(crate) fn vnc_response(password: &[u8], challenge: &[u8; 16]) -> [u8; 16] {

@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 import {mock, test} from 'node:test';
 import type {BrowserWindow, MessageBoxOptions, MessageBoxReturnValue} from 'electron';
 import type {Request} from '../../../app/shared/request';
-import type {ProfileButton} from '../shared/profiles';
+import type {ProfileButton} from '../shared/api';
 import {registerProfiles, shownShellCommand, type ButtonPlanOptions, type ProfileDialogs, type ProfilesNative} from './profiles';
 
 type Handler = (window: BrowserWindow, ...args: unknown[]) => Promise<unknown>;
 
 const button: ProfileButton = {
   id: 'run', label: 'Run', icon: null, tooltip: null, keys: null, iconOnly: false,
-  steps: ['open: files'], script: null, file: null,
+  actions: [{kind: 'open', value: 'files'}], legacy: null,
 };
 
 const snapshot = {
@@ -160,16 +160,7 @@ test('a window that closes during the dialog gets no import or export', async ()
   assert.equal(await call('profilesImport'), null, 'the default dialog cancels');
 });
 
-const context = {
-  session: 'local-session',
-  busy: false,
-  project: 'Work',
-  cwd: '',
-  profile: 'work',
-  theme: 'dark',
-  tiles: ['chat', 'files'],
-  draft: 'hello',
-};
+const context = {session: 'local-session', project: 'Work'};
 
 function prepared(actions: unknown[], shellCwd: string | null = null, origin = 'local') {
   return JSON.stringify({id: 'plan-1', origin, actions, shellCwd});
@@ -470,7 +461,7 @@ test('each shell step needs its own approval with its retained command', async (
   assert.deepEqual(profilesRunButtonShell.mock.calls.map(entry => entry.arguments[2]), [0, 2]);
 });
 
-test('imported confirmation rechecks the retained plan and policy in the host', async () => {
+test('imported confirmation returns the retained host plan', async () => {
   const allowedActions = [{kind: 'command', value: 'tab.diff'}, {kind: 'prompt', value: 'hello'}];
   const profilesPrepareButton = mock.fn(async () => prepared(allowedActions, null, 'imported'));
   const {call} = setup({profilesPrepareButton});
@@ -482,9 +473,11 @@ test('imported confirmation rechecks the retained plan and policy in the host', 
     /expects 1 arguments/);
 });
 
-test('imported confirmation denies disallowed commands and releases the plan', async () => {
+test('imported preparation denies disallowed commands and releases the plan', async () => {
   for (const action of [
     {kind: 'command', value: 'session.new'},
+    {kind: 'command', value: ' tab.diff '},
+    {kind: 'command', value: 'panel.reveal.diff'},
     {kind: 'open', value: 'files'},
     {kind: 'theme', value: 'dark'},
     {kind: 'profile', value: 'work'},
@@ -494,8 +487,7 @@ test('imported confirmation denies disallowed commands and releases the plan', a
       profilesPrepareButton: async () => prepared([action], null, 'imported'),
       profilesFinishButton,
     });
-    await call('profilesPrepareButton', 'work', 'run', context);
-    await assert.rejects(call('profilesConfirmButton', 'plan-1'), /not allowed for imported/, JSON.stringify(action));
+    await assert.rejects(call('profilesPrepareButton', 'work', 'run', context), /not allowed for imported/, JSON.stringify(action));
     assert.deepEqual(profilesFinishButton.mock.calls[0].arguments, ['/data', 'plan-1']);
     await assert.rejects(call('profilesConfirmButton', 'plan-1'), /Unknown button run/);
   }
@@ -510,8 +502,8 @@ test('a shell request cannot bypass a denied imported plan by skipping confirmat
     ], '/tmp/work', 'imported'),
     profilesRunButtonShell,
   }, {showMessageBox});
-  await call('profilesPrepareButton', 'work', 'run', context);
-  await assert.rejects(call('profilesRunButtonShell', 'plan-1', 0), /not allowed for imported/);
+  await assert.rejects(call('profilesPrepareButton', 'work', 'run', context), /not allowed for imported/);
+  await assert.rejects(call('profilesRunButtonShell', 'plan-1', 0), /Unknown button run/);
   assert.equal(showMessageBox.mock.callCount(), 0);
   assert.equal(profilesRunButtonShell.mock.callCount(), 0);
   await assert.rejects(call('profilesConfirmButton', 'plan-1'), /Unknown button run/);

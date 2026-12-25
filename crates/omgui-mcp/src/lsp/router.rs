@@ -4,14 +4,15 @@ use std::path::PathBuf;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use omgui_util::error::{Errc, Error, Result, fail};
+use futures::{StreamExt, stream};
+use omgui_util_api::error::{Errc, Error, Result, fail};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use omgui_task::OwnedTask;
 use tokio::time::{Instant, sleep_until, timeout};
 
-use super::{read_frame, write_frame};
+use super::{omp::Daemon, read_frame, write_frame};
 
 mod documents;
 mod requests;
@@ -20,15 +21,16 @@ mod server;
 mod tests;
 
 use documents::Documents;
-use requests::{Command, Edit, Request};
+use requests::{Command, Request};
 use server::Replay;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 type Id = u64;
 
-pub(super) struct Router {
+pub struct LspConnection {
+    task: OwnedTask,
     join: mpsc::Sender<Join>,
-    task: JoinHandle<()>,
+    _daemon: Daemon,
 }
 
 struct Join {
@@ -54,12 +56,9 @@ impl Peer {
     }
 }
 
-impl Drop for Router {
-    fn drop(&mut self) { self.task.abort(); }
-}
 
-impl Router {
-    pub(super) async fn start<S>(stream: S, root: PathBuf, init: Value) -> Result<Self>
+impl LspConnection {
+    pub(super) async fn start<S>(stream: S, root: PathBuf, init: Value, daemon: Daemon) -> Result<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -73,17 +72,12 @@ impl Router {
                 tracing::debug!(%error, "OMP LSP tunnel closed");
             }
         });
-        Ok(Self { join, task })
+        Ok(Self { task: OwnedTask::new(task), join, _daemon: daemon })
     }
 
-    pub(super) fn healthy(&self) -> bool { !self.join.is_closed() && !self.task.is_finished() }
+    pub fn healthy(&self) -> bool { !self.join.is_closed() && !self.task.is_finished() }
 
-    pub(super) async fn serve(
-        &self,
-        init_id: Value,
-        incoming: mpsc::Receiver<Value>,
-        outgoing: mpsc::Sender<Value>,
-    ) -> Result<()> {
+    pub async fn serve(&self, init_id: Value, incoming: mpsc::Receiver<Value>, outgoing: mpsc::Sender<Value>) -> Result<()> {
         let (done, wait) = oneshot::channel();
         let sender = outgoing.clone();
         self.join.send(Join { init_id, incoming, outgoing, done }).await.map_err(|_| closed())?;
@@ -94,6 +88,7 @@ impl Router {
     }
 }
 
+#[derive(Default)]
 struct State {
     next: Id,
     initialized: Value,
@@ -103,28 +98,14 @@ struct State {
     documents: Documents,
     replay: Replay,
     pending: HashMap<Id, Request>,
-    edits: HashMap<Id, Edit>,
     executing: Option<Command>,
-    commands: VecDeque<Value>,
+    commands: VecDeque<(Id, Value)>,
     upstream: Vec<Value>,
 }
 
 impl State {
     fn new(root: PathBuf) -> Self {
-        Self {
-            next: 0,
-            initialized: Value::Null,
-            folders: Value::Null,
-            settings: None,
-            peers: VecDeque::new(),
-            documents: Documents::new(root),
-            replay: Replay::default(),
-            pending: HashMap::new(),
-            edits: HashMap::new(),
-            executing: None,
-            commands: VecDeque::new(),
-            upstream: Vec::new(),
-        }
+        Self { documents: Documents::new(root), ..Self::default() }
     }
 
     fn id(&mut self) -> Id {
@@ -145,9 +126,8 @@ impl State {
         loop {
             let mut frame = read_frame(reader).await?;
             if frame.get("method").is_none() {
-                if frame["jsonrpc"] != "2.0" || frame["id"] != 0 {
-                    return fail(Errc::Protocol, "unexpected LSP initialize response");
-                }
+                Errc::Protocol.reject_if(frame["jsonrpc"] != "2.0" || frame["id"] != 0,
+                    "unexpected LSP initialize response")?;
                 if let Some(error) = frame.get("error") {
                     return fail(Errc::Rejected, format!("LSP initialize failed: {error}"));
                 }
@@ -183,35 +163,25 @@ impl State {
         mut writer: impl AsyncWrite + Unpin,
         mut joins: mpsc::Receiver<Join>,
     ) -> Result<()> {
+        let mut frames = std::pin::pin!(stream::unfold(&mut reader, |reader| async move {
+            Some((read_frame(reader).await, reader))
+        }));
         loop {
-            let mut frame = std::pin::pin!(read_frame(&mut reader));
-            loop {
-                let deadline = self.executing.as_ref().map(|command| command.deadline);
-                let received = tokio::select! {
-                    result = &mut frame => {
-                        self.server(result?).await?;
-                        true
-                    }
-                    join = joins.recv() => {
-                        let Some(join) = join else { return Ok(()) };
-                        self.attach(join);
-                        false
-                    }
-                    (peer, input) = poll_fn(|cx| self.poll_peer(cx)) => {
-                        match input {
-                            Some(message) => self.client(peer, message).await,
-                            None => self.detach(peer).await,
-                        }
-                        false
-                    }
-                    _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
-                        return Err(timed_out());
-                    }
-                };
-                if !self.upstream.is_empty() {
-                    timeout(DEADLINE, self.flush(&mut writer)).await.map_err(|_| timed_out())??;
-                }
-                if received { break; }
+            let deadline = self.executing.as_ref().map(|command| command.deadline);
+            tokio::select! {
+                Some(result) = frames.next() => self.server(result?).await?,
+                join = joins.recv() => match join {
+                    Some(join) => self.attach(join),
+                    None => return Ok(()),
+                },
+                (peer, input) = poll_fn(|cx| self.poll_peer(cx)) => match input {
+                    Some(message) => self.client(peer, message).await,
+                    None => self.detach(peer).await,
+                },
+                _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => return Err(timed_out()),
+            }
+            if !self.upstream.is_empty() {
+                timeout(DEADLINE, self.flush(&mut writer)).await.map_err(|_| timed_out())??;
             }
         }
     }
@@ -276,5 +246,5 @@ fn error(id: Value, code: i32, message: &str) -> Value {
 }
 
 fn valid_id(id: &Value) -> bool { id.is_string() || id.is_i64() }
-fn closed() -> Error { Error::new(Errc::Closed, "OMP LSP tunnel closed") }
-fn timed_out() -> Error { Error::new(Errc::Timeout, "OMP LSP tunnel timed out") }
+fn closed() -> Error { omgui_util_api::error::err(Errc::Closed, "OMP LSP tunnel closed") }
+fn timed_out() -> Error { omgui_util_api::error::err(Errc::Timeout, "OMP LSP tunnel timed out") }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -7,13 +7,14 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use futures::FutureExt;
-use omgui_contracts_account::{McpServerSpec, McpTransport};
-use omgui_contracts_base::tools::{CallCtx, OutputBlock, ToolOutput, ToolSpec};
-use omgui_util::LockExt;
-use omgui_util::error::{Errc, Error, Result, fail};
+use omgui_account_api::{McpServerSpec, McpTransport};
+use omgui_tools_api::{CallCtx, OutputBlock, ToolOutput, ToolRun, ToolSpec};
+use omgui_tools_api::mcp::{McpHost, McpServer, Route, SurfaceResources};
+use omgui_util_api::LockExt;
+use omgui_util_api::error::{Errc, Result, fail};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, ListToolsResult, PaginatedRequestParams,
+    ListResourcesResult, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
     ResourceContents, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
@@ -22,29 +23,23 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::{Filter, Manager, Status};
 
-pub(crate) fn image(data: &str, mime: &str) -> Option<OutputBlock> {
+pub fn image(data: &str, mime: &str) -> Option<OutputBlock> {
     Some(OutputBlock::Image { mime: mime.to_owned(), data: STANDARD.decode(data).ok()?.into() })
-}
-
-pub async fn detached<T: Send + 'static, F: Future<Output = Result<T>> + Send + 'static>(work: impl FnOnce(CancellationToken) -> F) -> Result<T> {
-    let cancel = CancellationToken::new();
-    let _guard = cancel.clone().drop_guard();
-    tokio::spawn(work(cancel)).await?
 }
 
 pub fn to_output(result: CallToolResult) -> ToolOutput {
     let mut blocks: Vec<OutputBlock> = result
         .content
-        .iter()
+        .into_iter()
         .map(|block| match block {
-            ContentBlock::Text(text) => OutputBlock::Text(text.text.clone()),
+            ContentBlock::Text(text) => OutputBlock::Text(text.text),
             ContentBlock::Image(i) => image(&i.data, &i.mime_type).unwrap_or_else(|| OutputBlock::Text(format!("[undecodable {} image]", i.mime_type))),
-            ContentBlock::Resource(embedded) => OutputBlock::Text(match &embedded.resource {
-                ResourceContents::TextResourceContents { text, .. } => text.clone(),
+            ContentBlock::Resource(embedded) => OutputBlock::Text(match embedded.resource {
+                ResourceContents::TextResourceContents { text, .. } => text,
                 ResourceContents::BlobResourceContents { uri, .. } => format!("[binary resource {uri}]"),
                 _ => "[resource]".to_owned(),
             }),
@@ -71,15 +66,27 @@ type ToolFilter = dyn Fn(&str, Option<&CallCtx>) -> bool + Send + Sync;
 
 #[derive(Clone)]
 pub struct ToolServer {
-    tools: Arc<[ToolSpec]>,
+    tools: Arc<[(Tool, ToolRun)]>,
     info: Implementation,
     instructions: Option<String>,
     filter: Option<Arc<ToolFilter>>,
+    resources: Option<Arc<dyn SurfaceResources>>,
 }
 
 impl ToolServer {
     pub fn new(tools: Vec<ToolSpec>, name: &str) -> Self {
-        Self { tools: tools.into(), info: Implementation::new(name, env!("CARGO_PKG_VERSION")), instructions: None, filter: None }
+        let tools = tools.into_iter().map(|spec| {
+            let schema = match spec.input_schema {
+                Value::Object(map) => map,
+                _ => Default::default(),
+            };
+            let mut tool = Tool::new(spec.name, spec.description, schema);
+            if spec.read_only || spec.destructive {
+                tool.annotations = Some(ToolAnnotations::new().read_only(spec.read_only).destructive(spec.destructive));
+            }
+            (tool, spec.run)
+        }).collect();
+        Self { tools, info: Implementation::new(name, env!("CARGO_PKG_VERSION")), instructions: None, filter: None, resources: None }
     }
 
     pub fn with_instructions(mut self, text: &str) -> Self {
@@ -101,7 +108,7 @@ impl ToolServer {
         R: AsyncRead + Send + Unpin + 'static,
         W: AsyncWrite + Send + Unpin + 'static,
     {
-        let failed = |e: &dyn std::fmt::Display| Error::new(Errc::Protocol, format!("MCP transport error: {e}"));
+        let failed = |e: &dyn std::fmt::Display| omgui_util_api::error::err(Errc::Protocol, format!("MCP transport error: {e}"));
         let running = ServiceExt::serve(self, (reader, writer)).await.map_err(|e| failed(&e))?;
         running.waiting().await.map(drop).map_err(|e| failed(&e))
     }
@@ -114,61 +121,74 @@ impl ToolServer {
 
 impl ServerHandler for ToolServer {
     fn get_info(&self) -> ServerConfig {
-        let config = ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(self.info.clone());
-        match &self.instructions {
-            Some(text) => config.with_instructions(text.clone()),
-            None => config,
-        }
+        let capabilities = ServerCapabilities::builder().enable_tools();
+        let capabilities = if self.resources.is_some() { capabilities.enable_resources().build() } else { capabilities.build() };
+        let mut config = ServerConfig::new(capabilities).with_server_info(self.info.clone());
+        config.instructions.clone_from(&self.instructions);
+        config
+    }
+
+    async fn list_resources(&self, _: Option<PaginatedRequestParams>, context: RequestContext<RoleServer>) -> Result<ListResourcesResult, ErrorData> {
+        let Some(resources) = &self.resources else { return Ok(ListResourcesResult::with_all_items(Vec::new())) };
+        let infos = resources.list(owner_of(&context)).await;
+        Ok(ListResourcesResult::with_all_items(infos.into_iter().map(crate::surfaces::resource).collect()))
+    }
+
+    async fn read_resource(&self, request: ReadResourceRequestParams, context: RequestContext<RoleServer>) -> Result<ReadResourceResponse, ErrorData> {
+        let not_found = || ErrorData::resource_not_found(request.uri.clone(), None);
+        let resources = self.resources.as_ref().ok_or_else(not_found)?;
+        let uri = request.uri.parse().map_err(|_| not_found())?;
+        let (mime, data) = resources.read(uri, owner_of(&context)).await.map_err(|error| {
+            if error.code == Errc::NotFound { not_found() } else { ErrorData::internal_error(error.message, None) }
+        })?;
+        let contents = ResourceContents::BlobResourceContents { uri: request.uri, mime_type: Some(mime), blob: STANDARD.encode(data), meta: None };
+        Ok(ReadResourceResult::new(vec![contents]).into())
     }
 
     async fn list_tools(&self, _: Option<PaginatedRequestParams>, context: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
         let ctx = request_ctx(&context);
-        let tools = self.tools.iter().filter(|spec| self.allows(&spec.name, ctx)).map(|spec| {
-            let schema = spec.input_schema.as_object().cloned().unwrap_or_default();
-            let tool = Tool::new(spec.name.clone(), spec.description.clone(), schema);
-            if spec.read_only || spec.destructive {
-                tool.with_annotations(ToolAnnotations::new().read_only(spec.read_only).destructive(spec.destructive))
-            } else {
-                tool
-            }
-        });
+        let tools = self.tools.iter().filter(|(tool, _)| self.allows(&tool.name, ctx)).map(|(tool, _)| tool.clone());
         Ok(ListToolsResult::with_all_items(tools.collect()))
     }
 
     async fn call_tool(&self, request: CallToolRequestParams, context: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
         let ctx = request_ctx(&context);
-        let Some(tool) = self.tools.iter().find(|tool| tool.name == *request.name && self.allows(&tool.name, ctx)) else {
+        let Some((_, run)) = self.tools.iter().find(|(tool, _)| tool.name == request.name && self.allows(&tool.name, ctx)) else {
             return Err(ErrorData::invalid_params(format!("unknown tool: {}", request.name), None));
         };
         let args = Value::Object(request.arguments.unwrap_or_default());
         let ctx = ctx.cloned().unwrap_or_default();
         let output = tokio::select! {
-            output = (tool.run)(ctx, args) => output.unwrap_or_else(|e| ToolOutput::error(e.msg)),
+            output = run(ctx, args) => output.unwrap_or_else(|e| ToolOutput::error(e.message)),
             () = context.ct.cancelled() => ToolOutput::error("tool call cancelled"),
         };
         Ok(to_result(output).into())
     }
 }
 
-fn host_tool_name(server: &str, tool: &str) -> String {
-    format!("{server}__{tool}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
+pub fn host_tools(manager: &Manager, filter: Arc<Filter>) -> Vec<ToolSpec> {
+    routed_tools(manager, filter, true)
 }
 
-pub fn host_tools(manager: &Manager, filter: Arc<Filter>) -> Vec<ToolSpec> {
-    let mut specs: Vec<ToolSpec> = Vec::new();
-    for server in manager.view(&*filter).into_iter().filter(|server| server.status == Status::Running) {
-        for tool in server.tools.into_iter().filter(|view| view.allowed).map(|view| view.tool) {
-            let name = host_tool_name(&server.spec.name, &tool.name);
-            if specs.iter().any(|spec| spec.name == name) {
-                tracing::warn!(tool = name, "two MCP tools map to the same host tool name; keeping the first");
+pub(crate) fn routed_tools(manager: &Manager, filter: Arc<Filter>, namespace: bool) -> Vec<ToolSpec> {
+    let mut specs = Vec::new();
+    let mut names = HashSet::new();
+    for (server, status, tools) in manager.catalog(|spec, status, tools| (spec.name.clone(), status, tools)) {
+        let prefix = if namespace { format!("{server}__") } else { String::new() };
+        for tool in tools.iter().filter(|tool| filter(&server, &tool.name) && status == Status::Running) {
+            let name: String = prefix.chars().chain(tool.name.chars())
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+            if !names.insert(name.clone()) {
+                let tool = if namespace { name } else { format!("{server}__{name}") };
+                tracing::warn!(tool, "two MCP tools map to the same host tool name; keeping the first");
                 continue;
             }
             let description = match tool.description.as_deref() {
-                Some(text) if !text.is_empty() => format!("[{}] {text}", server.spec.name),
-                _ => format!("Tool `{}` of the MCP server `{}`", tool.name, server.spec.name),
+                Some(text) if !text.is_empty() => format!("[{server}] {text}"),
+                _ => format!("Tool `{}` of the MCP server `{server}`", tool.name),
             };
             let hint = |pick: fn(&ToolAnnotations) -> Option<bool>| tool.annotations.as_ref().and_then(pick) == Some(true);
-            let (manager, filter, target, called) = (manager.clone(), filter.clone(), server.spec.name.clone(), tool.name.to_string());
+            let route = Arc::new((manager.clone(), filter.clone(), server.clone(), tool.name.clone()));
             specs.push(ToolSpec {
                 name,
                 description,
@@ -176,16 +196,16 @@ pub fn host_tools(manager: &Manager, filter: Arc<Filter>) -> Vec<ToolSpec> {
                 read_only: hint(|a| a.read_only_hint),
                 destructive: hint(|a| a.destructive_hint),
                 run: Arc::new(move |_: CallCtx, args: Value| {
-                    let (manager, filter, target, called) = (manager.clone(), filter.clone(), target.clone(), called.clone());
-                    async move {
+                    let route = route.clone();
+                    Box::pin(async move {
                         let arguments = match args {
                             Value::Object(map) => Some(map),
                             Value::Null => None,
                             other => return fail(Errc::InvalidArgument, format!("arguments must be a JSON object, got {other}")),
                         };
-                        Ok(to_output(manager.call_tool(&target, &called, arguments, &*filter).await?))
-                    }
-                    .boxed()
+                        let (manager, filter, target, called) = &*route;
+                        manager.call_tool(target, called, arguments, filter.as_ref()).await.map(to_output)
+                    })
                 }),
             });
         }
@@ -198,7 +218,7 @@ type Tokens = Arc<Mutex<HashMap<String, CallCtx>>>;
 pub struct HttpHost {
     base: String,
     tokens: Tokens,
-    stop: CancellationToken,
+    _stop: DropGuard,
 }
 
 impl std::fmt::Debug for HttpHost {
@@ -240,7 +260,7 @@ impl HttpHost {
                 tracing::warn!("MCP HTTP server stopped: {e}");
             }
         });
-        Ok(Self { base, tokens, stop })
+        Ok(Self { base, tokens, _stop: stop.drop_guard() })
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -248,7 +268,7 @@ impl HttpHost {
     }
 
     pub fn token(&self, ctx: CallCtx) -> String {
-        let token = omgui_util::text::random_hex(32);
+        let token = omgui_id::random_hex(32);
         self.tokens.locked().insert(token.clone(), ctx);
         token
     }
@@ -263,14 +283,33 @@ impl HttpHost {
     }
 }
 
-impl Drop for HttpHost {
-    fn drop(&mut self) {
-        self.stop.cancel();
+fn owner_of(context: &RequestContext<RoleServer>) -> Option<&str> {
+    request_ctx(context).map(|ctx| ctx.session_id.as_str()).filter(|s| !s.is_empty())
+}
+
+fn request_ctx(context: &RequestContext<RoleServer>) -> Option<&CallCtx> {
+    context.extensions.get::<http::request::Parts>().and_then(|parts| parts.extensions.get::<CallCtx>())
+}
+
+pub struct HttpServer;
+
+impl McpServer for HttpServer {
+    async fn start(self, routes: Vec<Route>) -> Result<Box<dyn McpHost>> {
+        let routes = routes.into_iter().map(|route| {
+            let mut server = ToolServer::new(route.tools, &route.name);
+            server.instructions = route.instructions.map(str::to_owned);
+            server.resources = route.resources;
+            (route.path.to_owned(), server)
+        });
+        Ok(Box::new(HttpHost::start(routes.collect()).await?))
     }
 }
 
-pub fn request_ctx(context: &RequestContext<RoleServer>) -> Option<&CallCtx> {
-    context.extensions.get::<http::request::Parts>().and_then(|parts| parts.extensions.get::<CallCtx>())
+impl McpHost for HttpHost {
+    fn url(&self, path: &str) -> String { self.url(path) }
+    fn token(&self, ctx: CallCtx) -> String { self.token(ctx) }
+    fn spec(&self, name: &str, path: &str, token: &str) -> McpServerSpec { self.spec(name, path, token) }
+    fn forget(&self, session_id: &str) { self.forget(session_id) }
 }
 
 #[cfg(test)]

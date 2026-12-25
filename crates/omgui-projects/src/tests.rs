@@ -1,25 +1,23 @@
 use crate::context::{Candidate, rank_and_pack};
-use crate::digest::{Digest, build_prompt, digest_of, digest_state, parse_answer};
+use crate::digest::{build_prompt, digest_of, digest_node, parse_answer};
 use crate::*;
-use omgui_bus::{Authorize, JournalOptions, NodeKey, SessionId, SessionWriter, Store};
+use omgui_bus::{JournalOptions, LocalOnly, SessionWriter, Store};
+use omgui_bus_api::NodeKey;
 use omgui_session::library::Library;
-use omgui_contracts_base::tools::{CallCtx, call};
-use omgui_core::{Dom, Draft, ElementKind as K, NodeId, PatchSink, Value, attr};
+use omgui_tools_api::CallCtx;
+use omgui_tools::call;
+use omgui_core_api::{Dom, Draft, ElementKind as K, PatchSink, Value, attr};
+use omgui_core_api::NodeId;
 use crate::model::{DigestContent, DigestState, PinnedFile, ProjectSettings};
-use omgui_util::error::{Errc, Result};
+use omgui_util_api::error::{Errc, Result};
 use serde_json::{Value as Json, json};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-struct AllowAll;
-impl Authorize for AllowAll {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> { Ok(()) }
-}
 
 struct Env {
     _dir: tempfile::TempDir,
     library: Arc<Library>,
+    sessions: LiveSessions,
     service: ProjectService,
     outcomes: tokio::sync::mpsc::UnboundedReceiver<RebuildOutcome>,
 }
@@ -27,27 +25,27 @@ struct Env {
 fn env() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path().join("sessions"), JournalOptions::default()).unwrap();
-    let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(AllowAll)));
+    let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly("local only"))));
     let calls = Arc::new(AtomicUsize::new(0));
     let summarizers: Summarizers = Arc::new(move |model: Option<&str>| {
         let (calls, fail) = (calls.clone(), model == Some("broken"));
-        let summarize: omgui_contracts_base::Summarize = Arc::new(move |_: String, _: String| -> Pin<Box<dyn Future<Output = Result<String>> + Send>> {
+        let summarize: omgui_base_api::Summarize = Arc::new(move |_, _| {
             let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
             let answer = format!(r#"{{"summary":"digest {n}","decisions":[],"files":[],"open_items":[],"pointers":["T1"]}}"#);
-            Box::pin(async move { if fail { omgui_util::error::fail(Errc::Closed, "model unavailable") } else { Ok(answer) } })
+            Box::pin(async move { if fail { omgui_util_api::error::fail(Errc::Closed, "model unavailable") } else { Ok(answer) } })
         });
         (summarize, model.map(str::to_owned))
     });
-    let sessions = LiveSessions::new(library.clone());
-    let (service, outcomes) = ProjectService::start(sessions, FileSettingsStore::new(dir.path().join("projects")), summarizers);
-    Env { _dir: dir, library, service, outcomes }
+    let sessions: LiveSessions = library.clone();
+    let (service, outcomes) = ProjectService::start(sessions.clone(), FileSettingsStore::in_data_dir(dir.path()), summarizers);
+    Env { _dir: dir, library, sessions, service, outcomes }
 }
 
 fn open(env: &Env, id: &str, project: Option<&str>, cwd: &str, at: i64) -> Arc<SessionWriter> {
     let writer = env.library.create(id).unwrap().writer;
     let mut attrs = vec![(attr::ID, Value::from(id)), (attr::HARNESS, "omp".into()), (attr::NODE, "node".into()), (attr::CREATED, at.into()), (attr::CWD, cwd.into())];
     attrs.extend(project.map(|project| (attr::PROJECT, Value::from(project))));
-    writer.commit_at(Draft::insert(NodeId::DOCUMENT, K::Session, attrs, ""), at).unwrap();
+    writer.commit_at(Draft::insert(omgui_core_api::DOCUMENT, K::Session, attrs, ""), at).unwrap();
     writer
 }
 
@@ -66,7 +64,7 @@ fn turn(w: &SessionWriter, user: &str, assistant: &str, ended: i64) -> NodeId {
 fn digest(w: &SessionWriter, summary: &str) {
     let dom = w.with_dom(Dom::clone);
     let content = DigestContent { summary: summary.into(), ..Default::default() };
-    crate::digest::write_drafts(&dom, &content, dom.seq(), None, 0).into_iter().for_each(|d| {
+    crate::digest::write_drafts(&dom, content, None, 0).into_iter().for_each(|d| {
         w.commit_at(d, 0).unwrap();
     });
 }
@@ -84,7 +82,7 @@ async fn digest_open_items_follow_surviving_todo_versions() {
     add(&writer, Some(a), K::Todo, vec![(attr::ID, "1".into())], "independent");
     add(&writer, Some(a), K::Todo, vec![], "anonymous");
     add(&writer, Some(a), K::Decision, vec![(attr::KIND, "question".into()), (attr::STATUS, "waiting".into())], "which?");
-    let open_items = || writer.with_dom(|dom| build_prompt(dom).unwrap().text.lines()
+    let open_items = || writer.with_dom(|dom| build_prompt(dom).unwrap().0.lines()
         .filter(|line| line.starts_with("- ")).map(str::to_owned).collect::<Vec<_>>());
     let initial = open_items();
     assert_eq!(initial, ["- todo: original", "- todo: independent", "- todo: anonymous", "- waiting for an answer: which?"]);
@@ -157,6 +155,8 @@ async fn tools_search_and_read_the_callers_project() {
     add(&a, Some(call_id), K::Input, vec![], "cargo test -p net");
     add(&a, Some(call_id), K::Result, vec![], "ok: 12 passed");
     add(&a, None, K::Todo, vec![(attr::STATE, "pending".into())], "write docs");
+    let prompt = a.with_dom(|dom| build_prompt(dom).unwrap().0);
+    assert!(prompt.contains("Tool bash\n  input: cargo test -p net\n  result: ok: 12 passed\n"));
     let b = open(&env, "b", Some("omgui"), "/w", 200);
     turn(&b, "Theme the sidebar", "Dark tokens done.", 210);
     digest(&b, "Themed the sidebar with dark tokens.");
@@ -226,18 +226,20 @@ async fn tools_search_and_read_the_callers_project() {
 }
 
 fn candidate(session: &str, summary: &str, last_active: i64) -> Candidate {
-    let content = DigestContent { summary: summary.to_owned(), ..Default::default() };
-    Candidate { session: session.into(), title: None, digest: Digest { content, stale: false, model: None }, last_active }
+    let digest = DigestContent { summary: summary.to_owned(), ..Default::default() };
+    Candidate { session: session.into(), title: None, digest, state: DigestState::Fresh, last_active }
 }
 
 #[test]
 fn ranking_mixes_relevance_and_recency_within_the_budget() {
     let day = 24 * 3600 * 1000;
-    let order = |pool: Vec<Candidate>, query: &str, now: i64, budget: usize| rank_and_pack(pool, query, now, budget).into_iter().map(|(s, _)| s).collect::<Vec<_>>();
+    let order = |pool: Vec<Candidate>, query: &str, now: i64, budget: usize| rank_and_pack(&pool, query, now, budget).map(|(s, _)| s.to_owned()).collect::<Vec<_>>();
     let pool = || vec![candidate("old", "Configured the iroh relay and iroh endpoint", 0), candidate("new", "Styled buttons", 10 * day)];
     assert_eq!(order(pool(), "iroh", 10 * day, 10_000), ["old", "new"]);
     assert_eq!(order(pool(), "", 10 * day, 10_000), ["new", "old"]);
     assert!(order(pool(), "iroh", 10 * day, 1).is_empty());
+    let mixed = vec![candidate("large", &"x".repeat(500), 1), candidate("small", "fits", 0)];
+    assert_eq!(order(mixed, "", 1, 40), ["small"]);
     let terms = vec![candidate("unrelated", "unrelated", 0), candidate("once", "common", 0), candidate("twice", "common common", 0), candidate("both", "common rare", 0)];
     assert_eq!(order(terms, "common rare", 0, usize::MAX), ["both", "twice", "once", "unrelated"]);
 }
@@ -247,7 +249,7 @@ async fn digests_rebuild_once_per_burst_and_failures_flag_them_stale() {
     let mut env = env();
     let s = open(&env, "s", Some("omgui"), "/w", 1);
     let dom = || s.with_dom(Dom::clone);
-    assert_eq!(digest_state(&dom()), DigestState::Missing);
+    assert_eq!(digest_node(&dom()).1, DigestState::Missing);
     env.service.notify("s");
     assert_eq!(env.outcomes.recv().await, Some(RebuildOutcome::Skipped { session: "s".into() }));
 
@@ -256,28 +258,30 @@ async fn digests_rebuild_once_per_burst_and_failures_flag_them_stale() {
     env.service.save_settings("omgui", model("fast")).unwrap();
     (0..3).for_each(|_| assert!(env.service.notify("s")));
     assert!(matches!(env.outcomes.recv().await, Some(RebuildOutcome::Rebuilt { .. })));
-    let digest = digest_of(&dom()).unwrap();
-    assert_eq!((digest.content.summary.as_str(), digest.content.pointers, digest.model.as_deref()), ("digest 1", vec![t1], Some("fast")));
-    assert_eq!(digest_state(&dom()), DigestState::Fresh);
+    let (digest, state) = digest_of(&dom()).unwrap();
+    assert_eq!(state, DigestState::Fresh);
+    assert_eq!((digest.summary.as_str(), digest.pointers), ("digest 1", vec![t1]));
+    assert_eq!(env.service.overview("omgui").unwrap().sessions[0].digest_model.as_deref(), Some("fast"));
+    assert_eq!(digest_node(&dom()).1, DigestState::Fresh);
 
     turn(&s, "More", "Sure.", 3);
-    assert_eq!(digest_state(&dom()), DigestState::Stale);
+    assert_eq!(digest_node(&dom()).1, DigestState::Stale);
     env.service.save_settings("omgui", model("broken")).unwrap();
     env.service.notify("s");
     assert!(matches!(env.outcomes.recv().await, Some(RebuildOutcome::Failed { .. })));
-    assert_eq!((digest_of(&dom()).unwrap().content.summary.as_str(), digest_state(&dom())), ("digest 1", DigestState::Stale));
+    assert_eq!((digest_of(&dom()).unwrap().0.summary.as_str(), digest_node(&dom()).1), ("digest 1", DigestState::Stale));
 
     assert!(env.service.set_excluded("s", true).unwrap());
     env.service.notify("s");
     assert_eq!(env.outcomes.recv().await, Some(RebuildOutcome::Skipped { session: "s".into() }));
 
-    let prompt = build_prompt(&dom()).unwrap();
-    assert!(prompt.text.contains("### T2"));
+    let (prompt, labels) = build_prompt(&dom()).unwrap();
+    assert!(prompt.contains("### T2"));
     let answer = |summary: &str, pointers: &str| format!(r#"x {{"summary":"{summary}","decisions":[" d "],"files":[],"open_items":[],"pointers":[{pointers}]}} y"#);
-    let ok = parse_answer(&answer("did it", r#""T1","t1""#), &prompt).unwrap();
+    let ok = parse_answer(&answer("did it", r#""T1","t1""#), &labels).unwrap();
     assert_eq!((ok.pointers, ok.decisions), (vec![t1], vec!["d".to_owned()]));
     for bad in [answer("", ""), answer("s", r#""T3""#), answer("s", r#""X1""#), "no json".into()] {
-        assert_eq!(parse_answer(&bad, &prompt).unwrap_err().code, Errc::Parse, "{bad}");
+        assert_eq!(parse_answer(&bad, &labels).unwrap_err().code, Errc::Parse, "{bad}");
     }
 }
 
@@ -331,24 +335,24 @@ async fn projects_are_listed_created_moved_and_deleted_with_their_folders_links_
     assert!(!moved.join(LINKS_DIR).exists());
     let rows = rows();
     assert!(rows.len() == 2 && rows[0] == "docs 1 /u/docs" && rows[1].starts_with("my/proj 0 "), "{rows:?}");
-    assert!(LiveSessions::new(env.library.clone()).load("a").unwrap().is_some(), "sessions are kept");
-
-    let sessions = LiveSessions::new(env.library.clone());
+    assert!(env.sessions.load("a").is_ok(), "sessions are kept");
     let settings = FileSettingsStore::in_data_dir(env._dir.path());
-    let context = || project_context(&sessions, &settings, "docs", None, "").unwrap();
-    let seen = svc.load_notes("docs").unwrap().1.unwrap().file;
+    let context = || project_context(env.sessions.as_ref(), &settings, "docs", None, "").unwrap();
+    let seen = settings.load_note_snapshot("docs").unwrap();
+    assert_eq!(settings.save_note_checked("other", seen.clone(), "x", false).unwrap_err().code, Errc::InvalidArgument);
     let stale_settings = svc.overview("docs").unwrap().settings;
-    let saved = svc.save_notes("docs", None, Some(("- try iroh relays\r\n".into(), seen.clone()))).unwrap().unwrap().file;
+    let text = "- try iroh relays\r\n";
+    let saved = settings.save_note_checked("docs", seen.clone(), text, false).unwrap();
     assert!(!context().unwrap_or_default().contains("iroh"));
-    svc.save_notes("docs", Some(true), None).unwrap();
+    let shared = settings.save_note_checked("docs", (false, saved), text, true).unwrap();
     svc.save_settings("docs", ProjectSettings { instructions: "Use rustls.".into(), ..stale_settings }).unwrap();
     assert!(context().unwrap().contains("## Project notes\n\nThe user's own notes for this project.\n\n- try iroh relays\n"));
-    assert_eq!(svc.save_notes("docs", None, Some(("stale".into(), seen))).unwrap_err().code, Errc::Conflict);
+    assert_eq!(settings.save_note_checked("docs", seen, "stale", false).unwrap_err().code, Errc::Conflict);
     let notes = env._dir.path().join("projects/docs.ideas.md");
     assert_eq!(std::fs::read(&notes).unwrap(), b"- try iroh relays\r\n");
     std::fs::write(&notes, [0xff, 0xfe]).unwrap();
-    assert_eq!(svc.save_notes("docs", None, Some(("x".into(), saved))).unwrap_err().code, Errc::Conflict);
-    assert!(svc.load_notes("docs").unwrap().1.is_err_and(|e| e.contains("docs.ideas.md")));
+    assert_eq!(settings.save_note_checked("docs", (true, shared), "x", true).unwrap_err().code, Errc::Conflict);
+    assert!(settings.load_note_snapshot("docs").unwrap().1.text().is_err_and(|e| e.to_string().contains("docs.ideas.md")));
     assert_eq!(svc.overview("docs").unwrap().sessions.len(), 1);
     assert!(context().unwrap().contains("Use rustls."), "unreadable notes are left out");
 }
@@ -390,35 +394,35 @@ async fn warm_project_queries_leave_unrelated_histories_out_of_the_snapshot_cach
     assert!(svc.overview("chosen").unwrap().sessions.is_empty());
 }
 
+fn closed_import(env: &Env, id: &str, cwd: &str) -> (Arc<SessionWriter>, NodeId) {
+    let writer = open(env, id, None, cwd, 10);
+    let root = writer.with_dom(|dom| dom.root().unwrap().id);
+    writer.commit(Draft::set(root, attr::NATIVE_ID, "imported")).unwrap();
+    env.library.close(id).unwrap();
+    (writer, root)
+}
+
 #[tokio::test]
 async fn native_sessions_ignore_copied_journals_without_a_project() {
     let env = env();
-    let writer = open(&env, "z", None, "/work", 10);
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    writer.commit(Draft::set(root, attr::NATIVE_ID, "imported")).unwrap();
-    env.library.close("z").unwrap();
+    let (_writer, _) = closed_import(&env, "z", "/work");
     let store = env.library.store().root();
     std::fs::create_dir(store.join("backup")).unwrap();
     std::fs::copy(store.join("z/journal.loaj"), store.join("backup/journal.loaj")).unwrap();
 
-    let sessions = LiveSessions::new(env.library.clone());
     for _ in 0..2 {
-        assert_eq!(sessions.native_sessions("omp").await.unwrap()["imported"], "z");
+        assert_eq!(env.sessions.native_sessions("omp").unwrap()["imported"], "z");
     }
     env.library.delete("z").unwrap();
-    assert!(sessions.native_sessions("omp").await.unwrap().is_empty());
+    assert!(env.sessions.native_sessions("omp").unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn warm_project_queries_follow_live_and_closing_edits_without_turn_end() {
     let env = env();
-    let writer = open(&env, "s", None, "/before", 10);
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    writer.commit(Draft::set(root, attr::NATIVE_ID, "imported")).unwrap();
-    env.library.close("s").unwrap();
+    let (_writer, root) = closed_import(&env, "s", "/before");
     assert!(env.service.projects().unwrap().is_empty());
-    let sessions = LiveSessions::new(env.library.clone());
-    assert_eq!(sessions.native_sessions("omp").await.unwrap()["imported"], "s");
+    assert_eq!(env.sessions.native_sessions("omp").unwrap()["imported"], "s");
 
     let writer = env.library.open("s").unwrap().writer;
     writer.commit(Draft::set(root, attr::PROJECT, "one")).unwrap();
@@ -444,8 +448,7 @@ async fn rename_preserves_project_files_and_live_and_closed_sessions() {
     let env = env();
     let svc = &env.service;
     let (from, to) = ("API / v1", "API é / v2");
-    let folder = env._dir.path().join("repo");
-    std::fs::create_dir(&folder).unwrap();
+    let folder = omgui_fs::testing::fixture_dir(env._dir.path().join("repo"));
     std::fs::write(folder.join("guide.md"), "guide").unwrap();
     let settings = ProjectSettings {
         instructions: "Follow the guide".into(),
@@ -453,12 +456,12 @@ async fn rename_preserves_project_files_and_live_and_closed_sessions() {
         digest_model: Some("digest-model".into()),
         folder: Some(folder.clone()),
         notes_in_context: true,
-        jam: omgui_settings::app::JamOverrides { model: Some("@smol".into()), ..Default::default() },
+        jam: [("model".into(), "@smol".into())].into_iter().collect(),
     };
     svc.create(from, &settings).unwrap();
     let note = "- original note\r\n";
-    let seen = svc.load_notes(from).unwrap().1.unwrap().file;
-    svc.save_notes(from, None, Some((note.into(), seen))).unwrap();
+    let store = FileSettingsStore::in_data_dir(env._dir.path());
+    store.save_note_checked(from, store.load_note_snapshot(from).unwrap(), note, true).unwrap();
 
     let cwd = folder.to_str().unwrap();
     let live = open(&env, "live", Some(from), cwd, 10);
@@ -473,15 +476,16 @@ async fn rename_preserves_project_files_and_live_and_closed_sessions() {
     assert_eq!(overview.settings, settings);
     assert_eq!(overview.cwd.as_deref(), Some(cwd));
     assert_eq!(overview.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["closed", "live"]);
-    let (_shared, saved) = svc.load_notes(to).unwrap();
-    assert_eq!(saved.unwrap().file.contents(), Some(note.as_bytes()));
-    assert_eq!(svc.load_notes(from).unwrap().1.unwrap().file.contents(), None);
+    let (shared, saved) = store.load_note_snapshot(to).unwrap();
+    assert!(shared);
+    assert_eq!(saved.contents(), Some(note.as_bytes()));
+    assert_eq!(store.note_snapshot(from).unwrap().contents(), None);
     assert!(svc.projects().unwrap().iter().all(|p| p.name != from));
     assert_eq!(std::fs::read_to_string(folder.join("guide.md")).unwrap(), "guide");
 
     env.library.close("live").unwrap();
     let store = env.library.store();
-    let reopened = Library::new(store.with_root(store.root()).unwrap(), NodeKey([1; 32]), Arc::new(AllowAll));
+    let reopened = Library::new(store.with_root(store.root()).unwrap(), NodeKey([1; 32]), Arc::new(LocalOnly("local only")));
     for id in ["closed", "live"] {
         let dom = reopened.load(id).unwrap();
         let root = dom.root().unwrap();
@@ -490,7 +494,7 @@ async fn rename_preserves_project_files_and_live_and_closed_sessions() {
         assert_eq!(root.str_attr(attr::PROJECT), Some(to));
     }
     let dom = reopened.load("live").unwrap();
-    assert_eq!(digest_of(&dom).unwrap().content.summary, "a saved digest");
+    assert_eq!(digest_of(&dom).unwrap().0.summary, "a saved digest");
     assert_eq!(dom.children_of_kind(user_turn, K::Message).map(|node| node.text.as_str()).collect::<Vec<_>>(), ["question", "answer"]);
 }
 
@@ -506,8 +510,9 @@ async fn rename_validates_sources_and_refuses_session_and_file_collisions() {
     assert_eq!(svc.rename("implicit", "occupied").unwrap_err().code, Errc::AlreadyExists);
     svc.create("settings", &ProjectSettings::default()).unwrap();
     assert_eq!(svc.rename("implicit", "settings").unwrap_err().code, Errc::AlreadyExists);
-    let path = env._dir.path().join("projects/other.ideas.md");
-    std::fs::write(&path, "orphaned notes").unwrap();
+    let path = omgui_fs::testing::fixture_file(env._dir.path().join("projects/other.ideas.md"), "orphaned notes");
+    let files = FileSettingsStore::in_data_dir(env._dir.path());
+    assert_eq!(files.note_projects().unwrap().into_iter().collect::<Vec<_>>(), ["other", "settings"]);
     assert_eq!(svc.rename("implicit", "other").unwrap_err().code, Errc::AlreadyExists);
     assert_eq!(std::fs::read_to_string(path).unwrap(), "orphaned notes");
     if env._dir.path().join("projects/Settings.json").exists() {
@@ -530,13 +535,13 @@ async fn rename_restores_settings_when_destination_notes_appear_during_rename() 
     let svc = &env.service;
     let settings = ProjectSettings { instructions: "keep me".into(), ..Default::default() };
     svc.create("old", &settings).unwrap();
-    let seen = svc.load_notes("old").unwrap().1.unwrap().file;
-    svc.save_notes("old", None, Some(("old notes".into(), seen))).unwrap();
-    let plan = FileSettingsStore::new(&dir).plan_rename("old", "new", false).unwrap();
+    let store = FileSettingsStore::new(&dir);
+    store.save_note_checked("old", store.load_note_snapshot("old").unwrap(), "old notes", false).unwrap();
+    let plan = store.plan_rename("old", "new", false).unwrap();
     std::fs::write(dir.join("new.ideas.md"), "new notes").unwrap();
     assert_eq!(plan.apply().unwrap_err().code, Errc::AlreadyExists);
     assert_eq!(svc.overview("old").unwrap().settings, settings);
-    assert_eq!(svc.load_notes("old").unwrap().1.unwrap().text, "old notes");
-    assert_eq!(svc.load_notes("new").unwrap().1.unwrap().text, "new notes");
+    assert_eq!(store.note_snapshot("old").unwrap().text().unwrap(), "old notes");
+    assert_eq!(store.note_snapshot("new").unwrap().text().unwrap(), "new notes");
     assert!(!dir.join("new.json").exists());
 }

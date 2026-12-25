@@ -1,6 +1,7 @@
+use crate::platform::{interpreter, resolve_executable};
 use super::{Action, NodeState, Run, RunStatus};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -32,7 +33,6 @@ pub struct PendingExec {
     pub env: Arc<[(String, String)]>,
     pub timeout_ms: u64,
     pub exit: BTreeMap<String, String>,
-    #[serde(default)]
     approval_key: Option<String>,
 }
 
@@ -58,26 +58,17 @@ impl ResolvedInvocation {
             let (name, args) = argv.split_first().expect("program argv is nonempty");
             let name = Path::new(name);
             let script = jam_dir.as_deref().filter(|_| name.is_relative()).map(|dir| dir.join(name)).filter(|script| script.is_file());
-            let (name, args) = if let Some(script) = script {
-                if let [program, flags @ ..] = interpreter(&script) {
-                    let args = flags.iter().map(OsString::from).chain([script.as_os_str().to_owned()])
-                        .chain(args.iter().map(OsString::from)).collect();
-                    bundled_script = script.canonicalize().ok();
-                    (PathBuf::from(program), args)
-                } else {
-                    (script, args.iter().map(OsString::from).collect())
-                }
+            if let Some(script) = script.as_deref() && let [program, flags @ ..] = interpreter(script) {
+                let args = flags.iter().map(OsString::from).chain([script.as_os_str().to_owned()])
+                    .chain(args.iter().map(OsString::from)).collect();
+                bundled_script = script.canonicalize().ok();
+                (PathBuf::from(program), args, None)
             } else {
-                (name.to_owned(), args.iter().map(OsString::from).collect())
-            };
-            (name, args, None)
+                (script.unwrap_or_else(|| name.to_owned()), args.iter().map(OsString::from).collect(), None)
+            }
         } else {
             let script = shell.expect("program specifies argv or shell");
-            #[cfg(windows)]
-            let command = ("cmd", vec!["/D".into(), "/S".into(), "/C".into()], Some(format!("\"{script}\"")));
-            #[cfg(not(windows))]
-            let command = ("sh", vec!["-c".into(), script.into()], None);
-            (PathBuf::from(command.0), command.1, command.2)
+            crate::platform::shell_command(script)
         };
         let executable = resolve_executable(&name, &cwd, env);
         let found = executable.is_some();
@@ -85,17 +76,22 @@ impl ResolvedInvocation {
         let target = found.then(|| executable.canonicalize().ok()).flatten();
         let cwd_target = cwd.canonicalize().ok();
         let approval_key = serde_json::to_string(&("jam-exec-v2", native_path(&executable), found,
-            target.as_deref().map(native_path), Args(&args), &raw_arg, native_path(&cwd), cwd_target.as_deref().map(native_path),
-            jam_dir.as_deref().map(native_path), bundled_script.as_deref().map(native_path), Env(env)))
+            target.as_deref().map(native_path), Sequence(args.iter().map(|arg| Native(arg))), &raw_arg,
+            native_path(&cwd), cwd_target.as_deref().map(native_path), jam_dir.as_deref().map(native_path),
+            bundled_script.as_deref().map(native_path), Sequence(env.iter().filter(|(key, _)| !key.starts_with("JAM_")))))
             .expect("approval key contains only JSON-serializable values");
         Self { executable, found, args, raw_arg, cwd, approval_key }
     }
 
     pub fn approval_key(&self) -> &str { &self.approval_key }
-    pub fn cwd(&self) -> &Path { &self.cwd }
-    pub fn executable(&self) -> Option<&Path> { self.found.then_some(self.executable.as_path()) }
-    pub fn args(&self) -> &[OsString] { &self.args }
-    pub fn raw_arg(&self) -> Option<&str> { self.raw_arg.as_deref() }
+
+    pub(crate) fn into_invocation(self, exec: &Exec) -> Result<omgui_ext_api::Invocation, String> {
+        if !self.found { return Err(format!("Could not find executable for {}", self.display_command())); }
+        Ok(omgui_ext_api::Invocation {
+            executable: self.executable, args: self.args, raw_arg: self.raw_arg, cwd: self.cwd,
+            label: exec.label.clone(), env: exec.env.to_vec(), timeout_ms: exec.timeout_ms,
+        })
+    }
 
     pub fn display_command(&self) -> String {
         let mut command = format!("{:?}", self.executable.as_os_str());
@@ -109,44 +105,11 @@ fn absolute(path: &Path) -> PathBuf {
     if path.is_absolute() { path.to_owned() } else { std::path::absolute(path).unwrap_or_else(|_| path.to_owned()) }
 }
 
-fn resolve_executable(program: &Path, cwd: &Path, env: &[(String, String)]) -> Option<PathBuf> {
-    use omgui_util::exec::{is_path_var, which_in};
+pub(crate) struct Sequence<I>(pub I);
 
-    if program.as_os_str().is_empty() { return None; }
-    let pathext = std::env::var_os("PATHEXT");
-    let find = |path: &Path| which_in(path, None, pathext.as_deref());
-    if program.is_absolute() || program.components().count() > 1 {
-        let path = cwd.join(program);
-        return Some(find(&path).unwrap_or(path));
-    }
-    let path = env.iter().rev().find(|(key, _)| is_path_var(key)).map(|(_, value)| OsString::from(value))
-        .or_else(|| std::env::var_os("PATH"));
-    #[cfg(unix)]
-    let path = path.or_else(|| Some(OsString::from("/bin:/usr/bin")));
-    let found = path.as_ref().and_then(|path| std::env::split_paths(path).find_map(|dir| find(&cwd.join(dir).join(program))));
-    #[cfg(windows)]
-    let found = found.or_else(|| find(&PathBuf::from(std::env::var_os("SystemRoot")?).join("System32").join(program)));
-    found
-}
-
-fn interpreter(script: &Path) -> &'static [&'static str] {
-    #[cfg(unix)]
-    if omgui_util::exec::is_executable(script) { return &[]; }
-    let extension = script.extension().and_then(OsStr::to_str);
-    match extension.map(str::to_ascii_lowercase).as_deref() {
-        Some("py") if cfg!(windows) => &["python"],
-        Some("py") => &["python3"],
-        Some("sh") => &["sh"],
-        Some("ps1") => &["pwsh", "-NoProfile", "-File"],
-        Some("js" | "mjs") => &["node"],
-        _ => &[],
-    }
-}
-
-struct Env<'a>(&'a [(String, String)]);
-impl Serialize for Env<'_> {
+impl<I: Iterator + Clone> Serialize for Sequence<I> where I::Item: Serialize {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().filter(|(key, _)| !key.starts_with("JAM_")))
+        serializer.collect_seq(self.0.clone())
     }
 }
 
@@ -157,13 +120,6 @@ impl Serialize for Native<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if let Some(text) = self.0.to_str() { serializer.serialize_str(text) }
         else { serializer.serialize_bytes(self.0.as_encoded_bytes()) }
-    }
-}
-
-struct Args<'a>(&'a [OsString]);
-impl Serialize for Args<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().map(|arg| Native(arg)))
     }
 }
 
@@ -192,9 +148,9 @@ impl Status {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(super) struct LiveProgram {
+pub(crate) struct LiveProgram {
     pub group: usize,
-    pub exec: Exec,
+    pub exec: Arc<Exec>,
     pub exit: BTreeMap<String, String>,
     pub restart: bool,
     #[serde(default)]
@@ -203,7 +159,7 @@ pub(super) struct LiveProgram {
 
 impl LiveProgram {
     fn invocation(&self, resolved: &ResolvedInvocation) -> PendingExec {
-        PendingExec { command: resolved.display_command(), cwd: resolved.cwd().to_string_lossy().into_owned(),
+        PendingExec { command: resolved.display_command(), cwd: resolved.cwd.to_string_lossy().into_owned(),
             env: self.exec.env.clone(), timeout_ms: self.exec.timeout_ms, exit: self.exit.clone(),
             approval_key: Some(resolved.approval_key().to_owned()) }
     }
@@ -215,32 +171,26 @@ impl Run {
     }
 
     pub fn exited_with_stderr(&mut self, path: &str, code: Option<i32>, stdout: &str, stderr: &str) -> Vec<Action> {
-        let Some(row) = self.program_row(path) else { return Vec::new() };
-        let program = &self.programs[&row];
-        if self.nodes[row].state != NodeState::Running || program.restart { return Vec::new() }
+        let Some(row) = self.running_program(path) else { return Vec::new() };
         let allowed = self.row_outcomes(row);
-        let report = code.and_then(|_| stdout.lines().rev().find(|line| !line.trim().is_empty()))
+        let mut report = code.and_then(|_| stdout.lines().rev().find(|line| !line.trim().is_empty()))
             .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|value| value.get("outcome").and_then(serde_json::Value::as_str).is_some_and(|outcome| allowed.iter().any(|name| name == outcome)));
-        let outcome = report.as_ref().and_then(|value| value["outcome"].as_str())
-            .or_else(|| code.and_then(|code| exit_outcome(&program.exit, allowed, code))).unwrap_or("failed");
+            .filter(|value| value["outcome"].as_str().is_some_and(|outcome| allowed.iter().any(|name| name == outcome)))
+            .unwrap_or_default();
+        let outcome = report["outcome"].as_str()
+            .or_else(|| code.and_then(|code| exit_outcome(&self.programs[&row].exit, allowed, code))).unwrap_or("failed");
         let state = if code.is_none() || (outcome == "failed" && !allowed.iter().any(|name| name == "failed")) {
             NodeState::Failed
         } else { NodeState::Done };
         let outcome = outcome.to_owned();
         let output = tail(stdout, stderr);
-        let (summary, items) = if let Some(mut report) = report {
-            let summary = match report["summary"].take() {
-                serde_json::Value::String(summary) => summary,
-                _ => output.clone(),
-            };
-            let items = serde_json::from_value(report["items"].take()).unwrap_or_default();
-            (summary, items)
-        } else { (output.clone(), Vec::new()) };
         let node = &mut self.nodes[row];
         node.outcome = Some(outcome);
-        node.summary = Some(summary);
-        node.items = items;
+        node.summary = Some(match report.get_mut("summary").map(serde_json::Value::take) {
+            Some(serde_json::Value::String(summary)) => summary,
+            _ => output.clone(),
+        });
+        node.items = report.get_mut("items").and_then(|items| serde_json::from_value(items.take()).ok()).unwrap_or_default();
         let visit = node.current_visit();
         visit.exit = code;
         visit.output = Some(output);
@@ -248,8 +198,7 @@ impl Run {
     }
 
     pub fn denied(&mut self, path: &str) -> Vec<Action> {
-        let Some(row) = self.program_row(path) else { return Vec::new() };
-        if self.nodes[row].state != NodeState::Held { return Vec::new() }
+        let Some(row) = self.held_program(path) else { return Vec::new() };
         self.nodes[row].outcome = Some("denied".into());
         self.nodes[row].summary = Some("Denied by the user".into());
         self.finish_worker(row, NodeState::Failed)
@@ -267,16 +216,17 @@ impl Run {
         self.log(Some(row), format!("{path} held for approval"));
     }
 
-    pub fn held_exec(&self, path: &str) -> Option<&Exec> {
-        let row = self.program_row(path)?;
-        (self.nodes[row].state == NodeState::Held).then_some(&self.programs[&row].exec)
+    fn held_program(&self, path: &str) -> Option<usize> {
+        self.program_row(path).filter(|&row| self.nodes[row].state == NodeState::Held)
     }
 
-    pub fn running_exec(&self, path: &str) -> Option<&Exec> {
-        let row = self.program_row(path)?;
-        let program = &self.programs[&row];
-        (self.nodes[row].state == NodeState::Running && !program.restart).then_some(&program.exec)
+    fn running_program(&self, path: &str) -> Option<usize> {
+        self.program_row(path).filter(|&row| self.nodes[row].state == NodeState::Running && !self.programs[&row].restart)
     }
+
+    pub fn held_exec(&self, path: &str) -> Option<&Exec> { Some(&self.programs[&self.held_program(path)?].exec) }
+
+    pub(crate) fn running_exec(&self, path: &str) -> Option<&Arc<Exec>> { Some(&self.programs[&self.running_program(path)?].exec) }
 
     pub fn program_approved(&mut self, path: &str, by: &str) {
         let Some(row) = self.program_row(path) else { return };
@@ -290,27 +240,44 @@ impl Run {
         let Some(row) = self.program_row(path) else { return };
         let node = &mut self.nodes[row];
         node.waiting = None;
-        let previous = node.pending.take().or(node.invocation.take());
-        if previous.as_ref().is_some_and(|pending| pending.reviewed_key() != Some(invocation.approval_key())) {
+        if let Some(pending) = node.pending.take() { node.invocation = Some(pending); }
+        if let Some(previous) = &node.invocation {
+            if previous.reviewed_key() == Some(invocation.approval_key()) { return }
             node.approval = None;
             node.approval_at = None;
         }
-        node.invocation = Some(previous.filter(|pending| pending.reviewed_key() == Some(invocation.approval_key()))
-            .unwrap_or_else(|| self.programs[&row].invocation(invocation)));
+        node.invocation = Some(self.programs[&row].invocation(invocation));
     }
 
     pub fn release(&mut self, path: &str) -> Vec<Action> {
-        let Some(row) = self.program_row(path) else { return Vec::new() };
-        if self.nodes[row].state != NodeState::Held { return Vec::new() }
-        self.nodes[row].state = NodeState::Running;
+        self.release_program(path).cloned().map(Action::Exec).into_iter().collect()
+    }
+
+    pub(crate) fn release_program(&mut self, path: &str) -> Option<&Arc<Exec>> {
+        self.release_row(self.program_row(path)?)
+    }
+
+    pub(crate) fn release_held_programs(&mut self) -> Vec<Action> {
+        let mut first = HashMap::new();
+        for (&row, program) in &self.programs {
+            if !program.faulted { first.entry(program.exec.path.as_str()).or_insert(row); }
+        }
+        let rows: Vec<_> = self.nodes.iter().filter(|node| node.state == NodeState::Held)
+            .filter_map(|node| first.remove(node.path.as_str())).collect();
+        rows.into_iter().filter_map(|row| self.release_row(row).cloned().map(Action::Exec)).collect()
+    }
+
+    fn release_row(&mut self, row: usize) -> Option<&Arc<Exec>> {
+        let node = &mut self.nodes[row];
+        if node.state != NodeState::Held { return None; }
+        node.state = NodeState::Running;
         let program = self.programs.get_mut(&row).unwrap();
         if self.status == RunStatus::Paused {
             program.restart = true;
-            Vec::new()
-        } else {
-            self.nodes[row].current_visit().started = self.clock;
-            vec![Action::Exec(program.exec.clone())]
+            return None;
         }
+        node.current_visit().started = self.clock;
+        Some(&program.exec)
     }
 
     pub(super) fn program_row(&self, path: &str) -> Option<usize> {
@@ -324,9 +291,8 @@ impl Run {
         ];
         env.extend(self.graph(scope).folder().map(|dir| (JAM_DIR.into(), dir.to_string_lossy().into_owned())));
         env.extend(context.args.iter().map(|(name, value)| (format!("JAM_ARG_{}", upper_snake(name)), value.clone())));
-        for (node, progress) in self.graph(scope).nodes.iter().zip(&context.progress) {
-            let Some(group) = progress.latest.map(|id| &self.groups[id]).filter(|g| g.remaining == 0) else { continue };
-            let name = upper_snake(&node.id);
+        for (node, group) in self.outputs(scope) {
+            let name = upper_snake(node);
             env.push((format!("JAM_OUT_{name}_SUMMARY"), group.summary.clone()));
             env.push((format!("JAM_OUT_{name}_ITEMS"), group.items.join("\n")));
         }

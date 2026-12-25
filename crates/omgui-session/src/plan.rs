@@ -4,11 +4,15 @@ use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::{Arc, Mutex};
 use omgui_bus::SessionWriter;
-use omgui_util::LockExt;
+use omgui_util_api::LockExt;
 use super::no_session;
-use omgui_contracts_harness::{Answer, HarnessSession};
-use omgui_core::{DecisionKind, DecisionStatus, Dom, DomWriter, Draft, ElementKind, MessageKind, Node, NodeId, Op, Patch, PatchSink, Role, SessionMode, TodoState, TurnStatus, Value, answer, attr};
-use omgui_util::error::{Errc, Result, fail};
+use omgui_harness_api::Answer;
+use omgui_harness_runtime::HarnessSession;
+use omgui_core_api::writer::DomWriter;
+use omgui_core_api::{DecisionStatus, Dom, Draft, ElementKind, MessageKind, Node, Op, Patch, PatchSink, SessionMode, TodoState, TurnStatus, Value, attr};
+use omgui_core_api::NodeId;
+use omgui_core_api::{DecisionKind, answer};
+use omgui_util_api::error::{Errc, Result, fail};
 
 pub const PLAN_STEP: &str = "[Plan mode] Tools that change files or run commands are blocked until the user \
 approves a plan. Investigate with read-only tools only, then answer with a concise numbered plan for the \
@@ -46,11 +50,8 @@ pub fn ensure_step(dom: &Dom, sink: &dyn PatchSink) -> Result<NodeId> {
 
 pub fn rearm(writer: &SessionWriter) -> Result<()> {
     let root = writer.with_dom(|dom| {
-        let root = dom.root()?;
-        if root.str_attr(attr::MODE) != Some(SessionMode::Plan.as_str()) || open_step(dom).is_some()
-            || dom.children_of_kind(root.id, ElementKind::Decision).any(|node| node.is_waiting_decision() && is_app_plan(dom, node.id))
-        { return None; }
-        Some(root.id)
+        let root = plan_root(dom)?;
+        (open_step(dom).is_none() && waiting_reviews(dom).next().is_none()).then_some(root.id)
     });
     if let Some(root) = root { insert_step(writer, root, BEGIN_STEP)?; }
     Ok(())
@@ -61,15 +62,17 @@ fn insert_step(sink: &dyn PatchSink, root: NodeId, text: &str) -> Result<NodeId>
     Ok(sink.commit(Draft::insert(root, ElementKind::Todo, attrs, text))?.node)
 }
 
-fn app_step(node: &Node) -> bool {
-    match node.str_attr(attr::ORIGIN) {
-        Some(origin) => origin == STEP_ORIGIN,
-        None => matches!(node.text.as_str(), BEGIN_STEP | REVISE_STEP),
-    }
+fn is_open_step(node: &Node) -> bool {
+    node.kind == ElementKind::Todo && node.str_attr(attr::STATE) == Some(TodoState::InProgress.as_str())
+        && node.str_attr(attr::ORIGIN).map_or_else(|| matches!(node.text.as_str(), BEGIN_STEP | REVISE_STEP), |origin| origin == STEP_ORIGIN)
 }
 
-fn is_open_step(node: &Node) -> bool {
-    node.kind == ElementKind::Todo && app_step(node) && node.str_attr(attr::STATE) == Some(TodoState::InProgress.as_str())
+fn plan_root(dom: &Dom) -> Option<&Node> {
+    dom.root().filter(|root| root.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str()))
+}
+
+fn waiting_reviews(dom: &Dom) -> impl Iterator<Item = &Node> {
+    dom.waiting_decisions().filter(|node| is_app_plan(dom, node.id))
 }
 
 type Rank = (u64, Reverse<NodeId>);
@@ -83,8 +86,7 @@ pub struct ReviewWindow {
     step: Option<NodeId>,
     reconsider: bool,
     last_card: NodeId,
-    ready: BTreeMap<NodeId, u64>,
-    withdrawn: BTreeMap<NodeId, u64>,
+    ranks: BTreeMap<NodeId, u64>,
     candidates: BTreeMap<Rank, u64>,
     interval_start: u64,
     yielded: Option<Rank>,
@@ -93,21 +95,17 @@ pub struct ReviewWindow {
 
 impl ReviewWindow {
     pub fn new(dom: &Dom) -> Self {
-        let recorded = dom.root().and_then(|root| root.str_attr(attr::PLAN_REVIEWED))
-            .and_then(|id| id.parse::<u64>().ok()).map(NodeId).unwrap_or(NodeId::DOCUMENT);
         let last_card = dom.root().into_iter().flat_map(|root| dom.children_of_kind(root.id, ElementKind::Decision))
-            .filter(|node| is_app_plan(dom, node.id)).map(|node| node.id).max().unwrap_or(NodeId::DOCUMENT).max(recorded);
+            .filter(|node| is_app_plan(dom, node.id)).map(|node| node.id).fold(recorded_review(dom), NodeId::max);
         let mut window = Self {
             step: None, reconsider: false, last_card,
-            ready: BTreeMap::new(), withdrawn: BTreeMap::new(), candidates: BTreeMap::new(),
+            ranks: BTreeMap::new(), candidates: BTreeMap::new(),
             interval_start: 0, yielded: None, usable: OnceCell::new(),
         };
-        if let Some(root) = dom.root().filter(|root| root.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str())) {
+        if let Some(root) = plan_root(dom) {
             window.step = open_step(dom);
-            for &turn in root.children.iter().rev() {
-                if turn > last_card && dom.get(turn).is_some_and(|node| node.kind == ElementKind::Turn) && ready_turn(dom, turn) {
-                    window.offer(turn, 0, 0);
-                }
+            for &turn in root.children.iter().rev().filter(|&&id| id > last_card && ready_turn(dom, id)) {
+                window.offer(turn, 0, 0);
             }
         }
         window
@@ -120,7 +118,7 @@ impl ReviewWindow {
     }
 
     fn offer(&mut self, turn: NodeId, seq: u64, since: u64) {
-        let rank = *self.ready.entry(turn).or_insert(seq);
+        let rank = *self.ranks.entry(turn).or_insert(seq);
         if self.includes(turn) { self.candidates.entry((rank, Reverse(turn))).or_insert(since); }
     }
 
@@ -130,14 +128,16 @@ impl ReviewWindow {
         match (self.step, next) {
             (_, None) => self.candidates.clear(),
             (Some(old), Some(new)) if old < new => {
-                for (&turn, &seq) in self.ready.range((Excluded(old), Excluded(new))) {
+                for (&turn, &seq) in self.ranks.range((Excluded(old), Excluded(new))) {
                     self.candidates.remove(&(seq, Reverse(turn)));
                 }
             }
             (old, Some(new)) => {
                 let since = self.interval_start.min(dom.seq());
-                for (&turn, &seq) in self.ready.range((Excluded(new), old.map_or(Unbounded, Excluded))) {
-                    self.candidates.insert((seq, Reverse(turn)), since);
+                for (&turn, &seq) in self.ranks.range((Excluded(new), old.map_or(Unbounded, Excluded))) {
+                    if dom.get(turn).is_some_and(Node::is_done_turn) {
+                        self.candidates.insert((seq, Reverse(turn)), since);
+                    }
                 }
                 self.reconsider = !self.candidates.is_empty();
             }
@@ -145,48 +145,45 @@ impl ReviewWindow {
         self.step = next;
     }
 
-    fn update_turn(&mut self, turn: &Node, patch: &Patch) {
-        if turn.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str()) {
-            if let Some(seq) = self.withdrawn.remove(&turn.id) {
-                self.offer(turn.id, seq, self.interval_start);
-            }
-        } else if let Some(seq) = self.ready.remove(&turn.id) {
-            self.candidates.remove(&(seq, Reverse(turn.id)));
-            self.withdrawn.insert(turn.id, seq);
-        }
-        if matches!(&patch.op, Op::Set { value: Some(Value::Str(status)), .. } if status == TurnStatus::Done.as_str()) {
-            self.interval_start = patch.seq.saturating_add(1);
-        }
-    }
-
     fn observe_patch(&mut self, dom: &Dom, patch: &Patch) {
+        let id = patch.node;
         let status = match &patch.op {
             Op::Remove => {
-                self.withdrawn.remove(&patch.node);
-                if let Some(seq) = self.ready.remove(&patch.node) {
-                    self.candidates.remove(&(seq, Reverse(patch.node)));
-                }
+                if let Some(seq) = self.ranks.remove(&id) { self.candidates.remove(&(seq, Reverse(id))); }
                 return;
             }
             Op::Set { name, .. } => name == attr::STATUS,
-            Op::Insert { kind: ElementKind::Decision, .. } => false,
+            Op::Insert { kind: ElementKind::Decision, .. } => true,
             _ => return,
         };
-        let Some(node) = dom.get(patch.node) else { return };
-        if node.kind == ElementKind::Turn && status { self.update_turn(node, patch); }
-        if node.kind != ElementKind::Decision { return; }
-        if (status || matches!(patch.op, Op::Insert { .. })) && node.is_waiting_approval() {
-            self.interval_start = patch.seq.saturating_add(1);
+        let Some(node) = dom.get(id) else { return };
+        if node.kind == ElementKind::Decision && id > self.last_card && is_app_plan(dom, id) { self.last_card = id; }
+        if !status { return; }
+        if node.kind == ElementKind::Turn {
+            if let Some(&seq) = self.ranks.get(&id) {
+                let rank = (seq, Reverse(id));
+                if node.is_done_turn() && self.includes(id) {
+                    self.candidates.entry(rank).or_insert(self.interval_start);
+                } else {
+                    self.candidates.remove(&rank);
+                }
+            }
+            if !matches!(&patch.op, Op::Set { value: Some(Value::Str(status)), .. } if status == TurnStatus::Done.as_str()) { return; }
+        } else if !node.is_waiting_approval() {
+            return;
         }
-        if patch.node > self.last_card && is_app_plan(dom, patch.node) {
-            self.last_card = patch.node;
-        }
+        self.interval_start = patch.seq.saturating_add(1);
     }
 
-    fn update_membership(&mut self, dom: &Dom, patches: &[Patch], events: &[(u64, NodeId)]) {
+    fn committed(&mut self, dom: &Dom, patches: &[Patch], events: &[(u64, NodeId)]) {
+        self.usable.take();
+        self.reconsider = false;
         let previous = self.last_card;
+        let (mut card_touched, mut review_recorded) = (false, false);
         let mut events = events.iter().peekable();
         for patch in patches {
+            card_touched |= patch.node == previous;
+            review_recorded |= matches!(&patch.op, Op::Set { name, .. } if name == attr::PLAN_REVIEWED);
             let since = self.interval_start;
             self.observe_patch(dom, patch);
             if let Some(&(seq, turn)) = events.next_if(|(seq, _)| *seq == patch.seq)
@@ -195,32 +192,20 @@ impl ReviewWindow {
                 self.offer(turn, seq, since);
             }
         }
-        if patches.iter().any(|patch| matches!(&patch.op, Op::Set { name, .. } if name == attr::PLAN_REVIEWED))
-            && let Some(recorded) = dom.root().and_then(|root| root.str_attr(attr::PLAN_REVIEWED))
-                .and_then(|id| id.parse::<u64>().ok()).map(NodeId)
-        {
-            self.last_card = self.last_card.max(recorded);
+        if review_recorded {
+            self.last_card = self.last_card.max(recorded_review(dom));
         }
         if self.last_card != previous {
-            self.ready.retain(|turn, _| *turn > self.last_card);
-            self.withdrawn.retain(|turn, _| *turn > self.last_card);
+            self.ranks.retain(|turn, _| *turn > self.last_card);
             self.candidates.retain(|&(_, Reverse(turn)), _| turn > self.last_card);
-        }
-        if previous == self.last_card && patches.iter().any(|patch| patch.node == self.last_card)
+        } else if card_touched
             && !dom.get(self.last_card).is_some_and(Node::is_waiting_decision)
         {
             self.reconsider = !self.candidates.is_empty();
         }
-    }
-
-    fn committed(&mut self, dom: &Dom, patches: &[Patch], events: &[(u64, NodeId)]) {
-        self.usable.take();
-        self.reconsider = false;
-        self.update_membership(dom, patches, events);
-        if dom.root().is_none_or(|root| root.str_attr(attr::MODE) != Some(SessionMode::Plan.as_str())) {
+        if plan_root(dom).is_none() {
             self.interval_start = dom.seq().saturating_add(1);
-            self.ready.clear();
-            self.withdrawn.clear();
+            self.ranks.clear();
             self.yielded = None;
             self.candidates.clear();
             self.step = None;
@@ -240,7 +225,7 @@ impl ReviewWindow {
     fn usable_from(&self, dom: &Dom, start: std::ops::Bound<Rank>) -> Option<(Rank, u64)> {
         self.candidates.range((start, Unbounded)).find_map(|(&rank, &since)| {
             let (_, Reverse(turn)) = rank;
-            dom.children(turn).any(|message| message_text(message).is_some()).then_some((rank, since))
+            plan_text(dom, turn).map(|_| (rank, since))
         })
     }
 
@@ -272,7 +257,7 @@ impl ReviewOrder {
 
     pub fn contains(&self, turn: NodeId) -> bool {
         let window = self.0.locked();
-        window.includes(turn) && window.ready.contains_key(&turn)
+        window.ranks.get(&turn).is_some_and(|&seq| window.candidates.contains_key(&(seq, Reverse(turn))))
     }
 
     pub fn opportunity(&self, dom: &Dom, through: u64) -> Option<ReviewWait> {
@@ -302,7 +287,7 @@ impl ReviewOrder {
 pub fn end(dom: &Dom, sink: &dyn PatchSink) -> Result<()> {
     let root = dom.root().ok_or_else(no_session)?.id;
     sink.commit(Draft::set(root, attr::MODE, SessionMode::Normal))?;
-    for review in dom.children_of_kind(root, ElementKind::Decision).filter(|node| node.is_waiting_decision() && is_app_plan(dom, node.id)) {
+    for review in waiting_reviews(dom) {
         sink.commit(Draft::set(review.id, attr::STATUS, DecisionStatus::Cancelled))?;
     }
     for step in dom.children(root).filter(|node| is_open_step(node)) {
@@ -313,24 +298,27 @@ pub fn end(dom: &Dom, sink: &dyn PatchSink) -> Result<()> {
 
 pub fn submit(sink: &dyn PatchSink, session: NodeId, step: NodeId, plan: &str) -> Result<NodeId> {
     sink.commit(Draft::set(step, attr::STATE, "done"))?;
-    let attrs = [(attr::KIND, Value::from("plan")), (attr::STATUS, Value::from("waiting")), (attr::CREATED, Value::Int(omgui_util::time::now_ms()))];
+    let attrs = [(attr::KIND, Value::from("plan")), (attr::STATUS, Value::from("waiting")), (attr::CREATED, Value::Int(omgui_util_api::time::now_ms()))];
     let card = sink.commit(Draft::insert(session, ElementKind::Decision, attrs, plan))?.node;
     sink.commit(Draft::set(session, attr::PLAN_REVIEWED, card.0.to_string()))?;
     Ok(card)
 }
 
+fn recorded_review(dom: &Dom) -> NodeId {
+    dom.root().and_then(|root| root.str_attr(attr::PLAN_REVIEWED))
+        .and_then(|id| id.parse().ok()).map(NodeId).unwrap_or(omgui_core_api::DOCUMENT)
+}
+
 pub fn is_app_plan(dom: &Dom, decision: NodeId) -> bool {
     let Some(node) = dom.get(decision) else { return false };
     node.kind == ElementKind::Decision
-        && node.str_attr(attr::KIND) == Some(DecisionKind::Plan.as_str())
+        && node.str_attr(attr::KIND) == Some(DecisionKind::Plan.into())
         && node.attr(attr::OPTIONS).is_none()
         && dom.root().is_some_and(|root| node.parent == root.id)
 }
 
 fn message_text(message: &Node) -> Option<&str> {
-    if message.kind != ElementKind::Message || message.str_attr(attr::ROLE) != Some(Role::Assistant.as_str())
-        || message.str_attr(attr::KIND).is_some_and(|k| k != MessageKind::Text.as_str())
-    {
+    if !message.is_assistant_message() || message.str_attr(attr::KIND).is_some_and(|k| k != MessageKind::Text.as_str()) {
         return None;
     }
     let text = message.text.trim();
@@ -338,32 +326,26 @@ fn message_text(message: &Node) -> Option<&str> {
 }
 
 pub fn plan_text(dom: &Dom, turn: NodeId) -> Option<&str> {
-    dom.get(turn)?.children.iter().rev().find_map(|&id| message_text(dom.get(id)?))
-}
-
-fn done(dom: &Dom, turn: NodeId) -> bool {
-    dom.get(turn).is_some_and(|n| n.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str()))
+    dom.children(turn).rev().find_map(message_text)
 }
 
 fn ready_turn(dom: &Dom, turn: NodeId) -> bool {
-    done(dom, turn)
-        && dom.root().is_some_and(|root| root.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str()))
-        && dom.children(turn).any(|message| message_text(message).is_some())
+    dom.get(turn).is_some_and(Node::is_done_turn) && plan_root(dom).is_some() && plan_text(dom, turn).is_some()
 }
 
 pub fn ready_patch(dom: &Dom, patch: &Patch) -> Option<NodeId> {
     match &patch.op {
         Op::Set { name, .. } if name == attr::STATUS => {
-            return (dom.get(patch.node)?.kind == ElementKind::Turn && ready_turn(dom, patch.node)).then_some(patch.node);
+            return ready_turn(dom, patch.node).then_some(patch.node);
         }
         Op::Insert { kind: ElementKind::Message, .. } | Op::Append { .. } => {}
-        Op::Set { name, .. } if matches!(name.as_str(), omgui_core::schema::TEXT | attr::ROLE | attr::KIND) => {}
+        Op::Set { name, .. } if matches!(name.as_str(), omgui_core_api::schema::TEXT | attr::ROLE | attr::KIND) => {}
         _ => return None,
     }
-    if dom.root()?.str_attr(attr::MODE) != Some(SessionMode::Plan.as_str()) { return None; }
+    plan_root(dom)?;
     let message = dom.get(patch.node)?;
     let turn = dom.get(message.parent)?;
-    if turn.kind != ElementKind::Turn || turn.str_attr(attr::STATUS) != Some(TurnStatus::Done.as_str()) { return None; }
+    if !turn.is_done_turn() { return None; }
     if let Op::Append { text } = &patch.op
         && (text.trim().is_empty() || message.text.trim_start().len() > text.len())
     {
@@ -373,7 +355,7 @@ pub fn ready_patch(dom: &Dom, patch: &Patch) -> Option<NodeId> {
 }
 
 pub fn open_step(dom: &Dom) -> Option<NodeId> {
-    dom.root()?.children.iter().rev().copied().find(|id| dom.get(*id).is_some_and(is_open_step))
+    dom.children(dom.root?).rfind(|node| is_open_step(node)).map(|node| node.id)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -399,18 +381,14 @@ pub async fn answer_plan(session: &dyn HarnessSession, dom: &Dom, sink: &dyn Pat
         Verdict::Reject(feedback) => (answer::REJECT, Some(feedback.as_str())),
     };
     DomWriter::new(sink).answer(decision, vec![Value::from(value)], by, reason)?;
-    let plan = match verdict {
-        Verdict::Reject(feedback) => {
-            let step = insert_step(sink, root, REVISE_STEP)?;
-            let prompt = wrap_prompt(&format!("The user rejected the plan. Feedback: {feedback}\nRevise the plan."));
-            return Ok(Outcome::Revise { prompt, step });
-        }
-        Verdict::Edit(edited) => edited,
-        Verdict::Approve => dom.get(decision).map(|d| d.text.clone()).unwrap_or_default(),
-    };
-    match session.set_mode(SessionMode::Normal).await {
-        Err(error) if error.code != Errc::Unsupported => return Err(error),
-        _ => {}
+    if let Verdict::Reject(feedback) = &verdict {
+        let step = insert_step(sink, root, REVISE_STEP)?;
+        let prompt = wrap_prompt(&format!("The user rejected the plan. Feedback: {feedback}\nRevise the plan."));
+        return Ok(Outcome::Revise { prompt, step });
+    }
+    let plan = reason.or_else(|| dom.get(decision).map(|d| d.text.as_str())).unwrap_or_default();
+    if let Err(error) = session.set_mode(SessionMode::Normal).await && error.code != Errc::Unsupported {
+        return Err(error);
     }
     sink.commit(Draft::set(root, attr::MODE, SessionMode::Normal))?;
     Ok(Outcome::Execute { prompt: format!("The user approved this plan. Carry it out now.\n\n{plan}") })

@@ -1,11 +1,15 @@
+#[path = "platform/sync.rs"]
+mod platform;
+
+use platform::{check_collisions, check_guest_name};
 use crate::client::StubClient;
 use crate::proto::ExecRequest;
-use omgui_util::error::{Errc, Error, Result, fail};
-use omgui_util::exec::NoWindow;
-use omgui_util::workload::{Owner, track_tokio};
+use omgui_util_api::error::{Errc, Error, Result, fail};
+use omgui_workload::process::NoWindow;
+use omgui_workload::{Owner, track_tokio};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::SystemTime;
 use tokio::io::AsyncWriteExt;
@@ -29,7 +33,7 @@ pub struct Manifest { files: BTreeMap<String, Stamp>, dirs: BTreeSet<String> }
 struct Stamp { len: u64, modified: Option<SystemTime> }
 
 fn invalid(message: impl Into<String>) -> Error {
-    Error::new(Errc::InvalidArgument, format!("isolation: {}", message.into()))
+    omgui_util_api::error::err(Errc::InvalidArgument, format!("isolation: {}", message.into()))
 }
 
 fn stamp(path: &Path) -> Option<Stamp> {
@@ -43,57 +47,6 @@ fn stamp(path: &Path) -> Option<Stamp> {
 fn check_name(name: &str) -> Result<()> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.contains('\0') {
         return Err(invalid(format!("invalid directory entry: {name:?}")));
-    }
-    Ok(())
-}
-
-fn windows_name_problem(name: &str) -> Option<&'static str> {
-    if name.contains(':') {
-        return Some("contains ':' (a drive or stream)");
-    }
-    if name.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
-        return Some("contains a character Windows does not allow");
-    }
-    if name.ends_with('.') || name.ends_with(' ') {
-        return Some("ends with a dot or a space");
-    }
-    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ').to_uppercase();
-    const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
-    let numbered = |prefix: &str| {
-        stem.strip_prefix(prefix).is_some_and(|rest| matches!(rest.chars().collect::<Vec<_>>()[..], [c] if matches!(c, '1'..='9' | '¹' | '²' | '³')))
-    };
-    if DEVICES.contains(&stem.as_str()) || numbered("COM") || numbered("LPT") {
-        return Some("is a reserved device name");
-    }
-    if name.eq_ignore_ascii_case("git~1") {
-        return Some("is the short name of .git");
-    }
-    None
-}
-
-fn check_guest_name(name: &str, top: bool) -> Result<()> {
-    check_name(name)?;
-    if !cfg!(windows) {
-        return Ok(());
-    }
-    if let Some(problem) = windows_name_problem(name) {
-        return Err(invalid(format!("guest entry {name:?} can't be copied to Windows: it {problem}")));
-    }
-    if name.eq_ignore_ascii_case(".git") && !(top && name == ".git") {
-        return Err(invalid(format!("guest entry {name:?} can't be copied to Windows: it would replace .git")));
-    }
-    Ok(())
-}
-
-fn check_collisions<'a>(names: impl Iterator<Item = &'a str>, dir: &str) -> Result<()> {
-    if !cfg!(windows) {
-        return Ok(());
-    }
-    let mut seen = HashSet::new();
-    for name in names {
-        if !seen.insert(name.to_lowercase()) {
-            return Err(invalid(format!("guest entries of {dir} differ only in case ({name:?}); Windows can't hold both")));
-        }
     }
     Ok(())
 }
@@ -117,7 +70,7 @@ fn check_archive(archive: &[u8]) -> Result<()> {
         match entry.header().entry_type() {
             tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::Directory => {}
             tar::EntryType::Link => drop(member_names(&entry.link_name_bytes().unwrap_or_default())?),
-            tar::EntryType::Symlink if cfg!(windows) => {
+            tar::EntryType::Symlink if !platform::GUEST_LINKS_SUPPORTED => {
                 return Err(invalid(format!("guest symlink {wire} can't be copied to Windows; replace it with a regular file or remove it")));
             }
             tar::EntryType::Symlink => {}
@@ -134,35 +87,14 @@ fn check_archive(archive: &[u8]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
-fn check_sendable(dir: &Path, top: bool) -> Result<Vec<String>> {
-    let mut git = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if top && name.eq_ignore_ascii_case(".git") {
-            git.extend(name.to_str().filter(|name| *name != ".git").map(str::to_owned));
-            continue;
-        }
-        let meta = std::fs::symlink_metadata(entry.path())?;
-        if crate::isolation::is_link(&meta) {
-            return Err(invalid(format!("{} is a link; links can't be copied to a guest from Windows", entry.path().display())));
-        }
-        if meta.is_dir() {
-            check_sendable(&entry.path(), false)?;
-        }
-    }
-    Ok(git)
-}
-
 fn refuse_broad(workspace: &Path) -> Result<()> {
-    let ws = omgui_util::fs::canonicalize(workspace)?;
+    let ws = omgui_exec::paths::canonicalize(workspace)?;
     for (candidate, what) in [
-        (omgui_util::fs::home(), "your home folder or one of its parents"),
+        (omgui_exec::paths::home(), "your home folder or one of its parents"),
         (Some(std::env::temp_dir()), "the temp folder or one of its parents"),
     ] {
         let Some(candidate) = candidate else { continue };
-        let Ok(candidate) = omgui_util::fs::canonicalize(&candidate) else { continue };
+        let Ok(candidate) = omgui_exec::paths::canonicalize(&candidate) else { continue };
         if candidate.starts_with(&ws) {
             return Err(invalid(format!("{} is {what}; run sandbox_task from a project folder", ws.display())));
         }
@@ -178,11 +110,8 @@ fn manifest(root: &Path, limits: Limits) -> Result<Manifest> {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if rel.is_empty() {
-                let is_git = if cfg!(windows) { name.eq_ignore_ascii_case(".git") } else { name == ".git" };
-                if is_git || name.starts_with(STAGING_PREFIX) || name == ARCHIVE {
-                    continue;
-                }
+            if rel.is_empty() && (platform::is_git(&name) || name.starts_with(STAGING_PREFIX) || name == ARCHIVE) {
+                continue;
             }
             let child_rel = if rel.is_empty() { name } else { format!("{rel}/{name}") };
             let meta = std::fs::symlink_metadata(entry.path())?;
@@ -227,10 +156,7 @@ async fn tar(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
 pub async fn copy_in(client: &StubClient, workspace: &Path) -> Result<Manifest> {
     refuse_broad(workspace)?;
     let base = manifest(workspace, LIMITS)?;
-    #[cfg(windows)]
-    let excludes: Vec<String> = check_sendable(workspace, true)?.into_iter().map(|name| format!("--exclude=./{name}")).collect();
-    #[cfg(not(windows))]
-    let excludes: Vec<String> = Vec::new();
+    let excludes = platform::archive_excludes(workspace)?;
     let args: Vec<&str> = PACK[..PACK.len() - 1].iter().copied().chain(excludes.iter().map(String::as_str)).chain(PACK.last().copied()).collect();
     let archive = tar(workspace, &args, &[]).await?;
     for (index, part) in archive.chunks(PART).enumerate() {
@@ -242,17 +168,36 @@ pub async fn copy_in(client: &StubClient, workspace: &Path) -> Result<Manifest> 
 }
 
 pub async fn copy_out(client: &StubClient, workspace: &Path, base: &Manifest) -> Result<()> {
-    let archive = client.run(ExecRequest { argv: ["tar"].iter().chain(PACK).map(|arg| (*arg).to_owned()).collect(), ..ExecRequest::default() }).await?;
-    unpack(workspace, &archive, base).await
+    copy_out_checked(client, workspace, base, || Ok(())).await
 }
 
-async fn unpack(workspace: &Path, archive: &[u8], base: &Manifest) -> Result<()> {
+pub(crate) async fn copy_out_checked(
+    client: &StubClient,
+    workspace: &Path,
+    base: &Manifest,
+    before_apply: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let archive = client.run(ExecRequest { argv: ["tar"].iter().chain(PACK).map(|arg| (*arg).to_owned()).collect(), ..ExecRequest::default() }).await?;
+    unpack_checked(workspace, &archive, base, before_apply).await
+}
+
+async fn unpack_checked(
+    workspace: &Path,
+    archive: &[u8],
+    base: &Manifest,
+    before_apply: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     check_archive(archive)?;
     let unchanged = unchanged_files(workspace, archive)?;
     let changed = if unchanged.is_empty() { None } else { Some(without(archive, &unchanged)?) };
     let staging = tempfile::Builder::new().prefix(STAGING_PREFIX).tempdir_in(workspace)?;
     tar(staging.path(), &["-xf", "-", "--no-same-owner"], changed.as_deref().unwrap_or(archive)).await?;
-    apply(workspace, staging.path(), base, &unchanged)
+    before_apply()?;
+    apply(workspace, staging.path(), base, &unchanged).map_err(|mut error| {
+        let kept = staging.keep();
+        error.message = format!("{}; the sandbox's copy of the workspace is kept in {}", error.message, kept.display());
+        error
+    })
 }
 
 fn unchanged_files(workspace: &Path, archive: &[u8]) -> Result<HashMap<String, u64>> {
@@ -300,13 +245,19 @@ fn without(archive: &[u8], unchanged: &HashMap<String, u64>) -> Result<Vec<u8>> 
     Ok(builder.into_inner()?)
 }
 
-fn check_workspace_parents(root: &Path, relative: &str) -> std::io::Result<()> {
+fn check_workspace_parents(root: &Path, relative: &str, removed_files: &BTreeSet<&str>) -> std::io::Result<()> {
     let Some((parents, _)) = relative.rsplit_once('/') else { return Ok(()) };
     let mut dir = root.to_path_buf();
+    let mut rel = String::new();
     for part in parents.split('/') {
+        if !rel.is_empty() {
+            rel.push('/');
+        }
+        rel.push_str(part);
         dir.push(part);
         match std::fs::symlink_metadata(&dir) {
             Ok(meta) if meta.is_dir() && !crate::isolation::is_link(&meta) => {}
+            Ok(_) if removed_files.contains(rel.as_str()) => return Ok(()),
             Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::NotADirectory, "a workspace parent is no longer a directory")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
@@ -351,11 +302,11 @@ fn reconcile_aliases(workspace: &Path, base: &mut Manifest, returned: &Manifest,
         let Some(old_dir) = base.dirs.iter().find(|dir| !returned.dirs.contains(*dir) && dir.to_lowercase() == new_lower).cloned() else {
             continue;
         };
-        if let Err(error) = check_workspace_parents(workspace, &old_dir) {
+        if let Err(error) = check_workspace_parents(workspace, &old_dir, &BTreeSet::new()) {
             problems.push(format!("{old_dir}: {error}"));
             continue;
         }
-        if let Err(error) = check_workspace_parents(workspace, new_dir) {
+        if let Err(error) = check_workspace_parents(workspace, new_dir, &BTreeSet::new()) {
             problems.push(format!("{new_dir}: {error}"));
             continue;
         }
@@ -391,12 +342,12 @@ fn reconcile_aliases(workspace: &Path, base: &mut Manifest, returned: &Manifest,
         })
         .collect();
     for (old_rel, new_rel, was) in file_aliases {
-        if let Err(error) = check_workspace_parents(workspace, &old_rel) {
+        if let Err(error) = check_workspace_parents(workspace, &old_rel, &BTreeSet::new()) {
             problems.push(format!("{old_rel}: {error}"));
             skip_files.insert(new_rel);
             continue;
         }
-        if let Err(error) = check_workspace_parents(workspace, &new_rel) {
+        if let Err(error) = check_workspace_parents(workspace, &new_rel, &BTreeSet::new()) {
             problems.push(format!("{new_rel}: {error}"));
             skip_files.insert(new_rel);
             continue;
@@ -423,84 +374,136 @@ fn reconcile_aliases(workspace: &Path, base: &mut Manifest, returned: &Manifest,
     skip_files
 }
 
+fn dir_clears(root: &Path, rel: &str, removed_files: &BTreeSet<&str>, removed_dirs: &BTreeSet<&str>) -> bool {
+    let Ok(entries) = std::fs::read_dir(root.join(rel)) else { return false };
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let child = format!("{rel}/{name}");
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { return false };
+        if meta.is_dir() && !crate::isolation::is_link(&meta) {
+            if !removed_dirs.contains(child.as_str()) || !dir_clears(root, &child, removed_files, removed_dirs) {
+                return false;
+            }
+        } else if !removed_files.contains(child.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+enum Action {
+    RemoveFile,
+    RemoveDir,
+    CreateDir,
+    MoveFile(PathBuf),
+}
+
+impl Action {
+    fn apply(self, dst: &Path) -> std::io::Result<()> {
+        match self {
+            Self::RemoveFile => std::fs::remove_file(dst),
+            Self::RemoveDir => {
+                let _ = std::fs::remove_dir(dst);
+                Ok(())
+            }
+            Self::CreateDir => std::fs::create_dir_all(dst),
+            Self::MoveFile(src) => {
+                if let Some(parent) = dst.parent().filter(|path| !path.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::rename(src, dst)
+            }
+        }
+    }
+}
+
 fn apply(workspace: &Path, staging: &Path, base: &Manifest, unchanged: &HashMap<String, u64>) -> Result<()> {
     let mut returned = manifest(staging, Limits { files: usize::MAX, bytes: u64::MAX })?;
     returned.files.extend(unchanged.iter().map(|(rel, len)| (rel.clone(), Stamp { len: *len, modified: None })));
+    for rel in unchanged.keys() {
+        returned.dirs.extend(rel.match_indices('/').map(|(index, _)| rel[..index].to_owned()));
+    }
     let mut base = base.clone();
-    let mut problems: Vec<String> = Vec::new();
-    let skip_files = if cfg!(windows) {
+    let mut problems = Vec::new();
+    let mut removed_files = BTreeSet::new();
+    let mut removed_dirs = BTreeSet::new();
+    let mut actions = Vec::new();
+    let skip_files = if platform::CASE_ALIASES {
         reconcile_aliases(workspace, &mut base, &returned, &mut problems)
     } else {
         HashSet::new()
     };
-    for rel in returned.files.keys() {
-        if skip_files.contains(rel) {
-            continue;
-        }
-        if let Err(error) = check_workspace_parents(workspace, rel) {
-            problems.push(format!("{rel}: {error}"));
-            continue;
-        }
-        let (src, dst) = (staging.join(rel), workspace.join(rel));
-        let now = stamp(&dst);
-        if unchanged.contains_key(rel) || same(&src, &dst) {
-            continue;
-        }
-        if now != base.files.get(rel).copied() {
-            problems.push(format!("{rel} changed on this machine during the run"));
-            continue;
-        }
-        if let Some(parent) = dst.parent()
-            && !parent.as_os_str().is_empty()
-                && let Err(error) = std::fs::create_dir_all(parent) {
-                    problems.push(format!("{rel}: {error}"));
-                    continue;
-                }
-        if let Err(error) = std::fs::rename(&src, &dst) {
-            problems.push(format!("{rel}: {error}"));
-        }
-    }
+    let checked = |rel: &str, removed: &BTreeSet<&str>, problems: &mut Vec<String>| {
+        check_workspace_parents(workspace, rel, removed)
+            .inspect_err(|error| problems.push(format!("{rel}: {error}"))).is_ok()
+    };
+
     for (rel, was) in &base.files {
-        if returned.files.contains_key(rel) {
-            continue;
-        }
-        if let Err(error) = check_workspace_parents(workspace, rel) {
-            problems.push(format!("{rel}: {error}"));
-            continue;
-        }
+        if returned.files.contains_key(rel) || !checked(rel, &removed_files, &mut problems) { continue; }
         let dst = workspace.join(rel);
         match stamp(&dst) {
             Some(now) if now == *was => {
-                if let Err(error) = std::fs::remove_file(&dst) {
-                    problems.push(format!("{rel}: {error}"));
-                }
+                removed_files.insert(rel.as_str());
+                actions.push((rel, dst, Action::RemoveFile));
             }
             Some(_) => problems.push(format!("{rel} changed on this machine during the run")),
             None => {}
         }
     }
-    for rel in &returned.dirs {
-        if let Err(error) = check_workspace_parents(workspace, rel) {
-            problems.push(format!("{rel}: {error}"));
-            continue;
-        }
-        let dst = workspace.join(rel);
-        if !dst.exists()
-            && let Err(error) = std::fs::create_dir_all(&dst) {
-                problems.push(format!("{rel}: {error}"));
-            }
-    }
-    let mut dropped: Vec<&String> = base.dirs.iter().filter(|rel| !returned.dirs.contains(*rel)).collect();
+
+    let mut dropped: Vec<_> = base.dirs.difference(&returned.dirs).collect();
     dropped.sort_by_key(|rel| std::cmp::Reverse(rel.matches('/').count()));
-    for rel in dropped {
-        if let Err(error) = check_workspace_parents(workspace, rel) {
-            problems.push(format!("{rel}: {error}"));
+    let dirs = dropped.into_iter().map(|rel| (rel, false)).chain(returned.dirs.iter().map(|rel| (rel, true)));
+    for (rel, keep) in dirs {
+        if !checked(rel, &removed_files, &mut problems) { continue; }
+        let dst = workspace.join(rel);
+        match std::fs::symlink_metadata(&dst) {
+            Ok(meta) if meta.is_dir() && !crate::isolation::is_link(&meta) => {
+                if keep { continue; }
+                removed_dirs.insert(rel.as_str());
+                if dir_clears(workspace, rel, &removed_files, &removed_dirs) {
+                    actions.push((rel, dst, Action::RemoveDir));
+                } else {
+                    problems.push(format!("{rel} contains files that changed on this machine during the run"));
+                }
+            }
+            Ok(_) if keep && removed_files.contains(rel.as_str()) => actions.push((rel, dst, Action::CreateDir)),
+            Ok(_) => problems.push(format!("{rel} changed on this machine during the run")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if keep { actions.push((rel, dst, Action::CreateDir)); }
+            }
+            Err(error) => problems.push(format!("{rel}: {error}")),
+        }
+    }
+
+    for rel in returned.files.keys() {
+        if skip_files.contains(rel) {
             continue;
         }
-        let _ = std::fs::remove_dir(workspace.join(rel));
+        let (src, dst) = (staging.join(rel), workspace.join(rel));
+        if unchanged.contains_key(rel) || same(&src, &dst) || !checked(rel, &removed_files, &mut problems) { continue; }
+        if stamp(&dst) != base.files.get(rel).copied()
+            || (std::fs::symlink_metadata(&dst).is_ok_and(|meta| meta.is_dir() && !crate::isolation::is_link(&meta))
+                && !removed_dirs.contains(rel.as_str()))
+        {
+            problems.push(format!("{rel} changed on this machine during the run"));
+        } else {
+            actions.push((rel, dst, Action::MoveFile(src)));
+        }
+    }
+
+    if !problems.is_empty() {
+        return Err(omgui_util_api::error::err(Errc::Conflict, format!("isolation: no sandbox changes were applied, because these conflict with this machine: {}", problems.join("; "))));
+    }
+
+    for (rel, dst, action) in actions {
+        if let Err(error) = action.apply(&dst) {
+            problems.push(format!("{rel}: {error}"));
+        }
     }
     if !problems.is_empty() {
-        return Err(Error::new(Errc::Conflict, format!("isolation: these sandbox changes were not applied: {}", problems.join("; "))));
+        return Err(omgui_util_api::error::err(Errc::Conflict, format!("isolation: the other sandbox changes were applied, but these failed: {}", problems.join("; "))));
     }
     Ok(())
 }

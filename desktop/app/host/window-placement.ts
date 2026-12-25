@@ -1,12 +1,12 @@
+import {windowSizeFloor} from './platform';
+import {MAIN_WINDOW_TILE_KEY} from '../shared/window';
 import {randomUUID} from 'node:crypto';
 import {constants} from 'node:fs';
 import {mkdir, open, rename, rm} from 'node:fs/promises';
 import {join} from 'node:path';
-import {isBuiltinTile, parseUserTileInstance, type Tile} from '../../features/tiling/shared/layout';
 
 export const WINDOW_PLACEMENT_FILE = 'electron-window-placement.json';
 export const MAX_WINDOW_PLACEMENT_BYTES = 131_072;
-export const MAIN_WINDOW_TILE_KEY = 'main';
 export const MAIN_WINDOW_MIN_SIZE: WindowMinimumSize = {minWidth: 360, minHeight: 280};
 export const DETACHED_WINDOW_MIN_SIZE: WindowMinimumSize = {minWidth: 320, minHeight: 240};
 
@@ -85,6 +85,7 @@ interface AttachedWindowPlacement {
 }
 
 interface WindowPlacementOptions {
+  parseStoredTileKey: TileKeyParser;
   dataDir: string;
   filePath?: string;
   screen: PlacementScreen;
@@ -137,19 +138,6 @@ export function stableProfileSlug(value: unknown): string | null {
   return value;
 }
 
-export function tilePlacementKey(tile: Tile): string | null {
-  if (parseUserTileInstance(tile)) return tile;
-  if (isBuiltinTile(tile)) return `tile:${tile}`;
-  return null;
-}
-
-export function parseStoredTileKey(value: unknown): string | null {
-  if (value === MAIN_WINDOW_TILE_KEY) return MAIN_WINDOW_TILE_KEY;
-  if (typeof value !== 'string') return null;
-  if (value.startsWith('tile:')) return isBuiltinTile(value.slice(5)) ? value : null;
-  return parseUserTileInstance(value) ? value : null;
-}
-
 function readBounds(value: unknown, strict: boolean): WindowBounds | undefined {
   if (strict ? !hasExactKeys(value, ['x', 'y', 'width', 'height']) : (!value || typeof value !== 'object')) {
     return undefined;
@@ -182,7 +170,9 @@ function parsePlacementEntry(value: unknown): WindowPlacement | undefined {
   return {bounds, maximized: value.maximized};
 }
 
-export function parseWindowPlacementStore(raw: unknown): Map<string, Map<string, WindowPlacement>> {
+type TileKeyParser = (value: unknown) => string | null;
+
+export function parseWindowPlacementStore(raw: unknown, parseStoredTileKey: TileKeyParser): Map<string, Map<string, WindowPlacement>> {
   const result = new Map<string, Map<string, WindowPlacement>>();
   if (!hasExactKeys(raw, ['version', 'profiles']) || raw.version !== 1 || !isPlainObject(raw.profiles)) {
     return result;
@@ -205,10 +195,9 @@ export function parseWindowPlacementStore(raw: unknown): Map<string, Map<string,
 
 export function platformMinimumSize(
   minimum: WindowMinimumSize,
-  platform: NodeJS.Platform = process.platform,
+  platform?: NodeJS.Platform,
 ): WindowMinimumSize {
-  const floorWidth = platform === 'win32' ? 136 : 120;
-  const floorHeight = platform === 'win32' ? 39 : 48;
+  const {floorWidth, floorHeight} = windowSizeFloor(platform);
   const minWidth = Number.isFinite(minimum.minWidth) && minimum.minWidth > 0
     ? clampInt32(minimum.minWidth, floorWidth, INT32_MAX)
     : floorWidth;
@@ -256,7 +245,7 @@ export function clampWindowPlacement(
   placement: WindowPlacement,
   screen: PlacementScreen,
   minimum: WindowMinimumSize,
-  platform: NodeJS.Platform = process.platform,
+  platform?: NodeJS.Platform,
 ): ClampedPlacement | null {
   if (
     !Number.isFinite(placement.bounds.x) ||
@@ -361,7 +350,7 @@ function boundStoreToByteLimit(
   return serializeStore(store);
 }
 
-async function readPlacementFile(filePath: string, warn: (message: string, error?: unknown) => void): Promise<Map<string, Map<string, WindowPlacement>>> {
+async function readPlacementFile(filePath: string, parseStoredTileKey: TileKeyParser, warn: (message: string, error?: unknown) => void): Promise<Map<string, Map<string, WindowPlacement>>> {
   try {
     const file = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
     try {
@@ -381,7 +370,7 @@ async function readPlacementFile(filePath: string, warn: (message: string, error
       }
       if (length === bytes.length) return new Map();
       const text = new TextDecoder('utf-8', {fatal: true}).decode(bytes.subarray(0, length));
-      return parseWindowPlacementStore(JSON.parse(text));
+      return parseWindowPlacementStore(JSON.parse(text), parseStoredTileKey);
     } finally {
       await file.close();
     }
@@ -425,7 +414,7 @@ export function createWindowPlacement(options: WindowPlacementOptions) {
   const filePath = options.filePath ?? join(options.dataDir, WINDOW_PLACEMENT_FILE);
   const debounceMs = options.debounceMs ?? DEFAULT_SAVE_DEBOUNCE_MS;
   const maxBytes = Math.min(options.maxBytes ?? MAX_WINDOW_PLACEMENT_BYTES, MAX_WINDOW_PLACEMENT_BYTES);
-  const platform = options.platform ?? process.platform;
+  const {platform} = options;
   const warn = options.warn ?? ((message: string, error?: unknown) => console.warn(message, error));
 
   let activeSlug = stableProfileSlug(options.initialProfileSlug) ?? 'default';
@@ -653,7 +642,7 @@ export function createWindowPlacement(options: WindowPlacementOptions) {
 
   return {
     async load(): Promise<void> {
-      store = await readPlacementFile(filePath, warn);
+      store = await readPlacementFile(filePath, options.parseStoredTileKey, warn);
     },
     activeProfileSlug(): string {
       return activeSlug;

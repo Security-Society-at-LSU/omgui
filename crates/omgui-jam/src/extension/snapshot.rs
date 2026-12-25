@@ -1,0 +1,573 @@
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, RandomState};
+use std::path::Path;
+use std::sync::{Arc, LazyLock};
+
+use crate::USER;
+use crate::board::{AutoState, Board, BoardSnapshot, Boards, Post};
+use crate::graph::{AgentNode, Node, NodeKind, ProgramNode, prerequisites};
+use crate::run::{qualify, FaultKind, NodeRun, NodeState, Resolution, Run, RunStatus, RunStore, Sequence};
+use serde::Serialize;
+
+use super::Runtime;
+
+use super::{incidents, runner};
+
+#[derive(Default, Serialize)]
+struct JamSnapshot<'a> {
+    root: Option<String>,
+    revision: String,
+    channels: Vec<ChannelSnapshot<'a>>,
+    members: Vec<MemberSnapshot<'a>>,
+    posts: Vec<PostSnapshot<'a>>,
+    runs: Vec<RunSnapshot<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChannelSnapshot<'a> {
+    name: &'a str,
+    private: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    member_ids: Option<&'a [String]>,
+}
+
+#[derive(Serialize)]
+struct MemberSnapshot<'a> {
+    id: &'a str,
+    label: &'a str,
+    state: &'static str,
+    status: &'a str,
+    updated: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PostSnapshot<'a> {
+    id: &'a str,
+    channel: &'a str,
+    title: &'a str,
+    body: &'a str,
+    author: &'a str,
+    created: i64,
+    unread: bool,
+    mentioned: bool,
+    unread_count: usize,
+    mention_count: usize,
+    replies: Vec<ReplySnapshot<'a>>,
+}
+
+#[derive(Serialize)]
+struct ReplySnapshot<'a> {
+    id: &'a str,
+    author: &'a str,
+    body: &'a str,
+    created: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RunSnapshot<'a> {
+    id: &'a str,
+    title: &'a str,
+    state: &'static str,
+    outcome: Option<String>,
+    open_incidents: usize,
+    detailed: bool,
+    #[serde(flatten)]
+    detail: Option<&'a RunDetail>,
+}
+
+#[derive(Serialize)]
+struct RunDetail {
+    nodes: Vec<NodeSnapshot>,
+    edges: Vec<EdgeSnapshot>,
+    positions: BTreeMap<String, (f32, f32)>,
+    activity: Vec<ActivitySnapshot>,
+    incidents: Vec<IncidentSnapshot>,
+}
+
+pub(super) type RunSnapshots = [Option<CachedDetail>; 2];
+
+pub(super) struct CachedDetail {
+    root: String,
+    id: String,
+    revisions: (u64, u64),
+    detail: RunDetail,
+}
+
+#[derive(Serialize)]
+struct IncidentSnapshot {
+    id: u32,
+    path: String,
+    kind: FaultKind,
+    detail: String,
+    at: i64,
+    resolved: Option<&'static str>,
+    options: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct NodeSnapshot {
+    id: Arc<str>,
+    label: Arc<str>,
+    state: &'static str,
+    detail: String,
+    definition: Option<Arc<Definition>>,
+    runtime: Option<RuntimeSnapshot>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
+enum RuntimeSnapshot {
+    Agent { agent: Option<String>, harness: String, prompt: String },
+    Program { argv: Option<Vec<String>>, shell: Option<String>, command: Option<String>, command_state: Option<CommandState> },
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum CommandState { Pending, Dispatched }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EdgeSnapshot {
+    from: String,
+    to: String,
+    label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_visits: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct ActivitySnapshot {
+    at: i64,
+    text: String,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Definition {
+    Agent { agent: Option<String>, harness: Option<String>, prompt: String, description: Option<String> },
+    Program { argv: Option<Vec<String>>, shell: Option<String>, description: Option<String> },
+    Graph { graph: String, description: Option<String> },
+}
+
+impl From<&Node> for Definition {
+    fn from(node: &Node) -> Self {
+        let description = node.description.clone();
+        match node.kind.clone() {
+            NodeKind::Agent(AgentNode { agent, harness, prompt, .. }) => Self::Agent { agent, harness, prompt, description },
+            NodeKind::Program(ProgramNode { argv, shell, .. }) => Self::Program { argv, shell, description },
+            NodeKind::Graph { graph, .. } => Self::Graph { graph, description },
+        }
+    }
+}
+
+fn runtime(run: &Run, index: usize, row: &NodeRun) -> Option<RuntimeSnapshot> {
+    if let Some(agent) = run.agents.get(&index) {
+        let start = &agent.start;
+        return Some(RuntimeSnapshot::Agent { agent: start.agent.clone(), harness: start.harness.clone(), prompt: start.prompt.clone() });
+    }
+    let command = row.pending.as_ref().map(|exec| (exec.command.clone(), CommandState::Pending))
+        .or_else(|| row.invocation.as_ref().map(|exec| (exec.command.clone(), CommandState::Dispatched)));
+    let exec = run.programs.get(&index).map(|program| &program.exec);
+    if exec.is_none() && command.is_none() { return None; }
+    let (command, command_state) = command.unzip();
+    let (argv, shell) = exec.map(|exec| (exec.argv.clone(), exec.shell.clone())).unwrap_or_default();
+    Some(RuntimeSnapshot::Program { argv, shell, command, command_state })
+}
+
+pub(super) fn session_board_root(runtime: &Runtime<'_>, session_id: &str) -> Result<Option<String>, String> {
+    match runtime.ancestors(session_id) {
+        Ok(mut ancestors) => Ok(ancestors.pop()),
+        Err(error) if error == "parent_not_active" => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn review_token(root: &str, run: &Run, node: &NodeRun) -> Option<String> {
+    static KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    let key = node.pending.as_ref()?.reviewed_key()?;
+    let token = KEYS.hash_one((root, &run.id, run.graph_revision, &node.path, node.visit, key));
+    Some(format!("{token:016x}"))
+}
+
+#[derive(Serialize)]
+struct ProgramReview<'a> {
+    path: &'a str,
+    visit: u32,
+    command: Option<&'a str>,
+    cwd: Option<&'a str>,
+    token: Option<String>,
+    state: &'static str,
+    outcome: Option<&'a str>,
+    exit: Option<i32>,
+    output: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct ReviewSnapshot<'a, P> {
+    revision: &'a str,
+    run: &'a str,
+    title: &'a str,
+    paused: bool,
+    programs: P,
+}
+
+fn program_reviews(root: &str, revision: &str, run: &Run) -> String {
+    let live = run.active();
+    let programs = Sequence(run.nodes.iter().filter_map(|node| {
+        let invocation = node.pending.as_ref().or(node.invocation.as_ref());
+        if invocation.is_none() && node.outcome.as_deref() != Some("denied") { return None; }
+        let held = live && node.state == NodeState::Held;
+        let visit = node.visits.last();
+        Some(ProgramReview {
+            path: &node.path, visit: node.visit,
+            command: invocation.map(|item| item.command.as_str()), cwd: invocation.map(|item| item.cwd.as_str()),
+            token: if held { review_token(root, run, node) } else { None },
+            state: node_state(node.state).0, outcome: node.outcome.as_deref(),
+            exit: visit.and_then(|visit| visit.exit),
+            output: visit.and_then(|visit| visit.output.as_deref()).or(node.summary.as_deref()),
+        })
+    }));
+    serde_json::to_string(&ReviewSnapshot {
+        revision, run: &run.id, title: &run.loaded.top().name, paused: matches!(run.status, RunStatus::Paused), programs,
+    }).expect("program reviews contain only JSON values")
+}
+
+struct History<'a> {
+    boards: &'a Boards,
+    run_store: &'a RunStore,
+}
+
+impl super::Jam {
+    pub fn history(
+        source: Option<(String, Boards, RunStore)>, known: Option<&str>, detail: Option<&str>, reviews_only: bool,
+    ) -> Result<Option<String>, String> {
+        let Some((root, boards, run_store)) = source else {
+            return if reviews_only { Ok(empty_reviews(known)) } else { encode(empty_snapshot(known)) };
+        };
+        let history = History { boards: &boards, run_store: &run_store };
+        if reviews_only { history.reviews(root, known, None) } else { history.snapshot(root, known, detail, &mut RunSnapshots::default(), encode) }
+    }
+}
+
+fn encode(snapshot: Option<JamSnapshot<'_>>) -> Result<Option<String>, String> {
+    snapshot.map(|value| serde_json::to_string(&value)).transpose().map_err(|e| e.to_string())
+}
+
+fn empty_reviews(known: Option<&str>) -> Option<String> {
+    (known != Some("")).then(|| r#"{"revision":"","programs":[]}"#.to_owned())
+}
+
+fn empty_snapshot(known: Option<&str>) -> Option<JamSnapshot<'static>> {
+    (known != Some("")).then(JamSnapshot::default)
+}
+
+impl super::runtime::Services {
+    fn history(&self) -> History<'_> {
+        History { boards: &self.boards, run_store: &self.run_store }
+    }
+}
+
+impl Runtime<'_> {
+    pub fn session_jam_reviews_since(&self, session: &str, known: Option<&str>) -> Result<Option<String>, String> {
+        let Some(root) = session_board_root(self, session)? else { return Ok(empty_reviews(known)) };
+        self.services.history().reviews(root, known, Some(self))
+    }
+
+    pub fn session_jam_snapshot_since(&mut self, session: &str, known: Option<&str>, detail: Option<&str>) -> omgui_ext_api::RpcResult {
+        let Some(root) = session_board_root(self, session)? else { return Ok(serde_json::json!(empty_snapshot(known))) };
+        self.services.history().snapshot(root, known, detail, &mut self.state.snapshots, |snapshot| Ok(serde_json::json!(snapshot)))
+    }
+}
+
+impl History<'_> {
+    fn reviews(&self, root: String, known: Option<&str>, live: Option<&Runtime>) -> Result<Option<String>, String> {
+        let empty = || empty_reviews(known);
+        let seq = self.run_store.revision(&root);
+        if seq == 0 { return Ok(empty()); }
+        let revision = format!("{root}:{seq}");
+        if Some(revision.as_str()) == known { return Ok(None); }
+        if let Some(app) = live
+            && let Some((_, run)) = runner::active_runs(app, &root).next()
+        {
+            return Ok(Some(program_reviews(&root, &revision, run)));
+        }
+        let Some(board) = self.boards.snapshot(&root).map_err(|error| error.to_string())? else { return Ok(empty()) };
+        let Some(entry) = board.runs.last() else { return Ok(empty()) };
+        let run = self.run_store.load(&root, &entry.id).map_err(|error| error.to_string())?;
+        Ok(Some(program_reviews(&root, &revision, &run)))
+    }
+
+    fn snapshot<T>(
+        &self, root: String, known: Option<&str>, detail: Option<&str>,
+        snapshots: &mut RunSnapshots, render: impl for<'a> FnOnce(Option<JamSnapshot<'a>>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let Self { boards, run_store } = *self;
+        let run_revision = run_store.revision(&root);
+        let presence = boards.presence(&root);
+        let hash = BuildHasherDefault::<DefaultHasher>::default();
+        let presence_offset = presence.iter().filter(|(_, state)| **state != AutoState::Idle)
+            .map(|(member, state)| hash.hash_one((member, state.as_str()))).fold(0u64, u64::wrapping_add);
+        let known_seq = known.and_then(|known| {
+            let mut parts = known.splitn(3, ':');
+            if parts.next()? != root { return None; }
+            let board_seq = parts.next()?.parse::<u64>().ok()?;
+            if parts.next()?.parse::<u64>().ok()? != run_revision { return None; }
+            Some(board_seq.wrapping_sub(presence_offset))
+        });
+        let (seq, board) = match boards.snapshot_since(&root, known_seq).map_err(|error| error.to_string())? {
+            BoardSnapshot::Missing => return render(empty_snapshot(known)),
+            BoardSnapshot::Unchanged => return render(None),
+            BoardSnapshot::Changed { revision, board } => (revision, board),
+        };
+
+        let channels = board.channels.iter().map(|channel| ChannelSnapshot {
+            name: &channel.name,
+            private: channel.members.is_some(),
+            member_ids: channel.members.as_deref(),
+        }).collect();
+        let members = board.members.iter().map(|member| MemberSnapshot {
+            id: &member.id,
+            label: &member.label,
+            state: presence.get(&member.id).copied().unwrap_or(AutoState::Idle).as_str(),
+            status: member.status.as_deref().unwrap_or_default(),
+            updated: member.updated,
+        }).collect();
+        let label = board.label(USER);
+        let posts = board.posts.iter().rev().map(|post| post_snapshot(&board, post, label)).collect();
+        let runs = run_snapshots(run_store, &board, detail, snapshots, (seq, run_revision))?;
+        let revision = format!("{root}:{}:{run_revision}", seq.wrapping_add(presence_offset));
+        render(Some(JamSnapshot { revision, root: Some(root), channels, members, posts, runs }))
+    }
+}
+
+fn post_snapshot<'a>(board: &'a Board, post: &'a Post, label: &str) -> PostSnapshot<'a> {
+    let (mut unread_count, mut mention_count, mut mentioned) = (0, 0, false);
+    let mut count = |id: &str, author: &str, mentions: &[String]| {
+        let mentions_me = mentions.iter().any(|mention| mention == label);
+        let unread = board.is_unread(USER, id, author);
+        unread_count += usize::from(unread);
+        mention_count += usize::from(unread && mentions_me);
+        mentioned |= mentions_me;
+    };
+    count(&post.id, &post.author, &post.mentions);
+    let replies = post.replies.iter().map(|reply| {
+        count(&reply.id, &reply.author, &reply.mentions);
+        ReplySnapshot {
+            id: &reply.id,
+            author: board.label(&reply.author),
+            body: &reply.content,
+            created: reply.created,
+        }
+    }).collect();
+    PostSnapshot {
+        id: &post.id,
+        channel: &post.channel,
+        title: &post.title,
+        body: &post.content,
+        author: board.label(&post.author),
+        created: post.created,
+        unread: unread_count > 0,
+        mentioned,
+        unread_count,
+        mention_count,
+        replies,
+    }
+}
+
+fn run_snapshots<'a>(
+    run_store: &RunStore, board: &'a Board, requested: Option<&str>, snapshots: &'a mut RunSnapshots, revisions: (u64, u64),
+) -> Result<Vec<RunSnapshot<'a>>, String> {
+    let mut runs = Vec::with_capacity(board.runs.len());
+    let (mut live, mut history) = (None, None);
+    for entry in board.runs.iter().rev() {
+        let Some((status, open_incidents)) = run_store.summary(&board.root, &entry.id).map_err(|error| error.to_string())? else {
+            continue;
+        };
+        if live.is_none() && matches!(status, RunStatus::Running | RunStatus::Paused) { live = Some(runs.len()); }
+        if requested == Some(entry.id.as_str()) { history = Some(runs.len()); }
+        let state = status.as_str();
+        let outcome = match status { RunStatus::Finished { outcome } => outcome, _ => None };
+        runs.push(RunSnapshot {
+            id: &entry.id, title: &entry.graph, state, outcome, open_incidents, detailed: false, detail: None,
+        });
+    }
+    let primary = live.unwrap_or(0);
+    let history = history.filter(|&index| index != primary);
+    for (index, slot) in [Some(primary), history].into_iter().zip(snapshots) {
+        let Some(run) = index.and_then(|index| runs.get_mut(index)) else { continue };
+        if !slot.as_ref().is_some_and(|cached| cached.revisions == revisions && cached.root == board.root && cached.id == run.id) {
+            let Some(detail) = run_detail(run_store, board, run.id)? else { continue };
+            *slot = Some(CachedDetail { root: board.root.clone(), id: run.id.to_owned(), revisions, detail });
+        }
+        run.detail = slot.as_ref().map(|cached| &cached.detail);
+        run.detailed = true;
+    }
+    Ok(runs)
+}
+
+fn run_detail(run_store: &RunStore, board: &Board, id: &str) -> Result<Option<RunDetail>, String> {
+    let root = &board.root;
+    if !run_store.exists(root, id) { return Ok(None); }
+    let run = run_store.load(root, id).map_err(|error| error.to_string())?;
+    if !run.loaded.graphs.contains_key(&run.loaded.root) {
+        return Err(format!("Jam run {id} has no root graph"));
+    }
+    let pending = if matches!(run.status, RunStatus::Cancelled | RunStatus::Failed) { NodeState::Cancelled } else { NodeState::Waiting };
+    let mut graph = GraphProjection {
+        board,
+        run: &run,
+        opened: run.scopes.iter().filter(|scope| !scope.prefix.is_empty())
+            .map(|scope| (scope.prefix.as_str(), scope.graph.as_path())).collect(),
+        rows: BTreeMap::new(),
+        pending,
+        nodes: Vec::with_capacity(run.nodes.len()),
+        edges: Vec::new(),
+    };
+    for row in run.nodes.iter().enumerate() {
+        graph.rows.entry(&row.1.instance).or_default().entry(&row.1.node).or_default().push(row);
+    }
+    graph.scope(&run.loaded.root, "");
+    while let Some((prefix, key)) = graph.opened.pop_first() { graph.scope(key, prefix); }
+    for row in std::mem::take(&mut graph.rows).into_values().flat_map(BTreeMap::into_values).flatten() {
+        graph.push_node(&row.1.path, None, Some(row), None);
+    }
+    let layout = run_store.layout(root, id).map_err(|error| error.to_string())?;
+    let mut positions: BTreeMap<String, (f32, f32)> = layout.as_deref()
+        .and_then(|layout| serde_json::from_str(layout).ok()).unwrap_or_default();
+    positions.retain(|_, (x, y)| x.is_finite() && y.is_finite());
+    let activity = run.activity.iter().map(|entry| ActivitySnapshot { at: entry.at, text: entry.text.clone() }).collect();
+    Ok(Some(RunDetail { nodes: graph.nodes, edges: graph.edges, positions, activity, incidents: incident_snapshots(&run) }))
+}
+
+fn incident_snapshots(run: &Run) -> Vec<IncidentSnapshot> {
+    run.incidents.iter().map(|incident| IncidentSnapshot {
+        id: incident.id, path: incident.path.clone(), kind: incident.kind, detail: incident.detail.clone(), at: incident.at,
+        resolved: incident.resolution.as_ref().map(|resolution| match resolution {
+            Resolution::Graph => "graph",
+            Resolution::Retried { .. } => "retried",
+            Resolution::Skipped { .. } => "skipped",
+            Resolution::Failed { .. } => "failed",
+            Resolution::Cancelled { .. } => "cancelled",
+        }),
+        options: if incident.resolution.is_none() { incidents::options(run, incident.id) } else { Vec::new() },
+    }).collect()
+}
+
+type Row<'a> = (usize, &'a NodeRun);
+
+struct GraphProjection<'a> {
+    board: &'a Board,
+    run: &'a Run,
+    opened: BTreeMap<&'a str, &'a Path>,
+    rows: BTreeMap<&'a str, BTreeMap<&'a str, Vec<Row<'a>>>>,
+    pending: NodeState,
+    nodes: Vec<NodeSnapshot>,
+    edges: Vec<EdgeSnapshot>,
+}
+
+impl GraphProjection<'_> {
+    fn scope(&mut self, key: &Path, scope: &str) {
+        let loaded = &self.run.loaded;
+        let Some(graph) = loaded.graphs.get(key) else { return; };
+        let mut recorded = self.rows.remove(scope).unwrap_or_default();
+        for node in &graph.nodes {
+            let id = qualify(scope, &node.id);
+            let rows = recorded.remove(node.id.as_str()).unwrap_or_default();
+            let latest = rows.iter().copied().max_by_key(|(_, row)| (row.visit, node_state(row.state).1));
+            let workers = latest.filter(|(_, row)| row.item.is_some()).map(|(_, latest)| {
+                rows.iter().filter(|(_, row)| row.visit == latest.visit).fold((0, 0), |(done, total), (_, row)| {
+                    let complete = matches!(row.state, NodeState::Done | NodeState::Failed | NodeState::Cancelled);
+                    (done + usize::from(complete), total + 1)
+                })
+            });
+            let definition = Arc::new(Definition::from(node));
+            self.push_node(&id, Some(&definition), latest, workers);
+            for &row in rows.iter().filter(|(_, row)| row.path != id) {
+                self.push_node(&row.1.path, Some(&definition), Some(row), None);
+            }
+            let dependencies = prerequisites(&node.after, node.for_each.as_deref());
+            self.edges.extend(dependencies.map(|(from, fanout)| EdgeSnapshot {
+                from: qualify(scope, from), to: id.clone(), label: if fanout { "for each" } else { "after" }.into(), max_visits: None,
+            }));
+            if let NodeKind::Graph { graph, .. } = &node.kind {
+                let mut opened = false;
+                for (_, row) in &rows {
+                    if let Some(actual) = self.opened.remove(row.path.as_str()) {
+                        self.scope(actual, &row.path);
+                        opened = true;
+                    }
+                }
+                if !opened {
+                    let target = loaded.instance_key(key, node).unwrap_or(Path::new(graph));
+                    self.scope(target, &id);
+                }
+            }
+        }
+        for row in recorded.into_values().flatten() { self.push_node(&row.1.path, None, Some(row), None); }
+        self.edges.extend(graph.edges.iter().map(|edge| EdgeSnapshot {
+            from: qualify(scope, &edge.from), to: qualify(scope, &edge.to), label: edge.on.clone(), max_visits: edge.max_visits,
+        }));
+    }
+
+    fn push_node(&mut self, id: &str, definition: Option<&Arc<Definition>>, row: Option<Row>, workers: Option<(usize, usize)>) {
+        let id = Arc::<str>::from(id);
+        let (label, detail, runtime) = match (workers, row) {
+            (Some((done, total)), _) => (format!("{id}[×{total}]").into(), format!("{done}/{total} done"), None),
+            (None, Some((index, row))) => (id.clone(), self.detail(definition.map(Arc::as_ref), row), runtime(self.run, index, row)),
+            (None, None) => (id.clone(), String::new(), None),
+        };
+        self.nodes.push(NodeSnapshot {
+            id, label, state: node_state(row.map_or(self.pending, |(_, row)| row.state)).0,
+            detail, definition: definition.cloned(), runtime,
+        });
+    }
+
+    fn detail(&self, definition: Option<&Definition>, row: &NodeRun) -> String {
+        if row.waiting.as_deref() == Some("host capacity") {
+            return "Waiting for host capacity".into();
+        }
+        match row.state {
+            NodeState::Held => return "approval needed".into(),
+            NodeState::Asked => return "asked for outcome".into(),
+            NodeState::Running => {
+                if let Some(text) = row.session.as_deref().and_then(|id| self.board.member(id)?.status.as_deref()) {
+                    return text.to_owned();
+                }
+                if matches!(definition, Some(Definition::Graph { .. }))
+                    && let Some(children) = self.rows.get(row.path.as_str())
+                {
+                    let (done, total) = children.values().flatten().fold((0, 0), |(done, total), (_, row)|
+                        (done + usize::from(row.state == NodeState::Done), total + 1));
+                    return format!("graph  {done}/{total} done");
+                }
+            }
+            _ => {}
+        }
+        if let Some(outcome) = &row.outcome {
+            let mut detail = outcome.clone();
+            if let Some(exit) = row.visits.last().and_then(|visit| visit.exit) { let _ = write!(detail, " (exit {exit})"); }
+            if let Some(summary) = row.summary.as_deref().filter(|text| !text.is_empty()) {
+                let _ = write!(detail, " — {summary}");
+            }
+            return detail;
+        }
+        row.summary.as_ref().or(row.item.as_ref()).cloned().unwrap_or_default()
+    }
+}
+
+fn node_state(state: NodeState) -> (&'static str, u8) {
+    match state {
+        NodeState::Waiting => ("waiting", 0),
+        NodeState::Done => ("done", 1),
+        NodeState::Cancelled => ("cancelled", 2),
+        NodeState::Failed => ("failed", 3),
+        NodeState::Faulted => ("faulted", 3),
+        NodeState::Running => ("running", 4),
+        NodeState::Asked => ("asked", 5),
+        NodeState::Held => ("held", 6),
+    }
+}

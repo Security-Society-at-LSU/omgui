@@ -1,0 +1,149 @@
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use napi::{Error, Result};
+use napi_derive::napi;
+use omgui_projects::FileSettingsStore;
+use omgui_util_api::error::Errc;
+use omgui_fs::Snapshot;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::runtime::{AppHandle, Lease};
+use omgui_napi::{Operation, invalid_if, operation_error};
+
+pub fn valid_project(project: &str) -> bool {
+    !project.is_empty() && project.len() <= 3072 && project.encode_utf16().count() <= 1024 && !project.contains('\0')
+}
+
+fn session_projects(lease: &Lease) -> Result<BTreeSet<String>> {
+    lease.with_history(|app| {
+        let Some(app) = app else { return Ok(BTreeSet::new()); };
+        let rows = app.list().operation("List session projects")?;
+        Ok(rows.into_iter().filter_map(|row| row.project).collect())
+    })
+}
+
+pub fn require_project(lease: &Lease, store: &FileSettingsStore, project: &str) -> Result<()> {
+    invalid_if(!valid_project(project), "Invalid project name")?;
+    if store.has_project(project).operation("Find project")? {
+        return Ok(());
+    }
+    lease.with_history(|app| require_session_project(app, project))
+}
+
+pub(super) fn require_session_project(app: Option<&AppHandle>, project: &str) -> Result<()> {
+    if let Some(app) = app
+        && app.list().operation("List session projects")?.into_iter().any(|row| row.project.as_deref() == Some(project))
+    {
+        return Ok(());
+    }
+    Err(Error::from_reason("Project not found"))
+}
+
+fn revision(project: &str, shared: bool, file: &Snapshot) -> String {
+    let mut hash = Sha256::new();
+    hash.update(project.len().to_le_bytes());
+    hash.update(project.as_bytes());
+    hash.update([u8::from(shared), u8::from(file.contents().is_some())]);
+    if let Some(bytes) = file.contents() { hash.update(bytes); }
+    data_encoding::HEXLOWER.encode(&hash.finalize())
+}
+
+#[derive(Serialize)]
+struct ProjectNote<'a> {
+    text: &'a str,
+    shared: bool,
+    revision: String,
+}
+
+fn serialize(project: &str, shared: bool, file: &Snapshot) -> Result<String> {
+    let text = file.text().operation("Read project note")?;
+    serde_json::to_string(&ProjectNote { text, shared, revision: revision(project, shared, file) })
+        .operation("Serialize project note")
+}
+
+fn stale() -> Error {
+    Error::from_reason("Project notes changed on disk since they were loaded.")
+}
+
+#[napi]
+async fn list_note_projects(data_dir: String) -> Result<String> {
+    super::with_projects(data_dir, |lease, store| {
+        let mut projects = store.note_projects().operation("List projects")?;
+        projects.append(&mut session_projects(lease)?);
+        projects.retain(|name| valid_project(name));
+        serde_json::to_string(&projects).operation("Serialize projects")
+    }).await
+}
+
+#[napi]
+async fn register_note_folder(data_dir: String, cwd: String) -> Result<String> {
+    super::with_projects(data_dir, move |lease, store| {
+        store.register_folder(Path::new(&cwd), &session_projects(lease)?).operation("Open project folder")
+    }).await
+}
+
+async fn project_note(data_dir: String, project: String, edit: Option<(String, String, bool)>) -> Result<String> {
+    super::with_projects(data_dir, move |lease, store| {
+        require_project(lease, &store, &project)?;
+        let base = store.load_note_snapshot(&project).operation("Load project note")?;
+        let Some((base_revision, text, shared)) = edit else { return serialize(&project, base.0, &base.1) };
+        if base_revision != revision(&project, base.0, &base.1) { return Err(stale()); }
+        let file = store.save_note_checked(&project, base, &text, shared).map_err(|e| {
+            if e.code == Errc::Conflict { stale() } else { operation_error("Save project note", e) }
+        })?;
+        serialize(&project, shared, &file)
+    }).await
+}
+
+#[napi]
+async fn load_project_note(data_dir: String, project: String) -> Result<String> {
+    project_note(data_dir, project, None).await
+}
+
+#[napi]
+async fn save_project_note(data_dir: String, project: String, base_revision: String, text: String, shared: bool) -> Result<String> {
+    project_note(data_dir, project, Some((base_revision, text, shared))).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::test_host::{expect_message, response, with_workspace};
+    use crate::configuration::sidebar_projects::seed_project_history;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn registering_a_folder_does_not_claim_a_history_projects_notes() {
+        with_workspace(async |dir| {
+            seed_project_history(dir, "Orchard").await;
+            let folder = omgui_fs::testing::fixture_dir(Path::new(dir).join("Orchard"));
+            let register = || register_note_folder(dir.into(), folder.to_str().unwrap().into());
+            let project = register().await.unwrap();
+            assert_eq!(project, "Orchard 2");
+            assert_eq!(register().await.unwrap(), project);
+            assert_eq!(response(list_note_projects(dir.into()).await), json!(["Orchard", "Orchard 2"]));
+
+            let history = response(load_project_note(dir.into(), "Orchard".into()).await);
+            let wrong = save_project_note(dir.into(), project.clone(), history["revision"].as_str().unwrap().into(), "Private".into(), true);
+            expect_message(wrong.await, "changed on disk");
+            let load = || load_project_note(dir.into(), project.clone());
+            let empty = response(load().await);
+            assert_eq!(empty["text"], "");
+            assert_eq!(empty["shared"], false);
+
+            let save = |base: &serde_json::Value, text: &str, shared| {
+                save_project_note(dir.into(), project.clone(), base["revision"].as_str().unwrap().into(), text.into(), shared)
+            };
+            let private = response(save(&empty, "Keep the seeds", false).await);
+            let shared = response(save(&private, "Keep the seeds", true).await);
+            assert_ne!(private["revision"], shared["revision"]);
+            expect_message(save(&private, "Lost update", false).await, "changed on disk");
+            let current = response(load().await);
+            assert_eq!(current["text"], "Keep the seeds");
+            assert_eq!(current["shared"], true);
+            assert_eq!(response(load_project_note(dir.into(), "Orchard".into()).await), history);
+        }).await;
+    }
+}

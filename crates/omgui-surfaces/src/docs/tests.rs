@@ -1,4 +1,11 @@
 use super::*;
+use std::ops::Range;
+
+impl Rgba {
+    pub(super) fn has_ink(&self, xs: Range<u32>, mut ys: Range<u32>) -> bool {
+        ys.any(|y| xs.clone().any(|x| self.pixel(x, y).is_some_and(|p| p[0] < 128)))
+    }
+}
 
 #[test]
 fn formats_are_detected_by_extension_mime_and_magic() {

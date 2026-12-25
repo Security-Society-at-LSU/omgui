@@ -1,14 +1,14 @@
 use super::UnknownKey;
-use omgui_contracts_account::McpTransport;
-use omgui_core::DecisionKind;
+use omgui_settings_api::mcp::McpServer;
+use omgui_settings_api::theme::ColorScheme;
+use omgui_core_api::DecisionKind;
+use omgui_settings_api::{DEFAULT_PORT, DEFAULT_TAILSCALE, ProjectTools, RemoteHost, SandboxSettings, TailscaleMode, TailscaleSettings};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use toml::Table;
 
 pub const CURRENT_VERSION: u32 = 1;
-pub const DEFAULT_PORT: u16 = 31415;
 pub const CHAT_LINE_LENGTH_MIN: u16 = 20;
 pub const CHAT_LINE_LENGTH_MAX: u16 = 480;
 pub const CHAT_TEXT_SIZE_MIN: u16 = 80;
@@ -20,14 +20,6 @@ pub fn valid_chat_text_size(size: u16) -> bool {
     (CHAT_TEXT_SIZE_MIN..=CHAT_TEXT_SIZE_MAX).contains(&size) && size.is_multiple_of(CHAT_TEXT_SIZE_STEP)
 }
 
-pub const JAM_MAX_DEPTH: usize = 8;
-
-const JAM_PROJECT_DIR: &str = ".omp/jams";
-const JAM_PERMISSIONS: &str = "ask";
-const JAM_DIGEST_ITEMS: usize = 10;
-const JAM_DIGEST_INTERVAL_SECS: u64 = 600;
-const JAM_FIRST_PROMPT_TITLES: usize = 20;
-
 macro_rules! serde_default {
     ($($ty:ty),*) => {$(
         impl Default for $ty {
@@ -35,20 +27,20 @@ macro_rules! serde_default {
         }
     )*};
 }
-serde_default!(SurfaceSettings, HarnessSettings, NetworkSettings, Discovery, UpdaterSettings, ProjectTools, SandboxSettings);
+serde_default!(Config, HarnessSettings, NetworkSettings, Discovery, UpdaterSettings);
 
 pub(super) fn yes() -> bool { true }
 fn omp() -> String { "omp".to_owned() }
 fn port() -> u16 { DEFAULT_PORT }
-fn default_profile() -> String { "default".to_owned() }
+fn default_profile() -> String { omgui_settings_api::theme::DEFAULT_PROFILE.to_owned() }
 fn six_hours() -> u64 { 6 * 60 * 60 }
-fn docker_image() -> String { "debian:stable-slim".to_owned() }
 fn chat_text_size() -> u16 { CHAT_TEXT_SIZE_DEFAULT }
 fn is_default_chat_text_size(size: &u16) -> bool { *size == CHAT_TEXT_SIZE_DEFAULT }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ColorScheme { Light, Dark }
+pub fn default_sandbox() -> SandboxSettings { Table::new().try_into().expect("serde defaults deserialize") }
+fn is_default_sandbox(value: &SandboxSettings) -> bool { *value == default_sandbox() }
+
+pub(super) fn is_default<T: Default + PartialEq>(value: &T) -> bool { value == &T::default() }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -82,8 +74,6 @@ impl Default for ComposerGlowSettings {
 }
 
 impl ComposerGlowSettings {
-    fn is_default(&self) -> bool { *self == Self::default() }
-
     pub fn valid_colors(&self) -> bool {
         self.colors.iter().all(|color| color.len() == 7 && color.starts_with('#')
             && color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit))
@@ -98,8 +88,11 @@ pub enum BusySendMode {
     Steer,
 }
 
-impl BusySendMode {
-    fn is_queue(&self) -> bool { *self == Self::Queue }
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExtensionConfig {
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub settings: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -132,9 +125,9 @@ pub struct Config {
     pub chat_line_length: Option<u16>,
     #[serde(default = "chat_text_size", skip_serializing_if = "is_default_chat_text_size")]
     pub chat_text_size: u16,
-    #[serde(default, skip_serializing_if = "ComposerGlowSettings::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub composer_glow: ComposerGlowSettings,
-    #[serde(default, skip_serializing_if = "BusySendMode::is_queue")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub busy_message_mode: BusySendMode,
 
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -159,160 +152,45 @@ pub struct Config {
     pub remote_hosts: BTreeMap<String, RemoteHost>,
     #[serde(default)]
     pub projects: BTreeMap<String, ProjectTools>,
-    #[serde(default, skip_serializing_if = "SandboxSettings::is_default")]
+    #[serde(default = "default_sandbox", skip_serializing_if = "is_default_sandbox")]
     pub sandbox: SandboxSettings,
-    #[serde(default, skip_serializing_if = "InteropSettings::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub interop: InteropSettings,
-    #[serde(default, skip_serializing_if = "JamSettings::is_default")]
-    pub jam: JamSettings,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<String, ExtensionConfig>,
     #[serde(skip)]
     pub(crate) unknown: Vec<UnknownKey>,
 }
 
-impl Default for Config {
-    fn default() -> Self { Table::new().try_into().expect("serde defaults deserialize") }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct JamSettings {
-    pub permissions: String,
-    pub project_dir: PathBuf,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub graph_dirs: Vec<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    pub program_timeout_secs: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub concurrency: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_live: Option<usize>,
-    pub max_depth: usize,
-    pub digest_items: usize,
-    pub digest_interval_secs: u64,
-    pub first_prompt_titles: usize,
-}
-
-impl Default for JamSettings {
-    fn default() -> Self {
-        Self {
-            permissions: JAM_PERMISSIONS.into(),
-            project_dir: JAM_PROJECT_DIR.into(),
-            graph_dirs: Vec::new(),
-            model: None,
-            effort: None,
-            program_timeout_secs: Self::DEFAULT_PROGRAM_TIMEOUT_SECS,
-            concurrency: None,
-            max_live: None,
-            max_depth: Self::DEFAULT_MAX_DEPTH,
-            digest_items: JAM_DIGEST_ITEMS,
-            digest_interval_secs: JAM_DIGEST_INTERVAL_SECS,
-            first_prompt_titles: JAM_FIRST_PROMPT_TITLES,
-        }
-    }
-}
-
-impl JamSettings {
-    pub const DEFAULT_MAX_DEPTH: usize = 4;
-    pub const DEFAULT_PROGRAM_TIMEOUT_SECS: u64 = 600;
-
-    fn is_default(&self) -> bool {
-        self.permissions == JAM_PERMISSIONS && self.project_dir == Path::new(JAM_PROJECT_DIR)
-            && self.graph_dirs.is_empty() && self.model.is_none() && self.effort.is_none()
-            && self.program_timeout_secs == Self::DEFAULT_PROGRAM_TIMEOUT_SECS && self.concurrency.is_none() && self.max_live.is_none()
-            && self.max_depth == Self::DEFAULT_MAX_DEPTH && self.digest_items == JAM_DIGEST_ITEMS && self.first_prompt_titles == JAM_FIRST_PROMPT_TITLES
-            && self.digest_interval_secs == JAM_DIGEST_INTERVAL_SECS
-    }
-
-    pub fn with(&self, overrides: &JamOverrides) -> Self {
-        Self {
-            permissions: self.permissions.clone(),
-            project_dir: overrides.project_dir.as_ref().unwrap_or(&self.project_dir).clone(),
-            graph_dirs: overrides.graph_dirs.as_ref().unwrap_or(&self.graph_dirs).clone(),
-            model: overrides.model.as_ref().or(self.model.as_ref()).cloned(),
-            effort: overrides.effort.as_ref().or(self.effort.as_ref()).cloned(),
-            program_timeout_secs: overrides.program_timeout_secs.unwrap_or(self.program_timeout_secs),
-            concurrency: overrides.concurrency.or(self.concurrency),
-            max_live: overrides.max_live.or(self.max_live),
-            max_depth: overrides.max_depth.unwrap_or(self.max_depth),
-            digest_items: overrides.digest_items.unwrap_or(self.digest_items),
-            digest_interval_secs: overrides.digest_interval_secs.unwrap_or(self.digest_interval_secs),
-            first_prompt_titles: overrides.first_prompt_titles.unwrap_or(self.first_prompt_titles),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct JamOverrides {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub project_dir: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub graph_dirs: Option<Vec<PathBuf>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub program_timeout_secs: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub concurrency: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_live: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_depth: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub digest_items: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub digest_interval_secs: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub first_prompt_titles: Option<usize>,
-}
-
-impl JamOverrides {
-    pub fn is_empty(&self) -> bool { *self == Self::default() }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InteropSettings {
-    #[serde(default = "yes", skip_serializing_if = "yes_value")]
+    #[serde(skip_serializing_if = "yes_value")]
     pub enabled: bool,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub harness: BTreeMap<String, InteropHarness>,
-    #[serde(default = "delegation_depth")]
     pub max_depth: usize,
-    #[serde(default = "delegation_fanout")]
     pub max_children: usize,
-    #[serde(default = "delegation_total")]
     pub max_live: usize,
 }
-
-fn delegation_depth() -> usize { 3 }
-fn delegation_fanout() -> usize { 8 }
-fn delegation_total() -> usize { 32 }
 
 fn yes_value(value: &bool) -> bool { *value }
 
 impl Default for InteropSettings {
     fn default() -> Self { Self {
-        enabled: true, harness: BTreeMap::new(), max_depth: delegation_depth(),
-        max_children: delegation_fanout(), max_live: delegation_total(),
+        enabled: true, harness: BTreeMap::new(), max_depth: 3, max_children: 8, max_live: 32,
     } }
 }
 
 fn interop_enabled_by_default(harness: &str, injection: bool) -> bool {
     match harness {
-        "antigravity" => false,
+        "antigravity" | "opencode" | "acp" => false,
         "claude-code" | "codex" => injection,
         _ => true,
     }
 }
 
 impl InteropSettings {
-    fn is_default(&self) -> bool { self == &Self::default() }
-
     pub fn inject(&self, harness: &str) -> bool { self.enabled && self.allows(harness, true) }
 
     pub fn target(&self, harness: &str) -> bool { self.enabled && self.allows(harness, false) }
@@ -324,13 +202,9 @@ impl InteropSettings {
         }).unwrap_or(harness != "antigravity")
     }
 
-    fn set_hook(&mut self, harness: &str, hook: SessionHook, enabled: bool) {
+    fn update(&mut self, harness: &str, change: impl FnOnce(&mut InteropHarness)) {
         let policy = self.harness.entry(harness.to_owned()).or_default();
-        let slot = match hook {
-            SessionHook::Rules => &mut policy.app_rules,
-            SessionHook::Advisor => &mut policy.advisor,
-        };
-        *slot = (enabled != (harness != "antigravity")).then_some(enabled);
+        change(policy);
         if *policy == InteropHarness::default() { self.harness.remove(harness); }
     }
 
@@ -339,25 +213,35 @@ impl InteropSettings {
     }
 
     pub fn follow_caller_mode(&mut self, harness: &str, enabled: bool) {
-        let policy = self.harness.entry(harness.to_owned()).or_default();
-        policy.caller_access = enabled.then_some(CallerAccess::Mode);
-        if *policy == InteropHarness::default() { self.harness.remove(harness); }
+        self.update(harness, |policy| policy.caller_access = enabled.then_some(CallerAccess::Mode));
     }
 
     pub fn commands(&self, harness: &str) -> Option<Vec<String>> {
         self.harness.get(harness).and_then(|policy| policy.commands.clone())
     }
 
+    pub fn allow_unverified_levels(&self, harness: &str) -> bool {
+        self.harness.get(harness).is_some_and(|policy| policy.allow_unverified_levels)
+    }
+
+    pub fn allow_unverified(&mut self, harness: &str, enabled: bool) {
+        self.update(harness, |policy| policy.allow_unverified_levels = enabled);
+    }
+
+    pub fn access_override(&self, harness: &str, injection: bool) -> Option<bool> {
+        let policy = self.harness.get(harness)?;
+        if injection { policy.inject } else { policy.target }
+    }
+
     pub fn allows(&self, harness: &str, injection: bool) -> bool {
-        let set = self.harness.get(harness).and_then(|policy| if injection { policy.inject } else { policy.target });
-        set.unwrap_or_else(|| interop_enabled_by_default(harness, injection))
+        self.access_override(harness, injection).unwrap_or_else(|| interop_enabled_by_default(harness, injection))
     }
 
     pub fn allow(&mut self, harness: &str, injection: bool, enabled: bool) {
-        let policy = self.harness.entry(harness.to_owned()).or_default();
-        let slot = if injection { &mut policy.inject } else { &mut policy.target };
-        *slot = (enabled != interop_enabled_by_default(harness, injection)).then_some(enabled);
-        if *policy == InteropHarness::default() { self.harness.remove(harness); }
+        self.update(harness, |policy| {
+            let slot = if injection { &mut policy.inject } else { &mut policy.target };
+            *slot = (enabled != interop_enabled_by_default(harness, injection)).then_some(enabled);
+        });
     }
 }
 
@@ -382,28 +266,8 @@ pub struct InteropHarness {
     pub advisor: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commands: Option<Vec<String>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SandboxSettings {
-    #[serde(default = "docker_image")]
-    pub docker_image: String,
-    #[serde(default)]
-    pub docker_network: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub firecracker_kernel: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub firecracker_rootfs: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vm_disk: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vm_kernel: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ssh_hosts: Vec<String>,
-}
-
-impl SandboxSettings {
-    fn is_default(&self) -> bool { *self == Self::default() }
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unverified_levels: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -412,55 +276,9 @@ pub struct ActiveProject {
     pub cwd: PathBuf,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ThemeRef(pub String);
+pub type Appearance = omgui_settings_api::theme::Appearance<Table>;
 
-impl ThemeRef {
-    pub const SYSTEM: &str = "system";
-    pub const AURORA_GLASS: &str = "omgui-aurora-glass";
-    pub fn as_str(&self) -> &str { &self.0 }
-}
-
-impl Default for ThemeRef {
-    fn default() -> Self { Self(Self::SYSTEM.to_owned()) }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(from = "AppearanceRepr", into = "AppearanceRepr")]
-pub struct Appearance {
-    pub theme: ThemeRef,
-    pub overrides: Table,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum AppearanceRepr {
-    Name(ThemeRef),
-    Table {
-        #[serde(default)]
-        name: ThemeRef,
-        #[serde(flatten)]
-        overrides: Table,
-    },
-}
-
-impl From<AppearanceRepr> for Appearance {
-    fn from(repr: AppearanceRepr) -> Self {
-        match repr {
-            AppearanceRepr::Name(theme) => Self { theme, overrides: Table::new() },
-            AppearanceRepr::Table { name, overrides } => Self { theme: name, overrides },
-        }
-    }
-}
-
-impl From<Appearance> for AppearanceRepr {
-    fn from(a: Appearance) -> Self {
-        if a.overrides.is_empty() { Self::Name(a.theme) } else { Self::Table { name: a.theme, overrides: a.overrides } }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SurfaceSettings {
     #[serde(default)] pub browser_capture: BrowserCapture,
 }
@@ -496,37 +314,16 @@ pub struct NetworkSettings {
     #[serde(default = "port")] pub port: u16,
     #[serde(default)] pub relay: Relay,
     #[serde(default)] pub discovery: Discovery,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub tailscale: Option<TailscaleSettings>,
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")] pub tailscale: Option<TailscaleSettings>,
 }
 
 impl NetworkSettings {
     pub fn effective_tailscale(&self) -> TailscaleSettings {
-        self.tailscale.clone().unwrap_or_else(|| TailscaleSettings {
-            mode: if self.discovery.tailscale { TailscaleMode::System } else { TailscaleMode::Off },
-            ..TailscaleSettings::default()
+        self.tailscale.clone().unwrap_or_else(|| {
+            let mut settings = DEFAULT_TAILSCALE;
+            if self.discovery.tailscale { settings.mode = TailscaleMode::System; }
+            settings
         })
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TailscaleMode {
-    #[default]
-    Off,
-    System,
-    Builtin,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TailscaleSettings {
-    #[serde(default)] pub mode: TailscaleMode,
-    #[serde(default, skip_serializing_if = "String::is_empty")] pub hostname: String,
-    #[serde(default = "yes")] pub ssh_routing: bool,
-}
-
-impl Default for TailscaleSettings {
-    fn default() -> Self {
-        Self { mode: TailscaleMode::Off, hostname: String::new(), ssh_routing: true }
     }
 }
 
@@ -551,11 +348,7 @@ pub struct UpdaterSettings {
     #[serde(default = "six_hours")] pub check_interval_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub github_token: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub trusted_keys: Vec<String>,
-    #[serde(default, skip_serializing_if = "UpdateChannel::is_stable")] pub channel: UpdateChannel,
-}
-
-impl UpdaterSettings {
-    pub fn check_interval(&self) -> Duration { Duration::from_secs(self.check_interval_secs) }
+    #[serde(default, skip_serializing_if = "is_default")] pub channel: UpdateChannel,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -564,10 +357,6 @@ pub enum UpdateChannel {
     #[default]
     Stable,
     Nightly,
-}
-
-impl UpdateChannel {
-    pub fn is_stable(&self) -> bool { *self == Self::Stable }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -586,6 +375,7 @@ impl UnattendedSettings {
             DecisionKind::Question => self.question.as_ref(),
             DecisionKind::Plan => self.plan.as_ref(),
             DecisionKind::Form => self.form.as_ref(),
+            _ => None,
         }
     }
 }
@@ -597,76 +387,15 @@ pub struct DecisionDefault {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "McpServerRepr", into = "McpServerRepr")]
-pub struct McpServer {
-    pub transport: McpTransport,
-    pub enabled: bool,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
-struct McpServerRepr {
-    #[serde(default = "yes")] enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")] command: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")] args: Vec<String>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")] env: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")] url: Option<String>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")] headers: BTreeMap<String, String>,
-}
-
-impl TryFrom<McpServerRepr> for McpServer {
-    type Error = &'static str;
-
-    fn try_from(r: McpServerRepr) -> Result<Self, Self::Error> {
-        let transport = match (r.command, r.url) {
-            (Some(command), None) if r.headers.is_empty() => McpTransport::Stdio { command, args: r.args, env: r.env },
-            (None, Some(url)) if r.args.is_empty() && r.env.is_empty() => McpTransport::Http { url, headers: r.headers },
-            (Some(_), Some(_)) => return Err("set `command` or `url`, not both"),
-            (None, None) => return Err("set `command` (stdio) or `url` (HTTP)"),
-            _ => return Err("`args` and `env` only apply to `command` servers, `headers` only to `url` ones"),
-        };
-        Ok(Self { transport, enabled: r.enabled })
-    }
-}
-
-impl From<McpServer> for McpServerRepr {
-    fn from(s: McpServer) -> Self {
-        let enabled = s.enabled;
-        match s.transport {
-            McpTransport::Stdio { command, args, env } => Self { enabled, command: Some(command), args, env, ..Self::default() },
-            McpTransport::Http { url, headers } => Self { enabled, url: Some(url), headers, ..Self::default() },
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoteHost {
-    pub host: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub user: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub port: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub proxy_jump: Option<String>,
-    #[serde(default)] pub allowed_paths: Vec<String>,
-    #[serde(default = "yes")] pub read_only: bool,
-    #[serde(default)] pub commands: bool,
-    #[serde(default)] pub auto_approve: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectTools {
-    #[serde(default)] pub disabled_tools: BTreeSet<String>,
-    #[serde(default)] pub disabled_mcp_tools: BTreeMap<String, BTreeSet<String>>,
-}
-
-impl ProjectTools {
-    pub fn mcp_tool_enabled(&self, server: &str, tool: &str) -> bool { self.disabled_mcp_tools.get(server).is_none_or(|tools| !tools.contains(tool)) }
-}
-
 impl Config {
     pub fn project_tools(&self, id: &str) -> ProjectTools { self.projects.get(id).cloned().unwrap_or_default() }
 
     pub fn set_session_hook(&mut self, harness: &str, hook: SessionHook, enabled: bool) {
-        self.interop.set_hook(harness, hook, enabled);
+        let flag = (enabled != (harness != "antigravity")).then_some(enabled);
+        self.interop.update(harness, |policy| match hook {
+            SessionHook::Rules => policy.app_rules = flag,
+            SessionHook::Advisor => policy.advisor = flag,
+        });
         if !self.interop.harness.contains_key(harness) && self.unknown.iter().any(|key|
             matches!(key.path.as_slice(), [section, rows, id, ..] if section == "interop" && rows == "harness" && id == harness))
         {

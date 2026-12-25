@@ -15,6 +15,11 @@ const baseRow: SessionRow = {
   updated: 0,
 };
 
+test('unrelated session shortcuts never select the first visible chat', () => {
+  const sections = sessionSections(groupSessions([baseRow], [], null), false, new Map(), null);
+  assert.equal(Reflect.apply(sessionDestination, null, [sections, null, 'session.interrupt']), undefined);
+});
+
 test('next session steps forward across pinned, open projects, and recents and wraps', () => {
   const pin = {...baseRow, id: 'pin', title: 'Pinned'};
   const shown = {...baseRow, id: 'shown', title: 'Shown', project: 'A'};
@@ -34,6 +39,16 @@ test('next session steps forward across pinned, open projects, and recents and w
   assert.equal(sessionDestination(single, recent.id, 'session.next'), undefined);
   const empty = sessionSections(groupSessions([], [], null), false, expanded, null);
   assert.equal(sessionDestination(empty, null, 'session.next'), undefined);
+});
+
+test('shortcuts skip collapsed children and follow the expanded sidebar order', () => {
+  const parent = {...baseRow, id: 'parent'};
+  const child = {...baseRow, id: 'child', delegated: true, parent: parent.id};
+  const tail = {...baseRow, id: 'tail'};
+  const sections = sessionSections(groupSessions([child, parent, tail], [], null, true), false, new Map(), null);
+  assert.equal(sessionDestination(sections, null, 'session.first', undefined, [parent.id, tail.id]), parent.id);
+  assert.equal(sessionDestination(sections, parent.id, 'session.next', undefined, [parent.id, tail.id]), tail.id);
+  assert.equal(sessionDestination(sections, parent.id, 'session.next', undefined, [parent.id, child.id, tail.id]), child.id);
 });
 
 test('first session follows sidebar order and skips reselecting the first row', () => {

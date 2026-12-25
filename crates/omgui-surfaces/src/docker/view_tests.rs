@@ -66,5 +66,5 @@ fn shell_input_obeys_the_attached_terminals_modes() {
     let control = Input::Text { text: "private text\x1b[201~".into() };
     let error = terminal_input(&control, terminal.screen()).unwrap_err();
     assert_eq!(error.code, Errc::InvalidArgument);
-    assert!(!error.msg.contains("private text"));
+    assert!(!error.message.contains("private text"));
 }

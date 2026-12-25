@@ -1,4 +1,4 @@
-import type {DetailedJamRun, JamNode} from '../shared/jam';
+import type {DetailedJamRun, JamNode} from '../shared/api';
 
 export const NODE_WIDTH = 208;
 export const NODE_HEIGHT = 92;
@@ -12,7 +12,7 @@ type Edge = DetailedJamRun['edges'][number];
 type Point = {x: number; y: number};
 type Box = Point & {width: number; height: number};
 type Route = Draft & {
-  direct: boolean; path: string; labelX: number; labelY: number; bounds: Box;
+  path: string; labelX: number; labelY: number; bounds: Box;
 };
 
 export type GraphLayout = {
@@ -25,7 +25,7 @@ export type GraphLayout = {
 
 type Link = {index: number; from: number; to: number};
 type Draft = Link & {
-  back: boolean; text: string; label: string; labelWidth: number;
+  direct: boolean; back: boolean; text: string; label: string; labelWidth: number;
   start: Point; end: Point; railStart: number; railEnd: number; laneY: number;
 };
 
@@ -36,8 +36,8 @@ function lists<T>(length: number): T[][] {
 function ranks(count: number, links: Link[], edges: readonly Edge[]) {
   const forward = lists<number>(count);
   const deferred: Link[] = [];
-  const incoming = new Uint32Array(count);
-  const add = (from: number, to: number) => { forward[from].push(to); incoming[to]++; };
+  const hasParent = new Uint8Array(count);
+  const add = (from: number, to: number) => { forward[from].push(to); hasParent[to] = 1; };
   for (const link of links) {
     if (edges[link.index].maxVisits !== undefined) deferred.push(link);
     else add(link.from, link.to);
@@ -45,60 +45,42 @@ function ranks(count: number, links: Link[], edges: readonly Edge[]) {
 
   const seen = new Uint32Array(count);
   const pending: number[] = [];
-  let stamp = 0;
-  for (const {from, to} of deferred) {
-    stamp++;
+  for (const {from, to, index} of deferred) {
+    const stamp = index + 1;
     pending.push(to);
     seen[to] = stamp;
-    let loop = false;
-    while (pending.length) {
-      const at = pending.pop()!;
-      if (at === from) { loop = true; break; }
-      for (const next of forward[at]) {
+    while (pending.length && seen[from] !== stamp) {
+      for (const next of forward[pending.pop()!]) {
         if (seen[next] === stamp) continue;
         seen[next] = stamp;
         pending.push(next);
       }
     }
     pending.length = 0;
-    if (!loop) add(from, to);
+    if (seen[from] !== stamp) add(from, to);
   }
 
-  const marks = new Uint8Array(count);
   const cursor = new Uint32Array(count);
+  const postorder: number[] = [];
   const visit = (start: number) => {
-    if (marks[start]) return;
+    if (cursor[start]) return;
     pending.push(start);
-    marks[start] = 1;
     while (pending.length) {
       const at = pending[pending.length - 1];
-      const i = cursor[at]++;
-      if (i === forward[at].length) {
-        marks[at] = 2;
-        pending.pop();
-        continue;
-      }
-      const next = forward[at][i];
-      if (marks[next] === 1) {
-        forward[at][i] = -1;
-        incoming[next]--;
-      } else if (!marks[next]) {
-        marks[next] = 1;
-        pending.push(next);
-      }
+      const next = forward[at][cursor[at]++];
+      if (next === undefined) postorder.push(pending.pop()!);
+      else if (!cursor[next]) pending.push(next);
     }
   };
-  for (let i = 0; i < count; i++) if (!incoming[i]) visit(i);
+  for (let i = 0; i < count; i++) if (!hasParent[i]) visit(i);
   for (let i = 0; i < count; i++) visit(i);
 
   const rank = new Uint32Array(count);
-  for (let i = 0; i < count; i++) if (!incoming[i]) pending.push(i);
-  for (let i = 0; i < pending.length; i++) {
-    const at = pending[i];
+  const ranked = new Uint8Array(count);
+  for (const at of postorder.reverse()) {
+    ranked[at] = 1;
     for (const next of forward[at]) {
-      if (next < 0) continue;
-      rank[next] = Math.max(rank[next], rank[at] + 1);
-      if (!--incoming[next]) pending.push(next);
+      if (!ranked[next]) rank[next] = Math.max(rank[next], rank[at] + 1);
     }
   }
   return rank;
@@ -123,15 +105,15 @@ function detour({start, end, railStart: a, railEnd: b, laneY: y}: Draft) {
   return `M${start.x},${start.y} H${a - ax * r} Q${a},${start.y} ${a},${start.y + ay * r} V${y - ay * r} Q${a},${y} ${a + bx * r},${y} H${b - bx * r} Q${b},${y} ${b},${y + by * r} V${end.y - by * r} Q${b},${end.y} ${b + cx * r},${end.y} H${end.x}`;
 }
 
-function drawRoute(draft: Draft, direct: boolean): Route {
-  const {start, end, railStart, railEnd, laneY: labelY, labelWidth} = draft;
+function drawRoute(draft: Draft): Route {
+  const {direct, start, end, railStart, railEnd, laneY: labelY, labelWidth} = draft;
   const a = direct ? start.x : railStart, b = direct ? end.x : railEnd;
   const labelX = (a + b) / 2;
   const x = Math.min(start.x, end.x, a, b, labelX - labelWidth / 2);
   const y = Math.min(start.y, end.y, labelY - 11);
   const right = Math.max(start.x, end.x, a, b, labelX + labelWidth / 2);
   const bottom = Math.max(start.y, end.y, labelY + 11);
-  return {...draft, direct, labelX, labelY, bounds: {x, y, width: right - x, height: bottom - y},
+  return {...draft, labelX, labelY, bounds: {x, y, width: right - x, height: bottom - y},
     path: direct ? curve(start, end, labelX, labelY, labelWidth) : detour(draft)};
 }
 
@@ -216,24 +198,20 @@ export function layoutJamGraph(nodes: readonly Pick<JamNode, 'id'>[], edges: rea
     const text = edgeCaption(edges[link.index]);
     const label = text.length > 23 ? `${text.slice(0, 22)}…` : text;
     const labelWidth = label ? Math.ceil(label.length * 7.25) + 12 : 0;
-    const item: Draft = {...link, back: distance <= 0, text, label, labelWidth,
+    const item: Draft = {...link, direct: distance === 1, back: distance <= 0, text, label, labelWidth,
       start: {x: 0, y: 0}, end: {x: 0, y: 0}, railStart: 0, railEnd: 0, laneY: 0};
-    if (distance < 0) {
-      leftPorts[link.from].push(item);
-      rightPorts[link.to].push(item);
-      leftRails[from]++;
-      rightRails[to]++;
+    const left = distance < 0 ? link.to : link.from;
+    const right = distance < 0 ? link.from : link.to;
+    rightPorts[left].push(item);
+    leftPorts[right].push(item);
+    if (item.direct) {
+      nearby[from].push(item);
     } else {
-      rightPorts[link.from].push(item);
-      leftPorts[link.to].push(item);
-      if (distance !== 1) {
-        rightRails[from]++;
-        leftRails[to]++;
-      }
+      rightRails[rank[left]]++;
+      leftRails[rank[right]]++;
+      if (item.back) returns.push(item);
+      else bypasses.push(item);
     }
-    if (distance === 1) nearby[from].push(item);
-    else if (distance <= 0) returns.push(item);
-    else bypasses.push(item);
     if (Math.abs(distance) === 1) {
       const gap = Math.min(from, to);
       labelWidths[gap] = Math.max(labelWidths[gap], labelWidth);
@@ -266,7 +244,7 @@ export function layoutJamGraph(nodes: readonly Pick<JamNode, 'id'>[], edges: rea
         const p = start ? link.start : link.end;
         p.x = node.x + (side > 0 ? NODE_WIDTH : 0);
         p.y = node.y + NODE_HEIGHT / 2 + (j - (ports.length - 1) / 2) * step;
-        if (rank[link.to] - rank[link.from] !== 1) {
+        if (!link.direct) {
           const x = p.x + side * (RAIL_INSET + RAIL_PITCH * rail[layer]++);
           if (start) link.railStart = x;
           else link.railEnd = x;
@@ -286,7 +264,7 @@ export function layoutJamGraph(nodes: readonly Pick<JamNode, 'id'>[], edges: rea
   routeOutside(returns, top, -1);
   routeOutside(bypasses, bottom, 1);
 
-  return graphWithRoutes(placed, drafts.map(draft => drawRoute(draft, rank[draft.to] - rank[draft.from] === 1)));
+  return graphWithRoutes(placed, drafts.map(drawRoute));
 }
 
 export function positionJamGraph(layout: GraphLayout, positionAt: (index: number) => Point | undefined): GraphLayout {
@@ -313,12 +291,11 @@ export function positionJamGraph(layout: GraphLayout, positionAt: (index: number
       if (route.direct) {
         const offset = route.labelY - (route.start.y + route.end.y) / 2;
         laneY = (offset < 0 ? Math.min(from.y, to.y) - 26 : Math.max(from.y, to.y) + NODE_HEIGHT + 26) + offset;
-      } else if (route.back) {
-        laneY = route.labelY + Math.min(from.y, to.y) - Math.min(beforeFrom.y, beforeTo.y);
       } else {
-        laneY = route.labelY + Math.max(from.y, to.y) - Math.max(beforeFrom.y, beforeTo.y);
+        const outerY = route.back ? Math.min : Math.max;
+        laneY = route.labelY + outerY(from.y, to.y) - outerY(beforeFrom.y, beforeTo.y);
       }
     }
-    return drawRoute({...route, start, end, laneY, railStart: start.x + side * a, railEnd: end.x - side * b}, direct);
+    return drawRoute({...route, direct, start, end, laneY, railStart: start.x + side * a, railEnd: end.x - side * b});
   }));
 }

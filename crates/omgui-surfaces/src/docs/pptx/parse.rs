@@ -1,12 +1,11 @@
 use super::model::*;
-use super::text::TextLayer;
+use super::text::TextDefaults;
 use super::theme::{ClrMap, Colors, Theme};
 use super::timing::{parse_timing, parse_transition};
 use super::xml::{self, Node, UNSUPPORTED};
 use crate::docs::ooxml::{Package, resolve_target};
 use crate::docs::{Format, PageSize, Result, invalid};
-use omgui_util::error::Error;
-use std::cell::RefCell;
+use std::rc::Rc;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -23,22 +22,24 @@ pub(crate) fn emu_attr(node: &Node, name: &str) -> Option<f32> {
 }
 
 pub(crate) struct Rel {
-    pub id: String,
     pub kind: String,
     pub target: String,
     pub external: bool,
 }
 
 #[derive(Default)]
-pub(crate) struct Rels(pub Vec<Rel>);
+pub(crate) struct Rels {
+    entries: Vec<Rel>,
+    ids: HashMap<String, usize>,
+}
 
 impl Rels {
     pub fn get(&self, id: &str) -> Option<&Rel> {
-        self.0.iter().find(|r| r.id == id)
+        self.entries.get(*self.ids.get(id)?)
     }
 
     pub fn kind(&self, suffix: &str) -> Option<&Rel> {
-        self.0.iter().find(|r| r.kind.ends_with(suffix))
+        self.entries.iter().find(|r| r.kind.ends_with(suffix))
     }
 
     pub fn part(&self, id: &str) -> Option<&str> {
@@ -46,6 +47,7 @@ impl Rels {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct Master {
     pub root: Node,
     pub rels: Rels,
@@ -54,10 +56,6 @@ pub(crate) struct Master {
 }
 
 impl Master {
-    fn empty() -> Self {
-        Self { root: Node::default(), rels: Rels::default(), theme: Theme::default(), clr_map: ClrMap::default() }
-    }
-
     pub fn text_style(&self, kind: &str) -> Option<&Node> {
         let name = match placeholder_family(kind) {
             "title" => "titleStyle",
@@ -68,29 +66,22 @@ impl Master {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct Layout {
     pub root: Node,
     pub rels: Rels,
-    pub master: Arc<Master>,
+    pub master: Rc<Master>,
 }
 
 pub(crate) struct Scope<'a> {
     pub rels: &'a Rels,
     pub colors: Colors<'a>,
     pub origin: Origin,
-    pub master: &'a Master,
-    pub layout: Option<&'a Layout>,
+    pub layout: &'a Layout,
     pub index: usize,
-}
-
-impl<'a> Scope<'a> {
-    pub fn theme(&self) -> &'a Theme {
-        self.colors.theme
-    }
-
-    fn with_rels(&self, rels: &'a Rels) -> Self {
-        Scope { rels, colors: self.colors, origin: self.origin, master: self.master, layout: self.layout, index: self.index }
-    }
+    map: &'a Map,
+    group_fill: &'a Fill,
+    depth: usize,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -101,67 +92,45 @@ pub(crate) struct Map {
     ty: f64,
 }
 
-#[derive(Copy, Clone, Debug, Default)]
-pub(crate) struct RawXfrm {
-    x: f64,
-    y: f64,
-    cx: f64,
-    cy: f64,
-    rot: f64,
-    flip_h: bool,
-    flip_v: bool,
-    child: Option<(f64, f64, f64, f64)>,
-}
-
-pub(crate) fn raw_xfrm(xfrm: &Node) -> RawXfrm {
-    let pair = |name: &str, a: &str, b: &str| xfrm.child(name).map(|n| (n.num(a).unwrap_or(0.0), n.num(b).unwrap_or(0.0)));
-    let (x, y) = pair("off", "x", "y").unwrap_or_default();
-    let (cx, cy) = pair("ext", "cx", "cy").unwrap_or_default();
-    let child = match (pair("chOff", "x", "y"), pair("chExt", "cx", "cy")) {
-        (Some((a, b)), Some((c, d))) => Some((a, b, c, d)),
-        _ => None,
-    };
-    RawXfrm {
-        x,
-        y,
-        cx,
-        cy,
-        rot: xfrm.num("rot").unwrap_or(0.0) / 60_000.0,
-        flip_h: xfrm.flag("flipH").unwrap_or(false),
-        flip_v: xfrm.flag("flipV").unwrap_or(false),
-        child,
-    }
+struct Placement {
+    xfrm: Xfrm,
+    extent: (f64, f64),
+    children: Map,
 }
 
 impl Map {
-    pub const ROOT: Map = Map { sx: 1.0 / EMU_PER_POINT, sy: 1.0 / EMU_PER_POINT, tx: 0.0, ty: 0.0 };
+    const ROOT: Self = Self { sx: 1.0 / EMU_PER_POINT, sy: 1.0 / EMU_PER_POINT, tx: 0.0, ty: 0.0 };
 
-    pub fn xfrm(&self, r: &RawXfrm) -> Xfrm {
-        Xfrm {
-            x: (self.tx + self.sx * r.x) as f32,
-            y: (self.ty + self.sy * r.y) as f32,
-            width: (self.sx * r.cx) as f32,
-            height: (self.sy * r.cy) as f32,
-            rotation: r.rot as f32,
-            flip_h: r.flip_h,
-            flip_v: r.flip_v,
-        }
-    }
-
-    pub fn group(&self, r: &RawXfrm) -> Map {
-        let (chx, chy, chcx, chcy) = r.child.unwrap_or((r.x, r.y, r.cx, r.cy));
-        let kx = if chcx > 0.0 { r.cx / chcx } else { 1.0 };
-        let ky = if chcy > 0.0 { r.cy / chcy } else { 1.0 };
-        Map {
-            sx: self.sx * kx,
-            sy: self.sy * ky,
-            tx: self.tx + self.sx * (r.x - chx * kx),
-            ty: self.ty + self.sy * (r.y - chy * ky),
-        }
-    }
-
-    fn offset(&self, r: &RawXfrm) -> Map {
-        Map { tx: self.tx + self.sx * r.x, ty: self.ty + self.sy * r.y, ..*self }
+    fn place(&self, node: Option<&Node>, group: bool) -> Placement {
+        let pair = |name, a, b| node?.child(name).map(|n| (n.num(a).unwrap_or_default(), n.num(b).unwrap_or_default()));
+        let (x, y) = pair("off", "x", "y").unwrap_or_default();
+        let (w, h) = pair("ext", "cx", "cy").unwrap_or_default();
+        let tx = self.tx + self.sx * x;
+        let ty = self.ty + self.sy * y;
+        let xfrm = Xfrm {
+            x: tx as f32,
+            y: ty as f32,
+            width: (self.sx * w) as f32,
+            height: (self.sy * h) as f32,
+            rotation: (node.and_then(|n| n.num("rot")).unwrap_or_default() / 60_000.0) as f32,
+            flip_h: node.and_then(|n| n.flag("flipH")).unwrap_or_default(),
+            flip_v: node.and_then(|n| n.flag("flipV")).unwrap_or_default(),
+        };
+        let children = if group {
+            let child = pair("chOff", "x", "y").zip(pair("chExt", "cx", "cy"));
+            let ((ox, oy), (cw, ch)) = child.unwrap_or(((x, y), (w, h)));
+            let kx = if cw > 0.0 { w / cw } else { 1.0 };
+            let ky = if ch > 0.0 { h / ch } else { 1.0 };
+            Self {
+                sx: self.sx * kx,
+                sy: self.sy * ky,
+                tx: self.tx + self.sx * (x - ox * kx),
+                ty: self.ty + self.sy * (y - oy * ky),
+            }
+        } else {
+            Self { tx, ty, ..*self }
+        };
+        Placement { xfrm, extent: (w, h), children }
     }
 }
 
@@ -177,48 +146,49 @@ fn non_visual(node: &Node) -> Option<&Node> {
     node.children.iter().find(|c| c.name.starts_with("nv") && c.name.ends_with("Pr"))
 }
 
-pub(crate) fn placeholder_of(node: &Node) -> Option<Placeholder> {
-    let ph = non_visual(node)?.child("nvPr")?.child("ph")?;
-    Some(Placeholder {
-        kind: ph.attr("type").unwrap_or("obj").to_owned(),
-        idx: ph.int("idx").map(|i| i.max(0) as u32),
-    })
+fn placeholder_of(node: &Node) -> Option<(&str, Option<u32>)> {
+    let ph = non_visual(node)?.path(&["nvPr", "ph"])?;
+    Some((ph.attr("type").unwrap_or("obj"), ph.uint("idx")))
 }
 
 fn find_placeholder<'n>(root: &'n Node, kind: &str, idx: Option<u32>) -> Option<&'n Node> {
     let tree = root.path(&["cSld", "spTree"])?;
-    let with_ph = || tree.children.iter().filter_map(|c| Some((c, placeholder_of(c)?)));
-    if let Some(idx) = idx
-        && let Some((node, _)) = with_ph().find(|(_, p)| p.idx == Some(idx))
-    {
-        return Some(node);
-    }
-    let family = placeholder_family(kind);
-    with_ph().find(|(_, p)| p.kind == kind).or_else(|| with_ph().find(|(_, p)| placeholder_family(&p.kind) == family)).map(|(n, _)| n)
-}
-
-pub(crate) fn placeholder_sources<'a>(s: &Scope<'a>, ph: &Placeholder) -> Vec<&'a Node> {
-    match s.origin {
-        Origin::Slide => {
-            let layout = s.layout.and_then(|l| find_placeholder(&l.root, &ph.kind, ph.idx));
-            let kind = layout.and_then(placeholder_of).map_or_else(|| ph.kind.clone(), |p| p.kind);
-            find_placeholder(&s.master.root, &kind, None).into_iter().chain(layout).collect()
+    let (mut exact, mut family) = (None, None);
+    for node in &tree.children {
+        let Some((candidate, index)) = placeholder_of(node) else { continue };
+        if idx.is_some() && idx == index {
+            return Some(node);
         }
-        Origin::Layout => find_placeholder(&s.master.root, &ph.kind, None).into_iter().collect(),
-        Origin::Master => Vec::new(),
+        if candidate == kind {
+            if idx.is_none() {
+                return Some(node);
+            }
+            exact.get_or_insert(node);
+        } else if placeholder_family(candidate) == placeholder_family(kind) {
+            family.get_or_insert(node);
+        }
     }
+    exact.or(family)
 }
 
-pub(crate) struct Loader<'b> {
-    pkg: RefCell<Package<'b>>,
-    pub slide_parts: Vec<Option<String>>,
-    pub default_text: Option<Node>,
-    pub table_styles: Option<Node>,
-    masters: RefCell<HashMap<String, Arc<Master>>>,
-    layouts: RefCell<HashMap<String, Arc<Layout>>>,
-    pub media: RefCell<HashMap<String, Arc<[u8]>>>,
-    pub notices: RefCell<Vec<String>>,
-    pub tree_depth: std::cell::Cell<usize>,
+fn placeholder_sources<'a>(s: &Scope<'a>, ph: &Placeholder) -> [Option<&'a Node>; 2] {
+    if s.origin == Origin::Master {
+        return [None; 2];
+    }
+    let layout = if s.origin == Origin::Slide { find_placeholder(&s.layout.root, &ph.kind, ph.idx) } else { None };
+    let kind = layout.and_then(placeholder_of).map_or(ph.kind.as_str(), |(kind, _)| kind);
+    [find_placeholder(&s.layout.master.root, kind, None), layout]
+}
+
+pub(crate) struct Loader<'b, 'doc> {
+    pkg: Package<'b>,
+    slide_parts: &'doc [(&'doc str, Option<&'doc str>)],
+    pub default_text: Option<&'doc Node>,
+    pub table_styles: Option<&'doc Node>,
+    masters: HashMap<String, Rc<Master>>,
+    layouts: HashMap<String, Rc<Layout>>,
+    media: HashMap<String, Arc<[u8]>>,
+    notices: Vec<String>,
 }
 
 pub(crate) const MAX_GROUP_DEPTH: usize = 64;
@@ -239,201 +209,190 @@ pub(crate) fn parse_presentation(bytes: &[u8]) -> Result<Presentation> {
         None => DEFAULT_SLIDE_SIZE,
     };
     let rels = read_rels(&mut pkg, PRESENTATION_PART)?;
-    let mut ids = Vec::new();
-    for sld in root.child("sldIdLst").into_iter().flat_map(|l| l.all("sldId")) {
+    let mut by_id = HashMap::new();
+    let mut slide_parts = Vec::new();
+    for sld in root.items("sldIdLst", "sldId") {
         let rid = sld.rel_attr("id").ok_or_else(|| pkg.invalid("p:sldId lacks r:id"))?;
-        ids.push((sld.attr("id").unwrap_or_default().to_owned(), rid.to_owned()));
+        by_id.entry(sld.attr("id").unwrap_or_default()).or_insert(slide_parts.len());
+        let part = rels.get(rid).filter(|r| r.kind.ends_with("/slide")).map(|r| r.target.as_str());
+        slide_parts.push((rid, part));
     }
-    let slide_parts: Vec<Option<String>> =
-        ids.iter().map(|(_, rid)| rels.get(rid).filter(|r| r.kind.ends_with("/slide")).map(|r| r.target.clone())).collect();
-    let mut sections = Vec::new();
-    for ext in root.child("extLst").into_iter().flat_map(|l| l.all("ext")) {
-        for section in ext.child("sectionLst").into_iter().flat_map(|l| l.all("section")) {
-            let slides = section
-                .child("sldIdLst")
-                .into_iter()
-                .flat_map(|l| l.all("sldId"))
-                .filter_map(|s| ids.iter().position(|(id, _)| Some(id.as_str()) == s.attr("id")))
-                .collect();
-            sections.push(Section { name: section.attr("name").unwrap_or_default().to_owned(), slides });
-        }
-    }
-    let table_styles = match rels.kind("/tableStyles") {
-        Some(r) => pkg.parsed(&r.target, xml::parse).ok().flatten(),
-        None => None,
+    let table_styles = rels.kind("/tableStyles").and_then(|r| pkg.parsed(&r.target, xml::parse).ok().flatten());
+    let mut loader = Loader {
+        pkg,
+        default_text: root.child("defaultTextStyle"),
+        table_styles: table_styles.as_ref(),
+        slide_parts: &slide_parts,
+        masters: HashMap::new(),
+        layouts: HashMap::new(),
+        media: HashMap::new(),
+        notices: Vec::new(),
     };
-    let loader = Loader {
-        pkg: RefCell::new(pkg),
-        default_text: root.child("defaultTextStyle").cloned(),
-        table_styles,
-        slide_parts,
-        masters: RefCell::default(),
-        layouts: RefCell::default(),
-        media: RefCell::default(),
-        notices: RefCell::default(),
-        tree_depth: std::cell::Cell::new(0),
-    };
-    let mut slides = Vec::with_capacity(ids.len());
-    for (index, (_, rid)) in ids.iter().enumerate() {
-        loader.notices.borrow_mut().clear();
-        let part = loader.slide_parts[index].clone();
-        let parsed = match &part {
+    let mut slides = Vec::with_capacity(slide_parts.len());
+    for (index, &(rid, part)) in slide_parts.iter().enumerate() {
+        let parsed = match part {
             Some(part) => loader.slide(index, part),
             None => Err(invalid(Format::Pptx, format!("slide relationship {rid} is missing"))),
         };
-        let mut slide = parsed.unwrap_or_else(|e| SlideModel { error: Some(e.msg.clone()), ..SlideModel::default() });
-        slide.index = index;
-        slide.part = part.unwrap_or_default();
-        slide.section = sections.iter().position(|s| s.slides.contains(&index));
-        slide.unsupported.extend(loader.notices.borrow_mut().drain(..));
+        let mut slide = parsed.unwrap_or_else(|e| SlideModel {
+            index, error: Some(e.message), ..SlideModel::default()
+        });
+        slide.unsupported = std::mem::take(&mut loader.notices);
         slides.push(slide);
     }
-    Ok(Presentation { size, slides, sections, media: loader.media.into_inner() })
+    let sections = root.items("extLst", "ext").flat_map(|ext| ext.items("sectionLst", "section"))
+        .enumerate().map(|(index, section)| {
+            for i in section.items("sldIdLst", "sldId").filter_map(|s| by_id.get(s.attr("id")?).copied()) {
+                slides[i].section.get_or_insert(index);
+            }
+            section.attr("name").unwrap_or_default().to_owned()
+        }).collect();
+    Ok(Presentation { size, slides, sections, media: loader.media })
 }
 
 fn read_rels(pkg: &mut Package<'_>, part: &str) -> Result<Rels> {
     let path = resolve_target(part, &format!("_rels/{}.rels", part.rsplit('/').next().unwrap_or(part)));
     let Some(root) = pkg.parsed(&path, xml::parse)? else { return Ok(Rels::default()) };
-    let mut rels = Vec::new();
+    let mut rels = Rels::default();
     for r in root.all("Relationship") {
         let (Some(id), Some(kind), Some(target)) = (r.attr("Id"), r.attr("Type"), r.attr("Target")) else {
             return Err(pkg.invalid(format!("{path}: Relationship lacks Id, Type or Target")));
         };
         let external = r.attr("TargetMode") == Some("External");
         let target = if external { target.to_owned() } else { resolve_target(part, target) };
-        rels.push(Rel { id: id.to_owned(), kind: kind.to_owned(), target, external });
+        rels.ids.entry(id.to_owned()).or_insert(rels.entries.len());
+        rels.entries.push(Rel { kind: kind.to_owned(), target, external });
     }
-    Ok(Rels(rels))
+    Ok(rels)
 }
 
-impl<'b> Loader<'b> {
-    pub fn invalid(&self, message: impl std::fmt::Display) -> Error {
-        invalid(Format::Pptx, message)
+impl Line {
+    pub(super) fn new(width: f32, fill: Fill) -> Self {
+        Self {
+            width,
+            fill,
+            dash: Dash::Solid,
+            cap: LineCap::Flat,
+            join: LineJoin::Round,
+            head: None,
+            tail: None,
+        }
+    }
+}
+
+impl Loader<'_, '_> {
+    fn xml(&mut self, part: &str) -> Result<Option<Node>> {
+        self.pkg.parsed(part, xml::parse)
     }
 
-    pub fn xml(&self, part: &str) -> Result<Option<Node>> {
-        self.pkg.borrow_mut().parsed(part, xml::parse)
+    fn related_xml(&mut self, rels: &Rels, kind: &str) -> Result<Option<Node>> {
+        rels.kind(kind).map_or(Ok(None), |r| self.xml(&r.target))
     }
 
-    pub fn rels(&self, part: &str) -> Result<Rels> {
-        read_rels(&mut self.pkg.borrow_mut(), part)
+    fn layer(&mut self, part: &str, kind: &str) -> Result<(Node, Rels)> {
+        let root = self.xml(part)?.ok_or_else(|| self.pkg.invalid(format!("slide {kind} {part} is missing")))?;
+        Ok((root, read_rels(&mut self.pkg, part)?))
     }
 
-    pub fn notice(&self, message: String) {
-        let mut notices = self.notices.borrow_mut();
-        if !notices.contains(&message) {
-            notices.push(message);
+    fn notice(&mut self, message: String) {
+        if !self.notices.contains(&message) {
+            self.notices.push(message);
         }
     }
 
-    pub fn want(&self, part: &str) -> Option<String> {
-        if self.media.borrow().contains_key(part) {
-            return Some(part.to_owned());
-        }
-        match self.pkg.borrow_mut().read(part) {
-            Ok(Some(bytes)) => {
-                self.media.borrow_mut().insert(part.to_owned(), bytes.into());
-                Some(part.to_owned())
-            }
-            Ok(None) => {
-                self.notice(format!("{part} is missing"));
-                None
-            }
-            Err(e) => {
-                self.notice(e.msg);
-                None
-            }
-        }
+    fn skip<T>(&mut self, message: String) -> Result<Option<T>> {
+        self.notice(message);
+        Ok(None)
     }
 
-    fn master(&self, part: &str) -> Result<Arc<Master>> {
-        if let Some(m) = self.masters.borrow().get(part) {
+    pub fn want(&mut self, part: &str) -> Option<String> {
+        if !self.media.contains_key(part) {
+            let bytes = match self.pkg.read(part) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    self.notice(format!("{part} is missing"));
+                    return None;
+                }
+                Err(e) => {
+                    self.notice(e.message);
+                    return None;
+                }
+            };
+            self.media.insert(part.to_owned(), bytes.into());
+        }
+        Some(part.to_owned())
+    }
+
+    fn master(&mut self, part: &str) -> Result<Rc<Master>> {
+        if let Some(m) = self.masters.get(part) {
             return Ok(m.clone());
         }
-        let root = self.xml(part)?.ok_or_else(|| self.invalid(format!("slide master {part} is missing")))?;
-        let rels = self.rels(part)?;
-        let theme = match rels.kind("/theme") {
-            Some(r) => self.xml(&r.target)?.map(|t| Theme::parse(&t)).unwrap_or_default(),
-            None => Theme::default(),
-        };
+        let (root, rels) = self.layer(part, "master")?;
+        let theme = self.related_xml(&rels, "/theme")?.map(Theme::parse).unwrap_or_default();
         let clr_map = root.child("clrMap").map(ClrMap::parse).unwrap_or_default();
-        let master = Arc::new(Master { root, rels, theme, clr_map });
-        self.masters.borrow_mut().insert(part.to_owned(), master.clone());
+        let master = Rc::new(Master { root, rels, theme, clr_map });
+        self.masters.insert(part.to_owned(), master.clone());
         Ok(master)
     }
 
-    fn layout(&self, part: &str) -> Result<Arc<Layout>> {
-        if let Some(l) = self.layouts.borrow().get(part) {
+    fn layout(&mut self, part: &str) -> Result<Rc<Layout>> {
+        if let Some(l) = self.layouts.get(part) {
             return Ok(l.clone());
         }
-        let root = self.xml(part)?.ok_or_else(|| self.invalid(format!("slide layout {part} is missing")))?;
-        let rels = self.rels(part)?;
-        let master = match rels.kind("/slideMaster") {
-            Some(r) => self.master(&r.target.clone())?,
-            None => Arc::new(Master::empty()),
-        };
-        let layout = Arc::new(Layout { root, rels, master });
-        self.layouts.borrow_mut().insert(part.to_owned(), layout.clone());
+        let (root, rels) = self.layer(part, "layout")?;
+        let master = rels.kind("/slideMaster").map(|r| self.master(&r.target)).transpose()?.unwrap_or_default();
+        let layout = Rc::new(Layout { root, rels, master });
+        self.layouts.insert(part.to_owned(), layout.clone());
         Ok(layout)
     }
 
-    fn slide(&self, index: usize, part: &str) -> Result<SlideModel> {
-        let root = self.xml(part)?.ok_or_else(|| self.invalid(format!("slide part {part} is missing")))?;
-        let rels = self.rels(part)?;
-        let layout = match rels.kind("/slideLayout") {
-            Some(r) => Some(self.layout(&r.target)?),
-            None => None,
-        };
-        let master = layout.as_ref().map_or_else(|| Arc::new(Master::empty()), |l| l.master.clone());
-        let layout_map = master.clr_map.overridden(layout.as_ref().and_then(|l| l.root.child("clrMapOvr")));
-        let map = layout_map.overridden(root.child("clrMapOvr"));
-        let colors = Colors { theme: &master.theme, map: &map, placeholder: None };
-        let scope = |rels, origin| Scope { rels, colors, origin, master: &master, layout: layout.as_deref(), index };
-
-        let show_master = root.flag("showMasterSp").unwrap_or(true);
+    fn slide(&mut self, index: usize, part: &str) -> Result<SlideModel> {
+        let (root, rels) = self.layer(part, "part")?;
+        let layout = rels.kind("/slideLayout").map(|r| self.layout(&r.target)).transpose()?.unwrap_or_default();
+        let master = &layout.master;
+        let layers = [
+            (&master.root, &master.rels, Origin::Master),
+            (&layout.root, &layout.rels, Origin::Layout),
+            (&root, &rels, Origin::Slide),
+        ];
+        let map = [&root, &layout.root].into_iter().find_map(|node| node.path(&["clrMapOvr", "overrideClrMapping"])).map(ClrMap::parse);
+        let colors = Colors { theme: &master.theme, map: map.as_ref().unwrap_or(&master.clr_map), placeholder: None };
+        let clear = Fill::None;
+        let scope = |rels, origin| Scope { rels, colors, origin, layout: &layout, index, map: &Map::ROOT, group_fill: &clear, depth: 0 };
         let mut elements = Vec::new();
-        if show_master {
-            if layout.as_ref().is_none_or(|l| l.root.flag("showMasterSp").unwrap_or(true)) {
-                elements.extend(self.tree_of(&scope(&master.rels, Origin::Master), &master.root)?);
-            }
-            if let Some(l) = &layout {
-                elements.extend(self.tree_of(&scope(&l.rels, Origin::Layout), &l.root)?);
+        let show_master = root.flag("showMasterSp").unwrap_or(true);
+        for (node, rels, origin) in layers {
+            if origin != Origin::Slide && !show_master { continue; }
+            if origin == Origin::Master && layout.root.flag("showMasterSp") == Some(false) { continue; }
+            if let Some(tree) = node.path(&["cSld", "spTree"]) {
+                elements.extend(self.tree(&scope(rels, origin), tree)?);
             }
         }
-        elements.extend(self.tree_of(&scope(&rels, Origin::Slide), &root)?);
-
-        let chain = std::iter::once((&root, &rels))
-            .chain(layout.as_deref().map(|l| (&l.root, &l.rels)))
-            .chain(std::iter::once((&master.root, &master.rels)));
-        let background = chain.into_iter().find_map(|(node, rels)| self.background(&scope(rels, Origin::Slide), node));
-
-        let notes = match rels.kind("/notesSlide") {
-            Some(r) => self.xml(&r.target)?.and_then(|n| notes_text(&n)),
-            None => None,
-        };
+        let background = layers.into_iter().rev().find_map(|(node, rels, _)| self.background(&scope(rels, Origin::Slide), node));
+        let notes = self.related_xml(&rels, "/notesSlide")?.as_ref().and_then(notes_text);
         Ok(SlideModel {
             index,
-            part: part.to_owned(),
             hidden: root.attr("show").is_some_and(|v| v == "0" || v == "false"),
-            section: None,
             background,
             elements,
             notes,
-            timing: root.child("timing").map(|t| parse_timing(t, colors)),
+            timing: root.child("timing").and_then(parse_timing),
             transition: root.child("transition").map(parse_transition),
-            error: None,
-            unsupported: Vec::new(),
+            ..SlideModel::default()
         })
     }
 
-    fn background(&self, s: &Scope<'_>, root: &Node) -> Option<Fill> {
+    fn background(&mut self, s: &Scope<'_>, root: &Node) -> Option<Fill> {
         let bg = root.path(&["cSld", "bg"])?;
         if let Some(pr) = bg.child("bgPr") {
             return self.fill_in(s, s.colors, pr, &Fill::None);
         }
-        let r = bg.child("bgRef")?;
+        self.fill_ref(s, bg.child("bgRef")?)
+    }
+
+    fn fill_ref(&mut self, s: &Scope<'_>, r: &Node) -> Option<Fill> {
         let idx = r.int("idx")?;
-        let theme = s.theme();
+        let theme = s.colors.theme;
         let entry = match idx {
             1001.. => theme.bg_fills.get((idx - 1001) as usize),
             1..=999 => theme.fills.get((idx - 1) as usize),
@@ -442,193 +401,123 @@ impl<'b> Loader<'b> {
         self.fill_node(s, s.colors.with_placeholder(s.colors.color_in(r)), entry, &Fill::None)
     }
 
-    fn tree_of(&self, s: &Scope<'_>, root: &Node) -> Result<Vec<Element>> {
-        let Some(tree) = root.path(&["cSld", "spTree"]) else { return Ok(Vec::new()) };
-        self.tree(s, tree, &Map::ROOT, &Fill::None)
-    }
-
-    pub fn tree(&self, s: &Scope<'_>, tree: &Node, map: &Map, group_fill: &Fill) -> Result<Vec<Element>> {
-        let depth = self.tree_depth.get();
-        if depth > MAX_GROUP_DEPTH {
+    pub fn tree(&mut self, s: &Scope<'_>, tree: &Node) -> Result<Vec<Element>> {
+        if s.depth > MAX_GROUP_DEPTH {
             self.notice(format!("groups nested deeper than {MAX_GROUP_DEPTH} levels are not shown"));
             return Ok(Vec::new());
         }
-        self.tree_depth.set(depth + 1);
-        let out = self.tree_children(s, tree, map, group_fill);
-        self.tree_depth.set(depth);
-        out
-    }
-
-    fn tree_children(&self, s: &Scope<'_>, tree: &Node, map: &Map, group_fill: &Fill) -> Result<Vec<Element>> {
+        let child_scope = Scope { depth: s.depth + 1, ..*s };
         let mut out = Vec::new();
         for child in &tree.children {
-            if s.origin != Origin::Slide && placeholder_of(child).is_some() {
-                continue;
-            }
-            if let Some(element) = self.element(s, child, map, group_fill)? {
-                out.push(element);
+            if s.origin == Origin::Slide || placeholder_of(child).is_none() {
+                out.extend(self.element(&child_scope, child)?);
             }
         }
         Ok(out)
     }
 
-    fn element(&self, s: &Scope<'_>, node: &Node, map: &Map, group_fill: &Fill) -> Result<Option<Element>> {
-        match node.name.as_str() {
-            "sp" | "cxnSp" | "pic" | "graphicFrame" | "grpSp" => {}
-            "contentPart" => {
-                self.notice("ink (p:contentPart) is not drawn".to_owned());
-                return Ok(None);
-            }
-            UNSUPPORTED => {
-                self.notice(unsupported_message(node.attr("requires").unwrap_or_default()));
-                return Ok(None);
-            }
-            _ => return Ok(None),
-        }
-        let nv = non_visual(node);
-        let c_nv = nv.and_then(|n| n.child("cNvPr"));
-        let placeholder = placeholder_of(node);
-        let sources = placeholder.as_ref().map(|ph| placeholder_sources(s, ph)).unwrap_or_default();
+    fn element(&mut self, s: &Scope<'_>, node: &Node) -> Result<Option<Element>> {
         let own_xfrm = match node.name.as_str() {
+            "sp" | "cxnSp" | "pic" => node.path(&["spPr", "xfrm"]),
             "graphicFrame" => node.child("xfrm"),
             "grpSp" => node.path(&["grpSpPr", "xfrm"]),
-            _ => node.path(&["spPr", "xfrm"]),
+            "contentPart" => return self.skip("ink (p:contentPart) is not drawn".to_owned()),
+            UNSUPPORTED => return self.skip(unsupported_message(node.attr("requires").unwrap_or_default())),
+            _ => return Ok(None),
         };
-        let raw = own_xfrm
-            .or_else(|| sources.iter().rev().find_map(|n| n.path(&["spPr", "xfrm"])))
-            .map(raw_xfrm)
-            .unwrap_or_default();
+        let c_nv = non_visual(node).and_then(|n| n.child("cNvPr"));
+        let placeholder = placeholder_of(node).map(|(kind, idx)| Placeholder { kind: kind.to_owned(), idx });
+        let sources = placeholder.as_ref().map(|ph| placeholder_sources(s, ph)).unwrap_or_default();
+        let xfrm = own_xfrm.or_else(|| sources.iter().rev().flatten().find_map(|n| n.path(&["spPr", "xfrm"])));
+        let placement = s.map.place(xfrm, node.name == "grpSp");
         let name = c_nv.and_then(|c| c.attr("name")).unwrap_or_default().to_owned();
         let kind = match node.name.as_str() {
             "grpSp" => {
-                let pr = node.child("grpSpPr");
-                let fill = pr.and_then(|p| self.fill_in(s, s.colors, p, group_fill)).unwrap_or_else(|| group_fill.clone());
-                ElementKind::Group(self.tree(s, node, &map.group(&raw), &fill)?)
+                let fill = node.child("grpSpPr").and_then(|p| self.fill_in(s, s.colors, p, s.group_fill));
+                let group = Scope { map: &placement.children, group_fill: fill.as_ref().unwrap_or(s.group_fill), ..*s };
+                ElementKind::Group(self.tree(&group, node)?)
             }
-            "pic" => ElementKind::Picture(self.picture(s, node, &sources, &raw)),
-            "graphicFrame" => match self.graphic_frame(s, node, map, &raw, &name)? {
+            "graphicFrame" => match self.graphic_frame(s, node, &placement, &name)? {
                 Some(kind) => kind,
                 None => return Ok(None),
             },
-            _ => ElementKind::Shape(self.shape(s, node, &sources, placeholder.as_ref(), map, &raw, group_fill)),
+            _ => self.shape(s, node, sources, placeholder.as_ref(), placement.extent),
         };
         Ok(Some(Element {
-            id: c_nv.and_then(|c| c.int("id")).unwrap_or(0).max(0) as u32,
+            id: c_nv.and_then(|c| c.uint("id")).unwrap_or(0),
             name,
             origin: s.origin,
             hidden: c_nv.and_then(|c| c.flag("hidden")).unwrap_or(false),
-            xfrm: map.xfrm(&raw),
+            xfrm: placement.xfrm,
             placeholder,
             link: c_nv.and_then(|c| c.child("hlinkClick")).and_then(|h| self.link(s, h)),
             kind,
         }))
     }
 
-    #[expect(clippy::too_many_arguments)]
-    fn shape(
-        &self,
-        s: &Scope<'_>,
-        node: &Node,
-        sources: &[&Node],
-        placeholder: Option<&Placeholder>,
-        map: &Map,
-        raw: &RawXfrm,
-        group_fill: &Fill,
-    ) -> ShapeElement {
-        let sp_pr = node.child("spPr");
-        let props: Vec<&Node> = sources.iter().filter_map(|n| n.child("spPr")).chain(sp_pr).collect();
+    fn shape(&mut self, s: &Scope<'_>, node: &Node, sources: [Option<&Node>; 2], placeholder: Option<&Placeholder>, extent: (f64, f64)) -> ElementKind {
+        let props = [sources[0], sources[1], Some(node)].map(|n| n?.child("spPr"));
         let style = node.child("style");
-        let geometry = props.iter().rev().find_map(|p| geometry(p, raw)).unwrap_or_else(rect_geometry);
-        let fill = props
-            .iter()
-            .rev()
-            .find_map(|p| self.fill_in(s, s.colors, p, group_fill))
-            .or_else(|| self.style_fill(s, style))
+        let appearance = |loader: &mut Self| {
+            let geometry = props.iter().rev().flatten().find_map(|p| geometry(p, extent)).unwrap_or_else(rect_geometry);
+            let line = loader.line(s, style, props.iter().flatten().filter_map(|p| p.child("ln")));
+            (geometry, line, loader.shadow(s, style, &props))
+        };
+        if node.name == "pic" {
+            let fill = node.child("blipFill").map_or(
+                ImageFill { image: None, svg: None, crop: (0.0, 0.0, 0.0, 0.0), alpha: 1.0, tile: false },
+                |b| self.image_fill(s, b),
+            );
+            let media = non_visual(node).and_then(|n| n.child("nvPr")).and_then(|pr| {
+                [("videoFile", MediaKind::Video), ("quickTimeFile", MediaKind::Video), ("audioFile", MediaKind::Audio), ("wavAudioFile", MediaKind::Audio)]
+                    .into_iter()
+                    .find_map(|(name, kind)| pr.child(name).map(|_| kind))
+            });
+            let (geometry, line, shadow) = appearance(self);
+            return ElementKind::Picture(Picture { fill, geometry, line, shadow, media });
+        }
+        let fill = props.iter().rev().flatten()
+            .find_map(|p| self.fill_in(s, s.colors, p, s.group_fill))
+            .or_else(|| self.fill_ref(s, style?.child("fillRef")?))
             .unwrap_or_default();
-        let line = self.line(s, style, &props);
-        let shadow = self.shadow(s, style, &props);
+        let (geometry, line, shadow) = appearance(self);
         let text = node.child("txBody").map(|tx| {
-            let mut layers = Vec::new();
-            let mut bodies: Vec<&Node> = Vec::new();
-            match placeholder {
-                Some(ph) => {
-                    layers.extend(s.master.text_style(&ph.kind).map(TextLayer::List));
-                    for src in sources {
-                        layers.extend(src.path(&["txBody", "lstStyle"]).map(TextLayer::List));
-                        bodies.extend(src.path(&["txBody", "bodyPr"]));
-                    }
-                }
-                None => layers.extend(self.default_text.as_ref().map(TextLayer::List)),
-            }
-            layers.extend(self.font_ref(s, style));
-            let mut body = self.text_body(s, tx, &bodies, layers);
-            if let Some(t) = node.child("txXfrm") {
-                body.rect = Some(map.xfrm(&raw_xfrm(t)));
-            }
+            let list = match placeholder {
+                Some(ph) => s.layout.master.text_style(&ph.kind),
+                None => self.default_text,
+            };
+            let font = style.and_then(|st| st.child("fontRef"));
+            let mut body = self.text_body(s, tx, TextDefaults {
+                list,
+                parents: sources.map(|n| n?.child("txBody")),
+                font: font.and_then(|r| s.colors.theme.font_ref(r)),
+                color: font.and_then(|r| s.colors.color_in(r)),
+                ..Default::default()
+            });
+            body.rect = node.child("txXfrm").map(|t| s.map.place(Some(t), false).xfrm);
             body
         });
-        ShapeElement { geometry, fill, line, shadow, text, connector: node.name == "cxnSp" }
+        ElementKind::Shape(ShapeElement { geometry, fill, line, shadow, text })
     }
 
-    pub fn font_ref<'n>(&self, s: &Scope<'_>, style: Option<&'n Node>) -> Option<TextLayer<'n>> {
-        let r = style?.child("fontRef")?;
-        let font = match r.attr("idx") {
-            Some("major") => Some(s.theme().major.clone()),
-            Some("minor") => Some(s.theme().minor.clone()),
-            _ => None,
-        };
-        Some(TextLayer::Font { font, color: s.colors.color_in(r), bold: None, italic: None })
-    }
-
-    fn style_fill(&self, s: &Scope<'_>, style: Option<&Node>) -> Option<Fill> {
-        let r = style?.child("fillRef")?;
-        let idx = r.int("idx")?;
-        let entry = match idx {
-            1001.. => s.theme().bg_fills.get((idx - 1001) as usize),
-            1..=999 => s.theme().fills.get((idx - 1) as usize),
-            _ => return Some(Fill::None),
-        }?;
-        self.fill_node(s, s.colors.with_placeholder(s.colors.color_in(r)), entry, &Fill::None)
-    }
-
-    pub fn line(&self, s: &Scope<'_>, style: Option<&Node>, props: &[&Node]) -> Option<Line> {
-        let mut line = Line {
-            width: 0.75,
-            fill: Fill::None,
-            dash: Dash::Solid,
-            cap: LineCap::Flat,
-            join: LineJoin::Round,
-            head: None,
-            tail: None,
-            compound: "sng".into(),
-        };
-        let mut any = false;
-        if let Some(r) = style.and_then(|st| st.child("lnRef"))
-            && let Some(idx) = r.int("idx").filter(|i| *i > 0)
-            && let Some(entry) = s.theme().lines.get((idx - 1) as usize)
-        {
-            self.apply_line(s, s.colors.with_placeholder(s.colors.color_in(r)), &mut line, entry);
-            any = true;
+    pub fn line<'n>(&mut self, s: &Scope<'_>, style: Option<&Node>, lines: impl IntoIterator<Item = &'n Node>) -> Option<Line> {
+        let mut line = Line::new(0.75, Fill::None);
+        if let Some((colors, entry)) = style.and_then(|st| s.colors.reference(st.child("lnRef")?, &s.colors.theme.lines)) {
+            self.apply_line(s, colors, &mut line, entry);
         }
-        for ln in props.iter().filter_map(|p| p.child("ln")) {
+        for ln in lines {
             self.apply_line(s, s.colors, &mut line, ln);
-            any = true;
         }
-        (any && line.fill != Fill::None).then_some(line)
+        (line.fill != Fill::None).then_some(line)
     }
 
-    pub fn apply_line(&self, s: &Scope<'_>, colors: Colors<'_>, line: &mut Line, ln: &Node) {
-        if let Some(w) = emu_attr(ln, "w") {
-            line.width = w;
-        }
+    pub fn apply_line(&mut self, s: &Scope<'_>, colors: Colors<'_>, line: &mut Line, ln: &Node) {
+        line.width = emu_attr(ln, "w").unwrap_or(line.width);
         match ln.attr("cap") {
             Some("rnd") => line.cap = LineCap::Round,
             Some("sq") => line.cap = LineCap::Square,
             Some("flat") => line.cap = LineCap::Flat,
             _ => {}
-        }
-        if let Some(c) = ln.attr("cmpd") {
-            line.compound = c.to_owned();
         }
         for c in &ln.children {
             match c.name.as_str() {
@@ -639,12 +528,11 @@ impl<'b> Loader<'b> {
                     }
                 }
                 "custDash" => {
-                    let pct = |n: &Node, a| n.num(a).unwrap_or(0.0) as f32 / 100_000.0;
-                    line.dash = Dash::Custom(c.all("ds").map(|d| (pct(d, "d"), pct(d, "sp"))).collect());
+                    line.dash = Dash::Custom(c.all("ds").map(|d| (d.percent("d", 0.0), d.percent("sp", 0.0))).collect());
                 }
                 "round" => line.join = LineJoin::Round,
                 "bevel" => line.join = LineJoin::Bevel,
-                "miter" => line.join = LineJoin::Miter(c.num("lim").map_or(8.0, |l| l as f32 / 100_000.0)),
+                "miter" => line.join = LineJoin::Miter(c.percent("lim", 8.0)),
                 "headEnd" | "tailEnd" => {
                     let end = c.attr("type").filter(|t| *t != "none").map(|kind| LineEnd {
                         kind: kind.to_owned(),
@@ -662,46 +550,38 @@ impl<'b> Loader<'b> {
         }
     }
 
-    pub fn shadow(&self, s: &Scope<'_>, style: Option<&Node>, props: &[&Node]) -> Option<Shadow> {
-        if let Some(effects) = props.iter().rev().find_map(|p| p.child("effectLst")) {
+    fn shadow(&self, s: &Scope<'_>, style: Option<&Node>, props: &[Option<&Node>]) -> Option<Shadow> {
+        if let Some(effects) = props.iter().rev().flatten().find_map(|p| p.child("effectLst")) {
             return effects.child("outerShdw").map(|o| outer_shadow(s.colors, o));
         }
-        let r = style?.child("effectRef")?;
-        let entry = s.theme().effects.get((r.int("idx")? - 1).max(0) as usize).filter(|_| r.int("idx") > Some(0))?;
-        let o = entry.path(&["effectLst", "outerShdw"])?;
-        Some(outer_shadow(s.colors.with_placeholder(s.colors.color_in(r)), o))
+        let (colors, entry) = s.colors.reference(style?.child("effectRef")?, &s.colors.theme.effects)?;
+        Some(outer_shadow(colors, entry.path(&["effectLst", "outerShdw"])?))
     }
 
-    pub fn fill_in(&self, s: &Scope<'_>, colors: Colors<'_>, parent: &Node, group_fill: &Fill) -> Option<Fill> {
+    pub fn fill_in(&mut self, s: &Scope<'_>, colors: Colors<'_>, parent: &Node, group_fill: &Fill) -> Option<Fill> {
         parent.children.iter().find_map(|c| self.fill_node(s, colors, c, group_fill))
     }
 
-    pub fn fill_node(&self, s: &Scope<'_>, colors: Colors<'_>, node: &Node, group_fill: &Fill) -> Option<Fill> {
+    pub fn fill_node(&mut self, s: &Scope<'_>, colors: Colors<'_>, node: &Node, group_fill: &Fill) -> Option<Fill> {
         Some(match node.name.as_str() {
             "noFill" => Fill::None,
             "solidFill" => Fill::Solid(colors.color_in(node).unwrap_or(Color([0, 0, 0, 255]))),
             "gradFill" => {
                 let mut stops: Vec<(f32, Color)> = node
-                    .child("gsLst")
-                    .into_iter()
-                    .flat_map(|l| l.all("gs"))
-                    .filter_map(|g| Some((g.num("pos").unwrap_or(0.0) as f32 / 100_000.0, colors.color_in(g)?)))
+                    .items("gsLst", "gs")
+                    .filter_map(|g| Some((g.percent("pos", 0.0), colors.color_in(g)?)))
                     .collect();
                 stops.sort_by(|a, b| a.0.total_cmp(&b.0));
-                let kind = match node.child("path") {
-                    Some(p) => {
-                        let r = p.child("fillToRect");
-                        let f = |a| r.and_then(|r| r.num(a)).unwrap_or(0.0) as f32 / 100_000.0;
-                        GradientKind::Path { shape: p.attr("path").unwrap_or("circle").to_owned(), focus: (f("l"), f("t"), f("r"), f("b")) }
+                let kind = node.child("path").map_or_else(|| {
+                    let lin = node.child("lin");
+                    GradientKind::Linear {
+                        angle: lin.and_then(|l| l.num("ang")).unwrap_or(0.0) as f32 / 60_000.0,
+                        scaled: lin.and_then(|l| l.flag("scaled")).unwrap_or(false),
                     }
-                    None => {
-                        let lin = node.child("lin");
-                        GradientKind::Linear {
-                            angle: lin.and_then(|l| l.num("ang")).unwrap_or(0.0) as f32 / 60_000.0,
-                            scaled: lin.and_then(|l| l.flag("scaled")).unwrap_or(false),
-                        }
-                    }
-                };
+                }, |path| GradientKind::Path {
+                    shape: path.attr("path").unwrap_or("circle").to_owned(),
+                    focus: rect_percent(path.child("fillToRect")),
+                });
                 Fill::Gradient(Gradient { stops, kind, rotate_with_shape: node.flag("rotWithShape").unwrap_or(true) })
             }
             "pattFill" => {
@@ -718,116 +598,75 @@ impl<'b> Loader<'b> {
         })
     }
 
-    pub fn image_fill(&self, s: &Scope<'_>, blip_fill: &Node) -> ImageFill {
+    pub fn image_fill(&mut self, s: &Scope<'_>, blip_fill: &Node) -> ImageFill {
         let blip = blip_fill.child("blip");
-        let part = |n: Option<&Node>| n.and_then(|b| b.rel_attr("embed")).and_then(|id| s.rels.part(id)).map(str::to_owned);
+        let part = |n: Option<&Node>| n.and_then(|b| b.rel_attr("embed")).and_then(|id| s.rels.part(id));
         let image = part(blip);
-        let svg = part(blip.and_then(|b| b.find("svgBlip"))).and_then(|p| self.want(&p));
-        let lower = image.as_deref().unwrap_or_default().to_ascii_lowercase();
+        let svg = part(blip.and_then(|b| b.find("svgBlip"))).and_then(|p| self.want(p));
+        let lower = image.unwrap_or_default().to_ascii_lowercase();
         if svg.is_none() && [".emf", ".wmf", ".emz", ".wmz"].iter().any(|e| lower.ends_with(e)) {
-            self.notice(format!("{} is an EMF/WMF picture and is not drawn", image.as_deref().unwrap_or_default()));
+            self.notice(format!("{} is an EMF/WMF picture and is not drawn", image.unwrap_or_default()));
         }
         if blip.is_some_and(|b| b.rel_attr("link").is_some() && b.rel_attr("embed").is_none()) {
             self.notice("a linked (external) picture is not drawn".to_owned());
         }
-        let crop = blip_fill.child("srcRect").map_or((0.0, 0.0, 0.0, 0.0), |r| {
-            let f = |a| r.num(a).unwrap_or(0.0) as f32 / 100_000.0;
-            (f("l"), f("t"), f("r"), f("b"))
-        });
         ImageFill {
-            image: image.and_then(|p| self.want(&p)),
+            image: image.and_then(|p| self.want(p)),
             svg,
-            crop,
-            alpha: blip.and_then(|b| b.child("alphaModFix")).map_or(1.0, |a| a.num("amt").unwrap_or(100_000.0) as f32 / 100_000.0),
+            crop: rect_percent(blip_fill.child("srcRect")),
+            alpha: blip.and_then(|b| b.child("alphaModFix")).map_or(1.0, |a| a.percent("amt", 1.0)),
             tile: blip_fill.child("tile").is_some(),
         }
     }
 
-    fn picture(&self, s: &Scope<'_>, node: &Node, sources: &[&Node], raw: &RawXfrm) -> Picture {
-        let props: Vec<&Node> = sources.iter().filter_map(|n| n.child("spPr")).chain(node.child("spPr")).collect();
-        let style = node.child("style");
-        let fill = node.child("blipFill").map_or(
-            ImageFill { image: None, svg: None, crop: (0.0, 0.0, 0.0, 0.0), alpha: 1.0, tile: false },
-            |b| self.image_fill(s, b),
-        );
-        let nv_pr = non_visual(node).and_then(|n| n.child("nvPr"));
-        let media = nv_pr.and_then(|pr| {
-            let (kind, el) = [("videoFile", MediaKind::Video), ("quickTimeFile", MediaKind::Video), ("audioFile", MediaKind::Audio), ("wavAudioFile", MediaKind::Audio)]
-                .into_iter()
-                .find_map(|(name, kind)| pr.child(name).map(|el| (kind, el)))?;
-            let rid = pr.find("media").and_then(|m| m.rel_attr("embed")).or_else(|| el.rel_attr("link").or_else(|| el.rel_attr("embed")));
-            Some(Media { kind, target: rid.and_then(|id| s.rels.get(id)).map(|r| r.target.clone()) })
-        });
-        Picture {
-            fill,
-            geometry: props.iter().rev().find_map(|p| geometry(p, raw)).unwrap_or_else(rect_geometry),
-            line: self.line(s, style, &props),
-            shadow: self.shadow(s, style, &props),
-            media,
-        }
-    }
-
-    fn graphic_frame(&self, s: &Scope<'_>, node: &Node, map: &Map, raw: &RawXfrm, name: &str) -> Result<Option<ElementKind>> {
+    fn graphic_frame(&mut self, s: &Scope<'_>, node: &Node, placement: &Placement, name: &str) -> Result<Option<ElementKind>> {
         let Some(data) = node.path(&["graphic", "graphicData"]) else { return Ok(None) };
         if let Some(tbl) = data.child("tbl") {
             return Ok(Some(ElementKind::Table(self.table(s, tbl))));
         }
         if let Some(chart) = data.child("chart") {
-            let Some(part) = chart.rel_attr("id").and_then(|id| s.rels.part(id)).map(str::to_owned) else {
-                self.notice(format!("chart {name} has no chart part"));
-                return Ok(None);
+            let Some(part) = chart.rel_attr("id").and_then(|id| s.rels.part(id)) else {
+                return self.skip(format!("chart {name} has no chart part"));
             };
-            return match self.xml(&part)? {
+            return match self.xml(part)? {
                 Some(root) => Ok(Some(ElementKind::Chart(super::chart::parse_chart(&root, s.colors)))),
-                None => {
-                    self.notice(format!("chart part {part} is missing"));
-                    Ok(None)
-                }
+                None => self.skip(format!("chart part {part} is missing")),
             };
         }
         if let Some(ids) = data.child("relIds") {
-            return self.smart_art(s, ids, map, raw, name);
+            return self.smart_art(s, ids, &placement.children, name);
         }
         if let Some(ole) = data.find("oleObj") {
             let prog = ole.attr("progId").unwrap_or("object");
             let Some(pic) = ole.find("pic") else {
-                self.notice(format!("OLE object {name} ({prog}) has no preview picture and is not drawn"));
-                return Ok(None);
+                return self.skip(format!("OLE object {name} ({prog}) has no preview picture and is not drawn"));
             };
             self.notice(format!("OLE object {name} ({prog}) is shown as its preview picture"));
-            return Ok(Some(ElementKind::Picture(self.picture(s, pic, &[], raw))));
+            return Ok(Some(self.shape(s, pic, [None; 2], None, placement.extent)));
         }
         let uri = data.attr("uri").unwrap_or("unknown");
-        self.notice(format!("{name}: graphic {uri} is not drawn"));
-        Ok(None)
+        self.skip(format!("{name}: graphic {uri} is not drawn"))
     }
 
-    fn smart_art(&self, s: &Scope<'_>, ids: &Node, map: &Map, raw: &RawXfrm, name: &str) -> Result<Option<ElementKind>> {
-        let mut drawing = None;
-        if let Some(data_part) = ids.rel_attr("dm").and_then(|id| s.rels.part(id))
-            && let Some(data) = self.xml(data_part)?
-        {
-            drawing = data.find("dataModelExt").and_then(|e| e.attr("relId")).and_then(|id| s.rels.part(id)).map(str::to_owned);
-        }
+    fn smart_art(&mut self, s: &Scope<'_>, ids: &Node, map: &Map, name: &str) -> Result<Option<ElementKind>> {
+        let data = ids.rel_attr("dm").and_then(|id| s.rels.part(id)).map(|part| self.xml(part)).transpose()?.flatten();
+        let drawing = data.and_then(|d| s.rels.part(d.find("dataModelExt")?.attr("relId")?));
         let drawing = drawing.or_else(|| {
-            let mut all = s.rels.0.iter().filter(|r| r.kind.ends_with("/diagramDrawing"));
-            match (all.next(), all.next()) {
-                (Some(only), None) => Some(only.target.clone()),
-                _ => None,
-            }
+            let mut all = s.rels.entries.iter().filter(|r| r.kind.ends_with("/diagramDrawing"));
+            let only = all.next()?;
+            all.next().is_none().then_some(only.target.as_str())
         });
         let Some(part) = drawing else {
-            self.notice(format!("SmartArt {name} has no drawing part and is not drawn"));
-            return Ok(None);
+            return self.skip(format!("SmartArt {name} has no drawing part and is not drawn"));
         };
-        let Some(root) = self.xml(&part)? else {
-            self.notice(format!("SmartArt drawing {part} is missing"));
-            return Ok(None);
+        let Some(root) = self.xml(part)? else {
+            return self.skip(format!("SmartArt drawing {part} is missing"));
         };
-        let rels = self.rels(&part)?;
-        let inner = s.with_rels(&rels);
-        let tree = root.find("spTree").cloned().unwrap_or_default();
-        Ok(Some(ElementKind::Group(self.tree(&inner, &tree, &map.offset(raw), &Fill::None)?)))
+        let rels = read_rels(&mut self.pkg, part)?;
+        let inner = Scope { rels: &rels, map, group_fill: &Fill::None, ..*s };
+        let empty = Node::default();
+        let tree = root.find("spTree").unwrap_or(&empty);
+        Ok(Some(ElementKind::Group(self.tree(&inner, tree)?)))
     }
 
     pub fn link(&self, s: &Scope<'_>, h: &Node) -> Option<LinkTarget> {
@@ -844,7 +683,7 @@ impl<'b> Loader<'b> {
         }
         let rel = s.rels.get(h.rel_attr("id")?)?;
         if action.starts_with("ppaction://hlinksldjump") || (!rel.external && rel.kind.ends_with("/slide")) {
-            return self.slide_parts.iter().position(|p| p.as_deref() == Some(rel.target.as_str())).map(LinkTarget::Page);
+            return self.slide_parts.iter().position(|&(_, p)| p == Some(rel.target.as_str())).map(LinkTarget::Page);
         }
         if action.starts_with("ppaction://") {
             return None;
@@ -865,53 +704,49 @@ fn unsupported_message(requires: &str) -> String {
     format!("{what} requiring \"{requires}\" is shown as its fallback")
 }
 
+fn rect_percent(node: Option<&Node>) -> (f32, f32, f32, f32) {
+    let Some(rect) = node else { return Default::default() };
+    ["l", "t", "r", "b"].map(|key| rect.percent(key, 0.0)).into()
+}
+
 fn outer_shadow(colors: Colors<'_>, o: &Node) -> Shadow {
-    let pct = |a| o.num(a).unwrap_or(100_000.0) as f32 / 100_000.0;
     Shadow {
         blur: emu_attr(o, "blurRad").unwrap_or(0.0),
         distance: emu_attr(o, "dist").unwrap_or(0.0),
         direction: o.num("dir").unwrap_or(0.0) as f32 / 60_000.0,
         color: colors.color_in(o).unwrap_or(Color([0, 0, 0, 255])),
-        scale: (pct("sx"), pct("sy")),
+        scale: (o.percent("sx", 1.0), o.percent("sy", 1.0)),
         rotate_with_shape: o.flag("rotWithShape").unwrap_or(true),
     }
 }
 
 fn notes_text(root: &Node) -> Option<String> {
     let tree = root.path(&["cSld", "spTree"])?;
-    let mut lines = Vec::new();
-    for sp in &tree.children {
-        if placeholder_of(sp).is_none_or(|p| p.kind != "body") {
-            continue;
-        }
-        for p in sp.child("txBody").into_iter().flat_map(|t| t.all("p")) {
-            let text: String = p
-                .children
-                .iter()
-                .map(|r| match r.name.as_str() {
-                    "r" | "fld" => r.child("t").map_or("", |t| t.text.as_str()),
-                    "br" => "\n",
-                    _ => "",
-                })
-                .collect();
-            if !text.trim().is_empty() {
-                lines.push(text);
+    let bodies = tree.children.iter().filter(|sp| matches!(placeholder_of(sp), Some(("body", _))));
+    let mut notes = String::new();
+    for p in bodies.flat_map(|sp| sp.items("txBody", "p")) {
+        let start = notes.len();
+        if start > 0 { notes.push('\n'); }
+        for run in &p.children {
+            match run.name.as_str() {
+                "r" | "fld" => notes.push_str(run.child("t").map_or("", |t| &t.text)),
+                "br" => notes.push('\n'),
+                _ => {}
             }
         }
+        if notes[start..].trim().is_empty() { notes.truncate(start); }
     }
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    (!notes.is_empty()).then_some(notes)
 }
 
 fn rect_geometry() -> Geometry {
     Geometry::Preset { name: "rect".into(), adjust: Vec::new() }
 }
 
-fn geometry(sp_pr: &Node, raw: &RawXfrm) -> Option<Geometry> {
+fn geometry(sp_pr: &Node, (w, h): (f64, f64)) -> Option<Geometry> {
     if let Some(p) = sp_pr.child("prstGeom") {
         let adjust = p
-            .child("avLst")
-            .into_iter()
-            .flat_map(|l| l.all("gd"))
+            .items("avLst", "gd")
             .filter_map(|g| {
                 let v = g.attr("fmla")?.strip_prefix("val ")?.trim().parse().ok()?;
                 Some((g.attr("name")?.to_owned(), v))
@@ -920,10 +755,9 @@ fn geometry(sp_pr: &Node, raw: &RawXfrm) -> Option<Geometry> {
         return Some(Geometry::Preset { name: p.attr("prst").unwrap_or("rect").to_owned(), adjust });
     }
     let c = sp_pr.child("custGeom")?;
-    let (w, h) = (raw.cx, raw.cy);
     let mut guides = builtin_guides(w, h);
     for list in ["avLst", "gdLst"] {
-        for g in c.child(list).into_iter().flat_map(|l| l.all("gd")) {
+        for g in c.items(list, "gd") {
             if let (Some(name), Some(fmla)) = (g.attr("name"), g.attr("fmla")) {
                 let v = eval_guide(fmla, &guides);
                 guides.insert(name.to_owned(), v);
@@ -931,28 +765,24 @@ fn geometry(sp_pr: &Node, raw: &RawXfrm) -> Option<Geometry> {
         }
     }
     let val = |s: Option<&str>| s.map_or(0.0, |s| s.trim().parse().unwrap_or_else(|_| guides.get(s).copied().unwrap_or(0.0)));
-    let point = |n: &Node| n.child("pt").map_or((0.0, 0.0), |p| (val(p.attr("x")), val(p.attr("y"))));
     let paths = c
-        .child("pathLst")
-        .into_iter()
-        .flat_map(|l| l.all("path"))
+        .items("pathLst", "path")
         .map(|p| {
             let commands = p
                 .children
                 .iter()
                 .filter_map(|cmd| {
-                    let pts: Vec<(f64, f64)> = cmd.all("pt").map(|q| (val(q.attr("x")), val(q.attr("y")))).collect();
+                    let mut points = cmd.all("pt").map(|q| (val(q.attr("x")), val(q.attr("y"))));
                     Some(match cmd.name.as_str() {
-                        "moveTo" => {
-                            let (x, y) = point(cmd);
-                            PathCommand::MoveTo(x, y)
+                        "moveTo" | "lnTo" => {
+                            let (x, y) = points.next().unwrap_or_default();
+                            if cmd.name == "moveTo" { PathCommand::MoveTo(x, y) } else { PathCommand::LineTo(x, y) }
                         }
-                        "lnTo" => {
-                            let (x, y) = point(cmd);
-                            PathCommand::LineTo(x, y)
+                        "cubicBezTo" | "quadBezTo" => {
+                            let (a, b) = (points.next()?, points.next()?);
+                            let curve = if cmd.name == "cubicBezTo" { PathCommand::CubicTo(a, b, points.next()?) } else { PathCommand::QuadTo(a, b) };
+                            return points.next().is_none().then_some(curve);
                         }
-                        "cubicBezTo" if pts.len() == 3 => PathCommand::CubicTo(pts[0], pts[1], pts[2]),
-                        "quadBezTo" if pts.len() == 2 => PathCommand::QuadTo(pts[0], pts[1]),
                         "arcTo" => PathCommand::ArcTo {
                             wr: val(cmd.attr("wR")),
                             hr: val(cmd.attr("hR")),
@@ -998,26 +828,26 @@ fn builtin_guides(w: f64, h: f64) -> HashMap<String, f64> {
 pub(crate) fn eval_guide(fmla: &str, guides: &HashMap<String, f64>) -> f64 {
     let mut parts = fmla.split_whitespace();
     let op = parts.next().unwrap_or("val");
-    let args: Vec<f64> = parts.map(|t| t.parse().unwrap_or_else(|_| guides.get(t).copied().unwrap_or(0.0))).collect();
-    let a = |i: usize| args.get(i).copied().unwrap_or(0.0);
+    let mut args = parts.map(|t| t.parse().unwrap_or_else(|_| guides.get(t).copied().unwrap_or(0.0)));
+    let [a, b, c] = std::array::from_fn(|_| args.next().unwrap_or_default());
     let rad = |v: f64| (v / 60_000.0).to_radians();
     match op {
-        "*/" => if a(2) == 0.0 { 0.0 } else { a(0) * a(1) / a(2) },
-        "+-" => a(0) + a(1) - a(2),
-        "+/" => if a(2) == 0.0 { 0.0 } else { (a(0) + a(1)) / a(2) },
-        "?:" => if a(0) > 0.0 { a(1) } else { a(2) },
-        "abs" => a(0).abs(),
-        "at2" => a(1).atan2(a(0)).to_degrees() * 60_000.0,
-        "cat2" => a(0) * a(2).atan2(a(1)).cos(),
-        "sat2" => a(0) * a(2).atan2(a(1)).sin(),
-        "cos" => a(0) * rad(a(1)).cos(),
-        "sin" => a(0) * rad(a(1)).sin(),
-        "tan" => a(0) * rad(a(1)).tan(),
-        "max" => a(0).max(a(1)),
-        "min" => a(0).min(a(1)),
-        "mod" => (a(0) * a(0) + a(1) * a(1) + a(2) * a(2)).sqrt(),
-        "pin" => a(1).clamp(a(0).min(a(2)), a(2).max(a(0))),
-        "sqrt" => a(0).max(0.0).sqrt(),
-        _ => a(0),
+        "*/" => if c == 0.0 { 0.0 } else { a * b / c },
+        "+-" => a + b - c,
+        "+/" => if c == 0.0 { 0.0 } else { (a + b) / c },
+        "?:" => if a > 0.0 { b } else { c },
+        "abs" => a.abs(),
+        "at2" => b.atan2(a).to_degrees() * 60_000.0,
+        "cat2" => a * c.atan2(b).cos(),
+        "sat2" => a * c.atan2(b).sin(),
+        "cos" => a * rad(b).cos(),
+        "sin" => a * rad(b).sin(),
+        "tan" => a * rad(b).tan(),
+        "max" => a.max(b),
+        "min" => a.min(b),
+        "mod" => (a * a + b * b + c * c).sqrt(),
+        "pin" => b.clamp(a.min(c), c.max(a)),
+        "sqrt" => a.max(0.0).sqrt(),
+        _ => a,
     }
 }

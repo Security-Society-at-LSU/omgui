@@ -1,0 +1,209 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::runtime::AppHandle;
+use omgui_tools_api::{CallCtx, ToolSpec};
+use omgui_harness_runtime::SessionConfig;
+use omgui_harness_api::SessionState;
+use omgui_core_api::attr;
+use omgui_settings::app::ConfigStore;
+use omgui_settings_api::ProjectTools;
+use omgui_util_api::error::{Errc, Result};
+
+use crate::runtime::Lease;
+use omgui_napi::{Operation, blocking};
+use crate::tool_actions::tools::SessionToolsLaunch;
+
+async fn await_ready(manager: &omgui_mcp::Manager) {
+    let waits = manager.specs().into_iter().filter(|spec| spec.enabled).filter_map(|spec| manager.watch(&spec.name))
+        .map(|mut status| async move {
+            let _ = tokio::time::timeout(Duration::from_secs(3), status.wait_for(|status| {
+                !matches!(status, omgui_mcp::Status::Starting | omgui_mcp::Status::Stopped)
+            })).await;
+        });
+    futures::future::join_all(waits).await;
+}
+
+fn retain_allowed(tools: &mut Vec<ToolSpec>, disabled: &[String]) {
+    tools.retain(|tool| !disabled.contains(&tool.name));
+}
+
+struct ToolScope {
+    app: AppHandle,
+    session: String,
+    harness: String,
+    project: Option<String>,
+    policy: ProjectTools,
+}
+
+impl ToolScope {
+    async fn check(self: Arc<Self>, ctx: &CallCtx) -> Result<()> {
+        Errc::PermissionDenied.reject_if(ctx.session_id != self.session,
+            "These tools belong to a different session.")?;
+        tokio::task::spawn_blocking(move || {
+            let config = self.app.config().load_shared()?;
+            let current = config.projects.get(self.project.as_deref().unwrap_or_default());
+            let binding = self.app.binding(&self.session);
+            let session_matches = self.app.library().live(&self.session).is_some_and(|live| live.writer.with_dom(|dom| {
+                dom.root().is_some_and(|root| {
+                    root.str_attr(attr::PROJECT) == self.project.as_deref()
+                        && root.str_attr(attr::NODE) == Some(self.app.node())
+                        && root.attr(attr::DELEGATED_ACCESS).is_none()
+                })
+            }));
+            let stale = !session_matches || current.unwrap_or(&ProjectTools::default()) != &self.policy || binding.is_none_or(|binding| {
+                binding.harness() != self.harness || binding.state() == SessionState::Closed
+            });
+            Errc::PermissionDenied.reject_if(stale,
+                "Workspace tools no longer match the session or project settings. Reconnect this session to refresh them.")
+        }).await.map_err(omgui_task::join_error)?
+    }
+}
+
+fn scope_tools(tools: &mut [ToolSpec], scope: Arc<ToolScope>) {
+    for tool in tools {
+        let run = Arc::clone(&tool.run);
+        let scope = Arc::clone(&scope);
+        tool.run = Arc::new(move |ctx, args| {
+            let scope = Arc::clone(&scope);
+            let run = Arc::clone(&run);
+            Box::pin(async move {
+                scope.check(&ctx).await?;
+                run(ctx, args).await
+            })
+        });
+    }
+}
+
+pub async fn contribute(lease: &Lease, app: &AppHandle, harness: &str, capabilities: &omgui_harness_api::Capabilities, config: &mut SessionConfig) -> Option<SessionToolsLaunch> {
+    if config.delegated_access.is_some() || harness == "opencode" || app.binding(&config.session_id).is_some() { return None; }
+    if !capabilities.mcp_servers && !capabilities.host_tools { return None; }
+
+    let runtime = lease.tools();
+    let store = ConfigStore::in_dir(lease.data_dir());
+    let mut saved = match blocking(move || store.into_config().operation("Read project tool settings")).await {
+        Ok(saved) => saved,
+        Err(error) => {
+            runtime.clear_hosts();
+            eprintln!("Not contributing tools: the project tool settings could not be read ({})", error.reason);
+            return None;
+        }
+    };
+
+    let settings = saved.projects.remove(config.project.as_deref().unwrap_or_default()).unwrap_or_default();
+    let service = runtime.remote_service(lease, lease.application()?).await
+        .inspect_err(|error| eprintln!("Remote tools are unavailable: {}", error.reason)).ok();
+    if service.is_some() {
+        let runtime = runtime.clone();
+        let data_dir = lease.data_dir().to_owned();
+        match blocking(move || Ok(runtime.refresh_hosts(&data_dir, &saved.remote_hosts, false))).await {
+            Ok(warnings) => for warning in warnings { eprintln!("A Remote host is unavailable: {warning}") },
+            Err(error) => eprintln!("Could not refresh Remote hosts: {}", error.reason),
+        }
+    }
+
+    if capabilities.host_tools {
+        for name in omgui_mcp::session_disabled_tools(&settings) {
+            if !config.disabled_tools.contains(&name) {
+                config.disabled_tools.push(name);
+            }
+        }
+    }
+
+    let scope = Arc::new(ToolScope {
+        app: app.clone(), session: config.session_id.clone(), harness: harness.to_owned(), project: config.project.clone(), policy: settings,
+    });
+    let mut tools = match runtime.mcp_manager(lease.data_dir()).await {
+        Ok(manager) => {
+            await_ready(&manager).await;
+            let scope = scope.clone();
+            omgui_mcp::host_tools(&manager, Arc::new(move |server, tool| scope.policy.mcp_tool_enabled(server, tool)))
+        }
+        Err(error) => {
+            eprintln!("MCP tools are unavailable: {error}");
+            Vec::new()
+        }
+    };
+    if let Some(service) = service {
+        tools.extend(omgui_remote::tools(service).into_iter()
+            .filter(|spec| scope.policy.mcp_tool_enabled(omgui_remote::SERVER_NAME, &spec.name)));
+    }
+    tools.retain(|spec| !scope.policy.disabled_tools.contains(&spec.name) && !config.disabled_tools.contains(&spec.name));
+    scope_tools(&mut tools, scope);
+    if capabilities.host_tools {
+        retain_allowed(&mut config.host_tools, &config.disabled_tools);
+        config.host_tools.extend(tools);
+        return None;
+    }
+
+    if tools.is_empty() { return None; }
+    let (spec, pending) = runtime.session_tools_spec(app.subscribe(), &config.session_id, tools).await
+        .inspect_err(|error| eprintln!("Session MCP tools are unavailable: {error}")).ok()?;
+    config.mcp_servers.push(spec);
+    Some(pending)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use omgui_tools_api::ToolOutput;
+
+    fn spec(name: &str) -> omgui_tools_api::ToolSpec {
+        omgui_tools_api::ToolSpec {
+            name: name.to_owned(),
+            description: String::new(),
+            input_schema: serde_json::json!({}),
+            read_only: false,
+            destructive: false,
+            run: Arc::new(|_, _| Box::pin(std::future::ready(omgui_util_api::error::fail(Errc::Unsupported, "test tool")))),
+        }
+    }
+
+    #[test]
+    fn project_disables_cover_builtin_and_mcp_names() {
+        let settings = ProjectTools {
+            disabled_tools: BTreeSet::from(["remote_bash".to_owned()]),
+            disabled_mcp_tools: BTreeMap::from([("git".to_owned(), BTreeSet::from(["push".to_owned()]))]),
+        };
+        let names = omgui_mcp::session_disabled_tools(&settings);
+        assert!(names.contains(&"remote_bash".to_owned()));
+        assert!(names.contains(&"mcp__git__push".to_owned()));
+        assert!(settings.mcp_tool_enabled("git", "pull"));
+        assert!(!settings.mcp_tool_enabled("git", "push"));
+    }
+
+    #[tokio::test]
+    async fn contributed_tools_cannot_run_until_the_session_is_bound() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use omgui_bus_api::NodeKey;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(omgui_app::Application::open_local(dir.path().into(), NodeKey([4; 32]), "node".into()).unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut tool = spec("workspace_tool");
+        let count = Arc::clone(&calls);
+        tool.run = Arc::new(move |_, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(ToolOutput { blocks: Vec::new(), is_error: false }) })
+        });
+        scope_tools(std::slice::from_mut(&mut tool), Arc::new(ToolScope {
+            app, session: "one".into(), harness: "omp".into(), project: None, policy: ProjectTools::default(),
+        }));
+        for session in ["one", "other"] {
+            let error = (tool.run)(CallCtx { session_id: session.into(), ..CallCtx::default() }, serde_json::json!({})).await.unwrap_err();
+            assert_eq!(error.code, Errc::PermissionDenied);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn disabled_names_remove_host_tools_by_their_harness_name() {
+        let mut tools = vec![spec("remote_bash"), spec("remote_file"), spec("git__push")];
+        retain_allowed(&mut tools, &["remote_bash".to_owned()]);
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(names, ["remote_file", "git__push"]);
+    }
+}

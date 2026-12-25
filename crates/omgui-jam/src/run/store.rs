@@ -1,11 +1,11 @@
 use super::{Run, RunStatus};
-use omgui_util::LockExt;
-use omgui_util::error::{Context, Errc, Error, Result, fail};
-use omgui_util::fs::write_atomic;
+use omgui_util_api::LockExt;
+use omgui_util_api::error::{Context, Errc, Result, fail};
+use omgui_fs::write_atomic;
 use serde::{Deserialize, de::{DeserializeOwned, IgnoredAny}};
 use std::collections::{HashMap, hash_map::DefaultHasher};
 use std::fs;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -38,7 +38,7 @@ impl RootState {
         if let Some(revision) = self.revision { return Ok(revision); }
         let path = &self.revision_path;
         let revision = match optional_text(path)? {
-            Some(text) => text.trim().parse().map_err(|err| Error::new(Errc::Parse, format!("{}: {err}", path.display())))?,
+            Some(text) => text.trim().parse().map_err(|err| omgui_util_api::error::err(Errc::Parse, format!("{}: {err}", path.display())))?,
             None => 0,
         };
         self.revision = Some(revision);
@@ -46,29 +46,21 @@ impl RootState {
     }
 
     fn next_revision(&mut self) -> Result<u64> {
-        self.revision()?.checked_add(1).ok_or_else(|| Error::new(Errc::Internal, "Jam run store revision exhausted."))
+        self.revision()?.checked_add(1).ok_or_else(|| omgui_util_api::error::err(Errc::Internal, "Jam run store revision exhausted."))
     }
 }
 
 impl RunStore {
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
-        let dir = dir.into();
-        fs::create_dir_all(&dir).with_context(|| dir.display())?;
-        let dir = dir.canonicalize().with_context(|| dir.display())?;
-        let mut open = OPEN.locked();
-        if let Some(inner) = open.get(&dir).and_then(Weak::upgrade) { return Ok(Self(inner)); }
-        open.retain(|_, inner| inner.strong_count() != 0);
-        let inner = Arc::new(Inner { dir: dir.clone(), roots: Mutex::default(), changes: watch::channel(0).0 });
-        open.insert(dir, Arc::downgrade(&inner));
-        Ok(Self(inner))
+        crate::open_store(&OPEN, dir.into(), |dir| Inner {
+            dir, roots: Mutex::default(), changes: watch::channel(0).0,
+        }).map(Self)
     }
 
     pub fn save(&self, root: &str, run: &Run) -> Result<bool> {
         let dir = self.run_dir(root, &run.id)?;
         let state = run.to_state();
-        let mut hasher = DefaultHasher::new();
-        state.hash(&mut hasher);
-        let hash = hasher.finish();
+        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(&state);
         let cache = self.root_state(root);
         let mut cache = cache.locked();
         if cache.runs.get(&run.id).and_then(|cached| cached.hash) == Some(hash) { return Ok(false); }
@@ -135,15 +127,6 @@ impl RunStore {
         Ok(Some(summary))
     }
 
-    pub fn read_state(&self, root: &str, run_id: &str) -> Result<Option<String>> {
-        optional_text(&self.run_dir(root, run_id)?.join("state.json"))
-    }
-
-    pub fn read_graph(&self, root: &str, run_id: &str, revision: u32) -> Result<String> {
-        let path = graph_path(&self.run_dir(root, run_id)?, revision);
-        fs::read_to_string(&path).with_context(|| path.display())
-    }
-
     pub fn layout(&self, root: &str, run_id: &str) -> Result<Option<String>> {
         optional_text(&self.run_dir(root, run_id)?.join("layout.json"))
     }
@@ -208,11 +191,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 fn optional_text(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| path.display()),
-    }
+    omgui_fs::optional(fs::read_to_string(path)).with_context(|| path.display())
 }
 
 fn graph_path(dir: &Path, revision: u32) -> PathBuf {

@@ -1,5 +1,5 @@
 use super::*;
-use omgui_util::error::Errc;
+use omgui_util_api::error::Errc;
 use std::sync::{Arc, Barrier};
 use tokio::sync::broadcast::error::TryRecvError;
 
@@ -64,16 +64,13 @@ fn presence_notifies_without_changing_board_revision_and_status_can_be_cleared()
     assert!(!changes.has_changed().unwrap());
     assert!(matches!(boards.snapshot_since(ROOT, Some(revision)).unwrap(), BoardSnapshot::Unchanged));
 
-    boards.status(ROOT, WORKER, "Checking").unwrap();
-    assert_eq!(boards.load(ROOT).unwrap().member(WORKER).unwrap().status.as_deref(), Some("Checking"));
-    changes.borrow_and_update();
-    boards.status(ROOT, WORKER, "Checking").unwrap();
-    assert!(!changes.has_changed().unwrap());
-    boards.status(ROOT, WORKER, "").unwrap();
-    assert!(boards.load(ROOT).unwrap().member(WORKER).unwrap().status.is_none());
-    changes.borrow_and_update();
-    boards.status(ROOT, WORKER, "").unwrap();
-    assert!(!changes.has_changed().unwrap());
+    for (text, expected) in [("Checking", Some("Checking")), ("", None)] {
+        boards.status(ROOT, WORKER, text).unwrap();
+        assert_eq!(boards.load(ROOT).unwrap().member(WORKER).unwrap().status.as_deref(), expected);
+        changes.borrow_and_update();
+        boards.status(ROOT, WORKER, text).unwrap();
+        assert!(!changes.has_changed().unwrap());
+    }
     assert_eq!(boards.presence(ROOT).get(WORKER), Some(&AutoState::Working));
 }
 
@@ -111,7 +108,7 @@ fn session_settings_are_local_persistent_and_clearable() {
     drop(boards);
 
     let boards = Boards::open(dir.path()).unwrap();
-    assert!(boards.load(ROOT).unwrap().settings.is_empty());
+    assert_eq!(boards.load(ROOT).unwrap().settings, JamOverrides::default());
     assert_eq!(boards.load(OTHER).unwrap().settings, other);
     assert_eq!(boards.load(OTHER).unwrap().permissions.as_deref(), Some("full"));
 }
@@ -221,16 +218,15 @@ fn racing_posts_from_two_handles_are_both_kept_and_announced() {
     let other = Boards::open(dir.path()).unwrap();
     let start = Barrier::new(2);
     let mut events = other.subscribe();
-    let (first, second) = std::thread::scope(|scope| {
-        let first = scope.spawn(|| {
-            start.wait();
-            boards.post(ROOT, ROOT, None, "One", "First content").unwrap()
-        });
-        let second = scope.spawn(|| {
-            start.wait();
-            other.post(ROOT, WORKER, None, "Two", "Second content").unwrap()
-        });
-        (first.join().unwrap(), second.join().unwrap())
+    let [first, second] = std::thread::scope(|scope| {
+        [(&boards, ROOT, "One", "First content"), (&other, WORKER, "Two", "Second content")]
+            .map(|(handle, author, title, body)| {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    handle.post(ROOT, author, None, title, body).unwrap()
+                })
+            }).map(|task| task.join().unwrap())
     });
     assert_ne!(first, second);
     let snapshot = other.load(ROOT).unwrap();

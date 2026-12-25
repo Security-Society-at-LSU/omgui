@@ -1,9 +1,9 @@
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
-import {Switch} from '@astryxdesign/core/Switch';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import type {WebState, WebStatus} from '../shared/webAccess';
+import {errorMessage} from '../../../app/shared/errorMessage';
+import {client} from './client';
+import {useFormSubmission, type SaveFeedback} from '../../../ui/useFormAction';
+import {memo, useEffect, useReducer, useRef, useState} from 'react';
+import {Button, HStack, Heading, StackItem, Switch, Text, VStack} from '@astryxdesign/core';
+import type {WebState, WebStatus} from '../shared/api';
 import {qrPath} from './webQr';
 
 const statusText: Partial<Record<WebStatus, string>> = {
@@ -13,68 +13,52 @@ const statusText: Partial<Record<WebStatus, string>> = {
   stopping: 'Turning off the web app…',
 };
 
-function errorMessage(error: unknown): string {
-  const text = error instanceof Error && error.message ? error.message : String(error);
-  return text.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
+function webError(error: unknown) {
+  return errorMessage(error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
 }
 
-function Qr({url}: {url: string}) {
-  const code = useMemo(() => qrPath(url), [url]);
+const Qr = memo(function Qr({url}: {url: string}) {
+  const code = qrPath(url);
   return <svg className="web-app-qr" viewBox={`0 0 ${code.size} ${code.size}`} role="img" aria-label="QR code for the web app address"
     shapeRendering="crispEdges">
     <path d={code.path} fill="currentColor" />
   </svg>;
-}
+});
 
 export function WebAppPanel() {
-  const api = window.omgui.webAccess;
+  const api = client().webAccess;
   const [state, setState] = useState<WebState | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
   const choice = useRef(0);
+  const [{error, notice}, feedback] = useReducer<SaveFeedback, [SaveFeedback]>((current, next) =>
+    next.error === undefined && !next.notice ? {} : {...current, ...next}, {});
+  const {busy, run} = useFormSubmission(feedback, webError);
 
-  const run = useCallback(async (action: () => Promise<WebState | void>) => {
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const next = await action();
-      if (next) setState(next);
-    } catch (failure) {
-      setError(errorMessage(failure));
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-
-  const choose = useCallback(async (value: boolean) => {
+  async function choose(value: boolean) {
     if (!api) return;
     const request = ++choice.current;
-    setError(null);
-    setNotice(null);
+    feedback({});
     setState(current => current && {...current, desired: value});
     try {
       const next = await api.setEnabled(value);
       if (choice.current === request) setState(next);
     } catch (failure) {
       if (choice.current !== request) return;
-      setError(errorMessage(failure));
+      feedback({error: webError(failure)});
       await api.state().then(setState, () => {});
     }
-  }, [api]);
+  }
 
   useEffect(() => {
     if (!api) return;
     let live = true;
-    const load = () => api.state().then(next => { if (live) setState(next); }, failure => { if (live) setError(errorMessage(failure)); });
+    const load = () => api.state().then(next => { if (live) setState(next); }, failure => { if (live) feedback({error: webError(failure)}); });
     void load();
-    const stop = api.subscribe(() => { void load(); });
+    const stop = api.subscribe(load);
     return () => { live = false; stop(); };
   }, [api]);
 
   if (!api) return null;
-  const url = state?.url ?? null;
+  const url = state?.url;
   const status = state && statusText[state.status];
 
   return <VStack as="section" gap={3} className="preferences-group web-app-panel">
@@ -82,11 +66,11 @@ export function WebAppPanel() {
     <Switch label="Serve the app to browsers on my Tailscale network"
       description="Stays on after restarts and updates until you turn it off. Keep this computer awake and Oh My GUI running. Approve each matching code to let that browser control sessions and access project files."
       value={state?.desired ?? false} isDisabled={!state} size="sm" labelPosition="start" labelSpacing="spread" width="100%"
-      onChange={checked => void choose(checked)} />
+      onChange={choose} />
     {status && <Text as="p" role="status" type="supporting">{status}</Text>}
     {state?.error && <p className="preferences-error" role="alert">{state.error}</p>}
     {state?.status === 'waiting' && <HStack gap={2}>
-      <Button size="sm" variant="secondary" label="Try now" onClick={() => void choose(true)} />
+      <Button size="sm" label="Try now" onClick={() => void choose(true)} />
     </HStack>}
     {!url && <VStack gap={1}>
       <Text as="p" type="label">Before you connect</Text>
@@ -101,10 +85,10 @@ export function WebAppPanel() {
         <VStack gap={2} className="web-app-url">
           <Text as="p" className="web-app-url">{url}</Text>
           <HStack gap={2}>
-            <Button size="sm" variant="secondary" label="Copy address" isDisabled={busy}
-              onClick={() => void run(async () => { await api.copy(); setNotice('Address copied.'); })} />
+            <Button size="sm" label="Copy address" isDisabled={busy}
+              onClick={() => void run(() => api.copy().then(() => 'Address copied.'))} />
           </HStack>
-          <Text as="p" type="supporting">Open this address in a browser on a device signed in to your tailnet, or scan the code.</Text>
+          <Text as="p" type="supporting">Connect your phone to the same Tailscale network. Scan the QR code or open the address, tap Request access, then compare the six digits.</Text>
         </VStack>
       </HStack>
     </VStack>}
@@ -119,8 +103,8 @@ export function WebAppPanel() {
               <Text as="p" type="supporting">Last seen {new Date(device.lastSeen).toLocaleString()}</Text>
             </VStack>
           </StackItem>
-          <Button size="sm" variant="secondary" label="Revoke" aria-label={`Revoke ${device.label}`} isDisabled={busy}
-            onClick={() => void run(() => api.revoke(device.id))} />
+          <Button size="sm" label="Revoke" aria-label={`Revoke ${device.label}`} isDisabled={busy}
+            onClick={() => void run(async () => setState(await api.revoke(device.id)))} />
         </HStack>)}
     </VStack>}
     {error && <p className="preferences-error" role="alert">{error}</p>}

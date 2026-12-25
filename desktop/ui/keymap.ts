@@ -1,4 +1,6 @@
-export type KeyModifier = 'primary' | 'ctrl' | 'alt' | 'shift' | 'meta';
+import {usesCommandModifier} from './platform';
+
+type KeyModifier = 'primary' | 'ctrl' | 'alt' | 'shift' | 'meta';
 type ShortcutScope = 'workspace' | 'layout' | 'conversation';
 
 export interface KeyChord {
@@ -7,7 +9,7 @@ export interface KeyChord {
   readonly modifiers: readonly KeyModifier[];
 }
 
-interface KeymapEntry<Id extends string = string, Scope extends ShortcutScope = ShortcutScope> {
+interface KeymapEntry<Id extends string, Scope extends ShortcutScope> {
   readonly id: Id;
   readonly label: string;
   readonly keys: KeyChord;
@@ -21,12 +23,18 @@ function alphanumericCode(key: string): string | undefined {
   return undefined;
 }
 
-function shortcut<Scope extends ShortcutScope, Id extends string>(
-  scope: Scope, id: Id, label: string, key: string, modifiers: readonly KeyModifier[], global = true,
-): KeymapEntry<Id, Scope> {
-  const code = key === '/' ? 'Slash' : alphanumericCode(key) ?? key;
-  return {id, label, keys: {key, code, modifiers}, scope, global};
+function shortcuts<Scope extends ShortcutScope>(scope: Scope) {
+  return function <Id extends string>(
+    id: Id, label: string, key: string, modifiers: readonly KeyModifier[] = ['primary'], global = true,
+  ): KeymapEntry<Id, Scope> {
+    const code = key === '/' ? 'Slash' : alphanumericCode(key) ?? key;
+    return {id, label, keys: {key, code, modifiers}, scope, global};
+  };
 }
+
+const workspace = shortcuts('workspace');
+const layout = shortcuts('layout');
+const conversation = shortcuts('conversation');
 
 const directions = [
   {side: 'left', key: 'ArrowLeft', focus: 'to the left'},
@@ -36,33 +44,42 @@ const directions = [
 ] as const;
 
 const paneShortcuts = [
-  ...directions.map(({side, key}) =>
-    shortcut('layout', `tile.split.${side}` as const, `Split focused pane ${side}`, key, ['primary'], false)),
-  ...directions.map(({side, key, focus}) =>
-    shortcut('layout', `tile.focus.${side}` as const, `Focus pane ${focus}`, key, ['ctrl', 'alt'])),
+  ...directions.map(({side, key}) => ({
+    ...layout(`tile.split.${side}` as const, `Split focused pane ${side}`, key, ['primary'], false),
+    split: side === 'up' ? 'top' as const : side === 'down' ? 'bottom' as const : side,
+  })),
+  ...directions.map(({side, key, focus}) => ({
+    ...layout(`tile.focus.${side}` as const, `Focus pane ${focus}`, key, ['ctrl', 'alt']),
+    focus: side,
+  })),
 ];
 
+export function paneShortcut(id: string) {
+  return paneShortcuts.find(entry => entry.id === id);
+}
+
 export const KEYMAP = [
-  shortcut('workspace', 'session.new', 'New session', 'n', ['primary']),
-  shortcut('workspace', 'session.next', 'Next session', 'Tab', ['ctrl']),
-  shortcut('workspace', 'session.previous', 'Previous session', 'Tab', ['ctrl', 'shift']),
-  shortcut('workspace', 'session.first', 'First visible session', '1', ['primary']),
-  shortcut('workspace', 'project.next', 'First session in next project', 'PageDown', ['primary']),
-  shortcut('workspace', 'project.previous', 'First session in previous project', 'PageUp', ['primary']),
-  shortcut('workspace', 'sidebar.search', 'Search sessions', 'f', ['primary', 'shift']),
-  shortcut('workspace', 'keymap.show', 'Keyboard shortcuts', '/', ['primary']),
-  shortcut('workspace', 'composer.focus', 'Focus the composer', 'l', ['primary']),
-  shortcut('layout', 'palette.toggle', 'Command palette', 'k', ['primary'], false),
-  shortcut('layout', 'panel.catalog', 'Open tile catalog', 'p', ['primary', 'shift'], false),
-  shortcut('layout', 'panel.agents', 'Open Live Agents', 'a', ['alt']),
-  shortcut('layout', 'layout.lock.toggle', 'Lock or unlock tile layout', 'l', ['primary', 'shift']),
-  shortcut('layout', 'sidebar.toggle', 'Hide or show sidebar', 'b', ['primary']),
+  workspace('session.new', 'New session', 'n'),
+  workspace('project.create', 'New project', 'n', ['primary', 'shift']),
+  workspace('session.next', 'Next session', 'Tab', ['ctrl']),
+  workspace('session.previous', 'Previous session', 'Tab', ['ctrl', 'shift']),
+  workspace('session.first', 'First visible session', '1'),
+  workspace('project.next', 'First session in next project', 'PageDown'),
+  workspace('project.previous', 'First session in previous project', 'PageUp'),
+  workspace('sidebar.search', 'Search session history', 'f', ['primary', 'shift']),
+  workspace('keymap.show', 'Keyboard shortcuts', '/'),
+  workspace('input.focus', 'Focus the input', 'l'),
+  layout('palette.toggle', 'Command palette', 'k', ['primary'], false),
+  layout('panel.catalog', 'Open tile catalog', 'p', ['primary', 'shift'], false),
+  layout('panel.agents', 'Open Agents', 'a', ['alt']),
+  layout('layout.lock.toggle', 'Lock or unlock tile layout', 'l', ['primary', 'shift']),
+  layout('sidebar.toggle', 'Hide or show sidebar', 'b'),
   ...paneShortcuts,
-  shortcut('conversation', 'conversation.find', 'Find in conversation', 'f', ['primary']),
+  conversation('conversation.find', 'Find in conversation', 'f'),
 ] as const;
 
 export function isPaneShortcut(id: string): id is (typeof paneShortcuts)[number]['id'] {
-  return paneShortcuts.some(entry => entry.id === id);
+  return !!paneShortcut(id);
 }
 
 export type ShortcutEntry = (typeof KEYMAP)[number];
@@ -70,12 +87,13 @@ export type WorkspaceShortcutId = Extract<ShortcutEntry, {scope: 'workspace'}>['
 export type LayoutShortcutId = Extract<ShortcutEntry, {scope: 'layout'}>['id'];
 
 export interface ShortcutDialog {
+  closest?(selector: string): unknown;
   getClientRects?(): {readonly length: number};
   matches?(selector: string): boolean;
   readonly parentElement?: ShortcutTarget | null;
 }
 
-export interface ShortcutDocument {
+interface ShortcutDocument {
   querySelector?(selector: string): unknown;
   querySelectorAll?(selector: string): ArrayLike<ShortcutDialog>;
 }
@@ -88,16 +106,9 @@ export interface ShortcutTarget extends ShortcutDocument {
   readonly ownerDocument?: ShortcutDocument | null;
 }
 
-export interface ShortcutEvent {
-  readonly key: string;
+export interface ShortcutEvent extends Pick<KeyboardEvent,
+  'key' | 'ctrlKey' | 'metaKey' | 'shiftKey' | 'altKey' | 'repeat' | 'isComposing' | 'defaultPrevented'> {
   readonly code?: string;
-  readonly ctrlKey: boolean;
-  readonly metaKey: boolean;
-  readonly shiftKey: boolean;
-  readonly altKey: boolean;
-  readonly repeat: boolean;
-  readonly isComposing: boolean;
-  readonly defaultPrevented: boolean;
   readonly keyCode?: number;
   readonly target?: EventTarget | ShortcutTarget | null;
 }
@@ -107,11 +118,7 @@ interface MatchShortcutOptions {
   readonly dialogOpen?: boolean;
   readonly workspacePage?: ShortcutDialog | null;
   readonly commandPalette?: ShortcutDialog | null;
-  readonly sessionsPicker?: ShortcutDialog | null;
-}
-
-export function isMacPlatform(platform: string): boolean {
-  return /^(?:mac|darwin)/i.test(platform);
+  readonly sessionPicker?: ShortcutDialog | null;
 }
 
 const keyLabels: Record<string, readonly [other: string, mac: string]> = {
@@ -126,22 +133,18 @@ const keyLabels: Record<string, readonly [other: string, mac: string]> = {
 
 const CTRL = 1, ALT = 2, SHIFT = 4, META = 8;
 
+const keyBits = {ctrl: CTRL, alt: ALT, shift: SHIFT, meta: META};
+
 function chordModifiers(chord: KeyChord, mac: boolean): number {
   let mask = 0;
   for (const modifier of chord.modifiers) {
-    switch (modifier) {
-      case 'primary': mask |= mac ? META : CTRL; break;
-      case 'ctrl': mask |= CTRL; break;
-      case 'alt': mask |= ALT; break;
-      case 'shift': mask |= SHIFT; break;
-      case 'meta': mask |= META; break;
-    }
+    mask |= modifier === 'primary' ? (mac ? META : CTRL) : keyBits[modifier];
   }
   return mask;
 }
 
 export function formatShortcut(keys: KeyChord, platform = ''): string {
-  const mac = isMacPlatform(platform);
+  const mac = usesCommandModifier(platform);
   const modifiers = chordModifiers(keys, mac);
 
   let out = '';
@@ -166,19 +169,23 @@ const documentDialogSelector =
   'dialog[open], [role="dialog"]:not([popover]):not([hidden]):not([aria-hidden="true"]), ' +
   '[role="alertdialog"]:not([hidden]):not([aria-hidden="true"]), ' +
   '.astryx-popover:not(.astryx-tooltip):not([hidden]):not([aria-hidden="true"])';
-const editableOrTerminalSelector =
+const editableOrReservedSelector =
   '[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], ' +
-  '.terminal-output, .terminal-command, [data-terminal], .xterm';
+  '.reserves-keyboard, .xterm';
 
 function asShortcutTarget(target: ShortcutEvent['target']): ShortcutTarget | null {
   return target && typeof target === 'object' ? (target as ShortcutTarget) : null;
 }
 
-function openDialogIn(doc: ShortcutDocument, ignoredDialog: ShortcutDialog | null | undefined): boolean {
+function blocksDocument(node: ShortcutDialog): boolean {
+  return !node.closest?.('dialog[open][data-tile-dialog]') && (node.getClientRects?.().length ?? 1) > 0;
+}
+
+function openDialogIn(doc: ShortcutDocument, ignoredDialog: ShortcutDialog | null | undefined, palette: boolean): boolean {
   const popovers = doc.querySelectorAll?.(openPopoverSelector);
   if (popovers?.length) {
     for (let i = 0; i < popovers.length; i++) {
-      if ((popovers[i]!.getClientRects?.().length ?? 1) > 0) return true;
+      if ((!palette || popovers[i] !== ignoredDialog) && blocksDocument(popovers[i]!)) return true;
     }
   } else if (doc.querySelector?.(openPopoverSelector)) {
     return true;
@@ -187,7 +194,7 @@ function openDialogIn(doc: ShortcutDocument, ignoredDialog: ShortcutDialog | nul
   if (!dialogs) return false;
   for (let i = 0; i < dialogs.length; i++) {
     const node = dialogs[i]!;
-    if (node !== ignoredDialog && (node.getClientRects?.().length ?? 1) > 0) return true;
+    if (node !== ignoredDialog && blocksDocument(node)) return true;
   }
   return false;
 }
@@ -195,18 +202,19 @@ function openDialogIn(doc: ShortcutDocument, ignoredDialog: ShortcutDialog | nul
 function isDialogOrPickerOpen(
   target: ShortcutEvent['target'],
   ignoredDialog: ShortcutDialog | null | undefined,
+  palette = false,
 ): boolean {
   const element = asShortcutTarget(target);
   if (!element) return false;
   const closestOverlay = element.closest?.(targetOverlaySelector);
   if (closestOverlay) {
     if (closestOverlay !== ignoredDialog) return true;
-    if (ignoredDialog?.matches?.(openPopoverSelector) || ignoredDialog?.parentElement?.closest?.(targetOverlaySelector)) {
+    if ((!palette && ignoredDialog?.matches?.(openPopoverSelector)) || ignoredDialog?.parentElement?.closest?.(targetOverlaySelector)) {
       return true;
     }
   }
   const doc = element.ownerDocument ?? (typeof element.querySelector === 'function' ? element : null);
-  return doc ? openDialogIn(doc, ignoredDialog) : false;
+  return doc ? openDialogIn(doc, ignoredDialog, palette) : false;
 }
 
 export function zoomDirection(
@@ -220,14 +228,14 @@ export function zoomDirection(
   return direction && !isDialogOrPickerOpen(event.target, dialog) ? direction : 0;
 }
 
-function isEditableOrTerminalTarget(target: ShortcutEvent['target']): boolean {
+function isEditableOrReservedTarget(target: ShortcutEvent['target']): boolean {
   const element = asShortcutTarget(target);
   if (!element) return false;
   const tag = element.tagName?.toUpperCase();
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || element.isContentEditable) {
     return true;
   }
-  return typeof element.closest === 'function' && Boolean(element.closest(editableOrTerminalSelector));
+  return typeof element.closest === 'function' && Boolean(element.closest(editableOrReservedSelector));
 }
 
 function eventModifiers(event: ShortcutEvent): number {
@@ -246,32 +254,33 @@ export function matchShortcut(event: ShortcutEvent, options: MatchShortcutOption
   if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) {
     return null;
   }
-  const mac = isMacPlatform(options.platform ?? '');
+  const mac = usesCommandModifier(options.platform ?? '');
   const modifiers = eventModifiers(event);
   let restrictedTarget: boolean | undefined;
   for (const entry of KEYMAP) {
     if (!matchesChord(event, modifiers, entry.keys, mac)) continue;
     const exception = entry.id === 'palette.toggle' ? options.commandPalette
-      : entry.id === 'session.first' ? options.sessionsPicker : undefined;
+      : entry.id === 'session.first' ? options.sessionPicker : undefined;
     const exceptionDialog = exception && asShortcutTarget(event.target)?.closest?.(targetOverlaySelector) === exception
       ? exception : undefined;
     if (options.dialogOpen && !(entry.id === 'session.first' && exceptionDialog)) return null;
     const optionText = mac && event.altKey && !event.ctrlKey && !event.metaKey &&
       entry.keys.key.length === 1 && event.key.toLowerCase() !== entry.keys.key;
     if (!exceptionDialog && (!entry.global || optionText) &&
-      (restrictedTarget ??= isEditableOrTerminalTarget(event.target))) continue;
-    const ignoredDialog = entry.id === 'composer.focus' ? options.workspacePage : exceptionDialog;
-    return isDialogOrPickerOpen(event.target, ignoredDialog) ? null : entry;
+      (restrictedTarget ??= isEditableOrReservedTarget(event.target))) continue;
+    const ignoredDialog = entry.id === 'input.focus' ? options.workspacePage : exceptionDialog;
+    return isDialogOrPickerOpen(event.target, ignoredDialog, entry.id === 'palette.toggle') ? null : entry;
   }
   return null;
 }
 
 const namedKeys: Readonly<Record<string, readonly [key: string, code: string]>> = {
-  enter: ['Enter', 'Enter'], tab: ['Tab', 'Tab'], space: [' ', 'Space'], escape: ['Escape', 'Escape'],
-  backspace: ['Backspace', 'Backspace'], delete: ['Delete', 'Delete'],
+  space: [' ', 'Space'],
   ...Object.fromEntries(directions.map(({side, key}) => [side, [key, key]])),
-  home: ['Home', 'Home'], end: ['End', 'End'], pageup: ['PageUp', 'PageUp'], pagedown: ['PageDown', 'PageDown'],
-  ...Object.fromEntries(Array.from({length: 12}, (_, i) => [`f${i + 1}`, [`F${i + 1}`, `F${i + 1}`]])),
+  ...Object.fromEntries([
+    'Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 'Home', 'End', 'PageUp', 'PageDown',
+    ...Array.from({length: 12}, (_, i) => `F${i + 1}`),
+  ].map(key => [key.toLowerCase(), [key, key]])),
 };
 const modifierNames: Readonly<Record<string, KeyModifier>> = {
   ctrl: 'ctrl', shift: 'shift', alt: 'alt', cmd: 'meta', super: 'meta', logo: 'meta', primary: 'primary',
@@ -296,7 +305,7 @@ export function parseShortcut(text: string): KeyChord | null {
 }
 
 export function sameShortcut(a: KeyChord, b: KeyChord, platform = ''): boolean {
-  const mac = isMacPlatform(platform);
+  const mac = usesCommandModifier(platform);
   return chordModifiers(a, mac) === chordModifiers(b, mac) &&
     (a.code && b.code ? a.code === b.code : a.key.toLowerCase() === b.key.toLowerCase());
 }
@@ -311,12 +320,12 @@ export function matchCustomShortcut<T>(
   options: MatchShortcutOptions = {},
 ): T | null {
   if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) return null;
-  const mac = isMacPlatform(options.platform ?? '');
+  const mac = usesCommandModifier(options.platform ?? '');
   const modifiers = eventModifiers(event);
   if (KEYMAP.some(entry => matchesChord(event, modifiers, entry.keys, mac))) return null;
   const binding = bindings.find(candidate => matchesChord(event, modifiers, candidate.keys, mac));
   if (!binding || options.dialogOpen) return null;
   const global = binding.keys.modifiers.some(modifier => modifier !== 'shift');
-  if (!global && isEditableOrTerminalTarget(event.target)) return null;
+  if (!global && isEditableOrReservedTarget(event.target)) return null;
   return isDialogOrPickerOpen(event.target, undefined) ? null : binding.value;
 }

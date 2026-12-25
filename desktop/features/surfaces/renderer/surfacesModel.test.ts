@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import type {SurfaceEntry, SurfaceInput, SurfacesSnapshot} from '../shared/surfaces';
+import {drawPicture} from './drawPicture';
+import type {SurfaceEntry, SurfaceInput, SurfacesSnapshot} from '../shared/api';
 import {
-  activeSurface, browserNote, captureNote, followSurfaces, InputQueue, LAUNCHER, linkAt, nextZoom, placement, tabLabel,
+  activeSurface, browserNote, captureNote, followSurfaces, InputQueue, LAUNCHER, linkAt, nextZoom, placement, SurfaceSelections, tabLabel,
   toSurface, wheelDelta,
 } from './surfacesModel';
 
@@ -20,6 +21,46 @@ test('the tile keeps the chosen surface while it is open, else shows the first, 
   assert.equal(activeSurface(open, null)?.uri, 'surface://browser/1');
   assert.equal(activeSurface(open, LAUNCHER), null);
   assert.equal(activeSurface([], 'surface://docs/2'), null, 'with nothing open the launcher shows');
+});
+
+test('a preview selects only the visible copy showing its URI and leaves other highlights intact', () => {
+  const selections = new SurfaceSelections();
+  const visible = new Set(['chat#2', 'surfaces', 'surfaces#2']);
+  const revealed: string[][] = [];
+  const bench = {
+    visible,
+    instanceFor: (kind: 'surfaces' | 'chat') => kind === 'chat' ? 'chat#2' : 'surfaces',
+    revealTile(tile: string, beside: string) { revealed.push([tile, beside]); return true; },
+  };
+  selections.update('surfaces', 'first');
+  assert.deepEqual(selections.update('surfaces#2', 'second'), new Set(['first', 'second']));
+  const request = selections.reveal(bench, 'chat-id', 'second');
+  assert.deepEqual(revealed, [['surfaces#2', 'chat#2']]);
+  assert.equal(request.overlay, false);
+  assert.equal(request.forTile('surfaces', true), undefined);
+  assert.equal(request.forTile('surfaces#2', false), undefined);
+  assert.deepEqual(request.forTile('surfaces#2', true), {uri: 'second'});
+  assert.equal(request.forTile('surfaces#2', true), request.forTile('surfaces#2', true));
+  selections.update('surfaces#2', 'first');
+  assert.deepEqual(selections.update('surfaces', null), new Set(['first']));
+  assert.deepEqual(selections.update('surfaces#2', null), new Set());
+});
+
+test('a hidden second copy receives the request on reveal, or only the overlay opens if reveal fails', () => {
+  const selections = new SurfaceSelections();
+  const bench = {
+    visible: new Set(['chat']),
+    instanceFor: (kind: 'surfaces' | 'chat') => kind === 'chat' ? 'chat' : 'surfaces#2',
+    revealTile: (tile: string) => tile === 'surfaces#2',
+  };
+  const request = selections.reveal(bench, 'chat-id', 'new');
+  assert.equal(request.forTile('surfaces', true), undefined);
+  assert.equal(request.forTile('surfaces#2', false), undefined);
+  assert.deepEqual(request.forTile('surfaces#2', true), {uri: 'new'});
+  const overlay = selections.reveal({...bench, revealTile: () => false}, 'chat-id', 'new');
+  assert.equal(overlay.overlay, true);
+  assert.equal(overlay.forTile('surfaces#2', true), undefined);
+  assert.equal(selections.reveal(null, 'chat-id', 'new').overlay, true);
 });
 
 test('long surface names are shortened in tabs', () => {
@@ -293,55 +334,93 @@ function snapshot(revision: string): SurfacesSnapshot {
 test('surface reads stop with the session and a result that lands afterwards is dropped', async () => {
   const reads: (string | null)[] = [];
   const answers: ((value: SurfacesSnapshot | null) => void)[] = [];
-  const shown: SurfacesSnapshot[] = [];
-  let clears = 0;
-  let running = true;
-  const loop = followSurfaces(
-    revision => new Promise<SurfacesSnapshot | null>(resolve => { reads.push(revision); answers.push(resolve); }),
-    next => shown.push(next),
-    () => { clears += 1; },
-    error => assert.fail(`unexpected failure: ${String(error)}`),
-    async () => {},
-    () => running,
+  const shown: (string | undefined)[] = [];
+  const stop = followSurfaces<SurfacesSnapshot, string>(
+    revision => new Promise(resolve => { reads.push(revision); answers.push(resolve); }),
+    next => {
+      shown.push(next?.revision);
+      return next?.revision;
+    },
+    error => assert.fail(String(error)),
   );
-
   answers.shift()!(snapshot('1'));
   await settled();
-  assert.deepEqual(reads, [null, '1'], 'the next read passes the revision back');
-  assert.deepEqual(shown.map(next => next.revision), ['1']);
-  assert.equal(clears, 1);
-
-  running = false;
+  answers.shift()!(null);
+  await settled();
+  assert.deepEqual(reads, [null, '1', '1'], 'a timeout keeps the revision');
+  stop();
   answers.shift()!(snapshot('2'));
-  await loop;
-  assert.deepEqual(shown.map(next => next.revision), ['1'], 'the stopped tile never shows the old session’s surfaces');
+  await settled();
+  assert.deepEqual(shown, ['1', undefined], 'the stopped tile never shows the old session’s surfaces');
 });
 
-test('a failed surface read is reported and retried from no revision', async () => {
-  const attempts: (string | null)[] = [];
+test('read and display failures retry from no revision until the tile stops', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const attempts: (number | null)[] = [];
   const errors: unknown[] = [];
-  let answer: ((value: SurfacesSnapshot | null) => void) | null = null;
-  let retries = 0;
-  let running = true;
-  const loop = followSurfaces(
-    revision => {
-      attempts.push(revision);
-      return attempts.length === 1
-        ? Promise.reject(new Error('offline'))
-        : new Promise<SurfacesSnapshot | null>(resolve => { answer = resolve; });
+  const stop = followSurfaces<number, number>(
+    async generation => {
+      attempts.push(generation);
+      if (attempts.length === 2) throw new Error('offline');
+      return 0;
     },
-    () => assert.fail('a failed read shows nothing'),
-    () => {},
+    async next => {
+      if (attempts.length > 2) throw new Error('decode failed');
+      return next ?? undefined;
+    },
     error => errors.push(error),
-    async () => { retries += 1; },
-    () => running,
   );
-
   await settled();
-  assert.deepEqual(errors.map(error => (error as Error).message), ['offline']);
-  assert.equal(retries, 1);
-  assert.deepEqual(attempts, [null, null], 'a retry reads from no revision');
-  running = false;
-  answer!(null);
-  await loop;
+  assert.deepEqual(attempts, [null, 0]);
+  t.mock.timers.tick(2_000);
+  await settled();
+  assert.deepEqual(attempts, [null, 0, null]);
+  assert.deepEqual(errors.map(String), ['Error: offline', 'Error: decode failed']);
+  stop();
+  t.mock.timers.tick(2_000);
+  await settled();
+  assert.equal(attempts.length, 3);
+});
+
+test('a pending frame blocks only its own reader and a stopped decode leaves the canvas untouched', async t => {
+  let finish!: (bitmap: ImageBitmap) => void;
+  const bitmap = new Promise<ImageBitmap>(resolve => { finish = resolve; });
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'createImageBitmap');
+  Object.defineProperty(globalThis, 'createImageBitmap', {value: () => bitmap, configurable: true});
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'createImageBitmap', previous);
+    else Reflect.deleteProperty(globalThis, 'createImageBitmap');
+  });
+  const canvas = {width: 0, height: 0} as HTMLCanvasElement;
+  const reads: (number | null)[] = [];
+  const results: boolean[] = [];
+  let closed = false;
+  const stop = followSurfaces<number, number>(
+    async cursor => { reads.push(cursor); return 4; },
+    async (next, signal) => {
+      results.push(await drawPicture(canvas, new Uint8Array(), 'image/png', {signal}));
+      return next ?? undefined;
+    },
+    error => assert.fail(String(error)),
+  );
+  const snapshots: (string | null)[] = [];
+  const unsubscribe = followSurfaces<SurfacesSnapshot, string>(
+    async cursor => {
+      snapshots.push(cursor);
+      return cursor === null ? snapshot('2') : new Promise<never>(() => {});
+    },
+    next => next?.revision,
+    error => assert.fail(String(error)),
+  );
+  await settled();
+  assert.deepEqual(snapshots, [null, '2']);
+  assert.deepEqual(reads, [null]);
+  unsubscribe();
+  stop();
+  finish({width: 20, height: 10, close() { closed = true; }});
+  await settled();
+  assert.deepEqual(results, [false]);
+  assert.equal(canvas.width, 0);
+  assert.equal(closed, true);
+  assert.deepEqual(reads, [null]);
 });

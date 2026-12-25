@@ -1,0 +1,1659 @@
+use omgui_journal::editor_files::MessageAttachments;
+use super::audio;
+use omgui_journal::commands::COMMANDS_SINCE;
+use super::mapper::{Input, Mapper, RENAME, Reply};
+use super::native::{self, X_SESSION_FILE};
+use super::rpc::ModelInfo;
+use super::rpc::{self, BashResult, CancellationResult, Command, CompactionResult, Event, ImageContent, Incoming, PromoteQueuedResult, PromptAck, RemoveQueuedResult, RestoredQueue, RpcClient, RpcModelPickerResult, RpcModelPickerRow, SpawnOptions, StartFailure, WordPrediction};
+use super::{GOAL_CONTINUATION, HARNESS, MEMORY_OFF};
+use super::todo;
+use omgui_rpc::proc::ExitCause;
+use omgui_rpc::rpc::{RpcError, STARTUP_TIMEOUT, startup_error};
+use omgui_harness_runtime::{insert_root, record_rewind, rewind_prompt};
+use async_trait::async_trait;
+use omgui_account_api::{McpServerSpec, McpTransport};
+use omgui_base_api::delegation::AccessLevel;
+use omgui_rpc::probe::{ProbeFlights, probe};
+use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
+use omgui_harness_api::{Answer, AudioCommand, AudioEvent, AudioRequest, BtwRecord, Availability, Capabilities, ContextDelivery, DeliveryError, DraftAttachments, Feature, GoalInfo, GoalOp, HarnessModel, ModelSelection, ModelSwitch, OMP_REWIND_TODOS_ATTR, OmpRewindTodo, Prompt, QueueKind, RecoveredInput, RewindBinding, RewindOutcome, RewindRecorder, SessionEvent, SessionOption, SessionState, SessionStats, SubagentTranscript, mention, unsupported};
+use omgui_harness_api::{AvailabilityStatus, NativeWorkerConfig, NativeWorkerStatus};
+use omgui_tools_api::{CallCtx, ToolSpec};
+use omgui_tools::interop_tool;
+use omgui_core_api::writer::DomWriter;
+use omgui_core::MemorySink;
+use omgui_core_api::{Dom, ElementKind, JobKind, JobStatus, PatchSink, Value, attr};
+use omgui_core_api::NodeId;
+use omgui_core_api::DecisionKind;
+use omgui_util_api::LockExt;
+use omgui_util_api::error::{err, fail};
+use omgui_workload::process::NoWindow;
+use omgui_exec::exec::retry_busy;
+use omgui_util_api::error::{Errc, Error, Result};
+use omgui_workload::{Owner, track_tokio};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value as Json, json};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::{broadcast, watch};
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum MemoryMode {
+    #[default]
+    AppDigests,
+    OmpMemory,
+}
+
+#[derive(Clone, Debug)]
+pub struct OmpAdapterConfig {
+    pub node: String,
+    pub executable: PathBuf,
+    pub memory: MemoryMode,
+    pub state_dir: PathBuf,
+    pub approval_mode: Option<String>,
+    pub session_dir: Option<PathBuf>,
+    pub ready_timeout: Duration,
+    pub shutdown_grace: Duration,
+}
+
+impl OmpAdapterConfig {
+    pub fn new(node: impl Into<String>, state_dir: impl Into<PathBuf>) -> Self {
+        let (node, state_dir, executable) = (node.into(), state_dir.into(), PathBuf::from("omp"));
+        let (ready_timeout, shutdown_grace) = (Duration::from_secs(60), Duration::from_secs(10));
+        Self { node, executable, memory: MemoryMode::AppDigests, state_dir, approval_mode: None, session_dir: None, ready_timeout, shutdown_grace }
+    }
+
+    fn spawn_options(&self, session: &SessionConfig, resume: Option<&str>) -> Result<SpawnOptions> {
+        let mut opts = SpawnOptions::new(session.executable.clone().unwrap_or_else(|| self.executable.clone()));
+        opts.rpc_ui = true;
+        opts.ready_timeout = self.ready_timeout;
+        opts.cwd = Some(session.cwd.clone());
+        opts.env = session.env.iter().map(|(k, v)| (k.into(), v.into())).collect();
+        opts.host_tools = session.host_tools.iter().filter(|tool| !host_tool_disabled(&session.disabled_tools, &tool.name)).cloned().collect();
+        opts.ctx = CallCtx { session_id: session.session_id.clone(), ..Default::default() };
+        if session.app_plan {
+            opts.args.extend(SANDBOX_FLAGS.map(OsString::from));
+            opts.host_tools.clear();
+        }
+        let mut arg = |flag: &str, value: OsString| opts.args.extend([flag.into(), value]);
+        let digests = self.memory == MemoryMode::AppDigests;
+        if digests {
+            arg("--config", write_state_file(&self.state_dir, "memory-off.yml", MEMORY_OFF)?.into());
+        }
+        let id: String = session.session_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        let id = if id.is_empty() { "session" } else { id.as_str() };
+        if session.delegated_access.is_none() {
+            let approvals = host_approvals(&session.host_tools, None, &session.disabled_tools);
+            if !approvals.is_empty() {
+                arg("--config", write_state_file(&self.state_dir, &format!("tool-approvals-{id}.yml"), &json!({"tools": {"approval": approvals}}).to_string())?.into());
+            }
+        }
+        let context = session.context.as_deref().filter(|s| digests && !s.trim().is_empty());
+        let instructions = session.instructions.as_deref().filter(|s| !s.trim().is_empty());
+        let native_subagents = match session.delegated_access {
+            None | Some(AccessLevel::Full) => session.mcp_servers.iter().any(|server| server.name == "loa")
+                || session.host_tools.iter().any(|tool| tool.name == "delegate"),
+            _ => false,
+        };
+        let prompt: Vec<&str> = context.into_iter().chain(instructions)
+            .chain(native_subagents.then_some(NATIVE_SUBAGENT_ROUTING)).collect();
+        if !prompt.is_empty() {
+            arg("--append-system-prompt", write_state_file(&self.state_dir, &format!("context-{id}.md"), &prompt.join("\n\n"))?.into());
+        }
+        if let Some(dir) = &self.session_dir {
+            arg("--session-dir", dir.into());
+        }
+        if session.app_plan || session.sandbox_only {
+            arg("--approval-mode", "always-ask".into());
+        } else if session.delegated_access == Some(AccessLevel::Full) {
+            arg("--approval-mode", "yolo".into());
+        } else if let Some(mode) = self.ordinary_approval(session) {
+            arg("--approval-mode", mode.into());
+        }
+        if let Some(model) = &session.model {
+            arg("--model", model.into());
+        }
+        if let Some(file) = resume {
+            arg("--resume", file.into());
+        }
+        if session.sandbox_only || session.delegated_access == Some(AccessLevel::ReadOnly) {
+            opts.args.extend(SANDBOX_FLAGS.map(OsString::from));
+        } else if !session.app_plan && !session.disabled_tools.is_empty() {
+            opts.args.push(tools_arg(&enabled_builtins(DEFAULT_TOOLS, &session.disabled_tools)));
+            if tool_disabled(&session.disabled_tools, "lsp") { opts.args.push("--no-lsp".into()); }
+        }
+        if let Some(effort) = &session.effort {
+            opts.args.push(format!("--thinking={effort}").into());
+        }
+        Ok(opts)
+    }
+
+    fn ordinary_approval<'a>(&'a self, session: &'a SessionConfig) -> Option<&'a str> {
+        if session.delegated_access.is_some() { return None; }
+        [session.approval_mode.as_deref(), self.approval_mode.as_deref()].into_iter().flatten()
+            .find(|mode| crate::OMP_APPROVAL_MODES.contains(mode))
+    }
+
+    fn spawn_options_with_mcp(&self, session: &SessionConfig, resume: Option<&str>) -> Result<(SpawnOptions, Option<PluginDir>)> {
+        let mut options = self.spawn_options(session, resume)?;
+        let route = session.lsp_broker.as_ref().filter(|_| {
+            !session.app_plan && !session.sandbox_only
+                && !session.disabled_tools.iter().any(|name| matches!(name.as_str(), "read" | "lsp"))
+                && match session.delegated_access {
+                    Some(AccessLevel::Full) => session.delegation_source_cwd.is_some(),
+                    None => self.ordinary_approval(session) == Some("yolo"),
+                    _ => false,
+                }
+        });
+        if route.is_none() {
+            super::lsp_broker::clear_route(&mut options);
+            if session.lsp_broker.is_some() && !options.args.iter().any(|arg| arg == "--no-lsp") {
+                options.args.push("--no-lsp".into());
+            }
+            if session.mcp_servers.is_empty() { return Ok((options, None)); }
+        }
+        let plugin = PluginDir::create(&self.state_dir, &session.mcp_servers)?;
+        if let Some(route) = route {
+            super::configure_lsp_broker(route, &session.cwd, plugin.path(), &mut options)?;
+        } else {
+            options.args.extend(["--plugin-dir".into(), plugin.path().as_os_str().to_os_string()]);
+        }
+        if session.mcp_servers.iter().any(|server| server.name == "loa") {
+            let direct_tools = plugin.path().join("direct-tools.yml");
+            omgui_fs::write_atomic(&direct_tools, br#"{"tools":{"commands":false},"mcp":{"evalNamespaces":false}}"#, Some(0o600))?;
+            options.args.extend(["--config".into(), direct_tools.into_os_string()]);
+        }
+        Ok((options, Some(plugin)))
+    }
+
+    async fn add_goal_default(&self, probe: impl Fn() -> tokio::process::Command, options: &mut SpawnOptions) -> Result<()> {
+        for scope in ["global", "project"] {
+            let Ok(output) = access_probe(probe(), "config", &["list", "--scope", scope, "--json"]).await else {
+                return Ok(());
+            };
+            let Ok(settings) = serde_json::from_slice::<serde_json::Map<String, Json>>(&output) else {
+                return Ok(());
+            };
+            if settings.contains_key("goal.continuationModes") {
+                return Ok(());
+            }
+        }
+
+        const KEY: &str = "PI_CONFIG_FILES";
+        let path = write_state_file(&self.state_dir, "goal-continuation.yml", GOAL_CONTINUATION)?;
+        let Ok(mut files) = std::env::join_paths([std::path::absolute(path)?]) else { return Ok(()) };
+        let user_files = match options.env.iter_mut().find(|(key, _)| crate::platform::env_key(key, KEY)) {
+            Some((_, value)) => value,
+            None => &mut options.env.push_mut((KEY.into(), std::env::var_os(KEY).unwrap_or_default())).1,
+        };
+        if !user_files.is_empty() {
+            files.push(crate::platform::PATH_LIST_SEPARATOR);
+            files.push(user_files.as_os_str());
+        }
+        *user_files = files;
+        Ok(())
+    }
+}
+
+const DEFAULT_TOOLS: &[&str] = &["read", "edit", "write", "bash", "grep", "glob", "find", "eval", "task", "wait", "todo", "ask", "web_search", "lsp", "ast_edit", "debug"];
+const READ_TOOLS: &[&str] = &["read", "grep", "glob", "find"];
+const PLAN_READ_TOOLS: &[&str] = &["read", "grep", "glob"];
+const SANDBOX_FLAGS: [&str; 8] = ["--no-tools", "--no-extensions", "--no-lsp", "--no-skills", "--no-prewalk", "--no-rules", "--no-context-files", "--no-title"];
+const ACCESS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+const NATIVE_SUBAGENT_ROUTING: &str = "For ordinary subagent work, use OMP's built-in `task` tool when available. \
+    Use LOA `delegate` only for an explicitly requested separate CLI session or another harness, \
+    not as a fallback when native subagents are unavailable.";
+
+fn tool_disabled(disabled: &[String], tool: &str) -> bool {
+    disabled.iter().any(|off| off == tool || tool == "task" && off == "subagent")
+}
+
+fn canonical_tool(name: &str) -> &str {
+    if let Some(rest) = name.strip_prefix("loa/").or_else(|| name.strip_prefix("loa__")) { return rest; }
+    if let Some(rest) = name.strip_prefix("loa_").filter(|rest| !rest.is_empty() && !rest.starts_with('_')) { return rest; }
+    interop_tool(name).unwrap_or(name)
+}
+
+fn host_tool_disabled(disabled: &[String], tool: &str) -> bool {
+    let bare = canonical_tool(tool);
+    disabled.iter().any(|name| name == tool || canonical_tool(name) == bare)
+}
+
+fn enabled_builtins(tools: &[&'static str], disabled: &[String]) -> Vec<&'static str> {
+    tools.iter().copied().filter(|tool| !tool_disabled(disabled, tool)).collect()
+}
+
+fn tools_arg(tools: &[&str]) -> OsString {
+    if tools.is_empty() { "--no-tools".into() } else { format!("--tools={}", tools.join(",")).into() }
+}
+
+fn drop_unavailable_tools(opts: &mut SpawnOptions, stderr: &str) -> bool {
+    const MARKER: &str = " unavailable in this session: ";
+    let Some((_, list)) = stderr.lines().filter(|line| line.contains("Built-in tool")).find_map(|line| line.split_once(MARKER)) else { return false };
+    let unavailable: Vec<&str> = list.trim_end_matches('.').split(',').map(str::trim).filter(|tool| !tool.is_empty()).collect();
+    let Some(index) = opts.args.iter().position(|arg| arg.to_str().is_some_and(|arg| arg.starts_with("--tools="))) else { return false };
+    let current = &opts.args[index];
+    let next = tools_arg(&current.to_string_lossy()["--tools=".len()..].split(',').filter(|tool| !unavailable.contains(tool)).collect::<Vec<_>>());
+    if next == *current { return false; }
+    if next == "--no-tools" && opts.args.iter().any(|arg| arg == "--no-tools") {
+        opts.args.remove(index);
+    } else {
+        opts.args[index] = next;
+    }
+    true
+}
+
+fn host_approvals(tools: &[ToolSpec], inherited: Option<&serde_json::Map<String, Json>>, disabled: &[String]) -> serde_json::Map<String, Json> {
+    tools.iter().filter_map(|tool| {
+        let name = tool.name.as_str();
+        (tool.read_only && !tool.destructive && !DEFAULT_TOOLS.contains(&name) && !host_tool_disabled(disabled, name)
+            && !inherited.is_some_and(|policies| policies.contains_key(name)))
+            .then(|| (tool.name.clone(), json!("allow")))
+    }).collect()
+}
+
+fn flag_help<'a>(help: &'a str, flag: &str) -> Option<&'a str> {
+    let (start, found) = help.match_indices(flag).find(|(start, found)| {
+        help[..*start].rsplit('\n').next().is_some_and(|prefix| prefix.trim().is_empty())
+            && help[*start + found.len()..].chars().next().is_none_or(|c| c == '=' || c.is_whitespace())
+    })?;
+    let description = &help[start + found.len()..];
+    let end = description.match_indices('\n')
+        .find(|(start, _)| description[*start + 1..].trim_start_matches([' ', '\t']).starts_with('-'))
+        .map_or(description.len(), |(start, _)| start);
+    Some(&description[..end])
+}
+
+fn no_tools_help(help: &str) -> Option<String> {
+    Some(flag_help(help, "--no-tools")?.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn isolates_tools(description: &str) -> bool {
+    ["load no MCP", "extensions", "custom tools"].iter().all(|word| description.contains(word))
+}
+
+fn sandbox_support(help: &str) -> bool {
+    let strict_no_tools = no_tools_help(help).as_deref().is_some_and(isolates_tools);
+    let flags = SANDBOX_FLAGS[1..].iter().all(|flag| flag_help(help, flag).is_some());
+    let approval = flag_help(help, "--approval-mode").is_some_and(|approval| approval.contains("always-ask"));
+    strict_no_tools && flags && approval
+}
+
+fn isolated_policy(approvals: serde_json::Map<String, Json>) -> Json {
+    json!({"extensions": [], "mcp": {"enableProjectConfig": false}, "tools": {"approval": approvals}})
+}
+
+fn sandbox_policy(host_tools: &[ToolSpec]) -> Json {
+    isolated_policy(host_tools.iter().map(|tool| (tool.name.clone(), json!("allow"))).collect())
+}
+
+fn unexpected_tool<'a>(dumped: &'a [Json], permitted: &[&str], host_tools: &[ToolSpec], sandbox: bool) -> Option<&'a str> {
+    let registered: BTreeSet<_> = host_tools.iter().map(|tool| tool.name.as_str()).collect();
+    dumped.iter().find_map(|tool| match tool["name"].as_str() {
+        Some(name) => (!permitted.contains(&name) && !registered.contains(name)).then_some(name),
+        None => (!sandbox).then_some("an unnamed tool"),
+    })
+}
+
+const READ_ONLY: u8 = 1;
+const CAPPED_WRITES: u8 = 2;
+const FULL: u8 = 4;
+const PLUGIN_DIRS: u8 = 8;
+const PROBED: u8 = 16;
+
+fn delegation_support(help: &str, no_tools: Option<&str>) -> u8 {
+    let mut supported = 0;
+    if no_tools.is_some_and(isolates_tools) {
+        supported |= READ_ONLY;
+    }
+    if let Some(approval) = flag_help(help, "--approval-mode") {
+        if approval.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').any(|word| word == "yolo") {
+            supported |= FULL;
+        }
+        if approval.contains("always-ask|always-ask-cached|write|yolo") && help.contains("--no-extensions") {
+            supported |= CAPPED_WRITES;
+        }
+    }
+    supported
+}
+
+fn same_effective_policy(source: &Json, target: &Json) -> bool {
+    const KEYS: &[&str] = &[
+        "tools.approval", "tools.approvalMode", "tools.restrictedFolders", "tools.commands",
+        "toolInterceptor.enabled", "toolInterceptor.rules", "workspace.additionalDirectories",
+        "bash.enabled", "bash.patterns", "bash.allowedEnvVars", "bash.allowCompoundCommands",
+        "bash.gitGuard", "bashInterceptor.enabled", "bashInterceptor.patterns", "bash.direnv",
+        "shellPath", "shellCommandPrefix",
+        "extensions", "disabledExtensions", "extensionHandlers.modeControl",
+        "mcp.enableProjectConfig", "mcp.evalNamespaces", "mcp.builtinTransforms",
+        "skills.enabled", "skills.enableSkillCommands", "skills.customDirectories",
+        "skills.ignoredSkills", "skills.includeSkills", "skills.manualSkills",
+        "skills.enableClaudeProject", "skills.enablePiUser", "skills.enablePiProject",
+        "skills.enableAgentsUser", "skills.enableAgentsProject",
+        "commands.enableClaudeProject", "commands.enableOpencodeProject",
+        "lsp.enabled", "lsp.formatOnWrite", "lsp.diagnosticsOnWrite", "lsp.diagnosticsOnEdit",
+        "edit.mode", "edit.blockAutoGenerated", "edit.enforceSeenLines",
+        "eval.js", "eval.py", "eval.tools.enabled", "python.interpreter",
+        "ask.enabled", "astEdit.enabled", "astGrep.enabled", "async.enabled", "autolearn.enabled",
+        "checkpoint.enabled", "debug.enabled", "find.enabled", "glob.enabled", "grep.enabled",
+        "github.enabled", "gitlab.enabled", "launch.enabled", "security.enabled", "todo.enabled",
+        "web_search.enabled", "generate_image.enabled", "speechgen.enabled", "task.maxRecursionDepth",
+        "archive.enabled", "commit.enabled", "computer.enabled", "computer.takeover", "vault.enabled",
+    ];
+    source.is_object() && target.is_object() && KEYS.iter().all(|key| {
+        source.get(*key).and_then(|entry| entry.get("value"))
+            == target.get(*key).and_then(|entry| entry.get("value"))
+    })
+}
+
+fn config_value<'a>(config: &'a Json, key: &str) -> Result<&'a Json> {
+    config.get(key).and_then(|entry| entry.get("value"))
+        .ok_or_else(|| err(Errc::Unsupported, format!("OMP couldn't report {key}; update OMP to delegate writable access")))
+}
+
+fn delegated_mode(access: AccessLevel, native: &str, app: Option<&str>) -> Result<&'static str> {
+    Errc::Unsupported.reject_if([Some(native), app].contains(&Some("always-ask-cached")),
+        "OMP can't cap cached approvals for this delegation; choose Always Ask or Write instead")?;
+    if [Some(native), app].contains(&Some("always-ask")) || access == AccessLevel::Ask {
+        Ok("always-ask")
+    } else {
+        Ok("write")
+    }
+}
+
+fn writable_policy(config: &Json, access: AccessLevel, session: &SessionConfig) -> Result<(&'static str, Json)> {
+    let mode = config_value(config, "tools.approvalMode")?.as_str()
+        .filter(|mode| crate::OMP_APPROVAL_MODES.contains(mode))
+        .ok_or_else(|| err(Errc::Unsupported, "OMP returned an unknown approval mode"))?;
+    let mode = delegated_mode(access, mode, session.approval_mode.as_deref())?;
+    let inherited = config_value(config, "tools.approval")?.as_object()
+        .ok_or_else(|| err(Errc::Unsupported, "OMP couldn't report per-tool approvals"))?;
+    let patterns = config_value(config, "bash.patterns")?.as_array()
+        .ok_or_else(|| err(Errc::Unsupported, "OMP couldn't report Bash approval patterns"))?;
+    Errc::Unsupported.reject_if(patterns.iter().any(|rule| is_allow(&rule["approval"])),
+        "OMP can't cap Bash allow patterns without changing ordered restrictions; remove the allow rules to delegate Ask or Edits access")?;
+    let mut approvals = host_approvals(&session.host_tools, Some(inherited), &session.disabled_tools);
+    approvals.extend(inherited.iter().filter(|(_, value)| is_allow(value)).map(|(name, _)| (name.clone(), Json::Null)));
+    approvals.extend(session.disabled_tools.iter().map(|name| (name.clone(), json!("deny"))));
+    approvals.extend(session.host_tools.iter().filter(|tool| host_tool_disabled(&session.disabled_tools, &tool.name))
+        .map(|tool| (tool.name.clone(), json!("deny"))));
+    if tool_disabled(&session.disabled_tools, "task") {
+        approvals.insert("task".into(), json!("deny"));
+    }
+    Ok((mode, isolated_policy(approvals)))
+}
+
+fn is_allow(value: &Json) -> bool {
+    value.as_str().is_some_and(|value| value.trim().eq_ignore_ascii_case("allow"))
+}
+
+fn probe_error(stage: &str, status: Option<i32>) -> Error {
+    err(Errc::Io, match status {
+        Some(code) => format!("probe_failed: {stage} exit {code}"),
+        None => format!("probe_failed: {stage} exit unknown"),
+    })
+}
+
+async fn access_probe(mut command: tokio::process::Command, stage: &'static str, args: &[&str]) -> Result<Vec<u8>> {
+    for key in super::lsp_broker::ROUTE_ENV { command.env_remove(key); }
+    command.arg(stage).args(args).no_window().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    let failed_to_run = || probe_error(stage, None);
+    let mut command = track_tokio(command, Owner::Job("OMP delegation capability".into())).map_err(|_| failed_to_run())?;
+    let result = tokio::time::timeout(ACCESS_PROBE_TIMEOUT, async {
+        retry_busy(|| command.spawn())?.wait_with_output().await
+    }).await.map_err(|_| failed_to_run())?.map_err(|_| failed_to_run())?;
+    if result.status.success() {
+        return Ok(result.stdout);
+    }
+    Err(probe_error(stage, result.status.code()))
+}
+
+fn add_config(options: &mut SpawnOptions, dir: &Path, policy: &Json) -> Result<tempfile::NamedTempFile> {
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::Builder::new().prefix("delegated-").suffix(".yml").tempfile_in(dir)?;
+    file.write_all(policy.to_string().as_bytes())?;
+    options.args.extend(["--config".into(), file.path().into()]);
+    Ok(file)
+}
+
+async fn effective_config(command: tokio::process::Command) -> Result<Json> {
+    let output = access_probe(command, "config", &["list", "--json"]).await?;
+    serde_json::from_slice(&output).map_err(|_| probe_error("config JSON", Some(0)))
+}
+
+fn write_state_file(dir: &Path, name: &str, content: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(name);
+    if !std::fs::read_to_string(&path).is_ok_and(|existing| existing == content) {
+        omgui_fs::write_atomic(&path, content.as_bytes(), None)?;
+    }
+    Ok(path)
+}
+
+const MCP_TIMEOUT_MS: u64 = 1_560_000;
+
+struct PluginDir { root: PathBuf }
+
+impl PluginDir {
+    fn create(state_dir: &Path, servers: &[McpServerSpec]) -> Result<Self> {
+        let root = crate::platform::create_plugin_root(state_dir)?;
+        let dir = Self { root };
+        if servers.is_empty() { return Ok(dir); }
+        let mut entries = serde_json::Map::new();
+        for server in servers {
+            let mut transport = match &server.transport {
+                McpTransport::Http { url, headers } => json!({"type": "http", "url": url, "headers": headers}),
+                McpTransport::Stdio { command, args, env } => json!({"type": "stdio", "command": command, "args": args, "env": env}),
+            };
+            transport["timeout"] = MCP_TIMEOUT_MS.into();
+            entries.insert(server.name.clone(), transport);
+        }
+        let content = serde_json::to_vec_pretty(&json!({"mcpServers": entries}))?;
+        omgui_fs::write_atomic(&dir.root.join(".mcp.json"), &content, Some(0o600))?;
+        Ok(dir)
+    }
+
+    fn path(&self) -> &Path { &self.root }
+}
+
+impl Drop for PluginDir {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); }
+}
+
+#[derive(Debug, Default)]
+struct CapabilityProbe {
+    launches: ProbeFlights<(), ()>,
+    support: AtomicU8,
+}
+
+static OMP_HELP_PROBES: LazyLock<ProbeFlights<PathBuf, Result<u8>>> = LazyLock::new(ProbeFlights::default);
+
+#[derive(Clone, Debug)]
+pub struct OmpAdapter {
+    pub config: OmpAdapterConfig,
+    probe: Arc<CapabilityProbe>,
+}
+
+enum LaunchSource<'a> {
+    New,
+    Reopen { file: &'a str, dom: &'a Dom },
+    PrepareRewind { file: &'a str, native_id: &'a str },
+}
+
+impl OmpAdapter {
+    pub fn new(config: OmpAdapterConfig) -> Self {
+        Self { config, probe: Arc::default() }
+    }
+
+    async fn detect(&self) -> Availability {
+        let mut availability = probe(&self.config.executable, &["--version"]).await;
+        let Some(executable) = availability.executable.as_deref().filter(|_| availability.is_ready()) else {
+            self.probe.support.fetch_and(PLUGIN_DIRS, Ordering::Release);
+            return availability;
+        };
+        let result = OMP_HELP_PROBES.run(executable.to_owned(), async {
+            let help = access_probe(tokio::process::Command::new(executable), "--help", &[]).await?;
+            let help = String::from_utf8_lossy(&help);
+            let mut support = delegation_support(&help, no_tools_help(&help).as_deref());
+            if help.contains("--plugin-dir") { support |= PLUGIN_DIRS; }
+            Ok(support)
+        }).await;
+        match result {
+            Ok(support) => self.probe.support.store(support | PROBED, Ordering::Release),
+            Err(failure) => {
+                self.probe.support.fetch_and(!PROBED, Ordering::Release);
+                availability.status = AvailabilityStatus::Unknown;
+                availability.detail = Some(failure.message);
+            }
+        }
+        availability
+    }
+
+    async fn launch(&self, mut config: SessionConfig, source: LaunchSource<'_>, sink: Arc<dyn PatchSink>, root: NodeId, titled: bool) -> Result<OmpSession> {
+        let (resume, expected_id) = match source {
+            LaunchSource::New => (None, None),
+            LaunchSource::Reopen { file, .. } => (Some(file), None),
+            LaunchSource::PrepareRewind { file, native_id } => (Some(file), Some(native_id)),
+        };
+        if config.app_plan {
+            config.host_tools.clear();
+            config.mcp_servers.clear();
+        }
+        if !config.disabled_tools.is_empty() {
+            config.host_tools.retain(|tool| !host_tool_disabled(&config.disabled_tools, &tool.name));
+        }
+        let probe = || omgui_rpc::proc::session_command(config.executable.as_deref().unwrap_or(&self.config.executable), &config.cwd, &config.env);
+        if config.sandbox_only {
+            Errc::PermissionDenied.reject_if(config.delegated_access.is_some(),
+                "a sandbox worker can't also be a delegated session")?;
+            Errc::PermissionDenied.reject_if(!config.mcp_servers.is_empty(),
+                "a sandbox worker can't load MCP servers")?;
+            let help = access_probe(probe(), "--help", &[]).await?;
+            Errc::Unsupported.reject_if(!sandbox_support(&String::from_utf8_lossy(&help)),
+                "OMP lacks the flags to run a sandbox-only session without native tools, extensions or MCP; update OMP")?;
+        }
+        let read_only = config.delegated_access == Some(AccessLevel::ReadOnly);
+        let permitted = if config.app_plan {
+            Errc::PermissionDenied.reject_if(config.sandbox_only || config.delegated_access.is_some(),
+                "a plan launch can't also be a sandbox worker or a delegated session")?;
+            let help = access_probe(probe(), "--help", &[]).await?;
+            let help = String::from_utf8_lossy(&help);
+            Errc::Unsupported.reject_if(!sandbox_support(&help),
+                "OMP can't launch a verified read-only plan session; update OMP")?;
+            let exact = no_tools_help(&help).is_some_and(|description| description.contains("only the built-in tools named in --tools"));
+            if exact { enabled_builtins(PLAN_READ_TOOLS, &config.disabled_tools) } else { Vec::new() }
+        } else if read_only {
+            enabled_builtins(READ_TOOLS, &config.disabled_tools)
+        } else { Vec::new() };
+        let (mut options, mcp_plugin) = self.config.spawn_options_with_mcp(&config, resume)?;
+        if config.app_plan && !permitted.is_empty() {
+            options.args.push(tools_arg(&permitted));
+        }
+        let policy_file = if config.app_plan || config.sandbox_only {
+            Some(add_config(&mut options, &self.config.state_dir, &sandbox_policy(&config.host_tools))?)
+        } else if let Some(access) = config.delegated_access {
+            Errc::Unsupported.reject_if(!config.mcp_servers.is_empty(),
+                "target_access_unsupported")?;
+            let source = config.delegation_source_cwd.as_deref();
+            Errc::Unsupported.reject_if(source.is_none() && access != AccessLevel::ReadOnly,
+                "OMP can't delegate writable access without the lead's original project folder")?;
+            let relocated = source.filter(|source| *source != config.cwd.as_path());
+            let strict = matches!(access, AccessLevel::Ask | AccessLevel::Edits);
+            let help = access_probe(probe(), "--help", &[]).await?;
+            let help = String::from_utf8_lossy(&help);
+            let no_tools = no_tools_help(&help);
+            let supported = delegation_support(&help, no_tools.as_deref());
+            Errc::Unsupported.reject_if(read_only && supported & READ_ONLY == 0,
+                "OMP can't disable native MCP, extensions and custom tools; update OMP to delegate Read Only access")?;
+            Errc::Unsupported.reject_if(access == AccessLevel::Full && supported & FULL == 0,
+                "OMP lacks the yolo session approval override; update OMP to delegate Full access")?;
+            Errc::Unsupported.reject_if(strict && supported & CAPPED_WRITES == 0,
+                "OMP lacks session approval overrides; update OMP to delegate Ask or Edits access")?;
+            let exact_reads = read_only && no_tools.is_some_and(|description| description.contains("only the built-in tools named in --tools"));
+            let settings = if strict || relocated.is_some() || exact_reads || read_only && !config.host_tools.is_empty() {
+                Some(effective_config(probe()).await?)
+            } else { None };
+            let same_policy = if let Some(source) = relocated {
+                let mut command = probe();
+                command.current_dir(source);
+                same_effective_policy(&effective_config(command).await?, settings.as_ref().expect("relocated settings were probed"))
+            } else {
+                source.is_some()
+            };
+            Errc::Unsupported.reject_if(!same_policy && !read_only,
+                "OMP can't preserve the lead's settings for tool access in this checkout; delegate in the shared project folder")?;
+            match access {
+                AccessLevel::ReadOnly => {
+                    if same_policy && exact_reads && !permitted.is_empty() && settings.as_ref().is_some_and(Json::is_object) {
+                        options.args.push(tools_arg(&permitted));
+                    }
+                    let inherited = settings.as_ref().and_then(|settings| settings["tools.approval"]["value"].as_object());
+                    let mut approvals = inherited.map(|policies| host_approvals(&config.host_tools, Some(policies), &config.disabled_tools)).unwrap_or_default();
+                    for tool in config.host_tools.iter().filter(|tool| !tool.read_only || tool.destructive) {
+                        if inherited.and_then(|policies| policies.get(&tool.name)).is_some_and(is_allow) {
+                            approvals.insert(tool.name.clone(), json!("prompt"));
+                        }
+                    }
+                    approvals.extend(config.host_tools.iter().filter(|tool| host_tool_disabled(&config.disabled_tools, &tool.name))
+                        .map(|tool| (tool.name.clone(), json!("deny"))));
+                    let cached = settings.as_ref().is_some_and(|settings| settings["tools.approvalMode"]["value"] == "always-ask-cached");
+                    let mode = if cached { "always-ask-cached" } else { "always-ask" };
+                    options.args.extend(["--approval-mode".into(), mode.into()]);
+                    Some(add_config(&mut options, &self.config.state_dir, &isolated_policy(approvals))?)
+                }
+                AccessLevel::Ask | AccessLevel::Edits => {
+                    let home = config.env.get(omgui_rpc::platform::HOME_KEY)
+                        .map(PathBuf::from).or_else(omgui_exec::paths::home);
+                    if home.and_then(|home| home.canonicalize().ok()).is_some_and(|home| config.cwd.canonicalize().is_ok_and(|cwd| cwd == home)) {
+                        return fail(Errc::Unsupported, "OMP changes its working directory at home startup; choose a project folder to delegate writable access");
+                    }
+                    let settings = settings.expect("writable settings were probed");
+                    let (mode, policy) = writable_policy(&settings, access, &config)?;
+                    options.args.extend(["--no-extensions".into(), "--no-lsp".into(), "--approval-mode".into(), mode.into()]);
+                    if access == AccessLevel::Edits {
+                        let guard = write_state_file(&self.config.state_dir, "edits-confinement.ts", include_str!("edits-confinement.ts"))?;
+                        options.args.extend(["--extension".into(), std::path::absolute(guard)?.into_os_string()]);
+                    }
+                    Some(add_config(&mut options, &self.config.state_dir, &policy)?)
+                }
+                AccessLevel::Full => None,
+            }
+        } else { None };
+        self.config.add_goal_default(probe, &mut options).await?;
+        if !config.app_plan && !config.sandbox_only && config.delegated_access.is_none() {
+            let extension = write_state_file(&self.config.state_dir, "model-refresh.ts", include_str!("model-refresh.ts"))?;
+            options.args.extend(["--extension".into(), std::path::absolute(extension)?.into_os_string()]);
+            if config.disabled_tools.is_empty() && let Some(extension) = options.jam_extension_mut()
+                && access_probe(probe(), "--version", &[]).await.as_deref().is_ok_and(crate::platform::compatible)
+            {
+                let launcher = concat!(include_str!("platform.ts"), "\n", include_str!("launch-admission.ts"), "\n", include_str!("jam-launcher.ts"));
+                *extension = write_state_file(&self.config.state_dir, "jam-launcher.ts", launcher)
+                    .ok().and_then(|path| std::path::absolute(path).ok());
+            }
+        }
+        let (client, mut events) = loop {
+            match RpcClient::start(options.clone()).await {
+                Ok(spawned) => break spawned,
+                Err(StartFailure { error: RpcError::Exited { stderr, cause: ExitCause::Other, .. }, .. }) if drop_unavailable_tools(&mut options, &stderr) => {}
+                Err(StartFailure { stage: "ready", error: RpcError::Exited { cause: ExitCause::Other, .. } }
+                    | StartFailure { stage: "spawn", error: RpcError::Io(_) }) if options.jam_extension_mut().and_then(Option::take).is_some() => {}
+                Err(StartFailure { stage, error }) => return Err(startup_error(HARNESS, stage, error)),
+            }
+        };
+        let setup = async {
+            let mut commands = vec![
+                ("set_event_filter", Command::SetEventFilter { events: None, message_updates: "delta" }),
+                ("set_subagent_subscription", Command::SetSubagentSubscription { level: "events" }),
+                ("set_ask_dialog", Command::SetAskDialog { enabled: true }),
+            ];
+            if !config.host_tools.is_empty() {
+                let tools = config.host_tools.iter().map(|tool| json!(rpc::HostTool::from(tool)));
+                commands.push(("set_host_tools", Command::SetHostTools { tools: tools.collect() }));
+            }
+            for (stage, command) in commands {
+                client.request_value(command).await.map_err(|error| (stage, error))?;
+            }
+            client.request::<rpc::SessionState>(Command::GetState).await.map_err(|error| ("get_state", error))
+        };
+        let startup = tokio::time::timeout(STARTUP_TIMEOUT, setup).await
+            .unwrap_or(Err(("startup", RpcError::StartTimeout(STARTUP_TIMEOUT))))
+            .map_err(|(stage, error)| startup_error(HARNESS, stage, error))
+            .and_then(|state| {
+                Errc::Conflict.reject_if(expected_id.is_some_and(|id| state.session_id != id),
+                    "omp opened a different native session; the rewind was not sent")?;
+                Ok(state)
+            });
+        let kill_on_failure = startup.is_ok();
+        let initialized = async {
+            let state = startup?;
+            if config.sandbox_only || config.app_plan || read_only {
+                let (missing, unexpected) = if config.app_plan {
+                    ("Plan mode's read-only roster", "in Plan mode, which allows only read tools")
+                } else if config.sandbox_only {
+                    ("a sandbox worker's tool isolation", "to a sandbox-only worker")
+                } else {
+                    ("a delegated read-only session's tool roster", "to a read-only delegated session; delegate from the lead's project folder with a current OMP so it can be limited to read tools")
+                };
+                let dumped = state.extra.get("dumpTools").and_then(Json::as_array)
+                    .ok_or_else(|| err(Errc::Unsupported, format!("OMP didn't report its active tools, so {missing} can't be verified")))?;
+                let hosts: &[ToolSpec] = if config.app_plan { &[] } else { &config.host_tools };
+                if let Some(name) = unexpected_tool(dumped, &permitted, hosts, config.sandbox_only) {
+                    return fail(Errc::PermissionDenied, format!("OMP offered `{name}` {unexpected}"));
+                }
+            }
+            let live_voice = audio::probe(&client).await;
+            let reopened = if let LaunchSource::Reopen { file, dom } = source {
+                let rows = if let Some(entry) = dom.root().and_then(|r| r.str_attr(X_REWIND_ENTRY)).filter(|s| !s.is_empty()) {
+                    let tree = OmpSession::verify_navigation(&client, entry, None).await
+                        .map_err(|error| match error { NavigationError::Unchanged(e) | NavigationError::Unknown(e) => e })?;
+                    Some(branch_todos(&tree)?)
+                } else if let Some(rows) = state.extra.get("todoPhases").and_then(todo::phases) {
+                    Some(rows)
+                } else {
+                    let path = config.cwd.join(state.session_file.as_deref().unwrap_or(file));
+                    tokio::fs::read_to_string(path).await.ok().and_then(|text| native::todo_snapshot(&text))
+                };
+                Some((dom, rows))
+            } else { None };
+            Ok((state, live_voice, reopened))
+        }.await;
+        let (state, live_voice, reopened) = match initialized {
+            Ok(ready) => ready,
+            Err(error) => {
+                drop(events);
+                if kill_on_failure { client.kill(); }
+                client.shutdown(self.config.shutdown_grace).await;
+                return Err(error);
+            }
+        };
+        let w = DomWriter::new(&*sink);
+        if !state.session_id.is_empty() {
+            w.set(root, attr::NATIVE_ID, state.session_id.as_str())?;
+        }
+        w.set_if_some(root, X_SESSION_FILE, state.session_file.as_deref())?;
+        if let Some(model) = &state.model {
+            w.set(root, attr::MODEL, model.selector())?;
+        }
+        w.set_if_some(root, attr::EFFORT, state.configured_effort())?;
+        let initial = if state.is_streaming { SessionState::Running } else { SessionState::Idle };
+        let queue = state.queued_messages;
+        let mut mapper = Mapper::new(root).titled(titled || config.named);
+        mapper.native_output_scope = state.session_id;
+        if let Some((dom, rows)) = reopened {
+            w.set(root, COMMANDS_SINCE, dom.next_id())?;
+            if let Some(rows) = rows {
+                todo::replace(&w, root, rows)?;
+            }
+        }
+        let mapper = Mutex::new(mapper);
+        let shared = Arc::new(Shared {
+            sink, mapper, state: watch::Sender::new(initial), failure: OnceLock::new(), client: Arc::downgrade(&client),
+            prompt_delivery: Mutex::default(),
+            shell: Arc::default(),
+            active_shell: Mutex::default(),
+        });
+        let session_events = config.session_events.take();
+        if let (Some(queue), Some(tx)) = (queue, &session_events) {
+            let _ = tx.send(SessionEvent::QueueUpdate { steering: queue.steering, follow_up: queue.follow_up });
+        }
+        let reader = shared.clone();
+        let reader = tokio::spawn(async move {
+            let reason = loop {
+                let Some(incoming) = events.recv().await else { break "omp stopped sending events".to_owned() };
+                if let Incoming::Exited { .. } = &incoming {
+                    break reader.client.upgrade().and_then(|client| client.disconnect_reason())
+                        .unwrap_or_else(|| "omp stopped sending events".to_owned());
+                }
+                if let Err(error) = reader.feed(incoming, &session_events) {
+                    if let Some(client) = reader.client.upgrade() { client.kill(); }
+                    break format!("OMGUI requested shutdown because omp event handling failed: {error}");
+                }
+            };
+            drop(events);
+            reader.finish(reason, session_events).await
+        });
+        let approval_mode = self.config.ordinary_approval(&config).map(str::to_owned);
+        Ok(OmpSession { client, shared, reader: tokio::sync::Mutex::new(Some(reader)), session_id: config.session_id, changes: tokio::sync::Mutex::new(()), shutdown_grace: self.config.shutdown_grace, transcripts: Mutex::default(), live_voice, approval_mode, plan_only: config.app_plan, _policy_file: policy_file, _mcp_plugin: mcp_plugin })
+    }
+}
+
+#[async_trait]
+impl Adapter for OmpAdapter {
+    fn harness(&self) -> &'static str {
+        HARNESS
+    }
+
+    async fn availability(&self) -> Availability {
+        self.detect().await
+    }
+
+    async fn picker_availability(&self) -> Availability {
+        probe(&self.config.executable, &["--version"]).await
+    }
+
+    async fn ensure_capabilities(&self) {
+        if self.probe.support.load(Ordering::Acquire) & PROBED != 0 { return; }
+        self.probe.launches.run((), async {
+            if self.probe.support.load(Ordering::Acquire) & PROBED != 0 { return; }
+            let availability = self.detect().await;
+            if !availability.is_ready() {
+                tracing::warn!(detail = availability.detail.as_deref().unwrap_or_default(), "could not detect OMP capabilities; launching with root-only tools");
+            }
+        }).await;
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        let mut features = vec![Feature::Rewind, Feature::Compaction, Feature::ClearContext, Feature::CancelSubagent, Feature::SessionOptions, Feature::Shell, Feature::Subagents, Feature::SubagentMessages, Feature::OmpTools, Feature::AdvisorRules, Feature::RewindInPlace, Feature::SessionExtras, Feature::LiveVoice];
+        if self.probe.support.load(Ordering::Acquire) & PLUGIN_DIRS != 0 { features.push(Feature::McpPluginDirs); }
+        Capabilities {
+            model_switch: ModelSwitch::PerCall, context_delivery: vec![ContextDelivery::SystemPrompt],
+            host_tools: true, sandbox_only: true, queue_mid_turn: true, effort: true, import: true, export: true,
+            ..Capabilities::interactive(features, &[DecisionKind::Plan, DecisionKind::Form])
+        }
+    }
+
+    fn delegation_access(&self) -> &'static [AccessLevel] {
+        let supported = self.probe.support.load(Ordering::Relaxed);
+        match (supported & READ_ONLY != 0, supported & CAPPED_WRITES != 0, supported & FULL != 0) {
+            (true, true, _) => &AccessLevel::ALL,
+            (false, true, _) => &[AccessLevel::Ask, AccessLevel::Edits, AccessLevel::Full],
+            (true, false, true) => &[AccessLevel::ReadOnly, AccessLevel::Full],
+            (true, false, false) => &[AccessLevel::ReadOnly],
+            (false, false, true) => &[AccessLevel::Full],
+            (false, false, false) => &[],
+        }
+    }
+
+    fn can_be_delegation_target(&self) -> bool { true }
+
+    async fn start(&self, config: SessionConfig, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
+        let root = insert_root(&DomWriter::new(&*sink), HARNESS, &config)?;
+        Ok(Box::new(self.launch(config, LaunchSource::New, sink, root, false).await?))
+    }
+
+    async fn resume(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
+        let (root, file, titled) = session_file(dom)?;
+        omgui_codec::ledger::cancel_stale(dom, &DomWriter::new(&*sink))?;
+        Ok(Box::new(self.launch(config, LaunchSource::Reopen { file, dom }, sink, root, titled).await?))
+    }
+
+    async fn resume_for_rewind(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
+        let (root, file, titled) = session_file(dom)?;
+        let native_id = dom.get(root).and_then(|node| node.str_attr(attr::NATIVE_ID)).filter(|id| !id.is_empty())
+            .ok_or_else(|| err(Errc::NotFound, "The session has no recorded native omp ID"))?;
+        let source = LaunchSource::PrepareRewind { file, native_id };
+        Ok(Box::new(self.launch(config, source, sink, root, titled).await?))
+    }
+
+    async fn fork(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
+        let (root, file, titled) = session_file(dom)?;
+        let session = self.launch(config, LaunchSource::Reopen { file, dom }, sink, root, titled).await?;
+        if session.client.request::<CancellationResult>(Command::Fork { entry_id: None }).await?.cancelled {
+            return fail(Errc::Protocol, "omp cancelled fork");
+        }
+        let state = session.client.request::<rpc::SessionState>(Command::GetState).await?;
+        let w = DomWriter::new(&*session.shared.sink);
+        w.set_if_some(root, X_SESSION_FILE, state.session_file)?;
+        if !state.session_id.is_empty() {
+            w.set(root, attr::NATIVE_ID, state.session_id.as_str())?;
+            session.shared.mapper.locked().native_output_scope = state.session_id;
+        }
+        Ok(Box::new(session))
+    }
+
+    fn import(&self, native_path: &Path, sink: &dyn PatchSink) -> Result<()> {
+        native::import(native_path, sink, &self.config.node)?;
+        DomWriter::new(sink).set(NodeId(1), X_SESSION_FILE, native_path.to_string_lossy().into_owned())
+    }
+
+    fn export(&self, dom: &Dom, out: &Path) -> Result<()> {
+        Ok(std::fs::write(out, native::export_string(dom)?)?)
+    }
+}
+
+fn session_file(dom: &Dom) -> Result<(NodeId, &str, bool)> {
+    let root = dom.root().ok_or_else(|| err(Errc::Parse, "missing session root"))?;
+    let file = root.str_attr(X_SESSION_FILE).ok_or_else(|| err(Errc::Parse, format!("resuming omp needs the native session file in {X_SESSION_FILE}")))?;
+    Ok((root.id, file, root.str_attr(attr::TITLE).is_some_and(|title| !title.trim().is_empty())))
+}
+
+fn harness_model(model: ModelInfo) -> HarnessModel {
+    let id = model.selector();
+    let efforts = model.extra.get("thinking").and_then(|t| t.get("efforts")).and_then(Json::as_array).filter(|_| model.reasoning);
+    let efforts = efforts.into_iter().flatten().filter_map(|l| l.as_str().map(str::to_owned)).collect();
+    let name = if model.name.is_empty() { model.id } else { model.name };
+    HarnessModel { id, name, provider: model.provider, efforts }
+}
+
+fn picker_model(row: RpcModelPickerRow) -> HarnessModel {
+    let id = if row.provider.is_empty() { row.id.clone() } else { format!("{}/{}", row.provider, row.id) };
+    let name = if row.name.is_empty() { row.id } else { row.name };
+    HarnessModel { id, name, provider: row.provider, efforts: row.thinking }
+}
+
+use omgui_core_api::schema::native_attr::OMP_REWIND_ENTRY as X_REWIND_ENTRY;
+
+enum NavigationError {
+    Unchanged(Error),
+    Unknown(Error),
+}
+
+fn tree_entry<'a>(nodes: &'a [Json], id: &str, mut path: Option<&mut Vec<&'a Json>>) -> Option<&'a Json> {
+    nodes.iter().find_map(|node| {
+        let entry = if path.is_some() { &node["entry"] } else { node.get("entry")? };
+        let found = if entry["id"] == id {
+            entry
+        } else {
+            tree_entry(node["children"].as_array()?, id, path.as_deref_mut())?
+        };
+        if let Some(path) = path.as_deref_mut() {
+            path.push(entry);
+        }
+        Some(found)
+    })
+}
+
+fn nullable_id(value: Option<&Json>) -> Option<Option<&str>> {
+    match value? {
+        Json::Null => Some(None),
+        Json::String(id) => Some(Some(id)),
+        _ => None,
+    }
+}
+
+fn branch_leaf_to_root<'a>(tree: &'a [Json], leaf_id: &str) -> Option<Vec<&'a Json>> {
+    let mut path = Vec::new();
+    tree_entry(tree, leaf_id, Some(&mut path))?;
+    Some(path)
+}
+
+fn branch_todos(data: &Json) -> Result<Vec<OmpRewindTodo>> {
+    let invalid = || err(Errc::Protocol, "omp did not provide its active todo branch");
+    let Some(leaf) = nullable_id(data.get("leafId")).ok_or_else(invalid)? else { return Ok(Vec::new()) };
+    let entries = data["tree"].as_array().and_then(|tree| branch_leaf_to_root(tree, leaf)).ok_or_else(invalid)?;
+    Ok(entries.into_iter().filter_map(Json::as_object).find_map(todo::entry_snapshot).unwrap_or_default())
+}
+
+fn branch_user_messages<'a>(tree: &'a [Json], leaf_id: &str) -> impl Iterator<Item = (&'a str, Cow<'a, str>)> {
+    branch_leaf_to_root(tree, leaf_id).into_iter().flatten().rev().filter_map(|e| {
+        if e["type"].as_str() != Some("message") || e["message"]["role"].as_str() != Some("user") { return None }
+        let text = match &e["message"]["content"] {
+            Json::String(s) => Cow::Borrowed(s.as_str()),
+            Json::Array(parts) => Cow::Owned(parts.iter().filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str()).collect()),
+            _ => return None,
+        };
+        (!text.is_empty()).then_some((e["id"].as_str()?, text))
+    })
+}
+
+const RENAME_ACK: Duration = Duration::from_secs(30);
+const DICTATION_DEADLINE: Duration = Duration::from_secs(600);
+const SETTLE_GRACE: Duration = Duration::from_millis(500);
+pub(super) const CONTEXT_CLEARED: &str = "Context cleared";
+
+struct PromptDelivery {
+    id: String,
+    reply: tokio::sync::oneshot::Sender<Result<(), DeliveryError>>,
+}
+
+type SessionEvents = Option<tokio::sync::mpsc::UnboundedSender<SessionEvent>>;
+
+struct Shared {
+    sink: Arc<dyn PatchSink>,
+    mapper: Mutex<Mapper>,
+    state: watch::Sender<SessionState>,
+    failure: OnceLock<String>,
+    client: std::sync::Weak<RpcClient>,
+    prompt_delivery: Mutex<Option<PromptDelivery>>,
+    shell: Arc<tokio::sync::RwLock<()>>,
+    active_shell: Mutex<ShellState>,
+}
+
+impl Shared {
+    fn feed(self: &Arc<Self>, incoming: Incoming, events: &SessionEvents) -> Result<()> {
+        use Incoming::Event as Frame;
+        let event = match incoming {
+            Frame(Event::QueueUpdate { steering, follow_up }) => SessionEvent::QueueUpdate { steering, follow_up },
+            Frame(Event::DictationState { capture_id, state }) => SessionEvent::DictationState { capture_id, state },
+            Frame(Event::DictationTranscript { capture_id, text }) => SessionEvent::DictationTranscript { capture_id, text },
+            Frame(Event::DictationEnd { capture_id, text, error }) => SessionEvent::DictationEnd { capture_id, text, error },
+            Frame(Event::BtwRecord { record }) => SessionEvent::BtwRecord(record),
+            Frame(Event::BtwDelta { record_id, delta }) => SessionEvent::BtwDelta { record_id, delta },
+            Frame(Event::Notice { message, source, .. }) if source.as_deref() == Some("btw-history") => SessionEvent::Notice(message),
+            Frame(Event::Unknown(raw)) if raw["type"] == "response" => {
+                if let Some((id, response)) = rpc::prompt_response(&raw) {
+                    self.acknowledge_prompt(id, response);
+                }
+                return Ok(());
+            }
+            other => return self.feed_input(other),
+        };
+        if let Some(tx) = events {
+            let _ = tx.send(event);
+        }
+        Ok(())
+    }
+
+    fn feed_input(self: &Arc<Self>, input: Incoming) -> Result<()> {
+        let replies = match &input {
+            Incoming::Event(Event::PromptResult { id: Some(id), .. }) => {
+                let mut pending = self.prompt_delivery.locked();
+                let delivery = pending.take_if(|delivery| delivery.id == *id);
+                let result = self.update(|mapper, w| {
+                    if delivery.is_some() {
+                        let _ = w.set(mapper.session(), X_REWIND_ENTRY, "");
+                    }
+                    mapper.apply(Input::Frame(input), w)
+                });
+                if let Some(delivery) = delivery {
+                    let _ = delivery.reply.send(result.as_ref().map(|_| ()).map_err(|error| DeliveryError::Uncertain(error.clone())));
+                }
+                result?
+            }
+            _ => self.update(|mapper, w| mapper.apply(Input::Frame(input), w))?,
+        };
+        if let Some(client) = self.client.upgrade() {
+            for Reply { response, .. } in replies {
+                if let Err(error) = client.respond_ui(&response) && error.errc() != Errc::Closed {
+                    return Err(error.into());
+                }
+            }
+        }
+        self.rename_if_due();
+        Ok(())
+    }
+
+    fn acknowledge_prompt(self: &Arc<Self>, id: &str, response: Result<PromptAck, RpcError>) {
+        let mut pending = self.prompt_delivery.locked();
+        let Some(delivery) = pending.take_if(|delivery| delivery.id == id) else { return };
+        let rejected = matches!(&response, Err(RpcError::Command { .. }));
+        let result = self.update(|mapper, w| match response {
+            Ok(ack) => {
+                let _ = w.set(mapper.session(), X_REWIND_ENTRY, "");
+                mapper.acknowledge_prompt(w, id, ack.agent_invoked)
+            }
+            Err(error) => {
+                mapper.withdraw(w, id)?;
+                Err(error.into())
+            }
+        });
+        let _ = delivery.reply.send(result.map_err(|error| {
+            if rejected { DeliveryError::Rejected(error) } else { DeliveryError::Uncertain(error) }
+        }));
+        drop(pending);
+        self.rename_if_due();
+    }
+
+    fn available_prompt_slot(&self) -> Result<std::sync::MutexGuard<'_, Option<PromptDelivery>>, DeliveryError> {
+        let pending = self.prompt_delivery.locked();
+        if *self.state.borrow() == SessionState::Closed {
+            return Err(DeliveryError::Rejected(self.closed()));
+        }
+        if pending.is_some() {
+            return Err(DeliveryError::Rejected(err(Errc::Busy, "omp has not acknowledged the previous prompt; retry once it responds")));
+        }
+        Ok(pending)
+    }
+
+    fn update<T>(&self, f: impl FnOnce(&mut Mapper, &DomWriter) -> Result<T>) -> Result<T> {
+        let mut mapper = self.mapper.locked();
+        let result = f(&mut mapper, &DomWriter::new(&*self.sink));
+        if *self.state.borrow() != SessionState::Closed {
+            self.state.send_replace(mapper.state());
+        }
+        result
+    }
+
+    fn rename_if_due(self: &Arc<Self>) {
+        if self.prompt_delivery.locked().is_some() || !self.mapper.locked().take_rename() {
+            return;
+        }
+        let Some(client) = self.client.upgrade() else { return };
+        let shared = Arc::clone(self);
+        tokio::spawn(async move {
+            let command = Command::Prompt { message: RENAME.into(), images: Vec::new(), streaming_behavior: None };
+            let error = match tokio::time::timeout(RENAME_ACK, client.request::<PromptAck>(command)).await {
+                Ok(Ok(_)) => return,
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => format!("no answer in {RENAME_ACK:?}"),
+            };
+            tracing::debug!(%error, "omp did not title the session");
+            shared.mapper.locked().rename_failed();
+        });
+    }
+
+    async fn finish(&self, message: String, events: SessionEvents) -> Result<()> {
+        let _shell = self.shell.write().await;
+        let mut pending = self.prompt_delivery.locked();
+        let mut mapper = self.mapper.locked();
+        let settled = mapper.settle(&DomWriter::new(&*self.sink));
+        if let Err(error) = &settled {
+            tracing::warn!(%error, "could not settle the omp journal");
+        }
+        let message = self.failure.get_or_init(|| message);
+        self.state.send_replace(SessionState::Closed);
+        drop(events);
+        if let Some(delivery) = pending.take() {
+            let _ = delivery.reply.send(Err(DeliveryError::Uncertain(err(Errc::Closed, message))));
+        }
+        settled
+    }
+
+    fn closed(&self) -> Error {
+        self.failure.get().cloned().map_or_else(|| err(Errc::Closed, "the omp session is closed"), |msg| err(Errc::Protocol, msg))
+    }
+
+    fn write(&self, set: impl FnOnce(&DomWriter, NodeId) -> Result<()>) -> Result<()> {
+        let session = self.mapper.locked().session();
+        set(&DomWriter::new(&*self.sink), session)
+    }
+}
+
+pub struct OmpSession {
+    client: Arc<RpcClient>,
+    session_id: String,
+    changes: tokio::sync::Mutex<()>,
+    shared: Arc<Shared>,
+    reader: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Result<()>>>>,
+    shutdown_grace: Duration,
+    transcripts: Mutex<HashMap<String, Arc<tokio::sync::Mutex<ChildTranscript>>>>,
+    live_voice: bool,
+    approval_mode: Option<String>,
+    plan_only: bool,
+    _policy_file: Option<tempfile::NamedTempFile>,
+    _mcp_plugin: Option<PluginDir>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ShellState {
+    #[default]
+    Idle,
+    Running(NodeId),
+    AbortRequested(NodeId),
+}
+
+fn finish_shell(writer: DomWriter, node: NodeId, outcome: Result<BashResult>) -> Result<()> {
+    let status = match &outcome {
+        Ok(result) if result.cancelled => JobStatus::Cancelled,
+        Ok(result) if result.exit_code.is_some_and(|code| code != 0) => JobStatus::Error,
+        Ok(_) => JobStatus::Done,
+        Err(error) if matches!(error.code, Errc::Closed | Errc::Cancelled) => JobStatus::Cancelled,
+        Err(_) => JobStatus::Error,
+    };
+    let details = outcome.and_then(|result| {
+        if !result.output.is_empty() {
+            writer.append(node, result.output)?;
+        }
+        if let Some(code) = result.exit_code {
+            writer.set(node, "exit_code", i64::from(code))?;
+        }
+        Ok(())
+    });
+    writer.close(node, status)?;
+    details
+}
+
+#[derive(Default)]
+struct ChildTranscript {
+    next_byte: u64,
+    records: String,
+    dom: Option<Dom>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubagentMessages {
+    next_byte: u64,
+    reset: bool,
+    entries: Vec<Json>,
+}
+
+fn prompt_message<'a>(text: impl Into<Cow<'a, str>>, files: &[String]) -> Cow<'a, str> {
+    let mut text = text.into();
+    for (index, path) in files.iter().enumerate() {
+        let text = text.to_mut();
+        text.push_str(if index == 0 { "\n\n" } else { " " });
+        text.push_str(&mention(path));
+    }
+    text
+}
+
+impl OmpSession {
+    async fn request<T: DeserializeOwned>(&self, command: Command) -> Result<T> {
+        Ok(self.open()?.request(command).await?)
+    }
+
+    async fn dictation<T: DeserializeOwned>(&self, command: Command) -> Result<T> {
+        match tokio::time::timeout(DICTATION_DEADLINE, self.open()?.request(command)).await {
+            Ok(result) => result.map_err(Error::from),
+            Err(_) => fail(Errc::Timeout, format!("omp didn't answer dictation within {DICTATION_DEADLINE:?}")),
+        }
+    }
+
+    async fn read_rewind_tree(client: &RpcClient) -> Result<Json> {
+        Ok(tokio::time::timeout(Duration::from_secs(10), client.request_value(Command::GetTree)).await
+            .map_err(|_| err(Errc::Timeout, "omp did not provide its active tree"))??)
+    }
+
+    async fn rewind_entry(&self, binding: &RewindBinding, source: &Dom, user_index: usize, text: &str) -> Result<(String, Json)> {
+        Errc::InvalidArgument.reject_if(!binding.matches_session(source, &self.session_id),
+            "The rewind belongs to a different session or operation")?;
+        match self.state() {
+            SessionState::Idle => {}
+            SessionState::Closed => return Err(self.shared.closed()),
+            _ => return fail(Errc::Busy, "Wait for the omp turn to finish before rewinding"),
+        }
+        Errc::Busy.reject_if(self.shared.prompt_delivery.locked().is_some(),
+            "Wait for omp to acknowledge the previous prompt before rewinding")?;
+        let selected = rewind_prompt(binding, source, text)?;
+        let entry = native::message_entry_id(selected)?;
+        let files = DraftAttachments::from_message(selected)?.files;
+        let message = prompt_message(Prompt::model_text_from_message(selected), &files);
+        let data = Self::read_rewind_tree(&self.client).await?;
+        let leaf = data["leafId"].as_str().ok_or_else(|| err(Errc::NotFound, "no active leaf"))?;
+        let (id, _) = branch_user_messages(data["tree"].as_array().map_or(&[], Vec::as_slice), leaf)
+            .nth(user_index).filter(|(id, native_text)| native_text.as_ref() == message.as_ref() && entry.as_deref().is_none_or(|entry| entry == *id))
+            .ok_or_else(|| err(Errc::NotFound, "The selected prompt did not match the active omp branch"))?;
+        Ok((id.to_owned(), data))
+    }
+
+    async fn verify_navigation(client: &RpcClient, entry: &str, before: Option<Json>) -> Result<Json, NavigationError> {
+        use NavigationError::{Unchanged, Unknown};
+        let restoring = before.is_none();
+        let before = match before {
+            Some(before) => before,
+            None => Self::read_rewind_tree(client).await.map_err(Unchanged)?,
+        };
+        let old_leaf = nullable_id(before.get("leafId")).ok_or_else(|| Unchanged(err(Errc::Protocol, "omp did not report its active leaf")))?;
+        let target = before["tree"].as_array().and_then(|tree| tree_entry(tree, entry, None))
+            .filter(|entry| entry["type"] == "message" && entry["message"]["role"] == "user")
+            .ok_or_else(|| Unchanged(err(Errc::NotFound, "omp did not report the selected user entry")))?;
+        let parent = nullable_id(target.get("parentId"))
+            .ok_or_else(|| Unchanged(err(Errc::Protocol, "omp did not report the selected entry's parent")))?;
+        if restoring && old_leaf == parent {
+            return Ok(before);
+        }
+        let request = client.request_value(Command::NavigateTree { entry_id: entry.to_owned() });
+        let response = match tokio::time::timeout(Duration::from_secs(10), request).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) if matches!(error.code(), Some("entry_not_found" | "session_busy")) => return Err(Unchanged(error.into())),
+            Ok(Err(error)) => return Err(Unknown(error.into())),
+            Err(_) => return Err(Unknown(err(Errc::Timeout, "omp did not acknowledge the requested rewind"))),
+        };
+        let Some(cancelled) = response["cancelled"].as_bool() else {
+            return Err(Unknown(err(Errc::Protocol, "omp did not confirm the requested rewind")));
+        };
+        let after = Self::read_rewind_tree(client).await.map_err(Unknown)?;
+        let leaf = nullable_id(after.get("leafId"));
+        if cancelled && leaf == Some(old_leaf) {
+            return Err(Unchanged(err(Errc::Cancelled, "omp cancelled the requested rewind")));
+        }
+        if !cancelled && response["aborted"] != true && leaf == Some(parent) {
+            return Ok(after);
+        }
+        Err(Unknown(err(Errc::Protocol, "omp did not verify the selected rewind point as its active leaf")))
+    }
+
+    fn unknown_rewind(&self, error: Error) -> RewindOutcome {
+        self.client.kill();
+        self.shared.state.send_replace(SessionState::Closed);
+        RewindOutcome::Unknown(error)
+    }
+
+    async fn send_prompt(&self, prompt: Prompt, expected_turn: Option<NodeId>) -> Result<(), DeliveryError> {
+        drop(self.shared.available_prompt_slot()?);
+        let mut images = Vec::new();
+        let mut remaining_image_bytes = 20 * 1024 * 1024;
+        for attachment in &prompt.attachments {
+            if let Some((mime, data)) = omgui_codec::attachment::image_base64(attachment, &mut remaining_image_bytes).await.map_err(DeliveryError::Rejected)? {
+                images.push(ImageContent { data, mime_type: mime.into() });
+            }
+        }
+        let response = {
+            let _change = self.changes.lock().await;
+            let mut pending = self.shared.available_prompt_slot()?;
+            let id = self.client.reserve_prompt_id();
+            let message = prompt_message(prompt.model_text(), &prompt.editor_files.files).into_owned();
+            let (reply, response) = tokio::sync::oneshot::channel();
+            let sent = self.shared.update(|mapper, w| {
+                let state = mapper.state();
+                if expected_turn.is_some_and(|turn| mapper.turn() != Some(turn) || state != SessionState::Running) {
+                    return Ok(false);
+                }
+                let streaming_behavior = (state != SessionState::Idle).then_some("steer");
+                mapper.apply(Input::Sent { id: id.clone(), prompt }, w)?;
+                if let Err(error) = self.client.send_prompt_as(&id, message, images, streaming_behavior) {
+                    mapper.withdraw(w, &id)?;
+                    return Err(error.into());
+                }
+                Ok(true)
+            }).map_err(DeliveryError::Uncertain)?;
+            if !sent {
+                return Err(DeliveryError::Rejected(err(Errc::Busy, "The selected OMP turn is no longer running")));
+            }
+            *pending = Some(PromptDelivery { id, reply });
+            response
+        };
+        response.await.map_err(|_| DeliveryError::Uncertain(self.shared.closed()))?
+    }
+
+    fn open(&self) -> Result<&RpcClient> {
+        match self.state() {
+            SessionState::Closed => Err(self.shared.closed()),
+            _ => Ok(&self.client),
+        }
+    }
+}
+
+#[async_trait]
+impl HarnessSession for OmpSession {
+    async fn send(&self, prompt: Prompt) -> Result<()> {
+        self.send_with_delivery(prompt).await.map_err(DeliveryError::into_error)
+    }
+
+    async fn send_with_delivery(&self, prompt: Prompt) -> Result<(), DeliveryError> {
+        self.send_prompt(prompt, None).await
+    }
+
+    async fn steer_with_delivery(&self, turn: NodeId, prompt: Prompt) -> Result<(), DeliveryError> {
+        self.send_prompt(prompt, Some(turn)).await
+    }
+
+    async fn deliver_recovered(&self, input: RecoveredInput) -> Result<(), DeliveryError> {
+        match input {
+            RecoveredInput::Prompt(prompt) => self.send_prompt(prompt, None).await,
+            RecoveredInput::Shell { command, exclude } => self.shell(command, exclude).await.map_err(|error| match error.code {
+                Errc::Rejected | Errc::Busy | Errc::Unsupported => DeliveryError::Rejected(error),
+                _ => DeliveryError::Uncertain(error),
+            }),
+        }
+    }
+
+    async fn interrupt(&self) -> Result<()> {
+        self.open()?;
+        let abort = {
+            let mut active = self.shared.active_shell.locked();
+            if let ShellState::Running(node) = *active {
+                let reply = self.client.begin_request_as(self.client.reserve_id(), Command::AbortBash)?;
+                *active = ShellState::AbortRequested(node);
+                Some((node, reply))
+            } else {
+                None
+            }
+        };
+        if let Some((node, reply)) = abort {
+            let shared = self.shared.clone();
+            tokio::spawn(async move {
+                let result = reply.await;
+                if matches!(&result, Err(RpcError::Command { .. })) {
+                    let mut active = shared.active_shell.locked();
+                    if *active == ShellState::AbortRequested(node) {
+                        *active = ShellState::Running(node);
+                    }
+                }
+                result
+            }).await.map_err(|error| err(Errc::Internal, format!("omp shell abort task failed: {error}")))??;
+        }
+        if self.state() == SessionState::Idle {
+            return Ok(());
+        }
+        let mark = self.shared.mapper.locked().mark();
+        let restored = self.client.request::<RestoredQueue>(Command::AbortAndRestoreQueue).await?;
+        let text = restored.steering.into_iter().chain(restored.follow_up).map(|m| m.text).filter(|text| !text.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
+        if !text.is_empty() {
+            self.shared.write(|w, session| w.insert(session, ElementKind::Ext, [(attr::HARNESS, HARNESS), (attr::TYPE, "restore_editor_text")], text).map(drop))?;
+        }
+        let settled = self.client.request::<rpc::SessionState>(Command::GetState).await.is_ok_and(|s| s.is_settled.unwrap_or(!s.is_streaming));
+        let stuck = settled && tokio::time::timeout(SETTLE_GRACE, self.wait_idle()).await.is_err();
+        if stuck {
+            self.shared.update(|mapper, w| mapper.cancel_turn(w, &mark))?;
+        }
+        tracing::info!(settled, stuck, "omp interrupt");
+        Ok(())
+    }
+
+    async fn answer(&self, decision: NodeId, answer: Answer) -> Result<()> {
+        self.open()?;
+        let Some(Reply { response, steer }) = self.shared.update(|mapper, w| mapper.answer(decision, &answer, w))? else { return Ok(()) };
+        self.client.respond_ui(&response)?;
+        if let Some(steer) = steer {
+            self.client.request_value(Command::Steer { message: steer }).await?;
+        }
+        Ok(())
+    }
+
+    async fn set_model(&self, selection: ModelSelection) -> Result<()> {
+        self.open()?;
+        let split = omgui_settings_api::selector::split_model(&selection.model);
+        let (provider, model) = split.ok_or_else(|| err(Errc::InvalidArgument, format!("model `{}` isn't a provider/model selector", selection.model)))?;
+        let model: ModelInfo = self.client.request(Command::SetModel { provider: provider.into(), model_id: model.into(), role: selection.role }).await?;
+        self.shared.write(|w, session| w.set(session, attr::MODEL, model.selector()))
+    }
+
+    fn effective_approval_mode(&self) -> Option<String> { self.approval_mode.clone() }
+
+    async fn models(&self) -> Result<Vec<HarnessModel>> {
+        match self.open()?.request::<RpcModelPickerResult>(Command::GetModelPicker { query: None, limit: Some(10_000) }).await {
+            Ok(picker) if picker.total <= picker.rows.len() => return Ok(picker.rows.into_iter().map(picker_model).collect()),
+            Ok(_) => {}
+            Err(RpcError::Command { message, .. }) if message.contains("Unknown command") => {}
+            Err(err) => return Err(err.into()),
+        }
+        Ok(self.client.request::<rpc::Models>(Command::GetAvailableModels).await?.models.into_iter().map(harness_model).collect())
+    }
+
+    async fn set_effort(&self, effort: String) -> Result<()> {
+        self.open()?.request_value(Command::SetThinkingLevel { level: effort.clone() }).await?;
+        self.shared.write(|w, session| w.set(session, attr::EFFORT, effort))
+    }
+
+    async fn compact(&self, instructions: Option<String>) -> Result<()> {
+        self.request::<CompactionResult>(Command::Compact { custom_instructions: instructions }).await.map(drop)
+    }
+
+    async fn rename(&self, name: String) -> Result<()> {
+        self.open()?.request_value(Command::SetSessionName { name }).await.map(drop).map_err(Error::from)
+    }
+
+    async fn clear_context(&self) -> Result<()> {
+        self.open()?.request_value(Command::ClearContext).await?;
+        self.shared.write(|w, session| w.insert(session, ElementKind::Compaction, std::iter::empty::<(&str, Value)>(), CONTEXT_CLEARED).map(drop))
+    }
+
+    async fn cancel_subagent(&self, id: &str) -> Result<bool> {
+        Ok(self.request::<CancellationResult>(Command::CancelSubagent { subagent_id: id.into() }).await?.cancelled)
+    }
+
+    fn plan_only(&self) -> bool { self.plan_only }
+
+    fn native_worker_access(&self) -> &'static [AccessLevel] {
+        if self.plan_only || self.open().is_err() { &[] } else { self.client.native_worker_access() }
+    }
+
+    async fn start_native_worker(&self, config: NativeWorkerConfig, tools: Vec<ToolSpec>) -> Result<NativeWorkerStatus> {
+        if self.plan_only { return fail(Errc::PermissionDenied, "Plan mode can't start native workers"); }
+        self.open()?.start_native_worker(config, tools).await
+    }
+
+    async fn native_worker_status(&self, attempt_id: &str) -> Result<NativeWorkerStatus> {
+        self.open()?.native_worker_status(attempt_id).await
+    }
+
+    async fn cancel_native_worker(&self, attempt_id: &str) -> Result<NativeWorkerStatus> {
+        self.open()?.cancel_native_worker(attempt_id).await
+    }
+
+    async fn promote_queued(&self, message: String) -> Result<bool> {
+        Ok(self.request::<PromoteQueuedResult>(Command::PromoteQueuedMessage { message }).await?.promoted)
+    }
+
+    async fn remove_queued(&self, message: String, queue: QueueKind) -> Result<bool> {
+        Ok(self.request::<RemoveQueuedResult>(Command::RemoveQueuedMessage { message, queue }).await?.removed)
+    }
+
+    async fn btw(&self, question: String, record_id: Option<String>) -> Result<BtwRecord> {
+        Ok(self.request::<rpc::BtwResult>(Command::Btw { question, record_id }).await?.record)
+    }
+
+    async fn btw_cancel(&self, record_id: Option<String>) -> Result<bool> {
+        Ok(self.request::<rpc::BtwCancelResult>(Command::BtwCancel { record_id }).await?.cancelled)
+    }
+
+    async fn btw_history(&self) -> Result<Vec<BtwRecord>> {
+        Ok(self.request::<rpc::BtwHistory>(Command::GetBtwHistory).await?.records)
+    }
+
+    async fn set_option(&self, option: SessionOption) -> Result<()> {
+        self.open()?.request_value(option_command(option)).await.map(drop).map_err(Error::from)
+    }
+
+    async fn predict_word(&self, text: String, cursor: u32) -> Result<Option<String>> {
+        Ok(self.request::<WordPrediction>(Command::PredictWord { text, cursor }).await?.suffix)
+    }
+
+    async fn predict_word_feedback(&self, text: String, cursor: u32, suggestion: String, accepted: bool) -> Result<()> {
+        Ok(self.open()?.send(Command::PredictWordFeedback { text, cursor, suggestion, accepted })?)
+    }
+
+    async fn shell(&self, command: String, exclude_from_context: bool) -> Result<()> {
+        Errc::PermissionDenied.reject_if(self.plan_only,
+            "Plan mode blocks shell commands until a plan is approved")?;
+        let lease = self.shared.shell.clone().read_owned().await;
+        self.open()?;
+        if exclude_from_context && self.client.ready().supports_bash_exclude_from_context != Some(true) {
+            return Err(unsupported(HARNESS, "excluding bash output from context"));
+        }
+        let (node, reply) = {
+            let mut active = self.shared.active_shell.locked();
+            Errc::Busy.reject_if(*active != ShellState::Idle,
+                "an omp shell command is already running")?;
+            let writer = DomWriter::new(&*self.shared.sink);
+            let session = self.shared.mapper.locked().session();
+            let node = writer.insert(session, ElementKind::Job, [(attr::KIND, Value::from(JobKind::Shell)), (attr::STATUS, JobStatus::Running.into()), (attr::COMMAND, command.as_str().into())], "")?;
+            let command = Command::Bash { command, exclude_from_context: exclude_from_context.then_some(true) };
+            let reply = match self.client.begin_request_as(self.client.reserve_id(), command) {
+                Ok(reply) => reply,
+                Err(error) => return finish_shell(writer, node, Err(error.into())),
+            };
+            *active = ShellState::Running(node);
+            (node, reply)
+        };
+        let shared = self.shared.clone();
+        tokio::spawn(async move {
+            let _lease = lease;
+            let outcome = reply.await.and_then(omgui_rpc::rpc::decode).map_err(Error::from);
+            let mut active = shared.active_shell.locked();
+            let result = finish_shell(DomWriter::new(&*shared.sink), node, outcome);
+            *active = ShellState::Idle;
+            result
+        }).await.map_err(|error| err(Errc::Internal, format!("omp shell task failed: {error}")))?
+    }
+
+    async fn subagent_transcript(&self, id: &str) -> Result<SubagentTranscript> {
+        let list = self.open()?.request_value(Command::GetSubagents).await?;
+        let running = |agent: &Json| agent["status"].as_str().is_some_and(|s| !matches!(s, "completed" | "failed" | "aborted" | "cancelled"));
+        let addressable = list["subagents"].as_array().into_iter().flatten().any(|agent| agent["id"] == id && running(agent));
+        let child = Arc::clone(self.transcripts.locked().entry(id.to_owned()).or_default());
+        let mut child = child.lock().await;
+        let response: SubagentMessages = self.client.request(Command::GetSubagentMessages { subagent_id: id.into(), from_byte: child.next_byte }).await?;
+        if response.reset || !response.entries.is_empty() {
+            child.dom = None;
+        }
+        if response.reset {
+            child.records.clear();
+        }
+        for record in response.entries {
+            child.records.push_str(&record.to_string());
+            child.records.push('\n');
+        }
+        child.next_byte = response.next_byte;
+        if child.dom.is_none() {
+            let sink = MemorySink::new();
+            if !child.records.is_empty() {
+                native::import_str(&child.records, &sink, "")?;
+            }
+            child.dom = Some(sink.dom());
+        }
+        Ok(SubagentTranscript { dom: child.dom.clone().unwrap_or_default(), addressable })
+    }
+
+    async fn message_subagent(&self, id: &str, text: String) -> Result<()> {
+        self.open()?;
+        Errc::InvalidArgument.reject_if(text.trim().is_empty(), "empty message")?;
+        let error = match self.client.request_value(Command::SteerSubagent { subagent_id: id.into(), message: text }).await {
+            Ok(data) if data["success"] == false => data["error"].as_str().unwrap_or("steer_subagent failed").to_owned(),
+            Ok(_) => return Ok(()),
+            Err(RpcError::Command { message, .. }) => message,
+            Err(error) => return Err(error.into()),
+        };
+        if error.contains(&format!("Subagent not running: {id}")) {
+            return fail(Errc::Closed, format!("{id} has finished, so omp no longer accepts messages for it"));
+        }
+        match error.split_once("Subagent refused the message: ") {
+            Some((_, reason)) => fail(Errc::Rejected, format!("{id} refused the message: {reason}")),
+            None => fail(Errc::Protocol, error),
+        }
+    }
+
+    async fn rewind_in_place(&self, binding: &RewindBinding, source: &Dom, user_index: usize, text: &str, record: &RewindRecorder) -> RewindOutcome {
+        let _change = self.changes.lock().await;
+        let (entry_id, before) = match self.rewind_entry(binding, source, user_index, text).await {
+            Ok(entry) => entry,
+            Err(error) => return RewindOutcome::Unchanged(error),
+        };
+        let after = match Self::verify_navigation(&self.client, &entry_id, Some(before)).await {
+            Ok(tree) => tree,
+            Err(NavigationError::Unchanged(error)) => return RewindOutcome::Unchanged(error),
+            Err(NavigationError::Unknown(error)) => return self.unknown_rewind(error),
+        };
+        let recorded = branch_todos(&after).and_then(|rows| {
+            let mut root_attrs = vec![(X_REWIND_ENTRY.to_owned(), Some(entry_id))];
+            if !todo::matches_projection(source, &rows) {
+                root_attrs.push((OMP_REWIND_TODOS_ATTR.to_owned(), Some(serde_json::to_string(&rows)?)));
+            }
+            record_rewind(binding, text, root_attrs, record)
+        });
+        match recorded {
+            Ok(receipt) => {
+                self.shared.mapper.locked().reset_after_rewind();
+                RewindOutcome::Confirmed(receipt)
+            }
+            Err(error) => self.unknown_rewind(error),
+        }
+    }
+
+    async fn stats(&self) -> Result<SessionStats> {
+        self.request(Command::GetSessionStats).await
+    }
+
+    async fn goal(&self, op: GoalOp) -> Result<Option<GoalInfo>> {
+        let mut res = self.open()?.request_value(Command::Goal { op }).await?;
+        res.get_mut("goal").filter(|v| !v.is_null()).map(|v| serde_json::from_value(v.take())).transpose().map_err(|e| err(Errc::Protocol, e.to_string()))
+    }
+
+    async fn handoff(&self, instructions: Option<String>) -> Result<()> {
+        self.open()?.request_value(Command::Handoff { custom_instructions: instructions }).await.map(drop).map_err(Error::from)
+    }
+
+    async fn export_html(&self, output_path: Option<String>) -> Result<String> {
+        let res = self.open()?.request_value(Command::ExportHtml { output_path }).await?;
+        res.get("path").and_then(Json::as_str).map(str::to_owned).ok_or_else(|| err(Errc::Protocol, "export_html missing path"))
+    }
+
+    fn supports_live_voice(&self) -> bool {
+        self.live_voice
+    }
+
+    fn audio_events(&self) -> Option<broadcast::Receiver<AudioEvent>> {
+        Some(self.client.audio_events())
+    }
+
+    fn audio_request(&self, command: AudioCommand) -> Result<AudioRequest> {
+        audio::request(self.open()?, self.live_voice, command)
+    }
+
+    async fn dictation_start(&self, capture_id: String) -> Result<()> {
+        self.dictation::<Json>(Command::DictationStart { capture_id }).await.map(drop)
+    }
+
+    async fn dictation_stop(&self) -> Result<String> {
+        #[derive(Deserialize, Default)]
+        struct Stop {
+            #[serde(default)]
+            text: String,
+        }
+        Ok(self.dictation::<Stop>(Command::DictationStop).await?.text)
+    }
+
+    fn harness(&self) -> &'static str {
+        HARNESS
+    }
+
+    fn state(&self) -> SessionState {
+        *self.shared.state.borrow()
+    }
+
+    fn disconnect_reason(&self) -> Option<String> {
+        self.shared.failure.get().cloned().or_else(|| self.client.disconnect_reason())
+    }
+
+    fn state_changes(&self) -> Option<watch::Receiver<SessionState>> {
+        Some(self.shared.state.subscribe())
+    }
+
+    fn idle_after_close(&self, _sender_dropped: bool) -> Result<()> { Err(self.shared.closed()) }
+
+    async fn shutdown(&self) -> Result<()> {
+        self.client.shutdown(self.shutdown_grace).await;
+        let mut reader = self.reader.lock().await;
+        let Some(running) = reader.as_mut() else { return Ok(()) };
+        let result = running.await;
+        *reader = None;
+        result.map_err(|error| err(Errc::Internal, format!("omp event reader failed: {error}")))?
+    }
+}
+
+fn option_command(option: SessionOption) -> Command {
+    match option {
+        SessionOption::Fast(enabled) => Command::SetFastMode { enabled },
+        SessionOption::Slow(enabled) => Command::SetSlowMode { enabled },
+        SessionOption::AutoCompaction(enabled) => Command::SetAutoCompaction { enabled },
+        SessionOption::AutoRetry(enabled) => Command::SetAutoRetry { enabled },
+        SessionOption::CacheWarming(mode) => Command::SetCacheWarming { mode },
+        SessionOption::Steering(mode) => Command::SetSteeringMode { mode },
+        SessionOption::FollowUp(mode) => Command::SetFollowUpMode { mode },
+        SessionOption::Interrupt(mode) => Command::SetInterruptMode { mode },
+    }
+}
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

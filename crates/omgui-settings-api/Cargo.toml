@@ -1,0 +1,11 @@
+[package]
+name = "omgui-settings-api"
+description = "Shared settings and profile values"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+omgui-account-api.workspace = true
+omgui-util-api.workspace = true
+serde.workspace = true

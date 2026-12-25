@@ -1,7 +1,9 @@
 use super::*;
 use crate::model::{CheckResult, GateCheck};
 
-fn v(s: &str) -> Version { Version::parse(s).unwrap() }
+#[path = "../tests/support/mod.rs"]
+pub(super) mod support;
+use support::v;
 
 fn harmful(to: &str, gated_by: Option<&str>) -> GateReport {
     GateReport { product: "omp".into(), from: v("18.0.0"), to: v(to), checks: vec![CheckResult::harmful(GateCheck::ToolSchemas, vec!["x".into()])], gated_by: gated_by.map(v) }
@@ -10,8 +12,9 @@ fn harmful(to: &str, gated_by: Option<&str>) -> GateReport {
 #[test]
 fn verdicts_from_another_app_build_are_forgotten() {
     let mut state = UpdaterState::default();
-    state.record(&harmful("19.0.0", Some("0.1.1-nightly.11")), 0);
-    state.reports.insert("omp".into(), harmful("19.0.0", Some("0.1.1-nightly.11")));
+    let report = harmful("19.0.0", Some("0.1.1-nightly.11"));
+    state.record(&report, 0);
+    assert_eq!(state.reports["omp"], report);
     state.pending_swap.insert("codex".into(), v("1.0.0"));
     let mut same = state.clone();
     same.forget_stale_gates(Some(&v("0.1.1-nightly.11")));
@@ -35,4 +38,11 @@ fn a_newer_offer_replaces_a_hold_and_skipping_can_be_undone() {
     assert!(!state.offer_allowed("omp", &v("19.1.0")) && state.offer_allowed("omp", &v("19.2.0")));
     state.waits.remove("omp");
     assert!(state.offer_allowed("omp", &v("19.1.0")), "stop skipping offers it again");
+}
+
+#[test]
+fn app_builds_are_trusted_only_by_the_immutable_repository_id() {
+    use crate::attest::{Attester, OMGUI_REPOSITORY_ID};
+    let app = default_products(v("0.1.1")).into_iter().find(|p| p.id == crate::APP).unwrap();
+    assert_eq!(app.attesters, vec![Attester::github_repository(OMGUI_REPOSITORY_ID, "nightly.yml", "refs/heads/main")]);
 }

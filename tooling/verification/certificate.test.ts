@@ -50,6 +50,16 @@ test('skipped and todo registrations cannot claim coverage alongside passing cas
   assert.deepEqual(cert.excuses, [{path: `${unit}::optional`, reason: 'Manual: External CLI required'}]);
 });
 
+test('a desktop bundle alone cannot certify a change to packaged security', t => {
+  const {root, base, commit} = repository(t, desktop);
+  const head = commit({'desktop/build/packaged-security/driver.mjs': ''});
+  const analysis = analyze(root, base, head, pr);
+  const raw = inventory(root);
+  check(root, certificate(raw, analysis, schedule(analysis.plan)));
+  analysis.plan.desktop[0].packaged = false;
+  check(root, certificate(raw, analysis, schedule(analysis.plan)), /Not selected: linux packaged-security/);
+});
+
 test('models and journal sources require formal verification independently of the schedule', t => {
   const {root, base, commit} = repository(t, desktop);
   let previous = base;
@@ -92,10 +102,18 @@ test('unknown test conventions and orphan scenario helpers fail with their paths
 
 test('an import-reachable unit missing on one platform fails selection', t => {
   const {root, base, commit} = repository(t, desktop);
-  commit({[source]: 'export const input = 1;'});
+  commit({[source]: 'export const input = process.platform;'});
   const analysis = analyze(root, base, 'HEAD', pr);
   analysis.plan.desktop.find(row => row.os === windows)!.units = false;
   check(root, certificate(inventory(root), analysis, schedule(analysis.plan)), /Not selected: windows desktop\/app\/panel.test.ts/);
+});
+
+test('lint-only policy changes certify without Rust or desktop execution', t => {
+  const {root, base, commit} = repository(t, {...cargo, ...desktop});
+  commit({'tooling/lint/comments.ts': '', '.github/ci/lint-exceptions.json': '{}'});
+  const cert = certify(root, base);
+  assert.deepEqual(cert.obligations.filter(o => o.selected).map(o => o.job), ['lint']);
+  check(root, cert);
 });
 
 test('a full run requires Windows Rust even without changed paths', t => {
@@ -140,11 +158,46 @@ test('dropping the Rust plan does not erase independent package ownership', t =>
   analysis.plan.rust = {};
   const cert = certificate(inventory(root), analysis, schedule(analysis.plan));
   check(root, cert, /Not selected: linux cargo:omgui-util:units/);
+  check(root, cert, /Not selected: linux clippy/);
 });
 
-test('a shared Rust change requires Windows on a PR', t => {
+test('addon helper package changes independently require native checks', t => {
+  const native = 'desktop/features/demo/native/binding.test.mjs';
+  const helpers = ['omgui-app', 'omgui-project-files'];
+  const {root, base, commit} = repository(t, {
+    'Cargo.toml': '[workspace]\nmembers = ["crates/*", "desktop/addon"]\nresolver = "2"\n',
+    'desktop/addon/Cargo.toml': '[package]\nname = "addon"\nversion = "0.1.0"\n',
+    'desktop/addon/src/lib.rs': '',
+    [native]: "export const platforms = ['linux'];",
+    ...Object.fromEntries(helpers.flatMap(name => [
+      [`crates/${name}/Cargo.toml`, `[package]\nname = "${name}"\nversion = "0.1.0"\n`],
+      [`crates/${name}/src/lib.rs`, ''],
+    ])),
+  });
+  let previous = base;
+  for (const name of helpers) {
+    const head = commit({[`crates/${name}/src/lib.rs`]: 'pub const EDIT: bool = true;'});
+    const analysis = analyze(root, previous, head, pr);
+    const raw = inventory(root);
+    check(root, certificate(raw, analysis, schedule(analysis.plan)));
+    analysis.plan.desktop = [];
+    check(root, certificate(raw, analysis, schedule(analysis.plan)), /Not selected: linux desktop\/features\/demo\/native\/binding.test.mjs/);
+    previous = head;
+  }
+});
+
+test('portable changes certify on Linux without mutation or Windows evidence', t => {
+  const {root, base, commit} = repository(t, {...cargo, ...desktop});
+  commit({[source]: 'export const input = 1;', 'crates/fresh/src/lib.rs': '#[test] fn portable() {}'});
+  const analysis = analyze(root, base, 'HEAD', pr);
+  const cert = certificate(inventory(root), analysis, schedule(analysis.plan));
+  assert.ok(!cert.obligations.some(o => o.job === 'mutation' || (o.platform === 'windows' && o.selected)));
+  check(root, cert);
+});
+
+test('a platform-specific Rust change requires Windows on a PR', t => {
   const {root, base, commit} = repository(t, cargo);
-  commit({'crates/fresh/src/lib.rs': '#[test] fn portable() {}'});
+  commit({'crates/fresh/src/lib.rs': 'mod platform;', 'crates/fresh/src/platform.rs': '#[cfg(windows)] #[test] fn platform() {}'});
   const analysis = analyze(root, base, 'HEAD', pr);
   delete analysis.plan.rust[windows];
   check(root, certificate(inventory(root), analysis, schedule(analysis.plan)), /Not selected: windows cargo:fresh:units/);
@@ -197,14 +250,17 @@ test('only explicit, nonblank reasons can excuse tests outside the CI runner set
   const {root} = repository(t, {
     ...cargo,
     [manual]: 'const INPUT: &str = "mod example;"; #[test] #[ignore = "requires credentials"] fn live() {}',
+    'crates/fresh/tests/broker.rs': `#[path = "common/worker.rs"] mod worker;
+      #[test] #[ignore = "requires credentials"] fn live() { worker::start(); }`,
+    'crates/fresh/tests/common/worker.rs': 'pub fn start() {}',
     [other]: '#![cfg(target_os = "plan9")]\n#[test] fn special() {}',
   });
   const analysis = analyze(root, '', 'HEAD', pr);
   const cert = certificate(inventory(root), analysis, schedule(analysis.plan));
-  assert.deepEqual(cert.excuses.map(e => e.path), [`${manual}::live`, other]);
-  assert.ok(!cert.obligations.some(o => o.expected.some(id => /:(live|other)$/.test(id))));
+  assert.deepEqual(cert.excuses.map(e => e.path), ['crates/fresh/tests/broker.rs::live', `${manual}::live`, other]);
+  assert.ok(!cert.obligations.some(o => o.expected.some(id => /:(broker|live|other)$/.test(id))));
   check(root, cert);
-  cert.excuses[0].reason = ' ';
+  cert.excuses[1].reason = ' ';
   check(root, cert, /Unclaimed test: crates\/fresh\/tests\/live.rs::live/);
 });
 

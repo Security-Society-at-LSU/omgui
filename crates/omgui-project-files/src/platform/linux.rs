@@ -1,0 +1,47 @@
+use std::{fs::File, io::{self, ErrorKind::{InvalidData, InvalidInput, Unsupported}}};
+use std::{os::fd::{AsRawFd, OwnedFd}, path::Path};
+
+use rustix::fs::{
+    CWD, FileType, Mode, OFlags, PROC_SUPER_MAGIC, ResolveFlags, fstat, fstatfs,
+    open, openat, openat2,
+};
+
+use super::{require, unix::relative_path};
+
+const DIRECTORY: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
+
+pub struct Root(OwnedFd);
+
+impl Root {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        require(path.is_absolute(), InvalidInput)?;
+        let root = openat2(CWD, path, DIRECTORY, Mode::empty(), ResolveFlags::NO_SYMLINKS)?;
+        require(fstatfs(&root)?.f_type != PROC_SUPER_MAGIC, Unsupported)?;
+        Ok(Self(root))
+    }
+
+    pub fn open_relative(&self, segments: &[String], access: OFlags) -> io::Result<OwnedFd> {
+        let allowed = DIRECTORY | OFlags::NONBLOCK | OFlags::RDONLY;
+        require(allowed.contains(access), InvalidInput)?;
+        let path = relative_path(segments)?;
+        Ok(openat2(&self.0, path, access | OFlags::CLOEXEC, Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV)?)
+    }
+
+    pub fn file(&self, segments: &[String]) -> io::Result<File> {
+        let file = self.open_relative(segments, OFlags::PATH)?;
+        let stat = fstat(&file)?;
+        require(FileType::from_raw_mode(stat.st_mode).is_file(), InvalidInput)?;
+        let proc = open("/proc/self/fd", DIRECTORY, Mode::empty())?;
+        require(fstatfs(&proc)?.f_type == PROC_SUPER_MAGIC, Unsupported)?;
+        let readable = openat(&proc, file.as_raw_fd().to_string(), OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty())?;
+        let reopened = fstat(&readable)?;
+        require((reopened.st_dev, reopened.st_ino) == (stat.st_dev, stat.st_ino), InvalidData)?;
+        Ok(File::from(readable))
+    }
+
+    pub(super) fn directory(&self, segments: &[String]) -> io::Result<OwnedFd> {
+        self.open_relative(segments, OFlags::RDONLY | OFlags::DIRECTORY)
+    }
+}

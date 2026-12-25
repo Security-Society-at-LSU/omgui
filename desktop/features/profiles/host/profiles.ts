@@ -2,18 +2,13 @@ import type {
   BrowserWindow, MessageBoxOptions, MessageBoxReturnValue, OpenDialogOptions, OpenDialogReturnValue,
   SaveDialogOptions, SaveDialogReturnValue, WebFrameMain,
 } from 'electron';
+import {importedPolicyViolation, type PreparedButton} from '../shared/api';
 import {
-  importedPolicyViolation,
-  isShellStep,
-  parsePreparedButton,
-  parseProfileCreateResult,
-  parseProfileExportResult,
-  parseProfileImportResult,
+  isShellStep, parsePreparedButton, parseProfileCreateResult, parseProfileExportResult, parseProfileImportResult,
   parseProfilesSnapshot,
-  profilesRequests,
-  type PreparedButton,
 } from '../shared/profiles';
-import type {DesktopHandle} from '../../../app/host/feature-host';
+import {profilesRequests} from '../shared/wiring';
+import type {DesktopHandle} from '../../../app/host/api';
 
 export interface ProfileDialogs {
   showSaveDialog(window: BrowserWindow, options: SaveDialogOptions): Promise<SaveDialogReturnValue>;
@@ -27,7 +22,7 @@ export interface ProfilesNative {
   profilesCreate(dataDir: string, inputJson: string): Promise<string>;
   profilesRename(dataDir: string, slug: string, name: string): Promise<string>;
   profilesDelete(dataDir: string, slug: string): Promise<string>;
-  profilesSaveLayout(dataDir: string, layoutJson: string): Promise<string>;
+  profilesSaveLayout(dataDir: string, slug: string, layoutJson: string): Promise<string>;
   profilesExport(dataDir: string, slug: string, destPath: string): Promise<string>;
   profilesImport(dataDir: string, srcPath: string): Promise<string>;
   profilesActiveFolder(dataDir: string): Promise<string>;
@@ -134,15 +129,6 @@ export function registerProfiles(
       release(planId);
       throw new Error('The button run no longer belongs to this window.');
     }
-    if (lease.prepared.origin === 'imported') {
-      for (const action of lease.prepared.actions) {
-        const violation = importedPolicyViolation(action);
-        if (violation) {
-          release(planId);
-          throw new Error(violation);
-        }
-      }
-    }
     return lease;
   }
 
@@ -161,8 +147,8 @@ export function registerProfiles(
     parseProfilesSnapshot(JSON.parse(await native.profilesRename(dataDir, slug, name))));
   handle(profilesRequests.profilesDelete, async (_window, slug) =>
     parseProfilesSnapshot(JSON.parse(await native.profilesDelete(dataDir, slug))));
-  handle(profilesRequests.profilesSaveLayout, async (_window, layout) =>
-    parseProfilesSnapshot(JSON.parse(await native.profilesSaveLayout(dataDir, JSON.stringify(layout)))));
+  handle(profilesRequests.profilesSaveLayout, async (_window, slug, layout) =>
+    parseProfilesSnapshot(JSON.parse(await native.profilesSaveLayout(dataDir, slug, JSON.stringify(layout)))));
   handle(profilesRequests.profilesSaveButton, async (_window, input) =>
     parseProfilesSnapshot(JSON.parse(await native.profilesSaveButton(dataDir, JSON.stringify(input)))));
   handle(profilesRequests.profilesDeleteButton, async (_window, id) =>
@@ -181,6 +167,15 @@ export function registerProfiles(
     const prepared = parsePreparedButton(
       JSON.parse(await native.profilesPrepareButton(dataDir, slug, id, JSON.stringify(context))),
     );
+    if (prepared.origin === 'imported') {
+      for (const action of prepared.actions) {
+        const violation = importedPolicyViolation(action);
+        if (violation) {
+          release(prepared.id);
+          throw new Error(violation);
+        }
+      }
+    }
     if (prepared.shellCwd === null && prepared.actions.some(isShellStep)) {
       release(prepared.id);
       throw new Error('The button run did not provide a safe shell folder.');

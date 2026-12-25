@@ -1,20 +1,18 @@
-use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use omgui_util::fs::confine;
+use omgui_exec::paths::confine;
 use serde_json::{Value, json};
 use url::Url;
 
-use super::{Id, notification};
+use super::{Id, Peer, notification};
 
 type Digest = u64;
 
 fn digest(text: &str) -> Digest {
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    hasher.finish()
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(text)
 }
 
 struct View {
@@ -33,7 +31,7 @@ struct Document {
 
 impl Document {
     fn current(&self, peer: Id) -> bool {
-        self.views.get(&peer).is_none_or(|view| view.content == self.content)
+        self.author.is_none_or(|author| author == peer) && self.views.get(&peer).is_none_or(|view| view.content == self.content)
     }
 
     fn close(&self) -> Value {
@@ -41,9 +39,11 @@ impl Document {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Documents {
     root: PathBuf,
     open: HashMap<PathBuf, Document>,
+    diagnostics: VecDeque<(Option<i64>, Value)>,
     version: i64,
 }
 
@@ -108,7 +108,7 @@ async fn disk(root: &Path, file: &Path) -> Option<Option<String>> {
 }
 
 impl Documents {
-    pub(super) fn new(root: PathBuf) -> Self { Self { root, open: HashMap::new(), version: 0 } }
+    pub(super) fn new(root: PathBuf) -> Self { Self { root, ..Self::default() } }
 
     pub(super) fn dirty(&self) -> bool { self.open.values().any(|doc| doc.author.is_some()) }
 
@@ -150,7 +150,8 @@ impl Documents {
         Some(())
     }
 
-    pub(super) async fn sync(&mut self, peer: Id, mut frame: Value, upstream: &mut Vec<Value>) -> Option<()> {
+    pub(super) async fn sync(&mut self, client: &mut Peer, mut frame: Value, upstream: &mut Vec<Value>) -> Option<()> {
+        let peer = client.id;
         let method = frame["method"].as_str()?;
         let params = &frame["params"];
         let item = &params["textDocument"];
@@ -193,12 +194,15 @@ impl Documents {
         } else {
             self.refresh(&file, upstream).await?;
             let doc = self.open.get_mut(&file)?;
-            if let Some(previous) = doc.views.get(&peer) {
-                if version <= previous.version { return Some(()); }
-            } else if !opening { return None; }
-            let can_change = !opening && doc.current(peer) && doc.author.is_none_or(|author| author == peer);
-            doc.views.insert(peer, view);
-            if content == doc.content || !can_change { return Some(()); }
+            let previous = doc.views.get(&peer);
+            if previous.is_none() && !opening { return None; }
+            let fresh = previous.is_none_or(|old| version > old.version);
+            let changed = fresh && !opening && content != doc.content && doc.current(peer);
+            if fresh { doc.views.insert(peer, view); }
+            if !changed {
+                self.replay(client, Some(&item["uri"]));
+                return Some(());
+            }
             doc.content = content;
             doc.author = (doc.disk != Some(content)).then_some(peer);
             self.version += 1;
@@ -248,15 +252,15 @@ impl Documents {
             for file in dirty { self.refresh(&file, upstream).await.ok_or(Rejection::Stale)?; }
             if !self.visible(peer) { return Err(Rejection::Stale); }
         }
-        if params.get("textDocument").is_none() {
+        let Some(item) = params.get_mut("textDocument") else {
             let files: Vec<_> = self.open.keys().cloned().collect();
             for file in files { self.refresh(&file, upstream).await.ok_or(Rejection::Stale)?; }
-        }
-        let Some(item) = params.get_mut("textDocument") else { return Ok(None) };
+            return Ok(None);
+        };
         let file = item["uri"].as_str().and_then(path).ok_or(Rejection::Outside)?;
         self.refresh(&file, upstream).await.ok_or(Rejection::Stale)?;
         let Some(doc) = self.open.get(&file) else { return Ok(None) };
-        if !doc.current(peer) || doc.author.is_some_and(|author| author != peer) { return Err(Rejection::Stale); }
+        if !doc.current(peer) { return Err(Rejection::Stale); }
         if let Some(version) = item["version"].as_i64() {
             if doc.views.get(&peer).is_none_or(|view| view.version != version) { return Err(Rejection::Stale); }
             item["version"] = Value::from(doc.version);
@@ -274,45 +278,60 @@ impl Documents {
         Ok(())
     }
 
-    pub(super) fn version(&self, uri: &Value) -> Option<i64> {
+    pub(super) async fn publish(&mut self, peers: &mut VecDeque<Peer>, message: Value) {
+        const RECENT: usize = 32;
+        let params = &message["params"];
+        let generation = self.version(&params["uri"]);
+        if params["version"].as_i64().is_some_and(|v| generation != Some(v)) || !self.scoped(params).await { return; }
+        for peer in peers.iter_mut().filter(|p| p.ready) {
+            self.send_diagnostic(peer, &message);
+        }
+        if !self.dirty() {
+            self.diagnostics.retain(|(_, old)| old["params"]["uri"] != params["uri"]);
+            if self.diagnostics.len() == RECENT { self.diagnostics.pop_front(); }
+            self.diagnostics.push_back((generation, message));
+        }
+    }
+
+    pub(super) fn replay(&self, peer: &mut Peer, uri: Option<&Value>) {
+        for (generation, message) in &self.diagnostics {
+            let target = &message["params"]["uri"];
+            if uri.is_none_or(|uri| uri == target) && *generation == self.version(target) {
+                self.send_diagnostic(peer, message);
+            }
+        }
+    }
+
+    fn version(&self, uri: &Value) -> Option<i64> {
         self.open.get(&path(uri.as_str()?)?).map(|doc| doc.version)
     }
 
-    pub(super) fn diagnostic(&self, peer: Id, message: &Value) -> Option<Value> {
-        if !self.visible(peer) { return None; }
+    fn send_diagnostic(&self, peer: &mut Peer, message: &Value) {
+        if !self.visible(peer.id) { return; }
         let params = &message["params"];
-        let file = path(params["uri"].as_str()?)?;
-        if params["version"].is_number() && !self.open.contains_key(&file) { return None; }
-        let mut version = None;
-        if let Some(doc) = self.open.get(&file) {
-            if params["version"].as_i64().is_some_and(|version| version != doc.version) || !doc.current(peer) {
-                return None;
-            }
-            version = doc.views.get(&peer).map(|view| view.version);
-        }
-        let mut mapped = message.clone();
-        if params["version"].is_number() {
-            mapped["params"]["version"] = Value::from(version);
-        }
-        Some(mapped)
+        let version = params.get("version").filter(|v| v.is_number());
+        let Some(mapped) = params["uri"].as_str().and_then(|uri| self.map_version(peer.id, uri, version)) else { return };
+        let mut message = message.clone();
+        if version.is_some() { message["params"]["version"] = Value::from(mapped); }
+        peer.send(message);
     }
 
-    pub(super) fn edits(&self, peer: Id, value: &mut Value) -> Option<()> {
+    fn edits(&self, peer: Id, value: &mut Value) -> Option<()> {
         match value {
             Value::Array(values) => for value in values { self.edits(peer, value)?; },
             Value::Object(map) => {
                 if let Some(changes) = map.get("changes").and_then(Value::as_object) {
-                    for uri in changes.keys() { self.edit_target(peer, uri, None)?; }
+                    for uri in changes.keys() { self.map_version(peer, uri, None)?; }
                 }
                 if let Some(changes) = map.get_mut("documentChanges").and_then(Value::as_array_mut) {
                     for change in changes {
                         if let Some(item) = change.get_mut("textDocument") {
-                            let version = item["version"].as_i64();
-                            let mapped = self.edit_target(peer, item["uri"].as_str()?, version)?;
+                            let version = item.get("version").filter(|v| v.is_i64());
+                            let mapped = self.map_version(peer, item["uri"].as_str()?, version)?;
                             if version.is_some() { item["version"] = Value::from(mapped); }
                         } else {
                             for key in ["uri", "oldUri", "newUri"] {
-                                if let Some(uri) = change[key].as_str() { self.edit_target(peer, uri, None)?; }
+                                if let Some(uri) = change[key].as_str() { self.map_version(peer, uri, None)?; }
                             }
                         }
                     }
@@ -324,10 +343,10 @@ impl Documents {
         Some(())
     }
 
-    fn edit_target(&self, peer: Id, uri: &str, version: Option<i64>) -> Option<Option<i64>> {
+    fn map_version(&self, peer: Id, uri: &str, version: Option<&Value>) -> Option<Option<i64>> {
         let Some(doc) = self.open.get(&path(uri)?) else { return version.is_none().then_some(None) };
-        if !doc.current(peer) || doc.author.is_some_and(|author| author != peer)
-            || version.is_some_and(|version| version != doc.version)
+        if !doc.current(peer)
+            || version.and_then(Value::as_i64).is_some_and(|version| version != doc.version)
         {
             return None;
         }

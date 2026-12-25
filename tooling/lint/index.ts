@@ -11,13 +11,14 @@ const {values, positionals} = parseArgs({
   options: {comments: {type: 'boolean'}, imports: {type: 'boolean'}, observed: {type: 'boolean'}},
   allowPositionals: true,
 });
+const all = !values.observed && !values.comments && !values.imports;
 const comments = !values.observed && (!values.imports || values.comments);
 const imports = !!values.observed || !values.comments || values.imports;
 
 function repositoryFiles() {
   const args = ['ls-files', '-z', '--cached'];
-  if (comments) args.push('--others', '--exclude-standard');
-  else args.push('--', 'desktop');
+  args.push('--others', '--exclude-standard');
+  if (!comments) args.push('--', 'desktop');
   const paths = execFileSync('git', args, {cwd: root, encoding: 'utf8'}).split('\0');
   return paths.filter(path => path && statSync(join(root, path), {throwIfNoEntry: false})?.isFile());
 }
@@ -33,7 +34,7 @@ function read(path: string) {
 }
 
 const {problems, observed} = scan(positionals.length ? positionals : repositoryFiles(), read, {
-  comments: !!comments, input: !values.observed && !values.comments && !values.imports,
+  comments: !!comments, input: all, platform: all, rustPlatform: all,
   policy: imports ? policy : undefined, root,
 });
 if (values.observed && observed) {

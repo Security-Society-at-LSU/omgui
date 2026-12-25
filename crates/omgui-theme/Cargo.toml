@@ -6,12 +6,14 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-base64 = "0.22"
-fontdb = "0.23"
+omgui-exec = { workspace = true, features = ["paths"] }
+base64 = "0.23"
+fontdb = "0.24"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-omgui-settings = { path = "../omgui-settings" }
-omgui-util.workspace = true
-resvg = { version = "0.45", default-features = false }
+omgui-settings-api = { path = "../omgui-settings-api" }
+omgui-fs.workspace = true
+omgui-util-api.workspace = true
+resvg = { version = "0.51", default-features = false }
 roxmltree = "0.20"
 serde.workspace = true
 serde_json.workspace = true
@@ -19,6 +21,10 @@ tempfile.workspace = true
 toml = "1.2"
 toml_edit = { version = "0.25", features = ["serde"] }
 ttf-parser = "0.25"
+
+[dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
+omgui-settings = { path = "../omgui-settings" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

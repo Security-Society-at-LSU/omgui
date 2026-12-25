@@ -6,12 +6,10 @@ use omgui_jam::graph::{Roots, load, parse};
 fn graph_references_require_plain_names_before_lookup() {
     let dir = tempfile::tempdir().unwrap();
     let roots = Roots { global: dir.path().to_owned(), ..Roots::default() };
-    let folder = dir.path().join("parent");
-    fs::create_dir(&folder).unwrap();
-    let folder = omgui_util::fs::canonicalize(folder).unwrap();
+    let folder = omgui_fs::testing::fixture_dir(dir.path().join("parent"));
+    let folder = omgui_exec::paths::canonicalize(folder).unwrap();
     let parent = folder.join("parent.jam");
-    let child = folder.join("child.jam");
-    fs::write(&child, "[interface]\noutcomes = ['done']\n").unwrap();
+    let child = omgui_fs::testing::fixture_file(folder.join("child.jam"), "[interface]\noutcomes = ['done']\n");
     fs::write(&parent, "[[node]]\nid = 'instance'\ngraph = 'child'\n").unwrap();
     let loaded = load("parent", &roots, Default::default()).unwrap();
     assert_eq!(loaded.top().nodes[0].outcomes, ["done"]);

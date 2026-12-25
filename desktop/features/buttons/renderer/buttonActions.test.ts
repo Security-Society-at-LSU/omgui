@@ -1,22 +1,55 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import type {ButtonAction, PreparedButton, ProfileButton} from '../../profiles/shared/profiles';
+import {type ButtonAction, type PreparedButton, type ProfileButton} from '../../profiles/shared/api';
 import {createActionSession} from './actionSession';
+import {buttonCommand, buttonExtension} from './extension';
 import {
-  analyzePreparedButton, buttonEligibility, buttonShortcuts, executeMappedActions, mapButtonStep,
-  parseButtonStep, type RendererActionHost,
+  analyzePreparedButton, buttonEligibility, buttonShortcuts, editAction, executeMappedActions, mapButtonStep,
+  type RendererActionHost,
 } from './buttonActions';
 
 function button(id: string, label = id, keys: string | null = null): ProfileButton {
   return {
     id, label, icon: null, tooltip: null, keys, iconOnly: false,
-    steps: ['notify: run'], script: null, file: null,
+    actions: [{kind: 'notify', value: 'run'}], legacy: null,
   };
 }
 
+test('action edits keep guards and omit keys and conditions that no longer apply', () => {
+  const initial = {kind: 'set', key: 'color.accent', value: 'blue', when: 'idle'} as const;
+  const always = editAction(initial, 'set', '');
+  assert.deepEqual(always, {kind: 'set', key: 'color.accent', value: 'blue'});
+  const notice = editAction(initial, 'notify');
+  assert.deepEqual(notice, {kind: 'notify', value: 'blue', when: 'idle'});
+  assert.deepEqual(editAction(notice, 'set', 'busy'), {...initial, key: '', when: 'busy'});
+});
+
+test('profile commands retain guarded JSON actions and cannot run legacy or removed buttons', async () => {
+  const item = button('1-check', 'Check', 'primary+k');
+  item.actions.push({kind: 'shell', value: 'pwd'});
+  const legacy = {...button('old'), legacy: 'old.rhai'};
+  const profile = {slug: 'work', origin: 'imported' as const, buttons: [item, legacy]};
+  const before = structuredClone(profile);
+  const extension = buttonExtension(profile);
+  assert.equal(extension.manifest.trust, 'imported');
+  assert.ok(extension.manifest.permissions.includes('exec.gated'));
+  const name = extension.manifest.contributes.commands![0].name;
+  assert.equal(extension.manifest.contributes.gatedActions![0].action, name);
+  const plan = await extension.dispatch(name, async (slug, id) => {
+    assert.equal(slug, 'work');
+    return profile.buttons.find(button => button.id === id)!.actions;
+  });
+  assert.deepEqual(plan, before.buttons[0].actions);
+  assert.deepEqual(profile, before);
+  const unavailable = () => assert.fail('Unavailable command reached the plan broker');
+  assert.throws(() => extension.dispatch(buttonCommand('old'), unavailable), /Unavailable/);
+  assert.throws(() => buttonExtension({...profile, buttons: []}).dispatch(name, unavailable), /Unavailable/);
+});
 function recorder(overrides: Partial<RendererActionHost> = {}) {
   const calls: string[] = [];
   const host: RendererActionHost = {
+    openWorkspace: field => { calls.push(`workspace:${field}`); },
+    openDiff: () => { calls.push('open:diff'); },
     openTile: tile => { calls.push(`open:${tile}`); },
     closeTile: tile => { calls.push(`close:${tile}`); },
     focusTile: tile => { calls.push(`focus:${tile}`); },
@@ -44,87 +77,84 @@ function recorder(overrides: Partial<RendererActionHost> = {}) {
   return {calls, host};
 }
 
-function bind(step: string | ButtonAction, index = 0) {
+function bind(step: ButtonAction, index = 0) {
   const result = mapButtonStep(step, index, 'local');
   if ('reason' in result) assert.fail(result.reason);
   return result.run;
 }
 
-test('steps split like the Rust grammar, including palette command IDs', () => {
-  assert.deepEqual(parseButtonStep(' open: files '), {kind: 'open', value: 'files'});
-  assert.deepEqual(parseButtonStep('set: color.accent = #fff'), {kind: 'set', key: 'color.accent', value: '#fff'});
-  assert.equal(parseButtonStep('set: broken'), 'Malformed `set:` step (expected `set: key=value`).');
-  assert.equal(parseButtonStep('button.other'), 'Nested `button.*` references are not allowed.');
-  assert.equal(parseButtonStep('  '), 'Step is empty.');
-  assert.deepEqual(parseButtonStep('session.new'), {kind: 'command', value: 'session.new'});
+test('an imported command is rejected before any local side effect', () => {
+  const analysis = analyzePreparedButton({
+    id: 'plan-1', origin: 'imported', shellCwd: null,
+    actions: [{kind: 'notify', value: 'first'}, {kind: 'command', value: 'session.new'}],
+  });
+  if (analysis.runnable) assert.fail('an imported command needs to pass the host policy');
+  assert.match(analysis.reason, /not allowed for imported/);
 });
 
 test('every step maps to the existing renderer control it dispatches', async () => {
-  const cases: [string, string[]][] = [
-    ['open: files', ['open:files']],
-    ['open: screen.decisions', ['open:decisions']],
-    ['open: bar.review', ['open:buttons']],
-    ['close: notes', ['close:notes']],
-    ['focus: chat', ['focus:chat']],
-    ['insert: hello', ['insert:hello']],
-    ['theme: dark', ['theme:dark']],
-    ['profile: work', ['profile:work']],
-    ['set: color.accent=#fff', ['override:color.accent=#fff']],
-    ['notify: done', ['notify:done']],
-    ['copy: text', ['copy:text']],
-    ['session.new', ['session.new']],
-    ['session.next', ['session.next']],
-    ['project.tab.previous', ['project.previous']],
-    ['sidebar.search', ['sidebarSearch']],
-    ['sidebar.pin', ['pin']],
-    ['keymap.show', ['keymap']],
-    ['session.interrupt', ['interrupt']],
-    ['composer.focus', ['focusComposer']],
-    ['panel.toggle', ['layout:sidebar.toggle']],
-    ['tile.close', ['closeActive']],
-    ['tile.maximize', ['maximize']],
-    ['layout.reset', ['reset']],
-    ['panel.agents', ['open:agents']],
-    ['appearance.open', ['open:appearance']],
-    ['profiles.open', ['open:profiles']],
-    ['updater.check', ['open:screen.updates']],
-    ['models.settings', ['page:Configs']],
-    ['sidebar.tools', ['page:Configs']],
-    ['sidebar.peers', ['open:peers']],
-    ['tab.diff', ['open:diff']],
-    ['tab.bar.review', ['open:buttons']],
-    ['tile.split.left', ['layout:tile.split.left']],
-    ['shell: echo hi', ['shell:0', 'notify:output 0']],
-    ['shell:', []],
+  const cases: [ButtonAction, string[]][] = [
+    [{kind: 'open', value: 'files'}, ['open:files']],
+    [{kind: 'open', value: 'screen.decisions'}, ['open:session']],
+    [{kind: 'open', value: 'bar.review'}, ['workspace:buttons']],
+    [{kind: 'close', value: 'notes'}, ['close:session']],
+    [{kind: 'focus', value: 'chat'}, ['focus:chat']],
+    [{kind: 'insert', value: 'hello'}, ['insert:hello']],
+    [{kind: 'theme', value: 'dark'}, ['theme:dark']],
+    [{kind: 'profile', value: 'work'}, ['profile:work']],
+    [{kind: 'set', key: 'color.accent', value: '#fff'}, ['override:color.accent=#fff']],
+    [{kind: 'notify', value: 'done'}, ['notify:done']],
+    [{kind: 'copy', value: 'text'}, ['copy:text']],
+    [{kind: 'command', value: 'session.new'}, ['session.new']],
+    [{kind: 'command', value: 'session.next'}, ['session.next']],
+    [{kind: 'command', value: 'project.tab.previous'}, ['project.previous']],
+    [{kind: 'command', value: 'sidebar.search'}, ['sidebarSearch']],
+    [{kind: 'command', value: 'sidebar.pin'}, ['pin']],
+    [{kind: 'command', value: 'keymap.show'}, ['keymap']],
+    [{kind: 'command', value: 'session.interrupt'}, ['interrupt']],
+    [{kind: 'command', value: 'composer.focus'}, ['focusComposer']],
+    [{kind: 'command', value: 'panel.toggle'}, ['layout:sidebar.toggle']],
+    [{kind: 'command', value: 'tile.close'}, ['closeActive']],
+    [{kind: 'command', value: 'tile.maximize'}, ['maximize']],
+    [{kind: 'command', value: 'layout.reset'}, ['reset']],
+    [{kind: 'command', value: 'panel.agents'}, ['open:agents']],
+    [{kind: 'command', value: 'appearance.open'}, ['workspace:appearance']],
+    [{kind: 'command', value: 'profiles.open'}, ['workspace:profiles']],
+    [{kind: 'command', value: 'updater.check'}, ['page:Updates']],
+    [{kind: 'command', value: 'models.settings'}, ['page:Configs']],
+    [{kind: 'command', value: 'sidebar.tools'}, ['page:Configs']],
+    [{kind: 'command', value: 'sidebar.peers'}, ['open:peers']],
+    [{kind: 'command', value: 'tab.diff'}, ['open:diff']],
+    [{kind: 'command', value: 'tab.bar.review'}, ['workspace:buttons']],
+    [{kind: 'command', value: 'tile.split.left'}, ['layout:tile.split.left']],
+    [{kind: 'shell', value: 'echo hi'}, ['shell:0', 'notify:output 0']],
+    [{kind: 'shell', value: ''}, []],
   ];
   for (const [step, expected] of cases) {
     const {host, calls} = recorder();
     await bind(step)(host);
-    assert.deepEqual(calls, expected, step);
+    assert.deepEqual(calls, expected, JSON.stringify(step));
   }
 });
 
 test('steps Electron cannot run stay deferred with a reason', () => {
-  const cases: ReadonlyArray<readonly [string, RegExp]> = [
-    ['button.other', /Nested/],
-    ['prompt:', /empty/],
-    ['open: future.view', /does not exist in Electron/],
-    ['theme: Dark', /Invalid theme ID/],
-    ['profile: Bad', /Invalid profile slug/],
-    ['set: bad', /Malformed/],
-    ['set: key=', /Invalid theme override/],
-    ['palette.toggle', /palette/],
-    ['profile.new', /Profiles tile/],
-    ['sessions.delete', /Sessions tile/],
-    ['session.goto.2', /jumps by position/],
-    ['surfaces.open', /Surfaces tile/],
-    ['peers.refresh', /Peers tile/],
-    ['mystery.command', /no Electron equivalent/],
+  const cases: ReadonlyArray<readonly [ButtonAction, RegExp]> = [
+    [{kind: 'open', value: 'future.view'}, /does not exist in Electron/],
+    [{kind: 'theme', value: 'Dark'}, /Invalid theme ID/],
+    [{kind: 'profile', value: 'Bad'}, /Invalid profile slug/],
+    [{kind: 'set', key: 'key', value: ''}, /Invalid theme override/],
+    [{kind: 'command', value: 'palette.toggle'}, /palette/],
+    [{kind: 'command', value: 'profile.new'}, /Workspace manager/],
+    [{kind: 'command', value: 'sessions.delete'}, /Session → History/],
+    [{kind: 'command', value: 'session.goto.2'}, /jumps by position/],
+    [{kind: 'command', value: 'surfaces.open'}, /Surfaces tile/],
+    [{kind: 'command', value: 'peers.refresh'}, /Peers tile/],
+    [{kind: 'command', value: 'mystery.command'}, /no Electron equivalent/],
   ];
   for (const [step, reason] of cases) {
     const result = mapButtonStep(step, 0, 'local');
-    assert.ok('reason' in result, step);
-    assert.match(result.reason, reason, step);
+    assert.ok('reason' in result, JSON.stringify(step));
+    assert.match(result.reason, reason, JSON.stringify(step));
   }
 });
 
@@ -132,8 +162,8 @@ test('native actions map to renderer controls and keep their plan index for shel
   const cases: [ButtonAction, number, string[]][] = [
     [{kind: 'command', value: 'session.new'}, 0, ['session.new']],
     [{kind: 'command', value: 'session.interrupt'}, 0, ['interrupt']],
-    [{kind: 'open', value: 'bar.review'}, 0, ['open:buttons']],
-    [{kind: 'close', value: 'notes'}, 0, ['close:notes']],
+    [{kind: 'open', value: 'bar.review'}, 0, ['workspace:buttons']],
+    [{kind: 'close', value: 'notes'}, 0, ['close:session']],
     [{kind: 'focus', value: 'chat'}, 0, ['focus:chat']],
     [{kind: 'theme', value: 'dark'}, 0, ['theme:dark']],
     [{kind: 'profile', value: 'work'}, 0, ['profile:work']],
@@ -178,23 +208,11 @@ test('a prepared button is preflighted before any action runs', async () => {
   if (!importedEffects.runnable) assert.fail('an imported notice must run');
   assert.equal(importedEffects.needsConfirmation, true);
 
-  const importedCommand = analyzePreparedButton(prepared({
-    origin: 'imported', actions: [{kind: 'command', value: 'session.new'}],
-  }));
-  if (importedCommand.runnable) assert.fail('an imported session command must be refused');
-  assert.match(importedCommand.reason, /not allowed for imported/);
-
   const importedDiff = analyzePreparedButton(prepared({
     origin: 'imported', actions: [{kind: 'command', value: 'tab.diff'}],
   }));
   assert.equal(importedDiff.runnable, true);
-  for (const value of [' tab.diff ', 'panel.reveal.diff']) {
-    const alias = analyzePreparedButton(prepared({
-      origin: 'imported', actions: [{kind: 'notify', value: 'first'}, {kind: 'command', value}],
-    }));
-    assert.equal(alias.runnable, false);
-    assert.ok(!('actions' in alias), 'do not expose a partially runnable plan');
-  }
+
 
   const unsupported = analyzePreparedButton(prepared({actions: [{kind: 'command', value: 'tools.hosts'}]}));
   if (unsupported.runnable) assert.fail('an unsupported command must be refused');
@@ -211,24 +229,22 @@ test('a prepared button is preflighted before any action runs', async () => {
   assert.match(invalidOverride.reason, /Invalid theme override/);
 });
 
-test('button eligibility reports known controls and native-checked Rhai', () => {
-  assert.equal(buttonEligibility({steps: [], script: 'print(1)', file: null}).checkedOnRun, true);
-  assert.equal(buttonEligibility({steps: [], script: 'print(1)', file: null}).runnable, true);
-  assert.equal(buttonEligibility({steps: [], script: null, file: 'a.rhai'}).checkedOnRun, true);
-  assert.equal(buttonEligibility({steps: [], script: null, file: null}).runnable, false);
-
-  const shell = buttonEligibility({steps: ['shell: echo hi'], script: null, file: null});
+test('legacy buttons are disabled and only unconditional failures block planning', () => {
+  const legacy = {...button('old', 'Old', 'alt+f5'), actions: [], legacy: 'print(1)'};
+  assert.equal(buttonEligibility(legacy).runnable, false);
+  assert.deepEqual(buttonShortcuts([legacy]).bindings, []);
+  const shell = buttonEligibility({actions: [{kind: 'shell', value: 'echo hi'}], legacy: null});
   assert.equal(shell.runnable, true);
-  assert.match(shell.summary, /shell steps ask before running/);
-
-  const imported = buttonEligibility({steps: ['profile: work'], script: null, file: null}, 'imported');
+  assert.match(shell.summary, /shell actions ask before running/);
+  const imported = buttonEligibility({actions: [{kind: 'profile', value: 'work'}], legacy: null}, 'imported');
   assert.equal(imported.runnable, false);
-  assert.match(imported.summary, /some steps cannot run here/);
+  assert.match(imported.summary, /some actions cannot run here/);
   assert.match(imported.reasons[0], /not allowed for imported/);
-
-  const blocked = buttonEligibility({steps: ['open: future.view'], script: null, file: null});
+  const blocked = buttonEligibility({actions: [{kind: 'open', value: 'future.view'}], legacy: null});
   assert.equal(blocked.runnable, false);
   assert.match(blocked.reasons[0], /does not exist in Electron/);
+  const guarded = buttonEligibility({actions: [{kind: 'open', value: 'future.view', when: 'busy'}], legacy: null});
+  assert.equal(guarded.runnable, true);
 });
 
 test('shortcut binding mirrors the keymap: built-ins win, then the first button', () => {
@@ -245,24 +261,45 @@ test('shortcut binding mirrors the keymap: built-ins win, then the first button'
   assert.deepEqual(buttonShortcuts([button('mac', 'Mac', 'primary+n')], 'darwin').bindings, []);
 });
 
+test('unavailable buttons report a reason without claiming their shortcut', () => {
+  const unavailable = button('unavailable', 'Unavailable', 'alt+f5');
+  unavailable.actions.push({kind: 'open', value: 'future.view'});
+  const {bindings, notices} = buttonShortcuts([unavailable]);
+  assert.deepEqual(bindings, []);
+  assert.match(notices[0], /`unavailable`: .*does not exist in Electron/);
+});
+
+test('the first eligible button wins when an imported profile reuses a shortcut', () => {
+  const blocked = button('blocked', 'Blocked', 'primary+f5');
+  blocked.actions.push({kind: 'command', value: 'session.new'});
+  const guarded = button('guarded', 'Guarded', 'ctrl+f5');
+  guarded.actions.push({kind: 'command', value: 'session.new', when: 'busy'});
+  const duplicate = button('duplicate', 'Duplicate', 'primary+f5');
+  const {bindings, notices} = buttonShortcuts([blocked, guarded, duplicate], 'linux', 'imported');
+
+  assert.deepEqual(bindings.map(binding => binding.value.id), ['guarded']);
+  assert.match(notices[0], /`blocked`: .*not allowed for imported/);
+  assert.match(notices[1], /`duplicate`: .*already Button: Guarded/);
+});
+
 test('mapped actions run in order through the host', async () => {
   const {calls, host} = recorder();
   await executeMappedActions([
-    bind('open: files'),
-    bind('insert: note'),
-    bind('prompt: hello'),
-    bind('theme: dark'),
-    bind('set: color.accent=#fff'),
-    bind('profile: work'),
-    bind('session.interrupt'),
-    bind('composer.focus'),
-    bind('shell: echo hi', 2),
-    bind('notify: done'),
-    bind('close: notes'),
+    bind({kind: 'open', value: 'files'}),
+    bind({kind: 'insert', value: 'note'}),
+    bind({kind: 'prompt', value: 'hello'}),
+    bind({kind: 'theme', value: 'dark'}),
+    bind({kind: 'set', key: 'color.accent', value: '#fff'}),
+    bind({kind: 'profile', value: 'work'}),
+    bind({kind: 'command', value: 'session.interrupt'}),
+    bind({kind: 'command', value: 'composer.focus'}),
+    bind({kind: 'shell', value: 'echo hi'}, 2),
+    bind({kind: 'notify', value: 'done'}),
+    bind({kind: 'close', value: 'notes'}),
   ], host);
   assert.deepEqual(calls, [
     'open:files', 'insert:note', 'prompt:hello', 'theme:dark', 'override:color.accent=#fff',
-    'profile:work', 'interrupt', 'focusComposer', 'shell:2', 'notify:output 2', 'notify:done', 'close:notes',
+    'profile:work', 'interrupt', 'focusComposer', 'shell:2', 'notify:output 2', 'notify:done', 'close:session',
   ]);
 });
 
@@ -289,16 +326,16 @@ test('approval and async effects stay ordered across empty steps', async () => {
 
 test('a thrown effect stops the run and a subsequent run can proceed', async () => {
   const {calls, host} = recorder({sendPrompt: async () => { throw new Error('The button failed.'); }});
-  await assert.rejects(executeMappedActions([bind('prompt: hello'), bind('copy: stale')], host), /The button failed/);
-  await executeMappedActions([bind('copy: fresh')], host);
+  await assert.rejects(executeMappedActions([bind({kind: 'prompt', value: 'hello'}), bind({kind: 'copy', value: 'stale'})], host), /The button failed/);
+  await executeMappedActions([bind({kind: 'copy', value: 'fresh'})], host);
   assert.deepEqual(calls, ['copy:fresh']);
 });
 
 test('reporting a failed session operation locally does not authorize a following effect', async () => {
-  for (const step of ['sidebar.pin', 'session.interrupt', 'prompt: hello']) {
+  for (const step of [{kind: 'command', value: 'sidebar.pin'}, {kind: 'command', value: 'session.interrupt'}, {kind: 'prompt', value: 'hello'}] as const) {
     const failure = async () => 'not confirmed';
     const {calls, host} = recorder({toggleSessionPin: failure, interruptSession: failure, sendPrompt: failure});
-    await assert.rejects(executeMappedActions([bind(step), bind('shell: echo hi'), bind('copy: stale')], host), /not confirmed/);
+    await assert.rejects(executeMappedActions([bind(step), bind({kind: 'shell', value: 'echo hi'}), bind({kind: 'copy', value: 'stale'})], host), /not confirmed/);
     assert.deepEqual(calls, []);
   }
 });
@@ -314,9 +351,9 @@ test('a run resolves prompts against the destination it navigated to', async () 
       async sendPrompt() { prompts.push(session.resolve()); return true as const; },
     };
   }
-  await executeMappedActions([bind('session.new'), bind('prompt: first')], runHost());
+  await executeMappedActions([bind({kind: 'command', value: 'session.new'}), bind({kind: 'prompt', value: 'first'})], runHost());
   assert.deepEqual(prompts, [null], 'the prompt starts the new session, not the old selection');
 
-  await executeMappedActions([bind('session.next'), bind('prompt: second')], runHost());
+  await executeMappedActions([bind({kind: 'command', value: 'session.next'}), bind({kind: 'prompt', value: 'second'})], runHost());
   assert.deepEqual(prompts, [null, 'next-session']);
 });

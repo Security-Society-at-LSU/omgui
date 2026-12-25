@@ -1,37 +1,33 @@
+import {createSubscriptions} from './subscriptions';
 import {useSyncExternalStore} from 'react';
 
-const systemMotion = matchMedia('(prefers-reduced-motion: reduce)');
+let motionQuery: MediaQueryList | undefined;
+function systemMotion() {
+  return motionQuery ??= matchMedia('(prefers-reduced-motion: reduce)');
+}
 const motionPreference = 'data-omgui-reduce-motion';
-const motionListeners = new Set<() => void>();
-const notifyMotion = () => { for (const change of motionListeners) change(); };
-let motionObserver: MutationObserver | undefined;
-
-function subscribeReducedMotion(change: () => void) {
-  motionListeners.add(change);
-  if (motionListeners.size === 1) {
-    motionObserver = new MutationObserver(notifyMotion);
-    motionObserver.observe(document.documentElement, {attributes: true, attributeFilter: [motionPreference]});
-    systemMotion.addEventListener('change', notifyMotion);
-  }
+const motion = createSubscriptions(notify => {
+  const observer = new MutationObserver(notify);
+  observer.observe(document.documentElement, {attributes: true, attributeFilter: [motionPreference]});
+  systemMotion().addEventListener('change', notify);
   return () => {
-    motionListeners.delete(change);
-    if (!motionListeners.size) {
-      motionObserver?.disconnect();
-      motionObserver = undefined;
-      systemMotion.removeEventListener('change', notifyMotion);
-    }
+    observer.disconnect();
+    systemMotion().removeEventListener('change', notify);
   };
+});
+
+export function reducedMotion(preference: string | null, system: () => Pick<MediaQueryList, 'matches'>) {
+  return preference === null ? system().matches : preference === 'true';
 }
 
 function readReducedMotion() {
-  const preference = document.documentElement.getAttribute(motionPreference);
-  return preference === null ? systemMotion.matches : preference === 'true';
+  return reducedMotion(document.documentElement.getAttribute(motionPreference), systemMotion);
 }
 
 const ignoreMotionChanges = () => () => {};
 const motionNotUsed = () => false;
 
 export function useReducedMotion(active: boolean) {
-  return useSyncExternalStore(active ? subscribeReducedMotion : ignoreMotionChanges,
-    active ? readReducedMotion : motionNotUsed);
+  return useSyncExternalStore(active ? motion.subscribe : ignoreMotionChanges,
+    active ? readReducedMotion : motionNotUsed, motionNotUsed);
 }

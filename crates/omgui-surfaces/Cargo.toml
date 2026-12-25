@@ -6,12 +6,17 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-omgui-util.workspace = true
-omgui-contracts-base.workspace = true
-omgui-contracts-account.workspace = true
-omgui-contracts-harness.workspace = true
-omgui-core.workspace = true
-omgui-mcp = { path = "../omgui-mcp" }
+omgui-workload.workspace = true
+omgui-exec = { workspace = true, features = ["paths"] }
+omgui-tools-api.workspace = true
+omgui-base-api.workspace = true
+omgui-account-api.workspace = true
+omgui-harness-runtime.workspace = true
+omgui-tools.workspace = true
+omgui-fs.workspace = true
+omgui-task.workspace = true
+omgui-util-api.workspace = true
+omgui-core-api.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 futures.workspace = true
@@ -19,29 +24,29 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 serde.workspace = true
-sha2 = "0.11"
 serde_json.workspace = true
 schemars.workspace = true
+sha2 = "0.11"
 tempfile.workspace = true
 tokio.workspace = true
 tokio-util = { version = "0.7", features = ["io"] }
 tracing.workspace = true
-vt100 = "0.16"
-base64 = "0.22"
+base64 = "0.23"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 jpeg-decoder = { version = "0.3", default-features = false }
-rmcp = { version = "3.11", default-features = false, features = ["server"] }
-chromiumoxide = { version = "0.9", default-features = false, features = ["bytes", "rustls", "zip8"] }
+chromiumoxide = { version = "0.9", default-features = false, features = ["bytes"] }
 hayro = "0.9"
-calamine = "0.38"
-docx-rs = "0.4.22"
+calamine = "0.40"
+docx-rs = { git = "https://github.com/bokuweb/docx-rs", rev = "fec8542bd84c80c9b1807d2c5ed158b7809f706a" }
 zip = { version = "9.7", default-features = false, features = ["deflate"] }
 quick-xml = "0.42"
 ab_glyph = "0.2.32"
-tiny-skia = "0.11"
-resvg = "0.45"
+tiny-skia = "0.12"
+resvg = "0.51"
+svgtypes = "0.15.3"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 des = "0.9"
+vt100 = "0.16"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", features = ["randr"] }
@@ -50,6 +55,9 @@ x11rb = { version = "0.13", features = ["randr"] }
 image = { version = "0.25.10", default-features = false, features = ["ico"] }
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
+omgui-mcp = { path = "../omgui-mcp" }
+omgui-exec = { workspace = true, features = ["paths", "process"] }
 proptest.workspace = true
 rust_xlsxwriter = "0.103"
 tokio = { workspace = true, features = ["full"] }

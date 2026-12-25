@@ -1,0 +1,364 @@
+use std::path::PathBuf;
+
+use napi::{Error, Result};
+use napi_derive::napi;
+use omgui_core_api::{Draft, PatchSink, attr};
+use omgui_projects::FileSettingsStore;
+use omgui_util_api::error::{Errc, fail};
+
+use omgui_node_surfaces::surfaces;
+use crate::runtime::{AppHandle, Lease};
+use crate::with_application;
+use crate::configuration::sidebar_projects::{configured_folder, registered_folder_available};
+use omgui_napi::{blocking, Operation, invalid_if, operation_error, validate_session_id};
+
+fn edit_root(app: Option<&AppHandle>, id: &str, operation: &str, edit: impl FnOnce(&omgui_core_api::Node) -> Option<Draft>) -> Result<()> {
+    let app = app.ok_or_else(|| Error::from_reason("Session not found"))?;
+    app.library().edit(id, |writer| {
+        let change = writer.with_dom(|dom| match dom.root() {
+            Some(root) => Ok(edit(root)),
+            None => fail(Errc::NotFound, "Session not found"),
+        })?;
+        if let Some(change) = change { writer.commit(change)?; }
+        Ok(())
+    }).operation(operation)
+}
+
+#[napi]
+async fn rename_session(data_dir: String, id: String, title: String) -> Result<()> {
+    validate_session_id(&id)?;
+    let title = title.trim().to_owned();
+    invalid_if(title.is_empty() || title.len() > 4096 || title.chars().any(char::is_control), "Invalid session title")?;
+    let lease = Lease::acquire(data_dir).await?;
+    let binding = lease.application().and_then(|app| app.binding(&id));
+    if let Some(native) = binding.as_ref().filter(|binding| binding.publishes_rename()) {
+        return native.rename(title).await.operation("Rename session");
+    }
+    let title = lease.history(move |app| {
+        edit_root(app, &id, "Rename session", |root| Some(Draft::set(root.id, attr::TITLE, title.as_str())))?;
+        Ok(title)
+    }).await?;
+    if let Some(binding) = binding
+        && let Err(error) = binding.rename(title).await
+        && error.code != Errc::Unsupported
+    {
+        return Err(operation_error("Rename in harness", error));
+    }
+    Ok(())
+}
+
+#[napi]
+async fn move_session(data_dir: String, id: String, project: Option<String>) -> Result<()> {
+    validate_session_id(&id)?;
+    Lease::acquire(data_dir).await?.projects(move |lease| {
+        if let Some(project) = project.as_deref() {
+            crate::configuration::notes::require_project(&lease, &FileSettingsStore::in_data_dir(lease.data_dir()), project)?;
+        }
+        lease.with_history(|app| edit_root(app, &id, "Move session", |root| {
+            if root.str_attr(attr::PROJECT) == project.as_deref() { return None; }
+            Some(match project {
+                Some(name) => Draft::set(root.id, attr::PROJECT, name),
+                None => Draft::clear(root.id, attr::PROJECT),
+            })
+        }))
+    }).await
+}
+
+#[napi(object)]
+struct ProjectSessionFolder {
+    pub folder: Option<String>,
+    pub available: bool,
+}
+
+#[napi]
+async fn project_session_folder(data_dir: String, project: String) -> Result<ProjectSessionFolder> {
+    crate::configuration::with_projects(data_dir, move |lease, store| {
+        let folder = configured_folder(lease, &store, &project)?;
+        let available = folder.as_deref().is_some_and(registered_folder_available);
+        Ok(ProjectSessionFolder { folder: folder.map(|path| path.to_string_lossy().into_owned()), available })
+    }).await
+}
+
+#[napi]
+async fn delete_session(data_dir: String, id: String) -> Result<()> {
+    validate_session_id(&id)?;
+    let lease = Lease::acquire(data_dir.clone()).await?;
+    let _projects = lease.lock_projects().await;
+    let app = lease.load().await?;
+    let closing = blocking({
+        let app = app.clone();
+        let id = id.clone();
+        move || app.request_close(&id).operation("Close session")
+    }).await?;
+    lease.tools().forget_session(&id);
+    if let Err(error) = closing.finish(true, false).await {
+        let app = app.clone();
+        let session = id.clone();
+        let deleted = blocking(move || Ok(app.snapshot(&session).is_err_and(|error| error.code == Errc::NotFound))).await?;
+        if !deleted {
+            return Err(operation_error("Delete session", error));
+        }
+        eprintln!("Session was deleted but teardown reported: {error}");
+    }
+    surfaces::close_owned(&lease, &id).await;
+    drop(lease);
+    if let Err(error) = crate::configuration::preferences::set_session_pinned(data_dir, id, false).await {
+        eprintln!("Could not remove deleted session from pins: {error}");
+    }
+    Ok(())
+}
+
+pub(crate) fn export_extension(harness: &str, xml: bool) -> &'static str {
+    if xml {
+        "xml"
+    } else if harness == "opencode" {
+        "json"
+    } else {
+        "jsonl"
+    }
+}
+
+pub(super) fn harness_label(harness: &str) -> &str {
+    omgui_app::HARNESSES.find(harness).map_or(harness, |entry| entry.label)
+}
+
+fn parse_transfer_path(raw: &str, message: &'static str) -> Result<PathBuf> {
+    invalid_if(raw.trim().is_empty() || raw.contains('\0') || !std::path::Path::new(raw).is_absolute(), message)?;
+    Ok(PathBuf::from(raw))
+}
+
+fn exporter(app: &omgui_app::Application, id: &str) -> Result<(&'static str, std::sync::Arc<dyn omgui_harness_runtime::Adapter>)> {
+    let dom = app.snapshot(id).operation("Read session")?;
+    let harness = dom.root().and_then(|root| root.str_attr(attr::HARNESS)).filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::from_reason("Can't export a session without a harness"))?;
+    let adapter = app.adapter(harness).filter(|adapter| adapter.capabilities().export)
+        .ok_or_else(|| Error::from_reason(format!("{} sessions can't be exported", harness_label(harness))))?;
+    Ok((export_extension(harness, false), adapter))
+}
+
+#[napi]
+async fn session_export_extension(data_dir: String, id: String, xml: bool) -> Result<String> {
+    validate_session_id(&id)?;
+    if xml {
+        return Lease::acquire(data_dir).await?.history(move |app| {
+            let app = app.ok_or_else(|| Error::from_reason("Session not found"))?;
+            app.snapshot(&id).operation("Read session")?;
+            Ok(export_extension("", true).to_owned())
+        }).await;
+    }
+    with_application(data_dir, move |app| exporter(app, &id).map(|(extension, _)| extension.to_owned())).await
+}
+
+#[napi]
+async fn export_session(data_dir: String, id: String, out_path: String, xml: bool) -> Result<()> {
+    validate_session_id(&id)?;
+    let out = parse_transfer_path(&out_path, "Choose an absolute export file path")?;
+    with_application(data_dir, move |app| {
+        if let Some(parent) = out.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).operation("Prepare export folder")?;
+        }
+        if xml {
+            return app.library().export_xml(&id, &out).operation("Export session XML");
+        }
+        let (_, adapter) = exporter(app, &id)?;
+        app.library().export(adapter.as_ref(), &id, &out).operation("Export session")
+    }).await
+}
+
+#[napi]
+async fn import_session(data_dir: String, native_path: String) -> Result<String> {
+    let path = parse_transfer_path(&native_path, "Choose an absolute session file path")?;
+    with_application(data_dir, move |app| {
+        if !path.is_file() {
+            return Err(Error::from_reason(format!("{} isn't a readable session file", path.display())));
+        }
+        let harness = omgui_app::native::harness_of(&path)
+            .ok_or_else(|| Error::from_reason(format!("{} isn't a session file of a known harness", path.display())))?;
+        let adapter = app.adapter(harness).filter(|adapter| adapter.capabilities().import)
+            .ok_or_else(|| Error::from_reason(format!("This app can't import {} sessions", harness_label(harness))))?;
+        let id = omgui_id::unique("omgui");
+        app.library().import(adapter.as_ref(), &path, &id, app.node()).operation("Import session")?;
+        if let Err(error) = app.library().close(&id) {
+            eprintln!("Could not close imported session {id}: {error}");
+        }
+        Ok(id)
+    }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use omgui_fs::testing::{fixture_dir, fixture_file};
+    use super::*;
+    use crate::runtime::test_host::{expect_message, expect_reason, local_app, response, seed_history, with_local, with_workspace};
+    use serde_json::json;
+    use std::path::Path;
+
+    #[tokio::test]
+    async fn moving_history_only_grants_access_to_a_matching_local_folder() {
+        use crate::session_actions::session_project_root;
+
+        with_workspace(async |dir| {
+            seed_history(dir);
+            let app = local_app(dir).await;
+            let store = FileSettingsStore::in_data_dir(Path::new(dir));
+            let checkout = tempfile::tempdir().unwrap();
+            let project = store.register_folder(checkout.path(), &Default::default()).unwrap();
+            let folder = project_session_folder(dir.into(), project.clone()).await.unwrap();
+            assert!(folder.available);
+            let path = folder.folder.unwrap();
+            assert_eq!(Path::new(&path), omgui_exec::paths::canonicalize(checkout.path()).unwrap());
+
+            expect_reason(move_session(dir.into(), "s".into(), Some("missing".into())).await, "Project not found");
+            move_session(dir.into(), "s".into(), Some(project.clone())).await.unwrap();
+            assert_eq!(response(crate::configuration::list_sessions(dir.into()).await)[0]["project"], project);
+
+            let root = app.snapshot("s").unwrap().root().unwrap().id;
+            app.library().commit("s", Draft::set(root, attr::CWD, path.as_str())).unwrap();
+            let access = || session_project_root(dir.into(), "s".into(), Some(true), None);
+            expect_message(access().await, "unavailable");
+            app.library().commit("s", Draft::set(root, attr::NODE, app.node())).unwrap();
+            assert_eq!(access().await.unwrap(), path);
+            let selected = |project| session_project_root(dir.into(), "s".into(), None, project);
+            let moved = "This chat no longer belongs to the selected project";
+            assert_eq!(selected(Some(project.clone())).await.unwrap(), path);
+            expect_reason(selected(Some("elsewhere".into())).await, moved);
+            assert_eq!(selected(None).await.unwrap(), path);
+
+            let nested = tempfile::tempdir_in(dir).unwrap();
+            let other = store.register_folder(nested.path(), &Default::default()).unwrap();
+            move_session(dir.into(), "s".into(), Some(other.clone())).await.unwrap();
+            expect_message(access().await, "no longer matches");
+            expect_reason(selected(Some(project.clone())).await, moved);
+            expect_message(selected(Some(other.clone())).await, "no longer matches");
+            let nested = omgui_exec::paths::canonicalize(nested.path()).unwrap();
+            app.library().commit("s", Draft::set(root, attr::CWD, nested.to_str().unwrap())).unwrap();
+            for project in [None, Some(other)] {
+                assert_eq!(selected(project).await.unwrap(), nested.to_str().unwrap());
+            }
+            expect_message(access().await, "unavailable");
+
+            move_session(dir.into(), "s".into(), None).await.unwrap();
+            assert!(response(crate::configuration::list_sessions(dir.into()).await)[0]["project"].is_null());
+            expect_message(selected(None).await, "unavailable");
+            checkout.close().unwrap();
+            let missing = project_session_folder(dir.into(), project).await.unwrap();
+            assert_eq!(missing.folder, Some(path));
+            assert!(!missing.available);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn imported_history_exports_native_ids_and_local_xml_without_launching_a_session() {
+        with_local(async |dir, app| {
+            let input = fixture_file(Path::new(dir).join("chat.jsonl"), concat!(
+                "{\"type\":\"session\",\"version\":3,\"id\":\"original\"}\n",
+                "{\"type\":\"message\",\"id\":\"first\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"A & B\"}}\n",
+            ));
+            let input = input.to_str().unwrap();
+            expect_message(import_session(dir.into(), input.into()).await, "can't import");
+            let omp = omgui_app::HARNESSES.find("omp").unwrap();
+            let env = omgui_harness_runtime::registry::HarnessEnv { node: app.node().to_owned(), omp_dir: app.data_dir().join("omp"), ..Default::default() };
+            app.register_adapter((omp.build)(&env, None), &[]);
+            let id = import_session(dir.into(), input.into()).await.unwrap();
+            let rows = response(crate::configuration::list_sessions(dir.into()).await);
+            assert_ne!(id, "original");
+            assert_eq!(rows[0]["id"], id);
+            assert_eq!(rows[0]["bound"], false);
+            assert_eq!(response(omgui_node_sessions::transcript(dir.into(), id.clone()).await)["messages"][0]["text"], "A & B");
+
+            let export = async |xml, extension: &str| {
+                let path = Path::new(dir).join("exports").join(format!("chat.{extension}"));
+                assert_eq!(session_export_extension(dir.into(), id.clone(), xml).await.unwrap(), extension);
+                export_session(dir.into(), id.clone(), path.to_str().unwrap().into(), xml).await.unwrap();
+                std::fs::read_to_string(path).unwrap()
+            };
+            let text = export(false, "jsonl").await;
+            let mut entries = text.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+            assert_eq!(entries.next().unwrap()["id"], "original");
+            assert_eq!(entries.next().unwrap()["message"]["content"], "A & B");
+
+            let text = export(true, "xml").await;
+            let doc = roxmltree::Document::parse(&text).unwrap();
+            assert_eq!(doc.root_element().attribute("id"), Some(id.as_str()));
+            assert!(doc.descendants().any(|node| node.has_tag_name("message") && node.text() == Some("A & B")));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn history_discovered_after_empty_read_is_not_a_running_session() {
+        with_workspace(async |dir| {
+            assert_eq!(response(crate::configuration::list_sessions(dir.into()).await), json!([]));
+            expect_message(omgui_node_sessions::transcript(dir.into(), "s".into()).await, "doesn't exist");
+            assert!(std::fs::read_dir(dir).unwrap().next().is_none());
+
+            seed_history(dir);
+            let rows = response(crate::configuration::list_sessions(dir.into()).await);
+            assert_eq!(rows[0]["id"], "s");
+            assert_eq!(rows[0]["bound"], false);
+            let chat = response(omgui_node_sessions::transcript(dir.into(), "s".into()).await);
+            assert!(chat["messages"].as_array().unwrap().iter().any(|message| {
+                message["role"] == "assistant" && message["text"] == "tok0-0 tok0-1 tok0-2 tok0-3 tok0-4 "
+            }));
+            assert_eq!(chat["working"], false);
+            expect_message(omgui_node_sessions::interrupt(dir.into(), "s".into()).await, "isn't running");
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn corrupt_journal_is_skipped_without_hiding_valid_history_or_serving_stale_rows() {
+        with_workspace(async |dir| {
+            let journal = seed_history(dir);
+            let broken = fixture_dir(Path::new(dir).join("sessions/broken"));
+            std::fs::write(broken.join("journal.loaj"), b"not a journal").unwrap();
+            let rows = response(crate::configuration::list_sessions(dir.into()).await);
+            assert_eq!(rows.as_array().unwrap().len(), 1);
+            assert_eq!(rows[0]["id"], "s");
+
+            std::fs::write(journal, b"not a journal").unwrap();
+            assert_eq!(response(crate::configuration::list_sessions(dir.into()).await), json!([]));
+            expect_message(omgui_node_sessions::transcript(dir.into(), "s".into()).await, "Read transcript");
+            seed_history(dir);
+            assert_eq!(response(crate::configuration::list_sessions(dir.into()).await)[0]["id"], "s");
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn deleting_renamed_history_removes_its_pin_but_keeps_other_pins() {
+        use crate::configuration::preferences::{list_session_pins, set_session_pinned};
+
+        with_workspace(async |dir| {
+            seed_history(dir);
+            local_app(dir).await;
+            rename_session(dir.into(), "s".into(), "  Review  ".into()).await.unwrap();
+            assert_eq!(response(crate::configuration::list_sessions(dir.into()).await)[0]["title"], "Review");
+            for id in ["s", "other"] {
+                set_session_pinned(dir.into(), id.into(), true).await.unwrap();
+            }
+            assert!(list_session_pins(dir.into()).await.unwrap().iter().any(|id| id == "s"));
+            delete_session(dir.into(), "s".into()).await.unwrap();
+            assert_eq!(response(crate::configuration::list_sessions(dir.into()).await), json!([]));
+            assert_eq!(list_session_pins(dir.into()).await.unwrap(), ["other"]);
+        }).await;
+    }
+
+    #[test]
+    fn maps_export_extensions_by_format_and_harness() {
+        assert_eq!(export_extension("omp", false), "jsonl");
+        assert_eq!(export_extension("claude-code", false), "jsonl");
+        assert_eq!(export_extension("codex", false), "jsonl");
+        assert_eq!(export_extension("opencode", false), "json");
+        assert_eq!(export_extension("opencode", true), "xml");
+        assert_eq!(export_extension("", true), "xml");
+    }
+
+    #[test]
+    fn rejects_relative_and_empty_transfer_paths() {
+        for invalid in ["", "   ", "relative/session.jsonl", "/tmp/ok\0.jsonl"] {
+            assert!(parse_transfer_path(invalid, "bad").is_err(), "{invalid:?}");
+        }
+        let valid = if cfg!(windows) { r"C:\sessions\out.jsonl" } else { "/tmp/out.jsonl" };
+        assert_eq!(parse_transfer_path(valid, "bad").unwrap(), Path::new(valid));
+        let spaced = format!("{valid} ");
+        assert_eq!(parse_transfer_path(&spaced, "bad").unwrap(), Path::new(&spaced));
+    }
+}

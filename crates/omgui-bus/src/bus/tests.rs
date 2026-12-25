@@ -1,16 +1,8 @@
 use super::*;
 use crate::{Journal, JournalOptions, Store};
-use omgui_core::{ElementKind, Value, attr};
+use omgui_core_api::{ElementKind, Value, attr};
 use std::sync::{TryLockError, mpsc};
 use std::time::Duration;
-
-struct OwnerOnly;
-
-impl Authorize for OwnerOnly {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> {
-        fail(Errc::PermissionDenied, "local only")
-    }
-}
 
 struct PausedJournal {
     journal: Arc<Journal>,
@@ -43,13 +35,13 @@ fn rewind_batch_excludes_a_writer_between_removals() {
     let timeout = Duration::from_secs(5);
     let local = NodeKey([1; 32]);
     let writer = SessionWriter::new(WriterConfig {
-        session: "s".into(), owner: local, local, dom: Dom::new(), authorize: Arc::new(OwnerOnly),
+        session: "s".into(), owner: local, local, dom: Dom::new(), authorize: Arc::new(LocalOnly("local only")),
         persist: Box::new(PausedJournal { journal: journal.clone(), between_removals: Box::new(move || {
             paused.send(()).unwrap();
             resume_rx.recv_timeout(timeout).unwrap();
         }) }),
     });
-    let root = writer.commit(Draft::insert(NodeId::DOCUMENT, ElementKind::Session,
+    let root = writer.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session,
         [(attr::ID, Value::from("s")), (attr::HARNESS, "echo".into()), (attr::NODE, "local".into()), (attr::CREATED, 1i64.into())], "")).unwrap().node;
     let turn = || Draft::insert(root, ElementKind::Turn, [(attr::STATUS, Value::from("done"))], "");
     let [kept, first, second] = [(); 3].map(|()| writer.commit(turn()).unwrap().node);

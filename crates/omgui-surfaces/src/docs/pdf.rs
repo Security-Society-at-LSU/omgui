@@ -1,5 +1,5 @@
 use crate::docs::raster::Fonts;
-use crate::docs::{DataQuery, Format, PageSize, Paged, RenderOpts, Result, Rgba, invalid, json, page_at, request};
+use crate::docs::{DataQuery, Format, PageSize, Paged, RenderOpts, Result, Rgba, invalid, json, page_at, request, source};
 use hayro::hayro_interpret::font::{Glyph, GlyphRun};
 use hayro::hayro_interpret::hayro_cmap::BfString;
 use hayro::hayro_interpret::util::TransformExt;
@@ -22,7 +22,11 @@ pub struct PdfDoc {
 
 impl PdfDoc {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        Pdf::new(bytes.to_vec()).map(|pdf| Self { pdf }).map_err(|e| match e {
+        Self::from_data(bytes.to_vec())
+    }
+
+    pub(super) fn from_data(data: impl Into<hayro::hayro_syntax::PdfData>) -> Result<Self> {
+        Pdf::new(data).map(|pdf| Self { pdf }).map_err(|e| match e {
             LoadPdfError::Decryption(e) => invalid(Format::Pdf, format!("cannot decrypt the document ({e:?})")),
             LoadPdfError::Invalid => invalid(Format::Pdf, "not a readable PDF document"),
         })
@@ -50,6 +54,9 @@ impl Paged for PdfDoc {
                 page_at(self.pdf.pages(), *i).and_then(|page| json(&extract_text(page, &InterpreterCache::new())))
             }
             DataQuery::Text { page: None } => json(&self.text()),
+            DataQuery::Source { part: None, page: None } => json(&source::pdf_parts(self.page_count())),
+            DataQuery::Source { part, page } => Self::from_data(self.pdf.data().clone())
+                .and_then(|doc| source::pdf_answer(&doc.pdf, part.as_deref(), *page)),
             _ => return None,
         })
     }
@@ -85,7 +92,6 @@ struct PlacedGlyph {
     origin: Point,
     end: Point,
     size: f64,
-    quadrant: usize,
     text: Range<usize>,
 }
 
@@ -94,6 +100,7 @@ struct TextCollector {
     text: String,
     glyphs: Vec<PlacedGlyph>,
     last_fill: Option<(usize, Point)>,
+    quadrants: [usize; 4],
 }
 
 impl<'a> Device<'a> for TextCollector {
@@ -121,11 +128,11 @@ impl<'a> Device<'a> for TextCollector {
             };
             let full = props.transform * positioned.transform();
             let [a, b, c, d, _, _] = full.as_coeffs();
+            self.quadrants[((b.atan2(a) / std::f64::consts::FRAC_PI_2).round() as i64).rem_euclid(4) as usize] += 1;
             self.glyphs.push(PlacedGlyph {
                 origin: full * Point::ZERO,
                 end: full * Point::new(advance.map_or(500.0, f64::from), 0.0),
                 size: c.hypot(d) * 1000.0,
-                quadrant: ((b.atan2(a) / std::f64::consts::FRAC_PI_2).round() as i64).rem_euclid(4) as usize,
                 text: start..self.text.len(),
             });
         }
@@ -153,10 +160,8 @@ fn extract_text<'a>(page: &Page<'a>, cache: &InterpreterCache<'a>) -> String {
         InterpreterSettings::default(),
     );
     interpret_page(page, &mut context, &mut collector);
-    let TextCollector { text, mut glyphs, .. } = collector;
-
-    let count = |q: usize| glyphs.iter().filter(|g| g.quadrant == q).count();
-    let quadrant = (0..4).max_by_key(|&q| (count(q), std::cmp::Reverse(q))).unwrap_or(0);
+    let TextCollector { text, mut glyphs, quadrants, .. } = collector;
+    let quadrant = (0..4).rev().max_by_key(|&q| quadrants[q]).unwrap_or(0);
     let (sin, cos) = [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)][quadrant];
     let rotate = |p: Point| Point::new(p.x * cos + p.y * sin, p.y * cos - p.x * sin);
     glyphs.iter_mut().for_each(|g| (g.origin, g.end) = (rotate(g.origin), rotate(g.end)));
@@ -178,18 +183,15 @@ fn extract_text<'a>(page: &Page<'a>, cache: &InterpreterCache<'a>) -> String {
         if line_start > 0 {
             out.push('\n');
         }
-        let mut prev: Option<&PlacedGlyph> = None;
-        for glyph in line.iter() {
+        out.push_str(&text[line[0].text.clone()]);
+        for (prev, glyph) in line.iter().zip(&line[1..]) {
             let glyph_text = &text[glyph.text.clone()];
-            if prev.is_some_and(|prev| {
-                glyph.origin.x - prev.end.x > SPACE_GAP * prev.size.max(glyph.size)
-                    && !out.ends_with(char::is_whitespace)
-                    && !glyph_text.starts_with(char::is_whitespace)
-            }) {
+            if glyph.origin.x - prev.end.x > SPACE_GAP * prev.size.max(glyph.size)
+                && !out.ends_with(char::is_whitespace) && !glyph_text.starts_with(char::is_whitespace)
+            {
                 out.push(' ');
             }
             out.push_str(glyph_text);
-            prev = Some(glyph);
         }
         out.truncate(out.trim_end().len().max(line_start));
         start = end;
@@ -198,4 +200,4 @@ fn extract_text<'a>(page: &Page<'a>, cache: &InterpreterCache<'a>) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

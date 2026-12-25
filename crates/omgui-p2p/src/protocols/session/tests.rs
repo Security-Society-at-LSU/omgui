@@ -1,28 +1,55 @@
 use super::*;
-use omgui_core::{Attrs, PatchSink, Value, attr};
-use omgui_trust::{PublicKey, Resource, Scope};
+use crate::test_peers::{Peer, expect_delivery, first_message, pair_with, session_root, share_session};
+use omgui_core_api::{Attrs, PatchSink, Value, attr};
+use omgui_trust::PublicKey;
 use std::time::Duration;
 
 async fn next(rx: &mut RecvHalf) -> Body {
     tokio::time::timeout(Duration::from_secs(5), wire::expect::<Frame>(rx)).await.unwrap().unwrap().body.unwrap()
 }
 
+fn create_session(owner: &Peer, session: &str) -> (Arc<SessionWriter>, DomNodeId) {
+    let writer = owner.library.create(session).unwrap().writer;
+    let root = session_root(session, "omp", &owner.node.key().to_string(), 1, []);
+    let root = writer.commit(root).unwrap().node;
+    (writer, root)
+}
+
+async fn share_message(owner: &Peer, guest: &Peer, session: &str) -> (Arc<SessionWriter>, DomNodeId) {
+    let (writer, root) = create_session(owner, session);
+    let turn = writer.commit(Draft::insert(root, ElementKind::Turn, Attrs::new(), "")).unwrap().node;
+    let msg = writer.commit(Draft::insert(turn, ElementKind::Message, [(attr::ROLE, "user")], "hello")).unwrap().node;
+    share_session(owner, guest, session, Action::Drive).await;
+    (writer, msg)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_incoming_session_list_delivers_a_waiting_grant_without_a_presence_probe() {
+    use crate::test_peers::{addresses, peer};
+    use crate::{NearbyPeer, NearbySource};
+
+    let (owner, guest) = (peer("owner").await, peer("guest").await);
+    let id = share_session(&owner, &guest, "shared", Action::View).await;
+    assert!(guest.node.grants().is_empty());
+
+    for (local, remote) in [(&owner.node, &guest.node), (&guest.node, &owner.node)] {
+        local.0.peers.locked().found(NearbyPeer::new(remote.key(), NearbySource::Mdns, None, vec![addresses(remote).0]));
+    }
+    expect_delivery(&guest.node, id, guest.node.list_remote(&owner.node.key().to_string())).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn legacy_subscription_keeps_decisions_and_updates_after_call_link_changes() {
     let (owner, guest) = crate::test_peers::pair("owner", "legacy").await;
     let session = "legacy-calls";
-    let writer = owner.library.create(session).unwrap().writer;
-    let attrs = [(attr::ID, Value::from(session)), (attr::HARNESS, "omp".into()),
-        (attr::NODE, owner.node.key().to_string().as_str().into()), (attr::CREATED, 1i64.into())];
-    let root = writer.commit(Draft::insert(DomNodeId::DOCUMENT, ElementKind::Session, attrs, "")).unwrap().node;
+    let (writer, root) = create_session(&owner, session);
     let turn = writer.commit(Draft::insert(root, ElementKind::Turn, Attrs::new(), "")).unwrap().node;
     let add_call = || writer.commit(Draft::insert(turn, ElementKind::Call, [(attr::TOOL, "bash")], "")).unwrap();
     let initial = add_call().node;
     let decision = writer.commit(Draft::insert(turn, ElementKind::Decision, [
         (attr::KIND, Value::from("approval")), (attr::STATUS, "waiting".into()), (attr::CALL, initial.into())
     ], "allow?")).unwrap().node;
-    let scope = Scope::new(Resource::Session { id: session.into() }, [Action::Drive]).unwrap();
-    owner.node.issue_grant(&guest.node.key().to_string(), vec![scope], None, false).await.unwrap();
+    share_session(&owner, &guest, session, Action::Drive).await;
     assert_eq!(owner.grants.issued().unwrap().len(), 1);
     let request_body = Body::Subscribe(Subscribe { session: session.into(), ..Default::default() });
     let (_conn, mut stream) = request(&guest.node, owner.node.key(), request_body).await.unwrap();
@@ -69,9 +96,7 @@ async fn legacy_subscription_keeps_decisions_and_updates_after_call_link_changes
 async fn a_fork_uses_only_its_own_filtered_seed_even_while_an_older_view_updates() {
     let (peer, local) = (PublicKey([1; 32]), PublicKey([2; 32]));
     let mut source = Dom::new();
-    let attrs = [(attr::ID, Value::from("s")), (attr::HARNESS, "omp".into()),
-        (attr::NODE, "owner".into()), (attr::CREATED, 1i64.into())];
-    let root = source.commit(Draft::insert(DomNodeId::DOCUMENT, ElementKind::Session, attrs, ""), 1).unwrap();
+    let root = source.commit(session_root("s", "omp", "owner", 1, []), 1).unwrap();
     let message = source.commit(Draft::insert(root.node, ElementKind::Message, [(attr::ROLE, "user")], "start"), 2).unwrap();
     let seed = |action: Action| Seed {
         source_seq: 8, patches: vec![(&root).into(), (&message).into()], actions: vec![action.as_str().into()],
@@ -96,10 +121,10 @@ async fn a_fork_uses_only_its_own_filtered_seed_even_while_an_older_view_updates
     }
     drop(tx);
     let seq = Arc::new(AtomicU64::new(8));
-    let ended = Arc::new(Mutex::new(None));
-    pump(Box::new(rx), view.clone(), seq.clone(), Pending::default(), ended.clone()).await;
+    let replies = Arc::new(Mutex::new(Replies::default()));
+    pump(Box::new(rx), view.clone(), seq.clone(), replies.clone(), Duration::from_secs(30)).await;
     assert_eq!(seq.load(Ordering::Acquire), 10);
-    assert_eq!(ended.locked().as_deref(), Some("patch 12 is not next after 10"));
+    assert_eq!(replies.locked().ended.as_deref(), Some("patch 12 is not next after 10"));
     for expected in [3, 4] {
         assert!(matches!(events.try_recv(), Some(Event::Patch(p)) if p.seq == expected));
     }
@@ -121,29 +146,14 @@ async fn a_fork_uses_only_its_own_filtered_seed_even_while_an_older_view_updates
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn valid_idle_subscription_survives_past_io_deadlines_and_reclaims_on_disconnect() {
-    let owner = crate::test_peers::peer_with("owner", |cfg| {
+    let (owner, guest) = pair_with("owner", "guest", |cfg| {
         cfg.limits.handshake_idle_timeout = Duration::from_millis(80);
         cfg.limits.io_idle_timeout = Duration::from_millis(80);
         cfg.limits.max_inactive_grant_peers = 1;
-    })
-    .await;
-    let guest = crate::test_peers::peer("guest").await;
-    crate::test_peers::meet(&owner.node, &guest.node).await;
+    }).await;
 
     let session = "long-lived-idle";
-    let writer = owner.library.create(session).unwrap().writer;
-    let attrs = [
-        (attr::ID, Value::from(session)),
-        (attr::HARNESS, "omp".into()),
-        (attr::NODE, owner.node.key().to_string().as_str().into()),
-        (attr::CREATED, 1i64.into()),
-    ];
-    let root = writer.commit(Draft::insert(DomNodeId::DOCUMENT, ElementKind::Session, attrs, "")).unwrap().node;
-    let turn = writer.commit(Draft::insert(root, ElementKind::Turn, Attrs::new(), "")).unwrap().node;
-    let msg = writer.commit(Draft::insert(turn, ElementKind::Message, [(attr::ROLE, "user")], "hello")).unwrap().node;
-    let scope = Scope::new(Resource::Session { id: session.into() }, [Action::Drive]).unwrap();
-    owner.node.issue_grant(&guest.node.key().to_string(), vec![scope], None, false).await.unwrap();
-
+    let (writer, msg) = share_message(&owner, &guest, session).await;
     let view = open(&guest.node, owner.node.key(), session).await.unwrap();
     assert_eq!(owner.node.0.grants.access.cache_counts(), (1, 0));
     assert_eq!(owner.node.0.protocols.streams.used(), (1, 1));
@@ -152,24 +162,13 @@ async fn valid_idle_subscription_survives_past_io_deadlines_and_reclaims_on_disc
     assert!(view.ended().is_none());
 
     writer.commit(Draft::append(msg, " world")).unwrap();
-    for _ in 0..100 {
-        if view.source_seq() == writer.seq() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    crate::test_peers::wait_until(100, Duration::from_millis(10), async || view.source_seq() == writer.seq()).await;
     assert_eq!(view.source_seq(), writer.seq());
-    let visible_msg = view.writer().with_dom(|d| d.iter().find(|n| n.kind == ElementKind::Message).unwrap().id);
+    let visible_msg = view.writer().with_dom(first_message);
     assert!(matches!(view.drive(Draft::append(visible_msg, "!")).await.unwrap(), DriveOutcome::Applied { .. }));
 
     drop(view);
-    for _ in 0..100 {
-        if owner.node.0.protocols.streams.used() == (0, 0) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(owner.node.0.protocols.streams.used(), (0, 0));
+    owner.node.0.protocols.streams.wait_empty(100, Duration::from_millis(10)).await;
     assert_eq!(owner.node.0.grants.access.cache_counts(), (0, 1));
 }
 
@@ -177,26 +176,14 @@ async fn valid_idle_subscription_survives_past_io_deadlines_and_reclaims_on_disc
 async fn partial_frame_stall_on_subscription_reader_times_out_and_reclaims_stream() {
     use tokio::io::AsyncWriteExt;
 
-    let owner = crate::test_peers::peer_with("owner", |cfg| {
+    let (owner, guest) = pair_with("owner", "guest", |cfg| {
         cfg.limits.handshake_idle_timeout = Duration::from_millis(100);
         cfg.limits.io_idle_timeout = Duration::from_millis(80);
-    })
-    .await;
-    let guest = crate::test_peers::peer("guest").await;
-    crate::test_peers::meet(&owner.node, &guest.node).await;
+    }).await;
 
     let session = "half-frame-stall";
-    let writer = owner.library.create(session).unwrap().writer;
-    let attrs = [
-        (attr::ID, Value::from(session)),
-        (attr::HARNESS, "omp".into()),
-        (attr::NODE, owner.node.key().to_string().as_str().into()),
-        (attr::CREATED, 1i64.into()),
-    ];
-    writer.commit(Draft::insert(DomNodeId::DOCUMENT, ElementKind::Session, attrs, "")).unwrap();
-    let scope = Scope::new(Resource::Session { id: session.into() }, [Action::View]).unwrap();
-    owner.node.issue_grant(&guest.node.key().to_string(), vec![scope], None, false).await.unwrap();
-
+    let (_writer, _) = create_session(&owner, session);
+    share_session(&owner, &guest, session, Action::View).await;
     let (conn, mut stream) = request(&guest.node, owner.node.key(), Body::Subscribe(Subscribe { session: session.into(), ..Default::default() })).await.unwrap();
     let Body::Seed(_) = next(&mut stream.recv).await else { panic!("expected seed") };
 
@@ -205,59 +192,29 @@ async fn partial_frame_stall_on_subscription_reader_times_out_and_reclaims_strea
 
     let ended = tokio::time::timeout(Duration::from_secs(2), wire::recv::<Frame>(&mut stream.recv)).await.unwrap();
     assert!(!matches!(ended, Ok(Some(_))));
-    conn.close(0, b"done");
+    conn.close(0, "done");
 
-    for _ in 0..100 {
-        if owner.node.0.protocols.streams.used() == (0, 0) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(owner.node.0.protocols.streams.used(), (0, 0));
-}
-
-async fn wait_streams_reclaimed(node: &Node) {
-    for _ in 0..100 {
-        if node.0.protocols.streams.used() == (0, 0) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(node.0.protocols.streams.used(), (0, 0));
+    owner.node.0.protocols.streams.wait_empty(100, Duration::from_millis(10)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_remote_view_call_reclaims_stream_quota() {
-    let owner = crate::test_peers::peer_with("owner", |cfg| {
+    let (owner, guest) = pair_with("owner", "guest", |cfg| {
         cfg.limits.max_streams_per_peer = 1;
         cfg.limits.max_streams_global = 2;
-    })
-    .await;
-    let guest = crate::test_peers::peer("guest").await;
-    crate::test_peers::meet(&owner.node, &guest.node).await;
+    }).await;
 
     let session = "call-quota-reclaim";
-    let writer = owner.library.create(session).unwrap().writer;
-    let attrs = [
-        (attr::ID, Value::from(session)),
-        (attr::HARNESS, "omp".into()),
-        (attr::NODE, owner.node.key().to_string().as_str().into()),
-        (attr::CREATED, 1i64.into()),
-    ];
-    let root = writer.commit(Draft::insert(DomNodeId::DOCUMENT, ElementKind::Session, attrs, "")).unwrap().node;
-    let turn = writer.commit(Draft::insert(root, ElementKind::Turn, Attrs::new(), "")).unwrap().node;
-    writer.commit(Draft::insert(turn, ElementKind::Message, [(attr::ROLE, "user")], "hello")).unwrap();
-    let scope = Scope::new(Resource::Session { id: session.into() }, [Action::Drive]).unwrap();
-    owner.node.issue_grant(&guest.node.key().to_string(), vec![scope], None, false).await.unwrap();
-
+    let (_writer, _) = share_message(&owner, &guest, session).await;
     let owner_key = owner.node.key().to_string();
 
     let view = open(&guest.node, owner.node.key(), session).await.unwrap();
     assert_eq!(owner.node.0.protocols.streams.used(), (1, 1));
     assert!(guest.node.list_remote(&owner_key).await.is_err());
 
-    let visible_msg = view.writer().with_dom(|d| d.iter().find(|n| n.kind == ElementKind::Message).unwrap().id);
-    let (entered_rx, release_tx) = test_hooks::install_drive_barrier(session);
+    let visible_msg = view.writer().with_dom(first_message);
+    let (gate, entered_rx, release_tx, _) = crate::protocols::tests::Barrier::at(());
+    assert!(owner.node.0.protocols.drive.set(Arc::new(gate)).is_ok());
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut drive_fut = Box::pin(view.drive(Draft::append(visible_msg, " cancelled")));
         tokio::select! {
@@ -265,7 +222,10 @@ async fn cancelled_remote_view_call_reclaims_stream_quota() {
             entered = entered_rx => entered.unwrap(),
             res = &mut drive_fut => panic!("drive finished before cancellation: {res:?}"),
         }
+        let mut queued = Box::pin(view.prompt("waiting for the drive"));
+        assert!(futures::poll!(&mut queued).is_pending());
         drop(drive_fut);
+        assert_eq!(queued.await.unwrap_err().code, Errc::Rejected);
     })
     .await
     .unwrap();
@@ -274,16 +234,16 @@ async fn cancelled_remote_view_call_reclaims_stream_quota() {
     assert!(view.prompt("after-cancel").await.is_err());
     let _ = release_tx.send(());
 
-    wait_streams_reclaimed(&owner.node).await;
+    owner.node.0.protocols.streams.wait_empty(100, Duration::from_millis(10)).await;
     let listed = guest.node.list_remote(&owner_key).await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, session);
-    wait_streams_reclaimed(&owner.node).await;
+    owner.node.0.protocols.streams.wait_empty(100, Duration::from_millis(10)).await;
 
     let view2 = open(&guest.node, owner.node.key(), session).await.unwrap();
     view2.prompt("after-reclaim").await.unwrap();
 
     drop(view2);
     drop(view);
-    wait_streams_reclaimed(&owner.node).await;
+    owner.node.0.protocols.streams.wait_empty(100, Duration::from_millis(10)).await;
 }

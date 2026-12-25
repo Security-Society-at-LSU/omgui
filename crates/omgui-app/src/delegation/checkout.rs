@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use crate::platform::local_absolute;
 use super::git;
 
 const OUTSIDE: &str = "cwd_outside_repository";
@@ -51,17 +52,7 @@ fn common_dir(cwd: &Path) -> Option<PathBuf> {
 
 fn directory(path: &Path) -> Option<PathBuf> {
     if !local_absolute(path) { return None; }
-    let path = omgui_util::fs::canonicalize(path).ok()?;
+    let path = omgui_exec::paths::canonicalize(path).ok()?;
     (local_absolute(&path) && path.is_dir()).then_some(path)
 }
 
-fn local_absolute(path: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-        if !matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))) {
-            return false;
-        }
-    }
-    path.is_absolute()
-}

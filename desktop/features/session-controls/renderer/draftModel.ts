@@ -1,4 +1,6 @@
-import type {SessionControlState, SessionLaunchChoices} from '../shared/sessionControls';
+import type {SessionControlState} from '../shared/api';
+import {rolePreset} from './modelIdentity';
+import type {SessionLaunchChoices} from '../../sessions/shared/api';
 
 export function missingOmpDefault(harness: string | null, catalogError?: string | null) {
   return harness === 'omp' && /\bno default model selected\b/i.test(catalogError ?? '');
@@ -16,8 +18,7 @@ function listedModel(state: SessionControlState, model: string | null | undefine
 export function ompDraftChoiceAvailable(state: SessionControlState, choices?: SessionLaunchChoices) {
   if (choices?.model) return listedModel(state, choices.model);
   if (choices?.role) {
-    const role = Object.hasOwn(state.roleModels, choices.role) ? state.roleModels[choices.role] : undefined;
-    return state.roles.includes(choices.role) && listedModel(state, role?.model);
+    return state.roles.includes(choices.role) && listedModel(state, rolePreset(state, choices.role)?.model);
   }
   return listedModel(state, state.model);
 }

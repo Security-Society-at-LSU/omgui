@@ -11,7 +11,7 @@ fn rejects_nonlocal_and_ambiguous_engine_endpoints() {
     ] {
         let error = Endpoint::parse(host).unwrap_err();
         assert_eq!(error.code, Errc::Unsupported, "{host}");
-        assert!(!error.msg.contains(host));
+        assert!(!error.message.contains(host));
     }
     Endpoint::parse(DEFAULT_HOST).unwrap();
 }
@@ -69,7 +69,7 @@ fn multiplex_accepts_partial_headers_and_payloads_without_mixing_channels() {
     assert_eq!(decoder.take(&mut bytes).unwrap(), Some((1, Bytes::from_static(b"t!"))));
     assert_eq!(decoder.take(&mut bytes).unwrap(), Some((2, Bytes::from_static(b"err"))));
     let mut bytes = Bytes::from_static(b"\x03\x00\x00\x00\x00\x00\x00\x06secret");
-    assert!(!decoder.take(&mut bytes).unwrap_err().msg.contains("secret"));
+        assert!(!decoder.take(&mut bytes).unwrap_err().message.contains("secret"));
 }
 
 pub(in crate::docker) fn test_engine(path: PathBuf) -> Engine {

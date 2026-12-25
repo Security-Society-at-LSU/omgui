@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests as source;
 
 const NODE: &str = "[[node]]\nid = 'a'\nprompt = 'run'\noutcomes = ['ok']\n";
 const INSTANCE: &str = "[[node]]\nid = 'instance'\ngraph = 'child'\n";
@@ -12,7 +13,7 @@ struct Jams {
 impl Jams {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let base = omgui_util::fs::canonicalize(dir.path()).unwrap();
+        let base = omgui_exec::paths::canonicalize(dir.path()).unwrap();
         let project = base.join("project/.omp/jams");
         let global = base.join("global/jams");
         for path in [&project, &global] { std::fs::create_dir_all(path).unwrap(); }
@@ -20,22 +21,37 @@ impl Jams {
     }
 
     fn put(&self, name: &str, text: &str) -> PathBuf {
-        let path = self.roots.global.join(format!("{name}.toml"));
-        std::fs::write(&path, text).unwrap();
-        path
+        source::file(self.roots.global.join(format!("{name}.toml")), text)
     }
 
     fn load(&self, name: &str) -> Result<Loaded, Vec<LoadError>> { load(name, &self.roots, BTreeMap::new()) }
 }
 
-fn location(errors: Vec<LoadError>, file: &Path, line: usize, message: &str) {
+fn location(case: &str, errors: &[LoadError], file: &Path, line: usize, message: &str) {
     assert!(errors.iter().any(|error| error.file == file && error.line == line && error.message.contains(message)),
-        "expected {}:{line}: {message}, got {errors:?}", file.display());
+        "{case}: expected {}:{line}: {message}, got {errors:?}", file.display());
 }
 
-fn parse_error(text: &str, line: usize, message: &str) {
+fn round_trip(graph: &Graph) {
+    assert_eq!(parse(&graph.path, &to_toml(graph)).unwrap(), *graph);
+}
+
+fn loaded_agent(jams: &Jams, fields: &str) -> AgentNode {
+    jams.put("agent", &format!("{NODE}{fields}"));
+    let loaded = jams.load("agent").unwrap();
+    round_trip_agent(loaded.top()).clone()
+}
+
+fn round_trip_agent(graph: &Graph) -> &AgentNode {
+    round_trip(graph);
+    let NodeKind::Agent(agent) = &graph.nodes[0].kind else { panic!("expected agent") };
+    agent
+}
+
+fn parse_error(case: &str, text: &str, line: usize, message: &str) {
     let file = Path::new("example.toml");
-    location(parse(file, text).unwrap_err(), file, line, message);
+    let Err(errors) = parse(file, text) else { panic!("{case}: unexpectedly parsed {text}") };
+    location(case, &errors, file, line, message);
 }
 
 #[test]
@@ -48,79 +64,87 @@ fn agent_execution_modes_round_trip_and_reject_non_agent_uses() {
         ("execution = 'session'\nindependent = true", Execution::Session, true),
     ] {
         let graph = parse(path, &format!("{NODE}{suffix}")).unwrap();
-        let NodeKind::Agent(agent) = &graph.nodes[0].kind else { panic!("expected agent") };
+        let agent = round_trip_agent(&graph);
         assert_eq!((agent.execution, agent.independent), (expected, independent));
-        assert_eq!(parse(path, &to_toml(&graph)).unwrap(), graph);
     }
-    parse_error(&format!("{NODE}execution = 'unknown'\n"), 5, "execution: expected");
-    parse_error(&format!("{NODE}independent = 'true'\n"), 5, "independent: expected a boolean");
-    parse_error(&format!("{INSTANCE}execution = 'native'\n"), 4, "execution cannot be used with graph");
-    parse_error("[[node]]\nid = 'a'\nrun = 'true'\nindependent = true\n", 4, "independent cannot be used with run");
+    parse_error("unknown execution", &format!("{NODE}execution = 'unknown'\n"), 5, "execution: expected");
+    parse_error("non-boolean independence", &format!("{NODE}independent = 'true'\n"), 5, "independent: expected a boolean");
+    parse_error("graph execution", &format!("{INSTANCE}execution = 'native'\n"), 4, "execution cannot be used with graph");
+    parse_error("program independence", "[[node]]\nid = 'a'\nrun = 'true'\nindependent = true\n", 4, "independent cannot be used with run");
+}
+
+#[test]
+fn graph_numbers_keep_their_radix_and_range_diagnostics() {
+    let graph = parse(Path::new("counts.toml"), "concurrency = 0xff\n").unwrap();
+    assert_eq!(graph.concurrency, Some(255));
+    parse_error("concurrency overflow", "concurrency = 4294967296", 1, "concurrency: expected an unsigned 32-bit integer");
+    parse_error("negative timeout", "[[node]]\nid = 'x'\nrun = 'true'\ntimeout_ms = -1", 4, "timeout_ms: expected a nonnegative integer");
 }
 
 #[test]
 fn unknown_edge_endpoints() {
     let file = Path::new("example.toml");
     let errors = parse(file, &format!("{NODE}\n[[edge]]\nfrom = 'ghost'\non = 'ok'\nto = 'lost'\n")).unwrap_err();
-    location(errors.clone(), file, 7, "unknown node \"ghost\"");
-    location(errors, file, 9, "unknown node \"lost\"");
+    location("edge source", &errors, file, 7, "unknown node \"ghost\"");
+    location("edge target", &errors, file, 9, "unknown node \"lost\"");
 }
 
 #[test]
-fn unknown_after_node() {
-    parse_error(&format!("{NODE}after = [\n 'ghost',\n]\n"), 5, "unknown node \"ghost\"");
+fn node_diagnostics_point_at_the_offending_source_line() {
+    let program = |command| source::program("test", command, &[]);
+    let exit = source::program("test", "['true']", &["pass"]) + "[node.exit]\n";
+    let cases: &[(&str, &str, usize, &str)] = &[
+        ("unknown_after_node", &format!("{NODE}after = [\n 'ghost',\n]\n"), 5, "unknown node \"ghost\""),
+        ("unknown_for_each_node", &format!("{NODE}for_each = 'ghost.items'\n"), 5, "unknown node \"ghost\""),
+        ("unknown_template_node", "[[node]]\nid = 'a'\nprompt = \"\"\"\nShow {{ghost.summary}}.\n\"\"\"\n", 3, "unknown node \"ghost\""),
+        ("unknown_template_arg", "[[node]]\nid = 'a'\nprompt = 'Show {{args.ghost}}.'\n", 3, "unknown argument \"ghost\""),
+        ("item_outside_fanout", &format!("{INSTANCE}args = {{ x = '{{{{ item }}}}' }}\n"), 4, "{{item}} requires for_each"),
+        ("unknown_edge_outcome", &format!("{NODE}[[edge]]\nfrom = 'a'\non = 'missing'\nto = 'a'\nmax_visits = 1\n"), 7, "unknown outcome \"missing\""),
+        ("unbounded_cycle_through_after", &format!("{NODE}[[node]]\nid = 'b'\nprompt = 'review'\nafter = ['a']\noutcomes = ['retry']\n\n[[edge]]\nfrom = 'b'\non = 'retry'\nto = 'a'\n"), 11, "requires max_visits"),
+        ("unbounded_cycle_through_edges", &format!("{NODE}[[node]]\nid = 'b'\nprompt = 'review'\noutcomes = ['retry']\n[[edge]]\nfrom = 'a'\non = 'ok'\nto = 'b'\n[[edge]]\nfrom = 'b'\non = 'retry'\nto = 'a'\n"), 13, "requires max_visits"),
+        ("unsupported_harness", &format!("{NODE}harness = 'claude'\n"), 5, "unsupported harness"),
+        ("unsupported_access", &format!("{NODE}access = 'write'\n"), 5, "unsupported access"),
+        ("unsupported_isolation", &format!("{NODE}isolation = 'separate'\n"), 5, "unsupported isolation"),
+        ("duplicate_node_id", &format!("{NODE}\n{NODE}"), 7, "duplicate node id \"a\""),
+        ("empty_cwd", &format!("{NODE}cwd = ' '\n"), 5, "cwd must not be empty"),
+        ("cwd_with_isolation", &format!("{NODE}isolation = 'worktree'\ncwd = 'wt'\n"), 6, "cwd cannot be used with isolation"),
+        ("cwd_with_run", "[[node]]\nid = 'a'\nrun = 'true'\ncwd = 'wt'\n", 4, "cwd cannot be used with run"),
+        ("cwd_with_graph", &format!("{INSTANCE}cwd = 'wt'\n"), 4, "cwd cannot be used with graph"),
+        ("prompt_and_graph", &format!("# comment\n{NODE}graph = 'child'\n"), 2, "exactly one of prompt or graph"),
+        ("neither_prompt_nor_graph", "# comment\n[[node]]\nid = 'bare'\n", 2, "exactly one of prompt or graph"),
+        ("template_in_shell", &program("'echo {{args.secret}}'"), 3, "shell commands cannot use templates"),
+        ("empty_argv", &program("[]"), 3, "non-empty program"),
+        ("unknown_argv_argument", &program("['echo', '{{args.unknown}}']"), 3, "unknown argument"),
+        ("agent_with_run", &(program("['true']") + "agent = 'worker'"), 4, "agent cannot be used with run"),
+        ("invalid_exit_code", &format!("{exit}unknown = 'pass'"), 6, "invalid exit code"),
+        ("unknown_exit_outcome", &format!("{exit}'*' = 'oops'"), 6, "unknown outcome"),
+    ];
+    for &(case, text, line, message) in cases {
+        parse_error(case, text, line, message);
+    }
 }
 
 #[test]
-fn unknown_for_each_node() {
-    parse_error(&format!("{NODE}for_each = 'ghost.items'\n"), 5, "unknown node \"ghost\"");
-}
-
-#[test]
-fn unknown_template_node() {
-    parse_error("[[node]]\nid = 'a'\nprompt = \"\"\"\nShow {{ghost.summary}}.\n\"\"\"\n", 3, "unknown node \"ghost\"");
-}
-
-#[test]
-fn unknown_template_arg() {
-    parse_error("[[node]]\nid = 'a'\nprompt = 'Show {{args.ghost}}.'\n", 3, "unknown argument \"ghost\"");
-}
-
-#[test]
-fn item_outside_fanout() {
-    parse_error(&format!("{INSTANCE}args = {{ x = '{{{{ item }}}}' }}\n"), 4, "{{item}} requires for_each");
-}
-
-#[test]
-fn unknown_edge_outcome() {
-    parse_error(&format!("{NODE}[[edge]]\nfrom = 'a'\non = 'missing'\nto = 'a'\nmax_visits = 1\n"), 7, "unknown outcome \"missing\"");
-}
-
-#[test]
-fn unknown_agent() {
-    let jams = Jams::new();
-    let file = jams.put("root", &format!("{NODE}agent = 'ghost'\n"));
-    location(jams.load("root").unwrap_err(), &file, 5, "unknown agent \"ghost\"");
-}
-
-#[test]
-fn unbounded_cycle_through_after() {
-    parse_error(&format!("{NODE}[[node]]\nid = 'b'\nprompt = 'review'\nafter = ['a']\noutcomes = ['retry']\n\n[[edge]]\nfrom = 'b'\non = 'retry'\nto = 'a'\n"), 11, "requires max_visits");
-}
-
-#[test]
-fn unbounded_cycle_through_edges() {
-    parse_error(&format!("{NODE}[[node]]\nid = 'b'\nprompt = 'review'\noutcomes = ['retry']\n[[edge]]\nfrom = 'a'\non = 'ok'\nto = 'b'\n[[edge]]\nfrom = 'b'\non = 'retry'\nto = 'a'\n"), 13, "requires max_visits");
-}
-
-#[test]
-fn unsupported_harness() {
-    parse_error(&format!("{NODE}harness = 'claude'\n"), 5, "unsupported harness");
-}
-
-#[test]
-fn unsupported_access() {
-    parse_error(&format!("{NODE}access = 'write'\n"), 5, "unsupported access");
+fn graph_diagnostics_identify_invalid_root_and_instance_declarations() {
+    type Case<'a> = (&'a str, &'a str, Option<&'a str>, usize, &'a str);
+    let cases: &[Case<'_>] = &[
+        ("unknown_agent", &format!("{NODE}agent = 'ghost'\n"), None, 5, "unknown agent \"ghost\""),
+        ("root_required_arg", &format!("# root\nargs = {{ x = 'required' }}\n{NODE}"), None, 2, "required argument \"x\""),
+        ("interface_required_arg_at_root", CHILD, None, 2, "required argument \"x\""),
+        ("instance_required_arg", &format!("{INSTANCE}args = {{}}\n"), Some(CHILD), 4, "required argument \"x\""),
+        ("instance_without_args_points_to_its_table", &format!("# comment\n\n{INSTANCE}"), Some(CHILD), 3, "required argument \"x\""),
+        ("instance_outcome_not_exported", &format!("{INSTANCE}args = {{ x = '123' }}\noutcomes = ['ghost']\n"), Some(CHILD), 5, "outcome \"ghost\" is not"),
+        ("instance_edge_outcome_not_exported", &format!("{NODE}{INSTANCE}args = {{ x = '123' }}\n[[edge]]\nfrom = 'instance'\non = 'ghost'\nto = 'a'\n"), Some(CHILD), 11, "edge outcome \"ghost\" is not"),
+        ("instance_requires_interface", INSTANCE, Some(NODE), 3, "has no [interface]"),
+        ("unknown_instance_graph", INSTANCE, None, 3, "unknown graph \"child\""),
+    ];
+    for &(case, text, child, line, message) in cases {
+        let jams = Jams::new();
+        if let Some(child) = child { jams.put("child", child); }
+        let file = jams.put("root", text);
+        let Err(errors) = jams.load("root") else { panic!("{case}: unexpectedly loaded {text}") };
+        location(case, &errors, &file, line, message);
+    }
 }
 
 #[test]
@@ -128,37 +152,17 @@ fn canonical_agent_access_levels_load_and_round_trip() {
     let jams = Jams::new();
     for level in AccessLevel::ALL {
         let access = level.as_str();
-        let source = format!("{NODE}access = '{access}'\n");
-        let path = jams.put("agent", &source);
-        let loaded = jams.load("agent").unwrap();
-        let graph = loaded.top();
-        let NodeKind::Agent(agent) = &graph.nodes[0].kind else { panic!("expected agent") };
+        let agent = loaded_agent(&jams, &format!("access = '{access}'"));
         assert_eq!(agent.access.as_deref(), Some(access));
-        assert_eq!(parse(&path, &to_toml(graph)).unwrap(), *graph);
     }
-}
-
-#[test]
-fn unsupported_isolation() {
-    parse_error(&format!("{NODE}isolation = 'separate'\n"), 5, "unsupported isolation");
 }
 
 #[test]
 fn agent_cwd_round_trips_and_checks_its_template() {
     let file = Path::new("example.toml");
     let graph = parse(file, &format!("args = {{ issue = 'required' }}\n{NODE}cwd = '.claude/worktrees/{{{{args.issue}}}}'\n")).unwrap();
-    let NodeKind::Agent(agent) = &graph.nodes[0].kind else { panic!("expected agent") };
-    assert_eq!(agent.cwd.as_deref(), Some(".claude/worktrees/{{args.issue}}"));
-    assert_eq!(parse(file, &to_toml(&graph)).unwrap(), graph);
-    parse_error(&format!("{NODE}cwd = 'wt/{{{{args.ghost}}}}'\n"), 5, "unknown argument \"ghost\"");
-}
-
-#[test]
-fn cwd_rejected_where_it_cannot_apply() {
-    parse_error(&format!("{NODE}cwd = ' '\n"), 5, "cwd must not be empty");
-    parse_error(&format!("{NODE}isolation = 'worktree'\ncwd = 'wt'\n"), 6, "cwd cannot be used with isolation");
-    parse_error("[[node]]\nid = 'a'\nrun = 'true'\ncwd = 'wt'\n", 4, "cwd cannot be used with run");
-    parse_error(&format!("{INSTANCE}cwd = 'wt'\n"), 4, "cwd cannot be used with graph");
+    assert_eq!(round_trip_agent(&graph).cwd.as_deref(), Some(".claude/worktrees/{{args.issue}}"));
+    parse_error("cwd template", &format!("{NODE}cwd = 'wt/{{{{args.ghost}}}}'\n"), 5, "unknown argument \"ghost\"");
 }
 
 #[test]
@@ -166,13 +170,9 @@ fn agent_model_selectors_and_effort_round_trip() {
     let mut jams = Jams::new();
     jams.roots.roles = Some(vec!["slow".into()]);
     for selector in ["@slow", "@slow:high", "anthropic/sonnet:high"] {
-        let path = jams.put("agent", &format!("{NODE}model = '{selector}'\neffort = 'high'\n"));
-        let loaded = jams.load("agent").unwrap();
-        let graph = loaded.top();
-        let NodeKind::Agent(agent) = &graph.nodes[0].kind else { panic!("expected agent") };
+        let agent = loaded_agent(&jams, &format!("model = '{selector}'\neffort = 'high'"));
         assert_eq!(agent.model.as_deref(), Some(selector));
         assert_eq!(agent.effort.as_deref(), Some("high"));
-        assert_eq!(parse(&path, &to_toml(graph)).unwrap(), *graph);
     }
 }
 
@@ -183,99 +183,37 @@ fn invalid_agent_settings_point_at_the_field_and_node() {
     let path = jams.put("agent", &format!("{NODE}model = '@slow:unknown'\neffort = 'turbo'\n"));
     let errors = jams.load("agent").unwrap_err();
     assert!(errors.iter().all(|e| e.node.as_deref() == Some("a")));
-    location(errors.clone(), &path, 5, "invalid model selector");
-    location(errors, &path, 6, "unknown effort");
+    location("model selector", &errors, &path, 5, "invalid model selector");
+    location("effort", &errors, &path, 6, "unknown effort");
 
     jams.put("agent", &format!("{NODE}model = '@missing:high'\n"));
     let errors = jams.load("agent").unwrap_err();
     assert_eq!(errors[0].node.as_deref(), Some("a"));
-    location(errors, &path, 5, "unknown model role @missing; available roles: slow, review");
+    location("model role", &errors, &path, 5, "unknown model role @missing; available roles: slow, review");
 
     jams.roots.roles = None;
     assert!(jams.load("agent").is_ok());
 }
 
 #[test]
-fn duplicate_node_id() {
-    parse_error(&format!("{NODE}\n{NODE}"), 7, "duplicate node id \"a\"");
-}
-
-#[test]
-fn root_required_arg() {
-    let jams = Jams::new();
-    let file = jams.put("root", &format!("# root\nargs = {{ x = 'required' }}\n{NODE}"));
-    location(jams.load("root").unwrap_err(), &file, 2, "required argument \"x\"");
-}
-
-#[test]
-fn interface_required_arg_at_root() {
-    let jams = Jams::new();
-    let file = jams.put("root", CHILD);
-    location(jams.load("root").unwrap_err(), &file, 2, "required argument \"x\"");
-}
-
-#[test]
-fn instance_required_arg() {
-    let jams = Jams::new();
-    jams.put("child", CHILD);
-    let file = jams.put("root", &format!("{INSTANCE}args = {{}}\n"));
-    location(jams.load("root").unwrap_err(), &file, 4, "required argument \"x\"");
-}
-
-#[test]
-fn instance_without_args_points_to_its_table() {
-    let jams = Jams::new();
-    jams.put("child", CHILD);
-    let file = jams.put("root", &format!("# comment\n\n{INSTANCE}"));
-    location(jams.load("root").unwrap_err(), &file, 3, "required argument \"x\"");
-}
-
-#[test]
-fn instance_outcome_not_exported() {
-    let jams = Jams::new();
-    jams.put("child", CHILD);
-    let file = jams.put("root", &format!("{INSTANCE}args = {{ x = '123' }}\noutcomes = ['ghost']\n"));
-    location(jams.load("root").unwrap_err(), &file, 5, "outcome \"ghost\" is not");
-}
-
-#[test]
-fn instance_edge_outcome_not_exported() {
-    let jams = Jams::new();
-    jams.put("child", CHILD);
-    let file = jams.put("root", &format!("{NODE}{INSTANCE}args = {{ x = '123' }}\n[[edge]]\nfrom = 'instance'\non = 'ghost'\nto = 'a'\n"));
-    location(jams.load("root").unwrap_err(), &file, 11, "edge outcome \"ghost\" is not");
-}
-
-#[test]
-fn instance_requires_interface() {
-    let jams = Jams::new();
-    jams.put("child", NODE);
-    let file = jams.put("root", INSTANCE);
-    location(jams.load("root").unwrap_err(), &file, 3, "has no [interface]");
-}
-
-#[test]
-fn direct_inclusion() {
-    let jams = Jams::new();
-    let file = jams.put("child", INSTANCE);
-    location(jams.load("child").unwrap_err(), &file, 3, "recursive inclusion");
-}
-
-#[test]
-fn transitive_inclusion() {
-    let jams = Jams::new();
-    jams.put("root", INSTANCE);
-    let file = jams.put("child", "[interface]\noutcomes = ['ok']\n[[node]]\nid = 'again'\ngraph = 'root'\n");
-    location(jams.load("root").unwrap_err(), &file, 5, "recursive inclusion");
+fn recursive_inclusion_points_at_the_reference_in_the_child() {
+    let back_edge = "[interface]\noutcomes = ['ok']\n[[node]]\nid = 'again'\ngraph = 'root'\n";
+    for (case, entry, child, line) in [
+        ("direct_inclusion", "child", INSTANCE, 3),
+        ("transitive_inclusion", "root", back_edge, 5),
+    ] {
+        let jams = Jams::new();
+        if entry == "root" { jams.put(entry, INSTANCE); }
+        let file = jams.put("child", child);
+        location(case, &jams.load(entry).unwrap_err(), &file, line, "recursive inclusion");
+    }
 }
 
 #[test]
 fn same_reference_name_as_root_in_a_different_file_is_not_recursive() {
     let jams = Jams::new();
     jams.put("step", "[[node]]\nid = 'entry'\ngraph = 'bundle'\n");
-    let folder = jams.roots.global.join("bundle");
-    std::fs::create_dir(&folder).unwrap();
-    std::fs::write(folder.join("bundle.jam"), "[interface]\noutcomes = ['ok']\n[[node]]\nid = 'local'\ngraph = 'step'\n").unwrap();
+    let folder = source::bundle(&jams.roots.global, "bundle", "[interface]\noutcomes = ['ok']\n[[node]]\nid = 'local'\ngraph = 'step'\n");
     std::fs::write(folder.join("step.jam"), "[interface]\noutcomes = ['ok']\n").unwrap();
     let loaded = jams.load("step").unwrap();
     let entry = loaded.instance_key(&loaded.root, &loaded.top().nodes[0]).unwrap();
@@ -292,31 +230,18 @@ fn depth_is_checked_even_when_child_was_already_loaded() {
     jams.put("n2", &nested("n3"));
     let file = jams.put("n3", &nested("n4"));
     jams.put("n4", "[interface]\noutcomes = ['ok']\n");
-    location(jams.load("root").unwrap_err(), &file, 5, "exceeds nesting depth 4");
+    location("depth", &jams.load("root").unwrap_err(), &file, 5, "exceeds nesting depth 4");
 
     jams.roots.max_depth = 5;
     assert!(jams.load("root").is_ok());
     jams.roots.max_depth = 2;
-    location(jams.load("root").unwrap_err(), &jams.roots.global.join("n1.toml"), 5, "exceeds nesting depth 2");
-}
-
-#[test]
-fn unknown_instance_graph() {
-    let jams = Jams::new();
-    let file = jams.put("root", INSTANCE);
-    location(jams.load("root").unwrap_err(), &file, 3, "unknown graph \"child\"");
+    location("depth", &jams.load("root").unwrap_err(), &jams.roots.global.join("n1.toml"), 5, "exceeds nesting depth 2");
 }
 
 #[test]
 fn unknown_root_graph() {
     let jams = Jams::new();
-    location(jams.load("missing").unwrap_err(), &jams.roots.global.join("missing.toml"), 0, "unknown graph \"missing\"");
-}
-
-#[test]
-fn prompt_and_graph_are_mutually_exclusive() {
-    parse_error(&format!("# comment\n{NODE}graph = 'child'\n"), 2, "exactly one of prompt or graph");
-    parse_error("# comment\n[[node]]\nid = 'bare'\n", 2, "exactly one of prompt or graph");
+    location("root", &jams.load("missing").unwrap_err(), &jams.roots.global.join("missing.toml"), 0, "unknown graph \"missing\"");
 }
 
 #[test]
@@ -324,8 +249,8 @@ fn rtl_slice_and_soc_use_project_override() {
     let mut jams = Jams::new();
     jams.roots.agents = ["planner", "rtl", "reviewer"].map(str::to_owned).to_vec();
     let global_child = jams.put("rtl-slice", NODE);
-    let project_child = jams.roots.project.as_ref().unwrap().join("rtl-slice.toml");
-    std::fs::write(&project_child, r##"
+    let project_child = source::file(jams.roots.project.as_ref().unwrap().join("rtl-slice.toml"), &[
+        r#"
 name = "rtl-slice"
 description = "Model, RTL and review for one hardware slice"
 args = { slice = "required", spec = "optional" }
@@ -335,61 +260,23 @@ concurrency = 4
 args = { slice = "required", spec = "optional" }
 outcomes = ["approve", "blocked"]
 items = "list of files changed"
-
-[[node]]
-id = "plan"
-agent = "planner"
-prompt = "Break {{args.slice}} into work items. Post the contract to #main."
-outcomes = ["ready", "blocked"]
-
-[[node]]
-id = "impl"
-agent = "rtl"
-for_each = "plan.items"
-channel = "#impl"
-prompt = "Implement {{item}}. Follow the contract on the board."
-outcomes = ["done", "failed"]
-
-[[node]]
-id = "review"
-agent = "reviewer"
-after = ["impl"]
-prompt = "Review the impl work against the contract."
-outcomes = ["approve", "changes"]
-
-[[edge]]
-from = "plan"
-on = "ready"
-to = "impl"
-
-[[edge]]
-from = "review"
-on = "changes"
-to = "impl"
-max_visits = 3
-"##).unwrap();
-    let soc = jams.put("soc", r##"
-[[node]]
-id = "plan"
-prompt = "Write the spec."
-outcomes = ["ready"]
-
-[[node]]
-id = "uart"
-graph = "rtl-slice"
-args = { slice = "uart", spec = "{{plan.summary}}" }
-outcomes = ["approve", "blocked"]
-
-[[node]]
-id = "dma"
-graph = "rtl-slice"
-args = { slice = "dma" }
-
-[[edge]]
-from = "plan"
-on = "ready"
-to = "uart"
-"##);
+"#.into(),
+        source::agent("plan", "Break {{args.slice}} into work items. Post the contract to #main.", &["ready", "blocked"])
+            + "agent = 'planner'\n",
+        source::agent("impl", "Implement {{item}}. Follow the contract on the board.", &["done", "failed"])
+            + "agent = 'rtl'\nfor_each = 'plan.items'\nchannel = '#impl'\n",
+        source::agent("review", "Review the impl work against the contract.", &["approve", "changes"])
+            + "agent = 'reviewer'\nafter = ['impl']\n",
+        source::edge("plan", "ready", "impl"),
+        source::edge("review", "changes", "impl") + "max_visits = 3\n",
+    ].concat());
+    let slice = |id: &str| source::instance(id, "rtl-slice");
+    let soc = jams.put("soc", &[
+        source::agent("plan", "Write the spec.", &["ready"]),
+        slice("uart") + "args = { slice = 'uart', spec = '{{plan.summary}}' }\noutcomes = ['approve', 'blocked']\n",
+        slice("dma") + "args = { slice = 'dma' }\n",
+        source::edge("plan", "ready", "uart"),
+    ].concat());
     std::fs::write(jams.dir.path().join("hidden.toml"), NODE).unwrap();
     assert_eq!(find("rtl-slice", &jams.roots), Some(project_child.clone()));
     assert_eq!(find("soc", &jams.roots), Some(soc.clone()));
@@ -406,9 +293,7 @@ to = "uart"
     assert_eq!(loaded.top().nodes[2].outcomes, ["approve", "blocked"]);
     let source = std::fs::read_to_string(&soc).unwrap();
     let raw = parse(&soc, &source).unwrap();
-    for graph in [child, loaded.top(), &raw] {
-        assert_eq!(parse(&graph.path, &to_toml(graph)).unwrap(), *graph);
-    }
+    for graph in [child, loaded.top(), &raw] { round_trip(graph); }
     let inline = load_source(&source, &jams.roots, BTreeMap::new()).unwrap();
     assert_eq!(inline.graph(inline.instance_key(&inline.root, &inline.top().nodes[1]).unwrap()), child);
     assert_eq!(inline.top().nodes, loaded.top().nodes);
@@ -416,9 +301,12 @@ to = "uart"
 
 #[test]
 fn invocation_handles_bare_and_quoted_words() {
-    assert_eq!(parse_invocation("jammin"), None);
-    assert_eq!(parse_invocation(" jammin \n"), None);
-    assert_eq!(parse_invocation("jammination rtl"), None);
+    for invalid in [
+        "jammin", " jammin \n", "jammination rtl",
+        "jammin rtl k=\"unterminated", "jammin rtl positional", "jammin rtl =value",
+    ] {
+        assert_eq!(parse_invocation(invalid), None, "{invalid:?}");
+    }
     assert_eq!(parse_invocation("jammin rtl"), Some(("rtl".into(), BTreeMap::new())));
     let command = r#"  jammin "rtl slice" slice=uart spec="a b" test='c=d' empty="" mix='a b'c escaped=a\ b quote="a\"b"  "#;
     let (name, args) = parse_invocation(command).unwrap();
@@ -428,46 +316,27 @@ fn invocation_handles_bare_and_quoted_words() {
         ("empty".into(), "".into()), ("mix".into(), "a bc".into()), ("escaped".into(), "a b".into()),
         ("quote".into(), "a\"b".into()),
     ]));
-    assert_eq!(parse_invocation("jammin rtl k=\"unterminated"), None);
-    assert_eq!(parse_invocation("jammin rtl positional"), None);
-    assert_eq!(parse_invocation("jammin rtl =value"), None);
 }
 
 #[test]
 fn source_diagnostics_point_at_session_lines() {
     let roots = Roots::default();
     let file = Path::new("session graph");
-    location(load_source(&format!("{NODE}agent = 'ghost'"), &roots, BTreeMap::new()).unwrap_err(), file, 5, "unknown agent");
-    location(load_source(INSTANCE, &roots, BTreeMap::new()).unwrap_err(), file, 3, "unknown graph");
-    location(load_source(&format!("{NODE}after = ['ghost']"), &roots, BTreeMap::new()).unwrap_err(), file, 5, "unknown node");
+    location("session", &load_source(&format!("{NODE}agent = 'ghost'"), &roots, BTreeMap::new()).unwrap_err(), file, 5, "unknown agent");
+    location("session", &load_source(INSTANCE, &roots, BTreeMap::new()).unwrap_err(), file, 3, "unknown graph");
+    location("session", &load_source(&format!("{NODE}after = ['ghost']"), &roots, BTreeMap::new()).unwrap_err(), file, 5, "unknown node");
 }
 
 #[test]
 fn layout_ranks_a_diamond_and_ignores_indirect_back_edge() {
-    let graph = parse(Path::new("diamond.toml"), &format!("{NODE}{}", r#"
-[[node]]
-id = "c"
-prompt = ""
-after = ["a"]
-[[node]]
-id = "b"
-prompt = ""
-[[node]]
-id = "d"
-prompt = ""
-outcomes = ["retry"]
-after = ["b", "c"]
-[[edge]]
-from = "d"
-on = "retry"
-to = "a"
-max_visits = 1
-[[edge]]
-from = "a"
-on = "ok"
-to = "b"
-max_visits = 1
-"#)).unwrap();
+    let graph = parse(Path::new("diamond.toml"), &[
+        NODE.into(),
+        source::agent("c", "", &[]) + "after = ['a']\n",
+        source::agent("b", "", &[]),
+        source::agent("d", "", &["retry"]) + "after = ['b', 'c']\n",
+        source::edge("d", "retry", "a") + "max_visits = 1\n",
+        source::edge("a", "ok", "b") + "max_visits = 1\n",
+    ].concat()).unwrap();
     assert_eq!(layout(&graph), BTreeMap::from([
         ("a".into(), (0., 0.)), ("c".into(), (1., 0.)), ("b".into(), (1., 1.)), ("d".into(), (2., 0.)),
     ]));
@@ -475,32 +344,14 @@ max_visits = 1
 
 #[test]
 fn program_toml_round_trips_both_command_forms() {
-    let text = r#"
-args = { crate = "required" }
-[[node]]
-id = "checks"
-run = ["cargo", "test", "-p", "{{args.crate}}"]
-outcomes = ["pass", "fail"]
-exit = { "0" = "pass", "*" = "fail" }
-timeout_ms = 30000
-[[node]]
-id = "report"
-after = ["checks"]
-run = "printf '%s' \"$JAM_OUT_CHECKS_SUMMARY\""
-"#;
-    let path = Path::new("checks.toml");
-    let graph = parse(path, text).unwrap();
-    assert_eq!(parse(path, &to_toml(&graph)).unwrap(), graph);
-}
-
-#[test]
-fn program_checks_flag_the_offending_toml_line() {
-    parse_error("[[node]]\nid = 'test'\nrun = 'echo {{args.secret}}'", 3, "shell commands cannot use templates");
-    parse_error("[[node]]\nid = 'test'\nrun = []", 3, "non-empty program");
-    parse_error("[[node]]\nid = 'test'\nrun = ['echo', '{{args.unknown}}']", 3, "unknown argument");
-    parse_error("[[node]]\nid = 'test'\nrun = ['true']\nagent = 'worker'", 4, "agent cannot be used with run");
-    parse_error("[[node]]\nid = 'test'\nrun = ['true']\noutcomes = ['pass']\n[node.exit]\nunknown = 'pass'", 6, "invalid exit code");
-    parse_error("[[node]]\nid = 'test'\nrun = ['true']\noutcomes = ['pass']\n[node.exit]\n'*' = 'oops'", 6, "unknown outcome");
+    let text = [
+        "args = { crate = 'required' }\n".into(),
+        source::program("checks", r#"["cargo", "test", "-p", "{{args.crate}}"]"#, &["pass", "fail"])
+            + "exit = { '0' = 'pass', '*' = 'fail' }\ntimeout_ms = 30000\n",
+        source::program("report", r#""printf '%s' \"$JAM_OUT_CHECKS_SUMMARY\"""#, &[]) + "after = ['checks']\n",
+    ].concat();
+    let graph = parse(Path::new("checks.toml"), &text).unwrap();
+    round_trip(&graph);
 }
 
 #[test]
@@ -525,8 +376,8 @@ fn configs_are_sorted_by_file_stem_and_project_shadows_global() {
     let jams = Jams::new();
     jams.put("zed", "description = 'Global Z'");
     jams.put("alpha", "description = 'Global A'");
-    let path = jams.roots.project.as_ref().unwrap().join("alpha.toml");
-    std::fs::write(&path, "name = 'Human name'\ndescription = 'Project A'").unwrap();
+    source::bundle(&jams.roots.global, "alpha", "description = 'Global bundle'");
+    let path = source::file(jams.roots.project.as_ref().unwrap().join("alpha.toml"), "name = 'Human name'\ndescription = 'Project A'");
     std::fs::write(path.with_extension("txt"), "").unwrap();
     assert_eq!(list_configs(&jams.roots), [
         ConfigInfo { name: "alpha".into(), description: "Project A".into(), path, global: false },
@@ -540,8 +391,7 @@ fn extra_graph_directories_shadow_each_other_and_the_global_folder_in_order() {
     jams.put("build", NODE);
     jams.put("global-only", NODE);
     for name in ["first", "second"] {
-        let dir = jams.dir.path().join(name);
-        std::fs::create_dir(&dir).unwrap();
+        let dir = omgui_fs::testing::fixture_dir(jams.dir.path().join(name));
         std::fs::write(dir.join("build.toml"), format!("description = '{name}'\n{NODE}")).unwrap();
         jams.roots.extra.push(dir);
     }
@@ -557,30 +407,18 @@ fn extra_graph_directories_shadow_each_other_and_the_global_folder_in_order() {
 #[test]
 fn consent_targets_only_new_or_changed_literal_commands() {
     let path = Path::new("example.toml");
-    let old = parse(path, r#"
-[[node]]
-id = "same"
-run = ["check", "two words"]
-[[node]]
-id = "changed"
-run = "check two words"
-"#).unwrap();
-    let new = parse(path, r#"
-args = { mode = "optional" }
-[[node]]
-id = "same"
-run = ["check", "two words"]
-timeout_ms = 10
-[[node]]
-id = "changed"
-run = ["check", "two words"]
-[[node]]
-id = "dynamic"
-run = ["check", "{{args.mode}}"]
-[[node]]
-id = "new"
-run = "check literal"
-"#).unwrap();
+    let literal = "['check', 'two words']";
+    let old = parse(path, &[
+        source::program("same", literal, &[]),
+        source::program("changed", "'check two words'", &[]),
+    ].concat()).unwrap();
+    let new = parse(path, &[
+        "args = { mode = 'optional' }\n".into(),
+        source::program("same", literal, &[]) + "timeout_ms = 10\n",
+        source::program("changed", literal, &[]),
+        source::program("dynamic", "['check', '{{args.mode}}']", &[]),
+        source::program("new", "'check literal'", &[]),
+    ].concat()).unwrap();
     let selected: Vec<_> = changed_literal_programs(Some(&old), &new)
         .map(|program| (program.argv.as_deref(), program.shell.as_deref())).collect();
     let argv = ["check".to_owned(), "two words".to_owned()];
@@ -591,9 +429,7 @@ run = "check literal"
 #[test]
 fn jam_folders_load_before_toml_and_resolve_sibling_graphs_first() {
     let jams = Jams::new();
-    let folder = jams.roots.global.join("ci");
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("ci.jam"), format!("description = 'folder'\n{INSTANCE}args = {{ x = '1' }}\n")).unwrap();
+    let folder = source::bundle(&jams.roots.global, "ci", &format!("description = 'folder'\n{INSTANCE}args = {{ x = '1' }}\n"));
     std::fs::write(folder.join("child.jam"), format!("{CHILD}{NODE}")).unwrap();
     jams.put("ci", &format!("description = 'flat'\n{NODE}"));
     jams.put("child", "[interface]\noutcomes = ['other']\n");
@@ -612,12 +448,11 @@ fn jam_folders_load_before_toml_and_resolve_sibling_graphs_first() {
 #[test]
 fn node_descriptions_round_trip_and_edit_in_place() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("ci.toml");
     let source = "# keep this comment\n[[node]]\nid = 'a'\nprompt = 'run'  # and this one\noutcomes = ['ok']\n\n[[node]]\nid = 'b'\ndescription = 'old'\nrun = 'true'\noutcomes = ['ok']\n";
-    std::fs::write(&file, source).unwrap();
+    let file = source::file(dir.path().join("ci.toml"), source);
     let graph = parse(&file, source).unwrap();
     assert_eq!((graph.nodes[0].description.as_deref(), graph.nodes[1].description.as_deref()), (None, Some("old")));
-    assert_eq!(parse(&file, &to_toml(&graph)).unwrap(), graph);
+    round_trip(&graph);
 
     set_description(&file, "a", "Plans the fix.\nRead-only.").unwrap();
     set_description(&file, "b", "  ").unwrap();

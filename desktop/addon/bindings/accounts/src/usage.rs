@@ -1,0 +1,331 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use napi::{Error, Result, Status};
+use napi_derive::napi;
+use omgui_harness_api::quota::{LiveUsageError, QuotaLimit};
+use omgui_models::usage as quota;
+use crate::Executables;
+use tokio::io::AsyncWriteExt;
+
+use omgui_napi::{Lease, blocking};
+
+fn program(config: &Executables) -> PathBuf {
+    config.get("omp").cloned().unwrap_or_else(|| PathBuf::from("omp"))
+}
+
+fn antigravity_program(config: &Executables) -> PathBuf {
+    config.get("antigravity").cloned()
+        .unwrap_or_else(|| PathBuf::from("agy"))
+}
+
+#[derive(Clone)]
+struct AgySnapshot {
+    limits: Arc<[QuotaLimit]>,
+    reported_at: i64,
+    stale: bool,
+}
+
+#[derive(Default)]
+struct AgyQuota {
+    source: (PathBuf, PathBuf),
+    checked_at: Option<Instant>,
+    snapshot: Option<AgySnapshot>,
+    logged: HashMap<PathBuf, [bool; 2]>,
+}
+
+impl AgyQuota {
+    fn select_source(&mut self, data_dir: PathBuf, program: PathBuf) {
+        if self.source.0 != data_dir || self.source.1 != program {
+            self.source = (data_dir, program);
+            self.checked_at = None;
+            self.snapshot = None;
+        }
+    }
+
+    async fn record(&mut self, result: std::result::Result<Vec<QuotaLimit>, LiveUsageError>, now: i64) {
+        self.checked_at = Some(Instant::now());
+        match result {
+            Ok(limits) => {
+                self.snapshot = Some(AgySnapshot { limits: limits.into(), reported_at: now, stale: false });
+            }
+            Err(error) => {
+                if let Some(snapshot) = &mut self.snapshot {
+                    snapshot.stale = true;
+                }
+                let kind = usize::from(matches!(error, LiveUsageError::Timeout));
+                let logged = self.logged.entry(self.source.0.clone()).or_default();
+                if !std::mem::replace(&mut logged[kind], true) {
+                    let line = format!("{} WARN {error}\n", omgui_time::format_iso_ms(now));
+                    if write_usage_log(&self.source.0, &line).await.is_err() {
+                        eprint!("{line}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn write_usage_log(data_dir: &Path, line: &str) -> std::io::Result<()> {
+    let logs = data_dir.join("logs");
+    tokio::fs::create_dir_all(&logs).await?;
+    let mut log = tokio::fs::OpenOptions::new().create(true).append(true).open(logs.join("omgui.log")).await?;
+    log.write_all(line.as_bytes()).await?;
+    log.flush().await
+}
+
+static AGY_QUOTA: LazyLock<tokio::sync::Mutex<AgyQuota>> = LazyLock::new(Default::default);
+const AGY_QUOTA_TTL: Duration = Duration::from_secs(30);
+
+async fn antigravity_quota(data_dir: PathBuf, program: PathBuf) -> Option<AgySnapshot> {
+    let mut cache = AGY_QUOTA.lock().await;
+    cache.select_source(data_dir, program);
+    if !cache.checked_at.is_some_and(|at| at.elapsed() < AGY_QUOTA_TTL) {
+        let result = (crate::factory().quota)(&cache.source.1).await;
+        cache.record(result, omgui_util_api::time::now_ms()).await;
+    }
+    cache.snapshot.clone()
+}
+
+const ANTIGRAVITY_PROVIDERS: &[&str] = &["google-antigravity", "antigravity", "native:antigravity"];
+
+fn merge_antigravity(usage: &mut quota::Usage, snapshot: Option<&AgySnapshot>) {
+    let Some(agy) = snapshot.filter(|sample| !sample.limits.is_empty()) else { return };
+    if !agy.stale && usage.report_error.is_none() && usage.generated_at <= 0 {
+        usage.generated_at = agy.reported_at;
+    }
+    let limits = agy.limits.iter().map(|limit| quota::Limit {
+        label: limit.label.clone(),
+        window: limit.window.to_owned(),
+        fraction: Some(limit.fraction),
+        resets_at: limit.resets_at,
+        reported_at: Some(agy.reported_at),
+        stale: agy.stale,
+    });
+    let existing = ANTIGRAVITY_PROVIDERS.iter()
+        .find_map(|id| usage.providers.iter().position(|provider| provider.id == *id));
+    if let Some(index) = existing && let [single] = usage.providers[index].accounts.as_mut_slice() {
+        for limit in limits {
+            match single.limits.iter_mut().find(|item| item.window == limit.window && item.label == limit.label) {
+                Some(slot) if !agy.stale || slot.fraction.is_none() => *slot = limit,
+                Some(_) => {}
+                None => single.limits.push(limit),
+            }
+        }
+    } else {
+        let account = quota::Account::new(quota::AccountSource::SignedIn, limits.collect());
+        match existing {
+            Some(index) => usage.providers[index].accounts.push(account),
+            None => usage.add("antigravity", None, account),
+        }
+    }
+}
+
+fn export(usage: quota::Usage, show_summary: bool) -> Result<String> {
+    serde_json::to_string(&usage.report(show_summary)).map_err(|_| Error::from_reason("Could not encode the usage report."))
+}
+
+#[napi]
+pub(crate) async fn usage_report(data_dir: String, mode: String) -> Result<String> {
+    let live = match mode.as_str() {
+        "live" => true,
+        "history" => false,
+        _ => return Err(Error::new(Status::InvalidArg, "Invalid usage mode")),
+    };
+    let lease = Lease::acquire(data_dir).await?;
+    let dir = lease.data_dir().to_owned();
+    let (config, show_summary) = blocking(move || (crate::factory().usage)(&dir)).await?;
+    let path = program(&config);
+    let read = |result: std::result::Result<quota::Usage, String>| result.unwrap_or_else(|error| quota::Usage {
+        report_error: Some(error), ..quota::Usage::default()
+    });
+    let agy = antigravity_quota(lease.data_dir().to_owned(), antigravity_program(&config));
+    let (mut usage, agy) = if live {
+        let backend = crate::accounts::build_backend(&config);
+        let (report, inventory, agy) = tokio::join!(quota::fetch_live(&path), backend.subscription_accounts(), agy);
+        let mut usage = read(report);
+        quota::merge(&mut usage, inventory);
+        (usage, agy)
+    } else {
+        let (report, agy) = tokio::join!(quota::fetch_history(&path), agy);
+        (read(report), agy)
+    };
+    merge_antigravity(&mut usage, agy.as_ref());
+    export(usage, show_summary)
+}
+
+#[napi]
+pub(crate) async fn usage_redeem_reset(data_dir: String, target: String) -> Result<()> {
+    let target = quota::ResetTarget::parse(&target).ok_or_else(|| Error::new(Status::InvalidArg, "Invalid usage reset target"))?;
+    let lease = Lease::acquire(data_dir).await?;
+    let dir = lease.data_dir().to_owned();
+    let path = blocking(move || (crate::factory().executables)(&dir).map(|config| program(&config))
+        .map_err(|_| Error::from_reason("Could not read the workspace configuration."))).await?;
+    quota::redeem_reset(&path, &target).await.map_err(Error::from_reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omgui_napi::test_host::{expect_invalid, expect_reason, response, with_workspace};
+
+    #[tokio::test]
+    async fn usage_requests_validate_before_consulting_the_configured_program() {
+        with_workspace(async |dir| {
+            std::fs::write(Path::new(dir).join("config.toml"), "[").unwrap();
+            expect_invalid(usage_report(dir.into(), "cached".into()).await);
+            expect_invalid(usage_redeem_reset(dir.into(), "example/0".into()).await);
+
+            let message = "Could not read the workspace configuration.";
+            for mode in ["live", "history"] {
+                expect_reason(usage_report(dir.into(), mode.into()).await, message);
+            }
+            expect_reason(usage_redeem_reset(dir.into(), "example/1".into()).await, message);
+        }).await;
+    }
+
+    const REPORTED_AT: i64 = 1_750_000_000_000;
+
+    fn agy_limits() -> Vec<QuotaLimit> {
+        vec![QuotaLimit {
+            label: "Gemini Models · 5h".into(),
+            window: "5h",
+            fraction: 0.4,
+            resets_at: Some(1_800_000_000_000),
+        }]
+    }
+
+    fn agy_sample() -> AgySnapshot {
+        AgySnapshot { limits: agy_limits().into(), reported_at: REPORTED_AT, stale: false }
+    }
+
+    fn merged(cache: &AgyQuota) -> quota::Usage {
+        let mut usage = quota::Usage::default();
+        merge_antigravity(&mut usage, cache.snapshot.as_ref());
+        usage
+    }
+
+    #[tokio::test]
+    async fn agy_timeout_keeps_last_sample_and_its_original_age_until_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = AgyQuota { source: (dir.path().into(), "agy".into()), ..AgyQuota::default() };
+        cache.record(Ok(agy_limits()), REPORTED_AT).await;
+        cache.record(Err(LiveUsageError::Timeout), REPORTED_AT + 30_000).await;
+        let report = response(export(merged(&cache), true));
+        let limit = &report["providers"][0]["accounts"][0]["limits"][0];
+        assert_eq!(report["providers"][0]["id"], "antigravity");
+        assert_eq!(limit["window"], "5h");
+        assert_eq!(limit["reportedAt"], REPORTED_AT);
+        assert_eq!(limit["stale"], true);
+
+        cache.record(Ok(agy_limits()), REPORTED_AT + 60_000).await;
+        let usage = merged(&cache);
+        let limit = &usage.providers[0].accounts[0].limits[0];
+        assert!(!limit.stale);
+        assert_eq!(limit.reported_at, Some(REPORTED_AT + 60_000));
+        let report = response(export(usage, true));
+        let account = &report["providers"][0]["accounts"][0];
+        assert_eq!(account["status"], "signed-in");
+        assert!(account["limits"][0].get("stale").is_none());
+        assert_eq!(account["limits"][0]["resetsAt"], 1_800_000_000_000_i64);
+    }
+
+    #[tokio::test]
+    async fn agy_first_failure_omits_provider_and_logs_each_kind_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = AgyQuota::default();
+        for (program, detail) in [("agy", "invalid response"), ("other-agy", "could not start")] {
+            cache.select_source(dir.path().into(), program.into());
+            cache.record(Err(LiveUsageError::Timeout), REPORTED_AT).await;
+            cache.record(Err(LiveUsageError::Read(detail.into())), REPORTED_AT).await;
+        }
+        assert!(merged(&cache).providers.is_empty());
+
+        let log = std::fs::read_to_string(dir.path().join("logs/omgui.log")).unwrap();
+        assert_eq!(log.lines().count(), 2);
+        assert!(log.contains("Reading usage from agy timed out."));
+        assert!(log.contains("Could not read usage from agy: invalid response"));
+    }
+
+    #[test]
+    fn reset_reports_never_expose_invalid_credential_ids_or_grant_stale_targets() {
+        let mut usage = quota::parse(r#"{"reports":[{"provider":"omp","metadata":{"credentialId":"private"},
+            "resetCredits":{"redeemableCount":1}}]}"#).unwrap();
+        let now = omgui_util_api::time::now_ms();
+        for (at, reason) in [(None, "refresh-required"), (Some(now - 300_000), "refresh-required"), (Some(now), "invalid-credential")] {
+            usage.providers[0].accounts[0].reset_reported_at = at;
+            let json = export(usage.clone(), true).unwrap();
+            assert!(!json.contains("private"));
+            let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let account = &report["providers"][0]["accounts"][0];
+            assert_eq!(account["resetUnavailable"], reason);
+            assert!(account["resetTarget"].is_null() && account["resetExpiresAt"].is_null());
+        }
+    }
+
+    #[test]
+    fn stale_agy_fills_missing_limits_without_overwriting_a_reported_value() {
+        let mut usage = quota::parse(r#"{"reports":[{"provider":"google-antigravity","limits":[
+            {"label":"Gemini Models · 5h","window":{"id":"5h"},"amount":{"usedFraction":0.2}},
+            {"label":"Gemini Models · 7d","window":{"id":"7d"}}
+        ]}]}"#).unwrap();
+        let mut limits = agy_limits();
+        limits.push(QuotaLimit { label: "Gemini Models · 7d".into(), window: "7d", fraction: 0.3, resets_at: None });
+        let snapshot = AgySnapshot { limits: limits.into(), reported_at: REPORTED_AT, stale: true };
+        merge_antigravity(&mut usage, Some(&snapshot));
+        let limits = &usage.providers[0].accounts[0].limits;
+        assert_eq!((limits[0].fraction, limits[0].stale), (Some(0.2), false));
+        assert_eq!((limits[1].fraction, limits[1].stale), (Some(0.3), true));
+    }
+
+    #[test]
+    fn configured_antigravity_executable_falls_back_to_agy() {
+        let mut config = Executables::default();
+        assert_eq!(antigravity_program(&config), PathBuf::from("agy"));
+        config.insert("antigravity".into(), PathBuf::from("/custom/agy"));
+        assert_eq!(antigravity_program(&config), PathBuf::from("/custom/agy"));
+    }
+
+    #[test]
+    fn merge_creates_antigravity_provider_when_absent_and_preserves_omp_on_empty() {
+        let mut usage = quota::parse(r#"{"generatedAt":1700000000000,"reports":[{"provider":"anthropic","metadata":{"email":"a@example.test"},"limits":[{"window":{"id":"5h"},"amount":{"usedFraction":0.2}}]}]}"#).unwrap();
+        merge_antigravity(&mut usage, None);
+        assert_eq!(usage.providers.len(), 1);
+        assert_eq!(usage.providers[0].accounts[0].limits[0].fraction, Some(0.2));
+
+        merge_antigravity(&mut usage, Some(&agy_sample()));
+        assert_eq!(usage.providers.len(), 2);
+        let agy = &usage.providers[1];
+        assert_eq!(agy.id, "antigravity");
+        assert_eq!(agy.name, "Antigravity");
+        assert_eq!(agy.accounts.len(), 1);
+        assert_eq!(agy.accounts[0].label, "Email unavailable");
+        assert_eq!(agy.accounts[0].limits.len(), 1);
+        assert_eq!(agy.accounts[0].limits[0].window, "5h");
+        assert_eq!(agy.accounts[0].limits[0].fraction, Some(0.4));
+        assert_eq!(agy.accounts[0].limits[0].reported_at, Some(1_750_000_000_000));
+    }
+
+    #[test]
+    fn merge_updates_single_existing_antigravity_account_or_adds_when_ambiguous() {
+        let single = r#"{"accountsWithoutUsage":[{"provider":"google-antigravity","email":"alice@example.org"}]}"#;
+        let multi = r#"{"accountsWithoutUsage":[
+            {"provider":"google-antigravity","email":"alice@example.org"},
+            {"provider":"google-antigravity","email":"bob@example.org"}
+        ]}"#;
+        for (report, count, label) in [(single, 1, "a•••@e•••.org"), (multi, 3, "Email unavailable")] {
+            let mut usage = quota::parse(report).unwrap();
+            merge_antigravity(&mut usage, Some(&agy_sample()));
+            assert_eq!(usage.providers.len(), 1);
+            let actual = &usage.providers[0].accounts;
+            assert_eq!(actual.len(), count);
+            let (updated, untouched) = actual.split_last().unwrap();
+            assert!(untouched.iter().all(|account| account.limits.is_empty()));
+            assert_eq!(updated.label, label);
+            assert_eq!(updated.limits.len(), 1);
+            assert_eq!(updated.limits[0].fraction, Some(0.4));
+        }
+    }
+}

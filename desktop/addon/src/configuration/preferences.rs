@@ -1,0 +1,940 @@
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use napi::{Error, Result};
+use napi_derive::napi;
+use omgui_harness_runtime::{Adapter, LevelStatus, registry::Harness};
+use omgui_harness_api::Feature;
+use omgui_settings::app::{BrowserCapture, BusySendMode, CHAT_TEXT_SIZE_DEFAULT,
+        CURRENT_VERSION, ComposerGlowPalette, ComposerGlowSettings, ComposerGlowSource, Config, ConfigStore, SessionHook};
+use omgui_settings_api::theme::ColorScheme;
+use omgui_model_config::config::OmpConfig;
+use omgui_settings_api::selector::{BUILTIN_ROLES, Selector, validate_role_name};
+use omgui_util_api::error::Context;
+use omgui_fs::{Snapshot, sync_dir};
+use omgui_exec::paths::{canonicalize, home};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, value};
+
+use crate::runtime::Lease;
+use omgui_napi::{blocking, Operation, validate_session_id};
+
+const MAX_DOCUMENT: usize = 256 * 1024;
+const MAX_DOCUMENTS: usize = 1024;
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HarnessSetting {
+    id: &'static str,
+    label: &'static str,
+    app_rules: Option<bool>,
+    interop_inject: Option<bool>,
+    interop_caller_mode: Option<bool>,
+    interop_target: Option<bool>,
+    interop_restriction: Option<&'static str>,
+    interop_caller_restriction: Option<&'static str>,
+    interop_target_reason: Option<String>,
+    interop_allow_unverified: Option<bool>,
+    interop_levels: Vec<LevelBadge>,
+}
+
+#[derive(Clone, Serialize)]
+struct LevelBadge { level: &'static str, status: &'static str, caveat: Option<String>, reason: Option<String> }
+
+fn harness_support(harness: &Harness, adapter: &dyn Adapter) -> HarnessSetting {
+    let caps = adapter.capabilities();
+    let target_restriction = adapter.interop_restriction();
+    let caller_restriction = adapter.caller_restriction();
+    let support = adapter.delegation_support();
+    let target = target_restriction.is_none() && (adapter.can_be_delegation_target() || support.supports_any(true));
+    let inject = caller_restriction.is_none() && (caps.host_tools || caps.mcp_servers);
+    let has_unverified = support.0.iter().any(|s| matches!(s, LevelStatus::Unverified { .. }));
+    let levels = support.into_levels().map(|(level, status)| match status {
+        LevelStatus::Verified => LevelBadge { level: level.as_str(), status: "verified", caveat: None, reason: None },
+        LevelStatus::Unverified { caveat, .. } => LevelBadge { level: level.as_str(), status: "unverified", caveat: Some(caveat), reason: None },
+        LevelStatus::Unsupported { reason } => LevelBadge { level: level.as_str(), status: "unsupported", caveat: None, reason: Some(reason) },
+    }).collect();
+    HarnessSetting {
+        id: harness.id,
+        label: harness.label,
+        app_rules: (!caps.has(Feature::AdvisorRules)).then_some(false),
+        interop_inject: inject.then_some(false),
+        interop_caller_mode: (inject && matches!(harness.id, "antigravity" | "claude-code" | "codex")).then_some(false),
+        interop_target: target.then_some(false),
+        interop_restriction: target_restriction,
+        interop_caller_restriction: caller_restriction,
+        interop_target_reason: adapter.delegation_reason(),
+        interop_allow_unverified: has_unverified.then_some(false),
+        interop_levels: levels,
+    }
+}
+
+static HARNESS_SUPPORT: LazyLock<BTreeMap<&'static str, HarnessSetting>> = LazyLock::new(|| omgui_app::HARNESSES.entries.iter()
+    .map(|h| (h.id, harness_support(h, (h.build)(&Default::default(), None).as_ref()))).collect());
+
+fn support_for(lease: Option<&Lease>, entry: &Harness) -> Cow<'static, HarnessSetting> {
+    lease.and_then(Lease::application).and_then(|app| app.adapter(entry.id))
+        .map_or_else(|| Cow::Borrowed(&HARNESS_SUPPORT[entry.id]), |adapter| Cow::Owned(harness_support(entry, adapter.as_ref())))
+}
+type Io<T> = io::Result<T>;
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+fn encode<T: Serialize>(value: T) -> Result<String> {
+    serde_json::to_string(&value).operation("Serialize preferences")
+}
+
+fn decode<T: DeserializeOwned>(json: &str) -> Result<T> {
+    omgui_napi::fail_if(json.len() > 6 * MAX_DOCUMENT + 2048, "Preference request is too large")?;
+    serde_json::from_str(json).operation("Read preference request")
+}
+
+fn entry(path: &Path, dir: bool) -> Io<Option<Metadata>> {
+    omgui_settings::app::checked_entry(path, dir, "preferences")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Scope { Global, Project }
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Kind { Instructions, Rules, Agents, Skills }
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Key { kind: Kind, scope: Scope, name: String }
+
+const PROJECT_INSTRUCTIONS: &[&str] = &["RULES.md", "AGENTS.md", "CLAUDE.md"];
+
+impl Key {
+    fn validate(&self) -> Io<()> {
+        let name = &self.name;
+        let valid = !name.starts_with('.') && omgui_settings::app::valid_path_component(name) && match self.kind {
+            Kind::Instructions => match self.scope {
+                Scope::Global => name == "RULES.md",
+                Scope::Project => PROJECT_INSTRUCTIONS.contains(&name.as_str()),
+            },
+            Kind::Rules => name.ends_with(".md"),
+            Kind::Agents => name.ends_with(".md") || name.ends_with(".md.disabled"),
+            Kind::Skills => true,
+        };
+        if valid { Ok(()) } else { Err(invalid("Invalid configuration document name")) }
+    }
+}
+
+struct Roots { home: Option<PathBuf>, project: Option<PathBuf> }
+
+impl Roots {
+    fn new(project: Option<String>) -> Io<Self> {
+        let project = project.map(|path| {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() { return Err(invalid("A project folder must be absolute")); }
+            let root = canonicalize(&path)?;
+            if root != path {
+                return Err(invalid("The selected project folder has moved. Choose it again."));
+            }
+            entry(&root, true)?.ok_or_else(|| invalid("Project folder no longer exists"))?;
+            Ok(root)
+        }).transpose()?;
+        let home = omgui_fs::optional(home().map(canonicalize).transpose())?.flatten();
+        Ok(Self { home, project })
+    }
+
+    fn base(&self, kind: Kind, scope: Scope, create: bool) -> Io<Option<PathBuf>> {
+        let (root, prefix): (_, &[&str]) = match scope {
+            Scope::Global => (&self.home, &[".omp", "agent"]),
+            Scope::Project if kind == Kind::Instructions => (&self.project, &[]),
+            Scope::Project => (&self.project, &[".omp"]),
+        };
+        let Some(mut path) = root.clone() else { return Ok(None); };
+        let subdir = match kind {
+            Kind::Instructions => None,
+            Kind::Rules => Some("rules"),
+            Kind::Agents => Some("agents"),
+            Kind::Skills => Some("skills"),
+        };
+        for segment in prefix.iter().copied().chain(subdir) {
+            path.push(segment);
+            if entry(&path, true)?.is_none() && create {
+                fs::create_dir(&path).or_else(|e| if e.kind() == io::ErrorKind::AlreadyExists { Ok(()) } else { Err(e) })?;
+                entry(&path, true)?;
+            }
+        }
+        Ok(Some(path))
+    }
+
+    fn path(&self, key: &Key, create: bool) -> Io<PathBuf> {
+        key.validate()?;
+        let mut path = self.base(key.kind, key.scope, create)?
+            .ok_or_else(|| invalid("Choose a folder for this configuration scope"))?;
+        path.push(&key.name);
+        if key.kind == Kind::Skills {
+            entry(&path, true)?;
+            path.push("SKILL.md");
+        }
+        Ok(path)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DocRow { key: Key, path: String, exists: bool }
+
+fn list_documents(roots: &Roots, kind: Kind) -> Io<Vec<DocRow>> {
+    let mut rows = Vec::new();
+    let add = |rows: &mut Vec<DocRow>, key: Key, path: PathBuf| -> Io<()> {
+        let exists = match entry(&path, false) {
+            Ok(None) if key.kind != Kind::Instructions => return Ok(()),
+            Ok(meta) => meta.is_some(),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if rows.len() == MAX_DOCUMENTS { return Err(invalid("Too many configuration documents to list")); }
+        rows.push(DocRow { key, path: path.display().to_string(), exists });
+        Ok(())
+    };
+    if matches!(kind, Kind::Rules | Kind::Instructions) {
+        for (scope, names) in [(Scope::Global, &["RULES.md"][..]), (Scope::Project, PROJECT_INSTRUCTIONS)] {
+            if kind == Kind::Instructions && scope == Scope::Global { continue; }
+            if let Some(base) = roots.base(Kind::Instructions, scope, false)? {
+                for name in names {
+                    add(&mut rows, Key { kind: Kind::Instructions, scope, name: (*name).into() }, base.join(name))?;
+                }
+            }
+        }
+    }
+    if kind == Kind::Instructions { return Ok(rows); }
+    let scopes = if kind == Kind::Rules { [Scope::Global, Scope::Project] } else { [Scope::Project, Scope::Global] };
+    for scope in scopes {
+        let Some(base) = roots.base(kind, scope, false)? else { continue; };
+        if entry(&base, true)?.is_none() { continue; }
+        let start = rows.len();
+        for item in fs::read_dir(&base)? {
+            let item = item?;
+            let Ok(name) = item.file_name().into_string() else { continue; };
+            let key = Key { kind, scope, name };
+            if key.validate().is_err() { continue; }
+            let path = if kind == Kind::Skills {
+                if !item.file_type()?.is_dir() { continue; }
+                let dir = item.path();
+                if !matches!(entry(&dir, true), Ok(Some(_))) { continue; }
+                dir.join("SKILL.md")
+            } else { item.path() };
+            add(&mut rows, key, path)?;
+        }
+        rows[start..].sort_unstable_by(|a, b| a.key.name.cmp(&b.key.name));
+    }
+    Ok(rows)
+}
+
+#[derive(Serialize)]
+struct Document { text: String, revision: Option<String> }
+
+fn read_document(path: &Path) -> Io<Document> {
+    let Some(meta) = entry(path, false)? else { return Ok(Document { text: String::new(), revision: None }); };
+    if meta.len() > MAX_DOCUMENT as u64 { return Err(invalid("The document exceeds 256 KiB")); }
+    let mut text = String::new();
+    File::open(path)?.take(MAX_DOCUMENT as u64 + 1).read_to_string(&mut text)?;
+    if text.len() > MAX_DOCUMENT { return Err(invalid("The document exceeds 256 KiB")); }
+    Ok(Document { revision: Some(digest(&text)), text })
+}
+
+pub fn digest(value: impl AsRef<[u8]>) -> String {
+    data_encoding::HEXLOWER.encode(&Sha256::digest(value))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleEdit { key: Key, revision: Option<String>, text: Option<String> }
+
+fn edit_rule(roots: &Roots, edit: RuleEdit) -> Io<Document> {
+    let RuleEdit { key, revision, text } = edit;
+    if !matches!(key.kind, Kind::Instructions | Kind::Rules) { return Err(invalid("Only rules can be changed here")); }
+    if text.as_ref().is_some_and(|text| text.len() > MAX_DOCUMENT || text.contains('\0')) {
+        return Err(invalid("Rule text must be at most 256 KiB and contain no NUL"));
+    }
+    let path = roots.path(&key, false)?;
+    let current = |path: &Path| {
+        let saved = read_document(path)?;
+        if saved.revision == revision { Ok(saved) } else { Err(invalid("The rule changed on disk. Reopen it before editing.")) }
+    };
+    let saved = current(&path)?;
+    let Some(mut text) = text else {
+        if revision.is_none() { return Err(invalid("There is no saved rule to delete")); }
+        fs::remove_file(&path)?;
+        sync_dir(path.parent().expect("rule has a parent"))?;
+        return Ok(Document { text: String::new(), revision: None });
+    };
+    let mut endings = saved.text.match_indices('\n').peekable();
+    if endings.peek().is_some() && endings.all(|(i, _)| i > 0 && saved.text.as_bytes()[i - 1] == b'\r') && !text.contains('\r') {
+        text = text.replace('\n', "\r\n");
+        if text.len() > MAX_DOCUMENT { return Err(invalid("The document exceeds 256 KiB")); }
+    }
+    if revision.is_some() && text == saved.text { return Ok(saved); }
+    let path = roots.path(&key, true)?;
+    let parent = path.parent().expect("rule has a parent");
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(text.as_bytes())?;
+    if let Some(meta) = entry(&path, false)? { temp.as_file().set_permissions(meta.permissions())?; }
+    temp.as_file().sync_all()?;
+    if revision.is_some() {
+        current(&roots.path(&key, false)?)?;
+        temp.persist(&path).map_err(|e| e.error)?;
+    } else {
+        temp.persist_noclobber(&path).map_err(|e| e.error)?;
+    }
+    sync_dir(parent)?;
+    Ok(Document { revision: Some(digest(&text)), text })
+}
+
+#[napi]
+pub(crate) async fn preferences_documents(data_dir: String, project: Option<String>, kind: String) -> Result<String> {
+    let _lease = Lease::acquire(data_dir).await?;
+    blocking(move || {
+        let kind = match kind.as_str() {
+            "rules" => Kind::Rules,
+            "projectInstructions" => Kind::Instructions,
+            "agents" => Kind::Agents,
+            "skills" => Kind::Skills,
+            _ => return Err(Error::from_reason("Invalid configuration document tab")),
+        };
+        let result = Roots::new(project).and_then(|roots| list_documents(&roots, kind));
+        encode(result.operation("List configuration documents")?)
+    }).await
+}
+
+#[napi]
+pub(crate) async fn preferences_read_document(data_dir: String, project: Option<String>, key: String) -> Result<String> {
+    let _lease = Lease::acquire(data_dir).await?;
+    let key = decode::<Key>(&key)?;
+    blocking(move || {
+        let result = Roots::new(project).and_then(|roots| read_document(&roots.path(&key, false)?));
+        encode(result.operation("Read configuration document")?)
+    }).await
+}
+
+#[napi]
+pub(crate) async fn preferences_edit_rule(data_dir: String, project: Option<String>, edit: String) -> Result<String> {
+    let _lease = Lease::acquire(data_dir).await?;
+    let edit = decode(&edit)?;
+    blocking(move || {
+        let _edit = omgui_napi::config_edit();
+        let result = Roots::new(project).and_then(|roots| edit_rule(&roots, edit));
+        encode(result.operation("Edit rule")?)
+    }).await
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Limits { depth: String, children: String, live: String }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings<'a> {
+    default_harness: &'a str,
+    color_scheme: Option<ColorScheme>,
+    reduce_motion: Option<bool>,
+    chat_line_length: Option<u16>,
+    chat_text_size: u16,
+    composer_glow: &'a ComposerGlowSettings,
+    busy_message_mode: BusySendMode,
+    interop_enabled: bool,
+    interop_limits: Limits,
+    harnesses: Vec<HarnessSetting>,
+}
+
+pub fn store(dir: &Path) -> Result<ConfigStore> {
+    let store = ConfigStore::in_dir(dir);
+    entry(store.path(), false).operation("Check app config")?;
+    Ok(store)
+}
+
+fn load(dir: &Path) -> Result<Config> {
+    store(dir)?.into_config().operation("Read app config")
+}
+
+fn settings(lease: &Lease, config: &Config) -> Result<String> {
+    let harnesses = omgui_app::HARNESSES.entries.iter().map(|h| {
+        let mut row = support_for(Some(lease), h).into_owned();
+        let interop = &config.interop;
+        row.app_rules = row.app_rules.map(|_| interop.hook(h.id, SessionHook::Rules));
+        row.interop_caller_mode = row.interop_caller_mode.map(|_| interop.follows_caller_mode(h.id));
+        for (field, injection) in [(&mut row.interop_inject, true), (&mut row.interop_target, false)] {
+            *field = field.map(|_| interop.allows(h.id, injection))
+                .or_else(|| interop.access_override(h.id, injection).filter(|&allowed| allowed));
+        }
+        let unverified = interop.allow_unverified_levels(h.id);
+        row.interop_allow_unverified = (row.interop_allow_unverified.is_some() || unverified).then_some(unverified);
+        row
+    }).collect();
+    encode(Settings {
+        default_harness: &config.harness.default,
+        color_scheme: config.color_scheme,
+        reduce_motion: config.reduce_motion,
+        chat_line_length: config.chat_line_length,
+        chat_text_size: config.chat_text_size,
+        composer_glow: &config.composer_glow,
+        busy_message_mode: config.busy_message_mode,
+        interop_enabled: config.interop.enabled,
+        interop_limits: Limits {
+            depth: config.interop.max_depth.to_string(),
+            children: config.interop.max_children.to_string(),
+            live: config.interop.max_live.to_string(),
+        },
+        harnesses,
+    })
+}
+
+#[napi]
+pub(crate) async fn preferences_settings(data_dir: String) -> Result<String> {
+    let lease = Lease::acquire(data_dir).await?;
+    blocking(move || settings(&lease, &load(lease.data_dir())?)).await
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "ComposerGlowSettings", deny_unknown_fields)]
+struct GlowEdit {
+    enabled: bool,
+    working: bool,
+    voice: bool,
+    waiting: bool,
+    palette: ComposerGlowPalette,
+    colors: [String; 3],
+    source: ComposerGlowSource,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum Setting {
+    DefaultHarness { value: String },
+    ColorScheme { value: Option<ColorScheme> },
+    ReduceMotion { value: Option<bool> },
+    ChatLineLength { value: Option<u16> },
+    ChatTextSize { value: u16 },
+    ComposerGlow { #[serde(with = "GlowEdit")] value: ComposerGlowSettings },
+    BusyMessageMode { value: BusySendMode },
+    InteropEnabled { value: bool },
+    InteropHarness { harness: String, injection: bool, value: bool },
+    InteropUnverified { harness: String, value: bool },
+    InteropCallerMode { harness: String, value: bool },
+    InteropLimits { value: Limits },
+    AppRules { harness: String, value: bool },
+}
+
+fn set_key(doc: &mut DocumentMut, keys: &[&str], new: Option<Item>) -> Result<()> {
+    let (key, parents) = keys.split_last().expect("setting path is nonempty");
+    let mut table: &mut dyn TableLike = doc.as_table_mut();
+    let mut inline = false;
+    for &parent in parents {
+        if !table.contains_key(parent) {
+            if new.is_none() { return Ok(()); }
+            let child = if inline { value(InlineTable::new()) } else { Item::Table(Table::new()) };
+            table.insert(parent, child);
+        }
+        let child = table.get_mut(parent).expect("settings table entry was created");
+        inline = child.is_inline_table();
+        table = child.as_table_like_mut().ok_or_else(|| Error::from_reason(format!("{parent} is not a settings table")))?;
+    }
+    if let Some(mut new) = new {
+        if let Some(old) = table.get_mut(key) {
+            if let (Some(before), Some(after)) = (old.as_value_mut(), new.as_value_mut()) {
+                std::mem::swap(before.decor_mut(), after.decor_mut());
+            }
+            *old = new;
+        } else {
+            table.insert(key, new);
+        }
+    } else {
+        let comment = table.key(key).and_then(|k| k.leaf_decor().prefix())
+            .and_then(|raw| raw.as_str()).filter(|s| s.contains('#')).map(str::to_owned);
+        table.remove(key);
+        if let Some(prefix) = comment {
+            doc.set_trailing(format!("{}{prefix}", doc.trailing().as_str().unwrap_or("")));
+        }
+    }
+    Ok(())
+}
+
+type Change = (&'static [&'static str], Option<Item>);
+
+fn change<T: PartialEq + Serialize>(keys: &'static [&'static str], field: &mut T, next: T, reset: Option<T>) -> Result<Option<Change>> {
+    if *field == next { return Ok(None); }
+    let item = if reset.as_ref() == Some(&next) { None } else {
+        Some(Item::Value(next.serialize(toml_edit::ser::ValueSerializer::new()).operation("Encode app setting")?))
+    };
+    *field = next;
+    Ok(Some((keys, item)))
+}
+
+fn edit_setting(store: &ConfigStore, lease: Option<&Lease>, setting: Setting) -> Result<Config> {
+    let (mut snapshot, mut config) = config_snapshot(store)?;
+    let known = |id: &str| omgui_app::HARNESSES.find(id).ok_or_else(|| Error::from_reason("Unknown harness"));
+    let support = |id: &str| known(id).map(|entry| support_for(lease, entry));
+    let save_policy = |snapshot, harness: &str, field: &str, item| write_setting(snapshot, &["interop", "harness", harness, field], item);
+    let mut save = |edit: Result<Option<Change>>| write_settings(&mut snapshot, edit?);
+    match setting {
+        Setting::DefaultHarness { value } => {
+            known(&value)?;
+            save(change(&["harness", "default"], &mut config.harness.default, value, None))?;
+        }
+        Setting::ColorScheme { value } => save(change(&["color_scheme"], &mut config.color_scheme, value, Some(None)))?,
+        Setting::ReduceMotion { value } => save(change(&["reduce_motion"], &mut config.reduce_motion, value, Some(None)))?,
+        Setting::ChatLineLength { value } => {
+            Config::check_chat_line_length(value).map_err(|e| Error::from_reason(format!("Chat line length {e}")))?;
+            save(change(&["chat_line_length"], &mut config.chat_line_length, value, Some(None)))?;
+        }
+        Setting::ChatTextSize { value } => {
+            Config::check_chat_text_size(value).map_err(|e| Error::from_reason(format!("Chat text size {e}")))?;
+            save(change(&["chat_text_size"], &mut config.chat_text_size, value, Some(CHAT_TEXT_SIZE_DEFAULT)))?;
+        }
+        Setting::ComposerGlow { value: glow } => {
+            omgui_napi::fail_if(!glow.valid_colors(), "Composer glow requires three #RRGGBB colors")?;
+            let current = &mut config.composer_glow;
+            if *current == glow { return Ok(config); }
+            let default = ComposerGlowSettings::default();
+            write_settings(&mut snapshot, [
+                change(&["composer_glow", "enabled"], &mut current.enabled, glow.enabled, Some(default.enabled))?,
+                change(&["composer_glow", "working"], &mut current.working, glow.working, Some(default.working))?,
+                change(&["composer_glow", "voice"], &mut current.voice, glow.voice, Some(default.voice))?,
+                change(&["composer_glow", "waiting"], &mut current.waiting, glow.waiting, Some(default.waiting))?,
+                change(&["composer_glow", "palette"], &mut current.palette, glow.palette, Some(default.palette))?,
+                change(&["composer_glow", "colors"], &mut current.colors, glow.colors, Some(default.colors))?,
+                change(&["composer_glow", "source"], &mut current.source, glow.source, Some(default.source))?,
+            ].into_iter().flatten())?;
+        }
+        Setting::BusyMessageMode { value } => save(change(&["busy_message_mode"], &mut config.busy_message_mode, value, Some(BusySendMode::Queue)))?,
+        Setting::InteropEnabled { value } => save(change(&["interop", "enabled"], &mut config.interop.enabled, value, Some(true)))?,
+        Setting::InteropHarness { harness, injection, value: enabled } => {
+            let field = if injection { "inject" } else { "target" };
+            let support = support(&harness)?;
+            if enabled && (if injection { support.interop_inject } else { support.interop_target }).is_none() {
+                let fallback = if injection {
+                    support.interop_caller_restriction.unwrap_or("This harness does not accept session tools.")
+                } else {
+                    support.interop_restriction.or(support.interop_target_reason.as_deref()).unwrap_or("This harness does not support delegated access.")
+                };
+                return Err(Error::from_reason(fallback));
+            }
+            if config.interop.allows(&harness, injection) != enabled {
+                config.interop.allow(&harness, injection, enabled);
+                let flag = config.interop.access_override(&harness, injection);
+                save_policy(snapshot, &harness, field, flag.map(value))?;
+            }
+        }
+        Setting::InteropUnverified { harness, value: enabled } => {
+            let support = support(&harness)?;
+            omgui_napi::fail_if(enabled && support.interop_allow_unverified.is_none(),
+                "This harness has no unverified access levels to allow.")?;
+            if config.interop.allow_unverified_levels(&harness) != enabled {
+                config.interop.allow_unverified(&harness, enabled);
+                save_policy(snapshot, &harness, "allow_unverified_levels", enabled.then(|| value(true)))?;
+            }
+        }
+        Setting::InteropCallerMode { harness, value: enabled } => {
+            let support = support(&harness)?;
+            if support.interop_caller_mode.is_none() {
+                return Err(Error::from_reason(support.interop_caller_restriction.unwrap_or("This harness does not support caller mode settings.")));
+            }
+            if config.interop.follows_caller_mode(&harness) != enabled {
+                config.interop.follow_caller_mode(&harness, enabled);
+                save_policy(snapshot, &harness, "caller_access", enabled.then(|| value("mode")))?;
+            }
+        }
+        Setting::InteropLimits { value: limits } => {
+            let parse = |input: &str| -> Result<usize> {
+                input.trim().parse::<i64>().ok().and_then(|number| usize::try_from(number).ok())
+                    .ok_or_else(|| Error::from_reason("Each delegation limit must be a non-negative whole number."))
+            };
+            let interop = &mut config.interop;
+            write_settings(&mut snapshot, [
+                change(&["interop", "max_depth"], &mut interop.max_depth, parse(&limits.depth)?, None)?,
+                change(&["interop", "max_children"], &mut interop.max_children, parse(&limits.children)?, None)?,
+                change(&["interop", "max_live"], &mut interop.max_live, parse(&limits.live)?, None)?,
+            ].into_iter().flatten())?;
+        }
+        Setting::AppRules { harness, value: enabled } => {
+            let support = support(&harness)?;
+            omgui_napi::fail_if(support.app_rules.is_none(), "This harness reads rules natively")?;
+            if config.interop.hook(&harness, SessionHook::Rules) != enabled {
+                config.set_session_hook(&harness, SessionHook::Rules, enabled);
+                let flag = config.interop.harness.get(&harness).and_then(|h| h.app_rules);
+                save_policy(snapshot, &harness, "app_rules", flag.map(value))?;
+            }
+        }
+    }
+    Ok(config)
+}
+
+fn write_setting(mut snapshot: Snapshot, keys: &[&str], item: Option<Item>) -> Result<()> {
+    write_settings(&mut snapshot, [(keys, item)])
+}
+
+pub fn write_settings<'a>(snapshot: &mut Snapshot, changes: impl IntoIterator<Item = (&'a [&'a str], Option<Item>)>) -> Result<()> {
+    let mut changes = changes.into_iter().peekable();
+    if changes.peek().is_none() { return Ok(()); }
+    let mut doc = snapshot.text().operation("Read app config")?
+        .parse::<DocumentMut>().operation("Read app config")?;
+    if snapshot.contents().is_none() { doc["version"] = value(i64::from(CURRENT_VERSION)); }
+    for (keys, item) in changes {
+        set_key(&mut doc, keys, item)?;
+    }
+    entry(snapshot.path(), false).operation("Check app config")?;
+    snapshot.save_checked(doc.to_string().as_bytes()).operation("Save app config")
+}
+
+pub fn set_harness_default(data_dir: &Path, id: &str) -> Result<()> {
+    let _edit = omgui_napi::config_edit();
+    edit_setting(&store(data_dir)?, None, Setting::DefaultHarness { value: id.to_owned() })?;
+    Ok(())
+}
+
+pub fn browser_capture(data_dir: &Path) -> Result<BrowserCapture> {
+    Ok(load(data_dir)?.surfaces.browser_capture)
+}
+
+pub fn set_browser_capture(data_dir: &Path, capture: BrowserCapture) -> Result<()> {
+    let _edit = omgui_napi::config_edit();
+    let (snapshot, config) = config_snapshot(&store(data_dir)?)?;
+    if config.surfaces.browser_capture == capture { return Ok(()); }
+    let item = (capture == BrowserCapture::VirtualDisplay).then(|| value("virtual-display"));
+    write_setting(snapshot, &["surfaces", "browser_capture"], item)
+}
+
+pub fn set_harness_executable(data_dir: &Path, id: &str, executable: Option<&Path>) -> Result<()> {
+    omgui_napi::fail_if(omgui_app::HARNESSES.find(id).is_none(), "Unknown harness")?;
+    let _edit = omgui_napi::config_edit();
+    let store = store(data_dir)?;
+    let snapshot = Snapshot::load(store.path()).operation("Read app config")?;
+    let item = executable.map(|path| {
+        path.to_str().map(value).ok_or_else(|| Error::from_reason("Executable path must be valid UTF-8"))
+    }).transpose()?;
+    write_setting(snapshot, &["harness", "executables", id], item)
+}
+
+pub fn set_active_profile(data_dir: &Path, slug: &str) -> Result<()> {
+    omgui_napi::fail_if(!omgui_settings_api::theme::valid_slug(slug) || slug.len() > 128, "Invalid profile slug")?;
+    let _edit = omgui_napi::config_edit();
+    let (snapshot, config) = config_snapshot(&store(data_dir)?)?;
+    if config.profile == slug { return Ok(()); }
+    write_setting(snapshot, &["profile"], Some(value(slug)))
+}
+
+#[napi]
+pub(crate) async fn preferences_edit_setting(data_dir: String, input: String) -> Result<String> {
+    let lease = Lease::acquire(data_dir).await?;
+    let change = decode(&input)?;
+    blocking(move || {
+        let _edit = omgui_napi::config_edit();
+        let config = edit_setting(&store(lease.data_dir())?, Some(&lease), change)?;
+        settings(&lease, &config)
+    }).await
+}
+
+#[napi]
+pub async fn list_session_pins(data_dir: String) -> Result<Vec<String>> {
+    let lease = Lease::acquire(data_dir).await?;
+    blocking(move || Ok(load(lease.data_dir())?.pinned.into_iter().collect())).await
+}
+
+#[napi]
+pub async fn set_session_pinned(data_dir: String, id: String, pinned: bool) -> Result<()> {
+    validate_session_id(&id)?;
+    let lease = Lease::acquire(data_dir).await?;
+    blocking(move || edit_pins(lease.data_dir(), false, |pins| Ok(if pinned { pins.insert(id) } else { pins.remove(&id) }))).await
+}
+
+#[napi]
+pub(crate) async fn list_project_pins(data_dir: String) -> Result<Vec<String>> {
+    let lease = Lease::acquire(data_dir).await?;
+    lease.projects(|lease| Ok(load(lease.data_dir())?.pinned_projects.into_iter().collect())).await
+}
+
+#[napi]
+pub(crate) async fn set_project_pinned(data_dir: String, project: String, pinned: bool) -> Result<()> {
+    super::with_projects(data_dir, move |lease, store| {
+        if pinned { super::notes::require_project(lease, &store, &project)?; }
+        edit_pins(lease.data_dir(), true, |pins| Ok(if pinned { pins.insert(project) } else { pins.remove(&project) }))
+    }).await
+}
+
+pub(crate) fn edit_sidebar_project(
+    data_dir: &Path, from: &str, to: Option<&str>, edit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if to == Some(from) { return edit(); }
+    edit_pins(data_dir, true, |pins| {
+        let was_pinned = pins.remove(from);
+        let changed = match to {
+            Some(to) if was_pinned => { pins.insert(to.to_owned()); true }
+            Some(to) => pins.remove(to),
+            None => was_pinned,
+        };
+        edit()?;
+        Ok(changed)
+    })
+}
+
+pub(crate) fn config_snapshot(store: &ConfigStore) -> Result<(Snapshot, Config)> {
+    let snapshot = Snapshot::load(store.path()).operation("Read app config")?;
+    let config = snapshot.contents().map(ConfigStore::decode).transpose()
+        .operation("Read app config")?.unwrap_or_default();
+    Ok((snapshot, config))
+}
+
+fn edit_pins(data_dir: &Path, project: bool, edit: impl FnOnce(&mut BTreeSet<String>) -> Result<bool>) -> Result<()> {
+    let _lock = omgui_napi::config_edit();
+    let (snapshot, config) = config_snapshot(&store(data_dir)?)?;
+    let (key, mut pins) = if project { ("pinned_projects", config.pinned_projects) } else { ("pinned", config.pinned) };
+    if !edit(&mut pins)? { return Ok(()); }
+    let item = (!pins.is_empty()).then(|| value(pins.into_iter().collect::<Array>()));
+    write_setting(snapshot, &[key], item)
+}
+
+pub fn edit_app_config<R>(data_dir: &Path, change: impl FnOnce(&mut Config) -> R) -> Result<R> {
+    let _edit = omgui_napi::config_edit();
+    let store = store(data_dir)?;
+    store.edit(change).operation("Save app config")
+}
+
+#[napi]
+pub(crate) async fn preferences_tools(data_dir: String) -> Result<String> {
+    let lease = Lease::acquire(data_dir).await?;
+    blocking(move || {
+        let config = load(lease.data_dir())?;
+        let servers: Vec<_> = config.mcp_servers.iter().map(|(name, server)| serde_json::json!({"name": name, "enabled": server.enabled})).collect();
+        let remote_hosts: Vec<_> = config.remote_hosts.keys().collect();
+        encode(serde_json::json!({"servers": servers, "remoteHosts": remote_hosts}))
+    }).await
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Selectors { candidates: Vec<String>, fallbacks: Vec<String> }
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Role<'a> {
+    Editable { role: &'a str, #[serde(flatten)] selectors: Selectors },
+    Invalid { role: &'a str, error: String },
+}
+
+#[derive(Serialize)]
+struct RoleInventory<'a> { target: String, revision: String, roles: Vec<Role<'a>> }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleEdit { target: String, role: String, before: Selectors, after: Selectors }
+
+pub(crate) fn omp_executable(lease: &Lease) -> Result<PathBuf> {
+    Ok(load(lease.data_dir())?.harness.executables.remove("omp").unwrap_or_else(|| PathBuf::from("omp")))
+}
+
+async fn omp_config<T: Send + 'static>(
+    executable: &Path, read: impl FnOnce(Snapshot) -> omgui_util_api::error::Result<T> + Send + 'static,
+) -> Result<T> {
+    let files = omgui_app::accounts::files(executable.to_owned()).resolve().await.operation("Locate omp configs")?;
+    let path = files.config();
+    blocking(move || {
+        entry(&path, false).operation("Check omp config")?;
+        Snapshot::load(&path).with_context(|| path.display()).and_then(read).operation("Read omp config")
+    }).await
+}
+
+pub(super) fn path_id(path: &Path) -> String {
+    digest(path.as_os_str().as_encoded_bytes())
+}
+
+fn role_candidates(config: &OmpConfig, role: &str) -> Result<Selectors> {
+    let candidates = config.editable_candidates(role).operation("Read model role")?;
+    let fallbacks = config.editable_fallbacks(role).operation("Read model fallback chain")?;
+    let render = |selectors: &[Selector]| selectors.iter().map(ToString::to_string).collect();
+    Ok(Selectors { candidates: render(&candidates), fallbacks: render(&fallbacks) })
+}
+
+#[napi]
+pub(crate) async fn preferences_model_roles(data_dir: String, known: Option<String>) -> Result<String> {
+    let lease = Lease::acquire(data_dir).await?;
+    let inventory = omp_config(&omp_executable(&lease)?, move |snapshot| {
+        let revision = crate::configuration::domain_screens::file_revision([&snapshot]);
+        if known.as_ref() == Some(&revision) { return Ok(None); }
+        Ok(Some((revision, OmpConfig::from_snapshot(snapshot)?)))
+    }).await?;
+    let Some((revision, config)) = inventory else { return encode(serde_json::Value::Null); };
+    let names: BTreeSet<_> = BUILTIN_ROLES.into_iter().chain(config.role_names()).collect();
+    let roles = names.into_iter().map(|role| match role_candidates(&config, role) {
+        Ok(selectors) => Role::Editable { role, selectors },
+        Err(error) => Role::Invalid { role, error: error.reason },
+    }).collect();
+    encode(RoleInventory { target: path_id(config.snapshot().path()), revision, roles })
+}
+
+#[napi]
+pub(crate) async fn preferences_edit_model_role(data_dir: String, input: String) -> Result<()> {
+    let lease = Lease::acquire(data_dir).await?;
+    let RoleEdit { target, role, before, after } = decode(&input)?;
+    validate_role_name(&role).operation("Validate model role")?;
+    if role.len() > 64 { return Err(Error::from_reason("Model role must be at most 64 bytes")); }
+    let executable = omp_executable(&lease)?;
+    let mut config = omp_config(&executable, OmpConfig::from_snapshot).await?;
+    omgui_napi::fail_if(path_id(config.snapshot().path()) != target || role_candidates(&config, &role)? != before,
+        "This model role changed on disk. Refresh it before editing.")?;
+    let parse = |selectors: &[String]| -> Result<Vec<Selector>> {
+        if selectors.len() > 64 { return Err(Error::from_reason("Too many model selectors")); }
+        selectors.iter().map(|s| Selector::parse_launch(s).operation("Validate model selector")).collect()
+    };
+    if before.candidates != after.candidates {
+        let changed = if after.candidates.is_empty() { config.clear_model_role(&role).map(drop) }
+            else { config.set_model_role(&role, &parse(&after.candidates)?) };
+        changed.operation("Edit model role")?;
+    }
+    if before.fallbacks != after.fallbacks {
+        let changed = if after.fallbacks.is_empty() { config.clear_fallback_chain(&role).map(drop) }
+            else { config.set_fallback_chain(&role, &parse(&after.fallbacks)?) };
+        changed.operation("Edit model fallbacks")?;
+    }
+    if !config.is_edited() { return Ok(()); }
+    config.validate(omgui_app::accounts::validator(executable).as_ref()).await.operation("Validate omp config")?;
+    blocking(move || {
+        let _edit = omgui_napi::config_edit();
+        entry(config.snapshot().path(), false).operation("Check omp config")?;
+        config.save().operation("Save omp config")
+    }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use omgui_fs::testing::{fixture_dir, fixture_file};
+    use super::*;
+    use crate::runtime::test_host::{expect_message, local_app, response, with_workspace};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn project_instructions_skip_omp_files_and_write_only_the_chosen_project() {
+        with_workspace(async |dir| {
+            let project = fixture_dir(canonicalize(dir).unwrap().join("selected"));
+            let folder = || Some(project.to_str().unwrap().to_owned());
+            fs::write(project.join(".omp"), "untouched").unwrap();
+            let list = |folder| preferences_documents(dir.into(), folder, "projectInstructions".into());
+            assert_eq!(response(list(None).await), json!([]));
+            let rows = response(list(folder()).await);
+            let keys: Vec<_> = rows.as_array().unwrap().iter().map(|row| row["key"].clone()).collect();
+            assert_eq!(keys, PROJECT_INSTRUCTIONS.iter().map(|name| {
+                json!({"kind": "instructions", "scope": "project", "name": name})
+            }).collect::<Vec<_>>());
+            let key = keys.iter().find(|key| key["name"] == "AGENTS.md").unwrap();
+            let edit = json!({"key": key, "text": "Review edits"});
+            response(preferences_edit_rule(dir.into(), folder(), edit.to_string()).await);
+            assert_eq!(fs::read_to_string(project.join("AGENTS.md")).unwrap(), "Review edits");
+            assert_eq!(fs::read_to_string(project.join(".omp")).unwrap(), "untouched");
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn project_rules_keep_line_endings_and_reject_stale_deletion() {
+        with_workspace(async |dir| {
+            let project = canonicalize(dir).unwrap();
+            let folder = || Some(project.to_str().unwrap().to_owned());
+            expect_message(preferences_documents(dir.into(), Some("relative".into()), "rules".into()).await,
+                "project folder must be absolute");
+
+            let key = json!({"kind": "rules", "scope": "project", "name": "review.md"});
+            let create = json!({"key": key, "text": "First\r\n"});
+            let created = response(preferences_edit_rule(dir.into(), folder(), create.to_string()).await);
+            let edit = json!({"key": key, "revision": created["revision"], "text": "Second\nLine\n"});
+            let saved = response(preferences_edit_rule(dir.into(), folder(), edit.to_string()).await);
+            assert_ne!(created["revision"], saved["revision"]);
+            let delete = json!({"key": key, "revision": created["revision"]});
+            expect_message(preferences_edit_rule(dir.into(), folder(), delete.to_string()).await, "changed on disk");
+            let read = response(preferences_read_document(dir.into(), folder(), key.to_string()).await);
+            assert_eq!(read["text"], "Second\r\nLine\r\n");
+            assert_eq!(read["revision"], saved["revision"]);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn settings_preserve_tool_configuration_without_exposing_launch_details() {
+        with_workspace(async |dir| {
+            let contents = format!("version = {CURRENT_VERSION}\n[mcp_servers.review]\ncommand = 'local-tool'\nargs = ['private']\nenabled = false\n");
+            let config = fixture_file(Path::new(dir).join("config.toml"), contents);
+            let change = |value| json!({"kind": "chatLineLength", "value": value}).to_string();
+            let edited = response(preferences_edit_setting(dir.into(), change(480)).await);
+            assert_eq!(edited["chatLineLength"], 480);
+            expect_message(preferences_edit_setting(dir.into(), change(481)).await, "between 20 and 480");
+            assert_eq!(response(preferences_settings(dir.into()).await)["chatLineLength"], 480);
+            let tools = response(preferences_tools(dir.into()).await);
+            assert_eq!(tools, json!({"servers": [{"name": "review", "enabled": false}], "remoteHosts": []}));
+            let (stale, _) = config_snapshot(&store(Path::new(dir)).unwrap()).unwrap();
+            let commented = stale.text().unwrap().replace("chat_line_length", "# Reading preference\nchat_line_length");
+            fs::write(&config, commented).unwrap();
+            assert!(write_setting(stale, &["chat_line_length"], None).is_err());
+            let reset = json!({"kind": "chatLineLength", "value": null});
+            assert!(response(preferences_edit_setting(dir.into(), reset.to_string()).await)["chatLineLength"].is_null());
+            let saved = fs::read_to_string(config).unwrap();
+            assert!(saved.contains("args = ['private']"));
+            assert!(saved.contains("# Reading preference"));
+            assert!(!saved.contains("chat_line_length"));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn project_and_session_pins_are_independent_even_with_the_same_name() {
+        with_workspace(async |dir| {
+            let root = Path::new(dir);
+            let folder = fixture_dir(root.join("review"));
+            let store = omgui_projects::FileSettingsStore::in_data_dir(root);
+            let name = store.register_folder(&folder, &BTreeSet::new()).unwrap();
+            set_project_pinned(dir.into(), name.clone(), true).await.unwrap();
+            set_session_pinned(dir.into(), name.clone(), true).await.unwrap();
+            set_session_pinned(dir.into(), name.clone(), false).await.unwrap();
+            assert!(list_session_pins(dir.into()).await.unwrap().is_empty());
+            assert_eq!(list_project_pins(dir.into()).await.unwrap(), std::slice::from_ref(&name));
+            set_session_pinned(dir.into(), name.clone(), true).await.unwrap();
+            set_project_pinned(dir.into(), name.clone(), false).await.unwrap();
+            assert!(list_project_pins(dir.into()).await.unwrap().is_empty());
+            assert_eq!(list_session_pins(dir.into()).await.unwrap(), [name]);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn saved_opt_ins_remain_visible_and_clearable_after_the_probe_fails() {
+        use omgui_harness::testing::ScriptedAdapter;
+        use omgui_harness_runtime::DelegationSupport;
+        with_workspace(async |dir| {
+            fs::write(Path::new(dir).join("config.toml"), format!("version = {CURRENT_VERSION}\n[interop.harness.opencode]\ntarget = true\nallow_unverified_levels = true\n")).unwrap();
+            let app = local_app(dir).await;
+            let adapter = std::sync::Arc::new(ScriptedAdapter::new("opencode")
+                .with_delegation_support(DelegationSupport::unsupported("not installed")));
+            app.register_adapter(adapter, &[]);
+            let row = |settings: serde_json::Value| settings["harnesses"].as_array().unwrap().iter().find(|h| h["id"] == "opencode").cloned().unwrap();
+            let settings = response(preferences_settings(dir.into()).await);
+            let opencode = row(settings);
+            assert_eq!(opencode["interopTarget"], true);
+            assert_eq!(opencode["interopAllowUnverified"], true);
+            let edit = |change: serde_json::Value| preferences_edit_setting(dir.into(), change.to_string());
+            let after = response(edit(json!({"kind": "interopUnverified", "harness": "opencode", "value": false})).await);
+            assert!(row(after)["interopAllowUnverified"].is_null());
+            let after = response(edit(json!({"kind": "interopHarness", "harness": "opencode", "injection": false, "value": false})).await);
+            assert!(row(after)["interopTarget"].is_null());
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn model_role_edits_validate_names_before_locating_omp() {
+        with_workspace(async |dir| {
+            fs::write(Path::new(dir).join("config.toml"), "[").unwrap();
+            let selectors = json!({"candidates": [], "fallbacks": []});
+            let input = json!({"target": "a".repeat(64), "role": "../role", "before": selectors, "after": selectors});
+            let error = preferences_edit_model_role(dir.into(), input.to_string()).await.unwrap_err();
+            assert!(error.reason.starts_with("Validate model role:"));
+            let error = preferences_model_roles(dir.into(), None).await.unwrap_err();
+            assert!(error.reason.starts_with("Read app config:"));
+        }).await;
+    }
+}

@@ -1,38 +1,18 @@
-use crate::dom::{Dom, NodeId};
-use crate::patch::{Draft, Patch};
-use omgui_util::LockExt;
-use omgui_util::error::{Errc, Error, Result};
-use omgui_util::time::now_ms;
-use std::borrow::Cow;
+use crate::{DomEdit, dom::require_node};
+use omgui_core_api::{Dom, Draft, NodeId, Patch, PatchSink, TextUpdate};
+use omgui_util_api::{LockExt, error::Result};
 use std::sync::Mutex;
 
-pub enum TextUpdate<'a> {
-    Final(Cow<'a, str>),
-    Growing(&'a str),
-}
-
-impl TextUpdate<'_> {
-    pub fn draft(self, dom: &Dom, node: NodeId) -> Result<Option<Draft>> {
-        let current = &dom.get(node).ok_or_else(|| Error::new(Errc::NotFound, format!("node {node} doesn't exist")))?.text;
-        Ok(match self {
-            Self::Final(text) => (text != current.as_str()).then(|| Draft::set_text(node, text.into_owned())),
-            Self::Growing(text) => match text.strip_prefix(current.as_str()) {
-                Some("") => None,
-                Some(tail) => Some(Draft::append(node, tail)),
-                None => Some(Draft::set_text(node, text)),
-            },
-        })
-    }
-}
-
-pub trait PatchSink: Send + Sync {
-    fn commit_at(&self, draft: Draft, ts: i64) -> Result<Patch>;
-
-    fn reconcile_text_at(&self, node: NodeId, update: TextUpdate<'_>, ts: i64) -> Result<Option<u64>>;
-
-    fn commit(&self, draft: Draft) -> Result<Patch> {
-        self.commit_at(draft, now_ms())
-    }
+pub fn text_draft(update: TextUpdate<'_>, dom: &Dom, node: NodeId) -> Result<Option<Draft>> {
+    let current = &require_node(dom, node)?.text;
+    Ok(match update {
+        TextUpdate::Final(text) => (text != current.as_str()).then(|| Draft::set_text(node, text.into_owned())),
+        TextUpdate::Growing(text) => match text.strip_prefix(current.as_str()) {
+            Some("") => None,
+            Some(tail) => Some(Draft::append(node, tail)),
+            None => Some(Draft::set_text(node, text)),
+        },
+    })
 }
 
 #[derive(Debug, Default)]
@@ -49,6 +29,8 @@ impl MemorySink {
 }
 
 impl PatchSink for MemorySink {
+    fn read(&self, f: &mut dyn FnMut(&Dom)) { self.with_dom(f); }
+
     fn commit_at(&self, draft: Draft, ts: i64) -> Result<Patch> {
         let mut state = self.state.locked();
         let patch = state.0.commit(draft, ts)?;
@@ -58,7 +40,7 @@ impl PatchSink for MemorySink {
 
     fn reconcile_text_at(&self, node: NodeId, update: TextUpdate<'_>, ts: i64) -> Result<Option<u64>> {
         let mut state = self.state.locked();
-        let Some(draft) = update.draft(&state.0, node)? else { return Ok(None) };
+        let Some(draft) = text_draft(update, &state.0, node)? else { return Ok(None) };
         let patch = state.0.commit(draft, ts)?;
         let seq = patch.seq;
         state.1.push(patch);

@@ -124,6 +124,18 @@ export async function exerciseAurora(window, ui) {
       getComputedStyle(document.querySelector('.astryx-chat-message-list')).backdropFilter === 'none',
   });
   await settledPaint(main);
+  await ui.expectPage(main, 'Aurora panes and controls without decorative borders', () => {
+    const panes = [...document.querySelectorAll('.tile-pane')];
+    const controls = [document.querySelector('.new-session'), document.querySelector('.conversation-composer > :has(.composer-keyword-field)')];
+    return panes.length > 0 && panes.every(pane => {
+      const style = getComputedStyle(pane);
+      return style.outlineStyle === 'none' && !style.boxShadow.includes('inset');
+    }) && controls.every(control => {
+      if (!control) return false;
+      const style = getComputedStyle(control);
+      return style.borderTopWidth === '0px' || style.borderTopColor === 'rgba(0, 0, 0, 0)';
+    });
+  });
   await ui.screenshot(main, 'aurora');
 
   const behindDock = ({main, transcript}, open) => {
@@ -251,8 +263,11 @@ export async function exerciseThemeFallback(window, data, draft, ui) {
 export async function exerciseTheme(window, detached, data, draft, ui) {
   const {expectPage, focusWindow, press, screenshot} = ui;
   const main = window.webContents, child = detached.webContents;
-  await expectPage(child, 'glass and draft carried to the detached composer', ({composer}, draft) =>
-    composer?.value === draft && getComputedStyle(document.querySelector('.detached-tile-body')).backdropFilter.includes('blur'), draft);
+  await expectPage(child, 'glass and draft carried to the detached Chat', ({composer, visible}, draft) => {
+    const mount = document.querySelector('[data-detached-tile="chat"] .detached-tile-body > .tile-mount');
+    return visible(mount) && mount.contains(composer) && composer?.value === draft &&
+      getComputedStyle(mount, '::before').backdropFilter.includes('blur');
+  }, draft);
   await settledPaint(child);
   await screenshot(child, 'aurora-detached');
   const folder = join(data, 'themes');
@@ -274,7 +289,7 @@ export async function exerciseTheme(window, detached, data, draft, ui) {
   }
   async function colors(side, composer) {
     await expectPage(main, `sidebar ${side}`, (_p, color) => [...document.querySelectorAll('.session-sidebar, .tile-bar')].some(e => getComputedStyle(e).backgroundColor === color), side);
-    await expectPage(child, `detached composer ${composer} with its draft`, ({composer: input}, color, text) => input?.value === text && [...document.querySelectorAll('.astryx-chat-composer > :has(.composer-keyword-field, .astryx-chat-composer-input, textarea):not(.astryx-chat-composer-drawer)')].some(e => getComputedStyle(e).backgroundColor === color), composer, draft);
+    await expectPage(child, `detached Chat editor ${composer} with its draft`, ({composer: input}, color, text) => input?.value === text && [...document.querySelectorAll('.astryx-chat-composer > :has(.composer-keyword-field, .astryx-chat-composer-input, textarea):not(.astryx-chat-composer-drawer)')].some(e => getComputedStyle(e).backgroundColor === color), composer, draft);
   }
   const mainPid = main.getOSProcessId(), childPid = child.getOSProcessId();
   await select('Smoke child');
@@ -282,14 +297,17 @@ export async function exerciseTheme(window, detached, data, draft, ui) {
   for (const contents of [main, child]) {
     assert.equal(await contents.executeJavaScript(`getComputedStyle(document.querySelector('.tile-pane, .detached-tile-body')).backdropFilter`), 'none');
   }
+  assert.equal(await child.executeJavaScript(`getComputedStyle(document.querySelector('.detached-tile-body > .tile-mount'), '::before').backdropFilter`), 'none');
   await screenshot(main, 'theme-before');
   await writeFile(parent, draw('#3b2052', '#4c265e'));
   await colors('rgb(59, 32, 82)', 'rgb(76, 38, 94)');
   await screenshot(main, 'theme-after');
   await focusWindow(detached);
-  await settledPaint(child);
-  await screenshot(child, 'theme-detached');
+  if (process.env.OMGUI_SCREENSHOT) {
+    await settledPaint(child);
+    await screenshot(child, 'theme-detached');
+  }
   assert.equal(main.getOSProcessId(), mainPid);
   assert.equal(child.getOSProcessId(), childPid);
-  console.log('Theme smoke: edited a parent TOML; main sidebar and detached composer repainted with the draft intact');
+  console.log('Theme smoke: edited a parent TOML; main sidebar and detached Chat editor repainted with the draft intact');
 }

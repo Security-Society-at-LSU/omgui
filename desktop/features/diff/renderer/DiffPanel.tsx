@@ -1,9 +1,9 @@
-import {useEffect, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {CodeBlock} from '@astryxdesign/core/CodeBlock';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
-import type {ProjectDiff, ProjectDiffFile} from '../shared/projectDiff';
+import {client} from './client';
+import type {DiffPanelProps} from './api';
+import {memo, useCallback} from 'react';
+import {Button, CodeBlock, HStack, Text, VStack} from '@astryxdesign/core';
+import type {ProjectDiffFile} from '../shared/api';
+import {useDomainResource} from '../../../ui/useDomainResource';
 
 function ChangeCounts({added, removed}: {added: number; removed: number}) {
   return <HStack gap={2}>
@@ -32,26 +32,21 @@ function ChangedFiles({files, untracked}: {files?: ProjectDiffFile[]; untracked?
   </VStack>;
 }
 
-export function DiffPanel({session, project, mobile}: {session: string; project: string; mobile?: boolean}) {
-  const [attempt, setAttempt] = useState(0);
-  const [result, setResult] = useState<ProjectDiff | {status: 'error'; message: string}>();
+export const DiffPanel = memo(function DiffPanel({session, project, mobile}: DiffPanelProps) {
+  const load = useCallback(async () => {
+    try {
+      return await client().projectDiff(session, project);
+    } catch (error) {
+      return {status: 'error' as const, message: error instanceof Error ? error.message : String(error)};
+    }
+  }, [session, project]);
+  const {value: result, retry} = useDomainResource(load);
 
-  useEffect(() => {
-    let cancelled = false;
-    setResult(undefined);
-    void window.omgui.projectDiff(session, project).then(diff => {
-      if (!cancelled) setResult(diff);
-    }, error => {
-      if (!cancelled) setResult({status: 'error', message: error instanceof Error ? error.message : String(error)});
-    });
-    return () => { cancelled = true; };
-  }, [session, project, attempt]);
-
-  return <VStack as="section" aria-label="Project diff" width="100%" minHeight={0} isScrollable padding={3} gap={3}
+  return <VStack as="section" aria-label="Project diff" className="files-diff" width="100%" minHeight={0} isScrollable padding={3} gap={3}
     style={{minWidth: 0, overflowWrap: 'anywhere'}}>
-    <HStack gap={2} wrap="wrap">
-      <Text color="secondary">{project}</Text>
-      <Button label="Refresh diff" size="sm" variant="ghost" isDisabled={!result} onClick={() => setAttempt(n => n + 1)} />
+    <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap">
+      <Text color="secondary" maxLines={1} style={{minWidth: 0, flex: '1 1 6rem'}}>{project}</Text>
+      <Button label="Refresh diff" size="sm" variant="ghost" isDisabled={!result} onClick={retry} />
     </HStack>
     {!result ? <Text as="p" color="secondary" role="status">Loading diff…</Text>
       : result.status === 'error' ? <VStack role="alert" style={{color: 'var(--color-error)'}}>
@@ -67,18 +62,18 @@ export function DiffPanel({session, project, mobile}: {session: string; project:
           return <VStack as="section" key={key} aria-label={label} gap={2}>
             <Text as="h3" type="label">{label} ({count})</Text>
             {count > 0 && (mobile
-              ? <ChangedFiles files={group?.files} untracked={group ? undefined : result.untracked} />
+              ? <ChangedFiles files={group?.files} untracked={result.untracked} />
               : <ul style={{margin: 0, paddingInlineStart: '1.5em'}}>
                 {group ? group.files.map(file => <li key={file.path}>
                   <Text>{diffPath(file)}</Text>{' '}
-                  <Text type="supporting" color="secondary">
+                  <Text type="supporting">
                     {file.added === null ? 'Binary file' : `+${file.added}/−${file.removed}`}
                   </Text>
                 </li>) : result.untracked.map(path => <li key={path}><Text>{path}</Text></li>)}
               </ul>)}
-            {group?.patch && <CodeBlock code={group.patch} isDiff className="project-patch" />}
+            {group?.patch && <CodeBlock code={group.patch} isDiff isWrapped width="100%" hasLanguageLabel={false} className="project-patch" />}
           </VStack>;
         })}
       </VStack>}
   </VStack>;
-}
+});

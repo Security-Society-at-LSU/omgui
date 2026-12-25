@@ -9,9 +9,11 @@ case "$profile" in
   *) echo "staging: OMGUI_RELEASE_PROFILE must be release or ci (got $profile)" >&2; exit 2 ;;
 esac
 
+macos=""
 case "$(uname -s):$(uname -m)" in
   Linux:x86_64) platform=linux-x64; suffix="" ;;
   MINGW*:x86_64 | MSYS*:x86_64 | CYGWIN*:x86_64) platform=windows-x64; suffix=.exe ;;
+  Darwin:arm64) platform=darwin-arm64; suffix=""; macos=1 ;;
   *) echo "staging: unsupported platform $(uname -sm)" >&2; exit 2 ;;
 esac
 
@@ -19,7 +21,13 @@ runtime=$(node -p "require('node:path').join(require('node:path').dirname(requir
 if [[ $suffix ]]; then
   runtime=$(cygpath -u "$runtime")
 fi
-if [[ ! -f "$runtime/electron$suffix" ]]; then
+if [[ $macos ]]; then
+  runtime="$runtime/Electron.app"
+  runtime_exe="$runtime/Contents/MacOS/Electron"
+else
+  runtime_exe="$runtime/electron$suffix"
+fi
+if [[ ! -f "$runtime_exe" ]]; then
   echo "staging: Electron runtime missing; run npm ci --prefix desktop" >&2
   exit 2
 fi
@@ -37,29 +45,47 @@ verify="$staging/verify"
 mkdir "$payload" "$verify"
 
 if [[ $suffix ]]; then
-  target=x86_64-unknown-linux-musl
+  guest_target=x86_64-unknown-linux-musl
+  rustup target add "$guest_target"
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-    cargo build --locked --profile "$profile" --target "$target" -p omgui-sandbox-stub
-  cp "$CARGO_TARGET_DIR/$target/$profile/omgui-sandbox-stub" "$payload/omgui-sandbox-stub-linux"
-  chmod 755 "$payload/omgui-sandbox-stub-linux"
+    cargo build --locked --profile "$profile" --target "$guest_target" -p omgui-sandbox-stub
+  cp "$CARGO_TARGET_DIR/$guest_target/$profile/omgui-sandbox-stub" "$payload/omgui-sandbox-stub-linux"
 fi
 
 npm --prefix desktop run build:native -- --profile "$profile" -p omgui-sandbox-stub
 npm --prefix desktop run build
-helpers=(omgui-sandbox-stub omgui-bridge)
+
+if [[ $macos ]]; then
+  bundle_name="Oh My GUI.app"
+  bundle="$payload/$bundle_name"
+  cp -R "$runtime" "$bundle"
+  bin="$bundle/Contents/MacOS"
+  mv "$bin/Electron" "$bin/omgui"
+  rm -f "$bundle/Contents/Resources/default_app.asar" "$bundle/Contents/Resources/electron.icns"
+  cp "$(dirname "$runtime")/LICENSE" "$(dirname "$runtime")/LICENSES.chromium.html" "$bundle/Contents/Resources/"
+  app="$bundle/Contents/Resources/app"
+  helpers=(omgui-sandbox-stub omgui-bridge omgui-files)
+  MACOSX_DEPLOYMENT_TARGET="$(node -p 'require(process.argv[1]).minimumSystemVersion' "$root/crates/omgui-updater/src/darwin-layout.json")"
+  CGO_CFLAGS="-O2 -g -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+  CGO_LDFLAGS="$CGO_CFLAGS"
+  export MACOSX_DEPLOYMENT_TARGET CGO_CFLAGS CGO_LDFLAGS
+else
+  bin="$payload"
+  cp -R "$runtime/." "$payload/"
+  mv "$payload/electron$suffix" "$payload/omgui$suffix"
+  rm -f "$payload/resources/default_app.asar"
+  app="$payload/resources/app"
+  helpers=(omgui-sandbox-stub omgui-bridge)
+fi
 for helper in "${helpers[@]}"; do
-  cp "$CARGO_TARGET_DIR/$profile/$helper$suffix" "$payload/"
+  cp "$CARGO_TARGET_DIR/$profile/$helper$suffix" "$bin/"
 done
-go build -C netd -tags= -o "$payload/omgui-netd$suffix" ./cmd/omgui-netd
+go build -C netd -tags= -o "$bin/omgui-netd$suffix" ./cmd/omgui-netd
 
 rustc --version
-go version "$payload/omgui-netd$suffix"
+go version "$bin/omgui-netd$suffix"
 node --version
 
-cp -R "$runtime/." "$payload/"
-mv "$payload/electron$suffix" "$payload/omgui$suffix"
-rm -f "$payload/resources/default_app.asar"
-app="$payload/resources/app"
 mkdir -p "$app/native"
 cp -R desktop/dist "$app/"
 cp desktop/native/omgui_app.node "$app/native/"
@@ -78,46 +104,65 @@ cargo metadata --locked --no-deps --format-version 1 | node -e '
 
 if [[ $suffix ]]; then
   node desktop/build/windows-version.mjs set "$(cygpath -w "$payload/omgui$suffix")" --manifest "$(cygpath -w "$app/package.json")"
+elif [[ $macos ]]; then
+  bash .github/ci/macos-bundle.sh "$bundle" "$app/package.json"
 else
   chmod 755 "$payload"/{omgui,omgui-bridge,omgui-netd,omgui-sandbox-stub,chrome-sandbox,chrome_crashpad_handler}
 fi
-(cd "$payload" && tar -czf "$staging/$archive" -- *)
-tar -xzf "$staging/$archive" -C "$verify"
-for file in "omgui$suffix" "omgui-bridge$suffix" "omgui-netd$suffix" "omgui-sandbox-stub$suffix" \
-    icudtl.dat resources.pak locales/en-US.pak resources/app/package.json resources/app/native/omgui_app.node \
-    resources/app/dist/{main.cjs,preload.cjs,assets/omp.ico,renderer/index.html,renderer/index.js} \
-    resources/app/dist/web/{index.html,index.js,index.css,manifest.webmanifest,icon-192.png,icon-512.png}; do
-  [[ -s "$verify/$file" ]]
-done
+payload_exe="$bin/omgui$suffix"
 if [[ $suffix ]]; then
-  node -e '
-    const file = process.argv[1];
-    const elf = require("node:fs").readFileSync(file);
-    const bad = () => { throw new Error(`${file}: expected a static x86-64 Linux ELF executable`); };
-    if (elf.length < 64 || elf.subarray(0, 7).toString("hex") !== "7f454c46020101" ||
-        ![0, 3].includes(elf[7]) || ![2, 3].includes(elf.readUInt16LE(16)) ||
-        elf.readUInt16LE(18) !== 62 || elf.readBigUInt64LE(24) === 0n) bad();
-    const offset = Number(elf.readBigUInt64LE(32));
-    const width = elf.readUInt16LE(54);
-    const count = elf.readUInt16LE(56);
-    if (offset < 64 || width !== 56 || !count || offset + width * count > elf.length) bad();
-    let loadable = false;
-    for (let i = 0; i < count; ++i) {
-      const type = elf.readUInt32LE(offset + width * i);
-      if (type === 3) bad();
-      if (type === 1) loadable = true;
-    }
-    if (!loadable) bad();
-  ' "$verify/omgui-sandbox-stub-linux"
+  payload_exe="$(cygpath -w "$payload_exe")"
+fi
+node desktop/build/production-fuses.mjs stamp "$payload_exe"
+if [[ $macos ]]; then
+  bash .github/ci/sign-macos.sh "$bundle"
+  (cd "$payload" && COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --no-acls --no-fflags -czf "$staging/$archive" -- "$bundle_name")
 else
-  for file in omgui omgui-bridge omgui-netd omgui-sandbox-stub chrome-sandbox chrome_crashpad_handler; do
-    [[ -x "$verify/$file" && ! -u "$verify/$file" ]]
+  (cd "$payload" && tar -czf "$staging/$archive" -- *)
+fi
+tar -xzf "$staging/$archive" -C "$verify"
+if [[ $macos ]]; then
+  node desktop/build/macos-layout.mjs verify "$verify"
+  staged_exe="$verify/$bundle_name/Contents/MacOS/omgui"
+else
+  for file in "omgui$suffix" "omgui-bridge$suffix" "omgui-netd$suffix" "omgui-sandbox-stub$suffix" \
+      icudtl.dat resources.pak locales/en-US.pak resources/app/package.json resources/app/native/omgui_app.node \
+      resources/app/dist/{main.cjs,preload.cjs,assets/omp.ico,renderer/index.html,renderer/index.js} \
+      resources/app/dist/web/{index.html,index.js,index.css,manifest.webmanifest,icon-192.png,icon-512.png}; do
+    [[ -s "$verify/$file" ]]
   done
+  if [[ $suffix ]]; then
+    node .github/ci/verify-guest-stub.mjs "$verify/omgui-sandbox-stub-linux"
+  else
+    for file in omgui omgui-bridge omgui-netd omgui-sandbox-stub chrome-sandbox chrome_crashpad_handler; do
+      [[ -x "$verify/$file" && ! -u "$verify/$file" ]]
+    done
+  fi
+  staged_exe="$verify/omgui$suffix"
 fi
-(cd "$verify" && ELECTRON_RUN_AS_NODE=1 "./omgui$suffix" -e 'require("./resources/app/native/omgui_app.node")')
 if [[ $suffix ]]; then
-  node desktop/build/windows-version.mjs verify "$(cygpath -w "$verify/omgui$suffix")" --manifest "$(cygpath -w "$verify/resources/app/package.json")"
+  staged_exe="$(cygpath -w "$staged_exe")"
 fi
-(cd "$staging" && sha256sum "$archive" > "$archive.sha256")
+node desktop/build/production-fuses.mjs verify "$staged_exe"
+if [[ $suffix ]]; then
+  node desktop/build/windows-version.mjs verify "$staged_exe" --manifest "$(cygpath -w "$verify/resources/app/package.json")"
+fi
+if [[ "$(uname -s)" == Linux* && -z "${DISPLAY:-}" ]]; then
+  xvfb-run -a node desktop/build/packaged-security.mjs "$staged_exe"
+else
+  node desktop/build/packaged-security.mjs "$staged_exe"
+fi
+if [[ $profile == ci && ! $macos ]]; then
+  if [[ ! $suffix && -z "${DISPLAY:-}" ]]; then
+    xvfb-run -a node desktop/build/packaged-security.mjs --source
+  else
+    node desktop/build/packaged-security.mjs --source
+  fi
+fi
+if [[ $macos ]]; then
+  (cd "$staging" && shasum -a 256 "$archive" > "$archive.sha256")
+else
+  (cd "$staging" && sha256sum "$archive" > "$archive.sha256")
+fi
 mv "$staging/$archive" "$staging/$archive.sha256" "$out/"
 echo "Staged Electron ($profile): $out/$archive"

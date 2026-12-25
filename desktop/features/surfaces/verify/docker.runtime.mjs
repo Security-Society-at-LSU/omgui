@@ -137,7 +137,12 @@ async function exerciseDocker(window, dialog, engine, renderer, ui) {
     inspectFrame, name, {areas, differentFrom});
   const clickCanvas = (name, sx, sy) => click(contents, `${name} canvas at (${sx}, ${sy})`,
     inspectFrame, {args: [name, {at: [sx, sy]}]});
+  const source = async value => {
+    await click(contents, `the ${value} surface source tab`, ({point}, value) =>
+      point(document.querySelector(`.surfaces-tile [role="tablist"][aria-label="Surface source"] [role="tab"][data-value="${value}"]`)), {args: [value]});
+  };
   const offer = async name => {
+    await source('mcp');
     await click(contents, `the MCP surface offer ${name}`, ({point}, name) => {
       const group = document.querySelector('.surfaces-tile [aria-label="From MCP servers"]');
       const row = [...(group?.querySelectorAll('li') ?? [])].find(item =>
@@ -147,13 +152,13 @@ async function exerciseDocker(window, dialog, engine, renderer, ui) {
   };
   const launcher = async () => {
     await click(contents, 'the Open… surface tab', ({point}) =>
-      point(document.querySelector('.surfaces-tile button[data-tab-value="launcher"]')));
+      point(document.querySelector('.surfaces-tile [role="tablist"][aria-label="Open surfaces"] [role="tab"][data-value="launcher"]')));
   };
   const closeSurface = async (name, uri, released) => {
     await clickButton(contents, `Close ${name}`);
     await expectPage(contents, `the ${name} tab to close`, ({visible}, uri) =>
-      ![...document.querySelectorAll('.surfaces-tile button[data-tab-value]')].some(tab =>
-        visible(tab) && tab.dataset.tabValue === uri), uri);
+      ![...document.querySelectorAll('.surfaces-tile [role="tablist"][aria-label="Open surfaces"] [role="tab"][data-value]')].some(tab =>
+        visible(tab) && tab.dataset.value === uri), uri);
     await waitFor(released, () => `The fake Engine connection for ${name} stayed open after closing its surface`);
   };
 
@@ -199,6 +204,7 @@ async function exerciseDocker(window, dialog, engine, renderer, ui) {
       return result;
     };
     await clickButton(contents, 'Add tile', {pane: 'chat'});
+    await clickButton(contents, 'View', 'menu');
     await clickButton(contents, 'Surfaces', 'menu');
     await clickButton(contents, 'Maximize pane', {pane: 'surfaces'});
 

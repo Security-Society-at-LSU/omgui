@@ -1,31 +1,41 @@
 use super::*;
 
+fn tree(root: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = root.join(name);
+    for (path, contents) in files {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, contents).unwrap();
+    }
+    dir
+}
+
+fn archive_entry(kind: tar::EntryType, name: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(kind);
+    header.set_mode(0o644);
+    header.as_old_mut().name[..name.len()].copy_from_slice(name);
+    header.set_size(data.len() as u64);
+    header.set_cksum();
+    let mut archive = tar::Builder::new(Vec::new());
+    archive.append(&header, data).unwrap();
+    archive.into_inner().unwrap()
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn unpack_keeps_git_and_refuses_escapes() {
     let root = tempfile::tempdir().unwrap();
-    let (source, workspace) = (root.path().join("source"), root.path().join("ws"));
-    for dir in [&source, &workspace] {
-        std::fs::create_dir_all(dir.join(".git")).unwrap();
-    }
-    std::fs::write(source.join(".git/config"), "evil").unwrap();
-    std::fs::write(source.join("new.txt"), "new").unwrap();
-    std::fs::write(workspace.join(".git/config"), "host").unwrap();
-    std::fs::write(workspace.join("stale.txt"), "stale").unwrap();
+    let source = tree(root.path(), "source", &[(".git/config", "evil"), ("new.txt", "new")]);
+    let workspace = tree(root.path(), "ws", &[(".git/config", "host"), ("stale.txt", "stale")]);
     let base = manifest(&workspace, LIMITS).unwrap();
-    unpack(&workspace, &tar(&source, &["-cf", "-", "./.git", "./new.txt"], &[]).await.unwrap(), &base).await.unwrap();
+    let archive = tar(&source, &["-cf", "-", "./.git", "./new.txt"], &[]).await.unwrap();
+    unpack_checked(&workspace, &archive, &base, || Ok(())).await.unwrap();
     assert_eq!(std::fs::read_to_string(workspace.join(".git/config")).unwrap(), "host");
     assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 2, "new.txt and .git; stale.txt is gone");
-    let mut escape = tar::Builder::new(Vec::new());
-    let mut header = tar::Header::new_gnu();
-    header.set_entry_type(tar::EntryType::Regular);
-    header.set_mode(0o644);
-    header.set_size(3);
-    header.as_old_mut().name[..10].copy_from_slice(b"../new.txt");
-    header.set_cksum();
-    escape.append(&header, &b"new"[..]).unwrap();
-    let error = unpack(&workspace, &escape.into_inner().unwrap(), &base).await.unwrap_err();
-    assert_eq!(error.code, Errc::InvalidArgument, "{}", error.msg);
+    let escape = archive_entry(tar::EntryType::Regular, b"../new.txt", b"new");
+    let error = unpack_checked(&workspace, &escape, &base, || Ok(())).await.unwrap_err();
+    assert_eq!(error.code, Errc::InvalidArgument, "{}", error.message);
     assert!(!root.path().join("new.txt").exists());
 }
 
@@ -58,7 +68,7 @@ async fn unpack_stages_only_changed_files_and_keeps_unchanged_ones() {
     let staged: Vec<String> = tar::Archive::new(without(&archive, &unchanged).unwrap().as_slice()).entries().unwrap()
         .map(|entry| String::from_utf8(entry.unwrap().path_bytes().into_owned()).unwrap()).collect();
     assert_eq!(staged, ["changed.txt", "added/new.txt"]);
-    unpack(&workspace, &archive, &base).await.unwrap();
+    unpack_checked(&workspace, &archive, &base, || Ok(())).await.unwrap();
     assert_eq!(std::fs::metadata(workspace.join("same.txt")).unwrap().modified().unwrap(), before);
     assert_eq!(std::fs::read_to_string(workspace.join("dir/same.txt")).unwrap(), "b");
     assert_eq!(std::fs::read_to_string(workspace.join("changed.txt")).unwrap(), "new");
@@ -69,22 +79,14 @@ async fn unpack_stages_only_changed_files_and_keeps_unchanged_ones() {
 #[test]
 fn apply_touches_only_what_the_sandbox_changed() {
     let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("ws");
-    std::fs::create_dir_all(workspace.join("dir")).unwrap();
-    std::fs::write(workspace.join("same.txt"), "a").unwrap();
-    std::fs::write(workspace.join("changed.txt"), "a").unwrap();
-    std::fs::write(workspace.join("deleted.txt"), "a").unwrap();
-    std::fs::write(workspace.join("dir/inner.txt"), "a").unwrap();
+    let workspace = tree(root.path(), "ws", &[
+        ("same.txt", "a"), ("changed.txt", "a"), ("deleted.txt", "a"), ("dir/inner.txt", "a"),
+    ]);
     let base = manifest(&workspace, LIMITS).unwrap();
     std::fs::write(workspace.join("host.txt"), "h").unwrap();
-
-    let staging = root.path().join("staging");
-    std::fs::create_dir_all(staging.join("dir")).unwrap();
-    std::fs::write(staging.join("same.txt"), "a").unwrap();
-    std::fs::write(staging.join("changed.txt"), "bb").unwrap();
-    std::fs::write(staging.join("dir/inner.txt"), "a").unwrap();
-    std::fs::create_dir_all(staging.join("new")).unwrap();
-    std::fs::write(staging.join("new/added.txt"), "n").unwrap();
+    let staging = tree(root.path(), "staging", &[
+        ("same.txt", "a"), ("changed.txt", "bb"), ("dir/inner.txt", "a"), ("new/added.txt", "n"),
+    ]);
 
     let before = std::fs::metadata(workspace.join("same.txt")).unwrap().modified().unwrap();
     apply(&workspace, &staging, &base, &HashMap::new()).unwrap();
@@ -98,51 +100,80 @@ fn apply_touches_only_what_the_sandbox_changed() {
 #[cfg(unix)]
 #[test]
 fn copy_back_refuses_a_replaced_workspace_directory() {
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("workspace");
-    let staging = root.path().join("staging");
+    let (root, workspace) = omgui_fs::testing::temporary_path("workspace");
     let elsewhere = root.path().join("other");
     std::fs::create_dir_all(workspace.join("nested")).unwrap();
-    std::fs::create_dir_all(staging.join("nested")).unwrap();
     std::fs::create_dir(&elsewhere).unwrap();
     let baseline = manifest(&workspace, LIMITS).unwrap();
     std::fs::remove_dir(workspace.join("nested")).unwrap();
     std::os::unix::fs::symlink(&elsewhere, workspace.join("nested")).unwrap();
-    std::fs::write(staging.join("nested/guest.txt"), b"guest content").unwrap();
+    let staging = tree(root.path(), "staging", &[("nested/guest.txt", "guest content")]);
     let error = apply(&workspace, &staging, &baseline, &HashMap::new()).unwrap_err();
     assert_eq!(error.code, Errc::Conflict);
     assert!(!elsewhere.join("guest.txt").exists(), "copy-back must not follow the replacement link");
 }
 
-#[test]
-fn apply_keeps_host_edits_and_reports_them() {
+#[track_caller]
+fn conflict(initial: &[(&str, &str)], (path, edit): (&str, &str), returned: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, Error) {
     let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("ws");
-    std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::write(workspace.join("changed.txt"), "a").unwrap();
+    let workspace = tree(root.path(), "ws", initial);
     let base = manifest(&workspace, LIMITS).unwrap();
-    std::fs::write(workspace.join("changed.txt"), "host!").unwrap();
-
-    let staging = root.path().join("staging");
-    std::fs::create_dir_all(&staging).unwrap();
-    std::fs::write(staging.join("changed.txt"), "sb").unwrap();
-
+    let host_file = omgui_fs::testing::fixture_file(workspace.join(path), edit);
+    let staging = tree(root.path(), "staging", returned);
     let error = apply(&workspace, &staging, &base, &HashMap::new()).unwrap_err();
     assert_eq!(error.code, Errc::Conflict);
+    assert_eq!(std::fs::read_to_string(host_file).unwrap(), edit);
+    (root, workspace, error)
+}
+
+#[test]
+fn apply_keeps_host_edits_and_reports_them() {
+    let (_root, _, error) = conflict(&[("changed.txt", "a")], ("changed.txt", "host!"), &[("changed.txt", "sb")]);
+    assert!(error.message.contains("changed.txt changed on this machine during the run"), "{error}", error = error.message);
+}
+
+#[test]
+fn apply_refuses_every_change_when_any_file_conflicts() {
+    let initial = [("changed.txt", "a"), ("other.txt", "a"), ("gone.txt", "a")];
+    let returned = [("changed.txt", "sb"), ("other.txt", "sb"), ("new.txt", "new")];
+    let (_root, workspace, error) = conflict(&initial, ("changed.txt", "host!"), &returned);
     assert!(error.to_string().contains("changed.txt changed on this machine during the run"), "{error}");
-    assert_eq!(std::fs::read_to_string(workspace.join("changed.txt")).unwrap(), "host!");
+    assert!(error.to_string().contains("no sandbox changes were applied"), "the error must not imply the rest landed: {error}");
+    assert_eq!(std::fs::read_to_string(workspace.join("other.txt")).unwrap(), "a");
+    assert_eq!(std::fs::read_to_string(workspace.join("gone.txt")).unwrap(), "a");
+    assert!(!workspace.join("new.txt").exists());
+}
+
+#[test]
+fn apply_handles_file_and_directory_replacements() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tree(root.path(), "ws", &[("file", "old"), ("dir/inner.txt", "old")]);
+    let base = manifest(&workspace, LIMITS).unwrap();
+    let staging = tree(root.path(), "staging", &[("file/new.txt", "new"), ("dir", "now a file")]);
+
+    apply(&workspace, &staging, &base, &HashMap::new()).unwrap();
+    assert!(workspace.join("file").is_dir());
+    assert_eq!(std::fs::read_to_string(workspace.join("file/new.txt")).unwrap(), "new");
+    assert!(workspace.join("dir").is_file());
+    assert_eq!(std::fs::read_to_string(workspace.join("dir")).unwrap(), "now a file");
+}
+
+#[test]
+fn directory_replacement_refuses_new_host_files_before_removing_anything() {
+    let (_root, workspace, _) = conflict(&[("dir/sub/old", "old")], ("dir/sub/new", "host"), &[("dir", "guest")]);
+    assert_eq!(std::fs::read_to_string(workspace.join("dir/sub/old")).unwrap(), "old");
 }
 
 #[test]
 fn broad_workspaces_are_refused() {
     let error = refuse_broad(&std::env::temp_dir()).unwrap_err();
-    assert!(error.to_string().contains("the temp folder"), "{error}");
+    assert!(error.message.contains("the temp folder"), "{error}", error = error.message);
     assert!(refuse_broad(tempfile::tempdir().unwrap().path()).is_ok());
     let root = Path::new(if cfg!(windows) { r"C:\" } else { "/" });
     assert!(refuse_broad(root).is_err());
-    if let Some(home) = omgui_util::fs::home() {
+    if let Some(home) = omgui_exec::paths::home() {
         let error = refuse_broad(&home).unwrap_err();
-        assert!(error.to_string().contains("your home folder"), "{error}");
+        assert!(error.message.contains("your home folder"), "{error}", error = error.message);
     }
 }
 
@@ -153,7 +184,7 @@ fn oversized_workspaces_are_refused() {
         std::fs::write(root.path().join(name), name).unwrap();
     }
     let error = manifest(root.path(), Limits { files: 2, bytes: u64::MAX }).unwrap_err();
-    assert!(error.to_string().contains("holds more than 2 files"), "{error}");
+    assert!(error.message.contains("holds more than 2 files"), "{error}", error = error.message);
 }
 
 #[test]
@@ -163,21 +194,15 @@ fn names_are_checked() {
     }
     assert_eq!(member_names(b"./src/main.rs/").unwrap(), ["src", "main.rs"]);
     for name in ["a:b", "trailing.", "trailing ", "con", "NUL.tar.gz", "lpt9.log", "CON .txt", "COM\u{b9}", "a*b", "GIT~1"] {
-        assert!(windows_name_problem(name).is_some(), "{name:?}");
+        assert!(platform::windows_name_problem(name).is_some(), "{name:?}");
     }
     for name in [".gitignore", "console", "COM0", "COM10", ".git"] {
-        assert!(windows_name_problem(name).is_none(), "{name:?}");
+        assert!(platform::windows_name_problem(name).is_none(), "{name:?}");
     }
     assert_eq!(check_collisions(["a.txt", "A.TXT"].into_iter(), "src").is_err(), cfg!(windows));
     assert_eq!(check_guest_name(".GIT", true).is_err(), cfg!(windows));
-    let mut fifo = tar::Builder::new(Vec::new());
-    let mut header = tar::Header::new_gnu();
-    header.set_entry_type(tar::EntryType::Fifo);
-    header.set_size(0);
-    header.set_path("./fifo").unwrap();
-    header.set_cksum();
-    fifo.append(&header, std::io::empty()).unwrap();
-    assert!(check_archive(&fifo.into_inner().unwrap()).is_err());
+    let fifo = archive_entry(tar::EntryType::Fifo, b"./fifo", b"");
+    assert!(check_archive(&fifo).unwrap_err().message.contains("unsupported stub entry: fifo"));
 }
 
 #[cfg(windows)]

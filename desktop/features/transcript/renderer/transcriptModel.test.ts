@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import type {Transcript, TranscriptActivityPreview, TranscriptDelta} from '../../../app/shared/api';
-import {activityHistory, activityPageStart, createTranscriptStore, isLatestNotice, jamNoticeLabel, latestToolIndex, sameTranscript, type TranscriptStore} from './transcriptModel';
+import type {ActivityPreview, MessageDelta} from '../../../app/shared/api';
+import type {Transcript} from '../shared/api';
+import {createTranscriptStore, sameTranscript, type TranscriptStore} from './transcriptModel';
+import {activityHistory, activityPageStart, latestToolIndex} from '../shared/api';
 
-function call(id: string, preview: TranscriptActivityPreview, status: 'pending' | 'running' | 'done'): Transcript['messages'][number] {
+function call(id: string, preview: ActivityPreview, status: 'pending' | 'running' | 'done'): Transcript['messages'][number] {
   return {id, role: 'tool', text: '', activity: {kind: 'tool', label: id, status, durationMs: null, preview}};
 }
 
 test('transcript refresh preserves input, output, path and start changes on an existing call', () => {
   const command = {kind: 'command', input: 'printf first', output: 'first\n'} as const;
-  const snapshot = (preview: TranscriptActivityPreview): Transcript => ({
+  const snapshot = (preview: ActivityPreview): Transcript => ({
     messages: [call('command', preview, 'running')], status: '', working: true, decisions: [],
   });
   const previous = snapshot(command);
@@ -103,18 +105,6 @@ test('the newest tool wins even when pending, and queued input does not close it
   assert.deepEqual(activityHistory(messages, 0, -1), {end: 2, label: '2 tool calls'});
 });
 
-test('Jam notices fold like IRC and summarize their pings', () => {
-  const pings = 'Jam board pings:\n- #main p1 @a mentioned you: One\n- #main p2/r3 @b replied: Two';
-  const messages = [{id: 'ping', role: 'jam', text: pings}];
-  assert.equal(isLatestNotice(messages, 0), true);
-  messages.push({id: 'reply', role: 'assistant', text: 'On it'});
-  assert.equal(isLatestNotice(messages, 0), false);
-  assert.equal(jamNoticeLabel(pings), 'Jam board · 2 pings');
-  assert.equal(jamNoticeLabel('Jam board pings:\n- #main p1 @a mentioned you: One'), 'Jam board · 1 ping');
-  assert.equal(jamNoticeLabel('Jam incident run#4: chat worker exited'), 'Jam incident');
-  assert.equal(jamNoticeLabel('Node review finished'), 'Jam notice');
-});
-
 function transcript(text: string): Transcript {
   return {messages: [{id: 'reply', role: 'assistant', text}], status: '', working: false, decisions: []};
 }
@@ -136,18 +126,18 @@ function transcripts(now?: () => number) {
   return {store, reads, shown, pendingFrames, flushFrame};
 }
 
-function append(stream: string, from: number, text: string, id = 'reply', role: TranscriptDelta['role'] = 'assistant'): TranscriptDelta {
+function append(stream: string, from: number, text: string, id = 'reply', role: MessageDelta['role'] = 'assistant'): MessageDelta {
   return {session: 'a', stream, from, to: from + 1, id, role, text};
 }
 
-function push(store: TranscriptStore, ...deltas: TranscriptDelta[]) {
+function push(store: TranscriptStore, ...deltas: MessageDelta[]) {
   store.invalidate({resync: false, changed: [...new Set(deltas.map(delta => delta.session))], removed: [], deltas});
 }
 
 test('output speed measures live text between deliveries, not history, prompt time or other sessions', async () => {
   let time = 0;
   const {store, reads} = transcripts(() => time);
-  store.select('a', 0, false);
+  store.select('a');
   reads[0].resolve({...transcript('history'.repeat(500)), working: true, stream: 'one'});
   await Promise.resolve();
   time = 8000;
@@ -169,14 +159,14 @@ test('output speed measures live text between deliveries, not history, prompt ti
   time += 1000;
   push(store, append('one', 6, 'abcd'));
   assert.equal(store.getOutputRate(), 1);
-  store.select('b', 0, false);
+  store.select('b');
   assert.equal(store.getOutputRate(), undefined);
 });
 
 test('reasoning counts as output, but gap recovery and a new turn start with no rate', async () => {
   let time = 0;
   const {store, reads} = transcripts(() => time);
-  store.select('a', 0, false);
+  store.select('a');
   reads[0].resolve({...transcript(''), working: true, activeTurn: '1', stream: 'one'});
   await Promise.resolve();
   push(store, append('one', 0, 'plan', 'thought', 'reasoning'));
@@ -194,7 +184,7 @@ test('reasoning counts as output, but gap recovery and a new turn start with no 
 test('an invalidation during a transcript read requests the latest transcript without reading unrelated sessions', async t => {
   t.mock.timers.enable({apis: ['setTimeout']});
   const {store, reads, shown} = transcripts();
-  store.select('a', 0, false);
+  store.select('a');
   reads[0].resolve(transcript('first'));
   await Promise.resolve();
   store.invalidate({resync: false, changed: ['b'], removed: []});
@@ -216,9 +206,9 @@ test('an invalidation during a transcript read requests the latest transcript wi
 
 test('a late read from the first A selection cannot overwrite the result of an A → B → A switch', async () => {
   const {store, reads, shown} = transcripts();
-  store.select('a', 0, false);
-  store.select('b', 0, false);
-  store.select('a', 0, false);
+  store.select('a');
+  store.select('b');
+  store.select('a');
   assert.deepEqual(reads.map(({id}) => id), ['a', 'b', 'a']);
   reads[2].resolve(transcript('new A'));
   await Promise.resolve();
@@ -232,13 +222,13 @@ test('a late read from the first A selection cannot overwrite the result of an A
 test('switching back can reuse a recent transcript, but not after that session changes or the cache ages', async () => {
   let now = 0;
   const {store, reads, shown} = transcripts(() => now);
-  store.select('a', 0, false);
+  store.select('a');
   reads[0].resolve(transcript('saved A'));
   await Promise.resolve();
-  store.select('b', 0, false);
+  store.select('b');
   reads[1].resolve(transcript('saved B'));
   await Promise.resolve();
-  store.select('a', 0, false);
+  store.select('a');
   assert.equal(shown(), 'saved A');
   assert.equal(reads[2].id, 'a');
   assert.equal(store.getSnapshot().revalidating, true);
@@ -247,31 +237,65 @@ test('switching back can reuse a recent transcript, but not after that session c
   assert.equal(store.getSnapshot().revalidating, undefined);
 
   store.invalidate({resync: false, changed: ['b'], removed: []});
-  store.select('b', 0, false);
+  store.select('b');
   assert.equal(shown(), undefined);
   assert.equal(reads[3].id, 'b');
   reads[3].resolve(transcript('fresh B'));
   await Promise.resolve();
   now += 5 * 60_000;
-  store.select('a', 0, false);
+  store.select('a');
   assert.equal(shown(), undefined);
   assert.equal(reads[4].id, 'a');
 });
 
-test('old operation responses cannot acknowledge a send revision or repopulate a removed transcript', async () => {
+test('late text in a completed turn refreshes the layout used by chat galleries', async () => {
+  const {store, reads, flushFrame} = transcripts();
+  store.select('a');
+  const data = transcript('earlier');
+  data.messages.push({id: 'prompt', role: 'user', text: 'Next turn'});
+  reads[0].resolve({...data, working: true, stream: 'live'});
+  await Promise.resolve();
+  push(store, append('live', 0, ' link'));
+  flushFrame();
+  assert.equal(store.getLayoutSnapshot().data!.messages[0].text, 'earlier link');
+});
+
+test('a queued delivery invalidates its session without replacing the active stream', async () => {
+  const {store, reads, flushFrame} = transcripts();
+  store.select('b');
+  reads[0].resolve(transcript('before delivery'));
+  await Promise.resolve();
+  store.select('a');
+  const active = transcript('first');
+  const queued = {id: 'pending', role: 'queued', text: 'follow up'};
+  reads[1].resolve({...active, messages: [...active.messages, queued], stream: 'live', working: true});
+  await Promise.resolve();
+  const controls = store.getLayoutSnapshot();
+  store.refetch('b');
+  push(store, append('live', 0, ' second'));
+  flushFrame();
+  assert.equal(store.getLayoutSnapshot(), controls);
+  assert.deepEqual(store.getSnapshot().data!.messages.map(row => row.text), ['first second', 'follow up']);
+  store.select('b');
+  assert.equal(store.getSnapshot().data, undefined);
+  reads[2].resolve(transcript('after delivery'));
+  await Promise.resolve();
+  assert.equal(store.getSnapshot().data!.messages[0].text, 'after delivery');
+});
+
+test('old operation responses cannot acknowledge a send or repopulate a removed transcript', async () => {
   const {store, reads, shown} = transcripts();
-  store.select('a', 0, false);
-  store.select('a', 0, true);
-  store.select('a', 1, false);
+  store.select('a');
+  store.refetch('a', false);
+  store.refetch('a');
   reads[0].resolve(transcript('before send'));
   await Promise.resolve();
   assert.equal(shown(), undefined);
-  assert.equal(store.getSnapshot().revision, undefined);
 
   reads[1].resolve(transcript('sent'));
   await Promise.resolve();
   assert.equal(shown(), 'sent');
-  assert.equal(store.getSnapshot().revision, 1);
+  assert.equal(store.getSnapshot().revalidating, undefined);
   store.refresh();
   store.invalidate({resync: false, changed: [], removed: ['a']});
   reads[2].resolve(transcript('before removal'));
@@ -286,7 +310,7 @@ test('a turn-only update is published so steering uses the current turn ID', asy
   t.mock.timers.enable({apis: ['setTimeout']});
   const {store, reads} = transcripts();
   const working = {...transcript('answer'), working: true, activeTurn: 'first'};
-  store.select('a', 0, false);
+  store.select('a');
   reads[0].resolve(working);
   await Promise.resolve();
   store.invalidate({resync: false, changed: ['a'], removed: []});
@@ -298,11 +322,11 @@ test('a turn-only update is published so steering uses the current turn ID', asy
 
 test('a transcript that would overwhelm the cache is reloaded on return', async () => {
   const {store, reads, shown} = transcripts();
-  store.select('large', 0, false);
+  store.select('large');
   reads[0].resolve(transcript('x'.repeat(4_000_000)));
   await Promise.resolve();
-  store.select('other', 0, false);
-  store.select('large', 0, false);
+  store.select('other');
+  store.select('large');
   assert.equal(shown(), undefined);
   assert.equal(reads[2].id, 'large');
 });
@@ -311,7 +335,7 @@ test('the first text in each streamed row is immediate; later fragments batch wi
   const {store, reads, flushFrame} = transcripts();
   const user = {id: 'user', role: 'user', text: 'prompt'};
   const queued = {id: 'queued', role: 'queued', text: 'next prompt'};
-  store.select('a', 0, false);
+  store.select('a');
   reads[0].resolve({...transcript(''), stream: 'live', messages: [user, queued], working: true});
   await Promise.resolve();
 
@@ -337,7 +361,7 @@ test('the first text in each streamed row is immediate; later fragments batch wi
 
 test('the chat receives appends without invalidating controls until layout or activity changes', async () => {
   const {store, reads, flushFrame} = transcripts();
-  store.select('a', 0, false);
+  store.select('a');
   reads[0].resolve({...transcript('first'), stream: 'live', working: true});
   await Promise.resolve();
   const initial = store.getLayoutSnapshot();
@@ -356,9 +380,31 @@ test('the chat receives appends without invalidating controls until layout or ac
   assert.equal(store.getSnapshot().data!.messages[0].text, 'final');
 });
 
+test('early replay and the next frame keep same-ID roles separate ahead of queued input', async () => {
+  const {store, reads, flushFrame, pendingFrames} = transcripts();
+  const queued = {role: 'queued', id: 'later', text: 'next'};
+  const initial = transcript('A');
+  initial.messages.push(queued);
+  store.select('a');
+  push(store, append('live', 0, 'B'), append('live', 1, 'X', 'reply', 'reasoning'), append('live', 2, 'Y', 'reply', 'reasoning'));
+  reads[0].resolve({...initial, stream: 'live'});
+  await Promise.resolve();
+  const replay = store.getSnapshot().data!;
+  assert.deepEqual(replay.messages.map(row => row.text), ['AB', 'XY', 'next']);
+  assert.equal(pendingFrames.size, 0);
+  push(store, append('live', 3, 'Z', 'reply', 'reasoning'), append('live', 4, 'C'));
+  flushFrame();
+  const {messages, composerActivity} = store.getSnapshot().data!;
+  assert.deepEqual(messages.map(row => row.text), ['ABC', 'XYZ', 'next']);
+  assert.equal(messages[2], queued);
+  assert.equal(composerActivity, replay.composerActivity);
+  assert.equal(replay.messages[1].text, 'XY');
+  assert.equal(initial.messages[0].text, 'A');
+});
+
 test('snapshot reconciliation uses only its own early deltas and accepts a new cursor even when the projection is unchanged', async () => {
   const {store, reads, shown, flushFrame} = transcripts();
-  store.select('a', 0, false);
+  store.select('a');
   push(store, append('live-1', 0, ' world'));
   const base = {...transcript('Hello'), stream: 'live-1', working: true};
   reads[0].resolve(base);
@@ -381,7 +427,7 @@ test('snapshot reconciliation uses only its own early deltas and accepts a new c
 
 test('a delta gap triggers a snapshot immediately without rendering part of the broken batch or the pending frame', async () => {
   const {store, reads, shown, pendingFrames, flushFrame} = transcripts();
-  store.select('a', 0, false);
+  store.select('a');
   reads[0].resolve({...transcript('A'), stream: 'live-1'});
   await Promise.resolve();
   push(store, append('live-1', 0, 'B'));
@@ -399,7 +445,7 @@ test('a delta gap triggers a snapshot immediately without rendering part of the 
 
 test('a gap in an early batch also recovers, without publishing the incomplete append', async () => {
   const {store, reads, shown} = transcripts();
-  store.select('a', 0, false);
+  store.select('a');
   push(store, append('live-1', 1, 'missing the first fragment'));
   reads[0].resolve({...transcript('before gap'), stream: 'live-1'});
   await Promise.resolve();
@@ -412,7 +458,7 @@ test('a gap in an early batch also recovers, without publishing the incomplete a
 
 test('live structural updates start immediately from idle and supersede early deltas while coalescing pending reads', async () => {
   const {store, reads} = transcripts();
-  store.select('a', 0, false);
+  store.select('a');
   const idle = {...transcript('history'), stream: 'idle'};
   reads[0].resolve(idle);
   await Promise.resolve();
@@ -440,38 +486,38 @@ test('live structural updates start immediately from idle and supersede early de
 
 test('switching retains already delivered text in cache, cancels the frame, and invalidates that cache on new pushes', async () => {
   const {store, reads, shown, pendingFrames, flushFrame} = transcripts();
-  store.select('a', 0, false);
+  store.select('a');
   reads[0].resolve({...transcript('part'), stream: 'live'});
   await Promise.resolve();
   push(store, append('live', 0, 'ial'));
-  store.select('b', 0, false);
+  store.select('b');
   reads[1].resolve(transcript('other'));
   await Promise.resolve();
   assert.equal(pendingFrames.size, 0);
   flushFrame();
   assert.equal(shown(), 'other');
-  assert.equal(store.getCached('a', 0)?.data?.messages[0].text, 'partial');
+  assert.equal(store.getCached('a')?.data?.messages[0].text, 'partial');
 
   push(store, append('live', 1, ' update'));
   assert.equal(reads.length, 2);
-  assert.equal(store.getCached('a', 0), undefined);
-  store.select('a', 0, false);
+  assert.equal(store.getCached('a'), undefined);
+  store.select('a');
   assert.equal(shown(), undefined);
   reads[2].resolve({...transcript('partial update'), stream: 'next'});
   await Promise.resolve();
   assert.equal(shown(), 'partial update');
 
-  store.select('b', 0, false);
-  store.select('a', 0, false);
+  store.select('b');
+  store.select('a');
   assert.equal(shown(), 'partial update');
   push(store, append('pending snapshot', 0, ' more'));
-  store.select('b', 0, false);
-  assert.equal(store.getCached('a', 0), undefined);
+  store.select('b');
+  assert.equal(store.getCached('a'), undefined);
 });
 
 test('a newer token observed during a read triggers recovery instead of replaying an older snapshot stream', async () => {
   const {store, reads, shown} = transcripts();
-  store.select('a', 0, false);
+  store.select('a');
   push(store, append('older', 0, ' old'), append('newer', 0, ' new'));
   reads[0].resolve({...transcript('base'), stream: 'older'});
   await Promise.resolve();
@@ -480,4 +526,194 @@ test('a newer token observed during a read triggers recovery instead of replayin
   reads[1].resolve({...transcript('base old new'), stream: 'fresh'});
   await Promise.resolve();
   assert.equal(shown(), 'base old new');
+});
+
+test('selected and delegated views share one stream until the last view leaves', async () => {
+  const {store, reads, pendingFrames, flushFrame} = transcripts();
+  const first = store.delegated('a');
+  const second = store.delegated('a');
+  let changes = 0;
+  const changed = () => { changes++; };
+  const leave = first.subscribe(changed);
+  store.select('a');
+  const close = second.subscribe(changed);
+  assert.deepEqual(reads.map(read => read.id), ['a']);
+  reads[0].resolve({...transcript('A'), stream: 'one'});
+  await Promise.resolve();
+  assert.equal(changes, 2);
+  assert.equal(first.getSnapshot(), store.getSnapshot());
+  leave();
+  leave();
+  push(store, append('one', 0, '1'));
+  store.select('b');
+  const selected = store.getSnapshot();
+  flushFrame();
+  assert.equal(changes, 3);
+  assert.equal(second.getSnapshot().data?.messages[0].text, 'A1');
+  assert.equal(store.getSnapshot(), selected);
+  assert.equal(store.getCached('a'), undefined);
+
+  store.select('a');
+  assert.equal(store.getLayoutSnapshot(), second.getSnapshot());
+  assert.equal(reads.length, 2);
+  close();
+  push(store, append('one', 1, '2'));
+  assert.equal(pendingFrames.size, 1);
+  store.select(null);
+  assert.equal(pendingFrames.size, 0);
+  assert.equal(store.getCached('a')?.data?.messages[0].text, 'A12');
+  assert.equal(changes, 3);
+});
+
+test('interleaved delegated and selected deltas have independent ordering and recovery', async () => {
+  const {store, reads, shown, flushFrame} = transcripts();
+  store.select('a');
+  const child = store.delegated('b');
+  const close = child.subscribe(() => {});
+  const childDelta = (from: number, text: string) => ({...append('cursor', from, text), session: 'b'});
+  push(store, childDelta(0, '1'), append('cursor', 0, '1'));
+  reads[1].resolve({...transcript('B'), stream: 'cursor'});
+  reads[0].resolve({...transcript('A'), stream: 'cursor'});
+  await Promise.resolve();
+  assert.equal(shown(), 'A1');
+  assert.equal(child.getSnapshot().data?.messages[0].text, 'B1');
+  push(store, childDelta(1, '2'), append('cursor', 1, '2'));
+  push(store, childDelta(3, 'gap'), append('cursor', 2, '3'));
+  flushFrame();
+  assert.equal(shown(), 'A123');
+  assert.equal(child.getSnapshot().data?.messages[0].text, 'B1');
+  assert.deepEqual(reads.map(read => read.id), ['a', 'b', 'b']);
+  reads[2].resolve({...transcript('B1234'), stream: 'fresh'});
+  await Promise.resolve();
+  push(store, {...append('fresh', 0, '5'), session: 'b'}, childDelta(4, 'late'));
+  flushFrame();
+  assert.equal(child.getSnapshot().data?.messages[0].text, 'B12345');
+  assert.equal(reads.length, 3);
+  close();
+});
+
+test('resync supersedes in-flight snapshots and removal discards delegated data and queued frames', async () => {
+  const {store, reads, shown, pendingFrames} = transcripts();
+  store.select('a');
+  const child = store.delegated('b');
+  const close = child.subscribe(() => {});
+  store.invalidate({resync: true, changed: [], removed: []});
+  reads[0].resolve(transcript('obsolete'));
+  reads[1].reject(new Error('late error'));
+  await Promise.resolve();
+  assert.equal(shown(), undefined);
+  assert.deepEqual(child.getSnapshot(), {id: 'b'});
+  assert.deepEqual(reads.map(read => read.id), ['a', 'b', 'a', 'b']);
+  reads[2].resolve(transcript('current'));
+  reads[3].resolve({...transcript('child'), stream: 'live'});
+  await Promise.resolve();
+  push(store, {...append('live', 0, ' buffered'), session: 'b'});
+  assert.equal(pendingFrames.size, 1);
+  store.invalidate({resync: false, changed: [], removed: ['b']});
+  assert.equal(pendingFrames.size, 0);
+  assert.deepEqual(child.getSnapshot(), {id: 'b'});
+  close();
+  assert.equal(store.getCached('b'), undefined);
+  const reopen = child.subscribe(() => {});
+  reads[5].resolve(transcript('reopened'));
+  reads[4].resolve(transcript('obsolete'));
+  await Promise.resolve();
+  assert.equal(child.getSnapshot().data?.messages[0].text, 'reopened');
+  assert.equal(shown(), 'current');
+  reopen();
+});
+
+test('idle cache pressure leaves observed sessions and the returning selection intact', async () => {
+  const {store, reads, shown} = transcripts();
+  const child = store.delegated('child');
+  const close = child.subscribe(() => {});
+  reads[0].resolve(transcript('child'));
+  for (let index = 0; index <= 6; index++) {
+    store.select(String(index));
+    reads.at(-1)!.resolve(transcript(String(index)));
+    await Promise.resolve();
+  }
+  store.select('0');
+  assert.equal(shown(), '0');
+  assert.equal(store.getSnapshot().revalidating, true);
+  close();
+  assert.equal(store.getCached('child')?.data?.messages[0].text, 'child');
+  assert.equal(store.getCached('1'), undefined);
+  assert.equal(store.getCached('2')?.data?.messages[0].text, '2');
+});
+
+test('delegated retries target only their session and the last unsubscribe cancels deferred reads', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const {store, reads} = transcripts();
+  store.select('a');
+  const child = store.delegated('b');
+  const close = child.subscribe(() => {});
+  reads[0].resolve(transcript('selected'));
+  reads[1].reject(new Error('disconnected'));
+  await Promise.resolve();
+  assert.equal(child.getSnapshot().error, 'disconnected');
+  const selected = store.getSnapshot();
+  child.refresh();
+  reads[2].resolve(transcript('recovered'));
+  await Promise.resolve();
+  assert.equal(child.getSnapshot().error, undefined);
+  store.refetch('b');
+  assert.equal(child.getSnapshot().revalidating, true);
+  reads[3].resolve(transcript('updated'));
+  await Promise.resolve();
+  assert.equal(child.getSnapshot().data?.messages[0].text, 'updated');
+  store.invalidate({resync: false, changed: ['b'], removed: []});
+  close();
+  t.mock.timers.tick(100);
+  assert.deepEqual(reads.map(read => read.id), ['a', 'b', 'b', 'b']);
+  assert.equal(store.getSnapshot(), selected);
+  assert.equal(store.getCached('b'), undefined);
+});
+
+test('slow reads survive polling and a reconnect can overtake an unresponsive read', async () => {
+  const {store, reads, shown} = transcripts();
+  const resync = {resync: true, changed: [], removed: []};
+  store.select('a');
+  for (const index of [0, 1]) {
+    store.invalidate(resync, true);
+    store.invalidate(resync, true);
+    reads[index].resolve(transcript(String(index)));
+    await Promise.resolve();
+    assert.equal(shown(), String(index));
+    assert.equal(reads.length, index + 2);
+  }
+  store.invalidate(resync);
+  reads[3].resolve(transcript('recovered'));
+  await Promise.resolve();
+  reads[2].resolve(transcript('obsolete'));
+  await Promise.resolve();
+  assert.equal(shown(), 'recovered');
+});
+
+test('promoting a failed delegated transcript retries it once', async () => {
+  const {store, reads, shown} = transcripts();
+  const close = store.delegated('child').subscribe(() => {});
+  reads[0].reject(new Error('offline'));
+  await Promise.resolve();
+  store.select('child');
+  close();
+  reads[1].resolve(transcript('recovered'));
+  await Promise.resolve();
+  assert.equal(shown(), 'recovered');
+  assert.equal(reads.length, 2);
+});
+
+test('a removal during recovery bypasses a hung delegated read', async () => {
+  const {store, reads} = transcripts();
+  const child = store.delegated('child');
+  const close = child.subscribe(() => {});
+  store.invalidate({resync: true, changed: [], removed: ['child']});
+  assert.equal(reads.length, 2);
+  reads[1].reject(new Error('No longer available'));
+  await Promise.resolve();
+  reads[0].resolve(transcript('stale'));
+  await Promise.resolve();
+  assert.equal(child.getSnapshot().error, 'No longer available');
+  assert.equal(child.getSnapshot().data, undefined);
+  close();
 });

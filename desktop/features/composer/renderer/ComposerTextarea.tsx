@@ -1,8 +1,6 @@
 import {useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties, type ReactNode, type RefObject} from 'react';
-import {VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {Text, VStack} from '@astryxdesign/core';
 import {imageColor, imageNumber, imageTokenSource} from './promptDraft';
-import './composerKeywords.css';
 
 const keywordColors = {
   ultrathink: [0, 330],
@@ -20,47 +18,37 @@ const highlightPattern = new RegExp(
 const commandPattern = /^\/[\p{Alphabetic}\p{Number}_.:-]+/u;
 
 function highlight(text: string) {
-  const candidates = text.matchAll(highlightPattern);
-  let candidate = candidates.next();
-  if (candidate.done) return null;
-
-  const commandEnd = commandPattern.exec(text)?.[0].length ?? 0;
+  let commandEnd: number | undefined;
   let parts: ReactNode[] | undefined;
   let plainStart = 0;
-  for (; !candidate.done; candidate = candidates.next()) {
-    const start = candidate.value.index!;
-    if (candidate.value[1] !== undefined) {
-      const number = imageNumber(candidate.value[1]);
+  for (const match of text.matchAll(highlightPattern)) {
+    const start = match.index!;
+    const [token, digits, mention] = match;
+    let mark: ReactNode;
+    if (digits !== undefined) {
+      const number = imageNumber(digits);
       if (number === undefined) continue;
-      const token = candidate.value[0];
-      (parts ??= []).push(text.slice(plainStart, start),
-        <mark key={start} className="composer-image-token" data-image-color={imageColor(number)} data-image-number={number}>
-          {token}
-        </mark>);
-      plainStart = start + token.length;
-      continue;
+      mark = <mark key={start} className="composer-image-token" data-image-color={imageColor(number)} data-image-number={number}>
+        {token}
+      </mark>;
+    } else if (mention !== undefined) {
+      mark = <mark key={start} className="composer-mention">{mention}</mark>;
+    } else {
+      commandEnd ??= commandPattern.exec(text)?.[0].length ?? 0;
+      if (start < commandEnd) continue;
+      const [hue, hueEnd, light = 62, lightEnd = 62] = keywordColors[token as keyof typeof keywordColors];
+      const palette = {
+        '--composer-ink-hue': hue,
+        '--composer-ink-hue-range': hueEnd - hue,
+        '--composer-ink-light': light,
+        '--composer-ink-light-range': lightEnd - light,
+      } as CSSProperties;
+      mark = <mark key={start} className="composer-keyword" data-keyword={token} style={palette}>
+        {Array.from(token, (letter, i) => <b key={i} style={{'--composer-ink-offset': i / token.length} as CSSProperties}>{letter}</b>)}
+      </mark>;
     }
-    if (candidate.value[2] !== undefined) {
-      const mention = candidate.value[2];
-      (parts ??= []).push(text.slice(plainStart, start), <mark key={start} className="composer-mention">{mention}</mark>);
-      plainStart = start + mention.length;
-      continue;
-    }
-    if (start < commandEnd) continue;
-
-    const word = candidate.value[0] as keyof typeof keywordColors;
-    const [hue, hueEnd, light = 62, lightEnd = 62] = keywordColors[word];
-    const palette = {
-      '--composer-ink-hue': hue,
-      '--composer-ink-hue-range': hueEnd - hue,
-      '--composer-ink-light': light,
-      '--composer-ink-light-range': lightEnd - light,
-    } as CSSProperties;
-    (parts ??= []).push(text.slice(plainStart, start),
-      <mark key={start} className="composer-keyword" data-keyword={word} style={palette}>
-        {Array.from(word, (letter, i) => <b key={i} style={{'--composer-ink-offset': i / word.length} as CSSProperties}>{letter}</b>)}
-      </mark>);
-    plainStart = start + word.length;
+    (parts ??= []).push(text.slice(plainStart, start), mark);
+    plainStart = start + token.length;
   }
   if (!parts) return null;
   parts.push(text.slice(plainStart));
@@ -74,16 +62,22 @@ function syncScroll(input: HTMLTextAreaElement, mirror: HTMLParagraphElement | n
   mirror.scrollLeft = input.scrollLeft;
 }
 
-type ComposerTextareaProps = Omit<ComponentProps<'textarea'>, 'ref' | 'value'> & {
+type ComposerTextareaProps = Omit<ComponentProps<'textarea'>, 'ref' | 'value' | 'onCompositionStart' | 'onCompositionEnd' | 'onBlur' | 'onScroll'> & {
   ref: RefObject<HTMLTextAreaElement | null>;
   value: string;
+  onCompositionChange: (composing: boolean, completed?: HTMLTextAreaElement) => void;
 };
 
-export function ComposerTextarea({ref, value, onScroll, onCompositionStart, onCompositionEnd, onBlur, ...props}: ComposerTextareaProps) {
+export function ComposerTextarea({ref, value, onCompositionChange, ...props}: ComposerTextareaProps) {
   const mirrorRef = useRef<HTMLParagraphElement>(null);
   const [composing, setComposing] = useState(false);
   const parts = useMemo(() => composing ? null : highlight(value.replace(/\r\n?/g, '\n')), [composing, value]);
   const hasHighlights = parts !== null;
+
+  function changeComposition(active: boolean, completed?: HTMLTextAreaElement) {
+    setComposing(active);
+    onCompositionChange(active, completed);
+  }
 
   useLayoutEffect(() => {
     const input = ref.current;
@@ -108,21 +102,9 @@ export function ComposerTextarea({ref, value, onScroll, onCompositionStart, onCo
     {parts && <Text as="p" type="inherit" display="block" ref={mirrorRef}
       className="composer-keyword-mirror" aria-hidden="true" inert>{parts}</Text>}
     <textarea {...props} ref={ref} value={value}
-      onScroll={event => {
-        syncScroll(event.currentTarget, mirrorRef.current);
-        onScroll?.(event);
-      }}
-      onCompositionStart={event => {
-        setComposing(true);
-        onCompositionStart?.(event);
-      }}
-      onCompositionEnd={event => {
-        setComposing(false);
-        onCompositionEnd?.(event);
-      }}
-      onBlur={event => {
-        setComposing(false);
-        onBlur?.(event);
-      }} />
+      onScroll={event => syncScroll(event.currentTarget, mirrorRef.current)}
+      onCompositionStart={() => changeComposition(true)}
+      onCompositionEnd={event => changeComposition(false, event.currentTarget)}
+      onBlur={() => changeComposition(false)} />
   </VStack>;
 }

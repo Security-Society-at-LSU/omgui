@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {CHAT_TEXT_SIZE_DEFAULT, CHAT_TEXT_SIZE_MAX, CHAT_TEXT_SIZE_MIN, MAX_RULE_BYTES, preferencesRequests as requests} from './preferences';
+import {CHAT_TEXT_SIZE_DEFAULT, CHAT_TEXT_SIZE_MAX, CHAT_TEXT_SIZE_MIN, MAX_RULE_BYTES} from './preferences';
+import {preferencesRequests as requests} from './wiring';
 
 const project = '4af7b6ba-ae04-42a9-8a0d-066a3d190e93';
 const rule = {kind: 'rules', scope: 'project', name: 'review.md'};
 
 test('configuration IPC uses a host-issued project grant and scoped file IDs, not filesystem paths', () => {
   assert.throws(() => requests.preferencesDocuments.parse(['/home/user/project', 'rules']), /project selection/);
+  assert.deepEqual(requests.preferencesDocuments.parse([project, 'projectInstructions']), [project, 'projectInstructions']);
+  assert.throws(() => requests.preferencesReadDocument.parse([project, {...rule, kind: 'projectInstructions'}]));
+  assert.throws(() => requests.preferencesEditRule.parse([project,
+    {key: {...rule, kind: 'projectInstructions'}, revision: null, text: 'Draft'}]));
   for (const name of ['../private.md', '/private.md', '..\\private.md', 'C:private.md', 'NUL.md', 'x.md\0']) {
     assert.throws(() => requests.preferencesReadDocument.parse([project, {...rule, name}]), /document name/);
   }
@@ -120,4 +125,16 @@ test('delegation limits use exact TOML integers and reject malformed edits', () 
   assert.throws(() => requests.preferencesEditSetting.parse([
     {kind: 'interopHarness', harness: 'omp', value: false, injection: 'false'},
   ]), /preference change/);
+});
+
+
+test('unverified opt-in edits are discrete harness booleans and only enable via host', () => {
+  const parse = requests.preferencesEditSetting.parse;
+  for (const value of [false, true]) {
+    const edit = {kind: 'interopUnverified', harness: 'codex', value};
+    assert.deepEqual(parse([edit]), [edit]);
+  }
+  for (const invalid of [{harness: 'bad/name'}, {value: 'yes'}, {injection: true}]) {
+    assert.throws(() => parse([{kind: 'interopUnverified', harness: 'codex', value: true, ...invalid}]), /preference change|harness identifier/);
+  }
 });

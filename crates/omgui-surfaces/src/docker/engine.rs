@@ -4,7 +4,7 @@ use hyper::body::Incoming;
 use hyper::header::{CONNECTION, CONTENT_TYPE, HOST, UPGRADE};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use omgui_util::error::{Errc, Error, Result, fail};
+use omgui_util_api::error::{Errc, Error, Result, err, fail};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
@@ -18,6 +18,11 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
+
+#[path = "../platform/docker.rs"]
+mod platform;
+
+use platform::{DEFAULT_HOST, Endpoint};
 
 const MIN_API_MINOR: u16 = 42;
 const MAX_API_MINOR: u16 = 52;
@@ -58,57 +63,6 @@ struct Version {
     os: DaemonOs,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Endpoint {
-    #[cfg(unix)]
-    Unix(PathBuf),
-    #[cfg(windows)]
-    Pipe(PathBuf),
-}
-
-impl Endpoint {
-    fn parse(host: &str) -> Result<Self> {
-        if !host.contains(['?', '#', '%', '\\']) && !host.chars().any(char::is_control) {
-            #[cfg(unix)]
-            if let Some(path) = host.strip_prefix("unix://")
-                && path.starts_with('/') && !path.starts_with("//") && path.len() > 1
-            {
-                return Ok(Self::Unix(path.into()));
-            }
-            #[cfg(windows)]
-            if let Some(name) = host.strip_prefix("npipe:////./pipe/")
-                && !name.is_empty() && !name.contains(['/', '*', ':', '"', '<', '>', '|'])
-                && name.trim() == name && !name.ends_with('.')
-            {
-                return Ok(Self::Pipe(format!(r"\\.\pipe\{name}").into()));
-            }
-        }
-        fail(Errc::Unsupported, "Docker requires a local Unix socket or Windows named pipe; remote endpoints are not supported")
-    }
-
-    async fn connect(&self) -> Result<Connection> {
-        let io = match self {
-            #[cfg(unix)]
-            Self::Unix(path) => tokio::net::UnixStream::connect(path).await,
-            #[cfg(windows)]
-            Self::Pipe(path) => {
-                use tokio::net::windows::named_pipe::ClientOptions;
-                const ERROR_PIPE_BUSY: i32 = 231;
-                let options = ClientOptions::new();
-                loop {
-                    match options.open(path) {
-                        Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
-                            tokio::time::sleep(Duration::from_millis(25)).await;
-                        }
-                        result => break result,
-                    }
-                }
-            }
-        };
-        io.map_err(|e| io_error(e, "Could not connect to the selected local Docker Engine"))
-    }
-}
-
 fn io_error(error: io::Error, message: &'static str) -> Error {
     use io::ErrorKind as Kind;
     let code = match error.kind() {
@@ -119,18 +73,8 @@ fn io_error(error: io::Error, message: &'static str) -> Error {
         Kind::BrokenPipe | Kind::ConnectionReset | Kind::ConnectionAborted | Kind::NotConnected => Errc::Closed,
         _ => Errc::Io,
     };
-    Error::new(code, message)
+    err(code, message)
 }
-
-#[cfg(unix)]
-type Connection = tokio::net::UnixStream;
-#[cfg(windows)]
-type Connection = tokio::net::windows::named_pipe::NamedPipeClient;
-
-#[cfg(unix)]
-const DEFAULT_HOST: &str = "unix:///var/run/docker.sock";
-#[cfg(windows)]
-const DEFAULT_HOST: &str = "npipe:////./pipe/docker_engine";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -160,7 +104,7 @@ struct ContextDocker {
 
 fn env_text(value: Option<OsString>) -> Result<Option<String>> {
     value.filter(|text| !text.is_empty())
-        .map(|text| text.into_string().map_err(|_| Error::new(Errc::InvalidArgument, "Invalid Docker environment setting")))
+        .map(|text| text.into_string().map_err(|_| err(Errc::InvalidArgument, "Invalid Docker environment setting")))
         .transpose()
 }
 
@@ -176,7 +120,7 @@ async fn config_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     if bytes.len() > CONFIG_LIMIT {
         return fail(Errc::InvalidArgument, "Docker configuration is too large");
     }
-    serde_json::from_slice(&bytes).map(Some).map_err(|_| Error::new(Errc::Parse, "Invalid Docker configuration"))
+    serde_json::from_slice(&bytes).map(Some).map_err(|_| err(Errc::Parse, "Invalid Docker configuration"))
 }
 
 async fn select_endpoint(config_dir: Option<&Path>, host: Option<&str>, context: Option<&str>) -> Result<Endpoint> {
@@ -200,7 +144,7 @@ async fn select_endpoint(config_dir: Option<&Path>, host: Option<&str>, context:
             let digest = Sha256::digest(name.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             let path = config_dir.join("contexts").join("meta").join(digest).join("meta.json");
             let meta = config_json::<ContextMetadata>(&path).await?
-                .ok_or_else(|| Error::new(Errc::NotFound, "The selected Docker context was not found"))?;
+                .ok_or_else(|| err(Errc::NotFound, "The selected Docker context was not found"))?;
             if meta.name != name {
                 return fail(Errc::Parse, "Docker context metadata does not match the selected context");
             }
@@ -211,12 +155,12 @@ async fn select_endpoint(config_dir: Option<&Path>, host: Option<&str>, context:
 
 fn parse_version(version: &str) -> Result<u16> {
     version.strip_prefix("1.").and_then(|minor| minor.parse().ok())
-        .ok_or_else(|| Error::new(Errc::Protocol, "Invalid Docker Engine API version"))
+        .ok_or_else(|| err(Errc::Protocol, "Invalid Docker Engine API version"))
 }
 
 async fn deadline<T>(duration: Duration, request: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(duration, request).await
-        .map_err(|_| Error::new(Errc::Timeout, "The local Docker Engine operation timed out"))?
+        .map_err(|_| err(Errc::Timeout, "The local Docker Engine operation timed out"))?
 }
 
 async fn send(endpoint: &Endpoint, method: Method, path: &str, body: Option<Bytes>, upgrade: bool) -> Result<Response<Incoming>> {
@@ -229,7 +173,7 @@ async fn send(endpoint: &Endpoint, method: Method, path: &str, body: Option<Byte
         builder = builder.header(CONNECTION, "Upgrade").header(UPGRADE, "tcp");
     }
     let request = builder.body(Full::new(body.unwrap_or_default()))
-        .map_err(|_| Error::new(Errc::Internal, "Could not construct a Docker request"))?;
+        .map_err(|_| err(Errc::Internal, "Could not construct a Docker request"))?;
     let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
         .max_buf_size(64 * 1024).handshake(TokioIo::new(io)).await.map_err(http_error)?;
     tokio::spawn(async move { let _ = conn.with_upgrades().await; });
@@ -237,7 +181,7 @@ async fn send(endpoint: &Endpoint, method: Method, path: &str, body: Option<Byte
 }
 
 fn http_error(_: hyper::Error) -> Error {
-    Error::new(Errc::Protocol, "The local Docker Engine connection failed")
+    err(Errc::Protocol, "The local Docker Engine connection failed")
 }
 
 fn response_error(status: StatusCode) -> Error {
@@ -249,7 +193,7 @@ fn response_error(status: StatusCode) -> Error {
         StatusCode::SERVICE_UNAVAILABLE => Errc::Busy,
         _ => Errc::Protocol,
     };
-    Error::new(code, format!("Docker Engine rejected the request (HTTP {})", status.as_u16()))
+    err(code, format!("Docker Engine rejected the request (HTTP {})", status.as_u16()))
 }
 
 async fn response_json<T: DeserializeOwned>(response: Response<Incoming>, limit: usize) -> Result<T> {
@@ -262,9 +206,9 @@ async fn response_json<T: DeserializeOwned>(response: Response<Incoming>, limit:
         } else {
             "The local Docker Engine connection failed"
         };
-        Error::new(Errc::Protocol, message)
+        err(Errc::Protocol, message)
     })?.to_bytes();
-    serde_json::from_slice(&bytes).map_err(|_| Error::new(Errc::Protocol, "Invalid Docker Engine response"))
+    serde_json::from_slice(&bytes).map_err(|_| err(Errc::Protocol, "Invalid Docker Engine response"))
 }
 
 fn valid_id(id: &str) -> Result<()> {
@@ -557,7 +501,7 @@ impl InspectResponse {
             ports.entry(key).or_insert(None);
         }
         let mut exposed = Vec::new();
-        let invalid_port = || Error::new(Errc::Protocol, "Invalid Docker Engine port mapping");
+        let invalid_port = || err(Errc::Protocol, "Invalid Docker Engine port mapping");
         for (key, bindings) in ports {
             let (number, protocol) = key.split_once('/').ok_or_else(invalid_port)?;
             let private_port = number.parse().map_err(|_| invalid_port())?;
@@ -746,7 +690,7 @@ impl Engine {
                 state = self.json(&format!("/exec/{id}/json")).await?;
             }
             let exit_code = state.exit_code.filter(|_| !state.running)
-                .ok_or_else(|| Error::new(Errc::Protocol, "Docker did not report a command exit code"))?;
+                .ok_or_else(|| err(Errc::Protocol, "Docker did not report a command exit code"))?;
             Ok(CommandOutput { stdout: into_text(stdout), stderr: into_text(stderr), truncated, exit_code })
         }).await
     }

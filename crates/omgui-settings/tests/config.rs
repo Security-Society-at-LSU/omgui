@@ -1,11 +1,12 @@
-use omgui_contracts_account::McpTransport;
-use omgui_core::DecisionKind;
-use omgui_settings::app::{BusySendMode, CHAT_TEXT_SIZE_DEFAULT, Config, ConfigStore, Relay, TailscaleMode, TailscaleSettings, ThemeRef, UpdateChannel};
+use omgui_account_api::McpTransport;
+use omgui_core_api::DecisionKind;
+use omgui_settings::app::{BusySendMode, CHAT_TEXT_SIZE_DEFAULT, Config, ConfigStore, Relay, UpdateChannel};
+use omgui_settings_api::theme::ThemeRef;
+use omgui_settings_api::{TailscaleMode, TailscaleSettings};
 use omgui_settings::app::{ComposerGlowPalette, ComposerGlowSettings, ComposerGlowSource};
-use omgui_util::error::Errc;
+use omgui_util_api::error::Errc;
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
 
 const FULL: &str = include_str!("fixtures/full.toml");
 
@@ -24,13 +25,33 @@ fn raw(store: &ConfigStore) -> toml::Table {
     fs::read_to_string(store.path()).unwrap().parse().unwrap()
 }
 
+fn round_trip(text: &str) -> (Config, String) {
+    let (_dir, store) = store_with(text);
+    let config = store.load().unwrap();
+    store.save(&config).unwrap();
+    let mut expected = config.clone();
+    expected.legacy_theme = None;
+    assert_eq!(load_from_disk(&store), expected, "{text}");
+    (config, fs::read_to_string(store.path()).unwrap())
+}
+
+fn round_trip_table(text: &str) -> (Config, toml::Table) {
+    let (config, saved) = round_trip(text);
+    (config, saved.parse().unwrap())
+}
+
+fn assert_invalid(text: &str, key: &str) {
+    let err = store_with(text).1.load().unwrap_err();
+    assert_eq!(err.code, Errc::InvalidArgument, "{text}: {err:?}");
+    assert!(err.message.starts_with(&format!("`{key}` ")), "{text}: {err:?}");
+}
+
 #[test]
 fn full_config_loads_typed_and_round_trips() {
-    let (_dir, store) = store_with(FULL);
-    let c = store.load().unwrap();
+    let (c, saved) = round_trip_table(FULL);
     assert_eq!((c.legacy_theme.as_ref().unwrap().theme.as_str(), c.project_tabs, c.harness.executable("omp")), ("dark", true, Some(Path::new("/opt/omp/bin/omp"))));
     assert_eq!((c.network.port, &c.network.relay, c.network.discovery.mdns), (4242, &Relay::Url("https://relay.example.test".into()), false));
-    assert_eq!((c.updater.check_interval(), c.updater.channel), (Duration::from_secs(3600), UpdateChannel::Nightly));
+    assert_eq!((c.updater.check_interval_secs, c.updater.channel), (3600, UpdateChannel::Nightly));
     assert_eq!((c.unattended.for_kind(DecisionKind::Approval).unwrap().answer.as_str(), c.unattended.for_kind(DecisionKind::Question)), ("deny", None));
     assert!(matches!(&c.mcp_servers["files"].transport, McpTransport::Stdio { args, env, .. } if args.len() == 2 && env["LOG"] == "debug"));
     assert!(matches!(&c.mcp_servers["search"].transport, McpTransport::Http { url, .. } if url.ends_with("/sse")) && !c.mcp_servers["old"].enabled);
@@ -38,14 +59,10 @@ fn full_config_loads_typed_and_round_trips() {
     assert_eq!((host.port, host.read_only, host.commands), (Some(2222), false, true));
     let project = c.project_tools("omgui");
     assert!(!project.mcp_tool_enabled("files", "delete") && project.mcp_tool_enabled("files", "read"));
-    store.save(&c).unwrap();
-    let mut after_save = c.clone();
-    after_save.legacy_theme = None;
-    assert_eq!(load_from_disk(&store), after_save);
     let mut expected = FULL.parse::<toml::Table>().unwrap();
     expected.remove("theme");
     expected.insert("profile".to_owned(), toml::Value::String("default".to_owned()));
-    assert_eq!(raw(&store), expected, "every key survives a round trip unchanged except the legacy theme");
+    assert_eq!(saved, expected, "every key survives a round trip unchanged except the legacy theme");
 
     let (_dir, store) = store_with("version = 1\n[remote_hosts.box]\nhost = \"box\"\n");
     let c = store.load().unwrap();
@@ -81,13 +98,10 @@ fn session_hook_defaults_and_overrides_round_trip_independently() {
 #[test]
 fn legacy_access_moves_to_the_adapter_that_supported_the_value() {
     for (mode, owner) in [("acceptEdits", "claude-code"), ("write", "omp")] {
-        let (_dir, store) = store_with(&format!("version = 1\n[harness]\ndefault = \"omp\"\napproval_mode = \"{mode}\""));
-        let config = store.load().unwrap();
+        let (config, saved) = round_trip_table(&format!("version = 1\n[harness]\ndefault = \"omp\"\napproval_mode = \"{mode}\""));
         assert_eq!(config.harness.approval_modes.len(), 1);
         assert_eq!(config.harness.approval_modes[owner].mode, mode);
-        store.save(&config).unwrap();
-        assert!(raw(&store)["harness"].get("approval_mode").is_none());
-        assert_eq!(load_from_disk(&store), config);
+        assert!(saved["harness"].get("approval_mode").is_none());
     }
 }
 
@@ -103,6 +117,10 @@ fn unknown_keys_survive_load_edit_save() {
     assert!(edited.get("theme").is_none(), "the legacy theme never survives a save:\n{edited}");
     store.save(&load_from_disk(&store)).unwrap();
     assert_eq!(raw(&store), edited);
+
+    let (_, saved) = round_trip_table("version = 1\n[network]\n'future.flag' = true\nfuture.flag = false");
+    assert_eq!(saved["network"]["future.flag"].as_bool(), Some(true));
+    assert_eq!(saved["network"]["future"]["flag"].as_bool(), Some(false));
 }
 
 #[test]
@@ -124,14 +142,13 @@ fn refused_files_name_the_key_and_are_left_alone() {
     ];
     for (snippet, key) in invalid {
         let text = if snippet.starts_with("version") { format!("{snippet}\n") } else { format!("version = 1\n{snippet}\n") };
-        let err = store_with(&text).1.load().unwrap_err();
-        assert!(err.code == Errc::InvalidArgument && err.msg.starts_with(&format!("`{key}` ")), "{text}: {err:?}");
+        assert_invalid(&text, key);
     }
     for (text, code) in [("theme = \"dark\"\n", Errc::InvalidArgument), ("version = 1\n[network\n", Errc::Parse), ("version = 99\n", Errc::Unsupported), ("version = 0\n", Errc::Unsupported)] {
         assert_eq!(store_with(text).1.load().unwrap_err().code, code, "{text}");
     }
     let (_dir, store) = store_with(FULL);
-    assert!(store.edit(|c| c.network.port = 0).unwrap_err().msg.starts_with("`network.port` "));
+    assert!(store.edit(|c| c.network.port = 0).unwrap_err().message.starts_with("`network.port` "));
     assert_eq!(fs::read_to_string(store.path()).unwrap(), FULL);
 }
 
@@ -149,14 +166,8 @@ fn saved_files_hold_only_what_is_set() {
         ("[mcp_servers.s]\ncommand = \"a\"", "args", false),
     ];
     for (snippet, needle, present) in cases {
-        let (_dir, store) = store_with(&format!("version = 1\n{snippet}\n"));
-        let c = store.load().unwrap();
-        store.save(&c).unwrap();
-        let saved = fs::read_to_string(store.path()).unwrap();
+        let (_, saved) = round_trip(&format!("version = 1\n{snippet}\n"));
         assert_eq!(saved.contains(needle), present, "{needle:?} after loading {snippet:?}:\n{saved}");
-        let mut after_save = c.clone();
-        after_save.legacy_theme = None;
-        assert_eq!(load_from_disk(&store), after_save);
     }
 }
 
@@ -207,22 +218,17 @@ fn profile_and_approved_scripts_round_trip() {
 #[test]
 fn chat_line_length_defaults_to_theme_and_is_not_saved() {
     assert_eq!(Config::default().chat_line_length, None);
-    let (_dir, store) = store_with("version = 1\n");
-    let c = store.load().unwrap();
-    assert_eq!(c.chat_line_length, None);
-    store.save(&c).unwrap();
-    assert!(!fs::read_to_string(store.path()).unwrap().contains("chat_line_length"));
+    let (config, saved) = round_trip("version = 1\n");
+    assert_eq!(config.chat_line_length, None);
+    assert!(!saved.contains("chat_line_length"));
 }
 
 #[test]
 fn chat_line_length_accepts_bounds_and_round_trips() {
     for length in [20, 120, 240, 241, 480] {
-        let (_dir, store) = store_with(&format!("version = 1\nchat_line_length = {length}\n"));
-        let c = store.load().unwrap();
-        assert_eq!(c.chat_line_length, Some(length));
-        store.save(&c).unwrap();
-        assert_eq!(raw(&store)["chat_line_length"].as_integer(), Some(i64::from(length)));
-        assert_eq!(load_from_disk(&store), c);
+        let (config, saved) = round_trip_table(&format!("version = 1\nchat_line_length = {length}\n"));
+        assert_eq!(config.chat_line_length, Some(length));
+        assert_eq!(saved["chat_line_length"].as_integer(), Some(i64::from(length)));
     }
 }
 
@@ -241,8 +247,7 @@ fn busy_message_mode_defaults_to_queue_and_preserves_steering_on_save() {
 #[test]
 fn chat_line_length_refuses_out_of_range_values() {
     for bad in [19, 481, -5] {
-        let err = store_with(&format!("version = 1\nchat_line_length = {bad}\n")).1.load().unwrap_err();
-        assert!(err.code == Errc::InvalidArgument && err.msg.starts_with("`chat_line_length` "), "chat_line_length = {bad}: {err:?}");
+        assert_invalid(&format!("version = 1\nchat_line_length = {bad}\n"), "chat_line_length");
     }
 }
 
@@ -250,11 +255,9 @@ fn chat_line_length_refuses_out_of_range_values() {
 fn chat_text_size_defaults_to_100_and_the_default_is_not_saved() {
     assert_eq!(Config::default().chat_text_size, CHAT_TEXT_SIZE_DEFAULT);
     for text in ["version = 1\n", "version = 1\nchat_text_size = 100\n"] {
-        let (_dir, store) = store_with(text);
-        let c = store.load().unwrap();
-        assert_eq!(c.chat_text_size, 100, "{text}");
-        store.save(&c).unwrap();
-        assert!(!raw(&store).contains_key("chat_text_size"), "{text}");
+        let (config, saved) = round_trip_table(text);
+        assert_eq!(config.chat_text_size, 100, "{text}");
+        assert!(!saved.contains_key("chat_text_size"), "{text}");
     }
 }
 
@@ -276,12 +279,10 @@ fn chat_text_size_accepts_steps_and_resets_independently_of_other_appearance() {
 #[test]
 fn chat_text_size_refuses_values_off_the_step_or_out_of_range() {
     for bad in [70, 85, 199, 210, 0, -10] {
-        let text = format!("version = 1\nchat_text_size = {bad}\n");
-        let err = store_with(&text).1.load().unwrap_err();
-        assert!(err.code == Errc::InvalidArgument && err.msg.starts_with("`chat_text_size` "), "{text}: {err:?}");
+        assert_invalid(&format!("version = 1\nchat_text_size = {bad}\n"), "chat_text_size");
     }
     let (_dir, store) = store_with("version = 1\nchat_text_size = 120\n");
-    assert!(store.edit(|c| c.chat_text_size = 125).unwrap_err().msg.starts_with("`chat_text_size` "));
+    assert!(store.edit(|c| c.chat_text_size = 125).unwrap_err().message.starts_with("`chat_text_size` "));
     assert_eq!(fs::read_to_string(store.path()).unwrap(), "version = 1\nchat_text_size = 120\n");
 }
 
@@ -314,7 +315,7 @@ fn composer_glow_rejects_invalid_colors_and_unknown_choices() {
         "colors = ['#abcdef', '1234567', '#ffffff']", "colors = ['#abcdef', '#ffffff', '#12345g']"] {
         let (_dir, store) = store_with(&format!("version = 1\n[composer_glow]\n{bad}\n"));
         let err = store.load().unwrap_err();
-        assert!(err.code == Errc::InvalidArgument && err.msg.contains("composer_glow"), "{bad}: {err:?}");
+        assert!(err.code == Errc::InvalidArgument && err.message.contains("composer_glow"), "{bad}: {err:?}");
     }
     let (_dir, store) = store_with("version = 1\n");
     assert!(store.edit(|c| c.composer_glow.colors[0] = "#fff".into()).is_err());
@@ -325,23 +326,17 @@ fn composer_glow_rejects_invalid_colors_and_unknown_choices() {
 fn expand_chat_activity_defaults_to_false_and_is_not_saved() {
     assert!(!Config::default().expand_chat_activity);
     for text in ["version = 1\n", "version = 1\nexpand_chat_activity = false\n"] {
-        let (_dir, store) = store_with(text);
-        let c = store.load().unwrap();
-        assert!(!c.expand_chat_activity, "{text}");
-        store.save(&c).unwrap();
-        assert!(!fs::read_to_string(store.path()).unwrap().contains("expand_chat_activity"));
-        assert_eq!(load_from_disk(&store), c);
+        let (config, saved) = round_trip(text);
+        assert!(!config.expand_chat_activity, "{text}");
+        assert!(!saved.contains("expand_chat_activity"));
     }
 }
 
 #[test]
 fn expand_chat_activity_true_round_trips() {
-    let (_dir, store) = store_with("version = 1\nexpand_chat_activity = true\n");
-    let c = store.load().unwrap();
-    assert!(c.expand_chat_activity);
-    store.save(&c).unwrap();
-    assert_eq!(raw(&store)["expand_chat_activity"].as_bool(), Some(true));
-    assert!(load_from_disk(&store).expand_chat_activity);
+    let (config, saved) = round_trip_table("version = 1\nexpand_chat_activity = true\n");
+    assert!(config.expand_chat_activity);
+    assert_eq!(saved["expand_chat_activity"].as_bool(), Some(true));
 }
 
 #[test]
@@ -359,11 +354,7 @@ fn tailscale_settings_preserve_legacy_opt_in_and_explicit_overrides() {
     let settings = "version = 1\n[network.tailscale]\nmode = 'builtin'\nhostname = 'omgui-dev'\nssh_routing = false\nx-future = 42\n";
     let (_dir, store) = store_with(settings);
     let config = store.load().unwrap();
-    let expected = TailscaleSettings {
-        mode: TailscaleMode::Builtin,
-        hostname: "omgui-dev".into(),
-        ssh_routing: false,
-    };
+    let expected = TailscaleSettings { mode: TailscaleMode::Builtin, hostname: "omgui-dev".into(), ssh_routing: false };
     assert_eq!(config.network.effective_tailscale(), expected);
     store.save(&config).unwrap();
     assert_eq!(load_from_disk(&store).network.effective_tailscale(), expected);
@@ -372,25 +363,11 @@ fn tailscale_settings_preserve_legacy_opt_in_and_explicit_overrides() {
 
 #[test]
 fn validates_tailscale_hostname() {
-    let long_hostname = "a".repeat(64);
-    let max_hostname = "a".repeat(63);
-    for (key, value, valid) in [
-        ("hostname", "-bad", false),
-        ("hostname", "bad-", false),
-        ("hostname", "bad host", false),
-        ("hostname", long_hostname.as_str(), false),
-        ("hostname", max_hostname.as_str(), true),
-        ("hostname", "omgui-dev", true),
-        ("hostname", "", true),
-    ] {
-        let (_dir, store) = store_with(&format!("version = 1\n[network.tailscale]\n{key} = '{value}'\n"));
-        let result = store.load();
-        if valid {
-            result.unwrap();
-        } else {
-            let err = result.unwrap_err();
-            assert_eq!(err.code, Errc::InvalidArgument);
-            assert!(err.msg.starts_with(&format!("`network.tailscale.{key}` ")));
-        }
+    let text = |hostname: &str| format!("version = 1\n[network.tailscale]\nhostname = '{hostname}'\n");
+    for invalid in ["-bad", "bad-", "bad host", &"a".repeat(64)] {
+        assert_invalid(&text(invalid), "network.tailscale.hostname");
+    }
+    for valid in ["omgui-dev", "", &"a".repeat(63)] {
+        store_with(&text(valid)).1.load().unwrap();
     }
 }

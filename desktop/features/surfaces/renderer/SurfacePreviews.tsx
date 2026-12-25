@@ -1,11 +1,13 @@
-import {createContext, useContext, useEffect, useRef, useState, type ReactNode} from 'react';
+import {client} from './client';
+import type {SurfaceGalleryProps, SurfaceReferenceProps} from './api';
+import {createContext, useContext, useEffect, useRef, useState} from 'react';
 import {Text} from '@astryxdesign/core/Text';
-import type {SurfacePreview, SurfacePreviewTarget} from '../shared/surfaces';
+import type {SurfacePreview, SurfacePreviewTarget} from '../shared/api';
 import {SurfacePreviewCard} from './SurfacePreviewCard';
 
 export const ChatSurfaces = createContext<{
   session: string | null;
-  active: string | null;
+  active: ReadonlySet<string>;
   reveal: (session: string, uri: string) => void;
 } | null>(null);
 
@@ -16,69 +18,38 @@ const MAX_CACHE = 64;
 const cache = new Map<string, SurfacePreview | null>();
 const pending = new Map<string, Promise<SurfacePreview | null>>();
 const queue: Array<() => void> = [];
-let inFlight = 0;
+let availableSlots = MAX_IN_FLIGHT;
 
-function previewKey(session: string, scope: string, kind: SurfacePreviewTarget['kind'], value: string): string {
-  return `${session}\0${scope}\0${kind}\0${value}`;
-}
-
-function getCachedPreview(key: string): SurfacePreview | null | undefined {
-  if (!cache.has(key)) return undefined;
-  const value = cache.get(key)!;
-  cache.delete(key);
-  cache.set(key, value);
+function getCachedPreview(key: string) {
+  const value = cache.get(key);
+  if (value !== undefined) {
+    cache.delete(key);
+    cache.set(key, value);
+  }
   return value;
 }
 
-function setCachedPreview(key: string, value: SurfacePreview | null) {
-  if (cache.has(key)) cache.delete(key);
-  else if (cache.size >= MAX_CACHE) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
-  }
-  cache.set(key, value);
-}
-
-function pump() {
-  while (inFlight < MAX_IN_FLIGHT && queue.length > 0) {
-    const start = queue.shift()!;
-    inFlight++;
-    start();
+async function loadPreview(key: string, session: string, target: SurfacePreviewTarget) {
+  if (availableSlots > 0) availableSlots--;
+  else await new Promise<void>(resolve => queue.push(resolve));
+  try {
+    const result = await client().surfacesPreview(session, target);
+    cache.set(key, result);
+    if (cache.size > MAX_CACHE) cache.delete(cache.keys().next().value!);
+    return result;
+  } finally {
+    const next = queue.shift();
+    if (next) next();
+    else availableSlots++;
   }
 }
 
-function enqueue<T>(run: () => Promise<T>): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    queue.push(() => {
-      let task: Promise<T>;
-      try {
-        task = run();
-      } catch (error) {
-        inFlight--;
-        pump();
-        reject(error);
-        return;
-      }
-      task.then(resolve, reject).finally(() => {
-        inFlight--;
-        pump();
-      });
-    });
-    pump();
-  });
-}
-
-function thumbnail(key: string, session: string, kind: SurfacePreviewTarget['kind'], value: string) {
+function thumbnail(key: string, session: string, target: SurfacePreviewTarget) {
   const cached = getCachedPreview(key);
   if (cached !== undefined) return Promise.resolve(cached);
   const loading = pending.get(key);
   if (loading) return loading;
-  const request = enqueue(() => window.omgui.surfacesPreview(session, {kind, value}))
-    .then(result => {
-      setCachedPreview(key, result);
-      return result;
-    })
-    .finally(() => pending.delete(key));
+  const request = loadPreview(key, session, target).finally(() => pending.delete(key));
   pending.set(key, request);
   return request;
 }
@@ -90,14 +61,12 @@ function cardKind({kind, value}: SurfacePreviewTarget) {
   return /\.(?:png|jpe?g|webp|gif|bmp)$/i.test(value) ? 'image' : 'document';
 }
 
-export function SurfaceReference({session, target, description, fallback, className}: {
-  session: string; target: SurfacePreviewTarget; description: string; fallback?: ReactNode; className?: string;
-}) {
+export function SurfaceReference({session, target, description, fallback, className}: SurfaceReferenceProps) {
   const navigation = useContext(ChatSurfaces);
   const scope = useContext(PreviewScope);
   const {kind, value} = target;
   const enabled = navigation?.session === session;
-  const key = previewKey(session, scope, kind, value);
+  const key = `${session}\0${scope}\0${kind}\0${value}`;
   const element = useRef<HTMLSpanElement>(null);
   const [preview, setPreview] = useState<SurfacePreview | null | undefined>(() => (enabled ? getCachedPreview(key) : undefined));
   const [opened, setOpened] = useState<string>();
@@ -106,16 +75,9 @@ export function SurfaceReference({session, target, description, fallback, classN
   const type = cardKind(target);
   const optional = kind === 'url' || (kind === 'file' && type === 'browser');
   useEffect(() => {
-    if (!enabled) {
-      setPreview(undefined);
-      return;
-    }
-    const cached = getCachedPreview(key);
-    if (cached !== undefined) {
-      setPreview(cached);
-      return;
-    }
-    setPreview(undefined);
+    const cached = enabled ? getCachedPreview(key) : undefined;
+    setPreview(cached);
+    if (!enabled || cached !== undefined) return;
     const node = element.current;
     const view = node?.ownerDocument.defaultView;
     if (!view || !node) return;
@@ -123,7 +85,7 @@ export function SurfaceReference({session, target, description, fallback, classN
     const observer = new view.IntersectionObserver(([entry]) => {
       if (!entry?.isIntersecting) return;
       observer.disconnect();
-      void thumbnail(key, session, kind, value).then(result => {
+      void thumbnail(key, session, {kind, value}).then(result => {
         if (!disposed) setPreview(result);
       }, () => { if (!disposed) setPreview(null); });
     }, {rootMargin: '400px'});
@@ -133,7 +95,7 @@ export function SurfaceReference({session, target, description, fallback, classN
 
   if (!enabled || !navigation) return fallback;
   if (preview === null && fallback !== undefined) return fallback;
-  if (optional && !preview) return <Text as="span" type="inherit" ref={element}>{fallback}</Text>;
+  if (optional && !preview) return <Text type="inherit" ref={element}>{fallback}</Text>;
   const uri = opened ?? preview?.uri ?? (kind === 'surface' ? value : undefined);
   const name = kind === 'url' ? new URL(value).host : kind === 'surface' ? description || value : value.split(/[/\\]/).at(-1) || value;
   const open = async () => {
@@ -142,7 +104,7 @@ export function SurfaceReference({session, target, description, fallback, classN
     setError(undefined);
     try {
       const selected = kind === 'file' && type !== 'browser'
-        ? (await window.omgui.surfacesOpenSessionFile(session, value)).uri : uri;
+        ? (await client().surfacesOpenSessionFile(session, value)).uri : uri;
       if (!selected) return;
       cache.delete(key);
       if (!element.current) return;
@@ -152,20 +114,18 @@ export function SurfaceReference({session, target, description, fallback, classN
       setError(failure instanceof Error ? failure.message : 'Could not open this surface.');
     } finally { setBusy(false); }
   };
-  return <Text as="span" type="inherit" ref={element}
+  return <Text type="inherit" ref={element}
     className={className ? `surface-preview-reference ${className}` : 'surface-preview-reference'} data-transcript-text="">
     <SurfacePreviewCard name={name} description={description} kind={type} preview={preview}
-      active={!!uri && navigation.active === uri} busy={busy} onOpen={() => void open()} />
-    {error && <Text as="span" type="supporting" role="alert">{error}</Text>}
+      active={!!uri && navigation.active.has(uri)} busy={busy} onOpen={() => void open()} />
+    {error && <Text type="supporting" role="alert">{error}</Text>}
   </Text>;
 }
 
-export function SurfaceGallery({session, references}: {
-  session: string; references: readonly {target: SurfacePreviewTarget; label: string}[];
-}) {
+export function SurfaceGallery({session, references}: SurfaceGalleryProps) {
   if (references.length === 0) return null;
   return (
-    <Text as="span" type="inherit" className="surface-preview-gallery">
+    <Text type="inherit" className="surface-preview-gallery">
       {references.map(({target, label}) => (
         <SurfaceReference key={`${target.kind}\0${target.value}`} session={session} target={target}
           description={label} fallback={null} className="surface-preview-item" />

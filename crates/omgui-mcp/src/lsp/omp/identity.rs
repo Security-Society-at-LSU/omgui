@@ -1,5 +1,5 @@
-use super::{BTreeMap, Errc, Error, Launch, Path, PathBuf, Result, Value, fail, json};
-use omgui_util::fs::canonicalize;
+use super::{BTreeMap, Errc, Launch, Path, PathBuf, Result, Value, fail, json};
+use omgui_exec::paths::canonicalize;
 use url::Url;
 
 pub(super) const ENV: &[&str] = &[
@@ -11,7 +11,7 @@ pub(super) const ENV: &[&str] = &[
 
 fn file_path(uri: &Value) -> Result<PathBuf> {
     let path = uri.as_str().and_then(|s| Url::parse(s).ok()).and_then(|url| url.to_file_path().ok())
-        .ok_or_else(|| Error::new(Errc::InvalidArgument, "Expected a local LSP workspace URI"))?;
+        .ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "Expected a local LSP workspace URI"))?;
     Ok(canonicalize(&path)?)
 }
 
@@ -21,14 +21,13 @@ pub(super) fn launch(executable: &Path, session: &Path, overrides: &BTreeMap<Str
         return fail(Errc::PermissionDenied, "LSP workspace outside the authorized session");
     }
     if let Some(folders) = init.get("workspaceFolders").filter(|v| !v.is_null()) {
-        let folders = folders.as_array().ok_or_else(|| Error::new(Errc::Protocol, "Invalid workspaceFolders"))?;
+        let folders = folders.as_array().ok_or_else(|| omgui_util_api::error::err(Errc::Protocol, "Invalid workspaceFolders"))?;
         for folder in folders {
-            if file_path(&folder["uri"])? != root {
-                return fail(Errc::PermissionDenied, "Shared LSP requires one workspace root");
-            }
+            Errc::PermissionDenied.reject_if(file_path(&folder["uri"])? != root,
+                "Shared LSP requires one workspace root")?;
         }
     }
-    let uri = Url::from_file_path(&root).map_err(|_| Error::new(Errc::InvalidArgument, "Invalid workspace root"))?;
+    let uri = Url::from_file_path(&root).map_err(|_| omgui_util_api::error::err(Errc::InvalidArgument, "Invalid workspace root"))?;
     init["processId"] = json!(std::process::id());
     init["rootUri"] = json!(uri.as_str());
     init["rootPath"] = json!(root);
@@ -56,7 +55,7 @@ pub(super) fn launch(executable: &Path, session: &Path, overrides: &BTreeMap<Str
         let settings = home.join("settings.toml");
         if settings.is_file() { record(settings)?; }
         if let Ok(entries) = std::fs::read_dir(home.join("toolchains")) {
-            let binary = if cfg!(windows) { "rust-analyzer.exe" } else { "rust-analyzer" };
+            let binary = crate::platform::ANALYZER;
             for entry in entries {
                 let path = entry?.path().join("bin").join(binary);
                 if path.is_file() { record(path)?; }
@@ -64,7 +63,7 @@ pub(super) fn launch(executable: &Path, session: &Path, overrides: &BTreeMap<Str
             revision.sort_unstable();
         }
     }
-    Ok(Launch { root, executable: executable.into(), revision, env, args: Vec::new(), init })
+    Ok(Launch { root, executable: executable.into(), revision, env, init })
 }
 
 #[cfg(test)]
@@ -76,8 +75,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let session = canonicalize(dir.path()).unwrap();
         let other = tempfile::tempdir().unwrap();
-        let server = session.join("server");
-        std::fs::write(&server, "v1").unwrap();
+        let server = omgui_fs::testing::fixture_file(session.join("server"), "v1");
         let uri = Url::from_file_path(&session).unwrap();
         let mut init = json!({"processId":1, "rootUri":uri.as_str(), "capabilities":{}, "initializationOptions":{}});
         let key = |params: &Value| launch(&server, &session, &BTreeMap::new(), params.clone()).unwrap();

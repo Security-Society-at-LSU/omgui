@@ -1,0 +1,36 @@
+[package]
+name = "omgui-node-sessions"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+napi.workspace = true
+napi-derive.workspace = true
+omgui-bus = { path = "../../../../crates/omgui-bus" }
+omgui-core-api.workspace = true
+omgui-exec.workspace = true
+omgui-fs.workspace = true
+omgui-harness-api.workspace = true
+omgui-id.workspace = true
+omgui-journal.workspace = true
+omgui-napi = { path = "../../napi" }
+omgui-session = { path = "../../../../crates/omgui-session" }
+omgui-session-view.workspace = true
+omgui-util-api.workspace = true
+omgui-workload.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+omgui-app-node = { path = "../..", features = ["testing"] }
+omgui-core.workspace = true
+omgui-harness-runtime.workspace = true
+omgui-harness = { workspace = true, features = ["testing"] }
+omgui-napi = { path = "../../napi", features = ["testing"] }

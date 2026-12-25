@@ -1,0 +1,381 @@
+use std::borrow::Cow;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use napi::{Error, Result};
+use napi_derive::napi;
+use omgui_remote::{HostKeyChange, HostKeyPrompt, Prompt, ShellRead, ShellWriter};
+use omgui_settings::app::ConfigStore;
+use omgui_settings_api::RemoteHost;
+use omgui_util_api::LockExt;
+use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinHandle;
+
+use crate::runtime::Lease;
+use omgui_napi::{Operation, blocking, invalid};
+
+const SCROLLBACK: usize = 64 * 1024;
+const MAX_SHELLS: usize = 8;
+const MAX_INPUT: usize = 16 * 1024;
+const DEFAULT_COLS: u16 = 120;
+const DEFAULT_ROWS: u16 = 32;
+
+type HostSnapshot = (BTreeMap<String, RemoteHost>, Vec<String>);
+
+#[async_trait::async_trait]
+impl omgui_napi::Resource for Slot {
+    fn order() -> omgui_napi::Shutdown { omgui_napi::Shutdown::Shells }
+
+    async fn shutdown(&self) -> napi::Result<()> {
+        let open = std::mem::take(&mut self.shells.locked().open);
+        for shell in open.into_values() { shell.close().await; }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    shells: Mutex<Shells>,
+    hosts: Mutex<Option<HostSnapshot>>,
+}
+
+#[derive(Default)]
+struct Shells {
+    next: u64,
+    open: BTreeMap<u64, Shell>,
+}
+
+struct Shell {
+    entry: Arc<Entry>,
+    task: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct Entry {
+    host: String,
+    output: Mutex<Output>,
+    writer: AsyncMutex<Option<ShellWriter>>,
+}
+
+#[derive(Default)]
+enum State {
+    #[default]
+    Connecting,
+    Running,
+    Exited(Option<u32>),
+    Failed(String),
+}
+
+#[derive(Default)]
+struct Output {
+    state: State,
+    bytes: VecDeque<u8>,
+    base: u64,
+}
+
+impl Output {
+    fn end(&self) -> u64 { self.base + self.bytes.len() as u64 }
+
+    fn push(&mut self, data: &[u8]) {
+        let data = &data[data.len().saturating_sub(SCROLLBACK)..];
+        let overflow = (self.bytes.len() + data.len()).saturating_sub(SCROLLBACK);
+        self.bytes.drain(..overflow);
+        self.base += overflow as u64;
+        self.bytes.extend(data);
+    }
+
+    fn read(&self, cursor: u64) -> (String, u64, bool) {
+        let truncated = cursor < self.base;
+        let start = cursor.clamp(self.base, self.end());
+        let skip = (start - self.base) as usize;
+        let (front, back) = self.bytes.as_slices();
+        let tail = if skip >= front.len() {
+            Cow::Borrowed(&back[skip - front.len()..])
+        } else if back.is_empty() {
+            Cow::Borrowed(&front[skip..])
+        } else {
+            Cow::Owned([&front[skip..], back].concat())
+        };
+        let lead = if truncated { tail.iter().take(3).take_while(|byte| *byte & 0xC0 == 0x80).count() } else { 0 };
+        let end = complete_prefix(&tail);
+        let text = String::from_utf8_lossy(&tail[lead.min(end)..end]).into_owned();
+        (text, start + end as u64, truncated)
+    }
+}
+
+fn complete_prefix(bytes: &[u8]) -> usize {
+    for back in 1..=bytes.len().min(3) {
+        let byte = bytes[bytes.len() - back];
+        if byte & 0xC0 == 0x80 { continue; }
+        let width = match byte { 0xF0..=0xF7 => 4, 0xE0..=0xEF => 3, 0xC0..=0xDF => 2, _ => 1 };
+        return if width > back { bytes.len() - back } else { bytes.len() };
+    }
+    bytes.len()
+}
+
+impl Entry {
+    fn set(&self, state: State) {
+        let mut output = self.output.locked();
+        if !matches!(output.state, State::Exited(_) | State::Failed(_)) { output.state = state; }
+    }
+}
+
+impl Shell {
+    async fn close(self) {
+        self.task.abort();
+        if let Some(mut writer) = self.entry.writer.lock().await.take() {
+            let _ = writer.close().await;
+        }
+        self.entry.set(State::Exited(None));
+    }
+}
+
+impl Slot {
+    fn get(&self, id: &str) -> Result<Arc<Entry>> {
+        let id = parse_id(id)?;
+        self.shells.locked().open.get(&id).map(|shell| shell.entry.clone()).ok_or_else(|| Error::from_reason("This remote shell is closed"))
+    }
+}
+
+fn parse_id(id: &str) -> Result<u64> {
+    id.parse().ok().filter(|id| *id > 0).ok_or_else(|| invalid("Invalid remote shell id"))
+}
+
+fn configured_hosts(data: &std::path::Path) -> Result<BTreeMap<String, RemoteHost>> {
+    ConfigStore::in_dir(data).into_config().map(|config| config.remote_hosts).operation("Read remote hosts")
+}
+
+async fn refresh_hosts(lease: &Lease, force: bool) -> Result<()> {
+    let data = lease.data_dir().to_path_buf();
+    let runtime = lease.tools();
+    let slot = lease.state().resource::<Slot>();
+    blocking(move || {
+        let entries = configured_hosts(&data)?;
+        if !force && slot.hosts.locked().as_ref().is_some_and(|(cached, _)| cached == &entries) {
+            return Ok(());
+        }
+        let problems = runtime.refresh_hosts(&data, &entries, true);
+        *slot.hosts.locked() = Some((entries, problems));
+        Ok(())
+    }).await
+}
+
+fn state_json(host: &str, state: &State) -> Value {
+    let (state, message) = match state {
+        State::Connecting => ("connecting", None),
+        State::Running => ("running", None),
+        State::Exited(Some(code)) => ("exited", Some(format!("The shell on {host} exited with code {code}."))),
+        State::Exited(None) => ("exited", Some(format!("The shell on {host} closed."))),
+        State::Failed(error) => ("failed", Some(error.clone())),
+    };
+    json!({ "state": state, "message": message })
+}
+
+fn host_keys(app: &omgui_app::Application) -> impl Iterator<Item = (u64, HostKeyPrompt)> {
+    app.pending_host_prompts().into_iter().filter_map(|view| match view.prompt {
+        Prompt::HostKey(prompt) => Some((view.id, prompt)),
+        Prompt::Approval(_) | Prompt::LocalApproval(_) => None,
+    })
+}
+
+fn to_json(value: &Value) -> Result<String> {
+    serde_json::to_string(value).operation("Serialize remote shells")
+}
+
+#[napi]
+async fn remote_shell_state(data_dir: String) -> Result<String> {
+    let lease = Lease::acquire(data_dir).await?;
+    let app = lease.load().await?;
+    let data = lease.data_dir().to_path_buf();
+    let configured = blocking(move || configured_hosts(&data)).await?;
+    let slot = lease.state().resource::<Slot>();
+    let problems = slot.hosts.locked().as_ref().filter(|(cached, _)| cached == &configured)
+        .map_or_else(Vec::new, |(_, problems)| problems.clone());
+    let hosts: Vec<_> = configured.into_keys().collect();
+    let mut view = json!({ "hosts": hosts, "problems": problems, "shells": [], "hostKeys": [] });
+    view["shells"] = slot.shells.locked().open.iter().map(|(id, shell)| {
+        let entry = &shell.entry;
+        let mut row = state_json(&entry.host, &entry.output.locked().state);
+        row["id"] = Value::String(id.to_string());
+        row["host"] = Value::String(entry.host.clone());
+        row
+    }).collect();
+    view["hostKeys"] = host_keys(app).map(|(id, prompt)| json!({
+        "id": id.to_string(),
+        "host": prompt.host,
+        "hostname": prompt.hostname,
+        "port": prompt.port,
+        "keyType": prompt.key_type,
+        "fingerprint": prompt.fingerprint,
+        "changed": matches!(prompt.change, HostKeyChange::Changed { .. }),
+    })).collect();
+    to_json(&view)
+}
+
+#[napi]
+async fn remote_shell_open(data_dir: String, host: String) -> Result<String> {
+    let lease = Lease::acquire(data_dir).await?;
+    let app = lease.load().await?;
+    let service = lease.tools().remote_service(&lease, app).await?;
+    refresh_hosts(&lease, false).await?;
+    if !service.hosts().contains(&host) {
+        refresh_hosts(&lease, true).await?;
+        omgui_napi::invalid_if(!service.hosts().contains(&host),
+            "Choose a configured remote host")?;
+    }
+    let slot = lease.state().resource::<Slot>();
+    let mut shells = slot.shells.locked();
+    omgui_napi::fail_if(shells.open.len() >= MAX_SHELLS, "Close a remote shell before opening another")?;
+    let entry = Arc::new(Entry { host, ..Default::default() });
+    let running = Arc::clone(&entry);
+    let task = tokio::spawn(async move {
+        let host = &running.host;
+        let shell = match service.open_shell(host, DEFAULT_COLS, DEFAULT_ROWS).await {
+            Ok(shell) => shell,
+            Err(error) => return running.set(State::Failed(format!("Remote host {host}: {}", error.message))),
+        };
+        let mut reader = shell.reader;
+        *running.writer.lock().await = Some(shell.writer);
+        running.set(State::Running);
+        loop {
+            match reader.read().await {
+                ShellRead::Data(bytes) => running.output.locked().push(&bytes),
+                ShellRead::Closed { exit_status } => return running.set(State::Exited(exit_status)),
+            }
+        }
+    });
+    shells.next += 1;
+    let id = shells.next;
+    shells.open.insert(id, Shell { entry, task });
+    Ok(id.to_string())
+}
+
+#[napi]
+async fn remote_shell_read(data_dir: String, id: String, cursor: i64) -> Result<String> {
+    let lease = Lease::acquire(data_dir).await?;
+    let entry = lease.state().resource::<Slot>().get(&id)?;
+    let cursor = u64::try_from(cursor).map_err(|_| invalid("Invalid remote shell cursor"))?;
+    let (mut row, (output, next, truncated)) = {
+        let output = entry.output.locked();
+        (state_json(&entry.host, &output.state), output.read(cursor))
+    };
+    row["output"] = Value::String(output);
+    row["cursor"] = json!(next);
+    row["truncated"] = Value::Bool(truncated);
+    to_json(&row)
+}
+
+#[napi]
+async fn remote_shell_write(data_dir: String, id: String, input: String) -> Result<()> {
+    omgui_napi::invalid_if(input.is_empty() || input.len() > MAX_INPUT,
+        "Remote shell input must be between 1 byte and 16 KiB")?;
+    let lease = Lease::acquire(data_dir).await?;
+    let entry = lease.state().resource::<Slot>().get(&id)?;
+    let mut writer = entry.writer.lock().await;
+    let writer = writer.as_mut().ok_or_else(|| Error::from_reason("The remote shell isn't connected"))?;
+    writer.write(Bytes::from(input)).await.operation("Send to remote shell")
+}
+
+#[napi]
+async fn remote_shell_close(data_dir: String, id: String) -> Result<()> {
+    let lease = Lease::acquire(data_dir).await?;
+    let id = parse_id(&id)?;
+    let entry = lease.state().resource::<Slot>().shells.locked().open.remove(&id);
+    if let Some(entry) = entry { entry.close().await; }
+    Ok(())
+}
+
+#[napi]
+async fn remote_shell_answer_host_key(data_dir: String, prompt: String, trust: bool) -> Result<()> {
+    let prompt: u64 = prompt.parse().map_err(|_| invalid("Invalid host key prompt"))?;
+    let lease = Lease::acquire(data_dir).await?;
+    let app = lease.load().await?;
+    omgui_napi::fail_if(!host_keys(app).any(|(id, _)| id == prompt), "This host key question is no longer waiting")?;
+    let value = if trust { omgui_remote::host_prompts::TRUST } else { omgui_remote::host_prompts::REJECT };
+    app.answer_host_prompt(prompt, value).await.operation("Answer host key")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::test_host::{expect_invalid, expect_message, response, with_local};
+
+    #[tokio::test]
+    async fn a_reattached_tile_can_finish_reading_and_dismiss_an_exited_shell() {
+        with_local(async |dir, _| {
+            let id = (1_u64 << 53) + 1;
+            let mut output = Output::default();
+            output.push("first\nlast é\n".as_bytes());
+            output.state = State::Exited(Some(17));
+            let entry = Arc::new(Entry { host: "build".into(), output: Mutex::new(output), ..Default::default() });
+            let (mut stop, pending) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(async move { let _ = pending.await; });
+            let lease = Lease::acquire(dir.into()).await.unwrap();
+            lease.state().resource::<Slot>().shells.locked().open.insert(id, Shell { entry, task });
+            drop(lease);
+
+            let state = response(remote_shell_state(dir.into()).await);
+            let shell = &state["shells"][0];
+            assert_eq!(shell["host"], "build");
+            assert_eq!(shell["state"], "exited");
+            assert!(shell["message"].as_str().unwrap().contains("code 17"));
+            assert_eq!(shell["id"], id.to_string());
+            let id = shell["id"].as_str().unwrap();
+            let page = response(remote_shell_read(dir.into(), id.into(), 6).await);
+            assert_eq!(page["output"], "last é\n");
+            assert_eq!(page["cursor"], 14);
+            assert_eq!(page["truncated"], false);
+            expect_invalid(remote_shell_read(dir.into(), id.into(), -1).await);
+            expect_message(remote_shell_write(dir.into(), id.into(), "input\r".into()).await, "isn't connected");
+            expect_invalid(remote_shell_write(dir.into(), id.into(), "é".repeat(MAX_INPUT / 2 + 1)).await);
+
+            remote_shell_close(dir.into(), id.into()).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), stop.closed()).await.expect("shell reader was cancelled");
+            assert_eq!(response(remote_shell_state(dir.into()).await)["shells"], json!([]));
+            expect_message(remote_shell_read(dir.into(), id.into(), 0).await, "closed");
+            expect_message(remote_shell_answer_host_key(dir.into(), "1".into(), true).await, "no longer waiting");
+
+            omgui_napi::shutdown(dir.into()).await.unwrap();
+            expect_message(remote_shell_open(dir.into(), "build".into()).await, "shut down");
+        }).await;
+    }
+
+    #[test]
+    fn scrollback_is_bounded_and_reports_dropped_output() {
+        let mut output = Output::default();
+        output.push(b"hello ");
+        let (text, cursor, truncated) = output.read(0);
+        assert_eq!((text.as_str(), cursor, truncated), ("hello ", 6, false));
+        output.push(&vec![b'x'; SCROLLBACK]);
+        assert_eq!(output.bytes.len(), SCROLLBACK);
+        let (text, _, truncated) = output.read(6);
+        assert!(!truncated);
+        assert_eq!(text.len(), SCROLLBACK);
+        let (text, cursor, truncated) = output.read(0);
+        assert!(truncated);
+        assert_eq!(text.len(), SCROLLBACK);
+        assert_eq!(cursor, output.end());
+        let (text, _, truncated) = output.read(cursor);
+        assert!(text.is_empty() && !truncated);
+    }
+
+    #[test]
+    fn reads_stop_before_a_split_character() {
+        let mut output = Output::default();
+        let snowman = "☃".as_bytes();
+        output.push(&[b'a', snowman[0], snowman[1]]);
+        let (text, cursor, _) = output.read(0);
+        assert_eq!((text.as_str(), cursor), ("a", 1));
+        output.push(&snowman[2..]);
+        let (text, cursor, _) = output.read(cursor);
+        assert_eq!((text.as_str(), cursor), ("☃", 4));
+    }
+
+    #[test]
+    fn shell_ids_are_positive_integers() {
+        assert_eq!(parse_id("3").unwrap(), 3);
+        for bad in ["0", "-1", "", "1/../2", "x"] { assert!(parse_id(bad).is_err(), "{bad}"); }
+    }
+}

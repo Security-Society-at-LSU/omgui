@@ -1,5 +1,5 @@
 use crate::model::ArchiveFormat;
-use omgui_util::error::{Context, Errc, Error, Result};
+use omgui_util_api::error::{Context, Errc, Error, Result};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
@@ -57,7 +57,7 @@ pub(crate) fn expected_tree(format: ArchiveFormat, artifact: &Path) -> Result<BT
             }
         }
         ArchiveFormat::Zip => {
-            let zip_err = |e: zip::result::ZipError| Error::new(Errc::Corrupt, format!("archive: {e}"));
+            let zip_err = |e: zip::result::ZipError| omgui_util_api::error::err(Errc::Corrupt, format!("archive: {e}"));
             let mut archive = zip::ZipArchive::new(io::BufReader::new(file)).map_err(zip_err)?;
             for index in 0..archive.len() {
                 let mut entry = archive.by_index(index).map_err(zip_err)?;
@@ -77,7 +77,7 @@ pub(crate) fn expected_tree(format: ArchiveFormat, artifact: &Path) -> Result<BT
             }
         }
         ArchiveFormat::Raw => {
-            let name = artifact.file_name().ok_or_else(|| Error::new(Errc::InvalidArgument, format!("{} has no file name", artifact.display())))?;
+            let name = artifact.file_name().ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, format!("{} has no file name", artifact.display())))?;
             let leaf = file_entry(&mut file, 0o755, &name.to_string_lossy())?;
             add(&mut tree, PathBuf::from(name), leaf);
         }
@@ -93,7 +93,7 @@ fn file_entry(data: &mut dyn Read, mode: u32, shown: &str) -> Result<Entry> {
             n => { hasher.update(&buf[..n]); len += n as u64; }
         }
     }
-    Ok(Entry::File { len, sha256: hasher.finalize().into(), executable: cfg!(unix) && mode & 0o111 != 0 })
+    Ok(Entry::File { len, sha256: hasher.finalize().into(), executable: crate::platform::executable_mode(mode) })
 }
 
 pub(crate) fn unpack(format: ArchiveFormat, artifact: &Path, payload: &Path) -> Result<()> {
@@ -105,7 +105,7 @@ pub(crate) fn unpack(format: ArchiveFormat, artifact: &Path, payload: &Path) -> 
         ArchiveFormat::NpmTarball => tar_gz(&sink, file, 1),
         ArchiveFormat::Zip => zip(&sink, file),
         ArchiveFormat::Raw => {
-            let name = artifact.file_name().ok_or_else(|| Error::new(Errc::InvalidArgument, format!("{} has no file name", artifact.display())))?;
+            let name = artifact.file_name().ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, format!("{} has no file name", artifact.display())))?;
             sink.file(Path::new(name), &name.to_string_lossy(), &mut file, 0o755)
         }
     }
@@ -142,7 +142,7 @@ fn tar_gz(sink: &EntrySink, file: fs::File, strip: usize) -> Result<()> {
 }
 
 fn zip(sink: &EntrySink, file: fs::File) -> Result<()> {
-    let zip_err = |e: zip::result::ZipError| Error::new(Errc::Corrupt, format!("archive: {e}"));
+    let zip_err = |e: zip::result::ZipError| omgui_util_api::error::err(Errc::Corrupt, format!("archive: {e}"));
     let mut archive = zip::ZipArchive::new(io::BufReader::new(file)).map_err(zip_err)?;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(zip_err)?;
@@ -162,8 +162,8 @@ fn zip(sink: &EntrySink, file: fs::File) -> Result<()> {
     Ok(())
 }
 
-fn unsafe_entry(entry: &str, reason: &str) -> Error {
-    Error::new(Errc::PermissionDenied, format!("archive entry {entry:?} rejected: {reason}"))
+pub(super) fn unsafe_entry(entry: &str, reason: &str) -> Error {
+    omgui_util_api::error::err(Errc::PermissionDenied, format!("archive entry {entry:?} rejected: {reason}"))
 }
 
 fn relative(raw: &Path, strip: usize, shown: &str) -> Result<Option<PathBuf>> {
@@ -185,7 +185,7 @@ struct EntrySink {
 
 impl EntrySink {
     fn confine(&self, rel: &Path, shown: &str) -> Result<PathBuf> {
-        match omgui_util::fs::confine(&self.root, rel) {
+        match omgui_exec::paths::confine(&self.root, rel) {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(unsafe_entry(shown, "path leaves the payload")),
             other => other.context(self.root.join(rel).display()),
         }
@@ -223,14 +223,7 @@ impl EntrySink {
         io::copy(data, &mut file).context(dest.display())?;
         file.sync_all().context(dest.display())?;
         drop(file);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dest, fs::Permissions::from_mode((mode & 0o777) | 0o600)).context(dest.display())?;
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-        Ok(())
+        crate::platform::set_mode(&dest, mode)
     }
 
     fn symlink(&self, rel: &Path, target: &Path, shown: &str) -> Result<()> {
@@ -248,12 +241,7 @@ impl EntrySink {
         if target.as_os_str().is_empty() {
             return Err(unsafe_entry(shown, "symlink without target"));
         }
-        #[cfg_attr(not(unix), expect(unused_variables))]
-        let dest = self.leaf(rel, shown)?;
-        #[cfg(unix)]
-        return std::os::unix::fs::symlink(target, &dest).context(dest.display());
-        #[cfg(not(unix))]
-        Err(unsafe_entry(shown, "symlinks are unsupported here"))
+        crate::platform::symlink(target, shown, || self.leaf(rel, shown))
     }
 
     fn hard_link(&self, rel: &Path, target: &Path, shown: &str) -> Result<()> {

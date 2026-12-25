@@ -1,53 +1,26 @@
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
-use omgui_core::NodeId;
-use omgui_util::workload::{PressureState, PressureStatus, TaskBudget, pressure_status, task_budget};
-use serde::Serialize;
+use omgui_core_api::NodeId;
+use omgui_workload::{PressureState, PressureStatus, TaskBudget, pressure_status, task_budget};
+use omgui_harness_api::workspace::{LaunchAdmissionStatus, LaunchQueueCounts};
 
-use super::{Delegate, Effects, Runtime, jam, launch_review};
+use super::{Delegate, HOST_CAPACITY, Runtime, launch_review};
 use crate::Application;
 
 pub(crate) const SESSION_TASKS: u64 = 128;
 pub(crate) const PROGRAM_TASKS: u64 = 16;
 const TASK_HEADROOM: u64 = 64;
 
-pub(crate) type JamKey = (String, String);
-
 pub(crate) enum Entry {
     Delegate { id: String, parent: String, call: NodeId, args: Box<Delegate> },
     Review(String),
-    Agent { key: JamKey, path: String },
-    Program { key: JamKey, path: String },
-}
-
-impl Entry {
-    fn jam_address(&self) -> Option<(&JamKey, &str)> {
-        match self {
-            Self::Agent { key, path } | Self::Program { key, path } => Some((key, path)),
-            _ => None,
-        }
-    }
+    Extension { owner: String, session: String, request: String, program: bool },
 }
 
 pub(crate) enum Attempt {
-    Done(Effects),
-    Launched(Effects),
-    Retry(Effects),
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-pub struct LaunchQueueCounts {
-    pub delegates: usize,
-    pub launch_reviews: usize,
-    pub jam_agents: usize,
-    pub jam_programs: usize,
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-pub struct LaunchAdmissionStatus {
-    pub queued: LaunchQueueCounts,
-    pub recovering: bool,
-    pub shadow_would_defer: u64,
+    Done,
+    Launched,
+    Retry,
 }
 
 #[derive(Default)]
@@ -86,6 +59,10 @@ impl Queue {
         budget.current <= remaining
     }
 
+    pub(super) fn session_room(&self) -> Result<(), &'static str> {
+        self.has_task_room(SESSION_TASKS).then_some(()).ok_or(HOST_CAPACITY)
+    }
+
     fn blocked(&mut self, reading: PressureStatus) -> bool {
         if self.stopped { return true; }
         if !reading.enforce { return false; }
@@ -112,17 +89,15 @@ impl Queue {
     pub fn launched_direct(&mut self) { self.launched(self.read()); }
 
     pub fn push(&mut self, entry: Entry) {
-        if let Some((key, path)) = entry.jam_address()
-            && let Some(queued) = self.entries.iter_mut().find(|queued| queued.jam_address() == Some((key, path)))
-        {
-            *queued = entry;
-        } else {
-            self.entries.push_back(entry);
+        if let Entry::Extension { owner, request, .. } = &entry {
+            self.withdraw(owner, Some(request));
         }
+        self.entries.push_back(entry);
     }
 
-    pub fn jam_queued(&self, root: &str, run: &str, path: &str) -> bool {
-        self.entries.iter().any(|entry| entry.jam_address().is_some_and(|(key, node)| key.0 == root && key.1 == run && node == path))
+    pub(crate) fn withdraw(&mut self, owner: &str, request: Option<&str>) {
+        self.entries.retain(|entry| !matches!(entry, Entry::Extension { owner: id, request: key, .. }
+            if id == owner && request.is_none_or(|request| request == key)));
     }
 
     pub fn delegate_queue_full(&self) -> bool {
@@ -136,20 +111,14 @@ impl Queue {
         });
     }
 
-    pub fn remove_jam(&mut self, key: &JamKey, path: Option<&str>) {
-        self.entries.retain(|entry| !entry.jam_address().is_some_and(|(owner, node)| owner == key && path.is_none_or(|path| path == node)));
-    }
-
-    pub fn retain(&mut self, keep: impl FnMut(&Entry) -> bool) { self.entries.retain(keep); }
-
     pub(super) fn status(&self, pressure: PressureStatus) -> LaunchAdmissionStatus {
         let mut queued = LaunchQueueCounts::default();
         for entry in &self.entries {
             match entry {
                 Entry::Delegate { .. } => queued.delegates += 1,
                 Entry::Review(_) => queued.launch_reviews += 1,
-                Entry::Agent { .. } => queued.jam_agents += 1,
-                Entry::Program { .. } => queued.jam_programs += 1,
+                Entry::Extension { program: false, .. } => queued.extension_agents += 1,
+                Entry::Extension { program: true, .. } => queued.extension_programs += 1,
             }
         }
         let recovering = self.recovering && (pressure.state == PressureState::Hold
@@ -158,53 +127,63 @@ impl Queue {
     }
 }
 
-pub(crate) fn drive(app: &mut Runtime) -> Effects {
-    if app.state.admission.driving || app.state.admission.entries.is_empty() { return Effects::none(); }
+impl Entry {
+    fn attempt(&self, app: &mut Runtime) -> Attempt {
+        let (id, result) = match self {
+            Self::Delegate { id, parent, call, args } => (id, super::resume_delegate(app, id, parent, *call, args)),
+            Self::Review(id) => (id, launch_review::resume(app, id)),
+            Self::Extension { owner, session, request, program } => return crate::extensions::admit(app, owner, session, request, *program),
+        };
+        match result {
+            Ok(attempt) => attempt,
+            Err("session_starting" | "too_many_children") => Attempt::Retry,
+            Err(HOST_CAPACITY) => {
+                super::show_queued(app, id, HOST_CAPACITY);
+                Attempt::Retry
+            }
+            Err(code) => {
+                if matches!(self, Self::Review(_)) { launch_review::fail_launch(app, id, code); }
+                else { super::finish(app, id, omgui_core_api::JobStatus::Error, code.into()); }
+                Attempt::Done
+            }
+        }
+    }
+}
+
+pub(crate) fn drive(app: &mut Runtime) {
+    if app.state.admission.driving || app.state.admission.entries.is_empty() { return; }
     app.state.admission.driving = true;
-    let mut effects = Vec::new();
     let mut index = 0;
     loop {
         let reading = app.state.admission.read();
         let queue = &mut app.state.admission;
         if index >= queue.entries.len() || queue.blocked(reading) { break; }
-        let mut entry = queue.entries.remove(index).unwrap();
-        let attempt = match &mut entry {
-            Entry::Delegate { id, parent, call, args } => super::resume_delegate(app, id, parent, *call, args),
-            Entry::Review(id) => launch_review::resume(app, id),
-            Entry::Agent { key, path } => jam::runner::launch_queued(app, key, path),
-            Entry::Program { key, path } => jam::exec::launch_queued(app, key, path),
-        };
-        match attempt {
-            Attempt::Launched(effect) => {
-                app.state.admission.launched(reading);
-                effects.push(effect);
-            }
-            Attempt::Done(effect) => effects.push(effect),
-            Attempt::Retry(effect) => {
+        let entry = queue.entries.remove(index).unwrap();
+        match entry.attempt(app) {
+            Attempt::Launched => app.state.admission.launched(reading),
+            Attempt::Done => {}
+            Attempt::Retry => {
                 app.state.admission.entries.insert(index, entry);
                 index += 1;
-                effects.push(effect);
             }
         }
         index = index.min(app.state.admission.entries.len());
     }
     app.state.admission.driving = false;
-    effects.push(wake(app));
-    Effects::batch(effects)
+    wake(app);
 }
 
-pub(super) fn wake(app: &mut Runtime) -> Effects {
+pub(super) fn wake(app: &mut Runtime) {
     let queue = &mut app.state.admission;
-    if queue.stopped || queue.entries.is_empty() || std::mem::replace(&mut queue.timer, true) { return Effects::none(); }
-    Effects::job(|app| {
+    if queue.stopped || queue.entries.is_empty() || std::mem::replace(&mut queue.timer, true) { return; }
+    app.defer(|app| {
         let weak = Arc::downgrade(&app.0);
         async move {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let Some(app) = weak.upgrade().map(Application) else { return; };
             app.with_orchestration(|runtime| {
                 runtime.state.admission.timer = false;
-                let effects = drive(runtime);
-                runtime.launch(effects);
+                drive(runtime);
             });
         }
     })

@@ -5,10 +5,11 @@ mod view;
 use crate::docs::Fonts;
 use crate::hub::{Listed, Origin};
 use engine::{ContainerId, Engine};
-use omgui_contracts_base::surface::{SurfaceInfo, SurfaceMode, SurfaceUri};
-use omgui_contracts_base::tools::ToolSpec;
-use omgui_util::LockExt;
-use omgui_util::error::{Errc, Error, Result};
+use omgui_base_api::surface::{SurfaceInfo, SurfaceUri};
+use omgui_core_api::SurfaceMode;
+use omgui_tools_api::ToolSpec;
+use omgui_util_api::LockExt;
+use omgui_util_api::error::{Errc, Error, Result, err};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,7 +28,7 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(3);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub fn not_approved() -> Error {
-    Error::new(Errc::PermissionDenied, "The local operator did not approve the Docker operation")
+    err(Errc::PermissionDenied, "The local operator did not approve the Docker operation")
 }
 
 pub(super) fn sanitize_name(name: &str) -> String {

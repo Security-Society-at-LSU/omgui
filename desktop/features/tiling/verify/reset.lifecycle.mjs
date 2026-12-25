@@ -13,7 +13,7 @@ function resetReplayGeometry({nav, paneRect, visible}, customized) {
     bounds: paneRect(pane.dataset.activeTile),
   }));
   const tabs = [[['sidebar', true]], [['chat', true]]];
-  if (customized) tabs.push([['decisions', true], ['composer', false]]);
+  if (customized) tabs.push([['session', true], ['profiles', false]]);
   if (JSON.stringify(panes.map(pane => pane.tabs)) !== JSON.stringify(tabs)) return null;
 
   const [sidebar, chat, bottom] = panes;
@@ -29,30 +29,32 @@ async function exerciseWorkbenchReset(window, phase) {
   const checkpoint = join(process.env.OMGUI_SMOKE_ROOT, 'workbench-reset-smoke.json');
   const geometry = (description, customized) => expectPage(contents, description, resetReplayGeometry, customized);
   const defaults = () => geometry('the default Sidebar and Chat panes', false);
-  const custom = () => geometry('the resized workspace with Decisions selected above its Composer content tab', true);
+  const custom = () => geometry('the resized workspace with Session selected above its Workspace manager content tab', true);
 
   if (phase === 'arrange') {
     const initial = await defaults();
-    for (const tile of ['Notes', 'Composer']) {
+    for (const tile of ['Files', 'Workspace manager']) {
       await clickButton(contents, 'Add tile', {pane: 'chat'});
+      await clickButton(contents, tile === 'Files' ? 'View' : 'Configuration', 'menu');
       await clickButton(contents, tile, 'menu');
     }
     await clickButton(contents, 'Arrange layout', {pane: 'chat'});
     await clickButton(contents, 'Split vertically', 'menu');
-    await clickButton(contents, 'Decisions', 'menu');
-    const before = await expectPage(contents, 'a Decisions pane below Chat', ({paneRect}) => {
+    await clickButton(contents, 'View', 'menu');
+    await clickButton(contents, 'Session', 'menu');
+    const before = await expectPage(contents, 'a Session pane below Chat', ({paneRect}) => {
       const chat = paneRect('chat');
-      const decisions = paneRect('decisions');
-      return chat && decisions && chat.bottom <= decisions.top + 1 && chat.height;
+      const session = paneRect('session');
+      return chat && session && chat.bottom <= session.top + 1 && chat.height;
     });
-    await resizeBetween(contents, 'chat', 'decisions', {x: 0, y: 56});
+    await resizeBetween(contents, 'chat', 'session', {x: 0, y: 56});
     await expectPage(contents, 'the divider drag to resize the Chat pane', ({paneRect}, height) =>
       paneRect('chat')?.height > height + 30, before);
-    await clickButton(contents, 'Arrange layout', {pane: 'decisions'});
+    await clickButton(contents, 'Arrange layout', {pane: 'session'});
     await chooseByKeyboard(contents, 'Move tile here');
-    await chooseByKeyboard(contents, 'Composer');
-    await clickButton(contents, 'Close Notes', {pane: 'chat'});
-    await clickTab(contents, 'decisions');
+    await chooseByKeyboard(contents, 'Workspace manager');
+    await clickButton(contents, 'Close Files', {pane: 'chat'});
+    await clickTab(contents, 'session');
     const customized = await custom();
     assert.ok(customized[1].bounds.height > before + 30, 'The customized layout must retain the dragged divider');
     await screenshot(contents, 'reset-custom');
@@ -72,14 +74,14 @@ async function exerciseWorkbenchReset(window, phase) {
     ({button, menu, ready, resetDialog, visible}) => !menu && visible(resetDialog) &&
       ready(button('Reset layout', resetDialog)) && document.activeElement === button('Cancel', resetDialog));
   const openReset = async () => {
-    await clickButton(contents, 'Arrange layout', {pane: 'decisions'});
+    await clickButton(contents, 'Arrange layout', {pane: 'session'});
     await clickButton(contents, 'Reset layout', 'menu');
     await expectDialog();
   };
   const expectDismissal = () => expectPage(contents, 'the confirmation dismissed',
     ({resetDialog, visible}) => !visible(resetDialog));
-  const expectArrangeFocus = () => expectPage(contents, 'focus returned to the Decisions Arrange button',
-    ({button, paneFor}) => document.activeElement === button('Arrange layout', paneFor('decisions')));
+  const expectArrangeFocus = () => expectPage(contents, 'focus returned to the Session Arrange button',
+    ({button, paneFor}) => document.activeElement === button('Arrange layout', paneFor('session')));
   await openReset();
   if (phase === 'cancel') {
     if (process.env.OMGUI_SCREENSHOT) {

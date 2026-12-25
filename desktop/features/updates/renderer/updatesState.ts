@@ -1,4 +1,4 @@
-import type {UpdatesApi, UpdatesOverview} from '../shared/updates';
+import type {UpdatesApi, UpdatesOverview} from '../shared/api';
 
 interface State {
   overview: UpdatesOverview | null;
@@ -9,24 +9,22 @@ interface State {
 export function createUpdatesStore(getApi: () => UpdatesApi) {
   let state: State = {overview: null, pending: null, error: null};
   const listeners = new Set<() => void>();
-  let timer: number | NodeJS.Timeout | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let nextCheck = 0;
-  let activated = false;
 
   function publish(changes: Partial<State>) {
     state = {...state, ...changes};
     for (const listener of listeners) listener();
   }
 
-  function schedule() {
+  function syncTimer() {
     clearTimeout(timer);
     timer = undefined;
-    if (!activated || !state.overview || state.pending || listeners.size === 0) return;
-    timer = setTimeout(() => { timer = undefined; void check(); }, Math.max(0, nextCheck - Date.now()));
+    if (!state.overview || state.pending || listeners.size === 0) return;
+    timer = setTimeout(() => void check(), Math.max(0, nextCheck - Date.now()));
   }
 
   async function run(label: string, operation: (api: UpdatesApi) => Promise<UpdatesOverview | null>) {
-    activated = true;
     if (state.pending) return;
     clearTimeout(timer);
     timer = undefined;
@@ -38,31 +36,28 @@ export function createUpdatesStore(getApi: () => UpdatesApi) {
       publish({error: error instanceof Error ? error.message : 'Unexpected updater error'});
     } finally {
       publish({pending: null});
-      schedule();
+      syncTimer();
     }
   }
 
   async function check() {
     return run('Checking for updates…', async api => {
-      let interval = state.overview?.checkIntervalSecs;
+      let overview = state.overview;
       try {
-        if (!state.overview) {
-          const cached = await api.updatesOverview();
-          interval = cached.checkIntervalSecs;
-          publish({overview: cached});
+        if (!overview) {
+          overview = await api.updatesOverview();
+          publish({overview});
         }
-        const result = await api.updatesCheck();
-        interval = result.checkIntervalSecs;
-        return result;
+        overview = await api.updatesCheck();
+        return overview;
       } finally {
-        nextCheck = Date.now() + (interval ?? 21_600) * 1_000;
+        nextCheck = Date.now() + (overview?.checkIntervalSecs ?? 21_600) * 1_000;
       }
     });
   }
 
   function activate() {
-    activated = true;
-    if (state.overview) schedule();
+    if (state.overview) syncTimer();
     else if (!state.pending) void check();
   }
 
@@ -70,13 +65,10 @@ export function createUpdatesStore(getApi: () => UpdatesApi) {
     getSnapshot: () => state,
     subscribe(listener: () => void) {
       listeners.add(listener);
-      if (activated && state.overview) schedule();
+      syncTimer();
       return () => {
         listeners.delete(listener);
-        if (listeners.size === 0) {
-          clearTimeout(timer);
-          timer = undefined;
-        }
+        if (!listeners.size) syncTimer();
       };
     },
     activate,

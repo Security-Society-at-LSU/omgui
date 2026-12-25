@@ -1,7 +1,7 @@
 use super::engine::{ContainerId, Engine, INVENTORY_LIMIT, Lifecycle, Logs};
 use super::{Approve, not_approved};
-use omgui_contracts_base::tools::{ToolOutput, ToolSpec};
-use omgui_util::error::{Errc, Result, fail};
+use omgui_tools_api::{ToolOutput, ToolSpec};
+use omgui_util_api::error::{Errc, Result, fail};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,7 @@ impl Tools {
         Fut: Future<Output = Result<ToolOutput>> + Send + 'static,
     {
         let tools = self.clone();
-        ToolSpec::typed(name, description, move |ctx, args| {
+        omgui_tools::typed(name, description, move |ctx, args| {
             let call = (!ctx.session_id.trim().is_empty()).then(|| run(tools.clone(), ctx.session_id, args));
             async move {
                 match call {

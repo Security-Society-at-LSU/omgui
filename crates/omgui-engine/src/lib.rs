@@ -1,0 +1,510 @@
+use async_trait::async_trait;
+use omgui_base_api::delegation::AccessLevel;
+use omgui_codec::ledger::TurnLedger;
+use omgui_core::MemorySink;
+use omgui_core_api::{Dom, ElementKind, NodeId, PatchSink, SessionMode, Value, attr, writer::DomWriter};
+use omgui_harness_api::{Answer, Availability, AvailabilityStatus::*, Capabilities, DeliveryError, HarnessModel, LaunchReviewFile, ModelSelection, Prompt, SessionState};
+use omgui_harness_runtime::qualification::{self, Qualification};
+use omgui_harness_runtime::{Adapter, DelegationSupport, HarnessSession, SessionConfig, insert_root, publish_state, refuse_sandbox_launch};
+use omgui_rpc::rpc::{self, Framing, Inbound, RpcError, StdioRpc, Writer};
+use omgui_util_api::{LockExt, ensure, error::{Errc, Error, Result, err, fail}};
+use omgui_workload::{Owner, track_tokio};
+use serde_json::Value as Json;
+use std::{path::{Path, PathBuf}, pin::Pin, sync::atomic::{AtomicBool, Ordering}, sync::{Arc, Mutex}};
+use std::time::Duration;
+use tokio::{process::Command, sync::watch};
+
+pub type Fut<'a, T, E = Error> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
+pub type Reply = Fut<'static, Json, RpcError>;
+
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+pub enum Cmd {
+    Interrupt,
+    Answer(NodeId, Answer),
+    SetModel(ModelSelection),
+    SetEffort(String),
+    SetMode(SessionMode),
+    Compact(Option<String>),
+}
+
+pub enum Start<'a> {
+    Probe,
+    New,
+    Resume(&'a Dom),
+    Fork(&'a Dom),
+}
+
+impl Start<'_> {
+    pub fn native(&self) -> Option<&str> {
+        let (Self::Resume(dom) | Self::Fork(dom)) = self else { return None };
+        dom.root()?.str_attr(attr::NATIVE_ID)
+    }
+}
+
+pub enum Frame<'a> {
+    Note(&'a str, &'a Json),
+    Request(&'a Json, &'a str, &'a Json),
+    Response(&'a str, &'a rpc::Result<Json>),
+    Closed(bool),
+}
+
+pub enum Out {
+    Frames(Vec<Json>),
+    Answer(Reply),
+}
+
+#[derive(Clone, Copy)]
+pub enum Probe {
+    Session,
+    Handshake,
+}
+
+pub type Qualify = fn(&Path, &Json) -> Qualification;
+pub type Support = fn(&Path, &Json) -> DelegationSupport;
+
+pub trait DelegationHooks: Send + Sync {
+    fn support(&self, program: &Path, info: &Json) -> DelegationSupport;
+    fn launch(&self, program: &Path, command: &mut Command, config: &SessionConfig) -> Result<()>;
+}
+
+#[async_trait]
+pub trait LaunchGuard: Send + Sync + 'static {
+    fn child(&self) -> Arc<dyn LaunchGuard>;
+    async fn before_launch(&self) -> Result<()>;
+    fn started(&self) {}
+    fn rpc_error(&self, _error: &RpcError) {}
+    fn closed(&self, _status: Option<std::process::ExitStatus>, _stderr: &str) {}
+}
+
+pub struct Dialect<M: 'static> {
+    pub harness: &'static str,
+    pub framing: &'static dyn Framing,
+    pub caps: fn(Option<&M>) -> Capabilities,
+    pub launch: fn(&mut Command, &SessionConfig, &Start<'_>) -> Result<()>,
+    pub setup: for<'a> fn(&'a Engine<M>, &'a SessionConfig, &'a Start<'a>) -> Fut<'a, Option<String>>,
+    pub decode: fn(&mut M, &DomWriter<'_>, Frame<'_>) -> Result<Out>,
+    pub prompt: fn(&Engine<M>, Prompt) -> Fut<'_, (), DeliveryError>,
+    pub command: fn(&Engine<M>, Cmd) -> Fut<'_, Json>,
+    pub approval_mode: fn(&M, bool) -> Option<String>,
+    pub models: fn(&Engine<M>) -> Fut<'_, Vec<HarnessModel>>,
+    pub ledger: fn(&mut M) -> &mut TurnLedger,
+    pub quit: Option<fn() -> Json>,
+    pub new_mapper: fn(NodeId, &SessionConfig) -> Result<M>,
+    pub resume_mapper: fn(&Dom, &SessionConfig) -> Result<M>,
+    pub probe: Probe,
+    pub qualify: Option<Qualify>,
+    pub support: Option<Support>,
+    pub launch_review: fn(&Path) -> Result<Vec<LaunchReviewFile>>,
+}
+
+type Delegation = (Qualification, Option<DelegationSupport>);
+
+fn target_levels(probe: Option<&Delegation>) -> &'static [AccessLevel] {
+    probe.and_then(|(qualification, _)| qualification.available()).map_or(&[], |profile| profile.target)
+}
+
+struct Shared<M: 'static> {
+    dialect: &'static Dialect<M>,
+    mapper: Mutex<M>,
+    sink: Arc<dyn PatchSink>,
+    state: watch::Sender<SessionState>,
+    writer: Writer,
+    closing: AtomicBool,
+    guard: Option<Arc<dyn LaunchGuard>>,
+    delegation: Arc<Mutex<Option<Delegation>>>,
+    hooks: Option<&'static dyn DelegationHooks>,
+    executable: PathBuf,
+}
+
+impl<M: Send + 'static> Shared<M> {
+    fn report(&self, result: Result<()>) {
+        if let Err(error) = result {
+            tracing::error!(%error, harness = self.dialect.harness, "harness frame handling failed");
+        }
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut M, &DomWriter) -> Result<T>) -> Result<T> {
+        let mut mapper = self.mapper.locked();
+        let result = f(&mut mapper, &DomWriter::new(&*self.sink));
+        publish_state(&self.state, (self.dialect.ledger)(&mut mapper).state());
+        result
+    }
+
+    fn send_frames(&self, frames: Vec<Json>) -> Result<()> {
+        frames.into_iter().try_for_each(|frame| self.writer.send(&frame).map_err(Error::from))
+    }
+
+    fn inbound(&self, frame: Frame<'_>, raw: &Json) {
+        let request = if let Frame::Request(id, method, _) = frame { Some((id, method)) } else { None };
+        let result = self.with(|m, w| (self.dialect.decode)(m, w, frame))
+            .and_then(|out| match out {
+                Out::Frames(frames) => self.send_frames(frames),
+                Out::Answer(reply) => request.ok_or_else(|| err(Errc::Internal, "an answer outside a request"))
+                    .map(|(id, method)| self.answer(id.clone(), method.to_owned(), reply)),
+            });
+        let (kind, message) = match result {
+            Err(Error { code: Errc::Parse, message }) => ("unparsed", message),
+            Err(Error { code: Errc::Protocol, message }) => ("untranslated", message),
+            other => return self.report(other),
+        };
+        let answered = request.map_or(Ok(()), |(id, method)| {
+            let refusal = self.dialect.framing.response(id.clone(), method, Err(RpcError::Protocol(message.clone())));
+            self.writer.send(&refusal).map_err(Error::from)
+        });
+        let attrs = [(attr::HARNESS, Value::from(self.dialect.harness)), (attr::TYPE, kind.into()), ("x-error", message.into())];
+        let kept = self.with(|m, w| w.insert((self.dialect.ledger)(m).session, ElementKind::Ext, attrs, raw.to_string()).map(drop));
+        self.report(answered.and(kept));
+    }
+
+    fn answer(&self, id: Json, method: String, reply: Reply) {
+        let (writer, framing) = (self.writer.clone(), self.dialect.framing);
+        tokio::spawn(async move {
+            let frame = framing.response(id, &method, reply.await);
+            if let Err(error) = writer.send(&frame) {
+                tracing::warn!(%error, method, "couldn't answer the harness");
+            }
+        });
+    }
+
+    fn close(&self) {
+        let (ledger, closing) = (self.dialect.ledger, self.closing.load(Ordering::Relaxed));
+        self.report(self.with(|m, w| {
+            if ledger(m).state() == SessionState::Closed {
+                return Ok(());
+            }
+            let result = (self.dialect.decode)(m, w, Frame::Closed(closing)).map(drop);
+            ledger(m).close();
+            result
+        }));
+    }
+}
+
+#[async_trait]
+impl<M: Send + 'static> Inbound for Shared<M> {
+    async fn on_notification(&self, method: &str, frame: Json) {
+        self.inbound(Frame::Note(method, &frame), &frame);
+    }
+
+    fn defers_requests(&self) -> bool {
+        true
+    }
+
+    async fn on_deferred(&self, id: Json, method: &str, params: Json) {
+        self.inbound(Frame::Request(&id, method, &params), &params);
+    }
+
+    async fn on_response(&self, id: &str, result: &rpc::Result<Json>) {
+        if let (Some(guard), Err(error)) = (&self.guard, result) {
+            guard.rpc_error(error);
+        }
+        self.inbound(Frame::Response(id, result), result.as_ref().unwrap_or(&Json::Null));
+    }
+
+    async fn on_closed(&self, status: Option<std::process::ExitStatus>, stderr: &str) {
+        if let Some(guard) = &self.guard {
+            guard.closed(status, stderr);
+        }
+        self.close();
+    }
+}
+
+pub struct Engine<M: 'static> {
+    shared: Arc<Shared<M>>,
+    link: StdioRpc,
+}
+
+impl<M: Send + 'static> Engine<M> {
+    pub async fn request(&self, method: &str, params: Json) -> Result<Json> {
+        Ok(self.link.request(method, params).await?)
+    }
+
+    pub fn rpc(&self) -> &StdioRpc { &self.link }
+
+    pub fn send(&self, frame: &Json) -> Result<()> {
+        Ok(self.link.send(frame)?)
+    }
+
+    pub fn with<T>(&self, f: impl FnOnce(&mut M, &DomWriter) -> Result<T>) -> Result<T> {
+        self.shared.with(f)
+    }
+
+    pub fn record_qualification(&self, info: &Json) -> Delegation {
+        let Shared { dialect, executable, hooks, delegation, .. } = &*self.shared;
+        let qualification = dialect.qualify.map(|f| f(executable, info))
+            .unwrap_or_else(|| Qualification::Unavailable("target_access_unsupported".into()));
+        let support = hooks.map(|hooks| hooks.support(executable, info)).or_else(|| dialect.support.map(|f| f(executable, info)));
+        *delegation.locked() = Some((qualification.clone(), support.clone()));
+        (qualification, support)
+    }
+
+    pub fn feed(&self, f: impl FnOnce(&mut M, &DomWriter) -> Result<Vec<Json>>) -> Result<()> {
+        self.shared.send_frames(self.with(f)?)
+    }
+
+    async fn run(&self, cmd: Cmd) -> Result<()> {
+        let setting = match &cmd {
+            Cmd::Interrupt if !matches!(self.state(), SessionState::Running | SessionState::Waiting) => return Ok(()),
+            Cmd::SetModel(selection) => Some((attr::MODEL, selection.model.clone())),
+            Cmd::SetEffort(effort) => Some((attr::EFFORT, effort.clone())),
+            _ => None,
+        };
+        let result = (self.shared.dialect.command)(self, cmd).await?;
+        let Some((name, requested)) = setting else { return Ok(()) };
+        let value = if let Json::String(applied) = result { applied } else { requested };
+        self.with(|m, w| w.set((self.shared.dialect.ledger)(m).session, name, value))
+    }
+}
+
+#[async_trait]
+impl<M: Send + 'static> HarnessSession for Engine<M> {
+    async fn send(&self, prompt: Prompt) -> Result<()> {
+        self.send_with_delivery(prompt).await.map_err(DeliveryError::into_error)
+    }
+
+    async fn send_with_delivery(&self, prompt: Prompt) -> Result<(), DeliveryError> {
+        match self.state() {
+            SessionState::Idle => (self.shared.dialect.prompt)(self, prompt).await,
+            SessionState::Closed => Err(DeliveryError::Rejected(err(Errc::Closed, "the session is closed"))),
+            _ => Err(DeliveryError::Rejected(err(Errc::Busy, "a turn is already running"))),
+        }
+    }
+
+    async fn interrupt(&self) -> Result<()> {
+        self.run(Cmd::Interrupt).await
+    }
+
+    async fn answer(&self, decision: NodeId, answer: Answer) -> Result<()> {
+        self.run(Cmd::Answer(decision, answer)).await
+    }
+
+    async fn set_model(&self, selection: ModelSelection) -> Result<()> {
+        self.run(Cmd::SetModel(selection)).await
+    }
+
+    async fn set_mode(&self, mode: SessionMode) -> Result<()> {
+        self.run(Cmd::SetMode(mode)).await
+    }
+
+    async fn models(&self) -> Result<Vec<HarnessModel>> {
+        (self.shared.dialect.models)(self).await
+    }
+
+    async fn set_effort(&self, effort: String) -> Result<()> {
+        self.run(Cmd::SetEffort(effort)).await
+    }
+
+    async fn compact(&self, instructions: Option<String>) -> Result<()> {
+        self.run(Cmd::Compact(instructions)).await
+    }
+
+    fn harness(&self) -> &'static str {
+        self.shared.dialect.harness
+    }
+
+    fn effective_approval_mode(&self) -> Option<String> {
+        (self.shared.dialect.approval_mode)(&self.shared.mapper.locked(), false)
+    }
+
+    fn delegation_approval_mode(&self) -> Option<String> {
+        (self.shared.dialect.approval_mode)(&self.shared.mapper.locked(), true)
+    }
+
+    fn state(&self) -> SessionState {
+        *self.shared.state.borrow()
+    }
+
+    fn disconnect_reason(&self) -> Option<String> {
+        if self.shared.closing.load(Ordering::Relaxed) { None } else { self.link.disconnect_reason() }
+    }
+
+    fn state_changes(&self) -> Option<watch::Receiver<SessionState>> {
+        Some(self.shared.state.subscribe())
+    }
+
+    async fn shutdown(&self) -> Result<()> {
+        self.shared.closing.store(true, Ordering::Relaxed);
+        if let Some(quit) = self.shared.dialect.quit {
+            let _ = self.link.send(&quit());
+        }
+        self.link.shutdown(SHUTDOWN_GRACE).await;
+        self.shared.close();
+        Ok(())
+    }
+}
+
+pub struct EngineAdapter<M: 'static> {
+    pub dialect: &'static Dialect<M>,
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub missing: Option<String>,
+    learned: Mutex<Option<Capabilities>>,
+    guard: Option<Arc<dyn LaunchGuard>>,
+    delegation: Arc<Mutex<Option<Delegation>>>,
+    hooks: Option<&'static dyn DelegationHooks>,
+}
+
+impl<M: Send + 'static> EngineAdapter<M> {
+    pub fn new(dialect: &'static Dialect<M>, program: impl Into<PathBuf>) -> Self {
+        Self { dialect, program: program.into(), args: Vec::new(), missing: None, learned: Mutex::default(), guard: None, delegation: Arc::default(), hooks: None }
+    }
+
+    pub fn with_guard(self, guard: Arc<dyn LaunchGuard>) -> Self {
+        Self { guard: Some(guard), ..self }
+    }
+
+    pub fn with_hooks(self, hooks: &'static dyn DelegationHooks) -> Self {
+        Self { hooks: Some(hooks), ..self }
+    }
+
+    fn probes_support(&self) -> bool {
+        self.dialect.support.is_some() || self.hooks.is_some()
+    }
+
+    async fn open(&self, mut config: SessionConfig, start: &Start<'_>, sink: Arc<dyn PatchSink>) -> Result<(Engine<M>, Option<String>)> {
+        let dialect = self.dialect;
+        if let Some(level) = config.delegated_access {
+            match self.delegation.locked().as_ref() {
+                Some((_, Some(support))) => qualification::admit(support, &config, level).map(drop)?,
+                _ if dialect.qualify.is_none() => return fail(Errc::Unsupported, "target_access_unsupported"),
+                Some((Qualification::Unavailable(reason), _)) => return fail(Errc::Unsupported, format!("target_access_unsupported: {reason}")),
+                _ => (),
+            }
+        }
+        let program = config.executable.get_or_insert_with(|| self.program.clone()).clone();
+        let mut cmd = omgui_rpc::proc::session_command(&program, &config.cwd, &config.env);
+        cmd.args(&self.args);
+        let guard = self.guard.as_ref().filter(|_| !matches!(start, Start::Probe)).map(|guard| guard.child());
+        if let Some(guard) = &guard {
+            guard.before_launch().await?;
+        }
+        (dialect.launch)(&mut cmd, &config, start)?;
+        if let (Some(_), Some(hooks)) = (config.delegated_access, self.hooks) {
+            hooks.launch(&program, &mut cmd, &config)?;
+        }
+        let mut mapper = match start {
+            Start::Resume(dom) | Start::Fork(dom) => (dialect.resume_mapper)(dom, &config)?,
+            Start::Probe | Start::New => (dialect.new_mapper)(insert_root(&DomWriter::new(&*sink), dialect.harness, &config)?, &config)?,
+        };
+        let state = watch::Sender::new((dialect.ledger)(&mut mapper).state());
+        let owner = if matches!(start, Start::Probe) { Owner::Job(format!("{} availability", dialect.harness)) } else { Owner::Session(config.session_id.clone()) };
+        let spawn_error = |error| rpc::startup_error(dialect.harness, "spawn", error);
+        let cmd = track_tokio(cmd, owner).map_err(|error| spawn_error(RpcError::Io(error)))?;
+        let (link, shared) = StdioRpc::spawn_bound(cmd, dialect.framing, |writer| Arc::new(Shared {
+            dialect, mapper: Mutex::new(mapper), sink, state, writer, closing: AtomicBool::new(false), guard,
+            delegation: self.delegation.clone(), hooks: self.hooks, executable: program,
+        })).map_err(spawn_error)?;
+        let engine = Engine { shared, link };
+        let answer = (dialect.setup)(&engine, &config, start).await;
+        if answer.is_err() {
+            let _ = engine.shutdown().await;
+        } else if let Some(guard) = &engine.shared.guard {
+            guard.started();
+        }
+        answer.map(|answer| (engine, answer))
+    }
+
+    async fn session(&self, config: SessionConfig, start: Start<'_>, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
+        let harness = self.dialect.harness;
+        refuse_sandbox_launch(harness, &config)?;
+        let previous = start.native();
+        ensure!(matches!(start, Start::New | Start::Probe) || previous.is_some(), Errc::Corrupt, "the {harness} session has no native session id");
+        let (engine, native) = self.open(config, &start, sink).await?;
+        *self.learned.locked() = Some(engine.with(|m, w| {
+            if let Some(native) = native.filter(|native| Some(native.as_str()) != previous) {
+                w.set((self.dialect.ledger)(m).session, attr::NATIVE_ID, native)?;
+            }
+            Ok((self.dialect.caps)(Some(m)))
+        })?);
+        Ok(Box::new(engine))
+    }
+}
+
+#[async_trait]
+impl<M: Send + 'static> Adapter for EngineAdapter<M> {
+    fn harness(&self) -> &'static str {
+        self.dialect.harness
+    }
+
+    async fn availability(&self) -> Availability {
+        let found = match self.dialect.probe {
+            Probe::Handshake => Availability::ready(omgui_exec::program::which(&self.program), None),
+            Probe::Session => omgui_rpc::probe::probe(&self.program, &["--version"]).await,
+        };
+        if !found.is_ready() {
+            return found;
+        }
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        let config = SessionConfig { cwd, executable: found.executable.clone(), session_id: "availability-probe".into(), ..SessionConfig::default() };
+        let probe = async {
+            let (engine, answer) = self.open(config, &Start::Probe, Arc::new(MemorySink::new())).await?;
+            engine.shutdown().await.map(|()| answer)
+        };
+        let shown = found.executable.as_ref().unwrap_or(&self.program).display();
+        let (status, reason) = match tokio::time::timeout(Availability::PROBE_TIMEOUT, probe).await {
+            Ok(Ok(detail)) if matches!(self.dialect.probe, Probe::Handshake) => return Availability { detail, ..found },
+            Ok(Ok(_)) => return found,
+            Ok(Err(error)) => {
+                let (status, missing) = match error.code {
+                    Errc::NotFound => (NotInstalled, self.missing.clone()),
+                    Errc::Io => (Unreachable, self.missing.clone()),
+                    Errc::Unsupported => (Incompatible, None),
+                    _ => (Failed, None),
+                };
+                (status, missing.unwrap_or_else(|| format!("{shown}: {error}")))
+            }
+            Err(_) => (Failed, format!("{shown} didn't answer")),
+        };
+        Availability { status, detail: Some(reason), ..found }
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.learned.locked().clone().unwrap_or_else(|| (self.dialect.caps)(None))
+    }
+
+    fn delegation_access(&self) -> &'static [AccessLevel] {
+        target_levels(self.delegation.locked().as_ref())
+    }
+
+    fn can_be_delegation_target(&self) -> bool {
+        match self.delegation.locked().as_ref() {
+            Some((_, Some(support))) => self.interop_restriction().is_none() && support.supports_any(true),
+            _ if self.probes_support() => true,
+            None => self.dialect.qualify.is_some(),
+            probe => self.interop_restriction().is_none() && !target_levels(probe).is_empty(),
+        }
+    }
+
+    fn delegation_support(&self) -> DelegationSupport {
+        match self.delegation.locked().as_ref() {
+            Some((_, Some(support))) => support.clone(),
+            _ if self.probes_support() => DelegationSupport::unsupported("not probed"),
+            probe => DelegationSupport::from_levels(target_levels(probe)),
+        }
+    }
+
+    fn delegation_reason(&self) -> Option<String> {
+        match self.delegation.locked().as_ref() {
+            Some((_, Some(support))) => support.reason(),
+            _ if self.probes_support() => None,
+            Some((qualification, _)) => qualification.unavailable().map(str::to_owned),
+            None => self.dialect.qualify.and_then(|_| qualification::qualify(self.harness(), None, "").unavailable().map(str::to_owned)),
+        }
+    }
+
+    fn launch_review(&self, cwd: &Path) -> Result<Vec<LaunchReviewFile>> {
+        (self.dialect.launch_review)(cwd)
+    }
+
+    async fn start(&self, config: SessionConfig, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
+        self.session(config, Start::New, sink).await
+    }
+
+    async fn resume(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
+        self.session(config, Start::Resume(dom), sink).await
+    }
+
+    async fn fork(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
+        self.session(config, Start::Fork(dom), sink).await
+    }
+}

@@ -1,4 +1,5 @@
-use omgui_util::LockExt;
+use omgui_util_api::LockExt;
+use serde::Deserialize;
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -8,19 +9,27 @@ use tokio::sync::{oneshot, watch};
 use crate::audit::Action;
 use crate::netd::KnownKey;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "Vec<KnownKey>")]
 pub enum HostKeyChange {
     New,
     Changed { previous: Vec<KnownKey> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl From<Vec<KnownKey>> for HostKeyChange {
+    fn from(previous: Vec<KnownKey>) -> Self {
+        if previous.is_empty() { Self::New } else { Self::Changed { previous } }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct HostKeyPrompt {
     pub host: String,
     pub hostname: String,
     pub port: u16,
     pub key_type: String,
     pub fingerprint: String,
+    #[serde(rename = "previous")]
     pub change: HostKeyChange,
 }
 
@@ -50,9 +59,9 @@ pub enum Approval {
 impl Approval {
     pub fn from_answer(answer: &str, reason: Option<String>) -> Option<Self> {
         match answer {
-            omgui_core::answer::ALLOW_ONCE => Some(Approval::AllowOnce),
-            omgui_core::answer::ALLOW_SESSION => Some(Approval::AllowSession),
-            omgui_core::answer::DENY => Some(Approval::Deny { reason }),
+            omgui_core_api::answer::ALLOW_ONCE => Some(Approval::AllowOnce),
+            omgui_core_api::answer::ALLOW_SESSION => Some(Approval::AllowSession),
+            omgui_core_api::answer::DENY => Some(Approval::Deny { reason }),
             _ => None,
         }
     }
@@ -93,16 +102,6 @@ pub struct PromptQueue {
     changed: watch::Sender<u64>,
 }
 
-struct Parked<'a>(&'a PromptQueue, u64);
-
-impl Drop for Parked<'_> {
-    fn drop(&mut self) {
-        if self.0.queue.locked().pending.remove(&self.1).is_some() {
-            self.0.bump();
-        }
-    }
-}
-
 impl PromptQueue {
     pub fn new() -> Self {
         Self::default()
@@ -122,7 +121,11 @@ impl PromptQueue {
             id
         };
         self.bump();
-        let _parked = Parked(self, id);
+        let _parked = scopeguard::guard(id, |id| {
+            if self.queue.locked().pending.remove(&id).is_some() {
+                self.bump();
+            }
+        });
         rx.await.ok()
     }
 
@@ -135,19 +138,20 @@ impl PromptQueue {
     }
 
     pub fn answer<R: Send + 'static>(&self, id: u64, reply: R) -> bool {
-        let mut queue = self.queue.locked();
-        if !queue.pending.get(&id).is_some_and(|(_, tx)| tx.is::<oneshot::Sender<R>>()) {
+        let answer = self.queue.locked().pending.extract_if(id..=id, |_, (_, tx)| tx.is::<oneshot::Sender<R>>()).next();
+        let Some((_, (_, tx))) = answer else {
             return false;
-        }
-        let tx = queue.pending.remove(&id).and_then(|(_, tx)| tx.downcast::<oneshot::Sender<R>>().ok());
-        drop(queue);
+        };
         self.bump();
-        tx.is_some_and(|tx| tx.send(reply).is_ok())
+        tx.downcast::<oneshot::Sender<R>>().is_ok_and(|tx| tx.send(reply).is_ok())
     }
 
     pub fn deny_session(&self, session_id: &str) {
-        for view in self.pending().into_iter().filter(|v| v.prompt.approval_session() == Some(session_id)) {
-            self.answer(view.id, Approval::Deny { reason: Some("the session ended".into()) });
+        let ids: Vec<_> = self.queue.locked().pending.iter().filter_map(|(&id, (prompt, _))| {
+            (prompt.approval_session() == Some(session_id)).then_some(id)
+        }).collect();
+        for id in ids {
+            self.answer(id, Approval::Deny { reason: Some("the session ended".into()) });
         }
     }
 

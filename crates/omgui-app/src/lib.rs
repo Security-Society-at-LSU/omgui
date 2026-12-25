@@ -1,36 +1,63 @@
+pub mod accounts;
+mod acp;
+pub mod bridge;
+pub mod update_gates;
+pub mod native;
+
+pub static HARNESSES: omgui_harness_runtime::registry::Registry = omgui_harness_runtime::registry::Registry::new(&[
+    omgui_harness_omp::BACKEND,
+    omgui_harness_claude::BACKEND,
+    omgui_harness_codex::BACKEND,
+    omgui_harness_opencode::BACKEND,
+    acp::BACKEND,
+    omgui_harness_antigravity::BACKEND,
+    omgui_harness_omp2::BACKEND,
+]);
+
 mod api;
 mod configuration;
 pub mod decision;
 pub mod delegation;
-pub mod host_prompts;
-pub mod jam;
+pub mod extensions;
+mod host_prompts;
+mod platform;
 mod policy;
 mod session;
-pub mod session_controls;
-pub mod remote;
+mod session_controls;
+mod remote;
 mod session_branch;
 pub mod session_rewind;
 
 mod services;
-pub mod session_activity;
+mod session_activity;
 mod turn_policy;
-pub use api::{AppEvent, Command, SessionRow, keeps_history};
-pub use delegation::admission::{LaunchAdmissionStatus, LaunchQueueCounts};
-pub use policy::{ACCESS_DEFAULT, effective_access, launch_session, plan_access_block};
+use omgui_harness_api::workspace::AppEvent;
+pub use api::{SessionRow, keeps_history};
+pub use policy::{ACCESS_DEFAULT, effective_access, plan_access_block};
 pub use omgui_session::decision::TIMEOUT_BY;
-pub use session::{CloseSession, OpenSession, PromptDelivery, PromptMode, QueuedDelivery, Retirement};
-pub use services::small_model_summarizers;
+pub use session::{CloseSession, OpenSession};
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use omgui_contracts_harness::Adapter;
+use omgui_harness_runtime::Adapter;
 use omgui_session::library::Library;
 use omgui_settings::app::ConfigStore;
-use omgui_util::LockExt;
+use omgui_util_api::LockExt;
 use tokio::sync::broadcast;
+
+fn delegated(dom: &omgui_core_api::Dom) -> bool {
+    dom.root().is_some_and(|root| root.attr(omgui_core_api::attr::DELEGATED_ACCESS).is_some())
+}
+
+fn read_journal<T>(library: &Library, id: &str, read: impl FnOnce(&omgui_core_api::Dom) -> T) -> omgui_util_api::error::Result<T> {
+    match library.live(id) {
+        Some(live) => Ok(live.writer.with_dom(read)),
+        None => Ok(read(library.load(id)?.as_ref())),
+    }
+}
 
 #[derive(Clone)]
 pub struct Application(pub(crate) Arc<Inner>);
@@ -52,7 +79,7 @@ pub(crate) struct Inner {
     closers: Mutex<HashMap<String, HashMap<u64, CloseHook>>>,
 }
 
-pub type CloseHook = Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+use omgui_harness_api::workspace::CloseHook;
 
 pub struct CloseRegistration {
     app: Application,
@@ -117,8 +144,7 @@ impl Application {
     }
 
     pub fn adapter(&self, id: &str) -> Option<Arc<dyn Adapter>> {
-        self.0.adapters.read().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(id).map(|adapter| Arc::clone(&adapter.adapter))
+        self.registered(id).map(|reg| reg.adapter)
     }
 
     fn registered(&self, id: &str) -> Option<RegisteredAdapter> {
@@ -139,11 +165,30 @@ impl Application {
         CloseRegistration { app: self.clone(), id: id.to_owned(), key }
     }
 
-    fn take_close_hooks(&self, id: &str) -> Vec<CloseHook> {
-        self.0.closers.locked().remove(id).map(|hooks| hooks.into_values().collect()).unwrap_or_default()
-    }
-
-    pub(crate) async fn run_close_hooks(&self, id: &str) {
-        futures::future::join_all(self.take_close_hooks(id).into_iter().map(|hook| hook())).await;
+    fn take_close_hooks(&self, id: &str) -> impl Future<Output = ()> + use<> {
+        let hooks = self.0.closers.locked().remove(id);
+        async move {
+            if let Some(hooks) = hooks {
+                futures::future::join_all(hooks.into_values().map(|hook| hook())).await;
+            }
+        }
     }
 }
+
+#[cfg(feature = "testing")]
+pub fn omp_transcript(root: omgui_core_api::NodeId) -> impl omgui_harness::testing::Transcript {
+    use omgui_harness_omp::{mapper::{Input, Mapper}, rpc::Incoming};
+    struct Fixture(Mapper);
+    impl omgui_harness::testing::Transcript for Fixture {
+        fn frame(&mut self, frame: serde_json::Value, writer: &omgui_core_api::writer::DomWriter) {
+            self.0.apply(Input::Frame(Incoming::from_json(frame)), writer).unwrap();
+        }
+        fn answer(&mut self, id: omgui_core_api::NodeId, reply: &omgui_harness_api::Answer, writer: &omgui_core_api::writer::DomWriter) {
+            self.0.answer(id, reply, writer).unwrap();
+        }
+    }
+    Fixture(Mapper::new(root))
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,362 @@
+mod registry;
+mod native;
+mod execution;
+mod context;
+mod storage;
+mod workers;
+mod services;
+#[cfg(test)] mod tests;
+
+use std::{collections::{HashMap, HashSet}, path::Path, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}};
+use omgui_ext_api::{Capability, CommandResult, EventKind, ExtensionCall, Host, HostCall, JsonRpc, Manifest, PROTOCOL, Request, Response, RpcResult, SessionEvent, Tool, ToolCall, ToolContext, Transport, Trust};
+use omgui_harness_api::Prompt;
+use omgui_tools_api::{CallCtx, ToolOutput, ToolReply, ToolSpec};
+use omgui_util_api::LockExt;
+use serde_json::Value;
+use tokio::sync::broadcast;
+use crate::{Application, delegation::{self, Operation, Reply, Runtime}};
+use storage::Storage;
+pub use registry::{Approval, available_grants};
+pub use services::Services;
+pub(crate) use registry::Registry;
+
+enum CallSource {
+    External,
+    Activating,
+    Gesture(Value),
+    Callback,
+}
+
+pub(crate) struct Installed {
+    pub(crate) manifest: Manifest,
+    grants: Vec<Capability>,
+    endpoint: Mutex<Box<dyn Transport>>,
+    enabled: AtomicBool,
+    schema: Option<jsonschema::Validator>,
+    next_id: AtomicU64,
+    storage: Mutex<Storage>,
+    activation: Mutex<Activation>,
+}
+
+#[derive(Default)]
+struct Activation {
+    all_sessions: bool,
+    subscriptions: HashSet<String>,
+    waiting: HashSet<String>,
+    digests: HashMap<String, String>,
+    reviews: HashMap<String, (String, Value)>,
+    policy: HashMap<String, (omgui_base_api::delegation::AccessLevel, Vec<String>)>,
+    awaiting: HashSet<String>,
+    jobs: HashMap<String, tokio::sync::oneshot::Sender<()>>,
+    workers: HashMap<String, tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Installed {
+    fn new(data: &Path, manifest: Manifest, grants: Vec<Capability>, transport: Box<dyn Transport>) -> Result<Self, String> {
+        let schema = manifest.contributes.settings.as_ref().map(|settings| jsonschema::validator_for(&settings.schema))
+            .transpose().map_err(|e| e.to_string())?;
+        let storage = Mutex::new(Storage::new(data, &manifest.id));
+        Ok(Self {
+            manifest, grants, endpoint: Mutex::new(transport), enabled: AtomicBool::new(false),
+            schema, next_id: AtomicU64::new(1), storage, activation: Mutex::default(),
+        })
+    }
+
+    fn enabled(&self) -> bool { self.enabled.load(Ordering::Acquire) }
+
+    fn validate(&self, settings: &Value) -> Result<(), String> {
+        let object = settings.as_object().ok_or("extension settings must be an object")?;
+        match &self.schema {
+            Some(schema) => schema.validate(settings).map_err(|error| error.to_string()),
+            None if object.is_empty() => Ok(()),
+            None => Err("extension has no settings schema".into()),
+        }
+    }
+
+    fn dispatch(&self, runtime: &mut Runtime, call: ExtensionCall) -> RpcResult {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let invocation = match &call {
+            ExtensionCall::Activate {} => CallSource::Activating,
+            ExtensionCall::Action { gesture: true, payload, .. } => CallSource::Gesture(payload.clone()),
+            _ => CallSource::Callback,
+        };
+        let request = Request { jsonrpc: JsonRpc::V2, id, call };
+        self.endpoint.locked().exchange(Ok(request), &mut services::Broker { runtime, entry: self, invocation })?.result(id)
+    }
+
+    fn prepare_activation(&self, runtime: &mut Runtime, settings: &Value, starting: bool) -> Result<(), String> {
+        self.validate(settings)?;
+        if starting {
+            let response = self.dispatch(runtime, ExtensionCall::Initialize {
+                protocol: PROTOCOL, manifest: Box::new(self.manifest.clone()), grants: self.grants.clone(), settings: settings.clone(),
+            })?;
+            if response.get("protocol").and_then(Value::as_u64) != Some(PROTOCOL.into()) {
+                return Err("unsupported Host RPC protocol".into());
+            }
+            self.dispatch(runtime, ExtensionCall::Activate {})?;
+            self.enabled.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn deactivate(&self, runtime: &mut Runtime) -> Result<(), String> {
+        if !self.enabled.swap(false, Ordering::AcqRel) { return Ok(()); }
+        let result = self.dispatch(runtime, ExtensionCall::Deactivate {}).map(drop);
+        self.storage.locked().clear();
+        *self.activation.locked() = Activation::default();
+        runtime.state.admission.withdraw(&self.manifest.id, None);
+        result
+    }
+
+    fn hook(&self, runtime: &mut Runtime, session: &str, event: &str, data: Value) -> RpcResult {
+        self.dispatch(runtime, ExtensionCall::Hook { session: session.into(), event: event.into(), data })
+    }
+
+    fn event(&self, runtime: &mut Runtime, session: &str, kind: EventKind) {
+        let event = SessionEvent { session: session.to_owned(), kind };
+        if let Err(error) = self.dispatch(runtime, ExtensionCall::Session(event)) { runtime.notify(error); }
+    }
+
+    fn subscribed(&self, session: &str) -> bool {
+        self.enabled() && self.activation.locked().subscribed(session)
+    }
+}
+
+impl Activation {
+    fn subscribed(&self, session: &str) -> bool {
+        self.all_sessions || self.subscriptions.contains(session)
+    }
+}
+
+impl Application {
+    pub fn extension_history_dir(&self, manifest: &Manifest, name: &str) -> std::io::Result<std::path::PathBuf> {
+        storage::history_dir(self.data_dir(), manifest, name)
+    }
+
+    pub fn extension_manifest(&self, id: &str) -> Result<Manifest, String> {
+        self.with_orchestration(|runtime| runtime.state.interop.extensions.lookup(id).map(|entry| entry.manifest.clone()))
+    }
+
+    pub fn set_extension_services(&self, services: Arc<dyn Services>) -> Result<(), String> {
+        self.with_orchestration(|runtime| runtime.state.interop.extensions.services = Some(services));
+        Ok(())
+    }
+
+    pub fn install_extension(&self, manifest: Manifest, origin: Trust, revision: &str, approval: Option<&Approval>, transport: Box<dyn Transport>) -> Result<(), String> {
+        let grants = registry::grants(&manifest, origin, revision, approval)?;
+        let config = self.config().load_shared().map_err(|e| e.to_string())?;
+        let saved = config.extensions.get(&manifest.id).cloned().unwrap_or_default();
+        let enabled = saved.enabled.unwrap_or(manifest.enabled_by_default);
+        self.with_orchestration(|runtime| {
+            let interop = &mut runtime.state.interop;
+            let reserved = interop.core_tools();
+            let entry = interop.extensions.register(self.data_dir(), manifest, grants, transport, &reserved)?;
+            let result = entry.prepare_activation(runtime, &Value::Object(saved.settings), enabled);
+            if result.is_err() { Arc::make_mut(&mut runtime.state.interop.extensions.entries).pop(); }
+            result
+        })
+    }
+
+    pub fn configure_extension(&self, id: &str, enabled: bool, settings: Value) -> Result<(), String> {
+        self.with_orchestration(|runtime| {
+            let entry = runtime.state.interop.extensions.lookup(id)?;
+            let starting = enabled && !entry.enabled();
+            entry.prepare_activation(runtime, &settings, starting)?;
+            let result = self.config().edit(|config| {
+                let saved = config.extensions.entry(id.into()).or_default();
+                saved.enabled = Some(enabled);
+                saved.settings = settings.as_object().unwrap().clone();
+            });
+            if let Err(error) = result {
+                if starting { let _ = entry.deactivate(runtime); }
+                return Err(error.to_string());
+            }
+            if !enabled { return entry.deactivate(runtime); }
+            if !starting {
+                entry.dispatch(runtime, ExtensionCall::Settings { settings })?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn extension_rpc(&self, id: &str, frame: Value) -> RpcResult {
+        self.extension_request(id, serde_json::from_value(frame).map_err(|e| e.to_string())?)
+    }
+
+    pub fn extension_request(&self, id: &str, request: Request<HostCall>) -> RpcResult {
+        let result = self.with_orchestration(|runtime| {
+            let entry = runtime.state.interop.extensions.active(id)?;
+            services::Broker { runtime, entry: &entry, invocation: CallSource::External }.call(request.call)
+        });
+        serde_json::to_value(Response::new(request.id, result)).map_err(|e| e.to_string())
+    }
+
+    pub fn extension_action(&self, id: &str, tile: String, action: String, payload: Value, gesture: bool) -> RpcResult {
+        self.with_orchestration(|runtime| {
+            let entry = runtime.state.interop.extensions.lookup(id)?;
+            if !entry.enabled() || !entry.manifest.contributes.tiles.iter().any(|item| item.id == tile) {
+                return Err("unknown or disabled extension tile".into());
+            }
+            let gated = entry.manifest.contributes.gated_actions.iter().find(|gate| gate.action == action);
+            if gated.is_some_and(|gate| !gesture || !gate.tiles.contains(&tile)) { return Err("gesture required".into()); }
+            entry.dispatch(runtime, ExtensionCall::Action { tile, action, payload, gesture: gesture && gated.is_some() })
+        })
+    }
+
+    pub fn extension_changes(&self, id: &str) -> Result<broadcast::Receiver<String>, String> {
+        self.with_orchestration(|runtime| {
+            let entry = runtime.state.interop.extensions.lookup(id)?;
+            Ok(entry.storage.locked().subscribe())
+        })
+    }
+}
+
+fn bind_tools<'a>(tools: impl Iterator<Item = &'a Tool>, invoke: impl Fn(String, CallCtx, Value) -> ToolReply + Send + Sync + 'static) -> impl Iterator<Item = ToolSpec> {
+    let invoke = Arc::new(invoke);
+    tools.map(move |tool| {
+        let name = tool.name.clone();
+        let invoke = invoke.clone();
+        ToolSpec {
+            name: tool.name.clone(), description: tool.description.clone(), input_schema: tool.input_schema.clone(),
+            read_only: tool.read_only, destructive: tool.destructive,
+            run: Arc::new(move |ctx, args| invoke(name.clone(), ctx, args)),
+        }
+    })
+}
+
+pub(crate) fn tool(runtime: &mut Runtime, id: &str, session: &str, call: ToolCall) -> ToolOutput {
+    let Ok(entry) = runtime.state.interop.extensions.lookup(id) else { return ToolOutput::error("unknown extension"); };
+    invoke_tool(runtime, &entry, session, call)
+}
+
+fn invoke_tool(runtime: &mut Runtime, entry: &Installed, session: &str, call: ToolCall) -> ToolOutput {
+    if !entry.enabled() || session != call.ctx.session || !entry.grants.contains(&Capability::ToolsRegister)
+        || !entry.manifest.contributes.tools.iter().any(|tool| tool.name == call.name) {
+        return ToolOutput::error("extension tool unavailable");
+    }
+    entry.dispatch(runtime, ExtensionCall::Tool(call)).and_then(|value| {
+        serde_json::from_value(value).map(omgui_mcp::to_output).map_err(|error| error.to_string())
+    }).unwrap_or_else(ToolOutput::error)
+}
+
+pub(crate) fn prepare_send(runtime: &mut Runtime, id: &str, prompt: &mut Prompt) {
+    let native = prompt.text.trim_start().starts_with('/') && runtime.writer(id)
+        .is_some_and(|writer| writer.with_dom(|dom| crate::turn_policy::native_command(dom, &prompt.text)));
+    if native { return; }
+    let registry = &runtime.state.interop.extensions;
+    let command = if prompt.by.is_empty() || prompt.by == "user" { registry.command(&prompt.text) } else { None };
+    for entry in registry.entries.clone().iter().filter(|entry| entry.enabled()) {
+        let mut active = entry.activation.locked();
+        if let Some(context) = active.digests.remove(id) { append_context(prompt, context); }
+        if !active.all_sessions || entry.manifest.trust != Trust::Bundled || entry.manifest.id == prompt.by
+            || command.as_ref().is_some_and(|(owner, ..)| Arc::ptr_eq(entry, owner)) { continue; }
+        drop(active);
+        if let Ok(Value::String(text)) = entry.hook(runtime, id, "prompt", Value::Null) { append_context(prompt, text); }
+    }
+    let Some((entry, name, args)) = command else { return; };
+    let call = ExtensionCall::Command { name, args, text: prompt.text.clone(), session: id.into(), origin: prompt.by.clone() };
+    let result = entry.dispatch(runtime, call).and_then(|value| serde_json::from_value::<CommandResult>(value).map_err(|e| e.to_string()));
+    match result {
+        Ok(result) if result.handled => {
+            if let Some(text) = result.prompt { prompt.text = text; }
+            if let Some(context) = result.context { append_context(prompt, context); }
+        }
+        Ok(_) => {}
+        Err(error) => runtime.notify(error),
+    }
+}
+
+fn append_context(prompt: &mut Prompt, text: String) {
+    if let Some(context) = prompt.context.as_mut().filter(|context| !context.is_empty()) {
+        context.push_str("\n\n");
+        context.push_str(&text);
+    } else {
+        prompt.context = Some(text);
+    }
+}
+
+pub(crate) fn owner_event(runtime: &mut Runtime, owner: &str, session: &str, kind: EventKind) {
+    let Ok(entry) = runtime.state.interop.extensions.lookup(owner) else { return; };
+    if entry.subscribed(session) { entry.event(runtime, session, kind); }
+}
+
+pub(crate) fn ready(runtime: &mut Runtime, id: &str) {
+    for entry in runtime.state.interop.extensions.entries.clone().iter() {
+        let mut active = entry.activation.locked();
+        let waiting = active.waiting.remove(id);
+        let bundled = entry.manifest.trust == Trust::Bundled && active.all_sessions;
+        let ready = bundled || waiting && active.subscribed(id);
+        drop(active);
+        if ready && entry.enabled() { entry.event(runtime, id, EventKind::Ready); }
+    }
+}
+
+pub(crate) fn shutdown(runtime: &mut Runtime) {
+    for entry in runtime.state.interop.extensions.entries.clone().iter() {
+        if let Err(error) = entry.deactivate(runtime) { runtime.notify(error); }
+    }
+}
+
+pub(crate) fn changed(runtime: &mut Runtime, id: &str, kind: &EventKind) {
+    let entries = runtime.state.interop.extensions.entries.clone();
+    let subscribed: Vec<_> = entries.iter().filter(|entry| entry.subscribed(id)).collect();
+    for entry in subscribed { entry.event(runtime, id, kind.clone()); }
+}
+
+impl Registry {
+    pub(crate) fn native_count(&self) -> usize {
+        self.entries.iter().map(|entry| entry.activation.locked().workers.len()).sum()
+    }
+
+    pub(crate) fn awaiting(&self, id: &str) -> bool {
+        self.entries.iter().any(|entry| entry.activation.locked().awaiting.contains(id))
+    }
+
+    pub(crate) fn access(&self, owner: &str, session: &str) -> Result<omgui_base_api::delegation::AccessLevel, &'static str> {
+        let entry = self.active(owner).map_err(|_| "extension_disabled")?;
+        entry.activation.locked().policy.get(session).map(|(access, _)| *access).ok_or("extension_policy_unavailable")
+    }
+
+    pub(crate) fn paused(&self, id: &str) -> bool {
+        self.entries.iter().any(|entry| entry.activation.locked().policy.values().any(|(_, ids)| ids.iter().any(|child| child == id)))
+    }
+}
+
+pub(crate) fn hooks(runtime: &mut Runtime, session: &str, event: &str, data: Value) -> Vec<String> {
+    let mut contexts = Vec::new();
+    for entry in runtime.state.interop.extensions.entries.clone().iter() {
+        if entry.manifest.trust != Trust::Bundled || !entry.subscribed(session) { continue; }
+        match entry.hook(runtime, session, event, data.clone()) {
+            Ok(Value::String(text)) => contexts.push(text),
+            Ok(_) => {},
+            Err(error) => runtime.notify(error),
+        }
+    }
+    contexts
+}
+
+pub(crate) fn admit(runtime: &mut Runtime, owner: &str, session: &str, request: &str, program: bool) -> delegation::admission::Attempt {
+    use delegation::admission::{Attempt, PROGRAM_TASKS, SESSION_TASKS};
+    let Ok(entry) = runtime.state.interop.extensions.active(owner) else { return Attempt::Done; };
+    let room = runtime.state.admission.has_task_room(if program { PROGRAM_TASKS } else { SESSION_TASKS });
+    let data = serde_json::json!({"request":request,"room":room,"program":program});
+    match entry.hook(runtime, session, "admit", data) {
+        Ok(Value::String(result)) if result == "retry" => Attempt::Retry,
+        Ok(Value::String(result)) if result == "launched" => Attempt::Launched,
+        Err(error) => { runtime.notify(error); Attempt::Done }
+        _ => Attempt::Done,
+    }
+}
+
+pub(crate) fn card_owner(request: &str) -> Option<&str> {
+    request.strip_prefix("extension:").and_then(|s| s.split_once(':').map(|(id, _)| id))
+        .or_else(|| request.split_once("-incident:").map(|(owner, _)| owner))
+}
+
+pub(crate) fn answer_card(runtime: &mut Runtime, session: &str, decision: omgui_core_api::NodeId, answer: &omgui_harness_api::Answer, request: &str) -> Option<Result<(), String>> {
+    let owner = card_owner(request)?;
+    Some(runtime.state.interop.extensions.active(owner).and_then(|entry| {
+        let data = serde_json::json!({"decision":decision.0,"request":request,"values":answer.values,"by":answer.by,"reason":answer.reason});
+        entry.hook(runtime, session, "answer", data).map(drop)
+    }))
+}

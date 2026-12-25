@@ -14,12 +14,47 @@ const entry = JSON.stringify({
 function setup(native: Partial<SurfacesNative>, chooseFile: () => Promise<string | null>, confirmInput = async () => false) {
   const handlers = new Map<string, Handler>();
   const openExternal = mock.fn(async (_url: string) => {});
+  const openPath = mock.fn(async (_path: string) => '');
   registerSurfaces(<Args extends unknown[]>(request: Request<Args>, run: (window: BrowserWindow, ...args: Args) => Promise<unknown>) => {
     handlers.set(request.channel, async (window, ...args) => run(window, ...request.parse(args)));
-  }, native as SurfacesNative, '/data', {chooseFile, openExternal, confirmInput});
+  }, native as SurfacesNative, '/data', {chooseFile, openExternal, openPath, confirmInput});
   const call = (channel: string, ...args: unknown[]) => handlers.get(`omgui:${channel}`)!({} as BrowserWindow, ...args);
-  return {call, openExternal};
+  return {call, openExternal, openPath};
 }
+
+test('pages open in the default browser as web addresses, never as local files or other schemes', async () => {
+  const {call, openExternal} = setup({}, async () => null);
+  for (const url of ['example.com/a b', 'http://example.com', 'localhost:3000']) await call('surfacesOpenInBrowser', url);
+  assert.deepEqual(openExternal.mock.calls.map(c => c.arguments[0]),
+    ['https://example.com/a%20b', 'http://example.com/', 'http://localhost:3000/']);
+  for (const bad of ['file:///etc/passwd', 'javascript:alert(1)', 'vscode://open', 'mailto:me@example.com', ' ']) {
+    await assert.rejects(call('surfacesOpenInBrowser', bad));
+  }
+  assert.equal(openExternal.mock.callCount(), 3);
+});
+
+test('an HTML file opens in the default browser only when the tile has no browser of its own', async () => {
+  const surfacesOpenFile = mock.fn(async () => entry);
+  let browser: {label: string; sandbox: boolean} | null = null;
+  const surfacesSnapshot = async () => JSON.stringify({
+    revision: '1', browser, capture: 'screencast', virtualDisplayUnavailable: null, capturePending: false, open: [], available: [],
+  });
+  let chosen = '/home/me/page.HTML';
+  const {call, openPath} = setup({surfacesOpenFile, surfacesSnapshot}, async () => chosen);
+
+  assert.equal(await call('surfacesOpenFile', null), null);
+  assert.deepEqual(openPath.mock.calls.map(c => c.arguments), [['/home/me/page.HTML']]);
+  openPath.mock.mockImplementationOnce(async () => 'No application found');
+  await assert.rejects(call('surfacesOpenFile', null), /No application found/);
+
+  chosen = '/home/me/a.pdf';
+  await call('surfacesOpenFile', null);
+  browser = {label: 'Google Chrome', sandbox: true};
+  chosen = '/home/me/page.html';
+  await call('surfacesOpenFile', null);
+  assert.equal(openPath.mock.callCount(), 2);
+  assert.equal(surfacesOpenFile.mock.callCount(), 2);
+});
 
 test('files open only from the host dialog, with its path, and a cancelled dialog opens nothing', async () => {
   const surfacesOpenFile = mock.fn(async (_dir: string, _session: string | null, _path: string) => entry);

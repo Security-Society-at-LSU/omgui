@@ -1,12 +1,12 @@
-use omgui_util::LockExt;
-use omgui_util::error::{Errc, Error, Result};
+use omgui_util_api::LockExt;
+use omgui_util_api::error::{Errc, Error, Result};
 use std::path::Path;
 use std::sync::Mutex;
 
 use rusqlite::Connection;
 use serde::Serialize;
 
-omgui_util::str_enum! {
+omgui_util_api::str_enum! {
     pub Action { Read => "read", Write => "write", List => "list", Edit => "edit", Command => "command", Terminal => "terminal" }
 }
 
@@ -16,7 +16,7 @@ impl Action {
     }
 }
 
-omgui_util::str_enum! {
+omgui_util_api::str_enum! {
     pub Outcome { Ok => "ok", Error => "error", Refused => "refused", Denied => "denied", Cancelled => "cancelled", TimedOut => "timed_out" }
 }
 
@@ -41,7 +41,7 @@ CREATE INDEX IF NOT EXISTS remote_audit_session ON remote_audit (session_id, id)
 CREATE INDEX IF NOT EXISTS remote_audit_host ON remote_audit (host, id);";
 
 fn db(e: rusqlite::Error) -> Error {
-    Error::new(Errc::Io, format!("audit log: {e}"))
+    omgui_util_api::error::err(Errc::Io, format!("audit log: {e}"))
 }
 
 fn column<T: std::str::FromStr<Err = String>>(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<T> {
@@ -60,12 +60,11 @@ impl Audit {
         Self::open(Path::new(":memory:")).expect("an in-memory SQLite database opens")
     }
 
-    pub(crate) fn record(&self, r: &AuditRecord) -> Result<i64> {
+    pub(crate) fn record(&self, at_ms: i64, host: &str, session: &str, action: Action, target: &str, (outcome, detail): (Outcome, String)) -> Result<()> {
         let conn = self.0.locked();
         let sql = "INSERT INTO remote_audit (at_ms, host, session_id, action, target, outcome, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
-        let row = (r.at_ms, &r.host, &r.session_id, r.action.as_str(), &r.target, r.outcome.as_str(), &r.detail);
-        conn.prepare_cached(sql).and_then(|mut stmt| stmt.execute(row)).map_err(db)?;
-        Ok(conn.last_insert_rowid())
+        let row = (at_ms, host, session, action.as_str(), target, outcome.as_str(), detail);
+        conn.prepare_cached(sql).and_then(|mut stmt| stmt.execute(row)).map(drop).map_err(db)
     }
 
     pub fn query(&self, host: Option<&str>, limit: usize) -> Result<Vec<AuditRecord>> {

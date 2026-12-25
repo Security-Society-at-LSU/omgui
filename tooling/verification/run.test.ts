@@ -225,7 +225,7 @@ test('local repo.tooling retains a failing budget from the tooling test runner',
   write(packageFile, JSON.stringify({scripts: {'test:tooling': scripts['test:tooling']}}));
   symlinkSync(fileURLToPath(new URL('../../desktop/node_modules', import.meta.url)), join(root, 'desktop/node_modules'), 'junction');
   write('tooling/tsconfig.json', JSON.stringify({
-    compilerOptions: {noEmit: true, skipLibCheck: true, typeRoots: ['../desktop/node_modules/@types'], types: ['node']},
+    compilerOptions: {noEmit: true, allowJs: true, skipLibCheck: true, typeRoots: ['../desktop/node_modules/@types'], types: ['node']},
     files: ['sample.test.ts'],
   }));
   for (const file of ['tooling/driver/metric.mjs', 'tooling/verification/result-tests.ts']) {

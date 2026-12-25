@@ -6,17 +6,25 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-omgui-util.workspace = true
-omgui-trust = { path = "../omgui-trust" }
-process-wrap = { version = "10", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "creation-flags", "process-group"] }
+omgui-workload.workspace = true
+omgui-exec = { workspace = true, features = ["process"] }
+omgui-id.workspace = true
+omgui-util-api.workspace = true
+omgui-bus-api = { path = "../omgui-bus-api" }
+process-wrap = { version = "11", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "creation-flags", "process-group"] }
+scopeguard = "1"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["codec"] }
 futures.workspace = true
 data-encoding = "2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[dev-dependencies]
+omgui-trust = { path = "../omgui-trust" }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

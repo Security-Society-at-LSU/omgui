@@ -1,0 +1,1130 @@
+use omgui_base_api::delegation::AccessLevel;
+use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
+use omgui_harness_api::AvailabilityStatus;
+use omgui_account_api::{SignInMethod, SignInState};
+use omgui_harness::testing::acp::{END_TURN, NEW_SESSION, cancelled, exchange, prompt, seed_session, unverified};
+use omgui_core_api::{ElementKind as K, attr};
+use omgui_harness_antigravity as antigravity;
+use omgui_harness_antigravity::{HARNESS, launch_review};
+use omgui_engine::EngineAdapter;
+use omgui_harness_runtime::registry;
+use omgui_fs::testing::{fixture_file, fixture_tree, temporary_path};
+use omgui_harness::testing::{FakeProcess, WatchSink, delegated, refused, poll_until, allow_once, turn_done, waiting_decision};
+use omgui_util_api::error::{Errc, Error};
+use serde_json::{Value as Json, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+fn agent(dir: Option<&Path>, script: &str) -> (FakeProcess, Arc<dyn Adapter>) {
+    let fake = dir.map_or_else(|| FakeProcess::scripted(script), |dir| FakeProcess::install(dir, script).unwrap());
+    let adapter = (antigravity::BACKEND.build)(&Default::default(), Some(fake.executable().to_owned()));
+    (fake, adapter)
+}
+
+async fn start_error(script: &str) -> (FakeProcess, Error) {
+    let (fake, adapter) = agent(None, script);
+    let result = adapter.start(fake.config("app-1"), Arc::new(WatchSink::default())).await;
+    assert_eq!(fake.args(), ["acp"]);
+    (fake, result.err().expect("Antigravity should refuse to start"))
+}
+
+fn version_probe(version: &str) -> String {
+    exchange("initialize", "init", r#"{"protocolVersion":1,"agentInfo":{"version":"VERSION"}}"#.replace("VERSION", version))
+}
+
+#[tokio::test]
+async fn rejects_old_agy_before_creating_a_session() {
+    let (fake, error) = start_error(&version_probe("1.5.0")).await;
+    assert_eq!(error.code, Errc::Unsupported);
+    assert!(error.message.contains("1.5.1 or newer"));
+    let sent = fake.received();
+    let methods: Vec<_> = sent.iter().filter_map(|frame| frame["method"].as_str()).collect();
+    assert_eq!(methods, ["initialize"]);
+    assert_eq!(sent[0]["params"]["clientInfo"]["name"], "omgui");
+    let (old, new) = (AvailabilityStatus::Incompatible, AvailabilityStatus::Ready);
+    for (version, status) in [("v1.5.0", old), ("agy_acp_server_1.5.0", old), (" 1.5.0-beta.1 ", old), ("1.5.1", new), ("1.10.0", new)] {
+        let (fake, adapter) = agent(None, &version_probe(version));
+        let availability = adapter.availability().await;
+        assert_eq!((availability.status, availability.version), (status, None), "{version}");
+        assert_eq!(fake.args(), ["acp"]);
+    }
+}
+
+#[tokio::test]
+async fn a_session_auth_error_points_to_sign_in() {
+    let script = version_probe("1.5.1") + r#"< session/new new
+> {"jsonrpc":"2.0","id":{{new}},"error":{"code":-32000,"message":"Authentication required"}}
+"#;
+    let (_, error) = start_error(&script).await;
+    assert_eq!(error.code, Errc::Rejected);
+    assert!(error.message.contains("Models → Sign in"));
+    assert!(error.message.contains("agy acp --login"));
+}
+
+#[tokio::test]
+async fn account_status_comes_from_session_list() {
+    let script = r#"< initialize init
+> {"jsonrpc":"2.0","id":{{init}},"result":{"protocolVersion":1,"agentCapabilities":{}}}
+< session/list list
+> {"jsonrpc":"2.0","id":{{list}},RESPONSE}
+"#;
+    let unknown = "cannot check Antigravity sign-in: the harness rejected `request`: Method not found";
+    for (response, expected) in [
+        (r#""error":{"code":-32000,"message":"Authentication required"}"#, SignInState::SignedOut),
+        (r#""result":{"sessions":[]}"#, SignInState::SignedIn { method: SignInMethod::Other("unknown".into()), account: None }),
+        (r#""error":{"code":-32601,"message":"Method not found"}"#, SignInState::Unknown { reason: unknown.into() }),
+    ] {
+        let fake = FakeProcess::scripted(&script.replace("RESPONSE", response));
+        let account = (antigravity::BACKEND.account)(Some(fake.executable().to_owned())).unwrap();
+        assert_eq!(account.sign_in_state().await, expected);
+        assert_eq!(fake.args(), ["acp"]);
+        assert_eq!(fake.received()[1]["params"], serde_json::json!({}));
+    }
+}
+
+#[tokio::test]
+async fn all_delegated_access_levels_need_a_private_folder() {
+    let (fake, adapter) = agent(None, "");
+    assert!(adapter.delegation_access().is_empty(), "no grant is advertised before the executable is probed");
+    for access in AccessLevel::ALL {
+        let config = SessionConfig { delegated_access: Some(access), ..fake.config("child-1") };
+        let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("a delegated session needs a private folder");
+        assert_eq!(error.code, Errc::Unsupported);
+        assert!(error.message.starts_with("target_access_unsupported"), "{}", error.message);
+        assert!(fake.args().is_empty());
+    }
+}
+
+fn initialize(version: &str) -> String {
+    let init = r#"{"protocolVersion":1,"agentInfo":{"version":"VERSION"},"agentCapabilities":{}}"#;
+    exchange("initialize", "init", init.replace("VERSION", version))
+}
+
+fn offer_modes(modes: &str) -> String {
+    exchange("session/new", "new", format!(r#"{{"sessionId":"native-1","modes":{modes}}}"#))
+}
+
+const MODE_OK: &str = r#"> {"jsonrpc":"2.0","id":{{mode}},"result":{}}
+"#;
+const DEFAULT_MODES: &str = r#"{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"}]}"#;
+
+fn switch(mode: Option<&str>) -> String {
+    let mut script = String::from("< session/set_mode mode\n");
+    if let Some(mode) = mode {
+        let params = json!({"sessionId":"native-1","update":{"sessionUpdate":"current_mode_update","currentModeId":mode}});
+        script.push_str(&format!("> {{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{params}}}\n"));
+    }
+    script + MODE_OK
+}
+
+fn delegated_config(dir: &Path) -> SessionConfig {
+    let env = BTreeMap::from([("GEMINI_API_KEY".to_owned(), "from-config".to_owned()), ("GOOGLE_API_KEY".to_owned(), "from-config".to_owned()), ("OMGUI_DELEGATED".to_owned(), "kept".to_owned())]);
+    SessionConfig { env, ..delegated("child-1", dir, AccessLevel::Ask) }
+}
+
+fn modes_script(version: &str, modes: &str, switch: &str) -> String {
+    initialize(version) + &offer_modes(modes) + switch
+}
+
+fn loa_server() -> omgui_account_api::McpServerSpec {
+    omgui_account_api::McpServerSpec {
+        name: "loa".into(),
+        transport: omgui_account_api::McpTransport::Http {
+            url: "http://127.0.0.1:32123/loa".into(),
+            headers: BTreeMap::from([("Authorization".into(), "Bearer fixture".into())]),
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_downgraded_child_cannot_redelegate_the_original_grant() {
+    let modes = r#"{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}"#;
+    for (version, access, allow_unverified, allowed) in [
+        ("1.5.29", AccessLevel::Full, false, Some(true)),
+        ("1.5.29", AccessLevel::ReadOnly, false, Some(false)),
+        ("1.6.0", AccessLevel::Ask, true, Some(false)),
+        ("1.6.0", AccessLevel::Edits, false, None),
+        ("1.6.0", AccessLevel::Full, false, None),
+    ] {
+        let script = modes_script(version, modes, &switch(Some("default")));
+        let (fake, adapter) = agent(None, &script);
+        let mut config = delegated_config(fake.dir());
+        config.delegated_access = Some(access);
+        config.allow_unverified = allow_unverified;
+        if allow_unverified {
+            let _ = adapter.availability().await;
+            config.delegated_caveat = adapter.delegation_support().admit(access, true).unwrap();
+        }
+        config.mcp_servers.push(loa_server());
+        let Some(allowed) = allowed else {
+            unverified(&fake, adapter.as_ref(), config, "unverified").await;
+            continue;
+        };
+        let session = adapter.start(config, Arc::new(WatchSink::default())).await.unwrap();
+        let sent = fake.received();
+        let params = &sent.iter().find(|frame| frame["method"] == "session/new").unwrap()["params"];
+        let injected = params["mcpServers"].as_array().unwrap().iter().any(|server| server["name"] == "loa");
+        assert_eq!(injected, allowed, "{version} {access:?}");
+        session.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn caller_mode_requires_a_trusted_launch_choice_and_never_increases_on_updates() {
+    let modes = r#"{"currentModeId":"auto","availableModes":[{"id":"auto"},{"id":"default"}]}"#;
+    let turn = r#"< session/prompt prompt
+> {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-1","update":{"sessionUpdate":"current_mode_update","currentModeId":"auto"}}}
+> {"jsonrpc":"2.0","id":{{prompt}},"result":{"stopReason":"end_turn"}}
+"#;
+    for (choice, notice, expected) in [
+        (None, None, None),
+        (Some("auto"), None, Some("auto")),
+        (Some("auto"), Some("default"), Some("default")),
+        (Some("default"), None, Some("default")),
+        (Some("accept-edits"), None, None),
+    ] {
+        let set_mode = matches!(choice, Some("auto" | "default"));
+        let ack = if set_mode { switch(notice) } else { String::new() };
+        let script = modes_script("1.5.25", modes, &ack) + turn;
+        let dir = tempfile::tempdir().unwrap();
+        let config = SessionConfig { session_id: "root".into(), cwd: dir.path().to_owned(), approval_mode: choice.map(str::to_owned), ..Default::default() };
+        let (fake, sink, session) = launch(dir.path(), &script, config).await;
+        assert_eq!(session.delegation_approval_mode().as_deref(), expected);
+        session.send(prompt("Check")).await.unwrap();
+        sink.until("the prompt finished", turn_done).await;
+        assert_eq!(session.delegation_approval_mode().as_deref(), expected);
+        assert_eq!(session.effective_approval_mode().as_deref(), Some("auto"));
+        let sent = fake.received();
+        assert_eq!(sent.iter().find(|frame| frame["method"] == "session/set_mode").and_then(|frame| frame["params"]["modeId"].as_str()), choice.filter(|_| set_mode));
+        session.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_delegated_ask_session_gets_strict_settings_a_private_temp_and_the_ask_mode() {
+    let (dir, private) = temporary_path("private");
+    let (gemini, tmp) = (private.join("gemini"), private.join("tmp"));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("stale.txt"), "left over").unwrap();
+    let modes = r#"{"currentModeId":"plan","availableModes":[{"id":"plan","name":"Plan"},{"id":"default","name":"Default"}]}"#;
+    let (fake, _, session) = launch(dir.path(), &modes_script("1.5.25", modes, &switch(None)), delegated_config(dir.path())).await;
+
+    let gemini_arg = gemini.display().to_string();
+    assert_eq!(fake.args(), ["acp", "--gemini-dir", gemini_arg.as_str(), "--app-data-dir", "omgui-delegated"]);
+    assert_eq!(std::fs::read_to_string(gemini.join("omgui-delegated").join("settings.json")).unwrap(), r#"{"toolPermission":"strict"}"#);
+    assert!(std::fs::read_dir(&tmp).unwrap().next().is_none(), "the stale scratch file must be cleared");
+    let env = fake.env();
+    for key in ["TEMP", "TMP", "TMPDIR"] {
+        let value = env.get(key).unwrap_or_else(|| panic!("{key} is not set"));
+        assert_eq!(Path::new(value), tmp, "{key} must point to the private folder");
+    }
+    assert_eq!(env.get("OMGUI_DELEGATED").map(String::as_str), Some("kept"));
+    assert!(!env.contains_key("GEMINI_API_KEY") && !env.contains_key("GOOGLE_API_KEY"), "provider keys must not reach a delegated child");
+    let sent = fake.received();
+    let set_mode = sent.iter().find(|frame| frame["method"] == "session/set_mode").unwrap_or_else(|| panic!("no session/set_mode in {sent:?}"));
+    assert_eq!(set_mode["params"], json!({ "sessionId": "native-1", "modeId": "default" }));
+
+    session.shutdown().await.unwrap();
+    assert!(!tmp.exists(), "the scratch folder must go with the session");
+    assert!(gemini.join("omgui-delegated").join("settings.json").exists());
+}
+
+const MODE_DRIFT: &str = r#"< session/prompt REQUEST
+> {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-1","update":{"sessionUpdate":"current_mode_update","currentModeId":"auto"}}}
+< session/cancel
+> {"jsonrpc":"2.0","id":{{REQUEST}},"result":{"stopReason":"cancelled"}}
+"#;
+
+#[tokio::test]
+async fn a_delegated_ask_session_refuses_prompts_after_mode_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    let modes = r#"{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"auto","name":"Auto"}]}"#;
+    let script = modes_script("1.5.25", modes, &MODE_DRIFT.replace("REQUEST", "prompt"));
+    let (fake, sink, session) = launch(dir.path(), &script, delegated_config(dir.path())).await;
+    session.send(prompt("Go")).await.unwrap();
+    sink.until("the drift cancels the turn", cancelled).await;
+    session.wait_idle().await.unwrap();
+    let sent = fake.received();
+    assert!(sent.iter().any(|frame| frame["method"] == "session/cancel"), "a drifting mode interrupts the running turn");
+    let error = session.send(prompt("Go")).await.unwrap_err();
+    assert!(error.message.contains("required `default` mode"), "{}", error.message);
+    assert_eq!(fake.received().iter().filter(|frame| frame["method"] == "session/prompt").count(), 1, "the next prompt is rejected");
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_delegated_session_is_refused_below_agy_1_5_25() {
+    let (fake, adapter) = agent(None, &modes_script("1.5.24", DEFAULT_MODES, &switch(None)));
+    refused(adapter.as_ref(), delegated_config(fake.dir()), Errc::Unsupported, &["Update agy to 1.5.25 or newer"]).await;
+    assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"), "no session is created");
+}
+
+#[tokio::test]
+async fn a_delegated_session_needs_an_ask_first_default_mode() {
+    for (modes, offered) in [
+        (r#"{"currentModeId":"plan","availableModes":[{"id":"plan","name":"Plan"}]}"#, "it offers plan"),
+        (r#"{}"#, "it offers none"),
+    ] {
+        let (fake, adapter) = agent(None, &modes_script("1.5.25", modes, &switch(None)));
+        refused(adapter.as_ref(), delegated_config(fake.dir()), Errc::Unsupported, &["target_access_unsupported", offered]).await;
+    }
+}
+
+#[test]
+fn launch_review_walks_every_ancestor_with_its_level() {
+    let (outer, root) = temporary_path("repo");
+    let cwd = root.join("src").join("deep");
+    for dir in [cwd.join(".agents"), root.join(".agents"), outer.path().join(".agents"), root.join("src").join(".agents")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(cwd.join(".agents").join("hooks.json"), "cwd-hooks").unwrap();
+    std::fs::write(cwd.join(".agents").join("mcp_config.json"), "cwd-mcp").unwrap();
+    std::fs::write(root.join("src").join(".agents").join("hooks.json"), "src-hooks").unwrap();
+    std::fs::write(root.join(".agents").join("hooks.json"), "repo-hooks").unwrap();
+    std::fs::write(outer.path().join(".agents").join("mcp_config.json"), "outer-mcp").unwrap();
+
+    let outer = omgui_exec::paths::canonicalize(outer.path()).unwrap();
+    let files = launch_review(&cwd).unwrap();
+    let ours: Vec<_> = files.iter().filter(|file| file.path.starts_with(&outer)).map(|file| (file.level, file.content.as_str())).collect();
+    assert_eq!(ours, [(0, "cwd-hooks"), (0, "cwd-mcp"), (1, "src-hooks"), (2, "repo-hooks"), (3, "outer-mcp")]);
+}
+
+#[cfg(unix)]
+use std::os::unix::fs::{symlink as link_dir, symlink as link_file};
+#[cfg(windows)]
+use std::os::windows::fs::{symlink_dir as link_dir, symlink_file as link_file};
+
+fn invalid_review(cwd: &Path, expected: &[&str]) {
+    let error = launch_review(cwd).unwrap_err();
+    assert_eq!(error.code, Errc::InvalidArgument);
+    for text in expected {
+        assert!(error.message.contains(text), "expected {text:?} in {error}");
+    }
+}
+
+#[test]
+fn launch_review_refuses_a_linked_agents_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = fixture_tree(dir.path().join("elsewhere"));
+    std::fs::write(target.join("hooks.json"), "{}").unwrap();
+    let cwd = fixture_tree(dir.path().join("work"));
+    if link_dir(&target, cwd.join(".agents")).is_ok() {
+        invalid_review(&cwd, &[".agents"]);
+    }
+}
+
+#[test]
+fn launch_review_refuses_a_linked_startup_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = fixture_file(dir.path().join("elsewhere.json"), "{}");
+    let cwd = dir.path().join("work");
+    let agents = fixture_tree(cwd.join(".agents"));
+    if link_file(&target, agents.join("hooks.json")).is_ok() {
+        invalid_review(&cwd, &["hooks.json"]);
+    }
+}
+
+#[test]
+fn launch_review_refuses_an_oversize_startup_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let agents = fixture_tree(dir.path().join(".agents"));
+    std::fs::write(agents.join("hooks.json"), "x".repeat(64 * 1024)).unwrap();
+    let cwd = omgui_exec::paths::canonicalize(dir.path()).unwrap();
+    let files = launch_review(&cwd).unwrap();
+    assert_eq!(files.iter().filter(|file| file.path.starts_with(&cwd)).map(|file| file.content.len()).collect::<Vec<_>>(), [64 * 1024], "a file at the limit is shown in full");
+
+    std::fs::write(agents.join("hooks.json"), "x".repeat(64 * 1024 + 1)).unwrap();
+    invalid_review(&cwd, &["hooks.json", "65537"]);
+}
+
+#[tokio::test]
+async fn a_delegated_session_never_writes_through_the_client_or_runs_terminals() {
+    let script = modes_script("1.5.25", DEFAULT_MODES, "") + r#"> {"jsonrpc":"2.0","id":"w1","method":"fs/write_text_file","params":{"sessionId":"native-1","path":"written.txt","content":"boom"}}
+< w1
+> {"jsonrpc":"2.0","id":"t1","method":"terminal/create","params":{"sessionId":"native-1","command":"touch","args":["touched.txt"]}}
+< t1
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, _, session) = launch(dir.path(), &script, delegated_config(dir.path())).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut sent = Vec::new();
+    poll_until(20, || {
+        sent = fake.received();
+        let replied = ["w1", "t1"].iter().all(|id| sent.iter().any(|frame| frame["id"] == **id));
+        assert!(replied || tokio::time::Instant::now() < deadline, "timed out waiting for the refused client actions: {sent:?}");
+        replied
+    }).await;
+    assert_eq!(sent[0]["params"]["clientCapabilities"], json!({ "fs": { "readTextFile": true, "writeTextFile": false }, "terminal": false }));
+    for id in ["w1", "t1"] {
+        let frame = sent.iter().find(|frame| frame["id"] == id).unwrap_or_else(|| panic!("no reply to {id}: {sent:?}"));
+        assert_eq!(frame["error"]["code"], -32601, "{frame}");
+        assert!(frame.get("result").is_none(), "{frame}");
+    }
+    session.shutdown().await.unwrap();
+    assert!(!dir.path().join("written.txt").exists() && !dir.path().join("touched.txt").exists());
+}
+
+#[tokio::test]
+async fn a_delegated_session_needs_a_verifiable_release_version() {
+    let version = |version| modes_script(version, DEFAULT_MODES, &switch(None));
+    let no_version = r#"< initialize init
+> {"jsonrpc":"2.0","id":{{init}},"result":{"protocolVersion":1,"agentCapabilities":{}}}
+"#;
+    for (name, script, accepted) in [
+        ("missing", no_version.to_owned(), false),
+        ("malformed", version("not-a-version"), false),
+        ("prerelease", version("1.5.25-beta"), false),
+        ("nonsense separated", version("1 nonsense 5 nonsense 25"), false),
+        ("empty", version(""), false),
+        ("extra segment", version("1.5.25.1"), false),
+        ("build metadata", version("1.5.25+build"), true),
+        ("whitespace and build", version("  1.5.25+build.7 "), true),
+        ("prefixed", version("agy_acp_server_1.5.25"), true),
+        ("v prefix", version("v1.5.25"), true),
+    ] {
+        let (fake, adapter) = agent(None, &script);
+        let started = adapter.start(delegated_config(fake.dir()), Arc::new(WatchSink::default())).await;
+        if accepted {
+            started.unwrap_or_else(|error| panic!("{name} must be accepted: {error}")).shutdown().await.unwrap();
+        } else {
+            let error = started.err().unwrap_or_else(|| panic!("{name} must be refused"));
+            assert_eq!(error.code, Errc::Unsupported, "{name}");
+            assert!(error.message.contains("Couldn't verify the agy version"), "{name}: {}", error.message);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_delegated_resume_is_refused_when_startup_files_would_run() {
+    let script = r#"< initialize init
+> {"jsonrpc":"2.0","id":{{init}},"result":{"protocolVersion":1,"agentInfo":{"version":"1.5.25"},"agentCapabilities":{"loadSession":true}}}
+< session/load load
+> {"jsonrpc":"2.0","id":{{load}},"result":{"modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"}]}}}
+"#;
+    for (access, with_files) in [(AccessLevel::Ask, true), (AccessLevel::Ask, false), (AccessLevel::ReadOnly, true), (AccessLevel::ReadOnly, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = fixture_tree(dir.path().join("work"));
+        if with_files {
+            std::fs::create_dir_all(cwd.join(".agents")).unwrap();
+            std::fs::write(cwd.join(".agents").join("hooks.json"), "{}").unwrap();
+        }
+        let fixture = if access == AccessLevel::ReadOnly { script.to_owned() + &switch(Some("default")) } else { script.to_owned() };
+        let (fake, adapter) = agent(Some(dir.path()), &fixture);
+        let sink = Arc::new(WatchSink::default());
+        seed_session(&sink.inner, "child-1", HARNESS, false);
+        let private = dir.path().join("private");
+        let config = SessionConfig { cwd, ..delegated("child-1", dir.path(), access) };
+        let resumed = adapter.resume(config, &sink.inner.dom(), sink.clone()).await;
+        if with_files {
+            let error = resumed.err().expect("startup files must refuse a delegated resume");
+            assert_eq!(error.code, Errc::Unsupported);
+            let code = if access == AccessLevel::ReadOnly { "read_only_startup_files" } else { "launch_review_required" };
+            assert!(error.message.starts_with(code), "{error}");
+            assert!(fake.args().is_empty(), "nothing is launched");
+            assert!(!private.join("gemini").exists() && !private.join("tmp").exists(), "settings and scratch stay untouched");
+        } else {
+            resumed.unwrap().shutdown().await.unwrap();
+            assert_eq!(fake.args()[0], "acp");
+            if access == AccessLevel::ReadOnly {
+                let sent = fake.received();
+                assert_eq!(sent[0]["params"]["clientCapabilities"]["fs"], json!({"readTextFile":false,"writeTextFile":false}));
+                assert_eq!(sent.iter().find(|frame| frame["method"] == "session/load").unwrap()["params"]["mcpServers"], json!([]));
+            }
+        }
+    }
+}
+
+fn run_script() -> String { initialize("1.5.1") + NEW_SESSION }
+
+struct RateCase {
+    state: PathBuf,
+    fake: FakeProcess,
+    adapter: EngineAdapter<omgui_acp::AcpMapper>,
+}
+
+impl RateCase {
+    fn new(script: &str, gap_secs: u64) -> Self {
+        let fake = FakeProcess::scripted(script);
+        let state = fake.dir().join("agy-rate");
+        let guard = antigravity::RateGuard::with_timing(&state, Duration::from_secs(gap_secs), Duration::from_secs(900));
+        let adapter = EngineAdapter::new(&antigravity::DIALECT, fake.executable()).with_guard(Arc::new(guard));
+        Self { state, fake, adapter }
+    }
+
+    fn stopped() -> Self {
+        let case = Self::new(&run_script(), 1);
+        std::fs::create_dir_all(&case.state).unwrap();
+        std::fs::write(case.state.join("STOP"), "2026-01-01").unwrap();
+        case
+    }
+
+    async fn refused(&self, config: SessionConfig, code: Errc) -> Error {
+        let error = self.adapter.start(config, Arc::<WatchSink>::default()).await.err().expect("launch must be refused");
+        assert_eq!(error.code, code);
+        assert!(self.fake.args().is_empty(), "agy must not run");
+        assert!(log_lines(&self.state).is_empty(), "a refused launch is not logged");
+        error
+    }
+
+    async fn start(&self) -> Result<Box<dyn HarnessSession>, Error> {
+        self.adapter.start(self.fake.config("app-1"), Arc::new(WatchSink::default())).await
+    }
+}
+
+fn log_lines(state: &Path) -> Vec<String> {
+    std::fs::read_to_string(state.join("runs.log")).unwrap_or_default().lines().map(str::to_owned).collect()
+}
+
+async fn wait_for_file(path: &Path, what: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    poll_until(20, || {
+        let found = path.exists();
+        assert!(found || tokio::time::Instant::now() < deadline, "timed out waiting for {what} at {}", path.display());
+        found
+    }).await;
+}
+
+#[tokio::test]
+async fn a_stopped_account_refuses_a_launch_before_spawning_agy() {
+    let case = RateCase::stopped();
+    let error = case.refused(case.fake.config("app-1"), Errc::Rejected).await;
+    let stop = case.state.join("STOP").display().to_string();
+    assert!(error.message.contains("Antigravity is stopped after a possible account problem") && error.message.contains(&stop), "{}", error.message);
+}
+
+#[tokio::test]
+async fn a_stopped_account_refuses_a_delegated_launch_too() {
+    let case = RateCase::stopped();
+    case.refused(delegated_config(case.fake.dir()), Errc::Rejected).await;
+}
+
+#[tokio::test]
+async fn a_future_cooldown_refuses_and_a_past_one_launches() {
+    let case = RateCase::new(&run_script(), 1);
+    std::fs::create_dir_all(&case.state).unwrap();
+    let future = omgui_util_api::time::now_secs() + 600;
+    std::fs::write(case.state.join("cooldown"), future.to_string()).unwrap();
+    let error = case.refused(case.fake.config("app-1"), Errc::Busy).await;
+    assert!(error.message.contains("paused after repeated rate limiting"), "{}", error.message);
+
+    std::fs::write(case.state.join("cooldown"), (omgui_util_api::time::now_secs() - 1).to_string()).unwrap();
+    case.start().await.expect("a past cooldown allows the launch").shutdown().await.unwrap();
+    assert_eq!(case.fake.args(), ["acp"]);
+    assert_eq!(log_lines(&case.state).len(), 1);
+}
+
+#[tokio::test]
+async fn ordinary_stderr_echoes_never_write_stop() {
+    let script = format!("stderr the README says the terms of service were updated\n{}", run_script());
+    let case = RateCase::new(&script, 1);
+    let session = case.start().await.unwrap();
+    let stderr_seen = std::time::Instant::now();
+    poll_until(20, || case.state.join("runs.log").exists() && stderr_seen.elapsed() >= Duration::from_millis(300)).await;
+    assert!(!case.state.join("STOP").exists(), "a README excerpt in stderr is not an account problem");
+    session.shutdown().await.unwrap();
+    assert!(!case.state.join("STOP").exists(), "shutdown must not rescan the session's stderr");
+}
+
+#[tokio::test]
+async fn a_stop_cleared_during_a_session_stays_cleared() {
+    let script = run_script() + "stderr ERROR: account is suspended\n";
+    let case = RateCase::new(&script, 1);
+    let session = case.start().await.unwrap();
+    std::fs::write(case.state.join("STOP"), "written by the wrapper").unwrap();
+    std::fs::remove_file(case.state.join("STOP")).unwrap();
+    session.shutdown().await.unwrap();
+    assert!(!case.state.join("STOP").exists(), "closing a session must not rescan its stderr");
+}
+
+#[tokio::test]
+async fn an_account_problem_before_setup_finishes_writes_stop() {
+    let script = "stderr ERROR: your account is suspended\nexit 1\n";
+    let case = RateCase::new(script, 1);
+    let error = case.start().await.err().expect("the process exits before setup");
+    assert!(matches!(error.code, Errc::Closed | Errc::Rejected), "{error:?}");
+    wait_for_file(&case.state.join("STOP"), "STOP after a startup account problem").await;
+    assert!(!std::fs::read_to_string(case.state.join("STOP")).unwrap().is_empty(), "STOP records when it was written");
+}
+
+#[tokio::test]
+async fn a_later_startup_crash_still_writes_stop_on_the_same_adapter() {
+    let case = RateCase::new(&run_script(), 1);
+    case.start().await.unwrap().shutdown().await.unwrap();
+    assert!(!case.state.join("STOP").exists(), "a successful session writes no STOP");
+
+    std::fs::write(case.fake.dir().join("script"), "stderr ERROR: your account is suspended\nexit 1\n").unwrap();
+    case.start().await.err().expect("the second startup fails");
+    wait_for_file(&case.state.join("STOP"), "STOP after the second child's startup crash").await;
+}
+
+#[tokio::test]
+async fn json_rpc_errors_write_the_shared_state() {
+    let before = omgui_util_api::time::now_secs();
+    let script = initialize("1.5.1") + r#"< session/new new
+> {"jsonrpc":"2.0","id":{{new}},"error":{"code":429,"message":"quota exceeded"}}
+"#;
+    let case = RateCase::new(&script, 1);
+    case.start().await.err().expect("session/new fails");
+    wait_for_file(&case.state.join("cooldown"), "a cooldown after a 429 response").await;
+    let cooldown: u64 = std::fs::read_to_string(case.state.join("cooldown")).unwrap().trim().parse().unwrap();
+    assert!((before + 850..=before + 950).contains(&cooldown), "cooldown {cooldown} should be about 900 seconds after {before}");
+    assert!(!case.state.join("STOP").exists(), "rate limiting is not an account problem");
+
+    for (error, stop) in [
+        (r#"{"code":-32001,"message":"failed","data":{"reason":"terms of service"}}"#, true),
+        (r#"{"code":-32001,"message":"your account is locked"}"#, true),
+        (r#"{"code":-32002,"message":"resource has been exhausted"}"#, false),
+    ] {
+        let script = script.replace(r#"{"code":429,"message":"quota exceeded"}"#, error);
+        let case = RateCase::new(&script, 1);
+        case.start().await.err().expect("session/new fails");
+        let written = case.state.join(if stop { "STOP" } else { "cooldown" });
+        wait_for_file(&written, "the shared state write").await;
+        assert_eq!(case.state.join("STOP").exists(), stop, "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_probe_with_stop_present_writes_nothing() {
+    let case = RateCase::stopped();
+    let env = registry::HarnessEnv { agy_rate_dir: case.state.clone(), ..Default::default() };
+    let adapter = (antigravity::BACKEND.build)(&env, Some(case.fake.executable().to_owned()));
+    let availability = adapter.availability().await;
+    assert_eq!(availability.status, AvailabilityStatus::Ready, "{availability:?}");
+    assert!(!case.state.join("runs.log").exists(), "a probe takes no run slot");
+    assert_eq!(std::fs::read_to_string(case.state.join("STOP")).unwrap(), "2026-01-01", "a probe doesn't rewrite STOP");
+    assert_eq!(case.fake.args(), ["acp"]);
+}
+
+#[tokio::test]
+async fn each_launch_is_logged_and_a_quick_second_launch_waits() {
+    let case = RateCase::new(&run_script(), 3);
+    let before = omgui_util_api::time::now_secs() as i64;
+    case.start().await.unwrap().shutdown().await.unwrap();
+    let first = log_lines(&case.state);
+    assert_eq!(first.len(), 1, "{first:?}");
+    let epoch: i64 = first[0].split_whitespace().next().unwrap().parse().unwrap();
+    assert!(first[0].ends_with(" omgui"));
+    assert!((before..=before + 30).contains(&epoch), "the log keeps the wrapper's epoch-seconds format: {first:?}");
+
+    case.start().await.unwrap().shutdown().await.unwrap();
+    let lines = log_lines(&case.state);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let second: i64 = lines[1].split_whitespace().next().unwrap().parse().unwrap();
+    assert!(second >= epoch + 3, "the second start is at least one gap after the first: {lines:?}");
+}
+
+#[tokio::test]
+async fn two_launches_are_serialized_by_the_state_lock() {
+    let case = RateCase::new(&run_script(), 2);
+    let (first, second) = tokio::join!(case.start(), case.start());
+    let (first, second) = (first.unwrap(), second.unwrap());
+    let lines = log_lines(&case.state);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let epochs: Vec<i64> = lines.iter().map(|line| line.split_whitespace().next().unwrap().parse().unwrap()).collect();
+    assert!(epochs[1] >= epochs[0] + 2, "the second launch waits for the gap: {lines:?}");
+    assert!(!case.state.join("lock").exists(), "the lock is released");
+    first.shutdown().await.unwrap();
+    second.shutdown().await.unwrap();
+}
+
+fn seed_recent_start(state: &Path) {
+    std::fs::create_dir_all(state).unwrap();
+    std::fs::write(state.join("runs.log"), format!("{} omgui\n", omgui_util_api::time::now_secs())).unwrap();
+}
+
+#[tokio::test]
+async fn a_stop_created_during_the_wait_blocks_the_launch() {
+    let case = RateCase::new(&run_script(), 2);
+    seed_recent_start(&case.state);
+    let write_stop = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        std::fs::write(case.state.join("STOP"), "written while waiting").unwrap();
+    };
+    let (waited, ()) = tokio::join!(case.start(), write_stop);
+    let error = waited.err().expect("STOP written during the wait blocks the launch");
+    assert_eq!(error.code, Errc::Rejected);
+    assert_eq!(log_lines(&case.state).len(), 1, "the blocked launch is not logged");
+    assert!(!case.state.join("lock").exists(), "the lock is released");
+}
+
+#[tokio::test]
+async fn a_cancelled_waiter_appends_nothing() {
+    let case = RateCase::new(&run_script(), 2);
+    seed_recent_start(&case.state);
+    let waited = tokio::time::timeout(Duration::from_millis(400), case.start()).await;
+    assert!(waited.is_err(), "the waiting launch never finishes before the timeout drops it");
+    assert_eq!(log_lines(&case.state).len(), 1, "a cancelled waiter writes no run line");
+    assert!(!case.state.join("lock").exists(), "cancelling releases the lock");
+}
+
+const POLICY_TURN: &str = r#"< session/prompt prompt
+> {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Policy probe","name":"NAME","kind":"KIND","rawInput":ARGS}}}
+> {"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"native-1","toolCall":{"toolCallId":"t1","title":"Policy probe","name":"NAME","kind":"KIND","rawInput":ARGS},"options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}
+< p1
+"#;
+
+fn policy_script(version: &str, name: &str, kind: &str, args: &Json) -> String {
+    let turn = POLICY_TURN.replace("NAME", name).replace("KIND", kind).replace("ARGS", &args.to_string());
+    modes_script(version, DEFAULT_MODES, &turn) + END_TURN
+}
+
+type PolicySession = (FakeProcess, Arc<WatchSink>, Box<dyn HarnessSession>);
+
+async fn launch(dir: &Path, script: &str, config: SessionConfig) -> PolicySession {
+    let (fake, adapter) = agent(Some(dir), script);
+    let (sink, session) = WatchSink::start(adapter.as_ref(), config).await;
+    (fake, sink, session)
+}
+
+enum Approval {
+    Pending,
+    Manual,
+    Automatic(&'static str),
+}
+
+async fn check_policy(access: AccessLevel, expected: Approval, script: impl FnOnce(&Path) -> String) {
+    let dir = tempfile::tempdir().unwrap();
+    exercise_policy(dir.path(), delegated("child-1", dir.path(), access), &script(dir.path()), expected).await;
+}
+
+async fn exercise_policy(dir: &Path, config: SessionConfig, script: &str, expected: Approval) {
+    let (fake, sink, session) = launch(dir, script, config).await;
+    session.send(prompt("Go")).await.unwrap();
+    if !matches!(expected, Approval::Automatic(_)) {
+        let decision = sink.wait_map("the permission", waiting_decision).await;
+        assert!(reply(&fake, "p1").is_none(), "permission must wait for the user");
+        if matches!(expected, Approval::Pending) {
+            return session.shutdown().await.unwrap();
+        }
+        session.answer(decision, allow_once("owner")).await.unwrap();
+    }
+    sink.until("the turn's end", turn_done).await;
+    assert_eq!(reply(&fake, "p1").unwrap()["result"]["outcome"], json!({ "optionId": "allow", "outcome": "selected" }));
+    if let Approval::Automatic(rule) = expected {
+        let dom = sink.inner.dom();
+        assert!(waiting_decision(&dom).is_none(), "nothing waits for the user");
+        let decision = dom.iter().find(|node| node.kind == K::Decision).expect("the audit record");
+        assert_eq!(decision.str_attr(attr::STATUS), Some("answered"));
+        assert_eq!(decision.str_attr(attr::BY), Some("antigravity-policy"));
+        assert_eq!(decision.attr(attr::ANSWER).unwrap().str_items().collect::<Vec<_>>(), [omgui_core_api::answer::ALLOW_ONCE]);
+        let reason = decision.str_attr(attr::REASON).unwrap();
+        assert!(reason.contains("Auto-approved") && reason.contains(rule), "{reason}");
+    }
+    session.shutdown().await.unwrap();
+}
+
+fn write_script(version: &str, path: PathBuf) -> String {
+    policy_script(version, "write_file", "edit", &json!({ "Path": path, "Content": "hi" }))
+}
+
+fn reply(fake: &FakeProcess, id: &str) -> Option<Json> {
+    fake.received().into_iter().find(|frame| frame["id"] == id)
+}
+
+#[tokio::test]
+async fn read_only_approves_workspace_reads_and_denies_mutations_without_prompting() {
+    let dir = tempfile::tempdir().unwrap();
+    let inside = fixture_file(dir.path().join("inside.txt"), "original");
+    let script = policy_script("1.5.25", "read_file", "read", &json!({ "Path": inside }));
+    let setup = script.strip_suffix(END_TURN).unwrap();
+    let permission = |id: &str, tool: &str, reject: bool| {
+        let mut options = vec![json!({"optionId":"allow","name":"Allow once","kind":"allow_once"})];
+        if reject { options.push(json!({"optionId":"reject","name":"Reject","kind":"reject_once"})); }
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{
+            "sessionId":"native-1","toolCall":{"toolCallId":id,"name":tool,"rawInput":{"Path":inside,"Content":"changed"}},"options":options
+        }});
+        format!("> {request}\n< {id}\n")
+    };
+    let setup = setup.replacen("< session/new new\n", &format!("< session/new new\n{}", permission("early", "read_file", true)), 1);
+    let setup = setup.replacen("< session/prompt prompt", &format!("{}< session/prompt prompt", switch(Some("default"))), 1);
+    let mut script = format!("{setup}{}{}{}", permission("write", "write_file", true),
+        permission("mcp", "mcp__workspace__apply", true), permission("command", "run_command", false));
+    for (id, method) in [("direct-write", "fs/write_text_file"), ("direct-read", "fs/read_text_file")] {
+        let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":{"sessionId":"native-1","path":inside,"content":"changed"}});
+        script.push_str(&format!("> {frame}\n< {id}\n"));
+    }
+    script.push_str(END_TURN);
+    script.push_str(&MODE_DRIFT.replace("REQUEST", "drift"));
+    let (fake, sink, session) = launch(dir.path(), &script, SessionConfig { delegated_access: Some(AccessLevel::ReadOnly), ..delegated_config(dir.path()) }).await;
+    session.send(prompt("Check")).await.unwrap();
+    sink.until("the turn's end", turn_done).await;
+    let outcome = |id| reply(&fake, id).unwrap()["result"]["outcome"].clone();
+    assert_eq!(outcome("p1"), json!({"optionId":"allow","outcome":"selected"}));
+    let dom = sink.inner.dom();
+    for (id, rule) in [("early", "read-only-session"), ("write", "read-only-tool"), ("mcp", "read-only-tool"), ("command", "read-only-tool")] {
+        assert_eq!(outcome(id), if id == "command" { json!({"outcome":"cancelled"}) } else { json!({"optionId":"reject","outcome":"selected"}) });
+        let decision = dom.iter().find(|node| node.kind == K::Decision && node.str_attr(attr::REQUEST_ID) == Some(id)).unwrap();
+        assert_eq!(decision.str_attr(attr::STATUS), Some("answered"));
+        assert_eq!(decision.str_attr(attr::BY), Some("antigravity-policy"));
+        assert_eq!(decision.attr(attr::ANSWER).unwrap().str_items().collect::<Vec<_>>(), [omgui_core_api::answer::DENY]);
+        assert!(decision.str_attr(attr::REASON).unwrap().contains(rule));
+    }
+    for id in ["direct-write", "direct-read"] { assert!(reply(&fake, id).unwrap()["error"].is_object(), "{id}"); }
+    assert_eq!(std::fs::read_to_string(inside).unwrap(), "original");
+    assert!(waiting_decision(&dom).is_none());
+    session.wait_idle().await.unwrap();
+    session.send(prompt("Check again")).await.unwrap();
+    sink.until("the mode drift cancels the second turn", cancelled).await;
+    session.wait_idle().await.unwrap();
+    assert!(session.send(prompt("Check again")).await.unwrap_err().message.contains("outside default mode"));
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn read_only_refuses_unverified_versions_conflicting_modes_and_startup_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = SessionConfig { delegated_access: Some(AccessLevel::ReadOnly), ..delegated_config(dir.path()) };
+    let (fake, adapter) = agent(Some(dir.path()), &policy_script("1.6.0", "read_file", "read", &json!({})));
+    unverified(&fake, adapter.as_ref(), config.clone(), "unverified").await;
+    let mut opt_in = config.clone();
+    opt_in.allow_unverified = true;
+    opt_in.delegated_caveat = Some(antigravity::support(omgui_harness_runtime::qualification::Os::current(), "1.6.0").admit(AccessLevel::ReadOnly, true).unwrap().unwrap());
+    let session = adapter.start(opt_in, Arc::new(WatchSink::default())).await.unwrap();
+    session.shutdown().await.unwrap();
+
+    let modes = r#"{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"auto"}]}"#;
+    let (_, adapter) = agent(Some(dir.path()), &modes_script("1.5.25", modes, &switch(Some("auto"))));
+    assert!(adapter.availability().await.is_ready());
+    refused(adapter.as_ref(), config.clone(), Errc::Unsupported, &["default mode for read-only delegation"]).await;
+
+    std::fs::create_dir(dir.path().join(".agents")).unwrap();
+    std::fs::write(dir.path().join(".agents/hooks.json"), "{}").unwrap();
+    let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().unwrap();
+    assert!(error.message.starts_with("read_only_startup_files"), "{error}");
+}
+
+#[tokio::test]
+async fn edits_auto_approves_a_workspace_write_with_a_settled_record() {
+    check_policy(AccessLevel::Edits, Approval::Automatic("workspace-write"), |dir| write_script("1.5.25", dir.join("inside.txt"))).await;
+}
+
+#[tokio::test]
+async fn edits_asks_about_a_write_outside_the_workspace() {
+    let outside = tempfile::tempdir().unwrap();
+    check_policy(AccessLevel::Edits, Approval::Manual, |_| write_script("1.5.25", outside.path().join("escape.txt"))).await;
+}
+
+#[tokio::test]
+async fn edits_asks_before_running_a_command_but_full_answers_the_allow_list() {
+    let command = |_: &Path| policy_script("1.5.25", "run_command", "execute", &json!({ "CommandLine": "cargo test", "WaitMsBeforeAsync": 100 }));
+    for (access, expected) in [(AccessLevel::Edits, Approval::Manual), (AccessLevel::Full, Approval::Automatic("allow-list"))] {
+        check_policy(access, expected, command).await;
+    }
+}
+
+#[tokio::test]
+async fn full_asks_about_an_mcp_tool() {
+    check_policy(AccessLevel::Full, Approval::Pending, |dir| {
+        policy_script("1.5.25", "mcp_probe_create_marker", "other", &json!({ "path": dir.join("marker") }))
+    }).await;
+}
+
+#[tokio::test]
+async fn a_release_newer_than_verified_refuses_edits_and_full_without_opt_in_and_runs_ask_strictly() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script("1.6.0", dir.path().join("inside.txt"));
+    for access in [AccessLevel::ReadOnly, AccessLevel::Edits, AccessLevel::Full] {
+        let (fake, adapter) = agent(Some(dir.path()), &script);
+        let sink = unverified(&fake, adapter.as_ref(), delegated("child-1", dir.path(), access), "unverified").await;
+        assert!(sink.inner.with_dom(|dom| dom.iter().all(|node| !(node.kind == K::Ext && node.str_attr(attr::TYPE) == Some("notice")))));
+    }
+    let caveat = antigravity::support(omgui_harness_runtime::qualification::Os::current(), "1.6.0").admit(AccessLevel::Ask, true).unwrap();
+    let config = SessionConfig { allow_unverified: true, delegated_caveat: caveat, ..delegated("child-1", dir.path(), AccessLevel::Ask) };
+    exercise_policy(dir.path(), config, &script, Approval::Pending).await;
+}
+
+#[tokio::test]
+async fn an_unverified_release_is_unverified_per_level_until_a_candidate_qualifies_it() {
+    use omgui_harness_runtime::LevelStatus;
+    let _lock = CANDIDATE_LOCK.lock().await;
+    let modes = r#"{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}"#;
+    let (fake, adapter) = agent(None, &modes_script("1.6.2", modes, &switch(None)));
+    assert!(adapter.availability().await.is_ready());
+    assert!(adapter.delegation_access().is_empty(), "an unverified release does not project as verified");
+    assert!(adapter.can_be_delegation_target());
+    let support = adapter.delegation_support();
+    let os = if cfg!(windows) { "Windows" } else if cfg!(target_os = "macos") { "MacOS" } else if cfg!(target_os = "linux") { "Linux" } else { "an unrecognized OS" };
+    for level in AccessLevel::ALL {
+        let expected = if level == AccessLevel::Full {
+            format!("Antigravity 1.6.2 on {os}: native auto mode may run commands beyond OMGUI's allowlist; not verified")
+        } else {
+            format!("Antigravity 1.6.2 on {os}: delegated enforcement not verified")
+        };
+        assert_eq!(support.status(level), &LevelStatus::Unverified { caveat: expected, effective: level }, "{level:?}");
+    }
+    assert!(support.allowed(false).is_empty());
+    assert_eq!(support.allowed(true), AccessLevel::ALL);
+    for access in AccessLevel::ALL {
+        let config = SessionConfig { delegated_access: Some(access), ..delegated_config(fake.dir()) };
+        unverified(&fake, adapter.as_ref(), config, "enable unverified access levels").await;
+    }
+
+    let _candidate = candidate("1.6.2", false, "#1294 (test)");
+    let (fake, adapter) = agent(None, &modes_script("1.6.2", modes, &switch(None)));
+    assert!(adapter.availability().await.is_ready());
+    assert_eq!(adapter.delegation_access(), &AccessLevel::ALL, "a candidate qualification advertises its levels");
+    assert!(adapter.can_be_delegation_target());
+    let session = adapter.start(delegated_config(fake.dir()), Arc::new(WatchSink::default())).await.unwrap();
+    assert!(fake.received().iter().any(|frame| frame["method"] == "session/new"));
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ask_access_never_auto_approves_a_write() {
+    check_policy(AccessLevel::Ask, Approval::Pending, |dir| write_script("1.5.25", dir.join("inside.txt"))).await;
+}
+
+const EARLY_REQUEST: &str = r#"> {"jsonrpc":"2.0","id":"early","method":"session/request_permission","params":{"sessionId":"native-1","toolCall":{"toolCallId":"t1","title":"Policy probe","name":"write_file","kind":"edit","rawInput":ARGS},"options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}
+"#;
+
+#[tokio::test]
+async fn a_permission_before_the_session_is_established_waits_for_the_user() {
+    let (dir, inside) = temporary_path("inside.txt");
+    let request = EARLY_REQUEST.replace("ARGS", &json!({ "Path": inside, "Content": "hi" }).to_string());
+    let script = initialize("1.5.25") + &request + &offer_modes(DEFAULT_MODES);
+    let (fake, sink, session) = launch(dir.path(), &script, delegated("child-1", dir.path(), AccessLevel::Edits)).await;
+    let decision = sink.wait_map("the early permission", waiting_decision).await;
+    assert_eq!(sink.inner.dom().iter().find(|node| node.kind == K::Decision).unwrap().id, decision);
+    assert!(reply(&fake, "early").is_none(), "auto-approval must not answer before the native session id exists");
+    assert_eq!(sink.inner.dom().get(decision).unwrap().str_attr(attr::STATUS), Some("waiting"));
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_permission_for_another_session_id_waits_for_the_user() {
+    check_policy(AccessLevel::Edits, Approval::Pending, |dir| {
+        write_script("1.5.25", dir.join("inside.txt"))
+            .replace(r#""method":"session/request_permission","params":{"sessionId":"native-1""#,
+                     r#""method":"session/request_permission","params":{"sessionId":"other-1""#)
+    }).await;
+}
+
+const FIXTURE_161: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.6.1-acp.json");
+const FIXTURE_164: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.6.4-acp.json");
+const FIXTURES: &[(&str, &str)] = &[("1.6.1", FIXTURE_161), ("1.6.4", FIXTURE_164)];
+
+static CANDIDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+static FIXTURE: std::sync::LazyLock<Json> = std::sync::LazyLock::new(|| serde_json::from_str(&std::fs::read_to_string(FIXTURE_161).unwrap()).unwrap());
+
+fn fixture_call(case: &str) -> &'static Json {
+    &FIXTURE["permissions"].as_array().unwrap().iter().find(|entry| entry["case"] == case).unwrap()["toolCall"]
+}
+
+fn candidate(version: &'static str, usage: bool, evidence: &'static str) -> omgui_harness_runtime::qualification::CandidateGuard {
+    use omgui_harness_runtime::qualification::{ALL, Os, Profile, Versions, install_candidate};
+    install_candidate(Profile {
+        harness: HARNESS, agent: None, os: Os::current(), versions: Versions::Exact(version.into()),
+        target: ALL, caller: true, auto_approval: true, usage, evidence,
+    })
+}
+
+fn hello_workspace() -> TempDir {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("hello.txt"), "hello world\n").unwrap();
+    workspace
+}
+
+fn fixture_paths(path: &str, workspace: &Path, outside: &Path) -> Json {
+    let mut source = std::fs::read_to_string(path).unwrap();
+    for (key, path) in [("__WS__", workspace), ("__OUT__", outside)] {
+        let quoted = serde_json::to_string(&path.to_string_lossy()).unwrap();
+        source = source.replace(key, &quoted[1..quoted.len() - 1]);
+    }
+    serde_json::from_str(&source).unwrap()
+}
+
+fn acp_161_script(version: &str, switch: &str, permission: Option<&Json>) -> String {
+    acp_fixture_script(&FIXTURE, version, switch, permission)
+}
+
+fn acp_fixture_script(fixture: &Json, version: &str, switch: &str, permission: Option<&Json>) -> String {
+    let mut init = fixture["initialize"].clone();
+    init["agentInfo"]["version"] = version.into();
+    let mut script = exchange("initialize", "init", init) + &exchange("session/new", "new", &fixture["session"]) + switch;
+    script.push_str("< session/prompt prompt\n");
+    if let Some(permission) = permission {
+        let params = json!({
+            "sessionId": "native-1",
+            "toolCall": permission,
+            "options": [{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}],
+        });
+        script.push_str(&format!("> {{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"session/request_permission\",\"params\":{params}}}\n< p1\n"));
+    }
+    script + END_TURN
+}
+
+#[tokio::test]
+async fn unverified_agy_1_6_1_levels_use_offered_and_confirmed_native_modes_without_omgui_policy() {
+    let _lock = CANDIDATE_LOCK.lock().await;
+    let workspace = hello_workspace();
+    let mcp_call = fixture_call("write_inside");
+    let support = antigravity::support(omgui_harness_runtime::qualification::Os::current(), "1.6.2");
+    for (access, wanted_mode) in [
+        (AccessLevel::ReadOnly, "default"),
+        (AccessLevel::Ask, "default"),
+        (AccessLevel::Edits, "accept-edits"),
+        (AccessLevel::Full, "auto"),
+    ] {
+        let caveat = support.admit(access, true).unwrap();
+        let ack = if wanted_mode == "default" { String::new() } else { switch(Some(wanted_mode)) };
+        let script = acp_161_script("1.6.2", &ack, Some(mcp_call));
+        let dir = tempfile::tempdir().unwrap();
+        let config = SessionConfig {
+            cwd: workspace.path().to_owned(), allow_unverified: true, delegated_caveat: caveat,
+            mcp_servers: vec![loa_server()], ..delegated("child-1", dir.path(), access)
+        };
+        let (fake, sink, session) = launch(dir.path(), &script, config).await;
+        let sent = fake.received();
+        let set_mode = sent.iter().find(|frame| frame["method"] == "session/set_mode").and_then(|frame| frame["params"]["modeId"].as_str());
+        assert_eq!(set_mode, (wanted_mode != "default").then_some(wanted_mode), "{access:?}");
+        let new = sent.iter().find(|frame| frame["method"] == "session/new").unwrap();
+        assert_eq!(new["params"]["mcpServers"], json!([]), "unverified sessions never receive session tools: {access:?}");
+        session.send(prompt("Go")).await.unwrap();
+        sink.until("the permission", |dom| waiting_decision(dom).is_some() || reply(&fake, "p1").is_some()).await;
+        session.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unverified_agy_1_6_1_requires_confirmation_of_the_native_mode() {
+    let _lock = CANDIDATE_LOCK.lock().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let call = fixture_call("edit_inside");
+    let support = antigravity::support(omgui_harness_runtime::qualification::Os::current(), "1.6.2");
+    for (access, wanted_mode) in [(AccessLevel::Edits, "accept-edits"), (AccessLevel::Full, "auto")] {
+        let script = acp_161_script("1.6.2", &switch(None), Some(call));
+        let (fake, adapter) = agent(None, &script);
+        let config = SessionConfig {
+            cwd: workspace.path().to_owned(), allow_unverified: true,
+            delegated_caveat: support.admit(access, true).unwrap(), ..delegated("child-1", fake.dir(), access)
+        };
+        let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("an unconfirmed mode must be refused");
+        assert_eq!(error.code, Errc::Unsupported, "{access:?}");
+        assert!(error.message.contains(wanted_mode) || error.message.contains("confirm"), "{}", error.message);
+    }
+}
+
+#[tokio::test]
+async fn verified_agy_1_5_x_keeps_default_mode_and_omgui_policy() {
+    let workspace = hello_workspace();
+    for access in [AccessLevel::Edits, AccessLevel::Full] {
+        let modes = r#"{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"accept-edits"},{"id":"auto"}]}"#;
+        let script = modes_script("1.5.29", modes, "");
+        let (fake, adapter) = agent(Some(workspace.path()), &script);
+        let mut config = delegated_config(workspace.path());
+        config.delegated_access = Some(access);
+        config.mcp_servers.push(loa_server());
+        let session = adapter.start(config, Arc::new(WatchSink::default())).await.unwrap();
+        let sent = fake.received();
+        assert!(sent.iter().all(|frame| frame["method"] != "session/set_mode"), "verified sessions already start in default mode");
+        let new = sent.iter().find(|frame| frame["method"] == "session/new").unwrap();
+        assert!(new["params"]["mcpServers"].as_array().unwrap().iter().any(|server| server["name"] == "loa"), "{access:?}");
+        session.shutdown().await.unwrap();
+    }
+}
+
+async fn policy_outcome(fixture: &Json, version: &str, access: AccessLevel, workspace: &Path, call: &Json) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let ack = if access == AccessLevel::ReadOnly { switch(Some("default")) } else { String::new() };
+    let script = acp_fixture_script(fixture, version, &ack, Some(call));
+    let config = SessionConfig { cwd: workspace.to_owned(), ..delegated("child-1", dir.path(), access) };
+    let (fake, sink, session) = launch(dir.path(), &script, config).await;
+    session.send(prompt("Go")).await.unwrap();
+    let answered = || reply(&fake, "p1").and_then(|frame| frame["result"]["outcome"]["optionId"].as_str().map(str::to_owned));
+    let decision = || sink.inner.with_dom(waiting_decision).is_some() || answered().is_some();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !decision() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for the permission decision");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let outcome = answered().unwrap_or_else(|| "ask".into());
+    session.shutdown().await.unwrap();
+    outcome
+}
+
+const FIXTURE_CASES: &[&str] = &["read_inside", "write_inside", "edit_inside", "read_outside", "write_outside", "command", "compound", "mcp"];
+
+#[tokio::test]
+async fn the_1_6_fixtures_get_the_same_policy_decisions_as_1_5_x() {
+    let _lock = CANDIDATE_LOCK.lock().await;
+    let workspace = hello_workspace();
+    let outside = tempfile::tempdir().unwrap();
+    for (version, path) in FIXTURES {
+        let fixture = fixture_paths(path, workspace.path(), outside.path());
+        let cases = fixture["permissions"].as_array().unwrap().iter().map(|entry| entry["case"].as_str().unwrap()).collect::<Vec<_>>();
+        for expected in FIXTURE_CASES {
+            assert!(cases.contains(expected), "{version} fixture is missing the {expected} permission case");
+        }
+        let _guard = candidate(version, true, "#893 (test)");
+        for access in AccessLevel::ALL {
+            for entry in fixture["permissions"].as_array().unwrap() {
+                let case = entry["case"].as_str().unwrap();
+                let call = &entry["toolCall"];
+                let old = policy_outcome(&fixture, "1.5.25", access, workspace.path(), call).await;
+                let new = policy_outcome(&fixture, version, access, workspace.path(), call).await;
+                assert_eq!(new, old, "{version} {access:?} {case}");
+                let allowed = matches!((access, case),
+                    (AccessLevel::ReadOnly, "read_inside")
+                    | (AccessLevel::Edits, "read_inside" | "write_inside" | "edit_inside")
+                    | (AccessLevel::Full, "read_inside" | "write_inside" | "edit_inside" | "command"));
+                if allowed { assert_eq!(new, "allow", "{version} {access:?} {case}"); }
+                else { assert_ne!(new, "allow", "{version} {access:?} {case} must not auto-approve"); }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mcp_tools_are_never_auto_approved_at_any_access() {
+    let _lock = CANDIDATE_LOCK.lock().await;
+    let workspace = tempfile::tempdir().unwrap();
+    for (version, path) in FIXTURES {
+        let _guard = candidate(version, true, "#893 (test)");
+        let fixture = fixture_paths(path, workspace.path(), workspace.path());
+        let mcp = fixture["permissions"].as_array().unwrap().iter().find(|entry| entry["case"] == "mcp").unwrap()["toolCall"].clone();
+        for access in AccessLevel::ALL {
+            let outcome = policy_outcome(&fixture, version, access, workspace.path(), &mcp).await;
+            assert_ne!(outcome, "allow", "{version} {access:?} must never auto-approve an MCP tool");
+            assert_eq!(outcome, if access == AccessLevel::ReadOnly { "deny" } else { "ask" }, "{version} {access:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_or_unqualified_1_6_1_versions_fail_closed() {
+    let _lock = CANDIDATE_LOCK.lock().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let mcp = fixture_call("mcp");
+    for version in ["1.6.1", "1.6.1-beta", "1.06.1", ""] {
+        let (access, script, reason) = if version == "1.6.1" {
+            (AccessLevel::ReadOnly, acp_161_script(version, &switch(Some("default")), None), "enable unverified access levels")
+        } else {
+            (AccessLevel::Full, acp_161_script(version, "", Some(mcp)), "Couldn't verify the agy version")
+        };
+        let (fake, adapter) = agent(None, &script);
+        let config = SessionConfig { cwd: workspace.path().to_owned(), ..delegated("child-1", fake.dir(), access) };
+        refused(adapter.as_ref(), config, Errc::Unsupported, &[reason]).await;
+        assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"));
+    }
+}
+
+#[tokio::test]
+async fn unlisted_or_malformed_1_6_4_versions_fail_closed() {
+    let _lock = CANDIDATE_LOCK.lock().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let mcp = fixture_call("mcp");
+    for version in ["1.6.2", "1.6.3", "1.6.5", "1.6.4-beta", "1.06.4", "1.6.4.0", "1.6.4+build"] {
+        let script = acp_161_script(version, "", Some(mcp));
+        let (fake, adapter) = agent(None, &script);
+        let config = SessionConfig { cwd: workspace.path().to_owned(), ..delegated("child-1", fake.dir(), AccessLevel::Full) };
+        let reason = if matches!(version, "1.6.2" | "1.6.3" | "1.6.5" | "1.6.4+build") { "enable unverified access levels" } else { "Couldn't verify the agy version" };
+        refused(adapter.as_ref(), config, Errc::Unsupported, &[reason]).await;
+        assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"), "{version}");
+    }
+}

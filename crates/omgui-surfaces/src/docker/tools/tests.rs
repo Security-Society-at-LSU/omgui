@@ -1,7 +1,8 @@
 use super::*;
 use crate::docker::engine::tests::test_engine;
-use omgui_contracts_base::tools::{CallCtx, call};
-use omgui_util::error::Error;
+use omgui_tools::call;
+use omgui_tools_api::CallCtx;
+use omgui_util_api::error;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
@@ -36,7 +37,7 @@ async fn approval_is_bound_to_exact_owner_and_action_and_unroutable_targets_neve
         let requests = requests.clone();
         Arc::new(move |owner, _title, detail| {
             requests.lock().unwrap().push((owner, detail));
-            Box::pin(async { Err(Error::new(Errc::Rejected, "The operator declined")) })
+            Box::pin(async { Err(error::err(Errc::Rejected, "The operator declined")) })
         })
     };
     let tools = specs(test_engine(dir.path().join("not-a-daemon.sock")), Some(approval));
@@ -91,7 +92,7 @@ async fn approval_is_bound_to_exact_owner_and_action_and_unroutable_targets_neve
         let requests = live_requests.clone();
         Arc::new(move |owner, _title, detail| {
             requests.lock().unwrap().push((owner, detail));
-            Box::pin(async { Err(Error::new(Errc::Rejected, "The operator declined")) })
+            Box::pin(async { Err(error::err(Errc::Rejected, "The operator declined")) })
         })
     };
     let live_tools = specs(test_engine(path), Some(live_approval));

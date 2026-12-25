@@ -1,8 +1,11 @@
+use omgui_core::DomEdit;
 use crate::wire::Seed;
-use omgui_contracts_base::session::{is_opencode_record, shared_text};
-use omgui_core::{Attrs, Dom, Draft, ElementKind, NodeId, Op, Patch, Value, attr, schema::{TEXT, is_shared_field}};
-use omgui_trust::Action;
-use omgui_util::error::Result;
+use omgui_journal::shared::{is_opencode_record, shared_text};
+use omgui_core_api::schema::is_shared_field;
+use omgui_core_api::{Attrs, Dom, Draft, ElementKind, Op, Patch, Value, attr, schema::TEXT};
+use omgui_core_api::NodeId;
+use omgui_bus_api::trust::Action;
+use omgui_util_api::error::Result;
 use std::collections::{HashMap, HashSet};
 
 pub(crate) type Access<'a> = &'a dyn Fn(&Dom, Action, Option<NodeId>) -> bool;
@@ -58,7 +61,7 @@ impl Projection {
         let ts = source.root().and_then(|root| root.int_attr(attr::CREATED)).unwrap_or_default();
         for node in source.iter() {
             let draft = if node.kind == ElementKind::Session {
-                Draft::Insert { parent: NodeId::DOCUMENT, index: None, kind: node.kind, attrs: projection.visible_attrs(node.kind, &node.attrs, Some(whole), access, Some(node.id)), text: String::new() }
+                Draft::Insert { parent: omgui_core_api::DOCUMENT, index: None, kind: node.kind, attrs: projection.visible_attrs(node.kind, &node.attrs, Some(whole), access, Some(node.id)), text: String::new() }
             } else {
                 let Some(&parent) = projection.ids.get(&node.parent) else { continue };
                 if !access(source, Action::View, Some(node.id)) {
@@ -114,7 +117,7 @@ impl Projection {
         let root_access = source.filter(|n| n.kind == ElementKind::Session).map(|_| access(&self.source, Action::View, None));
         let draft = match &source_patch.op {
             Op::Insert { kind: ElementKind::Session, attrs, .. } => Draft::Insert {
-                parent: NodeId::DOCUMENT,
+                parent: omgui_core_api::DOCUMENT,
                 index: None,
                 kind: ElementKind::Session,
                 attrs: self.visible_attrs(ElementKind::Session, attrs, Some(access(&self.source, Action::View, None)), access, Some(source_patch.node)),
@@ -211,7 +214,7 @@ impl Projection {
     }
 }
 
-fn reference_target(node: &omgui_core::Node) -> Option<NodeId> {
+fn reference_target(node: &omgui_core_api::Node) -> Option<NodeId> {
     if !has_call_reference(node.kind) { return None; }
     node.attr(attr::CALL).and_then(call_id)
 }

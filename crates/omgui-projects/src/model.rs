@@ -1,6 +1,4 @@
-use omgui_core::NodeId;
-use omgui_settings::app::JamOverrides;
-use omgui_util::fs::Snapshot;
+use omgui_core_api::NodeId;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -12,19 +10,18 @@ pub struct PinnedFile {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProjectSettings {
-    #[serde(default)]
     pub instructions: String,
-    #[serde(default)]
     pub pinned: Vec<PinnedFile>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub digest_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
-    #[serde(default, rename = "ideas_in_context", skip_serializing_if = "std::ops::Not::not")]
+    #[serde(rename = "ideas_in_context", skip_serializing_if = "std::ops::Not::not")]
     pub notes_in_context: bool,
-    #[serde(default, skip_serializing_if = "JamOverrides::is_empty")]
-    pub jam: JamOverrides,
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub jam: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -45,19 +42,22 @@ impl FileNote {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DigestContent {
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename = "Answer")]
+pub struct DigestContent<Pointers = Vec<NodeId>> {
     pub summary: String,
     pub decisions: Vec<String>,
     pub files: Vec<FileNote>,
     pub open_items: Vec<String>,
-    pub pointers: Vec<NodeId>,
+    pub pointers: Pointers,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum DigestState { Missing, Fresh, Stale }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionRow {
     pub id: String,
     pub title: Option<String>,
@@ -67,12 +67,10 @@ pub struct SessionRow {
     pub turns: usize,
     pub excluded: bool,
     pub digest_state: DigestState,
-    pub digest: Option<DigestContent>,
     pub digest_model: Option<String>,
+    pub digest_summary: Option<String>,
+    pub digest_decisions: Vec<String>,
 }
-
-#[derive(Clone, Debug)]
-pub struct Notes { pub text: String, pub file: Snapshot }
 
 #[derive(Clone, Debug)]
 pub struct ProjectOverview {

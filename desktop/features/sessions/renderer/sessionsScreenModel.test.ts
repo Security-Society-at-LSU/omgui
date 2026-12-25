@@ -1,14 +1,27 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {createElement} from 'react';
+import {renderToStaticMarkup} from 'react-dom/server';
+import {formatRelativeTime} from '../../../ui/history';
+import {ListNotice} from '../../../ui/HistoryList';
+import {transferFailure} from './SessionsScreen';
 import type {SessionRow} from '../../../app/shared/api';
 import {
   canExportNativeSession,
   filterSessions,
-  formatRelativeTime,
   formatSessionMeta,
   resolveExportTarget,
   sessionStatusLabel,
 } from './sessionsScreenModel';
+
+test('failed transfers announce an alert even when the error has no message', () => {
+  const notice = transferFailure('import', new TypeError());
+  const markup = renderToStaticMarkup(createElement(ListNotice, {error: notice.error, children: notice.message}));
+  assert.match(markup, /role="alert"/);
+  assert.match(markup, /import: TypeError/);
+  assert.equal(transferFailure('export', new Error('disk full')).message, "Can't export: disk full");
+  assert.equal(transferFailure('import', null).message, "Can't import: null");
+});
 
 function makeRow(overrides: Partial<SessionRow> = {}): SessionRow {
   return {
@@ -43,6 +56,12 @@ test('filterSessions matches title, project, harness and id and puts pinned sess
     filterSessions(rows, 's2', null).map(row => row.id),
     ['s2'],
   );
+});
+
+test('search keeps history order within both pinned and unpinned sessions', () => {
+  const rows = ['a', 'b', 'c', 'd', 'e'].map(id => makeRow({id, project: id === 'c' ? 'Station' : 'Orchard'}));
+  const matches = filterSessions(rows, 'orchard', new Set(['e', 'c', 'b']));
+  assert.deepEqual(matches.map(row => row.id), ['b', 'e', 'a', 'd']);
 });
 
 test('sessionStatusLabel and formatSessionMeta prioritize waiting, working, done and pinned states', () => {

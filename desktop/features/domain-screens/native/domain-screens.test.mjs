@@ -5,11 +5,19 @@ import {createRequire} from 'node:module';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
+import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
 
 export const platforms = ['linux', 'darwin'];
 
 const native = createRequire(import.meta.url)('../../../native/omgui_app.node');
+
+export const manualTests = {modelReload: 'Set OMGUI_TEST_OMP to a stock OMP executable for live model refresh'};
+
+if (process.env.OMGUI_TEST_OMP) test('stock OMP refreshes local models across live and draft sessions', async () => {
+  const script = fileURLToPath(new URL('./model-reload-smoke.mjs', import.meta.url));
+  await promisify(execFile)(process.execPath, [script]);
+});
 
 async function fixture(t, {failDiscovery = false, emptyDiscovery = false} = {}) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'omgui-domain-screens-')));

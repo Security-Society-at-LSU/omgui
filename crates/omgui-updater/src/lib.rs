@@ -1,23 +1,23 @@
 pub mod attest;
 mod electron;
+mod platform;
 mod feeds;
 pub mod gates;
 mod handoff;
 pub mod model;
-pub mod omp;
 pub mod peers;
 mod service;
 mod stage;
 mod unpack;
 
-pub use electron::ELECTRON_RELEASE_SUPPORTED;
+pub use platform::ELECTRON_RELEASE_SUPPORTED;
 pub use handoff::{APP, HANDOFF_ENV, app_handoff};
 pub use service::{LaunchLease, TurnGate, Updater, UpdaterConfig, default_products};
 pub use stage::parse_public_key;
 
 use crate::model::{GateReport, HeldUpdate, HoldChoice, ProductKind};
-use omgui_util::error::Result;
-use omgui_util::fs::{read_json, write_json_atomic};
+use omgui_util_api::error::Result;
+use omgui_fs::{read_json, write_json_atomic};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -110,6 +110,7 @@ impl UpdaterState {
 
     fn record(&mut self, report: &GateReport, now_unix: u64) {
         let product = report.product.clone();
+        self.reports.insert(product.clone(), report.clone());
         if report.is_clean() {
             self.held.remove(&product);
             self.pending_swap.insert(product, report.to.clone());
@@ -150,3 +151,9 @@ impl UpdaterState {
 
 #[cfg(test)]
 mod tests;
+
+pub async fn launch_session<T, F: Future<Output = Result<T>>>(installation: Option<(Updater, String)>, start: impl FnOnce(Option<PathBuf>) -> F) -> Result<T> {
+    let Some((updater, product)) = installation else { return start(None).await };
+    let lease = updater.launch(&product).await?;
+    start(lease.executable().map(Path::to_owned)).await
+}

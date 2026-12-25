@@ -1,0 +1,32 @@
+[package]
+name = "omgui-node-surfaces"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+omgui-base-api.workspace = true
+omgui-account-api.workspace = true
+omgui-harness-api.workspace = true
+omgui-harness-runtime.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+omgui-napi = { path = "../../napi" }
+bytes.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+napi.workspace = true
+napi-derive.workspace = true
+omgui-core-api.workspace = true
+omgui-surfaces = { path = "../../../../crates/omgui-surfaces" }
+omgui-util-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+tokio.workspace = true
+tokio-util = { version = "0.7", features = ["rt"] }
+
+[dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
+omgui-app-node = { path = "../.." }
+omgui-napi = { path = "../../napi", features = ["testing"] }
+tempfile.workspace = true

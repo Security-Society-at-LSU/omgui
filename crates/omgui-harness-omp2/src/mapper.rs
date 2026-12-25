@@ -1,0 +1,566 @@
+use super::HARNESS;
+use super::wire::{BODY, DomEvent, Frame, Handle, Input, NodeSpec, Op, Prop, ROOT, Reply, Snapshot, SnapshotNode, StreamOp};
+use omgui_codec::ledger::{TurnLedger, approval_options};
+use omgui_rpc::rpc::id_key;
+use omgui_harness_api::{Answer, Prompt};
+use omgui_util_api::error::{Errc, Error, Result, err};
+use omgui_core_api::{schema::{self, TEXT}, writer::DomWriter};
+use omgui_journal::{editor_files::JournalPrompt, todo::is_harness_root_todo};
+use omgui_core_api::{DecisionKind, DecisionStatus, Dom, Draft, ElementKind as K, IntoAttrs, NodeId, TurnStatus, Value, answer, attr};
+use serde_json::Value as Json;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub const HANDLE_ATTR: &str = "x-omp2-handle";
+const DROPPED: &str = "order";
+
+type Fields = &'static [(&'static str, &'static str)];
+struct Mapping { kind: K, props: Fields, defaults: Fields }
+const EXT: &Mapping = &Mapping { kind: K::Ext, props: &[], defaults: &[] };
+
+fn mapping(tag: &str, source: &str, parent: K, existing: bool) -> Option<&'static Mapping> {
+    use attr::*;
+    const JOB: Fields = &[("id", ID), ("status", STATUS), ("label", TITLE), ("agent", AGENT), ("exit", EXIT_CODE)];
+    let map = match tag {
+        _ if parent == K::Ext => EXT,
+        "assistant-content" | "tool:assistant-content" if parent == K::Turn && source == "assistant" =>
+            &Mapping { kind: K::Message, props: &[("text", TEXT), ("kind", KIND)], defaults: &[(ROLE, "assistant"), (STATUS, "streaming")] },
+        "assistant" => return None,
+        "meta" | "body" | "todo" | "jobs" => return existing.then_some(EXT),
+        "turn" => &Mapping { kind: K::Turn, props: &[("id", ID)], defaults: &[(STATUS, "running")] },
+        "user" => &Mapping { kind: K::Message, props: &[("id", ID), ("text", TEXT), ("author", BY)], defaults: &[(ROLE, "user"), (STATUS, "done")] },
+        "input" => &Mapping { kind: K::Input, props: &[("text", TEXT)], defaults: &[(FORMAT, "json")] },
+        "result" => &Mapping { kind: K::Result, props: &[("text", TEXT), ("truncated", TRUNCATED)], defaults: &[] },
+        "job" => &Mapping { kind: K::Job, props: JOB, defaults: &[(KIND, "shell")] },
+        "subagent" => &Mapping { kind: K::Job, props: JOB, defaults: &[(KIND, "subagent")] },
+        "item" => &Mapping { kind: K::Todo, props: &[("label", TEXT), ("status", STATE), ("phase", PHASE)], defaults: &[] },
+        "compaction" => &Mapping { kind: K::Compaction, props: &[("summary", TEXT), ("tokens-before", TOKENS_BEFORE)], defaults: &[] },
+        "usage" => &Mapping { kind: K::Usage, defaults: &[], props: &[
+            ("tokens-in", INPUT_TOKENS), ("tokens-out", OUTPUT_TOKENS),
+            ("cache-read", CACHE_READ_TOKENS), ("cache-write", CACHE_WRITE_TOKENS),
+            ("cost-nano-usd", COST), ("duration-ms", DURATION_MS), ("model", MODEL),
+        ] },
+        "session" | "queues" | "directors" | "director" | "con" | "var"
+        | "developer" | "notice" | "steering" | "prompts" | "prompt" | "diag" => EXT,
+        _ if source == "turn" =>
+            &Mapping { kind: K::Call, props: &[("id", CALL_ID), ("status", STATUS), ("i", TITLE)], defaults: &[(STATUS, "running")] },
+        _ => EXT,
+    };
+    Some(if map.kind.spec().parents.contains(&parent) { map } else { EXT })
+}
+
+fn dest(map: &Mapping, prop: &str) -> Option<&'static str> {
+    map.props.iter().find_map(|&(name, dest)| (name == prop).then_some(dest))
+}
+
+fn stop_status(reason: &str) -> &'static str {
+    match reason { "aborted" | "cancelled" => "cancelled", "error" => "error", _ => "done" }
+}
+
+fn to_value(v: &Json) -> Option<Value> {
+    Some(match v {
+        Json::Null => return None,
+        Json::Bool(b) => Value::Bool(*b),
+        Json::Number(n) => n.as_i64().map_or_else(|| Value::Float(n.as_f64().unwrap_or(f64::NAN)), Value::Int),
+        Json::String(s) => Value::Str(s.clone()),
+        other => Value::Str(other.to_string()),
+    })
+}
+
+fn enum_value(kind: K, raw: &str) -> Option<Value> {
+    Some(Value::from(match (kind, raw) {
+        (K::Call, "arguments") => "pending",
+        (K::Call | K::Job, "ok") | (K::Job | K::Todo, "completed") => "done",
+        (K::Call | K::Job, "aborted") | (K::Job, "killed") | (K::Todo, "abandoned") => "cancelled",
+        (K::Job, "failed") => "error",
+        (K::Call | K::Job, "running" | "error" | "cancelled") | (K::Job, "done")
+        | (K::Todo, "pending" | "blocked" | "in_progress") | (K::Message, "text" | "thinking") => raw,
+        _ => return None,
+    }))
+}
+
+fn project(e: &Mapping, prop: &str, v: &Json, h: Handle, replay: Replay<'_>) -> (String, Option<Value>) {
+    let Some(name) = dest(e, prop) else { return (x(prop), to_value(v)) };
+    let mapped = match name {
+        TEXT if let Some(&text) = replay.and_then(|s| s.get(&(h, prop))) => Some(text.into()),
+        _ if v.is_null() => return (name.to_owned(), None),
+        TEXT => v.as_str().map(Value::from),
+        attr::COST => v.as_f64().map(|nano| Value::Float(nano / 1e9)),
+        _ => e.kind.spec().attr(name).and_then(|spec| {
+            if spec.values.is_empty() { to_value(v).filter(|value| value.value_type() == spec.ty) }
+            else { enum_value(e.kind, v.as_str()?) }
+        }),
+    };
+    mapped.map_or_else(|| (x(prop), to_value(v)), |value| (name.to_owned(), Some(value)))
+}
+
+fn x(prop: &str) -> String { format!("{}{prop}", schema::EXTENSION_PREFIX) }
+fn bad(what: &str) -> Error { err(Errc::Protocol, format!("malformed omp2 event: {what}")) }
+fn unknown(h: Handle) -> Error { err(Errc::Protocol, format!("omp2 named node {}, which it never inserted", h.0)) }
+
+#[derive(Copy, Clone)]
+struct AppParent { origin: Handle, id: NodeId, kind: K }
+
+#[derive(Copy, Clone)]
+enum Target { Unset, Root, Flat(AppParent), Node(NodeId, &'static Mapping) }
+
+struct Node { spec: NodeSpec, parent: Option<Handle>, target: Target }
+
+impl NodeSpec {
+    fn attach(mut self, parent: Option<Handle>) -> Node {
+        self.props.retain(|(key, _)| key.0 != DROPPED);
+        Node { spec: self, parent, target: Target::Unset }
+    }
+
+    fn name(&self) -> &str { self.tag.strip_prefix("tool:").unwrap_or(&self.tag) }
+    fn prop(&self, name: &str) -> Option<&Json> { self.props.iter().find_map(|(key, v)| (key.0 == name).then_some(v)) }
+}
+
+enum Stream { Text(NodeId), Prop(Handle, Prop, String), Ignored }
+type Replay<'a> = Option<&'a HashMap<(Handle, &'a str), &'a str>>;
+
+enum Pending { Approval { prompt_id: String, allow_session: bool }, Select { id: Json, options: Vec<String> } }
+
+pub struct Omp2Mapper {
+    pub(crate) ledger: TurnLedger,
+    high_water: u64,
+    tree: HashMap<Handle, Node>,
+    back: HashMap<NodeId, (Handle, NodeId)>,
+    streams: HashMap<u32, Stream>,
+    pending: Option<(NodeId, Option<NodeId>)>,
+    turn: Option<NodeId>,
+    open: BTreeMap<NodeId, bool>,
+    calls: HashMap<String, NodeId>,
+    decisions: HashMap<NodeId, Pending>,
+}
+
+impl Omp2Mapper {
+    pub fn new(root: NodeId) -> Self { Self::with_ledger(TurnLedger::new(root)) }
+
+    fn with_ledger(ledger: TurnLedger) -> Self {
+        let (tree, back, streams, calls, decisions) = Default::default();
+        Self { ledger, high_water: 0, tree, back, streams, pending: None, turn: None, open: BTreeMap::new(), calls, decisions }
+    }
+
+    pub fn from_dom(dom: &Dom) -> Self {
+        let mut mapper = Self::with_ledger(TurnLedger::from_dom(dom));
+        let root = dom.root();
+        mapper.turn = dom.turns().next_back().map(|node| node.id);
+        for node in dom.iter() {
+            if let Some(h) = node.int_attr(HANDLE_ATTR).and_then(|h| u64::try_from(h).ok())
+                && root.is_none_or(|root| node.kind != K::Todo || node.parent != root.id || is_harness_root_todo(root, node)) {
+                mapper.back.insert(node.id, (Handle(h), node.parent));
+            }
+            if node.kind == K::Call && let Some(call_id) = node.str_attr(attr::CALL_ID) {
+                mapper.calls.insert(call_id.to_owned(), node.id);
+            }
+        }
+        mapper
+    }
+
+    pub fn begin(&mut self, w: &DomWriter, prompt: &Prompt) -> Result<NodeId> {
+        let attrs = [(attr::STATUS, TurnStatus::Running.into()), (attr::STARTED, Value::Int(w.now()))].into_attrs();
+        let turn = w.commit(Draft::Insert { parent: self.ledger.session, index: self.turn_index(), kind: K::Turn, attrs, text: String::new() })?;
+        let user = w.commit(prompt.journal_message(turn, [(attr::ROLE, "user"), (attr::STATUS, "done"), (attr::BY, prompt.by.as_str())])?)?;
+        (self.pending, self.turn) = (Some((turn, Some(user))), Some(turn));
+        self.ledger.adopt(turn);
+        Ok(turn)
+    }
+
+    pub fn finish(&mut self, w: &DomWriter, status: TurnStatus) -> Result<()> {
+        self.pending = None;
+        if self.running_turn().is_none() {
+            return Ok(());
+        }
+        let (message, call) = match status { TurnStatus::Done => ("done", "cancelled"), TurnStatus::Error => ("error", "error"), _ => ("cancelled", "cancelled") };
+        for (id, is_call) in std::mem::take(&mut self.open) {
+            if is_call { w.close(id, call)? } else { w.set(id, attr::STATUS, message)? }
+        }
+        self.ledger.end_turn(w, status, [], |_| {}).map(drop)
+    }
+
+    fn running_turn(&mut self) -> Option<NodeId> {
+        if self.ledger.active().is_none() { self.ledger.adopt(self.turn?); }
+        self.turn
+    }
+
+    fn frame(&mut self, w: &DomWriter, frame: Frame) -> Result<()> {
+        let (call, mut attrs, text, pending) = match frame {
+            Frame::AgentEnd { cancelled, error } => {
+                for decision in std::mem::take(&mut self.decisions).into_keys() {
+                    w.close(decision, DecisionStatus::Cancelled)?;
+                    self.ledger.answered(decision);
+                }
+                if let (Some(error), Some(turn)) = (&error, self.turn) {
+                    w.ext(turn, HARNESS, "error", error)?;
+                }
+                return self.finish(w, if error.is_some() { TurnStatus::Error } else if cancelled { TurnStatus::Cancelled } else { TurnStatus::Done });
+            }
+            Frame::ToolApprovalRequest { prompt_id, tool_call_id, title, body, scopes, timeout_ms } => {
+                let call = tool_call_id.and_then(|c| self.calls.get(&c).copied());
+                let allow_session = scopes.as_deref().is_none_or(|scopes| scopes.iter().any(|s| s == "session"));
+                let mut attrs = vec![(attr::KIND, DecisionKind::Approval.into()), (attr::OPTIONS, approval_options(allow_session)),
+                    (attr::REQUEST_ID, prompt_id.as_str().into())];
+                attrs.extend(title.map(|t| (attr::TITLE, t.into())));
+                attrs.extend(timeout_ms.map(|t| (attr::TIMEOUT_MS, t.into())));
+                (call, attrs, body, Pending::Approval { prompt_id, allow_session })
+            }
+            Frame::ExtensionUiRequest { id, method, title, options, multi } if method == "select" => {
+                let attrs = vec![(attr::KIND, Value::from(DecisionKind::Question)), (attr::REQUEST_ID, id_key(&id).into()), (attr::OPTIONS, options.clone().into()), (attr::MULTI, multi.into())];
+                (None, attrs, title, Pending::Select { id, options })
+            }
+            _ => return Ok(()),
+        };
+        let turn = self.running_turn();
+        attrs.extend(call.map(|c| (attr::CALL, c.into())));
+        attrs.extend([(attr::STATUS, DecisionStatus::Waiting.into()), (attr::CREATED, Value::Int(w.now()))]);
+        let decision = w.insert(call.or(turn).unwrap_or(self.ledger.session), K::Decision, attrs, text.unwrap_or_default())?;
+        self.decisions.insert(decision, pending);
+        if let Some(turn) = turn {
+            w.set(turn, attr::STATUS, TurnStatus::Waiting)?;
+            self.ledger.wait(decision);
+        }
+        Ok(())
+    }
+
+    pub fn input(&mut self, w: &DomWriter, input: Input) -> Result<()> {
+        if self.tree.is_empty() && matches!(input, Input::Dom(DomEvent::Patch { .. } | DomEvent::Stream { .. })) {
+            if !self.back.is_empty() {
+                return Err(bad("a resumed session must start with a snapshot"));
+            }
+            let node = |h, tag: &str, kids: &[u64]| SnapshotNode { handle: Handle(h), parent: (h > 1).then_some(ROOT), node: NodeSpec { tag: tag.to_owned(), props: Vec::new(), kids: kids.iter().copied().map(Handle).collect(), content: None } };
+            let nodes = vec![node(1, "session", &[2, 3, 4]), node(2, "meta", &[]), node(3, "body", &[]), node(4, "queues", &[])];
+            self.reset(w, Snapshot { high_water: 4, nodes, streams: Vec::new() })?;
+        }
+        let (sid, op, bound, text) = match input {
+            Input::Frame(frame) => return self.frame(w, frame),
+            Input::Dom(DomEvent::Snapshot { data }) => return self.reset(w, data),
+            Input::Dom(DomEvent::Patch { data }) => return data.ops.into_iter().try_for_each(|op| self.op(w, op)),
+            Input::Dom(DomEvent::Stream { sid, op, node, prop, text }) => (sid, op, node.zip(prop), text),
+        };
+        let missing = || err(Errc::Protocol, format!("omp2 used stream {sid}, which isn't open"));
+        match op {
+            StreamOp::Open => return self.open_stream(sid, bound.ok_or_else(|| bad("stream open without node and prop"))?, None),
+            StreamOp::Append => match (self.streams.get_mut(&sid).ok_or_else(missing)?, text.ok_or_else(|| bad("stream append without text"))?) {
+                (Stream::Text(id), text) => w.append(*id, text)?,
+                (Stream::Prop(_, _, buf), text) => buf.push_str(&text),
+                (Stream::Ignored, _) => {}
+            },
+            StreamOp::Close => match self.streams.remove(&sid).ok_or_else(missing)? {
+                Stream::Text(id) if self.open.remove(&id).is_some() => w.set(id, attr::STATUS, "done")?,
+                Stream::Prop(h, prop, buf) if self.tree.contains_key(&h) => self.set_prop(w, h, prop, Json::String(buf))?,
+                _ => {}
+            },
+        }
+        Ok(())
+    }
+
+    fn node(&self, h: Handle) -> Result<&Node> { self.tree.get(&h).ok_or_else(|| unknown(h)) }
+    fn node_mut(&mut self, h: Handle) -> Result<&mut Node> { self.tree.get_mut(&h).ok_or_else(|| unknown(h)) }
+    fn kids(&self, h: Handle) -> &[Handle] { self.tree.get(&h).map_or(&[], |n| &n.spec.kids) }
+
+    fn app_nodes<'a>(&'a self, roots: &'a [Handle], slot: Option<Handle>) -> impl Iterator<Item = Option<NodeId>> + 'a {
+        let mut stack = vec![roots.iter()];
+        std::iter::from_fn(move || loop {
+            let Some(&h) = stack.last_mut()?.next() else { stack.pop(); continue };
+            if slot == Some(h) { return Some(None) }
+            let Some(node) = self.tree.get(&h) else { continue };
+            match (slot, node.target) {
+                (_, Target::Node(id, _)) => return Some(Some(id)),
+                (None, Target::Root) | (_, Target::Flat(_)) => stack.push(node.spec.kids.iter()),
+                _ => {}
+            }
+        })
+    }
+
+    fn app_index(&self, origin: Handle, h: Handle) -> Option<u32> {
+        let mut siblings = self.app_nodes(self.kids(origin), Some(h));
+        let index = siblings.position(|id| id.is_none())?;
+        siblings.flatten().next()?;
+        u32::try_from(index).ok()
+    }
+
+    fn turn_index(&self) -> Option<u32> {
+        let kids = self.kids(ROOT);
+        let body = kids.iter().position(|k| *k == BODY)?;
+        self.app_nodes(&kids[body + 1..], None).next()?;
+        u32::try_from(self.app_nodes(&kids[..=body], None).count()).ok()
+    }
+
+    fn under(&self, id: NodeId, set: &HashSet<NodeId>) -> bool {
+        std::iter::successors(Some(id), |n| self.back.get(n).map(|(_, p)| *p)).any(|n| set.contains(&n))
+    }
+
+    fn forget(&mut self, gone: &HashSet<NodeId>) {
+        for id in gone {
+            self.back.remove(id);
+        }
+        self.open.retain(|id, _| !gone.contains(id));
+        self.calls.retain(|_, id| !gone.contains(id));
+        self.streams.retain(|_, s| !matches!(s, Stream::Text(id) if gone.contains(id)));
+        self.turn = self.turn.filter(|t| !gone.contains(t));
+    }
+
+    fn detach(&mut self, w: &DomWriter, h: Handle, remove: bool) -> Result<()> {
+        let parent = self.node(h)?.parent;
+        self.app_nodes(&[h], None).flatten().try_for_each(|id| w.remove(id))?;
+        let (mut stack, mut gone) = (vec![h], HashSet::new());
+        while let Some(at) = stack.pop() {
+            let Some(node) = self.tree.get_mut(&at) else { continue };
+            if let Target::Node(id, _) = std::mem::replace(&mut node.target, Target::Unset) {
+                gone.insert(id);
+            }
+            stack.extend(&node.spec.kids);
+            if remove {
+                self.tree.remove(&at);
+            }
+        }
+        self.forget(&gone);
+        if let Some(parent) = parent.and_then(|p| self.tree.get_mut(&p)) {
+            parent.spec.kids.retain(|k| *k != h);
+        }
+        Ok(())
+    }
+
+    fn op(&mut self, w: &DomWriter, op: Op) -> Result<()> {
+        let (h, parent, after, insert) = match op {
+            Op::Set(_, h, prop, value) => return self.set_prop(w, h, prop, value),
+            Op::Rm(_, h) => return self.detach(w, h, true),
+            Op::Ins(_, parent, after, spec) => {
+                self.node(parent)?;
+                self.high_water += 1;
+                let h = Handle(self.high_water);
+                self.tree.insert(h, spec.attach(Some(parent)));
+                (h, parent, after, true)
+            }
+            Op::Mv(_, ROOT, ..) => return Err(bad("cannot move the session root")),
+            Op::Mv(_, h, parent, after) => {
+                self.node(parent)?;
+                self.detach(w, h, false)?;
+                self.node_mut(h)?.parent = Some(parent);
+                (h, parent, after, false)
+            }
+        };
+        let kids = &mut self.node_mut(parent)?.spec.kids;
+        let at = after.and_then(|a| kids.iter().position(|k| *k == a)).map_or(0, |i| i + 1);
+        kids.insert(at, h);
+        self.materialize(w, h, insert, None)
+    }
+
+    fn set_prop(&mut self, w: &DomWriter, h: Handle, prop: Prop, value: Json) -> Result<()> {
+        let props = &mut self.node_mut(h)?.spec.props;
+        if prop.0 == DROPPED {
+            return Ok(());
+        }
+        let at = props.iter().position(|(key, _)| key.0 == prop.0).unwrap_or(props.len());
+        if let Some((_, current)) = props.get_mut(at) { *current = value }
+        else { props.push((prop, value)) }
+        self.write_props(w, h, Some(at), None)
+    }
+
+    fn materialize(&mut self, w: &DomWriter, h: Handle, insert: bool, replay: Replay<'_>) -> Result<()> {
+        let Node { spec: node, parent, target } = self.node(h)?;
+        let existing = match *target { Target::Node(id, _) => Some(id), _ => None };
+        let (target, restore) = if h == ROOT {
+            (existing.map_or(Target::Root, |id| Target::Node(id, EXT)), true)
+        } else {
+            let origin = parent.ok_or_else(|| bad("a node without a parent"))?;
+            let source = self.node(origin)?;
+            let app = match source.target {
+                Target::Root => AppParent { origin, id: self.ledger.session, kind: K::Session },
+                Target::Node(id, e) => AppParent { origin, id, kind: e.kind },
+                Target::Flat(parent) => parent,
+                Target::Unset => return Err(unknown(origin)),
+            };
+            match (existing, mapping(&node.tag, &source.spec.tag, app.kind, existing.is_some())) {
+                (_, None) => (Target::Flat(app), existing.is_some() || node.tag != "assistant"),
+                (Some(id), Some(map)) => (Target::Node(id, map), true),
+                (None, Some(map)) => {
+                    let (id, map) = self.insert(w, h, app, map, insert, replay)?;
+                    self.back.insert(id, (h, app.id));
+                    (Target::Node(id, map), false)
+                }
+            }
+        };
+        self.node_mut(h)?.target = target;
+        if restore {
+            self.write_props(w, h, None, replay)?;
+        }
+        if let Target::Node(id, map) = target {
+            if map.kind == K::Turn {
+                self.turn = Some(id);
+                if self.ledger.active().is_some_and(|turn| turn != id) { self.ledger.adopt(id); }
+            } else if map.kind == K::Call && let Some(call) = self.tree[&h].spec.prop("id").and_then(Json::as_str) {
+                self.calls.insert(call.to_owned(), id);
+            }
+        }
+        (0..self.kids(h).len()).try_for_each(|i| self.materialize(w, self.kids(h)[i], false, replay))
+    }
+
+    fn insert(&mut self, w: &DomWriter, h: Handle, app: AppParent, e: &'static Mapping, insert: bool, replay: Replay<'_>) -> Result<(NodeId, &'static Mapping)> {
+        let Node { spec: node, parent, .. } = self.tree.get(&h).ok_or_else(|| unknown(h))?;
+        let pending = match (e.kind, &mut self.pending) {
+            (K::Turn, Some((turn, _))) if app.id == self.ledger.session => Some(*turn),
+            (K::Message, Some((turn, user))) if node.tag == "user" && app.id == *turn => user.take(),
+            _ => None,
+        };
+        if let Some(id) = pending.filter(|id| !self.back.contains_key(id)) {
+            w.set(id, HANDLE_ATTR, h.0)?;
+            for (Prop(prop), v) in &node.props {
+                if !matches!(dest(e, prop), Some(TEXT | attr::BY | attr::STATUS)) {
+                    let (name, value) = project(e, prop, v, h, None);
+                    w.commit(Draft::Set { node: id, name, value })?;
+                }
+            }
+            return Ok((id, e));
+        }
+        let index = if replay.is_none() { self.app_index(app.origin, h) } else { None };
+        let commit = |kind, attrs, text| w.commit(Draft::Insert { parent: app.id, index, kind, attrs, text });
+        let ext = || {
+            let mut attrs = [(attr::HARNESS, HARNESS.into()), (attr::TYPE, node.name().into()), (HANDLE_ATTR, Value::from(h.0))].into_attrs();
+            attrs.extend(node.props.iter().filter_map(|(Prop(prop), v)| Some((x(prop), to_value(v)?))));
+            commit(K::Ext, attrs, node.content.clone().unwrap_or_default()).map(|id| (id, EXT))
+        };
+        if e.kind == K::Ext { return ext() }
+        let mut attrs = e.defaults.iter().copied().into_attrs();
+        attrs.extend((e.kind == K::Call).then(|| (attr::TOOL.to_owned(), node.name().into())));
+        attrs.extend((e.kind == K::Todo && app.kind == K::Session).then(|| (attr::ORIGIN.to_owned(), "harness".into())));
+        let timed = replay.is_none() && matches!(e.kind, K::Turn | K::Call | K::Job);
+        attrs.extend(timed.then(|| (attr::STARTED.to_owned(), Value::Int(w.now()))));
+        if e.kind == K::Message && node.tag != "user" {
+            let assistant = self.node(parent.ok_or_else(|| bad("a block without a parent"))?)?;
+            for (prop, name) in [("model", attr::MODEL), ("provider", "x-provider"), ("route", "x-route")] {
+                attrs.extend(assistant.spec.prop(prop).and_then(to_value).map(|v| (name.to_owned(), v)));
+            }
+            if !insert && replay.is_none_or(|streams| !streams.contains_key(&(h, "text"))) {
+                attrs.insert(attr::STATUS.to_owned(), assistant.spec.prop("stop-reason").and_then(Json::as_str).map_or("done", stop_status).into());
+            }
+        }
+        attrs.extend(node.props.iter().filter_map(|(Prop(prop), value)| {
+            let (name, value) = project(e, prop, value, h, replay);
+            Some((name, value?))
+        }));
+        let text = match attrs.remove(TEXT) { Some(Value::Str(s)) => s, _ => node.content.clone().unwrap_or_default() };
+        attrs.insert(HANDLE_ATTR.to_owned(), Value::from(h.0));
+        if omgui_core::schema::validate_insert(Some(app.kind), e.kind, &attrs).is_err() {
+            return ext();
+        }
+        let status = attrs.get(attr::STATUS).and_then(Value::as_str);
+        let open = matches!((e.kind, status), (K::Message, Some("streaming")) | (K::Call, Some("pending" | "running")));
+        let id = commit(e.kind, attrs, text)?;
+        self.open.extend(open.then_some((id, e.kind == K::Call)));
+        Ok((id, e))
+    }
+
+    fn write_props(&mut self, w: &DomWriter, h: Handle, changed: Option<usize>, replay: Replay<'_>) -> Result<()> {
+        let tree = &self.tree;
+        let Node { spec: node, target, .. } = tree.get(&h).ok_or_else(|| unknown(h))?;
+        let children = |kind| node.kids.iter().filter_map(move |k| {
+            let child = tree.get(k)?;
+            let Target::Node(id, map) = child.target else { return None };
+            (map.kind == kind && (kind != K::Message || child.spec.tag != "user")).then_some(id)
+        });
+        let updates = changed.map_or(node.props.as_slice(), |i| std::slice::from_ref(&node.props[i]));
+        updates.iter().try_for_each(|(Prop(prop), v)| {
+            let prop = prop.as_str();
+            let set = |node, name| w.commit(Draft::Set { node, name, value: to_value(v) }).map(drop);
+            let (id, e) = match *target {
+                Target::Unset => return Err(unknown(h)),
+                Target::Root if prop == "name" && matches!(v, Json::String(_) | Json::Null) => return set(self.ledger.session, attr::TITLE.into()),
+                Target::Root => return set(self.ledger.session, x(prop)),
+                Target::Flat(_) if node.tag == "assistant" => {
+                    if matches!(prop, "text" | "thinking") { return Ok(()) }
+                    let status = v.as_str().map_or("done", stop_status);
+                    for id in children(K::Message) {
+                        if prop == "stop-reason" && (self.open.remove(&id).is_some() || status != "done") {
+                            w.set(id, attr::STATUS, status)?;
+                        }
+                        set(id, if prop == "model" { attr::MODEL.into() } else { x(prop) })?;
+                    }
+                    return Ok(());
+                }
+                Target::Flat(parent) => return set(parent.id, x(&format!("{}-{prop}", node.tag))),
+                Target::Node(id, e) => (id, e),
+            };
+            let (name, value) = project(e, prop, v, h, replay);
+            if let (attr::STATUS, Some(Value::Str(status))) = (name.as_str(), &value) {
+                let terminal = matches!(status.as_str(), "done" | "error" | "cancelled");
+                if terminal && replay.is_none() { w.close(id, status.as_str())? } else { w.set(id, attr::STATUS, status.as_str())? }
+                if e.kind == K::Call {
+                    if terminal { self.open.remove(&id); } else { self.open.insert(id, true); }
+                    if status == "error" && let Some(result) = children(K::Result).next() {
+                        w.set(result, attr::IS_ERROR, true)?;
+                    }
+                }
+                return Ok(());
+            }
+            w.commit(Draft::Set { node: id, name, value }).map(drop)
+        })
+    }
+
+    fn open_stream(&mut self, sid: u32, (h, prop): (Handle, Prop), seed: Option<String>) -> Result<()> {
+        let Node { spec: node, target, .. } = self.node(h)?;
+        let stream = match *target {
+            Target::Node(id, e) if dest(e, &prop.0) == Some(TEXT) => {
+                if seed.is_some() && e.kind == K::Message && node.tag != "user" {
+                    self.open.insert(id, false);
+                }
+                Stream::Text(id)
+            }
+            Target::Node(..) => {
+                let text = seed.unwrap_or_else(|| node.prop(&prop.0).and_then(Json::as_str).unwrap_or_default().to_owned());
+                Stream::Prop(h, prop, text)
+            }
+            Target::Unset => return Err(unknown(h)),
+            Target::Root | Target::Flat(_) => Stream::Ignored,
+        };
+        self.streams.insert(sid, stream);
+        Ok(())
+    }
+
+    fn reset(&mut self, w: &DomWriter, snapshot: Snapshot) -> Result<()> {
+        self.high_water = snapshot.high_water;
+        self.tree = snapshot.nodes.into_iter().map(|n| (n.handle, n.node.attach(n.parent))).collect();
+        self.tree.get(&ROOT).ok_or_else(|| bad("a snapshot without the session root"))?;
+        self.streams.clear();
+        self.open.retain(|_, is_call| *is_call);
+        let stale: HashSet<_> = self.back.iter().filter(|(_, (h, _))| !self.tree.contains_key(h)).map(|(&id, _)| id).collect();
+        if !stale.is_empty() {
+            stale.iter().filter(|&id| !self.under(self.back[id].1, &stale)).try_for_each(|&id| w.remove(id))?;
+            self.forget(&self.back.keys().copied().filter(|id| self.under(*id, &stale)).collect());
+        }
+        for (&id, &(h, _)) in &self.back {
+            self.tree.get_mut(&h).ok_or_else(|| unknown(h))?.target = Target::Node(id, EXT);
+        }
+        let streams = snapshot.streams.iter().map(|s| ((s.node, s.prop.0.as_str()), s.text.as_str())).collect();
+        self.materialize(w, ROOT, false, Some(&streams))?;
+        snapshot.streams.into_iter().try_for_each(|s| self.open_stream(s.sid, (s.node, s.prop), Some(s.text)))
+    }
+
+    pub fn answer(&mut self, decision: NodeId, mut answer: Answer, w: &DomWriter) -> Result<Reply> {
+        let pending = self.decisions.remove(&decision).ok_or_else(|| err(Errc::NotFound, format!("unknown decision {decision}")))?;
+        let reply = match pending {
+            Pending::Approval { prompt_id, allow_session } => {
+                let choice = answer.values.first().map(String::as_str);
+                let approved = matches!(choice, Some(answer::ALLOW_ONCE | answer::ALLOW_SESSION));
+                let session = choice == Some(answer::ALLOW_SESSION);
+                let scope = if session && allow_session { "session" } else { "once" };
+                if session && !allow_session { answer.values = vec![answer::ALLOW_ONCE.into()] }
+                Reply::Approve { prompt_id, approved, scope, reason: answer.reason.clone() }
+            }
+            Pending::Select { id, options } => {
+                let (values, typed): (Vec<String>, Vec<String>) = answer.values.iter().cloned().partition(|v| options.contains(v));
+                Reply::ExtensionUiResponse { id, values, custom_input: (!typed.is_empty()).then(|| typed.join("\n")) }
+            }
+        };
+        w.answer(decision, answer.values, &answer.by, answer.reason.as_deref())?;
+        self.ledger.answered(decision);
+        if self.decisions.is_empty() && let Some(turn) = self.turn {
+            w.set(turn, attr::STATUS, TurnStatus::Running)?;
+        }
+        Ok(reply)
+    }
+}
+
+#[cfg(test)]
+#[path = "mapper_tests.rs"]
+mod tests;

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type {BrowserWindow, Rectangle} from 'electron';
-import type {DesktopHandle} from '../../../app/host/feature-host';
-import type {ThemeSnapshot} from '../shared/theme';
+import type {DesktopHandle} from '../../../app/host/api';
+import type {ThemeSnapshot} from '../shared/api';
 import {registerTheme, type ThemeNative, type ThemeScreen} from './theme';
 
 type Handler = (window: BrowserWindow, ...args: unknown[]) => Promise<unknown>;
@@ -13,6 +13,7 @@ function snapshotWithSizes(values: Record<string, string>, sources: Record<strin
     revision: '1',
     active: 'custom',
     profileName: 'Default',
+    target: {profileSlug: 'default', revision: '0123456789abcdef', systemDark: false},
     variant: 'dark',
     choices: [],
     values: {'color.ground': '#111111', 'color.side': '#111111', 'color.text': '#eeeeee', ...values},

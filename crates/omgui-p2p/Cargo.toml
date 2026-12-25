@@ -5,15 +5,23 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+testing = []
+
 [dependencies]
-omgui-util.workspace = true
+omgui-journal.workspace = true
+omgui-exec = { workspace = true, features = ["paths"] }
+omgui-harness-api.workspace = true
+async-trait.workspace = true
+omgui-id = { workspace = true, features = ["public-key"] }
+omgui-task.workspace = true
+omgui-util-api.workspace = true
 omgui-core.workspace = true
-omgui-contracts-base.workspace = true
-omgui-contracts-harness.workspace = true
-omgui-settings = { path = "../omgui-settings" }
+omgui-core-api.workspace = true
+omgui-settings-api = { path = "../omgui-settings-api" }
 omgui-bus = { path = "../omgui-bus" }
-omgui-session = { path = "../omgui-session" }
-omgui-trust = { path = "../omgui-trust" }
+omgui-bus-api = { path = "../omgui-bus-api" }
+omgui-base-api.workspace = true
 omgui-net.workspace = true
 tokio.workspace = true
 futures.workspace = true
@@ -23,20 +31,25 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 data-encoding = "2"
+scopeguard = "1"
 
 [dev-dependencies]
-omgui-harness = { path = "../omgui-harness", default-features = false, features = ["opencode"] }
+omgui-fs = { workspace = true, features = ["testing"] }
+omgui-session = { path = "../omgui-session" }
+omgui-trust = { path = "../omgui-trust" }
 tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_SystemServices",
     "Win32_System_WindowsProgramming",
 ] }

@@ -40,17 +40,21 @@ def runtime_paths(requirements):
     return paths
 
 
-def cache_key(pr):
+def build_environment(*, include_go=True):
     flags = {key: value for key, value in os.environ.items()
-             if key.startswith(('CARGO_BUILD_', 'CARGO_PROFILE_', 'CARGO_TARGET_', 'CARGO_ENCODED_',
-                                'CMAKE_', 'GO', 'CGO_'))
+             if key.startswith(('CARGO_BUILD_', 'CARGO_PROFILE_', 'CARGO_TARGET_', 'CARGO_ENCODED_', 'CMAKE_'))
+             or (include_go and key.startswith(('GO', 'CGO_')))
              or key in {'RUSTFLAGS', 'RUSTC', 'CARGO_HOME', 'CARGO_INCREMENTAL', 'CC', 'CXX', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS'}}
     compiler = (subprocess.check_output(('rustc', '-vV'), text=True),
                 subprocess.check_output(('cargo', '-V'), text=True))
-    platform = [os.environ[key] for key in ('RUNNER_OS', 'RUNNER_ARCH', 'ImageOS', 'ImageVersion')]
+    image = [os.environ[key] for key in ('RUNNER_OS', 'RUNNER_ARCH', 'ImageOS', 'ImageVersion')]
+    return json.dumps([str(ROOT), image, compiler, flags], sort_keys=True).encode()
+
+
+def cache_key():
     digest = hashlib.sha256(os.environ['RUST_INPUTS'].encode())
-    digest.update(json.dumps([str(ROOT), platform, compiler, flags], sort_keys=True).encode())
-    return f'backend-tests-pr-{pr}-{platform[0]}-{platform[1]}-{digest.hexdigest()}'
+    digest.update(build_environment())
+    return f"backend-tests-{os.environ['RUNNER_OS']}-{os.environ['RUNNER_ARCH']}-{digest.hexdigest()}"
 
 
 def prior_archive(key, runs, fetch=ci_reuse.api):
@@ -76,15 +80,17 @@ def archive(bundle, build, plan):
     if nextest is None:
         raise ValueError(f'{NEXTEST_BIN} is not on PATH')
     command = (nextest, 'nextest')
-    binaries = json.loads(subprocess.check_output((*command, 'list', '--list-type', 'binaries-only',
-                                                    '--message-format', 'json', *build)))
+    messages = subprocess.check_output((*command, 'list', '--list-type', 'binaries-only',
+                                        '--cargo-message-format', 'json-render-diagnostics',
+                                        '--message-format', 'json', *build)).splitlines()
+    binaries = json.loads(messages.pop())
     target = ROOT / 'target'
     check_build_paths(target, binaries)
     runtime = runtime_paths(plan)
     for path in runtime.values():
         require_executable(path)
     paths = {path.relative_to(target).as_posix() for path in runtime.values()}
-    paths.update(dependency_build_outputs(binaries))
+    paths.update(dependency_build_outputs(target, map(json.loads, messages), binaries))
     bundle.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=bundle.parent) as tmp:
         args = []
@@ -99,10 +105,10 @@ def archive(bundle, build, plan):
         tool.write(nextest, NEXTEST_BIN)
 
 
-def dependency_build_outputs(binaries):
-    tested_packages = {binary['package-id'] for binary in binaries['rust-binaries'].values()}
-    return {path for package, path in binaries['rust-build-meta']['build-script-out-dirs'].items()
-            if package.startswith('path+file:') and package not in tested_packages}
+def dependency_build_outputs(target, messages, binaries):
+    archived = set(binaries['rust-build-meta']['build-script-out-dirs'].values())
+    return {Path(message['out_dir']).relative_to(target).as_posix() for message in messages
+            if message['reason'] == 'build-script-executed' and message['package_id'].startswith('path+file:')} - archived
 
 
 def check_path(name, expected, recorded):
@@ -132,9 +138,9 @@ def run_omp_smoke(bundle, run, env):
     exe.chmod(0o755)
     start = monotonic()
     proc = subprocess.run((*run, '--run-ignored', 'only', '--no-tests', 'fail', '-E',
-                          'package(=omgui-mcp) & test(=bridge::tests::real_omp_rpc_smoke)'),
+                          'package(=omgui-app) & test(=bridge::tests::real_omp_rpc_smoke)'),
                           env={**env, 'OMGUI_TEST_OMP': str(exe)})
-    report('cargo:omgui-mcp:real_omp_rpc_smoke', 'passed' if not proc.returncode else 'failed', (monotonic() - start) * 1000)
+    report('cargo:omgui-app:real_omp_rpc_smoke', 'passed' if not proc.returncode else 'failed', (monotonic() - start) * 1000)
     proc.check_returncode()
 
 

@@ -1,0 +1,509 @@
+use std::path::{Path, PathBuf};
+
+use napi::{Error, Result};
+use napi_derive::napi;
+use omgui_journal::agent_run::transcript_ref;
+use omgui_session_view::session_activity::{attr_of, job_kind, job_label};
+use omgui_session_view::activity_timeline::TimelineUpdate;
+use omgui_harness_api::{Availability, AvailabilityStatus, Feature};
+use omgui_app::Application;
+use omgui_core::MemorySink;
+use omgui_core_api::{Dom, JobKind, attr};
+use omgui_core_api::NodeId;
+use omgui_harness_runtime::registry::Harness;
+use super::{Probe, Target, probe_targets, sidebar_sessions::harness_label};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::runtime::{Lease, exclusive};
+use crate::configuration::preferences;
+use omgui_node_sessions::{decimal_id, not_running, transcript};
+use omgui_napi::{Operation, blocking, invalid, invalid_if, operation_error, validate_session_id};
+
+const MAX_QUESTION_BYTES: usize = 65_536;
+const MAX_EXECUTABLE_BYTES: usize = 4_096;
+
+fn parse_node_id(text: &str) -> Result<u64> {
+    decimal_id(text).filter(|id| *id != 0).ok_or_else(|| invalid("Node ID must be a positive unsigned 64-bit integer"))
+}
+
+async fn node_request(data_dir: String, session: &str, node: &str) -> Result<(Lease, u64)> {
+    validate_session_id(session)?;
+    let node = parse_node_id(node)?;
+    Ok((Lease::acquire(data_dir).await?, node))
+}
+
+fn validate_btw_record_id(record_id: Option<&str>) -> Result<()> {
+    invalid_if(record_id.is_some_and(|id| id.is_empty() || id.len() > 128 || id.chars().any(char::is_control)),
+        "Invalid side question record ID")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HarnessDiagnostic {
+    id: &'static str,
+    label: &'static str,
+    program: &'static str,
+    server_url: bool,
+    is_default: bool,
+    available: bool,
+    status: AvailabilityStatus,
+    version: Option<String>,
+    detail: Option<String>,
+    executable: Option<String>,
+    configured: Option<String>,
+    recovery_hint: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HarnessesOverview {
+    default_id: String,
+    harnesses: Vec<HarnessDiagnostic>,
+}
+
+fn recovery_hint(entry: &Harness, availability: &Availability, omp_ready: bool) -> Option<String> {
+    let action = match availability.status {
+        AvailabilityStatus::Ready | AvailabilityStatus::Unknown => return None,
+        AvailabilityStatus::NotInstalled => "Install",
+        _ => "Update or reinstall",
+    };
+    match entry.id {
+        "claude-code" | "codex" => Some(format!(
+            "{action} the {} CLI, or set its executable in Harnesses. Then choose Recheck.",
+            entry.label
+        )),
+        "omp2" => {
+            let fallback = if omp_ready {
+                " Use regular omp for now."
+            } else {
+                ""
+            };
+            Some(format!(
+                "Use an omp build with RPC DOM streaming. Set its executable in Harnesses, then choose Recheck.{fallback}"
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[napi]
+pub(crate) async fn harnesses_overview(data_dir: String) -> Result<String> {
+    let (_lease, default_id, targets) = probe_targets(data_dir, Probe::Overview).await?;
+    let probed = futures::future::join_all(targets.into_iter().map(|Target { entry, configured, adapter }| async move {
+        (entry, configured, adapter.availability().await)
+    })).await;
+    let omp_ready = probed.iter().any(|(entry, _, availability)| entry.id == "omp" && availability.is_ready());
+
+    let harnesses = probed.into_iter().map(|(entry, configured, availability)| HarnessDiagnostic {
+        id: entry.id,
+        label: entry.label,
+        program: entry.program,
+        server_url: entry.traits.server_url,
+        is_default: entry.id == default_id,
+        available: availability.is_ready(),
+        status: availability.status,
+        recovery_hint: recovery_hint(entry, &availability, omp_ready),
+        detail: availability.detail.filter(|d| Some(d) != availability.version.as_ref()),
+        version: availability.version,
+        executable: availability.executable.map(|p| p.display().to_string()),
+        configured: configured.map(|p| p.display().to_string()),
+    }).collect();
+    serde_json::to_string(&HarnessesOverview { default_id, harnesses }).operation("Serialize harnesses")
+}
+
+async fn read_snapshot<T: Serialize>(
+    data_dir: String,
+    session_id: String,
+    name: &'static str,
+    read: impl FnOnce(&Application, &str) -> omgui_util_api::error::Result<T> + Send + 'static,
+) -> Result<String> {
+    Lease::acquire(data_dir).await?.history(move |app| {
+        let app = app.ok_or_else(|| Error::from_reason(format!("Session {session_id} doesn't exist")))?;
+        let snapshot = read(app, &session_id).map_err(|error| operation_error(&format!("Read {name}"), error))?;
+        serde_json::to_string(&snapshot).map_err(|error| operation_error(&format!("Serialize {name}"), error))
+    }).await
+}
+
+#[napi]
+pub(crate) async fn session_activity(data_dir: String, session_id: String) -> Result<String> {
+    validate_session_id(&session_id)?;
+    read_snapshot(data_dir, session_id, "session activity", Application::session_activity).await
+}
+
+async fn agent_transcript(data_dir: String, session_id: String, node_id: String, preview: bool) -> Result<String> {
+    let (lease, node_id) = node_request(data_dir, &session_id, &node_id).await?;
+    let history = lease.application_history()?
+        .ok_or_else(|| Error::from_reason(format!("Session {session_id} doesn't exist")))?;
+    let snapshot = |id: String| {
+        let app = history.clone();
+        blocking(move || app.snapshot(&id).operation("Read subagent transcript"))
+    };
+    let parent = snapshot(session_id.clone()).await?;
+    let job = parent.get(NodeId(node_id)).filter(|node| job_kind(node) == Some(JobKind::Subagent))
+        .ok_or_else(|| Error::from_reason("Subagent job not found"))?;
+    let title = (!preview).then(|| job_label(job).to_owned());
+    let render = move |dom: &Dom| match title {
+        None => transcript::preview(dom).to_string(),
+        Some(title) => Value::Object(serde_json::Map::from_iter([
+            ("title".into(), Value::String(title)),
+            ("transcript".into(), transcript::project_agent(dom)),
+        ])).to_string(),
+    };
+    let child = if job.attr(attr::DELEGATED_ACCESS).is_some() {
+        let child = attr_of(job, attr::SESSION)
+            .ok_or_else(|| Error::from_reason("Delegated subagent session is unavailable"))?;
+        validate_session_id(child)?;
+        child
+    } else if let Some(reference) = transcript_ref(job) {
+        if !history.library().ids().operation("List sessions")?.iter().any(|id| id == reference) {
+            let path = PathBuf::from(reference);
+            omgui_napi::fail_if(!path.is_file(), "The subagent's transcript isn't on this machine")?;
+            let app = lease.load().await?;
+            let harness = parent.root().and_then(|root| root.str_attr(attr::HARNESS))
+                .ok_or_else(|| Error::from_reason("The parent session has no recorded harness"))?;
+            let adapter = app.adapter(harness)
+                .ok_or_else(|| Error::from_reason("The parent session's harness isn't supported here"))?;
+            return blocking(move || {
+                let sink = MemorySink::new();
+                adapter.import(&path, &sink).operation("Read subagent transcript")?;
+                Ok(sink.with_dom(render))
+            }).await;
+        }
+        reference
+    } else {
+        let unavailable = || Error::from_reason("No transcript is available for this subagent");
+        let agent_id = attr_of(job, attr::ID).ok_or_else(unavailable)?;
+        let app = lease.application().ok_or_else(unavailable)?;
+        let running = app.binding(&session_id).ok_or_else(unavailable)?;
+        let supported = app.adapter(running.harness()).is_some_and(|adapter| {
+            let caps = adapter.capabilities();
+            caps.has(Feature::SubagentTranscripts) || caps.has(Feature::SubagentMessages)
+        });
+        omgui_napi::fail_if(!supported, "This harness does not expose subagent transcripts")?;
+        let read = running.subagent_transcript(agent_id).await.operation("Read subagent transcript")?;
+        return Ok(render(&read.dom));
+    };
+    let dom = snapshot(child.to_owned()).await?;
+    Ok(render(&dom))
+}
+
+#[derive(Serialize)]
+struct TimelineResponse {
+    #[serde(flatten)]
+    update: TimelineUpdate,
+    live: bool,
+}
+
+#[napi]
+pub(crate) async fn session_timeline(data_dir: String, session_id: String, revision: Option<String>) -> Result<String> {
+    validate_session_id(&session_id)?;
+    let after = revision.as_deref().map(|value| match value {
+        "0" => Ok(0),
+        other => parse_node_id(other),
+    }).transpose()?;
+    read_snapshot(data_dir, session_id, "session activity timeline", move |app, id| {
+        let update = app.library().activity_timeline(id, after)?;
+        let live = app.binding(id).is_some_and(|binding| binding.state() != omgui_harness_api::SessionState::Closed);
+        Ok(TimelineResponse { update, live })
+    }).await
+}
+
+#[napi]
+pub(crate) async fn session_agent_transcript(
+    data_dir: String,
+    session_id: String,
+    node_id: String,
+) -> Result<String> {
+    agent_transcript(data_dir, session_id, node_id, false).await
+}
+
+#[napi]
+pub(crate) async fn session_agent_transcript_preview(
+    data_dir: String,
+    session_id: String,
+    node_id: String,
+) -> Result<String> {
+    agent_transcript(data_dir, session_id, node_id, true).await
+}
+
+#[napi]
+pub(crate) async fn session_agent_detach(
+    data_dir: String,
+    session_id: String,
+    node_id: String,
+) -> Result<String> {
+    let (lease, node_id) = node_request(data_dir, &session_id, &node_id).await?;
+    let app = lease.application().ok_or_else(|| not_running(&session_id))?.clone();
+    blocking(move || {
+        app.detach_session_agent(&session_id, node_id).operation("Detach subagent")
+    })
+    .await
+}
+
+#[napi]
+pub(crate) async fn session_job_stop(
+    data_dir: String,
+    session_id: String,
+    node_id: String,
+) -> Result<()> {
+    let (lease, node_id) = node_request(data_dir, &session_id, &node_id).await?;
+    let app = lease.application().ok_or_else(|| not_running(&session_id))?;
+    app.stop_session_job(&session_id, node_id)
+        .await.operation("Stop job")
+}
+
+#[napi]
+pub(crate) async fn session_tree(data_dir: String, session_id: String) -> Result<String> {
+    validate_session_id(&session_id)?;
+    read_snapshot(data_dir, session_id, "session tree", |app, id| app.session_tree(id, |harness| harness_label(harness).to_owned())).await
+}
+
+#[napi]
+pub(crate) async fn session_tree_fork(
+    data_dir: String,
+    session_id: String,
+    node_id: String,
+) -> Result<String> {
+    let (lease, node_id) = node_request(data_dir, &session_id, &node_id).await?;
+    let _projects = lease.lock_projects().await;
+    let app = super::launch::refresh(&lease).await?;
+    app.fork_at_turn(&session_id, node_id)
+        .await.operation("Fork session")
+}
+
+#[napi]
+pub(crate) async fn session_tree_rewind(
+    data_dir: String,
+    session_id: String,
+    node_id: String,
+) -> Result<String> {
+    let (lease, node_id) = node_request(data_dir, &session_id, &node_id).await?;
+    let _projects = lease.lock_projects().await;
+    let app = super::launch::refresh(&lease).await?;
+    let outcome = app
+        .rewind_to_turn(&session_id, node_id)
+        .await.operation("Rewind session")?;
+    serde_json::to_string(&outcome).operation("Serialize rewind result")
+}
+
+#[napi]
+pub(crate) async fn session_btw(data_dir: String, session_id: String) -> Result<String> {
+    validate_session_id(&session_id)?;
+    read_snapshot(data_dir, session_id, "side questions", Application::btw_snapshot).await
+}
+
+#[napi]
+pub(crate) async fn session_btw_ask(
+    data_dir: String,
+    session_id: String,
+    question: String,
+    record_id: Option<String>,
+) -> Result<String> {
+    validate_session_id(&session_id)?;
+    validate_btw_record_id(record_id.as_deref())?;
+    invalid_if(question.len() > MAX_QUESTION_BYTES || question.contains('\0') || question.trim().is_empty(),
+        "Enter a valid side question")?;
+    let lease = Lease::acquire(data_dir).await?;
+    let app = lease
+        .application()
+        .ok_or_else(|| Error::from_reason("Send a message first to start this session"))?;
+    let record = app
+        .btw_ask(&session_id, question, record_id)
+        .await.operation("Ask side question")?;
+    serde_json::to_string(&record).operation("Serialize side question")
+}
+
+#[napi]
+pub(crate) async fn session_btw_cancel(
+    data_dir: String,
+    session_id: String,
+    record_id: Option<String>,
+) -> Result<bool> {
+    validate_session_id(&session_id)?;
+    validate_btw_record_id(record_id.as_deref())?;
+    let lease = Lease::acquire(data_dir).await?;
+    let app = lease.application().ok_or_else(|| not_running(&session_id))?;
+    app.btw_cancel(&session_id, record_id)
+        .await.operation("Cancel side question")
+}
+
+#[napi]
+pub(crate) async fn harnesses_set_default(data_dir: String, id: String) -> Result<String> {
+    let entry = super::require_harness(&id)?;
+    let (lease, _, targets) = probe_targets(data_dir.clone(), Probe::Candidate(entry)).await?;
+    let target = targets.first().expect("candidate comes from the harness registry");
+    if !target.adapter.availability().await.is_ready() {
+        return Err(Error::from_reason(format!("{} is unavailable", entry.label)));
+    }
+    drop(lease);
+
+    edit_harness(data_dir, move |path| preferences::set_harness_default(path, &id)).await
+}
+
+async fn edit_harness(data_dir: String, edit: impl FnOnce(&Path) -> Result<()> + Send + 'static) -> Result<String> {
+    exclusive(data_dir.clone(), move |path, app, _| {
+        blocking(move || {
+            edit(&path)?;
+            if let Some(app) = app {
+                app.refresh_harnesses().operation("Reload harness settings")?;
+            }
+            Ok(())
+        })
+    }).await?;
+    harnesses_overview(data_dir).await
+}
+
+#[napi]
+pub(crate) async fn harnesses_set_executable(
+    data_dir: String,
+    id: String,
+    executable: Option<String>,
+) -> Result<String> {
+    let entry = super::require_harness(&id)?;
+    invalid_if(entry.traits.server_url,
+        "Server-based harnesses do not use a local executable path")?;
+    invalid_if(executable.as_deref().is_some_and(|value| {
+        value.is_empty() || value.len() > MAX_EXECUTABLE_BYTES || value.chars().any(char::is_control)
+            || !Path::new(value).is_absolute() || !Path::new(value).is_file()
+    }), "Choose an existing program file")?;
+    edit_harness(data_dir, move |path| preferences::set_harness_executable(path, &id, executable.as_deref().map(Path::new))).await
+}
+
+#[cfg(test)]
+mod tests {
+    use omgui_core_api::writer::DomWriter;
+    use super::*;
+    use omgui_core_api::{Draft, ElementKind};
+    use crate::runtime::test_host::{expect_invalid, expect_reason, response, session_root, with_workspace};
+
+    #[tokio::test]
+    async fn reading_snapshots_does_not_initialize_missing_session_storage() {
+        with_workspace(async |dir| {
+            for read in [
+                session_activity(dir.into(), "missing".into()).await,
+                session_timeline(dir.into(), "missing".into(), None).await,
+                session_tree(dir.into(), "missing".into()).await,
+                session_btw(dir.into(), "missing".into()).await,
+            ] {
+                expect_reason(read, "Session missing doesn't exist");
+            }
+            assert!(!Path::new(dir).join("sessions").exists());
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn session_timeline_rejects_grant_only_session_ids() {
+        with_workspace(async |dir| {
+            let app = Lease::acquire(dir.into()).await.unwrap().open_history().unwrap();
+            let journal = app.library().create("shared").unwrap();
+            let w = DomWriter::new(&*journal.writer).at(1);
+            let root = w.commit(session_root("shared", "omp", "local", 1, [])).unwrap();
+            w.insert(root, ElementKind::Turn, [(attr::STATUS, "done")], "").unwrap();
+            let peer = "peer:peer-a:shared";
+            expect_invalid(session_timeline(dir.into(), peer.to_owned(), None).await);
+            let response = response(session_timeline(dir.into(), "shared".into(), None).await);
+            assert_eq!(response["rows"][0]["kind"], "turn");
+            assert_eq!(response["harness"], "omp");
+            app.library().close("shared").unwrap();
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn session_timeline_live_deltas_reopen_fork_and_rewind() {
+        with_workspace(async |dir| {
+            let app = Lease::acquire(dir.into()).await.unwrap().open_history().unwrap();
+            let journal = app.library().create("source").unwrap();
+            let w = DomWriter::new(&*journal.writer).at(10);
+            let root = w.commit(session_root("source", "codex", "local", 1, [])).unwrap();
+            let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, "running")], "").unwrap();
+            let call = w.insert(turn, ElementKind::Call, [(attr::TOOL, "shell")], "").unwrap();
+            let user = w.insert(turn, ElementKind::Message, [(attr::ROLE, "user")], "inspect").unwrap();
+            let fork_at = journal.writer.seq();
+            let read = async |id: &str, after: Option<u64>| {
+                response(session_timeline(dir.into(), id.into(), after.map(|n| n.to_string())).await)
+            };
+            let baseline = read("source", None).await;
+            assert_eq!(baseline["rows"][0]["chat"], user.to_string());
+
+            let answer = w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant")], "answer").unwrap();
+            w.append(answer, " continued").unwrap();
+            w.set(call, attr::STATUS, "error").unwrap();
+            let changed = read("source", Some(fork_at)).await;
+            assert_eq!(changed["reset"], false);
+            assert_eq!(changed["rows"][0]["id"], call.to_string());
+            assert_eq!(changed["rows"][0]["status"], "error");
+            assert_eq!(changed["rows"][1]["id"], answer.to_string());
+            assert_eq!(changed["rows"].as_array().unwrap().len(), 2);
+            let before_stream = journal.writer.seq();
+            let current = read("source", Some(before_stream)).await;
+            assert_eq!(current["reset"], false);
+            assert_eq!(current["rows"], serde_json::json!([]));
+
+            journal.writer.commit_batch_if_revision(before_stream, (0..513).map(|_| Draft::append(answer, "x"))).unwrap();
+            assert_eq!(read("source", Some(before_stream)).await["reset"], true);
+            assert_eq!(read("source", Some(u64::MAX)).await["reset"], true);
+            let active = read("source", None).await;
+            app.library().close("source").unwrap();
+            let reopened = read("source", None).await;
+            assert_eq!(reopened["rows"], active["rows"]);
+            assert_eq!(reopened["revision"], active["revision"]);
+
+            app.library().fork("source", fork_at, "fork").unwrap();
+            assert_eq!(read("fork", None).await["rows"], baseline["rows"]);
+            let source = app.library().open("source").unwrap();
+            let before_rewind = source.writer.seq();
+            source.writer.commit_batch_if_revision(before_rewind, [
+                Draft::remove(turn),
+                Draft::insert(root, ElementKind::Turn, [(attr::STATUS, "running")], ""),
+            ]).unwrap();
+            let replacement = read("source", Some(before_rewind)).await;
+            assert_eq!(replacement["reset"], true);
+            assert_eq!(replacement["rows"].as_array().unwrap().len(), 1);
+            assert_ne!(replacement["rows"][0]["id"], turn.to_string());
+            assert_eq!(read("fork", None).await["rows"], baseline["rows"]);
+            app.library().close("source").unwrap();
+            app.library().close("fork").unwrap();
+        }).await;
+    }
+
+    #[test]
+    fn parse_node_id_accepts_positive_u64_and_rejects_malformed() {
+        assert_eq!(parse_node_id("1").unwrap(), 1);
+        assert_eq!(parse_node_id("18446744073709551615").unwrap(), u64::MAX);
+        for bad in ["", "0", "01", "-1", "+1", "abc", "18446744073709551616", "1\n"] {
+            assert!(parse_node_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sanitize_readonly_transcript_clears_working_decisions_and_composer_activity() {
+        let sink = MemorySink::new();
+        let w = DomWriter::new(&sink).at(0);
+        let root = w.commit(session_root("child", "omp", "n", 1, [])).unwrap();
+        let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, "running")], "").unwrap();
+        w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant")], "Hello").unwrap();
+
+        w.insert(turn, ElementKind::Decision, [(attr::KIND, "question"), (attr::STATUS, "waiting")], "Choose").unwrap();
+        let live = sink.with_dom(transcript::project);
+        assert_eq!(live["decisions"].as_array().unwrap().len(), 1);
+        let projected = sink.with_dom(transcript::project_agent);
+        assert_eq!(projected["status"], live["status"]);
+        assert_eq!(projected["working"], Value::Bool(false));
+        assert_eq!(projected["decisions"], Value::Array(Vec::new()));
+        assert!(projected.get("composerActivity").is_none());
+        assert_eq!(projected["messages"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn recovery_hint_matches_expected_harnesses() {
+        let codex = omgui_app::HARNESSES.find("codex").unwrap();
+        let missing = Availability::unavailable(AvailabilityStatus::NotInstalled, "`codex` not found");
+        assert!(recovery_hint(codex, &missing, true).unwrap().contains("Install the Codex CLI"));
+        assert_eq!(serde_json::to_value(missing.status).unwrap(), "notInstalled");
+        let failed = Availability::unavailable(AvailabilityStatus::Failed, "bad");
+        assert!(recovery_hint(codex, &failed, true).unwrap().contains("Update or reinstall"));
+        let ready = Availability::ready(None, Some("1.0.0".into()));
+        assert!(recovery_hint(codex, &ready, true).is_none());
+    }
+}

@@ -1,14 +1,17 @@
+import {client} from './client';
 import {Button} from '@astryxdesign/core/Button';
-import {useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef} from 'react';
 import {createPortal} from 'react-dom';
-import {attachTheme} from '../../theme/renderer/liveTheme';
-import type {Tile} from '../shared/layout';
+import {useSlots} from './slots';
+import {detachedDocumentCSP} from '../shared/detachedView';
+import type {Tile} from '../shared/api';
 import {appendMount} from '../../../ui/resizeOwners';
+
+declare const process: {readonly env: {readonly NODE_ENV?: string}};
 
 interface DetachedWindow {
   readonly popup: Window;
   readonly root: HTMLElement;
-  readonly title: string;
 }
 
 interface OpenWindow extends DetachedWindow {
@@ -17,11 +20,11 @@ interface OpenWindow extends DetachedWindow {
 
 const themeAttributes = ['class', 'lang', 'dir', 'data-astryx-theme', 'data-astryx-scheme', 'data-theme', 'data-omgui-reduce-motion'];
 
-function prepareDocument(child: Document, title: string) {
+function prepareDocument(child: Document, title: string, attachTheme: ReturnType<typeof useSlots>['attachTheme']) {
   child.title = `${title} — Oh My GUI`;
   const policy = child.createElement('meta');
   policy.httpEquiv = 'Content-Security-Policy';
-  policy.content = "script-src 'none'";
+  policy.content = detachedDocumentCSP(document.location.href);
   child.head.append(policy);
   const styles: Promise<void>[] = [];
   for (const source of document.head.querySelectorAll<HTMLLinkElement>('link[rel~="stylesheet"][href]')) {
@@ -77,14 +80,15 @@ function prepareDocument(child: Document, title: string) {
   return {root, loaded, dispose() { observer.disconnect(); devStyles?.disconnect(); detachTheme(); }};
 }
 
-export function useDetachedTiles(onRestore: (tile: Tile) => void) {
+export function useDetachedTiles(onRestore: (tile: Tile, reopen: boolean) => void) {
+  const {attachTheme} = useSlots();
   const registry = useRef<Map<Tile, OpenWindow>>(null);
   const entries = registry.current ??= new Map<Tile, OpenWindow>();
   const [windows, setWindows] = useState<ReadonlyMap<Tile, DetachedWindow>>(() => new Map());
   const restore = useRef(onRestore);
   useLayoutEffect(() => { restore.current = onRestore; }, [onRestore]);
 
-  const redock = useCallback((tile: Tile) => {
+  const redock = useCallback((tile: Tile, reopen = true) => {
     const record = entries.get(tile);
     if (!record) return;
     entries.delete(tile);
@@ -95,7 +99,7 @@ export function useDetachedTiles(onRestore: (tile: Tile) => void) {
       next.delete(tile);
       return next;
     });
-    restore.current(tile);
+    restore.current(tile, reopen);
   }, [entries]);
 
   const open = useCallback((tile: Tile, title: string): boolean => {
@@ -106,7 +110,7 @@ export function useDetachedTiles(onRestore: (tile: Tile) => void) {
     }
     if (existing) redock(tile);
 
-    const name = window.omgui.authorizeTileWindow(tile);
+    const name = client().authorizeTileWindow(tile);
     if (!name) return false;
     const popup = window.open('about:blank', name);
     if (!popup) return false;
@@ -121,14 +125,14 @@ export function useDetachedTiles(onRestore: (tile: Tile) => void) {
     }
     popup.opener = null;
 
-    const {root, loaded, dispose} = prepareDocument(child, title);
+    const {root, loaded, dispose} = prepareDocument(child, title, attachTheme);
     let closing = false;
     const closed = () => {
       closing = true;
       if (entries.get(tile) === record) redock(tile);
     };
     const record: OpenWindow = {
-      popup, root, title,
+      popup, root,
       dispose() {
         dispose();
         if (!closing && !popup.closed) {
@@ -148,7 +152,7 @@ export function useDetachedTiles(onRestore: (tile: Tile) => void) {
       }
     });
     return true;
-  }, [entries, redock]);
+  }, [attachTheme, entries, redock]);
 
   const disposeAll = useCallback(() => {
     for (const record of entries.values()) record.dispose();
@@ -173,38 +177,46 @@ export function useDetachedTiles(onRestore: (tile: Tile) => void) {
     };
   }, [disposeAll, entries, redock]);
 
-  const focus = useCallback((tile: Tile) => {
-    const record = entries.get(tile);
-    if (!record) return;
-    if (record.popup.closed) redock(tile);
-    else record.popup.focus();
-  }, [entries, redock]);
+  const focusDetached = useCallback((tile: Tile) => {
+    if (!windows.has(tile)) return false;
+    const popup = entries.get(tile)?.popup;
+    if (popup?.closed) redock(tile);
+    else popup?.focus();
+    return true;
+  }, [entries, redock, windows]);
 
-  return {windows, open, focus, redock, closeAll};
+  return {windows, open, focusDetached, redock, closeAll};
 }
 
-export function DetachedTile({tile, window: detached, mount, onReturn, locked}: {
+export function TileMount({mount, ...props}: {mount: HTMLElement} & ComponentPropsWithoutRef<'section'>) {
+  const attach = useCallback((slot: HTMLElement | null) => {
+    if (!slot) return;
+    appendMount(slot, mount);
+    return () => { if (mount.parentNode === slot) mount.remove(); };
+  }, [mount]);
+  return <section ref={attach} {...props} />;
+}
+
+export function DetachedTile({tile, root, title, mount, onReturn, locked}: {
   tile: Tile;
-  window: DetachedWindow;
+  root: HTMLElement;
+  title: string;
   mount: HTMLElement;
   onReturn: () => void;
   locked: boolean;
 }) {
-  const body = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
-    const slot = body.current!;
-    appendMount(slot, mount);
-    return () => { if (mount.parentNode === slot) mount.remove(); };
-  }, [detached.root, mount]);
+    root.ownerDocument.title = `${title} — Oh My GUI`;
+  }, [root, title]);
 
   return createPortal(
-    <section className="detached-tile" data-detached-tile={tile} aria-label={detached.title}>
+    <section className="detached-tile" data-detached-tile={tile} aria-label={title}>
       <header className="detached-tile-header">
-        <strong>{detached.title}</strong>
+        <strong>{title}</strong>
         <Button label="Return to workspace" size="sm" variant="ghost" isDisabled={locked} onClick={onReturn} />
       </header>
-      <section className="detached-tile-body" ref={body} />
+      <TileMount className="detached-tile-body" mount={mount} />
     </section>,
-    detached.root,
+    root,
   );
 }

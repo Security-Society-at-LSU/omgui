@@ -5,14 +5,14 @@ fn windows_docker_probe_explains_daemon_not_running() {
     let offline = fail(Errc::Io, "named pipe refused the connection");
     let error = docker_platform(offline, true, "x86_64").unwrap_err();
     assert_eq!(error.code, Errc::Io);
-    assert!(error.msg.contains("not running") && error.msg.contains("start Docker Desktop"), "{error}");
+    assert!(error.message.contains("not running") && error.message.contains("start Docker Desktop"), "{error}");
 }
 
 #[test]
 fn windows_docker_probe_explains_windows_container_mode() {
     let error = docker_platform(Ok("windows x86_64\r\n".into()), true, "x86_64").unwrap_err();
     assert_eq!(error.code, Errc::Unsupported);
-    assert!(error.msg.contains("Windows containers") && error.msg.contains("switch to Linux containers"), "{error}");
+    assert!(error.message.contains("Windows containers") && error.message.contains("switch to Linux containers"), "{error}");
 }
 
 #[test]
@@ -22,7 +22,7 @@ fn windows_docker_probe_requires_an_amd64_linux_engine() {
     }
     let error = docker_platform(Ok("linux aarch64".into()), true, "x86_64").unwrap_err();
     assert_eq!(error.code, Errc::Unsupported);
-    assert!(error.msg.contains("linux/amd64"), "{error}");
+    assert!(error.message.contains("linux/amd64"), "{error}");
 }
 
 #[test]
@@ -33,7 +33,7 @@ fn windows_docker_stub_uses_the_guest_companion_or_an_explicit_override() {
     std::fs::write(native, b"MZ").unwrap();
     let error = windows_docker_stub(None, || Ok(exe.clone())).unwrap_err();
     assert_eq!(error.code, Errc::NotFound);
-    assert!(error.msg.contains("Linux sandbox stub missing"), "{error}");
+    assert!(error.message.contains("Linux sandbox stub missing"), "{error}");
 
     let packaged = dir.path().join(LINUX_STUB);
     let override_path = dir.path().join("my guest stub");
@@ -47,7 +47,7 @@ fn windows_docker_stub_uses_the_guest_companion_or_an_explicit_override() {
     assert_eq!(error.code, Errc::NotFound, "a bad override must not fall back to the packaged stub");
     let error = windows_docker_stub(Some(PathBuf::from("relative-stub")), || Ok(exe)).unwrap_err();
     assert_eq!(error.code, Errc::InvalidArgument);
-    assert!(error.msg.contains("absolute path"), "{error}");
+    assert!(error.message.contains("absolute path"), "{error}");
 }
 
 fn valid_elf_fixture() -> Vec<u8> {
@@ -86,7 +86,7 @@ fn windows_docker_stub_rejects_pe_wrong_elf_and_truncation() {
         std::fs::write(&path, bad).unwrap();
         let error = validate_windows_docker_stub(&path).unwrap_err();
         assert_eq!(error.code, Errc::Unsupported);
-        assert!(error.msg.contains("x86-64 Linux ELF executable"), "{error}");
+        assert!(error.message.contains("x86-64 Linux ELF executable"), "{error}");
     }
 }
 
@@ -103,7 +103,7 @@ fn windows_docker_stub_mount_rejects_unc_shares() {
     for path in [r"\\server\share\omgui-sandbox-stub-linux", r"\\?\UNC\server\share\omgui-sandbox-stub-linux"] {
         let error = docker_mount(Path::new(path), true).unwrap_err();
         assert_eq!(error.code, Errc::Unsupported);
-        assert!(error.msg.contains("local drive") && error.msg.contains("UNC"), "{error}");
+        assert!(error.message.contains("local drive") && error.message.contains("UNC"), "{error}");
     }
 }
 
@@ -114,7 +114,7 @@ fn docker_endpoint_rejects_remote_contexts() {
     }
     for path in ["npipe:////server/pipe/docker_engine", "npipe:////./pipe/../docker_engine", "npipe:////./pipe/"] {
         let error = validate_docker_endpoint(path, true).unwrap_err();
-        assert!(error.msg.contains("local Docker Desktop named pipe"), "{error}");
+        assert!(error.message.contains("local Docker Desktop named pipe"), "{error}");
     }
     for path in ["ssh://example.invalid", "tcp://example.invalid:2375", "tcp://127.0.0.1:2375"] {
         for windows in [false, true] {
@@ -143,7 +143,7 @@ fn docker_create_copies_unc_workspace_without_a_project_bind() {
     let spec = spec();
     let mount = docker_mount(Path::new(r"C:\Program Files\omgui-sandbox-stub-linux"), true).unwrap();
     let mut cmd = std::process::Command::new("docker");
-    docker_create(&mut cmd, &SandboxSettings::default(), &spec, &mount).unwrap();
+    docker_create(&mut cmd, &omgui_settings::app::default_sandbox(), &spec, &mount).unwrap();
     assert_eq!(arg_value(&cmd, "--mount"), Some(mount.as_str()));
     assert_eq!(arg_value(&cmd, "--workdir"), Some("/workspace"));
     assert_eq!(cmd.get_args().filter(|arg| *arg == std::ffi::OsStr::new("--mount")).count(), 1);
@@ -156,7 +156,7 @@ fn docker_create_enforces_saved_network_deny_and_allows_opt_down() {
         (false, None, "none"), (false, Some(true), "none"), (false, Some(false), "none"),
         (true, None, "bridge"), (true, Some(true), "bridge"), (true, Some(false), "none"),
     ] {
-        let config = if enabled { SandboxSettings { docker_network: true, ..SandboxSettings::default() } } else { SandboxSettings::default() };
+        let config = if enabled { SandboxSettings { docker_network: true, ..omgui_settings::app::default_sandbox() } } else { omgui_settings::app::default_sandbox() };
         let mut spec = spec();
         spec.options.network = option;
         let mut cmd = std::process::Command::new("docker");
@@ -170,7 +170,7 @@ fn docker_create_uses_a_local_image_override_without_pulling() {
     let mut spec = spec();
     spec.options.image = Some("prepared-image:custom".into());
     let mut cmd = std::process::Command::new("docker");
-    docker_create(&mut cmd, &SandboxSettings::default(), &spec, "stub-mount").unwrap();
+    docker_create(&mut cmd, &omgui_settings::app::default_sandbox(), &spec, "stub-mount").unwrap();
     assert_eq!(arg_value(&cmd, "--"), Some("prepared-image:custom"));
     assert!(cmd.get_args().any(|arg| arg == std::ffi::OsStr::new("--pull=never")));
 }
@@ -198,6 +198,6 @@ fn windows_docker_stub_rejects_header_only_and_invalid_segments() {
         std::fs::write(&path, bad).unwrap();
         let error = validate_windows_docker_stub(&path).unwrap_err();
         assert_eq!(error.code, Errc::Unsupported);
-        assert!(error.msg.contains("x86-64 Linux ELF executable"), "{error}");
+        assert!(error.message.contains("x86-64 Linux ELF executable"), "{error}");
     }
 }

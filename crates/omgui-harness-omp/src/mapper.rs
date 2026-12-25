@@ -1,0 +1,1460 @@
+use omgui_journal::editor_files::JournalPrompt;
+use super::HARNESS;
+use super::rpc::{AgentRunUpdate, AskAnswer, AskQuestion, AssistantEvent, CompactionResult, Event, Incoming, PromptError, PromptStatus, SubagentStatus, UiRequest, UiResponse, task_run_results};
+use super::todo;
+use omgui_codec::ledger::{TurnLedger, insert_result, sync_attr};
+use omgui_journal::agent_run::RunDetails;
+use omgui_journal::output::omp_bash_spill;
+use omgui_harness_api::{Answer, Prompt, SessionState};
+use omgui_core_api::schema::native_attr;
+use omgui_core_api::writer::DomWriter;
+use omgui_core_api::{CallStatus, DecisionStatus, Draft, ElementKind as K, IntoAttrs, JobStatus, MessageKind, MessageStatus, Role, TextUpdate, TurnStatus, Value, attr};
+use omgui_core_api::NodeId;
+use omgui_core_api::{DecisionKind, answer};
+use omgui_util_api::error::{Errc, Result};
+use serde_json::{Value as Json, json};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::mem::take;
+use std::sync::Arc;
+
+use omgui_journal::commands::{COMMANDS, commands_key};
+pub(super) const X_API: &str = "x-omgui-host-omp-api";
+pub(super) const X_NARRATION: &str = "x-omgui-host-omp-narration";
+pub(super) const X_THINKING_SIGNATURE: &str = "x-omgui-host-omp-thinking-signature";
+const COMMAND_OUTPUT: &str = "command_output";
+const TASK_TOOL: &str = "task";
+pub const RENAME: &str = "/rename";
+const RENAMED: &str = "Session renamed to ";
+const OTHER: &str = "Other (type your own)";
+const STOPPED: &str = "omp stopped before this was answered";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Rename { #[default] Idle, Due, Sent, Done }
+
+#[derive(Clone, Debug)]
+pub enum Input {
+    Sent { id: String, prompt: Prompt },
+    Frame(Incoming),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reply {
+    pub response: UiResponse,
+    pub steer: Option<String>,
+}
+
+#[derive(Debug)]
+struct TextBlock {
+    message: Option<Arc<str>>,
+    index: u32,
+    node: NodeId,
+}
+
+fn present_narration(w: &DomWriter, node: NodeId, block: &Json) -> Result<()> {
+    if block["type"] != "thinking" || block["narration"] != true { return Ok(()) }
+    w.set_if_some(node, X_THINKING_SIGNATURE, block["thinkingSignature"].as_str())?;
+    w.set(node, X_NARRATION, true)?;
+    w.set(node, attr::KIND, MessageKind::Text)
+}
+
+#[derive(Debug)]
+enum Dialog {
+    Select(Vec<String>),
+    Approval { options: Vec<String>, once: usize, session: Option<usize> },
+    Text,
+    Confirm,
+    Ask(Vec<AskQuestion>),
+    Form(super::form::ParsedForm),
+}
+
+#[derive(Debug, Default)]
+struct Open {
+    primary: Option<String>,
+    children: u32,
+    echo: bool,
+    calls: HashMap<String, NodeId>,
+    tools: BTreeMap<NodeId, ToolCall>,
+    tool_blocks: HashMap<u32, NodeId>,
+    last_block: HashMap<Arc<str>, NodeId>,
+    last_anonymous: Option<NodeId>,
+    decisions: HashMap<Arc<str>, NodeId>,
+    requests: HashMap<NodeId, (Arc<str>, Dialog)>,
+    blocks: Vec<TextBlock>,
+    late_blocks: Vec<TextBlock>,
+    typed: Option<String>,
+}
+
+impl Open {
+    fn tool_mut(&mut self, id: &str) -> Option<(NodeId, &mut ToolCall)> {
+        let call = *self.calls.get(id)?;
+        Some((call, self.tools.get_mut(&call)?))
+    }
+
+    fn text_block(&mut self, w: &DomWriter, message: Option<&str>, current: Option<&str>, index: u32) -> Result<Option<(&mut Vec<TextBlock>, usize)>> {
+        let find = |blocks: &[TextBlock]| {
+            let exact = message.or(current).and_then(|id| blocks.iter().rposition(|b| b.index == index && b.message.as_deref() == Some(id)));
+            exact.or_else(|| if message.is_none() { blocks.iter().rposition(|b| b.index == index) } else { None })
+        };
+        if let Some(i) = find(&self.blocks) { return Ok(Some((&mut self.blocks, i))); }
+        if let Some(i) = find(&self.late_blocks) { return Ok(Some((&mut self.late_blocks, i))); }
+        let Some(id) = message else { return Ok(None) };
+        let Some((blocks, i)) = [&mut self.blocks, &mut self.late_blocks].into_iter().find_map(|blocks| {
+            let i = blocks.iter().position(|b| b.index == index && b.message.is_none())?;
+            Some((blocks, i))
+        }) else { return Ok(None) };
+        let block = &mut blocks[i];
+        w.set(block.node, attr::ID, id)?;
+        let id = Arc::<str>::from(id);
+        block.message = Some(id.clone());
+        if self.last_anonymous == Some(block.node) { self.last_anonymous = None; }
+        self.last_block.entry(id).and_modify(|last| *last = (*last).max(block.node)).or_insert(block.node);
+        Ok(Some((blocks, i)))
+    }
+
+    fn settle_blocks(&mut self, w: &DomWriter, status: MessageStatus) -> Result<()> {
+        for block in self.blocks.drain(..) {
+            w.set(block.node, attr::STATUS, status)?;
+        }
+        self.late_blocks.clear();
+        Ok(())
+    }
+
+    fn insert(&mut self, w: &DomWriter, turn: Option<NodeId>, draft: Draft) -> Result<NodeId> {
+        let direct = matches!(&draft, Draft::Insert { parent, .. } if Some(*parent) == turn);
+        let node = w.commit(draft)?;
+        if direct {
+            self.children += 1;
+        }
+        Ok(node)
+    }
+}
+
+#[derive(Debug)]
+struct ToolCall {
+    name: String,
+    status: CallStatus,
+    job: Option<NodeId>,
+    input: Option<ToolInput>,
+}
+
+impl ToolCall {
+    fn live(&self) -> bool {
+        matches!(self.status, CallStatus::Pending | CallStatus::Running)
+    }
+
+    fn snapshot(&mut self, w: &DomWriter, call: NodeId, args: &Json) -> Result<()> {
+        let text = args.to_string();
+        let node = match &mut self.input {
+            Some(ToolInput::Snapshot(node)) => return w.reconcile_text(*node, TextUpdate::Final(text.into())),
+            Some(ToolInput::Stream { node, raw }) => {
+                if *raw {
+                    w.set(*node, attr::FORMAT, "json")?;
+                    *raw = false;
+                }
+                w.set_text(*node, text)?;
+                *node
+            }
+            None => w.insert(call, K::Input, [(attr::FORMAT, "json")], text)?,
+        };
+        self.input = Some(ToolInput::Snapshot(node));
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+enum ToolInput {
+    Stream { node: NodeId, raw: bool },
+    Snapshot(NodeId),
+}
+
+#[derive(Clone, Copy)]
+enum RunReport {
+    Start,
+    Finish,
+    Progress { live: bool },
+    Task { live: bool },
+}
+
+type UsageAttrs = Vec<(&'static str, Value)>;
+
+#[derive(Debug)]
+struct SubagentJob {
+    node: NodeId,
+    status: JobStatus,
+    owner: String,
+    turn: Option<NodeId>,
+    call: Option<NodeId>,
+    session: Option<String>,
+    details: RunDetails,
+    last_encoded: String,
+    shown: Vec<(&'static str, Option<Value>)>,
+    usage: Option<(NodeId, UsageAttrs)>,
+    delegates: HashMap<String, NodeId>,
+}
+
+#[derive(Debug)]
+struct PendingPrompt {
+    id: String,
+    prompt: Prompt,
+    targets: VecDeque<PromptTarget>,
+}
+
+impl PendingPrompt {
+    fn target(&self, agent_invoked: Option<bool>) -> Option<PromptTarget> {
+        self.targets.iter().copied().find(|target| agent_invoked.is_none_or(|agent| target.invokes_agent() == agent))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PromptTarget {
+    Start { turn: NodeId, echoed: bool },
+    Steer { turn: NodeId, index: u32 },
+    LocalOutput(NodeId),
+}
+
+impl PromptTarget {
+    fn position(self) -> (NodeId, u32) {
+        match self {
+            Self::Steer { turn, index } => (turn, index),
+            Self::Start { turn, .. } | Self::LocalOutput(turn) => (turn, 0),
+        }
+    }
+
+    fn invokes_agent(self) -> bool { !matches!(self, Self::LocalOutput(_)) }
+}
+
+#[derive(Debug)]
+pub struct Mapper {
+    ledger: TurnLedger,
+    open: Open,
+    subagents: HashMap<String, Vec<SubagentJob>>,
+    queued: VecDeque<PendingPrompt>,
+    pending: Option<PendingPrompt>,
+    delivered: HashMap<String, PromptTarget>,
+    turns: Vec<NodeId>,
+    status_items: BTreeMap<String, String>,
+    current_message: Option<String>,
+    commands: Option<Json>,
+    pub(super) native_output_scope: String,
+    titled: bool,
+    rename: Rename,
+    retrying: Option<NodeId>,
+    compaction: Option<NodeId>,
+}
+
+impl Mapper {
+    pub fn new(session: NodeId) -> Self {
+        let ledger = TurnLedger::new(session);
+        Self { ledger, open: Open::default(), subagents: HashMap::new(), queued: VecDeque::new(), pending: None, delivered: HashMap::new(), turns: Vec::new(), status_items: BTreeMap::new(), current_message: None, commands: None, native_output_scope: String::new(), titled: false, rename: Rename::Idle, retrying: None, compaction: None }
+    }
+
+    pub fn apply(&mut self, input: Input, w: &DomWriter) -> Result<Vec<Reply>> {
+        match input {
+            Input::Sent { id, prompt } => {
+                self.pending = Some(PendingPrompt { id, prompt, targets: VecDeque::new() });
+            }
+            Input::Frame(Incoming::Event(Event::Unknown(raw))) => self.unknown(w, raw)?,
+            Input::Frame(Incoming::Event(event)) => self.event(w, &event)?,
+            Input::Frame(Incoming::Ui(request)) => {
+                if request.is_dialog() && let Some(value) = self.open.typed.take() && let UiRequest::Input { id, .. } = request {
+                    return Ok(vec![Reply { response: UiResponse::Value { id, value }, steer: None }]);
+                }
+                self.ui(w, request)?;
+            }
+            Input::Frame(Incoming::Audio(_) | Incoming::Exited { .. }) => {}
+        }
+        Ok(Vec::new())
+    }
+
+    pub fn titled(mut self, titled: bool) -> Self {
+        self.titled = titled;
+        self
+    }
+
+    pub fn take_rename(&mut self) -> bool {
+        let due = self.rename == Rename::Due && !self.titled && self.state() == SessionState::Idle;
+        if due {
+            self.rename = Rename::Sent;
+        }
+        due
+    }
+
+    pub(super) fn settle(&mut self, w: &DomWriter) -> Result<()> {
+        self.pending = None;
+        self.queued.clear();
+        for &decision in self.open.requests.keys() {
+            w.set(decision, attr::REASON, STOPPED)?;
+        }
+        let turn = self.finish(w, TurnStatus::Cancelled);
+        self.delivered.clear();
+        turn.and(self.cancel_subagents(w))
+    }
+
+    fn cancel_subagents(&mut self, w: &DomWriter) -> Result<()> {
+        for job in self.subagents.values_mut().flat_map(|v| v.iter_mut()).filter(|job| job.status == JobStatus::Running) {
+            job.apply(w, RunReport::Finish, AgentRunUpdate {
+                status: Some(JobStatus::Cancelled),
+                ..AgentRunUpdate::default()
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn rename_failed(&mut self) {
+        if self.rename == Rename::Sent {
+            self.rename = Rename::Done;
+        }
+    }
+
+    pub fn session(&self) -> NodeId {
+        self.ledger.session
+    }
+
+    pub(super) fn turn(&self) -> Option<NodeId> {
+        self.ledger.active()
+    }
+
+    pub fn state(&self) -> SessionState {
+        match self.ledger.state() {
+            SessionState::Idle if self.pending.is_some() || !self.queued.is_empty() => SessionState::Running,
+            state => state,
+        }
+    }
+
+    pub fn withdraw(&mut self, w: &DomWriter, id: &str) -> Result<()> {
+        if let Some(PromptTarget::LocalOutput(turn)) = self.take_pending(id).and_then(|pending| pending.targets.back().copied())
+            && self.turn() == Some(turn)
+        {
+            self.finish(w, TurnStatus::Done)?;
+        }
+        Ok(())
+    }
+
+    fn take_pending(&mut self, id: &str) -> Option<PendingPrompt> {
+        self.pending.take_if(|pending| pending.id == id)
+    }
+
+    fn pop_queued_prompt(&mut self) -> Option<PendingPrompt> {
+        let index = self.queued.iter().position(|queued| queued.targets.is_empty())?;
+        self.queued.remove(index)
+    }
+
+    fn expects_command_output(&self) -> bool {
+        let mut prompts = self.queued.iter().filter(|p| p.targets.is_empty()).chain(&self.pending);
+        prompts.next().is_some_and(|p| p.prompt.text.starts_with('/')) && prompts.next().is_none()
+    }
+
+    pub fn reset_after_rewind(&mut self) {
+        self.open = Open::default();
+        self.subagents.clear();
+        self.pending = None;
+        self.queued.clear();
+        self.delivered.clear();
+        self.ledger = TurnLedger::new(self.session());
+        self.turns.clear();
+        self.current_message = None;
+    }
+
+    fn open_turn(&mut self, w: &DomWriter, local_output: bool) -> Result<NodeId> {
+        self.finish(w, TurnStatus::Done)?;
+        let turn = self.ledger.begin(w, None)?;
+        if let Some(PendingPrompt { id, prompt, .. }) = self.pop_queued_prompt() {
+            self.journal_prompt(w, turn, &prompt, None)?;
+            self.open.echo = true;
+            self.open.primary = Some(id);
+        } else if let Some(pending) = &mut self.pending && !matches!(pending.targets.front(), Some(PromptTarget::Steer { .. })) {
+            pending.targets.push_back(if local_output {
+                PromptTarget::LocalOutput(turn)
+            } else {
+                PromptTarget::Start { turn, echoed: false }
+            });
+        }
+        w.set(turn, attr::STARTED, w.now())?;
+        self.turns.push(turn);
+        Ok(turn)
+    }
+
+    fn ensure_turn(&mut self, w: &DomWriter) -> Result<NodeId> {
+        let Some(turn) = self.turn() else { return self.open_turn(w, false) };
+        if let Some(target) = self.pending.as_mut().and_then(|p| p.targets.back_mut())
+            && matches!(*target, PromptTarget::LocalOutput(node) if node == turn)
+        {
+            *target = PromptTarget::Start { turn, echoed: false };
+        }
+        Ok(turn)
+    }
+
+    fn event(&mut self, w: &DomWriter, event: &Event) -> Result<()> {
+        if matches!(event, Event::MessageStart { .. } | Event::MessageUpdate { .. } | Event::MessageEnd { .. }) {
+            self.ensure_turn(w)?;
+        }
+        let session = self.session();
+        match event {
+            Event::AgentStart | Event::TurnStart => self.ensure_turn(w).map(drop),
+            Event::SessionSettled => {
+                tracing::info!("omp session settled");
+                self.finish(w, TurnStatus::Done)
+            }
+            Event::PromptResult { id, agent_invoked, status, error } => {
+                tracing::info!(id = id.as_deref().unwrap_or_default(), ?status, agent_invoked, "omp prompt result");
+                self.prompt_result(w, id.as_deref(), *agent_invoked, *status, error.as_ref())
+            }
+            Event::MessageStart { message, message_id } => self.message_start(w, message, message_id),
+            Event::MessageUpdate { role, event, message_id } if role == "assistant" => self.assistant(w, event, message_id.as_deref()),
+            Event::MessageEnd { message, message_id } => self.message_end(w, message, message_id.as_deref()),
+            Event::ToolExecutionStart { tool_call_id, tool_name, args, intent } => self.tool_start(w, tool_call_id, tool_name, args.as_ref(), intent.as_deref()),
+            Event::ToolExecutionUpdate { tool_call_id, args, partial_result } => self.tool_update(w, tool_call_id, args.as_ref(), partial_result.as_ref()),
+            Event::ToolStreamUpdate { tool_call_id, update } => self.tool_stream_update(w, tool_call_id, update.as_ref()),
+            Event::ToolExecutionEnd { tool_call_id, result, is_error } => self.tool_end(w, tool_call_id, result.as_ref(), *is_error),
+            Event::SubagentLifecycle(l) => {
+                let report = if l.status == SubagentStatus::Started { RunReport::Start } else { RunReport::Finish };
+                let context = (l.parent_tool_call_id.as_deref(), l.index, l.session_file.as_deref());
+                self.subagent(w, &l.id, Some(&l.agent), context, report, || l.snapshot())
+            }
+            Event::SubagentProgress(p) => {
+                let Some(id) = p.id() else { return Ok(()) };
+                let (status, live) = p.status();
+                let context = (p.parent_tool_call_id.as_deref(), p.index, p.session_file.as_deref());
+                self.subagent(w, id, p.agent.as_deref(), context, RunReport::Progress { live }, || p.snapshot(status))
+            }
+            Event::AutoCompactionStart { reason, .. } => self.compaction_start(w, Some(reason.as_str())),
+            Event::ManualCompactionStart { mode } => self.compaction_start(w, mode.as_deref()),
+            Event::CompactionEnd { result, aborted, skipped, error_message } => self.compaction_end(w, result.as_ref(), *aborted, *skipped, error_message.as_deref()),
+            Event::AutoRetryStart { attempt, max_attempts, delay_ms, error_message } => {
+                let delay = if *delay_ms >= 1000 { format!("{}s", (*delay_ms + 500) / 1000) } else { format!("{delay_ms}ms") };
+                self.retry_row(w, MessageStatus::Streaming, with_detail(format!("Retrying ({attempt}/{max_attempts}) in {delay}"), ": ", Some(error_message), ""), false)
+            }
+            Event::AutoRetryEnd { success, attempt, final_error } => {
+                let (status, text) = if *success {
+                    (MessageStatus::Done, format!("Retry succeeded on attempt {attempt}"))
+                } else {
+                    (MessageStatus::Error, with_detail(format!("Retry failed after attempt {attempt}"), ": ", final_error.as_deref(), ""))
+                };
+                self.retry_row(w, status, text, true)
+            }
+            Event::RetryFallbackApplied { from, to, role, reason } => self.status(w, Some(MessageKind::Warning), MessageStatus::Done, "fallback", with_detail(format!("Fallback ({role}): {from} -> {to}"), " (", reason.as_deref(), ")")).map(drop),
+            Event::RetryFallbackSucceeded { model, role } => self.status(w, None, MessageStatus::Done, "fallback", format!("Fallback ({role}) succeeded with {model}")).map(drop),
+            Event::TtsrTriggered { rules } => {
+                let names: Vec<&str> = rules.iter().filter_map(|r| r.get("name").and_then(Json::as_str)).collect();
+                let text = if names.is_empty() { "TTSR rule triggered".into() } else { format!("TTSR triggered: {}", names.join(", ")) };
+                self.status(w, None, MessageStatus::Done, "ttsr", text).map(drop)
+            }
+            Event::IrcMessage { message } => {
+                let text = content(message).filter(|s| !s.is_empty()).unwrap_or_else(|| json_text(message));
+                self.status(w, None, MessageStatus::Done, "irc", text).map(drop)
+            }
+            Event::ExtensionError { extension_path, event, error } => self.status(w, None, MessageStatus::Error, "extension", format!("Extension error ({extension_path} on {event}): {error}")).map(drop),
+            Event::ConfigWarningsChanged => self.status(w, Some(MessageKind::Warning), MessageStatus::Done, "config", "Configuration warnings updated").map(drop),
+            Event::ConfigUpdate { model, thinking_level } => {
+                model.iter().try_for_each(|m| w.set(session, attr::MODEL, m.selector()))?;
+                thinking_level.iter().try_for_each(|l| w.set(session, attr::EFFORT, l.as_str()))
+            }
+            Event::ThinkingLevelChanged { thinking_level: Some(level) } => w.set(session, attr::EFFORT, level.as_str()),
+            Event::SessionInfoUpdate { title, session_id } => {
+                w.set(session, attr::NATIVE_ID, session_id.as_str())?;
+                if let Some(title) = title.as_deref().filter(|t| !t.trim().is_empty()) {
+                    self.titled = true;
+                    w.set(session, attr::TITLE, title)?;
+                }
+                Ok(())
+            }
+            Event::Notice { level, message, source } => {
+                let (kind, status) = match level.as_str() {
+                    "error" => (None, MessageStatus::Error),
+                    "warning" | "warn" => (Some(MessageKind::Warning), MessageStatus::Done),
+                    _ => (None, MessageStatus::Done),
+                };
+                self.status(w, kind, status, source.as_deref().unwrap_or("notice"), message.as_str()).map(drop)
+            }
+            Event::AdvisorCostChanged => w.set(session, "x-advisor-cost", w.now()),
+            Event::GoalUpdated { goal } => {
+                let goal = goal.as_ref().filter(|goal| goal.status != "dropped");
+                let (obj, status, tokens, budget) = goal.map_or(("", "dropped", 0, 0), |g| {
+                    (g.objective.as_str(), g.status.as_str(), g.tokens_used as i64, g.token_budget.unwrap_or(0) as i64)
+                });
+                w.set(session, native_attr::OMP_GOAL_OBJECTIVE, obj)?;
+                w.set(session, native_attr::OMP_GOAL_STATUS, status)?;
+                w.set(session, native_attr::OMP_GOAL_TOKENS, tokens)?;
+                w.set(session, native_attr::OMP_GOAL_BUDGET, budget)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn message_start(&mut self, w: &DomWriter, message: &Json, message_id: &Option<String>) -> Result<()> {
+        self.current_message.clone_from(message_id);
+        let user_prompt = message["role"] == "user" && message.get("attribution").and_then(Json::as_str).is_none_or(|by| by == "user");
+        if !user_prompt {
+            return Ok(());
+        }
+        if self.open.echo {
+            self.open.echo = false;
+        } else if let Some(turn) = self.turn() {
+            if let Some(PendingPrompt { id, prompt, .. }) = self.pop_queued_prompt() {
+                let index = self.open.children;
+                self.journal_prompt(w, turn, &prompt, None)?;
+                self.delivered.insert(id, PromptTarget::Steer { turn, index });
+            } else if let Some(pending) = &mut self.pending {
+                match pending.targets.back_mut() {
+                    Some(PromptTarget::Start { turn: started, echoed }) if *started == turn => *echoed = true,
+                    None => pending.targets.push_back(PromptTarget::Steer { turn, index: self.open.children }),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn message_end(&mut self, w: &DomWriter, message: &Json, message_id: Option<&str>) -> Result<()> {
+        let id = message_id.or(self.current_message.as_deref());
+        let assistant = message["role"] == "assistant";
+        if id.is_none() && !assistant { return Ok(()) }
+        let status = match message["stopReason"].as_str() {
+            Some("aborted") => MessageStatus::Cancelled,
+            Some("error") => MessageStatus::Error,
+            _ => MessageStatus::Done,
+        };
+        for i in (0..self.open.blocks.len()).rev() {
+            if self.open.blocks[i].message.as_deref() == id {
+                let block = self.open.blocks.remove(i);
+                if assistant && let Some(content) = message["content"].get(block.index as usize) {
+                    present_narration(w, block.node, content)?;
+                }
+                w.set(block.node, attr::STATUS, status)?;
+                self.open.late_blocks.push(block);
+            }
+        }
+        if assistant {
+            let anonymous = if id.is_none() { self.open.last_anonymous.take() } else { None };
+            if let Some(attrs) = usage(message, || message_model(message))
+                && let Some(target) = id.and_then(|id| self.open.last_block.get(id).copied()).or(anonymous).or(self.turn())
+            {
+                self.insert(w, target, K::Usage, attrs, "")?;
+            }
+            self.current_message = None;
+        }
+        Ok(())
+    }
+
+    fn insert_call(&mut self, w: &DomWriter, turn: NodeId, id: &str, tool: &str, intent: Option<&str>, started: Option<i64>) -> Result<NodeId> {
+        let status = if started.is_some() { CallStatus::Running } else { CallStatus::Pending };
+        let mut attrs = vec![(attr::TOOL, tool.into()), (attr::CALL_ID, id.into()), (attr::STATUS, status.into())];
+        attrs.extend(started.map(|t| (attr::STARTED, t.into())));
+        attrs.extend(intent.map(|i| (attr::TITLE, Value::from(i))));
+        let call = self.insert(w, turn, K::Call, attrs, "")?;
+        self.open.calls.insert(id.to_owned(), call);
+        self.open.tools.insert(call, ToolCall { name: tool.to_owned(), status, job: None, input: None });
+        Ok(call)
+    }
+
+    fn tool_start(&mut self, w: &DomWriter, id: &str, tool: &str, args: Option<&Json>, intent: Option<&str>) -> Result<()> {
+        let turn = self.ensure_turn(w)?;
+        let started = w.now();
+        let call = if let Some((call, state)) = self.open.tool_mut(id) {
+            if state.status != CallStatus::Pending { return Ok(()) }
+            if state.name != tool {
+                w.set(call, attr::TOOL, tool)?;
+                tool.clone_into(&mut state.name);
+            }
+            w.set_if_some(call, attr::TITLE, intent)?;
+            w.set(call, attr::STARTED, started)?;
+            call
+        } else {
+            self.insert_call(w, turn, id, tool, intent, Some(started))?
+        };
+        for jobs in self.subagents.values_mut() {
+            for job in jobs.iter_mut().filter(|job| job.owner == id && job.call.is_none() && job.turn.is_none_or(|t| t == turn)) {
+                job.call = Some(call);
+                w.set(job.node, attr::CALL, call)?;
+            }
+        }
+        let job = if shell_tool(tool) {
+            let mut attrs = vec![(attr::KIND, Value::from("shell")), (attr::STATUS, JobStatus::Running.into()), (attr::ID, id.into()), (attr::CALL, call.into()), (attr::STARTED, started.into())];
+            let command = args.and_then(|v| v.get("command").or_else(|| v.get("cmd"))).and_then(Json::as_str);
+            attrs.extend(command.map(|c| (attr::COMMAND, Value::from(c))));
+            Some(self.insert(w, turn, K::Job, attrs, "")?)
+        } else { None };
+        let state = self.open.tools.get_mut(&call).unwrap();
+        state.job = job;
+        if let Some(args) = args { state.snapshot(w, call, args)?; }
+        if state.status == CallStatus::Pending {
+            state.status = CallStatus::Running;
+            w.set(call, attr::STATUS, state.status)?;
+        }
+        Ok(())
+    }
+
+    fn tool_update(&mut self, w: &DomWriter, id: &str, args: Option<&Json>, partial: Option<&Json>) -> Result<()> {
+        let Some((call, tool)) = self.open.tool_mut(id) else { return Ok(()) };
+        if tool.live() && let Some(args) = args { tool.snapshot(w, call, args)?; }
+        let Some(result) = partial else { return Ok(()) };
+        if tool.name == TASK_TOOL { return self.task_results(w, id, result, true); }
+        if !tool.live() { return Ok(()) }
+        let target = tool.job.or_else(|| file_preview_tool(&tool.name).then_some(call));
+        if let Some(node) = target
+            && let Some(text) = edit_diff(&tool.name, result).map(str::to_owned).or_else(|| content(result))
+        {
+            w.set_text(node, text)?;
+        }
+        Ok(())
+    }
+
+    fn tool_stream_update(&self, w: &DomWriter, id: &str, update: Option<&Json>) -> Result<()> {
+        let Some(&call) = self.open.calls.get(id) else { return Ok(()) };
+        let tool = &self.open.tools[&call];
+        if !tool.live() || tool.name != "edit" { return Ok(()) }
+        let Some(files) = update.and_then(|update| update["files"].as_array()) else { return Ok(()) };
+        let mut text = String::new();
+        for file in files {
+            if let Some(part) = ["diff", "error", "notice"].into_iter().find_map(|key| file[key].as_str().filter(|part| !part.is_empty())) {
+                if !text.is_empty() { text.push('\n'); }
+                text.push_str(part);
+            }
+        }
+        w.set_text(call, text)
+    }
+
+    fn tool_end(&mut self, w: &DomWriter, id: &str, result: Option<&Json>, is_error: bool) -> Result<()> {
+        let Some((call, tool)) = self.open.tool_mut(id) else { return Ok(()) };
+        if tool.live() {
+            let ended = w.now();
+            w.set(call, attr::ENDED, ended)?;
+            if let Some(job) = tool.job { w.set(job, attr::ENDED, ended)?; }
+            if let Some(result) = result {
+                let attrs = if tool.name == "bash" {
+                    omp_bash_spill(result).map(|spill| {
+                        let marker = if spill.is_empty() || self.native_output_scope.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}:{spill}", self.native_output_scope)
+                        };
+                        (native_attr::OMP_FULL_OUTPUT, marker.into())
+                    })
+                } else if !is_error {
+                    edit_diff(&tool.name, result).map(|diff| (native_attr::OMP_EDIT_DIFF, diff.into()))
+                } else { None };
+                insert_result(w, call, content(result).unwrap_or_else(|| result.to_string()), Some(is_error), attrs)?;
+            }
+            tool.status = if is_error { CallStatus::Error } else { CallStatus::Done };
+            w.set(call, attr::STATUS, tool.status)?;
+            tool.input.take_if(|input| matches!(input, ToolInput::Snapshot(_)));
+            if let Some(job) = tool.job {
+                w.set(job, attr::STATUS, if is_error { JobStatus::Error } else { JobStatus::Done })?;
+            }
+        }
+        let Some(result) = result else { return Ok(()) };
+        if tool.name == TASK_TOOL { return self.task_results(w, id, result, false); }
+        if tool.name == "todo" && let Some(todos) = todo::tool_snapshot(result, is_error) {
+            let root = self.session();
+            todo::replace(w, root, todos)?;
+        }
+        Ok(())
+    }
+
+    fn unknown(&mut self, w: &DomWriter, mut raw: Json) -> Result<()> {
+        if raw["type"] == COMMANDS {
+            let key = commands_key(&raw);
+            if self.commands.as_ref() != Some(&raw[key]) {
+                raw.sort_all_objects();
+                w.ext(self.session(), HARNESS, COMMANDS, &raw)?;
+                self.commands = Some(raw.get_mut(key).map(Json::take).unwrap_or_default());
+            }
+        } else if raw["type"] == COMMAND_OUTPUT {
+            let text = raw["text"].as_str().unwrap_or_default();
+            if self.rename == Rename::Sent && text.starts_with(RENAMED) {
+                self.rename = Rename::Done;
+                return Ok(());
+            }
+            if self.turn().is_none() && self.expects_command_output() {
+                self.open_turn(w, true)?;
+            }
+            match self.turn().or_else(|| self.turns.last().copied()) {
+                Some(turn) => {
+                    self.insert(w, turn, K::Message, [(attr::ROLE, "assistant"), (attr::KIND, MessageKind::Text.as_str()), (attr::STATUS, MessageStatus::Done.as_str())], text)?;
+                }
+                None => self.ext(w, COMMAND_OUTPUT, raw)?,
+            }
+        } else if raw["type"] == "subagent_event" {
+            self.worker_delegate(w, &raw["payload"])?;
+        } else {
+            tracing::debug!(kind = %raw["type"], "omp event without an element, ignored");
+        }
+        Ok(())
+    }
+
+    fn worker_delegate(&mut self, w: &DomWriter, payload: &Json) -> Result<()> {
+        let event = &payload["event"];
+        let Some(call_id) = event["toolCallId"].as_str() else { return Ok(()) };
+        let active = self.turn();
+        let Some(runs) = payload["id"].as_str().and_then(|id| self.subagents.get_mut(id)) else { return Ok(()) };
+        let mut running = runs.iter_mut().filter(|job| job.status == JobStatus::Running);
+        let Some(job) = running.next().filter(|_| running.next().is_none()) else { return Ok(()) };
+        match event["type"].as_str() {
+            Some("tool_execution_start") if !job.delegates.contains_key(call_id) => {
+                let Some(tool) = event["toolName"].as_str().filter(|name| name.starts_with("mcp__")
+                    && omgui_tools::interop_tool(name) == Some("delegate")) else { return Ok(()) };
+                let (Some(turn), Some(args)) = (job.turn.or_else(|| self.turns.last().copied()), event.get("args")) else { return Ok(()) };
+                let call = self.open.insert(w, active, Draft::insert(turn, K::Call, [(attr::TOOL, Value::from(tool)), (attr::CALL_ID, call_id.into()),
+                    (attr::STATUS, CallStatus::Running.into()), (native_attr::OMP_WORKER, job.node.into()), (attr::STARTED, w.now().into())], ""))?;
+                w.insert(call, K::Input, [(attr::FORMAT, "json")], json_text(args))?;
+                job.delegates.insert(call_id.to_owned(), call);
+            }
+            Some("tool_execution_end") => if let Some(call) = job.delegates.remove(call_id) {
+                let failed = event["isError"].as_bool().unwrap_or_default();
+                w.close(call, if failed { CallStatus::Error } else { CallStatus::Done })?;
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn assistant(&mut self, w: &DomWriter, event: &AssistantEvent, message_id: Option<&str>) -> Result<()> {
+        match event {
+            AssistantEvent::TextStart { content_index } | AssistantEvent::ThinkingStart { content_index } => {
+                let id = message_id.or(self.current_message.as_deref());
+                if self.open.blocks.iter().any(|b| b.index == *content_index && b.message.as_deref() == id) {
+                    return Ok(());
+                }
+                self.open.late_blocks.retain(|b| b.index != *content_index || b.message.as_deref() != id);
+                let id = id.map(Arc::<str>::from);
+                let kind = if matches!(event, AssistantEvent::ThinkingStart { .. }) { MessageKind::Thinking } else { MessageKind::Text };
+                let turn = self.ensure_turn(w)?;
+                let attrs = [(attr::ROLE, "assistant"), (attr::KIND, kind.as_str()), (attr::STATUS, MessageStatus::Streaming.as_str()), (attr::ID, id.as_deref().unwrap_or("assistant"))];
+                let node = self.insert(w, turn, K::Message, attrs, "")?;
+                if let Some(id) = &id {
+                    self.open.last_block.insert(id.clone(), node);
+                } else {
+                    self.open.last_anonymous = Some(node);
+                }
+                self.open.blocks.push(TextBlock { message: id, index: *content_index, node });
+            }
+            AssistantEvent::TextDelta { content_index, delta } | AssistantEvent::ThinkingDelta { content_index, delta } => {
+                let Some((blocks, i)) = self.open.text_block(w, message_id, self.current_message.as_deref(), *content_index)? else { return Ok(()) };
+                w.append(blocks[i].node, delta.as_str())?;
+            }
+            AssistantEvent::TextEnd { content_index, content } | AssistantEvent::ThinkingEnd { content_index, content, .. } => {
+                let Some((blocks, i)) = self.open.text_block(w, message_id, self.current_message.as_deref(), *content_index)? else { return Ok(()) };
+                let block = blocks.remove(i);
+                w.reconcile_text(block.node, TextUpdate::Final(content.as_str().into()))?;
+                if let AssistantEvent::ThinkingEnd { block: meta, partial, .. } = event
+                    && let Some(meta) = meta.as_ref().or_else(|| partial.as_ref()?.get("content")?.get(*content_index as usize))
+                {
+                    present_narration(w, block.node, meta)?;
+                }
+                w.set(block.node, attr::STATUS, MessageStatus::Done)?;
+            }
+            AssistantEvent::ToolcallStart { content_index, block, partial } => {
+                let Some(block) = block.as_ref().or_else(|| partial.as_ref().and_then(|p| p["content"].get(*content_index as usize))) else { return Ok(()) };
+                let (Some(id), Some(tool)) = (block["id"].as_str(), block["name"].as_str()) else { return Ok(()) };
+                if !(shell_tool(tool) || file_preview_tool(tool)) || self.open.calls.contains_key(id) { return Ok(()) }
+                let turn = self.ensure_turn(w)?;
+                let call = self.insert_call(w, turn, id, tool, block["intent"].as_str(), None)?;
+                let raw = block["customWireName"].is_string();
+                let node = w.insert(call, K::Input, [(attr::FORMAT, if raw { "text" } else { "json" })], "")?;
+                self.open.tools.get_mut(&call).unwrap().input = Some(ToolInput::Stream { node, raw });
+                self.open.tool_blocks.insert(*content_index, call);
+            }
+            AssistantEvent::ToolcallDelta { content_index, delta } => {
+                if !delta.is_empty()
+                    && let Some(ToolInput::Stream { node, .. }) = self.open.tool_blocks.get(content_index).and_then(|call| self.open.tools[call].input.as_ref())
+                {
+                    w.append(*node, delta.as_str())?;
+                }
+            }
+            AssistantEvent::ToolcallEnd { content_index, tool_call } => {
+                self.open.tool_blocks.remove(content_index);
+                if let Some(id) = tool_call["id"].as_str()
+                    && let Some((call, tool)) = self.open.tool_mut(id)
+                    && tool.status == CallStatus::Pending
+                    && let Some(args) = tool_call.get("arguments")
+                {
+                    tool.snapshot(w, call, args)?;
+                }
+            }
+            AssistantEvent::Done | AssistantEvent::Error => {
+                let status = if matches!(event, AssistantEvent::Error) { MessageStatus::Error } else { MessageStatus::Done };
+                self.open.tool_blocks.clear();
+                self.open.settle_blocks(w, status)?;
+            }
+            AssistantEvent::Other => {}
+        }
+        Ok(())
+    }
+
+    fn task_results(&mut self, w: &DomWriter, call_id: &str, result: &Json, partial: bool) -> Result<()> {
+        for (id, update) in task_run_results(result) {
+            let live = update.status.is_none_or(|s| s == JobStatus::Running);
+            if partial && live && update.details.result.is_none() { continue; }
+            self.subagent(w, id, None, (Some(call_id), update.details.index, None), RunReport::Task { live }, || update)?;
+        }
+        Ok(())
+    }
+
+    fn subagent(&mut self, w: &DomWriter, id: &str, agent: Option<&str>,
+        (call_id, index, session_file): (Option<&str>, Option<i64>, Option<&str>),
+        report: RunReport, snapshot: impl FnOnce() -> AgentRunUpdate) -> Result<()> {
+        let owner = call_id.unwrap_or(id);
+        let starting = matches!(report, RunReport::Start);
+        if starting {
+            if self.subagents.get(id).is_some_and(|jobs| jobs.iter().any(|job| job.status == JobStatus::Running && job.owner == owner)) {
+                return Ok(());
+            }
+            self.ensure_turn(w)?;
+        }
+        let turn = self.turn();
+        let call = call_id.and_then(|c| self.open.calls.get(c).copied());
+        let session = session_file.filter(|s| !s.trim().is_empty());
+        if !starting && let Some(jobs) = self.subagents.get_mut(id) {
+            if let Some(job) = Self::select_job(w, jobs, turn, (call_id, call), index, session, report)? {
+                job.apply(w, report, snapshot())?;
+            }
+            return Ok(());
+        }
+        let Some(agent) = agent else { return Ok(()) };
+        let mut update = snapshot();
+        let status = update.status.unwrap_or(JobStatus::Running);
+        let mut details = take(&mut update.details);
+        let pending = details.pending.take();
+        let mut attrs = vec![(attr::KIND, Value::from("subagent")), (attr::STATUS, status.into()), (attr::ID, id.into()), (attr::AGENT, agent.into()), (attr::STARTED, w.now().into())];
+        attrs.extend((status != JobStatus::Running).then(|| (attr::ENDED, w.now().into())));
+        attrs.extend(details.description.as_deref().filter(|t| !t.trim().is_empty()).map(|t| (attr::TITLE, t.into())));
+        attrs.extend(session.map(|s| (native_attr::OMP_SESSION_FILE, s.into())));
+        attrs.extend(call.map(|c| (attr::CALL, c.into())));
+        let parent = turn.unwrap_or_else(|| self.session());
+        let node = self.insert(w, parent, K::Job, attrs, details.description.as_deref().unwrap_or(""))?;
+        let encoded = details.encode();
+        w.set(node, attr::RUN_DETAILS, encoded.as_str())?;
+        let jobs = self.subagents.entry(id.to_owned()).or_default();
+        let job = jobs.push_mut(SubagentJob {
+            node, status, owner: owner.to_owned(), turn, call, session: session.map(str::to_owned),
+            details, last_encoded: encoded, shown: Vec::new(), usage: None, delegates: HashMap::new(),
+        });
+        if matches!(report, RunReport::Progress { .. }) {
+            job.details.pending = pending;
+            job.publish(w, update, pending.is_some(), status != JobStatus::Running)?;
+        }
+        Ok(())
+    }
+
+    fn select_job<'a>(w: &DomWriter, jobs: &'a mut [SubagentJob], turn: Option<NodeId>,
+        (call_id, call): (Option<&str>, Option<NodeId>), index: Option<i64>, session: Option<&str>,
+        report: RunReport) -> Result<Option<&'a mut SubagentJob>> {
+        if call.is_none() && call_id.is_some_and(|c| !jobs.iter().any(|job| job.owner == c)) {
+            return Ok(None);
+        }
+        let evidence = call_id.is_some() || session.is_some() || index.is_some();
+        let closing = matches!(report, RunReport::Finish);
+        let live = matches!(report, RunReport::Progress { live: true } | RunReport::Task { live: true });
+        let mut call_seen = call.is_none();
+        let mut session_seen = session.is_none();
+        let mut best = None;
+        let mut selected = None;
+        for job in jobs {
+            let running = job.status == JobStatus::Running;
+            if closing && !running { continue; }
+            let same_call = call.is_some() && job.call == call;
+            let same_owner = call_id == Some(job.owner.as_str());
+            let same_session = session.is_some() && job.session.as_deref() == session;
+            let same_index = index.is_some() && job.details.index == index;
+            call_seen |= same_call || same_owner;
+            session_seen |= same_session;
+            let score = 2 * (u8::from(same_call) + u8::from(same_owner)) + u8::from(same_session) + u8::from(same_index);
+            if closing && evidence && score == 0 { continue; }
+            let current = !closing && running && turn.is_some() && job.turn == turn;
+            let recent = if live && evidence && running { job.details.last_update_ms.unwrap_or(0) } else { 0 };
+            let rank = Some((score, running, current, recent));
+            match rank.cmp(&best) {
+                std::cmp::Ordering::Greater => {
+                    best = rank;
+                    selected = Some(job);
+                }
+                std::cmp::Ordering::Equal => selected = None,
+                std::cmp::Ordering::Less => {}
+            }
+        }
+        if closing { return Ok(selected.filter(|_| call_seen && session_seen)); }
+        let Some(job) = selected else { return Ok(None) };
+        if index.zip(job.details.index).is_some_and(|(reported, stored)| reported != stored) {
+            return Ok(None);
+        }
+        if let Some(call) = call && job.call != Some(call) {
+            job.call = Some(call);
+            w.set(job.node, attr::CALL, call)?;
+        }
+        if let Some(file) = session && job.session.as_deref() != Some(file) {
+            job.session = Some(file.to_owned());
+            w.set(job.node, native_attr::OMP_SESSION_FILE, file)?;
+        }
+        Ok(Some(job))
+    }
+
+    fn ui(&mut self, w: &DomWriter, request: UiRequest) -> Result<()> {
+        if !request.is_dialog() {
+            return match &request {
+                UiRequest::Cancel { target_id, .. } => match self.open.decisions.get(target_id.as_str()).copied() {
+                    Some(id) => {
+                        self.open.requests.remove(&id);
+                        self.ledger.answered(id);
+                        w.set(id, attr::STATUS, DecisionStatus::Cancelled)
+                    }
+                    None => Ok(()),
+                },
+                UiRequest::Notify { message, notify_type, .. } => self.ext(w, "notice", json!({"level":notify_type,"message":message,"source":"extension"})),
+                UiRequest::SetStatus { status_key, status_text, .. } => {
+                    self.set_status(w, format!("s:{status_key}"), status_text.as_deref().unwrap_or_default().trim().to_owned())
+                }
+                UiRequest::SetWidget { widget_key, widget_lines, .. } => {
+                    let joined = widget_lines.as_deref().unwrap_or_default().iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                    self.set_status(w, format!("w:{widget_key}"), joined)
+                }
+                UiRequest::SetTitle { title, .. } => {
+                    self.titled = true;
+                    w.set(self.session(), attr::TITLE, title.as_str())
+                }
+                UiRequest::SetEditorText { text, .. } => self.insert(w, self.turn().unwrap_or(self.session()), K::Ext, [(attr::HARNESS, HARNESS), (attr::TYPE, "set_editor_text")], text.as_str()).map(drop),
+                UiRequest::OpenUrl { url, launch_url, instructions, .. } => self.ext(w, "open_url", json!({"url":url,"launchUrl":launch_url,"instructions":instructions})),
+                _ => Ok(()),
+            };
+        }
+        let turn = self.ensure_turn(w)?;
+        let id = Arc::<str>::from(request.id());
+        let mut default_value = None;
+        let mut fields_schema = None;
+        let mut session_scope: Option<String> = None;
+        let (kind, title, body, options, multi, timeout, dialog) = match request {
+            UiRequest::Select { title, options, option_details, initial_index, selection_marker, checked_indices, markable_count, timeout, .. } => match approval_choices(&options) {
+                Some((once, session)) => {
+                    session_scope = session.map(|index| match options[index].as_str() {
+                        "Approve File" => "file".into(),
+                        "Approve" => "target".into(),
+                        label => label.strip_prefix("Approve Directory: ").map_or_else(|| "tool".into(), |path| format!("directory: {path}")),
+                    });
+                    let choices = [Some(answer::ALLOW_ONCE), session.map(|_| answer::ALLOW_SESSION), Some(answer::DENY)]
+                        .into_iter().flatten().map(str::to_owned).collect();
+                    let dialog = Dialog::Approval { options, once, session };
+                    (DecisionKind::Approval, title.lines().next().unwrap_or_default().to_owned(), title, choices, false, timeout, dialog)
+                }
+                None => {
+                    default_value = initial_index.and_then(|i| options.get(i)).cloned();
+                    let mut extra: Vec<String> = options.iter().enumerate().filter_map(|(i, opt)| {
+                        let desc = option_details.get(i)?.description.as_deref()?.trim();
+                        (!desc.is_empty()).then(|| format!("{opt} — {desc}"))
+                    }).collect();
+                    if selection_marker.as_deref() == Some("checkbox") {
+                        let limit = markable_count.unwrap_or(options.len()).min(options.len());
+                        let checked: Vec<&str> = checked_indices.iter().copied().filter(|&i| i < limit).map(|i| options[i].as_str()).collect();
+                        if !checked.is_empty() { extra.push(format!("Checked: {}", checked.join(", "))); }
+                    }
+                    let body = if extra.is_empty() { title.clone() } else { format!("{title}\n\n{}", extra.join("\n")) };
+                    (DecisionKind::Question, title, body, options.clone(), false, timeout, Dialog::Select(options))
+                }
+            },
+            UiRequest::Confirm { title, message, timeout, .. } => (DecisionKind::Approval, title, message, vec!["yes".into(), "no".into()], false, timeout, Dialog::Confirm),
+            UiRequest::Input { title, timeout, .. } => (DecisionKind::Question, title.clone(), title, Vec::new(), false, timeout, Dialog::Text),
+            UiRequest::Editor { title, prefill, .. } => (DecisionKind::Plan, title, prefill.unwrap_or_default(), Vec::new(), false, None, Dialog::Text),
+            UiRequest::Ask { questions, timeout, .. } => match questions.as_slice() {
+                [q] => (DecisionKind::Question, q.header.clone().unwrap_or_else(|| q.question.clone()), q.question.clone(), labels(q), q.multi, timeout, Dialog::Ask(questions)),
+                _ => {
+                    fields_schema = Some(form_fields(&questions));
+                    (DecisionKind::Form, "Questions".into(), questions.iter().map(|q| q.question.as_str()).collect::<Vec<_>>().join("\n"), Vec::new(), false, timeout, Dialog::Ask(questions))
+                }
+            },
+            UiRequest::Form { html, timeout, .. } => {
+                let mut form = super::form::parse(&html);
+                fields_schema = Some(take(&mut form.schema));
+                let title = form.title.take().unwrap_or_else(|| "Form".into());
+                (DecisionKind::Form, title, take(&mut form.body), Vec::new(), false, timeout, Dialog::Form(form))
+            }
+            _ => return Ok(()),
+        };
+        let call = if matches!(dialog, Dialog::Approval { .. }) {
+            self.approval_call(&title)
+        } else { None };
+        let mut attrs = vec![(attr::KIND, kind.into()), (attr::STATUS, DecisionStatus::Waiting.into()), (attr::REQUEST_ID, id.as_ref().into()), (attr::TITLE, title.into()), (attr::OPTIONS, options.into()), (attr::MULTI, multi.into())];
+        attrs.extend(call.map(|call| (attr::CALL, call.into())));
+        attrs.extend(session_scope.map(|scope| (attr::SESSION_SCOPE, Value::from(scope))));
+        attrs.extend(timeout.map(|t| (attr::TIMEOUT_MS, Value::Int(t as i64))));
+        attrs.extend(default_value.map(|v| (attr::DEFAULT, vec![v].into())));
+        attrs.extend(fields_schema.map(|schema| (attr::FIELDS, schema.into())));
+        let node = self.insert(w, turn, K::Decision, attrs, body)?;
+        self.open.decisions.insert(id.clone(), node);
+        self.open.requests.insert(node, (id, dialog));
+        self.ledger.wait(node);
+        w.set(turn, attr::STATUS, TurnStatus::Waiting)
+    }
+
+    fn approval_call(&self, title: &str) -> Option<NodeId> {
+        let tool = title.strip_prefix("Allow tool: ")?;
+        let mut matching = self.open.tools.iter().filter(|(_, state)| state.status == CallStatus::Running && state.name == tool);
+        let (&call, _) = matching.next()?;
+        matching.next().is_none().then_some(call)
+    }
+
+    fn set_status(&mut self, w: &DomWriter, key: String, value: String) -> Result<()> {
+        if value.is_empty() {
+            self.status_items.remove(&key);
+        } else {
+            self.status_items.insert(key, value);
+        }
+        let text = self.status_items.values().map(String::as_str).collect::<Vec<_>>().join(" · ");
+        if text.is_empty() { w.clear(self.session(), attr::STATUS) } else { w.set(self.session(), attr::STATUS, text.as_str()) }
+    }
+
+    fn reply(&self, decision: NodeId, answer: &Answer) -> Result<(Reply, Option<String>)> {
+        let unknown_decision = || omgui_util_api::error::err(Errc::NotFound, format!("unknown decision {decision}"));
+        let (id, dialog) = self.open.requests.get(&decision).ok_or_else(unknown_decision)?;
+        let cancelled = || if answer.by == "timeout" { UiResponse::TimedOut { id: id.to_string() } } else { UiResponse::Cancelled { id: id.to_string() } };
+        let first = answer.values.first().map(String::as_str);
+        let unknown = || omgui_util_api::error::err(Errc::InvalidArgument, format!("`{}` isn't an answer to this decision", first.unwrap_or_default()));
+        let value = |value: &str| UiResponse::Value { id: id.to_string(), value: value.to_owned() };
+        let mut typed = None;
+        let (response, approval) = match dialog {
+            Dialog::Approval { options, once, session } => match first {
+                None => (cancelled(), false),
+                Some(choice) => {
+                    let label: &str = match choice {
+                        answer::ALLOW_ONCE => &options[*once],
+                        answer::ALLOW_SESSION => &options[session.ok_or_else(unknown)?],
+                        answer::DENY => "Deny",
+                        _ if options.iter().any(|label| label == choice) => choice,
+                        _ => return Err(unknown()),
+                    };
+                    (value(label), true)
+                }
+            },
+            Dialog::Select(options) => {
+                let response = first.map_or_else(cancelled, |v| {
+                    let other = !options.iter().any(|o| o == v) && options.iter().any(|o| o == OTHER);
+                    typed = other.then(|| v.to_owned());
+                    if answer.by == "timeout" { cancelled() } else { value(if other { OTHER } else { v }) }
+                });
+                (response, false)
+            }
+            Dialog::Text => (first.map_or_else(cancelled, value), false),
+            Dialog::Confirm => (UiResponse::Confirmed { id: id.to_string(), confirmed: matches!(first, Some(answer::ALLOW_ONCE | answer::ALLOW_SESSION | answer::APPROVE | "yes" | "true")) }, true),
+            Dialog::Ask(questions) => (ask_answers(questions, &answer.values).map_or_else(cancelled, |answers| UiResponse::Answers { id: id.to_string(), answers }), false),
+            Dialog::Form(form) => (form.reply(&answer.values)?.map_or_else(cancelled, |data| UiResponse::Data { id: id.to_string(), data }), false),
+        };
+        let reason = answer.reason.as_deref().map(str::trim).filter(|reason| !reason.is_empty());
+        let steer = reason.filter(|_| approval && first == Some(answer::DENY)).map(|reason| format!("I denied that tool call: {reason}"));
+        Ok((Reply { response, steer }, typed))
+    }
+
+    pub fn answer(&mut self, id: NodeId, answer: &Answer, w: &DomWriter) -> Result<Option<Reply>> {
+        let (reply, typed) = self.reply(id, answer)?;
+        w.answer(id, answer.values.clone(), &answer.by, answer.reason.as_deref())?;
+        self.ledger.answered(id);
+        self.ledger.resume_if(w, |_| true)?;
+        self.open.requests.remove(&id);
+        if typed.is_some() { self.open.typed = typed; }
+        Ok(Some(reply))
+    }
+
+    pub fn acknowledge_prompt(&mut self, w: &DomWriter, id: &str, agent_invoked: Option<bool>) -> Result<()> {
+        if agent_invoked == Some(false) {
+            return self.prompt_result(w, Some(id), false, PromptStatus::Completed, None);
+        }
+        let Some(mut pending) = self.take_pending(id) else { return Ok(()) };
+        let target = pending.target(agent_invoked);
+        if let Some(target) = target.filter(|target| target.invokes_agent()) {
+            let PendingPrompt { id, prompt, .. } = pending;
+            let (turn, index) = target.position();
+            self.journal_prompt(w, turn, &prompt, Some(index))?;
+            if let PromptTarget::Start { echoed, .. } = target && self.turn() == Some(turn) {
+                self.open.primary = Some(id);
+                self.open.echo = !echoed;
+            } else {
+                self.delivered.insert(id, target);
+            }
+        } else {
+            pending.targets.truncate(usize::from(target.is_some()));
+            self.queued.push_back(pending);
+        }
+        Ok(())
+    }
+
+    fn take_delivered(&mut self, id: Option<&str>) -> Option<PromptTarget> {
+        if let Some(turn) = self.turn()
+            && self.open.primary.take_if(|primary| id.is_none_or(|id| primary.as_str() == id)).is_some()
+        {
+            return Some(PromptTarget::Start { turn, echoed: !self.open.echo });
+        }
+        if let Some(id) = id { return self.delivered.remove(id); }
+        if self.turn().is_some() || self.pending.is_some() || !self.queued.is_empty() { return None; }
+        let mut primaries = self.delivered.values().filter(|target| matches!(target, PromptTarget::Start { .. }));
+        let primary = *primaries.next()?;
+        if primaries.next().is_some() || self.turns.last() != Some(&primary.position().0) { return None; }
+        self.delivered.retain(|_, target| !matches!(target, PromptTarget::Start { .. }));
+        Some(primary)
+    }
+
+    fn take_unjournaled(&mut self, id: &str, agent_invoked: bool) -> Option<(Prompt, Option<PromptTarget>)> {
+        let pending = self.take_pending(id).or_else(|| {
+            let index = self.queued.iter().position(|p| p.id == id)?;
+            self.queued.remove(index)
+        })?;
+        let target = pending.target(Some(agent_invoked));
+        Some((pending.prompt, target))
+    }
+
+    fn unknown_prompt_turn(&mut self, agent_invoked: bool) -> Option<NodeId> {
+        if !agent_invoked {
+            return None;
+        }
+        if let Some(pending) = &mut self.pending && !matches!(pending.targets.front(), Some(PromptTarget::Steer { .. }))
+            && let Some(target) = pending.targets.pop_front()
+        {
+            return Some(target.position().0);
+        }
+        if self.open.primary.is_none() { self.turn() } else { None }
+    }
+
+    fn prompt_result(&mut self, w: &DomWriter, id: Option<&str>, agent_invoked: bool, status: PromptStatus, error: Option<&PromptError>) -> Result<()> {
+        let status = match status {
+            PromptStatus::Completed => TurnStatus::Done,
+            PromptStatus::Aborted => TurnStatus::Cancelled,
+            PromptStatus::Error => TurnStatus::Error,
+        };
+        let target = if let Some(delivered) = self.take_delivered(id) {
+            delivered
+        } else if let Some(id) = id {
+            let Some((prompt, target)) = self.take_unjournaled(id, agent_invoked) else {
+                let turn = self.unknown_prompt_turn(agent_invoked);
+                if turn.is_some() && turn == self.turn() {
+                    self.finish(w, status)?;
+                }
+                return self.prompt_error(w, turn, error);
+            };
+            let Some(target) = target else {
+                let turn = w.insert(self.session(), K::Turn, [(attr::STATUS, status.as_str())], "")?;
+                w.set(turn, attr::ENDED, w.now())?;
+                self.turns.push(turn);
+                self.journal_prompt(w, turn, &prompt, None)?;
+                return self.prompt_error(w, Some(turn), error);
+            };
+            let (turn, index) = target.position();
+            self.journal_prompt(w, turn, &prompt, Some(index))?;
+            target
+        } else {
+            let turn = self.turn();
+            self.finish(w, status)?;
+            return self.prompt_error(w, turn, error);
+        };
+        let turn = target.position().0;
+        if !matches!(target, PromptTarget::Steer { .. }) {
+            if self.turn() == Some(turn) {
+                self.finish(w, status)?;
+            } else {
+                w.set(turn, attr::STATUS, status)?;
+            }
+            if agent_invoked && status == TurnStatus::Done && self.rename == Rename::Idle {
+                self.rename = Rename::Due;
+            }
+        }
+        self.prompt_error(w, Some(turn), error)
+    }
+
+    fn prompt_error(&mut self, w: &DomWriter, turn: Option<NodeId>, error: Option<&PromptError>) -> Result<()> {
+        if let Some(e) = error {
+            self.ext_at(w, turn.or(self.turn()).unwrap_or(self.session()), "prompt_error", json!({"message":e.message,"provider":e.provider,"model":e.model,"code":e.code,"retryable":e.retryable}))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn mark(&self) -> (Option<NodeId>, Option<String>) {
+        (self.turn(), self.pending.as_ref().or_else(|| self.queued.back()).map(|p| p.id.clone()))
+    }
+
+    pub(super) fn cancel_turn(&mut self, w: &DomWriter, mark: &(Option<NodeId>, Option<String>)) -> Result<()> {
+        if mark.0.is_none() || self.mark() != *mark { return Ok(()) }
+        self.queued.clear();
+        self.finish(w, TurnStatus::Cancelled)
+    }
+
+    fn finish(&mut self, w: &DomWriter, status: TurnStatus) -> Result<()> {
+        if let Some(retry) = self.retrying.take() {
+            w.set(retry, attr::STATUS, MessageStatus::Cancelled)?;
+        }
+        let Some(turn) = self.turn() else { return Ok(()) };
+        let message = match status {
+            TurnStatus::Cancelled => MessageStatus::Cancelled,
+            TurnStatus::Error => MessageStatus::Error,
+            _ => MessageStatus::Done,
+        };
+        let mut open = take(&mut self.open);
+        if let Some(id) = open.primary.take() {
+            self.delivered.insert(id, PromptTarget::Start { turn, echoed: !open.echo });
+        }
+        open.settle_blocks(w, message)?;
+        let (call_status, job_status) = if status == TurnStatus::Error {
+            (CallStatus::Error, JobStatus::Error)
+        } else {
+            (CallStatus::Cancelled, JobStatus::Cancelled)
+        };
+        let live = open.tools.iter().filter(|(_, tool)| tool.live());
+        for (&call, _) in live.clone() { w.close(call, call_status)?; }
+        for job in live.filter_map(|(_, tool)| tool.job) { w.close(job, job_status)?; }
+        open.requests.keys().try_for_each(|id| w.set(*id, attr::STATUS, DecisionStatus::Cancelled))?;
+        w.close(turn, status)?;
+        self.ledger = TurnLedger::new(self.session());
+        Ok(())
+    }
+
+    fn insert(&mut self, w: &DomWriter, parent: NodeId, kind: K, attrs: impl IntoAttrs, text: impl Into<String>) -> Result<NodeId> {
+        self.open.insert(w, self.turn(), Draft::insert(parent, kind, attrs, text))
+    }
+
+    fn journal_prompt(&mut self, w: &DomWriter, parent: NodeId, prompt: &Prompt, position: Option<u32>) -> Result<()> {
+        let mut draft = prompt.journal_message(parent, [(attr::ROLE, "user"), (attr::STATUS, MessageStatus::Done.as_str()), (attr::BY, prompt.by.as_str())])?;
+        if let Draft::Insert { index, .. } = &mut draft {
+            *index = position;
+        }
+        self.open.insert(w, self.turn(), draft).map(drop)
+    }
+
+    fn ext(&mut self, w: &DomWriter, kind: &str, raw: Json) -> Result<()> {
+        self.ext_at(w, self.turn().unwrap_or(self.session()), kind, raw)
+    }
+
+    fn ext_at(&mut self, w: &DomWriter, parent: NodeId, kind: &str, mut raw: Json) -> Result<()> {
+        raw.sort_all_objects();
+        self.insert(w, parent, K::Ext, [(attr::HARNESS, HARNESS), (attr::TYPE, kind)], raw.to_string()).map(drop)
+    }
+
+    fn status(&mut self, w: &DomWriter, kind: Option<MessageKind>, status: MessageStatus, by: &str, text: impl Into<String>) -> Result<NodeId> {
+        let mut attrs: Vec<(&str, Value)> = vec![(attr::ROLE, Role::System.into()), (attr::STATUS, status.into()), (attr::BY, by.into())];
+        attrs.extend(kind.map(|k| (attr::KIND, k.into())));
+        self.insert(w, self.turn().unwrap_or(self.session()), K::Message, attrs, text)
+    }
+
+    fn retry_row(&mut self, w: &DomWriter, status: MessageStatus, text: String, end: bool) -> Result<()> {
+        if let Some(id) = if end { self.retrying.take() } else { self.retrying } {
+            if end { w.set(id, attr::STATUS, status)?; }
+            w.set_text(id, text)?;
+        } else {
+            let id = self.status(w, None, status, "retry", text)?;
+            if !end { self.retrying = Some(id); }
+        }
+        Ok(())
+    }
+
+    fn compaction_start(&mut self, w: &DomWriter, reason: Option<&str>) -> Result<()> {
+        let mut attrs = vec![(attr::STATUS, Value::from(JobStatus::Running))];
+        attrs.extend(reason.filter(|r| !r.is_empty()).map(|r| (attr::REASON, Value::from(r))));
+        self.compaction = Some(w.insert(self.session(), K::Compaction, attrs, "")?);
+        Ok(())
+    }
+
+    fn compaction_end(&mut self, w: &DomWriter, result: Option<&CompactionResult>, aborted: bool, skipped: bool, error_message: Option<&str>) -> Result<()> {
+        let id = match self.compaction.take() {
+            Some(id) => id,
+            None => w.insert(self.session(), K::Compaction, std::iter::empty::<(&str, Value)>(), "")?,
+        };
+        let status = if aborted { JobStatus::Cancelled } else if !skipped && result.is_none() && error_message.is_some() { JobStatus::Error } else { JobStatus::Done };
+        w.set(id, attr::STATUS, status)?;
+        if skipped { w.set(id, attr::REASON, "skipped")?; }
+        if let Some(r) = result {
+            w.set(id, attr::COVERS, Value::List(self.turns.iter().map(|t| Value::from(*t)).collect()))?;
+            w.set_if_some(id, attr::TOKENS_BEFORE, r.tokens_before)?;
+        }
+        if let Some(text) = result.map(|r| r.summary.as_str()).or(error_message) { w.set_text(id, text)?; }
+        Ok(())
+    }
+}
+
+impl SubagentJob {
+    fn persist(&mut self, w: &DomWriter) -> Result<()> {
+        if self.status != JobStatus::Running {
+            for (_, call) in self.delegates.drain() { w.close(call, CallStatus::Cancelled)?; }
+        }
+        self.details.last_update_ms = Some(w.now());
+        sync_attr(w, self.node, attr::RUN_DETAILS, &mut self.last_encoded, self.details.encode())
+    }
+
+    fn attributes(&mut self, w: &DomWriter, attrs: impl IntoIterator<Item = (&'static str, Option<Value>)>) -> Result<()> {
+        let tool = self.details.current_tool.as_ref().map(|t| t.name.clone().into());
+        for (name, value) in attrs.into_iter().filter(|(_, v)| v.is_some()).chain([(attr::CURRENT_TOOL, tool)]) {
+            let previous = self.shown.iter_mut().find(|(key, _)| *key == name);
+            if previous.as_ref().is_some_and(|entry| entry.1 == value) { continue; }
+            w.commit(Draft::Set { node: self.node, name: name.into(), value: value.clone() })?;
+            match previous {
+                Some(entry) => entry.1 = value,
+                None => self.shown.push((name, value)),
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, w: &DomWriter, report: RunReport, mut update: AgentRunUpdate) -> Result<()> {
+        if self.status == JobStatus::Running {
+            if let Some(status) = update.status.filter(|s| *s != JobStatus::Running) {
+                self.status = status;
+                w.close(self.node, status)?;
+            }
+        } else if matches!(report, RunReport::Progress { .. }) && update.status != Some(self.status) {
+            return Ok(());
+        }
+        let settled = self.status != JobStatus::Running;
+        let task = matches!(report, RunReport::Task { .. });
+        let before = (!matches!(report, RunReport::Finish)).then(|| self.details.clone());
+        if settled || !task {
+            self.details.activity = None;
+            self.details.current_tool = None;
+            self.details.retry = None;
+            self.details.pending = None;
+        }
+        if update.clear_output { self.details.recent_output.clear(); }
+        if update.clear_tools { self.details.recent_tools.clear(); }
+        self.details.merge(take(&mut update.details));
+        if let Some(before) = before {
+            self.publish(w, update, before != self.details, settled || task)
+        } else {
+            self.persist(w)?;
+            self.attributes(w, [])
+        }
+    }
+
+    fn publish(&mut self, w: &DomWriter, update: AgentRunUpdate, changed: bool, force_usage: bool) -> Result<()> {
+        self.attributes(w, update.attrs)?;
+        let mut usage = update.usage;
+        if let Some((_, shown)) = &self.usage {
+            usage.retain(|entry| !shown.contains(entry));
+        }
+        let report_usage = !usage.is_empty() && (force_usage || usage.iter().any(|(key, _)| *key != attr::DURATION_MS));
+        if report_usage {
+            if let Some((node, shown)) = &mut self.usage {
+                for (name, value) in usage {
+                    w.set(*node, name, value.clone())?;
+                    shown.retain(|(key, _)| *key != name);
+                    shown.push((name, value));
+                }
+            } else {
+                self.usage = Some((w.insert(self.node, K::Usage, usage.iter().cloned(), "")?, usage));
+            }
+        }
+        if changed || report_usage {
+            self.persist(w)?;
+        }
+        Ok(())
+    }
+}
+
+fn with_detail(base: String, sep: &str, detail: Option<&str>, end: &str) -> String {
+    match detail.filter(|s| !s.is_empty()) {
+        Some(d) => format!("{base}{sep}{d}{end}"),
+        None => base,
+    }
+}
+
+fn labels(question: &AskQuestion) -> Vec<String> {
+    question.options.iter().map(|o| o.label.clone()).collect()
+}
+
+fn form_fields(questions: &[AskQuestion]) -> String {
+    let mut properties = serde_json::Map::with_capacity(questions.len());
+    let mut required = Vec::with_capacity(questions.len());
+    for q in questions {
+        let mut field = if q.multi {
+            json!({"type": "array", "items": {"type": "string", "enum": labels(q)}})
+        } else {
+            let mut field = json!({"type": "string"});
+            if let Some(option) = q.recommended.and_then(|index| q.options.get(index as usize)) {
+                field["default"] = option.label.as_str().into();
+            }
+            if !q.options.is_empty() {
+                field["enum"] = labels(q).into();
+            }
+            field
+        };
+        field["title"] = q.question.as_str().into();
+        if let Some(header) = &q.header {
+            field["description"] = header.as_str().into();
+        }
+        properties.insert(q.id.clone(), field);
+        required.push(q.id.as_str());
+    }
+    let mut schema = json!({"type": "object", "required": required});
+    schema["properties"] = Json::Object(properties);
+    schema.sort_all_objects();
+    schema.to_string()
+}
+
+fn ask_answers(questions: &[AskQuestion], values: &[String]) -> Option<Vec<AskAnswer>> {
+    let answer = |q: &AskQuestion, selected_options: Vec<String>, custom_input: Option<String>| AskAnswer { id: q.id.clone(), selected_options, custom_input };
+    if let [q] = questions {
+        if values.is_empty() {
+            return None;
+        }
+        let picked = values.iter().all(|v| q.options.iter().any(|option| option.label == *v));
+        return Some(vec![if picked { answer(q, values.to_vec(), None) } else { answer(q, Vec::new(), Some(values.join("\n"))) }]);
+    }
+    let [object] = values else { return None };
+    let Ok(Json::Object(fields)) = serde_json::from_str::<Json>(object) else { return None };
+    let pick = |q: &AskQuestion| match fields.get(&q.id) {
+        Some(Json::String(text)) if q.options.iter().any(|o| o.label == *text) => answer(q, vec![text.clone()], None),
+        Some(Json::String(text)) => answer(q, Vec::new(), Some(text.clone())),
+        Some(Json::Array(items)) => answer(q, items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect(), None),
+        _ => answer(q, Vec::new(), None),
+    };
+    Some(questions.iter().map(pick).collect())
+}
+
+fn approval_choices(options: &[String]) -> Option<(usize, Option<usize>)> {
+    let (deny, rest) = options.split_last()?;
+    if deny != "Deny" { return None; }
+    let once = rest.iter().position(|label| label == "Approve Once");
+    let bare = rest.iter().position(|label| label == "Approve");
+    let single_use = once.or(bare)?;
+    let session = rest.iter().position(|label| label == "Approve File")
+        .or(once.and(bare))
+        .or_else(|| rest.iter().position(|label| label.starts_with("Approve Directory: ")))
+        .or_else(|| rest.iter().position(|label| label.starts_with("Approve ") && label.ends_with(" for this session")));
+    Some((single_use, session))
+}
+
+fn json_text(value: &Json) -> String {
+    value.as_str().map_or_else(|| value.to_string(), str::to_owned)
+}
+
+fn shell_tool(tool: &str) -> bool {
+    matches!(tool, "bash" | "shell" | "exec" | "remote_bash")
+}
+
+fn file_preview_tool(tool: &str) -> bool {
+    matches!(tool, "edit" | "write" | "apply_patch" | "ast_edit")
+}
+
+fn content(result: &Json) -> Option<String> {
+    match result {
+        Json::String(text) => Some(text.clone()),
+        _ => result.get("content").map(|content| super::native::content_text(Some(content))),
+    }
+}
+
+fn edit_diff<'a>(tool: &str, result: &'a Json) -> Option<&'a str> {
+    let key = match tool {
+        "edit" | "apply_patch" => "diff",
+        "ast_edit" => "displayContent",
+        _ => return None,
+    };
+    result["details"][key].as_str().filter(|diff| !diff.is_empty())
+}
+
+pub(crate) fn message_model(message: &Json) -> Option<String> {
+    match (message["provider"].as_str(), message["model"].as_str()) {
+        (Some(provider), Some(model)) => Some(format!("{provider}/{model}")),
+        (provider, model) => model.or(provider).map(str::to_owned),
+    }
+}
+
+pub(crate) fn usage(message: &Json, model: impl FnOnce() -> Option<String>) -> Option<UsageAttrs> {
+    let usage = message.get("usage").filter(|usage| usage.is_object())?;
+    let mut attrs = super::rpc::token_usage(usage, usage["totalTokens"].as_i64(), None);
+    attrs.extend(model().map(|model| (attr::MODEL, model.into())));
+    attrs.extend(message["api"].as_str().map(|api| (X_API, api.into())));
+    Some(attrs)
+}
+
+#[cfg(test)]
+#[path = "mapper_tests.rs"]
+mod tests;

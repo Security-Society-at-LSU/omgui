@@ -1,49 +1,12 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
 
+use omgui_core_api::{Dom, attr};
 pub use omgui_session::library::SessionRow;
-use omgui_contracts_harness::{Answer, Prompt, SessionConfig};
-use omgui_core::{Dom, ElementKind, NodeId, SessionMode, attr};
-use omgui_util::error::Result;
-use serde::{Deserialize, Serialize};
+use omgui_util_api::error::Result;
 
 use crate::Application;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum AppEvent {
-    Bound { session: String },
-    Unbound { session: String },
-    Journal { session: String, seq: u64 },
-    Closed { session: String },
-    Problem { session: String, message: String },
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
-pub enum Command {
-    Start { id: String, harness: String, cwd: PathBuf, project: Option<String>, mode: Option<SessionMode> },
-    Resume { id: String },
-    Send { id: String, text: String },
-    Interrupt { id: String },
-    Answer { id: String, decision: NodeId, values: Vec<String>, reason: Option<String> },
-    Close { id: String, #[serde(default)] delete: bool },
-    Shutdown,
-}
-
 impl Application {
-    pub async fn execute(&self, command: Command) -> Result<()> {
-        match command {
-            Command::Start { id, harness, cwd, project, mode } => self.start(&harness, SessionConfig { session_id: id, cwd, project, mode, ..SessionConfig::default() }).await.map(drop),
-            Command::Resume { id } => self.resume(&id, SessionConfig::default()).await.map(drop),
-            Command::Send { id, text } => self.send(&id, Prompt { text, ..Prompt::default() }).await,
-            Command::Interrupt { id } => self.interrupt(&id).await,
-            Command::Answer { id, decision, values, reason } => self.answer(&id, decision, Answer { values, reason, by: String::new() }).await,
-            Command::Close { id, delete } => self.close(&id, delete).await,
-            Command::Shutdown => self.shutdown().await,
-        }
-    }
-
     pub fn list(&self) -> Result<Vec<SessionRow>> {
         let catalog = self.library().session_catalog(true)?;
         let bound: HashSet<_> = self.bindings().into_iter().collect();
@@ -63,7 +26,7 @@ impl Application {
 }
 
 pub fn keeps_history(dom: &Dom) -> bool {
-    dom.root().is_some_and(|root| dom.children_of_kind(root.id, ElementKind::Turn).next().is_some() || root.attr(attr::PARENT_SESSION).is_some())
+    dom.root().is_some_and(|root| dom.turns().next().is_some() || root.attr(attr::PARENT_SESSION).is_some())
         || omgui_session::rewind::has_recovery_state(dom)
 }
 
@@ -71,17 +34,13 @@ pub fn keeps_history(dom: &Dom) -> bool {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use omgui_bus::{NodeKey, SessionWriter};
-    use omgui_core::{Draft, PatchSink, Value};
+    use omgui_bus::SessionWriter;
+    use omgui_core_api::{Draft, ElementKind, NodeId, PatchSink, Value};
 
     fn live_catalog() -> (tempfile::TempDir, Application, Arc<SessionWriter>, NodeId, NodeId) {
-        let temp = tempfile::tempdir().unwrap();
-        let app = Application::open_local(temp.path().into(), NodeKey([1; 32]), "local".into()).unwrap();
+        let (temp, app) = Application::test_local("local");
         let writer = app.library().create("s").unwrap().writer;
-        let root = writer.commit(Draft::insert(NodeId::DOCUMENT, ElementKind::Session, [
-            (attr::ID, Value::from("s")), (attr::HARNESS, "omp".into()),
-            (attr::NODE, "local".into()), (attr::CREATED, 100_i64.into()),
-        ], "")).unwrap().node;
+        let root = writer.commit(crate::tests::session_root("s", "omp", "local", 100, [])).unwrap().node;
         let job = writer.commit(Draft::insert(root, ElementKind::Job, [(attr::KIND, "subagent")], "")).unwrap().node;
         (temp, app, writer, root, job)
     }
@@ -208,6 +167,43 @@ mod tests {
         live.writer.commit(Draft::set(root, attr::TITLE, "After reopen")).unwrap();
         assert_eq!(app.list().unwrap()[0].title, "After reopen");
         assert_eq!(tree_title(), "After reopen");
+    }
+
+    #[test]
+    fn catalog_sets_parent_only_for_delegated_sessions() {
+        let (_temp, app, _writer, _root, _) = live_catalog();
+        let insert = |id: &str, extra: &[(&'static str, Value)]| {
+            let writer = app.library().create(id).unwrap().writer;
+            let mut attrs = vec![
+                (attr::ID, Value::from(id)),
+                (attr::HARNESS, "omp".into()),
+                (attr::NODE, "local".into()),
+                (attr::CREATED, 200_i64.into()),
+            ];
+            attrs.extend(extra.iter().cloned());
+            writer.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, "")).unwrap();
+        };
+
+        insert("fork", &[(attr::PARENT_SESSION, "s".into()), (attr::FORKED_AT, 1_i64.into())]);
+        insert("child", &[(attr::PARENT_SESSION, "s".into()), (attr::DELEGATED_ACCESS, "read-only".into())]);
+        insert("orphan", &[(attr::DELEGATED_ACCESS, "ask".into())]);
+        insert("empty-parent", &[(attr::PARENT_SESSION, "".into()), (attr::DELEGATED_ACCESS, "ask".into())]);
+
+        let check = |rows: &[SessionRow]| {
+            let by_id = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
+            assert_eq!((by_id("s").delegated, by_id("s").parent.as_deref()), (false, None));
+            assert_eq!((by_id("fork").delegated, by_id("fork").parent.as_deref()), (false, None));
+            assert_eq!((by_id("child").delegated, by_id("child").parent.as_deref(), by_id("child").created), (true, Some("s"), Some(200)));
+            assert_eq!(by_id("fork").created, None);
+            assert_eq!((by_id("orphan").delegated, by_id("orphan").parent.as_deref()), (true, None));
+            assert_eq!((by_id("empty-parent").delegated, by_id("empty-parent").parent.as_deref()), (true, None));
+        };
+
+        check(&app.list().unwrap());
+        for id in ["s", "fork", "child", "orphan", "empty-parent"] {
+            app.library().close(id).unwrap();
+        }
+        check(&app.list().unwrap());
     }
 
     #[test]

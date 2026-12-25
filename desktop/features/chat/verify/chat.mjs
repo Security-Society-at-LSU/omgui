@@ -12,7 +12,7 @@ const longDraft = Array.from({length: 30}, (_, line) => `Station draft line ${li
 
 export async function seedChat(native, data, root, waitFor) {
   async function turn(id, prompt, reply, rows) {
-    await native.send(data, id, prompt);
+    await native.send({dataDir: data, id, text: prompt});
     let transcript;
     await waitFor(async () => {
       transcript = JSON.parse(await native.transcript(data, id));
@@ -209,14 +209,14 @@ function compactState({button, composer, main, ready, transcript}, {reply, draft
   const latest = marker?.textContent.trim() === reply && replyLines.length > 0 && replyLines.every(box =>
     box.top >= replyTop - 1 && box.bottom <= replyBottom + 1 && hit(marker, box));
   const toolbarReady = screen(toolbarRect) && toolbarRect.bottom <= editor.top + 1 &&
-    ready(rules) && hit(rules) && ready(palette) && hit(palette) &&
+    !rules && ready(palette) && hit(palette) &&
     [...toolbar.querySelectorAll('button, [role="combobox"]')].every(control =>
       screen(rect(control)) && (!ready(control) || hit(control)));
   const editorGutter = composer.offsetWidth - composer.clientWidth;
   const tall = draft.includes('\n');
   return {
     viewport: [innerWidth, innerHeight], latest, toolbar: toolbarReady, valueMatches: composer.value === draft,
-    send: screen(rect(send)) && (draft ? ready(send) && hit(send) : !ready(send)),
+    send: draft.trim() ? screen(rect(send)) && ready(send) && hit(send) : !send,
     editor: hit(composer), editorTop: composer.scrollTop,
     overflow: composer.scrollHeight - composer.clientHeight, editorGutter,
     transcriptHeight: replyBottom - replyTop, toolbarHeight: toolbarRect?.height, editorHeight: editor.height,
@@ -228,7 +228,7 @@ function compactState({button, composer, main, ready, transcript}, {reply, draft
   };
 }
 
-export async function exerciseChat(window, {click, clickButton, drag, evaluate, expectPage, press, screenshot, traceScrollReversal, typeMessage, waitFor, wheel}) {
+export async function exerciseChat(window, {click, clickButton, drag, evaluate, expectPage, press, screenshot, traceScrollReversal, type, typeMessage, waitFor, wheel}) {
   const {webContents: contents} = window;
   const editor = ({composer}) => composer;
   const log = ({transcript}) => transcript;
@@ -329,6 +329,24 @@ export async function exerciseChat(window, {click, clickButton, drag, evaluate, 
     return afterPrepend(label, state.count, count, state.anchor);
   }
 
+  async function findOldest() {
+    const input = ({main}) => main.querySelector('.conversation-find input');
+    const openFind = () => clickButton(contents, 'Find in conversation', 'main', {
+      until: ({main}) => main.querySelector('.conversation-find input:focus')?.value === '',
+    });
+    await openFind();
+    await freshTail();
+    await press(contents, 'Escape', {in: input, until: ({main}) => !main.querySelector('.conversation-find')});
+    await freshTail();
+
+    await openFind();
+    await type(contents, 'Find in conversation', input, historyTitle, {
+      until: ({main}) => main.querySelector('.conversation-find-status')?.textContent === '1 of 1',
+    });
+    await readHistory('Find to show the oldest message', state =>
+      state.count === totalRows && state.anchor?.text === historyTitle);
+  }
+
   async function compactDrafts() {
     const resize = async (width, height) => {
       window.setContentSize(width, height);
@@ -385,6 +403,9 @@ export async function exerciseChat(window, {click, clickButton, drag, evaluate, 
   try {
     await waitFor(() => window.isFocused() && contents.isFocused(), () => 'Chat smoke never gained native input focus');
     await select(historyTitle, initialLatest);
+    await freshTail();
+    await findOldest();
+    await reload();
     await freshTail();
     const saved = await wheelAtEdge('mouse wheel', false, 64);
     await capture('chat-wheel-anchor');

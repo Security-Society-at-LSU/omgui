@@ -1,15 +1,12 @@
+import {client} from './client';
+import type {ChatImageProps, ImageInspectorProps, LoadImage, ImageRequest} from './api';
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
-import {Button} from '@astryxdesign/core/Button';
-import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
-import {VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
-import type {InspectedImage} from '../shared/localImage';
+import {Button, Text, VStack} from '@astryxdesign/core';
+import {Dialog, DialogHeader} from '../../../ui/TileDialog';
+import type {InspectedImage} from '../shared/api';
 import {pngSize} from '../shared/png';
-import {MAX_PROMPT_IMAGE_BYTES} from '../../composer/shared/promptImages';
-
-type ImageRequest = Promise<InspectedImage | null>;
-type LoadImage = () => ImageRequest;
+import {MAX_PROMPT_IMAGE_BYTES} from '../../../app/shared/attachments';
 const mediaTypes = {PNG: 'image/png', JPEG: 'image/jpeg', WebP: 'image/webp'} as const;
 
 function imageBlob({bytes, format}: InspectedImage) {
@@ -19,18 +16,41 @@ function imageBlob({bytes, format}: InspectedImage) {
   return new Blob([new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)], {type: mediaTypes[format]});
 }
 
-type ChatImageProps = {name: string} & (
-  | {file: File; session?: never; imageKey?: never}
-  | {file?: never; session: string; imageKey: string}
-);
-
 export function ChatImage({name, file, session, imageKey}: ChatImageProps) {
   const load = useCallback<LoadImage>(async () => {
-    const bytes = file ? new Uint8Array(await file.arrayBuffer()) : await window.omgui.sentImage(session, imageKey);
+    const bytes = file ? new Uint8Array(await file.arrayBuffer()) : await client().sentImage(session, imageKey);
     const size = bytes && pngSize(bytes);
     return bytes && size ? {bytes, ...size, format: 'PNG'} : null;
   }, [file, session, imageKey]);
   return <ImageInspector label={`Open ${name.toLowerCase()}`} alt={name} load={load} preview />;
+}
+
+async function drawImage(surface: HTMLCanvasElement, load: LoadImage, active: () => boolean, thumbnail = false) {
+  const image = await load();
+  if (!active()) return;
+  if (!image) throw new Error('Unavailable');
+  const {format, width, height} = image;
+  const scale = Math.min(1, 640 / width, 400 / height);
+  const bitmap = await createImageBitmap(imageBlob(image), thumbnail ? {
+    resizeWidth: Math.max(1, Math.round(width * scale)),
+    resizeHeight: Math.max(1, Math.round(height * scale)),
+  } : undefined);
+  try {
+    if (!active()) return;
+    if (!thumbnail) {
+      const straight = bitmap.width === width && bitmap.height === height;
+      const rotated = format !== 'PNG' && bitmap.width === height && bitmap.height === width;
+      if (!straight && !rotated) throw new Error('Invalid dimensions');
+    }
+    surface.width = bitmap.width;
+    surface.height = bitmap.height;
+    const context = surface.getContext('2d');
+    if (!context) throw new Error('No canvas context');
+    context.drawImage(bitmap, 0, 0);
+    return `${bitmap.width} × ${bitmap.height} · ${format}`;
+  } finally {
+    bitmap.close();
+  }
 }
 
 function Thumbnail({load, alt}: {load: LoadImage; alt: string}) {
@@ -39,34 +59,17 @@ function Thumbnail({load, alt}: {load: LoadImage; alt: string}) {
   useEffect(() => {
     const surface = canvas.current!;
     let generation = 0;
-    async function draw(current: number) {
-      const image = await load();
-      if (generation !== current) return;
-      if (!image) throw new Error('Unavailable');
-      const scale = Math.min(1, 640 / image.width, 400 / image.height);
-      const bitmap = await createImageBitmap(imageBlob(image), {
-        resizeWidth: Math.max(1, Math.round(image.width * scale)),
-        resizeHeight: Math.max(1, Math.round(image.height * scale)),
-      });
-      try {
-        if (generation !== current) return;
-        surface.width = bitmap.width;
-        surface.height = bitmap.height;
-        const context = surface.getContext('2d');
-        if (!context) throw new Error('No canvas context');
-        context.drawImage(bitmap, 0, 0);
-        setFailed(false);
-      } finally {
-        bitmap.close();
-      }
-    }
     const observer = new IntersectionObserver(entries => {
       const current = ++generation;
       if (!entries[entries.length - 1].isIntersecting) {
         surface.width = surface.height = 0;
         return;
       }
-      void draw(current).catch(() => { if (generation === current) setFailed(true); });
+      const active = () => generation === current;
+      void drawImage(surface, load, active, true).then(
+        () => { if (active()) setFailed(false); },
+        () => { if (active()) setFailed(true); },
+      );
     });
     observer.observe(surface);
     return () => {
@@ -84,59 +87,35 @@ function Pixels({alt, request, retry, setUnavailable}: {
   alt: string; request: ImageRequest; retry: () => void; setUnavailable: (failed: boolean) => void;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
-  const [status, setStatus] = useState('Loading image…');
+  const [description, setDescription] = useState<string | null>();
   useEffect(() => {
     let active = true;
-    async function draw() {
-      const image = await request;
+    void drawImage(canvas.current!, () => request, () => active).catch(() => null).then(result => {
       if (!active) return;
-      if (!image) throw new Error('Unavailable');
-      const {format, width, height} = image;
-      const bitmap = await createImageBitmap(imageBlob(image));
-      try {
-        if (!active) return;
-        const surface = canvas.current!;
-        const straight = bitmap.width === width && bitmap.height === height;
-        const rotated = format !== 'PNG' && bitmap.width === height && bitmap.height === width;
-        if (!straight && !rotated) throw new Error('Invalid dimensions');
-        surface.width = bitmap.width;
-        surface.height = bitmap.height;
-        const context = surface.getContext('2d');
-        if (!context) throw new Error('No canvas context');
-        context.drawImage(bitmap, 0, 0);
-        setUnavailable(false);
-        setStatus(`${bitmap.width} × ${bitmap.height} · ${format}`);
-      } finally {
-        bitmap.close();
-      }
-    }
-    void draw().catch(() => {
-      if (active) {
-        setStatus(`Image unavailable: ${alt}`);
-        setUnavailable(true);
-      }
+      setDescription(result);
+      setUnavailable(result === null);
     });
     return () => { active = false; };
   }, [alt, request, setUnavailable]);
   return <VStack gap={2} hAlign="center">
     <canvas ref={canvas} width={0} height={0} role="img" aria-label={alt}
       style={{maxWidth: '100%', maxHeight: '60dvh', objectFit: 'contain'}} />
-    <Text type="supporting" role="status">{status}</Text>
-    {status.startsWith('Image unavailable:') && <Button label={`Retry ${alt}`} size="sm"
-      onClick={() => { setStatus('Loading image…'); retry(); }} />}
+    <Text type="supporting" role="status">
+      {description === null ? `Image unavailable: ${alt}` : description ?? 'Loading image…'}
+    </Text>
+    {description === null && <Button label={`Retry ${alt}`} size="sm"
+      onClick={() => { setDescription(undefined); retry(); }} />}
   </VStack>;
 }
 
-export function ImageInspector({label, alt, load, preview = false}: {
-  label: string; alt: string; load: LoadImage; preview?: boolean;
-}) {
+export function ImageInspector({label, alt, load, preview = false}: ImageInspectorProps) {
   const [request, setRequest] = useState<ImageRequest | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const [unavailable, setUnavailable] = useState(false);
   const open = () => setRequest(load().catch(() => null));
   const close = (open: boolean) => { if (!open) setRequest(null); };
   return <>
-    <Button ref={trigger} size="sm" variant="secondary" className={preview ? 'sent-image-trigger' : undefined}
+    <Button ref={trigger} size="sm" className={preview ? 'sent-image-trigger' : undefined}
       label={unavailable ? `Image unavailable · Retry ${alt}` : label} onClick={open}>
       {preview ? <Thumbnail load={load} alt={alt} /> : undefined}
     </Button>

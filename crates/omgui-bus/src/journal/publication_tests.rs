@@ -1,5 +1,26 @@
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn publication_keeps_the_writer_while_a_child_holds_its_descriptor() {
+    use std::process::{Command, Stdio};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path(), JournalOptions::default()).unwrap();
+    let staged = store.stage("child").unwrap();
+    let inherited = staged.journal().inner.locked().files.as_ref().unwrap().1.try_clone().unwrap();
+    let mut child = Command::new("/bin/sh").args(["-c", "read release"])
+        .stdin(Stdio::piped()).stdout(inherited).spawn().unwrap();
+    let published = staged.publish();
+    child.stdin.take().unwrap().write_all(b"release\n").unwrap();
+    assert!(child.wait().unwrap().success());
+
+    let writer = published.unwrap();
+    assert_eq!(store.open("child").err().unwrap().code, Errc::Locked);
+    writer.close().unwrap();
+    assert_eq!(store.open("child").unwrap().last_seq(), 0);
+}
+
 #[test]
 fn legacy_store_reserves_a_name_on_its_first_writer_operation() {
     let fixture = tempfile::tempdir().unwrap();
@@ -73,7 +94,7 @@ fn failed_new_publication_preserves_the_journal_that_took_the_name() {
     let mut dom = Dom::new();
     let attrs = [(attr::ID, Value::from("child")), (attr::HARNESS, "omp".into()),
         (attr::NODE, "owner".into()), (attr::CREATED, 1i64.into())];
-    let patch = dom.commit(Draft::insert(NodeId::DOCUMENT, omgui_core::ElementKind::Session, attrs, ""), 0).unwrap();
+    let patch = dom.commit(Draft::insert(omgui_core_api::DOCUMENT, omgui_core_api::ElementKind::Session, attrs, ""), 0).unwrap();
     existing.append_applied(&patch, &dom).unwrap();
 
     assert_eq!(abandoned.publish().err().unwrap().code, Errc::AlreadyExists);

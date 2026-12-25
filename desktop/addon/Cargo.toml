@@ -6,43 +6,68 @@ edition.workspace = true
 publish.workspace = true
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+testing = ["omgui-app/testing", "dep:omgui-harness"]
 
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
+crc32fast = "1.5"
+ctor = { version = "1", default-features = false }
 futures.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 mermaid-rs-renderer = { version = "=0.3.1", default-features = false }
-napi = { version = "3", features = ["tokio_rt"] }
-napi-derive = "3"
+napi-derive.workspace = true
+napi.workspace = true
+omgui-account-api.workspace = true
+omgui-jam = { path = "../../crates/omgui-jam" }
 omgui-app = { path = "../../crates/omgui-app" }
+omgui-base-api.workspace = true
 omgui-bus = { path = "../../crates/omgui-bus" }
-omgui-button-script = { path = "../../crates/omgui-button-script" }
-omgui-contracts-account.workspace = true
-omgui-contracts-base.workspace = true
-omgui-contracts-harness.workspace = true
+omgui-bus-api = { path = "../../crates/omgui-bus-api" }
+omgui-core-api.workspace = true
 omgui-core.workspace = true
-omgui-harness = { workspace = true, features = ["omp", "acp", "claude", "codex", "opencode", "omp2"] }
+omgui-exec = { workspace = true, features = ["paths", "process"] }
+omgui-ext-api.workspace = true
+omgui-fs.workspace = true
+omgui-harness = { workspace = true, optional = true, features = ["testing"] }
+omgui-harness-api.workspace = true
+omgui-harness-runtime.workspace = true
+omgui-id.workspace = true
+omgui-journal.workspace = true
 omgui-mcp = { path = "../../crates/omgui-mcp" }
-omgui-models = { path = "../../crates/omgui-models" }
+omgui-model-config.workspace = true
+omgui-models.workspace = true
+omgui-napi = { path = "napi" }
+omgui-node-accounts = { path = "bindings/accounts" }
+omgui-node-files = { path = "bindings/files" }
+omgui-node-peers = { path = "bindings/peers" }
+omgui-node-sessions = { path = "bindings/sessions" }
+omgui-node-settings = { path = "bindings/settings" }
+omgui-node-surfaces = { path = "bindings/surfaces" }
 omgui-p2p = { path = "../../crates/omgui-p2p" }
-omgui-project-files = { path = "../../crates/omgui-project-files" }
+omgui-plugins.workspace = true
 omgui-projects = { path = "../../crates/omgui-projects" }
 omgui-remote = { path = "../../crates/omgui-remote" }
 omgui-sandbox = { path = "../../crates/omgui-sandbox", features = ["vm", "ovnfs"] }
 omgui-session = { path = "../../crates/omgui-session" }
+omgui-session-view.workspace = true
 omgui-settings = { path = "../../crates/omgui-settings" }
+omgui-settings-api = { path = "../../crates/omgui-settings-api" }
 omgui-surfaces = { path = "../../crates/omgui-surfaces" }
+omgui-task.workspace = true
 omgui-theme = { path = "../../crates/omgui-theme" }
-omgui-tile-api = { path = "../../crates/omgui-tile-api" }
+omgui-tools-api.workspace = true
 omgui-trust = { path = "../../crates/omgui-trust" }
 omgui-updater = { path = "../../crates/omgui-updater" }
-omgui-util.workspace = true
+omgui-util-api.workspace = true
 roxmltree = "0.20"
 semver = "1"
 serde.workspace = true
 serde_json.workspace = true
+data-encoding = "2"
 sha2 = "0.11"
 tempfile.workspace = true
 tokio.workspace = true
@@ -52,19 +77,13 @@ toml_edit = { version = "0.25", features = ["serde"] }
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
-    "Wdk_Foundation",
-    "Wdk_Storage_FileSystem",
-    "Win32_Foundation",
-    "Win32_Graphics_Dwm",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
-    "Win32_System_IO",
-    "Win32_System_WindowsProgramming",
-] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
+
+[dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
+omgui-harness = { workspace = true, features = ["testing"] }
+omgui-napi = { path = "napi", features = ["testing"] }
+omgui-node-accounts = { path = "bindings/accounts", features = ["testing"] }
 
 [build-dependencies]
 napi-build = "2"
-
-[dev-dependencies]
-omgui-harness = { workspace = true, features = ["testing"] }

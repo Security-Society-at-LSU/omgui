@@ -4,11 +4,14 @@ use crate::proto::ExecRequest;
 use crate::provider::{self, Machine, PeerLink, ProviderStatus, SandboxKind, SandboxOptions, SandboxSpec, WorkspaceMode};
 use crate::sync;
 use omgui_bus::SessionWriter;
-use omgui_contracts_harness::{Adapter, Answer, Prompt, SessionConfig};
-use omgui_contracts_base::tools::{CallCtx, ToolOutput, ToolSpec};
-use omgui_settings::app::SandboxSettings;
-use omgui_core::{Dom, Draft, ElementKind, NodeId, Op, Patch, PatchSink, Role, TextUpdate, answer, attr};
-use omgui_util::error::{Errc, Error, Result, fail};
+use omgui_harness_runtime::{Adapter, SessionConfig};
+use omgui_harness_api::{Answer, Prompt};
+use omgui_tools_api::{CallCtx, ToolOutput, ToolSpec};
+use omgui_settings_api::SandboxSettings;
+use omgui_core_api::{Dom, Draft, ElementKind, Op, Patch, PatchSink, Role, TextUpdate, attr};
+use omgui_core_api::NodeId;
+use omgui_core_api::answer;
+use omgui_util_api::error::{Errc, Error, Result, fail};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -23,6 +26,7 @@ pub const TOOL: &str = "sandbox_task";
 static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
+const STUB_SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
 const PREAMBLE: &str = "You are working inside a sandbox. Use sandbox_bash, sandbox_read, sandbox_write and \
 sandbox_list for every command and file operation; paths are relative to the workspace root. End with a short \
@@ -46,10 +50,7 @@ impl Cancel {
     pub fn is_cancelled(&self) -> bool { *self.state.borrow() || self.state.has_changed().is_err() }
 
     pub async fn cancelled(&mut self) {
-        loop {
-            if *self.state.borrow() { return }
-            if self.state.changed().await.is_err() { return }
-        }
+        let _ = self.state.wait_for(|cancelled| *cancelled).await;
     }
 }
 
@@ -207,8 +208,6 @@ impl SandboxService {
 
     pub fn config(&self) -> &SandboxSettings { &self.machine.config }
 
-    pub fn set_config(&mut self, config: SandboxSettings) { self.machine.config = config; }
-
     pub fn stub(&self) -> Option<&Path> { self.machine.stub.as_deref() }
 
     pub fn subscribe(&self) -> broadcast::Receiver<SandboxEvent> { self.events.subscribe() }
@@ -230,30 +229,29 @@ impl SandboxService {
         if !capabilities.host_tools || !capabilities.sandbox_only {
             return None;
         }
-        let offered: Vec<(SandboxKind, String)> = provider::offered(&self.machine).into_iter()
-            .filter(|(kind, _)| admission.as_ref().is_none_or(|admission| admission.kinds.as_ref().is_none_or(|kinds| kinds.contains(kind))))
-            .collect();
-        if offered.is_empty() {
-            return None;
-        }
-        let available: Vec<String> = offered.iter().map(|(kind, describe)| format!("- {kind}: {describe}")).collect();
+        let allowed = admission.as_ref().and_then(|policy| policy.kinds.as_ref());
+        let (kinds, available): (Vec<_>, Vec<_>) = provider::offered(&self.machine)
+            .filter(|(kind, _)| allowed.is_none_or(|kinds| kinds.contains(kind)))
+            .map(|(kind, describe)| (kind, format!("- {kind}: {describe}")))
+            .unzip();
+        if kinds.is_empty() { return None; }
         let description = format!(
             "Run a task as a worker agent whose commands and file operations happen inside a sandbox; its model \
-             calls stay on this host. Returns the worker's final message. With isolation (the workspace must be a \
-             git repository) the worker works on an isolated checkout and the result carries `patch`, a unified \
-             diff of its changes, while the workspace stays untouched. Without isolation the worker changes the \
-             workspace itself.\nSandbox providers for this session:\n{}",
+             calls stay on this host. Returns the worker's final message. The provider decides operating-system \
+             containment; `isolation` separately controls where changes land. Isolation is on by default: the \
+             workspace must be a Git repository, the worker works on an isolated checkout, and the result carries \
+             `patch`, a unified diff of its changes, while the workspace stays untouched. If isolation is \
+             unavailable the run is refused with no workspace changes; pass `isolation: false` explicitly to write \
+             directly to the workspace. Direct writes are never selected implicitly.\nSandbox providers for this session:\n{}",
             available.join("\n")
         );
-        let kinds: Vec<SandboxKind> = offered.into_iter().map(|(kind, _)| kind).collect();
-        let admitted = admission.is_some();
-        let (lock_options, approvals, check, cancel) = admission.as_ref().map_or((false, Approvals::AllowOnce, None, None), |admission| {
-            (admission.lock_options, admission.approvals, admission.check.as_ref().map(Arc::clone), admission.cancel.clone())
-        });
+        let lock_options = admission.as_ref().is_some_and(|policy| policy.lock_options);
         let template = SessionConfig { host_tools: Vec::new(), ..template.clone() };
-        let (journal, machine, events) = (Arc::clone(&self.journal), self.machine.clone(), self.events.clone());
-        let task = Arc::new(Task { adapter, template, journal, machine, kinds: kinds.clone(), events, observer: self.observer.clone(), approvals, check, cancel, lock_options, admitted });
-        let mut spec = ToolSpec::typed(TOOL, description, move |ctx: CallCtx, args: SandboxTaskArgs| {
+        let task = Arc::new(Task {
+            adapter, template, admission, kinds: kinds.clone(), journal: self.journal.clone(),
+            machine: self.machine.clone(), events: self.events.clone(), observer: self.observer.clone(),
+        });
+        let mut spec = omgui_tools::typed(TOOL, description, move |ctx: CallCtx, args: SandboxTaskArgs| {
             let task = Arc::clone(&task);
             async move {
                 let result = task.execute(ctx, args).await?;
@@ -268,6 +266,15 @@ impl SandboxService {
     }
 }
 
+fn default_isolation() -> bool { true }
+
+fn isolation_refusal(error: Error) -> Error {
+    omgui_util_api::error::err(Errc::Unsupported, format!(
+        "isolation needs a Git repository and a usable checkout: {}; set `isolation: false` to write directly to the workspace, or run in a Git repository. Checkout isolation is separate from OS containment",
+        error.message
+    ))
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SandboxTaskArgs {
@@ -275,7 +282,8 @@ struct SandboxTaskArgs {
     kind: SandboxKind,
     #[serde(default)]
     options: SandboxOptions,
-    #[serde(default)]
+    #[serde(default = "default_isolation")]
+    #[schemars(description = "Use an isolated Git checkout and return a patch. Defaults to true; omitted isolation is refused when the workspace is not a Git repository. Set `isolation: false` explicitly to write directly to the workspace.")]
     isolation: bool,
     agent: Option<String>,
     model_role: Option<String>,
@@ -289,11 +297,7 @@ struct Task {
     kinds: Vec<SandboxKind>,
     events: broadcast::Sender<SandboxEvent>,
     observer: Option<Observer>,
-    approvals: Approvals,
-    check: Option<AdmissionCheck>,
-    cancel: Option<Cancel>,
-    lock_options: bool,
-    admitted: bool,
+    admission: Option<Admission>,
 }
 
 impl Task {
@@ -303,40 +307,37 @@ impl Task {
     }
 
     async fn execute(&self, ctx: CallCtx, args: SandboxTaskArgs) -> Result<SandboxTaskResult> {
-        if args.task.trim().is_empty() {
-            return fail(Errc::InvalidArgument, "invalid arguments: task must not be empty");
-        }
-        if let Some(check) = &self.check {
-            check(&ctx)?;
-        }
+        Errc::InvalidArgument.reject_if(args.task.trim().is_empty(),
+            "invalid arguments: task must not be empty")?;
+        self.check_access(&ctx)?;
         self.check_cancel()?;
-        if !self.adapter.capabilities().sandbox_only {
-            return fail(Errc::Unsupported, "this harness can't launch a sandbox-only worker");
-        }
+        Errc::Unsupported.reject_if(!self.adapter.capabilities().sandbox_only,
+            "this harness can't launch a sandbox-only worker")?;
         if !self.kinds.contains(&args.kind) {
             return fail(Errc::NotFound, format!("no provider for sandbox kind `{}`", args.kind));
         }
-        if self.lock_options && args.options != SandboxOptions::default() {
+        if self.admission.as_ref().is_some_and(|policy| policy.lock_options) && args.options != SandboxOptions::default() {
             return fail(Errc::PermissionDenied, "sandbox_task options aren't available in this session; the saved sandbox settings decide its access");
         }
         let run = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
-        let started = omgui_util::time::now_ms();
+        let started = omgui_util_api::time::now_ms();
         let worker = format!("{}-sandbox-{started:x}-{run}", self.template.session_id);
         let (parent, workspace) = (self.template.session_id.clone(), self.template.cwd.clone());
         let (kind, task, isolated) = (args.kind, args.task.clone(), args.isolation);
-        let identity = isolated.then(|| CheckoutIdentity::capture(&workspace)).transpose();
+        let identity = isolated.then(|| CheckoutIdentity::capture(&workspace).map_err(isolation_refusal)).transpose();
         let (identity, refused) = match identity {
             Ok(identity) => (identity, None),
             Err(error) => (None, Some(error)),
         };
         self.emit(SandboxEvent::Started(SandboxRun { run, parent, worker: worker.clone(), kind, task, isolated, workspace, identity }));
-        if let Some(error) = refused {
-            self.emit(SandboxEvent::Failed { run, error: error.to_string() });
-            return Err(error);
-        }
         let mut outcome = Outcome { task: self, run, done: false };
-        let name = format!("omgui-sbx-{}-{started:x}-{run}", std::process::id());
-        let result = self.work(name, worker, args, &ctx).await;
+        let result = match refused {
+            Some(error) => Err(error),
+            None => {
+                let name = format!("omgui-sbx-{}-{started:x}-{run}", std::process::id());
+                self.work(name, worker, args, &ctx).await
+            }
+        };
         outcome.done = true;
         self.emit(match &result {
             Ok(result) => SandboxEvent::Finished { run, final_message: result.final_message.clone(), patch: result.patch.clone() },
@@ -345,41 +346,51 @@ impl Task {
         result
     }
 
+    fn check_access(&self, ctx: &CallCtx) -> Result<()> {
+        self.admission.as_ref().and_then(|policy| policy.check.as_ref()).map_or(Ok(()), |check| check(ctx))
+    }
+
+    fn cancel(&self) -> Option<&Cancel> {
+        self.admission.as_ref()?.cancel.as_ref()
+    }
+
     fn check_cancel(&self) -> Result<()> {
-        if self.cancel.as_ref().is_some_and(Cancel::is_cancelled) {
-            return fail(Errc::Cancelled, "the session that admitted this sandbox closed or rebound");
-        }
+        if self.cancel().is_some_and(Cancel::is_cancelled) { return Err(cancelled()); }
         Ok(())
     }
 
-    async fn interruptible<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
-        if let Some(mut cancel) = self.cancel.clone() {
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => fail(Errc::Cancelled, "the session that admitted this sandbox closed or rebound"),
-                result = work => result,
-            }
-        } else {
-            work.await
+    async fn cancelled(&self) {
+        match self.cancel() {
+            Some(cancel) => cancel.clone().cancelled().await,
+            None => std::future::pending().await,
         }
     }
 
-    async fn work(&self, name: String, worker: String, args: SandboxTaskArgs, ctx: &CallCtx) -> Result<SandboxTaskResult> {
+    async fn interruptible<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        tokio::select! {
+            biased;
+            () = self.cancelled() => Err(cancelled()),
+            result = work => result,
+        }
+    }
+
+    async fn work(&self, name: String, worker: String, mut args: SandboxTaskArgs, ctx: &CallCtx) -> Result<SandboxTaskResult> {
         self.check_cancel()?;
-        if self.admitted {
+        if self.admission.is_some() {
             self.interruptible(provider::ensure_ready(&self.machine, args.kind)).await?;
         }
         let checkout = if args.isolation {
             let cwd = self.template.cwd.clone();
-            Some(tokio::task::spawn_blocking(move || IsolatedCheckout::create(&cwd)).await
-                .map_err(|e| Error::new(Errc::Io, format!("creating isolated checkout: {e}")))??)
+            let created = tokio::task::spawn_blocking(move || IsolatedCheckout::create(&cwd)).await
+                .map_err(|e| omgui_util_api::error::err(Errc::Io, format!("creating isolated checkout: {e}")))?;
+            Some(created.map_err(isolation_refusal)?)
         } else {
             None
         };
         let workspace = checkout.as_ref().map_or(self.template.cwd.as_path(), IsolatedCheckout::path);
-        let spec = SandboxSpec { name, workspace: workspace.to_path_buf(), env: Vec::new(), options: args.options.clone() };
+        let spec = SandboxSpec { name, workspace: workspace.to_path_buf(), env: Vec::new(), options: std::mem::take(&mut args.options) };
         self.check_cancel()?;
-        if let Some(check) = &self.check { check(ctx)?; }
+        self.check_access(ctx)?;
         let start = provider::start(&self.machine, args.kind, spec);
         let mut sandbox = if matches!(args.kind, SandboxKind::Firecracker | SandboxKind::Vm) {
             self.interruptible(start).await?
@@ -389,19 +400,23 @@ impl Task {
         let (copied, channel) = (sandbox.mode == WorkspaceMode::Copied, sandbox.channel.take());
         let result = async {
             self.check_cancel()?;
-            let channel = channel.ok_or_else(|| Error::new(Errc::Closed, "the sandbox stub disconnected"))?;
+            let channel = channel.ok_or_else(|| omgui_util_api::error::err(Errc::Closed, "the sandbox stub disconnected"))?;
             let client = Arc::new(self.interruptible(async {
                 tokio::time::timeout(std::time::Duration::from_secs(90), StubClient::connect(channel)).await
-                    .map_err(|_| Error::new(Errc::Io, format!("{}: no sandbox stub handshake within 90 s", args.kind)))?
+                    .map_err(|_| omgui_util_api::error::err(Errc::Io, format!("{}: no sandbox stub handshake within 90 s", args.kind)))?
             }).await?);
             let base = if copied { Some(self.interruptible(sync::copy_in(&client, workspace)).await?) } else { None };
             let harness_dir = tempfile::tempdir()?;
             let final_message = self.run_worker(sandbox_tools(&client), &worker, harness_dir.path(), args).await?;
             self.check_cancel()?;
             if let Some(base) = &base {
-                self.interruptible(sync::copy_out(&client, workspace, base)).await?;
+                self.interruptible(sync::copy_out_checked(&client, workspace, base, || self.check_cancel())).await?;
             }
-            self.interruptible(client.shutdown()).await?;
+            tokio::select! {
+                biased;
+                () = self.cancelled() => {}
+                result = tokio::time::timeout(STUB_SHUTDOWN, client.shutdown()) => result.unwrap_or(Ok(()))?,
+            }
             let patch = checkout.as_ref().map(IsolatedCheckout::patch).transpose()?.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
             Ok::<_, Error>(SandboxTaskResult { session_id: worker, final_message, patch })
         }
@@ -409,7 +424,7 @@ impl Task {
         let stopped = sandbox.stop().await;
         let closed = if let Some(checkout) = checkout {
             tokio::task::spawn_blocking(move || checkout.close()).await
-                .map_err(|e| Error::new(Errc::Io, format!("removing isolated checkout: {e}")))?
+                .map_err(|e| omgui_util_api::error::err(Errc::Io, format!("removing isolated checkout: {e}")))?
         } else {
             Ok(())
         };
@@ -423,13 +438,13 @@ impl Task {
         self.check_cancel()?;
         let mut config = SessionConfig { session_id: session_id.to_owned(), cwd: harness_cwd.to_owned(), host_tools: tools, ..template.clone() };
         config.model_role = args.model_role.or(config.model_role);
-        config.context = Some(match args.agent.or(template.context.clone()) {
+        config.context = Some(match args.agent.or(config.context) {
             Some(extra) => format!("{PREAMBLE}\n\n{extra}"),
             None => PREAMBLE.to_owned(),
         });
         config.mcp_servers.clear();
         config.sandbox_only = true;
-        if self.admitted {
+        if self.admission.is_some() {
             config.allowed_tools.clear();
             config.delegated_commands = None;
             config.delegation_source_cwd = None;
@@ -446,7 +461,7 @@ impl Task {
             session.send(Prompt { text: args.task, by: by.clone(), ..Default::default() }).await?;
             session.wait_idle().await
         };
-        let decided = match self.approvals {
+        let decided = match self.admission.as_ref().map_or(Approvals::AllowOnce, |policy| policy.approvals) {
             Approvals::AllowOnce => answer::ALLOW_ONCE,
             Approvals::Deny => answer::DENY,
         };
@@ -456,22 +471,20 @@ impl Task {
             }
             Ok::<_, Error>(())
         };
-        let result = match self.cancel.clone() {
-            Some(mut cancel) => tokio::select! {
-                result = run => result,
-                result = allow => result,
-                () = cancel.cancelled() => fail(Errc::Cancelled, "the session that admitted this sandbox closed or rebound"),
-            },
-            None => tokio::select! {
-                result = run => result,
-                result = allow => result,
-            },
+        let result = tokio::select! {
+            result = run => result,
+            result = allow => result,
+            () = self.cancelled() => Err(cancelled()),
         };
         let shutdown = session.shutdown().await;
         result?;
         shutdown?;
         Ok(writer.with_dom(final_message))
     }
+}
+
+fn cancelled() -> Error {
+    omgui_util_api::error::err(Errc::Cancelled, "the session that admitted this sandbox closed or rebound")
 }
 
 struct Outcome<'a> {
@@ -494,6 +507,8 @@ struct ApprovalsSink {
 }
 
 impl PatchSink for ApprovalsSink {
+    fn read(&self, f: &mut dyn FnMut(&Dom)) { self.writer.read(f); }
+
     fn commit_at(&self, draft: Draft, ts: i64) -> Result<Patch> {
         let patch = self.writer.commit_at(draft, ts)?;
         let touches_status = matches!(&patch.op, Op::Insert { kind: ElementKind::Decision, .. })
@@ -512,7 +527,7 @@ impl PatchSink for ApprovalsSink {
 }
 
 fn final_message(dom: &Dom) -> Option<String> {
-    let assistant = |n: &&omgui_core::Node| {
+    let assistant = |n: &&omgui_core_api::Node| {
         n.kind == ElementKind::Message && n.str_attr(attr::ROLE) == Some(Role::Assistant.as_str()) && !n.is_thinking()
     };
     dom.iter().filter(assistant).last().map(|n| n.text.clone())
@@ -553,7 +568,7 @@ where
     Fut: Future<Output = Result<ToolOutput>> + Send + 'static,
 {
     let client = Arc::clone(client);
-    ToolSpec::typed(name, description, move |_: CallCtx, args: A| run(Arc::clone(&client), args))
+    omgui_tools::typed(name, description, move |_: CallCtx, args: A| run(Arc::clone(&client), args))
 }
 
 fn sandbox_tools(client: &Arc<StubClient>) -> Vec<ToolSpec> {

@@ -1,65 +1,77 @@
-import type {BusySendMode} from '../../features/preferences/shared/preferences';
-import {workspaceBranch} from '../../features/projects/host/workspaceBranch';
-import {createDetachedGestureGate} from '../../features/tiling/host/detachedGesture';
+import {MAIN_WINDOW_TILE_KEY} from '../shared/window';
+import {EXTENSIONS_CHANGED} from '../../features/extensions/shared/api';
+import {frameEntry, registerExtensionSettings, registerFrameProtocol, type ExtensionSettingsNative} from '../../features/extensions/host/wiring';
+import type {BusySendMode} from '../../features/preferences/shared/api';
+import {NOTES_CLOSE_CHANNEL} from '../../features/notes/shared/wiring';
+import {registerUserTiles, trackDetachedUserTiles, type UserTilesNative} from '../../features/user-tiles/host/wiring';
+import {workerBroker} from '../../features/extensions/host/wiring';
+import {registerFiles, type ProjectFilesNative} from '../../features/files/host/wiring';
+import {registerDiff, type DiffProjectFs} from '../../features/diff/host/wiring';
+import {registerTerminal, registerBrowserTerminals} from '../../features/terminal/host/wiring';
+import {workspaceBranch, projectRoot, registerProjects, type ProjectsNative} from '../../features/projects/host/wiring';
+import {allowsDetachedGesture} from '../composition/detachedGestures';
+import {createDetachedGestureGate, loadLayout, saveLayout} from '../../features/tiling/host/wiring';
 import {applyAppIdentity, handoffArguments, stableLauncher, windowAppDetails} from './appIdentity';
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, screen, session, shell, Tray, utilityProcess, type IpcMainInvokeEvent, type WebContents } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, protocol, screen, session, shell, Tray, utilityProcess, type IpcMainInvokeEvent } from "electron";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { constants, existsSync } from "node:fs";
-import { mkdir, open, rename, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, open, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import {allowRendererRequest} from './rendererRequests';
-import type {LayoutState, Tile} from '../../features/tiling/shared/layout';
+import {allowRendererRequest, applyRestrictedSessionPolicy, createRendererContentRegistry, RENDERER_WEB_PREFERENCES} from './rendererRequests';
+import type {Tile} from '../../features/tiling/shared/api';
+import {DETACHED_DOCUMENT_URL, isDetachedDocumentResourceType} from '../../features/tiling/shared/wiring';
 import type {DeliveryOutcome, HarnessChoice, SendOutcome} from '../shared/api';
-import type {MermaidPreview} from '../../features/mermaid/shared/mermaid';
-import type {DesktopHandle} from './feature-host';
+import type {MermaidPreview} from '../../features/mermaid/shared/api';
+import type {ClientHandle, DesktopHandle} from './api';
 import {
-  assertRendererSender, MAX_LAYOUT_BYTES, parseHarnesses, parseSessionRows, parseStoredLayout,
-  bridgeRequests, parseTileNode, parseTranscript, parseUserTileReview, parseUserTiles, RENDERER_URL_ARG, requests,
-  NOTES_CLOSE_CHANNEL, SESSION_CHANGES_CHANNEL, SOURCE_RENDERER_ARG, SOURCE_RENDERER_CHANNEL, tileWindowPolicy,
-} from "../shared/ipc";
-import type {AsyncApi} from '../shared/ipc';
+  assertRendererSender, MAX_LAYOUT_BYTES, parseStoredLayout,
+  bridgeRequests, HARNESSES_CHANGED_CHANNEL, RENDERER_URL_ARG, requests,
+  SESSION_CHANGES_CHANNEL, SOURCE_RENDERER_ARG, SOURCE_RENDERER_CHANNEL, tileWindowPolicy,
+} from '../composition/ipc';
+import {parseHarnesses, parseSessionRows} from '../../features/sessions/shared/wiring';
+import {parseTranscript} from '../../features/transcript/shared/api';
 import type {Request} from '../shared/request';
 import { resolveDataDir } from "./data-dir";
-import { buildStartupDiagnostic, writeStartupDiagnostic, type StartupBuild, type StartupStage } from './startup-diagnostic';
-import {registerAccounts, type AccountsNative} from '../../features/accounts/host/accounts';
-import {registerSessionControls, type SessionControlsNative} from '../../features/session-controls/host/sessionControls';
-import {registerSessionActivity, type SessionActivityNative} from '../../features/session-activity/host/sessionActivity';
-import {startSessionChanges, type SessionChangesNative} from '../../features/sessions/host/sessionChanges';
-import {decisionNotices, systemNotifier, type DecisionNoticesNative} from './notifications';
-import {registerVoice, type VoiceNative} from '../../features/voice/host/voice';
-import {registerUpdates, type UpdatesNative} from '../../features/updates/host/updates';
-import {registerUsage, type UsageNative} from '../../features/usage/host/usage';
-import {registerPreferences, type PreferencesNative} from '../../features/preferences/host/preferences';
-import {registerProfiles, type ProfilesNative} from '../../features/profiles/host/profiles';
-import {registerProcessManager, type ProcessManagerNative} from '../../features/process-manager/host/processManager';
-import {parseNoteProject, parseProjectNote} from '../../features/notes/shared/notes';
-import {createNotesCloseGate} from '../../features/notes/host/notesClose';
-import {registerProjectTools, type ProjectToolsNative} from '../../features/projects/host/projectTools';
-import {localImagePath, type InspectedImage, type LocalImageStatus} from '../../features/images/shared/localImage';
-import {registerJam, type JamNative} from '../../features/jam/host/jam';
-import {registerProjects, type ProjectsNative} from '../../features/projects/host/projects';
-import {registerSessions, type SessionsNative} from '../../features/sessions/host/sessions';
-import {startSessionInWorkspace, type SessionStartNative} from '../../features/sessions/host/sessionStart';
-import {registerSurfaces, type SurfacesNative} from '../../features/surfaces/host/surfaces';
-import {SURFACE_DOCUMENT_EXTENSIONS, SURFACE_HTML_EXTENSIONS} from '../../features/surfaces/shared/surfaces';
-import {registerTheme, type ThemeNative} from '../../features/theme/host/theme';
-import {PEERS_NATIVE_EXPORTS, registerPeers, type PeersNative} from '../../features/peers/host/peers';
-import {REMOTE_SHELL_NATIVE_EXPORTS, registerRemoteShell, type RemoteShellNative} from '../../features/remote-shell/host/remoteShell';
-import {registerDomainScreens, type DomainScreensNative} from '../../features/domain-screens/host/domainScreens';
-import {registerTools, TOOLS_NATIVE_EXPORTS, type ToolsNative} from '../../features/tools/host/tools';
-import {webActions} from '../../features/web/host/webActions';
-import {WebServer, type WebNative} from '../../features/web/host/webServer';
-import {WebServing} from '../../features/web/host/webServing';
+import {buildStartupDiagnostic, writeStartupDiagnostic, type StartupStage} from './startup-diagnostic';
+import {adoptsLoginShellPath, bridgeExecutable, quitOnLastWindowClosed, startupBuild, titleBarOptions, usesFilesHelper, windowIconPath} from './platform';
+import {loginShellPath} from './login-path';
+import {registerAccounts, type AccountsNative} from '../../features/accounts/host/wiring';
+import {registerSessionControls, type SessionControlsNative} from '../../features/session-controls/host/wiring';
+import {registerSessionActivity, type SessionActivityNative} from '../../features/session-activity/host/wiring';
 import {
-  createWindowPlacement, DETACHED_WINDOW_MIN_SIZE, MAIN_WINDOW_MIN_SIZE, MAIN_WINDOW_TILE_KEY,
-  stableProfileSlug, tilePlacementKey, type WindowPlacementController,
+  startSessionChanges, type SessionStartNative, type SessionChangesNative, registerSessions, type SessionsNative, startSessionInWorkspace,
+} from '../../features/sessions/host/wiring';
+import {decisionNotices, systemNotifier, type DecisionNoticesNative} from './notifications';
+import type {VoiceNative} from '../../features/voice/host/api';
+import {registerVoice} from '../../features/voice/host/wiring';
+import {registerUpdates, type UpdatesNative} from '../../features/updates/host/wiring';
+import {registerUsage, type UsageNative} from '../../features/usage/host/wiring';
+import {registerPreferences, type PreferencesNative} from '../../features/preferences/host/wiring';
+import {registerProfiles, type ProfilesNative} from '../../features/profiles/host/wiring';
+import {registerProcessManager, type ProcessManagerNative} from '../../features/process-manager/host/wiring';
+import {parseProjectName} from '../shared/projectName';
+import {parseProjectNote} from '../../features/notes/shared/wiring';
+import {createNotesCloseGate} from '../../features/notes/host/wiring';
+import type {LocalImageStatus, InspectedImage} from '../../features/images/shared/api';
+import {nativeImagePath} from '../../features/images/shared/wiring';
+import {chooseSurfaceFile, registerSurfaces, SURFACES_NATIVE_EXPORTS, type SurfacesNative} from '../../features/surfaces/host/wiring';
+import {registerTheme, type ThemeNative} from '../../features/theme/host/wiring';
+import {PEERS_NATIVE_EXPORTS, registerPeers, type PeersNative} from '../../features/peers/host/wiring';
+import {REMOTE_SHELL_NATIVE_EXPORTS, registerRemoteShell, type RemoteShellNative} from '../../features/remote-shell/host/wiring';
+import {registerDomainScreens, type DomainScreensNative} from '../../features/domain-screens/host/wiring';
+import {registerTools, TOOLS_NATIVE_EXPORTS, type ToolsNative} from '../../features/tools/host/wiring';
+import {webActions, hosts, type ExtensionNative} from './webActions';
+import {WebServer, type WebNative, WebServing} from '../../features/web/host/wiring';
+import {
+  createWindowPlacement, DETACHED_WINDOW_MIN_SIZE, MAIN_WINDOW_MIN_SIZE,
+  stableProfileSlug, type WindowPlacementController,
 } from './window-placement';
-import {features} from '../shared/features';
+import {parseStoredTileKey, tilePlacementKey} from '../composition/tilePlacement';
 
-interface NativeBinding extends WebNative, AccountsNative, DecisionNoticesNative, SessionActivityNative, SessionChangesNative, SessionControlsNative, SessionStartNative, VoiceNative, UpdatesNative, UsageNative, PreferencesNative, ProfilesNative, ProcessManagerNative, ProjectToolsNative, JamNative, ProjectsNative, SessionsNative, SurfacesNative, ThemeNative, PeersNative, RemoteShellNative, DomainScreensNative, ToolsNative {
+interface NativeBinding extends ExtensionSettingsNative, UserTilesNative, WebNative, AccountsNative, DecisionNoticesNative, SessionActivityNative, SessionChangesNative, SessionControlsNative, SessionStartNative, VoiceNative, UpdatesNative, UsageNative, PreferencesNative, ProfilesNative, ProcessManagerNative, ProjectFilesNative, DiffProjectFs, ExtensionNative, ProjectsNative, SessionsNative, SurfacesNative, ThemeNative, PeersNative, RemoteShellNative, DomainScreensNative, ToolsNative {
   listSessions(dataDir: string): Promise<string>;
   listSessionPins(dataDir: string): Promise<string[]>;
   setSessionPinned(dataDir: string, id: string, pinned: boolean): Promise<void>;
@@ -80,78 +92,24 @@ interface NativeBinding extends WebNative, AccountsNative, DecisionNoticesNative
   registerNoteFolder(dataDir: string, cwd: string): Promise<string>;
   loadProjectNote(dataDir: string, project: string): Promise<string>;
   saveProjectNote(dataDir: string, project: string, revision: string, text: string, shared: boolean): Promise<string>;
-  send(dataDir: string, id: string, text: string, images?: Buffer[], mode?: BusySendMode, files?: {name: string; bytes: Buffer}[], turn?: string):
+  send(request: {dataDir: string; id: string; text: string; images?: Buffer[]; mode?: BusySendMode; files?: {name: string; bytes: Buffer}[]; turn?: string}):
     Promise<Exclude<SendOutcome, {state: 'queued'}> | {state: 'queued'; rowId: string; delivery: Promise<DeliveryOutcome>}>;
   withdrawQueuedMessage(dataDir: string, id: string, rowId: string): Promise<void>;
   interrupt(dataDir: string, id: string): Promise<void>;
   answer(dataDir: string, id: string, decision: string, values: string[], reason: string, local: boolean): Promise<void>;
-  userTiles(dataDir: string, revision: string | null): Promise<string | null | undefined>;
-  userTilePreview(source: string, sessionRead: boolean): Promise<string>;
-  saveUserTile(dataDir: string, definitionJson: string): Promise<void>;
-  reviewUserTile(dataDir: string, id: string): Promise<string>;
-  grantUserTile(dataDir: string, id: string, allow: boolean, reviewedJson?: string): Promise<void>;
-  runUserTile(dataDir: string, instance: string, session: string | null, eventJson: string | null, revision: string): Promise<string>;
   probeSessionImage(dataDir: string, id: string, path: string): Promise<LocalImageStatus>;
   readSessionImage(dataDir: string, id: string, path: string): Promise<InspectedImage | null | undefined>;
   updatesAppHandoff(dataDir: string): Promise<string | null | undefined>;
+  usePackagedCompanions(): void;
   migrateLegacyData(dataDir: string): Promise<void>;
+  nodeIdentityProblem(dataDir: string): Promise<string | null | undefined>;
   initWorkload(): string | null;
   shutdownWorkload(): void;
   shutdown?(dataDir: string): Promise<void>;
 }
 
-function restrictNavigation(contents: WebContents, reloadURL?: () => string | undefined): void {
-  contents.on("will-frame-navigate", event => {
-    if (!event.isMainFrame || event.url !== reloadURL?.()) event.preventDefault();
-  });
-  contents.on("will-redirect", (event) => event.preventDefault());
-  contents.on("will-attach-webview", (event) => event.preventDefault());
-}
-
-async function loadLayout(path: string): Promise<LayoutState | null> {
-  try {
-    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
-    try {
-      const stat = await file.stat();
-      if (!stat.isFile() || stat.size === 0 || stat.size > MAX_LAYOUT_BYTES) return null;
-      const bytes = Buffer.allocUnsafe(stat.size + 1);
-      let length = 0;
-      while (length < bytes.length) {
-        const { bytesRead } = await file.read(bytes, length, bytes.length - length);
-        if (!bytesRead) break;
-        length += bytesRead;
-      }
-      return length === bytes.length ? null : parseStoredLayout(bytes.subarray(0, length));
-    } finally {
-      await file.close();
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      console.warn("Unable to read the Electron layout:", error);
-    }
-    return null;
-  }
-}
-
-async function saveLayout(dataDir: string, path: string, layout: LayoutState): Promise<void> {
-  await mkdir(dataDir, { recursive: true, mode: 0o700 });
-  const temp = `${path}.${randomUUID()}.tmp`;
-  const file = await open(temp, "wx", 0o600);
-  try {
-    try {
-      await file.writeFile(JSON.stringify(layout));
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    await rename(temp, path);
-  } catch (error) {
-    await rm(temp, { force: true });
-    throw error;
-  }
-}
-
 const STARTUP_DIAGNOSTIC_TIMEOUT_MS = 1500;
+const COMPANION_OVERRIDES = ['OMGUI_LSP_BRIDGE', 'OMGUI_FILES_HELPER', 'OMGUI_NETD', 'OMGUI_SANDBOX_STUB'] as const;
 let startupStage: StartupStage = 'app-ready';
 let startupDataDir: string | undefined;
 let startupFailureHandled = false;
@@ -170,7 +128,7 @@ function failStartup(): void {
   timer = setTimeout(finish, STARTUP_DIAGNOSTIC_TIMEOUT_MS);
   let version = 'unknown';
   try { version = app.getVersion(); } catch {}
-  const build: StartupBuild = {version, packaged: app.isPackaged === true, platform: process.platform, arch: process.arch};
+  const build = startupBuild(version, app.isPackaged === true);
   try {
     const record = buildStartupDiagnostic(startupStage, build);
     console.error(`Unable to start Oh My GUI Desktop: ${record.build.name} ${record.build.version} (${record.build.packaged ? 'packaged' : 'source'}, ${record.build.platform}/${record.build.arch}) failed at ${record.stage}`);
@@ -195,10 +153,11 @@ async function start(): Promise<void> {
     app.quit();
     return;
   }
+  const loginPath = adoptsLoginShellPath ? loginShellPath() : undefined;
   Menu.setApplicationMenu(null);
   const rendererDir = join(__dirname, "renderer");
   const entryURL = pathToFileURL(join(rendererDir, "index.html"));
-  const windowIcon = process.platform === "win32" ? join(__dirname, "assets", "omp.ico") : undefined;
+  const windowIcon = windowIconPath(__dirname);
   if (entryURL.hostname) throw new Error("The desktop package must be on a local filesystem");
   const devEntry = join(__dirname, '..', 'build', 'dev.mjs');
   const source = !app.isPackaged && process.defaultApp && existsSync(devEntry);
@@ -252,12 +211,18 @@ async function start(): Promise<void> {
   let trayHintShown = false;
   let saved = Promise.resolve();
   startupStage = 'native-bindings';
+  const path = await loginPath;
+  if (path) process.env.PATH = path;
   const requireNative = createRequire(__filename);
-  const bridgePath = join(__dirname, '..', 'native', process.platform === 'win32' ? 'omgui-bridge.exe' : 'omgui-bridge');
-  if (!process.env.OMGUI_LSP_BRIDGE && existsSync(bridgePath)) process.env.OMGUI_LSP_BRIDGE = bridgePath;
-  const filesHelperPath = join(__dirname, '..', 'native', 'omgui-files');
-  if (process.platform === 'darwin' && !process.env.OMGUI_FILES_HELPER && existsSync(filesHelperPath)) {
-    process.env.OMGUI_FILES_HELPER = filesHelperPath;
+  if (app.isPackaged) {
+    for (const name of COMPANION_OVERRIDES) delete process.env[name];
+  } else {
+    const bridgePath = join(__dirname, '..', 'native', bridgeExecutable);
+    if (!process.env.OMGUI_LSP_BRIDGE && existsSync(bridgePath)) process.env.OMGUI_LSP_BRIDGE = bridgePath;
+    const filesHelperPath = join(__dirname, '..', 'native', 'omgui-files');
+    if (usesFilesHelper && !process.env.OMGUI_FILES_HELPER && existsSync(filesHelperPath)) {
+      process.env.OMGUI_FILES_HELPER = filesHelperPath;
+    }
   }
   const native = requireNative(join(__dirname, "..", "native", "omgui_app.node")) as NativeBinding;
   for (const method of [
@@ -272,17 +237,18 @@ async function start(): Promise<void> {
     "profilesSnapshot", "profilesSwitch", "profilesCreate", "profilesRename", "profilesDelete", "profilesSaveLayout",
     "profilesExport", "profilesImport", "profilesActiveFolder", "profilesSaveButton", "profilesDeleteButton", "profilesSaveBar",
     "profilesPrepareButton", "profilesRunButtonShell", "profilesFinishButton",
+    "nodeIdentityProblem",
     "interrupt", "answer",
     "pendingDecisionNotices",
-    "probeSessionImage", "readSessionImage", "updatesAppHandoff", "migrateLegacyData", "initWorkload", "shutdownWorkload",
-    "surfacesSnapshot", "surfacesOpenUrl", "surfacesOpenFile", "surfacesConnect", "surfacesOpenAvailable", "surfacesClose",
-    "surfacesSetCapture", "surfacesFrame", "surfacesRelease", "surfacesInput", "surfacesDocument", "surfacesPage",
-    "surfacesLinkUrl", "surfacesOpenSessionFile", "surfacesPreview", "surfacesFinishInput",
+    "probeSessionImage", "readSessionImage", "updatesAppHandoff", "usePackagedCompanions", "migrateLegacyData", "initWorkload", "shutdownWorkload",
+    "extensionList", "extensionSetEnabled", "extensionGrant", "extensionFrameAction", "extensionFrameSource",
+    ...SURFACES_NATIVE_EXPORTS,
     ...PEERS_NATIVE_EXPORTS, ...REMOTE_SHELL_NATIVE_EXPORTS,
     ...TOOLS_NATIVE_EXPORTS,
   ] as const) {
     if (typeof native[method] !== "function") throw new Error(`Native binding does not export ${method}`);
   }
+  if (app.isPackaged) native.usePackagedCompanions();
   await native.migrateLegacyData(dataDir);
   function relaunch(executable: string) {
     app.relaunch({execPath: executable, args: handoffArguments(process.argv.slice(1), launcher)});
@@ -300,6 +266,21 @@ async function start(): Promise<void> {
     }
   }
   startupStage = 'host-setup';
+  for (let problem = await native.nodeIdentityProblem(dataDir); problem; problem = await native.nodeIdentityProblem(dataDir)) {
+    const {response} = await dialog.showMessageBox({
+      type: 'warning',
+      message: 'Oh My GUI needs its identity key',
+      detail: `${problem}\n\nOh My GUI won't replace it with a new identity: your paired devices, grants and sessions belong to this one.`,
+      buttons: ['Quit', 'Try Again'],
+      defaultId: 1,
+      cancelId: 0,
+      noLink: true,
+    });
+    if (response === 0) {
+      app.quit();
+      return;
+    }
+  }
   const workloadWarning = native.initWorkload();
   if (workloadWarning) console.warn(workloadWarning);
 
@@ -326,7 +307,9 @@ async function start(): Promise<void> {
     if (quitState !== 'running' || !mainWindow || mainWindow.isDestroyed()) throw new Error('Open the desktop workspace first.');
     return mainWindow;
   }
-  const actions = webActions(native, dataDir, hostWindow, async (folder, signal) => {
+  const resolveRoot = projectRoot(native, dataDir);
+  const actions = webActions(native, dataDir, hostWindow, {requests, bridgeRequests});
+  const releaseTerminal = registerBrowserTerminals(actions.register, resolveRoot, async (folder, signal) => {
     const answer = await dialog.showMessageBox(hostWindow(), {
       type: 'warning', message: 'Allow a paired browser to start a local shell?',
       detail: `${folder}\n\nCommands run with your permissions, outside the chat harness.`,
@@ -336,13 +319,18 @@ async function start(): Promise<void> {
     return answer.response === 1;
   });
   actions.register(requests.copyFullOutput, async (_, session, call) => (await native.readFullOutput(dataDir, session, call)) ?? null);
-  actions.register(features.themeRead, async (_, ...args) => JSON.parse(await native.themeRead(dataDir, ...args)));
+  actions.register(requests.themeRead, async (_, ...args) => JSON.parse(await native.themeRead(dataDir, ...args)));
   function webChanged() {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('web:changed');
   }
   const web = new WebServer(native, dataDir, join(__dirname, 'web'), {
     invoke: actions.invoke,
-    release: actions.release,
+    release(client) {
+      releaseTerminal(client);
+      releaseShells(client);
+      releasePeers(client);
+      actions.release(client);
+    },
     changed: webChanged,
     async confirm(label, code, signal) {
       const window = hostWindow();
@@ -423,12 +411,46 @@ async function start(): Promise<void> {
     })();
   }
 
+  const rendererContents = createRendererContentRegistry();
   const rendererSession = session.fromPartition("omgui-desktop", { cache: false });
+  applyRestrictedSessionPolicy(session.defaultSession);
+  app.on('session-created', created => {
+    if (created !== rendererSession) applyRestrictedSessionPolicy(created);
+  });
+  registerFrameProtocol(rendererSession.protocol, native, join(__dirname, '..', 'extensions'), () => expectedURL);
+  app.on('web-contents-created', (_event, contents) => {
+    if (contents.session !== rendererSession) applyRestrictedSessionPolicy(contents.session);
+    contents.on("will-frame-navigate", event => {
+      if (!event.isMainFrame && rendererContents.role(contents.id) === 'main' &&
+          event.initiator === contents.mainFrame && frameEntry(event.url)) return;
+      const reloadURL = rendererContents.role(contents.id) === 'main' && devHost ? expectedURL : undefined;
+      if (!event.isMainFrame || event.url !== reloadURL) event.preventDefault();
+    });
+    contents.on("will-redirect", event => event.preventDefault());
+    contents.on("will-attach-webview", event => event.preventDefault());
+    contents.setWindowOpenHandler(() => ({ action: "deny" }));
+    const id = contents.id;
+    contents.once("destroyed", () => rendererContents.release(id));
+    setImmediate(() => {
+      if (rendererContents.role(id) || contents.isDestroyed()) return;
+      const owner = BrowserWindow.fromWebContents(contents);
+      if (owner) owner.destroy();
+      else contents.close({waitForBeforeUnload: false});
+    });
+  });
+  rendererSession.setSpellCheckerEnabled(false);
   rendererSession.setPermissionCheckHandler(() => false);
   rendererSession.setDevicePermissionHandler(() => false);
   rendererSession.on("will-download", (event) => event.preventDefault());
+  const detachedDocumentPolicy = {url: DETACHED_DOCUMENT_URL, allowsResource: isDetachedDocumentResourceType};
+  rendererSession.webRequest.onHeadersReceived((details, callback) => {
+    if (details.url !== new URL('tile-host.worker.js', expectedURL).href) return callback({});
+    callback({responseHeaders: {...details.responseHeaders,
+      'Content-Security-Policy': ["default-src 'none'; script-src 'unsafe-eval'"]}});
+  });
   rendererSession.webRequest.onBeforeRequest((request, callback) => {
-    callback({cancel: !allowRendererRequest(request, mainWindow?.webContents.id, expectedURL, rendererDir, devHost)});
+    if (request.resourceType === 'subFrame' && rendererContents.role(request.webContentsId) === 'main' && frameEntry(request.url)) return callback({});
+    callback({cancel: !allowRendererRequest(request, rendererContents.role(request.webContentsId), expectedURL, rendererDir, detachedDocumentPolicy, devHost)});
   });
 
   function requireMainWindow(event: Pick<IpcMainInvokeEvent, "sender" | "senderFrame">): BrowserWindow {
@@ -463,35 +485,46 @@ async function start(): Promise<void> {
     clipboard.writeText(url);
   });
   const resetsNetwork = new Set<Request<unknown[]>>([
-    features.peersSetTailscaleMode, features.peersRestartNode, features.peersTailscaleLogout,
-    features.peersSaveTailscaleSettings, features.peersSubmitTailscaleAuthKey,
+    requests.peersSetTailscaleMode, requests.peersRestartNode, requests.peersTailscaleLogout,
+    requests.peersSaveTailscaleSettings, requests.peersSubmitTailscaleAuthKey,
   ]);
   const changesWorkspace = new Set<Request<unknown[]>>([
-    features.themeEdit, features.profilesSwitch, requests.saveUserTile, requests.grantUserTile,
-    features.createProject, features.setProjectFolder, requests.renameProject, requests.deleteProject,
+    requests.themeEdit, requests.profilesSwitch, requests.saveUserTile, requests.grantUserTile,
+    requests.userTilePermissions,
+    requests.createProject, requests.setProjectFolder, requests.renameProject, requests.deleteProject,
     requests.setSessionPinned, requests.setProjectPinned,
   ]);
 
+  const changesHarnesses = new Set<Request<unknown[]>>([
+    requests.harnessesSetDefault, requests.harnessesChooseExecutable, requests.harnessesResetExecutable,
+  ]);
   const handle: DesktopHandle = <Args extends unknown[]>(
     request: Request<Args>, run: (window: BrowserWindow, ...args: Args) => Promise<unknown>,
   ) => {
     const workspaceRun = changesWorkspace.has(request) ? async (window: BrowserWindow, ...args: Args) => {
       const result = await run(window, ...args);
-      web.workspaceChanged();
+      web.notify('workspace');
+      return result;
+    } : changesHarnesses.has(request) || request.channel === requests.preferencesEditSetting.channel ? async (window: BrowserWindow, ...args: Args) => {
+      const result = await run(window, ...args);
+      if (request.channel !== requests.preferencesEditSetting.channel || (args[0] as {kind: string}).kind === 'defaultHarness') {
+        web.notify('harnesses');
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(HARNESSES_CHANGED_CHANNEL);
+      }
       return result;
     } : run;
-    const execute = request.channel === features.profilesSwitch.channel ? async (window: BrowserWindow, ...args: Args) => {
+    const execute = request.channel === requests.profilesSwitch.channel ? async (window: BrowserWindow, ...args: Args) => {
       placement?.prepareProfileSwitch();
       const result = await workspaceRun(window, ...args);
       const active = (result as {activeSlug?: unknown} | null | undefined)?.activeSlug;
       placement?.completeProfileSwitch(active, MAIN_WINDOW_MIN_SIZE);
       return result;
-    } : request.channel === features.profilesSnapshot.channel ? async (window: BrowserWindow, ...args: Args) => {
+    } : request.channel === requests.profilesSnapshot.channel ? async (window: BrowserWindow, ...args: Args) => {
       const result = await workspaceRun(window, ...args);
       const active = (result as {activeSlug?: unknown} | null | undefined)?.activeSlug;
       placement?.syncProfileSlug(active, MAIN_WINDOW_MIN_SIZE);
       return result;
-    } : request.channel === features.profilesDelete.channel ? async (window: BrowserWindow, ...args: Args) => {
+    } : request.channel === requests.profilesDelete.channel ? async (window: BrowserWindow, ...args: Args) => {
       const result = await workspaceRun(window, ...args);
       placement?.deleteProfile(args[0]);
       return result;
@@ -568,13 +601,22 @@ async function start(): Promise<void> {
   registerProcessManager(handle, native, dataDir, dialog, () => quitState !== 'running');
   registerTools(handle, native, dataDir, url => shell.openExternal(url));
   const bindWindowTheme = registerTheme(handle, native, dataDir, screen);
-  registerJam(handle, native, dataDir);
+  await registerExtensionSettings(handle, native, dataDir, dialog,
+    (window, senderFrame) => requireMainWindow({sender: window.webContents, senderFrame}), () => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(EXTENSIONS_CHANGED);
+      web.notify('workspace');
+    });
+  hosts.register(handle, native, dataDir);
   registerSessions(handle, native, dataDir, () => quitState !== "running");
   registerProjects(handle, native, dataDir, (window) => chooseFolder(window));
-  const bindProjectTools = registerProjectTools(handle, native, dataDir);
+  registerFiles(handle, native, resolveRoot);
+  registerDiff(handle, native, resolveRoot);
+  const bindTerminal = registerTerminal(handle, resolveRoot);
   registerSurfaces(handle, native, dataDir, {
-    chooseFile: window => chooseSurfaceFile(window),
+    chooseFile: window => chooseSurfaceFile(window, dialog, () => quitState !== 'running',
+      senderFrame => requireMainWindow({sender: window.webContents, senderFrame})),
     openExternal: url => shell.openExternal(url),
+    openPath: path => shell.openPath(path),
     confirmInput: async (window, message, detail) => {
       const {response} = await dialog.showMessageBox(window, {
         type: "warning", title: "Docker", message, detail,
@@ -583,12 +625,16 @@ async function start(): Promise<void> {
       return response === 1;
     },
   });
-  registerPeers(handle, native, dataDir, {
+  const clientHandle: ClientHandle = (request, run) => {
+    actions.register(request, run);
+    ipcMain.handle(request.channel, (event, ...args: unknown[]) => run(requireMainWindow(event), ...request.parse(args)));
+  };
+  const releasePeers = registerPeers(handle, clientHandle, native, dataDir, {
     chooseFolder: window => chooseFolder(window, "Choose a folder to share"),
     openExternal: url => shell.openExternal(url),
     writeClipboard: text => clipboard.writeText(text),
   });
-  registerRemoteShell(handle, native, dataDir);
+  const releaseShells = registerRemoteShell(handle, clientHandle, native, dataDir);
   void native.peersSnapshot(dataDir).catch(error => console.warn("The peer endpoint didn't start:", error));
   serving.restore();
   let initialProfileSlug = 'default';
@@ -599,6 +645,7 @@ async function start(): Promise<void> {
     console.warn("Unable to read the active profile for window placement:", error);
   }
   placement = createWindowPlacement({
+    parseStoredTileKey,
     dataDir,
     screen,
     initialProfileSlug,
@@ -606,14 +653,14 @@ async function start(): Promise<void> {
   await placement.load();
 
   handle(requests.probeSessionImage, async (_window, id, destination) =>
-    native.probeSessionImage(dataDir, id, localImagePath(destination, process.platform === 'win32')).catch(() => 'disallowed' as const));
+    native.probeSessionImage(dataDir, id, nativeImagePath(destination)).catch(() => 'disallowed' as const));
   handle(requests.readSessionImage, async (_window, id, destination) =>
-    (await native.readSessionImage(dataDir, id, localImagePath(destination, process.platform === 'win32')).catch(() => null)) ?? null);
+    (await native.readSessionImage(dataDir, id, nativeImagePath(destination)).catch(() => null)) ?? null);
 
   handle(requests.listNoteProjects, async () => {
     const projects: unknown = JSON.parse(await native.listNoteProjects(dataDir));
     if (!Array.isArray(projects)) throw new TypeError('Invalid native project list');
-    return projects.map(parseNoteProject);
+    return projects.map(parseProjectName);
   });
   handle(requests.loadProjectNote, async (_window, project) =>
     parseProjectNote(JSON.parse(await native.loadProjectNote(dataDir, project))));
@@ -681,19 +728,19 @@ async function start(): Promise<void> {
     return probe;
   });
   handle(requests.reconnectSession, (_window, id) => native.reconnectSession(dataDir, id));
-  function delivery<Name extends 'send' | 'awaitDelivery' | 'withdrawQueuedMessage', A extends unknown[]>(
-    request: Request<A, Name>, run: (client: object, ...args: A) => ReturnType<AsyncApi[NoInfer<Name>]>,
-  ) {
+  const delivery: ClientHandle = (request, run) => {
     handle(request, run);
     actions.register(request, run);
-  }
+  };
   const deliveries = new WeakMap<object, Map<string, {
     session: string; rowId: string; outcome: Promise<DeliveryOutcome>; claimed: boolean;
   }>>();
   delivery(requests.send, async (window, id, text, images = undefined, mode = undefined, files = undefined, turn = undefined): Promise<SendOutcome> => {
-    const result = await native.send(dataDir, id, text,
-      images?.map(image => Buffer.from(image.buffer, image.byteOffset, image.byteLength)), mode,
-      files?.map(file => ({name: file.name, bytes: Buffer.from(file.bytes.buffer, file.bytes.byteOffset, file.bytes.byteLength)})), turn);
+    const result = await native.send({
+      dataDir, id, text, mode, turn,
+      images: images?.map(image => Buffer.from(image.buffer, image.byteOffset, image.byteLength)),
+      files: files?.map(file => ({name: file.name, bytes: Buffer.from(file.bytes.buffer, file.bytes.byteOffset, file.bytes.byteLength)})),
+    });
     if (result.state !== 'queued') return result;
     const receipt = randomUUID();
     let pending = deliveries.get(window);
@@ -745,59 +792,23 @@ async function start(): Promise<void> {
     return write;
   });
   handle(requests.quitApp, async () => app.quit());
-  handle(requests.loadLayout, async () => {
-    await saved;
-    return loadLayout(layoutPath);
+  let layoutHeld = false;
+  handle(requests.loadLayout, () => {
+    const load = saved.then(() => loadLayout({dataDir, path: layoutPath, maxBytes: MAX_LAYOUT_BYTES, parse: parseStoredLayout}));
+    saved = load.then(loaded => { if (loaded.recovery && !loaded.recovery.backup) layoutHeld = true; }, () => {});
+    return load;
   });
   handle(requests.saveLayout, (_window, layout) => {
-    const write = saved.then(() => saveLayout(dataDir, layoutPath, layout));
+    const write = saved.then(() => {
+      if (layoutHeld) throw new Error("The saved layout could not be backed up, so it is kept unchanged.");
+      return saveLayout(dataDir, layoutPath, layout);
+    });
     saved = write.catch(() => {});
     return write;
   });
 
-  handle(requests.userTiles, async (_window, revision) => {
-    const catalog = await native.userTiles(dataDir, revision);
-    return catalog == null ? null : parseUserTiles(catalog);
-  });
-  handle(requests.userTilePreview, async (_window, source, sessionRead) =>
-    parseTileNode(await native.userTilePreview(source, sessionRead)));
-  handle(requests.saveUserTile, (_window, definition) => native.saveUserTile(dataDir, JSON.stringify(definition)));
-  handle(requests.runUserTile, async (_window, instance, selectedSession, event, revision) =>
-    parseTileNode(await native.runUserTile(dataDir, instance, selectedSession, event === null ? null : JSON.stringify(event), revision)));
-
-  let reviewingUserTile = false;
-  handle(requests.grantUserTile, async (window, id, allow) => {
-    if (!allow) return native.grantUserTile(dataDir, id, false);
-    if (reviewingUserTile) throw new Error("A user tile permission is already being reviewed");
-    reviewingUserTile = true;
-    try {
-      const frame = window.webContents.mainFrame;
-      const reviewed = await native.reviewUserTile(dataDir, id);
-      const definition = parseUserTileReview(reviewed);
-      if (definition.id !== id || !definition.sessionRead) {
-        throw new Error("This user tile does not request session transcript access");
-      }
-      if (definition.granted || quitState !== "running" || window.isDestroyed()) return;
-      requireMainWindow({ sender: window.webContents, senderFrame: frame });
-
-      const title = definition.title.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ");
-      const { response } = await dialog.showMessageBox(window, {
-        type: "warning",
-        title: "Allow session transcript access?",
-        message: `Allow “${title}” (${id}) to read the selected session’s transcript?`,
-        detail: "This read-only permission applies to the current script. Changing the script requires a new grant.",
-        buttons: ["Cancel", "Allow"],
-        defaultId: 0,
-        cancelId: 0,
-        noLink: true,
-      });
-      if (response !== 1 || quitState !== "running" || window.isDestroyed()) return;
-      requireMainWindow({ sender: window.webContents, senderFrame: frame });
-      await native.grantUserTile(dataDir, id, true, reviewed);
-    } finally {
-      reviewingUserTile = false;
-    }
-  });
+  registerUserTiles(handle, native, dataDir, dialog, () => quitState !== 'running',
+    (window, senderFrame) => requireMainWindow({sender: window.webContents, senderFrame}), workerBroker);
 
   let choosingFolder = false;
   async function chooseExecutable(window: BrowserWindow, harness: string): Promise<string | null> {
@@ -809,20 +820,6 @@ async function start(): Promise<void> {
     if (canceled || !executable || quitState !== "running" || window.isDestroyed()) return null;
     requireMainWindow({ sender: window.webContents, senderFrame: frame });
     return executable;
-  }
-
-  async function chooseSurfaceFile(window: BrowserWindow): Promise<string | null> {
-    const frame = window.webContents.mainFrame;
-    const { canceled, filePaths: [path] } = await dialog.showOpenDialog(window, {
-      title: "Open a file as a surface",
-      properties: ["openFile"],
-      filters: [
-        { name: "Documents and pages", extensions: [...SURFACE_DOCUMENT_EXTENSIONS, ...SURFACE_HTML_EXTENSIONS] },
-      ],
-    });
-    if (canceled || !path || quitState !== "running" || window.isDestroyed()) return null;
-    requireMainWindow({ sender: window.webContents, senderFrame: frame });
-    return path;
   }
 
   async function chooseFolder(window: BrowserWindow, title = "Choose a project folder"): Promise<string | null> {
@@ -844,7 +841,7 @@ async function start(): Promise<void> {
 
   handle(requests.chooseNoteProject, async (window) => {
     const cwd = await chooseFolder(window);
-    return cwd === null ? null : parseNoteProject(await native.registerNoteFolder(dataDir, cwd));
+    return cwd === null ? null : parseProjectName(await native.registerNoteFolder(dataDir, cwd));
   });
 
   let startingSession = false;
@@ -884,17 +881,6 @@ async function start(): Promise<void> {
     }
   });
 
-  const rendererWebPreferences = {
-    session: rendererSession,
-    sandbox: true,
-    contextIsolation: true,
-    nodeIntegration: false,
-    webSecurity: true,
-    webviewTag: false,
-    devTools: false,
-    spellcheck: false,
-  };
-
   async function openWindow(): Promise<void> {
     startupStage = 'window-create';
     const restoredMain = placement?.getRestoredPlacement(MAIN_WINDOW_TILE_KEY, MAIN_WINDOW_MIN_SIZE) ?? null;
@@ -905,19 +891,22 @@ async function start(): Promise<void> {
       minWidth: restoredMain ? restoredMain.minWidth : MAIN_WINDOW_MIN_SIZE.minWidth,
       minHeight: restoredMain ? restoredMain.minHeight : MAIN_WINDOW_MIN_SIZE.minHeight,
       icon: windowIcon,
-      ...(process.platform === "linux" && {titleBarStyle: "hidden", titleBarOverlay: true}),
+      ...titleBarOptions,
       webPreferences: {
-        ...rendererWebPreferences,
+        ...RENDERER_WEB_PREFERENCES,
+        session: rendererSession,
         preload: join(__dirname, "preload.cjs"),
         additionalArguments: [source ? SOURCE_RENDERER_ARG : `${RENDERER_URL_ARG}${expectedURL}`],
       },
     });
     if (appDetails) window.setAppDetails(appDetails);
     mainWindow = window;
+    const contents = window.webContents;
+    rendererContents.classify(contents.id, 'main');
     const mainPlacement = placement?.attachMainWindow(window, restoredMain);
     profiles.watchWindow(window);
     bindWindowTheme(window, false, {hasSavedPlacement: () => mainPlacement?.hasSavedOrModified() ?? false});
-    bindProjectTools(window);
+    bindTerminal(window);
     let dismissed = false;
     window.on("show", () => { dismissed = false; });
     window.on("close", event => {
@@ -939,10 +928,10 @@ async function start(): Promise<void> {
     window.on("closed", () => {
       resetNotesClose();
       closingApproved = false;
+      releaseShells(window);
+      releasePeers(window);
       mainWindow = undefined;
     });
-    const contents = window.webContents;
-    restrictNavigation(contents, () => devHost ? expectedURL : undefined);
     if (source) {
       contents.ipc.on(SOURCE_RENDERER_CHANNEL, event => {
         try {
@@ -972,8 +961,8 @@ async function start(): Promise<void> {
     });
     const popupPolicy = tileWindowPolicy();
     const detached = new Set<Tile>();
-    const detachedGesture = createDetachedGestureGate();
-    let detachedUserTiles = 0;
+    const detachedGesture = createDetachedGestureGate(allowsDetachedGesture);
+    const trackDetached = trackDetachedUserTiles(contents);
     const authorize = bridgeRequests.authorizeTileWindow;
     contents.ipc.on(authorize.channel, (event, ...args: unknown[]) => {
       let frameName: string | null = null;
@@ -998,7 +987,7 @@ async function start(): Promise<void> {
     });
     contents.setWindowOpenHandler((details) => {
       const tile = popupPolicy.take(details, performance.now());
-      if (!tile || detached.has(tile) || quitState !== "running" || contents.mainFrame.url !== expectedURL) {
+      if (!tile || detached.has(tile) || quitState !== "running" || rendererContents.role(contents.id) !== 'main' || contents.mainFrame.url !== expectedURL) {
         return { action: "deny" };
       }
       const tileKey = tilePlacementKey(tile);
@@ -1015,25 +1004,23 @@ async function start(): Promise<void> {
           minWidth: restoredTile ? restoredTile.minWidth : DETACHED_WINDOW_MIN_SIZE.minWidth,
           minHeight: restoredTile ? restoredTile.minHeight : DETACHED_WINDOW_MIN_SIZE.minHeight,
           icon: windowIcon,
-          webPreferences: rendererWebPreferences,
+          webPreferences: {...RENDERER_WEB_PREFERENCES, session: rendererSession},
         },
         createWindow: (options) => {
           const child = new BrowserWindow(options);
+          const childContents = child.webContents;
+          rendererContents.classify(childContents.id, 'detached');
           if (appDetails) child.setAppDetails(appDetails);
           const childPlacement = tileKey
             ? placement?.attachTileWindow(child, tileKey, ownerProfileSlug, restoredTile)
             : undefined;
           bindWindowTheme(child, true, {hasSavedPlacement: () => childPlacement?.hasSavedOrModified() ?? false});
-          const childContents = child.webContents;
-          restrictNavigation(childContents);
           childContents.setWindowOpenHandler(() => ({ action: "deny" }));
           detached.add(tile);
           detachedGesture.attach(child, tile);
-          const userTile = tile.startsWith("user:");
-          if (userTile && ++detachedUserTiles === 1) contents.setBackgroundThrottling(false);
+          trackDetached(tile, child);
           child.on("closed", () => {
             detached.delete(tile);
-            if (userTile && --detachedUserTiles === 0 && !contents.isDestroyed()) contents.setBackgroundThrottling(true);
             if (dismissed && !background && !detached.size && quitState === "running") window.close();
           });
           return childContents;
@@ -1083,12 +1070,13 @@ async function start(): Promise<void> {
   await openWindow();
 }
 
-applyAppIdentity(app, process.platform);
+applyAppIdentity(app);
 
 const launcher = stableLauncher(process.execPath, process.argv.slice(1));
-const appDetails = app.isPackaged ? windowAppDetails(process.platform, process.execPath, launcher) : undefined;
+const appDetails = app.isPackaged ? windowAppDetails(process.execPath, launcher) : undefined;
 
 app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") app.quit();
+  if (quitOnLastWindowClosed) app.quit();
 });
+protocol.registerSchemesAsPrivileged([{scheme: 'omgui-frame', privileges: {standard: true, secure: true}}]);
 void app.whenReady().then(start).catch(failStartup);

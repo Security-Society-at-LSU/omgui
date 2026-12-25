@@ -1,8 +1,12 @@
 use super::{Resources, LanguageServers, CAPACITY, IDLE};
-use crate::Application;
-use omgui_util::{LockExt, error::{Errc, Error, Result, fail}, exec::{is_executable, which}, fs::{canonicalize, read_json, write_atomic}};
+use crate::{Application, platform};
+use omgui_exec::program::{is_executable, which};
+use omgui_exec::paths::canonicalize;
+use omgui_fs::{read_json, write_atomic};
+use omgui_util_api::LockExt;
+use omgui_util_api::error::{Errc, Result, fail};
 use omgui_mcp::lsp::OmpLspMux;
-use omgui_util::workload::broker::Pool;
+use omgui_workload::broker::Pool;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -37,10 +41,7 @@ impl Scope {
 }
 
 fn canonical(path: &Path) -> bool {
-    #[cfg(windows)]
-    if !matches!(path.components().next(), Some(std::path::Component::Prefix(p))
-        if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))) { return false; }
-    path.is_absolute() && canonicalize(path).is_ok_and(|actual| actual.as_os_str() == path.as_os_str())
+    platform::local_absolute(path) && canonicalize(path).is_ok_and(|actual| actual.as_os_str() == path.as_os_str())
 }
 
 fn digest(file: &mut File) -> Result<String> {
@@ -57,19 +58,14 @@ fn digest(file: &mut File) -> Result<String> {
 }
 
 pub(super) fn verified_file(executable: &Path, expected: &str) -> Result<File> {
-    let name = if cfg!(windows) { "rust-analyzer.exe" } else { "rust-analyzer" };
-    if executable.file_name().is_none_or(|n| n != name) || !canonical(executable) || !is_executable(executable) {
+    if executable.file_name().is_none_or(|n| n != platform::RUST_ANALYZER) || !canonical(executable) || !is_executable(executable) {
         return fail(Errc::PermissionDenied, CHANGED);
     }
-    let mut options = File::options();
-    options.read(true);
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
-    let mut file = options.open(executable)?;
+    let mut file = platform::open_reviewed_executable(executable)?;
     if !file.metadata()?.is_file() || digest(&mut file)? != expected {
         return fail(Errc::PermissionDenied, CHANGED);
     }
-    let rustup = executable.with_file_name(if cfg!(windows) { "rustup.exe" } else { "rustup" });
+    let rustup = executable.with_file_name(platform::RUSTUP);
     if rustup.metadata().is_ok_and(|meta| meta.is_file() && file.metadata().is_ok_and(|f| f.len() == meta.len()))
         && digest(&mut File::open(rustup)?)? == expected {
         return fail(Errc::PermissionDenied, "Select the toolchain's rust-analyzer executable, not a rustup proxy.");
@@ -87,9 +83,8 @@ impl Application {
     }
 
     pub fn trust_rust_analyzer(&self, workspace: &Path, executable: &Path, sha256: &str) -> Result<()> {
-        if !canonical(workspace) || !workspace.is_dir() {
-            return fail(Errc::InvalidArgument, "Select an existing canonical local workspace folder.");
-        }
+        Errc::InvalidArgument.reject_if(!canonical(workspace) || !workspace.is_dir(),
+            "Select an existing canonical local workspace folder.")?;
         verified_file(executable, sha256)?;
         self.with_rust_resources(|slot| {
             let mut workspaces = match slot.as_ref().map(|resources| &resources.scope) {
@@ -118,7 +113,7 @@ impl Application {
     pub fn revoke_rust_analyzer(&self, workspace: &Path) -> Result<()> {
         self.with_rust_resources(|slot| {
             let Some(resources) = slot else { return fail(Errc::NotFound, "No saved Rust workspace"); };
-            let mut grant = resources.scope.saved().cloned().ok_or_else(|| Error::new(Errc::NotFound, "No saved Rust workspace"))?;
+            let mut grant = resources.scope.saved().cloned().ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "No saved Rust workspace"))?;
             if !grant.workspaces.remove(workspace) { return fail(Errc::NotFound, "No saved Rust workspace"); }
             save(self.data_dir(), &grant)?;
             let remaining = (!grant.workspaces.is_empty()).then_some(grant);
@@ -155,7 +150,7 @@ fn save(data: &Path, grant: &Grant) -> Result<()> {
 }
 
 fn omp(data: &Path) -> PathBuf {
-    let configured = omgui_settings::app::ConfigStore::in_dir(data).load().ok().and_then(|mut cfg| cfg.harness.executables.remove("omp"));
+    let configured = omgui_settings::app::ConfigStore::in_dir(data).into_config().ok().and_then(|mut cfg| cfg.harness.executables.remove("omp"));
     let program = configured.unwrap_or_else(|| "omp".into());
     which(&program).unwrap_or(program)
 }
@@ -179,9 +174,10 @@ impl Resources {
     }
 
     pub(super) fn new(omp: PathBuf, executable: PathBuf, scope: Scope) -> Self {
-        let bridge = std::env::var_os("OMGUI_LSP_BRIDGE").map(PathBuf::from).or_else(|| {
-            std::env::current_exe().ok().map(|exe| exe.with_file_name(if cfg!(windows) { "omgui-bridge.exe" } else { "omgui-bridge" }))
-        }).unwrap_or_default();
+        let bridge = omgui_exec::program::packaged_companion(platform::BRIDGE)
+            .or_else(|| std::env::var_os("OMGUI_LSP_BRIDGE").map(PathBuf::from))
+            .or_else(|| std::env::current_exe().ok().map(|exe| exe.with_file_name(platform::BRIDGE)))
+            .unwrap_or_default();
         let sha256 = match &scope { Scope::Desktop(grant) => Some(grant.sha256.clone()), _ => None };
         let mux = OmpLspMux::new(omp.clone(), executable.clone());
         let service = Arc::new(LanguageServers { mux, sha256, pool: Pool::new(CAPACITY, IDLE), starting: Default::default(), failure: Default::default() });

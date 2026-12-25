@@ -1,0 +1,312 @@
+macro_rules! harness_enum {
+    ($name:ident $(+ $extra:ident)* $(as $case:literal)? { $(#[default] $first:ident,)? $($variant:ident),+ $(,)? }) => {
+        #[derive(Copy, Clone, Debug, PartialEq, Eq $(, $extra)*)]
+        $(#[serde(rename_all = $case)])?
+        pub enum $name { $(#[default] $first,)? $($variant),+ }
+    };
+}
+
+pub mod quota;
+pub mod workspace;
+
+mod availability;
+mod audio;
+mod capabilities;
+mod editor_files;
+
+pub use audio::{AudioCommand, AudioEvent, AudioResponse, AudioRequest, LivePhase, LiveRole};
+pub use availability::{Availability, AvailabilityStatus};
+pub use editor_files::DraftAttachments;
+pub use capabilities::{Capabilities, ContextDelivery, Feature, ModelSwitch};
+use omgui_base_api::delegation::AccessLevel;
+use omgui_core_api::{Dom, Node, NodeId, TodoState, attr};
+use omgui_util_api::error::{Errc, Error, Result, err};
+use serde::{Deserialize, Serialize};
+use std::{borrow::Cow, path::PathBuf};
+
+type BoxFuture<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
+
+pub fn unsupported(harness: &str, what: &str) -> Error {
+    err(Errc::Unsupported, format!("{harness} doesn't support {what}"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindBinding {
+    pub session_id: String,
+    pub operation_id: String,
+    pub target: NodeId,
+}
+
+impl RewindBinding {
+    pub fn matches_session(&self, source: &Dom, running_session: &str) -> bool {
+        !self.operation_id.is_empty() && self.session_id == running_session
+            && source.root().and_then(|node| node.str_attr(attr::ID)) == Some(running_session)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindReceipt {
+    pub binding: RewindBinding,
+    pub editor_text: String,
+    pub root_attrs: Vec<(String, Option<String>)>,
+}
+
+pub const OMP_REWIND_TODOS_ATTR: &str = "x-omp-rewind-todos";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmpRewindTodo(pub String, pub TodoState, pub Option<String>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RewindOutcome {
+    Confirmed(RewindReceipt),
+    Unchanged(Error),
+    Unknown(Error),
+}
+
+pub type RewindRecorder = dyn Fn(&RewindReceipt) -> Result<()> + Send + Sync;
+
+#[derive(Clone)]
+pub struct McpAuthChallenge {
+    pub url: String,
+    pub callback_expected: bool,
+}
+
+#[derive(Clone)]
+pub struct McpAuthStatus {
+    pub required: Vec<String>,
+    pub connected: Vec<String>,
+}
+
+harness_enum!(QueueKind + Serialize as "camelCase" { Steering, FollowUp });
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BtwTurn {
+    pub question: String,
+    pub answer: String,
+    pub status: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BtwRecord {
+    pub id: String,
+    pub question: String,
+    pub answer: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub follow_ups: Vec<BtwTurn>,
+    pub updated_at: f64,
+}
+
+impl BtwRecord {
+    pub fn running(&self) -> bool {
+        self.follow_ups.last().map_or(&self.status, |turn| &turn.status) == "running"
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionEvent {
+    QueueUpdate { steering: Vec<String>, follow_up: Vec<String> },
+    DictationState { capture_id: String, state: String },
+    DictationTranscript { capture_id: String, text: String },
+    DictationEnd { capture_id: String, text: String, error: Option<String> },
+    BtwRecord(BtwRecord),
+    BtwDelta { record_id: String, delta: String },
+    Notice(String),
+    McpAuthChanged,
+    NativeTitleReady,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageParent {
+    pub session_id: String,
+    pub session_file: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+pub struct LspBroker {
+    pub command: PathBuf,
+    pub endpoint: std::net::SocketAddr,
+    pub token: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchReviewFile {
+    pub path: PathBuf,
+    pub level: usize,
+    pub content: String,
+}
+
+pub fn same_launch_review(a: &[LaunchReviewFile], b: &[LaunchReviewFile]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
+        a.level == b.level && a.path.file_name() == b.path.file_name() && a.content == b.content
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attachment {
+    pub path: PathBuf,
+    pub mime: Option<String>,
+}
+
+impl Attachment {
+    pub fn image_mime(&self) -> Option<&str> {
+        self.mime.as_deref().filter(|&mime| mime.starts_with("image/") && mime != "image/svg+xml")
+    }
+}
+
+pub fn mention(path: &str) -> String {
+    if path.contains(|c: char| c.is_whitespace() || c == '@') { format!("@\"{path}\"") } else { format!("@{path}") }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Prompt {
+    pub text: String,
+    pub context: Option<String>,
+    pub attachments: Vec<Attachment>,
+    pub sent_images: Vec<String>,
+    pub editor_files: DraftAttachments,
+    pub by: String,
+}
+
+impl Prompt {
+    pub fn model_text_from_message(node: &Node) -> Cow<'_, str> {
+        model_text_with_context(&node.text, node.str_attr(attr::APP_CONTEXT))
+    }
+
+    pub fn model_text(&self) -> Cow<'_, str> {
+        model_text_with_context(&self.text, self.context.as_deref())
+    }
+}
+
+fn model_text_with_context<'a>(text: &'a str, context: Option<&str>) -> Cow<'a, str> {
+    context.map_or(Cow::Borrowed(text), |context| {
+        Cow::Owned(format!("{text}\n\n<app-context source=\"omgui\">\n{context}\n</app-context>"))
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Answer {
+    pub values: Vec<String>,
+    pub reason: Option<String>,
+    pub by: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelSelection {
+    pub model: String,
+    pub role: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HarnessModel {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub efforts: Vec<String>,
+}
+
+harness_enum!(SessionState { Idle, Running, Waiting, Closed });
+
+#[derive(Clone, Debug)]
+pub struct NativeWorkerConfig {
+    pub attempt_id: String,
+    pub prompt: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub access: AccessLevel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeWorkerStatus {
+    pub worker_id: String,
+    pub state: NativeWorkerState,
+}
+
+harness_enum!(NativeWorkerState + Deserialize as "lowercase" { Running, Completed, Failed, Cancelled });
+
+#[derive(Clone, Debug)]
+pub struct SubagentTranscript {
+    pub dom: Dom,
+    pub addressable: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TokenUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct SessionStats {
+    pub tokens: TokenUsage,
+    pub cost: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum GoalOp {
+    Get,
+    Create {
+        objective: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        token_budget: Option<u64>,
+    },
+    Resume,
+    Pause,
+    Drop,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalInfo {
+    pub objective: String,
+    pub status: String,
+    #[serde(default)]
+    pub tokens_used: u64,
+    pub token_budget: Option<u64>,
+}
+
+harness_enum!(CacheWarming + Serialize as "lowercase" { Off, Streaming, Idle });
+harness_enum!(QueueMode + Serialize as "kebab-case" { All, OneAtATime });
+harness_enum!(InterruptMode + Serialize as "lowercase" { Immediate, Wait });
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SessionOption {
+    Fast(bool),
+    Slow(bool),
+    AutoCompaction(bool),
+    AutoRetry(bool),
+    CacheWarming(CacheWarming),
+    Steering(QueueMode),
+    FollowUp(QueueMode),
+    Interrupt(InterruptMode),
+}
+
+#[derive(Debug)]
+pub enum DeliveryError { Rejected(Error), Uncertain(Error) }
+
+impl DeliveryError {
+    pub fn into_error(self) -> Error {
+        match self { Self::Rejected(error) | Self::Uncertain(error) => error }
+    }
+}
+
+pub enum RecoveredInput {
+    Prompt(Prompt),
+    Shell { command: String, exclude: bool },
+}
+
+pub type NoticeSender = Box<dyn FnOnce(Prompt) -> BoxFuture<Result<()>> + Send>;
+pub enum NoticeAdmission {
+    Ready(NoticeSender),
+    Wait(BoxFuture<()>),
+}

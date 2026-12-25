@@ -1,15 +1,16 @@
 import {posix} from 'node:path';
 import {parser as python} from '@lezer/python';
 import {Parser} from 'htmlparser2';
-import ts from 'typescript';
+import ts from '@typescript/typescript6';
+import exemptions from './exempt-paths.json';
 import type {Problem} from './scan.ts';
 import {shell, yaml} from './shell.ts';
-import type {Comment} from './tokens.ts';
+import type {CodeToken, Comment} from './tokens.ts';
 import {LexError, lineOf, tokens} from './tokens.ts';
 
 const languages = {
   '.rs': 'rust', '.go': 'go', '.py': 'python', '.toml': 'toml', '.yml': 'yaml', '.yaml': 'yaml',
-  '.sh': 'shell', '.bash': 'shell', '.css': 'css', '.html': 'html', '.json': 'json',
+  '.sh': 'shell', '.bash': 'shell', '.css': 'css', '.html': 'html', '.plist': 'html', '.json': 'json',
   '.webmanifest': 'json', '.txt': 'hash', '.ts': 'js', '.tsx': 'js', '.mts': 'js', '.cts': 'js',
   '.js': 'js', '.jsx': 'js', '.mjs': 'js', '.cjs': 'js', '.lean': 'lean', '.tla': 'tla',
 } as const;
@@ -20,14 +21,15 @@ const notices = [
   '// Lucide glyph (ISC).',
 ];
 
+const exemptPaths = exemptions.paths.map(pattern => new RegExp(pattern));
+
 export function rule(path: string) {
   const name = posix.basename(path), ext = posix.extname(path).toLowerCase();
-  if (path.split('/').includes('fixtures') || ['Cargo.lock', 'package-lock.json', 'go.sum'].includes(name) ||
-    path === 'crates/omgui-ci-features/Cargo.toml' || path === 'AGENTS.md' || path === 'README.md' ||
-    /^\.agents\/skills\/.+\.md$/.test(path)) return;
+  if (exemptPaths.some(pattern => pattern.test(path))) return;
+  if (path === '.github/CODEOWNERS') return 'hash';
   if (/^\.(?:md|mdx|markdown|rst|adoc|asciidoc)$/.test(ext)) return 'document';
-  if (/^\.(?:png|webp|gif|jpe?g|ico|icns|svg|ttf|woff2?|pptx|webm|mp4|bin|db|jsonl)$/.test(ext)) return;
-  if (name.startsWith('LICENSE') && (!ext || ext === '.txt')) return;
+  if (exemptions.binary.includes(ext)) return;
+  if (exemptions.licensePrefixes.some(prefix => name.startsWith(prefix)) && (!ext || ext === '.txt')) return;
   if (name === 'go.mod') return 'go';
   if (/^formal\/[^/]+\.cfg$/.test(path)) return 'tla';
   if (name === '.gitignore' || name === '.gitattributes') return 'hash';
@@ -85,7 +87,7 @@ function html(text: string, emit: Comment) {
 
 type Language = (typeof languages)[keyof typeof languages];
 
-export function comments(path: string, kind: Language, text: string, file: ts.SourceFile | undefined, problems: Problem[]) {
+export function comments(path: string, kind: Language | undefined, text: string, file: ts.SourceFile | undefined, problems: Problem[], code?: CodeToken) {
   const emit: Comment = (line, raw, end) => {
     const body = raw.trim();
     if (kind === 'lean' && end !== undefined && /^(?:\.github\/ci|formal)\/[^/]+\.lean$/.test(path) &&
@@ -96,6 +98,7 @@ export function comments(path: string, kind: Language, text: string, file: ts.So
   };
   try {
     switch (kind) {
+      case undefined: tokens(text, 'rust', undefined, code); break;
       case 'js':
         if (file) javascript(file, emit);
         break;
@@ -112,7 +115,7 @@ export function comments(path: string, kind: Language, text: string, file: ts.So
         break;
       case 'yaml': yaml(text, emit); break;
       case 'shell': shell(text, emit); break;
-      default: tokens(text, kind, emit);
+      default: tokens(text, kind, emit, code);
     }
   } catch (error) {
     if (error instanceof LexError) problems.push([path, 0, `cannot tokenize: ${error.message}`]);

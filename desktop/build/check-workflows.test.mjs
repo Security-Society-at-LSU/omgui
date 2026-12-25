@@ -14,7 +14,9 @@ const gate = "github.repository == 'Security-Society-at-LSU/omgui' && github.ref
 const publication = { contents: 'write', 'id-token': 'write', attestations: 'write' };
 const release = '.github/workflows/release.yml';
 const nightly = '.github/workflows/nightly.yml';
+const checks = '.github/workflows/nightly-checks.yml';
 const rust = '.github/actions/rust/action.yml';
+const runtime = './.github/actions/runtime';
 
 function checkUses(uses, documents, reusable = false) {
   if (uses.startsWith('./')) {
@@ -37,6 +39,12 @@ function checkWorkflow(path, workflow) {
   const events = typeof triggers === 'string' ? [triggers] : Array.isArray(triggers) ? triggers : Object.keys(triggers);
   assert.ok(!events.includes('pull_request_target'), `${path} must not use pull_request_target`);
   if (path === nightly) assert.deepEqual(events, ['workflow_call']);
+  if (path === checks) {
+    assert.deepEqual(events.sort(), ['schedule', 'workflow_dispatch']);
+    assert.equal(workflow.jobs.windows.uses, './.github/workflows/ci.yml');
+    assert.equal(workflow.jobs.mutation.if, "github.repository == 'Security-Society-at-LSU/omgui' && github.ref == 'refs/heads/main'");
+    assert.deepEqual(workflow.jobs.mutation.permissions, { contents: 'read', issues: 'write' });
+  }
   if (path === release) {
     assert.deepEqual(events.sort(), ['push', 'workflow_dispatch']);
     assert.deepEqual(triggers.push, { branches: ['main'] });
@@ -52,7 +60,7 @@ function checkWorkflow(path, workflow) {
       } else {
         assert.equal(job.if, gate);
       }
-    } else if (job.permissions !== undefined) {
+    } else if (job.permissions !== undefined && !(path === checks && name === 'mutation')) {
       readOnly(job.permissions);
     }
   }
@@ -63,7 +71,7 @@ function checkPins(path, text) {
 }
 
 function checkToolPins(path, tools) {
-  const expected = new Set(['machete', 'mutants', 'nextest'].map(name => `cargo-${name}@${pin(name)}`));
+  const expected = new Set(['audit', 'machete', 'mutants', 'nextest'].map(name => `cargo-${name}@${pin(name)}`));
   for (const tool of tools.split(',')) {
     assert.ok(expected.has(tool.trim()), `${path}: use the matching toolchains output for ${tool}`);
   }
@@ -84,7 +92,19 @@ function checkPinOrder(path, steps) {
   }
 }
 
+function checkSetup(path, action, step) {
+  assert.ok(!['actions/setup-node', 'actions/setup-go'].includes(action), `${path}: install Node and Go through ${runtime}`);
+  if (action === runtime) {
+    assert.ok(['go', path === release ? 'nodeRelease' : 'nodeCI'].includes(step.with?.tool), `${path}: select the correct runtime pin`);
+  }
+  if ([runtime, './.github/actions/rust', './.github/actions/rust/cache', 'taiki-e/install-action', 'golangci/golangci-lint-action'].includes(action)) {
+    const minutes = step['timeout-minutes'];
+    assert.ok(Number.isInteger(minutes) && minutes > 0, `${path}: ${action} needs timeout-minutes`);
+  }
+}
+
 function checkDocuments(documents, goMod) {
+  const main = "(github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'";
   for (const [path, doc] of documents) {
     const steps = [];
     if (path.startsWith('.github/workflows/')) {
@@ -102,51 +122,68 @@ function checkDocuments(documents, goMod) {
       const reusable = Object.values(doc.jobs ?? {}).includes(step);
       checkUses(step.uses, documents, reusable);
       const action = step.uses.toLowerCase().split('@', 1)[0];
-      if (action === 'actions/checkout') assert.equal(step.with?.['persist-credentials'], false, `${path} checkout must not persist credentials`);
-      if (action === 'actions/setup-node') assert.equal(step.with?.['node-version'], pin(path === release ? 'nodeRelease' : 'nodeCI'));
-      if (action === 'actions/setup-go') {
-        assert.equal(step.with?.['go-version-file'], pin('goMod'));
-        assert.equal(step.with?.['go-version'], undefined);
+      if (action === 'actions/cache/save') {
+        const prAddon = path === '.github/workflows/ci.yml' && step.with.path === 'desktop/native'
+          && step.if?.startsWith("github.event_name == 'pull_request' && ");
+        assert.ok(prAddon || step.if?.includes(main), `${path} cache save must be guarded by main push or schedule`);
       }
+      if (action === './.github/actions/rust/cache' && /^\.github\/workflows\/ci(?:-rust-backend)?\.yml$/.test(path)) {
+        assert.equal(step.with.trusted, '${{ ' + main + ' }}');
+        if (step.with['save-cache'] !== 'false') assert.equal(step.with['save-cache'], step.with.trusted);
+      }
+      if (action === 'actions/checkout') assert.equal(step.with?.['persist-credentials'], false, `${path} checkout must not persist credentials`);
+      checkSetup(path, action, step);
       if (action === 'dtolnay/rust-toolchain') assert.equal(step.with?.toolchain, pin('rust'));
       if (action === 'golangci/golangci-lint-action') assert.equal(step.with?.version, `v${pin('golangciLint')}`);
-      if (action === 'mozilla-actions/sccache-action') assert.equal(step.with?.version, `v${pin('sccache')}`);
       if (action === 'taiki-e/install-action') checkToolPins(path, step.with?.tool);
     }
   }
+  const sccache = documents.get('.github/actions/sccache/action.yml').runs.steps;
+  assert.equal(sccache.find(step => step.env?.VERSION)?.env.VERSION, pin('sccache'));
   const ci = documents.get('.github/workflows/ci.yml');
   assert.deepEqual(ci.on.merge_group, { types: ['checks_requested'] });
   assert.ok(ci.on.pull_request.types.includes('edited'));
-  const verify = "github.event.action != 'edited' || github.event.changes.base != null";
-  const metadata = "github.event.action == 'edited' && !github.event.changes.base";
-  assert.equal(ci.jobs.setup.if, verify);
-  assert.equal(ci.jobs.coverage.if, `always() && (${verify})`);
+  for (const event of ['labeled', 'unlabeled']) assert.ok(ci.on.pull_request.types.includes(event));
+  const policy = ci.jobs.setup.steps.find(step => step.run === 'python3 tooling/lint/policy.py');
+  assert.ok(policy && !policy.if && !policy['continue-on-error']);
+  assert.equal(ci.jobs.setup.if, undefined);
+  assert.equal(ci.jobs.coverage.if, 'always()');
   assert.ok(ci.jobs.coverage.needs.includes('formal') && ci.jobs.history.needs.includes('formal'));
   assert.equal(ci.jobs.formal.if, "needs.setup.outputs.formal == 'true'");
   assert.equal(ci.jobs.macos.if, "needs.setup.outputs.macos != 'null'");
   assert.ok(ci.jobs.coverage.needs.includes('macos'));
-  assert.ok(ci.jobs.coverage.needs.includes('mutation'));
   assert.ok(ci.jobs.history.needs.includes('macos'));
-  assert.equal(ci.jobs.mutation.needs, 'setup');
+  assert.ok(!ci.jobs.mutation && !ci.jobs.coverage.needs.includes('mutation') && !ci.jobs.history.needs.includes('mutation'));
   const rustBackend = documents.get('.github/workflows/ci-rust-backend.yml');
+  assert.equal(documents.get(release).jobs.checks.uses, './.github/workflows/ci.yml');
+  for (const job of [ci.jobs.desktop, ci.jobs.macos]) {
+    assert.equal(job.permissions.actions, 'read');
+    assert.ok(job.steps.some(step => step.uses === './.github/actions/restore-addon'));
+  }
+  const clippy = rustBackend.jobs.clippy.steps.find(step => step.with?.name?.startsWith('coverage-clippy-'));
+  assert.equal(clippy.if, 'always()');
+  assert.equal(clippy.with.path.trim(), "${{ runner.temp }}/results.jsonl\n${{ job.status == 'success' && format('{0}/passed.jsonl', runner.temp) || '' }}");
   assert.equal(rustBackend.jobs.clippy.needs, undefined);
   assert.equal(rustBackend.jobs.test.needs, 'compile');
   assert.ok(!rustBackend.jobs.compile.steps.some(step => String(step.run ?? '').includes('ci-rust.py clippy')));
   assert.ok(rustBackend.jobs.clippy.steps.some(step => String(step.run ?? '').includes('ci-rust.py clippy')));
   assert.equal(ci.jobs.required.needs, 'coverage');
-  assert.equal(ci.jobs.required.if, `always() && (${verify})`);
-  assert.equal(ci.jobs.required.name, "${{ " + metadata + " && 'Metadata only' || 'setup' }}");
-  assert.equal(ci.concurrency['cancel-in-progress'], "${{ github.event_name == 'pull_request' && (" + verify + ') }}');
-  assert.ok(ci.concurrency.group.endsWith("${{ " + metadata + " && '-metadata' || '' }}"));
-  assert.ok(ci['run-name'].startsWith("${{ " + metadata + " && format('Metadata only #{0}', github.event.pull_request.number) || "));
+  assert.equal(ci.jobs.required.if, 'always()');
+  assert.equal(ci.jobs.required.name, 'setup');
+  assert.ok(ci.jobs.required.steps.some(step => !step.if && step.run === 'test "${{ needs.coverage.result }}" = success'));
+  const cancel = "github.event.action != 'edited' || github.event.changes.base != null";
+  assert.equal(ci.concurrency['cancel-in-progress'], "${{ github.event_name == 'pull_request' && (" + cancel + ') }}');
+  assert.match(ci.concurrency.group, /github\.event\.pull_request\.number/);
+  assert.doesNotMatch(ci.concurrency.group, /github\.event\.action/);
+  assert.doesNotMatch(ci['run-name'], /Metadata only/);
   const { env, steps } = documents.get(release).jobs.package;
   const setup = (list, action) => list.find(step => step.uses?.startsWith(`${action}@`))?.with ?? {};
   assert.equal(env.GOTOOLCHAIN, 'local');
-  assert.equal(setup(steps, 'actions/setup-go')['go-version-file'], pin('goMod'));
+  const runtimes = steps.filter(step => step.uses === runtime).map(step => step.with.tool);
+  assert.ok(runtimes.includes('go') && runtimes.includes('nodeRelease'));
   assert.match(goMod, /^go \d+\.\d+\.\d+$/m);
   const toolchain = /^toolchain\s+(\S+)$/m.exec(goMod);
   if (toolchain) assert.match(toolchain[1], /^go\d+\.\d+\.\d+$/);
-  assert.equal(setup(steps, 'actions/setup-node')['node-version'], pin('nodeRelease'));
   assert.equal(setup(documents.get(rust).runs.steps, 'dtolnay/rust-toolchain').toolchain, pin('rust'));
 }
 
@@ -164,6 +201,12 @@ test('repository workflows and composite actions enforce release security policy
   checkDocuments(documents, readFileSync(resolve(root, goMod), 'utf8'));
 });
 
+test('composite actions cannot save shared caches without a trusted main event', () => {
+  const save = { uses: `actions/cache/save@${'a'.repeat(40)}`, if: "steps.binary.outputs.cache-hit != 'true'" };
+  const documents = new Map([['.github/actions/example/action.yml', { runs: { steps: [save] } }]]);
+  assert.throws(() => checkDocuments(documents), /cache save must be guarded/);
+});
+
 test('pin consumers require a preceding unconditional toolchains step in the same job', () => {
   const setup = { id: 'pins', uses: './.github/actions/toolchains' };
   const consumer = { with: { 'node-version': pin('nodeCI') } };
@@ -173,6 +216,16 @@ test('pin consumers require a preceding unconditional toolchains step in the sam
   for (const override of [{ uses: './.github/actions/rust' }, { if: 'false' }, { 'continue-on-error': true }]) {
     assert.throws(() => checkPinOrder('job', [{ ...setup, ...override }, consumer]), assert.AssertionError);
   }
+});
+
+test('runtime setup cannot bypass the shared installer, release pin or timeout', () => {
+  for (const action of ['actions/setup-go', 'actions/setup-node']) {
+    assert.throws(() => checkSetup(release, action, { 'timeout-minutes': 10 }), /through/);
+  }
+  for (const tool of ['go', 'nodeRelease']) {
+    assert.throws(() => checkSetup(release, runtime, { with: { tool } }), /timeout-minutes/);
+  }
+  assert.throws(() => checkSetup(release, runtime, { with: { tool: 'nodeCI' }, 'timeout-minutes': 10 }), /runtime pin/);
 });
 
 test('every installed tool requires its own pin, including later entries in lists', () => {

@@ -1,50 +1,28 @@
 use super::model::*;
 use super::*;
-use omgui_util::error::Errc;
+use crate::docs::ooxml::tests::{ZipPart, rels, zip_parts};
+use omgui_util_api::error::Errc;
 use proptest::prelude::*;
-use std::io::{Cursor, Write};
 
 const NS: &str = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main""#;
 
-fn zip_parts(parts: &[(&str, Vec<u8>)]) -> Vec<u8> {
-    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, data) in parts {
-        zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
-        zip.write_all(data).unwrap();
-    }
-    zip.finish().unwrap().into_inner()
-}
-
-fn rels(entries: &[(&str, &str, &str)]) -> Vec<u8> {
-    let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-    let body: String = entries
-        .iter()
-        .map(|(id, kind, target)| {
-            let mode = if target.starts_with("http") { r#" TargetMode="External""# } else { "" };
-            let kind = if kind.starts_with("http") { (*kind).to_owned() } else { format!("{rel}/{kind}") };
-            format!(r#"<Relationship Id="{id}" Type="{kind}" Target="{target}"{mode}/>"#)
-        })
-        .collect();
-    format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{body}</Relationships>"#).into_bytes()
-}
+const GROUP_PROPS: &str = r#"<p:nvGrpSpPr><p:cNvPr id="1" name=""/></p:nvGrpSpPr><p:grpSpPr/>"#;
 
 fn tree_with(root: &str, attrs: &str, before: &str, shapes: &str, after: &str) -> Vec<u8> {
-    format!(r#"<?xml version="1.0" encoding="UTF-8"?><p:{root} {NS} {attrs}><p:cSld>{before}<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/></p:nvGrpSpPr><p:grpSpPr/>{shapes}</p:spTree></p:cSld>{after}</p:{root}>"#).into_bytes()
+    format!(r#"<?xml version="1.0" encoding="UTF-8"?><p:{root} {NS} {attrs}><p:cSld>{before}<p:spTree>{GROUP_PROPS}{shapes}</p:spTree></p:cSld>{after}</p:{root}>"#).into_bytes()
 }
 
 fn tree(root: &str, shapes: &str) -> Vec<u8> {
     tree_with(root, "", "", shapes, "")
 }
 
-fn presentation(slides: usize, extra: &str) -> Vec<u8> {
-    let ids: String = (0..slides).map(|i| format!(r#"<p:sldId id="{}" r:id="rId{}"/>"#, 256 + i, i + 1)).collect();
-    format!(r#"<p:presentation {NS}><p:sldIdLst>{ids}</p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/>{extra}</p:presentation>"#).into_bytes()
-}
-
-fn presentation_rels(slides: usize) -> Vec<u8> {
-    let entries: Vec<(String, String)> = (0..slides).map(|i| (format!("rId{}", i + 1), format!("slides/slide{}.xml", i + 1))).collect();
-    let refs: Vec<(&str, &str, &str)> = entries.iter().map(|(id, t)| (id.as_str(), "slide", t.as_str())).collect();
-    rels(&refs)
+fn deck(slides: usize, extra: &str, parts: impl IntoIterator<Item = ZipPart>) -> Vec<u8> {
+    let entries: Vec<_> = (1..=slides).map(|i| (format!("rId{i}"), format!("slides/slide{i}.xml"))).collect();
+    let ids: String = entries.iter().enumerate().map(|(i, (id, _))| format!(r#"<p:sldId id="{}" r:id="{id}"/>"#, 256 + i)).collect();
+    let presentation = format!(r#"<p:presentation {NS}><p:sldIdLst>{ids}</p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/>{extra}</p:presentation>"#);
+    let refs: Vec<_> = entries.iter().map(|(id, t)| (id.as_str(), "slide", t.as_str())).collect();
+    let manifest = [("ppt/presentation.xml", presentation.into_bytes()), ("ppt/_rels/presentation.xml.rels", rels(&refs))];
+    zip_parts(manifest.into_iter().chain(parts))
 }
 
 fn sp(id: u32, name: &str, ph: &str, xfrm: &str, rest: &str) -> String {
@@ -56,9 +34,16 @@ fn xfrm(x: i64, y: i64, cx: i64, cy: i64) -> String {
 }
 
 fn png() -> Vec<u8> {
-    let mut png = Cursor::new(Vec::new());
-    ::image::RgbaImage::from_pixel(4, 4, ::image::Rgba([255, 0, 0, 255])).write_to(&mut png, ::image::ImageFormat::Png).unwrap();
-    png.into_inner()
+    Rgba::filled(4, 4, [255, 0, 0, 255]).to_png().unwrap()
+}
+
+fn rgb(c: u32) -> Color {
+    Color([(c >> 16) as u8, (c >> 8) as u8, c as u8, 255])
+}
+
+fn shape(element: &Element) -> &ShapeElement {
+    let ElementKind::Shape(shape) = &element.kind else { panic!("expected a shape, got {}", element.name) };
+    shape
 }
 
 fn sample() -> Vec<u8> {
@@ -76,7 +61,7 @@ fn sample() -> Vec<u8> {
     let second = tree("sld", r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:nvPr><p:ph type="ctrTitle"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="12192000" cy="1270000"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:t>Second</a:t></a:r></a:p></p:txBody></p:sp>"#);
     let layout = tree("sldLayout", r#"<p:sp><p:nvSpPr><p:cNvPr id="3" name="Content Placeholder 2"/><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="838200" y="1825625"/><a:ext cx="10515600" cy="4351338"/></a:xfrm></p:spPr></p:sp>"#);
     let notes = tree("notes", r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="Slide Image"/><p:nvPr><p:ph type="sldImg"/></p:nvPr></p:nvSpPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Notes"/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Speaker notes here</a:t></a:r></a:p></p:txBody></p:sp>"#);
-    zip_parts(&[
+    zip_parts([
         ("ppt/presentation.xml", presentation.into_bytes()),
         ("ppt/_rels/presentation.xml.rels", rels(&[("rId2", "slide", "slides/slide1.xml"), ("rId3", "slide", "/ppt/slides/slide2.xml")])),
         ("ppt/slides/slide1.xml", second),
@@ -121,7 +106,7 @@ fn a_presentation_round_trips_to_slides_shapes_text_and_pixels() {
         doc.text(),
         "Slide 1\nQuarterly results & plans\nRevenue up\nCosts\ndown\nNotes: Speaker notes here\n\nSlide 2\nSecond\n"
     );
-    let shapes = &doc.slides[0].shapes;
+    let shapes = &doc.slides()[0].shapes;
     let geometry: Vec<_> = shapes
         .iter()
         .map(|s| (s.id, s.name.as_str(), s.kind, s.x.round(), s.y.round(), s.width.round(), s.height.round()))
@@ -134,7 +119,7 @@ fn a_presentation_round_trips_to_slides_shapes_text_and_pixels() {
             (5, "Picture 4", ShapeKind::Picture, 120.0, 350.0, 100.0, 100.0),
         ]
     );
-    let ElementKind::Shape(title) = &doc.model.slides[0].elements[0].kind else { panic!("title shape") };
+    let title = shape(&doc.model.slides[0].elements[0]);
     let run = &title.text.as_ref().unwrap().paragraphs[0].runs[0].props;
     assert_eq!((run.size, run.bold, run.color), (40.0, true, Color([0, 0, 0, 255])));
     assert_eq!(shapes[2].image.as_deref(), Some("ppt/media/image1.png"));
@@ -144,10 +129,9 @@ fn a_presentation_round_trips_to_slides_shapes_text_and_pixels() {
     assert_eq!((page.width, page.height), (480, 270));
     assert_eq!(page.pixel(85, 200), Some([255, 0, 0, 255]));
     assert_eq!(page.pixel(50, 200), Some([255, 255, 255, 255]));
-    let dark = |y0: u32, y1| (y0..y1).any(|y| (0..480).any(|x| page.pixel(x, y).is_some_and(|p| p[0] < 128)));
-    assert!(dark(10, 56) && dark(72, 160) && !dark(57, 70));
+    assert!(page.has_ink(0..480, 10..56) && page.has_ink(0..480, 72..160) && !page.has_ink(0..480, 57..70));
     assert_eq!(doc.render_page(2, 1.0, &Fonts::none()).unwrap_err().code, Errc::InvalidArgument);
-    assert_eq!(PptxDoc::parse(&zip_parts(&[])).err().map(|e| e.code), Some(Errc::Parse));
+    assert_eq!(PptxDoc::parse(&zip_parts([])).err().map(|e| e.code), Some(Errc::Parse));
 }
 
 fn theme() -> Vec<u8> {
@@ -236,9 +220,7 @@ fn masters_layouts_and_theme_resolve_into_slides() {
         ("rId3", "slide", "slide2.xml"),
         ("rId4", "hyperlink", "https://example.com/deck"),
     ]);
-    let bytes = zip_parts(&[
-        ("ppt/presentation.xml", presentation(2, sections)),
-        ("ppt/_rels/presentation.xml.rels", presentation_rels(2)),
+    let bytes = deck(2, sections, [
         ("ppt/slides/slide1.xml", first),
         ("ppt/slides/_rels/slide1.xml.rels", slide_rels),
         ("ppt/slides/slide2.xml", second),
@@ -250,7 +232,6 @@ fn masters_layouts_and_theme_resolve_into_slides() {
         ("ppt/theme/theme1.xml", theme()),
     ]);
     let doc = PptxDoc::parse(&bytes).unwrap();
-    let rgb = |c: u32| Color([(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]);
     let slide = &doc.model.slides[0];
     assert_eq!(slide.background, Some(Fill::Solid(rgb(0x0000FF))));
     let names: Vec<_> = slide.elements.iter().map(|e| (e.name.as_str(), e.origin)).collect();
@@ -258,12 +239,9 @@ fn masters_layouts_and_theme_resolve_into_slides() {
         names,
         [("Logo Bar", Origin::Master), ("Layout Stripe", Origin::Layout), ("Title", Origin::Slide), ("Body", Origin::Slide), ("Button", Origin::Slide)]
     );
-    let shape = |i: usize| match &slide.elements[i].kind {
-        ElementKind::Shape(s) => s,
-        _ => panic!("shape {i}"),
-    };
-    assert_eq!(shape(0).fill, Fill::Solid(rgb(0xFF0000)));
-    let stripe = shape(1);
+    let slide_shape = |i: usize| shape(&slide.elements[i]);
+    assert_eq!(slide_shape(0).fill, Fill::Solid(rgb(0xFF0000)));
+    let stripe = slide_shape(1);
     assert_eq!(stripe.fill, Fill::Solid(rgb(0x0000BC)));
     let line = stripe.line.as_ref().unwrap();
     assert_eq!((line.width, line.cap, &line.dash, &line.fill), (1.0, LineCap::Round, &Dash::Preset("sysDot".into()), &Fill::Solid(rgb(0x00FF00))));
@@ -272,12 +250,12 @@ fn masters_layouts_and_theme_resolve_into_slides() {
 
     let title = &slide.elements[2];
     assert_eq!((title.xfrm.x, title.xfrm.y.round(), title.xfrm.width), (36.0, 22.0, 648.0));
-    let title_text = shape(2).text.as_ref().unwrap();
+    let title_text = slide_shape(2).text.as_ref().unwrap();
     let props = &title_text.paragraphs[0].runs[0].props;
     assert_eq!((title_text.paragraphs[0].props.align, props.size, props.font.as_str(), props.color), (Align::Center, 44.0, "Head Font", rgb(0x101010)));
 
     assert_eq!((slide.elements[3].xfrm.x, slide.elements[3].xfrm.width), (100.0, 500.0));
-    let body = shape(3).text.as_ref().unwrap();
+    let body = slide_shape(3).text.as_ref().unwrap();
     assert_eq!((body.body.anchor, body.body.insets.0, body.body.autofit), (Anchor::Middle, 0.0, Autofit::Normal { font_scale: 0.925, line_reduction: 0.1 }));
     let p0 = &body.paragraphs[0];
     assert_eq!((p0.props.margin_left, p0.props.indent, p0.props.space_before), (18.0, -18.0, Spacing::Points(10.0)));
@@ -293,9 +271,9 @@ fn masters_layouts_and_theme_resolve_into_slides() {
         (12.0, true, Some("sng"), rgb(0x000080), &Some(LinkTarget::Page(1)))
     );
     let fields: Vec<_> = body.paragraphs[4].runs.iter().map(|r| (r.text.as_str(), &r.kind)).collect();
-    assert_eq!(fields, [("third", &RunKind::Text), ("1", &RunKind::Field(Field::SlideNumber))]);
+    assert_eq!(fields, [("third", &RunKind::Text), ("1", &RunKind::Text)]);
 
-    let button = shape(4);
+    let button = slide_shape(4);
     assert_eq!(button.geometry, Geometry::Preset { name: "roundRect".into(), adjust: vec![("adj".into(), 25000.0)] });
     assert_eq!((button.fill.clone(), button.shadow), (Fill::Solid(rgb(0x00FF00)), None));
     let go = &button.text.as_ref().unwrap().paragraphs[0].runs[0].props;
@@ -303,12 +281,9 @@ fn masters_layouts_and_theme_resolve_into_slides() {
     assert_eq!(
         doc.links(0),
         [
-            PageLink { x: 50.0, y: 400.0, width: 100.0, height: 50.0, target: LinkTarget::Url("https://example.com/deck".into()) },
             PageLink { x: 100.0, y: 100.0, width: 500.0, height: 300.0, target: LinkTarget::Page(1) },
+            PageLink { x: 50.0, y: 400.0, width: 100.0, height: 50.0, target: LinkTarget::Url("https://example.com/deck".into()) },
         ]
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
     );
 
     let hidden = &doc.model.slides[1];
@@ -316,10 +291,10 @@ fn masters_layouts_and_theme_resolve_into_slides() {
     let Some(Fill::Gradient(g)) = &hidden.background else { panic!("gradient background") };
     assert_eq!((g.stops.clone(), &g.kind), (vec![(0.0, rgb(0)), (1.0, rgb(0x00FF00))], &GradientKind::Linear { angle: 90.0, scaled: false }));
     assert_eq!(hidden.elements.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Title"]);
-    let ElementKind::Shape(swapped) = &hidden.elements[0].kind else { panic!() };
+    let swapped = shape(&hidden.elements[0]);
     assert_eq!(swapped.text.as_ref().unwrap().paragraphs[0].runs[0].props.color, rgb(0xFAFAFA));
-    assert_eq!(doc.model.sections.iter().map(|s| (s.name.as_str(), s.slides.clone())).collect::<Vec<_>>(), [("Intro", vec![0]), ("Backup", vec![1])]);
-    assert_eq!((doc.slides[0].section.as_deref(), doc.slides[1].hidden), (Some("Intro"), true));
+    assert_eq!(doc.model.sections, ["Intro", "Backup"]);
+    assert_eq!((doc.slides()[0].section.as_deref(), doc.slides()[1].section.as_deref(), doc.slides()[1].hidden), (Some("Intro"), Some("Backup"), true));
 }
 
 #[test]
@@ -362,9 +337,7 @@ fn groups_tables_charts_smartart_and_media_resolve() {
     let drawing = format!(
         r#"<dsp:drawing xmlns:dsp="s" {NS}><dsp:spTree><dsp:nvGrpSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvGrpSpPr/></dsp:nvGrpSpPr><dsp:grpSpPr/><dsp:sp modelId="{{M}}"><dsp:nvSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="127000" y="254000"/><a:ext cx="1270000" cy="635000"/></a:xfrm><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></dsp:spPr><dsp:txBody><a:bodyPr/><a:p><a:r><a:t>Node</a:t></a:r></a:p></dsp:txBody><dsp:txXfrm><a:off x="127000" y="254000"/><a:ext cx="1270000" cy="317500"/></dsp:txXfrm></dsp:sp></dsp:spTree></dsp:drawing>"#
     );
-    let bytes = zip_parts(&[
-        ("ppt/presentation.xml", presentation(1, "")),
-        ("ppt/_rels/presentation.xml.rels", presentation_rels(1)),
+    let bytes = deck(1, "", [
         ("ppt/slides/slide1.xml", slide),
         (
             "ppt/slides/_rels/slide1.xml.rels",
@@ -382,14 +355,13 @@ fn groups_tables_charts_smartart_and_media_resolve() {
         ("ppt/media/poster.png", png()),
     ]);
     let doc = PptxDoc::parse(&bytes).unwrap();
-    let rgb = |c: u32| Color([(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]);
     let elements = &doc.model.slides[0].elements;
 
     let outer = &elements[0];
     assert_eq!(outer.xfrm, Xfrm { x: 100.0, y: 100.0, width: 200.0, height: 100.0, rotation: 90.0, flip_h: true, flip_v: false });
     let ElementKind::Group(children) = &outer.kind else { panic!("group") };
     assert_eq!(children[0].xfrm, Xfrm { x: 200.0, y: 100.0, width: 100.0, height: 50.0, rotation: 0.0, flip_h: false, flip_v: true });
-    let ElementKind::Shape(child) = &children[0].kind else { panic!() };
+    let child = shape(&children[0]);
     assert_eq!(child.fill, Fill::Solid(rgb(0x336699)));
     let Geometry::Custom(paths) = &child.geometry else { panic!("custom geometry") };
     assert_eq!(
@@ -405,9 +377,8 @@ fn groups_tables_charts_smartart_and_media_resolve() {
     let ElementKind::Group(inner) = &children[1].kind else { panic!("inner group") };
     assert_eq!((children[1].xfrm.x, children[1].xfrm.y, children[1].xfrm.width), (100.0, 150.0, 100.0));
     assert_eq!((inner[0].xfrm.x, inner[0].xfrm.y, inner[0].xfrm.width, inner[0].xfrm.height), (200.0, 150.0, 100.0, 0.0));
-    let ElementKind::Shape(connector) = &inner[0].kind else { panic!() };
+    let connector = shape(&inner[0]);
     let line = connector.line.as_ref().unwrap();
-    assert!(connector.connector);
     assert_eq!((line.width, line.tail.as_ref().map(|t| (t.kind.as_str(), t.width.as_str()))), (2.0, Some(("triangle", "lg"))));
 
     let ElementKind::Table(table) = &elements[1].kind else { panic!("table") };
@@ -439,35 +410,33 @@ fn groups_tables_charts_smartart_and_media_resolve() {
     let south = &plot.series[1];
     assert_eq!((south.name.as_deref(), south.color, south.point_colors.clone()), (Some("South"), rgb(0xFF0000), vec![rgb(0xFF0000), rgb(0x00FF00)]));
     assert_eq!(chart.axes.iter().map(|a| (a.kind.as_str(), a.deleted)).collect::<Vec<_>>(), [("catAx", false), ("valAx", true)]);
-    assert_eq!(doc.slides[0].shapes.iter().find(|s| s.kind == ShapeKind::Chart).map(|s| s.paragraphs.clone()), Some(vec!["Sales".to_owned()]));
+    assert_eq!(doc.slides()[0].shapes.iter().find(|s| s.kind == ShapeKind::Chart).map(|s| s.paragraphs.clone()), Some(vec!["Sales".to_owned()]));
 
     let ElementKind::Group(nodes) = &elements[3].kind else { panic!("smartart") };
     assert_eq!((nodes[0].xfrm.x, nodes[0].xfrm.y, nodes[0].xfrm.width), (410.0, 120.0, 100.0));
-    let ElementKind::Shape(node) = &nodes[0].kind else { panic!() };
+    let node = shape(&nodes[0]);
     assert_eq!((node.fill.clone(), node.text.as_ref().unwrap().rect.map(|r| r.height)), (Fill::Solid(rgb(0x4472C4)), Some(25.0)));
 
     let ElementKind::Picture(clip) = &elements[4].kind else { panic!("picture") };
     assert_eq!((clip.fill.image.as_deref(), clip.fill.crop, clip.fill.alpha), (Some("ppt/media/poster.png"), (0.1, 0.0, 0.2, 0.0), 0.5));
-    assert_eq!(clip.media, Some(Media { kind: MediaKind::Video, target: Some("ppt/media/clip.mp4".into()) }));
+    assert_eq!(clip.media, Some(MediaKind::Video));
     assert!(doc.model.media.contains_key("ppt/media/poster.png"));
     assert_eq!(doc.notices(0), Vec::<String>::new());
 }
 
 #[test]
 fn a_broken_slide_becomes_an_error_page_and_unsupported_content_is_listed() {
-    let good = |text: &str| tree("sld", &sp(2, "Title", r#"<p:ph type="title"/>"#, &xfrm(0, 0, 9144000, 1270000), &format!(r#"<p:txBody><a:bodyPr/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody>"#)));
-    let mut broken = good("Two");
+    let title = |text: &str| sp(2, "Title", r#"<p:ph type="title"/>"#, &xfrm(0, 0, 9144000, 1270000), &format!(r#"<p:txBody><a:bodyPr/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody>"#));
+    let mut broken = tree("sld", &title("Two"));
     broken.truncate(broken.len() / 2);
     let extras = concat!(
         r#"<mc:AlternateContent xmlns:mc="mc"><mc:Choice Requires="am3d"><p:graphicFrame/></mc:Choice><mc:Fallback><p:pic><p:nvPicPr><p:cNvPr id="7" name="Model"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId2"/></p:blipFill><p:spPr/></p:pic></mc:Fallback></mc:AlternateContent>"#,
         r#"<p:contentPart r:id="rId3"/>"#,
         r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="8" name="Sheet"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="1" cy="1"/></p:xfrm><a:graphic><a:graphicData uri="ole"><p:oleObj progId="Excel.Sheet.12" r:id="rId4"><p:embed/></p:oleObj></a:graphicData></a:graphic></p:graphicFrame>"#
     );
-    let third = tree("sld", &(String::from_utf8(good("Three")).unwrap().split("</p:spTree>").next().unwrap().split("<p:spTree>").nth(1).unwrap().to_owned() + extras));
-    let bytes = zip_parts(&[
-        ("ppt/presentation.xml", presentation(3, "")),
-        ("ppt/_rels/presentation.xml.rels", presentation_rels(3)),
-        ("ppt/slides/slide1.xml", good("One")),
+    let third = tree("sld", &format!("{GROUP_PROPS}{}{extras}", title("Three")));
+    let bytes = deck(3, "", [
+        ("ppt/slides/slide1.xml", tree("sld", &title("One"))),
         ("ppt/slides/slide2.xml", broken),
         ("ppt/slides/slide3.xml", third),
         ("ppt/slides/_rels/slide3.xml.rels", rels(&[("rId2", "image", "../media/model.png")])),
@@ -479,7 +448,7 @@ fn a_broken_slide_becomes_an_error_page_and_unsupported_content_is_listed() {
     assert!(doc.notices(0).is_empty());
     let broken_notices = doc.notices(1);
     assert!(broken_notices.len() == 1 && broken_notices[0].starts_with("slide could not be read: invalid PPTX file: ppt/slides/slide2.xml"), "{broken_notices:?}");
-    assert!(doc.slides[1].error.is_some() && doc.model.slides[1].elements.is_empty());
+    assert!(doc.slides()[1].error.is_some() && doc.model.slides[1].elements.is_empty());
     assert_eq!(
         doc.notices(2),
         [
@@ -499,17 +468,14 @@ fn a_broken_slide_becomes_an_error_page_and_unsupported_content_is_listed() {
 fn deeply_nested_groups_are_capped_with_a_notice() {
     let nest = |levels: usize| {
         let open = r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="9" name="G"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>"#.repeat(levels);
-        let inner = sp(2, "Inner", "", &xfrm(0, 0, 9144000, 6858000), "");
-        let inner = inner.replace("</p:spPr>", r#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></p:spPr>"#);
-        let deck = zip_parts(&[
-            ("ppt/presentation.xml", presentation(1, "")),
-            ("ppt/_rels/presentation.xml.rels", presentation_rels(1)),
-            ("ppt/slides/slide1.xml", tree("sld", &format!("{open}{inner}{}", "</p:grpSp>".repeat(levels)))),
-        ]);
+        let props = xfrm(0, 0, 9144000, 6858000) + r#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>"#;
+        let inner = sp(2, "Inner", "", &props, "");
+        let slide = tree("sld", &format!("{open}{inner}{}", "</p:grpSp>".repeat(levels)));
+        let bytes = deck(1, "", [("ppt/slides/slide1.xml", slide)]);
         std::thread::Builder::new()
             .stack_size(2 << 20)
             .spawn(move || {
-                let doc = PptxDoc::parse(&deck).unwrap();
+                let doc = PptxDoc::parse(&bytes).unwrap();
                 let page = doc.render_page(0, 0.1, &Fonts::none()).unwrap();
                 (doc.notices(0), page.pixel(page.width / 2, page.height / 2))
             })
@@ -522,4 +488,29 @@ fn deeply_nested_groups_are_capped_with_a_notice() {
     let (notices, pixel) = nest(10);
     assert!(notices.is_empty(), "{notices:?}");
     assert_eq!(pixel, Some([255, 0, 0, 255]));
+}
+
+#[test]
+fn inline_table_styles_resolve_bands_headers_and_cell_overrides() {
+    let slide = tree("sld", r#"<p:graphicFrame><a:graphic><a:graphicData><a:tbl>
+        <a:tblPr firstRow="1" bandCol="1" bandRow="1">
+            <a:tableStyleId>{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}</a:tableStyleId>
+            <a:tableStyle>
+                <a:wholeTbl><a:tcStyle><a:tcBdr><a:insideV><a:ln w="25400"><a:solidFill><a:prstClr val="red"/></a:solidFill></a:ln></a:insideV></a:tcBdr></a:tcStyle></a:wholeTbl>
+                <a:band1H><a:tcStyle><a:fill><a:solidFill><a:prstClr val="red"/></a:solidFill></a:fill></a:tcStyle></a:band1H>
+                <a:band1V><a:tcStyle><a:fill><a:solidFill><a:prstClr val="lime"/></a:solidFill></a:fill></a:tcStyle></a:band1V>
+                <a:firstRow><a:tcStyle><a:fill><a:solidFill><a:prstClr val="blue"/></a:solidFill></a:fill></a:tcStyle></a:firstRow>
+            </a:tableStyle>
+        </a:tblPr>
+        <a:tr><a:tc/><a:tc><a:tcPr><a:noFill/></a:tcPr></a:tc></a:tr>
+        <a:tr><a:tc/><a:tc/></a:tr>
+    </a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#);
+    let doc = PptxDoc::parse(&deck(1, "", [("ppt/slides/slide1.xml", slide)])).unwrap();
+    let ElementKind::Table(t) = &doc.model.slides[0].elements[0].kind else { panic!("table") };
+    assert_eq!(t.rows[0].cells[0].fill, Fill::Solid(Color([0, 0, 255, 255])));
+    assert_eq!(t.rows[0].cells[1].fill, Fill::None);
+    assert_eq!(t.rows[1].cells[0].fill, Fill::Solid(Color([0, 255, 0, 255])));
+    assert_eq!(t.rows[1].cells[1].fill, Fill::Solid(Color([255, 0, 0, 255])));
+    assert_eq!(t.rows[1].cells[0].borders[1].as_ref().unwrap().width, 2.0);
+    assert!(t.rows[1].cells[1].borders[1].is_none());
 }

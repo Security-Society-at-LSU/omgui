@@ -2,9 +2,10 @@ use crate::node::Node;
 use crate::transport::{Connection, Stream};
 use crate::wire::{self, Control, ControlFrame, Envelope, GrantRenewal, GrantRenewalResult, Presence};
 use crate::{protocol, refused};
-use omgui_trust::{GrantId, PublicKey};
-use omgui_util::error::{Errc, Error, Result};
-use omgui_util::time::now_ms;
+use omgui_bus_api::trust::GrantId;
+use omgui_id::PublicKey;
+use omgui_util_api::error::{Errc, Result};
+use omgui_util_api::time::now_ms;
 
 async fn hello(node: &Node, conn: &Connection, stream: &mut Stream) -> Result<()> {
     let limit = node.0.config.limits.handshake_idle_timeout;
@@ -14,7 +15,7 @@ async fn hello(node: &Node, conn: &Connection, stream: &mut Stream) -> Result<()
     if hello.app_version.is_empty() || hello.protocols.iter().any(|p| p.name.is_empty() || p.version == 0) {
         return Err(protocol("invalid peer hello"));
     }
-    node.observe(conn.remote(), &hello, conn.kind(), conn.remote_addr());
+    node.observe(conn.peer, &hello, conn.kind, conn.remote_addr);
     Ok(())
 }
 
@@ -28,19 +29,11 @@ pub(crate) async fn call(node: &Node, conn: &Connection, request: Control) -> Re
 
 pub(crate) fn presence() -> Control { Control::Presence(Presence { online: true, last_seen_ms: Some(now_ms()) }) }
 
-pub(crate) async fn serve(node: Node, conn: Connection, mut stream: Stream) -> Result<()> {
-    let mut closed = conn.closed_watch();
-    tokio::select! {
-        biased;
-        _ = closed.wait_for(Option::is_some) => Err(Error::new(Errc::Cancelled, "control stream closed")),
-        result = serve_inner(&node, &conn, &mut stream) => result,
-    }
-}
-
-async fn serve_inner(node: &Node, conn: &Connection, stream: &mut Stream) -> Result<()> {
-    let peer = conn.remote();
+pub(crate) async fn serve(node: &Node, conn: &Connection, stream: &mut Stream) -> Result<()> {
+    let peer = conn.peer;
     let limits = &node.0.config.limits;
     hello(node, conn, stream).await?;
+    node.peer_connected(peer);
     let Some(ControlFrame { body: Some(request) }) = wire::recv_idle(&mut stream.recv, limits.handshake_idle_timeout).await? else { return Ok(()) };
     let grants = &node.0.grants;
     let id = |bytes: Vec<u8>| GrantId(String::from_utf8_lossy(&bytes).into_owned());
@@ -49,9 +42,9 @@ async fn serve_inner(node: &Node, conn: &Connection, stream: &mut Stream) -> Res
         Control::GrantDelivery(delivery) => grants.receive(peer, &delivery.token, &delivery.root),
         Control::GrantRevocation(revocation) => grants.revoked_by(peer, &id(revocation.grant_id)),
         Control::GrantRenewal(renewal) => {
-            let (token, refusal) = match grants.store.renew(&grants.identity, &id(renewal.grant_id), &peer, grants.access.now_ms()) {
+            let (token, refusal) = match grants.store.renew(&id(renewal.grant_id), &peer, grants.access.now_ms()) {
                 Ok(issued) => (Some(issued.token), String::new()),
-                Err(error) if matches!(error.code, Errc::NotFound | Errc::PermissionDenied) => (None, error.msg),
+                Err(error) if matches!(error.code, Errc::NotFound | Errc::PermissionDenied) => (None, error.message),
                 Err(error) => return Err(error),
             };
             return wire::send_idle(&mut stream.send, &ControlFrame::from(Control::GrantRenewalResult(GrantRenewalResult { token, refusal })), limits.io_idle_timeout).await;
@@ -72,6 +65,6 @@ pub(crate) async fn renew(node: Node, issuer: PublicKey, grant: GrantId) -> Resu
         Ok(Control::GrantRenewalResult(GrantRenewalResult { token: Some(token), .. })) => Ok(token),
         Ok(Control::GrantRenewalResult(result)) => Err(refused(result.refusal)),
         Ok(other) => Err(protocol(format!("unexpected answer {other:?}"))),
-        Err(error) => Err(Error::new(Errc::Io, error.msg)),
+        Err(error) => Err(omgui_util_api::error::err(Errc::Io, error.message)),
     }
 }

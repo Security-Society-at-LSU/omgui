@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {parseSessionLaunchChoices, sessionControlsRequests} from './sessionControls';
+import {parseSessionLaunchChoices, sessionControlsRequests} from './wiring';
 
 const target = sessionControlsRequests.sessionControls;
 const set = sessionControlsRequests.sessionControlsSet;
@@ -12,6 +12,17 @@ test('a saved-session change cannot supply a harness or spoof a delegation ceili
   assert.throws(() => set.parse(['../worker-1', {kind: 'permission', value: 'yolo'}]), TypeError);
   assert.throws(() => target.parse([null, null, true]), TypeError);
   assert.throws(() => target.parse(['worker-1', null, 'true']), TypeError);
+});
+
+test('goal actions only accept explicit objectives or a pause or resume action', () => {
+  for (const kind of ['pauseGoal', 'resumeGoal']) {
+    assert.deepEqual(set.parse(['worker-1', {kind}]), ['worker-1', {kind}]);
+    assert.throws(() => set.parse(['worker-1', {kind, value: 'extra'}]), TypeError);
+  }
+  assert.deepEqual(set.parse(['worker-1', {kind: 'goal', value: ' Work '}]), ['worker-1', {kind: 'goal', value: 'Work'}]);
+  for (const value of ['', '  ', 'x\0', 5, 'a'.repeat(65536)]) {
+    assert.throws(() => set.parse(['worker-1', {kind: 'goal', value}]), TypeError);
+  }
 });
 
 test('launch choices distinguish model roles, effort and chat mode', () => {

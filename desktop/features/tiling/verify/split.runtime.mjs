@@ -3,7 +3,7 @@ import {once} from 'node:events';
 import {writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {renderer, shellQuote} from '../../../../tooling/driver/isolation.mjs';
-import {waitFor, ready, chooseByKeyboard, clickAndType, clickButton, clickTab, expectPage, focusWindow, press, screenshot, focusButtonByKeyboard, chooseFromPicker} from '../../../../tooling/driver/ui.mjs';
+import {waitFor, ready, chooseByKeyboard, clickAndType, clickButton, clickTab, expectPage, focusWindow, hover, press, screenshot, focusButtonByKeyboard, chooseFromPicker} from '../../../../tooling/driver/ui.mjs';
 import {protocolFrames} from '../../../../tooling/driver/fixtures/journal.mjs';
 import {protocolLog} from '../../../../tooling/driver/fixtures/codex.mjs';
 
@@ -61,37 +61,99 @@ async function exercisePaneSplitMenu(window, BrowserWindow) {
   await clickButton(contents, 'Add tile', {pane: 'chat'});
   const labels = await expectPage(contents, 'the opened Chat Plus menu', ({menu, paneFor, visible}) =>
     visible(menu) && menu.closest('[data-pane]') === paneFor('chat') && menu.innerText.split('\n').map(line => line.trim()));
-  const [right, down, catalog] = ['Split right', 'Split down', 'Add tile'].map(label => labels.indexOf(label));
-  assert.ok(right >= 0 && right < down && down < catalog, `Expected Split right, Split down, then Add tile; got ${labels.join(', ')}`);
+  for (const label of ['Split right', 'Split down', 'Create tile', 'Manage tiles', 'Composer', 'Peers screen', 'Diff']) {
+    assert.ok(!labels.includes(label), label + ' should not be listed in the Add tile menu');
+  }
+  assert.ok(labels.includes('Hide open') && !labels.includes('Session'));
+  for (const category of ['View', 'Manage', 'Configuration']) assert.ok(labels.includes(category));
+  await expectPage(contents, 'three collapsed categories', ({menu}) => menu.querySelectorAll('.tile-category[aria-expanded="false"]').length === 3);
   await screenshot(contents, 'pane-split-menu');
-  await clickButton(contents, 'Decisions', 'menu');
-  await expectPage(contents, 'Decisions selected as a second Chat pane tab with no extra pane',
+  await clickButton(contents, 'View', 'menu');
+  await clickButton(contents, 'Session', 'menu');
+  await expectPage(contents, 'Session selected as a second Chat pane tab with no extra pane',
     ({menu, paneFor, paneIds, tabFor, visible}, {chat, panes}) => {
-      const decisions = tabFor('decisions');
+      const session = tabFor('session');
       const ids = paneIds();
-      return !menu && visible(decisions) && decisions.getAttribute('aria-selected') === 'true' &&
+      return !menu && visible(session) && session.getAttribute('aria-selected') === 'true' &&
         tabFor('chat')?.getAttribute('aria-selected') === 'false' && paneFor('chat')?.dataset.pane === chat &&
-        paneFor('decisions')?.dataset.pane === chat && ids.length === panes.length && ids.every((id, index) => id === panes[index]);
+        paneFor('session')?.dataset.pane === chat && ids.length === panes.length && ids.every((id, index) => id === panes[index]);
     }, initial);
+  await expectPage(contents, 'one selected tab background around its title and close button', ({tabFor, button, ready}) => {
+    const tab = tabFor('session');
+    const group = tab.closest('.tile-tab-group');
+    const close = button('Close Session', group);
+    return ready(close) && getComputedStyle(group).backgroundColor !== 'rgba(0, 0, 0, 0)' &&
+      getComputedStyle(tab).backgroundColor === 'rgba(0, 0, 0, 0)' &&
+      group.getBoundingClientRect().right >= close.getBoundingClientRect().right;
+  });
+  await screenshot(contents, 'tab-close');
   await clickTab(contents, 'chat');
 
-  await clickButton(contents, 'Add tile', {pane: 'chat'});
-  await clickButton(contents, 'Split right', 'menu');
-  await expectChoice('chat', 'Composer', 0);
-  await clickButton(contents, 'Composer', 'menu');
-  const composerPane = await expectNeighbor('chat', initial.chat, 'composer', 'right', 1);
+  await clickButton(contents, 'Arrange layout', {pane: 'chat'});
+  await clickButton(contents, 'Split horizontally', 'menu');
+  await clickButton(contents, 'Configuration', 'menu');
+  await expectChoice('chat', 'Workspace manager', 0);
+  await clickButton(contents, 'Workspace manager', 'menu');
+  const profilesPane = await expectNeighbor('chat', initial.chat, 'profiles', 'right', 1);
 
-  await clickButton(contents, 'Add tile', {pane: 'chat'});
-  await clickButton(contents, 'Split down', 'menu');
-  await expectChoice('chat', 'Notes', 1);
-  await chooseByKeyboard(contents, 'Notes');
-  await expectNeighbor('chat', initial.chat, 'notes', 'below', 2);
-
-  await clickButton(contents, 'Arrange layout', {pane: 'composer'});
+  await clickButton(contents, 'Arrange layout', {pane: 'chat'});
   await clickButton(contents, 'Split vertically', 'menu');
-  await expectChoice('composer', 'Decisions', 2);
-  await clickButton(contents, 'Decisions', 'menu');
-  await expectNeighbor('composer', composerPane, 'decisions', 'below', 3);
+  await chooseByKeyboard(contents, 'View');
+  await expectChoice('chat', 'Terminal', 1);
+  await chooseByKeyboard(contents, 'Terminal');
+  await expectNeighbor('chat', initial.chat, 'terminal', 'below', 2);
+
+  for (const orientation of ['vertical', 'horizontal']) {
+    for (const [fraction, distance] of [[0.25, -20], [0.75, 20], [0.99, 0], [0.55, 40]]) {
+      await hover(contents, `the ${orientation} divider at ${fraction}`, ({point}, orientation, fraction, distance) => {
+        const divider = document.querySelector(`.tile-separator[aria-orientation="${orientation}"]`);
+        return point(divider.parentElement, () => {
+          const {left, top, width, height} = divider.getBoundingClientRect();
+          return {
+            x: left + (orientation === 'vertical' ? width / 2 + distance : width * fraction),
+            y: top + (orientation === 'vertical' ? height * fraction : height / 2 + distance),
+          };
+        });
+      }, {
+        args: [orientation, fraction, distance],
+        until: (_, orientation, fraction, distance) => {
+          const divider = document.querySelector(`.tile-separator[aria-orientation="${orientation}"]`);
+          if (distance && divider.matches(':hover')) return false;
+          const grip = getComputedStyle(divider, '::after');
+          if (distance === 40) return grip.content === 'none';
+          const vertical = orientation === 'vertical';
+          const length = vertical ? divider.clientHeight : divider.clientWidth;
+          const size = parseFloat(vertical ? grip.height : grip.width);
+          const start = parseFloat(vertical ? grip.top : grip.left);
+          return size > 0 && Math.abs(start - Math.min(length - size, length * fraction - size / 2)) <= 1;
+        },
+      });
+    }
+  }
+  await expectPage(contents, 'one profile editor with theme, layout and custom buttons', ({paneFor, button, visible}) => {
+    const editor = paneFor('profiles').querySelector('.workspace-manager');
+    return visible(editor) && button('Save current layout', editor) && button('New button', editor) &&
+      visible(editor.querySelector('[data-workspace-field="appearance"] [role="combobox"]'));
+  });
+  await clickButton(contents, 'Save current layout', {pane: 'profiles'});
+  await expectPage(contents, 'the active profile saves the workspace', ({paneFor}) => paneFor('profiles')?.innerText.includes('Layout saved.'));
+  await clickButton(contents, 'New button', {pane: 'profiles'});
+  await expectPage(contents, 'custom button fields in the same workspace editor', ({paneFor, visible}) =>
+    visible(paneFor('profiles').querySelector('.workspace-editor input[placeholder="Button label"]')));
+  await screenshot(contents, 'workspace-manager');
+  await clickButton(contents, 'Close editor', {pane: 'profiles'});
+  await clickButton(contents, 'Arrange layout', {pane: 'profiles'});
+  await clickButton(contents, 'Split vertically', 'menu');
+  await clickButton(contents, 'View', 'menu');
+  await expectChoice('profiles', 'Session', 2);
+  await clickButton(contents, 'Session', 'menu');
+  await expectNeighbor('profiles', profilesPane, 'session#2', 'below', 3);
+  await clickButton(contents, 'Add tile', {pane: 'session#2'});
+  await clickButton(contents, 'View', 'menu');
+  await clickButton(contents, 'Switch to Session', 'menu');
+  await expectPage(contents, 'the switch icon reveals the first Session without creating another copy',
+    ({tabFor, paneFor}) => tabFor('session')?.getAttribute('aria-selected') === 'true' &&
+      paneFor('session') === paneFor('chat') && paneFor('session#2') !== paneFor('chat') && !tabFor('session#3'));
   await clickTab(contents, 'chat');
   const chatTab = ({tabFor}) => tabFor('chat');
   const returnButton = ({button}) => button('Return to workspace');
@@ -120,9 +182,9 @@ async function exercisePaneSplitMenu(window, BrowserWindow) {
     paneFor('files') === paneFor('chat') && tabFor('files')?.getAttribute('aria-selected') === 'true');
   await clickButton(contents, 'Close Files', {pane: 'chat'});
 
-  await clickButton(contents, 'Open in a window', {pane: 'composer'});
+  await clickButton(contents, 'Open in a window', {pane: 'profiles'});
   const detached = await waitFor(() => BrowserWindow.getAllWindows().find(candidate => candidate !== window),
-    () => 'Composer did not open in a native Electron window');
+    () => 'Workspace manager did not open in a native Electron window');
   const child = detached.webContents;
   await focusWindow(detached);
   assert.equal(await child.executeJavaScript('navigator.windowControlsOverlay?.visible ?? false'), false,
@@ -143,55 +205,75 @@ async function exercisePaneSplitMenu(window, BrowserWindow) {
   await focusButtonByKeyboard(child, 'Return to workspace');
   await openCatalog(child, returnButton);
   await chooseFromPicker(child, 'tileCatalog', 'files', 'Files');
-  await expectPage(contents, 'the detached catalog added Files to Composer’s pane', ({paneFor, tabFor}) =>
-    paneFor('files') === paneFor('composer') && tabFor('files')?.getAttribute('aria-selected') === 'true');
+  await expectPage(contents, 'the detached catalog added Files to Workspace manager’s pane', ({paneFor, tabFor}) =>
+    paneFor('files') === paneFor('profiles') && tabFor('files')?.getAttribute('aria-selected') === 'true');
   await focusWindow(window);
-  await clickButton(contents, 'Close Files', {pane: 'composer'});
+  await clickButton(contents, 'Close Files', {pane: 'profiles'});
   await focusWindow(detached);
   await chooseByKeyboard(child, 'Return to workspace', null, {closesWindow: true});
-  await waitFor(() => detached.isDestroyed(), () => 'Composer did not return to the workspace');
+  await waitFor(() => detached.isDestroyed(), () => 'Workspace manager did not return to the workspace');
   await focusWindow(window);
-  await clickTab(contents, 'decisions');
+  await clickTab(contents, 'session');
   await screenshot(contents, 'pane-split-layout');
-  for (const [title, tile, action] of [
-    ['Models', 'screen.models', 'Model settings'],
-    ['Agent Definitions', 'screen.agents', 'Choose project folder…'],
-    ['Workflows', 'screen.workflows', 'New workflow'],
-  ]) {
-    await clickTab(contents, 'chat');
-    await openCatalog(contents, chatTab);
-    await chooseFromPicker(contents, 'tileCatalog', title.toLowerCase(), title);
-    await expectPage(contents, `the ${title} screen opened from the tile catalog`, ({button, tabFor, visible}, tile, title, action) =>
-      tabFor(tile)?.getAttribute('aria-selected') === 'true' &&
-      visible(document.querySelector(`[role="region"][aria-label="${title}"]`)) &&
-      !!button(action, document.querySelector(`[role="region"][aria-label="${title}"]`)),
-    tile, title, action);
-  }
-  await clickTab(contents, 'screen.models');
-  await clickAndType(contents, '[aria-label="Models"] input[type="search"]', 'retain-search');
   await clickTab(contents, 'chat');
-  await expectPage(contents, 'Chat selected before returning to Models', ({tabFor}) =>
+  await openCatalog(contents, chatTab);
+  await chooseFromPicker(contents, 'tileCatalog', 'omp editor', 'OMP editor');
+  await expectPage(contents, 'the OMP editor opened from the tile catalog', ({button, tabFor, visible}) =>
+    tabFor('screen.models')?.getAttribute('aria-selected') === 'true' &&
+    visible(document.querySelector('[role="region"][aria-label="OMP editor"]')) && !!button('Model settings'));
+  await clickButton(contents, 'Maximize pane', {pane: 'screen.models'});
+  await clickButton(contents, 'Agent definitions', {pane: 'screen.models'});
+  await expectPage(contents, 'the Agent definitions section of the OMP editor',
+    ({button, paneFor}) => !!button('Choose project folder…', paneFor('screen.models')));
+  const agentName = '[aria-label="OMP editor"] input[placeholder="e.g. reviewer"]';
+  await clickAndType(contents, agentName, '.invalid');
+  await clickAndType(contents, '[aria-label="OMP editor"] input[placeholder="When to use this agent"]', 'Review changes');
+  await clickButton(contents, 'Save agent', {pane: 'screen.models'}, {until: ({button, ready, visible}, selector) =>
+    document.querySelector(selector)?.value === '.invalid' && ready(button('Save agent')) &&
+    [...document.querySelectorAll('[aria-label="OMP editor"] [role="alert"]')].some(alert =>
+      visible(alert) && alert.innerText.includes('name must not start')), untilArgs: [agentName]});
+  await clickButton(contents, 'Discard agent edits', {pane: 'screen.models'}, {until: ({visible}, selector) =>
+    document.querySelector(selector)?.value === '' &&
+    ![...document.querySelectorAll('[aria-label="OMP editor"] [role="alert"]')].some(visible), untilArgs: [agentName]});
+  await clickButton(contents, 'Providers', {pane: 'screen.models'});
+  await clickButton(contents, 'Add provider', {pane: 'screen.models'});
+  await expectPage(contents, 'visible provider controls on the tile surface', ({visible}) => {
+    const fields = [...document.querySelectorAll('.models-editor input, .models-editor select')].filter(visible);
+    return fields.length >= 5 && fields.every(field =>
+      getComputedStyle(field).backgroundColor !== getComputedStyle(field.closest('.tile-viewport')).backgroundColor);
+  });
+  await screenshot(contents, 'provider-fields');
+  await clickAndType(contents, '[aria-label="OMP editor"] .models-editor input[name="providerId"]', 'retain-provider');
+  await clickAndType(contents, '.models-editor input[name="modelIds"]', 'local-a');
+  await press(contents, 'Enter', {in: () => document.querySelector('.models-editor input[name="modelIds"]'),
+    until: ({button}) => !!button('Remove local-a')});
+  await clickButton(contents, 'Remove local-a', {pane: 'screen.models'});
+  await clickButton(contents, 'Restore pane', {pane: 'screen.models'});
+  await clickTab(contents, 'chat');
+  await expectPage(contents, 'Chat selected before returning to the OMP editor', ({tabFor}) =>
     tabFor('chat')?.getAttribute('aria-selected') === 'true');
   await clickTab(contents, 'screen.models');
-  await expectPage(contents, 'the Models draft survives switching tabs', () =>
-    document.querySelector('[aria-label="Models"] input[type="search"]')?.value === 'retain-search');
-  await clickTab(contents, 'screen.workflows');
+  await expectPage(contents, 'the provider draft survives switching tabs', () =>
+    document.querySelector('[aria-label="OMP editor"] .models-editor input[name="providerId"]')?.value === 'retain-provider');
+  await clickButton(contents, 'Workflows', {pane: 'screen.models'});
+  await expectPage(contents, 'workflow controls inside the editor', ({button}) =>
+    !!button('New workflow', document.querySelector('[aria-label="OMP editor"]')));
   await screenshot(contents, 'domain-screens');
   const loaded = once(contents, 'did-finish-load');
   contents.reload();
   await loaded;
-  await expectPage(contents, 'Models, Agent Definitions, and Workflows persist across reload', ({tabFor, visible}) =>
-    ['screen.models', 'screen.agents', 'screen.workflows'].every(tile => visible(tabFor(tile))) &&
-    tabFor('screen.workflows')?.getAttribute('aria-selected') === 'true');
+  await expectPage(contents, 'OMP editor and both Session copies persist across reload', ({tabFor, visible}) =>
+    ['screen.models', 'session', 'session#2'].every(tile => visible(tabFor(tile))) &&
+    tabFor('screen.models')?.getAttribute('aria-selected') === 'true');
   await clickTab(contents, 'screen.models');
   await clickButton(contents, 'Open in a window', {pane: 'screen.models'});
   const modelsWindow = await waitFor(() => BrowserWindow.getAllWindows().find(candidate => candidate !== window),
-    () => 'Models did not open in a detached window');
-  await expectPage(modelsWindow.webContents, 'the Models screen in its detached window', ({button, visible}) =>
-    visible(document.querySelector('[role="region"][aria-label="Models"]')) && !!button('Model settings'));
+    () => 'OMP editor did not open in a detached window');
+  await expectPage(modelsWindow.webContents, 'the OMP editor in its detached window', ({button, visible}) =>
+    visible(document.querySelector('[role="region"][aria-label="OMP editor"]')) && !!button('Model settings'));
   await focusWindow(modelsWindow);
   await chooseByKeyboard(modelsWindow.webContents, 'Return to workspace', null, {closesWindow: true});
-  await waitFor(() => modelsWindow.isDestroyed(), () => 'Models did not return to the workspace');
+  await waitFor(() => modelsWindow.isDestroyed(), () => 'OMP editor did not return to the workspace');
 }
 
 export async function verify({open, env, root, fixture}) {

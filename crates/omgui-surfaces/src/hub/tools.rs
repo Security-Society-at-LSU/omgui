@@ -3,10 +3,11 @@ use crate::docker::{self, Approve};
 use crate::docs::DataQuery;
 use crate::hub::{Opened, SurfaceHub, normalize_url};
 use crate::pixels::png_size;
-use omgui_contracts_base::surface::{Input, InputEvent, Modifiers, MouseButton, SurfaceMode, SurfaceUri};
-use omgui_contracts_base::tools::{OutputBlock, ToolOutput, ToolSpec};
-use omgui_util::error::{Context, Errc, Result, fail};
-use omgui_util::time::now_us;
+use omgui_base_api::surface::{Input, InputEvent, Modifiers, MouseButton, SurfaceUri};
+use omgui_core_api::SurfaceMode;
+use omgui_tools_api::{OutputBlock, ToolOutput, ToolSpec};
+use omgui_util_api::error::{Context, Errc, Result, fail};
+use omgui_util_api::time::now_us;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
@@ -44,19 +45,13 @@ impl Ctx {
         if let Some(scope) = self.scope && uri.server() != scope {
             return fail(Errc::InvalidArgument, format!("{uri} isn't a {scope} surface"));
         }
-        if let Some(opened) = self.hub.opened(&uri)
-            && !super::visible_to(opened.owner.as_deref(), self.owner.as_deref())
-        {
-            return fail(Errc::Rejected, format!("{uri} belongs to another session"));
-        }
+        if let Some(opened) = self.hub.opened(&uri) { opened.check_owner(self.owner.as_deref())?; }
         Ok(uri)
     }
 
     async fn opened(&self, uri: &str) -> Result<Opened> {
         let opened = self.hub.open(&self.uri(uri)?, self.owner.clone()).await?;
-        if !super::visible_to(opened.owner.as_deref(), self.owner.as_deref()) {
-            return fail(Errc::Rejected, format!("{} belongs to another session", opened.info.uri));
-        }
+        opened.check_owner(self.owner.as_deref())?;
         Ok(opened)
     }
 
@@ -68,19 +63,15 @@ impl Ctx {
         Ok(())
     }
 
-    async fn pixel(&self, uri: &str) -> Result<Opened> {
-        let opened = self.opened(uri).await?;
-        if opened.info.mode == SurfaceMode::Document {
-            return fail(Errc::Unsupported, format!("{} is a document; read it with {DOCUMENT_DATA} or {SCREENSHOT}", opened.info.uri));
-        }
-        Ok(opened)
-    }
-
     async fn tab(&self, uri: &str) -> Result<Arc<Tab>> {
         self.hub.tab(&self.uri(uri)?).await
     }
 
-    async fn input(&self, opened: &Opened, inputs: impl IntoIterator<Item = Input>) -> Result<()> {
+    async fn input(&self, uri: &str, inputs: impl IntoIterator<Item = Input>) -> Result<SurfaceUri> {
+        let opened = self.opened(uri).await?;
+        if opened.info.mode == SurfaceMode::Document {
+            return fail(Errc::Unsupported, format!("{} is a document; read it with {DOCUMENT_DATA} or {SCREENSHOT}", opened.info.uri));
+        }
         for input in inputs {
             let seq = self.hub.tool_input_seq.fetch_add(1, Ordering::Relaxed) + 1;
             let event = InputEvent { seq, sent_us: now_us(), input };
@@ -91,7 +82,7 @@ impl Ctx {
                 opened.apply_approved_input(pending).await?;
             }
         }
-        Ok(())
+        Ok(opened.info.uri)
     }
 
     async fn screenshot(&self, uri: &str) -> Result<ToolOutput> {
@@ -116,7 +107,7 @@ impl Ctx {
         Fut: Future<Output = Result<ToolOutput>> + Send + 'static,
     {
         let ctx = self.clone();
-        ToolSpec::typed(name, description, move |call, args| {
+        omgui_tools::typed(name, description, move |call, args| {
             let c = Ctx { owner: (!call.session_id.is_empty()).then_some(call.session_id), ..ctx.clone() };
             let run = run.clone();
             async move {
@@ -158,24 +149,17 @@ pub(crate) enum ModifierKey {
     Meta,
 }
 
-impl TryFrom<MouseButton> for ClickButton {
-    type Error = MouseButton;
-    fn try_from(b: MouseButton) -> std::result::Result<Self, MouseButton> {
-        match b {
-            MouseButton::Left => Ok(Self::Left),
-            MouseButton::Middle => Ok(Self::Middle),
-            MouseButton::Right => Ok(Self::Right),
-            MouseButton::Back | MouseButton::Forward => Err(b),
-        }
+impl ClickButton {
+    pub(crate) fn from_mouse(button: MouseButton) -> Result<Self> {
+        [Self::Left, Self::Middle, Self::Right].into_iter().find(|b| b.mouse() == button)
+            .ok_or_else(|| omgui_util_api::error::err(Errc::Unsupported, format!("{CLICK} takes left, middle and right clicks")))
     }
-}
 
-impl From<ClickButton> for MouseButton {
-    fn from(b: ClickButton) -> Self {
-        match b {
-            ClickButton::Left => Self::Left,
-            ClickButton::Middle => Self::Middle,
-            ClickButton::Right => Self::Right,
+    fn mouse(self) -> MouseButton {
+        match self {
+            Self::Left => MouseButton::Left,
+            Self::Middle => MouseButton::Middle,
+            Self::Right => MouseButton::Right,
         }
     }
 }
@@ -265,17 +249,14 @@ pub(crate) fn scoped_with_approval(hub: &Arc<SurfaceHub>, scope: Option<&'static
     let within = |server: &str| scope.is_none_or(|s| s == server);
     let mut tools = vec![
         c.tool("surface_list", "List the surfaces open in the app (browser tabs, documents, VMs) with their uri, size and mode.", |c, _: NoArgs| async move {
-            let listed = c.hub.list().await;
-            let rows: Vec<Value> = listed
-                .iter()
-                .filter(|l| c.scope.map_or(!matches!(l.info.uri.server(), docker::SERVER_NAME | docker::PEER_SERVER_NAME), |s| l.info.uri.server() == s)
-                    && super::visible_to(l.owner.as_deref(), c.owner.as_deref()))
-                .map(|l| {
-                    let i = &l.info;
-                    json!({ "uri": i.uri.as_str(), "name": i.name, "width": i.width, "height": i.height,
-                            "mode": i.mode.as_str(), "mime": i.mime, "server": l.origin.server(), "open": l.open })
-                })
-                .collect();
+            let listed = c.hub.visible(c.scope, c.owner.as_deref()).await
+                .filter(|l| c.scope.is_some() || !matches!(l.info.uri.server(), docker::SERVER_NAME | docker::PEER_SERVER_NAME));
+            let rows: Vec<_> = listed.map(|l| {
+                let mut row = json!(l.info);
+                row["server"] = Value::from(l.origin.server());
+                row["open"] = Value::Bool(l.open);
+                row
+            }).collect();
             pretty(&rows)
         }),
         c.tool(SCREENSHOT, "Capture the surface as a PNG image.", |c, a: UriArgs| async move { c.screenshot(&a.uri).await }),
@@ -285,25 +266,23 @@ pub(crate) fn scoped_with_approval(hub: &Arc<SurfaceHub>, scope: Option<&'static
             if !(1..=3).contains(&a.count) {
                 return fail(Errc::InvalidArgument, format!("bad arguments for {CLICK}: count must be 1, 2 or 3"));
             }
-            let opened = c.pixel(&a.uri).await?;
             let modifiers = modifiers(&a.modifiers);
-            let button = MouseButton::from(a.button);
+            let button = a.button.mouse();
             let presses = (0..a.count).flat_map(|_| [true, false]);
             let clicks = presses.map(|pressed| Input::MouseButton { x: a.x, y: a.y, button, pressed, modifiers });
-            c.input(&opened, std::iter::once(Input::MouseMove { x: a.x, y: a.y }).chain(clicks)).await?;
-            Ok(ToolOutput::text(format!("Clicked ({}, {}) on {}", a.x, a.y, opened.info.uri)))
+            let uri = c.input(&a.uri, std::iter::once(Input::MouseMove { x: a.x, y: a.y }).chain(clicks)).await?;
+            Ok(ToolOutput::text(format!("Clicked ({}, {}) on {uri}", a.x, a.y)))
         }));
         tools.push(c.tool(TYPE, "Type text into the focused element of the surface.", |c, a: TypeArgs| async move {
-            let opened = c.pixel(&a.uri).await?;
             let enter = |pressed| Input::Key { key: "Enter".into(), code: "Enter".into(), pressed, modifiers: Modifiers::default() };
-            let submit = if a.submit { vec![enter(true), enter(false)] } else { Vec::new() };
-            c.input(&opened, std::iter::once(Input::Text { text: a.text.clone() }).chain(submit)).await?;
-            Ok(ToolOutput::text(format!("Typed {} characters on {}", a.text.chars().count(), opened.info.uri)))
+            let count = a.text.chars().count();
+            let submit = [true, false].into_iter().take(if a.submit { 2 } else { 0 }).map(enter);
+            let uri = c.input(&a.uri, std::iter::once(Input::Text { text: a.text }).chain(submit)).await?;
+            Ok(ToolOutput::text(format!("Typed {count} characters on {uri}")))
         }));
         tools.push(c.tool(SCROLL, "Scroll at a point of the surface. Positive dy scrolls the content down.", |c, a: ScrollArgs| async move {
-            let opened = c.pixel(&a.uri).await?;
-            c.input(&opened, [Input::Scroll { x: a.x, y: a.y, dx: a.dx, dy: a.dy, modifiers: Modifiers::default() }]).await?;
-            Ok(ToolOutput::text(format!("Scrolled ({}, {}) at ({}, {}) on {}", a.dx, a.dy, a.x, a.y, opened.info.uri)))
+            let uri = c.input(&a.uri, [Input::Scroll { x: a.x, y: a.y, dx: a.dx, dy: a.dy, modifiers: Modifiers::default() }]).await?;
+            Ok(ToolOutput::text(format!("Scrolled ({}, {}) at ({}, {}) on {uri}", a.dx, a.dy, a.x, a.y)))
         }));
     }
     if within(crate::browser::SERVER_NAME) {

@@ -1,26 +1,36 @@
-use omgui_settings::app::{ActivityBarPlacement, Appearance, Axis, Bar, Button, Instances, Layout, Origin, ParamSpec, ParamType, Place, Profile, ProfileStore, ThemeRef, Tile, TileDef, TilePresentation, valid_slug};
-use omgui_util::error::Errc;
+use omgui_settings::app::{ActivityBarPlacement, Appearance, Axis, Bar, Button, Instances, Layout, Origin, ParamSpec, ParamType, Place, Profile, ProfileStore, Tile, TileDef, TilePresentation};
+use omgui_settings_api::theme::{ThemeRef, valid_slug};
+use omgui_util_api::error::Errc;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
-fn store() -> (tempfile::TempDir, ProfileStore) {
-    let dir = tempfile::tempdir().unwrap();
-    let store = ProfileStore::new(dir.path().join("profiles"));
-    (dir, store)
+mod fixtures;
+use fixtures::{store, store_with, write_asset};
+
+fn button(id: &str, label: &str) -> Button {
+    Button { id: id.into(), label: label.into(), ..Default::default() }
 }
 
-fn button(id: &str, label: &str, steps: &[&str], file: Option<&str>) -> Button {
-    Button {
-        id: id.into(), label: label.into(), icon: None, tooltip: None,
-        keys: None, icon_only: false,
-        steps: steps.iter().map(|s| s.to_string()).collect(),
-        script: None, file: file.map(PathBuf::from),
+#[test]
+fn file_buttons_snapshot_legacy_text_without_following_links() {
+    let (_tmp, store) = store();
+    let scripts = store.dir("old").join("scripts");
+    write_asset(scripts.join("sub/play.rhai"), "print(1)");
+    fs::write(store.path("old"), "version=1\nname='Old'\n[[buttons]]\nid='run'\nlabel='Run'\nfile='sub/play.rhai'").unwrap();
+    let profile = store.load("old").unwrap();
+    assert_eq!(profile.buttons[0].legacy.as_deref(), Some("print(1)"));
+    assert!(profile.buttons[0].actions.is_empty());
+    #[cfg(unix)]
+    {
+        fs::rename(scripts.join("sub"), scripts.join("real")).unwrap();
+        std::os::unix::fs::symlink(scripts.join("real"), scripts.join("sub")).unwrap();
+        assert_eq!(store.load("old").unwrap().buttons[0].legacy.as_deref(), Some("Source unavailable: scripts/sub/play.rhai"));
     }
 }
 
 fn complex_profile() -> Profile {
     Profile {
-        version: 1,
+        version: 2,
         name: "Original".into(),
         origin: Origin::Imported,
         chat_first: false,
@@ -45,19 +55,15 @@ fn complex_profile() -> Profile {
         },
         bars: vec![Bar { id: "main".into(), place: Place::Topbar, buttons: vec!["review".into(), "run".into()] }],
         buttons: vec![
-            Button { id: "review".into(), label: "Review".into(), icon: Some("eye".into()), tooltip: None, keys: Some("ctrl+shift+r".into()), icon_only: false, steps: vec![], script: None, file: None },
-            Button { tooltip: Some("run it".into()), ..button("run", "Run", &["notify: run"], None) },
-            Button { script: Some("notify(\"macro\");".into()), ..button("macro", "Macro", &[], None) },
-            Button { icon: Some("play".into()), icon_only: true, ..button("play", "Play", &[], Some("play.rhai")) },
+            Button { icon: Some("eye".into()), keys: Some("ctrl+shift+r".into()), actions: serde_json::from_str(r#"[{"kind":"open","value":"diff"}]"#).unwrap(), ..button("review", "Review") },
+            Button { tooltip: Some("run it".into()), actions: serde_json::from_str(r#"[{"kind":"notify","value":"run","when":"idle"}]"#).unwrap(), ..button("run", "Run") },
+            Button { legacy: Some("notify(\"macro\");".into()), ..button("macro", "Macro") },
+            Button { icon: Some("play".into()), icon_only: true, legacy: Some("print(1);".into()), ..button("play", "Play") },
         ],
         tiles: vec![TileDef {
-            id: "actions".into(),
-            api: 1,
-            title: "GitHub Actions".into(),
-            icon: Some("play".into()),
-            file: "tiles/actions.rhai".into(),
-            instances: Instances::Multi,
-            params: [("limit".to_owned(), ParamSpec { r#type: ParamType::Number, label: "Runs".into(), default: Some(10.into()) })].into(),
+            id: "actions".into(), api: 1, title: "GitHub Actions".into(), file: "tiles/actions.rhai".into(),
+            icon: Some("play".into()), instances: Instances::Multi,
+            params: [("limit".into(), ParamSpec { r#type: ParamType::Number, label: "Runs".into(), default: Some(10.into()) })].into(),
             capabilities: vec!["shell".into(), "timer".into()],
         }],
     }
@@ -65,8 +71,7 @@ fn complex_profile() -> Profile {
 
 #[test]
 fn creating_profiles_round_trip_collide_and_reserve_command_slugs() {
-    let (_dir, store) = store();
-    let slug = store.create("My Profile", &complex_profile()).unwrap();
+    let (_dir, store, slug) = store_with("My Profile", &complex_profile());
     assert_eq!(slug, "my-profile");
     let mut expected = complex_profile();
     expected.name = "My Profile".into();
@@ -79,9 +84,8 @@ fn creating_profiles_round_trip_collide_and_reserve_command_slugs() {
         assert_eq!(store.create(name, &Profile::default()).unwrap(), slug);
     }
 
-    fs::create_dir_all(store.dir("new")).unwrap();
-    fs::write(store.path("new"), "version = 1\nname = \"External\"\n").unwrap();
-    assert!(store.list().contains(&("new".to_owned(), "External".to_owned())));
+    write_asset(store.path("new"), "version = 1\nname = \"External\"\n");
+    assert!(store.list_with(None).contains(&("new".to_owned(), "External".to_owned())));
     assert_eq!(store.load("new").unwrap().name.as_str(), "External");
     assert_eq!(store.create("New", &Profile::default()).unwrap(), "new-4");
 
@@ -92,10 +96,29 @@ fn creating_profiles_round_trip_collide_and_reserve_command_slugs() {
 }
 
 #[test]
+fn profile_slug_limit_includes_collision_suffixes_and_preserves_names_on_import() {
+    let (dir, store) = store();
+    let base = "a".repeat(128);
+    assert_eq!(store.create(&base, &Profile::default()).unwrap(), base);
+    let name = format!("✨{}Z", base.to_ascii_uppercase());
+    for n in 2..=9 {
+        let slug = store.create_from(&name, &Profile::default(), &base).unwrap();
+        assert_eq!(slug, format!("{}-{n}", "a".repeat(126)));
+        assert_eq!(store.load(&slug).unwrap().name, name);
+    }
+    let archive = dir.path().join("test.omgui-profile");
+    let second = format!("{}-2", "a".repeat(126));
+    store.export(&second, &archive).unwrap();
+    let (imported, _) = store.import(&archive).unwrap();
+    assert_eq!(imported, format!("{}-10", "a".repeat(125)));
+    assert_eq!(store.load(&imported).unwrap().name, name);
+    assert_eq!(store.load(&base).unwrap().name, base);
+}
+
+#[test]
 fn profile_without_layout_or_workspace_style_keeps_the_legacy_dock() {
     let (_dir, store) = store();
-    fs::create_dir_all(store.dir("legacy")).unwrap();
-    fs::write(store.path("legacy"), "name = \"Legacy\"\n").unwrap();
+    write_asset(store.path("legacy"), "name = \"Legacy\"\n");
     let profile = store.load("legacy").unwrap();
     assert!(!profile.chat_first);
     for style in [profile.transcript_style, profile.composer_style, profile.sidebar_style] {
@@ -128,9 +151,8 @@ fn profile_without_layout_or_workspace_style_keeps_the_legacy_dock() {
 
 #[test]
 fn an_empty_activity_bar_is_not_replaced_by_defaults_after_saving() {
-    let (_dir, store) = store();
     let profile = Profile { activity_bar: ActivityBarPlacement::Hidden, activity_pins: Vec::new(), ..Profile::default() };
-    let slug = store.create("No shortcuts", &profile).unwrap();
+    let (_dir, store, slug) = store_with("No shortcuts", &profile);
     let loaded = store.load(&slug).unwrap();
     assert_eq!(loaded.activity_bar, ActivityBarPlacement::Hidden);
     assert!(loaded.activity_pins.is_empty());
@@ -146,14 +168,12 @@ fn load_errors_validate_version_slug_and_disk() {
     }
 
     let (_dir, store) = store();
-    fs::create_dir_all(store.dir("v2")).unwrap();
-
-    fs::write(store.path("v2"), "version = 2\nname = \"Future\"\n").unwrap();
+    write_asset(store.path("v2"), "version = 3\nname = \"Future\"\n");
     let err = store.load("v2").unwrap_err();
-    assert!(err.code == Errc::Unsupported && err.msg.contains("schema version 2") && err.msg.contains("update the app"), "{err:?}");
+    assert!(err.code == Errc::Unsupported && err.message.contains("schema version 3") && err.message.contains("update the app"), "{err:?}");
 
     fs::write(store.path("v2"), "name = \"NoVersion\"\n").unwrap();
-    assert_eq!(store.load("v2").unwrap().version, 1);
+    assert_eq!(store.load("v2").unwrap().version, 2);
     fs::write(store.path("v2"), "[broken\n").unwrap();
     assert_eq!(store.load("v2").unwrap_err().code, Errc::Parse);
     assert_eq!(store.load("nope").unwrap_err().code, Errc::NotFound);
@@ -165,8 +185,7 @@ fn load_errors_validate_version_slug_and_disk() {
     assert!(store.create_from("x", &Profile::default(), "../nope").unwrap_err().code == Errc::InvalidArgument);
 
     let dir = tempfile::tempdir().unwrap();
-    let blocker = dir.path().join("blocker");
-    fs::write(&blocker, "not a directory").unwrap();
+    let blocker = omgui_fs::testing::fixture_file(dir.path().join("blocker"), "not a directory");
     let store = ProfileStore::new(blocker);
     assert!(store.create("p", &Profile::default()).is_err());
     assert!(store.create_from("q", &Profile::default(), "s").is_err());
@@ -175,15 +194,12 @@ fn load_errors_validate_version_slug_and_disk() {
 
 #[test]
 fn stamps_track_files_assets_and_changes() {
-    let (_dir, store) = store();
-    let slug = store.create("assets", &Profile::default()).unwrap();
+    let (_dir, store, slug) = store_with("assets", &Profile::default());
     let scripts = store.dir(&slug).join("scripts");
     let fonts = store.dir(&slug).join("fonts");
-    fs::create_dir_all(scripts.join("sub")).unwrap();
-    fs::create_dir_all(fonts.join("sub")).unwrap();
-    fs::write(scripts.join("play.rhai"), "print(1);").unwrap();
-    fs::write(scripts.join("sub/helper.rhai"), "fn h() {}").unwrap();
-    fs::write(fonts.join("sub/code.ttf"), b"font").unwrap();
+    write_asset(scripts.join("play.rhai"), "print(1);");
+    write_asset(scripts.join("sub/helper.rhai"), "fn h() {}");
+    write_asset(fonts.join("sub/code.ttf"), b"font");
 
     let s = store.stamps(&slug);
     assert!(s.profile.is_some());
@@ -227,22 +243,18 @@ fn stamps_track_files_assets_and_changes() {
 
 #[test]
 fn create_from_copies_assets_and_keeps_origin() {
-    let (_dir, store) = store();
-    let source = store.create("source", &complex_profile()).unwrap();
+    let (_dir, store, source) = store_with("source", &complex_profile());
     let scripts = store.dir(&source).join("scripts");
     let fonts = store.dir(&source).join("fonts");
-    fs::create_dir_all(scripts.join("sub")).unwrap();
-    fs::create_dir_all(&fonts).unwrap();
-    fs::write(scripts.join("play.rhai"), "print(1);").unwrap();
-    fs::write(scripts.join("sub/h.rhai"), "h").unwrap();
-    fs::write(fonts.join("code.otf"), b"font").unwrap();
+    write_asset(scripts.join("play.rhai"), "print(1);");
+    write_asset(scripts.join("sub/h.rhai"), "h");
+    write_asset(fonts.join("code.otf"), b"font");
 
-    let imported = { let mut p = complex_profile(); p.origin = Origin::Imported; p };
-    let slug = store.create_from("derived", &imported, &source).unwrap();
+    let slug = store.create_from("derived", &complex_profile(), &source).unwrap();
     let loaded = store.load(&slug).unwrap();
     assert_eq!(loaded.origin, Origin::Imported, "imported origin is preserved");
     assert_eq!(loaded.name.as_str(), "derived");
-    assert_eq!(loaded.buttons[3].file.as_deref(), Some(Path::new("play.rhai")));
+    assert_eq!(loaded.buttons[3].legacy.as_deref(), Some("print(1);"));
     assert_eq!(fs::read_to_string(store.dir(&slug).join("scripts/play.rhai")).unwrap(), "print(1);");
     assert_eq!(fs::read_to_string(store.dir(&slug).join("scripts/sub/h.rhai")).unwrap(), "h");
     assert_eq!(fs::read(store.dir(&slug).join("fonts/code.otf")).unwrap(), b"font");
@@ -261,21 +273,18 @@ fn create_from_copies_assets_and_keeps_origin() {
 #[test]
 fn create_from_does_not_follow_symlinks() {
     use std::os::unix::fs::symlink;
-    let (_dir, store) = store();
-    let source = store.create("source", &complex_profile()).unwrap();
-    let scripts = store.dir(&source).join("scripts");
-    fs::create_dir_all(&scripts).unwrap();
-    let secret = tempfile::tempdir().unwrap();
-    fs::write(secret.path().join("secret.txt"), "top secret").unwrap();
-    symlink(secret.path().join("secret.txt"), scripts.join("leak.txt")).unwrap();
+    let (_dir, store, source) = store_with("source", &complex_profile());
+    let scripts = omgui_fs::testing::fixture_tree(store.dir(&source).join("scripts"));
+    let (_secret, path) = omgui_fs::testing::temporary_path("secret.txt");
+    fs::write(&path, "top secret").unwrap();
+    symlink(path, scripts.join("leak.txt")).unwrap();
     let slug = store.create_from("copy", &Profile::default(), &source).unwrap();
     assert!(!store.dir(&slug).join("scripts/leak.txt").exists(), "symlinks are not copied");
 }
 
 #[test]
 fn recover_never_touches_the_active_profile() {
-    let (dir, store) = store();
-    let slug = store.create("keep", &Profile::default()).unwrap();
+    let (dir, store, slug) = store_with("keep", &Profile::default());
     let original = fs::read_to_string(store.path(&slug)).unwrap();
 
     let r1 = store.recover(&slug, &complex_profile()).unwrap();
@@ -292,23 +301,22 @@ fn recover_never_touches_the_active_profile() {
     fs::write(dir.path().join("profiles/.recovery"), "not a directory").unwrap();
     assert!(store.recover(&slug, &complex_profile()).is_err());
     assert_eq!(store.load(&slug).unwrap().name.as_str(), "keep");
-    assert!(!store.list().iter().any(|(s, _)| s == ".recovery"), "list never reports .recovery");
+    assert!(!store.list_with(None).iter().any(|(s, _)| s == ".recovery"), "list never reports .recovery");
 }
 
 #[test]
 fn manage_profiles_rename_delete_and_broken() {
     let (_dir, store) = store();
     store.create("good", &Profile::default()).unwrap();
-    fs::create_dir_all(store.dir("broken")).unwrap();
-    fs::write(store.path("broken"), "this is not toml [").unwrap();
+    write_asset(store.path("broken"), "this is not toml [");
     let active = store.create("active", &Profile::default()).unwrap();
     store.create("other", &Profile::default()).unwrap();
 
-    assert!(store.list().contains(&("broken".to_string(), "broken".to_string())));
+    assert!(store.list_with(None).contains(&("broken".to_string(), "broken".to_string())));
     assert_eq!(store.load("broken").unwrap_err().code, Errc::Parse);
 
     store.rename("good", "After").unwrap();
-    assert!(store.list().contains(&("good".to_string(), "After".to_string())));
+    assert!(store.list_with(None).contains(&("good".to_string(), "After".to_string())));
     assert!(store.rename("good", "   ").unwrap_err().code == Errc::InvalidArgument);
     assert_eq!(store.load("good").unwrap().name.as_str(), "After");
 
@@ -318,7 +326,7 @@ fn manage_profiles_rename_delete_and_broken() {
     assert!(!store.dir("broken").exists());
     store.delete("other", &active).unwrap();
     store.delete("good", &active).unwrap();
-    assert_eq!(store.list().len(), 1);
+    assert_eq!(store.list_with(None).len(), 1);
     assert!(store.delete(&active, "elsewhere").unwrap_err().code == Errc::Rejected);
     assert!(store.dir(&active).exists());
 }

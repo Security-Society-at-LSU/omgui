@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import {writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {waitFor, clickButton, clickTab, evaluate, expectPage, press, type, chooseByKeyboard, chooseFromPicker} from '../../../../tooling/driver/ui.mjs';
+import {waitFor, click, clickButton, clickTab, evaluate, expectPage, press, type, chooseByKeyboard, chooseFromPicker} from '../../../../tooling/driver/ui.mjs';
 import {protocolFrames} from '../../../../tooling/driver/fixtures/journal.mjs';
 import {selectOrchard, prepareOrchard} from './orchard.mjs';
 import {protocolLog} from '../../../../tooling/driver/fixtures/codex.mjs';
-import {interceptSessionConsent} from '../../user-tiles/verify/user-tile.mjs';
+import {interceptMessageBoxes} from '../../../../tooling/driver/message-boxes.mjs';
 
 async function exerciseProjectToolKeys(window, consent) {
   const contents = window.webContents;
@@ -54,6 +54,38 @@ async function exerciseProjectToolKeys(window, consent) {
   await clickButton(contents, 'Close Terminal', {pane: 'chat'});
 }
 
+async function exerciseLockedNavigation(contents) {
+  for (const label of ['Files', 'Session']) {
+    for (let copy = 1; copy <= 2; copy++) {
+      await clickButton(contents, 'Add tile', {pane: 'chat'});
+      await clickButton(contents, 'View', 'menu');
+      await clickButton(contents, label, 'menu');
+    }
+    await clickButton(contents, `Close ${label}`, {pane: 'chat'});
+  }
+  await clickTab(contents, 'chat');
+  await clickButton(contents, 'Arrange layout', {pane: 'chat'});
+  await clickButton(contents, 'Lock layout', 'menu');
+  await expectPage(contents, 'only second copies of Files and Session in the locked Chat stack', ({tabFor, paneFor}) =>
+    document.querySelector('.tile-workbench[data-locked="true"]') && !tabFor('files') && !tabFor('session') &&
+    paneFor('files#2') === paneFor('chat') && paneFor('session#2') === paneFor('chat'));
+
+  for (const [label, tile, view] of [
+    ['Diff', 'files#2', 'diff'], ['Files', 'files#2', 'files'], ['Session activity', 'session#2', 'activity'],
+  ]) {
+    await clickButton(contents, 'Session actions', 'main');
+    await click(contents, 'Open in', ({modelSubmenu}) => modelSubmenu('Open in'));
+    await click(contents, label, ({visible}, label) =>
+      [...document.querySelectorAll('[role="menuitem"]')].find(item => visible(item) && item.innerText === label), {
+      args: [label],
+      until: ({tabFor, paneFor, visible}, tile, view) => tabFor(tile)?.getAttribute('aria-selected') === 'true' &&
+        visible(paneFor(tile).querySelector(`.tile-view-tabs [aria-selected="true"][data-value="${view}"]`)),
+      untilArgs: [tile, view],
+    });
+    await clickTab(contents, 'chat');
+  }
+}
+
 export async function verify({fixture, journal, open, env, root}) {
   await fixture();
   await journal();
@@ -64,7 +96,10 @@ export async function verify({fixture, journal, open, env, root}) {
 }
 
 export async function run({window, electron: {dialog}}) {
-  const consent = interceptSessionConsent(dialog);
-  await selectOrchard(window);
-  return exerciseProjectToolKeys(window, consent);
+  const consent = interceptMessageBoxes(dialog);
+  try {
+    await selectOrchard(window);
+    await exerciseProjectToolKeys(window, consent);
+    await exerciseLockedNavigation(window.webContents);
+  } finally { consent.restore(); }
 }

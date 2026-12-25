@@ -1,7 +1,7 @@
-import type {ThemeSnapshot} from '../shared/theme';
+import type {ThemeSnapshot} from '../shared/api';
 
-const builtIns = {system: true, light: true, dark: true, 'omgui-aurora-glass': true};
-export const isUserTheme = (id: string) => !Object.hasOwn(builtIns, id);
+const builtIns = new Set(['system', 'light', 'dark', 'omgui-aurora-glass']);
+export const isUserTheme = (id: string) => !builtIns.has(id);
 type Choices = ThemeSnapshot['choices'];
 
 export function availableThemeId(name: string, choices: Choices) {
@@ -13,15 +13,16 @@ export function availableThemeId(name: string, choices: Choices) {
   return id;
 }
 
+function addToGroup(groups: Map<string, string[]>, group: string, key: string) {
+  const keys = groups.get(group);
+  if (keys) keys.push(key);
+  else groups.set(group, [key]);
+}
+
 export function dependentThemes(id: string, choices: Choices) {
   const affected = new Set([id]);
   const children = new Map<string, string[]>();
-  for (const choice of choices) {
-    if (!choice.extends) continue;
-    const list = children.get(choice.extends);
-    if (list) list.push(choice.id);
-    else children.set(choice.extends, [choice.id]);
-  }
+  for (const choice of choices) if (choice.extends) addToGroup(children, choice.extends, choice.id);
   for (const parent of affected) for (const child of children.get(parent) ?? []) affected.add(child);
   return choices.filter(choice => choice.id !== id && affected.has(choice.id));
 }
@@ -31,31 +32,27 @@ const recipeFields = ['bg', 'fg', 'border', 'border_width', 'radius', 'shadow', 
 const cuts = ['cut.top_left', 'cut.top_right', 'cut.bottom_left', 'cut.bottom_right'];
 const rail = ['rail.color', 'rail.width', 'rail.gap'];
 const optionalTokens = [
-  'icon.stroke', 'window.ground.fit', 'window.ground.align', 'window.ground.opacity', 'window.ground.tint',
-  'window.ground.attach', 'window.ground.min_contrast', 'window.ground.gradient.angle', 'window.ground.gradient.stops',
-  'window.ground.pattern.kind', 'window.ground.pattern.color', 'window.ground.pattern.spacing', 'window.ground.pattern.size', 'window.ground.pattern.seed',
+  'icon.stroke',
+  ...['fit', 'align', 'opacity', 'tint', 'attach', 'min_contrast', 'gradient.angle', 'gradient.stops',
+    'pattern.kind', 'pattern.color', 'pattern.spacing', 'pattern.size', 'pattern.seed'].map(field => `window.ground.${field}`),
+  ...['ui', 'title', 'heading', 'body', 'label', 'caption', 'mono'].flatMap(role =>
+    ['', '.family', '.weight', '.style', '.stretch'].map(field => `font.${role}${field}`)),
 ];
 
 export function keyGroups(values: ThemeSnapshot['values'], overrides: ThemeSnapshot['overrides']) {
   const tokens = new Map<string, string[]>();
   const recipes = new Map<string, string[]>();
   const keys = new Set([...Object.keys(values), ...Object.keys(overrides), ...optionalTokens]);
-  for (const role of ['ui', 'title', 'heading', 'body', 'label', 'caption', 'mono']) {
-    keys.add(`font.${role}`);
-    for (const field of ['family', 'weight', 'style', 'stretch']) keys.add(`font.${role}.${field}`);
-  }
   for (const key of [...keys].sort()) {
-    const recipe = /^(style\.[^.]+\.[^.]+)\.(.+)$/.exec(key);
-    const groups = recipe ? recipes : tokens;
-    const group = recipe ? recipe[1] : key.startsWith('window.ground.') ? 'window.ground' : key.split('.', 1)[0];
-    const keysInGroup = groups.get(group);
-    if (keysInGroup) keysInGroup.push(key);
-    else groups.set(group, [key]);
+    const part = /^(style\.[^.]+\.[^.]+)\.(.+)$/.exec(key)?.[1];
+    if (part) addToGroup(recipes, part, key);
+    else addToGroup(tokens, key.startsWith('window.ground.') ? 'window.ground' : key.split('.', 1)[0], key);
   }
   return {tokens, recipes};
 }
 
-export function recipeKeys(part: string, state: string, known: readonly string[]) {
+export function recipeKeys(part: string | undefined, state: string, known: readonly string[] = []) {
+  if (!part) return [];
   const prefix = `${part}.${state}.`;
   const fields = part === 'style.sidebar.list' ? rail : part === 'style.button.new_session' || part === 'style.tile.tab'
     ? [...recipeFields, ...cuts] : recipeFields;

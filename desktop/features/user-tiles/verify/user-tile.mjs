@@ -16,25 +16,6 @@ const granted = 'Session access granted.';
 const privateText = [orchard, station, interruptTurn, seedInterruptTurn].flatMap(({prompt, reply}) => [prompt, reply]);
 privateText.push(approvalTurn.prompt, approvalTurn.partial, approvalTurn.remainder.trim(), approvalTurn.command);
 
-export function interceptSessionConsent(dialog) {
-  const prompts = [];
-  let armed = false;
-  dialog.showMessageBox = (parent, options) => new Promise(resolve => {
-    const respond = response => resolve({response, checkboxChecked: false});
-    prompts.push({parent, options, respond});
-    if (!armed) respond(0);
-    armed = false;
-  });
-  return {
-    prompts,
-    arm() {
-      assert.ok(!armed, 'A native permission response is already armed');
-      armed = true;
-      return prompts.length;
-    },
-  };
-}
-
 function replaceStarter(source, original, replacement) {
   assert.ok(source.includes(original), `Expected editable starter code containing ${JSON.stringify(original)}`);
   return source.replace(original, replacement);
@@ -122,7 +103,7 @@ const instancePattern = /^user:([\w-]+):[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}
 const scriptDirectory = 'scripts/user-tiles';
 
 async function authoredScriptPath(profileDir, definition) {
-  const files = (await readdir(join(profileDir, scriptDirectory))).filter(name => name.startsWith(`${definition}-`));
+  const files = (await readdir(join(profileDir, scriptDirectory))).filter(name => name === `${definition}.ts`);
   assert.equal(files.length, 1, `Expected one backing script for ${definition}`);
   return `${scriptDirectory}/${files[0]}`;
 }
@@ -145,7 +126,7 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
   const contents = window.webContents;
   const authorClick = (label, options) => clickButton(contents, label, 'author', options);
   async function openAuthor(label) {
-    await clickButton(contents, 'Add tile', {pane: 'chat'});
+    await clickButton(contents, 'Arrange layout', {pane: 'chat'});
     await clickButton(contents, label, 'menu', {until: ({author, visible}) => visible(author)});
   }
   async function closeAuthor() {
@@ -182,12 +163,12 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
   async function createTile(starter, title, customize) {
     await startTile(starter, title);
     if (starter === 'Counter') {
-      const original = await editField('Rhai source', () => 'fn view(state, ctx) {');
+      const original = await editField('TypeScript or JavaScript source', () => 'function view(state, ctx) {');
       await expectPreview('Could not preview tile:');
-      await editField('Rhai source', () => customize(original));
+      await editField('TypeScript or JavaScript source', () => customize(original));
       await expectPreview('Tally score: 0');
     } else {
-      await editField('Rhai source', customize);
+      await editField('TypeScript or JavaScript source', customize);
     }
     await saveTile();
     await closeAuthor();
@@ -198,6 +179,7 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
   };
   async function addUserTile(pane, title) {
     await clickButton(contents, 'Add tile', {pane});
+    await clickButton(contents, 'View', 'menu');
     return clickButton(contents, title, 'menu', {until: selectedUserTile, untilArgs: [pane, title]});
   }
 
@@ -208,7 +190,7 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
   await createTile('Counter', counterTitle, source => replaceStarter(
     replaceStarter(source, 'state.count += 1;', 'state.count += 3;'), 'Count: ${state.count}', 'Tally score: ${state.count}'));
   const first = await addUserTile('chat', counterTitle);
-  const second = await addUserTile('composer', counterTitle);
+  const second = await addUserTile('files', counterTitle);
   const counterDefinition = instancePattern.exec(first)?.[1];
   assert.ok(counterDefinition, 'The first counter needs a namespaced definition and a generated instance ID');
   assert.equal(instancePattern.exec(second)?.[1], counterDefinition);
@@ -233,7 +215,7 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
   await focusWindow(window);
   await openAuthor('Manage tiles');
   await authorClick(`Edit ${counterTitle}`);
-  const previousSource = await editField('Rhai source', source => replaceStarter(source, 'Tally score:', 'Saved tally:'));
+  const previousSource = await editField('TypeScript or JavaScript source', source => replaceStarter(source, 'Tally score:', 'Saved tally:'));
   await expectPreview('Saved tally: 0');
   await screenshot(contents, 'author-preview');
   await saveTile();
@@ -255,7 +237,7 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
   await expectCount(detached.webContents, expectPage, second, 3, 'External tally');
   await screenshot(detached.webContents, 'edited-detached');
 
-  await writeFile(script, 'fn view(state, ctx) {');
+  await writeFile(script, 'function view(state, ctx) {');
   for (const [target, key] of [[contents, first], [detached.webContents, second]]) {
     await expectPage(target, 'the malformed edit to report a tile error', ({userTileFor, visible}, tile) => {
       const mount = userTileFor(tile);
@@ -282,16 +264,17 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
   await expectCount(contents, expectPage, first, 6);
   await expectCount(contents, expectPage, second, 3);
   await clickTab(contents, 'chat');
-  await clickTab(contents, 'composer');
+  await clickTab(contents, 'files');
   await selectSession(contents, orchard, station);
 
   await createTile('Read-only transcript', transcriptTitle, source => {
-    source = replaceStarter(source, 'ctx.session == () || snapshot == () || snapshot.session != ctx.session', 'snapshot == ()');
+    source = replaceStarter(source, '!snapshot || snapshot.session !== ctx.session', '!snapshot');
     source = replaceStarter(source, 'ui.text(message.role,', 'ui.text("Note from " + message.role,');
     return replaceStarter(source, 'No session transcript available.', emptyNotes);
   });
   await clickButton(contents, 'Arrange layout', {pane: 'chat'});
   await clickButton(contents, 'Split horizontally', 'menu');
+  await clickButton(contents, 'View', 'menu');
   const transcript = await clickButton(contents, transcriptTitle, 'menu', {
     until: ({name, paneFor, visible}, title) => {
       const tab = [...document.querySelectorAll('[role="tab"][data-tile^="user:"][aria-selected="true"]')]
@@ -307,19 +290,19 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
   await authorClick(`Edit ${transcriptTitle}`, {until: ({author, button, ready}) => ready(button('Grant session access', author))});
   const scriptPath = await authoredScriptPath(profileDir, transcriptDefinition);
   const transcriptScript = join(profileDir, scriptPath);
-  const heldScript = join(appData(), 'held-editor-script.rhai');
+  const heldScript = join(appData(), 'held-editor-script.ts');
   const savedSource = await readFile(transcriptScript, 'utf8');
   const savedManifest = await readFile(profile, 'utf8');
   const draftTitle = 'Unsaved transcript title';
   const draftSource = `${savedSource}\n// Unsaved transcript edit\n`;
   const reload = 'Reload tile catalog';
   await editField('Title', () => draftTitle);
-  await editField('Rhai source', () => draftSource);
+  await editField('TypeScript or JavaScript source', () => draftSource);
   await rename(transcriptScript, heldScript);
   await expectPage(contents, 'the catalog watcher to report the missing script without closing the dirty editor',
     ({author, button, field, ready, visible}, title, source, path, reload) => {
       const save = button('Save tile', author);
-      if (!visible(author) || field('Title')?.value !== title || field('Rhai source')?.value !== source ||
+      if (!visible(author) || field('Title')?.value !== title || field('TypeScript or JavaScript source')?.value !== source ||
           !save || ready(save) || button('Grant session access', author)) return false;
       const text = author.innerText;
       return /script missing/i.test(text) && text.includes(path) && ready(button(reload, author));
@@ -329,14 +312,14 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
     await screenshot(contents, `user-tile-editor-script-${state}`);
   }
   await captureRecovery('missing');
-  assert.ok(!(await readdir(join(profileDir, scriptDirectory))).some(name => name.startsWith(`${transcriptDefinition}-`)),
+  assert.ok(!(await readdir(join(profileDir, scriptDirectory))).some(name => name === `${transcriptDefinition}.ts`),
     'Catalog refresh must not recreate the script from the unsaved buffer');
 
   await rename(heldScript, transcriptScript);
   await authorClick(reload, {
     until: ({author, button, field, ready, visible}, title, source, status) => {
       const grant = button('Grant session access', author);
-      return visible(author) && field('Title')?.value === title && field('Rhai source')?.value === source &&
+      return visible(author) && field('Title')?.value === title && field('TypeScript or JavaScript source')?.value === source &&
         ready(button('Save tile', author)) && grant && !ready(grant) &&
         author.innerText.includes(status) && !/script missing/i.test(author.innerText);
     },
@@ -387,19 +370,19 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
     hide: [station.prompt, station.reply, seedInterruptTurn.prompt, seedInterruptTurn.reply],
   });
 
-  await click(contents, 'the Message composer', ({composer}) => composer);
+  await click(contents, 'the Message editor in Chat', ({composer, paneFor}) => paneFor('chat')?.contains(composer) && composer);
   await typeMessage(contents, seedInterruptTurn.prompt);
-  await clickButton(contents, 'Send', {pane: 'composer'}, {until: ({userTileFor}, key, reply) =>
+  await clickButton(contents, 'Send', {pane: 'chat'}, {until: ({userTileFor}, key, reply) =>
     userTileFor(key)?.textContent.includes(reply), untilArgs: [transcript, seedInterruptTurn.reply]});
   await expectNotes(contents, expectPage, transcript, {
     show: [orchard.reply, seedInterruptTurn.prompt, seedInterruptTurn.reply], hide: [station.prompt, station.reply],
   });
-  await clickButton(contents, 'Interrupt', {pane: 'composer'}, {until: ({button, composer, hasMessage, paneFor, ready}, reply) =>
-    hasMessage(reply) && ready(composer) && !button('Interrupt', paneFor('composer') ?? null), untilArgs: [seedInterruptTurn.reply]});
+  await clickButton(contents, 'Interrupt', {pane: 'chat'}, {until: ({button, composer, hasMessage, paneFor, ready}, reply) =>
+    hasMessage(reply) && ready(composer) && !button('Interrupt', paneFor('chat') ?? null), untilArgs: [seedInterruptTurn.reply]});
 
   await selectSession(contents, station, orchard);
   await expectNotes(contents, expectPage, transcript, {show: [station.prompt, station.reply], hide: [orchard.prompt, orchard.reply]});
-  await clickButton(contents, 'New session', 'nav', {until: ({headingIs}) => headingIs('New session')});
+  await clickButton(contents, 'New session', 'nav', {until: ({composer, ready, main}) => ready(composer) && !main.querySelector('.chat-header')});
   await expectNotes(contents, expectPage, transcript, {empty: true});
   await selectSession(contents, orchard, station);
   await expectNotes(contents, expectPage, transcript, {show: [orchard.reply], hide: [station.prompt, station.reply]});
@@ -408,10 +391,10 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
   await expectNotes(contents, expectPage, transcript, {empty: true, allow: false});
   assert.equal(consent.prompts.length, 2, 'Revocation must not require native confirmation');
 
-  const fixture = await readFile(new URL('../../../../crates/omgui-tile-api/tests/fixtures/v1/checklist/tile.rhai', import.meta.url));
+  const fixture = await readFile(new URL('../worker/fixtures/checklist.ts.txt', import.meta.url));
   const promptsBeforeChecklist = consent.prompts.length;
   await startTile('Counter', checklistTitle);
-  await editField('Rhai source', () => fixture.toString('utf8'));
+  await editField('TypeScript or JavaScript source', () => fixture.toString('utf8'));
   await expectChecklist(contents, expectPage, null);
   assert.equal(await evaluate(contents, ({field}) => field('Request read-only session access')?.checked), false,
     'The local checklist should not request session access');
@@ -421,8 +404,8 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
     'The saved local checklist should have no session permission controls');
   await closeAuthor();
 
-  const pane = await expectPage(contents, 'the composer pane ID', ({paneFor}) => paneFor('composer')?.dataset.pane);
-  const instance = await addUserTile('composer', checklistTitle);
+  const pane = await expectPage(contents, 'the Files pane ID', ({paneFor}) => paneFor('files')?.dataset.pane);
+  const instance = await addUserTile('files', checklistTitle);
   const checklist = {instance, pane};
   const checklistDefinition = instancePattern.exec(instance)?.[1];
   assert.ok(checklistDefinition && checklistDefinition !== counterDefinition && checklistDefinition !== transcriptDefinition,
@@ -457,10 +440,10 @@ export async function exerciseUserTiles(window, BrowserWindow, consent, ui) {
   await clickButton(contents, 'Add', {userTile: instance}, checklistState(checklist, [...afterEnter, [pointerItem, 'normal']]));
   await clickButton(contents, pointerItem, {userTile: instance}, checklistState(checklist, completedChecklist));
 
-  await clickTab(contents, 'composer', {
+  await clickTab(contents, 'files', {
     until: ({paneFor, userTileFor, visible}, {instance, pane}) => {
-      const composerPane = paneFor('composer');
-      return composerPane?.dataset.pane === pane && composerPane.dataset.activeTile === 'composer' && !visible(userTileFor(instance));
+      const filesPane = paneFor('files');
+      return filesPane?.dataset.pane === pane && filesPane.dataset.activeTile === 'files' && !visible(userTileFor(instance));
     }, untilArgs: [checklist]});
   await clickTab(contents, instance, checklistState(checklist, completedChecklist));
   assert.equal(consent.prompts.length, promptsBeforeChecklist, 'Authoring and using a local checklist must not prompt for access');

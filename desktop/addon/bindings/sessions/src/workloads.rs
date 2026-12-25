@@ -1,0 +1,754 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+use std::time::Instant;
+
+use napi::{Error, Result};
+use napi_derive::napi;
+use crate::SessionHandle;
+use omgui_harness_api::{SessionState, workspace::LaunchAdmissionStatus};
+use omgui_core_api::{CallStatus, Dom, ElementKind, MessageStatus, TurnStatus, attr};
+use omgui_session::rewind::recovery_block;
+use omgui_util_api::LockExt;
+use omgui_id::random_hex;
+use omgui_util_api::text::ellipsize;
+use omgui_workload::{
+    Control, Group, Limits, Owner, PressureScope, PressureState, PressureStatus,
+    Protection, Snapshot, Usage,
+};
+use serde::{Serialize, Serializer, ser::SerializeStruct};
+
+use crate::Lease;
+use omgui_napi::{blocking, fail_if, Operation, invalid, operation_error};
+
+const MAX_STOP_TICKETS: usize = 32;
+const MAX_TITLE_CHARS: usize = 60;
+const WORKING_LABEL: &str = "Working…";
+const THINKING_LABEL: &str = "Thinking…";
+
+static MONOTONIC_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+pub(super) struct StopTicket {
+    token: String,
+    owner: Owner,
+    order: u64,
+    issued: Instant,
+}
+
+const STOP_TICKET_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+enum ExportProtection<'a> {
+    Active { limits: Limits },
+    Unavailable { reason: &'a str },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+enum ExportOwner<'a> {
+    Session {
+        session_id: &'a str,
+        title: Option<&'a str>,
+    },
+    Terminal {
+        terminal_id: String,
+        label: &'a str,
+    },
+    Job {
+        label: &'a str,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum GroupStatus {
+    Running,
+    Working,
+    Waiting,
+    Idle,
+    Paused,
+    Exited,
+}
+
+struct ExportGroup<'a> {
+    group: &'a Group,
+    session: Option<&'a SessionMeta>,
+    protected: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkloadSnapshotReport<'a> {
+    sampled_ms: u64,
+    sampled_at_unix_ms: u64,
+    protection: ExportProtection<'a>,
+    #[serde(serialize_with = "serialize_pressure")]
+    pressure: PressureStatus,
+    #[serde(serialize_with = "serialize_admission")]
+    admission: Option<LaunchAdmissionStatus>,
+    largest_group_id: Option<String>,
+    total: Usage,
+    groups: Vec<ExportGroup<'a>>,
+    recent_memory: Vec<omgui_workload::MemorySample>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StopTicketResponse {
+    ticket: String,
+    group_id: String,
+    label: String,
+}
+
+#[derive(Default)]
+struct SessionMeta {
+    title: Option<String>,
+    active_groups: usize,
+    rewind_blocked: bool,
+    activity: Option<(GroupStatus, String)>,
+}
+
+fn monotonic_ms() -> u64 {
+    u64::try_from(MONOTONIC_EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn parse_group_id(raw: &str) -> Result<u64> {
+    crate::decimal_id(raw).filter(|id| *id != 0).ok_or_else(|| invalid("Invalid workload group ID"))
+}
+
+fn validate_stop_ticket(raw: &str) -> Result<()> {
+    omgui_napi::invalid_if(!omgui_napi::valid_hex_token(raw, 32), "Invalid workload stop confirmation")
+}
+
+fn clean_title(dom: &Dom, session_id: &str) -> Option<String> {
+    omgui_core_api::session::title(dom).filter(|title| title != session_id)
+}
+
+fn dom_activity(dom: &Dom) -> Option<(GroupStatus, String)> {
+    let turn = dom.turns().next_back()?;
+    match turn.str_attr(attr::STATUS).and_then(TurnStatus::parse) {
+        Some(TurnStatus::Running) => {}
+        Some(TurnStatus::Waiting) => return Some((GroupStatus::Waiting, "Waiting for input".into())),
+        _ => return None,
+    }
+    let label = turn.children.iter().rev().filter_map(|id| dom.get(*id)).find_map(|node| {
+        let status = node.str_attr(attr::STATUS)?;
+        match node.kind {
+            ElementKind::Call if status == CallStatus::Running.as_str() => {
+                let title = node.str_attr(attr::TITLE).and_then(|s| s.lines().next()).map(str::trim).filter(|s| !s.is_empty());
+                let cut = ellipsize(title.or(node.str_attr(attr::TOOL)).unwrap_or_default(), MAX_TITLE_CHARS - 1);
+                Some(format!("{}…", cut.trim_end_matches(['…', '.', ' '])))
+            }
+            ElementKind::Message if status == MessageStatus::Streaming.as_str() =>
+                Some(if node.is_thinking() { THINKING_LABEL } else { WORKING_LABEL }.to_owned()),
+            _ => None,
+        }
+    });
+    Some((GroupStatus::Working, label.unwrap_or_else(|| WORKING_LABEL.to_owned())))
+}
+
+fn session_meta(app: &SessionHandle, id: &str) -> SessionMeta {
+    let (title, activity, rewind_blocked) = crate::with_session_dom(app.library(), id, |dom| {
+        (clean_title(dom, id), dom_activity(dom), recovery_block(dom).ok().flatten().is_some())
+    }).unwrap_or_default();
+    let activity = app.binding(id).and_then(|session| {
+        let state = session.state();
+        if state == SessionState::Closed { return None; }
+        let busy = state == SessionState::Running || session.has_pending_input();
+        if activity.is_some() { return activity; }
+        Some(if busy { (GroupStatus::Working, "Working".into()) } else { (GroupStatus::Idle, "Idle".into()) })
+    });
+    SessionMeta { title, rewind_blocked: activity.is_some() && rewind_blocked, activity, active_groups: 0 }
+}
+
+fn group_label(owner: &Owner, session_title: Option<&str>) -> String {
+    match owner {
+        Owner::Session(id) => match session_title {
+            Some(title) => format!("Session: {title} ({id})"),
+            None => format!("Session: {id}"),
+        },
+        Owner::Terminal { id, label } => format!("Terminal {id}: {label}"),
+        Owner::Job(label) => format!("Job: {label}"),
+    }
+}
+
+impl Serialize for ExportGroup<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let group = self.group;
+        let title = self.session.and_then(|meta| meta.title.as_deref());
+        let owner = match &group.owner {
+            Owner::Session(session_id) => ExportOwner::Session { session_id, title },
+            Owner::Terminal { id, label } => ExportOwner::Terminal { terminal_id: id.to_string(), label },
+            Owner::Job(label) => ExportOwner::Job { label },
+        };
+        let live = self.session.filter(|meta| meta.active_groups == 1 && meta.activity.is_some());
+        let (state, detail) = if group.paused {
+            (GroupStatus::Paused, "Paused")
+        } else if group.usage.tasks == 0 {
+            (GroupStatus::Exited, crate::platform::workload::EMPTY_GROUP)
+        } else if let Some((state, detail)) = live.and_then(|meta| meta.activity.as_ref()) {
+            (*state, detail.as_str())
+        } else {
+            (GroupStatus::Running, "Running")
+        };
+        let active = self.protected && group.usage.tasks > 0;
+        let terminal = active && crate::platform::workload::TERMINAL_SIGNALS && matches!(group.owner, Owner::Terminal { .. });
+        let interrupt = active && !group.paused && live.is_some_and(|meta| !meta.rewind_blocked);
+        let mut out = serializer.serialize_struct("ExportGroup", 11)?;
+        out.serialize_field("id", &group.id.to_string())?;
+        out.serialize_field("owner", &owner)?;
+        out.serialize_field("label", &group_label(&group.owner, title))?;
+        out.serialize_field("state", &state)?;
+        out.serialize_field("stateDetail", detail)?;
+        out.serialize_field("paused", &group.paused)?;
+        out.serialize_field("canInterrupt", &interrupt)?;
+        out.serialize_field("canPause", &(terminal && !group.paused))?;
+        out.serialize_field("canResume", &(terminal && group.paused))?;
+        out.serialize_field("canStop", &active)?;
+        out.serialize_field("usage", &group.usage)?;
+        out.end()
+    }
+}
+
+fn serialize_admission<S: Serializer>(status: &Option<LaunchAdmissionStatus>, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    let Some(status) = status else { return serializer.serialize_none() };
+    let mut out = serializer.serialize_struct("ExportAdmission", 6)?;
+    out.serialize_field("delegates", &status.queued.delegates)?;
+    out.serialize_field("launchReviews", &status.queued.launch_reviews)?;
+    out.serialize_field("jamAgents", &status.queued.extension_agents)?;
+    out.serialize_field("jamPrograms", &status.queued.extension_programs)?;
+    out.serialize_field("recovering", &status.recovering)?;
+    out.serialize_field("shadowWouldDefer", &status.shadow_would_defer)?;
+    out.end()
+}
+
+fn serialize_pressure<S: Serializer>(pressure: &PressureStatus, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    let finite = |value: Option<f64>| value.filter(|number| number.is_finite());
+    let available = pressure.available || pressure.state != PressureState::Normal;
+    let cgroup = &pressure.signals.cgroup;
+    let psi = |scope, readings: &omgui_workload::PressureReadings| {
+        let some = finite(readings.memory_some_avg10_pct);
+        let full = finite(readings.memory_full_avg10_pct);
+        (some.is_some() || full.is_some()).then_some((Some(scope), some, full))
+    };
+    let (psi_scope, some, full) = pressure.signals.cgroup_scope.and_then(|scope| psi(scope, cgroup))
+        .or_else(|| psi(PressureScope::Host, &pressure.signals.host)).unwrap_or_default();
+    let mut out = serializer.serialize_struct("ExportPressure", 18)?;
+    out.serialize_field("available", &available)?;
+    out.serialize_field("state", &pressure.state)?;
+    out.serialize_field("enforce", &pressure.enforce)?;
+    out.serialize_field("sampleSeq", &pressure.sample_seq)?;
+    out.serialize_field("sampledAtUnixMs", &pressure.sampled_at_unix_ms)?;
+    out.serialize_field("hostHeadroomPct", &finite(pressure.signals.host.memory_headroom_pct))?;
+    out.serialize_field("cgroupHeadroomPct", &finite(cgroup.memory_headroom_pct))?;
+    out.serialize_field("psiScope", &psi_scope)?;
+    out.serialize_field("memorySomeAvg10Pct", &some)?;
+    out.serialize_field("memoryFullAvg10Pct", &full)?;
+    out.serialize_field("memoryCurrentBytes", &cgroup.memory_current_bytes)?;
+    out.serialize_field("memoryHighBytes", &cgroup.memory_high_bytes)?;
+    out.serialize_field("swapCurrentBytes", &cgroup.swap_current_bytes)?;
+    out.serialize_field("swapMaxBytes", &cgroup.swap_max_bytes)?;
+    out.serialize_field("memoryHighEvents", &cgroup.memory_high_events)?;
+    out.serialize_field("memoryHighDelta", &cgroup.memory_high_delta)?;
+    out.serialize_field("oomKillCount", &cgroup.oom_kill_count)?;
+    out.serialize_field("lastReason", &pressure.last_transition.map(|transition| transition.reason))?;
+    out.end()
+}
+
+fn index_sessions(groups: &[Group], mut lookup: impl FnMut(&str) -> SessionMeta) -> HashMap<&str, SessionMeta> {
+    let mut sessions = HashMap::new();
+    for group in groups {
+        if let Owner::Session(id) = &group.owner {
+            let meta = sessions.entry(id.as_str()).or_insert_with(|| lookup(id));
+            meta.active_groups += usize::from(group.usage.tasks > 0);
+        }
+    }
+    sessions
+}
+
+fn build_report<'a>(
+    sampled_ms: u64,
+    sampled_at_unix_ms: u64,
+    snapshot: &'a Snapshot,
+    pressure: PressureStatus,
+    admission: Option<LaunchAdmissionStatus>,
+    sessions: &'a HashMap<&str, SessionMeta>,
+) -> WorkloadSnapshotReport<'a> {
+    let protected = matches!(snapshot.protection, Protection::Active(_));
+    let mut groups: Vec<_> = snapshot.groups.iter().map(|group| {
+        let session = match &group.owner {
+            Owner::Session(id) => sessions.get(id.as_str()),
+            _ => None,
+        };
+        ExportGroup { group, session, protected }
+    }).collect();
+    groups.sort_unstable_by_key(|item| item.group.id);
+    WorkloadSnapshotReport {
+        sampled_ms,
+        sampled_at_unix_ms,
+        protection: match &snapshot.protection {
+            Protection::Active(limits) => ExportProtection::Active { limits: *limits },
+            Protection::Unavailable(reason) => ExportProtection::Unavailable { reason },
+        },
+        pressure,
+        admission,
+        largest_group_id: snapshot.largest_workload().map(|group| group.id.to_string()),
+        total: snapshot.total,
+        groups,
+        recent_memory: omgui_workload::recent_memory(),
+    }
+}
+
+fn active_group_from_snapshot(snapshot: &Snapshot, id: u64) -> Result<&Group> {
+    fail_if(!matches!(snapshot.protection, Protection::Active(_)), "Local process protection is not active")?;
+    snapshot
+        .groups
+        .iter()
+        .find(|group| group.id == id && group.usage.tasks > 0)
+        .ok_or_else(|| Error::from_reason("This workload has already exited"))
+}
+
+#[napi]
+pub(crate) async fn process_manager_snapshot(data_dir: String) -> Result<String> {
+    let lease = Lease::acquire(data_dir).await?;
+    let app = lease.app().cloned();
+    drop(lease);
+    blocking(move || {
+        let sampled_ms = monotonic_ms();
+        let sampled_at_unix_ms = u64::try_from(omgui_util_api::time::now_ms().max(0)).unwrap_or(0);
+        let snapshot = omgui_workload::snapshot();
+        let pressure = omgui_workload::pressure_status();
+        let sessions = app.as_ref().map(|app| index_sessions(&snapshot.groups, |id| session_meta(app, id))).unwrap_or_default();
+        let admission = app.as_ref().map(|app| app.launch_admission_status());
+        let report = build_report(
+            sampled_ms,
+            sampled_at_unix_ms,
+            &snapshot,
+            pressure,
+            admission,
+            &sessions,
+        );
+        serde_json::to_string(&report).operation("Serialize workload snapshot")
+    })
+    .await
+}
+
+#[napi]
+pub(crate) async fn process_manager_interrupt(data_dir: String, group_id: String) -> Result<()> {
+    let id = parse_group_id(&group_id)?;
+    let lease = Lease::acquire(data_dir).await?;
+    let app = lease.app().ok_or_else(|| Error::from_reason("No active workspace sessions are running"))?;
+    let running_app = app.clone();
+    let (session_id, binding) = blocking(move || {
+        let snapshot = omgui_workload::snapshot();
+        let group = active_group_from_snapshot(&snapshot, id)?;
+        fail_if(group.paused, "Cannot interrupt a paused workload")?;
+        let Owner::Session(session_id) = &group.owner else {
+            return Err(Error::from_reason(
+                "Interrupt is only supported for active local sessions",
+            ));
+        };
+        let mut live = snapshot.groups.iter().filter(|other| other.usage.tasks > 0 && other.owner == group.owner);
+        fail_if(live.nth(1).is_some(),
+            "Multiple workload groups share this session; interrupt it from chat or stop a specific group")?;
+        fail_if(matches!(crate::with_session_dom(running_app.library(), session_id, recovery_block), Ok(Ok(Some(_)))),
+            "Resolve the pending recovery on this session before interrupting")?;
+        let binding = running_app.binding(session_id).ok_or_else(|| crate::not_running(session_id))?;
+        Ok((session_id.clone(), binding))
+    })
+    .await?;
+    app
+        .interrupt_bound(&session_id, &binding)
+        .await.operation("Interrupt workload")
+}
+
+#[napi]
+pub(crate) async fn process_manager_pause(data_dir: String, group_id: String) -> Result<()> {
+    control_group(data_dir, group_id, Command::Pause).await
+}
+
+#[napi]
+pub(crate) async fn process_manager_resume(data_dir: String, group_id: String) -> Result<()> {
+    control_group(data_dir, group_id, Command::Resume).await
+}
+
+enum Command {
+    Pause,
+    Resume,
+    Stop(String),
+}
+
+async fn control_group(data_dir: String, group_id: String, command: Command) -> Result<()> {
+    let id = parse_group_id(&group_id)?;
+    if let Command::Stop(ticket) = &command { validate_stop_ticket(ticket)?; }
+    let workspace = Lease::acquire(data_dir).await?;
+    blocking(move || {
+        let lease = workspace;
+        let expected = match &command {
+            Command::Stop(ticket) => Some(lease.resources.stop_tickets.locked().remove(&id)
+                .filter(|item| item.token == *ticket && item.issued.elapsed() < STOP_TICKET_TTL)
+                .ok_or_else(|| Error::from_reason("The force stop confirmation expired. Choose Force Stop again."))?),
+            _ => None,
+        };
+        let snapshot = omgui_workload::snapshot();
+        let group = active_group_from_snapshot(&snapshot, id)?;
+        let (action, verb) = if let Some(ticket) = expected {
+            fail_if(group.owner != ticket.owner, "This workload was replaced. Refresh before stopping it.")?;
+            (Control::Kill, "Force stop")
+        } else {
+            fail_if(!matches!(group.owner, Owner::Terminal { .. }), "Only local terminals can be paused or resumed")?;
+            if matches!(command, Command::Pause) {
+                fail_if(group.paused, "This terminal is already paused")?;
+                (Control::Pause, "Pause")
+            } else {
+                fail_if(!group.paused, "This terminal is not paused")?;
+                (Control::Resume, "Resume")
+            }
+        };
+        omgui_workload::control(id, action)
+            .map_err(|error| operation_error(&format!("{verb} workload (group #{id})"), error))
+    }).await
+}
+
+#[napi]
+pub(crate) async fn process_manager_request_stop(
+    data_dir: String,
+    group_id: String,
+) -> Result<String> {
+    let id = parse_group_id(&group_id)?;
+    let lease = Lease::acquire(data_dir).await?;
+    let app = lease.app().cloned();
+    let pending = lease.resources;
+    drop(lease.workspace);
+    blocking(move || {
+        let snapshot = omgui_workload::snapshot();
+        let group = active_group_from_snapshot(&snapshot, id)?;
+        let title = match (&group.owner, app.as_ref()) {
+            (Owner::Session(session_id), Some(app)) => {
+                crate::with_session_dom(app.library(), session_id, |dom| clean_title(dom, session_id)).ok().flatten()
+            }
+            _ => None,
+        };
+        let label = group_label(&group.owner, title.as_deref());
+        let ticket = random_hex(16);
+        let order = pending.next_stop.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            let active: HashSet<_> = snapshot.groups.iter().map(|g| g.id).collect();
+            let mut tickets = pending.stop_tickets.locked();
+            tickets.retain(|group, entry| *group != id && active.contains(group) && entry.token != ticket);
+            if tickets.len() >= MAX_STOP_TICKETS
+                && let Some((&oldest, _)) = tickets.iter().min_by_key(|(_, item)| item.order)
+            {
+                tickets.remove(&oldest);
+            }
+            tickets.insert(id, StopTicket {
+                token: ticket.clone(), owner: group.owner.clone(), order, issued: Instant::now(),
+            });
+        }
+        serde_json::to_string(&StopTicketResponse {
+            ticket,
+            group_id: id.to_string(),
+            label,
+        }).operation("Serialize stop confirmation")
+    })
+    .await
+}
+
+#[napi]
+pub(crate) async fn process_manager_confirm_stop(
+    data_dir: String,
+    group_id: String,
+    ticket: String,
+) -> Result<()> {
+    control_group(data_dir, group_id, Command::Stop(ticket)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use napi::Status;
+    use omgui_napi::test_host::{expect_message, with_workspace};
+    use omgui_core_api::writer::DomWriter;
+    use omgui_core::MemorySink;
+    use omgui_workload::{
+        PressureReason, PressureReadings, PressureSignals, PressureThresholds, PressureTransition,
+    };
+
+    fn sample_pressure(state: PressureState, enforce: bool, available: bool) -> PressureStatus {
+        let readings = |some, full, headroom| PressureReadings {
+            memory_some_avg10_pct: Some(some),
+            memory_full_avg10_pct: Some(full),
+            memory_headroom_pct: Some(headroom),
+            ..PressureReadings::default()
+        };
+        PressureStatus {
+            state,
+            enforce,
+            available,
+            sample_seq: 7,
+            sampled_at_unix_ms: Some(1_700_000_000_000),
+            signals: PressureSignals {
+                host: readings(1.5, 0.25, 42.5),
+                cgroup: readings(2.0, 0.5, 60.0),
+                cgroup_scope: Some(PressureScope::Omgui),
+            },
+            thresholds: PressureThresholds::default(),
+            last_transition: Some(PressureTransition {
+                from: PressureState::Normal,
+                to: state,
+                scope: Some(PressureScope::Omgui),
+                reason: PressureReason::SustainedMemoryPressure,
+                condition_duration_s: 10,
+                sample_seq: 7,
+                at_unix_ms: 1_700_000_000_000,
+                observed: PressureSignals::default(),
+            }),
+        }
+    }
+
+    #[test]
+    fn exports_reclaim_even_without_kernel_oom_kills() {
+        let mut status = sample_pressure(PressureState::Hold, true, true);
+        status.last_transition.as_mut().unwrap().reason = PressureReason::SustainedWorkloadReclaim;
+        let readings = &mut status.signals.cgroup;
+        readings.memory_current_bytes = Some(14_000);
+        readings.memory_high_bytes = Some(13_800);
+        readings.swap_current_bytes = Some(2_159);
+        readings.swap_max_bytes = Some(2_160);
+        readings.memory_high_events = Some(2_312_276);
+        readings.memory_high_delta = Some(81);
+        readings.oom_kill_count = Some(0);
+        let json = serialize_pressure(&status, serde_json::value::Serializer).unwrap();
+        assert_eq!(json["sampleSeq"], 7);
+        assert_eq!(json["sampledAtUnixMs"], 1_700_000_000_000u64);
+        assert_eq!(json["enforce"], true);
+        assert_eq!(json["hostHeadroomPct"], 42.5);
+        assert_eq!(json["cgroupHeadroomPct"], 60.0);
+        assert_eq!(json["lastReason"], "sustained_workload_reclaim");
+        assert_eq!(json["psiScope"], "omgui");
+        assert_eq!(json["memoryCurrentBytes"], 14_000);
+        assert_eq!(json["memoryHighBytes"], 13_800);
+        assert_eq!(json["swapCurrentBytes"], 2_159);
+        assert_eq!(json["swapMaxBytes"], 2_160);
+        assert_eq!(json["memoryHighEvents"], 2_312_276);
+        assert_eq!(json["memoryHighDelta"], 81);
+        assert_eq!(json["oomKillCount"], 0);
+    }
+
+    #[test]
+    fn exports_psi_from_one_scope_even_when_a_reading_is_missing() {
+        let mut status = sample_pressure(PressureState::Watch, true, true);
+        status.signals.cgroup.memory_full_avg10_pct = None;
+        let partial = serialize_pressure(&status, serde_json::value::Serializer).unwrap();
+        assert_eq!(partial["psiScope"], "omgui");
+        assert_eq!(partial["memorySomeAvg10Pct"], 2.0);
+        assert_eq!(partial.get("memoryFullAvg10Pct"), Some(&serde_json::Value::Null));
+
+        status.signals.cgroup.memory_some_avg10_pct = None;
+        let fallback = serialize_pressure(&status, serde_json::value::Serializer).unwrap();
+        assert_eq!(fallback["psiScope"], "host");
+        assert_eq!(fallback["memorySomeAvg10Pct"], 1.5);
+        assert_eq!(fallback["memoryFullAvg10Pct"], 0.25);
+        status.signals.host.memory_some_avg10_pct = Some(f64::NAN);
+        status.signals.host.memory_full_avg10_pct = None;
+        let missing = serialize_pressure(&status, serde_json::value::Serializer).unwrap();
+        for field in ["psiScope", "memorySomeAvg10Pct", "memoryFullAvg10Pct"] {
+            assert_eq!(missing.get(field), Some(&serde_json::Value::Null));
+        }
+    }
+
+    #[test]
+    fn validates_group_ids_and_stop_tickets() {
+        assert_eq!(parse_group_id("1").unwrap(), 1);
+        assert_eq!(parse_group_id("18446744073709551615").unwrap(), u64::MAX);
+        for bad in ["", "0", "01", "-1", "+1", "1\n", "12a", "18446744073709551616"] {
+            assert!(parse_group_id(bad).is_err(), "accepted {bad:?}");
+        }
+        let good_ticket = "0123456789abcdef0123456789abcdef";
+        assert!(validate_stop_ticket(good_ticket).is_ok());
+        for bad in ["", "short", "0123456789ABCDEF0123456789ABCDEF", "g".repeat(32).as_str()] {
+            assert!(validate_stop_ticket(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn process_controls_require_valid_groups_and_a_live_workspace() {
+        with_workspace(async |dir| {
+            expect_message(process_manager_interrupt(dir.into(), "1".into()).await, "No active workspace sessions");
+            for error in [
+                process_manager_pause(dir.into(), "01".into()).await.unwrap_err(),
+                process_manager_resume(dir.into(), "0".into()).await.unwrap_err(),
+                process_manager_request_stop(dir.into(), "18446744073709551616".into()).await.unwrap_err(),
+                process_manager_confirm_stop(dir.into(), "0".into(), "bad".into()).await.unwrap_err(),
+            ] {
+                assert_eq!(error.status, Status::InvalidArg);
+                assert!(error.reason.contains("group ID"));
+            }
+
+            omgui_napi::shutdown(dir.into()).await.unwrap();
+            expect_message(process_manager_snapshot(dir.into()).await, "workspace has shut down");
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn a_mismatched_stop_confirmation_invalidates_only_the_requested_group() {
+        with_workspace(async |dir| {
+            let pending = Lease::acquire(dir.into()).await.unwrap().resources;
+            let ticket = |token| StopTicket {
+                token,
+                owner: Owner::Job("index".into()),
+                order: pending.next_stop.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                issued: Instant::now(),
+            };
+            let first = "a".repeat(32);
+            let second = "b".repeat(32);
+            let group = u64::MAX;
+            *pending.stop_tickets.locked() = HashMap::from([
+                (group - 1, ticket(first.clone())),
+                (group, ticket(second.clone())),
+            ]);
+            let malformed = process_manager_confirm_stop(dir.into(), group.to_string(), "bad".into()).await;
+            omgui_napi::test_host::expect_invalid(malformed);
+            assert_eq!(pending.stop_tickets.locked()[&group].token, second);
+            let mismatch = process_manager_confirm_stop(dir.into(), group.to_string(), first.clone()).await;
+            let replay = process_manager_confirm_stop(dir.into(), group.to_string(), second).await;
+            for result in [mismatch, replay] {
+                expect_message(result, "confirmation expired");
+            }
+            assert_eq!(pending.stop_tickets.locked()[&(group - 1)].token, first);
+        }).await;
+    }
+
+    fn usage(tasks: u64, memory: u64, cpu_usec: u64) -> Usage {
+        Usage { tasks, memory, resident: memory / 2, cpu_usec, ..Usage::default() }
+    }
+
+    fn group(id: u64, owner: Owner, usage: Usage) -> Group {
+        Group { id, owner, usage, paused: false }
+    }
+
+    fn session(title: Option<&str>, status: GroupStatus, detail: &str) -> SessionMeta {
+        SessionMeta {
+            title: title.map(str::to_owned),
+            activity: Some((status, detail.into())),
+            ..SessionMeta::default()
+        }
+    }
+
+    fn report(
+        groups: Vec<Group>, total: Usage, limits: Limits,
+        time: u64, pressure: PressureState, mut sessions: HashMap<&str, SessionMeta>,
+    ) -> serde_json::Value {
+        let snapshot = Snapshot { protection: Protection::Active(limits), total, groups };
+        let metadata = index_sessions(&snapshot.groups, |id| sessions.remove(id).unwrap());
+        let pressure = sample_pressure(pressure, false, pressure != PressureState::Normal);
+        let report = build_report(time, 1_700_000_000_000 + time, &snapshot, pressure, None, &metadata);
+        assert!(sessions.is_empty());
+        serde_json::to_value(report).unwrap()
+    }
+
+    #[test]
+    fn maps_snapshot_groups_labels_controls_and_sorted_order() {
+        let throttled = |tasks, memory, cpu| Usage {
+            memory_throttles: 1,
+            #[cfg(windows)]
+            memory_limit_hits: 2,
+            ..usage(tasks, memory, cpu)
+        };
+        let mut terminal = group(20, Owner::Terminal { id: 4, label: "repo".into() }, usage(1, 1024, 50_000));
+        terminal.paused = true;
+        let groups = vec![
+            group(30, Owner::Job("MCP: git".into()), throttled(3, 4096, 100_000)),
+            group(10, Owner::Session("s1".into()), usage(2, 8192, 500_000)),
+            terminal,
+        ];
+        let limits = Limits {
+            tasks: 8192,
+            memory_high: 10_000_000,
+            memory_max: 12_000_000,
+            cpu_percent: 400,
+        };
+        let active = session(Some("Fix parser"), GroupStatus::Working, "cargo test…");
+        let wire = report(groups, throttled(6, 13312, 650_000), limits, 2_500, PressureState::Watch, HashMap::from([("s1", active)]));
+        assert_eq!(wire["protection"], serde_json::json!({
+            "kind": "active",
+            "limits": {"tasks": 8192, "memoryHigh": 10_000_000, "memoryMax": 12_000_000, "cpuPercent": 400}
+        }));
+        assert_eq!(wire["total"]["cpuUsec"], 650_000);
+        assert_eq!(wire["total"]["resident"], 6656);
+        assert_eq!(wire["groups"][0]["owner"]["sessionId"], "s1");
+        assert_eq!(wire["groups"][0]["owner"]["title"], "Fix parser");
+        assert_eq!(wire["groups"][1]["owner"]["terminalId"], "4");
+        assert_eq!(wire["groups"][2]["owner"]["label"], "MCP: git");
+        assert_eq!(wire["groups"][0]["usage"]["memory"], 8192);
+        assert_eq!(wire["groups"][1]["usage"]["tasks"], 1);
+        let usage = &wire["groups"][2]["usage"];
+        assert_eq!(usage["memoryThrottles"], 1);
+        assert_eq!(usage.get("memoryLimitHits").and_then(serde_json::Value::as_u64), cfg!(windows).then_some(2));
+        assert_eq!(wire["largestGroupId"], "10");
+        let expected = [
+            ("10", "Session: Fix parser (s1)", "working", "cargo test…", true, false),
+            ("20", "Terminal 4: repo", "paused", "Paused", false, !cfg!(windows)),
+            ("30", "Job: MCP: git", "running", "Running", false, false),
+        ];
+        let groups = wire["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), expected.len());
+        for (group, (id, label, state, detail, interrupt, resume)) in groups.iter().zip(expected) {
+            assert_eq!(group["id"], id);
+            assert_eq!(group["label"], label);
+            assert_eq!(group["state"], state);
+            assert_eq!(group["stateDetail"], detail);
+            assert_eq!(group["canInterrupt"], interrupt);
+            assert_eq!(group["canResume"], resume);
+            assert_eq!(group["canStop"], true);
+            assert_eq!(group["canPause"], false);
+        }
+        assert_eq!(wire.get("admission"), Some(&serde_json::Value::Null));
+        assert_eq!(wire["pressure"]["available"], true);
+        assert_eq!(wire["pressure"]["state"], "watch");
+        assert_eq!(wire["pressure"]["memorySomeAvg10Pct"], 2.0);
+    }
+
+    #[test]
+    fn duplicate_session_groups_and_rewind_blocks_disable_scoped_interrupt() {
+        let groups = [(1, "dup"), (2, "dup"), (3, "blocked")]
+            .into_iter()
+            .map(|(id, session)| group(id, Owner::Session(session.into()), usage(1, 0, 0)))
+            .collect();
+        let mut blocked = session(Some("Rewinding"), GroupStatus::Idle, "Idle");
+        blocked.rewind_blocked = true;
+        let sessions = HashMap::from([
+            ("dup", session(None, GroupStatus::Working, "Working…")),
+            ("blocked", blocked),
+        ]);
+        let report = report(groups, Usage::default(), Limits::default(), 100, PressureState::Normal, sessions);
+        assert_eq!(report["groups"][0]["canInterrupt"], false);
+        assert_eq!(report["groups"][0]["state"], "running");
+        assert_eq!(report["groups"][2]["canInterrupt"], false);
+        assert_eq!(report["groups"][2]["canStop"], true);
+    }
+
+    #[test]
+    fn derives_session_title_and_activity_from_dom() {
+        let sink = MemorySink::new();
+        let w = DomWriter::new(&sink).at(1);
+        let (root, turn) = crate::fixtures::turn(&w, "s-dom", "omp", "local", TurnStatus::Running);
+        crate::fixtures::message(w, turn, omgui_core_api::Role::User, "Investigate memory pressure");
+        let call = crate::fixtures::call(w, turn, "bash", [
+            (attr::TITLE, "cargo check".into()), (attr::STATUS, CallStatus::Running.into()),
+        ]);
+        let title = || sink.with_dom(|dom| clean_title(dom, "s-dom"));
+        let expect_activity = |status, detail: &str| {
+            assert_eq!(sink.with_dom(dom_activity), Some((status, detail.to_owned())), "{status:?}");
+        };
+        assert_eq!(title(), Some("Investigate memory pressure".into()));
+        expect_activity(GroupStatus::Working, "cargo check…");
+        w.set(root, attr::TITLE, " s-dom ").unwrap();
+        assert_eq!(title(), None);
+        w.set(call, attr::STATUS, CallStatus::Done).unwrap();
+        w.set(turn, attr::STATUS, TurnStatus::Waiting).unwrap();
+        expect_activity(GroupStatus::Waiting, "Waiting for input");
+        w.set(turn, attr::STATUS, TurnStatus::Done).unwrap();
+        assert_eq!(sink.with_dom(dom_activity), None);
+    }
+}

@@ -1,6 +1,6 @@
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import ts from 'typescript';
+import ts from '@typescript/typescript6';
 
 export const scriptFile = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 export const fixtureFile = /^desktop\/(?:features\/[^/]+\/|(?!features\/))(?:.*\/)?(?:__fixtures__|fixtures)\//;

@@ -1,0 +1,662 @@
+use omgui_journal::agent_run::{Activity, RunDetails, RunResult, RunRetry, RunTool, transcript_ref};
+use omgui_core_api::{CallStatus, Dom, ElementKind, JobKind, JobStatus, Node, attr};
+use omgui_core_api::NodeId;
+use omgui_core_api::schema::native_attr::OMP_FULL_OUTPUT;
+use serde::{Deserialize, Serialize};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+const TITLE_CHARS: usize = 240;
+const PREVIEW_CHARS: usize = 200;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentPresence {
+    #[default]
+    Live,
+    Idle,
+    Asleep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildSessionState {
+    Busy,
+    Idle,
+    Starting,
+    Asleep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActivityTone {
+    Accent,
+    Ok,
+    Warn,
+    Danger,
+    Muted,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_short: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_percent: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDetailField {
+    pub label: String,
+    pub value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDetailSection {
+    pub title: String,
+    pub fields: Vec<AgentDetailField>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDetailsView {
+    pub sections: Vec<AgentDetailSection>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    pub presence: AgentPresence,
+    pub pending: bool,
+    pub waiting_for_input: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegated_access: Option<String>,
+    pub can_open: bool,
+    pub can_open_session: bool,
+    pub has_transcript: bool,
+    pub can_detach: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<AgentSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<AgentDetailsView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FullOutputRef {
+    Result { #[serde(rename = "callId")] call_id: String },
+    Unavailable { status: FullOutputStatus },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FullOutputStatus {
+    Unavailable,
+}
+
+pub fn full_output_ref(dom: &Dom, call: &Node) -> Option<FullOutputRef> {
+    let root = dom.root()?;
+    let session = root.str_attr(attr::ID)?;
+    let result = dom.children_of_kind(call.id, ElementKind::Result).next_back()?;
+    let spill = omp_bash_result(dom, result)?;
+    Some(if spill.is_empty() {
+        FullOutputRef::Unavailable { status: FullOutputStatus::Unavailable }
+    } else {
+        FullOutputRef::Result { call_id: format!("{session}:{}", result.id.0) }
+    })
+}
+
+pub fn omp_bash_result<'a>(dom: &Dom, result: &'a Node) -> Option<&'a str> {
+    let root = dom.root()?;
+    let call = dom.get(result.parent)?;
+    if root.str_attr(attr::HARNESS) != Some("omp") || result.kind != ElementKind::Result
+        || call.kind != ElementKind::Call || call.str_attr(attr::TOOL) != Some("bash")
+        || !matches!(call.str_attr(attr::STATUS).and_then(CallStatus::parse), Some(CallStatus::Done | CallStatus::Error)) {
+        return None;
+    }
+    let marker = result.str_attr(OMP_FULL_OUTPUT)?;
+    let spill = root.str_attr(attr::NATIVE_ID).and_then(|id| marker.strip_prefix(id))
+        .and_then(|suffix| suffix.strip_prefix(':')).unwrap_or_default();
+    Some(spill)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobItem<T> {
+    pub node_id: u64,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_title: Option<String>,
+    pub status_label: String,
+    pub tone: ActivityTone,
+    pub running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<i64>,
+    pub detached: bool,
+    pub waiting_on: bool,
+    pub can_stop: bool,
+    pub output: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_preview: Option<String>,
+    #[serde(flatten)]
+    pub extra: T,
+}
+
+impl<T> std::ops::Deref for JobItem<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T { &self.extra }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_output: Option<FullOutputRef>,
+}
+
+pub type AgentItem = JobItem<AgentInfo>;
+pub type BackgroundJobItem = JobItem<ShellInfo>;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionActivitySnapshot {
+    pub session_id: String,
+    pub wait_blocked: bool,
+    pub now_ms: i64,
+    pub agents: Vec<AgentItem>,
+    pub jobs: Vec<BackgroundJobItem>,
+}
+
+pub fn attr_of<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
+    node.str_attr(name).filter(|s| !s.is_empty())
+}
+
+pub fn job_kind(node: &Node) -> Option<JobKind> {
+    if node.kind != ElementKind::Job { return None; }
+    JobKind::parse(node.str_attr(attr::KIND)?)
+}
+
+pub fn job_status(node: &Node) -> JobStatus {
+    node.str_attr(attr::STATUS)
+        .and_then(JobStatus::parse)
+        .unwrap_or(JobStatus::Running)
+}
+
+pub fn job_label(node: &Node) -> &str {
+    [attr::TITLE, attr::AGENT, attr::COMMAND]
+        .into_iter()
+        .find_map(|a| node.str_attr(a))
+        .unwrap_or_else(|| job_kind(node).map_or("job", JobKind::as_str))
+}
+
+pub fn job_detached(job: &Node) -> bool {
+    job.bool_attr(attr::DELEGATION_DETACHED) == Some(true)
+}
+
+pub fn can_stop_job(job: &Node) -> bool {
+    job.is_running_job() && job.bool_attr(attr::CANCELLABLE) != Some(false)
+}
+
+fn newest_first(jobs: &mut [&Node]) {
+    jobs.reverse();
+    jobs.sort_by_key(|n| std::cmp::Reverse(n.int_attr(attr::STARTED).unwrap_or(i64::MAX)));
+}
+
+pub fn recent_jobs(dom: &Dom, kind: JobKind) -> Vec<&Node> {
+    let mut jobs: Vec<_> = dom.iter().filter(|n| job_kind(n) == Some(kind)).collect();
+    newest_first(&mut jobs);
+    jobs
+}
+
+pub fn latest_subagent_jobs(dom: &Dom) -> Vec<&Node> {
+    latest_runs(&recent_jobs(dom, JobKind::Subagent))
+}
+
+fn latest_runs<'a>(jobs: &[&'a Node]) -> Vec<&'a Node> {
+    let mut positions = HashMap::new();
+    let mut latest: Vec<&Node> = Vec::new();
+    for &job in jobs {
+        let index = attr_of(job, attr::ID).map_or(latest.len(), |id| *positions.entry(id).or_insert(latest.len()));
+        if index == latest.len() {
+            latest.push(job);
+        } else if latest[index].id < job.id {
+            latest[index] = job;
+        }
+    }
+    latest
+}
+
+pub fn clip_text(s: &str, max: usize) -> Option<String> {
+    s.char_indices().nth(max).map(|(i, _)| format!("{}…", &s[..i]))
+}
+
+pub fn output_preview(output: &str) -> Option<String> {
+    let line = output.rsplit('\n').map(str::trim).find(|line| !line.is_empty())?;
+    Some(clip_text(line, PREVIEW_CHARS).unwrap_or_else(|| line.to_owned()))
+}
+
+pub fn format_duration(ms: i64) -> String {
+    match ms {
+        ..1_000 => format!("{}ms", ms.max(0)),
+        1_000..60_000 => format!("{}s", ms / 1000),
+        60_000..3_600_000 => format!("{}m {}s", ms / 60_000, ms % 60_000 / 1000),
+        _ => format!("{}h {}m", ms / 3_600_000, ms % 3_600_000 / 60_000),
+    }
+}
+
+pub fn format_cost(cost: f64) -> String {
+    if cost == 0.0 {
+        "$0".into()
+    } else if cost > 0.0 && cost < 0.001 {
+        "<$0.001".into()
+    } else {
+        format!("${cost:.3}")
+    }
+}
+
+pub fn activity_label(activity: &Activity) -> &'static str {
+    match activity {
+        Activity::Thinking => "Thinking",
+        Activity::WritingResponse => "Writing a response",
+        Activity::WritingCall => "Writing a tool call",
+        Activity::RunningTool => "Running a tool",
+        Activity::Waiting => "Waiting on child work",
+        Activity::Retrying => "Backing off before retry",
+    }
+}
+
+pub fn outcome_label(r: &RunResult, exit_code: Option<i64>) -> Option<String> {
+    match exit_code {
+        _ if r.aborted == Some(true) => Some("Aborted".into()),
+        _ if r.error.as_deref().is_some_and(|e| !e.trim().is_empty()) => Some("Error".into()),
+        Some(0) => Some("Success".into()),
+        Some(code) => Some(format!("Exited with code {code}")),
+        None => None,
+    }
+}
+
+pub fn agent_title<'a>(job: &'a Node, details: Option<&'a RunDetails>) -> &'a str {
+    let Some(details) = details else { return job_label(job); };
+    attr_of(job, attr::TITLE).or(details.description.as_deref())
+        .or_else(|| attr_of(job, attr::ID)).unwrap_or_else(|| job_label(job))
+}
+
+fn agent_activity_text(details: &RunDetails, tool: Option<&str>) -> Option<String> {
+    match (details.activity.as_ref(), tool) {
+        (Some(Activity::WritingCall), Some(name)) => Some(format!("Writing tool call: {name}")),
+        (Some(Activity::RunningTool) | None, Some(name)) => Some(format!("Running {name}")),
+        (Some(activity), _) => Some(activity_label(activity).into()),
+        (None, _) => details.stage.as_ref().or(details.last_intent.as_ref()).cloned(),
+    }
+}
+
+pub fn linked_call<'a>(dom: &'a Dom, node: &Node) -> Option<&'a Node> {
+    let id = NodeId(node.int_attr(attr::CALL)?.try_into().ok()?);
+    dom.get(id).filter(|call| call.kind == ElementKind::Call)
+}
+
+#[derive(Default)]
+pub struct LegacyShells<'a>(HashMap<NodeId, HashSet<&'a str>>);
+
+impl<'a> LegacyShells<'a> {
+    pub fn mirrors_call(&mut self, dom: &'a Dom, job: &Node) -> bool {
+        let Some(id) = job.str_attr(attr::ID) else { return false };
+        if dom.root().and_then(|root| root.str_attr(attr::HARNESS)) != Some("omp") { return false; }
+        self.0.entry(job.parent).or_insert_with(|| {
+            dom.children_of_kind(job.parent, ElementKind::Call).filter_map(|call| call.str_attr(attr::CALL_ID)).collect()
+        }).contains(id)
+    }
+}
+
+#[derive(Default)]
+struct SectionBuilder {
+    sections: Vec<AgentDetailSection>,
+    fields: Vec<AgentDetailField>,
+}
+
+impl SectionBuilder {
+    fn field(&mut self, label: &str, value: Option<&str>) {
+        self.value(label, value.filter(|s| !s.trim().is_empty()));
+    }
+
+    fn push(&mut self, label: &str, value: String, timestamp_ms: Option<i64>) {
+        self.fields.push(AgentDetailField { label: label.to_owned(), value, timestamp_ms });
+    }
+
+    fn value(&mut self, label: &str, value: Option<impl std::fmt::Display>) {
+        if let Some(value) = value { self.push(label, value.to_string(), None); }
+    }
+
+    fn flag(&mut self, label: &str, value: Option<bool>) {
+        self.value(label, value.map(|v| if v { "Yes" } else { "No" }));
+    }
+
+    fn time(&mut self, label: &str, value: Option<i64>) {
+        if let Some(ms) = value {
+            self.push(label, format!("{ms} ms since epoch"), (ms > 0).then_some(ms));
+        }
+    }
+
+    fn retry(&mut self, label: &str, retry: Option<&RunRetry>) {
+        let Some(retry) = retry else { return };
+        match (retry.attempt, retry.max_attempts) {
+            (Some(n), Some(max)) => self.push(label, format!("attempt {n} of {max}"), None),
+            (Some(n), None) => self.push(label, format!("attempt {n}"), None),
+            (None, max) => self.value("Maximum attempts", max),
+        }
+        self.value("Retry delay", retry.delay_ms.map(format_duration));
+        self.field(
+            if label == "Retry failure" { "Failure reason" } else { "Retry reason" },
+            retry.reason.as_deref(),
+        );
+    }
+
+    fn tool(&mut self, label: &str, tool: &RunTool, now_ms: Option<i64>) {
+        self.field(label, Some(&tool.name));
+        self.field("Intent", tool.intent.as_deref());
+        self.field("Arguments preview", tool.preview.as_deref());
+        self.time("Tool started", tool.started_ms);
+        self.time("Finished", tool.end_ms);
+        let elapsed = tool.started_ms.zip(tool.end_ms.or(now_ms)).map(|(start, end)| end.saturating_sub(start));
+        self.value("Tool elapsed", elapsed.map(format_duration));
+        self.flag("Tool error", tool.error);
+        self.value("Lines added", tool.added);
+        self.value("Lines removed", tool.removed);
+    }
+
+    fn finish(&mut self, title: &str) {
+        if !self.fields.is_empty() {
+            self.sections.push(AgentDetailSection { title: title.to_owned(), fields: std::mem::take(&mut self.fields) });
+        }
+    }
+}
+
+fn project_run(
+    item: &mut AgentItem,
+    job: &Node,
+    details: &RunDetails,
+    usage: Option<&Node>,
+    parent_tool: Option<&str>,
+    parent_agent: Option<&str>,
+    now_ms: i64,
+) {
+    let running = item.running;
+    let mut section = SectionBuilder::default();
+    section.field("Run ID", item.id.as_deref());
+    section.field("Agent type", attr_of(job, attr::AGENT));
+    section.field("Parent tool call", parent_tool);
+    section.field("Parent agent", parent_agent);
+    section.flag("Transcript available", details.transcript_available.or(item.has_transcript.then_some(true)));
+    section.field("Definition source", details.source.as_deref());
+    section.field("Description", details.description.as_deref());
+    section.field("Task", details.task.as_deref());
+    if details.assignment.as_deref().map(str::trim) != details.task.as_deref().map(str::trim) {
+        section.field("Assignment", details.assignment.as_deref());
+    }
+    section.value("Batch position", details.index.map(|i| i.saturating_add(1)));
+    section.flag("Spawned in background", details.background);
+    section.finish("Assignment");
+
+    if running {
+        let activity = details.activity.as_ref().map(activity_label);
+        section.field("Activity", activity.or(item.waiting_for_input.then_some("Waiting for input")));
+    }
+    section.time("Last update", details.last_update_ms);
+    section.field(if running { "Stage" } else { "Last reported stage" }, details.stage.as_deref());
+    section.field("Last intent", details.last_intent.as_deref());
+    section.value(
+        "Agent-reported completion estimate",
+        details.completion_percent.map(|p| format!("{p}%")),
+    );
+    if running {
+        section.retry("Retry", details.retry.as_ref());
+    }
+    section.retry("Retry failure", details.retry_failure.as_ref());
+    section.finish("State and activity");
+
+    let usage_model = usage.and_then(|u| attr_of(u, attr::MODEL));
+    let job_model = attr_of(job, attr::MODEL).or(usage_model);
+    let total_tokens = usage.and_then(|u| u.int_attr(attr::TOTAL_TOKENS));
+    let cost = usage.and_then(|u| u.attr(attr::COST)?.as_float());
+    let cost_label = cost.map(format_cost);
+    let context_tokens = job.int_attr(attr::CONTEXT_TOKENS);
+    let context_window = job.int_attr(attr::CONTEXT_WINDOW);
+    section.field("Model", job_model);
+    section.field("Thinking level", details.thinking_level.as_deref());
+    section.field("Model role", details.model_role.as_deref());
+    section.value(
+        "Model override",
+        (!details.model_override.is_empty()).then(|| details.model_override.join(", ")),
+    );
+    section.flag("Fallback model", details.model_fallback);
+    section.field("Routing note", details.model_route.as_deref());
+    section.flag("Advisor attached", details.advisor);
+    section.value("Requests", details.requests);
+    section.value("Tool calls", details.tool_count);
+    if let Some(u) = usage {
+        section.value("Total tokens", total_tokens);
+        for (title, key) in [
+            ("Input tokens", attr::INPUT_TOKENS),
+            ("Output tokens", attr::OUTPUT_TOKENS),
+            ("Cache read tokens", attr::CACHE_READ_TOKENS),
+            ("Cache write tokens", attr::CACHE_WRITE_TOKENS),
+        ] {
+            section.value(title, u.int_attr(key));
+        }
+        section.value("Runtime", u.int_attr(attr::DURATION_MS).map(format_duration));
+        section.field("Cost", cost_label.as_deref());
+        if usage_model != job_model { section.field("Usage model", usage_model); }
+    }
+    section.value("Occupied context tokens", context_tokens);
+    section.value("Context window tokens", context_window);
+    section.finish("Model and usage");
+
+    let current_tool = if !running {
+        None
+    } else if let Some(tool) = &details.current_tool {
+        section.tool("Current tool", tool, Some(now_ms));
+        Some(tool.name.as_str())
+    } else {
+        let name = attr_of(job, attr::CURRENT_TOOL);
+        section.field("Current tool", name);
+        name
+    };
+    for tool in &details.recent_tools {
+        section.tool("Recent tool", tool, None);
+    }
+    for output in &details.recent_output {
+        section.field("Recent output preview", Some(output.as_str()));
+    }
+    section.finish("Recent activity");
+
+    let exit_code = job.int_attr(attr::EXIT_CODE);
+    section.value("Exit code", exit_code);
+    let outcome = details.result.as_ref();
+    if let Some(r) = outcome {
+        section.field("Outcome", outcome_label(r, exit_code).as_deref());
+        section.field("Error", r.error.as_deref());
+        section.flag("Aborted", r.aborted);
+        section.field("Abort reason", r.abort_reason.as_deref());
+        section.field("Output preview", r.output.as_deref());
+        if r.stderr != r.output {
+            section.field("Stderr preview", r.stderr.as_deref());
+        }
+        section.field("Structured result validation", r.structured_status.as_deref());
+        section.flag("Isolated", r.isolated);
+        section.flag("Branch available", r.branch_available);
+        section.flag("Patch available", r.patch_available);
+    }
+    section.flag(
+        "Output truncated",
+        outcome.and_then(|r| r.truncated).or_else(|| job.bool_attr(attr::TRUNCATED)),
+    );
+    section.finish("Result");
+
+    let sections = section.sections;
+    item.extra.details = (!sections.is_empty()).then_some(AgentDetailsView { sections });
+    let activity = (running && !item.waiting_for_input)
+        .then(|| agent_activity_text(details, current_tool))
+        .flatten()
+        .map(|hint| clip_text(&hint, PREVIEW_CHARS).unwrap_or(hint));
+    if job_model.is_some() || total_tokens.is_some() || context_tokens.zip(context_window).is_some() || cost.is_some() || activity.is_some() {
+        let context_percent = context_tokens.zip(context_window).and_then(|(used, window)| {
+            (window > 0).then(|| (i128::from(used) * 100 / i128::from(window)) as i64)
+        });
+        item.extra.summary = Some(AgentSummary {
+            model: job_model.map(str::to_owned),
+            model_short: job_model.map(|full| full.rsplit_once('/').map_or(full, |(_, id)| id).to_owned()),
+            total_tokens, context_tokens, context_window, context_percent, cost, cost_label, activity,
+        });
+    }
+}
+
+impl SessionActivitySnapshot {
+    fn item<T>(&self, job: &Node, title: &str, running: bool, pending: bool, usage: Option<&Node>, extra: T) -> JobItem<T> {
+        let (status_label, tone) = match job_status(job) {
+            _ if running && pending => ("Pending", ActivityTone::Muted),
+            _ if running => ("Running", ActivityTone::Accent),
+            JobStatus::Running | JobStatus::Cancelled => ("Stopped", ActivityTone::Muted),
+            JobStatus::Error => ("Failed", ActivityTone::Danger),
+            JobStatus::Done => ("Done", ActivityTone::Ok),
+        };
+        let elapsed_ms = usage.filter(|_| !running).and_then(|u| u.int_attr(attr::DURATION_MS)).or_else(|| {
+            let start = job.int_attr(attr::STARTED)?;
+            let end = job.int_attr(attr::ENDED).or(running.then_some(self.now_ms))?;
+            Some((end - start).max(0))
+        });
+        let detached = job_detached(job);
+        let short = clip_text(title, TITLE_CHARS);
+        JobItem {
+            node_id: job.id.0,
+            full_title: short.as_ref().map(|_| title.to_owned()),
+            title: short.unwrap_or_else(|| title.to_owned()),
+            status_label: status_label.to_owned(),
+            tone,
+            running,
+            detached,
+            exit_code: job.int_attr(attr::EXIT_CODE).filter(|&c| c != 0 && !running),
+            elapsed_ms,
+            waiting_on: self.wait_blocked && running,
+            can_stop: !detached && can_stop_job(job),
+            output: job.text.clone(),
+            output_preview: output_preview(&job.text),
+            extra,
+        }
+    }
+}
+
+pub fn project_session_activity(
+    session_id: &str,
+    dom: &Dom,
+    parent_live: bool,
+    now_ms: i64,
+    child_state: impl Fn(&str) -> (ChildSessionState, bool),
+) -> SessionActivitySnapshot {
+    let (mut subagents, mut shells) = (Vec::new(), Vec::new());
+    let mut snapshot = SessionActivitySnapshot {
+        session_id: session_id.to_owned(),
+        wait_blocked: false,
+        now_ms,
+        agents: Vec::new(),
+        jobs: Vec::new(),
+    };
+    for node in dom.iter() {
+        match job_kind(node) {
+            Some(JobKind::Subagent) => subagents.push(node),
+            Some(JobKind::Shell) => shells.push(node),
+            _ if node.kind == ElementKind::Call && node.str_attr(attr::TOOL) == Some("wait")
+                && matches!(node.str_attr(attr::STATUS).and_then(CallStatus::parse), Some(CallStatus::Pending | CallStatus::Running)) =>
+                snapshot.wait_blocked = true,
+            _ => {}
+        }
+    }
+    newest_first(&mut subagents);
+    newest_first(&mut shells);
+    let by_id = OnceCell::new();
+    let mut ordered: Vec<_> = latest_runs(&subagents).into_iter().map(|job| {
+        let detached = job_detached(job);
+        let active = !detached && job_status(job) == JobStatus::Running;
+        let delegated = job.attr(attr::DELEGATED_ACCESS).is_some();
+        let child_id = attr_of(job, attr::SESSION).filter(|_| delegated);
+        let (state, local) = child_id.map_or((ChildSessionState::Asleep, false), &child_state);
+        let presence = match state {
+            ChildSessionState::Busy => AgentPresence::Live,
+            ChildSessionState::Idle => AgentPresence::Idle,
+            ChildSessionState::Starting if active => AgentPresence::Live,
+            _ if !delegated && active && parent_live => AgentPresence::Live,
+            _ => AgentPresence::Asleep,
+        };
+        let waiting = presence == AgentPresence::Live && job.bool_attr(attr::WAITING_FOR_INPUT) == Some(true);
+        ((presence, waiting), job, child_id, local, detached)
+    }).collect();
+    ordered.sort_by_key(|&(key, ..)| key);
+    let omp = dom.root().and_then(|n| n.str_attr(attr::HARNESS)) == Some("omp");
+    snapshot.agents = ordered.into_iter().map(|((presence, waiting_for_input), job, child_id, open_local, detached)| {
+        let running = presence == AgentPresence::Live;
+        let mut details = RunDetails::from_job(job);
+        let usage = dom.children_of_kind(job.id, ElementKind::Usage).next();
+        let pending = running && details.as_ref().and_then(|d| d.pending) == Some(true);
+        let title = agent_title(job, details.as_ref());
+        let id = attr_of(job, attr::ID);
+        let agent = AgentInfo {
+            can_open: id.is_some(),
+            id: id.map(str::to_owned),
+            can_open_session: child_id.is_some(),
+            child_session_id: child_id.map(str::to_owned),
+            harness: attr_of(job, attr::HARNESS).map(str::to_owned),
+            presence,
+            pending,
+            waiting_for_input,
+            delegated_access: attr_of(job, attr::DELEGATED_ACCESS).map(str::to_owned),
+            has_transcript: transcript_ref(job).is_some(),
+            can_detach: open_local && !detached,
+            summary: None,
+            details: None,
+        };
+        let mut item = snapshot.item(job, title, running, pending, usage, agent);
+        let tool = linked_call(dom, job).and_then(|call| attr_of(call, attr::TOOL));
+        let parent = id.filter(|_| omp || details.is_some()).and_then(|id| {
+            let (parent, _) = id.rsplit_once('.')?;
+            let runs = by_id.get_or_init(|| subagents.iter()
+                .filter_map(|&n| Some(((attr_of(n, attr::ID)?, n.id), n))).collect::<BTreeMap<_, _>>());
+            runs.range((parent, NodeId(0))..(parent, job.id)).next_back().map(|(_, &n)| job_label(n))
+        });
+        project_run(&mut item, job, details.get_or_insert_default(), usage, tool, parent, now_ms);
+        item
+    }).collect();
+
+    snapshot.jobs = shells.into_iter().map(|job| {
+        let running = !job_detached(job) && job_status(job) == JobStatus::Running;
+        let full_output = linked_call(dom, job).and_then(|call| full_output_ref(dom, call));
+        snapshot.item(job, job_label(job), running, false, None, ShellInfo { full_output })
+    }).collect();
+
+    snapshot
+}

@@ -118,7 +118,7 @@ async function omp(args) {
     const {id, type, message} = JSON.parse(line);
     const answer = data => emit({type: 'response', id, command: type, success: true, data});
     if (type === 'negotiate_protocol') answer({protocolVersion: 2});
-    else if (type === 'get_state') answer({sessionId: 'orchard-reviewer', isStreaming: Boolean(promptId)});
+    else if (type === 'get_state') answer({sessionId: 'orchard-reviewer', isStreaming: Boolean(promptId), dumpTools: []});
     else if (type === 'get_available_models') answer({models: []});
     else if (type === 'prompt' && message === '/rename') answer({agentInvoked: false});
     else if (type === 'prompt') {
@@ -165,6 +165,11 @@ export async function exerciseInterop(window, {click, clickButton, expectPage, p
   const optionsOpen = ({visible}) => [...document.querySelectorAll('[role="option"]')].some(visible);
   const selectHarness = async name => {
     await click(contents, 'the harness picker', ({harness}) => harness, {until: optionsOpen});
+    await expectPage(contents, 'available harnesses before disabled harnesses', ({visible}) => {
+      const options = [...document.querySelectorAll('[role="option"]')].filter(visible);
+      return options.every((option, index) => !index || option.getAttribute('aria-disabled') === 'true' ||
+        options[index - 1].getAttribute('aria-disabled') !== 'true');
+    });
     await click(contents, `the available ${name} option`, ({visible}, name) =>
       [...document.querySelectorAll('[role="option"]')].find(option => visible(option) && option.innerText.trim() === name),
       {args: [name], until: ({harness, ready}, name) => ready(harness) && harness.innerText.includes(name)});
@@ -207,12 +212,11 @@ export async function exerciseInterop(window, {click, clickButton, expectPage, p
   const childStoppedMs = performance.now() - stopStarted;
   await screenshot(contents, 'interop-stopped');
   await selectTab('Parent session', ({hasMessage}) => hasMessage('Delegate the orchard review'));
-  await click(contents, 'unfiled child hidden and visibility toggle available', ({point}) => {
+  await click(contents, 'completed child collapsed under its parent', ({point}) => {
     const sidebar = document.querySelector('[aria-label="Session history"]');
-    const toggle = [...sidebar?.querySelectorAll('label, [role="checkbox"]') ?? []]
-      .find(control => control.textContent.includes('Show delegated sessions') || control.getAttribute('aria-label') === 'Show delegated sessions');
-    return !sidebar?.innerText.includes('Orchard reviewer') && point(toggle);
-  }, {until: () => document.querySelector('[aria-label="Recents"]')?.innerText.includes('Orchard reviewer')});
+    const disclosure = sidebar?.querySelector('button.delegated-disclosure[aria-expanded="false"]');
+    return !sidebar?.innerText.includes('Orchard reviewer') && point(disclosure);
+  }, {until: () => [...document.querySelectorAll('.delegated-children')].some(group => group.textContent.includes('Orchard reviewer'))});
   await expectPage(contents, 'the tree retains Claude → omp lineage', async () => {
     const sessions = await window.omgui.listSessions();
     const parent = sessions.find(session => session.harness === 'claude-code' && !session.delegated);
@@ -343,12 +347,12 @@ export async function exerciseInterop(window, {click, clickButton, expectPage, p
 
   await clickButton(contents, 'New session', 'nav', {until: ({harness, ready}) => ready(harness)});
   await selectHarness('Codex');
-  const openPermissions = () => click(contents, 'the Codex permissions picker', ({main}) =>
-    [...main.querySelectorAll('.session-settings-slot [role="combobox"]')].find(element =>
-      /Auto|Ask|Read only|Full access/.test(element.innerText)), {until: optionsOpen});
-  const pick = (label, until) => click(contents, `the ${label} preset`, ({visible}, label) =>
-    [...document.querySelectorAll('[role="option"]')].find(option =>
-      visible(option) && option.innerText.split('\n')[0].trim() === label), {args: [label], until});
+  async function openPermissions() {
+    await click(contents, 'the Add menu', ({addMenu}) => addMenu);
+    await click(contents, 'the Codex permissions submenu', ({modelSubmenu}) => modelSubmenu('Permissions'));
+  }
+  const pick = (label, until) => click(contents, `the ${label} preset`, ({modelOption}, name) =>
+    modelOption(name), {args: [label], until});
   await openPermissions();
   await pick('Full access', () => {
     const warning = document.querySelector('dialog[open][aria-label="Allow Full access for Codex?"]');
@@ -356,17 +360,19 @@ export async function exerciseInterop(window, {click, clickButton, expectPage, p
       warning.getAnimations({subtree: true}).every(animation => animation.playState !== 'running');
   });
   await screenshot(contents, 'codex-full-warning');
-  await clickButton(contents, 'Cancel', null, {until: ({main}) =>
+  await clickButton(contents, 'Cancel', null, {until: ({addMenu}) =>
     !document.querySelector('dialog[open][aria-label="Allow Full access for Codex?"]') &&
-    [...main.querySelectorAll('.session-settings-slot [role="combobox"]')].some(element => element.innerText.includes('Auto'))});
+    addMenu.getAttribute('aria-description') === 'Permissions: Auto'});
   await openPermissions();
-  await pick('Ask', ({main}) => [...main.querySelectorAll('.session-settings-slot [role="combobox"]')]
-    .some(element => element.innerText.trim() === 'Ask'));
+  await pick('Ask', ({addMenu}) => addMenu.getAttribute('aria-description') === 'Permissions: Ask');
   await click(contents, 'the Codex composer', editor);
   await typeMessage(contents, orchard.prompt, {until: sendReady});
-  await press(contents, 'Enter', {in: editor, until: ({hasMessage, main, ready}, reply) =>
-    hasMessage(reply) && [...main.querySelectorAll('.session-settings-slot [role="combobox"]')]
-      .some(element => element.innerText.trim() === 'Ask' && !ready(element)), untilArgs: [orchard.reply]});
+  await press(contents, 'Enter', {in: editor, until: ({hasMessage, addMenu}, reply) =>
+    hasMessage(reply) && addMenu?.getAttribute('aria-description') === 'Permissions: Ask', untilArgs: [orchard.reply]});
+  await click(contents, 'the active session Add menu', ({addMenu}) => addMenu, {
+    until: ({modelSubmenu}) => modelSubmenu('Permissions')?.getAttribute('aria-disabled') === 'true',
+  });
+  await press(contents, 'Escape', {in: () => document.activeElement});
   const frames = (await readFile(protocolLog(root), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   const start = frames.find(frame => frame.method === 'thread/start');
   assert.equal(start?.params.approvalPolicy, 'untrusted');

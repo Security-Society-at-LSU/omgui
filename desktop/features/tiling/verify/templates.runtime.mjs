@@ -1,4 +1,8 @@
-import {resolve} from 'node:path';
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+import {readFile, writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import {appData} from '../../../../tooling/driver/isolation.mjs';
 import {readyWorkbench, click, clickButton, clickTab, evaluate, expectPage, press, screenshot, resizeBetween, chooseFromPicker} from '../../../../tooling/driver/ui.mjs';
 
 async function exerciseLayoutTemplates(window) {
@@ -25,14 +29,16 @@ async function exerciseLayoutTemplates(window) {
     const previews = document.querySelectorAll('dialog[open][aria-label="Layout templates"] [role="img"][aria-label]');
     return previews.length === 3 && [...previews].every(visible);
   });
-  if (process.env.OMGUI_SCREENSHOT) {
-    await evaluate(contents, async () => {
-      const dialog = document.querySelector('dialog[open][aria-label="Layout templates"]');
+  const captureDialog = async (title, variant) => {
+    if (!process.env.OMGUI_SCREENSHOT) return;
+    await evaluate(contents, async (_, title) => {
+      const dialog = document.querySelector(`dialog[open][aria-label="${title}"]`);
       await Promise.all(dialog.getAnimations({subtree: true}).map(animation => animation.finished));
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    });
-    await screenshot(contents, 'templates');
-  }
+    }, title);
+    await screenshot(contents, variant);
+  };
+  await captureDialog('Layout templates', 'templates');
   const width = await applyTemplate('Development', development);
   if (process.env.OMGUI_SCREENSHOT) {
     await contents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
@@ -41,13 +47,18 @@ async function exerciseLayoutTemplates(window) {
   await resizeBetween(contents, 'files', 'chat', {x: 80, y: 0});
   await expectPage(contents, 'a resized Files pane', ({paneRect}, width) => paneRect('files').width > width + 50, width);
   await arrange('terminal', 'Replace tile');
-  await clickButton(contents, 'Notes', 'menu');
-  await arrange('notes', 'Move tile here');
+  await clickButton(contents, 'View', 'menu');
+  await clickButton(contents, 'Session', 'menu');
+  await arrange('session', 'Move tile here');
   await clickButton(contents, 'Chat', 'menu');
   const customized = ({paneIds, paneFor, paneRect}, width) =>
-    paneIds().length === 2 && paneRect('files')?.width > width + 50 && paneFor('chat') === paneFor('notes') &&
+    paneIds().length === 2 && paneRect('files')?.width > width + 50 && paneFor('chat') === paneFor('session') &&
     paneFor('chat') && !paneFor('terminal');
   await expectPage(contents, 'the edited two-pane layout', customized, width);
+  const reloaded = once(contents, 'did-finish-load');
+  contents.reload();
+  await reloaded;
+  await expectPage(contents, 'the pending arrangement after reload', customized, width);
   await arrange('chat', 'Layout templates');
   await applyTemplate('Development', development);
 
@@ -60,14 +71,15 @@ async function exerciseLayoutTemplates(window) {
   });
   await chooseFromPicker(contents, 'commandPalette', 'layout templates', 'Layout templates');
   await applyTemplate('Code review', ({paneIds, paneRect}) => {
-    const chat = paneRect('chat'), diff = paneRect('diff');
+    const chat = paneRect('chat'), diff = paneRect('files');
+    if (!document.querySelector('[role="tabpanel"][aria-label="Diff"]')) return false;
     return paneIds().length === 2 && chat && diff && chat.right <= diff.left && Math.abs(chat.width / innerWidth - 1 / 3) < .01;
   });
   await arrange('chat', 'Layout templates');
   await applyTemplate('Blank', ({button, ready}) => ready(button('Choose a tile')));
   await clickButton(contents, 'Choose a tile');
-  await chooseFromPicker(contents, 'tileCatalog', 'profiles', 'Profiles');
-  await expectPage(contents, 'Profiles replacing the blank pane', ({paneIds, paneFor, button}) =>
+  await chooseFromPicker(contents, 'tileCatalog', 'workspace manager', 'Workspace manager');
+  await expectPage(contents, 'Workspace manager replacing the blank pane', ({paneIds, paneFor, button}) =>
     paneIds().length === 1 && !paneFor('blank') && button('Layout templates', paneFor('profiles')) !== undefined);
   await clickButton(contents, 'Layout templates', {pane: 'profiles'});
   await expectPage(contents, 'the Development preview', template, 'Development');
@@ -75,11 +87,28 @@ async function exerciseLayoutTemplates(window) {
     in: () => document.querySelector('dialog[open][aria-label="Layout templates"] :focus, dialog[open][aria-label="Layout templates"]:focus'),
     until: () => !document.querySelector('dialog[open][aria-label="Layout templates"]'),
   });
-  await click(contents, 'Switch back to the original Development profile', ({button, point}) => {
-    let row = [...document.querySelectorAll('section[aria-label="Profiles"] *')].find(node => node.textContent === 'development');
-    while (row && !button('Switch', row)) row = row.parentElement;
-    return row && point(button('Switch', row));
-  }, {until: customized, untilArgs: [width]});
+  const path = join(appData(), 'profiles', 'blank', 'profile.toml');
+  const original = await readFile(path);
+  const broken = 'invalid [';
+  const switchBack = async () => {
+    await clickButton(contents, 'Switch profile', {pane: 'profiles'});
+    await click(contents, 'Switch back to Development', ({visible}) =>
+      [...document.querySelectorAll('[role="menuitemradio"]')].find(row => visible(row) && row.textContent.includes('development')),
+      {until: () => !!document.querySelector('dialog[open][aria-label="Switch without saving?"]')});
+  };
+  try {
+    await writeFile(path, broken);
+    await switchBack();
+    await captureDialog('Switch without saving?', 'profile-recovery');
+    await clickButton(contents, 'Cancel', undefined, {until: ({paneFor}) =>
+      !!paneFor('profiles') && !document.querySelector('dialog[open][aria-label="Switch without saving?"]')});
+    assert.equal(await readFile(path, 'utf8'), broken);
+    await switchBack();
+    await clickButton(contents, 'Discard layout and switch', undefined, {until: customized, untilArgs: [width]});
+    assert.equal(await readFile(path, 'utf8'), broken);
+  } finally {
+    await writeFile(path, original);
+  }
   console.log('Layout templates passed: previews, geometry, edits, reuse, blank start and return to a saved profile');
 }
 

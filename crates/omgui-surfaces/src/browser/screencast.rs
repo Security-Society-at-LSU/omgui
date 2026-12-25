@@ -1,35 +1,29 @@
-use crate::browser::cdp;
+use crate::browser::{cdp, chrome::JPEG_QUALITY};
 use crate::feed::{FrameFeed, InputLog};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use bytes::Bytes;
 use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::page::{
-    EventScreencastFrame, ScreencastFrameAckParams, StartScreencastFormat, StartScreencastParams, StopScreencastParams,
+    EventScreencastFrame, ScreencastFrameAckParams, StartScreencastFormat, StartScreencastParams,
 };
 use chromiumoxide::listeners::EventStream;
 use futures::StreamExt;
-use omgui_contracts_base::surface::{Encoding, Frame, Rect};
-use omgui_util::LockExt;
-use omgui_util::error::Result;
-use omgui_util::time::now_us;
+use omgui_base_api::surface::Encoding;
+use crate::stream::Frame;
+use omgui_util_api::LockExt;
+use omgui_util_api::error::Result;
+use omgui_util_api::time::now_us;
 use std::sync::{Arc, Mutex};
 
-pub(crate) async fn start(page: &Page, width: u32, height: u32, quality: u8) -> Result<()> {
+pub(crate) async fn start(page: &Page, width: u32, height: u32) -> Result<()> {
     let params = StartScreencastParams {
         format: Some(StartScreencastFormat::Jpeg),
-        quality: Some(i64::from(quality.min(100))),
+        quality: Some(i64::from(JPEG_QUALITY)),
         max_width: Some(i64::from(width)),
         max_height: Some(i64::from(height)),
         every_nth_frame: Some(1),
     };
-    page.execute(params).await.map_err(cdp)?;
-    Ok(())
-}
-
-pub(crate) async fn stop(page: &Page) -> Result<()> {
-    page.execute(StopScreencastParams::default()).await.map_err(cdp)?;
-    Ok(())
+    page.execute(params).await.map(drop).map_err(cdp)
 }
 
 pub(crate) async fn pump(page: Page, mut events: EventStream<EventScreencastFrame>, feed: Arc<FrameFeed>, log: Arc<Mutex<InputLog>>) {
@@ -41,10 +35,8 @@ pub(crate) async fn pump(page: Page, mut events: EventStream<EventScreencastFram
                 let mut header = jpeg_decoder::Decoder::new(jpeg.as_slice());
                 match header.read_info().ok().and_then(|()| header.info()) {
                     Some(info) => {
-                        let (width, height) = (u32::from(info.width), u32::from(info.height));
-                        let region = Rect { x: 0, y: 0, width, height };
-                        let (encoding, data) = (Encoding::Jpeg, Bytes::from(jpeg));
-                        feed.publish(Frame { seq: 0, captured_us, input_seq, width, height, region, encoding, keyframe: true, data });
+                        let size = (u32::from(info.width), u32::from(info.height));
+                        feed.publish(Frame::still(size, None, captured_us, input_seq, Encoding::Jpeg, jpeg.into()));
                     }
                     None => tracing::warn!("screencast frame is not a JPEG"),
                 }

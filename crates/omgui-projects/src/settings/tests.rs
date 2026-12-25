@@ -1,17 +1,17 @@
 use super::*;
 
 #[test]
-fn invalid_jam_overrides_are_not_saved_or_loaded() {
+fn project_extension_overrides_round_trip_without_core_interpreting_them() {
     let temp = tempfile::tempdir().unwrap();
     let store = FileSettingsStore::new(temp.path());
-    let path = store.file("app", SETTINGS);
-    let mut settings = ProjectSettings::default();
-    settings.jam.max_depth = Some(0);
-    assert_eq!(store.save("app", &settings).unwrap_err().code, Errc::InvalidArgument);
-    assert!(!path.exists());
-
-    fs::write(&path, br#"{"jam":{"project_dir":"../other"}}"#).unwrap();
-    let error = store.load("app").unwrap_err();
-    assert_eq!(error.code, Errc::InvalidArgument);
-    assert!(error.msg.contains("jam.project_dir") && error.msg.contains("app.json"), "{}", error.msg);
+    let project = "app_a-1/🦀%";
+    let path = store.file(project, SETTINGS);
+    assert_eq!(path.file_name().unwrap(), "app_a-1%2F%F0%9F%A6%80%25.json");
+    fs::write(&path, br#"{"jam":{"project_dir":"workflows","digest_items":3}}"#).unwrap();
+    assert!(store.names(false).unwrap().contains(project));
+    let settings = store.load(project).unwrap();
+    store.save(project, &settings).unwrap();
+    assert_eq!(store.load(project).unwrap().jam["digest_items"], 3);
+    store.save_note_checked(project, store.load_note_snapshot(project).unwrap(), "notes", true).unwrap();
+    assert_eq!(store.load(project).unwrap().jam, settings.jam);
 }

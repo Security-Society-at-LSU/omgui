@@ -1,4 +1,5 @@
 use super::*;
+use omgui_util_api::error::Errc;
 use crate::pixels::{RgbaImage, png_size};
 
 fn png(width: u32, height: u32) -> Vec<u8> {

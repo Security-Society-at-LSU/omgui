@@ -11,3 +11,16 @@ fn version_banners_and_vnc_responses() {
     challenge[..8].copy_from_slice(b"Now is t");
     assert_eq!(vnc_response(&key, &challenge)[..8], 0x3FA4_0E8A_984D_4815u64.to_be_bytes());
 }
+
+#[tokio::test]
+async fn updates_skip_bells_colors_and_cut_text_before_a_resize() {
+    let mut wire = vec![2, 1, 0, 0, 0, 0, 1];
+    wire.extend([0; 6]);
+    wire.extend([3, 0, 0, 0, 0, 0, 0, 1, b'x']);
+    wire.extend([0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 10]);
+    wire.extend((-223_i32).to_be_bytes());
+    let mut bytes = wire.as_slice();
+    assert_eq!(next_update(&mut bytes).await.unwrap(), 1);
+    assert_eq!(rectangle(&mut bytes).await.unwrap(), (Rect { x: 0, y: 0, width: 256, height: 10 }, -223));
+    assert!(bytes.is_empty());
+}

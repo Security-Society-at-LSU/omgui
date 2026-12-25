@@ -16,7 +16,7 @@ const NAMED: &[(&str, u32)] = &[
     ("NumLock", 0xff7f), ("CapsLock", 0xffe5), ("AltGraph", 0xfe03), ("Delete", 0xffff),
 ];
 
-const MODIFIERS: &[(&str, u32, u32)] = &[
+pub(super) const MODIFIERS: [(&str, u32, u32); 4] = [
     ("Shift", SHIFT_L, 0xffe2),
     ("Control", CONTROL_L, 0xffe4),
     ("Alt", ALT_L, 0xffea),
@@ -63,10 +63,6 @@ pub(crate) fn char_keysym(c: char) -> Option<u32> {
         _ if c.is_control() => None,
         _ => Some(0x0100_0000 + cp),
     }
-}
-
-pub(crate) fn is_modifier(key: &str) -> bool {
-    MODIFIERS.iter().any(|(k, _, _)| *k == key)
 }
 
 #[cfg(test)]

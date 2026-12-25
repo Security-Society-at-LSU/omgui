@@ -1,0 +1,707 @@
+use crate::{HARNESS, USAGE, call_title};
+use super::mapper::tasks::{STRUCTURED_RESULT, TaskLists, TaskProjection, ToolResult};
+use omgui_codec::native::{NativeCodec, NativeSession};
+use omgui_codec::{native, residual};
+use omgui_core_api::writer::DomWriter;
+use omgui_core_api::{CallStatus, Dom, ElementKind as E, JobKind, JobStatus, MessageKind, MessageStatus, Node, PatchSink, Role, SCHEMA_VERSION, TurnStatus, Value as V, attr};
+use omgui_core_api::NodeId;
+use omgui_util_api::error::{Errc, Result, fail};
+use serde_json::{Map, Value as J, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use uuid::Uuid;
+
+const X_ENVELOPE: &str = "x-claude";
+const X_BLOCK: &str = "x-claude-block";
+const X_LINE: &str = "x-claude-line";
+const X_PART: &str = "x-claude-part";
+const X_CONTENT: &str = "x-claude-content";
+const X_SPLIT: &str = "x-claude-split";
+const X_FILE: &str = "x-claude-file";
+const X_PATH: &str = "x-path";
+const TEXTS: &str = "texts";
+const JSON: &str = "json";
+
+type Attrs = Vec<(&'static str, V)>;
+
+fn side_dir(transcript: &Path) -> Option<PathBuf> {
+    transcript.extension().map(|_| transcript.with_extension(""))
+}
+
+fn str_field(value: &J, name: &str) -> Option<String> {
+    value.get(name)?.as_str().map(str::to_owned)
+}
+
+fn sorted_text(mut value: J) -> String {
+    value.sort_all_objects();
+    value.to_string()
+}
+
+fn leftover(block: &J, fields: &[&str]) -> Map<String, J> {
+    block.as_object().into_iter().flatten().filter(|(key, _)| !fields.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone())).collect()
+}
+
+fn encode(content: Option<&J>, format: bool) -> (String, Attrs, Option<Vec<J>>) {
+    let is_text = |b: &J| b["type"] == "text" && b["text"].is_string();
+    let (text, kind) = match content {
+        None => (String::new(), "absent"),
+        Some(J::String(text)) => (text.clone(), "string"),
+        Some(J::Array(blocks)) if !blocks.is_empty() && blocks.iter().all(is_text) => {
+            let (text, split) = residual::join_parts(blocks.iter().filter_map(|b| b["text"].as_str()), "\n");
+            let items = blocks.iter().map(|b| J::Object(leftover(b, &["text"])));
+            return (text, vec![(X_CONTENT, V::from(TEXTS)), (X_SPLIT, V::List(split))], Some(items.collect()));
+        }
+        Some(other) => (other.to_string(), JSON),
+    };
+    let mut attrs: Attrs = vec![(X_CONTENT, V::from(kind))];
+    attrs.extend((format && kind == JSON).then(|| (attr::FORMAT, V::from(JSON))));
+    (text, attrs, None)
+}
+
+pub struct ClaudeNative;
+
+impl NativeCodec for ClaudeNative {
+    fn import(path: &Path, sink: &dyn PatchSink) -> Result<()> {
+        let source = std::fs::read_to_string(path)?;
+        let parse = |text: &str| {
+            let mut value = serde_json::from_str::<J>(text).ok()?;
+            value.sort_all_objects();
+            Some(value)
+        };
+        let lines: Vec<(&str, Option<J>)> = source.split('\n').filter(|t| !t.trim().is_empty()).map(|t| (t, parse(t))).collect();
+        let mut files = Vec::new();
+        let mut pending: Vec<_> = side_dir(path).filter(|d| d.is_dir()).map(|dir| (dir, String::new())).into_iter().collect();
+        while let Some((dir, prefix)) = pending.pop() {
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    pending.push((entry.path(), rel));
+                } else if kind.is_file() {
+                    files.push((rel, std::fs::read(entry.path())?));
+                }
+            }
+        }
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut importer = Importer::new(sink, &lines, &stem, files)?;
+        for (index, (text, json)) in lines.iter().enumerate() {
+            importer.line(index as i64, text, json.as_ref())?;
+        }
+        importer.finish()
+    }
+
+    fn export(dom: &Dom, out: &Path) -> Result<()> {
+        let root = dom.root().ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "the session DOM is empty"))?;
+        let mut lines: BTreeMap<i64, Vec<&Node>> = BTreeMap::new();
+        let (mut fresh, mut files) = (Vec::new(), Vec::new());
+        for node in dom.iter() {
+            match (node.kind, node.int_attr(X_LINE)) {
+                (E::Ext, _) if node.str_attr(attr::HARNESS) != Some(HARNESS) => {}
+                (E::Ext, _) if node.str_attr(X_PATH).is_some() => {
+                    files.push((node.str_attr(X_PATH).unwrap_or_default(), node.attr(attr::RAW).and_then(V::as_bytes).unwrap_or(node.text.as_bytes())));
+                }
+                (E::Ext | E::Message | E::Call | E::Result | E::Compaction, Some(line)) => lines.entry(line).or_default().push(node),
+                (E::Message | E::Call | E::Result | E::Compaction, None) => fresh.push(node),
+                _ => {}
+            }
+        }
+        let mut writer = Writer { dom, root, out: Vec::new(), last_uuid: None, call_lines: HashMap::new(), call_ids: HashMap::new(), assistant: None };
+        for mut parts in lines.into_values() {
+            parts.sort_by_cached_key(|node| node.int_attr(X_PART).unwrap_or(-1));
+            writer.group(&parts)?;
+        }
+        for node in fresh {
+            writer.fresh(node)?;
+        }
+        write_file(out, writer.out)?;
+        if files.is_empty() {
+            return Ok(());
+        }
+        let dir = side_dir(out).ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, format!("{} has no extension to strip for side files", out.display())))?;
+        for (path, bytes) in files {
+            if path.is_empty() || !Path::new(path).components().all(|c| matches!(c, Component::Normal(_))) {
+                return fail(Errc::Parse, format!("side file path `{path}` leaves the side directory"));
+            }
+            write_file(&dir.join(path), bytes)?;
+        }
+        Ok(())
+    }
+
+    fn discover(home: &Path) -> Vec<NativeSession> {
+        let files = native::walk(&super::home(home).join("projects"), 1, &|name| name.ends_with(".jsonl"));
+        files.into_iter().filter_map(|path| {
+            let project = native::parent_name(&path);
+            NativeSession::at(HARNESS, path, project, None)
+        }).collect()
+    }
+}
+
+struct Subagent {
+    agent_id: String,
+    agent_type: Option<String>,
+    description: Option<String>,
+}
+
+struct Origin<'a> {
+    index: i64,
+    line: &'a J,
+}
+
+impl Origin<'_> {
+    fn annotate(&self, attrs: &mut Attrs, part: Option<usize>) {
+        attrs.push((X_LINE, V::Int(self.index)));
+        attrs.extend(part.map(|p| (X_PART, V::Int(p as i64))));
+        if part.unwrap_or(0) == 0 {
+            let mut envelope = leftover(self.line, &["message"]);
+            let message = leftover(&self.line["message"], &["content"]);
+            envelope.insert("message".into(), J::Object(message));
+            attrs.push((X_ENVELOPE, V::from(sorted_text(J::Object(envelope)))));
+        }
+    }
+}
+
+struct CallState<'a> {
+    node: NodeId,
+    turn: NodeId,
+    task: Option<TaskProjection<&'a J>>,
+    started: i64,
+    answered: bool,
+    job: Option<NodeId>,
+    input: Option<&'a J>,
+}
+
+struct Importer<'a> {
+    sink: &'a dyn PatchSink,
+    root: NodeId,
+    subagent_file: bool,
+    subagents: HashMap<String, Subagent>,
+    files: Vec<(String, Vec<u8>)>,
+    ts: i64,
+    turn: Option<(NodeId, i64)>,
+    uncompacted: Vec<V>,
+    calls: Vec<CallState<'a>>,
+    call_index: HashMap<&'a str, usize>,
+    lists: TaskLists,
+    messages: HashSet<&'a str>,
+    model: Option<&'a str>,
+    custom_title: Option<&'a str>,
+    summary: Option<&'a str>,
+    pre_tokens: Option<i64>,
+}
+
+impl<'a> Importer<'a> {
+    fn new(sink: &'a dyn PatchSink, lines: &[(&str, Option<J>)], stem: &str, mut files: Vec<(String, Vec<u8>)>) -> Result<Self> {
+        let objects = || lines.iter().filter_map(|(_, j)| j.as_ref());
+        let first_str = |name: &str| objects().find_map(|j| str_field(j, name));
+        let session_id = first_str("sessionId");
+        let created = objects().find_map(|j| omgui_time::parse_iso_ms(j.get("timestamp")?.as_str()?)).unwrap_or(0);
+        let mut conversation = objects().filter(|j| j["type"] == "user" || j["type"] == "assistant").peekable();
+        let subagent_file = conversation.peek().is_some() && conversation.all(|j| j["isSidechain"] == true);
+        let mut attrs: Attrs = vec![
+            (attr::ID, V::from(session_id.clone().unwrap_or_else(|| stem.to_owned()))),
+            (attr::HARNESS, V::from(HARNESS)),
+            (attr::NODE, V::from("")),
+            (attr::CREATED, V::Int(created)),
+            (attr::SCHEMA, V::Int(i64::from(SCHEMA_VERSION))),
+        ];
+        attrs.extend(session_id.map(|id| (attr::NATIVE_ID, V::from(id))));
+        attrs.extend(first_str("cwd").map(|cwd| (attr::CWD, V::from(cwd))));
+        let root = DomWriter::new(sink).at(created).insert(omgui_core_api::DOCUMENT, E::Session, attrs, "")?;
+        files.sort();
+        let mut subagents = HashMap::new();
+        for (path, bytes) in &files {
+            let Some(agent_id) = path.strip_prefix("subagents/agent-").and_then(|rest| rest.strip_suffix(".meta.json")) else { continue };
+            let Ok(meta) = serde_json::from_slice::<J>(bytes) else { continue };
+            let Some(tool_use_id) = str_field(&meta, "toolUseId") else { continue };
+            let (agent_type, description) = (str_field(&meta, "agentType"), str_field(&meta, "description"));
+            subagents.insert(tool_use_id, Subagent { agent_id: agent_id.to_owned(), agent_type, description });
+        }
+        let (calls, call_index, messages) = (Vec::new(), HashMap::new(), HashSet::new());
+        Ok(Self { sink, root, subagent_file, subagents, files, ts: 0, turn: None, uncompacted: Vec::new(), calls, call_index, lists: TaskLists::default(), messages, model: None, custom_title: None, summary: None, pre_tokens: None })
+    }
+
+    fn w(&self) -> DomWriter<'a> {
+        DomWriter::new(self.sink).at(self.ts)
+    }
+
+    fn line(&mut self, index: i64, text: &str, json: Option<&'a J>) -> Result<()> {
+        if let Some(ts) = json.and_then(|j| omgui_time::parse_iso_ms(j.get("timestamp")?.as_str()?)) {
+            self.ts = ts;
+        }
+        let Some(line) = json.filter(|line| line.is_object()) else { return self.line_ext(index, text, None) };
+        let ty = line["type"].as_str();
+        let own_line = self.subagent_file || line["isSidechain"] != true;
+        match ty {
+            Some("user") if own_line => self.user(Origin { index, line }, text)?,
+            Some("assistant") if own_line => self.assistant(Origin { index, line }, text)?,
+            _ => {
+                match ty {
+                    Some("custom-title") => self.custom_title = line["customTitle"].as_str().or(self.custom_title),
+                    Some("summary") => self.summary = line["summary"].as_str().or(self.summary),
+                    Some("system") if line["subtype"] == "compact_boundary" => {
+                        self.pre_tokens = line["compactMetadata"]["preTokens"].as_i64();
+                    }
+                    _ => {}
+                }
+                self.line_ext(index, text, ty)?;
+            }
+        }
+        if let Some((_, last_ts)) = &mut self.turn {
+            *last_ts = self.ts;
+        }
+        Ok(())
+    }
+
+    fn ext_parent(&self) -> NodeId {
+        self.turn.map_or(self.root, |(turn, _)| turn)
+    }
+
+    fn line_ext(&self, index: i64, text: &str, ty: Option<&str>) -> Result<()> {
+        let mut attrs: Attrs = vec![(attr::HARNESS, V::from(HARNESS)), (X_LINE, V::Int(index))];
+        attrs.extend(ty.map(|ty| (attr::TYPE, V::from(ty))));
+        self.w().insert(self.ext_parent(), E::Ext, attrs, text).map(drop)
+    }
+
+    fn block_ext(&self, parent: NodeId, origin: &Origin<'_>, part: usize, block: &J) -> Result<NodeId> {
+        let mut attrs: Attrs = vec![(attr::HARNESS, V::from(HARNESS)), (attr::TYPE, V::from("block"))];
+        origin.annotate(&mut attrs, Some(part));
+        self.w().insert(parent, E::Ext, attrs, block.to_string())
+    }
+
+    fn text_message(&self, turn: NodeId, role: Role, origin: &Origin<'_>, part: Option<(usize, &J)>, text: &str) -> Result<NodeId> {
+        let mut attrs = vec![(attr::ROLE, V::from(role)), (attr::STATUS, V::from(MessageStatus::Done))];
+        attrs.extend(origin.line["uuid"].as_str().map(|id| (attr::ID, V::from(id))));
+        if let Some((_, block)) = part {
+            let field = if block["type"] == "thinking" { "thinking" } else { "text" };
+            if role == Role::Assistant {
+                attrs.extend((field == "thinking").then(|| (attr::KIND, V::from(MessageKind::Thinking))));
+                attrs.extend(origin.line["message"]["model"].as_str().map(|m| (attr::MODEL, V::from(m))));
+            }
+            attrs.push((X_BLOCK, V::from(J::Object(leftover(block, &[field])).to_string())));
+        }
+        origin.annotate(&mut attrs, part.map(|(index, _)| index));
+        self.w().insert(turn, E::Message, attrs, text)
+    }
+
+    fn open_turn(&mut self, id: Option<&str>) -> Result<NodeId> {
+        self.close_turn()?;
+        let mut attrs: Attrs = vec![(attr::STATUS, V::from(TurnStatus::Done)), (attr::STARTED, V::Int(self.ts))];
+        attrs.extend(id.map(|id| (attr::ID, V::from(id))));
+        let node = self.w().insert(self.root, E::Turn, attrs, "")?;
+        self.uncompacted.push(V::from(node));
+        self.turn = Some((node, self.ts));
+        Ok(node)
+    }
+
+    fn close_turn(&mut self) -> Result<()> {
+        match self.turn.take() {
+            Some((turn, last_ts)) => self.w().set(turn, attr::ENDED, last_ts),
+            None => Ok(()),
+        }
+    }
+
+    fn current_turn(&mut self) -> Result<NodeId> {
+        match self.turn {
+            Some((turn, _)) => Ok(turn),
+            None => self.open_turn(None),
+        }
+    }
+
+    fn user(&mut self, origin: Origin<'_>, text: &str) -> Result<()> {
+        let line = origin.line;
+        let content = &line["message"]["content"];
+        let blocks: &[J] = match content {
+            J::String(_) => &[],
+            J::Array(blocks) if !blocks.is_empty() => blocks,
+            _ => return self.line_ext(origin.index, text, Some("user")),
+        };
+        if line["isCompactSummary"] == true {
+            return self.compaction(&origin, content);
+        }
+        let results = blocks.iter().filter(|b| b["type"] == "tool_result").take(2).count();
+        let role = if results > 0 {
+            Role::User
+        } else if line["isMeta"] == true {
+            self.current_turn()?;
+            Role::System
+        } else {
+            self.open_turn(line["uuid"].as_str())?;
+            Role::User
+        };
+        if let J::String(text) = content {
+            self.text_message(self.ext_parent(), role, &origin, None, text)?;
+        }
+        let structured = line.get("toolUseResult").filter(|_| results == 1);
+        for (part, block) in blocks.iter().enumerate() {
+            if block["type"] == "tool_result" && let Some(&call) = block["tool_use_id"].as_str().and_then(|id| self.call_index.get(id)) {
+                self.result(&origin, part, block, call, structured)?;
+            } else if block["type"] == "text" && let Some(text) = block["text"].as_str() {
+                let turn = self.current_turn()?;
+                self.text_message(turn, role, &origin, Some((part, block)), text)?;
+            } else {
+                self.block_ext(self.ext_parent(), &origin, part, block)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn result(&mut self, origin: &Origin<'_>, part: usize, block: &J, call: usize, structured: Option<&J>) -> Result<()> {
+        let (text, mut attrs, items) = encode(block.get("content"), true);
+        let is_error = block.get("is_error").and_then(J::as_bool);
+        let fields: &[&str] = if is_error.is_some() { &["tool_use_id", "content", "is_error"] } else { &["tool_use_id", "content"] };
+        let mut rest = leftover(block, fields);
+        rest.extend(items.map(|items| ("content".to_owned(), J::Array(items))));
+        attrs.extend(is_error.map(|e| (attr::IS_ERROR, V::Bool(e))));
+        attrs.push((X_BLOCK, V::from(sorted_text(J::Object(rest)))));
+        origin.annotate(&mut attrs, Some(part));
+        let w = self.w();
+        let state = &mut self.calls[call];
+        let task = state.task.take().map(|task| (state.turn, task));
+        let result = ToolResult { block, structured: structured.unwrap_or(&J::Null), text: &text };
+        let failed = self.lists.apply_result(&w, self.root, task, result, &mut attrs)?;
+        let node = state.node;
+        w.insert(node, E::Result, attrs, text)?;
+        w.close(node, if failed { CallStatus::Error } else { CallStatus::Done })?;
+        let job_status = if failed { JobStatus::Error } else { JobStatus::Done };
+        state.answered = true;
+        if let Some(job) = state.job {
+            w.close(job, job_status)?;
+        } else if let Some(agent_id) = structured.and_then(|a| a["agentId"].as_str()) {
+            let agent_type = structured.and_then(|a| str_field(a, "agentType"));
+            let (input, started) = (state.input, state.started);
+            let mut attrs = self.job_attrs(agent_id, node, input, agent_type, None);
+            attrs.extend([(attr::STATUS, V::from(job_status)), (attr::STARTED, V::Int(started)), (attr::ENDED, V::Int(self.ts))]);
+            self.calls[call].job = Some(w.insert(node, E::Job, attrs, "")?);
+        }
+        Ok(())
+    }
+
+    fn assistant(&mut self, origin: Origin<'a>, text: &str) -> Result<()> {
+        let message = &origin.line["message"];
+        let Some(blocks) = message["content"].as_array().filter(|b| !b.is_empty()) else {
+            return self.line_ext(origin.index, text, Some("assistant"));
+        };
+        let turn = self.current_turn()?;
+        let model = message["model"].as_str();
+        self.model = model.or(self.model);
+        let first_line = message["id"].as_str().is_none_or(|id| self.messages.insert(id));
+        let mut usage_parent = turn;
+        for (part, block) in blocks.iter().enumerate() {
+            let node = match block["type"].as_str() {
+                Some(field @ ("text" | "thinking")) if let Some(text) = block[field].as_str() =>
+                    self.text_message(turn, Role::Assistant, &origin, Some((part, block)), text)?,
+                Some("tool_use") if let (Some(id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) =>
+                    self.call(turn, &origin, part, block, id, name)?,
+                _ => {
+                    self.block_ext(turn, &origin, part, block)?;
+                    continue;
+                }
+            };
+            if part == 0 {
+                usage_parent = node;
+            }
+        }
+        if first_line && let Some(usage) = message["usage"].as_object() {
+            let mut attrs: Attrs = USAGE.into_iter().filter_map(|(name, key)| Some((name, V::Int(usage.get(key)?.as_i64()?)))).collect();
+            attrs.extend(model.map(|m| (attr::MODEL, V::from(m))));
+            self.w().insert(usage_parent, E::Usage, attrs, "")?;
+        }
+        Ok(())
+    }
+
+    fn call(&mut self, turn: NodeId, origin: &Origin<'_>, part: usize, block: &'a J, id: &'a str, name: &str) -> Result<NodeId> {
+        let input = block.get("input");
+        let mut attrs: Attrs = vec![(attr::TOOL, V::from(name)), (attr::CALL_ID, V::from(id)), (attr::STATUS, V::from(CallStatus::Running)), (attr::STARTED, V::Int(self.ts))];
+        attrs.extend(input.and_then(call_title).map(|t| (attr::TITLE, V::from(t))));
+        attrs.push((X_BLOCK, V::from(J::Object(leftover(block, &["id", "name", "input"])).to_string())));
+        origin.annotate(&mut attrs, Some(part));
+        let w = self.w();
+        let node = w.insert(turn, E::Call, attrs, "")?;
+        if let Some(input) = input {
+            w.insert(node, E::Input, [(attr::FORMAT, "json")], input.to_string())?;
+        }
+        let mut job = None;
+        if let Some(subagent) = self.subagents.get(id) {
+            let mut attrs = self.job_attrs(&subagent.agent_id, node, input, subagent.agent_type.clone(), subagent.description.clone());
+            attrs.extend([(attr::STATUS, V::from(JobStatus::Running)), (attr::STARTED, V::Int(self.ts))]);
+            job = Some(w.insert(node, E::Job, attrs, "")?);
+        }
+        self.call_index.insert(id, self.calls.len());
+        let task = TaskProjection::prepare(name, || input.unwrap_or(&J::Null));
+        self.calls.push(CallState { node, turn, task, started: self.ts, answered: false, job, input });
+        Ok(node)
+    }
+
+    fn job_attrs(&self, id: &str, call: NodeId, input: Option<&J>, agent: Option<String>, title: Option<String>) -> Attrs {
+        let from_input = |key| input.and_then(|i| str_field(i, key));
+        let mut attrs: Attrs = vec![(attr::KIND, V::from(JobKind::Subagent)), (attr::ID, V::from(id)), (attr::CALL, V::from(call))];
+        attrs.extend(agent.or_else(|| from_input("subagent_type")).map(|a| (attr::AGENT, V::from(a))));
+        attrs.extend(title.or_else(|| from_input("description")).map(|t| (attr::TITLE, V::from(t))));
+        let transcript = format!("subagents/agent-{id}.jsonl");
+        attrs.extend(self.files.binary_search_by(|(path, _)| path.cmp(&transcript)).is_ok().then(|| (X_FILE, V::from(transcript))));
+        attrs
+    }
+
+    fn compaction(&mut self, origin: &Origin<'_>, content: &J) -> Result<()> {
+        self.close_turn()?;
+        let (text, mut attrs, items) = encode(Some(content), false);
+        attrs.extend([(attr::COVERS, V::List(std::mem::take(&mut self.uncompacted))), (attr::CREATED, V::Int(self.ts))]);
+        attrs.extend(self.pre_tokens.take().map(|t| (attr::TOKENS_BEFORE, V::Int(t))));
+        attrs.extend(items.map(|items| (X_BLOCK, V::from(json!({ "content": items }).to_string()))));
+        origin.annotate(&mut attrs, None);
+        self.w().insert(self.root, E::Compaction, attrs, text).map(drop)
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.close_turn()?;
+        let w = self.w();
+        for call in self.calls.iter().filter(|c| !c.answered) {
+            w.set(call.node, attr::STATUS, CallStatus::Cancelled)?;
+            if let Some(job) = call.job {
+                w.set(job, attr::STATUS, JobStatus::Cancelled)?;
+            }
+        }
+        for (path, bytes) in self.files {
+            let mut attrs: Attrs = vec![(attr::HARNESS, V::from(HARNESS)), (attr::TYPE, V::from("file")), (X_PATH, V::from(path))];
+            let text = String::from_utf8(bytes).unwrap_or_else(|err| {
+                attrs.push((attr::RAW, V::Bytes(err.into_bytes())));
+                String::new()
+            });
+            w.insert(self.root, E::Ext, attrs, text)?;
+        }
+        w.set_if_some(self.root, attr::MODEL, self.model)?;
+        w.set_if_some(self.root, attr::TITLE, self.custom_title.or(self.summary))?;
+        Ok(())
+    }
+}
+
+fn write_file(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(std::fs::write(path, bytes)?)
+}
+
+fn json_or_string(text: &str) -> J {
+    serde_json::from_str(text).unwrap_or_else(|_| J::String(text.to_owned()))
+}
+
+fn block_residual(node: &Node, default_type: &str) -> Map<String, J> {
+    match node.str_attr(X_BLOCK).map(serde_json::from_str) {
+        Some(Ok(J::Object(block))) => block,
+        _ => Map::from_iter([("type".to_owned(), J::from(default_type))]),
+    }
+}
+
+struct Writer<'d> {
+    dom: &'d Dom,
+    root: &'d Node,
+    out: Vec<u8>,
+    last_uuid: Option<String>,
+    call_lines: HashMap<NodeId, String>,
+    call_ids: HashMap<NodeId, String>,
+    assistant: Option<(NodeId, String)>,
+}
+
+impl Writer<'_> {
+    fn push(&mut self, mut line: J, raw: Option<&str>) -> Result<()> {
+        if let Some(text) = raw {
+            self.out.extend_from_slice(text.as_bytes());
+        } else {
+            serde_json::to_writer(&mut self.out, &line)?;
+        }
+        self.out.push(b'\n');
+        if line.get("parentUuid").is_some() && let Some(J::String(uuid)) = line.get_mut("uuid") {
+            self.last_uuid = Some(std::mem::take(uuid));
+        }
+        if line["type"] == "user" {
+            self.assistant = None;
+        }
+        Ok(())
+    }
+
+    fn group(&mut self, nodes: &[&Node]) -> Result<()> {
+        let Some(head) = nodes.iter().find(|n| n.attr(X_ENVELOPE).is_some()) else {
+            for node in nodes {
+                match node.kind {
+                    E::Ext if node.attr(X_PART).is_none() => self.push(serde_json::from_str(&node.text).unwrap_or_default(), Some(&node.text))?,
+                    E::Ext => {}
+                    _ => self.fresh(node)?,
+                }
+            }
+            return Ok(());
+        };
+        let mut line = match head.str_attr(X_ENVELOPE).map(serde_json::from_str) {
+            None => Map::new(),
+            Some(Ok(J::Object(line))) => line,
+            Some(Ok(_)) => return fail(Errc::Parse, format!("{X_ENVELOPE} isn't a JSON object")),
+            Some(Err(err)) => return fail(Errc::Parse, format!("{X_ENVELOPE}: {err}")),
+        };
+        let content = match nodes {
+            [node] if node.attr(X_PART).is_none() => match node.kind {
+                E::Message => Some(J::String(node.text.clone())),
+                E::Compaction => self.compaction(node),
+                _ => Some(self.block(node)),
+            },
+            _ => Some(J::Array(nodes.iter().map(|n| self.block(n)).collect())),
+        };
+        if let Some(content) = content
+            && let J::Object(message) = line.entry("message").or_insert_with(|| json!({}))
+        {
+            message.insert("content".to_owned(), content);
+        }
+        if let Some(uuid) = line.get("uuid").and_then(J::as_str) {
+            for node in nodes.iter().filter(|n| n.kind == E::Call) {
+                self.call_lines.insert(node.id, uuid.to_owned());
+            }
+        }
+        self.push(J::Object(line), None)
+    }
+
+    fn compaction(&self, node: &Node) -> Option<J> {
+        self.content(node, block_residual(node, "text").remove("content"))
+    }
+
+    fn block(&self, node: &Node) -> J {
+        match node.kind {
+            E::Message => {
+                let field = if node.is_thinking() { "thinking" } else { "text" };
+                let mut block = block_residual(node, field);
+                block.insert(field.to_owned(), J::String(node.text.clone()));
+                J::Object(block)
+            }
+            E::Call => J::Object(self.tool_use(node)),
+            E::Result => J::Object(self.tool_result(node)),
+            E::Ext => json_or_string(&node.text),
+            E::Compaction => self.compaction(node).unwrap_or(J::Null),
+            _ => J::Null,
+        }
+    }
+
+    fn content(&self, node: &Node, items: Option<J>) -> Option<J> {
+        let kind = node.str_attr(X_CONTENT);
+        match kind {
+            Some("absent") => None,
+            _ if kind == Some(JSON) || (kind.is_none() && node.str_attr(attr::FORMAT) == Some(JSON)) => Some(json_or_string(&node.text)),
+            Some(TEXTS) => {
+                let mut items = if let Some(J::Array(items)) = items { items } else { Vec::new() };
+                let split = node.attr(X_SPLIT).and_then(V::as_list).unwrap_or_default();
+                let parts = residual::split_parts(&node.text, "\n", split).filter(|parts| parts.len() == items.len());
+                let Some(parts) = parts else { return Some(json!([{ "type": "text", "text": node.text }])) };
+                for (item, part) in items.iter_mut().zip(parts) {
+                    if let Some(object) = item.as_object_mut() {
+                        object.insert("text".to_owned(), part.into());
+                    }
+                }
+                Some(J::Array(items))
+            }
+            _ => Some(J::String(node.text.clone())),
+        }
+    }
+
+    fn call_id(&self, call: NodeId) -> Option<String> {
+        let own = self.dom.get(call).and_then(|c| c.str_attr(attr::CALL_ID)).map(str::to_owned);
+        own.or_else(|| self.call_ids.get(&call).cloned())
+    }
+
+    fn tool_use(&self, node: &Node) -> Map<String, J> {
+        let mut block = block_residual(node, "tool_use");
+        if let Some(id) = self.call_id(node.id) {
+            block.insert("id".to_owned(), J::String(id));
+        }
+        block.insert("name".to_owned(), node.str_attr(attr::TOOL).unwrap_or_default().into());
+        if let Some(input) = self.dom.children_of_kind(node.id, E::Input).next() {
+            block.insert("input".to_owned(), json_or_string(&input.text));
+        } else if node.attr(X_LINE).is_none() {
+            block.insert("input".to_owned(), json!({}));
+        }
+        block
+    }
+
+    fn tool_result(&self, node: &Node) -> Map<String, J> {
+        let mut block = block_residual(node, "tool_result");
+        let items = block.remove("content");
+        if let Some(id) = self.call_id(node.parent) {
+            block.insert("tool_use_id".to_owned(), J::String(id));
+        }
+        if let Some(content) = self.content(node, items) {
+            block.insert("content".to_owned(), content);
+        }
+        if let Some(is_error) = node.bool_attr(attr::IS_ERROR) {
+            block.insert("is_error".to_owned(), J::Bool(is_error));
+        }
+        block
+    }
+
+    fn fresh_ts(&self, node: &Node) -> i64 {
+        let ended = (node.kind == E::Result).then(|| self.dom.get(node.parent)?.int_attr(attr::ENDED)).flatten();
+        let started = || std::iter::once(node).chain(self.dom.ancestors(node.id)).find_map(|n| n.int_attr(attr::STARTED).or_else(|| n.int_attr(attr::CREATED)));
+        ended.or_else(started).unwrap_or(0)
+    }
+
+    fn assistant_message(&mut self, node: &Node) -> J {
+        if self.assistant.as_ref().is_some_and(|(turn, _)| *turn != node.parent) {
+            self.assistant = None;
+        }
+        let (_, id) = self.assistant.get_or_insert_with(|| (node.parent, format!("msg_{}", Uuid::new_v4().simple())));
+        let mut message = json!({"id": id, "type": "message", "role": "assistant"});
+        if let Some(model) = node.str_attr(attr::MODEL).or_else(|| self.root.str_attr(attr::MODEL)) {
+            message["model"] = model.into();
+        }
+        message["content"] = J::Array(vec![self.block(node)]);
+        message
+    }
+
+    fn fresh(&mut self, node: &Node) -> Result<()> {
+        let uuid = Uuid::new_v4().to_string();
+        let role = node.str_attr(attr::ROLE).and_then(Role::parse);
+        if node.kind == E::Call {
+            if node.str_attr(attr::CALL_ID).is_none() {
+                self.call_ids.insert(node.id, format!("toolu_{}", Uuid::new_v4().simple()));
+            }
+            self.call_lines.insert(node.id, uuid.clone());
+        }
+        let (ty, message) = if node.kind == E::Call || (node.kind == E::Message && role == Some(Role::Assistant)) {
+            ("assistant", self.assistant_message(node))
+        } else {
+            let content = match node.kind {
+                E::Message | E::Compaction => J::String(node.text.clone()),
+                E::Result => J::Array(vec![self.block(node)]),
+                _ => return Ok(()),
+            };
+            ("user", J::Object(Map::from_iter([("role".into(), J::from("user")), ("content".into(), content)])))
+        };
+        let root = self.root;
+        let session_id = root.str_attr(attr::NATIVE_ID).or_else(|| root.str_attr(attr::ID)).unwrap_or_default();
+        let mut line = Map::new();
+        line.insert("parentUuid".to_owned(), self.last_uuid.take().map_or(J::Null, J::String));
+        line.insert("isSidechain".to_owned(), J::Bool(false));
+        line.insert("userType".to_owned(), J::from("external"));
+        if let Some(cwd) = root.str_attr(attr::CWD) {
+            line.insert("cwd".to_owned(), J::from(cwd));
+        }
+        let timestamp = omgui_time::format_iso_ms(self.fresh_ts(node));
+        let fields = [("sessionId", J::from(session_id)), ("type", J::from(ty)), ("message", message), ("uuid", J::String(uuid)), ("timestamp", J::String(timestamp))];
+        line.extend(fields.into_iter().map(|(key, value)| (key.to_owned(), value)));
+        if node.kind == E::Compaction {
+            line.insert("isCompactSummary".to_owned(), J::Bool(true));
+        } else if node.kind == E::Message && role == Some(Role::System) {
+            line.insert("isMeta".to_owned(), J::Bool(true));
+        } else if node.kind == E::Result {
+            if let Some(source) = self.call_lines.get(&node.parent) {
+                line.insert("sourceToolAssistantUUID".to_owned(), J::String(source.clone()));
+            }
+            if let Some(output) = node.str_attr(STRUCTURED_RESULT).and_then(|raw| serde_json::from_str(raw).ok()) {
+                line.insert("toolUseResult".to_owned(), output);
+            }
+        }
+        self.push(J::Object(line), None)
+    }
+}
+
+#[cfg(test)]
+#[path = "native_tests.rs"]
+mod tests;

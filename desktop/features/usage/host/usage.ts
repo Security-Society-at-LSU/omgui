@@ -1,6 +1,8 @@
 import {randomUUID} from 'node:crypto';
-import {parseSessionUsage, USAGE_REFRESH_MS, usageRequests, type UsageMode, type UsageReport} from '../shared/usage';
-import type {DesktopHandle} from '../../../app/host/feature-host';
+import {parseSessionUsage, USAGE_REFRESH_MS} from '../shared/usage';
+import {usageRequests} from '../shared/wiring';
+import type {UsageMode, UsageReport} from '../shared/api';
+import type {DesktopHandle} from '../../../app/host/api';
 
 export interface UsageNative {
   usageReport(dataDir: string, mode: UsageMode): Promise<string>;

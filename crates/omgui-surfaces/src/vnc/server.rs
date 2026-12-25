@@ -1,20 +1,23 @@
 use crate::not_found;
 use crate::vnc::RfbSurface;
-use omgui_contracts_base::surface::{Surface, SurfaceInfo, SurfaceMode, SurfaceUri};
-use omgui_util::LockExt;
-use omgui_util::error::{Errc, Result, fail};
-use std::collections::HashMap;
+use crate::stream::Surface;
+use omgui_base_api::surface::{SurfaceInfo, SurfaceUri};
+use omgui_core_api::SurfaceMode;
+use omgui_util_api::LockExt;
+use omgui_util_api::error::{Errc, Result, fail};
 use std::sync::{Arc, Mutex, Weak};
 
 pub const SERVER_NAME: &str = "vm";
 
-pub(crate) type Passwords = Arc<Mutex<HashMap<String, String>>>;
+pub(super) struct Endpoint {
+    pub uri: SurfaceUri,
+    pub password: Mutex<Option<String>>,
+    open: Mutex<Weak<RfbSurface>>,
+}
 
 #[derive(Default)]
 pub struct RfbServer {
-    endpoints: Mutex<Vec<String>>,
-    passwords: Passwords,
-    open: Mutex<HashMap<String, Weak<RfbSurface>>>,
+    endpoints: Mutex<Vec<Arc<Endpoint>>>,
 }
 
 impl RfbServer {
@@ -28,46 +31,41 @@ impl RfbServer {
     }
 
     pub fn add(&self, address: &str, password: Option<String>) -> Result<SurfaceUri> {
-        let address = address.trim();
         let uri = self.uri(address)?;
-        match password.filter(|p| !p.is_empty()) {
-            Some(password) => self.passwords.locked().insert(address.to_owned(), password),
-            None => self.passwords.locked().remove(address),
-        };
+        let password = password.filter(|p| !p.is_empty());
         let mut endpoints = self.endpoints.locked();
-        if !endpoints.iter().any(|e| e == address) {
-            endpoints.push(address.to_owned());
+        if let Some(endpoint) = endpoints.iter().find(|e| e.uri == uri) {
+            *endpoint.password.locked() = password;
+        } else {
+            endpoints.push(Arc::new(Endpoint { uri: uri.clone(), password: Mutex::new(password), open: Mutex::default() }));
         }
         Ok(uri)
     }
 
     pub fn list(&self) -> Vec<SurfaceInfo> {
-        let endpoints = self.endpoints.locked().clone();
-        let info = |address: String| match self.open.locked().get(&address).and_then(Weak::upgrade) {
-            Some(surface) => Some(surface.info()),
-            None => {
-                let uri = SurfaceUri::new(SERVER_NAME, &address).ok()?;
-                Some(SurfaceInfo { uri, name: address, width: 0, height: 0, mode: SurfaceMode::Pixel, mime: None })
-            }
-        };
-        endpoints.into_iter().filter_map(info).collect()
+        self.endpoints.locked().clone().into_iter().map(|endpoint| match endpoint.open.locked().upgrade() {
+            Some(surface) => surface.info(),
+            None => SurfaceInfo {
+                uri: endpoint.uri.clone(), name: endpoint.uri.name().to_owned(),
+                width: 0, height: 0, mode: SurfaceMode::Pixel, mime: None,
+            },
+        }).collect()
     }
 
     pub async fn open(&self, uri: &SurfaceUri) -> Result<Arc<RfbSurface>> {
-        let address = uri.name();
-        if uri.server() != SERVER_NAME || !self.endpoints.locked().iter().any(|e| e == address) {
-            return Err(not_found(uri));
-        }
-        if let Some(surface) = self.open.locked().get(address).and_then(Weak::upgrade) {
-            return Ok(surface);
-        }
-        let surface = RfbSurface::connect(uri.clone(), self.passwords.clone()).await?;
-        let mut open = self.open.locked();
-        if let Some(existing) = open.get(address).and_then(Weak::upgrade) {
-            return Ok(existing);
-        }
+        self.open_registered(uri).await?.ok_or_else(|| not_found(uri))
+    }
+
+    pub(crate) async fn open_registered(&self, uri: &SurfaceUri) -> Result<Option<Arc<RfbSurface>>> {
+        if uri.server() != SERVER_NAME { return Ok(None); }
+        let endpoint = self.endpoints.locked().iter().find(|e| &e.uri == uri).cloned();
+        let Some(endpoint) = endpoint else { return Ok(None) };
+        if let Some(surface) = endpoint.open.locked().upgrade() { return Ok(Some(surface)); }
+        let surface = RfbSurface::connect(endpoint.clone()).await?;
+        let mut open = endpoint.open.locked();
+        if let Some(existing) = open.upgrade() { return Ok(Some(existing)); }
         let surface = Arc::new(surface);
-        open.insert(address.to_owned(), Arc::downgrade(&surface));
-        Ok(surface)
+        *open = Arc::downgrade(&surface);
+        Ok(Some(surface))
     }
 }

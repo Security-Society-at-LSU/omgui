@@ -1,7 +1,7 @@
 use crate::transport::{RecvHalf, SendHalf, Stream};
 use crate::{protocol, refused};
-use omgui_util::error::{Errc, Error, Result};
-use omgui_trust::Action;
+use omgui_bus_api::trust::Action;
+use omgui_util_api::error::{Errc, Error, Result};
 use prost::{Message, Oneof};
 use std::future::poll_fn;
 use std::pin::Pin;
@@ -14,7 +14,7 @@ pub const FOLDER: &[u8] = b"omp/folder/1";
 pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
 
 fn timed_out(what: &str) -> Error {
-    Error::new(Errc::Timeout, format!("{what} timed out"))
+    omgui_util_api::error::err(Errc::Timeout, format!("{what} timed out"))
 }
 
 pub async fn send<M: Message>(tx: &mut SendHalf, message: &M) -> Result<()> {
@@ -41,7 +41,7 @@ pub(crate) async fn send_checked<M: Message>(
     while !remaining.is_empty() {
         let written = poll_fn(|cx| {
             check()?;
-            Pin::new(&mut *tx).poll_write(cx, remaining).map_err(omgui_util::error::Error::from)
+            Pin::new(&mut *tx).poll_write(cx, remaining).map_err(Error::from)
         }).await?;
         if written == 0 {
             return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
@@ -50,7 +50,7 @@ pub(crate) async fn send_checked<M: Message>(
     }
     poll_fn(|cx| {
         check()?;
-        Pin::new(&mut *tx).poll_flush(cx).map_err(omgui_util::error::Error::from)
+        Pin::new(&mut *tx).poll_flush(cx).map_err(Error::from)
     }).await
 }
 
@@ -144,6 +144,8 @@ macro_rules! frame {
     };
 }
 
+pub(crate) use FolderEntry as WireEntry;
+
 messages! {
     Ack { #[prost(string, tag = "1")] error: String }
     ViewSurface { #[prost(string, tag = "1")] uri: String }
@@ -207,7 +209,8 @@ messages! {
         #[prost(uint64, tag = "4")] size: u64,
         #[prost(bytes = "vec", tag = "5")] data: Vec<u8>,
     }
-    WireEntry { #[prost(string, tag = "1")] name: String, #[prost(bool, tag = "2")] dir: bool, #[prost(uint64, tag = "3")] size: u64 }
+    #[derive(Eq, serde::Serialize)]
+    FolderEntry { #[prost(string, tag = "1")] name: String, #[prost(bool, tag = "2")] dir: bool, #[prost(uint64, tag = "3")] size: u64 }
     FolderReply {
         #[prost(string, tag = "1")] error: String,
         #[prost(bool, tag = "2")] ready: bool,
@@ -234,9 +237,10 @@ impl Envelope for FolderReply {
     fn into_ack(self) -> Result<Self> { if self.error.is_empty() { Ok(self) } else { Err(refused(self.error)) } }
 }
 
-pub fn replica_patch(dom: &omgui_core::Dom, encoded: omgui_bus::proto::Patch) -> Result<omgui_core::Patch> {
-    use omgui_contracts_base::session::{is_opencode_record, shared_text};
-    use omgui_core::{Op, Patch, schema::{TEXT, is_host_only_field}};
+pub fn replica_patch(dom: &omgui_core_api::Dom, encoded: omgui_bus::proto::Patch) -> Result<omgui_core_api::Patch> {
+    use omgui_journal::shared::{is_opencode_record, shared_text};
+use omgui_core_api::schema::is_host_only_field;
+    use omgui_core_api::{Op, Patch, schema::TEXT};
     let mut patch = Patch::try_from(encoded).map_err(|e| protocol(e.to_string()))?;
     let node = dom.get(patch.node);
     match &mut patch.op {
@@ -278,7 +282,7 @@ async fn checked_send_does_not_resume_writing_after_authorization_ends() {
         assert!(futures::poll!(&mut send).is_pending());
         allowed.set(false);
         assert_eq!(rx.read_u8().await.unwrap(), 0);
-        assert_eq!(send.await.unwrap_err().code, omgui_util::error::Errc::Rejected);
+        assert_eq!(send.await.unwrap_err().code, omgui_util_api::error::Errc::Rejected);
     }
     drop(tx);
     assert_eq!(rx.read(&mut [0u8]).await.unwrap(), 0);

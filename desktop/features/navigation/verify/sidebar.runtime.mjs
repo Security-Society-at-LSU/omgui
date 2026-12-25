@@ -24,8 +24,10 @@ async function exerciseSidebar(window) {
   await focusWindow(window);
 
   await expectPage(contents, 'the loaded desktop workspace with keyboard focus',
-    ({composer, nav, ready, tabFor, visible}) => innerWidth === 1440 && innerHeight === 900 &&
+    ({button, composer, nav, ready, tabFor, visible}) => innerWidth === 1440 && innerHeight === 900 &&
       document.hasFocus() && ready(nav?.querySelector('input[aria-label="Search sessions"]')) &&
+      !button('Accounts', nav) && ready(button('Settings', nav)) &&
+      !nav.querySelector('.command-trigger') && visible(document.querySelector('.composer-area .command-trigger')) &&
       visible(tabFor('sidebar')) && !!nav?.querySelector('button[aria-current="true"]') &&
       visible(composer) && document.activeElement === composer);
 
@@ -179,6 +181,7 @@ async function exerciseSidebar(window) {
   await expectPage(contents, `the ${sidebarFirst} chat selected`, activeSession, sidebarFirst);
 
   await clickButton(contents, 'Add tile', {pane: 'chat'});
+  await clickButton(contents, 'View', 'menu');
   await clickButton(contents, 'Files', 'menu');
   await expectPage(contents, 'the Files tile for the selected local project', ({menu, tabFor, visible}) =>
     !menu && tabFor('files')?.getAttribute('aria-selected') === 'true' &&

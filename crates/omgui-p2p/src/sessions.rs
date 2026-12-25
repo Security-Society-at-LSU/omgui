@@ -1,11 +1,20 @@
 use omgui_bus::{Listing, SessionWriter};
-use omgui_contracts_base::session::{title, turn_prompt};
-use omgui_core::{Dom, ElementKind, NodeId, attr};
-use omgui_session::library::Library;
-use omgui_trust::SessionFacts;
-use omgui_util::LockExt;
+use omgui_bus_api::sharing::SharedSessions;
+use omgui_core_api::session::{title, turn_prompt};
+use omgui_core_api::{Dom, ElementKind, attr};
+use omgui_core_api::NodeId;
+use omgui_bus_api::trust::SessionFacts;
+use omgui_util_api::LockExt;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+pub type Library = dyn SharedSessions<omgui_bus::Store, SessionWriter>;
+
+pub(crate) fn session_facts(dom: &Dom) -> Option<SessionFacts> {
+    let root = dom.root()?;
+    let project = root.str_attr(attr::PROJECT).map(str::to_owned);
+    Some(SessionFacts { id: root.str_attr(attr::ID)?.to_owned(), created_ms: root.int_attr(attr::CREATED)?, project })
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalTurn {
@@ -24,7 +33,7 @@ pub struct LocalSession {
 
 impl LocalSession {
     pub fn from_dom(dom: &Dom) -> Option<Self> {
-        let facts = SessionFacts::from_dom(dom)?;
+        let facts = session_facts(dom)?;
         let root = dom.root()?;
         let turns = dom
             .children_of_kind(root.id, ElementKind::Turn)
@@ -46,41 +55,37 @@ impl LocalSession {
 
 pub(crate) struct Sessions {
     pub library: Arc<Library>,
-    cache: Mutex<HashMap<String, LocalSession>>,
+    cache: Mutex<HashMap<String, Arc<LocalSession>>>,
 }
 
 impl Sessions {
     pub fn new(library: Arc<Library>) -> Self { Self { library, cache: Mutex::default() } }
 
-    pub fn list(&self) -> Vec<LocalSession> {
+    pub fn list(&self) -> Vec<Arc<LocalSession>> {
         let Ok(listings) = self.library.store().list() else { return Vec::new() };
-        let mut out: Vec<LocalSession> = listings
-            .into_iter()
-            .filter_map(|listing| match listing {
-                Listing::Session(info) => Some(info),
-                Listing::Unreadable { .. } => None,
-            })
-            .filter_map(|info| match self.library.live(&info.id) {
-                Some(live) => live.writer.is_writer().then(|| live.writer.with_dom(LocalSession::from_dom)).flatten(),
+        let mut out: Vec<_> = listings.into_iter().filter_map(|listing| {
+            let Listing::Session(info) = listing else { return None };
+            match self.library.live_writer(&info.id) {
+                Some(writer) if writer.is_writer() => writer.with_dom(LocalSession::from_dom).map(Arc::new),
+                Some(_) => None,
                 None => self.closed(&info.id, info.last_seq),
-            })
-            .collect();
+            }
+        }).collect();
         out.sort_by(|a, b| b.facts.created_ms.cmp(&a.facts.created_ms).then_with(|| a.facts.id.cmp(&b.facts.id)));
         out
     }
 
-    fn closed(&self, id: &str, seq: u64) -> Option<LocalSession> {
+    fn closed(&self, id: &str, seq: u64) -> Option<Arc<LocalSession>> {
         let mut cache = self.cache.locked();
         if let Some(session) = cache.get(id).filter(|s| s.last_seq == seq) {
             return Some(session.clone());
         }
-        let session = LocalSession::from_dom(&*self.library.load(id).ok()?)?;
+        let session = Arc::new(LocalSession::from_dom(&*self.library.load(id)?)?);
         cache.insert(id.to_owned(), session.clone());
         Some(session)
     }
 
     pub fn writer(&self, id: &str) -> Option<Arc<SessionWriter>> {
-        let live = self.library.open(id).ok()?;
-        live.writer.is_writer().then_some(live.writer)
+        self.library.open_writer(id).filter(|writer| writer.is_writer())
     }
 }

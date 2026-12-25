@@ -1,3 +1,4 @@
+use omgui_core::DomEdit;
 use super::*;
 
 #[test]
@@ -40,8 +41,10 @@ fn alternatives_drop_markers_preambles_repeats_and_extras() {
 fn predictions_see_typed_prompts_and_final_replies_of_the_newest_turns() {
     let mut dom = Dom::new();
     let session = [(attr::ID, Value::from("s")), (attr::HARNESS, "echo".into()), (attr::NODE, "me".into()), (attr::CREATED, Value::Int(1))];
-    let root = dom.commit(Draft::insert(NodeId::DOCUMENT, ElementKind::Session, session, ""), 0).unwrap().node;
+    let root = dom.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, session, ""), 0).unwrap().node;
     let long_reply = format!("{} Done.", "x".repeat(3 * PREDICTION_CONTEXT));
+    let suffix = "a".repeat(PREDICTION_MESSAGE - 1);
+    assert_eq!(tail(&format!("é{suffix}")), suffix);
     let add_turn = |dom: &mut Dom, messages: [(&str, &str, &str); 4]| {
         let turn = dom.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, "done")], ""), 0).unwrap().node;
         for (role, extra, text) in messages {
@@ -49,17 +52,14 @@ fn predictions_see_typed_prompts_and_final_replies_of_the_newest_turns() {
             dom.commit(Draft::insert(turn, ElementKind::Message, attrs, text), 0).unwrap();
         }
     };
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let model: Summarize = {
-        let seen = seen.clone();
-        std::sync::Arc::new(move |_: String, input: String| -> futures::future::BoxFuture<'static, Result<String>> {
-            *seen.lock().unwrap() = input;
-            Box::pin(async { Ok("open a PR".to_owned()) })
-        })
-    };
+    let (record, seen) = std::sync::mpsc::channel();
+    let model: Summarize = std::sync::Arc::new(move |_, input| {
+        record.send(input).unwrap();
+        Box::pin(async { Ok("open a PR".to_owned()) })
+    });
     let ask = |dom: &Dom| {
         assert_eq!(futures::executor::block_on(predict_prompt(model.clone(), dom, false).expect("a conversation")), ["open a PR"]);
-        seen.lock().unwrap().clone()
+        seen.try_recv().unwrap()
     };
     add_turn(&mut dom, [("user", "", "fix the build"), ("assistant", "", "Looking at the build"), ("assistant", "thinking", "hmm"), ("assistant", "", "Fixed; tests pass.")]);
     assert!(ask(&dom).starts_with("user: fix the build\nassistant: Fixed; tests pass.\n</conversation>"), "a turn's final reply, no thinking");

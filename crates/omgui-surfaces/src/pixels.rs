@@ -1,23 +1,15 @@
 use bytes::Bytes;
-use omgui_contracts_base::surface::{Encoding, Frame, Rect};
-use omgui_util::error::{Errc, Error, Result, fail};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use std::ops::Range;
+use omgui_base_api::surface::{Encoding, Rect};
+use crate::stream::Frame;
+use omgui_util_api::error::{Errc, Error, Result, fail};
 
 fn codec(format: &'static str) -> impl Fn(String) -> Error {
-    move |message| Error::new(Errc::Parse, format!("{format}: {message}"))
+    move |message| omgui_util_api::error::err(Errc::Parse, format!("{format}: {message}"))
 }
 
 pub const MAX_EDGE: u32 = 8192;
-
-#[derive(Default)]
-pub struct Decoder {}
-
-impl Decoder {
-    pub fn apply(&mut self, frame: &Frame, dst: &mut [u8], width: u32, height: u32) -> Result<bool> {
-        apply_still(dst, width, height, frame).map(|()| true)
-    }
-
-    pub fn reset(&mut self) {}
-}
 
 pub fn rgba_len(width: u32, height: u32) -> Option<usize> {
     (width as usize).checked_mul(height as usize)?.checked_mul(4)
@@ -26,6 +18,13 @@ pub fn rgba_len(width: u32, height: u32) -> Option<usize> {
 pub fn region_fits(region: Rect, width: u32, height: u32) -> bool {
     u64::from(region.x) + u64::from(region.width) <= u64::from(width)
         && u64::from(region.y) + u64::from(region.height) <= u64::from(height)
+}
+
+fn rows(width: u32, region: Rect) -> impl DoubleEndedIterator<Item = Range<usize>> + ExactSizeIterator {
+    (0..region.height as usize).map(move |i| {
+        let start = ((region.y as usize + i) * width as usize + region.x as usize) * 4;
+        start..start + region.width as usize * 4
+    })
 }
 
 pub fn blit(dst: &mut [u8], width: u32, height: u32, src: &[u8], region: Rect) -> Result<()> {
@@ -40,13 +39,8 @@ pub fn blit(dst: &mut [u8], width: u32, height: u32, src: &[u8], region: Rect) -
     if src.len() != row * region.height as usize {
         return fail(Errc::InvalidArgument, format!("region needs {} bytes of RGBA, got {}", row * region.height as usize, src.len()));
     }
-    if row == 0 {
-        return Ok(());
-    }
-    let stride = width as usize * 4;
-    for (i, line) in src.chunks_exact(row).enumerate() {
-        let start = (region.y as usize + i) * stride + region.x as usize * 4;
-        dst[start..start + row].copy_from_slice(line);
+    for (line, target) in src.chunks_exact(row.max(1)).zip(rows(width, region)) {
+        dst[target].copy_from_slice(line);
     }
     Ok(())
 }
@@ -95,38 +89,41 @@ impl RgbaImage {
         if region == self.full() {
             return Bytes::copy_from_slice(&self.data);
         }
-        let (row, stride) = (region.width as usize * 4, self.width as usize * 4);
-        let mut out = Vec::with_capacity(row * region.height as usize);
-        for y in region.y as usize..(region.y + region.height) as usize {
-            let start = y * stride + region.x as usize * 4;
-            out.extend_from_slice(&self.data[start..start + row]);
+        let mut out = Vec::with_capacity(region.width as usize * 4 * region.height as usize);
+        for row in rows(self.width, region) {
+            out.extend_from_slice(&self.data[row]);
         }
         out.into()
     }
 
     pub fn copy_rect(&mut self, src_x: u32, src_y: u32, region: Rect) {
-        let (row, stride) = (region.width as usize * 4, self.width as usize * 4);
-        let mut copy = |i: usize| {
-            let from = (src_y as usize + i) * stride + src_x as usize * 4;
-            let to = (region.y as usize + i) * stride + region.x as usize * 4;
-            self.data.copy_within(from..from + row, to);
-        };
+        let source = Rect { x: src_x, y: src_y, ..region };
+        let lines = rows(self.width, source).zip(rows(self.width, region));
+        let copy = |(from, to): (Range<usize>, Range<usize>)| self.data.copy_within(from, to.start);
         if region.y > src_y {
-            (0..region.height as usize).rev().for_each(&mut copy);
+            lines.rev().for_each(copy);
         } else {
-            (0..region.height as usize).for_each(copy);
+            lines.for_each(copy);
         }
     }
 
     pub fn to_png(&self) -> Result<Vec<u8>> {
         encode_png(self.width, self.height, &self.data)
     }
+
+    pub fn frame_png(&self) -> Result<Vec<u8>> {
+        png(self.width, self.height, &self.data, FilterType::Sub)
+    }
 }
 
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    png(width, height, rgba, FilterType::default())
+}
+
+fn png(width: u32, height: u32, rgba: &[u8], filter: FilterType) -> Result<Vec<u8>> {
     use image::ImageEncoder;
     let mut out = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut out)
+    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, filter)
         .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
         .map_err(|e| codec("PNG")(e.to_string()))?;
     Ok(out)
@@ -166,8 +163,6 @@ pub fn decode_jpeg(data: &[u8]) -> Result<RgbaImage> {
     }
     Ok(RgbaImage { width, height, data: rgba })
 }
-
-pub const STILL_ENCODINGS: [Encoding; 3] = [Encoding::Rgba, Encoding::Png, Encoding::Jpeg];
 
 pub fn apply_still(dst: &mut [u8], width: u32, height: u32, frame: &Frame) -> Result<()> {
     let region = frame.region;

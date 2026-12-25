@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import {writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {ready, tileUI, click, clickButton, expectPage, hover, press, type, screenshot, selectSession, typeMessage, viewport} from '../../../../tooling/driver/ui.mjs';
+import {ready, tileUI, click, clickButton, expectPage, focusButtonByKeyboard, hover, press, screenshot, selectSession, typeMessage, viewport} from '../../../../tooling/driver/ui.mjs';
 import {protocolFrames} from '../../../../tooling/driver/fixtures/journal.mjs';
-import {exerciseTiling} from '../../tiling/verify/arrange.mjs';
-import {recover, restore} from '../../user-tiles/verify/recovery.mjs';
+import {exerciseTiling} from '../../tiling/verify/api.ts';
+import {exerciseUserTiles, recover, restore} from '../../user-tiles/verify/api.ts';
+import {interceptMessageBoxes} from '../../../../tooling/driver/message-boxes.mjs';
 import {activityTurn, approvalId, approvalTurn, queuedSurvey, interruptTurn, orchard, station} from '../../../../tooling/driver/fixtures/codex.mjs';
-import {exerciseUserTiles, interceptSessionConsent} from '../../user-tiles/verify/user-tile.mjs';
 
 export const verify = recover;
 
@@ -17,21 +17,6 @@ async function exercise(window, BrowserWindow, consent) {
   await viewport(window, 1280, 800, false);
   await expectPage(contents, 'the saved model named in the composer without an inline ID field', ({button, main, ready, visible}) =>
     ready(button('Model: Offline Smoke', main)) && !visible(document.querySelector('input[name="model"]')) && !button('Set model'));
-  const modelInput = () => document.querySelector('input[name="model"]');
-  const modelFocused = () => document.activeElement.matches('input[name="model"]');
-  await clickButton(contents, 'Model: Offline Smoke', 'main', {until: modelFocused});
-  await press(contents, 'Escape', {in: modelInput, until: ({button, main, visible}) =>
-    document.activeElement === button('Model: Offline Smoke', main) && !visible(document.querySelector('input[name="model"]'))});
-  await press(contents, 'Enter', {in: ({button, main}) => button('Model: Offline Smoke', main), until: modelFocused});
-  await type(contents, 'model ID', modelInput, 'offline-alternate');
-  await press(contents, 'Enter', {in: modelInput,
-    until: ({button, main, ready, visible}) =>
-      ready(button('Model: Offline Alternate', main)) && !visible(document.querySelector('input[name="model"]')),
-  });
-  await clickButton(contents, 'Model: Offline Alternate', 'main');
-  await clickButton(contents, 'Undo change', undefined, {
-    until: ({button, main, ready}) => ready(button('Model: Offline Smoke', main)),
-  });
   async function clickStationAction(action, result) {
     const row = await expectPage(contents, 'the station session row', ({button, nav, point}, title) => {
       const toggle = button(`Session actions: ${title}`, nav);
@@ -63,6 +48,7 @@ async function exercise(window, BrowserWindow, consent) {
       !document.querySelector('dialog[open][aria-label="Delete session"]') && !!button(title, nav),
     untilArgs: [station.prompt],
   });
+  let dialogSize;
   for (const title of ['Usage', 'Updates', 'Configs', 'Settings']) {
     await clickButton(contents, title === 'Usage' ? 'Details' : title, 'nav', {
       until: ({button, point}, title) => {
@@ -71,6 +57,14 @@ async function exercise(window, BrowserWindow, consent) {
       },
       untilArgs: [title],
     });
+    if (title !== 'Usage') {
+      const size = await expectPage(contents, `the ${title} dialog size`, (_, title) => {
+        const panel = document.querySelector(`dialog[open][aria-label="${title}"]`);
+        return [panel.offsetWidth, panel.offsetHeight];
+      }, title);
+      dialogSize ??= size;
+      assert.deepEqual(size, dialogSize, 'Settings, Configs and Updates share the same dialog dimensions');
+    }
     await press(contents, 'Escape', {in: (_, title) => document.querySelector(`dialog[open][aria-label="${title}"]`)
       ?.contains(document.activeElement) && document.activeElement, args: [title],
       until: (_page, title) =>
@@ -80,7 +74,26 @@ async function exercise(window, BrowserWindow, consent) {
   }
   await selectSession(contents, station, orchard);
   assert.deepEqual(await protocolFrames(), [], 'Reading stored transcripts must not launch a harness');
+  await focusButtonByKeyboard(contents, 'Model: Offline Smoke', 'main');
+  await press(contents, 'Enter', {in: ({button, main}) => button('Model: Offline Smoke', main), until: ({sessionPicker, modelSubmenu, ready}) =>
+    sessionPicker('Model')?.getAttribute('aria-expanded') === 'true' && ready(modelSubmenu('More models'))});
+  await press(contents, 'End', {in: () => document.activeElement,
+    until: ({modelSubmenu}) => document.activeElement === modelSubmenu('More models')});
+  await press(contents, 'Right', {in: ({modelSubmenu}) => modelSubmenu('More models'),
+    until: ({modelOption, ready}) => ready(modelOption('Alternate smoke model'))});
+  await press(contents, 'Left', {in: () => document.activeElement,
+    until: ({modelSubmenu}) => document.activeElement === modelSubmenu('More models')});
+  await press(contents, 'Escape', {in: ({modelSubmenu}) => modelSubmenu('More models'),
+    until: ({sessionPicker}) => document.activeElement === sessionPicker('Model') && sessionPicker('Model').getAttribute('aria-expanded') === 'false'});
 
+  await click(contents, 'the message composer after closing the model picker', ({composer}) => composer,
+    {until: ({composer}) => document.activeElement === composer});
+  const inputGeometry = ({composer}) => {
+    const box = composer.closest('.conversation-composer').getBoundingClientRect();
+    const field = composer.getBoundingClientRect();
+    return [box.top, box.height, field.left, field.top].map(value => Math.round(value * devicePixelRatio));
+  };
+  const idle = await expectPage(contents, 'the idle composer position', inputGeometry);
   await typeMessage(contents, interruptTurn.prompt, {
     until: ({button, main, ready}) => ready(button('Send', main)),
   });
@@ -91,7 +104,8 @@ async function exercise(window, BrowserWindow, consent) {
   });
   await expectPage(contents, 'a focused working composer offering Escape to interrupt', ({composer, main, visible}) =>
     composer === document.activeElement && composer.getAttribute('aria-keyshortcuts')?.split(' ').includes('Escape') &&
-    visible(main.querySelector('.conversation-composer .composer-status[data-phase="working"]')));
+    visible(main.querySelector('.composer-toolbar .composer-status[data-phase="working"]')));
+  assert.deepEqual(await expectPage(contents, 'the working composer position', inputGeometry), idle);
   await press(contents, 'Escape', {in: ({composer}) => composer,
     until: ({button, composer, hasMessage, main, ready, visible}, reply) =>
       hasMessage(reply) && ready(composer) && !button('Interrupt', main) &&
@@ -155,17 +169,19 @@ async function exercise(window, BrowserWindow, consent) {
     ({ready, sessionPicker}) => ready(sessionPicker('Model')));
 
   await clickButton(contents, 'New session', 'nav', {
-    until: ({button, composer, harness, hasMessage, headingIs, main, ready}, oldReply) =>
-        headingIs('New session') && ready(harness) && harness.innerText.trim() === 'Codex' &&
-        ready(button('Start session', main)) && ready(composer) && document.activeElement === composer && !hasMessage(oldReply),
+    until: ({composer, harness, hasMessage, main, ready, visible}, oldReply) =>
+        visible(main.querySelector('.new-chat-stage')) && ready(harness) && harness.innerText.trim() === 'Codex' &&
+        !main.querySelector('.chat-header') && ready(composer) && document.activeElement === composer && !hasMessage(oldReply),
     untilArgs: [station.reply],
   });
-  const chooseAlternate = () => click(contents, 'the alternate model', ({visible}) =>
-    [...document.querySelectorAll('[role="option"]')].find(option => visible(option) && option.innerText.includes('Alternate smoke model')),
-    {until: ({sessionPicker}) => sessionPicker('Model')?.innerText.trim() === 'Alternate smoke model'});
+  const chooseAlternate = async () => {
+    await click(contents, 'More models', ({modelSubmenu}) => modelSubmenu('More models'));
+    await click(contents, 'the alternate model', ({modelOption}) => modelOption('Alternate smoke model'),
+      {until: ({sessionPicker}) => sessionPicker('Model')?.innerText.includes('Alternate smoke model')});
+  };
   await click(contents, 'a model picker directly in the New composer', ({composer, sessionPicker}) => {
     const picker = sessionPicker('Model');
-    return composer?.closest('.conversation-composer')?.contains(picker) && picker;
+    return composer?.closest('.composer-area')?.querySelector('.composer-context')?.contains(picker) && picker;
   });
   await chooseAlternate();
   await click(contents, 'the message composer after choosing a draft model', ({composer}) => composer, {until: ({composer}) => document.activeElement === composer});
@@ -178,7 +194,7 @@ async function exercise(window, BrowserWindow, consent) {
     untilArgs: ['An unsent draft for a new workspace'],
   });
   await expectPage(contents, 'the chosen model restored with the New draft',
-    ({sessionPicker}) => sessionPicker('Model')?.innerText.trim() === 'Alternate smoke model');
+    ({sessionPicker}) => sessionPicker('Model')?.innerText.includes('Alternate smoke model'));
   await selectSession(contents, orchard, station);
   const beforeModelPick = await protocolFrames();
   await click(contents, 'the model picker for the saved session', ({sessionPicker}) => sessionPicker('Model'));
@@ -196,7 +212,7 @@ async function exercise(window, BrowserWindow, consent) {
     untilArgs: [approvalTurn.prompt, approvalTurn.partial, approvalTurn.command, approvalTurn.remainder],
   });
   await expectPage(contents, 'a decision wait has no misleading Escape hint', ({composer, main, visible}) =>
-    visible(main.querySelector('.conversation-composer .composer-status[data-phase="waiting"]')) &&
+    visible(main.querySelector('.composer-toolbar .composer-status[data-phase="waiting"]')) &&
     !main.querySelector('.composer-interrupt-hint') && !composer.getAttribute('aria-keyshortcuts'));
   const blockedDraft = 'This draft must not be sent while a decision is pending';
   await typeMessage(contents, blockedDraft);
@@ -205,10 +221,13 @@ async function exercise(window, BrowserWindow, consent) {
       composer.value === draft && main.querySelector('.composer-area .action-error')?.innerText.includes('Answer the pending decision'),
     untilArgs: [blockedDraft],
   });
+  await clickButton(contents, 'Review decision', 'main', {until: () =>
+    document.activeElement.matches('[data-pending-decision]')});
   await clickButton(contents, 'Deny', 'transcript', {
     until: ({button, composer, hasMessage, main, ready, transcript}, partial, remainder, draft) =>
         hasMessage(partial) && hasMessage(remainder.trim()) &&
-        !button('Deny', transcript) && !button('Interrupt', main) && ready(composer) && composer.value === draft,
+        !button('Deny', transcript) && !button('Interrupt', main) && ready(composer) &&
+        !main.querySelector('.composer-area .action-error') && composer.value === draft,
     untilArgs: [approvalTurn.partial, approvalTurn.remainder, blockedDraft],
   });
   await click(contents, 'the retained draft is editable', ({composer}) => composer, {until: ({composer}) => document.activeElement === composer});
@@ -232,8 +251,8 @@ async function exercise(window, BrowserWindow, consent) {
 }
 
 export async function run({window, root, electron: {BrowserWindow, dialog}}) {
-  const consent = interceptSessionConsent(dialog);
-  return restore(window, root, consent, async () => {
-    return exercise(window, BrowserWindow, consent);
-  });
+  const consent = interceptMessageBoxes(dialog);
+  try {
+    return await restore(window, root, consent, () => exercise(window, BrowserWindow, consent));
+  } finally { consent.restore(); }
 }

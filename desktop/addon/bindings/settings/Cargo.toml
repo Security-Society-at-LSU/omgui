@@ -1,0 +1,19 @@
+[package]
+name = "omgui-node-settings"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+omgui-settings = { path = "../../../../crates/omgui-settings" }
+omgui-ext-api = { path = "../../../../crates/omgui-ext-api" }
+omgui-settings-api = { path = "../../../../crates/omgui-settings-api" }
+serde.workspace = true
+serde_json.workspace = true
+data-encoding = "2"
+sha2 = "0.11"
+tempfile.workspace = true
+toml_edit = { version = "0.25", features = ["serde"] }
+
+[dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }

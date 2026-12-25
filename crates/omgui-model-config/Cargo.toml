@@ -1,0 +1,20 @@
+[package]
+name = "omgui-model-config"
+description = "Model configuration, provider files, agents and workflows"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+omgui-fs.workspace = true
+omgui-settings-api = { path = "../omgui-settings-api" }
+omgui-util-api.workspace = true
+omgui-account-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+yaml-rust2 = "0.13"
+
+[dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
+tempfile.workspace = true
+tokio.workspace = true

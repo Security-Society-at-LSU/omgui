@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import type {ActivityRow} from '../shared/sessionTimeline';
+import type {ActivityRow} from '../shared/api';
 import {compareActivityMetric, resolveComparisonSessions, summarizeActivity} from './sessionTimelineMetrics';
 
 function row(id: number, kind: ActivityRow['kind'], patch: Partial<ActivityRow> = {}): ActivityRow {
@@ -70,6 +70,23 @@ test('same-message usage is coalesced and cumulative observations replace older 
 
   assert.deepEqual(session.tokens, observed(9));
   assert.deepEqual(session.outputTokens, unreported);
+});
+
+test('shared message IDs are scoped to their turn and unattached readings stay separate', () => {
+  const {session, turns} = summarizeActivity([
+    row(1, 'model', {turn: '3', usageGroup: 'a', usage: {mode: 'step', total: 8}}),
+    row(2, 'model', {turn: '3', usageGroup: 'a', usage: {mode: 'step', total: 0}}),
+    row(3, 'turn'),
+    row(4, 'turn', {status: 'running'}),
+    row(5, 'model', {turn: '4', usageGroup: 'a', usage: {mode: 'step', total: 2}}),
+    row(6, 'model', {usageGroup: 'a', usage: {mode: 'step', total: 3}}),
+    row(7, 'model', {turn: '99', usageGroup: 'a', usage: {mode: 'cumulative', total: 5}}),
+  ], 'omp');
+
+  assert.deepEqual(turns.get('3')?.tokens, observed(0));
+  assert.deepEqual(turns.get('4')?.tokens, partial(2));
+  assert.equal(turns.get('99'), undefined);
+  assert.deepEqual(session.tokens, partial(7));
 });
 
 test('partial usage propagates from missing messages, missing turns, and active turns', () => {

@@ -5,6 +5,7 @@ import {clickAndType, clickButton, expectPage, ready, screenshot} from '../../..
 async function exerciseSandboxProviders(window, dialog) {
   const contents = await ready(window);
   await clickButton(contents, 'Add tile', {pane: 'chat'}, {until: ({menu}) => Boolean(menu)});
+  await clickButton(contents, 'Configuration', 'menu');
   await clickButton(contents, 'Sandbox', 'menu', {until: () => Boolean(document.querySelector('[aria-label="Sandbox"]'))});
   const snapshot = () => contents.executeJavaScript('window.omgui.sandboxSnapshot(false)');
   const before = await snapshot();

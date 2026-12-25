@@ -10,6 +10,7 @@ export async function catalog() {
   const args = process.argv.slice(2);
   const root = process.env.OMGUI_SMOKE_ROOT;
   if (args[0] === 'config' && args[1] === 'path') return console.log(join(root, 'home'));
+  if (args[0] === 'models' && args[1] === 'ls') return console.log('[]');
   if (args.join(' ') === 'usage --history --days 1 --json') return console.log('{"entries":[]}');
   if (args.includes('--version')) return console.log('omp 19.4.4');
   if (!args.includes('--no-session')) {

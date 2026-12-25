@@ -1,7 +1,9 @@
 use super::*;
-use omgui_core::PatchSink;
+#[path = "../../../../tests/common/extension_worker.rs"]
+mod extension_worker;
+use omgui_core_api::PatchSink;
 use omgui_settings::app::ApprovalPreference;
-use omgui_util::exec::write_executable;
+use omgui_exec::exec::write_executable;
 use sha2::{Digest, Sha256};
 use std::{fs, os::unix::fs::{PermissionsExt, symlink}};
 
@@ -33,10 +35,6 @@ async fn session(app: &Application, adapter: &ScriptedAdapter, path: &Path, id: 
     adapter.seen().configs.into_iter().find(|config| config.session_id == id).unwrap()
 }
 
-fn client(app: &Application, id: &str) -> Arc<Client> {
-    app.with_rust_resources(|slot| slot.as_ref().unwrap().clients[id].upgrade().unwrap().client.clone())
-}
-
 fn params(root: &Path) -> Value {
     json!({"rootUri":format!("file://{}", root.display()), "capabilities":{}, "initializationOptions":{}})
 }
@@ -57,10 +55,9 @@ async fn desktop_trust_is_local_persistent_and_bound_to_the_exact_executable() {
     assert!(app.trust_rust_analyzer(&root, &exe, &"0".repeat(64)).is_err());
     let rustup = data.join("rustup");
     fs::hard_link(&exe, &rustup).unwrap();
-    assert!(app.trust_rust_analyzer(&root, &exe, &digest).unwrap_err().msg.contains("proxy"));
+    assert!(app.trust_rust_analyzer(&root, &exe, &digest).unwrap_err().message.contains("proxy"));
     fs::remove_file(rustup).unwrap();
-    let link_dir = data.join("linked");
-    fs::create_dir(&link_dir).unwrap();
+    let link_dir = omgui_fs::testing::fixture_dir(data.join("linked"));
     let link = link_dir.join("rust-analyzer");
     symlink(&exe, &link).unwrap();
     assert!(app.trust_rust_analyzer(&root, &link, &digest).is_err());
@@ -73,10 +70,9 @@ async fn desktop_trust_is_local_persistent_and_bound_to_the_exact_executable() {
     assert!(unavailable.lsp_broker.is_none() && unavailable.disabled_tools.iter().any(|name| name == "lsp"));
     let service = enable_bridge(&app);
     let eligible = session(&app, &adapter, &alias, "routed").await;
-    let mut peer = socket(eligible.lsp_broker.as_ref().unwrap()).await;
+    let peer = socket(eligible.lsp_broker.as_ref().unwrap()).await;
     let routed = client(&app, "routed");
-    let nested = root.join("nested");
-    fs::create_dir(&nested).unwrap();
+    let nested = omgui_fs::testing::fixture_dir(root.join("nested"));
     assert_eq!(service.key(&routed, params(&nested)).err().unwrap().code, Errc::PermissionDenied);
     let index = service.key(&routed, params(&root)).unwrap();
     let modified = exe.metadata().unwrap().modified().unwrap();
@@ -86,7 +82,7 @@ async fn desktop_trust_is_local_persistent_and_bound_to_the_exact_executable() {
     assert_eq!(err.code, Errc::PermissionDenied);
     assert_eq!(app.rust_sharing_status()["state"], "unavailable");
     app.revoke_rust_analyzer(&root).unwrap();
-    assert_eq!(timeout(Duration::from_secs(2), peer.read(&mut [0])).await.unwrap().unwrap(), 0);
+    expect_closed(peer).await;
     assert_eq!(routed.authorize().unwrap_err().code, Errc::PermissionDenied);
     assert_eq!(app.rust_sharing_status()["state"], "off");
     assert!(!data.join("rust-sharing.json").exists());
@@ -94,30 +90,20 @@ async fn desktop_trust_is_local_persistent_and_bound_to_the_exact_executable() {
 }
 
 #[tokio::test]
-async fn trusted_jam_has_its_own_authority_and_shares_only_the_leads_index() {
+async fn trusted_extension_has_its_own_authority_and_shares_only_the_leads_index() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().canonicalize().unwrap();
     let (app, adapter, exe, digest) = setup(&data);
     let root = data.join("lead-checkout");
     let other = data.join("other-checkout");
-    let admin = root.join(".git/worktrees/other");
-    fs::create_dir_all(&admin).unwrap();
+    let admin = omgui_fs::testing::fixture_tree(root.join(".git/worktrees/other"));
     fs::create_dir(&other).unwrap();
     fs::write(other.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
     fs::write(admin.join("commondir"), "../..\n").unwrap();
     app.trust_rust_analyzer(&root, &exe, &digest).unwrap();
     let service = enable_bridge(&app);
     let lead = session(&app, &adapter, &root, "lead").await.lsp_broker.unwrap();
-    app.orchestration_boards().unwrap().create("lead", "lead", "full").unwrap();
-    let graph = "[[node]]\nid = 'worker'\nprompt = 'Inspect references.'\noutcomes = ['ok']\naccess = 'full'\nexecution = 'session'\n";
-    let run = app.apply_jam_graph("lead", None, graph, false, None).unwrap();
-    let worker = timeout(Duration::from_secs(5), async {
-        loop {
-            let member = app.jam_run("lead", &run).unwrap().nodes.into_iter().find_map(|node| node.session);
-            if let Some(id) = member && app.binding(&id).is_some() { break id; }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }).await.unwrap();
+    let worker = extension_worker::start(&app, "lead").await;
     let seen = adapter.seen();
     let child = seen.configs.iter().find(|config| config.session_id == worker).unwrap();
     assert_eq!(child.delegated_access, Some(AccessLevel::Full));
@@ -132,7 +118,7 @@ async fn trusted_jam_has_its_own_authority_and_shares_only_the_leads_index() {
     assert!(app.rust_sharing_status()["reason"].as_str().unwrap().contains("checkout"));
     app.trust_rust_analyzer(&other, &exe, &digest).unwrap();
     let other_route = session(&app, &adapter, &other, "other").await.lsp_broker.unwrap();
-    let mut peer = socket(&other_route).await;
+    let peer = socket(&other_route).await;
     let separate = service.key(&client(&app, "other"), params(&other)).unwrap();
     assert!(index != separate);
     let refused = service.acquire(separate, || check_budget(true, None)).await.err().unwrap();
@@ -141,7 +127,7 @@ async fn trusted_jam_has_its_own_authority_and_shares_only_the_leads_index() {
     assert_eq!(status["servers"], 0);
     assert!(status["reason"].as_str().unwrap().contains("Memory pressure"));
     app.revoke_rust_analyzer(&other).unwrap();
-    assert_eq!(timeout(Duration::from_secs(2), peer.read(&mut [0])).await.unwrap().unwrap(), 0);
+    expect_closed(peer).await;
     parent.authorize().unwrap();
     child.authorize().unwrap();
     let writer = app.library().live(&worker).unwrap().writer;

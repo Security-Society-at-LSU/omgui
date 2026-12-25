@@ -1,26 +1,27 @@
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
+mod electron;
+mod support;
+
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use ed25519_dalek::{Signer, SigningKey};
 use futures::FutureExt;
-use omgui_contracts_base::Summarize;
+use omgui_base_api::Summarize;
 use omgui_updater::model::{GateCheck, HoldChoice, InstalledStatus, ProductKind, SignatureStatus, Verdict};
 use omgui_updater::gates::{Adapters, Ask};
 use omgui_updater::attest::Attester;
 use omgui_updater::{Feed, Gates, Installed, Product, SwapOutcome, TurnGate, Updater, UpdaterConfig};
-use omgui_util::error::{Errc, Error};
-use semver::Version;
+use omgui_util_api::error::{Errc, Error};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-const EXT: &str = if cfg!(windows) { ".cmd" } else { "" };
+use support::v;
 
-fn v(s: &str) -> Version {
-    Version::parse(s).unwrap()
-}
+const EXT: &str = if cfg!(windows) { ".cmd" } else { "" };
 
 fn tool(version: &str) -> Vec<u8> {
     if cfg!(windows) { format!("@echo off\r\necho tool {version}\r\n") } else { format!("#!/bin/sh\necho \"tool {version}\"\n") }.into_bytes()
@@ -38,8 +39,10 @@ async fn serve(State(files): State<Files>, uri: Uri, headers: HeaderMap) -> Resp
 }
 
 struct Site {
+    dir: tempfile::TempDir,
     base: String,
     files: Files,
+    key: SigningKey,
 }
 
 impl Site {
@@ -49,35 +52,48 @@ impl Site {
         let router = axum::Router::new().fallback(serve).with_state(files.clone());
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        Self { base, files }
+        Self { dir: tempfile::tempdir().unwrap(), base, files, key: SigningKey::from_bytes(&[7; 32]) }
     }
 
-    fn release(&self, repo: &str, version: &str, notes: &str, bytes: Vec<u8>, key: &SigningKey) {
-        self.release_named(repo, version, notes, bytes, key, &format!("{repo}-{version}{EXT}"));
+    fn config(&self, store: &str, products: Vec<Product>) -> UpdaterConfig {
+        let mut config = UpdaterConfig::new(self.dir.path().join(store), products);
+        config.github_api = self.base.clone();
+        config
     }
 
-    fn release_named(&self, repo: &str, version: &str, notes: &str, bytes: Vec<u8>, key: &SigningKey, name: &str) {
+    fn managed(&self, id: &str, others: &[&str]) -> (Updater, PathBuf) {
+        let installed = self.dir.path().join(id);
+        omgui_exec::exec::write_executable(&installed, "#!/bin/sh\necho 'claude 1.0.0'\n").unwrap();
+        let products = others.iter().copied().chain([id]).map(|name| {
+            product(name, ProductKind::Harness(name.into()), Installed::Executable(installed.clone()), Gates::None)
+        }).collect();
+        (Updater::open(self.config("updates", products)).unwrap(), installed)
+    }
+
+    fn release(&self, repo: &str, version: &str, notes: &str, key: &SigningKey, bundle: Option<&[u8]>) {
+        self.publish(repo, version, notes, key, (EXT, tool(version)), bundle);
+    }
+
+    fn publish(&self, repo: &str, version: &str, notes: &str, key: &SigningKey, (ext, bytes): (&str, Vec<u8>), bundle: Option<&[u8]>) {
+        let name = format!("{repo}-{version}{ext}");
         let digest = Sha256::digest(&bytes);
-        let url = |file: &str| format!("{}/files/{file}", self.base);
-        let asset = json!({"name": name, "browser_download_url": url(name), "size": bytes.len(), "digest": format!("sha256:{}", hex::encode(digest))});
-        let sig = json!({"name": format!("{name}.sig"), "browser_download_url": url(&format!("{name}.sig"))});
         let mut files = self.files.lock().unwrap();
-        files.insert(format!("/files/{name}.sig"), format!("{}\n", hex::encode(key.sign(&digest).to_bytes())).into_bytes());
-        files.insert(format!("/files/{name}"), bytes);
+        let mut asset = |name: &str, bytes| {
+            files.insert(format!("/files/{name}"), bytes);
+            json!({"name": name, "browser_download_url": format!("{}/files/{name}", self.base)})
+        };
+        let size = bytes.len();
+        let mut artifact = asset(&name, bytes);
+        artifact["size"] = size.into();
+        artifact["digest"] = format!("sha256:{}", hex::encode(digest)).into();
+        let sig = format!("{}\n", hex::encode(key.sign(&digest).to_bytes()));
+        let mut assets = vec![artifact, asset(&format!("{name}.sig"), sig.into_bytes())];
+        if let Some(bundle) = bundle {
+            assets.push(asset(&format!("{name}.sigstore.json"), bundle.to_vec()));
+        }
         let list = files.entry(format!("/repos/acme/{repo}/releases")).or_insert_with(|| b"[]".to_vec());
         let mut releases: Vec<Value> = serde_json::from_slice(list).unwrap();
-        releases.push(json!({"tag_name": format!("v{version}"), "body": notes, "assets": [asset, sig]}));
-        *list = serde_json::to_vec(&releases).unwrap();
-    }
-
-    fn attest(&self, repo: &str, version: &str, bundle: &[u8]) {
-        let name = format!("{repo}-{version}{EXT}.sigstore.json");
-        let mut files = self.files.lock().unwrap();
-        files.insert(format!("/files/{name}"), bundle.to_vec());
-        let list = files.get_mut(&format!("/repos/acme/{repo}/releases")).unwrap();
-        let mut releases: Vec<Value> = serde_json::from_slice(list).unwrap();
-        let assets = releases.last_mut().unwrap()["assets"].as_array_mut().unwrap();
-        assets.push(json!({"name": name, "browser_download_url": format!("{}/files/{name}", self.base)}));
+        releases.push(json!({"tag_name": format!("v{version}"), "body": notes, "assets": assets}));
         *list = serde_json::to_vec(&releases).unwrap();
     }
 }
@@ -87,8 +103,13 @@ fn product(id: &str, kind: ProductKind, installed: Installed, gates: Gates) -> P
     Product { id: id.into(), label: id.into(), kind, feed, prereleases: false, asset: Some(format!("{id}-{{version}}{EXT}")), installed, executable: None, gates, attesters: Vec::new() }
 }
 
+async fn stage(updater: &Updater, id: &str) {
+    updater.check(id).await.unwrap();
+    updater.stage(id).await.unwrap();
+}
+
 fn no_probe<T: Send + 'static>() -> Ask<T> {
-    Arc::new(|_: PathBuf| futures::future::ready(Err::<T, _>(Error::new(Errc::Unsupported, "no omp here"))).boxed())
+    Arc::new(|_: PathBuf| futures::future::ready(Err::<T, _>(omgui_util_api::error::err(Errc::Unsupported, "no omp here"))).boxed())
 }
 
 fn adapters(reply: Arc<Mutex<String>>) -> Adapters {
@@ -99,299 +120,31 @@ fn adapters(reply: Arc<Mutex<String>>) -> Adapters {
     Adapters { tools: no_probe(), session_version: no_probe(), config_keys: no_probe(), protocol_versions: no_probe(), contract: no_probe(), reviewer: Arc::new(reviewer) }
 }
 
-#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
-fn electron_archive(version: &str) -> Vec<u8> {
-    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
-    let mut add = |name: &str, data: &[u8], mode| {
-        let mut header = tar::Header::new_gnu();
-        header.set_mode(mode);
-        header.set_size(data.len() as u64);
-        header.set_cksum();
-        tar.append_data(&mut header, name, data).unwrap();
-    };
-    for name in ["omgui", "omgui-bridge", "omgui-netd", "omgui-sandbox-stub"] {
-        add(&format!("{name}{}", std::env::consts::EXE_SUFFIX), b"fixture", 0o755);
-    }
-    #[cfg(target_os = "linux")]
-    for name in ["chrome-sandbox", "chrome_crashpad_handler"] {
-        add(name, b"fixture", 0o755);
-    }
-    #[cfg(windows)]
-    add("chrome_elf.dll", b"fixture", 0o644);
-    for name in [
-        "icudtl.dat", "resources.pak", "locales/en-US.pak",
-        "resources/app/dist/main.cjs", "resources/app/dist/preload.cjs", "resources/app/dist/renderer/index.html",
-        "resources/app/dist/renderer/index.js", "resources/app/native/omgui_app.node",
-        "resources/app/dist/web/index.html", "resources/app/dist/web/index.js", "resources/app/dist/web/index.css",
-        "resources/app/dist/web/manifest.webmanifest", "resources/app/dist/web/icon-192.png", "resources/app/dist/web/icon-512.png",
-    ] {
-        add(name, b"fixture", 0o644);
-    }
-    let manifest = json!({"version": version, "main": "dist/main.cjs"}).to_string();
-    add("resources/app/package.json", manifest.as_bytes(), 0o644);
-    tar.into_inner().unwrap().finish().unwrap()
-}
-
-#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
-#[tokio::test]
-async fn electron_update_authenticates_stages_and_hands_off_without_replacing_the_launcher() {
-    let dir = tempfile::tempdir().unwrap();
-    let site = Site::serve().await;
-    let key = SigningKey::from_bytes(&[7; 32]);
-    let stranger = SigningKey::from_bytes(&[9; 32]);
-    let old = v("1.0.0");
-    let mut p = product("app", ProductKind::App, Installed::Running(old.clone()), Gates::None);
-    p.asset = Some("app-{version}.tar.gz".into());
-    p.executable = Some(format!("omgui{}", std::env::consts::EXE_SUFFIX));
-    let mut config = UpdaterConfig::new(dir.path().join("electron-updates"), vec![p]);
-    config.github_api = site.base.clone();
-    config.trusted_keys = vec![key.verifying_key()];
-    let updater = Updater::open(config.clone()).unwrap();
-    let publish = |version: &str, package: &str, key: &SigningKey| {
-        site.release_named("app", version, "", electron_archive(package), key, &format!("app-{version}.tar.gz"));
-    };
-
-    publish("2.0.0", "2.0.0", &stranger);
-    updater.check("app").await.unwrap();
-    assert_eq!(updater.stage_electron_app(&v("2.0.0")).await.unwrap_err().code, Errc::PermissionDenied);
-    publish("3.0.0", "2.0.0", &key);
-    updater.check("app").await.unwrap();
-    assert_eq!(updater.stage_electron_app(&v("3.0.0")).await.unwrap_err().code, Errc::Corrupt);
-    assert!(updater.overview().products[0].staged.is_empty());
-
-    publish("4.0.0", "4.0.0", &key);
-    updater.check("app").await.unwrap();
-    let version = v("4.0.0");
-    assert_eq!(updater.stage_electron_app(&version).await.unwrap(), version);
-    assert!(updater.electron_handoff().unwrap().is_none(), "download is not activation");
-    let exe = updater.install_electron_app(&version).await.unwrap();
-    assert!(exe.starts_with(omgui_util::fs::canonicalize(&config.root).unwrap()));
-    assert_eq!(Updater::open(config.clone()).unwrap().electron_handoff().unwrap(), Some(exe));
-    config.products[0].installed = Installed::Running(version);
-    assert!(Updater::open(config.clone()).unwrap().electron_handoff().unwrap().is_none(), "the active build must not relaunch itself");
-
-    config.root = dir.path().join("updates");
-    config.products[0].installed = Installed::Running(old.clone());
-    let legacy = Updater::open(config.clone()).unwrap();
-    legacy.check("app").await.unwrap();
-    legacy.stage("app").await.unwrap();
-    let turns = TurnGate::default();
-    legacy.gate("app").await.unwrap();
-    legacy.swap("app", &turns).await.unwrap();
-    let target = omgui_updater::app_handoff(&config.root, &old).unwrap();
-    assert!(target.parent().unwrap().join("resources/app/package.json").is_file());
-}
-
-#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
-fn electron_app(running: Version) -> Product {
-    let mut p = product("app", ProductKind::App, Installed::Running(running), Gates::None);
-    p.asset = Some("app-{version}.tar.gz".into());
-    p.executable = Some(format!("omgui{}", std::env::consts::EXE_SUFFIX));
-    p
-}
-
-#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
-fn publish_electron(site: &Site, key: &SigningKey, version: &str) {
-    site.release_named("app", version, "", electron_archive(version), key, &format!("app-{version}.tar.gz"));
-}
-
-#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
-async fn install_electron(updater: &Updater, version: &str) {
-    updater.check("app").await.unwrap();
-    updater.stage_electron_app(&v(version)).await.unwrap();
-    updater.install_electron_app(&v(version)).await.unwrap();
-}
-
-#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
-fn active_of(config: &UpdaterConfig) -> omgui_updater::model::Active {
-    omgui_util::fs::read_json(&config.root.join("versions/app/active.json")).unwrap().expect("an active pointer")
-}
-
-#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
-async fn restore_refused(updater: &Updater, config: &UpdaterConfig, turns: &TurnGate, what: &str) {
-    let error = updater.restore_electron_app(&v("2.0.0"), turns).await.unwrap_err();
-    assert_eq!(error.code, Errc::Corrupt, "{what}: {error}");
-    assert_eq!(active_of(config).current, v("3.0.0"), "{what} keeps the active build");
-}
-
-#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
-#[tokio::test]
-async fn restore_returns_the_previous_managed_build_once_and_keeps_the_displaced_one() {
-    let dir = tempfile::tempdir().unwrap();
-    let site = Site::serve().await;
-    let key = SigningKey::from_bytes(&[7; 32]);
-    let mut config = UpdaterConfig::new(dir.path().join("updates"), vec![electron_app(v("1.0.0"))]);
-    (config.github_api, config.trusted_keys) = (site.base.clone(), vec![key.verifying_key()]);
-    let updater = Updater::open(config.clone()).unwrap();
-    assert_eq!(updater.electron_previous().unwrap(), None, "a first install has no predecessor");
-    assert_eq!(updater.restore_electron_app(&v("1.0.0"), &TurnGate::default()).await.unwrap_err().code, Errc::NotFound);
-
-    publish_electron(&site, &key, "2.0.0");
-    install_electron(&updater, "2.0.0").await;
-    assert_eq!(updater.electron_previous().unwrap(), None, "the first managed build has no predecessor");
-    publish_electron(&site, &key, "3.0.0");
-    install_electron(&updater, "3.0.0").await;
-
-    config.products[0].installed = Installed::Running(v("3.0.0"));
-    let updater = Updater::open(config.clone()).unwrap();
-    assert_eq!(updater.electron_previous().unwrap(), Some(v("2.0.0")));
-
-    let turns = TurnGate::default();
-    turns.set(1);
-    assert_eq!(updater.restore_electron_app(&v("2.0.0"), &turns).await.unwrap_err().code, Errc::Busy, "active work blocks a restore");
-    turns.set(0);
-    for stale in ["1.0.0", "3.0.0"] {
-        assert_eq!(updater.restore_electron_app(&v(stale), &turns).await.unwrap_err().code, Errc::Conflict, "{stale} is not the predecessor");
-        assert_eq!(active_of(&config).current, v("3.0.0"), "a refused restore keeps the active build");
-    }
-
-    publish_electron(&site, &key, "4.0.0");
-    updater.check("app").await.unwrap();
-    updater.stage_electron_app(&v("4.0.0")).await.unwrap();
-    updater.gate("app").await.unwrap();
-    assert_eq!(updater.overview().products[0].pending_swap, Some(v("4.0.0")));
-
-    let exe = updater.restore_electron_app(&v("2.0.0"), &turns).await.unwrap();
-    assert!(exe.starts_with(omgui_util::fs::canonicalize(&config.root).unwrap()));
-    assert!(exe.ends_with(Path::new(&format!("2.0.0/payload/omgui{}", std::env::consts::EXE_SUFFIX))));
-    let restored = active_of(&config);
-    assert_eq!((restored.current, restored.previous, restored.restored_from), (v("2.0.0"), None, Some(v("3.0.0"))));
-    assert_eq!(updater.overview().products[0].pending_swap, None, "a queued forward swap is cleared");
-    assert_eq!(updater.electron_pending_restore().unwrap(), Some(v("2.0.0")), "the displaced build reports the pending restore");
-    assert_eq!(updater.electron_previous().unwrap(), None);
-    let mut restarted = config.clone();
-    restarted.products[0].installed = Installed::Running(v("2.0.0"));
-    let restarted = Updater::open(restarted).unwrap();
-    assert_eq!(restarted.electron_previous().unwrap(), None, "the restored build has no predecessor");
-    assert_eq!(restarted.electron_pending_restore().unwrap(), None, "the restored build is running");
-    assert_eq!(restarted.restore_electron_app(&v("2.0.0"), &turns).await.unwrap_err().code, Errc::NotFound);
-
-    let status = updater.overview().products.swap_remove(0);
-    assert!(status.staged.contains(&v("3.0.0")) && status.staged.contains(&v("4.0.0")));
-    assert!(config.root.join("versions").join("app").join("3.0.0/payload/resources/app/dist/renderer/index.js").is_file());
-
-    let handoff = |running: &str| {
-        let mut probe = config.clone();
-        probe.products[0].installed = Installed::Running(v(running));
-        Updater::open(probe).unwrap().electron_handoff().unwrap()
-    };
-    assert_eq!(handoff("1.0.0"), Some(exe.clone()));
-    assert_eq!(handoff("3.0.0"), Some(exe.clone()), "the build the restore displaced picks it up");
-    assert_eq!(handoff("4.0.0"), None, "a newer build installed by hand is not downgraded");
-    assert_eq!(handoff("2.0.0"), None);
-
-    updater.install_electron_app(&v("4.0.0")).await.unwrap();
-    let updated = active_of(&config);
-    assert_eq!((updated.current, updated.previous, updated.restored_from), (v("4.0.0"), Some(v("2.0.0")), None));
-}
-
-#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
-#[tokio::test]
-async fn restore_rejects_a_modified_payload_proof_or_layout_without_switching() {
-    let dir = tempfile::tempdir().unwrap();
-    let site = Site::serve().await;
-    let key = SigningKey::from_bytes(&[7; 32]);
-    let mut config = UpdaterConfig::new(dir.path().join("updates"), vec![electron_app(v("1.0.0"))]);
-    (config.github_api, config.trusted_keys) = (site.base.clone(), vec![key.verifying_key()]);
-    let updater = Updater::open(config.clone()).unwrap();
-    publish_electron(&site, &key, "2.0.0");
-    install_electron(&updater, "2.0.0").await;
-    publish_electron(&site, &key, "3.0.0");
-    install_electron(&updater, "3.0.0").await;
-    config.products[0].installed = Installed::Running(v("3.0.0"));
-    let updater = Updater::open(config.clone()).unwrap();
-    let turns = TurnGate::default();
-    let staged = config.root.join("versions").join("app").join("2.0.0");
-    let payload = staged.join("payload");
-    let (updater, config, turns) = (&updater, &config, &turns);
-
-    let manifest = payload.join("resources/app/package.json");
-    let saved = std::fs::read(&manifest).unwrap();
-    std::fs::remove_file(&manifest).unwrap();
-    restore_refused(updater, config, turns, "a missing manifest file").await;
-    std::fs::write(&manifest, &saved).unwrap();
-
-    let addon = payload.join("resources/app/native/omgui_app.node");
-    let saved = std::fs::read(&addon).unwrap();
-    std::fs::write(&addon, b"tampered addon").unwrap();
-    restore_refused(updater, config, turns, "a rewritten addon").await;
-    std::fs::write(&addon, &saved).unwrap();
-    let exe = payload.join(format!("omgui{}", std::env::consts::EXE_SUFFIX));
-    let saved = std::fs::read(&exe).unwrap();
-    std::fs::write(&exe, vec![b'f'; saved.len()]).unwrap();
-    restore_refused(updater, config, turns, "a rewritten executable").await;
-    std::fs::write(&exe, &saved).unwrap();
-
-    let extra = payload.join("resources/app/dist/renderer/injected.js");
-    std::fs::write(&extra, b"void 0").unwrap();
-    restore_refused(updater, config, turns, "an extra payload file").await;
-    std::fs::remove_file(&extra).unwrap();
-
-    let archive = staged.join("artifact").join("app-2.0.0.tar.gz");
-    let saved = std::fs::read(&archive).unwrap();
-    let mut altered = saved.clone();
-    altered.push(0);
-    std::fs::write(&archive, &altered).unwrap();
-    restore_refused(updater, config, turns, "a changed archive").await;
-    std::fs::write(&archive, &saved).unwrap();
-
-    let exe = updater.restore_electron_app(&v("2.0.0"), turns).await.unwrap();
-    assert!(exe.is_file());
-    assert_eq!(active_of(config).current, v("2.0.0"));
-}
-
-#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
-#[tokio::test]
-async fn an_interrupted_activation_keeps_the_last_usable_build() {
-    let dir = tempfile::tempdir().unwrap();
-    let site = Site::serve().await;
-    let key = SigningKey::from_bytes(&[7; 32]);
-    let mut config = UpdaterConfig::new(dir.path().join("updates"), vec![electron_app(v("1.0.0"))]);
-    (config.github_api, config.trusted_keys) = (site.base.clone(), vec![key.verifying_key()]);
-    let updater = Updater::open(config.clone()).unwrap();
-    publish_electron(&site, &key, "2.0.0");
-    install_electron(&updater, "2.0.0").await;
-    publish_electron(&site, &key, "3.0.0");
-    install_electron(&updater, "3.0.0").await;
-
-    let manifest = config.root.join("versions").join("app").join("3.0.0").join("staged.json");
-    std::fs::remove_file(&manifest).unwrap();
-    let updater = Updater::open(config.clone()).unwrap();
-    assert_eq!(updater.electron_handoff().unwrap_err().code, Errc::NotFound, "a broken activation is not launched");
-    assert_eq!(active_of(&config).current, v("3.0.0"), "handoff leaves the pointer alone");
-    assert!(config.root.join("versions").join("app").join("2.0.0/payload/resources/app/package.json").is_file(), "the last usable build remains");
-
-    let turns = TurnGate::default();
-    assert_eq!(updater.rollback("app", &turns).await.unwrap(), SwapOutcome::Swapped { from: Some(v("3.0.0")), to: v("2.0.0") });
-    let target = Updater::open(config.clone()).unwrap().electron_handoff().unwrap().expect("the recovered build launches");
-    assert!(target.ends_with(Path::new(&format!("2.0.0/payload/omgui{}", std::env::consts::EXE_SUFFIX))));
-}
-
 #[tokio::test]
 async fn check_stage_gate_swap_rollback() {
-    let dir = tempfile::tempdir().unwrap();
     let site = Site::serve().await;
-    let (key, stranger) = (SigningKey::from_bytes(&[7; 32]), SigningKey::from_bytes(&[9; 32]));
-    let installed = dir.path().join("tool");
-    omgui_util::exec::write_executable(&installed, "#!/bin/sh\necho 'tool 1.0.0'\n").unwrap();
+    let stranger = SigningKey::from_bytes(&[9; 32]);
+    let installed = site.dir.path().join("tool");
+    omgui_exec::exec::write_executable(&installed, "#!/bin/sh\necho 'tool 1.0.0'\n").unwrap();
     let reply = Arc::new(Mutex::new(r#"{"breaking": [], "removed": ["`--fast` removed"]}"#.to_owned()));
     let products = vec![
         product("tool", ProductKind::Harness("tool".into()), Installed::Executable(installed), Gates::Changelog),
         product("app", ProductKind::App, Installed::Running(v("0.1.0")), Gates::None),
     ];
-    let mut config = UpdaterConfig::new(dir.path().join("updates"), products);
-    (config.github_api, config.reviewer, config.trusted_keys) = (site.base.clone(), "tool".into(), vec![key.verifying_key()]);
+    let mut config = site.config("updates", products);
+    config.reviewer = "tool".into();
+    config.trusted_keys = vec![site.key.verifying_key()];
     config.adapters = Some(adapters(reply.clone()));
     let updater = Updater::open(config.clone()).unwrap();
     let status = |i: usize| updater.overview().products.swap_remove(i);
     let turns = TurnGate::default();
 
-    site.release("tool", "1.1.0", "- `--fast` removed", tool("1.1.0"), &key);
+    site.release("tool", "1.1.0", "- `--fast` removed", &site.key, None);
     updater.detect().await;
     assert_eq!(updater.check("tool").await.unwrap().map(|r| r.version), Some(v("1.1.0")));
     assert!(updater.check("tool").await.unwrap().is_some(), "a 304 keeps the cached offer");
     assert!(matches!((status(0).current, status(0).installed), (Some(c), InstalledStatus::System(_)) if c == v("1.0.0")));
-    assert!(updater.gate("tool").await.unwrap_err().msg.contains("not staged"));
+    assert!(updater.gate("tool").await.unwrap_err().message.contains("not staged"));
     assert_eq!(updater.stage("tool").await.unwrap(), v("1.1.0"));
     assert_eq!(status(0).error, None, "a success clears the error");
 
@@ -408,36 +161,31 @@ async fn check_stage_gate_swap_rollback() {
     assert_eq!((status(0).current, status(0).installed), (Some(v("1.1.0")), InstalledStatus::Managed(managed)));
 
     *reply.lock().unwrap() = r#"{"breaking": [], "removed": []}"#.to_owned();
-    site.release("tool", "1.2.0", "- faster", tool("1.2.0"), &key);
-    updater.check("tool").await.unwrap();
-    updater.stage("tool").await.unwrap();
+    site.release("tool", "1.2.0", "- faster", &site.key, None);
+    stage(&updater, "tool").await;
     assert_eq!(updater.gate("tool").await.unwrap().checks.iter().map(|c| c.verdict).collect::<Vec<_>>(), [Verdict::Pass]);
     assert_eq!(updater.swap("tool", &turns).await.unwrap(), SwapOutcome::Swapped { from: Some(v("1.1.0")), to: v("1.2.0") });
     assert_eq!(updater.rollback("tool", &turns).await.unwrap(), SwapOutcome::Swapped { from: Some(v("1.2.0")), to: v("1.1.0") });
 
-    site.release("app", "0.2.0", "- faster", tool("0.2.0"), &stranger);
-    updater.check("app").await.unwrap();
-    updater.stage("app").await.unwrap();
+    site.release("app", "0.2.0", "- faster", &stranger, None);
+    stage(&updater, "app").await;
     assert!(matches!(status(1).signature, Some(SignatureStatus::Rejected(_))));
     assert!(updater.gate("app").await.unwrap().checks.is_empty(), "app updates rely on signatures");
     assert_eq!(updater.swap("app", &turns).await.unwrap_err().code, Errc::PermissionDenied);
 
-    site.release("app", "0.3.0", "- attested elsewhere", tool("0.3.0"), &stranger);
-    site.attest("app", "0.3.0", include_bytes!("fixtures/uv-provenance.sigstore.json"));
+    let proof = include_bytes!("fixtures/uv-provenance.sigstore.json");
+    site.release("app", "0.3.0", "- attested elsewhere", &stranger, Some(proof));
     let mut attested = config.clone();
     attested.products[1].attesters = vec![Attester::github_workflow("astral-sh/uv", "release.yml", "refs/heads/main")];
     let updater = Updater::open(attested).unwrap();
-    updater.check("app").await.unwrap();
-    updater.stage("app").await.unwrap();
+    stage(&updater, "app").await;
     let rejected = updater.overview().products.swap_remove(1).signature;
     assert!(matches!(&rejected, Some(SignatureStatus::Rejected(why)) if why.contains("build attestation rejected")), "{rejected:?}");
     updater.gate("app").await.unwrap();
     assert_eq!(updater.swap("app", &turns).await.unwrap_err().code, Errc::PermissionDenied, "an attestation for another artifact");
 
-    site.release("app", "0.4.0", "- signed too", tool("0.4.0"), &key);
-    site.attest("app", "0.4.0", include_bytes!("fixtures/uv-provenance.sigstore.json"));
-    updater.check("app").await.unwrap();
-    updater.stage("app").await.unwrap();
+    site.release("app", "0.4.0", "- signed too", &site.key, Some(proof));
+    stage(&updater, "app").await;
     assert_eq!(updater.overview().products.swap_remove(1).signature, Some(SignatureStatus::Signed), "a trusted key still vouches");
 
     let status = Updater::open(config).unwrap().overview().products.swap_remove(0);
@@ -448,30 +196,22 @@ async fn check_stage_gate_swap_rollback() {
 #[test]
 fn catalog_maps_installations_to_harness_ids() {
     let products = omgui_updater::default_products(v("1.0.0"));
-    let id = |product| products.iter().find(|p| p.id == product).unwrap().harness_id();
-    assert_eq!(id("claude"), Some(omgui_harness::claude::HARNESS));
-    assert_eq!(id("omp"), Some(omgui_harness::omp::HARNESS));
-    assert_eq!(id("app"), None);
-    assert_eq!(id("agy"), Some(omgui_harness::antigravity::HARNESS));
-    let attesters = |product| &products.iter().find(|p| p.id == product).unwrap().attesters;
-    let nightly = omgui_updater::attest::Attester::github_repository(omgui_updater::attest::OMGUI_REPOSITORY_ID, "nightly.yml", "refs/heads/main");
-    assert_eq!(attesters("app").as_slice(), [nightly]);
-    assert!(attesters("omp").is_empty() && attesters("claude").is_empty());
+    let product = |id: &str| products.iter().find(|p| p.id == id).unwrap();
+    for (id, harness) in [("claude", Some("claude-code")), ("omp", Some("omp")), ("app", None), ("agy", Some("antigravity"))] {
+        assert_eq!(product(id).harness_id(), harness, "{id}");
+    }
+    let nightly = Attester::github_repository(omgui_updater::attest::OMGUI_REPOSITORY_ID, "nightly.yml", "refs/heads/main");
+    assert_eq!(product("app").attesters, [nightly]);
+    assert!(product("omp").attesters.is_empty() && product("claude").attesters.is_empty());
 }
 
 #[tokio::test]
 async fn manifest_updates_stage_and_activate_the_platform_executable() {
-    let dir = tempfile::tempdir().unwrap();
     let site = Site::serve().await;
     let manifest_url = format!("{}/manifest.json", site.base);
     let version = v("1.5.25");
     let bytes = b"Antigravity fixture";
-    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
-    let mut header = tar::Header::new_gnu();
-    header.set_mode(0o755);
-    header.set_size(bytes.len() as u64);
-    tar.append_data(&mut header, "antigravity", bytes.as_slice()).unwrap();
-    let archive = tar.into_inner().unwrap().finish().unwrap();
+    let archive = support::archive(|add| add("antigravity", bytes, 0o755));
 
     for (name, executable, payload) in [("cli_linux_x64.tar.gz", Some("antigravity"), archive.as_slice()), ("cli_windows_x64.exe", None, bytes.as_slice())] {
         let mut agy = omgui_updater::default_products(v("1.0.0")).into_iter().find(|p| p.id == "agy").unwrap();
@@ -491,7 +231,7 @@ async fn manifest_updates_stage_and_activate_the_platform_executable() {
             files.insert(path, payload.to_vec());
             files.insert("/manifest.json".into(), serde_json::to_vec(&json!({"version": version, "url": url, "sha512": sha512.to_ascii_uppercase()})).unwrap());
         }
-        let updater = Updater::open(UpdaterConfig::new(dir.path().join(name), vec![agy])).unwrap();
+        let updater = Updater::open(UpdaterConfig::new(site.dir.path().join(name), vec![agy])).unwrap();
         assert_eq!(updater.check("agy").await.unwrap().map(|r| r.version), Some(version.clone()));
         assert_eq!(updater.stage("agy").await.unwrap(), version);
         assert!(updater.gate("agy").await.unwrap().is_clean());
@@ -505,22 +245,11 @@ async fn manifest_updates_stage_and_activate_the_platform_executable() {
 
 #[tokio::test]
 async fn launches_wait_only_for_their_own_product_and_resolve_the_activated_executable() {
-    let dir = tempfile::tempdir().unwrap();
     let site = Site::serve().await;
-    let key = SigningKey::from_bytes(&[7; 32]);
-    let installed = dir.path().join("managed");
-    omgui_util::exec::write_executable(&installed, "#!/bin/sh\necho 'claude 1.0.0'\n").unwrap();
-    let products = vec![
-        product("other", ProductKind::Harness("other".into()), Installed::Executable(installed.clone()), Gates::None),
-        product("managed", ProductKind::Harness("managed".into()), Installed::Executable(installed), Gates::None),
-    ];
-    let mut config = UpdaterConfig::new(dir.path().join("updates"), products);
-    config.github_api = site.base.clone();
-    let updater = Updater::open(config).unwrap();
-    site.release("managed", "1.1.0", "", tool("1.1.0"), &key);
+    let (updater, _) = site.managed("managed", &["other"]);
+    site.release("managed", "1.1.0", "", &site.key, None);
     updater.detect().await;
-    updater.check("managed").await.unwrap();
-    updater.stage("managed").await.unwrap();
+    stage(&updater, "managed").await;
     updater.gate("managed").await.unwrap();
 
     let first_launch = updater.launch("managed").await.unwrap();
@@ -536,26 +265,24 @@ async fn launches_wait_only_for_their_own_product_and_resolve_the_activated_exec
     assert!(matches!(update.await.unwrap(), SwapOutcome::Swapped { .. }));
     let lease = next_launch.await.unwrap();
     assert_eq!(lease.executable().unwrap(), updater.executable("managed").unwrap());
+    drop(lease);
+    std::fs::write(updater.config().root.join("versions/managed/active.json"), "{").unwrap();
+    let status = updater.product_status("managed").unwrap();
+    assert!(matches!(status.installed, InstalledStatus::System(_)));
+    assert!(status.current.is_none() && status.error.is_some());
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn claude_activation_waits_for_startup_recovery_and_process_cleanup() {
-    use omgui_contracts_harness::{Adapter, SessionConfig, SessionState};
-    use omgui_contracts_account::{McpServerSpec, McpTransport};
+    use omgui_harness_runtime::SessionConfig;
+    use omgui_harness_api::SessionState;
+    use omgui_account_api::{McpServerSpec, McpTransport};
     use omgui_core::MemorySink;
-    use omgui_harness::claude::ClaudeAdapter;
     use tokio::time::{Duration, sleep, timeout};
 
-    let dir = tempfile::tempdir().unwrap();
     let site = Site::serve().await;
-    let key = SigningKey::from_bytes(&[7; 32]);
-    let installed = dir.path().join("claude");
-    omgui_util::exec::write_executable(&installed, "#!/bin/sh\necho 'claude 1.0.0'\n").unwrap();
-    let products = vec![product("claude", ProductKind::Harness("claude".into()), Installed::Executable(installed.clone()), Gates::None)];
-    let mut config = UpdaterConfig::new(dir.path().join("updates"), products);
-    config.github_api = site.base.clone();
-    let updater = Updater::open(config).unwrap();
+    let (updater, installed) = site.managed("claude", &[]);
     let turns = TurnGate::default();
     let script = r#"#!/bin/sh
 if [ "$1" = --version ]; then echo "claude TEST_VERSION"; exit; fi
@@ -574,9 +301,8 @@ while IFS= read -r line; do
 done
 "#;
     for version in ["1.1.0", "1.2.0"] {
-        site.release("claude", version, "", script.replace("TEST_VERSION", version).into_bytes(), &key);
-        updater.check("claude").await.unwrap();
-        updater.stage("claude").await.unwrap();
+        site.publish("claude", version, "", &site.key, (EXT, script.replace("TEST_VERSION", version).into_bytes()), None);
+        stage(&updater, "claude").await;
         updater.gate("claude").await.unwrap();
         if version == "1.1.0" {
             updater.swap("claude", &turns).await.unwrap();
@@ -584,7 +310,7 @@ done
     }
 
     let old_path = updater.executable("claude").unwrap();
-    let cwd = dir.path().to_owned();
+    let cwd = site.dir.path().to_owned();
     let startup = tokio::spawn({
         let updater = updater.clone();
         async move {
@@ -599,10 +325,10 @@ done
                 }],
                 ..Default::default()
             };
-            ClaudeAdapter::with_executable(installed).start(config, Arc::new(MemorySink::new())).await
+            (omgui_harness_claude::BACKEND.build)(&Default::default(), Some(installed)).start(config, Arc::new(MemorySink::new())).await
         }
     });
-    let worker_file = dir.path().join("worker");
+    let worker_file = site.dir.path().join("worker");
     let worker = timeout(Duration::from_secs(5), async {
         loop {
             if let Some(pid) = std::fs::read_to_string(&worker_file).ok().and_then(|value| value.trim().parse::<u32>().ok()) {
@@ -616,10 +342,10 @@ done
     assert!(futures::poll!(&mut update).is_pending());
     let mut next_launch = std::pin::pin!(updater.launch("claude"));
     assert!(futures::poll!(&mut next_launch).is_pending());
-    std::fs::write(dir.path().join("release"), "").unwrap();
+    std::fs::write(site.dir.path().join("release"), "").unwrap();
     let session = timeout(Duration::from_secs(5), startup).await.unwrap().unwrap().expect("legacy MCP startup recovers");
     assert_eq!(session.state(), SessionState::Idle);
-    let launches = std::fs::read_to_string(dir.path().join("launches")).unwrap();
+    let launches = std::fs::read_to_string(site.dir.path().join("launches")).unwrap();
     assert_eq!(launches.lines().map(Path::new).collect::<Vec<_>>(), [&*old_path, &*old_path]);
 
     let stat_path = format!("/proc/{worker}/stat");

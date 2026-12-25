@@ -4,13 +4,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use libtest_mimic::{Arguments, Trial};
-use omgui_contracts_account::McpTransport;
-use omgui_contracts_base::tools::{CallCtx, OutputBlock, ToolOutput};
+use omgui_account_api::McpTransport;
+use omgui_tools_api::{CallCtx, OutputBlock, ToolOutput};
 use omgui_mcp::import::{self, App, Outcome, Source};
 use omgui_mcp::model::{CallToolRequestParams, ResourceContents};
 use omgui_mcp::{Backoff, Event, Manager, Options, Registry, ServerSpec, Status, allow_all};
-use omgui_settings::app::{ConfigStore, ProjectTools};
-use omgui_util::error::Errc;
+use omgui_settings::app::ConfigStore;
+use omgui_settings_api::ProjectTools;
+use omgui_util_api::error::Errc;
 use serde_json::json;
 
 const ROLE_ENV: &str = "OMGUI_MCP_FAKE_SERVER";
@@ -30,9 +31,9 @@ fn main() {
             std::thread::sleep(Duration::from_secs(60));
             return;
         }
-        #[expect(clippy::zombie_processes)]
-        let child = std::process::Command::new(std::env::current_exe().unwrap()).env(DESCENDANT_ENV, "leaf").spawn().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap()).env(DESCENDANT_ENV, "leaf").spawn().unwrap();
         std::fs::write(pid_file, child.id().to_string()).unwrap();
+        std::thread::spawn(move || child.wait().unwrap());
     }
     if std::env::var_os(ROLE_ENV).is_some() {
         return fake::serve_stdio();
@@ -43,9 +44,9 @@ fn main() {
         trial("registry_saves_probes_edits_and_imports", registry_saves_probes_edits_and_imports),
         trial("import_fixture_table", import_fixture_table),
         trial("host_tools_route_calls_through_the_filter", host_tools_route_calls_through_the_filter),
+        trial("http_tool_server_filter_applies_to_discovery_and_invocation", http_tool_server_filter_applies_to_discovery_and_invocation),
         #[cfg(windows)]
         trial("stdio_shutdown_kills_the_server_descendant", stdio_shutdown_kills_the_server_descendant),
-        trial("omp_bridge_serves_omp_tools_over_mcp", omp_bridge_serves_omp_tools_over_mcp),
     ];
     libtest_mimic::run(&Arguments::from_args(), tests).exit();
 }
@@ -57,8 +58,10 @@ fn trial<F: Future<Output = ()> + 'static>(name: &str, test: fn() -> F) -> Trial
     })
 }
 
-fn manager() -> Manager {
-    Manager::new(Options { backoff: Backoff { initial: Duration::from_millis(10), max: Duration::from_millis(200) }, connect_timeout: LIMIT }).unwrap()
+fn manager(servers: impl IntoIterator<Item = ServerSpec>) -> Manager {
+    let manager = Manager::new(Options { backoff: Backoff { initial: Duration::from_millis(10), max: Duration::from_millis(200) }, connect_timeout: LIMIT }).unwrap();
+    for spec in servers { manager.add(spec).unwrap(); }
+    manager
 }
 
 fn fake_stdio() -> (String, BTreeMap<String, String>) {
@@ -76,15 +79,14 @@ async fn wait_status(manager: &Manager, name: &str, wanted: impl Fn(&Status) -> 
 }
 
 async fn next_event(events: &mut tokio::sync::broadcast::Receiver<Event>, wanted: impl Fn(&Event) -> bool) -> Event {
-    let next = async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             let event = events.recv().await.unwrap();
             if wanted(&event) {
                 return event;
             }
         }
-    };
-    tokio::time::timeout(LIMIT, next).await.expect("event didn't arrive in time")
+    }).await.expect("event didn't arrive in time")
 }
 
 fn running(status: &Status) -> bool {
@@ -103,12 +105,10 @@ async fn stdio_shutdown_kills_the_server_descendant() {
     use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
-    let dir = tempfile::tempdir().unwrap();
-    let pid_file = dir.path().join("descendant.pid");
+    let (_dir, pid_file) = omgui_fs::testing::temporary_path("descendant.pid");
     let (command, mut env) = fake_stdio();
     env.insert(DESCENDANT_ENV.into(), pid_file.to_str().unwrap().into());
-    let manager = manager();
-    manager.add(ServerSpec::new("tree", McpTransport::Stdio { command, args: Vec::new(), env }).unwrap()).unwrap();
+    let manager = manager([ServerSpec::new("tree", McpTransport::Stdio { command, args: Vec::new(), env }).unwrap()]);
     wait_status(&manager, "tree", running).await;
     let pid = std::fs::read_to_string(pid_file).unwrap().parse::<u32>().unwrap();
     let process = unsafe { OwnedHandle::from_raw_handle(OpenProcess(PROCESS_SYNCHRONIZE, 0, pid)) };
@@ -118,9 +118,8 @@ async fn stdio_shutdown_kills_the_server_descendant() {
 }
 
 async fn stdio_server_lists_calls_reads_and_filters() {
-    let manager = manager();
-    manager.add(fake_spec("fake")).unwrap();
-    manager.add(ServerSpec::new("ghost", omgui_mcp::parse_command("/nonexistent/omgui-mcp-ghost --x").unwrap()).unwrap()).unwrap();
+    let ghost = ServerSpec::new("ghost", omgui_mcp::parse_command("/nonexistent/omgui-mcp-ghost --x").unwrap()).unwrap();
+    let manager = manager([fake_spec("fake"), ghost]);
     wait_status(&manager, "fake", running).await;
     let ghost = wait_status(&manager, "ghost", |status| matches!(status, Status::Error(_))).await;
     assert!(matches!(&ghost, Status::Error(message) if message.contains("/nonexistent/omgui-mcp-ghost")), "{ghost:?}");
@@ -137,10 +136,13 @@ async fn stdio_server_lists_calls_reads_and_filters() {
     assert!(matches!(contents.as_slice(), [ResourceContents::TextResourceContents { text, .. }] if text == "the notes"), "{contents:?}");
 
     let grant = |server: &str, tool: &str| server == "fake" && tool == "echo";
-    assert_eq!(manager.tools("fake", &grant).unwrap().len(), 1);
-    let view = manager.view(&grant).into_iter().find(|view| view.spec.name == "fake").unwrap();
-    let allowed: Vec<_> = view.tools.iter().filter(|tool| tool.allowed).map(|tool| tool.tool.name.as_ref()).collect();
-    assert_eq!((allowed, view.tools.len()), (vec!["echo"], 6));
+    let allowed = manager.tools("fake", &grant).unwrap();
+    assert_eq!(allowed.len(), 1);
+    let catalog = manager.catalog(|spec, _, tools| (spec.name.clone(), tools));
+    let (_, tools) = catalog.into_iter().find(|(name, _)| name == "fake").unwrap();
+    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.iter().filter(|tool| grant("fake", &tool.name)).collect::<Vec<_>>(), [&allowed[0]]);
+    assert_eq!(allowed[0].name, "echo");
     assert_eq!(manager.call_tool("fake", "crash", None, &grant).await.unwrap_err().code, Errc::PermissionDenied);
     assert_eq!(manager.status("fake"), Some(Status::Running), "the refused crash never reached the server");
 
@@ -159,10 +161,11 @@ async fn stdio_server_lists_calls_reads_and_filters() {
 }
 
 async fn crashed_server_restarts_with_its_error_shown() {
-    let manager = manager();
-    manager.add(fake_spec("fake")).unwrap();
+    let manager = manager([fake_spec("fake")]);
     wait_status(&manager, "fake", running).await;
     let first = call_text(&manager, "fake", "pid", json!({})).await;
+    manager.start("fake").unwrap();
+    assert_eq!(call_text(&manager, "fake", "pid", json!({})).await, first, "starting an active server must retain its supervisor");
     let mut events = manager.events();
     assert!(manager.call_tool("fake", "crash", None, &allow_all).await.is_err());
     let failed = next_event(&mut events, |event| matches!(event, Event::Status { status: Status::Error(_), .. })).await;
@@ -176,7 +179,7 @@ async fn registry_saves_probes_edits_and_imports() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConfigStore::in_dir(dir.path());
     let saved = || store.load().unwrap().mcp_servers.into_keys().collect::<Vec<_>>();
-    let registry = Registry::open(store.clone(), manager()).await.unwrap();
+    let registry = Registry::open(store.clone(), manager([])).await.unwrap();
     let manager = registry.manager();
 
     let url = fake::serve_http("secret").await;
@@ -199,15 +202,18 @@ async fn registry_saves_probes_edits_and_imports() {
     registry.set_enabled("two", false).await.unwrap();
     assert_eq!(manager.status("two"), Some(Status::Stopped));
     assert!(!store.load().unwrap().mcp_servers["two"].enabled);
+    for specs in [registry.specs().await, manager.specs()] {
+        assert!(!specs.iter().find(|spec| spec.name == "two").unwrap().enabled);
+    }
     registry.remove("two").await.unwrap();
+    assert_eq!(manager.remove("two").await.unwrap_err().code, Errc::NotFound);
     assert_eq!(registry.set_enabled("two", true).await.unwrap_err().code, Errc::NotFound);
 
     manager.shutdown().await;
-    let registry = Registry::open(store.clone(), self::manager()).await.unwrap();
+    let registry = Registry::open(store.clone(), self::manager([])).await.unwrap();
     assert_eq!(registry.specs().await.iter().map(|spec| spec.name.as_str()).collect::<Vec<_>>(), ["web"]);
     let (command, env) = fake_stdio();
-    let path = dir.path().join(".mcp.json");
-    std::fs::write(&path, json!({"mcpServers": {"imported": {"command": command, "env": env}}}).to_string()).unwrap();
+    let path = omgui_fs::testing::fixture_file(dir.path().join(".mcp.json"), json!({"mcpServers": {"imported": {"command": command, "env": env}}}).to_string());
     let files = [Source { app: App::Claude, path, project: None }];
     let report = registry.import_found(import::scan(&files).0).await.unwrap();
     assert!(matches!(report.entries[0].outcome, Outcome::Imported(_)));
@@ -225,8 +231,8 @@ async fn registry_saves_probes_edits_and_imports() {
 async fn import_fixture_table() {
     let dir = tempfile::tempdir().unwrap();
     let json = r#"{"mcpServers": {
-        "a": {"command": "srv", "args": ["-v"], "env": {"N": 1}},
         "b": {"type": "http", "url": "https://x.test/mcp", "headers": {"K": "v"}, "disabled": true},
+        "a": {"command": "srv", "args": ["-v"], "env": {"N": 1}},
         "c": {"type": "sse", "url": "https://x.test/sse"},
         "d": {"envFile": ".env", "command": "x"},
         "e": {"args": []}
@@ -254,9 +260,7 @@ async fn import_fixture_table() {
 }
 
 async fn host_tools_route_calls_through_the_filter() {
-    let manager = manager();
-    manager.add(fake_spec("fake")).unwrap();
-    manager.add(ServerSpec { enabled: false, ..fake_spec("off") }).unwrap();
+    let manager = manager([fake_spec("fake"), ServerSpec { enabled: false, ..fake_spec("off") }]);
     wait_status(&manager, "fake", running).await;
     let tools = omgui_mcp::host_tools(&manager, Arc::new(|server: &str, tool: &str| server == "fake" && tool != "crash"));
     let names: Vec<_> = tools.iter().map(|spec| spec.name.as_str()).collect();
@@ -264,7 +268,7 @@ async fn host_tools_route_calls_through_the_filter() {
     assert_eq!(tools[3].description, "[fake] Returns the current vault code.");
     assert_eq!(tools[3].input_schema["type"], "object");
 
-    let call = |name: &'static str, args: serde_json::Value| omgui_contracts_base::tools::call(&tools, CallCtx::default(), name, args);
+    let call = |name: &'static str, args: serde_json::Value| omgui_tools::call(&tools, CallCtx::default(), name, args);
     assert_eq!(call("fake__echo", json!({"text": "hi"})).await.unwrap(), ToolOutput::text("hi"));
     let picture = call("fake__picture", json!({})).await.unwrap();
     assert_eq!(picture.blocks[0], OutputBlock::Text("a picture".into()));
@@ -274,47 +278,28 @@ async fn host_tools_route_calls_through_the_filter() {
     manager.shutdown().await;
 }
 
-async fn omp_bridge_serves_omp_tools_over_mcp() {
-    use omgui_harness::testing::{FakeProcess, handshake_v2};
-    use omgui_mcp::bridge::{OmpBridgeConfig, OmpExecutor};
-    use rmcp::ServiceExt;
-
-    let read = json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]});
-    let edit = json!({"type": "object", "properties": {"input": {"type": "string"}}});
-    let dumped = json!([{"name": "read", "description": "Reads", "parameters": read}, {"name": "edit", "description": "Edits", "parameters": edit}]);
-    let state = json!({"type": "response", "id": "{{s}}", "command": "get_state", "success": true, "data": {"sessionId": "b", "dumpTools": dumped}});
-    let call = |n: u32, text: &str, is_error: bool| {
-        let end = json!({"type": "tool_execution_end", "toolCallId": format!("omgui-omp-bridge-call-{n}"), "toolName": "read",
-            "result": {"content": [{"type": "text", "text": text}]}, "isError": is_error});
-        let ack = json!({"type": "response", "id": format!("{{{{p{n}}}}}"), "command": "prompt", "success": true});
-        let done = json!({"type": "prompt_result", "id": format!("{{{{p{n}}}}}"), "agentInvoked": true, "status": "completed"});
-        format!("< prompt p{n}\n> {ack}\n> {end}\n> {done}\n")
-    };
-    let script = format!("{}< get_state s\n> {state}\n{}{}", handshake_v2(), call(1, "file text", false), call(2, "no such file", true));
-    let dir = tempfile::tempdir().unwrap();
-    let omp = FakeProcess::install(dir.path(), &script).unwrap();
-    let mut config = OmpBridgeConfig::new(dir.path(), dir.path().join("state"));
-    (config.program, config.tools) = (omp.executable().to_owned(), vec!["read".into(), "edit".into()]);
-    let executor = OmpExecutor::start(&config).await.unwrap();
-
-    let (server, client) = tokio::io::duplex(1 << 16);
-    let (reader, writer) = tokio::io::split(server);
-    tokio::spawn(omgui_mcp::ToolServer::new(executor.tools(), "omp").serve(reader, writer));
-    let client = ().serve(tokio::io::split(client)).await.unwrap();
-    let tools = client.list_all_tools().await.unwrap();
-    let listed: Vec<_> = tools.iter().map(|tool| (tool.name.as_ref(), serde_json::Value::Object((*tool.input_schema).clone()))).collect();
-    assert_eq!(listed, [("read", read), ("edit", edit)]);
-    let destructive: Vec<_> = tools.iter().map(|tool| tool.annotations.as_ref().and_then(|a| a.destructive_hint)).collect();
-    assert_eq!(destructive, [None, Some(true)], "no hints sent for read, so MCP's defaults apply");
-
-    let text = |result: &omgui_mcp::model::CallToolResult| (omgui_mcp::to_output(result.clone()).joined_text(), result.is_error);
-    let ok = client.call_tool(CallToolRequestParams::new("read").with_arguments(json!({"path": "a.rs"}).as_object().cloned().unwrap())).await.unwrap();
-    assert_eq!(text(&ok), ("file text".to_owned(), Some(false)));
-    let failed = client.call_tool(CallToolRequestParams::new("read")).await.unwrap();
-    assert_eq!(text(&failed), ("no such file".to_owned(), Some(true)));
-    assert!(client.call_tool(CallToolRequestParams::new("bash")).await.is_err(), "unknown tool refused");
-    assert_eq!(omp.received().into_iter().filter(|frame| frame["type"] == "prompt").count(), 2, "the refused call never reached omp");
-    client.cancel().await.unwrap();
+async fn http_tool_server_filter_applies_to_discovery_and_invocation() {
+    let tool = |name: &'static str| omgui_tools::typed(name, "", move |ctx: CallCtx, _: BTreeMap<String, serde_json::Value>| async move {
+        Ok(ToolOutput::text(format!("{name}:{}", ctx.session_id)))
+    });
+    let server = omgui_mcp::ToolServer::new(vec![tool("allowed"), tool("blocked")], "loa")
+        .with_tool_filter(|name, ctx| ctx.is_some_and(|ctx| ctx.session_id == "allowed") && name != "blocked");
+    let host = omgui_mcp::HttpHost::start(vec![("loa".into(), server)]).await.unwrap();
+    let token = host.token(CallCtx { session_id: "allowed".into(), ..Default::default() });
+    let spec = host.spec("loa", "loa", &token);
+    let manager = manager([ServerSpec::new("loa", spec.transport).unwrap()]);
+    wait_status(&manager, "loa", running).await;
+    let names: Vec<_> = manager.tools("loa", &allow_all).unwrap().into_iter().map(|tool| tool.name).collect();
+    assert_eq!(names, ["allowed"]);
+    assert_eq!(call_text(&manager, "loa", "allowed", json!({})).await, "allowed:allowed");
+    let error = manager.call_tool("loa", "blocked", None, &allow_all).await.unwrap_err();
+    assert!(error.message.contains("unknown tool: blocked"), "{}", error.message);
+    manager.shutdown().await;
+    manager.start("loa").unwrap();
+    wait_status(&manager, "loa", running).await;
+    let mut status = manager.watch("loa").unwrap();
+    drop(manager);
+    assert_eq!(*tokio::time::timeout(LIMIT, status.wait_for(|s| *s == Status::Stopped)).await.unwrap().unwrap(), Status::Stopped);
 }
 
 mod fake {

@@ -1,3 +1,4 @@
+import {analyzerExecutable} from './platform';
 import {createHash} from 'node:crypto';
 import {constants} from 'node:fs';
 import {access, open, realpath, stat} from 'node:fs/promises';
@@ -5,13 +6,9 @@ import {basename, isAbsolute} from 'node:path';
 import type {
   BrowserWindow, MessageBoxOptions, MessageBoxReturnValue, OpenDialogOptions, OpenDialogReturnValue,
 } from 'electron';
-import {
-  parseRustSharingStatus,
-  parseWorkloadSnapshot,
-  parseWorkloadStopTicket,
-  processManagerRequests,
-} from '../shared/processManager';
-import type {DesktopHandle} from '../../../app/host/feature-host';
+import {parseRustSharingStatus, parseWorkloadSnapshot, parseWorkloadStopTicket} from '../shared/processManager';
+import {processManagerRequests} from '../shared/wiring';
+import type {DesktopHandle} from '../../../app/host/api';
 
 export interface ProcessManagerNative {
   processManagerSnapshot(dataDir: string): Promise<string>;
@@ -38,9 +35,8 @@ function reviewablePath(path: string): string {
 }
 
 async function analyzerDigest(path: string): Promise<string> {
-  const expected = process.platform === 'win32' ? 'rust-analyzer.exe' : 'rust-analyzer';
-  if (basename(path) !== expected) {
-    throw new Error(`Choose the toolchain’s ${expected} executable, not a rustup proxy.`);
+  if (basename(path) !== analyzerExecutable) {
+    throw new Error(`Choose the toolchain’s ${analyzerExecutable} executable, not a rustup proxy.`);
   }
   await access(path, constants.X_OK);
   const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);

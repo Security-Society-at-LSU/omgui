@@ -3,14 +3,14 @@ use std::collections::BTreeMap;
 mod recipes;
 
 pub use recipes::Recipes;
-use omgui_settings::app::Appearance;
-use omgui_util::error::Error;
+use crate::Appearance;
+use omgui_util_api::error::Error;
 
-use crate::model::font::{Stretch, Style, Weight};
-use crate::tokens::flatten;
-use crate::{AlphaRole, ColorRole, LayoutRole, LineRole, Paint, RadiusRole, SpaceRole, StyleKey, StyleSpec, StyleState, TextRole, ThemeCatalog, TokenSet, Variant, font_name, hex_string};
+use crate::tokens::{STYLES, visit};
+use crate::{ColorRole, Paint, TextRole, ThemeCatalog, TokenSet, Variant, font_name, hex_string};
 
 pub type Values = BTreeMap<String, String>;
+type Declarations<'a> = BTreeMap<String, &'a str>;
 
 pub struct WireTokens {
     pub values: Values,
@@ -20,166 +20,77 @@ pub struct WireTokens {
 }
 
 pub fn resolve(catalog: &ThemeCatalog, appearance: &Appearance, preferred: Variant) -> (TokenSet, WireTokens, Vec<Error>) {
-    let mut declared = Values::new();
+    let mut declared = Declarations::new();
     let (set, errors) = catalog.resolve_traced(appearance, preferred, |set, theme, key| {
         let owner = theme.map_or("Profile override", |theme| theme.name.as_str());
-        set.canonical_keys(key, |key| { declared.insert(key.to_owned(), owner.to_owned()); });
+        set.canonical_keys(key, |key| { declared.insert(key.to_owned(), owner); });
     });
     let builtin = format!("Built-in ({})", set.variant.as_str());
     let mut values = Values::new();
     let mut sources = Values::new();
-    {
+    let recipes = {
         let mut add = |key: String, value: String, source: Option<&str>| {
-            sources.insert(key.clone(), source.or_else(|| declared.get(&key).map(String::as_str)).unwrap_or(&builtin).to_owned());
+            sources.insert(key.clone(), source.or_else(|| declared.get(&key).copied()).unwrap_or(&builtin).to_owned());
             values.insert(key, value);
         };
         for &role in ColorRole::ALL {
             let key = format!("color.{role}");
-            let source = declared.get(&key).or_else(|| {
-                let fallback = match role.fallback() {
-                    Some(Paint::Role(other) | Paint::Alpha(other, _)) => Some(other),
-                    _ => None,
-                };
-                let mut role = role.syntax_source().or(fallback)?;
-                loop {
-                    if let Some(source) = declared.get(&format!("color.{role}")) { break Some(source); }
-                    match role.fallback() {
-                        Some(Paint::Role(other)) => role = other,
-                        _ => break None,
-                    }
-                }
-            });
-            add(key, hex_string(set.color(role)), source.map(String::as_str));
+            let mut origin = role;
+            while let Some(Paint::Role(next) | Paint::Alpha(next, _)) = origin.inherited(|r| set.is_explicit(r)) {
+                origin = next;
+            }
+            let source = if origin == role { None } else { declared.get(&format!("color.{origin}")) };
+            add(key, hex_string(set.color(role)), source.copied());
         }
-        for &r in SpaceRole::ALL { add(format!("space.{r}"), set.space(r).to_string(), None); }
-        for &r in RadiusRole::ALL { add(format!("radius.{r}"), set.radius(r).to_string(), None); }
-        for &r in AlphaRole::ALL { add(format!("alpha.{r}"), set.alpha(r).to_string(), None); }
-        for &r in LineRole::ALL { add(format!("line.{r}"), set.line(r).to_string(), None); }
-        for &r in LayoutRole::ALL { add(format!("layout.{r}"), set.layout(r).to_string(), None); }
-        for &r in TextRole::ALL { add(format!("text.{r}"), set.text(r).to_string(), None); }
-        for (name, role) in TextRole::ALL.iter().map(|&r| (r.as_str(), r)).chain([("ui", TextRole::Body)]) {
+        for (name, role) in font_roles() {
             let f = set.font(role);
             let family = font_name(f).unwrap_or(if role == TextRole::Mono { "monospace" } else { "sans-serif" });
             let family_key = format!("font.{name}.family");
-            add(format!("font.{name}"), family.to_owned(), declared.get(&family_key).map(String::as_str));
+            add(format!("font.{name}"), family.to_owned(), declared.get(&family_key).copied());
             add(family_key, family.to_owned(), None);
-            add(format!("font.{name}.weight"), weight(f.weight).to_string(), None);
-            add(format!("font.{name}.style"), style(f.style).to_owned(), None);
-            add(format!("font.{name}.stretch"), stretch(f.stretch).to_owned(), None);
+            add(format!("font.{name}.weight"), ((f.weight as u16 + 1) * 100).to_string(), None);
+            add(format!("font.{name}.style"), STYLES[f.style as usize].1.to_owned(), None);
+            add(format!("font.{name}.stretch"), css_stretch(f.stretch).to_owned(), None);
         }
-        let mut add_value = |key: &str, value: String| add(key.to_owned(), value, None);
-        for (key, value) in [
-            ("line.height", set.line_height), ("scale.text", set.text_scale), ("scale.space", set.space_scale),
-            ("window.opacity", set.window.opacity), ("icon.scale", set.icon.scale),
-            ("motion.shimmer.band", set.motion.shimmer_band), ("motion.spinner.turns", set.motion.spinner_turns),
-        ] { add_value(key, value.to_string()); }
-        for (key, paint) in [("window.caption.bg", set.window.caption_bg), ("window.caption.fg", set.window.caption_fg), ("window.border", set.window.border)] {
-            add_value(key, set.chrome(paint).map_or_else(|| "system".to_owned(), hex_string));
-        }
-        add_value("window.backdrop", set.window.backdrop.as_str().to_owned());
-        add_value("window.plain", set.window.plain.to_string());
-        add_value("window.glass", set.window.glass.to_string());
-        add_value("chat.thought_stream", set.chat.thought_stream.as_str().to_owned());
-        add_value("icon.set", if set.icon.dir.is_some() { "custom" } else { "lucide" }.to_owned());
-        if let Some(stroke) = set.icon.stroke { add_value("icon.stroke", stroke.to_string()); }
-        add_value("motion.shimmer.cycle", set.motion.shimmer_cycle_ms.to_string());
-        add_value("motion.frame", set.motion.frame_ms.to_string());
-        if let Some(ground) = &set.ground {
-            if let Some(path) = &ground.image && let Some(name) = path.file_name() {
-                add_value("window.ground.image", format!("images/{}", name.to_string_lossy()));
-            }
-            add_value("window.ground.fit", ground.fit.as_str().to_owned());
-            add_value("window.ground.align", ground.align.as_str().to_owned());
-            add_value("window.ground.opacity", ground.opacity.to_string());
-            add_value("window.ground.min_contrast", ground.min_contrast.to_string());
-            add_value("window.ground.attach", ground.attach.as_str().to_owned());
-            if let Some(tint) = ground.tint { add_value("window.ground.tint", hex_string(set.paint(tint))); }
-            if let Some(gradient) = &ground.gradient {
-                add_value("window.ground.gradient.angle", gradient.angle.to_string());
-                if !gradient.stops.is_empty() {
-                    let stops: Vec<_> = gradient.stops.iter().map(|&(paint, at)| (hex_string(set.paint(paint)), at)).collect();
-                    add_value("window.ground.gradient.stops", serde_json::to_string(&stops).expect("validated stops"));
+        set.settings(|section, name, value| {
+            use crate::tokens::Setting::*;
+            let text = match value {
+                Number(n) => n.to_string(),
+                Scaled(n, scale) => (n * scale).to_string(),
+                Integer(n) => n.to_string(),
+                Flag(b) => b.to_string(),
+                Text(s) => s,
+                Color(p) => hex_string(set.paint(p)),
+                Stops([]) => return,
+                Stops(stops) => {
+                    let stops: Vec<_> = stops.iter().map(|&(p, at)| (hex_string(set.paint(p)), at)).collect();
+                    serde_json::to_string(&stops).expect("validated stops")
                 }
-            }
-            if let Some(pattern) = &ground.pattern {
-                add_value("window.ground.pattern.kind", pattern.kind.as_str().to_owned());
-                add_value("window.ground.pattern.color", hex_string(set.paint(pattern.color)));
-                add_value("window.ground.pattern.spacing", (pattern.spacing * set.space_scale).to_string());
-                add_value("window.ground.pattern.size", pattern.size.to_string());
-                add_value("window.ground.pattern.seed", pattern.seed.to_string());
-            }
-        }
-    }
-    for &key in set.styles.keys() {
-        for &state in StyleState::ALL {
-            let spec = set.spec_of(key, state);
-            let look = set.look(key, state);
-            let mut add = |field, value| {
-                let source = recipes::origin(&set, &declared, key, state.into(), field).unwrap_or(&builtin);
-                let key = recipe_key(key, state, field);
-                sources.insert(key.clone(), source.to_owned());
-                values.insert(key, value);
             };
-            fields(&set, spec, |field, value| {
-                add(field, if field == "bg" && look.bg.is_none() { "#00000000".to_owned() } else { value });
-            });
-            if spec.border.is_some() && spec.border_width.is_none() { add("border_width", look.border.width.to_string()); }
-            if let Some(rail) = look.rail {
-                if spec.rail_width.is_none() { add("rail.width", rail.width.to_string()); }
-                if spec.rail_gap.is_none() { add("rail.gap", rail.gap.to_string()); }
-            }
-        }
-    }
-    let mut overrides = Vec::new();
-    flatten("", &appearance.overrides, &mut overrides);
-    let overrides = overrides.into_iter().map(|(key, value)| (key, value.as_str().map_or_else(|| value.to_string(), str::to_owned))).collect();
-    let recipes = recipes::resolve(&set, &declared);
+            add([section, ".", name].concat(), text, None);
+        });
+        if set.icon.dir.is_none() { add("icon.set".into(), "lucide".into(), None); }
+        recipes::resolve(&set, &declared, |path, value, source| add(path, value, Some(source.unwrap_or(&builtin))))
+    };
+    let mut overrides = Values::new();
+    visit("", &appearance.overrides, &mut |key, value| {
+        overrides.insert(key, value.as_str().map_or_else(|| value.to_string(), str::to_owned));
+    });
     (set, WireTokens { values, overrides, sources, recipes }, errors)
 }
 
-fn recipe_key(key: StyleKey, state: StyleState, field: &str) -> String {
-    format!("style.{}.{}.{}.{field}", key.component, key.part, state.as_str())
+pub(super) fn font_roles() -> impl Iterator<Item = (&'static str, TextRole)> {
+    TextRole::ALL.iter().map(|&r| (r.as_str(), r)).chain([("ui", TextRole::Body)])
 }
 
-fn fields(set: &TokenSet, spec: StyleSpec, mut add: impl FnMut(&'static str, String)) {
-    for (key, paint) in [("bg", spec.bg), ("fg", spec.fg), ("border", spec.border), ("shadow", spec.shadow), ("rail.color", spec.rail_color)] {
-        if let Some(paint) = paint { add(key, hex_string(set.paint(paint))); }
-    }
-    if let Some(r) = spec.radius { add("radius", set.radius(r).to_string()); }
-    for (key, n) in numbers(spec) {
-        if let Some(n) = n { add(key, (if key.starts_with("padding_") { n * set.space_scale } else { n }).to_string()); }
-    }
+pub(super) fn css_stretch(stretch: crate::model::font::Stretch) -> &'static str {
+    CSS_STRETCHES[usize::from(stretch.to_number() - 1)]
 }
 
-fn numbers(spec: StyleSpec) -> [(&'static str, Option<f32>); 12] {
-    [
-        ("border_width", spec.border_width), ("shadow_x", spec.shadow_x), ("shadow_y", spec.shadow_y),
-        ("shadow_blur", spec.shadow_blur), ("padding_x", spec.padding_x), ("padding_y", spec.padding_y),
-        ("cut.top_left", spec.cut.top_left), ("cut.top_right", spec.cut.top_right),
-        ("cut.bottom_left", spec.cut.bottom_left), ("cut.bottom_right", spec.cut.bottom_right),
-        ("rail.width", spec.rail_width), ("rail.gap", spec.rail_gap),
-    ]
-}
-
-fn weight(w: Weight) -> u16 {
-    match w {
-        Weight::Thin => 100, Weight::ExtraLight => 200, Weight::Light => 300, Weight::Normal => 400,
-        Weight::Medium => 500, Weight::Semibold => 600, Weight::Bold => 700, Weight::ExtraBold => 800, Weight::Black => 900,
-    }
-}
-
-fn style(s: Style) -> &'static str {
-    match s { Style::Normal => "normal", Style::Italic => "italic", Style::Oblique => "oblique" }
-}
-
-fn stretch(s: Stretch) -> &'static str {
-    match s {
-        Stretch::UltraCondensed => "ultra-condensed", Stretch::ExtraCondensed => "extra-condensed",
-        Stretch::Condensed => "condensed", Stretch::SemiCondensed => "semi-condensed", Stretch::Normal => "normal",
-        Stretch::SemiExpanded => "semi-expanded", Stretch::Expanded => "expanded", Stretch::ExtraExpanded => "extra-expanded",
-        Stretch::UltraExpanded => "ultra-expanded",
-    }
-}
+const CSS_STRETCHES: [&str; 9] = [
+    "ultra-condensed", "extra-condensed", "condensed", "semi-condensed", "normal",
+    "semi-expanded", "expanded", "extra-expanded", "ultra-expanded",
+];
 
 #[cfg(test)]
 mod tests {
@@ -215,8 +126,8 @@ mod tests {
 
         for input in [r#""false""#, "0", "[false]", "{}"] {
             let errors = set.apply_table(&layer(input));
-            assert!(matches!(errors.as_slice(), [error] if error.code == omgui_util::error::Errc::InvalidArgument
-                && error.msg.contains("window.glass")), "{input}: {errors:?}");
+            assert!(matches!(errors.as_slice(), [error] if error.code == omgui_util_api::error::Errc::InvalidArgument
+                && error.message.contains("window.glass")), "{input}: {errors:?}");
             assert!(set.window.glass, "{input} replaced the theme's glass value");
         }
 

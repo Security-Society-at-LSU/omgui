@@ -36,6 +36,14 @@ impl Node {
         self.attr(name)?.trim().parse().ok()
     }
 
+    pub fn percent(&self, name: &str, fallback: f32) -> f32 {
+        self.num(name).map_or(fallback, |v| v as f32 / 100_000.0)
+    }
+
+    pub fn uint(&self, name: &str) -> Option<u32> {
+        self.int(name).map(|v| v.max(0) as u32)
+    }
+
     pub fn flag(&self, name: &str) -> Option<bool> {
         self.attr(name).map(|v| matches!(v, "1" | "true" | "on"))
     }
@@ -44,8 +52,12 @@ impl Node {
         self.children.iter().find(|c| c.name == name)
     }
 
-    pub fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Node> + 'a {
+    pub fn all<'a>(&'a self, name: &'a str) -> impl DoubleEndedIterator<Item = &'a Node> + Clone + 'a {
         self.children.iter().filter(move |c| c.name == name)
+    }
+
+    pub fn items<'a>(&'a self, list: &'a str, name: &'a str) -> impl Iterator<Item = &'a Node> + 'a {
+        self.child(list).into_iter().flat_map(move |node| node.all(name))
     }
 
     pub fn path(&self, names: &[&str]) -> Option<&Node> {
@@ -56,12 +68,12 @@ impl Node {
         self.children.iter().find_map(|c| if c.name == name { Some(c) } else { c.find(name) })
     }
 
-    pub fn descendants<'a>(&'a self, name: &'a str, out: &mut Vec<&'a Node>) {
+    pub fn descendants(&self, name: &str, visit: &mut impl FnMut(&Node)) {
         for c in &self.children {
             if c.name == name {
-                out.push(c);
+                visit(c);
             }
-            c.descendants(name, out);
+            c.descendants(name, visit);
         }
     }
 }
@@ -85,31 +97,22 @@ fn adopt(parent: &mut Node, node: Node) {
         parent.children.push(node);
         return;
     }
-    let mut skipped = Vec::new();
-    let mut chosen = None;
     for branch in node.children {
-        match branch.name.as_str() {
-            "Choice" => {
-                let requires = branch.attr("Requires").unwrap_or_default().to_owned();
-                if chosen.is_none() && requires.split_whitespace().all(|p| SUPPORTED_CHOICES.contains(&p)) {
-                    chosen = Some(branch.children);
-                } else if chosen.is_none() {
-                    skipped.push(requires);
-                }
+        if branch.name == "Choice" {
+            let requires = branch.attr("Requires").unwrap_or_default();
+            if !requires.split_whitespace().all(|p| SUPPORTED_CHOICES.contains(&p)) {
+                parent.children.push(Node {
+                    name: UNSUPPORTED.to_owned(),
+                    attrs: vec![("requires".to_owned(), requires.to_owned())],
+                    ..Node::default()
+                });
+                continue;
             }
-            "Fallback" if chosen.is_none() => chosen = Some(branch.children),
-            _ => {}
+        } else if branch.name != "Fallback" {
+            continue;
         }
-    }
-    for requires in skipped {
-        parent.children.push(Node {
-            name: UNSUPPORTED.to_owned(),
-            attrs: vec![("requires".to_owned(), requires)],
-            ..Node::default()
-        });
-    }
-    for child in chosen.unwrap_or_default() {
-        adopt(parent, child);
+        parent.children.extend(branch.children);
+        break;
     }
 }
 
@@ -117,6 +120,7 @@ pub(crate) fn parse(xml: &str) -> XmlResult<Node> {
     let mut reader = xml_reader(xml);
     let mut stack = vec![Node::default()];
     loop {
+        let top = stack.last_mut().ok_or("unbalanced XML")?;
         match reader.read_event().map_err(|e| e.to_string())? {
             Event::Start(e) => {
                 if stack.len() > MAX_DEPTH {
@@ -124,35 +128,18 @@ pub(crate) fn parse(xml: &str) -> XmlResult<Node> {
                 }
                 stack.push(element(&e)?);
             }
-            Event::Empty(e) => {
-                let node = element(&e)?;
-                adopt(stack.last_mut().ok_or("unbalanced XML")?, node);
-            }
+            Event::Empty(e) => adopt(top, element(&e)?),
             Event::End(_) => {
                 let node = stack.pop().ok_or("unbalanced XML")?;
                 adopt(stack.last_mut().ok_or("unbalanced end tag")?, node);
             }
-            Event::Text(t) => {
-                if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&t.xml10_content());
-                }
-            }
-            Event::CData(t) => {
-                if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&t);
-                }
-            }
-            Event::GeneralRef(r) => {
-                let resolved = match r.resolve_char_ref().map_err(|e| e.to_string())? {
-                    Some(c) => c.to_string(),
-                    None => quick_xml::escape::resolve_predefined_entity(&r)
-                        .ok_or_else(|| format!("unknown entity &{};", &*r))?
-                        .to_owned(),
-                };
-                if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&resolved);
-                }
-            }
+            Event::Text(t) => top.text.push_str(&t.xml10_content()),
+            Event::CData(t) => top.text.push_str(&t),
+            Event::GeneralRef(r) => match r.resolve_char_ref().map_err(|e| e.to_string())? {
+                Some(c) => top.text.push(c),
+                None => top.text.push_str(quick_xml::escape::resolve_predefined_entity(&r)
+                    .ok_or_else(|| format!("unknown entity &{};", &*r))?),
+            },
             Event::Eof => break,
             _ => {}
         }

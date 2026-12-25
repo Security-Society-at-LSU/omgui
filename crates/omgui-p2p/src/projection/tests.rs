@@ -1,8 +1,17 @@
+use omgui_journal::editor_files::MessageAttachments;
+use omgui_journal::editor_files::JournalPrompt;
 use super::*;
 use omgui_bus::Store;
-use omgui_contracts_harness::{DraftAttachments, Prompt};
-use omgui_core::{Value, schema::is_host_only_field};
+use omgui_harness_api::{DraftAttachments, Prompt};
+use omgui_core_api::schema::is_host_only_field;
+use omgui_core_api::Value;
 use omgui_trust::PublicKey;
+
+fn source_dom(harness: &str) -> (Dom, Patch) {
+    let mut source = Dom::new();
+    let root = source.commit(crate::test_peers::session_root("s", harness, "owner", 1, []), 1).unwrap();
+    (source, root)
+}
 
 fn accepted(projection: &mut Projection, patch: &Patch, access: Access<'_>) -> Option<Patch> {
     let mut patches = projection.accept(patch, access).unwrap();
@@ -13,10 +22,8 @@ fn accepted(projection: &mut Projection, patch: &Patch, access: Access<'_>) -> O
 #[test]
 fn job_call_references_follow_visible_node_numbers() {
     use ElementKind as K;
-    let mut source = Dom::new();
-    let attrs = [(attr::ID, "s".into()), (attr::NODE, "owner".into()), (attr::HARNESS, "omp".into()), (attr::CREATED, Value::Int(1))];
-    let root = source.commit(Draft::insert(NodeId::DOCUMENT, K::Session, attrs, ""), 1).unwrap().node;
-    let turn = source.commit(Draft::insert(root, K::Turn, Attrs::new(), ""), 1).unwrap().node;
+    let (mut source, root) = source_dom("omp");
+    let turn = source.commit(Draft::insert(root.node, K::Turn, Attrs::new(), ""), 1).unwrap().node;
     let mut add_call = || source.commit(Draft::insert(turn, K::Call, [(attr::TOOL, "bash")], ""), 1).unwrap().node;
     let hidden = add_call();
     let call = add_call();
@@ -42,17 +49,15 @@ fn job_call_references_follow_visible_node_numbers() {
 
 #[test]
 fn peer_forks_keep_todo_series_through_seed_live_updates_and_rewind() {
-    use omgui_core::ElementKind as K;
-    let mut source = Dom::new();
-    let attrs = [(attr::ID, "s".into()), (attr::NODE, "owner".into()), (attr::HARNESS, "claude-code".into()), (attr::CREATED, Value::Int(1))];
-    let root = source.commit(Draft::insert(NodeId::DOCUMENT, K::Session, attrs, ""), 1).unwrap().node;
-    let hidden = source.commit(Draft::insert(root, K::Todo, [(attr::ID, "private-task")], "private"), 2).unwrap().node;
-    let a = source.commit(Draft::insert(root, K::Turn, [(attr::STATUS, "done")], ""), 3).unwrap().node;
+    use omgui_core_api::ElementKind as K;
+    let (mut source, root) = source_dom("claude-code");
+    let hidden = source.commit(Draft::insert(root.node, K::Todo, [(attr::ID, "private-task")], "private"), 2).unwrap().node;
+    let a = source.commit(Draft::insert(root.node, K::Turn, [(attr::STATUS, "done")], ""), 3).unwrap().node;
     let first = source.commit(Draft::insert(a, K::Todo, [(attr::TODO_SERIES, "series"), (attr::STATE, "pending")], "First"), 4).unwrap().node;
     source.commit(Draft::insert(a, K::Todo, [(attr::STATE, "pending")], "Unrelated"), 5).unwrap();
     let access = |_: &Dom, _: Action, node: Option<NodeId>| node != Some(hidden);
     let (mut live, mut history) = Projection::seeded(source.clone(), &access, true, &[Action::Fork]).unwrap();
-    let b = source.commit(Draft::insert(root, K::Turn, [(attr::STATUS, "done")], ""), 6).unwrap();
+    let b = source.commit(Draft::insert(root.node, K::Turn, [(attr::STATUS, "done")], ""), 6).unwrap();
     history.patches.push((&accepted(&mut live, &b, &access).unwrap()).into());
     let revision = source.commit(Draft::insert(b.node, K::Todo, [(attr::TODO_SERIES, "series"), (attr::STATE, "done")], "Renamed"), 7).unwrap();
     history.patches.push((&accepted(&mut live, &revision, &access).unwrap()).into());
@@ -68,46 +73,27 @@ fn peer_forks_keep_todo_series_through_seed_live_updates_and_rewind() {
         let series = |view: &Dom| view.iter().filter(|n| n.str_attr(attr::TODO_SERIES) == Some("series"))
             .map(|n| (n.text.clone(), n.str_attr(attr::STATE).unwrap().to_owned())).collect::<Vec<_>>();
         assert_eq!(series(&view), [("First".into(), "pending".into()), ("Renamed".into(), "done".into())]);
-        let last_turn = view.children_of_kind(view.root().unwrap().id, K::Turn).last().unwrap().id;
+        let last_turn = view.children_of_kind(view.root().unwrap().id, K::Turn).next_back().unwrap().id;
         view.commit(Draft::remove(last_turn), 8).unwrap();
         assert_eq!(series(&view), [("First".into(), "pending".into())]);
         assert!(view.get(first).unwrap().str_attr(attr::TODO_SERIES).is_none());
     }
 }
 
-#[test]
-fn projected_opencode_fork_exports_the_shared_conversation() {
-    use omgui_core::MemorySink;
-    use omgui_harness::{kit::NativeCodec, opencode::OpenCodeNative};
-    use serde_json::Value as Json;
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../omgui-harness/fixtures/opencode/native.json");
-    let sink = MemorySink::new();
-    OpenCodeNative::import(&fixture, &sink).unwrap();
-    let (_, seed) = Projection::seeded(sink.dom(), &|_, _, _| true, true, &[Action::Fork]).unwrap();
-    let temp = tempfile::tempdir().unwrap();
-    let store = Store::new(temp.path(), omgui_bus::JournalOptions::default()).unwrap();
-    let mut dom = seed.fork(&store, "fork", PublicKey([1; 32]), PublicKey([2; 32])).unwrap().load().unwrap();
-    let turn = dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap().id;
-    dom.commit(Draft::insert(turn, ElementKind::Ext, [(attr::HARNESS, "other"), (attr::TYPE, "message")], "other extension"), 200).unwrap();
-    let path = temp.path().join("export.json");
-    OpenCodeNative::export(&dom, &path).unwrap();
-    let file: Json = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let messages = file["messages"].as_array().unwrap();
-    let roles: Vec<_> = messages.iter().map(|m| m["info"]["role"].as_str().unwrap()).collect();
-    assert_eq!(roles, ["user", "assistant", "user"]);
-    let parts: Vec<_> = messages.iter().flat_map(|m| m["parts"].as_array().unwrap()).collect();
-    assert_eq!(parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>(), ["hi", "thinking", "done", "more"]);
-    assert!(parts.iter().any(|p| p.pointer("/state/output").and_then(Json::as_str) == Some("ok")));
-    assert!(parts.iter().all(|p| matches!(p["type"].as_str(), Some("text" | "reasoning" | "tool"))));
-    assert!(parts.iter().all(|p| p["id"].as_str().is_some_and(|id| id.starts_with("prt_"))));
+fn replay_replica(received: &[&Patch]) -> Dom {
+    let mut replica = Dom::new();
+    for &encoded in received {
+        let patch = crate::wire::replica_patch(&replica, encoded.into()).unwrap();
+        assert!(!format!("{patch:?}").contains("private-"));
+        replica.apply(&patch).unwrap();
+    }
+    replica
 }
 
 #[test]
 fn legacy_native_file_parts_and_checkpoints_are_private_on_seed_updates_and_receipt() {
-    use omgui_core::schema::native_attr;
-    let mut source = Dom::new();
-    let attrs = [(attr::ID, "s".into()), (attr::NODE, "owner".into()), (attr::HARNESS, "opencode".into()), (attr::CREATED, Value::Int(1))];
-    let root = source.commit(Draft::insert(NodeId::DOCUMENT, ElementKind::Session, attrs, ""), 1).unwrap();
+    use omgui_core_api::schema::native_attr;
+    let (mut source, root) = source_dom("opencode");
     let private = r#"{"type":"file","url":"file:///owner/private-item"}"#;
     let file = source.commit(Draft::insert(root.node, ElementKind::Ext, [(attr::HARNESS,"opencode"), (attr::TYPE,"part"), ("x-part","private-part")], private), 2).unwrap();
     let message = source.commit(Draft::insert(root.node, ElementKind::Ext, [
@@ -123,28 +109,21 @@ fn legacy_native_file_parts_and_checkpoints_are_private_on_seed_updates_and_rece
         assert!(!format!("{patch:?}").contains("private-"));
         view.apply(&Patch::try_from(patch).unwrap()).unwrap();
     }
-    assert_eq!(view.get(file.node).unwrap().text, omgui_contracts_base::session::FILE_PART_PLACEHOLDER);
+    assert_eq!(view.get(file.node).unwrap().text, omgui_journal::shared::FILE_PART_PLACEHOLDER);
     view.apply(&accepted(&mut projection, &update, &|_, _, _| true).unwrap()).unwrap();
     assert!(accepted(&mut projection, &lineage, &|_, _, _| true).is_none());
-    let mut replica = Dom::new();
     assert!(accepted(&mut projection, &metadata, &|_, _, _| true).is_none());
     view.apply(&accepted(&mut projection, &changed, &|_, _, _| true).unwrap()).unwrap();
     assert_eq!(view.get(message.node).unwrap().text, "{}");
-    for encoded in [&root, &file, &message, &update, &lineage, &metadata, &changed] {
-        let patch = crate::wire::replica_patch(&replica, encoded.into()).unwrap();
-        assert!(!format!("{patch:?}").contains("private-"));
-        replica.apply(&patch).unwrap();
-    }
+    let replica = replay_replica(&[&root, &file, &message, &update, &lineage, &metadata, &changed]);
     assert_eq!(view.get(file.node).unwrap().text, replica.get(file.node).unwrap().text);
     assert!(replica.get(root.node).unwrap().attr(native_attr::CLAUDE_FORK).is_none());
 }
 
 #[test]
 fn local_attachments_stay_out_of_seed_and_live_patches_and_older_peer_replicas() {
-    use omgui_core::schema::native_attr;
-    let mut source = Dom::new();
-    let root_attrs = [(attr::ID, "s".into()), (attr::NODE, "owner".into()), (attr::HARNESS, "omp".into()), (attr::CREATED, Value::Int(1))];
-    let root = source.commit(Draft::insert(NodeId::DOCUMENT, ElementKind::Session, root_attrs, ""), 1).unwrap();
+    use omgui_core_api::schema::native_attr;
+    let (mut source, root) = source_dom("omp");
     let files = DraftAttachments { mentions: vec!["notes.md".into()], images: [(1, "fixture.png".into())].into(), files: vec!["report.pdf".into()] };
     let prompt = Prompt { text: "@notes.md [Image #1]".into(), editor_files: files.clone(), sent_images: vec!["private-key".into()], ..Default::default() };
     let message = || prompt.journal_message(root.node, [(attr::ROLE, "user"), ("x-shared", "tag")]).unwrap();
@@ -168,22 +147,15 @@ fn local_attachments_stay_out_of_seed_and_live_patches_and_older_peer_replicas()
     }
 
     let append = source.commit(Draft::append(second.node, " done"), 6).unwrap();
-    let received = [&root, &first, &second, &marker, &update, &append];
-    let mut replica = Dom::new();
-    for encoded in received {
-        let patch = crate::wire::replica_patch(&replica, encoded.into()).unwrap();
-        replica.apply(&patch).unwrap();
-    }
+    let replica = replay_replica(&[&root, &first, &second, &marker, &update, &append]);
     assert!(replica.iter().all(|node| node.attrs.keys().all(|name| !is_host_only_field(node.kind, name))));
     assert_eq!(replica.get(second.node).unwrap().text, format!("{} done", prompt.text));
 }
 #[test]
 fn legacy_omp_subagent_session_paths_stay_private_while_delegated_links_survive() {
-    use omgui_contracts_base::agent_run::{Activity, RunDetails, RunTool};
-    let mut source = Dom::new();
-    let root_attrs = [(attr::ID, "s".into()), (attr::NODE, "owner".into()), (attr::HARNESS, "omp".into()), (attr::CREATED, Value::Int(1))];
-    let root = source.commit(Draft::insert(NodeId::DOCUMENT, ElementKind::Session, root_attrs, ""), 1).unwrap().node;
-    let turn = source.commit(Draft::insert(root, ElementKind::Turn, Attrs::new(), ""), 1).unwrap().node;
+    use omgui_journal::agent_run::{Activity, RunDetails, RunTool};
+    let (mut source, root) = source_dom("omp");
+    let turn = source.commit(Draft::insert(root.node, ElementKind::Turn, Attrs::new(), ""), 1).unwrap().node;
     let private_path = "file:///owner/.omp/sessions/private-run.jsonl";
     let details = RunDetails { activity: Some(Activity::RunningTool), current_tool: Some(RunTool { name: "bash".into(), preview: Some("file:///owner/private-preview".into()), ..Default::default() }), ..Default::default() };
     let hidden = source.commit(Draft::insert(turn, ElementKind::Job, [
@@ -204,16 +176,16 @@ fn legacy_omp_subagent_session_paths_stay_private_while_delegated_links_survive(
     assert_eq!(hidden_node.str_attr(attr::STATUS), Some("running"));
     assert_eq!(projection.visible.get(visible_delegated).unwrap().str_attr(attr::SESSION), Some("shared-delegated-id"));
 
-    let set_path = source.commit(Draft::set(hidden, attr::SESSION, "file:///owner/new-private-run.jsonl"), 4).unwrap();
-    assert!(accepted(&mut projection, &set_path, &|_, _, _| true).is_none());
-    let set_details = source.commit(Draft::set(hidden, attr::RUN_DETAILS, details.encode()), 5).unwrap();
-    assert!(accepted(&mut projection, &set_details, &|_, _, _| true).is_none());
-    let set_tool = source.commit(Draft::set(hidden, attr::CURRENT_TOOL, "bash"), 6).unwrap();
-    let patch = accepted(&mut projection, &set_tool, &|_, _, _| true).unwrap();
-    assert_eq!(patch.op, Op::Set { name: attr::CURRENT_TOOL.into(), value: Some("bash".into()) });
-    let set_delegated = source.commit(Draft::set(delegated, attr::SESSION, "shared-new-id"), 7).unwrap();
-    let patch = accepted(&mut projection, &set_delegated, &|_, _, _| true).unwrap();
-    assert_eq!(patch.op, Op::Set { name: attr::SESSION.into(), value: Some("shared-new-id".into()) });
+    let mut check = |ts, node, field: &str, value: &str, shared: bool| {
+        let update = source.commit(Draft::set(node, field, value), ts).unwrap();
+        let patch = accepted(&mut projection, &update, &|_, _, _| true);
+        let expected = shared.then(|| Op::Set { name: field.into(), value: Some(value.into()) });
+        assert_eq!(patch.map(|p| p.op), expected, "{node:?} {field}");
+    };
+    check(4, hidden, attr::SESSION, "file:///owner/new-private-run.jsonl", false);
+    check(5, hidden, attr::RUN_DETAILS, &details.encode(), false);
+    check(6, hidden, attr::CURRENT_TOOL, "bash", true);
+    check(7, delegated, attr::SESSION, "shared-new-id", true);
 
     let (reseed, _) = Projection::seeded(source, &|_, _, _| true, true, &[]).unwrap();
     let reseen_hidden = reseed.visible.get(reseed.ids[&hidden]).unwrap();

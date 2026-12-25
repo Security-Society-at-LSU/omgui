@@ -3,15 +3,15 @@ use crate::gates::{self, Adapters};
 use crate::attest::Attester;
 use crate::stage::{self, MANIFEST_FILE, Proof, Staged};
 use crate::{Feed, Gates, Installed, Product, SwapOutcome, UpdaterState};
-use omgui_util::fs::{read_json, write_json_atomic};
+use omgui_fs::{read_json, write_json_atomic};
 use ed25519_dalek::VerifyingKey;
 use crate::model::{
     Active, CheckResult, GateCheck, GateReport, HoldChoice, InstalledStatus, Overview, ProductKind, ProductStatus, RateLimit, Release,
     SignatureStatus,
 };
-use omgui_util::LockExt;
-use omgui_util::error::{Errc, Error, Result, fail};
-use omgui_util::time::now_secs;
+use omgui_util_api::LockExt;
+use omgui_util_api::error::{Errc, Error, Result, fail};
+use omgui_util_api::time::now_secs;
 use semver::Version;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -51,44 +51,37 @@ impl UpdaterConfig {
 
 pub fn default_products(app_version: Version) -> Vec<Product> {
     use ProductKind::{App, Harness, Omp};
-    let catalog = [
-        (crate::APP, "Oh My GUI", App, "gh:Security-Society-at-LSU/omgui", Some("omgui-{platform}.tar.gz"), Some("omgui{exe}")),
-        ("omp", "omp", Omp, "gh:can1357/oh-my-pi", Some("omp-{platform}{exe}"), None),
-        ("claude", "Claude Code", Harness("claude-code".into()), "npm:@anthropic-ai/claude-code", None, None),
-        ("codex", "Codex", Harness("codex".into()), "npm:@openai/codex", None, None),
-        ("agy", "Antigravity", Harness("antigravity".into()), "manifest:https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{platform}.json", None, (!cfg!(windows)).then_some("antigravity")),
-        ("opencode", "OpenCode", Harness("opencode".into()), "npm:opencode-ai", None, None),
-    ];
     let os = if std::env::consts::OS == "macos" { "darwin" } else { std::env::consts::OS };
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
         other => other,
     };
-    let platform = format!("{os}-{arch}");
+    let exe = std::env::consts::EXE_SUFFIX;
+    let manifest_arch = if arch == "x64" { "amd64" } else { arch };
+    let manifest = Feed::Manifest {
+        url: format!("https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{os}_{manifest_arch}.json"),
+    };
+    let github = |owner: &str, repo: &str| Feed::GitHub { owner: owner.into(), repo: repo.into() };
+    let npm = |package: &str| Feed::Npm { package: package.into() };
+    let catalog = [
+        (crate::APP, "Oh My GUI", App, github("Security-Society-at-LSU", "omgui"), Some(format!("omgui-{os}-{arch}.tar.gz")), Some(format!("omgui{exe}"))),
+        ("omp", "omp", Omp, github("can1357", "oh-my-pi"), Some(format!("omp-{os}-{arch}{exe}")), None),
+        ("claude", "Claude Code", Harness("claude-code".into()), npm("@anthropic-ai/claude-code"), None, None),
+        ("codex", "Codex", Harness("codex".into()), npm("@openai/codex"), None, None),
+        ("agy", "Antigravity", Harness("antigravity".into()), manifest, None, crate::platform::ANTIGRAVITY_EXECUTABLE.map(String::from)),
+        ("opencode", "OpenCode", Harness("opencode".into()), npm("opencode-ai"), None, None),
+    ];
     catalog.into_iter().map(|(id, label, kind, feed, asset, executable)| {
-        let feed = match feed.split_once(':') {
-            Some(("gh", repo)) => {
-                let (owner, repo) = repo.split_once('/').unwrap_or_default();
-                Feed::GitHub { owner: owner.into(), repo: repo.into() }
-            }
-            Some(("manifest", url)) => {
-                let arch = if arch == "x64" { "amd64" } else { arch };
-                Feed::Manifest { url: url.replace("{platform}", &format!("{os}_{arch}")) }
-            }
-            _ => Feed::Npm { package: feed.trim_start_matches("npm:").into() },
-        };
         let (installed, gates) = match kind {
             App => (Installed::Running(app_version.clone()), Gates::None),
             Omp => (Installed::Executable(id.into()), Gates::Omp),
             Harness(_) => (Installed::Executable(id.into()), Gates::Changelog),
         };
-        let platformed = |s: &str| s.replace("{platform}", &platform).replace("{exe}", std::env::consts::EXE_SUFFIX);
         let attesters = match kind {
             App => vec![Attester::github_repository(crate::attest::OMGUI_REPOSITORY_ID, "nightly.yml", "refs/heads/main")],
             _ => Vec::new(),
         };
-        let (asset, executable) = (asset.map(platformed), executable.map(platformed));
         Product { id: id.into(), label: label.into(), kind, feed, prereleases: false, asset, installed, executable, gates, attesters }
     }).collect()
 }
@@ -147,11 +140,11 @@ impl std::fmt::Debug for Updater {
 }
 
 fn nothing_offered(id: &str) -> Error {
-    Error::new(Errc::NotFound, format!("no update is offered for {id}"))
+    omgui_util_api::error::err(Errc::NotFound, format!("no update is offered for {id}"))
 }
 
 fn not_installed(id: &str, reason: &str) -> Error {
-    Error::new(Errc::NotFound, format!("{id} is not installed: {reason}"))
+    omgui_util_api::error::err(Errc::NotFound, format!("{id} is not installed: {reason}"))
 }
 
 fn app_version(products: &[Product]) -> Option<&Version> {
@@ -185,7 +178,7 @@ impl Updater {
     }
 
     fn product(&self, id: &str) -> Result<&Product> {
-        self.0.config.products.iter().find(|p| p.id == id).ok_or_else(|| Error::new(Errc::NotFound, format!("unknown product {id}")))
+        self.0.config.products.iter().find(|p| p.id == id).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("unknown product {id}")))
     }
 
     fn app_version(&self) -> Option<&Version> {
@@ -213,7 +206,7 @@ impl Updater {
         let probes = self.0.config.products.iter().filter_map(|p| {
             let Installed::Executable(name) = &p.installed else { return None };
             Some(async move {
-                let found = match omgui_util::exec::which(name) {
+                let found = match omgui_exec::program::which(name) {
                     Some(path) => executable_version(&path, timeout).await.map(|v| (v, path)),
                     None => Err(format!("{} not found", name.display())),
                 };
@@ -232,13 +225,17 @@ impl Updater {
         stage::product_dir(&self.0.config.root, id).join("active.json")
     }
 
+    fn managed(&self, p: &Product, active: Active) -> Result<Current> {
+        let executable = staged_executable(p, &self.staged(&p.id, &active.current)?).ok();
+        Ok(Current { version: active.current, executable })
+    }
+
     fn current(&self, p: &Product) -> Result<Option<Current>> {
         if let Installed::Running(version) = &p.installed {
             return Ok(Some(Current { version: version.clone(), executable: None }));
         }
         if let Some(active) = self.active(&p.id)? {
-            let executable = staged_executable(p, &self.staged(&p.id, &active.current)?).ok();
-            return Ok(Some(Current { version: active.current, executable }));
+            return self.managed(p, active).map(Some);
         }
         let installed = self.0.installed.locked();
         Ok(installed.get(&p.id).and_then(|found| found.as_ref().ok()).map(|(v, path)| Current { version: v.clone(), executable: Some(path.clone()) }))
@@ -258,11 +255,11 @@ impl Updater {
     }
 
     fn installation(&self, id: &str) -> Result<&RwLock<()>> {
-        self.0.installations.get(id).ok_or_else(|| Error::new(Errc::NotFound, format!("unknown product {id}")))
+        self.0.installations.get(id).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("unknown product {id}")))
     }
 
     fn staged(&self, id: &str, version: &Version) -> Result<Staged> {
-        stage::staged(&self.0.config.root, id, version)?.ok_or_else(|| Error::new(Errc::NotFound, format!("{id} {version} is not staged")))
+        stage::staged(&self.0.config.root, id, version)?.ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("{id} {version} is not staged")))
     }
 
     async fn current_or_detect(&self, p: &Product) -> Result<Option<Current>> {
@@ -278,8 +275,12 @@ impl Updater {
     fn offer(&self, p: &Product, current: &Version) -> Option<Release> {
         let cache = self.0.cache.locked();
         let state = self.0.state.locked();
-        let allowed: Vec<Release> = cache.get(&feeds::cache_key(p))?.releases.iter().filter(|r| state.offer_allowed(&p.id, &r.version)).cloned().collect();
-        feeds::newest(&allowed, current, p.prereleases, state.pins.get(&p.id)).cloned()
+        let mut allowed = cache.get(&feeds::cache_key(p))?.releases.iter().filter(|r| state.offer_allowed(&p.id, &r.version));
+        if let Some(pin) = state.pins.get(&p.id) {
+            return allowed.find(|r| &r.version == pin && pin != current).cloned();
+        }
+        allowed.filter(|r| &r.version > current && (p.prereleases || r.version.pre.is_empty()))
+            .max_by(|a, b| a.version.cmp(&b.version)).cloned()
     }
 
     async fn offered(&self, p: &Product) -> Result<Option<Release>> {
@@ -345,7 +346,7 @@ impl Updater {
             };
             let staged = stage::stage(&self.0.client, &self.0.config.root, &release, trust).await?;
             if p.kind == ProductKind::App && electron.is_none() {
-                self.verify_staged(id, staged).await;
+                self.verify_staged(p, staged).await;
             }
             Ok(release.version)
         }
@@ -354,25 +355,26 @@ impl Updater {
     }
 
     pub async fn verify(&self, id: &str) -> Result<SignatureStatus> {
-        let release = self.offered(self.product(id)?).await?.ok_or_else(|| nothing_offered(id))?;
-        Ok(self.verify_staged(id, self.staged(id, &release.version)?).await)
+        let product = self.product(id)?;
+        let release = self.offered(product).await?.ok_or_else(|| nothing_offered(id))?;
+        Ok(self.verify_staged(product, self.staged(id, &release.version)?).await)
     }
 
-    async fn verify_staged(&self, id: &str, staged: Staged) -> SignatureStatus {
+    async fn verify_staged(&self, product: &Product, staged: Staged) -> SignatureStatus {
         let version = staged.manifest.version.clone();
         let keys = self.0.config.trusted_keys.clone();
-        let attesters = self.product(id).map(|p| p.attesters.clone()).unwrap_or_default();
+        let attesters = product.attesters.clone();
         let status = if keys.is_empty() && attesters.is_empty() {
             SignatureStatus::NothingTrusted
         } else {
-            match tokio::task::spawn_blocking(move || stage::verify_proof(&staged, &keys, &attesters)).await.unwrap_or_else(|e| Err(e.into())) {
+            match tokio::task::spawn_blocking(move || stage::verify_proof(&staged, &keys, &attesters)).await.unwrap_or_else(|e| Err(omgui_task::join_error(e))) {
                 Ok(Proof::Attested) => SignatureStatus::Attested,
                 Ok(Proof::Signed) => SignatureStatus::Signed,
                 Err(e) if e.code == Errc::NotFound => SignatureStatus::Unsigned,
                 Err(e) => SignatureStatus::Rejected(e.to_string()),
             }
         };
-        self.0.signatures.locked().insert((id.to_owned(), version), status.clone());
+        self.0.signatures.locked().insert((product.id.clone(), version), status.clone());
         status
     }
 
@@ -387,10 +389,7 @@ impl Updater {
                 _ => self.run_checks(p, &current, &staged_executable(p, &staged)?, &release.version).await,
             };
             let report = GateReport { product: id.to_owned(), from: current.version, to: release.version, checks, gated_by: self.app_version().cloned() };
-            self.edit(|state| {
-                state.record(&report, now_secs());
-                state.reports.insert(id.to_owned(), report.clone());
-            })?;
+            self.edit(|state| state.record(&report, now_secs()))?;
             Ok(report)
         }
         .await;
@@ -430,9 +429,8 @@ impl Updater {
     fn changelog(&self, p: &Product, from: &Version, to: &Version) -> String {
         let cache = self.0.cache.locked();
         let Some(feed) = cache.get(&feeds::cache_key(p)) else { return String::new() };
-        let notes: Vec<(Version, &str)> =
-            feeds::between(&feed.releases, from, to).into_iter().filter(|r| !r.notes.trim().is_empty()).map(|r| (r.version.clone(), r.notes.as_str())).collect();
-        if notes.is_empty() { String::new() } else { gates::changelog_text(&notes) }
+        let notes = feed.releases.iter().filter(|r| &r.version > from && &r.version <= to && !r.notes.trim().is_empty());
+        gates::changelog_text(notes.map(|r| (&r.version, r.notes.as_str())).collect())
     }
 
     pub fn choose(&self, id: &str, choice: HoldChoice) -> Result<Option<Version>> {
@@ -497,7 +495,7 @@ impl Updater {
                 Ok(exe)
             })();
             updater.note(id, result)
-        }).await?
+        }).await.map_err(omgui_task::join_error)?
     }
 
     pub fn electron_previous(&self) -> Result<Option<Version>> {
@@ -519,13 +517,13 @@ impl Updater {
         let id = crate::APP;
         let _installation = self.installation(id)?.write().await;
         if turns.busy() {
-            return Err(Error::new(Errc::Busy, "active work must finish before the desktop can be restored"));
+            return Err(omgui_util_api::error::err(Errc::Busy, "active work must finish before the desktop can be restored"));
         }
         let updater = self.clone();
         let expected = expected.clone();
         tokio::task::spawn_blocking(move || {
             let result = (|| {
-                let no_previous = || Error::new(Errc::NotFound, format!("{id} has no previous version to restore"));
+                let no_previous = || omgui_util_api::error::err(Errc::NotFound, format!("{id} has no previous version to restore"));
                 let running = updater.app_version().cloned().ok_or_else(|| not_installed(id, "the running version is unknown"))?;
                 let active = updater.active(id)?.ok_or_else(no_previous)?;
                 if active.current != running {
@@ -535,40 +533,27 @@ impl Updater {
                 if target != expected {
                     return fail(Errc::Conflict, format!("{expected} is no longer the previous desktop build; {target} is"));
                 }
-                let exe = updater.verified_restored(&target)?;
+                let exe = updater.verified_electron(&target)?;
                 let restored = Active { current: target, previous: None, restored_from: Some(running) };
                 write_json_atomic(&updater.active_path(id), &restored)?;
                 updater.edit(|state| state.pending_swap.remove(id))?;
                 Ok(exe)
             })();
             updater.note(id, result)
-        }).await?
+        }).await.map_err(omgui_task::join_error)?
     }
 
     pub fn electron_handoff(&self) -> Result<Option<PathBuf>> {
         let Some(running) = self.app_version() else { return Ok(None) };
         let Some(active) = self.active(crate::APP)? else { return Ok(None) };
-        if active.current > *running {
-            return self.verified_electron(&active.current).map(Some);
-        }
-        if active.current < *running && active.restored_from.as_ref() == Some(running) {
-            return self.verified_electron(&active.current).map(Some);
-        }
-        Ok(None)
+        let restoring = active.current < *running && active.restored_from.as_ref() == Some(running);
+        (active.current > *running || restoring).then(|| self.verified_electron(&active.current)).transpose()
     }
 
     fn verified_electron(&self, version: &Version) -> Result<PathBuf> {
         let product = self.product(crate::APP)?;
         self.verified(product, version)?;
         crate::electron::executable(&self.staged(crate::APP, version)?.payload(), version)
-    }
-
-    fn verified_restored(&self, version: &Version) -> Result<PathBuf> {
-        let product = self.product(crate::APP)?;
-        let staged = self.staged(crate::APP, version)?;
-        self.verified(product, version)?;
-        stage::verify_payload(&staged)?;
-        crate::electron::executable(&staged.payload(), version)
     }
 
     fn swap_locked(&self, id: &str, turns: &TurnGate) -> Result<SwapOutcome> {
@@ -610,7 +595,7 @@ impl Updater {
             if turns.busy() {
                 return Ok(SwapOutcome::Deferred);
             }
-            let no_previous = || Error::new(Errc::NotFound, format!("{id} has no previous version"));
+            let no_previous = || omgui_util_api::error::err(Errc::NotFound, format!("{id} has no previous version"));
             let active = self.active(id)?.ok_or_else(no_previous)?;
             let previous = active.previous.ok_or_else(no_previous)?;
             self.verified(p, &previous)?;
@@ -630,6 +615,7 @@ impl Updater {
         if !keys.is_empty() || !p.attesters.is_empty() || p.kind == ProductKind::App {
             stage::verify_proof(&staged, keys, &p.attesters)?;
         }
+        stage::verify_payload(&staged)?;
         Ok(())
     }
 
@@ -652,34 +638,36 @@ impl Updater {
         Overview { products, github_rate_limit: *self.0.rate_limit.locked() }
     }
 
+    pub fn product_status(&self, id: &str) -> Option<ProductStatus> {
+        self.product(id).ok().map(|p| self.status(p))
+    }
+
     fn status(&self, p: &Product) -> ProductStatus {
         let id = p.id.clone();
         let mut error = self.0.errors.locked().get(&id).cloned();
-        let active = self.active(&id).unwrap_or_else(|e| {
+        let active = self.active(&id).inspect_err(|e| {
             error.get_or_insert_with(|| e.to_string());
-            None
         });
-        let current = self.current(p).ok().flatten();
-        let installed = match (&p.installed, &active) {
-            (Installed::Running(_), _) => InstalledStatus::Running,
-            (_, Some(_)) => current
-                .as_ref()
-                .and_then(|c| c.executable.clone())
-                .map_or_else(|| InstalledStatus::Missing("the active version has no executable".into()), InstalledStatus::Managed),
-            (Installed::Executable(_), None) => match self.0.installed.locked().get(&id) {
-                None => InstalledStatus::Unknown,
-                Some(Ok((_, path))) => InstalledStatus::System(path.clone()),
-                Some(Err(reason)) => InstalledStatus::Missing(reason.clone()),
+        let (current, installed) = match (&p.installed, active) {
+            (Installed::Running(version), _) => (Some(version.clone()), InstalledStatus::Running),
+            (_, Ok(Some(active))) => match self.managed(p, active) {
+                Ok(Current { version, executable: Some(path) }) => (Some(version), InstalledStatus::Managed(path)),
+                other => (other.ok().map(|c| c.version), InstalledStatus::Missing("the active version has no executable".into())),
+            },
+            (_, active) => match self.0.installed.locked().get(&id) {
+                None => (None, InstalledStatus::Unknown),
+                Some(Ok((version, path))) => (active.is_ok().then(|| version.clone()), InstalledStatus::System(path.clone())),
+                Some(Err(reason)) => (None, InstalledStatus::Missing(reason.clone())),
             },
         };
-        let version = current.as_ref().map_or_else(|| Version::new(0, 0, 0), |c| c.version.clone());
-        let offer = self.offer(p, &version);
+        let unknown = Version::new(0, 0, 0);
+        let version = current.as_ref().unwrap_or(&unknown);
+        let offer = self.offer(p, version);
         let newest = self.0.cache.locked().get(&feeds::cache_key(p)).and_then(|feed| {
-            feed.releases.iter().filter(|r| p.prereleases || r.version.pre.is_empty()).map(|r| r.version.clone()).max()
+            feed.releases.iter().filter(|r| p.prereleases || r.version.pre.is_empty()).map(|r| &r.version).max().cloned()
         });
-        let changelog = offer.as_ref().map(|o| self.changelog(p, &version, &o.version)).unwrap_or_default();
+        let changelog = offer.as_ref().map(|o| self.changelog(p, version, &o.version)).unwrap_or_default();
         let signature = offer.as_ref().and_then(|o| self.0.signatures.locked().get(&(id.clone(), o.version.clone())).cloned());
-        let restart_required = matches!(&p.installed, Installed::Running(running) if active.as_ref().is_some_and(|a| a.current > *running));
         let source = match &p.feed {
             Feed::GitHub { owner, repo } => format!("GitHub {owner}/{repo}"),
             Feed::Npm { package } => format!("npm {package}"),
@@ -690,21 +678,17 @@ impl Updater {
             label: p.label.clone(),
             kind: p.kind.clone(),
             source,
-            current: current.map(|c| c.version),
+            current,
             installed,
             offer,
             newest,
             changelog,
             last_check_unix: state.last_check_unix.get(&id).copied(),
             staged: staged_versions(&self.0.config.root, &id),
-            active,
             report: state.reports.get(&id).cloned(),
             held: state.held.get(&id).cloned(),
             pending_swap: state.pending_swap.get(&id).cloned(),
-            pin: state.pins.get(&id).cloned(),
-            waiting_past: state.waits.get(&id).cloned(),
             signature,
-            restart_required,
             error,
             id,
         }
@@ -712,8 +696,8 @@ impl Updater {
 }
 
 async fn executable_version(executable: &Path, timeout: Duration) -> std::result::Result<Version, String> {
-    let text = omgui_util::exec::probe_cli(&omgui_util::exec::resolve(executable), &["--version"], timeout).await.map_err(|e| e.to_string())?;
-    omgui_util::exec::parse_version(&text).and_then(|v| Version::parse(&v).ok()).ok_or_else(|| format!("no version in {:?}", text.trim()))
+    let text = omgui_exec::exec::probe_cli(&omgui_exec::program::resolve(executable), &["--version"], timeout).await.map_err(|e| e.to_string())?;
+    omgui_exec::exec::parse_version(&text).and_then(|v| Version::parse(&v).ok()).ok_or_else(|| format!("no version in {:?}", text.trim()))
 }
 
 fn staged_versions(root: &Path, product: &str) -> Vec<Version> {
@@ -730,14 +714,14 @@ fn staged_versions(root: &Path, product: &str) -> Vec<Version> {
 fn staged_executable(p: &Product, staged: &Staged) -> Result<PathBuf> {
     let version = &staged.manifest.version;
     let payload = staged.payload();
-    let none = |reason: String| Error::new(Errc::NotFound, format!("{} {version} has no executable: {reason}", p.id));
+    let none = |reason: String| omgui_util_api::error::err(Errc::NotFound, format!("{} {version} has no executable: {reason}", p.id));
     let path = match &p.executable {
         Some(pattern) => payload.join(pattern.replace("{version}", &version.to_string())),
         None if payload.join(&staged.manifest.artifact_name).is_file() => payload.join(&staged.manifest.artifact_name),
         None if payload.join("package.json").is_file() => payload.join(npm_bin(&payload.join("package.json"), &p.id).map_err(none)?),
         None => return Err(none("the payload is neither a single file nor an npm package".into())),
     };
-    if path.strip_prefix(&payload).ok().and_then(|rel| omgui_util::fs::confine(&payload, rel).ok()).is_none_or(|resolved| !resolved.is_file()) {
+    if path.strip_prefix(&payload).ok().and_then(|rel| omgui_exec::paths::confine(&payload, rel).ok()).is_none_or(|resolved| !resolved.is_file()) {
         return Err(none(format!("{} is not a file in the payload", path.display())));
     }
     Ok(path)

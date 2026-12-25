@@ -39,14 +39,7 @@ pub mod font {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Weight { Thin, ExtraLight, Light, Normal, Medium, Semibold, Bold, ExtraBold, Black }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Style { Normal, Italic, Oblique }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Stretch {
-        UltraCondensed, ExtraCondensed, Condensed, SemiCondensed, Normal,
-        SemiExpanded, Expanded, ExtraExpanded, UltraExpanded,
-    }
+    pub use ttf_parser::{Style, Width as Stretch};
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

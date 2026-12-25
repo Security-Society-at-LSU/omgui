@@ -1,41 +1,28 @@
-import {Button} from '@astryxdesign/core/Button';
-import {Dialog} from '@astryxdesign/core/Dialog';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {fitsUtf8} from '../../../app/shared/validation';
+import {errorMessage} from '../../../app/shared/errorMessage';
+import {useFormAction} from '../../../ui/useFormAction';
+import {client} from './client';
+import {preview} from './workerHost';
+import {useSlots} from './slots';
+import {Button, HStack, Text, VStack} from '@astryxdesign/core';
+import {Dialog} from '../../../ui/TileDialog';
 import {useState, type FormEvent} from 'react';
 import {
-  MAX_USER_TILE_SOURCE_BYTES, MAX_USER_TILE_TITLE_BYTES,
+  MAX_USER_TILE_SOURCE_BYTES, MAX_USER_TILE_TITLE_BYTES, tilePermissions,
   type UnavailableUserTile, type UserTileDef, type UserTileInput,
-} from '../../../app/shared/api';
+} from '../shared/api';
 import {UserTilePreview} from './UserTile';
 import {userTileStarters} from './userTileTemplates';
 import './userTile.css';
 
 type Entry = {mode: 'create'} | {mode: 'edit'; id: string};
-type Screen = {mode: 'manage'} | {mode: 'create'} | {mode: 'edit'; draft: UserTileInput; isNew: boolean};
+type Screen = {mode: 'manage' | 'create'} | {mode: 'edit'; draft: Required<UserTileInput>; isNew: boolean};
 
-function edit({id, title, source, sessionRead}: UserTileInput, isNew = false): Screen {
-  return {mode: 'edit', draft: {id, title, source, sessionRead}, isNew};
-}
-
-function initialScreen(initial: Entry | undefined, definitions: UserTileDef[]): Screen {
-  if (initial?.mode === 'create') return initial;
-  const definition = initial && definitions.find(tile => tile.id === initial.id);
-  return definition ? edit(definition) : {mode: 'manage'};
-}
-
-const utf8 = new TextEncoder();
-
-function validate({title, source}: UserTileInput): string | null {
-  if (!title) return 'Enter a title.';
-  if (utf8.encode(title).length > MAX_USER_TILE_TITLE_BYTES) {
-    return `Title must be ${MAX_USER_TILE_TITLE_BYTES} UTF-8 bytes or fewer.`;
-  }
-  if (!source.trim()) return 'Enter Rhai source.';
-  if (utf8.encode(source).length > MAX_USER_TILE_SOURCE_BYTES) {
-    return `Rhai source must be ${MAX_USER_TILE_SOURCE_BYTES.toLocaleString()} UTF-8 bytes or fewer.`;
-  }
-  return null;
+function edit(input: UserTileInput | UserTileDef): Screen {
+  const {id, title, source, sessionRead} = input;
+  const isNew = !('manifest' in input);
+  const permissions = isNew ? [] : input.manifest.permissions;
+  return {mode: 'edit', draft: {id, title, source, sessionRead, permissions}, isNew};
 }
 
 export function UserTileAuthor({definitions, unavailable, catalogNotices, initial, onClose, onChanged}: {
@@ -46,74 +33,106 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
   onClose: () => void;
   onChanged: () => Promise<void>;
 }) {
-  const [screen, setScreen] = useState<Screen>(() => initialScreen(initial, definitions));
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const {GrantPrompt} = useSlots();
+  const [screen, setScreen] = useState<Screen>(() => {
+    if (initial?.mode === 'create') return initial;
+    const definition = initial && definitions.find(tile => tile.id === initial.id);
+    return definition ? edit(definition) : {mode: 'manage'};
+  });
+  const {busy: pending, feedback: {error, notice}, run, clear, reportError} = useFormAction(errorMessage);
   const draft = screen.mode === 'edit' ? screen.draft : null;
   const saved = draft && definitions.find(tile => tile.id === draft.id);
+  const legacy = saved?.outdated && saved.source === draft?.source;
+  const managing = screen.mode === 'manage';
   const isExisting = screen.mode === 'edit' && !screen.isNew;
   const isUnavailable = isExisting && !saved;
   const missing = isUnavailable && draft && unavailable.find(tile => tile.id === draft.id);
   if (screen.mode === 'edit' && screen.isNew && saved) setScreen({...screen, isNew: false});
-  const unsaved = draft && saved && (draft.title.trim() !== saved.title || draft.source !== saved.source ||
-    draft.sessionRead !== saved.sessionRead);
+  const saveDisabled = pending || isUnavailable || legacy;
+  const permissionsChanged = draft?.permissions.join(',') !== (saved?.manifest.permissions.join(',') ?? '');
+  const unsaved = !!(draft && saved && (draft.title.trim() !== saved.title || draft.source !== saved.source ||
+    draft.sessionRead !== saved.sessionRead || permissionsChanged));
+  const grantDisabled = pending || (!saved?.granted && unsaved);
 
   function go(next: Screen) {
-    setError(null);
-    setNotice(null);
+    clear();
     setScreen(next);
   }
 
   function update(change: Partial<Omit<UserTileInput, 'id'>>) {
-    if (draft && screen.mode === 'edit') go({...screen, draft: {...draft, ...change}});
+    if (screen.mode === 'edit') go({...screen, draft: {...screen.draft, ...change}});
   }
 
-  async function refreshCatalog(change?: {run: () => Promise<void>; failure: string; success?: string}) {
-    if (pending) return;
-    setPending(true);
-    setError(null);
-    setNotice(null);
-    let problem: string | null = null;
-    if (change) {
+  const refreshCatalog = (change?: {run: () => Promise<void>; failure: string; success?: string}) => run(async () => {
+    const reload = {run: onChanged, failure: 'Could not refresh user tiles'};
+    const errors: string[] = [];
+    for (const step of change ? [change, reload] : [reload]) {
       try {
-        await change.run();
+        await step.run();
       } catch (cause) {
-        problem = `${change.failure}: ${cause instanceof Error ? cause.message : String(cause)}`;
+        errors.push(`${step.failure}: ${cause instanceof Error ? cause.message : String(cause)}`);
       }
     }
-    try {
-      await onChanged();
-    } catch (cause) {
-      const refresh = `Could not refresh user tiles: ${cause instanceof Error ? cause.message : String(cause)}`;
-      problem = problem ? `${problem}\n${refresh}` : refresh;
-    }
-    setPending(false);
-    if (problem) setError(problem);
-    else if (change?.success) setNotice(change.success);
-  }
+    if (errors.length) throw new Error(errors.join('\n'));
+    return change?.success;
+  });
 
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!draft || isUnavailable || pending) return;
-    const input = {...draft, title: draft.title.trim()};
-    const problem = validate(input);
-    if (problem) {
-      setNotice(null);
-      setError(problem);
-      return;
+    if (!draft || saveDisabled) return;
+    const input: UserTileInput = {...draft, title: draft.title.trim()};
+    if (!permissionsChanged) delete input.permissions;
+    if (!input.title) return reportError('Enter a title.');
+    if (!fitsUtf8(input.title, MAX_USER_TILE_TITLE_BYTES)) {
+      return reportError(`Title must be ${MAX_USER_TILE_TITLE_BYTES} UTF-8 bytes or fewer.`);
     }
-    void refreshCatalog({run: () => window.omgui.saveUserTile(input), failure: 'Could not save tile', success: 'Tile saved.'});
+    if (!input.source.trim()) return reportError('Enter TypeScript or JavaScript source.');
+    if (!fitsUtf8(input.source, MAX_USER_TILE_SOURCE_BYTES)) {
+      return reportError(`TypeScript or JavaScript source must be ${MAX_USER_TILE_SOURCE_BYTES.toLocaleString()} UTF-8 bytes or fewer.`);
+    }
+    void refreshCatalog({run: async () => {
+      await preview(input.source, input.sessionRead);
+      await client().saveUserTile(input);
+    }, failure: 'Could not save tile', success: 'Tile saved.'});
+  }
+
+  function permissions(allow: boolean) {
+    if (!saved || unsaved) return;
+    void refreshCatalog({
+      run: () => client().userTilePermissions(saved.id, saved.revision, allow),
+      failure: 'Could not change extension permissions',
+    });
   }
 
   function grant() {
-    if (!saved?.sessionRead || (unsaved && !saved.granted)) return;
-    const allow = !saved.granted;
+    if (!saved?.sessionRead || grantDisabled) return;
     void refreshCatalog({
-      run: () => window.omgui.grantUserTile(saved.id, allow),
-      failure: allow ? 'Could not grant session access' : 'Could not revoke session access',
+      run: () => client().grantUserTile(saved.id, !saved.granted),
+      failure: saved.granted ? 'Could not revoke session access' : 'Could not grant session access',
     });
   }
+
+  function checkbox(key: string, label: string, checked: boolean, change: (value: boolean) => void) {
+    return <label key={key} className="user-tile-check">
+      <input type="checkbox" disabled={pending} checked={checked} onChange={event => change(event.currentTarget.checked)} />
+      {label}
+    </label>;
+  }
+
+  const feedbackMessage = error
+    ? <p className="user-tile-error" role="alert">{error}</p>
+    : notice && <p role="status">{notice}</p>;
+  const actions = (
+    <HStack wrap="wrap" gap={2}>
+      {managing && <Button label="Create tile" variant="primary" isDisabled={pending} onClick={() => go({mode: 'create'})} />}
+      {draft && <Button type="submit" label="Save tile" variant="primary" isDisabled={saveDisabled} />}
+      {(managing || isExisting) && (
+        <Button label="Reload tile catalog" isDisabled={pending} onClick={() => void refreshCatalog()} />
+      )}
+      {!managing && <Button label="Back to user tiles" isDisabled={pending} onClick={() => go({mode: 'manage'})} />}
+      <Button label="Close" variant="ghost" isDisabled={pending} onClick={onClose} />
+    </HStack>
+  );
 
   return (
     <Dialog aria-label="User tiles" isOpen onOpenChange={open => { if (!open && !pending) onClose(); }}
@@ -122,11 +141,11 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
         {catalogNotices.length > 0 && <div className="user-tile-error" role="status">
           {catalogNotices.map((message, index) => <p key={index}>{message}</p>)}
         </div>}
-        {screen.mode === 'manage' ? (
+        {managing ? (
           <>
             <h2>User tiles</h2>
-            <p>Write tiles in Rhai. To open a copy of a saved tile, choose it from Add tile.</p>
-            {error && <p className="user-tile-error" role="alert">{error}</p>}
+            <p>Write tiles in TypeScript or JavaScript. To open a copy of a saved tile, choose it from Add tile.</p>
+            {feedbackMessage}
             {definitions.length === 0 && unavailable.length === 0 ? <p>No user tiles yet.</p> : (
               <ul className="user-tile-author-list">
                 {definitions.map(definition => (
@@ -145,15 +164,12 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
                 ))}
               </ul>
             )}
-            <HStack wrap="wrap" gap={2}>
-              <Button label="Create tile" variant="primary" isDisabled={pending} onClick={() => go({mode: 'create'})} />
-              <Button label="Reload tile catalog" isDisabled={pending} onClick={() => void refreshCatalog()} />
-              <Button label="Close" variant="ghost" isDisabled={pending} onClick={onClose} />
-            </HStack>
+            {actions}
           </>
         ) : draft ? (
           <>
             <h2>{isExisting ? 'Edit tile' : 'New tile'}</h2>
+            {saved?.outdated && <p role="status">Outdated tile. Replace the old source with TypeScript or JavaScript to recreate it.</p>}
             {isUnavailable && <p role="status">
               Your edits are still here. {missing ? <>
                 Script missing. Restore <code style={{whiteSpace: 'pre-wrap'}}>{missing.scriptPath}</code> in this profile, then choose Reload tile catalog.
@@ -165,33 +181,38 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
                   <input autoFocus autoComplete="off" value={draft.title} disabled={pending}
                     onChange={event => update({title: event.currentTarget.value})} />
                 </label>
-                <label className="user-tile-field">Rhai source
+                <label className="user-tile-field">TypeScript or JavaScript source
                   <textarea className="user-tile-source" spellCheck={false} value={draft.source} disabled={pending}
                     onChange={event => update({source: event.currentTarget.value})} />
                 </label>
-                <label className="user-tile-check">
-                  <input type="checkbox" checked={draft.sessionRead} disabled={pending}
-                    onChange={event => update({sessionRead: event.currentTarget.checked})} />
-                  Request read-only session access
-                </label>
+                {checkbox('sessionRead', 'Request read-only session access', draft.sessionRead,
+                  sessionRead => update({sessionRead}))}
+                <details>
+                  <summary>Host permissions</summary>
+                  <VStack gap={2} paddingBlockStart={2}>
+                    {tilePermissions.map(([cap, label]) => checkbox(cap, label, draft.permissions.includes(cap), checked =>
+                      update({permissions: checked
+                        ? [...draft.permissions, cap]
+                        : draft.permissions.filter(item => item !== cap)})))}
+                  </VStack>
+                  <p>Return host.call(method, params) in update’s effects. Read the reply in an effect_result event with the method as its ID.</p>
+                </details>
                 <p>Saving does not grant access. Changes to an approved tile require a new grant.</p>
                 {draft.sessionRead && <p>While following a selected session, this tile can display data but its controls are read-only.</p>}
-                {error && <p className="user-tile-error" role="alert">{error}</p>}
-                {notice && <p role="status">{notice}</p>}
-                <HStack wrap="wrap" gap={2}>
-                  <Button type="submit" label="Save tile" variant="primary" isDisabled={pending || isUnavailable} />
-                  {isExisting && <Button label="Reload tile catalog" isDisabled={pending} onClick={() => void refreshCatalog()} />}
-                  <Button label="Back to user tiles" isDisabled={pending} onClick={() => go({mode: 'manage'})} />
-                  <Button label="Close" variant="ghost" isDisabled={pending} onClick={onClose} />
-                </HStack>
+                {feedbackMessage}
+                {actions}
               </form>
-              <UserTilePreview source={draft.source} sessionRead={draft.sessionRead} />
+              {!legacy && <UserTilePreview source={draft.source} sessionRead={draft.sessionRead} />}
             </div>
+            {saved?.extension && saved.manifest.permissions.length > 0 && (
+              <GrantPrompt state={saved.extension} busy={pending || unsaved}
+                onGrant={() => permissions(true)} onRevoke={() => permissions(false)} />
+            )}
             {saved?.sessionRead && (
               <VStack className="user-tile-permission" gap={2} align="start" paddingBlockStart={3}>
                 <p>{saved.granted ? 'Session access granted.' : 'Session access not granted.'}</p>
                 <Button label={saved.granted ? 'Revoke session access' : 'Grant session access'}
-                  isDisabled={pending || (!saved.granted && !!unsaved)} onClick={grant} />
+                  isDisabled={grantDisabled} onClick={grant} />
                 {!saved.granted && unsaved && <p>Save your changes before granting access.</p>}
               </VStack>
             )}
@@ -199,19 +220,16 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
         ) : (
           <>
             <h2>Create tile</h2>
-            <p>Choose a starter, then edit its title and Rhai source.</p>
+            <p>Choose a starter, then edit its title and TypeScript or JavaScript source.</p>
             <ul className="user-tile-author-list user-tile-starters">
               {userTileStarters.map(({description, ...starter}) => (
                 <li key={starter.title}>
-                  <Button label={starter.title} onClick={() => go(edit({id: crypto.randomUUID(), ...starter}, true))} />
+                  <Button label={starter.title} onClick={() => go(edit({id: crypto.randomUUID(), ...starter}))} />
                   <p>{description}</p>
                 </li>
               ))}
             </ul>
-            <HStack wrap="wrap" gap={2}>
-              <Button label="Back to user tiles" onClick={() => go({mode: 'manage'})} />
-              <Button label="Close" variant="ghost" onClick={onClose} />
-            </HStack>
+            {actions}
           </>
         )}
       </VStack>

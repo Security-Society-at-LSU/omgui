@@ -20,8 +20,7 @@
   min-inline-size: 0;
 }
 
-.workspace[data-mobile-nav] .composer-send-actions > button,
-.workspace[data-mobile-nav] .conversation-composer :has(> .session-controls) > button {
+.workspace[data-mobile-nav] .composer-send-actions > button {
   min-block-size: 2.5rem;
   min-inline-size: 2.5rem;
 }
@@ -45,7 +44,6 @@
   row-gap: var(--spacing-2);
 }
 
-.workspace[data-mobile-nav] .conversation-composer :has(> .session-controls),
 .workspace[data-mobile-nav] .session-controls > .session-controls-fields,
 .workspace[data-mobile-nav] .composer-send-actions {
   min-inline-size: 0;
@@ -65,11 +63,10 @@
   max-inline-size: 100%;
   min-block-size: 2.5rem;
   gap: var(--spacing-1);
-  padding-inline: var(--spacing-1);
 }
 
 @container composer-footer (width >= 22rem) {
-  .workspace[data-mobile-nav] .session-controls .mobile-model-trigger .composer-icon {
+  .workspace[data-mobile-nav] .session-controls .mobile-model-trigger .input-icon {
     display: block;
   }
 }
@@ -87,7 +84,6 @@
 
 @media (height <= 31.25rem) {
   .workspace[data-mobile-nav] .composer-area {
-    gap: var(--spacing-1);
     padding-block-end: var(--spacing-1);
   }
 

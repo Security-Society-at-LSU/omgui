@@ -1,73 +1,70 @@
 use super::*;
+use omgui_account_api::ports::AccountFuture;
+use omgui_settings_api::validation::ValidationFuture;
 
 struct InventoryRpc { discovery_fails: bool }
 
-#[async_trait::async_trait]
-impl OmpRpc for InventoryRpc {
-    async fn invalidate_catalog(&self) { unreachable!() }
+impl OmpRpc<Extra> for InventoryRpc {
+    fn invalidate_catalog(&self) -> AccountFuture<'_, ()> { Box::pin(async move { unreachable!() }) }
 
-    async fn get_login_providers(&self) -> Result<Vec<LoginProvider>> {
-        if self.discovery_fails {
-            return fail(Errc::Io, "synthetic discovery failure");
-        }
-        let provider = |id: &str, name: &str, authenticated| LoginProvider { id: id.into(), name: name.into(), available: false, authenticated };
-        Ok(vec![provider("failing", "Failing", true), provider("anthropic", "Anthropic", true), provider("signed-out", "Signed out", false)])
+    fn get_login_providers(&self) -> AccountFuture<'_, Result<Vec<LoginProvider>>> {
+        Box::pin(async move {
+            Errc::Io.reject_if(self.discovery_fails, "synthetic discovery failure")?;
+            let provider = |id: &str, name: &str, authenticated| LoginProvider { id: id.into(), name: name.into(), available: false, authenticated };
+            Ok(vec![provider("failing", "Failing", true), provider("anthropic", "Anthropic", true), provider("signed-out", "Signed out", false)])
+        })
     }
 
-    async fn get_logout_accounts(&self, provider_id: &str) -> Result<Vec<rpc::LogoutAccount>> {
-        let account = |credential_id, provider: &str, label: &str, kind: &str, active| {
-            rpc::LogoutAccount { credential_id, provider: provider.into(), label: label.into(), detail: "not an account label".into(), kind: kind.into(), active }
-        };
-        match provider_id {
-            "failing" => fail(Errc::Io, "synthetic account lookup failure"),
-            "anthropic" => Ok(vec![
-                account(7, "anthropic", "alice@example.org", "oauth", true),
-                account(8, "anthropic", "bob@example.org", "oauth", false),
-                account(9, "anthropic", "", "oauth", false),
-                account(10, "anthropic", "API credential", "api_key", true),
-                account(11, "other", "incorrect provider", "oauth", true),
-            ]),
-            "signed-out" => Ok(vec![account(12, "signed-out", "unavailable account", "oauth", true)]),
-            _ => unreachable!(),
-        }
+    fn get_logout_accounts<'a>(&'a self, provider_id: &'a str) -> AccountFuture<'a, Result<Vec<rpc::LogoutAccount>>> {
+        Box::pin(async move {
+            let account = |credential_id, provider: &str, label: &str, kind: &str, active| {
+                rpc::LogoutAccount { credential_id, provider: provider.into(), label: label.into(), detail: "not an account label".into(), kind: kind.into(), active }
+            };
+            match provider_id {
+                "failing" => fail(Errc::Io, "synthetic account lookup failure"),
+                "anthropic" => Ok(vec![
+                    account(7, "anthropic", "alice@example.org", "oauth", true),
+                    account(8, "anthropic", "bob@example.org", "oauth", false),
+                    account(9, "anthropic", "", "oauth", false),
+                    account(10, "anthropic", "API credential", "api_key", true),
+                    account(11, "other", "incorrect provider", "oauth", true),
+                ]),
+                "signed-out" => Ok(vec![account(12, "signed-out", "unavailable account", "oauth", true)]),
+                _ => unreachable!(),
+            }
+        })
     }
 
-    async fn get_available_models(&self) -> Result<Vec<rpc::ModelInfo>> { unreachable!() }
-    async fn model_efforts(&self) -> Result<std::collections::BTreeMap<String, Vec<String>>> { unreachable!() }
-    async fn logout(&self, _: &str, _: i64) -> Result<Option<String>> { unreachable!() }
+    fn get_available_models(&self) -> AccountFuture<'_, Result<Vec<RpcModel>>> { Box::pin(async move { unreachable!() }) }
+    fn model_efforts(&self) -> AccountFuture<'_, Result<std::collections::BTreeMap<String, Vec<String>>>> { Box::pin(async move { unreachable!() }) }
+    fn logout<'a>(&'a self, _: &'a str, _: i64) -> AccountFuture<'a, Result<Option<String>>> { Box::pin(async move { unreachable!() }) }
 }
 
 struct InventoryHarness(&'static str, &'static str, SignInState);
 
-#[async_trait::async_trait]
-impl HarnessAccount for InventoryHarness {
+impl HarnessAccount<Login> for InventoryHarness {
     fn id(&self) -> &'static str { self.0 }
     fn name(&self) -> &'static str { self.1 }
-    async fn sign_in_state(&self) -> SignInState { self.2.clone() }
-    fn login(&self, _: LoginKind) -> Result<Box<dyn LoginStrategy>> { unreachable!() }
+    fn sign_in_state(&self) -> AccountFuture<'_, SignInState> { Box::pin(async move { self.2.clone() }) }
+    fn login(&self, _: LoginKind) -> Result<Box<Login>> { unreachable!() }
     fn logout_command(&self) -> Option<CommandSpec> { unreachable!() }
     fn efforts(&self) -> &'static [&'static str] { unreachable!() }
     fn config_path(&self) -> Option<std::path::PathBuf> { unreachable!() }
-    fn read_model(&self) -> Result<omgui_contracts_account::ModelSettings> { unreachable!() }
-    fn write_model(&self, _: &omgui_contracts_account::ModelSettings) -> Result<()> { unreachable!() }
-}
-
-impl OmpProviderAccount for InventoryHarness {
-    fn login_provider(&self, _: LoginProvider) -> Result<Box<dyn LoginStrategy>> { unreachable!() }
+    fn read_model(&self) -> Result<omgui_account_api::ModelSettings> { unreachable!() }
+    fn write_model(&self, _: &omgui_account_api::ModelSettings) -> Result<()> { unreachable!() }
 }
 
 struct InventoryValidator;
 
-#[async_trait::async_trait]
-impl SettingsValidator for InventoryValidator {
-    async fn check_config(&self, _: &str, _: &[(String, serde_json::Value)]) -> Result<()> { unreachable!() }
-    async fn check_models(&self, _: &str) -> Result<()> { unreachable!() }
+impl SettingsValidator<serde_json::Value> for InventoryValidator {
+    fn check_config<'a>(&'a self, _: &'a str, _: &'a [(String, serde_json::Value)]) -> ValidationFuture<'a, ()> { Box::pin(async move { unreachable!() }) }
+    fn check_models<'a>(&'a self, _: &'a str) -> ValidationFuture<'a, ()> { Box::pin(async move { unreachable!() }) }
 }
 
-fn test_inventory(discovery_fails: bool, harnesses: Vec<Arc<dyn HarnessAccount>>) -> Backend {
+fn test_inventory(discovery_fails: bool, harnesses: Vec<Arc<Account>>) -> Backend {
     Backend::new(Parts {
         rpc: Arc::new(InventoryRpc { discovery_fails }),
-        omp_account: Arc::new(InventoryHarness(OMP, OMP, SignInState::SignedOut)),
+        login_provider: Box::new(|_| unreachable!()),
         validator: Arc::new(InventoryValidator),
         files: FilesSource::Fixed(OmpFiles::new("")),
         harnesses,
@@ -130,22 +127,47 @@ fn command_confirmation_identifies_the_target_when_the_cli_reports_it() {
 
 #[test]
 fn roles_resolve_through_aliases_and_fallbacks_to_available_models() {
-    let model = |provider: &str, id: &str| -> rpc::ModelInfo { serde_json::from_value(serde_json::json!({"id": id, "name": id, "provider": provider})).unwrap() };
+    let model = |provider: &str, id: &str| -> RpcModel { serde_json::from_value(serde_json::json!({"id": id, "name": id, "provider": provider})).unwrap() };
     let available = [model("anthropic", "claude-x"), model("openai-codex", "gpt-y")];
-    let (claude, gpt) = (ModelRef::new("anthropic", "claude-x"), ModelRef::new("openai-codex", "gpt-y"));
-    let cases: [(&str, Vec<(&str, &ModelRef)>); 3] = [
-        ("modelRoles:\n  smol: anthropic/claude-x:low\n  alias: '@smol'\n  missing: absent/model\n", vec![("smol", &claude), ("alias", &claude)]),
-        ("modelRoles:\n  slow: absent/model,openai-codex/gpt-y\n", vec![("slow", &gpt)]),
+    let (claude, gpt) = ("anthropic/claude-x", "openai-codex/gpt-y");
+    let cases = [
+        ("modelRoles:\n  smol: anthropic/claude-x:low\n  alias: '@smol'\n  missing: absent/model\n", vec![("smol", claude), ("alias", claude)]),
+        ("modelRoles:\n  slow: absent/model,openai-codex/gpt-y\n", vec![("slow", gpt)]),
         ("modelRoles:\n  a: '@b'\n  b: '@a'\n", vec![]),
     ];
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.yml");
+    let (_dir, path) = omgui_fs::testing::temporary_path("config.yml");
     let names = HashMap::from([("anthropic".to_owned(), "Anthropic".to_owned())]);
     for (yaml, expected) in cases {
         std::fs::write(&path, yaml).unwrap();
         let catalog = catalog(&available, &OmpConfig::load(&path).unwrap(), &names).unwrap();
-        assert_eq!([catalog.models[0].provider_name.as_str(), catalog.models[1].provider_name.as_str()], ["Anthropic", ""]);
-        let roles: Vec<(&str, &ModelRef)> = catalog.roles.iter().map(|r| (r.role.as_str(), &r.model)).collect();
+        assert_eq!([catalog.models[0].provider.as_str(), catalog.models[1].provider.as_str()], ["Anthropic", "openai-codex"]);
+        let roles: Vec<_> = catalog.roles.iter().map(|r| (r.role.as_str(), r.selector.as_str())).collect();
         assert_eq!(roles, expected, "{yaml}");
     }
+}
+
+#[test]
+fn catalog_wire_rows_preserve_names_and_prefer_qualified_matches_then_first_bare_id() {
+    use serde_json::json;
+
+    let (_dir, path) = omgui_fs::testing::temporary_path("config.yml");
+    std::fs::write(&path, "modelRoles:\n  bare: x\n  qualified: first/x\n").unwrap();
+    let available: Vec<RpcModel> = serde_json::from_value(json!([
+        {"provider": "nested", "id": "first/x"},
+        {"provider": "first", "id": "x", "name": "X"},
+        {"provider": "second", "id": "x", "name": ""}
+    ])).unwrap();
+    let names = HashMap::from([("first".into(), "Provider".into()), ("second".into(), String::new())]);
+    let rows = catalog(&available, &OmpConfig::load(&path).unwrap(), &names).unwrap();
+    assert_eq!(serde_json::to_value(rows).unwrap(), json!({
+        "models": [
+            {"selector": "nested/first/x", "name": "first/x", "provider": "nested"},
+            {"selector": "first/x", "name": "X", "provider": "Provider"},
+            {"selector": "second/x", "name": "x", "provider": "second"}
+        ],
+        "roles": [
+            {"role": "bare", "selector": "first/x"},
+            {"role": "qualified", "selector": "first/x"}
+        ]
+    }));
 }

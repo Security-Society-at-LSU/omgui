@@ -1,14 +1,13 @@
 use crate::Summarizers;
-use crate::digest::{RebuildOutcome, digest_of, spawn_rebuilds};
-use crate::sessions::{LiveSessions, blocking, exclude_draft, is_excluded, not_found};
+use crate::digest::{RebuildOutcome, digest_node, spawn_rebuilds};
+use crate::sessions::{LiveSessions, require_session, is_excluded, not_found, session_project};
 use crate::settings::FileSettingsStore;
-use omgui_contracts_base::tools::ToolSpec;
-use omgui_core::{Dom, Draft, ElementKind, attr};
-use crate::model::{DigestState, Notes, ProjectOverview, ProjectSettings, SessionRow};
-use omgui_session::library::ProjectMember;
-use omgui_util::LockExt;
-use omgui_util::error::{Context, Errc, Result, fail};
-use omgui_util::fs::Snapshot;
+use omgui_tools_api::ToolSpec;
+use omgui_core_api::{Dom, Draft, ElementKind, attr};
+use crate::model::{ProjectOverview, ProjectSettings, SessionRow};
+use omgui_core_api::projects::ProjectMember;
+use omgui_util_api::LockExt;
+use omgui_util_api::error::{Context, Errc, Result, fail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
@@ -19,7 +18,8 @@ use tokio::sync::mpsc;
 
 const DEBOUNCE: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectSummary {
     pub name: String,
     pub cwd: Option<String>,
@@ -29,26 +29,23 @@ pub struct ProjectSummary {
 
 fn session_row(info: &ProjectMember, dom: &Dom) -> SessionRow {
     let (id, created, last_active) = (info.id.clone(), info.created, info.last_active);
-    let title = omgui_contracts_base::session::title(dom);
+    let title = omgui_core_api::session::title(dom);
     let harness = dom.root().and_then(|r| r.str_attr(attr::HARNESS)).map(str::to_owned);
     let turns = dom.children_of_kind(info.root, ElementKind::Turn).count();
-    let (digest_state, digest_model, digest) = match digest_of(dom) {
-        Some(d) => (if d.stale { DigestState::Stale } else { DigestState::Fresh }, d.model, Some(d.content)),
-        None => (DigestState::Missing, None, None),
-    };
-    SessionRow { id, title, harness, created, last_active, turns, excluded: is_excluded(dom), digest_state, digest_model, digest }
+    const MAX_SHOWN_DECISIONS: usize = 3;
+    let (digest, digest_state) = digest_node(dom);
+    let decisions = digest.and_then(|node| node.attr(attr::DECISIONS)).into_iter().flat_map(|v| v.str_items());
+    SessionRow {
+        id, title, harness, created, last_active, turns, excluded: is_excluded(dom),
+        digest_state,
+        digest_model: digest.and_then(|node| node.str_attr(attr::MODEL)).map(str::to_owned),
+        digest_summary: digest.map(|node| node.text.clone()),
+        digest_decisions: decisions.take(MAX_SHOWN_DECISIONS).map(str::to_owned).collect(),
+    }
 }
 
 pub const LINKS_DIR: &str = ".omgui";
 const GITIGNORE: &str = ".gitignore";
-
-fn links(project: &str, folder: &Path, dirs: BTreeSet<&Path>) {
-    if folder.is_dir()
-        && let Err(error) = sync_links(folder, dirs)
-    {
-        tracing::warn!(project, folder = %folder.display(), %error, "can't update the .omgui links");
-    }
-}
 
 fn sync_links(folder: &Path, mut wanted: BTreeSet<&Path>) -> std::io::Result<()> {
     let links = folder.join(LINKS_DIR);
@@ -89,10 +86,7 @@ fn sync_links(folder: &Path, mut wanted: BTreeSet<&Path>) -> std::io::Result<()>
             name.push(format!("-{n}"));
             n += 1;
         }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(dir, links.join(&name))?;
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(dir, links.join(&name))?;
+        crate::platform::symlink_dir(dir, links.join(&name))?;
         taken.insert(name);
     }
     Ok(())
@@ -100,7 +94,7 @@ fn sync_links(folder: &Path, mut wanted: BTreeSet<&Path>) -> std::io::Result<()>
 
 fn isolated(folder: PathBuf) -> Result<PathBuf> {
     let temp = std::env::temp_dir();
-    let same = |a: &Path, b: &Path| a == b || a.canonicalize().ok().is_some_and(|a| b.canonicalize().is_ok_and(|b| a == b));
+    let same = |a: &Path, b: &Path| a == b || a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b));
     if !same(&folder, &temp) {
         return Ok(folder);
     }
@@ -126,13 +120,16 @@ impl ProjectService {
         (Self { sessions, settings, settings_write: Arc::default(), rebuild: Some(rebuild), manage_links: true }, outcomes)
     }
 
-    pub async fn run<T: Send + 'static>(&self, work: impl FnOnce(&Self) -> Result<T> + Send + 'static) -> Result<T> {
-        let this = self.clone();
-        blocking(move || work(&this)).await
-    }
-
     pub fn notify(&self, session: &str) -> bool {
         self.rebuild.as_ref().is_some_and(|rebuild| rebuild.send(session.to_owned()).is_ok())
+    }
+
+    fn update_links(&self, project: &str, folder: Option<&Path>, dirs: BTreeSet<&Path>) {
+        if self.manage_links && let Some(folder) = folder.filter(|p| p.is_dir())
+            && let Err(error) = sync_links(folder, dirs)
+        {
+            tracing::warn!(project, folder = %folder.display(), %error, "can't update the .omgui links");
+        }
     }
 
     pub fn projects(&self) -> Result<Vec<ProjectSummary>> {
@@ -144,26 +141,25 @@ impl ProjectService {
             last_active: i64,
             cwd: Option<(i64, &'a str)>,
         }
-        let names = self.settings.names()?;
+        let names = self.settings.names(false)?;
         let mut projects = BTreeMap::new();
         for name in &names {
             projects.insert(name.as_str(), Project { folder: self.settings.load(name)?.folder, ..Project::default() });
         }
-        let members = self.sessions.library.project_members(None)?;
+        let members = self.sessions.project_members(None)?;
         for info in &members {
             let project = projects.entry(info.project.trim()).or_insert_with(|| Project { last_active: info.last_active, ..Project::default() });
             project.sessions += 1;
             project.last_active = project.last_active.max(info.last_active);
-            if let Some(dir) = info.cwd.as_deref() {
-                if project.folder.is_some() {
-                    if self.manage_links { project.dirs.insert(Path::new(dir)); }
-                } else if project.cwd.is_none_or(|(at, _)| info.last_active >= at) {
-                    project.cwd = Some((info.last_active, dir));
-                }
+            let Some(dir) = info.cwd.as_deref() else { continue };
+            match &project.folder {
+                Some(_) if self.manage_links => { project.dirs.insert(Path::new(dir)); }
+                None if project.cwd.is_none_or(|(at, _)| info.last_active >= at) => project.cwd = Some((info.last_active, dir)),
+                _ => {}
             }
         }
         let mut projects: Vec<_> = projects.into_iter().map(|(name, Project { folder, dirs, sessions, last_active, cwd })| {
-            if self.manage_links && let Some(folder) = &folder { links(name, folder, dirs); }
+            self.update_links(name, folder.as_deref(), dirs);
             let cwd = folder.map(|dir| dir.to_string_lossy().into_owned()).or_else(|| cwd.map(|(_, dir)| dir.to_owned()));
             ProjectSummary { name: name.to_owned(), cwd, sessions, last_active }
         }).collect();
@@ -173,25 +169,23 @@ impl ProjectService {
 
     pub fn create(&self, name: &str, settings: &ProjectSettings) -> Result<Option<PathBuf>> {
         let name = name.trim();
-        if name.is_empty() {
-            return fail(Errc::InvalidArgument, "the project name is empty");
-        }
+        Errc::InvalidArgument.reject_if(name.is_empty(), "the project name is empty")?;
         let _write = self.settings_write.locked();
-        if self.settings.names()?.iter().any(|stored| stored == name) {
+        if self.settings.names(false)?.contains(name) {
             return fail(Errc::AlreadyExists, format!("a project named {name} already exists"));
         }
-        let settings = ProjectSettings { folder: settings.folder.clone().map(isolated).transpose()?, ..settings.clone() };
+        let mut settings = settings.clone();
+        settings.folder = settings.folder.map(isolated).transpose()?;
         self.settings.save(name, &settings)?;
         Ok(settings.folder)
     }
 
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
         let to = to.trim();
-        if from.trim().is_empty() || to.is_empty() {
-            return fail(Errc::InvalidArgument, "the project name is empty");
-        }
+        Errc::InvalidArgument.reject_if(from.trim().is_empty() || to.is_empty(),
+            "the project name is empty")?;
         let _write = self.settings_write.locked();
-        let mut members = self.sessions.library.project_members(None)?;
+        let mut members = self.sessions.project_members(None)?;
         if from != to && members.iter().any(|info| info.project.trim() == to) {
             return fail(Errc::AlreadyExists, format!("a project named {to} already exists"));
         }
@@ -201,30 +195,24 @@ impl ProjectService {
             return Ok(());
         }
 
-        let mut attempted = 0;
-        let result = (|| {
-            for member in &members {
-                let id = &member.id;
-                attempted += 1;
-                self.sessions.commit(id, Draft::set(member.root, attr::PROJECT, to))
-                    .with_context(|| format!("can't rename the project of session {id}"))?;
-            }
-            files.apply()
-        })();
-        if let Err(mut error) = result {
+        let mut pending = members.iter();
+        pending.try_for_each(|member| {
+            self.sessions.commit(&member.id, Draft::set(member.root, attr::PROJECT, to))
+                .with_context(|| format!("can't rename the project of session {}", member.id)).map(drop)
+        }).and_then(|()| files.apply()).map_err(|mut error| {
+            let attempted = members.len() - pending.len();
             for member in members[..attempted].iter().rev() {
                 let id = &member.id;
-                let restored = self.sessions.get(id).and_then(|dom| {
+                let restored = require_session(&self.sessions, id).and_then(|dom| {
                     let Some(root) = dom.root().filter(|root| root.str_attr(attr::PROJECT) == Some(to)) else { return Ok(()) };
                     self.sessions.commit(id, Draft::set(root.id, attr::PROJECT, member.project.as_str())).map(drop)
                 });
                 if let Err(rollback) = restored {
-                    error.msg.push_str(&format!("; can't restore the project of session {id}: {rollback}"));
+                    error.message.push_str(&format!("; can't restore the project of session {id}: {rollback}"));
                 }
             }
-            return Err(error);
-        }
-        Ok(())
+            error
+        })
     }
 
     pub fn set_folder(&self, project: &str, folder: PathBuf) -> Result<PathBuf> {
@@ -237,43 +225,33 @@ impl ProjectService {
         let old = settings.folder.replace(folder.clone());
         self.settings.save(project, &settings)?;
         drop(write);
-        if self.manage_links && let Some(old) = old {
-            links(project, &old, BTreeSet::new());
-        }
+        self.update_links(project, old.as_deref(), BTreeSet::new());
         Ok(folder)
     }
 
     pub fn delete(&self, project: &str) -> Result<usize> {
         let _write = self.settings_write.locked();
         let files = self.settings.project_files(project)?;
-        let sessions = self.sessions.library.project_members(Some(project))?;
-        if files.iter().all(Option::is_none) && sessions.is_empty() {
-            return fail(Errc::NotFound, "Project not found");
-        }
+        let sessions = self.sessions.project_members(Some(project))?;
+        Errc::NotFound.reject_if(files.iter().all(Option::is_none) && sessions.is_empty(),
+            "Project not found")?;
         let folder = if self.manage_links && files[0].is_some() { self.settings.load(project)?.folder } else { None };
         let moved = sessions.len();
         for info in sessions {
             self.sessions.commit(&info.id, Draft::clear(info.root, attr::PROJECT))?;
         }
         self.settings.remove(files)?;
-        if let Some(folder) = folder {
-            links(project, &folder, BTreeSet::new());
-        }
+        self.update_links(project, folder.as_deref(), BTreeSet::new());
         Ok(moved)
     }
 
     pub fn move_session(&self, session: &str, project: Option<&str>) -> Result<()> {
         let project = project.map(str::trim).filter(|name| !name.is_empty());
         let _write = self.settings_write.locked();
-        let dom = self.sessions.get(session)?;
+        let dom = require_session(&self.sessions, session)?;
         let root = dom.root().ok_or_else(|| not_found(session))?;
-        if root.str_attr(attr::PROJECT).map(str::trim).filter(|name| !name.is_empty()) == project {
-            return Ok(());
-        }
-        let draft = match project {
-            Some(name) => Draft::set(root.id, attr::PROJECT, name),
-            None => Draft::clear(root.id, attr::PROJECT),
-        };
+        if session_project(&dom) == project { return Ok(()); }
+        let draft = Draft::Set { node: root.id, name: attr::PROJECT.into(), value: project.map(Into::into) };
         self.sessions.commit(session, draft).map(drop)
     }
 
@@ -282,8 +260,8 @@ impl ProjectService {
         let mut sessions = Vec::new();
         let mut latest: Option<Arc<ProjectMember>> = None;
         let priority = |m: &ProjectMember| (m.last_active, std::cmp::Reverse(m.created));
-        self.sessions.library.visit_project(project, |member, dom| {
-            if member.cwd.is_some() && latest.as_ref().is_none_or(|old|
+        self.sessions.visit_project(project, &mut |member, dom| {
+            if settings.folder.is_none() && member.cwd.is_some() && latest.as_ref().is_none_or(|old|
                 priority(member).cmp(&priority(old)).then_with(|| member.id.cmp(&old.id)).is_gt())
             {
                 latest = Some(Arc::clone(member));
@@ -295,11 +273,6 @@ impl ProjectService {
         Ok(ProjectOverview { name: project.to_owned(), cwd, settings, sessions })
     }
 
-    pub fn load_notes(&self, project: &str) -> Result<(bool, std::result::Result<Notes, String>)> {
-        let shared = self.settings.load(project)?.notes_in_context;
-        Ok((shared, self.settings.load_notes(project).map_err(|e| e.to_string())))
-    }
-
     pub fn save_settings(&self, project: &str, mut settings: ProjectSettings) -> Result<ProjectSettings> {
         let _write = self.settings_write.locked();
         let current = self.settings.load(project)?;
@@ -308,18 +281,11 @@ impl ProjectService {
         Ok(settings)
     }
 
-    pub fn save_notes(&self, project: &str, shared: Option<bool>, notes: Option<(String, Snapshot)>) -> Result<Option<Notes>> {
-        let _write = self.settings_write.locked();
-        if let Some(shared) = shared {
-            let mut settings = self.settings.load(project)?;
-            settings.notes_in_context = shared;
-            self.settings.save(project, &settings)?;
-        }
-        notes.map(|(text, seen)| self.settings.save_notes(project, seen, &text).map(|file| Notes { text, file })).transpose()
-    }
-
     pub fn set_excluded(&self, session: &str, excluded: bool) -> Result<bool> {
-        let Some(draft) = exclude_draft(&*self.sessions.get(session)?, excluded) else { return Ok(false) };
+        let dom = require_session(&self.sessions, session)?;
+        let Some(root) = dom.root().filter(|_| is_excluded(&dom) != excluded) else { return Ok(false) };
+        let draft = if excluded { Draft::set(root.id, attr::EXCLUDED, true) } else { Draft::clear(root.id, attr::EXCLUDED) };
+        drop(dom);
         self.sessions.commit(session, draft)?;
         if !excluded {
             self.notify(session);
