@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { mkdir, readdir, writeFile } from 'node:fs/promises';
 import { readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -9,17 +10,18 @@ import { setTimeout as delay } from 'node:timers/promises';
 const supportDir = dirname(fileURLToPath(import.meta.url));
 const root = process.env.OMGUI_SECURITY_ROOT;
 const appMain = process.env.OMGUI_SECURITY_APP_MAIN;
-const expectedURL = process.env.OMGUI_SECURITY_EXPECTED_URL;
+const source = process.env.OMGUI_SECURITY_SOURCE === '1';
+let expectedURL = process.env.OMGUI_SECURITY_EXPECTED_URL;
 const resultFile = process.env.OMGUI_SECURITY_RESULT;
 const probePreload = process.env.OMGUI_SECURITY_PROBE_PRELOAD || join(supportDir, 'probe-preload.cjs');
 
-if (!root || !appMain || !expectedURL || !resultFile) {
+if (!root || !appMain || (!source && !expectedURL) || !resultFile) {
   console.error('Launch the packaged security driver through packaged-security.mjs.');
   process.exit(2);
 }
 
 const require = createRequire(import.meta.url);
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow, ipcMain, session } = require('electron');
 
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('use-fake-device-for-media-stream');
@@ -76,10 +78,13 @@ async function check(name, run) {
 }
 
 let probeWindow;
+let defaultSessionWindow;
 app.once('ready', () => {
+  defaultSessionWindow = new BrowserWindow({ show: false, webPreferences: { sandbox: true, contextIsolation: true } });
   probeWindow = new BrowserWindow({
     show: false,
     webPreferences: {
+      partition: 'packaged-security-probe',
       preload: probePreload,
       sandbox: true,
       contextIsolation: true,
@@ -101,6 +106,18 @@ async function assertDevToolsDisabled(contents) {
   assert.equal(opened || contents.isDevToolsOpened(), false, 'DevTools opened');
 }
 
+const scriptPage = '<!doctype html><title>initial</title><script>document.title="script-ran"</script>';
+
+async function assertUnclassifiedDenied(label, webPreferences, target) {
+  const window = new BrowserWindow({ show: false, webPreferences });
+  const titles = [];
+  window.webContents.on('page-title-updated', (_event, title) => titles.push(title));
+  const load = window.webContents.loadURL(target).then(() => 'loaded', () => 'blocked');
+  await waitFor(() => window.isDestroyed(), 2_000, `Unclassified window was retained (${label})`);
+  assert.notEqual(await Promise.race([load, delay(500, 'blocked')]), 'loaded', `Unclassified window loaded a document (${label})`);
+  assert.ok(!titles.includes('script-ran'), `Unclassified window ran script (${label})`);
+}
+
 async function assertBlockedLoad(contents, target) {
   await assert.rejects(contents.loadURL(target), /ERR_BLOCKED_BY_CLIENT|ERR_ABORTED/);
   await waitFor(() => !contents.isLoading(), 5_000, 'Blocked navigation did not finish');
@@ -115,6 +132,12 @@ async function main() {
   require(appMain);
   await waitFor(() => mainWindow, 20_000, 'The packaged main process did not create a window');
   const contents = mainWindow.webContents;
+  if (source) {
+    expectedURL = await waitFor(() => {
+      const url = contents.getURL();
+      return /^http:\/\/127\.0\.0\.1:\d+\/app\/renderer\/dev\.html$/.test(url) ? url : null;
+    }, 30_000, 'The development renderer did not open');
+  }
   await waitFor(async () => {
     if (mainWindow.isDestroyed() || contents.isDestroyed()) return null;
     if (contents.getURL() !== expectedURL || contents.isLoading()) return null;
@@ -124,7 +147,7 @@ async function main() {
       root: document.getElementById('root')?.childElementCount ?? 0
     })`).catch(() => null);
     return state && state.ready === 'complete' && state.bridge === 'object' && state.root > 0 ? state : null;
-  }, 20_000, 'The packaged renderer did not become ready');
+  }, source ? 60_000 : 20_000, 'The renderer did not become ready');
 
   let probeButtonCounter = 0;
 
@@ -227,7 +250,7 @@ async function main() {
     assert.equal(shape.webAccessState, 'function');
     assert.equal(shape.watchSessionChanges, 'function');
     assert.equal(shape.onNotesCloseRequested, 'function');
-    assert.deepEqual(shape.hidden, []);
+    assert.deepEqual(shape.hidden, source ? ['fastRefresh'] : []);
     assert.deepEqual(shape.nodeGlobals, []);
     const validation = await contents.executeJavaScript(`(async () => {
       try {
@@ -269,9 +292,6 @@ async function main() {
     const probeResults = [];
     const onProbe = (_event, result) => { probeResults.push(result); };
     ipcMain.on('packaged-security:probe', onProbe);
-    const unclassified = new BrowserWindow({show: false, webPreferences: {session: contents.session}});
-    await waitFor(() => unclassified.isDestroyed(), 2_000,
-      `Unclassified window was retained (ipc-bridge probe, url=${JSON.stringify(unclassified.webContents.getURL())}, title=${JSON.stringify(unclassified.getTitle())})`);
     try {
       await writeFile(join(root, 'probe.html'), '<!doctype html><iframe src="./probe-frame.html"></iframe>');
       await writeFile(join(root, 'probe-frame.html'), '<!doctype html><title>probe</title>');
@@ -287,6 +307,34 @@ async function main() {
     } finally {
       ipcMain.removeListener('packaged-security:probe', onProbe);
       if (!probeWindow.isDestroyed()) probeWindow.destroy();
+    }
+  });
+
+  await check('unclassified', async () => {
+    const page = join(root, 'unclassified.html');
+    await writeFile(page, scriptPage);
+    const targets = { file: pathToFileURL(page).href, data: `data:text/html,${encodeURIComponent(scriptPage)}` };
+    let partition = 0;
+    for (const [kind, target] of Object.entries(targets)) {
+      partition += 1;
+      for (const [label, webPreferences] of [
+        ['app session', { session: contents.session }],
+        ['default session', {}],
+        ['new partition', { partition: `packaged-security-new-${partition}` }],
+      ]) await assertUnclassifiedDenied(`${label}, ${kind}`, webPreferences, target);
+    }
+    try {
+      for (const target of Object.values(targets)) {
+        await assert.rejects(defaultSessionWindow.webContents.loadURL(target), /ERR_BLOCKED_BY_CLIENT/,
+          'The default session loaded a document for a window');
+      }
+      let prevented;
+      session.defaultSession.once('will-download', event => { prevented = event.defaultPrevented; });
+      session.defaultSession.downloadURL('data:text/plain,omgui-download-probe');
+      await waitFor(() => prevented !== undefined, 3_000, 'Default session download did not reach will-download');
+      assert.equal(prevented, true, 'Default session download was not prevented');
+    } finally {
+      defaultSessionWindow.destroy();
     }
   });
 
@@ -409,7 +457,9 @@ async function main() {
     assert.equal(contents.getURL(), expectedURL, 'Renderer navigated to an outside file');
     await attempt(`${expectedURL}?probe=1`);
     assert.equal(contents.getURL(), expectedURL, 'Renderer navigated to an unexpected renderer URL');
-    const framePolicy = await contents.executeJavaScript(`document.querySelector('meta[http-equiv="Content-Security-Policy"]').content`);
+    const framePolicy = source
+      ? (await fetch(expectedURL)).headers.get('content-security-policy')
+      : await contents.executeJavaScript(`document.querySelector('meta[http-equiv="Content-Security-Policy"]').content`);
     assert.deepEqual(framePolicy.split(';').map(rule => rule.trim()).filter(rule => rule.startsWith('frame-src')),
       ['frame-src omgui-frame:'], 'Only extension frames may be embedded');
     const assertFrameDenied = async url => {
@@ -572,6 +622,102 @@ async function main() {
     assert.equal(replay.opened, false, 'Popup grant was reused');
     await delay(150);
     assert.equal(windowCount(), 1, 'Unexpected popup window count');
+  });
+
+  await check('detached-tile', async () => {
+    const button = await waitFor(() => contents.executeJavaScript(`(() => {
+      const chat = [...document.querySelectorAll('button')].filter(button => button.getAttribute('aria-label') === 'Open in a window' && button.offsetParent).at(-1);
+      if (!chat) return null;
+      const box = chat.getBoundingClientRect();
+      return { x: Math.round(box.left + box.width / 2), y: Math.round(box.top + box.height / 2) };
+    })()`), 10_000, 'No tile can be opened in a window');
+    mainWindow.show();
+    mainWindow.focus();
+    contents.sendInputEvent({ type: 'mouseMove', ...button });
+    contents.sendInputEvent({ type: 'mouseDown', ...button, button: 'left', clickCount: 1 });
+    contents.sendInputEvent({ type: 'mouseUp', ...button, button: 'left', clickCount: 1 });
+    const child = await waitFor(
+      () => BrowserWindow.getAllWindows().find(window => window !== mainWindow && !window.isDestroyed()),
+      10_000, 'The tile did not open in a window');
+    const childContents = child.webContents;
+    const contacted = [];
+    const server = createServer((request, response) => {
+      contacted.push(request.url);
+      response.setHeader('Access-Control-Allow-Origin', '*');
+      response.end();
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const outside = `127.0.0.1:${server.address().port}`;
+    try {
+      assert.equal((await fetch(`http://${outside}/ready`)).status, 200);
+      const view = await waitFor(async () => {
+        const state = await childContents.executeJavaScript(`(async () => {
+          const token = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+          return {
+            children: document.getElementById('root')?.childElementCount ?? 0,
+            sheets: document.styleSheets.length,
+            background: token('--color-background-body'),
+            fonts: [...document.fonts].filter(font => font.status === 'loaded').map(font => font.family),
+            opener: window.opener === null ? 'null' : typeof window.opener,
+            bridge: typeof window.omgui,
+          };
+        })()`);
+        return state.children > 0 && state.sheets > 0 && state.fonts.length > 0 ? state : null;
+      }, 15_000, 'The detached tile did not render with its styles and fonts');
+      const mainBackground = await contents.executeJavaScript(`getComputedStyle(document.documentElement).getPropertyValue('--color-background-body').trim()`);
+      assert.ok(mainBackground, 'The app theme is missing its background color');
+      assert.equal(view.background, mainBackground, 'The detached tile does not use the app theme');
+      assert.ok(view.fonts.some(family => /figtree/i.test(family)), `App font did not load: ${view.fonts}`);
+      assert.equal(view.opener, 'null', 'The detached tile kept a reference to the main window');
+      assert.equal(view.bridge, 'undefined', 'The detached tile received the privileged bridge');
+      const loads = await childContents.executeJavaScript(`(async () => {
+        const settle = (target, attach) => Promise.race([
+          new Promise(resolve => {
+            target.onload = () => resolve('loaded');
+            target.onerror = () => resolve('blocked');
+            attach();
+          }),
+          new Promise(resolve => setTimeout(() => resolve('timeout'), 4000)),
+        ]);
+        const image = src => {
+          const element = new Image();
+          return settle(element, () => { element.src = src; document.body.append(element); })
+            .then(result => result === 'loaded' && !element.naturalWidth ? 'empty' : result);
+        };
+        const link = document.createElement('link');
+        link.rel = 'stylesheet';
+        const script = document.createElement('script');
+        script.textContent = 'window.__omguiScriptRan = true';
+        document.body.append(script);
+        return {
+          image: await image('data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'),
+          externalImage: await image('http://${outside}/probe.png'),
+          externalStyle: await settle(link, () => { link.href = 'http://${outside}/probe.css'; document.head.append(link); }),
+          externalFont: await new FontFace('probe', 'url(http://${outside}/probe.woff2)').load().then(() => 'loaded', () => 'blocked'),
+          fetch: await fetch('http://${outside}/fetch').then(() => 'loaded', () => 'blocked'),
+          local: await fetch(${JSON.stringify(expectedURL)}).then(() => 'loaded', () => 'blocked'),
+          socket: await new Promise(resolve => {
+            try {
+              const socket = new WebSocket('ws://${outside}/socket');
+              socket.onopen = () => resolve('loaded');
+              socket.onerror = () => resolve('blocked');
+            } catch { resolve('blocked'); }
+          }),
+          script: window.__omguiScriptRan === true ? 'loaded' : 'blocked',
+        };
+      })()`);
+      assert.deepEqual(loads, {
+        image: 'loaded', externalImage: 'blocked', externalStyle: 'blocked', externalFont: 'blocked',
+        fetch: 'blocked', local: 'blocked', socket: 'blocked', script: 'blocked',
+      });
+      assert.equal(await childContents.executeJavaScript(`window.open('about:blank') === null`, true), true, 'The detached tile opened a popup');
+      await assertBlockedLoad(childContents, expectedURL);
+      await assertBlockedLoad(childContents, `http://${outside}/navigate`);
+      assert.deepEqual(contacted, ['/ready'], 'The detached tile reached another origin');
+    } finally {
+      server.close();
+      if (!child.isDestroyed()) child.destroy();
+    }
   });
 
   writeResult({ ok: true, checks: results });

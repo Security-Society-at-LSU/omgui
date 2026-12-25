@@ -142,6 +142,13 @@ if [[ "$(uname -s)" == Linux* && -z "${DISPLAY:-}" ]]; then
 else
   node desktop/build/packaged-security.mjs "$staged_exe"
 fi
+if [[ $profile == ci && ! $macos ]]; then
+  if [[ ! $suffix && -z "${DISPLAY:-}" ]]; then
+    xvfb-run -a node desktop/build/packaged-security.mjs --source
+  else
+    node desktop/build/packaged-security.mjs --source
+  fi
+fi
 if [[ $macos ]]; then
   (cd "$staging" && shasum -a 256 "$archive" > "$archive.sha256")
 else
