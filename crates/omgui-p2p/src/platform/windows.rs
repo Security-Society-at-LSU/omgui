@@ -10,8 +10,9 @@ use std::path::{Component, Path, Prefix};
 use std::ptr::{null, null_mut};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-    FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, NtCreateFile, NtSetInformationFile,
+    FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, NtCreateFile,
+    NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
@@ -34,9 +35,12 @@ const SHARE_NO_DELETE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
 const NOT_ORDINARY: u32 = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE;
 const NAME_NOT_FOUND: i32 = 0xC000_0034u32 as i32;
 const NAME_COLLISION: i32 = 0xC000_0035u32 as i32;
+const SHARING_VIOLATION: i32 = 0xC000_0043u32 as i32;
+const DELETE_PENDING: i32 = 0xC000_0056u32 as i32;
 const PATH_NOT_FOUND: i32 = 0xC000_003Au32 as i32;
 const FILE_IS_A_DIRECTORY: i32 = 0xC000_00BAu32 as i32;
 const REPARSE_POINT_ENCOUNTERED: i32 = 0xC000_0465u32 as i32;
+const REPARSE_POINT_NOT_RESOLVED: i32 = 0xC000_0280u32 as i32;
 
 pub(in crate::protocols::folder::fs) struct Root(File);
 
@@ -97,12 +101,18 @@ fn resolve_parent<'a>(
     }
 }
 
+fn transient_race(err: &io::Error) -> bool {
+    matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::WouldBlock) || err.raw_os_error() == Some(32)
+}
+
 fn nt_error(status: i32) -> FsError {
     match status {
-        REPARSE_POINT_ENCOUNTERED => FsError::Link,
+        REPARSE_POINT_ENCOUNTERED | REPARSE_POINT_NOT_RESOLVED => FsError::Link,
         FILE_IS_A_DIRECTORY => FsError::IsDir,
         NAME_NOT_FOUND | PATH_NOT_FOUND => FsError::Io(io::ErrorKind::NotFound.into()),
         NAME_COLLISION => FsError::Io(io::ErrorKind::AlreadyExists.into()),
+        SHARING_VIOLATION => FsError::Io(io::Error::from_raw_os_error(32)),
+        DELETE_PENDING => FsError::Io(io::Error::new(io::ErrorKind::WouldBlock, "folder is pending deletion")),
         _ => FsError::Io(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)),
     }
 }
@@ -197,16 +207,29 @@ fn reopen_dir(dir: &File, list: bool, share_access: u32) -> Result<File, FsError
     Ok(file)
 }
 
+fn not_file_error(parent: &File, name: &OsStr) -> FsError {
+    match probe_target(parent, name) {
+        Ok(TargetKind::Missing) => FsError::Io(io::ErrorKind::NotFound.into()),
+        Ok(TargetKind::Regular) | Err(FsError::IsDir) => FsError::NotFile,
+        Err(err) => err,
+    }
+}
+
 fn open_file_for_read(parent: &File, name: &OsStr) -> Result<File, FsError> {
     let access = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let options = FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
     let file = match nt_create(parent, name, access, 0, SHARE, FILE_OPEN, options) {
         Ok(file) => file,
-        Err(FsError::IsDir) => return Err(FsError::NotFile),
+        Err(FsError::IsDir) => return Err(not_file_error(parent, name)),
         Err(err) => return Err(err),
     };
     match check_kind(&file, false) {
-        Ok(()) => Ok(file),
+        Ok(()) => {
+            if file_info(&file)?.nNumberOfLinks != 1 {
+                return Err(FsError::Outside);
+            }
+            Ok(file)
+        }
         Err(FsError::IsDir) => Err(FsError::NotFile),
         Err(err) => Err(err),
     }
@@ -230,11 +253,31 @@ fn create_temp_file_in(dir: &File, name: &OsStr) -> Result<File, FsError> {
     nt_create(dir, name, access, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_CREATE, options)
 }
 
-fn file_identity(file: &File) -> io::Result<(u32, u32, u32)> {
+fn create_hold_file_in(dir: &File, name: &OsStr) -> Result<File, FsError> {
+    let access = FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE;
+    let options = FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | FILE_DELETE_ON_CLOSE;
+    nt_create(dir, name, access, FILE_ATTRIBUTE_NORMAL, 0, FILE_CREATE, options)
+}
+
+fn single_link_file(dir: &File, name: &OsStr) -> bool {
+    let access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let options = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+    match nt_create(dir, name, access, 0, SHARE, FILE_OPEN, options) {
+        Ok(file) => check_kind(&file, false).is_ok() && file_info(&file).is_ok_and(|info| info.nNumberOfLinks == 1),
+        Err(_) => false,
+    }
+}
+
+fn file_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(info)
+}
+
+fn file_identity(file: &File) -> io::Result<(u32, u32, u32)> {
+    let info = file_info(file)?;
     Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
 }
 
@@ -486,6 +529,9 @@ impl Root {
             if name == "." || name == ".." || !valid_segment(&name) {
                 return Ok(true);
             }
+            if !directory && !single_link_file(dir, OsStr::new(&name)) {
+                return Ok(true);
+            }
             let size = if directory { 0 } else { u64::try_from(end_of_file).unwrap_or(0) };
             visit(Some(WireEntry { name, dir: directory, size }))?;
             Ok(true)
@@ -558,24 +604,41 @@ impl Root {
         } else {
             let mut parent_ref = ParentRef::Staging;
             for seg in missing_dirs {
-                let parent = resolve_parent(parent_ref, staging_dir, &dir_guard, &existing_missing_guards);
-                let parent_handle = parent.try_clone()?;
-                match create_dir_in(parent, OsStr::new(seg)) {
-                    Ok(dir) => {
-                        let idx = dir_guard.len();
-                        dir_guard.push(CreatedDir { parent: parent_handle, name: OsString::from(seg), dir });
-                        parent_ref = ParentRef::Created(idx);
+                let mut attempts = 0u32;
+                parent_ref = loop {
+                    let parent = resolve_parent(parent_ref, staging_dir, &dir_guard, &existing_missing_guards);
+                    let parent_handle = parent.try_clone()?;
+                    let retry = match create_dir_in(parent, OsStr::new(seg)) {
+                        Ok(dir) => {
+                            let idx = dir_guard.len();
+                            dir_guard.push(CreatedDir { parent: parent_handle, name: OsString::from(seg), dir });
+                            break ParentRef::Created(idx);
+                        }
+                        Err(FsError::Io(err)) if err.kind() == io::ErrorKind::AlreadyExists => {
+                            drop(parent_handle);
+                            let parent = resolve_parent(parent_ref, staging_dir, &dir_guard, &existing_missing_guards);
+                            match open_dir_child(parent, OsStr::new(seg), false, SHARE_NO_DELETE) {
+                                Ok(next) => {
+                                    let idx = existing_missing_guards.dirs.len();
+                                    existing_missing_guards.dirs.push(next);
+                                    break ParentRef::Existing(idx);
+                                }
+                                Err(FsError::Io(err)) if transient_race(&err) => err,
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        Err(FsError::Io(err)) if transient_race(&err) => {
+                            drop(parent_handle);
+                            err
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    attempts += 1;
+                    if attempts >= 1000 {
+                        return Err(FsError::Io(retry));
                     }
-                    Err(FsError::Io(err)) if err.kind() == io::ErrorKind::AlreadyExists => {
-                        drop(parent_handle);
-                        let parent = resolve_parent(parent_ref, staging_dir, &dir_guard, &existing_missing_guards);
-                        let next = open_dir_child(parent, OsStr::new(seg), false, SHARE_NO_DELETE)?;
-                        let idx = existing_missing_guards.dirs.len();
-                        existing_missing_guards.dirs.push(next);
-                        parent_ref = ParentRef::Existing(idx);
-                    }
-                    Err(err) => return Err(err),
-                }
+                    std::thread::yield_now();
+                };
             }
             let target_parent = resolve_parent(parent_ref, staging_dir, &dir_guard, &existing_missing_guards);
             let _ = probe_target(target_parent, OsStr::new(file_name))?;
@@ -583,6 +646,12 @@ impl Root {
         };
 
         let target_parent_dir = resolve_parent(target_parent_ref, staging_dir, &dir_guard, &existing_missing_guards);
+        let hold = if missing_dirs.is_empty() {
+            None
+        } else {
+            let candidate = next_temp_name();
+            Some(create_hold_file_in(target_parent_dir, OsStr::new(&candidate))?)
+        };
         before_commit().map_err(FsError::Io)?;
 
         if let Err(err) = rename_into(&tmp_guard, target_parent_dir, OsStr::new(file_name), target_existed) {
@@ -592,6 +661,7 @@ impl Root {
             return Err(err.into());
         }
 
+        drop(hold);
         drop(scopeguard::ScopeGuard::into_inner(tmp_guard));
         dir_guard.clear();
         Ok(())
