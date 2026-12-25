@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -73,6 +73,8 @@ export async function inspectPackagedApp(executable, platform = process.platform
     const file = await stat(join(appDir, entry)).catch(() => null);
     if (!file?.isFile()) throw new Error(`Missing packaged file: ${relative(root, appDir).replaceAll('\\', '/')}/${entry}`);
   }
+  const inside = relative(realpathSync(root), realpathSync(appDir));
+  if (inside.startsWith('..') || isAbsolute(inside)) throw new Error('The packaged app directory resolves outside the package');
   const resources = dirname(appDir);
   for (const archive of ['app.asar', 'default_app.asar']) {
     if (existsSync(join(resources, archive))) {

@@ -176,7 +176,7 @@ async function verifyPackagedLaunch(app, env, platform, onPass, setStage, names 
         if (exited) throw new Error(`Packaged application exited during startup (${describeExit()})`);
         checkDiagnostic();
         if (windowName) emit(windowName, 'passed', { rendererProcesses: rendererProcesses.length });
-        return { nativeFiles: nativeFiles.length, rendererProcesses: rendererProcesses.length };
+        return { nativeFiles: nativeFiles.length, rendererProcesses: rendererProcesses.length, output };
       }
       await delay(100);
     }
@@ -238,9 +238,9 @@ async function verifyPackagedUpdateRelaunch(app, platform, archive, seed, env, p
   }
 }
 
-async function verifyPackagedUpdateRefusal(app, platform, archive, seed, env, profile, checkName) {
+async function verifyPackagedUpdateRefusal(app, platform, seed, env, { name: checkName, refusal }) {
   let ready = false;
-  await verifyPackagedLaunch(
+  const { output } = await verifyPackagedLaunch(
     app,
     env,
     platform,
@@ -252,6 +252,9 @@ async function verifyPackagedUpdateRefusal(app, platform, archive, seed, env, pr
     { launch: null, native: null, window: checkName, stage: checkName },
   );
   if (!ready) throw new Error('The packaged application did not reach its ready state');
+  if (!output.includes(refusal)) {
+    throw new Error(`The managed update was not refused because it "${refusal}": ${tailText(redactText(output, replacements))}`);
+  }
   await delay(500);
   if (existsSync(seed.markerPath)) throw new Error('A refused managed update still executed its payload');
   const running = listProcessesUnder(seed.dataDir, platform);
@@ -308,7 +311,7 @@ async function verifyPackagedUpdateCase(app, platform, archive, keys, entry) {
     if (entry.tamper === 'none') {
       await verifyPackagedUpdateRelaunch(app, platform, archive, seed, env, profile);
     } else {
-      await verifyPackagedUpdateRefusal(app, platform, archive, seed, env, profile, entry.name);
+      await verifyPackagedUpdateRefusal(app, platform, seed, env, entry);
     }
     assertUnchanged(seed, activeBytes, sentinel);
     if (entry.tamper !== 'none' && existsSync(seed.markerPath)) {
@@ -330,9 +333,9 @@ async function verifyPackagedUpdates(app, platform) {
   const keys = { trusted: createSigningKey(), untrusted: createSigningKey() };
   for (const entry of [
     { name: 'packaged.update-relaunch', tamper: 'none' },
-    { name: 'packaged.update-altered', tamper: 'altered' },
-    { name: 'packaged.update-incomplete', tamper: 'incomplete' },
-    { name: 'packaged.update-unproven', tamper: 'unproven' },
+    { name: 'packaged.update-altered', tamper: 'altered', refusal: 'differs from the archive it was installed from' },
+    { name: 'packaged.update-incomplete', tamper: 'incomplete', refusal: 'is missing from the archive it was installed from' },
+    { name: 'packaged.update-unproven', tamper: 'unproven', refusal: 'is not signed by a trusted key' },
   ]) {
     currentCheck = entry.name;
     await verifyPackagedUpdateCase(app, platform, archive, keys, entry);
@@ -345,8 +348,9 @@ async function cleanup() {
     await terminateProcessTree(packagedChild, 5_000).catch(() => {});
     packagedChild = undefined;
   }
+  let leftover = null;
   if (tempRoot && (process.platform === 'win32' || process.platform === 'linux')) {
-    await stopProcessesUnder(tempRoot, process.platform).catch(() => {});
+    await stopProcessesUnder(tempRoot, process.platform).catch(error => { leftover = error; });
   }
   if (xvfb) {
     await xvfb.stop().catch(() => {});
@@ -356,6 +360,7 @@ async function cleanup() {
     await removeIsolation(tempRoot);
     tempRoot = undefined;
   }
+  if (leftover) throw leftover;
 }
 
 async function runDriver(command, args, options) {

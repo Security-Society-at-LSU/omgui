@@ -63,7 +63,7 @@ Use `omgui-windows-x64.tar.gz` and its matching sidecars on Windows.
 
 ### Installed file integrity
 
-The updater verifies the archive's build attestation, or a signature from a key you configured, and then compares every installed file with that archive. It does this before it installs, restores or starts a managed build. If a file is changed, missing or extra, or the proof is missing or invalid, the build is refused and the one you are running keeps working.
+The updater verifies the archive's build attestation, or a signature from a key you configured, and then compares every installed file with that archive: its contents, its links and, on Linux, whether it is executable. It does this before it installs or restores a managed build, and each time the app hands startup over to one. If a file is changed, missing or extra, or the proof is missing or invalid, the build is refused and the one you are running keeps working.
 
 Attestations are tied to the repository's permanent GitHub ID. Builds signed under `MrGreenGaming14/omgui` are accepted only if they were signed before December 18, 2026 (UTC), so a managed build from before the move can still be restored. Builds signed under the older name `MrGreenGaming14/omp-gui` are no longer accepted.
 
@@ -73,7 +73,7 @@ Attestations are tied to the repository's permanent GitHub ID. Builds signed und
 | Managed updates verified against the signed archive | Yes | Yes | No in-app updates |
 | Electron ASAR integrity | Available, not used | Not available | Available, not used |
 
-App files stay in an unpacked `resources/app` directory. Installed updaters require that layout, and the native addon has to be a separate file. ASAR integrity would not cover the addon, or stop someone who can also replace the executable. Keep the installation folder writable only by your account: a build you extracted and start yourself is not checked, so verify its archive first.
+App files stay in an unpacked `resources/app` directory. Installed updaters require that layout, and the native addon has to be a separate file. ASAR integrity would not cover the addon, or stop someone who can also replace the executable. Keep the installation and data folders writable only by your account. A build you start directly, rather than through the updater's handoff, is not checked, so verify the archive before you extract it.
 
 ## Documentation
 

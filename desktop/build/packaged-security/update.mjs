@@ -22,7 +22,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 export const DEFAULT_UPDATE_TIMEOUT_MS = 60_000;
 export const UPDATE_PROBE_MARKER = 'update-probe-marker.json';
 export const UPDATE_ALTERED_PATH = join('resources', 'app', 'dist', 'preload.cjs');
-export const UPDATE_INCOMPLETE_PATH = 'icudtl.dat';
+export const UPDATE_INCOMPLETE_PATH = join('resources', 'app', 'LICENSE-omp');
 export const UPDATE_PROBE_SOURCE = [
   "const {app} = require('electron');",
   "const fs = require('node:fs');",
@@ -290,7 +290,7 @@ export function listProcessesUnder(root, platform = process.platform) {
 
 function killProcess(row, platform) {
   if (platform === 'win32') {
-    spawnSync('taskkill', ['/PID', String(row.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    spawnSync('taskkill', ['/PID', String(row.pid), '/F'], { stdio: 'ignore', windowsHide: true });
     return;
   }
   try {
