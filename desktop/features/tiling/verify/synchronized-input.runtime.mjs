@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import {click, keys} from '../../../../tooling/driver/interactive-ui.mjs';
-import {chooseByKeyboard, clickButton, evaluate, focusWindow, press, ready} from '../../../../tooling/driver/ui.mjs';
+import {chooseByKeyboard, clickButton, evaluate, focusWindow, press, ready, waitFor} from '../../../../tooling/driver/ui.mjs';
 
 export async function run({window, electron: {BrowserWindow}}) {
-  await ready(window);
-  const fixture = new BrowserWindow({parent: window});
+  await clickButton(await ready(window), 'Open in a window', {pane: 'chat'});
+  const fixture = await waitFor(() => BrowserWindow.getAllWindows().find(other => other !== window), () => 'Missing detached tile');
   const contents = fixture.webContents;
   const html = `<button autofocus aria-disabled="true">Unavailable</button>
     <button>Choose</button>
@@ -13,8 +13,14 @@ export async function run({window, electron: {BrowserWindow}}) {
     <section data-active-tile="custom"><div class="tile-mount"><button id="tile">Choose</button></div></section>
     <button id="changing"><span>Changing</span></button>
     <button id="replacement">Remount</button><button id="close">Close</button>`;
-  await fixture.loadURL(`data:text/html,${encodeURIComponent(html)}`);
+  await waitFor(() => evaluate(contents, () => !!document.getElementById('root')?.childElementCount), () => 'The detached tile did not render');
   await focusWindow(fixture);
+  await evaluate(contents, html => {
+    const page = document.implementation.createHTMLDocument('');
+    page.body.innerHTML = html;
+    document.body.replaceWith(document.adoptNode(page.body));
+    document.querySelector('[autofocus]').focus();
+  }, html);
   await evaluate(contents, () => {
     window.events = [];
     document.addEventListener('keydown', event => {
