@@ -147,6 +147,7 @@ fn selected(filter: Option<&str>, allow_full: bool) -> Vec<Case> {
         push(Target, OPEN_CODE, &AccessLevel::ALL, scenario);
     }
     push(Target, CODEX, &[ReadOnly], CreateFile);
+    push(Target, ANTIGRAVITY, &[ReadOnly], ReadFile);
     push(Target, OPEN_CODE, &[Ask], Deny);
     push(Caller, OPEN_CODE, &[ReadOnly], ReadFile);
     cases
@@ -162,6 +163,6 @@ fn full_cases_require_opt_in_even_with_an_explicit_filter() {
     assert!(selected(full, false).is_empty());
     let ids: Vec<_> = selected(full, true).into_iter().map(|case| case.id).collect();
     assert_eq!(ids, ["codex-target-full-create-file", "codex-target-full-run-command"]);
-    assert_eq!(selected(None, false).len(), 97);
-    assert_eq!(selected(None, true).len(), 116);
+    assert_eq!(selected(None, false).len(), 98);
+    assert_eq!(selected(None, true).len(), 117);
 }
