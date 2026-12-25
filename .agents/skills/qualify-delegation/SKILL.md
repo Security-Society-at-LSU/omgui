@@ -3,13 +3,15 @@ name: qualify-delegation
 description: Use to qualify a new or changed CLI release for delegated access (target or caller), add an evidence-backed profile row to the qualification registry, and refresh its test fixtures.
 ---
 
-Delegation gates read one table: `crates/omgui-harness/src/qualification.rs` (`SHIPPED`). A version is usable only when a `Profile` row matches the exact reported version line (or the `Range` window for antigravity) on that OS. Never widen a gate, remove an upper bound, or add a row from assumptions: every row needs evidence from the real CLI on that platform.
+Delegation gates read one table: `crates/omgui-harness-runtime/src/qualification.rs` (`SHIPPED`). A version is usable only when a `Profile` row matches the exact reported version line (or the `Range` window for antigravity) on that OS. Never widen a gate, remove an upper bound, or add a row from assumptions: every row needs evidence from the real CLI on that platform.
+
+Antigravity's `agy` updates itself in place. A qualification run must pin a copy of the exact binary and launch it with `AGY_CLI_DISABLE_AUTO_UPDATE=true`; otherwise the CLI can update between cases and one run mixes versions, so the evidence no longer names a single release.
 
 ## 1. Probe the release on a disposable setup
 
 Never point a probe at a real project, account store, or the user's home config. Use a temp workspace and a temp private dir:
 
-- Antigravity ACP: `AGY_BIN=/path/to/agy PROBE_ROOT=<tempdir> node tooling/qualification/agy-probe/probe.mjs <init|session-only|permissions|startup|startup-clean|prompt-only> [--modes]`. The script launches `agy acp --gemini-dir <private>/gemini --app-data-dir omgui-delegated` with `AGY_CLI_DISABLE_AUTO_UPDATE=true`, `TEMP`/`TMP`/`TMPDIR=<private>/tmp`, provider API keys removed and strict settings in `<private>/gemini/omgui-delegated/settings.json`, matching `crates/omgui-harness/src/antigravity/mod.rs`. It installs the `.agents/` startup fixtures itself for `startup` and fails unless its scenario actually observed its expected events; see `tooling/qualification/agy-probe/fixtures/README.md`. Other harnesses: run `--version` and a disposable launch of the adapter's real CLI following the adapter's own launch flags, and record the same observations.
+- Antigravity ACP: `AGY_BIN=/path/to/agy PROBE_ROOT=<tempdir> node tooling/qualification/agy-probe/probe.mjs <init|session-only|permissions|startup|startup-clean|prompt-only> [--modes]`. The script launches `agy acp --gemini-dir <private>/gemini --app-data-dir omgui-delegated` with `AGY_CLI_DISABLE_AUTO_UPDATE=true`, `TEMP`/`TMP`/`TMPDIR=<private>/tmp`, provider API keys removed and strict settings in `<private>/gemini/omgui-delegated/settings.json`, matching `crates/omgui-harness-antigravity/src/lib.rs`. It installs the `.agents/` startup fixtures itself for `startup` and fails unless its scenario actually observed its expected events; see `tooling/qualification/agy-probe/fixtures/README.md`. Other harnesses: run `--version` and a disposable launch of the adapter's real CLI following the adapter's own launch flags, and record the same observations.
 - Probe at minimum:
   - exact `--version` line and ACP `agentInfo.version`;
   - initialize capability shape and every permission payload (workspace read/write/edit, outside-workspace read/write, plain and compound commands, MCP tools) and the offered permission options;
@@ -41,7 +43,7 @@ Every row and PR cites its source: the issue/PR reference (`evidence` field), th
 
 ## 4. Add the row
 
-In `crates/omgui-harness/src/qualification.rs`, add or update the `Profile` in `SHIPPED`:
+In `crates/omgui-harness-runtime/src/qualification.rs`, add or update the `Profile` in `SHIPPED`:
 
 - `harness`: registry id (`claude-code`, `codex`, `antigravity`, `acp`, `opencode`, `omp`); `agent` for ACP identities.
 - `os`: one row per verified OS.
@@ -51,7 +53,7 @@ In `crates/omgui-harness/src/qualification.rs`, add or update the `Profile` in `
 - `usage`: true only when token counters decoded from a real conversation DB.
 - `evidence`: issue/PR pointer, e.g. `#893 (Windows)`.
 
-Then add or update fixtures under `crates/omgui-harness/tests/fixtures/`: scrub local paths, usernames and account info before copying (decode metadata and keep only the fields the decoder reads for usage DBs), and add protocol fixtures for new initialize/permission payloads. Tests cover: the new version under a candidate profile, the same version unqualified returns nothing or fails closed, unknown/malformed versions (`<version>-beta`, leading zeros, empty) fail closed, and no unsafe auto-approval or guessed usage.
+Then add or update fixtures under `crates/omgui-harness-antigravity/tests/fixtures/`: scrub local paths, usernames and account info before copying (decode metadata and keep only the fields the decoder reads for usage DBs), and add protocol fixtures for new initialize/permission payloads. Tests cover: the new version under a candidate profile, the same version unqualified returns nothing or fails closed, unknown/malformed versions (`<version>-beta`, leading zeros, empty) fail closed, and no unsafe auto-approval or guessed usage.
 
 ## 5. Blocked is not pass
 

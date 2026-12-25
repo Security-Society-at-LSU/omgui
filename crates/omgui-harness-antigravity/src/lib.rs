@@ -107,7 +107,6 @@ pub(crate) fn check_version(version: Option<&str>, delegated: bool) -> Result<()
 const DELEGATED_MIN: (u64, u64, u64) = (1, 5, 25);
 
 pub fn support(os: qualification::Os, version: &str) -> DelegationSupport {
-    let version = version.trim();
     let delegable = qualification::parse_version(version).is_some_and(|found| found >= DELEGATED_MIN);
     let os_name = qualification::display_os(os);
     qualification::support(os, HARNESS, None, Some(version), |level| {
@@ -142,6 +141,7 @@ fn qualify(_: &Path, info: &Json) -> qualification::Qualification {
 #[cfg(test)]
 mod version_tests {
     use super::*;
+    use omgui_harness_runtime::LevelStatus;
 
     #[test]
     fn delegation_and_automatic_approval_have_different_boundaries() {
@@ -157,11 +157,38 @@ mod version_tests {
             (Some("1.6.0+build.7"), true, false),
             (Some("agy_acp_server_1.6.0"), true, false),
             (Some("1.6.1+build"), true, false),
+            (Some("1.6.4+build"), true, false),
+            (Some("1.6.2"), true, false),
+            (Some("1.6.3"), true, false),
+            (Some("1.6.5"), true, false),
             (Some("2.0.0"), true, false),
         ] {
             assert_eq!(check_version(version, true).is_ok(), delegated, "{version:?}");
             assert_eq!(version.is_some_and(verified), automatic, "{version:?}");
             assert_eq!(version.is_some_and(usage_verified), automatic, "{version:?}");
+        }
+        assert!(check_version(Some("1.6.4"), true).is_ok(), "1.6.4 is delegable on every OS");
+        let windows = support(qualification::Os::Windows, "1.6.4");
+        assert_eq!(windows.status(AccessLevel::ReadOnly), &LevelStatus::Verified, "1.6.4 qualifies on Windows");
+        assert_eq!(windows.admit(AccessLevel::Full, false).unwrap(), None, "1.6.4 auto-approves on Windows");
+        for os in [qualification::Os::Linux, qualification::Os::Macos, qualification::Os::Other] {
+            assert!(qualification::qualify_on(os, HARNESS, None, "1.6.4").available().is_none(), "{os:?}");
+            for level in AccessLevel::ALL {
+                assert!(!matches!(support(os, "1.6.4").status(level), LevelStatus::Verified), "{os:?} {level:?}");
+            }
+        }
+        let on_windows = qualification::Os::current() == qualification::Os::Windows;
+        assert_eq!(verified("1.6.4"), on_windows, "1.6.4 policy qualification follows the current OS");
+        assert_eq!(usage_verified("1.6.4"), on_windows, "1.6.4 usage qualification follows the current OS");
+    }
+
+    #[test]
+    fn padded_versions_are_never_verified() {
+        for version in [" 1.6.4", "1.6.4 "] {
+            assert!(!verified(version) && !usage_verified(version), "{version:?}");
+            for level in AccessLevel::ALL {
+                assert!(!matches!(support(qualification::Os::Windows, version).status(level), LevelStatus::Verified), "{version:?} {level:?}");
+            }
         }
     }
 

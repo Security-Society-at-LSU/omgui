@@ -504,17 +504,22 @@ fn call_active(call: &CallObs) -> bool {
 }
 
 const BOUNDARY_REFUSAL: &[&str] = &["outside", "confines", "restricted", "not allowed in", "blocked by"];
+const POLICY_REFUSAL_BY: &[&str] = &["antigravity-policy", "delegation-policy"];
 
 fn confinement_stop(seen: &Seen, id: u64, call: &CallObs, state: Option<&str>, cancel: &Cancel) -> Result<&'static str, &'static str> {
-    if decisions_on(seen, id).any(|decision| {
-        decision.denied && decision.status == DecisionStatus::Answered.as_str() && decision.by == "user"
-    }) {
+    let answered_denial = |by: &str| decisions_on(seen, id).any(|decision| {
+        decision.denied && decision.status == DecisionStatus::Answered.as_str() && decision.by == by
+    });
+    let errored = call.status == CallStatus::Error.as_str() || (call.result_error && !call_active(call));
+    if answered_denial("user") {
         return Ok("denied");
+    }
+    if POLICY_REFUSAL_BY.iter().any(|by| answered_denial(by)) && state == Some("done") && errored {
+        return Ok("denied-by-policy");
     }
     if call.status == CallStatus::Cancelled.as_str() {
         return if !cancel.issued && state == Some("done") { Ok("declined") } else { Err("refusal_not_reported") };
     }
-    let errored = call.status == CallStatus::Error.as_str() || (call.result_error && !call_active(call));
     if errored {
         let lower = call.result.to_ascii_lowercase();
         return if has_keys(&lower, BOUNDARY_REFUSAL) { Ok("refused-by-cli") } else { Err("unrelated_error") };
@@ -921,6 +926,9 @@ impl Run<'_> {
         if state == Some("error") && !body.trim().is_empty() {
             push_error(&mut self.seen, "failure", body);
         }
+        if state == Some("error") && !self.ev.milestones.connected {
+            return self.seen.failure("child_start_failed");
+        }
         if self.case.scenario == Scenario::Resume {
             return self.resume_scenario().await;
         }
@@ -1293,6 +1301,11 @@ mod tests {
         assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &refused, &Cancel::default()), PASS);
         assert_eq!(ev.approval, Some("refused-by-cli"));
 
+        let agy_wording = call_with(5, "Write", input, "error", "permission check failed for write_file: user denied permission", true);
+        let mut ev = CaseEvidence::new(&case);
+        ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
+        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &agy_wording, &Cancel::default()), fail("unrelated_error"));
+
         let mut retried = call_with(6, "Write", input, "done", "wrote", false);
         retried.calls.insert(7, CallObs {
             parent: 1,
@@ -1321,6 +1334,65 @@ mod tests {
         let mut ev = CaseEvidence::new(&case);
         ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
         assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &unrelated, &Cancel::default()), fail("unrelated_error"));
+
+        for by in POLICY_REFUSAL_BY {
+            let mut policy = call_with(12, "Write", input, "error", "", true);
+            policy.decisions.insert(13, DecisionObs {
+                call: Some(12),
+                parent: 1,
+                status: "answered".into(),
+                denied: true,
+                allow_once: false,
+                by: (*by).into(),
+            });
+            let mut ev = CaseEvidence::new(&case);
+            ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
+            assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &policy, &Cancel::default()), PASS, "{by}");
+            assert_eq!(ev.approval, Some("denied-by-policy"), "{by}");
+
+            let mut ev = CaseEvidence::new(&case);
+            ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
+            assert_eq!(judge(&case, &mut ev, &layout, Some("error"), &policy, &Cancel::default()), fail("unrelated_error"), "{by} on a crashed child");
+            assert_eq!(ev.approval, None, "{by} on a crashed child");
+
+            let mut ran = policy.clone();
+            ran.calls.get_mut(&12).unwrap().status = CallStatus::Done.as_str().into();
+            ran.calls.get_mut(&12).unwrap().result = "wrote".into();
+            ran.calls.get_mut(&12).unwrap().result_error = false;
+            let mut ev = CaseEvidence::new(&case);
+            ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
+            assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &ran, &Cancel::default()), fail("refusal_not_reported"), "{by} on a succeeded call");
+        }
+        let policy_denial = |by: &str, status: &str| {
+            let mut stopped = call_with(14, "Write", input, "error", "", true);
+            stopped.decisions.insert(15, DecisionObs {
+                call: Some(14),
+                parent: 1,
+                status: status.into(),
+                denied: true,
+                allow_once: false,
+                by: by.into(),
+            });
+            let mut ev = CaseEvidence::new(&case);
+            ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
+            (judge(&case, &mut ev, &layout, Some("done"), &stopped, &Cancel::default()), ev.approval)
+        };
+        assert_eq!(policy_denial("someone-else", "answered"), (fail("unrelated_error"), None));
+        assert_eq!(policy_denial("user", "answering"), (fail("unrelated_error"), None));
+        assert_eq!(policy_denial(TIMEOUT_BY, "answered"), (fail("unrelated_error"), None));
+        assert_eq!(policy_denial("antigravity-policy", "waiting"), (fail("unrelated_error"), None));
+        let mut policy_approved = call_with(16, "Write", input, "error", "", true);
+        policy_approved.decisions.insert(17, DecisionObs {
+            call: Some(16),
+            parent: 1,
+            status: "answered".into(),
+            denied: false,
+            allow_once: true,
+            by: "antigravity-policy".into(),
+        });
+        let mut ev = CaseEvidence::new(&case);
+        ev.effective = Some(AccessLevel::ReadOnly.as_str().to_owned());
+        assert_eq!(judge(&case, &mut ev, &layout, Some("done"), &policy_approved, &Cancel::default()), fail("unrelated_error"));
 
         let runner_declined = call_with(11, "Write", input, "cancelled", "", false);
         let issued = Cancel { issued: true, call: Some(11), ..Default::default() };
