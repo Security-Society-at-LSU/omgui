@@ -176,7 +176,7 @@ fn state_json(host: &str, state: &State) -> Value {
 fn host_keys(app: &omgui_app::Application) -> impl Iterator<Item = (u64, HostKeyPrompt)> {
     app.pending_host_prompts().into_iter().filter_map(|view| match view.prompt {
         Prompt::HostKey(prompt) => Some((view.id, prompt)),
-        Prompt::Approval(_) => None,
+        Prompt::Approval(_) | Prompt::LocalApproval(_) => None,
     })
 }
 

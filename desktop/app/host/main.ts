@@ -96,7 +96,7 @@ interface NativeBinding extends ExtensionSettingsNative, UserTilesNative, WebNat
     Promise<Exclude<SendOutcome, {state: 'queued'}> | {state: 'queued'; rowId: string; delivery: Promise<DeliveryOutcome>}>;
   withdrawQueuedMessage(dataDir: string, id: string, rowId: string): Promise<void>;
   interrupt(dataDir: string, id: string): Promise<void>;
-  answer(dataDir: string, id: string, decision: string, values: string[], reason: string): Promise<void>;
+  answer(dataDir: string, id: string, decision: string, values: string[], reason: string, local: boolean): Promise<void>;
   probeSessionImage(dataDir: string, id: string, path: string): Promise<LocalImageStatus>;
   readSessionImage(dataDir: string, id: string, path: string): Promise<InspectedImage | null | undefined>;
   updatesAppHandoff(dataDir: string): Promise<string | null | undefined>;
@@ -617,6 +617,13 @@ async function start(): Promise<void> {
       senderFrame => requireMainWindow({sender: window.webContents, senderFrame})),
     openExternal: url => shell.openExternal(url),
     openPath: path => shell.openPath(path),
+    confirmInput: async (window, message, detail) => {
+      const {response} = await dialog.showMessageBox(window, {
+        type: "warning", title: "Docker", message, detail,
+        buttons: ["Cancel", "Allow once"], cancelId: 0, defaultId: 0, noLink: true, signal: AbortSignal.timeout(60_000),
+      });
+      return response === 1;
+    },
   });
   const clientHandle: ClientHandle = (request, run) => {
     actions.register(request, run);
@@ -764,7 +771,7 @@ async function start(): Promise<void> {
     await delivery.outcome;
   });
   handle(requests.interrupt, (_window, id) => native.interrupt(dataDir, id));
-  handle(requests.answer, (_window, id, decision, values, reason) => native.answer(dataDir, id, decision, values, reason));
+  handle(requests.answer, (_window, id, decision, values, reason) => native.answer(dataDir, id, decision, values, reason, true));
   handle(requests.backgroundMode, async () => {
     await saved;
     return background;

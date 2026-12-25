@@ -44,6 +44,14 @@ payload="$staging/app"
 verify="$staging/verify"
 mkdir "$payload" "$verify"
 
+if [[ $suffix ]]; then
+  guest_target=x86_64-unknown-linux-musl
+  rustup target add "$guest_target"
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+    cargo build --locked --profile "$profile" --target "$guest_target" -p omgui-sandbox-stub
+  cp "$CARGO_TARGET_DIR/$guest_target/$profile/omgui-sandbox-stub" "$payload/omgui-sandbox-stub-linux"
+fi
+
 npm --prefix desktop run build:native -- --profile "$profile" -p omgui-sandbox-stub
 npm --prefix desktop run build
 
@@ -123,7 +131,9 @@ else
       resources/app/dist/web/{index.html,index.js,index.css,manifest.webmanifest,icon-192.png,icon-512.png}; do
     [[ -s "$verify/$file" ]]
   done
-  if [[ ! $suffix ]]; then
+  if [[ $suffix ]]; then
+    node .github/ci/verify-guest-stub.mjs "$verify/omgui-sandbox-stub-linux"
+  else
     for file in omgui omgui-bridge omgui-netd omgui-sandbox-stub chrome-sandbox chrome_crashpad_handler; do
       [[ -x "$verify/$file" && ! -u "$verify/$file" ]]
     done

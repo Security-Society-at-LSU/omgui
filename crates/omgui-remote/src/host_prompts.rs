@@ -4,11 +4,13 @@ use omgui_core_api::answer;
 pub const TRUST: &str = "Trust";
 pub const REJECT: &str = "Reject";
 pub const APPROVAL_OPTIONS: &[&str] = &[answer::ALLOW_ONCE, answer::ALLOW_SESSION, answer::DENY];
+pub const LOCAL_APPROVAL_OPTIONS: &[&str] = &[answer::ALLOW_ONCE, answer::DENY];
 
 pub fn options(prompt: &Prompt) -> &'static [&'static str] {
     match prompt {
         Prompt::HostKey(_) => &[TRUST, REJECT],
         Prompt::Approval(_) => APPROVAL_OPTIONS,
+        Prompt::LocalApproval(_) => LOCAL_APPROVAL_OPTIONS,
     }
 }
 
@@ -22,6 +24,7 @@ pub fn title(prompt: &Prompt) -> String {
             Action::Edit => format!("Edit a file on {}?", r.host),
             other => format!("Allow {other} on {}?", r.host),
         },
+        Prompt::LocalApproval(r) => r.title.clone(),
     }
 }
 
@@ -40,5 +43,6 @@ pub fn body(prompt: &Prompt) -> String {
         }
         Prompt::Approval(r) if r.detail.is_empty() => r.target.clone(),
         Prompt::Approval(r) => format!("{}\n{}", r.target, r.detail),
+        Prompt::LocalApproval(r) => r.detail.clone(),
     }
 }

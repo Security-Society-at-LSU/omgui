@@ -193,7 +193,7 @@ test('invalid send and start arguments are rejected before opening the workspace
   for (const id of ['', '../s', 'a/b', 'a\\b', 'a'.repeat(129)]) {
     await assert.rejects(send({dataDir, id, text: 'hello'}), /Invalid local session id/);
     for (const [operation, args] of [
-      [transcript, []], [sentImage, ['a'.repeat(24) + '1']], [interrupt, []], [answer, ['1', ['deny']]],
+      [transcript, []], [sentImage, ['a'.repeat(24) + '1']], [interrupt, []], [answer, ['1', ['deny'], null, true]],
     ]) {
       await assert.rejects(operation(dataDir, id, ...args), /Invalid local session id/);
     }

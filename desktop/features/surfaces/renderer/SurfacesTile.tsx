@@ -248,6 +248,7 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: SurfacePro
   const [problem, setProblem] = useState<string | null>(null);
   const [size, setSize] = useState<{width: number; height: number} | null>(null);
   const uri = entry.uri;
+  const viewOnly = entry.server === 'peer-docker';
 
   const queue = useMemo(() => new InputQueue(
     input => api.surfacesInput(sessionId, uri, input),
@@ -258,12 +259,18 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: SurfacePro
 
   useEffect(() => {
     if (!isVisible) return;
+    const clear = () => {
+      if (!viewOnly || !canvas.current) return;
+      canvas.current.width = 0;
+      setSize(null);
+    };
     const stop = followSurfaces<SurfaceFrame, number>(
       generation => api.surfacesFrame(sessionId, uri, generation, SURFACE_FRAME_WAIT_MS),
       async (frame, signal) => {
         if (!frame) return;
         const {data, mime, width, height} = frame;
         setProblem(frame.problem);
+        if (frame.problem && !data) clear();
         if (data && canvas.current) {
           const drawn = await drawPicture(canvas.current, data, mime, {signal});
           if (!drawn || signal.aborted) return frame.generation;
@@ -271,18 +278,21 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: SurfacePro
         }
         return frame.generation;
       },
-      error => setProblem(errorMessage(error)),
+      error => {
+        clear();
+        setProblem(errorMessage(error));
+      },
     );
     return () => {
       stop();
       void api.surfacesRelease(sessionId, uri).catch(() => {});
     };
-  }, [api, isVisible, sessionId, uri]);
+  }, [api, isVisible, sessionId, uri, viewOnly]);
 
   useEffect(() => {
     const element = canvas.current;
     const view = element?.ownerDocument.defaultView;
-    if (!element || !view || !isVisible || skipResize) return;
+    if (!element || !view || !isVisible || skipResize || viewOnly) return;
     let timer: number | undefined;
     let last = '';
     const stop = observeResizeAfterLayout(element, () => {
@@ -299,7 +309,7 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: SurfacePro
       stop?.();
       view.clearTimeout(timer);
     };
-  }, [isVisible, queue, skipResize]);
+  }, [isVisible, queue, skipResize, viewOnly]);
 
   const surfacePoint = useCallback((event: {clientX: number; clientY: number}, clamp: boolean) => {
     const element = canvas.current;
@@ -313,7 +323,7 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: SurfacePro
 
   useEffect(() => {
     const element = canvas.current;
-    if (!element) return;
+    if (!element || viewOnly) return;
     const wheel = (event: WheelEvent) => {
       const at = surfacePoint(event, false);
       if (!at) return;
@@ -323,7 +333,7 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: SurfacePro
     };
     element.addEventListener('wheel', wheel, {passive: false});
     return () => element.removeEventListener('wheel', wheel);
-  }, [queue, surfacePoint]);
+  }, [queue, surfacePoint, viewOnly]);
 
   const onPointer = (event: React.PointerEvent<HTMLCanvasElement>, pressed: boolean | null) => {
     const at = surfacePoint(event, pressed === null ? queue.dragging : !pressed);
@@ -350,16 +360,16 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: SurfacePro
     <VStack className="surfaces-body" gap={1} padding={2} minHeight={0}>
       {problem && <Banner status="warning" container="section" role="status" collapsible={false} title={problem} />}
       {entry.problem && <Banner status="warning" container="section" role="status" collapsible={false} title={entry.problem} />}
-      <canvas ref={canvas} className="surfaces-pixels" width={0} height={0} tabIndex={0} role="img"
-        aria-label={`${entry.name}, live ${kindLabel(entry.server, entry.mode)} surface. Click to type into it.`}
-        onPointerDown={event => onPointer(event, true)}
-        onPointerUp={event => onPointer(event, false)}
-        onPointerMove={event => onPointer(event, null)}
-        onPointerCancel={() => queue.releaseHeld('mouseButton')}
-        onLostPointerCapture={() => queue.releaseHeld('mouseButton')}
-        onContextMenu={event => event.preventDefault()}
-        onKeyDown={event => onKey(event, true)}
-        onKeyUp={event => onKey(event, false)}
+      <canvas ref={canvas} className="surfaces-pixels" width={0} height={0} tabIndex={viewOnly ? undefined : 0} role="img"
+        aria-label={`${entry.name}, live ${kindLabel(entry.server, entry.mode)} surface.${viewOnly ? ' View only.' : ' Click to type into it.'}`}
+        onPointerDown={viewOnly ? undefined : event => onPointer(event, true)}
+        onPointerUp={viewOnly ? undefined : event => onPointer(event, false)}
+        onPointerMove={viewOnly ? undefined : event => onPointer(event, null)}
+        onPointerCancel={viewOnly ? undefined : () => queue.releaseHeld('mouseButton')}
+        onLostPointerCapture={viewOnly ? undefined : () => queue.releaseHeld('mouseButton')}
+        onContextMenu={viewOnly ? undefined : event => event.preventDefault()}
+        onKeyDown={viewOnly ? undefined : event => onKey(event, true)}
+        onKeyUp={viewOnly ? undefined : event => onKey(event, false)}
         onBlur={() => queue.releaseHeld()} />
       <Text type="supporting" hasTabularNumbers>
         {kindLabel(entry.server, entry.mode)}{size ? ` · ${size.width}×${size.height}` : ' · Waiting for the first frame…'}

@@ -1,5 +1,7 @@
+mod docker;
 mod full_output;
 mod local_image;
+pub(crate) mod peer_docker;
 
 use std::sync::Arc;
 use omgui_napi::Lease;
@@ -39,5 +41,9 @@ pub fn surface_host() -> omgui_node_surfaces::SurfaceHost {
         }),
         observe: |lease, hub, revision| Box::pin(observe(lease, hub, revision)),
         endpoint: |hub| Box::pin(McpEndpoint::start(hub, omgui_mcp::HttpServer)),
+        docker_endpoint: |lease, hub| Box::pin(docker::endpoint(lease, hub)),
+        ticket: || omgui_id::random_hex(24),
+        peer_docker_offers: peer_docker::offered,
+        open_peer_docker: |lease, uri| Box::pin(peer_docker::open(lease, uri)),
     }
 }

@@ -233,6 +233,14 @@ async fn unavailable_browser_and_invalid_desktop_requests_leave_the_tile_unchang
     }).await;
 }
 
+#[tokio::test]
+async fn a_gone_docker_confirmation_cancels_quietly_but_cannot_be_allowed() {
+    with_workspace(async |dir| {
+        surfaces_finish_input(dir.into(), "expired".into(), false).await.unwrap();
+        expect_message(surfaces_finish_input(dir.into(), "expired".into(), true).await, "no longer waiting");
+    }).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn documents_are_scoped_to_their_session_and_reload_from_disk() {
     with_workspace(async |dir| {
@@ -265,7 +273,7 @@ async fn documents_are_scoped_to_their_session_and_reload_from_disk() {
 
         expect_message(surfaces_frame(dir.into(), owner.clone(), uri.into(), None, None).await.map(drop), "no live picture");
         let input = r#"{"kind":"text","text":"edit"}"#;
-        expect_message(surfaces_input(dir.into(), owner.clone(), uri.into(), input.into()).await, "no live picture");
+        expect_message(surfaces_input(dir.into(), owner.clone(), uri.into(), input.into()).await.map(drop), "no live picture");
         let doc = response(surfaces_document(dir.into(), owner.clone(), uri.into()).await);
         assert_eq!(doc, json!({"version":0, "format":"png", "pages":[{"width":3.0, "height":2.0, "links":[]}]}));
         let local = surfaces.hub.document(&opened.info.uri).unwrap();
@@ -273,7 +281,7 @@ async fn documents_are_scoped_to_their_session_and_reload_from_disk() {
         assert!(Arc::ptr_eq(&initial, &local.pages().1));
         let cache = Cache::from([(opened.info.uri.clone(), (Arc::downgrade(&opened.surface), initial.clone()))]);
         assert!(cached(&cache, &opened).is_some());
-        let replacement = Opened { surface: Arc::new(local.clone()), ..opened.clone() };
+        let replacement = Opened::new(Arc::new(local.clone()), opened.origin.clone(), opened.owner.clone());
         assert!(cached(&cache, &replacement).is_none(), "a reused URI must not expose the previous surface");
         assert_eq!(surfaces_link_url(dir.into(), owner.clone(), uri.into(), 0, 0, 0).await.unwrap(), None);
         expect_invalid(surfaces_page(dir.into(), owner.clone(), uri.into(), 0, 1, 1.0).await.map(drop));

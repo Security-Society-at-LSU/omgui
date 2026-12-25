@@ -7,7 +7,7 @@ use omgui_app::{Application, TIMEOUT_BY};
 use omgui_bus::{Event, Policy, SessionWriter, Subscription};
 use omgui_tools_api::{CallCtx, ToolOutput, ToolSpec};
 use omgui_tools::call;
-use omgui_harness_api::Prompt;
+use omgui_harness_api::{Answer, Prompt};
 use omgui_core_api::{DecisionStatus, Dom, Draft, ElementKind, PatchSink, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
@@ -102,5 +102,33 @@ async fn a_different_sessions_card_cannot_answer_a_live_ssh_prompt() {
     app.answer_host_prompt(pending.id, answer::DENY).await.unwrap();
     let reply = tokio::time::timeout(Duration::from_secs(3), call).await.unwrap().unwrap();
     assert!(reply.is_error && reply.joined_text().contains("denied by the user"));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_the_local_operator_may_answer_a_local_approval_card() {
+    let (_directory, app, _) = application();
+    start(&app, "session").await;
+    app.send("session", Prompt { text: "Which color?".into(), ..Default::default() }).await.unwrap();
+    let writer = app.library().live("session").unwrap().writer;
+    let harness_question = writer.with_dom(|dom| dom.iter().find(|node| node.is_waiting_decision()).unwrap().id);
+    let confirm = tokio::spawn({
+        let app = app.clone();
+        async move { app.confirm_local_operation("session".into(), "Docker: restart container".into(), "api".into()).await }
+    });
+    let card = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(card) = writer.with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval()).map(|node| node.id)) { break card; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("the local approval card appears");
+    assert!(app.local_operator_only("session", card));
+    assert!(!app.local_operator_only("session", harness_question), "ordinary questions stay answerable remotely");
+    assert!(!app.local_operator_only("other", card));
+    let forged = app.answer("session", card, Answer { values: vec![answer::ALLOW_ONCE.into()], by: "peer".into(), ..Default::default() }).await;
+    assert_eq!(forged.unwrap_err().code, Errc::PermissionDenied);
+    app.answer("session", card, Answer { values: vec![answer::ALLOW_ONCE.into()], ..Default::default() }).await.unwrap();
+    assert!(confirm.await.unwrap());
+    assert!(!app.local_operator_only("session", card));
     app.shutdown().await.unwrap();
 }

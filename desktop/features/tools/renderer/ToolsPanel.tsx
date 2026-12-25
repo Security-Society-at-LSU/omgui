@@ -356,7 +356,7 @@ export function SandboxPanel({detached = false}: {detached?: boolean}) {
       <Note>Changes apply across the app. Start or reconnect your session after saving.</Note>
       <FormField {...field('dockerImage')} label="Docker image" placeholder={snapshot.value?.defaultImage ?? 'image'} />
       <Switch {...field('dockerNetwork')} label="Give the container network access" />
-      <Note>Docker needs a local Linux daemon, a compatible image already on the machine, and the sandbox stub.</Note>
+      <Note>Docker needs a local Linux engine (Linux containers in Docker Desktop), a compatible image already on that engine, and a Linux sandbox stub.</Note>
       <Inline className="tools-field-label">Virtual machines</Inline>
       <Note>Use trusted guest files and absolute paths. The Linux guest must run the sandbox stub on its first serial port. Firecracker requires KVM; desktop virtual machines run without network access.</Note>
       {GUEST_FIELDS.map(([key, label]) => <TextInput key={key} htmlName={key} label={label} width="100%"

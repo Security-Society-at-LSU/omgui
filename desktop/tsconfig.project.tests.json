@@ -14,6 +14,7 @@
     "app/host/notifications.test.ts",
     "app/host/rendererRequests.test.ts",
     "app/host/startup-diagnostic.test.ts",
+    "app/host/webActions.test.ts",
     "app/host/window-placement.test.ts",
     "app/renderer/pins.test.ts",
     "app/web/connection.test.ts",

@@ -9,7 +9,7 @@ use omgui_core_api::writer::DomWriter;
 use omgui_core_api::{DecisionStatus, ElementKind, Node, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
-use omgui_remote::{Approval, Audit, Prompt, PromptQueue, PromptView, RemoteService, RemoteServiceConfig};
+use omgui_remote::{Approval, Audit, LocalApproval, Prompt, PromptQueue, PromptView, RemoteService, RemoteServiceConfig};
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result};
 use omgui_task::OwnedTask;
@@ -17,8 +17,8 @@ use omgui_task::OwnedTask;
 use crate::{Application, TIMEOUT_BY};
 
 const REQUEST_PREFIX: &str = "remote:";
-const UNAVAILABLE: &str = "This remote host question is no longer waiting";
-use omgui_remote::host_prompts::{APPROVAL_OPTIONS, REJECT, TRUST, body, title};
+const UNAVAILABLE: &str = "This host question is no longer waiting";
+use omgui_remote::host_prompts::{LOCAL_APPROVAL_OPTIONS, REJECT, TRUST, body, options, title};
 
 #[derive(Default)]
 pub(crate) struct HostPrompts {
@@ -33,6 +33,7 @@ struct Card {
     binding: Weak<dyn HarnessSession>,
     writer: Weak<SessionWriter>,
     decision: NodeId,
+    local_only: bool,
 }
 
 impl Card {
@@ -44,7 +45,7 @@ impl Card {
         if let Some(writer) = self.writer.upgrade()
             && let Err(error) = cancel(&writer, self.decision)
         {
-            tracing::warn!(session = self.session, decision = self.decision.0, %error, "could not cancel SSH decision");
+            tracing::warn!(session = self.session, decision = self.decision.0, %error, "could not cancel host decision");
         }
     }
 }
@@ -64,6 +65,11 @@ impl Application {
         }).clone()
     }
 
+    pub async fn confirm_local_operation(&self, session_id: String, title: String, detail: String) -> bool {
+        self.start_host_prompts();
+        self.0.host_prompts.queue.confirm_local(LocalApproval { session_id, title, detail }).await
+    }
+
     pub fn pending_host_prompts(&self) -> Vec<PromptView> { self.0.host_prompts.queue.pending() }
 
     pub fn start_host_prompts(&self) {
@@ -78,6 +84,16 @@ impl Application {
                 }
             }))
         });
+    }
+
+    pub fn local_operator_only(&self, session: &str, decision: NodeId) -> bool {
+        self.0.host_prompts.cards.locked().values().any(|card| card.local_only && card.session == session && card.decision == decision)
+    }
+
+    pub(crate) fn refuses_host_answer(&self, session: &str, decision: NodeId, reply: &Answer) -> bool {
+        if !self.local_operator_only(session, decision) { return false; }
+        let by = if reply.by.is_empty() { self.node() } else { reply.by.as_str() };
+        !local_approval_answer(self.node(), &Answer { by: by.to_owned(), ..reply.clone() })
     }
 
     pub async fn answer_host_prompt(&self, prompt: u64, value: &str) -> Result<()> {
@@ -106,16 +122,16 @@ impl Application {
             card.cancel();
         }
         for entry in pending {
-            let Prompt::Approval(request) = &entry.prompt else { continue };
+            let Some(session) = entry.prompt.approval_session() else { continue };
             let std::collections::hash_map::Entry::Vacant(slot) = cards.entry(entry.id) else { continue };
-            let session = &request.session_id;
             if let Some((binding, writer)) = self.binding_and_writer(session) {
                 match raise(&writer, &entry) {
                     Ok(decision) => {
-                        slot.insert(Card { session: session.clone(), binding: Arc::downgrade(&binding), writer: Arc::downgrade(&writer), decision });
+                        let local_only = matches!(entry.prompt, Prompt::LocalApproval(_));
+                        slot.insert(Card { session: session.to_owned(), binding: Arc::downgrade(&binding), writer: Arc::downgrade(&writer), decision, local_only });
                         continue;
                     }
-                    Err(error) => tracing::warn!(session, %error, "could not raise an SSH decision"),
+                    Err(error) => tracing::warn!(session, %error, "could not raise a host decision"),
                 }
             }
             prompts.queue.answer(entry.id, Approval::Deny { reason: Some("the requesting session is not available for approval".into()) });
@@ -136,6 +152,9 @@ impl Application {
         };
         if marker != Some(true) || !std::ptr::addr_eq(card.binding.as_ptr(), Arc::as_ptr(binding)) {
             return Some(Err(unavailable()));
+        }
+        if card.local_only && !local_approval_answer(self.node(), reply) {
+            return Some(Err(omgui_util_api::error::err(Errc::PermissionDenied, "Only the local operator can answer this question, once")));
         }
         let (value, approval) = match reply.values.as_slice() {
             [value] if reply.by != TIMEOUT_BY => Approval::from_answer(value, reply.reason.clone()).map(|approval| (value.as_str(), approval)),
@@ -174,6 +193,11 @@ pub(crate) fn is_host_card(node: &Node) -> bool {
 
 fn unavailable() -> Error { omgui_util_api::error::err(Errc::Rejected, UNAVAILABLE) }
 
+fn local_approval_answer(node: &str, reply: &Answer) -> bool {
+    reply.by == TIMEOUT_BY || (reply.by == node
+        && matches!(reply.values.as_slice(), [value] if LOCAL_APPROVAL_OPTIONS.contains(&value.as_str())))
+}
+
 fn raise(writer: &SessionWriter, prompt: &PromptView) -> Result<NodeId> {
     let parent = writer.with_dom(|dom| dom.turns().next_back().or_else(|| dom.root()).map(|node| node.id))
         .ok_or_else(unavailable)?;
@@ -181,7 +205,7 @@ fn raise(writer: &SessionWriter, prompt: &PromptView) -> Result<NodeId> {
         (attr::KIND, DecisionKind::Approval.into()),
         (attr::STATUS, DecisionStatus::Waiting.into()),
         (attr::TITLE, title(&prompt.prompt).into()),
-        (attr::OPTIONS, Value::List(APPROVAL_OPTIONS.iter().map(|option| (*option).into()).collect())),
+        (attr::OPTIONS, Value::List(options(&prompt.prompt).iter().map(|option| (*option).into()).collect())),
         (attr::REQUEST_ID, format!("{REQUEST_PREFIX}{}", prompt.id).into()),
         (attr::CREATED, Value::Int(omgui_util_api::time::now_ms())),
     ];
@@ -193,4 +217,18 @@ fn cancel(writer: &SessionWriter, decision: NodeId) -> Result<()> {
         DomWriter::new(writer).close(decision, DecisionStatus::Cancelled)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod local_approval_tests {
+    use super::*;
+
+    #[test]
+    fn docker_confirmation_never_grants_a_peer_or_an_allow_session_answer() {
+        let reply = |by: &str, value: &str| Answer { values: vec![value.into()], by: by.into(), reason: None };
+        assert!(!local_approval_answer("owner", &reply("peer", answer::ALLOW_ONCE)));
+        assert!(!local_approval_answer("owner", &reply("owner", answer::ALLOW_SESSION)));
+        assert!(local_approval_answer("owner", &reply("owner", answer::ALLOW_ONCE)));
+        assert!(local_approval_answer("owner", &reply("owner", answer::DENY)));
+    }
 }

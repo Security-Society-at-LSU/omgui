@@ -7,7 +7,8 @@ use napi::Result;
 use omgui_core_api::{Dom, NodeId};
 use omgui_harness_api::Answer;
 use omgui_napi::{Lease, State};
-use omgui_p2p::{NetdSlot, NodeConfig, binding::Peers};
+use omgui_bus_api::trust::Resource;
+use omgui_p2p::{NetdSlot, NodeConfig, NodeSlot, binding::Peers};
 use omgui_settings_api::TailscaleSettings;
 
 pub type Edit = Box<dyn FnOnce(&mut TailscaleSettings) + Send>;
@@ -24,6 +25,8 @@ pub struct PeerHost {
     pub relation: fn(&str, Option<&str>) -> &'static str,
     pub project: fn(&Dom) -> serde_json::Value,
     pub decision: Decision,
+    pub register: fn(&Lease, &NodeSlot),
+    pub surfaces: fn(&Lease) -> Vec<(Resource, String)>,
 }
 
 static HOST: OnceLock<PeerHost> = OnceLock::new();

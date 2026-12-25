@@ -1,4 +1,5 @@
-pub(super) const DOCKER_SUPPORTED: bool = cfg!(target_os = "linux");
+pub(super) const WINDOWS: bool = cfg!(windows);
+pub(super) const DOCKER_SUPPORTED: bool = cfg!(any(target_os = "linux", windows));
 pub(super) const SSH_SUPPORTED: bool = !cfg!(windows);
 
 pub(super) fn shell_available() -> bool {

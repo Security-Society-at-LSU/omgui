@@ -21,6 +21,7 @@ omgui-core-api.workspace = true
 omgui-settings-api = { path = "../omgui-settings-api" }
 omgui-bus = { path = "../omgui-bus" }
 omgui-bus-api = { path = "../omgui-bus-api" }
+omgui-base-api.workspace = true
 omgui-net.workspace = true
 tokio.workspace = true
 futures.workspace = true

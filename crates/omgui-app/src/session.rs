@@ -527,6 +527,7 @@ impl Application {
     fn bind_slot(&self, id: &str, slot: &Slot, running: Arc<dyn HarnessSession>, creation: Option<Creating>, managed: Option<ManagedLaunch>) -> Result<()> {
         self.start_orchestration();
         self.start_host_prompts();
+        self.install_peer_answer_guard();
         let mut state = slot.state.locked();
         state.ensure_open()?;
         if let Some(bound) = &state.bound {
@@ -586,6 +587,20 @@ impl Application {
         self.publish(AppEvent::Bound { session: id.to_owned() });
         let _ = begin.send(());
         Ok(())
+    }
+
+    fn install_peer_answer_guard(&self) {
+        let weak = Arc::downgrade(&self.0);
+        self.peer_slot().set_answer_guard(Arc::new(move |peer, session, decision, values, reason| {
+            let app = Application(weak.upgrade()?);
+            let reply = omgui_harness_api::Answer {
+                values: values.to_vec(),
+                reason: reason.map(str::to_owned),
+                by: peer.to_string(),
+            };
+            (app.local_operator_only(session, decision) || app.refuses_host_answer(session, decision, &reply))
+                .then(|| "Only the local operator can answer this question, once".to_owned())
+        }));
     }
 
     pub fn retire(&self, id: &str, running: &Arc<dyn HarnessSession>) -> Option<Retirement> {
@@ -821,6 +836,9 @@ impl Application {
             let mut state = slot.state.locked();
             Errc::Closed.reject_if(!state.current(&running), "the selected binding was retired")?;
             verify_writer(self, id, &live.writer)?;
+        }
+        if claim.manual_answer().is_some_and(|answer| self.refuses_host_answer(id, decision, answer)) {
+            return fail(Errc::PermissionDenied, "Only the local operator can answer this question, once");
         }
         let executes = exclusive && claim.manual_answer().is_some_and(|answer|
             answer.values.first().is_some_and(|value| value == answer::APPROVE || value == answer::EDIT));
@@ -1329,3 +1347,83 @@ impl BindingObserver {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod peer_local_approval_tests {
+    use super::*;
+
+    fn peer_config(root: &std::path::Path, name: &str) -> omgui_p2p::NodeConfig {
+        let mut config = omgui_p2p::NodeConfig::new(root.join(name), name, "0.4.2");
+        config.bind = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        config.mdns = false;
+        config.presence_interval = Duration::from_secs(3600);
+        config
+    }
+
+    fn owner_peer(app: &Application, root: &std::path::Path) -> (omgui_p2p::Node, omgui_trust::PublicKey) {
+        let identity = omgui_trust::NodeIdentity::generate().unwrap();
+        let grants = Arc::new(omgui_trust::GrantStore::open(&root.join("owner-grants.db")).unwrap());
+        let node = omgui_p2p::Node::open(peer_config(root, "owner-node"), omgui_trust::KeySource::Memory { reason: "test".into() }, app.library().clone(), grants.authority(&identity)).unwrap();
+        app.peer_slot().set(Some(node.clone()));
+        (node, identity.public_key())
+    }
+
+    fn guest_peer(root: &std::path::Path) -> omgui_p2p::Node {
+        let identity = omgui_trust::NodeIdentity::generate().unwrap();
+        let grants = Arc::new(omgui_trust::GrantStore::open(&root.join("guest-grants.db")).unwrap());
+        let store = omgui_bus::Store::new(root.join("guest-sessions"), omgui_bus::JournalOptions::default()).unwrap();
+        let library = Arc::new(omgui_session::library::Library::new(
+            store,
+            omgui_bus_api::NodeKey(identity.public_key().0),
+            Arc::new(omgui_p2p::NodeSlot::default().authorizer()),
+        ));
+        omgui_p2p::Node::open(peer_config(root, "guest-node"), omgui_trust::KeySource::Memory { reason: "test".into() }, library, grants.authority(&identity)).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn peer_with_drive_is_refused_before_ack_on_local_operator_only_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner_app = Application::open_local(dir.path().join("owner"), omgui_bus_api::NodeKey([1; 32]), "owner".into()).unwrap();
+        owner_app.register_adapter(Arc::new(omgui_harness::testing::ScriptedAdapter::new("omp").with_question()), &[]);
+        let (owner_node, owner_key) = owner_peer(&owner_app, dir.path());
+        let guest_node = guest_peer(dir.path());
+        owner_node.start().await.unwrap();
+        guest_node.start().await.unwrap();
+
+        let omgui_p2p::Endpoint::Listening { udp: owner_udp, .. } = owner_node.status().endpoint else { panic!("owner not listening") };
+        let omgui_p2p::Endpoint::Listening { udp: guest_udp, .. } = guest_node.status().endpoint else { panic!("guest not listening") };
+        guest_node.add_peer(&owner_key.to_string(), Some(&owner_udp[0].to_string())).await.unwrap();
+        owner_node.add_peer(&guest_node.key().to_string(), Some(&guest_udp[0].to_string())).await.unwrap();
+
+        owner_app.start("omp", SessionConfig { session_id: "s".into(), cwd: dir.path().to_owned(), ..Default::default() }).await.unwrap();
+        let scope = omgui_trust::Scope::new(omgui_trust::Resource::Session { id: "s".into() }, [omgui_trust::Action::Drive]).unwrap();
+        owner_node.issue_grant(&guest_node.key().to_string(), vec![scope], None, false).await.unwrap();
+
+        let confirm = tokio::spawn({
+            let app = owner_app.clone();
+            async move { app.confirm_local_operation("s".into(), "Docker: restart".into(), "api".into()).await }
+        });
+        let writer = owner_app.library().live("s").unwrap().writer;
+        let local_card = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(card) = writer.with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval()).map(|node| node.id)) {
+                    break card;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert!(owner_app.local_operator_only("s", local_card));
+
+        let view = guest_node.open_remote(&owner_key.to_string(), "s").await.unwrap();
+        let remote_card = view.writer().with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval()).unwrap().id);
+        let err = view.answer(remote_card, vec![answer::ALLOW_ONCE.into()], None).await.unwrap_err();
+        assert_eq!(err.code, Errc::Rejected);
+        assert!(writer.with_dom(|dom| dom.get(local_card).unwrap().is_waiting_decision()));
+        assert!(!confirm.is_finished());
+
+        owner_app.answer("s", local_card, omgui_harness_api::Answer { values: vec![answer::ALLOW_ONCE.into()], ..Default::default() }).await.unwrap();
+        assert!(confirm.await.unwrap());
+        owner_app.shutdown().await.unwrap();
+        guest_node.stop().await;
+    }
+}

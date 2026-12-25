@@ -6,7 +6,7 @@ export {registerSurfaces, type SurfacesNative} from './surfaces';
 export const SURFACES_NATIVE_EXPORTS = [
   "surfacesSnapshot", "surfacesOpenUrl", "surfacesOpenFile", "surfacesConnect", "surfacesOpenAvailable", "surfacesClose",
   "surfacesSetCapture", "surfacesFrame", "surfacesRelease", "surfacesInput", "surfacesDocument", "surfacesPage",
-  "surfacesLinkUrl", "surfacesOpenSessionFile", "surfacesPreview",
+  "surfacesLinkUrl", "surfacesOpenSessionFile", "surfacesPreview", "surfacesFinishInput",
 ] as const;
 
 export async function chooseSurfaceFile(window: BrowserWindow, dialog: Dialog, closing: () => boolean,

@@ -493,9 +493,10 @@ async fn sent_image(data_dir: String, id: String, key: String) -> Result<Option<
 }
 
 #[napi]
-async fn answer(data_dir: String, id: String, decision: String, values: Vec<String>, reason: Option<String>) -> Result<()> {
+async fn answer(data_dir: String, id: String, decision: String, values: Vec<String>, reason: Option<String>, local: bool) -> Result<()> {
     validate_session_id(&id)?;
     let lease = Lease::acquire(data_dir).await?;
     let app = lease.app().ok_or_else(|| not_running(&id))?;
-    decisions::answer(app, &id, &decision, values, reason.unwrap_or_default()).await
+    let refused = |decision| !local && lease.application().is_none_or(|app| app.local_operator_only(&id, decision));
+    decisions::answer(app, &id, &decision, values, reason.unwrap_or_default(), refused).await
 }

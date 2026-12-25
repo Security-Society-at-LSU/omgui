@@ -127,7 +127,7 @@ async fn withdrawing_a_queued_attachment_does_not_answer_or_replay_the_pending_q
             assert_eq!(pending["decisions"], chat().await["decisions"]);
         }
         let decision = pending["decisions"][0]["id"].as_str().unwrap();
-        let reply = async || answer(dir.into(), id.clone(), decision.into(), vec!["Blue".into()], None).await;
+        let reply = async || answer(dir.into(), id.clone(), decision.into(), vec!["Blue".into()], None, true).await;
         reply().await.unwrap();
         assert_eq!(chat().await["decisions"], json!([]));
         expect_message(reply().await, "no longer waiting");

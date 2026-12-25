@@ -11,6 +11,7 @@ pub use endpoint::{McpEndpoint, SERVER_PREFIX};
 use mcp_surface::McpSurface;
 use crate::browser::{BrowserConfig, BrowserServer};
 use crate::docs::{DocSurface, DocsServer, Fonts};
+use crate::docker::{self, Docker, PendingInput, View};
 use crate::not_found;
 use crate::vnc::RfbServer;
 use crate::stream::Surface;
@@ -100,6 +101,7 @@ impl Origin {
 #[derive(Clone)]
 pub struct Opened {
     pub info: SurfaceInfo,
+    docker: Option<Arc<View>>,
     pub origin: Origin,
     pub surface: Arc<dyn Surface>,
     pub owner: Option<String>,
@@ -107,7 +109,21 @@ pub struct Opened {
 
 impl Opened {
     pub fn new(surface: Arc<dyn Surface>, origin: Origin, owner: Option<String>) -> Self {
-        Self { info: surface.info(), origin, surface, owner }
+        Self { info: surface.info(), origin, surface, owner, docker: None }
+    }
+
+    pub async fn prepare_input(
+        &self, event: omgui_base_api::surface::InputEvent, agent: bool,
+    ) -> Result<Option<PendingInput>> {
+        if let Some(view) = &self.docker {
+            return view.plan_input(event, agent).await;
+        }
+        self.surface.input(event).await?;
+        Ok(None)
+    }
+
+    pub async fn apply_approved_input(&self, pending: PendingInput) -> Result<()> {
+        self.docker.as_ref().ok_or_else(docker::not_approved)?.approve(pending).await
     }
 
     pub fn listed(&self) -> Listed {
@@ -168,6 +184,7 @@ pub struct SurfaceHub {
     vnc: RfbServer,
     mcp: Mutex<Option<Arc<dyn McpClient>>>,
     declared: Mutex<BTreeMap<String, Vec<SurfaceInfo>>>,
+    docker: Docker,
     open: Mutex<Arc<Vec<Opened>>>,
     admission: Mutex<Admission>,
     vm_slots: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -184,6 +201,7 @@ impl SurfaceHub {
             vnc: RfbServer::default(),
             mcp: Mutex::default(),
             declared: Mutex::default(),
+            docker: Docker::default(),
             open: Mutex::default(),
             admission: Mutex::default(),
             vm_slots: Mutex::default(),
@@ -251,6 +269,26 @@ impl SurfaceHub {
         tools::scoped(self, None)
     }
 
+    fn docker_tools(self: &Arc<Self>, approval: docker::Approve) -> Option<Vec<ToolSpec>> {
+        let mut specs = tools::scoped_with_approval(self, Some(docker::SERVER_NAME), Some(approval.clone()));
+        specs.extend(self.docker.tools(approval)?);
+        Some(specs)
+    }
+
+    pub async fn refresh_docker(&self) {
+        if self.docker.refresh().await {
+            self.emit(HubEvent::Declared);
+        }
+    }
+
+    fn check_docker_owner(&self, owner: Option<&str>) -> Result<()> {
+        let admission = self.admission.locked();
+        if owner.is_none_or(|owner| admission.closed || admission.retired.contains(owner)) {
+            return Err(omgui_util_api::error::err(Errc::PermissionDenied, "Docker MCP requires an active local session"));
+        }
+        Ok(())
+    }
+
     pub async fn open_browser(&self, url: &str, owner: Option<String>) -> Result<Opened> {
         let _admitted = self.admit(owner.as_deref())?;
         let tab = self.browser().await?.open_tab(&normalize_url(url)).await?;
@@ -294,7 +332,18 @@ impl SurfaceHub {
 
     pub async fn open(&self, uri: &SurfaceUri, owner: Option<String>) -> Result<Opened> {
         let _admitted = self.admit(owner.as_deref())?;
-        if let Some(opened) = self.opened(uri) { return Ok(opened); }
+        if let Some(opened) = self.opened(uri) {
+            if uri.server() == docker::SERVER_NAME && !visible_to(opened.owner.as_deref(), owner.as_deref()) {
+                return Err(omgui_util_api::error::err(Errc::PermissionDenied, "That Docker surface belongs to another session"));
+            }
+            return Ok(opened);
+        }
+        if uri.server() == docker::SERVER_NAME {
+            let view = self.docker.open(uri, self.config.fonts.clone()).await?;
+            let mut opened = Opened::new(view.clone(), Origin::Mcp(docker::MCP_NAME.to_owned()), owner);
+            opened.docker = Some(view);
+            return Ok(self.register(opened));
+        }
         if let Some(vm) = self.vnc.open_registered(uri).await? {
             return Ok(self.register(Opened::new(vm, Origin::Vm, owner)));
         }
@@ -304,6 +353,18 @@ impl SurfaceHub {
         let manager = self.mcp.locked().clone().ok_or_else(|| omgui_util_api::error::err(Errc::Closed, "the MCP servers aren't connected"))?;
         let surface = Arc::new(McpSurface::new(manager, server.clone(), info));
         Ok(self.register(Opened::new(surface, Origin::Mcp(server), owner)))
+    }
+
+    pub fn open_peer_docker(&self, surface: Arc<dyn Surface>, owner: Option<String>) -> Result<Opened> {
+        let _admitted = self.admit(owner.as_deref())?;
+        if surface.info().uri.server() != docker::PEER_SERVER_NAME {
+            return Err(omgui_util_api::error::err(Errc::InvalidArgument, "Not a shared Docker view"));
+        }
+        let opened = self.register(Opened::new(surface, Origin::Mcp(docker::PEER_SERVER_NAME.to_owned()), owner.clone()));
+        if !visible_to(opened.owner.as_deref(), owner.as_deref()) {
+            return Err(omgui_util_api::error::err(Errc::PermissionDenied, "That Docker view belongs to another session"));
+        }
+        Ok(opened)
     }
 
     pub async fn page_source(&self, uri: &SurfaceUri) -> Result<String> {
@@ -344,6 +405,9 @@ impl SurfaceHub {
             let index = open.iter().position(|o| &o.info.uri == uri).ok_or_else(|| not_found(uri))?;
             Arc::make_mut(&mut open).remove(index)
         };
+        if let Some(view) = &opened.docker {
+            view.close();
+        }
         match opened.origin {
             Origin::Browser => {
                 let server = self.browser.lock().await.clone();
@@ -365,6 +429,7 @@ impl SurfaceHub {
                 info: info.clone(), origin: Origin::Mcp(server.clone()), open: false, owner: None,
             }));
         }
+        self.docker.list(&mut listed);
         if listed.len() > open.len() {
             let registered: HashSet<_> = open.iter().map(|o| &o.info.uri).collect();
             listed.retain(|item| item.open || !registered.contains(&item.info.uri));

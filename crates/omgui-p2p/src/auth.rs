@@ -278,10 +278,14 @@ impl GrantService {
     }
 
     pub async fn challenge_leased(&self, peer: NodeId, stream: &mut Stream) -> Result<GrantLease> {
+        Ok(self.challenge_proven_leased(peer, stream).await?.1)
+    }
+
+    pub async fn challenge_proven_leased(&self, peer: NodeId, stream: &mut Stream) -> Result<(Vec<VerifiedGrant>, GrantLease)> {
         let (grants, now) = self.verify_presented(peer, stream).await?;
         let peer = peer.into();
-        self.access.record(peer, grants, true, now);
-        Ok(GrantLease { access: self.access.clone(), peer })
+        self.access.record(peer, grants.clone(), true, now);
+        Ok((grants, GrantLease { access: self.access.clone(), peer }))
     }
 
     async fn verify_presented(&self, peer: NodeId, stream: &mut Stream) -> Result<(Vec<VerifiedGrant>, i64)> {

@@ -24,6 +24,7 @@ napi.workspace = true
 omgui-account-api.workspace = true
 omgui-jam = { path = "../../crates/omgui-jam" }
 omgui-app = { path = "../../crates/omgui-app" }
+omgui-base-api.workspace = true
 omgui-bus = { path = "../../crates/omgui-bus" }
 omgui-bus-api = { path = "../../crates/omgui-bus-api" }
 omgui-core-api.workspace = true
@@ -79,7 +80,6 @@ rustix = { version = "1", features = ["fs"] }
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
 
 [dev-dependencies]
-omgui-base-api.workspace = true
 omgui-fs = { workspace = true, features = ["testing"] }
 omgui-harness = { workspace = true, features = ["testing"] }
 omgui-napi = { path = "napi", features = ["testing"] }

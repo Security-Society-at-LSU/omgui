@@ -78,6 +78,10 @@ pub async fn load_peers(lease: &workspace::Lease) -> Result<Arc<dyn Peers>> {
     Ok(lease.state().resource::<State>().load(lease).await?.clone())
 }
 
+pub fn application(lease: &workspace::Lease) -> Option<AppHandle> {
+    lease.state().resource::<State>().app.get().cloned()
+}
+
 pub fn netd(state: &workspace::State) -> omgui_p2p::NetdSlot {
     state.resource::<State>().netd.clone()
 }

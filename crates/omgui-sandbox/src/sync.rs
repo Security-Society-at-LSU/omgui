@@ -188,14 +188,61 @@ async fn unpack_checked(
     before_apply: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     check_archive(archive)?;
+    let unchanged = unchanged_files(workspace, archive, base)?;
+    let changed = if unchanged.is_empty() { None } else { Some(without(archive, &unchanged)?) };
     let staging = tempfile::Builder::new().prefix(STAGING_PREFIX).tempdir_in(workspace)?;
-    tar(staging.path(), &["-xf", "-", "--no-same-owner"], archive).await?;
+    tar(staging.path(), &["-xf", "-", "--no-same-owner"], changed.as_deref().unwrap_or(archive)).await?;
     before_apply()?;
-    apply(workspace, staging.path(), base).map_err(|mut error| {
+    apply(workspace, staging.path(), base, &unchanged).map_err(|mut error| {
         let kept = staging.keep();
         error.message = format!("{}; the sandbox's copy of the workspace is kept in {}", error.message, kept.display());
         error
     })
+}
+
+fn unchanged_files(workspace: &Path, archive: &[u8], base: &Manifest) -> Result<HashMap<String, u64>> {
+    let mut unchanged = HashMap::new();
+    for entry in tar::Archive::new(archive).entries()? {
+        let entry = entry?;
+        let rel = member_names(&entry.path_bytes())?.join("/");
+        match entry.header().entry_type() {
+            tar::EntryType::Link => return Ok(HashMap::new()),
+            tar::EntryType::Regular | tar::EntryType::Continuous => {}
+            _ => {
+                unchanged.remove(&rel);
+                continue;
+            }
+        }
+        let start = usize::try_from(entry.raw_file_position()).map_err(|_| invalid("guest archive is too large"))?;
+        let data = usize::try_from(entry.size()).ok().and_then(|size| start.checked_add(size)).and_then(|end| archive.get(start..end))
+            .ok_or_else(|| invalid(format!("guest archive entry {rel} is truncated")))?;
+        if base.files.contains_key(&rel) && same_contents(data, &workspace.join(&rel)) {
+            unchanged.insert(rel, data.len() as u64);
+        } else {
+            unchanged.remove(&rel);
+        }
+    }
+    Ok(unchanged)
+}
+
+fn without(archive: &[u8], unchanged: &HashMap<String, u64>) -> Result<Vec<u8>> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for entry in tar::Archive::new(archive).entries()? {
+        let mut entry = entry?;
+        let rel = member_names(&entry.path_bytes())?.join("/");
+        let kind = entry.header().entry_type();
+        if rel.is_empty() || matches!(kind, tar::EntryType::Regular | tar::EntryType::Continuous) && unchanged.contains_key(&rel) {
+            continue;
+        }
+        let mut header = entry.header().clone();
+        if kind == tar::EntryType::Symlink {
+            let target = entry.link_name()?.ok_or_else(|| invalid(format!("guest symlink {rel} has no target")))?.into_owned();
+            builder.append_link(&mut header, &rel, target)?;
+        } else {
+            builder.append_data(&mut header, &rel, &mut entry)?;
+        }
+    }
+    Ok(builder.into_inner()?)
 }
 
 fn check_workspace_parents(root: &Path, relative: &str, removed_files: &BTreeSet<&str>) -> std::io::Result<()> {
@@ -217,6 +264,15 @@ fn check_workspace_parents(root: &Path, relative: &str, removed_files: &BTreeSet
         }
     }
     Ok(())
+}
+
+fn disk_name(root: &Path, rel: &str) -> Option<String> {
+    let path = root.join(rel);
+    if std::fs::symlink_metadata(&path).ok()?.is_symlink() { return None; }
+    let path = omgui_exec::paths::canonicalize(path).ok()?;
+    let root = omgui_exec::paths::canonicalize(root).ok()?;
+    let parts: Option<Vec<_>> = path.strip_prefix(root).ok()?.iter().map(|part| part.to_str()).collect();
+    Some(parts?.join("/"))
 }
 
 fn dir_clears(root: &Path, rel: &str, removed_files: &BTreeSet<&str>, removed_dirs: &BTreeSet<&str>) -> bool {
@@ -263,8 +319,12 @@ impl Action {
     }
 }
 
-fn apply(workspace: &Path, staging: &Path, base: &Manifest) -> Result<()> {
-    let returned = manifest(staging, Limits { files: usize::MAX, bytes: u64::MAX })?;
+fn apply(workspace: &Path, staging: &Path, base: &Manifest, unchanged: &HashMap<String, u64>) -> Result<()> {
+    let mut returned = manifest(staging, Limits { files: usize::MAX, bytes: u64::MAX })?;
+    returned.files.extend(unchanged.iter().map(|(rel, len)| (rel.clone(), Stamp { len: *len, modified: None })));
+    for rel in unchanged.keys() {
+        returned.dirs.extend(rel.match_indices('/').map(|(index, _)| rel[..index].to_owned()));
+    }
     let mut problems = Vec::new();
     let mut removed_files = BTreeSet::new();
     let mut removed_dirs = BTreeSet::new();
@@ -295,7 +355,12 @@ fn apply(workspace: &Path, staging: &Path, base: &Manifest) -> Result<()> {
         let dst = workspace.join(rel);
         match std::fs::symlink_metadata(&dst) {
             Ok(meta) if meta.is_dir() && !crate::isolation::is_link(&meta) => {
-                if keep { continue; }
+                if keep {
+                    if !base.dirs.contains(rel) && disk_name(workspace, rel).is_some_and(|name| removed_dirs.contains(name.as_str())) {
+                        actions.push((rel, dst, Action::CreateDir));
+                    }
+                    continue;
+                }
                 removed_dirs.insert(rel.as_str());
                 if dir_clears(workspace, rel, &removed_files, &removed_dirs) {
                     actions.push((rel, dst, Action::RemoveDir));
@@ -305,7 +370,7 @@ fn apply(workspace: &Path, staging: &Path, base: &Manifest) -> Result<()> {
             }
             Ok(_) if keep && removed_files.contains(rel.as_str()) => actions.push((rel, dst, Action::CreateDir)),
             Ok(_) => problems.push(format!("{rel} changed on this machine during the run")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
                 if keep { actions.push((rel, dst, Action::CreateDir)); }
             }
             Err(error) => problems.push(format!("{rel}: {error}")),
@@ -314,8 +379,12 @@ fn apply(workspace: &Path, staging: &Path, base: &Manifest) -> Result<()> {
 
     for rel in returned.files.keys() {
         let (src, dst) = (staging.join(rel), workspace.join(rel));
-        if same(&src, &dst) || !checked(rel, &removed_files, &mut problems) { continue; }
-        if stamp(&dst) != base.files.get(rel).copied()
+        if unchanged.contains_key(rel) { continue; }
+        let alias = if base.files.contains_key(rel) { None } else { disk_name(workspace, rel).filter(|name| name != rel) };
+        if alias.is_none() && same(&src, &dst) || !checked(rel, &removed_files, &mut problems) { continue; }
+        if alias.as_ref().is_some_and(|name| removed_files.contains(name.as_str())) {
+            actions.push((rel, dst, Action::MoveFile(src)));
+        } else if alias.is_some() || stamp(&dst) != base.files.get(rel).copied()
             || (std::fs::symlink_metadata(&dst).is_ok_and(|meta| meta.is_dir() && !crate::isolation::is_link(&meta))
                 && !removed_dirs.contains(rel.as_str()))
         {
@@ -338,6 +407,22 @@ fn apply(workspace: &Path, staging: &Path, base: &Manifest) -> Result<()> {
         return Err(omgui_util_api::error::err(Errc::Conflict, format!("isolation: the other sandbox changes were applied, but these failed: {}", problems.join("; "))));
     }
     Ok(())
+}
+
+fn same_contents(data: &[u8], path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
+    if meta.file_type().is_symlink() || meta.len() != data.len() as u64 {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    let mut reader = std::io::BufReader::new(file);
+    let mut buf = [0u8; 64 << 10];
+    for expected in data.chunks(buf.len()) {
+        if reader.read_exact(&mut buf[..expected.len()]).is_err() || buf[..expected.len()] != *expected {
+            return false;
+        }
+    }
+    true
 }
 
 fn same(a: &Path, b: &Path) -> bool {

@@ -218,9 +218,12 @@ pub fn validate_in(dom: &Dom, decision: &str, values: Vec<String>, reason: Strin
     Ok((id, reply))
 }
 
-pub async fn answer(app: &SessionHandle, session: &str, decision: &str, values: Vec<String>, reason: String) -> Result<()> {
+pub async fn answer(
+    app: &SessionHandle, session: &str, decision: &str, values: Vec<String>, reason: String, refused: impl Fn(NodeId) -> bool,
+) -> Result<()> {
     let live = app.library().live(session).ok_or_else(|| Error::from_reason("The selected session is not open"))?;
     let (id, reply) = live.writer.with_dom(|dom| validate_in(dom, decision, values, reason))?;
+    omgui_napi::fail_if(refused(id), "Answer this question on the desktop computer.")?;
     app.answer(session, id, reply).await.map_err(|err| Error::from_reason(format!("Answer decision: {err}")))
 }
 
@@ -351,7 +354,7 @@ mod tests {
             ])).await, json!([first]));
             assert!(app.library().live("history").is_none());
 
-            answer(&sessions, "first", first["id"].as_str().unwrap(), vec!["Blue".into()], String::new()).await.unwrap();
+            answer(&sessions, "first", first["id"].as_str().unwrap(), vec!["Blue".into()], String::new(), |_| false).await.unwrap();
             assert_eq!(query(Either::B(Null)).await, json!([other]));
             app.shutdown().await.unwrap();
         }));

@@ -145,12 +145,11 @@ impl Rig {
             while changes.changed().await.is_ok() {
                 let Some(queue) = answering.upgrade() else { break };
                 for view in queue.pending() {
-                    let host_key = matches!(view.prompt, Prompt::HostKey(_));
-                    log.lock().unwrap().push(view.prompt);
-                    if host_key {
-                        queue.answer(view.id, accept_keys);
-                    } else {
-                        queue.answer(view.id, approvals.next().unwrap_or(Approval::Deny { reason: None }));
+                    log.lock().unwrap().push(view.prompt.clone());
+                    match view.prompt {
+                        Prompt::HostKey(_) => { queue.answer(view.id, accept_keys); }
+                        Prompt::Approval(_) => { queue.answer(view.id, approvals.next().unwrap_or(Approval::Deny { reason: None })); }
+                        Prompt::LocalApproval(_) => { queue.answer(view.id, Approval::Deny { reason: None }); }
                     }
                 }
             }
@@ -185,6 +184,7 @@ impl Rig {
             match prompt {
                 Prompt::HostKey(k) => keys.push(k.port),
                 Prompt::Approval(r) => targets.push(r.target.clone()),
+                Prompt::LocalApproval(_) => {}
             }
         }
         (keys, targets)

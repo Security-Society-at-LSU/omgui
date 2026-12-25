@@ -45,5 +45,7 @@ pub fn peer_host() -> omgui_node_peers::PeerHost {
         relation,
         project: omgui_node_sessions::transcript::project,
         decision: omgui_node_sessions::decisions::validate_in,
+        register: crate::viewers::peer_docker::register,
+        surfaces: crate::viewers::peer_docker::resources,
     }
 }

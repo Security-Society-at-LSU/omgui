@@ -158,7 +158,7 @@ fn choices(resource: &Resource) -> (Action, &'static [PermissionChoice]) {
         Resource::Sandbox => (Drive, &[(Drive, &[Exec])]),
         Resource::Folder { .. } => (View, &[(View, &[Read]), (Drive, &[Read, Write])]),
         Resource::Ssh { .. } => (View, &[(View, &[Read]), (Drive, &[Read, Write, Exec])]),
-        Resource::Surface { .. } => (View, &[(View, &[View]), (Drive, &[Drive])]),
+        Resource::Surface { .. } => (View, &[(View, &[View])]),
         Resource::Session { .. } | Resource::Prompt { .. } | Resource::Project { .. } | Resource::FutureSessions { .. } =>
             (Fork, &[(View, &[View]), (Suggest, &[Suggest]), (Drive, &[Drive]), (Fork, &[Fork])]),
     }
@@ -349,7 +349,7 @@ fn resource_key(resource: &Resource) -> String {
     serde_json::to_string(resource).unwrap_or_default()
 }
 
-fn resources(node: &Node, hosts: Vec<String>) -> Vec<(Resource, String)> {
+fn resources(lease: &Lease, node: &Node, hosts: Vec<String>) -> Vec<(Resource, String)> {
     let mut out = node.resources();
     for host in hosts {
         let resource = Resource::Ssh { host };
@@ -358,6 +358,7 @@ fn resources(node: &Node, hosts: Vec<String>) -> Vec<(Resource, String)> {
             out.push((resource, label));
         }
     }
+    out.extend((host().surfaces)(lease));
     out
 }
 
@@ -445,7 +446,7 @@ async fn snapshot(Request { lease, app, slot }: &Request) -> Result<Value> {
     let online = |key: NodeId| known.get(&key).is_some_and(|peer| peer.online);
     let name = |key: &NodeId| known.get(key).and_then(|peer| peer.name.as_ref()).filter(|name| !name.is_empty())
         .or_else(|| names.get(key).copied()).cloned().unwrap_or_else(|| key.fmt_short());
-    let resources = resources(&node, hosts);
+    let resources = resources(lease, &node, hosts);
     let key_source = match &status.key_source {
         KeySource::Keychain => "OS keychain".to_owned(),
         KeySource::File { path, keychain_error } => format!("{} (keychain unavailable: {keychain_error})", path.display()),
@@ -560,6 +561,7 @@ impl Request {
             inner.tailscale_notice = None;
             inner.system_tailscale = system_tailscale;
             inner.peers = Some(app.clone());
+            (host().register)(&lease, app.peer_slot());
             inner.start_error = app.start_peer_node(node).await.err().map(|error| error.to_string());
         }
         drop(inner);
@@ -654,7 +656,7 @@ async fn peers_issue_grant(data_dir: String, input: String, chosen_folder: Optio
         Resource::Folder { path: chosen_folder.ok_or_else(|| invalid("Choose a folder to share first"))? }
     } else {
         let (hosts, _) = load_config(&request.lease).await?;
-        resources(&node, hosts).into_iter().map(|(resource, _)| resource).find(|resource| resource_key(resource) == input.resource)
+        resources(&request.lease, &node, hosts).into_iter().map(|(resource, _)| resource).find(|resource| resource_key(resource) == input.resource)
             .ok_or_else(|| Error::from_reason("This resource is no longer available"))?
     };
     invalid_if(matches!(resource, Resource::Ssh { .. }) && !input.ssh_confirmed, "Confirm SSH access before granting it")?;

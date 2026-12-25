@@ -10,14 +10,18 @@ const bundledExtensions = [jamExtension];
 export const hosts = extensionHosts(bundledExtensions);
 export type ExtensionNative = Parameters<typeof hosts.register>[1];
 
-export function webActions(native: VoiceNative, dataDir: string, window: () => BrowserWindow,
+interface DecisionNative {
+  answer(dataDir: string, id: string, decision: string, values: string[], reason: string, local: boolean): Promise<void>;
+}
+
+export function webActions(native: VoiceNative & DecisionNative, dataDir: string, window: () => BrowserWindow,
   {requests, bridgeRequests}: IpcRegistry) {
   const available = new Set<Request<unknown[]>>([
     requests.listSessions, bridgeRequests.sessionChangesSnapshot, requests.listSessionPins, requests.setSessionPinned,
     requests.listProjectPins, requests.setProjectPinned, requests.renameProject, requests.deleteProject,
     requests.renameSession, requests.moveSession, requests.deleteSession, requests.transcript, requests.renderMermaidPreview,
     requests.sentImage, requests.harnesses, requests.reconnectSession, requests.interrupt,
-    requests.answer, requests.userTiles, requests.userTileState, requests.persistUserTile, requests.userTileRpc,
+    requests.userTiles, requests.userTileState, requests.persistUserTile, requests.userTileRpc,
     requests.probeSessionImage, requests.readSessionImage, requests.listNoteProjects,
     requests.loadProjectNote, requests.saveProjectNote,
     requests.listProjects, requests.projectWorkspace, requests.projectOverview,
@@ -53,11 +57,14 @@ export function webActions(native: VoiceNative, dataDir: string, window: () => B
   desktopConfirmation(requests.agentDefinitionEdit, (_, change) =>
     change.kind === 'delete' || (change.kind === 'save' && change.replace !== null));
   desktopConfirmation(requests.workflowEdit, (_, change) => change.kind === 'delete');
+  desktopConfirmation(requests.surfacesInput, (_, uri, _input) => uri.startsWith('surface://docker/'));
+  desktopConfirmation(requests.surfacesClose, (_, uri) => uri.startsWith('surface://docker/exec/'));
 
   const handlers = new Map<string, (client: object, args: unknown[]) => Promise<unknown>>();
   function register<A extends unknown[]>(request: Request<A>, run: (client: object, ...args: A) => Promise<unknown>) {
     handlers.set(request.channel, (client, args) => run(client, ...request.parse(args)));
   }
+  register(requests.answer, (_client, id, decision, values, reason) => native.answer(dataDir, id, decision, values, reason, false));
   const release = registerBrowserVoice(register, native, dataDir);
   return {
     register,
