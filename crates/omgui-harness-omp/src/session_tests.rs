@@ -398,8 +398,8 @@ fn omp_serves_session_mcp_servers_from_a_plugin_dir() {
     assert_eq!(mcp["mcpServers"]["loa"]["url"], "http://127.0.0.1:9/loa");
     assert_eq!(mcp["mcpServers"]["loa"]["headers"]["Authorization"], "Bearer token");
     assert_eq!(mcp["mcpServers"]["loa"]["timeout"], 1_560_000);
-    let presentation = last_overlay(&options);
-    assert_eq!(presentation, json!({"tools":{"commands":false},"mcp":{"evalNamespaces":false}}));
+    assert_eq!(overlays(&options.args), overlays(&config.spawn_options(&session, None).unwrap().args),
+        "adding LOA keeps the session's own tool presentation");
     let context_path = &options.args.windows(2).find(|pair| pair[0] == "--append-system-prompt").unwrap()[1];
     let context = std::fs::read_to_string(context_path).unwrap();
     assert!(context.contains("built-in `task` tool") && context.contains("not as a fallback"));

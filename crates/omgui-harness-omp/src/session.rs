@@ -165,11 +165,6 @@ impl OmpAdapterConfig {
         } else {
             options.args.extend(["--plugin-dir".into(), plugin.path().as_os_str().to_os_string()]);
         }
-        if session.mcp_servers.iter().any(|server| server.name == "loa") {
-            let direct_tools = plugin.path().join("direct-tools.yml");
-            omgui_fs::write_atomic(&direct_tools, br#"{"tools":{"commands":false},"mcp":{"evalNamespaces":false}}"#, Some(0o600))?;
-            options.args.extend(["--config".into(), direct_tools.into_os_string()]);
-        }
         Ok((options, Some(plugin)))
     }
 
