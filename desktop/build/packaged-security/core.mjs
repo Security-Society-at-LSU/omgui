@@ -531,7 +531,7 @@ export async function ensureDisplay(options = {}) {
 }
 
 export async function createTemporaryRoot(prefix = 'omgui-packaged-security-') {
-  return mkdtemp(join(tmpdir(), prefix));
+  return realpathSync.native(await mkdtemp(join(tmpdir(), prefix)));
 }
 
 export function parseDriverResult(file) {

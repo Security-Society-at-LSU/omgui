@@ -283,7 +283,7 @@ export function listProcessesUnder(root, platform = process.platform) {
   if (rows === null) throw new Error('Could not inspect running processes for the isolated update checks');
   let base = root;
   try {
-    base = realpathSync(base);
+    base = realpathSync.native(base);
   } catch {}
   return rows.filter(row => row.pid !== process.pid && isPathContained(base, row.executable, platform));
 }

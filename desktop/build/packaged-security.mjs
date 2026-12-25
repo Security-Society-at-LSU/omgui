@@ -193,13 +193,8 @@ function assertUnchanged(seed, activeBytes, sentinel) {
 }
 
 function assertMarker(seed, marker, archive, platform) {
-  if (!isPathContained(seed.casePayload, marker.execPath, platform)) {
+  if (!isPathContained(realpathSync.native(seed.casePayload), realpathSync.native(marker.execPath), platform)) {
     throw new Error('The managed update launched an executable outside its verified payload');
-  }
-  const realPayload = realpathSync(seed.casePayload);
-  const realMarker = realpathSync(marker.execPath);
-  if (!isPathContained(realPayload, realMarker, platform)) {
-    throw new Error('The managed update executable resolves outside its verified payload');
   }
   if (marker.version !== archive.version) {
     throw new Error(`The managed update launched version ${marker.version} instead of ${archive.version}`);
