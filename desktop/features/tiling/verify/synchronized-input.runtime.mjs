@@ -15,7 +15,7 @@ export async function run({window, electron: {BrowserWindow}}) {
     <button id="replacement">Remount</button><button id="close">Close</button>`;
   await waitFor(() => evaluate(contents, () => !!document.getElementById('root')?.childElementCount), () => 'The detached tile did not render');
   await focusWindow(fixture);
-  await evaluate(contents, html => {
+  await evaluate(contents, (_page, html) => {
     const page = document.implementation.createHTMLDocument('');
     page.body.innerHTML = html;
     document.body.replaceWith(document.adoptNode(page.body));
