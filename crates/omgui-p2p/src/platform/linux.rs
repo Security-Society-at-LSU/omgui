@@ -55,8 +55,71 @@ fn rollback_preserves_a_replaced_staging_entry_and_removes_nested_directories() 
     assert!(!base.join("one").exists());
 }
 
+#[cfg(test)]
+#[test]
+fn write_survives_another_writer_removing_the_folder_it_found() {
+    for removal in [1, 2] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let (root, _) = Root::open(&base).unwrap();
+        let folder = base.join("new");
+        let calls = std::cell::Cell::new(0);
+        root.write_atomic_checked(&["new".into(), "out".into()], b"kept", || {
+            let call = calls.replace(calls.get() + 1);
+            if call == 0 {
+                std::fs::create_dir(&folder)?;
+            } else if call == removal {
+                std::fs::remove_dir(&folder)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(folder.join("out")).unwrap(), b"kept");
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn refused_write_is_not_retried_when_its_folder_disappears() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let (root, _) = Root::open(&base).unwrap();
+    let folder = base.join("new");
+    let calls = std::cell::Cell::new(0);
+    let error = root
+        .write_atomic_checked(&["new".into(), "out".into()], b"refused", || {
+            if calls.replace(calls.get() + 1) == 0 {
+                return std::fs::create_dir(&folder);
+            }
+            std::fs::remove_dir(&folder)?;
+            Err(io::ErrorKind::PermissionDenied.into())
+        })
+        .unwrap_err();
+    assert!(matches!(&error, FsError::Io(err) if err.kind() == io::ErrorKind::PermissionDenied));
+    assert_eq!(calls.get(), 2);
+    assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+}
+
 pub(in crate::protocols::folder::fs) struct Root {
     fd: OwnedFd,
+}
+
+enum Retry {
+    Never,
+    IfRemoved(OwnedFd),
+    Now,
+}
+
+impl Retry {
+    fn wanted(&self) -> bool {
+        match self {
+            Self::Never => false,
+            Self::IfRemoved(folder) => fstat(folder).is_ok_and(|stat| stat.st_nlink == 0),
+            Self::Now => true,
+        }
+    }
 }
 
 fn map_errno(err: Errno) -> FsError {
@@ -234,12 +297,40 @@ impl Root {
         bytes: &[u8],
         before_commit: impl Fn() -> io::Result<()>,
     ) -> Result<(), FsError> {
+        let mut attempts = 0u32;
+        loop {
+            let mut retry = Retry::Never;
+            let result = self.try_write(segments, bytes, &before_commit, &mut retry);
+            attempts += 1;
+            if result.is_ok() || attempts >= 1000 || !retry.wanted() {
+                return result;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    fn try_write(
+        &self,
+        segments: &[String],
+        bytes: &[u8],
+        before_commit: impl Fn() -> io::Result<()>,
+        retry: &mut Retry,
+    ) -> Result<(), FsError> {
+        let authorize = |retry: &mut Retry| {
+            before_commit().map_err(|err| {
+                *retry = Retry::Never;
+                FsError::Io(err)
+            })
+        };
         let (file_name, parent_segments) = segments.split_last().ok_or(FsError::NameRequired)?;
         let mut cur = self.fd.try_clone()?;
         let mut missing_dirs: &[String] = &[];
         for (index, seg) in parent_segments.iter().enumerate() {
             match open_dir_one(&cur, seg) {
-                Ok(next) => cur = next,
+                Ok(next) => {
+                    *retry = Retry::IfRemoved(next.try_clone()?);
+                    cur = next;
+                }
                 Err(FsError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
                     missing_dirs = &parent_segments[index..];
                     break;
@@ -285,7 +376,7 @@ impl Root {
         }
         tmp_file.sync_all()?;
         self.verify_parent(existing_segments, &staging_dir)?;
-        before_commit().map_err(FsError::Io)?;
+        authorize(retry)?;
 
         let target_parent_dir = if missing_dirs.is_empty() {
             inspect_write_target(&staging_dir, file_name)?;
@@ -299,19 +390,25 @@ impl Root {
                         let next = open_dir_one(&parent, seg)?;
                         created.push((parent, seg.clone()));
                         parent = next;
+                        *retry = Retry::Never;
                     }
                     Err(Errno::EXIST) => {
-                        parent = open_dir_one(&parent, seg)?;
+                        parent = open_dir_one(&parent, seg).inspect_err(|err| {
+                            if matches!(err, FsError::Io(err) if err.kind() == io::ErrorKind::NotFound) {
+                                *retry = Retry::Now;
+                            }
+                        })?;
+                        *retry = Retry::IfRemoved(parent.try_clone()?);
                     }
                     Err(err) => return Err(map_errno(err)),
                 }
             }
             inspect_write_target(&parent, file_name)?;
-            before_commit().map_err(FsError::Io)?;
+            authorize(retry)?;
             parent
         };
 
-        before_commit().map_err(FsError::Io)?;
+        authorize(retry)?;
         let tmp_name = tmp_guard.as_str();
         let stat = statat(&staging_dir, tmp_name, AtFlags::SYMLINK_NOFOLLOW).map_err(map_errno)?;
         let staged = fstat(&tmp_file).map_err(map_errno)?;
@@ -327,6 +424,7 @@ impl Root {
             renameat(&staging_dir, tmp_name, &target_parent_dir, file_name).map_err(map_errno)?;
         }
 
+        *retry = Retry::Never;
         drop(scopeguard::ScopeGuard::into_inner(tmp_guard));
         created.clear();
 
