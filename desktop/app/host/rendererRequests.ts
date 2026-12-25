@@ -1,5 +1,28 @@
 import {isAbsolute, relative, sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import type {Session} from 'electron';
+
+export const RENDERER_WEB_PREFERENCES = {
+  sandbox: true,
+  contextIsolation: true,
+  nodeIntegration: false,
+  webSecurity: true,
+  webviewTag: false,
+  devTools: false,
+  spellcheck: false,
+} as const;
+
+const restrictedSessions = new WeakSet<Session>();
+
+export function applyRestrictedSessionPolicy(target: Session): void {
+  if (restrictedSessions.has(target)) return;
+  restrictedSessions.add(target);
+  target.setPermissionCheckHandler(() => false);
+  target.setPermissionRequestHandler((_contents, _permission, callback) => { callback(false); });
+  target.setDevicePermissionHandler(() => false);
+  target.on('will-download', event => { event.preventDefault(); });
+  target.webRequest.onBeforeRequest((_details, callback) => { callback({cancel: true}); });
+}
 
 interface DetachedDocumentPolicy {
   url: string;

@@ -20,7 +20,7 @@ import { mkdir, open, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import {allowRendererRequest, createRendererContentRegistry} from './rendererRequests';
+import {allowRendererRequest, applyRestrictedSessionPolicy, createRendererContentRegistry, RENDERER_WEB_PREFERENCES} from './rendererRequests';
 import type {Tile} from '../../features/tiling/shared/api';
 import {DETACHED_DOCUMENT_URL, isDetachedDocumentResourceType} from '../../features/tiling/shared/wiring';
 import type {DeliveryOutcome, HarnessChoice, SendOutcome} from '../shared/api';
@@ -413,8 +413,13 @@ async function start(): Promise<void> {
 
   const rendererContents = createRendererContentRegistry();
   const rendererSession = session.fromPartition("omgui-desktop", { cache: false });
+  applyRestrictedSessionPolicy(session.defaultSession);
+  app.on('session-created', created => {
+    if (created !== rendererSession) applyRestrictedSessionPolicy(created);
+  });
   registerFrameProtocol(rendererSession.protocol, native, join(__dirname, '..', 'extensions'), () => expectedURL);
   app.on('web-contents-created', (_event, contents) => {
+    if (contents.session !== rendererSession) applyRestrictedSessionPolicy(contents.session);
     contents.on("will-frame-navigate", event => {
       if (!event.isMainFrame && rendererContents.role(contents.id) === 'main' &&
           event.initiator === contents.mainFrame && frameEntry(event.url)) return;
@@ -427,7 +432,7 @@ async function start(): Promise<void> {
     const id = contents.id;
     contents.once("destroyed", () => rendererContents.release(id));
     setImmediate(() => {
-      if (rendererContents.role(id) || contents.isDestroyed() || contents.session !== rendererSession) return;
+      if (rendererContents.role(id) || contents.isDestroyed()) return;
       const owner = BrowserWindow.fromWebContents(contents);
       if (owner) owner.destroy();
       else contents.close({waitForBeforeUnload: false});
@@ -869,17 +874,6 @@ async function start(): Promise<void> {
     }
   });
 
-  const rendererWebPreferences = {
-    session: rendererSession,
-    sandbox: true,
-    contextIsolation: true,
-    nodeIntegration: false,
-    webSecurity: true,
-    webviewTag: false,
-    devTools: false,
-    spellcheck: false,
-  };
-
   async function openWindow(): Promise<void> {
     startupStage = 'window-create';
     const restoredMain = placement?.getRestoredPlacement(MAIN_WINDOW_TILE_KEY, MAIN_WINDOW_MIN_SIZE) ?? null;
@@ -892,7 +886,8 @@ async function start(): Promise<void> {
       icon: windowIcon,
       ...titleBarOptions,
       webPreferences: {
-        ...rendererWebPreferences,
+        ...RENDERER_WEB_PREFERENCES,
+        session: rendererSession,
         preload: join(__dirname, "preload.cjs"),
         additionalArguments: [source ? SOURCE_RENDERER_ARG : `${RENDERER_URL_ARG}${expectedURL}`],
       },
@@ -1002,7 +997,7 @@ async function start(): Promise<void> {
           minWidth: restoredTile ? restoredTile.minWidth : DETACHED_WINDOW_MIN_SIZE.minWidth,
           minHeight: restoredTile ? restoredTile.minHeight : DETACHED_WINDOW_MIN_SIZE.minHeight,
           icon: windowIcon,
-          webPreferences: rendererWebPreferences,
+          webPreferences: {...RENDERER_WEB_PREFERENCES, session: rendererSession},
         },
         createWindow: (options) => {
           const child = new BrowserWindow(options);

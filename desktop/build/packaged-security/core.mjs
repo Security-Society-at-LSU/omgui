@@ -9,15 +9,18 @@ import { setTimeout as delay } from 'node:timers/promises';
 export const REQUIRED_DRIVER_CHECKS = [
   'sandbox-isolation',
   'ipc-bridge',
+  'unclassified',
   'permissions',
   'downloads',
   'navigation',
   'popups',
   'approved',
+  'detached-tile',
 ];
 
 export const DEFAULT_DRIVER_TIMEOUT_MS = 90_000;
 export const DEFAULT_PACKAGED_TIMEOUT_MS = 35_000;
+export const DEFAULT_SOURCE_TIMEOUT_MS = 240_000;
 export const MAX_CAPTURE_BYTES = 65_536;
 
 export function validateExecutablePath(raw, platform = process.platform) {

@@ -1,12 +1,14 @@
 import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { copyFile, cp, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   DEFAULT_DRIVER_TIMEOUT_MS,
   DEFAULT_PACKAGED_TIMEOUT_MS,
+  DEFAULT_SOURCE_TIMEOUT_MS,
   appendLimited,
   createIsolation,
   createTemporaryRoot,
@@ -29,6 +31,8 @@ import {
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const supportDir = join(scriptDir, 'packaged-security');
+const source = process.argv[2] === '--source';
+const suite = source ? 'source-security' : 'packaged-security';
 
 let total = 0;
 const replacements = [];
@@ -179,9 +183,74 @@ async function cleanup() {
   }
 }
 
-try {
+async function runDriver(command, args, options) {
+  const resultFile = join(options.isolation.root, 'result.json');
+  const run = await runProcess(command, [...args, '--disable-background-networking', '--disable-breakpad'], {
+    cwd: options.cwd,
+    env: {
+      ...options.isolation.env,
+      OMGUI_SECURITY_ROOT: options.isolation.root,
+      OMGUI_SECURITY_RESULT: resultFile,
+      OMGUI_SECURITY_PROBE_PRELOAD: join(supportDir, 'probe-preload.cjs'),
+      ...options.env,
+    },
+    timeoutMs: options.timeoutMs,
+    name: 'Electron security driver',
+  });
+  const result = parseDriverResult(resultFile);
+  let emittedFailure = false;
+  if (result && Array.isArray(result.checks)) {
+    for (const entry of result.checks) {
+      if (!entry || typeof entry.check !== 'string') continue;
+      const extra = entry.message ? { message: entry.message } : {};
+      const status = entry.status === 'passed' ? 'passed' : 'failed';
+      report(entry.check, status, extra);
+      if (status !== 'passed') emittedFailure = true;
+    }
+  }
+  if (!result) {
+    const detail = tailText(redactText(`${run.stderr}\n${run.stdout}`, replacements));
+    throw new Error(`Electron security driver exited without a report (${run.code ?? run.signal})${detail ? `: ${detail}` : ''}`);
+  }
+  try {
+    validateDriverResult(result);
+  } catch (error) {
+    failureReported = emittedFailure;
+    throw error;
+  }
+  if (run.code !== 0) {
+    failureReported = emittedFailure;
+    throw new Error(`Electron security driver failed (${run.code ?? run.signal})`);
+  }
+}
+
+async function verifySource() {
+  const desktop = resolve(scriptDir, '..');
+  const main = join(desktop, 'dist', 'main.cjs');
+  for (const file of [main, join(desktop, 'native', 'omgui_app.node')]) {
+    if (!existsSync(file)) throw new Error('Build the desktop and its native addon before running the source security checks');
+  }
+  replacements.push([desktop, '<desktop>']);
+  tempRoot = await createTemporaryRoot();
+  replacements.push([tempRoot, '<isolated>']);
+  xvfb = await ensureDisplay({ platform: process.platform });
+  const isolation = await createIsolation(tempRoot, { name: 'source', platform: process.platform, display: xvfb.display });
+  assertIsolation(isolation, tempRoot, 'Source');
+  report('harness.isolation', 'passed');
+  currentCheck = 'driver.run';
+  const entry = join(isolation.root, 'app');
+  await mkdir(entry);
+  await copyFile(join(supportDir, 'driver.mjs'), join(entry, 'driver.mjs'));
+  await writeFile(join(entry, 'package.json'), JSON.stringify({ name: 'omgui', main: 'driver.mjs' }));
+  await runDriver(createRequire(import.meta.url)('electron'), [entry, '--omgui-fast-refresh'], {
+    isolation, cwd: desktop, timeoutMs: DEFAULT_SOURCE_TIMEOUT_MS,
+    env: { OMGUI_SECURITY_SOURCE: '1', OMGUI_SECURITY_APP_MAIN: main },
+  });
+}
+
+async function verifyPackaged() {
   if (process.argv.length !== 3) {
-    throw new Error('Usage: node desktop/build/packaged-security.mjs <absolute path to extracted omgui[.exe]>');
+    throw new Error('Usage: node desktop/build/packaged-security.mjs <absolute path to extracted omgui[.exe]> | --source');
   }
   const executable = validateExecutablePath(process.argv[2], process.platform);
   const app = await inspectPackagedApp(executable, process.platform);
@@ -217,45 +286,13 @@ try {
       '--entitlements', join(scriptDir, 'entitlements', 'app.plist'), driverRoot,
     ], { stdio: ['ignore', 'ignore', 'pipe'] });
   }
-  const resultFile = join(driverIsolation.root, 'result.json');
-  const driverEnv = {
-    ...driverIsolation.env,
-    OMGUI_SECURITY_ROOT: driverIsolation.root,
-    OMGUI_SECURITY_APP_MAIN: join(driverApp, app.manifest.main),
-    OMGUI_SECURITY_EXPECTED_URL: expectedRendererUrl(driverApp),
-    OMGUI_SECURITY_RESULT: resultFile,
-    OMGUI_SECURITY_PROBE_PRELOAD: join(supportDir, 'probe-preload.cjs'),
-  };
-  const driverRun = await runProcess(
-    join(driverRoot, app.launcher),
-    ['--disable-background-networking', '--disable-breakpad'],
-    { cwd: driverRoot, env: driverEnv, timeoutMs: DEFAULT_DRIVER_TIMEOUT_MS, name: 'Electron security driver' },
-  );
-  const result = parseDriverResult(resultFile);
-  let emittedFailure = false;
-  if (result && Array.isArray(result.checks)) {
-    for (const entry of result.checks) {
-      if (!entry || typeof entry.check !== 'string') continue;
-      const extra = entry.message ? { message: entry.message } : {};
-      const status = entry.status === 'passed' ? 'passed' : 'failed';
-      report(entry.check, status, extra);
-      if (status !== 'passed') emittedFailure = true;
-    }
-  }
-  if (!result) {
-    const detail = tailText(redactText(`${driverRun.stderr}\n${driverRun.stdout}`, replacements));
-    throw new Error(`Electron security driver exited without a report (${driverRun.code ?? driverRun.signal})${detail ? `: ${detail}` : ''}`);
-  }
-  try {
-    validateDriverResult(result);
-  } catch (error) {
-    failureReported = emittedFailure;
-    throw error;
-  }
-  if (driverRun.code !== 0) {
-    failureReported = emittedFailure;
-    throw new Error(`Electron security driver failed (${driverRun.code ?? driverRun.signal})`);
-  }
+  await runDriver(join(driverRoot, app.launcher), [], {
+    isolation: driverIsolation, cwd: driverRoot, timeoutMs: DEFAULT_DRIVER_TIMEOUT_MS,
+    env: {
+      OMGUI_SECURITY_APP_MAIN: join(driverApp, app.manifest.main),
+      OMGUI_SECURITY_EXPECTED_URL: expectedRendererUrl(driverApp),
+    },
+  });
 
   currentCheck = 'packaged.launch';
   await verifyPackagedLaunch(
@@ -265,6 +302,10 @@ try {
     (name, status, extra) => report(name, status, extra),
     stage => { currentCheck = stage; },
   );
+}
+
+try {
+  await (source ? verifySource() : verifyPackaged());
 } catch (error) {
   failure = error;
 } finally {
@@ -281,14 +322,14 @@ if (failure) {
   const message = failure instanceof Error ? failure.message : String(failure);
   if (!failureReported) report(currentCheck, 'failed', { message });
   console.log(JSON.stringify({
-    check: 'packaged-security',
+    check: suite,
     status: 'failed',
     message: redactText(message, replacements),
   }));
   process.exitCode = 1;
 } else {
   console.log(JSON.stringify({
-    check: 'packaged-security',
+    check: suite,
     status: 'passed',
     platform: process.platform,
     checks: total,
