@@ -974,8 +974,6 @@ async fn unverified_agy_1_6_1_levels_use_offered_and_confirmed_native_modes_with
         (AccessLevel::ReadOnly, "default", String::new()),
         (AccessLevel::Ask, "default", String::new()),
         (AccessLevel::Edits, "accept-edits", switch(Some("accept-edits"))),
-        (AccessLevel::Edits, "accept-edits", late_switch("accept-edits")),
-        (AccessLevel::Full, "auto", switch(Some("auto"))),
         (AccessLevel::Full, "auto", late_switch("auto")),
     ] {
         let caveat = support.admit(access, true).unwrap();

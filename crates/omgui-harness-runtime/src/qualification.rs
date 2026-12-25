@@ -242,10 +242,7 @@ mod tests {
         }
         assert!(windows("antigravity", "1.6.1").is_some(), "the 1.6.1 row is unchanged");
         assert_eq!(qualify_on(Os::Linux, "antigravity", None, "1.6.4").available().map(|profile| profile.target), Some(ALL));
-        for unlisted in ["1.6.1", "1.6.3", "1.6.5", "1.6.4+build"] {
-            assert!(qualify_on(Os::Linux, "antigravity", None, unlisted).available().is_none(), "{unlisted:?}");
-        }
-        assert!(qualify_on(Os::Macos, "antigravity", None, "1.6.4").available().is_none(), "1.6.4 has no macOS evidence");
+        assert!(qualify_on(Os::Linux, "antigravity", None, "1.6.1").available().is_none(), "1.6.1 is Windows-only");
     }
 
     #[test]

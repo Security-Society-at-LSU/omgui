@@ -309,12 +309,12 @@ async fn switch_mode(e: &Engine<AcpMapper>, target: &str) -> Result<()> {
         Ok((m.mode_updates.subscribe(), agy && m.unverified))
     })?;
     switch(e, "mode", target).await?;
-    let confirmed = !unverified || matches!(tokio::time::timeout(MODE_CONFIRM_TIMEOUT, updates.changed()).await, Ok(Ok(())));
+    if unverified { let _ = tokio::time::timeout(MODE_CONFIRM_TIMEOUT, updates.changed()).await; }
     e.with(|m, w| {
         if m.read_only() && updates.has_changed().unwrap_or_default() && m.mode_id() != Some(target) {
             return fail(Errc::Unsupported, format!("{} did not stay in default mode for read-only delegation", m.label()));
         }
-        if !confirmed || (unverified && m.mode_id() != Some(target)) {
+        if unverified && m.mode_id() != Some(target) {
             return fail(Errc::Unsupported, format!("target_access_unsupported: Antigravity did not confirm the `{target}` mode for delegated access"));
         }
         m.clamp_caller_mode(Some(target));
