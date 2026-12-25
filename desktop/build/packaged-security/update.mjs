@@ -19,7 +19,7 @@ import {
 import { join, posix, relative, win32 } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-export const DEFAULT_UPDATE_TIMEOUT_MS = 60_000;
+export const DEFAULT_UPDATE_TIMEOUT_MS = 180_000;
 export const UPDATE_PROBE_MARKER = 'update-probe-marker.json';
 export const UPDATE_ALTERED_PATH = join('resources', 'app', 'dist', 'preload.cjs');
 export const UPDATE_INCOMPLETE_PATH = join('resources', 'app', 'LICENSE-omp');

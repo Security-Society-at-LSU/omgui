@@ -114,7 +114,7 @@ async function verifyPackagedLaunch(app, env, platform, onPass, setStage, names 
   child.once('error', error => { spawnError = error; });
   const outputs = nativeOutputPaths(env);
   const diagnosticPath = join(outputs.dataDir, 'startup-diagnostic.json');
-  const deadline = Date.now() + DEFAULT_PACKAGED_TIMEOUT_MS;
+  const deadline = Date.now() + (names.timeoutMs ?? DEFAULT_PACKAGED_TIMEOUT_MS);
   let nativePassed = false;
   let nativeFiles = [];
   let rendererProcesses = null;
@@ -244,7 +244,7 @@ async function verifyPackagedUpdateRefusal(app, platform, seed, env, { name: che
       else report(name, status, extra);
     },
     stage => { currentCheck = stage; },
-    { launch: null, native: null, window: checkName, stage: checkName },
+    { launch: null, native: null, window: checkName, stage: checkName, timeoutMs: DEFAULT_UPDATE_TIMEOUT_MS },
   );
   if (!ready) throw new Error('The packaged application did not reach its ready state');
   if (!output.includes(refusal)) {
