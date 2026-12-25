@@ -288,7 +288,11 @@ pub(crate) fn verify_payload(staged: &Staged) -> Result<()> {
     let format = staged.format()?;
     let payload = staged.payload();
     let actual = tree(&payload).map_err(|e| omgui_util_api::error::err(Errc::Corrupt, format!("staged payload {} cannot be checked: {e}", payload.display())))?;
-    let expected = unpack::expected_tree(format, &staged.artifact())?;
+    let (expected, digest) = unpack::expected_tree(format, &staged.artifact())?;
+    let (digest, recorded) = (hex::encode(digest), staged.manifest.sha256.to_ascii_lowercase());
+    if digest != recorded {
+        return Err(mismatch("sha256", &recorded, &digest));
+    }
     let differs = |rel: &Path, why: &str| omgui_util_api::error::err(Errc::Corrupt, format!("staged payload {} {why}", rel.display()));
     for (rel, want) in &expected {
         match actual.get(rel) {
@@ -353,3 +357,6 @@ pub fn parse_public_key(key_hex: &str) -> Result<VerifyingKey> {
         .map_err(|b: Vec<u8>| invalid(format!("{} bytes, expected 32", b.len())))?;
     VerifyingKey::from_bytes(&bytes).map_err(|e| invalid(e.to_string()))
 }
+
+#[cfg(test)]
+mod tests;

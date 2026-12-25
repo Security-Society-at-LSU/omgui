@@ -3,7 +3,7 @@ use omgui_util_api::error::{Context, Errc, Error, Result};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -13,9 +13,22 @@ pub(crate) enum Entry {
     Symlink(PathBuf),
 }
 
-pub(crate) fn expected_tree(format: ArchiveFormat, artifact: &Path) -> Result<BTreeMap<PathBuf, Entry>> {
+struct Hashed {
+    file: fs::File,
+    hasher: Sha256,
+}
+
+impl Read for Hashed {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+pub(crate) fn expected_tree(format: ArchiveFormat, artifact: &Path) -> Result<(BTreeMap<PathBuf, Entry>, [u8; 32])> {
     let mut tree = BTreeMap::new();
-    let mut file = fs::File::open(artifact).context(artifact.display())?;
+    let mut source = Hashed { file: fs::File::open(artifact).context(artifact.display())?, hasher: Sha256::new() };
     let add = |tree: &mut BTreeMap<PathBuf, Entry>, rel: PathBuf, entry: Entry| {
         for parent in rel.ancestors().skip(1).filter(|p| !p.as_os_str().is_empty()) {
             tree.insert(parent.to_owned(), Entry::Dir);
@@ -26,7 +39,7 @@ pub(crate) fn expected_tree(format: ArchiveFormat, artifact: &Path) -> Result<BT
     match format {
         ArchiveFormat::TarGz | ArchiveFormat::NpmTarball => {
             let strip = usize::from(format == ArchiveFormat::NpmTarball);
-            let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(io::BufReader::new(file)));
+            let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(io::BufReader::new(&mut source)));
             for entry in archive.entries().context(&at)? {
                 let mut entry = entry.context(&at)?;
                 let raw = entry.path().context(&at)?.into_owned();
@@ -58,7 +71,9 @@ pub(crate) fn expected_tree(format: ArchiveFormat, artifact: &Path) -> Result<BT
         }
         ArchiveFormat::Zip => {
             let zip_err = |e: zip::result::ZipError| omgui_util_api::error::err(Errc::Corrupt, format!("archive: {e}"));
-            let mut archive = zip::ZipArchive::new(io::BufReader::new(file)).map_err(zip_err)?;
+            io::copy(&mut source, &mut io::sink()).context(&at)?;
+            source.file.rewind().context(&at)?;
+            let mut archive = zip::ZipArchive::new(io::BufReader::new(&source.file)).map_err(zip_err)?;
             for index in 0..archive.len() {
                 let mut entry = archive.by_index(index).map_err(zip_err)?;
                 let shown = entry.name().map_err(zip_err)?.into_owned();
@@ -78,11 +93,14 @@ pub(crate) fn expected_tree(format: ArchiveFormat, artifact: &Path) -> Result<BT
         }
         ArchiveFormat::Raw => {
             let name = artifact.file_name().ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, format!("{} has no file name", artifact.display())))?;
-            let leaf = file_entry(&mut file, 0o755, &name.to_string_lossy())?;
+            let leaf = file_entry(&mut source, 0o755, &name.to_string_lossy())?;
             add(&mut tree, PathBuf::from(name), leaf);
         }
     }
-    Ok(tree)
+    if format != ArchiveFormat::Zip {
+        io::copy(&mut source, &mut io::sink()).context(&at)?;
+    }
+    Ok((tree, source.hasher.finalize().into()))
 }
 
 fn file_entry(data: &mut dyn Read, mode: u32, shown: &str) -> Result<Entry> {
