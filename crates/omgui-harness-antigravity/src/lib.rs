@@ -168,18 +168,16 @@ mod version_tests {
             assert_eq!(version.is_some_and(usage_verified), automatic, "{version:?}");
         }
         assert!(check_version(Some("1.6.4"), true).is_ok(), "1.6.4 is delegable on every OS");
-        for os in [qualification::Os::Windows, qualification::Os::Linux] {
+        for os in [qualification::Os::Windows, qualification::Os::Linux, qualification::Os::Macos] {
             let support = support(os, "1.6.4");
             assert_eq!(support.status(AccessLevel::ReadOnly), &LevelStatus::Verified, "{os:?}");
             assert_eq!(support.admit(AccessLevel::Full, false).unwrap(), None, "{os:?}");
         }
-        for os in [qualification::Os::Macos, qualification::Os::Other] {
-            assert!(qualification::qualify_on(os, HARNESS, None, "1.6.4").available().is_none(), "{os:?}");
-            for level in AccessLevel::ALL {
-                assert!(!matches!(support(os, "1.6.4").status(level), LevelStatus::Verified), "{os:?} {level:?}");
-            }
+        assert!(qualification::qualify_on(qualification::Os::Other, HARNESS, None, "1.6.4").available().is_none());
+        for level in AccessLevel::ALL {
+            assert!(!matches!(support(qualification::Os::Other, "1.6.4").status(level), LevelStatus::Verified), "{level:?}");
         }
-        let qualified = matches!(qualification::Os::current(), qualification::Os::Windows | qualification::Os::Linux);
+        let qualified = qualification::Os::current() != qualification::Os::Other;
         assert_eq!(verified("1.6.4"), qualified, "1.6.4 policy qualification follows the current OS");
         assert_eq!(usage_verified("1.6.4"), qualified, "1.6.4 usage qualification follows the current OS");
     }

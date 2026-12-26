@@ -59,6 +59,7 @@ static SHIPPED: &[Profile] = &[
     Profile { harness: "antigravity", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.6.1")), target: &[AccessLevel::Edits, AccessLevel::Full], caller: true, auto_approval: true, usage: true, evidence: "#893/#1136 (Windows)" },
     Profile { harness: "antigravity", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.6.4")), target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893/#1136 (Windows)" },
     Profile { harness: "antigravity", agent: None, os: Os::Linux, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.6.4")), target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (Linux)" },
+    Profile { harness: "antigravity", agent: None, os: Os::Macos, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.6.4")), target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (MacOS)" },
 ];
 
 fn display_harness(harness: &str) -> &str {
@@ -241,8 +242,10 @@ mod tests {
             assert!(matches!(qualify_on(Os::Windows, "antigravity", None, unlisted), Qualification::Unavailable(_)), "{unlisted:?}");
         }
         assert!(windows("antigravity", "1.6.1").is_some(), "the 1.6.1 row is unchanged");
-        assert_eq!(qualify_on(Os::Linux, "antigravity", None, "1.6.4").available().map(|profile| profile.target), Some(ALL));
-        assert!(qualify_on(Os::Linux, "antigravity", None, "1.6.1").available().is_none(), "1.6.1 is Windows-only");
+        for os in [Os::Linux, Os::Macos] {
+            assert_eq!(qualify_on(os, "antigravity", None, "1.6.4").available().map(|profile| profile.target), Some(ALL), "{os:?}");
+            assert!(qualify_on(os, "antigravity", None, "1.6.1").available().is_none(), "1.6.1 is Windows-only, not {os:?}");
+        }
     }
 
     #[test]
