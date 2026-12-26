@@ -62,7 +62,7 @@ import {UsageSummary, UsagePanel} from '../../features/usage/renderer/wiring';
 import {UpdatesButton, UpdatesPanel} from '../../features/updates/renderer/wiring';
 import {ProcessManagerTile} from '../../features/process-manager/renderer/wiring';
 import {
-  SurfaceReference, PreviewScope, SurfaceGallery, useSurfaceWorkspace, ChatSurfaces, turnSurfaceReferences,
+  SurfaceReference, PreviewScope, SurfaceGallery, WebLink, useSurfaceWorkspace, ChatSurfaces, turnSurfaceReferences,
 } from '../../features/surfaces/renderer/wiring';
 import {useCompact, useTabletSidebar} from '../../ui/responsive';
 import {ProjectMenu, NewProjectDialog, ProjectActionDialog, ProjectsScreen, provideProjects, useNewProject} from '../../features/projects/renderer/wiring';
@@ -118,7 +118,7 @@ const slots = {
   FullOutputAction, ImageInspector, ExtensionSlot, LiveVoice, codeFences: mermaidFences, MessageContent,
   MobileChanges, MobileHost, MobileNav, ModelRoles, NotesPanel, PreviewScope, ProjectActionDialog, ProjectFileLink,
   SessionActionDialog, SessionControls, SheetTitle, SurfaceGallery, SurfaceReference, TerminalView,
-  ThemeAppearance, ToolPreview, ToolsPanel, UpdatesButton, UsageSummary, VoiceHistory, WebAppPanel,
+  ThemeAppearance, ToolPreview, ToolsPanel, UpdatesButton, UsageSummary, VoiceHistory, WebAppPanel, WebLink,
 };
 
 const providers = [

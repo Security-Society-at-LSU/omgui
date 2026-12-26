@@ -15,6 +15,7 @@ export const PreviewScope = createContext('');
 
 const MAX_IN_FLIGHT = 2;
 const MAX_CACHE = 64;
+const URL_SETTLE_MS = 300;
 const cache = new Map<string, SurfacePreview | null>();
 const pending = new Map<string, Promise<SurfacePreview | null>>();
 const queue: Array<() => void> = [];
@@ -69,7 +70,7 @@ export function SurfaceReference({session, target, description, fallback, classN
   const key = `${session}\0${scope}\0${kind}\0${value}`;
   const element = useRef<HTMLSpanElement>(null);
   const [preview, setPreview] = useState<SurfacePreview | null | undefined>(() => (enabled ? getCachedPreview(key) : undefined));
-  const [opened, setOpened] = useState<string>();
+  const [opened, setOpened] = useState<{key: string; uri: string}>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const type = cardKind(target);
@@ -82,21 +83,26 @@ export function SurfaceReference({session, target, description, fallback, classN
     const view = node?.ownerDocument.defaultView;
     if (!view || !node) return;
     let disposed = false;
-    const observer = new view.IntersectionObserver(([entry]) => {
-      if (!entry?.isIntersecting) return;
-      observer.disconnect();
+    let settle: number | undefined;
+    const load = () => {
       void thumbnail(key, session, {kind, value}).then(result => {
         if (!disposed) setPreview(result);
       }, () => { if (!disposed) setPreview(null); });
+    };
+    const observer = new view.IntersectionObserver(([entry]) => {
+      if (!entry?.isIntersecting) return;
+      observer.disconnect();
+      if (kind === 'url') settle = view.setTimeout(load, URL_SETTLE_MS);
+      else load();
     }, {rootMargin: '400px'});
     observer.observe(node);
-    return () => { disposed = true; observer.disconnect(); };
+    return () => { disposed = true; view.clearTimeout(settle); observer.disconnect(); };
   }, [enabled, key, kind, session, value]);
 
   if (!enabled || !navigation) return fallback;
-  if (preview === null && fallback !== undefined) return fallback;
   if (optional && !preview) return <Text type="inherit" ref={element}>{fallback}</Text>;
-  const uri = opened ?? preview?.uri ?? (kind === 'surface' ? value : undefined);
+  if (preview === null && fallback !== undefined) return fallback;
+  const uri = (opened?.key === key ? opened.uri : undefined) ?? preview?.uri ?? (kind === 'surface' ? value : undefined);
   const name = kind === 'url' ? new URL(value).host : kind === 'surface' ? description || value : value.split(/[/\\]/).at(-1) || value;
   const open = async () => {
     if (busy) return;
@@ -108,7 +114,7 @@ export function SurfaceReference({session, target, description, fallback, classN
       if (!selected) return;
       cache.delete(key);
       if (!element.current) return;
-      setOpened(selected);
+      setOpened({key, uri: selected});
       navigation.reveal(session, selected);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : 'Could not open this surface.');

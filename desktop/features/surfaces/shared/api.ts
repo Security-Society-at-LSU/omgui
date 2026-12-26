@@ -144,7 +144,10 @@ export const surfaceGestures = {
     'surfacesOpenUrl', 'surfacesOpenInBrowser', 'surfacesOpenFile', 'surfacesOpenSessionFile', 'surfacesConnect', 'surfacesOpenAvailable',
     'surfacesClose', 'surfacesSetCapture', 'surfacesOpenLink',
   ],
-  chat: ['surfacesOpenSessionFile'],
+  chat: ['surfacesOpenSessionFile', 'surfacesOpenInBrowser'],
+  session: ['surfacesOpenInBrowser'],
+  agents: ['surfacesOpenInBrowser'],
+  peers: ['surfacesOpenInBrowser'],
 } as const;
 
 export function imageSurfaceTarget(src: string) {

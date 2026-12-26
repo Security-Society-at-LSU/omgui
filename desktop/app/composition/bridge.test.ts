@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 import { mock, test } from 'node:test';
 import { RENDERER_URL_ARG, SESSION_CHANGES_CHANNEL } from './ipc';
-import { createFastRefreshBridge, createOmguiBridge, createSessionChangesBridge, shouldExposeOmguiBridge } from './bridge';
+import {createFastRefreshBridge, createOmguiBridge, createSessionChangesBridge, shouldExposeOmguiBridge } from './bridge';
+import {allowsDetachedGesture} from './detachedGestures';
 
 const rendererURL = 'file:///desktop/dist/renderer/index.html';
 const trustedArgv = [`${RENDERER_URL_ARG}${rendererURL}`];
@@ -521,4 +522,15 @@ test('disposing a session subscription suppresses its late initial reply', async
   assert.deepEqual(disposed, []);
   assert.deepEqual(seen, [snapshot]);
   stop();
+});
+
+test('detached chat tiles can open web links in the browser, ungranted tiles cannot', () => {
+  assert.equal(allowsDetachedGesture('chat', 'surfacesOpenInBrowser'), true);
+  for (const tile of ['surfaces', 'session', 'agents', 'peers']) {
+    assert.equal(allowsDetachedGesture(tile, 'surfacesOpenInBrowser'), true, tile);
+  }
+  assert.equal(allowsDetachedGesture('files', 'surfacesOpenInBrowser'), false);
+  assert.equal(allowsDetachedGesture('terminal', 'surfacesOpenInBrowser'), false);
+  assert.equal(allowsDetachedGesture('tools', 'surfacesOpenInBrowser'), false);
+  assert.equal(allowsDetachedGesture('process-manager', 'surfacesOpenInBrowser'), false);
 });
