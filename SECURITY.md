@@ -4,7 +4,11 @@
 
 Do not open a public issue, pull request or discussion for a suspected vulnerability. Keep sensitive findings, reproductions, credentials and raw logs out of public issues and out of this repository.
 
-GitHub private vulnerability reporting is currently disabled for this repository. No security email address or separate public intake route is published; do not guess or use an unlisted contact. Until private vulnerability reporting is enabled, share reports only through a private maintainer channel and notify the security owner, @MrGreenGaming14. Enabling GitHub private vulnerability reporting and updating this section is owned by @MrGreenGaming14.
+Report it privately through GitHub: open the repository's **Security** tab and choose **Report a vulnerability**, or go straight to the [private report form](https://github.com/Security-Society-at-LSU/omgui/security/advisories/new). You need a GitHub account. Only you, the repository's administrators and anyone they add can see the report.
+
+Include the affected version or commit, your operating system, what an attacker could do, and the steps to reproduce it. Leave out real credentials and other people's data.
+
+No security email address or other intake route is published; do not guess or use an unlisted contact. @MrGreenGaming14 owns security triage and keeps private vulnerability reporting enabled.
 
 ## Triage and severity
 
