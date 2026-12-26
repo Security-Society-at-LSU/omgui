@@ -19,12 +19,28 @@ class ArchiveMetadataTests(unittest.TestCase):
                 self.assertEqual(env, {key: os.pathsep.join(('host', 'existing'))})
 
     def test_each_runner_gets_its_own_pinned_omp_binary(self):
-        self.assertEqual(omp_asset('Linux', 'x86_64')[0], 'omp-linux-x64')
-        self.assertEqual(omp_asset('Windows', 'AMD64')[0], 'omp-windows-x64.exe')
-        self.assertEqual(omp_asset('Darwin', 'arm64')[0], 'omp-darwin-arm64')
+        platforms = (('Linux', 'x86_64', 'omp-linux-x64'),
+                     ('Windows', 'AMD64', 'omp-windows-x64.exe'),
+                     ('Darwin', 'arm64', 'omp-darwin-arm64'))
+        for version in ci_backend.OMP_ASSETS:
+            for system, machine, name in platforms:
+                with self.subTest(version=version, system=system):
+                    asset, digest = omp_asset(version, system, machine)
+                    self.assertEqual(asset, name)
+                    self.assertEqual(len(digest), 64)
         for system, machine in (('Darwin', 'x86_64'), ('Linux', 'aarch64')):
-            with self.assertRaisesRegex(ValueError, f'No pinned OMP binary for {system} {machine}'):
-                omp_asset(system, machine)
+            with self.assertRaisesRegex(ValueError, f'No pinned OMP 19.0.0 binary for {system} {machine}'):
+                omp_asset('19.0.0', system, machine)
+
+    def test_omp_smoke_runs_the_bridge_always_and_the_loa_test_only_with_its_package(self):
+        calls = []
+        with patch.object(ci_backend, 'omp_smoke', side_effect=lambda *args: calls.append(args[3:])):
+            ci_backend.run_omp_smoke(Path('bundle'), ('nextest',), {}, {'packages': ['omgui-app']})
+            self.assertEqual([call[0] for call in calls], ['19.0.0'])
+            calls.clear()
+            ci_backend.run_omp_smoke(Path('bundle'), ('nextest',), {}, {'packages': ['omgui-harness-omp']})
+            self.assertEqual([call[0] for call in calls], ['19.0.0', '19.1.1', '19.8.14'])
+            self.assertTrue(all(call[1] == 'omgui-harness-omp' for call in calls[1:]))
 
     def test_go_setup_only_changes_the_backend_archive_not_rust_artifacts(self):
         rust = import_module('ci-rust')

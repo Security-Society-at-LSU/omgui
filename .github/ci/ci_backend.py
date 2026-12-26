@@ -16,18 +16,29 @@ ROOT = Path(__file__).resolve().parents[2]
 ARCHIVE = 'backend.tar.zst'
 NEXTEST_ZIP = 'backend-nextest.zip'
 NEXTEST_BIN = 'cargo-nextest.exe' if os.name == 'nt' else 'cargo-nextest'
-OMP_RELEASE = 'https://github.com/can1357/oh-my-pi/releases/download/v19.0.0'
 OMP_ASSETS = {
-    ('Windows', 'AMD64'): ('omp-windows-x64.exe', '36ac685c7b932f4bb81ccc5a7116abee90575d32110e74dd2a066e082690d941'),
-    ('Linux', 'x86_64'): ('omp-linux-x64', 'c7cc5c8d505053c8ffaf180417e5d5c781235b9d936f286810560151120109bf'),
-    ('Darwin', 'arm64'): ('omp-darwin-arm64', 'a5ee90b2ffcc0c1f031dbd4bedd4ff8e0c884ec8e69b700f4c5d76a1eae89daf'),
+    '19.0.0': {
+        ('Windows', 'AMD64'): ('omp-windows-x64.exe', '36ac685c7b932f4bb81ccc5a7116abee90575d32110e74dd2a066e082690d941'),
+        ('Linux', 'x86_64'): ('omp-linux-x64', 'c7cc5c8d505053c8ffaf180417e5d5c781235b9d936f286810560151120109bf'),
+        ('Darwin', 'arm64'): ('omp-darwin-arm64', 'a5ee90b2ffcc0c1f031dbd4bedd4ff8e0c884ec8e69b700f4c5d76a1eae89daf'),
+    },
+    '19.1.1': {
+        ('Windows', 'AMD64'): ('omp-windows-x64.exe', '4e18f472975bb87f9b1992f1d5981b9a1403fd559cdb3eb96f1f1a7d709096ef'),
+        ('Linux', 'x86_64'): ('omp-linux-x64', '04e9490f9394da6d6804474cc2e41eb3d18f8e26215df4b34bdd4ad4c0d8a401'),
+        ('Darwin', 'arm64'): ('omp-darwin-arm64', 'd5a3324acd98375a01698a1b0c018be48caed2956c8aa9044ad137fe43bc0400'),
+    },
+    '19.8.14': {
+        ('Windows', 'AMD64'): ('omp-windows-x64.exe', '39960c219654fc6f524d97d54120c58e21710af6ce16b7c6066ef4edb5fa8872'),
+        ('Linux', 'x86_64'): ('omp-linux-x64', '91383cac9bee60ff5c4c8434a4121766828c4b1e2639c5ef4e0a85637c6a725a'),
+        ('Darwin', 'arm64'): ('omp-darwin-arm64', '47c2af460568b8cab892eae098e7580044b381178ff5e7bf6176e1ae2679dc8d'),
+    },
 }
 
 
-def omp_asset(system, machine):
-    if asset := OMP_ASSETS.get((system, machine)):
+def omp_asset(version, system, machine):
+    if asset := OMP_ASSETS.get(version, {}).get((system, machine)):
         return asset
-    raise ValueError(f'No pinned OMP binary for {system} {machine}')
+    raise ValueError(f'No pinned OMP {version} binary for {system} {machine}')
 
 
 def runtime_paths(requirements):
@@ -127,21 +138,32 @@ def check_archive_metadata(root, cargo, binaries):
     check_build_paths(root / 'target', binaries)
 
 
-def run_omp_smoke(bundle, run, env):
-    asset, expected = omp_asset(platform.system(), platform.machine())
-    exe = bundle / ('omp.exe' if os.name == 'nt' else 'omp')
+def omp_smoke(bundle, run, env, version, package, test, name):
+    asset, expected = omp_asset(version, platform.system(), platform.machine())
+    exe = bundle / f"omp-{version}{'.exe' if os.name == 'nt' else ''}"
     subprocess.run(('curl', '--fail', '--silent', '--show-error', '--location', '--retry', '3',
-                    f'{OMP_RELEASE}/{asset}', '-o', exe), check=True)
+                    f'https://github.com/can1357/oh-my-pi/releases/download/v{version}/{asset}', '-o', exe), check=True)
     with exe.open('rb') as stream:
         if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:
             raise ValueError(f'OMP archive fixture checksum mismatch: {asset}')
     exe.chmod(0o755)
     start = monotonic()
     proc = subprocess.run((*run, '--run-ignored', 'only', '--no-tests', 'fail', '-E',
-                          'package(=omgui-app) & test(=bridge::tests::real_omp_rpc_smoke)'),
+                          f'package(={package}) & test(={test})'),
                           env={**env, 'OMGUI_TEST_OMP': str(exe)})
-    report('cargo:omgui-app:real_omp_rpc_smoke', 'passed' if not proc.returncode else 'failed', (monotonic() - start) * 1000)
+    report(name, 'passed' if not proc.returncode else 'failed', (monotonic() - start) * 1000)
     proc.check_returncode()
+
+
+def run_omp_smoke(bundle, run, env, plan):
+    omp_smoke(bundle, run, env, '19.0.0', 'omgui-app', 'bridge::tests::real_omp_rpc_smoke',
+              'cargo:omgui-app:real_omp_rpc_smoke')
+    packages = plan['packages']
+    if packages != 'all' and 'omgui-harness-omp' not in packages:
+        return
+    for version in ('19.1.1', '19.8.14'):
+        omp_smoke(bundle, run, env, version, 'omgui-harness-omp', 'session::tests::real_omp_keeps_every_loa_tool_directly_callable',
+                  f'cargo:omgui-harness-omp:real_omp_keeps_every_loa_tool_directly_callable:omp-{version}')
 
 
 def passed_binaries(events, stage, observe=None):
@@ -192,7 +214,7 @@ def run_stage(run, stage, plan, bundle, env, workspace, builds):
     if result.returncode:
         raise SystemExit(result.returncode)
     if unit and plan['omp']:
-        run_omp_smoke(bundle, run, env)
+        run_omp_smoke(bundle, run, env, plan)
     if unit:
         passed.update(empty_units(workspace, builds, passed, env))
     record(passed)
