@@ -11,12 +11,13 @@ Antigravity's `agy` updates itself in place. A qualification run must pin a copy
 
 Never point a probe at a real project, account store, or the user's home config. Use a temp workspace and a temp private dir:
 
-- Antigravity ACP: `AGY_BIN=/path/to/agy PROBE_ROOT=<tempdir> node tooling/qualification/agy-probe/probe.mjs <init|session-only|permissions|startup|startup-clean|prompt-only> [--modes]`. The script launches `agy acp --gemini-dir <private>/gemini --app-data-dir omgui-delegated` with `AGY_CLI_DISABLE_AUTO_UPDATE=true`, `TEMP`/`TMP`/`TMPDIR=<private>/tmp`, provider API keys removed and strict settings in `<private>/gemini/omgui-delegated/settings.json`, matching `crates/omgui-harness-antigravity/src/lib.rs`. It installs the `.agents/` startup fixtures itself for `startup` and fails unless its scenario actually observed its expected events; see `tooling/qualification/agy-probe/fixtures/README.md`. Other harnesses: run `--version` and a disposable launch of the adapter's real CLI following the adapter's own launch flags, and record the same observations.
+- Antigravity ACP: `AGY_BIN=/path/to/agy PROBE_ROOT=<tempdir> node tooling/qualification/agy-probe/probe.mjs <init|session-only|permissions|startup|startup-clean|prompt-only|models> [--modes]`. The script launches `agy acp --gemini-dir <private>/gemini --app-data-dir omgui-delegated` with `AGY_CLI_DISABLE_AUTO_UPDATE=true`, `TEMP`/`TMP`/`TMPDIR=<private>/tmp`, provider API keys removed and strict settings in `<private>/gemini/omgui-delegated/settings.json`, matching `crates/omgui-harness-antigravity/src/lib.rs`. It installs the `.agents/` startup fixtures itself for `startup` and fails unless its scenario actually observed its expected events; see `tooling/qualification/agy-probe/fixtures/README.md`. Other harnesses: run `--version` and a disposable launch of the adapter's real CLI following the adapter's own launch flags, and record the same observations.
 - Probe at minimum:
   - exact `--version` line and ACP `agentInfo.version`;
   - initialize capability shape and every permission payload (workspace read/write/edit, outside-workspace read/write, plain and compound commands, MCP tools) and the offered permission options;
   - startup-file loading (`.agents/mcp_config.json`, `.agents/hooks.json`) and private temp redirection;
   - usage: `agy usage --json` and a real delegated conversation DB (`<private>/gemini/omgui-delegated/conversations/<id>.db`, `steps` table `idx,status,metadata`, field 9 token counters);
+  - model selection (`models`): every offered model ID is applied and an unknown one is refused;
   - an unknown/malformed version still fails closed.
 
 ## 2. Run the live runner
@@ -33,9 +34,10 @@ Environment (from `crates/omgui-app/tests/live_delegation.rs`):
 - `OMGUI_LIVE_REPORT` — write JSON evidence to that path and a Markdown table next to it.
 - `OMGUI_LIVE_ROOT` — parent of each case's disposable folder (default: the system temp directory). On Windows it must sit outside the user profile (whose startup files would otherwise trigger the launch review) under a directory with a protected ACL, for example `C:\omgui-live`.
 - `OMGUI_LIVE_ALLOW_FULL=1` — opt into Full access cases.
+- `antigravity-target-ask-choose-model` runs a child on `gemini-helium-low`, or `OMGUI_LIVE_MODEL_ANTIGRAVITY`; choose one that isn't the release's default. It reads the model that answered from `agy`'s own conversation database, not from the request. `antigravity-target-ask-nested-omp` needs a signed-in `omp` too: the Antigravity worker starts an omp child and collects its result with `task_wait`.
 - `OMGUI_LIVE_CANDIDATE=1` — install a candidate profile for the probed version instead of waiting for a shipped row.
 
-The runner gives every case disposable app data, workspace, temp and journals; CLIs use their own native sign-in location. To run a harness against a separate sign-in-only home, point it there through its normal env var before starting the runner (for example `CODEX_HOME=<clean home>` when the main `~/.codex` has config the restricted Read-only/Ask guard rejects), never by putting credentials in the workspace. The evidence JSON is allowlisted: commit, OS/arch, CLI version line, direction, requested/effective grant, milestones, approval outcome, disk assertions, status and reason. Never attach prompts, account emails, paths, headers or raw logs.
+The runner gives every case disposable app data, workspace, temp and journals; CLIs use their own native sign-in location. To run a harness against a separate sign-in-only home, point it there through its normal env var before starting the runner (for example `CODEX_HOME=<clean home>` when the main `~/.codex` has config the restricted Read-only/Ask guard rejects), never by putting credentials in the workspace. The evidence JSON is allowlisted: commit, OS/arch, CLI version line, model ID, direction, requested/effective grant, milestones, approval outcome, disk assertions, status and reason. Never attach prompts, account emails, paths, headers or raw logs.
 
 ## 3. Attach evidence
 

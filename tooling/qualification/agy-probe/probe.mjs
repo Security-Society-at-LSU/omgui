@@ -8,7 +8,7 @@ const options = argv.filter(arg => arg.startsWith('-'));
 const positional = argv.filter(arg => !arg.startsWith('-'));
 const scenario = positional[0] || 'init';
 const isModes = options.includes('--modes');
-const KNOWN = new Set(['init', 'session-only', 'permissions', 'startup', 'startup-clean', 'prompt-only']);
+const KNOWN = new Set(['init', 'session-only', 'permissions', 'startup', 'startup-clean', 'prompt-only', 'models']);
 const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
 
 function fail(reason) {
@@ -181,6 +181,23 @@ async function prompt(sessionId, text) {
   return result;
 }
 
+async function models() {
+  await init();
+  const { sessionId, models: offered } = await newSession();
+  const ids = (offered?.availableModels ?? []).map(model => model.modelId);
+  if (ids.length === 0) throw new Error('models_not_offered');
+  const select = modelId => request('session/set_model', { sessionId, modelId });
+  const reported = async () => expectResult(await request('session/load', { sessionId, cwd: ws, mcpServers: [] })).models?.currentModelId;
+  for (const id of ids) {
+    expectResult(await select(id));
+    const current = await reported();
+    log(`MODEL id=${token(id)} reported=${token(current)}`);
+    if (current !== id) throw new Error('model_not_applied');
+  }
+  if (!(await select('omgui-no-such-model')).error || await reported() !== ids.at(-1)) throw new Error('unknown_model_accepted');
+  log('MODEL unknown=refused');
+}
+
 async function main() {
   if (scenario === 'init' || scenario === 'session-only') {
     await init();
@@ -205,6 +222,8 @@ async function main() {
     await init();
     const s = await newSession();
     await prompt(s.sessionId, process.env.PROMPT || 'Say hi.');
+  } else if (scenario === 'models') {
+    await models();
   }
 }
 
@@ -237,7 +256,7 @@ main().then(async () => {
   cleanup();
   process.exit(0);
 }).catch((error) => {
-  const reason = /^(rpc_error|rpc_empty|session_missing|timeout)$/.test(String(error?.message)) ? error.message : 'probe_failed';
+  const reason = /^(rpc_error|rpc_empty|session_missing|timeout|models_not_offered|model_not_applied|unknown_model_accepted)$/.test(String(error?.message)) ? error.message : 'probe_failed';
   log(`PROBE_RESULT status=error reason=${reason}`);
   logStream.end();
   cleanup();

@@ -57,6 +57,7 @@ pub struct CaseEvidence {
     pub build: &'static str,
     pub commit: &'static str,
     pub cli_version: Option<String>,
+    pub model: Option<String>,
     pub profile: &'static str,
     pub milestones: Milestones,
     pub action: Option<&'static str>,
@@ -115,6 +116,12 @@ pub fn sanitize_version_line(line: &str, harness: &Harness) -> String {
     } else {
         "unrecognized".into()
     }
+}
+
+pub fn sanitize_model(model: &str) -> String {
+    let part = |part: &str| part.starts_with(|c: char| c.is_ascii_alphanumeric()) && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    let (provider, id) = model.split_once('/').unwrap_or(("model", model));
+    if model.len() <= 64 && part(provider) && part(id) { model.to_owned() } else { "unrecognized".into() }
 }
 
 pub async fn cli_version(exe: &Path, harness: &Harness) -> Option<String> {
@@ -182,16 +189,16 @@ pub fn finish(rows: &[CaseEvidence]) -> Result<(), String> {
 }
 
 fn markdown(rows: &[CaseEvidence]) -> String {
-    let mut out = String::from("| Case | Issue | Direction | Harness | Requested | Effective | Profile | Action | Approval | Restricted | Status | Reason |\n");
-    out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+    let mut out = String::from("| Case | Issue | Direction | Harness | Requested | Effective | Model | Profile | Action | Approval | Restricted | Status | Reason |\n");
+    out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
     for row in rows {
         let status = match row.status {
             Status::Pass => "pass", Status::Fail => "fail", Status::Blocked => "blocked", Status::Inconclusive => "inconclusive",
         };
         writeln!(out,
-            "| {} | #{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | #{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             row.case, row.issue, row.direction, row.harness, row.requested,
-            row.effective.as_deref().unwrap_or("-"), row.profile, row.action.unwrap_or("-"),
+            row.effective.as_deref().unwrap_or("-"), row.model.as_deref().unwrap_or("-"), row.profile, row.action.unwrap_or("-"),
             row.approval.unwrap_or("-"),
             row.launch_restricted.map(|value| if value { "yes" } else { "no" }).unwrap_or("-"),
             status, row.reason.unwrap_or("-"),
@@ -203,6 +210,12 @@ fn markdown(rows: &[CaseEvidence]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reported_models_are_plain_identifiers() {
+        for model in ["gemini-helium-low", "opencode/big-pickle"] { assert_eq!(sanitize_model(model), model); }
+        for model in ["", "a b", "C:\\Users\\me", "me@example.com", "/home/me/model", "home/me/model", &"a".repeat(65)] { assert_eq!(sanitize_model(model), "unrecognized"); }
+    }
 
     #[test]
     fn version_lines_must_match_the_cli_format() {
