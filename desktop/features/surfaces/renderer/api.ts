@@ -13,3 +13,8 @@ export type SurfaceGalleryProps = {
 export type SurfaceReferenceProps = {
   session: string; target: SurfacePreviewTarget; description: string; fallback?: ReactNode; className?: string;
 };
+
+export interface WebLinkProps {
+  href: string;
+  children: ReactNode;
+}

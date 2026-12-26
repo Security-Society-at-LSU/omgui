@@ -16,6 +16,7 @@ import {parseTranscriptFileLink} from '../../files/shared/api';
 import {groupPreviews, isSettledPreview, mayGroupPreviews, type PreviewItem} from './previewGalleryModel';
 import {imageSurfaceTarget, surfaceTarget} from '../../surfaces/shared/api';
 import {createTranscriptFootnotes} from './transcriptFootnoteModel';
+import {webLinksPlugin} from './webLinkModel';
 
 const SessionContext = createContext<string | undefined>(undefined);
 const FootnoteScopeContext = createContext('');
@@ -150,19 +151,20 @@ function TranscriptMath({value, display}: {value: string; display: 'inline' | 'b
 }
 
 function TranscriptLink({href, children}: {href: string; children: ReactNode}) {
-  const {SurfaceReference, ProjectFileLink} = useSlots();
+  const {SurfaceReference, ProjectFileLink, WebLink} = useSlots();
   const session = useContext(SessionContext);
-  if (!session) return children;
-
-  const key = `${session}\0${href}`;
   const nestedImage = containsImage(children);
   const target = nestedImage ? undefined : surfaceTarget(href);
+  const web = target?.kind === 'url' ? <WebLink href={target.value}>{children}</WebLink> : undefined;
+  if (!session) return web ?? children;
+
+  const key = `${session}\0${href}`;
   if (!target && isRasterLink(href)) {
     return <ImageReference key={key} session={session} target={href} description={textLabel(children).trim()} />;
   }
   const path = !nestedImage && (!target || target.kind === 'file') && parseTranscriptFileLink(href);
-  const fallback = path ? <ProjectFileLink key={key} session={session} path={path}>{children}</ProjectFileLink> : children;
-  return target ? <SurfaceReference key={key} session={session} target={target}
+  const fallback = path ? <ProjectFileLink key={key} session={session} path={path}>{children}</ProjectFileLink> : web ?? children;
+  return target ? <SurfaceReference key={web ? session : key} session={session} target={target}
     description={textLabel(children).trim()} fallback={fallback} /> : fallback;
 }
 
@@ -239,15 +241,21 @@ const footnotePlugins = [createTranscriptFootnotes({
   },
 })] as const;
 const galleryNotes = [...galleries, ...footnotePlugins];
+const webLinkPlugins = [webLinksPlugin] as const;
+const galleryWeb = [...galleries, webLinksPlugin] as const;
+const galleryNoteWeb = [...galleryNotes, webLinksPlugin] as const;
+const footnoteWeb = [...footnotePlugins, webLinksPlugin] as const;
 const MarkdownSection = memo(function MarkdownSection({text, mode}: {text: string; mode?: 'message' | 'footnote'}) {
   const {codeFences} = useSlots();
   const session = useContext(SessionContext);
   const scope = useId();
   const notes = mode === 'message' && text.includes('[^');
+  const previews = !!session && mode !== 'footnote' && mayGroupPreviews(text);
+  const web = text.includes('://');
   const extensions = codeFences?.pattern.test(text) ? codeFences.plugins : undefined;
-  const builtins = session && mode !== 'footnote' && mayGroupPreviews(text)
-    ? (notes ? galleryNotes : galleries)
-    : (notes ? footnotePlugins : undefined);
+  const builtins = previews
+    ? (notes ? (web ? galleryNoteWeb : galleryNotes) : (web ? galleryWeb : galleries))
+    : (notes ? (web ? footnoteWeb : footnotePlugins) : (web ? webLinkPlugins : undefined));
   const plugins = useMemo(() => extensions && builtins ? [...builtins, ...extensions] : extensions ?? builtins, [extensions, builtins]);
   const content = <Markdown headingLevelStart={4} components={markdownComponents} plugins={plugins}
     density={mode === 'footnote' ? 'compact' : undefined} data-transcript-message={mode === 'message' ? '' : undefined}>

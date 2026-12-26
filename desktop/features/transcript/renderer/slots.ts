@@ -2,7 +2,7 @@ import type {ComponentType} from 'react';
 import type {ProjectFileLinkProps} from '../../files/renderer/api';
 import type {ImageInspectorProps} from '../../images/renderer/api';
 import type {MarkdownPluginEntry} from '@astryxdesign/core/Markdown/plugins';
-import type {SurfaceReferenceProps} from '../../surfaces/renderer/api';
+import type {SurfaceReferenceProps, WebLinkProps} from '../../surfaces/renderer/api';
 import type {ToolPreviewProps} from '../../tools/renderer/api';
 import {createSlots} from '../../../ui/slots';
 
@@ -21,6 +21,7 @@ export interface TranscriptSlots {
   ProjectFileLink: ComponentType<ProjectFileLinkProps>;
   SurfaceReference: ComponentType<SurfaceReferenceProps>;
   ToolPreview: ComponentType<ToolPreviewProps>;
+  WebLink: ComponentType<WebLinkProps>;
 }
 
 export const {SlotContext, useSlots, provide: provideTranscript} = createSlots<TranscriptSlots>();

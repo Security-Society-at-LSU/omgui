@@ -9,6 +9,7 @@
     "features/transcript/renderer/transcriptMathCopy.ts",
     "features/transcript/renderer/transcriptModel.ts",
     "features/transcript/renderer/useTranscript.ts",
+    "features/transcript/renderer/webLinkModel.ts",
     "features/transcript/renderer/wiring.ts"
   ],
   "references": [

@@ -12,6 +12,7 @@
     "features/surfaces/renderer/SurfacePreviewCard.tsx",
     "features/surfaces/renderer/SurfacePreviews.tsx",
     "features/surfaces/renderer/SurfacesTile.tsx",
+    "features/surfaces/renderer/WebLink.tsx",
     "features/surfaces/renderer/client.ts",
     "features/surfaces/renderer/drawPicture.ts",
     "features/surfaces/renderer/surfaceReferenceModel.ts",

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 
+export const webLink = 'https://orchard.example/survey-rules.pdf';
 export const localImageTurn = {prompt: 'Show the orchard diagrams', heading: 'Orchard diagrams'};
 export const localImages = [
   {file: 'orbit.png', alt: 'Ringed planet', format: 'PNG', width: 1, height: 1, rgba: [255, 0, 0, 255],
@@ -27,7 +28,7 @@ export function localImageReply(folder) {
     'A diagram that is not on disk yet:', `![${missing.alt}](${missing.file})`,
     'A vector the inline preview does not decode:', `![${svg.alt}](${svg.file})`,
     'The two ridge charts:', ...ridges.map(({file, alt}) => `![${alt}](${file})`),
-    'Both charts use the same survey readings.'].join('\n\n');
+    `Both charts follow the [survey rules](${webLink}).`].join('\n\n');
 }
 
 export async function seedLocalImages(folder) {
