@@ -21,7 +21,7 @@ function fixture(t: TestContext) {
 
 test('doctor diagnoses missing desktop dependencies from a fresh checkout without tsx', t => {
   const root = fixture(t);
-  for (const path of ['tooling/omgui-dev.mjs', 'tooling/doctor', 'tooling/toolchains.json', pins.goMod, 'desktop/package-lock.json']) {
+  for (const path of ['tooling/omgui-dev.mjs', 'tooling/package.json', 'tooling/doctor', 'tooling/toolchains.json', pins.goMod, 'desktop/package-lock.json']) {
     cpSync(new URL(`../../${path}`, import.meta.url), join(root, path), {recursive: true});
   }
   mkdirSync(join(root, 'desktop/app'));
