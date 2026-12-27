@@ -425,6 +425,11 @@ function WorkspaceContent() {
   }, [groups, searching, expanded, id, projectPins, selectedProject]);
 
   const showPicker = useCallback(() => setPicker(true), []);
+  const focusSidebarSearch = useCallback(() => {
+    if (!compact) revealSidebar();
+    else if (!tabletSidebar) showPicker();
+    focusSearch();
+  }, [compact, tabletSidebar, revealSidebar, showPicker, focusSearch]);
   const inbox = useMemo(() => mobileWeb ? historyRows.filter(row => row.waiting) : noRows, [mobileWeb, historyRows]);
 
   const {chatSurfaces, surfaces, overlay} = useSurfaceWorkspace(id, selection, workbench);
@@ -525,9 +530,7 @@ function WorkspaceContent() {
         }, host);
         return;
       case 'sidebar.search':
-        if (!compact) revealSidebar();
-        else if (!tabletSidebar) showPicker();
-        return void focusSearch();
+        return void focusSidebarSearch();
       case 'keymap.show':
         return void setShortcuts({host: host ?? activeHost()});
     }
@@ -542,7 +545,7 @@ function WorkspaceContent() {
     if (command === 'session.new') selectChat(null);
     else if (destination !== undefined) select(destination);
     return destination;
-  }, [activeHost, catalog, changePage, compact, createProject, focusEditor, focusSearch, id, revealSidebar, sections, select, selectChat, showPicker, tabletSidebar]);
+  }, [activeHost, catalog, changePage, createProject, focusEditor, focusSidebarSearch, id, sections, select, selectChat]);
 
   const actionHost = useRef(createActionHost);
   const [buttonHost, setButtonHost] = useState<HTMLElement | null>(null);
@@ -667,7 +670,7 @@ function WorkspaceContent() {
         return control(session, 'interrupt');
       },
       focusComposer: focusEditor,
-      focusSidebarSearch: () => runWorkspaceCommand('sidebar.search'),
+      focusSidebarSearch,
       toggleSessionPin: async () => {
         const session = target.resolve();
         if (!session) return 'No active session to pin.';
@@ -903,8 +906,8 @@ function WorkspaceContent() {
       );
     },
     btw: useCallback(({shown}) => (
-      <SideQuestionsPanel sessionId={id} shown={shown} onFindSession={() => runWorkspaceCommand('sidebar.search')} />
-    ), [id, runWorkspaceCommand]),
+      <SideQuestionsPanel sessionId={id} shown={shown} onFindSession={focusSidebarSearch} />
+    ), [id, focusSidebarSearch]),
     profiles: useCallback(({host, instance}) => <WorkspaceManager
       target={instance === (workspaceTarget?.instance ?? 'profiles') ? workspaceTarget : undefined}
       profiles={<ProfilesPanel
