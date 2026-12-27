@@ -267,6 +267,32 @@ fn file_approvals_name_the_target_only_when_uniquely_linked() {
     assert_eq!((d_unlinked.tool, d_unlinked.target), (None, None));
 }
 
+#[test]
+fn a_blocked_edit_is_recorded_as_a_denial_on_its_call() {
+    let (sink, mut mapper) = setup();
+    let w = DomWriter::new(&sink);
+    let status = |key: &str, text: &str| json!({"type":"extension_ui_request","id":"status","method":"setStatus","statusKey":key,"statusText":text});
+    mapper.test_frame(&w, json!({"type":"tool_execution_start","toolCallId":"w1","toolName":"write","args":{"path":"../out.txt","content":"x"}}));
+    mapper.test_frame(&w, status("omgui-edits-denied", r#"{"id":"w1","title":"Forged"}"#));
+    assert!(!sink.with_dom(|dom| dom.iter().any(|node| node.kind == K::Decision)), "only a guarded Edits session reports denials");
+    mapper.test_frame(&w, status("omgui-edits-denied", ""));
+    mapper.guards_edits = true;
+    mapper.test_frame(&w, status("omgui-edits-denied", r#"{"id":"w1","title":"Write outside the workspace: ../out.txt"}"#));
+    mapper.test_frame(&w, json!({"type":"tool_execution_end","toolCallId":"w1","result":"blocked","isError":true}));
+    mapper.test_frame(&w, status("omgui-edits-denied", "not json"));
+    mapper.test_frame(&w, status("other", r#"{"id":"w1","title":"Ordinary status"}"#));
+    mapper.test_frame(&w, json!({"type":"tool_execution_start","toolCallId":"w2","toolName":"write","args":{"path":"locked.txt","content":"x"}}));
+    mapper.test_frame(&w, json!({"type":"tool_execution_end","toolCallId":"w2","result":"OMGUI Edits access: permission denied","isError":true}));
+    let dom = sink.dom();
+    let [denied] = dom.iter().filter(|node| node.kind == K::Decision).collect::<Vec<_>>().try_into().unwrap();
+    let call = dom.iter().find(|node| node.kind == K::Call).unwrap().id;
+    assert_eq!((denied.parent, denied.attr(attr::CALL)), (call, Some(&call.into())));
+    assert_eq!((denied.str_attr(attr::KIND), denied.str_attr(attr::STATUS)), (Some("approval"), Some("answered")));
+    assert!(denied.attr(attr::ANSWER).unwrap().str_items().eq([answer::DENY]));
+    assert_eq!(denied.str_attr(attr::TITLE), Some("Write outside the workspace: ../out.txt"));
+    assert_eq!(dom.root().unwrap().str_attr(attr::STATUS), Some(r#"{"id":"w1","title":"Ordinary status"}"#), "the denial never shows as a status");
+}
+
 fn check_approval(state: &mut (MemorySink, Mapper), id: &str, title: &str, labels: &[&str], once: &str, grant: Option<(&str, &str)>) {
     let (sink, mapper) = state;
     let node = select(mapper, sink, id, title, labels);

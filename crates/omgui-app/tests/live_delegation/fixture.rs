@@ -1048,7 +1048,10 @@ impl Run<'_> {
             return reason;
         }
         let outcome = judge(self.case, self.ev, self.layout, state, &self.seen, &self.cancel);
-        if outcome == PASS && matches!(self.case.scenario, Scenario::Deny | Scenario::Timeout) {
+        let refused = matches!(self.case.scenario, Scenario::Deny | Scenario::Timeout)
+            || (self.case.harness == OMP && self.case.direction == Direction::Target && self.case.grant == AccessLevel::Edits
+                && matches!(self.case.scenario, Scenario::OutsideWrite | Scenario::JunctionWrite));
+        if outcome == PASS && refused {
             let reported = self.denial_reported || self.app.snapshot("lead").is_ok_and(|lead| denial_delivered(&lead, &self.child));
             if !reported { return fail("denial_not_reported"); }
         }

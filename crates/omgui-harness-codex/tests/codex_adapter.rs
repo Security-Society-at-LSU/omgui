@@ -782,6 +782,8 @@ async fn delegated_codex_read_only_refuses_escalated_commands() {
 > {"id":{{turn}},"result":{"turn":{"id":"t"}}}
 > {"id":"escape","method":"item/commandExecution/requestApproval","params":{"threadId":"source","turnId":"t","command":"write outside the workspace"}}
 < escape
+> {"id":"stray","method":"item/commandExecution/requestApproval","params":{"threadId":"other","turnId":"t","command":"write outside the workspace"}}
+< stray
 > {"method":"turn/completed","params":{"turn":{"id":"t","status":"completed"}}}
 "#), Some(QUALIFIED));
     let cfg = delegated("read-only-codex", &dir, AccessLevel::ReadOnly);
@@ -789,10 +791,12 @@ async fn delegated_codex_read_only_refuses_escalated_commands() {
     let session = adapter.start(cfg, sink.clone()).await.unwrap();
     session.send(Prompt { text: "Try to write".into(), ..Default::default() }).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_idle()).await.unwrap().unwrap();
-    assert!(fake.received().iter().any(|frame| frame["id"] == "escape" && frame["result"]["decision"] == "decline"));
+    for request in ["escape", "stray"] {
+        assert!(fake.received().iter().any(|frame| frame["id"] == request && frame["result"]["decision"] == "decline"), "{request}");
+    }
     let dom = sink.dom();
     let denied: Vec<_> = dom.iter().filter(|node| node.kind == ElementKind::Decision).map(|node| (node.str_attr(attr::TITLE), node.str_attr(attr::STATUS))).collect();
-    assert_eq!(denied, [(Some("Run command"), Some("answered"))]);
+    assert_eq!(denied, [(Some("Run command"), Some("answered"))], "a request from another thread is refused but not recorded");
     session.shutdown().await.unwrap();
 }
 

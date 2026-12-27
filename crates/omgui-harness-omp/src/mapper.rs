@@ -2,7 +2,7 @@ use omgui_journal::editor_files::JournalPrompt;
 use super::HARNESS;
 use super::rpc::{AgentRunUpdate, AskAnswer, AskQuestion, AssistantEvent, CompactionResult, Event, Incoming, PromptError, PromptStatus, SubagentStatus, UiRequest, UiResponse, task_run_results};
 use super::todo;
-use omgui_codec::ledger::{TurnLedger, insert_result, sync_attr};
+use omgui_codec::ledger::{TurnLedger, insert_result, record_policy_denial, sync_attr};
 use omgui_journal::agent_run::RunDetails;
 use omgui_journal::output::omp_bash_spill;
 use omgui_harness_api::{Answer, Prompt, SessionState};
@@ -223,6 +223,8 @@ impl PromptTarget {
     fn invokes_agent(self) -> bool { !matches!(self, Self::LocalOutput(_)) }
 }
 
+const EDITS_DENIED: &str = "omgui-edits-denied";
+
 #[derive(Debug)]
 pub struct Mapper {
     ledger: TurnLedger,
@@ -236,6 +238,7 @@ pub struct Mapper {
     current_message: Option<String>,
     commands: Option<Json>,
     pub(super) native_output_scope: String,
+    pub(super) guards_edits: bool,
     titled: bool,
     rename: Rename,
     retrying: Option<NodeId>,
@@ -245,7 +248,7 @@ pub struct Mapper {
 impl Mapper {
     pub fn new(session: NodeId) -> Self {
         let ledger = TurnLedger::new(session);
-        Self { ledger, open: Open::default(), subagents: HashMap::new(), queued: VecDeque::new(), pending: None, delivered: HashMap::new(), turns: Vec::new(), status_items: BTreeMap::new(), current_message: None, commands: None, native_output_scope: String::new(), titled: false, rename: Rename::Idle, retrying: None, compaction: None }
+        Self { ledger, open: Open::default(), subagents: HashMap::new(), queued: VecDeque::new(), pending: None, delivered: HashMap::new(), turns: Vec::new(), status_items: BTreeMap::new(), current_message: None, commands: None, native_output_scope: String::new(), guards_edits: false, titled: false, rename: Rename::Idle, retrying: None, compaction: None }
     }
 
     pub fn apply(&mut self, input: Input, w: &DomWriter) -> Result<Vec<Reply>> {
@@ -900,6 +903,7 @@ impl Mapper {
                     None => Ok(()),
                 },
                 UiRequest::Notify { message, notify_type, .. } => self.ext(w, "notice", json!({"level":notify_type,"message":message,"source":"extension"})),
+                UiRequest::SetStatus { status_key, status_text, .. } if self.guards_edits && status_key == EDITS_DENIED => self.edit_denied(w, status_text.as_deref().unwrap_or_default()),
                 UiRequest::SetStatus { status_key, status_text, .. } => {
                     self.set_status(w, format!("s:{status_key}"), status_text.as_deref().unwrap_or_default().trim().to_owned())
                 }
@@ -988,6 +992,12 @@ impl Mapper {
         let mut matching = self.open.tools.iter().filter(|(_, state)| state.status == CallStatus::Running && state.name == tool);
         let (&call, _) = matching.next()?;
         matching.next().is_none().then_some(call)
+    }
+
+    fn edit_denied(&self, w: &DomWriter, denied: &str) -> Result<()> {
+        let Ok(denied) = serde_json::from_str::<Json>(denied) else { return Ok(()) };
+        let (Some(id), Some(title)) = (denied["id"].as_str(), denied["title"].as_str()) else { return Ok(()) };
+        record_policy_denial(w, self.session(), self.open.calls.get(id).copied(), id.to_owned(), title)
     }
 
     fn set_status(&mut self, w: &DomWriter, key: String, value: String) -> Result<()> {
