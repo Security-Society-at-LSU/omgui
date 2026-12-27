@@ -17,7 +17,7 @@ import {HarnessPicker} from './NewSessionControls';
 import {ComposerGlow} from './ComposerGlow';
 import {mentionCompletion, mentionTrigger, projectMention, useProjectSuggestions} from './composerMentions';
 import {ComposerStatus, Elapsed, WorkingIndicator} from './ComposerStatus';
-import {useComposerSuggestions, type ComposerSuggestion} from './ComposerSuggestions';
+import type {ComposerSuggestion} from './ComposerSuggestions';
 import {ComposerTextarea} from './ComposerTextarea';
 import {type DraftScope, harnessIsReady} from './draftLaunch';
 import {AttachedImagePreview, PastedImage} from './PastedImage';
@@ -255,12 +255,6 @@ export function Composer({read, shown, voice, voiceTrigger, voiceLabel, outputRa
     ? applicableControls?.state.modelUnavailable ?? 'No model choices are available yet. Use the Model picker or try again.'
     : undefined;
   const mentioning = mentionQuery !== undefined;
-  const suggestions = useComposerSuggestions({
-    popup: mentioning ? 'files' : 'commands',
-    rows: mentioning ? fileSuggestions.rows : commandRows,
-    status: mentioning ? fileSuggestions.status : argumentStatus,
-    accept: acceptCompletion, dismiss: () => setCompletion(null),
-  });
   const acknowledgement = sending ? 'Sending message…' : !feedback?.failed ? feedback?.message : undefined;
   const shortcuts = useId();
   const promptHarness = harness && (id ? harness : harnessNames[harness] ?? harness);
@@ -338,7 +332,6 @@ export function Composer({read, shown, voice, voiceTrigger, voiceLabel, outputRa
   }
 
   function onEditorKey(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (suggestions.onKeyDown(event)) return;
     if (event.defaultPrevented || event.metaKey || event.altKey || event.shiftKey
       || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
     if (event.key === 'Tab' && !event.ctrlKey) {
@@ -451,7 +444,7 @@ export function Composer({read, shown, voice, voiceTrigger, voiceLabel, outputRa
         density="compact"
         elevation="none"
         className="conversation-composer"
-        data-inline={!newChat && !voiceLabel && !images.length && !attachedFiles.length || undefined}
+        data-inline={!newChat && !voiceLabel && !images.length && !attachedFiles.length && !options.composerControls || undefined}
         input={
           <VStack gap={2}>
             {newChat && <svg aria-hidden="true" className="new-chat-companion" viewBox="0 0 18 12" fill="currentColor" shapeRendering="crispEdges">
@@ -475,41 +468,41 @@ export function Composer({read, shown, voice, voiceTrigger, voiceLabel, outputRa
                 Documents and binary files are shared as local file references; the harness reads them using its tools and permissions.
               </Text>
             </VStack>}
-            <section className="composer-suggestion-anchor">
-              {suggestions.listbox}
-              <ComposerTextarea
-                ref={editor}
-                aria-label="Message"
-                aria-autocomplete={suggestions.controls ? 'list' : undefined}
-                aria-controls={suggestions.controls}
-                aria-activedescendant={suggestions.activeDescendant}
-                aria-describedby={shortcuts}
-                aria-keyshortcuts={canEscapeInterrupt ? 'Enter Control+Enter Shift+Enter Escape' : canSubmit ? 'Enter Control+Enter Shift+Enter' : undefined}
-                className="composer-input"
-                placeholder={placeholder}
-                enterKeyHint="send"
-                rows={1}
-                value={draft.text}
-                onChange={event => {
-                  updateDraft(id, changeDraftText(getSnapshot().draft, event.currentTarget.value));
-                  readCompletion(event.currentTarget);
-                }}
-                onFocus={event => readCompletion(event.currentTarget)}
-                onSelect={event => readCompletion(event.currentTarget)}
-                onCompositionChange={(composing, completed) => {
-                  composingCompletion.current = composing;
-                  if (completed) readCompletion(completed);
-                  else setCompletion(null);
-                }}
-                onPaste={event => {
-                  const files = Array.from(event.clipboardData.files);
-                  if (!files.length) return;
-                  event.preventDefault();
-                  void attachFiles(files);
-                }}
-                onKeyDown={onEditorKey}
-              />
-            </section>
+            <ComposerTextarea
+              ref={editor}
+              suggestionOptions={{
+                popup: mentioning ? 'files' : 'commands',
+                rows: mentioning ? fileSuggestions.rows : commandRows,
+                status: mentioning ? fileSuggestions.status : argumentStatus,
+                accept: acceptCompletion, dismiss: () => setCompletion(null),
+              }}
+              aria-label="Message"
+              aria-describedby={shortcuts}
+              aria-keyshortcuts={canEscapeInterrupt ? 'Enter Control+Enter Shift+Enter Escape' : canSubmit ? 'Enter Control+Enter Shift+Enter' : undefined}
+              className="composer-input"
+              placeholder={placeholder}
+              enterKeyHint="send"
+              rows={1}
+              value={draft.text}
+              onChange={event => {
+                updateDraft(id, changeDraftText(getSnapshot().draft, event.currentTarget.value));
+                readCompletion(event.currentTarget);
+              }}
+              onFocus={event => readCompletion(event.currentTarget)}
+              onSelect={event => readCompletion(event.currentTarget)}
+              onCompositionChange={(composing, completed) => {
+                composingCompletion.current = composing;
+                if (completed) readCompletion(completed);
+                else setCompletion(null);
+              }}
+              onPaste={event => {
+                const files = Array.from(event.clipboardData.files);
+                if (!files.length) return;
+                event.preventDefault();
+                void attachFiles(files);
+              }}
+              onKeyDown={onEditorKey}
+            />
           </VStack>
         }
         footerActions={(

@@ -176,7 +176,7 @@ const emptyRows: readonly SessionRow[] = [];
 
 const SessionEntry = memo(function SessionEntry({
   row, active, pinned, onSelect, onPin, onAction, observe, mobile, startDrag,
-  showDelegatedCaption, summaryCaption, childUrgency, disclosureOpen,
+  showDelegatedCaption, summaryCaption, childUrgency,
 }: {
   startDrag: (row: SessionRow, event: PointerEvent<HTMLElement>) => void;
   row: SessionRow;
@@ -190,13 +190,12 @@ const SessionEntry = memo(function SessionEntry({
   showDelegatedCaption: boolean;
   summaryCaption?: string;
   childUrgency?: SessionUrgency;
-  disclosureOpen?: boolean;
 }) {
   const title = sessionTitle(row);
   const project = pinned ? row.project?.trim() : null;
   const label = project ? `${title} (${project})` : title;
   const selfUrgency = rowUrgency(row);
-  const urgency = !disclosureOpen && childUrgency ? mostUrgent(selfUrgency, childUrgency) : selfUrgency;
+  const urgency = childUrgency ? mostUrgent(selfUrgency, childUrgency) : selfUrgency;
   const status = urgency ?? (pinned ? 'Pinned' : undefined);
   return (
     <SidebarRow label={label} kind="Session" sessionId={row.id} status={status} active={active} observe={observe}
@@ -420,8 +419,7 @@ export const Sidebar = memo(function Sidebar({
       onSelect={onSelect} onPin={onPin} onAction={setAction} startDrag={startDrag} observe={observe} mobile={!!mobile}
       showDelegatedCaption={row.delegated === true}
       summaryCaption={hasHiddenCount ? formatDelegatedSummary(counts) : undefined}
-      childUrgency={hasHiddenCount ? delegatedIndex.urgencyByParent.get(row.id) : undefined}
-      disclosureOpen={false} />;
+      childUrgency={hasHiddenCount ? delegatedIndex.urgencyByParent.get(row.id) : undefined} />;
   }
 
   function sessionTreeNode(node: SessionTreeNode): ReactNode {
@@ -435,14 +433,12 @@ export const Sidebar = memo(function Sidebar({
         onSelect={onSelect} onPin={onPin} onAction={setAction} startDrag={startDrag} observe={observe} mobile={false}
         showDelegatedCaption={showDelegatedCaption}
         summaryCaption={summary}
-        childUrgency={childUrgency}
-        disclosureOpen={false} />;
+        childUrgency={childUrgency} />;
     }
     const entry = <SessionEntry row={row} active={row.id === selection} pinned={pins?.has(row.id)}
       onSelect={onSelect} onPin={onPin} onAction={setAction} startDrag={startDrag} observe={observe} mobile={false}
       showDelegatedCaption={showDelegatedCaption}
-      childUrgency={childUrgency}
-      disclosureOpen={open} />;
+      childUrgency={open ? undefined : childUrgency} />;
     return (
       <VStack key={row.id} gap={0.5} className="delegated-group">
         {entry}

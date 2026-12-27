@@ -1,6 +1,7 @@
 import {useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties, type ReactNode, type RefObject} from 'react';
 import {Text, VStack} from '@astryxdesign/core';
 import {imageColor, imageNumber, imageTokenSource} from './promptDraft';
+import {useComposerSuggestions} from './ComposerSuggestions';
 
 const keywordColors = {
   ultrathink: [0, 330],
@@ -59,10 +60,12 @@ function highlight(text: string) {
 type ComposerTextareaProps = Omit<ComponentProps<'textarea'>, 'ref' | 'value' | 'onCompositionStart' | 'onCompositionEnd' | 'onBlur' | 'onScroll'> & {
   ref: RefObject<HTMLTextAreaElement | null>;
   value: string;
+  suggestionOptions: Parameters<typeof useComposerSuggestions>[0];
   onCompositionChange: (composing: boolean, completed?: HTMLTextAreaElement) => void;
 };
 
-export function ComposerTextarea({ref, value, onCompositionChange, ...props}: ComposerTextareaProps) {
+export function ComposerTextarea({ref, value, suggestionOptions, onKeyDown, onCompositionChange, ...props}: ComposerTextareaProps) {
+  const suggestions = useComposerSuggestions(suggestionOptions);
   const mirrorRef = useRef<HTMLParagraphElement>(null);
   const [composing, setComposing] = useState(false);
   const parts = useMemo(() => composing ? null : highlight(value.replace(/\r\n?/g, '\n')), [composing, value]);
@@ -92,7 +95,7 @@ export function ComposerTextarea({ref, value, onCompositionChange, ...props}: Co
     return () => resize.disconnect();
   }, [hasHighlights, ref]);
 
-  return <VStack gap={0} className="composer-keyword-field" data-highlights={hasHighlights || undefined}>
+  const field = <VStack gap={0} className="composer-keyword-field" data-highlights={hasHighlights || undefined}>
     {parts && <Text as="p" type="inherit" display="block" ref={mirrorRef}
       className="composer-keyword-mirror" aria-hidden="true" inert>{parts}</Text>}
     <textarea {...props} ref={ref} value={value}
@@ -104,6 +107,17 @@ export function ComposerTextarea({ref, value, onCompositionChange, ...props}: Co
       }}
       onCompositionStart={() => changeComposition(true)}
       onCompositionEnd={event => changeComposition(false, event.currentTarget)}
-      onBlur={() => changeComposition(false)} />
+      onBlur={() => changeComposition(false)}
+      aria-autocomplete={suggestions.controls ? 'list' : undefined}
+      aria-controls={suggestions.controls}
+      aria-activedescendant={suggestions.activeDescendant}
+      onKeyDown={event => {
+        if (!suggestions.onKeyDown(event)) onKeyDown?.(event);
+      }} />
   </VStack>;
+
+  return <section className="composer-suggestion-anchor">
+    {suggestions.listbox}
+    {field}
+  </section>;
 }
