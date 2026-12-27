@@ -18,6 +18,17 @@ test('completed tool output keeps multiline text and escapes HTML', () => {
   assert.doesNotMatch(html, /<img>/);
 });
 
+test('edit headers prefer the request until completion, including when the final diff has zero changes', () => {
+  const preview = {kind: 'edit', input: '[notes.txt#abcd]\r\nCUT 1.=2\r\n+one', output: ' 1 unchanged',
+    live: false, animateInitially: false} as const;
+  const render = (status: 'running' | 'done' | 'cancelled', path?: string) =>
+    renderToStaticMarkup(<ToolPreview {...preview} status={status} path={path} />);
+  assert.match(render('running', 'notes.txt'), /data-count="added">\+1.*data-count="removed">-2/);
+  assert.doesNotMatch(render('done', 'notes.txt'), /data-count=/);
+  assert.doesNotMatch(render('cancelled', 'notes.txt'), /data-count=/);
+  assert.doesNotMatch(render('running'), /transcript-file-header/);
+});
+
 test('file-like source rows get diff highlights only inside the hunk', () => {
   const output = '--- a/file\n+++ b/file\n@@ -1 +1 @@\n--- old source\n+++ new source\n-- signature';
   const html = renderToStaticMarkup(<ToolPreview kind="edit" input="" output={output} live={false} animateInitially={false} />);

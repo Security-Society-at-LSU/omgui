@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {filePreviewLineCounts, previewFollowPosition, type PreviewReveal, scanPreview, updatePreviewReveal} from './toolPreviewModel';
+import type {MessageActivity} from '../../../app/shared/api';
+import {filePreviewLineCounts as selectCounts, previewFollowPosition, type PreviewReveal, scanPreview, updatePreviewReveal} from './toolPreviewModel';
 
 test('a delayed scroll event after another streamed row keeps following until the reader scrolls up', () => {
   const viewport = {scrollTop: 200, scrollHeight: 320, clientHeight: 100};
@@ -57,6 +58,12 @@ test('bursts catch up at token boundaries without losing the latest output', () 
   const burst = `${text}\n${'data\n'.repeat(300)}`;
   assert.deepEqual(prefixes(updatePreviewReveal(first, burst, true)), [burst]);
 });
+
+function filePreviewLineCounts({kind, input, output}: {kind: 'write' | 'edit'; input: string; output: string},
+  status: MessageActivity['status']) {
+  return selectCounts(kind, status, scanPreview(input, kind === 'write' ? 'source' : 'patch'),
+    scanPreview(output, kind === 'write' ? 'plain' : 'diff'));
+}
 
 test('write counts use the content, including blank lines but not a trailing line phantom', () => {
   const write = {kind: 'write', input: '+literal\r\n\r\n-plain\r\n', output: '-old\n+new'} as const;

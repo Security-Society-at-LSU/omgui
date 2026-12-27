@@ -52,7 +52,7 @@ import {NotesPanel, NotesProvider, useProjectNotesGuard} from '../../features/no
 import {
   settingsTabs, configTabs, configTabLabel, type ConfigsTab, type SettingsTab, ModelRoles, PreferencesPanel, useDesktopPreferences, type ChatRulesContext, type SettingsLeaveGuard, providePreferences, stepChatTextSize, useGlowSettings,
 } from '../../features/preferences/renderer/wiring';
-import {PluginMenu, ToolPreview, SandboxPanel, ToolsPanel, filePreviewLineCounts} from '../../features/tools/renderer/wiring';
+import {PluginMenu, ToolPreview, SandboxPanel, ToolsPanel} from '../../features/tools/renderer/wiring';
 import type {ComposerControlAccess} from '../../features/session-controls/shared/api';
 import {
   SessionControls, sessionLaunchChoices, clearSessionLaunchChoices, effortLabel, applyModelChoice, invalidateModelCatalog, watchModelSettings, provideSessionControls,
@@ -106,7 +106,6 @@ const slots = {
   ExtensionSettings, GrantPrompt,
   useVoiceHistory, voiceAnchors, useProjectNotesGuard,
   useSelectedTranscript, useLiveTranscript, useDelegatedTranscript, copyTranscriptMath,
-  filePreviewLineCounts,
   attachTheme, useThoughtStream,
   turnSurfaceReferences,
   applyModelChoice, invalidateModelCatalog, watchModelSettings,
