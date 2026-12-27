@@ -11,6 +11,7 @@ export function groupSessions(rows: SessionRow[], terms: string[], pins: Readonl
   const projects = new Map<string, SessionRow[]>();
   const pinned: SessionRow[] = [];
   const recent: SessionRow[] = [];
+  let activity: SessionGroups['activity'];
   for (const row of rows) {
     const project = row.project?.trim();
     if (terms.length) {
@@ -21,33 +22,32 @@ export function groupSessions(rows: SessionRow[], terms: string[], pins: Readonl
     else if (project) {
       let group = projects.get(project);
       if (!group) projects.set(project, group = []);
-      if (showSession(row, pins, showDelegated)) group.push(row);
-    } else if (showSession(row, pins, showDelegated)) recent.push(row);
+      if (!showSession(row, pins, showDelegated)) continue;
+      group.push(row);
+    } else {
+      if (showSession(row, pins, showDelegated)) recent.push(row);
+      continue;
+    }
+    if (!project || row.waiting) continue;
+    const status = row.working ? 'Running' : row.done ? 'Done' : undefined;
+    if (!status || (status === 'Done' && activity?.has(project))) continue;
+    (activity ??= new Map()).set(project, status);
   }
-  return {pinned, projects, recent};
+  return {pinned, projects, recent, activity};
 }
 
 export function sessionSections(
-  {pinned, projects, recent}: SessionGroups,
+  {pinned, projects, recent, activity}: SessionGroups,
   searching: boolean,
   expanded: ReadonlyMap<string, boolean>,
   selection: string | null,
   selectedProject?: string,
 ): SessionSections {
-  const activity = new Map<string, 'Running' | 'Done'>();
-  function include(row: SessionRow, project = row.project?.trim()) {
-    if (!project || row.waiting) return;
-    if (row.working) activity.set(project, 'Running');
-    else if (row.done && !activity.has(project)) activity.set(project, 'Done');
-  }
-  if (projects.size) for (const row of pinned) include(row);
-
   return {
     pinned,
     projects: Array.from(projects, ([project, rows]) => {
       const active = project === selectedProject || rows.some(row => row.id === selection);
-      for (const row of rows) include(row, project);
-      const status = activity.get(project);
+      const status = activity?.get(project);
       return {project, rows, active, open: searching || (expanded.get(project) ?? active), ...(status && {activity: status})};
     }),
     recent,
