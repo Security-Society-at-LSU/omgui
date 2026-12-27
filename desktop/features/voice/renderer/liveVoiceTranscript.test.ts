@@ -49,3 +49,24 @@ test('voice dividers stay between the typed history before a capture and later t
     [-1, ['initial']], [0, ['first', 'second']], [1, ['third']],
   ]);
 });
+
+test('repeated tail anchors share the last matching row without reading older history', () => {
+  let olderReads = 0;
+  const older = {get id() { olderReads++; return 'typed'; }};
+  const first = block('first', 'typed');
+  const second = block('second', 'typed');
+  const anchors = voiceAnchors([older, {id: 'typed'}, {id: 'queued'}], [first, second]);
+  assert.deepEqual([...anchors], [[1, [first, second]]]);
+  assert.equal(olderReads, 0);
+});
+
+test('loading and removing earlier messages moves voice blocks without reversing capture order', () => {
+  const first = block('first', 'early');
+  const second = block('second', 'later');
+  const third = block('third', 'early');
+  const history = [first, second, third];
+  const messages = [{id: 'early'}, {id: 'later'}, {id: 'later'}];
+  assert.deepEqual([...voiceAnchors(undefined, history)], [[-1, history]]);
+  assert.deepEqual([...voiceAnchors(messages, history)], [[0, [first]], [2, [second, third]]]);
+  assert.deepEqual([...voiceAnchors(messages.slice(1), history)], [[-1, [first]], [1, [second, third]]]);
+});

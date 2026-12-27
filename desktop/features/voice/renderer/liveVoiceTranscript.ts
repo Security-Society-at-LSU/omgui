@@ -44,7 +44,16 @@ export function updateVoiceTranscript(history: readonly VoiceBlock[], update: Vo
 
 export function voiceAnchors(messages: readonly {id: string}[] | undefined, history: readonly VoiceBlock[]) {
   const indexes = new Map<string, number>();
-  messages?.forEach(({id}, index) => indexes.set(id, index));
+  if (messages) {
+    for (const {after} of history) if (after !== undefined) indexes.set(after, -1);
+    let remaining = indexes.size;
+    for (let i = messages.length - 1; i >= 0 && remaining > 0; i--) {
+      const id = messages[i]?.id;
+      if (indexes.get(id) !== -1) continue;
+      indexes.set(id, i);
+      remaining--;
+    }
+  }
   const anchors = new Map<number, VoiceBlock[]>();
   let position = -1;
   for (const block of history) {
