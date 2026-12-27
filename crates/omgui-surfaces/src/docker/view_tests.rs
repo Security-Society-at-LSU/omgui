@@ -51,7 +51,7 @@ fn a_click_cannot_switch_targets_between_press_and_release() {
     assert!(state.click(x, y, true, false).is_none());
     assert!(state.click(x, y, false, true).is_none());
     assert!(matches!(state.click(x, y, false, false),
-        Some(Hit::Row { id, name, action: RowAction::Restart }) if id == id_b && name == "beta"));
+        Some(Hit::Row { id, name, action: Lifecycle::Restart }) if id == id_b && name == "beta"));
 }
 
 #[test]

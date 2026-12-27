@@ -340,7 +340,7 @@ pub(super) struct Network {
     config_only: bool,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Lifecycle {
     Start,
