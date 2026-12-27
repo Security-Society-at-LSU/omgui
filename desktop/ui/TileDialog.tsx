@@ -81,12 +81,25 @@ function OpenedDialog({host, ...props}: PlacementProps) {
   );
 }
 
+const openDialogs = new WeakMap<Element, number>();
+
 function LocalDialog({children, ref, width = '25rem', maxHeight, padding = 4, purpose = 'info',
   className = '', isOpen, onOpenChange, ...labels}: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const layer = useRef<HTMLElement>(null);
   const titleId = useId();
   const pressedBackdrop = useRef(false);
   useImperativeHandle(ref, () => dialog.current!, []);
+  useLayoutEffect(() => {
+    const mount = layer.current!.parentElement!;
+    openDialogs.set(mount, (openDialogs.get(mount) ?? 0) + 1);
+    mount.toggleAttribute('data-dialog-open', true);
+    return () => {
+      const open = openDialogs.get(mount)! - 1;
+      openDialogs.set(mount, open);
+      mount.toggleAttribute('data-dialog-open', open > 0);
+    };
+  }, []);
   useLayoutEffect(() => {
     const element = dialog.current!;
     const opener = element.ownerDocument.activeElement as HTMLElement | null;
@@ -104,7 +117,7 @@ function LocalDialog({children, ref, width = '25rem', maxHeight, padding = 4, pu
     };
   }, [titleId]);
 
-  return <section className="tile-dialog-layer"
+  return <section ref={layer} className="tile-dialog-layer"
     onPointerDown={event => { pressedBackdrop.current = event.target === event.currentTarget; }}
     onClick={event => {
       event.stopPropagation();

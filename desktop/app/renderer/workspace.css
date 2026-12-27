@@ -843,15 +843,15 @@ body,
   margin-block-end: var(--spacing-5);
 }
 
-.chat-layout:has(.new-chat-stage) > :last-child:not(:has(.new-chat-stage)) {
+.chat-layout[data-welcome] > :last-child:not(:first-child) {
   display: none;
 }
 
-.chat-layout > :first-child:has(.new-chat-stage) {
+.chat-layout[data-welcome] > :first-child {
   padding-block-end: 0;
 }
 
-.chat-layout > :first-child > :has(> .new-chat-stage) {
+.chat-layout[data-welcome] > :first-child > * {
   min-block-size: min-content;
 }
 
