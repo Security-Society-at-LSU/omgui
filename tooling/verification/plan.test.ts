@@ -68,6 +68,19 @@ test('release staging follows the security probes and host, and reuse includes p
   assert.ok(plan(root, helper, commit({[product]: 'export const screen = 2;'}), pr).desktop.every(row => !row.packaged));
 });
 
+test('desktop project changes reach packaged security through the full unit selection', t => {
+  const {root, base, commit} = repository(t, {
+    ...desktop(),
+    'desktop/build/packaged-security/core.test.mjs': '',
+  });
+  const edit = commit({[product]: 'export const screen = 2;'});
+  assert.equal(plan(root, base, edit, pr).desktop[0].packaged, false);
+  const project = commit({'desktop/tsconfig.project.feature.sample.json': '{"files":[]}'});
+  const result = plan(root, edit, project, pr);
+  assert.equal(result.full, false);
+  assert.deepEqual(result.desktop.filter(row => row.packaged).map(row => row.platform), ['linux']);
+});
+
 test('formal receipts depend on models and their grant and journal implementations', t => {
   const {root, base, commit} = repository(t, {
     'Cargo.toml': workspace(), ...pkg('omgui-trust'), ...pkg('omgui-p2p'), ...pkg('omgui-bus'), ...pkg('omgui-app'),
