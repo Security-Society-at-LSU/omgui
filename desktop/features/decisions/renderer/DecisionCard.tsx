@@ -81,17 +81,12 @@ function ChoiceInputs({label, description, options, multi, required, disabled, v
   </RadioList>;
 }
 
-function AnswerControls({decision, disabled, submit, cancel}: ControlsProps & {cancel?: () => void}) {
-  const {kind, multi, options} = decision;
-  const question = kind === 'question';
-  const plan = kind === 'plan';
-  const [draft, setDraft] = useState(question ? '' : decision.body);
+type AnswerProps = ControlsProps & {cancel?: () => void};
+
+function AnswerControls(props: AnswerProps) {
+  const {decision: {kind, multi, options}, disabled, submit} = props;
   const [selected, setSelected] = useState<string[]>([]);
-  const choices = question && options.length > 0;
-  const [label, send, dismiss] = choices ? ['Or write your own answer', 'Send written answer', 'Skip question']
-    : question ? ['Your answer', 'Send answer', 'Skip question']
-    : plan ? ['Revised plan', 'Approve revised plan', 'Cancel edits']
-    : ['Text to send', 'Send text', 'Cancel editor'];
+  const choices = kind === 'question' && options.length > 0;
   return <VStack gap={3}>
     {choices && <VStack gap={2} hAlign="start">
       <ChoiceInputs label={multi ? 'Choose one or more answers' : 'Choose an answer'}
@@ -99,6 +94,20 @@ function AnswerControls({decision, disabled, submit, cancel}: ControlsProps & {c
       <Button label="Send selection" variant="primary" isDisabled={disabled || !selected.length}
         onClick={() => submit(options.filter((_, index) => selected.includes(String(index))).map(option => option.value))} />
     </VStack>}
+    <WrittenAnswer {...props} choices={choices} />
+  </VStack>;
+}
+
+function WrittenAnswer({decision, disabled, submit, cancel, choices}: AnswerProps & {choices: boolean}) {
+  const {kind} = decision;
+  const question = kind === 'question';
+  const plan = kind === 'plan';
+  const [draft, setDraft] = useState(question ? '' : decision.body);
+  const [label, send, dismiss] = choices ? ['Or write your own answer', 'Send written answer', 'Skip question']
+    : question ? ['Your answer', 'Send answer', 'Skip question']
+    : plan ? ['Revised plan', 'Approve revised plan', 'Cancel edits']
+    : ['Text to send', 'Send text', 'Cancel editor'];
+  return <>
     <TextArea label={label} value={draft} onChange={setDraft} rows={question ? undefined : 8} isDisabled={disabled} />
     <HStack gap={2} wrap="wrap">
       <Button label={send} variant={choices ? 'secondary' : 'primary'} isDisabled={disabled || (kind !== 'editor' && !draft.trim())}
@@ -106,7 +115,7 @@ function AnswerControls({decision, disabled, submit, cancel}: ControlsProps & {c
       <Button label={dismiss} variant="ghost"
         isDisabled={disabled} onClick={cancel ?? (() => submit([]))} />
     </HStack>
-  </VStack>;
+  </>;
 }
 
 function focusNumberedChoice(event: KeyboardEvent<HTMLElement>, scope: ParentNode | null = event.currentTarget) {
