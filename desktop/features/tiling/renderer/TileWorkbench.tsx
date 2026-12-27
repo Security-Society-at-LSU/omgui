@@ -8,7 +8,7 @@ import {Button, HStack, Icon, Switch, Text, TextInput, VStack, type IconName} fr
 import {ActionDialog, Dialog, DialogHeader, TileDialogHost} from '../../../ui/TileDialog';
 import {useSlots} from './slots';
 import {DetachedTile, TileMount, useDetachedTiles} from './detach';
-import {observeResize} from '../../../ui/sharedResizeObserver';
+import {observeResize, observeResizeAfterLayout} from '../../../ui/sharedResizeObserver';
 import {isMobileBrowser} from '../../../ui/responsive';
 import {formatShortcut, KEYMAP, paneShortcut, matchShortcut, zoomDirection, type LayoutShortcutId, type WorkspaceShortcutId} from '../../../ui/keymap';
 import {CommandPicker, MenuContents, PickerItem, TileGroups, type PickerAction} from './CommandPicker';
@@ -103,17 +103,18 @@ type MenuMode = Arrangement | 'quickAdd' | null;
 type MenuRenderer = (mode: MenuMode, navigate: (mode: Arrangement | null) => void, dismiss: () => void) => ReactNode;
 
 function PaneTabs({pane, label, children}: {pane: Pane; label: string; children: ReactNode}) {
+  const {active, tabs} = pane;
   const ref = useCallback((list: HTMLElement | null) => {
     if (!list) return;
-    return observeResize(list, () => {
+    return observeResizeAfterLayout(list, () => {
       if (list.scrollWidth <= list.clientWidth) return;
-      const group = list.querySelector<HTMLElement>('[data-tab="' + CSS.escape(pane.active) + '"]');
+      const group = list.querySelector<HTMLElement>('[data-tab="' + CSS.escape(active) + '"]');
       if (!group) return;
       const {left, right} = group.getBoundingClientRect();
       const bounds = list.getBoundingClientRect();
       if (left < bounds.left || right > bounds.right) list.scrollLeft += left - bounds.left - Math.max(0, (bounds.width - group.offsetWidth) / 2);
-    });
-  }, [pane]);
+    }) ?? undefined;
+  }, [active, tabs]);
   return <section ref={ref} className="tile-tabs" role="tablist" aria-label={label} onWheel={event => {
     if (Math.abs(event.deltaY) > Math.abs(event.deltaX) && event.currentTarget.scrollWidth > event.currentTarget.clientWidth) {
       event.currentTarget.scrollLeft += event.deltaY * (event.deltaMode === 1 ? 16 : 1);
