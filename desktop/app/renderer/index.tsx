@@ -792,10 +792,10 @@ function WorkspaceContent() {
     waiting: active?.waiting ?? false,
     updateDraft, operations,
     newSession: draftLaunch,
-    newWithHarness: (choice: string) => {
+    newWithHarness: useCallback((choice: string) => {
       draftLaunch.chooseHarness(choice);
       selectChat(null, selectedProject);
-    },
+    }, [draftLaunch.chooseHarness, selectChat, selectedProject]),
     busyMessageMode,
     mobile: mobileWeb,
     projectMenu: useMemo(() => desktop ? <ProjectMenu projects={projectNames} current={selectedProject}
