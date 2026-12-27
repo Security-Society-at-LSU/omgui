@@ -631,7 +631,6 @@ impl Application {
                 .map(|(&id, row)| (id, row.adapter.clone())).collect::<Vec<_>>()
         };
         let availability = futures::future::join_all(candidates.into_iter().map(|(id, adapter)| async move {
-            adapter.ensure_capabilities().await;
             let availability = adapter.availability().await;
             (id, adapter, availability)
         })).await;

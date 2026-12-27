@@ -333,7 +333,6 @@ async fn native_caller_lineage_and_plan_override_the_mode() {
     }
     app.shutdown().await.unwrap();
 }
-#[cfg(unix)]
 #[tokio::test]
 async fn unknown_delegation_target_is_probed_again_on_the_next_request() {
     use omgui_harness_omp::{OmpAdapter, OmpAdapterConfig, OMP_APPROVAL_MODES};
@@ -345,13 +344,20 @@ async fn unknown_delegation_target_is_probed_again_on_the_next_request() {
     std::fs::write(dir.path().join("version"), "19.4.1\n").unwrap();
     std::fs::write(dir.path().join("help"), "  --no-tools    load no MCP, extensions or custom tools\n").unwrap();
     let failure = omgui_fs::testing::fixture_file(dir.path().join("help-stderr"), "help temporarily unavailable\n");
+    let help_count = omgui_fs::testing::fixture_file(dir.path().join("help-count"), "");
+    let version_count = omgui_fs::testing::fixture_file(dir.path().join("version-count"), "");
+    let probes = || (version_count.metadata().unwrap().len(), help_count.metadata().unwrap().len());
     let executable = fake.executable().to_owned();
     let config = OmpAdapterConfig { executable, ..OmpAdapterConfig::new("test-node", dir.path().join("state")) };
     app.register_adapter(Arc::new(OmpAdapter::new(config)), OMP_APPROVAL_MODES);
     let probe = async || tokio::time::timeout(Duration::from_secs(4), capabilities(&app, "parent")).await.unwrap();
     assert_eq!(probe().await["targets"], json!([]));
+    assert_eq!(probes(), (1, 1));
     std::fs::remove_file(failure).unwrap();
     assert_eq!(probe().await["targets"], expected_target("omp", &["read-only"], &["read-only"]));
+    assert_eq!(probes(), (2, 2));
+    assert_eq!(probe().await["targets"], expected_target("omp", &["read-only"], &["read-only"]));
+    assert_eq!(probes(), (2, 2));
     app.shutdown().await.unwrap();
 }
 
