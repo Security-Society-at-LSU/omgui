@@ -775,11 +775,8 @@ function WorkspaceContent() {
     ? openSessionTab('activity') : tile === 'session' ? openSessionTab('branches')
     : tile === 'files' || tile === 'diff' ? openFiles(tile) : workbench.current?.openTile(tile), [openFiles, openSessionTab]);
   const [peerRequest, setPeerRequest] = useState<{manage: boolean}>();
-  function openPeers(manage: boolean) {
-    setPeerRequest({manage});
-    workbench.current?.openTile('peers');
-  }
   const desktop = client().host === 'desktop';
+  const projectWorkspace = id ? undefined : workspace;
   const composerOptions = {
     ...sessionContext,
     openRules,
@@ -801,15 +798,21 @@ function WorkspaceContent() {
     },
     busyMessageMode,
     mobile: mobileWeb,
-    projectMenu: desktop ? <ProjectMenu projects={projectNames} current={selectedProject}
+    projectMenu: useMemo(() => desktop ? <ProjectMenu projects={projectNames} current={selectedProject}
       onSelect={newInProject} onCreate={() => createProject(activeHost())} onManage={() => openProjects()}
-      workspace={id ? undefined : workspace} disabled={draftLaunch.starting} remote={remote} /> : undefined,
-    peerMenu: !mobileWeb && <PeerMenu remote={remote}
-      onNew={() => selectChat(null)} onManage={() => openPeers(true)}
-      onOpen={() => openPeers(false)} />,
-    commandSearch: <Button label="Command palette" className="command-trigger" aria-haspopup="dialog" tooltip="Command palette" variant="ghost" size="sm" isIconOnly
+      workspace={projectWorkspace} disabled={draftLaunch.starting} remote={remote} /> : undefined,
+    [desktop, projectNames, selectedProject, newInProject, createProject, activeHost, openProjects, projectWorkspace, draftLaunch.starting, remote]),
+    peerMenu: useMemo(() => {
+      function openPeers(manage: boolean) {
+        setPeerRequest({manage});
+        workbench.current?.openTile('peers');
+      }
+      return !mobileWeb && <PeerMenu remote={remote} onNew={() => selectChat(null)}
+        onManage={() => openPeers(true)} onOpen={() => openPeers(false)} />;
+    }, [mobileWeb, remote, selectChat]),
+    commandSearch: useMemo(() => <Button label="Command palette" className="command-trigger" aria-haspopup="dialog" tooltip="Command palette" variant="ghost" size="sm" isIconOnly
       icon={<InputIcon name="search" />}
-      onClick={event => workbench.current?.openCommandPalette(event.currentTarget.ownerDocument)} />,
+      onClick={event => workbench.current?.openCommandPalette(event.currentTarget.ownerDocument)} />, []),
     composerControls: <ProfileButtonBar label="Composer buttons" buttons={composerButtons} run={runButton} />,
   };
   const conversationOptions = {
