@@ -23,7 +23,6 @@ import {
   mostUrgent,
   rowUrgency,
   saveDelegatedExpanded,
-  type DelegatedCounts,
   type SessionTreeNode,
   type SessionUrgency,
 } from './delegatedSessions';
@@ -320,19 +319,25 @@ export const Sidebar = memo(function Sidebar({
   const [moveError, setMoveError] = useState<string>();
   const desktop = hostClient().host === 'desktop';
   const allRows = history.status === 'loading' ? emptyRows : (history.rows ?? emptyRows);
-  const delegatedIndex = useMemo(() => indexDelegatedSessions(allRows, pins), [allRows, pins]);
-  const renderedIds = useMemo(() => collectRenderedIds(pinned, projects, recent), [pinned, projects, recent]);
+  const delegatedIndex = useMemo(
+    () => hasDelegated ? indexDelegatedSessions(allRows, pins) : undefined,
+    [hasDelegated, allRows, pins],
+  );
+  const renderedIds = useMemo(
+    () => hasDelegated && !mobile ? collectRenderedIds(pinned, projects, recent) : undefined,
+    [hasDelegated, mobile, pinned, projects, recent],
+  );
   const toggleDelegated = useCallback((parentId: string, open: boolean) => {
     saveDelegatedExpanded(parentId, open);
     setDelegatedExpanded(current => new Map(current).set(parentId, open));
   }, []);
   const pinnedNodes = useMemo(
-    () => mobile ? undefined : buildSectionNodes(pinned, delegatedIndex, renderedIds, pins, showDelegated),
-    [mobile, pinned, delegatedIndex, renderedIds, pins, showDelegated],
+    () => delegatedIndex && renderedIds && buildSectionNodes(pinned, delegatedIndex, renderedIds, pins, showDelegated),
+    [pinned, delegatedIndex, renderedIds, pins, showDelegated],
   );
   const recentNodes = useMemo(
-    () => mobile ? undefined : buildSectionNodes(recent, delegatedIndex, renderedIds, pins, showDelegated),
-    [mobile, recent, delegatedIndex, renderedIds, pins, showDelegated],
+    () => delegatedIndex && renderedIds && buildSectionNodes(recent, delegatedIndex, renderedIds, pins, showDelegated),
+    [recent, delegatedIndex, renderedIds, pins, showDelegated],
   );
 
   const startDrag = useCallback((row: SessionRow, event: PointerEvent<HTMLElement>) => {
@@ -409,13 +414,12 @@ export const Sidebar = memo(function Sidebar({
   }
 
   function flatSessionRow(row: SessionRow) {
-    const counts: DelegatedCounts | undefined = delegatedIndex.countsByParent.get(row.id);
-    const hasHiddenCount = !showDelegated && counts !== undefined && counts.total > 0;
+    const counts = showDelegated ? undefined : delegatedIndex?.countsByParent.get(row.id);
     return <SessionEntry key={row.id} row={row} active={row.id === selection} pinned={pins?.has(row.id)}
-      onSelect={onSelect} onPin={onPin} onAction={setAction} startDrag={startDrag} observe={observe} mobile
+      onSelect={onSelect} onPin={onPin} onAction={setAction} startDrag={startDrag} observe={observe} mobile={!!mobile}
       showDelegatedCaption={row.delegated === true}
-      summaryCaption={hasHiddenCount ? formatDelegatedSummary(counts) : undefined}
-      childUrgency={hasHiddenCount ? delegatedIndex.urgencyByParent.get(row.id) : undefined}
+      summaryCaption={counts?.total ? formatDelegatedSummary(counts) : undefined}
+      childUrgency={counts?.total ? delegatedIndex?.urgencyByParent.get(row.id) : undefined}
       disclosureOpen={false} />;
   }
 
@@ -561,9 +565,9 @@ export const Sidebar = memo(function Sidebar({
                     <StackItem size="fill"><Text weight={active ? 'semibold' : undefined} maxLines={1} hasTruncateTooltip={!status}>{project}</Text></StackItem>
                   </HStack>
                 </SidebarRow>
-                {open && <VStack gap={0.5} className="project-sessions">{mobile
-                  ? rows.map(flatSessionRow)
-                  : buildSectionNodes(rows, delegatedIndex, renderedIds, pins, showDelegated).map(sessionTreeNode)
+                {open && <VStack gap={0.5} className="project-sessions">{delegatedIndex && renderedIds
+                  ? buildSectionNodes(rows, delegatedIndex, renderedIds, pins, showDelegated).map(sessionTreeNode)
+                  : rows.map(flatSessionRow)
                 }</VStack>}
               </section>
             );
