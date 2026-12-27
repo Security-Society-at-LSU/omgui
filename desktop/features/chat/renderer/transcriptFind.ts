@@ -3,6 +3,13 @@ const inlineText = '[data-transcript-text]';
 const chrome = `button:not(${inlineText}), form, label, input, select, textarea, summary, details:not([open]),`
   + ` [role="button"]:not(${inlineText}), [role="status"], svg, canvas, img, .sent-attachments, .transcript-file-header, .transcript-command-clock`;
 
+export function affectsTranscriptFind(scope: HTMLElement, {type, target}: MutationRecord) {
+  if (type !== 'characterData' || target.nodeType !== target.TEXT_NODE) return true;
+  const excluded = target.parentElement?.closest(chrome);
+  const message = excluded?.closest(`[${messageMarker}]`);
+  return !message || !scope.contains(message);
+}
+
 export function createTranscriptTextMatcher(query: string) {
   if (!query) return null;
   const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
