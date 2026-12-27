@@ -2,16 +2,18 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {SessionRow} from '../../../app/shared/api';
 import {
-  MAX_DELEGATED_DEPTH,
-  buildSectionNodes,
   collectRenderedIds,
   compareDelegatedChildren,
   defaultDelegatedExpanded,
+  delegatedChildren,
   formatDelegatedSummary,
+  indentDelegatedChildren,
   indexDelegatedSessions,
   isDelegatedExpanded,
   mostUrgent,
   rowUrgency,
+  sectionRoots,
+  showDelegatedCaption,
 } from './delegatedSessions';
 
 function session(overrides: Partial<SessionRow> & {id: string}): SessionRow {
@@ -41,15 +43,17 @@ test('nests delegated children under their parent and sorts children by start ti
   const index = indexDelegatedSessions(all, null);
   const rendered = collectRenderedIds([], [{rows: [late, earlyB, parent, earlyA, fork]}], [crossProject]);
 
-  const projectNodes = buildSectionNodes([late, earlyB, parent, earlyA, fork], index, rendered, null, true);
-  assert.deepEqual(projectNodes.map(node => node.row.id), ['parent', 'fork']);
-  assert.deepEqual(projectNodes[0].children.map(child => child.row.id), ['c-a', 'c-b', 'c-late']);
-  assert.equal(projectNodes[0].counts.total, 3);
-  assert.equal(projectNodes[1].isOrphan, false);
+  const roots = sectionRoots([late, earlyB, parent, earlyA, fork], index, rendered);
+  assert.deepEqual(roots, [parent, fork]);
+  const group = index.groups.get(parent.id)!;
+  assert.deepEqual(delegatedChildren(group, true, rendered), [earlyA, earlyB, late]);
+  assert.equal(group.counts.total, 3);
+  assert.equal(showDelegatedCaption(roots[1], 0), false);
+  assert.equal(showDelegatedCaption(group.children[0], 1), false);
 
-  const [orphan] = buildSectionNodes([crossProject], index, rendered, null, true);
-  assert.equal(orphan.row.id, crossProject.id);
-  assert.equal(orphan.isOrphan, true);
+  const [orphan] = sectionRoots([crossProject], index, rendered);
+  assert.equal(orphan, crossProject);
+  assert.equal(showDelegatedCaption(orphan, 0), true);
   assert.deepEqual([late, earlyA, earlyB].sort(compareDelegatedChildren).map(row => row.id), ['c-a', 'c-b', 'c-late']);
 });
 
@@ -63,42 +67,40 @@ test('renders missing-parent, parentless, cyclic, and search-separated delegated
   const hiddenParent = session({id: 'hidden-parent'});
   const matchedChild = session({id: 'matched-child', delegated: true, parent: 'hidden-parent'});
 
-  const all = [missing, parentless, orphanChild, selfCycle, cycleA, cycleB, hiddenParent, matchedChild];
-  const index = indexDelegatedSessions(all, null);
-  const rendered = collectRenderedIds([], [], [missing, parentless, orphanChild, selfCycle, cycleA, cycleB, matchedChild]);
+  const remote = session({id: 'remote', delegated: true, parent: 'missing', node: 'remote'});
+  const matches = [missing, parentless, orphanChild, selfCycle, cycleA, cycleB, matchedChild, remote];
+  const index = indexDelegatedSessions([...matches, hiddenParent], null);
+  const rendered = collectRenderedIds([], [], matches);
 
-  const nodes = buildSectionNodes(
-    [missing, parentless, orphanChild, selfCycle, cycleA, cycleB, matchedChild],
-    index,
-    rendered,
-    null,
-    true,
-  );
-  assert.deepEqual(nodes.map(node => node.row.id), ['missing', 'parentless', 'self', 'a', 'b', 'matched-child']);
-  assert.ok(nodes.every(node => node.isOrphan));
-  assert.deepEqual(nodes[0].children.map(child => child.row.id), ['orphan-child']);
+  const roots = sectionRoots(matches, index, rendered);
+  assert.deepEqual(roots, [missing, parentless, selfCycle, cycleA, cycleB, matchedChild, remote]);
+  assert.ok(roots.every(row => showDelegatedCaption(row, 0)));
+  assert.deepEqual(index.groups.get(missing.id)?.children, [orphanChild]);
 });
 
 test('keeps pinned delegated children independent and nests unpinned children under pinned parents', () => {
   const parent = session({id: 'parent'});
   const pinnedChild = session({id: 'pinned-child', delegated: true, parent: 'parent'});
   const unpinnedChild = session({id: 'unpinned-child', delegated: true, parent: 'parent'});
-  const grandchild = session({id: 'grandchild', delegated: true, parent: 'pinned-child'});
+  const grandchild = session({id: 'grandchild', delegated: true, parent: 'pinned-child', waiting: true});
   const pins = new Set(['pinned-child']);
 
   const all = [parent, pinnedChild, unpinnedChild, grandchild];
   const index = indexDelegatedSessions(all, pins);
   const rendered = collectRenderedIds([pinnedChild], [], [parent, unpinnedChild, grandchild]);
 
-  const pinnedNodes = buildSectionNodes([pinnedChild], index, rendered, pins, true);
-  assert.deepEqual(pinnedNodes.map(node => node.row.id), ['pinned-child']);
-  assert.equal(pinnedNodes[0].isPinned, true);
-  assert.deepEqual(pinnedNodes[0].children.map(child => child.row.id), ['grandchild']);
-
-  const recentNodes = buildSectionNodes([parent, unpinnedChild, grandchild], index, rendered, pins, true);
-  assert.deepEqual(recentNodes.map(node => node.row.id), ['parent']);
-  assert.deepEqual(recentNodes[0].children.map(child => child.row.id), ['unpinned-child']);
-  assert.equal(recentNodes[0].counts.total, 3);
+  assert.deepEqual(sectionRoots([pinnedChild], index, rendered), [pinnedChild]);
+  assert.equal(showDelegatedCaption(pinnedChild, 0), true);
+  assert.deepEqual(index.groups.get(pinnedChild.id)?.children, [grandchild]);
+  assert.deepEqual(sectionRoots([parent, unpinnedChild, grandchild], index, rendered), [parent]);
+  const group = index.groups.get(parent.id)!;
+  assert.deepEqual(group.children, [unpinnedChild]);
+  assert.equal(group.counts.total, 3);
+  assert.equal(group.urgency, 'Needs you');
+  const filtered = collectRenderedIds([pinnedChild], [], [parent]);
+  assert.deepEqual(delegatedChildren(group, true, filtered), []);
+  assert.deepEqual(delegatedChildren(index.groups.get(pinnedChild.id)!, true, filtered), []);
+  assert.equal(formatDelegatedSummary(group.counts), '3 delegated, 1 needs you');
 });
 
 test('recursively nests beyond depth three while capping indentDepth at three', () => {
@@ -111,16 +113,14 @@ test('recursively nests beyond depth three while capping indentDepth at three', 
     session({id: 'd5', delegated: true, parent: 'd4'}),
   ];
   const index = indexDelegatedSessions(rows, null);
-  const rendered = collectRenderedIds([], [], rows);
-  const [root] = buildSectionNodes(rows, index, rendered, null, true);
-
+  const [root] = sectionRoots(rows, index);
   const chain: {id: string; depth: number; indentDepth: number}[] = [];
-  let current = root;
-  while (current) {
-    chain.push({id: current.row.id, depth: current.depth, indentDepth: current.indentDepth});
-    current = current.children[0];
+  let indentDepth = 0;
+  for (let current: SessionRow | undefined = root; current; current = index.groups.get(current.id)?.children[0]) {
+    const depth = chain.length;
+    chain.push({id: current.id, depth, indentDepth});
+    if (indentDelegatedChildren(depth)) indentDepth++;
   }
-  assert.equal(MAX_DELEGATED_DEPTH, 3);
   assert.deepEqual(chain, [
     {id: 'd0', depth: 0, indentDepth: 0},
     {id: 'd1', depth: 1, indentDepth: 1},
@@ -129,7 +129,7 @@ test('recursively nests beyond depth three while capping indentDepth at three', 
     {id: 'd4', depth: 4, indentDepth: 3},
     {id: 'd5', depth: 5, indentDepth: 3},
   ]);
-  assert.equal(root.counts.total, 5);
+  assert.equal(index.groups.get(root.id)?.counts.total, 5);
 });
 
 test('bubbles urgency Needs you > Running > Done and keeps counts when showDelegated is off', () => {
@@ -148,12 +148,10 @@ test('bubbles urgency Needs you > Running > Done and keeps counts when showDeleg
 
   const all = [parent, doneChild, runningChild, waitingGrandchild];
   const index = indexDelegatedSessions(all, null);
-  const rendered = collectRenderedIds([], [], [parent]);
-  const [hidden] = buildSectionNodes([parent], index, rendered, null, false);
-
-  assert.deepEqual(hidden.children, []);
+  const hidden = index.groups.get(parent.id)!;
+  assert.equal(delegatedChildren(hidden, false), undefined);
   assert.deepEqual(hidden.counts, {total: 3, waiting: 1, working: 1, done: 1});
-  assert.equal(hidden.childUrgency, 'Needs you');
+  assert.equal(hidden.urgency, 'Needs you');
   assert.equal(formatDelegatedSummary(hidden.counts), '3 delegated, 1 needs you, 1 running');
   assert.equal(formatDelegatedSummary({total: 3, waiting: 1, working: 0, done: 2}), '3 delegated, 1 needs you');
   assert.equal(formatDelegatedSummary({total: 2, waiting: 0, working: 2, done: 0}), '2 delegated, 2 running');
