@@ -459,7 +459,8 @@ impl Loader<'_, '_> {
         let props = [sources[0], sources[1], Some(node)].map(|n| n?.child("spPr"));
         let style = node.child("style");
         let appearance = |loader: &mut Self| {
-            let geometry = props.iter().rev().flatten().find_map(|p| geometry(p, extent)).unwrap_or_else(rect_geometry);
+            let geometry = props.iter().rev().flatten().find_map(|p| geometry(p, extent))
+                .unwrap_or_else(|| Geometry::Preset { name: "rect".into(), adjust: Vec::new() });
             let line = loader.line(s, style, props.iter().flatten().filter_map(|p| p.child("ln")));
             (geometry, line, loader.shadow(s, style, &props))
         };
@@ -737,10 +738,6 @@ fn notes_text(root: &Node) -> Option<String> {
         if notes[start..].trim().is_empty() { notes.truncate(start); }
     }
     (!notes.is_empty()).then_some(notes)
-}
-
-fn rect_geometry() -> Geometry {
-    Geometry::Preset { name: "rect".into(), adjust: Vec::new() }
 }
 
 fn geometry(sp_pr: &Node, (w, h): (f64, f64)) -> Option<Geometry> {

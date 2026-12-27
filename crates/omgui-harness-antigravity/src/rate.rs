@@ -161,14 +161,6 @@ impl RateGuard {
         writeln!(file, "{now} omgui").map_err(|err| omgui_util_api::error::err(Errc::Io, format!("{}: {err}", path.display())))
     }
 
-    fn observe(&self, text: &str) {
-        if account_problem(text) {
-            self.stop();
-        } else if rate_limited(text) {
-            self.pause();
-        }
-    }
-
     fn write_marker(&self, name: &str, value: &str) -> io::Result<()> {
         let target = self.path(name);
         let temp = self.dir.join(format!("{name}.{}.tmp", unique("omgui")));
@@ -247,7 +239,11 @@ impl LaunchGuard for RateGuard {
         if self.handled_startup.swap(true, Ordering::Relaxed) {
             return;
         }
-        self.observe(stderr);
+        if account_problem(stderr) {
+            self.stop();
+        } else if rate_limited(stderr) {
+            self.pause();
+        }
     }
 }
 

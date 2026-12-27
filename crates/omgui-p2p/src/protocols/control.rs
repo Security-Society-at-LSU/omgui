@@ -1,11 +1,10 @@
 use crate::node::Node;
 use crate::transport::{Connection, Stream};
-use crate::wire::{self, Control, ControlFrame, Envelope, GrantRenewal, GrantRenewalResult, Presence};
+use crate::wire::{self, Control, ControlFrame, Envelope, GrantRenewal, GrantRenewalResult};
 use crate::{protocol, refused};
 use omgui_bus_api::trust::GrantId;
 use omgui_id::PublicKey;
 use omgui_util_api::error::{Errc, Result};
-use omgui_util_api::time::now_ms;
 
 async fn hello(node: &Node, conn: &Connection, stream: &mut Stream) -> Result<()> {
     let limit = node.0.config.limits.handshake_idle_timeout;
@@ -26,8 +25,6 @@ pub(crate) async fn call(node: &Node, conn: &Connection, request: Control) -> Re
     let answer: ControlFrame = wire::call_idle(&mut stream, &ControlFrame::from(request), limit).await?;
     answer.body.ok_or_else(|| protocol("empty answer"))
 }
-
-pub(crate) fn presence() -> Control { Control::Presence(Presence { online: true, last_seen_ms: Some(now_ms()) }) }
 
 pub(crate) async fn serve(node: &Node, conn: &Connection, stream: &mut Stream) -> Result<()> {
     let peer = conn.peer;

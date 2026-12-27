@@ -842,8 +842,11 @@ fn recover_at(dir: &Path, options: JournalOptions, sample: (Header, u32, u64, u6
 }
 
 fn validate_session_id(id: &str) -> Result<()> {
-    let safe = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
-    if (1..=128).contains(&id.len()) && !id.starts_with('.') && id.bytes().all(safe) { return Ok(()); }
+    if (1..=128).contains(&id.len()) && !id.starts_with('.')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Ok(());
+    }
     fail(Errc::InvalidArgument, format!("session id {id:?} must be 1 to 128 ASCII letters, digits, '-', '_' or '.', and not start with '.'"))
 }
 

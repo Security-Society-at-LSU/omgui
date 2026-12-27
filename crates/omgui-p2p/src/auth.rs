@@ -181,13 +181,6 @@ impl GrantAccess {
     }
 }
 
-fn target(draft: &Draft) -> DomNodeId {
-    match draft {
-        Draft::Insert { parent, .. } => *parent,
-        Draft::Set { node, .. } | Draft::Append { node, .. } | Draft::Remove { node } => *node,
-    }
-}
-
 fn writes_private_record(draft: &Draft, dom: &Dom) -> bool {
     use omgui_journal::shared::is_opencode_record;
     use omgui_core_api::{attr, schema::TEXT};
@@ -220,13 +213,13 @@ impl Authorize for GrantAccess {
         }
         Errc::PermissionDenied.reject_if(writes_private_record(draft, dom),
             "only the host can change native OpenCode records")?;
-        let host_only = match draft {
-            Draft::Insert { kind, attrs, .. } => attrs.keys().any(|name| is_host_only_field(*kind, name)),
-            Draft::Set { node, name, .. } => dom.get(*node).is_some_and(|n| is_host_only_field(n.kind, name)),
-            Draft::Append { .. } | Draft::Remove { .. } => false,
+        let (target, host_only) = match draft {
+            Draft::Insert { parent, kind, attrs, .. } => (*parent, attrs.keys().any(|name| is_host_only_field(*kind, name))),
+            Draft::Set { node, name, .. } => (*node, dom.get(*node).is_some_and(|n| is_host_only_field(n.kind, name))),
+            Draft::Append { node, .. } | Draft::Remove { node } => (*node, false),
         };
         if host_only { return fail(Errc::PermissionDenied, "only the host can write local session metadata"); }
-        if self.allows_in(requester, dom, Action::Drive, Some(target(draft))) { Ok(()) } else { fail(Errc::PermissionDenied, format!("no drive grant on {session} for this peer")) }
+        if self.allows_in(requester, dom, Action::Drive, Some(target)) { Ok(()) } else { fail(Errc::PermissionDenied, format!("no drive grant on {session} for this peer")) }
     }
 }
 

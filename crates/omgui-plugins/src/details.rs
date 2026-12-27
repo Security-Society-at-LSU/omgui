@@ -73,7 +73,10 @@ fn inspect(local: Option<&Path>) -> Details {
     if let Some(package) = collect(object(root, "package.json"), &mut problems)
         && let Some(extensions) = package["omp"]["extensions"].as_array().filter(|items| !items.is_empty())
     {
-        components.extend(extensions.iter().filter_map(extension_name).map(|name| Component { kind: ComponentKind::Extension, name }));
+        components.extend(extensions.iter().filter_map(|extension| {
+            let name = string_or_field(extension, "name").or_else(|| text(extension, "id"))?;
+            Some(Component { kind: ComponentKind::Extension, name })
+        }));
         details.warnings.push("Loads executable extensions.".into());
     }
     details.components = if problems.is_empty() { Ok(components.into_iter().collect()) } else {
@@ -111,10 +114,6 @@ fn entries<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = (&'a String,
 fn keywords(manifest: &Value) -> Option<String> {
     let keywords: Vec<_> = manifest.get("keywords")?.as_array()?.iter().filter_map(Value::as_str).map(str::trim).filter(|word| !word.is_empty()).collect();
     (!keywords.is_empty()).then(|| keywords.join(", "))
-}
-
-fn extension_name(extension: &Value) -> Option<String> {
-    string_or_field(extension, "name").or_else(|| text(extension, "id"))
 }
 
 fn named(value: &Value, key: &str) -> Vec<String> {

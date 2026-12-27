@@ -195,12 +195,12 @@ pub(super) fn join(app: &mut Runtime, root: &str, caller: &str) -> Result<(), St
         super::remember(app, root, caller);
         return Ok(());
     }
-    let name = if caller == root { "lead".to_owned() } else { member_slug(app, caller) };
+    let name = if caller == root {
+        "lead".to_owned()
+    } else {
+        app.context(caller).ok().and_then(|ctx| ctx["role"].as_str().map(label_slug)).unwrap_or_else(|| "agent".into())
+    };
     super::join_as(app, root, caller, &name)
-}
-
-fn member_slug(app: &Runtime, caller: &str) -> String {
-    app.context(caller).ok().and_then(|ctx| ctx["role"].as_str().map(label_slug)).unwrap_or_else(|| "agent".into())
 }
 
 pub fn label_slug(text: &str) -> String {

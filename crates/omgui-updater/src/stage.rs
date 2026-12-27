@@ -244,9 +244,10 @@ pub(crate) enum Proof {
 }
 
 pub(crate) fn verify_proof(staged: &Staged, trusted: &[VerifyingKey], attesters: &[Attester]) -> Result<Proof> {
-    let artifact = staged.artifact_file(&staged.manifest.artifact_name);
+    let artifact = staged.artifact();
     let unsigned = || omgui_util_api::error::err(Errc::NotFound, format!("signature check failed: {} has no signature or build attestation", artifact.display()));
-    let digest = digest_file(&artifact).map_err(|e| omgui_util_api::error::err(Errc::Corrupt, format!("{}: {e}", artifact.display())))?;
+    let digest = digest_into(&artifact, &mut vec![0u8; 64 * 1024])
+        .map_err(|e| omgui_util_api::error::err(Errc::Corrupt, format!("{}: {e}", artifact.display())))?;
     let (actual, expected) = (hex::encode(digest), staged.manifest.sha256.to_ascii_lowercase());
     if actual != expected {
         return Err(mismatch("sha256", &expected, &actual));
@@ -333,10 +334,6 @@ fn tree(root: &Path) -> Result<BTreeMap<PathBuf, Entry>> {
         }
     }
     Ok(found)
-}
-
-fn digest_file(path: &Path) -> io::Result<[u8; 32]> {
-    digest_into(path, &mut vec![0u8; 64 * 1024])
 }
 
 fn digest_into(path: &Path, buf: &mut [u8]) -> io::Result<[u8; 32]> {

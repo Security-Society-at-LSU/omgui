@@ -35,10 +35,6 @@ pub(super) fn sanitize_name(name: &str) -> String {
     name.trim_start_matches('/').chars().filter(|c| !c.is_control()).take(100).collect()
 }
 
-fn sanitize_offer_name(name: &str) -> String {
-    name.chars().filter(|c| !c.is_control()).take(120).collect()
-}
-
 fn parse_kind(uri: &SurfaceUri) -> Result<ViewKind> {
     match uri.name().split_once('/') {
         None if uri.name() == "containers" => Ok(ViewKind::Containers),
@@ -71,7 +67,8 @@ impl Docker {
             return Ok(());
         }
         let approve = approval.ok_or_else(not_approved)?;
-        approve(owner.to_owned(), "View Docker output?".into(), sanitize_offer_name(&info.name)).await
+        let offer_name = info.name.chars().filter(|c| !c.is_control()).take(120).collect();
+        approve(owner.to_owned(), "View Docker output?".into(), offer_name).await
     }
 
     pub(crate) async fn refresh(&self) -> bool {

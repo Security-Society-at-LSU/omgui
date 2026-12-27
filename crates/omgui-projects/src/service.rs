@@ -94,8 +94,8 @@ fn sync_links(folder: &Path, mut wanted: BTreeSet<&Path>) -> std::io::Result<()>
 
 fn isolated(folder: PathBuf) -> Result<PathBuf> {
     let temp = std::env::temp_dir();
-    let same = |a: &Path, b: &Path| a == b || a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b));
-    if !same(&folder, &temp) {
+    let same = folder == temp || folder.canonicalize().is_ok_and(|a| temp.canonicalize().is_ok_and(|b| a == b));
+    if !same {
         return Ok(folder);
     }
     Ok(tempfile::Builder::new().tempdir_in(&folder)?.keep())

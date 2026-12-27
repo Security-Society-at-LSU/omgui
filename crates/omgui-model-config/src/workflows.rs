@@ -161,7 +161,6 @@ fn parse(text: &str) -> Result<Parsed> {
                 return Err(malformed(format!("workflow marker `{role}` does not match its role line")));
             }
             let span = start..close + marker.len();
-            let external = || Rules::External { text: text[body_start..close].to_owned() };
             let candidate = when.and_then(|when| {
                 let name = body.iter().find_map(|l| l.strip_prefix("## "))
                     .and_then(|s| s.trim().strip_suffix(" Mode")).unwrap_or(role).trim().to_owned();
@@ -179,7 +178,7 @@ fn parse(text: &str) -> Result<Parsed> {
             });
             let rules = candidate.filter(|rules| {
                 render(role, rules, false).is_ok_and(|rendered| rendered.lines().eq(text[span.clone()].lines()))
-            }).unwrap_or_else(external);
+            }).unwrap_or_else(|| Rules::External { text: text[body_start..close].to_owned() });
             blocks.push(Block { role: role.to_owned(), span, rules });
         } else if let Some((level, title)) = heading(line) && title.ends_with(" Mode") {
             let mut role = None;

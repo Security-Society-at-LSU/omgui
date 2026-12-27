@@ -197,10 +197,6 @@ impl ProfileStore {
             .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry)))
     }
 
-    fn slugs(&self) -> impl Iterator<Item = String> {
-        self.entries().filter_map(|(slug, entry)| (Self::valid_profile_slug(&slug) && entry.path().is_dir()).then_some(slug))
-    }
-
     pub fn list_with(&self, known: Option<(&str, &str)>) -> Vec<(String, String)> {
         self.list_with_warnings(known).0
     }
@@ -326,7 +322,9 @@ impl ProfileStore {
         if slug == active_slug {
             return fail(Errc::Busy, format!("profile `{slug}` is active and can't be deleted"));
         }
-        Errc::Rejected.reject_if(self.slugs().nth(1).is_none(), "refusing to delete the last profile")?;
+        let last_profile = self.entries().filter(|(slug, entry)| Self::valid_profile_slug(slug) && entry.path().is_dir())
+            .nth(1).is_none();
+        Errc::Rejected.reject_if(last_profile, "refusing to delete the last profile")?;
         let dir = self.dir(slug);
         std::fs::remove_dir_all(&dir).with_context(|| dir.display())
     }

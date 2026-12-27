@@ -342,7 +342,8 @@ impl Node {
     }
 
     async fn probe(&self, peer: NodeId) {
-        if let Err(error) = self.control_call(peer, control::presence()).await {
+        let presence = wire::Presence { online: true, last_seen_ms: Some(omgui_util_api::time::now_ms()) };
+        if let Err(error) = self.control_call(peer, Control::Presence(presence)).await {
             tracing::debug!(%peer, %error, "peer unreachable");
             self.0.peers.locked().offline(&peer);
             return self.changed();
