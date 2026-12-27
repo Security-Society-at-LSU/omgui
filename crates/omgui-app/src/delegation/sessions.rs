@@ -50,7 +50,7 @@ pub fn dom_busy(dom: &Dom) -> bool {
 pub(super) fn spawn(app: &mut Runtime, mut spawn: Spawn, prompt: Prompt) {
     let id = spawn.config.session_id.clone();
     let capabilities = spawn.adapter.capabilities();
-    app.state.interop.starting = Some(Starting { id: id.clone(), cancelled: false });
+    app.state.interop.starting.insert(id.clone(), Starting::default());
     app.defer(move |app| async move {
         let launch = if capabilities.mcp_servers { app.ensure_interop_host().await } else { Ok(()) };
         app.prepare_interop_config(spawn.adapter.harness(), &capabilities, &mut spawn.config, Some(spawn.parent.clone()));
@@ -61,7 +61,8 @@ pub(super) fn spawn(app: &mut Runtime, mut spawn: Spawn, prompt: Prompt) {
             Err(error) => Err(error),
         };
         let cancelled = app.with_orchestration(|runtime| {
-            let cancelled = runtime.state.interop.starting.take().expect("admitted launch").cancelled;
+            let cancelled = runtime.state.interop.starting[&id].cancelled;
+            if !cancelled || running.is_err() { runtime.state.interop.starting.remove(&id); }
             if let Some((owner, board_join)) = runtime.state.interop.live.get(&id).and_then(|child| child.extension.clone()) {
                 let kind = omgui_ext_api::EventKind::LaunchSettled { started: running.is_ok() && !cancelled, by: owner.clone(), board_join };
                 crate::extensions::owner_event(runtime, &owner, &id, kind);
@@ -75,7 +76,10 @@ pub(super) fn spawn(app: &mut Runtime, mut spawn: Spawn, prompt: Prompt) {
             cancelled
         });
         match running {
-            Ok(_) if cancelled => { let _ = app.close(&id, false).await; }
+            Ok(_) if cancelled => {
+                let _ = app.close(&id, false).await;
+                app.with_orchestration(|runtime| runtime.state.interop.starting.remove(&id));
+            }
             Ok(harness) => {
                 app.observe_orchestration(&id);
                 let delegated = app.begin_delegated_send(&id);
@@ -95,7 +99,7 @@ pub fn interrupt(app: &mut Runtime, id: &str, harness: Arc<dyn HarnessSession>) 
 }
 
 pub fn interrupt_and_close(app: &mut Runtime, id: &str) {
-    if let Some(start) = app.state.interop.starting.as_mut().filter(|start| start.id == id) {
+    if let Some(start) = app.state.interop.starting.get_mut(id) {
         start.cancelled = true;
         return finish(app, id, JobStatus::Cancelled, String::new());
     }

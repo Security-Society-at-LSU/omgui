@@ -13,7 +13,6 @@ use std::time::Duration;
 
 pub const STATE_FOLDER: &str = "agy-rate";
 pub const DIR_VAR: &str = "AGY_RATE_DIR";
-pub const MIN_GAP: Duration = Duration::from_secs(10);
 pub const COOLDOWN: Duration = Duration::from_secs(900);
 pub const STOP: &str = "STOP";
 pub const COOLDOWN_FILE: &str = "cooldown";
@@ -54,8 +53,6 @@ fn unique(prefix: &str) -> String {
 
 pub struct RateGuard {
     dir: PathBuf,
-    min_gap: Duration,
-    cooldown: Duration,
     started: AtomicBool,
     handled_startup: AtomicBool,
 }
@@ -79,34 +76,23 @@ impl RateGuard {
 
     async fn enter(&self) -> Result<()> {
         std::fs::create_dir_all(&self.dir).map_err(|err| omgui_util_api::error::err(Errc::Io, format!("{}: {err}", self.dir.display())))?;
-        let gap_ms = i64::try_from(self.min_gap.as_millis()).unwrap_or(i64::MAX);
-        loop {
-            let lock = self.acquire().await?;
-            if self.path(STOP).exists() {
+        let _lock = self.acquire().await?;
+        if self.path(STOP).exists() {
+            return fail(
+                Errc::Rejected,
+                format!("Antigravity is stopped after a possible account problem; check your Antigravity account, then delete {}", self.path(STOP).display()),
+            );
+        }
+        if let Some(until) = self.cooldown_until() {
+            let until_ms = i64::try_from(until.saturating_mul(1000)).unwrap_or(i64::MAX);
+            if until_ms > now_ms() {
                 return fail(
-                    Errc::Rejected,
-                    format!("Antigravity is stopped after a possible account problem; check your Antigravity account, then delete {}", self.path(STOP).display()),
+                    Errc::Busy,
+                    format!("Antigravity is paused after repeated rate limiting; try again after {}", format_iso_ms(until_ms)),
                 );
             }
-            let now = now_ms();
-            if let Some(until) = self.cooldown_until() {
-                let until_ms = i64::try_from(until.saturating_mul(1000)).unwrap_or(i64::MAX);
-                if until_ms > now {
-                    return fail(
-                        Errc::Busy,
-                        format!("Antigravity is paused after repeated rate limiting; try again after {}", format_iso_ms(until_ms)),
-                    );
-                }
-            }
-            let wait = self.last_start_ms().map_or(0, |last| gap_ms.saturating_sub(now.saturating_sub(last)).max(0));
-            if wait > 0 {
-                drop(lock);
-                tokio::time::sleep(Duration::from_millis(wait as u64)).await;
-                continue;
-            }
-            self.append_start(now_secs())?;
-            return Ok(());
         }
+        self.append_start(now_secs())
     }
 
     async fn acquire(&self) -> Result<DirLock> {
@@ -128,8 +114,8 @@ impl RateGuard {
                 let stale_path = self.dir.join(format!("{LOCK}.stale.{}", unique("omgui")));
                 if std::fs::rename(&path, &stale_path).is_ok() {
                     let _ = std::fs::remove_dir_all(&stale_path);
+                    continue;
                 }
-                continue;
             }
             tokio::time::sleep(LOCK_POLL).await;
         }
@@ -137,18 +123,6 @@ impl RateGuard {
 
     fn cooldown_until(&self) -> Option<u64> {
         std::fs::read_to_string(self.path(COOLDOWN_FILE)).ok()?.trim().parse().ok()
-    }
-
-    fn last_start_ms(&self) -> Option<i64> {
-        let path = self.path(RUNS_LOG);
-        let secs: i64 = std::fs::read_to_string(&path).ok()?.lines().rev().find_map(|line| line.split_whitespace().next()?.parse().ok())?;
-        let secs_ms = secs.checked_mul(1000)?;
-        let written = std::fs::metadata(&path)
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .and_then(|age| i64::try_from(age.as_millis()).ok());
-        Some(written.filter(|ms| *ms >= secs_ms).unwrap_or_else(|| secs_ms.saturating_add(1000)))
     }
 
     fn append_start(&self, now: u64) -> Result<()> {
@@ -179,7 +153,7 @@ impl RateGuard {
     }
 
     fn pause(&self) {
-        let until = now_secs().saturating_add(self.cooldown.as_secs());
+        let until = now_secs().saturating_add(COOLDOWN.as_secs());
         if self.cooldown_until().is_none_or(|current| current < until)
             && let Err(err) = self.write_marker(COOLDOWN_FILE, &until.to_string()) {
                 tracing::warn!(%err, dir = %self.dir.display(), "couldn't write Antigravity's cooldown");

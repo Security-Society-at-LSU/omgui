@@ -52,7 +52,7 @@ async fn ten_real_omp_delegates_hold_simultaneous_tool_calls() {
         let args = json!({"task":format!("Run exactly this blocking bash tool call: python3 hold.py {i} . Wait for it to return, then answer done. Do not background it."),"harness":"omp","access":"full","model":model,"mode":"async","request_id":format!("capacity-{i}")});
         turn.call("mcp__loa__delegate", &args);
         let request = serde_json::from_value(args).unwrap();
-        let (_, status, _) = lead::delegate(&app, request, start + Duration::from_secs(100)).await
+        let (_, status, _) = app.delegate("lead", request).await
             .unwrap_or_else(|e| panic!("delegate {i}: {e}"));
         updates.push(status);
     }

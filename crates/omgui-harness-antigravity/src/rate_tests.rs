@@ -32,6 +32,18 @@ fn the_state_folder_is_an_absolute_env_override_or_the_omp_home() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_contended_state_lock_admits_every_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let launches = (0..32).map(|_| {
+        let guard = RateGuard::new(dir.path());
+        tokio::spawn(async move { guard.enter().await })
+    });
+    for launch in launches.collect::<Vec<_>>() { launch.await.unwrap().unwrap(); }
+    assert_eq!(std::fs::read_to_string(dir.path().join(RUNS_LOG)).unwrap().lines().count(), 32);
+    assert!(!dir.path().join(LOCK).exists());
+}
+
 #[test]
 fn a_marker_write_replaces_an_existing_file() {
     let dir = tempfile::tempdir().unwrap();
