@@ -111,8 +111,8 @@ struct InventoryPage {
 }
 
 impl InventoryPage {
-    fn row(&self, index: usize) -> Option<&ContainerSummary> {
-        self.rows.get(self.offset + index)
+    fn visible(&self) -> &[ContainerSummary] {
+        &self.rows[self.offset..(self.offset + VISIBLE_CONTAINERS).min(self.rows.len())]
     }
 }
 
@@ -181,7 +181,7 @@ impl Hits {
             Self::Inventory(page) if (ROW_Y..ROW_Y + ROW_HEIGHT * VISIBLE_CONTAINERS as f32).contains(&y) => {
                 let n = ((y - ROW_Y) / ROW_HEIGHT) as usize;
                 let y = y - ROW_Y - ROW_HEIGHT * n as f32;
-                let row = page.row(n)?;
+                let row = page.visible().get(n)?;
                 let (_, _, action) = row_actions(&row.state).into_iter().find(|&(left, width, action)| {
                     action.available(&row.state) && over_button(x, y, (left, 8.0, width))
                 })?;
@@ -524,37 +524,31 @@ async fn paint_frames(shared: Arc<Shared>) {
     }
 }
 
-fn same_rows(a: &[ContainerSummary], b: &[ContainerSummary]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
-        a.id == b.id && a.names == b.names && a.image == b.image && a.state == b.state && a.status == b.status
-            && a.ports.len() == b.ports.len() && a.ports.iter().zip(&b.ports).all(|(a, b)| {
-                a.ip == b.ip && a.private_port == b.private_port && a.public_port == b.public_port && a.protocol == b.protocol
-            })
-    })
+fn update_inventory(shared: &Shared, result: Result<Vec<ContainerSummary>>) -> bool {
+    let mut state = shared.state.locked();
+    if shared.cancel.is_cancelled() { return false; }
+    let Pane::Inventory(inventory) = &mut state.pane else { unreachable!() };
+    let old_status = inventory.status;
+    inventory.status = if result.is_ok() { InventoryStatus::Ready } else { InventoryStatus::Unavailable };
+    let mut repaint = old_status != inventory.status;
+    let page = &mut inventory.page;
+    if let Ok(rows) = result && *page.rows != rows {
+        let next = InventoryPage {
+            offset: page.offset.min(rows.len().saturating_sub(VISIBLE_CONTAINERS)),
+            rows: Arc::new(rows),
+        };
+        repaint = repaint || page.rows.len() != next.rows.len() || next.rows.len() <= VISIBLE_CONTAINERS
+            || page.visible() != next.visible();
+        *page = next;
+    }
+    if repaint { shared.changed(&mut state, 0); }
+    true
 }
 
 async fn poll_inventory(shared: Arc<Shared>) {
     loop {
         let result = request(&shared.cancel, "Could not list Docker containers", shared.engine.containers()).await;
-        {
-            let mut state = shared.state.locked();
-            if shared.cancel.is_cancelled() { return; }
-            let Pane::Inventory(inventory) = &mut state.pane else { unreachable!() };
-            let old_status = inventory.status;
-            let mut changed = false;
-            match result {
-                Ok(rows) => {
-                    inventory.status = InventoryStatus::Ready;
-                    if !same_rows(&inventory.page.rows, &rows) {
-                        inventory.page.offset = inventory.page.offset.min(rows.len().saturating_sub(VISIBLE_CONTAINERS));
-                        inventory.page.rows = Arc::new(rows);
-                        changed = true;
-                    }
-                }
-                Err(_) => inventory.status = InventoryStatus::Unavailable,
-            }
-            if changed || old_status != inventory.status { shared.changed(&mut state, 0); }
-        }
+        if !update_inventory(&shared, result) { return; }
         tokio::select! {
             biased;
             _ = shared.cancel.cancelled() => return,
@@ -600,8 +594,13 @@ fn update_logs(shared: &Shared, update: impl FnOnce(&mut LogView)) -> bool {
     let mut state = shared.state.locked();
     if shared.cancel.is_cancelled() { return false; }
     let Pane::Logs(logs) = &mut state.pane else { unreachable!() };
+    let old_status = logs.status;
     update(logs);
-    shared.changed(&mut state, 0);
+    let back = logs.text.back;
+    let oldest_page = HISTORY + 1 - usize::from(ROWS);
+    if old_status != logs.status || back == 0 || back == oldest_page {
+        shared.changed(&mut state, 0);
+    }
     true
 }
 
@@ -945,7 +944,7 @@ fn draw_inventory(canvas: &mut Canvas, fonts: &Fonts, inventory: &Inventory) -> 
     };
     let x = WIDTH as f32 - INSET - fonts.text_width(&right, 15.0, true);
     canvas.draw_text(fonts, style(15.0, true, if inventory.status == InventoryStatus::Unavailable { RED } else { MUTED }), x, 25.0, &right);
-    for (i, row) in page.rows.iter().skip(page.offset).take(VISIBLE_CONTAINERS).enumerate() {
+    for (i, row) in page.visible().iter().enumerate() {
         let y = ROW_Y + i as f32 * ROW_HEIGHT;
         canvas.fill_rect(INSET, y, WIDTH as f32 - 2.0 * INSET, 1.0, LINE);
         text(canvas, fonts, style(17.0, true, FG), INSET, y + 7.0, 350.0, container_name(row));
