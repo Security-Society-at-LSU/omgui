@@ -25,9 +25,12 @@ const resizeObserver = {
     });
   },
 };
-const mathModule = {
-  name: 'temml-module',
+const workspaceImports = {
+  name: 'workspace-imports',
   setup(build) {
+    build.onResolve({filter: /^\.\/app\//}, ({kind, path}) => {
+      if (kind === 'dynamic-import') throw new Error(`Import ${path} statically to avoid lazy wrappers around every workspace module`);
+    });
     build.onResolve({filter: /^temml$/}, () => ({path: './temml.js', external: true}));
   },
 };
@@ -52,12 +55,12 @@ await Promise.all([
   build({
     ...browser,
     format: 'esm',
-    plugins: [resizeObserver, mathModule],
+    plugins: [resizeObserver, workspaceImports],
     define: {...common.define, 'process.platform': '"win32"'},
     stdin: {
       resolveDir: common.absWorkingDir,
-      contents: `export const desktop = () => import('./app/renderer/bootstrap.tsx');
-                 export const web = () => import('./app/web/main.tsx');`,
+      contents: `export {startDesktop as desktop} from './app/renderer/bootstrap.tsx';
+                 export {startWeb as web} from './app/web/main.tsx';`,
     },
     outfile: 'dist/renderer/workspace.js',
   }),

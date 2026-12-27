@@ -14,7 +14,7 @@ import {TerminalTile} from './TerminalTile';
 import type {BuiltinInstance, LayoutRecovery} from '../../features/tiling/shared/api';
 import {useToast} from '@astryxdesign/core/Toast';
 import {TileTabs} from '../../ui/TileTabs';
-import {Activity, useId, createRef, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode} from 'react';
+import {Activity, useId, createRef, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode} from 'react';
 import '@astryxdesign/core/reset.css';
 import '@astryxdesign/core/astryx.css';
 import '@astryxdesign/theme-neutral/fonts.css';
@@ -478,13 +478,13 @@ function WorkspaceContent() {
     };
   }, [loadPins, loadProjects, reloadFolder, sessionChanges]);
   const [fileViews, setFileView, resetFileViews] = useTileViews<FileView>();
-  function openFiles(view: FileView) {
+  const openFiles = useCallback((view: FileView) => {
     const bench = workbench.current;
     if (!bench) return;
     const instance = bench.instanceFor('files');
     setFileView(instance, view);
     bench.openTile(instance);
-  }
+  }, [setFileView]);
   const applyProfileLayout = useCallback((layout: ProfileLayout, slug: string) => {
     resetFileViews();
     workbench.current?.applyLayout(profileLayoutToElectronLayout(layout), slug);
@@ -764,13 +764,16 @@ function WorkspaceContent() {
     openProjects: () => openProjects(),
   };
   const [pluginsRequest, setPluginsRequest] = useState<{project: string}>();
-  function openSessionTab(tab: SessionTab) {
+  const openSessionTab = useCallback((tab: SessionTab) => {
     const bench = workbench.current;
     if (!bench) return;
     const instance = bench.instanceFor('session');
     setSessionTab(instance, tab);
     bench.openTile(instance);
-  }
+  }, [setSessionTab]);
+  const openFromTitle = useCallback<ComponentProps<typeof SessionTitleMenu>['onOpen']>(tile => tile === 'session-activity'
+    ? openSessionTab('activity') : tile === 'session' ? openSessionTab('branches')
+    : tile === 'files' || tile === 'diff' ? openFiles(tile) : workbench.current?.openTile(tile), [openFiles, openSessionTab]);
   const [peerRequest, setPeerRequest] = useState<{manage: boolean}>();
   function openPeers(manage: boolean) {
     setPeerRequest({manage});
@@ -780,12 +783,12 @@ function WorkspaceContent() {
   const composerOptions = {
     ...sessionContext,
     openRules,
-    pluginMenu: desktop && <PluginMenu key={JSON.stringify([sessionContext.harness, selectedProject])}
-      harness={sessionContext.harness} project={selectedProject ?? ''} onAccounts={() => openPage('Accounts')}
+    pluginMenu: useMemo(() => desktop && <PluginMenu key={JSON.stringify([harness, selectedProject])}
+      harness={harness} project={selectedProject ?? ''} onAccounts={() => openPage('Accounts')}
       onManage={() => {
         setPluginsRequest({project: selectedProject ?? ''});
         workbench.current?.openTile('tools');
-      }} />,
+      }} />, [desktop, harness, selectedProject, openPage]),
     chooseFolder: desktop ? async () => (await client().chooseProjectFolder())?.folder : undefined,
     openDecisions: () => openSessionTab('decisions'),
     onControlAccess: setControlAccess,
@@ -814,9 +817,7 @@ function WorkspaceContent() {
     title: active ? sessionTitle(active) : id ? 'Session' : 'New session',
     renderTitle: active && !remote ? (cwd?: string, branch?: string) =>
       <SessionTitleMenu key={active.id} row={active} cwd={cwd} branch={branch} pinned={pins?.has(active.id)}
-        onPin={pinSession} onChanged={sessionChanged} onOpen={tile => tile === 'session-activity'
-          ? openSessionTab('activity') : tile === 'session' ? openSessionTab('branches')
-          : tile === 'files' || tile === 'diff' ? openFiles(tile) : workbench.current?.openTile(tile)} /> : undefined,
+        onPin={pinSession} onChanged={sessionChanged} onOpen={openFromTitle} /> : undefined,
     activityChatJump,
     openChildSession: select,
     focusRequest,

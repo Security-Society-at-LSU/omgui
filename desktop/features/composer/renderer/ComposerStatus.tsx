@@ -36,9 +36,11 @@ function OutputRate({outputRate}: {outputRate: () => number | undefined}) {
   </Tooltip>;
 }
 
+const workingSpinner = <Spinner size="md" aria-label="Working" />;
+
 export function WorkingIndicator({outputRate, stream}: {outputRate: () => number | undefined; stream?: string}) {
   return <HStack gap={2} vAlign="center" className="composer-activity">
-    <Spinner size="md" aria-label="Working" />
+    {workingSpinner}
     {stream !== undefined && <OutputRate key={stream} outputRate={outputRate} />}
   </HStack>;
 }

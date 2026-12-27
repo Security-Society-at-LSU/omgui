@@ -1,22 +1,22 @@
-import {useRef} from 'react';
+import {memo, useRef, type ReactNode} from 'react';
 import {
   Button, DropdownMenu, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSubMenu,
   HStack, Icon, Text,
 } from '@astryxdesign/core';
 import {AtSign, BookOpen, Folder, Paperclip, Shield, SquareSlash} from 'lucide-react';
-import {useComposer} from './composerContext';
 import {InputIcon} from '../../../ui/InputIcons';
 import type {ComposerControlAccess} from '../../session-controls/shared/api';
 
-export function AttachFiles({isNonlocal, insert, mention, folder, slash, controls}: {
+export const AttachFiles = memo(function AttachFiles({isNonlocal, insert, mention, folder, slash, controls, pluginMenu, openRules}: {
   isNonlocal: boolean;
+  pluginMenu: ReactNode;
+  openRules: () => void;
   insert: (files: File[]) => Promise<void>;
   mention?: () => void;
   folder?: () => void;
   slash?: () => void;
   controls?: ComposerControlAccess;
 }) {
-  const {pluginMenu, openRules} = useComposer();
   const input = useRef<HTMLInputElement>(null);
   const permission = controls?.permissions;
   return <>
@@ -51,4 +51,4 @@ export function AttachFiles({isNonlocal, insert, mention, folder, slash, control
       </DropdownMenuSubMenu>}
     </DropdownMenu>
   </>;
-}
+});
