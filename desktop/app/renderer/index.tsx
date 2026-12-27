@@ -34,7 +34,7 @@ import {
 import {ConversationTile, ConversationTilesProvider, type ActivityChatJump, provideChat} from '../../features/chat/renderer/wiring';
 import {InputIcon} from '../../ui/InputIcons';
 import {
-  Composer, ComposerContext, Elapsed, NewSessionControls, PendingMessage, changeDraftText, type Draft, useSessionRevision, createSessionOperations, emptyDraft, useDraftLaunch, provideComposer, useConversationStatus, useOutgoing, imageColor, imageTokens,
+  BusyMessageModeContext, Composer, ComposerContext, Elapsed, NewSessionControls, PendingMessage, changeDraftText, type Draft, useSessionRevision, createSessionOperations, emptyDraft, useDraftLaunch, provideComposer, useConversationStatus, useOutgoing, imageColor, imageTokens,
 } from '../../features/composer/renderer/wiring';
 import {
   MessageContent, createTranscriptStore, SelectedTranscript, provideTranscript, useSelectedTranscript, useLiveTranscript, useDelegatedTranscript, copyTranscriptMath,
@@ -174,9 +174,14 @@ type OpenPage = WorkspacePage & {
   leave: React.RefObject<SettingsLeaveGuard | null>;
 };
 
+const workspace = (
+  <PopupPlacementProvider>
+    {providers.reduceRight<ReactNode>((child, provide) => provide(slots, child), <WorkspaceContent />)}
+  </PopupPlacementProvider>
+);
+
 export function Workspace() {
-  const content = providers.reduceRight<ReactNode>((child, provide) => provide(slots, child), <WorkspaceContent />);
-  return <PopupPlacementProvider>{content}</PopupPlacementProvider>;
+  return <BusyMessageModeContext value={useDesktopPreferences()}>{workspace}</BusyMessageModeContext>;
 }
 
 function useWorkspacePages(workbench: React.RefObject<TileWorkbenchCommands | null>, compact: boolean, phone: boolean, setPicker: (open: boolean) => void) {
@@ -313,7 +318,6 @@ function WorkspaceContent() {
   const mobileWeb = compact && client().host === 'browser';
   const tabletSidebar = useTabletSidebar();
   const phone = mobileWeb && !tabletSidebar;
-  const busyMessageMode = useDesktopPreferences();
   useExtensionSettings();
   const [sessionTabs, setSessionTab] = useTileViews<SessionTab>();
   const notesCloseRequest = useRef<((id: number) => void) | null>(null);
@@ -795,7 +799,6 @@ function WorkspaceContent() {
       draftLaunch.chooseHarness(choice);
       selectChat(null, selectedProject);
     }, [draftLaunch.chooseHarness, selectChat, selectedProject]),
-    busyMessageMode,
     mobile: mobileWeb,
     projectMenu: useMemo(() => desktop ? <ProjectMenu projects={projectNames} current={selectedProject}
       onSelect={newInProject} onCreate={() => createProject(activeHost())} onManage={() => openProjects()}
