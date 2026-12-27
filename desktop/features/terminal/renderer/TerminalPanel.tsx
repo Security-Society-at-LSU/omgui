@@ -48,12 +48,13 @@ export function TerminalOutput({text, label, isVisible = true}: TerminalViewProp
 type Phase = 'idle' | 'starting' | 'running' | 'stopping';
 type Request = {handle: string; timer?: number; running?: boolean; stopping?: boolean; writing?: boolean};
 const emptyOutput = {text: '', truncated: false};
+type OutputListener = (value: typeof emptyOutput) => void;
 
 export function createTerminalBuffer() {
   let output = emptyOutput;
-  let publish: ((value: typeof output) => void) | undefined;
+  let publish: OutputListener | undefined;
   return {
-    listen(listener: (value: typeof output) => void) {
+    listen(listener: OutputListener) {
       publish = listener;
       listener(output);
       return () => { publish = undefined; };
@@ -74,6 +75,22 @@ export function createTerminalBuffer() {
   };
 }
 
+function TerminalScrollback({buffer, isRunning, isVisible}: {
+  buffer: {listen(listener: OutputListener): () => void};
+  isRunning: boolean;
+  isVisible: boolean;
+}) {
+  const [output, setOutput] = useState(emptyOutput);
+  useLayoutEffect(() => {
+    if (isVisible) return buffer.listen(setOutput);
+  }, [buffer, isVisible]);
+
+  return <>
+    {output.truncated && <Text type="supporting">Older terminal output was omitted.</Text>}
+    {(isRunning || output.text) && <TerminalOutput isVisible={isVisible} text={output.text} label="Terminal output" />}
+  </>;
+}
+
 export function TerminalPanel({session, project, isVisible}: {session: string; project: string; isVisible: boolean}) {
   const [phase, setPhase] = useState<Phase>('idle');
   const [notice, setNotice] = useState('Start a local shell for this project.');
@@ -81,14 +98,9 @@ export function TerminalPanel({session, project, isVisible}: {session: string; p
   const [command, setCommand] = useState('');
   const [writing, setWriting] = useState(false);
   const [buffer] = useState(createTerminalBuffer);
-  const [output, setOutput] = useState(emptyOutput);
   const active = useRef<Request | null>(null);
   const commandInput = useRef<HTMLTextAreaElement>(null);
   const api = client();
-
-  useLayoutEffect(() => {
-    if (isVisible) return buffer.listen(setOutput);
-  }, [buffer, isVisible]);
 
   useLayoutEffect(() => () => {
     const request = active.current;
@@ -191,8 +203,7 @@ export function TerminalPanel({session, project, isVisible}: {session: string; p
       <Text role="status" type="supporting">{notice}</Text>
     </HStack>
     {error && <Text role="alert" type="supporting" wordBreak="break-word" style={{color: 'var(--color-error)'}}>{error}</Text>}
-    {output.truncated && <Text type="supporting">Older terminal output was omitted.</Text>}
-    {(phase === 'running' || output.text) && <TerminalOutput isVisible={isVisible} text={output.text} label="Terminal output" />}
+    <TerminalScrollback buffer={buffer} isRunning={phase === 'running'} isVisible={isVisible} />
     {phase === 'running' && <form onSubmit={event => { event.preventDefault(); void submit(); }} onKeyDown={event => {
       if (event.target !== commandInput.current || event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
       event.preventDefault();
