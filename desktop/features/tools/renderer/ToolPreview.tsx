@@ -33,7 +33,7 @@ function usePreviewText(text: string, animate: boolean, animateInitially: boolea
       const index = Math.min(last, Math.floor(elapsed / revealIntervalMs));
       if (index > 0) setReveal(current => current.steps === steps
         ? {...current, end: steps[index], steps: index === last ? undefined : steps} : current);
-      if (index < last) timer = window.setTimeout(tick, Math.max(1, (index + 1) * revealIntervalMs - elapsed));
+      if (index < last) timer = window.setTimeout(tick, Math.ceil((index + 1) * revealIntervalMs - elapsed));
     };
     let timer: number | undefined;
     tick();

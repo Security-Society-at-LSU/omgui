@@ -63,6 +63,7 @@ export function useSessionSnapshot<T, U>(
   scope: ChangeScope<T>,
   poll?: Poll<T>,
   key = sessionId,
+  clearWhen?: (current: Snapshot<T>) => boolean,
 ) {
   const source = useMemo(() => ({sessions, key}), [sessions, key]);
   const [state, setState] = useState<{source: typeof source; current: Snapshot<T>}>();
@@ -77,9 +78,9 @@ export function useSessionSnapshot<T, U>(
     return source.sessions.watch(source.key, sessionId, load, {
       scope,
       poll,
-      receive: current => setState({source, current}),
+      receive: current => setState(clearWhen?.(current) ? undefined : {source, current}),
     });
-  }, [source, sessionId, shown, load, scope, poll]);
+  }, [source, sessionId, shown, load, scope, poll, clearWhen]);
 
   const current: Snapshot<T> = state?.source === source ? state.current : {};
   return {current, refresh, updateSnapshot};
@@ -107,10 +108,15 @@ export const activityRefresh = {
   delegated: selectedSession,
 };
 
+const noAgents = ({snapshot, error}: Snapshot<SessionActivitySnapshot>) =>
+  error === undefined && snapshot?.agents.length === 0;
+
 export function useSessionActivity(sessionId: string | null, shown: boolean, view: keyof typeof activityRefresh) {
   const {scope, poll} = activityRefresh[view];
   const {activity} = useActivitySessions();
-  const {current, refresh} = useSessionSnapshot(activity, localActivitySession(sessionId), shown, readActivity, scope, poll);
+  const id = localActivitySession(sessionId);
+  const {current, refresh} = useSessionSnapshot(activity, id, shown, readActivity, scope, poll, id,
+    view === 'delegated' ? noAgents : undefined);
   return {current, refresh};
 }
 

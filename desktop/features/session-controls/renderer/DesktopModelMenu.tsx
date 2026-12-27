@@ -2,10 +2,13 @@ import {Button, HStack, Icon, Text, Token} from '@astryxdesign/core';
 import {
   DropdownMenu, DropdownMenuDivider, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSubMenu,
 } from '@astryxdesign/core/DropdownMenu';
-import {memo, useLayoutEffect, useRef} from 'react';
+import {memo, useLayoutEffect, useRef, useState} from 'react';
 import {InputIcon} from '../../../ui/InputIcons';
-import {useModelPicker, type ModelPickerProps} from './MobileModelSheet';
+import {effortTitle, useModelSearch, type ModelPickerProps} from './MobileModelSheet';
 import {modelMark} from './ModelMarks';
+
+const width = 'min(20rem, calc(100vw - var(--spacing-8)))';
+const check = <Icon icon="check" size="sm" color="blue" />;
 
 interface DesktopModelMenuProps extends ModelPickerProps {
   provider?: string;
@@ -30,17 +33,15 @@ function presetTitle(role: string, model: string) {
 
 export const DesktopModelMenu = memo(function DesktopModelMenu(props: DesktopModelMenuProps) {
   const {isDefaultOpen, modelLabel, models, model, onModel, effort, isDisabled, provider, presets, onRole, hasModel} = props;
-  const {open, setOpen, onOpenChange, resetSearch, search, filteredModels, noMatches, effortLabel} = useModelPicker(props);
+  const [open, setOpen] = useState(false);
+  const effortLabel = effortTitle(effort);
   useLayoutEffect(() => { if (isDefaultOpen) setOpen(true); }, [isDefaultOpen, setOpen]);
-  const results = useRef<HTMLDivElement>(null);
   const undo = models.find(item => item.isAction);
-  const check = <Icon icon="check" size="sm" color="blue" />;
   const active = presets.find(item => item.active);
-  const width = 'min(20rem, calc(100vw - var(--spacing-8)))';
 
   return (
     <DropdownMenu placement="above" alignment="end" menuWidth={width} isMenuOpen={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={setOpen}
       renderTrigger={trigger => (
         <Button {...trigger} label={`Model: ${modelLabel}`} variant="ghost" size="sm"
           className="session-control-trigger model-menu-trigger" isDisabled={isDisabled}
@@ -68,28 +69,36 @@ export const DesktopModelMenu = memo(function DesktopModelMenu(props: DesktopMod
         </DropdownMenuRadioGroup>
       </DropdownMenuSubMenu>}
       {effortLabel && <DropdownMenuDivider />}
-      <DropdownMenuSubMenu label="More models" menuWidth={width} onOpenChange={resetSearch}
-        header={search('sm', event => {
-          if (event.nativeEvent.isComposing || !['ArrowDown', 'ArrowUp', 'Enter'].includes(event.key)) return;
-          const rows = results.current?.querySelectorAll<HTMLElement>('[role="menuitemradio"]');
-          if (!rows?.length) return;
-          event.preventDefault();
-          event.stopPropagation();
-          if (event.key === 'Enter') rows[0].click();
-          else rows[event.key === 'ArrowDown' ? 0 : rows.length - 1].focus();
-        })}>
-        {noMatches && <DropdownMenuItem label="No matching models" isDisabled />}
-        <DropdownMenuRadioGroup ref={results} className="model-menu-choices" label="Model" value={model} onChange={onModel}>
-          {filteredModels.map(item => !item.isAction && <DropdownMenuRadioItem key={item.value}
-            value={item.value} icon={modelMark(item.brand)}
-            label={<Text type="inherit" maxLines={1}>{item.displayLabel}</Text>}
-            endContent={<HStack gap={2} vAlign="center">
-              {item.description && <Text type="supporting" maxLines={1}>{item.description}</Text>}
-              {item.value === model && check}
-            </HStack>} />)}
-        </DropdownMenuRadioGroup>
-      </DropdownMenuSubMenu>
+      <MoreModels models={models} hasSearch={props.hasSearch} model={model} onModel={onModel} />
       {undo && <DropdownMenuItem label={undo.displayLabel} onClick={() => onModel(undo.value)} />}
     </DropdownMenu>
   );
 });
+
+function MoreModels(props: Pick<ModelPickerProps, 'models' | 'hasSearch' | 'model' | 'onModel'>) {
+  const {model, onModel} = props;
+  const {resetSearch, search, filteredModels, noMatches} = useModelSearch(props);
+  const results = useRef<HTMLDivElement>(null);
+
+  return <DropdownMenuSubMenu label="More models" menuWidth={width} onOpenChange={next => { if (!next) resetSearch(); }}
+    header={search('sm', event => {
+      if (event.nativeEvent.isComposing || !['ArrowDown', 'ArrowUp', 'Enter'].includes(event.key)) return;
+      const rows = results.current?.querySelectorAll<HTMLElement>('[role="menuitemradio"]');
+      if (!rows?.length) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === 'Enter') rows[0].click();
+      else rows[event.key === 'ArrowDown' ? 0 : rows.length - 1].focus();
+    })}>
+    {noMatches && <DropdownMenuItem label="No matching models" isDisabled />}
+    <DropdownMenuRadioGroup ref={results} className="model-menu-choices" label="Model" value={model} onChange={onModel}>
+      {filteredModels.map(item => !item.isAction && <DropdownMenuRadioItem key={item.value}
+        value={item.value} icon={modelMark(item.brand)}
+        label={<Text type="inherit" maxLines={1}>{item.displayLabel}</Text>}
+        endContent={<HStack gap={2} vAlign="center">
+          {item.description && <Text type="supporting" maxLines={1}>{item.description}</Text>}
+          {item.value === model && check}
+        </HStack>} />)}
+    </DropdownMenuRadioGroup>
+  </DropdownMenuSubMenu>;
+}
