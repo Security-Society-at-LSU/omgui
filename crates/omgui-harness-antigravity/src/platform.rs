@@ -6,6 +6,17 @@ pub(crate) fn program_name(token: &str) -> String {
     if cfg!(windows) { token.to_ascii_lowercase() } else { token.to_owned() }
 }
 
+pub(crate) fn remove_lock_dir(path: &Path, token: &str) {
+    if cfg!(windows) {
+        let retired = path.with_extension(token);
+        if std::fs::rename(path, &retired).is_ok() {
+            let _ = std::fs::remove_dir(retired);
+            return;
+        }
+    }
+    let _ = std::fs::remove_dir(path);
+}
+
 #[cfg(windows)]
 pub(crate) fn aliased(path: &Path) -> bool {
     use std::path::Prefix;

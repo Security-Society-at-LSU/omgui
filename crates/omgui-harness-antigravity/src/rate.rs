@@ -181,7 +181,7 @@ impl Drop for DirLock {
         let ours = std::fs::read_to_string(self.path.join(TOKEN)).is_ok_and(|found| found.trim() == self.token);
         if ours {
             let _ = std::fs::remove_file(self.path.join(TOKEN));
-            let _ = std::fs::remove_dir(&self.path);
+            crate::platform::remove_lock_dir(&self.path, &self.token);
         }
     }
 }
