@@ -157,8 +157,6 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
     handled.current = viewRequest;
   }, [viewRequest]);
   const {snapshot, error, busy, notice, command} = usePeers(managing);
-  const [filter, setFilter] = useState('');
-  const [sort, setSort] = useState<PeerSort>('name');
   const [addKey, setAddKey, clearAddKey] = useDraft('');
   const [addAddress, setAddAddress, clearAddAddress] = useDraft('');
   const [selectedPeer, setSelectedPeer] = useState<string>();
@@ -170,8 +168,6 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
 
   const node = snapshot?.node;
   const own = node?.running ? node.key : undefined;
-  const peers = useMemo(() => arrangeContacts(snapshot?.peers ?? [], filter, sort), [snapshot?.peers, filter, sort]);
-  const nearby = useMemo(() => filterContacts(snapshot?.nearby ?? [], filter), [snapshot?.nearby, filter]);
 
   const selected = snapshot?.peers.find(peer => peer.key === selectedPeer);
   useEffect(() => {
@@ -298,27 +294,7 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
       </VStack>
       <TailscaleForm tailscale={snapshot.tailscale} busy={busy} command={command} />
 
-      <Section title="Saved peers">
-        <HStack {...wrapRow} vAlign="center">
-          <VStack style={{flex: '1 1 9rem', minWidth: 0}}>
-            <TextInput label="Filter peers" size="sm" isLabelHidden placeholder="Filter peers" width="100%" value={filter} onChange={setFilter} />
-          </VStack>
-          <Selector label="Sort" isLabelHidden size="sm" value={sort}
-            options={[...PEER_SORTS]}
-            onChange={value => setSort((value ?? 'name') as PeerSort)} />
-        </HStack>
-        {peers.length === 0
-          ? <Text color="secondary">{filter.trim() ? 'No peers match this filter.' : 'No peers yet. Add one by its public key.'}</Text>
-          : peers.map(peerCard)}
-      </Section>
-
-      <Section title="Discovered nearby" empty={filter.trim() ? 'No nearby nodes match this filter.' : 'No other nodes seen on the LAN or tailnet yet.'}>
-        {nearby.map(row => <ItemCard key={row.key} title={<Text weight="semibold">{row.name}  {row.key.slice(0, 12)}</Text>}
-          detail={`${row.source}, ${row.lastSeen}, ${row.appVersion || 'version unknown'} (${row.relation})`}>
-          {actionButton('Copy key', 'ghost', copyKey(row.key))}
-          {actionButton('Add', 'secondary', command(() => client().peersAddNearby(row.key), 'Peer added'), busy)}
-        </ItemCard>)}
-      </Section>
+      <PeerContacts snapshot={snapshot} busy={busy} command={command} peerCard={peerCard} copyKey={copyKey} />
 
       <Section title="Add by public key">
         <TextInput label="Public key" value={addKey} onChange={setAddKey} placeholder="ed25519/…" width="100%" />
@@ -406,6 +382,40 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
 }
 
 type Controls = {busy: boolean; command: Command};
+
+function PeerContacts({snapshot, busy, command, peerCard, copyKey}: Controls & {
+  snapshot: PeersSnapshot; peerCard: (peer: PeerRow) => ReactNode; copyKey: (key: string) => () => void;
+}) {
+  const [filter, setFilter] = useState('');
+  const [sort, setSort] = useState<PeerSort>('name');
+  const peers = useMemo(() => arrangeContacts(snapshot.peers, filter, sort), [snapshot.peers, filter, sort]);
+  const nearby = useMemo(() => filterContacts(snapshot.nearby, filter), [snapshot.nearby, filter]);
+
+  return <>
+    <Section title="Saved peers">
+      <HStack {...wrapRow} vAlign="center">
+        <VStack style={{flex: '1 1 9rem', minWidth: 0}}>
+          <TextInput label="Filter peers" size="sm" isLabelHidden placeholder="Filter peers" width="100%" value={filter} onChange={setFilter} />
+        </VStack>
+        <Selector label="Sort" isLabelHidden size="sm" value={sort}
+          options={[...PEER_SORTS]}
+          onChange={value => setSort((value ?? 'name') as PeerSort)} />
+      </HStack>
+      {peers.length === 0
+        ? <Text color="secondary">{filter.trim() ? 'No peers match this filter.' : 'No peers yet. Add one by its public key.'}</Text>
+        : peers.map(peerCard)}
+    </Section>
+
+    <Section title="Discovered nearby" empty={filter.trim() ? 'No nearby nodes match this filter.' : 'No other nodes seen on the LAN or tailnet yet.'}>
+      {nearby.map(row => <ItemCard key={row.key} title={<Text weight="semibold">{row.name}  {row.key.slice(0, 12)}</Text>}
+        detail={`${row.source}, ${row.lastSeen}, ${row.appVersion || 'version unknown'} (${row.relation})`}>
+        {actionButton('Copy key', 'ghost', copyKey(row.key))}
+        {actionButton('Add', 'secondary', command(() => client().peersAddNearby(row.key), 'Peer added'), busy)}
+      </ItemCard>)}
+    </Section>
+  </>;
+}
+
 type Folder = Extract<PeersScreen, {kind: 'folder'}>;
 type Session = Extract<PeersScreen, {kind: 'remote'}>;
 
