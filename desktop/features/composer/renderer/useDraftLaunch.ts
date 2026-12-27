@@ -103,7 +103,7 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, op
     });
   }, [harnesses, harnessCheck, claimDraft]);
 
-  const start = useCallback(async (sendDraft: boolean) => {
+  async function start(sendDraft: boolean) {
     if (get(null)?.starting) return;
     if (draftScopeRef.current !== draftScope) return;
     const message = readinessRef.current.block;
@@ -159,8 +159,7 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, op
     } finally {
       finishLaunch(feedback, restore, failure);
     }
-  }, [draftScope, harness, drafts, get, beginLaunch, finishLaunch, newProject, focusEditor, select, invalidateHistory, projectRepaired, send,
-    sessionLaunchChoices, clearSessionLaunchChoices, navigation, claimDraft, setCreated]);
+  }
 
   async function startForPrompt() {
     if (hasDraftContent(drafts.getSnapshot(null).draft)) throw new Error('Send or clear the new session draft first.');

@@ -34,7 +34,7 @@ export type PickerAction = {
   description?: string;
   tileTitle?: string;
   switchTo?: {title: string; run: () => void};
-  run: (host?: HTMLElement | null) => void;
+  run: () => void;
 };
 
 function SwitchIcon(props: SVGProps<SVGSVGElement>) {
