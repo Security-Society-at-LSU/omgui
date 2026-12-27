@@ -222,7 +222,15 @@ export function turnSurfaceReferences(
     }
   }
 
-  for (const message of messages) {
+  let end = messages.length;
+  if (working) {
+    while (end > 0) {
+      end--;
+      if (messages[end].role === 'user') break;
+    }
+  }
+  for (let index = 0; index < end; index++) {
+    const message = messages[index];
     if (message.role === 'user') {
       finishTurn();
       lastAssistantId = undefined;
@@ -236,7 +244,7 @@ export function turnSurfaceReferences(
       if (ref) candidates.push(ref);
     }
   }
-  if (!working) finishTurn();
+  finishTurn();
   const galleries = unchanged && previous && cached && result.size === previous.size ? previous : result;
   targetsByGallery.set(galleries, {parseMarkdown, targets});
   return galleries;

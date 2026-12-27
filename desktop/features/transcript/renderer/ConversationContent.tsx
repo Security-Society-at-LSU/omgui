@@ -286,10 +286,8 @@ function StreamingMarkdown({text}: {text: string}) {
     }
     return {parts, start};
   }, [completeLines, parser]);
-  return <VStack gap={3} data-transcript-message="">
-    {sections.parts}
-    <MarkdownSection key={sections.start} text={text.slice(sections.start)} />
-  </VStack>;
+  const tail = <MarkdownSection key={sections.start} text={text.slice(sections.start)} />;
+  return <VStack gap={3} data-transcript-message="">{sections.parts.concat(tail)}</VStack>;
 }
 
 const outputStyle = {...plainStyle, maxHeight: '18rem', overflow: 'auto'} as const;
@@ -349,10 +347,10 @@ function useActivityDuration({status, durationMs, preview}: TranscriptActivity, 
   useEffect(() => {
     if (startedAt === undefined) return;
     const start = startedAt;
-    const interval = commandFooter ? 100 : 1000;
     let timer: number;
     function tick() {
       const age = Math.max(0, Date.now() - start);
+      const interval = commandFooter && age < 60_000 ? 100 : 1000;
       setClock({startedAt: start, ms: age - age % interval});
       timer = window.setTimeout(tick, interval - age % interval);
     }

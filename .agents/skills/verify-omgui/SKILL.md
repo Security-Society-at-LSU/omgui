@@ -25,7 +25,7 @@ For parallel work, start each agent with `task start <name>`. It creates `../omg
 | Tests catch bugs | `mutate`; a viable survivor fails |
 | Flake or regression | `history --check <id>`; compare failure rates across main runs |
 | Performance | `history --check <id> --suggest-budgets`, `optimize --plan`; report metrics with `metric()` from `tooling/driver/metric.mjs` |
-| Find slow renderer code | The `Flame graph` workflow profiles a streamed reply for desktop PRs and `main`. Read its run summary, or `gh run download <run> --name flame-graph` for `summary.md`, `flame.folded` (stacks in microseconds, for `grep`), `flame.svg` and `trace.json`. Profile another Linux scenario with `gh workflow run flame-graph.yml --ref <branch> -f scenario=desktop/features/<feature>/verify/<name>.runtime.mjs` |
+| Find slow renderer code | The `Flame graph` workflow profiles a short streamed reply (`flame-graph`) and a long chat (`flame-graph-long-chat`) for desktop PRs and `main`. Read the run summary, or `gh run download <run> --name <artifact>` for `summary.md`, `flame.folded` (stacks in microseconds, for `grep`), `flame.svg` and `trace.json`. Profile one Linux scenario with `gh workflow run flame-graph.yml --ref <branch> -f scenario=desktop/features/<feature>/verify/<name>.runtime.mjs` |
 | Open or update a PR | `task ship`; `task sync <pr>` to merge its base |
 
 ## Rules

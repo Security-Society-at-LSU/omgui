@@ -303,7 +303,7 @@ export const Sidebar = memo(function Sidebar({
   onNewProject, onOpenProjects, onNewInProject, onSessionChanged, onMoveSession, onProjectChanged,
   selection, newSessionIcon, onSelect, onRetry, onOpenPage: openPage, onClose, searchFocusRequest, mobile,
 }: SidebarProps) {
-  const {SessionActionDialog, ProjectActionDialog, NotesPanel, UsageSummary, UpdatesButton} = useSlots();
+  const {SessionActionDialog, ProjectActionDialog, NotesPanel} = useSlots();
   const [action, setAction] = useState<SessionAction | ProjectAction>();
   const closeAction = useCallback(() => setAction(undefined), []);
   const [projectsCollapsed, setProjectsCollapsed] = useState(false);
@@ -339,10 +339,6 @@ export const Sidebar = memo(function Sidebar({
     () => delegatedIndex && renderedIds && buildSectionNodes(recent, delegatedIndex, renderedIds, pins, showDelegated),
     [recent, delegatedIndex, renderedIds, pins, showDelegated],
   );
-
-  function onOpenPage(page: SidebarPage, selection?: UsageSelection) {
-    openPage(page, selection, host ?? null);
-  }
 
   const startDrag = useCallback((row: SessionRow, event: PointerEvent<HTMLElement>) => {
     if (!event.isPrimary || event.button !== 0 || event.pointerType === 'touch' || gesture.current) return;
@@ -590,23 +586,33 @@ export const Sidebar = memo(function Sidebar({
         <DialogHeader title="Project notes" />
         <NotesPanel project={projectNotes} onClose={() => setProjectNotes(undefined)} />
       </Dialog>}
-      <VStack as="section" gap={mobile ? 0 : 0.5} className="sidebar-tools" aria-label="Workspace tools" paddingBlockStart={2}>
-        {mobile ? <>
-          <Button label="Inbox" variant="ghost" icon={<Icon icon="checkDouble" />} aria-haspopup="dialog"
-            endContent={mobile.waiting ? <Badge label={mobile.waiting} /> : undefined} onClick={mobile.onInbox} />
-          <UsageSummary compact onOpen={() => onOpenPage('Usage')} />
-          <HStack vAlign="center" hAlign="between" gap={2}>
-            <Button label="Settings" isIconOnly variant="ghost" icon={<Icon icon={Settings2} />} onClick={() => onOpenPage('Settings')} />
-            <MobileHost />
-          </HStack>
-        </> : <>
-          <UsageSummary onOpen={selection => onOpenPage('Usage', selection)} />
-          <Divider />
-          <UpdatesButton onOpen={() => onOpenPage('Updates')} />
-          <Button label="Configs" size="sm" variant="ghost" icon={<Icon icon={SlidersHorizontal} color="secondary" />} onClick={() => onOpenPage('Configs')} />
-          <Button label="Settings" size="sm" variant="ghost" icon={<Icon icon={Settings2} color="secondary" />} onClick={() => onOpenPage('Settings')} />
-        </>}
-      </VStack>
+      <SidebarTools host={host} mobile={mobile} onOpenPage={openPage} />
+    </VStack>
+  );
+});
+
+const SidebarTools = memo(function SidebarTools({host, mobile, onOpenPage: openPage}: Pick<SidebarProps, 'host' | 'mobile' | 'onOpenPage'>) {
+  const {UsageSummary, UpdatesButton} = useSlots();
+  function onOpenPage(page: SidebarPage, selection?: UsageSelection) {
+    openPage(page, selection, host ?? null);
+  }
+  return (
+    <VStack as="section" gap={mobile ? 0 : 0.5} className="sidebar-tools" aria-label="Workspace tools" paddingBlockStart={2}>
+      {mobile ? <>
+        <Button label="Inbox" variant="ghost" icon={<Icon icon="checkDouble" />} aria-haspopup="dialog"
+          endContent={mobile.waiting ? <Badge label={mobile.waiting} /> : undefined} onClick={mobile.onInbox} />
+        <UsageSummary compact onOpen={() => onOpenPage('Usage')} />
+        <HStack vAlign="center" hAlign="between" gap={2}>
+          <Button label="Settings" isIconOnly variant="ghost" icon={<Icon icon={Settings2} />} onClick={() => onOpenPage('Settings')} />
+          <MobileHost />
+        </HStack>
+      </> : <>
+        <UsageSummary onOpen={selection => onOpenPage('Usage', selection)} />
+        <Divider />
+        <UpdatesButton onOpen={() => onOpenPage('Updates')} />
+        <Button label="Configs" size="sm" variant="ghost" icon={<Icon icon={SlidersHorizontal} color="secondary" />} onClick={() => onOpenPage('Configs')} />
+        <Button label="Settings" size="sm" variant="ghost" icon={<Icon icon={Settings2} color="secondary" />} onClick={() => onOpenPage('Settings')} />
+      </>}
     </VStack>
   );
 });
