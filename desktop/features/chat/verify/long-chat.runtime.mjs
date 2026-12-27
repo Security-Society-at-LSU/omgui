@@ -56,8 +56,21 @@ export async function run({window, root}) {
     if (end > typed) await type(contents, 'a follow-up during streaming', editor, draft.slice(typed, end));
     typed = end;
     if (chunk.includes(notes[section])) {
-      await expectPage(contents, notes[section], ({hasMessage, transcript}, note) =>
-        transcript.getAttribute('aria-busy') === 'true' && hasMessage(note), notes[section]);
+      await expectPage(contents, notes[section], ({hasMessage, transcript}, note, first, last) => {
+        if (transcript.getAttribute('aria-busy') !== 'true' || !hasMessage(note)) return false;
+        if (first || last) {
+          const reply = [...transcript.querySelectorAll('[data-transcript-message]')].at(-1);
+          const fence = reply?.querySelector('pre');
+          if (!fence) return false;
+          if (first) globalThis.firstReportFence = fence;
+          if (last) {
+            if (reply.querySelectorAll('[role="document"]').length < 2) return false;
+            if (fence !== globalThis.firstReportFence) throw new Error('Streaming replaced the first report code block');
+            delete globalThis.firstReportFence;
+          }
+        }
+        return true;
+      }, notes[section], section === 0, section === notes.length - 1);
       section++;
     }
   }
