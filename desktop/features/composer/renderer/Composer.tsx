@@ -1,13 +1,13 @@
 import type {ComposerProps} from './api';
 import {useSlots} from './slots';
-import {memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent} from 'react';
+import {memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent} from 'react';
 import {Button, ChatComposer, HStack, Icon, Text, VStack, VisuallyHidden, useMediaQuery} from '@astryxdesign/core';
 import type {Transcript} from '../../transcript/shared/api';
 import {describePromptFileType} from '../shared/promptFiles';
 import type {ComposerControlAccess} from '../../session-controls/shared/api';
 import {FolderIcon} from 'lucide-react';
 import {InputIcon} from '../../../ui/InputIcons';
-import {useComposer, useComposerStatus} from './composerContext';
+import {BusyMessageModeContext, useComposer, useComposerStatus} from './composerContext';
 import {AttachFiles} from './AttachImages';
 import {
   commandSuggestions, completionInsertion, draftModelCommand, draftModelCommands, draftModelSelection,
@@ -271,7 +271,7 @@ export function Composer({read, shown, voice, voiceTrigger, voiceLabel, outputRa
   const images = useMemo(() => activeImages(draft), [draft]);
   const attachedFiles = draft.files;
 
-  const mode = options.busyMessageMode;
+  const mode = useContext(BusyMessageModeContext);
   const alternate = mode === 'queue' ? 'steer' : 'queue';
   const touchEditor = useMediaQuery('(pointer: coarse)') && options.mobile;
   const busyHelp = `${touchEditor ? 'Tap' : 'Enter to'} ${mode}; Ctrl+Enter to ${alternate}. Steer adds to this turn when supported; Queue sends after it ends.`;

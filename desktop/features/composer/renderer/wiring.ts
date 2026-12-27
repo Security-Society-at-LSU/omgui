@@ -1,5 +1,5 @@
 export {Composer} from './Composer';
-export {ComposerContext, useSessionRevision} from './composerContext';
+export {BusyMessageModeContext, ComposerContext, useSessionRevision} from './composerContext';
 export {Elapsed} from './ComposerStatus';
 export {NewSessionControls} from './NewSessionControls';
 export {PendingMessage} from './PendingMessage';

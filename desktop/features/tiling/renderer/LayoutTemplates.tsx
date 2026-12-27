@@ -38,17 +38,37 @@ function Preview({node, flex = 1, review}: {node: ProfileLayoutTile; flex?: numb
   </VStack>;
 }
 
-export function LayoutTemplates({initialName, switchProfile, onClose}: {
+type Template = typeof templates[number];
+
+function withPreview(template: Template) {
+  const content = <VStack gap={2}>
+    <VStack role="img" aria-label={template.description} height="8rem">
+      <Preview review={template.name === 'Code review'} node={template.main} />
+    </VStack>
+    <Text weight="semibold" justify="center" display="block">{template.name}</Text>
+  </VStack>;
+  return {template, content};
+}
+
+type LayoutTemplatesProps = {
   initialName: string;
   switchProfile: (slug: string, review: boolean) => Promise<void>;
   onClose: () => void;
+};
+
+export function LayoutTemplates(props: LayoutTemplatesProps) {
+  return <TemplateDialog {...props} cards={templates.map(withPreview)} />;
+}
+
+function TemplateDialog({initialName, switchProfile, onClose, cards}: LayoutTemplatesProps & {
+  cards: {template: Template; content: React.ReactNode}[];
 }) {
   const {useProfileEditor} = useSlots();
   const {snapshot, error, busy, createProfile} = useProfileEditor();
   const [name, setName] = useState(initialName);
   const [created, setCreated] = useState<string>();
 
-  function open(template: typeof templates[number]) {
+  function open(template: Template) {
     if (!snapshot?.active || created) return;
     void createProfile({
       name: name.trim() || template.name, sourceSlug: snapshot.activeSlug, chatFirstPreview: false,
@@ -72,15 +92,10 @@ export function LayoutTemplates({initialName, switchProfile, onClose}: {
         title={created ? `Created ${created}, but couldn't switch. Select Switch in Profiles to try again.` : 'Could not open layout'}
         description={problem} />}
       <HStack gap={3} wrap="wrap">
-        {templates.map(template => <VStack key={template.name} style={{flex: '1 1 12rem'}}>
+        {cards.map(({template, content}) => <VStack key={template.name} style={{flex: '1 1 12rem'}}>
           <ClickableCard label={template.name} width="100%" padding={2} isDisabled={!snapshot?.active || busy || !!created}
             onClick={() => void open(template)}>
-            <VStack gap={2}>
-              <VStack role="img" aria-label={template.description} height="8rem">
-                <Preview review={template.name === 'Code review'} node={template.main} />
-              </VStack>
-              <Text weight="semibold" justify="center" display="block">{template.name}</Text>
-            </VStack>
+            {content}
           </ClickableCard>
         </VStack>)}
       </HStack>

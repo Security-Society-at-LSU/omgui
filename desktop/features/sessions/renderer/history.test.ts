@@ -24,10 +24,13 @@ test('saved pins appear exactly once and keep history order within each section'
   const project = {...row, id: 'project', project: 'Garden'};
   const rows = [station, orchard, project];
   const pins = new Set(['project', 'missing', 'older']);
-  assert.deepEqual(groupSessions(rows, [], pins), {pinned: [orchard, project], projects: new Map(), recent: [station]});
-  assert.deepEqual(groupSessions(rows, ['orchard'], pins), {pinned: [orchard], projects: new Map(), recent: []});
+  const sections = (terms: string[]) => sessionSections(groupSessions(rows, terms, pins), !!terms.length, new Map(), null);
+  assert.deepEqual(sections([]), {pinned: [orchard, project], projects: [], recent: [station]});
+  assert.deepEqual(sections(['orchard']), {pinned: [orchard], projects: [], recent: []});
   pins.clear();
-  assert.deepEqual(groupSessions(rows, [], pins), {pinned: [], projects: new Map([['Garden', [project]]]), recent: [station, orchard]});
+  assert.deepEqual(sections([]), {
+    pinned: [], projects: [{project: 'Garden', rows: [project], active: false, open: false}], recent: [station, orchard],
+  });
 });
 
 test('history, Sessions and navigation hide both project and unfiled delegated children, without hiding pins', () => {
@@ -47,6 +50,53 @@ test('history, Sessions and navigation hide both project and unfiled delegated c
   assert.deepEqual(rows.filter(row => showSession(row, null, true)), rows);
   assert.deepEqual(groupSessions(rows, ['soil'], null, true).projects.get('Garden'), [child]);
   assert.deepEqual(groupSessions(rows, [], new Set([child.id])).pinned, [child]);
+});
+
+test('project activity follows matching pins and visible members, independent of row order', () => {
+  const pin = {...row, id: 'pin', title: 'Soil', project: ' Garden ', delegated: true, done: true};
+  const child = {...row, id: 'child', title: 'Water', project: 'Garden', delegated: true, working: true};
+  const waiting = {...row, project: 'Garden', waiting: true, working: true, done: true};
+  const pins = new Set([pin.id]);
+  const project = (rows: SessionRow[], show = false, terms: string[] = []) => {
+    const groups = groupSessions(rows, terms, pins, show);
+    return sessionSections(groups, !!terms.length, new Map(), null).projects[0];
+  };
+  assert.deepEqual(project([child]), {project: 'Garden', rows: [], active: false, open: false});
+  assert.equal(project([waiting]).activity, undefined);
+  assert.equal(project([child, pin, waiting]).activity, 'Done');
+  assert.equal(project([pin, child], true).activity, 'Running');
+  assert.equal(project([child, pin], true).activity, 'Running');
+  assert.equal(project([child, pin, waiting], true, ['example']).activity, undefined);
+
+  const onlyPin = groupSessions([pin, child], ['soil'], pins);
+  onlyPin.projects.set('Garden', []);
+  assert.deepEqual(sessionSections(onlyPin, true, new Map(), null).projects,
+    [{project: 'Garden', rows: [], active: false, open: true, activity: 'Done'}]);
+});
+
+test('project activity follows a move and clears when the completed session is opened', async () => {
+  const garden = {...row, id: 'garden', project: 'Garden'};
+  let task = {...row, project: 'Garden', bound: true, working: true};
+  const catalog = createSessionCatalog(async () => [garden, task]);
+  const activity = () => {
+    const {rows, selectedId} = catalog.getSnapshot();
+    return sessionSections(groupSessions(rows, [], null), false, new Map(), selectedId ?? null)
+      .projects.map(p => [p.project, p.activity]);
+  };
+  await catalog.refresh();
+  assert.deepEqual(activity(), [['Garden', 'Running']]);
+  task = {...task, project: 'Park', working: false};
+  await catalog.refresh();
+  assert.deepEqual(activity(), [['Garden', undefined], ['Park', 'Done']]);
+  catalog.selectSession(task.id);
+  assert.deepEqual(activity(), [['Garden', undefined], ['Park', undefined]]);
+});
+
+test('matching session IDs open both projects and next project steps from the first match', () => {
+  const rows = ['A', 'B', 'C'].map(project => ({...row, project, id: project === 'B' ? 'b' : 'same'}));
+  const sections = sessionSections(groupSessions(rows, [], null), false, new Map(), 'same', 'C');
+  assert.deepEqual(sections.projects.map(p => [p.active, p.open]), [[true, true], [false, false], [true, true]]);
+  assert.equal(sessionDestination(sections, 'same', 'project.next'), 'b');
 });
 
 test('selecting a project opens it unless collapsed explicitly, and search still exposes matches', () => {

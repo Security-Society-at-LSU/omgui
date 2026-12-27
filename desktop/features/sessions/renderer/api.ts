@@ -6,13 +6,14 @@ export type HistoryState =
   | { status: 'ready'; rows: SessionRow[] }
   | { status: 'error'; detail: string; rows?: SessionRow[] };
 
-export interface SessionSections extends Omit<SessionGroups, 'projects'> {
+export interface SessionSections extends Omit<SessionGroups, 'projects' | 'activity'> {
   projects: {project: string; rows: SessionRow[]; active: boolean; open: boolean; activity?: 'Running' | 'Done'}[];
 }
 
 export interface SessionGroups {
   pinned: SessionRow[];
   projects: Map<string, SessionRow[]>;
+  activity?: Map<string, 'Running' | 'Done'>;
   recent: SessionRow[];
 }
 
