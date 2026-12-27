@@ -36,19 +36,19 @@ export const HarnessPicker = memo(function HarnessPicker({mobile}: {mobile?: boo
   const recoveryRows = recoveryOpen && recovery?.size ? [...recovery] : null;
   const probeFailure = harnessCheck?.status === 'failed' ? harnessCheck : undefined;
   const probeLabel = probeFailure ? harnessNames[probeFailure.id] ?? probeFailure.id : '';
-  const hasChoices = Boolean(options?.some(option => !option.disabled));
+  const selected = current ?? harness;
+  const selector = useMemo(() => {
+    if (!options?.length) return null;
+    return <Selector label="Harness" isLabelHidden aria-description={current ? 'Selecting another harness opens a new chat' : undefined} size="sm" variant={mobile ? 'secondary' : 'ghost'}
+      placement={mobile ? 'below' : 'above'} controlClassName={mobile ? undefined : 'session-control-trigger'}
+      containerClassName="composer-harness" options={options} value={selected} isDisabled={starting || options.every(option => option.disabled)}
+      placeholder={current ? harnessNames[current] ?? current : 'No available harness'}
+      onChange={value => { if (value && value !== current) chooseHarness(value); }} />;
+  }, [options, current, mobile, selected, starting, chooseHarness]);
 
   return (
     <>
-      {options?.length ? (
-        <Selector label="Harness" isLabelHidden aria-description={current ? 'Selecting another harness opens a new chat' : undefined} size="sm" variant={mobile ? 'secondary' : 'ghost'}
-          placement={mobile ? 'below' : 'above'} controlClassName={mobile ? undefined : 'session-control-trigger'}
-          containerClassName="composer-harness" options={options} value={current ?? harness} isDisabled={starting || !hasChoices}
-          placeholder={current ? harnessNames[current] ?? current : 'No available harness'}
-          onChange={value => { if (value && value !== current) chooseHarness(value); }} />
-      ) : (
-        <Text role="status" type="supporting" className={loadFailed ? 'harness-warning' : undefined}>{status}</Text>
-      )}
+      {selector ?? <Text role="status" type="supporting" className={loadFailed ? 'harness-warning' : undefined}>{status}</Text>}
       {!current && (recovery?.size || probeFailure || recoveryOpen) ? (
         <Button label="Harness recovery" tooltip="Harness recovery" variant="ghost" size="sm" isIconOnly={Boolean(harness)}
           aria-haspopup="dialog" icon={<Icon icon="warning" size="sm" />} onClick={() => setRecoveryOpen(true)} />

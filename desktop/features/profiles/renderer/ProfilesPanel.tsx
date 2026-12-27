@@ -5,7 +5,7 @@ import {
   DropdownMenuRadioItem, DropdownMenuSubMenu, HStack, Icon, Spinner, Text, TextInput, VStack,
 } from '@astryxdesign/core';
 import {ActionDialog} from '../../../ui/TileDialog';
-import type {ProfileLayout} from '../shared/api';
+import type {ProfileLayout, ProfileSummary} from '../shared/api';
 import {copyProfileName} from './profilesModel';
 import {UnreadableProfile, useProfileEditor} from './profilesStore';
 import './profiles.css';
@@ -22,7 +22,7 @@ const banner = {container: 'section', collapsible: false} as const;
 const titles = {
   rename: 'Rename profile', copy: 'Save profile as', preview: 'Chat-first preview', delete: 'Delete profile',
 };
-type ProfileEdit = {slug: string; kind: keyof typeof titles; draft: string};
+type ProfileEdit = {slug: string; kind: keyof typeof titles; initialName: string};
 
 export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTemplates, toggleLayoutLock}: ProfilesPanelProps) {
   const {snapshot, error, loading, busy, notice, setError, mutate, update, createProfile, refresh} = useProfileEditor();
@@ -33,8 +33,8 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
   const profiles = snapshot?.profiles ?? [];
   const otherProfiles = profiles.filter(row => !row.isActive);
   const profile = (slug: string) => profiles.find(row => row.slug === slug);
-  const deleting = editing?.kind === 'delete' && profile(editing.slug);
-  const title = editing && (editing.kind !== 'delete' || deleting) && titles[editing.kind];
+  const deleting = editing?.kind === 'delete' ? profile(editing.slug) : undefined;
+  const dialog = editing?.kind === 'delete' && !deleting ? undefined : editing;
   const close = () => setEditing(undefined);
 
   const switchTo = (slug: string, discardFrom?: string) => void mutate(async () => {
@@ -52,15 +52,14 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
   const edit = (slug: string, kind: ProfileEdit['kind']) => {
     setError(undefined);
     const name = profile(slug)?.name ?? slug;
-    const draft = kind === 'copy' ? copyProfileName(profiles, slug) : kind === 'preview' ? `${name} Chat-first Preview` : name;
-    setEditing({slug, kind, draft});
+    const initialName = kind === 'copy' ? copyProfileName(profiles, slug) :
+      kind === 'preview' ? `${name} Chat-first Preview` : name;
+    setEditing({slug, kind, initialName});
   };
 
-  const submit = () => {
+  const submit = (name: string) => {
     if (!editing || busy) return;
-    const {slug, kind, draft} = editing;
-    const name = draft.trim();
-    if (kind !== 'delete' && !name) return;
+    const {slug, kind} = editing;
     if (kind === 'rename') return void update(() => client().profilesRename(slug, name), undefined, close);
     if (kind === 'delete') return void update(() => client().profilesDelete(slug), `Deleted profile ${slug}.`, close);
     const layout = kind === 'copy' && slug === snapshot?.activeSlug ? currentLayout()?.layout : undefined;
@@ -137,7 +136,7 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
         </DropdownMenu>
       </HStack>
 
-      {error && !title && <Banner {...banner} status="error" role="alert"
+      {error && !dialog && <Banner {...banner} status="error" role="alert"
         title="Profile action failed" description={error} />}
       {snapshot?.activeError && <Banner {...banner} status="warning" role="alert"
         title={`Can't load profile ${snapshot.activeSlug}`} description={snapshot.activeError} />}
@@ -162,22 +161,35 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
         </ActionDialog>
       )}
 
-      {editing && title && (
-        <ActionDialog title={title} width="min(90vw, 26rem)" onCancel={close} showClose
-          confirm={{
-            label: deleting ? 'Delete' : 'Save',
-            variant: deleting ? 'destructive' : 'primary',
-            size: 'sm',
-            isLoading: busy,
-            isDisabled: !deleting && !editing.draft.trim(),
-            onClick: submit,
-          }}>
-          {deleting ? <Text as="p">Delete profile {deleting.name}?</Text> :
-            <TextInput label="Profile name" value={editing.draft} hasAutoFocus isDisabled={busy}
-              onChange={draft => setEditing({...editing, draft})} onEnter={submit} />}
-          {error && <Text role="alert" className="preferences-error">{error}</Text>}
-        </ActionDialog>
-      )}
+      {dialog && <ProfileDialog key={`${dialog.kind}:${dialog.slug}`} editing={dialog} deleting={deleting}
+        busy={busy} error={error} close={close} submit={submit} />}
     </VStack>
+  );
+}
+
+function ProfileDialog({editing, deleting, busy, error, close, submit}: {
+  editing: ProfileEdit; deleting?: ProfileSummary; busy: boolean; error?: string;
+  close: () => void; submit: (name: string) => void;
+}) {
+  const [draft, setDraft] = useState(editing.initialName);
+  const name = draft.trim();
+  const save = () => {
+    if (deleting || name) submit(name);
+  };
+  return (
+    <ActionDialog title={titles[editing.kind]} width="min(90vw, 26rem)" onCancel={close} showClose
+      confirm={{
+        label: deleting ? 'Delete' : 'Save',
+        variant: deleting ? 'destructive' : 'primary',
+        size: 'sm',
+        isLoading: busy,
+        isDisabled: !deleting && !name,
+        onClick: save,
+      }}>
+      {deleting ? <Text as="p">Delete profile {deleting.name}?</Text> :
+        <TextInput label="Profile name" value={draft} hasAutoFocus isDisabled={busy}
+          onChange={setDraft} onEnter={save} />}
+      {error && <Text role="alert" className="preferences-error">{error}</Text>}
+    </ActionDialog>
   );
 }
