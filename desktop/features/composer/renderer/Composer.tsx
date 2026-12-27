@@ -451,7 +451,7 @@ export function Composer({read, shown, voice, voiceTrigger, voiceLabel, outputRa
         density="compact"
         elevation="none"
         className="conversation-composer"
-        data-inline={!newChat && !voiceLabel && !images.length && !attachedFiles.length || undefined}
+        data-inline={!newChat && !voiceLabel && !images.length && !attachedFiles.length && !options.composerControls || undefined}
         input={
           <VStack gap={2}>
             {newChat && <svg aria-hidden="true" className="new-chat-companion" viewBox="0 0 18 12" fill="currentColor" shapeRendering="crispEdges">

@@ -812,7 +812,7 @@ function WorkspaceContent() {
     commandSearch: useMemo(() => <Button label="Command palette" className="command-trigger" aria-haspopup="dialog" tooltip="Command palette" variant="ghost" size="sm" isIconOnly
       icon={<InputIcon name="search" />}
       onClick={event => workbench.current?.openCommandPalette(event.currentTarget.ownerDocument)} />, []),
-    composerControls: <ProfileButtonBar label="Composer buttons" buttons={composerButtons} run={runButton} />,
+    composerControls: composerButtons.length > 0 && <ProfileButtonBar label="Composer buttons" buttons={composerButtons} run={runButton} />,
   };
   const conversationOptions = {
     ...sessionContext,
