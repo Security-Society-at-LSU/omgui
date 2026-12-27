@@ -1,7 +1,7 @@
 import type {ToolPreviewProps} from './api';
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-import {Fragment, memo, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {memo, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Text, VStack, tokenize} from '@astryxdesign/core';
 import type {ActivityPreview} from '../../../app/shared/api';
 import {useReducedMotion} from '../../../ui/motion';
@@ -43,15 +43,18 @@ function usePreviewText(text: string, animate: boolean, animateInitially: boolea
   return end;
 }
 
-const PreviewLine = memo(function PreviewLine({row, length, terminal, past}: {
-  row: PreviewRow; length: number; terminal?: AnsiOutput; past: boolean;
+const PreviewLine = memo(function PreviewLine({
+  line, start, tone, sourceStart, language, changedStart = 0, changedEnd = 0, length, terminal, past,
+}: Omit<PreviewRow, 'changed'> & {
+  changedStart?: number; changedEnd?: number; length: number; terminal?: AnsiOutput; past: boolean;
 }) {
-  const {line, tone, sourceStart, language, changed} = row;
   const tokens = useMemo(() => language && sourceStart !== undefined
     ? tokenize(line.slice(sourceStart), language)[0] : undefined, [line, sourceStart, language]);
-  const lineClass = past ? 'tool-past-lines' : undefined;
-  if (terminal) return <code className={lineClass}>{paintAnsiRange(terminal, row.start, row.start + length)}</code>;
-  if (!tokens?.length && !changed) return <code className={lineClass} data-diff={tone}>{line.slice(0, length)}</code>;
+  function render(content: ReactNode) {
+    return <>{start > 0 && '\n'}<code className={past ? 'tool-past-lines' : undefined} data-diff={tone}>{content}</code></>;
+  }
+  if (terminal) return render(paintAnsiRange(terminal, start, start + length));
+  if (!tokens?.length && changedStart === changedEnd) return render(line.slice(0, length));
 
   const parts: ReactNode[] = [];
   function append(start: number, end: number, className?: string, diffFragment?: boolean) {
@@ -63,10 +66,10 @@ const PreviewLine = memo(function PreviewLine({row, length, terminal, past}: {
   function paint(start: number, end: number, type?: string) {
     end = Math.min(end, length);
     const className = type && `astryx-token-${type}`;
-    if (changed && changed.start < changed.end && start < changed.end && end > changed.start) {
-      append(start, Math.min(end, changed.start), className);
-      append(Math.max(start, changed.start), Math.min(end, changed.end), className, true);
-      append(Math.max(start, changed.end), end, className);
+    if (changedStart < changedEnd && start < changedEnd && end > changedStart) {
+      append(start, Math.min(end, changedStart), className);
+      append(Math.max(start, changedStart), Math.min(end, changedEnd), className, true);
+      append(Math.max(start, changedEnd), end, className);
     } else append(start, end, className);
   }
   let offset = 0;
@@ -80,8 +83,14 @@ const PreviewLine = memo(function PreviewLine({row, length, terminal, past}: {
     }
   }
   paint(offset, length);
-  return <code className={lineClass} data-diff={tone}>{parts}</code>;
+  return render(parts);
 });
+
+function lineElement(row: PreviewRow, length: number, latest: number, terminal?: AnsiOutput) {
+  return <PreviewLine key={row.start} start={row.start} line={row.line} tone={row.tone}
+    sourceStart={row.sourceStart} language={row.language} changedStart={row.changed?.start} changedEnd={row.changed?.end}
+    length={length} terminal={terminal} past={row.start < latest} />;
+}
 
 function latestLineStart(text: string, end: number) {
   while (end && /\s/.test(text[end - 1])) end--;
@@ -97,8 +106,7 @@ const PreviewText = memo(function PreviewText({rows, text, end, label, part, ter
     const lines = [];
     for (const row of rows) {
       if (row.start > lastBreak) break;
-      lines.push(<Fragment key={row.start}><PreviewLine row={row} length={row.line.length}
-        terminal={terminal} past={row.start < latest} />{'\n'}</Fragment>);
+      lines.push(lineElement(row, row.line.length, latest, terminal));
     }
     return lines;
   }, [rows, lastBreak, terminal, latest]);
@@ -106,8 +114,7 @@ const PreviewText = memo(function PreviewText({rows, text, end, label, part, ter
   if (!end) return null;
   const tail = rows[completed.length];
   return <pre className={`transcript-activity-preview-${part}`} aria-label={label}>
-    {completed}
-    <PreviewLine key={tail.start} row={tail} length={end - tail.start} terminal={terminal} past={tail.start < latest} />
+    {completed.concat(lineElement(tail, end - tail.start, latest, terminal))}
   </pre>;
 });
 

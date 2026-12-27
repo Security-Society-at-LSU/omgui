@@ -494,6 +494,7 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
   const working = data?.working ?? false;
   const mobile = options.mobileActions;
   const welcome = !id && !mobile && composer && !readFailed;
+  const dockedComposer = welcome ? null : composer;
   const reviewBanner = id && shown && <ExtensionSlot slot="chat.reviewBanner" sessionId={id} />;
   const emptyState = id ? (
     <VStack gap={2} hAlign="center" className="chat-empty">
@@ -596,7 +597,8 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
     <LayoutContent padding={0} isScrollable={false} className="chat-content">
       {id && shown && selectedChild ? <DelegatedTranscript key={selectedChild.childSessionId} agent={selectedChild}
         positions={positions} stopChild={stopChild} openChildSession={openChildSession} thoughtStream={thoughtStream} /> : (
-      <ChatLayout {...layout} data-welcome={welcome ? '' : undefined} emptyState={emptyState} composer={welcome ? null : composer}>
+      <ChatLayout {...layout} data-welcome={welcome ? '' : undefined} data-docked-composer={dockedComposer ? '' : undefined}
+        emptyState={emptyState} composer={dockedComposer}>
         {hasMessages || decisions || readFailed ? (
           <ChatMessageList {...list} aria-label="Transcript" isStreaming={streamingVoice || (working && !needsInput)}>
             {readFailed && <ReadError message={readFailed} retry={retry} />}

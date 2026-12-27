@@ -3,22 +3,20 @@ import {
   Button, DropdownMenu, DropdownMenuDivider, DropdownMenuItem, DropdownMenuSubMenu, Heading, Icon, useClipboard,
 } from '@astryxdesign/core';
 import {CornerUpRight, GitFork, Pencil, Pin, PinOff, Trash2} from 'lucide-react';
-import type {SessionRow} from '../../../app/shared/api';
 import {sessionTitle} from '../shared/api';
 import type {SessionAction, SessionActionDialogProps} from './api';
 import {SessionActionDialog} from './SessionActionDialog';
 
-interface Props {
-  row: SessionRow;
+type Props = SessionAction['row'] & {
   cwd?: string;
   branch?: string;
   pinned?: boolean;
   onPin: (id: string, pinned: boolean) => Promise<void>;
   onChanged: SessionActionDialogProps['onChanged'];
   onOpen: (tile: 'session' | 'files' | 'terminal' | 'diff' | 'session-activity') => void;
-}
+};
 
-export const SessionTitleMenu = memo(function SessionTitleMenu({row, cwd, branch, pinned, onPin, onChanged, onOpen}: Props) {
+export const SessionTitleMenu = memo(function SessionTitleMenu({cwd, branch, pinned, onPin, onChanged, onOpen, ...row}: Props) {
   const [action, setAction] = useState<SessionAction>();
   const {copy} = useClipboard({announce: 'Copied'});
   const title = sessionTitle(row);
