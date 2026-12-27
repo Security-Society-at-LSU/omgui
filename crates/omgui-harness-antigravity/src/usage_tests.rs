@@ -482,7 +482,6 @@ fn a_step_that_finishes_after_the_turn_ends_is_reported_by_a_retry() {
     assert_eq!(first.len(), 1);
     assert_eq!(first[0]["id"], format!("{CONVERSATION}:1"));
 
-    // Drive retries on either side of the SQLite commit, not on a wall-clock deadline.
     let retry = || {
         recorder.worker.get().unwrap().as_ref().unwrap().send(Job::Retry).unwrap();
         recorder.flush();
