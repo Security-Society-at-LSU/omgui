@@ -33,9 +33,6 @@ export const DesktopModelMenu = memo(function DesktopModelMenu(props: DesktopMod
   const {open, setOpen, onOpenChange, resetSearch, search, filteredModels, noMatches, effortLabel} = useModelPicker(props);
   useLayoutEffect(() => { if (isDefaultOpen) setOpen(true); }, [isDefaultOpen, setOpen]);
   const results = useRef<HTMLDivElement>(null);
-  const undo = models.find(item => item.isAction);
-  const check = <Icon icon="check" size="sm" color="blue" />;
-  const active = presets.find(item => item.active);
   const width = 'min(20rem, calc(100vw - var(--spacing-8)))';
 
   return (
@@ -53,6 +50,15 @@ export const DesktopModelMenu = memo(function DesktopModelMenu(props: DesktopMod
         </Button>
       )}
     >
+      {open && renderChoices()}
+    </DropdownMenu>
+  );
+
+  function renderChoices() {
+    const undo = models.find(item => item.isAction);
+    const check = <Icon icon="check" size="sm" color="blue" />;
+    const active = presets.find(item => item.active);
+    return <>
       <DropdownMenuRadioGroup className="model-menu-choices" label="Model presets" value={active?.name ?? ''}
         onChange={name => { if (name && name !== active?.name) onRole(name); }}>
         {!active && hasModel && modelLabel && <DropdownMenuRadioItem value=""
@@ -90,6 +96,6 @@ export const DesktopModelMenu = memo(function DesktopModelMenu(props: DesktopMod
         </DropdownMenuRadioGroup>
       </DropdownMenuSubMenu>
       {undo && <DropdownMenuItem label={undo.displayLabel} onClick={() => onModel(undo.value)} />}
-    </DropdownMenu>
-  );
+    </>;
+  }
 });
