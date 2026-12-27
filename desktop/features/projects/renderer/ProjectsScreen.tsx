@@ -258,6 +258,33 @@ export function NewProjectDialog({initial, projects, onClose, onCreated}: {
   );
 }
 
+function PinFields({draft, setDraft, savingSettings}: {
+  draft: ProjectSettingsEdit; setDraft: (draft: ProjectSettingsEdit) => void; savingSettings: boolean;
+}) {
+  const [newPin, setNewPin] = useState({path: '', note: ''});
+
+  function handleAddPin() {
+    if (savingSettings) return;
+    const result = addPinnedFile(draft.pinned, newPin.path, newPin.note);
+    if (!result.added) return;
+    setDraft({...draft, pinned: result.pinned});
+    setNewPin({path: '', note: ''});
+  }
+
+  function pinInput(field: keyof typeof newPin, label: string, placeholder = label) {
+    return <StackItem size="fill">
+      <TextInput label={label} placeholder={placeholder} value={newPin[field]} isReadOnly={savingSettings}
+        width="100%" onChange={value => setNewPin(current => ({...current, [field]: value}))} onEnter={handleAddPin} />
+    </StackItem>;
+  }
+
+  return <HStack gap={2} align="end" wrap="wrap">
+    {pinInput('path', 'File path', 'src/main.ts')}
+    {pinInput('note', 'Why it matters (optional)')}
+    <Button label="Add pin" size="sm" isDisabled={savingSettings || !newPin.path.trim()} onClick={handleAddPin} />
+  </HStack>;
+}
+
 function ProjectDetail({
   projectName, revision, now, onClose, onSelectSession, onProjectChanged, back, actions, onDelete, dialog,
 }: ProjectsScreenProps & {
@@ -269,7 +296,6 @@ function ProjectDetail({
   const refresh = () => overviews.get(projectName)?.refresh();
   const {overview, draft} = editor ?? {};
   const dirty = editor && isProjectSettingsDirty(editor.overview, editor.draft);
-  const [newPin, setNewPin] = useState({path: '', note: ''});
   const [settingsError, setSettingsError] = useState<string>();
   const {busy: savingSettings, run: saveSettings} = useProjectTask(setSettingsError);
   const {busy: changingFolder, run: changeFolder} = useProjectTask(setSettingsError,
@@ -324,14 +350,6 @@ function ProjectDetail({
     setSettingsError(undefined);
   }
 
-  function handleAddPin() {
-    if (!draft || savingSettings) return;
-    const result = addPinnedFile(draft.pinned, newPin.path, newPin.note);
-    if (!result.added) return;
-    setDraft({...draft, pinned: result.pinned});
-    setNewPin({path: '', note: ''});
-  }
-
   const includeSession = (id: string, included: boolean) => toggleSession(async () => {
     await client().setProjectSessionIncluded(id, included);
     await refresh();
@@ -349,13 +367,6 @@ function ProjectDetail({
       <Text type="supporting">{description}</Text>
       {field === 'instructions' ? <TextArea {...input} rows={5} /> : <TextInput {...input} />}
     </VStack>;
-  }
-
-  function pinInput(field: keyof typeof newPin, label: string, placeholder = label) {
-    return <StackItem size="fill">
-      <TextInput label={label} placeholder={placeholder} value={newPin[field]} isReadOnly={savingSettings}
-        width="100%" onChange={value => setNewPin(current => ({...current, [field]: value}))} onEnter={handleAddPin} />
-    </StackItem>;
   }
 
   const statusText = settingsError ?? (conflict
@@ -411,11 +422,7 @@ function ProjectDetail({
                     onClick={() => setDraft({...draft, pinned: removePinnedFile(draft.pinned, index)})} />}
                 />)}
               </List>}
-              <HStack gap={2} align="end" wrap="wrap">
-                {pinInput('path', 'File path', 'src/main.ts')}
-                {pinInput('note', 'Why it matters (optional)')}
-                <Button label="Add pin" size="sm" isDisabled={savingSettings || !newPin.path.trim()} onClick={handleAddPin} />
-              </HStack>
+              <PinFields draft={draft} setDraft={setDraft} savingSettings={savingSettings} />
             </VStack>
 
             {setting('Digest model', 'Model or role that writes session digests. Empty uses omp’s smol role.',

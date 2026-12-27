@@ -2,12 +2,12 @@ import type {ToolPreviewProps} from './api';
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 import {Fragment, memo, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {Text, VStack, tokenize} from '@astryxdesign/core';
-import type {ActivityPreview} from '../../../app/shared/api';
+import {HStack, Icon, Text, VStack, tokenize} from '@astryxdesign/core';
+import {FileText} from 'lucide-react';
 import {useReducedMotion} from '../../../ui/motion';
 import {paintAnsiRange} from '../../../ui/ansiText';
 import {parseAnsiOutput, type AnsiOutput} from '../../../ui/ansi';
-import {fileLanguage, previewFollowPosition, type PreviewRow, scanPreview, type PreviewReveal, updatePreviewReveal} from './toolPreviewModel';
+import {fileLanguage, filePreviewLineCounts, previewFollowPosition, type PreviewRow, scanPreview, type PreviewReveal, updatePreviewReveal} from './toolPreviewModel';
 
 const revealIntervalMs = 42;
 
@@ -111,28 +111,19 @@ const PreviewText = memo(function PreviewText({rows, text, end, label, part, ter
   </pre>;
 });
 
-function StructuredPreview({kind, input, output, path, live, animateInitially, label}: ActivityPreview & {
-  live: boolean; animateInitially: boolean; label: string;
+function StructuredPreview({input, visibleOutput, live, animateInitially, label, request, result, terminal}: {
+  input: string; visibleOutput: string; live: boolean; animateInitially: boolean; label: string;
+  request: PreviewRow[]; result: PreviewRow[]; terminal?: AnsiOutput;
 }) {
   const reduceMotion = useReducedMotion(live);
   const animate = live && !reduceMotion;
   const inputEnd = usePreviewText(input, animate, animateInitially);
-  const terminal = useMemo(() => kind === 'command' ? parseAnsiOutput(output) : undefined, [kind, output]);
-  const visibleOutput = terminal?.text ?? output;
   const outputEnd = usePreviewText(visibleOutput, animate, animateInitially);
-  const language = fileLanguage(path);
-  const request = useMemo(() => {
-    const patch = kind === 'edit' && (!path || /^(?:\*{1,3}(?: |$)|\[[^\n]*#|diff --git |@@|[+-])/m.test(input));
-    return scanPreview(input, kind === 'command' ? 'plain' : patch ? 'patch' : 'source', language);
-  }, [kind, path, input, language]);
-  const outputLanguage = language ?? request.language;
-  const result = useMemo(() => scanPreview(visibleOutput, kind === 'edit' ? 'diff' : 'plain', outputLanguage),
-    [visibleOutput, kind, outputLanguage]);
   const latestOutput = latestLineStart(visibleOutput, outputEnd);
   return <>
-    <PreviewText text={input} end={inputEnd} label={label} part="input" rows={request.rows}
+    <PreviewText text={input} end={inputEnd} label={label} part="input" rows={request}
       latest={latestOutput < 0 ? latestLineStart(input, inputEnd) : input.length} />
-    <PreviewText text={visibleOutput} end={outputEnd} label="Tool output" part="output" rows={result.rows}
+    <PreviewText text={visibleOutput} end={outputEnd} label="Tool output" part="output" rows={result}
       latest={latestOutput} terminal={terminal?.spans ? terminal : undefined} />
   </>;
 }
@@ -174,9 +165,47 @@ function ToolViewport({label, live, children}: {label: string; live: boolean; ch
 
 const previewLabels = {command: 'Command', edit: 'Changes', write: 'File content', text: 'Tool output'};
 
+const countTitles = {
+  write: 'Lines in the write content',
+  request: 'Line changes requested by the edit',
+  diff: 'Line changes shown in the tool output',
+};
+
 export const ToolPreview = memo(function ToolPreview(props: ToolPreviewProps) {
-  const label = previewLabels[props.kind];
-  return <ToolViewport label={label} live={props.live}>
-    {props.kind === 'text' ? <PlainOutput output={props.output} /> : <StructuredPreview {...props} label={label} />}
-  </ToolViewport>;
+  const {kind, output, live, animateInitially, status = null} = props;
+  const label = previewLabels[kind];
+  const input = kind === 'text' ? undefined : props.input;
+  const path = kind === 'text' ? undefined : props.path;
+  const terminal = useMemo(() => kind === 'command' ? parseAnsiOutput(output) : undefined, [kind, output]);
+  const visibleOutput = terminal?.text ?? output;
+  const language = path ? fileLanguage(path) : undefined;
+  const request = useMemo(() => {
+    if (input === undefined) return;
+    const patch = kind === 'edit' && (!path || /^(?:\*{1,3}(?: |$)|\[[^\n]*#|diff --git |@@|[+-])/m.test(input));
+    return scanPreview(input, kind === 'command' ? 'plain' : patch ? 'patch' : 'source', language);
+  }, [kind, path, input, language]);
+  const outputLanguage = language ?? request?.language;
+  const result = useMemo(() => kind === 'text' ? undefined
+    : scanPreview(visibleOutput, kind === 'edit' ? 'diff' : 'plain', outputLanguage), [visibleOutput, kind, outputLanguage]);
+
+  const counts = path && (kind === 'edit' || kind === 'write') && request && result
+    ? filePreviewLineCounts(kind, status, request, result) : undefined;
+  return <>
+    {path && kind !== 'command' && <HStack as="header" className="transcript-file-header" vAlign="center" gap={1} paddingInline={2}>
+      <Icon icon={FileText} size="xsm" />
+      <strong>{kind === 'edit' ? 'Edit:' : 'Write:'}</strong>
+      <samp title={path}><bdi>{path}</bdi></samp>
+      {counts && (counts.added || counts.removed) ? <span className="transcript-file-counts" title={countTitles[counts.source]}>
+        {counts.added ? <span data-count="added">+{counts.added}</span> : null}
+        {counts.added && counts.removed ? ' ' : null}
+        {counts.removed ? <span data-count="removed">-{counts.removed}</span> : null}
+      </span> : null}
+    </HStack>}
+    <ToolViewport label={label} live={live}>
+      {input !== undefined && request && result
+        ? <StructuredPreview input={input} visibleOutput={visibleOutput} live={live} animateInitially={animateInitially}
+          label={label} request={request.rows} result={result.rows} terminal={terminal} />
+        : <PlainOutput output={output} />}
+    </ToolViewport>
+  </>;
 });

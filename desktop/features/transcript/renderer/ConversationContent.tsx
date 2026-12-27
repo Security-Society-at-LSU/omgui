@@ -334,12 +334,6 @@ const activityIcons = {
   file: FileText, search: 'search', command: SquareTerminal, agent: 'info', tool: 'wrench', thought: 'moreHorizontal',
 } as const;
 
-const countTitles = {
-  write: 'Lines in the write content',
-  request: 'Line changes requested by the edit',
-  diff: 'Line changes shown in the tool output',
-};
-
 function formatDuration(ms: number) {
   if (ms < 1000) return `${ms}ms`;
   const seconds = Math.floor(ms / 1000);
@@ -375,7 +369,7 @@ function useActivityDuration({status, durationMs, preview}: TranscriptActivity, 
 function ActivityRow({activity, text, sessionId, autoExpandPreview, fullActivity, working}: {
   activity: TranscriptActivity; text: string; sessionId?: string; autoExpandPreview: boolean; fullActivity: boolean; working: boolean;
 }) {
-  const {ToolPreview, FullOutputAction, filePreviewLineCounts} = useSlots();
+  const {ToolPreview, FullOutputAction} = useSlots();
   const {kind, label, status, preview} = activity;
   const id = useId();
   const [manualExpansion, setManualExpansion] = useState<boolean>();
@@ -390,8 +384,6 @@ function ActivityRow({activity, text, sessionId, autoExpandPreview, fullActivity
   const commandFooter = expanded && preview?.kind === 'command';
   const duration = useActivityDuration(activity, active, commandFooter);
   const headerDuration = !commandFooter && duration;
-  const filePreview = expanded && preview?.path && preview.kind !== 'command' ? preview : undefined;
-  const counts = filePreview && filePreviewLineCounts(filePreview, status);
 
   return <VStack gap={1} className="transcript-activity" data-kind={kind} data-status={status ?? undefined}
     data-preview-kind={preview?.kind}>
@@ -410,18 +402,9 @@ function ActivityRow({activity, text, sessionId, autoExpandPreview, fullActivity
     </Button>
     <section id={id} hidden={!expanded} className="transcript-activity-detail" aria-label={`${label} details`}
       data-transcript-message={expanded && kind !== 'thought' ? '' : undefined}>
-      {filePreview && <HStack as="header" className="transcript-file-header" vAlign="center" gap={1} paddingInline={2}>
-        <Icon icon={FileText} size="xsm" />
-        <strong>{filePreview.kind === 'edit' ? 'Edit:' : 'Write:'}</strong>
-        <samp title={filePreview.path}><bdi>{filePreview.path}</bdi></samp>
-        {counts && (counts.added || counts.removed) ? <span className="transcript-file-counts" title={countTitles[counts.source]}>
-          {counts.added ? <span data-count="added">+{counts.added}</span> : null}
-          {counts.added && counts.removed ? ' ' : null}
-          {counts.removed ? <span data-count="removed">-{counts.removed}</span> : null}
-        </span> : null}
-      </HStack>}
       {expanded && (kind === 'thought' ? <Reasoning text={text} full={fullActivity} />
-        : preview ? <ToolPreview {...preview} live={live} animateInitially={manualExpansion === undefined} />
+        : preview ? <ToolPreview {...preview} live={live} animateInitially={manualExpansion === undefined}
+          status={preview.kind === 'edit' && preview.path ? status : undefined} />
         : <ToolPreview kind="text" output={text} live={live} animateInitially={false} />)}
       {expanded && activity.fullOutput && <FullOutputAction sessionId={sessionId} output={activity.fullOutput} />}
       {commandFooter && duration && <HStack as="footer" className="transcript-command-clock" aria-label="Command execution time"
