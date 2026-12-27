@@ -139,14 +139,19 @@ function PaneMenu({id, filter, quickAdd, split, children}: {
     } catch { setMode(null); }
   }, [mode, quickAdd, isOpen, id]);
 
+  function syncOpen(open: boolean) {
+    setOpen(open);
+    if (!open && !quickAdd) setMode(null);
+  }
+
   const selecting = mode && mode !== 'move' && mode !== 'swap' && mode !== 'restore';
   return <section ref={popover} id={id} className="tile-popover" popover="auto" role="dialog" aria-label={quickAdd ? 'Add tile' : 'Arrange layout'}
-    onBeforeToggle={resetMenuScroll} onToggle={event => {
-      setOpen(event.newState === 'open');
-      if (!quickAdd && event.newState === 'closed') setMode(null);
-    }}>
+    onBeforeToggle={resetMenuScroll} onToggle={event => syncOpen(event.newState === 'open')}>
     {isOpen && <MenuContents key={mode} filter={selecting && filter}>
-      {children(mode, setMode, () => popover.current?.hidePopover())}
+      {children(mode, setMode, () => {
+        popover.current!.hidePopover();
+        syncOpen(false);
+      })}
     </MenuContents>}
   </section>;
 }
