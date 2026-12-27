@@ -469,6 +469,8 @@ type ChatProps = {
   retry: () => void;
 };
 
+const loadingConversation = <Spinner label="Loading conversation…" />;
+
 function Conversation({options, read, shown, detached, positions, needsInput, status, collapse, composer, decisions, retry, thoughtStream}: ChatProps) {
   const {ExtensionSlot, MobileHost, MobileNav, NewSessionControls, PendingMessage,
     useLiveTranscript, useOutgoing, useDelegatedChildren, useVoiceHistory, copyTranscriptMath,
@@ -500,7 +502,7 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
       {reviewBanner}
       {data
         ? <Text color="secondary" role="status">{working ? 'Waiting for the first message…' : 'No messages yet'}</Text>
-        : <Spinner label="Loading conversation…" />}
+        : loadingConversation}
     </VStack>
   ) : welcome ? (
     <VStack width="100%" gap={0} className="new-chat-stage">
