@@ -9,7 +9,7 @@ use omgui_harness_runtime::{DelegationSupport, SessionConfig, qualification};
 use omgui_account_api::{CommandSpec, LoginKind, ModelSettings, SignInMethod, SignInState};
 use omgui_account_api::ports::{AccountFuture, HarnessAccount};
 use omgui_harness_runtime::registry::Login;
-use omgui_util_api::error::{Errc, Error, Result, fail};
+use omgui_util_api::error::{Errc, Result, err, fail};
 use omgui_workload::{Owner, track_tokio};
 use serde_json::{Value as Json, json};
 use std::io;
@@ -96,8 +96,9 @@ pub(crate) fn check_version(version: Option<&str>, delegated: bool) -> Result<()
         }
         return Ok(());
     }
-    let unverified = || omgui_util_api::error::err(Errc::Unsupported, format!("Couldn't verify the agy version; delegating tasks to Antigravity needs agy {} or newer", version_text(DELEGATED_MIN)));
-    let Some(found) = version.and_then(qualification::parse_version) else { return Err(unverified()) };
+    let Some(found) = version.and_then(qualification::parse_version) else {
+        return fail(Errc::Unsupported, format!("Couldn't verify the agy version; delegating tasks to Antigravity needs agy {} or newer", version_text(DELEGATED_MIN)));
+    };
     if found < DELEGATED_MIN {
         return fail(Errc::Unsupported, format!("Update agy to {} or newer to delegate tasks to Antigravity", version_text(DELEGATED_MIN)));
     }
@@ -203,10 +204,6 @@ mod version_tests {
             assert!(!verified(version) && !usage_verified(version), "{version}");
         }
     }
-}
-
-pub(crate) fn sign_in_error() -> Error {
-    omgui_util_api::error::err(Errc::Rejected, "Sign in to Antigravity through Models → Sign in or run `agy acp --login`")
 }
 
 #[derive(Clone, Debug)]
@@ -335,8 +332,11 @@ impl Agent for Session {
             approval_modes: APPROVAL_MODES,
             policy_name: "antigravity-policy",
             startup_error: |stage, error| {
-                if error.code() == Some(AUTH_REQUIRED) { sign_in_error() }
-                else { omgui_rpc::rpc::startup_error(BACKEND.label, stage, error) }
+                if error.code() == Some(AUTH_REQUIRED) {
+                    err(Errc::Rejected, "Sign in to Antigravity through Models → Sign in or run `agy acp --login`")
+                } else {
+                    omgui_rpc::rpc::startup_error(BACKEND.label, stage, error)
+                }
             },
             check_read_only: check_read_only_startup,
         }

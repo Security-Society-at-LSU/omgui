@@ -490,8 +490,10 @@ fn keyframe_value<'v>(keys: &'v [Keyframe], p: f32, discrete: bool, vars: &Vars)
 fn path_point(path: &[MotionSegment], p: f32) -> (f32, f32) {
     let mut points: Vec<((f32, f32), f32)> = Vec::with_capacity(path.len());
     let mut length = 0.0;
-    let mut push = |point, connected| {
-        let d = if connected { points.last().map_or(0.0, |&(previous, _)| dist(previous, point)) } else { 0.0 };
+    let mut push = |point: (f32, f32), connected: bool| {
+        let d = if connected && let Some(&((x, y), _)) = points.last() {
+            ((point.0 - x).powi(2) + (point.1 - y).powi(2)).sqrt()
+        } else { 0.0 };
         length += d;
         points.push((point, d));
     };
@@ -529,10 +531,6 @@ fn path_point(path: &[MotionSegment], p: f32) -> (f32, f32) {
         left -= d;
     }
     points.last().map_or((0.0, 0.0), |p| p.0)
-}
-
-fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
-    ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt()
 }
 
 const MAX_FORMULA_LEN: usize = 4096;

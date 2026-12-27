@@ -161,9 +161,10 @@ impl Host {
         let env = request.env.unwrap_or_default();
         let mut command = omgui_exec::exec::command_with_env(Path::new(&request.command), env.iter().map(|var| (var.name.as_str(), var.value.as_str())));
         command.args(request.args.unwrap_or_default()).current_dir(&cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-        let start_failed = |e| fail(INTERNAL, format!("can't run `{}`: {e}", request.command));
         let number = self.next.fetch_add(1, Ordering::Relaxed);
-        let (child, stdout, stderr) = spawn_terminal(command, number).map_err(start_failed)?;
+        let mut child = spawn_terminal(command, number)
+            .map_err(|e| fail(INTERNAL, format!("can't run `{}`: {e}", request.command)))?;
+        let (stdout, stderr) = omgui_rpc::platform::take_output(&mut child);
         let limit = request.output_byte_limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
         let output = Arc::new(Mutex::new(TailBuffer::new(limit)));
         let readers = [stdout.map(|out| pump(out, &output)), stderr.map(|err| pump(err, &output))];

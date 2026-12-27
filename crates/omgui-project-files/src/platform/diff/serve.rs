@@ -27,7 +27,7 @@ pub fn serve() -> io::Result<()> {
         match request {
             Request::Start { .. } => return Err(protocol("duplicate start request")),
             Request::Directory { segments } => {
-                let reply = root.diff_directory(&segments).map_or_else(failure, |()| Reply::Ok);
+                let reply = root.directory(&segments).map_or_else(failure, |_| Reply::Ok);
                 channel.send_frame(&reply, MAX_REPLY)?;
             }
             Request::List { segments, limit } => match root.diff_entries(&segments, limit) {

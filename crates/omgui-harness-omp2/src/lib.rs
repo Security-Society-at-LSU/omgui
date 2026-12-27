@@ -137,8 +137,12 @@ async fn prompt_params(prompt: &Prompt) -> Result<Json> {
 async fn models(e: &Engine<Omp2Mapper>) -> Result<Vec<HarnessModel>> {
     let mut data = e.request("get_available_models", json!({})).await?;
     let models = Vec::<ModelEntry>::deserialize(data.get_mut("models").map_or(Json::Null, Json::take)).map_err(|e| err(Errc::Protocol, format!("get_available_models: {e}")))?;
-    let efforts = |reasoning: bool| if reasoning { omgui_settings_api::selector::EFFORTS.map(str::to_owned).into() } else { Vec::new() };
-    Ok(models.into_iter().map(|m| HarnessModel { id: format!("{}/{}", m.provider, m.id), name: if m.name.is_empty() { m.id } else { m.name }, efforts: efforts(m.reasoning), provider: m.provider }).collect())
+    Ok(models.into_iter().map(|m| HarnessModel {
+        id: format!("{}/{}", m.provider, m.id),
+        name: if m.name.is_empty() { m.id } else { m.name },
+        efforts: if m.reasoning { omgui_settings_api::selector::EFFORTS.map(str::to_owned).into() } else { Vec::new() },
+        provider: m.provider,
+    }).collect())
 }
 
 pub const BACKEND: omgui_harness_runtime::registry::Harness = omgui_harness_runtime::registry::Harness {

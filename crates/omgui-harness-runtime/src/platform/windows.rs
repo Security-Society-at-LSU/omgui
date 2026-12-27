@@ -92,17 +92,11 @@ pub enum Hive {
     CurrentUser,
 }
 
-impl Hive {
-    fn raw(self) -> HKEY {
-        match self {
-            Hive::LocalMachine => HKEY_LOCAL_MACHINE,
-            Hive::CurrentUser => HKEY_CURRENT_USER,
-        }
-    }
-}
-
 pub fn registry_value_exists(hive: Hive, subkey: &str, name: &str) -> io::Result<bool> {
-    let hive = hive.raw();
+    let hive = match hive {
+        Hive::LocalMachine => HKEY_LOCAL_MACHINE,
+        Hive::CurrentUser => HKEY_CURRENT_USER,
+    };
     let key = wide_str(subkey);
     let mut handle: HKEY = null_mut();
     let result = unsafe { RegOpenKeyExW(hive, key.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut handle) };

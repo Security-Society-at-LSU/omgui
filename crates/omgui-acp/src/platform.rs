@@ -1,13 +1,11 @@
-use omgui_rpc::platform::{ManagedChild, take_output};
+use omgui_rpc::platform::ManagedChild;
 use omgui_workload::{Owner, track_tokio};
 use std::process::ExitStatus;
-use tokio::process::{ChildStderr, ChildStdout, Command};
+use tokio::process::Command;
 
 pub(crate) const BRIDGE: &str = if cfg!(windows) { "omgui-bridge.exe" } else { "omgui-bridge" };
 
-type Terminal = (ManagedChild, Option<ChildStdout>, Option<ChildStderr>);
-
-pub(crate) fn spawn_terminal(command: Command, _number: u64) -> std::io::Result<Terminal> {
+pub(crate) fn spawn_terminal(command: Command, _number: u64) -> std::io::Result<ManagedChild> {
     #[cfg(windows)]
     let owner = Owner::Terminal { id: _number, label: "ACP tool process".into() };
     #[cfg(not(windows))]
@@ -21,9 +19,7 @@ pub(crate) fn spawn_terminal(command: Command, _number: u64) -> std::io::Result<
     };
     #[cfg(not(windows))]
     let mut command = command;
-    let mut child = command.spawn()?;
-    let (stdout, stderr) = take_output(&mut child);
-    Ok((child, stdout, stderr))
+    command.spawn()
 }
 
 pub(crate) fn exit_signal(_status: ExitStatus) -> Option<String> {

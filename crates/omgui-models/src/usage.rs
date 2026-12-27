@@ -226,8 +226,9 @@ fn safe_account_name(value: &str) -> Option<&str> {
     let mut after_account = false;
     for word in name.split_whitespace().filter(|w| !matches!(*w, "&" | "and")) {
         if !after_account && word.len() <= 4 && word.bytes().all(|b| b.is_ascii_digit()) { continue; }
-        let letter = |c: char| c.is_alphabetic() || matches!(c, '\'' | '’' | '.');
-        if word.chars().count() > 24 || !word.chars().all(letter) { return None; }
+        if word.chars().count() > 24 || !word.chars().all(|c| c.is_alphabetic() || matches!(c, '\'' | '’' | '.')) {
+            return None;
+        }
         after_account = word.trim_end_matches('.').eq_ignore_ascii_case("account");
         has_word |= !after_account && word.chars().any(char::is_alphabetic);
     }

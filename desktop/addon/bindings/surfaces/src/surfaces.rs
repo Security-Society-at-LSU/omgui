@@ -483,10 +483,6 @@ impl Surfaces {
         }
     }
 
-    fn expire_viewers(&self) {
-        self.viewers.locked().retain(|_, (_, viewer)| viewer.polled.locked().elapsed() < VIEWER_IDLE);
-    }
-
     fn viewer(&self, opened: &Opened) -> Result<Arc<Viewer>> {
         let uri = &opened.info.uri;
         let mut viewers = self.viewers.locked();
@@ -534,12 +530,6 @@ async fn resolve(data_dir: String, session: Option<String>, uri: &SurfaceUri, mo
     }
 }
 
-async fn pixel_viewer(data_dir: String, session: Option<String>, uri: &SurfaceUri) -> Result<(Opened, Arc<Viewer>)> {
-    let (surfaces, opened) = resolve(data_dir, session, uri, SurfaceMode::Pixel).await?;
-    let viewer = surfaces.viewer(&opened)?;
-    Ok((opened, viewer))
-}
-
 async fn pump(surfaces: Weak<Surfaces>, mut events: broadcast::Receiver<HubEvent>) {
     let mut files = tokio::time::interval(FILE_CHECK);
     files.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -558,7 +548,7 @@ async fn pump(surfaces: Weak<Surfaces>, mut events: broadcast::Receiver<HubEvent
             _ = files.tick() => {
                 let Some(surfaces) = surfaces.upgrade() else { return };
                 surfaces.confirmations.locked().retain(|_, pending| pending.deadline > Instant::now());
-                surfaces.expire_viewers();
+                surfaces.viewers.locked().retain(|_, (_, viewer)| viewer.polled.locked().elapsed() < VIEWER_IDLE);
                 surfaces.check_files().await;
             }
         }
@@ -733,8 +723,9 @@ pub(crate) async fn surfaces_snapshot(
     surfaces.ensure_running()?;
     surfaces.refresh_docker(&lease);
     drop(lease);
-    let newer = |n: &u64| known.as_deref() != Some(n.to_string().as_str());
-    let Some(current) = poll(&surfaces.revision, wait_ms, newer).await else { return Ok(None) };
+    let Some(current) = poll(&surfaces.revision, wait_ms, |n| known.as_deref() != Some(n.to_string().as_str())).await else {
+        return Ok(None);
+    };
     surfaces.snapshot(current, session.as_deref()).await.map(Some)
 }
 
@@ -870,7 +861,9 @@ pub(crate) async fn surfaces_frame(
     wait_ms: Option<u32>,
 ) -> Result<Option<SurfaceFrame>> {
     let uri = session_uri(session.as_deref(), &uri)?;
-    let (_opened, viewer) = pixel_viewer(data_dir, session, &uri).await?;
+    let (surfaces, opened) = resolve(data_dir, session, &uri, SurfaceMode::Pixel).await?;
+    let viewer = surfaces.viewer(&opened)?;
+    drop(surfaces);
     let generation = |n| i64::try_from(n).unwrap_or(i64::MAX);
     let Some((current, problem)) = poll(&viewer.generation, wait_ms, |(n, _)| known.is_none_or(|k| generation(*n) > k)).await else {
         return Ok(None);

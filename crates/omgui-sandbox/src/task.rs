@@ -8,7 +8,7 @@ use omgui_harness_runtime::{Adapter, SessionConfig};
 use omgui_harness_api::{Answer, Prompt};
 use omgui_tools_api::{CallCtx, ToolOutput, ToolSpec};
 use omgui_settings_api::SandboxSettings;
-use omgui_core_api::{Dom, Draft, ElementKind, Op, Patch, PatchSink, Role, TextUpdate, attr};
+use omgui_core_api::{Dom, Draft, ElementKind, Op, Patch, PatchSink, TextUpdate, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::answer;
 use omgui_util_api::error::{Errc, Error, Result, fail};
@@ -530,10 +530,7 @@ impl PatchSink for ApprovalsSink {
 }
 
 fn final_message(dom: &Dom) -> Option<String> {
-    let assistant = |n: &&omgui_core_api::Node| {
-        n.kind == ElementKind::Message && n.str_attr(attr::ROLE) == Some(Role::Assistant.as_str()) && !n.is_thinking()
-    };
-    dom.iter().filter(assistant).last().map(|n| n.text.clone())
+    dom.iter().filter(|n| n.is_assistant_message() && !n.is_thinking()).last().map(|n| n.text.clone())
 }
 
 #[derive(Deserialize, JsonSchema)]

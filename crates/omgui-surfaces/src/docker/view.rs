@@ -57,15 +57,12 @@ impl PendingInput {
 }
 
 enum Action {
-    Lifecycle { id: ContainerId, action: RowAction },
+    Lifecycle { id: ContainerId, action: Lifecycle },
     Attach { generation: u64 },
     Write { generation: u64, bytes: Bytes },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RowAction { Start, Stop, Restart, Remove }
-
-impl RowAction {
+impl Lifecycle {
     fn label(self) -> &'static str {
         match self { Self::Start => "Start", Self::Stop => "Stop", Self::Restart => "Restart", Self::Remove => "Remove" }
     }
@@ -79,10 +76,6 @@ impl RowAction {
         }
     }
 
-    fn operation(self) -> Lifecycle {
-        match self { Self::Start => Lifecycle::Start, Self::Stop => Lifecycle::Stop, Self::Restart => Lifecycle::Restart, Self::Remove => Lifecycle::Remove }
-    }
-
     fn available(self, state: &str) -> bool {
         let active = matches!(state, "running" | "restarting" | "paused");
         match self {
@@ -94,9 +87,9 @@ impl RowAction {
     }
 }
 
-fn row_actions(state: &str) -> [(f32, f32, RowAction); 3] {
-    let primary = if RowAction::Stop.available(state) { RowAction::Stop } else { RowAction::Start };
-    [(808.0, 84.0, primary), (901.0, 89.0, RowAction::Restart), (999.0, 97.0, RowAction::Remove)]
+fn row_actions(state: &str) -> [(f32, f32, Lifecycle); 3] {
+    let primary = if Lifecycle::Stop.available(state) { Lifecycle::Stop } else { Lifecycle::Start };
+    [(808.0, 84.0, primary), (901.0, 89.0, Lifecycle::Restart), (999.0, 97.0, Lifecycle::Remove)]
 }
 
 fn over_button(x: f32, y: f32, bounds: (f32, f32, f32)) -> bool {
@@ -170,7 +163,7 @@ enum Hits {
 
 #[derive(PartialEq, Eq)]
 enum Hit {
-    Row { id: ContainerId, name: String, action: RowAction },
+    Row { id: ContainerId, name: String, action: Lifecycle },
     RetryLogs,
     Attach(u64),
 }
@@ -436,7 +429,7 @@ impl View {
                         || !inventory.page.rows.iter().any(|row| row.id == id && action.available(&row.state))
                     { return Err(expired()); }
                 }
-                request(&shared.cancel, "Could not change Docker container state", shared.engine.lifecycle(&id, action.operation())).await?;
+                request(&shared.cancel, "Could not change Docker container state", shared.engine.lifecycle(&id, action)).await?;
                 let mut state = shared.state.locked();
                 shared.ensure_open()?;
                 shared.changed(&mut state, pending.seq);
@@ -963,7 +956,7 @@ fn draw_inventory(canvas: &mut Canvas, fonts: &Fonts, inventory: &Inventory) -> 
             canvas.draw_text(fonts, header, 590.0, y + 7.0, "—");
         }
         for (x, width, action) in row_actions(&row.state) {
-            button(canvas, fonts, (x, y + 8.0, width), action.label(), ready && action.available(&row.state), action == RowAction::Remove);
+            button(canvas, fonts, (x, y + 8.0, width), action.label(), ready && action.available(&row.state), action == Lifecycle::Remove);
         }
     }
     if ready { Hits::Inventory(page.clone()) } else { Hits::None }

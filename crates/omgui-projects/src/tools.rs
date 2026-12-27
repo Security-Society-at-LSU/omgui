@@ -89,11 +89,10 @@ fn search(sessions: &LiveSessions, caller: &str, mut args: SearchArgs) -> Result
     for value in args.attributes.values_mut().flatten() {
         *value = value.to_lowercase();
     }
-    let wanted = |id: &String| args.sessions.as_ref().map_or(id != caller, |only| only.contains(id));
     let (mut hits, mut total) = (Vec::new(), 0);
     let mut pending = Vec::with_capacity(needles.len());
     let mut members = sessions.project_members(Some(&project))?;
-    members.retain(|info| wanted(&info.id));
+    members.retain(|info| args.sessions.as_ref().map_or(info.id != caller, |only| only.contains(&info.id)));
     members.sort_unstable_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
     for info in members {
         let Ok(dom) = sessions.load(&info.id).inspect_err(|error| {

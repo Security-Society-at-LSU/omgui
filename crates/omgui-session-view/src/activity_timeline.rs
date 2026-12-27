@@ -156,10 +156,6 @@ fn created(node: &Node) -> Option<i64> {
     number(node, attr::CREATED).or_else(|| (node.created != 0 && (-MAX_SAFE_NUMBER..=MAX_SAFE_NUMBER).contains(&node.created)).then_some(node.created))
 }
 
-fn node_id(id: i64) -> Option<NodeId> {
-    u64::try_from(id).ok().filter(|&id| id != 0).map(NodeId)
-}
-
 fn metadata(text: &str) -> Option<String> {
     let end = text.char_indices().nth(DETAIL_CHARS).map(|(i, _)| i);
     let preview = text[..end.unwrap_or(text.len())].trim();
@@ -169,11 +165,6 @@ fn metadata(text: &str) -> Option<String> {
 
 fn direct(dom: &Dom, node: &Node) -> bool {
     dom.get(node.parent).is_some_and(|p| matches!(p.kind, E::Session | E::Turn))
-}
-
-fn message_notice(node: &Node) -> bool {
-    node.str_attr(attr::ROLE) == Some("system")
-        && (node.str_attr(attr::KIND) == Some("warning") || node.str_attr(attr::STATUS) == Some("error"))
 }
 
 #[derive(Deserialize)]
@@ -265,7 +256,9 @@ impl<'a> Projection<'a> {
                 let label = if node.is_thinking() { "Model reasoning" } else { "Model response" };
                 (RowKind::Model, label, node.str_attr(attr::MODEL).and_then(metadata), Some(node.id))
             }
-            E::Message if message_notice(node) && direct(dom, node) => {
+            E::Message if node.str_attr(attr::ROLE) == Some("system")
+                && (node.str_attr(attr::KIND) == Some("warning") || node.str_attr(attr::STATUS) == Some("error"))
+                && direct(dom, node) => {
                 let label = if node.str_attr(attr::STATUS) == Some("error") { "Session error" } else { "Session warning" };
                 (RowKind::Error, label, None, Some(node.id))
             }
@@ -318,7 +311,8 @@ impl<'a> Projection<'a> {
         let covers = (kind == RowKind::Compaction).then(|| {
             let ids = node.attr(attr::COVERS)?.as_list()?;
             let mut seen = HashSet::new();
-            Some(ids.iter().filter_map(|value| node_id(value.as_int()?))
+            Some(ids.iter().filter_map(|value| u64::try_from(value.as_int()?).ok())
+                .filter(|&id| id != 0).map(NodeId)
                 .filter(|&id| dom.get(id).is_some_and(|turn| turn.kind == E::Turn && turn.parent == node.parent) && seen.insert(id))
                 .map(|id| id.to_string()).collect())
         }).flatten();

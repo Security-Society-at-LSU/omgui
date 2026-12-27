@@ -21,8 +21,8 @@ fn the_state_folder_is_an_absolute_env_override_or_the_omp_home() {
     let home = std::env::temp_dir().join("omp-home");
     let shared = std::env::temp_dir().join("shared-agy");
     assert_eq!(resolve_dir(None, Some(home.clone())), home.join(".omp").join(STATE_FOLDER));
-    assert_eq!(resolve_dir(Some(shared.clone()), Some(home.clone())), shared);
-    assert_eq!(resolve_dir(Some(PathBuf::from("relative/agy")), Some(home.clone())), home.join(".omp").join(STATE_FOLDER));
+    assert_eq!(resolve_dir(shared.to_str(), Some(home.clone())), shared);
+    assert_eq!(resolve_dir(Some("relative/agy"), Some(home.clone())), home.join(".omp").join(STATE_FOLDER));
     assert_eq!(resolve_dir(None, None), PathBuf::new());
     for valid in ["/var/agy", "//server/share/agy", "C:/agy", "C:\\agy"] {
         assert!(absolute_text(valid), "{valid}");

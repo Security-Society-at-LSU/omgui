@@ -38,13 +38,6 @@ impl Pen<'_, '_> {
         }
     }
 
-    fn marker(&mut self, x: f32, y: f32, c: Color) {
-        if let Some(circle) = PathBuilder::from_circle(x, y, 2.5) {
-            let paint = text_layout::paint(c, self.alpha);
-            self.px.fill_path(&circle, &paint, FillRule::Winding, self.ts, None);
-        }
-    }
-
     fn plot_line(&mut self, series: &Series, points: impl Iterator<Item = Option<(f32, f32)>>) {
         let mut markers = Vec::new();
         let mut start = 0;
@@ -59,7 +52,9 @@ impl Pen<'_, '_> {
             }
         }
         for (x, y) in markers {
-            self.marker(x, y, series.color);
+            let Some(circle) = PathBuilder::from_circle(x, y, 2.5) else { continue };
+            let paint = text_layout::paint(series.color, self.alpha);
+            self.px.fill_path(&circle, &paint, FillRule::Winding, self.ts, None);
         }
     }
 

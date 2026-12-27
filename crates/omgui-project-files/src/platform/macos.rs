@@ -101,10 +101,6 @@ impl Root {
         }
         Ok(entries)
     }
-
-    pub(crate) fn diff_directory(&self, segments: &[String]) -> io::Result<()> {
-        self.directory(segments).map(drop)
-    }
 }
 
 #[cfg(test)]

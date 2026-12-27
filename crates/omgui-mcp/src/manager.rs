@@ -151,7 +151,11 @@ impl ClientHandler for Shared {
 
 impl Manager {
     pub fn new(options: Options) -> Result<Self> {
-        Ok(Self::with_http(options, http_client()?))
+        let mut tls = omgui_tls::client_config()?;
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let builder = reqwest::Client::builder().tls_backend_preconfigured(tls).pool_max_idle_per_host(0);
+        let http = builder.redirect(reqwest::redirect::Policy::none()).build().or_code(Errc::Internal).context("building the HTTP client")?;
+        Ok(Self::with_http(options, http))
     }
 
     pub(crate) fn with_http(options: Options, http: reqwest::Client) -> Self {
@@ -406,13 +410,6 @@ async fn connect<H: ClientHandler>(spec: &ServerSpec, handler: H, http: &reqwest
         })),
         Err(_) => fail(Errc::Timeout, format!("couldn't connect to `{}`: no handshake within {timeout:?}", spec.name)),
     }
-}
-
-fn http_client() -> Result<reqwest::Client> {
-    let mut tls = omgui_tls::client_config()?;
-    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let builder = reqwest::Client::builder().tls_backend_preconfigured(tls).pool_max_idle_per_host(0);
-    builder.redirect(reqwest::redirect::Policy::none()).build().or_code(Errc::Internal).context("building the HTTP client")
 }
 
 #[cfg(test)]
