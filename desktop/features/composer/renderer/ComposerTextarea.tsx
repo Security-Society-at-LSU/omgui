@@ -56,12 +56,6 @@ function highlight(text: string) {
   return parts;
 }
 
-function syncScroll(input: HTMLTextAreaElement, mirror: HTMLParagraphElement | null) {
-  if (!mirror) return;
-  mirror.scrollTop = input.scrollTop;
-  mirror.scrollLeft = input.scrollLeft;
-}
-
 type ComposerTextareaProps = Omit<ComponentProps<'textarea'>, 'ref' | 'value' | 'onCompositionStart' | 'onCompositionEnd' | 'onBlur' | 'onScroll'> & {
   ref: RefObject<HTMLTextAreaElement | null>;
   value: string;
@@ -102,7 +96,12 @@ export function ComposerTextarea({ref, value, onCompositionChange, ...props}: Co
     {parts && <Text as="p" type="inherit" display="block" ref={mirrorRef}
       className="composer-keyword-mirror" aria-hidden="true" inert>{parts}</Text>}
     <textarea {...props} ref={ref} value={value}
-      onScroll={event => syncScroll(event.currentTarget, mirrorRef.current)}
+      onScroll={({currentTarget: input}) => {
+        const mirror = mirrorRef.current;
+        if (!mirror) return;
+        mirror.scrollTop = input.scrollTop;
+        mirror.scrollLeft = input.scrollLeft;
+      }}
       onCompositionStart={() => changeComposition(true)}
       onCompositionEnd={event => changeComposition(false, event.currentTarget)}
       onBlur={() => changeComposition(false)} />

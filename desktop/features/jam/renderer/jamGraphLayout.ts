@@ -86,10 +86,6 @@ function ranks(count: number, links: Link[], edges: readonly Edge[]) {
   return rank;
 }
 
-function edgeCaption(edge: Edge) {
-  return edge.maxVisits === undefined ? edge.label : `${edge.label}  max ${edge.maxVisits}`.trimStart();
-}
-
 function curve(start: Point, end: Point, labelX: number, y: number, width: number) {
   const side = Math.sign(end.x - start.x);
   const left = labelX - side * width / 2;
@@ -195,7 +191,8 @@ export function layoutJamGraph(nodes: readonly Pick<JamNode, 'id'>[], edges: rea
   const drafts = links.map((link): Draft => {
     const from = rank[link.from], to = rank[link.to];
     const distance = to - from;
-    const text = edgeCaption(edges[link.index]);
+    const edge = edges[link.index];
+    const text = edge.maxVisits === undefined ? edge.label : `${edge.label}  max ${edge.maxVisits}`.trimStart();
     const label = text.length > 23 ? `${text.slice(0, 22)}…` : text;
     const labelWidth = label ? Math.ceil(label.length * 7.25) + 12 : 0;
     const item: Draft = {...link, direct: distance === 1, back: distance <= 0, text, label, labelWidth,

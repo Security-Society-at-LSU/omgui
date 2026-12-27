@@ -12,13 +12,14 @@ import {SURFACE_FRAME_WAIT_MS, SURFACES_WAIT_MS} from '../shared/surfaces';
 import type {SurfaceDocument, SurfaceEntry, SurfaceFrame, SurfacePage, SurfacesApi, SurfacesSnapshot} from '../shared/api';
 import {
   activeSurface, browserNote, captureNote, followSurfaces, InputQueue, kindLabel, LAUNCHER, linkAt, modifiers,
-  mouseButton, nextZoom, placement, tabLabel, toSurface, wheelDelta, ZOOM,
+  nextZoom, placement, tabLabel, toSurface, wheelDelta, ZOOM,
 } from './surfacesModel';
 import {useCompact} from '../../../ui/responsive';
 import {bindTileZoom, stepTileScale} from '../../../ui/tileZoom';
 import './surfaces.css';
 
 const RERENDER_MS = 150;
+const MOUSE_BUTTONS = ['left', 'middle', 'right', 'back', 'forward'] as const;
 
 interface SurfacesTileProps {
   sessionId: string | null;
@@ -342,7 +343,7 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: SurfacePro
       queue.push({kind: 'mouseMove', ...at.point});
       return;
     }
-    const button = mouseButton(event.button);
+    const button = MOUSE_BUTTONS[event.button] ?? null;
     if (!button) return;
     event.preventDefault();
     if (pressed) {

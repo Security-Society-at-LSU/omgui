@@ -2,7 +2,7 @@ import {
   buttonActionKinds, buttonConditions, importedPolicyViolation, type GuardedAction,
   isValidControlId, isValidProfileSlug, type ButtonAction, type PreparedButton, type ProfileButton, type ProfileOrigin,
 } from '../../profiles/shared/api';
-import {builtinShortcutFor, isPaneShortcut, parseShortcut, sameShortcut, type KeyChord, type LayoutShortcutId} from '../../../ui/keymap';
+import {isPaneShortcut, KEYMAP, parseShortcut, sameShortcut, type KeyChord, type LayoutShortcutId} from '../../../ui/keymap';
 import {resolveTileId, type Tile} from '../../tiling/shared/api';
 import type {NavigationCommand} from '../../sessions/renderer/api';
 import type {SessionActionResult} from '../../composer/renderer/api';
@@ -258,7 +258,7 @@ export function buttonShortcuts(
       notices.push(`Button \`${button.id}\`: ${button.keys} is not a valid shortcut`);
       continue;
     }
-    const builtin = builtinShortcutFor(keys, platform);
+    const builtin = KEYMAP.find(entry => sameShortcut(entry.keys, keys, platform));
     const earlier = bindings.find(binding => sameShortcut(binding.keys, keys, platform));
     if (builtin || earlier) {
       notices.push(`Button \`${button.id}\`: ${button.keys} is already ${builtin ? builtin.label : `Button: ${earlier!.value.label}`}`);

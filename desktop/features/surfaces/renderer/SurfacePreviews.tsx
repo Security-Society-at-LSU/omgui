@@ -123,7 +123,7 @@ export function SurfaceReference({session, target, description, fallback, classN
   return <Text type="inherit" ref={element}
     className={className ? `surface-preview-reference ${className}` : 'surface-preview-reference'} data-transcript-text="">
     <SurfacePreviewCard name={name} description={description} kind={type} preview={preview}
-      active={!!uri && navigation.active.has(uri)} busy={busy} onOpen={() => void open()} />
+      active={!!uri && navigation.active.has(uri)} busy={busy} onOpen={open} />
     {error && <Text type="supporting" role="alert">{error}</Text>}
   </Text>;
 }

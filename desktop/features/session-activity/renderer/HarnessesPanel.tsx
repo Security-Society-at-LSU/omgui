@@ -1,9 +1,18 @@
 import {client} from './client';
 import {useCallback, useEffect, useState} from 'react';
 import {Button, Card, HStack, Heading, Spinner, Text, VStack} from '@astryxdesign/core';
-import type {HarnessesOverview} from '../shared/api';
-import {harnessStatusPresentation, toneClassName, usePanelActions} from './sessionActivityModel';
+import type {ActivityTone, HarnessAvailabilityStatus, HarnessesOverview} from '../shared/api';
+import {toneClassName, usePanelActions} from './sessionActivityModel';
 import './sessionActivity.css';
+
+const harnessStatuses: Record<HarnessAvailabilityStatus, {readonly label: string; readonly tone: ActivityTone}> = {
+  ready: {label: 'Ready', tone: 'ok'},
+  notInstalled: {label: 'Not installed', tone: 'danger'},
+  unreachable: {label: 'Unreachable', tone: 'warn'},
+  incompatible: {label: 'Incompatible', tone: 'warn'},
+  failed: {label: 'Check failed', tone: 'danger'},
+  unknown: {label: 'Unchecked', tone: 'muted'},
+};
 
 export function HarnessesPanel({shown}: {shown: boolean}) {
   const [overview, setOverview] = useState<HarnessesOverview>();
@@ -39,7 +48,7 @@ export function HarnessesPanel({shown}: {shown: boolean}) {
         <VStack gap={2} className="activity-list">
           {overview.harnesses.map(harness => {
             const {id, label, version, isDefault, detail, executable, recoveryHint} = harness;
-            const status = harnessStatusPresentation(harness.status);
+            const status = harnessStatuses[harness.status];
             function action(request: () => Promise<HarnessesOverview>) {
               return {
                 size: 'sm',

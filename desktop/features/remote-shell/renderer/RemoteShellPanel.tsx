@@ -72,7 +72,7 @@ export function RemoteShellPanel() {
     }
   };
 
-  const open = () => run(async () => {
+  const open = () => void run(async () => {
     const opened = parseNativeId(await client().remoteShellOpen(host));
     setShellId(current => current === shellId ? opened : current);
     void shells.refresh();
@@ -137,7 +137,7 @@ export function RemoteShellPanel() {
             <Selector label="Remote host" size="sm" value={host || undefined} width="100%"
               options={overview.hosts.map(name => ({label: name, value: name}))}
               onChange={value => setHost(value ?? '')} hasSearch={overview.hosts.length > 8} />
-            <Button label={busy ? 'Opening…' : 'Open shell'} size="sm" variant="primary" isDisabled={busy || !host} onClick={() => void open()} />
+            <Button label={busy ? 'Opening…' : 'Open shell'} size="sm" variant="primary" isDisabled={busy || !host} onClick={open} />
           </HStack>}
 
         {overview.shells.length > 0 && <HStack gap={2} wrap="wrap" vAlign="center">

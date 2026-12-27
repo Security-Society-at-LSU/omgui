@@ -1,4 +1,4 @@
-import type {SurfaceButton, SurfaceEntry, SurfaceInput, SurfaceLink, SurfaceModifiers, SurfaceMode, SurfacesSnapshot} from '../shared/api';
+import type {SurfaceEntry, SurfaceInput, SurfaceLink, SurfaceModifiers, SurfaceMode, SurfacesSnapshot} from '../shared/api';
 
 export const LAUNCHER = 'launcher';
 const TAB_LABEL_CHARS = 18;
@@ -94,10 +94,6 @@ export function toSurface(point: Point, place: Placement, size: Size, clamp: boo
 
 export function modifiers(event: {shiftKey: boolean; ctrlKey: boolean; altKey: boolean; metaKey: boolean}): SurfaceModifiers {
   return {shift: event.shiftKey, ctrl: event.ctrlKey, alt: event.altKey, meta: event.metaKey};
-}
-
-export function mouseButton(button: number): SurfaceButton | null {
-  return (['left', 'middle', 'right', 'back', 'forward'] as const)[button] ?? null;
 }
 
 export function wheelDelta(event: {deltaX: number; deltaY: number; deltaMode: number}, scale: number, pageHeight: number):

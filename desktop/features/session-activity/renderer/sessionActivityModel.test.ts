@@ -15,7 +15,6 @@ import {
   filterAgentsByPresence,
   formatDurationMs,
   formatTimelineDuration,
-  harnessStatusPresentation,
   isBtwBusy,
   runningJobCount,
   tailLines,
