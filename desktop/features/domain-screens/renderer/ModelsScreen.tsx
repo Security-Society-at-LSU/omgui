@@ -46,17 +46,17 @@ function Overrides({settings, busy, change}: SettingsProps) {
     draft: emptyOverride, original: undefined as ModelOverride | undefined, revision: settings.revision,
   }, {busy});
   const edit = (original?: ModelOverride, next = original ?? emptyOverride) => select({original, draft: next, revision: settings.revision});
-  const selector = original?.selector ?? draft.selector.trim();
-  const current = open ? settings.overrides.find(item => item.selector === selector) : undefined;
-  const duplicate = !original && current;
-  const unsupportedOnly = original && !Object.keys(original.fields).length;
-  const invalid = !selector || stale || !!duplicate || ((!original || unsupportedOnly) && !Object.keys(draft.fields).length);
   const {id, suggestions} = useModelSuggestions(open ? settings.models : undefined);
   if (!open) return <HStack gap={1} wrap="wrap">
     {settings.overrides.map(item => <Button key={item.selector} label={`Edit ${item.selector}`} size="sm"
       variant="ghost" isDisabled={busy} onClick={() => edit(item)}>{item.selector}</Button>)}
     {action('Add override', () => edit(), busy)}
   </HStack>;
+  const selector = original?.selector ?? draft.selector.trim();
+  const current = settings.overrides.find(item => item.selector === selector);
+  const duplicate = !original && current;
+  const unsupportedOnly = original && !Object.keys(original.fields).length;
+  const invalid = !selector || stale || !!duplicate || ((!original || unsupportedOnly) && !Object.keys(draft.fields).length);
   const save = () => change({kind: 'override', value: {selector, fields: draft.fields}}, revision, reset);
   return <form className="preferences-fields" onSubmit={submit(save, invalid)}>
     <label>Model selector
@@ -302,7 +302,7 @@ function Settings({screen, providers = false}: {screen: PollTarget; providers?: 
   const resource = useDomainResource(loadSettings, screen, watchModelSettings);
   const {busy, feedback: message, clear, run, reportError} = useFormAction(modelErrorText);
   const settings = resource.value;
-  const reload = () => run(async () => {
+  const reload = () => void run(async () => {
     await client().modelsRefresh();
     invalidateModelCatalog();
     resource.reload();
@@ -352,7 +352,7 @@ function Settings({screen, providers = false}: {screen: PollTarget; providers?: 
         <summary>Per-harness defaults</summary>
         <VStack gap={4}>{settings.harnesses.map(item => <HarnessForm key={item.harness} revision={settings.revision} {...{item, busy, change}} />)}</VStack>
       </details>}
-      {!resource.error && <HStack>{ghostAction('Reload model settings', () => void reload(), busy)}</HStack>}
+      {!resource.error && <HStack>{ghostAction('Reload model settings', reload, busy)}</HStack>}
       </>}
     </VStack>}
   </>;

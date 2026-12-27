@@ -20,7 +20,6 @@ import {
 } from './configScope';
 import {publishGlowSettings} from './composerGlowSettings';
 import {remoteFeed, type RemoteFeed} from '../../../ui/remoteFeed';
-import {chooseProjectFolder} from './chooseProjectFolder';
 import {
   CHAT_LINE_LENGTH_MAX, CHAT_LINE_LENGTH_MIN, CHAT_TEXT_SIZE_DEFAULT, CHAT_TEXT_SIZE_MAX, CHAT_TEXT_SIZE_MIN,
   CHAT_TEXT_SIZE_STEP, MAX_RULE_BYTES, parseInteropLimit,
@@ -222,8 +221,8 @@ function DocumentConfigs({tab, chatRules}: {tab: DocumentTab; chatRules?: ChatRu
   const [selection, setSelection] = useState<DocumentRow | 'new'>();
   const fetch = useCallback(() => client().preferencesDocuments(project?.token ?? null, tab), [project, tab]);
   const {value, error, reload} = useDomainResource(sharedOnly && !project ? null : fetch);
-  const chooseProject = () => run(async () => {
-    const next = await chooseProjectFolder();
+  const chooseProject = () => void run(async () => {
+    const next = await client().preferencesChooseProject();
     if (!next) return;
     chosenProject = sharedOnly ? null : next;
     setProject(next);
@@ -244,7 +243,7 @@ function DocumentConfigs({tab, chatRules}: {tab: DocumentTab; chatRules?: ChatRu
       <Actions>
         {project && !sharedOnly && <Button variant="ghost" size="sm" label="Show global files only" isDisabled={picking}
           onClick={() => {chosenProject = null; setProject(null);}} />}
-        {client().host === 'desktop' && <Button size="sm" label={project ? 'Change project folder…' : 'Choose project folder…'} isDisabled={picking} onClick={() => void chooseProject()} />}
+        {client().host === 'desktop' && <Button size="sm" label={project ? 'Change project folder…' : 'Choose project folder…'} isDisabled={picking} onClick={chooseProject} />}
         {tab === 'rules' && <Button size="sm" label="New rule" isDisabled={picking} onClick={() => setSelection('new')} />}
         {(!sharedOnly || project) && <Button variant="ghost" size="sm" label="Refresh" isDisabled={picking} onClick={reload} />}
       </Actions>
