@@ -518,11 +518,8 @@ function RemoteSession({screen, busy, command}: Controls & {screen: Session}) {
   const {MessageContent, DecisionCards} = useSlots();
   const [transcript, setTranscript] = useState<Transcript>();
   const [readError, setReadError] = useState<string>();
-  const [draft, setDraft, clearDraft] = useDraft('');
   useEffect(() => remoteFeed(() => client().peersRemoteTranscript(screen.id), REMOTE_SESSION_REFRESH_MS)
     .subscribe(setTranscript, setReadError), [screen.id]);
-
-  const send = draft.trim() ? command(() => client().peersSendRemotePrompt(screen.id, draft), undefined, clearDraft) : undefined;
 
   return <>
     {alertText(readError)}
@@ -540,15 +537,22 @@ function RemoteSession({screen, busy, command}: Controls & {screen: Session}) {
             <DecisionCards decisions={transcript.decisions}
               onAnswer={(decision, values, reason) => client().peersAnswerRemoteDecision(screen.id, decision, values, reason)} />
           </VStack>}
-        <Card>
-          <VStack gap={2}>
-            <TextArea label="Message" value={draft} onChange={setDraft} rows={3} width="100%"
-              isDisabled={!screen.canDrive || busy} />
-            {submit('Send', send, !screen.canDrive || busy)}
-          </VStack>
-        </Card>
+        <RemotePrompt screen={screen} busy={busy} command={command} />
       </>}
   </>;
+}
+
+function RemotePrompt({screen, busy, command}: Controls & {screen: Session}) {
+  const [draft, setDraft, clearDraft] = useDraft('');
+  const send = draft.trim() ? command(() => client().peersSendRemotePrompt(screen.id, draft), undefined, clearDraft) : undefined;
+  const disabled = !screen.canDrive || busy;
+
+  return <Card>
+    <VStack gap={2}>
+      <TextArea label="Message" value={draft} onChange={setDraft} rows={3} width="100%" isDisabled={disabled} />
+      {submit('Send', send, disabled)}
+    </VStack>
+  </Card>;
 }
 
 function TailscaleForm({tailscale, busy, command}: Controls & {tailscale: PeersSnapshot['tailscale']}) {
