@@ -171,6 +171,8 @@ impl Board {
         }).collect()
     }
 
+    fn parent(&self, run: u64) -> Option<String> { self.runs.locked().get(run).map(|entry| entry.run.parent.clone()) }
+
     fn detail(&self, run: u64) -> AppResult<RunView<Detail>> {
         let runs = self.runs.locked();
         let entry = runs.get(run).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "That sandbox run is no longer here"))?;
@@ -487,7 +489,7 @@ pub(crate) async fn sandbox_run_apply(data_dir: String, run: u32) -> Result<()> 
     let app = lease.load().await?.clone();
     let board = board(lease.data_dir());
     drop(lease);
-    let parent = board.runs.locked().get(u64::from(run)).map(|entry| entry.run.parent.clone());
+    let parent = board.parent(u64::from(run));
     let parent_cwd = parent.and_then(|parent| {
         app.snapshot(&parent).ok().and_then(|dom| dom.root()?.str_attr(attr::CWD).map(PathBuf::from))
     });

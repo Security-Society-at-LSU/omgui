@@ -59,11 +59,7 @@ pub struct RateGuard {
 
 impl RateGuard {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self::with_timing(dir, MIN_GAP, COOLDOWN)
-    }
-
-    pub fn with_timing(dir: impl Into<PathBuf>, min_gap: Duration, cooldown: Duration) -> Self {
-        Self { dir: dir.into(), min_gap, cooldown, started: AtomicBool::new(false), handled_startup: AtomicBool::new(false) }
+        Self { dir: dir.into(), started: AtomicBool::new(false), handled_startup: AtomicBool::new(false) }
     }
 
     pub fn dir(&self) -> &Path {
@@ -185,7 +181,7 @@ fn stale(path: &Path) -> bool {
 #[async_trait]
 impl LaunchGuard for RateGuard {
     fn child(&self) -> Arc<dyn LaunchGuard> {
-        Arc::new(Self::with_timing(self.dir.clone(), self.min_gap, self.cooldown))
+        Arc::new(Self::new(self.dir.clone()))
     }
 
     async fn before_launch(&self) -> Result<()> {

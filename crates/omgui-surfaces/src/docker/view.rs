@@ -103,6 +103,12 @@ struct InventoryPage {
     offset: usize,
 }
 
+impl InventoryPage {
+    fn row(&self, index: usize) -> Option<&ContainerSummary> {
+        self.rows.get(self.offset + index)
+    }
+}
+
 #[derive(Default)]
 struct Inventory {
     page: InventoryPage,
@@ -168,7 +174,7 @@ impl Hits {
             Self::Inventory(page) if (ROW_Y..ROW_Y + ROW_HEIGHT * VISIBLE_CONTAINERS as f32).contains(&y) => {
                 let n = ((y - ROW_Y) / ROW_HEIGHT) as usize;
                 let y = y - ROW_Y - ROW_HEIGHT * n as f32;
-                let row = page.rows.get(page.offset + n)?;
+                let row = page.row(n)?;
                 let (_, _, action) = row_actions(&row.state).into_iter().find(|&(left, width, action)| {
                     action.available(&row.state) && over_button(x, y, (left, 8.0, width))
                 })?;
