@@ -256,7 +256,7 @@ fn null_map<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> std::result
     Option::<BTreeMap<String, T>>::deserialize(d).map(Option::unwrap_or_default)
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all(deserialize = "PascalCase"))]
 pub(super) struct ContainerSummary {
     pub id: ContainerId,
@@ -269,7 +269,7 @@ pub(super) struct ContainerSummary {
     pub ports: Vec<Port>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all(deserialize = "PascalCase"))]
 pub(super) struct Port {
     #[serde(rename(deserialize = "IP"))]
