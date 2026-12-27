@@ -415,11 +415,12 @@ export const Sidebar = memo(function Sidebar({
 
   function flatSessionRow(row: SessionRow) {
     const counts = showDelegated ? undefined : delegatedIndex?.countsByParent.get(row.id);
+    const hasHiddenCount = delegatedIndex && counts && counts.total > 0;
     return <SessionEntry key={row.id} row={row} active={row.id === selection} pinned={pins?.has(row.id)}
       onSelect={onSelect} onPin={onPin} onAction={setAction} startDrag={startDrag} observe={observe} mobile={!!mobile}
       showDelegatedCaption={row.delegated === true}
-      summaryCaption={counts?.total ? formatDelegatedSummary(counts) : undefined}
-      childUrgency={counts?.total ? delegatedIndex?.urgencyByParent.get(row.id) : undefined}
+      summaryCaption={hasHiddenCount ? formatDelegatedSummary(counts) : undefined}
+      childUrgency={hasHiddenCount ? delegatedIndex.urgencyByParent.get(row.id) : undefined}
       disclosureOpen={false} />;
   }
 
