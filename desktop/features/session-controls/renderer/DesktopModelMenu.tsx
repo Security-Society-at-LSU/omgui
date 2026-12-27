@@ -2,13 +2,10 @@ import {Button, HStack, Icon, Text, Token} from '@astryxdesign/core';
 import {
   DropdownMenu, DropdownMenuDivider, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSubMenu,
 } from '@astryxdesign/core/DropdownMenu';
-import {memo, useLayoutEffect, useRef, useState} from 'react';
+import {memo, type ReactElement, type RefObject, useLayoutEffect, useRef, useState} from 'react';
 import {InputIcon} from '../../../ui/InputIcons';
 import {effortTitle, useModelSearch, type ModelPickerProps} from './MobileModelSheet';
 import {modelMark} from './ModelMarks';
-
-const width = 'min(20rem, calc(100vw - var(--spacing-8)))';
-const check = <Icon icon="check" size="sm" color="blue" />;
 
 interface DesktopModelMenuProps extends ModelPickerProps {
   provider?: string;
@@ -36,8 +33,11 @@ export const DesktopModelMenu = memo(function DesktopModelMenu(props: DesktopMod
   const [open, setOpen] = useState(false);
   const effortLabel = effortTitle(effort);
   useLayoutEffect(() => { if (isDefaultOpen) setOpen(true); }, [isDefaultOpen, setOpen]);
+  const results = useRef<HTMLDivElement>(null);
   const undo = models.find(item => item.isAction);
+  const check = <Icon icon="check" size="sm" color="blue" />;
   const active = presets.find(item => item.active);
+  const width = 'min(20rem, calc(100vw - var(--spacing-8)))';
 
   return (
     <DropdownMenu placement="above" alignment="end" menuWidth={width} isMenuOpen={open}
@@ -69,16 +69,18 @@ export const DesktopModelMenu = memo(function DesktopModelMenu(props: DesktopMod
         </DropdownMenuRadioGroup>
       </DropdownMenuSubMenu>}
       {effortLabel && <DropdownMenuDivider />}
-      <MoreModels models={models} hasSearch={props.hasSearch} model={model} onModel={onModel} />
+      <MoreModels models={models} hasSearch={props.hasSearch} model={model} onModel={onModel}
+        results={results} width={width} check={check} />
       {undo && <DropdownMenuItem label={undo.displayLabel} onClick={() => onModel(undo.value)} />}
     </DropdownMenu>
   );
 });
 
-function MoreModels(props: Pick<ModelPickerProps, 'models' | 'hasSearch' | 'model' | 'onModel'>) {
-  const {model, onModel} = props;
+function MoreModels(props: Pick<ModelPickerProps, 'models' | 'hasSearch' | 'model' | 'onModel'> & {
+  results: RefObject<HTMLDivElement | null>; width: string; check: ReactElement;
+}) {
+  const {model, onModel, results, width, check} = props;
   const {resetSearch, search, filteredModels, noMatches} = useModelSearch(props);
-  const results = useRef<HTMLDivElement>(null);
 
   return <DropdownMenuSubMenu label="More models" menuWidth={width} onOpenChange={next => { if (!next) resetSearch(); }}
     header={search('sm', event => {
