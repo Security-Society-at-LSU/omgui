@@ -45,7 +45,8 @@ pub(crate) struct Recorder {
     parent: Option<UsageParent>,
     version: Option<String>,
     worker: OnceLock<Option<Sender<Job>>>,
-    delays: [Duration; 3],
+    #[cfg(test)]
+    manual_retries: bool,
     warned: HashSet<String>,
 }
 
@@ -70,7 +71,9 @@ impl Recorder {
     pub(crate) fn at(conversations: PathBuf, cursor: PathBuf, agent_dir: Option<PathBuf>, parent: Option<UsageParent>) -> Self {
         Self {
             conversations, cursor, pending: None, seen: Pending::default(), agent_dir, parent, version: None,
-            worker: OnceLock::new(), delays: RETRY_DELAYS, warned: HashSet::new(),
+            worker: OnceLock::new(), warned: HashSet::new(),
+            #[cfg(test)]
+            manual_retries: false,
         }
     }
 
@@ -119,7 +122,11 @@ impl Recorder {
         let model = model.unwrap_or("antigravity").to_owned();
         let job = Job::Turn(Turn { conversation: conversation.to_owned(), db, model, ts: omgui_util_api::time::now_ms() });
         let worker = self.worker.get_or_init(|| {
-            start_worker(State::new(self.cursor.clone(), agent_dir.clone(), self.parent.clone(), None), self.delays)
+            start_worker(
+                State::new(self.cursor.clone(), agent_dir.clone(), self.parent.clone(), None),
+                #[cfg(test)]
+                self.manual_retries,
+            )
         });
         if worker.as_ref().is_some_and(|tx| tx.send(job).is_err()) {
             self.worker.take();
@@ -127,18 +134,11 @@ impl Recorder {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_retry_delays(mut self, delays: [Duration; 3]) -> Self {
-        self.delays = delays;
-        self
-    }
-
-    #[cfg(test)]
     pub(crate) fn flush(&self) {
         let Some(Some(tx)) = self.worker.get() else { return };
         let (done, waited) = mpsc::channel();
-        if tx.send(Job::Flush(done)).is_ok() {
-            let _ = waited.recv();
-        }
+        tx.send(Job::Flush(done)).unwrap();
+        waited.recv().unwrap();
     }
 }
 
@@ -159,6 +159,8 @@ enum Job {
     Turn(Turn),
     #[cfg(test)]
     Flush(Sender<()>),
+    #[cfg(test)]
+    Retry,
 }
 
 #[derive(Clone)]
@@ -176,54 +178,61 @@ struct Retry {
     cursor: i64,
 }
 
-fn start_worker(mut state: State, delays: [Duration; 3]) -> Option<Sender<Job>> {
+fn start_worker(mut state: State, #[cfg(test)] manual_retries: bool) -> Option<Sender<Job>> {
     let (tx, jobs) = mpsc::channel();
     std::thread::Builder::new().name("omgui-antigravity-usage".into()).spawn(move || {
         let mut retries: HashMap<String, Retry> = HashMap::new();
         let mut latest = HashMap::new();
         loop {
-            let job = match retries.values().map(|retry| retry.due).min() {
+            let deadline = retries.values().map(|retry| retry.due).min();
+            #[cfg(test)]
+            let timer = deadline.filter(|_| !manual_retries);
+            #[cfg(not(test))]
+            let timer = deadline;
+            let job = match timer {
                 Some(due) => jobs.recv_timeout(due.saturating_duration_since(Instant::now())),
                 None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
-            match job {
+            let now = match job {
                 Ok(Job::Turn(turn)) => {
                     retries.remove(&turn.conversation);
                     latest.insert(turn.conversation.clone(), turn.clone());
                     let outcome = state.report(&turn);
-                    schedule(&mut retries, turn, outcome, 0, -1, &delays);
+                    schedule(&mut retries, turn, outcome, 0, -1);
+                    continue;
                 }
                 #[cfg(test)]
                 Ok(Job::Flush(done)) => {
                     let _ = done.send(());
+                    continue;
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    let now = Instant::now();
-                    let due: Vec<_> = retries.extract_if(|_, retry| retry.due <= now).collect();
-                    for (_, retry) in due {
-                        let outcome = state.report(&retry.turn);
-                        schedule(&mut retries, retry.turn, outcome, retry.attempt + 1, retry.cursor, &delays);
-                    }
-                }
+                #[cfg(test)]
+                Ok(Job::Retry) => deadline.expect("no pending retry"),
+                Err(RecvTimeoutError::Timeout) => Instant::now(),
                 Err(RecvTimeoutError::Disconnected) => {
                     state.closed = true;
                     for turn in latest.values() { state.report(turn); }
                     break;
                 }
+            };
+            let due: Vec<_> = retries.extract_if(|_, retry| retry.due <= now).collect();
+            for (_, retry) in due {
+                let outcome = state.report(&retry.turn);
+                schedule(&mut retries, retry.turn, outcome, retry.attempt + 1, retry.cursor);
             }
         }
     }).inspect_err(|_| tracing::warn!("Antigravity usage: couldn't start the usage worker, so its usage isn't reported")).ok()?;
     Some(tx)
 }
 
-fn schedule(retries: &mut HashMap<String, Retry>, turn: Turn, outcome: Outcome, attempt: usize, previous: i64, delays: &[Duration; 3]) {
+fn schedule(retries: &mut HashMap<String, Retry>, turn: Turn, outcome: Outcome, attempt: usize, previous: i64) {
     let cursor = match outcome {
         Outcome::Waiting(cursor) => cursor,
         Outcome::Done => previous,
     };
-    let delay = match delays.get(attempt) {
+    let delay = match RETRY_DELAYS.get(attempt) {
         Some(delay) => *delay,
-        None if attempt < MAX_RETRIES && cursor > previous => delays[delays.len() - 1],
+        None if attempt < MAX_RETRIES && cursor > previous => RETRY_DELAYS[RETRY_DELAYS.len() - 1],
         None => return,
     };
     retries.insert(turn.conversation.clone(), Retry { turn, attempt, due: Instant::now() + delay, cursor });

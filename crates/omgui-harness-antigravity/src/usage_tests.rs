@@ -472,17 +472,27 @@ fn wait_for_lines(dir: &Path, count: usize) -> Vec<serde_json::Value> {
 #[test]
 fn a_step_that_finishes_after_the_turn_ends_is_reported_by_a_retry() {
     let dir = tempfile::tempdir().unwrap();
-    let fast = [Duration::from_millis(30); 3];
-    let mut recorder = reported(dir.path(), None).with_retry_delays(fast);
+    let mut recorder = reported(dir.path(), None);
+    recorder.manual_retries = true;
     let db = unfinished(dir.path());
     recorder.turn_end(Some(CONVERSATION), None);
     recorder.flush();
-    assert_eq!(lines(&dir.path().join("agent")).len(), 1);
+    let agent = dir.path().join("agent");
+    let first = lines(&agent);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["id"], format!("{CONVERSATION}:1"));
+
+    // Drive retries on either side of the SQLite commit, not on a wall-clock deadline.
+    let retry = || {
+        recorder.worker.get().unwrap().as_ref().unwrap().send(Job::Retry).unwrap();
+        recorder.flush();
+        lines(&agent)
+    };
+    assert_eq!(retry(), first, "the unfinished step must stay pending");
     finish(&db);
-    let written = wait_for_lines(dir.path(), 2);
+    let written = retry();
     assert_eq!(written.iter().map(|line| line["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>(), [format!("{CONVERSATION}:1"), format!("{CONVERSATION}:2")]);
-    std::thread::sleep(Duration::from_millis(150));
-    assert_eq!(lines(&dir.path().join("agent")).len(), 2, "a retry never reports a step twice");
+    assert_eq!(retry(), written, "a retry never reports a step twice");
 }
 
 #[test]
