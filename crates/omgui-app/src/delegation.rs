@@ -204,7 +204,7 @@ impl Child {
     }
 }
 
-pub struct PendingResult { id: String, delivery: Arc<Mutex<Delivery>> }
+pub struct PendingResult { id: String, job: NodeId, delivery: Arc<Mutex<Delivery>> }
 
 pub(crate) struct Starting {
     id: String,
@@ -252,13 +252,11 @@ impl Interop {
     }
 
     fn with_job<T>(&self, writer: &SessionWriter, id: &str, read: impl FnOnce(&Dom, &Node) -> Option<T>) -> Option<T> {
-        let child = self.child(id).filter(|child| matches!(&child.parent, ParentJournal::Open(open) if std::ptr::eq(open.as_ref(), writer)));
-        writer.with_dom(|dom| {
-            let job = child.and_then(|child| dom.get(child.job))
-                .filter(|job| is_delegation(job) && job.str_attr(attr::SESSION) == Some(id))
-                .or_else(|| task_job(dom, id))?;
-            read(dom, job)
-        })
+        let known = self.child(id)
+            .filter(|child| matches!(&child.parent, ParentJournal::Open(open) if std::ptr::eq(open.as_ref(), writer)))
+            .map(|child| child.job)
+            .or_else(|| self.pending_result(writer.session().as_str(), id).map(|result| result.job));
+        writer.with_dom(|dom| read(dom, known_job(dom, known, id)?))
     }
 
     fn attached_job(&self, writer: &SessionWriter, id: &str) -> Result<NodeId, &'static str> {
@@ -1176,6 +1174,12 @@ pub fn task_job<'a>(dom: &'a Dom, id: &str) -> Option<&'a Node> {
     delegations(dom).find(|job| job.str_attr(attr::SESSION) == Some(id))
 }
 
+fn known_job<'a>(dom: &'a Dom, known: Option<NodeId>, id: &str) -> Option<&'a Node> {
+    known.and_then(|job| dom.get(job))
+        .filter(|job| is_delegation(job) && job.str_attr(attr::SESSION) == Some(id))
+        .or_else(|| task_job(dom, id))
+}
+
 pub fn stored_result(id: &str, job: &Node) -> Json {
     if job_detached(job) { return json!({"id":id, "status":"detached"}); }
     result(id, completed_status(job).unwrap_or(JobStatus::Cancelled), &job.text, job.bool_attr(attr::TRUNCATED).unwrap_or_default())
@@ -1368,7 +1372,7 @@ pub(crate) fn finish(app: &mut Runtime, id: &str, status: JobStatus, mut text: S
     }
     child.status.send_replace(result(id, status, text, cut.is_some()));
     app.state.interop.session_tools.notify();
-    let wake = queue_result(app, child.parent.id(), id, &child.delivery).then(|| child.parent.id().to_owned());
+    let wake = queue_result(app, child.parent.id(), id, child.job, &child.delivery).then(|| child.parent.id().to_owned());
     if app.writer(id).is_some() { app.state.interop.idle.insert(key, child); }
     if let Some(parent) = wake { release_results(app, &parent); }
 }
@@ -1379,10 +1383,12 @@ fn wake_result(app: &mut Runtime, parent: &str, id: &str, delivery: &Arc<Mutex<D
         if *state != Delivery::Waiting { return; }
         *state = Delivery::Wake;
     }
-    if queue_result(app, parent, id, delivery) { release_results(app, parent); }
+    let Some(writer) = app.writer(parent) else { return };
+    let Some(job) = app.state.interop.with_job(&writer, id, |_, job| Some(job.id)) else { return };
+    if queue_result(app, parent, id, job, delivery) { release_results(app, parent); }
 }
 
-fn queue_result(app: &mut Runtime, parent: &str, id: &str, delivery: &Arc<Mutex<Delivery>>) -> bool {
+fn queue_result(app: &mut Runtime, parent: &str, id: &str, job: NodeId, delivery: &Arc<Mutex<Delivery>>) -> bool {
     if *delivery.locked() != Delivery::Wake || app.state.interop.live.get(id).is_some_and(|child| !child.follow_up)
         || !app.state.interop.owns_opening(parent, id, delivery)
         || app.writer(parent).is_none()
@@ -1393,7 +1399,7 @@ fn queue_result(app: &mut Runtime, parent: &str, id: &str, delivery: &Arc<Mutex<
         Some(pending) => pending,
         None => app.state.interop.pending.entry(parent.to_owned()).or_default(),
     };
-    pending.push_back(PendingResult { id: id.to_owned(), delivery: delivery.clone() });
+    pending.push_back(PendingResult { id: id.to_owned(), job, delivery: delivery.clone() });
     true
 }
 
@@ -1407,12 +1413,13 @@ pub(crate) fn release_results(app: &mut Runtime, parent: &str) {
     let (key, mut pending) = app.state.interop.pending.remove_entry(parent).unwrap();
     for _ in 0..pending.len() {
         let Some(result) = pending.pop_front() else { break };
-        let PendingResult { id, delivery } = &result;
+        let PendingResult { id, job, delivery } = &result;
         let mut state = delivery.locked();
         if *state != Delivery::Wake { continue; }
         let interop = &app.state.interop;
         if !interop.owns_opening(parent, id, delivery) { continue; }
-        let Some((job, value)) = interop.with_job(&writer, id, |dom, job| {
+        let Some((job, value)) = writer.with_dom(|dom| {
+            let job = known_job(dom, Some(*job), id)?;
             if job_detached(job) || job.bool_attr(attr::RESULT_ACKNOWLEDGED) == Some(true) { return None; }
             let worker_running = job.int_attr(attr::CALL).and_then(|call| dom.get(NodeId(call as u64)))
                 .and_then(|call| call.int_attr(native_attr::OMP_WORKER)).and_then(|worker| dom.get(NodeId(worker as u64)))
