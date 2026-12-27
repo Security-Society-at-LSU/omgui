@@ -1,5 +1,5 @@
 import {client} from './client';
-import {useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
+import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {Button, HStack, Icon, Text, VStack, type IconName} from '@astryxdesign/core';
 import {ActionDialog} from '../../../ui/TileDialog';
 import {useToast} from '@astryxdesign/core/Toast';
@@ -32,10 +32,11 @@ const actionLabels = {
 };
 
 export function useButtonRunner(
-  host: () => Omit<RendererActionHost, 'notify' | 'runShell'>,
+  createHost: () => Omit<RendererActionHost, 'notify' | 'runShell'> & {context: ProfileButtonContext},
   profile: ActiveProfile | null,
-  context: () => ProfileButtonContext,
 ) {
+  const committedHost = useRef(createHost);
+  useLayoutEffect(() => { committedHost.current = createHost; });
   const toast = useToast();
   const extension = useMemo(() => profile && buttonExtension(profile), [profile]);
   const running = useRef<ButtonRun | undefined>(undefined);
@@ -58,9 +59,9 @@ export function useButtonRunner(
     running.current = runState;
     let plan: PreparedButton | undefined;
     try {
-      const controls = host();
+      const controls = committedHost.current();
       const prepared = await extension.dispatch(buttonCommand(button.id), (slug, id) =>
-        client().profilesPrepareButton(slug, id, context()));
+        client().profilesPrepareButton(slug, id, controls.context));
       plan = prepared;
       if (running.current !== runState) return;
       let analysis = analyzePreparedButton(prepared);
@@ -94,7 +95,7 @@ export function useButtonRunner(
       if (plan) void client().profilesFinishButton(plan.id).catch(() => {});
       if (running.current === runState) running.current = undefined;
     }
-  }, [context, extension, host, toast]);
+  }, [extension, toast]);
 
   if (!pending) return {run, dialog: undefined};
   const {button, prepared, answer} = pending;

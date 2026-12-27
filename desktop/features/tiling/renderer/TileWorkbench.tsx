@@ -465,21 +465,11 @@ export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, 
   const allPanes = useMemo(() => root ? panesIn(root) : [], [root]);
   const hidden = layout?.hidden ?? noPanes;
   const maximized = allPanes.find(pane => pane.id === layout?.maximized);
-  const [committed, setCommitted] = useState<ReadonlyMap<Tile, HTMLElement>>(() => new Map());
+  const [mounts, setMounts] = useState<ReadonlyMap<Tile, HTMLElement>>(() => new Map());
   const {docked, placed, instanceIds, attachments, visible, portals, hostsChanged, canAdd, canClose} = useMemo(
-    () => tileLifecycle({panes: allPanes, hidden, maximized, compact, windows, mounted: committed}),
-    [allPanes, hidden, maximized, compact, windows, committed],
+    () => tileLifecycle({panes: allPanes, hidden, maximized, compact, windows, mounted: mounts}),
+    [allPanes, hidden, maximized, compact, windows, mounts],
   );
-
-  const mounts = useMemo(() => {
-    if (!hostsChanged) return committed;
-    const next = new Map<Tile, HTMLElement>();
-    for (const tile of attachments.keys()) next.set(tile, committed.get(tile) ?? createTileMount());
-    return next;
-  }, [attachments, committed, hostsChanged]);
-  useLayoutEffect(() => {
-    if (mounts !== committed) setCommitted(mounts);
-  }, [committed, mounts]);
 
   const definitionsById = useMemo(() => new Map(definitions.map(definition => [definition.id, definition])), [definitions]);
   const unavailableById = useMemo(() => new Map(unavailable.map(tile => [tile.id, tile])), [unavailable]);
@@ -753,6 +743,13 @@ export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, 
     applyLayout: setLayout, markSaved,
   }), [activeTile, activeTileHost, allPanes, apply, canClose, closeAll, compact, dialogOpen, dispatch, docked, focusedPane,
     resolveLayoutCommand, layout, locked, maximized, mounts, placed, redock, replaceLayout, markSaved, resetFrom, focusDetached, snapshot, visible, windows]);
+
+  if (hostsChanged) {
+    const next = new Map<Tile, HTMLElement>();
+    for (const tile of attachments.keys()) next.set(tile, mounts.get(tile) ?? createTileMount());
+    setMounts(next);
+    return null;
+  }
 
   if (!layout) return <section className="tile-workbench" ref={workbench} aria-label="Tile workspace" aria-busy="true" />;
 
