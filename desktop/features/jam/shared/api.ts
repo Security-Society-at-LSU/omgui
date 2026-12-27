@@ -1,4 +1,7 @@
+export type JamPermission = 'ask' | 'tools' | 'full';
+
 export type JamLibraryRequest =
+  | {kind: 'permissions'; mode: JamPermission}
   | {kind: 'list'}
   | {kind: 'open'; name: string}
   | {kind: 'save'; from: string; name: string; source: string}
@@ -63,6 +66,7 @@ export type JamRun = DetailedJamRun | (JamRunHeader & {
 export interface JamSnapshot {
   revision: string;
   root: string | null;
+  permissions?: JamPermission;
   channels: {name: string; private: boolean; memberIds?: string[]}[];
   members: {id: string; label: string; state: string; status: string; updated: number}[];
   posts: {
@@ -105,7 +109,7 @@ export type JamAction =
   | {kind: 'resolve'; run: string; incident: number; action: 'retry' | 'skip' | 'fail'; outcome?: string};
 
 export interface JamApi {
-  jamLibrary(sessionId: string, action: JamLibraryRequest): Promise<JamLibraryResult>;
+  jamLibrary(sessionId: string, action: JamLibraryRequest): Promise<JamLibraryResult | null>;
   jamReviews(sessionId: string, revision: string | null, waitMs: number): Promise<JamReviews | null>;
   jamSnapshot(sessionId: string, revision: string | null, detail: string | null, waitMs: number): Promise<JamSnapshot | null>;
   jamAction(sessionId: string, action: JamAction): Promise<void>;

@@ -245,13 +245,13 @@ fn prepare_send(app: &mut Runtime, id: &str, command: Option<&str>) -> Option<St
     (!context.is_empty()).then_some(context)
 }
 
-fn set_permissions(app: &mut Runtime, root: &str, mode: &str) {
-    let saved = app.services.boards.set_permissions(root, mode);
-    if app.report("Can't save jam permissions", saved).is_none() { return; }
+fn set_permissions(app: &mut Runtime, root: &str, mode: &str) -> Result<(), String> {
+    app.services.boards.set_permissions(root, mode).map_err(|error| error.to_string())?;
     app.services.settings.permissions = mode.to_owned();
     let settings = json!(app.services.settings);
     app.report("Can't save Jam settings", app.call(HostCall::SaveSettings { settings }));
-    permissions_changed(app, root, mode)
+    permissions_changed(app, root, mode);
+    runner::policy(app, root)
 }
 
 fn allow_once(app: &Runtime, session: &str, decision: u64) {

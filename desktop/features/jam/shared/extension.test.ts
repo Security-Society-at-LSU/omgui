@@ -47,6 +47,8 @@ test('Jam saves, runs and reviews require user input and reject invalid targets'
   await assert.rejects(Reflect.apply(api.jamAction, null, ['s', {...review, allow: 'no'}]), /Invalid Jam program review/);
   await assert.rejects(api.jamLibrary('s', {kind: 'run', name: 'check', source: ''}), /user gesture/);
   await assert.rejects(api.jamLibrary('s', {kind: 'save', name: 'copy', from: 'check', source: ''}), /user gesture/);
+  await assert.rejects(api.jamLibrary('s', {kind: 'permissions', mode: 'full'}), /user gesture/);
+  await assert.rejects(Reflect.apply(api.jamLibrary, null, ['s', {kind: 'permissions', mode: 'edits'}]), /Invalid Jam permissions/);
   for (const name of ['../escape', 'C:\\\\test', '/other', '..']) {
     await assert.rejects(api.jamLibrary('s', {kind: 'open', name}), /Invalid saved Jam name/);
   }
@@ -69,6 +71,7 @@ test('a detached review gesture does not allow a library mutation', async () => 
   }, () => false, action => allowsDetachedGesture('session', action));
   await api.jamAction('s', {kind: 'review', run: 'r1', path: 'gate', token: '0123456789abcdef', allow: false});
   await assert.rejects(api.jamLibrary('s', {kind: 'run', name: 'check', source: ''}), /user gesture/);
+  await assert.rejects(api.jamLibrary('s', {kind: 'permissions', mode: 'tools'}), /user gesture/);
   assert.deepEqual(calls, ['omgui:jamAction']);
 });
 

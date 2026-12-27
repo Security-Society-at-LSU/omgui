@@ -57,8 +57,7 @@ pub(super) fn handle(app: &mut Runtime, action: &str, mut payload: Value, gestur
                 Some("permissions") => {
                     let mode = required("mode")?;
                     if !matches!(mode, "ask" | "tools" | "full") { return Err("invalid permissions".into()); }
-                    super::set_permissions(app, &root, mode);
-                    runner::policy(app, &root)?;
+                    super::set_permissions(app, &root, mode)?;
                     app.close_sessions();
                     Ok(Value::Null)
                 }

@@ -73,6 +73,15 @@ to = 'receipt'
   await open('route', original);
   assert.equal(await readFile(join(dir, 'route.toml'), 'utf8'), original);
   await run();
+  await buttonClick('Permissions: Ask first');
+  await click(contents, 'Auto agents', ({visible}) =>
+    [...document.querySelectorAll('[role="radiogroup"] span')].find(el => visible(el) && el.textContent === 'Auto agents'),
+  {until: ({button, ready}) => ready(button('Apply permissions'))});
+  await screenshot(contents, 'jam-permissions');
+  await buttonClick('Apply permissions', {
+    until: ({button, ready}) => ready(button('Permissions: Auto agents')) && ready(button('Approve and run')),
+  });
+  await assert.rejects(access(marker), {code: 'ENOENT'});
   await clickTab(contents, 'chat', {
     until: ({transcript, button}, cwd) =>
       button('Deny', transcript) && transcript.innerText.includes(cwd) && transcript.innerText.includes('echo once >> receipt'),

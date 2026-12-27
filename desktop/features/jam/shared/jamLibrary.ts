@@ -13,7 +13,11 @@ function configName(value: unknown): string {
 
 function parseLibrary(value: unknown): JamLibraryRequest {
   if (!value || typeof value !== 'object') throw new TypeError('Invalid Jam library request');
-  const {kind, name, from, source} = value as Record<string, unknown>;
+  const {kind, name, from, source, mode} = value as Record<string, unknown>;
+  if (kind === 'permissions') {
+    if (mode !== 'ask' && mode !== 'tools' && mode !== 'full') throw new TypeError('Invalid Jam permissions');
+    return {kind, mode};
+  }
   if (kind === 'list') return {kind};
   if (kind === 'open') return {kind, name: configName(name)};
   if (typeof source !== 'string' || /[\0\uD800-\uDFFF]/u.test(source)) throw new TypeError('Invalid Jam source');
@@ -27,7 +31,7 @@ const request = requestsFor<JamApi>();
 export const jamLibraryRequest = request('jamLibrary', 2,
   ([session, action]) => [parseSessionId(session), parseLibrary(action)],
   ([, action], hasGesture) => {
-    if (action.kind === 'run' || action.kind === 'save') {
+    if (action.kind !== 'list' && action.kind !== 'open') {
       extensionRegistry.requireGesture(manifest.id, 'jamLibrary', hasGesture);
     }
   });

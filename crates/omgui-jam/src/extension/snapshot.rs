@@ -17,6 +17,8 @@ use super::{incidents, runner};
 #[derive(Default, Serialize)]
 struct JamSnapshot<'a> {
     root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permissions: Option<&'a str>,
     revision: String,
     channels: Vec<ChannelSnapshot<'a>>,
     members: Vec<MemberSnapshot<'a>>,
@@ -340,7 +342,8 @@ impl History<'_> {
         let posts = board.posts.iter().rev().map(|post| post_snapshot(&board, post, label)).collect();
         let runs = run_snapshots(run_store, &board, detail, snapshots, (seq, run_revision))?;
         let revision = format!("{root}:{}:{run_revision}", seq.wrapping_add(presence_offset));
-        render(Some(JamSnapshot { revision, root: Some(root), channels, members, posts, runs }))
+        let permissions = Some(board.permissions.as_deref().unwrap_or("ask"));
+        render(Some(JamSnapshot { revision, root: Some(root), permissions, channels, members, posts, runs }))
     }
 }
 
