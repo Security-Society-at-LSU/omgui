@@ -353,10 +353,10 @@ function useActivityDuration({status, durationMs, preview}: TranscriptActivity, 
   useEffect(() => {
     if (startedAt === undefined) return;
     const start = startedAt;
-    const interval = commandFooter ? 100 : 1000;
     let timer: number;
     function tick() {
       const age = Math.max(0, Date.now() - start);
+      const interval = commandFooter && age < 60_000 ? 100 : 1000;
       setClock({startedAt: start, ms: age - age % interval});
       timer = window.setTimeout(tick, interval - age % interval);
     }
