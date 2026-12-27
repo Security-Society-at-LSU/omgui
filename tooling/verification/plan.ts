@@ -198,8 +198,8 @@ export function analyze(root: string, base: string, head: string, event: Event):
     const typecheck = paths.some(path => !lintOnly.test(path) && (tsFile.test(path) || desktopConfig.test(path)));
     const inputs = [...reached];
     const bundle = inputs.some(bundleInput);
-    const stageRelease = desktopFull || inputs.some(path =>
-      packagedInput.test(path) || (path.startsWith('desktop/app/host/') && product(path)));
+    const stageRelease = desktopFull || (allUnitFiles && allUnits.some(file => packagedInput.test(file))) ||
+      inputs.some(path => packagedInput.test(path) || (path.startsWith('desktop/app/host/') && product(path)));
     const desktop: DesktopJob[] = [];
     const {lint, theme, formal} = staticJobs(paths, full);
     const go = full || paths.some(path => goInput.test(path)) ? selectedPlatforms.map(({os}) => os) : [];

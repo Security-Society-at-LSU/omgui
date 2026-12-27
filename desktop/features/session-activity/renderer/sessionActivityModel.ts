@@ -6,7 +6,7 @@ import {
 } from 'react';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import type {
-  ActivityTone, AgentItem, AgentPresence, BackgroundJobItem, BtwRecord, BtwSnapshot, HarnessAvailabilityStatus,
+  ActivityTone, AgentItem, AgentPresence, BackgroundJobItem, BtwRecord, BtwSnapshot,
   SessionActivitySnapshot, SessionTreeRow, SessionTreeSnapshot, AgentTranscriptPayload,
 } from '../shared/api';
 import {SessionFeed, useSessionChanges} from '../../../ui/sessionFeed';
@@ -265,17 +265,4 @@ export function upsertBtwRecord(records: readonly BtwRecord[], updated: BtwRecor
   const next = records.slice();
   next[index] = updated;
   return next;
-}
-
-const harnessStatuses: Record<HarnessAvailabilityStatus, {readonly label: string; readonly tone: ActivityTone}> = {
-  ready: {label: 'Ready', tone: 'ok'},
-  notInstalled: {label: 'Not installed', tone: 'danger'},
-  unreachable: {label: 'Unreachable', tone: 'warn'},
-  incompatible: {label: 'Incompatible', tone: 'warn'},
-  failed: {label: 'Check failed', tone: 'danger'},
-  unknown: {label: 'Unchecked', tone: 'muted'},
-};
-
-export function harnessStatusPresentation(status: HarnessAvailabilityStatus) {
-  return harnessStatuses[status];
 }

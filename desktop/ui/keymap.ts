@@ -310,10 +310,6 @@ export function sameShortcut(a: KeyChord, b: KeyChord, platform = ''): boolean {
     (a.code && b.code ? a.code === b.code : a.key.toLowerCase() === b.key.toLowerCase());
 }
 
-export function builtinShortcutFor(chord: KeyChord, platform = ''): ShortcutEntry | undefined {
-  return KEYMAP.find(entry => sameShortcut(entry.keys, chord, platform));
-}
-
 export function matchCustomShortcut<T>(
   event: ShortcutEvent,
   bindings: readonly {readonly keys: KeyChord; readonly value: T}[],
