@@ -1,7 +1,7 @@
 import type {ToolPreviewProps} from './api';
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-import {Fragment, memo, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {memo, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {HStack, Icon, Text, VStack, tokenize} from '@astryxdesign/core';
 import {FileText} from 'lucide-react';
 import {useReducedMotion} from '../../../ui/motion';
