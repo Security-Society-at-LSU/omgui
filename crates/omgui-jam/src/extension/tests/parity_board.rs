@@ -123,7 +123,11 @@ fn agent_modes_auto_answer_new_app_tool_approvals() {
 fn jam_permissions_persist_and_seed_new_boards_without_changing_old_ones() {
     let (dir, app) = Fixture::opened();
     app.action("second", "open", json!({}), false).unwrap();
+    let before = app.snapshot(LEAD, None, None).unwrap();
     app.permissions("tools");
+    let updated = app.snapshot(LEAD, before["revision"].as_str(), None).unwrap();
+    assert_eq!(updated["permissions"], "tools");
+    assert_eq!(app.snapshot("second", None, None).unwrap()["permissions"], before["permissions"]);
     let saved = serde_json::from_str(&app.host.borrow().settings[0]).unwrap();
     drop(app);
     let reopened = Fixture::new(dir.path());

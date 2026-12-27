@@ -1,8 +1,10 @@
 import {Activity, useState} from 'react';
-import {Banner, Button, HStack, Heading, ProgressBar, Selector, Text, VStack} from '@astryxdesign/core';
-import {Dialog} from '../../../ui/TileDialog';
+import {Banner, Button, HStack, Heading, ProgressBar, RadioList, RadioListItem, Selector, Text, VStack} from '@astryxdesign/core';
+import {ActionDialog, Dialog} from '../../../ui/TileDialog';
 import {TileTabs} from '../../../ui/TileTabs';
-import type {JamAction, JamIncident, JamRun} from '../shared/api';
+import {useFormAction} from '../../../ui/useFormAction';
+import type {JamAction, JamIncident, JamPermission, JamRun} from '../shared/api';
+import {client} from './client';
 import {JamBoard} from './JamBoard';
 import {JamGraph} from './JamGraph';
 import {JamLibrary} from './JamLibrary';
@@ -13,6 +15,38 @@ import './jamPanel.css';
 type RunCommand = 'pause' | 'resume' | 'cancel' | 'rerun';
 const commands = {pause: 'Pause', resume: 'Resume', cancel: 'Cancel run', rerun: 'Run again'};
 const live = (run: JamRun) => run.state === 'running' || run.state === 'paused';
+
+const permissionLabels = {ask: 'Ask first', tools: 'Auto agents', full: 'Full access'};
+
+function JamPermissions({sessionId, current, refresh}: {
+  sessionId: string; current: JamPermission; refresh: () => Promise<void>;
+}) {
+  const [mode, setMode] = useState<JamPermission>();
+  const {busy, run, feedback, clear} = useFormAction();
+
+  function apply(mode: JamPermission) {
+    void run(async () => {
+      await client().jamLibrary(sessionId, {kind: 'permissions', mode});
+      await refresh();
+      setMode(undefined);
+    });
+  }
+
+  return <>
+    <Button size="sm" label={`Permissions: ${permissionLabels[current]}`} aria-haspopup="dialog"
+      onClick={() => { clear(); setMode(current); }} />
+    {mode && <ActionDialog title="Jam permissions" purpose="form" onCancel={() => setMode(undefined)}
+      confirm={{label: 'Apply permissions', variant: 'primary', isDisabled: mode === current, isLoading: busy, onClick: () => apply(mode)}}>
+      <RadioList label="Board access" isLabelHidden value={mode} isDisabled={busy} onChange={value => setMode(value as JamPermission)}>
+        <RadioListItem value="ask" label={permissionLabels.ask} description="Ask before agents use tools or new programs run." />
+        <RadioListItem value="tools" label={permissionLabels.tools} description="Allow agent edits. Shell commands and new programs still need approval." />
+        <RadioListItem value="full" label={permissionLabels.full} description="Allow full-access agents and run pending and future programs without approval." />
+      </RadioList>
+      <Text type="supporting">Applies to this board and sets the default for new Jams. Running agents keep their access. New agents are still limited by the graph and lead.</Text>
+      {feedback.error && <Text role="alert">{feedback.error}</Text>}
+    </ActionDialog>}
+  </>;
+}
 
 function RunControls({run, hasLiveRun, act}: {run: JamRun; hasLiveRun: boolean; act: (action: JamAction) => Promise<void>}) {
   const [confirm, setConfirm] = useState<RunCommand>();
@@ -95,6 +129,7 @@ function SessionJam({sessionId, page, setPage}: {sessionId: string; page: string
     <HStack as="header" className="jam-toolbar" align="center" wrap="wrap" gap={2}>
       <JamTabs page={page} unread={unread} select={next => { setVisitedBoth(true); setPage(next); }} />
       <JamLibrary sessionId={sessionId} hasLiveRun={!!active} onRun={showStartedRun} />
+      {snapshot?.permissions && <JamPermissions sessionId={sessionId} current={snapshot.permissions} refresh={refresh} />}
       {run && <>
         <Text className="jam-run-state" data-state={run.state}>{run.state}</Text>
         {run.detailed && run.nodes.length > 0 && <HStack className="jam-progress" gap={2} align="center">

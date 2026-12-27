@@ -46,6 +46,7 @@ export function JamLibrary({sessionId, hasLiveRun, onRun}: {
     try {
       const result = await client().jamLibrary(sessionId, action);
       if (inFlight.current !== action) return;
+      if (!result) throw new Error('No saved Jam data was returned.');
       setNames(result.names);
       if (action.kind === 'run') {
         close();
