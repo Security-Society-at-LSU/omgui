@@ -44,6 +44,24 @@ async fn a_contended_state_lock_admits_every_launch() {
     assert!(!dir.path().join(LOCK).exists());
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn a_released_lock_name_is_reusable_while_a_reader_still_holds_the_directory() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+    let dir = tempfile::tempdir().unwrap();
+    let guard = RateGuard::new(dir.path());
+    let lock = guard.acquire().await.unwrap();
+    let reader = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(guard.path(LOCK)).unwrap();
+    drop(lock);
+    std::fs::create_dir(guard.path(LOCK)).unwrap();
+    drop(reader);
+    std::fs::remove_dir(guard.path(LOCK)).unwrap();
+    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
 #[test]
 fn a_marker_write_replaces_an_existing_file() {
     let dir = tempfile::tempdir().unwrap();
