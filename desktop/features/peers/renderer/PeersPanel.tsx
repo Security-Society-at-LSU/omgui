@@ -157,8 +157,6 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
     handled.current = viewRequest;
   }, [viewRequest]);
   const {snapshot, error, busy, notice, command} = usePeers(managing);
-  const [addKey, setAddKey, clearAddKey] = useDraft('');
-  const [addAddress, setAddAddress, clearAddAddress] = useDraft('');
   const [selectedPeer, setSelectedPeer] = useState<string>();
   const [renaming, setRenaming, clearRename] = useDraft<{key: string; name: string} | undefined>(undefined);
   const [confirm, setConfirm, clearConfirm] = useDraft<Confirmation | undefined>(undefined);
@@ -176,9 +174,6 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
       setForm(emptyGrantForm);
     }
   }, [selectedPeer, selected]);
-
-  const ownKeyProblem = keyProblem(addKey, own);
-  const addValid = Boolean(addKey.trim()) && ownKeyProblem === null;
 
   const available = snapshot?.resources ?? [];
   const resources = folderPicked ? [folderPicked, ...available] : available;
@@ -296,13 +291,7 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
 
       <PeerContacts snapshot={snapshot} busy={busy} command={command} peerCard={peerCard} copyKey={copyKey} />
 
-      <Section title="Add by public key">
-        <TextInput label="Public key" value={addKey} onChange={setAddKey} placeholder="ed25519/…" width="100%" />
-        <TextInput label="Address (optional)" value={addAddress} onChange={setAddAddress} placeholder="host:port" width="100%" />
-        {alertText(ownKeyProblem)}
-        {submit('Add peer', command(() => client().peersAddPeer(addKey, addAddress), 'Peer added',
-          clearAddKey, clearAddAddress), busy || !addValid)}
-      </Section>
+      <AddPeerForm own={own} busy={busy} command={command} />
 
       <Section title="Shared with you" empty="No peer has shared a session with this node.">
         {snapshot.remoteSessions.map(row => <ItemCard key={`${row.peer}:${row.id}`}
@@ -382,6 +371,21 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
 }
 
 type Controls = {busy: boolean; command: Command};
+
+function AddPeerForm({own, busy, command}: Controls & {own: string | undefined}) {
+  const [addKey, setAddKey, clearAddKey] = useDraft('');
+  const [addAddress, setAddAddress, clearAddAddress] = useDraft('');
+  const ownKeyProblem = keyProblem(addKey, own);
+  const addValid = Boolean(addKey.trim()) && ownKeyProblem === null;
+
+  return <Section title="Add by public key">
+    <TextInput label="Public key" value={addKey} onChange={setAddKey} placeholder="ed25519/…" width="100%" />
+    <TextInput label="Address (optional)" value={addAddress} onChange={setAddAddress} placeholder="host:port" width="100%" />
+    {alertText(ownKeyProblem)}
+    {submit('Add peer', command(() => client().peersAddPeer(addKey, addAddress), 'Peer added',
+      clearAddKey, clearAddAddress), busy || !addValid)}
+  </Section>;
+}
 
 function PeerContacts({snapshot, busy, command, peerCard, copyKey}: Controls & {
   snapshot: PeersSnapshot; peerCard: (peer: PeerRow) => ReactNode; copyKey: (key: string) => () => void;
