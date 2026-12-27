@@ -856,7 +856,7 @@ function WorkspaceContent() {
     const Panel = projectPanels[tile];
     const revision = tile === 'terminal' ? '' : projectsRevision;
     return <Panel key={`${active.id}:${active.project}:${detached}:${revision}`} session={active.id} project={active.project} isVisible={isVisible} />;
-  }, [active, projectsRevision]);
+  }, [active?.id, active?.project, projectsRevision]);
   const tiles: TileRenderers = {
     ...sharedTiles,
     sidebar: ({host}) => <Sidebar {...sidebarProps} host={host} />,
