@@ -84,7 +84,7 @@ impl Host for Broker<'_, '_> {
                 let (config, _) = policy(&session)?;
                 if !config.interop.target(&harness) { return Err("target_disabled".into()); }
                 delegation::check_capacity(app, &session, "", &config.interop, false)?;
-                return Ok(json!({"ready": app.state.admission.has_task_room(delegation::admission::SESSION_TASKS)}));
+                return Ok(json!({"ready": app.has_task_room(delegation::admission::SESSION_TASKS)}));
             }
             Spawn(spawn) if spawn.native => {
                 if !bundled || spawn.by != *owner { return Err("native worker denied".into()); }

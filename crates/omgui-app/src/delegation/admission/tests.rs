@@ -209,6 +209,96 @@ async fn pressure_delegate_queue_deduplicates_cancels_and_wakes_one_per_sample()
     app.shutdown().await.unwrap();
 }
 
+async fn gated(review: bool) -> (tempfile::TempDir, Application, ScriptedAdapter, Arc<tokio::sync::Semaphore>) {
+    let (dir, app, adapter) = application(review).await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let adapter = adapter.with_start_gate(gate.clone());
+    app.register_adapter(Arc::new(adapter.clone()), &[]);
+    sample(&app, PressureState::Normal, 1, false, false);
+    (dir, app, adapter, gate)
+}
+
+async fn entered(adapter: &ScriptedAdapter, count: usize) {
+    until(|| (adapter.seen().starting.len() == count).then_some(())).await;
+}
+
+#[tokio::test]
+async fn delegated_starts_overlap_and_cancel_independently() {
+    let (_dir, app, adapter, gate) = gated(false).await;
+    let mut children = Vec::new();
+    for name in ["a", "b", "c", "d"] { children.push(delegate(&app, name).await); }
+    entered(&adapter, 4).await;
+    assert!(children.iter().all(|(_, id, _)| app.binding(id).is_none()));
+
+    let cancelled = children.remove(1);
+    assert_eq!(tool(&app, "task_cancel", json!({"id": cancelled.1})).await["status"], "cancelled");
+    gate.add_permits(4);
+    for (_, id, updates) in &mut children {
+        let result = tokio::time::timeout(Duration::from_secs(3), updates.wait_for(crate::delegation::terminal)).await.unwrap().unwrap().clone();
+        assert_eq!(result["status"], "done", "{id}: {result}");
+    }
+    until(|| app.with_orchestration(|runtime| runtime.state.interop.starting.is_empty().then_some(()))).await;
+    until(|| app.binding(&cancelled.1).is_none().then_some(())).await;
+    assert_eq!(cancelled.2.borrow()["status"], "cancelled");
+    assert_eq!(adapter.seen().prompts.len(), 3);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn overlapping_starts_hold_the_child_and_live_limits() {
+    let (_dir, app, adapter, gate) = gated(false).await;
+    app.config().edit(|config| { config.interop.max_children = 2; config.interop.max_live = 3; }).unwrap();
+    let refused = async |name: &str| {
+        let (_, args) = delegate_call(&app, name);
+        app.delegate("parent", serde_json::from_value(args).unwrap()).await.err()
+    };
+    let (_, first, _) = delegate(&app, "first").await;
+    let (_, second, _) = delegate(&app, "second").await;
+    assert_eq!(refused("over the child limit").await, Some("too_many_children"));
+    for id in [&first, &second] { tool(&app, "task_cancel", json!({"id": id})).await; }
+    delegate(&app, "third").await;
+    assert_eq!(refused("cancelled starts still hold live slots").await, Some("too_many_children"));
+    entered(&adapter, 3).await;
+    gate.add_permits(3);
+    until(|| app.with_orchestration(|runtime| runtime.state.interop.starting.is_empty().then_some(()))).await;
+    gate.add_permits(1);
+    delegate(&app, "after the cancelled starts settle").await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn starts_in_progress_reserve_task_room() {
+    let (_dir, app, adapter, gate) = gated(false).await;
+    task_sample(&app, Some(TaskBudget { current: 448, limit: 768 }), false);
+    delegate(&app, "first").await;
+    delegate(&app, "second").await;
+    let (_, waiting, updates) = delegate(&app, "third").await;
+    assert_eq!(updates.borrow()["reason"], "host_capacity");
+    entered(&adapter, 2).await;
+    gate.add_permits(3);
+    until(|| app.with_orchestration(|runtime| runtime.state.interop.starting.is_empty().then_some(()))).await;
+    task_sample(&app, Some(TaskBudget { current: 448, limit: 768 }), true);
+    until(|| app.binding(&waiting)).await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_approved_launch_doesnt_wait_for_another_start() {
+    let (_dir, app, adapter, gate) = gated(true).await;
+    let mut ids = Vec::new();
+    for name in ["first", "second"] {
+        let (_, id, _) = delegate(&app, name).await;
+        let writer = app.library().live("parent").unwrap().writer;
+        app.answer("parent", review_card(&writer), allow_once("user")).await.unwrap();
+        ids.push(id);
+        entered(&adapter, ids.len()).await;
+    }
+    assert_eq!(adapter.seen().starting, ids);
+    gate.add_permits(2);
+    for id in &ids { until(|| app.binding(id)).await; }
+    app.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn pressure_hold_leaves_existing_interactive_sessions_responsive() {
     let (_dir, app) = test_app();
@@ -359,11 +449,11 @@ async fn extension_launches_share_the_recovery_sample_and_defer_impossible_limit
 #[test]
 fn task_budget_requires_exact_headroom_when_the_limit_can_fit_it() {
     let mut queue = Queue { task_reading: Some(None), ..Default::default() };
-    assert!(queue.has_task_room(SESSION_TASKS));
+    assert!(queue.has_task_room(SESSION_TASKS, 0));
     for (current, limit, fits, program) in [(576, 768, true, None), (577, 768, false, Some(true)), (1, 192, false, None)] {
         queue.task_reading = Some(Some(TaskBudget { current, limit }));
-        assert_eq!(queue.has_task_room(SESSION_TASKS), fits, "{current}/{limit}");
-        if let Some(expected) = program { assert_eq!(queue.has_task_room(PROGRAM_TASKS), expected, "{current}/{limit}"); }
+        assert_eq!(queue.has_task_room(SESSION_TASKS, 0), fits, "{current}/{limit}");
+        if let Some(expected) = program { assert_eq!(queue.has_task_room(PROGRAM_TASKS, 0), expected, "{current}/{limit}"); }
     }
 }
 

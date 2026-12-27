@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, Default)]
 pub struct Seen {
+    pub starting: Vec<String>,
     pub configs: Vec<SessionConfig>,
     pub prompts: Vec<String>,
     pub interrupts: usize,
@@ -39,6 +40,7 @@ macro_rules! scripted_adapter {
 
 scripted_adapter! {
     hold: bool => holding() = true;
+    start_gate: Option<Arc<tokio::sync::Semaphore>> => with_start_gate(gate: Arc<tokio::sync::Semaphore>) = Some(gate);
     reject_plan_resume: bool => rejecting_plan_resume() = true;
     plan_close: Option<Arc<dyn Fn() + Send + Sync>> => with_plan_close(close: Arc<dyn Fn() + Send + Sync>) = Some(close);
     question: bool => with_question() = true;
@@ -98,6 +100,10 @@ impl Adapter for ScriptedAdapter {
     fn launch_review(&self, _cwd: &std::path::Path) -> Result<Vec<LaunchReviewFile>> { Ok(self.launch_review.clone()) }
 
     async fn start(&self, config: SessionConfig, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
+        if let Some(gate) = &self.start_gate {
+            self.seen.locked().starting.push(config.session_id.clone());
+            gate.acquire().await.map_err(|_| err(Errc::Closed, "the start gate closed"))?.forget();
+        }
         let w = DomWriter::new(&*sink);
         let root = omgui_harness_runtime::insert_root(&w, self.id, &config)?;
         w.set(root, attr::NATIVE_ID, format!("native-{}", config.session_id))?;

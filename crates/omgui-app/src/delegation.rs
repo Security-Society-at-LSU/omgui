@@ -206,8 +206,8 @@ impl Child {
 
 pub struct PendingResult { id: String, job: NodeId, delivery: Arc<Mutex<Delivery>> }
 
+#[derive(Default)]
 pub(crate) struct Starting {
-    id: String,
     cancelled: bool,
 }
 
@@ -222,7 +222,7 @@ pub(crate) struct Interop {
     resources: Option<resources::Resources>,
     callers: HashMap<String, Caller>,
     send: mpsc::Sender<Request>,
-    pub(crate) starting: Option<Starting>,
+    pub(crate) starting: HashMap<String, Starting>,
     pub live: HashMap<String, Child>,
     pub idle: HashMap<String, Child>,
     pub pending: HashMap<String, VecDeque<PendingResult>>,
@@ -232,7 +232,7 @@ pub(crate) struct Interop {
 
 impl Interop {
     fn new(send: mpsc::Sender<Request>, data: &Path) -> Self {
-        Self { extensions: crate::extensions::Registry::default(), host: None, resources: resources::Resources::configured(data), callers: Default::default(), send, starting: None, live: HashMap::new(), idle: HashMap::new(), pending: HashMap::new(), launches: HashMap::new(), session_tools: Default::default() }
+        Self { extensions: crate::extensions::Registry::default(), host: None, resources: resources::Resources::configured(data), callers: Default::default(), send, starting: HashMap::new(), live: HashMap::new(), idle: HashMap::new(), pending: HashMap::new(), launches: HashMap::new(), session_tools: Default::default() }
     }
 
     fn caller(&self, id: &str) -> Option<&CallCtx> {
@@ -317,7 +317,7 @@ fn queued(id: &str, reason: &str) -> Json { json!({"id": id, "status": "queued",
 
 fn launch_wait_reason(app: &mut Runtime) -> Option<&'static str> {
     let memory_pressure = app.state.admission.should_defer();
-    app.state.admission.session_room().err().or(memory_pressure.then_some("memory_pressure"))
+    app.session_room().err().or(memory_pressure.then_some("memory_pressure"))
 }
 
 fn show_queued(app: &Runtime, id: &str, reason: &str) {
@@ -733,7 +733,7 @@ pub(crate) fn spawn_extension(app: &mut Runtime, owner: &str, spawn: omgui_ext_a
     } else { caller_access(app, &spawn.session, Some(&config))? };
     let policy = &config.interop;
     if !policy.target(&args.harness) || !policy.inject(&args.harness) { return Err("target_disabled".into()); }
-    app.state.admission.session_room()?;
+    app.session_room()?;
     if let Some(join) = &spawn.board_join
         && ancestors(app, &spawn.session)?.last() != Some(&join.root) {
         return Err("invalid join root".into());
@@ -891,7 +891,6 @@ fn start_job(
     check_launch_enabled(policy, graph)?;
     let wait = if !graph && resume.is_none() { launch_wait_reason(app) } else { None };
     if let Some(reason) = wait && origin.is_some() { return Err(reason); }
-    if wait.is_none() && app.state.interop.starting.is_some() { return Err("session_starting"); }
     let id = resume.map_or_else(|| omgui_id::unique("omgui"), str::to_owned);
     if let Err(code) = check_capacity(app, parent_id, &id, policy, graph)
         && !(wait.is_some() && code == "too_many_children")
@@ -992,9 +991,9 @@ fn resume_delegate(app: &mut Runtime, id: &str, parent: &str, call: NodeId, args
     let config = app.handle.config().load_shared().map_err(|_| "interop_disabled")?;
     let access = caller_access(app, parent, Some(&config))?;
     check_launch_enabled(&config.interop, false)?;
-    app.state.admission.session_room()?;
+    app.session_room()?;
     start_job(app, ParentJournal::Open(writer), Launch::Resume(id, call), args, &config.interop, access)?;
-    Ok(if app.state.interop.starting.is_some() { admission::Attempt::Launched } else { admission::Attempt::Done })
+    Ok(if app.state.interop.starting.contains_key(id) { admission::Attempt::Launched } else { admission::Attempt::Done })
 }
 
 fn runner_job(dom: &Dom, job: &Node) -> bool {
@@ -1023,7 +1022,8 @@ pub(crate) fn recover_graph_jobs(app: &Runtime, parent: &str) {
 
 pub(crate) fn running_counts(app: &Runtime, parent_id: &str, id: &str) -> (usize, usize) {
     let live = &app.state.interop.live;
-    let mut total = app.state.interop.extensions.native_count();
+    let cancelled = app.state.interop.starting.keys().filter(|start| start.as_str() != id && !live.contains_key(start.as_str())).count();
+    let mut total = app.state.interop.extensions.native_count() + cancelled;
     let mut siblings = 0;
     for (live_id, child) in live {
         if child.queued_delegate || live_id == id || app.state.interop.launches.get(live_id).is_some_and(|pending| pending.approved == Some(true)) { continue; }
@@ -1590,7 +1590,7 @@ fn cancel_child(app: &mut Runtime, parent: &str, id: &str, writer: Option<&Sessi
     {
         return finish(app, id, JobStatus::Cancelled, String::new());
     }
-    if app.state.interop.starting.as_ref().is_some_and(|start| start.id == id) { app.state.interop.forget(id); }
+    if app.state.interop.starting.contains_key(id) { app.state.interop.forget(id); }
     sessions::interrupt_and_close(app, id)
 }
 

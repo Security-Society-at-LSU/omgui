@@ -51,16 +51,12 @@ impl Queue {
         task_budget()
     }
 
-    pub(crate) fn has_task_room(&self, need: u64) -> bool {
+    fn has_task_room(&self, need: u64, starting: usize) -> bool {
         let Some(budget) = self.task_reading() else { return true; };
         let Some(remaining) = need.checked_add(TASK_HEADROOM).and_then(|required| budget.limit.checked_sub(required)) else {
             return true;
         };
-        budget.current <= remaining
-    }
-
-    pub(super) fn session_room(&self) -> Result<(), &'static str> {
-        self.has_task_room(SESSION_TASKS).then_some(()).ok_or(HOST_CAPACITY)
+        budget.current.saturating_add(SESSION_TASKS.saturating_mul(starting as u64)) <= remaining
     }
 
     fn blocked(&mut self, reading: PressureStatus) -> bool {
@@ -127,6 +123,16 @@ impl Queue {
     }
 }
 
+impl Runtime<'_> {
+    pub(crate) fn has_task_room(&self, need: u64) -> bool {
+        self.state.admission.has_task_room(need, self.state.interop.starting.len())
+    }
+
+    pub(super) fn session_room(&self) -> Result<(), &'static str> {
+        self.has_task_room(SESSION_TASKS).then_some(()).ok_or(HOST_CAPACITY)
+    }
+}
+
 impl Entry {
     fn attempt(&self, app: &mut Runtime) -> Attempt {
         let (id, result) = match self {
@@ -136,7 +142,7 @@ impl Entry {
         };
         match result {
             Ok(attempt) => attempt,
-            Err("session_starting" | "too_many_children") => Attempt::Retry,
+            Err("too_many_children") => Attempt::Retry,
             Err(HOST_CAPACITY) => {
                 super::show_queued(app, id, HOST_CAPACITY);
                 Attempt::Retry
