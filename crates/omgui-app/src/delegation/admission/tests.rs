@@ -267,6 +267,26 @@ async fn overlapping_starts_hold_the_child_and_live_limits() {
 }
 
 #[tokio::test]
+async fn a_cancelled_start_keeps_its_slot_until_its_process_closes() {
+    let (_dir, app, adapter, gate) = gated(false).await;
+    let closing = Arc::new(tokio::sync::Semaphore::new(0));
+    app.register_adapter(Arc::new(adapter.clone().with_close_gate(closing.clone())), &[]);
+    app.config().edit(|config| config.interop.max_live = 1).unwrap();
+    let (_, id, _) = delegate(&app, "first").await;
+    entered(&adapter, 1).await;
+    tool(&app, "task_cancel", json!({"id": id})).await;
+    gate.add_permits(2);
+    until(|| (adapter.seen().configs.len() == 1).then_some(())).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (_, args) = delegate_call(&app, "too early");
+    assert_eq!(app.delegate("parent", serde_json::from_value(args).unwrap()).await.err(), Some("too_many_children"));
+    closing.add_permits(1);
+    until(|| app.with_orchestration(|runtime| runtime.state.interop.starting.is_empty().then_some(()))).await;
+    delegate(&app, "after it closes").await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn starts_in_progress_reserve_task_room() {
     let (_dir, app, adapter, gate) = gated(false).await;
     task_sample(&app, Some(TaskBudget { current: 448, limit: 768 }), false);

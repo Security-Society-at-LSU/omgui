@@ -61,7 +61,8 @@ pub(super) fn spawn(app: &mut Runtime, mut spawn: Spawn, prompt: Prompt) {
             Err(error) => Err(error),
         };
         let cancelled = app.with_orchestration(|runtime| {
-            let cancelled = runtime.state.interop.starting.remove(&id).expect("admitted launch").cancelled;
+            let cancelled = runtime.state.interop.starting[&id].cancelled;
+            if !cancelled || running.is_err() { runtime.state.interop.starting.remove(&id); }
             if let Some((owner, board_join)) = runtime.state.interop.live.get(&id).and_then(|child| child.extension.clone()) {
                 let kind = omgui_ext_api::EventKind::LaunchSettled { started: running.is_ok() && !cancelled, by: owner.clone(), board_join };
                 crate::extensions::owner_event(runtime, &owner, &id, kind);
@@ -75,7 +76,10 @@ pub(super) fn spawn(app: &mut Runtime, mut spawn: Spawn, prompt: Prompt) {
             cancelled
         });
         match running {
-            Ok(_) if cancelled => { let _ = app.close(&id, false).await; }
+            Ok(_) if cancelled => {
+                let _ = app.close(&id, false).await;
+                app.with_orchestration(|runtime| runtime.state.interop.starting.remove(&id));
+            }
             Ok(harness) => {
                 app.observe_orchestration(&id);
                 let delegated = app.begin_delegated_send(&id);

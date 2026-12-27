@@ -116,8 +116,8 @@ impl RateGuard {
                 let stale_path = self.dir.join(format!("{LOCK}.stale.{}", unique("omgui")));
                 if std::fs::rename(&path, &stale_path).is_ok() {
                     let _ = std::fs::remove_dir_all(&stale_path);
+                    continue;
                 }
-                continue;
             }
             tokio::time::sleep(LOCK_POLL).await;
         }

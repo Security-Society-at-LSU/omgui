@@ -41,6 +41,7 @@ macro_rules! scripted_adapter {
 scripted_adapter! {
     hold: bool => holding() = true;
     start_gate: Option<Arc<tokio::sync::Semaphore>> => with_start_gate(gate: Arc<tokio::sync::Semaphore>) = Some(gate);
+    close_gate: Option<Arc<tokio::sync::Semaphore>> => with_close_gate(gate: Arc<tokio::sync::Semaphore>) = Some(gate);
     reject_plan_resume: bool => rejecting_plan_resume() = true;
     plan_close: Option<Arc<dyn Fn() + Send + Sync>> => with_plan_close(close: Arc<dyn Fn() + Send + Sync>) = Some(close);
     question: bool => with_question() = true;
@@ -259,6 +260,9 @@ impl HarnessSession for ScriptedSession {
     }
 
     async fn shutdown(&self) -> Result<()> {
+        if let Some(gate) = &self.adapter.close_gate {
+            let _open = gate.acquire().await.map_err(|_| err(Errc::Closed, "the close gate closed"))?;
+        }
         Ok(())
     }
 }
