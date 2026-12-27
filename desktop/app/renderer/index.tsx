@@ -349,15 +349,6 @@ function WorkspaceContent() {
     useDomainResource(useCallback(() => newProject ? client().projectWorkspace(newProject) : undefined, [newProject]));
   const composerEditor = useRef<HTMLTextAreaElement>(null);
   const [controlAccess, setControlAccess] = useState<ComposerControlAccess>();
-  const composerActions = useMemo((): PickerAction[] => {
-    if (!controlAccess || controlAccess.disabled) return [];
-    return controlAccess.efforts.filter(level => level !== controlAccess.effort).map(level => ({
-      id: `composer.effort.${level}`,
-      label: `Effort: ${effortLabel(level)}`,
-      description: 'Change reasoning effort for this model',
-      run: () => { void controlAccess.select('effort', level); },
-    }));
-  }, [controlAccess]);
   const {tileCatalog, retryTiles, reloadTiles} = useTileCatalog();
   const [tileAuthor, setTileAuthor] = useState<{initial?: TileAuthorStart; host: HTMLElement | null}>();
   const [shortcuts, setShortcuts] = useState<{host: HTMLElement | null}>();
@@ -707,34 +698,43 @@ function WorkspaceContent() {
     };
   }
 
-  const workspaceActions = useMemo((): PickerAction[] => {
+  function addWorkspaceActions(actions: PickerAction[], host?: HTMLElement) {
     const settingsScope: Record<SettingsTab, string> = {
       General: 'App', Harnesses: 'App', Extensions: 'App', 'Web app': 'Connections', Appearance: 'Profile', Accounts: 'Harness accounts', Interop: 'Across harnesses',
     };
-    const destination = (page: WorkspacePage): PickerAction => {
+    function destination(page: WorkspacePage) {
       const tab = page.settings ?? page.config;
-      return {
+      actions.push({
         id: ['page', page.name, tab].join('.'),
         label: page.config ? configTabLabel(page.config) : tab ?? page.name,
         description: page.settings ? `Settings: ${settingsScope[page.settings]}`
           : page.config ? 'Configs' : page.name === 'Configs' ? 'Harness and project configuration'
           : page.name === 'Settings' ? 'Application and connections' : 'Workspace',
-        run: host => changePage({...page, host}),
-      };
-    };
-    return [
-      ...(!id && draftLaunch.readiness.ready ? [{
-        id: 'session.start', label: 'Start session', description: 'Start without sending your draft',
-        run: () => { void draftLaunch.start(false); },
-      }] : []),
-      {id: 'projects.browse', label: 'Manage projects', run: openProjects},
-      destination({name: 'Settings'}), destination({name: 'Configs'}),
-      destination({name: 'Usage'}), destination({name: 'Updates'}),
-      ...settingsTabs.map(settings => destination({name: 'Settings', settings})),
-      ...configTabs.map(config => destination({name: 'Configs', config})),
-      ...composerActions,
-    ];
-  }, [changePage, composerActions, draftLaunch.readiness.ready, draftLaunch.start, id, openProjects]);
+        run: () => changePage({...page, host}),
+      });
+    }
+    if (!id && draftLaunch.readiness.ready) actions.push({
+      id: 'session.start', label: 'Start session', description: 'Start without sending your draft',
+      run: () => { void draftLaunch.start(false); },
+    });
+    actions.push({id: 'projects.browse', label: 'Manage projects', run: () => openProjects(host)});
+    destination({name: 'Settings'});
+    destination({name: 'Configs'});
+    destination({name: 'Usage'});
+    destination({name: 'Updates'});
+    for (const settings of settingsTabs) destination({name: 'Settings', settings});
+    for (const config of configTabs) destination({name: 'Configs', config});
+    if (!controlAccess || controlAccess.disabled) return;
+    for (const level of controlAccess.efforts) {
+      if (level === controlAccess.effort) continue;
+      actions.push({
+        id: `composer.effort.${level}`,
+        label: `Effort: ${effortLabel(level)}`,
+        description: 'Change reasoning effort for this model',
+        run: () => { void controlAccess.select('effort', level); },
+      });
+    }
+  }
 
   const historyProps = {history, hasDelegated, showDelegated, onShowDelegated: setShowDelegated, pins, onSessionChanged: sessionChanged};
   const projectProps = {projectPins, onPinProject: pinProject, onProjectChanged: projectChanged};
@@ -933,7 +933,7 @@ function WorkspaceContent() {
         workspaceDialogOpen={otherDialogOpen} runWorkspaceCommand={runWorkspaceCommand}
         openTemplates={host => setTemplates({name: '', host: host ?? activeHost()})}
         sessionsPicker={sessionsPicker}
-        workspaceActions={workspaceActions}
+        addWorkspaceActions={addWorkspaceActions}
         onLayoutRecovery={setLayoutRecovery}
         author={{status: tileCatalog.status, open: showTileAuthor, retry: retryTiles}}
         tiles={tiles}
