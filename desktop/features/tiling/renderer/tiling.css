@@ -276,8 +276,8 @@
   isolation: isolate;
 }
 
-.tile-mount:has(> .tile-dialog-layer) > :not(.tile-dialog-layer),
-.tile-dialog-layer:has(~ .tile-dialog-layer) {
+.tile-mount[data-dialog-open] > :not(.tile-dialog-layer),
+.tile-dialog-layer:not(:nth-last-child(1 of .tile-dialog-layer)) {
   interactivity: inert;
 }
 
