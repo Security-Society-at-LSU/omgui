@@ -660,8 +660,9 @@ impl Mapper {
         Ok((parent, call))
     }
 
-    pub(super) fn request_denied(&self, id: &Json, method: &str, params: &Json, w: &DomWriter) -> Result<()> {
-        let call = str_at(params, "itemId").or_else(|| str_at(params, "callId")).and_then(|id| self.items.get(id))
+    pub(super) fn request_denied(&self, id: &Json, method: &str, params: &Json, own_thread: bool, w: &DomWriter) -> Result<()> {
+        if own_thread && self.ledger.active().is_some() && self.matching_turn(str_at(params, "turnId")).is_none() { return Ok(()); }
+        let call = str_at(params, "itemId").or_else(|| str_at(params, "callId")).filter(|_| own_thread).and_then(|id| self.items.get(id))
             .filter(|item| item.open == Some(E::Call)).map(|item| item.node);
         let title = match method {
             "item/commandExecution/requestApproval" => "Run command",

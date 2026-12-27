@@ -139,6 +139,10 @@ impl Policy {
             && self.local_environment(&settings["environments"])
     }
 
+    pub fn reports_refusal(&self, own_thread: bool) -> bool {
+        own_thread || !self.restricted()
+    }
+
     pub fn refused_request(&self, method: &str, params: &Json, thread: Option<&str>) -> Option<Json> {
         let wrong_thread = thread.is_none() || thread != str_at(params, "threadId");
         match method {

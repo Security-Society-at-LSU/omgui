@@ -727,6 +727,7 @@ impl OmpAdapter {
         let queue = state.queued_messages;
         let mut mapper = Mapper::new(root).titled(titled || config.named);
         mapper.native_output_scope = state.session_id;
+        mapper.guards_edits = config.delegated_access == Some(AccessLevel::Edits);
         if let Some((dom, rows)) = reopened {
             w.set(root, COMMANDS_SINCE, dom.next_id())?;
             if let Some(rows) = rows {

@@ -8,6 +8,8 @@ const WRITE_TOOLS: Record<string, true> = {
 	write: true, edit: true, apply_patch: true, ast_edit: true, delete: true, str_replace: true,
 };
 
+const DENIED = "omgui-edits-denied";
+
 type Args = Record<string, unknown>;
 
 function canonical(path: string): string {
@@ -128,16 +130,20 @@ export default function editsConfinement(pi: ExtensionAPI) {
 	};
 	pi.on("session_start", update);
 	pi.on("session_switch", update);
-	pi.on("tool_call", event => {
+	pi.on("tool_call", (event, ctx) => {
+		const block = (title: string, reason: string) => {
+			ctx?.ui?.setStatus(DENIED, JSON.stringify({ id: event.toolCallId, title }));
+			return { block: true, reason };
+		};
 		if (WRITE_TOOLS[event.toolName] !== true) return;
 		const args = event.input !== null && typeof event.input === "object" && !Array.isArray(event.input) ? event.input as Args : {};
 		const { paths, unknown } = targets(event.toolName, args);
 		if (unknown || paths.length === 0) {
-			return { block: true, reason: "OMGUI Edits access could not verify the file write target; only files inside the workspace may be written." };
+			return block("Write to an unverified path", "OMGUI Edits access could not verify the file write target; only files inside the workspace may be written.");
 		}
 		for (const target of paths) {
 			if (outside(workspace, target)) {
-				return { block: true, reason: `OMGUI Edits access only allows writes inside the workspace, and ${target} resolves outside it.` };
+				return block(`Write outside the workspace: ${target}`, `OMGUI Edits access only allows writes inside the workspace, and ${target} resolves outside it.`);
 			}
 		}
 	});
