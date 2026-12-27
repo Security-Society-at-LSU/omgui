@@ -338,7 +338,7 @@ pub(crate) fn hooks(runtime: &mut Runtime, session: &str, event: &str, data: Val
 pub(crate) fn admit(runtime: &mut Runtime, owner: &str, session: &str, request: &str, program: bool) -> delegation::admission::Attempt {
     use delegation::admission::{Attempt, PROGRAM_TASKS, SESSION_TASKS};
     let Ok(entry) = runtime.state.interop.extensions.active(owner) else { return Attempt::Done; };
-    let room = runtime.state.admission.has_task_room(if program { PROGRAM_TASKS } else { SESSION_TASKS });
+    let room = runtime.has_task_room(if program { PROGRAM_TASKS } else { SESSION_TASKS });
     let data = serde_json::json!({"request":request,"room":room,"program":program});
     match entry.hook(runtime, session, "admit", data) {
         Ok(Value::String(result)) if result == "retry" => Attempt::Retry,

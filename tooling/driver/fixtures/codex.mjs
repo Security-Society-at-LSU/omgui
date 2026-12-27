@@ -5,7 +5,7 @@ import {createInterface} from 'node:readline';
 import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {localImageReply, localImageTurn} from '../../../desktop/features/images/verify/image.mjs';
-import {chatHistoryReply, compactChat, liveChat} from './chat.mjs';
+import {chatHistoryReply, compactChat, liveChat, longChatTurn, orchardHistory} from './chat.mjs';
 
 export const orchard = {
   prompt: 'Plan the orchard pilot',
@@ -212,13 +212,24 @@ async function serve() {
           const weeks = Array.from({length: 24}, (_, i) =>
             `Week ${i + 1}: Walk every bed at dawn, note the soil moisture and shade, and compare the drip line flow with the previous week.`);
           finish('completed', `${orchard.reply}\n\n${weeks.join(' ')}`);
-        } else if (text === streamingTurn.prompt) {
-          for (const [index, chunk] of streamingTurn.chunks.entries()) {
+        } else if (text === streamingTurn.prompt || text === longChatTurn.prompt) {
+          const {chunks} = text === streamingTurn.prompt ? streamingTurn : longChatTurn;
+          for (const [index, chunk] of chunks.entries()) {
             await checkpoint(`stream-${index}`);
             delta(chunk);
           }
           await checkpoint('stream-finish');
-          finish('completed', streamingTurn.chunks.join(''));
+          finish('completed', chunks.join(''));
+        } else if (text.startsWith('Check the irrigation log for week ')) {
+          const entry = orchardHistory.find(turn => turn.prompt === text);
+          assert.ok(entry);
+          const turnId = active.id;
+          const item = {id: `read-${turnId}`, type: 'dynamicToolCall', tool: 'read', arguments: {path: entry.path}};
+          notify('item/started', {turnId, item});
+          notify('item/completed', {turnId, item: {...item, success: true, contentItems: [
+            {type: 'inputText', text: entry.csv},
+          ]}});
+          finish('completed', entry.reply);
         } else if (text === feedbackTurn) {
           notify('item/reasoning/summaryTextDelta', {turnId: active.id, itemId: 'plan', delta: 'Compare arrival times.'});
           await checkpoint('read-timetable');

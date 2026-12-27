@@ -554,12 +554,8 @@ function WorkspaceContent() {
     return destination;
   }, [activeHost, catalog, changePage, compact, createProject, focusEditor, focusSearch, id, revealSidebar, sections, select, selectChat, showPicker, tabletSidebar]);
 
-  const actionHost = useRef(createActionHost);
   const [buttonHost, setButtonHost] = useState<HTMLElement | null>(null);
-  actionHost.current = createActionHost;
-  const getActionHost = useCallback(() => actionHost.current(), []);
-  const buttonContext = useCallback((): ProfileButtonContext => ({session: id, project: selectedProject ?? null}), [id, selectedProject]);
-  const {run: runButton, dialog: buttonDialog} = useButtonRunner(getActionHost, activeProfile, buttonContext);
+  const {run: runButton, dialog: buttonDialog} = useButtonRunner(createActionHost, activeProfile);
   const {bindings: buttonBindings, notices, topbar, workspaceButtons, composerButtons} = useMemo(() => {
     const placed = (place: 'topbar' | 'tile' | 'composer') =>
       activeProfile ? placedButtons(activeProfile.bars, activeProfile.buttons, place) : [];
@@ -653,11 +649,12 @@ function WorkspaceContent() {
     invalidateHistory();
   }, [id, invalidate, invalidateHistory]);
 
-  function createActionHost(): Omit<RendererActionHost, 'notify' | 'runShell'> {
+  function createActionHost(): Omit<RendererActionHost, 'notify' | 'runShell'> & {context: ProfileButtonContext} {
     const target = createActionSession(id);
     const host = activeHost();
     setButtonHost(host);
     return {
+      context: {session: id, project: selectedProject ?? null},
       openWorkspace: field => {
         setWorkspaceTarget(previous => ({field, nonce: (previous?.nonce ?? 0) + 1}));
         workbench.current?.openTile('profiles');
@@ -775,11 +772,8 @@ function WorkspaceContent() {
     ? openSessionTab('activity') : tile === 'session' ? openSessionTab('branches')
     : tile === 'files' || tile === 'diff' ? openFiles(tile) : workbench.current?.openTile(tile), [openFiles, openSessionTab]);
   const [peerRequest, setPeerRequest] = useState<{manage: boolean}>();
-  function openPeers(manage: boolean) {
-    setPeerRequest({manage});
-    workbench.current?.openTile('peers');
-  }
   const desktop = client().host === 'desktop';
+  const projectWorkspace = id ? undefined : workspace;
   const composerOptions = {
     ...sessionContext,
     openRules,
@@ -795,29 +789,36 @@ function WorkspaceContent() {
     waiting: active?.waiting ?? false,
     updateDraft, operations,
     newSession: draftLaunch,
-    newWithHarness: (choice: string) => {
+    newWithHarness: useCallback((choice: string) => {
       draftLaunch.chooseHarness(choice);
       selectChat(null, selectedProject);
-    },
+    }, [draftLaunch.chooseHarness, selectChat, selectedProject]),
     busyMessageMode,
     mobile: mobileWeb,
-    projectMenu: desktop ? <ProjectMenu projects={projectNames} current={selectedProject}
+    projectMenu: useMemo(() => desktop ? <ProjectMenu projects={projectNames} current={selectedProject}
       onSelect={newInProject} onCreate={() => createProject(activeHost())} onManage={() => openProjects()}
-      workspace={id ? undefined : workspace} disabled={draftLaunch.starting} remote={remote} /> : undefined,
-    peerMenu: !mobileWeb && <PeerMenu remote={remote}
-      onNew={() => selectChat(null)} onManage={() => openPeers(true)}
-      onOpen={() => openPeers(false)} />,
-    commandSearch: <Button label="Command palette" className="command-trigger" aria-haspopup="dialog" tooltip="Command palette" variant="ghost" size="sm" isIconOnly
+      workspace={projectWorkspace} disabled={draftLaunch.starting} remote={remote} /> : undefined,
+    [desktop, projectNames, selectedProject, newInProject, createProject, activeHost, openProjects, projectWorkspace, draftLaunch.starting, remote]),
+    peerMenu: useMemo(() => {
+      function openPeers(manage: boolean) {
+        setPeerRequest({manage});
+        workbench.current?.openTile('peers');
+      }
+      return !mobileWeb && <PeerMenu remote={remote} onNew={() => selectChat(null)}
+        onManage={() => openPeers(true)} onOpen={() => openPeers(false)} />;
+    }, [mobileWeb, remote, selectChat]),
+    commandSearch: useMemo(() => <Button label="Command palette" className="command-trigger" aria-haspopup="dialog" tooltip="Command palette" variant="ghost" size="sm" isIconOnly
       icon={<InputIcon name="search" />}
-      onClick={event => workbench.current?.openCommandPalette(event.currentTarget.ownerDocument)} />,
+      onClick={event => workbench.current?.openCommandPalette(event.currentTarget.ownerDocument)} />, []),
     composerControls: <ProfileButtonBar label="Composer buttons" buttons={composerButtons} run={runButton} />,
   };
   const conversationOptions = {
     ...sessionContext,
     title: active ? sessionTitle(active) : id ? 'Session' : 'New session',
     renderTitle: active && !remote ? (cwd?: string, branch?: string) =>
-      <SessionTitleMenu key={active.id} row={active} cwd={cwd} branch={branch} pinned={pins?.has(active.id)}
-        onPin={pinSession} onChanged={sessionChanged} onOpen={openFromTitle} /> : undefined,
+      <SessionTitleMenu key={active.id} id={active.id} title={active.title} project={active.project}
+        cwd={cwd} branch={branch} pinned={pins?.has(active.id)} onPin={pinSession} onChanged={sessionChanged}
+        onOpen={openFromTitle} /> : undefined,
     activityChatJump,
     openChildSession: select,
     focusRequest,
@@ -856,7 +857,7 @@ function WorkspaceContent() {
     const Panel = projectPanels[tile];
     const revision = tile === 'terminal' ? '' : projectsRevision;
     return <Panel key={`${active.id}:${active.project}:${detached}:${revision}`} session={active.id} project={active.project} isVisible={isVisible} />;
-  }, [active, projectsRevision]);
+  }, [active?.id, active?.project, projectsRevision]);
   const tiles: TileRenderers = {
     ...sharedTiles,
     sidebar: ({host}) => <Sidebar {...sidebarProps} host={host} />,
