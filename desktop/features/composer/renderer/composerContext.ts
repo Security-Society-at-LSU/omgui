@@ -30,9 +30,9 @@ interface ComposerOptions {
   mobile: boolean;
   waiting: boolean;
   composerControls?: ReactNode;
-  busyMessageMode: BusySendMode;
 }
 
+export const BusyMessageModeContext = createContext<BusySendMode>('queue');
 export const ComposerContext = createContext<ComposerOptions | null>(null);
 
 export function useComposer() {

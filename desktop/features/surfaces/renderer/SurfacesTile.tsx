@@ -81,8 +81,8 @@ function SurfacesPane({sessionId, isVisible, isDetached, api, request, instance,
     }
   }, [documentMode, isVisible]);
   useEffect(() => {
-    if (!isVisible || !instance || !onActive) return;
-    onActive(instance, active?.uri ?? null);
+    if (!isVisible || !instance || !onActive || !active) return;
+    onActive(instance, active.uri);
     return () => onActive(instance, null);
   }, [active?.uri, instance, isVisible, onActive]);
 
